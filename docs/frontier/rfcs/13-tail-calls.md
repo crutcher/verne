@@ -1,28 +1,43 @@
 # RFC 13: Tail calls and what a backtrace means
 
-*Draft, 2026-12-24, against `main` at `59866b0`. Revised the same day after the maintainer's answers on
-#1635 ([comment](https://github.com/crutcher/verne/issues/1635#issuecomment-8059159766), and the
-follow-ups that name SICP and answer questions 5, 7 and 8). Not a decision. Research only; no code
+*Draft, 2026-12-24, against `main` at `59866b0`; revised 2026-12-25 after the maintainer's answers on
+#1635. **Ready for the maintainer's final read**: every question raised so far is answered, and the open
+questions below are the new ones that the compiler-stage sketch raises. This is research only; no code
 changes. Paths without a prefix are under `crates/verne/`. The Julia probes and their outputs are in
 [research/probes/tco/](../research/probes/tco/README.md).*
 
 ## Decided so far
 
-The maintainer answered on 2026-12-24:
+The maintainer answered on #1635, 2026-12-24 and 2026-12-25.
+
+**Scope and placement:**
 
 | Question | Answer |
 |---|---|
-| Is call depth something programs observe? | **Not the concern.** The concern is the **semantics extension for backtraces**: what a backtrace means once tail calls drop frames. Scheme has answers, through **SICP**. This RFC is now centred on that. |
-| Which evaluators get tail calls? | **Deferred** until the backtrace semantics are settled. Direction: on the machine, tail calls are an **environment-binding option**. On the recursion they are also an option for now; the recursion may later need its own implementation. Both exist for speed. |
-| A switch? | **A host switch in `Limits`, off by default**, and off in `difftest` and the reference profile. |
-| What is a tail call? | **Wider, via analysis**: not only the adjacent `%i = call(…); return %i`, but any call after which an analysis shows only trivial code before the return. Never a handler or `finally`. |
-| A compile-time rewrite? | **Waits for the backend** (RFC 06's types, #353's seam). |
-| Julia's uncatchable overflow | **Filed** as an `upstream-julia` note: #1655. |
-| #745's `#self#` | Means **the same function**, any of its methods, as Julia uses it. It does not mean the same method. |
+| Is call depth something programs observe? | **Not the concern.** The concern is the **semantics extension for backtraces**: what a backtrace means once tail calls drop frames. The reference is **SICP**. |
+| Which evaluators get tail calls? | **The machine:** an option of the environment binding. **The recursion:** also an option, for speed; it may later need its own implementation. The recursion stays (2026-12-25). |
+| A switch? | **Host-only, off by default**, and off in `difftest` and the reference profile. |
+| Where does the switch live? | In **one structure specifying runtime semantics**, which `Limits` becomes (#1688). The backtrace record is part of the same structure. |
+| Where do the analysis and rewrites live? | **In a separate compiler stage, not in the parser or lowering**: "adding compilation steps implies a non-trivial compiler mechanic". Lowering stays a faithful port of Julia's lowering. #745's `#self#` stays in lowering, as Julia does it. |
+| A compile-time rewrite to jumps? | **Waits for the backend** (RFC 06's types, #353's seam). It then becomes a pass in that stage. |
 
-**How the two switch answers fit together** (my reading; cheap to change): `Limits` is the record the
-host fills, and the environment binding the machine runs under (#921's decision, which already lets the
-binding choose how effects are delivered) carries `tail_calls` from it. No Julia code can read or set it.
+**Backtraces:**
+
+| Question | Answer |
+|---|---|
+| What a backtrace shows with tail calls on | **The continuation, plus a record** of the dropped calls. |
+| What each live frame records | **The last K dropped calls, and a count.** |
+| What `stacktrace()` returns | **Live frames only.** The record appears only in printed traces. |
+| The ADR 0008 class of traces with tail calls on | **Relation**, with the record's normalisation as the named relation. |
+| Where records are kept | **The machine only.** |
+
+**Tail position and Julia:**
+
+| Question | Answer |
+|---|---|
+| What is a tail call? | **Wider, via analysis.** After the call, the analysis accepts only **moves of the call's value, `goto`, and no-ops**, up to a `return` of that value, with no handler active. |
+| Julia's uncatchable overflow | **Filed** as an `upstream-julia` note: #1655. |
+| #745's `#self#` | Means **the same function**, any of its methods, as Julia uses it. |
 
 ## Context
 
@@ -33,9 +48,9 @@ Verne runs a call in two ways, and keeps both:
 - **The machine.** `move` (`:734`) pushes the caller onto `State.callers` as a `Suspended` (`:674`) and
   starts the body (`moved`'s `s_call` case, `:717`).
 
-Both raise `StackOverflowError` once `Limits.call_depth` callers wait. The two agree
-(`s_run_program-agrees`, `eval/lemmas/Agree.antt:304`). The maintainer has said that fuel need not
-match between them (#921).
+Both raise `StackOverflowError` once `Limits.call_depth` callers wait; #1688 will generalise `Limits`.
+The two agree (`s_run_program-agrees`, `eval/lemmas/Agree.antt:304`). The maintainer has said that fuel
+need not match between them (#921).
 
 **What tail calls do.** A *tail call* is a call whose caller has nothing left to do but return the
 callee's value. Proper tail calls drop the caller's frame at that call, so a loop written as recursion
@@ -177,10 +192,10 @@ the vector holds every frame.
 inferred `:nothrow` is removed, because `StackOverflowError` is "not modeled by this effect"
 (`Compiler/src/effects.jl:68`). The same `try` at top level catches it.
 
-## What counts as a tail call: a tail-position analysis
+## What counts as a tail call
 
-The maintainer chose **wider, via analysis**. Julia 1.14's lowering (`lowered.out`) shows why the
-adjacent pair is too narrow:
+The maintainer chose the wider rule. Julia 1.14's lowering (`lowered.out`) shows why the adjacent pair
+`%i = call; return %i` is too narrow:
 
 ```
 f(n) = n == 0 ? 0 : f(n - 1)        %8 = (%5)(%7); return %8                       adjacent
@@ -209,176 +224,231 @@ Two more conditions:
   `try` and its `return`, so the walk rejects these anyway. The handler check makes it independent of
   lowering.
 
-The analysis is decidable and linear in the body. It is computed once per body, and is **not a
-rewrite**: the IR stays Julia's (#368), and the result is a bit per call statement. The adjacent pair is
-its one-statement case.
+The analysis is decidable and linear in the body. It **annotates and never rewrites**: the IR stays
+Julia's (#368), and the result is one mark per call statement. The adjacent pair is its one-statement
+case. Where it runs is the next section.
 
-**What must be proved:**
+## A compiler stage, between lowering and evaluation
+
+The maintainer's direction is that compilation steps imply a real compiler mechanic, and that they do
+not belong in the parser or in lowering. So `tail_at` lives in a **stage of its own**: a pipeline of
+passes over the IR, after lowering and before an evaluator (or, later, the backend, #353). This section
+sketches the least that stage needs to hold `tail_at` today and the rewrites of RFC 06 and #353 later.
+
+### Where it sits
+
+    parse → lower (Julia's lowering, ported)  →  stage: passes over CodeInfo  →  eval (recursion or machine)
+                      lower-refines                 each pass: refines                both read the marks
+
+Today, `run_program` (`lower/specs/Run.antt:149`) lowers each top-level statement and runs it. Each
+method body lowering adds goes into `Process.bodies` (`eval/specs/Process.antt:88`), and a
+`define_method` names it by index. The stage runs on both kinds of code, the top-level thunk and each
+body, once, when lowering hands it over. A body is analysed when it is added, not on each call.
+
+### The IR contract
+
+- **What the stage takes:** lowering's `CodeInfo` (`ir/specs/Lib.antt:81`), well formed by `ir`'s
+  rules, unchanged from what lowering produced. Lowering's own theorem, `lower-refines`, ends there.
+- **What it gives:** a `Compiled` value. This is the `CodeInfo` that the stage's rewrite passes left,
+  plus the **annotations** its analyses computed:
+
+      record Compiled where
+        code  : CodeInfo                -- still Julia-shaped; today, exactly lowering's
+        tails : List Bool               -- one mark per statement: tail_at at that statement
+
+- **What every pass keeps:**
+  - well-formedness;
+  - the meaning of the code without annotations, up to the pass's refinement relation (below);
+  - the soundness of the annotations it leaves.
+- **Annotations do not change meaning.** An evaluator with tail calls off ignores them and runs
+  `code` alone. With tail calls on, it trusts a mark only through the invariant `SoundTails c`, which
+  says that every marked statement satisfies `tail_at`. The stage proves `SoundTails`. The evaluator's
+  simulation assumes it.
+
+### Pass ordering
+
+1. **Rewrites first.** None exist today. Later, from RFC 06 and #353, these could be inlining, or a
+   self tail call turned into a loop where types fix the method.
+2. **Analyses last.** `tail_at` runs last, because a rewrite can invalidate a mark.
+
+A rewrite that runs after an analysis must either prove it preserves the analysis's invariant, or drop
+the annotation so the analysis reruns. This is LLVM's rule for analysis invalidation, in its plainest
+form.
+
+### How the proofs compose
+
+**The refinement relation.** A rewrite pass proves `Refines (pass c) c`: for every process and
+runtime structure (#1688), running the output gives the same result and effects as running the input,
+whenever the input's run neither overflows nor runs out of fuel. That is "up to fuel and depth", the
+same relation as the evaluators' agreement.
+
+**Why passes chain.** The relation is a preorder: reflexive, and transitive because "same result when
+the first finishes" composes. So a pipeline is proved pass by pass, and the end-to-end theorem is
+
+    source  ⟵ lower-refines ⟵  CodeInfo  ⟵ Refines ⟵ … ⟵ Refines ⟵  Compiled.code
+
+followed by the evaluator's theorem on `Compiled`. An analysis pass is the identity on `code`, so its
+`Refines` is reflexivity, and its whole obligation is the soundness of its annotation (`SoundTails`).
+
+**What this means for `lower-refines`.** It is untouched: lowering's output is still Julia's.
+
+**Where the tail-call proof splits:**
+
+| Proof | What it shows | Where it lives |
+|---|---|---|
+| `tail_at-sound` | If `tail_at c p`, the caller's suffix after `p` is trivial (`trivial-suffix`, below) | the stage |
+| `tail-sim` | Given `SoundTails`, a run with tail moves simulates the plain run, up to fuel and depth | the evaluator |
+| `trace-tail` | The trace with tail calls is the plain trace under `N` (below) | the evaluator |
+
+### What must be proved for `tail_at`
 
 1. **`trivial-suffix`.** If `tail_at ci p`, and the caller resumes at `p + 1` with a carrier holding
    `v`, then within `n ≤ length ci` moves it reaches `returned v`. Each of those moves:
-   - goes on (no throw: carriers are defined, so a read can't be `UndefVarError`);
-   - changes only the caller's frame (no process change, no event in the trace);
-   - is one of the moves the table allows.
+   - goes on, with no throw (carriers are defined, so a read can't be `UndefVarError`);
+   - changes only the caller's frame, with no process change and no event in the trace;
+   - is one of the moves the analysis table allows.
 2. **A simulation with stuttering**, in CompCert's style (`Tailcallproof.v`'s
    `match_stackframes_tail`). A tail run's state matches a plain run's state that has extra callers,
-   each sitting at a trivial suffix. The measure is the trivial steps those callers still owe.
+   each sitting at a trivial suffix. The measure is the trivial moves those callers still owe.
 3. **Agreement up to fuel and depth.** If the plain run neither overflows nor runs out of fuel, the
    tail run ends with the same `Result` and process.
-   - **Fuel.** A caller's trivial suffix costs it moves of its own fuel, which a tail move skips. So a
-     plain run can run out of fuel in a suffix where the tail run finishes. The maintainer allows this
-     difference (#921).
-   - **The adjacent case is exact in fuel.** The callee needs at least one unit to return, so the
-     resumed caller always has the one its `return` needs.
+   - A caller's trivial suffix costs it moves of its own fuel, which the tail move skips. The
+     maintainer allows this difference (#921).
+   - The adjacent case is exact in fuel.
 4. **Space.** A tail run never holds more waiting callers than the plain run has callers that are not
-   at a trivial suffix. This is Clinger's bound, stated on `callers`.
-5. **The trace theorem** (below): the tail run's backtrace is a named normalisation of the plain run's.
+   sitting at a trivial suffix. This is Clinger's bound, stated on `callers`.
 
-## Backtrace semantics for Verne: the options
+## Backtrace semantics for Verne
 
-**A backtrace is a function of the machine's state:**
+**A backtrace is a function of the machine's state.**
 
     trace : State → List Entry        -- the running activation, then each caller, innermost first
 
-Here `Entry` is a method and a statement (from which a line follows). With tail calls off, `trace` is
-the calls in progress, which is Julia's meaning.
+`Entry` is a method and a statement, from which a line follows. With tail calls off, `trace` lists the
+calls in progress, as Julia's backtrace does.
 
-**With tail calls on.** The simulation above relates each tail state `s` to a plain state `s′`. The
-extra callers in `s′` are exactly the frames that were dropped. So every option below is a
-**normalisation** `N` with
+**With tail calls on.** The simulation relates each tail state `s` to a plain state `s′`. The extra
+callers in `s′` are exactly the dropped frames. The trace is a **normalisation** `N` of the plain one:
 
     trace_tail s ≡ N (trace_plain s′)
 
-That puts backtraces in ADR 0008's **Relation** class ("equal up to a named normalisation"), with `N`
-named by the option. The theorem comes from the simulation itself; no separate proof is needed.
+This is ADR 0008's **Relation** class, as decided.
 
-**Where the record lives.** Drops attach to a **stack slot**, MIT Scheme's subproblem. When an
-activation tail-calls, its slot passes to the callee together with what the slot has recorded. When it
-makes a non-tail call, the slot is saved in its `Suspended`. A slot's record therefore describes the
-tail steps between its frame and the caller below it.
+**The record, as decided: the last K and a count.** The record attaches to a **stack slot**, MIT
+Scheme's subproblem:
 
-| Option | What a slot records | `N` (the normalisation) | Space | Like |
-|---|---|---|---|---|
-| **T0: the continuation only** | nothing | drop the dropped frames | constant | Guile, Chez, Lua 5.4, SICP's machine |
-| **T1: a count** | `tails : ℕ` | replace each run of dropped frames by one marker with its length | constant per slot | Lua 5.1 |
-| **T2: a bounded history** | the last `K` dropped entries, and the total | replace each run by its last `K` entries plus a marker for the rest | `O(K)` per slot, so Clinger's class is kept | MIT Scheme (5 reductions per subproblem) |
-| **T3: a global history** | one ring of the last `N` calls, beside the trace | the trace as T0, plus a separate list | constant | CHICKEN (16), ShadowChicken (128), the STG trail |
-| **T4: tail calls off** | — | the identity: Julia's frames | linear (no tail calls) | Gambit's switch, CMUCL; the maintainer's default |
+- **When an activation tail-calls,** its slot passes to the callee. The slot adds the dropped entry to
+  its ring of the last `K` and counts it.
+- **When it makes a non-tail call,** the slot is saved in its `Suspended`.
 
-**How it prints.** Each live frame prints as Julia prints it. Between two frames, a marker line prints in
-place of the run of dropped frames, for example `⋮ 999,990 tail calls (last 5: f at x.jl:3 …)`. It
-prints beside Julia's own display-time folding ("repeated N times"), which a run of history entries can
-still trigger.
+So the record is `O(K)` per slot, and Clinger's space class is kept. `N` replaces each run of dropped
+frames by its last `K` entries, plus a marker for the rest, which prints as, for example,
+`⋮ 999,990 tail calls (last 5: f at x.jl:3 …)`. That line prints beside Julia's own display-time folding
+("repeated N times").
 
-**What `stacktrace()` returns.** There are two choices:
+**What `stacktrace()` returns, as decided: live frames only.** The record appears only in printed
+traces, as Julia's "repeated N times" appears only in display. A program's view of its own frames is
+always Julia's kind of `StackFrame`.
 
-- **Live frames only.** Markers and history appear only in printed traces, as Julia's "repeated N
-  times" appears only in display.
-- **Synthetic `StackFrame`s.** History entries become frames. This needs a flag Julia's `StackFrame`
-  does not have (its fields are `func`, `file`, `line`, `linfo`, `from_c`, `inlined`, `pointer`, `pc`,
-  `debuginfo`), so it would be a dialect.
+**The machine only, as decided.** The record lives in `State` and `Suspended`. When the recursion's
+option drops frames, it keeps no record. A host that wants traces runs the machine.
 
-**On the recursion.** Its frames are on the host's stack, not in data. Any trace there needs a shadow
-list passed down, as RFC 02 noted ("no traces without a shadow stack"). The slot records above would
-live in that list. Alternatively, the recursion gives no trace, and a host that wants traces runs the
-machine.
+## The evaluator options
 
-## Mechanisms (deferred, by the maintainer's answer)
+- **The machine.** In `moved`'s `s_call` case, when the runtime structure has tail calls on and the
+  statement's mark is set, the callee replaces the running activation:
+  - nothing is pushed, and there is no depth check;
+  - the slot's record carries over.
 
-- **A: the machine, as an environment-binding option.**
-  - In `moved`'s `s_call` case, when `tail_at` holds for the statement, the callee replaces the running
-    activation. Nothing is pushed, there is no depth check, and the slot record carries over.
-  - It covers self, mutual and dynamically dispatched calls, because it acts after `s_apply` returns
-    `enter`.
-  - It keeps totality: `weight` still falls, since the callers are kept and fuel drops.
-- **B: the recursion, as an option.**
-  - `run_from_with` returns a "tail" request at such a call, and `runner` loops on it at the same level
-    with the callee's smaller fuel.
-  - It exists for speed. The maintainer expects it may later need its own implementation.
-- **C: a compile-time rewrite. Waits for the backend** (RFC 06, #353).
-  - Typed IR is needed to turn a self call to a known method into a jump. `#self#` names the function,
-    and the call still dispatches (#745's answer).
-- **D: none.** This is the default: the host switch is off.
+  It covers self, mutual and dynamically dispatched calls, because it acts after `s_apply` returns
+  `enter`. `weight` still falls, since the callers are kept and fuel drops, so the run stays total.
+- **The recursion.** At a marked call, `run_from_with` returns a "tail" request, and `runner` loops on
+  it at the same level, with the callee's smaller fuel. It exists for speed and keeps no record.
+- **Both read the same marks** from `Compiled`, so the agreement between the evaluators with tail
+  calls on holds up to fuel and depth. It is exact in results wherever neither run overflows.
 
-**What does not change, under any of them:**
+**What does not change:**
 
-- **The order of effects and streaming (#921).** The suffix a tail move skips has no effects.
-- **Handlers and `Unwinds`.** A dropped frame has no handler, by the analysis.
-- **The result of any run that doesn't overflow**, up to fuel.
+- the order of effects, and streaming (#921), because the suffix a tail move skips has no effects;
+- handlers and `Unwinds`, because by the analysis a dropped frame has no handler;
+- the result of any run that does not overflow, up to fuel.
 
 **What changes:**
 
-- **Overflow depth.** Unbounded for tail chains.
-- **GC roots (M8).** A dropped frame stops being a root. Values only it held become garbage earlier,
-  which only finalizers or `WeakRef` can observe (class Any).
-- **The backtrace**, as above.
+- **Overflow depth:** unbounded for chains of tail calls.
+- **GC roots (M8):** a dropped frame stops being a root. That is observable only through finalizers
+  or `WeakRef` (class Any).
+- **The printed backtrace:** as above.
 
 ## Proposal
 
-1. **Define the backtrace as SICP's continuation, plus a slot record chosen by the binding.**
-   - The binding's field is `tail_calls : off | on (record)`, with `record` one of T0–T3.
-   - It is off by default, and off in `difftest` and the reference profile, where traces are Julia's.
-   - It is set only by the host, through `Limits`.
-2. **Recommend T2 with T1's count for `cli` when the switch is on:** a per-slot ring of the last `K`
-   entries, plus the total. Use MIT Scheme's `K = 5` unless measured otherwise. It keeps Clinger's space
-   class, and it is the closest to Julia's full trace that is still bounded.
-3. **`stacktrace()` returns live frames only.** Markers and history appear in printed traces. A
-   program's view of its own frames is then always Julia's kind of frame, never a dialect.
-4. **Tail position by the analysis above,** proved with `trivial-suffix` and a stuttering simulation,
-   with the agreement stated up to fuel and depth.
-5. **The evaluators (A, B) once 1–3 are decided.** The machine's version comes first: it is the one
-   that has frames as data.
+1. **The compiler stage.** Build it between lowering and evaluation, holding the `Compiled` contract,
+   the pass-ordering rule and the `Refines` preorder. Its first pass is the `tail_at` analysis, with
+   `tail_at-sound`.
+2. **Tail moves, as an option.** Add them to the machine, as an option of the runtime structure
+   (#1688), off by default and off in `difftest` and the reference profile. The recursion gets the
+   same option, without a record.
+3. **The backtrace record.** Keep it on the machine: the last `K` dropped calls and a count per slot.
+   Use `K = 5` (MIT Scheme's) until it is measured.
+   - The trace theorem is the simulation's corollary.
+   - `stacktrace()` returns live frames only.
+4. **No rewrites yet.** The tail-call-to-jump rewrite is a later pass of the same stage, waiting for
+   RFC 06 and #353.
 
 ## Experiment
 
-No implementation until this is decided. Then:
+No implementation until this RFC is decided. Then:
 
-1. **Spec only.**
-   - Add `tail_at` and its `trivial-suffix` lemma over `Stmt`.
-   - Add the slot record to `State` and `Suspended`.
-   - Add `trace`, and define T0–T2's `N`.
-   - This measures the proof cost before any evaluator changes.
-2. **The tail move (A)** behind the binding option. Prove the stuttering simulation and the trace
-   theorem.
-3. **A conformance shape.**
-   - Tail recursion 10^6 deep with an error at the bottom.
-   - With the switch off: `StackOverflowError`, as Julia. With it on: the error, with a T2 trace.
-   - Both compared under their ADR 0008 class.
-4. **The recursion's option (B)**, and whether it gives traces through a shadow list.
+1. **The stage, spec only.**
+   - `Compiled`, the `Refines` preorder and its transitivity lemma.
+   - The identity pipeline, proved.
+   - `tail_at` and `tail_at-sound` over `Stmt`.
+
+   This measures the proof cost before any evaluator changes.
+2. **The tail move on the machine.** Add it behind the runtime option, with `tail-sim` and
+   `trace-tail`, and the record in `State` and `Suspended`.
+3. **A conformance shape.** Tail recursion 10^6 deep, with an error at the bottom. With tail calls off,
+   it gives `StackOverflowError`, as Julia does. With them on, it gives the error with a last-5 trace,
+   compared under the Relation class.
+4. **The recursion's option**, without a record.
 
 ## Decide by
 
-- **The backtrace meaning and the record (Proposal 1–3):** before M10's first trace, because
-  `stacktrace()`'s value and the printed trace are fixed there.
-- **The evaluators:** after that, and before #664's whole-run budget, which changes the fuel half of
-  the theorem.
+- **The stage's contract (`Compiled`, ordering, `Refines`):** before the first pass of any kind, and
+  before RFC 06 adds inference's results. Inference would be the second analysis that needs a home.
+- **Tail moves and the record:** before M10's first trace, which fixes `stacktrace()` and the printed
+  trace. #1688 must land first, since the switch lives there.
 
 ## Questions for the maintainer
 
-1. **With tail calls on, is a backtrace the continuation (SICP, Guile: pending work)?** Or must it still
-   show every call in progress, as Julia does? ★ The continuation, plus a record.
-2. **What should each frame record about the calls it dropped?** ★ T2 + T1.
-   - T0: nothing.
-   - T1: a count.
-   - T2: the last K (MIT Scheme: 5).
-   - T3: one global ring (CHICKEN: 16).
-3. **Does `stacktrace()` return live frames only, with markers only in printed traces?** Or should
-   history entries become synthetic `StackFrame`s (a dialect)? ★ Live frames only.
-4. **Are backtraces Relation-class under ADR 0008, with the record's normalisation as the named
-   relation?** ★ Yes.
-5. **Is the record part of the same binding field as the switch (`off | on record`)?** ★ Yes.
-6. **On the recursion, should traces use a shadow list?** Or should a host that wants traces run the
-   machine? ★ Run the machine.
-7. **Should the analysis allow only carrier moves, `goto` and no-ops after the call** (the table above)?
-   Or also other harmless statements, such as a constant stored to a non-carrier slot? ★ Only those.
+The compiler-stage sketch raises these. ★ marks the recommendation the RFC assumes.
+
+1. **Where are the marks stored?**
+   - ★ (a) A separate `Compiled` record beside lowering's `CodeInfo`. The evaluator cannot then run
+     unmarked code with tail calls on, and `CodeInfo` stays exactly lowering's.
+   - (b) A per-statement flags field in `CodeInfo`, like Julia's `ssaflags`, with a Verne-only bit.
+2. **Does the stage always run, with the runtime switch deciding only whether marks are used?** Or
+   does it run only when tail calls are on? ★ Always run: the marks are facts about the code, not
+   about the run.
+3. **Is the stage one crate**, for example `crates/verne/compile`, sitting between `lower` and `eval`?
+   Or are its passes spread over the crates they concern? ★ One crate: the contract and the
+   `Refines` lemmas live in one place.
+4. **Is `Refines` "same result and effects when the input's run neither overflows nor runs out of
+   fuel"** for every pass, the same relation as the evaluators' agreement? Or does each pass name its
+   own relation? ★ One relation, so passes chain by transitivity.
+5. **When RFC 06 lands, does inference become an analysis pass of this stage,** its types an
+   annotation like the tail marks? ★ Yes.
 
 ## Related proposals
 
 - **RFC 01** (honest outcomes): whether a Verne-limit `StackOverflowError` is catchable.
-- **RFC 02** (the machine, #921): the `State` a tail move and the slot record live in, and the binding
-  that already chooses effect delivery.
-- **RFC 06** (inference) and **#353** (the backend): where a compile-time rewrite waits.
-- **RFC 08 / ADR 0008** (fidelity): the class of backtrace frames. #1655 belongs on RFC 08's
-  interpreted-against-compiled list.
-- **RFC 12** (limits and profiles): the `Limits` record the host switch lives in.
-- **#745** (`#self#`, the same function): the contract a later optimizer uses.
+- **RFC 02** (the machine, #921): the `State` that tail moves and the record live in, and the binding
+  that already chooses how effects are delivered.
+- **RFC 06** (inference) and **#353** (the backend): the later passes of the compiler stage, and the
+  tail-call rewrite.
+- **RFC 08 / ADR 0008** (fidelity): traces are Relation-class with tail calls on. #1655 belongs on RFC
+  08's interpreted-against-compiled list.
+- **RFC 12** (limits and profiles) and **#1688** (one runtime-semantics structure): where the switch
+  and the record's `K` live.
+- **#745** (`#self#`, the same function): stays in lowering, and is the contract a later rewrite pass
+  uses.
