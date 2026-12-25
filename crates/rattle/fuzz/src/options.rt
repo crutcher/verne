@@ -1,4 +1,5 @@
-//! A fuzz binary's command line: which targets to run, for how long, and from which seed.
+//! A fuzz binary's command line: which targets to run, for how long, and from which seed; or one stream
+//! to replay (`Mode`).
 
 use testkit::Text;
 
@@ -63,6 +64,25 @@ fn is_among(names: &[Vec<u8>], name: &[u8]) -> bool {
     false
 }
 
+/// Where a replayed stream comes from (#2009).
+#[derive(Drop)]
+pub enum Source {
+    /// `--replay FILE`: a file that holds a stream, such as a corpus's `find-*` or `new-*`.
+    File(Vec<u8>),
+    /// `--replay-stream HEX`: the stream itself, its choices in hex as a stream file's list holds them,
+    /// `0x0,0x1f`.
+    Stream(Vec<u8>),
+}
+
+/// What a command line asks for besides its options: to run the targets, or to replay one stream.
+#[derive(Drop)]
+pub enum Mode {
+    /// Each target's corpus, then new cases until its budget is spent.
+    Run,
+    /// The stream from the source, run once through the target of this name, and reported (#2009).
+    Replay(Vec<u8>, Source),
+}
+
 /// `digits` as a decimal number, or `None` if it is empty, has another byte, or is above `u64::MAX`.
 pub fn decimal(digits: &[u8]) -> Option<u64> {
     if digits.len() == 0 {
@@ -86,6 +106,8 @@ enum Flag {
     Seed,
     From,
     Corpus,
+    Replay,
+    ReplayStream,
 }
 
 /// The option that `arg` names, if it takes a value.
@@ -104,6 +126,12 @@ fn flag(arg: &[u8]) -> Option<Flag> {
     }
     if arg == b"--corpus" {
         return Some(Flag::Corpus);
+    }
+    if arg == b"--replay" {
+        return Some(Flag::Replay);
+    }
+    if arg == b"--replay-stream" {
+        return Some(Flag::ReplayStream);
     }
     None
 }
@@ -126,10 +154,55 @@ fn is_target(names: &[&[u8]], name: &[u8]) -> bool {
     false
 }
 
+/// The name of the folder that the file at `path` is in, if the path names one: `TARGET` for
+/// `corpus/TARGET/find-1f`, as a corpus keeps a target's streams.
+fn folder_of(path: &[u8]) -> Option<Vec<u8>> {
+    let mut previous: Option<Vec<u8>> = None;
+    let mut current: Vec<u8> = Vec::new();
+    for &byte in path {
+        if byte == b'/' {
+            previous = Some(current);
+            current = Vec::new();
+        } else {
+            current.push(byte);
+        }
+    }
+    previous
+}
+
+/// The target that `--replay` runs: the one the command line names, or with none named, that of the
+/// folder its file is in, if that is a target's name.
+fn replay_target(targets: &[Vec<u8>], names: &[&[u8]], source: &Source) -> Result<Vec<u8>, Text> {
+    if targets.len() > 1 {
+        return Err(message(b"--replay runs one target; name one, not several", b""));
+    }
+    for one in targets {
+        return Ok(one.to_vec());
+    }
+    if let Source::File(path) = source {
+        if let Some(folder) = folder_of(path) {
+            if is_target(names, &folder) {
+                return Ok(folder);
+            }
+        }
+    }
+    Err(message(b"--replay needs a target: name it, or give a file in a corpus folder of its name", b""))
+}
+
 /// Reads `args`, the arguments after the program's name, for a binary whose targets are `names`. The
 /// error says what is wrong. With neither `--cases` nor `--seconds`, a target runs for
 /// `DEFAULT_SECONDS`; an option given twice counts the last time.
 pub fn parse(args: &[Vec<u8>], names: &[&[u8]]) -> Result<Options, Text> {
+    match read(args, names) {
+        Ok((options, _)) => Ok(options),
+        Err(error) => Err(error),
+    }
+}
+
+/// `parse`, and what the command line asks to do (`Mode`): with `--replay FILE` or `--replay-stream
+/// HEX`, to replay that stream through one target, the one named, or the one whose corpus folder holds
+/// the file (#2009).
+pub fn read(args: &[Vec<u8>], names: &[&[u8]]) -> Result<(Options, Mode), Text> {
     let mut options = Options {
         targets: Vec::new(),
         budget: Budget { cases: None, seconds: None },
@@ -140,6 +213,8 @@ pub fn parse(args: &[Vec<u8>], names: &[&[u8]]) -> Result<Options, Text> {
     };
     // The option that the next argument is the value of.
     let mut waiting: Option<Flag> = None;
+    let mut replay: Option<Source> = None;
+    let mut replays: u64 = 0;
     for arg in args {
         if let Some(which) = waiting {
             waiting = None;
@@ -148,6 +223,19 @@ pub fn parse(args: &[Vec<u8>], names: &[&[u8]]) -> Result<Options, Text> {
                     return Err(message(b"--corpus needs a directory after it", b""));
                 }
                 options.corpus = Some(arg.to_vec());
+                continue;
+            }
+            if let Flag::Replay = which {
+                if arg.len() == 0 {
+                    return Err(message(b"--replay needs a file after it", b""));
+                }
+                replay = Some(Source::File(arg.to_vec()));
+                replays = replays.saturating_add(1);
+                continue;
+            }
+            if let Flag::ReplayStream = which {
+                replay = Some(Source::Stream(arg.to_vec()));
+                replays = replays.saturating_add(1);
                 continue;
             }
             let Some(value) = decimal(arg) else {
@@ -159,6 +247,8 @@ pub fn parse(args: &[Vec<u8>], names: &[&[u8]]) -> Result<Options, Text> {
                 Flag::Seed => options.seed = value,
                 Flag::From => options.from = value,
                 Flag::Corpus => {}
+                Flag::Replay => {}
+                Flag::ReplayStream => {}
             }
         } else if let Some(which) = flag(arg) {
             waiting = Some(which);
@@ -176,8 +266,18 @@ pub fn parse(args: &[Vec<u8>], names: &[&[u8]]) -> Result<Options, Text> {
     if options.budget.cases.is_none() && options.budget.seconds.is_none() {
         options.budget.seconds = Some(DEFAULT_SECONDS);
     }
-    Ok(options)
+    if replays > 1 {
+        return Err(message(b"give one stream to replay, with --replay or --replay-stream", b""));
+    }
+    let mode = match replay {
+        None => Mode::Run,
+        Some(source) => match replay_target(&options.targets, names, &source) {
+            Ok(target) => Mode::Replay(target, source),
+            Err(error) => return Err(error),
+        },
+    };
+    Ok((options, mode))
 }
 
 /// How to call the binary.
-pub const USAGE: &[u8] = b"usage: FUZZ [TARGET...] [--seconds N] [--cases N] [--seed N] [--from N] [--corpus DIR] [--list]\n";
+pub const USAGE: &[u8] = b"usage: FUZZ [TARGET...] [--seconds N] [--cases N] [--seed N] [--from N] [--corpus DIR] [--list]\n       FUZZ [TARGET] --replay FILE | --replay-stream HEX\n";

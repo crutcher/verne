@@ -22,8 +22,12 @@ use `check`, which `fuzz` is built on ([PITFALLS](../../../../docs/PITFALLS.md))
   files that killed runs would have left, a damaged find, a corpus that can't be made, and one with a note and
   subdirectories beside its streams, which it doesn't read (#1095; `reads_only_the_files_it_uses` lists which
   names it reads).
+- **Replaying one stream** (#2009): a find replays as it failed, with its report, the call that keeps it and
+  status 1, whether from its file, its hex, or on disk through the real host; a property that holds is 0; a
+  stream that isn't exactly a case is said to be; text with no stream, and a file that isn't there, are 2.
 - **Stream files:** what `write` gives, `read` reads back (`stream_laws`), and edge cases by hand.
-- **The command line:** `parse` and `decimal`, with what they refuse.
+- **The command line:** `parse`, `read` (`--replay`'s target, from the command line or the corpus folder) and
+  `decimal`, with what they refuse.
 
 ## Running it
 
