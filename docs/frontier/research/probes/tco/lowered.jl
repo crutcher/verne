@@ -1,0 +1,7 @@
+# How 1.14 lowers a tail call: `%i = call; return %i`; `#self#` in the default-filling method; a slot store inside `try`.
+f(n::Int) = n == 0 ? 0 : f(n - 1)
+g(n, acc=0) = n == 0 ? acc : g(n-1, acc+n)
+h(x) = try; x == 0 ? 0 : h(x-1); finally; println(); end
+for (fn, T) in ((f, (Int,)), (g, (Int,)), (g, (Int, Int)), (h, (Int,)))
+    println(fn, T, ":"); println(only(code_lowered(fn, T)))
+end
