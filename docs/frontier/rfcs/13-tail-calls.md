@@ -1,8 +1,8 @@
 # RFC 13: Tail calls and what a backtrace means
 
-*Draft, 2026-12-24, against `main` at `59866b0`; revised 2026-12-25 after the maintainer's answers on
+*Draft, 2026-12-24, against `main` at `59866b0`; revised twice on 2026-12-25 after the maintainer's answers on
 #1635. **Ready for the maintainer's final read**: every question raised so far is answered, and the open
-questions below are the new ones that the compiler-stage sketch raises. This is research only; no code
+questions below are the ones raised by the choice between the two IR designs. This is research only; no code
 changes. Paths without a prefix are under `crates/verne/`. The Julia probes and their outputs are in
 [research/probes/tco/](../research/probes/tco/README.md).*
 
@@ -20,6 +20,10 @@ The maintainer answered on #1635, 2026-12-24 and 2026-12-25.
 | Where does the switch live? | In **one structure specifying runtime semantics**, which `Limits` becomes (#1688). The backtrace record is part of the same structure. |
 | Where do the analysis and rewrites live? | **In a separate compiler stage, not in the parser or lowering**: "adding compilation steps implies a non-trivial compiler mechanic". Lowering stays a faithful port of Julia's lowering. #745's `#self#` stays in lowering, as Julia does it. |
 | A compile-time rewrite to jumps? | **Waits for the backend** (RFC 06's types, #353's seam). It then becomes a pass in that stage. |
+| What the stage produces | **An IR with its own node kinds**, not flags. A tail call becomes a node. Two designs are under consideration: a **parallel IR** that starts as a superset of `CodeInfo` (A), or Verne's **`CodeInfo` as a superset** of Julia's lowering contract (B). The question below picks one. |
+| Does the stage always run? | **Yes.** Its output is what eval runs. With a parallel IR, the minimal stage is an identity step from `CodeInfo`. |
+| Its proofs | **One `Refines` relation** for every pass, so passes chain. |
+| Its home, and inference | **Its own crate.** RFC 06's inference becomes an analysis pass inside it. |
 
 **Backtraces:**
 
@@ -225,78 +229,193 @@ Two more conditions:
   lowering.
 
 The analysis is decidable and linear in the body. It **annotates and never rewrites**: the IR stays
-Julia's (#368), and the result is one mark per call statement. The adjacent pair is its one-statement
-case. Where it runs is the next section.
+Julia's (#368). Its result is a `tail_call` node in place of the `call` (next section). The adjacent
+pair is its one-statement case.
 
 ## A compiler stage, between lowering and evaluation
 
-The maintainer's direction is that compilation steps imply a real compiler mechanic, and that they do
-not belong in the parser or in lowering. So `tail_at` lives in a **stage of its own**: a pipeline of
-passes over the IR, after lowering and before an evaluator (or, later, the backend, #353). This section
-sketches the least that stage needs to hold `tail_at` today and the rewrites of RFC 06 and #353 later.
+The maintainer's direction: compilation steps imply a real compiler mechanic, and they do not belong in
+the parser or in lowering. So `tail_at`, and every later analysis or rewrite, lives in a **stage of its
+own**. That stage is a crate (decided), and it runs passes after lowering and before an evaluator (or,
+later, the backend, #353). It always runs, because its output is what an evaluator runs. Every pass
+proves the same refinement relation (decided). RFC 06's inference becomes an analysis pass inside it
+(decided).
 
-### Where it sits
+**How the stage's output differs from a flag.** It is an IR with **its own node kinds**, not flags on
+Julia's. A tail call becomes a `tail_call` node, not a marked `call`. Two designs give the stage that
+IR. Both are sketched here, and one question picks between them.
 
-    parse → lower (Julia's lowering, ported)  →  stage: passes over CodeInfo  →  eval (recursion or machine)
-                      lower-refines                 each pass: refines                both read the marks
+### Today's shapes
 
-Today, `run_program` (`lower/specs/Run.antt:149`) lowers each top-level statement and runs it. Each
-method body lowering adds goes into `Process.bodies` (`eval/specs/Process.antt:88`), and a
-`define_method` names it by index. The stage runs on both kinds of code, the top-level thunk and each
-body, once, when lowering hands it over. A body is analysed when it is added, not on each call.
+- **Code.** `CodeInfo` (`ir/specs/Lib.antt:81`) is Julia's untyped lowered code: `Stmt`'s 17 kinds
+  (`call`, `assign`, `goto`, `ret`, …, `new_struct`), slots and SSA values.
+- **Who consumes it.** `lower` emits it. `run_program` (`lower/specs/Run.antt:149`) runs each top-level
+  statement's code, and each method body goes into `Process.bodies` (`eval/specs/Process.antt:88`).
+- **Who matches on `Stmt`.** Exhaustive matches are in `ir` (`specs/Lib.antt`, `specs/Linear.antt`,
+  `lemmas/Dominance.antt`, `src/lib.rt`) and in `eval` (`specs/EvalIr.antt`, `specs/Define.antt`).
+  Lowering itself builds `Stmt`s but hardly matches on them.
 
-### The IR contract
+### Design A: a parallel IR, a superset of `CodeInfo`
 
-- **What the stage takes:** lowering's `CodeInfo` (`ir/specs/Lib.antt:81`), well formed by `ir`'s
-  rules, unchanged from what lowering produced. Lowering's own theorem, `lower-refines`, ends there.
-- **What it gives:** a `Compiled` value. This is the `CodeInfo` that the stage's rewrite passes left,
-  plus the **annotations** its analyses computed:
+**The new type.** A new crate (say `crates/verne/compile`) defines the stage's IR, which starts as
+`CodeInfo` plus room to grow:
 
-      record Compiled where
-        code  : CodeInfo                -- still Julia-shaped; today, exactly lowering's
-        tails : List Bool               -- one mark per statement: tail_at at that statement
+    data XStmt where
+      julia     : Stmt → XStmt                 -- every CodeInfo statement, as it is
+      tail_call : List Operand → XStmt         -- first new kind: a call in tail position
+    record XCode where
+      code : List XStmt;  slotnames; nargs; isva; site      -- the rest as CodeInfo
 
-- **What every pass keeps:**
-  - well-formedness;
-  - the meaning of the code without annotations, up to the pass's refinement relation (below);
-  - the soundness of the annotations it leaves.
-- **Annotations do not change meaning.** An evaluator with tail calls off ignores them and runs
-  `code` alone. With tail calls on, it trusts a mark only through the invariant `SoundTails c`, which
-  says that every marked statement satisfies `tail_at`. The stage proves `SoundTails`. The evaluator's
-  simulation assumes it.
+**The first pass: an identity lowering.** `embed : CodeInfo → XCode` is `map julia`. Its proof is that
+running `embed c` is running `c`. That holds exactly, at every fuel and depth, because
+`step_x (julia st) = step st` by definition. `lower-refines` chains into `embed`:
+
+    source ⟵ lower-refines ⟵ CodeInfo ⟵ embed (exact) ⟵ XCode ⟵ Refines ⟵ … ⟵ XCode → eval
+
+**Staying a faithful port.** This holds by **type**: lowering's output is `CodeInfo`, which has no
+extended kinds. `ir_parity` (#368) keeps comparing lowering's `CodeInfo` with Julia's, unchanged.
+
+**What eval needs.** It runs `XCode`:
+
+- `s_step` gains `s_step_x`, which delegates `julia st` to today's `s_step` and handles each new kind.
+- `Process.bodies` holds `XCode`.
+- **Both evaluators** move to `XCode`. The agreement theorems are restated over it. On `embed`'s image
+  they reduce to today's theorems, through a lemma `run_x (embed c) ≡ run c` for each root.
+
+**How it grows.** New kinds are added to `XStmt` only:
+
+- `tail_call` first;
+- then inference's results, as typed nodes. One is an `invoke` with its method resolved, as Julia's
+  typed IR has (`Expr(:invoke, …)`).
+- Later, an SSA form with φ-nodes is possible, as Julia's optimizer's `IRCode` (`Compiler/src/ssair/ir.jl:475`)
+  is a separate IR from `CodeInfo`.
+
+`ir` and `lower` never see any of them.
+
+**Migration from today:**
+
+1. **The `compile` crate.** Add `XStmt`, `XCode`, `embed` and `erase` (`tail_call ↦ call`), and the
+   lemma `erase (embed c) ≡ c`. Nothing else changes.
+2. **Eval learns `XCode` beside `CodeInfo`.** Add `s_step_x` and the `XCode` roots, defined by
+   delegation, and prove `run_x (embed c) ≡ run c` on both roots. The `CodeInfo` evaluators stay, and
+   are still what runs.
+3. **The switch.** `run_program` lowers, then `embed`s, then the evaluators run `XCode`, and
+   `Process.bodies` holds `XCode`. The old `CodeInfo` roots become `run_x ∘ embed`, kept until no caller
+   needs them. Reflection (`code_lowered`) keeps showing lowering's `CodeInfo`.
+4. **The first new kind.** `tail_call`, with the `mark_tails` pass and tail moves under the runtime
+   switch.
+
+**Cost.** A one-time move of eval and its agreement proofs onto `XCode`, with mostly mechanical
+delegation, and two code types to keep. After that, each new kind costs only the `compile` crate and
+eval.
+
+### Design B: Verne's `CodeInfo` becomes a superset of the JuliaLowering contract
+
+**The changed type.** `Stmt` gains the new kinds directly (`tail_call : List Operand → Stmt` first).
+Lowering still emits only Julia's kinds. Passes are `CodeInfo → CodeInfo`, and eval runs the extended
+`CodeInfo` directly. There is no translation step.
+
+**Staying a faithful port.** This holds by a **predicate**:
+
+- `julia_subset : CodeInfo → Bool` says no statement has an extended kind.
+- Lowering proves `lower-julia_subset`: its output always satisfies it.
+- `ir_parity` checks the same on every corpus program, and compares only the subset with Julia.
+- Reflection shows only Julia-subset code. Lowering's output is always in it, and a pass's output is
+  not what `code_lowered` shows.
+
+**Proof chaining.** There is no `embed`:
+
+    source ⟵ lower-refines ⟵ CodeInfo (julia_subset) ⟵ Refines ⟵ … ⟵ CodeInfo → eval
+
+**What eval needs.** `s_step` and `step_with` gain a case per new kind. `Agree`'s `sim` and
+`step-factor` gain the same case. Both evaluators keep running `CodeInfo`, so there is no switch-over.
+
+**How it grows.** Every new kind is a new `Stmt` constructor:
+
+- `tail_call` first;
+- then inference's results. These can be fields as well as nodes. Julia's own `CodeInfo` already has
+  `ssavaluetypes` and `ssaflags`, and `code_typed` returns a `CodeInfo` with `:invoke` nodes. So
+  Julia's `CodeInfo` is itself a superset of what lowering produces, and design B follows that
+  precedent.
+
+**The ripple.** Each new kind reaches every exhaustive match on `Stmt`:
+
+- `ir`'s well-formedness, renumbering (`Linear.antt`) and dominance (`Dominance.antt`), and its code;
+- eval's step;
+- any later consumer: printing, linearizing, `ir_parity`'s reader.
+
+Lowering's proofs are untouched unless they match on `Stmt` exhaustively.
+
+**Migration from today.** Almost none before the first new kind:
+
+1. **The predicate.** Add `julia_subset` and prove `lower-julia_subset` today. It holds trivially,
+   while every kind is Julia's.
+2. **The stage crate.** It holds the pass type and `Refines`.
+3. **The first new kind.** Add `tail_call` to `Stmt`, with its cases in `ir` and eval, the
+   `mark_tails` pass, and tail moves.
+
+**Cost.** Nothing up front. Each new kind costs `ir`, eval and every `Stmt` consumer. `CodeInfo`
+drifts from Julia's shape, and a predicate, not the type, holds lowering to the subset.
+
+### A and B side by side
+
+| | A: a parallel IR | B: `CodeInfo` as a superset |
+|---|---|---|
+| What holds lowering to Julia's contract | the type: `CodeInfo` has no extended kinds | a predicate, `julia_subset`, proved for lowering and checked by `ir_parity` |
+| Proof chain | `lower-refines`, then `embed` (exact), then passes | `lower-refines`, then passes |
+| Eval's change | once: both evaluators and `Agree` move to `XCode`; then a case per new kind | a case per new kind, in place |
+| What a new kind touches | `compile` and eval | `ir` (WF, `Linear`, `Dominance`, code), eval, every `Stmt` consumer |
+| Up-front migration | the `compile` crate, delegation, the switch-over | `julia_subset` and its lemma |
+| Room to change representation later (SSA, φ, typed) | yes: the IR is Verne's own, as Julia's `IRCode` is | only within `CodeInfo`'s flat form; an SSA IR would be a design-A step anyway |
+| Julia precedent | `IRCode` beside `CodeInfo` | typed `CodeInfo` (`ssavaluetypes`, `:invoke`) |
+
+**Recommendation: B now, and A when an optimization needs another representation.**
+
+- B costs almost nothing before the first kind, needs no switch-over, and follows Julia's own path.
+  Julia extends `CodeInfo` through inference, and leaves it only for the optimizer's `IRCode`.
+- The two new kinds named so far fit `CodeInfo`'s flat form: `tail_call`, then an `invoke` with
+  inference's types.
+- When a pass needs SSA with φ-nodes or basic blocks as data (#353's backend), that IR is design A.
+  B's `julia_subset` code then converts into it, as Julia's `convert_to_ircode!`
+  (`Compiler/src/optimize.jl:1585`) does.
+
+If the maintainer expects `ir`'s matches to grow costly sooner, A from the start avoids every ripple,
+at the price of the one-time switch-over.
 
 ### Pass ordering
 
-1. **Rewrites first.** None exist today. Later, from RFC 06 and #353, these could be inlining, or a
-   self tail call turned into a loop where types fix the method.
-2. **Analyses last.** `tail_at` runs last, because a rewrite can invalidate a mark.
+1. **Rewrites first.** None exist today. Later ones come from RFC 06 and #353: inlining, or a self tail
+   call turned into a loop where types fix the method.
+2. **Analyses last,** because a rewrite can invalidate an analysis's facts. `mark_tails` turns a
+   `call` into `tail_call` where `tail_at` holds, which makes it an analysis whose result is a node.
 
-A rewrite that runs after an analysis must either prove it preserves the analysis's invariant, or drop
-the annotation so the analysis reruns. This is LLVM's rule for analysis invalidation, in its plainest
-form.
+A rewrite that runs after `mark_tails` must either keep every `tail_call` sound, or erase them so the
+pass reruns. This is LLVM's rule for analysis invalidation, in its plainest form.
 
 ### How the proofs compose
 
-**The refinement relation.** A rewrite pass proves `Refines (pass c) c`: for every process and
-runtime structure (#1688), running the output gives the same result and effects as running the input,
-whenever the input's run neither overflows nor runs out of fuel. That is "up to fuel and depth", the
-same relation as the evaluators' agreement.
+**The relation.** Every pass proves `Refines (pass c) c` (decided: one relation). For every process
+and runtime structure (#1688), running the output gives the same result and effects as running the
+input, whenever the input's run neither overflows nor runs out of fuel. That is "up to fuel and
+depth", the same relation as the evaluators' agreement.
 
-**Why passes chain.** The relation is a preorder: reflexive, and transitive because "same result when
-the first finishes" composes. So a pipeline is proved pass by pass, and the end-to-end theorem is
+**Why passes chain.** The relation is a preorder: reflexive, and transitive. So a pipeline is proved
+pass by pass, and it chains after `lower-refines` (and after `embed`, in design A).
 
-    source  ⟵ lower-refines ⟵  CodeInfo  ⟵ Refines ⟵ … ⟵ Refines ⟵  Compiled.code
+**What `tail_call` means.** Its meaning depends on the runtime structure:
 
-followed by the evaluator's theorem on `Compiled`. An analysis pass is the identity on `code`, so its
-`Refines` is reflexivity, and its whole obligation is the soundness of its annotation (`SoundTails`).
-
-**What this means for `lower-refines`.** It is untouched: lowering's output is still Julia's.
+- **With tail calls off,** a `tail_call` runs exactly as `call`, so `mark_tails`' `Refines` is
+  equality.
+- **With them on,** it is a tail move. `mark_tails` then owes `SoundTails`: every `tail_call` sits
+  where `tail_at` holds on the erased code. The evaluator's simulation, given `SoundTails`, gives
+  `Refines`.
 
 **Where the tail-call proof splits:**
 
 | Proof | What it shows | Where it lives |
 |---|---|---|
 | `tail_at-sound` | If `tail_at c p`, the caller's suffix after `p` is trivial (`trivial-suffix`, below) | the stage |
+| `mark_tails-sound` | Every `tail_call` that `mark_tails` makes satisfies `tail_at` (`SoundTails`) | the stage |
 | `tail-sim` | Given `SoundTails`, a run with tail moves simulates the plain run, up to fuel and depth | the evaluator |
 | `trace-tail` | The trace with tail calls is the plain trace under `N` (below) | the evaluator |
 
@@ -355,17 +474,17 @@ option drops frames, it keeps no record. A host that wants traces runs the machi
 
 ## The evaluator options
 
-- **The machine.** In `moved`'s `s_call` case, when the runtime structure has tail calls on and the
-  statement's mark is set, the callee replaces the running activation:
+- **The machine.** At a `tail_call` statement, when the runtime structure has tail calls on, the
+  callee replaces the running activation:
   - nothing is pushed, and there is no depth check;
   - the slot's record carries over.
 
   It covers self, mutual and dynamically dispatched calls, because it acts after `s_apply` returns
   `enter`. `weight` still falls, since the callers are kept and fuel drops, so the run stays total.
-- **The recursion.** At a marked call, `run_from_with` returns a "tail" request, and `runner` loops on
+- **The recursion.** At a `tail_call`, `run_from_with` returns a "tail" request, and `runner` loops on
   it at the same level, with the callee's smaller fuel. It exists for speed and keeps no record.
-- **Both read the same marks** from `Compiled`, so the agreement between the evaluators with tail
-  calls on holds up to fuel and depth. It is exact in results wherever neither run overflows.
+- **Both run the same `tail_call` nodes,** so the agreement between the evaluators with tail calls on
+  holds up to fuel and depth. It is exact in results wherever neither run overflows.
 
 **What does not change:**
 
@@ -382,9 +501,12 @@ option drops frames, it keeps no record. A host that wants traces runs the machi
 
 ## Proposal
 
-1. **The compiler stage.** Build it between lowering and evaluation, holding the `Compiled` contract,
-   the pass-ordering rule and the `Refines` preorder. Its first pass is the `tail_at` analysis, with
-   `tail_at-sound`.
+1. **The compiler stage, in its own crate, as design B.**
+   - Add `julia_subset` and `lower-julia_subset` now.
+   - Add the pass type and the `Refines` preorder, with its transitivity lemma.
+   - The first pass is `mark_tails`, which introduces `tail_call`, proved with `tail_at-sound` and
+     `mark_tails-sound`.
+   - Design A's parallel IR is kept for when an optimization needs SSA or φ-nodes.
 2. **Tail moves, as an option.** Add them to the machine, as an option of the runtime structure
    (#1688), off by default and off in `difftest` and the reference profile. The recursion gets the
    same option, without a record.
@@ -392,21 +514,22 @@ option drops frames, it keeps no record. A host that wants traces runs the machi
    Use `K = 5` (MIT Scheme's) until it is measured.
    - The trace theorem is the simulation's corollary.
    - `stacktrace()` returns live frames only.
-4. **No rewrites yet.** The tail-call-to-jump rewrite is a later pass of the same stage, waiting for
-   RFC 06 and #353.
+4. **What the IR grows next.**
+   - **`tail_call`** first.
+   - **Inference's results** next (RFC 06, as an analysis pass of the same stage): types per SSA value,
+     and an `invoke` node with its method resolved.
+   - **The tail-call-to-jump rewrite** after that, a pass that needs those types (#353).
 
 ## Experiment
 
 No implementation until this RFC is decided. Then:
 
-1. **The stage, spec only.**
-   - `Compiled`, the `Refines` preorder and its transitivity lemma.
-   - The identity pipeline, proved.
-   - `tail_at` and `tail_at-sound` over `Stmt`.
-
-   This measures the proof cost before any evaluator changes.
-2. **The tail move on the machine.** Add it behind the runtime option, with `tail-sim` and
-   `trace-tail`, and the record in `State` and `Suspended`.
+1. **The stage, spec only.** This measures the proof cost before any evaluator changes.
+   - Under B: `julia_subset`, `lower-julia_subset`, `Refines` and its transitivity lemma.
+   - Under A: `XCode`, `embed`, and `run_x (embed c) ≡ run c`.
+   - Either way: `tail_at` and `tail_at-sound`.
+2. **`tail_call` and the tail move on the machine.** Add them behind the runtime option, with
+   `mark_tails-sound`, `tail-sim` and `trace-tail`, and the record in `State` and `Suspended`.
 3. **A conformance shape.** Tail recursion 10^6 deep, with an error at the bottom. With tail calls off,
    it gives `StackOverflowError`, as Julia does. With them on, it gives the error with a last-5 trace,
    compared under the Relation class.
@@ -414,30 +537,25 @@ No implementation until this RFC is decided. Then:
 
 ## Decide by
 
-- **The stage's contract (`Compiled`, ordering, `Refines`):** before the first pass of any kind, and
-  before RFC 06 adds inference's results. Inference would be the second analysis that needs a home.
+- **A or B, and the `Refines` relation:** before the first pass of any kind, and before RFC 06 adds
+  inference's results. Inference would be the second pass that needs a home.
 - **Tail moves and the record:** before M10's first trace, which fixes `stacktrace()` and the printed
   trace. #1688 must land first, since the switch lives there.
 
 ## Questions for the maintainer
 
-The compiler-stage sketch raises these. ★ marks the recommendation the RFC assumes.
+The two IR designs raise these. ★ marks the recommendation the RFC assumes.
 
-1. **Where are the marks stored?**
-   - ★ (a) A separate `Compiled` record beside lowering's `CodeInfo`. The evaluator cannot then run
-     unmarked code with tail calls on, and `CodeInfo` stays exactly lowering's.
-   - (b) A per-statement flags field in `CodeInfo`, like Julia's `ssaflags`, with a Verne-only bit.
-2. **Does the stage always run, with the runtime switch deciding only whether marks are used?** Or
-   does it run only when tail calls are on? ★ Always run: the marks are facts about the code, not
-   about the run.
-3. **Is the stage one crate**, for example `crates/verne/compile`, sitting between `lower` and `eval`?
-   Or are its passes spread over the crates they concern? ★ One crate: the contract and the
-   `Refines` lemmas live in one place.
-4. **Is `Refines` "same result and effects when the input's run neither overflows nor runs out of
-   fuel"** for every pass, the same relation as the evaluators' agreement? Or does each pass name its
-   own relation? ★ One relation, so passes chain by transitivity.
-5. **When RFC 06 lands, does inference become an analysis pass of this stage,** its types an
-   annotation like the tail marks? ★ Yes.
+1. **Which IR should the stage produce?**
+   - ★ (B) Verne's `CodeInfo` becomes a superset of Julia's lowered form. Lowering is proved to emit
+     only the Julia subset, and the compiler adds new kinds, `tail_call` first. Eval runs it directly.
+   - (A) A parallel IR that starts as `CodeInfo` plus new kinds. An identity step converts lowering's
+     output into it, and eval runs the IR.
+2. **Should a `tail_call` keep the statements after it?** ★ Keep them. With tail calls off it runs
+   exactly as `call`, and so does the code that follows. The alternative is to drop that code, which
+   is dead when tail calls are on.
+3. **Should reflection (`code_lowered` and Verne's IR printing) show only lowering's output, never a
+   pass's?** ★ Yes: what Julia would show.
 
 ## Related proposals
 
