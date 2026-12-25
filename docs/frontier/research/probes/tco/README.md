@@ -10,6 +10,7 @@ Julia 1.14.0-rc1, x86-64 Linux, 8 MiB main-thread stack (`ulimit -s` 8192), 2026
 | `frames.jl` | the frames `stacktrace()` and `catch_backtrace()` show at the bottom of a depth-10 tail recursion | `frames.out` |
 | `ir.jl` | whether Julia's LLVM IR marks the recursive call `tail`, and whether the native code calls or jumps | `ir.out` |
 | `lowered.jl` | `code_lowered` of a tail call, a default-filling `#self#` call, and a call inside `try` | `lowered.out` |
+| `inlined.jl` | that Julia already shows a frame the compiler removed: an inlined call, rebuilt from debug info and marked `inlined` | `inlined.out` |
 | `catch.jl` | whether a `StackOverflowError` reaches a `catch`: a compiled `try` around a callee inferred `:nothrow` is removed | `catch.out` |
 
 `depth.jl` calls each shape through `Base.inferencebarrier`, because a compiled `try` around a call inferred
