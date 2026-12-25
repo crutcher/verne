@@ -168,6 +168,17 @@ The roots over `XCode`: `Rattle.eval.specs.Lemmas.AgreeX`. So `lower-refines` ch
 | `eval_ir_x-embed`, `run_ir_x-embed`, `eval_ir_in_x-embed`, `run_program_x-embed`, `s_eval_ir_x-embed`, `s_eval_ir_in_x-embed`, `s_run_program_x-embed` | Running `embed c` (with `embed_all bs`) is running `c` (with `bs`), at every root of both evaluators: the same result and process, exactly, at any fuel and depth. |
 | `s_eval_ir_x-flat`, `s_eval_ir_in_x-agrees`, `s_run_program_x-agrees` | The machine's `XCode` roots are the recursion's, from `s_eval_ir-flat` and `Agree.antt`'s theorems. |
 
+## Exported lemmas (`lemmas/Hosts.antt` and `lemmas/Engines.antt`, RFC 02 and 12)
+
+Who may stop a run, and what an engine that takes other steps than the machine owes: `Rattle.eval.specs.Lemmas.Hosts` and
+`Rattle.eval.specs.Lemmas.Engines`. Both speak of the machine's moves without limits (`free_move`).
+
+| Name | Says |
+|---|---|
+| `driven`, `on-the-way`, `goes-on` | A host that is asked before each move and may stop the run: where it stops is a state that the run goes through anyway, and a more generous host reaches the same end or goes on from there. It holds for every such limit at once. |
+| `Engine`, `on-its-way`, `finishes`, `writes-no-more` | An engine whose states stand for the machine's by a relation of its own, each turn being one or more moves: it ends where the machine ends, in the same way, and has written a beginning of what the machine writes. |
+| `jump`, `jump-right` | The machine with shortcuts, as with compiled code for some of its states, is such an engine. |
+
 ## How it is checked
 
 - **Proofs:** every function is proved equal to its spec.
