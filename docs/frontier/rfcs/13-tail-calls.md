@@ -1,10 +1,9 @@
 # RFC 13: Tail calls and what a backtrace means
 
-*Draft, 2026-12-24, against `main` at `59866b0`; revised twice on 2026-12-25 after the maintainer's answers on
-#1635. **Ready for the maintainer's final read**: every question raised so far is answered, and the open
-questions below are the ones raised by the choice between the two IR designs. This is research only; no code
-changes. Paths without a prefix are under `crates/verne/`. The Julia probes and their outputs are in
-[research/probes/tco/](../research/probes/tco/README.md).*
+***Decided**, 2026-12-25.* Drafted 2026-12-24 against `main` at `59866b0`, then revised three times on
+2026-12-25 as the maintainer answered on #1635. Every question is answered, and the build is epic #1690
+(layers #1691–#1699). Paths without a prefix are under `crates/verne/`. The Julia probes and their
+outputs are in [research/probes/tco/](../research/probes/tco/README.md).
 
 ## Decided so far
 
@@ -20,7 +19,10 @@ The maintainer answered on #1635, 2026-12-24 and 2026-12-25.
 | Where does the switch live? | In **one structure specifying runtime semantics**, which `Limits` becomes (#1688). The backtrace record is part of the same structure. |
 | Where do the analysis and rewrites live? | **In a separate compiler stage, not in the parser or lowering**: "adding compilation steps implies a non-trivial compiler mechanic". Lowering stays a faithful port of Julia's lowering. #745's `#self#` stays in lowering, as Julia does it. |
 | A compile-time rewrite to jumps? | **Waits for the backend** (RFC 06's types, #353's seam). It then becomes a pass in that stage. |
-| What the stage produces | **An IR with its own node kinds**, not flags. A tail call becomes a node. Two designs are under consideration: a **parallel IR** that starts as a superset of `CodeInfo` (A), or Verne's **`CodeInfo` as a superset** of Julia's lowering contract (B). The question below picks one. |
+| What the stage produces | **An IR with its own node kinds**, not flags. A tail call becomes a node. |
+| Which IR | **Design A: a parallel IR**, starting as a superset of `CodeInfo`. Build it first, with the identity `embed`, and move eval and both evaluators to it before `tail_call`. Design B (`CodeInfo` itself as a superset) was rejected, to keep the separation clean from the start. |
+| Does `tail_call` keep the statements after it? | **Yes.** With tail calls off, it runs exactly as `call`. |
+| What reflection shows | **Lowering's output only**, never a pass's. |
 | Does the stage always run? | **Yes.** Its output is what eval runs. With a parallel IR, the minimal stage is an identity step from `CodeInfo`. |
 | Its proofs | **One `Refines` relation** for every pass, so passes chain. |
 | Its home, and inference | **Its own crate.** RFC 06's inference becomes an analysis pass inside it. |
@@ -243,7 +245,7 @@ proves the same refinement relation (decided). RFC 06's inference becomes an ana
 
 **How the stage's output differs from a flag.** It is an IR with **its own node kinds**, not flags on
 Julia's. A tail call becomes a `tail_call` node, not a marked `call`. Two designs give the stage that
-IR. Both are sketched here, and one question picks between them.
+IR. The maintainer chose A. B is kept below as the rejected alternative, with its reason.
 
 ### Today's shapes
 
@@ -255,7 +257,7 @@ IR. Both are sketched here, and one question picks between them.
   `lemmas/Dominance.antt`, `src/lib.rt`) and in `eval` (`specs/EvalIr.antt`, `specs/Define.antt`).
   Lowering itself builds `Stmt`s but hardly matches on them.
 
-### Design A: a parallel IR, a superset of `CodeInfo`
+### Design A (decided): a parallel IR, a superset of `CodeInfo`
 
 **The new type.** A new crate (say `crates/verne/compile`) defines the stage's IR, which starts as
 `CodeInfo` plus room to grow:
@@ -309,7 +311,7 @@ extended kinds. `ir_parity` (#368) keeps comparing lowering's `CodeInfo` with Ju
 delegation, and two code types to keep. After that, each new kind costs only the `compile` crate and
 eval.
 
-### Design B: Verne's `CodeInfo` becomes a superset of the JuliaLowering contract
+### Design B (rejected): Verne's `CodeInfo` becomes a superset of the JuliaLowering contract
 
 **The changed type.** `Stmt` gains the new kinds directly (`tail_call : List Operand → Stmt` first).
 Lowering still emits only Julia's kinds. Passes are `CodeInfo → CodeInfo`, and eval runs the extended
@@ -369,18 +371,15 @@ drifts from Julia's shape, and a predicate, not the type, holds lowering to the 
 | Room to change representation later (SSA, φ, typed) | yes: the IR is Verne's own, as Julia's `IRCode` is | only within `CodeInfo`'s flat form; an SSA IR would be a design-A step anyway |
 | Julia precedent | `IRCode` beside `CodeInfo` | typed `CodeInfo` (`ssavaluetypes`, `:invoke`) |
 
-**Recommendation: B now, and A when an optimization needs another representation.**
+**Decision: A, now** (the maintainer, #1635). The reason is a clean separation from the start:
 
-- B costs almost nothing before the first kind, needs no switch-over, and follows Julia's own path.
-  Julia extends `CodeInfo` through inference, and leaves it only for the optimizer's `IRCode`.
-- The two new kinds named so far fit `CodeInfo`'s flat form: `tail_call`, then an `invoke` with
-  inference's types.
-- When a pass needs SSA with φ-nodes or basic blocks as data (#353's backend), that IR is design A.
-  B's `julia_subset` code then converts into it, as Julia's `convert_to_ircode!`
-  (`Compiler/src/optimize.jl:1585`) does.
+- Lowering's output and the stage's IR are different types from the first layer.
+- No new kind ever reaches `ir`'s `CodeInfo` code or lowering.
+- The IR can later take another representation (SSA, φ-nodes, typed nodes) without moving the
+  boundary again.
 
-If the maintainer expects `ir`'s matches to grow costly sooner, A from the start avoids every ripple,
-at the price of the one-time switch-over.
+B's lower up-front cost was not worth a predicate standing where a type can. B's analysis stays above
+as the record.
 
 ### Pass ordering
 
@@ -400,7 +399,7 @@ input, whenever the input's run neither overflows nor runs out of fuel. That is 
 depth", the same relation as the evaluators' agreement.
 
 **Why passes chain.** The relation is a preorder: reflexive, and transitive. So a pipeline is proved
-pass by pass, and it chains after `lower-refines` (and after `embed`, in design A).
+pass by pass, and it chains after `lower-refines` and `embed`.
 
 **What `tail_call` means.** Its meaning depends on the runtime structure:
 
@@ -499,63 +498,30 @@ option drops frames, it keeps no record. A host that wants traces runs the machi
   or `WeakRef` (class Any).
 - **The printed backtrace:** as above.
 
-## Proposal
+## Build plan
 
-1. **The compiler stage, in its own crate, as design B.**
-   - Add `julia_subset` and `lower-julia_subset` now.
-   - Add the pass type and the `Refines` preorder, with its transitivity lemma.
-   - The first pass is `mark_tails`, which introduces `tail_call`, proved with `tail_at-sound` and
-     `mark_tails-sound`.
-   - Design A's parallel IR is kept for when an optimization needs SSA or φ-nodes.
-2. **Tail moves, as an option.** Add them to the machine, as an option of the runtime structure
-   (#1688), off by default and off in `difftest` and the reference profile. The recursion gets the
-   same option, without a record.
-3. **The backtrace record.** Keep it on the machine: the last `K` dropped calls and a count per slot.
-   Use `K = 5` (MIT Scheme's) until it is measured.
-   - The trace theorem is the simulation's corollary.
-   - `stacktrace()` returns live frames only.
-4. **What the IR grows next.**
-   - **`tail_call`** first.
-   - **Inference's results** next (RFC 06, as an analysis pass of the same stage): types per SSA value,
-     and an `invoke` node with its method resolved.
-   - **The tail-call-to-jump rewrite** after that, a pass that needs those types (#353).
+Epic **#1690**, milestone M10. One stacked PR per layer; each layer is blocked by the one before it.
 
-## Experiment
+| Layer | Issue | What | Also blocked by |
+|---|---|---|---|
+| 1 | #1691 | **The IR crate**, below eval: `XStmt` (`julia : Stmt`), `XCode`, `embed`, `erase`, `erase (embed c) ≡ c` | — |
+| 2 | #1692 | **Eval runs `XCode` beside `CodeInfo`.** `s_step_x` and the `XCode` roots of both evaluators, by delegation; `run_x (embed c) ≡ run c`; `Agree` over `XCode`. The `CodeInfo` evaluators still run everything. | — |
+| 3 | #1693 | **The switch-over.** `run_program` lowers, `embed`s and runs `XCode`; `Process.bodies` holds `XCode`; the old roots become `run_x ∘ embed`; the end-to-end theorem chains `lower-refines` and `embed`. Reflection keeps lowering's `CodeInfo`. | — |
+| 4 | #1695 | **The passes crate**, above eval: the `Refines` preorder; `tail_at` and `tail_at-sound` (`trivial-suffix`) | — |
+| 5 | #1696 | **The `tail_call` node**, which keeps its suffix and runs as `call`; the `mark_tails` pass; `mark_tails-sound`; `Refines` as equality | — |
+| 6 | #1697 | **Tail moves on the machine** under the runtime option; the record (last 5, and a count) per slot; `trace`; `tail-sim`, `trace-tail`, Clinger's bound | #1688 |
+| 7 | #1698 | **The recursion's tail option**, without a record; agreement with the plain recursion and with layer 6 | #1688 |
+| 8 | #1699 | **Printed traces show the record** (`⋮ N tail calls (last 5: …)`); `stacktrace()` returns live frames; Relation-class comparison | #1544 |
 
-No implementation until this RFC is decided. Then:
+**What comes after this epic,** in order:
 
-1. **The stage, spec only.** This measures the proof cost before any evaluator changes.
-   - Under B: `julia_subset`, `lower-julia_subset`, `Refines` and its transitivity lemma.
-   - Under A: `XCode`, `embed`, and `run_x (embed c) ≡ run c`.
-   - Either way: `tail_at` and `tail_at-sound`.
-2. **`tail_call` and the tail move on the machine.** Add them behind the runtime option, with
-   `mark_tails-sound`, `tail-sim` and `trace-tail`, and the record in `State` and `Suspended`.
-3. **A conformance shape.** Tail recursion 10^6 deep, with an error at the bottom. With tail calls off,
-   it gives `StackOverflowError`, as Julia does. With them on, it gives the error with a last-5 trace,
-   compared under the Relation class.
-4. **The recursion's option**, without a record.
+- **Inference's results** (RFC 06), as an analysis pass of the same stage: types per SSA value, and an
+  `invoke` node with its method resolved.
+- **The tail-call-to-jump rewrite**, which needs those types (#353).
 
-## Decide by
+## Open questions
 
-- **A or B, and the `Refines` relation:** before the first pass of any kind, and before RFC 06 adds
-  inference's results. Inference would be the second pass that needs a home.
-- **Tail moves and the record:** before M10's first trace, which fixes `stacktrace()` and the printed
-  trace. #1688 must land first, since the switch lives there.
-
-## Questions for the maintainer
-
-The two IR designs raise these. ★ marks the recommendation the RFC assumes.
-
-1. **Which IR should the stage produce?**
-   - ★ (B) Verne's `CodeInfo` becomes a superset of Julia's lowered form. Lowering is proved to emit
-     only the Julia subset, and the compiler adds new kinds, `tail_call` first. Eval runs it directly.
-   - (A) A parallel IR that starts as `CodeInfo` plus new kinds. An identity step converts lowering's
-     output into it, and eval runs the IR.
-2. **Should a `tail_call` keep the statements after it?** ★ Keep them. With tail calls off it runs
-   exactly as `call`, and so does the code that follows. The alternative is to drop that code, which
-   is dead when tail calls are on.
-3. **Should reflection (`code_lowered` and Verne's IR printing) show only lowering's output, never a
-   pass's?** ★ Yes: what Julia would show.
+None. Every question the RFC raised is answered in "Decided so far".
 
 ## Related proposals
 
