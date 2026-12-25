@@ -41,6 +41,8 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --seconds 60 --seed 7
 | `--list` | Names the targets, and runs none. |
 | `--replay FILE` | Runs the stream in `FILE` once through one target, reports it, and runs nothing else ([Replaying one stream](#replaying-one-stream)). |
 | `--replay-stream HEX` | The same, for a stream given as its choices in hex, `0x0,0x1f`. |
+| `--prune` | With `--corpus`, prunes each target's corpus, and runs no case ([Pruning a corpus](#pruning-a-corpus)). |
+| `--delete` | With `--prune`, removes the files that don't decode to a case too. |
 
 It reports to standard error. The exit status is 0 if every target held, 1 if one failed, and 2 if the
 command line is wrong, a corpus can't be read or written, or a `find-*` or `new-*` file in it holds no
@@ -95,6 +97,28 @@ bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --replay-stream 0x0,0x1,0x1
   stream holds (the rest are 0), fewer, or one above its bound (cut to it). That is what a kept stream
   does once its generators change.
 
+## Pruning a corpus
+
+`--corpus DIR --prune` replays each target's `find-*` and `new-*` streams, as a run does, and removes the
+`new-*` streams that the others make needless: one is removed if every feature it reaches is reached by
+another stream that stays. The longer streams are looked at first, so of streams that reach the same
+features the shortest stays (and of equal ones, the first by name). A find is never removed as needless:
+only, with `--delete`, when it no longer decodes to a case.
+
+```
+bazel-bin/crates/math/nat/fuzz/nat_fuzz --corpus corpus --prune
+bazel-bin/crates/math/nat/fuzz/nat_fuzz AddsBack --corpus corpus --prune --delete
+```
+
+- **A file that doesn't decode to a case** is reported, and removed only with `--delete`: one that holds
+  no stream, or whose stream isn't exactly a case any more (see `--replay`), as old streams become once
+  their generators change. It counts for no feature.
+- **A stream that fails** is reported and stays; `--replay` shows it.
+- **Deterministic:** the same corpus prunes to the same files. `running`, `stopped-*` and other files aren't
+  touched.
+- **The exit status:** 1 if a stream fails, else 2 if a file that holds no stream is left, the corpus
+  can't be read, or a file can't be removed, else 0.
+
 ## A find
 
 A failing case is shrunk with `check`'s shrinker, and saved. Shrinking isn't in the budget, so a line says
@@ -144,7 +168,7 @@ what counts.
 | `options` | The command line: `parse`, `Options`, and `Budget`, whose `is_spent` is proved to be `specs.spent`; `read` gives also the `Mode`, to run or to replay one stream from a `Source`. |
 | `mutate` | New streams from kept ones, in one of five ways. |
 | `stream` | The text of a kept stream: `write`, `read` and its file `name`. |
-| `session` | One target's run, with no I/O: `next` gives a case, `run` runs it, and what to do about it comes back as `Effect`s. `replay` is `--replay`'s, one stream and its report. |
+| `session` | One target's run, with no I/O: `next` gives a case, `run` runs it, and what to do about it comes back as `Effect`s. `replay` is `--replay`'s, one stream and its report, and `prune` is `--prune`'s. |
 | `host` | The I/O: it reads the arguments, the clock and the corpus, and performs the effects. |
 | `memory` | A second host, for tests: a corpus as a list, a clock of a millisecond a case (`run_losing_clock`: one that fails from a given reading on), and all that was said and saved given back, with the exit status. |
 

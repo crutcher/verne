@@ -10,7 +10,7 @@ mod tests {
     use expect::{contains_substring, elements_are, eq, ge, none, note, some, starts_with, verify_that_pure, verify_that_why};
     use fuzz::options::{decimal, parse, read, Budget, Mode, Options, Source, DEFAULT_SECONDS};
     use fuzz::host;
-    use fuzz::memory::{replay, run, run_losing_clock};
+    use fuzz::memory::{prune, replay, run, run_losing_clock};
     use fuzz::mutate::mutate;
     use fuzz::session::{uses, Case, Session};
     use fuzz::stream;
@@ -406,6 +406,30 @@ mod tests {
         Ok(())
     }
 
+    /// `--prune` by the real host (#2009): of a duplicated stream, exactly the duplicate is removed, and a note
+    /// beside them stays. With no corpus, the status is 2.
+    #[unconfined]
+    fn prunes_on_disk(folder: &[u8]) -> Result<(), Failure> {
+        let mut corpus = folder.to_vec();
+        corpus.extend_from_slice(b"/pruned");
+        let mut target = corpus.clone();
+        target.extend_from_slice(b"/Reaches");
+        if let Err(_) = fs::create_dir_all(RefPath::new(RefOsStr::from_bytes(&target))) {
+            return Err(Failure::message(b"the corpus can't be made"));
+        }
+        let text = stream::write(&[1, 2], b"");
+        put(&target, b"new-a", &text)?;
+        put(&target, b"new-b", &text)?;
+        put(&target, b"notes", b"kept by hand\n")?;
+        let mut asked = options(None, None, 1);
+        asked.corpus = Some(corpus);
+        verify_that_pure!(host::prune(b"Reaches", &Reaches, &asked, false), eq(0))?;
+        verify_that_pure!(names_in(&target)?, elements_are![eq(b"new-a".to_vec()), eq(b"notes".to_vec())])?;
+        asked.corpus = None;
+        verify_that_pure!(host::prune(b"Reaches", &Reaches, &asked, false), eq(2))?;
+        Ok(())
+    }
+
     /// The host itself, on a real directory: a find is written, and read again by the next run, and no
     /// `running` file stays behind.
     #[unconfined]
@@ -437,6 +461,7 @@ mod tests {
         let mut missing = corpus.clone();
         missing.extend_from_slice(b"/find-none");
         verify_that_pure!(host::replay(b"RarelyFails", &RarelyFails, &Source::File(missing)), eq(2))?;
+        prunes_on_disk(&folder)?;
         // A corpus that can't be made: its parent is a file.
         corpus.push(b'/');
         for name in &names {
@@ -697,6 +722,102 @@ mod tests {
         }).finish()
     }
 
+    /// Two words below 10, each reported as a feature; fails when the first is 9.
+    struct Reaches;
+
+    impl Property for Reaches {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let x = word(c, 0, 9);
+            let y = word(c, 0, 9);
+            c.feature(b"x", x);
+            c.feature(b"y", y);
+            x != 9
+        }
+    }
+
+    /// Up to three words below 10, each reported as one feature, whatever its place: so a longer stream can
+    /// reach what a shorter one does.
+    struct Varied;
+
+    impl Property for Varied {
+        fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+            let n = word(c, 0, 3);
+            for _ in 0..n {
+                let v = word(c, 0, 9);
+                c.feature(b"v", v);
+            }
+            true
+        }
+    }
+
+    /// A corpus file named `name` that holds `choices`.
+    fn kept(name: &[u8], choices: &[u64]) -> (Vec<u8>, Vec<u8>) {
+        (name.to_vec(), stream::write(choices, b""))
+    }
+
+    #[test]
+    #[partial]
+    fn prunes_what_others_reach() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            // A duplicated stream: exactly the duplicate goes, the later name examined first.
+            let twice = prune(b"Reaches", &Reaches, vec![kept(b"new-a", &[1, 2]), kept(b"new-b", &[1, 2]), kept(b"new-c", &[3, 4])], false);
+            verify_that_pure!(twice.removed, elements_are![eq(b"new-b".to_vec())])?;
+            verify_that_pure!(twice.status, eq(0))?;
+            verify_that_pure!(twice.said, contains_substring(b"Reaches: new-b reaches nothing that the streams that stay don't; removed\n"))?;
+            verify_that_pure!(twice.said, contains_substring(b"Reaches: pruned 3 streams of the corpus: removed 1 that others make needless\n"))?;
+            // Two streams together reach all that a third does.
+            let between = prune(b"Reaches", &Reaches, vec![kept(b"new-1", &[1, 2]), kept(b"new-2", &[3, 4]), kept(b"new-3", &[1, 4])], false);
+            verify_that_pure!(between.removed, elements_are![eq(b"new-3".to_vec())])?;
+            // A find stays, a stream that it covers goes, and a find that fails is said, with status 1.
+            let finds = prune(b"Reaches", &Reaches, vec![kept(b"find-f", &[1, 2]), kept(b"find-g", &[9, 0]), kept(b"new-a", &[1, 2])], false);
+            verify_that_pure!(finds.removed, elements_are![eq(b"new-a".to_vec())])?;
+            verify_that_pure!(finds.said, contains_substring(b"Reaches: find-g fails; --replay shows it\n"))?;
+            verify_that_pure!(finds.status, eq(1))?;
+            // Of streams that reach the same, the shortest stays.
+            let lengths = prune(b"Varied", &Varied, vec![kept(b"new-long", &[2, 5, 5]), kept(b"new-short", &[1, 5])], false);
+            verify_that_pure!(lengths.removed, elements_are![eq(b"new-long".to_vec())])?;
+            // The same corpus prunes the same way.
+            let files = vec![kept(b"new-1", &[1, 2]), kept(b"new-2", &[3, 4]), kept(b"new-3", &[1, 4]), kept(b"new-4", &[3, 2])];
+            let first = prune(b"Reaches", &Reaches, files.clone(), false);
+            let second = prune(b"Reaches", &Reaches, files, false);
+            verify_that_pure!(first.removed.clone(), eq(second.removed))?;
+            verify_that_pure!(first.said, eq(second.said))?;
+            Ok(())
+        }).finish()
+    }
+
+    #[test]
+    #[partial]
+    fn prune_reports_what_does_not_decode() -> u8
+        always io { ⊤ }
+    {
+        Env::new().check_partial(|_: &mut Log, _: &mut Rng| -> Result<(), Failure>
+        {
+            let files = vec![
+                kept(b"new-short", &[1]),
+                (b"new-junk".to_vec(), b"not a stream\n".to_vec()),
+                (b"running".to_vec(), b"--seed 1 --from 3 --cases 1\n".to_vec()),
+                (b"README".to_vec(), b"notes\n".to_vec()),
+                kept(b"new-a", &[1, 2]),
+            ];
+            // Reported, and left: a file that isn't a stream makes the status 2, as in a run.
+            let left = prune(b"Reaches", &Reaches, files.clone(), false);
+            verify_that_pure!(left.removed.len(), eq(0))?;
+            verify_that_pure!(left.said, contains_substring(b"Reaches: new-short no longer decodes to a case: it drew 2 choices, not the stream's 1 as they are\n"))?;
+            verify_that_pure!(left.said, contains_substring(b"Reaches: new-junk isn't a stream\n"))?;
+            verify_that_pure!(left.said, contains_substring(b"pruned 3 streams of the corpus: removed 0 that others make needless, 2 that don't decode to a case left (--delete removes them)\n"))?;
+            verify_that_pure!(left.status, eq(2))?;
+            // With `--delete`, removed; `running` and other files are never touched.
+            let gone = prune(b"Reaches", &Reaches, files, true);
+            verify_that_pure!(gone.removed, elements_are![eq(b"new-short".to_vec()), eq(b"new-junk".to_vec())])?;
+            verify_that_pure!(gone.status, eq(0))?;
+            Ok(())
+        }).finish()
+    }
+
     /// What `read` makes of `args` (the targets `A` and `B`): the replayed target and source, as text, or
     /// `run`, or the error.
     fn mode_of(args: &[&[u8]]) -> Vec<u8> {
@@ -708,6 +829,7 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         match read(&owned, &names) {
             Ok((_, Mode::Run)) => out.extend_from_slice(b"run"),
+            Ok((_, Mode::Prune(delete))) => out.extend_from_slice(if delete { b"prune delete" as &[u8] } else { b"prune" as &[u8] }),
             Ok((_, Mode::Replay(target, source))) => {
                 out.extend_from_slice(&target);
                 match source {
@@ -745,6 +867,12 @@ mod tests {
             verify_that_pure!(mode_of(&[b"A", b"--replay", b"f", b"--replay-stream", b"0x1"]), contains_substring(b"give one stream"))?;
             verify_that_pure!(mode_of(&[b"A", b"--replay", b""]), contains_substring(b"--replay needs a file"))?;
             verify_that_pure!(mode_of(&[b"A", b"--replay"]), contains_substring(b"needs a value after it"))?;
+            // `--prune` needs a corpus, and `--delete` goes with it.
+            verify_that_pure!(mode_of(&[b"--corpus", b"c", b"--prune"]), eq(b"prune".to_vec()))?;
+            verify_that_pure!(mode_of(&[b"A", b"--prune", b"--delete", b"--corpus", b"c"]), eq(b"prune delete".to_vec()))?;
+            verify_that_pure!(mode_of(&[b"--prune"]), contains_substring(b"--prune needs --corpus DIR"))?;
+            verify_that_pure!(mode_of(&[b"--corpus", b"c", b"--delete"]), contains_substring(b"--delete goes with --prune"))?;
+            verify_that_pure!(mode_of(&[b"A", b"--corpus", b"c", b"--prune", b"--replay", b"f"]), contains_substring(b"not both"))?;
             Ok(())
         }).finish()
     }
