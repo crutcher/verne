@@ -760,7 +760,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   `module_block.jl` and `module_globals.jl` agree with Julia 1.14.
 - **Forms only the top level allows** (#2353): desugaring makes a `module` or `baremodule` block
   `module_block`, its body unread. As the statement itself it is at top level (`top_module`: no error;
-  `run` opens a `module`'s, and a `baremodule`'s is refused). Below that, in a function's body, it, a
+  `run` opens it, #2353's layers 3 and 4). Below that, in a function's body, it, a
   `struct` or an `abstract type` is 1.14's validation error "this syntax is only allowed at top level"
   (`top_only true`); elsewhere a `module` is desugaring's "`module` is only allowed at top level" (`top_only
   false`, `jl_first`). Validation's errors (`valid_first`: an `&` anywhere, a `const` or such a form in a
