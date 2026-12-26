@@ -15,7 +15,9 @@ says how the setup is picked.
   `test_get(TestAbstractArray)`) runs from the first statement after the function that calls it: the
   program defines the function with that test as its last lines and each other test `nothing`, then
   makes the call. Another helper function the program needs comes with each of its tests `nothing`. A
-  function nothing calls keeps its tests skipped as `function`.
+  function nothing calls keeps its tests skipped as `function`. A module of the file that holds tests
+  (`module TestMod7648 … @test … end`) is setup the same way for a later test that reads it, each of its
+  tests `nothing`.
 - [`files.txt`](files.txt): the reference Julia's commit the tests are read at, and the files in the
   corpus. It moves with `tools/reference_julia`.
 - [`passing.txt`](passing.txt): the expected-pass set, `ID<TAB>HASH` (the program's text's SHA-256, 16

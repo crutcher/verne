@@ -90,3 +90,4 @@ module Inner
     using ..Test
     @test !@isdefined(nowhere_defined)
 end
+@test nameof(Inner) === :Inner

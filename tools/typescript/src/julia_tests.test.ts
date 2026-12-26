@@ -215,7 +215,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -353,7 +353,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["28", "2", "8", "5", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["29", "2", "8", "5", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)
@@ -619,6 +619,11 @@ test("a module's `using ..Test` is `using Test` in the program, which runs in Ma
   const program = byId(sample()).get("91")?.program ?? "";
   expect(program).toContain("\nusing Test\n");
   expect(program).not.toContain("..Test");
+});
+
+test("a module that holds tests is setup for a later test that reads it, with its tests `nothing`", () => {
+  const program = byId(sample()).get("93")?.program ?? "";
+  expect(program.split("\n").slice(1, 6)).toEqual(["using Test", "module Inner", "    using ..Test", "    nothing", "end"]);
 });
 
 test("a `using .X` of an included helper's module is kept, after the load", () => {
