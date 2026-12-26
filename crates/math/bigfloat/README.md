@@ -15,6 +15,7 @@ the mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | Operation | Contract (on the models) |
 |---|---|
 | `nan(p)`, `inf(p, negative)`, `zero(p, negative)` | `mp p big_nan`, `mp p (big_inf s)`, `mp p (big_zero s)` |
+| `clone()`, `same(other)` | a copy, `result ≡ self`; and `specs.same_mp`: the same precision and the same value (any NaN is any other, `0.0` isn't `-0.0`), symmetric and transitive (`lemmas/Same.antt`), unlike `eq`, which is `==` (#1450) |
 | `from_bigint(x, p, mode)` | `mp p (round_exact mode p (x < 0) (magnitude x) 0)`: MPFR's `mpfr_set_z` |
 | `from_f64(x, p, mode)` | `specs.of_float_value`, MPFR's `mpfr_set_d`: RattleIeee's value of `x` (`fin s m e` is `± m × 2^e`) rounded to `p` bits; NaN and the infinities carry over, and a zero keeps its sign. |
 | `to_f64(mode)` | `specs.to_f64_bits`, MPFR's `mpfr_get_d`: the binary64 pattern. The last kept bit is at `max(e - 53, -1074)` (53 bits, or the unit 2^-1074 below the normal range), the digits there rounded by `nat`'s `rounded` (`Nat::round_at`), a carry moving up one place, and past the largest finite value an infinity or, toward zero, that value. NaN gives `0x7FF8000000000000`. |
