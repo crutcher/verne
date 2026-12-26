@@ -753,7 +753,9 @@ decision, if it is kept, or else to the gaps, with its issue.
   before. `put_back` hands a host that doesn't load the statement back. The test `includes_run_as_inlined`
   serves six programs' files from memory on both roots, 1, 7 and 10^6 moves at a time: in Main, in a
   module's body, nested, a file that throws, two on a line, and none in a `baremodule`; each does what the
-  program with the files' text in place of its `include`s does.
+  program with the files' text in place of its `include`s does. Through a binding, `advance_to` hands on what it heard of what
+  `whole_in` says is left (`TakenIn`, `lemmas/Pause.antt`: `whole_in` doesn't depend on the trace), as
+  `Taken` does of `whole_of`; `take_trace` likewise.
 - **Which statement stopped a run** (#360): `run::run_program_at` runs a program as `run_program`
   does and also gives the number of the top-level child whose statement stopped it (`a; b` on one
   line is one child), for `julia FILE`'s `in expression starting at FILE:LINE`; `lemmas/RunAt.antt`
