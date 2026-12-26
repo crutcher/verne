@@ -32,6 +32,11 @@ only where Base exports the name.
 method of the program's (`first` of a program's iterator calls the program's `iterate`) refuses with
 R1507, and eval then runs the method dispatch finds for Base's function on those arguments
 (`deferred`): the prelude's rc1 method, when it has one. A call the host can answer never reaches it.
+A stand-in builtin also refuses with R1507 where rc1's method for its arguments is one the prelude gives
+(`builtins::prelude_call`: `findfirst`/`findlast(f, ::Tuple)`, `reverse(::Tuple)`); any other refusal
+stands. A name Base's source binds that Base exports (`isnothing`) is seen from Main, so the prelude binds
+such a name only with every one of rc1's methods for it: a missing method would be a `MethodError` where
+rc1 answers.
 
 **Adding a method.** Copy rc1's lines with their pin into the file named after rc1's, rerun the generator,
 and add a conformance program that reaches it. A block that can't be rc1's text verbatim doesn't go here
@@ -41,3 +46,7 @@ until Verne runs that text.
 |---|---|---|
 | `first(itr)` | `base/abstractarray.jl:474-478` | `first` of a program's iterator: conformance `run/base_method_first.jl`, `run/base_method_first_more.jl` (the builtin defers, R1507) |
 | `indexed_iterate(I, i)`, `indexed_iterate(I, i, state)` | `base/tuple.jl:163-172` | destructuring a program's iterator, and `Base.indexed_iterate` called on one: conformance `run/base_method_destructure.jl`, `run/base_method_destructure_more.jl` (the builtin's `iterate` meets the program's method and defers, R1507) |
+| `findfirst(f::Function, t::Tuple)`, `findlast(f::Function, t::Tuple)`, with Base's helpers `_findfirst_rec`, `_findfirst_loop`, `_findlast_rec`, `_findlast_loop` | `base/tuple.jl:527-547` | `findfirst`/`findlast` of a predicate over a tuple: the builtin, a stand-in for strings' methods, defers (R1507, `builtins::prelude_call`). Conformance `run/base_find_tuple.jl`. A tuple of 32 or more needs `eachindex`, refused (R2500) |
+| `revargs`, `reverse(t::Tuple)` | `base/tuple.jl:673-676` | `reverse` of a tuple: the builtin defers (R1507). Conformance `run/base_find_tuple.jl` |
+| `argtail`, `tail(x::Tuple)`, `tail(::Tuple{})` | `base/essentials.jl:523`, `:541-542` | Base's own helper, which `_findfirst_rec` calls, and `Base.tail` |
+| `isnothing(x)` | `base/some.jl:67` | an export Verne didn't hold (R2500), now Base's own binding, which Main sees: rc1's only method |
