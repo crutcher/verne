@@ -57,6 +57,7 @@ stands(x::Named) = x.always || x.times > 1
 
 whole(x::Union{Integer,String}) = string(x)
 whole(x::App) = join(String[x.head; String[part(y) for y in x.args]], " ")
+whole(x::Tuple) = "(" * join(map(whole, x), ", ") * ")"
 whole(x::Vector) = isempty(x) ? "[]" : string("[ ", join(String[whole(y) for y in x], ", "), " ]")
 function whole(x::Named)
     COUNTING[] || return stands(x) ? x.name : whole(x.term)
@@ -955,6 +956,13 @@ function meanings(names)
     for m in (Main, OWN_MODULES...), n in sort!(Base.names(m))
         Base.isexported(m, n) && n !== nameof(m) && !any(p -> p.second === m && p.first[2] === n, given) &&
             push!(known, (app("exports", home(m), text(n)), string(plainly(m), " exports ", n)))
+    end
+    # all=true retains hidden and deprecated bindings. Only public and exported names can pass
+    # the default filter outside Main. Their relative order is the runtime binding order.
+    for m in sort!(collect(K.DIRECTORIES); by = home)
+        entries = [(text(n), string(at_first(Base.isexported, m, n)), string(at_first(Base.isdeprecated, m, n)))
+            for n in Base.unsorted_names(m; all = true, world = WORLD[]) if Base.ispublic(m, n) || at_first(Base.isexported, m, n)]
+        push!(known, (app("directory", home(m), string(m === Main), entries), string("public names of ", plainly(m))))
     end
     # `Base` has more names than are here. Who asks for one of them isn't told that it means nothing, but that the image doesn't have it
     for m in sort!(unique(m for (m, _) in names); by = home)

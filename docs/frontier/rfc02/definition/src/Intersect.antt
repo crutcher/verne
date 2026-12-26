@@ -1,0 +1,158 @@
+-- The subtype case of jl_type_intersection_with_env (rc1, subtype.c:6753–6773, 6875–6883).
+-- When a <: b the intersection is a itself. The environment comes from that same subtype test.
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+from julia.Known use AnyType, Tuple′
+from julia.State use Defs, Ref, Ty, Val, Vals, bottom, empty, every, gap, gave_up, more, named, only, tvar, typ, type, union, var, vararg, varargs
+from julia.Maps use same_ref
+from julia.Types use alike, any_free_val, lower, open_ty, same_ty, upper, var_ref
+from julia.Choice use PATIENCE, ask, fit, fits, is_any, is_below, is_bottom, is_kind, is_nominal, is_type_type, is_wrapper, leaf, misses
+from julia.Verbs use Do, definitions, give, stop, ◌>>=◌
+from julia.Rows use bool, fails, holds, svec
+from julia.Specific use apart
+
+-- A direct parameter of a nominal type is invariant. In Vector{T}, for example, this fixes T to the
+-- actual element type, even when it is abstract. Demand such a position in every arm of a union.
+abbrev pub in_slot : Ref → Vals → Bool
+in_slot r (more (typ (var v)) vs) = same_ref r (var_ref v) || in_slot r vs
+in_slot r (more x vs) = in_slot r vs
+in_slot r _ = false
+
+abbrev pub pinned_in : Ref → Ty → Bool
+pinned_in r (named n ps) = not (eqb n Tuple′) && in_slot r ps
+pinned_in r (every v t) = not (same_ref r (var_ref v)) && pinned_in r t
+pinned_in r (union s t) = pinned_in r s && pinned_in r t
+pinned_in r _ = false
+
+-- When the left side is itself a wrapper with a single parameter, open that
+-- wrapper before fitting. A parameter pinned to this very variable is recorded
+-- with the constrained bit (subtype.c:1613–1620,1892–1946). Other answers
+-- must be closed. Never discard the marker just because show.jl will unwrap it.
+abbrev pub parameter : Option Ref → Val → Option Val
+parameter (some r) (typ (var v)) = cond (same_ref r (var_ref v))
+  (some (svec (typ (var v) ∷ bool true ∷ []))) none
+parameter scope x = cond (any_free_val (λ r. true) [] x) none (some x)
+
+abbrev pub determined : Option Ref → Ty → List Val → Option (List Val)
+determined scope (every v t) (x ∷ xs) =
+  cond (is_bottom (lower v) && is_any (upper v) && pinned_in (var_ref v) t)
+    (elim (parameter scope x) [
+        some a ↦ elim (determined scope t xs) [ some more_ ↦ some (a ∷ more_) | none ↦ none ]
+      | none ↦ none
+      ]) none
+determined scope (every v t) [] = none
+determined scope t [] = some []
+determined scope t xs = none
+
+-- Require a single successful fit. In particular do not settle a choice between union arms by order.
+abbrev pub unique_fit : Defs → Option Ref → Ty → Ty → Option (List Val)
+unique_fit D scope a b = elim (fit (ask PATIENCE D) D [] a b) [
+    fits xs [] misses ↦ determined scope b xs
+  | _ ↦ none
+  ]
+
+abbrev pub intersection_env : Defs → Ty → Ty → Option (List Val)
+-- Intersecting two spellings of Type keeps the left binder, even with distinct variables.
+intersection_env D (every v (type (typ (var x)))) (every u (type (typ (var y)))) =
+  cond (is_type_type (every v (type (typ (var x))))
+      && is_type_type (every u (type (typ (var y)))))
+    (some (svec (typ (var v) ∷ bool true ∷ []) ∷ [])) none
+intersection_env D (every v (named n (more (typ (var p)) ps))) b =
+  let body = named n (more (typ (var p)) ps) in
+  let a = every v body in
+  cond (same_ref (var_ref v) (var_ref p) && is_wrapper [] a && not (open_ty [] a || open_ty [] b)
+      && elim (is_below D a b) [ holds ↦ true | _ ↦ false ])
+    (unique_fit D (some (var_ref v)) body b) none
+intersection_env D a b = cond (is_nominal a && not (open_ty [] b)) (unique_fit D none a b) none
+
+-- A type object cannot be a value of an ordinary nominal alias. Check every
+-- arm, since a kind, their common supertype Core.AnyType or a Type singleton may contain it.
+abbrev pub ordinary : Ty → Bool
+ordinary (named n ps) = not (is_any (named n ps) || alike AnyType (named n ps) || is_kind (named n ps))
+ordinary (every v t) = ordinary t
+ordinary (union a b) = ordinary a && ordinary b
+ordinary _ = false
+
+-- Even an abstract nominal type is disjoint from an unrelated branch.
+-- Require different heads before asking apart, so this does not rely on
+-- comparing the values of free parameters. The caller excludes every kind.
+abbrev pub other_branch : Defs → Ty → Ty → Bool
+other_branch D a (every v t) = other_branch D a t
+other_branch D a (union b c) = other_branch D a b && other_branch D a c
+other_branch D a (named n ps) = not (alike a (named n ps)) && apart D (is_below D) PATIENCE a (named n ps)
+other_branch D a (type x) = true
+other_branch D a _ = false
+
+-- make_typealiases (plural) also tries unrelated aliases. Check each arm separately.
+-- Ordinary concrete nominal types have no proper nonempty subtypes. Exclude kinds:
+-- a Type singleton can intersect a kind without the kind being below it.
+abbrev pub separate : Defs → Ty → Ty → Bool
+separate D (union a b) t = separate D a t && separate D b t
+separate D (type (typ x)) t = is_nominal x && ordinary t
+separate D a t =
+  ((is_nominal a || same_ty a (named Tuple′ empty)) && not (is_kind a) &&
+    cond (leaf D a) (apart D (is_below D) PATIENCE a t && elim (is_below D a t) [ fails ↦ true | _ ↦ false ])
+      (ordinary a && other_branch D a t))
+
+-- A fixed nominal alias has no binders. If it lies below a union, the
+-- second subtype check returns the alias itself (subtype.c:6777).
+abbrev pub fixed_part : Defs → Ty → Ty → Bool
+fixed_part D (union a b) t = is_nominal t && leaf D t && not (is_kind t || open_ty [] (union a b))
+  && elim (is_below D t (union a b)) [ holds ↦ true | _ ↦ false ]
+fixed_part D a t = false
+
+-- For a union of a non-type leaf and a Type singleton, intersecting with
+-- Type keeps just the singleton. rc1 skips the second subtype_env pass for
+-- Type and keeps its constrained variable (subtype.c:6827–6850).
+abbrev pub type_part : Defs → Ty → Ty → Ty → Option (Ty × List Val)
+type_part D x a (every v t) =
+  let b = every v t in cond (is_type_type b && is_nominal x && leaf D x && separate D a b)
+    (some (type (typ x), svec (typ (var v) ∷ bool true ∷ []) ∷ [])) none
+type_part D x a b = none
+
+abbrev pub partial_meet : Defs → Ty → Ty → Option (Ty × List Val)
+partial_meet D (union (type (typ x)) a) b = type_part D x a b
+partial_meet D (union a (type (typ x))) b = type_part D x a b
+partial_meet D a b = none
+
+-- F69 in the register records wrong subtype answers for chained lower
+-- bounds. These can hide inside nominal parameters as well as the outer
+-- binder. Do not rely on a successful fit or a failed subtype test there.
+abbrev mutual
+  pub safe_bounds : Ty → Bool
+  safe_bounds (named n ps) = safe_parameters ps
+  safe_bounds (union a b) = safe_bounds a && safe_bounds b
+  safe_bounds (every (tvar r x lo hi) t) = is_bottom lo && safe_bounds hi && safe_bounds t
+  safe_bounds (var (tvar r x lo hi)) = is_bottom lo && safe_bounds hi
+  safe_bounds (vararg t) = safe_bounds t
+  safe_bounds (varargs t n) = safe_bounds t && safe_value n
+  safe_bounds (type x) = safe_value x
+  safe_bounds (only x) = safe_value x
+  safe_bounds bottom = true
+
+  pub safe_value : Val → Bool
+  safe_value (typ t) = safe_bounds t
+  safe_value x = true
+
+  pub safe_parameters : Vals → Bool
+  safe_parameters empty = true
+  safe_parameters (more x xs) = safe_value x && safe_parameters xs
+  safe_parameters (gap xs) = safe_parameters xs
+
+abbrev pub intersection : Defs → Ty → Ty → Option (Ty × List Val)
+intersection D a b = cond (safe_bounds a && safe_bounds b) (elim (intersection_env D a b) [
+    some xs ↦ some (a, xs)
+  | none ↦ cond (fixed_part D a b) (some (b, []))
+      (cond (not (open_ty [] b) && separate D a b) (some (bottom, [])) (partial_meet D a b))
+  ]) none
+
+abbrev pub intersection_row : Ty → Ty → Do Val
+intersection_row a b = do
+  D ← definitions
+  elim (intersection D a b) [
+      some (t, xs) ↦ give (svec (typ t ∷ svec xs ∷ []))
+    | none ↦ stop (gave_up (bytes "jl_type_intersection_with_env: unknown overlap or parameters"))
+  ]

@@ -20,6 +20,7 @@ const METHODS = Set{Method}()       # the methods that it asked for
 
 # What a run asked: which method runs for these types, and what these names mean; and the methods whose code came from a generator. An image has to know.
 const QUESTIONS, ASKED, GENERATED = Base.IdSet{Any}(), Set{Tuple{Module,Symbol}}(), Base.IdSet{Method}()
+const DIRECTORIES = Base.IdSet{Module}()   # modules whose public names an image must carry in binding order
 # A type that still has a variable in it, as while `Vector{T} where T` is put together, is new each time. The question is then noted with its kind.
 closed(@nospecialize(p)) = p isa Type && Base.has_free_typevars(p) ? (Base.isType(p) ? typeof(p.parameters[1]) : Any) : p
 function question(@nospecialize(tt))
@@ -383,6 +384,9 @@ function foreign_call!(st, fr, s::Expr)
     roots = Any[value(fr, a) for a in s.args[6+n:end]]
     c = c_symbol(name)
     loan(:c_function, c)
+    c in (:jl_module_names, :jl_module_exports_p) && push!(DIRECTORIES, args[1])
+    # The row constructs this result type even when no Julia code looks up its name.
+    c === :jl_matching_methods && push!(ASKED, (Core, :MethodMatch))
     names_asked(args)
     c in (:jl_gf_invoke_lookup, :jl_gf_invoke_lookup_worlds, :jl_method_lookup_by_tt, :jl_matching_methods) && question(args[1])
     c === :jl_finalize_th && return call!(st, fr, P.finalize_object, args[2:2], fr.world)
