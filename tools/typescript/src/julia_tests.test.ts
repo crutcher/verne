@@ -37,6 +37,9 @@ import {
 
 const DATA = join(ROOT, "tools", "typescript", "src", "julia_tests_testdata");
 const shape = () => JSON.parse(readFileSync(join(DATA, "sample.json"), "utf8")) as FileShape;
+/** A test that starts Julia: bun's 5 s default is shorter than Julia's start on a loaded machine (L2-B29 failed so at load 137). */
+const JULIA_MS = 120_000;
+
 const sample = () => extract(shape(), readFileSync(join(DATA, "test", "sample.jl")), "Julia X");
 const byId = (xs: Extracted[]) => new Map(xs.map((x) => [x.id.replace("test/sample.jl:", ""), x]));
 /** A program's text after its header line. */
@@ -54,7 +57,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the fixture's shape is what th
   const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.exitCode).toBe(0);
   expect(JSON.parse(done.stdout.toString())).toEqual(shape());
-});
+}, JULIA_MS);
 
 test("a test with nothing but Base is the print of its value, in its testset's `let`", () => {
   const x = byId(sample()).get("8");
@@ -538,7 +541,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is
   const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.exitCode).toBe(0);
   expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")));
-});
+}, JULIA_MS);
 
 test("a test whose names come from an included helper file loads it from the tree; without the tree it is skipped", () => {
   const [needs, plain] = helped("../src/C");
@@ -562,7 +565,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the second include fixture's s
   const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.exitCode).toBe(0);
   expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "included.json"), "utf8")));
-});
+}, JULIA_MS);
 
 test("an include by joinpath(@__DIR__, …) loads its joined path; one inside an earlier testset doesn't hold back a later test", () => {
   const [joined, own, pkg] = included();
@@ -602,7 +605,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the imports fixture's shape is
   const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.exitCode).toBe(0);
   expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "imports.json"), "utf8")));
-});
+}, JULIA_MS);
 
 test("an `import` of the file's own module is setup for the name it binds, and brings the module", () => {
   const x = imports().get("13");
@@ -672,7 +675,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("every program of the imports f
     outs.push(`${id} ${done.exitCode} ${done.stdout.toString().split("\n")[0]}`);
   }
   expect(outs).toEqual(["13 0 true", "16 0 true", "22 0 true", "25 0 true", "30 0 true", "34 0 true", "39 0 true", "43 0 true", "46 0 true", "55 0 true", "58 0 true", "65 0 true"]);
-});
+}, JULIA_MS);
 
 test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helper runs in Julia from where programs are written (needs the reference Julia)", () => {
   const dir = join(ROOT, "build", "julia_tests_test", "programs");
@@ -683,7 +686,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helpe
   const [cmd = "", ...args] = juliaCommand(join(dir, "helped.jl"));
   const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.stdout.toString()).toBe("true\n4\n4\n");
-});
+}, JULIA_MS);
 
 test("Verne stopping at a Base name or a macro it lacks is a refusal; at the program's own name, a difference", () => {
   const julia: Outcome = { status: "ok", stdout: "true\n", timedOut: false };
