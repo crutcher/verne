@@ -22,9 +22,14 @@
  *   the conditions before it false, its own true;
  *   a `@testset … begin` becomes the `let` that Test makes of it, and a `@testset … for` its loop; a
  *   `begin` block adds nothing;
- * - the file's `using` and `import` lines are kept when a name the program needs is defined by none of
- *   the file, Base or Core (by Test, or by a package); and when the file `include`s a helper file
- *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree.
+ * - a `using` or `import` is setup for the names it binds (`using Dates`, `import .Mod: x as y`), and
+ *   reads the file's own module it names; a macro the file defines is setup for the statements that call
+ *   it; a name interpolated into a quote (`:($M.@m)`) is a use; `(c::T)(x) = …` is a method on calls of a
+ *   T, picked with T;
+ * - the file's other `using` and `import` lines are kept when a name the program needs is defined by none
+ *   of the file, Base or Core (by Test, or by a package); and when the file `include`s a helper file
+ *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree, also
+ *   when the program reads the helper's module by name (`X = Main.X`).
  * A name a loop or `let` binds hides the same name outside it. Too much setup is harmless, as Julia's
  * run of the program is the expectation; too little makes Julia fail, and the program is dropped.
  */
@@ -162,10 +167,12 @@ const stripInferred = (src: Buffer, s: number, e: number, inf: number[][] = []):
 
 const statementText = (src: Buffer, st: Stmt) => stripInferred(src, st.s, st.e, st.inf);
 
-/** Whether a statement may be setup: not a test, and not a block that holds tests. */
-/** Whether a statement may be setup: not a test, not a block that holds tests, and no tests buried in it but a helper function's. */
+/**
+ * Whether a statement may be setup: not a test, not a block that holds tests, and no tests buried in it but
+ * a helper function's. A `using` or `import` is, for the names it binds (`using Dates`, `import .Mod: x as y`).
+ */
 const isSetup = (st: Stmt) =>
-  !TEST_KINDS.has(st.k) && !CONTAINERS.has(st.k) && st.k !== "using" && st.k !== "include" && (st.buried === undefined || st.tests !== undefined);
+  !TEST_KINDS.has(st.k) && !CONTAINERS.has(st.k) && st.k !== "include" && (st.buried === undefined || st.tests !== undefined);
 
 /**
  * A helper function's text (#2551) with each of its tests `nothing`, but `t`, which is `lines`, indented
@@ -196,14 +203,19 @@ const intersects = (a: string[] | undefined, b: Set<string>) => (a ?? []).some((
 function pickInFrame(frame: Frame, needed: Set<string>, texts: Map<Stmt, string>): Stmt[] {
   const loop = frame.owner !== null && (frame.owner.k === "for" || frame.owner.k === "while");
   const candidates = frame.body.filter((st, i) => (isSetup(st) || texts.has(st)) && (i < frame.index || (loop && i > frame.index)));
+  // A statement after the test reaches it on the loop's next turn, by the names the loop doesn't bind
+  // anew: `f(T, shape)` after the test changes no `T` of `for T in …` that the next turn sees.
+  const fresh = new Set(loop ? (frame.owner?.def ?? []) : []);
+  const after = (st: Stmt) => frame.body.indexOf(st) > frame.index;
+  const reaches = (names: string[] | undefined, st: Stmt) => (names ?? []).some((n) => needed.has(n) && !(after(st) && fresh.has(n)));
   const picked = new Set<Stmt>();
   for (let grew = true; grew; ) {
     grew = false;
     for (const st of candidates) {
       if (picked.has(st)) continue;
       const wanted =
-        intersects(st.def, needed) ||
-        (st.k === "other" && intersects(st.mut, needed)) ||
+        reaches(st.def, st) ||
+        (st.k === "other" && reaches(st.mut, st)) ||
         (st.extends === true && intersects(st.use, needed)) ||
         (loop && st.ctl === true);
       if (!wanted) continue;
@@ -271,13 +283,25 @@ const includePath = (m: RegExpExecArray) => m[1] ?? [...(m[2] ?? "").matchAll(/"
  * directory's (`include` reads a path from the file's own directory).
  */
 const includes = (src: Buffer, frames: Frame[], path: string, tree: string) =>
+  includeMatches(src, frames).map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`)})`);
+
+/** The literal includes before the test, in any of its frames. */
+const includeMatches = (src: Buffer, frames: Frame[]) =>
   before(frames)
     .map((st) => INCLUDE.exec(unguarded(statementText(src, st))))
-    .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`)})`);
+    .filter((m): m is RegExpExecArray => m !== null);
 
-/** The `using`/`import` lines before the test, in any of its frames. */
-const usings = (src: Buffer, frames: Frame[]) => before(frames).filter((st) => st.k === "using").map((st) => statementText(src, st));
+/** The modules the helper files included before the test define, by the files' names: `OffsetArrays` for `testhelpers/OffsetArrays.jl`. */
+const includedModules = (src: Buffer, frames: Frame[]) => new Set(includeMatches(src, frames).map((m) => (includePath(m).split("/").pop() ?? "").replace(/\.jl$/, "")));
+
+/**
+ * The `using`/`import` lines before the test, in any of its frames, but those picked as setup and those
+ * of the file's own modules (`import .Mod: x`), which only setup can bring in.
+ */
+const usings = (src: Buffer, frames: Frame[], setup: Stmt[]) =>
+  before(frames)
+    .filter((st) => st.k === "using" && !setup.includes(st) && !/^\s*(?:using|import)\s+\.(?!Main\b)\w/.test(slice(src, st.s, st.e)))
+    .map((st) => statementText(src, st));
 
 /** The text of `@test ex kw=v…`'s call, with the keywords Test adds to it: `f(a, b; kw=v)`. */
 function withKeywords(src: Buffer, t: Stmt): string | null {
@@ -378,7 +402,9 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
    * A test inside a helper function (#2551): the program is the first statement after the function that
    * calls it, with its setup, the function among it; in the function's text this test is the program's
    * last lines, and each other test `nothing`. A function no statement calls keeps its tests skipped as
-   * `function`, as does one that holds a `@testset` (the reader gives no `tests` for it).
+   * `function`, as does one that holds a `@testset` (the reader gives no `tests` for it). A loop that
+   * calls such functions is a container (`for T in …, shape in …` calling `test_indexing(T, shape)`), so
+   * the call is a statement of its own inside the loop, and the other helpers' calls aren't its setup.
    */
   const fromCall = ({ id, t, def }: { id: string; t: Stmt; def: Stmt }): Extracted => {
     const base = { id, path: shape.path, line: t.line, kind: t.k };
@@ -388,7 +414,9 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     const last = lastLines(t);
     if (typeof last !== "string") return { ...base, ...last };
     const texts = new Map([[def, helperText(src, def, t, last)]]);
-    const done = program(base, t, site.frames, stripInferred(src, site.st.s, site.st.e, site.st.inf), new Set(site.st.use ?? []), [site.st], texts);
+    // What the test itself needs too, as the function's text holds it: a macro only the tests call.
+    const needed = new Set([...(site.st.use ?? []), ...(t.use ?? [])]);
+    const done = program(base, t, site.frames, stripInferred(src, site.st.s, site.st.e, site.st.inf), needed, [site.st], texts);
     return done.program !== undefined && !done.setup.includes(def) ? { ...base, skip: "function" } : done;
   };
 
@@ -430,11 +458,14 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     const ext = new Set(held.flatMap((x) => x.ext ?? []));
     const testNames = new Set(held.flatMap((x) => x.testnames ?? []));
     const macros = held.flatMap((x) => x.mac ?? []);
+    // A name of the module a helper file defines, read as the file's own (`X = Main.X` after its include).
+    const helperModules = includedModules(src, frames);
+    const readsHelper = held.some((x) => intersects(x.use, helperModules));
     let need: Need;
     let prelude: string[] = [];
-    if (ext.size > 0) {
-      const pkgs = usings(src, frames);
-      if ([...ext].every((n) => testNames.has(n))) {
+    if (ext.size > 0 || readsHelper) {
+      const pkgs = usings(src, frames, setup);
+      if (!readsHelper && [...ext].every((n) => testNames.has(n))) {
         need = "Test";
         prelude = ["using Test"];
       } else if (hasInclude(frames)) {
