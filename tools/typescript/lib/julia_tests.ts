@@ -591,7 +591,9 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     const macros = held.flatMap((x) => x.mac ?? []);
     // A name of the module a helper file defines, read as the file's own (`X = Main.X` after its include).
     const helperModules = includedModules(src, frames);
-    const readsHelper = held.some((x) => intersects(x.use, helperModules));
+    // Or what a helper file defines in `Main` itself, read through `using .Main: TSlow` (test/reinterpretarray.jl).
+    const readsHelper =
+      held.some((x) => intersects(x.use, helperModules)) || setup.some((x) => x.k === "using" && /^\s*(?:using|import)\s+\.Main\s*:/.test(slice(src, x.s, x.e)));
     let need: Need;
     let prelude: string[] = [];
     if (ext.size > 0 || readsHelper) {

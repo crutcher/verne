@@ -270,7 +270,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115, 122, 125, 128, 138]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115, 122, 125, 128, 138, 144]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -408,7 +408,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["37", "3", "8", "6", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["38", "3", "8", "6", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)
@@ -705,6 +705,19 @@ test("a module's `using ..Test` is `using Test` in the program, which runs in Ma
 test("a module that holds tests is setup for a later test that reads it, with its tests `nothing`", () => {
   const program = byId(sample()).get("93")?.program ?? "";
   expect(program.split("\n").slice(1, 6)).toEqual(["using Test", "module Inner", "    using ..Test", "    nothing", "end"]);
+});
+
+test("a macro's code calls what it quotes: the function it names comes with the macro", () => {
+  const x = byId(sample()).get("144");
+  expect(body(x)?.split("\n").slice(0, 2)).toEqual(["quoted_helper(x) = x + 1", "macro callsquoted(x)"]);
+});
+
+test("a `using .Main: X` picked as setup reads what a helper file defines in Main: the program loads it", () => {
+  const x = included()[6];
+  expect(x?.need).toBe("included");
+  const lines = x?.program?.split("\n") ?? [];
+  expect(lines).toContain('include("../src/C/test/testhelpers/InMain.jl")');
+  expect(lines.indexOf("using .Main: thrice")).toBeGreaterThan(lines.indexOf('include("../src/C/test/testhelpers/InMain.jl")'));
 });
 
 test("a `using .X` of an included helper's module is kept, after the load", () => {

@@ -35,3 +35,8 @@ end
 end
 using .Helper
 @test twice(5) == 10
+# A helper that defines its names in Main itself, read through `using .Main: X`, as
+# test/reinterpretarray.jl reads arrayindexingtypes.jl's `TSlow`.
+isdefined(Main, :thrice) || @eval Main include("testhelpers/InMain.jl")
+using .Main: thrice
+@test thrice(2) == 6
