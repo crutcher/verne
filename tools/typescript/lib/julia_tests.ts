@@ -30,7 +30,8 @@
  *   of the file, Base or Core (by Test, or by a package); and when the file `include`s a helper file
  *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree, also
  *   when the program reads the helper's module by name (`X = Main.X`).
- * A name a loop or `let` binds hides the same name outside it. Too much setup is harmless, as Julia's
+ * A `@__DIR__` in the program is the test file's directory in the exported tree. A name a loop or `let`
+ * binds hides the same name outside it. Too much setup is harmless, as Julia's
  * run of the program is the expectation; too little makes Julia fail, and the program is dropped.
  */
 
@@ -359,6 +360,15 @@ export function testLines(program: string, own: string): { test?: [number, numbe
   return {};
 }
 
+/**
+ * `text` with each `@__DIR__` the test file's directory in the exported tree, as the program's own
+ * directory sees it: `module IRUtils include(joinpath(@__DIR__, "../Compiler/test/irutils.jl")) end`
+ * loads from the tree, not from beside the program. `tree` is the tree's path from the program's
+ * directory, `path` the test file's.
+ */
+export const atTestDir = (text: string, tree: string, path: string): string =>
+  text.replaceAll("@__DIR__", `joinpath(@__DIR__, ${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}`)})`);
+
 /** The header comment every program starts with. */
 export function header(id: string, kind: string, source: string): string {
   return `# ${kind === "throws" ? "@test_throws" : "@test"} at ${id} of ${source}, extracted by tools/typescript/src/julia_tests.ts (#2551)`;
@@ -503,7 +513,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     else if (frames.some((f) => f.owner !== null && f.how === "wrap")) need = "wrapped";
     else need = "literal";
     const globals = [...new Set([...held.flatMap((x) => x.glob ?? []), ...(need === "included" ? ["include"] : [])])].sort();
-    const text_ = [header(base.id, st.k, source), ...prelude, text, ""].join("\n");
+    const text_ = [header(base.id, st.k, source), ...prelude, tree === undefined ? text : atTestDir(text, tree, shape.path), ""].join("\n");
     return { ...base, need, program: text_, globals, setup, ...testLines(text_, own) };
   };
 
