@@ -348,3 +348,140 @@ samples("malformed") do k, rng
     @assert v isa Bool
     emit("answer " * raw(c), string(v))
 end
+
+# The scalar copy fails at the first destination index.
+# Keep the failed destinations alive. Compare header and Memory
+# identity separately, since every vector here has the same contents.
+let headers = Base.IdSet{Vector{Int64}}(), stores = Base.IdSet{Memory{Int64}}()
+    samples("stack") do k, rng
+        n = k <= length(edges) ? edges[k] : rand(rng, Int)
+        err = try
+            stack(n)
+        catch e
+            e
+        end
+        @assert err isa BoundsError && err.a isa Vector{Int64} && isempty(err.a)
+        @assert err.i === (1,)
+        @assert !(err.a in headers)
+        push!(headers, err.a)
+        push!(stores, err.a.ref.mem)
+        emit("answer " * word(n), only(err.i))
+    end
+    isempty(headers) || println("stack distinct headers ", length(headers), ", distinct stores ", length(stores))
+end
+
+# Use repeated members to reach the end as well as mismatches at either end.
+samples("issubset") do k, rng
+    b = k <= length(edges) ? edges[k] : rand(rng, Int)
+    n = k <= 3 ? k-1 : k % 97 == 0 ? 71 : rand(rng, 1:55)
+    data, a = window(rng, n, rand(rng, 0:4), rand(rng, 1:4))
+    if k % 5 != 0
+        fill!(a, b)
+        if n > 0 && k % 4 != 0
+            a[k % 4 == 1 ? 1 : k % 4 == 2 ? n : rand(rng, 1:n)] = ~b
+        end
+    end
+    old = copy(data)
+    v = issubset(a, b)
+    @assert v === (count(==(b), a) == n) && data == old
+    emit("answer " * vector_text(a) * " " * word(b), v)
+end
+
+# Pair every signed edge with every other edge. On each side of the
+# early-return and correction thresholds also take adjacent integers.
+const legs = [(x, y) for x in edges for y in edges]
+for x in (1, 2^26, 2^27, 2^52, 2^62, typemax(Int))
+    for y in (round(Int, x * sqrt(eps()/2)), round(Int, x / sqrt(3.0)))
+        for d in -2:2
+            push!(legs, (x, y+d), (y+d, -x))
+        end
+    end
+end
+# The edge grid and neighbouring thresholds overlap at small legs.
+unique!(legs)
+samples("hypot") do k, rng
+    x, y = k <= length(legs) ? legs[k] :
+        k <= 500 ? (rand(rng, Int), rand(rng, -2^37:2^37)) : (rand(rng, Int), rand(rng, Int))
+    v = hypot(x, y)
+    @assert v isa Float64 && isfinite(v) && !signbit(v)
+    emit("answer " * word(x) * " " * word(y), bits(v))
+end
+
+samples("extrema") do k, rng
+    n = k <= length(sizes) ? sizes[k] : rand(rng, 2:50)
+    data, a = window(rng, n, rand(rng, 0:4), rand(rng, 1:4))
+    if n > 0
+        a[1] = edges[mod1(k, length(edges))]
+        k % 5 == 0 && fill!(a, k <= length(sizes) ? a[1] : rand(rng, Int))
+        if n > 1000
+            a[1] = typemax(Int)
+            a[end] = typemin(Int)
+        end
+    end
+    old = copy(data)
+    v = try
+        extrema(a)
+    catch err
+        err
+    end
+    @assert old == data
+    if isempty(a)
+        @assert v isa ArgumentError
+        emit("answer []", "none")
+    else
+        ordered = sort(a)
+        @assert v === (first(ordered), last(ordered))
+        emit("answer " * vector_text(a), "some (" * word(v[1]) * ", " * word(v[2]) * ")")
+    end
+end
+
+samples("all") do k, rng
+    n = k <= length(edges) ? edges[k] : rand(rng, Int)
+    size = k % 11 == 0 ? 0 : k % 5 == 0 ? 1 : rand(rng, 2:40)
+    data, a = window(rng, size, rand(rng, 0:4), rand(rng, 1:4))
+    isempty(a) || (a[1] = k <= 2 * length(edges) ? edges[mod1(k, length(edges))] : rand(rng, Int))
+    old = copy(data)
+    value = try
+        all(n, a)
+    catch err
+        err
+    end
+    @assert old == data
+    expr = "answer " * word(n) * " " * vector_text(a)
+    if isempty(a)
+        @assert value === true
+        emit(expr, "none")
+    else
+        @assert value isa MethodError && value.f === n && value.args === (a[1],)
+        emit(expr, "some (" * word(value.f) * ", " * word(only(value.args)) * ")")
+    end
+end
+
+samples("maximum") do k, rng
+    c = character(k, rng)
+    v = maximum(c)
+    @assert v isa Char && v === c
+    emit("answer " * raw(c), raw(v))
+end
+
+samples("issorted") do k, rng
+    n = k <= 4 ? k - 1 : k % 100 == 0 ? 128 : rand(rng, 4:48)
+    data, a = window(rng, n, rand(rng, 0:4), rand(rng, 1:4))
+    if n > 0
+        a[1] = edges[mod1(k, length(edges))]
+        if k % 8 == 0
+            fill!(a, rand(rng, Int))
+        elseif k % 5 != 0
+            sort!(a)
+            if n >= 2 && k % 4 < 2
+                j = k % 2 == 0 ? 1 : n-1
+                a[j], a[j+1] = typemax(Int), typemin(Int)
+            end
+        end
+    end
+    old = copy(data)
+    reference = sort(a)
+    v = issorted(a)
+    @assert data == old && v === (a == reference)
+    emit("answer " * vector_text(a), v)
+end

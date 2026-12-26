@@ -63,8 +63,8 @@ const caller = () => local() ? apply("grown", "w") : "w";
 
 // Replace just the numeric payloads of slots and live SSA cells by variables.
 // A tuple (including the iterator's state) may contain several such payloads.
-type Head = { pc: number; slots: T[]; live: T[]; nums: string[]; loose: string[]; def: string; tree?: Tree };
-const found = new Map<number, Head>();
+type Head = { pc: number; key: string; slots: T[]; live: T[]; nums: string[]; loose: string[]; def: string; tree?: Tree };
+const found = new Map<string, Head>();
 const firstVisit = Symbol();
 function fields(t: T, stem: string, nums: string[], actual?: T): string {
   if (t.op === "bits") {
@@ -84,8 +84,18 @@ const addresses = () => box || vec ? refNames : [];
 const atParams = (h: Head) => terms(group(h.nums, "ℕ"), group(h.loose, "Cell"), `(c : Cells ${N})`);
 const atVars = (h: Head) => terms(...h.nums, ...h.loose, "c");
 function register(pc: number, slots: T[], live: T[]) {
-  if (found.has(pc)) return;
-  const h: Head = { pc, slots, live, nums: [], loose: [], def: "" };
+  // The iterator slot at a loop head can hold either a pair or nothing.
+  // Compare the same fields that the frame abstraction keeps fixed. A
+  // loose slot in an existing head already accepts any cell.
+  const same = (t: T, u: T) => fields(t, "_", []) === fields(u, "_", []);
+  const variants = [...found.values()].filter(h => h.pc === pc);
+  for (const h of variants) {
+    if (h.slots.length === slots.length && h.live.length === live.length &&
+        h.slots.every((t, j) => t.op === "none" || same(t, slots[j]!)) &&
+        h.live.every((t, j) => same(t, live[j]!))) return h;
+  }
+  const key = variants.length ? pc + "_" + (variants.length + 1) : String(pc);
+  const h: Head = { pc, key, slots, live, nums: [], loose: [], def: "" };
   const vals = slots.map((slot, n) => {
     const key = label(n) + (n + 1);
     if (slot.op === "none") { h.loose.push(key); return key; }
@@ -97,9 +107,10 @@ function register(pc: number, slots: T[], live: T[]) {
   for (let k = last; k >= 1; k--)
     cs = `(${keepers[keep.indexOf(k)] ?? "c" + ".1".repeat(k - 1) + ".0"}, ${cs})`;
   const refs = addresses();
-  h.def = `abbrev pub at${pc} : ${terms("(w : Rest)", group(refs, "Ref"), atParams(h))} → State
-at${pc} ${terms("w", ...refs, atVars(h))} = state_at ${specialized ? "(specialized w)" : "w"} (${method}) ${pc} ${list(vals)} (cells ${N} ${cs})\n`;
-  found.set(pc, h);
+  h.def = `abbrev pub at${key} : ${terms("(w : Rest)", group(refs, "Ref"), atParams(h))} → State
+at${key} ${terms("w", ...refs, atVars(h))} = state_at ${specialized ? "(specialized w)" : "w"} (${method}) ${pc} ${list(vals)} (cells ${N} ${cs})\n`;
+  found.set(key, h);
+  return h;
 }
 
 type Memory = History & { heap: string; has: string; right?: string };
@@ -117,7 +128,7 @@ type Tree = { moves: number; end: End };
 type End =
   | { kind: "test"; id: number; cond: string; yes: Tree; no: Tree; input?: (main: boolean) => string }
   | { kind: "read"; after: (s: string) => string; proof: (s: string) => string; next: Tree }
-  | { kind: "jump"; to: number; nums: string[]; loose: string[]; mem: Memory }
+  | { kind: "jump"; to: string; nums: string[]; loose: string[]; mem: Memory }
   | { kind: "exit"; answer: string; mem: Memory; depth?: number };
 
 const substitute = (s: string, c: Context) => s.replace(/\b\w+\b/g, k => c.bind.get(k) ?? k);
@@ -299,17 +310,17 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
         });
     }
     case "jump": {
-      const to = Number(x.op), slots = items(y), live = items(z);
-      register(to, slots, live);
+      const pc = Number(x.op), slots = items(y), live = items(z);
+      const h = register(pc, slots, live);
       if (loopOnly && !c.root) throw firstVisit;
-      const h = found.get(to)!, nums: string[] = [], loose: string[] = [];
+      const nums: string[] = [], loose: string[] = [];
       h.slots.forEach((slot, i) => {
         const actual = slots[i]!;
         if (slot.op === "none") loose.push(substitute(show(nice(actual), true), c));
         else fields(slot, "", nums, actual);
       });
       h.live.forEach((cell, i) => fields(cell, "", nums, live[i]!));
-      return { moves, end: { kind: "jump", to, nums: nums.map(v => substitute(v, c)), loose, mem: m } };
+      return { moves, end: { kind: "jump", to: h.key, nums: nums.map(v => substitute(v, c)), loose, mem: m } };
     }
     case "result": {
       let answer: string;
@@ -343,8 +354,15 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       const ref = values?.args[0];
       const j = refNames.indexOf(ref?.args[1]?.op ?? "");
       const tuple = values?.args[1]?.args[0];
-      if (!vec || j < 0 || !tuple || shape(y.args[0]!) !== "named(56,empty)")
-        fail("only thrown Int64 values and vector bounds errors have exception proofs");
+      if (!vec || j < 0 || !tuple || shape(y.args[0]!) !== "named(56,empty)") {
+        // A self-contained exception needs no new decoding rule. Keep
+        // its type and fields, including values read from the input.
+        if (y.op !== "struct" || /\b(ref|item|ptr|start|sym)\(/.test(shape(y)))
+          fail("exception needs a word, a vector bounds error or a self-contained struct");
+        outcomes.add("raised_value");
+        return { moves, end: { kind: "exit", mem: m, depth: Number(x.op),
+          answer: "raised_value " + substitute(show(nice(y), true), c) } };
+      }
       const scalar = tuple.op === "bits";
       const index = substitute(word(scalar ? tuple : tuple.args[1]!.args[0]!), c);
       const which = (scalar ? "scalar_" : "bounds_") + names[j];
@@ -387,7 +405,7 @@ function discover(): Tree | undefined {
   for (const h of found.values()) {
     h.tree = explore({
       depth: wrapper?.depth ?? 1, root: h, bind: new Map(), facts: new Map(),
-      state: terms(`at${h.pc} (${wrapper?.probe ?? "record w { below = [] }"})`, ...addresses(), atVars(h)),
+      state: terms(`at${h.key} (${wrapper?.probe ?? "record w { below = [] }"})`, ...addresses(), atVars(h)),
       mem: { heap: "heap", value: vec ? "xs" : box ? "r" : "past", right: "zs", has: "holds" },
     });
   }
@@ -426,7 +444,7 @@ function answerDef() {
   if (!objectMode()) return "";
   return `pub data Answer : Type 0 where
   returned : ${history ? "ℕ → List Change" : vectorReturn ? "List ℕ" : (returnType ?? "ℕ") + (box ? " → ℕ" : writes ? " → List ℕ" : "")} → ${dual ? "List ℕ → " : ""}Answer
-${[...outcomes].map(k => `  ${k} : ℕ → ${history ? "List Change → " : box ? "ℕ → " : writes ? "List ℕ → " : ""}${dual ? "List ℕ → " : ""}Answer\n`).join("")}`;
+${[...outcomes].map(k => `  ${k} : ${k === "raised_value" ? "Val" : "ℕ"} → ${history ? "List Change → " : box ? "ℕ → " : writes ? "List ℕ → " : ""}${dual ? "List ℕ → " : ""}Answer\n`).join("")}`;
 }
 function postDef() {
   const arg = history ? "returned n log" : box ? "returned n last" : vectorReturn ? "returned out" : writes ? "returned n out" : objectMode() ? "returned n" : "out";
@@ -434,7 +452,7 @@ function postDef() {
   return `abbrev pub Post : ${terms("(w : Rest) (g : Frame)", locations(), dual ? "(same : Bool)" : "")} → ${type()} → State → Type 0
 Post ${postArgs()} ${objectMode() ? `(${arg}${dual ? " other" : ""})` : arg} s = ${output(`s ≡ got_back ${outRest()} g ${val}`)}
 ${[...outcomes].map(k =>
-    `Post ${postArgs()} (${k} j${history ? " log" : box ? " last" : dual ? " out other" : writes ? " out" : ""}) s = ${output(`Throws image ${outRest()} g ${k === "thrown" ? "(i j)" : `(${k.split("_")[0]}_error ${k.slice(-1)}.front.p j)`} s`)}\n`
+    `Post ${postArgs()} (${k} j${history ? " log" : box ? " last" : dual ? " out other" : writes ? " out" : ""}) s = ${output(`Throws image ${outRest()} g ${k === "raised_value" ? "j" : k === "thrown" ? "(i j)" : `(${k.split("_")[0]}_error ${k.slice(-1)}.front.p j)`} s`)}\n`
   ).join("")}`;
 }
 const heapArg = (heap: string) => mutates() ? heap : "w.heap";
@@ -443,7 +461,7 @@ function at(h: Head, mem: Memory, vars: string) {
   if (history) w = apply("resources", w, apply("replay", "w", mem.value));
   if (local()) w = apply("grown", w);
   if (mutates()) w = apply("with_heap", mem.heap, w);
-  return apply(`at${h.pc}`, w, ...refs(), vars);
+  return apply(`at${h.key}`, w, ...refs(), vars);
 }
 function proofHead(h: Head, mem: Memory, vars: string) {
   return terms(vars, box || vec || history ? mem.value : "", dual ? mem.right! : "", mutates() ? mem.heap : "", box || vec ? mem.has : "");
@@ -487,7 +505,7 @@ ${branch(false)}
       const h = found.get(e.to)!;
       const vars = terms(...e.nums, ...e.loose, `(vals_of ${N} (moved ${node.moves} ${s}))`);
       const elapsed = terms(`ticks${e.to}`, fuel, ...e.nums, contents(e.mem.value, e.mem.right));
-      return step(at(h, e.mem, vars), "refl", elapsed, `path${h.pc} ${fuel} ${proofArgs()} ${proofHead(h, e.mem, vars)} z ${hyp}`);
+      return step(at(h, e.mem, vars), "refl", elapsed, `path${h.key} ${fuel} ${proofArgs()} ${proofHead(h, e.mem, vars)} z ${hyp}`);
     }
     case "exit": {
       const last = e.depth ? `(upto ${e.depth} (task_of (moved ${node.moves} ${s})).stack, refl, refl, refl)` : "refl";
@@ -501,12 +519,12 @@ function fromProof(h: Head, exact: boolean) {
   const view = history ? "(past : List Change)" : box || vec ? terms(group(dual ? [v, "zs"] : [v], vec ? "List ℕ" : "ℕ"), mutates() ? "(heap : Map Obj)" : "", `(holds : ${invariant(v, heapArg("heap"))})`) : "";
   const start = at(h, m, atVars(h)), vars = terms(proofArgs(), proofHead(h, m, atVars(h)));
   const logical = terms("f", ...h.nums, contents(v));
-  const args = `(f : ℕ) ${terms(proofEnv(), atParams(h), view)} (z : ${type()})\n    → from${h.pc} ${logical} ≡ some z →`;
-  if (!exact) return `pub from${h.pc}_is : ${args} Runs ${post()} z ${start}
-from${h.pc}_is f ${vars} z eq = (ticks${h.pc} ${logical}, path${h.pc} f ${vars} z eq)\n`;
-  return `pub path${h.pc} : ${args} ${post()} z (moved (ticks${h.pc} ${logical}) ${start})
-path${h.pc} zero ${vars} z eq = empty_case z eq
-path${h.pc} (suc f) ${vars} z eq =
+  const args = `(f : ℕ) ${terms(proofEnv(), atParams(h), view)} (z : ${type()})\n    → from${h.key} ${logical} ≡ some z →`;
+  if (!exact) return `pub from${h.key}_is : ${args} Runs ${post()} z ${start}
+from${h.key}_is f ${vars} z eq = (ticks${h.key} ${logical}, path${h.key} f ${vars} z eq)\n`;
+  return `pub path${h.key} : ${args} ${post()} z (moved (ticks${h.key} ${logical}) ${start})
+path${h.key} zero ${vars} z eq = empty_case z eq
+path${h.key} (suc f) ${vars} z eq =
   ${vec && !writes ? "let heap = w.heap in\n  " : ""}let state′0 = ${start} in
 ${indent(follow(h.tree!, "f"))}\n`;
 }
@@ -541,10 +559,10 @@ function trackWord(node: Tree, debt: boolean, j = 0): string {
 function converse(entry: Tree, all: Head[]) {
   const start = "launched";
   const proofs = all.map(h => {
-    const vars = atVars(h), state = `(at${h.pc} world ${vars})`;
-    return `loop${h.pc} : (k : ℕ) ${atParams(h)} → R.Tracks k (from${h.pc} k ${h.nums.join(" ")}) ${state}
-loop${h.pc} zero ${vars} = R.dry ${state} refl
-loop${h.pc} (suc k) ${vars} =
+    const vars = atVars(h), state = `(at${h.key} world ${vars})`;
+    return `loop${h.key} : (k : ℕ) ${atParams(h)} → R.Tracks k (from${h.key} k ${h.nums.join(" ")}) ${state}
+loop${h.key} zero ${vars} = R.dry ${state} refl
+loop${h.key} (suc k) ${vars} =
   let u0 = ${state} in
 ${indent(trackWord(h.tree!, true))}\n`;
   });
@@ -580,7 +598,7 @@ function build() {
   const machine = objectMode() ? `Runs ${post()} z` : "Back w g z";
   const equations = (count: boolean) => block(all.map(h => {
     const vars = terms(...h.nums, contents(current()));
-    const name = (count ? "ticks" : "from") + h.pc;
+    const name = (count ? "ticks" : "from") + h.key;
     return `${all.length > 1 ? "" : "abbrev "}pub ${name} : ℕ → ${logicalParams(h)} → ${count ? "ℕ" : "Option " + type()}
 ${name} zero ${vars} = ${count ? "0" : "none"}
 ${name} (suc f) ${vars} = ${count ? cost(h.tree!, "f") : plain(h.tree!, "f")}\n`;
@@ -623,4 +641,4 @@ ${objectMode() || installed.size ? "" : "\n" + converse(entry, all)}`;
 }
 let writes = false;
 generate(job.cuts || job.calls ? prefixes : build);
-console.log(`${fun}: ${N} statements, ${found.size} loop(s), ${questions} questions, checked in ${((performance.now() - began) / 1000).toFixed(1)} s`);
+console.log(`${fun}: ${N} statements, ${found.size} loop head(s), ${questions} questions, checked in ${((performance.now() - began) / 1000).toFixed(1)} s`);

@@ -1,7 +1,7 @@
 # The first seven Base calls with unknown inputs
 
-See [the next seven](SECOND.md) for methods 8–14 and the commands to
-regenerate the other images.
+See [the next seven](SECOND.md) for methods 8–14 and [the last seven](THIRD.md)
+for 15–21. Each page gives the commands to rebuild its images.
 
 These are the methods in draw order. Each Julia file supplies paths to
 the exporter. The claims are about arbitrary inputs of the indicated
@@ -57,7 +57,7 @@ distinct argument expressions within each method and writes one closed
 equality per case in scratch space. AnTT compares the value or failure tag
 with the independent `answer` by reduction. Julia separately checks selected
 storage effects and exception classes in [check.jl](check.jl).
-Pass a basename such as `minus` for one set, or omit it for all fourteen.
+Pass a basename such as `minus` for one set, or omit it for all 21.
 The proofs concern calls in the exported model. They leave export,
 inference and agreement with rc1 beyond the samples unchecked.
 

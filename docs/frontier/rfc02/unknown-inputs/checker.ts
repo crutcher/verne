@@ -81,7 +81,7 @@ export function query(body: string, raw = false): [number, T, number] {
 // in a machine lemma when replaying its moves.
 function unfold(body: string) {
   const used = operators.filter(w => body.includes(w + " "));
-  if (body.includes("pub measured")) return body.replace(/^( *)(path[0-9]+ zero |measured f |loop[0-9]+ zero |tracks k =)/gm, (_, pad, key) => pad + "unfolding " + [...used, "up", "below_zero"].join(" ") + "\n" + pad + key);
+  if (body.includes("pub measured")) return body.replace(/^( *)(path[0-9_]+ zero |measured f |loop[0-9_]+ zero |tracks k =)/gm, (_, pad, key) => pad + "unfolding " + [...used, "up", "below_zero"].join(" ") + "\n" + pad + key);
   return body.replace(/^ *(?:pub )?\w+ : .*$/gm, line => {
     const open = operators.filter(w => line.includes(w + " "));
     if (!open.length) return line;

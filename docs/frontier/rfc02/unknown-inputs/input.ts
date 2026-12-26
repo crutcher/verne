@@ -6,9 +6,11 @@ import { fail, parse, type T, shape } from "./terms";
 
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
-  options: { image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, "loop-only": { type: "boolean" } },
+  options: { image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, bind: { type: "string" }, "loop-only": { type: "boolean" } },
 });
 export const replay = values.replay;
+export const bindings = values.bind;
+if (bindings !== undefined && !replay) fail("--bind requires --replay");
 export const loopOnly = values["loop-only"];
 export const windowed = values.window;
 export const fun = positionals[0]!;
@@ -99,12 +101,12 @@ for (const arg of parameters) {
   const name = names.has(stem + "0") ? stem + (args.length + 1) + "0" : stem + "0";
   names.add(name);
   const sequence = /^union\(Tuple,every\((#s[0-9]+#[0-9]+),named\(AbstractArray′,more\(typ\(var\(\1\)\),more\(bits\(Int64,1\),empty\)\)\)\)\)$/.test(shape(arg));
-  if (arg.op === "Bool" || (["Any", "var", "Integer", "Real"].includes(arg.op) && job.types?.[args.length] === "Bool"))
+  if (arg.op === "Bool" || (["Any", "var", "Integer", "Real", "Number"].includes(arg.op) && job.types?.[args.length] === "Bool"))
     args.push({ kind: "bool", name });
   else if (arg.op === "Char" || (["Any", "var", "AbstractChar"].includes(arg.op) && job.types?.[args.length] === "Char"))
     args.push({ kind: "char", name });
   else if ((sequence || ["Any", "var", "Array", "AbstractArray"].includes(arg.op)) && job.types?.[args.length] === "Vector{Int}") args.push({ kind: "vec", name });
-  else if (["Int64", "Any", "Integer", "Real", "var"].includes(arg.op) || shape(arg) === "union(Int128,union(Int64,union(UInt128,UInt64)))") args.push({ kind: "word", name });
+  else if (["Int64", "Any", "Integer", "Real", "Number", "var"].includes(arg.op) || shape(arg) === "union(Int128,union(Int64,union(UInt128,UInt64)))") args.push({ kind: "word", name });
   else if (["AbstractVector", "Vector", "Vector⟨Int64⟩", "named(Array′,more(typ(Int64),more(bits(Int64,1),empty)))", "named(Array′,more(typ(var(T)),more(bits(Int64,1),empty)))",
             "named(AbstractArray′,more(typ(var(T)),more(typ(var(N)),empty)))"].includes(shape(arg).replace(/#\d+/g, "")))
     args.push({ kind: "vec", name });

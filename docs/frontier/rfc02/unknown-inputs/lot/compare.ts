@@ -22,6 +22,13 @@ const names: Record<string, string> = {
   argmax: "LotArgmax",
   charadd: "LotCharadd",
   malformed: "LotMalformed",
+  stack: "LotStack",
+  issubset: "LotIssubset",
+  hypot: "LotHypot",
+  extrema: "LotExtrema",
+  all: "LotAll",
+  maximum: "LotMaximum",
+  issorted: "LotIssorted",
 };
 const selected = process.argv.length > 2 ? process.argv.slice(2) : Object.keys(names);
 prepareProject();

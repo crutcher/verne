@@ -1,9 +1,12 @@
 // Use --types to specialize a generic method in a standalone image, e.g. Bool,Int.
 // List the actual arguments of a Vararg method, including zero trailing arguments.
 // The term reader handles both prefix and infix arithmetic in probes.
-// Real, like Integer, specializes to Int64 for this command.
+// A thrown struct without references can pass through the proof as a Val.
+// Number, Real and Integer specialize to Int64 for this command.
 // Vector loops accept --loop FUNCTION:LINE (matched by name and arity) and --window for a nonzero Memory offset.
+// A loop head can have several checked layouts, such as an iterator pair and nothing.
 // With --loop-only the caller supplies the proof up to the first visit.
+// --replay Proof --bind Old=New,... checks the same proof with other module imports.
 // Keep a refusal on one line. TRACE includes the normal forms and checker diagnostic.
 try {
   const args = process.argv.slice(2);

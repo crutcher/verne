@@ -6,10 +6,11 @@ a loop head. `flatten.ts` asks AnTT for these stops, follows the branches and
 writes a function on words and lists. Its proof replays the definition. A mistake
 in a jump, heap update or move count has to survive that check.
 
-The [first seven methods drawn from Base](lot/README.md) and
-[the next seven](lot/SECOND.md) have separate images, statements,
-path probes and comparisons with Julia. They include calls the generator
-cannot handle yet. Run the lot commands separately from `--all`.
+The [first seven methods drawn from Base](lot/README.md),
+[the next seven](lot/SECOND.md) and [the last seven](lot/THIRD.md)
+have separate images, statements, path probes and comparisons with
+Julia. They include calls the generator cannot handle yet. Run the lot
+commands separately from `--all`.
 
 ## Run it
 
@@ -45,12 +46,16 @@ function has several bodies in that file. This mode checks just the output modul
 For a vector wrapper whose loop lives in another method in the same file,
 add `--loop FUNCTION:LINE`. The scan enters that helper before looking for
 back edges. The proof checks the wrapper, the loop and the caller return.
+A loop header can have several layouts. The first uses its statement
+number, such as `from22`. Later ones add a suffix such as `from22_2`.
+Each has its own proof. They spend the same fuel on entry.
 For one fixed-size vector, `--window` uses [Windows](src/Windows.antt)
 with a capacity bound and arbitrary unused cells before and after the data.
 Only the physical addresses in the replay change.
 Use `--types 'Vector{Int},Vector{Int}'` to select vector arguments for a
 generic two-argument signature. In standalone image mode, `--types` also
-accepts `Int`, `Bool` and `Char`. Give the actual argument list for
+accepts `Int`, `Bool` and `Char`. For a `Number` parameter, select `Int` or
+`Bool` (the default is `Int`). Give the actual argument list for
 a Vararg method. For an operator starting with a dash,
 put the options first and the name and module after `--`.
 
@@ -61,6 +66,11 @@ object. For a vector loop, `--loop-only` checks the loop from its head
 and leaves entry and early returns to the caller. For a scalar word
 loop, `--replay Module` reuses the equations from a generated module
 and checks the machine proof again in the selected image.
+For a proof with the image and operations supplied by other modules, use
+`--replay Proof --bind Old=New,Another=Replacement`. This copies the proof,
+changing only the specified imports from this library. AnTT checks every
+move again. Check the final theorem against the intended public statement,
+as the import list alone does not determine which call the proof covers.
 
 ## Add a function
 
@@ -125,7 +135,8 @@ formerly called `S.l3_path_st` is now two steps of 7 and 17 moves inside
   [Both](src/Both.antt) allows either identical descriptors or separate storage.
   Writing through either argument preserves the spare cells and all other
   lookups. [Examples](src/Examples.antt) includes aliasing, short vectors and
-  a partially written destination. A bounds error or a thrown word stops
+  a partially written destination. A bounds error, a thrown word or a
+  self-contained exception struct (including MethodError) stops
   immediately before unwinding. The caller may have a handler.
 
 These statements concern quiet execution in the exported image at its final
