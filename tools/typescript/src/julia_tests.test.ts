@@ -25,6 +25,7 @@ import {
   parseBlockers,
   parseRegistry,
   statusOf,
+  textUpTo,
   survey,
   tally,
   type Verdict,
@@ -147,6 +148,15 @@ test("a package name in a loop's header keeps the `using` lines", () => {
   expect(body(x)).toBe(`using Random\nfor c in (pi, length(randstring(4)))\n${cmp(1, "operand_1 > operand_2", "c", "3")}\nend\n`);
 });
 
+test("a call with a `do` block keeps its header around the test, with the setup in its body; its arguments are bound", () => {
+  const xs = byId(sample());
+  expect(body(xs.get("76"))).toBe(`setprecision(53) do\n    s = 2\n${cmp(1, "operand_1 == operand_2", "s + 1", "3")}\nend\n`);
+  expect(xs.get("76")?.need).toBe("setup");
+  expect(xs.get("76")?.globals).toContain("setprecision");
+  expect(body(xs.get("79"))).toBe(`foreach((1, 2)) do k\n${cmp(1, "operand_1 > operand_2", "k", "0")}\nend\n`);
+  expect(xs.get("79")?.need).toBe("wrapped");
+});
+
 test("a program's Base names are those of its test, setup and headers, qualified ones written so", () => {
   const xs = byId(sample());
   expect(xs.get("69")?.globals).toEqual(["==", "Base.isless", "Int", "min"]);
@@ -187,7 +197,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -209,6 +219,14 @@ test("a run's status is `ok`, or its error's first line", () => {
   expect(statusOf(1, "ERROR: LoadError: DivideError: integer division error\nStacktrace:\n")).toBe("DivideError: integer division error");
   expect(statusOf(1, "ERROR: not supported by verne yet\n")).toBe("not supported by verne yet");
   expect(statusOf(137, "")).toBe("exit 137");
+});
+
+test("a run's output is read up to a bound; past it, the run is stopped and there is no text", async () => {
+  const stream = (...parts: string[]) => new Blob(parts).stream();
+  let stopped = 0;
+  expect(await textUpTo(stream("ab", "c"), 3, () => stopped++)).toBe("abc");
+  expect(await textUpTo(stream("ab", "cd"), 3, () => stopped++)).toBeNull();
+  expect(stopped).toBe(1);
 });
 
 test("the verdict: agree, differ, refused, and the extractor's own failures", () => {
@@ -270,7 +288,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["24", "1", "8", "3", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["26", "1", "8", "3", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)

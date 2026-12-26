@@ -262,6 +262,27 @@ export function statusOf(exit: number | null, stderr: string): string {
   return `exit ${exit}`;
 }
 
+/**
+ * The most a run may print. A program past it is stopped: one of `setprecision(10_000) do`'s, which
+ * prints a 10,000-bit number a turn, once grew the tool past its memory while it held the output.
+ */
+export const MAX_OUTPUT = 1 << 20;
+
+/** A stream's text, or `null` once it passes `max` bytes (`over` is then called, once). */
+export async function textUpTo(stream: ReadableStream<Uint8Array>, max: number, over: () => void): Promise<string | null> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of stream) {
+    size += chunk.length;
+    if (size > max) {
+      over();
+      return null;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 async function runOne(cmd: string[], file: string, seconds: number): Promise<Outcome> {
   const p = Bun.spawn([...cmd, file], { cwd: BUILD, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   let timedOut = false;
@@ -269,9 +290,10 @@ async function runOne(cmd: string[], file: string, seconds: number): Promise<Out
     timedOut = true;
     p.kill(9);
   }, seconds * 1000);
-  const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  const [stdout, stderr] = await Promise.all([textUpTo(p.stdout, MAX_OUTPUT, () => p.kill(9)), new Response(p.stderr).text()]);
   const exit = await p.exited;
   clearTimeout(timer);
+  if (stdout === null) return { status: `printed more than ${MAX_OUTPUT} bytes`, stdout: "", timedOut: false };
   // A `capped` run killed by its own `timeout` (exit 137, not at the cap) ran out of time too.
   if (exit === 137 && !stderr.includes("memory cap") && cmd[0]?.endsWith("probe.sh")) timedOut = true;
   return { status: timedOut ? "timeout" : statusOf(exit, stderr), stdout, timedOut };
