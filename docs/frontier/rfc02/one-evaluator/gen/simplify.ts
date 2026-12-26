@@ -22,10 +22,16 @@ function replace(x:Node,v?:Node,d=0):Node{
   }
   return {...x,kids:x.kids.map(y=>replace(y,v,d+Number(x.label=="lam")))}
 }
+// Moving a delayed recursive call outside its last lambda makes it run
+// even when the resulting function is never used. In Choice.ask that
+// constructs a complete chain of queries just to fill the equal field.
+function forces(n:Node):boolean {
+  return n.label=="force" || (n.label!="lam" && n.label!="hold" && n.kids.some(forces))
+}
 export function simplify(n:Node):Node{
   const x={...n,kids:n.kids.map(simplify)}
   const [f,a]=x.kids
-  if(x.label=="lam"&&f.label=="app"&&f.kids[1].label=="#0"&&!uses(f.kids[0]))
+  if(x.label=="lam"&&f.label=="app"&&f.kids[1].label=="#0"&&!uses(f.kids[0])&&!forces(f.kids[0]))
     return replace(f.kids[0])
   if(x.label=="app"&&f.label=="lam"&&(a.label[0]=="#"||uses(f.kids[0])<=1))
     return replace(f.kids[0],a)
