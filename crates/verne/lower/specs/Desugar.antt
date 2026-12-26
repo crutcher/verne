@@ -518,11 +518,29 @@ unspec other = other
 abbrev pub unused_name : Span → List ℕ
 unused_name sp = bytes "#unused#" ++ decimal (Span.start sp)
 
--- A parameter: `x`, or `x::T` with `T` a name or a curly of names; `::T`, unnamed (#2078). Anything else (a keyword, varargs,
--- another computed type) isn't supported yet; a default is the definition's (`def_args`, #739).
+-- A destructured parameter's name (#2079), `(a, b)`'s: one no program can write (Julia's slot has no name),
+-- made of where its tuple starts, as an unnamed parameter's is.
+abbrev pub destruct_name : Span → List ℕ
+destruct_name sp = bytes "#destruct#" ++ decimal (Span.start sp)
+
+-- Where a tuple starts, `(a, b)`'s (#2079); none for anything else.
+abbrev pub tuple_at : Expr → Option Span
+tuple_at (e_head h sp) = cond (same_head h Tuple) (some sp) none
+tuple_at other = none
+
+abbrev pub tuple_span : Expr → Option Span
+tuple_span e = tuple_at (spine e).0
+
+-- A parameter: `x`, or `x::T` with `T` a name or a curly of names; `::T`, unnamed (#2078); `(a, b)::T`,
+-- destructured (#2079). Anything else (a keyword, varargs, another computed type) isn't supported yet; a
+-- default is the definition's (`def_args`, #739).
 abbrev pub param_typed : Span → List Expr → Core
 param_typed sp (e_sym x _ ∷ t ∷ []) = elim (ptype_of t) [ | some p ↦ param x (some p) | none ↦ bad ]
 param_typed sp (t ∷ []) = elim (ptype_of t) [ | some p ↦ param (unused_name sp) (some p) | none ↦ bad ]
+param_typed sp (x ∷ t ∷ []) = elim (tuple_span x) [
+  | some tsp ↦ elim (ptype_of t) [ | some p ↦ param (destruct_name tsp) (some p) | none ↦ bad ]
+  | none ↦ bad
+]
 param_typed sp other = bad
 
 -- A parameter that takes the rest of a call's arguments (#739): `ys...`, or `ys::T...` with `T` a name;
@@ -532,9 +550,11 @@ splat_typed sp (e_sym x _ ∷ e_sym t _ ∷ []) = param x (some (tva t))
 splat_typed sp (e_sym t _ ∷ []) = param (unused_name sp) (some (tva t))
 splat_typed sp other = bad
 
+-- `(a, b)...` (#2079) is a destructured parameter that takes the rest.
 abbrev pub splat_shape : Expr → List Expr → Core
 splat_shape (e_sym x _) [] = param x (some tva_any)
-splat_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (splat_typed sp args) bad
+splat_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (splat_typed sp args)
+  (cond (same_head h Tuple) (param (destruct_name sp) (some tva_any)) bad)
 splat_shape other args = bad
 
 abbrev pub param_splat : List Expr → Core
@@ -544,7 +564,7 @@ param_splat other = bad
 abbrev pub param_shape : Expr → List Expr → Core
 param_shape (e_sym x _) [] = param x none
 param_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (param_typed sp args)
-  (cond (same_head h Splat) (param_splat args) bad)
+  (cond (same_head h Splat) (param_splat args) (cond (same_head h Tuple) (param (destruct_name sp) none) bad))
 param_shape other args = bad
 
 abbrev pub param_of : Expr → Core
@@ -647,6 +667,97 @@ defaults_with d f at req ps body =
 abbrev pub defaults_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
 defaults_def d f at ps body = defaults_with d f at [] ps body
 
+-- Whether a name is in a list.
+abbrev pub mem : List ℕ → List (List ℕ) → Bool
+mem x [] = false
+mem x (y ∷ ys) = same x y || mem x ys
+
+-- ---- Destructuring parameters (#2079)
+--
+-- A parameter written as a tuple, `f((a, b)) = …`, is a parameter of no name (`destruct_name`, by
+-- `param_shape`) that the body destructures first, as JuliaLowering's `local (a, b) = arg`: its names are
+-- the body's locals. Typed, `(a, b)::T`, with a default, `(a, b) = v`, and splatted, `(a, b)...`, it is
+-- destructured the same; a method with fewer arguments passes the default on, and only the method that
+-- takes it destructures it.
+
+-- A tuple, itself; none for anything else.
+abbrev pub tuple_itself : Expr → Option Expr
+tuple_itself e = elim (tuple_span e) [ | some tsp ↦ some e | none ↦ none ]
+
+-- A parameter's tuple, typed or not: `(a, b)` or `(a, b)::T`, its spine `h` and `args`.
+abbrev pub typed_tuple_shape : Expr → Expr → List Expr → Option Expr
+typed_tuple_shape e (e_head h sp) (x ∷ t ∷ []) = cond (same_head h (HeadToken ColonColon)) (tuple_itself x) (tuple_itself e)
+typed_tuple_shape e h args = tuple_itself e
+
+abbrev pub typed_tuple : Expr → Option Expr
+typed_tuple e = typed_tuple_shape e (spine e).0 (spine e).1
+
+-- A parameter's destructured tuple: typed or not, with a default, or splatted.
+abbrev pub destructured_at : Expr → Option Expr
+destructured_at (e_app (e_app e_kw p) v) = typed_tuple p
+destructured_at (e_app (e_head h sp) p) = cond (same_head h Splat) (typed_tuple p) (typed_tuple (e_app (e_head h sp) p))
+destructured_at other = typed_tuple other
+
+abbrev pub destructured : Expr → Option Expr
+destructured p = destructured_at (unspec p)
+
+-- A tuple's statements before `body`: its names declared local, then the parameter destructured into
+-- them; none if the tuple isn't a pattern of names (`(a, b...)`, `(; a, b)`, `()`).
+abbrev pub destruct_one : (Expr → Core) → Expr → Core → Option Core
+destruct_one d te body = elim (tuple_span te) [
+  | some sp ↦ cond (pat (d te))
+      (some (seq (decl_all decl_local (pnames (d te))) (seq (destructure (d te) sp (ref (destruct_name sp))) body)))
+      none
+  | none ↦ none
+]
+
+-- The parameters' destructurings before `body`, in order; none if a tuple isn't a pattern.
+abbrev pub destructs : (Expr → Core) → List Expr → Core → Option Core
+destructs d [] body = some body
+destructs d (p ∷ ps) body = elim (destructs d ps body) [
+  | some rest ↦ elim (destructured p) [ | some te ↦ destruct_one d te rest | none ↦ some rest ]
+  | none ↦ none
+]
+
+-- The names the parameters destructure into, in order.
+abbrev pub destruct_names : (Expr → Core) → List Expr → List (List ℕ)
+destruct_names d [] = []
+destruct_names d (p ∷ ps) = elim (destructured p) [
+  | some te ↦ pnames (d te) ++ destruct_names d ps
+  | none ↦ destruct_names d ps
+]
+
+-- A parameter's left side, without its default.
+abbrev pub kw_lhs : Expr → Expr
+kw_lhs (e_app (e_app e_kw p) v) = p
+kw_lhs other = other
+
+-- The names of the parameters that aren't destructured (a call method's callee among them).
+abbrev pub plain_names : List Expr → List (List ℕ)
+plain_names [] = []
+plain_names (p ∷ ps) = elim (destructured p) [
+  | some te ↦ plain_names ps
+  | none ↦ elim (pair_of (param_of (kw_lhs (unspec p)))) [ | some xt ↦ xt.0 ∷ plain_names ps | none ↦ plain_names ps ]
+]
+
+-- Whether a destructured name other than `_` is repeated, or is another parameter's: 1.14's syntax errors
+-- (``destructured argument name `a` conflicts with an existing local variable``, or ``… argument``), which
+-- aren't supported yet.
+abbrev pub destruct_clash : List (List ℕ) → List (List ℕ) → Bool
+destruct_clash [] plain = false
+destruct_clash (x ∷ xs) plain = (not (same x (bytes "_")) && (mem x xs || mem x plain)) || destruct_clash xs plain
+
+-- A method's body with its parameters' destructurings first; none if a tuple isn't a pattern, or a name
+-- clashes.
+abbrev pub destructed_body : (Expr → Core) → List Expr → Core → Option Core
+destructed_body d ps body = cond (destruct_clash (destruct_names d ps) (plain_names ps)) none (destructs d ps body)
+
+-- A call's parameters, without its function's name (no argument: a destructured name may be the same).
+abbrev pub call_params : List Expr → List Expr
+call_params (e_sym f sp ∷ ps) = ps
+call_params other = other
+
+
 -- A call method's callee (#1850), `(q::Q)` or `(::Q)`, as a parameter: `q`, or `#self#` for one with
 -- no name, of type `Q`; `bad` for anything else.
 abbrev pub self_typed : Span → List Expr → Core
@@ -705,10 +816,15 @@ def_args d at [] body = bad
 abbrev pub lambda_params : List Expr → Core
 lambda_params ps = cond (has_default ps) bad (capply (head Tuple) (map param_of ps))
 
+-- An anonymous function (#1578) named `self`, its parameters destructured as a method's.
+abbrev pub lambda_of : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
+lambda_of d self at ps body = elim (destructed_body d ps body) [ | some b ↦ lambda self at (lambda_params ps) b | none ↦ bad ]
+
 -- `function (x) … end` (#1578): its signature a tuple of its parameters.
 abbrev pub def_shape : (Expr → Core) → ℕ → Expr → List Expr → Core → Core
-def_shape d at (e_head g sp) args body = cond (same_head g Call) (def_args d at args body)
-  (cond (same_head g Tuple) (lambda (bytes "#anon#") at (lambda_params args) body) bad)
+def_shape d at (e_head g sp) args body = cond (same_head g Call)
+  (elim (destructed_body d (call_params args) body) [ | some b ↦ def_args d at args b | none ↦ bad ])
+  (cond (same_head g Tuple) (lambda_of d (bytes "#anon#") at args body) bad)
 def_shape d at other args body = bad
 
 -- Whether a left side is a call (its spine's head `Call`), `f(x) = …` being a definition.
@@ -922,11 +1038,7 @@ abbrev pub names_of : List Expr → List (List ℕ)
 names_of [] = []
 names_of (a ∷ rest) = arg_names a ++ names_of rest
 
--- Whether a name is in a list, and whether a list has a name twice.
-abbrev pub mem : List ℕ → List (List ℕ) → Bool
-mem x [] = false
-mem x (y ∷ ys) = same x y || mem x ys
-
+-- Whether a list has a name twice (`mem` is above).
 abbrev pub has_dup : List (List ℕ) → Bool
 has_dup [] = false
 has_dup (x ∷ xs) = mem x xs || has_dup xs
@@ -1169,9 +1281,9 @@ dot_name m x =
 -- `x -> body` (#1578), as ast gives it (Julia's `Expr`): one parameter alone (`x`, `x::Int`), more in
 -- a tuple (`(x, y)`, `(x,)`), and a block for keyword parameters (`(a; b=1)`), which aren't supported.
 abbrev pub arrow_shape : (Expr → Core) → ℕ → Expr → Expr → List Expr → Expr → Core
-arrow_shape d at p (e_head g sp) ps body = cond (same_head g Tuple) (lambda (bytes "#->#") at (lambda_params ps) (d body))
-  (cond (same_head g Block) bad (lambda (bytes "#->#") at (lambda_params (p ∷ [])) (d body)))
-arrow_shape d at p other ps body = lambda (bytes "#->#") at (lambda_params (p ∷ [])) (d body)
+arrow_shape d at p (e_head g sp) ps body = cond (same_head g Tuple) (lambda_of d (bytes "#->#") at ps (d body))
+  (cond (same_head g Block) bad (lambda_of d (bytes "#->#") at (p ∷ []) (d body)))
+arrow_shape d at p other ps body = lambda_of d (bytes "#->#") at (p ∷ []) (d body)
 
 abbrev pub arrow_of : (Expr → Core) → ℕ → List Expr → Core
 arrow_of d at (p ∷ body ∷ []) = arrow_shape d at p (spine p).0 (spine p).1 body
