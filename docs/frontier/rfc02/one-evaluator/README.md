@@ -45,8 +45,11 @@ including on malformed input.
 **Sharing calls.** A `memo` instruction enters its body. The [replay
 proof](machine/src/Cache.antt) lets the driver remember the result up to
 the first return to an empty stack. That result costs exactly the same
-fuel above any caller's stack. Each prefix keeps up to 64 such results
-for method choice, then clears them together. A hit requires the same
+fuel above any caller's stack. The [markers](gen/emit.ts) cover method
+choice, supertype searches and closed function values used by effect
+binding and subtyping. Each prefix keeps up to 64 entries, then clears
+them together. A miss can use a fresh local table one level deeper.
+At the limit a marker simply enters its body. A hit requires the same
 code and equal input trees. A shared pointer proves equality. Fresh pairs
 and numbers can also match up to a depth limit. A miss or an incomplete
 comparison cannot supply an answer.
@@ -153,7 +156,8 @@ cases. The work inside it is bounded by the native's own termination proof.
 * [History.correct](terms/src/History.antt) is the induction for a group
   of recursive sorts. Each constructor has a row of recursive field
   numbers. A call on a node returns its answer paired with its children's
-  histories. An arm can use a grandchild's answer. The proof needs field
+  histories. These are delayed. A match evaluates only the histories
+  it asks for. An arm can use a grandchild's answer. The proof needs field
   routes, an induction rule and a law for the arm. The machine sees just
   a fixed point, branches and projections.
 * `nice -n 19 bun "$D/terms/table.ts"` regenerates the checked-in tables
@@ -171,6 +175,13 @@ cases. The work inside it is bounded by the native's own termination proof.
   a build. The proof requires no correctness assumption about how the
   translator chose a body. In `$P/src` see `Perform0.eqVerbs_perform`,
   `Settled0.eqStep_settled`, `Whole.eqWhole` and `View0.eqMeaning_view`.
+* [Filter](gen/Filter.antt) factors candidate search into a shortlist
+  followed by the full matching rules. The [native](gen/Sift.antt) can
+  discard an event only with a reason from the original filter. A
+  survivor still has its original event number. Module lookup uses
+  [Events](gen/Events.antt) and [Imports](gen/Imports.antt).
+  [Ground](terms/src/Ground.antt) proves that one bounded search for
+  variables suffices to answer two different tests on closed types.
 * [Finish](gen/Finish.antt) supplies both programs to the [bridge](prefix/bridge/src/Closed.antt).
   [Replay](gen/Replay.antt) gives the concrete encodings and the exact
   recorded views. [Talk](gen/Talk.antt) proves the decoder inverts the
