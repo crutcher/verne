@@ -277,6 +277,10 @@ pub data Error : Type 0 where
   -- destructured before it (2): 1.14's "destructured argument name `a` conflicts with an existing argument
   -- from the same scope" (static parameter, local variable).
   destructured_arg : ℕ → List ℕ → Error
+  -- A method's own `local x` or `global x` (by the flag) of one of its arguments, the callee's included
+  -- (#1054): 1.14's "local variable name `x` conflicts with an existing argument from the same scope"
+  -- ("global variable name …").
+  arg_decl : Bool → List ℕ → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -642,9 +646,21 @@ arg_clash env ns seen (x ∷ xs) = cond (same x (bytes "_")) (arg_clash env ns s
   (cond (is_static env x) (some (destructured_arg 1 x))
   (cond (has seen x) (some (destructured_arg 2 x)) (arg_clash env ns (x ∷ seen) xs))))
 
--- The state with a method's destructured names checked (#2079): its parameters `ns`, the callee's among them.
+-- The first of a method's own declarations, in order, that names one of its arguments (#1054), or, a `local`,
+-- one of its static parameters (#1519), as JuliaLowering checks each as it opens the method's scope; `_`
+-- names nothing.
+abbrev pub decl_clash : List Frame → List (List ℕ) → List (List ℕ × Bool) → Option Error
+decl_clash env ns [] = none
+decl_clash env ns ((x, g) ∷ ds) = cond (same x (bytes "_")) (decl_clash env ns ds)
+  (cond (has ns x) (some (arg_decl g x))
+  (cond (not g && is_static env x) (some (static_local x)) (decl_clash env ns ds)))
+
+-- The state with a method's names checked: its parameters `ns`, the callee's among them. Its destructured
+-- names first (#2079), which desugar declares first, then its own declarations (`decl_clash`).
 abbrev pub arg_check : List Frame → List (List ℕ) → Core → State → State
-arg_check env ns body st = elim (arg_clash env ns [] (arg_decls body)) [ | some e ↦ fail st e | none ↦ st ]
+arg_check env ns body st =
+  let st1 : State = elim (arg_clash env ns [] (arg_decls body)) [ | some e ↦ fail st e | none ↦ st ] in
+  elim (decl_clash env ns (Direct.decls (direct body))) [ | some e ↦ fail st1 e | none ↦ st1 ]
 
 -- The first name a list has twice.
 abbrev pub first_dup : List (List ℕ) → Option (List ℕ)
@@ -660,16 +676,10 @@ param_binds i (x ∷ xs) = (x, local i) ∷ param_binds (min (i + 1) 18446744073
 -- body's code), which a method that fills defaults calls (#745), its parameters' locals (from id 1), then
 -- its own declarations and what it assigns, as a hard block's (an assignment makes a local, even of a top-scope
 -- global, with no warning: JuliaLowering's lambda scope). The state's names are the body's.
--- The first name a method's own `local`s declare that is one of its static parameters (#1519), Julia's
--- error.
-abbrev pub static_decl : List Frame → List (List ℕ × Bool) → Option (List ℕ)
-static_decl env [] = none
-static_decl env ((x, g) ∷ ds) = cond (not g && is_static env x) (some x) (static_decl env ds)
-
+-- Its declarations that clash with a parameter are `arg_check`'s, before it.
 abbrev pub open_method : List (List ℕ) → List Frame → List (List ℕ) → Direct → Core → State → Frame × List ℕ × State
 open_method known env ns d body st =
-  let st1 : State = elim (static_decl env d.decls) [ | some x ↦ fail st (static_local x) | none ↦ st ] in
-  let o1 = open_decls d.decls (record { binds = (bytes "#self#", local 0) ∷ param_binds 1 ns; ids = []; st = st1 }) in
+  let o1 = open_decls d.decls (record { binds = (bytes "#self#", local 0) ∷ param_binds 1 ns; ids = []; st = st }) in
   let o2 = open_assigned known env false false body d.assigned o1 in
   let wt = with_types o2.binds body o2.st in
   (record { top = false; binds = o2.binds; types = wt.0 }, o2.ids, wt.1)

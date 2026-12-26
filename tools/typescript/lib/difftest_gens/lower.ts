@@ -186,7 +186,8 @@ export function genTypeRunProgram(c: Choices): bigint {
  * has a second method now and then, on the same closure type (#1732). A struct has a call method now and
  * then (#1850), with or without a default. A method or anonymous function destructures a parameter now and
  * then (#2079), plain, nested, typed, with a default or splatted; or one of its names clashes, 1.14's
- * lowering error.
+ * lowering error. A method declares an argument's name now and then (#1054): in a scope of its own, which
+ * runs, or as its own `local` or `global`, 1.14's lowering error.
  */
 export function genClosureRunProgram(c: Choices): bigint {
   const small = () => String(c.draw(9));
@@ -277,6 +278,16 @@ export function genClosureRunProgram(c: Choices): bigint {
     else if (k === 4n) stmts.push(`d((a, b)...) = ${body(["a", "b"])}`, `println(d(${small()}, ${small()}))`);
     else if (k === 5n) stmts.push(`dg = ((a, b), c) -> ${body(["a", "b", "c"])}`, `println(dg((${small()}, ${small()}), ${small()}))`);
     else stmts.push(choose(c, ["d((a, a)) = a", "d(a, (a, b)) = a", "d(x, (T, b)) where T = x", "d((a, b), (c, a)) = a", "dg = ((a, b), a) -> a"]));
+  }
+  // A method's own declaration of an argument's name now and then (#1054): in a scope of its own (a `let`,
+  // a `for`, a local function), which runs; or the method's own `local` or `global` of it, the callee's
+  // or a lambda's too, 1.14's lowering error, which ends the run.
+  if (c.draw(4) === 0n) {
+    const k = c.draw(3);
+    if (k === 0n) stmts.push(`e(x) = let\n    local x = ${small()}\n    x\nend`, `println(e(${small()}))`);
+    else if (k === 1n) stmts.push(`function e(x)\n    s = x\n    for i in 1:2\n        local x = i\n        s += x\n    end\n    s\nend`, `println(e(${small()}))`);
+    else if (k === 2n) stmts.push(`function e(x)\n    k(y) = (local x = y; x + 1)\n    k(x)\nend`, `println(e(${small()}))`);
+    else stmts.push(choose(c, ["e(x) = (local x = 1; x)", "e(x, y) = (local y; x)", "e(x) = (global x; 1)", "(q::Int)(y) = (local q; y)", "eg = x -> (local x; 1)", "e(x::T) where T = (local x, T; 1)"]));
   }
   // A call with no method (#1661), which ends the run.
   if (c.draw(3) === 0n) {

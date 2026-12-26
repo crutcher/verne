@@ -60,6 +60,9 @@ function error_code(msg)
     d = match(r"^syntax: destructured argument name `([^`]*)` conflicts with an existing (argument|static parameter|local variable) from the same scope", msg)
     d !== nothing && return Dict("argument" => "destruct_arg:", "static parameter" => "destruct_static:", "local variable" => "destruct_local:")[d.captures[2]] * d.captures[1]
     occursin("conflicts with an existing static parameter from the same scope", msg) && return "static_local"
+    # A method's own `local x` or `global x` of one of its arguments (#1054).
+    b = match(r"^syntax: (global|local) variable name `([^`]*)` conflicts with an existing argument from the same scope", msg)
+    b !== nothing && return "arg_" * b.captures[1] * ":" * b.captures[2]
     "other"
 end
 
