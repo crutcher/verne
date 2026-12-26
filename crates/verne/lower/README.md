@@ -6,7 +6,9 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   `desugar_first(src)` parses a program and desugars its first statement, for tests and drivers;
 - `scopes::resolve(known, core)` resolves one top-level expression as Julia 1.14 does in a file:
   its tree with each name bound (`Res`), each binding id's name, the names it warns about, and its
-  first lowering error;
+  first lowering error. A `global x` outside any method is `Core.declare_global(Main, :x, false)`
+  where it stands, and a method's or closure's declarations come before its definition (`hoist`,
+  #2525);
 - `linearize::lower(names, res)` lowers a resolved expression to `ir`'s labelled linear form, which
   `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
