@@ -8,8 +8,11 @@ use core::marker::Model;
 use lexer::scan::same;
 
 use crate::mem;
+use eval::process::Global;
 
 ghost { use Rattle.lower.specs.Mangle as mg };
+ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.lower.specs.Desugar as ds };
 
 /// One module's naming state is `eval`'s `Gen` (#1578): Main's is kept in the process, across a program's
 /// statements.
@@ -43,16 +46,52 @@ pub fn slot_name(b: &[u8], i: u64) -> Vec<u8>
     out
 }
 
+/// The names unavailable to a closure. A running program lends all its bindings,
+/// including unassigned ones. A caller that already has names can lend those.
+#[derive(Drop)]
+pub(crate) enum Bindings<'a> {
+    Listed(&'a [Vec<u8>]),
+    Globals(&'a [Global]),
+}
+
+impl<'a> Model for Bindings<'a> {
+    ghost Value = { List (List ℕ) };
+    ghost Listed = { λ xs. xs.now };
+    ghost Globals = { λ gs. rn.all_names gs.now };
+}
+
+/// Whether any binding has this name (`ds.mem` over `rn.all_names`).
+fn bound_global(globals: &[Global], x: &[u8]) -> bool
+    ensures { result ≡ ds.mem x.now (rn.all_names globals.now) }
+{
+    for g in globals {
+        if same(x, &g.name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the module already binds this name (`ds.mem`).
+fn bound(others: &Bindings<'_>, x: &[u8]) -> bool
+    ensures { result ≡ ds.mem x.now others.now }
+{
+    match others {
+        Bindings::Listed(xs) => mem(x, xs),
+        Bindings::Globals(gs) => bound_global(gs, x),
+    }
+}
+
 /// Whether `b##i` is bound in the module (`mg.taken`).
-fn taken(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8], i: u64) -> bool
+fn taken(others: &Bindings<'_>, rs: &[Vec<u8>], b: &[u8], i: u64) -> bool
     ensures { result ≡ mg.taken others.now rs.now b.now i }
 {
     let s = slot_name(b, i);
-    mem(&s, others) | mem(&s, rs)
+    bound(others, &s) | mem(&s, rs)
 }
 
 /// The search's first loop (`mg.grow`): `hi` from 0, then `2hi + 1`, while `b##hi` is taken.
-fn grow(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8]) -> u64
+fn grow(others: &Bindings<'_>, rs: &[Vec<u8>], b: &[u8]) -> u64
     ensures { result ≡ mg.grow mg.search_fuel others.now rs.now b.now 0 }
 {
     let mut hi: u64 = 0;
@@ -71,7 +110,7 @@ fn grow(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8]) -> u64
 }
 
 /// Its second (`mg.narrow`): a binary search for a free `b##i` from `lo` to `hi`.
-fn narrow(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8], lo0: u64, hi0: u64) -> u64
+fn narrow(others: &Bindings<'_>, rs: &[Vec<u8>], b: &[u8], lo0: u64, hi0: u64) -> u64
     ensures { result ≡ mg.narrow mg.search_fuel others.now rs.now b.now lo0 hi0 }
 {
     let mut lo = lo0;
@@ -101,7 +140,7 @@ fn low_of(hi: u64) -> u64
 }
 
 /// The index `reserve` picks for `b` (`mg.pick`).
-fn pick(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8]) -> u64
+fn pick(others: &Bindings<'_>, rs: &[Vec<u8>], b: &[u8]) -> u64
     ensures { result ≡ mg.pick others.now rs.now b.now }
 {
     let hi = grow(others, rs, b);
@@ -109,7 +148,7 @@ fn pick(others: &[Vec<u8>], rs: &[Vec<u8>], b: &[u8]) -> u64
 }
 
 /// `reserve_module_binding_i` (`mg.reserve`): the binding `b##i` its search finds, now reserved.
-pub fn reserve(others: &[Vec<u8>], b: &[u8], g: &mut Gen) -> Vec<u8>
+fn reserve_in(others: &Bindings<'_>, b: &[u8], g: &mut Gen) -> Vec<u8>
     ensures { result ≡ (mg.reserve others.now b.now g.old).0 }
     ensures { g.new ≡ (mg.reserve others.now b.now g.old).1 }
 {
@@ -132,7 +171,7 @@ fn has_hash(f: &[u8]) -> bool
 
 /// `module_unique_name` (`mg.unique`): the counter in decimal for a name with a `#`, else a reserved
 /// `f##i`.
-fn unique(others: &[Vec<u8>], f: &[u8], g: &mut Gen) -> Vec<u8>
+fn unique(others: &Bindings<'_>, f: &[u8], g: &mut Gen) -> Vec<u8>
     ensures { result ≡ (mg.unique others.now f.now g.old).0 }
     ensures { g.new ≡ (mg.unique others.now f.now g.old).1 }
 {
@@ -141,7 +180,7 @@ fn unique(others: &[Vec<u8>], f: &[u8], g: &mut Gen) -> Vec<u8>
         push_decimal(&mut out, next(g));
         out
     } else {
-        reserve(others, f, g)
+        reserve_in(others, f, g)
     }
 }
 
@@ -153,7 +192,7 @@ fn is_anon(f: &[u8]) -> bool
 }
 
 /// What a closure's type name starts with (`mg.closure_base`).
-fn closure_base(others: &[Vec<u8>], outer: &[u8], f: &[u8], g: &mut Gen) -> Vec<u8>
+fn closure_base(others: &Bindings<'_>, outer: &[u8], f: &[u8], g: &mut Gen) -> Vec<u8>
     ensures { result ≡ (mg.closure_base others.now outer.now f.now g.old).0 }
     ensures { g.new ≡ (mg.closure_base others.now outer.now f.now g.old).1 }
 {
@@ -180,7 +219,7 @@ fn starts_hash(f: &[u8]) -> bool
 
 /// `closure_type_name` (`mg.closure_name`): a closure's type name, from the outermost function it is
 /// nested in and its own name.
-pub fn closure_name(others: &[Vec<u8>], outer: &[u8], f: &[u8], g: &mut Gen) -> Vec<u8>
+fn closure_name_in(others: &Bindings<'_>, outer: &[u8], f: &[u8], g: &mut Gen) -> Vec<u8>
     ensures { result ≡ (mg.closure_name others.now outer.now f.now g.old).0 }
     ensures { g.new ≡ (mg.closure_name others.now outer.now f.now g.old).1 }
 {
@@ -204,14 +243,14 @@ pub fn kw_body_name(f: &[u8], g: &mut Gen) -> Vec<u8>
 }
 
 /// A generator's name (`mg.generator_name`): the reserved `#f@generator##i`.
-pub fn generator_name(others: &[Vec<u8>], f: &[u8], g: &mut Gen) -> Vec<u8>
+fn generator_name_in(others: &Bindings<'_>, f: &[u8], g: &mut Gen) -> Vec<u8>
     ensures { result ≡ (mg.generator_name others.now f.now g.old).0 }
     ensures { g.new ≡ (mg.generator_name others.now f.now g.old).1 }
 {
     let mut b = b"#".to_vec();
     append(&mut b, f);
     append(&mut b, b"@generator");
-    reserve(others, &b, g)
+    reserve_in(others, &b, g)
 }
 
 /// What lowering names (`mg.Naming`): a closure (the outermost function it is nested in, and its own
@@ -231,25 +270,65 @@ impl Model for Naming {
 }
 
 /// One name (`mg.name_one`).
-pub fn name_one(others: &[Vec<u8>], n: &Naming, g: &mut Gen) -> Vec<u8>
+fn name_one_in(others: &Bindings<'_>, n: &Naming, g: &mut Gen) -> Vec<u8>
     ensures { result ≡ (mg.name_one others.now n.now g.old).0 }
     ensures { g.new ≡ (mg.name_one others.now n.now g.old).1 }
 {
     match n {
-        Naming::Closure(outer, f) => closure_name(others, outer, f, g),
+        Naming::Closure(outer, f) => closure_name_in(others, outer, f, g),
         Naming::KwBody(f) => kw_body_name(f, g),
-        Naming::Generator(f) => generator_name(others, f, g),
+        Naming::Generator(f) => generator_name_in(others, f, g),
     }
 }
 
 /// Each in turn (`mg.name_all`, `Control`'s `mapM`).
-pub fn name_all(others: &[Vec<u8>], ns: &[Naming], g: &mut Gen) -> Vec<Vec<u8>>
+pub(crate) fn name_all_in(others: &Bindings<'_>, ns: &[Naming], g: &mut Gen) -> Vec<Vec<u8>>
     ensures { result ≡ (mg.name_all others.now ns.now g.old).0 }
     ensures { g.new ≡ (mg.name_all others.now ns.now g.old).1 }
 {
     let mut out: Vec<Vec<u8>> = Vec::new();
     for n in ns {
-        out.push(name_one(others, n, g));
+        out.push(name_one_in(others, n, g));
     }
     out
+}
+
+/// Reserve a binding against a supplied list of names (`mg.reserve`).
+pub fn reserve(others: &[Vec<u8>], b: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.reserve others.now b.now g.old).0 }
+    ensures { g.new ≡ (mg.reserve others.now b.now g.old).1 }
+{
+    reserve_in(&Bindings::Listed(others), b, g)
+}
+
+/// A closure name given the module's other names (`mg.closure_name`).
+pub fn closure_name(others: &[Vec<u8>], outer: &[u8], f: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.closure_name others.now outer.now f.now g.old).0 }
+    ensures { g.new ≡ (mg.closure_name others.now outer.now f.now g.old).1 }
+{
+    closure_name_in(&Bindings::Listed(others), outer, f, g)
+}
+
+/// A generator name given the module's other names (`mg.generator_name`).
+pub fn generator_name(others: &[Vec<u8>], f: &[u8], g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.generator_name others.now f.now g.old).0 }
+    ensures { g.new ≡ (mg.generator_name others.now f.now g.old).1 }
+{
+    generator_name_in(&Bindings::Listed(others), f, g)
+}
+
+/// One name given the module's other names (`mg.name_one`).
+pub fn name_one(others: &[Vec<u8>], n: &Naming, g: &mut Gen) -> Vec<u8>
+    ensures { result ≡ (mg.name_one others.now n.now g.old).0 }
+    ensures { g.new ≡ (mg.name_one others.now n.now g.old).1 }
+{
+    name_one_in(&Bindings::Listed(others), n, g)
+}
+
+/// Each name in turn given the module's other names (`mg.name_all`).
+pub fn name_all(others: &[Vec<u8>], ns: &[Naming], g: &mut Gen) -> Vec<Vec<u8>>
+    ensures { result ≡ (mg.name_all others.now ns.now g.old).0 }
+    ensures { g.new ≡ (mg.name_all others.now ns.now g.old).1 }
+{
+    name_all_in(&Bindings::Listed(others), ns, g)
 }
