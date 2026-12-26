@@ -28,10 +28,11 @@ from Rattle.eval.specs.EvalIr use
     run_from_with, stmt_at, entry, with_process, Dest, to_ssa, to_place, SControl, plain, s_call, deliver, store,
     stored, s_step, code_at, body_at, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move,
     s_run, start_at, suspend, with_frame, run_called, run_control, returned_from, out_of_calls, ending,
-    run_program, s_run_program, eval_ir_in, s_eval_ir_in
+    run_program, s_run_program, eval_ir_in, s_eval_ir_in, s_ask, answered
+from Rattle.eval.specs.Foreign use Request
 from Rattle.eval.specs.Monad use MS, pure, bind, throw
 from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split
-from Rattle.eval.specs.Lemmas.Machine use step-factor, above, lifted, s_walk, s_walk-above, move-above, s_run-going, s_run-stopped
+from Rattle.eval.specs.Lemmas.Machine use step-factor, deliver-next, answered-next, above, lifted, s_walk, s_walk-above, move-above, s_run-going, s_run-stopped
 from Rattle.eval.specs.Process use Process
 use Rattle.eval.specs.Process as pr
 
@@ -39,7 +40,7 @@ use Rattle.eval.specs.Process as pr
 
 -- Code `kc` running from statement `i` with `f` fuel, in `m`, no caller waiting.
 abbrev pub at_code : ℕ → ℕ → ℕ → Machine → State
-at_code kc i f m = record { code = kc; pc = i; fuel = f; m = m; callers = [] }
+at_code kc i f m = record { code = kc; pc = i; fuel = f; m = m; callers = []; pending = none }
 
 -- `s` runs to `r`, `m`: some moves that go on, then one that stops.
 abbrev pub Ends : ℕ → CodeInfo → Option (List CodeInfo) → State → Result → Machine → Type 0
@@ -117,14 +118,6 @@ not-ok k (finished (ok w)) m y e = elim (occ-thrown y) [
 ]
 not-ok k (finished (thrown z)) m y e = refl
 not-ok k out_of_fuel m y e = refl
-
--- A delivered value goes on to the next statement, or throws.
-pub deliver-next : (dst : Dest) (v : Value) (m : Machine) (c : Control) → (deliver dst v m).0 ≡ done c → c ≡ next
-deliver-next (to_ssa i) v m c e = cc (e)
-deliver-next (to_place (to_slot s)) v m c e = cc (e)
-deliver-next (to_place (to_global main n)) v m c e = grind (e)
-deliver-next (to_place (to_global (user k) n)) v m c e = grind (e)
-deliver-next (to_place (to_global other n)) v m c e = absurd (grind (e))
 
 -- A callee's code is one of the program's.
 pub code_at-body : (ci : CodeInfo) (bs : Option (List CodeInfo)) (b : ℕ) (body : CodeInfo) → body_at bs b ≡ some body → code_at ci bs b ≡ some body
@@ -255,6 +248,38 @@ call-case ci bs zero f ih rest kc c i m st b fr dst body hc e dd eb =
 call-case ci bs (suc k2) f ih rest kc c i m st b fr dst body hc e dd eb =
   call-deep ci bs k2 f (ih k2 refl) rest kc c i m st b fr dst body hc e dd eb
 
+-- A foreign call: the recursion answers it in place; the machine pushes its request record, and the next
+-- move serves it with the same answer (ADR 0010, case 0006). Then both go on, or halt, alike.
+ask-case : (ci : CodeInfo) (bs : Option (List CodeInfo)) (K f : ℕ) (rest : SimAt K f ci bs)
+    (kc : ℕ) (c : CodeInfo) (i : ℕ) (m : Machine) (st : Stmt) (q : Request) (dst : Dest)
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
+    → (s_step bs c i st m).0 ≡ done (s_ask q dst)
+    → SimOut K (suc f) ci bs kc c i m
+ask-case ci bs K f rest kc c i m st q dst hc e dd =
+  let m1 = (s_step bs c i st m).1 in
+  let sf = step-factor (runner bs K f) bs c i st m in
+  let s1 : State = record { code = kc; pc = suc i; fuel = f; m = m1; callers = []; pending = some (record { request = q; dest = dst }) } in
+  let s0 = at_code kc i (suc f) m in
+  let mv1 : move K ci bs s0 ≡ going s1 = grind (hc, e, dd) in
+  let A = answered q dst m1 in
+  elim A.0 as (λ z. A.0 ≡ z → SimOut K (suc f) ci bs kc c i m) [
+    | done c0 ↦ λ ea.
+        let nx : c0 ≡ next = answered-next q dst m1 c0 ea in
+        let mv2 : move K ci bs s1 ≡ going (at_code kc (suc i) f A.1) = grind (ea) in
+        let rr : run_from_with (runner bs K) bs c (suc f) i m ≡ run_from_with (runner bs K) bs c f (suc i) A.1 =
+          grind (e, sf, dd, ea, nx) in
+        let h = rest kc c (suc i) A.1 hc in
+        (h.0, h.1,
+          ends-step K ci bs s0 s1 h.0 h.1 mv1 (ends-step K ci bs s1 (at_code kc (suc i) f A.1) h.0 h.1 mv2 h.2),
+          (h.3.0 ∙ ap (λ x. out_of_calls x.0) (sym rr), h.3.1 ∙ ap (λ x. Machine.process x.1) (sym rr)))
+    | stop y ↦ λ ea.
+        let mv2 : move K ci bs s1 ≡ stopped (finished (thrown y)) A.1 = grind (ea) in
+        let rr : run_from_with (runner bs K) bs c (suc f) i m ≡ (finished (thrown y), A.1) = grind (e, sf, dd, ea) in
+        (finished (thrown y), A.1,
+          ends-step K ci bs s0 s1 (finished (thrown y)) A.1 mv1 (ends-now K ci bs s1 (finished (thrown y)) A.1 mv2),
+          (ap (λ x. out_of_calls x.0) (sym rr), ap (λ x. Machine.process x.1) (sym rr)))
+  ] refl
+
 -- One statement, `f + 1` fuel: the step, then the same move on both.
 sim-step : (ci : CodeInfo) (bs : Option (List CodeInfo)) (K f : ℕ) (ih : (k2 : ℕ) → K ≡ suc k2 → SimAt k2 f ci bs) (rest : SimAt K f ci bs)
     (kc : ℕ) (c : CodeInfo) (i : ℕ) (m : Machine) (st : Stmt)
@@ -276,6 +301,7 @@ sim-step ci bs K f ih rest kc c i m st hc e =
                   let dd2 : (s_step bs c i st m).0 ≡ done (s_call b fr dst) = dd ∙ ap (λ w. done w) q in
                   call-case ci bs K f ih rest kc c i m st b fr dst body hc e dd2 eb
             ] refl
+        | s_ask rq dst ↦ λ q. ask-case ci bs K f rest kc c i m st rq dst hc e (dd ∙ ap (λ w. done w) q)
       ] refl
     | stop y ↦ λ dd. out-now K (suc f) ci bs kc c i m (finished (thrown y)) m1 (grind (hc, e, dd)) (grind (e, sf, dd))
   ] refl
