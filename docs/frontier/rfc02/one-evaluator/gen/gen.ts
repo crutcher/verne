@@ -44,5 +44,5 @@ for(const path of ["terms.Table","terms.Tuple","terms.Text","terms.Spines",...sh
 }
 if(required.size)throw Error("Unbound tags: "+[...required].join(", "))
 writeFileSync("src/Extra.antt",exp.join("\n")+"\n")
-for(const name of ["Writing","Finish","Replay","Talk"])copyFileSync(import.meta.dir+"/"+name+".antt","src/"+name+".antt")
-writeFileSync("src/Lib.antt",["Roots",...shared,"Extra",...snapshot.bodies,"Encode","Writing","Finish","Replay","Talk"].map(m=>"pub mod "+m+"\n").join(""))
+for(const name of ["Events","Writing","Finish","Replay","Talk"])copyFileSync(import.meta.dir+"/"+name+".antt","src/"+name+".antt")
+writeFileSync("src/Lib.antt",["Roots",...shared,"Extra","Events",...snapshot.bodies,"Encode","Writing","Finish","Replay","Talk"].map(m=>"pub mod "+m+"\n").join(""))

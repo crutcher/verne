@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs"
 
 const instructions = "lit ident left right seq fork lam call split fix prim attempt".split(" ")
 const operations = "addN subN mulN divN modN powN maxN minN xorN andN orN logN cmpN".split(" ")
-export const natives = ["atIndex","atKey","firstInOp","textEq","fullPrefix"]
+export const natives = ["atIndex","atKey","firstInOp","textEq","fullPrefix","ownName","noRemovals"]
 const values = ["num","pair","clos"]
 type Id = {kind:string,n:number,decimal?:string}
 export class Graph {
