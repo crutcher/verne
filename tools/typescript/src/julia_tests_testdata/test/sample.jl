@@ -91,3 +91,26 @@ module Inner
     @test !@isdefined(nowhere_defined)
 end
 @test nameof(Inner) === :Inner
+
+# A @test_throws's result read by a later test, as test/math.jl's `ex.value.msg`.
+@testset "bound" begin
+    m = 3
+    ex = @test_throws DomainError sqrt(-m)
+    @test ex.value isa DomainError
+end
+# A name an `if` assigns in a branch, read after it (test/math.jl's `my_eq`); one `eval(Meta.parse(…))` defines.
+m_flag = true
+if m_flag
+    my_eq = (==)
+else
+    my_eq = isapprox
+end
+@test my_eq(1, 1)
+eval(Meta.parse("""function parsed_fn(x)
+    return x + 1
+end""", filename = "p"))
+@test parsed_fn(1) == 2
+# A frame that binds `repr` hides Base's: the program prints with `Base.repr`.
+let repr = sprint(show, 1)
+    @test repr == "1"
+end

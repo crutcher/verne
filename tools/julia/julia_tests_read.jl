@@ -268,8 +268,27 @@ function defines_any(ex)
         append!(out, import_binds(ex))
     elseif h == :macrocall && length(ex.args) >= 3  # @noinline f(x) = …, @kwdef struct …
         append!(out, defines_any(ex.args[end]))
+    elseif h in (:if, :elseif, :block)
+        # An `if` opens no scope: what a branch assigns is bound after it (test/math.jl's `if has_fma[T]
+        # my_eq = (==) else my_eq = isapprox end`, read by the tests after it).
+        foreach(a -> append!(out, defines_any(a)), ex.args)
+    elseif h == :call && length(ex.args) == 2 && ex.args[1] in (:eval, :(Core.eval)) && (p = parsed_literal(ex.args[2])) !== nothing
+        # `eval(Meta.parse("""function my_fun28173(x) … end"""))` (test/show.jl) defines what the text does.
+        append!(out, defines_any(p))
     end
     return out
+end
+
+"The code of a `Meta.parse(\"…\")` of a literal string, keywords aside (`filename = …`); `nothing` otherwise."
+function parsed_literal(x)
+    x isa Expr && x.head == :call && x.args[1] == :(Meta.parse) || return nothing
+    s = [a for a in x.args[2:end] if !(a isa Expr && a.head in (:kw, :parameters))]
+    length(s) == 1 && s[1] isa String || return nothing
+    return try
+        Meta.parse(s[1])
+    catch
+        nothing
+    end
 end
 
 """
@@ -428,6 +447,15 @@ function names(n)
 end
 
 function statement(n, file_names)
+    # `ex = @test_throws T f(x)`, whose result a later test reads (`ex.value.msg`, test/math.jl): the
+    # `@test_throws` test, which also binds `ex` (`bind`) for the tests after it.
+    if k(n) == JS.K"=" && length(kids(n)) == 2 && k(kids(n)[1]) == JS.K"Identifier" && test_kind(kids(n)[2]) == "throws"
+        d = statement(kids(n)[2], file_names)
+        d["s"], d["e"] = span(n)
+        d["bind"] = string(Expr(kids(n)[1]))
+        d["def"] = [d["bind"]]
+        return d
+    end
     t = test_kind(n)
     t == "testset" && return testset(n, file_names)
     if t !== nothing

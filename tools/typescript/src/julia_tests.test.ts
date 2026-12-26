@@ -215,7 +215,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -353,7 +353,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["29", "2", "8", "5", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["33", "3", "8", "5", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)
@@ -765,4 +765,24 @@ test("pruning known differences takes their lines off; a line `as` one taken off
   );
   expect(parseKnown(pruneKnown(text, new Set(["test/a.jl:1"]))).size).toBe(4);
   expect(pruneKnown(text, new Set())).toBe(text);
+});
+
+// ---- julia_error causes (layer 19)
+
+test("`ex = @test_throws …` is a test, and setup for a later test that reads `ex`: `ex` is `(; value = <the exception>)`", () => {
+  const xs = byId(sample());
+  expect(body(xs.get("98"))).toBe("let\n    m = 3\n    sqrt(-m)\nend\n");
+  expect(body(xs.get("99"))?.split("\n").slice(0, 3)).toEqual(["let", "    m = 3", "    ex = (; value = (try; sqrt(-m); catch err; err; end))"]);
+});
+
+test("a name an `if` assigns in a branch is defined after it; so is one `eval(Meta.parse(\"…\"))` defines", () => {
+  const xs = byId(sample());
+  expect(body(xs.get("108"))).toContain("if m_flag\n    my_eq = (==)\nelse\n    my_eq = isapprox\nend\nprintln(repr(my_eq(1, 1)))");
+  expect(body(xs.get("112"))?.startsWith('eval(Meta.parse("""function parsed_fn(x)')).toBe(true);
+});
+
+test("a frame that binds `repr` hides Base's: the program prints with `Base.repr`; elsewhere with `repr`", () => {
+  const xs = byId(sample());
+  expect(body(xs.get("115"))).toContain("    let operand_1 = (repr), operand_2 = (\"1\")\n        println(Base.repr(operand_1 == operand_2))");
+  expect(body(xs.get("112"))).toContain("    println(repr(operand_1 == operand_2))");
 });
