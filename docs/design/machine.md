@@ -75,13 +75,13 @@ A statement is run by one piece of the spec, `s_step`, and by one piece of the c
 roots. Dispatch is shared too: `s_apply` finds the method and builds its frame (`Called`: a value at once,
 or `enter k fr`). What differs is only what is done with an `enter`:
 
-- the recursion runs the body there, by `run_called` (the spec's `apply` is `s_apply` then
-  `run_called`), and the code's `step_to` calls `run_body_to`;
+- the recursion runs the body there, by `run_called` (`run_control`'s `s_call` case), and the code's
+  `step_to` calls `run_body_to`;
 - the machine pushes it (`moved`'s `s_call` case).
 
-`step-factor` (`lemmas/Machine.antt`) states it: the recursion's `step_with` is `s_step`, then
-`run_control` (a push run by recursion, its value put at its `Dest` by `deliver`). The code's `step_to` is
-proved against `step_with` through it. What is not shared is each root's driver: `run_from_to` with its
+The recursion's `step_with` is defined so (#2479, layer 3b): `s_step`, then `run_control` (a push run by
+recursion, its value put at its `Dest` by `deliver`; a foreign call's request answered in place). The
+code's `step_to` is proved against it. What is not shared is each root's driver: `run_from_to` with its
 recursive call, and `s_run` with its callers' list.
 
 ## Two roots
