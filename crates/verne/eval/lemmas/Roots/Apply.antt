@@ -1,0 +1,218 @@
+-- Dispatch itself reads no cell. The selected method gets the callee,
+-- the arguments (possibly packed into a tuple) and type-valued statics.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?, take, drop, replicate
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from Rattle.base.specs use Value, Outcome, thrown, unsupported, method_candidates, tuple, of_list, typ, ty_a,
+    ref, instance, function, not_callable
+from Rattle.types.types use Node, Decl, builtins-FUNCTION
+from Rattle.types.specs use nominal_le
+from Rattle.lexer.specs.Lex use same
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.dispatch.specs use dispatch
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use Frame, ready, s_apply, entry_frame, args_for, prog_bodies, dispatch_type,
+    ctor_convert, inst_error, nominal_at, bare_m, is_inst, fn_name, is_typ
+from Rattle.eval.specs.Process use Defs, set_defs
+from Rattle.eval.specs.Lemmas.Roots.Data use Each, Opt, Held, Raised, Answer, FrameHeld, pick, cases, join-each,
+    take-each, drop-each, from-list
+from Rattle.eval.specs.Lemmas.Roots.Steps use Safe, Together, replace, CallHeld, choose, ready-safe
+from Rattle.eval.specs.Lemmas.Roots.Calls use answer-gives, convert-ok
+use Rattle.eval.specs.Define as df
+use Rattle.eval.specs.Construct as cs
+use Rattle.eval.specs.Closest as cl
+use Rattle.eval.specs.Reflect as rf
+use Rattle.dispatch.specs as dp
+use Rattle.types.specs.Sets as ss
+use Rattle.eval.specs.Params as pm
+
+abbrev valid : List Node → ℕ → Bool
+valid st ct = ltb ct (2 ^ 32) && leb (length st) (2 ^ 32) && ss.wf_from st 0
+
+mod _ (P : ℕ → Type 0) where
+  empty : (k : ℕ) → Each (Opt (Held P)) (replicate k none)
+  unfolding replicate
+  empty zero = tt
+  empty (suc k) = (tt, empty k)
+
+  slots : (vs : List Value) → Each (Held P) vs → Each (Opt (Held P)) (map some vs)
+  slots [] h = tt
+  slots (v ∷ vs) h = (h.0, slots vs h.1)
+
+  frame : (c : CodeInfo) (vs : List Value) → Each (Held P) vs → FrameHeld P (entry_frame c vs)
+  frame c vs h =
+    let n = length c.slotnames - length vs in
+    (join-each (Opt (Held P)) (map some vs) (replicate n none) (slots vs h) (empty n),
+     empty (length c.code), tt)
+
+  args : (c : CodeInfo) (vs : List Value) → Each (Held P) vs → Opt (Each (Held P)) (args_for c vs)
+  args c vs h =
+    let n = c.nargs - 2 in
+    pick (Opt (Each (Held P))) c.isva
+      (pick (Opt (Each (Held P))) (leb 2 c.nargs && leb n (length vs))
+        (join-each (Held P) (take n vs) (tuple (of_list (drop n vs)) ∷ [])
+          (take-each (Held P) n vs h) (from-list P (drop n vs) (drop-each (Held P) n vs h), tt)) tt)
+      (pick (Opt (Each (Held P))) (eqb c.nargs (suc (length vs))) h tt)
+
+  types : (st : List Node) (ds : List Decl) (ts : List ℕ) → Each (Held P) (map (rf.type_at st ds) ts)
+  types st ds [] = tt
+  types st ds (t ∷ ts) = (tt, types st ds ts)
+
+  inst-held : (st : List Node) (ds : List Decl) (tb : List Entry) (bs : List CodeInfo)
+    (w ct : ℕ) (fv : Value) (vs : List Value) → Each (Held P) vs → Raised P (inst_error st ds tb bs w ct fv vs)
+  inst-held st ds tb bs w ct fv vs h = parts (cl.split_tuple (get_elem? st ct)) refl
+    where
+      goal : Type 0
+      goal = Raised P (inst_error st ds tb bs w ct fv vs)
+
+      nominal : (cp : ℕ × List ℕ) → cl.split_tuple (get_elem? st ct) ≡ some cp →
+        (d : ℕ) → nominal_at st cp.0 ≡ some d → (o : Option Decl) → get_elem? ds d ≡ o → goal
+      nominal cp e d q none r = rw (e, q, r) (pick (Raised P) (nominal_le ds d builtins-FUNCTION) tt h)
+      nominal cp e d q (some x) r = rw (e, q, r) (pick (Raised P) (nominal_le ds d builtins-FUNCTION)
+        (pick (Raised P) (same (rf.demangle x.name) x.name) tt h) h)
+
+      which : (cp : ℕ × List ℕ) → cl.split_tuple (get_elem? st ct) ≡ some cp →
+        (o : Option ℕ) → nominal_at st cp.0 ≡ o → goal
+      which cp e none q = rw (e, q) h
+      which cp e (some d) q = nominal cp e d q (get_elem? ds d) refl
+
+      parts : (o : Option (ℕ × List ℕ)) → cl.split_tuple (get_elem? st ct) ≡ o → goal
+      parts none e = rw e tt
+      parts (some cp) e = which cp e (nominal_at st cp.0) refl
+
+  ctor-safe : (fv : Value) (vs : List Value) → Held P fv → Each (Held P) vs →
+    Safe P (CallHeld P) (ctor_convert fv vs)
+  ctor-safe fv (v ∷ []) hf h = ready-safe P
+    (λ m. let r = rf.convert_of fv v m.process.defs in
+      (r.0, record m { process = set_defs r.1 m.process }))
+    (λ m g hm w. (answer-gives P (rf.convert_of fv v m.process.defs).0
+      (convert-ok P fv v m.process.defs hf h.0), hm, g, w, refl))
+  ctor-safe fv other hf h = λ m g hm w. (tt, hm, g, w, refl)
+
+  -- The type store, method table, world and code are equal in both
+  -- machines. Split on their common answers, not on the two heaps.
+  pub apply-safe : (bs : Option (List CodeInfo)) (dl : ℕ) (fv : Value) (vs : List Value) →
+    Held P fv → Each (Held P) vs → Safe P (CallHeld P) (s_apply bs dl fv vs)
+  apply-safe bs dl fv vs hf h m g hm w = check ty.1 refl
+    where
+      ds : Defs
+      ds = m.process.defs
+
+      ty : List Node × Option ℕ
+      ty = dispatch_type ds.table ds.store fv vs
+
+      selected : ℕ → Dispatched
+      selected ct = dispatch ty.0 ds.decls ds.g ds.table m.world ct
+
+      goal : Type 0
+      goal = Together P (CallHeld P) (s_apply bs dl fv vs m) (s_apply bs dl fv vs (replace g m))
+
+      run : (ct k : ℕ) → ty.1 ≡ some ct → selected ct ≡ Runs k →
+        (e : Entry) → get_elem? ds.table k ≡ some e →
+        (body : CodeInfo) → get_elem? (prog_bodies bs) e.method ≡ some body →
+        (o : Option (List Value)) → args_for body vs ≡ o → Opt (Each (Held P)) o → goal
+      run ct k u q e r body b none a ho =
+        rw (u, q, r, b, a) (choose P (CallHeld P) _ (tt, hm, g, w, refl) (tt, hm, g, w, refl))
+      run ct k u q e r body b (some xs) a ho =
+        let sp = dp.static_params ty.0 ds.decls ds.g m.world ct e in
+        let fr = frame body (fv ∷ xs) (hf, ho) in
+        rw (u, q, r, b, a) (choose P (CallHeld P) _
+          ((fr.0, fr.1, types sp.0 ds.decls sp.1), hm, g, w, refl) (tt, hm, g, w, refl))
+
+      body-at : (ct k : ℕ) → ty.1 ≡ some ct → selected ct ≡ Runs k →
+        (e : Entry) → get_elem? ds.table k ≡ some e →
+        (o : Option CodeInfo) → get_elem? (prog_bodies bs) e.method ≡ o → goal
+      body-at ct k u q e r none b =
+        rw (u, q, r, b) (choose P (CallHeld P) _ (tt, hm, g, w, refl) (tt, hm, g, w, refl))
+      body-at ct k u q e r (some c) b = run ct k u q e r c b (args_for c vs) refl (args c vs h)
+
+      table-at : (ct k : ℕ) → ty.1 ≡ some ct → selected ct ≡ Runs k →
+        (o : Option Entry) → get_elem? ds.table k ≡ o → goal
+      table-at ct k u q none r = rw (u, q, r) (choose P (CallHeld P) _ (tt, hm, g, w, refl) (tt, hm, g, w, refl))
+      table-at ct k u q (some e) r = body-at ct k u q e r (get_elem? (prog_bodies bs) e.method) refl
+
+      dispatch-at : (ct : ℕ) → ty.1 ≡ some ct → (d : Dispatched) → selected ct ≡ d → goal
+      dispatch-at ct u (Runs k) q = table-at ct k u q (get_elem? ds.table k) refl
+      dispatch-at ct u GaveUp q = rw (u, q) (choose P (CallHeld P) _ (tt, hm, g, w, refl) (tt, hm, g, w, refl))
+      dispatch-at ct u (Ambiguous a) q = cases (valid ty.0 ct)
+        (λ c. rw (u, q, c) (choose P (CallHeld P) _ (tt, hm, g, w, refl) (h, hm, g, w, refl)))
+        (λ c. rw (u, q, c) (tt, hm, g, w, refl))
+      dispatch-at ct u NoMethod q =
+        let m2 = record m { process = set_defs (df.with_store ty.0 ds) m.process } in
+        let cands = cl.closest ty.0 ds.decls ds.table (prog_bodies bs) (fn_name fv) m.world ct in
+        cases (valid ty.0 ct)
+          (λ c. cases (pm.has_open ds.table)
+            (λ o. rw (u, q, c, o) (tt, hm, g, w, refl))
+            (λ o. cases (is_inst fv)
+              (λ a. rw (u, q, c, o, a)
+                (inst-held ty.0 ds.decls ds.table (prog_bodies bs) m.world ct fv vs h, hm, g, w, refl))
+              (λ a. cases (is_typ fv && cs.lacks_ctors ty.0 ds.decls dl (eqb (length cands) 0))
+                (λ b. rw (u, q, c, o, a, b) (choose P (CallHeld P) _
+                  (ctor-safe fv vs hf h m2 g hm w) (tt, hm, g, w, refl)))
+                (λ b. rw (u, q, c, o, a, b) (h, hm, g, w, refl)))))
+          (λ c. rw (u, q, c) (tt, hm, g, w, refl))
+
+      check : (o : Option ℕ) → ty.1 ≡ o → goal
+      check none u = rw u (tt, hm, g, w, refl)
+      check (some ct) u = dispatch-at ct u (selected ct) refl
+
+  pub not-callable : (fv : Value) (vs : List Value) → Each (Held P) vs → Raised P (not_callable fv vs)
+  not-callable (function d n) vs h = tt
+  not-callable (typ t n) vs h = tt
+  not-callable (instance d n t) vs h = tt
+  not-callable (ref d i n) vs h = tt
+  not-callable fv vs h = h
+
+  single : (fv : Value) (vs : List Value) (ds : Defs) → Held P fv → Each (Held P) vs →
+    Answer P (cs.convert_one fv vs ds).0
+  single fv (v ∷ []) ds hf h = convert-ok P fv v ds hf h.0
+  single fv other ds hf h = tt
+
+  answer-if : (c : Bool) {a b : Outcome × Defs} →
+    Answer P a.0 → Answer P b.0 → Answer P (cond c a b).0
+  answer-if true h k = h
+  answer-if false h k = k
+
+  no-method : (t : ℕ) (n : List ℕ) (fv : Value) (vs : List Value) (st : List Node) (ct : ℕ) (ds : Defs) →
+    Held P fv → Each (Held P) vs → Answer P (cs.no_method_ctor t n fv vs st ct ds).0
+  no-method t n fv vs st ct ds hf h =
+    let cands = cl.closest st ds.decls ds.table [] n ds.world ct in
+    let num = cs.num_ctor st ds.decls t in
+    answer-if (cs.lacks_ctors st ds.decls t (eqb (length cands) 0))
+      {a = cond num (cs.convert_one fv vs ds) (thrown unsupported, ds)}
+      {b = (thrown (method_candidates n vs cands true), ds)}
+      (answer-if num {a = cs.convert_one fv vs ds} {b = (thrown unsupported, ds)} (single fv vs ds hf h) tt) h
+
+  bare-held : (fv : Value) (vs : List Value) (ds : Defs) → Held P fv → Each (Held P) vs →
+    Answer P (cs.bare_ctor fv vs ds).0
+  bare-held (typ (ty_a t) n) vs ds hf h = check ty.1 refl
+    where
+      ty : List Node × Option ℕ
+      ty = dispatch_type ds.table ds.store (typ (ty_a t) n) vs
+
+      goal : Type 0
+      goal = Answer P (cs.bare_ctor (typ (ty_a t) n) vs ds).0
+
+      found : (ct : ℕ) → ty.1 ≡ some ct → (d : Dispatched) →
+        dispatch ty.0 ds.decls ds.g ds.table ds.world ct ≡ d → goal
+      found ct e NoMethod q = cases (valid ty.0 ct)
+        (λ c. cases (pm.has_open ds.table)
+          (λ o. rw (e, q, c, o) tt)
+          (λ o. rw (e, q, c, o) (no-method t n (typ (ty_a t) n) vs ty.0 ct (df.with_store ty.0 ds) hf h)))
+        (λ c. rw (e, q, c) tt)
+      found ct e other q = cases (valid ty.0 ct) (λ c. rw (e, q, c) tt) (λ c. rw (e, q, c) tt)
+
+      check : (o : Option ℕ) → ty.1 ≡ o → goal
+      check none e = rw e tt
+      check (some ct) e = found ct e _ refl
+  bare-held fv vs ds hf h = tt
+
+  pub bare-safe : (fv : Value) (vs : List Value) → Held P fv → Each (Held P) vs →
+    Safe P (Held P) (bare_m fv vs)
+  bare-safe fv vs hf h m g hm w = choose P (Held P) _
+    (answer-gives P (cs.bare_ctor fv vs m.process.defs).0 (bare-held fv vs m.process.defs hf h), hm, g, w, refl)
+    (not-callable fv vs h, hm, g, w, refl)

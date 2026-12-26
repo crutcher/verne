@@ -1,0 +1,169 @@
+-- The roots of the IR evaluator. P names the handles a collector keeps. A root
+-- description takes P and asks for one proof per reference, even inside a tuple.
+-- See Roots for closure through cells and the theorem about move.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.List use get_or, get_elem?, set, take, drop
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from std.Bool use Bool, true, false, cond
+from Rattle.base.specs use Value, Values, vnil, vcons, tuple, instance, ref, to_list, of_list, Exception,
+    inexact_error, method_error, type_error, bounds_error, method_ambiguity, method_candidates, type_error_in,
+    domain_error, string_index_error, inexact_to, construct_error, method_instance, Outcome, ok, thrown
+from Rattle.ir.specs use CodeInfo, Operand, literal, Stmt, call, atom, assign, gotoifnot, ret, define_method,
+    declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct, declare_global,
+    foreign_call, foreign_global, rhs_atom, rhs_call
+from Rattle.eval.specs.Process use Process, Event, uncaught, Global, UserModule, held
+from Rattle.eval.specs.EvalIr use Frame, Machine, Suspended, State, Result, out_of_fuel, finished, Moved, going,
+    stopped, prog_bodies
+
+pub cases : {T : Type 0} (c : Bool) → (c ≡ true → T) → (c ≡ false → T) → T
+cases true a b = a refl
+cases false a b = b refl
+
+mod _ {A : Type 0} (Q : A → Type 0) where
+  abbrev pub Opt : Option A → Type 0
+  Opt none = Unit {0}
+  Opt (some x) = Q x
+
+  abbrev pub Each : List A → Type 0
+  Each [] = Unit {0}
+  Each (x ∷ xs) = Q x × Each xs
+
+  pub pick : (c : Bool) {x y : A} → Q x → Q y → Q (cond c x y)
+  pick true a b = a
+  pick false a b = b
+
+  pub at-or : (xs : List A) (i : ℕ) (d : A) → Each xs → Q d → Q (get_or xs i d)
+  at-or [] i d h hd = hd
+  at-or (x ∷ xs) zero d h hd = h.0
+  at-or (x ∷ xs) (suc i) d h hd = at-or xs i d h.1 hd
+
+  pub at-opt : (xs : List A) (i : ℕ) → Each xs → Opt (get_elem? xs i)
+  at-opt [] i h = tt
+  at-opt (x ∷ xs) zero h = h.0
+  at-opt (x ∷ xs) (suc i) h = at-opt xs i h.1
+
+  pub set-each : (xs : List A) (i : ℕ) (v : A) → Each xs → Q v → Each (set xs i v)
+  set-each [] i v h hv = tt
+  set-each (x ∷ xs) zero v h hv = (hv, h.1)
+  set-each (x ∷ xs) (suc i) v h hv = (h.0, set-each xs i v h.1 hv)
+
+  pub join-each : (xs ys : List A) → Each xs → Each ys → Each (xs ++ ys)
+  join-each [] ys h k = k
+  join-each (x ∷ xs) ys h k = (h.0, join-each xs ys h.1 k)
+
+  pub take-each : (i : ℕ) (xs : List A) → Each xs → Each (take i xs)
+  take-each zero xs h = tt
+  take-each (suc i) [] h = tt
+  take-each (suc i) (x ∷ xs) h = (h.0, take-each i xs h.1)
+
+  pub drop-each : (i : ℕ) (xs : List A) → Each xs → Each (drop i xs)
+  drop-each zero xs h = h
+  drop-each (suc i) [] h = tt
+  drop-each (suc i) (x ∷ xs) h = drop-each i xs h.1
+
+mod _ (P : ℕ → Type 0) where
+  abbrev mutual
+    pub Held : Value → Type 0
+    Held (ref d i n) = P i
+    Held (tuple vs) = Many vs
+    Held (instance d n v) = Held v
+    Held other = Unit {0}
+
+    pub Many : Values → Type 0
+    Many vnil = Unit {0}
+    Many (vcons v vs) = Held v × Many vs
+
+  pub from-list : (vs : List Value) → Each Held vs → Many (of_list vs)
+  from-list [] h = tt
+  from-list (v ∷ vs) h = (h.0, from-list vs h.1)
+
+  pub to-list : (vs : Values) → Many vs → Each Held (to_list vs)
+  to-list vnil h = tt
+  to-list (vcons v vs) h = (h.0, to-list vs h.1)
+
+  abbrev pub Raised : Exception → Type 0
+  Raised (inexact_error n v) = Held v
+  Raised (method_error n vs) = Each Held vs
+  Raised (type_error v) = Held v
+  Raised (bounds_error v vs) = Held v × Each Held vs
+  Raised (method_ambiguity n vs cs hint) = Each Held vs
+  Raised (method_candidates n vs cs more) = Each Held vs
+  Raised (type_error_in n ctx ty v) = Held v
+  Raised (domain_error v n) = Held v
+  Raised (string_index_error v i) = Held v
+  Raised (inexact_to n t v) = Held v
+  Raised (construct_error n vs) = Each Held vs
+  Raised (method_instance n vs cs hint d) = Each Held vs
+  Raised other = Unit {0}
+
+  abbrev pub Answer : Outcome → Type 0
+  Answer (ok v) = Held v
+  Answer (thrown e) = Raised e
+
+  abbrev pub EventHeld : Event → Type 0
+  EventHeld (uncaught e) = Raised e
+  EventHeld other = Unit {0}
+
+  -- A literal can be any Value, even in well-formed IR.
+  abbrev pub OperandHeld : Operand → Type 0
+  OperandHeld (literal v) = Held v
+  OperandHeld other = Unit {0}
+
+  abbrev pub StmtHeld : Stmt → Type 0
+  StmtHeld (call xs) = Each OperandHeld xs
+  StmtHeld (atom x) = OperandHeld x
+  StmtHeld (assign t (rhs_atom x)) = OperandHeld x
+  StmtHeld (assign t (rhs_call xs)) = Each OperandHeld xs
+  StmtHeld (gotoifnot x l) = OperandHeld x
+  StmtHeld (ret x) = OperandHeld x
+  StmtHeld (define_method n ts vs k) = Each OperandHeld ts × Each OperandHeld vs
+  StmtHeld (declare_type n x) = OperandHeld x
+  StmtHeld (declare_struct n x mu fs ts ps) = OperandHeld x × Each OperandHeld ts × Each OperandHeld ps
+  StmtHeld (new_struct xs) = Each OperandHeld xs
+  StmtHeld (declare_const n x) = OperandHeld x
+  StmtHeld (reserve_struct n x mu fs) = OperandHeld x
+  StmtHeld (fill_struct x ts) = OperandHeld x × Each OperandHeld ts
+  StmtHeld (declare_global n x) = OperandHeld x
+  StmtHeld (foreign_call f xs) = Each OperandHeld xs
+  StmtHeld (foreign_global e x) = OperandHeld x
+  StmtHeld other = Unit {0}
+
+  abbrev pub CodeHeld : CodeInfo → Type 0
+  CodeHeld ci = Each StmtHeld ci.code
+
+  abbrev pub GlobalHeld : Global → Type 0
+  GlobalHeld g = Opt Held (held g.kind)
+
+  abbrev pub ModuleHeld : UserModule → Type 0
+  ModuleHeld u = Each GlobalHeld u.globals
+
+  -- Defs contains type and method indices, not cells. Process.bodies can
+  -- hold code in a parked process. The running program is supplied separately.
+  abbrev pub ProcessHeld : Process → Type 0
+  ProcessHeld p = Each GlobalHeld p.globals × Each ModuleHeld p.modules × Each EventHeld p.trace
+                × Each CodeHeld (prog_bodies p.bodies)
+
+  abbrev pub FrameHeld : Frame → Type 0
+  FrameHeld f = Each (Opt Held) f.slots × Each (Opt Held) f.values × Each Held f.statics
+
+  abbrev pub CallerHeld : Suspended → Type 0
+  CallerHeld c = FrameHeld c.frame
+
+  abbrev pub MachineHeld : Machine → Type 0
+  MachineHeld m = FrameHeld m.frame × ProcessHeld m.process
+
+  abbrev pub Roots : State → Type 0
+  Roots s = MachineHeld s.m × Each CallerHeld s.callers
+
+  abbrev pub ProgramHeld : CodeInfo → Option (List CodeInfo) → Type 0
+  ProgramHeld ci bs = CodeHeld ci × Each CodeHeld (prog_bodies bs)
+
+  abbrev pub ResultHeld : Result → Type 0
+  ResultHeld out_of_fuel = Unit {0}
+  ResultHeld (finished o) = Answer o
+
+  abbrev pub After : Moved → Type 0
+  After (going s) = Roots s
+  After (stopped r m) = ResultHeld r × MachineHeld m

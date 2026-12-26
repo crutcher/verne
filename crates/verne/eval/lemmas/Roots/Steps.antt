@@ -1,0 +1,136 @@
+-- How to prove a step safe for collection. Compare the real step twice,
+-- replacing just the heap. Unkept cells may differ arbitrarily.
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌-◌
+from native.List use length, length-append, get_elem?
+from std.Path use refl, ap, ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Bool use Bool, cond, true, false
+from Rattle.base.specs use Value, Exception
+from Rattle.eval.specs.Process use Cell
+from Rattle.eval.specs.Monad use MS, Step, bind, pure, throw
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, map_step
+from Rattle.eval.specs.EvalIr use Machine, State, Control, next, jump, returned, SControl, plain, s_call,
+    Called, ready, enter, stored, plain_m, ready_m
+from Rattle.eval.specs.Lemmas.Roots.Data use Each, Opt, Held, Raised, FrameHeld, MachineHeld, set-each
+
+abbrev pub Heap : Type 0
+Heap = List Cell
+
+abbrev pub replace : Heap → Machine → Machine
+replace g m = record m { process = record (Machine.process m) { heap = g } }
+
+abbrev pub on-heap : Heap → State → State
+on-heap g s = record s { m = replace g s.m }
+
+-- A mark set P contains the handles still to be allocated. This makes
+-- extending the heap cheap. It imposes no condition on absent cells.
+mod _ (P : ℕ → Type 0) where
+  abbrev pub Fields : Cell → Type 0
+  Fields c = Each (Held P) c.fields
+
+  abbrev pub Closed : Heap → Type 0
+  Closed h = ((i : ℕ) → length h ≤ i → P i) × ((i : ℕ) → P i → Opt Fields (get_elem? h i))
+
+  abbrev pub Same : Heap → Heap → Type 0
+  Same h g = (length h ≡ length g) × ((i : ℕ) → P i → get_elem? h i ≡ get_elem? g i)
+
+  abbrev pub Heaps : Heap → Heap → Type 0
+  Heaps h g = Closed h × Same h g
+
+  pub self : (h : Heap) → Same h h
+  self h = (refl, λ i hi. refl)
+
+  abbrev pub ControlHeld : Control → Type 0
+  ControlHeld next = Unit {0}
+  ControlHeld (jump l) = Unit {0}
+  ControlHeld (returned v) = Held P v
+
+  abbrev pub ActionHeld : SControl → Type 0
+  ActionHeld (plain c) = ControlHeld c
+  ActionHeld (s_call k f dst) = FrameHeld P f
+
+  abbrev pub CallHeld : Called → Type 0
+  CallHeld (ready v) = Held P v
+  CallHeld (enter k fr) = FrameHeld P fr
+
+  abbrev pub Gives : {A : Type 0} → (A → Type 0) → Step A → Type 0
+  Gives Q (done a) = Q a
+  Gives Q (stop e) = Raised P e
+
+  -- The result, including any exception, and all non-heap state agree
+  -- exactly. The two output heaps agree on the same P, closed again.
+  abbrev pub Together : {A : Type 0} → (A → Type 0) → Step A × Machine → Step A × Machine → Type 0
+  Together Q x y = Gives Q x.0 × MachineHeld P x.1 × (g : Heap) × Heaps x.1.process.heap g
+                 × (y ≡ (x.0, replace g x.1))
+
+  abbrev pub Safe : {A : Type 0} → (A → Type 0) → MS Machine A → Type 0
+  Safe Q a = (m : Machine) (g : Heap) → MachineHeld P m → Heaps m.process.heap g →
+    Together Q (a m) (a (replace g m))
+
+  pub choose : {A : Type 0} (Q : A → Type 0) (c : Bool) {x y u v : Step A × Machine} →
+    Together Q x u → Together Q y v → Together Q (cond c x y) (cond c u v)
+  choose Q true a b = a
+  choose Q false a b = b
+
+  pub unit-safe : {A : Type 0} (Q : A → Type 0) (x : A) → Q x → Safe Q (pure x)
+  unit-safe Q x hx m g hm w = (hx, hm, g, w, refl)
+
+  pub fail-safe : {A : Type 0} (Q : A → Type 0) (e : Exception) → Raised P e → Safe Q (throw e)
+  fail-safe Q e he m g hm w = (he, hm, g, w, refl)
+
+  pub then-safe : {A B : Type 0} (Q : A → Type 0) (R : B → Type 0)
+      (a : MS Machine A) (b : A → MS Machine B) →
+      Safe Q a → ((x : A) → Q x → Safe R (b x)) → Safe R (bind a b)
+  then-safe Q R a b ha hb m g hm w = go (a m).0 (a m).1 (a (replace g m)) (ha m g hm w)
+    where
+      go : (o : Step _) (t : Machine) (y : Step _ × Machine) → Together Q (o, t) y →
+        Together R (bind_step (o, t) b) (bind_step y b)
+      go (done x) t y h = rw h.4 (hb x h.0 t h.2 h.1 h.3)
+      go (stop e) t y h = rw h.4 (h.0, h.1, h.2, h.3, refl)
+
+  pub map-safe : {A B : Type 0} (Q : A → Type 0) (R : B → Type 0) (f : A → B)
+      (a : MS Machine A) → ((x : A) → Q x → R (f x)) → Safe Q a →
+      Safe R (λ m. (map_step f (a m).0, (a m).1))
+  map-safe Q R f a hf ha m g hm w =
+    let h = ha m g hm w in
+    (go (a m).0 h.0, h.1, h.2, h.3, ap (λ y. (map_step f y.0, y.1)) h.4)
+    where
+      go : (o : Step _) → Gives Q o → Gives R (map_step f o)
+      go (done x) hx = hf x hx
+      go (stop e) he = he
+
+  pub plain-safe : (a : MS Machine Control) → Safe ControlHeld a → Safe ActionHeld (plain_m a)
+  plain-safe a = map-safe ControlHeld ActionHeld plain a (λ x h. h)
+
+  pub ready-safe : (a : MS Machine Value) → Safe (Held P) a → Safe CallHeld (ready_m a)
+  ready-safe a = map-safe (Held P) CallHeld ready a (λ x h. h)
+
+  pub stored-safe : (i : ℕ) (v : Value) → Held P v → Safe ControlHeld (stored i v)
+  stored-safe i v hv m g hm w =
+    (tt, ((hm.0.0, set-each (Opt (Held P)) m.frame.values (i - 1) (some v) hm.0.1 hv, hm.0.2), hm.1), g, w, refl)
+
+-- Appending the very same cell preserves agreement, including at indices
+-- beyond the new heap. Neither input heap needs to be well formed.
+append-fields : (P : ℕ → Type 0) (h : Heap) (c : Cell) (i : ℕ) →
+  Fields P c → Opt (Fields P) (get_elem? h i) → Opt (Fields P) (get_elem? (h ++ c ∷ []) i)
+append-fields P [] c zero hc old = hc
+append-fields P [] c (suc i) hc old = tt
+append-fields P (a ∷ h) c zero hc old = old
+append-fields P (a ∷ h) c (suc i) hc old = append-fields P h c i hc old
+
+append-same : (h g : Heap) (c : Cell) (i : ℕ) → length h ≡ length g →
+  get_elem? h i ≡ get_elem? g i → get_elem? (h ++ c ∷ []) i ≡ get_elem? (g ++ c ∷ []) i
+append-same [] [] c i len eq = refl
+append-same [] (b ∷ g) c i len eq = absurd omega
+append-same (a ∷ h) [] c i len eq = absurd omega
+append-same (a ∷ h) (b ∷ g) c zero len eq = eq
+append-same (a ∷ h) (b ∷ g) c (suc i) len eq = append-same h g c i omega eq
+
+pub grow : (P : ℕ → Type 0) (h g : Heap) (c : Cell) → Heaps P h g → Fields P c →
+  Heaps P (h ++ c ∷ []) (g ++ c ∷ [])
+grow P h g c w hc =
+  ((λ i hi. w.0.0 i (omega (length-append h (c ∷ []))),
+    λ i hi. append-fields P h c i hc (w.0.1 i hi)),
+   (omega (length-append h (c ∷ []), length-append g (c ∷ []), w.1.0),
+    λ i hi. append-same h g c i w.1.0 (w.1.1 i hi)))

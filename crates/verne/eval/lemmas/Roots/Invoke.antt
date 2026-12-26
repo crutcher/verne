@@ -1,0 +1,157 @@
+-- Reduce arbitrary call sites to obligations on builtins. Besides
+-- invoke, Core has three special entry points in EvalIr. A direct
+-- named call can use just the law for its own name (base-safe).
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from Rattle.base.specs use Value, tuple, nothing, int, float, bool, chr, fixed
+from Rattle.ir.specs use CodeInfo, Operand, global, core, base, user
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step
+from Rattle.eval.specs.Monad use MS, Step, bind, traverse
+from Rattle.eval.specs.EvalIr use Machine, s_apply, bare_m, Called, read_m, invoke, s_builtin, ready_m,
+    s_user_call, builtin_call, apply_type_m, where_m, declare_global_m, kwcall_m, s_splat_m, splat_v, splats,
+    s_value_call, s_splat_then, decl_of, has_bodies
+from Rattle.eval.specs.Lemmas.Roots.Data use Each, Held, Raised, OperandHeld, to-list, join-each, pick
+from Rattle.eval.specs.Lemmas.Roots.Steps use Safe, Gives, CallHeld, then-safe, ready-safe
+from Rattle.eval.specs.Lemmas.Roots.Calls use read-safe, reads-safe, Builtin, direct-safe
+from Rattle.eval.specs.Lemmas.Roots.Apply use apply-safe, bare-safe, not-callable
+from Rattle.eval.specs.Lemmas.Roots.Dispatch use builtin-safe
+from Rattle.eval.specs.Lemmas.Roots.Statement use CallSite
+use Rattle.eval.specs.Eval as ev
+use Rattle.eval.specs.Builtins as bt
+
+mod _ (P : ℕ → Type 0) where
+  pub record Laws : Type 0 where
+    pub ordinary : (n : List ℕ) → Builtin P n
+    pub apply-type : (vs : List Value) → Each (Held P) vs → Safe P (Held P) (apply_type_m vs)
+    pub where-op : (n : List ℕ) (vs : List Value) → Each (Held P) vs → Safe P (Held P) (where_m n vs)
+    pub declare : (vs : List Value) → Each (Held P) vs → Safe P (Held P) (declare_global_m vs)
+
+  when : {A : Type 0} (Q : A → Type 0) (b : Bool) {a c : MS Machine A} →
+    Safe P Q a → Safe P Q c → Safe P Q (cond b a c)
+  when Q true h k = h
+  when Q false h k = k
+
+  after-args : (ci : CodeInfo) (xs : List Operand) (f : List Value → MS Machine Called) →
+    Each (OperandHeld P) xs → ((vs : List Value) → Each (Held P) vs → Safe P (CallHeld P) (f vs)) →
+    Safe P (CallHeld P) (bind (traverse (read_m ci) xs) f)
+  after-args ci xs f h hf = then-safe P (Each (Held P)) (CallHeld P) (traverse (read_m ci) xs) f
+    (reads-safe P ci xs h) hf
+
+  pub base-safe : (bs : Option (List CodeInfo)) (ci : CodeInfo) (n : List ℕ) (xs : List Operand) →
+    Builtin P n → CallSite P bs ci (global base n ∷ xs)
+  base-safe none ci n xs b h = direct-safe P ci n xs b h.1
+  base-safe (some bodies) ci n xs b h = after-args ci xs (s_builtin (some bodies) n) h.1
+    (λ vs hv. builtin-safe P (some bodies) n vs b hv)
+
+  user-safe : (laws : Laws) (bs : Option (List CodeInfo)) (ci : CodeInfo) (f : Operand) (xs : List Operand) →
+    OperandHeld P f → Each (OperandHeld P) xs → Safe P (CallHeld P) (s_user_call bs ci f xs)
+  user-safe laws bs ci f xs hf h =
+    then-safe P (Held P) (CallHeld P) (read_m ci f) _ (read-safe P ci f hf) check
+    where
+      act : Value → Option (List ℕ) → MS Machine Called
+      act v o = elim o [
+        | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) xs) (s_builtin bs n))
+            (ready_m (bind (traverse (read_m ci) xs) (invoke n)))
+        | none ↦ bind (traverse (read_m ci) xs) (λ vs. cond (has_bodies bs)
+            (s_apply bs (decl_of v) v vs) (ready_m (bare_m v vs))) ]
+
+      go : (v : Value) (o : Option (List ℕ)) → Held P v → Safe P (CallHeld P) (act v o)
+      go v (some n) hv = when (CallHeld P) _
+        (after-args ci xs (s_builtin bs n) h (λ vs hs. builtin-safe P bs n vs (laws.ordinary n) hs))
+        (ready-safe P _ (then-safe P (Each (Held P)) (Held P) (traverse (read_m ci) xs) (invoke n)
+          (reads-safe P ci xs h) (laws.ordinary n)))
+      go v none hv = after-args ci xs _ h (λ vs hs. when (CallHeld P) _
+        (apply-safe P bs (decl_of v) v vs hv hs) (ready-safe P _ (bare-safe P v vs hv hs)))
+
+      check : (v : Value) → Held P v → Safe P (CallHeld P) (act v (bt.builtin_of v))
+      check v = go v (bt.builtin_of v)
+
+  -- A keyword refusal can retain its callee's method error arguments.
+  kw-held : (v : Value) → Raised P (ev.kw_error v)
+  kw-held v = go (bt.builtin_of v) refl
+    where
+      go : (o : Option (List ℕ)) → bt.builtin_of v ≡ o → Raised P (ev.kw_error v)
+      go none e = rw e (pick (Raised P) (bt.is_intrinsic_op (bt.value_op v)) tt
+        (pick (Raised P) (bt.kw_op (bt.value_op v)) tt (not-callable P v [] tt)))
+      go (some n) e = rw e (pick (Raised P) (bt.is_intrinsic_op (bt.value_op v)) tt
+        (pick (Raised P) (bt.kw_op (bt.value_op v)) tt tt))
+
+  kw-safe : (ci : CodeInfo) (xs : List Operand) → Each (OperandHeld P) xs →
+    Safe P (Held P) (kwcall_m ci xs)
+  kw-safe ci (nt ∷ f ∷ xs) h = then-safe P (Held P) (Held P) (read_m ci nt) _ (read-safe P ci nt h.0)
+    (λ t ht. then-safe P (Held P) (Held P) (read_m ci f) _ (read-safe P ci f h.1.0)
+      (λ v hv. then-safe P (Each (Held P)) (Held P) (traverse (read_m ci) xs) _ (reads-safe P ci xs h.1.1)
+        (λ vs hs m g hm w. (kw-held v, hm, g, w, refl))))
+  kw-safe ci other h = λ m g hm w. (tt, hm, g, w, refl)
+
+  unpack : (v : Value) → Held P v → Gives P (Each (Held P)) (splat_v v)
+  unpack (tuple vs) h = to-list P vs h
+  unpack nothing h = (tt, tt)
+  unpack (int k) h = (h, tt)
+  unpack (float x) h = (h, tt)
+  unpack (bool c) h = (h, tt)
+  unpack (chr c) h = (h, tt)
+  unpack (fixed k x) h = (h, tt)
+  unpack v h = tt
+
+  unpack-all : (vs : List Value) → Each (Held P) vs → Gives P (Each (Held P)) (splats vs)
+  unpack-all [] h = tt
+  unpack-all (v ∷ vs) h = go (splat_v v) (splats vs) (unpack v h.0) (unpack-all vs h.1)
+    where
+      go : (o r : Step (List Value)) → Gives P (Each (Held P)) o → Gives P (Each (Held P)) r →
+        Gives P (Each (Held P)) (elim o [ | done xs ↦ map_step (λ ys. xs ++ ys) r | stop e ↦ stop e ])
+      go (done xs) (done ys) a b = join-each (Held P) xs ys a b
+      go (done xs) (stop e) a b = b
+      go (stop e) r a b = a
+
+  value-safe : (laws : Laws) (bs : Option (List CodeInfo)) (fv : Value) (vs : List Value) →
+    Held P fv → Each (Held P) vs → Safe P (CallHeld P) (s_value_call bs fv vs)
+  value-safe laws bs fv vs hf h = go (bt.builtin_of fv) refl
+    where
+      go : (o : Option (List ℕ)) → bt.builtin_of fv ≡ o → Safe P (CallHeld P) (s_value_call bs fv vs)
+      go (some n) e = rw e (when (CallHeld P) _
+        (builtin-safe P bs n vs (laws.ordinary n) h) (ready-safe P _ (laws.ordinary n vs h)))
+      go none e = rw e (when (CallHeld P) _ (apply-safe P bs (decl_of fv) fv vs hf h)
+        (λ m g hm w. (not-callable P fv vs h, hm, g, w, refl)))
+
+  splat-safe : (laws : Laws) (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) →
+    Each (OperandHeld P) xs → Safe P (CallHeld P) (s_splat_m bs ci xs)
+  splat-safe laws bs ci (it ∷ f ∷ xs) h =
+    then-safe P (Held P) (CallHeld P) (read_m ci it) _ (read-safe P ci it h.0)
+      (λ iv hi. then-safe P (Held P) (CallHeld P) (read_m ci f) _ (read-safe P ci f h.1.0)
+        (λ fv hf. after-args ci xs (λ vs. s_splat_then bs fv (splats vs)) h.1.1
+          (λ vs hs. go fv (splats vs) hf (unpack-all vs hs))))
+    where
+      go : (fv : Value) (o : Step (List Value)) → Held P fv → Gives P (Each (Held P)) o →
+        Safe P (CallHeld P) (s_splat_then bs fv o)
+      go fv (done vs) hf hvs = value-safe laws bs fv vs hf hvs
+      go fv (stop e) hf he = λ m g hm w. (he, hm, g, w, refl)
+  splat-safe laws bs ci other h = λ m g hm w. (tt, hm, g, w, refl)
+
+  core-safe : (laws : Laws) (bs : Option (List CodeInfo)) (ci : CodeInfo) (n : List ℕ) (xs : List Operand) →
+    CallSite P bs ci (global core n ∷ xs)
+  core-safe laws none ci n xs roots = when (CallHeld P) _
+    (ready-safe P _ (kw-safe ci xs roots.1))
+    (when (CallHeld P) _ (splat-safe laws none ci xs roots.1)
+      (ready-safe P (builtin_call ci (global core n) xs)
+        (then-safe P (Each (Held P)) (Held P) (traverse (read_m ci) xs) _ (reads-safe P ci xs roots.1)
+          (λ vs hs. when (Held P) _ (laws.apply-type vs hs)
+            (when (Held P) _ (laws.where-op n vs hs)
+              (when (Held P) _ (laws.declare vs hs) (laws.ordinary n vs hs)))))))
+  core-safe laws (some bodies) ci n xs roots = when (CallHeld P) _
+    (ready-safe P _ (kw-safe ci xs roots.1))
+    (when (CallHeld P) _ (splat-safe laws (some bodies) ci xs roots.1)
+      (after-args ci xs _ roots.1 (λ vs hs.
+        when (CallHeld P) _ (ready-safe P _ (laws.apply-type vs hs))
+          (when (CallHeld P) _ (ready-safe P _ (laws.where-op n vs hs))
+            (when (CallHeld P) _ (ready-safe P _ (laws.declare vs hs))
+              (builtin-safe P (some bodies) n vs (laws.ordinary n) hs))))))
+
+  pub call-safe : Laws → (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) → CallSite P bs ci xs
+  call-safe laws bs ci [] h = λ m g hm w. (tt, hm, g, w, refl)
+  call-safe laws bs ci (global base n ∷ xs) h = base-safe bs ci n xs (laws.ordinary n) h
+  call-safe laws bs ci (global core n ∷ xs) h = core-safe laws bs ci n xs h
+  call-safe laws bs ci (f ∷ xs) h = user-safe laws bs ci f xs h.0 h.1

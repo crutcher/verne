@@ -1,0 +1,196 @@
+-- Reading an operand can only give references from the frame, a global or the
+-- operand itself. In particular the names supplied by Base and Core are safe
+-- for every set of cells, even the empty set.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or
+from std.Bool use cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from RattleIeee.Float use binary64
+from RattleIeee.Bits use of_bits
+from Rattle.lexer.specs.Lex use same
+from Rattle.types.specs.Typeof use type_value
+from Rattle.types.types use builtins-COUNT, builtins-BUILTIN
+from Rattle.base.specs use Value, Outcome, ok, thrown, function, typ, ty_a, nothing, float, main_module,
+    base_module, core_module, unsupported, refused, undef_var_error, main_scope, declared_scope, local_scope
+from Rattle.ir.specs use CodeInfo, Operand, slot, ssa, literal, global, main, base, core, user
+from Rattle.eval.specs.BaseNames use is_base_export
+from Rattle.eval.specs.EvalIr use Frame, Machine, read
+from Rattle.eval.specs.Process use Process, Global, UserModule, BindingKind, assigned, constant, declared,
+    imported, typed, held, find, is_imported, unbound_error, user_at
+from Rattle.eval.specs.Params use named_head, base_type
+from Rattle.eval.specs.Lemmas.Roots.Data use Held, Raised, Answer, Each, Opt, GlobalHeld, ModuleHeld, MachineHeld,
+    OperandHeld, pick, at-or, at-opt
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Builtins as bt
+
+-- Reading a possible value, with a fallback for a name or a slot that has none.
+or-answer : (P : ℕ → Type 0) (x : Option Value) (o : Outcome) →
+    Opt (Held P) x → Answer P o → Answer P (elim x [ | some v ↦ ok v | none ↦ o ])
+or-answer P (some v) o h j = h
+or-answer P none o h j = j
+
+or-value : (P : ℕ → Type 0) (x y : Option Value) →
+    Opt (Held P) x → Opt (Held P) y → Opt (Held P) (elim x [ | some v ↦ some v | none ↦ y ])
+or-value P (some v) y h j = h
+or-value P none y h j = j
+
+-- Names that carry no references.
+named-held : (P : ℕ → Type 0) (n : List ℕ) → Opt (Held P) (md.named_module n)
+named-held P n =
+  pick (Opt (Held P)) (same (bytes "Core") n) {x = some core_module} tt
+    (pick (Opt (Held P)) (same (bytes "Base") n) {x = some base_module} tt
+      (pick (Opt (Held P)) (same (bytes "Main") n) {x = some main_module} {y = none} tt tt))
+
+base-type-held : (P : ℕ → Type 0) (n : List ℕ) → Opt (Held P) (base_type n)
+base-type-held P n = go (type_value n)
+  where
+    go : (x : Option (ℕ × List ℕ)) → Opt (Held P) (elim x [
+      | some t ↦ some (typ (ty_a t.0) t.1)
+      | none ↦ cond (same n (bytes "NamedTuple")) (some named_head) none ])
+    go (some t) = tt
+    go none = pick (Opt (Held P)) (same n (bytes "NamedTuple")) {x = some named_head} {y = none} tt tt
+
+pub fn-held : (P : ℕ → Type 0) (k : ℕ) → Opt (Held P) (bt.fn_of_op k)
+fn-held P k = pick (Opt (Held P)) (bt.fn_op k)
+  {x = some (function (builtins-COUNT + k - 1) (bt.shown k))} {y = none} tt tt
+
+core-fn-held : (P : ℕ → Type 0) (n : List ℕ) → Opt (Held P) (bt.core_fn_of n)
+unfolding bt.core_fn_of
+core-fn-held P n = pick (Opt (Held P)) (bt.core_op (bt.op_of n) && same n (bt.canon (bt.op_of n)))
+  {x = bt.fn_of_op (bt.op_of n)} {y = none} (fn-held P (bt.op_of n)) tt
+
+-- An intrinsic's instance holds just a tuple of one symbol.
+intrinsic-held : (P : ℕ → Type 0) (n : List ℕ) → Opt (Held P) (bt.intrinsic_of n)
+unfolding bt.intrinsic_of
+intrinsic-held P n = pick (Opt (Held P)) (bt.is_intrinsic_op (bt.op_of n) && not (same n (bt.canon (bt.op_of n))))
+  {x = some (bt.intrinsic_value n)} {y = none} (tt, tt) tt
+
+core-type-held : (P : ℕ → Type 0) (n : List ℕ) → Opt (Held P) (bt.core_type_of n)
+core-type-held P n = pick (Opt (Held P)) (same n (bytes "Builtin"))
+  {x = some (typ (ty_a builtins-BUILTIN) (bytes "Core.Builtin"))} tt
+  (pick (Opt (Held P)) (same n (bytes "IntrinsicFunction"))
+    {x = some (typ (ty_a bt.INTRINSIC_TYPE) (bytes "Core.IntrinsicFunction"))} {y = none} tt tt)
+
+core-held : (P : ℕ → Type 0) (n : List ℕ) → Answer P (md.core_name n)
+core-held P n =
+  let last : Option Value = elim (bt.intrinsic_of n) [ | some v ↦ some v | none ↦ bt.core_fn_of n ] in
+  let rest : Option Value = elim (bt.core_type_of n) [ | some v ↦ some v | none ↦ last ] in
+  or-answer P (md.core_value n) (thrown unsupported)
+    (or-value P (base_type n) rest (base-type-held P n)
+      (or-value P (bt.core_type_of n) last (core-type-held P n)
+        (or-value P (bt.intrinsic_of n) (bt.core_fn_of n) (intrinsic-held P n) (core-fn-held P n)))) tt
+
+base-held : (P : ℕ → Type 0) (n : List ℕ) → Answer P (md.base_name n)
+base-held P n =
+  let absent : Outcome = cond (is_base_export n) (thrown (refused 2500)) (thrown (undef_var_error n main_scope)) in
+  let fn : Outcome = elim (bt.fn_of_op (bt.op_of n)) [ | some f ↦ ok f | none ↦ thrown (refused 2501) ] in
+  or-answer P (md.named_module n) (md.base_value n) (named-held P n)
+    (pick (Answer P) (same n (bytes "nothing")) {x = ok nothing} tt
+      (pick (Answer P) (same n (bytes "Inf")) {x = ok (float (of_bits binary64 9218868437227405312))} tt
+        (pick (Answer P) (same n (bytes "NaN")) {x = ok (float (of_bits binary64 9221120237041090560))} tt
+          (or-answer P (base_type n) (cond (eqb (bt.op_of n) 0) absent fn) (base-type-held P n)
+            (pick (Answer P) (eqb (bt.op_of n) 0) {x = absent} {y = fn}
+              (pick (Answer P) (is_base_export n) {x = thrown (refused 2500)} {y = thrown (undef_var_error n main_scope)} tt tt)
+              (or-answer P (bt.fn_of_op (bt.op_of n)) (thrown (refused 2501)) (fn-held P (bt.op_of n)) tt))))))
+
+-- Main searches its own globals first.
+abbrev binding-held : (ℕ → Type 0) → BindingKind → Type 0
+binding-held P k = Opt (Held P) (held k)
+
+find-held : (P : ℕ → Type 0) (n : List ℕ) (gs : List Global) →
+    Each (GlobalHeld P) gs → Opt (binding-held P) (find n gs)
+find-held P n [] h = tt
+find-held P n (g ∷ gs) h = pick (Opt (binding-held P)) (same (Global.name g) n)
+  {x = some (Global.kind g)} {y = find n gs} h.0 (find-held P n gs h.1)
+
+unbound-held : (P : ℕ → Type 0) (n : List ℕ) (k : BindingKind) →
+    Raised P (unbound_error n k) × Raised P (md.hinted k)
+unbound-held P n (assigned v) = (tt, tt)
+unbound-held P n (constant v) = (tt, tt)
+unbound-held P n declared = (tt, tt)
+unbound-held P n imported = (tt, tt)
+unbound-held P n (typed i ov) = (tt, tt)
+
+main-held : (P : ℕ → Type 0) (n : List ℕ) (gs : List Global) →
+    Each (GlobalHeld P) gs → Answer P (md.main_read n gs)
+main-held P n gs h = go (find n gs) (find-held P n gs h)
+  where
+    go : (x : Option BindingKind) → Opt (binding-held P) x → Answer P (elim x [
+      | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (md.base_name n)
+          (thrown (cond (md.base_lacks n) (unbound_error n k) (md.hinted k))) ]
+      | none ↦ md.base_name n ])
+    go none q = base-held P n
+    go (some k) q =
+      let e = cond (md.base_lacks n) (unbound_error n k) (md.hinted k) in
+      or-answer P (held k) (cond (is_imported k) (md.base_name n) (thrown e)) q
+        (pick (Answer P) (is_imported k) {x = md.base_name n} {y = thrown e} (base-held P n)
+          (pick (Raised P) (md.base_lacks n) {x = unbound_error n k} {y = md.hinted k}
+            (unbound-held P n k).0 (unbound-held P n k).1))
+
+-- A user module changes only the scope of a missing name.
+in-module-held : (P : ℕ → Type 0) (s : List ℕ) (o : Outcome) → Answer P o → Answer P (md.in_module s o)
+in-module-held P s (thrown (undef_var_error n main_scope)) h = tt
+in-module-held P s (thrown (undef_var_error n declared_scope)) h = tt
+in-module-held P s o h = h
+
+known-held : (P : ℕ → Type 0) (o : Outcome) → Answer P o → Answer P (md.known o)
+known-held P (ok v) h = h
+known-held P (thrown e) h = tt
+
+user-held : (P : ℕ → Type 0) (n : List ℕ) (x : Option UserModule) →
+    Opt (ModuleHeld P) x → Answer P (elim x [ | some u ↦ md.user_read u n | none ↦ thrown (refused 4004) ])
+user-held P n (some u) h =
+  in-module-held P (UserModule.shown u) (md.main_read n (UserModule.globals u)) (main-held P n (UserModule.globals u) h)
+user-held P n none h = tt
+
+module-held : (P : ℕ → Type 0) (k : ℕ) (n : List ℕ) (gs : List Global) (us : List UserModule) →
+    Each (GlobalHeld P) gs → Each (ModuleHeld P) us → Answer P (md.module_get k n gs us)
+module-held P k n gs us g h =
+  pick (Answer P) (eqb k 0) {x = md.main_read n gs} (main-held P n gs g)
+    (pick (Answer P) (eqb k 1) {x = md.known (md.base_name n)} (known-held P (md.base_name n) (base-held P n))
+      (pick (Answer P) (eqb k 2) {x = md.core_get n}
+        (pick (Answer P) (same n (bytes "Base")) {x = thrown unsupported} tt
+          (or-answer P (md.named_module n) (md.core_name n) (named-held P n) (core-held P n)))
+        (user-held P n (user_at k us) (pick (Opt (ModuleHeld P)) (ltb k 3)
+          {x = none} {y = get_elem? us (k - 3)} tt (at-opt (ModuleHeld P) us (k - 3) h)))))
+
+pub read-held : (P : ℕ → Type 0) (ci : CodeInfo) (x : Operand) (m : Machine) →
+    OperandHeld P x → MachineHeld P m → Answer P (read ci x m)
+read-held P ci (slot s) m z h = or-answer P (get_or (Frame.slots (Machine.frame m)) (s - 1) none)
+  (thrown (undef_var_error (get_or (CodeInfo.slotnames ci) (s - 1) []) local_scope))
+  (at-or (Opt (Held P)) (Frame.slots (Machine.frame m)) (s - 1) none h.0.0 tt) tt
+read-held P ci (ssa j) m z h = or-answer P (get_or (Frame.values (Machine.frame m)) (j - 1) none)
+  (thrown unsupported) (at-or (Opt (Held P)) (Frame.values (Machine.frame m)) (j - 1) none h.0.1 tt) tt
+read-held P ci (global main n) m z h = main-held P n (Process.globals (Machine.process m)) h.1.0
+read-held P ci (global base n) m z h = base-held P n
+read-held P ci (global core n) m z h = core-held P n
+read-held P ci (global (user k) n) m z h = module-held P k n
+  (Process.globals (Machine.process m)) (Process.modules (Machine.process m)) h.1.0 h.1.1
+read-held P ci (literal v) m z h = z
+
+-- Refusing a store to a user module cannot itself introduce a reference.
+stored-blocks-held : (P : ℕ → Type 0) (nm n : List ℕ) (k : BindingKind) →
+    Opt (Raised P) (md.stored_blocks nm n k)
+stored-blocks-held P nm n (assigned v) = tt
+stored-blocks-held P nm n (constant v) = tt
+stored-blocks-held P nm n declared = tt
+stored-blocks-held P nm n imported = tt
+stored-blocks-held P nm n (typed i ov) = tt
+
+pub blocks-held : (P : ℕ → Type 0) (k : ℕ) (n : List ℕ) (us : List UserModule) →
+    Opt (Raised P) (md.user_store_blocks k n us)
+blocks-held P k n us = check-module (user_at k us)
+  where
+    check-name : (nm : List ℕ) (x : Option BindingKind) →
+        Opt (Raised P) (elim x [ | some b ↦ md.stored_blocks nm n b | none ↦ none ])
+    check-name nm (some b) = stored-blocks-held P nm n b
+    check-name nm none = tt
+
+    check-module : (x : Option UserModule) → Opt (Raised P) (elim x [
+      | some u ↦ elim (find n (UserModule.globals u)) [ | some b ↦ md.stored_blocks (UserModule.name u) n b | none ↦ none ]
+      | none ↦ some (refused 4008) ])
+    check-module (some u) = check-name (UserModule.name u) (find n (UserModule.globals u))
+    check-module none = tt

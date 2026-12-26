@@ -1,0 +1,121 @@
+-- A collector may choose again before every move, so even a cell
+-- used earlier in this run can be reclaimed. It may use the remaining
+-- step budget to schedule collections. Returning the old heap skips one.
+from Prim.Native.Nat use ℕ, zero, suc
+from std.List use List
+from native.List use length, get_elem?
+from std.Option use Option
+from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use State, Machine, Result, Moved, going, stopped, move, s_go, s_run, start_at,
+    weight, out_of_fuel, depth, runner, run_from_with, out_of_calls
+from Rattle.eval.specs.Lemmas.Roots.Move use ProgramHeld, Heap, Same, Heaps, Match, Obligation, on-heap, replace,
+    Mark, Reach, move-safe, follow, least, marked, closed, enough
+from Rattle.eval.specs.Lemmas.Roots.Steps use self
+from Rattle.eval.specs.Lemmas.Roots.Run use final
+from Rattle.eval.specs.Lemmas.Agree use s_run-agrees
+
+abbrev pub Collector : Type 0
+Collector = ℕ → State → Heap
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  abbrev pub Keeps : Collector → Type 0
+  Keeps gc = (n : ℕ) (s : State) → (length s.m.process.heap ≡ length (gc n s)) ×
+    ((i : ℕ) → Reach ci bs (going s) i → get_elem? s.m.process.heap i ≡ get_elem? (gc n s) i)
+
+  -- Only the path set at the start of each move needs the call law.
+  abbrev pub Calls : Type 0
+  Calls = (s : State) → Obligation (Mark ci bs (going s)) ci bs s
+
+  abbrev pub Equal : Moved → Moved → Type 0
+  Equal a b = Match (Mark ci bs a) a b
+
+  -- Forget old marks after the move. The new roots and every field
+  -- reached from them are covered by the old marks.
+  trim : (P : ℕ → Type 0) (a b : Moved) →
+    ProgramHeld P ci bs → Match P a b → Equal a b
+  trim P a b code t =
+    ((marked ci bs a).1, t.1, (closed ci bs a, (t.2.1.0, λ i r.
+      t.2.1.1 i (least ci bs a P code t.0 t.2.0 i r))), t.3)
+
+  -- The next collection runs on the heap left by the preceding
+  -- collection. Every original path still exists there.
+  again : (gc : Collector) → Keeps gc → (n : ℕ) (s : State) (g : Heap) →
+    Same (Mark ci bs (going s)) s.m.process.heap g →
+    Heaps (Mark ci bs (going s)) s.m.process.heap (gc n (on-heap g s))
+  again gc keeps n s g w =
+    let a = going s in
+    let b = going (on-heap g s) in
+    let k = keeps n (on-heap g s) in
+    let t = enough ci bs b (gc n (on-heap g s)) k.0 k.1 in
+    let r = marked ci bs b in
+    (closed ci bs a, (w.0 ∙ t.1.0, λ i p.
+      w.1 i p ∙ t.1.1 i (follow ci bs a g w (Mark ci bs b) r.0 r.1 t.0 i p)))
+
+  abbrev pub collect-go : Collector → ℕ → ℕ → State → Result × Machine
+  collect-go gc zero lim s = (out_of_fuel, s.m)
+  collect-go gc (suc n) lim s = elim (move lim ci bs (on-heap (gc (suc n) s) s)) [
+    | going a ↦ collect-go gc n lim a
+    | stopped r m ↦ (r, m) ]
+
+  go : (gc : Collector) → Keeps gc → Calls → (n lim : ℕ) (s : State) (g : Heap) →
+    Same (Mark ci bs (going s)) s.m.process.heap g →
+    Equal (final (s_go n lim ci bs s)) (final (collect-go gc n lim (on-heap g s)))
+  go gc keeps calls zero lim s g w =
+    trim (Mark ci bs (going s)) (stopped out_of_fuel s.m) (stopped out_of_fuel (replace g s.m))
+      (marked ci bs (going s)).0
+      ((tt, (marked ci bs (going s)).1.0), g, (closed ci bs (going s), w), refl)
+  go gc keeps calls (suc n) lim s g w =
+    let j = gc (suc n) (on-heap g s) in
+    let h = marked ci bs (going s) in
+    let t = move-safe (Mark ci bs (going s)) lim ci bs s j h.0 h.1 (again gc keeps (suc n) s g w) (calls s) in
+    let a = move lim ci bs s in
+    let b = move lim ci bs (on-heap j s) in
+    next a b (trim (Mark ci bs (going s)) a b h.0 t) (go gc keeps calls n lim)
+    where
+      left : Moved → Result × Machine
+      left x = elim x [ | going a ↦ s_go n lim ci bs a | stopped r m ↦ (r, m) ]
+
+      right : Moved → Result × Machine
+      right x = elim x [ | going a ↦ collect-go gc n lim a | stopped r m ↦ (r, m) ]
+
+      next : (a b : Moved) → Equal a b →
+        ((s : State) (g : Heap) → Same (Mark ci bs (going s)) s.m.process.heap g →
+          Equal (final (s_go n lim ci bs s)) (final (collect-go gc n lim (on-heap g s)))) →
+        Equal (final (left a)) (final (right b))
+      next (going s) b t ih = rw t.3 (ih s t.1 t.2.1)
+      next (stopped r m) b t ih = rw t.3 (t.0, t.1, t.2, refl)
+
+  abbrev pub collected : Collector → ℕ → State → Result × Machine
+  collected gc lim s = collect-go gc (weight lim s) lim s
+
+  pub gc-same : (gc : Collector) → Keeps gc → Calls → (lim : ℕ) (s : State) →
+    Equal (final (s_run lim ci bs s)) (final (collected gc lim s))
+  gc-same gc keeps calls lim s = go gc keeps calls (weight lim s) lim s s.m.process.heap
+    (self (Mark ci bs (going s)) s.m.process.heap)
+
+  -- Relate the collecting machine to the original recursion. Agree
+  -- compares the process and the result up to exhaustion of calls.
+  abbrev rec : ℕ → Machine → Result × Machine
+  rec f m = run_from_with (runner bs depth) bs ci f 1 m
+
+  pub gc-agrees : (gc : Collector) → Keeps gc → Calls → (f : ℕ) (m : Machine) →
+    let a = s_run depth ci bs (start_at 1 f m) in
+    let b = collected gc depth (start_at 1 f m) in
+    (out_of_calls b.0 ≡ out_of_calls (rec f m).0) ×
+    Heaps (Mark ci bs (final a)) (rec f m).1.process.heap b.1.process.heap ×
+    (b.1.process ≡ record (rec f m).1.process { heap = b.1.process.heap })
+  gc-agrees gc keeps calls f m =
+    let t = gc-same gc keeps calls depth (start_at 1 f m) in
+    let q = s_run-agrees ci bs f m in
+    let a = s_run depth ci bs (start_at 1 f m) in
+    let b = collected gc depth (start_at 1 f m) in
+    let eq : b ≡ (a.0, replace t.1 a.1) = ap unstop t.3 in
+    (ap (λ x. out_of_calls x.0) eq ∙ q.0,
+     rw (← q.1, eq) t.2,
+     ap (λ x. x.1.process) eq ∙ ap (λ p. record p { heap = t.1 }) q.1 ∙
+       ap (λ g. record (rec f m).1.process { heap = g }) (sym (ap (λ x. x.1.process.heap) eq)))
+    where
+      unstop : Moved → Result × Machine
+      unstop (going s) = (out_of_fuel, s.m)
+      unstop (stopped r m) = (r, m)
