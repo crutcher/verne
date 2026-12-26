@@ -215,7 +215,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115, 122, 125]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -353,7 +353,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["33", "3", "8", "5", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["35", "3", "8", "5", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)
@@ -785,4 +785,10 @@ test("a frame that binds `repr` hides Base's: the program prints with `Base.repr
   const xs = byId(sample());
   expect(body(xs.get("115"))).toContain("    let operand_1 = (repr), operand_2 = (\"1\")\n        println(Base.repr(operand_1 == operand_2))");
   expect(body(xs.get("112"))).toContain("    println(repr(operand_1 == operand_2))");
+});
+
+test("a call made for its effect with a `do` block, or a `->` function first, changes its first other argument: it is setup", () => {
+  const xs = byId(sample());
+  expect(body(xs.get("122"))?.split("\n").slice(0, 4)).toEqual(["d1 = Dict{Symbol,Int}()", "get!(d1, :k) do", "    1", "end"]);
+  expect(body(xs.get("125"))?.split("\n").slice(0, 2)).toEqual(["d2 = Dict{Symbol,Int}()", "get!(() -> 2, d2, :k)"]);
 });
