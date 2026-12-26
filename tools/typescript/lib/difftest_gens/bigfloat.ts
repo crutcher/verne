@@ -242,6 +242,40 @@ export function genIntBase(c: Choices): bigint {
 }
 
 /**
+ * `inttext`'s integer (#2002): small, near a width's limit either side of 0, of any size up to 127
+ * bits, or rarely a `UInt128` past `Int128` (which a base of 0 or below meets with `InexactError`).
+ */
+export function genTextInt(c: Choices): bigint {
+  const negative = c.draw(1) === 1n;
+  const k = c.draw(7);
+  let n: bigint;
+  if (k < 3n) n = c.draw(300);
+  else if (k < 5n) n = (1n << at(INT_WIDTHS, c.draw(INT_WIDTHS.length - 1))) - 2n + c.draw(3);
+  else if (k < 7n) n = c.draw((1n << c.draw(127)) - 1n);
+  else return (1n << 127n) + c.draw((1n << 127n) - 1n);
+  return signed(negative, n > 1n << 127n ? 1n << 127n : n);
+}
+
+/** `inttext`'s base: 2, 8, 10 or 16 (each its own writer in Julia), any from ±2 to ±62, or rarely one Julia refuses: 0, ±1, ±63, or past a word's 32 bits. */
+export function genTextBase(c: Choices): bigint {
+  const k = c.draw(15);
+  if (k < 4n) return at([2n, 8n, 10n, 16n], k);
+  if (k < 8n) return 2n + c.draw(60);
+  if (k < 12n) return -2n - c.draw(60);
+  if (k < 14n) return at([0n, 1n, -1n, 63n, -63n, 36n, 37n, -36n, -37n], c.draw(8));
+  return signed(c.draw(1) === 1n, c.draw(1n << 40n));
+}
+
+/** `inttext`'s pad: 1 (the default) half the time, else 0 or below, up to 140, or rarely past numtext's limit of 2^30. */
+export function genTextPad(c: Choices): bigint {
+  const k = c.draw(15);
+  if (k < 8n) return 1n;
+  if (k < 10n) return -c.draw(5);
+  if (k < 14n) return c.draw(140);
+  return at([(1n << 30n) + 1n, 1n << 62n, -(1n << 62n)], c.draw(2));
+}
+
+/**
  * A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's exact and
  * far paths meet), or near MPFR's exponent range of ±(2^62 - 1).
  */
@@ -333,6 +367,9 @@ export const GENERATORS: Record<string, Generator> = {
   intsigned: genIntSigned,
   intbits: genIntBits,
   intbase: genIntBase,
+  textint: genTextInt,
+  textbase: genTextBase,
+  textpad: genTextPad,
 };
 
 export const CRATE: Crate = {
@@ -360,6 +397,7 @@ export const CRATE: Crate = {
     parse: ["floattext", "precision", "bfmode"],
     intparse: ["inttext", "intsigned", "intbits", "intbase"],
     f64parse: ["f64text", "zero", "zero"],
+    inttext: ["textint", "textbase", "textpad"],
     sci: ["int", "precision", "bfexp", "precision"],
     str: ["strint", "strprecision", "strexp"],
     toint: ["int", "precision", "bfexp", "bfmode"],
