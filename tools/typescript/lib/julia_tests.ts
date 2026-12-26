@@ -128,6 +128,11 @@ export interface Extracted {
   program?: string;
   /** Base's and Core's names the program reads, sorted: in the test, its setup, and the headers around it. */
   globals?: string[];
+  /**
+   * The program's lines (1-based, first and last) that hold the test's own expression: where an error a
+   * `@test_throws` program expects must come from, not from its setup.
+   */
+  test?: [number, number];
 }
 
 const TEST_KINDS = new Set(["test", "throws", "broken", "skip", "other_test"]);
@@ -343,6 +348,17 @@ export function comparisonLines(src: Buffer, t: Stmt): string | null {
   return [`let ${lets}`, `    println(repr(${verdict}))`, ...names.map((n) => `    println(repr(${n}))`), "end"].join("\n");
 }
 
+/**
+ * Where the test's own lines `own` sit in `program`: the last place its first line is written (inside a
+ * helper function's text for a test made from the function's call), and as many lines on.
+ */
+export function testLines(program: string, own: string): { test?: [number, number] } {
+  const lines = program.split("\n");
+  const first = own.split("\n")[0]?.trim() ?? "";
+  for (let i = lines.length - 1; i >= 0; i--) if (first !== "" && lines[i]?.trim() === first) return { test: [i + 1, i + own.split("\n").length] };
+  return {};
+}
+
 /** The header comment every program starts with. */
 export function header(id: string, kind: string, source: string): string {
   return `# ${kind === "throws" ? "@test_throws" : "@test"} at ${id} of ${source}, extracted by tools/typescript/src/julia_tests.ts (#2551)`;
@@ -416,7 +432,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     const texts = new Map([[def, helperText(src, def, t, last)]]);
     // What the test itself needs too, as the function's text holds it: a macro only the tests call.
     const needed = new Set([...(site.st.use ?? []), ...(t.use ?? [])]);
-    const done = program(base, t, site.frames, stripInferred(src, site.st.s, site.st.e, site.st.inf), needed, [site.st], texts);
+    const done = program(base, t, site.frames, stripInferred(src, site.st.s, site.st.e, site.st.inf), needed, [site.st], texts, last);
     return done.program !== undefined && !done.setup.includes(def) ? { ...base, skip: "function" } : done;
   };
 
@@ -451,6 +467,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     needed: Set<string>,
     also: Stmt[],
     texts?: Map<Stmt, string>,
+    own = last,
   ): Extracted & { setup: Stmt[] } => {
     const { text, setup } = assemble(src, frames, last, needed, texts);
     // What the program holds: the test, its setup, and the headers of the frames around it.
@@ -486,7 +503,8 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     else if (frames.some((f) => f.owner !== null && f.how === "wrap")) need = "wrapped";
     else need = "literal";
     const globals = [...new Set([...held.flatMap((x) => x.glob ?? []), ...(need === "included" ? ["include"] : [])])].sort();
-    return { ...base, need, program: [header(base.id, st.k, source), ...prelude, text, ""].join("\n"), globals, setup };
+    const text_ = [header(base.id, st.k, source), ...prelude, text, ""].join("\n");
+    return { ...base, need, program: text_, globals, setup, ...testLines(text_, own) };
   };
 
   visit(top, null, "top", []);

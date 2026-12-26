@@ -257,6 +257,16 @@ export interface Outcome {
   status: string;
   stdout: string;
   timedOut: boolean;
+  /** For an error, the program's lines its stack trace names (`@ … prog.jl:4:5`, `in expression starting at prog.jl:3`). */
+  lines?: number[];
+}
+
+/** The lines of `file` (a program's path) that an error's stack trace in `stderr` names, in order, once each. */
+export function traceLines(stderr: string, file: string): number[] {
+  const base = file.split("/").pop() ?? file;
+  const esc = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^\\s*@ .*|^in expression starting at .*)\\b${esc}:(\\d+)`, "gm");
+  return [...new Set([...stderr.matchAll(re)].map((m) => Number(m[1])))];
 }
 
 /** A run's status line, as `regenerate.sh` reads Julia's: `ok`, or the error's first line, less `ERROR: LoadError: `. */
@@ -303,7 +313,8 @@ async function runOne(cmd: string[], file: string, seconds: number): Promise<Out
   if (stdout === null) return { status: `printed more than ${MAX_OUTPUT} bytes`, stdout: "", timedOut: false };
   // A `capped` run killed by its own `timeout` (exit 137, not at the cap) ran out of time too.
   if (exit === 137 && !stderr.includes("memory cap") && cmd[0]?.endsWith("probe.sh")) timedOut = true;
-  return { status: timedOut ? "timeout" : statusOf(exit, stderr), stdout, timedOut };
+  const status = timedOut ? "timeout" : statusOf(exit, stderr);
+  return status === "ok" || timedOut ? { status, stdout, timedOut } : { status, stdout, timedOut, lines: traceLines(stderr, file) };
 }
 
 /** `f` over `items`, at most `jobs` at once, the results in `items`' order. */
@@ -321,7 +332,11 @@ async function pool<T, R>(items: T[], jobs: number, f: (t: T) => Promise<R>): Pr
   return out;
 }
 
-/** A program's verdict. `julia_error` and `no_throw` are the extractor's failures: Julia didn't do what the test did. */
+/**
+ * A program's verdict. `julia_error` and `no_throw` are the extractor's failures: Julia didn't do what the
+ * test did. A `@test_throws` program whose Julia error comes from its setup, not the test's own lines
+ * (`inSetup`), is `julia_error` too (`in setup: …`), however Verne fails.
+ */
 export interface Verdict {
   id: string;
   verdict: "agree" | "differ" | "known" | "refused" | "julia_error" | "no_throw" | "timeout" | "skipped";
@@ -340,10 +355,18 @@ const shown = (o: Outcome, path: string) =>
  * stopping at `UndefVarError` for one (`include`, `@test`), where Julia doesn't, lacks it, a refusal
  * (`lacks include`), not a difference.
  */
-export function judge(kind: string, julia: Outcome, verne: Outcome, path: string, lacks: (name: string) => boolean = () => false): Omit<Verdict, "id" | "hash"> {
+export function judge(
+  kind: string,
+  julia: Outcome,
+  verne: Outcome,
+  path: string,
+  lacks: (name: string) => boolean = () => false,
+  test?: [number, number],
+): Omit<Verdict, "id" | "hash"> {
   if (julia.timedOut) return { verdict: "julia_error", detail: "timeout" };
   if (kind === "test" && julia.status !== "ok") return { verdict: "julia_error", detail: julia.status };
   if (kind === "throws" && julia.status === "ok") return { verdict: "no_throw", detail: "" };
+  if (kind === "throws" && inSetup(julia, test)) return { verdict: "julia_error", detail: `in setup: ${julia.status}` };
   if (verne.timedOut) return { verdict: "timeout", detail: "" };
   const refusal = /not supported by verne yet:? ?(.*)$/.exec(verne.status);
   if (refusal) return { verdict: "refused", detail: refusal[1] || "(unnamed)" };
@@ -351,6 +374,18 @@ export function judge(kind: string, julia: Outcome, verne: Outcome, path: string
   if (undefined_ && lacks(undefined_[1] ?? "") && julia.status !== verne.status) return { verdict: "refused", detail: `lacks ${undefined_[1]}` };
   const why = agree(shown(julia, path), shown(verne, path), ["float"], path, []);
   return why === null ? { verdict: "agree", detail: "" } : { verdict: "differ", detail: `${verne.status} | ${why.split("\n")[0]}` };
+}
+
+/**
+ * Whether Julia's error came from the program's setup, not the test's own lines: no line of its stack
+ * trace is among them. Such a program tests nothing, even when Verne fails the same way (13 programs of
+ * test/core.jl once agreed so, on a stray `(::Union{C14919,D14919})() = …` that named undefined types).
+ * Unknown (no lines, or no test lines) is not setup.
+ */
+export function inSetup(julia: Outcome, test?: [number, number]): boolean {
+  const lines = julia.lines ?? [];
+  if (test === undefined || lines.length === 0) return false;
+  return !lines.some((n) => n >= test[0] && n <= test[1]);
 }
 
 type Judged = Omit<Verdict, "id" | "hash">;
@@ -399,8 +434,16 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
       if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
     }
     const lacks = (n: string) => n.startsWith("@") || (x.globals ?? []).includes(n);
-    const recursion = judge(x.kind, expected, await runOne([BINARY], path, 60), path, lacks);
-    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path, lacks) : recursion;
+    const verne = await runOne([BINARY], path, 60);
+    let recursion = judge(x.kind, expected, verne, path, lacks, x.test);
+    // An error Julia's run was kept with before its stack trace's lines were (2026-12-26): when it would
+    // agree, Julia runs it again for them, so that an error from setup is told from the test's.
+    if (recursion.verdict === "agree" && x.kind === "throws" && expected.lines === undefined) {
+      expected = await runOne(capped(julia, 300), path, 310);
+      if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
+      recursion = judge(x.kind, expected, verne, path, lacks, x.test);
+    }
+    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path, lacks, x.test) : recursion;
     return { id: x.id, hash, ...withKnown(bothPasses(recursion, machine), known.get(x.id)) };
   });
 }

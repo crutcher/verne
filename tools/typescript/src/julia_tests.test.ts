@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
-import { comparisonLines, extract, type Extracted, type FileShape } from "../lib/julia_tests.ts";
+import { comparisonLines, extract, type Extracted, type FileShape, testLines } from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
   asIssues,
@@ -13,6 +13,7 @@ import {
   bothPasses,
   formatPassing,
   formatRank,
+  inSetup,
   judge,
   type Outcome,
   parseFiles,
@@ -26,6 +27,7 @@ import {
   parseRegistry,
   statusOf,
   textUpTo,
+  traceLines,
   survey,
   tally,
   type Verdict,
@@ -237,6 +239,43 @@ test("a run's output is read up to a bound; past it, the run is stopped and ther
   expect(await textUpTo(stream("ab", "c"), 3, () => stopped++)).toBe("abc");
   expect(await textUpTo(stream("ab", "cd"), 3, () => stopped++)).toBeNull();
   expect(stopped).toBe(1);
+});
+
+test("an error's lines are those of the program its stack trace and its expression name", () => {
+  const stderr = [
+    "ERROR: LoadError: TypeError: in C2, in T, expected T<:Union{Nothing, Int64}, got Type{Float64}",
+    "Stacktrace:",
+    "   @ Base ../usr/share/julia/base/boot.jl:2",
+    "   @ Main /b/programs/test_core.jl_4118.jl:2",
+    "   @ /b/programs/test_core.jl_4118.jl:4:5",
+    "   @ /b/programs/other_test_core.jl_4118.jl:9",
+    "in expression starting at /b/programs/test_core.jl_4118.jl:3",
+  ].join("\n");
+  expect(traceLines(stderr, "/b/programs/test_core.jl_4118.jl")).toEqual([2, 4, 3]);
+  expect(traceLines("ERROR: x\n", "/b/p.jl")).toEqual([]);
+});
+
+test("a @test_throws whose Julia error comes from setup, not the test's lines, is Julia's error, not agreement (#2551)", () => {
+  const o = (status: string, lines?: number[]): Outcome => ({ status, stdout: "", timedOut: false, ...(lines ? { lines } : {}) });
+  const setupError = o("UndefVarError: `C14919` not defined in `Main`", [2]);
+  expect(inSetup(setupError, [5, 5])).toBe(true);
+  expect(inSetup(o("TypeError: …", [3, 5]), [5, 5])).toBe(false);
+  // Unknown lines, or a program without test lines, aren't counted as setup.
+  expect(inSetup(o("TypeError: …"), [5, 5])).toBe(false);
+  expect(inSetup(setupError)).toBe(false);
+  expect(judge("throws", setupError, setupError, "/p.jl", () => false, [5, 5])).toEqual({
+    verdict: "julia_error",
+    detail: "in setup: UndefVarError: `C14919` not defined in `Main`",
+  });
+  expect(judge("throws", o("TypeError: x", [5]), o("TypeError: x"), "/p.jl", () => false, [5, 5]).verdict).toBe("agree");
+});
+
+test("a program's test lines: its own expression, inside the frames, or inside the helper function it was made from", () => {
+  expect(testLines("# h\nx = 1\nlet\n    div(1, 0)\nend\n", "div(1, 0)")).toEqual({ test: [4, 4] });
+  expect(testLines("# h\nf() = 1\n", "g(\n  2)")).toEqual({});
+  expect(byId(sample()).get("9")?.test).toEqual([3, 3]);
+  const mac = imports().get("58");
+  expect(mac?.test).toEqual([6, 10]);
 });
 
 test("the verdict: agree, differ, refused, and the extractor's own failures", () => {
