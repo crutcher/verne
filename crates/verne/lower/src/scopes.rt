@@ -98,6 +98,9 @@ pub enum Error {
     DestructuredArg(u8, Vec<u8>),
     /// A method's own `local x` (false) or `global x` (true) of one of its arguments (#1054, `sc.arg_decl`).
     ArgDecl(bool, Vec<u8>),
+    /// A form only the top level allows (#2353, `sc.top_only`): in a function (`true`), or elsewhere below
+    /// the top (`false`, a `module` block).
+    TopOnly(bool),
 }
 
 impl Model for Error {
@@ -117,6 +120,7 @@ impl Model for Error {
     ghost StaticLocal = { sc.static_local };
     ghost DestructuredArg = { sc.destructured_arg };
     ghost ArgDecl = { sc.arg_decl };
+    ghost TopOnly = { sc.top_only };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -1077,6 +1081,7 @@ fn jl_first(c: &Core) -> Option<Error>
         }
         Core::KwRepeat => Some(Error::RepeatedKw),
         Core::FfiErr(k) => Some(Error::ForeignSyntax(*k)),
+        Core::ModuleBlock => Some(Error::TopOnly(false)),
         Core::Method(_, _, p) => jl_first(&p.1),
         Core::Lambda(_, _, p) => jl_first(&p.1),
         _ => None,
@@ -1090,50 +1095,6 @@ fn jl_or_else(a: Option<Error>, b: &Core) -> Option<Error>
     match a {
         Some(e) => Some(e),
         None => jl_first(b),
-    }
-}
-
-/// Whether a statement has an `&` (`sc.has_invalid`).
-fn has_invalid(c: &Core) -> bool
-    ensures { result ≡ sc.has_invalid c.now }
-{
-    match c {
-        Core::App(p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::Assign(_, _, v) => has_invalid(v),
-        Core::TypedDecl(_, t) => has_invalid(t),
-        Core::Scope(_, b) => has_invalid(b),
-        Core::LetIn(_, _, p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::LoopFor(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::Seq(p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::SsaLet(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::Where(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::Destructure(p, _) => has_invalid(&p.0) | has_invalid(&p.1),
-        Core::Method(_, _, p) => has_invalid(&p.1),
-        Core::Lambda(_, _, p) => has_invalid(&p.1),
-        Core::Invalid => true,
-        _ => false,
-    }
-}
-
-/// Whether a tree declares a constant (`sc.has_const`, #1867).
-fn has_const(c: &Core) -> bool
-    ensures { result ≡ sc.has_const c.now }
-{
-    match c {
-        Core::App(p) => has_const(&p.0) | has_const(&p.1),
-        Core::Assign(_, _, v) => has_const(v),
-        Core::TypedDecl(_, t) => has_const(t),
-        Core::Scope(_, b) => has_const(b),
-        Core::LetIn(_, _, p) => has_const(&p.0) | has_const(&p.1),
-        Core::LoopFor(_, p) => has_const(&p.0) | has_const(&p.1),
-        Core::Seq(p) => has_const(&p.0) | has_const(&p.1),
-        Core::SsaLet(_, p) => has_const(&p.0) | has_const(&p.1),
-        Core::Where(_, p) => has_const(&p.0) | has_const(&p.1),
-        Core::Destructure(p, _) => has_const(&p.0) | has_const(&p.1),
-        Core::Method(_, _, p) => has_const(&p.1),
-        Core::Lambda(_, _, p) => has_const(&p.1),
-        Core::ConstDecl(_) => true,
-        _ => false,
     }
 }
 
@@ -1251,38 +1212,61 @@ fn hoist(env: &[Frame], ds: Vec<Vec<u8>>, r: (Res, State)) -> (Res, State)
     (decl_seq(&ds, false, strong), st)
 }
 
-/// Whether a function in a tree declares a constant (`sc.fn_const`, #1867).
-fn fn_const(c: &Core) -> bool
-    ensures { result ≡ sc.fn_const c.now }
+/// The first of 1.14's validation errors in a tree, in tree order (`sc.valid_first`; #405, #1867, #2353):
+/// an `&` anywhere; in a function's body (`in_fn`), a `const` or a form only the top level allows.
+fn valid_first(in_fn: bool, c: &Core) -> Option<Error>
+    ensures { result ≡ sc.valid_first in_fn c.now }
 {
     match c {
-        Core::App(p) => fn_const(&p.0) | fn_const(&p.1),
-        Core::Assign(_, _, v) => fn_const(v),
-        Core::TypedDecl(_, t) => fn_const(t),
-        Core::Scope(_, b) => fn_const(b),
-        Core::LetIn(_, _, p) => fn_const(&p.0) | fn_const(&p.1),
-        Core::LoopFor(_, p) => fn_const(&p.0) | fn_const(&p.1),
-        Core::Seq(p) => fn_const(&p.0) | fn_const(&p.1),
-        Core::SsaLet(_, p) => fn_const(&p.0) | fn_const(&p.1),
-        Core::Where(_, p) => fn_const(&p.0) | fn_const(&p.1),
-        Core::Destructure(p, _) => fn_const(&p.0) | fn_const(&p.1),
-        Core::Method(_, _, p) => has_const(&p.1),
-        Core::Lambda(_, _, p) => has_const(&p.1),
-        _ => false,
+        Core::App(p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::Assign(_, _, v) => valid_first(in_fn, v),
+        Core::TypedDecl(_, t) => valid_first(in_fn, t),
+        Core::Scope(_, b) => valid_first(in_fn, b),
+        Core::LetIn(_, _, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::LoopFor(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::Seq(p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::SsaLet(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::Where(_, p) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::Destructure(p, _) => valid_or_else(valid_first(in_fn, &p.0), in_fn, &p.1),
+        Core::Method(_, _, p) => valid_first(true, &p.1),
+        Core::Lambda(_, _, p) => valid_first(true, &p.1),
+        Core::Invalid => Some(Error::InvalidSyntax),
+        Core::ConstDecl(_) => if in_fn { Some(Error::ConstFunction) } else { None },
+        Core::ModuleBlock => top_only_in(in_fn),
+        Core::StructDecl(_, _, _, _, _, _, _) => top_only_in(in_fn),
+        Core::TypeDecl(_, _) => top_only_in(in_fn),
+        _ => None,
     }
 }
 
-/// The statement's first syntax error: an `&` anywhere, before all the others; then a `const` in a
-/// function (#1867); else `jl_first`'s (`sc.first_err`).
+/// A form only the top level allows, found in a function's body or not (`sc.valid_first`'s, #2353).
+fn top_only_in(in_fn: bool) -> Option<Error>
+    ensures { result ≡ cond in_fn (Some (sc.top_only true)) None }
+{
+    if in_fn { Some(Error::TopOnly(true)) } else { None }
+}
+
+/// A first error found, or the next part's (`sc.or_else` of `sc.valid_first`).
+fn valid_or_else(a: Option<Error>, in_fn: bool, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.valid_first in_fn b.now) }
+{
+    match a {
+        Some(e) => Some(e),
+        None => valid_first(in_fn, b),
+    }
+}
+
+/// The statement's first syntax error (`sc.first_err`): none for a `module` block at top level (#2353);
+/// its validation's (#405, #1867, #2353); else desugaring's, `jl_first`'s.
 fn first_err(c: &Core) -> Option<Error>
     ensures { result ≡ sc.first_err c.now }
 {
-    if has_invalid(c) {
-        Some(Error::InvalidSyntax)
-    } else if fn_const(c) {
-        Some(Error::ConstFunction)
-    } else {
-        jl_first(c)
+    if let Core::ModuleBlock = c {
+        return None;
+    }
+    match valid_first(false, c) {
+        Some(e) => Some(e),
+        None => jl_first(c),
     }
 }
 
@@ -1426,6 +1410,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::TheElem => (Res::Elem, st),
         Core::KwRepeat => (Res::Bad, st),
         Core::FfiErr(_) => (Res::Bad, st),
+        Core::ModuleBlock => (Res::Bad, st),
         Core::Invalid => (Res::Bad, st),
         Core::Bad => (Res::Bad, st),
         Core::FnDecl(f) => {

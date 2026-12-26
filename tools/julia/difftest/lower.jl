@@ -63,6 +63,9 @@ function error_code(msg)
     # A method's own `local x` or `global x` of one of its arguments (#1054).
     b = match(r"^syntax: (global|local) variable name `([^`]*)` conflicts with an existing argument from the same scope", msg)
     b !== nothing && return "arg_" * b.captures[1] * ":" * b.captures[2]
+    # A form only the top level allows (#2353): in a function, validation's; elsewhere, `module`'s.
+    startswith(msg, "syntax: this syntax is only allowed at top level") && return "top_only"
+    startswith(msg, "syntax: `module` is only allowed at top level") && return "module_only"
     "other"
 end
 
