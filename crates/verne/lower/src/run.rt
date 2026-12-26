@@ -17,12 +17,14 @@ use ir::CodeInfo;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 use lexer::token::Kind;
+use lexer::scan::same;
 
 ghost { from std.List use reverse, [], ◌∷◌, map };
 ghost { from native.List use length };
 ghost { from Prim.Native.Nat use ℕ, ◌^◌ };
 ghost { from std.Option use none };
 ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.ast.specs as a };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.base.specs use nothing };
@@ -694,27 +696,33 @@ pub struct Running {
     kids: Vec<Expr>,
     rest: Vec<Expr>,
     now: Now,
+    /// Whether it stops before each `include("path")` for its host to load (#2355, `rn.whole_in`).
+    loads: bool,
     /// The number of each child still to come fits `k`.
     ghost fits: { k + length rest < 2 ^ 64 },
 }
 
 impl Model for Running {
     ghost Value = { rn.Running };
-    ghost Running = { λ root fuel last k kids rest now. rn.running fuel last k kids rest now };
+    ghost Running = { λ root fuel last k kids rest now loads. rn.running_l fuel last k kids rest now loads };
 }
 
 /// A program after `advance` (`rn.Going`): paused again; or over, with how it ended, its process, and the
-/// number of the top-level child that stopped it, or 0.
+/// number of the top-level child that stopped it, or 0; or, for a program that loads, before
+/// `include(path)` (#2355): the path, the statement, the program after it, and the process, for its host
+/// to load the file in and then go on (`resume`, with the process the file leaves).
 #[derive(Drop)]
 pub enum Going {
     More(Running),
     Over(Ended, Process, u64),
+    Includes(Vec<u8>, Expr, Running, Process),
 }
 
 impl Model for Going {
     ghost Value = { rn.Going };
     ghost More = { rn.more };
     ghost Over = { rn.over };
+    ghost Includes = { rn.includes };
 }
 
 /// A program about to run from a new process by evaluator `root`, each statement with `fuel` steps: all of
@@ -723,7 +731,7 @@ pub fn begin_program(root: Root, fuel: u64, top: Expr) -> Running
     ensures { rn.whole_of result ≡ rn.run_program_at fuel top }
 {
     let (_, rest) = spine(top);
-    Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(start()) }
+    Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(start()), loads: false }
 }
 
 /// `begin_program`, from process `p` (#2065): a program begun after Base's source left `p`.
@@ -731,29 +739,100 @@ pub fn begin_program_from(root: Root, fuel: u64, top: Expr, p: Process) -> Runni
     ensures { rn.whole_of result ≡ rn.run_program_at_from fuel top p }
 {
     let (_, rest) = spine(top);
-    Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(p) }
+    Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(p), loads: false }
+}
+
+/// `begin_program_from`, for a host that loads each `include` (#2355): the program stops before each
+/// top-level `include("path")` (`Going::Includes`), and goes on once the host has run the file (`resume`).
+pub fn begin_program_loading(root: Root, fuel: u64, top: Expr, p: Process) -> Running
+    ensures { rn.whole_of result ≡ rn.run_program_at_from fuel top p }
+    ensures within { rn.whole_in result ≡ rn.go_rest true fuel nothing 0 (a.spine top).1 p }
+{
+    let (_, rest) = spine(top);
+    Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(p), loads: true }
+}
+
+/// A loading program after its host ran the file of `Going::Includes`, which gave `r` (`rn.resumed`): the
+/// file's last value `w`, and the process `q` it left.
+pub fn resume(r: Running, w: Value, q: Process) -> Running
+    ensures { result ≡ rn.resumed r w q }
+{
+    let Running { root, fuel, last: _, k, kids, rest, now: _, loads: _ } = r;
+    Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q), loads: true }
+}
+
+/// `Going::Includes`'s program with the `include` put back, to run as any other statement (`rn.left`): for a
+/// host that doesn't load.
+pub fn put_back(e: Expr, r: Running, p: Process) -> Running
+    ensures { rn.whole_of result ≡ rn.whole_of (rn.running_l (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (rn.Running.kids r ++ (e ∷ [])) (rn.Running.rest r) (rn.between p) (rn.Running.loads r)) }
+{
+    let Running { root, fuel, last, k, kids, rest, now: _, loads: _ } = r;
+    let mut kids = kids;
+    kids.push(e);
+    Running { root, fuel, last, k, kids, rest, now: Now::Between(p), loads: false }
+}
+
+/// The path of a statement `include("path")` the program stops before (`rn.include_here`): when it loads,
+/// and the module the statements run in has `include`.
+fn include_here(loads: bool, e: &Expr, p: &Process) -> Option<Vec<u8>>
+    ensures { result ≡ rn.include_here loads e.now p.now }
+{
+    if !loads | bare_here(p) {
+        return None;
+    }
+    include_of(e)
+}
+
+/// Whether the module the statements run in is a `baremodule` (`rn.bare_here`).
+fn bare_here(p: &Process) -> bool
+    ensures { result ≡ rn.bare_here p.now }
+{
+    let k = p.current;
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.modules.len() {
+            return p.modules[j].bare;
+        }
+    }
+    false
+}
+
+/// The path of `include("path")`, a call of `include` on one string literal (`rn.include_of`).
+fn include_of(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ rn.include_of e.now }
+{
+    let Expr::App(p) = e else { return None };
+    let Expr::App(q) = &p.0 else { return None };
+    let Expr::Head(h, _) = &q.0 else { return None };
+    let Expr::Sym(n, _) = &q.1 else { return None };
+    let Expr::Lit(Lit::Str(s), _) = &p.1 else { return None };
+    if same_head(*h, Head::Call) & same(n, b"include") { Some(s.clone()) } else { None }
 }
 
 /// The next thing between two statements: the child's next statement begun (in the machine) or run (by the
 /// recursion), the next child opened, or the program over.
-fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process) -> Going
+fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, loads: bool) -> Going
     requires { k + length rest < 2 ^ 64 }
-    ensures { rn.left result ≡ rn.whole_of (rn.running fuel last k kids rest (rn.between p)) }
-    ensures nearer { rn.Nearer result (rn.running fuel last k kids rest (rn.between p)) }
+    ensures { rn.left result ≡ rn.whole_of (rn.running_l fuel last k kids rest (rn.between p) loads) }
+    ensures nearer { rn.Nearer result (rn.running_l fuel last k kids rest (rn.between p) loads) }
+    ensures within { rn.left_in result ≡ rn.whole_in (rn.running_l fuel last k kids rest (rn.between p) loads) }
 {
     let mut kids = kids;
     let mut rest = rest;
     if let Some(e) = kids.pop() {
+        if let Some(s) = include_here(loads, &e, &p) {
+            return Going::Includes(s, e, Running { root, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
+        }
         return match root {
             Root::Machine => match begin_one(e, p) {
                 Begun::Runs(ci, bs, p1) => {
                     let i = inside_of(fuel, ci, bs, p1);
-                    Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(i) })
+                    Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(i), loads })
                 }
                 Begun::Stops(x, q) => Going::Over(x, q, k),
             },
             Root::Recursion => match run_one(root, fuel, e, p) {
-                Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q) }),
+                Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q), loads }),
                 Step::Stop(x, q) => Going::Over(x, q, k),
             },
         };
@@ -761,22 +840,23 @@ fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, r
     let Some(e) = rest.pop() else {
         return Going::Over(Ended::Ran(Outcome::Ok(last)), p, 0)
     };
-    Going::More(Running { root, fuel, last, k: k + 1, kids: opened(e), rest, now: Now::Between(p) })
+    Going::More(Running { root, fuel, last, k: k + 1, kids: opened(e), rest, now: Now::Between(p), loads })
 }
 
 /// Up to `n` moves inside a statement, stopping after the first that makes an event (`s_listen`), and past
 /// its end if it ends.
-fn move_on(n: u64, root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, i: Inside) -> Going
+fn move_on(n: u64, root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, i: Inside, loads: bool) -> Going
     requires { k + length rest < 2 ^ 64 }
-    ensures { rn.left result ≡ rn.whole_of (rn.running fuel last k kids rest (rn.inside i)) }
-    ensures nearer { 0 < n → rn.Nearer result (rn.running fuel last k kids rest (rn.inside i)) }
+    ensures { rn.left result ≡ rn.whole_of (rn.running_l fuel last k kids rest (rn.inside i) loads) }
+    ensures nearer { 0 < n → rn.Nearer result (rn.running_l fuel last k kids rest (rn.inside i) loads) }
+    ensures within { rn.left_in result ≡ rn.whole_in (rn.running_l fuel last k kids rest (rn.inside i) loads) }
 {
     let Inside { ci, bodies, state } = i;
     let mut s = state;
     match s_listen(n, room(), &ci, &bodies, &mut s) {
-        None => Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(Inside { ci, bodies, state: s }) }),
+        None => Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(Inside { ci, bodies, state: s }), loads }),
         Some(r) => match end_one(r, bodies, s.m.process) {
-            Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q) }),
+            Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q), loads }),
             Step::Stop(x, q) => Going::Over(x, q, k),
         },
     }
@@ -789,11 +869,12 @@ fn move_on(n: u64, root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, 
 pub fn advance(n: u64, r: Running) -> Going
     ensures { rn.left result ≡ rn.whole_of r }
     ensures nearer { 0 < n → rn.Nearer result r }
+    ensures within { rn.left_in result ≡ rn.whole_in r }
 {
-    let Running { root, fuel, last, k, kids, rest, now } = r;
+    let Running { root, fuel, last, k, kids, rest, now, loads } = r;
     match now {
-        Now::Between(p) => next_statement(root, fuel, last, k, kids, rest, p),
-        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i),
+        Now::Between(p) => next_statement(root, fuel, last, k, kids, rest, p, loads),
+        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i, loads),
     }
 }
 
@@ -890,21 +971,24 @@ fn run_one_to<O: Observer>(fuel: u64, e: Expr, p: Process, obs: &mut O) -> Step
 
 /// The next thing between two statements, by the recursion through the binding `obs`: the child's next
 /// statement run (its events heard as they happen), or what `next_statement` does.
-fn next_heard<O: Observer>(fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, obs: &mut O) -> Going
+fn next_heard<O: Observer>(fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, loads: bool, obs: &mut O) -> Going
     requires { k + length rest < 2 ^ 64 }
     ensures {
         Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
-            (rn.whole_of (rn.running fuel last k kids rest (rn.between p))) (rn.left result)
+            (rn.whole_of (rn.running_l fuel last k kids rest (rn.between p) loads)) (rn.left result)
     }
 {
     let mut kids = kids;
     if let Some(e) = kids.pop() {
+        if let Some(s) = include_here(loads, &e, &p) {
+            return Going::Includes(s, e, Running { root: Root::Recursion, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
+        }
         return match run_one_to(fuel, e, p, obs) {
-            Step::GoOn(w, q) => Going::More(Running { root: Root::Recursion, fuel, last: w, k, kids, rest, now: Now::Between(q) }),
+            Step::GoOn(w, q) => Going::More(Running { root: Root::Recursion, fuel, last: w, k, kids, rest, now: Now::Between(q), loads }),
             Step::Stop(x, q) => Going::Over(x, q, k),
         };
     }
-    next_statement(Root::Recursion, fuel, last, k, kids, rest, p)
+    next_statement(Root::Recursion, fuel, last, k, kids, rest, p, loads)
 }
 
 /// What a program did since it last paused, handed to the binding `obs`.
@@ -923,6 +1007,7 @@ fn hear_going<O: Observer>(g: Going, obs: &mut O) -> Going
             hush(&mut p, obs);
             Going::Over(x, p, k)
         }
+        Going::Includes(s, e, r, p) => Going::Includes(s, e, r, p),
     }
 }
 
@@ -933,13 +1018,13 @@ fn hear_going<O: Observer>(g: Going, obs: &mut O) -> Going
 pub fn advance_to<O: Observer>(n: u64, r: Running, obs: &mut O) -> Going
     ensures { Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.whole_of r) (rn.left result) }
 {
-    let Running { root, fuel, last, k, kids, rest, now } = r;
+    let Running { root, fuel, last, k, kids, rest, now, loads } = r;
     let g = match now {
         Now::Between(p) => match root {
-            Root::Recursion => next_heard(fuel, last, k, kids, rest, p, obs),
-            Root::Machine => next_statement(root, fuel, last, k, kids, rest, p),
+            Root::Recursion => next_heard(fuel, last, k, kids, rest, p, loads, obs),
+            Root::Machine => next_statement(root, fuel, last, k, kids, rest, p, loads),
         },
-        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i),
+        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i, loads),
     };
     hear_going(g, obs)
 }
