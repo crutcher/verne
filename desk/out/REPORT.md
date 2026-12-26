@@ -4,13 +4,14 @@
 one-hour target. The historical 1,163 programs take **56,941,442 moves**.
 At 1 ms each that needs 15.8 core-hours, or 2.64 hours on six ideal cores.
 
-**Ran** [paired passes](TOGETHER.tsv) over 851 moves. Median CPU time fell
+**Ran** [paired passes](TOGETHER.tsv) over 851 moves ([commands](../own/README.md#final-comparison)). Median CPU time fell
 from **11,833 to 752 µs per move** (15.7×). Elapsed time fell from 20,643
 to 1,678 µs. That includes loading, observations, printing and teardown.
 On [nine longer prefixes](LONG_FINAL.tsv) final CPU time was 1,212 µs.
 The two halves below show the earlier [stage timings](TIMINGS.tsv) and
 [one program per family](FAMILIES.tsv), in CPU µs per move. Each takes
-three passes through 100 moves or the end. Machine load varied.
+three passes through 100 moves or the end. Machine load varied. The gain
+includes native calls, replay, delayed evaluation and fused instructions.
 
 | Change, cumulative | Ticks | CPU µs/move | Family | Before | After |
 |---|---:|---:|---|---:|---:|
@@ -35,14 +36,25 @@ term. `machine/src/Cache.antt` justifies reuse and its fuel charge.
 are unchanged. Only a field projection changed at lines 161–162, in
 port `243353335`. Loading the matching code, state and input log is assumed.
 
-**Ran** all 1,163 through the unproved evaluator and twice in rc1. The
-historical table calls 699 right. The fresh wrapped comparison calls 707
-right. Their union has [708 inputs](ANSWERS.tsv). Of the first 597
-completions across builds, all agree with the unproved evaluator on moves,
-ending and both streams. Five differ from direct rc1. C142, C144 and C188
-have warnings only in rc1. D0109 prints `Any[]`. U005 prints an extra
-`checked`. Whole runs continue. **Read** the [yardstick rule](../../docs/frontier/rfc02/yardstick/yardstick.py#L533)
+**Ran** all 1,163 through the unproved evaluator and twice in rc1.
+Of 699 historically right and 707 right against fresh images, [708](ANSWERS.tsv)
+qualify in either set. So far 650 completed across checked builds. All
+agree with the unproved evaluator on moves, ending and streams. Four timed
+out. 643 match both direct rc1 runs. Direct rc1 adds soft-scope warnings
+in C142, C144 and C188. Stdout differs on closure numbers (C018), array
+type (D0109), a weak reference (D0308) and an extra `checked` (U005).
+**Read** the [yardstick rule](../../docs/frontier/rfc02/yardstick/yardstick.py#L533)
 and [C177](../../docs/frontier/rfc02/yardstick/table-repaired.tsv#L177).
-A wrong exception field in the image can leave the visible type unchanged.
-The checks use status and exception name and strip the uncaught error
-diagnostic. Five names come from the image alone.
+An exception field differs in C177. Its visible type agrees. The checks
+strip the uncaught error diagnostic and compare status and type. Five
+names come from the image alone.
+
+**Ran** separate instruments. Each native costs one tick plus any fallback.
+The [top twenty](TOP.tsv) start with effect binding and subtyping at 5.9%
+each. All native calls took [2.6%](CALLS.tsv) of measured elapsed time,
+[4.6%](CALLS_LONG.tsv) on longer prefixes. The [per-stage counts](STAGES.tsv)
+total 1,568 local law lines (one counted again on edit) and 143 lines
+of invariants and measures.
+**Guess** that another individual shortcut will buy little. The remaining
+cost is spread across many functions. A large gain likely needs to reduce
+work common to all calls.

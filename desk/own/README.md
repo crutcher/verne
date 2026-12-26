@@ -75,19 +75,25 @@ and timing scripts are outside those proofs. The scratch checker
 ## Whole programs
 
 Use the same scratch area for the collector, exports and images. Save the
-historical right set from the repaired table. The other column is optional
-for scheduling. Run the first command for every ID, or pass comma-separated
-batches to the export command as above. The direct comparison needs two
-untouched runs, made by the existing rc1 command.
+historical right set from the repaired table. The export command takes
+all IDs by default. The direct comparison needs two untouched runs, made
+by the existing rc1 command. For playback use the final build with its
+wide literal reader. Keep the original `port.path` for encoding states.
+The commands below assume both stages were saved as above. To use only
+the final checkout, use the earlier example with `stage=give`. Then copy
+`"$W/give.path"` to `"$W/port.path"` if that path is absent.
+The state encoder is the same.
 
 ```sh
 awk -F '\t' '$3=="right" && $4~/^[0-9]+$/ {print $1}' "$D/../yardstick/table-repaired.tsv" >"$W/right"
 nice -n 19 python3 "$Y" export "$W"
 nice -n 19 python3 "$Y" rc1 "$W"
+nice -n 19 bazel build --jobs=1 //docs/frontier/rfc02/evaluator:evaluator_unproved
+stage=give
 nice -n 19 bun desk/own/prepare.ts
 nice -n 19 bun desk/own/prepare.ts --states
 nice -n 19 bun desk/own/compare.ts first
-nice -n 19 bun desk/own/run.ts "$stage" batch 120 first.queue 0 1
+FUEL=100000000000 nice -n 19 bun desk/own/run.ts "$stage" batch 315 first.queue 0 1
 nice -n 19 bun desk/own/compare.ts last batch
 ```
 
@@ -302,7 +308,7 @@ move count and agreement columns against the reference table.
 
 ```sh
 nice -n 19 bun desk/own/compare.ts final batch1 again1 batch2 again2 batch3 sample \
-    batch4 again3 third2 batch5 batch6 retry batch7 batch8 batch9 rawcheck
+    batch4 again3 third2 batch5 batch6 retry batch7 batch8 batch9 rawcheck batch10
 nice -n 19 bun desk/own/summary.ts final --save
 ```
 
@@ -335,3 +341,16 @@ where direct rc1 prints `Union{Missing, Int64}[]`. U005 prints an extra
 line containing `checked`. To read their bytes, use
 `nice -n 19 jq -c '.[0].out|implode' "$W/rc1/D0109.json"` and
 `nice -n 19 jq -r .out "$W/answers/D0109.json"` (hex), then repeat for U005.
+
+C018 starts with `#3` in both evaluators and `#1` directly. D0308 ends
+with `WeakRef("another string")` in both evaluators and `WeakRef(nothing)`
+directly. Inspect these with the same two commands, using C018 and D0308.
+The full comparison treats any differing byte as significant, including
+fresh closure numbers.
+
+The runs use multiple checked builds. Each queue starts with shorter
+programs by move count. Refill the queue from the remaining cases when
+more states arrive. `rawcheck` gives C018 and D0308 extra time because
+their two references already differed. In the last batch the remaining
+time is divided among waiting programs. A timeout censors the observation.
+It establishes no lower bound on the definition's own work.
