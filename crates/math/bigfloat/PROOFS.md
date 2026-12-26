@@ -4,6 +4,8 @@ What `bigfloat` claims, and how each claim stands (#369; the format is `tools/ty
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
+| `bigfloat.clone` | `clone` copies a BigFloat: the same precision and value (#1450) | proved: `clone` | |
+| `bigfloat.same` | `same` is `specs.same_mp`, the equality of the contents, a partial equivalence (`same_mp-symm`, `same_mp-trans`, #1450) | proved: `same` | |
 | `bigfloat.from_bigint` | `from_bigint` rounds an integer to a precision in each mode, as `round_exact` | proved: `from_bigint` | `nat.divrem` |
 | `bigfloat.add` | `add` and `sub` are the exact sum, rounded | proved: `add` | `bigfloat.from_bigint` |
 | `bigfloat.mul` | `mul` is the exact product, rounded | proved: `mul` | `bigfloat.from_bigint` |
