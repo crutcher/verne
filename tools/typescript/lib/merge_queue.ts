@@ -177,14 +177,6 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
     let left = false;
     for (const f of files) {
       const path = join(cwd, f);
-      if (f === DIFFTEST && existsSync(join(cwd, PORT))) {
-        // difftest.py is split into modules (#1860): a layer written against the old single file has its
-        // change moved over by `difftest_split.py port`, never merged into the engine by lines.
-        const r = portDifftest(run, cwd, c);
-        notes.push(...r.notes);
-        if (!r.ok) left = true;
-        continue;
-      }
       const r = resolveText(readFileSync(path, "utf8"));
       writeFileSync(path, r.text);
       notes.push(...r.notes.map(n => `${f}: ${n}`));
@@ -203,31 +195,6 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
     picked.push(git(run, cwd, "rev-parse", "HEAD"));
   }
   return { picked, stoppedAt: null, notes };
-}
-
-const DIFFTEST = "tools/python/difftest.py";
-const PORT = "tools/python/difftest_split.py";
-
-/**
- * Move commit `c`'s change to the old single-file difftest.py over to the modules: the checkout's
- * difftest.py is put back as HEAD has it, `difftest_split.py port` makes the change from `c`'s parent's
- * file to `c`'s in the modules, and `difftest_split.py check` must hold. A change it can't port leaves
- * markers, and the pick stops.
- */
-export function portDifftest(run: Runner, cwd: string, c: string): { ok: boolean; notes: string[] } {
-  const dir = mkdtempSync(join(tmpdir(), "difftest-port-"));
-  const before = join(dir, "base.py"), after = join(dir, "head.py");
-  writeFileSync(before, git(run, cwd, "show", `${c}~1:${DIFFTEST}`) + "\n");
-  writeFileSync(after, git(run, cwd, "show", `${c}:${DIFFTEST}`) + "\n");
-  writeFileSync(join(cwd, DIFFTEST), run(["git", "show", `HEAD:${DIFFTEST}`], cwd).stdout);
-  const p = run(["python3", PORT, "port", before, after], cwd);
-  const notes = (p.stdout + p.stderr).trim().split("\n").filter(Boolean).map(l => `${DIFFTEST} (port): ${l}`);
-  const changed = git(run, cwd, "diff", "--name-only").split("\n").filter(f => f.startsWith("tools/python/difftest"));
-  const marked = changed.filter(f => existsSync(join(cwd, f)) && hasMarkers(readFileSync(join(cwd, f), "utf8")));
-  if (p.status !== 0 || marked.length > 0) return { ok: false, notes: [...notes, `${DIFFTEST}: port left work by hand in ${marked.join(", ") || "(see above)"}`] };
-  if (run(["python3", PORT, "check"], cwd).status !== 0) return { ok: false, notes: [...notes, `${DIFFTEST}: difftest_split.py check fails after the port`] };
-  git(run, cwd, "add", DIFFTEST, ...changed);
-  return { ok: true, notes };
 }
 
 const BUILTINS_GEN = "tools/typescript/src/builtins_table.ts";

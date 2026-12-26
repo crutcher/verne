@@ -1,6 +1,6 @@
 // Tests of tools/typescript/lib/merge_queue.ts (#1741): import clashes, the landing plan, and picking,
 // a PR's own commits and landing on fixture repositories, with a fake GitHub.
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,6 +8,10 @@ import { rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, dele
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
+
+// The landing tests build fixture repositories and run git many times: under a merge lane's load they
+// took past bun's 5 s default (L2-B27), so each test gets 30 s.
+setDefaultTimeout(30_000);
 
 /** Every temporary directory the tests make, removed after them (4,063 fixtures left in /tmp used up its inodes, B57). */
 const temps: string[] = [];
@@ -132,33 +136,6 @@ test("a file main deleted and a layer changed stops the pick, never comes back",
   const r = pickAll(run, work, [edit]);
   expect(r.stoppedAt).toBe(edit);
   expect(r.notes.join("\n")).toContain("old.py: DU conflict");
-});
-
-test("a layer's change to the old single difftest.py is ported into the modules, not merged by lines", () => {
-  const { work, commit } = fixture();
-  const sh = (f: string, t: string) => { mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), t); };
-  mkdirSync(join(work, "tools/python"), { recursive: true });
-  commit("tools/python/difftest.py", "OPS = [\n  'a',\n]\n", "old single file");
-  git(run, work, "push", "-q", "origin", "HEAD:main");
-  git(run, work, "checkout", "-q", "-b", "layer");
-  const edit = commit("tools/python/difftest.py", "OPS = [\n  'a',\n  'b',\n]\n", "adds b");
-  git(run, work, "checkout", "-q", "-b", "batch", "main");
-  // the split: an engine and a module; a fake port that writes the base-to-head diff's new lines to the module
-  sh("tools/python/difftest_split.py", [
-    "import sys, pathlib",
-    "if sys.argv[1] == 'check': sys.exit(0)",
-    "a = pathlib.Path(sys.argv[2]).read_text().splitlines(); b = pathlib.Path(sys.argv[3]).read_text().splitlines()",
-    "m = pathlib.Path('tools/python/difftest_gens/x.py'); m.write_text(m.read_text() + ''.join(l + '\\n' for l in b if l not in a))",
-    "print('changed x')",
-  ].join("\n") + "\n");
-  sh("tools/python/difftest_gens/x.py", "OPS = [\n  'a',\n");
-  git(run, work, "add", "tools/python");
-  commit("tools/python/difftest.py", "# the engine\n", "split");
-  const r = pickAll(run, work, [edit]);
-  expect(r.stoppedAt).toBeNull();
-  expect(readFileSync(join(work, "tools/python/difftest.py"), "utf8")).toBe("# the engine\n");
-  expect(readFileSync(join(work, "tools/python/difftest_gens/x.py"), "utf8")).toBe("OPS = [\n  'a',\n  'b',\n");
-  expect(r.notes.join("\n")).toContain("(port): changed x");
 });
 
 test("a PR's own commits skip what main has, by patch or by subject", () => {
