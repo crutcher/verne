@@ -79,6 +79,8 @@ end
 function defined_name(x)
     x isa Symbol && return x
     x isa Expr || return nothing
+    # `(::T)(x) = …` and `(i::T)(x) = …` add a method to calls of a T: they define no name.
+    x.head == :call && x.args[1] isa Expr && x.args[1].head == :(::) && return nothing
     x.head in (:call, :where, :(::), :curly, :<:) && return defined_name(x.args[1])
     x.head == :. && x.args[end] isa QuoteNode && return x.args[end].value
     return nothing
@@ -94,15 +96,24 @@ function uses!(out, macros, x, bound = Set{Symbol}())
         h = x.head
         if h == :macrocall
             push!(macros, x.args[1] isa Symbol ? String(x.args[1]) : sprint(print, x.args[1]))
+            # `@M.mac x` reads the module `M`.
+            x.args[1] isa Expr && x.args[1].head == :. && uses!(out, macros, x.args[1].args[1], bound)
             foreach(y -> uses!(out, macros, y, bound), x.args[2:end])
-        elseif h in (:function, :(->)) || (h == :(=) && is_definition_lhs(x.args[1]))
+        elseif h in (:function, :(->), :macro) || (h == :(=) && is_definition_lhs(x.args[1]))
             inner = union(bound, bound!(Set{Symbol}(), x.args[1]))
+            # A macro's own name, `m` of `macro m(e)`, is no use: the file defines it as `@m`.
+            h == :macro && (n = defined_name(x.args[1]); n === nothing || push!(inner, n))
+            # `(i::T)(x) = …` binds `i` too.
+            c = x.args[1]
+            while c isa Expr && c.head in (:where, :(::)) && !(c.head == :(::) && length(c.args) == 2 && c.args[1] isa Symbol); c = c.args[1]; end
+            c isa Expr && c.head == :call && c.args[1] isa Expr && c.args[1].head == :(::) && length(c.args[1].args) == 2 && bound!(inner, c.args[1].args[1])
             sig = x.args[1]
             while sig isa Expr && sig.head in (:where, :(::))
                 sig isa Expr && sig.head == :(::) && uses!(out, macros, sig.args[2], inner)
                 sig = sig.args[1]
             end
             sig isa Expr && sig.head == :call && foreach(a -> a isa Expr && a.head == :(::) && uses!(out, macros, a.args[end], inner), sig.args[2:end])  # `x::T` and `::T`
+            sig isa Expr && sig.head == :call && sig.args[1] isa Expr && sig.args[1].head == :(::) && uses!(out, macros, sig.args[1].args[end], inner)  # `(i::T)(x)`
             length(x.args) > 1 && uses!(out, macros, x.args[2], union(inner, assigned(x.args[2])))
         elseif h in (:let, :for)
             inner = union(bound, bound!(Set{Symbol}(), first_lhs(x.args[1])))
@@ -122,13 +133,72 @@ function uses!(out, macros, x, bound = Set{Symbol}())
             foreach(a -> uses!(out, macros, a isa Expr && a.head == :kw ? a.args[2] : a, bound), x.args)
         elseif h == :. && length(x.args) == 2 && x.args[2] isa QuoteNode
             uses!(out, macros, x.args[1], bound)
-        elseif h in (:quote, :inert, :line, :using, :import)
+        elseif h == :quote  # `:(f($x))` reads what it interpolates
+            interpolated!(out, macros, x, bound)
+        elseif h in (:using, :import)  # `import .Mod: x` reads the file's own module `Mod`
+            for p in import_paths(x)
+                local_module(p) === nothing || local_module(p) in bound || push!(out, local_module(p))
+            end
+        elseif h in (:inert, :line)
         else
             foreach(y -> uses!(out, macros, y, bound), x.args)
         end
     end
     return out
 end
+"The interpolations `\$x` in a quoted expression, as uses."
+function interpolated!(out, macros, x, bound)
+    x isa Expr || return out
+    x.head === Symbol("\$") ? foreach(y -> uses!(out, macros, y, bound), x.args) : foreach(y -> interpolated!(out, macros, y, bound), x.args)
+    return out
+end
+
+"""
+A `using` or `import`'s items, each `(path, alias, root)`: `import A.b as B` is `(A.b, :B, false)`, and
+`using A: b, c as d` is `(A, nothing, true)`, the root the names are listed under, then `(b, nothing,
+false)` and `(c, :d, false)`.
+"""
+function import_items(ex)
+    out = Tuple{Any,Any,Bool}[]
+    for a in ex.args
+        if a isa Expr && a.head == :(:)
+            push!(out, (a.args[1], nothing, true))
+            for b in a.args[2:end]
+                b isa Expr && b.head == :as ? push!(out, (b.args[1], b.args[2], false)) : push!(out, (b, nothing, false))
+            end
+        elseif a isa Expr && a.head == :as
+            push!(out, (a.args[1], a.args[2], false))
+        else
+            push!(out, (a, nothing, false))
+        end
+    end
+    return out
+end
+"The paths a `using` or `import` reads modules by: the root of a list, or every path."
+import_paths(ex) = (items = import_items(ex); any(q -> q[3], items) ? [p for (p, _, root) in items if root] : [p for (p, _, _) in items])
+path_parts(p) = p isa Expr && p.head == :. ? p.args : Any[p]
+"The file's own module a path starts from, `Mod` in `.Mod.x`; nothing for a package, `..Mod` or `.Main.X`."
+function local_module(p)
+    a = path_parts(p)
+    return length(a) >= 2 && a[1] === :. && a[2] isa Symbol && a[2] !== :. && a[2] !== :Main ? a[2] : nothing
+end
+"""
+The names a `using` or `import` binds: an alias, a listed name, or the path's last part (`using Dates` binds
+`Dates`). Not under `.Main` or `..`.
+"""
+function import_binds(ex)
+    out = Symbol[]
+    for (p, alias, root) in import_items(ex)
+        root && continue
+        a = path_parts(p)
+        # `.Main.X` is a helper file's module; `..X`, inside a module of the file, a name the file defines.
+        length(a) >= 2 && a[1] === :. && (a[2] === :Main || a[2] === :.) && continue
+        n = alias !== nothing ? alias : a[end]
+        n isa Symbol && n !== :. && push!(out, n)
+    end
+    return out
+end
+
 first_lhs(spec) = spec isa Expr && spec.head == :block ? Expr(:tuple, [first_lhs(s) for s in spec.args if !(s isa LineNumberNode)]...) :
                   spec isa Expr && spec.head in (:(=), :in, :∈) ? spec.args[1] : spec
 function uses_rhs!(out, macros, spec, bound)
@@ -178,6 +248,8 @@ function defines_any(ex)
         n = defined_name(ex.args[1]); n === nothing || push!(out, n)
     elseif h == :module
         push!(out, ex.args[2])
+    elseif h in (:using, :import)
+        append!(out, import_binds(ex))
     elseif h == :macrocall && length(ex.args) >= 3  # @noinline f(x) = …, @kwdef struct …
         append!(out, defines_any(ex.args[end]))
     end
@@ -223,6 +295,26 @@ function tests_in(n, out = Any[])
     return out
 end
 
+"The functions of the file being read whose definitions hold tests, by name (`read_file` fills it)."
+const TESTED = Set{Symbol}()
+
+"Fill `TESTED` from the tree: every function definition, at any depth, with a test inside it."
+function tested_functions!(out, n)
+    kd = k(n)
+    if kd == JS.K"function" || kd == JS.K"="
+        ex = Expr(n)  # not always an `Expr`: a `=` node can convert to a bare name
+        if ex isa Expr && !isempty(ex.args) && (kd == JS.K"function" || is_definition_lhs(ex.args[1]))
+            isempty(tests_in(n)) || (name = defined_name(ex.args[1]); name isa Symbol && push!(out, name))
+            return out
+        end
+    end
+    foreach(c -> tested_functions!(out, c), kids(n))
+    return out
+end
+
+"Whether `ex` calls one of `names`."
+calls_any(ex, names) = ex isa Expr && ((ex.head == :call && ex.args[1] in names) || any(a -> calls_any(a, names), ex.args))
+
 "Every `@test`-family call inside `n`, as `tests_in` finds them: the nodes."
 function test_nodes(n, out = Any[])
     t = test_kind(n)
@@ -233,6 +325,19 @@ end
 
 "Whether a `@testset` is inside `n`."
 has_testset(n) = test_kind(n) == "testset" || any(has_testset, kids(n))
+
+"The macros `n` calls outside its `@test`-family calls."
+function macros_outside_tests(n, out = Set{String}())
+    t = test_kind(n)
+    t !== nothing && t != "testset" && return out
+    m = macro_name(n)
+    if m !== nothing
+        ex = Expr(n).args[1]
+        push!(out, ex isa Symbol ? String(ex) : sprint(print, ex))
+    end
+    foreach(c -> macros_outside_tests(c, out), kids(n))
+    return out
+end
 
 "`@inferred X` and `@inferred T X` inside `n`: each call's span and its last argument's."
 function inferred_in(n, out = Any[])
@@ -336,7 +441,9 @@ function statement(n, file_names)
         return d
     end
     kd = k(n)
-    has_tests = !isempty(tests_in(n))
+    # A loop that calls a helper function holding tests is a container too, so that each call in it is a
+    # statement of its own: the extractor makes the helper's tests programs from the call, in the loop.
+    has_tests = !isempty(tests_in(n)) || ((kd == JS.K"for" || kd == JS.K"while") && calls_any(Expr(n), TESTED))
     if !has_tests
     elseif kd == JS.K"for" || kd == JS.K"while"
         c = kids(n)
@@ -379,8 +486,9 @@ function statement(n, file_names)
         "def" => unique(defines(ex)), "inf" => inferred_in(n))
     control(ex) && (d["ctl"] = true)
     mut = mutated!(Set{Symbol}(), ex)
-    # A call made for its effect, `write(io, x)`, `seek(io, 0)`: its first argument may change too.
-    ex isa Expr && ex.head == :call && length(ex.args) >= 2 && ex.args[2] isa Symbol && push!(mut, ex.args[2])
+    # A call made for its effect, `write(io, x)`, `seek(io, 0)`: its first argument may change too. Not a
+    # call of a helper function that holds tests, `test_indexing(T, shape)`: it is run for its tests.
+    ex isa Expr && ex.head == :call && length(ex.args) >= 2 && ex.args[2] isa Symbol && !(ex.args[1] in TESTED) && push!(mut, ex.args[2])
     d["mut"] = sort!([String(x) for x in mut if x in file_names])
     d["k"] == "def" && extends(ex) && (d["extends"] = true)
     if d["k"] == "using"
@@ -395,7 +503,12 @@ function statement(n, file_names)
         # A helper function's tests in full, as statements of their own, in `buried`'s order: the
         # extractor makes a program of each from a call of the function (#2551). Not for one that holds
         # a `@testset`, which a program can't run without Test.
-        why == "function" && !has_testset(n) && (d["tests"] = [statement(t, file_names) for t in test_nodes(n)])
+        if why == "function" && !has_testset(n)
+            d["tests"] = [statement(t, file_names) for t in test_nodes(n)]
+            # The extractor writes each test but one as `nothing`: a macro only the tests call is no use.
+            outside = macros_outside_tests(n)
+            d["use"] = [u for u in d["use"] if !startswith(u, "@") || u in outside]
+        end
     end
     return d
 end
@@ -487,7 +600,8 @@ file, Base nor Core defines; `glob`, Base's and Core's that it reads (`map`, `Ba
 the expressions `exs`), for the ranking's stand-in (#2551): which of them Verne lacks.
 """
 function put_names!(d, use, macros, file_names, exs = Any[])
-    d["use"] = sort!([String(s) for s in use if s in file_names])
+    # A macro the file defines (`macro m` is `@m`) is a use, so its definition is picked as setup.
+    d["use"] = sort!(unique([[String(s) for s in use if s in file_names]; [x for x in macros if Symbol(x) in file_names]]))
     d["ext"] = sort!([String(s) for s in use if !(s in file_names) && !isdefined(CLEAN, s) && !(s in KEYWORDS)])
     m = sort!([x for x in macros if !haskey(TEST_MACROS, x) && x != "@inferred"])
     isempty(m) || (d["mac"] = m)
@@ -520,6 +634,7 @@ function read_file(root, rel)
     end
     try
         file_names = file_defined(tree)
+        empty!(TESTED); tested_functions!(TESTED, tree)
         out["body"] = [statement(c, file_names) for c in kids(tree)]
     catch e  # a form the reader doesn't know: the file is counted as unread, with why
         out["error"] = sprint(showerror, e)[1:min(end, 300)]

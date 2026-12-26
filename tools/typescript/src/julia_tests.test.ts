@@ -548,6 +548,89 @@ test("an include under `if !isdefined(@__MODULE__, :X)` loads its file as a plai
   expect(guarded?.program?.split("\n")[2]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
 });
 
+const imports = () =>
+  new Map(
+    extract(
+      JSON.parse(readFileSync(join(DATA, "imports.json"), "utf8")) as FileShape,
+      readFileSync(join(DATA, "test", "imports.jl")),
+      "Julia X",
+      "../src/C",
+    ).map((x) => [x.id.replace("test/imports.jl:", ""), x]),
+  );
+
+test.skipIf(juliaVersion() !== referenceJulia())("the imports fixture's shape is what the reader gives (needs the reference Julia)", () => {
+  const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/imports.jl");
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.exitCode).toBe(0);
+  expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "imports.json"), "utf8")));
+});
+
+test("an `import` of the file's own module is setup for the name it binds, and brings the module", () => {
+  const x = imports().get("13");
+  expect(x?.need).toBe("helpers");
+  expect(x?.program).toContain("module Mod");
+  expect(x?.program?.split("\n").slice(-7, -6)).toEqual(["import .Mod: x as x2"]);
+  // Not as a package's `using` before the program: `Mod` isn't defined there yet.
+  expect(x?.program?.split("\n")[1]).toBe("module Mod");
+});
+
+test("a macro the file defines, or imports under another name, is setup for the statements that call it", () => {
+  expect(imports().get("16")?.program).toContain("import .Mod.@plus1 as @p");
+  const f = imports().get("22")?.program ?? "";
+  expect(f).toContain("macro same(e)");
+  expect(f.indexOf("macro same(e)")).toBeLessThan(f.indexOf("@same f() = 4"));
+});
+
+test("a name interpolated into a quote is a use", () => {
+  expect(imports().get("25")?.program).toContain("module Mod");
+});
+
+test("a statement after the test in a loop isn't setup for the names the loop binds anew", () => {
+  const x = imports().get("30");
+  expect(x?.need).toBe("wrapped");
+  expect(x?.program).not.toContain("g(T)");
+});
+
+test("`using X` is setup for X, in place, not a package line before the program", () => {
+  const x = imports().get("34");
+  expect(x?.need).toBe("setup");
+  expect(x?.program?.split("\n").slice(1, 2)).toEqual(["using Base.MathConstants"]);
+});
+
+test("a loop that calls helpers holding tests runs each helper's tests from its own call, and no other helper", () => {
+  const checks = imports().get("43")?.program ?? "";
+  expect(checks.split("\n").slice(-4)).toEqual(["for T in (Int, Float64)", "    checks(T)", "end", ""]);
+  expect(imports().get("46")?.program).not.toContain("checks(");
+});
+
+test("`(c::T)(y) = …` is a method on calls of a T, picked with T, and defines no name of its own", () => {
+  expect(imports().get("55")?.program?.split("\n").slice(1, 3)).toEqual(["struct Callable end", "(c::Callable)(y) = y + 1"]);
+});
+
+test("a macro only a helper's tests call comes with the test that calls it", () => {
+  expect(imports().get("58")?.program?.split("\n")[1]).toBe("macro same(e)");
+});
+
+test("a helper module read by its name (`Helper = Main.Helper`) loads its include", () => {
+  const x = imports().get("39");
+  expect(x?.need).toBe("included");
+  expect(x?.program?.split("\n").slice(1, 3)).toEqual(["using Test", 'include("../src/C/test/testhelpers/Helper.jl")']);
+});
+
+test.skipIf(juliaVersion() !== referenceJulia())("every program of the imports fixture runs in Julia (needs the reference Julia)", () => {
+  const dir = join(ROOT, "build", "julia_tests_test", "programs");
+  mkdirSync(dir, { recursive: true });
+  cpSync(join(DATA, "test"), join(ROOT, "build", "julia_tests_test", "src", "C", "test"), { recursive: true });
+  const outs: string[] = [];
+  for (const [id, x] of imports()) {
+    writeFileSync(join(dir, "imports.jl"), x.program as string);
+    const [cmd = "", ...args] = juliaCommand(join(dir, "imports.jl"));
+    const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+    outs.push(`${id} ${done.exitCode} ${done.stdout.toString().split("\n")[0]}`);
+  }
+  expect(outs).toEqual(["13 0 true", "16 0 true", "22 0 true", "25 0 true", "30 0 true", "34 0 true", "39 0 true", "43 0 true", "46 0 true", "55 0 true", "58 0 true"]);
+});
+
 test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helper runs in Julia from where programs are written (needs the reference Julia)", () => {
   const dir = join(ROOT, "build", "julia_tests_test", "programs");
   mkdirSync(dir, { recursive: true });
