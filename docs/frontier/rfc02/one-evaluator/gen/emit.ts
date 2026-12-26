@@ -109,8 +109,10 @@ function body(root:Node) {
 }
 
 function define(k:string,x:Node) {
+  const code = body(x)
+  const term = k === j("Maps.get") ? "(M.quick A ("+code+") refl)" : code
   return ["-- "+un(k), "abbrev pub "+key(k)+" : "+bind(k)+"Term unitT "+typeCode(x.t),
-    key(k)+params(k)+" = "+body(x),""].join("\n")
+    key(k)+params(k)+" = "+term,""].join("\n")
 }
 
 // The checker returned two matches with a type argument after the match.
@@ -187,7 +189,7 @@ function headerFor() {
   return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl",
     "from terms.Term use Term, app, lam, pop, top, link, hold, force, delayT, arr, prod, natT, unitT, Ty, El, mean",
     "from terms.Small use boolT, refT, listT, optionT, sideT, orderT",
-    "use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
+    "use terms.Map as M","use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
     "from std.List use [], ◌∷◌, ◌++◌","from std.Bool use false, true, ◌&&◌, ◌||◌",
     "from julia.Verbs use ◌>>=◌, ◌>>◌"].join("\n")
 }

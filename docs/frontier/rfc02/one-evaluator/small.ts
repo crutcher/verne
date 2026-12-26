@@ -20,7 +20,7 @@ function instruction():number {
     row.push(n)
   }
   if (tag === 11) {
-    const op = ["atIndex"].indexOf(tokens[i++].split(".").at(-1)!)
+    const op = ["atIndex","atKey"].indexOf(tokens[i++].split(".").at(-1)!)
     if (op < 0) throw Error("Unknown native " + tokens[i-1])
     row.push(op)
   }
