@@ -47,6 +47,38 @@ function trig_case(f, a, pa, k, p, m)
     show_float(under(() -> f(x), p, m))
 end
 
+# Julia's integer types by signedness and width, and `Bool` for a width of 1 (`intparse`, #2002).
+const INT_TYPES = Dict((true, 8) => Int8, (true, 16) => Int16, (true, 32) => Int32, (true, 64) => Int64,
+    (true, 128) => Int128, (false, 8) => UInt8, (false, 16) => UInt16, (false, 32) => UInt32,
+    (false, 64) => UInt64, (false, 128) => UInt128)
+
+# `parse(T, text; base)` as the driver writes it: the value in signed hex, `true` or `false`, or the
+# error's kind from its message; a digit's as `digit_B_C`, the base and the first byte of the character
+# shown.
+function int_parse(t, sg, bits, base)
+    (bits in (1, 8, 16, 32, 64, 128) && base <= 62 && base != 1) || return :error
+    T = bits == 1 ? Bool : INT_TYPES[(sg != 0, Int(bits))]
+    s = text_of(t)
+    try
+        v = base == 0 ? parse(T, s) : parse(T, s; base = Int(base))
+        return T === Bool ? Symbol(v ? "true" : "false") : Symbol(string(v, base = 16))
+    catch e
+        e isa OverflowError && return :overflow
+        e isa ArgumentError || rethrow()
+        m = e.msg
+        startswith(m, "input string is empty or only contains whitespace") && return :empty
+        startswith(m, "premature end of integer") && return :premature
+        startswith(m, "extra characters after whitespace") && return :extra
+        startswith(m, "input string is empty") && return :boolempty
+        startswith(m, "input string only contains whitespace") && return :boolblank
+        startswith(m, "invalid Bool representation") && return :notbool
+        r = match(r"^invalid base (\d+) digit ('(?:[^'\\]|\\.)+') in "s, m)
+        r === nothing && rethrow()
+        c = Meta.parse(r[2])::Char
+        return Symbol("digit_", r[1], "_", codeunit(string(c), 1))
+    end
+end
+
 OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
@@ -62,6 +94,8 @@ OPS = Dict(
         r = tryparse(BigFloat, text; precision = Int(p), rounding = convert(Base.MPFR.MPFRRoundingMode, MODES[Int(m) + 1]))
         r === nothing ? :invalid : show_float(r)
     end,
+    # `parse(T, text; base)` for an integer type, or `Bool` for a width of 1 (#2002).
+    "intparse" => int_parse,
     # m significant digits of a × 2^k (to nearest), and the decimal exponent: MPFR's %.(m-1)Re.
     "sci" => (a, pa, k, m) -> (pa < 1 || m < 1) ? :error : begin
         x = scaled(a, pa, k)

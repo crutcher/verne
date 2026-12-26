@@ -1,4 +1,4 @@
-# numtext: BigFloats as text, as Julia reads and writes them
+# numtext: numbers as text, as Julia reads and writes them
 
 `parse(text, precision, mode)` is Julia's `tryparse(BigFloat, text; precision, rounding)`, and
 `to_text(x)` is Julia's `string(x)`, each proved equal to its spec (`specs/Lib.antt`). They came out of
@@ -6,15 +6,22 @@
 digits are prettified are Julia's rules, so they live in util. `to_text` reads a value through
 `BigFloat::parts()`, whose contract ties the parts to the value.
 
-**Use it when** you need a BigFloat from Julia source text, or Julia's text of one.
+And `ints::read_int` and `ints::read_bool` read an integer of 8 to 128 bits, or a `Bool`, from run-time
+text as Julia's `parse` and `tryparse` do (#2002), giving the error `parse` throws as data (`IntError`).
 
-**Not for** the arithmetic (that is `bigfloat`) or integers' text in a base (`nat`, `bigint`, which
-follow GMP's convention).
+**Use it when** you need a BigFloat from Julia source text, or Julia's text of one; or an integer or a
+`Bool` from text as `parse(T, s; base)` reads it.
+
+**Not for** the arithmetic (that is `bigfloat`), integer literals in source (the lexer's rules:
+underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's convention).
 
 | Item | What it is |
 |---|---|
 | `parse(text, p, mode)` | `specs.parse_result`, or `specs.parse_stopped` where it stops: Julia's `tryparse(BigFloat, text; precision = p, rounding = mode)`, which strips trailing whitespace (Julia's `isspace`: category Zs, and U+2028 and U+2029 since Julia 1.14) and hands the rest to MPFR's `mpfr_set_str` in base 0. `Err(Invalid)` where Julia gives `nothing`, a 0 byte included (Julia 1.14; 1.13 threw). A decimal past an exponent of 30,000 goes through `BigFloat::from_decimal_ziv` (Ziv's strategy, #253, `ZIV_FUEL` rounds), so its value is the exact one rounded, or `Err(TooLarge)` when the rounds don't decide (`parse_stopped`: never a wrong value). Past a decimal exponent of 2^62 and a binary one of 2^64 every value is an overflow or an underflow, which is proved without computing it (#1572, bigfloat's `specs.Lemmas.Range`); an exponent past 2^66 is read as ±2^66, which gives the same. Decimals round through `from_decimal_ziv`, and hex and binary numbers through `from_binary` (`round_exact`). |
 | `to_text(x)` | `specs.text_of`, or `specs.text_exact` past a binary exponent of 2^17: Julia's `string(x)`, which is MPFR's `%Re` (`sig_digits p = 1 + ceil(p·log₁₀2)` digits, to nearest, ties to even) through Julia's `_prettify_bigfloat` (trailing zeros stripped; plain for decimal exponents from -4 to 5, `d.ddde±X` otherwise). `NaN`, `Inf`, `-Inf`, `0.0`, `-0.0`. Past a binary exponent of 2^17 the digits come from `sci_far` (Ziv's strategy, #253, `SCI_FUEL` rounds): the exact digits (`scientific_exact`), or `None` when its rounds don't decide, never a wrong digit. Past a precision of 2^16 (#1572), `text_exact` up to 2^20 bits and `None` past it: the digits are computed exactly (`sci_exact`) within a binary exponent of twice the precision, where they may end in zeros or a tie, which Ziv's bounds never decide, and by `sci_far` past it, where neither arises. `sci` gives the digits and exponent alone. |
+| `ints::read_int(text, signed, bits, base)` | `specs.Ints.read_int`: Julia 1.14.0-rc1's `parse(T, text; base)` for the integer type of `bits` bits (1 to 128), signed or not, `base` 0 for none (`Base.parseint_utf8` and `Base.throw_parseint_error`, over `Base.Parsers.parseint`): `Ok((negative, magnitude))`, or the error Julia throws, where `tryparse` gives `nothing`. Julia's `isspace` before and after the number and after a sign, one sign for a signed type only, a `0x`/`0o`/`0b` prefix only when no base is given, bases 2 to 62 by `Parsers.digitvalue` (lower case is 36 to 61 past base 36), and overflow by the width's bounds. |
+| `ints::read_bool(text, base)` | `specs.Ints.read_bool`: `parse(Bool, text; base)`: a lone `0` or `1`, text that begins with a digit read as `UInt8` if it is 0 or 1, or `true`/`false` with spaces around it. |
+| `IntError` | Why text isn't an integer or a `Bool`, as the error `parse` throws: `Empty`, `Premature`, `Overflow`, `Extra`, `Digit(base, i)` (the character that starts at byte `i`), and `Bool`'s `BoolEmpty`, `BoolBlank`, `NotBool`. A caller writes the message, with the text's `repr`. |
 | `ParseError` | `Invalid` for text the grammar refuses (where Julia's `tryparse` gives `nothing`, a 0 byte included), and `TooLarge` for a decimal past 30,000 and inside 2^62 that Ziv's strategy doesn't decide (#253). |
 | `decimal_length`, `decimal_exponent`, `round_scaled`, `sci` | the decimal digits and exponent `to_text` writes, for the driver and tests. |
 | `sci_far(m, mant, k, fuel)` | MPFR's `m` digits of `mant × 2^k` and its decimal exponent at any `k` below 2^63 (`specs.scientific_exact`), or `None` (#253): bigfloat's `pow10_bounds` at a working precision that doubles each round; a round answers only when the bounds decide the count of digits, the exponent and the rounding (`proofs/Far.antt`). |
@@ -42,6 +49,11 @@ follow GMP's convention).
   bytes have at most 2^63 bits (`run-small`, `runs-width`), an exponent past 2^66 puts the value past
   ±2^64 by its sign (`exponent-above`, `exponent-below`), and there every exponent of one sign gives
   the same value (`decimal-far-same`, `binary-far-same`, from bigfloat's `specs.Lemmas.Range`).
+- **Integers and `Bool`** (#2002): `src/ints.rt` is proved equal to `specs/Ints.antt` (loops by
+  `proofs/Invariants.antt`, the rest by `proofs/Ints.antt`'s lemmas on skipping spaces by fuel). Tests: a
+  table of 87 texts with the reference Julia's answers (each error by its message), and the law that
+  `n` written in any base reads back as `n` at every width that holds it, signed, negative and around
+  spaces, and overflows past it. Against Julia: the bigfloat difftest's `intparse` operation.
 - **Against Julia:** the bigfloat difftest's `parse` and `string` operations (texts with exponents of
   up to 30 digits, and `string` at binary exponents up to 2^63, since #253, and at precisions just past
   2^16, since #1572), through
