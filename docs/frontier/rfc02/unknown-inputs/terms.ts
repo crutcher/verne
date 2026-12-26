@@ -83,6 +83,17 @@ const samples = ["low_zeros 64 arg1", "ashr 64 arg1 arg2", "shl 64 arg1 arg2", "
 const isTest = (s: string) => /^(sle|slt) /.test(s);
 let width: T[] = [];
 let patterns: { term: T; names: string[] }[] = [];
+// Keep counts readable without switching to the 64-bit signed operators.
+// AnTT rechecks every abbreviation against the original moves.
+export function compactCounts(ask: (s: string) => T, bits: number) {
+  const names = ["low_zeros", "high_zeros"];
+  const forms = items(ask(`abbrev question : (arg1 : ℕ) → List ℕ
+question arg1 = [ ${names.map(op => op + " " + bits + " arg1").join(", ")} ]
+`));
+  if (forms.length !== names.length) fail("reading normal forms of bit counts");
+  patterns = forms.map((term, n) => ({ term, names: [names[n]!, String(bits), "arg1"] }));
+}
+
 export function compact(ask: (s: string) => T) {
   width = [atom("64")];
   const forms = items(ask(`abbrev question : (arg1 arg2 : ℕ) → List ℕ

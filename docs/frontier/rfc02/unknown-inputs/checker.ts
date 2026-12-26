@@ -1,6 +1,6 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { fun, imageName, job, mod, specialize, windowed } from "./input";
-import { compact, fail, operators, parse, type T } from "./terms";
+import { args, fun, imageName, job, mod, specialize, windowed } from "./input";
+import { compact, compactCounts, fail, operators, parse, type T } from "./terms";
 
 const here = import.meta.dir, src = here + "/src/", file = src + mod + ".antt";
 const antt = process.env.ANTT ?? process.env.HOME + "/.local/share/rattle-toolchains/3237c149/antt";
@@ -8,19 +8,21 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
   const has = (n: string) => new RegExp(`(^|[\\s(\\[])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[\\s)\\],.])`, "m").test(body);
   const arrayImports: [string, string[]][] = windowed ? [
     ["unknown.Arrays", ["tuple", "get_word", "storing", "bounds_error", "scalar_error"]],
-    ["unknown.LotWindow", ["Vec", "Has", "Tracks", "set_word", "point", "fetch", "save"]],
+    ["unknown.LotWindow", ["Vec", "Has", "Tracks", "set_word", "point", "fetch", "save", "assigned"]],
     ["unknown.Windows", ["size_is", "mem_is", "slot", "offset"]],
   ] : [["unknown.Arrays", ["Vec", "Has", "Tracks", "Link", "source", "size_is", "mem_is", "tuple", "get_word", "set_word", "point", "fetch", "save", "storing", "bounds_error", "scalar_error"]]];
   const all: [string, string[]][] = [
-    ["Prim.Native.Nat", ["bit_and", "bit_or", "bit_xor", "suc", "zero", "ℕ"]], ["Prim.Native.Nat", ["◌%◌", "◌*◌", "◌+◌", "◌-◌", "◌/◌", "◌^◌"]], ["native.Bool", ["eqb", "leb", "ltb"]], ["std.Bool", ["Bool", "cond", "false", "true"]],
+    ["Prim.Native.Nat", ["bit_and", "bit_or", "bit_xor", "log2", "suc", "zero", "ℕ"]], ["Prim.Native.Nat", ["◌%◌", "◌*◌", "◌+◌", "◌-◌", "◌/◌", "◌^◌"]], ["native.Bool", ["eqb", "leb", "ltb"]], ["std.Bool", ["Bool", "cond", "false", "true"]],
+    ["julia.Bits", job.compact ? [] : ["low_zeros", "high_zeros"]],
     ["std.List", ["List", "[]", "◌∷◌", "reverse"]], ["std.Option", ["Option", "none", "some"]], ["std.Path", ["ap", "refl", "sym", "◌∙◌", "◌≡◌"]], ["julia.Bits", ["lifted"]],
     ["julia.Calls", ["Next"]], ["julia.State", ["Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "start", "start_in", "together", ...(job.compact ? [] : ["sub"])]],
     [`unknown.${imageName}`, ["image"]], ["unknown.Flat", ["Back_in", "Back"]], ["unknown.Local", ["method_at", "specialized", "body_of_in", "calls_in", "got_back_in", "state_at_in", "task_of", "with_heap", "Cells", "Rest", "body_of", "calls", "cells", "got_back", "rest_of", "state_at", "vals_of"]],
     ["unknown.Scan", ["Mark", "scan", "assume_name"]],
+    ["unknown.LotRecorded", ["field", "recorded", "InstalledAt"]],
     ["julia.Run", ["lasts"]], ["julia.Choice", ["ours"]], ["unknown.BaseErrors", ["M", "call", "checked_abs", "both"]],
     ["unknown.BaseCalls", ["Site", "launch_in", "delivered_in", "Callee_in", "Returns_in", "through_in", "resumed_in", "launch", "main", "within", "Callee", "Returns", "delivered", "hop", "through", "resumed", "Reaches"]],
     ["unknown.BaseNumbers", job.compact ? [...operators, "up", "below_zero"] : []],
-    ["julia.Maps", ["get"]], ["julia.Lists", ["len", "set", "upto", "join"]],
+    ["julia.Known", ["Char"]], ["julia.Rows", ["bool"]], ["julia.Maps", ["get"]], ["julia.Lists", ["len", "set", "upto", "join"]],
     ["unknown.Objects", ["Loc", "Holds", "Extra", "replaced", "fresh", "grown", "object", "initial", "updated", "write", "allocated", "first"]],
     ["unknown.History", ["Change", "birth", "edit", "replay", "resources", "fields", "field_at", "born", "across_birth", "across_write", "changed", "consecutive"]],
     ["unknown.Memories", ["element_at"]], ["unknown.Vector", ["vector_at"]],
@@ -97,6 +99,7 @@ export function generate(build: () => string, raw = false) {
   if (add) writeFileSync(lib, before + `pub mod ${mod}\n`);
   try {
     if (job.compact) compact(ask);
+    else if (args.some(a => a.kind === "char")) compactCounts(ask, 32);
     const body = build().replace(/(?<=\S) {2,}/g, " ");
     const note = banner + " from the lowered code of `" + fun + "` and the definition's own runs.\n";
     const hand = !raw && job.invariant ? "\n-- The invariant supplied with the probes.\n" + job.invariant + "\n" : "";

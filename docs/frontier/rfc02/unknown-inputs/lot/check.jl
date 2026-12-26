@@ -205,3 +205,146 @@ samples("reshape") do k, rng
         emit(expr, "none")
     end
 end
+
+# Short circuiting includes both calls at the signed minimum.
+samples("lcm") do k, rng
+    b = iseven(k)
+    n = k <= 2length(edges) ? edges[cld(k, 2)] : rand(rng, Int)
+    v = try
+        lcm(b, n)
+    catch e
+        e
+    end
+    if b && n == typemin(Int)
+        @assert v isa OverflowError
+    else
+        @assert v isa Int64 && v == (b ? abs(Int128(n)) : 0)
+    end
+    emit("answer $b " * word(n), v isa Int64 ? "some " * word(v) : "none")
+end
+
+# Use the sum of the monomials, so the independent check runs forwards.
+samples("evalpoly") do k, rng
+    n = k <= 33 ? k-1 : rand(rng, 0:20)
+    data, a = window(rng, n, rand(rng, 0:4), rand(rng, 1:4))
+    x = k <= 2length(edges) ? edges[mod1(k, length(edges))] : rand(rng, Int)
+    old = copy(data)
+    v = try
+        evalpoly(x, a)
+    catch e
+        e
+    end
+    @assert old == data
+    if isempty(a)
+        @assert v isa BoundsError && v.a === a && v.i == (0,)
+    else
+        @assert v isa Int64 && v == sum(a[i] * x^(i-1) for i in eachindex(a))
+    end
+    emit("answer " * vector_text(a) * " " * word(x), v isa Int64 ? "some " * word(v) : "none")
+end
+
+# Include the cutovers in the array reducer and lengths on either side.
+const sizes = [0:17; 31; 32; 1023; 1024; 1025; 1026]
+samples("minimum") do k, rng
+    n = k <= length(sizes) ? sizes[k] : rand(rng, 0:35)
+    data, a = window(rng, n, rand(rng, 0:4), rand(rng, 1:4))
+    n > 0 && (a[end] = edges[mod1(k, length(edges))])
+    n > 1 && k % 3 == 0 && (a[1] = a[end])
+    old = copy(data)
+    v = try
+        minimum(a)
+    catch e
+        e
+    end
+    @assert old == data
+    if isempty(a)
+        @assert v isa ArgumentError
+    else
+        @assert v isa Int64 && v in a && all(x -> x >= v, a)
+    end
+    emit("answer " * vector_text(a), v isa Int64 ? "some " * word(v) : "none")
+end
+
+# Raw Char storage includes overlong encodings, surrogates, stray low
+# bytes, missing continuations and runs of more than four leading ones.
+const patterns = UInt32[0, 0x41000000, 0x41000001, 0x7f000000, 0x80000000,
+    0xc0800000, 0xc2000000, 0xc2800000, 0xdfbf0000, 0xe0808000, 0xeda08000,
+    0xf0808080, 0xf48fbfbf, 0xf4908080, 0xf7bfbfbf, 0xf8000000, 0xffffffff]
+function character(k, rng)
+    k <= length(patterns) && return reinterpret(Char, patterns[k])
+    iseven(k) ? Char(rand(rng, 0:0x1fffff)) : reinterpret(Char, rand(rng, UInt32))
+end
+raw(c) = string(reinterpret(UInt32, c))
+
+samples("chardiff") do k, rng
+    a = character(k, rng)
+    b = k <= length(patterns) ? 'a' : character(1001-k, rng)
+    v = try
+        a - b
+    catch e
+        e
+    end
+    @assert v isa Int64 || v isa Base.InvalidCharError{Char}
+    emit("answer " * raw(a) * " " * raw(b), v isa Int64 ? "some " * word(v) : "none")
+end
+
+samples("argmax") do k, rng
+    n = k <= 48 ? k-1 : rand(rng, 0:40)
+    data, a = window(rng, n, rand(rng, 0:4), rand(rng, 1:4))
+    if n > 1 && k % 3 == 0
+        a[rand(rng, 1:n-1)] = a[end] = typemax(Int)
+    elseif n > 0 && k % 5 == 0
+        fill!(a, typemin(Int))
+    end
+    old = copy(data)
+    v = try
+        argmax(a)
+    catch e
+        e
+    end
+    @assert old == data
+    if isempty(a)
+        @assert v isa ArgumentError
+    else
+        @assert v isa Int64 && v == findfirst(==(maximum(a)), a)
+    end
+    emit("answer " * vector_text(a), v isa Int64 ? "some " * word(v) : "none")
+end
+
+const targets = [-1, 0, 1, 127, 128, 2047, 2048, 0xd800, 65535, 65536,
+    0x10ffff, 0x110000, 2^21-1, 2^21, 2^31-1, 2^31, 2^32-1, 2^32]
+const offsets = [edges; -2^31-1; -2^31; 2^31-1; 2^31]
+samples("charadd") do k, rng
+    c = character(k, rng)
+    n = if k <= 2length(targets)
+        c = isodd(k) ? 'A' : 'λ'
+        Int(targets[cld(k, 2)]) - Int(c)
+    elseif k <= 2(length(targets) + length(offsets))
+        c = isodd(k) ? 'A' : 'λ'
+        offsets[cld(k, 2)-length(targets)]
+    elseif k <= 2(length(targets) + length(offsets)) + length(patterns)
+        c = character(k - 2(length(targets) + length(offsets)), rng)
+        1
+    elseif k % 4 == 0
+        rand(rng, -2097152:2097152) % Int
+    else
+        rand(rng, Int)
+    end
+    v = try
+        n +% c
+    catch e
+        e
+    end
+    tag = v isa Char ? "character " * raw(v) :
+        v isa Base.InvalidCharError{Char} ? "malformed" :
+        v isa InexactError ? "inexact" :
+        v isa Base.CodePointError ? "outside" : error(typeof(v))
+    emit("answer " * word(n) * " " * raw(c), tag)
+end
+
+samples("malformed") do k, rng
+    c = character(k, rng)
+    v = Base.ismalformed(c)
+    @assert v isa Bool
+    emit("answer " * raw(c), string(v))
+end

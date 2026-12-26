@@ -1,15 +1,18 @@
-// Use --types to specialize a generic method in a standalone image.
+// Use --types to specialize a generic method in a standalone image, e.g. Bool,Int.
+// List the actual arguments of a Vararg method, including zero trailing arguments.
 // The term reader handles both prefix and infix arithmetic in probes.
 // Real, like Integer, specializes to Int64 for this command.
 // Vector loops accept --loop FUNCTION:LINE (matched by name and arity) and --window for a nonzero Memory offset.
+// With --loop-only the caller supplies the proof up to the first visit.
 // Keep a refusal on one line. TRACE includes the normal forms and checker diagnostic.
 try {
   const args = process.argv.slice(2);
   if (["--build", "--all", "--base", "--growth"].includes(args[0]!)) (await import("./workflow")).workflow(args);
   else {
-    const { job } = await import("./input");
+    const { job, replay } = await import("./input");
     const { generate } = await import("./checker");
-    if (job.proof === "grow") generate((await import("./growth")).build, true);
+    if (replay) generate((await import("./replay")).build, true);
+    else if (job.proof === "grow") generate((await import("./growth")).build, true);
     else if (job.proof === "pop") generate((await import("./pop")).build, true);
     else if (job.proof === "builder") generate((await import("./builder")).build, true);
     else if (job.proof === "collect") generate((await import("./range")).build, true);

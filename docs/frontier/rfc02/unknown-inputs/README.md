@@ -6,9 +6,10 @@ a loop head. `flatten.ts` asks AnTT for these stops, follows the branches and
 writes a function on words and lists. Its proof replays the definition. A mistake
 in a jump, heap update or move count has to survive that check.
 
-The [seven methods drawn from Base](lot/README.md) have separate images,
-statements, path probes and comparisons with Julia. They include calls the
-generator cannot handle yet.
+The [first seven methods drawn from Base](lot/README.md) and
+[the next seven](lot/SECOND.md) have separate images, statements,
+path probes and comparisons with Julia. They include calls the generator
+cannot handle yet. Run the lot commands separately from `--all`.
 
 ## Run it
 
@@ -46,8 +47,18 @@ For one fixed-size vector, `--window` uses [Windows](src/Windows.antt)
 with a capacity bound and arbitrary unused cells before and after the data.
 Only the physical addresses in the replay change.
 Use `--types 'Vector{Int},Vector{Int}'` to select vector arguments for a
-generic two-argument signature. For an operator starting with a dash,
+generic two-argument signature. In standalone image mode, `--types` also
+accepts `Int`, `Bool` and `Char`. Give the actual argument list for
+a Vararg method. For an operator starting with a dash,
 put the options first and the name and module after `--`.
+
+The scan splits Boolean arguments before entry. On read-only paths
+it can read a recorded object at a constant field number. The replay
+requires a caller lookup equal to the one in the image for every such
+object. For a vector loop, `--loop-only` checks the loop from its head
+and leaves entry and early returns to the caller. For a scalar word
+loop, `--replay Module` reuses the equations from a generated module
+and checks the machine proof again in the selected image.
 
 ## Add a function
 

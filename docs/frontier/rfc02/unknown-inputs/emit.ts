@@ -1,7 +1,7 @@
 // bun flatten.ts FUNCTION Module [--image ImageModule] [--source FILE.jl] [--loop FUNCTION:LINE]
 // Explore with abstract words and addresses. At every cut, emit an equation
 // for the actual state. Only the checker can decide whether those cuts suffice.
-import { args, code, fun, heads, job, keep, label, loopArity, loopNumber, method, number, specialized, windowed } from "./input";
+import { args, code, fun, heads, id, image, job, keep, label, loopArity, loopNumber, loopOnly, method, number, specialized, windowed } from "./input";
 import { fail, items, lit, nice, shape, show, type T } from "./terms";
 import { generate, query, questions } from "./checker";
 import { prefixes } from "./prefix";
@@ -26,14 +26,21 @@ if (vectors.length > 2 || boxes.length > 1 || (vec && boxes.length))
   fail("object arguments must be one single-field box or at most two vectors");
 const refNames = vec ? (two ? ["dest", "src"] : ["dest"]) : ["addr"];
 const names = ["a", "b"];
-const words = args.filter(a => a.kind === "word").map(a => a.name);
-const argList = (probe: boolean) => list(args.map(a => {
+const scalars = args.filter(a => a.kind === "word" || a.kind === "bool" || a.kind === "char");
+const words = scalars.map(a => a.name);
+const paramsOf = scalars.some(a => a.kind === "bool")
+  ? scalars.map(a => group([a.name], a.kind === "bool" ? "Bool" : "ℕ")).join(" ")
+  : group(words, "ℕ");
+type Choices = Record<string, string>;
+const argList = (probe: boolean, choices: Choices = {}) => list(args.map(a => {
   if (a.kind === "word") return `i ${a.name}`;
+  if (a.kind === "char") return `bits Char ${a.name}`;
+  if (a.kind === "bool") return `bool ${choices[a.name] ?? a.name}`;
   if (a.kind === "box") return `ref ${a.ty} ${probe ? "addr" : "loc.p"}`;
   const n = vectors.indexOf(a);
   return "vector_at " + (probe ? refNames[n] : names[n] + ".front.p");
 }));
-const call = (probe: boolean) => `calls ${probe ? "(record w { below = [] })" : "w"} g (fn ${number}) ${argList(probe)}`;
+const call = (probe: boolean, choices?: Choices) => `calls ${probe ? "(record w { below = [] })" : "w"} g (fn ${number}) ${argList(probe, choices)}`;
 type Box = { ty: string; size?: string };
 let box: Box | undefined = boxes[0] && { ty: boxes[0].ty };
 const local = () => box?.size !== undefined;
@@ -45,10 +52,12 @@ const dataParams = () => vec ? group(two ? ["xs0", "ys"] : ["xs0"], "List ℕ") 
 const pre = () => dual ? "(initial_a : Both a b same xs0 (cond same xs0 ys) w.heap w.heap)"
   : vec ? "(initial_a : Has a xs0 w.heap)" + (two ? " (link : Link a b same ys w.heap)" : "")
   : boxes.length ? `(initial_a : get loc.p w.heap ≡ some (object ${box!.ty} loc r0))` : "";
-const env = () => terms("(w : Rest) (g : Frame)", locations(), group(words, "ℕ"), dataParams());
+const env = () => terms("(w : Rest) (g : Frame)", locations(), paramsOf, dataParams());
 const evars = () => terms("w g", (vec ? names.slice(0, vectors.length) : boxes.length ? ["loc"] : []).join(" "), ...words, ...initial());
-const proofEnv = () => terms(env(), pre());
-const proofArgs = () => terms(evars(), pre() ? "initial_a" : "", two && !dual ? "link" : "");
+const installed = new Set<string>();
+const proofEnv = () => terms(env(), pre(), ...[...installed].map(r => `(obj${r} : InstalledAt image ${r} w.heap)`));
+const proofArgs = () => terms(evars(), pre() ? "initial_a" : "", two && !dual ? "link" : "",
+  ...[...installed].map(r => "obj" + r));
 const inside = () => apply("inside", evars());
 const caller = () => local() ? apply("grown", "w") : "w";
 
@@ -56,6 +65,7 @@ const caller = () => local() ? apply("grown", "w") : "w";
 // A tuple (including the iterator's state) may contain several such payloads.
 type Head = { pc: number; slots: T[]; live: T[]; nums: string[]; loose: string[]; def: string; tree?: Tree };
 const found = new Map<number, Head>();
+const firstVisit = Symbol();
 function fields(t: T, stem: string, nums: string[], actual?: T): string {
   if (t.op === "bits") {
     const v = actual ? show(nice(actual.args[1]!), true) : stem;
@@ -105,7 +115,7 @@ type Context = {
 };
 type Tree = { moves: number; end: End };
 type End =
-  | { kind: "test"; id: number; cond: string; yes: Tree; no: Tree }
+  | { kind: "test"; id: number; cond: string; yes: Tree; no: Tree; input?: (main: boolean) => string }
   | { kind: "read"; after: (s: string) => string; proof: (s: string) => string; next: Tree }
   | { kind: "jump"; to: number; nums: string[]; loose: string[]; mem: Memory }
   | { kind: "exit"; answer: string; mem: Memory; depth?: number };
@@ -119,6 +129,7 @@ const track = (c: Context, j: number) => {
 };
 const outcomes = new Set<string>();
 let vectorReturn: boolean | undefined;
+let returnType: string | undefined;
 let returnedRef: string | undefined;
 // Save the caller at entry to the loop helper. A back edge belongs to
 // the helper only, even if the wrapper uses the same statement number.
@@ -126,8 +137,8 @@ let wrapper: { depth: number; probe: string; params: string[]; real: string } | 
 function scan(c: Context, first: boolean): [number, T, number] {
   const h = c.root;
   const extra = h && wrapper ? [...words, ...wrapper.params] : [];
-  const params = terms("(w : Rest)", h ? atParams(h) : terms("(g : Frame)", group(words, "ℕ")),
-    h && wrapper ? "(g : Frame)" : "", group(extra, "ℕ"),
+  const params = terms("(w : Rest)", h ? atParams(h) : terms("(g : Frame)", paramsOf),
+    h && wrapper ? terms("(g : Frame)", paramsOf, group(wrapper.params, "ℕ")) : "",
     group(["dest", "src", "addr", "memA", "memB", "localA", "localB"], "Ref"), group([...c.bind.keys()], "ℕ"));
   const vars = terms("w", h ? atVars(h) : terms("g", ...words), h && wrapper ? "g" : "", ...extra, "dest src addr memA memB localA localB", ...c.bind.keys());
   const seeking = job.loopLine && !wrapper;
@@ -201,6 +212,12 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       });
     }
     case "read_at": {
+      if (x.op === "start" && lit(x.args[0]!) !== undefined && lit(y) !== undefined) {
+        const r = x.args[0]!.op;
+        installed.add(r);
+        const v = `(recorded image ${r} ${y.op})`;
+        return load(v, v, `(ap (field ${y.op}) obj${r})`);
+      }
       if (m.objects) {
         const { value, proof } = lookup(m, x.op, Number(y.op));
         return load(val("i " + name(value)), val("i " + value), proof);
@@ -243,12 +260,22 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       // The probe uses logical indices. Only the replay touches physical slots.
       const slot = windowed ? apply("slot", a, index) : index;
       const cond = /^\d+$/.test(index) ? `leb ${BigInt(index) + 1n} (len ${xs})` : `ltb ${index} (len ${xs})`;
-      const e = c.facts.get(cond);
+      let e = c.facts.get(cond);
+      // A singleton test also justifies the first element. Have AnTT
+      // derive the inequality in the successful branch.
+      if (!e && index === "0") {
+        const single = c.facts.get(`cond (eqb (len ${xs}) 1) true false`);
+        if (single && single !== "false") e = `(grind only (${single}))`;
+      }
       if (!e || e === "false") fail(`no successful check for ${cond}, saw ${[...c.facts.keys()]}`);
       if (fresh) return resume(`after_value ${here} (element_at ${x.op} ${rawIndex})`,
         s => `after_value ${s} (element_at ${a}.mem.p ${slot})`,
         s => `point ${a} ${xs} ${s} ${has} ${substitute(raw, c)} ${e}`);
       if (vs.length === 4) {
+        if (windowed && image.includes("typeof⟨memoryref_isassigned⟩ = named ") &&
+            shape(vs[0]!) === `struct(named(${id("memoryref_isassigned")},empty),empty)`)
+          return resume(`after_test ${here} true`, s => `after_test ${s} true`,
+            s => `assigned ${a} ${xs} ${s} ${has} ${index} ${e}`);
         const value = `(get_word ${xs} ${index})`;
         return resume(`after_value ${here} (i ${name(value)})`, s => `after_value ${s} (i ${value})`,
           s => `fetch ${a} ${xs} ${s} ${has} ${index} ${e}`);
@@ -274,6 +301,7 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
     case "jump": {
       const to = Number(x.op), slots = items(y), live = items(z);
       register(to, slots, live);
+      if (loopOnly && !c.root) throw firstVisit;
       const h = found.get(to)!, nums: string[] = [], loose: string[] = [];
       h.slots.forEach((slot, i) => {
         const actual = slots[i]!;
@@ -296,7 +324,13 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       vectorReturn = destination;
       if (destination) {
         answer = `returned ${m.value}`;
-      } else if (box || vec) answer = terms("returned", substitute(word(x), c), box ? m.value : "");
+      } else if (box || vec) {
+        const ty = x.op === "bits" && shape(x.args[0]!) === "named(12,empty)" ? "Bool" : "ℕ";
+        if (returnType && ty !== returnType) fail("mixed Bool and Int64 results");
+        returnType = ty;
+        const n = ty === "Bool" ? lit(x.args[1]!) : undefined;
+        answer = terms("returned", n === 0n ? "false" : n === 1n ? "true" : substitute(word(x), c), box ? m.value : "");
+      }
       else answer = x.op === "bits" && shape(x.args[0]!) === "named(16,empty)" ? `i ${substitute(word(x), c)}` : show(nice(x));
       return { moves: moves + 1, end: { kind: "exit", mem: m, answer } };
     }
@@ -321,12 +355,35 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
   }
 }
 
-function discover(): Tree {
-  const entry = explore({
-    depth: 0, state: call(true), bind: new Map(), facts: new Map(),
+// A direct gotoifnot on a Bool slot has no preceding Boolean result for
+// scan to stop at. Split these inputs at the call itself. The zero-move
+// edge changes just that argument, justified by the case equation.
+function entryPath(choices: Choices = {}, level = 0): Tree {
+  const arg = scalars.filter(a => a.kind === "bool")[level];
+  if (arg) {
+    const child = (b: string) => entryPath({ ...choices, [arg.name]: b }, level + 1);
+    const input = (main: boolean) => {
+      const args = { ...choices, [arg.name]: "choice′" };
+      const start = main ? `start ${number} ${argList(false, args)}` : call(false, args);
+      return `(λ (choice′ : Bool). ${start})`;
+    };
+    return { moves: 0, end: { kind: "test", id: level, cond: arg.name, yes: child("true"), no: child("false"), input } };
+  }
+  return explore({
+    depth: 0, state: call(true, choices), bind: new Map(), facts: new Map(),
     mem: { heap: "w.heap", value: vec ? "xs0" : boxes.length ? "r0" : "[]",
       right: "(cond same xs0 ys)", has: dual ? "initial_a" : "(initial_a, λ q d. refl)" },
-  });
+  }, true, 0, level);
+}
+
+function discover(): Tree | undefined {
+  let entry: Tree | undefined;
+  try {
+    entry = entryPath();
+    if (loopOnly) fail("no visit to a loop head");
+  } catch (e) {
+    if (e !== firstVisit) throw e;
+  }
   for (const h of found.values()) {
     h.tree = explore({
       depth: wrapper?.depth ?? 1, root: h, bind: new Map(), facts: new Map(),
@@ -368,12 +425,12 @@ const outRest = () => history ? "(replay w log)" : mutates() ? apply("with_heap"
 function answerDef() {
   if (!objectMode()) return "";
   return `pub data Answer : Type 0 where
-  returned : ${history ? "ℕ → List Change" : box ? "ℕ → ℕ" : vectorReturn ? "List ℕ" : writes ? "ℕ → List ℕ" : "ℕ"} → ${dual ? "List ℕ → " : ""}Answer
+  returned : ${history ? "ℕ → List Change" : vectorReturn ? "List ℕ" : (returnType ?? "ℕ") + (box ? " → ℕ" : writes ? " → List ℕ" : "")} → ${dual ? "List ℕ → " : ""}Answer
 ${[...outcomes].map(k => `  ${k} : ℕ → ${history ? "List Change → " : box ? "ℕ → " : writes ? "List ℕ → " : ""}${dual ? "List ℕ → " : ""}Answer\n`).join("")}`;
 }
 function postDef() {
   const arg = history ? "returned n log" : box ? "returned n last" : vectorReturn ? "returned out" : writes ? "returned n out" : objectMode() ? "returned n" : "out";
-  const val = vectorReturn ? `(vector_at ${returnedRef}.front.p)` : objectMode() ? "(i n)" : "out";
+  const val = vectorReturn ? `(vector_at ${returnedRef}.front.p)` : returnType === "Bool" ? "(bool n)" : objectMode() ? "(i n)" : "out";
   return `abbrev pub Post : ${terms("(w : Rest) (g : Frame)", locations(), dual ? "(same : Bool)" : "")} → ${type()} → State → Type 0
 Post ${postArgs()} ${objectMode() ? `(${arg}${dual ? " other" : ""})` : arg} s = ${output(`s ≡ got_back ${outRest()} g ${val}`)}
 ${[...outcomes].map(k =>
@@ -413,7 +470,8 @@ function follow(node: Tree, fuel: string, n = 0, hyp = "eq"): string {
     case "test": {
       const branch = (b: boolean) => {
         const next = b ? e.yes : e.no;
-        const action = step(`after_test ${atMove} ${b}`, `ap (after_test ${atMove}) test′${e.id}`, cost(next, fuel), follow(next, fuel, n + 1, `eq′${e.id}`));
+        const after = e.input?.(false) ?? `after_test ${atMove}`;
+        const action = step(`${after} ${b}`, `ap (${after}) test′${e.id}`, cost(next, fuel), follow(next, fuel, n + 1, `eq′${e.id}`));
         return `  (λ test′${e.id} eq′${e.id}.\n${indent(indent(action))})`;
       };
       const elapsed = (t: Tree) => `(${node.moves} + (${cost(t, fuel)}))`;
@@ -466,7 +524,7 @@ function trackWord(node: Tree, debt: boolean, j = 0): string {
     case "test": {
       const arm = (b: boolean) => {
         const next = b ? e.yes : e.no;
-        const after = `after_test (moved ${n - 1} ${s})`;
+        const after = e.input?.(true) ?? `after_test (moved ${n - 1} ${s})`;
         const step = through(next, `${after} ${b}`, `ap (${after}) e${j}`, trackWord(next, false, j + 1));
         return `  (λ e${j}.\n${indent(indent(step))})`;
       };
@@ -491,7 +549,7 @@ loop${h.pc} (suc k) ${vars} =
 ${indent(trackWord(h.tree!, true))}\n`;
   });
   return `-- Both directions at top level. A return by move k needs at most k fuel.
-mod _ ${group(words, "ℕ")} where
+mod _ ${paramsOf} where
   abbrev pub launched : State
   launched = start ${number} ${argList(false)}
 
@@ -506,7 +564,7 @@ ${indent(indent(trackWord(entry, false)))}
 }
 
 function build() {
-  let entry: Tree;
+  let entry: Tree | undefined;
   try { entry = discover(); } catch (e) {
     if (e !== needBoth) throw e;
     dual = true;
@@ -517,7 +575,8 @@ function build() {
     entry = discover();
   }
   const all = [...found.values()];
-  const pureParams = terms(dataParams(), group(words, "ℕ")), pureArgs = terms(...initial(), ...words);
+  if (installed.size && (mutates() || history)) fail("recorded reads need a read-only heap");
+  const pureParams = terms(dataParams(), paramsOf), pureArgs = terms(...initial(), ...words);
   const machine = objectMode() ? `Runs ${post()} z` : "Back w g z";
   const equations = (count: boolean) => block(all.map(h => {
     const vars = terms(...h.nums, contents(current()));
@@ -526,6 +585,17 @@ function build() {
 ${name} zero ${vars} = ${count ? "0" : "none"}
 ${name} (suc f) ${vars} = ${count ? cost(h.tree!, "f") : plain(h.tree!, "f")}\n`;
   }), true);
+  const loops = all.length ? `abbrev pub inside : ${env()} → Rest
+inside ${evars()} = ${wrapper?.real ?? `rest_of (moved 1 (${call(false)}))`}
+${all.map(h => h.def).join("\n")}
+${block(all.map(h => fromProof(h, true)))}
+${all.map(h => fromProof(h, false)).join("\n")}` : "";
+  if (!entry) return `-- Only from the loop head. Entry and any early exits are left to the caller.
+${answerDef()}
+${equations(false)}
+${equations(true)}
+${postDef()}
+${loops}`;
   return `-- The plain function. None means that the fuel ran out.
 ${answerDef()}
 ${equations(false)}
@@ -539,11 +609,7 @@ moves f ${pureArgs} = ${cost(entry, "f")}
 
 -- The caller's observation and the machine at each loop head.
 ${postDef()}
-${all.length ? `abbrev pub inside : ${env()} → Rest
-inside ${evars()} = ${wrapper?.real ?? `rest_of (moved 1 (${call(false)}))`}
-${all.map(h => h.def).join("\n")}
-${block(all.map(h => fromProof(h, true)))}
-${all.map(h => fromProof(h, false)).join("\n")}` : ""}
+${loops}
 pub measured : (f : ℕ) ${proofEnv()} (z : ${type()})
     → plain f ${pureArgs} ≡ some z → ${post()} z (moved (moves f ${pureArgs}) (${call(false)}))
 measured f ${proofArgs()} z eq =
@@ -553,7 +619,7 @@ ${indent(follow(entry, "f"))}
 pub computed : (f : ℕ) ${proofEnv()} (z : ${type()})
     → plain f ${pureArgs} ≡ some z → ${machine} (${call(false)})
 computed f ${proofArgs()} z eq = (moves f ${pureArgs}, measured f ${proofArgs()} z eq)
-${objectMode() ? "" : "\n" + converse(entry, all)}`;
+${objectMode() || installed.size ? "" : "\n" + converse(entry, all)}`;
 }
 let writes = false;
 generate(job.cuts || job.calls ? prefixes : build);

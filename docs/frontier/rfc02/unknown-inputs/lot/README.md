@@ -1,4 +1,7 @@
-# Seven Base calls with unknown inputs
+# The first seven Base calls with unknown inputs
+
+See [the next seven](SECOND.md) for methods 8–14 and the commands to
+regenerate the other images.
 
 These are the methods in draw order. Each Julia file supplies paths to
 the exporter. The claims are about arbitrary inputs of the indicated
@@ -49,11 +52,12 @@ nice -n 19 bun lot/compare.ts
 nice -n 19 ./antt.sh check --no-cache -j 2 --process-memory 4GiB src
 ```
 
-`compare.ts` asks rc1 for results on 1,000 inputs per selection and writes
-one closed equality per input in scratch space. AnTT compares the value or
-failure tag with the independent `answer` by reduction. Julia separately
-checks selected effects and exception classes in [check.jl](check.jl).
-Pass a basename such as `minus` for one set, or omit it for all seven.
+`compare.ts` runs 1,000 cases per method, including repeats. It counts
+distinct argument expressions within each method and writes one closed
+equality per case in scratch space. AnTT compares the value or failure tag
+with the independent `answer` by reduction. Julia separately checks selected
+storage effects and exception classes in [check.jl](check.jl).
+Pass a basename such as `minus` for one set, or omit it for all fourteen.
 The proofs concern calls in the exported model. They leave export,
 inference and agreement with rc1 beyond the samples unchecked.
 
@@ -70,9 +74,10 @@ done
 ## Scope
 
 Five complete proofs keep the first committed statement. The sixth,
-`acotd`, revises the heap contract. Only `fill!` and `searchsortedlast`
-use generated replay, and both need induction and arithmetic in addition
-to their invariants.
+`acotd`, revises the heap contract. Both `fill!` and `searchsortedlast`
+use generated replay and need induction and arithmetic in addition
+to their invariants. The generator now covers the zero-index case of
+`isassigned` too.
 
 * [LotAcotd](../src/LotAcotd.antt) gives the exact operation tree, including
   the split constants and the order of Horner evaluation. The two extra
@@ -106,7 +111,8 @@ nice -n 19 bun lot/compare.ts fill
 * [LotExp10](../src/LotExp10.antt) specifies each operation. Its signed
   exponent is the arithmetic shift of the low Int32 by eight. The last
   test is signed k ≤ −53. [LotLookup](../src/LotLookup.antt) proves that
-  the low byte selects the right tuple field.
+  the low byte selects the right tuple field using the general
+  [word tuple lemma](../src/LotTuple.antt).
   [LotExponent](../src/LotExponent.antt) uses that fact after 469 moves
   and splits on the remaining tests. The table comes from rc1. Its
   agreement with the table in the image is part of the proof. The claim
@@ -123,21 +129,22 @@ TRACE=1 nice -n 19 bun flatten.ts exp10 LotExpPath --image LotExp10Image --sourc
 
 * [LotAssigned](../src/LotAssigned.antt) calls the vararg method with
   zero indices. It reads the sole cell only for length one and returns
-  a Bool without changing the heap. With the vector type selected the
-  generator stops at `Vararg⟨Int64⟩`.
-  The proof supplies the caller, index tuple and memory argument by hand.
+  a Bool without changing the heap. With the vector type and no indices, the
+  generator checks the assignment read through the vector window.
+  The proof splits on the length test.
 
 ```sh
 nice -n 19 bun lot/image.ts isassigned
 nice -n 19 bun lot/compare.ts isassigned
-nice -n 19 bun flatten.ts isassigned LotAssignedPath --image LotIsassignedImage --source array.jl --line 231 --types 'Vector{Int}'
+nice -n 19 bun flatten.ts isassigned LotAssignedPath --image LotIsassignedImage --source array.jl --line 231 --types 'Vector{Int}' --window
 ```
 
 * [LotMinus](../src/LotMinus.antt) allows overlapping storage. For any
   valid lengths, `routed` reaches a state whose next step agrees with
   one step into `map(-, a, b)` or the mismatch helper with both axes and
   dimension one. Nonempty collection and the mismatch throw remain open.
-  The map path reads a recorded inference answer from the exported heap.
+  The generator follows the map path through a recorded inference answer
+  from the exported heap, then reaches its pause limit.
   The error path builds a string through an IOBuffer.
   [LotEmpty](../src/LotEmpty.antt) finishes the two-empty-input case
   with fresh names and the image heap installed. The model allocates a
@@ -169,10 +176,11 @@ nice -n 19 bun lot/compare.ts search
   as in [Growth](../src/Growth.antt). Both paths keep the input alive.
   The new header refers to the same Memory and offset. Mismatch creates
   a lazy message and throws DimensionMismatch before the caller's handler
-  runs. The generator stops at `AbstractArray`.
+  runs. With the argument types supplied, the generator stops at
+  allocation beside the input array.
 
 ```sh
 nice -n 19 bun lot/image.ts reshape
 nice -n 19 bun lot/compare.ts reshape
-nice -n 19 bun flatten.ts reshape LotReshapePath --image LotReshapeImage --source reshapedarray.jl --line 114
+nice -n 19 bun flatten.ts reshape LotReshapePath --image LotReshapeImage --source reshapedarray.jl --line 114 --types 'Vector{Int},Bool' --window
 ```
