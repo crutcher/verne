@@ -2,8 +2,10 @@
 // printing and teardown. Rotate the order to spread out host contention.
 import {readFileSync,appendFileSync} from "node:fs"
 import {Player} from "../../docs/frontier/rfc02/one-evaluator/play"
-import {cases,budget,fuel} from "./time"
+import {cases as ten,budget as cap,fuel} from "./time"
 const [file,rounds,...stages]=process.argv.slice(2)
+const cases=process.env.PROGRAMS?.split(",")??ten
+const budget=Number(process.env.PREFIX??cap)
 const W=process.env.EVAL_WORK!
 const transcript=new Map<string,Buffer>()
 for(let r=0;r<Number(rounds);r++){

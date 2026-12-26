@@ -1,48 +1,54 @@
-# Speed of the complete evaluator
+# How fast is the proved evaluator?
 
-**Ran** the [ten prefixes](../own/README.md) on the normal driver.
-The version with supertype replay uses **1,246 µs of CPU per move** over
-851 moves. Its median elapsed time is 2,675 µs. Three passes include
-loading, observation and printing. CPU time is user plus system time.
-These are short runs on a shared machine. See [each family](FAMILIES.tsv)
-and [every stage with proof lines](STAGES.tsv).
+**Ran** ten programs for up to 100 moves each. Across their 851 moves,
+CPU time fell from **17,485 to 1,034 µs per move**. That is a factor of
+16.9. Median elapsed time fell from 26,504 to 2,217 µs per move on this
+shared machine. Three passes time the compiled driver including loading,
+views, printing and teardown. See the [commands](../own/README.md),
+[samples](TIMINGS.tsv), [top twenty](TOP.tsv) and [all stages with proof lines](STAGES.tsv).
 
-| Measured stage | Machine ticks | CPU µs per move |
-|---|---:|---:|
-| [Before](BEFORE.tsv) | 825,899,894 | 17,485 |
-| Native list index | 601,358,839 | 13,561 |
-| Map lookup | 488,380,087 | 11,539 |
-| Name and event lookups included | 265,555,307 | 6,745 |
-| Method filter included | 104,974,867 | 3,079 |
-| With replay | 104,402,342 | 3,561 |
-| Method shortlist | 88,182,630 | 2,914 |
-| With type arguments | 82,741,639 | 2,750 |
-| Generated binders | 75,803,224 | 2,515 |
-| Delayed fields | 70,410,058 | 2,703 |
-| List length and present values | 67,115,584 | 2,233 |
-| Free variables and tags | 54,355,005 | 3,067 |
-| Module events | 51,298,214 | 1,751 |
-| Map order and insertion | 47,428,848 | 1,575 |
-| Ground types | 46,135,123 | 1,410 |
-| [Nested replay](AFTER.tsv) | 43,822,308 | 1,246 |
+| Change, cumulative | Ticks | CPU µs/move | Family | Before | After |
+|---|---:|---:|---|---:|---:|
+| [Port](BEFORE.tsv) | 825,899,894 | 17,485 | Subtyping | 8,085 | 851 |
+| List index | 601,358,839 | 13,561 | Field types | 8,200 | 800 |
+| Map lookup | 488,380,087 | 11,539 | Division | 10,357 | 893 |
+| Event searches | 265,555,307 | 6,745 | No method | 8,673 | 612 |
+| Names and type values | 195,430,911 | 4,383 | Scope | 9,400 | 600 |
+| Method rejection | 104,974,867 | 3,079 | Strings | 16,000 | 1,400 |
+| Replay and shortlist | 88,182,630 | 2,914 | Ambiguity | 25,300 | 1,200 |
+| Supertype replay | 43,822,308 | 1,246 | Documentation | 15,200 | 900 |
+| Singleton dispatch | 37,729,308 | 1,445 | Arrays | 24,500 | 1,300 |
+| [Immediate operands and case walks](AFTER.tsv) | 19,010,007 | 1,034 | Blocks | 33,700 | 1,500 |
+
+The right half of the table gives CPU
+µs per move for [one prefix per family](FAMILIES.tsv). The tick counter
+is separate, outside the proof. A native consumes one transition whatever
+work it does. Cache hits skip executed transitions but pay their fuel.
 
 **Proved** in the [evaluator](../../docs/frontier/rfc02/one-evaluator)
-at `c5935130d`. The port is `243353335`. The trial rule in
-`terms/src/Fast.antt` handles an arbitrary result relation and stack.
-The native laws justify successful answers. Refusal enters the old code.
-`machine/src/Cache.antt` proves the cost and result of a replay above
-any continuation. `src/lib.rt` and `prefix/src/lib.rt` implement these
-rules. The generated project admitted all 5,606 declarations. The
-statements of `gen/Talk.antt` are unchanged.
+at `d31003a34`. The generated check admitted 5,613 declarations.
+`terms/src/Fast.antt` lifts successful native answers through any
+continuation. Refusal runs the original term. `machine/src/Cache.antt`
+proves the result and cost of reuse. `src/lib.rt` and `prefix/src/lib.rt`
+realize these rules. **Read** the diff from the original to port
+`243353335`. Only the projection in `gen/Talk.antt:161–162` changed.
+The statements at lines 133 and 169 still use the same
+[Report](../../docs/frontier/rfc02/stackless/basis/src/Prefix.antt#L33).
 
-**Ran** two direct rc1 passes on all 1,163 inputs. Export, reference
-evaluation and complete proved runs continue. C142 and C188 agree with the wrapped
-image, but direct rc1 also emits a soft-scope warning. The comparison
-retains it.
-U005 prints an extra line in both evaluators and the wrapped image.
-C091 passes with wide input enabled at `18b8939ad`.
+**Ran** two direct rc1 passes on all 1,163 inputs. Complete runs continue.
+Of 427 finished, all agree with the unproved evaluator on moves,
+ending and both streams. Four differ from direct rc1. C142, C144 and C188
+have soft-scope warnings only in rc1. U005 prints an extra `checked`
+in both evaluators and in the wrapped image. **Read** the
+[historical table](../../docs/frontier/rfc02/yardstick/table-repaired.tsv#L177)
+on C177. The exception fields differ but the observed type agrees.
+The comparison checks the exit status, uses the image for the exception
+name and excludes Julia's uncaught error diagnostic. The proof assumes
+correct loading of the code, state and input log.
 
-**Ran** 10,077 cache hits on the ten prefixes. Binding effects
-and subtyping still cost most. **Guess** that the expense of executing
-all the smaller functions on pairs and closures will limit further gains.
-A single fast primitive can remove many ticks and save little elapsed time.
+**Ran** 16,488 cache hits. Effect binding and subtyping now lead.
+Indexing declaration kinds left ticks unchanged. On [nine longer prefixes](LONGER.tsv)
+CPU cost went from 2,487 to 2,395 µs per move. **Guess** that further
+shortcuts have diminishing returns. Even the largest remaining function
+owns only 6.3% of these ticks. Allocation and walking shared data can
+cost more than dispatch. Short prefixes can understate the cost of a run.

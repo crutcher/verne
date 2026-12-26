@@ -16,7 +16,9 @@ function source(f:string) {
 const one=source("src/lib.rt")
   .replace("pub enum Code {","pub enum Code {\n    Owner(usize, Rc<Code>),")
   .replace("Some(Code::Lam(body))", "Some(Code::Owner(_, body)) | Some(Code::Lam(body))")
-  .replace("match c {","match c {\n        Code::Owner(_, _) => Control::Bad,")
+  .replace("match c {\n        Code::Lit(n) => Some","let c = match c { Code::Owner(_, body) => body.as_ref(), _ => c };\n    match c {\n        Code::Lit(n) => Some")
+  .replace("match c {\n        Code::Lit(n) => {","match c {\n        Code::Owner(_, _) => Control::Bad,\n        Code::Lit(n) => {")
+  .replace("let Code::Split(c, d) = x.as_ref() else {", "let arm = match x.as_ref() { Code::Owner(_, body) => body.as_ref(), other => other };\n        let Code::Split(c, d) = arm else {")
   .replaceAll("let mut n = fuel;",`let mut n = fuel;
     let mut owner = 0usize;
     let mut counts: Vec<u64> = Vec::new();

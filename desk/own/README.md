@@ -81,9 +81,9 @@ batches to the export command as above. The direct comparison needs two
 untouched runs, made by the existing rc1 command.
 
 ```sh
+awk -F '\t' '$3=="right" && $4~/^[0-9]+$/ {print $1}' "$D/../yardstick/table-repaired.tsv" >"$W/right"
 nice -n 19 python3 "$Y" export "$W"
 nice -n 19 python3 "$Y" rc1 "$W"
-awk -F '\t' '$3=="right" && $4~/^[0-9]+$/ {print $1}' "$D/../yardstick/table-repaired.tsv" >"$W/right"
 nice -n 19 bun desk/own/prepare.ts
 nice -n 19 bun desk/own/prepare.ts --states
 nice -n 19 bun desk/own/compare.ts first
@@ -153,8 +153,64 @@ The profile log also lists the number of hits and the extra logical fuel
 spent on them. The driver enforces this fuel even on a hit.
 
 To measure the cost of loading tables, use
-`nice -n 19 bun desk/own/batch.ts super >"$W/batched.tsv"`.
+`nice -n 19 bun desk/own/batch.ts sequence >"$W/batched.tsv"`.
 Each process reads the tables once and executes five independent copies
 of a request. Each copy has fresh fuel and starts with an empty cache.
 The script checks all five against a separate run. Sum CPU seconds over
 IDs for each pass and divide by the total moves in that pass.
+
+## Comparing versions
+
+Start at `243353335` for the port. Use the same state images throughout.
+Build each version's driver and run its generator before moving on.
+The stage names in the tables refer to the following changes. Parentheses
+indicate a timing of part of the group. They use the wrapper removal
+above or omit a marker in the generator. For the shared native on ground
+types use `nice -n 19 bun desk/own/ablate.ts - ground free 21 2`.
+
+| Stage or group | Commit |
+|---|---|
+| nth, get | `c0863ab7c`, `b75a7aa8e` |
+| (signature, same) take, lazy | `a84bebfec`, `6c45f5549` |
+| (namesonly) events, (typesonly) values | `f85415af4`, `fb811acc2` |
+| join, locals, combo | `623eca038`, `a786920ff`, `f693cf80b` |
+| (marks, contains, alike) shapes, another | `e1f59bb9c`, `7e2e90aac` |
+| memo, cut, sift | `193c53cc1`, `afa18ebc0`, `9663f926d` |
+| args, binders, children | `a63c16352`, `316467643`, `744075b21` |
+| (lengths) cells, varargs, wide input | `3026d04e4`, `6ec452856`, `18b8939ad` |
+| (used) exports, effect | `1eb614887`, `a28f89dc6` |
+| orderkey, putmap | `a28f89dc6` through `55da26a89` |
+| (free) ground, super | `05db0f654`, `c5935130d` |
+| (below) standard, kinds | `2f7700e17`, `4568c613f` |
+| atomic, seek | `335dd98b1`, `d2d1e3bcb` |
+| table, sequence | `723c044d4`, `d31003a34` |
+
+For each timing with two or more stages the script requires identical
+output for every input. For a stage timed by itself it compares passes.
+To get the same set of 1,163 inputs, the collector and the restoration
+script above must precede the whole-program commands. The launcher sets
+`UNTIL_UNWRITTEN` on export outside the historical right set if the
+right list exists. This is the yardstick's second pass. It allows an
+image whose run stops at an unsupported operation. Successful images
+from the ordinary first pass can be reused.
+
+A row in `TIMINGS.tsv` is one process. To rebuild the summaries, copy its
+data lines without the header to a single timing log. Keep the corresponding
+`$W/stage.ticks` files. Use `nice -n 19 bun desk/own/stages.ts timed` with
+the log at `$W/timed`. Rows in `TOP.tsv` show each ranking independently.
+A fused tick goes to the instruction taking the transition. An operand
+that needed no transition of its own has no separate charge.
+
+For a second comparison of the declaration index, use the longer
+prefixes below. All nine have a quiet host through the budget. The
+first three passes compare exactly the same trees under the same fuel
+rules. Only the implementation of the native scan changes.
+
+```sh
+PROGRAMS=C135,C151,D0241,D0438,D0509,D0822,D0018,U002,C091 PREFIX=650 \
+    nice -n 19 bun desk/own/repeat.ts longer 3 seek table
+```
+
+`LONGER.tsv` has these rows with a header. The `seek` driver scans
+declarations from the beginning for each method. The `table` driver indexes them
+once at the start of a scan. Both check the same contract.

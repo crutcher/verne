@@ -10,6 +10,8 @@ const have=(file:string)=>existsSync(W+"/"+file)
 const [file,...attempts]=process.argv.slice(2)
 const ids=Object.keys(json("names")).sort()
 const historic=new Set(read("right").trim().split(/\s+/))
+const history=new Map(readFileSync("docs/frontier/rfc02/yardstick/table-repaired.tsv","utf8")
+  .trimEnd().split("\n").map(line=>{const a=line.split("\t");return [a[0],a[2]] as const}))
 const rows=[["id","previous","judge","moves","stage","limit_s","elapsed_s","outcome","ending","unproved","wrapped","rc1_1","rc1_2","fuel","completed_moves"]]
 const runs=[["id","batch","stage","limit_s","elapsed_s","fuel","completed_moves","outcome","requests"]]
 function why(r:any){
@@ -53,7 +55,8 @@ for(const id of ids){
   const old=historic.has(id)
   const a=have("answers/"+id+".json")?json("answers/"+id):null
   const judge=a?.verdict??(!have("logs/"+id+".export")?"not exported":read("logs/"+id+".export").startsWith("OK ")?"no answer":"export failed")
-  const row=[id,old?"right":"-",judge,String(a?.moves??"-")]
+  if(old!==(history.get(id)==="right"))throw Error(id+" inconsistent historical set")
+  const row=[id,history.get(id)??"-",judge,String(a?.moves??"-")]
   const results=attempts.filter(k=>have(k+"/"+id+".json")).map(k=>{
     const r=json(k+"/"+id)
     runs.push([id,k,r.stage,String(r.limit),r.wall.toFixed(3),...details(r),why(r),String(r.requests??"-")])
@@ -81,6 +84,7 @@ for(const id of ids){
     continue
   }
   const w=wrapped(id),raw=json("rc1/"+id),u=equal(r,a),v=equal(r,w)
+  if(raw.length!==2||r.moves!==a.moves)throw Error(id+" reference runs or move count")
   const d=raw.map((t:any)=>direct(r,w,t))
   const good=[u,v,...d].every(x=>x==="ok")
   const end=r.end.startsWith("stopped ")?"stopped":r.end

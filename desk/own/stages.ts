@@ -38,17 +38,17 @@ const stages=[
   ["events","Choice.removed","gen/Events:133","retained"],
   ["typesonly","Types.same_ty on names","Names:1:44"],
   ["values","Types.same_val","Names:45"],
-  ["join","Lists.join","Append","append rebuild"],
+  ["join","Lists.join","Append:1:27","append rebuild"],
   ["locals","variable access","Local:1:41","slot"],
-  ["combo","application and closed terms","Sound:99"],
+  ["combo","application and closed terms","Sound:167"],
   ["marks","Types.same_ty on prefixes","Shapes:1:43+Vars:49"],
   ["contains","Types.has_ty","Shapes:44:68","contains_ty"],
   ["alike","Types.alike","Shapes:69:80"],
   ["shapes","Types.members","Shapes:81"],
-  ["another","Choice.another","gen/Another","kind_at"],
-  ["memo","Choice.choose replay","machine/Cache:1:17+machine/Cache:23:106+Memo:1:17","measure find empty"],
+  ["another","Choice.another","gen/Another:1:68+gen/Another:86:90+gen/Another:94","kind_at"],
+  ["memo","Choice.choose replay","machine/Cache:1:18+machine/Cache:24:27+machine/Cache:53:128+Memo:1:17","measure find empty"],
   ["cut","Lists.upto proper prefixes","Take:27:41","shorter"],
-  ["sift","Choice.candidates","gen/Filter+gen/Sift","sift"],
+  ["sift","Choice.candidates","gen/Filter:1:17+gen/Filter:20:53+gen/Filter:56+gen/Sift:1:63+gen/Sift:69:72+gen/Sift:74","sift"],
   ["args","Types.same_ty arguments","Args:1:50+Args:78:121+Args:124","arguments"],
   ["binders","variables and calls in generated matches","Local:43"],
   ["children","delay recursive fields","History:69:85"],
@@ -62,7 +62,14 @@ const stages=[
   ["putmap","Maps.put","Put","put"],
   ["free","Types.any_free","Ground:1:95"],
   ["ground","Choice.tight","Ground:96"],
-  ["super","Types.super_of nested replay","machine/Cache:18:22+machine/Cache:108+Memo:19"],
+  ["super","Types.super_of nested replay","machine/Cache:19:23+machine/Cache:130+Memo:19"],
+  ["below","share closed subtyping operators"],
+  ["standard","List append in the standard library","Append:29"],
+  ["kinds","Choice.another on singleton type objects","gen/Another:70:84+gen/Another:91:93+gen/Filter:18:19+gen/Filter:54:55+gen/Sift:64:68+gen/Sift:73:73"],
+  ["atomic","immediate operands","Sound:31:79+machine/Cache:28:52"],
+  ["seek","walk consecutive split arms","Sound:146:156","seek"],
+  ["table","index the declaration kinds in each scan","machine/Kinds","index_kinds"],
+  ["sequence","immediate sequence results","Sound:80:90"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))
@@ -98,3 +105,11 @@ out("STAGES",table)
 out("FAMILIES",per)
 writeFileSync("desk/out/AFTER.tsv",read(W+"/"+after+".ticks"))
 console.log(after,previous)
+
+// Preserve the three samples behind every median. Give the two rankings
+// side by side so a change of leader is visible without matching names.
+const kept=new Set(table.slice(1).map(row=>row[0]))
+out("TIMINGS",[["stage","pass","id","moves","cpu_s","wall_s"],...data.filter(row=>kept.has(row[0]))])
+const top=(file:string)=>read("desk/out/"+file+".tsv").trim().split("\n").slice(1,21).map(line=>line.split("\t").slice(0,2))
+const a=top("BEFORE"),b=top("AFTER")
+out("TOP",[["rank","before","ticks_before","after","ticks_after"],...a.map((row,i)=>[i+1,...row,...b[i]])])
