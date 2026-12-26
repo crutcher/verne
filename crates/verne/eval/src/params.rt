@@ -11,7 +11,7 @@ use types::builtins::{ANYTYPE, COUNT, UNION};
 use types::gnodes::{closed_id, free_id, open_ref};
 use types::gsettle::{apply_tuple_g, typeof_g};
 use types::gshow::show_open;
-use types::gstore::{put_g, union_all, GNode};
+use types::gstore::{free_of, put_g, union_all, GNode};
 use types::gunion::union_g;
 use types::show::show_type;
 use types::named::{instantiate_named, Named};
@@ -114,22 +114,30 @@ pub fn open_value(h: u32, ds: &Defs) -> Outcome
     }
 }
 
-/// The `TypeVar` a value is (`pm.var_of`): its identity, name and bounds; none for any other value.
-fn var_of(v: &Value, ds: &Defs) -> Option<(u32, Vec<u8>, u32, u32)>
-    ensures { result ≡ pm.var_of v.now ds.now }
+/// The `TypeVar` a value is, in the open store `g` with the variables `tv` (`pm.var_in`): its identity,
+/// name and bounds; none for any other value.
+fn var_in(v: &Value, g: &[GNode], tv: &[(Vec<u8>, u32, u32)]) -> Option<(u32, Vec<u8>, u32, u32)>
+    ensures { result ≡ pm.var_in v.now g.now tv.now }
 {
     let h = match v {
         Value::Type(TyRef::TyG(h, _, _), _) => *h,
         _ => return None,
     };
-    let Some(id) = free_id(&ds.g, h) else {
+    let Some(id) = free_id(g, h) else {
         return None;
     };
     let i = id as usize;
-    if i >= ds.tvars.len() {
+    if i >= tv.len() {
         return None;
     }
-    Some((id, ds.tvars[i].0.clone(), ds.tvars[i].1, ds.tvars[i].2))
+    Some((id, tv[i].0.clone(), tv[i].1, tv[i].2))
+}
+
+/// The `TypeVar` a value is (`pm.var_of`): its identity, name and bounds; none for any other value.
+fn var_of(v: &Value, ds: &Defs) -> Option<(u32, Vec<u8>, u32, u32)>
+    ensures { result ≡ pm.var_of v.now ds.now }
+{
+    var_in(v, &ds.g, &ds.tvars)
 }
 
 /// `Core.UnionAll(tv, body)` (`pm.union_all_v`, Julia's `jl_type_unionall`, jltypes.c:1065): the bound
@@ -256,15 +264,49 @@ pub fn has_open(t: &[Entry]) -> bool
     false
 }
 
+/// One `UnionAll` around the signature `b`, of the `TypeVar` `v` (`pm.wrap_one`, `jl_method_def`'s
+/// `jl_new_unionall`). None where `v` isn't a variable, or doesn't occur in `b`: `union_all` would drop
+/// its binder, so dispatch would give it no value, where Julia binds it undefined (`f(x) where T`).
+fn wrap_one(tv: &[(Vec<u8>, u32, u32)], v: &Value, b: u32, g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ pm.wrap_one tv.now v.now b g.old }
+{
+    let Some((id, name, lb, ub)) = var_in(v, g, tv) else {
+        return None;
+    };
+    if g.len() >= 4294967296 {
+        return None;
+    }
+    if free_of(g, b, id) {
+        return None;
+    }
+    union_all(g, &name, lb, ub, id, b)
+}
+
+/// The signature `b` wrapped in a `UnionAll` for each of the `TypeVar`s `tvs`, the first outermost
+/// (`pm.wrap_vars`), as Julia orders a method's static parameters: `where {T, S}` is `(… where S) where T`.
+fn wrap_vars(tv: &[(Vec<u8>, u32, u32)], tvs: &[Value], b: u32, g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ pm.wrap_vars tv.now tvs.now b g.old }
+{
+    match tvs.split_first() {
+        None => Some(b),
+        Some((v, rest)) => match wrap_vars(tv, rest, b, g) {
+            Some(inner) => wrap_one(tv, v, inner, g),
+            None => None,
+        },
+    }
+}
+
 /// A method of the function whose type is `c`, its argument types the values `vs`, one of them open
 /// (`pm.define_open`, #1236, layer 2): its signature `Tuple{typeof(f), ts…}` (the last a `Vararg` rest
 /// with `va`) made as `jl_method_def` makes it, by `jl_apply_tuple_type` (`apply_tuple_g`, each parameter
 /// normalized, so `Tuple{<:Integer}` is `Tuple{Integer}`), live from the next world. A closed signature
 /// is a Stage A entry, as `define::define` adds one; an open one (`Type{>:Int}`) an entry of the open
-/// store, which dispatch asks there. Whether it was defined: a value that isn't a type, or a signature
-/// `apply_tuple_g` declines or throws for, isn't.
-pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], b: usize, va: bool) -> bool
-    ensures { (ds.new, result) ≡ pm.define_open ds.old c vs.now b va }
+/// store, which dispatch asks there. With static parameters (#1236, layer 4), the `TypeVar`s `tvs` in
+/// `where` order, the signature is wrapped in a `UnionAll` for each (`wrap_vars`), as `jl_method_def`
+/// wraps it. Whether it was defined: a value that isn't a type, a signature `apply_tuple_g` declines or
+/// throws for, or a static parameter that isn't a variable of the signature, isn't.
+pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], tvs: &[Value], b: usize, va: bool) -> bool
+    ensures { (ds.new, result) ≡ pm.define_open ds.old c vs.now tvs.now b va }
 {
     // A new method, and a grown store: dispatch's cache holds for neither.
     ds.cache = new_cache();
@@ -288,6 +330,9 @@ pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], b: usize, va: bool) -> 
     let supers: Vec<Option<u32>> = Vec::new();
     let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
     let Ok(h) = r else {
+        return false;
+    };
+    let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
         return false;
     };
     if (b >= 4294967296) | (ds.world >= 18446744073709551615) {

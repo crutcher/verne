@@ -28,7 +28,7 @@ use Rattle.types.specs.GSettle as sgs
 use Rattle.types.specs.GUnion as gu
 use Rattle.types.specs.Structs as st
 use Rattle.types.specs.Named as snm
-from Rattle.facts.specs.Lemmas.State use Step, step_value, done, stop
+from Rattle.facts.specs.Lemmas.State use St, Step, step_value, done, stop, ret, bind
 from Rattle.eval.specs.Process use Defs, BindingKind, declared
 from Rattle.dispatch.types use Entry
 use Rattle.eval.specs.Define as d
@@ -100,12 +100,16 @@ type_var vs ds = (thrown (refused 3000), ds)
 
 -- ---- Open types as values (#1236, layer 3)
 
--- The `TypeVar` a value is: its identity, name and bounds.
-abbrev pub var_of : Value → Defs → Option (ℕ × List ℕ × ℕ × ℕ)
-var_of (typ (ty_g h _ _) n) ds = elim (gn.free_id (Defs.g ds) h) [
-  | some id ↦ elim (get_elem? (Defs.tvars ds) id) [ | some v ↦ some (id, v.0, v.1, v.2) | none ↦ none ]
+-- The `TypeVar` a value is, in open store `g` with the variables `tv`: its identity, name and bounds.
+abbrev pub var_in : Value → List gstore-GNode → List (List ℕ × ℕ × ℕ) → Option (ℕ × List ℕ × ℕ × ℕ)
+var_in (typ (ty_g h _ _) n) g tv = elim (gn.free_id g h) [
+  | some id ↦ elim (get_elem? tv id) [ | some v ↦ some (id, v.0, v.1, v.2) | none ↦ none ]
   | none ↦ none ]
-var_of v ds = none
+var_in v g tv = none
+
+-- The `TypeVar` a value is, in the definitions.
+abbrev pub var_of : Value → Defs → Option (ℕ × List ℕ × ℕ × ℕ)
+var_of v ds = var_in v (Defs.g ds) (Defs.tvars ds)
 
 -- `UnionAll` made, as a value.
 abbrev pub ua_made : Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
@@ -199,37 +203,61 @@ has_open (e ∷ es) = is_open (Entry.sig e) || has_open es
 abbrev pub sig_ref : List gstore-GNode → ℕ → TyRef
 sig_ref g h = elim (gn.closed_id g h) [ | some a ↦ ty_a a | none ↦ gn.open_ref g h ]
 
--- The signature made, and the stores after it: its entry, live from the next world.
-abbrev pub def_entry : Step gsettle-Settle ℕ × (List Node × List Decl × List gstore-GNode) → ℕ → Defs → Defs × Bool
-def_entry (r, (s, dls, g)) b ds =
+-- The signature, handle `h` of the definitions' open store: its entry, live from the next world.
+abbrev pub def_put : Option ℕ → ℕ → Defs → Defs × Bool
+def_put (some h) b ds = cond (ltb b (2 ^ 32) && ltb (suc (Defs.world ds)) (2 ^ 64))
+  (record { store = Defs.store ds; decls = Defs.decls ds;
+      table = Defs.table ds ++ (record { sig = sig_ref (Defs.g ds) h; method = b; min = suc (Defs.world ds); max = none } ∷ []);
+      world = suc (Defs.world ds); g = Defs.g ds; tvars = Defs.tvars ds; names = Defs.names ds; wrappers = Defs.wrappers ds }, true)
+  (ds, false)
+def_put none b ds = (ds, false)
+
+-- ---- A method with static parameters (#1236, layer 4)
+
+-- One `UnionAll` around the signature `b`, of the `TypeVar` `v` (`jl_method_def`'s `jl_new_unionall`).
+-- A variable that doesn't occur in `b` stops it: `union_all` would drop its binder, so dispatch would
+-- give it no value, where Julia binds it undefined (`f(x) where T`).
+abbrev pub wrap_one : List (List ℕ × ℕ × ℕ) → Value → ℕ → St (List gstore-GNode) ⊤ ℕ
+wrap_one tv v b g = elim (var_in v g tv) [
+  | some x ↦ cond (ltb (length g) (2 ^ 32))
+      (cond (sg.free_of g b x.0) (stop tt, g) (sg.union_all g x.1 x.2 x.3 x.0 b))
+      (stop tt, g)
+  | none ↦ (stop tt, g) ]
+
+-- The signature `b` wrapped in a `UnionAll` for each of the `TypeVar`s `vs`, the first outermost, as
+-- Julia orders a method's static parameters (`where {T, S}` is `(… where S) where T`).
+abbrev pub wrap_vars : List (List ℕ × ℕ × ℕ) → List Value → ℕ → St (List gstore-GNode) ⊤ ℕ
+wrap_vars tv [] b = ret b
+wrap_vars tv (v ∷ vs) b = bind (wrap_vars tv vs b) (wrap_one tv v)
+
+-- The signature made, and the stores after it, wrapped for the static parameters `tvs`: its entry.
+abbrev pub def_entry : List Value → Step gsettle-Settle ℕ × (List Node × List Decl × List gstore-GNode) → ℕ → Defs → Defs × Bool
+def_entry tvs (r, (s, dls, g)) b ds =
   let ds1 : Defs = record { store = s; decls = dls; table = Defs.table ds; world = Defs.world ds; g = g; tvars = Defs.tvars ds;
     names = Defs.names ds; wrappers = Defs.wrappers ds } in
   elim (step_value r) [
-    | some h ↦ cond (ltb b (2 ^ 32) && ltb (suc (Defs.world ds)) (2 ^ 64))
-        (record { store = s; decls = dls;
-            table = Defs.table ds ++ (record { sig = sig_ref g h; method = b; min = suc (Defs.world ds); max = none } ∷ []);
-            world = suc (Defs.world ds); g = g; tvars = Defs.tvars ds; names = Defs.names ds; wrappers = Defs.wrappers ds }, true)
-        (ds1, false)
+    | some h ↦ def_put (step_value (wrap_vars (Defs.tvars ds) tvs h g).0) b (with_g (wrap_vars (Defs.tvars ds) tvs h g).1 ds1)
     | none ↦ (ds1, false) ]
 
 -- The arguments' handles: the signature `Tuple{typeof(f), ts…}`, its last a `Vararg` rest with `va`.
-abbrev pub def_args : Step ⊤ (List ℕ) × List gstore-GNode → ℕ → ℕ → Bool → Defs → Defs × Bool
-def_args (r, g) fh b va ds = elim (step_value r) [
-  | some xs ↦ def_entry (sgs.apply_tuple_g FUEL [] (Defs.tvars ds) (fh ∷ take (cond va (length xs - 1) (length xs)) xs)
+abbrev pub def_args : List Value → Step ⊤ (List ℕ) × List gstore-GNode → ℕ → ℕ → Bool → Defs → Defs × Bool
+def_args tvs (r, g) fh b va ds = elim (step_value r) [
+  | some xs ↦ def_entry tvs (sgs.apply_tuple_g FUEL [] (Defs.tvars ds) (fh ∷ take (cond va (length xs - 1) (length xs)) xs)
       (cond (va && ltb 0 (length xs)) (get_elem? xs (length xs - 1)) none) (Defs.store ds, Defs.decls ds, g)) b (with_g g ds)
   | none ↦ (with_g g ds, false) ]
 
-abbrev pub def_fh : Step ⊤ ℕ × List gstore-GNode → List Value → ℕ → Bool → Defs → Defs × Bool
-def_fh (r, g) vs b va ds = elim (step_value r) [
-  | some fh ↦ def_args (g_handles vs [] g) fh b va (with_g g ds)
+abbrev pub def_fh : Step ⊤ ℕ × List gstore-GNode → List Value → List Value → ℕ → Bool → Defs → Defs × Bool
+def_fh (r, g) vs tvs b va ds = elim (step_value r) [
+  | some fh ↦ def_args tvs (g_handles vs [] g) fh b va (with_g g ds)
   | none ↦ (with_g g ds, false) ]
 
--- A method of the function whose type is `c`, its argument types `vs`, one of them open.
-abbrev pub define_open : Defs → Node → List Value → ℕ → Bool → Defs × Bool
-define_open ds c vs b va =
+-- A method of the function whose type is `c`, its argument types `vs`, one of them open; its static
+-- parameters the `TypeVar`s `tvs` (#1236, layer 4), none for a method without `where`.
+abbrev pub define_open : Defs → Node → List Value → List Value → ℕ → Bool → Defs × Bool
+define_open ds c vs tvs b va =
   let ds1 = with_open (intern (Defs.store ds) c).0 (Defs.g ds) (Defs.tvars ds) (Defs.names ds) (Defs.wrappers ds) ds in
   cond (ltb (intern (Defs.store ds) c).1 (2 ^ 32))
-    (def_fh (put_g (Closed (intern (Defs.store ds) c).1) (Defs.g ds1)) vs b va ds1)
+    (def_fh (put_g (Closed (intern (Defs.store ds) c).1) (Defs.g ds1)) vs tvs b va ds1)
     (ds1, false)
 
 -- ---- A struct with parameters
