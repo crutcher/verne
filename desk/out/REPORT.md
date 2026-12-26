@@ -4,8 +4,9 @@
 one-hour target. The historical 1,163 programs take **56,941,442 moves**.
 At 1 ms each that needs 15.8 core-hours, or 2.64 hours on six ideal cores.
 
-**Ran** [paired passes](TOGETHER.tsv) over 851 moves ([commands](../own/README.md#final-comparison)). Median CPU time fell
-from **11,833 to 752 µs per move** (15.7×). Elapsed time fell from 20,643
+**Ran** [paired passes](TOGETHER.tsv) over 851 moves ([commands](../own/README.md#final-comparison)).
+Median CPU time fell from **11,833 to 752 µs per move** (15.7×).
+Elapsed time fell from 20,643
 to 1,678 µs. That includes loading, observations, printing and teardown.
 On [nine longer prefixes](LONG_FINAL.tsv) final CPU time was 1,212 µs.
 The two halves below show the earlier [stage timings](TIMINGS.tsv) and
@@ -36,25 +37,31 @@ term. `machine/src/Cache.antt` justifies reuse and its fuel charge.
 are unchanged. Only a field projection changed at lines 161–162, in
 port `243353335`. Loading the matching code, state and input log is assumed.
 
-**Ran** all 1,163 through the unproved evaluator and twice in rc1.
-Of 699 historically right and 707 right against fresh images, [708](ANSWERS.tsv)
-qualify in either set. So far 650 completed across checked builds. All
-agree with the unproved evaluator on moves, ending and streams. Four timed
-out. 643 match both direct rc1 runs. Direct rc1 adds soft-scope warnings
-in C142, C144 and C188. Stdout differs on closure numbers (C018), array
-type (D0109), a weak reference (D0308) and an extra `checked` (U005).
+**Ran** the unproved evaluator and two direct rc1 passes on all 1,163.
+The [union](ANSWERS.tsv) of 699 historical and 707 fresh image successes has
+708 programs. Across [checked builds](CORPUS.tsv), **664 finished**, including
+159 on the final version. Together they cover 26,112,170 of 41,307,422 moves (63%).
+Shorter programs ran first. [44 timed out](UNFINISHED.tsv).
+[All 720 attempts](RUNS.tsv) had time limits.
+
+All 664 agree with the unproved evaluator on moves, ending and
+streams. 657 match both direct rc1 runs. Direct rc1 adds soft-scope
+warnings in C142, C144 and C188. Stdout differs on closure numbers
+(C018), array type (D0109), a weak reference (D0308) and an extra
+`checked` (U005).
 **Read** the [yardstick rule](../../docs/frontier/rfc02/yardstick/yardstick.py#L533)
 and [C177](../../docs/frontier/rfc02/yardstick/table-repaired.tsv#L177).
 An exception field differs in C177. Its visible type agrees. The checks
 strip the uncaught error diagnostic and compare status and type. Five
 names come from the image alone.
 
-**Ran** separate instruments. Each native costs one tick plus any fallback.
+**Ran** separate instruments outside the proof. Each native costs one tick
+plus any fallback.
 The [top twenty](TOP.tsv) start with effect binding and subtyping at 5.9%
 each. All native calls took [2.6%](CALLS.tsv) of measured elapsed time,
 [4.6%](CALLS_LONG.tsv) on longer prefixes. [The 24 natives](NATIVES.tsv)
 cost 1,435 lines of local laws, invariants and measures, including 237
 for type equality. **Guess** that further individual shortcuts buy little.
 The cost is spread out and gains overlap. **Ran** [every stage](STAGES.tsv).
-The first parameter lookup saved 33 million ticks when introduced.
+`Choice.first_in` saved 33 million ticks when introduced.
 The final samples never called it.

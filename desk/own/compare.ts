@@ -89,6 +89,10 @@ for(const id of ids){
     return r
   })
   const result=results.find(r=>why(r)==="over")??results.at(-1)
+  for(const r of results){
+    if(why(r)!=="over")continue
+    if(r.moves!==result.moves||r.requests!==result.requests||equal(r,result)!=="ok")throw Error(id+" different replays")
+  }
   if(!result){
     let why="outside"
     if(!a||old||judge==="right"){

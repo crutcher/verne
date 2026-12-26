@@ -110,7 +110,8 @@ streams. No unproved result supplies a machine transition.
 Each queue contains available states ordered by the unproved move count.
 The optional last two arguments are a worker index and worker count. Use
 disjoint subsets on overlapping waves. Put further attempts in separate
-folders. Pass all the folders to the comparison script. It prefers the
+folders. Pass all the folders to the comparison script. It checks that completed attempts for the same ID agree on moves,
+requests and the observation. It prefers the
 first complete answer and otherwise shows the last attempt. The separate
 runs table keeps all results. The last
 argument before the queue is a timeout in seconds across playback.
@@ -308,7 +309,7 @@ move count and agreement columns against the reference table.
 
 ```sh
 nice -n 19 bun desk/own/compare.ts final batch1 again1 batch2 again2 batch3 sample \
-    batch4 again3 third2 batch5 batch6 retry batch7 batch8 batch9 rawcheck batch10
+    batch4 again3 third2 batch5 batch6 retry batch7 batch8 batch9 rawcheck batch10 finish
 nice -n 19 bun desk/own/summary.ts final --save
 ```
 
@@ -364,3 +365,11 @@ test is shared by two functions. All its proof lines count once.
 The native subtotal excludes replay, instruction fusion, variable
 access and delayed histories. Stage totals count the change to line 182
 of `terms/src/Sound.antt` again in `closed`.
+
+The last three retries, in `finish`, use extra time on D0323, D0889
+and D0934. These had relatively short reference times among the remaining
+timeouts. `RUNS.tsv` records the limit and observed elapsed time for each
+attempt. The longest programs tend to time out. Compare completed moves
+with the total unproved moves over eligible rows to assess coverage.
+Only the `give` rows use the final code. Every other completed row used
+an earlier build of the same theorem.
