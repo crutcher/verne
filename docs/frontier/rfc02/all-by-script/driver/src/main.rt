@@ -1,0 +1,104 @@
+//! Read a matching local fixture. Check that every input word round-trips.
+//! The trusted encoder rejects values outside the representation before this.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod codec;
+
+use core::hint::black_box;
+use engine::{Reason, run};
+use std::time::Instant;
+
+struct Reader {
+    words: Vec<u64>,
+    pos: usize,
+}
+
+impl Reader {
+    fn word(&mut self) -> u64 {
+        let x = self.words[self.pos];
+        self.pos += 1;
+        x
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let bytes = std::fs::read(&args[1]).unwrap();
+    let mut words = Vec::with_capacity(bytes.len() / 8);
+    for b in bytes.chunks(8) {
+        words.push(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+    }
+    let mut r = Reader { words, pos: 0 };
+    let initial = codec::state(&mut r);
+    let initial = if args.iter().any(|a| a == "--boot") {
+        boot(&initial).expect("fixture cannot be booted by this worker")
+    } else { initial };
+    let mut check = Vec::new();
+    codec::store(&initial, &mut check);
+    let n = r.word();
+    check.push(n);
+    let mut log = Vec::new();
+    for _ in 0..n {
+        let i = r.word();
+        let u = codec::input(&mut r);
+        check.push(i);
+        codec::log_item(&u, &mut check);
+        log.push((i as usize, u));
+    }
+    assert!(r.pos == r.words.len() && check == r.words);
+
+    let budget = args[2].parse::<usize>().unwrap();
+    let repeats = args[3].parse::<u64>().unwrap();
+    let mut current = initial.clone();
+    let (count, reason) = run(&mut current, &log, budget);
+    let start = Instant::now();
+    for _ in 0..repeats {
+        let mut s = initial.clone();
+        black_box(run(&mut s, &log, budget));
+        black_box(s);
+    }
+    let ns = start.elapsed().as_nanos() as u64;
+    let why = match reason {
+        Reason::Over => "over",
+        Reason::Budget => "budget",
+        Reason::NotCovered => "uncovered",
+    };
+    println!("{} {} {}", count, why, ns);
+    let mut answer = Vec::new();
+    codec::ending(&current.f_over, &mut answer);
+    println!("{:?}", answer);
+    if args.iter().any(|a| a == "--dump") {
+        let mut result = Vec::new();
+        codec::store(&current, &mut result);
+        println!("{:?}", result);
+    }
+    // These are separate one-move runs. Keep both the start and the
+    // end of the measured whole run untouched.
+    if args.iter().any(|a| a == "--profile") {
+        let mut at = initial.clone();
+        for i in 0..count {
+            let tail = &log[i.min(log.len())..];
+            let start = Instant::now();
+            for _ in 0..repeats {
+                let mut s = at.clone();
+                black_box(run(&mut s, tail, 1));
+                black_box(s);
+            }
+            let ns = start.elapsed().as_nanos() as u64;
+            println!("tick {} {}", i + 1, ns);
+            assert!(run(&mut at, tail, 1).0 == 1);
+        }
+    }
+}
+
+// Fixtures store the expected initial state. Remove its main task to
+// recover the image. The caller compares every word after booting afresh.
+fn boot(s: &std::rc::Rc<data::JState_State>) -> Option<std::rc::Rc<data::JState_State>> {
+    let data::L::Cons(head, tail) = s.f_heap.as_ref() else { return None };
+    if !matches!(head.0.as_ref(), data::JState_Ref::V_start(0)) { return None; }
+    let image = std::rc::Rc::new(data::JState_Image { f_defs: s.f_defs.clone(), f_heap: tail.clone() });
+    let data::L::Cons(task, _) = s.f_tasks.as_ref() else { return None };
+    let data::JState_Doing::V_calling(f, vs, _) = task.1.f_doing.as_ref() else { return None };
+    startup::Run_booted(2048, image, f.clone(), vs.clone())
+}

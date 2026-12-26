@@ -1,0 +1,342 @@
+//! Run categorical combinators. The only recursion in evaluation is in the data.
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use std::rc::Rc;
+use core::marker::Model;
+use arithmetic::{Op, calc};
+use nat::Nat;
+
+ghost { use machine.Core as C };
+ghost { from std.List use reverse };
+
+#[derive(Drop)]
+pub enum Code {
+    Lit(Nat),
+    Id,
+    Left,
+    Right,
+    Seq(Rc<Code>, Rc<Code>),
+    Fork(Rc<Code>, Rc<Code>),
+    Lam(Rc<Code>),
+    Call,
+    Split(Rc<Code>, Rc<Code>),
+    Fix(Rc<Code>),
+    Prim(Op),
+}
+
+impl Model for Code {
+    ghost Value = { C.Code };
+    ghost Lit = { C.lit };
+    ghost Id = { C.ident };
+    ghost Left = { C.left };
+    ghost Right = { C.right };
+    ghost Seq = { C.seq };
+    ghost Fork = { C.fork };
+    ghost Lam = { C.lam };
+    ghost Call = { C.call };
+    ghost Split = { C.split };
+    ghost Fix = { C.fix };
+    ghost Prim = { C.prim };
+}
+
+#[derive(Drop)]
+pub enum V {
+    Num(Nat),
+    Pair(Rc<V>, Rc<V>),
+    Clos(Rc<Code>, Rc<V>),
+}
+
+impl Model for V {
+    ghost Value = { C.V };
+    ghost Num = { C.num };
+    ghost Pair = { C.pair };
+    ghost Clos = { C.clos };
+}
+
+#[derive(Drop)]
+enum Frame {
+    Next(Rc<Code>),
+    More(Rc<Code>, Rc<V>),
+    Join(Rc<V>),
+}
+
+impl Model for Frame {
+    ghost Value = { C.K };
+    ghost Next = { C.next };
+    ghost More = { C.more };
+    ghost Join = { C.join };
+}
+
+#[derive(Drop)]
+enum Control {
+    Go(Rc<Code>, Rc<V>),
+    Back(Rc<V>),
+    Done(Rc<V>),
+    Bad,
+}
+
+impl Model for Control {
+    ghost Value = { C.M };
+    ghost Go = { C.go };
+    ghost Back = { C.back };
+    ghost Done = { C.done };
+    ghost Bad = { C.bad };
+}
+
+// A last owner can have arbitrarily deep children. Move them out before
+// dropping the node. On a shared node into_inner only releases this owner.
+pub fn release(root: Rc<V>) {
+    let mut pending: Vec<Rc<V>> = Vec::new();
+    let mut x = root;
+    'drain: loop {
+        match Rc::into_inner(x) {
+            Some(V::Pair(a, b)) => {
+                pending.push(b);
+                x = a;
+            }
+            Some(V::Clos(c, env)) => {
+                release_code(c);
+                x = env;
+            }
+            _ => {
+                let Some(v) = pending.pop() else { return; };
+                x = v;
+            }
+        }
+    }
+}
+
+fn release_code(root: Rc<Code>) {
+    let mut pending: Vec<Rc<Code>> = Vec::new();
+    let mut x = root;
+    'drain: loop {
+        match Rc::into_inner(x) {
+            Some(Code::Seq(a, b)) | Some(Code::Fork(a, b)) | Some(Code::Split(a, b)) => {
+                pending.push(b);
+                x = a;
+            }
+            Some(Code::Lam(body)) | Some(Code::Fix(body)) => x = body,
+            _ => {
+                let Some(c) = pending.pop() else { return; };
+                x = c;
+            }
+        }
+    }
+}
+
+fn left(x: &V) -> Control
+    ensures { result ≡ C.fst x.now }
+{
+    match x {
+        V::Pair(a, _) => Control::Back(a.clone()),
+        _ => Control::Bad,
+    }
+}
+
+fn right(x: &V) -> Control
+    ensures { result ≡ C.snd x.now }
+{
+    match x {
+        V::Pair(_, b) => Control::Back(b.clone()),
+        _ => Control::Bad,
+    }
+}
+
+fn invoke(f: &V, x: &Rc<V>) -> Control
+    ensures { result ≡ C.invoke f.now x.now }
+{
+    match f {
+        V::Clos(c, e) => Control::Go(c.clone(), Rc::new(V::Pair(e.clone(), x.clone()))),
+        _ => Control::Bad,
+    }
+}
+
+fn apply(x: &V) -> Control
+    ensures { result ≡ C.apply x.now }
+{
+    match x {
+        V::Pair(f, a) => invoke(f.as_ref(), a),
+        _ => Control::Bad,
+    }
+}
+
+fn branch(c: &Rc<Code>, d: &Rc<Code>, a: &V, e: &Rc<V>) -> Control
+    ensures { result ≡ C.branch c.now d.now a.now e.now }
+{
+    match a {
+        V::Num(n) => {
+            if n.is_zero() {
+                return Control::Go(c.clone(), e.clone());
+            }
+            let pred = Rc::new(V::Num(n.sub(&Nat::from_u64(1))));
+            Control::Go(d.clone(), Rc::new(V::Pair(pred, e.clone())))
+        }
+        _ => Control::Bad,
+    }
+}
+
+fn choose(c: &Rc<Code>, d: &Rc<Code>, x: &V) -> Control
+    ensures { result ≡ C.choose c.now d.now x.now }
+{
+    match x {
+        V::Pair(a, e) => branch(c, d, a.as_ref(), e),
+        _ => Control::Bad,
+    }
+}
+
+fn open_fix(c: &Rc<Code>, x: &Rc<V>) -> Control
+    ensures { result ≡ C.openFix c.now x.now }
+{
+    match x.as_ref() {
+        V::Pair(p, _) => {
+            let f = Rc::new(V::Clos(Rc::new(Code::Fix(c.clone())), p.clone()));
+            Control::Go(c.clone(), Rc::new(V::Pair(f, x.clone())))
+        }
+        _ => Control::Bad,
+    }
+}
+
+fn binary(op: Op, a: &V, b: &V) -> Control
+    ensures { result ≡ C.binary op a.now b.now }
+{
+    match (a, b) {
+        (V::Num(x), V::Num(y)) => match calc(op, x, y) {
+            Some(n) => Control::Back(Rc::new(V::Num(n))),
+            None => Control::Bad,
+        },
+        _ => Control::Bad,
+    }
+}
+
+fn math(op: Op, x: &V) -> Control
+    ensures { result ≡ C.math op x.now }
+{
+    match x {
+        V::Pair(a, b) => binary(op, a.as_ref(), b.as_ref()),
+        _ => Control::Bad,
+    }
+}
+
+fn enter(c: &Code, e: Rc<V>, k: &mut Vec<Frame>) -> Control
+    ensures { (result, reverse k.new) ≡ C.enter c.now e (reverse k.old) }
+{
+    match c {
+        Code::Lit(n) => {
+            release(e);
+            Control::Back(Rc::new(V::Num(n.clone())))
+        }
+        Code::Id => Control::Back(e),
+        Code::Left => {
+            let next = left(e.as_ref());
+            release(e);
+            next
+        }
+        Code::Right => {
+            let next = right(e.as_ref());
+            release(e);
+            next
+        }
+        Code::Seq(a, b) => {
+            k.push(Frame::Next(b.clone()));
+            Control::Go(a.clone(), e)
+        }
+        Code::Fork(a, b) => {
+            k.push(Frame::More(b.clone(), e.clone()));
+            Control::Go(a.clone(), e)
+        }
+        Code::Lam(a) => Control::Back(Rc::new(V::Clos(a.clone(), e))),
+        Code::Call => {
+            let next = apply(e.as_ref());
+            release(e);
+            next
+        }
+        Code::Split(a, b) => {
+            let next = choose(a, b, e.as_ref());
+            release(e);
+            next
+        }
+        Code::Fix(a) => {
+            let next = open_fix(a, &e);
+            release(e);
+            next
+        }
+        Code::Prim(op) => {
+            let next = math(*op, e.as_ref());
+            release(e);
+            next
+        }
+    }
+}
+
+fn leave(v: Rc<V>, k: &mut Vec<Frame>) -> Control
+    ensures { (result, reverse k.new) ≡ C.leave v (reverse k.old) }
+{
+    match k.pop() {
+        None => Control::Done(v),
+        Some(Frame::Next(d)) => Control::Go(d, v),
+        Some(Frame::More(d, e)) => {
+            k.push(Frame::Join(v));
+            Control::Go(d, e)
+        }
+        Some(Frame::Join(u)) => Control::Back(Rc::new(V::Pair(u, v))),
+    }
+}
+
+fn discard(m: Control) {
+    match m {
+        Control::Go(c, e) => {
+            release_code(c);
+            release(e);
+        }
+        Control::Back(v) | Control::Done(v) => release(v),
+        Control::Bad => {}
+    }
+}
+
+fn clear(mut k: Vec<Frame>) {
+    'clear: loop {
+        let Some(f) = k.pop() else { return; };
+        match f {
+            Frame::Next(c) => release_code(c),
+            Frame::More(c, v) => {
+                release_code(c);
+                release(v);
+            }
+            Frame::Join(v) => release(v),
+        }
+    }
+}
+
+/// A result includes all the steps of an expression. A refusal or exhausted
+/// budget returns no value, even in the middle of a recursive call.
+pub fn run(fuel: u64, code: Rc<Code>, input: Rc<V>) -> Option<Rc<V>>
+    ensures { result ≡ C.run fuel (C.go code input) [] }
+{
+    let mut m = Control::Go(code, input);
+    let mut k: Vec<Frame> = Vec::new();
+    let mut n = fuel;
+    while n != 0 {
+        n -= 1;
+        m = match m {
+            Control::Go(c, e) => {
+                let next = enter(c.as_ref(), e, &mut k);
+                release_code(c);
+                next
+            }
+            Control::Back(v) => leave(v, &mut k),
+            Control::Done(value) => {
+                clear(k);
+                return Some(value);
+            }
+            Control::Bad => {
+                clear(k);
+                return None;
+            }
+        };
+    }
+    discard(m);
+    clear(k);
+    None
+}

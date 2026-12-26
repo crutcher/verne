@@ -1,0 +1,171 @@
+//! Run two pieces of code on a schedule. Only a completed move spends
+//! an entry. The last observation stays available if a move is interrupted.
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use std::rc::Rc;
+use core::marker::Model;
+use one::{Code, V};
+
+ghost { use basis.Prefix as P };
+ghost { use driver.Loop as D };
+ghost { use driver.Trace as T };
+ghost { from native.List use get_or };
+
+#[derive(Clone, Copy)]
+pub enum Reason {
+    Over,
+    Budget,
+    NotCovered,
+}
+
+impl Model for Reason {
+    ghost Value = { P.Reason };
+    ghost Over = { P.over };
+    ghost Budget = { P.budget };
+    ghost NotCovered = { P.uncovered };
+}
+
+#[derive(Drop)]
+enum Tick {
+    Commit(Rc<V>, Rc<V>),
+    Halt(Option<(Reason, Rc<V>)>),
+}
+
+impl Model for Tick {
+    ghost Value = { T.Sample };
+    ghost Commit = { T.completed };
+    ghost Halt = { T.stopped };
+}
+
+fn ended(w: &V) -> bool
+    ensures { result ≡ D.endedTag w.now }
+{
+    if let V::Pair(a, _) = w {
+        if let V::Num(i) = a.as_ref() {
+            return i.is_zero();
+        }
+    }
+    false
+}
+
+fn rest(s: &Rc<V>) -> Rc<V>
+    ensures { result ≡ D.rest s.now }
+{
+    match s.as_ref() {
+        V::Pair(_, y) => y.clone(),
+        _ => s.clone(),
+    }
+}
+
+fn front(s: &Rc<V>) -> Rc<V>
+    ensures { result ≡ D.front s.now }
+{
+    match s.as_ref() {
+        V::Pair(x, _) => x.clone(),
+        _ => s.clone(),
+    }
+}
+
+/// Give a prefix reason even when the final view did not fit. Only use
+/// this with the state representation of the generated move. The bit
+/// distinguishes a missing ending from an ending we cannot display.
+pub fn interrupted(s: &Rc<V>) -> Reason
+    ensures { result ≡ D.interrupted s.now }
+{
+    let flag = front(&rest(&rest(&rest(&rest(&rest(&rest(s)))))));
+    if ended(flag.as_ref()) { Reason::NotCovered } else { Reason::Over }
+}
+
+fn item(log: &[Rc<V>], n: usize, quiet: &Rc<V>) -> Rc<V>
+    ensures { result ≡ get_or log.now n quiet.now }
+{
+    if n < log.len() {
+        return log[n].clone();
+    }
+    quiet.clone()
+}
+
+fn last(see: &Rc<Code>, s: &Rc<V>, fuel: u64) -> Option<(Reason, Rc<V>)>
+    ensures { result ≡ D.last (D.observed fuel see.now s.now) }
+{
+    let w = one::run(fuel, see.clone(), s.clone())?;
+    let reason = if ended(w.as_ref()) { Reason::Over } else { Reason::Budget };
+    Some((reason, w))
+}
+
+fn tick(step: &Rc<Code>, see: &Rc<Code>, s: &Rc<V>, input: Rc<V>, fuel: u64) -> Tick
+    ensures erased { T.erase result ≡ D.tick step.now see.now fuel input s.now }
+    ensures captured { T.captured result (D.observed fuel see.now s.now) }
+{
+    let Some(w) = one::run(fuel, see.clone(), s.clone()) else {
+        return Tick::Halt(None);
+    };
+    if ended(w.as_ref()) {
+        return Tick::Halt(Some((Reason::Over, w)));
+    }
+    let argument = Rc::new(V::Pair(input, s.clone()));
+    match one::run(fuel, step.clone(), argument) {
+        None => Tick::Halt(Some((Reason::NotCovered, w))),
+        Some(t) => Tick::Commit(t, w),
+    }
+}
+
+fn remember(keep: bool, views: &mut Vec<Rc<V>>, w: Rc<V>)
+    ensures { keep ≡ true → views.new ≡ views.old ++ [ w ] }
+{
+    if keep {
+        views.push(w);
+    } else {
+        one::release(w);
+    }
+}
+
+fn execute(step: &Rc<Code>, see: &Rc<Code>, s: &mut Rc<V>, log: &[Rc<V>], quiet: &Rc<V>,
+           budget: usize, fuel: u64, keep: bool, views: &mut Vec<Rc<V>>)
+           -> (usize, Option<(Reason, Rc<V>)>)
+    ensures output { (s.new, result) ≡ D.drive step.now see.now log.now quiet.now fuel budget 0 s.old }
+    ensures history {
+        keep ≡ true →
+        views.new ≡ T.recorded step.now see.now log.now quiet.now fuel budget 0 s.old views.old
+    }
+{
+    let mut n = 0;
+    while n < budget {
+        match tick(step, see, s, item(log, n, quiet), fuel) {
+            Tick::Halt(reason) => return (n, reason),
+            Tick::Commit(t, w) => {
+                remember(keep, views, w);
+                one::release(std::mem::replace(s, t));
+            }
+        }
+        n += 1;
+    }
+    (n, last(see, s, fuel))
+}
+
+/// Each entry and the quiet default are packed pairs of thread and input.
+/// The move budget is global. Each call of either code gets fresh fuel.
+/// A missing observation still returns the count and the current state.
+pub fn run(step: &Rc<Code>, see: &Rc<Code>, s: &mut Rc<V>, log: &[Rc<V>], quiet: &Rc<V>,
+           budget: usize, fuel: u64) -> (usize, Option<(Reason, Rc<V>)>)
+    ensures { (s.new, result) ≡ D.drive step.now see.now log.now quiet.now fuel budget 0 s.old }
+{
+    let mut unused = Vec::new();
+    execute(step, see, s, log, quiet, budget, fuel, false, &mut unused)
+}
+
+/// Append one view per completed move, in order. The final observation is
+/// returned separately, including when the next move could not finish.
+pub fn record(step: &Rc<Code>, see: &Rc<Code>, s: &mut Rc<V>, log: &[Rc<V>], quiet: &Rc<V>,
+              budget: usize, fuel: u64, views: &mut Vec<Rc<V>>)
+              -> (usize, Option<(Reason, Rc<V>)>)
+    ensures output { (s.new, result) ≡ D.drive step.now see.now log.now quiet.now fuel budget 0 s.old }
+    ensures history { views.new ≡ T.recorded step.now see.now log.now quiet.now fuel budget 0 s.old views.old }
+{
+    execute(step, see, s, log, quiet, budget, fuel, true, views)
+}
+
+#[cfg(test)]
+mod tests;

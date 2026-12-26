@@ -1,0 +1,12 @@
+# Each function gives rc1 the call. Return both its inputs and its answer for the exporter.
+direct(f, xs...) = (f, xs, Base.inferencebarrier(f)(xs...))
+t001() = direct(tuple)
+t002() = direct(tuple, 1, :foo)
+t003() = direct(Core.ifelse, false, 3, 4)
+t004() = direct(typeof, 7)
+t005() = direct(===, 1, 2)
+t006() = direct(getfield, (1, 2), 2)
+t007() = direct(Core.Intrinsics.add_int, 7, 5)
+t008() = direct(Core.Intrinsics.slt_int, -3, 5)
+t009() = direct(Core.Intrinsics.sub_int, 2, 4)
+t010() = direct(Core.Intrinsics.mul_int, 2, 4)

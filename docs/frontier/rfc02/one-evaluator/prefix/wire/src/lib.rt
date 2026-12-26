@@ -1,0 +1,178 @@
+//! Read shared code and value tables. Render naturals, pairs and closure markers.
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use arithmetic::Op;
+use nat::Nat;
+use one::{Code, V};
+use std::io::{self, Read};
+use std::rc::Rc;
+
+fn space(c: u8) -> bool {
+    c == b' ' || (c >= 9 && c <= 13)
+}
+
+#[derive(Drop)]
+pub struct Input {
+    bytes: Vec<u8>,
+    at: usize,
+}
+
+impl Input {
+    fn skip(&mut self) {
+        while self.at < self.bytes.len() {
+            if !space(self.bytes[self.at]) {
+                return;
+            }
+            self.at += 1;
+        }
+    }
+
+    pub fn number(&mut self) -> Option<u64> {
+        self.skip();
+        if self.at == self.bytes.len() {
+            return None;
+        }
+        let mut n = 0u64;
+        while self.at < self.bytes.len() {
+            let b = self.bytes[self.at];
+            if space(b) {
+                break;
+            }
+            if b < b'0' || b > b'9' {
+                return None;
+            }
+            n = n.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+            self.at += 1;
+        }
+        Some(n)
+    }
+
+    pub fn reference<T: Drop>(&mut self, nodes: &[Rc<T>]) -> Option<Rc<T>> {
+        let i = self.number()? as usize;
+        if i >= nodes.len() {
+            return None;
+        }
+        Some(nodes[i].clone())
+    }
+
+    fn operation(&mut self) -> Option<Op> {
+        match self.number()? {
+            0 => Some(Op::Add),
+            1 => Some(Op::Sub),
+            2 => Some(Op::Mul),
+            3 => Some(Op::Div),
+            4 => Some(Op::Mod),
+            5 => Some(Op::Pow),
+            6 => Some(Op::Max),
+            7 => Some(Op::Min),
+            8 => Some(Op::Xor),
+            9 => Some(Op::And),
+            10 => Some(Op::Or),
+            11 => Some(Op::Log),
+            12 => Some(Op::Cmp),
+            _ => None,
+        }
+    }
+
+    fn instruction(&mut self, cs: &[Rc<Code>]) -> Option<Code> {
+        match self.number()? {
+            0 => Some(Code::Lit(Nat::from_u64(self.number()?))),
+            1 => Some(Code::Id),
+            2 => Some(Code::Left),
+            3 => Some(Code::Right),
+            4 => Some(Code::Seq(self.reference(cs)?, self.reference(cs)?)),
+            5 => Some(Code::Fork(self.reference(cs)?, self.reference(cs)?)),
+            6 => Some(Code::Lam(self.reference(cs)?)),
+            7 => Some(Code::Call),
+            8 => Some(Code::Split(self.reference(cs)?, self.reference(cs)?)),
+            9 => Some(Code::Fix(self.reference(cs)?)),
+            10 => Some(Code::Prim(self.operation()?)),
+            _ => None,
+        }
+    }
+
+    fn value(&mut self, cs: &[Rc<Code>], vs: &[Rc<V>]) -> Option<V> {
+        match self.number()? {
+            0 => Some(V::Num(Nat::from_u64(self.number()?))),
+            1 => Some(V::Pair(self.reference(vs)?, self.reference(vs)?)),
+            2 => Some(V::Clos(self.reference(cs)?, self.reference(vs)?)),
+            _ => None,
+        }
+    }
+
+    fn tables(&mut self, cs: &mut Vec<Rc<Code>>, vs: &mut Vec<Rc<V>>) -> Option<()> {
+        for _i in 0..self.number()? {
+            let c = self.instruction(cs)?;
+            cs.push(Rc::new(c));
+        }
+        for _j in 0..self.number()? {
+            let v = self.value(cs, vs)?;
+            vs.push(Rc::new(v));
+        }
+        Some(())
+    }
+}
+
+#[derive(Drop)]
+enum Part {
+    Value(Rc<V>),
+    Byte(u8),
+}
+
+// Keep children alive when releasing their parent. Even a long list can
+// be printed without a recursive call per item.
+pub fn render(out: &mut Vec<u8>, v: Rc<V>) {
+    let mut todo = Vec::new();
+    todo.push(Part::Value(v));
+    while let Some(part) = todo.pop() {
+        match part {
+            Part::Byte(b) => out.push(b),
+            Part::Value(x) => match x.as_ref() {
+                V::Num(n) => out.extend_from_bytes(&n.to_text(10)),
+                V::Clos(_, _) => {
+                    out.extend_from_bytes(b"clos");
+                    one::release(x);
+                }
+                V::Pair(a, b) => {
+                    out.push(b'(');
+                    todo.push(Part::Byte(b')'));
+                    todo.push(Part::Value(b.clone()));
+                    todo.push(Part::Byte(b' '));
+                    todo.push(Part::Value(a.clone()));
+                }
+            },
+        }
+    }
+}
+
+/// The final table belongs to the caller. Every reference in the first two
+/// tables points to an earlier node, even on a partially successful read.
+#[unconfined]
+pub fn command<F: FnOnce(&mut Input, &[Rc<Code>], &[Rc<V>]) -> Option<Vec<u8>> + Unconditional + Drop>(read: F) -> u8 {
+    let mut bytes = Vec::new();
+    if io::stdin().read_to_end(&mut bytes).is_err() {
+        io::write_all(2, b"cannot read evaluator input\n");
+        return 2;
+    }
+    let mut input = Input { bytes, at: 0 };
+    let mut cs = Vec::new();
+    let mut vs = Vec::new();
+    let result = if input.tables(&mut cs, &mut vs).is_some() {
+        read(&mut input, &cs, &vs)
+    } else {
+        None
+    };
+
+    // Drop parents while the tables still own their children.
+    while let Some(_) = vs.pop() {}
+    while let Some(_) = cs.pop() {}
+    input.skip();
+    if input.at == input.bytes.len() {
+        if let Some(out) = result {
+            return if io::write_all(1, &out).is_ok() { 0 } else { 1 };
+        }
+    }
+    io::write_all(2, b"invalid evaluator input\n");
+    2
+}

@@ -1,0 +1,131 @@
+-- The code loader chooses two programs and three value representations.
+-- The premises concern one completed call each. Neither call has to finish.
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌+◌
+from native.List use get_or
+from std.Bool use Bool, false, true, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym
+from julia.State use State, Input, Ending, quiet
+from julia.Meaning use Log, Sight, ended, waits, view, run
+from julia.Step use move
+from julia.Choice use ours
+from basis.Prefix use Report, prefix, item, advance, why, over, budget
+from machine.Core use Code, V, pair, num
+from driver.Loop use Answer, Output, Tick, commit, halt, observed, endedTag, last, accept, attempt, drive
+
+abbrev pub closed : Sight → Bool
+closed (ended _) = true
+closed (waits _) = false
+
+pub record Programs (step see : Code) (S : State → V → Type 0)
+    (I : Input → V → Type 0) (O : Sight → V → Type 0) : Type 0 where
+  pub step_ok : (s : State) (u : Input) (v x z : V) (i fuel : ℕ) → S s v → I u x →
+      observed fuel step (pair (pair (num i) x) v) ≡ some z → S (move ours i u s) z
+  pub see_ok : (s : State) (v w : V) (fuel : ℕ) → S s v → observed fuel see v ≡ some w → O (view s) w
+  pub tag_ok : (x : Sight) (w : V) → O x w → endedTag w ≡ closed x
+
+abbrev pub Entry : (Input → V → Type 0) → ℕ × Input → V → Type 0
+Entry I p v = (x : V) × (v ≡ pair (num p.0) x) × I p.1 x
+
+abbrev pub Schedule : (Input → V → Type 0) → Log → List V → Type 0
+Schedule I [] [] = Unit {0}
+Schedule I (u ∷ l) (x ∷ xs) = Entry I u x × Schedule I l xs
+Schedule I _ _ = ⊥
+
+pub selected : (I : Input → V → Type 0) (l : Log) (xs : List V) (q : V) (n : ℕ) →
+    Schedule I l xs → Entry I (0, quiet) q → Entry I (item l n) (get_or xs n q)
+selected I [] [] q n p d = d
+selected I [] (x ∷ xs) q n p d = absurd p
+selected I (u ∷ l) [] q n p d = absurd p
+selected I (u ∷ l) (x ∷ xs) q zero p d = p.0
+selected I (u ∷ l) (x ∷ xs) q (suc n) p d = selected I l xs q n p.1 d
+
+finished : (s : State) → closed (view s) ≡ true → (e : Ending) × (s.over ≡ some e)
+finished s h = cases s.over refl
+  where
+    cases : (a : Option Ending) → s.over ≡ a → (e : Ending) × (s.over ≡ some e)
+    cases none p = absurd (grind only (h, p))
+    cases (some e) p = (e, p)
+
+live : (s : State) → closed (view s) ≡ false → s.over ≡ none
+live s h = cases s.over refl
+  where
+    cases : (a : Option Ending) → s.over ≡ a → s.over ≡ none
+    cases none p = p
+    cases (some e) p = absurd (grind only (h, p))
+
+-- No observation still gives an exact prefix, together with the failed call.
+-- A returned observation always comes with the reason from the shared contract.
+abbrev pub Verdict : (Sight → V → Type 0) → Code → ℕ → State → Log → ℕ → State → V → ℕ → Answer → Type 0
+Verdict O see fuel s l b t v n none =
+  (n ≤ b) × (t ≡ run ours (prefix l n) s) × (observed fuel see v ≡ none)
+Verdict O see fuel s l b t v n (some (r, w)) = Report s l b t (n, r) × O (view t) w
+
+abbrev pub Correct : (State → V → Type 0) → (Sight → V → Type 0) → Code → ℕ → State → Log → ℕ → Output → Type 0
+Correct S O see fuel s l b out = (t : State) × S t out.0 × Verdict O see fuel s l b t out.0 out.1.0 out.1.1
+
+abbrev resume : ℕ → V → (V → Output) → Tick → Output
+resume n v again a = elim a [ commit z ↦ again z | halt r ↦ (v, (n, r)) ]
+
+mod _ (step see : Code) (S : State → V → Type 0) (I : Input → V → Type 0) (O : Sight → V → Type 0)
+    (ok : Programs step see S I O) (s : State) (l : Log) (b fuel : ℕ) where
+
+  -- The final observation can still discover an ending at the budget.
+  at_limit : (t : State) (v : V) (n : ℕ) → n ≡ b → t ≡ run ours (prefix l n) s →
+      S t v → (a : Option V) → observed fuel see v ≡ a →
+      Correct S O see fuel s l b (v, (n, last a))
+  at_limit t v n e p r none fail = (t, r, (omega, p, fail))
+  at_limit t v n e p r (some w) good =
+    let seen = ok.see_ok t v w fuel r good in
+    (t, r, ((omega, p, reason (endedTag w) (sym (ok.tag_ok (view t) w seen))), seen))
+    where
+      reason : (tag : Bool) → closed (view t) ≡ tag → why (cond tag over budget) n b t
+      reason true h = finished t h
+      reason false h = e
+
+  -- This state's view succeeded and did not show an ending.
+  -- On a failed step the same state, view and count come back.
+  moved : (t : State) (v : V) (n : ℕ) → n ≤ b → t ≡ run ours (prefix l n) s → S t v →
+      (w : V) → O (view t) w → closed (view t) ≡ false →
+      (a : V) → Entry I (item l n) a → (again : V → Output) →
+      ((z : V) → S (move ours (item l n).0 (item l n).1 t) z → Correct S O see fuel s l b (again z)) →
+      (next : Option V) → observed fuel step (pair a v) ≡ next →
+      Correct S O see fuel s l b (resume n v again (accept w next))
+  moved t v n bound p r w seen active a u again ih none fail =
+    (t, r, ((bound, p, live t active), seen))
+  moved t v n bound p r w seen active a u again ih (some z) good =
+    ih z (ok.step_ok t (item l n).1 v u.0 z (item l n).0 fuel r u.2 (rw u.1 at good))
+
+  checked : (t : State) (v : V) (n : ℕ) → n ≤ b → t ≡ run ours (prefix l n) s → S t v →
+      (a : V) → Entry I (item l n) a → (again : V → Output) →
+      ((z : V) → S (move ours (item l n).0 (item l n).1 t) z → Correct S O see fuel s l b (again z)) →
+      (x : Option V) → observed fuel see v ≡ x →
+      Correct S O see fuel s l b (resume n v again (attempt x (observed fuel step (pair a v))))
+  checked t v n bound p r a u again ih none fail = (t, r, (bound, p, fail))
+  checked t v n bound p r a u again ih (some w) good =
+    let seen = ok.see_ok t v w fuel r good in
+    cases seen (endedTag w) (sym (ok.tag_ok (view t) w seen))
+    where
+      cases : O (view t) w → (tag : Bool) → closed (view t) ≡ tag →
+          Correct S O see fuel s l b (resume n v again
+            (cond tag (halt (some (over, w))) (accept w (observed fuel step (pair a v)))))
+      cases seen true h = (t, r, ((bound, p, finished t h), seen))
+      cases seen false h = moved t v n bound p r w seen h a u again ih (observed fuel step (pair a v)) refl
+
+  -- Only commit advances the shared prefix. A failed view or step cannot do so.
+  continue_at : (xs : List V) (q : V) → Schedule I l xs → Entry I (0, quiet) q →
+      (k n : ℕ) (t : State) (v : V) → n + k ≡ b → t ≡ run ours (prefix l n) s →
+      S t v → Correct S O see fuel s l b (drive step see xs q fuel k n v)
+  continue_at xs q sched d zero n t v count p r =
+    at_limit t v n (omega count) p r (observed fuel see v) refl
+  continue_at xs q sched d (suc k) n t v count p r =
+    checked t v n (omega count) p r (get_or xs n q) (selected I l xs q n sched d)
+      (drive step see xs q fuel k (suc n))
+      (λ z h. continue_at xs q sched d k (suc n) (move ours (item l n).0 (item l n).1 t)
+        z (omega count) (advance s t l n p) h)
+      (observed fuel see v) refl
+
+  pub sound : (xs : List V) (q v : V) → Schedule I l xs → Entry I (0, quiet) q → S s v →
+      Correct S O see fuel s l b (drive step see xs q fuel b 0 v)
+  sound xs q v sched d r = continue_at xs q sched d b 0 s v omega refl r

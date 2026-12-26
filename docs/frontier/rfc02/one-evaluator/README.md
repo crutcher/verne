@@ -1,0 +1,168 @@
+# One evaluator for the definition of Julia
+
+[This Rattle library](src/lib.rt) executes a small language. A generator
+expresses the current [definition](../definition) in that language and
+AnTT checks the translation. The two closed programs we need have meanings
+`move ours` and `view`. They include the choice of methods. A change to a
+Julia operation can change these programs without changing the evaluator.
+
+## The design in one page
+
+**Boundary.** Start with a state `s`, a log `l`, a move budget `b` and fuel
+per call. In memory the two code trees must be `Finish.step` and `Finish.see`,
+the value must be `Encode.encodeState s`, and the input trees must be
+`Replay.schedule l` and `Replay.fallback`. Start with an empty observation
+vector. These are specific trees, up to sharing. The proof checks the encoders
+and the meanings of the code. It trusts the AnTT kernel and its native
+natural, character and string operations, the Rattle verification tools,
+compiler, runtime and libraries. It assumes enough memory. Extracting
+normal forms with the checker cache, loading precisely
+those trees from files, selecting a Julia image and log, and displaying
+the returned trees as bytes or text are outside the proof. A stream is a
+list of naturals. The host checks that each fits in a byte. There is no
+parser or image exporter here.
+
+**Values and types.** A value is a natural, a pair or a closure of code
+and a saved value. Environments grow by pairing. [A type code](terms/src/Term.antt)
+denotes a mathematical type and a relation `Rep` on its elements and values.
+It is either a supplied relation, a product, or an arrow. At an arrow, for
+every related argument, any successful call must give a related result.
+Nothing requires equality of closure syntax or termination of the call.
+A term packages instructions, a function from environments to meanings,
+and the proof that running the instructions respects this relation.
+
+**Machine.** [Eleven instructions](machine/src/Core.antt) read a literal,
+pass the input through, project left or right, compose, fork, make or call a
+closure, split at zero, open a fixed point, or do [natural arithmetic](arithmetic).
+The positive branch of split gets the predecessor. A fixed point receives
+its own closure with the original parameters. Three kinds of frames say
+what is left to do. Run the second program on the result, run it on a saved
+input, or pair the result with a saved value. Every transition spends fuel.
+A return with no frames enters the final state. Reading that state costs
+one more tick. The Rattle contract is equality with `Core.run`, even on
+malformed inputs.
+
+**Execution.** `Rc` shares the trees. The proof sees ordinary values. The
+evaluation loop, its continuations and the release of last owners use
+explicit stacks. Call `one::release` on a deep returned value. Ordinary
+derived destructors can recurse if a client drops the last reference itself.
+The [prefix loop](prefix) observes before each move and once at the limit.
+It records one view per completed move. A failed move consumes no input and
+leaves the previous state in place. A failed view gets its own indication.
+
+**Promise.** [Talk.complete and Talk.missing](gen/Talk.antt) give the
+original [Report](../stackless/basis/src/Prefix.antt) and the two output
+streams for the completed prefix. Report bounds the count, identifies the
+state with `run ours (prefix l n) s` and justifies the reason. A successful
+last observation decodes to `view` of that state. A failed observation gives
+the exact failed call instead. This is partial correctness against the
+definition. It guarantees neither progress nor agreement with an external
+Julia implementation.
+
+## Build and try it
+
+Use the [repository toolchain](../../../TOOLCHAIN.md), Bun and the matching
+AnTT. In the shell examples, set `RATTLE` to the absolute path of the Rattle
+checkout, `ANTT` to the checker, and `EVAL_WORK` to an existing scratch
+directory. Set `IMAGES` to a directory with single-program AnTT images and
+runners from the [conformance exporter](../definition/tools). For the example
+it must contain `C053Image.antt` and `RunC053.antt`. Run from the repository
+root. The first three commands after the build need no images.
+
+```sh
+D=docs/frontier/rfc02/one-evaluator
+export RATTLE ANTT EVAL_WORK IMAGES
+export JOBS=1
+nice -n 19 bazel build --jobs=1 //$D:one //$D/terms //$D/prefix/bridge \
+    //$D/observe //$D/demo //$D/prefix/demo
+nice -n 19 bazel test --jobs=1 //$D/prefix:prefix_test
+nice -n 19 bun "$D/small.ts"
+P=$(nice -n 19 bun "$D/generate.ts" --no-cache)
+nice -n 19 bun "$D/writing.ts" "bazel-bin/$D/demo/demo" "$P/work/code"
+nice -n 19 bun "$D/image.ts" C053 --project "$P" > "$EVAL_WORK/C053.shared"
+nice -n 19 bun "$D/play.ts" "bazel-bin/$D/observe/observe" \
+    "$P/work/step" "$P/work/see" "$EVAL_WORK/C053.shared" 51 2000000000
+```
+
+The small run checks a fuel refusal, `Lists.nth` at index 1 giving 8,
+`Maps.get` at key 3 giving 33 and `Maps.put` changing 3 to 44 while keeping
+1 at 11. It also checks a hash and a joint run. The writing test compares
+23 numbers with the answer in [Writing](gen/Writing.antt).
+
+The last two arguments of `play.ts` are the move budget and the fuel for
+each call of either term. C053 takes 50 moves, raises `TypeError` and writes
+nothing. Try `0 2000000000` for a budget stop, `51 20000` for an unfinished
+move and `51 0` for a missing view. To read the reference directly up to the
+first host request, use `nice -n 19 bun "$D/image.ts" C053 --quiet 51`.
+
+`generate.ts` makes a fresh project and prints its path. Bazel checks the
+fixed libraries. The separate AnTT check in `generate.ts` is essential.
+It checks the generated bodies and proofs against the definition. With
+`--no-cache` this check rechecks imported declarations too. The later
+normal form commands can use the cache. Inspect `$P/src` for the exact
+proofs and `$P/work/check.log` for the verdict. The generated modules,
+shared normal forms and images can be large. Keep them in scratch space.
+
+## Reading the proof
+
+* [Sound](terms/src/Sound.antt) proves rules above an arbitrary saved
+  continuation. `Term.correct` specializes them to a complete call.
+  [Programs](terms/src/Programs.antt) and [Runs](terms/src/Runs.antt)
+  give small examples. [Demand](terms/src/Demand.antt) delays unused
+  branches. [Index](terms/src/Index.antt) walks a list and a natural
+  together, using the same eleven instructions.
+* [History.correct](terms/src/History.antt) is the induction for a group
+  of recursive sorts. Each constructor has a row of recursive field
+  numbers. A call on a node returns its answer paired with its children's
+  histories. An arm can use a grandchild's answer. The proof needs field
+  routes, an induction rule and a law for the arm. The machine sees just
+  a fixed point, branches and projections.
+* `nice -n 19 bun "$D/terms/table.ts"` regenerates the checked-in tables
+  from `State.antt`. [The schema](terms/schema.ts) instantiates the rule
+  for `Ty`, `Var`, `Val`, `Place` and `Vals` together. Its second entry,
+  `Ref`, exercises the same generator in a separate checked example.
+  The move still uses [the compact Ref encoding](terms/src/Enc.antt)
+  and `Small.foldRef`. The table generator handles unparameterized sums
+  with named field types and available leaf encoders. A new index, a
+  function field or a different recursive shape can need more work.
+* [The translator](gen/emit.ts) reads the standalone core reachable from
+  [Roots](gen/Roots.antt). It generates typed terms, eliminators, pattern
+  matches and equations. The checker must accept each body and the final
+  equation against the imported source. A translator mistake can prevent
+  a build. The proof requires no correctness assumption about how the
+  translator chose a body. In `$P/src` see `Perform0.eqVerbs_perform`,
+  `Settled0.eqStep_settled`, `Whole.eqWhole` and `View0.eqMeaning_view`.
+* [Finish](gen/Finish.antt) supplies both programs to the [bridge](prefix/bridge/src/Closed.antt).
+  [Replay](gen/Replay.antt) gives the concrete encodings and the exact
+  recorded views. [Talk](gen/Talk.antt) proves the decoder inverts the
+  sight encoder. Reading acknowledged requests gives exactly the definition's
+  `talk`. For `stream true` take the write bytes to descriptors 0 and 1
+  in order. For `stream false` take the others.
+
+## Output and limits
+
+[The host](play.ts) runs thread zero. It proposes a finite answer log and
+replays from the beginning if another request needs an answer. Only the
+last replay contributes output. It checks supplied replies against the
+actual requests. The theorem permits arbitrary schedules. Missing entries
+mean thread zero and `quiet`. See the [input format](prefix/demo) and
+[recording driver](observe) to run a different schedule.
+
+The JSON result gives `moves`, `reason`, `end`, stdout and stderr as hex
+in `out` and `err`, the number of requests, seconds for the last compiled
+process and total seconds across attempts. A return hides its value.
+The ending can also give an exception type, exit status or the definition's
+own stop. All four are `over`. `budget` means the move allowance was spent.
+`uncovered` means the state was live at an interruption. With `no view`,
+the option tag of `State.over` justifies the reason. The driver never
+guesses the missing observation.
+
+Fuel bounds transitions. The cost of a transition depends on arithmetic,
+allocation and release. An elementary power refuses exponents above 4096.
+[Power](terms/src/Power.antt) uses two such powers for exponents up to
+8192. Set `SINGLE_POWER=1` at generation to reproduce the shorter range.
+An arithmetic refusal and a fuel refusal both give no value. File numerals
+fit in 64 bits. Intermediate naturals may grow larger. Recording retains
+one observation per move, and the host has separate process time, output
+buffer and entropy limits. None of these limits establishes a bound on
+how many moves a Julia program needs.

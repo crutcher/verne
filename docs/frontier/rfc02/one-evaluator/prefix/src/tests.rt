@@ -1,0 +1,131 @@
+// These programs make the next state the selected log entry. Identity
+// displays its tag and payload. They test the driver in isolation.
+use super::{Reason, run, record, interrupted};
+use nat::Nat;
+use one::{Code, V};
+use std::rc::Rc;
+use testkit::{Env, Failure, Log, Rng};
+
+fn entry(tag: u64, data: u64) -> Rc<V> {
+    Rc::new(V::Pair(Rc::new(V::Num(Nat::from_u64(tag))), Rc::new(V::Num(Nat::from_u64(data)))))
+}
+
+fn payload(v: &V, data: u64) -> bool {
+    let V::Pair(_, p) = v else { return false; };
+    let V::Num(n) = p.as_ref() else { return false; };
+    n.equal(&Nat::from_u64(data))
+}
+
+#[test]
+#[partial]
+fn schedule_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let step = Rc::new(Code::Left);
+        let see = Rc::new(Code::Id);
+        let mut s = entry(1, 7);
+        let xs = [entry(1, 8), entry(1, 9)];
+        let q = entry(0, 10);
+        let (n, x) = run(&step, &see, &mut s, &xs, &q, 2, 3);
+        let Some((Reason::Budget, w)) = x else { return Err(Failure::message(b"expected budget")); };
+        log.expect(n == 2 && payload(&s, 9) && payload(&w, 9), b"two entries in order, last view");
+        let r = run(&step, &see, &mut s, &xs, &q, 3, 3);
+        log.expect(matches!(r, (3, Some((Reason::Over, _)))) && payload(&s, 10), b"quiet at limit");
+        let r = run(&step, &see, &mut s, &xs, &q, 0, 3);
+        log.expect(matches!(r, (0, Some((Reason::Over, _)))), b"already over at zero budget");
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn interrupted_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let see = Rc::new(Code::Id);
+        let step = Rc::new(Code::Seq(Rc::new(Code::Left), see.clone()));
+        let mut s = entry(1, 7);
+        let q = entry(0, 10);
+        let r = run(&step, &see, &mut s, &[], &q, 1, 2);
+        log.expect(matches!(r, (0, None)) && payload(&s, 7), b"interrupted view");
+        let (n, x) = run(&step, &see, &mut s, &[], &q, 1, 3);
+        let Some((Reason::NotCovered, w)) = x else { return Err(Failure::message(b"expected refusal")); };
+        log.expect(n == 0 && payload(&s, 7) && payload(&w, 7), b"interrupted move");
+        let r = run(&step, &see, &mut s, &[], &q, 3, 6);
+        log.expect(matches!(r, (1, Some((Reason::Over, _)))) && payload(&s, 10), b"retry ends early");
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn recorded_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let step = Rc::new(Code::Left);
+        let see = Rc::new(Code::Id);
+        let mut s = entry(1, 7);
+        let xs = [entry(1, 8), entry(0, 9)];
+        let q = entry(0, 10);
+        let mut views = Vec::new();
+        let (n, x) = record(&step, &see, &mut s, &xs, &q, 3, 3, &mut views);
+        let Some((Reason::Over, w)) = x else { return Err(Failure::message(b"expected ending")); };
+        log.expect(n == 2 && payload(&s, 9) && payload(&w, 9), b"separate final observation");
+        let Some(b) = views.pop() else { return Err(Failure::message(b"missing second view")); };
+        let Some(a) = views.pop() else { return Err(Failure::message(b"missing first view")); };
+        log.expect(views.is_empty() && payload(&a, 7) && payload(&b, 8), b"exactly two views in order");
+
+        let slow = Rc::new(Code::Seq(step.clone(), see.clone()));
+        let mut start = entry(1, 11);
+        let r = record(&slow, &see, &mut start, &[], &q, 1, 3, &mut views);
+        log.expect(matches!(r, (0, Some((Reason::NotCovered, _)))) && views.is_empty(), b"failed move has no receipt");
+
+        let mut nested = Rc::new(V::Pair(entry(1, 12), q.clone()));
+        let bare = Rc::new(V::Num(Nat::from_u64(13)));
+        let r = record(&step, &step, &mut nested, &[], &bare, 1, 3, &mut views);
+        let Some(c) = views.pop() else { return Err(Failure::message(b"lost pre-move view")); };
+        log.expect(matches!(r, (1, None)) && payload(&c, 12) && views.is_empty(), b"a failed final view keeps earlier views");
+        Ok(())
+    }).finish()
+}
+
+// The last field of State is an option. All preceding fields deliberately
+// have different tags from the last. No other payload is inspected here.
+fn state_flag(flag: u64, other: u64) -> Rc<V> {
+    let mut s = Rc::new(V::Pair(entry(flag, 0), Rc::new(V::Num(Nat::from_u64(0)))));
+    for _i in 0..6 {
+        s = Rc::new(V::Pair(entry(other, 0), s));
+    }
+    s
+}
+
+#[test]
+#[partial]
+fn missing_view_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let see = Rc::new(Code::Id);
+        let q = entry(0, 0);
+        let mut live = state_flag(0, 1);
+        let mut over = state_flag(1, 0);
+        let a = run(&see, &see, &mut live, &[], &q, 1, 0);
+        let b = run(&see, &see, &mut over, &[], &q, 0, 0);
+        log.expect(matches!(a, (0, None)) && matches!(interrupted(&live), Reason::NotCovered),
+                   b"no view of a live state");
+        log.expect(matches!(b, (0, None)) && matches!(interrupted(&over), Reason::Over),
+                   b"no view of an ended state");
+        Ok(())
+    }).finish()
+}

@@ -1,0 +1,133 @@
+-- The recorded views are indexed by completed moves. Each new view belongs
+-- to the state just before the corresponding entry of the schedule.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌
+from native.List use get_or, length, length-append, get_or-append, get_or-append_right
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Bool use Bool, true, false, cond
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, ap, sym, subst, ◌∙◌
+from machine.Core use Code, V, pair
+from julia.State use State, Input, Request, Datum, quiet
+from julia.Choice use ours
+from julia.Meaning use run, view, Sight, Log, heard_at, talk, beginning
+from julia.Lists use join
+from basis.Prefix use item, prefix, advance, over
+from driver.Correct use Programs, Entry, Schedule, selected, Correct, sound
+from driver.Loop use Tick, Output, accept, attempt, observed, tick, commit, halt, endedTag, drive
+from driver.Trace use add, recorded
+
+pub data Views (O : Sight → V → Type 0) (s : State) (l : Log) : ℕ → List V → Type 0 where
+  initial : Views O s l 0 []
+  saved : (n : ℕ) (ws : List V) (w : V) → Views O s l n ws →
+      O (view (run ours (prefix l n) s)) w → Views O s l (suc n) (ws ++ [ w ])
+
+-- A commit witnesses both successful calls, even when a later call fails.
+accepted : (w z : V) (a : Option V) → accept w a ≡ commit z → a ≡ some z
+accepted w z none p = absurd cc
+accepted w z (some t) p = cc
+
+completed : (x a : Option V) (z : V) → attempt x a ≡ commit z →
+    (w : V) × (x ≡ some w) × (a ≡ some z)
+completed none a z p = absurd cc
+completed (some w) a z p = (w, refl, accepted w z a (go (endedTag w) p))
+  where
+    go : (b : Bool) → cond b (halt (some (over, w))) (accept w a) ≡ commit z → accept w a ≡ commit z
+    go true h = absurd cc
+    go false h = h
+
+abbrev next-output : V → ℕ → (V → Output) → Tick → Output
+next-output v n again d = elim d [ commit t ↦ again t | halt a ↦ (v, (n, a)) ]
+
+abbrev next-list : List V → Option V → (V → List V → List V) → Tick → List V
+next-list ws x more d = elim d [ commit t ↦ more t (add ws x) | halt a ↦ ws ]
+
+mod _ (step see : Code) (S : State → V → Type 0) (I : Input → V → Type 0) (O : Sight → V → Type 0)
+    (ok : Programs step see S I O) (s : State) (l : Log) (fuel : ℕ) where
+
+  extend : (n : ℕ) (v : V) (ws : List V) → Views O s l n ws → S (run ours (prefix l n) s) v →
+      (a : V) → Entry I (item l n) a → (again : V → Output) (more : V → List V → List V) →
+      ((z : V) (ys : List V) → Views O s l (suc n) ys → S (run ours (prefix l (suc n)) s) z →
+        Views O s l (again z).1.0 (more z ys)) →
+      (d : Tick) → tick step see fuel a v ≡ d →
+      Views O s l (next-output v n again d).1.0 (next-list ws (observed fuel see v) more d)
+  extend n v ws prev state a u again more ih (halt r) p = prev
+  extend n v ws prev state a u again more ih (commit z) p =
+      let t = run ours (prefix l n) s in
+      let calls = completed (observed fuel see v) (observed fuel step (pair a v)) z p in
+      let seen = ok.see_ok t v calls.0 fuel state calls.1 in
+      let moved = ok.step_ok t (item l n).1 v u.0 z (item l n).0 fuel state u.2 (rw u.1 at calls.2) in
+      ih z (add ws (observed fuel see v))
+          (subst (λ x. Views O s l (suc n) (add ws x)) (sym calls.1) (saved n ws calls.0 prev seen))
+          (subst (λ y. S y z) (advance s t l n refl) moved)
+
+  continue : (xs : List V) (q : V) → Schedule I l xs → Entry I (0, quiet) q →
+      (k n : ℕ) (v : V) (ws : List V) → Views O s l n ws → S (run ours (prefix l n) s) v →
+      Views O s l (drive step see xs q fuel k n v).1.0 (recorded step see xs q fuel k n v ws)
+  continue xs q sched d zero n v ws prev state = prev
+  continue xs q sched d (suc k) n v ws prev state =
+      extend n v ws prev state (get_or xs n q) (selected I l xs q n sched d)
+          (drive step see xs q fuel k (suc n)) (recorded step see xs q fuel k (suc n))
+          (continue xs q sched d k (suc n)) (tick step see fuel (get_or xs n q) v) refl
+
+  pub correct : (xs : List V) (q v : V) (b : ℕ) → Schedule I l xs → Entry I (0, quiet) q → S s v →
+      Correct S O see fuel s l b (drive step see xs q fuel b 0 v) ×
+      Views O s l (drive step see xs q fuel b 0 v).1.0 (recorded step see xs q fuel b 0 v [])
+  correct xs q v b sched d state =
+      (sound step see S I O ok s l b fuel xs q v sched d state,
+       continue xs q sched d b 0 v [] initial state)
+
+mod _ {O : Sight → V → Type 0} {s : State} {l : Log} where
+  pub count : {n : ℕ} {ws : List V} → Views O s l n ws → length ws ≡ n
+  count initial = refl
+  count (saved n ws w earlier seen) = length-append ws [ w ] ∙ omega (count earlier)
+
+  -- The default is immaterial because the index is in bounds.
+  pub before : {n : ℕ} {ws : List V} → Views O s l n ws → (i : ℕ) → i < n →
+      (d : V) → O (view (run ours (prefix l i) s)) (get_or ws i d)
+  before initial i lt d = absurd omega
+  before (saved n ws w earlier seen) i lt d =
+    let size = count earlier in
+    let cases : (i < n) ⊎ (i ≡ n) = omega in
+    elim cases [
+      inl small ↦ rw (get_or-append ws [ w ] d i (omega size)) (before earlier i small d)
+    | inr last ↦
+      let zero-index : n - length ws ≡ 0 = omega size in
+      rw (last, get_or-append_right ws [ w ] d n (omega size), zero-index) seen
+    ]
+
+-- A client can read just the acknowledged request and datum. No total
+-- decoder of a sight or of the rest of a machine value is needed.
+abbrev pub Reader : Type 0
+Reader = Input → ℕ → V → List (Request × Datum)
+
+abbrev pub replies : Reader → Log → ℕ → List V → List (Request × Datum)
+replies read l i [] = []
+replies read l i (w ∷ ws) =
+    join (read (item l i).1 (item l i).0 w) (replies read l (suc i) ws)
+
+associate : {A : Type 0} → (xs ys zs : List A) → join (join xs ys) zs ≡ join xs (join ys zs)
+associate [] ys zs = refl
+associate (x ∷ xs) ys zs = ap (λ rest. x ∷ rest) (associate xs ys zs)
+
+extend-replies : (read : Reader) (l : Log) (i n : ℕ) (ws : List V) (w : V) → i + length ws ≡ n →
+    replies read l i (ws ++ [ w ]) ≡ join (replies read l i ws) (replies read l n [ w ])
+extend-replies read l i n [] w size = ap (λ k. replies read l k [ w ]) (omega size)
+extend-replies read l i n (v ∷ ws) w size =
+    let first = read (item l i).1 (item l i).0 v in
+    ap (join first) (extend-replies read l (suc i) n ws w (omega size))
+      ∙ sym (associate first (replies read l (suc i) ws) (replies read l n [ w ]))
+
+mod _ {O : Sight → V → Type 0} (read : Reader)
+    (faithful : (u : Input) (i : ℕ) (o : Sight) (w : V) → O o w → read u i w ≡ heard_at u i o)
+    {s : State} {l : Log} where
+  pub conversation : {n : ℕ} {ws : List V} → Views O s l n ws →
+      replies read l 0 ws ≡ talk ours (prefix l n) s
+  conversation initial = refl
+  conversation (saved n ws w earlier seen) =
+    let a = item l n in
+    let t = run ours (prefix l n) s in
+    let step = faithful a.1 a.0 (view t) w seen in
+    extend-replies read l 0 n ws w (omega (count earlier))
+      ∙ (λ j. join (conversation earlier j) (join (step j) []))
+      ∙ sym (beginning ours (prefix l n) [ a ] s)
