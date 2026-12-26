@@ -9,6 +9,11 @@ the conformance run (#292) will use it.
 
 **Not for** the builtins' arithmetic itself, which is `base`'s (`int64`, `float64`, `print`).
 
+**The tree evaluator never optimizes** ([ADR 0011](../../../adr/0011-plain-tree-evaluators/README.md)):
+`eval::run` is the reference that the difftest and lowering's front proof are judged against, so it
+is written to be read. No caches, fast paths, specializations or clever data structures in it;
+speed belongs in `eval_ir`, the machine or later JIT work.
+
 ## Modules
 
 | Module | What it holds |
