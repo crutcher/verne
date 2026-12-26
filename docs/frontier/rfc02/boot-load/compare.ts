@@ -2,6 +2,7 @@
 // identities are local to a run. Use module/name and binder order instead.
 
 import type {Node,Form} from "./trace";
+import {fromBody,fromMethod} from "./bodies";
 
 const key = (v:any) => JSON.stringify(v);
 const text = (xs:string[]) => Buffer.from(xs.map(Number)).toString();
@@ -27,6 +28,14 @@ class View {
     exports=new Map<string,boolean>();
     types=new Map<string,any>();
     methods=new Map<number,any>();
+    bodies=new Map<number,[string,string]>();
+    // rc1 fills these when somebody asks for the name. So they're compared at the two ends only.
+    implicit=new Map<string,any>();
+    addMethod(id:number,[mod,name,sig,n,va,file,generated,code]:any[]) {
+        const all=alpha([mod,name,sig,n,va,file,generated,code]);
+        this.methods.set(id,all.slice(0,6));
+        this.bodies.set(id,[mod+"."+name+" "+key(all[2]),key(all.slice(6))]);
+    }
     addDecl(d:any[]) {
         const [t,s,ns,ts,k,n,cs,as,hint,maxMethods]=d;
         const fields=ns.map((v:Node)=>v[1]);
@@ -35,12 +44,14 @@ class View {
     }
     reference(rows:Node[],methods:Node[],scopes:Node[]) {
         for(const [,m,parent,top,uses] of scopes) this.scopes.set(m,[parent,top,uses]);
-        for(const [_,m,x,flags,v,d,current,published] of rows) {
+        for(const [_,m,x,flags,v,d,current,published,live] of rows) {
             const name=m+"."+x,k=flags&15;
             if (published && !(flags&16)) this.publicOnly.set(name,true);
             else this.publicOnly.delete(name);
             if (flags&16) this.exports.set(name,true);
             else this.exports.delete(name);
+            this.implicit.delete(name);
+            if (live && [3,4,7,9].includes(k)) this.implicit.set(name,[k,alpha(k===3 || k===4 ? v : null)]);
             if (k===9 || k===3 || k===4) continue;
             if ([0,1,11].includes(k)) {
                 this.names.set(name,alpha(v));
@@ -49,8 +60,8 @@ class View {
             else if (k===5 || k===6) this.names.set(name,["imported",v[1][1],v[1][2],k===6]);
             else this.names.set(name,["partition",k,v]);
         }
-        for(const [,m,name,sig,n,va] of methods)
-            this.methods.set(this.methods.size,alpha([m,name,sig,n,va]));
+        for(const [,m,name,sig,n,va,file,,generated,code] of methods)
+            this.addMethod(this.methods.size,[m,name,sig,n,va,file,generated,fromMethod(code)]);
     }
     tables() {
         const byName=new Map<string,any[]>();
@@ -60,7 +71,7 @@ class View {
             byName.get(name)!.push(sig);
         }
         for(const methods of byName.values()) methods.sort(order);
-        return {modules:this.scopes,names:this.names,exports:this.exports,public:this.publicOnly,types:this.types,methods:byName};
+        return {modules:this.scopes,names:this.names,exports:this.exports,public:this.publicOnly,types:this.types,methods:byName,bodies:new Map(this.bodies.values())};
     }
 }
 
@@ -94,8 +105,10 @@ class Actual extends View {
     variable(v:any) { return ["v",v[1],text(v[2]),this.type(v[3]),this.type(v[4])]; }
     values(xs:any) {
         const items=[];
-        while(xs[0]==="more") { items.push(this.val(xs[1])); xs=xs[2]; }
-        if(xs[0]!=="empty") throw Error("undefined field");
+        while(xs[0]!=="empty") {
+            items.push(xs[0]==="more" ? this.val(xs[1]) : null);
+            xs=xs.at(-1);
+        }
         return items;
     }
     val=(v:any):any=>{
@@ -126,6 +139,17 @@ class Actual extends View {
                 return ["docs",this.type(a),docs];
             }
             if(this.type(a)[1]==="SimpleVector") return ["sv",this.values(b)];
+            if(this.type(a)[3]==="Core") {
+                const vs=this.values(b), n=(v:any)=>Number("0x"+v[2]);
+                switch (this.type(a)[1]) {
+                case "QuoteNode": return ["q",vs[0]];
+                case "GlobalRef": return ["g",vs[0][1],vs[1][1]];
+                case "Binding": return ["binding",vs[0]];
+                case "SSAValue": return ["ssa",n(vs[0])];
+                case "SlotNumber": return ["slot",n(vs[0])];
+                case "LineNumberNode": return ["line",n(vs[0]),vs[1]];
+                }
+            }
             return b[0]==="empty" ? ["singleton",this.type(a)] : ["struct",this.type(a),this.values(b)];
         case "ref": {
             const t=this.type(a);
@@ -133,6 +157,10 @@ class Actual extends View {
                 const cs=this.objects.get(key(b));
                 if (!cs || cs.at(-1)[1][2]!=="0") throw Error("no terminated String");
                 return ["text",text(cs.slice(0,-1).map((c:any)=>c[1][2]))];
+            }
+            if (t[1]==="Expr") {
+                const [[,head],[,args]]=this.objects.get(key(b));
+                return ["e",text(head[1]),this.val(args)[1]];
             }
             if (t[1]==="Array") {
                 const [[,item],[,size]]=this.objects.get(key(b));
@@ -142,9 +170,12 @@ class Actual extends View {
                     const start=Number(item[3]);
                     return ["strings",data.slice(start,start+n).map((c:any)=>this.val(c[1]))];
                 }
+                if (t[2][0][1]==="Any") return ["array",data.slice(Number(item[3]),Number(item[3])+n).map((c:any)=>c[0]==="none"?null:this.val(c[1]))];
                 const start=Number(item[3]);
                 return ["files",t,data.length,data.slice(start,start+n).map((c:any)=>c[0]==="none"?null:this.values(c[1][2]))];
             }
+            const cells=this.objects.get(key(b));
+            if (t[3]==="Main" && cells) return ["struct",t,cells.map((c:any)=>c[0]==="none"?null:this.val(c[1]))];
             return ["opaque",t];
         }
         default: throw Error("value "+k);
@@ -153,15 +184,14 @@ class Actual extends View {
     apply([ts,ms,events]:any[],objects:any[] = []) {
         for(const r of this.hints.values()) this.objects.delete(key(r));
         for(const [r,cells] of objects) this.objects.set(key(r),cells);
-        const first=this.decls.length;
         this.modules.push(...ms.map(([x]:any)=>text(x)));
         for(const [name,parent] of ms) this.scopes.set(text(name),[this.modules[parent],0,[]]);
-        this.decls.push(...ts.map((d:any[])=>d.slice()));
-        const touched=new Set<number>(ts.map((_:any,i:number)=>first+i));
+        for(const [i,d] of ts) this.decls[Number(i)]=d.slice();
+        const touched=new Set<number>(ts.map(([i]:any)=>Number(i)));
         for(const [kind,a,b,c] of events) {
             const i=this.world++;
             switch (kind) {
-            case "uses": this.scopes.get(this.modules[a]!)[2].push(this.modules[b]); break;
+            case "uses": this.scopes.get(this.modules[a]!)[2].push([this.modules[b],0]); break;
             case "exports": this.exports.set(this.modules[a]+"."+text(b),true); break;
             case "means": {
                 const name=this.modules[a]+"."+text(b);
@@ -178,11 +208,13 @@ class Actual extends View {
             case "sets_super": this.decls[a][3]=["some",b]; touched.add(Number(a)); break;
             case "sets_types": this.decls[a][5]=b; touched.add(Number(a)); break;
             case "adds": {
-                const [sig,x,m,body]=a;
-                this.methods.set(i,alpha([this.modules[m],text(x),this.type(sig),Number(body[1][3]),Number(body[1][4][0]==="true")]));
+                const [sig,x,m,body,generator]=a;
+                if (body[0]==="none") throw Error("a method without code");
+                this.addMethod(i,[this.modules[m],text(x),this.type(sig),Number(body[1][3]),Number(body[1][4][0]==="true"),
+                    text(body[1][7]),Number(generator[0]==="some"),fromBody(body,{val:this.val,type:this.type,text,modules:this.modules})]);
                 break;
             }
-            case "removes": this.methods.delete(Number(a)); break;
+            case "removes": this.methods.delete(Number(a)); this.bodies.delete(Number(a)); break;
             default: throw Error("unknown event "+kind);
             }
         }
@@ -201,14 +233,18 @@ class Actual extends View {
     }
 }
 
-export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes:Node[]) {
+// `asked` holds the definition's answers for the names of `implicit_names`, after boot.jl and at the end.
+export const implicit_names=(f:Form)=>f.refresh!.bindings.filter(r=>r[8] && [3,4,7,9].includes(r[3]&15));
+export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes:Node[],asked:any[][],quiet=false) {
     let expected=new View();
     const actual=new Actual();
     const lines=["form\tline\tmoves\tbindings\texports\ttypes\tmethods\tdifferences\tfile\tphase\tchild_moves"];
     const diffs=["first\tlast\ttable\tname\trc1\tdefinition\tcause"];
     // The definition needs an element type even for the bare wrapper.
-    // Keep both values in the output. Only this exact pair is explained.
-    const bare=["names","Core.Vararg",key(["va",null,null]),key(["va",["t","Any",[],"Core"],null])].join("\t");
+    // Keep both values in the output. Only this exact pair is explained, in
+    // Core and where another module finds it through a `using`.
+    const unset=["va",null,null], any=["va",["t","Any",[],"Core"],null], reason="bare Vararg has no T in rc1";
+    const bare=["names","Core.Vararg",key(unset),key(any)].join("\t");
     let unexplained=0;
     const outstanding=new Map<string,{first:number,last:number}>();
     let moves=0;
@@ -218,6 +254,19 @@ export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes
         return f ? [f.file.split("/").at(-1),f.expr[0]==="post" ? "setup" : f.expr[0]==="close" ? "return" : f.mod==="Base" && f.includes.length ? "enter" : "form",nested] : ["seed","initial",0];
     }
     let boot:string[]=[];
+    let implicit=0;
+    function imports(answers:any[]) {
+        const names=[...expected.implicit.keys()];
+        if (names.length!==answers.length) throw Error("not every implicit import was asked for");
+        names.forEach((name,i)=>{
+            const [k,v]=answers[i], a=key(expected.implicit.get(name)), b=key([Number(k),v[0]==="some" ? alpha(actual.val(v[1])) : null]);
+            implicit++;
+            if (a===b) return;
+            const known=name.endsWith(".Vararg") && a===key([4,unset]) && b===key([4,any]);
+            if (!known) unexplained++;
+            diffs.push([previous,previous,"implicit",name,a,b,known ? reason : "unexplained"].join("\t"));
+        });
+    }
     function snapshot() {
         const want=expected.tables(),got=actual.tables(),end=["table\tname\trc1\tdefinition"];
         for (const table of Object.keys(want) as (keyof typeof want)[]) {
@@ -239,7 +288,7 @@ export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes
                 if (a===b) continue;
                 differences++;
                 const pair=[table,name,a,b].join("\t");
-                const id=pair+"\t"+(pair===bare ? "bare Vararg has no T in rc1" : "unexplained");
+                const id=pair+"\t"+(pair===bare ? reason : "unexplained");
                 if(pair!==bare) unexplained++;
                 const prev=outstanding.get(id);
                 if(prev && prev.last!==previous) {
@@ -252,12 +301,12 @@ export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes
         previous=i;
         lines.push([i,line,n,actual.names.size,actual.exports.size,actual.types.size,actual.methods.size,differences,...describe(i)].join("\t"));
         if(i===387) boot=snapshot();
-        if ([0,10,100,387,rows.length].includes(i)) console.log("form",i,"line",line,"moves",moves,"differences",differences);
+        if (!quiet && [0,10,100,387,rows.length].includes(i)) console.log("form",i,"line",line,"moves",moves,"differences",differences);
     }
     // At an include, rc1's first snapshot inside the file also observes
     // the changes made before the call. Compare those together there.
     expected.reference(initial,[],scopes);
-    actual.apply(defs);
+    actual.apply([defs[0].map((d:any,i:number)=>[i,d]),defs[1],defs[2]]);
     check(0,0,0);
     for (const [i,n,end,pc,delta,objects,request,inner,published] of rows) {
         if(Number(i)!==lines.length-1) throw Error("missing form before "+i);
@@ -273,6 +322,7 @@ export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes
             const current=new View();
             current.reference(f.refresh.bindings,[],f.refresh.scopes);
             current.methods=expected.methods;
+            current.bodies=expected.bodies;
             expected=current;
         }
         // The hook changes immediate declarations in place. Replay earlier
@@ -281,11 +331,11 @@ export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes
         if (f.expr[0]==="post") {
             changes[0]=delta[0].slice();
             if (actual.decls.length!==delta[0].length) throw Error("incomplete post-boot declarations");
-            for (const [i,d] of delta[0].entries()) {
+            for (const [i,[n,d]] of delta[0].entries()) {
                 const old=actual.decls[i];
-                changes[0][i]=d.slice();
-                if (d[3][0]==="none") changes[0][i][3]=old[3];
-                if (!d[5].length) changes[0][i][5]=old[5];
+                changes[0][i]=[n,d.slice()];
+                if (d[3][0]==="none") changes[0][i][1][3]=old[3];
+                if (!d[5].length) changes[0][i][1][5]=old[5];
             }
             actual.decls=[];
         }
@@ -305,7 +355,9 @@ export function compare(initial:Node[],forms:Form[],defs:Node,rows:Node[],scopes
             lines.push([i,f.line,n,actual.names.size,actual.exports.size,actual.types.size,actual.methods.size,"-",...describe(Number(i))].join("\t"));
         }
         else check(Number(i),f.line,Number(n));
+        if (f.refresh) imports(asked.shift()!);
     }
     for(const [id,{first,last}] of outstanding) diffs.push([first,last,id].join("\t"));
+    if (!quiet) console.log(actual.bodies.size,"method bodies,",implicit,"implicit imports");
     return {lines,diffs,unexplained,boot,end:snapshot()};
 }

@@ -1,13 +1,14 @@
 // The form/done pairs nest when include enters another source file.
 // Inputs are kept separate from observations of the resulting world.
-import {work} from "./capture";
+import {work,type Then} from "./capture";
 export type Node = [string, ...any[]];
 export type Form = {
     file:string, line:number, mod:string, expr:Node, thunks:Node[],
     scopes:Node[], bindings:Node[], methods:Node[], includes:Form[], lower?:Node, refresh?:{bindings:Node[],scopes:Node[]}
 };
-export async function readTrace(base=false) {
-    const lines = (await Bun.file(work+(base?"/base.jsonl":"/cold.jsonl")).text()).trimEnd().split("\n");
+export async function readTrace(then?:Then) {
+    const base=then==="base";
+    const lines = (await Bun.file(work+"/"+(then??"cold")+".jsonl").text()).trimEnd().split("\n");
     const initial:Node[] = [], scopes:Node[] = [], forms:Form[] = [], stack:Form[] = [];
     let refresh:Form["refresh"];
     for (const line of lines) {
@@ -43,7 +44,7 @@ export async function readTrace(base=false) {
         default: throw Error("unknown observation "+r[0]);
         }
     }
-    if (stack.length || !base && (forms.length!==387 || forms.some(f=>f.file!=="boot.jl")))
+    if (stack.length || !then && (forms.length!==387 || forms.some(f=>f.file!=="boot.jl")))
         throw Error("incomplete rc1 boot trace");
     if(!refresh?.bindings.length || !refresh.scopes.length) throw Error("missing endpoint");
     forms.at(-1)!.refresh=refresh;

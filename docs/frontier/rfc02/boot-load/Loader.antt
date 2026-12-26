@@ -1,18 +1,19 @@
 -- The parser and lowerer supply these forms. An export updates the module.
 -- A thunk begins a new top-level frame in the latest world.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from text.TextBytes use bytes
 use julia.State as S
 from julia.Outside use same_request
-from julia.Lists use same
+from julia.Lists use same, upto
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 use julia.Known as K
-from julia.State use Cell, Event, Ref, Val, Vals, constant, def, means, more, ref, struct, uses, variable
+from julia.State use Cell, Decl, Event, Ref, Val, Vals, constant, def, means, more, ref, struct, uses, variable
 from julia.State use Body, Defs, Ending, Image, Map, Obj, State, Text, exports, quiet, returned, start, statement
 from julia.Types use is_named
 from julia.Calls use frame_of
+from julia.Bindings use said
 from julia.Globals use own
 from julia.Choice use ours
 from julia.Lists use each, from, join, len
@@ -48,7 +49,7 @@ abbrev pub enter_body : Body → State → State
 enter_body b s =
   let fr = frame_of none b [] [] (len s.defs.events) in
   record s {
-    tasks = put (start 0) (record { stack = [ fr ]; doing = statement; caught = []; scope = unit }) s.tasks;
+    tasks = put (start 0) (record { stack = [ fr ]; doing = statement; caught = [] }) s.tasks;
     over = none
   }
 
@@ -237,8 +238,58 @@ vector_contents heap r = elim (get r heap) [
   | none ↦ []
   ]
 
+-- The constants in a method's code, with all that they contain: strings, and quoted expressions. The number bounds the depth.
+abbrev mutual
+  pub inside : ℕ → Map Obj → Val → Map (List Cell)
+  inside zero heap v = []
+  inside (suc n) heap (ref _ r) = elim (get r heap) [ some obj ↦ (r, obj.cells) ∷ inside_cells n heap obj.cells | none ↦ [] ]
+  inside (suc n) heap (S.item _ r _) = elim (get r heap) [ some obj ↦ (r, obj.cells) ∷ inside_cells n heap obj.cells | none ↦ [] ]
+  inside (suc n) heap (struct _ vs) = inside_fields n heap vs
+  inside (suc n) heap _ = []
+
+  pub inside_cells : ℕ → Map Obj → List Cell → Map (List Cell)
+  inside_cells zero heap cs = []
+  inside_cells (suc n) heap [] = []
+  inside_cells (suc n) heap (some v ∷ cs) = join (inside n heap v) (inside_cells (suc n) heap cs)
+  inside_cells (suc n) heap (none ∷ cs) = inside_cells (suc n) heap cs
+
+  pub inside_fields : ℕ → Map Obj → Vals → Map (List Cell)
+  inside_fields zero heap vs = []
+  inside_fields (suc n) heap (more v vs) = join (inside n heap v) (inside_fields (suc n) heap vs)
+  inside_fields (suc n) heap _ = []
+
+abbrev pub DEPTH : ℕ
+DEPTH = 40
+
+abbrev pub constants : Map Obj → List S.Arg → Map (List Cell)
+constants heap [] = []
+constants heap (S.lit v ∷ as_) = join (inside DEPTH heap v) (constants heap as_)
+constants heap (_ ∷ as_) = constants heap as_
+
+abbrev pub operands : S.Rhs → List S.Arg
+operands (S.arg a) = [ a ]
+operands (S.call as_) = as_
+operands (S.new as_) = as_
+operands (S.splatnew a b) = [ a, b ]
+operands (S.ccall a _ _ as_) = a ∷ as_
+operands (S.cfunction as_) = as_
+operands (S.closure as_) = as_
+operands (S.isdefined a) = [ a ]
+operands (S.copyast a) = [ a ]
+operands (S.preserve as_) = as_
+operands _ = []
+
+abbrev pub in_code : Map Obj → List S.Stmt → Map (List Cell)
+in_code heap [] = []
+in_code heap (S.eval r ∷ ss) = join (constants heap (operands r)) (in_code heap ss)
+in_code heap (S.assign _ r ∷ ss) = join (constants heap (operands r)) (in_code heap ss)
+in_code heap (S.gotoifnot a _ ∷ ss) = join (constants heap [ a ]) (in_code heap ss)
+in_code heap (S.return a ∷ ss) = join (constants heap [ a ]) (in_code heap ss)
+in_code heap (_ ∷ ss) = in_code heap ss
+
 abbrev pub objects_of : Map Obj → List Event → Map (List Cell)
 objects_of heap [] = []
+objects_of heap (S.adds m ∷ es) = join (elim m.body [ some b ↦ in_code heap b.code | none ↦ [] ]) (objects_of heap es)
 objects_of heap (means _ _ (constant (some (ref t r))) ∷ es) =
   join (cond (is_named K.Array′ t) (vector_contents heap r) (contents heap r)) (objects_of heap es)
 objects_of heap (means _ _ (constant (some v)) ∷ es) = join (referenced heap v) (objects_of heap es)
@@ -274,22 +325,36 @@ globals_of heap (means _ _ (constant (some (ref t (S.made a b)))) ∷ es) =
   join (cond (is_named K.Array′ t) (vector_contents heap (S.made a b)) []) (globals_of heap es)
 globals_of heap (_ ∷ es) = globals_of heap es
 
+-- What a form added. A type stands beside its number, since `with_types` gives some of them one that was vacant.
+pub record Change : Type 0 where
+  pub types : List (ℕ × Decl)
+  pub modules : List (Text × ℕ)
+  pub events : List Event
+
 -- Trace successful forms and the first failure. Indices start at one.
--- Only the newly appended rows are kept in the trace. The final state keeps all rows.
+-- An entry keeps only what its form added. The final state keeps all rows.
 pub record Entry : Type 0 where
   pub index : ℕ
   pub moves : ℕ
   pub why : Option Ending
   pub pc : ℕ
-  pub changes : Defs
+  pub changes : Change
   pub objects : Map (List Cell)
   pub request : Option S.Request
   pub included_moves : ℕ
   pub published : List (ℕ × Text)
 
-abbrev pub delta : Defs → Defs → Defs
+abbrev pub unnamed : Decl → Bool
+unnamed d = same d.name []
+
+abbrev pub new_types : ℕ → List Decl → List Decl → List (ℕ × Decl)
+new_types n old [] = []
+new_types n [] (d ∷ ds) = (n, d) ∷ new_types (suc n) [] ds
+new_types n (c ∷ cs) (d ∷ ds) = cond (unnamed c && not (unnamed d)) ((n, d) ∷ new_types (suc n) cs ds) (new_types (suc n) cs ds)
+
+abbrev pub delta : Defs → Defs → Change
 delta d e = record {
-  types = from (len d.types) e.types;
+  types = new_types 0 d.types e.types;
   modules = from (len d.modules) e.modules;
   events = from (len d.events) e.events
 }
@@ -311,7 +376,7 @@ walk fuel (f ∷ fs) k n stack s =
   let used = fuel - left in
   let total = n + used in
   let change = delta s.defs t.defs in
-  let diff : Defs = elim f [ line (post_boot _ _ ∷ _) ↦ record change { types = t.defs.types } | _ ↦ change ] in
+  let diff : Change = elim f [ line (post_boot _ _ ∷ _) ↦ record change { types = new_types 0 [] t.defs.types } | _ ↦ change ] in
   let fresh = allocated t.heap in
   let row : Entry = record {
     index = suc k; moves = used; why = t.over;
@@ -329,8 +394,14 @@ walk fuel (f ∷ fs) k n stack s =
 abbrev pub load : ℕ → List Form → State → Result
 load fuel fs s = (walk fuel fs 0 0 [] s).0
 
-abbrev pub trace : ℕ → List Form → State → List Entry
-trace fuel fs s = (walk fuel fs 0 0 [] s).1
+-- After the first `k` forms, the names that a module finds through a `using`: rc1's kind of the partition (module.c), and the value.
+abbrev pub events_by : ℕ → List Entry → ℕ
+events_by zero es = 0
+events_by (suc k) [] = 0
+events_by (suc k) (e ∷ es) = len e.changes.events + events_by k es
+
+abbrev pub implicit : Defs → ℕ → Result × List Entry → List (ℕ × Text) → List (ℕ × Option Val)
+implicit d k r names = let es = upto (len d.events + events_by k r.1) r.0.state.defs.events in each (λ p. said es p.0 p.1) names
 
 abbrev pub conclusion : Result → ℕ × ℕ × Bool × Defs
 conclusion r = (r.count, r.moves, succeeded r.state.over, r.state.defs)

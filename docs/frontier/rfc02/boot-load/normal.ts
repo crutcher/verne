@@ -14,10 +14,10 @@ export function normal(s:string):any {
     function atom():any {
         if (take("[]")) return [];
         if (take("(")) {
-            const a=value();
-            const result=take(",") ? [a,value()] : a;
+            const parts=[value()];
+            while (take(",")) parts.push(value());
             expect(")");
-            return result;
+            return parts.length>1 ? parts : parts[0];
         }
         if (take("record")) {
             expect("{");

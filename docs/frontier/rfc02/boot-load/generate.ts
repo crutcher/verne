@@ -17,18 +17,21 @@ const pack = (vs:string[]) => vs.reduceRight((xs,x)=>"(S.more "+x+" "+xs+")","S.
 const header = `from Prim.Native.Nat use ℕ
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 use julia.State as S
 use julia.Known as K
 use julia.Names as N
 use julia.Fields as F
 use julia.Lists as L
+use julia.Verbs as V
 use cold.Data as D
 use cold.Loader as B
 `;
 
 export class Generate {
     ids = new Map<string,number>();
+    // The numbers that the definition keeps for types of Core until they're made.
+    awaited = new Map<string,number>();
     declarations:string[] = [];
     events:string[] = [];
     chunks:string[] = [];
@@ -37,8 +40,8 @@ export class Generate {
     // Fresh start names for input objects decrease, so their sorted maps
     // precede the old objects. Reserve start 0 for the task.
     next = 10000000;
-    id(s:string) {
-        const n=this.ids.get(s);
+    id(s:string,home="Core") {
+        const n=this.ids.get(s) ?? (home==="Core" ? this.awaited.get(s) : undefined);
         if (n===undefined) throw Error("unknown type "+s);
         return n;
     }
@@ -48,7 +51,7 @@ export class Generate {
     type(v:Node):string {
         const [,x,y] = v;
         switch (v[0]) {
-        case "t": return "(S.named "+this.id(x)+" "+pack(y.map(this.val)) +")";
+        case "t": return "(S.named "+this.id(x,v[3])+" "+pack(y.map(this.val)) +")";
         case "v": return "(S.var "+this.variable(v)+")";
         case "bottom": return "S.bottom";
         case "all": return "(S.every "+this.variable(x)+" "+this.type(y)+")";
@@ -74,6 +77,7 @@ export class Generate {
         const struct = (t:string,...vs:string[])=>"(S.struct K."+t+" "+pack(vs)+")";
         const int = (n:number) => "(S.bits K.Int64 "+n+")";
         switch (v[0]) {
+        case "struct": return "(S.struct "+this.type(x)+" "+pack(y.map(this.val))+")";
         case "singleton": return "(S.struct "+this.type(x)+" S.empty)";
         case "opaque":
             if (x[1] === "MethodTable") return this.object("K.MethodTable",48,[]);
@@ -121,7 +125,8 @@ export class Generate {
     }
     async initial(initial:Node[]) {
         const known = (await Bun.file(join(import.meta.dir,"../definition/tools/known.txt")).text()).trim().split("\n");
-        this.declarations = known.map(()=>"D.vacant");
+        this.declarations = known.map(()=>"V.vacant");
+        known.forEach((name,i)=>this.awaited.set(name.replace(/^Core\./,""),i));
         const catalog=await seed(source+"/src");
         const records = new Map(initial.map(r=>[r[1]+"."+r[2],r]));
         if (records.size!==catalog.length || records.size!==initial.length) throw Error("seed size");
@@ -130,7 +135,7 @@ export class Generate {
             if (r.kind==="builtin") builtins.set(r.value,r.name==="==="?"egal":r.name==="<:"?"subtype":r.name.replace(/!$/,""));
             if (r.kind!=="type") continue;
             const i=known.findIndex(name=>name.replace(/^Core\./,"")===r.name);
-            this.ids.set(r.name,i>=0 ? i : this.declarations.push("D.vacant")-1);
+            this.ids.set(r.name,i>=0 ? i : this.declarations.push("V.vacant")-1);
         }
         const provenance=[];
         for (const r of catalog) {
@@ -176,10 +181,15 @@ export class Generate {
         this.objects=[];
         return rest;
     }
-    post_boot() {
-        const argv=this.vector([this.val(["text",work+"/Base_compiler.jl"])],"K.String");
-        modules.push("Base");
-        return "B.line [ B.post_boot "+this.heap("argv")+" "+argv+", B.begin_module "+moduleId("Main")+" "+text("Base")+" 0 ]";
+    post_boot(driver:string,base:boolean) {
+        const argv=this.vector([this.val(["text",driver])],"K.String");
+        const start=base ? ", B.begin_module "+moduleId("Main")+" "+text("Base")+" 0" : "";
+        if(base) modules.push("Base");
+        return "B.line [ B.post_boot "+this.heap("argv")+" "+argv+start+" ]";
+    }
+    // The names that rc1 has looked up through a `using`, as questions.
+    names(key:string,rows:Node[]) {
+        return this.rows(key,"(ℕ × S.Text)",rows.map(([,m,x])=>"("+moduleId(m)+", "+text(x)+")"));
     }
     form(f:Form, index:number) {
         if (f.expr[0]==="close") return "B.closing";

@@ -1,11 +1,19 @@
 // Trace the official x86-64 binary at src/toplevel.c:915-917. The inner
-// file gets its own pairs of form/done. Optionally continue into Base.
+// file gets its own pairs of form/done. Optionally continue into Base, or
+// into the calls of calls.jl.
 import {join, resolve} from "node:path";
-import {homedir} from "node:os";
+import {copyFileSync} from "node:fs";
+import * as find from "../evaluator/find";
 
-export const work = resolve(process.env.EVAL_WORK!);
-export const source = resolve(process.env.JULIA_SRC ?? "/var/tmp/dev-claude/desk/julia-rc1");
-const home = process.env.JULIA_HOME ?? join(homedir(), ".local/opt/julia-1.14.0-rc1");
+function given(name:string,what:string) {
+    const path=process.env[name];
+    if (!path) throw Error("Set "+name+" to "+what);
+    return resolve(path);
+}
+export type Then = "base" | "calls" | undefined;     // what follows boot.jl
+export const work = given("EVAL_WORK","an empty scratch folder");
+export const source = given("JULIA_SRC","the source of Julia 1.14.0-rc1");
+const home = resolve(process.env.JULIA_HOME ?? join(find.julia(),"../.."));
 const lib = join(home,"lib/julia/libjulia-internal.so");
 
 function run(cmd:string[], cwd=work) {
@@ -14,7 +22,11 @@ function run(cmd:string[], cwd=work) {
     return r.stdout.toString();
 }
 
-export async function capture(base=false) {
+// The file that rc1 loads after boot.jl.
+export const driver = (then:Then) => work+(then==="base" ? "/Base_compiler.jl" : then ? "/calls.jl" : "/empty.jl");
+
+export async function capture(then?:Then) {
+    const base=then==="base";
     if (!/^[\w./-]+$/.test(work)) throw Error("Use a simple directory name for EVAL_WORK");
     run(["cc","-Wall","-O1","-shared","-fPIC","-I"+home+"/include/julia",join(import.meta.dir,"observe.c"),
         "-o",work+"/observe.so","-L"+home+"/lib","-ljulia"]);
@@ -45,13 +57,15 @@ set $stage = 0
     const begin="call (void)observe_form((void*)$rdi,(void*)$rsi,*(char**)$r8,*(int*)$r9)";
     const done="call (void)observe_done()";
     watch("jl_parse_eval_all",`if $depth == 0 && $stage == 1
-  if !(int)observe_next("${work}/base.jsonl")
+  if !(int)observe_next("${work}/${then??"base"}.jsonl")
     quit 1
   end
 end
 set $depth = $depth + 1`);
-    watch(at(site[1]!),"if $stage == 0 || $depth > 1\n"+begin+"\nend");
-    watch(at(site[2]!),"if $stage == 0 || $depth > 1\n"+done+"\nend");
+    // Base_compiler.jl is one `module` form, whose statements are watched below.
+    const outer=base ? 1 : 0;
+    watch(at(site[1]!),"if $stage == 0 || $depth > "+outer+"\n"+begin+"\nend");
+    watch(at(site[2]!),"if $stage == 0 || $depth > "+outer+"\n"+done+"\nend");
     if (base) {
         const lo=run(["objdump","-d","--disassemble=ijl_lower",lib]);
         const startLower=parseInt(lo.match(/^(\w+) <ijl_lower>:/m)![1]!,16);
@@ -76,18 +90,21 @@ end`);
     watch(at(ret[1]!),`set $depth = $depth - 1
 if $depth == 0
   call (void)observe_final()
-  if $stage == ${base?1:0}
+  if $stage == ${then?1:0}
     echo Completed_boot\\n
     quit
   end
   set $stage = 1
 end`);
     await Bun.write(work+"/cold.gdb",script+"continue\n");
-    const path=work+(base ? "/Base_compiler.jl" : "/empty.jl");
-    const driver=(await Bun.file(source+"/base/Base_compiler.jl").text()).split("\n").slice(0,168).join("\n")+"\n";
-    await Bun.write(path,base ? driver+"end\n" : "");
+    const path=driver(then);
+    if (then==="calls") copyFileSync(join(import.meta.dir,"calls.jl"),path);
+    else {
+        const text=(await Bun.file(source+"/base/Base_compiler.jl").text()).split("\n").slice(0,168).join("\n")+"\n";
+        await Bun.write(path,base ? text+"end\n" : "");
+    }
     const log = run(["gdb","-nx","-batch","-x",work+"/cold.gdb","--args",home+"/bin/julia",
         "-O1","--startup-file=no","--threads=1","-C","x86-64","--output-ji",work+"/cold.ji",path],source+"/base");
     if (!log.includes("Completed_boot")) throw Error("Incomplete trace\n"+log.slice(-600));
 }
-if (import.meta.main) await capture(Bun.argv.includes("--base"));
+if (import.meta.main) await capture(Bun.argv.includes("--base") ? "base" : Bun.argv.includes("--calls") ? "calls" : undefined);

@@ -40,6 +40,15 @@ static void svec(jl_svec_t *a) {
     put("]");
 }
 
+// Values that are printed field by field: tuples, exceptions, and what a file in Main defines.
+static int is_open(jl_datatype_t *t) {
+    if (t->isprimitivetype) return 0;
+    if (t->name == jl_tuple_typename || t->name == jl_namedtuple_typename || t->name->module == jl_main_module) return 1;
+    for (; t && t != jl_any_type; t = t->super)
+        if (!strcmp(jl_symbol_name(t->name->name), "Exception")) return 1;
+    return 0;
+}
+
 // Preserve type variable identities without printing machine addresses.
 static jl_tvar_t *vars[65536];
 static size_t nvars;
@@ -121,15 +130,17 @@ static void value(V *v) {
         jl_debuginfo_t *d = (jl_debuginfo_t *)v;
         put("\"struct\""); arg(t); put(",["); value(d->def); arg(d->linetable);
         arg(d->edges); arg(d->codelocs); put("]");
-    } else if (jl_is_tuple(v) && jl_svec_len(t->parameters) == 2 &&
-               jl_svecref(t->parameters, 0) == (V *)jl_int64_type &&
-               jl_svecref(t->parameters, 1) == (V *)jl_int64_type) {
+    } else if (is_open(t) && !t->instance || t->instance && jl_svec_len(t->types)) {
+        // A field that nobody set is null. Reading an inline field allocates a box, so the collector has to rest.
+        int gc = jl_gc_enable(0);
         put("\"struct\""); arg(t); put(",[");
-        for (int i = 0; i < 2; ++i) {
+        for (size_t i = 0; i < jl_svec_len(t->types); ++i) {
             if (i) comma();
-            fprintf(out, "[\"bits\",[\"t\",\"Int64\",[],\"Core\"],\"%016lx\"]", ((unsigned long *)v)[i]);
+            if (jl_field_isdefined(v, i)) value(jl_get_nth_field(v, i));
+            else put("null");
         }
         put("]");
+        jl_gc_enable(gc);
     } else if (!strcmp(jl_symbol_name(t->name->name), "IncludeInto") ||
                !strcmp(jl_symbol_name(t->name->name), "EvalInto")) {
         put("\"struct\""); arg(t); put(",["); value(*(V **)v); put("]");
@@ -183,7 +194,7 @@ static void declaration(V *v) {
 
 // The bindings vector grows by appending. Its index and the latest
 // partition together identify a changed binding in these modules.
-typedef struct { jl_binding_partition_t *part; V *restriction; size_t kind; V *current; size_t len; int hint; int published; } Seen;
+typedef struct { jl_binding_partition_t *part; V *restriction; size_t kind; V *current; size_t len; int hint; int published; int live; } Seen;
 static Seen prior[32][4096];
 static jl_module_t *modules[32];
 static size_t count;
@@ -200,6 +211,7 @@ static void bindings(jl_module_t *m, int index) {
         jl_binding_t *b = (jl_binding_t *)v;
         jl_binding_partition_t *p = jl_atomic_load_relaxed(&b->partitions);
         if (!p) continue;
+        int live = jl_atomic_load_relaxed(&p->max_world) == ~(size_t)0;
         int published = (jl_atomic_load_relaxed(&b->flags) & BINDING_FLAG_PUBLICP) != 0;
         V *current = jl_binding_kind(p) == PARTITION_KIND_GLOBAL ? jl_atomic_load_relaxed(&b->value) : NULL;
         if (i < 4096) {
@@ -207,16 +219,16 @@ static void bindings(jl_module_t *m, int index) {
             V *r = p->restriction;
             size_t len = r && jl_is_array(r) ? jl_array_len(r) : 0;
             int hint = r && jl_is_datatype(r) ? ((jl_datatype_t *)r)->name->constprop_heustic + 256 * ((jl_datatype_t *)r)->name->max_methods : 0;
-            if (old->published == published && old->len == len && old->hint == hint && old->part == p && old->restriction == p->restriction && old->kind == p->kind && old->current == current) continue;
-            *old = (Seen){p, p->restriction, p->kind, current, len, hint, published};
+            if (old->published == published && old->len == len && old->hint == hint && old->part == p && old->restriction == p->restriction && old->kind == p->kind && old->current == current && old->live == live) continue;
+            *old = (Seen){p, p->restriction, p->kind, current, len, hint, published, live};
         }
         V *r = p->restriction;
         if (r && jl_is_module(r)) remember((jl_module_t *)r);
         put("[\"bind\","); mod(m); comma(); sym(b->globalref->name); comma(); num(p->kind);
-        arg(r); comma(); declaration(r); arg(current); comma(); num(published); put("]\n");
+        arg(r); comma(); declaration(r); arg(current); comma(); num(published); comma(); num(live); put("]\n");
     }
 }
-// A using occupies four pointer words in rc1 (module.c:1588–1599).
+// A using occupies four pointer words in rc1 (module.c:1588–1599). The last holds its flags.
 static size_t last[32];
 static void scope(jl_module_t *m, size_t i) {
     size_t signature = 1 + m->usings.len + 2 * m->istopmod;
@@ -225,7 +237,7 @@ static void scope(jl_module_t *m, size_t i) {
     put("[\"scope\","); mod(m); comma(); mod(m->parent); comma(); num(m->istopmod); put(",[");
     for (size_t j = 0; j < m->usings.len; j+=4) {
         if (j) comma();
-        mod((jl_module_t *)m->usings.items[j]);
+        put("["); mod((jl_module_t *)m->usings.items[j]); comma(); num((long)m->usings.items[j + 3]); put("]");
     }
     put("]]\n");
 }
@@ -246,9 +258,16 @@ void observe_form(jl_module_t *m, V *expr, const char *file, int line) {
 void observe_thunk(jl_module_t *m, V *code) {
     put("[\"thunk\","); mod(m); arg(code); put("]\n");
 }
+// The method as it is installed. Its code is compressed (method.c, jl_method_set_source), and reading it allocates.
 void observe_method(jl_method_t *m) {
     put("[\"method\","); mod(m->module); comma(); sym(m->name); arg(m->sig);
-    comma(); num(m->nargs); comma(); num(m->isva); put("]\n");
+    comma(); num(m->nargs); comma(); num(m->isva); comma(); sym(m->file); comma(); num(m->line); comma(); num(m->generator != NULL); comma();
+    int gc = jl_gc_enable(0);
+    V *src = m->source;
+    if (!src) put("null");
+    else value(jl_is_code_info(src) ? src : (V *)jl_uncompress_ir(m, NULL, src));
+    jl_gc_enable(gc);
+    put("]\n");
 }
 void observe_done(void) {
     snapshot();

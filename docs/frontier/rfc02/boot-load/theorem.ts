@@ -24,36 +24,37 @@ function record(fields:string,values:any[]) {
     if (values.length!==names.length) throw Error(fields);
     return "record { "+names.map((k,i)=>k+" = "+(k==="builtin" && values[i][0]==="some" ? "some N."+values[i][1][0] : term(values[i]))).join("; ")+" }";
 }
-export function theorem(rows:Node[]) {
+export function theorem(initial:any[],rows:Node[]) {
     const g=new Generate();
-    const ts:string[]=[], es:string[]=[], ms:string[]=[];
+    // All types are written out, since some fill a number that was vacant.
+    const decl=(d:any)=>record("name home params super fields types consts atomics kind builtin",d);
+    const ts:string[]=initial[0].map(decl), es:string[]=[], ms:string[]=[];
     let moves=0;
-    const afterHooks=rows.length>387;
-    for(const [index,n,end,,[types,mods,events]] of rows) {
-        // The post-boot transition replaces all immediate declarations.
-        if (Number(index)===388) ts.length=0;
+    for(const [,n,end,,[types,mods,events]] of rows) {
         if (end[1]?.[0]!=="returned") throw Error("need a successful prefix");
         moves+=Number(n);
         for (const [x,m] of mods) ms.push("("+term(x)+", "+m+")");
-        for(const d of types) ts.push(record("name home params super fields types consts atomics kind builtin",d));
+        for(const [i,d] of types) ts[Number(i)]=decl(d);
         for(const e of events) es.push(term(e));
     }
     const declarations=g.rows("types","S.Decl",ts),events=g.rows("events","S.Event",es);
-    const start=afterHooks ? "(record Seed.initial.defs { types = [] })" : "Seed.initial.defs";
     return g.source().replace(/^from Prim.Native.Nat.*$/m,"").replace(/^use (?:julia.Known|julia.Fields|julia.Lists).*$/gm,"")
         .replace("use cold.Data as D",`from std.Path use refl, ◌≡◌
-from julia.Verbs use more
-from julia.Lists use upto
+from julia.Lists use join, upto
 use cold.Seed as Seed
 use cold.Run as Run`)+`
 abbrev pub world : S.Defs
-world = more ${declarations} ${ms.length ? "[ "+ms.join(", ")+" ]" : "[]"} ${events} ${start}
+world = record {
+  types = ${declarations};
+  modules = join Seed.initial.defs.modules ${ms.length ? "[ "+ms.join(", ")+" ]" : "[]"};
+  events = join Seed.initial.defs.events ${events}
+}
 
 pub cold_load : B.conclusion (B.load 5000 (upto ${rows.length} Run.forms) (B.start_at Seed.initial)) ≡ (${rows.length}, ${moves}, true, world)
 cold_load = refl
 `;
 }
 if (import.meta.main) {
-    const [,rows]=await Bun.file(work+"/actual.json").json();
-    await Bun.write(work+"/project/src/Theorem.antt",theorem(rows.slice(0,Number(Bun.argv[2]??100))));
+    const [defs,rows]=await Bun.file(work+"/actual.json").json();
+    await Bun.write(work+"/project/src/Theorem.antt",theorem(defs,rows.slice(0,Number(Bun.argv[2]??100))));
 }
