@@ -46,6 +46,6 @@ Each crate numbers its codes in a range of its own, so that layers in different 
 - that every row is thrown by a site and cites an open issue;
 - that no file holds more bare `Exception::Unsupported` than `unmigrated.tsv` allows.
 
-The sites leave the bare `Unsupported` one crate at a time. After moving some, run `refusals.ts --refresh` to lower the counts. A new refusal takes a new code and a row here, never a bare `Unsupported`.
+The sites leave the bare `Unsupported` one file at a time, by the codemod: `bun tools/typescript/src/refusals.ts --assign FILE` (`--skip FN,…` leaves functions bare) numbers FILE's sites from its range, rewrites the spec functions their `ensures` name where it can match them, and adds a row for each code whose `what` begins `TODO`. Write each `what`, cite the issue whose work lifts the site (#2582 for an arm no run reaches), build, and run `refusals.ts --refresh` to lower the counts. A new refusal takes a new code and a row here, never a bare `Unsupported`.
 
 The lowering refusals (`Core::Bad`, `Res::Bad`, linearize's `unreachable`) reach eval as a bare `unreachable` statement. They gain codes in lowering's own layers (#2544's plan).
