@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { closingCitations, rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, crateTargets, closingCitations, rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -708,4 +708,26 @@ test("picking puts the refusal registry's rows back in code order, a clean pick 
   expect(r.notes).toContain("tests/refusals/registry.tsv: rows put back in order");
   expect(readFileSync(join(work, "tests/refusals/registry.tsv"), "utf8")).toBe(`${head}1\ta\n4001\tn\n4002\to\n4520\tp\n`);
   expect(git(run, work, "status", "--porcelain")).toBe("");
+});
+
+test("build-changed: the packages of the changed Rattle and AnTT files, and their crates (#2685)", () => {
+  const builds = new Set(["crates/math/nat", "crates/math/nat/laws", "tests/conformance/lexer/check"]);
+  expect(changedPackages([
+    "crates/math/nat/src/lib.rt", "crates/math/nat/proofs/Mul.antt", "crates/math/nat/README.md",
+    "crates/math/nat/laws/src/lib.rt", "tests/conformance/lexer/check/src/main.rt", "tools/x/loose.rt",
+  ], d => builds.has(d))).toEqual(["//crates/math/nat", "//crates/math/nat/laws", "//tests/conformance/lexer/check"]);
+  expect(changedPackages(["docs/README.md", "tools/typescript/src/a.ts"], () => true)).toEqual([]);
+  const query = [
+    "_library rule //crates/math/nat/laws:laws",
+    "_library rule //crates/math/nat/laws:laws.tests",
+    "_dev rule //crates/math/nat/laws:laws.tests.dev",
+    "filegroup rule //crates/math/nat/laws:laws_files",
+    "_crate_test rule //crates/math/nat/laws:laws_test",
+    "_binary rule //crates/math/nat/laws:laws_test_harness",
+    "_library rule //crates/math/nat/laws:laws_test_harness.tests",
+    "_binary rule //crates/math/nat/laws:laws_test_io_harness",
+    "_library rule //crates/math/nat/laws:laws_test_io_harness.tests",
+    "_binary rule //crates/math/nat/fuzz:fuzz",
+  ].join("\n");
+  expect(crateTargets(query)).toEqual(["//crates/math/nat/fuzz:fuzz", "//crates/math/nat/laws:laws", "//crates/math/nat/laws:laws.tests"]);
 });

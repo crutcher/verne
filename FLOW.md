@@ -164,7 +164,9 @@ with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or
    changed after the layer's base (it names the commits the deletion would drop); a layer that edits
    a file `main` or an earlier layer deleted or moved (it names where it went); and two layers that
    move or delete one file differently. Port the change by hand, then add a line `Repaired: PATH` to
-   that fixup commit's message, and precheck passes the file.
+   that fixup commit's message, and precheck passes the file. After a hand repair in a `.rt` or
+   `.antt` file, add `--build-changed`: it builds the code of the crates the batch changed (no
+   proofs), so a syntax slip fails in minutes, not after the presubmit's build (#2685).
 3. **Presubmit**, the full one, on the batch head: `merge_queue.ts presubmit start HEAD NAME`, then
    `presubmit wait NAME`. The batch must sit on today's origin/main: after a landing, rebase a batch
    built on the old head onto the new one, whose tree is the same; `start` refuses otherwise, since
