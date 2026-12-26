@@ -1,0 +1,193 @@
+-- The file driver. Lower each statement with the globals left by its
+-- predecessors. Stop at the first diagnostic, unsupported form or failed run.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌, reverse
+from std.Option use Option, some, none
+from std.Path use ap, sym, ◌∙◌, fun_ext, refl, ◌≡◌
+from Rattle.lexer.specs.Lex use lex
+from Rattle.syntax.specs.Parse use parse_all
+from Rattle.syntax.specs.Validate use validate
+from Rattle.ast.specs use to_expr, spine, Expr
+from Rattle.lower.specs.Run use flat, top_head, lower_stmt, stmt_bodies, stmt_gen, stmt_warns
+from Rattle.lower.specs.Mangle use gen0
+from Rattle.eval.specs.Process use Gen
+from RattleGenerated.Prelude use Ok, Err
+use Rattle.ir.specs as ir
+use julia.State as S
+from julia.State use Text, State, Body, Ending
+from text.TextBytes use bytes
+from julia.Types use same_val
+from julia.Lists use len, join
+from julia.Verbs use find_cell
+from julia.Calls use frame_of
+from julia.Rows use Judge, unit
+from julia.Meaning use heard, view, Sight, ended, came_back
+from julia.Driven use Talk, drive, Host, input_for
+from julia.Step use move
+from julia.Run use booted
+from own.Library use image, without_method
+from own.Claim use judge, host, shows
+from own.Translate use translate, defined, thunk
+
+-- Once the driver sees an ending, further moves have no effect.
+join_nil : (r : Talk) → join r [] ≡ r
+join_nil [] = refl
+join_nil (x ∷ r) = ap (λ y. x ∷ y) (join_nil r)
+
+mod _ (J : Judge) (W : Host) where
+  abbrev next : Talk → State → Talk × State
+  next r s = let u = input_for W r s in (join r (heard s 0 u), move J 0 u s)
+
+  abbrev pub early : ℕ → Talk × State → Talk × State
+  early zero t = t
+  early (suc n) (r, s) = elim s.over [
+      some _ ↦ (r, s)
+    | none ↦ early n (next r s) ]
+
+  fixed : (n : ℕ) (r : Talk) (s : State) (e : Ending) →
+    drive J W n (r, record s { over = some e }) ≡ (r, record s { over = some e })
+  fixed zero r s e = refl
+  fixed (suc n) r s e =
+    ap (λ l. drive J W n (l, record s { over = some e })) (join_nil r) ∙ fixed n r s e
+
+  pub early_is : (n : ℕ) (t : Talk × State) → drive J W n t ≡ early n t
+  early_is zero (r, s) = refl
+  early_is (suc n) (r, s) = done (early_is n (next r s)) s.over refl
+    where
+      done : drive J W n (next r s) ≡ early n (next r s) → (z : Option Ending) → s.over ≡ z → drive J W (suc n) (r, s) ≡
+        elim z [ some _ ↦ (r, s) | none ↦ early n (next r s) ]
+      done ih none p = ih
+      done ih (some e) p =
+        ap (λ y. drive J W (suc n) (r, record s { over = y })) p
+          ∙ fixed (suc n) r s e ∙ sym (ap (λ y. (r, record s { over = y })) p)
+
+abbrev pub parse : Text → Option (List Expr)
+parse src =
+  let p = validate (parse_all 400000 src (lex src)) in
+  elim p.1 [
+    _ ∷ _ ↦ none
+  | [] ↦ elim (to_expr src p.0) [
+      none ↦ none
+    | some e ↦ let t = spine e in cond (top_head t.0) (some (flat t.1)) none ] ]
+
+abbrev bad : List ir.Stmt → Bool
+bad [] = false
+bad (ir.unreachable ∷ _) = true
+bad (_ ∷ r) = bad r
+
+abbrev bad_body : List ir.CodeInfo → Bool
+bad_body [] = false
+bad_body (c ∷ cs) = bad c.code || bad_body cs
+
+abbrev pub assigned : State → List S.Event → List Text
+assigned s [] = []
+assigned s (S.means n x (S.variable r t) ∷ es) =
+  let rest = assigned s es in
+  cond (eqb n 2) (elim (find_cell r 0 s) [ some (some _) ↦ x ∷ rest | _ ↦ rest ]) rest
+assigned s (_ ∷ es) = assigned s es
+
+abbrev pub reserved : List S.Event → List Text
+reserved [] = []
+reserved (S.means n x a ∷ es) = cond (eqb n 2) (x ∷ reserved es) (reserved es)
+reserved (_ ∷ es) = reserved es
+
+abbrev pub start : State
+start = booted image unit []
+
+abbrev enter : Body → State → State
+enter b s = record s {
+  over = none;
+  tasks = [ (S.start 0, record {
+    stack = [ frame_of none b [] [] (len s.defs.events) ]; doing = S.statement; caught = [] }) ] }
+
+abbrev pub J : Judge
+J = judge image without_method
+
+pub data Result : Type 0 where
+  syntax : Result
+  lowering : Result
+  unsupported : Result
+  warning : Result
+  translation : Result
+  observed : Sight → Text → Text → Result
+
+abbrev pub Driver : Type 0
+Driver = State → Talk × State
+
+abbrev Done : Type 0
+Done = Gen → State → S.Val → Text → Text → Result
+
+abbrev pub file : Driver → Done → Gen → List Expr → State → S.Val → Text → Text → Result
+file run done g [] s v out err = done g s v out err
+file run done g (e ∷ es) s old out err =
+  let known = assigned s s.defs.events in
+  let names = reserved s.defs.events in
+  let next = stmt_gen known names g e in
+  let bs = stmt_bodies known names g 0 e in
+  elim (lower_stmt known names g 0 e) [
+    Err _ ↦ lowering
+  | Ok c ↦ cond (bad c.code || bad_body bs) unsupported
+    (elim (stmt_warns known e) [
+      _ ∷ _ ↦ warning
+    | [] ↦ elim (translate s bs c) [
+        none ↦ translation
+      | some (defined v, t) ↦ file run done next es t v out err
+      | some (thunk b, t) ↦
+          let r = run (enter b t) in
+          let (seen, a, z) = shows r in
+          let o = join out a in
+          let p = join err z in
+          elim r.1.over [
+            some (S.returned v) ↦ file run done next es r.1 v o p
+          | _ ↦ observed seen o p ] ] ]) ]
+
+abbrev pub program : Text → Driver → Result
+program src run = elim (parse src) [ none ↦ syntax | some xs ↦ file run (λ g s v out err. observed (ended came_back) out err) gen0 xs start unit [] [] ]
+
+abbrev pub from_text : Text → ℕ → Result
+from_text src fuel = program src (λ s. drive J host fuel ([], s))
+
+abbrev pub fast : Text → ℕ → Result
+fast src fuel = program src (λ s. early J host fuel ([], s))
+
+pub same_run : (src : Text) (fuel : ℕ) → from_text src fuel ≡ fast src fuel
+same_run src fuel = ap (program src) (fun_ext (λ s. early_is J host fuel ([], s)))
+
+-- A yardstick example has several separate inputs, all in the same Main.
+-- The display adapter belongs to the host library. An exception stops
+-- the test. We cannot yet render its message and continue at the next prompt.
+abbrev silent : Text → Bool
+silent [] = true
+silent (x ∷ xs) = cond (eqb x 32 || eqb x 10 || eqb x 9 || eqb x 13) (silent xs) (eqb x 59)
+
+abbrev display : S.Val → Body
+display v = record {
+  name = []; slots = []; nargs = 0; isva = false; statics = []; home = 2; file = []; lines = [];
+  code = [ S.eval (S.call [ S.global 2 (bytes "display_prompt"), S.lit v ]), S.return (S.ssa 1) ] }
+
+abbrev prompts : Driver → List Text → Gen → State → Text → Text → Result
+prompts run [] g s out err = observed (ended came_back) out err
+prompts run (src ∷ more) g s out err =
+  let next = prompts run more in
+  let done : Done = λ h t v a z.
+    cond (silent (reverse src) || same_val v unit) (next h t a z)
+      (let r = run (enter (display v) t) in
+       let (seen, o, p) = shows r in
+       elim seen [
+         ended came_back ↦ next h r.1 (join a o) (join z p)
+       | other ↦ observed other (join a o) (join z p) ]) in
+  elim (parse src) [ none ↦ syntax | some xs ↦ file run done g xs s unit out err ]
+
+abbrev pub session : List Text → Driver → Result
+session xs run = prompts run xs gen0 start [] []
+
+abbrev pub from_prompts : List Text → ℕ → Result
+from_prompts xs fuel = session xs (λ s. drive J host fuel ([], s))
+
+abbrev pub quick_prompts : List Text → ℕ → Result
+quick_prompts xs fuel = session xs (λ s. early J host fuel ([], s))
+
+pub same_session : (xs : List Text) (fuel : ℕ) → from_prompts xs fuel ≡ quick_prompts xs fuel
+same_session xs fuel = ap (session xs) (fun_ext (λ s. early_is J host fuel ([], s)))

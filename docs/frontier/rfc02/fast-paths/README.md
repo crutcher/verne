@@ -68,7 +68,7 @@ nice -n 19 ./check.sh --no-cache src
 wc -l src/*.antt *.ts
 ```
 
-We ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,798 declarations in 29 modules, zero with holes, and elaborated all 401 dependency modules.
+We ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,803 declarations in 29 modules, zero with holes, and elaborated all 401 dependency modules.
 
 Sample calls collect methods. The proofs use the images, never the lists of expected sample answers ([image.sh](image.sh#L4), `../definition/tools/export.jl:1229–1287` and [check.sh](check.sh#L7)). In each image Julia includes the checkout path in two comments about `detours`. `image.sh` makes just these paths relative, keeping the file and line. `check.sh` verifies the full files before building a fresh AnTT project.
 
@@ -82,7 +82,7 @@ The project links to the original definition and spec files, including Base, Int
 2. Split the effect of a checked primitive into a throw and a returned value. [Remainder](src/Remainder.antt), [Divide](src/Divide.antt) and [Modulo](src/Modulo.antt) prove this. For `ifelse`, split the condition inside the value. `Common.cut` resumes at that instruction. AnTT checks the step by reduction. Lift each equality through the remaining drive with `ap` and check both endings. This leaves the arithmetic guard and result to prove.
 3. [generate.ts](generate.ts#L15) reads IDs, emits the five links to the named calls and writes all three shift proofs from recipes and sample step counts. It does not discover where to split. [Counts](src/Counts.antt) proves the handling of negative counts through −2^63 and magnitudes ≥64. [Rounding](src/Rounding.antt) shares one fact between `fld` and `cld`. For positive a and b, one plus (a−1) ÷ b equals a ÷ b at a multiple and its successor otherwise. The adjusted dividend also passes the division guard.
 
-`string` is proved through [Sizes](src/Sizes.antt), [Width](src/Width.antt), [Table](src/Table.antt), [Writer](src/Writer.antt) and [Pairs](src/Pairs.antt). For nonzero inputs the bit length leaves two candidate widths. The proofs check 64 bit positions, 20 powers of ten and all 100 digit pairs. A table access takes 42 moves. The writer is unrolled for both signs at lengths 1 through 19, with the digits symbolic. The stores, including a minus sign overwriting a digit, are related to `Print.decimal_go`. Zero finishes separately in 1,384 moves (rc1 `base/intfuncs.jl:983–1018,1101–1112` and `crates/verne/base/specs/Print.antt:15–25`).
+`string` is proved through [Sizes](src/Sizes.antt), [Width](src/Width.antt), [Table](src/Table.antt), [Writer](src/Writer.antt) and [Pairs](src/Pairs.antt). For nonzero inputs the bit length leaves two candidate widths. The proofs check 64 bit positions, 20 powers of ten and all 100 digit pairs. A table access takes 42 moves. The writer is unrolled for both signs at lengths 1 through 19, with the digits symbolic. The stores, including a minus sign overwriting a digit, are related to `Print.decimal_go`. Zero finishes separately in 1,469 moves (rc1 `base/intfuncs.jl:983–1018,1101–1112` and `crates/verne/base/specs/Print.antt:15–25`).
 
 ## How lines are counted
 

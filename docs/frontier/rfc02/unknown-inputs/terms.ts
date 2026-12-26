@@ -18,11 +18,18 @@ export function parse(s: string): T {
     }
     return atom(t === "nil" ? "[]" : /^\d+$/.test(t) ? t : name(t));
   }
-  function expr(): T {
+  // A probe which uses division imports ◌/◌. The next result then
+  // prints '/' infix, even inside an otherwise prefix expression.
+  const precedence = new Map([["+", 1], ["-", 1], ["*", 2], ["/", 2], ["%", 2], ["^", 3]]);
+  function expr(min = 0): T {
     let f = one(); const args: T[] = [];
-    while (p < ts.length && ![")", "]", "|", "∷", "↦"].includes(ts[p]!)) args.push(one());
+    while (p < ts.length && !precedence.has(ts[p]!) && ![")", "]", "|", "∷", "↦"].includes(ts[p]!)) args.push(one());
     if (args.length) f = f.args.length ? { op: "apply", args: [f, ...args] } : { op: f.op, args };
-    if (ts[p] === "∷") { p++; f = { op: "∷", args: [f, expr()] }; }
+    while ((precedence.get(ts[p]!) ?? -1) >= min) {
+      const op = ts[p++]!;
+      f = { op: "◌" + op + "◌", args: [f, expr(precedence.get(op)! + (op === "^" ? 0 : 1))] };
+    }
+    if (!min && ts[p] === "∷") { p++; f = { op: "∷", args: [f, expr()] }; }
     return f;
   }
   return expr();
