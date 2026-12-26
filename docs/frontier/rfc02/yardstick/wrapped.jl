@@ -4,7 +4,7 @@ yardstick_shows(x) = (show(IOContext(stdout, :limit => true, :module => Main), M
 yardstick_fails(e) = (print("ERROR: "); showerror(stdout, e); println())
 let docs = @DOCS@,
     Serialization = Base.require(Base.PkgId(Base.UUID("9e88b42a-f829-5b0c-bbe9-9e923198166b"), "Serialization")),
-    inputs = Base.invokelatest(Serialization.deserialize, @PATH@)
+    inputs = Base.invokelatest(Main.Export.script_inputs, Serialization, @PATH@)
     step((kind, x)) = kind === :thunk ? :(ccall(:jl_eval_thunk, Any, (Any, Any, Cint), Main, $(QuoteNode(x)), 1)) : QuoteNode(x)
     function input((silent, steps))
         docs || return Expr(:block, map(step, steps)...)

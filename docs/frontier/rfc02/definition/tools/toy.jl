@@ -384,6 +384,12 @@ function foreign_call!(st, fr, s::Expr)
     roots = Any[value(fr, a) for a in s.args[6+n:end]]
     c = c_symbol(name)
     loan(:c_function, c)
+    # Runtime.antt handles jl_module_names only with all three flags clear.
+    # Under the yardstick's optional cutoff, stop before walking private
+    # bindings, which include the exporter's own live tables.
+    if c === :jl_module_names && haskey(ENV, "UNTIL_UNWRITTEN") && length(args) == 5 && any(!iszero, args[2:4])
+        throw(Unwritten("jl_module_names"))
+    end
     c in (:jl_module_names, :jl_module_exports_p) && push!(DIRECTORIES, args[1])
     # The row constructs this result type even when no Julia code looks up its name.
     c === :jl_matching_methods && push!(ASKED, (Core, :MethodMatch))

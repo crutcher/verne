@@ -737,7 +737,7 @@ function try_out!(p::Program)
             has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
         end
         # The toy only finds out what a program needs. If it ends otherwise than rc1, rc1's end still counts, and the program stays
-        p.note = p.stops_at != "" ? string("the definition stops at ", p.stops_at) : !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
+        p.note = p.stops_at != "" ? string("the toy stopped at ", p.stops_at) : !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
         ""
     catch e
         e isa Union{NoPlace,K.Stop} || rethrow()
@@ -746,13 +746,22 @@ function try_out!(p::Program)
 end
 
 """
-How each program that defines something ends in an rc1 of its own, where nobody has defined it yet: its name, and what `ending` says.
+How each program that defines something ends in an rc1 of its own, where nobody has defined it yet: by its name, what `ending` says, and what it
+wrote to the two streams.
 """
 function alone(file)
-    out = read(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 $(@__FILE__) --alone $file`, String)
-    Dict(Pair(split(l, '\t'; limit = 2)...) for l in split(out, '\n') if startswith(l, r"t\d+\t"))
+    # run_alone uses plain file descriptors. Its report can exceed the space
+    # in a nonblocking pipe, even when the toy only needs a short prefix.
+    out = mktemp() do _, io
+        run(pipeline(`$(Base.julia_cmd()) --startup-file=no --threads=1 $(@__FILE__) --alone $file`, stdout = io))
+        seekstart(io)
+        read(io, String)
+    end
+    Dict(name => (said, (hex2bytes(one), hex2bytes(two))) for (name, one, two, said) in
+        (split(l, '\t'; limit = 4) for l in split(out, '\n') if startswith(l, r"t\d+\t")))
 end
 ending((threw, x), wrote) = string(threw ? string("throws ", typeof(x)) : string("answers ", shown(x)), all(isempty, wrote) ? "" : string(", writes ", map(String ∘ copy, wrote)))
+startswith_bytes(all, start) = length(all) >= length(start) && view(all, eachindex(start)) == start
 tests(called = r"^t\d+$") = sort!([getglobal(Main, n) for n in names(Main; all = true) if occursin(called, String(n)) && hasmethod(getglobal(Main, n), Tuple{})];
     by = f -> which(f, Tuple{}).line)
 
@@ -819,7 +828,7 @@ function run_alone()
     yield()     # Julia's own tasks go first, since `natively` empties the queue
     for f in tests()
         ended, wrote = natively(Program(f))
-        println(nameof(f), '\t', ending(ended, wrote))
+        println(nameof(f), '\t', join(map(bytes2hex, wrote), '\t'), '\t', ending(ended, wrote))
     end
 end
 
@@ -846,13 +855,51 @@ end
 same(@nospecialize(a), @nospecialize(b)) =
     a isa Vector{Any} && b isa Vector{Any} ? length(a) == length(b) && all(i -> same(a[i], b[i]), eachindex(a)) : a === b
 
-"The names in the code of these programs' methods, and those that builtins were asked for. Of `Main` and of a module that a program file makes, all."
+include("setup.jl")
+const SETUP = Expr[]
+
+"A lowered statement may already refer to a package or a helper's type. Load it before reading that statement."
+function script_inputs(serialization, path)
+    open(path) do io
+        record = serialization.deserialize(io)
+        record isa Tuple && first(record) === :setup || return record
+        append!(SETUP, last(record))
+        ScriptSetup.load(deepcopy(SETUP))
+        Base.invokelatest(serialization.deserialize, io)
+    end
+end
+
+# A script runs just once. The image is written afterwards, so a mutable object
+# the script changed would otherwise be written with its final contents.
+function setup_roots()
+    roots = NAMES()
+    todo = Module[Main; OWN_MODULES; Base.loaded_modules_array()]
+    seen = Base.IdSet{Module}((Core, Base, @__MODULE__(), K.P))
+    while !isempty(todo)
+        m = pop!(todo)
+        m in seen && continue
+        push!(seen, m)
+        for n in names(m; all = true)
+            isdefinedglobal(m, n) || continue
+            x = getglobal(m, n)
+            x isa Module && parentmodule(x) === m && push!(todo, x)
+            x isa Union{Module,Symbol,Type,String} || isbits(x) || !writable(x) || push!(roots, (m, n))
+        end
+    end
+    collect(roots)
+end
+
+"The names the code mentions or asks for. A script with setup brings just its entry point and what it reaches."
 function names_in(programs)
     names = NAMES()
-    for m in (Main, OWN_MODULES...), n in Base.names(m; all = true)
-        startswith(string(n), "#") && continue      # the names of functions' types: only if somebody asks
-        has_value(m, n) && value_of(m, n) === @__MODULE__() && continue
-        (has_value(m, n) || is_declared(m, n)) && n !== nameof(m) && !(n in (:eval, :include)) && (!has_value(m, n) || writable(value_of(m, n))) && push!(names, (m, n))
+    if isempty(SETUP)
+        for m in (Main, OWN_MODULES...), n in Base.names(m; all = true)
+            startswith(string(n), "#") && continue      # the names of functions' types: only if somebody asks
+            has_value(m, n) && value_of(m, n) === @__MODULE__() && continue
+            (has_value(m, n) || is_declared(m, n)) && n !== nameof(m) && !(n in (:eval, :include)) && (!has_value(m, n) || writable(value_of(m, n))) && push!(names, (m, n))
+        end
+    else
+        push!(names, (Main, :t001))
     end
     for p in programs
         foreach(m -> union!(names, ran(m).mentions), p.trace.methods)
@@ -1276,17 +1323,22 @@ function batch(file, outdir)
     filter!(writable, Base.atexit_hooks)       # without the one that ends the profiler's own task
     begin_the_world()
     begin_with_the_known()
+    roots = isempty(SETUP) ? Tuple{Module,Symbol}[] : setup_roots()
+    before = snapshot(roots)
     foreach(programs) do p
         try_out!(p)
+        p.why == "" && !same(before, snapshot(roots)) && (p.why = "it changes a global from setup")
         p.why == "" && !p.ended[1] && !comparable(p.ended[2]) && (p.why = string("it answers an object, ", shown(p.ended[2])))
         p.why == "" && is_new(p.ended[1] || !(p.ended[2] isa Type) ? typeof(p.ended[2]) : p.ended[2]) && (p.why = "it ends with something of a type that it made")
     end
     if any(p -> p.defines, programs)
         endings = alone(file)
         for p in programs
-            said = get(endings, string(nameof(p.f)), "doesn't end")
-            p.defines && p.stops_at == "" && p.why == "" && said != ending(p.ended, p.wrote) && begin
-                note = string("the toy ", ending(p.ended, p.wrote), ", and rc1 ", said)
+            said, wrote = get(endings, string(nameof(p.f)), ("doesn't end", (UInt8[], UInt8[])))
+            # Where the toy stopped early, there is no end to compare. But what it wrote until then has to be how rc1 begins
+            agrees = p.stops_at == "" ? said == ending(p.ended, p.wrote) : all(map(startswith_bytes, wrote, p.wrote))
+            p.defines && p.why == "" && !agrees && begin
+                note = string("the toy ", p.stops_at == "" ? ending(p.ended, p.wrote) : string("writes ", map(String ∘ copy, p.wrote), " and stops at ", p.stops_at), ", and rc1 ", said)
                 haskey(ENV, "JUDGE_ANYWAY") ? (p.note = note) : (p.why = "not judged: " * note)      # for a caller that has rc1's own answer
             end
         end
@@ -1319,6 +1371,9 @@ function batch(file, outdir)
             println(io, "-- its answer, `throws` each that throws, with the exception, where a gap is what can't be compared, and `leavers` each that leaves, with its status. Then what it writes to the")
             println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
+            for x in SETUP
+                println(io, "-- Loaded by Julia before the run: ", escape_string(ScriptSetup.summary_of(x)))
+            end
             isempty(skipped) || println(io, "-- Programs that are left out:")
             foreach(l -> println(io, "--     ", l), reasons)
         end, function (io)

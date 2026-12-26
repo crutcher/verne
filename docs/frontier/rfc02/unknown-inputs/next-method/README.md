@@ -265,7 +265,8 @@ They do not measure a speedup of the emitted code.
   which rc1 itself found no method (`without_method`), and the test
   runner of the definition stops at any other. These theorems don't look at
   that list. **So a `MethodError` in a theorem counts only if rc1 raises it
-  too.** None of the four theorems has one.
+  too.** None of the four theorems has one. Of the older theorems only `LotAll`
+  names a `MethodError`, for `all(1, [1])`, and rc1 raises the same one there.
 
   A trial afterwards, outside the count: two more probes in each of the six
   files, `Base._throw_boundserror_indices([1], 2)` and `BoundsError([1], 2)`.
