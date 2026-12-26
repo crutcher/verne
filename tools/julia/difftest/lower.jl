@@ -141,6 +141,7 @@ function ir_stmt(s, m)
     s.head === :call && return ir_call(s.args[1], s.args[2:end], m)
     s.head === :(=) && return ir_operand(s.args[1], m) * " = " * ir_stmt(s.args[2], m)
     s.head === :latestworld && return "latestworld"
+    s.head === :static_parameter && return "static_parameter " * string(s.args[1])
     s.head === :new && return "new(" * join([ir_operand(a, m) for a in s.args], ", ") * ")"
     s.head === :isdefined && length(s.args) == 1 && s.args[1] isa Core.SlotNumber && return "isdefined " * ir_operand(s.args[1], m)
     ir_operand(s, m)

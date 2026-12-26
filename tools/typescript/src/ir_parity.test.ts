@@ -28,6 +28,12 @@ describe("reading", () => {
     expect(statement("declare_function f")).toEqual(statement("Core.define_method(Main, :f)"));
   });
 
+  test("a method's static parameters (#1236)", () => {
+    expect(statement("define_method f(%3) body #1")).toEqual(["define_method", ["g", "Main", "f"], [["ssa", 3]], []]);
+    expect(statement("define_method f(%3, %4) where {%1, %2} body #1")).toEqual(["define_method", ["g", "Main", "f"], [["ssa", 3], ["ssa", 4]], [["ssa", 1], ["ssa", 2]]]);
+    expect(statement("static_parameter 2")).toEqual(["static_parameter", 2]);
+  });
+
   test("Julia's exprs", () => {
     expect((statement("$(meta)(:nkw, Int64(0x1))") as V[])[0]).toBe("expr");
   });
