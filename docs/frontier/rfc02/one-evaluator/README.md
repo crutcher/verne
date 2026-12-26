@@ -197,6 +197,8 @@ cases. The work inside it is bounded by the native's own termination proof.
   [Events](gen/Events.antt) and [Imports](gen/Imports.antt).
   [Ground](terms/src/Ground.antt) proves that one bounded search for
   variables suffices to answer two different tests on closed types.
+  [Unions](terms/src/Unions.antt) proves the native right fold on lists
+  of up to 24 types. With a longer list the ordinary definition runs.
 * [Finish](gen/Finish.antt) supplies both programs to the [bridge](prefix/bridge/src/Closed.antt).
   [Replay](gen/Replay.antt) gives the concrete encodings and the exact
   recorded views. [Talk](gen/Talk.antt) proves the decoder inverts the
