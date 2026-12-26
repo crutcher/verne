@@ -21,6 +21,7 @@ from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.ast.specs use Lit, Span
+from Rattle.ast.specs use bool as l_bool
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
@@ -788,6 +789,64 @@ closure_case known env lf self at ps body st go = cond (has_static env) (closure
   | none ↦ closure_fin lf env self (r_bad, st)
 ])
 
+-- ---- Global declarations (#2525)
+--
+-- JuliaLowering 1.14 makes each `global x` a call of `Core.declare_global(Main, :x, false)`, and gives an
+-- assignment of a global `Core.declare_global(Main, :x, true)` first. Outside any method, a `global x`
+-- is declared where it stands (`res`'s `decl_global`); a top-level assignment's strong declaration is
+-- left out, since the assignment binds the name as it would (only a value that throws, or reads the
+-- name, could tell). A method's or a closure's body declares nothing when it runs: every `global x` in
+-- it, nested scopes and closures included, is declared before the definition (`hoist`), weakly, then
+-- strongly each global its body assigns. Declarations side by side commute, so their order there is
+-- free. Not yet as 1.14: a loop body's declarations, which 1.14 makes before the loop (#2589).
+
+-- `Core.declare_global(Main, :x, s)`: Main is read as `Main.Main`, a constant holding it (#2352).
+abbrev pub decl_call : List ℕ → Bool → Res
+decl_call x s = r_app (r_app (r_app (r_app (r_head Call) (r_core (bytes "declare_global"))) (global (bytes "Main"))) (r_quoted x)) (r_lit (l_bool s))
+
+-- Every name a tree declares `global`, in functions in it too.
+abbrev pub gdecls : Core → List (List ℕ)
+gdecls (c_app f a) = gdecls f ++ gdecls a
+gdecls (assign x sp v) = gdecls v
+gdecls (typed_decl x t) = gdecls t
+gdecls (decl_global x) = x ∷ []
+gdecls (scope k b) = gdecls b
+gdecls (let_in k x v b) = gdecls v ++ gdecls b
+gdecls (loop_for l it b) = gdecls it ++ gdecls b
+gdecls (c_seq a b) = gdecls a ++ gdecls b
+gdecls (c_ssa_let x a b) = gdecls a ++ gdecls b
+gdecls (destructure p sp v) = gdecls p ++ gdecls v
+gdecls (method f at ps b) = gdecls b
+gdecls (lambda self at ps b) = gdecls b
+gdecls other = []
+
+-- Every global a resolved tree assigns, in closures in it too. A destructuring's global targets aren't
+-- counted: their names stay weakly declared until it runs.
+abbrev pub gsets : Res → List (List ℕ)
+gsets (r_app f a) = gsets f ++ gsets a
+gsets (set_slot k v) = gsets v
+gsets (set_global x v) = gsets v ++ (x ∷ [])
+gsets (block ids b) = gsets b
+gsets (init k v b) = gsets v ++ gsets b
+gsets (loop l it b) = gsets it ++ gsets b
+gsets (r_seq a b) = gsets a ++ gsets b
+gsets (r_ssa_let x a b) = gsets a ++ gsets b
+gsets (r_destructure p v) = gsets v
+gsets (r_method f at ns ts b) = gsets b
+gsets (r_closure self at ns ts cs b) = gsets b
+gsets (r_more self a at ns ts cs b) = gsets b
+gsets other = []
+
+-- Each name's declaration, then `r`.
+abbrev pub decl_seq : List (List ℕ) → Bool → Res → Res
+decl_seq [] s r = r
+decl_seq (x ∷ xs) s r = r_seq (decl_call x s) (decl_seq xs s r)
+
+-- A definition's declarations before it, given the names its body declares, unless a method encloses it
+-- (whose own definition declares them).
+abbrev pub hoist : List Frame → List (List ℕ) → Res × State → Res × State
+hoist env ds r = cond (in_method env) r (decl_seq ds false (decl_seq (gsets r.0) true r.0), r.1)
+
 abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
 res known env h (c_lit l) st = (r_lit l, st)
 res known env h (ref x) st = (read env x, st)
@@ -805,7 +864,7 @@ res known env h (c_app f a) st =
   (r_app rf.0 ra.0, ra.1)
 res known env h (assign x sp v) st = let rv = res known env h v st in cond (is_static env x) (r_bad, fail rv.1 static_write) (write env x rv.0, rv.1)
 res known env h (decl_local x) st = (void, st)
-res known env h (decl_global x) st = (void, st)
+res known env h (decl_global x) st = (cond (in_method env) void (decl_call x false), st)
 res known env h (c_seq a b) st =
   let ra = res known env h a st in
   let rb = res known env h b ra.1 in
@@ -871,13 +930,13 @@ res known env h (method f at ps body) st = cond (at_top env) (elim (cond (eqb (l
   | some mo ↦
       let rb = res known (mo.0 ∷ env) true body mo.2 in
       let back : State = record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 } in
-      (r_method f at (State.names rb.1) mo.3 (block mo.1 rb.0), back)
+      hoist env (gdecls body) (r_method f at (State.names rb.1) mo.3 (block mo.1 rb.0), back)
   | none ↦ (r_bad, st)
 -- Below the top scope, a local function (#1578): its closure, which `f` takes; a call method (#1850)
 -- isn't supported there yet.
-]) (cond (eqb (length f) 0) (r_bad, st) (closure_case known env true f at ps body st (λ e s. res known e true body s)))
+]) (cond (eqb (length f) 0) (r_bad, st) (hoist env (gdecls body) (closure_case known env true f at ps body st (λ e s. res known e true body s))))
 -- An anonymous function (#1578).
-res known env h (lambda self at ps body) st = closure_case known env false self at ps body st (λ e s. res known e true body s)
+res known env h (lambda self at ps body) st = hoist env (gdecls body) (closure_case known env false self at ps body st (λ e s. res known e true body s))
 
 abbrev pub start : State
 start = record { names = []; warns = []; err = none }

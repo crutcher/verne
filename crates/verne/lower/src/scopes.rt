@@ -1066,6 +1066,120 @@ fn has_const(c: &Core) -> bool
     }
 }
 
+// ---- Global declarations (#2525)
+
+/// `Core.declare_global(Main, :x, s)`, Main read as `Main.Main` (`sc.decl_call`).
+fn decl_call(x: &[u8], s: bool) -> Res
+    ensures { result ≡ sc.decl_call x.now s }
+{
+    let callee = Res::App(Box::new((Res::Head(Head::Call), Res::CoreRef(b"declare_global".to_vec()))));
+    let m = Res::App(Box::new((callee, Res::Global(b"Main".to_vec()))));
+    let q = Res::App(Box::new((m, Res::Quoted(copy(x)))));
+    Res::App(Box::new((q, Res::Lit(Lit::Bool(s)))))
+}
+
+/// Every name a tree declares `global`, functions in it too, after `out` (`sc.gdecls`).
+fn gdecls(c: &Core, out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ sc.gdecls c.now }
+{
+    match c {
+        Core::App(p) => {
+            gdecls(&p.0, out);
+            gdecls(&p.1, out);
+        }
+        Core::Assign(_, _, v) => gdecls(v, out),
+        Core::TypedDecl(_, t) => gdecls(t, out),
+        Core::DeclGlobal(x) => out.push(copy(x)),
+        Core::Scope(_, b) => gdecls(b, out),
+        Core::LetIn(_, _, p) => {
+            gdecls(&p.0, out);
+            gdecls(&p.1, out);
+        }
+        Core::LoopFor(_, p) => {
+            gdecls(&p.0, out);
+            gdecls(&p.1, out);
+        }
+        Core::Seq(p) => {
+            gdecls(&p.0, out);
+            gdecls(&p.1, out);
+        }
+        Core::SsaLet(_, p) => {
+            gdecls(&p.0, out);
+            gdecls(&p.1, out);
+        }
+        Core::Destructure(p, _) => {
+            gdecls(&p.0, out);
+            gdecls(&p.1, out);
+        }
+        Core::Method(_, _, p) => gdecls(&p.1, out),
+        Core::Lambda(_, _, p) => gdecls(&p.1, out),
+        _ => {}
+    }
+}
+
+/// Every global a resolved tree assigns, closures in it too, after `out` (`sc.gsets`).
+fn gsets(r: &Res, out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ sc.gsets r.now }
+{
+    match r {
+        Res::App(p) => {
+            gsets(&p.0, out);
+            gsets(&p.1, out);
+        }
+        Res::SetSlot(_, v) => gsets(v, out),
+        Res::SetGlobal(x, v) => {
+            gsets(v, out);
+            out.push(copy(x));
+        }
+        Res::Block(_, b) => gsets(b, out),
+        Res::Init(_, p) => {
+            gsets(&p.0, out);
+            gsets(&p.1, out);
+        }
+        Res::Loop(_, p) => {
+            gsets(&p.0, out);
+            gsets(&p.1, out);
+        }
+        Res::Seq(p) => {
+            gsets(&p.0, out);
+            gsets(&p.1, out);
+        }
+        Res::SsaLet(_, p) => {
+            gsets(&p.0, out);
+            gsets(&p.1, out);
+        }
+        Res::Destructure(p) => gsets(&p.1, out),
+        Res::Method(_, _, _, _, b) => gsets(b, out),
+        Res::Closure(_, _, _, _, _, b) => gsets(b, out),
+        Res::More(_, _, _, _, _, p) => gsets(&p.1, out),
+        _ => {}
+    }
+}
+
+/// Each name's declaration, then `r` (`sc.decl_seq`).
+fn decl_seq(xs: &[Vec<u8>], s: bool, r: Res) -> Res
+    ensures { result ≡ sc.decl_seq xs.now s r }
+{
+    match xs.split_first() {
+        None => r,
+        Some((x, rest)) => Res::Seq(Box::new((decl_call(x, s), decl_seq(rest, s, r)))),
+    }
+}
+
+/// A definition's declarations before it, unless a method encloses it (`sc.hoist`).
+fn hoist(env: &[Frame], ds: Vec<Vec<u8>>, r: (Res, State)) -> (Res, State)
+    ensures { result ≡ sc.hoist env.now ds r }
+{
+    if in_method(env) {
+        return r;
+    }
+    let (rr, st) = r;
+    let mut sets: Vec<Vec<u8>> = Vec::new();
+    gsets(&rr, &mut sets);
+    let strong = decl_seq(&sets, true, rr);
+    (decl_seq(&ds, false, strong), st)
+}
+
 /// Whether a function in a tree declares a constant (`sc.fn_const`, #1867).
 fn fn_const(c: &Core) -> bool
     ensures { result ≡ sc.fn_const c.now }
@@ -1160,7 +1274,9 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             (write(env, x, rv), st1)
         }
         Core::DeclLocal(_) => (Res::Void, st),
-        Core::DeclGlobal(_) => (Res::Void, st),
+        Core::DeclGlobal(x) => {
+            if in_method(env) { (Res::Void, st) } else { (decl_call(&x, false), st) }
+        }
         Core::Seq(p) => {
             let (a, b) = *p;
             let (ra, st1) = res(known, env, h, a, st);
@@ -1280,7 +1396,10 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::Param(_, _) => (Res::Bad, st),
         Core::Lambda(f, at, p) => {
             let (ps, body) = *p;
-            closure_res(known, env, false, f, at, ps, body, st)
+            let mut ds: Vec<Vec<u8>> = Vec::new();
+            gdecls(&body, &mut ds);
+            let r = closure_res(known, env, false, f, at, ps, body, st);
+            hoist(env, ds, r)
         }
         Core::Method(f, at, p) => {
             if !at_top(env) {
@@ -1290,7 +1409,10 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 }
                 // A local function (#1578): its closure, which `f` takes.
                 let (ps, body) = *p;
-                return closure_res(known, env, true, f, at, ps, body, st);
+                let mut ds: Vec<Vec<u8>> = Vec::new();
+                gdecls(&body, &mut ds);
+                let r = closure_res(known, env, true, f, at, ps, body, st);
+                return hoist(env, ds, r);
             }
             let (ps, body) = *p;
             if let None = params(&ps) {
@@ -1301,11 +1423,14 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             match opened {
                 None => (Res::Bad, State { names: outer, warns: Vec::new(), err: None }),
                 Some((fr, ids, st1, ts)) => {
+                    let mut ds: Vec<Vec<u8>> = Vec::new();
+                    gdecls(&body, &mut ds);
                     env.insert(0, fr);
                     let (rb, st2) = res(known, env, true, body, st1);
                     env.remove(0);
                     let State { names, warns, err } = st2;
-                    (Res::Method(f, at, names, ts, Box::new(Res::Block(ids, Box::new(rb)))), State { names: outer, warns, err })
+                    let r = (Res::Method(f, at, names, ts, Box::new(Res::Block(ids, Box::new(rb)))), State { names: outer, warns, err });
+                    hoist(env, ds, r)
                 }
             }
         }
