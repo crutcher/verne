@@ -2,7 +2,7 @@
 // Read applications by arity, from right to left. No recursive descent.
 import {readFileSync} from "node:fs"
 
-const instructions = "lit ident left right seq fork lam call split fix prim attempt access".split(" ")
+const instructions = "lit ident left right seq fork lam call split fix prim attempt access applied closed".split(" ")
 const operations = "addN subN mulN divN modN powN maxN minN xorN andN orN logN cmpN".split(" ")
 export const natives = ["atIndex","atKey","firstInOp","textEq","fullPrefix","ownName","noRemovals","typeEq","valEq","appendOp"]
 const values = ["num","pair","clos"]
@@ -36,7 +36,7 @@ export class Graph {
         const s=token.split(".").at(-1)!
         const k=natives.indexOf(s), c=instructions.indexOf(s), v=values.indexOf(s), op=operations.indexOf(s)
         if(c>=0||v>=0) {
-          const args=(c>=0?["n","","","","CC","CC","C","","CC","C","o","kC","n"][c]:["n","VV","CV"][v])
+          const args=(c>=0?["n","","","","CC","CC","C","","CC","C","o","kC","n","CC","C"][c]:["n","VV","CV"][v])
           const row=[c>=0?c:v,...[...args].map(pop)].join(" ")
           stack.push(this.intern(c>=0?"C":"V",row))
         }else if(k>=0)stack.push({kind:"k",n:k})

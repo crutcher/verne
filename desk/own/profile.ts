@@ -29,7 +29,7 @@ function visit(i:number,who:number):[number,number] {
       }
     }
   }
-  const refs=({4:[1,2],5:[1,2],6:[1],8:[1,2],9:[1],11:[2]} as Record<number,number[]>)[op]??[]
+  const refs=({4:[1,2],5:[1,2],6:[1],8:[1,2],9:[1],11:[2],13:[1,2],14:[1]} as Record<number,number[]>)[op]??[]
   const words=code.code[i].split(" ")
   const stamp=words.slice()
   for(const j of refs){

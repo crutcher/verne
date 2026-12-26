@@ -36,6 +36,8 @@ Two references to one row share a node in memory.
    | `10 n` | Primitive number `n` |
    | `11 n i` | Try native number `n`, falling back to instruction `i` |
    | `12 n` | Read the variable under `n` later binders |
+   | `13 i j` | Evaluate a function and its argument, then invoke the function |
+   | `14 i` | Run a closed term with a zero environment |
 
    Primitive numbers 0 through 12 select Add, Sub, Mul, Div, Mod, Pow,
    Max, Min, Xor, And, Or, Log and Cmp in that order.
