@@ -233,11 +233,27 @@ function floatText(c: Choices): number[] {
 }
 
 /**
+ * A `Char`'s word for a `parse` line (kind 3, #2612 layer 3): a digit, a letter, the neighbours of `'0'`,
+ * `'9'`, `'A'`, `'Z'`, `'a'` and `'z'`, a wider character, a malformed one (`'\x80'`, `typemax(Char)`), or
+ * any ASCII character. Only words a decoded `Char` (or `typemax(Char)`) can have: Verne's `Char` is cut at its decoded width, so a malformed word such as `'9'` with
+ * trailing `0xff` bytes doesn't arise.
+ */
+function parseCharWord(c: Choices): bigint {
+  const k = c.draw(3);
+  if (k === 0n) return (0x30n + c.draw(9)) << 24n;
+  if (k === 1n) return (at([0x41n, 0x61n], c.draw(1)) + c.draw(25)) << 24n;
+  if (k === 2n) return at([0x2f000000n, 0x3a000000n, 0x40000000n, 0x5b000000n, 0x60000000n, 0x7b000000n, 0xc3a90000n, 0xd9a30000n, 0xefbc9100n, 0xf09f9880n, 0x80000000n, 0xc0000000n, 0xffffffffn], c.draw(12));
+  return c.draw(127n) << 24n;
+}
+
+/**
  * A `parse` line's text, as `str_arg` reads it (kind 2, a `String`; sometimes kind 5, the whole of it as a
  * `SubString`): pieces; or a type's bound (2^k, 2^k - 1, 2^k + 1 for the widths), signed sometimes,
- * spaced sometimes, in decimal or hex; or a long run of digits, to reach past 128 bits; or a float's text.
+ * spaced sometimes, in decimal or hex; or a long run of digits, to reach past 128 bits; or a float's text;
+ * or, sometimes, a `Char` (kind 3) instead.
  */
 export function genParseText(c: Choices): bigint {
+  if (c.draw(7) === 0n) return BigInt(`0x3${parseCharWord(c).toString(16).padStart(8, "0")}`);
   let bs: number[] = [];
   const k = c.draw(6);
   if (k >= 5n) {
