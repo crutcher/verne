@@ -1,7 +1,8 @@
 //! Modules the program made (#2353, layer 1): the table `Process.modules`, made by `new_module`, and the
 //! builtins that reflect on a module and assign through it, as Julia 1.14.0-rc1 answers them for
 //! `module M; module N; end; end`; and statements that read, assign and declare a user module's globals
-//! (layer 2: the IR's `Module::User(k)`).
+//! (layer 2: the IR's `Module::User(k)`); and `module … end` entered and left, with the statements that
+//! bind a name binding it in the current module (layer 3).
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
@@ -9,7 +10,7 @@ use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
 use crate::eval_ir::{eval_ir, Run};
-use crate::process::{find, new_module, start, BindingKind, Global, Process};
+use crate::process::{enter_module, find, leave_module, new_module, start, BindingKind, Global, Process};
 use crate::reflect::run_builtin;
 
 fn sym(n: &[u8]) -> Value {
@@ -232,6 +233,88 @@ fn runs_statements_in_user_modules() -> u8
         let mut s = Vec::new();
         s.push(declare_in(module(1, b"Base"), b"y", true));
         expect_that_pure!(log, run_in(s, with_m()).0, eq(Run::Finished(Outcome::Thrown(Exception::Refused(1503)))));
+        Ok(())
+    }).finish()
+}
+
+/// What a binding holds: 1 for a constant function, 2 for a constant type, 0 for anything else.
+fn held_kind(k: Option<BindingKind>) -> u8 {
+    match k {
+        Some(BindingKind::Constant(Value::Function(_, _))) => 1,
+        Some(BindingKind::Constant(Value::Type(_, _))) => 2,
+        _ => 0,
+    }
+}
+
+/// A statement's code alone, run in `p`.
+fn run_one(s: Stmt, p: Process) -> (Run, Process) {
+    let mut v = Vec::new();
+    v.push(s);
+    run_in(v, p)
+}
+
+/// `module … end` entered and left, as rc1 runs `module A; module B; end; end`: each module is made under
+/// the current one, its name bound there as a constant to it, and the statements that follow run in it
+/// until it is left. Its name over a global assigned before is rc1's error, naming the module it is in
+/// (`cannot declare Main.A.g constant; …`), and over a constant it replaces it, as a second `module A`
+/// does. Then `const`, a function and an abstract type bind their names in the current module, not
+/// Main; and `global x::T` there is refused (R1508).
+#[test]
+#[partial]
+fn binds_in_the_current_module() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut p = start();
+        expect_that_pure!(log, enter_module(&mut p, b"A"), eq(None));
+        expect_that_pure!(log, p.current, eq(3));
+        expect_that_pure!(log, find(&p.globals, b"A"), eq(Some(BindingKind::Constant(module(3, b"Main.A")))));
+        expect_that_pure!(log, enter_module(&mut p, b"B"), eq(None));
+        expect_that_pure!(log, p.current, eq(4));
+        expect_that_pure!(log, user_find(&p, 0, b"B"), eq(Some(BindingKind::Constant(module(4, b"Main.A.B")))));
+        expect_that_pure!(log, find(&p.globals, b"B"), eq(None));
+        leave_module(&mut p);
+        expect_that_pure!(log, p.current, eq(3));
+        leave_module(&mut p);
+        expect_that_pure!(log, p.current, eq(0));
+        leave_module(&mut p);
+        expect_that_pure!(log, p.current, eq(0));
+
+        // A second `module A` replaces the first.
+        expect_that_pure!(log, enter_module(&mut p, b"A"), eq(None));
+        expect_that_pure!(log, p.current, eq(5));
+        expect_that_pure!(log, find(&p.globals, b"A"), eq(Some(BindingKind::Constant(module(5, b"Main.A")))));
+
+        // Over a global assigned before: rc1's error, naming the module it is in; nothing made.
+        let mut q = with_m();
+        q.current = 3;
+        let (_, mut q) = run_one(set(b"g", Value::Int(1)), q);
+        let e = Exception::ErrorException(b"cannot declare Main.M.g constant; it was already declared global".to_vec());
+        expect_that_pure!(log, enter_module(&mut q, b"g"), eq(Some(e)));
+        expect_that_pure!(log, q.modules.len(), eq(1));
+        expect_that_pure!(log, q.current, eq(3));
+        let r = start();
+        let (_, mut r) = run_one(Stmt::Assign(Target::ToGlobal(Module::Main, b"g".to_vec()), Rhs::Atom(Operand::Literal(Value::Int(1)))), r);
+        let e = Exception::ErrorException(b"cannot declare Main.g constant; it was already declared global".to_vec());
+        expect_that_pure!(log, enter_module(&mut r, b"g"), eq(Some(e)));
+
+        // `const c = 4`, `f() = …`'s declaration and `abstract type T end` in M bind there.
+        let mut q = with_m();
+        q.current = 3;
+        let (_, q) = run_one(Stmt::DeclareConst(b"c".to_vec(), Operand::Literal(Value::Int(4))), q);
+        expect_that_pure!(log, user_find(&q, 0, b"c"), eq(Some(BindingKind::Constant(Value::Int(4)))));
+        expect_that_pure!(log, find(&q.globals, b"c"), eq(None));
+        let (_, q) = run_one(Stmt::DeclareFunction(b"f".to_vec()), q);
+        expect_that_pure!(log, held_kind(user_find(&q, 0, b"f")), eq(1));
+        expect_that_pure!(log, find(&q.globals, b"f"), eq(None));
+        let (_, q) = run_one(Stmt::DeclareType(b"T".to_vec(), Operand::Global(Module::Base, b"Any".to_vec())), q);
+        expect_that_pure!(log, held_kind(user_find(&q, 0, b"T")), eq(2));
+        expect_that_pure!(log, find(&q.globals, b"T"), eq(None));
+        let (r2, _) = run_one(Stmt::DeclareGlobal(b"y".to_vec(), Operand::Global(Module::Base, b"Int64".to_vec())), q);
+        expect_that_pure!(log, r2, eq(Run::Finished(Outcome::Thrown(Exception::Refused(1508)))));
         Ok(())
     }).finish()
 }

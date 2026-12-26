@@ -14,7 +14,7 @@ use crate::closest::closest;
 use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
-use crate::process::{assign, assign_error, assignable, const_error, constable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
+use crate::process::{assign, assign_error, assignable, constable, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
 use dispatch::{dispatch_cached, new_cache, static_params, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::lookup_tuple;
@@ -388,6 +388,7 @@ fn empty_process() -> Process {
         heap: Vec::new(),
         naming: crate::process::Gen { counter: 0, reserved: Vec::new() },
         modules: Vec::new(),
+        current: 0,
     }
 }
 
@@ -841,11 +842,11 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
     if (n >= 4294967296) | (m.process.defs.world >= 18446744073709551615) {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let k = find(&m.process.globals, f);
+    let k = crate::process::cur_find(&m.process, f);
     match define::binding_case(&k) {
         0 => {
             define::declare(&mut m.process.defs, f);
-            define_const(&mut m.process.globals, f, Value::Function(n as u32, f.to_vec()));
+            crate::process::cur_define_const(&mut m.process, f, Value::Function(n as u32, f.to_vec()));
             Stepped::Done(Control::Next)
         }
         1 => Stepped::Done(Control::Next),
@@ -889,7 +890,7 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
         };
         return define_typed(&vs, b, va, m);
     }
-    let k = find(&m.process.globals, f);
+    let k = crate::process::cur_find(&m.process, f);
     let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
         return Stepped::Fail(Exception::Unsupported)
     };
@@ -1104,7 +1105,7 @@ fn new_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
     }
     let mut shown: Vec<u8> = Vec::new();
     push_decl_name(&mut shown, t);
-    define_const(&mut m.process.globals, t, base::values::stage_type(k as u32, shown));
+    crate::process::cur_define_const(&mut m.process, t, base::values::stage_type(k as u32, shown));
     Stepped::Done(Control::Next)
 }
 
@@ -1113,7 +1114,7 @@ fn declared_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declared_type t.now dc m.old).0 }
     ensures { m.new ≡ (spec.declared_type t.now dc m.old).1 }
 {
-    let k = find(&m.process.globals, t);
+    let k = crate::process::cur_find(&m.process, t);
     if define::bound_to(&m.process.defs.store, &m.process.defs.decls, &dc, &k) {
         return Stepped::Done(Control::Next);
     }
@@ -1145,6 +1146,9 @@ fn declare_global_v(x: &[u8], t: &Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_global_v x.now t.now m.old).0 }
     ensures { m.new ≡ (spec.declare_global_v x.now t.now m.old).1 }
 {
+    if m.process.current != 0 {
+        return Stepped::Fail(Exception::Refused(1508));
+    }
     go_on(crate::reflect::declare_global_t(x, t, &mut m.process))
 }
 
@@ -1153,12 +1157,12 @@ fn declare_const_v(x: &[u8], v: Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_const_v x.now v m.old).0 }
     ensures { m.new ≡ (spec.declare_const_v x.now v m.old).1 }
 {
-    let k = find(&m.process.globals, x);
+    let k = crate::process::cur_find(&m.process, x);
     if constable(&k) {
-        define_const(&mut m.process.globals, x, v);
+        crate::process::cur_define_const(&mut m.process, x, v);
         Stepped::Done(Control::Next)
     } else {
-        Stepped::Fail(const_error(x, &k))
+        Stepped::Fail(crate::process::cur_const_error(x, &k, &m.process))
     }
 }
 
@@ -1198,13 +1202,13 @@ fn declare_param_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value], 
     ensures { result ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now m.old).0 }
     ensures { m.new ≡ (spec.declare_param_v t.now mu fs.now v.now vs.now ps.now m.old).1 }
 {
-    let k = find(&m.process.globals, t);
+    let k = crate::process::cur_find(&m.process, t);
     if !crate::params::name_free(&k) {
         return Stepped::Fail(Exception::Unsupported);
     }
     match crate::params::declare_params(t, mu, fs, v, vs, ps, &mut m.process.defs) {
         Outcome::Ok(w) => {
-            define_const(&mut m.process.globals, t, w);
+            crate::process::cur_define_const(&mut m.process, t, w);
             Stepped::Done(Control::Next)
         }
         Outcome::Thrown(e) => Stepped::Fail(e),
@@ -1294,16 +1298,16 @@ fn filled(x: Value, k: usize, hs: Vec<u32>, m: &mut Machine) -> Stepped
         return Stepped::Fail(Exception::Unsupported);
     }
     let t = m.process.defs.decls[k].name.clone();
-    let b = find(&m.process.globals, &t);
+    let b = crate::process::cur_find(&m.process, &t);
     if !define::type_bindable(&b) {
         return Stepped::Fail(Exception::Unsupported);
     }
     let keep = define::redefined(&m.process.defs.store, &m.process.defs.decls, k, &hs, &b);
+    if !keep {
+        crate::process::cur_define_const(&mut m.process, &t, x);
+    }
     m.process.defs.decls[k].ftypes = hs;
     m.process.defs.cache = new_cache();
-    if !keep {
-        define_const(&mut m.process.globals, &t, x);
-    }
     Stepped::Done(Control::Next)
 }
 

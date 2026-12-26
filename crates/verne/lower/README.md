@@ -744,6 +744,16 @@ decision, if it is kept, or else to the gaps, with its issue.
   line is one child), for `julia FILE`'s `in expression starting at FILE:LINE`; `lemmas/RunAt.antt`
   proves its ending and process `run_program`'s (`run_program_at-run`, exported for the CLI). Three planted bugs were
   refused (a stop numbered 0, the count from 0, a false `flat-parts`); a test checks four programs.
+- **`module n … end`** (#2353, layer 3): a top-level child's statements are opened (`rn.open_go`,
+  `run::opened`): a module block becomes entering `n` (its head over `true` and `n`), its body's
+  statements, then leaving (its head alone). `begin_one` does a marker by eval's `enter_module` and
+  `leave_module`, which set the process's `current` module, and then runs `nothing`. Other statements are
+  lowered against the current module's bindings (`rn.here`), and their code and bodies are made the module's
+  (`homes::home_ci`, `specs/Homes.antt`: Main's globals become `Module::User(k)`, and `declare_global`'s
+  module is the module itself). `lemmas/Modules.antt` proves that a statement that isn't a module block
+  opens to itself, is no marker, and with no user modules runs as before (`run_one-main`), so the M4
+  agreement (`proofs/Front.antt`) holds for the statements it covers. The conformance programs
+  `module_block.jl` and `module_globals.jl` agree with Julia 1.14.
 - **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every other
   syntax error of its statement, as JuliaLowering does; a call whose keyword names repeat is marked
   but kept, so an `&` in it is still found. Four planted bugs were refused. 15 hand-picked programs
