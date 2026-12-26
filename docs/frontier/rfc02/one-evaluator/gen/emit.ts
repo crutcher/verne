@@ -116,6 +116,8 @@ const wrappers = new Map([
   [j("Lists.same"), "T.quick"],
   [j("Lists.upto"), "U.quick A"],
   [j("Globals.own"), "E.quick"],
+  [j("Globals.used_by"), "Imports.used"],
+  [j("Globals.exported"), "Imports.exportsName"],
   [j("Choice.removed"), "E.deletions"],
   [j("Types.same_ty"), "B.quick"],
   [j("Types.same_val"), "N.val"],
@@ -225,7 +227,7 @@ function headerFor() {
   return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl, ◌∙◌",
     "from terms.Term use Term, app, lam, pop, top, link, hold, force, delayT, arr, prod, natT, unitT, Ty, El, mean",
     "from terms.Small use boolT, refT, listT, optionT, sideT, orderT",
-    "use terms.Cells as Cells","use terms.Memo as Y","use own.Sift as G","use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
+    "use terms.Cells as Cells","use terms.Memo as Y","use own.Sift as G","use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use own.Imports as Imports","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
     "use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
     "from std.List use [], ◌∷◌, ◌++◌","from std.Bool use false, true, ◌&&◌, ◌||◌",
     "from julia.Verbs use ◌>>=◌, ◌>>◌"].join("\n")
