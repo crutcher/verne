@@ -305,15 +305,15 @@ PY
   fi
 
   # What every crate's comparison also rests on: the pin (the version and its flags), and what the
-  # engine and difftest.py import.
-  imported='tools/reference_julia(_flags)?|tools/typescript/lib/(toolkit|output)\.ts|tools/python/(toolkit|crate_dirs)\.py'
+  # engine imports.
+  imported='tools/reference_julia(_flags)?|tools/typescript/lib/(toolkit|output|crate_dirs)\.ts'
   if have_julia; then
-    # The engine (difftest.ts, over lib/pipes.ts), the generators (difftest_gens, over jtree.py, served
-    # by difftest_cases.py; and lib/difftest_gens, a crate's at a time, #1971), and what the drivers or
-    # the oracles share, test every crate; an oracle's own table, or a crate's generators, its crate.
-    shared='tools/typescript/src/difftest\.ts|tools/typescript/lib/(pipes|pyrandom)\.ts|tools/typescript/lib/difftest_gens/(common|index)\.ts|tools/python/(difftest|difftest_cases|jtree)\.py|tools/python/difftest_gens/(common|__init__)\.py|tools/julia/difftest/(oracle|programs|specificity)\.jl'
+    # The engine (difftest.ts, over lib/pipes.ts), the generators (lib/difftest_gens, over lib/jtree.ts;
+    # all TypeScript's since #1995), and what the drivers or the oracles share, test every crate; an
+    # oracle's own table, or a crate's generators, its crate.
+    shared='tools/typescript/src/difftest\.ts|tools/typescript/lib/(pipes|pyrandom|jtree)\.ts|tools/typescript/lib/difftest_gens/(common|index)\.ts|tools/julia/difftest/(oracle|programs|specificity)\.jl'
     for crate in $(bun tools/typescript/src/difftest.ts --crates); do
-      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/python/difftest_gens/$crate\.py\$|tools/typescript/lib/difftest_gens/$crate\.ts\$|($shared|$imported)\$)"; then
+      if echo "$changed" | grep -qE "^($(bun tools/typescript/src/crate_dirs.ts "$crate")/|tests/drivers/$crate/|tests/driver/|tools/julia/difftest/$crate\.jl\$|tools/typescript/lib/difftest_gens/$crate\.ts\$|($shared|$imported)\$)"; then
         step "A short comparison of $crate with Julia $reference_julia"
         bun tools/typescript/src/difftest.ts "$crate" --fuzz 500 --seed 1 || fail "$crate differs from Julia"
       fi

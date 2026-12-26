@@ -9,8 +9,8 @@ couldn't be given one (#1068). It doesn't depend on `lower`, so `lower`'s tests 
 **Use it when** a property test needs a Julia program, statement or expression of the subsets `lower`
 handles.
 
-**Not for** the differential tests' programs, which `tools/python/difftest.py` generates in Python
-(the two grammars are kept apart for now: #605).
+**Not for** the differential tests' programs, which `tools/typescript/lib/difftest_gens/` generates in
+TypeScript (the two grammars are kept apart for now: #605).
 
 ## What it offers
 

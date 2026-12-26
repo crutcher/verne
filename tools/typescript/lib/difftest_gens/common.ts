@@ -1,19 +1,20 @@
 /**
  * What more than one crate's difftest generators use, in TypeScript (#1971; the port of
- * `tools/python/difftest_gens/common.py`, a piece at a time): the stream of choices, and the operand
- * generators the ported crates reach.
+ * `tools/python/difftest_gens/common.py`, finished in #1995, when the Python copy went): the stream of
+ * choices, and the operand generators the crates reach.
  *
- * **The rule of the port.** Each function here is its Python namesake's draw for draw: the same calls
- * of `draw`, in the same order, with the same bounds, so a stream makes the same value on both sides
- * and a seed the same cases. While another crate's Python generators still use a function, both copies
- * stay, and `difftest_gens.test.ts` holds them equal through the case server's `gen` request.
+ * **The rule of the port.** Each function here was its Python namesake's draw for draw: the same calls
+ * of `draw`, in the same order, with the same bounds, so a stream made the same value on both sides
+ * and a seed the same cases. `difftest_gens.test.ts` keeps each generator in `GENERATORS` to what the
+ * Python copy drew at two seeds (`difftest_gens_testdata/common_gen.txt`, digests), so a change to a
+ * draw shows; a deliberate one rewrites that file.
  *
  * Values are bigints: a choice can be up to 2^64 - 1, and an operand any size.
  */
 import { atom, COMPARISON, type Filler, Node, PREFIX, source, template, type Tree } from "../jtree.ts";
 import { PyRandom } from "../pyrandom.ts";
 
-/** The stream of choices of one case: drawn at random, or replayed from a stream given (`difftest.py`'s `Choices`). */
+/** The stream of choices of one case: drawn at random, or replayed from a stream given (Python's `Choices`, before #1995). */
 export class Choices {
   /** The most choices a case takes; past it every draw is 0. The same as `crates/rattle/check`'s. */
   static readonly LIMIT = 8192;
@@ -479,6 +480,12 @@ export function genSourceText(c: Choices): bigint {
 const d = (c: Choices, top: number): number => Number(c.draw(top));
 
 /**
+ * Where tests see each program's tree before it is printed (`difftest_programs.test.ts`): `watch.tree`,
+ * when set, is called with it. Unset, it costs nothing and changes no draw.
+ */
+export const watch: { tree: ((tree: Tree) => void) | null } = { tree: null };
+
+/**
  * The program of these statements, printed: each on a line of its own, or after a `;`. A docstring
  * (#2076) always starts a line, which is where Julia reads one.
  */
@@ -491,6 +498,7 @@ export function program(c: Choices, statements: Tree[]): bigint {
     else lines.push([s]);
   }
   const tree = new Node("toplevel", lines.map((x) => (x.length === 1 ? (x[0] as Tree) : new Node("toplevel-;", x))));
+  watch.tree?.(tree);
   return bytesInt(Buffer.from(source(tree, (top) => d(c, top)), "utf8"));
 }
 
@@ -1970,7 +1978,7 @@ export function genDefRunProgram(c: Choices): bigint {
   return program(c, [...statements, atom("nothing")]);
 }
 
-/** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
+/** The common generators, by the names operations use. */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
   nat: genNat,
@@ -1980,19 +1988,17 @@ export const GENERATORS: Record<string, Generator> = {
   f64any: genF64Any,
   floatlit: genFloatLiteral,
   source: genSourceText,
-  // ast's generators use these too (in Python); registered here since syntax.py went (#1983), so the case
-  // server's `gen` check keeps them equal to common.py's.
+  // ast's generators use these too; registered here since syntax.py went (#1983), and pinned with the rest.
   esctext: genEscapeText,
   charlit: genCharLiteral,
   chartext: genCharText,
-  // Also eval's (through genF64Print and genIntNear); registered here while Python's copies stay, where the `gen` check reaches them.
+  // Also eval's (through genF64Print and genIntNear).
   f64bits: genF64Bits,
   intnear: genIntNear,
   f64print: genF64Print,
-  // check_coverage.ts and difftest_test.py's ProgramsTest use M4's programs too (the latter in Python), so they are
-  // common's on both sides since eval.py went (#1989).
+  // check_coverage.ts and difftest_programs.test.ts use M4's programs too, so they are common's (#1989).
   m4prog: genM4Program,
-  // ast's programs (#1990), registered in common's table on both sides, so the `gen` check holds each to its Python copy.
+  // ast's programs (#1990), registered here so that their pins hold them.
   m4expr: genM4Expr,
   m5prog: genM5Program,
   defprog: genDefProgram,
@@ -2000,7 +2006,7 @@ export const GENERATORS: Record<string, Generator> = {
   callprog: genCallProgram,
   nameprog: genNameProgram,
   genprog: genGenProgram,
-  // lower's programs (#1995), registered in common's table on both sides, as Python has them.
+  // lower's programs (#1995), and difftest_programs.test.ts's.
   m5run: genM5RunProgram,
   defrun: genDefRunProgram,
   base: genBase,

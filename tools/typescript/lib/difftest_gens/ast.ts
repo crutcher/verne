@@ -2,7 +2,7 @@
  * ast's difftest generators and operations (#1990; ported from `tools/python/difftest_gens/ast.py`):
  * what only ast's operations reach, then `GENERATORS` and `CRATE`, one entry a line. The program
  * generators it mixes (definitions, arguments, calls, names, generators, M5's statements) are
- * `common.ts`'s, as they are `common.py`'s in Python.
+ * `common.ts`'s.
  */
 import { cratePath } from "../crate_dirs.ts";
 import {

@@ -65,6 +65,6 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
 - **Unproved,** and tested only through the differential test.
 - **The oracle,** [`tools/julia/difftest/eval.jl`](../../../../tools/julia/difftest/eval.jl), looks each name up in
   Julia's `Base`. It calls the function on the values as a tuple, and captures what it prints.
-- **The operation tables:** `tools/python/difftest_test.py` checks that this driver's operations are those
-  of `difftest.py` and of `eval.jl`. The names are listed twice, in `eval.jl`'s `NAMES` and the
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that this driver's
+  operations are those of `tools/typescript/lib/difftest_gens/eval.ts` and of `eval.jl`. The names are listed twice, in `eval.jl`'s `NAMES` and the
   driver's `name`; a mismatch shows up as differences in the test.

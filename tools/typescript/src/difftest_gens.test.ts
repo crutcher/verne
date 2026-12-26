@@ -15,7 +15,7 @@ const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
 const stream = (text: string) => (text ? text.split(" ").map((w) => BigInt(`0x${w}`)) : []);
 const hex = (s: bigint[]) => s.map((v) => v.toString(16)).join(" ");
 
-// Driver operations that difftest doesn't run (difftest_test.py's NOT_DIFFTESTED, for the ported crates).
+// Driver operations that difftest doesn't run.
 // `unicode`'s `runs` is tools/shell/unicode_check.sh's, which compares every code point (#1452); lower's
 // `ir` is ir_parity.ts's (#368), and `premises` checks the store premises a run leaves (#1313), with no oracle.
 const NOT_DIFFTESTED: Record<string, string[]> = { unicode: ["runs"], lower: ["premises", "ir"] };
@@ -54,7 +54,8 @@ describe("tables", () => {
 
 describe("draws", () => {
   test("each ported crate's cases are the ones Python made at seed 1", () => {
-    // The first 100 cases of `difftest_cases.py CRATE`'s `fuzz 100 1`, before CRATE.py went.
+    // The first 100 cases of `difftest_cases.py CRATE`'s `fuzz 100 1`, before CRATE.py went (and with
+    // it, #1995, the case server).
     for (const [crate, spec] of Object.entries(CRATES)) {
       const want = read(`tools/typescript/src/difftest_gens_testdata/${crate}_seed1.txt`).trimEnd().split("\n");
       const ops = Object.keys(spec.ops).sort();
@@ -68,27 +69,23 @@ describe("draws", () => {
     }
   });
 
-  test("the common generators draw as their Python copies do", async () => {
-    // Through the case server's `gen`, for each generator Python still has.
-    const names = Object.keys(COMMON);
-    const requests = names.flatMap((n) => [`gen ${n} 300 1`, `gen ${n} 300 7`]);
-    const server = Bun.spawn(["python3", join(ROOT, "tools/python/difftest_cases.py"), "lower"], { stdin: "pipe", stdout: "pipe" });
-    server.stdin.write(`${requests.join("\n")}\nend\n`);
-    void server.stdin.end();
-    const out = (await new Response(server.stdout).text()).trimEnd().split("\n");
-    expect(out.pop()).toBe("end");
-    const want: string[] = [];
-    for (const n of names) {
-      for (const seed of [1n, 7n]) {
-        const rng = new PyRandom(seed);
-        for (let i = 0; i < 300; i++) {
-          const c = new Choices(null, rng);
-          const v = (COMMON[n] as (c: Choices) => bigint)(c);
-          want.push(`${v.toString(16)}\t${hex(c.made)}`);
-        }
+  test("the common generators draw as their Python copies did", () => {
+    // Each generator's first 300 values and streams at seeds 1 and 7, a line each (`VALUE\tSTREAM`, in
+    // hex), hashed: digests of what `difftest_cases.py`'s `gen NAME 300 SEED` printed before Python's
+    // generators went (#1995).
+    const pinned = read("tools/typescript/src/difftest_gens_testdata/common_gen.txt").trimEnd().split("\n");
+    expect(pinned.map((row) => row.split(" ")[0]).filter((n, i, all) => all.indexOf(n) === i)).toEqual(Object.keys(COMMON));
+    for (const row of pinned) {
+      const [name, seed, count, digest] = row.split(" ") as [string, string, string, string];
+      const rng = new PyRandom(BigInt(seed));
+      let text = "";
+      for (let i = 0; i < Number(count); i++) {
+        const c = new Choices(null, rng);
+        const v = (COMMON[name] as (c: Choices) => bigint)(c);
+        text += `${v.toString(16)}\t${hex(c.made)}\n`;
       }
+      expect(new Bun.CryptoHasher("sha256").update(text).digest("hex"), `${name} at seed ${seed}`).toBe(digest);
     }
-    expect(out).toEqual(want);
   });
 
   test("a program keeps its leading zeros", () => {

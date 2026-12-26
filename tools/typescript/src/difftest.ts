@@ -30,12 +30,9 @@
  * something else.
  *
  * This file is the engine: running the driver and Julia, comparing, shrinking, the command. The
- * generators are moving to TypeScript a crate at a time: a ported crate's are in `lib/difftest_gens/`
- * (#1971), and the engine makes its cases itself; the rest are Python's
- * (`tools/python/difftest_gens/`, a module for each crate), and `tools/python/difftest_cases.py` serves
- * the cases they make: one process a run, asked for the generated cases (`fuzz N SEED`) and for the
- * case each stream makes (`make`, for `--replay` and shrinking). To a case, the engine is its
- * operation line.
+ * generators are `lib/difftest_gens/`'s, a module for each crate (#1971; all ported from Python's, the
+ * last in #1995), and the engine asks them for the generated cases (`fuzz N SEED`) and for the case
+ * each stream makes (`make`, for `--replay` and shrinking). To a case, the engine is its operation line.
  *
  * `--reuse` (#2253, `lib/reuse.ts`): a run's verdict is a function of the case lines it sends, the
  * driver binary, the oracle and the engine, so a pass is recorded under the hash of those (`reuseKey`),
@@ -102,26 +99,19 @@ export interface Case {
 
 export const showStream = (stream: bigint[]) => stream.map(hex).join(" ");
 
-const readStream = (text: string) => pySplit(text).map((w) => pyInt(w, 16));
-
 /** A case's operation: its line's first word. */
 const opOf = (line: string) => line.split(" ")[0] ?? "";
 
-/** The crates, as `difftest_cases.py --crates` lists them. */
+/** A crate's driver and operations. */
 export interface Crate {
   driver: string;
   binary: string;
   ops: string[];
 }
 
-const CASES = join(ROOT, "tools/python/difftest_cases.py");
-
-/** Every crate's driver and operations, from the generators' side. */
+/** Every crate's driver and operations, from its module in `lib/difftest_gens/`. */
 export function crates(): Record<string, Crate> {
-  const done = Bun.spawnSync(["python3", CASES, "--crates"], { stderr: "inherit" });
-  if (done.exitCode !== 0) fail("error: tools/python/difftest_cases.py --crates failed");
-  const table = JSON.parse(pyText(done.stdout)) as Record<string, Crate>;
-  // The crates whose generators are TypeScript's (#1971): their cases are made here.
+  const table: Record<string, Crate> = {};
   for (const [name, spec] of Object.entries(TS_CRATES)) table[name] = { driver: spec.driver, binary: spec.binary, ops: Object.keys(spec.ops).sort(byCodePoint) };
   return table;
 }
@@ -151,7 +141,7 @@ export function reuseKey(crate: string, spec: Crate, regressions: string[], gene
     .text("bun", Bun.version);
 }
 
-/** A process that answers batches of lines with a line `end` after each answer (`difftest_cases.py`, `oracle.jl`). */
+/** A process that answers batches of lines with a line `end` after each answer (`oracle.jl`). */
 class Server {
   readonly proc: Bun.Subprocess<"pipe", "pipe", "inherit">;
   readonly readline: () => Promise<string>;
@@ -171,38 +161,20 @@ class Server {
   }
 }
 
-/** The generators, in `difftest_cases.py`: started when the run first needs a case. */
+/** A crate's generators (`lib/difftest_gens/`), asked as the Python case server was (#1948). */
 export class Generators {
-  private server: Server | null = null;
-
   constructor(
     readonly crate: string,
     readonly only: string[],
   ) {}
 
-  /** The crate's generators, where they are TypeScript's (`lib/difftest_gens/`); else the case server makes its cases. */
-  private get local(): TsCrate | undefined {
-    return TS_CRATES[this.crate];
-  }
-
   private async ask(requests: string[]): Promise<Case[]> {
-    if (this.local !== undefined) return this.answer(this.local, requests);
-    if (this.server === null) {
-      const only = this.only.length ? ["--only", ...this.only] : [];
-      this.server = new Server(["python3", CASES, this.crate, ...only]);
-    }
-    this.server.send(requests);
-    const out: Case[] = [];
-    for (;;) {
-      const answer = await this.server.readline();
-      if (answer === "") fail("error: tools/python/difftest_cases.py stopped before it answered");
-      if (answer === "end\n") return out;
-      const [line, stream] = answer.replace(/\n$/, "").split("\t");
-      out.push({ line: line ?? "", stream: readStream(stream ?? "") });
-    }
+    const spec = TS_CRATES[this.crate];
+    if (spec === undefined) fail(`error: no difftest generators for crate ${this.crate}`);
+    return this.answer(spec, requests);
   }
 
-  /** The requests answered here, as the case server answers them. */
+  /** The requests answered: `fuzz N SEED`, `make STREAM`, `ir N SEED`. */
   private answer(spec: TsCrate, requests: string[]): Case[] {
     const ops = this.only.length ? this.only : Object.keys(spec.ops).sort(byCodePoint);
     return requests.flatMap((request): Case[] => {
@@ -230,9 +202,8 @@ export class Generators {
     return this.ask(streams.map((s) => `make ${typeof s === "string" ? s : showStream(s)}`.trimEnd()));
   }
 
-  close(): void {
-    this.server?.close();
-  }
+  /** Nothing to stop: kept for the callers that once stopped the case server. */
+  close(): void {}
 }
 
 // ---- Running
