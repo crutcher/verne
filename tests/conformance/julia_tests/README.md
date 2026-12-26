@@ -33,14 +33,26 @@ each program's id, verdict, hash and detail). Julia's runs are remembered in the
     bun tools/typescript/src/julia_tests.ts check           the set, which must still agree
     bun tools/typescript/src/julia_tests.ts survey          what every test of test/ and stdlib/ needs
     bun tools/typescript/src/julia_tests.ts survey --files  the same, per file: which to add next
-    bun tools/typescript/src/julia_tests.ts rank            the last run's blockers, ranked (build/julia_tests/rank.tsv)
+    bun tools/typescript/src/julia_tests.ts rank            the call graph, the dependency order, and the blockers ranked
 
-`rank` gives each refused program of the last `run` its blockers. One is the refusal code Verne printed
-(`[R3001]`, named by #2544's `tests/refusals/registry.tsv`). Until every refusal has a code, a stand-in
-is used too: the Base and Core names the program reads that Verne lacks (`x = (NAME)` doesn't run).
-Each blocker's row counts:
+`rank` reads the call graph of the last `run`'s programs first: the Base, Core and stdlib functions each
+calls, and those they call, from the reference Julia's inference (`tools/julia/julia_tests_calls.jl`).
+From it, under `build/julia_tests/`:
+- `order.tsv`: the programs in dependency order, a program before every program whose reach holds its
+  own. `check` reports failures in this order.
+- `functions.tsv`: each function, whether Verne has it, and how many programs (and refused programs)
+  call it and reach it.
+
+Then it gives each refused program its blockers. One is the refusal code Verne printed (`[R3001]`, named
+by #2544's `tests/refusals/registry.tsv`). Until every refusal has a code, a stand-in is used too: the
+names Verne lacks (`x = (NAME)` doesn't run) among the Base and Core names the program reads and the
+functions it calls. Each blocker's row in `rank.tsv` counts:
 - the programs it blocks;
 - those it alone blocks;
-- its step in the greedy order, which frees the most programs at each step.
+- its step in the greedy order, which frees the most programs at each step;
+- what has it downstream in the call graph: the refused programs and the functions Verne lacks that
+  need it through functions Verne lacks (one Verne has is a leaf), and those it alone blocks so.
 
-The feature-order review reads `rank.tsv`.
+`rank_issues.tsv` counts the same by issue. A code's issue is the registry's, and a name's is in
+[`blockers.tsv`](blockers.tsv) (`BLOCKER<TAB>#N<TAB>why`), which the feature-order review keeps. The
+review reads `rank_issues.tsv` into the schedule's Rank.
