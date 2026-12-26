@@ -42,7 +42,8 @@ and builds the remaining predecessor at the default arm. A fixed point receives
 its own closure with the original parameters. Every transition spends
 fuel. When a literal, variable, projection or lambda can supply an
 operand directly, the enclosing sequence, fork or application can
-consume that operand in the same tick. The [proof](terms/src/Sound.antt)
+consume that operand in the same tick. A closed literal or lambda
+can also supply an operand. The [proof](terms/src/Sound.antt)
 expands such a step locally to recover the term rules. Returning
 with no frames enters the final state. Reading that state
 costs one more tick. The Rattle contract is equality with `Core.run`,
