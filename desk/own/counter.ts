@@ -1,0 +1,56 @@
+// A separate measuring instrument, compiled only in scratch space. It
+// copies the machine, associates an owner with each instruction and emits
+// counters on stderr. Never use this executable to time or certify a run.
+import {readFileSync,writeFileSync,mkdirSync} from "node:fs"
+const dir = process.env.EVAL_WORK!+"/counter"
+const root = "docs/frontier/rfc02/one-evaluator/"
+mkdirSync(dir,{recursive:true})
+function source(f:string) {
+  return readFileSync(root+f,"utf8")
+    .replace(/^#!\[.*\]\n|^ghost \{.*\n|^use core::marker::Model;\n/gm,"")
+    .replace(/^impl Model for [^]*?^\}\n/gm,"")
+    .replace(/^ +ensures [^{}]*\{[^{}]*\}\n/gm,"")
+    .replace(/\b(one|arithmetic|prefix|wire)::/g,"crate::$1::")
+    .replace(/#\[cfg\(test\)\][^]*/,"")
+}
+const one=source("src/lib.rt")
+  .replace("pub enum Code {","pub enum Code {\n    Owner(usize, Rc<Code>),")
+  .replace("Some(Code::Lam(body))", "Some(Code::Owner(_, body)) | Some(Code::Lam(body))")
+  .replace("match c {","match c {\n        Code::Owner(_, _) => Control::Bad,")
+  .replace("let mut n = fuel;",`let mut n = fuel;
+    let mut owner = 0usize;
+    let mut counts: Vec<u64> = Vec::new();
+    for _i in 0..4096 { counts.push(0); }`)
+  .replace("m = match m {",`if let Control::Go(c, _) = &m {
+            if let Code::Owner(i, _) = c.as_ref() { owner = *i; }
+        }
+        counts[owner] += 1;
+        m = match m {`)
+  .replace("let next = enter(c.as_ref(),",`let inner = match c.as_ref() {
+                    Code::Owner(_, a) => a.as_ref(),
+                    a => a,
+                };
+                let next = enter(inner,`)
+  .replace("return Some(value);",`let mut out = Vec::new();
+                for i in 0..counts.len() {
+                    if counts[i] != 0 {
+                        out.extend_from_bytes(&Nat::from_u64(i as u64).to_text(10));
+                        out.push(32);
+                        out.extend_from_bytes(&Nat::from_u64(counts[i]).to_text(10));
+                        out.push(10);
+                    }
+                }
+                std::io::write_all(2, &out);
+                return Some(value);`)
+const wire = source("prefix/wire/src/lib.rt")
+  .replace("0 => Some(Code::Lit", "99 => Some(Code::Owner(self.number()? as usize, self.reference(cs)?)),\n            0 => Some(Code::Lit")
+for(const [f,text] of Object.entries({one,wire,arithmetic:source("arithmetic/src/lib.rt"),prefix:source("prefix/src/lib.rt"),
+   main:`#![targets("x86_64-linux")]
+mod arithmetic;
+mod one;
+mod wire;
+mod prefix;
+`+source("observe/src/main.rt").replace(/^\/\/!.*\n/,"")}))writeFileSync(dir+"/"+f+".rt",text)
+const result=Bun.spawnSync(["/var/tmp/dev-claude/desk/rattle-kit/build.sh",dir,dir+"/run","-O3"],
+  {env:{...process.env,RATTLE:process.env.RATTLE!+"/rattle"},stderr:"inherit",stdout:"inherit"})
+process.exit(result.exitCode??1)
