@@ -233,6 +233,36 @@ function pickInFrame(frame: Frame, needed: Set<string>, texts: Map<Stmt, string>
   return frame.body.filter((st) => picked.has(st));
 }
 
+/** The statements inside `st` at any depth: its body's, its branches' and its loop's, and theirs. */
+const inside = (st: Stmt): Stmt[] => [...(st.body ?? []), ...(st.alt ?? []), ...(st.loop !== undefined ? [st.loop] : [])].flatMap((c) => [c, ...inside(c)]);
+
+/**
+ * A module of the file that holds tests (`module TestMod7648 … @test … end`, test/reflection.jl), made a
+ * candidate for setup as a helper function is: it defines its name, reads what its statements read but
+ * define themselves (and Test, for its `using ..Test`), and is written with each test inside it `nothing`. A later test that reads the module
+ * (`Base.binding_module(TestMod7648, :d7648)`) gets it as setup; a test inside it doesn't, as its frame.
+ */
+function moduleSetup(src: Buffer, top: Stmt[]): Map<Stmt, string> {
+  const texts = new Map<Stmt, string>();
+  for (const st of top.flatMap((t) => [t, ...inside(t)])) {
+    if (st.k !== "module") continue;
+    const name = /^\s*(?:bare)?module\s+(\w+)/.exec(slice(src, st.s, st.e))?.[1];
+    if (name === undefined) continue;
+    const within = inside(st);
+    const defs = new Set([name, ...within.flatMap((x) => x.def ?? [])]);
+    st.def = [name];
+    st.use = [...new Set(within.flatMap((x) => x.use ?? []))].filter((n) => !defs.has(n)).sort();
+    const tests = within.filter((x) => TEST_KINDS.has(x.k));
+    // What its other statements read from outside the file, and Test when it reads Main's (`using ..Test`).
+    const rest = within.filter((x) => !TEST_KINDS.has(x.k));
+    const readsTest = /^\s*(?:using|import)\s+\.\.Test\b/m.test(slice(src, st.s, st.e));
+    st.ext = [...new Set([...rest.flatMap((x) => x.ext ?? []), ...(readsTest ? ["Test"] : [])])].sort();
+    st.testnames = [...new Set([...rest.flatMap((x) => x.testnames ?? []), ...(readsTest ? ["Test"] : [])])].sort();
+    texts.set(st, replaced(src, st.s, st.e, tests.map((t): [number, number, string] => [t.s, t.e, "nothing"])));
+  }
+  return texts;
+}
+
 /** An `elseif` or `else` branch's header: `if !(a) && (b)`, its conditions as written, `@inferred` dropped. */
 const branchHeader = (src: Buffer, b: Stmt) =>
   "if " + (b.cond ?? []).map(([s = 0, e = 0, neg = 0]) => `${neg === 1 ? "!" : ""}(${stripInferred(src, s, e, b.inf).trim()})`).join(" && ");
@@ -396,6 +426,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     return `${shape.path}:${line}${n > 1 ? `#${n}` : ""}`;
   };
   const top = shape.body ?? [];
+  const modules = moduleSetup(src, top);
   // A file that loads helpers (`include("testhelpers/…")`, also inside `@eval`) before the test, in one
   // of the test's frames. An include inside an earlier block (a `@testset` that loads a helper for its
   // own tests) doesn't count: the test's names then come from elsewhere, a package's `using`.
@@ -487,7 +518,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     texts?: Map<Stmt, string>,
     own = last,
   ): Extracted & { setup: Stmt[] } => {
-    const { text, setup } = assemble(src, frames, last, needed, texts);
+    const { text, setup } = assemble(src, frames, last, needed, new Map([...modules, ...(texts ?? [])]));
     // What the program holds: the test, its setup, and the headers of the frames around it.
     const held = [st, ...also, ...setup, ...frames.flatMap((f) => (f.owner !== null && f.how === "wrap" ? [f.owner] : []))];
     const ext = new Set(held.flatMap((x) => x.ext ?? []));
