@@ -709,6 +709,42 @@ export function unbalancedAntt(text: string): { line: number; name: string; open
 }
 
 /**
+ * The Bazel packages of the Rattle crates a batch changed, for `precheck --build-changed` (#2685): for each
+ * changed `.rt` or `.antt` file, the nearest directory at or above it that `hasBuild` says holds a BUILD
+ * file, as `//DIR`, each once and sorted. A file under no package (a fixture outside any crate) is left out.
+ */
+export function changedPackages(files: string[], hasBuild: (dir: string) => boolean): string[] {
+  const found = new Set<string>();
+  for (const f of files) {
+    if (!/\.(rt|antt)$/.test(f)) continue;
+    const parts = f.split("/").slice(0, -1);
+    for (let n = parts.length; n >= 0; n--) {
+      const dir = parts.slice(0, n).join("/");
+      if (hasBuild(dir)) { found.add(`//${dir}`); break; }
+    }
+  }
+  return [...found].sort();
+}
+
+/**
+ * The targets `precheck --build-changed` builds, from `bazel query --output=label_kind` over the changed
+ * packages: every crate, library or binary, and its `NAME.tests` (the same crate with its tests, so a slip in
+ * a test module is caught too). Not the test harnesses, the `.dev` scripts or the filegroups: building the
+ * crates' code is enough to find a merge's syntax or type slip.
+ */
+export function crateTargets(labelKind: string): string[] {
+  const out: string[] = [];
+  for (const line of labelKind.split("\n")) {
+    const m = /^(_library|_binary) rule (\S+)$/.exec(line.trim());
+    if (m === null) continue;
+    const name = m[2]!.slice(m[2]!.indexOf(":") + 1);
+    if (/_(io_)?harness(\.tests)?$/.test(name)) continue;
+    out.push(m[2]!);
+  }
+  return out.sort();
+}
+
+/**
  * The checks that need nothing built, on the files a batch changed against main: no conflict marker;
  * each changed Python file parses; no `.rt` or `.ts` file imports one name twice. The slower ones (`--static`,
  * which runs `generated.ts --check`; `regenerate.sh`, which runs every unsupported program under the

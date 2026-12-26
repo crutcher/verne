@@ -6,7 +6,7 @@
  *
  *     bun tools/typescript/src/merge_queue.ts range [--record [--lane L]] PR...  # each PR's own commits, PICK lines
  *     bun tools/typescript/src/merge_queue.ts pick SHA...                  # onto HEAD, diff3 blocks resolved
- *     bun tools/typescript/src/merge_queue.ts precheck [--quick]           # before the full presubmit; stale ports too
+ *     bun tools/typescript/src/merge_queue.ts precheck [--quick] [--build-changed]  # before the full presubmit; stale ports too
  *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
  *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
  *     bun tools/typescript/src/merge_queue.ts land [--as-given] TESTED PR=SHA[,SHA]...  # in tested order; PR=TOP is enough
@@ -40,7 +40,9 @@
  *   took 1504), for the lane to tell the later PR's owner; then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
- *   stops before the last two.
+ *   stops before the last two. `--build-changed`, after the quick checks, builds the code of the crates
+ *   whose `.rt` or `.antt` files the batch changed (`bazel build --output_groups=code`, no proofs; #2685):
+ *   pass it after resolving a conflict in a Rattle or AnTT file, so a syntax slip fails in minutes.
  * - **presubmit** refuses a REV that isn't on origin/main (the mutant sample reads the crates changed since
  *   the merge base, so a stale base samples crates the batch never touched), then runs
  *   `tools/shell/presubmit_snapshot.sh REV` to `build/merge_queue/NAME.log`, ending with
@@ -69,7 +71,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { closingCitations, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -149,6 +151,37 @@ function closingFindings(base: string): Finding[] {
   const closing = new Set([...closes.values()].flat());
   const others = [...new Set(cites.flatMap(([, ns]) => ns))].filter(n => !closing.has(n));
   return closingCitations(closes, cites, issueStates(others));
+}
+
+/**
+ * `precheck --build-changed` (#2685): build only the crates whose `.rt` or `.antt` files the batch changed,
+ * their code without proofs (`--output_groups=code`), so a syntax or type slip from a conflict resolution
+ * fails in minutes, not after the full presubmit's build (B79's stray `;`). Rattle has no parse-only mode.
+ * It takes one of the Bazel gate's slots. The error, or null when every crate builds.
+ */
+function buildChanged(files: string[]): string | null {
+  const pkgs = changedPackages(files, d => existsSync(join(ROOT, d, "BUILD.bazel")) || existsSync(join(ROOT, d, "BUILD")));
+  if (pkgs.length === 0) { out("  build-changed: no .rt or .antt file changed"); return null; }
+  const q = run(["bazel", "query", "--output=label_kind", pkgs.map(p => `${p}:all`).join(" + ")], ROOT);
+  if (q.status !== 0) return `build-changed: bazel query failed: ${q.stderr.trim().split("\n").slice(-3).join(" ")}`;
+  const targets = crateTargets(q.stdout);
+  out(`  build-changed: ${targets.length} crates in ${pkgs.join(" ")}`);
+  const log = join(STATE, `build_changed_${git(run, ROOT, "rev-parse", "--short", "HEAD")}.log`);
+  const started = Date.now();
+  const b = run(["bazel", "build", "--color=no", "--output_groups=code", ...targets], ROOT);
+  writeFileSync(log, b.stdout + b.stderr);
+  out(`  build-changed: ${b.status === 0 ? "built" : "failed"} in ${Math.round((Date.now() - started) / 1000)} s (log ${log})`);
+  if (b.status === 0) return null;
+  // Each error with the `--> FILE:LINE:COL` under it, once: a crate and its NAME.tests report one slip twice.
+  const lines = (b.stdout + b.stderr).split("\n");
+  const errors = new Set<string>();
+  lines.forEach((l, i) => {
+    if (!/^(ERROR|error)\b/.test(l)) return;
+    const at = lines[i + 1]?.trim().startsWith("-->") ? ` ${lines[i + 1]!.trim()}` : "";
+    errors.add(`${l}${at}`.slice(0, 200));
+  });
+  for (const e of [...errors].slice(0, 8)) out(`    ${e}`);
+  return `build-changed: a changed crate doesn't build (log ${log})`;
 }
 
 /** Put juliaup's reference Julia first on PATH, as presubmit needs (`julia` may be another version). */
@@ -233,6 +266,10 @@ function main(argv: string[]): number {
     if (held === null) out("  note: the refusal codes of the open PRs unchecked, since GitHub can't be asked");
     for (const c of held === null ? [] : codeClashes(held)) out(`  note: a refusal code named twice (tell the later PR's owner to renumber): ${c}`);
     if (found.length > 0) { out("PRECHECK FAIL: quick checks"); return 1; }
+    if (args.includes("--build-changed")) {
+      const failed = buildChanged(files);
+      if (failed !== null) { out(`PRECHECK FAIL: ${failed}`); return 1; }
+    }
     if (args.includes("--quick")) { out("PRECHECK OK (quick)"); return 0; }
     const env = withJulia();
     // One log per head: both lanes share build/merge_queue/ through a link, and one name interleaved their runs.
