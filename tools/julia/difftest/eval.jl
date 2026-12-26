@@ -83,7 +83,7 @@ function unsupported_big(f, args)
         return a isa Float64 ? f === big : !(a isa Integer)
     end
     any(a -> a isa BigInt, args) || return false
-    any(g -> f === g, BIG_READS) && return f === (===) || f === (!==) ? all(a -> a isa BigInt, args) && length(args) == 2 : false
+    any(g -> f === g, BIG_READS) && return false
     any(g -> f === g, SCALAR) && return true
     any(g -> f === g, BIG_ARITH) || return true
     length(args) == 1 && return any(g -> f === g, (<, <=, >, >=))
@@ -177,6 +177,11 @@ function call_of(f, n, t1, v1, t2, v2, t3, v3)
     # A tuple: an array would promote a Bool among Int64s.
     args = (value(t1, v1), value(t2, v2), value(t3, v3))[1:min(n, 3)]
     unsupported_big(f, args) && return "Unsupported -"
+    # `===` and `!==` of two `BigInt`s compare their integers in Verne, their addresses in rc1: the
+    # maintainer's decision on #1450 (option (B)), so the oracle answers as Verne decided.
+    if (f === (===) || f === (!==)) && length(args) == 2 && all(a -> a isa BigInt, args)
+        f = f === (===) ? (==) : (!=)
+    end
     unsupported_kinds(f, args) && return "Unsupported -"
     unsupported_second(f, args) && return "Unsupported -"
     unsupported_many(f, args) && return "Unsupported -"
