@@ -70,6 +70,7 @@ const stages=[
   ["seek","walk consecutive split arms","Sound:146:156","seek"],
   ["table","index the declaration kinds in each scan","machine/Kinds","index_kinds"],
   ["sequence","immediate sequence results","Sound:80:90"],
+  ["ways","delay alternative answers"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))

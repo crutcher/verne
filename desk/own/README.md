@@ -184,6 +184,7 @@ types use `nice -n 19 bun desk/own/ablate.ts - ground free 21 2`.
 | (below) standard, kinds | `2f7700e17`, `4568c613f` |
 | atomic, seek | `335dd98b1`, `d2d1e3bcb` |
 | table, sequence | `723c044d4`, `d31003a34` |
+| ways | `b25eb5e83` |
 
 For each timing with two or more stages the script requires identical
 output for every input. For a stage timed by itself it compares passes.
@@ -214,3 +215,16 @@ PROGRAMS=C135,C151,D0241,D0438,D0509,D0822,D0018,U002,C091 PREFIX=650 \
 `LONGER.tsv` has these rows with a header. The `seek` driver scans
 declarations from the beginning for each method. The `table` driver indexes them
 once at the start of a scan. Both check the same contract.
+
+The original and the delayed alternatives were also timed together
+with `nice -n 19 bun desk/own/repeat.ts paired-final 3 port ways`.
+Those rows are in `PAIRED.tsv`. This controls for changes in machine
+load better than the times taken as the stages were built.
+`BATCH.tsv` includes both `sequence` and `ways`, using the same batch
+command above with the corresponding stage name.
+
+For `ways` the generator uses the existing `Later`, `laterE` and `nowE` laws
+in the proof of the new fold. There is no separate handwritten AnTT lemma.
+The main changes are in `gen/folds.ts` and `gen/quote.ts`. The fold proof
+changes in the generated `src/Folds.antt` under the project printed by the
+generator.
