@@ -1,0 +1,145 @@
+//! `NamedTuple`'s instances (#2044): `NamedTuple{names, T}` made as Julia 1.14's `jl_apply_type` makes
+//! it (`specs/Named.antt`). The type name is a builtin one (`TYPENAME_NAMEDTUPLE`, Core's, from
+//! `jl_init_types`), but concrete, so `templates::instantiate` doesn't make its instances: this does, with
+//! Julia's checks in Julia's order. The names come as symbols' bytes; checking that they are a tuple of
+//! symbols is the caller's (eval's), as Julia does it before these.
+//!
+//! The declaration holds `T` as a handle (`Param::Ty`), which the store premises refuse (#1350): a store
+//! with a named tuple's declaration fails `premises::premises_ok`, and this keeps no `DeclChecks`, as
+//! `structs::push_struct` keeps none.
+
+use crate::builtins::{NO_SUPER, TYPENAME_INITS, TYPENAME_NAMEDTUPLE, TYPENAME_NAME_MODULES};
+use crate::instances::{copy_sym, copy_syms, first_misfit, instance_of, same_syms};
+use crate::show::named_name;
+use crate::templates::typename_bounds;
+use crate::{Decl, Node, Param, NO_MODULE};
+
+ghost { use Rattle.types.specs.Named as snm };
+
+/// What `instantiate_named` gives: the declaration; `T` outside its bound (the parameter's index, for
+/// Julia's `TypeError: in NamedTuple, in T, expected T<:Tuple, got …`); the first name that repeats an
+/// earlier one (its index); names and field types of different lengths; a `T` that is a union, not a
+/// tuple type; or a refusal, for what it can't make yet (`T` is `Union{}`, a full store).
+#[derive(Drop)]
+pub enum Named {
+    NamedOk(u32),
+    NamedMisfit(usize),
+    NamedRepeated(usize),
+    NamedLengths,
+    NamedNotData,
+    NamedUnmade,
+}
+
+/// Whether `n` is among `ms` (`snm.among`).
+fn among(n: &[u8], ms: &[Vec<u8>]) -> bool
+    ensures { result ≡ snm.among n.now ms.now }
+{
+    for m in ms {
+        if same_syms(m, n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The position of the first name that repeats one before it (`snm.repeat_at`).
+pub fn first_repeat(names: &[Vec<u8>]) -> Option<usize>
+    ensures { result ≡ snm.repeat_at [] names.now 0 }
+{
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    for n in names {
+        if among(n, &seen) {
+            return Some(i);
+        }
+        seen.push(copy_sym(n));
+        i += 1;
+    }
+    None
+}
+
+/// The parameters of `NamedTuple{names, T}`, `T` at handle `t` (`snm.named_params`).
+fn named_params(names: &[Vec<u8>], t: u32) -> Vec<Param>
+    ensures { result ≡ snm.named_params names.now t }
+{
+    let mut ps: Vec<Param> = Vec::new();
+    ps.push(Param::Syms(copy_syms(names)));
+    ps.push(Param::Ty(t));
+    ps
+}
+
+/// The new declaration, `T` a tuple of `xs` (`snm.named_decl`).
+fn named_decl(store: &[Node], ds: &[Decl], names: &[Vec<u8>], t: u32, xs: &[u32]) -> Decl
+    ensures { result ≡ snm.named_decl store.now ds.now names.now t xs.now }
+{
+    let w = TYPENAME_NAMEDTUPLE as usize;
+    let name_module = if w < TYPENAME_NAME_MODULES.len() { TYPENAME_NAME_MODULES[w] } else { NO_MODULE };
+    let init = if w < TYPENAME_INITS.len() { TYPENAME_INITS[w] } else { 0 };
+    Decl {
+        name: named_name(store, ds, names, xs),
+        sup: NO_SUPER,
+        flags: 0,
+        size: 0,
+        fields: copy_syms(names),
+        ftypes: xs.to_vec(),
+        wrapper: TYPENAME_NAMEDTUPLE,
+        params: named_params(names, t),
+        name_module,
+        name_init: init == 1,
+    }
+}
+
+/// By `T`'s node, once the bound and the names pass (`snm.after_names`): a tuple as long as the names is
+/// a new declaration.
+fn after_names(store: &[Node], ds: &mut Vec<Decl>, names: &[Vec<u8>], t: u32) -> Named
+    ensures { (result, ds.new) ≡ snm.after_names store.now ds.old names.now t }
+{
+    if let Some(i) = first_repeat(names) {
+        return Named::NamedRepeated(i);
+    }
+    let ti = t as usize;
+    if ti >= store.len() {
+        return Named::NamedUnmade;
+    }
+    match &store[ti] {
+        Node::Tuple(xs) => {
+            if xs.len() != names.len() {
+                return Named::NamedLengths;
+            }
+            let d = ds.len();
+            if d >= 4294967296 {
+                return Named::NamedUnmade;
+            }
+            let dc = named_decl(store, ds, names, t, xs);
+            ds.push(dc);
+            Named::NamedOk(d as u32)
+        }
+        Node::Vararg(_, _) => Named::NamedLengths,
+        Node::Union(_) => Named::NamedNotData,
+        _ => Named::NamedUnmade,
+    }
+}
+
+/// `NamedTuple{names, T}`, `T` at Stage A handle `t` (`snm.instantiate_named`): the declaration that
+/// exists, or else, after Julia's checks, a new one appended to `ds`.
+pub fn instantiate_named(store: &mut Vec<Node>, ds: &mut Vec<Decl>, names: &[Vec<u8>], t: u32) -> Named
+    ensures { (result, store.new, ds.new) ≡ snm.instantiate_named store.old ds.old names.now t }
+{
+    let ps = named_params(names, t);
+    if let Some(d) = instance_of(store, ds, TYPENAME_NAMEDTUPLE, &ps) {
+        if d < 4294967296 {
+            return Named::NamedOk(d as u32);
+        }
+        return Named::NamedUnmade;
+    }
+    let Some(bounds) = typename_bounds(store, TYPENAME_NAMEDTUPLE as usize) else {
+        return Named::NamedUnmade;
+    };
+    if let Some(k) = first_misfit(store, ds, &bounds, &ps) {
+        return Named::NamedMisfit(k);
+    }
+    after_names(store, ds, names, t)
+}
+
+#[cfg(test)]
+mod tests;
