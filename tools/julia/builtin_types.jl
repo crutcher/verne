@@ -54,7 +54,10 @@ end
 # isn't a declaration: it is in a table of its own. A parameter is a declared type (kind 0, its
 # declaration's index), an `Int` (kind 1) or a `Bool` (kind 2); a builtin instance has at most two.
 const NO_WRAPPER = 65535
-const TYPENAMES = unique([T.name for T in TYPES if T isa DataType && !isempty(T.parameters)])
+# Type names that no builtin declaration instantiates, but that are needed as type names (#2044):
+# `NamedTuple`, whose instances are made at run time.
+const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name]
+const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters)]; EXTRA_TYPENAMES])
 wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
 params(T) = T isa DataType ? collect(T.parameters) : []
 function param(p)
@@ -107,10 +110,13 @@ tmodules = [findfirst(==(tmodule(t.wrapper)), mnames) - 1 for t in TYPENAMES]
 
 # M9 (#1227): each type name's own parameters, as its wrapper binds them (`T.name.wrapper`), for printing
 # a `UnionAll` (`show_typeparams` drops a trailing variable with the wrapper's own bounds). A bound is
-# coded 0 for `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.
+# coded 0 for `Union{}`, 1 for `Any`, 2 + `d` for declaration `d`, and `BOUND_TUPLE` for `Tuple`
+# (`NamedTuple`'s `T<:Tuple`, #2044).
+const BOUND_TUPLE = 65535
 function bound_code(b)
     b === Union{} && return 0
     b === Any && return 1
+    b === Tuple && return BOUND_TUPLE
     b isa DataType && isempty(b.parameters) && return 2 + index(b)
     error("a type name's parameter has the bound $b, which the tables can't code")
 end
@@ -271,7 +277,8 @@ table("TYPENAME_MODULES", tmodules); table("MODULE_NAMES", mbytes); table("MODUL
 println(io, "/// Declaration `i`'s type name's module (#1610), `NAME_MODULES[i]`, an index into `build_ids`' table, and\n/// `NAME_INITS[i]`, 1 when `jl_init_types` made the type name (its hash reads build id 0); `TYPENAME_NAME_MODULES[w]`\n/// and `TYPENAME_INITS[w]` are type name `w`'s.")
 table("NAME_MODULES", [tn_module(Base.typename(T)) for T in TYPES]); table("NAME_INITS", [tn_init(Base.typename(T)) for T in TYPES])
 table("TYPENAME_NAME_MODULES", tn_module.(TYPENAMES)); table("TYPENAME_INITS", tn_init.(TYPENAMES))
-println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds them: `TYPENAME_PARAM_COUNTS[w]` of them\n/// from `TYPENAME_PARAM_STARTS[w]` in `TYPENAME_PARAM_LBS` and `TYPENAME_PARAM_UBS`, each bound coded 0 for\n/// `Union{}`, 1 for `Any`, and 2 + `d` for declaration `d`.")
+println(io, "/// The bound code of `Tuple` (`Tuple{Vararg{Any}}`), `NamedTuple`'s `T<:Tuple` (#2044).\npub const BOUND_TUPLE: u32 = $BOUND_TUPLE;\n")
+println(io, "/// Type name `w`'s own parameters (#1227), as its wrapper binds them: `TYPENAME_PARAM_COUNTS[w]` of them\n/// from `TYPENAME_PARAM_STARTS[w]` in `TYPENAME_PARAM_LBS` and `TYPENAME_PARAM_UBS`, each bound coded 0 for\n/// `Union{}`, 1 for `Any`, 2 + `d` for declaration `d`, and `BOUND_TUPLE` for `Tuple`.")
 table("TYPENAME_PARAM_STARTS", tpstarts); table("TYPENAME_PARAM_COUNTS", tpcounts)
 table("TYPENAME_PARAM_LBS", tplbs); table("TYPENAME_PARAM_UBS", tpubs)
 println(io, "/// Type name `w`'s supertype (#1224): type name `TYPENAME_SUPER_WRAPPERS[w]` applied to\n/// `TYPENAME_SUPER_COUNTS[w]` arguments from `TYPENAME_SUPER_STARTS[w]` in `TYPENAME_SUPER_KINDS` and\n/// `TYPENAME_SUPER_VALUES` (kind 0, the type name's own parameter `value`; 1, an `Int`; 2, a `Bool`; 3, a\n/// declared type); or, where the wrapper is `NO_WRAPPER_INDEX`, declaration `TYPENAME_SUPER_DECLS[w]`\n/// (`NO_SUPER` for `Any`).")
