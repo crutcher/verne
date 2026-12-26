@@ -195,8 +195,10 @@ export function statement(s: string): V {
   if (m) return [m[1] ?? "", operand(m[2] ?? "")];
   m = /^declare_function (.+)$/.exec(s);
   if (m) return ["call", [["g", "Core", "define_method"], ["lit", "Main"], ["lit", `:${m[1]}`]]];
-  m = /^define_method (.+?)\((.*)\) body #\d+$/.exec(s);
-  if (m) return ["define_method", ["g", "Main", m[1] ?? ""], splitArgs(m[2] ?? "").map(operand)];
+  m = /^define_method (.+?)\((.*)\)(?: where \{(.*)\})? body #\d+$/.exec(s);
+  if (m) return ["define_method", ["g", "Main", m[1] ?? ""], splitArgs(m[2] ?? "").map(operand), splitArgs(m[3] ?? "").map(operand)];
+  m = /^static_parameter (\d+)$/.exec(s);
+  if (m) return ["static_parameter", Number(m[1])];
   for (const form of ["declare_type", "declare_struct"]) {
     if (s.startsWith(`${form} `)) return [form, ["lit", s.slice(form.length + 1)]];
   }

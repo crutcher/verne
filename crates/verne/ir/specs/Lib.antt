@@ -73,12 +73,14 @@ pub data Stmt : Type 0 where
   newvar : ℕ → Stmt
   isdefined : ℕ → Stmt
   -- Defining functions (#654; docs/design/dispatch.md, Calls), as 1.14's `Core.define_method` and
-  -- `latestworld`: `declare_function f` declares the function `f`; `define_method f ts b` adds a method of
-  -- `f` whose arguments' types are the values of `ts`, and whose body is `b`, an index into the bodies
-  -- the code comes with; with no name (Julia's `nothing`, #1578), the first of `ts` is the callee's type,
-  -- as a closure's method is defined; `latestworld` moves the frame to the newest world.
+  -- `latestworld`: `declare_function f` declares the function `f`; `define_method f ts vs b` adds a method
+  -- of `f` whose arguments' types are the values of `ts`, whose static parameters are the `TypeVar`s the
+  -- values of `vs` are (#1236; 1.14's `svec(svec(ts…), svec(vs…), line)`; none for a method without a
+  -- `where`), and whose body is `b`, an index into the bodies the code comes with; with no name (Julia's
+  -- `nothing`, #1578), the first of `ts` is the callee's type, as a closure's method is defined;
+  -- `latestworld` moves the frame to the newest world.
   declare_function : List ℕ → Stmt
-  define_method : List ℕ → List Operand → ℕ → Stmt
+  define_method : List ℕ → List Operand → List Operand → ℕ → Stmt
   latestworld : Stmt
   -- Declaring a type (#740; 1.14's `Core._abstracttype`, `_setsuper!`, `_typebody!` and
   -- `declare_const`): `declare_type t s`, the abstract type `t` with the supertype the value of `s`.
@@ -116,6 +118,9 @@ pub data Stmt : Type 0 where
   -- (none: a computed pointer), and the library's or the pointer's operand (a literal `nothing` for
   -- neither). It has a value.
   foreign_global : Option (List ℕ) → Operand → Stmt
+  -- A static parameter's value (#1236; 1.14's `Expr(:static_parameter, k)`): the `k`th (from 1) of the
+  -- running method's static parameters, as its call pinned them. It has a value.
+  static_param : ℕ → Stmt
 
 pub record CodeInfo : Type 0 where
   pub code : List Stmt
@@ -138,6 +143,7 @@ has_value (atom x) = true
 has_value (isdefined s) = true
 has_value (foreign_call f xs) = true
 has_value (foreign_global e x) = true
+has_value (static_param k) = true
 has_value other = false
 
 -- Whether a statement ends a path: control can't run past it.
@@ -269,7 +275,8 @@ stmt_ok code n i (fill_struct x ts) = operand_ok code n i x && operands_ok code 
 stmt_ok code n i (declare_global x v) = operand_ok code n i v
 stmt_ok code n i (foreign_call f xs) = operands_ok code n i xs
 stmt_ok code n i (foreign_global e x) = arg_ok code n i x
-stmt_ok code n i (define_method f ts b) = operands_ok code n i ts
+stmt_ok code n i (define_method f ts vs b) = operands_ok code n i ts && operands_ok code n i vs
+stmt_ok code n i (static_param k) = leb 1 k
 stmt_ok code n i latestworld = true
 
 -- The statements from `i` on.
@@ -310,7 +317,7 @@ Rhs-fields (rhs_atom x) = inr (inl (x, tt))
 abbrev pub Stmt-fields : Stmt →
     (List Operand × Unit {0}) ⊎ ((Operand × Unit {0}) ⊎ ((Target × (Rhs × Unit {0})) ⊎ ((ℕ × Unit {0}) ⊎
     ((Operand × (ℕ × Unit {0})) ⊎ ((Operand × Unit {0}) ⊎ (Unit {0} ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎
-    ((List ℕ × Unit {0}) ⊎ ((List ℕ × (List Operand × (ℕ × Unit {0}))) ⊎ (Unit {0} ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((List ℕ × (Operand × (Bool × (List (List ℕ) × (List Operand × (List Operand × Unit {0})))))) ⊎ ((List Operand × Unit {0}) ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((List ℕ × (Operand × (Bool × (List (List ℕ) × Unit {0})))) ⊎ ((Operand × (List Operand × Unit {0})) ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((Foreign × (List Operand × Unit {0})) ⊎ ((Option (List ℕ) × (Operand × Unit {0})) ⊎ ⊥))))))))))))))))))))
+    ((List ℕ × Unit {0}) ⊎ ((List ℕ × (List Operand × (List Operand × (ℕ × Unit {0})))) ⊎ (Unit {0} ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((List ℕ × (Operand × (Bool × (List (List ℕ) × (List Operand × (List Operand × Unit {0})))))) ⊎ ((List Operand × Unit {0}) ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((List ℕ × (Operand × (Bool × (List (List ℕ) × Unit {0})))) ⊎ ((Operand × (List Operand × Unit {0})) ⊎ ((List ℕ × (Operand × Unit {0})) ⊎ ((Foreign × (List Operand × Unit {0})) ⊎ ((Option (List ℕ) × (Operand × Unit {0})) ⊎ ((ℕ × Unit {0}) ⊎ ⊥)))))))))))))))))))))
 Stmt-fields (call xs) = inl (xs, tt)
 Stmt-fields (atom x) = inr (inl (x, tt))
 Stmt-fields (assign t r) = inr (inr (inl (t, (r, tt))))
@@ -321,7 +328,7 @@ Stmt-fields unreachable = inr (inr (inr (inr (inr (inr (inl tt))))))
 Stmt-fields (newvar s) = inr (inr (inr (inr (inr (inr (inr (inl (s, tt))))))))
 Stmt-fields (isdefined s) = inr (inr (inr (inr (inr (inr (inr (inr (inl (s, tt)))))))))
 Stmt-fields (declare_function f) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (f, tt))))))))))
-Stmt-fields (define_method f ts b) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (f, (ts, (b, tt)))))))))))))
+Stmt-fields (define_method f ts vs b) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (f, (ts, (vs, (b, tt))))))))))))))
 Stmt-fields latestworld = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl tt)))))))))))
 Stmt-fields (declare_type t s) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (t, (s, tt))))))))))))))
 Stmt-fields (declare_struct t s m fs ts ps) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (t, (s, (m, (fs, (ts, (ps, tt)))))))))))))))))))
@@ -332,3 +339,4 @@ Stmt-fields (fill_struct x ts) = inr (inr (inr (inr (inr (inr (inr (inr (inr (in
 Stmt-fields (declare_global x v) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (x, (v, tt))))))))))))))))))))
 Stmt-fields (foreign_call f xs) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (f, (xs, tt)))))))))))))))))))))
 Stmt-fields (foreign_global e x) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (e, (x, tt))))))))))))))))))))))
+Stmt-fields (static_param k) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (k, tt))))))))))))))))))))))
