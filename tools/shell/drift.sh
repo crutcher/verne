@@ -28,7 +28,7 @@
 #      internals (tests/conformance/tools/), so an error there is the harness's, not Julia's: an
 #      expectation it left empty is marked `(harness)`;
 #   6. the difftests: each crate's regressions (tests/difftest/CRATE/regressions.txt) through its driver
-#      and through this Julia (tools/python/difftest.py CRATE --fuzz 0). The drivers are built once.
+#      and through this Julia (tools/typescript/src/difftest.ts CRATE --fuzz 0). The drivers are built once.
 #
 # Under the reference every list is empty. The exit status is 0 if nothing differs under any Julia, 1 if
 # something does, and 2 for a bad argument or a Julia that doesn't run. Each Julia takes about 5 minutes
@@ -81,7 +81,7 @@ for s, n in sorted(zip(starts, lens)):
 EOF
 }
 
-crates=$(python3 -c 'import sys; sys.path.insert(0, "tools/python"); from difftest_gens import CRATES; print(" ".join(sorted(CRATES)))')
+crates=$(bun tools/typescript/src/difftest.ts --crates | tr '\n' ' ')
 
 # `one TARGET BIN ID OUT`: the run for one Julia, its summary on stdout; OUT/differs holds 0 or 1.
 one() {
@@ -145,7 +145,7 @@ one() {
   # 6. The difftests' regressions.
   if [ -n "$difftest" ]; then
     for crate in $crates; do
-      if JULIA=$bin python3 tools/python/difftest.py "$crate" --fuzz 0 --no-build > "$out/difftest.$crate.txt" 2>&1; then
+      if JULIA=$bin bun tools/typescript/src/difftest.ts "$crate" --fuzz 0 --no-build > "$out/difftest.$crate.txt" 2>&1; then
         echo "difftest $crate: $(grep -m1 "^$crate: " "$out/difftest.$crate.txt" | sed "s/^$crate: //")"
       else
         differs=1
@@ -159,7 +159,7 @@ one() {
 
 # The difftests' drivers, built once for every Julia.
 if [ -n "$difftest" ]; then
-  drivers=$(python3 -c 'import sys; sys.path.insert(0, "tools/python"); from difftest_gens import CRATES; print(" ".join(c["driver"] for c in CRATES.values()))')
+  drivers=$(bun -e 'import { crates } from "./tools/typescript/src/difftest.ts"; console.log(Object.values(crates()).map((c) => c.driver).join(" "))')
   # shellcheck disable=SC2086
   bazel build $drivers > "$out_root/drivers.log" 2>&1 || { echo "drift.sh: building the difftest drivers failed: $out_root/drivers.log" >&2; exit 2; }
 fi

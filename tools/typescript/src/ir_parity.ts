@@ -21,7 +21,7 @@
  * code's parity is its pairs over the longer code's length.
  *
  * It reports, and never fails on a difference: the difftest is informative until a milestone's forms
- * reach parity (#368). The generated programs come from `tools/python/difftest_cases.py` (`ir`); the
+ * reach parity (#368). The generated programs are `lib/difftest_gens/index.ts`'s `irPrograms`; the
  * driver and Julia run as `difftest.ts` runs them.
  */
 import { join } from "node:path";
@@ -625,7 +625,7 @@ export async function main(argv: string[]): Promise<number> {
   }
   const args = parsed;
   const lower = crates().lower;
-  if (lower === undefined) throw new Error("no crate lower in difftest_cases.py --crates");
+  if (lower === undefined) throw new Error("no crate lower in lib/difftest_gens");
   if (!args.noBuild) {
     const built = Bun.spawnSync(["bazel", "build", lower.driver], { cwd: ROOT });
     if (built.exitCode !== 0) {

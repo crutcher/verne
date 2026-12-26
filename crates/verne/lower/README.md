@@ -614,7 +614,7 @@ another closure, its type and method are defined first (`hoist`, before the encl
 `define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures, or
 whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
 `user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `src/closures_tests.rt` run closures and
-compare their types' names with rc1's; `tools/python/difftest.py`'s `gen_closure_run_program` makes
+compare their types' names with rc1's; `tools/typescript/lib/difftest_gens/lower.ts`'s `genClosureRunProgram` makes
 programs of them for `difftest lower run`.
 
 ## Parity with Julia's lowered code (#368)

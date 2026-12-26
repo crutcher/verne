@@ -1,13 +1,12 @@
 /**
- * difftest's generators in TypeScript (#1971): the crates whose generators are ported, a module each,
- * and making their cases as `tools/python/difftest_cases.py` makes the rest.
+ * difftest's generators in TypeScript (#1971): a module for each crate, and making their cases, as
+ * Python's case server (`difftest_cases.py`) made them before every crate was ported (#1995).
  *
- * **Adding a crate** (one issue each under #829): port `tools/python/difftest_gens/CRATE.py` to
- * `CRATE.ts` here, draw for draw (`common.ts` says how), with what it needs from `common.py` moved
- * into `common.ts`; add it to `MODULES`; delete the Python module and its line of
- * `difftest_gens/__init__.py`'s `MODULES`. `difftest.ts` then makes the crate's cases here, and the
- * case server no longer knows it. `difftest_gens.test.ts` checks the tables against the oracle and the
- * driver, and the common generators against their Python copies while those still exist.
+ * **Adding a crate:** write `CRATE.ts` here, with its `GENERATORS` and its `CRATE` (the driver and each
+ * operation's operand generators), using `common.ts`'s where they fit; add it to `MODULES`.
+ * `difftest.ts` then lists the crate and makes its cases. `difftest_gens.test.ts` checks the tables
+ * against the oracle and the driver; pin the crate's first cases at seed 1 in
+ * `difftest_gens_testdata/CRATE_seed1.txt` (`fuzz`) so that a change to a draw shows.
  */
 import type { PyRandom } from "../pyrandom.ts";
 import * as ast from "./ast.ts";

@@ -161,7 +161,7 @@ describe("shrinking", () => {
     expect(got).toEqual([[], [0n], [5n], [0n, 0n], [1n, 0n], [1n], [2n, 0n], [2n], [4n, 0n], [4n]]);
   });
 
-  // Shrinking `nat`'s generated cases through the case server ends where difftest.py's shrink does.
+  // Shrinking `nat`'s generated cases ends where difftest.py's shrink did.
   const operands = (c: Case) => c.line.split(" ").slice(1).map((w) => pyInt(w, 16));
 
   async function shrunk(op: string, bad: (args: bigint[]) => boolean, seed: bigint): Promise<string | undefined> {

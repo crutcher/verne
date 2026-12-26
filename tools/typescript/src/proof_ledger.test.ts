@@ -21,14 +21,14 @@ const loaded = () => load(repo());
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "proof_ledger_test-"));
-  for (const d of ["crates/a/src", "crates/a/specs", "tools/python/difftest_gens", "tests", "docs"]) mkdirSync(join(root, d), { recursive: true });
+  for (const d of ["crates/a/src", "crates/a/specs", "tools/python", "tools/typescript/lib/difftest_gens", "tests", "docs"]) mkdirSync(join(root, d), { recursive: true });
   write(
     "crates/a/src/lib.rt",
     "pub fn f(x: u32) -> u32\n    ensures { result ≡ specs.f x }\n{\n    x\n}\n" + "fn g(x: u32) -> u32 { x }\n#[test]\nfn checks_f() {}\n",
   );
   write("crates/a/specs/Lib.antt", "pub f-thm : ⊤\nabbrev pub other : ⊤\n");
   write("tools/python/difftest.py", "");
-  write("tools/python/difftest_gens/a.py", 'GENERATORS = {\n    "sub": gen_sub,\n}\n\nCRATE = {\n    "ops": {\n        "add": ["int"],\n    },\n}\n');
+  write("tools/typescript/lib/difftest_gens/a.ts", 'export const GENERATORS = {\n  sub: genSub,\n};\n\nexport const CRATE: Crate = {\n  ops: {\n    add: ["int"],\n  },\n};\n');
 });
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
@@ -57,8 +57,7 @@ test("a good ledger", () => {
   expect(levels.get("a.later")).toBe("open");
 });
 
-test("a difftest operation in a crate whose generators are TypeScript's (#1971)", () => {
-  mkdirSync(join(root, "tools/typescript/lib/difftest_gens"), { recursive: true });
+test("a difftest operation is one of its crate's module's CRATE (#1971)", () => {
   write("tools/typescript/lib/difftest_gens/b.ts", 'export const GENERATORS = {\n  sub: genSub,\n};\n\nexport const CRATE: Crate = {\n  ops: {\n    mul: ["nat", "nat"],\n  },\n};\n');
   expect(checkExists(repo(), null, "difftest b mul")).toBe(true);
   expect(checkExists(repo(), null, "difftest b sub")).toBe(false);
