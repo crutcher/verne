@@ -1,6 +1,7 @@
 // Print the code projection of terms.Runs.check. Remove parentheses and
 // read by arity. Sharing identical instructions leaves the tree unchanged.
 import {resolve} from "node:path"
+import {natives} from "./graph"
 const folder = import.meta.dir
 const path = resolve(folder,"../../../../bazel-bin/docs/frontier/rfc02/one-evaluator/demo/demo")
 const p = Bun.spawnSync(["bun",folder+"/print.ts"],{stderr:"inherit"})
@@ -20,7 +21,7 @@ function instruction():number {
     row.push(n)
   }
   if (tag === 11) {
-    const op = ["atIndex","atKey"].indexOf(tokens[i++].split(".").at(-1)!)
+    const op = natives.indexOf(tokens[i++].split(".").at(-1)!)
     if (op < 0) throw Error("Unknown native " + tokens[i-1])
     row.push(op)
   }
