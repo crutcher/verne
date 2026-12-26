@@ -314,7 +314,9 @@ The policy:
   wrongly.
 - **A stand-in is retired** when Base's own source for it loads and passes the same conformance programs
   and difftests: its row leaves `builtins.tsv`, and the audit drops it. The order of retirement is
-  ranked on #2725, by how much of Base's source each needs and by the `julia_tests` programs that call it.
+  ranked by `bun tools/typescript/src/builtins_rank.ts` (posted on #2725; the first ones are sub-issues
+  of #2065): first the stand-ins whose methods all lower and name no primitive Verne lacks, then by the
+  `julia_tests` programs that call each and the Base functions it would load.
 
 The class is checked twice: `builtins_audit.ts --check` (static, no Julia) fails when a row of
 `builtins.tsv` has no class, is out of order, or is a stand-in with no reason; `generated.ts --check`

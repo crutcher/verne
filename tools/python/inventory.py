@@ -644,6 +644,9 @@ def main(argv=None):
         drivers = BUILD / "bin"
         drivers.mkdir(parents=True, exist_ok=True)
         for k in ("lower", "syntax"):
+            # Bazel's outputs are read-only, and a copy keeps the mode: the last run's copy is removed
+            # first, or this one can't overwrite it.
+            (drivers / f"{k}_driver_unproved").unlink(missing_ok=True)
             shutil.copy(ROOT / f"bazel-bin/crates/verne/{k}/driver/{k}_driver_unproved", drivers)
     for root in args.roots:
         d = BUILD / root
