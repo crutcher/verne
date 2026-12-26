@@ -255,6 +255,7 @@ const INTRINSICS = [
     (a, b, c) -> Core.Intrinsics.ne_float(f64(a), f64(b)),
     (a, b, c) -> Core.Intrinsics.lt_float(f64(a), f64(b)),
     (a, b, c) -> Core.Intrinsics.le_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.fpiseq(f64(a), f64(b)),
 ]
 intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 
@@ -308,6 +309,43 @@ function iintr(k, t, a, u, b)
         show_value(Base.inferencebarrier(INT_INTRINSICS[k + 1])(Base.inferencebarrier(x), Base.inferencebarrier(y)))
     catch e
         e isa ErrorException ? "ErrorException" : e isa DivideError ? "DivideError" : rethrow()
+    end
+end
+
+# The conversions (#2733, layer 3), in the order of the driver's `conv_name`, each called from a closure, on a
+# type of `conv_type`'s tags and a value of `conv_value`'s (`value`'s, and 19 a `Char` of the word's low 32
+# bits). Verne refuses what `conv_refused` says, as eval's `int_intrinsics::convert` does: a target that
+# isn't an integer type (or `Bool`) for the casts, `Float64` for `uitofp` and `sitofp`, or one of those or
+# `Char` for `bitcast`; a value that isn't an integer or `Bool` (or for `bitcast` a `Float64` or `Char`); and
+# where C's 8-bit `Bool` and compiled code's 1-bit one answer differently. Widths that don't fit are rc1's
+# `ErrorException`.
+const CONVERSIONS = [
+    (t, x) -> Core.Intrinsics.trunc_int(t, x), (t, x) -> Core.Intrinsics.sext_int(t, x),
+    (t, x) -> Core.Intrinsics.zext_int(t, x), (t, x) -> Core.Intrinsics.uitofp(t, x),
+    (t, x) -> Core.Intrinsics.sitofp(t, x), (t, x) -> Core.Intrinsics.bitcast(t, x),
+]
+conv_type(tag) = tag == 0 ? Int64 : tag == 1 ? Bool : tag == 3 ? Float64 : 4 <= tag <= 10 ? WIDE[tag - 3] :
+    tag == 11 ? Int128 : tag == 12 ? UInt128 : tag == 19 ? Char : String
+conv_value(tag, w) = tag == 19 ? reinterpret(Char, UInt32(UInt64(w) % 2^32)) : value(tag, w)
+function conv_refused(c, T, x)
+    is_int(U) = U === Bool || U === Int64 || U <: OTHER_WIDTH
+    c <= 2 && !is_int(T) && return true
+    3 <= c <= 4 && T !== Float64 && return true
+    c == 5 && !(is_int(T) || T === Float64 || T === Char) && return true
+    x isa INT_OPERAND || (c == 5 && x isa Union{Float64, Char}) || return true
+    c == 0 && return T === Bool && x isa Union{Int8, UInt8}
+    c == 1 && return x isa Bool && T !== Bool
+    c == 2 && return x isa Bool && (T === Int8 || T === UInt8)
+    c == 4 && return x isa Bool
+    false
+end
+function cintr(c, t, u, b)
+    T, x = conv_type(t), conv_value(u, b)
+    conv_refused(c, T, x) && return "Unsupported"
+    try
+        show_value(Base.inferencebarrier(CONVERSIONS[c + 1])(Base.inferencebarrier(T), Base.inferencebarrier(x)))
+    catch e
+        e isa ErrorException ? "ErrorException" : rethrow()
     end
 end
 
@@ -409,6 +447,7 @@ end
 const OPS = Dict(
     "intr" => intr,
     "iintr" => iintr,
+    "cintr" => cintr,
     "parse" => parse_line,
     "call" => call,
     "seq" => seq,

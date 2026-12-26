@@ -40,7 +40,7 @@ export function evalNameIndex(name: string): bigint {
 export const genBuiltin: Generator = (c) => c.draw(countEvalNames() - 1);
 
 /** A float intrinsic of eval's driver, by its index in tools/julia/difftest/eval.jl's INTRINSICS. */
-export const genIntrinsic: Generator = (c) => c.draw(22);
+export const genIntrinsic: Generator = (c) => c.draw(23);
 
 /** An integer intrinsic of eval's driver (#2733), by its index in tools/julia/difftest/eval.jl's INT_INTRINSICS. */
 export const genIntIntrinsic: Generator = (c) => c.draw(31);
@@ -66,6 +66,18 @@ export function genIntTagFirst(c: Choices): bigint {
   c.tags = [];
   return genIntTag(c);
 }
+
+/** A conversion of eval's driver (#2733, layer 3), by its index in tools/julia/difftest/eval.jl's CONVERSIONS. */
+export const genConversion: Generator = (c) => c.draw(5);
+
+/**
+ * A conversion's target, by the driver's `conv_type` tags: the integer types, `Bool`, `Char`, `String`, and
+ * `Float64` four times as often, which `uitofp` and `sitofp` need.
+ */
+export const genConvType: Generator = (c) => at([0n, 1n, 3n, 3n, 3n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 19n, 20n], c.draw(16));
+
+/** A conversion's value's tag: an integer of any type, a `Bool`, a `Float64` or a `Char` (19). */
+export const genConvTag: Generator = (c) => at([0n, 1n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 19n], c.draw(12));
 
 /** How many arguments a call has: two most often. */
 export const genArity: Generator = (c) => at([0n, 1n, 1n, 2n, 2n, 2n, 3n, 3n], c.draw(7));
@@ -326,6 +338,9 @@ export const GENERATORS: Record<string, Generator> = {
   iintrinsic: genIntIntrinsic,
   itag1: genIntTagFirst,
   itag: genIntTag,
+  conversion: genConversion,
+  ctype: genConvType,
+  ctag: genConvTag,
   callbuiltin: genCallBuiltin,
   callarity: genCallArity,
   calltag: genCallVtag,
@@ -355,6 +370,7 @@ export const CRATE: Crate = {
     floatlit: ["floatlit"],
     intr: ["intrinsic", "f64any", "f64any", "f64any"],
     iintr: ["iintrinsic", "itag1", "vword", "itag", "vword"],
+    cintr: ["conversion", "ctype", "ctag", "vword"],
     str: ["sname", "sarity", "sarg", "sarg", "sarg"],
     parse: ["ptried", "ptype", "ptext"],
   },
