@@ -42,10 +42,10 @@ from Rattle.ir.specs use main, base, core
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear, l_declare_function,
-    l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct, l_declare_const, l_reserve_struct, l_fill_struct, l_declare_global
+    l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct, l_declare_const, l_reserve_struct, l_fill_struct, l_declare_global, l_static_param
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
-    take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new
+    take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new, r_where, r_static
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_more, r_bad, r_const, r_top, r_gtype, r_foreign
 from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa, FCallee, f_call, f_global
 from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global
@@ -128,6 +128,9 @@ pub record Ctx : Type 0 where
   -- Whether the code is a top-level statement's, which Julia's interpreter runs, rather than a method
   -- body's, which Julia compiles (#1648, `core_callee`).
   pub toplevel : Bool
+  -- The static parameters whose `TypeVar`s are bound so far (#1519), in `where` order: a later bound reads
+  -- the `k`th (`r_static k`) as the value `ssa` binds its name to.
+  pub statics : List (List ℕ)
 
 -- The operand bound to a name, the innermost binding's (#1235).
 abbrev pub ssa_op : List ℕ → List (List ℕ × LOperand) → Option LOperand
@@ -137,7 +140,13 @@ ssa_op x (p ∷ ps) = cond (same p.0 x) (some p.1) (ssa_op x ps)
 -- The context with `x` bound to the operand `o` too.
 abbrev pub with_ssa : Ctx → List ℕ → LOperand → Ctx
 with_ssa c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
-  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c }
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c }
+
+-- The context with a method's static parameter `x` bound to its `TypeVar`'s operand `o` (#1519), after the
+-- earlier ones.
+abbrev pub with_static : Ctx → List ℕ → LOperand → Ctx
+with_static c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c ++ (x ∷ []) }
 
 -- A slot where branches meet, past the bindings' slots.
 abbrev pub merge_slot : Ctx → Build → ℕ × Build
@@ -431,7 +440,7 @@ curly_node go c args b = cond (has_assign args) (unsupported b)
 -- The context of index `k` of `m` into the value `t` (#417).
 abbrev pub at_index : Ctx → LOperand → ℕ → ℕ → Ctx
 at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m; ssa = Ctx.ssa c;
-  toplevel = Ctx.toplevel c }
+  toplevel = Ctx.toplevel c; statics = Ctx.statics c }
 
 -- The indices' values, index `k` on of `m`, into the value `t`.
 abbrev pub indices : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → ℕ → ℕ → List Res → Build → List LOperand × Build
@@ -546,7 +555,7 @@ while_node go c (k ∷ body ∷ []) b =
   let ex = new_label top.1 in
   let rk = go c k (place top.0 ex.1) in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
-    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c } in
+    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c } in
   let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
 while_node go c other b = unsupported b
@@ -687,7 +696,7 @@ for_node go c later it body b =
   let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) going.1) in
   let st = field_op n.0 2 e.1 in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0;
-    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c } in
+    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
   (nothing_op, place ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1)))
@@ -783,6 +792,96 @@ abbrev pub type_ops : List (Option PType) → Build → List LOperand × Build
 type_ops [] b = ([], b)
 type_ops (t ∷ ts) b = ((type_op t b).0 ∷ (type_ops ts (type_op t b).1).0, (type_ops ts (type_op t b).1).1)
 
+-- ---- A method's static parameters (#1519)
+--
+-- `f(x::T) where {T, S<:Vector{T}}` lowers as 1.14 lowers it: `f` declared, then each static parameter's
+-- `Core.TypeVar` in `where` order (a later bound reading an earlier one's value, `r_static k`), then the
+-- method's types, where a name of a static parameter reads its `TypeVar` (bare, `Vararg`'s or in a curly),
+-- and `define_method` with the `TypeVar`s as its type variables. In the body, `r_static k` is
+-- `static_parameter k`, a statement of its own.
+
+-- The names of static parameters bound to their `TypeVar`s' operands, in `where` order, and each part.
+abbrev pub env_names : List (List ℕ × LOperand) → List (List ℕ)
+env_names [] = []
+env_names (p ∷ ps) = p.0 ∷ env_names ps
+
+abbrev pub env_ops : List (List ℕ × LOperand) → List LOperand
+env_ops [] = []
+env_ops (p ∷ ps) = p.1 ∷ env_ops ps
+
+-- The position of `x` among the names, from `i`.
+abbrev pub static_pos : List (List ℕ) → List ℕ → ℕ → Option ℕ
+static_pos [] x i = none
+static_pos (y ∷ ys) x i = cond (same y x) (some i) (static_pos ys x (sat_add i 1))
+
+-- A computed type's nodes over a stack that starts with the static parameters' `TypeVar`s, `xs` their
+-- names, `k` the stack's depth: a name of one is a copy of its `TypeVar` from below (`tn_pick`), as 1.14
+-- reads the `TypeVar`'s value.
+abbrev pub picks : List (List ℕ) → ℕ → List TNode → List TNode
+picks xs k [] = []
+picks xs k (tn_name x ∷ rest) =
+  elim (static_pos xs x 0) [ | some i ↦ tn_pick (k - sat_add i 1) | none ↦ tn_name x ] ∷ picks xs (sat_add k 1) rest
+picks xs k (tn_lit l ∷ rest) = tn_lit l ∷ picks xs (sat_add k 1) rest
+picks xs k (tn_sym x ∷ rest) = tn_sym x ∷ picks xs (sat_add k 1) rest
+picks xs k (tn_apply n ∷ rest) = tn_apply n ∷ picks xs (k - n) rest
+picks xs k (tn_call n ∷ rest) = tn_call n ∷ picks xs (k - n) rest
+picks xs k (tn_tvar x lo ∷ rest) = tn_tvar x lo ∷ picks xs k rest
+picks xs k (tn_pick d ∷ rest) = tn_pick d ∷ picks xs (sat_add k 1) rest
+picks xs k (tn_unionall ∷ rest) = tn_unionall ∷ picks xs (k - 1) rest
+
+-- A method's type with its static parameters bound (`env`): a name of one, its `TypeVar`; a curly, over a
+-- stack that starts with them; any other, as `type_op` has it.
+abbrev pub sig_op : List (List ℕ × LOperand) → Option PType → Build → LOperand × Build
+sig_op env (some (tname t)) b = elim (ssa_op t env) [ | some o ↦ (o, b) | none ↦ main_read t b ]
+sig_op env (some (tva t)) b = elim (ssa_op t env) [ | some o ↦ (o, b) | none ↦ main_read t b ]
+sig_op env (some (tcurly ns)) b = let r = curly_ops (picks (env_names env) (length env) ns) (env_ops env) b in (top_op r.0, r.1)
+sig_op env (some tva_any) b = type_op (some tva_any) b
+sig_op env (some (tcore t)) b = type_op (some (tcore t)) b
+sig_op env (some (tfn f)) b = type_op (some (tfn f)) b
+sig_op env none b = type_op none b
+
+abbrev pub sig_ops : List (List ℕ × LOperand) → List (Option PType) → Build → List LOperand × Build
+sig_ops env [] b = ([], b)
+sig_ops env (t ∷ ts) b = ((sig_op env t b).0 ∷ (sig_ops env ts (sig_op env t b).1).0, (sig_ops env ts (sig_op env t b).1).1)
+
+-- A call's head (`r_head Call`), as `rspine` gives it.
+abbrev pub is_call : Res → Bool
+is_call (r_head h) = same_head h Call
+is_call other = false
+
+-- A static parameter's bound (#1519), the spine of `desugar`'s `Core.TypeVar(:T, …)`: the values of its
+-- arguments, then the call, its callee in the call itself, as 1.14's `%3 = Core.TypeVar(:T)`. A call of
+-- Core's `TypeVar` isn't a builtin's elsewhere (`core_callable`); any other callee isn't supported.
+abbrev pub tv_call : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+tv_call go c (r_core f ∷ args) b = cond (same f (bytes "TypeVar"))
+  (let r = values go c args b in emit (l_call (l_global core f ∷ r.0)) r.1) (unsupported b)
+tv_call go c other b = unsupported b
+
+-- A static parameter's `TypeVar`, lowered from its bound's call (`tv_call`); anything else isn't supported.
+abbrev pub tvar_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Res → Build → LOperand × Build
+tvar_node go c tv b = cond (is_call (rspine tv).0) (tv_call go c (rspine tv).1 b) (unsupported b)
+
+-- Each static parameter's `TypeVar` call lowered in `where` order, each bound for the later ones (`go`'s
+-- context reads `r_static k` through `with_static`): the names and their operands, after `env`.
+abbrev pub tvars : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × LOperand) → List (List ℕ × Res) → Build
+  → List (List ℕ × LOperand) × Build
+tvars go c env [] b = (env, b)
+tvars go c env (p ∷ ps) b = let r = tvar_node go c p.1 b in tvars go (with_static c p.0 r.0) (env ++ ((p.0, r.0) ∷ [])) ps r.1
+
+-- The `k`th static parameter's name (from 1).
+abbrev pub nth_static : List (List ℕ) → ℕ → Option (List ℕ)
+nth_static [] k = none
+nth_static (x ∷ xs) k = cond (eqb k 1) (some x) (nth_static xs (k - 1))
+
+-- A static parameter read (`r_static k`, from 1): in a later bound, at the top, its `TypeVar`'s value; in a
+-- method's body, `static_parameter k`, a statement of its own, as 1.14 writes it.
+abbrev pub static_node : Ctx → ℕ → Build → LOperand × Build
+static_node c k b = cond (Ctx.toplevel c)
+  (elim (nth_static (Ctx.statics c) k) [
+    | some x ↦ elim (ssa_op x (Ctx.ssa c)) [ | some o ↦ (o, b) | none ↦ unsupported b ]
+    | none ↦ unsupported b ])
+  (emit (l_static_param k) b)
+
 -- A body kept for the statement's bodies.
 abbrev pub add_def : Def → Build → Build
 add_def d b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
@@ -827,11 +926,13 @@ gtype_node c x b = elim (ssa_op gtype_ssa (Ctx.ssa c)) [ | some o ↦ gtype_emit
 -- A method's `define_method` (its types; its body the next of the program's), and the world advanced.
 -- A call method (#1850) has no name, and its types start with the callee's, so it takes one argument
 -- per type (a count saturated as the other is, `sat_add … 0`).
-abbrev pub method_def : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → Build
-method_def f at ns ts body b0 =
-  let to = type_ops ts b0 in
+-- With static parameters (#1519), their `TypeVar`s (`env`) are its types' names of them and its type
+-- variables.
+abbrev pub method_def : List (List ℕ × LOperand) → List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → Build
+method_def env f at ns ts body b0 =
+  let to = sig_ops env ts b0 in
   let b1 = to.1 in
-  let b2 = emit_ (l_define_method f to.0 [] (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
+  let b2 = emit_ (l_define_method f to.0 (env_ops env) (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
   emit_ l_latestworld (add_def (record { names = ns; nargs = cond (eqb (length f) 0) (sat_add (length ts) 0) (sat_add (length ts) 1); isva = last_va ts; body = body; site = at }) b2)
 
 -- `new`'s field operands in a constructor's body (#740), field `i` (from 1) in slot `k`: a flagged field
@@ -867,8 +968,8 @@ any_flag (c ∷ cs) = c || any_flag cs
 -- none (#1700).
 abbrev pub default_ctors : ℕ → List ℕ → List (List ℕ) → List (Option PType) → Build → Build
 default_ctors at t ns ts b1 =
-  let b2 = method_def t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
-  cond (any_flag (conv_flags ts)) (method_def t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2
+  let b2 = method_def [] t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
+  cond (any_flag (conv_flags ts)) (method_def [] t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2
 
 -- ---- A struct whose field types name it (#1008)
 --
@@ -1019,17 +1120,46 @@ more_node t a at ns ts cs body b = cond (closure_ok ts cs)
   (let tr = main_read t (hoist (r_more t a at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
   (unsupported b)
 
--- A method, its parameters' kinds allowed (`va_ok`): the closures in its body defined first (#1578).
-abbrev pub method_built : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
-method_built f at ns ts body b = cond (eqb (length f) 0)
+-- A method, its parameters' kinds allowed (`va_ok`): the closures in its body defined first (#1578), then
+-- its static parameters' `TypeVar`s (`ps`, #1519; lowered by `go`).
+abbrev pub method_built : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × Res) → List ℕ → ℕ → List (List ℕ)
+  → List (Option PType) → Res → Build → LOperand × Build
+method_built go c ps f at ns ts body b = cond (eqb (length f) 0)
   -- A call method (#1850): no function to declare; the value `nothing`, as 1.14's thunk returns.
-  (nothing_op, method_def f at ns ts (strip body) (hoist body b))
-  (emit (l_atom (l_global main f)) (method_def f at ns ts (strip body) (hoist body (declared f b))))
+  (nothing_op, let e = tvars go c [] ps (hoist body b) in method_def e.0 f at ns ts (strip body) e.1)
+  (emit (l_atom (l_global main f)) (let e = tvars go c [] ps (hoist body (declared f b)) in method_def e.0 f at ns ts (strip body) e.1))
 
 -- A method: declared; its `define_method` (its types; its body the next of the program's), the world
 -- advanced again; and the function the value, as 1.14 lowers one.
-abbrev pub method_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → LOperand × Build
-method_node f at ns ts body b = cond (va_ok ts) (method_built f at ns ts body b) (unsupported b)
+abbrev pub method_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × Res) → List ℕ → ℕ → List (List ℕ)
+  → List (Option PType) → Res → Build → LOperand × Build
+method_node go c ps f at ns ts body b = cond (va_ok ts) (method_built go c ps f at ns ts body b) (unsupported b)
+
+-- A method's static parameters, each `where`'s name and `TypeVar` call, the first outermost, and the
+-- definition inside them (#1519).
+abbrev pub where_parts : Res → List (List ℕ × Res) × Res
+where_parts (r_where x tv m) = ((x, tv) ∷ (where_parts m).0, (where_parts m).1)
+where_parts other = ([], other)
+
+-- Whether a name is among names.
+abbrev pub any_same : List ℕ → List (List ℕ) → Bool
+any_same x [] = false
+any_same x (y ∷ ys) = same x y || any_same x ys
+
+-- Whether no name is among the names after it.
+abbrev pub distinct : List (List ℕ) → Bool
+distinct [] = true
+distinct (x ∷ xs) = not (any_same x xs) && distinct xs
+
+abbrev pub part_names : List (List ℕ × Res) → List (List ℕ)
+part_names [] = []
+part_names (p ∷ ps) = p.0 ∷ part_names ps
+
+-- A method with static parameters: a method's; around anything else, or with a name twice (1.14's
+-- `function static parameter name not unique`), not supported yet.
+abbrev pub where_method : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × Res) → Res → Build → LOperand × Build
+where_method go c ps (r_method f at ns ts body) b = cond (distinct (part_names ps)) (method_node go c ps f at ns ts body b) (unsupported b)
+where_method go c ps other b = unsupported b
 
 -- A global of Core as a value (#1235): one that has a value here (eval's `core_value`: a type it names, a
 -- type only its path names, #1650, or an intrinsic's value, #1607), as an operand of its own (1.14's
@@ -1070,7 +1200,9 @@ cmp (suc n) c (r_const x) b = const_node c x b
 cmp (suc n) c (r_gtype x) b = gtype_node c x b
 cmp (suc n) c (r_struct_decl at t s m ns ts dc) b = struct_decl_node at t s m ns ts dc b
 cmp (suc n) c (r_new t ns cs) b = let tr = main_read t b in let fs = new_fields t 1 2 ns cs tr.1 in emit (l_new_struct (tr.0 ∷ fs.0)) fs.1
-cmp (suc n) c (r_method f at ns ts body) b = method_node f at ns ts body b
+cmp (suc n) c (r_method f at ns ts body) b = method_node (cmp n) c [] f at ns ts body b
+cmp (suc n) c (r_where x tv m) b = where_method (cmp n) c ((x, tv) ∷ (where_parts m).0) (where_parts m).1 b
+cmp (suc n) c (r_static k) b = static_node c k b
 cmp (suc n) c (r_closure t at ns ts cs body) b = closure_node t at ns ts cs body b
 cmp (suc n) c (r_more t a at ns ts cs body) b = more_node t a at ns ts cs body b
 cmp (suc n) c other b = unsupported b
@@ -1084,7 +1216,7 @@ fuel = 1152921504606846976
 -- (#656).
 abbrev pub lower_build : List (List ℕ) → ℕ → Bool → Res → Build
 lower_build names k t r =
-  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t } in
+  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = [] } in
   let res = cmp fuel c0 r (empty_at k) in
   emit_ (l_ret res.0) res.1
 

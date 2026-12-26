@@ -58,6 +58,8 @@ export const CORPUS: Record<string, string[]> = {
   where: [
     "Vector{T} where T", "Vector{T} where T<:Integer", "A where T>:Int", "A where Int<:T<:Number", "Pair{T, S} where {T, S<:T}",
     "Vector{<:Integer}", "Pair{<:Integer, >:Int}", "Pair{<:Integer, T} where T",
+    // A method's static parameters (#1519).
+    "f(x::T) where T = x", "f(x::S, y::Vector{T}, z::T...) where {T, S<:Vector{T}} = (T, S)", "g(x::Vector{<:T}) where T = 1",
   ],
 };
 

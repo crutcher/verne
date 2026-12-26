@@ -77,13 +77,16 @@ pub struct Ctx {
     pub ssa: Vec<(Vec<u8>, LOperand)>,
     /// Whether the code is a top-level statement's, which Julia interprets, not a method body's (#1648).
     pub toplevel: bool,
+    /// The static parameters whose `TypeVar`s are bound so far, in `where` order (#1519).
+    pub statics: Vec<Vec<u8>>,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
     ghost Ctx = {
-        λ slots loops elem target pos count ssa toplevel.
-            record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa; toplevel = toplevel }
+        λ slots loops elem target pos count ssa toplevel statics.
+            record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa; toplevel = toplevel;
+                     statics = statics }
     };
 }
 
@@ -390,7 +393,7 @@ pub(crate) fn any_kw(items: &[CallArg]) -> bool
     false
 }
 
-/// The positional arguments, the latest first (`lw.pos_of`).
+/// The positional arguments, the latest first (`lw.static_pos`).
 pub(crate) fn pos_of(rev: Vec<CallArg>, out: &mut Vec<Res>)
     ensures { out.new ≡ out.old ++ reverse (lw.pos_of (reverse rev)) }
 {
@@ -806,7 +809,7 @@ fn indices(n: u64, c: &Ctx, t: &LOperand, k: u64, m: u64, rev: Vec<Res>, b: &mut
 {
     let mut rest = rev;
     if let Some(i) = rest.pop() {
-        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel };
+        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics) };
         let v = cmp(n, &at, i, b);
         out.push(v);
         indices(n, c, t, k.saturating_add(1), m, rest, b, out);
@@ -877,7 +880,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     } else {
         ex
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics) };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -1207,7 +1210,7 @@ fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
     for p in &c.ssa {
         ssa.push((copy(&p.0), dup(&p.1)));
     }
-    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel }
+    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics) }
 }
 
 /// A loop's labels before the enclosing ones.
@@ -1246,6 +1249,7 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         count: c.count,
         ssa: copy_ssa(&c.ssa),
         toplevel: c.toplevel,
+        statics: crate::reval::copy_names(&c.statics),
     };
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
@@ -1417,7 +1421,17 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             declared(&f, b);
             emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b)
         }
-        Res::Method(f, at, ns, ts, body) => method_node(f, at, ns, ts, *body, b),
+        Res::Method(f, at, ns, ts, body) => method_node(n - 1, c, &Vec::new(), f, at, ns, ts, *body, b),
+        // A method with static parameters (#1519): their `TypeVar`s, then the method.
+        Res::Where(x, p) => {
+            let (tv, m) = *p;
+            let (mut more, inner) = where_parts(m);
+            let mut ps: Vec<(Vec<u8>, Res)> = Vec::new();
+            ps.push((x, tv));
+            ps.append(&mut more);
+            where_method(n - 1, c, ps, inner, b)
+        }
+        Res::Static(k) => static_node(c, k, b),
         Res::Closure(t, at, ns, ts, cs, body) => closure_node(t, at, ns, ts, cs, *body, b),
         Res::More(t, at, ns, ts, cs, p) => {
             let (a, body) = *p;
@@ -1496,7 +1510,16 @@ fn curly_op(ns: &[TNode], b: &mut Build) -> LOperand
     ensures { result ≡ lw.top_op (lw.curly_ops ns.now [] b.old).0 }
     ensures { b.new ≡ (lw.curly_ops ns.now [] b.old).1 }
 {
-    let mut st: Vec<LOperand> = Vec::new();
+    curly_op_from(Vec::new(), ns, b)
+}
+
+/// A computed type's operand over a stack that starts with `st0` (`lw.curly_ops`, #1519: a method's static
+/// parameters' `TypeVar`s).
+fn curly_op_from(st0: Vec<LOperand>, ns: &[TNode], b: &mut Build) -> LOperand
+    ensures { result ≡ lw.top_op (lw.curly_ops ns.now st0 b.old).0 }
+    ensures { b.new ≡ (lw.curly_ops ns.now st0 b.old).1 }
+{
+    let mut st: Vec<LOperand> = st0;
     for x in ns {
         match x {
             TNode::Name(y) => st.push(main_read(copy(y), b)),
@@ -1641,11 +1664,12 @@ fn type_ops(ts: &[Option<PType>], b: &mut Build) -> Vec<LOperand>
     }
 }
 
-/// A method (`lw.method_node`): declared, its types, its `define_method` with its body the next of the
-/// program's, the world advanced again, and the function the value.
-fn method_node(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, body: Res, b: &mut Build) -> LOperand
-    ensures { result ≡ (lw.method_node f at ns ts body b.old).0 }
-    ensures { b.new ≡ (lw.method_node f at ns ts body b.old).1 }
+/// A method (`lw.method_node`): declared, its static parameters' `TypeVar`s (`ps`, #1519), its types, its
+/// `define_method` with its body the next of the program's, the world advanced again, and the function the
+/// value.
+fn method_node(n: u64, c: &Ctx, ps: &[(Vec<u8>, Res)], f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, body: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.method_node (lw.cmp n) c.now ps.now f at ns ts body b.old).0 }
+    ensures { b.new ≡ (lw.method_node (lw.cmp n) c.now ps.now f at ns ts body b.old).1 }
 {
     if !va_ok(&ts) {
         return unsupported(b);
@@ -1653,13 +1677,319 @@ fn method_node(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, 
     if f.len() == 0 {
         // A call method (#1850): no function to declare; the value `nothing`.
         hoist(&body, b);
-        method_def(f, at, ns, ts, strip(&body), b);
+        let env = tvars(n, c, ps, b);
+        method_def(&env, f, at, ns, ts, strip(&body), b);
         return LOperand::Literal(Value::Nothing);
     }
     declared(&f, b);
     hoist(&body, b);
-    method_def(copy(&f), at, ns, ts, strip(&body), b);
+    let env = tvars(n, c, ps, b);
+    method_def(&env, copy(&f), at, ns, ts, strip(&body), b);
     emit(LStmt::Atom(LOperand::Global(Module::Main, f)), b)
+}
+
+// ---- A method's static parameters (#1519)
+
+/// The context with a static parameter `x` bound to its `TypeVar`'s operand `o` (`lw.with_static`).
+fn with_static(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
+    ensures { result ≡ lw.with_static c.now x o }
+{
+    let mut w = with_ssa(c, copy(&x), o);
+    w.statics.push(x);
+    w
+}
+
+/// A static parameter read (`lw.static_node`): in a later bound, its `TypeVar`'s value; in a body,
+/// `static_parameter k`.
+fn static_node(c: &Ctx, k: usize, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.static_node c.now k b.old).0 }
+    ensures { b.new ≡ (lw.static_node c.now k b.old).1 }
+{
+    if !c.toplevel {
+        return emit(LStmt::StaticParam(k), b);
+    }
+    match nth_static(&c.statics, k) {
+        Some(x) => match ssa_op(&x, &c.ssa) {
+            Some(o) => o,
+            None => unsupported(b),
+        },
+        None => unsupported(b),
+    }
+}
+
+/// The `k`th static parameter's name, from 1 (`lw.nth_static`).
+fn nth_static(xs: &[Vec<u8>], k: usize) -> Option<Vec<u8>>
+    ensures { result ≡ lw.nth_static xs.now k }
+{
+    match xs.split_first() {
+        None => None,
+        Some((x, rest)) => {
+            if k == 1 { Some(copy(x)) } else { nth_static(rest, k.saturating_sub(1)) }
+        }
+    }
+}
+
+/// Each static parameter's `TypeVar` call lowered in `where` order, each bound for the later ones
+/// (`lw.tvars`): the names and their operands.
+fn tvars(n: u64, c: &Ctx, ps: &[(Vec<u8>, Res)], b: &mut Build) -> Vec<(Vec<u8>, LOperand)>
+    ensures { result ≡ (lw.tvars (lw.cmp n) c.now [] ps.now b.old).0 }
+    ensures { b.new ≡ (lw.tvars (lw.cmp n) c.now [] ps.now b.old).1 }
+{
+    let mut env: Vec<(Vec<u8>, LOperand)> = Vec::new();
+    let mut cur = copy_ctx(c);
+    for p in ps {
+        let o = tvar_node(n, &cur, crate::reval::dup_res(&p.1), b);
+        cur = with_static(&cur, copy(&p.0), dup(&o));
+        env.push((copy(&p.0), o));
+    }
+    env
+}
+
+/// A call's head (`lw.is_call`).
+fn is_call(r: &Res) -> bool
+    ensures { result ≡ lw.is_call r.now }
+{
+    match r {
+        Res::Head(h) => same_head(*h, Head::Call),
+        _ => false,
+    }
+}
+
+/// A static parameter's bound, a call of Core's `TypeVar` (`lw.tv_call`): its arguments' values, then the
+/// call.
+fn tv_call(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.tv_call (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.tv_call (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Res::CoreRef(f)) => {
+            if !lexer::scan::same(&f, b"TypeVar") {
+                return unsupported(b);
+            }
+            let mut xs: Vec<LOperand> = Vec::new();
+            xs.push(LOperand::Global(Module::Core, f));
+            values(n, c, rest, b, &mut xs);
+            emit(LStmt::Call(xs), b)
+        }
+        _ => unsupported(b),
+    }
+}
+
+/// A static parameter's `TypeVar` (`lw.tvar_node`), from its bound's call.
+fn tvar_node(n: u64, c: &Ctx, tv: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.tvar_node (lw.cmp n) c.now tv b.old).0 }
+    ensures { b.new ≡ (lw.tvar_node (lw.cmp n) c.now tv b.old).1 }
+{
+    let (bot, rev) = rspine_go(tv, Vec::new());
+    if is_call(&bot) {
+        tv_call(n, c, rev, b)
+    } else {
+        unsupported(b)
+    }
+}
+
+/// The context, copied.
+fn copy_ctx(c: &Ctx) -> Ctx
+    ensures { result ≡ c.now }
+{
+    Ctx {
+        slots: c.slots,
+        loops: copy_loops(&c.loops),
+        elem: dup(&c.elem),
+        target: dup_target(&c.target),
+        pos: c.pos,
+        count: c.count,
+        ssa: copy_ssa(&c.ssa),
+        toplevel: c.toplevel,
+        statics: crate::reval::copy_names(&c.statics),
+    }
+}
+
+/// The static parameters' names (`lw.env_names`).
+fn env_names(env: &[(Vec<u8>, LOperand)]) -> Vec<Vec<u8>>
+    ensures { result ≡ lw.env_names env.now }
+{
+    match env.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            out.push(copy(&p.0));
+            let mut more = env_names(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// Their `TypeVar`s' operands (`lw.env_ops`).
+fn env_ops(env: &[(Vec<u8>, LOperand)]) -> Vec<LOperand>
+    ensures { result ≡ lw.env_ops env.now }
+{
+    match env.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => {
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(dup(&p.1));
+            let mut more = env_ops(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// The position of `x` among the names, from `i` (`lw.static_pos`).
+fn static_pos(xs: &[Vec<u8>], x: &[u8], i: usize) -> Option<usize>
+    ensures { result ≡ lw.static_pos xs.now x.now i }
+{
+    match xs.split_first() {
+        None => None,
+        Some((y, rest)) => {
+            if lexer::scan::same(y, x) { Some(i) } else { static_pos(rest, x, i.saturating_add(1)) }
+        }
+    }
+}
+
+/// A computed type's nodes over a stack that starts with the static parameters' `TypeVar`s, a name of one
+/// a copy of it from below (`lw.picks`), `k` the stack's depth.
+fn picks(xs: &[Vec<u8>], k: usize, ns: &[TNode]) -> Vec<TNode>
+    ensures { result ≡ lw.picks xs.now k ns.now }
+{
+    match ns.split_first() {
+        None => Vec::new(),
+        Some((t, rest)) => {
+            let (node, k2) = match t {
+                TNode::Name(y) => match static_pos(xs, y, 0) {
+                    Some(i) => (TNode::Pick(k.saturating_sub(i.saturating_add(1))), k.saturating_add(1)),
+                    None => (TNode::Name(copy(y)), k.saturating_add(1)),
+                },
+                TNode::Lit(_) => (crate::copy_node(t), k.saturating_add(1)),
+                TNode::Sym(_) => (crate::copy_node(t), k.saturating_add(1)),
+                TNode::Apply(m) => (TNode::Apply(*m), k.saturating_sub(*m)),
+                TNode::Call(m) => (TNode::Call(*m), k.saturating_sub(*m)),
+                TNode::TVar(_, _) => (crate::copy_node(t), k),
+                TNode::Pick(d) => (TNode::Pick(*d), k.saturating_add(1)),
+                TNode::UnionAll => (TNode::UnionAll, k.saturating_sub(1)),
+            };
+            let mut out: Vec<TNode> = Vec::new();
+            out.push(node);
+            let mut more = picks(xs, k2, rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// A method's type with its static parameters bound (`lw.sig_op`): a name of one, its `TypeVar`; a curly,
+/// over a stack that starts with them; any other, as `type_op` has it.
+fn sig_op(env: &[(Vec<u8>, LOperand)], t: &Option<PType>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.sig_op env.now t.now b.old).0 }
+    ensures { b.new ≡ (lw.sig_op env.now t.now b.old).1 }
+{
+    match t {
+        Some(PType::Name(x)) => match ssa_op(x, env) {
+            Some(o) => o,
+            None => main_read(copy(x), b),
+        },
+        Some(PType::Va(x)) => match ssa_op(x, env) {
+            Some(o) => o,
+            None => main_read(copy(x), b),
+        },
+        Some(PType::Curly(ns)) => {
+            let names = env_names(env);
+            let ps = picks(&names, env.len(), ns);
+            curly_op_from(env_ops(env), &ps, b)
+        }
+        _ => type_op(t, b),
+    }
+}
+
+/// A method's types, in order (`lw.sig_ops`).
+fn sig_ops(env: &[(Vec<u8>, LOperand)], ts: &[Option<PType>], b: &mut Build) -> Vec<LOperand>
+    ensures { result ≡ (lw.sig_ops env.now ts.now b.old).0 }
+    ensures { b.new ≡ (lw.sig_ops env.now ts.now b.old).1 }
+{
+    match ts.split_first() {
+        Some((t, rest)) => {
+            let op = sig_op(env, t, b);
+            let mut more = sig_ops(env, rest, b);
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(op);
+            out.append(&mut more);
+            out
+        }
+        None => Vec::new(),
+    }
+}
+
+/// A method's static parameters and the definition inside them (`lw.where_parts`).
+fn where_parts(r: Res) -> (Vec<(Vec<u8>, Res)>, Res)
+    ensures { result ≡ lw.where_parts r }
+{
+    match r {
+        Res::Where(x, p) => {
+            let (tv, m) = *p;
+            let (mut more, inner) = where_parts(m);
+            let mut out: Vec<(Vec<u8>, Res)> = Vec::new();
+            out.push((x, tv));
+            out.append(&mut more);
+            (out, inner)
+        }
+        other => (Vec::new(), other),
+    }
+}
+
+/// Whether a name is among names (`lw.any_same`).
+fn any_same(x: &[u8], ys: &[Vec<u8>]) -> bool
+    ensures { result ≡ lw.any_same x.now ys.now }
+{
+    match ys.split_first() {
+        None => false,
+        Some((y, rest)) => lexer::scan::same(x, y) | any_same(x, rest),
+    }
+}
+
+/// Whether no name is among the names after it (`lw.distinct`).
+fn distinct(xs: &[Vec<u8>]) -> bool
+    ensures { result ≡ lw.distinct xs.now }
+{
+    match xs.split_first() {
+        None => true,
+        Some((x, rest)) => !any_same(x, rest) & distinct(rest),
+    }
+}
+
+/// The static parameters' names (`lw.part_names`).
+fn part_names(ps: &[(Vec<u8>, Res)]) -> Vec<Vec<u8>>
+    ensures { result ≡ lw.part_names ps.now }
+{
+    match ps.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            out.push(copy(&p.0));
+            let mut more = part_names(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// A method with static parameters (`lw.where_method`): a method's, its names distinct; else not supported yet.
+fn where_method(n: u64, c: &Ctx, ps: Vec<(Vec<u8>, Res)>, m: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.where_method (lw.cmp n) c.now ps m b.old).0 }
+    ensures { b.new ≡ (lw.where_method (lw.cmp n) c.now ps m b.old).1 }
+{
+    match m {
+        Res::Method(f, at, ns, ts, body) => {
+            if distinct(&part_names(&ps)) {
+                method_node(n, c, &ps, f, at, ns, ts, *body, b)
+            } else {
+                unsupported(b)
+            }
+        }
+        _ => unsupported(b),
+    }
 }
 
 // ---- Closures (#1578)
@@ -1806,15 +2136,17 @@ fn more_node(t: Vec<u8>, a: usize, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<P
 }
 
 /// A method's `define_method` and its body kept, the world advanced (`lw.method_def`).
-fn method_def(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, body: Res, b: &mut Build)
-    ensures { b.new ≡ lw.method_def f at ns ts body b.old }
+/// With static parameters (#1519), their `TypeVar`s (`env`) are its types' names of them and its type
+/// variables.
+fn method_def(env: &[(Vec<u8>, LOperand)], f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, body: Res, b: &mut Build)
+    ensures { b.new ≡ lw.method_def env.now f at ns ts body b.old }
 {
     let isva = last_va(&ts);
-    let ops = type_ops(&ts, b);
+    let ops = sig_ops(env, &ts, b);
     let k = b.base.saturating_add(b.defs.len());
     // A call method (#1850): its types start with the callee's.
     let nargs = if f.len() == 0 { ts.len().saturating_add(0) } else { ts.len().saturating_add(1) };
-    emit_(LStmt::DefineMethod(f, ops, Vec::new(), k), b);
+    emit_(LStmt::DefineMethod(f, ops, env_ops(env), k), b);
     b.defs.push(Def { names: ns, nargs, isva, body, site: at });
     emit_(LStmt::LatestWorld, b);
 }
@@ -1991,10 +2323,10 @@ fn default_ctors(at: usize, t: Vec<u8>, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>
     let cs = conv_flags(&ts);
     let anys = any_types(ts.len());
     let body = Res::New(copy(&t), ir::copy_names(&ns), Vec::new());
-    method_def(copy(&t), at, self_and(&ns), ts, body, b);
+    method_def(&Vec::new(), copy(&t), at, self_and(&ns), ts, body, b);
     if any_flag(&cs) {
         let body2 = Res::New(copy(&t), ir::copy_names(&ns), cs);
-        method_def(t, at, self_and(&ns), anys, body2, b);
+        method_def(&Vec::new(), t, at, self_and(&ns), anys, body2, b);
     }
 }
 
@@ -2123,6 +2455,7 @@ fn lower_build(names: &[Vec<u8>], k: usize, top: bool, r: Res) -> Build
         count: 0,
         ssa: Vec::new(),
         toplevel: top,
+        statics: Vec::new(),
     };
     let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new() };
     let v = cmp(FUEL, &c, r, &mut b);

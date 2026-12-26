@@ -40,7 +40,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, const_ssa, gtype_ssa
 from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.lower.specs.Desugar use FCallee, f_call, f_global
-from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global
+from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global, l_static_param
 from Rattle.lower.specs.Scopes use Res
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -275,6 +275,8 @@ slots_in n (sc.r_app f a) = slots_in n f && slots_in n a
 slots_in n (sc.loop l it body) = slots_in n it && slots_in n body
 slots_in n (sc.r_seq x y) = slots_in n x && slots_in n y
 slots_in n (sc.r_ssa_let x v body) = slots_in n v && slots_in n body
+-- A method's static parameters (#1519): their `TypeVar`s' bounds, at the top, and the method.
+slots_in n (sc.r_where x tv m) = slots_in n tv && slots_in n m
 slots_in n (sc.r_destructure p v) = slots_in n p && slots_in n v
 slots_in n other = true
 
@@ -1008,7 +1010,7 @@ while_node-ok go ih c cc (k ∷ body ∷ []) hs b e =
   let rk = go c k b0 in
   let hk = ih c cc k (and-l (slots_in S k) (slots_in S body && true) hs) b0 e in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (top.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
   let b1 = lw.emit_ (l_gotoifnot rk.0 ex.0) rk.1 in
   let h1 = emit-fine S (l_gotoifnot rk.0 ex.0) rk.1 hk.1.0.1 (ns-lop (S + lw.Build.extra rk.1) rk.0 hk.0) in
   let rb = go inner body b1 in
@@ -1184,7 +1186,7 @@ for_node-ok go ih c cc later it body hit hbody b e =
         (fine-then S done.1 going.1 st.1 hgoing.1 (fine-then S going.1 b1 st.1 (emit-fine S (l_gotoifnot going.0 ex.0) going.1 ex0 refl)
           (fine-then S b1 ee.1 st.1 he.1 hst.1))))))))) in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (cont.0, lw.break_of later c ex.0) ∷ lw.Ctx.loops c; elem = ee.0;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
   let rb = go inner body st.1 in
   let hb = ih inner (refl, cc.1, cc.2) body hbody st.1 ex0 in
   let eb = hb.1.0.1 in
@@ -1310,14 +1312,57 @@ nargs-le f ts n h = elim (dec (eqb (length f) 0)) [
   | inr nz ↦ grind (nz, h)
 ]
 
-pub method_def-fine : (S : ℕ) (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
-    → slots_in (length ns) body ≡ true → leb (lw.sat_add (length ts) 1) (length ns) ≡ true → Stays S (lw.method_def f at ns ts body)
-method_def-fine S f at ns ts body hb hn b e =
-  let to = lw.type_ops ts b in
-  let hto = type_ops-ok S ts b e in
+-- ---- A method's static parameters (#1519)
+
+pub ssa_ns-append : (xs ys : List (List ℕ × LOperand)) → ssa_ns xs ≡ true → ssa_ns ys ≡ true → ssa_ns (xs ++ ys) ≡ true
+ssa_ns-append [] ys h k = k
+ssa_ns-append (p ∷ ps) ys h k =
+  and-both (not_slot p.1) (ssa_ns (ps ++ ys)) (and-l (not_slot p.1) (ssa_ns ps) h) (ssa_ns-append ps ys (and-r (not_slot p.1) (ssa_ns ps) h) k)
+
+pub env_ops-ns : (env : List (List ℕ × LOperand)) → ssa_ns env ≡ true → all_not_slot (lw.env_ops env) ≡ true
+env_ops-ns [] h = refl
+env_ops-ns (p ∷ ps) h =
+  and-both (not_slot p.1) (all_not_slot (lw.env_ops ps)) (and-l (not_slot p.1) (ssa_ns ps) h) (env_ops-ns ps (and-r (not_slot p.1) (ssa_ns ps) h))
+
+-- A name of a static parameter, its `TypeVar`; any other, Main's, read.
+pub env_read-ok : (S : ℕ) (t : List ℕ) (o : Option LOperand) → opt_ns o ≡ true
+    → Code S (λ b. elim o [ | some p ↦ (p, b) | none ↦ lw.main_read t b ])
+env_read-ok S t (some p) h b e = (h, fine-refl S b e)
+env_read-ok S t none h b e = main_read-ok S t b e
+
+pub sig_op-ok : (S : ℕ) (env : List (List ℕ × LOperand)) → ssa_ns env ≡ true → (t : Option PType) → Code S (lw.sig_op env t)
+sig_op-ok S env h (some (tname t)) b e = env_read-ok S t (lw.ssa_op t env) (ssa_op-ns t env h) b e
+sig_op-ok S env h (some (tva t)) b e = env_read-ok S t (lw.ssa_op t env) (ssa_op-ns t env h) b e
+sig_op-ok S env h (some (tcurly ns)) b e =
+  let ps = lw.picks (lw.env_names env) (length env) ns in
+  let r = curly_ops-ok S ps (lw.env_ops env) b e (env_ops-ns env h) in
+  (top-of (get_elem? (lw.curly_ops ps (lw.env_ops env) b).0 (length (lw.curly_ops ps (lw.env_ops env) b).0 - 1))
+     (ns-get_elem (lw.curly_ops ps (lw.env_ops env) b).0 (length (lw.curly_ops ps (lw.env_ops env) b).0 - 1) r.0), r.1)
+sig_op-ok S env h (some tva_any) b e = type_op-ok S (some tva_any) b e
+sig_op-ok S env h (some (tcore t)) b e = type_op-ok S (some (tcore t)) b e
+sig_op-ok S env h (some (tfn f)) b e = type_op-ok S (some (tfn f)) b e
+sig_op-ok S env h none b e = type_op-ok S none b e
+
+pub sig_ops-ok : (S : ℕ) (env : List (List ℕ × LOperand)) → ssa_ns env ≡ true → (ts : List (Option PType)) (b : lw.Build)
+    → lw.Build.extra b ≤ lw.top → Oks S b (lw.sig_ops env ts b)
+sig_ops-ok S env h [] b e = (refl, fine-refl S b e)
+sig_ops-ok S env h (t ∷ ts) b e =
+  let r = sig_op-ok S env h t b e in
+  let rs = sig_ops-ok S env h ts (lw.sig_op env t b).1 r.1.0.1 in
+  let R : lw.Build = (lw.sig_ops env ts (lw.sig_op env t b).1).1 in
+  (and-both (not_slot (lw.sig_op env t b).0) (all_not_slot (lw.sig_ops env ts (lw.sig_op env t b).1).0) r.0 rs.0, fine-then S b (lw.sig_op env t b).1 R r.1 rs.1)
+
+pub method_def-fine : (S : ℕ) (env : List (List ℕ × LOperand)) (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → ssa_ns env ≡ true → slots_in (length ns) body ≡ true → leb (lw.sat_add (length ts) 1) (length ns) ≡ true
+    → Stays S (lw.method_def env f at ns ts body)
+method_def-fine S env f at ns ts body he hb hn b e =
+  let to = lw.sig_ops env ts b in
+  let hto = sig_ops-ok S env he ts b e in
   let k = lw.sat_add (lw.Build.base to.1) (length (lw.Build.defs to.1)) in
-  let b2 = lw.emit_ (l_define_method f to.0 [] k) to.1 in
-  let f2 = emit-fine S (l_define_method f to.0 [] k) to.1 hto.1.0.1 (and-both (lops_slots (S + lw.Build.extra to.1) to.0) true (ns-lops (S + lw.Build.extra to.1) to.0 hto.0) refl) in
+  let b2 = lw.emit_ (l_define_method f to.0 (lw.env_ops env) k) to.1 in
+  let f2 = emit-fine S (l_define_method f to.0 (lw.env_ops env) k) to.1 hto.1.0.1
+    (and-both (lops_slots (S + lw.Build.extra to.1) to.0) (lops_slots (S + lw.Build.extra to.1) (lw.env_ops env))
+      (ns-lops (S + lw.Build.extra to.1) to.0 hto.0) (ns-lops (S + lw.Build.extra to.1) (lw.env_ops env) (env_ops-ns env he))) in
   let d : lw.Def = record { names = ns; nargs = cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1); isva = lw.last_va ts; body = body; site = at } in
   let b3 = lw.add_def d b2 in
   let hd = nargs-le f ts (length ns) hn in
@@ -1330,11 +1375,11 @@ pub default_ctors-ok : (S : ℕ) (at : ℕ) (t : List ℕ) (ns : List (List ℕ)
 default_ctors-ok S at t ns ts hl b1 e =
   let ns1 = bytes "#self#" ∷ ns in
   let hnew : slots_in (length ns1) (sc.r_new t ns []) ≡ true = grind in
-  let b2 = lw.method_def t at ns1 ts (sc.r_new t ns []) b1 in
-  let f2 = method_def-fine S t at ns1 ts (sc.r_new t ns []) hnew (grind (hl)) b1 e in
+  let b2 = lw.method_def [] t at ns1 ts (sc.r_new t ns []) b1 in
+  let f2 = method_def-fine S [] t at ns1 ts (sc.r_new t ns []) refl hnew (grind (hl)) b1 e in
   let hnew2 : slots_in (length ns1) (sc.r_new t ns (lw.conv_flags ts)) ≡ true = grind in
-  let f3 = method_def-fine S t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) hnew2 (grind (hl, lengths)) b2 f2.0.1 in
-  let R : lw.Build = cond (lw.any_flag (lw.conv_flags ts)) (lw.method_def t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2) b2 in
+  let f3 = method_def-fine S [] t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) refl hnew2 (grind (hl, lengths)) b2 f2.0.1 in
+  let R : lw.Build = cond (lw.any_flag (lw.conv_flags ts)) (lw.method_def [] t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2) b2 in
   fine-then S b1 b2 R f2 (cond-of (Fine S b2) (lw.any_flag (lw.conv_flags ts)) _ _ f3 (fine-refl S b2 f2.0.1))
 
 -- A struct declared (#1008): reserved and filled, or at once; its supertype's operand no slot.
@@ -1516,31 +1561,105 @@ more_node-ok S t a at ns ts cs body h b e =
     (ok-then S b hb R fh (ok-then S hb tr.1 R htr.1 (emit-ok S (l_new_struct (tr.0 ∷ [])) tr.1 fh.0.1 refl)))
     (unsupported-ok S b e)
 
--- A method built: a call method (#1850) declares nothing and is `nothing`; any other is its function.
-pub method_built-ok : (S : ℕ) (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
-    → slots_in (length ns) body ≡ true → leb (lw.sat_add (length ts) 1) (length ns) ≡ true → Code S (lw.method_built f at ns ts body)
-method_built-ok S f at ns ts body hb hn b e =
+-- A method's static parameters' `TypeVar` calls (#1519), each part's slots below `n`.
+abbrev pub parts_in : ℕ → List (List ℕ × Res) → Bool
+parts_in n [] = true
+parts_in n (p ∷ ps) = slots_in n p.1 && parts_in n ps
+
+pub where_parts-in : (n : ℕ) (m : Res) → slots_in n m ≡ true
+    → (parts_in n (lw.where_parts m).0 ≡ true) × (slots_in n (lw.where_parts m).1 ≡ true)
+where_parts-in n (sc.r_where x tv m) h =
+  let k = where_parts-in n m (and-r (slots_in n tv) (slots_in n m) h) in
+  (and-both (slots_in n tv) (parts_in n (lw.where_parts m).0) (and-l (slots_in n tv) (slots_in n m) h) k.0, k.1)
+where_parts-in n other h = (refl, h)
+
+-- Each static parameter's `TypeVar`, lowered by `go` in a context binding the earlier ones: no slot.
+-- A static parameter's bound: its `TypeVar` call's arguments, then the call; or `unsupported`.
+pub tv_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.tv_call go c args)
+tv_call-ok go ih c cc (sc.r_core f ∷ args) hs b e =
+  cond-of (Ok (lw.Ctx.slots c) b) (same f (bytes "TypeVar")) _ _
+    (values-call-ok go ih c cc (l_global core f) refl args (and-r true (all_in (lw.Ctx.slots c) args) hs) b e)
+    (unsupported-ok (lw.Ctx.slots c) b e)
+tv_call-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub tvar_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (tv : Res)
+    → slots_in (lw.Ctx.slots c) tv ≡ true → Code (lw.Ctx.slots c) (lw.tvar_node go c tv)
+tvar_node-ok go ih c cc tv hs b e =
+  cond-of (Ok (lw.Ctx.slots c) b) (lw.is_call (lw.rspine tv).0) _ _
+    (tv_call-ok go ih c cc (lw.rspine tv).1 (rspine-in (lw.Ctx.slots c) tv hs).1 b e)
+    (unsupported-ok (lw.Ctx.slots c) b e)
+
+pub tvars-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c
+    → (env : List (List ℕ × LOperand)) → ssa_ns env ≡ true → (ps : List (List ℕ × Res)) → parts_in (lw.Ctx.slots c) ps ≡ true
+    → (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → (ssa_ns (lw.tvars go c env ps b).0 ≡ true) × Fine (lw.Ctx.slots c) b (lw.tvars go c env ps b).1
+tvars-ok go gg c cc env he [] hp b e = (he, fine-refl (lw.Ctx.slots c) b e)
+tvars-ok go gg c cc env he (p ∷ ps) hp b e =
+  let S = lw.Ctx.slots c in
+  let r = lw.tvar_node go c p.1 b in
+  let hr = tvar_node-ok go gg c cc p.1 (and-l (slots_in S p.1) (parts_in S ps) hp) b e in
+  let c1 = lw.with_static c p.0 r.0 in
+  let env1 = env ++ ((p.0, r.0) ∷ []) in
+  let k = tvars-ok go gg c1 (cc.0, cc.1, and-both (not_slot r.0) (ssa_ns (lw.Ctx.ssa c)) hr.0 cc.2)
+    env1 (ssa_ns-append env ((p.0, r.0) ∷ []) he (and-both (not_slot r.0) true hr.0 refl)) ps (and-r (slots_in S p.1) (parts_in S ps) hp) r.1 hr.1.0.1 in
+  (k.0, fine-then S b r.1 (lw.tvars go c1 env1 ps r.1).1 hr.1 k.1)
+
+pub static_read-ok : (S : ℕ) (c : lw.Ctx) → CtxOK c → (o : Option (List ℕ))
+    → Code S (λ b. elim o [ | some x ↦ elim (lw.ssa_op x (lw.Ctx.ssa c)) [ | some p ↦ (p, b) | none ↦ lw.unsupported b ] | none ↦ lw.unsupported b ])
+static_read-ok S c cc (some x) b e = ssa_ref-ok S (lw.ssa_op x (lw.Ctx.ssa c)) (ssa_op-ns x (lw.Ctx.ssa c) cc.2) b e
+static_read-ok S c cc none b e = unsupported-ok S b e
+
+pub static_node-ok : (c : lw.Ctx) → CtxOK c → (k : ℕ) → Code (lw.Ctx.slots c) (lw.static_node c k)
+static_node-ok c cc k b e =
+  cond-of (Ok (lw.Ctx.slots c) b) (lw.Ctx.toplevel c) _ _ (static_read-ok (lw.Ctx.slots c) c cc (lw.nth_static (lw.Ctx.statics c) k) b e)
+    (emit-ok (lw.Ctx.slots c) (l_static_param k) b e refl)
+
+-- A method built: a call method (#1850) declares nothing and is `nothing`; any other is its function. Its
+-- static parameters' `TypeVar`s (#1519) are lowered by `go`.
+pub method_built-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c
+    → (ps : List (List ℕ × Res)) → parts_in (lw.Ctx.slots c) ps ≡ true
+    → (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → slots_in (length ns) body ≡ true → leb (lw.sat_add (length ts) 1) (length ns) ≡ true
+    → Code (lw.Ctx.slots c) (lw.method_built go c ps f at ns ts body)
+method_built-ok go gg c cc ps hp f at ns ts body hb hn b e =
+  let S = lw.Ctx.slots c in
   let b0 = lw.declared f b in
   let f0 = declared-fine S f b e in
   let b1 = lw.hoist body b0 in
   let f1 = hoist-fine S (length ns) body hb b0 e in
-  let b2 = lw.method_def f at ns ts (lw.strip body) b1 in
-  let f2 = method_def-fine S f at ns ts (lw.strip body) (strip-in (length ns) body hb) hn b1 f1.0.1 in
+  let t1 = lw.tvars go c [] ps b1 in
+  let g1 = tvars-ok go gg c cc [] refl ps hp b1 f1.0.1 in
+  let b2 = lw.method_def t1.0 f at ns ts (lw.strip body) t1.1 in
+  let f2 = method_def-fine S t1.0 f at ns ts (lw.strip body) g1.0 (strip-in (length ns) body hb) hn t1.1 g1.1.0.1 in
   let R : LOperand × lw.Build = lw.emit (l_atom (l_global main f)) b2 in
   let c1 = lw.hoist body b in
   let k1 = hoist-fine S (length ns) body hb b e in
-  let c2 = lw.method_def f at ns ts (lw.strip body) c1 in
-  let k2 = method_def-fine S f at ns ts (lw.strip body) (strip-in (length ns) body hb) hn c1 k1.0.1 in
+  let u1 = lw.tvars go c [] ps c1 in
+  let v1 = tvars-ok go gg c cc [] refl ps hp c1 k1.0.1 in
+  let c2 = lw.method_def u1.0 f at ns ts (lw.strip body) u1.1 in
+  let k2 = method_def-fine S u1.0 f at ns ts (lw.strip body) v1.0 (strip-in (length ns) body hb) hn u1.1 v1.1.0.1 in
   cond-of (Ok S b) (eqb (length f) 0) _ _
-    (refl, fine-then S b c1 c2 k1 k2)
-    (ok-then S b b2 R (fine-then S b b0 b2 f0 (fine-then S b0 b1 b2 f1 f2)) (emit-ok S (l_atom (l_global main f)) b2 f2.0.1 refl))
+    (refl, fine-then S b c1 c2 k1 (fine-then S c1 u1.1 c2 v1.1 k2))
+    (ok-then S b b2 R (fine-then S b b0 b2 f0 (fine-then S b0 b1 b2 f1 (fine-then S b1 t1.1 b2 g1.1 f2))) (emit-ok S (l_atom (l_global main f)) b2 f2.0.1 refl))
 
-pub method_node-ok : (S : ℕ) (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
-    → slots_in S (sc.r_method f at ns ts body) ≡ true → Code S (lw.method_node f at ns ts body)
-method_node-ok S f at ns ts body h b e =
+pub method_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c
+    → (ps : List (List ℕ × Res)) → parts_in (lw.Ctx.slots c) ps ≡ true
+    → (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → slots_in (lw.Ctx.slots c) (sc.r_method f at ns ts body) ≡ true → Code (lw.Ctx.slots c) (lw.method_node go c ps f at ns ts body)
+method_node-ok go gg c cc ps hp f at ns ts body h b e =
   let hb = and-l (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
   let hn = and-r (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
-  cond-of (Ok S b) (lw.va_ok ts) _ _ (method_built-ok S f at ns ts body hb hn b e) (unsupported-ok S b e)
+  cond-of (Ok (lw.Ctx.slots c) b) (lw.va_ok ts) _ _ (method_built-ok go gg c cc ps hp f at ns ts body hb hn b e) (unsupported-ok (lw.Ctx.slots c) b e)
+
+-- A method with static parameters (#1519), or not supported.
+pub where_method-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c
+    → (ps : List (List ℕ × Res)) (m : Res) → parts_in (lw.Ctx.slots c) ps ≡ true → slots_in (lw.Ctx.slots c) m ≡ true
+    → Code (lw.Ctx.slots c) (lw.where_method go c ps m)
+where_method-ok go gg c cc ps (sc.r_method f at ns ts body) hp hm b e =
+  cond-of (Ok (lw.Ctx.slots c) b) (lw.distinct (lw.part_names ps)) _ _ (method_node-ok go gg c cc ps hp f at ns ts body hm b e)
+    (unsupported-ok (lw.Ctx.slots c) b e)
+where_method-ok go gg c cc ps other hp hm b e = unsupported-ok (lw.Ctx.slots c) b e
 
 -- ---- The pass
 
@@ -1654,7 +1773,11 @@ cmp-slots (suc n) c cc (sc.r_gtype x) hr b e =
   gtype-ok (lw.Ctx.slots c) x (lw.ssa_op gtype_ssa (lw.Ctx.ssa c)) (ssa_op-ns gtype_ssa (lw.Ctx.ssa c) cc.2) b e
 cmp-slots (suc n) c cc (sc.r_struct_decl at t s m ns ts dc) hr b e = struct_decl-ok (lw.Ctx.slots c) at t s m ns ts dc hr b e
 cmp-slots (suc n) c cc (sc.r_new t ns cs) hr b e = new-ok (lw.Ctx.slots c) t ns cs b e hr
-cmp-slots (suc n) c cc (sc.r_method f at ns ts body) hr b e = method_node-ok (lw.Ctx.slots c) f at ns ts body hr b e
+cmp-slots (suc n) c cc (sc.r_method f at ns ts body) hr b e = method_node-ok (lw.cmp n) (cmp-slots n) c cc [] refl f at ns ts body hr b e
+cmp-slots (suc n) c cc (sc.r_where x tv m) hr b e =
+  let k = where_parts-in (lw.Ctx.slots c) (sc.r_where x tv m) hr in
+  where_method-ok (lw.cmp n) (cmp-slots n) c cc ((x, tv) ∷ (lw.where_parts m).0) (lw.where_parts m).1 k.0 k.1 b e
+cmp-slots (suc n) c cc (sc.r_static k) hr b e = static_node-ok c cc k b e
 cmp-slots (suc n) c cc (sc.r_closure t at ns ts cs body) hr b e = closure_node-ok (lw.Ctx.slots c) t at ns ts cs body hr b e
 cmp-slots (suc n) c cc (sc.r_more t a at ns ts cs body) hr b e = more_node-ok (lw.Ctx.slots c) t a at ns ts cs body hr b e
 cmp-slots (suc n) c cc other hr b e = unsupported-ok (lw.Ctx.slots c) b e
@@ -1663,7 +1786,7 @@ cmp-slots (suc n) c cc other hr b e = unsupported-ok (lw.Ctx.slots c) b e
 pub lower_build-slots : (names : List (List ℕ)) (k : ℕ) (t : Bool) (r : Res) → slots_in (length names) r ≡ true
     → Good (length names) (lw.lower_build names k t r)
 lower_build-slots names k t r hr =
-  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t } in
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = [] } in
   let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
   let h = cmp-slots lw.fuel c0 (refl, refl, refl) r hr (lw.empty_at k) (grind) in
   (emit-fine (length names) (l_ret res.0) res.1 h.1.0.1 (ns-lop (length names + lw.Build.extra res.1) res.0 h.0)).1 (h.1.1 (refl, refl))
