@@ -260,6 +260,8 @@ function defines_any(ex)
         foreach(a -> append!(out, defines_any(a isa Symbol ? Expr(:(=), a, nothing) : a)), ex.args)
     elseif h == :struct
         n = defined_name(ex.args[2]); n === nothing || push!(out, n)
+    elseif h == :typegroup  # 1.14's `typegroup … end`: mutually recursive structs, each defined
+        foreach(a -> append!(out, defines_any(a)), ex.args[1] isa Expr ? ex.args[1].args : ex.args)
     elseif h in (:abstract, :primitive)
         n = defined_name(ex.args[1]); n === nothing || push!(out, n)
     elseif h == :module
@@ -309,7 +311,7 @@ end
 function kind_of(ex)
     ex isa Expr || return "other"
     h = ex.head
-    h in (:function, :macro, :struct, :abstract, :primitive, :module) && return "def"
+    h in (:function, :macro, :struct, :typegroup, :abstract, :primitive, :module) && return "def"
     h == :(=) && is_definition_lhs(ex.args[1]) && return "def"
     h == :const && return "def"
     h in (:using, :import) && return "using"
