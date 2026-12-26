@@ -18,7 +18,7 @@ from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 use Rattle.semantics.specs as lim
 from Rattle.semantics.types use Limits
-from Rattle.ir.specs use
+from Rattle.ir.specs use user,
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, static_param, latestworld, declare_type, declare_struct, new_struct, reserve_struct, fill_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Process use Process, Event, quiet_p, find, held, is_imported, assignable, set_globals, declare, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
@@ -33,6 +33,7 @@ use Rattle.eval.specs.Process as pr
 -- Core's names (#2352), held below `Reflect.antt`.
 pub from Rattle.eval.specs.Modules use core_value, core_name
 from Rattle.eval.specs.Modules use main_read
+use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Reflect as rf
@@ -127,6 +128,7 @@ read ci (ssa j) m = elim (get_or (Frame.values (Machine.frame m)) (j - 1) none) 
 read ci (global main n) m = read_global n (Machine.process m)
 read ci (global base n) m = e.base_name n
 read ci (global core n) m = core_name n
+read ci (global (user k) n) m = md.module_get k n (Process.globals (Machine.process m)) (Process.modules (Machine.process m))
 read ci (literal v) m = ok v
 
 abbrev pub read_m : CodeInfo → Operand → MS Machine Value
@@ -139,12 +141,14 @@ pub data Result : Type 0 where
 
 -- ---- Calls
 
--- A callee: a builtin's name, as a global of Base. Any other is read (which may throw) and then isn't
--- supported, as no other value is a function yet.
+-- A callee: a builtin's name, as a global of Base, or of Main or a user module (#2353), which reach
+-- Base's names by `using Base`. Any other is read (which may throw) and then isn't supported, as no
+-- other value is a function yet.
 abbrev pub callee_m : CodeInfo → Operand → MS Machine (List ℕ)
 callee_m ci (global main n) = pure n
 callee_m ci (global base n) = pure n
 callee_m ci (global core n) = pure n
+callee_m ci (global (user k) n) = pure n
 callee_m ci f = bind (read_m ci f) (λ v. throw unsupported)
 
 -- A builtin applied, and what it prints, as a write; a process operation on the definitions
@@ -397,18 +401,19 @@ abbrev pub is_declare_op : Operand → Bool
 is_declare_op (global core n) = same n (bytes "declare_global")
 is_declare_op other = false
 
--- The name and strength of `Core.declare_global(Main, :n, strong)`, as lowering calls it (#2525). Its other
--- arguments (another module, a type, and those whose errors are Julia's `TypeError`s and
--- `ArgumentError`s) aren't supported: only lowering calls it, as a program can't read its value.
-abbrev pub declare_args : List Value → Option (List ℕ × Bool)
-declare_args (module_v zero mn ∷ symbol n ∷ bool s ∷ []) = some (n, s)
+-- The module, name and strength of `Core.declare_global(M, :n, strong)`, as lowering calls it (#2525), for
+-- Main or a module the program made (#2353). Its other arguments (Base or Core, a type, and those whose
+-- errors are Julia's `TypeError`s and `ArgumentError`s) aren't supported: only lowering calls it, as a
+-- program can't read its value.
+abbrev pub declare_args : List Value → Option (ℕ × List ℕ × Bool)
+declare_args (module_v k mn ∷ symbol n ∷ bool s ∷ []) = cond (eqb k 1 || eqb k 2) none (some (k, n, s))
 declare_args vs = none
 
--- `Core.declare_global(Main, :n, strong)` (#2525): `nothing`, Main's binding of `n` made what
--- `Process.declare` says.
+-- `Core.declare_global(M, :n, strong)` (#2525): `nothing`, module `M`'s binding of `n` made what
+-- `Process.declare` says (`module_declare`, #2353).
 abbrev pub declare_global_m : List Value → MS Machine Value
 declare_global_m vs m = elim (declare_args vs) [
-  | some a ↦ zoom machine_process (λ p. (done nothing, set_globals (declare a.0 a.1 (Process.globals p)) p)) m
+  | some a ↦ zoom machine_process (λ p. (done nothing, pr.module_declare a.0 a.1 a.2 p)) m
   | none ↦ throw (refused 1503) m
 ]
 
@@ -648,14 +653,20 @@ go_on (ok w) = done next
 go_on (thrown e) = stop e
 
 -- An assignment's target takes the value. A global of Main is assigned if its kind allows it; one with a
--- declared type takes the value converted (`rf.store_typed`, #2351), and any other is its error; any other
--- global isn't supported yet.
+-- declared type takes the value converted (`rf.store_typed`, #2351), and any other is its error. A user
+-- module's is assigned unless `md.user_store_blocks` gives its error (#2353). Base's and Core's aren't
+-- supported.
 abbrev pub store : Target → Value → MS Machine Control
 store (to_slot s) v m = (done next, put_slot s (some v) m)
 store (to_global main n) v m = zoom machine_process (λ p.
   cond (assignable (find n (Process.globals p)))
     (done next, set_globals (pr.assign n v (Process.globals p)) p)
     (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)) m
+store (to_global (user k) n) v m = zoom machine_process (λ p.
+  elim (md.user_store_blocks k n (Process.modules p)) [
+    | some e ↦ (stop e, p)
+    | none ↦ (done next, pr.module_assign k n v p)
+  ]) m
 store (to_global other n) v m = (stop unsupported, m)
 
 abbrev pub rhs_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Value
