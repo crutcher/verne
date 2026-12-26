@@ -213,8 +213,16 @@ function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string
 /** The statements before the test in each of its frames, outermost first. */
 const before = (frames: Frame[]) => frames.flatMap((f) => f.body.slice(0, f.index));
 
-/** An `include` of a helper file by a literal path, as test files load them: `include("testhelpers/X.jl")`, also under `isdefined(Main, :X) || @eval Main`. */
-const INCLUDE = /^\s*(?:isdefined\(Main,\s*:\w+\)\s*\|\|\s*)?(?:@eval\s+Main\s+)?include\("([^"$\\]+)"\)\s*$/;
+/**
+ * An `include` of a helper file by a path known from the text, as test files load them:
+ * `include("testhelpers/X.jl")`, also under `isdefined(Main, :X) || @eval Main`, or
+ * `include(joinpath(@__DIR__, "../Compiler/test/irutils.jl"))`, whose parts are joined.
+ */
+const INCLUDE =
+  /^\s*(?:isdefined\(Main,\s*:\w+\)\s*\|\|\s*)?(?:@eval\s+Main\s+)?include\((?:"([^"$\\]+)"|joinpath\(\s*@__DIR__\s*((?:,\s*"[^"$\\]+"\s*)+)\))\)\s*$/;
+
+/** The path an `INCLUDE` match names, from the test file's directory. */
+const includePath = (m: RegExpExecArray) => m[1] ?? [...(m[2] ?? "").matchAll(/"([^"]+)"/g)].map((p) => p[1]).join("/");
 
 /**
  * The helper files loaded before the test, in any of its frames, as lines that load them from the
@@ -225,7 +233,7 @@ const includes = (src: Buffer, frames: Frame[], path: string, tree: string) =>
   before(frames)
     .map((st) => INCLUDE.exec(statementText(src, st)))
     .filter((m): m is RegExpExecArray => m !== null)
-    .map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${m[1]}`)})`);
+    .map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`)})`);
 
 /** The `using`/`import` lines before the test, in any of its frames. */
 const usings = (src: Buffer, frames: Frame[]) => before(frames).filter((st) => st.k === "using").map((st) => statementText(src, st));
@@ -289,8 +297,11 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     return `${shape.path}:${line}${n > 1 ? `#${n}` : ""}`;
   };
   const top = shape.body ?? [];
-  // A file that loads helpers (`include("testhelpers/…")`, also inside `@eval`) before the test.
-  const hasInclude = (frames: Frame[]) => before(frames).some((st) => st.k === "include" || slice(src, st.s, st.e).includes("include("));
+  // A file that loads helpers (`include("testhelpers/…")`, also inside `@eval`) before the test, in one
+  // of the test's frames. An include inside an earlier block (a `@testset` that loads a helper for its
+  // own tests) doesn't count: the test's names then come from elsewhere, a package's `using`.
+  const hasInclude = (frames: Frame[]) =>
+    before(frames).some((st) => st.k === "include" || (!CONTAINERS.has(st.k) && slice(src, st.s, st.e).includes("include(")));
 
   const howOf = (st: Stmt): Frame["how"] => (st.k === "testset" ? "let" : st.k === "block" || st.k === "module" ? "flat" : "wrap");
 

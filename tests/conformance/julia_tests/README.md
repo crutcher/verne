@@ -20,8 +20,10 @@ says how the setup is picked.
   agree. A program leaves the set only by hand, with the reason in the commit. The full presubmit runs
   `check`, after the `verne` binary is built.
 - A test whose names come from a helper file that its test file `include`s (`testhelpers/OffsetArrays.jl`)
-  loads that file from the exported tree, `include("../src/COMMIT/test/testhelpers/…")`. Verne lacks
-  `include` (#2355), so these programs are refused for now, as `lacks include`.
+  loads that file from the exported tree, `include("../src/COMMIT/test/testhelpers/…")`; a path given as
+  `joinpath(@__DIR__, "…")` is joined the same way. Only an include in the file's top level or a block
+  that holds the test counts: one inside an earlier `@testset` loads a helper for that testset's tests.
+  Verne lacks `include` (#2355), so these programs are refused for now, as `lacks include`.
 - Verne stopping at `UndefVarError` for a Base or Core name the program reads (or a macro's), where
   Julia doesn't, is a refusal (`lacks NAME`), not a difference: Verne lacks the name.
 - [`known_differences.txt`](known_differences.txt): programs on which Verne is known to differ from

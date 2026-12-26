@@ -102,7 +102,7 @@ function uses!(out, macros, x, bound = Set{Symbol}())
                 sig isa Expr && sig.head == :(::) && uses!(out, macros, sig.args[2], inner)
                 sig = sig.args[1]
             end
-            sig isa Expr && sig.head == :call && foreach(a -> a isa Expr && a.head == :(::) && length(a.args) == 2 && uses!(out, macros, a.args[2], inner), sig.args[2:end])
+            sig isa Expr && sig.head == :call && foreach(a -> a isa Expr && a.head == :(::) && uses!(out, macros, a.args[end], inner), sig.args[2:end])  # `x::T` and `::T`
             length(x.args) > 1 && uses!(out, macros, x.args[2], union(inner, assigned(x.args[2])))
         elseif h in (:let, :for)
             inner = union(bound, bound!(Set{Symbol}(), first_lhs(x.args[1])))
