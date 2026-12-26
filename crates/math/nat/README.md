@@ -56,6 +56,9 @@ Every function is total and proved. A `requires` is the only way an operation ca
   that isn't a digit below the base. Up to base 36, letters read in either case. Under these are
   `to_digits(base)`, the digit values in a base from 2 to 256 with no leading 0
   (`specs.of_digits`, `specs.AllBelow`, `specs.Leading`; 0 has none), and `from_digits(digits, base)`.
+  Both go a word of digits at a time (#122): `to_digits` divides by the largest power of the base that
+  fits a word (`10^19` in decimal) and splits each remainder, and `from_digits` gathers digits into a
+  word before it multiplies.
   `Show` writes `to_text(10)`.
 
 - **Floats:** `to_f64()` is `of_int binary64 (pos self)`, RattleIeee's IEEE rounding of the integer:
@@ -94,7 +97,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 |---|---|
 | `Limbs.antt` | Values of limb lists: pushing, taking, extending, and that more limbs make a larger number (`shorter-less`, `long-at-least`) |
 | `Bits.antt` | Limbs as bits: a limb of a value, logic on limbs, counting ones |
-| `Digits.antt` | Digit lists and their values |
+| `Digits.antt` | Digit lists and their values, and a word of digits at a time (`chunk-step`, `digit-push`, `rest-below`) |
 | `Round.antt` | Rounding: `log2-unique`, `round-core`, and the cases that carry into a new bit |
 | `Mul.antt` | Long multiplication in place: writing one limb (`value-set`), weights adding as exponents (`weight-add`), a row's step (`row-step`), and a limb past a number's weight being 0 (`zero-at-weight`) |
 | `Invariants.antt` | Each loop's invariant |
