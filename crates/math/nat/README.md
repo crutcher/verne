@@ -36,7 +36,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
   | `mul_small_add(f, t)` | `self * f + t`, for a word `f` and `t` |
   | `divrem(d)`, `divrem_small(d)` | `(self / d, self % d)`, which requires `0 < d`. `divrem` is long division a word at a time, normalized as in Knuth's algorithm D (#122) |
   | `gcd` | `gcd self other` |
-  | `isqrt` | `specs.root self`: the `r` with `r * r ≤ self < (r + 1) * (r + 1)` |
+  | `isqrt` | `specs.root self`: the `r` with `r * r ≤ self < (r + 1) * (r + 1)`; by Newton's method from a power of 2 above the root (#122) |
 
 - **Bits**
 
@@ -100,6 +100,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 | `Digits.antt` | Digit lists and their values, and a word of digits at a time (`chunk-step`, `digit-push`, `rest-below`) |
 | `Round.antt` | Rounding: `log2-unique`, `round-core`, and the cases that carry into a new bit |
 | `Mul.antt` | Long multiplication in place: writing one limb (`value-set`), weights adding as exponents (`weight-add`), a row's step (`row-step`), and a limb past a number's weight being 0 (`zero-at-weight`). Karatsuba's method: a number as its halves (`value-halves`), the middle product (`karatsuba`), and the halves' sums having at most one limb more (`short-sum`), which makes the recursion end |
+| `Newton.antt` | The integer square root by Newton's method: a step is never below the root (`newton-above`, from `amgm`), it stops falling only at the root (`newton-stops`), and the start is above it (`start-square`) |
 | `Invariants.antt` | Each loop's invariant |
 | `Impls.antt` | The comparison traits' laws |
 | `Lib.antt` | The answers to the goals the default tactic leaves |
