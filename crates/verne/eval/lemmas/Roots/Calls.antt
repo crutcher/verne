@@ -1,0 +1,130 @@
+-- The boundary for calls. A builtin must keep the mark set for every
+-- argument list, including lists on which it throws. direct-safe lifts
+-- the law to s_call_with when no method bodies are present.
+from Prim.Native.Nat use ℕ, ◌^◌
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Outcome, bool, type_error_in, ok, thrown, typ, ty_a, ty_g
+from Rattle.types.types use Node
+from Rattle.types.specs.Typeof use lookup_v
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.ir.specs use CodeInfo, Operand, slot, ssa, global, literal, base, core, main, user
+from Rattle.eval.specs.Process use Defs
+from Rattle.eval.specs.EvalIr use Machine, read, read_m, invoke, s_call_with
+from Rattle.eval.specs.Monad use traverse, pure, bind
+from Rattle.eval.specs.Lemmas.Roots.Data use Each, Held, Answer, OperandHeld, pick
+from Rattle.eval.specs.Lemmas.Roots.Steps use Heap, Safe, Gives, CallHeld, replace, then-safe, unit-safe,
+    ready-safe
+from Rattle.eval.specs.Lemmas.Roots.Names use read-held
+from Rattle.eval.specs.Lemmas.Roots.Convert use convert-held
+use Rattle.eval.specs.Reflect as rf
+
+-- Reading the same operands with a different heap gives exactly the
+-- same values. Each reference comes from the machine or a literal.
+read-same : (ci : CodeInfo) (x : Operand) (m : Machine) (g : Heap) → read ci x (replace g m) ≡ read ci x m
+read-same ci (slot s) m g = refl
+read-same ci (ssa j) m g = refl
+read-same ci (global main n) m g = refl
+read-same ci (global (user k) n) m g = refl
+read-same ci (global base n) m g = refl
+read-same ci (global core n) m g = refl
+read-same ci (literal v) m g = refl
+
+mod _ (P : ℕ → Type 0) where
+  pub answer-gives : (o : Outcome) → Answer P o → Gives P (Held P) o
+  answer-gives (ok v) h = h
+  answer-gives (thrown e) h = h
+
+  pub read-safe : (ci : CodeInfo) (x : Operand) → OperandHeld P x → Safe P (Held P) (read_m ci x)
+  read-safe ci x hx m g hm w =
+    (answer-gives (read ci x m) (read-held P ci x m hx hm), hm, g, w, rw (read-same ci x m g) refl)
+
+  pub reads-safe : (ci : CodeInfo) (xs : List Operand) → Each (OperandHeld P) xs →
+    Safe P (Each (Held P)) (traverse (read_m ci) xs)
+  reads-safe ci [] h = λ m g hm w. (tt, hm, g, w, refl)
+  reads-safe ci (x ∷ xs) h =
+    then-safe P (Held P) (Each (Held P)) (read_m ci x)
+      (λ v. bind (traverse (read_m ci) xs) (λ vs. pure (v ∷ vs)))
+      (read-safe ci x h.0) (λ v hv.
+        then-safe P (Each (Held P)) (Each (Held P)) (traverse (read_m ci) xs)
+          (λ vs. pure (v ∷ vs)) (reads-safe ci xs h.1)
+          (λ vs hs. unit-safe P (Each (Held P)) (v ∷ vs) (hv, hs)))
+
+  -- invoke is the actual builtin on the machine, including effects.
+  abbrev pub Builtin : List ℕ → Type 0
+  Builtin n = (vs : List Value) → Each (Held P) vs → Safe P (Held P) (invoke n vs)
+
+  pub direct-safe : (ci : CodeInfo) (n : List ℕ) (xs : List Operand) →
+    Builtin n → Each (OperandHeld P) xs →
+    Safe P (CallHeld P) (s_call_with none ci (global base n ∷ xs))
+  direct-safe ci n xs b h = ready-safe P (bind (traverse (read_m ci) xs) (invoke n))
+    (then-safe P (Each (Held P)) (Held P) (traverse (read_m ci) xs) (invoke n) (reads-safe ci xs h) b)
+
+  -- A common proof for the binary operations on definitions. The type
+  -- lookup and its bounds check can fail without returning a value.
+  abbrev pub Binary : (Value → Value → Defs → Outcome × Defs) → Type 0
+  Binary f = (v x : Value) (d : Defs) → Held P v → Held P x → Answer P (f v x d).0
+
+  lookup-held : (f : List Node → ℕ → Outcome) (st : List Node × Option ℕ) (d : Defs) →
+    ((s : List Node) (k : ℕ) → Answer P (f s k)) → Answer P (rf.with_type f st d).0
+  lookup-held f (s, none) d hf = tt
+  lookup-held f (s, some k) d hf = pick (Answer P) (ltb k (2 ^ 32)) (hf s k) tt
+
+  isa-held : Binary rf.isa_of
+  isa-held v (typ (ty_a h) n) d hv hx =
+    lookup-held (λ st k. ok (bool (is_sub st d.decls k h))) (lookup_v d.store v) d (λ st k. tt)
+  isa-held v (typ (ty_g h k f) n) d hv hx = tt
+  isa-held v x d hv hx = hx
+
+  assert-held : Binary rf.typeassert_of
+  assert-held v (typ (ty_a h) n) d hv hx = lookup-held
+    (λ st k. cond (is_sub st d.decls k h) (ok v)
+      (thrown (type_error_in (bytes "typeassert") [] n v)))
+    (lookup_v d.store v) d (λ st k. pick (Answer P) (is_sub st d.decls k h) hv hv)
+  assert-held v (typ (ty_g h k f) n) d hv hx = tt
+  assert-held v x d hv hx = hx
+
+  sub-held : Binary rf.sub_of
+  sub-held (typ (ty_a a) an) (typ (ty_a b) bn) d hv hx = tt
+  sub-held (typ (ty_a a) an) (typ (ty_g b k f) bn) d hv hx = tt
+  sub-held (typ (ty_a a) an) x d hv hx = hx
+  sub-held (typ (ty_g a k f) an) x d hv hx = tt
+  sub-held v x d hv hx = hv
+
+  pub convert-ok : Binary rf.convert_of
+  convert-ok (typ (ty_a t) n) x d hv hx = convert-held P t x d hx
+  convert-ok v x d hv hx = tt
+
+  arity-held : (nm : Option (List ℕ)) (many : Bool) (vs : List Value) → Answer P (rf.arity2 nm many vs)
+  arity-held none many vs = tt
+  arity-held (some n) many vs = pick (Answer P) (ltb (length vs) 2) tt (pick (Answer P) many tt tt)
+
+  two-held : (f : Value → Value → Defs → Outcome × Defs) (nm : Option (List ℕ)) (many : Bool) →
+    Binary f → (vs : List Value) (d : Defs) → Each (Held P) vs → Answer P (rf.on2 f nm many vs d).0
+  two-held f nm many hf (v ∷ x ∷ []) d h = hf v x d h.0 h.1.0
+  two-held f nm many hf vs d h = arity-held nm many vs
+
+  pub isa-safe : Builtin (bytes "isa")
+  isa-safe vs h m g hm w =
+    (answer-gives (rf.on2 rf.isa_of (some (bytes "isa")) true vs m.process.defs).0
+      (two-held rf.isa_of (some (bytes "isa")) true isa-held vs m.process.defs h), hm, g, w, refl)
+
+  pub subtype-safe : Builtin (bytes "<:")
+  subtype-safe vs h m g hm w =
+    (answer-gives (rf.on2 rf.sub_of (some (bytes "<:")) true vs m.process.defs).0
+      (two-held rf.sub_of (some (bytes "<:")) true sub-held vs m.process.defs h), hm, g, w, refl)
+
+  pub typeassert-safe : Builtin (bytes "typeassert")
+  typeassert-safe vs h m g hm w =
+    (answer-gives (rf.on2 rf.typeassert_of (some (bytes "typeassert")) true vs m.process.defs).0
+      (two-held rf.typeassert_of (some (bytes "typeassert")) true assert-held vs m.process.defs h), hm, g, w, refl)
+
+  pub convert-safe : Builtin (bytes "convert")
+  convert-safe vs h m g hm w =
+    (answer-gives (rf.on2 rf.convert_of none false vs m.process.defs).0
+      (two-held rf.convert_of none false convert-ok vs m.process.defs h), hm, g, w, refl)

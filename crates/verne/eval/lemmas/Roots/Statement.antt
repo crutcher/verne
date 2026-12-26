@@ -1,0 +1,126 @@
+-- The running activation, before move looks at the stack. Only the
+-- two sites that call s_call_with need a proof from the call layer.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌
+from native.Bool use eqb
+from native.List use length
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from std.Bool use Bool, cond, true, false
+from Rattle.base.specs use Value, bool
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, call, atom, assign, goto, gotoifnot, ret, unreachable, newvar,
+    isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct,
+    declare_const, declare_global, reserve_struct, fill_struct, static_param, foreign_call, foreign_global,
+    rhs_call, rhs_atom
+from Rattle.eval.specs.EvalIr use Machine, plain_m, ready_m, Control, returned, plain, s_call, Called, ready,
+    enter, Dest, to_place, to_ssa, stored, branch, read_m, static_at, isva_at, deliver, on_called, s_call_with,
+    s_step, define_m, new_m, declare_global_v, declare_type_v, declare_const_v, reserve_struct_v,
+    declare_param_v, declare_struct_v, fill_struct_v, defined
+from Rattle.eval.specs.Monad use MS, bind, pure, traverse
+from Rattle.eval.specs.Lemmas.Roots.Data use Held, Each, Opt, StmtHeld, OperandHeld, pick, set-each, at-opt
+from Rattle.eval.specs.Lemmas.Roots.Steps use Safe, Together, replace, Gives, ControlHeld, ActionHeld, CallHeld,
+    plain-safe, ready-safe, then-safe, unit-safe, stored-safe
+from Rattle.eval.specs.Lemmas.Roots.Calls use read-safe, reads-safe
+from Rattle.eval.specs.Lemmas.Roots.Create use new-safe
+from Rattle.eval.specs.Lemmas.Roots.Store use deliver-safe, global-safe
+from Rattle.eval.specs.Lemmas.Roots.Define use function-safe, method-safe, where-safe, const-safe, type-safe,
+    struct-safe, param-safe, reserve-safe, fill-safe
+
+mod _ (P : ℕ → Type 0) where
+  -- The caller cannot be dropped while the result or the callee's
+  -- frame is in transit. A Dest itself holds no value.
+  pub on-called-safe : (dst : Dest) (x : Called) → CallHeld P x → Safe P (ActionHeld P) (on_called dst x)
+  on-called-safe dst (ready v) h = plain-safe P (deliver dst v) (deliver-safe P dst v h)
+  on-called-safe dst (enter k fr) h = unit-safe P (ActionHeld P) (s_call k fr dst) h
+
+  branch-safe : (l : ℕ) (v : Value) → Held P v → Safe P (ControlHeld P) (branch v l)
+  branch-safe l (bool b) hv m g hm w = (pick (Gives P (ControlHeld P)) b tt tt, hm, g, w, refl)
+  branch-safe l v hv m g hm w = (hv, hm, g, w, refl)
+
+  static-held : (vs : List Value) (k : ℕ) → Each (Held P) vs → Opt (Held P) (static_at vs k)
+  static-held vs zero h = tt
+  static-held vs (suc k) h = at-opt (Held P) vs k h
+
+  -- Reading one operand or a whole list, then doing a plain action.
+  one : (ci : CodeInfo) (x : Operand) (f : Value → MS Machine Control) → OperandHeld P x →
+    ((v : Value) → Held P v → Safe P (ControlHeld P) (f v)) →
+    Safe P (ActionHeld P) (plain_m (bind (read_m ci x) f))
+  one ci x f hx hf = plain-safe P (bind (read_m ci x) f)
+    (then-safe P (Held P) (ControlHeld P) (read_m ci x) f (read-safe P ci x hx) hf)
+
+  several : (ci : CodeInfo) (xs : List Operand) (f : List Value → MS Machine Control) →
+    Each (OperandHeld P) xs → ((vs : List Value) → Each (Held P) vs → Safe P (ControlHeld P) (f vs)) →
+    Safe P (ControlHeld P) (bind (traverse (read_m ci) xs) f)
+  several ci xs f h hf = then-safe P (Each (Held P)) (ControlHeld P) (traverse (read_m ci) xs) f
+    (reads-safe P ci xs h) hf
+
+  -- A call can return a value now, throw, or enter a method. This
+  -- obligation can be discharged separately for each call site.
+  abbrev pub CallSite : Option (List CodeInfo) → CodeInfo → List Operand → Type 0
+  CallSite bs ci xs = Each (OperandHeld P) xs → Safe P (CallHeld P) (s_call_with bs ci xs)
+
+  abbrev pub Needs : Option (List CodeInfo) → CodeInfo → Stmt → Type 0
+  Needs bs ci (call xs) = CallSite bs ci xs
+  Needs bs ci (assign t (rhs_call xs)) = CallSite bs ci xs
+  Needs bs ci other = Unit {0}
+
+  static-safe : (bs : Option (List CodeInfo)) (ci : CodeInfo) (i k : ℕ) → Safe P (ActionHeld P) (s_step bs ci i (static_param k))
+  static-safe bs ci i k m g hm w =
+    go (static_at m.frame.statics k) refl (static-held m.frame.statics k hm.0.2)
+    where
+      go : (o : Option Value) → static_at m.frame.statics k ≡ o → Opt (Held P) o →
+        Together P (ActionHeld P) (s_step bs ci i (static_param k) m) (s_step bs ci i (static_param k) (replace g m))
+      go none e ho = rw e (tt, hm, g, w, refl)
+      go (some v) e ho = rw e (tt, ((hm.0.0, set-each (Opt (Held P)) m.frame.values (i - 1) (some v) hm.0.1 ho,
+        hm.0.2), hm.1), g, w, refl)
+
+  pub step-safe : (bs : Option (List CodeInfo)) (ci : CodeInfo) (i : ℕ) (st : Stmt) →
+    StmtHeld P st → Needs bs ci st → Safe P (ActionHeld P) (s_step bs ci i st)
+  step-safe bs ci i (call xs) h site =
+    then-safe P (CallHeld P) (ActionHeld P) (s_call_with bs ci xs) (on_called (to_ssa i))
+      (site h) (on-called-safe (to_ssa i))
+  step-safe bs ci i (assign t (rhs_call xs)) h site =
+    then-safe P (CallHeld P) (ActionHeld P) (s_call_with bs ci xs) (on_called (to_place t))
+      (site h) (on-called-safe (to_place t))
+  step-safe bs ci i (assign t (rhs_atom x)) h site =
+    then-safe P (CallHeld P) (ActionHeld P) (ready_m (read_m ci x)) (on_called (to_place t))
+      (ready-safe P (read_m ci x) (read-safe P ci x h)) (on-called-safe (to_place t))
+  step-safe bs ci i (atom x) h site = one ci x (stored i) h (stored-safe P i)
+  step-safe bs ci i (goto l) h site = λ m g hm w. (tt, hm, g, w, refl)
+  step-safe bs ci i (gotoifnot x l) h site = one ci x (λ v. branch v l) h (branch-safe l)
+  step-safe bs ci i (ret x) h site = one ci x (λ v. pure (returned v)) h
+    (λ v hv. unit-safe P (ControlHeld P) (returned v) hv)
+  step-safe bs ci i unreachable h site = λ m g hm w. (tt, hm, g, w, refl)
+  step-safe bs ci i (newvar k) h site = λ m g hm w.
+    (tt, ((set-each (Opt (Held P)) m.frame.slots (k - 1) none hm.0.0 tt, hm.0.1, hm.0.2), hm.1), g, w, refl)
+  step-safe bs ci i (isdefined k) h site =
+    plain-safe P _ (λ m g hm w. stored-safe P i (bool (defined k m)) tt m g hm w)
+  step-safe bs ci i (static_param k) h site = static-safe bs ci i k
+  step-safe bs ci i (declare_function n) h site = plain-safe P _ (function-safe P n)
+  step-safe bs ci i (define_method n ts [] k) h site = plain-safe P _ (method-safe P ci n ts k (isva_at bs k) h.0)
+  step-safe bs ci i (define_method n ts (x ∷ xs) k) h site =
+    plain-safe P _ (where-safe P ci n ts (x ∷ xs) k (isva_at bs k) h.0 h.1)
+  step-safe bs ci i latestworld h site = λ m g hm w. (tt, hm, g, w, refl)
+  step-safe bs ci i (new_struct xs) h site = plain-safe P _ (several ci xs (new_m i) h (new-safe P i))
+  step-safe bs ci i (declare_const n x) h site = one ci x (declare_const_v n) h (const-safe P n)
+  step-safe bs ci i (declare_global n x) h site = one ci x (declare_global_v n) h (global-safe P n)
+  step-safe bs ci i (declare_type n x) h site = one ci x (declare_type_v n) h (λ v hv. type-safe P n v)
+  step-safe bs ci i (reserve_struct n x mu fs) h site =
+    one ci x (reserve_struct_v i n mu fs) h (λ v hv. reserve-safe P i n mu fs v)
+  step-safe bs ci i (fill_struct x ts) h site = one ci x
+    (λ v. bind (traverse (read_m ci) ts) (fill_struct_v v)) h.0
+    (λ v hv. several ci ts (fill_struct_v v) h.1 (λ vs hs. fill-safe P v vs hv hs))
+  step-safe bs ci i (declare_struct n x mu fs ts ps) h site = one ci x
+    (λ v. bind (traverse (read_m ci) ts) (λ vs. bind (traverse (read_m ci) ps) (finish v vs))) h.0
+    (λ v hv. several ci ts (λ vs. bind (traverse (read_m ci) ps) (finish v vs)) h.1
+      (λ vs hs. several ci ps (finish v vs) h.2 (λ ws hw. check v vs ws (eqb (length ws) 0) hs)))
+    where
+      finish : Value → List Value → List Value → MS Machine Control
+      finish v vs ws = cond (eqb (length ws) 0) (declare_struct_v n mu fs v vs) (declare_param_v n mu fs v vs ws)
+
+      check : (v : Value) (vs ws : List Value) (b : Bool) → Each (Held P) vs → Safe P (ControlHeld P)
+        (cond b (declare_struct_v n mu fs v vs) (declare_param_v n mu fs v vs ws))
+      check v vs ws true hs = struct-safe P n mu fs v vs hs
+      check v vs ws false hs = param-safe P n mu fs v vs ws hs
+  step-safe bs ci i (foreign_call f xs) h site = λ m g hm w. (tt, hm, g, w, refl)
+  step-safe bs ci i (foreign_global e x) h site = λ m g hm w. (tt, hm, g, w, refl)

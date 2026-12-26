@@ -1,0 +1,166 @@
+-- Turn the root predicates into lists of handles. A scan comes with
+-- both directions of the proof so that a list traversal suffices, and
+-- cannot silently keep a cell outside the given root description.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from Rattle.base.specs use Value, Values, vnil, vcons, tuple, instance, ref, Exception, inexact_error,
+    method_error, type_error, bounds_error, method_ambiguity, method_candidates, type_error_in, domain_error,
+    string_index_error, inexact_to, construct_error, method_instance, Outcome, ok, thrown
+from Rattle.ir.specs use CodeInfo, Operand, literal, Stmt, call, atom, assign, gotoifnot, ret, define_method,
+    declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct, declare_global,
+    foreign_call, foreign_global, rhs_atom, rhs_call
+from Rattle.eval.specs.Process use Cell, Process, Event, uncaught, Global, UserModule, held
+from Rattle.eval.specs.EvalIr use Frame, Machine, State, Result, out_of_fuel, finished, Moved, going, stopped,
+    prog_bodies
+from Rattle.eval.specs.Lemmas.Roots.Data use Each, Opt, Held, Many, Raised, Answer, EventHeld, OperandHeld,
+    StmtHeld, CodeHeld, GlobalHeld, ModuleHeld, ProcessHeld, FrameHeld, CallerHeld, MachineHeld, Roots,
+    ProgramHeld, ResultHeld, After, join-each
+from Rattle.eval.specs.Lemmas.Roots.Steps use Fields
+
+abbrev Family : Type 1
+Family = (ℕ → Type 0) → Type 0
+
+pub record Scan (F : Family) : Type 1 where
+  pub refs : List ℕ
+  pub emit : (P : ℕ → Type 0) → F P → Each P refs
+  pub cover : (P : ℕ → Type 0) → Each P refs → F P
+
+empty : Scan (λ P. Unit {0})
+empty = record { refs = []; emit = λ P h. tt; cover = λ P h. tt }
+
+one : (i : ℕ) → Scan (λ P. P i)
+one i = record { refs = i ∷ []; emit = λ P h. (h, tt); cover = λ P h. h.0 }
+
+parts : (P : ℕ → Type 0) (xs ys : List ℕ) → Each P (xs ++ ys) → Each P xs × Each P ys
+parts P [] ys h = (tt, h)
+parts P (x ∷ xs) ys h = let p = parts P xs ys h.1 in ((h.0, p.0), p.1)
+
+both : {F G : Family} → Scan F → Scan G → Scan (λ P. F P × G P)
+both a b = record {
+  refs = a.refs ++ b.refs;
+  emit = λ P h. join-each P a.refs b.refs (a.emit P h.0) (b.emit P h.1);
+  cover = λ P h. let r = parts P a.refs b.refs h in (a.cover P r.0, b.cover P r.1) }
+
+three : {F G H : Family} → Scan F → Scan G → Scan H → Scan (λ P. F P × G P × H P)
+three a b c =
+  let s = both a (both b c) in
+  record { refs = s.refs; emit = λ P h. s.emit P (h.0, (h.1, h.2));
+           cover = λ P h. let r = s.cover P h in (r.0, r.1.0, r.1.1) }
+
+four : {F G H K : Family} → Scan F → Scan G → Scan H → Scan K → Scan (λ P. F P × G P × H P × K P)
+four a b c d =
+  let s = both a (three b c d) in
+  record { refs = s.refs; emit = λ P h. s.emit P (h.0, (h.1, h.2, h.3));
+           cover = λ P h. let r = s.cover P h in (r.0, r.1.0, r.1.1, r.1.2) }
+
+mod _ {A : Type 0} (F : (ℕ → Type 0) → A → Type 0) (f : (x : A) → Scan (λ P. F P x)) where
+  opt : (o : Option A) → Scan (λ P. Opt (F P) o)
+  opt none = empty
+  opt (some x) = f x
+
+  many : (xs : List A) → Scan (λ P. Each (F P) xs)
+  many [] = empty
+  many (x ∷ xs) = both (f x) (many xs)
+
+mutual
+  value : (v : Value) → Scan (λ P. Held P v)
+  value (ref d i n) = one i
+  value (tuple vs) = values vs
+  value (instance d n v) = value v
+  value other = empty
+
+  values : (vs : Values) → Scan (λ P. Many P vs)
+  values vnil = empty
+  values (vcons v vs) = both (value v) (values vs)
+
+raised : (e : Exception) → Scan (λ P. Raised P e)
+raised (inexact_error n v) = value v
+raised (method_error n vs) = many Held value vs
+raised (type_error v) = value v
+raised (bounds_error v vs) = both (value v) (many Held value vs)
+raised (method_ambiguity n vs cs hint) = many Held value vs
+raised (method_candidates n vs cs more) = many Held value vs
+raised (type_error_in n ctx ty v) = value v
+raised (domain_error v n) = value v
+raised (string_index_error v i) = value v
+raised (inexact_to n t v) = value v
+raised (construct_error n vs) = many Held value vs
+raised (method_instance n vs cs hint d) = many Held value vs
+raised other = empty
+
+answer : (o : Outcome) → Scan (λ P. Answer P o)
+answer (ok v) = value v
+answer (thrown e) = raised e
+
+event : (e : Event) → Scan (λ P. EventHeld P e)
+event (uncaught e) = raised e
+event other = empty
+
+operand : (x : Operand) → Scan (λ P. OperandHeld P x)
+operand (literal v) = value v
+operand other = empty
+
+operands : (xs : List Operand) → Scan (λ P. Each (OperandHeld P) xs)
+operands = many OperandHeld operand
+
+stmt : (s : Stmt) → Scan (λ P. StmtHeld P s)
+stmt (call xs) = operands xs
+stmt (atom x) = operand x
+stmt (assign t (rhs_atom x)) = operand x
+stmt (assign t (rhs_call xs)) = operands xs
+stmt (gotoifnot x l) = operand x
+stmt (ret x) = operand x
+stmt (define_method n ts vs k) = both (operands ts) (operands vs)
+stmt (declare_type n x) = operand x
+stmt (declare_struct n x mu fs ts ps) = three (operand x) (operands ts) (operands ps)
+stmt (new_struct xs) = operands xs
+stmt (declare_const n x) = operand x
+stmt (reserve_struct n x mu fs) = operand x
+stmt (fill_struct x ts) = both (operand x) (operands ts)
+stmt (declare_global n x) = operand x
+stmt (foreign_call f xs) = operands xs
+stmt (foreign_global e x) = operand x
+stmt other = empty
+
+code : (c : CodeInfo) → Scan (λ P. CodeHeld P c)
+code c = many StmtHeld stmt c.code
+
+binding : (g : Global) → Scan (λ P. GlobalHeld P g)
+binding g = opt Held value (held g.kind)
+
+user : (u : UserModule) → Scan (λ P. ModuleHeld P u)
+user u = many GlobalHeld binding u.globals
+
+process : (p : Process) → Scan (λ P. ProcessHeld P p)
+process p = four (many GlobalHeld binding p.globals)
+  (many ModuleHeld user p.modules) (many EventHeld event p.trace)
+  (many CodeHeld code (prog_bodies p.bodies))
+
+frame : (f : Frame) → Scan (λ P. FrameHeld P f)
+frame f = three (many (λ P. Opt (Held P)) (opt Held value) f.slots)
+  (many (λ P. Opt (Held P)) (opt Held value) f.values) (many Held value f.statics)
+
+machine : (m : Machine) → Scan (λ P. MachineHeld P m)
+machine m = both (frame m.frame) (process m.process)
+
+pub state : (s : State) → Scan (λ P. Roots P s)
+state s = both (machine s.m) (many CallerHeld (λ c. frame c.frame) s.callers)
+
+result : (r : Result) → Scan (λ P. ResultHeld P r)
+result out_of_fuel = empty
+result (finished o) = answer o
+
+after : (a : Moved) → Scan (λ P. After P a)
+after (going s) = state s
+after (stopped r m) = both (result r) (machine m)
+
+pub program : (ci : CodeInfo) (bs : Option (List CodeInfo)) → Scan (λ P. ProgramHeld P ci bs)
+program ci bs = both (code ci) (many CodeHeld code (prog_bodies bs))
+
+pub roots : (ci : CodeInfo) (bs : Option (List CodeInfo)) (a : Moved) →
+  Scan (λ P. ProgramHeld P ci bs × After P a)
+roots ci bs a = both (program ci bs) (after a)
+
+pub fields : (o : Option Cell) → Scan (λ P. Opt (Fields P) o)
+fields = opt Fields (λ c. many Held value c.fields)

@@ -1,0 +1,282 @@
+-- What a collector may discard between moves. See move-safe for a pair
+-- of heaps and move-reachable for one heap. The roots include the code
+-- supplied to move. A literal may already be a reference.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌≤◌, ◌<◌
+from native.List use get_elem?, get_elem?-eq-none, length, take
+from native.Bool use eqb, ltb
+from native.Decide use dec_le
+from native.Nat use lt_of_not-le
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, cond, true, false
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌, subst, sym, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.base.specs use Value, ok, thrown, unsupported, stack_overflow
+from Rattle.ir.specs use Stmt, CodeInfo, call, assign, rhs_call
+from Rattle.eval.specs.EvalIr use State, Machine, Suspended, SControl, s_call, plain, Control, next, jump,
+    returned, finished, out_of_fuel, Moved, going, stopped, code_at, stmt_at, s_step, deliver, resumed,
+    returned_to, suspend, with_frame, body_at, moved, move, prog_bodies
+from Rattle.eval.specs.Monad use Step
+from Rattle.facts.specs.Lemmas.State use done, stop
+pub from Rattle.eval.specs.Lemmas.Roots.Data use Roots, ProgramHeld, After
+from Rattle.eval.specs.Lemmas.Roots.Data use Held, MachineHeld, CallerHeld, CodeHeld, StmtHeld, Each, Opt, at-opt,
+    take-each, join-each, pick
+pub from Rattle.eval.specs.Lemmas.Roots.Steps use Heap, Closed, Same, Heaps, replace, on-heap
+from Rattle.eval.specs.Lemmas.Roots.Steps use self, Fields, ActionHeld, ControlHeld, Together
+from Rattle.eval.specs.Lemmas.Roots.Store use deliver-safe
+from Rattle.eval.specs.Lemmas.Roots.Statement use Needs, step-safe
+from Rattle.eval.specs.Lemmas.Roots.Invoke use Laws, call-safe
+from Rattle.eval.specs.Lemmas.Roots.Scan use roots, fields
+
+abbrev pub heap-of : Moved → Heap
+heap-of (going s) = s.m.process.heap
+heap-of (stopped r m) = m.process.heap
+
+abbrev pub change : Heap → Moved → Moved
+change g (going s) = going (on-heap g s)
+change g (stopped r m) = stopped r (replace g m)
+
+mod _ (P : ℕ → Type 0) where
+  -- The right move has exactly the same control, roots and non-heap
+  -- state. Even after a throw we compare the result and the machine.
+  abbrev pub Match : Moved → Moved → Type 0
+  Match a b = After P a × (g : Heap) × Heaps P (heap-of a) g × (b ≡ change g a)
+
+  -- Hand the returned value to the caller in the callee's process.
+  pop-safe : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) (g : Heap) →
+    CallerHeld P c → Each (CallerHeld P) cs → Held P v → MachineHeld P m → Heaps P m.process.heap g →
+    Match (returned_to c cs v m) (returned_to c cs v (replace g m))
+  pop-safe c cs v m g hc hs hv hm w =
+    let x = deliver c.dest v (resumed c m) in
+    go x.0 x.1 (deliver c.dest v (resumed c (replace g m)))
+      (deliver-safe P c.dest v hv (resumed c m) g (hc, hm.1) w)
+    where
+      resume : Step Control × Machine → Moved
+      resume x = elim x.0 [
+        | done k ↦ going (record { code = c.code; pc = c.pc; fuel = c.fuel; m = x.1; callers = cs })
+        | stop e ↦ stopped (finished (thrown e)) x.1 ]
+
+      go : (o : Step Control) (a : Machine) (y : Step Control × Machine) →
+        Together P (ControlHeld P) (o, a) y → Match (resume (o, a)) (resume y)
+      go (done k) a y t = rw t.4 ((t.1, hs), t.2, t.3, refl)
+      go (stop e) a y t = rw t.4 ((t.0, t.1), t.2, t.3, refl)
+
+  -- No dispatch premise here. A callee's first frame must be held
+  -- when the call is made. Its caller becomes the last suspended frame.
+  pub moved-safe : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ)
+    (cs : List Suspended) (sc : SControl) (m : Machine) (g : Heap) →
+    Each (CallerHeld P) cs → ActionHeld P sc → MachineHeld P m → Heaps P m.process.heap g →
+    Match (moved lim ci bs k i f cs sc m) (moved lim ci bs k i f cs sc (replace g m))
+  moved-safe lim ci bs k i f cs (plain next) m g hs h hm w = ((hm, hs), g, w, refl)
+  moved-safe lim ci bs k i f cs (plain (jump l)) m g hs h hm w = ((hm, hs), g, w, refl)
+  moved-safe lim ci bs k i f cs (plain (returned v)) m g hs hv hm w =
+    go (get_elem? cs (length cs - 1)) (at-opt (CallerHeld P) cs (length cs - 1) hs)
+    where
+      ret : Option Suspended → Machine → Moved
+      ret o a = elim o [
+        | none ↦ stopped (finished (ok v)) a
+        | some c ↦ returned_to c (take (length cs - 1) cs) v a ]
+
+      go : (o : Option Suspended) → Opt (CallerHeld P) o → Match (ret o m) (ret o (replace g m))
+      go none ho = ((hv, hm), g, w, refl)
+      go (some c) ho = pop-safe c (take (length cs - 1) cs) v m g ho
+        (take-each (CallerHeld P) (length cs - 1) cs hs) hv hm w
+  moved-safe lim ci bs k i f cs (s_call b fr dst) m g hs h hm w = go (body_at bs b) (ltb (length cs) lim)
+    where
+      push : Option CodeInfo → Bool → Machine → Moved
+      push o room a = elim o [
+        | none ↦ stopped (finished (thrown unsupported)) a
+        | some body ↦ cond room
+            (going (record { code = b; pc = 1; fuel = f; m = with_frame fr a;
+              callers = cs ++ (suspend k i f a dst ∷ []) }))
+            (stopped (finished (thrown stack_overflow)) a) ]
+
+      go : (o : Option CodeInfo) (room : Bool) → Match (push o room m) (push o room (replace g m))
+      go none room = ((tt, hm), g, w, refl)
+      go (some body) false = ((tt, hm), g, w, refl)
+      go (some body) true =
+        (((h, hm.1), join-each (CallerHeld P) cs (suspend k i f m dst ∷ []) hs (hm.0, tt)), g, w, refl)
+
+  code-held : (ci : CodeInfo) (bs : Option (List CodeInfo)) (k : ℕ) →
+    ProgramHeld P ci bs → Opt (CodeHeld P) (code_at ci bs k)
+  code-held ci bs zero h = h.0
+  code-held ci bs (suc k) h = at-opt (CodeHeld P) (prog_bodies bs) k h.1
+
+  stmt-held : (c : CodeInfo) (i : ℕ) → CodeHeld P c → Opt (StmtHeld P) (stmt_at c i)
+  stmt-held c i h = pick (Opt (StmtHeld P)) (eqb i 0) tt (at-opt (StmtHeld P) c.code (i - 1) h)
+
+  -- Only the statement actually selected needs a call lemma. For a
+  -- non-call this reduces to Unit, as it does when no step is taken.
+  abbrev pub Obligation : CodeInfo → Option (List CodeInfo) → State → Type 0
+  Obligation ci bs s = elim s.fuel [
+    | zero ↦ Unit {0}
+    | suc f ↦ Opt (λ c. Opt (Needs P bs c) (stmt_at c s.pc)) (code_at ci bs s.code) ]
+
+  pub move-safe : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (g : Heap) →
+    ProgramHeld P ci bs → Roots P s → Heaps P s.m.process.heap g → Obligation ci bs s →
+    Match (move lim ci bs s) (move lim ci bs (on-heap g s))
+  move-safe lim ci bs s g code roots w site = fuel s.fuel site
+    where
+      finish : ℕ → Step SControl × Machine → Moved
+      finish f x = elim x.0 [
+        | done sc ↦ moved lim ci bs s.code s.pc f s.callers sc x.1
+        | stop e ↦ stopped (finished (thrown e)) x.1 ]
+
+      action : (f : ℕ) (o : Step SControl) (a : Machine) (y : Step SControl × Machine) →
+        Together P (ActionHeld P) (o, a) y → Match (finish f (o, a)) (finish f y)
+      action f (done sc) a y t = rw t.4 (moved-safe lim ci bs s.code s.pc f s.callers sc a t.2 roots.1 t.0 t.1 t.3)
+      action f (stop e) a y t = rw t.4 ((t.0, t.1), t.2, t.3, refl)
+
+      at-stmt : ℕ → CodeInfo → Option Stmt → Machine → Moved
+      at-stmt f c o a = elim o [
+        | none ↦ stopped (finished (thrown unsupported)) a
+        | some st ↦ finish f (s_step bs c s.pc st a) ]
+
+      statement : (f : ℕ) (c : CodeInfo) (o : Option Stmt) → Opt (StmtHeld P) o → Opt (Needs P bs c) o →
+        Match (at-stmt f c o s.m) (at-stmt f c o (replace g s.m))
+      statement f c none h need = ((tt, roots.0), g, w, refl)
+      statement f c (some st) h need =
+        let x = s_step bs c s.pc st s.m in
+        action f x.0 x.1 (s_step bs c s.pc st (replace g s.m))
+          (step-safe P bs c s.pc st h need s.m g roots.0 w)
+
+      at-code : ℕ → Option CodeInfo → Machine → Moved
+      at-code f o a = elim o [
+        | none ↦ stopped (finished (thrown unsupported)) a
+        | some c ↦ at-stmt f c (stmt_at c s.pc) a ]
+
+      body : (f : ℕ) (o : Option CodeInfo) → Opt (CodeHeld P) o →
+        Opt (λ c. Opt (Needs P bs c) (stmt_at c s.pc)) o →
+        Match (at-code f o s.m) (at-code f o (replace g s.m))
+      body f none h need = ((tt, roots.0), g, w, refl)
+      body f (some c) h need = statement f c (stmt_at c s.pc) (stmt-held c s.pc h) need
+
+      run : ℕ → Machine → Moved
+      run n a = elim n [
+        | zero ↦ stopped out_of_fuel a
+        | suc f ↦ at-code f (code_at ci bs s.code) a ]
+
+      fuel : (n : ℕ) → (elim n [
+        | zero ↦ Unit {0}
+        | suc f ↦ Opt (λ c. Opt (Needs P bs c) (stmt_at c s.pc)) (code_at ci bs s.code) ]) →
+        Match (run n s.m) (run n (replace g s.m))
+      fuel zero need = ((tt, roots.0), g, w, refl)
+      fuel (suc f) need = body f (code_at ci bs s.code) (code-held ci bs s.code code) need
+
+-- Check a program once, statement by statement. A direct Base call
+-- uses base-safe with one builtin law. See Example for a whole program.
+mod _ (P : ℕ → Type 0) (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  abbrev Body : CodeInfo → Type 0
+  Body c = Each (Needs P bs c) c.code
+
+  abbrev pub Checked : Type 0
+  Checked = Body ci × Each Body (prog_bodies bs)
+
+  pub sites-from-code : Checked → (s : State) → Obligation P ci bs s
+  sites-from-code checked s = fuel s.fuel
+    where
+      lookup : (k : ℕ) → Opt Body (code_at ci bs k)
+      lookup zero = checked.0
+      lookup (suc k) = at-opt Body (prog_bodies bs) k checked.1
+
+      body : (o : Option CodeInfo) → Opt Body o → Opt (λ c. Opt (Needs P bs c) (stmt_at c s.pc)) o
+      body none h = tt
+      body (some c) h = pick (Opt (Needs P bs c)) (eqb s.pc 0) tt (at-opt (Needs P bs c) c.code (s.pc - 1) h)
+
+      fuel : (n : ℕ) → (elim n [
+        | zero ↦ Unit {0}
+        | suc f ↦ Opt (λ c. Opt (Needs P bs c) (stmt_at c s.pc)) (code_at ci bs s.code) ])
+      fuel zero = tt
+      fuel (suc f) = body (code_at ci bs s.code) (lookup s.code)
+
+  -- Once every builtin has its law, every program passes the check.
+  pub sites-from-laws : Laws P → (s : State) → Obligation P ci bs s
+  sites-from-laws laws = sites-from-code (stmts ci ci.code, bodies (prog_bodies bs))
+    where
+      site : (c : CodeInfo) (st : Stmt) → Needs P bs c st
+      site c (call xs) = call-safe P laws bs c xs
+      site c (assign t (rhs_call xs)) = call-safe P laws bs c xs
+      site c other = tt
+
+      stmts : (c : CodeInfo) (xs : List Stmt) → Each (Needs P bs c) xs
+      stmts c [] = tt
+      stmts c (st ∷ xs) = (site c st, stmts c xs)
+
+      bodies : (cs : List CodeInfo) → Each Body cs
+      bodies [] = tt
+      bodies (c ∷ cs) = (stmts c c.code, bodies cs)
+
+-- A reference by its position in a root or field list. A scan need
+-- not remove duplicates. Two occurrences give the same handle.
+abbrev pub Listed : List ℕ → ℕ → Type 0
+Listed xs i = (k : ℕ) × (get_elem? xs k ≡ some i)
+
+at-ref : (P : ℕ → Type 0) (xs : List ℕ) (i : ℕ) → Each P xs → Listed xs i → P i
+at-ref P xs i h r = subst (Opt P) r.1 (at-opt P xs r.0 h)
+
+every : (P : ℕ → Type 0) (xs : List ℕ) → ((i : ℕ) → Listed xs i → P i) → Each P xs
+every P [] f = tt
+every P (i ∷ xs) f = (f i (0, refl), every P xs (λ j r. f j (suc r.0, r.1)))
+
+mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) (a : Moved) where
+  -- The least closed set. We include all future handles. Such a
+  -- handle has no fields yet, so no path can go through it.
+  pub data Mark : ℕ → Type 0 where
+    root : {i : ℕ} → Listed (roots ci bs a).refs i → Mark i
+    edge : {i : ℕ} (j : ℕ) → Mark j → Listed (fields (get_elem? (heap-of a) j)).refs i → Mark i
+    future : {i : ℕ} → length (heap-of a) ≤ i → Mark i
+
+  abbrev pub Reach : ℕ → Type 0
+  Reach i = (i < length (heap-of a)) × Mark i
+
+  -- A path also works in another heap agreeing on the marked cells.
+  -- At each hop only the cell at the preceding handle must agree.
+  pub follow : (g : Heap) → Same Mark (heap-of a) g → (P : ℕ → Type 0) →
+    ProgramHeld P ci bs → After P a → Closed P g → (i : ℕ) → Mark i → P i
+  follow g w P code h c i (root r) =
+    at-ref P (roots ci bs a).refs i ((roots ci bs a).emit P (code, h)) r
+  follow g w P code h c i (edge j p r) =
+    let f = fields (get_elem? (heap-of a) j) in
+    let seen = c.1 j (follow g w P code h c j p) in
+    at-ref P f.refs i (f.emit P (subst (Opt (Fields P)) (sym (w.1 j p)) seen)) r
+  follow g w P code h c i (future le) = c.0 i (omega (w.0))
+
+  pub least : (P : ℕ → Type 0) → ProgramHeld P ci bs → After P a → Closed P (heap-of a) →
+    (i : ℕ) → Mark i → P i
+  least = follow (heap-of a) (self Mark (heap-of a))
+
+  pub marked : ProgramHeld Mark ci bs × After Mark a
+  marked = (roots ci bs a).cover Mark (every Mark (roots ci bs a).refs (λ i r. root r))
+
+  pub closed : Closed Mark (heap-of a)
+  closed = (λ i le. future le, λ j p.
+    let f = fields (get_elem? (heap-of a) j) in
+    f.cover Mark (every Mark f.refs (λ i r. edge j p r)))
+
+  pub enough : (g : Heap) → length (heap-of a) ≡ length g →
+    ((i : ℕ) → Reach i → get_elem? (heap-of a) i ≡ get_elem? g i) → Heaps Mark (heap-of a) g
+  enough g len agree = (closed, (len, λ i p. elim (dec_le (length (heap-of a)) i) [
+    | yes le ↦ get_elem?-eq-none (heap-of a) le ∙ sym (get_elem?-eq-none g omega)
+    | no lt ↦ agree i (lt_of_not-le lt, p) ]))
+
+-- Only the reachable cells and the allocation frontier have to agree.
+pub move-reads : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) (g : Heap) →
+  length s.m.process.heap ≡ length g →
+  ((i : ℕ) → Reach ci bs (going s) i → get_elem? s.m.process.heap i ≡ get_elem? g i) →
+  Obligation (Mark ci bs (going s)) ci bs s →
+  Match (Mark ci bs (going s)) (move lim ci bs s) (move lim ci bs (on-heap g s))
+move-reads lim ci bs s g len agree site =
+  let h = marked ci bs (going s) in
+  move-safe (Mark ci bs (going s)) lim ci bs s g h.0 h.1 (enough ci bs (going s) g len agree) site
+
+-- No previously unreachable cell becomes reachable.
+pub move-reachable : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State) →
+  Obligation (Mark ci bs (going s)) ci bs s →
+  (i : ℕ) → Reach ci bs (move lim ci bs s) i →
+  Reach ci bs (going s) i ⊎ ((length s.m.process.heap ≤ i) × (i < length (heap-of (move lim ci bs s))))
+move-reachable lim ci bs s site i h = elim (dec_le (length s.m.process.heap) i) [
+  | yes fresh ↦ inr (fresh, h.0)
+  | no old ↦ inl (lt_of_not-le old,
+      let t = move-reads lim ci bs s s.m.process.heap refl (λ j p. refl) site in
+      least ci bs (move lim ci bs s) (Mark ci bs (going s)) (marked ci bs (going s)).0 t.0 t.2.0 i h.1)
+]

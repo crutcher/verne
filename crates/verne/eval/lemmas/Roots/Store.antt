@@ -1,0 +1,163 @@
+-- Delivering a value may write a slot, an SSA result or a global. In
+-- particular, a return to a waiting caller may still convert or throw.
+from Prim.Native.Nat use ℕ, ◌-◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, set
+from std.Path use refl
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Bool use Bool, cond, true, false
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, typ, ty_a, nothing
+from Rattle.types.specs.Nodes use is_any
+from Rattle.ir.specs use Target, to_slot, to_global, main, user, core, base
+from Rattle.eval.specs.Process use Process, Global, BindingKind, UserModule, assigned, constant, typed, held,
+    assign, define_const, set_kind, find, assignable, user_assign, module_assign, with_user_globals,
+    set_modules, set_globals, type_held, assign_error, type_error_of
+from Rattle.eval.specs.EvalIr use Machine, Control, next, with_process, Dest, to_ssa, to_place, go_on, store,
+    deliver
+from Rattle.eval.specs.Monad use Step
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Lemmas.Roots.Data use Each, Opt, Held, Raised, Answer, GlobalHeld, ModuleHeld, MachineHeld,
+    pick, set-each, at-opt
+from Rattle.eval.specs.Lemmas.Roots.Steps use Heap, Heaps, Together, Safe, replace, ControlHeld, stored-safe
+from Rattle.eval.specs.Lemmas.Roots.Names use blocks-held
+from Rattle.eval.specs.Lemmas.Roots.Convert use convert-held
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Process as pr
+
+mod _ (P : ℕ → Type 0) where
+  pub bind-kind : (n : List ℕ) (k : BindingKind) (gs : List Global) →
+    Opt (Held P) (held k) → Each (GlobalHeld P) gs → Each (GlobalHeld P) (set_kind n k gs)
+  bind-kind n k [] hk h = (hk, tt)
+  bind-kind n k (a ∷ gs) hk h = pick (Each (GlobalHeld P)) (same a.name n)
+    (hk, h.1) (h.0, bind-kind n k gs hk h.1)
+
+  pub bind-const : (n : List ℕ) (v : Value) (gs : List Global) →
+    Held P v → Each (GlobalHeld P) gs → Each (GlobalHeld P) (define_const n v gs)
+  bind-const n v [] hv h = (hv, tt)
+  bind-const n v (a ∷ gs) hv h = pick (Each (GlobalHeld P)) (same a.name n)
+    (hv, h.1) (h.0, bind-const n v gs hv h.1)
+
+  pub bind-global : (n : List ℕ) (v : Value) (gs : List Global) →
+    Held P v → Each (GlobalHeld P) gs → Each (GlobalHeld P) (assign n v gs)
+  bind-global n v [] hv h = (hv, tt)
+  bind-global n v (a ∷ gs) hv h = pick (Each (GlobalHeld P)) (same a.name n)
+    (hv, h.1) (h.0, bind-global n v gs hv h.1)
+
+  bind-user : (j : ℕ) (n : List ℕ) (v : Value) (us : List UserModule) →
+    Held P v → Each (ModuleHeld P) us → Each (ModuleHeld P) (user_assign j n v us)
+  bind-user j n v us hv h = go (get_elem? us j) (at-opt (ModuleHeld P) us j h)
+    where
+      go : (o : Option UserModule) → Opt (ModuleHeld P) o → Each (ModuleHeld P) (elim o [
+        | some u ↦ set us j (with_user_globals (assign n v u.globals) u)
+        | none ↦ us ])
+      go none ho = h
+      go (some u) ho = set-each (ModuleHeld P) us j (with_user_globals (assign n v u.globals) u)
+        h (bind-global n v u.globals hv ho)
+
+  -- Keep the frame outside a process operation. Its heap may change.
+  abbrev pub Local : Machine → Step Control × Process → Step Control × Process → Type 0
+  Local m a b = Together P (ControlHeld P) (a.0, with_process a.1 m) (b.0, with_process b.1 m)
+
+  pub fork : (m : Machine) (c : Bool) {a b x y : Step Control × Process} →
+    Local m a x → Local m b y → Local m (cond c a b) (cond c x y)
+  fork m true ha hb = ha
+  fork m false ha hb = hb
+
+  err-held : (n : List ℕ) (k : Option BindingKind) → Raised P (assign_error n k) × Raised P (type_error_of n k)
+  err-held n (some (assigned v)) = (tt, tt)
+  err-held n (some (constant v)) = (tt, tt)
+  err-held n (some (typed h ov)) = (tt, tt)
+  err-held n (some pr.declared) = (tt, tt)
+  err-held n (some pr.imported) = (tt, tt)
+  err-held n none = (tt, tt)
+
+  abbrev Stored : Machine → Outcome × Process → Outcome × Process → Type 0
+  Stored m a b = Local m (go_on a.0, a.1) (go_on b.0, b.1)
+
+  typed-safe : (m : Machine) (g : Heap) (n : List ℕ) (v : Value) (t : ℕ) →
+    MachineHeld P m → Heaps P m.process.heap g → Held P v →
+    Stored m (rf.typed_set n t v m.process) (rf.typed_set n t v (replace g m).process)
+  typed-safe m g n v t hm w hv = go (rf.convert_h t v m.process.defs).0 (convert-held P t v m.process.defs hv)
+    where
+      update : Outcome → Process → Outcome × Process
+      update o p = elim o [
+        | ok x ↦ (ok x, set_globals (set_kind n (typed t (some x)) p.globals)
+        (pr.set_defs (rf.convert_h t v m.process.defs).1 p))
+        | thrown e ↦ (thrown e, pr.set_defs (rf.convert_h t v m.process.defs).1 p) ]
+
+      go : (o : Outcome) → Answer P o → Stored m (update o m.process) (update o (replace g m).process)
+      go (ok x) hx = (tt, (hm.0, (bind-kind n (typed t (some x)) m.process.globals hx hm.1.0,
+        hm.1.1, hm.1.2, hm.1.3)), g, w, refl)
+      go (thrown e) he = (he, hm, g, w, refl)
+
+  main-safe : (m : Machine) (g : Heap) (n : List ℕ) (v : Value) →
+    MachineHeld P m → Heaps P m.process.heap g → Held P v →
+    Stored m (rf.store_typed n v m.process) (rf.store_typed n v (replace g m).process)
+  main-safe m g n v hm w hv = go (type_held (find n m.process.globals))
+    where
+      act : Option ℕ → Process → Outcome × Process
+      act o p = elim o [
+        | some t ↦ rf.typed_set n t v p
+        | none ↦ (thrown (assign_error n (find n p.globals)), p) ]
+
+      go : (o : Option ℕ) → Stored m (act o m.process) (act o (replace g m).process)
+      go (some t) = typed-safe m g n v t hm w hv
+      go none = ((err-held n (find n m.process.globals)).0, hm, g, w, refl)
+
+  user-safe : (m : Machine) (g : Heap) (k : ℕ) (n : List ℕ) (v : Value) →
+    MachineHeld P m → Heaps P m.process.heap g → Held P v →
+    Local m (done next, module_assign k n v m.process) (done next, module_assign k n v (replace g m).process)
+  user-safe m g k n v hm w hv = go (eqb k 0) (ltb k 3)
+    where
+      act : Bool → Bool → Process → Process
+      act a b p = cond a (set_globals (assign n v p.globals) p)
+        (cond b p (set_modules (user_assign (k - 3) n v p.modules) p))
+
+      go : (a b : Bool) → Local m (done next, act a b m.process) (done next, act a b (replace g m).process)
+      go true b = (tt, (hm.0, (bind-global n v m.process.globals hv hm.1.0, hm.1.1, hm.1.2, hm.1.3)), g, w, refl)
+      go false true = (tt, hm, g, w, refl)
+      go false false = (tt, (hm.0, (hm.1.0, bind-user (k - 3) n v m.process.modules hv hm.1.1,
+        hm.1.2, hm.1.3)), g, w, refl)
+
+  pub store-safe : (t : Target) (v : Value) → Held P v → Safe P (ControlHeld P) (store t v)
+  store-safe (to_slot s) v hv m g hm w =
+    (tt, ((set-each (Opt (Held P)) m.frame.slots (s - 1) (some v) hm.0.0 hv, hm.0.1, hm.0.2), hm.1), g, w, refl)
+  store-safe (to_global main n) v hv m g hm w = fork m (assignable (find n m.process.globals))
+    (tt, (hm.0, (bind-global n v m.process.globals hv hm.1.0, hm.1.1, hm.1.2, hm.1.3)), g, w, refl)
+    (main-safe m g n v hm w hv)
+  store-safe (to_global (user k) n) v hv m g hm w =
+    go (md.user_store_blocks k n m.process.modules) (blocks-held P k n m.process.modules)
+    where
+      act : Option Exception → Process → Step Control × Process
+      act o p = elim o [ | some e ↦ (stop e, p) | none ↦ (done next, module_assign k n v p) ]
+
+      go : (o : Option Exception) → Opt (Raised P) o → Local m (act o m.process) (act o (replace g m).process)
+      go none ho = user-safe m g k n v hm w hv
+      go (some e) ho = (ho, hm, g, w, refl)
+  store-safe (to_global base n) v hv m g hm w = (tt, hm, g, w, refl)
+  store-safe (to_global core n) v hv m g hm w = (tt, hm, g, w, refl)
+
+  pub deliver-safe : (dst : Dest) (v : Value) → Held P v → Safe P (ControlHeld P) (deliver dst v)
+  deliver-safe (to_ssa i) v = stored-safe P i v
+  deliver-safe (to_place t) v = store-safe t v
+
+  pub global-safe : (n : List ℕ) (v : Value) → Held P v → Safe P (ControlHeld P)
+    (λ m. (go_on (rf.declare_global_t n v m.process).0, with_process (rf.declare_global_t n v m.process).1 m))
+  global-safe n (typ (ty_a t) name) hv m g hm w =
+    let k = find n m.process.globals in
+    let c = pr.type_case (rf.has_type m.process.defs t (type_held k)) (is_any m.process.defs.store t) k in
+    go (eqb c 0) (eqb c 1)
+    where
+      act : Bool → Bool → Process → Outcome × Process
+      act a b p = cond a (ok nothing, set_globals (set_kind n (typed t none) p.globals) p)
+        (cond b (ok nothing, p) (thrown (type_error_of n (find n p.globals)), p))
+
+      go : (a b : Bool) → Stored m (act a b m.process) (act a b (replace g m).process)
+      go true b = (tt, (hm.0, (bind-kind n (typed t none) m.process.globals tt hm.1.0, hm.1.1, hm.1.2, hm.1.3)), g, w, refl)
+      go false true = (tt, hm, g, w, refl)
+      go false false = ((err-held n (find n m.process.globals)).1, hm, g, w, refl)
+  global-safe n (typ g name) hv m h hm w = (tt, hm, h, w, refl)
+  global-safe n v hv m g hm w = (hv, hm, g, w, refl)

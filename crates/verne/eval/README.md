@@ -147,6 +147,8 @@ The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.
 | `Ends`, `ends-now`, `ends-step`, `walk-ends`, `ends-run`, `ends-above` | Runs to an end, and that one is `s_run`. |
 | `occ-ok`, `occ-thrown`, `not-ok`, `deliver-next` | What the recursion's results say: `out_of_calls` keeps an `ok` and makes no other; a delivered value goes on to the next statement or throws. |
 
+For collection between moves (#1638), [`Roots.move-reads` and `gc-same`](lemmas/Roots.antt) show that keeping the heap length and cells reached from the state and program preserves the result under the [call laws](lemmas/Roots/Example.antt).
+
 ## Exported lemmas (`lemmas/Trace.antt`, #921)
 
 A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported from #1165).
