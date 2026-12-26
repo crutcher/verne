@@ -74,7 +74,9 @@ nodes are normal, type identity (`===`) is handle equality.
 - **The type a call looks a value up by** (#1004): `lookup_type`, `typeof` but for a type `T`, whose
   lookup type is `Core.TypeEgal{T}` and whose type is its kind. `lookup_tuple` is a whole call's. Inside a
   tuple a type has its kind either way, so `(Int, 1)` is a `Tuple{DataType, Int64}` and no
-  `Tuple{Type{Int}, Int}`.
+  `Tuple{Type{Int}, Int}`. An open type value (#2585) has its kind either way too (`open_kind_type`:
+  `TypeVar`, `DataType`, `Union`, `TypeEq`, `UnionAll`), since its own lookup type, `Type{X}`, isn't at
+  Stage A; eval doesn't dispatch on it where a method over open types could tell it apart.
 - **Not idempotent, as in Julia** (#588): normalizing a normal union's components again can give
   another, equal type, where a merged `Vararg` tuple covers a component kept before it or sits out of
   order (`renormalizes_as_julia`).
