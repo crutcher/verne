@@ -530,9 +530,16 @@ function statement(n, file_names)
         "def" => unique(defines(ex)), "inf" => inferred_in(n))
     control(ex) && (d["ctl"] = true)
     mut = mutated!(Set{Symbol}(), ex)
-    # A call made for its effect, `write(io, x)`, `seek(io, 0)`: its first argument may change too. Not a
-    # call of a helper function that holds tests, `test_indexing(T, shape)`: it is run for its tests.
-    ex isa Expr && ex.head == :call && length(ex.args) >= 2 && ex.args[2] isa Symbol && !(ex.args[1] in TESTED) && push!(mut, ex.args[2])
+    # A call made for its effect, `write(io, x)`, `seek(io, 0)`, also with a `do` block (`open(fname, "w")
+    # do io … end` writes the file a later `readlines(fname)` reads): its first argument may change too,
+    # the first after a function given as `->` (`open(io -> write(io, "123"), f, "w")`). Not a call of a
+    # helper function that holds tests, `test_indexing(T, shape)`: it is run for its tests.
+    call = ex isa Expr && ex.head == :do ? ex.args[1] : ex
+    if call isa Expr && call.head == :call && !(call.args[1] in TESTED)
+        args = call.args[2:end]
+        !isempty(args) && args[1] isa Expr && args[1].head == :(->) && (args = args[2:end])
+        !isempty(args) && args[1] isa Symbol && push!(mut, args[1])
+    end
     d["mut"] = sort!([String(x) for x in mut if x in file_names])
     d["k"] == "def" && extends(ex) && (d["extends"] = true)
     if d["k"] == "using"

@@ -114,3 +114,12 @@ end""", filename = "p"))
 let repr = sprint(show, 1)
     @test repr == "1"
 end
+# A call made for its effect with a `do` block, or with a function as `->` first, changes its first other argument.
+d1 = Dict{Symbol,Int}()
+get!(d1, :k) do
+    1
+end
+@test d1[:k] == 1
+d2 = Dict{Symbol,Int}()
+get!(() -> 2, d2, :k)
+@test d2[:k] == 2
