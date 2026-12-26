@@ -164,11 +164,16 @@ function ir_stmt(s, m)
     s isa Core.GotoIfNot && return "goto #" * string(s.dest) * " if not " * ir_operand(s.cond, m)
     s isa Core.ReturnNode && return isdefined(s, :val) ? "return " * ir_operand(s.val, m) : "unreachable"
     s isa Core.NewvarNode && return "newvar " * ir_operand(s.slot, m)
+    # A `try`'s statements (#2091): an `enter` with a scope has no form in verne, and stays an operand.
+    s isa Core.EnterNode && !isdefined(s, :scope) && return "enter #" * string(s.catch_dest)
     s isa Expr || return ir_operand(s, m)
     s.head === :call && return ir_call(s.args[1], s.args[2:end], m)
     s.head === :(=) && return ir_operand(s.args[1], m) * " = " * ir_stmt(s.args[2], m)
     s.head === :latestworld && return "latestworld"
     s.head === :static_parameter && return "static_parameter " * string(s.args[1])
+    s.head === :leave && all(a -> a isa Core.SSAValue, s.args) && return "leave " * join([ir_operand(a, m) for a in s.args], ", ")
+    s.head === :pop_exception && length(s.args) == 1 && return "pop_exception " * ir_operand(s.args[1], m)
+    s.head === :the_exception && isempty(s.args) && return "the_exception"
     s.head === :new && return "new(" * join([ir_operand(a, m) for a in s.args], ", ") * ")"
     s.head === :isdefined && length(s.args) == 1 && s.args[1] isa Core.SlotNumber && return "isdefined " * ir_operand(s.args[1], m)
     ir_operand(s, m)

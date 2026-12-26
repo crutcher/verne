@@ -7,6 +7,8 @@ What `ir` claims, and how each claim stands (#369; the format is `tools/typescri
 | `ir.well_formed` | `well_formed` is the IR's well-formedness predicate | proved: `well_formed` | |
 | `ir.blocks` | `block_ranges` cuts the code into basic blocks, a partition, as Julia's `compute_basic_blocks` | proved: `block_ranges` | |
 | `ir.blocks-julia` | the blocks are Julia 1.14's | checked: `cuts_basic_blocks_as_julia_does` | |
+| `ir.catches` | `catches` gives each block's catch block: the target of an `enter` that ends it (#2091), whose virtual edge from outside `preds` records as Julia's `compute_basic_blocks` does | proved: `catches` | `ir.blocks` |
+| `ir.handlers-julia` | a `try`'s statements are judged, and cut into blocks, as Julia 1.14 lowers and cuts `f() = try g() catch; h() end` | checked: `judges_and_cuts_handlers` | |
 | `ir.numbered` | `numbered` gives the code lowering makes, its labels and temporaries numbered | proved: `numbered` | |
 | `ir.avoiding` | `avoiding` is `specs.avoiding`: the statements reachable from the entry without passing `j` | proved: `avoiding` | |
 | `ir.ssa_ok` | `ssa_ok` is `specs.ssa_ok`: an SSA use of an earlier statement that has a value and dominates the use | proved: `ssa_ok` | `ir.avoiding` |

@@ -187,7 +187,7 @@ function topAssign(s: string): number {
 
 /** A statement, read from `ir`'s `Show` text, as an array whose first element is its form. */
 export function statement(s: string): V {
-  if (s === "latestworld" || s === "unreachable") return [s];
+  if (s === "latestworld" || s === "unreachable" || s === "the_exception") return [s];
   let m = /^goto #(\d+) if not (.+)$/.exec(s);
   if (m) return ["gotoifnot", operand(m[2] ?? ""), ["label", Number(m[1])]];
   m = /^goto #(\d+)$/.exec(s);
@@ -201,6 +201,12 @@ export function statement(s: string): V {
   if (m) return ["define_method", ["g", "Main", m[1] ?? ""], splitArgs(m[2] ?? "").map(operand), splitArgs(m[3] ?? "").map(operand)];
   m = /^static_parameter (\d+)$/.exec(s);
   if (m) return ["static_parameter", Number(m[1])];
+  m = /^enter #(\d+)$/.exec(s);
+  if (m) return ["enter", ["label", Number(m[1])]];
+  m = /^leave (.+)$/.exec(s);
+  if (m) return ["leave", splitArgs(m[1] ?? "").map(operand)];
+  m = /^pop_exception (.+)$/.exec(s);
+  if (m) return ["pop_exception", operand(m[1] ?? "")];
   for (const form of ["declare_type", "declare_struct"]) {
     if (s.startsWith(`${form} `)) return [form, ["lit", s.slice(form.length + 1)]];
   }
