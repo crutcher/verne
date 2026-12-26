@@ -3,7 +3,7 @@
 -- of the open store), and `Core.apply_type` of such a wrapper (`Structs.instantiate_struct`).
 --
 -- Each function is the code's, step by step.
-from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌, ◌+◌
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, ltb
 from native.List use get_elem?, get_or, length, take
@@ -16,7 +16,7 @@ from Rattle.base.specs use TyRef, Value, Outcome, ok, thrown, unsupported, refus
     error_exception, tuple, to_list, nothing, OpenKind, var_k, data_k, union_k, typeeq_k, all_k
 from Rattle.types.types use Node, Decl, Bottom, Nominal, Param, Ty, gstore-GNode, Closed, Free, All, structs-TypeName, templates-Instance, Found, Misfit,
     Unmade, builtins-COUNT, builtins-UNIONALL, builtins-UNION, builtins-ANYTYPE, builtins-DATATYPE, builtins-TYPEEQ, builtins-TYPEVAR, gsettle-Settle,
-    GUnion, GTuple, GVararg, App, GTypeOf, named-Named, NamedOk, NamedMisfit, NamedRepeated, NamedLengths, NamedNotData, NamedUnmade
+    GUnion, GTuple, GVararg, App, GTypeOf, BVar, GTy, GSyms, gstore-GArg, builtins-TYPENAME_NAMEDTUPLE, named-Named, NamedOk, NamedMisfit, NamedRepeated, NamedLengths, NamedNotData, NamedUnmade
 from Rattle.types.specs use intern
 from Rattle.types.specs.Typeof use type_value
 from Rattle.types.specs.Show use show_type
@@ -29,7 +29,7 @@ use Rattle.types.specs.GUnion as gu
 use Rattle.types.specs.Structs as st
 use Rattle.types.specs.Named as snm
 from Rattle.facts.specs.Lemmas.State use St, Step, step_value, done, stop, ret, bind
-from Rattle.eval.specs.Process use Defs, BindingKind, declared, NAMED_HEAD
+from Rattle.eval.specs.Process use Defs, BindingKind, declared, NAMED_HEAD, BOTTOM_TYPE
 from Rattle.dispatch.types use Entry
 use Rattle.eval.specs.Define as d
 
@@ -381,21 +381,90 @@ abbrev pub with_decls : List Node → List Decl → Defs → Defs
 with_decls s dls ds = record { store = s; decls = dls; table = Defs.table ds; world = Defs.world ds; g = Defs.g ds;
   tvars = Defs.tvars ds; names = Defs.names ds; wrappers = Defs.wrappers ds; base_world = Defs.base_world ds }
 
-abbrev pub apply_named : Value → Value → Defs → Outcome × Defs
-apply_named n x ds = elim (a_handle x) [
+-- `NamedTuple{names, x}` of the names read and the error reading them gave, `bad`.
+abbrev pub named_with : List (List ℕ) → Option Exception → Value → Defs → Outcome × Defs
+named_with ns bad x ds = elim (a_handle x) [
   | some t ↦
-      let r = snm.instantiate_named (Defs.store ds) (Defs.decls ds) (names_read n).0 t in
-      named_made r.0 (names_read n).0 x (names_read n).1 (with_decls r.1 r.2 ds)
+      let r = snm.instantiate_named (Defs.store ds) (Defs.decls ds) ns t in
+      named_made r.0 ns x bad (with_decls r.1 r.2 ds)
   | none ↦ (thrown (refused 3026), ds) ]
+
+abbrev pub apply_named : Value → Value → Defs → Outcome × Defs
+apply_named n x ds = named_with (names_read n).0 (names_read n).1 x ds
+
+-- ---- `NamedTuple{names}`, the partial type (#2044, layer V3a)
+
+-- rc1's `NamedTuple{names, T} where T<:Tuple`, interned: the body over one bound variable, under `T<:Tuple`'s
+-- binder, as `start_g` builds the wrapper's inner binder.
+abbrev pub partial_g : List (List ℕ) → St (List gstore-GNode) ⊤ ℕ
+partial_g ns =
+  bind (put_g (BVar 0)) (λ v.
+  bind (put_g (App builtins-TYPENAME_NAMEDTUPLE (GSyms ns ∷ GTy v ∷ []))) (λ body.
+  bind (put_g (Closed BOTTOM_TYPE)) (λ lb.
+  bind (put_g (Closed (builtins-COUNT + 1))) (λ ub.
+  put_g (All (bytes "T") lb ub body)))))
+
+abbrev pub partial_made : Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
+partial_made (r, g) ds = elim (step_value r) [
+  | some h ↦ (open_value h (with_g g ds), with_g g ds)
+  | none ↦ (thrown (refused 3041), with_g g ds) ]
+
+-- `NamedTuple{names}`: rc1 checks nothing of the names until `T` is given; names that aren't a tuple of
+-- symbols aren't supported yet, since the open store holds names as symbols.
+abbrev pub partial_named : Value → Defs → Outcome × Defs
+partial_named n ds = elim (names_read n).1 [
+  | some e ↦ (thrown (refused 3040), ds)
+  | none ↦ partial_made (partial_g (names_read n).0 (Defs.g ds)) ds ]
+
+-- Whether handle `h` is the `Closed` node of Stage A handle `a`.
+abbrev pub closed_is : List gstore-GNode → ℕ → ℕ → Bool
+closed_is g h a = elim (gn.closed_id g h) [ | some x ↦ eqb x a | none ↦ false ]
+
+abbrev pub bvar0_node : gstore-GNode → Bool
+bvar0_node (BVar k) = eqb k 0
+bvar0_node n = false
+
+-- Whether handle `h` is the innermost binder's variable.
+abbrev pub bvar0_at : List gstore-GNode → ℕ → Bool
+bvar0_at g h = elim (get_elem? g h) [ | some n ↦ bvar0_node n | none ↦ false ]
+
+-- The names of `NamedTuple{names, T}`'s arguments, `T` the innermost binder's variable.
+abbrev pub partial_args : List gstore-GNode → List gstore-GArg → Option (List (List ℕ))
+partial_args g (GSyms ns ∷ GTy v ∷ []) = cond (bvar0_at g v) (some ns) none
+partial_args g xs = none
+
+abbrev pub partial_body_node : List gstore-GNode → gstore-GNode → Option (List (List ℕ))
+partial_body_node g (App w xs) = cond (eqb w builtins-TYPENAME_NAMEDTUPLE) (partial_args g xs) none
+partial_body_node g n = none
+
+abbrev pub partial_body : List gstore-GNode → ℕ → Option (List (List ℕ))
+partial_body g b = elim (get_elem? g b) [ | some n ↦ partial_body_node g n | none ↦ none ]
+
+abbrev pub partial_node : List gstore-GNode → gstore-GNode → Option (List (List ℕ))
+partial_node g (All x lb ub b) = cond (closed_is g lb BOTTOM_TYPE && closed_is g ub (builtins-COUNT + 1)) (partial_body g b) none
+partial_node g n = none
+
+-- The names of `NamedTuple{names}` at handle `h`: `NamedTuple{names, T} where T<:Tuple`, whatever its
+-- binder's name; none for any other node.
+abbrev pub partial_names : List gstore-GNode → ℕ → Option (List (List ℕ))
+partial_names g h = elim (get_elem? g h) [ | some n ↦ partial_node g n | none ↦ none ]
+
+-- `NamedTuple{names}{T}`: `NamedTuple{names, T}`.
+abbrev pub partial_apply : List (List ℕ) → List Value → Defs → Outcome × Defs
+partial_apply ns (x ∷ []) ds = named_with ns none x ds
+partial_apply ns xs ds = (thrown (refused 3042), ds)
 
 abbrev pub apply_param : ℕ → List Value → Defs → Outcome × Defs
 apply_param h args ds = cond (eqb h NAMED_HEAD)
-  (cond (eqb (length args) 2) (apply_named (get_or args 0 nothing) (get_or args 1 nothing) ds) (thrown (refused 3025), ds))
+  (cond (eqb (length args) 2) (apply_named (get_or args 0 nothing) (get_or args 1 nothing) ds)
+    (cond (eqb (length args) 1) (partial_named (get_or args 0 nothing) ds) (thrown (refused 3025), ds)))
   (elim (st.name_of (Defs.wrappers ds) h 0) [
     | some k ↦ elim (stage_params args []) [
         | some ps ↦ instanced k args (st.instantiate_struct FUEL [] (Defs.names ds) k ps (Defs.store ds, Defs.decls ds, Defs.g ds)) ds
         | none ↦ (thrown (refused 3021), ds) ]
-    | none ↦ (thrown (refused 3020), ds) ])
+    | none ↦ elim (partial_names (Defs.g ds) h) [
+        | some ns ↦ partial_apply ns args ds
+        | none ↦ (thrown (refused 3020), ds) ] ])
 
 -- ---- `typeof` of an open type
 
