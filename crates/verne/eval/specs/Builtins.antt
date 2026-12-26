@@ -6,7 +6,8 @@ from Prim.Native.Nat use ℕ, zero, suc
 from native.Bool use eqb, leb, ltb
 from Rattle.types.types use build_ids-MODULE_BASE, build_ids-MODULE_CORE
 from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-SYMBOL, builtins-BUILTIN,
-    builtins-UNSIGNED, builtins-SIGNED, builtins-UINT8, builtins-INT8, builtins-UINT16, builtins-INT16, builtins-UINT32, builtins-INT32, builtins-UINT64, builtins-INT128, builtins-UINT128, builtins-TYPEVAR, builtins-UNIONALL
+    builtins-UNSIGNED, builtins-SIGNED, builtins-UINT8, builtins-INT8, builtins-UINT16, builtins-INT16, builtins-UINT32, builtins-INT32, builtins-UINT64, builtins-INT128, builtins-UINT128, builtins-TYPEVAR, builtins-UNIONALL,
+    builtins-FLOAT16, builtins-FLOAT32
 from Rattle.types.specs.Typeof use function_decl
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -30,6 +31,7 @@ from Prim.Native.Nat use ◌^◌, ◌/◌, ◌%◌, ◌*◌
 use Rattle.base.specs.Print as p
 -- Julia's `repr` of a string and of a character (#744), as `syntax`'s error messages already write them.
 from Rattle.syntax.specs.Validate use repr_invalid, repr_char
+from Rattle.unicode.specs.Escape use hex_escapes
 use Rattle.eval.specs.Text as tx
 use Rattle.eval.specs.Chars as ch
 use Rattle.eval.specs.Classes as cls
@@ -666,7 +668,9 @@ show_pick (symbol x) q = 58 ∷ q
 show_pick (str b) q = repr_invalid b
 -- A `SubString` as a string of its text (#2199): `q` is that text.
 show_pick (substr b o n) q = repr_invalid q
-show_pick (chr c) q = repr_char (p.char_bytes c)
+-- A malformed character as Julia's `show_invalid` writes it, every byte of its word as `\x` (#2605: a word no
+-- string decodes to, `typemax(Char)`, has more bytes than `repr_char` reads); else `repr_char` of its bytes.
+show_pick (chr c) q = cond (ch.malformed c) ([ 39 ] ++ hex_escapes (p.char_bytes c) ++ [ 39 ]) (repr_char (p.char_bytes c))
 show_pick (instance d n t) q = cond (eqb d INTRINSIC_DECL) (bytes "Core.Intrinsics." ++ q) q
 -- An unsigned integer (#1645): `0x0f`; a signed one as `print` writes it.
 show_pick (fixed k w) q = cond (kind_signed k) q (p.show_unsigned (kind_bits k) w)
@@ -884,14 +888,16 @@ is_bool other = false
 -- Julia's `UnitRange` does. A float end makes a `StepRangeLen`, two `Bool`s a `UnitRange{Bool}`, and
 -- `a:s:b` a `StepRange`: none is supported yet.
 abbrev pub colon : List ℕ → List Value → Outcome
-colon name (a ∷ b ∷ []) = cond (is_float a || is_float b || (is_bool a && is_bool b)) (thrown unsupported) (
+-- An end of another integer width (#2633): Julia's range is a `UnitRange` of the promoted type, which no
+-- value holds yet, so refused, not a `MethodError`.
+colon name (a ∷ b ∷ []) = cond (is_fixed a || is_fixed b) (thrown (refused 1007)) (cond (is_float a || is_float b || (is_bool a && is_bool b)) (thrown unsupported) (
   elim (as_int a) [
     | some s ↦ elim (as_int b) [
         | some e ↦ ok (range s (cond (i.less e s) (i.sub s 1) e))
         | none ↦ thrown (method_error name [])
       ]
     | none ↦ thrown (method_error name [])
-  ])
+  ]))
 colon name (a ∷ b ∷ c ∷ []) = thrown unsupported
 colon name other = thrown (method_error name [])
 
@@ -1768,6 +1774,106 @@ abbrev pub setindex_call : List ℕ → List Value → Outcome
 setindex_call name [] = thrown (refused 1001)
 setindex_call name (a ∷ rest) = cond (unsettable a) (thrown (refused 1000)) (thrown (method_error name []))
 
+-- ---- `typemax`, `typemin`, `floatmax` and `floatmin` (#2605)
+--
+-- Base 1.14's own definitions, transcribed (no prelude runs Base's source yet): a type's `typemax` and
+-- `typemin` are literals (base/int.jl:891-910, bool.jl:8-9, char.jl:241-242, float.jl:968-969), and a
+-- number's are its type's (`typemax(x::T) where {T<:Real} = typemax(T)`, float.jl:970-971). `floatmax` and
+-- `floatmin` of `Float64` are float.jl:975 and :978's bits, of no argument `Float64`'s (float.jl:1048-1049),
+-- and of a float its type's (float.jl:1020, :1046). `hi` asks for the greatest (`typemax`, `floatmax`).
+
+-- An integer type's bound as its word: the type `w` bits wide, signed if `s` (`typemin` of a signed type is
+-- `-2^(w-1)`, whose word is `2^(w-1)`).
+abbrev pub bound_word : Bool → ℕ → Bool → ℕ
+bound_word hi w s = cond s (cond hi (2 ^ (w - 1) - 1) (2 ^ (w - 1))) (cond hi (2 ^ w - 1) 0)
+
+-- The bound of an integer type of `w` bits, or of `Bool` (`w` 1, as `typed` gives it).
+abbrev pub int_bound : Bool → ℕ → Bool → Value
+int_bound hi w s = cond (eqb w 1) (bool hi) (of_typed w s (bound_word hi w s))
+
+-- `Inf` (`hi`), or `-Inf`.
+abbrev pub inf_v : Bool → Value
+inf_v hi = float (of_bits binary64 (cond hi 9218868437227405312 18442240474082181120))
+
+-- `floatmax(Float64)` (`hi`, bits `0x7fefffffffffffff`), or `floatmin(Float64)` (`0x0010000000000000`).
+abbrev pub float_bound : Bool → Value
+float_bound hi = float (of_bits binary64 (cond hi 9218868437227405311 4503599627370496))
+
+-- The width and signedness of the integer type with handle `h`, as `typed` gives a value's (`Bool` 1 bit).
+abbrev pub int_shape : ℕ → Option (ℕ × Bool)
+int_shape h = cond (eqb h builtins-BOOL) (some (1, false)) (cond (eqb h builtins-INT64) (some (64, true))
+  (cond (ltb 0 (kind_op h)) (some (kind_bits (ctor_kind (kind_op h)), kind_signed (ctor_kind (kind_op h)))) none))
+
+abbrev pub shape_bound : Bool → Option (ℕ × Bool) → Option Value
+shape_bound hi none = none
+shape_bound hi (some p) = some (int_bound hi p.0 p.1)
+
+-- `typemax(T)` or `typemin(T)` of the type with handle `h`, if it is one whose value Verne holds.
+abbrev pub type_bound : Bool → ℕ → Option Value
+type_bound hi h = cond (eqb h builtins-CHAR) (some (chr (cond hi 4294967295 0)))
+  (cond (eqb h builtins-FLOAT64) (some (inf_v hi)) (shape_bound hi (int_shape h)))
+
+abbrev pub typed_bound : Bool → Option (ℕ × Bool × ℕ) → Option Value
+typed_bound hi none = none
+typed_bound hi (some t) = some (int_bound hi t.0 t.1)
+
+-- `typemax(x)` or `typemin(x)` of a number: its type's.
+abbrev pub value_bound : Bool → Value → Option Value
+value_bound hi (float x) = some (inf_v hi)
+value_bound hi other = typed_bound hi (typed other)
+
+-- Whether a value is of a type that Base has no `typemax` for: none of these is a `Real`. A struct's instance
+-- may be of a `Real` type of the program's, whose `MethodError` would name its type, `Type{T}`: not here.
+abbrev pub unreal : Value → Bool
+unreal nothing = true
+unreal (tuple t) = true
+unreal (range a z) = true
+unreal (symbol s) = true
+unreal (function d n) = true
+unreal (chr c) = true
+unreal (str b) = true
+unreal (substr b o n) = true
+unreal other = false
+
+-- A type with no bound here: refused for `Float16` and `Float32`, whose values Verne doesn't hold yet, and for a
+-- type the program made (`Union{}`'s `MethodError` is thrown by a method, and reads otherwise); for any other
+-- seeded type, Julia's `MethodError`.
+abbrev pub no_bound : List ℕ → ℕ → Outcome
+no_bound name h = cond (eqb h builtins-FLOAT16 || eqb h builtins-FLOAT32) (thrown (refused 1002))
+  (cond (leb builtins-COUNT h) (thrown (refused 1003)) (thrown (method_error name [])))
+
+abbrev pub or_else : Option Value → Outcome → Outcome
+or_else (some v) e = ok v
+or_else none e = e
+
+-- `typemax` or `typemin` of one argument.
+abbrev pub bound_one : List ℕ → Bool → Value → Outcome
+bound_one name hi (typ (ty_a h) n) = or_else (type_bound hi h) (no_bound name h)
+bound_one name hi other = cond (unreal other) (thrown (method_error name [])) (or_else (value_bound hi other) (thrown (refused 1004)))
+
+-- `floatmax` or `floatmin` of one argument: of `Float64` or a float; Julia's `MethodError` for an integer.
+abbrev pub float_one : List ℕ → Bool → Value → Outcome
+float_one name hi (typ (ty_a h) n) = cond (eqb h builtins-FLOAT64) (ok (float_bound hi)) (no_bound name h)
+float_one name hi (float x) = ok (float_bound hi)
+float_one name hi other = cond (unreal other || is_number other) (thrown (method_error name [])) (thrown (refused 1005))
+
+-- Whether a value is a type the program made, or an open one: `Union{}` may be one, whose methods
+-- `typemax(::Type{Union{}}, slurp...)` throw a `MethodError` that reads otherwise.
+abbrev pub made_type : Value → Bool
+made_type (typ (ty_a h) n) = leb builtins-COUNT h
+made_type (typ (ty_g h k f) n) = true
+made_type other = false
+
+-- A call of one of the four (operation `o`).
+abbrev pub bound_call : ℕ → List ℕ → List Value → Outcome
+bound_call o name [] = cond (ops.is_typemax o || ops.is_typemin o) (thrown (method_error name [])) (ok (float_bound (ops.is_floatmax o)))
+bound_call o name (v ∷ []) = cond (ops.is_typemax o || ops.is_typemin o) (bound_one name (ops.is_typemax o) v) (float_one name (ops.is_floatmax o) v)
+bound_call o name (v ∷ w ∷ rest) = cond (made_type v) (thrown (refused 1006)) (thrown (method_error name []))
+
+-- The four's operations.
+abbrev pub bound_op : ℕ → Bool
+bound_op k = ops.is_typemax k || ops.is_typemin k || ops.is_floatmax k || ops.is_floatmin k
+
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
@@ -1799,8 +1905,9 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (class_op (op_of name)) (class_call (op_of name) vs)
   (cond (ops.is_textwidth (op_of name)) (textwidth_call vs)
   (cond (ops.is_setindex (op_of name)) (setindex_call name vs)
+  (cond (bound_op (op_of name)) (bound_call (op_of name) name vs)
   (cond (leb INTRINSIC_BASE (op_of name)) (intrinsic_named name (op_of name) vs)
-  (apply (op_of name) name vs))))))))))))))))))))))))))))))
+  (apply (op_of name) name vs)))))))))))))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
@@ -1814,7 +1921,7 @@ print_refusing name vs = (eqb (op_of name) 25 || eqb (op_of name) 26) && refs_in
 -- (`typeof`, `isa` and the other process operations are `Reflect`'s.)
 abbrev pub text_op : ℕ → Bool
 text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26 || eqb k 31 || eqb k 50 || eqb k 51 || eqb k 57
-  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68) || eqb k 83 || eqb k 84 || (leb 85 k && leb k 89) || class_op k || ops.is_textwidth k || ops.is_setindex k
+  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68) || eqb k 83 || eqb k 84 || (leb 85 k && leb k 89) || class_op k || ops.is_textwidth k || ops.is_setindex k || bound_op k
 
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
 -- methods (`'a' + 1`, `"a" * "b"`, `length`, indexing) that the operations here would answer wrongly. A call

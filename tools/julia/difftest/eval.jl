@@ -53,6 +53,10 @@ end
 unsupported_widths(f, args) = f === codeunit || f === codepoint ||
     (any(t -> f === t, Base.uniontypes(OTHER_WIDTH)) && !(length(args) == 1 && args[1] isa Integer))
 
+# `typemax`, `typemin`, `floatmax` and `floatmin` of a struct's instance (#2605): Verne refuses it, since the
+# struct may be a `Real` of the program's, whose `MethodError` names its type, not the instance.
+unsupported_bounds(f, args) = any(g -> f === g, (typemax, typemin, floatmax, floatmin)) && length(args) == 1 && args[1] isa DifftestS
+
 # `Char` of anything but one `Int64`, `Bool` or `Float64` (#1643): Verne refuses it, since Julia's
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
 unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64})
@@ -118,6 +122,7 @@ function call_of(f, n, t1, v1, t2, v2, t3, v3)
     unsupported_index(f, args) && return "Unsupported -"
     unsupported_power(f, args) && return "Unsupported -"
     unsupported_char(f, args) && return "Unsupported -"
+    unsupported_bounds(f, args) && return "Unsupported -"
     unsupported_conversion(f, args) && return "Unsupported -"
     unsupported_width(f, args) && return "Unsupported -"
     unsupported_widths(f, args) && return "Unsupported -"
