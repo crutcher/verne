@@ -68,6 +68,8 @@ test("each operation has a key-named test and constant, in code and spec", () =>
   const rows = parse(table("plus\t+\top\tfalse\tfalse\t1\t-\t-", "div_sign\t÷\t=div\tfalse\tfalse\t2\t2\t-", "div\tdiv\top\tfalse\tfalse\t2\t2\t-", "add_float\tadd_float\tintrinsic\tfalse\tfalse\t2\t2\t-"));
   const c = code(rows);
   const s = spec(rows);
+  expect(s).toContain("unfoldable pub op_of : List ℕ → ℕ");
+  expect(c).toContain("pub fn op_of(n: &[u8]) -> u64\n    ensures { result ≡ spec.op_of n.now }\n{\n    op_of_from_0(n)\n}");
   expect(c).toContain("pub(crate) fn is_div(k: u64) -> bool\n    ensures { result ≡ spec.is_div k }\n{\n    k == 2\n}");
   expect(c).toContain("pub const OP_ADD_FLOAT: u64 = 1000;");
   expect(c).not.toContain("is_div_sign");
