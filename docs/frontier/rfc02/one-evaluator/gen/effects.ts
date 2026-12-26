@@ -6,6 +6,7 @@ const modulePath = process.argv[2]
 const destination = process.argv[3] ?? new URL("Effects.antt", import.meta.url)
 const aliases = [
   ["tState_Stop", "J.Stop"], ["tState_Task", "J.Task"], ["tState_Defs", "J.Defs"],
+  ["tVerbs_Ticket", "D.Ticket"],
   ["tState_Decl", "J.Decl"], ["tState_Event", "J.Event"], ["tVerbs_Head", "D.Head"]
 ]
 const dataImport = modulePath ? `from ${modulePath} use ${aliases.map(a => a[0]).join(", ")}\n` : ""
@@ -56,6 +57,7 @@ const verbs: Verb[] = [
   { name: "store", fields: ["refT", "natT", "(optionT tState_Val)"], next: "" },
   { name: "look", fields: ["refT"], next: "(optionT tVerbs_Head)" },
   { name: "locate", fields: ["natT"], next: "(optionT (prod refT natT))" },
+  { name: "publish", fields: ["tVerbs_Ticket"], next: "(optionT natT)" },
   { name: "make", fields: ["tState_Ty", "natT", "(listT (optionT tState_Val))"], next: "refT" },
   { name: "begin", fields: ["refT", "tState_Task"], next: "" },
   { name: "known", fields: [], next: "tState_Defs" },
