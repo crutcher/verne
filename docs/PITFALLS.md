@@ -158,6 +158,12 @@ belongs to.
   (`Candidates.listed`, for the constructors) names it on its `unfolding` line.
   Where the name is in the mask and the value is unknown (`iter_r`'s `!` of `===`'s answer), shut the call in
   the caller's spec instead (`Reval.not_r`, #1735): `grind` hits its 600 case splits on the stuck tests.
+- **A new row in eval's `builtins.tsv` can break a proof far from it** (#2733, #2762). Goals whose spec
+  reaches the table through `op_of` or `base_name` are proved by the default tactic only while the table is
+  small enough: #2760's 18 intrinsic rows pushed `builtins-sub_index-returns-then-len-eq2` (`sub_two`'s
+  `eqb (op_of name) 33`) and `modules-main_read-returns` (`base_name`, `base_lacks`) past it. Answer such a
+  goal by its branches, each `grind` given only that arm's facts and the callee's `ensures`, as
+  `proofs/Views.antt` and `proofs/Modules.antt` do; #2762 is to make these goals independent of the table.
 
 ## Rattle code and contracts
 
