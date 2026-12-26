@@ -3,20 +3,25 @@
 -- (`@NamedTuple{a::Int64, b::Float64}`). `typeof`, `isa`, `===` and `getproperty` need nothing more; the
 -- builtins that Base defines for a NamedTuple are here (`named_op`): `length`, `getindex` by position or
 -- by name, `first`, `last`, `firstindex`, `lastindex`, `iterate` and `indexed_iterate`, as rc1's
--- `namedtuple.jl` defines them. Any other builtin given a NamedTuple is refused (`named_call`), so that
--- none prints or compares one in a tuple's or a struct's form. Below `Reflect.antt`, whose `run_builtin_at`
--- asks `named_call` before a builtin runs; `Construct.antt` constructs one (`named_new`).
+-- `namedtuple.jl` defines them. `print`, `println`, `string` and `repr` see one through a view (`view`):
+-- each NamedTuple inside their arguments replaced by a value that prints as rc1's `show` writes it,
+-- `(a = 1, b = 2.0)`. Any other builtin given a NamedTuple is refused (`named_call`), so that none
+-- compares one in a tuple's or a struct's form. These are stand-ins for rc1's `namedtuple.jl`, to retire
+-- as Base's source loads (#2065). Below `Reflect.antt`, whose `run_builtin_at` asks `call_full` before a
+-- builtin runs; `Construct.antt` constructs one (`named_new`).
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb, ltb, leb
 from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from native.List use get_elem?, length
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.base.specs use Value, Values, vnil, vcons, Outcome, ok, thrown, refused, tuple, instance, int, symbol, nothing, typ, ty_a,
     to_list, of_list, argument_error, bounds_error, field_error
-from Rattle.types.types use Node, Nominal, Decl, builtins-TYPENAME_NAMEDTUPLE
+from Rattle.types.types use Node, Nominal, Decl, Param, Ty, builtins-TYPENAME_NAMEDTUPLE
+use Rattle.types.specs.Show as tshow
+use Rattle.types.specs.Flags as fl
 use Rattle.eval.specs.Ops as ops
 use Rattle.eval.specs.Builtins as b
 
@@ -162,16 +167,113 @@ named_held ds o (v ∷ ws) = passes ds o ws
 abbrev pub named_call : List Decl → ℕ → List Value → Option Outcome
 named_call ds o vs = cond (keeps o) none (cond (named_in ds vs) (named_held ds o vs) none)
 
--- Builtin `n` called on `ws` in declarations `ds` (#2044), as every evaluator runs one that is no process
--- operation (`rf.run_builtin_at`): a NamedTuple's own operation, or the guard's refusal (`named_call`),
--- printing nothing; else `b.call_full`, printing `b.printed`. Shut, so that a proof about a call on values
--- it doesn't know (`reval`'s `iter_r`) meets one unknown, as it met `b.call_full`; a proof that computes a
--- call opens both (`Check.antt`'s rows).
-unfoldable pub call_full : List Decl → List ℕ → List Value → Outcome
-call_full ds n ws = elim (named_call ds (b.op_of n) ws) [ | some r ↦ r | none ↦ b.call_full n ws ]
+-- ---- Printing (#2044, V2): rc1's `show(io, t::NamedTuple)`, through a view
 
-unfoldable pub printed : List Decl → List ℕ → List Value → List ℕ
-printed ds n ws = elim (named_call ds (b.op_of n) ws) [ | some r ↦ [] | none ↦ b.printed n ws ]
+-- `T` of `NamedTuple{names, T}`, declaration `d`'s second parameter.
+abbrev pub named_t : List Decl → ℕ → Option ℕ
+named_t ds d = elim (get_elem? ds d) [
+  | some dc ↦ elim (get_elem? (Decl.params dc) 1) [ | some p ↦ elim p [ | Ty t ↦ some t | other ↦ none ] | none ↦ none ]
+  | none ↦ none
+]
+
+-- A byte of a name that `show_sym` can only put in `var"…"` when the name isn't valid: a letter, a digit,
+-- `_` or a space. A name of such bytes is no operator.
+abbrev pub plain_byte : ℕ → Bool
+plain_byte c = (leb 48 c && leb c 57) || (leb 65 c && leb c 90) || (leb 97 c && leb c 122) || eqb c 95 || eqb c 32
+
+abbrev pub all_plain : List ℕ → Bool
+all_plain [] = true
+all_plain (c ∷ cs) = plain_byte c && all_plain cs
+
+-- A field's name as `show_sym` writes it: a valid name as it is, one of plain bytes in `var"…"`
+-- (`var"x y"`, `var"if"`). rc1 writes an operator bare (`+ = 1`), which isn't told apart from other names
+-- here, so any other name is refused (none).
+abbrev pub sym_shown : List ℕ → Option (List ℕ)
+sym_shown n = cond (tshow.valid_name n || all_plain n) (some (tshow.name_shown n)) none
+
+-- Text after `out`, if there is any.
+abbrev pub after_text : List ℕ → Option (List ℕ) → Option (List ℕ)
+after_text out r = elim r [ | some x ↦ some (out ++ x) | none ↦ none ]
+
+-- The fields `fs` by their names `ns`, from the `i`th: `a = 1, b = 2.0`, each value as `show` writes it.
+abbrev pub pairs_text : List (List ℕ) → List Value → ℕ → Option (List ℕ)
+pairs_text [] fs i = some []
+pairs_text (m ∷ ms) [] i = some []
+pairs_text (m ∷ ms) (f ∷ fs) i = elim (sym_shown m) [
+  | some x ↦ after_text (cond (eqb i 0) [] (bytes ", ") ++ (x ++ (bytes " = " ++ b.show_elem f))) (pairs_text ms fs (suc i))
+  | none ↦ none
+]
+
+-- What rc1's `show` writes of a NamedTuple of declaration `d`, shown `n`, whose fields `u` are viewed
+-- already: with a field type that isn't concrete, its type and its fields as a tuple
+-- (`@NamedTuple{a, b::Real}((1, 2))`); with none, `NamedTuple()`; else `(a = 1,)` or `(a = 1, b = 2.0)`.
+abbrev pub named_text : List Node → List Decl → ℕ → List ℕ → Value → Option (List ℕ)
+named_text st ds d n u = elim (named_t ds d) [
+  | some t ↦ cond (fl.isconcretetype st ds t)
+      (cond (eqb (length (fields_in u)) 0) (some (bytes "NamedTuple()"))
+        (elim (pairs_text (fields_of ds d) (fields_in u) 0) [
+          | some p ↦ some (40 ∷ p ++ cond (eqb (length (fields_in u)) 1) (44 ∷ 41 ∷ []) (41 ∷ []))
+          | none ↦ none
+        ]))
+      (some (n ++ (40 ∷ b.print_value u ++ (41 ∷ []))))
+  | none ↦ none
+]
+
+-- The value a view puts for text: a type value printed as the text, as `Reflect.circular` makes one.
+-- `print` and `show` write a type value's name, so it prints as the text wherever it stands.
+abbrev pub shown_as : List ℕ → Value
+shown_as x = typ (ty_a 0) x
+
+-- A value as `print` and `show` see it: each NamedTuple inside it, its fields first, by `named_text`; none
+-- if a name is refused.
+abbrev mutual
+  pub view : List Node → List Decl → Value → Option Value
+  view st ds (tuple xs) = elim (views st ds xs) [ | some ys ↦ some (tuple ys) | none ↦ none ]
+  view st ds (instance d n t) = elim (view st ds t) [
+    | some u ↦ cond (is_named ds d) (elim (named_text st ds d n u) [ | some x ↦ some (shown_as x) | none ↦ none ]) (some (instance d n u))
+    | none ↦ none
+  ]
+  view st ds other = some other
+  pub views : List Node → List Decl → Values → Option Values
+  views st ds vnil = some vnil
+  views st ds (vcons x xs) = elim (view st ds x) [
+    | some y ↦ elim (views st ds xs) [ | some ys ↦ some (vcons y ys) | none ↦ none ]
+    | none ↦ none
+  ]
+
+-- Each of a list's values by `view`.
+abbrev pub views_l : List Node → List Decl → List Value → Option (List Value)
+views_l st ds [] = some []
+views_l st ds (v ∷ vs) = elim (view st ds v) [
+  | some w ↦ elim (views_l st ds vs) [ | some ws ↦ some (w ∷ ws) | none ↦ none ]
+  | none ↦ none
+]
+
+-- The builtins that write their arguments as rc1's `show` does: `print`, `println`, `string`, and `repr`
+-- of one value.
+abbrev pub printing : ℕ → List Value → Bool
+printing o ws = ops.is_print o || ops.is_println o || ops.is_string o || (ops.is_repr o && eqb (length ws) 1)
+
+-- Whether a call is one of those on arguments that hold a NamedTuple and no mutable instance (which `print`
+-- reads from the heap first, and `string` and `repr` refuse).
+abbrev pub shown_call : List Decl → ℕ → List Value → Bool
+shown_call ds o ws = printing o ws && named_in ds ws && not (b.refs_in ws)
+
+-- Builtin `n` called on `ws` in store `st` and declarations `ds` (#2044), as every evaluator runs one
+-- that is no process operation (`rf.run_builtin_at`): one that prints, on the arguments' views
+-- (`shown_call`, a name refused R4607); else a NamedTuple's own operation, or the guard's refusal
+-- (`named_call`), printing nothing; else `b.call_full`, printing `b.printed`. Shut, so that a proof about a
+-- call on values it doesn't know (`reval`'s `iter_r`) meets one unknown, as it met `b.call_full`; a proof
+-- that computes a call opens both (`Check.antt`'s rows).
+unfoldable pub call_full : List Node → List Decl → List ℕ → List Value → Outcome
+call_full st ds n ws = cond (shown_call ds (b.op_of n) ws)
+  (elim (views_l st ds ws) [ | some ys ↦ b.call_full n ys | none ↦ thrown (refused 4607) ])
+  (elim (named_call ds (b.op_of n) ws) [ | some r ↦ r | none ↦ b.call_full n ws ])
+
+unfoldable pub printed : List Node → List Decl → List ℕ → List Value → List ℕ
+printed st ds n ws = cond (shown_call ds (b.op_of n) ws)
+  (elim (views_l st ds ws) [ | some ys ↦ b.printed n ys | none ↦ [] ])
+  (elim (named_call ds (b.op_of n) ws) [ | some r ↦ [] | none ↦ b.printed n ws ])
 
 -- Whether a type's node is a NamedTuple's.
 abbrev pub named_at : List Decl → Option Node → Bool
