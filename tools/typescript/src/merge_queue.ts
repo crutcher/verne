@@ -34,7 +34,9 @@
  *   origins, and a file a batch commit's message names in a line `Repaired: PATH` left out, once the
  *   repair is made), and no refusal code or unsupported program left citing only closed issues by the
  *   issues the batch's PRs close (`closingCitations`: GitHub closes them at the merge, and the next main's
- *   static check fails; R1503 in B78); then `tools/shell/presubmit.sh --static`, which checks every
+ *   static check fails; R1503 in B78). It notes, without failing, a refusal code that main,
+ *   the batch and the open PRs in Handoff name differently (`refusals.ts --check-open`: #2623 and #2669 both
+ *   took 1504), for the lane to tell the later PR's owner; then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
  *   stops before the last two.
@@ -68,7 +70,7 @@ import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { closingCitations, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
-import { parseRegistry, REGISTRY } from "./refusals.ts";
+import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
 
 const REPO = "crutcher/verne";
@@ -222,6 +224,11 @@ function main(argv: string[]): number {
       ...closingFindings("origin/main"),
     ];
     for (const f of found) out(`  ${f.check}: ${f.detail}`);
+    // A code two open PRs both took (`refusals.ts --check-open`) is noted, not failed: the PR that must
+    // take another code is the one outside the batch, or the later of two outside it.
+    const held = openHeld([]);
+    if (held === null) out("  note: the refusal codes of the open PRs unchecked, since GitHub can't be asked");
+    for (const c of held === null ? [] : codeClashes(held)) out(`  note: a refusal code named twice (tell the later PR's owner to renumber): ${c}`);
     if (found.length > 0) { out("PRECHECK FAIL: quick checks"); return 1; }
     if (args.includes("--quick")) { out("PRECHECK OK (quick)"); return 0; }
     const env = withJulia();
