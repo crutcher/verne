@@ -1,0 +1,22 @@
+# NamedTuple `keys`, `values`, `==` and `!=` (#2044): rc1's `keys(nt) = names`, `values(nt) = Tuple(nt)`,
+# and `==` of the same names comparing the values as tuples do, `false` for other names or another value.
+x = NamedTuple{(:a, :b), Tuple{Int64, Float64}}((1, 2.0))
+y = NamedTuple{(:a,), Tuple{Int64}}((1,))
+z = NamedTuple{(), Tuple{}}(())
+println(keys(x))
+println(values(x))
+println(keys(z), " ", values(z))
+println(values(1), " ", values((1, 2)))
+println(x == x)
+println(x == y)
+println(y == NamedTuple{(:a,), Tuple{Float64}}((1.0,)))
+println(NamedTuple{(:b,), Tuple{Int64}}((1,)) == y)
+println(x == (1, 2.0))
+println((1,) == y)
+println(z == z)
+println(y == 1)
+println(NamedTuple{(:a,), Tuple{Float64}}((NaN,)) == NamedTuple{(:a,), Tuple{Float64}}((NaN,)))
+println(x != x, " ", x != y, " ", y ≠ (1,))
+for k in keys(x)
+    println(k, " = ", x[k])
+end
