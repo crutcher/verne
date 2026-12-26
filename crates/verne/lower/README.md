@@ -192,7 +192,11 @@ A definition (#656) stands only in the top scope (`at_top`); anywhere else it wo
 body is resolved in an id space of its own (`method_open`), its parameters the first locals
 (`param_binds`), in a frame inside the top scope's, opened as a hard block's (`open_method`). So an
 assignment in it makes a local, even of a top-scope global, with no warning, as JuliaLowering's
-lambda scope does. A parameter named twice is Julia 1.14's `function argument name not unique` (`dup_param`). The test
+lambda scope does. A parameter named twice is Julia 1.14's `function argument name not unique` (`dup_param`). A
+method's own `local x` or `global x` of one of its arguments, the callee's included, is 1.14's `local variable
+name `x` conflicts with an existing argument from the same scope` (`arg_decl`, #1054); `arg_check` walks the
+method's own declarations once, in order, for it and for a static parameter's `local T` (`decl_clash`), after its
+destructured names. The test
 `resolves_definitions` checks these; lowering a definition is #656's next layer, so for now it's
 unsupported.
 
