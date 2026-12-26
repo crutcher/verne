@@ -23,8 +23,17 @@
 **In the spec** (`crates/verne/eval/specs/EvalIr.antt`):
 
 - `s_step`'s foreign clauses read the operands and yield `s_ask q dst`.
-- Both evaluators answer by one definition, `answered q dst`. The recursion's `run_control` uses it in
-  place. The machine's `moved` pushes `Pending` (the record, `State.pending`), and `move` serves it by
-  `serve`, which spends no fuel: the statement spent its unit.
-- `lemmas/Agree.antt`'s `ask-case` proves the two agree: one recursion step is two machine moves.
-- The binding's own state stays behind the binding (case 0003). Only the drivers carry the model.
+- Both evaluators answer by one definition, `answered fa q dst`, over any binding's model `fa`. The
+  recursion's `run_control` uses it in place. The machine's `moved` pushes `Pending` (the record,
+  `State.pending`), and the drivers' `turn` serves it by `serve`, which spends no fuel: the statement
+  spent its unit. `move` never sees the binding.
+- `lemmas/Agree.antt`'s `ask-case` proves the two agree: one recursion step is two machine turns. The
+  agreement (`s_eval_ir_in_with-agrees`, `agree-under`) holds for every model and starting state, with
+  the same ending and the same binding's state after.
+- The binding's own state stays behind the binding (case 0003). Only the drivers carry the model, as
+  `Machine × S`.
+- **In the code** (layer 3c), the binding is a second parameter, `env: &mut F` with `F: Foreign`, beside
+  `obs: &mut O`, not decision 1's one `E: Observer + Foreign`: the two traits have no laws relating one's
+  operation to the other's ghost, so with one object eval could not show that hearing an event leaves the
+  binding's state alone, or that a call leaves what was heard. A host with one object for both can pass
+  two borrows of its parts (asked on #2479).
