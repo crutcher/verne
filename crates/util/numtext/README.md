@@ -71,6 +71,8 @@ underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's c
   the midpoints between floats. Why not `parse` at 53 bits then `Float64`: that rounds twice, and
   below the normal range a value just past a midpoint lands on it at 53 bits and then goes to even
   (#2002: `(2.5 + 2^-60)·2^-1074` reads as 2 units, where the answer is 3).
+  The law that `read_f64` agrees with the lexer's literal value on the texts both read is in
+  [`syntax_treeform`](../../verne/syntax_treeform/README.md)'s tests, which see both crates.
 - **Writing integers** (#2002): `ints::write_int` is proved equal to `specs/Ints.antt`'s `write_int`
   (`base_digits_into` recurses once for each digit; `proofs/Ints.antt`'s `base-fuel-step` shows each
   digit lowers `2v + [x < 0]`, so the spec's fuel is enough, `base_digits-fuel`). Tests: a table of 193
