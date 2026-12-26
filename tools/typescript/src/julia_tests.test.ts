@@ -500,6 +500,38 @@ test("a test whose names come from an included helper file loads it from the tre
   expect(helped()[0]?.skip).toBe("include");
 });
 
+const included = () =>
+  extract(
+    JSON.parse(readFileSync(join(DATA, "included.json"), "utf8")) as FileShape,
+    readFileSync(join(DATA, "test", "included.jl")),
+    "Julia X",
+    "../src/C",
+  );
+
+test.skipIf(juliaVersion() !== referenceJulia())("the second include fixture's shape is what the reader gives (needs the reference Julia)", () => {
+  const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/included.jl");
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.exitCode).toBe(0);
+  expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "included.json"), "utf8")));
+});
+
+test("an include by joinpath(@__DIR__, …) loads its joined path; one inside an earlier testset doesn't hold back a later test", () => {
+  const [joined, own, pkg] = included();
+  const load = 'include("../src/C/test/testhelpers/Helper.jl")';
+  expect(joined?.need).toBe("included");
+  expect(joined?.program?.split("\n")[1]).toBe(load);
+  expect(own?.need).toBe("included");
+  expect(own?.program?.split("\n")[1]).toBe(load);
+  expect(pkg?.need).toBe("package");
+  expect(pkg?.program?.split("\n")[1]).toBe("using Base.MathConstants");
+  expect(pkg?.program?.split("\n").slice(1).join("\n")).not.toContain("include(");
+});
+
+test("a method whose argument is only `::Type{T}` needs T: the struct comes with it", () => {
+  const tagged = included()[3];
+  expect(tagged?.program?.split("\n").slice(1, 4)).toEqual(["struct Tag end", "const tagged = Ref(1)", "Base.precision(::Type{Tag}) = tagged[]"]);
+});
+
 test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helper runs in Julia from where programs are written (needs the reference Julia)", () => {
   const dir = join(ROOT, "build", "julia_tests_test", "programs");
   mkdirSync(dir, { recursive: true });
