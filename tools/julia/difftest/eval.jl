@@ -25,10 +25,13 @@ include(joinpath(@__DIR__, "programs.jl"))
 # An integer of another width than `Int64`'s (#1645), and one that no `Int64` holds. Verne refuses: one with
 # a float, unless each such integer fits an `Int64`; `/` of two integers, unless both do; `Float64` of one that doesn't;
 # and `^` of one, with any number. A fold of three (`+`, `*`, `&`, `|`, `xor`, `⊻`) refuses where a step does.
+# `typemax`, `typemin`, `floatmax` and `floatmin` take one argument (#2605), and `round`, `trunc`, `floor` and
+# `ceil` a type first (#2609): of two numbers, Verne's `MethodError` is rc1's, whatever their widths, so the
+# float rule isn't theirs.
 const OTHER_WIDTH = Union{UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128}
 nofit(x) = x isa OTHER_WIDTH && !(typemin(Int64) <= x <= typemax(Int64))
 const SCALAR = (length, getindex, first, last, iterate, lastindex, firstindex)
-const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^, SCALAR...)
+const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^, typemax, typemin, floatmax, floatmin, round, trunc, floor, ceil, SCALAR...)
 function refused_pair(f, x, y)
     any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
     (x isa Float64 || y isa Float64) && (nofit(x) || nofit(y)) && return true
