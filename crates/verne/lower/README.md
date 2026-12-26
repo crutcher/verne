@@ -532,6 +532,20 @@ assignment in one statement makes a global the next ones see. Only assigned glob
 don't, so assigning one in a soft scope makes a local, with no warning. M5 makes assigned globals
 only; M6's `const` and later kinds meet this rule.
 
+**Base's own source (#2065, `specs/BaseSource.antt`).** `base_source::run_base` runs a file of Julia source
+as Base's, from a new process: the small prelude's methods, which a program then runs after
+(`run::run_program_from_by`, `begin_program_from`). Each top-level statement is expanded as Base's
+(`in_base`, #2449), and a definition of a function Base binds is renamed by Base's path (`base_def`):
+`function first(itr)` lowers as `function Base.first(itr)` does, a method on `typeof(Base.first)`. The
+statements run with Base open to them (eval's `pr.open_base`), so they may add a method of any of Base's
+functions, where a program may add only #2064's. At the end (`seal`) every method body's globals are made
+Base's (`rehome_stmt`: `Main.iterate` becomes `Base.iterate`, so a program's own `iterate` in Main never
+stands for Base's), and Base is sealed at the current world (`pr.seal_base`): the entries before it are
+Base's. Base's source may only add methods to Base's functions, for now: a run that binds a name in
+Main, changes Main's naming state, writes anything, or leaves a body that assigns a global or declares
+anything ends refused, `R10000`. Base's own new bindings (helpers such as `_findfirst_rec`) wait for
+modules (#2353).
+
 
 **Constants (#1867).** Desugaring makes `const x = v` the value bound to `#const` (`const_ssa`, a name no
 program can write) around `const_decl x`; scope resolution resolves `x` as an assignment's target, so a

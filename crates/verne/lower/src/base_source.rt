@@ -1,0 +1,305 @@
+//! Base's own source run as Base's code (#2065, the small prelude; `specs/BaseSource.antt`): each statement
+//! expanded as Base's and a definition of Base's function renamed by Base's path (`base_top`), the
+//! statements run from a new process with Base open to them, then each method body's globals made Base's
+//! and Base sealed (`seal`). The process a program starts from, with Base's methods in its table.
+
+use ast::{spine, Expr, Span};
+use base::values::{Exception, Outcome};
+use core::marker::Model;
+use eval::eval_ir::Root;
+use eval::process::{open_base, seal_base, start, Process};
+use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+use lexer::token::Kind as TokenKind;
+use syntax::parser::same_head;
+use syntax::tree::Head;
+use crate::run::{run_stmts, Ended};
+
+ghost { from std.List use reverse, map };
+ghost { from native.List use length };
+ghost { use Rattle.ast.specs as a };
+ghost { use Rattle.lower.specs.BaseSource as bs };
+
+/// `Base.n` at the name's span (`bs.base_dot`).
+fn base_dot(n: Vec<u8>, sp: Span) -> Expr
+    ensures { result ≡ bs.base_dot n sp }
+{
+    let dot = Expr::App(Box::new((Expr::Head(Head::Token(TokenKind::Dot), sp), Expr::Sym(b"Base".to_vec(), sp))));
+    Expr::App(Box::new((dot, Expr::Quoted(Box::new(Expr::Sym(n, sp))))))
+}
+
+/// A callee by Base's path where Base binds it to a function (`bs.callee_base`).
+fn callee_base(e: Expr) -> Expr
+    ensures { result ≡ bs.callee_base e }
+{
+    match e {
+        Expr::Sym(n, sp) => {
+            if crate::is_base_fn(&n) { base_dot(n, sp) } else { Expr::Sym(n, sp) }
+        }
+        other => other,
+    }
+}
+
+/// Whether a head wraps a signature, `where` or `::` (`bs.is_wrap`).
+fn is_wrap(h: Head) -> bool
+    ensures { result ≡ bs.is_wrap h }
+{
+    same_head(h, Head::Token(TokenKind::KwWhere)) | same_head(h, Head::Token(TokenKind::ColonColon))
+}
+
+/// A signature with its callee by Base's path (`bs.base_sig`).
+fn base_sig(e: Expr) -> Expr
+    ensures { result ≡ bs.base_sig e }
+{
+    match e {
+        Expr::App(p) => {
+            let (x, y) = *p;
+            match x {
+                Expr::Head(h, sp) => {
+                    if same_head(h, Head::Call) {
+                        Expr::App(Box::new((Expr::Head(h, sp), callee_base(y))))
+                    } else if is_wrap(h) {
+                        Expr::App(Box::new((Expr::Head(h, sp), base_sig(y))))
+                    } else {
+                        Expr::App(Box::new((Expr::Head(h, sp), y)))
+                    }
+                }
+                other => Expr::App(Box::new((base_sig(other), y))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Whether a head defines a function, `function` or `=` (`bs.is_def`).
+fn is_def(h: Head) -> bool
+    ensures { result ≡ bs.is_def h }
+{
+    same_head(h, Head::Token(TokenKind::KwFunction)) | same_head(h, Head::Token(TokenKind::Eq))
+}
+
+/// A statement of Base's source as Base's (`bs.base_def`): a definition of Base's function renamed.
+fn base_def(e: Expr) -> Expr
+    ensures { result ≡ bs.base_def e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, b) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (g, s) = *q;
+                    match g {
+                        Expr::Head(h, sp) => {
+                            if is_def(h) {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), base_sig(s)))), b)))
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), s))), b)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, s))), b))),
+                    }
+                }
+                other => Expr::App(Box::new((other, b))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// A file of Base's source, each top-level statement expanded and renamed as Base's (`bs.base_top`).
+pub fn base_top(e: Expr) -> Expr
+    ensures { result ≡ bs.base_top e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            Expr::App(Box::new((base_top(f), base_def(crate::in_base(x)))))
+        }
+        other => other,
+    }
+}
+
+/// An operand with Main's global made Base's (`bs.rehome_op`).
+fn rehome_op(x: &Operand) -> Operand
+    ensures { result ≡ bs.rehome_op x.now }
+{
+    match x {
+        Operand::Global(Module::Main, n) => Operand::Global(Module::Base, n.clone()),
+        other => other.clone(),
+    }
+}
+
+/// Operands rehomed (`map bs.rehome_op`).
+fn rehome_ops(xs: &[Operand]) -> Vec<Operand>
+    ensures { result ≡ map bs.rehome_op xs.now }
+{
+    let mut out: Vec<Operand> = Vec::new();
+    for x in xs {
+        out.push(rehome_op(x));
+    }
+    out
+}
+
+/// An assignment's value rehomed (`bs.rehome_rhs`).
+fn rehome_rhs(r: &Rhs) -> Rhs
+    ensures { result ≡ bs.rehome_rhs r.now }
+{
+    match r {
+        Rhs::Call(xs) => Rhs::Call(rehome_ops(xs)),
+        Rhs::Atom(x) => Rhs::Atom(rehome_op(x)),
+    }
+}
+
+/// A statement rehomed (`bs.rehome_stmt`).
+fn rehome_stmt(s: &Stmt) -> Stmt
+    ensures { result ≡ bs.rehome_stmt s.now }
+{
+    match s {
+        Stmt::Call(xs) => Stmt::Call(rehome_ops(xs)),
+        Stmt::Atom(x) => Stmt::Atom(rehome_op(x)),
+        Stmt::Assign(Target::ToSlot(k), r) => Stmt::Assign(Target::ToSlot(*k), rehome_rhs(r)),
+        Stmt::Assign(Target::ToGlobal(m, x), r) => Stmt::Assign(Target::ToGlobal(*m, x.clone()), rehome_rhs(r)),
+        Stmt::Goto(k) => Stmt::Goto(*k),
+        Stmt::GotoIfNot(x, k) => Stmt::GotoIfNot(rehome_op(x), *k),
+        Stmt::Ret(x) => Stmt::Ret(rehome_op(x)),
+        Stmt::DefineMethod(f, ts, sps, k) => Stmt::DefineMethod(f.clone(), rehome_ops(ts), rehome_ops(sps), *k),
+        Stmt::NewStruct(xs) => Stmt::NewStruct(rehome_ops(xs)),
+        Stmt::Unreachable => Stmt::Unreachable,
+        Stmt::Newvar(k) => Stmt::Newvar(*k),
+        Stmt::Isdefined(k) => Stmt::Isdefined(*k),
+        Stmt::LatestWorld => Stmt::LatestWorld,
+        Stmt::StaticParam(k) => Stmt::StaticParam(*k),
+        // A declaration, or a foreign call: refused in Base's source (`base_ok_stmt`), so never run.
+        _ => Stmt::Unreachable,
+    }
+}
+
+/// Statements rehomed (`map bs.rehome_stmt`).
+fn rehome_code(ss: &[Stmt]) -> Vec<Stmt>
+    ensures { result ≡ map bs.rehome_stmt ss.now }
+{
+    let mut out: Vec<Stmt> = Vec::new();
+    for s in ss {
+        out.push(rehome_stmt(s));
+    }
+    out
+}
+
+/// A body with its globals Base's (`bs.rehome_ci`).
+fn rehome_ci(c: &CodeInfo) -> CodeInfo
+    ensures { result ≡ bs.rehome_ci c.now }
+{
+    CodeInfo { code: rehome_code(&c.code), slotnames: ir::copy_names(&c.slotnames), nargs: c.nargs, isva: c.isva, site: c.site }
+}
+
+/// Bodies with their globals Base's (`map bs.rehome_ci`).
+fn rehome_all(cs: &[CodeInfo]) -> Vec<CodeInfo>
+    ensures { result ≡ map bs.rehome_ci cs.now }
+{
+    let mut out: Vec<CodeInfo> = Vec::new();
+    for c in cs {
+        out.push(rehome_ci(c));
+    }
+    out
+}
+
+/// Whether a statement may stand in a body of Base's source (`bs.base_ok_stmt`).
+fn base_ok_stmt(s: &Stmt) -> bool
+    ensures { result ≡ bs.base_ok_stmt s.now }
+{
+    match s {
+        Stmt::Assign(Target::ToSlot(_), _) => true,
+        Stmt::Assign(Target::ToGlobal(_, _), _) => false,
+        Stmt::DeclareFunction(_) => false,
+        Stmt::DefineMethod(f, _, _, _) => f.len() == 0,
+        Stmt::DeclareType(_, _) => false,
+        Stmt::DeclareStruct(_, _, _, _, _, _) => false,
+        Stmt::DeclareConst(_, _) => false,
+        Stmt::ReserveStruct(_, _, _, _) => false,
+        Stmt::FillStruct(_, _) => false,
+        Stmt::DeclareGlobal(_, _) => false,
+        Stmt::ForeignCall(_, _) => false,
+        Stmt::ForeignGlobal(_, _) => false,
+        _ => true,
+    }
+}
+
+/// Whether every statement may stand in Base's body (`bs.base_ok`).
+fn base_ok(ss: &[Stmt]) -> bool
+    ensures { result ≡ bs.base_ok ss.now }
+{
+    for s in ss {
+        if !base_ok_stmt(s) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether every body is Base's (`bs.bodies_ok`).
+fn bodies_ok(cs: &[CodeInfo]) -> bool
+    ensures { result ≡ bs.bodies_ok cs.now }
+{
+    for c in cs {
+        if !base_ok(&c.code) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a run of Base's source left Main as it found it, and every body is Base's (`bs.kept`).
+fn kept(p: &Process) -> bool
+    ensures { result ≡ bs.kept p.now }
+{
+    let ok_bodies = match &p.bodies {
+        Some(b) => bodies_ok(b),
+        None => true,
+    };
+    (p.globals.len() == 3) & (p.naming.counter == 1) & (p.naming.reserved.len() == 0) & (p.trace.len() == 0) & ok_bodies
+}
+
+/// A new process with Base open to its source (`bs.opened`).
+fn opened() -> Process
+    ensures { result ≡ bs.opened }
+{
+    let mut p = start();
+    open_base(&mut p.defs);
+    p
+}
+
+/// How a run of Base's source ends, and its process, Base sealed (`bs.seal`).
+fn seal(ended: Ended, p: Process) -> (Ended, Process)
+    ensures { result ≡ bs.seal (ended, p) }
+{
+    let mut q = p;
+    match ended {
+        Ended::Ran(Outcome::Ok(v)) => {
+            if kept(&q) {
+                let bodies = match &q.bodies {
+                    Some(b) => Some(rehome_all(b)),
+                    None => None,
+                };
+                q.bodies = bodies;
+                seal_base(&mut q.defs);
+                (Ended::Ran(Outcome::Ok(v)), q)
+            } else {
+                seal_base(&mut q.defs);
+                (Ended::Ran(Outcome::Thrown(Exception::Refused(10000))), q)
+            }
+        }
+        other => {
+            seal_base(&mut q.defs);
+            (other, q)
+        }
+    }
+}
+
+/// A file of Base's source run from a new process, each statement with `fuel` steps, as Base's
+/// (`bs.run_base`): the ending, and the process a program then starts from.
+pub fn run_base(fuel: u64, top: Expr) -> (Ended, Process)
+    ensures { result ≡ bs.run_base fuel top }
+{
+    let (_, rev) = spine(base_top(top));
+    let (ended, p) = run_stmts(Root::Recursion, fuel, rev, opened());
+    seal(ended, p)
+}

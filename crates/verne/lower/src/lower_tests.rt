@@ -2178,3 +2178,91 @@ fn declares_globals() -> u8
         Ok(())
     }).finish()
 }
+
+/// How a run through lowering ended, as a `Run` (none for a lowering error).
+fn ended_run(e: crate::run::Ended) -> Option<Run> {
+    match e {
+        crate::run::Ended::Ran(o) => Some(Run::Finished(o)),
+        crate::run::Ended::RanOut => Some(Run::OutOfFuel),
+        crate::run::Ended::LoweringError(_) => None,
+    }
+}
+
+/// Whether a body names any global of Main's.
+fn names_main(ci: &ir::CodeInfo) -> bool {
+    for s in &ci.code {
+        let ops: &[ir::Operand] = match s {
+            ir::Stmt::Call(xs) => xs,
+            ir::Stmt::DefineMethod(_, xs, _, _) => xs,
+            ir::Stmt::NewStruct(xs) => xs,
+            _ => &[],
+        };
+        for x in ops {
+            if let ir::Operand::Global(ir::Module::Main, _) = x {
+                return true;
+            }
+        }
+        match s {
+            ir::Stmt::Atom(ir::Operand::Global(ir::Module::Main, _)) => return true,
+            ir::Stmt::Ret(ir::Operand::Global(ir::Module::Main, _)) => return true,
+            ir::Stmt::GotoIfNot(ir::Operand::Global(ir::Module::Main, _), _) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Base's source `b` run as Base's (`base_source::run_base`, #2065): how it ended, how many method entries
+/// the table then holds, and whether any body names a global of Main's (Base's never should).
+fn base_run(b: &[u8]) -> Option<(Option<Run>, u64, bool)> {
+    let top = parse_top(b)?;
+    let (ended, p) = crate::base_source::run_base(1000000, top);
+    let mut main = false;
+    if let Some(bs) = &p.bodies {
+        for c in bs {
+            main = main | names_main(c);
+        }
+    }
+    Some((ended_run(ended), p.defs.table.len() as u64, main))
+}
+
+/// The program `src` run from the process Base's source `b` left (#2065): how it ended, and what it printed.
+fn after_base(b: &[u8], src: &[u8]) -> Option<(Option<Run>, Vec<u8>)> {
+    let (_, p) = crate::base_source::run_base(1000000, parse_top(b)?);
+    let (pe, q, _) = crate::run::run_program_from_by(eval::eval_ir::Root::Recursion, 1000000, parse_top(src)?, p);
+    Some((ended_run(pe), stdout(&q)))
+}
+
+/// Base's source (#2065, the small prelude): rc1's `first(itr)`, written as in `base/abstractarray.jl`,
+/// defines a method of Base's own function, its body's globals Base's; a program then runs from the process
+/// it leaves, with Base sealed again. A definition of a name Base doesn't bind as a function is refused, as
+/// Base's own new bindings aren't supported yet: `indexed_iterate` is an operation of lowering's, not yet a
+/// function value of Base's.
+#[test]
+#[partial]
+fn runs_base_source() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let first = b"function first(itr)\n    x = iterate(itr)\n    x === nothing && throw(ArgumentError(\"collection must be non-empty\"))\n    x[1]\nend\n";
+        let indexed = b"function indexed_iterate(I, i)\n    x = iterate(I)\n    x === nothing && throw(BoundsError(I, i))\n    x\nend\n";
+        let ok = |v: Value| -> Option<Run> total_if { ⊤ } { Some(Run::Finished(Outcome::Ok(v))) };
+        let threw = |e: Exception| -> Option<Run> total_if { ⊤ } { Some(Run::Finished(Outcome::Thrown(e))) };
+        // A method of Base's function, its body naming only Base's globals.
+        expect_that_pure!(log, base_run(first), eq(Some((ok(Value::Nothing), 1, false))));
+        // The host's `first` of a tuple answers as before.
+        expect_that_pure!(log, after_base(first, b"println(first((4, 5)))\n"), eq(Some((ok(Value::Nothing), b"4\n".to_vec()))));
+        // Base is sealed after its source: a program may not add a method of `first` on `Int`, as before.
+        expect_that_pure!(log, after_base(first, b"Base.first(x::Int) = 5\n"), eq(Some((threw(Exception::Unsupported), Vec::new()))));
+        // A name Base doesn't bind would be Main's: refused, and Base sealed all the same.
+        expect_that_pure!(log, base_run(b"helper(x) = x\n"), eq(Some((threw(Exception::Refused(10000)), 1, false))));
+        expect_that_pure!(log, base_run(indexed), eq(Some((threw(Exception::Refused(10000)), 1, true))));
+        expect_that_pure!(log, after_base(b"helper(x) = x\n", b"Base.first(x::Int) = 5\n"), eq(Some((threw(Exception::Unsupported), Vec::new()))));
+        // Base's source writes nothing: a statement that does is refused.
+        expect_that_pure!(log, base_run(b"println(1)\n"), eq(Some((threw(Exception::Refused(10000)), 0, false))));
+        Ok(())
+    }).finish()
+}
