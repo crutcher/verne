@@ -1,6 +1,6 @@
 // Tests of tools/typescript/src/refusals.ts (#2544).
 import { expect, test } from "bun:test";
-import { isTestFile, parseRegistry, parseUnmigrated, problems, scanText, showUnmigrated } from "./refusals.ts";
+import { importRefused, isTestFile, parseRegistry, parseUnmigrated, plan, problems, rangeOf, scanText, showUnmigrated, sitesIn, specSites } from "./refusals.ts";
 
 const HEAD = "code\tname\tcrate\tfunction\tissues\twhat";
 
@@ -50,4 +50,47 @@ test("the check wants every code registered and thrown, and no more bare refusal
 test("unmigrated.tsv reads back what it writes", () => {
   const m = new Map([["crates/b/src/x.rt", 2], ["crates/a/src/y.rt", 5]]);
   expect([...parseUnmigrated(showUnmigrated(m))]).toEqual([["crates/a/src/y.rt", 5], ["crates/b/src/x.rt", 2]]);
+});
+
+test("a file's range is its own row, else its crate's", () => {
+  const readme = "| 1–99 | base |\n| 1000–1499 | eval, builtins.rt |\n| 4500–4999 | eval, any other file |\n| 7500–9999 | lower, desugar (lib.rt) |\n";
+  expect(rangeOf(readme, "crates/verne/base/src/values.rt")).toEqual([1, 99]);
+  expect(rangeOf(readme, "crates/verne/eval/src/builtins.rt")).toEqual([1000, 1499]);
+  expect(rangeOf(readme, "crates/verne/eval/src/ops.rt")).toEqual([4500, 4999]);
+  expect(rangeOf(readme, "crates/verne/lower/src/lib.rt")).toEqual([7500, 9999]);
+  expect(rangeOf(readme, "crates/verne/ir/src/lib.rt")).toBeNull();
+});
+
+test("the codemod finds each site's function and spec, and the spec's refusals in the same order", () => {
+  const rt = [
+    "/// doc",
+    "pub fn f(x: u8) -> Outcome",
+    "    ensures { result ≡ (e.f (e.eval g) x).0 }",
+    "{",
+    "    match x {",
+    "        0 => Outcome::Thrown(Exception::Unsupported),",
+    "        // Exception::Unsupported in a comment",
+    "        _ => Outcome::Thrown(Exception::Unsupported),",
+    "    }",
+    "}",
+    "fn g() -> Exception ensures { result ≡ pr.g } { Exception::Unsupported }",
+  ].join("\n");
+  expect(sitesIn(rt)).toEqual([{ line: 6, fn: "f", spec: "f" }, { line: 8, fn: "f", spec: "f" }, { line: 11, fn: "g", spec: "g" }]);
+  const spec = "abbrev pub f : ℕ → Outcome\nf zero = thrown unsupported\nf other =\n  cond c (thrown unsupported) x\n\n-- g\nabbrev pub g : Exception\ng = unsupported\n";
+  expect(specSites(spec, "f")).toEqual([{ line: 2, col: 16 }, { line: 4, col: 17 }]);
+  expect(specSites(spec, "g")).toEqual([{ line: 8, col: 4 }]);
+  expect(specSites(spec, "h")).toEqual([]);
+  const sites = [{ line: 6, fn: "f", spec: "f" }, { line: 8, fn: "f", spec: "f" }, { line: 11, fn: "g", spec: "g" }, { line: 12, fn: "g", spec: "g" }, { line: 13, fn: "h", spec: null }];
+  const counts: Record<string, number> = { f: 2, g: 1 };
+  expect(plan(sites, (s) => counts[s] ?? 0, 2500).map((a) => [a.fn, a.codes, a.specDone])).toEqual([
+    ["f", [2500, 2501], true], ["g", [2502, 2502], true], ["h", [2503], false],
+  ]);
+});
+
+test("a spec file imports `refused` beside its `unsupported`, once", () => {
+  const text = "from Rattle.base.specs use Value,\n    unsupported, ok\n\nabbrev pub f : Exception\nf = unsupported\n";
+  const once = importRefused(text);
+  expect(once.split("\n")[1]).toBe("    unsupported, refused, ok");
+  expect(once.split("\n")[4]).toBe("f = unsupported");
+  expect(importRefused(once)).toBe(once);
 });
