@@ -73,6 +73,23 @@ test("a keyed generator's key follows its outputs, Base's source and the Julia, 
   expect([...readKeys(path)]).toEqual([["tools/julia/a.jl", "1"], ["tools/julia/z.jl", "2"]]);
 });
 
+test("a keyed generator's inputs are in its key, and naming none leaves the key as it was", () => {
+  const out = join(root, "out2.txt");
+  const input = join(root, "table.tsv");
+  const base = join(root, "base2");
+  require("node:fs").mkdirSync(base);
+  writeFileSync(out, "table\n");
+  writeFileSync(input, "a\n");
+  writeFileSync(join(base, "Base.jl"), "module Base end\n");
+  const julia = { id: "1.14.0-rc1 abc", base };
+  const g = { gen: "tools/typescript/src/builtins_audit.ts", command: ["/bun", "tools/typescript/src/builtins_audit.ts"], outputs: [out], needs: "julia", keyed: true };
+  expect(keyOf({ ...g, inputs: [] }, julia)).toBe(keyOf(g, julia));
+  const key = keyOf({ ...g, inputs: [input] }, julia);
+  expect(key).not.toBe(keyOf(g, julia));
+  writeFileSync(input, "b\n");
+  expect(keyOf({ ...g, inputs: [input] }, julia)).not.toBe(key);
+});
+
 test("the slow Julia generators are keyed, and only Julia ones", () => {
   const keyed = generators().filter((g) => g.keyed).map((g) => g.gen);
   expect(keyed).toContain("tools/julia/base_methods.jl");

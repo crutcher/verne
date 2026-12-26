@@ -8,6 +8,9 @@
  *                                                     output that differs from the checked-in file
  *     bun tools/typescript/src/generated.ts --keys    rerun the keyed generators and record the key of each
  *                                                     whose output is current, in tools/generated_keys.tsv
+ *     bun tools/typescript/src/generated.ts --keys GEN...
+ *                                                     the same for those generators alone (`gen` paths), so
+ *                                                     that a new one's key costs no rerun of the slow ones
  *
  * A keyed generator (`keyed`: the slow Julia ones, base_methods.jl's about 13 CPU-minutes, #2330) isn't
  * rerun by `--check` while its key matches the one recorded in tools/generated_keys.tsv. The key
@@ -28,14 +31,16 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { Key, juliaClosure, tsClosure } from "../lib/reuse.ts";
-import { OUTPUTS as builtinsOutputs } from "./builtins_table.ts";
+import { AUDIT, SCRIPT as AUDIT_SCRIPT } from "./builtins_audit.ts";
+import { OUTPUTS as builtinsOutputs, TABLE as BUILTINS_TABLE } from "./builtins_table.ts";
 import { byCodePoint, findJulia, haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
 
 /**
  * A generator, how to run it, and its outputs; `needs` is null, "julia" (the reference Julia), or a
- * reason it can't be rerun as a check.
+ * reason it can't be rerun as a check. A keyed generator written in TypeScript names in `inputs` the files
+ * it reads besides its own imports (its Julia script, a table), which its key hashes too.
  */
-export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null; keyed?: boolean };
+export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null; keyed?: boolean; inputs?: string[] };
 
 export function generators(): Generator[] {
   const lexer = cratePath("lexer");
@@ -122,6 +127,14 @@ export function generators(): Generator[] {
       needs: null,
     },
     {
+      gen: "tools/typescript/src/builtins_audit.ts",
+      command: [process.execPath, "tools/typescript/src/builtins_audit.ts"],
+      outputs: [AUDIT],
+      needs: "julia",
+      keyed: true,
+      inputs: [AUDIT_SCRIPT, BUILTINS_TABLE],
+    },
+    {
       gen: "tools/typescript/src/prelude.ts",
       command: ["bun", "tools/typescript/src/prelude.ts"],
       outputs: ["crates/verne/cli/src/prelude_text.rt"],
@@ -177,13 +190,15 @@ export function juliaBase(julia: string = findJulia()): { id: string; base: stri
 
 /** A keyed generator's key: everything its outputs are a function of (the header says what). */
 export function keyOf(g: Generator, julia: { id: string; base: string }): string {
-  return new Key()
-    .files("scripts", [...juliaClosure([g.gen]), ...tsClosure("tools/typescript/src/crate_dirs.ts")])
+  const scripts = g.gen.endsWith(".ts") ? tsClosure(g.gen) : juliaClosure([g.gen]);
+  const key = new Key()
+    .files("scripts", [...scripts, ...tsClosure("tools/typescript/src/crate_dirs.ts")])
     .text("command", (g.command ?? []).slice(1).join("\0"))  // the words after the binary's machine path
     .text("julia", julia.id)
     .tree("base", julia.base)
-    .files("outputs", g.outputs)
-    .digest();
+    .files("outputs", g.outputs);
+  // Only a generator that names inputs hashes them, so the keys recorded before `inputs` stay as they were.
+  return (g.inputs?.length ? key.files("inputs", g.inputs) : key).digest();
 }
 
 /**
@@ -217,18 +232,28 @@ export function checkOne(command: string[], outputs: string[], root: string = RO
 export function main(argv: string[]): number {
   let check = false;
   let record = false;
+  const only: string[] = [];
   for (const a of argv) {
     if (a === "--check") check = true;
     else if (a === "--keys") record = true;
     else if (a === "-h" || a === "--help") {
-      console.log("usage: generated.ts [--check | --keys]");
+      console.log("usage: generated.ts [--check | --keys [GEN...]]");
       return 0;
-    } else {
-      console.error(`usage: generated.ts [--check | --keys]\ngenerated.ts: error: unrecognized arguments: ${a}`);
+    } else if (record && !a.startsWith("-")) only.push(a);
+    else {
+      console.error(`usage: generated.ts [--check | --keys [GEN...]]\ngenerated.ts: error: unrecognized arguments: ${a}`);
       return 2;
     }
   }
-  if (record) return recordKeys();
+  if (record) {
+    const known = new Set(generators().filter((g) => g.keyed).map((g) => g.gen));
+    const unknown = only.filter((g) => !known.has(g));
+    if (unknown.length > 0) {
+      console.error(`generated.ts --keys: not a keyed generator: ${unknown.join(", ")}`);
+      return 2;
+    }
+    return recordKeys(only);
+  }
   if (!check) {
     for (const { gen, outputs, needs } of generators()) console.log(`${gen}: ${outputs.join(", ")}` + (needs ? ` (needs ${needs})` : ""));
     return 0;
@@ -268,8 +293,8 @@ export function main(argv: string[]): number {
   return bad ? 1 : 0;
 }
 
-/** `--keys`: reruns each keyed generator and records the key of each whose output is current. */
-function recordKeys(): number {
+/** `--keys`: reruns each keyed generator (those of `only`, if any) and records the key of each whose output is current. */
+function recordKeys(only: string[] = []): number {
   const julia = haveReferenceJulia() ? juliaBase() : null;
   if (!julia) {
     console.error(`generated.ts --keys: needs julia ${referenceJulia()}`);
@@ -278,7 +303,7 @@ function recordKeys(): number {
   const keys = readKeys();
   let bad = 0;
   for (const g of generators()) {
-    if (!g.keyed || g.command === null) continue;
+    if (!g.keyed || g.command === null || (only.length > 0 && !only.includes(g.gen))) continue;
     const key = keyOf(g, julia);
     const { differ, err } = checkOne(g.command, g.outputs);
     if (err || differ?.length) {
