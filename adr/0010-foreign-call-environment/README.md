@@ -59,9 +59,12 @@ session's `Teller` (`crates/verne/cli/src/session.rt`), and the binary's host pe
 ### 1. The binding: one environment, given to eval, with a second operation
 
 - **The environment binding eval already takes gains an operation for foreign calls.** A trait
-  `Foreign` stands beside `Observer`, and eval's roots that take `obs: &mut O` (`O: Observer`) take
-  one value `env: &mut E` with `E: Observer + Foreign`. A host supplies one object for both, and both
-  evaluators thread it as they thread `Observer` now.
+  `Foreign` stands beside `Observer`, and eval's roots that take `obs: &mut O` (`O: Observer`) also
+  take `env: &mut F` (`F: Foreign`): two parameters, not one `E: Observer + Foreign` (the maintainer,
+  #2479, 2026-12-26). The two traits have no laws relating one's operation to the other's state, so
+  with one object eval could not show that hearing an event leaves the binding's state alone, or that a
+  call leaves what was heard. A host with one object for both passes two borrows of its parts. Both
+  evaluators thread `env` as they thread `obs` (case 0006).
 - **No entry's name appears in eval.** Eval knows the statement forms (`ir`'s foreign call and foreign
   global), not what any entry means. Its step for a foreign call:
   1. evaluates the operands, as for any call (Base's `cconvert` and `unsafe_convert` already ran as

@@ -33,7 +33,6 @@
 - The binding's own state stays behind the binding (case 0003). Only the drivers carry the model, as
   `Machine × S`.
 - **In the code** (layer 3c), the binding is a second parameter, `env: &mut F` with `F: Foreign`, beside
-  `obs: &mut O`, not decision 1's one `E: Observer + Foreign`: the two traits have no laws relating one's
-  operation to the other's ghost, so with one object eval could not show that hearing an event leaves the
-  binding's state alone, or that a call leaves what was heard. A host with one object for both can pass
-  two borrows of its parts (asked on #2479).
+  `obs: &mut O`, as decision 1 says. An earlier text of decision 1 asked for one `E: Observer + Foreign`;
+  the maintainer chose two parameters on #2479 (2026-12-26), since the two traits have no laws relating
+  one's operation to the other's ghost.
