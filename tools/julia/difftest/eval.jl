@@ -57,6 +57,17 @@ unsupported_widths(f, args) = f === codeunit || f === codepoint ||
 # struct may be a `Real` of the program's, whose `MethodError` names its type, not the instance.
 unsupported_bounds(f, args) = any(g -> f === g, (typemax, typemin, floatmax, floatmin)) && length(args) == 1 && args[1] isa DifftestS
 
+# `round`, `trunc`, `floor` and `ceil` (#2609) that Verne refuses: of no number, or to a type of no number, whose
+# `MethodError` names a `RoundingMode`; and `trunc(Int64, x)` past the range, whose `InexactError` names one.
+function unsupported_round(f, args)
+    any(g -> f === g, (round, trunc, floor, ceil)) || return false
+    length(args) == 1 && return !(args[1] isa Number)
+    length(args) == 2 && args[1] isa Type || return false
+    !(args[2] isa Number) && return true
+    f === trunc && args[1] === Int64 && args[2] isa Float64 && return !(-0x1p63 <= args[2] < 0x1p63)
+    false
+end
+
 # `Char` of anything but one `Int64`, `Bool` or `Float64` (#1643): Verne refuses it, since Julia's
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
 unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64})
@@ -123,6 +134,7 @@ function call_of(f, n, t1, v1, t2, v2, t3, v3)
     unsupported_power(f, args) && return "Unsupported -"
     unsupported_char(f, args) && return "Unsupported -"
     unsupported_bounds(f, args) && return "Unsupported -"
+    unsupported_round(f, args) && return "Unsupported -"
     unsupported_conversion(f, args) && return "Unsupported -"
     unsupported_width(f, args) && return "Unsupported -"
     unsupported_widths(f, args) && return "Unsupported -"
