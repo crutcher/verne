@@ -91,7 +91,9 @@ nice -n 19 bun desk/own/run.ts "$stage" batch 120 first.queue 0 1
 nice -n 19 bun desk/own/compare.ts last batch
 ```
 
-Preparation can run again as more exports arrive. Use one writer per step.
+Preparation can run again as more exports arrive. The optional second
+reference worker uses `--reverse` and a separate print directory. They
+claim IDs by creating directories. Use one writer for states.
 The state files here use the `port` project. All versions share its value
 encoding. The reference script uses the unproved evaluator's printer,
 packer, driver and judge. Its runner also returns the final sight and the

@@ -1,19 +1,32 @@
-// Catch up with completed exports. Only one copy writes the shared print.
-import {existsSync,readFileSync,readdirSync,renameSync,writeFileSync,mkdirSync} from "node:fs"
+// Catch up with completed exports. Each worker owns its print directory.
+import {existsSync,readFileSync,readdirSync,renameSync,writeFileSync,mkdirSync,rmdirSync} from "node:fs"
 const W=process.env.EVAL_WORK!, dir=import.meta.dir
 const ids=readdirSync(W+"/logs").filter(x=>x.endsWith(".export")&&readFileSync(W+"/logs/"+x,"utf8").startsWith("OK ")).map(x=>x.split(".")[0])
 const missing=ids.filter(i=>!existsSync(W+"/answers/"+i+".json"))
+const extra=process.argv.includes("--reverse")
+if(extra)missing.reverse()
+const busy=W+"/reference-lock/"
+mkdirSync(busy,{recursive:true})
 const byName=JSON.parse(readFileSync(W+"/names.json","utf8"))
 const previous = new Set(readFileSync(W+"/right","utf8").trim().split(/\s+/))
 function compare(ids:string[]) {
-  const r=Bun.spawnSync(["bun",dir+"/reference.ts",...ids],{stdout:"inherit",stderr:"pipe"})
+  const r=Bun.spawnSync(["bun",dir+"/reference.ts",...ids],{stdout:"inherit",stderr:"pipe",env:{...process.env,EXTRA_PRINT:extra?"1":"0"}})
   if(!r.success){
     if(ids.length>1) for(const id of ids) compare([id])
     else console.error(ids[0],byName[ids[0]],r.stderr.toString().match(/error:.*/)?.[0])
   }
 }
 if(!process.argv.includes("--states"))
-  while(missing.length)compare(missing.splice(0,8))
+  while(missing.length){
+    const group:string[]=[]
+    while(group.length<8 && missing.length){
+      const id=missing.shift()!
+      try{mkdirSync(busy+id)}catch(e:any){if(e.code==="EEXIST")continue;throw e}
+      if(existsSync(W+"/answers/"+id+".json"))rmdirSync(busy+id)
+      else group.push(id)
+    }
+    if(group.length)try { compare(group) } finally { for(const id of group)rmdirSync(busy+id) }
+  }
 else {
   mkdirSync(W+"/shared",{recursive:true})
   const project=readFileSync(W+"/port.path","utf8").trim()

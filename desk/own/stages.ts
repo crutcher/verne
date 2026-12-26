@@ -58,6 +58,8 @@ const stages=[
   ["used","Globals.used_by","gen/Imports:1:54","used_by"],
   ["exports","Globals.exported","gen/Imports:55","exported"],
   ["effect","share the closed bind operator"],
+  ["orderkey","Maps.side","Order","rank"],
+  ["putmap","Maps.put","Put","put"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))

@@ -1,6 +1,6 @@
 // Count's print, pack and evaluation stages, with a report that also gives
 // the final sight and the positions of host replies. No private checker cache.
-import {existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync} from "node:fs"
+import {existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, renameSync} from "node:fs"
 import {resolve} from "node:path"
 import {print,rootOf} from "../../docs/frontier/rfc02/evaluator/core"
 import {project, evaluator} from "../../docs/frontier/rfc02/evaluator/find"
@@ -8,7 +8,7 @@ import {pack} from "../../docs/frontier/rfc02/evaluator/pack"
 import {evaluate} from "../../docs/frontier/rfc02/evaluator/evaluate"
 import {parse,said,wanted,judge,type Value} from "../../docs/frontier/rfc02/evaluator/answer"
 const W=process.env.EVAL_WORK!, images=W+"/project/src", answers=W+"/answers"
-const M=W+"/reference", folder=M+"/packed"
+const M=W+(process.env.EXTRA_PRINT==="1"?"/reference-extra":"/reference"), folder=M+"/packed"
 for (const d of [M+"/src",folder,answers]) mkdirSync(d,{recursive:true})
 const read=(f:string)=>readFileSync(f,"utf8")
 const words=(x:Value)=>{
@@ -94,5 +94,7 @@ for(const p of programs){
   const answer={id,...judge(s,want),end:sight(a.args[5]),out:s.out.toString("hex"),err:s.err.toString("hex"),
     hints:hints(a.args[6]),ns,wall:(performance.now()-start)/1000}
   console.log(id,answer.verdict,answer.moves,answer.end,answer.hints.length)
-  writeFileSync(answers+"/"+id+".json", JSON.stringify(answer))
+  const path=answers+"/"+id+".json"
+  writeFileSync(path+".tmp",JSON.stringify(answer))
+  renameSync(path+".tmp",path)
 }
