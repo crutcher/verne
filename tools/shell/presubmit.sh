@@ -271,6 +271,13 @@ step "The conformance profiles, and each profile's own expectations (#1536)"
 bun tools/typescript/src/profiles.ts check || fail "a conformance profile or an X@PROFILE expectation is out of step: tests/conformance/profiles/README.md"
 bun tools/typescript/src/profiles.ts list
 
+step "The small prelude is rc1's text, each block as its pin says (#2065)"
+if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
+  bun tools/typescript/src/prelude.ts --check || fail "a block of the small prelude (cli's prelude/) differs from rc1's lines its pin names"
+else
+  echo "skipped: the reference Julia isn't installed"
+fi
+
 step "Each generated file matches its generator (#141)"
 bun tools/typescript/src/generated.ts --check || fail "a generated file differs from what its generator writes: rerun it (tools/typescript/src/generated.ts lists them)"
 
