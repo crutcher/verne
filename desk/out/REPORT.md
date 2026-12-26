@@ -52,9 +52,9 @@ names come from the image alone.
 **Ran** separate instruments. Each native costs one tick plus any fallback.
 The [top twenty](TOP.tsv) start with effect binding and subtyping at 5.9%
 each. All native calls took [2.6%](CALLS.tsv) of measured elapsed time,
-[4.6%](CALLS_LONG.tsv) on longer prefixes. The [per-stage counts](STAGES.tsv)
-total 1,568 local law lines (one counted again on edit) and 143 lines
-of invariants and measures.
-**Guess** that another individual shortcut will buy little. The remaining
-cost is spread across many functions. A large gain likely needs to reduce
-work common to all calls.
+[4.6%](CALLS_LONG.tsv) on longer prefixes. [The 24 natives](NATIVES.tsv)
+cost 1,435 lines of local laws, invariants and measures, including 237
+for type equality. **Guess** that further individual shortcuts buy little.
+The cost is spread out and gains overlap. **Ran** [every stage](STAGES.tsv).
+The first parameter lookup saved 33 million ticks when introduced.
+The final samples never called it.

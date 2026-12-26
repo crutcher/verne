@@ -354,3 +354,13 @@ more states arrive. `rawcheck` gives C018 and D0308 extra time because
 their two references already differed. In the last batch the remaining
 time is divided among waiting programs. A timeout censors the observation.
 It establishes no lower bound on the definition's own work.
+
+Run `nice -n 19 bun desk/own/native_costs.ts` for the proof lines and calls
+by native opcode in `NATIVES.tsv`. It joins the final call counts with
+the relevant stage rows. The extra singleton test (`kinds`) is charged
+to `otherMethod`, including its use by the shortlist. Building the bit
+vector once per scan (`table`) is charged to `shortlist`. The free-variable
+test is shared by two functions. All its proof lines count once.
+The native subtotal excludes replay, instruction fusion, variable
+access and delayed histories. Stage totals count the change to line 182
+of `terms/src/Sound.antt` again in `closed`.
