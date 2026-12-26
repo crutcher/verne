@@ -2,7 +2,7 @@
 # Tests of tools/shell/handoff.sh against a fake `gh` on the PATH, without the network: the label-only
 # fallback for an account that can't write the schedule project (#1461), the `**Handed off**` comments,
 # a second run posting nothing new, a PR that closes issues its title doesn't name (#2340), each PR's mergeable state with a warning on a conflict, and a gh as old as 2.46, which has no `closingIssuesReferences` in
-# `gh pr view --json` (#1526). The presubmit's static checks run it.
+# `gh pr view --json` (#1526), and a refusal code named twice across the open PRs (#2544). The presubmit's static checks run it.
 #
 #   tools/shell/handoff_test.sh
 set -euo pipefail
@@ -82,6 +82,10 @@ chmod +x "$WORK/bin/gh"
 # The fake `schedule.py actuals`: logs its arguments, and says what it wrote.
 printf '%s\n' '#!/usr/bin/env bash' 'echo "$*" >> "$FAKE_GH/actuals"' 'echo "2 values over 1 issues"' > "$WORK/bin/actuals"
 chmod +x "$WORK/bin/actuals"
+# The fake `refusals.ts --check-open --with`: logs the PRs; with FAKE_REFUSALS_CLASH set, says it and exits 1.
+printf '%s\n' '#!/usr/bin/env bash' 'echo "$*" >> "$FAKE_GH/refusals"' \
+  '[ -z "${FAKE_REFUSALS_CLASH:-}" ] || { echo "$FAKE_REFUSALS_CLASH"; exit 1; }' 'echo ok' > "$WORK/bin/refusals"
+chmod +x "$WORK/bin/refusals"
 
 FAILED=0
 fail() { echo "FAIL: $*" >&2; FAILED=1; }
@@ -89,7 +93,8 @@ expect_eq() { [ "$2" = "$3" ] || fail "$1: expected [$3], got [$2]"; }
 run() {  # run handoff.sh with the fake gh; stdout and stderr go to $WORK/out and $WORK/err
   : > "$WORK/log"
   : > "$WORK/actuals"
-  PATH="$WORK/bin:$PATH" FAKE_GH="$WORK" HANDOFF_PAUSE=0 HANDOFF_ACTUALS_CMD="$WORK/bin/actuals" \
+  : > "$WORK/refusals"
+  PATH="$WORK/bin:$PATH" FAKE_GH="$WORK" HANDOFF_PAUSE=0 HANDOFF_ACTUALS_CMD="$WORK/bin/actuals" HANDOFF_REFUSALS_CMD="$WORK/bin/refusals" \
     "$ROOT/tools/shell/handoff.sh" "$@" > "$WORK/out" 2> "$WORK/err"
 }
 comments() { cat "$WORK/comments/$1" 2> /dev/null || true; }
@@ -208,6 +213,17 @@ expect_eq "--yes #1460" "$(comments 1460)" '**Handed off** #1473 by `napes/7f3a2
 expect_eq "--yes #122" "$(comments 122)" '**Handed off** #1473 by `napes/7f3a21`'
 expect_eq "--yes #843" "$(comments 843)" '**Handed off** #1473 by `napes/7f3a21`'
 expect_eq "--yes actuals" "$(cat "$WORK/actuals")" "122 843 1460 --apply"
+
+# 9. A refusal code named twice across the open PRs (#2544): the PRs' numbers go to the check, from a URL
+#    too; a clash stops the run before any write, and says which PR takes another code.
+rm -f "$WORK/comments/"*
+code=0; FAKE_REFUSALS_CLASH="R1504 has 2 names: a.b.c (#2623); a.b.d (#1470)" run --agent napes/7f3a21 1470 https://github.com/crutcher/verne/pull/1471 || code=$?
+expect_eq "clash exit" "$code" 1
+expect_eq "clash PRs" "$(cat "$WORK/refusals")" "1470 1471"
+expect_eq "clash line" "$(grep '^  - ' "$WORK/err")" "  - R1504 has 2 names: a.b.c (#2623); a.b.d (#1470)"
+grep -q 'the PR handed off later takes another code' "$WORK/err" || fail "the stop doesn't say what to do: $(cat "$WORK/err")"
+grep -q -- '-X POST' "$WORK/log" && fail "the clash stop wrote: $(grep -- '-X POST' "$WORK/log")"
+expect_eq "clash output" "$(cat "$WORK/out")" ""
 
 [ $FAILED = 0 ] || exit 1
 echo "handoff_test.sh: ok"

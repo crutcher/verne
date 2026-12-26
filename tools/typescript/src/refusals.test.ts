@@ -1,6 +1,6 @@
 // Tests of tools/typescript/src/refusals.ts (#2544).
 import { expect, test } from "bun:test";
-import { importRefused, isTestFile, parseRegistry, parseUnmigrated, plan, problems, rangeOf, scanText, showUnmigrated, sitesIn, specSites } from "./refusals.ts";
+import { codeClashes, heldNames, importRefused, isTestFile, parseRegistry, parseUnmigrated, plan, problems, rangeOf, scanText, showUnmigrated, sitesIn, specSites } from "./refusals.ts";
 
 const HEAD = "code\tname\tcrate\tfunction\tissues\twhat";
 
@@ -93,4 +93,23 @@ test("a spec file imports `refused` beside its `unsupported`, once", () => {
   expect(once.split("\n")[1]).toBe("    unsupported, refused, ok");
   expect(once.split("\n")[4]).toBe("f = unsupported");
   expect(importRefused(once)).toBe(once);
+});
+
+test("a code two places name differently is a clash, naming every place that holds each name", () => {
+  const held = (label: string, rows: [number, string][]) => ({ label, names: new Map(rows) });
+  const main = held("main", [[1503, "eval.eval_ir.declare_global_m.args"]]);
+  const stack = [held("#2668", [[1503, "eval.eval_ir.declare_global_m.args"]]), held("#2669", [[1503, "eval.eval_ir.declare_global_m.args"], [1504, "eval.eval_ir.hidden.deferred"]])];
+  expect(codeClashes([main, ...stack])).toEqual([]);
+  const other = held("#2623", [[1504, "eval.eval_ir.define_where.callee"]]);
+  const tree = held("this tree", [[1504, "eval.eval_ir.hidden.deferred"]]);
+  expect(codeClashes([main, ...stack, other, tree])).toEqual([
+    "R1504 has 2 names: eval.eval_ir.hidden.deferred (#2669, this tree); eval.eval_ir.define_where.callee (#2623)",
+  ]);
+});
+
+test("a place holds no registry when it has none, or one that doesn't parse", () => {
+  expect(heldNames(null)).toBeNull();
+  expect(heldNames("not a registry\n")).toBeNull();
+  expect(heldNames(`${HEAD}\n7\tbase.a.b\tbase\tf\t#1\tw\n`)).toEqual(new Map([[7, "base.a.b"]]));
+  expect(heldNames(`${HEAD}\n`)).toEqual(new Map());
 });

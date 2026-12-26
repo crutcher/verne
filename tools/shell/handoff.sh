@@ -29,6 +29,9 @@
 # 11 issues, and the hand-off posted on 15 and rewrote their actuals. It prints the issues; fix the
 # body (or name the issue in the title), or give `--yes` when each is meant to close.
 #
+# It also stops (exit 1, nothing posted) when a refusal code is named twice across main, the open PRs in
+# Handoff and these PRs (`refusals.ts --check-open`): the PR handed off later takes another code.
+#
 # It works with any `gh` from 2.46 (the version Ubuntu ships) on: a PR's closing issues come from the
 # GraphQL API, since `gh pr view --json closingIssuesReferences` needs a newer `gh` (#1526).
 #
@@ -41,6 +44,8 @@
 # as it does for an account without project access; HANDOFF_PAUSE is the seconds after each write (1);
 # HANDOFF_ACTUALS_CMD is the command that records the actuals (`schedule.py actuals`), the issues and
 # `--apply` appended.
+# HANDOFF_REFUSALS_CMD is the command that checks the refusal codes (`refusals.ts --check-open --with`),
+# the PR numbers appended.
 set -euo pipefail
 usage() { sed -n '18,18p' "$0" | sed 's/^#   //' >&2; exit 2; }
 REPO=crutcher/verne OWNER=crutcher NUMBER=4
@@ -190,6 +195,25 @@ if [ -n "$STRAY" ] && [ $YES = no ]; then
        "PR body so that it closes only what it means to, or name the issue in the title; or, if each is meant to" \
        "close, run again with --yes." >&2
   exit 1
+fi
+
+# A refusal code that another open PR took too (#2544): two PRs that each take the next free code both
+# pass `refusals.ts --check` against main, then merge row-wise into one code thrown by two sites (#2623
+# and #2669 both took 1504). `refusals.ts --check-open` reads every open Handoff PR's registry and these
+# PRs', with one `gh pr list`; a clash stops the run before any write. If GitHub can't be asked, a warning.
+REFUSALS_CMD=(bun "$(cd "$(dirname "$0")/../typescript" && pwd)/src/refusals.ts" --check-open --with)
+[ -z "${HANDOFF_REFUSALS_CMD:-}" ] || read -ra REFUSALS_CMD <<< "$HANDOFF_REFUSALS_CMD"
+NUMS=$(for PR in "$@"; do grep -oE '[0-9]+$' <<< "$PR" || true; done)
+# shellcheck disable=SC2086 # the PR numbers are words
+SAID=$("${REFUSALS_CMD[@]}" $NUMS 2>&1) && CODE=0 || CODE=$?
+if [ $CODE = 1 ]; then
+  echo "handoff.sh: a refusal code is named twice across main and the open PRs; nothing was posted:" >&2
+  sed 's/^/  - /' <<< "$SAID" >&2
+  echo "handoff.sh: the PR handed off later takes another code from its range (tests/refusals/README.md)," \
+       "in its .rt, its spec and tests/refusals/registry.tsv; then run again." >&2
+  exit 1
+elif [ $CODE != 0 ]; then
+  echo "handoff.sh: warning: the refusal codes across the open PRs are unchecked: $(tr '\n' ' ' <<< "$SAID")" >&2
 fi
 
 # "issue pr" lines: each open issue a PR closes or names in its title, for the comments.

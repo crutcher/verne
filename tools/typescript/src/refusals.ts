@@ -8,6 +8,12 @@
  *     bun tools/typescript/src/refusals.ts              the tally: each code, its name, issues and sites
  *     bun tools/typescript/src/refusals.ts --check      the registry and the code agree (offline), and every
  *                                                       cited issue is open (on GitHub)
+ *     bun tools/typescript/src/refusals.ts --check-open [--with PR...]
+ *                                                       no code is named twice across main, this tree and
+ *                                                       the registries of the open PRs in Handoff (and the
+ *                                                       PRs given): two PRs that take one free code both
+ *                                                       pass `--check` (exit 1 names both; 2 if GitHub
+ *                                                       can't be asked)
  *     bun tools/typescript/src/refusals.ts --refresh    rewrite unmigrated.tsv with today's counts, which
  *                                                       may only fall
  *     bun tools/typescript/src/refusals.ts --assign FILE [--issue N] [--skip FN,…]
@@ -19,6 +25,7 @@
  * `--check` exits 1 for a problem, 2 if the offline checks pass but GitHub can't be asked (as
  * `unsupported.ts --check` does; presubmit warns).
  */
+import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
@@ -330,7 +337,74 @@ function assign(file: string, args: string[]): number {
   return 0;
 }
 
+/** A registry as one place holds it: `main`, `this tree`, or a PR (`#N`), and its codes' names. */
+export interface Held {
+  label: string;
+  names: Map<number, string>;
+}
+
+/**
+ * The codes that two places name differently. Two open PRs that each took the next free code both pass
+ * `--check` against main, and merge row-wise without a conflict, into one code thrown by two sites (#2623
+ * and #2669 both took 1504). Each finding names every place that holds each name.
+ */
+export function codeClashes(held: Held[]): string[] {
+  const by = new Map<number, Map<string, string[]>>();
+  for (const h of held) {
+    for (const [code, name] of h.names) {
+      const names = by.get(code) ?? new Map<string, string[]>();
+      by.set(code, names);
+      const at = names.get(name) ?? [];
+      if (!at.includes(h.label)) at.push(h.label);
+      names.set(name, at);
+    }
+  }
+  return [...by].filter(([, names]) => names.size > 1).sort(([a], [b]) => a - b)
+    .map(([code, names]) => `R${code} has ${names.size} names: ${[...names].map(([n, at]) => `${n} (${at.join(", ")})`).join("; ")}`);
+}
+
+/** A registry's text as a place holds it, read as code → name; null when it holds none, or one that doesn't parse. */
+export function heldNames(text: string | null): Map<number, string> | null {
+  if (text === null) return null;
+  const reg = parseRegistry(text);
+  return reg.codes.length === 0 && reg.problems.length > 0 ? null : new Map(reg.codes.map((c) => [c.code, c.name]));
+}
+
+/**
+ * The registries of main, this tree and every open PR in Handoff (and the PRs `with` names, which
+ * `handoff.sh` is about to hand off): one `gh pr list` and one `git fetch` of the heads, as the
+ * agents share one account's API limit. Null when GitHub can't be asked.
+ */
+export function openHeld(withPrs: number[]): Held[] | null {
+  const r = spawnSync("gh", ["pr", "list", "--state", "open", "--limit", "500", "--json", "number,headRefOid,labels"], { cwd: ROOT, encoding: "utf8" });
+  if (r.status !== 0) return null;
+  const prs = (JSON.parse(r.stdout) as { number: number; headRefOid: string; labels: { name: string }[] }[])
+    .filter((p) => withPrs.includes(p.number) || p.labels.some((l) => l.name === "handoff"));
+  spawnSync("git", ["fetch", "-q", "--no-write-fetch-head", "origin", "main", ...prs.map((p) => p.headRefOid)], { cwd: ROOT, encoding: "utf8" });
+  const show = (rev: string): string | null => {
+    const s = spawnSync("git", ["show", `${rev}:${REGISTRY}`], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 26 });
+    return s.status === 0 ? s.stdout : null;
+  };
+  const places: [string, string | null][] = [
+    ["main", show("origin/main")],
+    ["this tree", readFileSync(join(ROOT, REGISTRY), "utf8")],
+    ...prs.sort((a, b) => a.number - b.number).map((p) => [`#${p.number}`, show(p.headRefOid)] as [string, string | null]),
+  ];
+  return places.flatMap(([label, text]) => { const names = heldNames(text); return names === null ? [] : [{ label, names }]; });
+}
+
 export function main(args: string[]): number {
+  if (args.includes("--check-open")) {
+    const w = args.indexOf("--with");
+    const withPrs = w < 0 ? [] : args.slice(w + 1).filter((a) => /^\d+$/.test(a)).map(Number);
+    const held = openHeld(withPrs);
+    if (held === null) { console.log("refusals: the open PRs' codes unchecked, since GitHub can't be asked"); return 2; }
+    const clashes = codeClashes(held);
+    for (const c of clashes) console.log(`${REGISTRY}: ${c}: the later PR takes another code from its range`);
+    if (clashes.length > 0) return 1;
+    console.log(`refusals: no code named twice across main, this tree and ${held.length - 2} open PRs' registries`);
+    return 0;
+  }
   const reg = parseRegistry(readFileSync(join(ROOT, REGISTRY), "utf8"));
   const { uses, bare } = scan();
   const allowed = parseUnmigrated(readFileSync(join(ROOT, UNMIGRATED), "utf8"));
