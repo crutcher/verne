@@ -31,6 +31,8 @@ The state, the step, subtyping, method choice, and 310 of the 438 primitives are
 | **All** | 942 | 924 | 16 | 2 | 0 | 4 |
 | The fresh attacker's programs | 147 | 127 | 18 | 2 | 0 | 13 |
 
+Later: `many_names.jl`, 22 programs about the names of functions and methods, all as in rc1 (by the evaluator, 2026-12-26); before the repair 3 of 22.
+
 "Otherwise" are two programs that differ by a warning of rc1's about an access that it calls deprecated (DECISIONS.md, last table). "Left out" are programs that need over a million steps, or something that an image can't hold.
 
 **The other tests:**

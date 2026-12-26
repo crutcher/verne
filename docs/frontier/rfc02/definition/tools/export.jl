@@ -1022,6 +1022,23 @@ function matching(calls, ran_ones)
     sort!(collect(Ran, values(named)); by = r -> r.object), without
 end
 
+"""
+The bindings of the functions that got here as values, and whose names have a second `#`. rc1 gives such a function its whole name, and a closure not, and an
+image tells them apart by the binding.
+"""
+function named_functions(known)
+    there = Set(string(k.args[1], " ", whole(k.args[2])) for (k, _) in known if k.head == "means")
+    found = Tuple{App,String}[]
+    for tn in DECLARED
+        d, x = Base.unwrap_unionall(tn.wrapper)::DataType, String(tn.name)
+        d <: Function && isdefined(d, :instance) && x == string("#", tn.singletonname) && occursin('#', x[nextind(x, 1):end]) || continue
+        m, n = tn.module, tn.singletonname
+        string(home(m), " ", whole(text(n))) in there && continue
+        push!(found, (app("means", home(m), text(n), app("constant", app("some", val(d.instance)))), string(plainly(m), ".", n)))
+    end
+    found
+end
+
 "All that an image of these programs says. `others` are the terms that will stand beside it."
 function gather(programs, others)
     all(what) = foldl(union!, (getfield(p.trace, what) for p in programs); init = Base.IdSet{Any}())
@@ -1031,7 +1048,9 @@ function gather(programs, others)
     # programs that were tried and left out may have brought up objects
     needed = starts([others..., (first(k) for k in known)..., (x for r in [named; methods] for x in (r.code, r.generator, app("start", r.object)))...])
     filter!(o -> o.start in needed, OBJECTS)
-    (; methods = [named; methods], without, meanings = known, left_out, declarations = declarations(all(:seen)), lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
+    declared = declarations(all(:seen))
+    append!(known, named_functions(known))
+    (; methods = [named; methods], without, meanings = known, left_out, declarations = declared, lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
 end
 
 function meaning(m::Module, n::Symbol)
