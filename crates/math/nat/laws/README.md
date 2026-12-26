@@ -15,7 +15,8 @@ from `nat`, since `nat_testing` is built on `nat`, so as a test dependency of `n
 each limb an edge value about half the time (the same mix as difftest's `genNat`, in `tools/typescript/lib/difftest_gens/common.ts`).
 Shifts and bit indices come from `shifts()` (at most 400).
 
-- **Arithmetic:** `(a + b) - b == a`; `*` distributes over `+` and commutes; `mul_small_add` is
+- **Arithmetic:** `(a + b) - b == a`; `*` distributes over `+` and commutes; products past the
+  Karatsuba cutoff (130 and 128 limbs and up) are the sums of their parts' products; `mul_small_add` is
   `a * f + t`; `pow` adds exponents, and `2^k` is `1 << k`.
 - **Order:** exactly one of `<`, `==`, `>`, and the traits agree with `less` and `equal`.
 - **Bits:** `or`, `and`, `and_not` and `xor` split sums and numbers; shifts move the bit length and
