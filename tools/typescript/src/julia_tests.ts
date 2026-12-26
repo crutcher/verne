@@ -34,7 +34,9 @@
  * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv` (`check`'s to `check.tsv`, so
  * that `rank` still reads the last `run`'s). Julia's runs are remembered
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
- * bytes and which Julia ran it. Verne is the built binary: `bazel build //crates/verne/cli/verne` first.
+ * bytes and which Julia ran it. Every Julia this tool starts runs inside a 1 GB cap (`capped`:
+ * `tools/shell/probe.sh --mem 1G`), the reader 20 files at a time. Verne is the built binary: `bazel build
+ * //crates/verne/cli/verne` first.
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
  * default evaluator (the recursion) and with `--machine`; it agrees only if both agree with Julia, and a
  * verdict that only the machine gives says `[--machine]`.
@@ -91,6 +93,25 @@ const BATCH = 250;
 const BINARY = join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne");
 /** Programs run at once: four Julias are about 1 GB. */
 const JOBS = 4;
+
+/**
+ * A Julia command line inside a 1 GB cap (`tools/shell/probe.sh`; every Julia process stays inside it,
+ * 2026-12-26), killed after `seconds` by `timeout` inside the cap: killing `probe.sh` alone would leave
+ * the Julia running. Either end is exit 137, the cap's said on stderr.
+ */
+export const capped = (cmd: string[], seconds: number): string[] => [
+  join(ROOT, "tools", "shell", "probe.sh"),
+  "--mem",
+  "1G",
+  "timeout",
+  "-s",
+  "KILL",
+  `${seconds}s`,
+  ...cmd,
+];
+
+/** Files the reader reads in one Julia, inside the cap. */
+const READ_BATCH = 20;
 
 /** `files.txt`: the pinned commit (`commit SHA`), then the corpus's files, one a line; `#` starts a comment. */
 export function parseFiles(text: string): { commit: string; files: string[] } {
@@ -177,20 +198,20 @@ function allTestFiles(root: string): string[] {
 
 /** The files' shapes, by the reader in the reference Julia. */
 function shapes(root: string, files: string[]): FileShape[] {
-  const [cmd = "", ...args] = juliaCommand(READER, root, ...files);
-  const done = Bun.spawnSync([cmd, ...args], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
-  if (done.exitCode !== 0) throw new Exit(`error: julia_tests_read.jl failed:\n${done.stderr}`, 2);
-  return done.stdout
-    .toString()
-    .split("\n")
-    .filter((l) => l !== "")
-    .map((l) => JSON.parse(l) as FileShape);
+  const out: FileShape[] = [];
+  for (let i = 0; i < files.length; i += READ_BATCH) {
+    const done = Bun.spawnSync(capped(juliaCommand(READER, root, ...files.slice(i, i + READ_BATCH)), 900), { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+    if (done.exitCode !== 0) throw new Exit(`error: julia_tests_read.jl failed:\n${done.stderr}`, 2);
+    for (const l of done.stdout.toString().split("\n")) if (l !== "") out.push(JSON.parse(l) as FileShape);
+  }
+  return out;
 }
 
 function extractAll(commit: string, files: string[]): Extracted[] {
   const root = tree(commit);
   const source = `Julia ${referenceJulia()} (${commit.slice(0, 10)})`;
-  return shapes(root, files).flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source)));
+  // Programs are written to `build/julia_tests/programs/`, beside the tree's `src/COMMIT`.
+  return shapes(root, files).flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`)));
 }
 
 // ---- survey
@@ -251,6 +272,8 @@ async function runOne(cmd: string[], file: string, seconds: number): Promise<Out
   const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const exit = await p.exited;
   clearTimeout(timer);
+  // A `capped` run killed by its own `timeout` (exit 137, not at the cap) ran out of time too.
+  if (exit === 137 && !stderr.includes("memory cap") && cmd[0]?.endsWith("probe.sh")) timedOut = true;
   return { status: timedOut ? "timeout" : statusOf(exit, stderr), stdout, timedOut };
 }
 
@@ -282,14 +305,21 @@ const fileName = (id: string) => `${id.replace(/[/:#]/g, "_")}.jl`;
 const shown = (o: Outcome, path: string) =>
   normalize(Buffer.from(`${o.status}\n${o.stdout}`, "utf8").toString("latin1"), ["paths"], { path, home: homedir() });
 
-/** Whether Verne's outcome agrees with Julia's, for a program of kind `kind` (`test` or `throws`). */
-export function judge(kind: string, julia: Outcome, verne: Outcome, path: string): Omit<Verdict, "id" | "hash"> {
+/**
+ * Whether Verne's outcome agrees with Julia's, for a program of kind `kind` (`test` or `throws`).
+ * `lacks(NAME)` says whether NAME is one of Base's or Core's that the program reads, or a macro's: Verne
+ * stopping at `UndefVarError` for one (`include`, `@test`), where Julia doesn't, lacks it, a refusal
+ * (`lacks include`), not a difference.
+ */
+export function judge(kind: string, julia: Outcome, verne: Outcome, path: string, lacks: (name: string) => boolean = () => false): Omit<Verdict, "id" | "hash"> {
   if (julia.timedOut) return { verdict: "julia_error", detail: "timeout" };
   if (kind === "test" && julia.status !== "ok") return { verdict: "julia_error", detail: julia.status };
   if (kind === "throws" && julia.status === "ok") return { verdict: "no_throw", detail: "" };
   if (verne.timedOut) return { verdict: "timeout", detail: "" };
   const refusal = /not supported by verne yet:? ?(.*)$/.exec(verne.status);
   if (refusal) return { verdict: "refused", detail: refusal[1] || "(unnamed)" };
+  const undefined_ = /^UndefVarError: `([^`]+)` not defined/.exec(verne.status);
+  if (undefined_ && lacks(undefined_[1] ?? "") && julia.status !== verne.status) return { verdict: "refused", detail: `lacks ${undefined_[1]}` };
   const why = agree(shown(julia, path), shown(verne, path), ["float"], path, []);
   return why === null ? { verdict: "agree", detail: "" } : { verdict: "differ", detail: `${verne.status} | ${why.split("\n")[0]}` };
 }
@@ -329,11 +359,13 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
     let expected: Outcome;
     if (existsSync(kept)) expected = JSON.parse(readFileSync(kept, "utf8")) as Outcome;
     else {
-      expected = await runOne(julia, path, 300);
-      if (!expected.timedOut) writeFileSync(kept, JSON.stringify(expected));
+      expected = await runOne(capped(julia, 300), path, 310);
+      // A run stopped at the cap or the clock is not Julia's answer: it is not kept.
+      if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
     }
-    const recursion = judge(x.kind, expected, await runOne([BINARY], path, 60), path);
-    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path) : recursion;
+    const lacks = (n: string) => n.startsWith("@") || (x.globals ?? []).includes(n);
+    const recursion = judge(x.kind, expected, await runOne([BINARY], path, 60), path, lacks);
+    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path, lacks) : recursion;
     return { id: x.id, hash, ...withKnown(bothPasses(recursion, machine), known.get(x.id)) };
   });
 }
@@ -542,7 +574,8 @@ function registry(): Map<number, Refusal> {
 
 /**
  * Each refused program of the last run's report, with its blockers: its refusal's code, where Verne
- * printed one; the Base names it reads that Verne lacks (`lacks`); and, by the call graph, the functions
+ * printed one, or the name Verne stopped at (`lacks include`); the Base names it reads that Verne lacks
+ * (`lacks`); and, by the call graph, the functions
  * it calls that Verne lacks, those it writes bare (`gcd`, not `Base.divgcd`, which lowering may call
  * for a form Verne runs its own way: `Base.literal_pow` for `x^2`).
  */
@@ -561,6 +594,8 @@ export function blockers(
     const bs = new Set<string>();
     const code = refusalCode(v.detail);
     if (code !== null) bs.add(`R${code} ${codes.get(code)?.name ?? "(unregistered)"}`);
+    const lack = /^lacks (.+)$/.exec(v.detail);
+    if (lack) bs.add(`name:${lack[1]}`);
     for (const n of byId.get(v.id)?.globals ?? []) if (lacks.has(n)) bs.add(`name:${n}`);
     for (const m of calls.direct.get(v.id) ?? []) {
       const f = fnOf(calls, m);
@@ -582,9 +617,7 @@ const RAN = new Set(["agree", "differ", "known", "refused", "timeout"]);
  * wrote before it failed (its last line cut off, if it was) and why.
  */
 function walk(batch: string, seconds: number): { out: string; why?: string } {
-  const [cmd = "", ...args] = juliaCommand(CALLS);
-  // `timeout` inside the cap's scope: killing `probe.sh` alone would leave the Julia running.
-  const done = Bun.spawnSync([join(ROOT, "tools", "shell", "probe.sh"), "--mem", "1G", "timeout", "-s", "KILL", `${seconds}s`, cmd, ...args], {
+  const done = Bun.spawnSync(capped(juliaCommand(CALLS), seconds), {
     cwd: BUILD,
     stdin: Buffer.from(batch),
     stdout: "pipe",
