@@ -22,6 +22,7 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 | [plain-gpu](plain-gpu) | Three of these functions as a map over an array on a graphics card, compared with Julia on 100 million inputs; what a proof for the card must assume | the map is proved from stated assumptions; the card itself is tested, not proved |
 | [fast-paths](fast-paths) | `main`'s hand-written operations on `Int64` against Julia's own code, for all inputs | proved, 13 functions |
 | [choosing](choosing) | When the choice of a method may be remembered | proved for the definition's own choice |
+| [index](index) | Names, types and methods found in an index instead of a walk through the definition's lists, and the last choice of a method remembered | proved equal to the definition's own answers; no engine uses it yet |
 | [tasks](tasks) | Julia's tasks, threads and waiting: what to settle before proving an engine, and what may follow a pause | an exact replay and the facts about switching are proved, and two mistakes found here are repaired in the definition; the recommendations are not |
 | [own-lowering](own-lowering) | `Base`'s methods as Verne's own parser and lowerer make them, run in place of Julia's | counted: 47.6% of the statements taken; 1,877 of 1,897 methods that ran agree |
 | [from-source](from-source) | Which functions of `Base` run on `main` today from Julia's own source, and what stops the others | ran at 814fab0cf: 42 of 243 agree with Julia, 201 are refused |

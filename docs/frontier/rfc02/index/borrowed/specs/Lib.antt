@@ -1,0 +1,170 @@
+-- A dense prefix of the latest positions, with a scan for larger
+-- keys. The table size has no bearing on the answer.
+from Prim.Native.Nat use ℕ, suc, ◌<◌, ◌+◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, ◌≡◌, ◌∙◌
+from julia.State use Event, Meaning, Text, means, constant
+from julia.Lists use nth, each, then_some, same
+from julia.Globals use own
+use index.Buckets as B
+use index.Slots as S
+
+abbrev pub tag : ℕ → List ℕ
+tag n = [ n ]
+
+abbrev pub newer : {A : Type 0} → Option A → Option A → Option A
+newer (some x) old = some x
+newer none old = old
+
+abbrev pub last : B.Rows ℕ → Option ℕ
+last [] = none
+last ((i, x) ∷ xs) = newer (last xs) (some i)
+
+-- The public specification uses the same ordered index as the other
+-- event searches. A key represents a module and a whole name.
+abbrev pub lookup : List ℕ → ℕ → Option ℕ
+lookup keys k = last (B.all (B.build tag keys) [ k ])
+
+abbrev pub slot : {A : Type 0} → List A → ℕ → Option A
+slot xs n = S.at (S.build xs) n
+
+-- A left fold for reasoning about the loop and a single new row.
+abbrev pub scan : List ℕ → ℕ → ℕ → Option ℕ → Option ℕ
+scan [] k i saved = saved
+scan (x ∷ xs) k i saved = scan xs k (suc i) (cond (eqb k x) (some i) saved)
+
+abbrev pub latest : List ℕ → ℕ → Option ℕ
+latest keys k = scan keys k 0 none
+
+abbrev pub Indexed : List ℕ → List (Option ℕ) → Type 0
+Indexed keys table = (k : ℕ) → k < length table → get_elem? table k ≡ some (latest keys k)
+
+abbrev pub fetch : {A : Type 0} → List A → Option ℕ → Option A
+fetch xs none = none
+fetch xs (some n) = slot xs n
+
+-- On this key, the newest posting overrides the incoming answer.
+by_bucket : (xs : List ℕ) (k i : ℕ) (v : Option ℕ) →
+  scan xs k i v ≡ newer (last (B.collect tag [ k ] xs i)) v
+by_bucket [] k i v = refl
+by_bucket (x ∷ xs) k i v =
+  rw (by_bucket xs k (suc i) (cond (eqb k x) (some i) v)) grind_qf
+
+pub agrees : (xs : List ℕ) (k : ℕ) → latest xs k ≡ lookup xs k
+agrees xs k = rw (B.lookup tag [ k ] xs, by_bucket xs k 0 none) grind_qf
+
+-- Column format. For a means event the payload is its meaning. Other
+-- rows can never be selected and the filler has no semantic role.
+abbrev pub payload : Event → Meaning
+payload (means n y a) = a
+payload e = constant none
+
+-- One local check per event. The key matches exactly the definitions
+-- of this binding, skipping imports from NOWHERE. Equal keys on repeated
+-- definitions are necessary. There is no global uniqueness premise.
+abbrev pub Aligned : ℕ → Text → ℕ → List Event → List ℕ → Type 0
+Aligned m x k [] [] = Unit {0}
+Aligned m x k (e ∷ es) (u ∷ us) =
+  (cond (eqb k u) (some (payload e)) none ≡ own m x [ e ]) × Aligned m x k es us
+Aligned m x k es us = ⊥
+
+-- A later real definition wins even when the earlier one is absent.
+cons : (m : ℕ) (x : Text) (e : Event) (es : List Event) (old : Option Meaning) →
+  newer (own m x es) (newer (own m x [ e ]) old) ≡ newer (own m x (e ∷ es)) old
+cons m x (means n y a) es old = grind_qf
+cons m x e es old = refl
+
+mod _ (m : ℕ) (x : Text) (k : ℕ) (read : ℕ → Option Meaning) where
+  abbrev Covers : List Event → ℕ → Type 0
+  Covers es i = (j : ℕ) → read (i + j) ≡ nth (each payload es) j
+
+  scan_eq : (es : List Event) (keys : List ℕ) (i : ℕ) (old : Option ℕ) →
+    Aligned m x k es keys → Covers es i →
+    then_some (scan keys k i old) read ≡ newer (own m x es) (then_some old read)
+  scan_eq [] [] i old h ok = refl
+  scan_eq [] (u ∷ us) i old h ok = absurd h
+  scan_eq (e ∷ es) [] i old h ok = absurd h
+  scan_eq (e ∷ es) (u ∷ us) i old h ok =
+    let head : read i ≡ some (payload e) = ap read omega ∙ ok 0 in
+    let tail : Covers es (suc i) = λ j. ap read omega ∙ ok (suc j) in
+    let step : then_some (cond (eqb k u) (some i) old) read ≡
+          newer (own m x [ e ]) (then_some old read) = grind_qf (head, h.0) in
+    scan_eq es us (suc i) (cond (eqb k u) (some i) old) h.1 tail ∙
+    ap (newer (own m x es)) step ∙ cons m x e es (then_some old read)
+
+-- The borrow returned by binding is exactly the list definition's
+-- answer for this prefix. Only the column encoding is a caller duty.
+pub binding : (m : ℕ) (x : Text) (k : ℕ) (es : List Event) (keys : List ℕ) →
+  Aligned m x k es keys → fetch (each payload es) (lookup keys k) ≡ own m x es
+binding m x k es keys h =
+  let items = each payload es in
+  let read = nth items in
+  let plain : (p : Option ℕ) → fetch items p ≡ then_some p read = convert items in
+  let ok : Covers m x k read es 0 = λ j. ap read omega in
+  plain (lookup keys k) ∙ ap (λ p. then_some p read) (sym (agrees keys k)) ∙
+    scan_eq m x k read es keys 0 none h ok ∙ done (own m x es)
+  where
+    convert : (ys : List Meaning) (p : Option ℕ) → fetch ys p ≡ then_some p (nth ys)
+    convert ys none = refl
+    convert ys (some i) = S.lookup ys i
+    done : (a : Option Meaning) → newer a none ≡ a
+    done none = refl
+    done (some a) = refl
+
+-- Each matching position points back to its predecessor. The incoming
+-- position is none for a whole bucket. The final position is its head.
+abbrev pub Links : List (Option ℕ) → Option ℕ → Option ℕ → B.Rows ℕ → Type 0
+Links older p h [] = p ≡ h
+Links older p h ((i, v) ∷ rows) = (get_elem? older i ≡ some p) × Links older (some i) h rows
+
+-- A head read by lookup and a column of links encode the entire
+-- ordered bucket, including the original absolute positions.
+abbrev pub History : List ℕ → List (Option ℕ) → Type 0
+History keys older = (k : ℕ) → Links older none (lookup keys k) (B.all (B.build tag keys) [ k ])
+
+-- A caller can also request the positions in definition order.
+abbrev pub prepend : B.Rows ℕ → List ℕ → List ℕ
+prepend [] tail = tail
+prepend ((i, u) ∷ rows) tail = i ∷ prepend rows tail
+
+abbrev pub positions : List ℕ → ℕ → List ℕ
+positions keys k = prepend (B.all (B.build tag keys) [ k ]) []
+
+-- Bridge to any of the catalog's tagging functions. The caller only
+-- needs to reflect equality with the requested key, row by row.
+mod _ {A : Type 0} where
+  abbrev pub Encoded : (A → Text) → Text → ℕ → List A → List ℕ → Type 0
+  Encoded f x k [] [] = Unit {0}
+  Encoded f x k (e ∷ es) (u ∷ us) =
+    (same [ k ] [ u ] ≡ same x (f e)) × Encoded f x k es us
+  Encoded f x k es us = ⊥
+
+  abbrev pub recover : (ℕ → Option A) → List ℕ → Option (B.Rows A)
+  recover read [] = some []
+  recover read (i ∷ is) = then_some (read i)
+    (λ e. then_some (recover read is) (λ rows. some ((i, e) ∷ rows)))
+
+  mod _ (f : A → Text) (x : Text) (k : ℕ) (read : ℕ → Option A) where
+    collect : (es : List A) (keys : List ℕ) (i : ℕ) → Encoded f x k es keys →
+      ((j : ℕ) → read (i + j) ≡ nth es j) →
+      recover read (prepend (B.collect tag [ k ] keys i) []) ≡ some (B.collect f x es i)
+    collect [] [] i h ok = refl
+    collect [] (u ∷ us) i h ok = absurd h
+    collect (e ∷ es) [] i h ok = absurd h
+    collect (e ∷ es) (u ∷ us) i h ok =
+      let head : read i ≡ some e = ap read omega ∙ ok 0 in
+      let tail = collect es us (suc i) h.1 (λ j. ap read omega ∙ ok (suc j)) in
+      rw h.0 (grind_qf (head, tail))
+
+  -- Reading those positions from the original column yields every
+  -- matching row in order. No out-of-range read can be hidden.
+  pub bucket : (f : A → Text) (x : Text) (k : ℕ) (es : List A) (keys : List ℕ) →
+    Encoded f x k es keys →
+    recover (slot es) (positions keys k) ≡ some (B.all (B.build f es) x)
+  bucket f x k es keys h =
+    rw (B.lookup tag [ k ] keys, B.lookup f x es)
+      (collect f x k (slot es) es keys 0 h (λ j. S.lookup es (0 + j) ∙ ap (nth es) omega))

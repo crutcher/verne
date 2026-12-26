@@ -1,0 +1,178 @@
+//! Build, check and time the same source as the proof. The driver and
+//! the optimizing build are outside the theorem.
+#![targets("x86_64-linux")]
+
+mod lookup;
+
+use core::hint::black_box;
+use std::time::Instant;
+
+// An independent backwards search on the borrowed column.
+fn reference(keys: &[usize], k: usize) -> Option<usize> {
+    let mut i = keys.len();
+    while i > 0 {
+        i -= 1;
+        if keys[i] == k {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn agrees(keys: &[usize], t: &[Option<usize>], items: &[usize], limit: usize) -> bool {
+    let mut j = 0;
+    while j <= limit {
+        let found = reference(keys, j);
+        if lookup::lookup(keys, t, j) != found {
+            return false;
+        }
+        let expected = match found {
+            Some(p) => if p < items.len() { Some(items[p]) } else { None },
+            None => None,
+        };
+        if lookup::binding(keys, t, items, j).copied() != expected {
+            return false;
+        }
+        let slot = if j < items.len() { Some(items[j]) } else { None };
+        if lookup::slot(items, j).copied() != slot {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+// Check every position against a forward scan. This also checks order.
+fn ordered(keys: &[usize], table: &[Option<usize>], older: &[Option<usize>], limit: usize) -> bool {
+    let mut out = vec![123usize; keys.len() + 1];
+    for k in 0..limit + 1 {
+        let mut p = lookup::bucket(keys, table, older, k, &mut out);
+        for i in 0..keys.len() {
+            if keys[i] == k {
+                if p >= out.len() || out[p] != i {
+                    return false;
+                }
+                p += 1;
+            }
+        }
+        if p != out.len() {
+            return false;
+        }
+    }
+    true
+}
+
+fn check(keys: &[usize], capacity: usize, limit: usize) -> bool {
+    let mut t = vec![Some(123usize); capacity];
+    let mut items = Vec::new();
+    for i in 0..keys.len() {
+        items.push(i);
+    }
+    lookup::build(keys, &mut t);
+    if !agrees(keys, &t, &items, limit) {
+        return false;
+    }
+    let mut older = vec![Some(123usize); keys.len()];
+    lookup::history(keys, &mut t, &mut older);
+    agrees(keys, &t, &items, limit) && ordered(keys, &t, &older, limit)
+}
+
+// Exercise the update contract and a truncated payload after each insert.
+fn prefixes(keys: &[usize], capacity: usize) -> bool {
+    let mut t = vec![None; capacity];
+    let mut older = vec![None; keys.len()];
+    let mut items = Vec::new();
+    for i in 0..keys.len() {
+        older[i] = lookup::lookup(&keys[..i], &t, keys[i]);
+        lookup::insert(&mut t, keys[i], i);
+        let prefix = &keys[..i + 1];
+        if !agrees(prefix, &t, &items, 10) {
+            return false;
+        }
+        items.push(i);
+        if !agrees(prefix, &t, &items, 10) || !ordered(prefix, &t, &older, 10) {
+            return false;
+        }
+    }
+    true
+}
+
+#[unconfined]
+fn sample(n: usize) -> bool {
+    // Both strides are coprime to the lengths. Each key occurs twice.
+    let mut keys: Vec<usize> = Vec::new();
+    let mut queries = Vec::new();
+    let mut items = Vec::new();
+    for i in 0..n {
+        keys.push((i * 37) % (n / 2) + 1);
+        items.push(i);
+        queries.push((i * 83) % n);
+    }
+    if !check(&keys, n, n + 1) {
+        return false;
+    }
+    let mut table = vec![None; n];
+    let mut older = vec![None; n];
+    let mut out = vec![0usize; n];
+    let builds = 2_000_000 / n;
+    let rounds = 4_000_000 / n;
+    for s in 0..6 {
+        let begin = Instant::now();
+        for _ in 0..builds {
+            lookup::build(black_box(&keys), black_box(&mut table));
+            black_box(&table);
+        }
+        let construction = begin.elapsed().as_nanos();
+        let mut sum: usize = 0;
+        let start = Instant::now();
+        for _ in 0..rounds {
+            for &k in queries.iter() {
+                if let Some(x) = black_box(lookup::binding(&keys, &table, &items, black_box(k))) {
+                    sum = sum.wrapping_add(*x);
+                }
+            }
+        }
+        let elapsed = start.elapsed().as_nanos();
+
+        let linking = Instant::now();
+        for _ in 0..builds {
+            lookup::history(black_box(&keys), black_box(&mut table), black_box(&mut older));
+            black_box(&table);
+            black_box(&older);
+        }
+        let history = linking.elapsed().as_nanos();
+        let mut all: usize = 0;
+        let reading = Instant::now();
+        for _ in 0..rounds {
+            for &k in queries.iter() {
+                let mut p = lookup::bucket(&keys, &table, &older, black_box(k), black_box(&mut out));
+                while p < out.len() {
+                    all = all.wrapping_add(out[p]);
+                    p += 1;
+                }
+            }
+        }
+        let bucket = reading.elapsed().as_nanos();
+        // Without the first (warm-up) sample, print raw integer counts.
+        if s != 0 {
+            println!("{} {} {} {} {} {} {} {} {}", n, builds, construction, history,
+                rounds * n, elapsed, bucket, sum, all);
+        }
+    }
+    true
+}
+
+#[unconfined]
+fn main() {
+    let edge = [0usize, 4, 1, 9, 1, 4, 8, 0];
+    if !check(&[], 0, 1) || !check(&[1, 1, 1, 1], 2, 2) ||
+        !check(&edge, 0, 10) || !check(&edge, 4, 10) || !check(&edge, 10, 10) ||
+        !prefixes(&edge, 0) || !prefixes(&edge, 4) || !prefixes(&edge, 10) {
+        println!("check failed");
+        return;
+    }
+    println!("entries builds build_ns history_ns queries binding_ns bucket_ns binding_sum bucket_sum");
+    if !sample(100) || !sample(10000) {
+        println!("check failed");
+    }
+}
