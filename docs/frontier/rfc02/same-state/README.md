@@ -21,7 +21,8 @@ certificates and [the final theorems](proofs/Whole.antt).
 [Relation](src/Relation.antt) says how two states can differ. Choose a set of permitted
 names. Include all roots, follow object types and cells, and reserve future names.
 [Support](src/Support.antt) spells out the edges through values, code, definitions and
-tasks. An interrupt may carry a reference. Ordinary host replies carry only data.
+tasks. An interrupt may carry a reference, and so may a host's reply with the result of a
+nested evaluation. Every other reply carries only data.
 Everything outside the heap stays identical.
 
 * `whole` preserves this relation and the host's view for any thread and permitted input.

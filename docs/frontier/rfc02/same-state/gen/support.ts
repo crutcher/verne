@@ -17,7 +17,7 @@ export const pat=(k:string,args:string[])=>{
   return par([name(k),...args].join(" "))
 }
 export const trivial=(d:string)=>!all.includes(d)||data.get(d)?.every(c=>c.fields.length==0)||
-  [j("Rows.Verdict"),j("State.Stop"),j("State.Request"),j("State.Datum")].includes(d)
+  [j("Rows.Verdict"),j("State.Stop")].includes(d)
 export function pred(t:T,raw=false):string{
   const [d,...xs]=arr(t) as [string,...T[]]
   const ps=(ts:T[])=>ts.map(x=>" "+pred(x,raw)).join("")

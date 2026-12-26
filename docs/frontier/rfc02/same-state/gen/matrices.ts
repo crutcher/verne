@@ -10,7 +10,7 @@ import {clean} from "./modules"
 // References in substitution keys and binder operations have no heap rights.
 // An incorrect classification cannot discharge a load or rebuild a Val.ref.
 export function rawIn(k:string){
-  if(k.startsWith('"julia.Maps.')||k==j("Step.values_of")||k==j("Define.members_from"))return true
+  if(k.startsWith('"julia.Maps.')||k==j("Step.values_of")||k==j("Define.members_as"))return true
   // A serial table key carries no right to inspect an object.
   if(k==j("Hash.bound")||k==j("Hash.mutable_id"))return true
   if(k.startsWith('"julia.Hash.key_ty.')&&helper(k))return helperType(k).d==j("State.Ty")

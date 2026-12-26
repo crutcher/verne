@@ -3,8 +3,8 @@
 // even if it just returns a variable or a nullary constructor.
 import {T,arr,one,head,show,split,parse,bind,subst,fn,tail,j,list,option,unit,nat,data,ctors,body,sig} from "./core"
 import {ty,type,name,after,domains} from "./types"
-import {ids,abstraction,tag,fields,group} from "./alphabet"
-import {Node,Ctx,node,quote,apply,uses,lams,call} from "./quote"
+import {ids,abstraction,tag,tuple,fields,group} from "./alphabet"
+import {Node,Ctx,node,quote,apply,uses,lams,call,variable} from "./quote"
 const base=(s:string)=>s.slice(0,s.lastIndexOf("."))+'"'
 const isB=(x:T)=>typeof head(x)=="string"&&head(x).endsWith('.Below"')
 const dep=(x:T):boolean=>typeof x=="string"?x.endsWith('.Below"'):x.some(dep)
@@ -89,12 +89,19 @@ type Local={n:string,t:T,as:string,b?:T}
 function at(b:T,path:string[]):T{
   let [, ...xs]=arr(b.at(-1)!),e=head(b.at(-1)!)
   const {ds,rs}=info(b)
-  for(const p of path){
+  for(const [step,p] of path.entries()){
     const c=ctors.get(e)
     if(!c)throw Error("not a constructor "+e)
     const is=c.fields.flatMap((x,i)=>ds.includes(head(x))?[i]:[])
     const i=is[Math.floor(+p/2)]
-    if(+p%2==0)return rs[ds.indexOf(head(c.fields[i]))]
+    if(+p%2==0){
+      // Functions that call each other on one type have their results side by side. The rest of the path picks one.
+      const r=rs[ds.indexOf(head(c.fields[i]))]
+      return path.slice(step+1).reduce<T>((t,q)=>{
+        if(head(t)!="×"||!arr(t)[+q+1])throw Error("no part "+q+" of "+show(t))
+        return arr(t)[+q+1]
+      },r)
+    }
     e=head(xs[i]); xs=arr(xs[i]).slice(1)
   }
   throw Error("bare history")
@@ -103,8 +110,25 @@ export type Split={d:string,key:string,fields:string[],locals:string[],actual:st
 export type Row={splits:Split[],args:string[]}
 export const matrices=new Map<string,{k:string,rows:Row[],outer:string[],rest:string[]}>()
 const aliases=new Map<string,string>()
-export function matrix(k:string){
-  const {d,params,history,r,b}=helperType(k)
+// Functions that call each other on one type compile to one recursion: a let for each, then their results side by side.
+export function matrix(k:string):Node{
+  const {params,history,r}=helperType(k)
+  let t=body(k)
+  const ns=t[0]=="λ"?t[1] as string[]:[]
+  if(ns.length)t=t[2]
+  const parts:T[]=[]
+  let end=t
+  while(end[0]=="let"){parts.push(end);end=end[4]}
+  if(parts.length<2)return clauses(k,ns,t,r)
+  const rs=arr(r).slice(1),results=arr(end[2]).slice(1)
+  if(head(r)!="×"||end[0]!="λ"||head(end[2])!="#"||results.length!=parts.length||rs.length!=parts.length||
+    results.some((x,i)=>show(x[1])!=show([parts[i][1],...end[1]])))throw Error("not side by side "+k)
+  const ts=[...params,history],g:Ctx=ts.map((t,i)=>["x"+i,t])
+  const each=parts.map((e,i)=>g.reduce((f,[x])=>apply(f,variable(g,x)),clauses(k,ns,e,rs[i])))
+  return lams(ts,each.reduce(apply,node(tuple(rs.length),fn(rs,r))))
+}
+function clauses(k:string,ns:string[],t:T,r:T):Node{
+  const {d,params,history,b}=helperType(k)
   const leaves:Node[]=[]
   const rows:Row[]=[],splits:Split[]=[]
   let index=0
@@ -186,9 +210,6 @@ export function matrix(k:string){
     }
     return [match(word(g,xs.shift()!),[mot],cs),...xs.map(x=>word(g,x))].join(" ")
   }
-  let t=body(k)
-  const ns=t[0]=="λ"?t[1] as string[]:[]
-  if(ns.length)t=t[2]
   const outer=params.map((t,i)=>({t,n:ns[i],as:"u"+i}))
   const g:Local[]=[...outer]
   let rest:T[]=[],tailType=r
