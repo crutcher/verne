@@ -2,8 +2,10 @@
 //! `types::named::instantiate_named` made, `Value::Instance(d, n, fields)`, `n` the type as Julia shows it
 //! (`@NamedTuple{a::Int64, b::Float64}`). Its construction (`named_new`, `construct`), the builtins Base
 //! has for one (`named_op`: `length`, `getindex`, `first`, `last`, `firstindex`, `lastindex`, `iterate`,
-//! `indexed_iterate`), and the guard that refuses any other builtin given one (`named_call`), so none
-//! prints or compares a NamedTuple in a tuple's or a struct's form.
+//! `indexed_iterate`), how `print`, `println`, `string` and `repr` see one (`view`: as rc1's `show` writes
+//! it, `(a = 1, b = 2.0)`), and the guard that refuses any other builtin given one (`named_call`), so none
+//! compares a NamedTuple in a tuple's or a struct's form. These are stand-ins for rc1's `namedtuple.jl`, to
+//! retire as Base's source loads (#2065).
 
 use base::values::{Exception, Outcome, TyRef, Value};
 use crate::ops;
@@ -274,13 +276,171 @@ pub fn named_call(ds: &[Decl], o: u64, vs: &[Value]) -> Option<Outcome>
     }
 }
 
-/// Builtin `n` called on `ws` (`nt.call_full`), appending what it prints (`nt.printed`) to `out`: a
-/// NamedTuple's own operation, or the guard's refusal, printing nothing; else `builtins::call`.
-pub fn call(ds: &[Decl], n: &[u8], ws: &[Value], out: &mut Vec<u8>) -> Outcome
-    ensures { result ≡ nt.call_full ds.now n.now ws.now }
-    ensures printed { out.new ≡ out.old ++ nt.printed ds.now n.now ws.now }
+// ---- Printing (#2044, V2): rc1's `show(io, t::NamedTuple)`, through a view
+
+/// Whether a byte is a letter, a digit, `_` or a space (`nt.plain_byte`).
+fn plain_byte(c: u8) -> bool
+    ensures { result ≡ nt.plain_byte c }
 {
-    match named_call(ds, crate::builtins::op_of(n), ws) {
+    ((48 <= c) & (c <= 57)) | ((65 <= c) & (c <= 90)) | ((97 <= c) & (c <= 122)) | (c == 95) | (c == 32)
+}
+
+/// Whether every byte of a name is (`nt.all_plain`).
+fn all_plain(n: &[u8]) -> bool
+    ensures { result ≡ nt.all_plain n.now }
+{
+    for &c in n {
+        if !plain_byte(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A field's name as `show_sym` writes it (`nt.sym_shown`): none for one that may be an operator.
+fn sym_shown(n: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ nt.sym_shown n.now }
+{
+    if types::show::valid_name(n) | all_plain(n) {
+        let mut out: Vec<u8> = Vec::new();
+        types::show::push_name(&mut out, n);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// The fields `fs` by their names `ns`: `a = 1, b = 2.0` (`nt.pairs_text`).
+fn pairs_text(ns: &[Vec<u8>], fs: &[Value]) -> Option<Vec<u8>>
+    ensures { result ≡ nt.pairs_text ns.now fs.now 0 }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while (i < ns.len()) & (i < fs.len()) {
+        let f = &fs[i];
+        match sym_shown(&ns[i]) {
+            Some(x) => {
+                if i > 0 {
+                    out.extend_from_slice(b", ");
+                }
+                out.extend_from_slice(&x);
+                out.extend_from_slice(b" = ");
+                crate::builtins::show_value(&mut out, f);
+            }
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// What rc1's `show` writes of a NamedTuple of declaration `d`, shown `n`, its fields `u` viewed already
+/// (`nt.named_text`).
+fn named_text(store: &[Node], ds: &[Decl], d: u32, n: &[u8], u: &Value) -> Option<Vec<u8>>
+    ensures { result ≡ nt.named_text store.now ds.now d n.now u.now }
+{
+    let t = match named_t(ds, d) {
+        Some(t) => t,
+        None => return None,
+    };
+    let fs = fields_in(u);
+    if !types::flags::is_concrete(store, ds, t) {
+        let mut out: Vec<u8> = n.to_vec();
+        out.push(40);
+        crate::builtins::print_value(&mut out, u);
+        out.push(41);
+        return Some(out);
+    }
+    if fs.len() == 0 {
+        return Some(b"NamedTuple()".to_vec());
+    }
+    match pairs_text(names_of(ds, d), fs) {
+        Some(p) => {
+            let mut out: Vec<u8> = Vec::new();
+            out.push(40);
+            out.extend_from_slice(&p);
+            if fs.len() == 1 {
+                out.push(44);
+            }
+            out.push(41);
+            Some(out)
+        }
+        None => None,
+    }
+}
+
+/// A value as `print` and `show` see it (`nt.view`): each NamedTuple inside it as a value that prints as
+/// `named_text`, as `reflect::circular` makes one.
+fn view(store: &[Node], ds: &[Decl], v: &Value) -> Option<Value>
+    ensures { result ≡ nt.view store.now ds.now v.now }
+{
+    match v {
+        Value::Tuple(xs) => match views(store, ds, xs) {
+            Some(ys) => Some(Value::Tuple(ys)),
+            None => None,
+        },
+        Value::Instance(d, n, t) => match view(store, ds, t) {
+            Some(u) => {
+                if is_named(ds, *d) {
+                    match named_text(store, ds, *d, n, &u) {
+                        Some(x) => Some(base::values::stage_type(0, x)),
+                        None => None,
+                    }
+                } else {
+                    Some(Value::Instance(*d, Box::new(n.to_vec()), Box::new(u)))
+                }
+            }
+            None => None,
+        },
+        _ => Some(v.clone()),
+    }
+}
+
+/// Each value by `view` (`nt.views_l`).
+fn views(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Vec<Value>>
+    ensures { result ≡ nt.views_l store.now ds.now vs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < vs.len() {
+        match view(store, ds, &vs[i]) {
+            Some(w) => out.push(w),
+            None => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Whether builtin operation `o` writes its arguments as `show` does (`nt.printing`).
+fn printing(o: u64, ws: &[Value]) -> bool
+    ensures { result ≡ nt.printing o ws.now }
+{
+    ops::is_print(o) | ops::is_println(o) | ops::is_string(o) | (ops::is_repr(o) & (ws.len() == 1))
+}
+
+/// Whether it does, on arguments that hold a NamedTuple and no mutable instance (`nt.shown_call`).
+fn shown_call(ds: &[Decl], o: u64, ws: &[Value]) -> bool
+    ensures { result ≡ nt.shown_call ds.now o ws.now }
+{
+    printing(o, ws) & named_in(ds, ws) & !crate::builtins::refs_in(ws)
+}
+
+/// Builtin `n` called on `ws` in store `store` and declarations `ds` (`nt.call_full`), appending what it
+/// prints (`nt.printed`) to `out`: one that prints, on the arguments' views; a NamedTuple's own
+/// operation, or the guard's refusal, printing nothing; else `builtins::call`.
+pub fn call(store: &[Node], ds: &[Decl], n: &[u8], ws: &[Value], out: &mut Vec<u8>) -> Outcome
+    ensures { result ≡ nt.call_full store.now ds.now n.now ws.now }
+    ensures printed { out.new ≡ out.old ++ nt.printed store.now ds.now n.now ws.now }
+{
+    let o = crate::builtins::op_of(n);
+    if shown_call(ds, o, ws) {
+        return match views(store, ds, ws) {
+            Some(ys) => crate::builtins::call(n, &ys, out),
+            None => Outcome::Thrown(Exception::Refused(4607)),
+        };
+    }
+    match named_call(ds, o, ws) {
         Some(r) => r,
         None => crate::builtins::call(n, ws, out),
     }
@@ -316,9 +476,9 @@ pub fn named_type(store: &[Node], ds: &[Decl], fv: &Value) -> Option<(u32, Vec<u
     None
 }
 
-/// `T` of `NamedTuple{names, T}`, declaration `d`'s second parameter (`cs.named_t`).
+/// `T` of `NamedTuple{names, T}`, declaration `d`'s second parameter (`nt.named_t`).
 fn named_t(ds: &[Decl], d: u32) -> Option<u32>
-    ensures { result ≡ cs.named_t ds.now d }
+    ensures { result ≡ nt.named_t ds.now d }
 {
     let i = d as usize;
     if i < ds.len() {
