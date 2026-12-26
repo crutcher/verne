@@ -34,9 +34,11 @@ Two references to one row share a node in memory.
    | `8 i j` | Split |
    | `9 i` | Fix |
    | `10 n` | Primitive number `n` |
+   | `11 n i` | Try native number `n`, falling back to instruction `i` |
 
    Primitive numbers 0 through 12 select Add, Sub, Mul, Div, Mod, Pow,
    Max, Min, Xor, And, Or, Log and Cmp in that order.
+   Native number 0 is list indexing.
 2. Each value is `0 n` for a natural, `1 i j` for a pair of values or
    `2 c i` for a closure with instruction `c` and saved value `i`.
 3. Each request is `fuel c i`. It runs instruction `c` on value `i`.

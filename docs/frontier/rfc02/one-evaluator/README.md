@@ -31,9 +31,9 @@ Nothing requires equality of closure syntax or termination of the call.
 A term packages instructions, a function from environments to meanings,
 and the proof that running the instructions respects this relation.
 
-**Machine.** [Eleven instructions](machine/src/Core.antt) read a literal,
+**Machine.** [Twelve instructions](machine/src/Core.antt) read a literal,
 pass the input through, project left or right, compose, fork, make or call a
-closure, split at zero, open a fixed point, or do [natural arithmetic](arithmetic).
+closure, split at zero, open a fixed point, do [natural arithmetic](arithmetic), or try a native operation.
 The positive branch of split gets the predecessor. A fixed point receives
 its own closure with the original parameters. Three kinds of frames say
 what is left to do. Run the second program on the result, run it on a saved
@@ -103,6 +103,33 @@ normal form commands can use the cache. Inspect `$P/src` for the exact
 proofs and `$P/work/check.log` for the verdict. The generated modules,
 shared normal forms and images can be large. Keep them in scratch space.
 
+## Adding a native operation
+
+Start with the original term. A native can answer only those inputs that
+are cheap to handle. The instruction `attempt op slow` runs `slow` on the
+same environment and stack when the native declines. A successful answer
+goes directly to the continuation. The instruction costs one tick in both
+cases. The work inside it is bounded by the native's own termination proof.
+
+1. In [Core](machine/src/Core.antt), add a constructor to `Native` and
+   define its `shortcut` on value trees. Return `none` to decline. A Julia
+   option with no payload is an ordinary value, so return `some absent`
+   for that. Define behavior even on malformed trees.
+2. Mirror this in [the Rattle machine](src/lib.rt). Extend the model of
+   `Native`, dispatch in `native` and prove equality with the tree function.
+   A borrowing loop can keep the answer unchanged as its invariant. See
+   `lookup` in [Invariants](proofs/Invariants.antt). Append the opcode to
+   the wire reader and the two normal form readers in `graph.ts` and `small.ts`.
+3. Prove that each answer represents the original meaning for every
+   related environment. [Fast.trial](terms/src/Fast.antt) handles refusal
+   and arbitrary continuations once. For a curried two-argument function,
+   `Fast.binary` puts the trial inside both binders. [Index](terms/src/Index.antt)
+   proves the result by induction over the source list. The proof never
+   inspects the element. The generator uses this term for `Lists.nth`.
+4. Keep the old meaning and its equation. Check both a hit and a decline,
+   build the libraries and rerun the full generator check above. No change
+   to the definition, the prefix proof or the other terms is needed.
+
 ## Reading the proof
 
 * [Sound](terms/src/Sound.antt) proves rules above an arbitrary saved
@@ -110,7 +137,7 @@ shared normal forms and images can be large. Keep them in scratch space.
   [Programs](terms/src/Programs.antt) and [Runs](terms/src/Runs.antt)
   give small examples. [Demand](terms/src/Demand.antt) delays unused
   branches. [Index](terms/src/Index.antt) walks a list and a natural
-  together, using the same eleven instructions.
+  together, with an interpreted fallback.
 * [History.correct](terms/src/History.antt) is the induction for a group
   of recursive sorts. Each constructor has a row of recursive field
   numbers. A call on a node returns its answer paired with its children's

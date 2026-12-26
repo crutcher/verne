@@ -11,6 +11,16 @@ use nat::Nat;
 ghost { use machine.Core as C };
 ghost { from std.List use reverse };
 
+#[derive(Clone, Copy)]
+pub enum Native {
+    AtIndex,
+}
+
+impl Model for Native {
+    ghost Value = { C.Native };
+    ghost AtIndex = { C.atIndex };
+}
+
 #[derive(Drop)]
 pub enum Code {
     Lit(Nat),
@@ -24,6 +34,7 @@ pub enum Code {
     Split(Rc<Code>, Rc<Code>),
     Fix(Rc<Code>),
     Prim(Op),
+    Try(Native, Rc<Code>),
 }
 
 impl Model for Code {
@@ -39,6 +50,7 @@ impl Model for Code {
     ghost Split = { C.split };
     ghost Fix = { C.fix };
     ghost Prim = { C.prim };
+    ghost Try = { C.attempt };
 }
 
 #[derive(Drop)]
@@ -117,7 +129,7 @@ fn release_code(root: Rc<Code>) {
                 pending.push(b);
                 x = a;
             }
-            Some(Code::Lam(body)) | Some(Code::Fix(body)) => x = body,
+            Some(Code::Lam(body)) | Some(Code::Fix(body)) | Some(Code::Try(_, body)) => x = body,
             _ => {
                 let Some(c) = pending.pop() else { return; };
                 x = c;
@@ -219,6 +231,54 @@ fn math(op: Op, x: &V) -> Control
     }
 }
 
+fn absent() -> Rc<V>
+    ensures { result ≡ C.absent }
+{
+    let zero = Rc::new(V::Num(Nat::zero()));
+    Rc::new(V::Pair(zero.clone(), zero))
+}
+
+fn present(a: &Rc<V>) -> Rc<V>
+    ensures { result ≡ C.present a.now }
+{
+    Rc::new(V::Pair(Rc::new(V::Num(Nat::from_u64(1))), a.clone()))
+}
+
+// Borrow the spine. Only the returned element needs another owner.
+fn lookup(root: &V, index: u64) -> Rc<V>
+    ensures { result ≡ C.lookup root.now index }
+{
+    let mut x = root;
+    let mut i = index;
+    'walk: loop {
+        let V::Pair(_, fields) = x else { return absent(); };
+        let V::Pair(a, tail) = fields.as_ref() else { return absent(); };
+        if i == 0 {
+            return present(a);
+        }
+        x = tail.as_ref();
+        i -= 1;
+    }
+}
+
+fn index_of(xs: &V, n: &V) -> Option<Rc<V>>
+    ensures { result ≡ C.indexOf xs.now n.now }
+{
+    let V::Num(i) = n else { return None; };
+    let Some(k) = i.to_u64() else { return None; };
+    Some(lookup(xs, k))
+}
+
+fn native(op: Native, env: &V) -> Option<Rc<V>>
+    ensures { result ≡ C.shortcut op env.now }
+{
+    let V::Pair(p, y) = env else { return None; };
+    let V::Pair(_, x) = p.as_ref() else { return None; };
+    match op {
+        Native::AtIndex => index_of(x.as_ref(), y.as_ref()),
+    }
+}
+
 fn enter(c: &Code, e: Rc<V>, k: &mut Vec<Frame>) -> Control
     ensures { (result, reverse k.new) ≡ C.enter c.now e (reverse k.old) }
 {
@@ -261,6 +321,15 @@ fn enter(c: &Code, e: Rc<V>, k: &mut Vec<Frame>) -> Control
             let next = open_fix(a, &e);
             release(e);
             next
+        }
+        Code::Try(op, slow) => {
+            match native(*op, e.as_ref()) {
+                Some(answer) => {
+                    release(e);
+                    Control::Back(answer)
+                }
+                None => Control::Go(slow.clone(), e),
+            }
         }
         Code::Prim(op) => {
             let next = math(*op, e.as_ref());

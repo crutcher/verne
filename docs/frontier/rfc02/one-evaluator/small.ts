@@ -6,7 +6,7 @@ const path = resolve(folder,"../../../../bazel-bin/docs/frontier/rfc02/one-evalu
 const p = Bun.spawnSync(["bun",folder+"/print.ts"],{stderr:"inherit"})
 if (!p.success) throw Error("Could not obtain the checked program")
 const tokens = p.stdout.toString().replace(/[()]/g, " ").trim().split(/\s+/)
-const tags = "lit ident left right seq fork lam call split fix prim".split(" ")
+const tags = "lit ident left right seq fork lam call split fix prim attempt".split(" ")
 const ops = "addN subN mulN divN modN powN maxN minN xorN andN orN logN cmpN".split(" ")
 const rows:number[][] = [], seen = new Map<string,number>()
 let i = 0
@@ -19,12 +19,17 @@ function instruction():number {
     if (!Number.isSafeInteger(n) || n < 0) throw Error("Unsupported natural")
     row.push(n)
   }
+  if (tag === 11) {
+    const op = ["atIndex"].indexOf(tokens[i++].split(".").at(-1)!)
+    if (op < 0) throw Error("Unknown native " + tokens[i-1])
+    row.push(op)
+  }
   if (tag === 10) {
     const op = ops.indexOf(tokens[i++].split(".").at(-1)!)
     if (op < 0) throw Error("Unknown natural operation")
     row.push(op)
   }
-  for (let k = [0,0,0,0,2,2,1,0,2,1,0][tag]; k > 0; k--) row.push(instruction())
+  for (let k = [0,0,0,0,2,2,1,0,2,1,0,1][tag]; k > 0; k--) row.push(instruction())
   const key = row.join(" ")
   if (!seen.has(key)) seen.set(key,rows.push(row)-1)
   return seen.get(key)!

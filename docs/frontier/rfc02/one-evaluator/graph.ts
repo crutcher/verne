@@ -2,8 +2,9 @@
 // Read applications by arity, from right to left. No recursive descent.
 import {readFileSync} from "node:fs"
 
-const instructions = "lit ident left right seq fork lam call split fix prim".split(" ")
+const instructions = "lit ident left right seq fork lam call split fix prim attempt".split(" ")
 const operations = "addN subN mulN divN modN powN maxN minN xorN andN orN logN cmpN".split(" ")
+const natives = ["atIndex"]
 const values = ["num","pair","clos"]
 type Id = {kind:string,n:number,decimal?:string}
 export class Graph {
@@ -33,12 +34,13 @@ export class Graph {
         const token=seq.pop()!
         if(refs.has(token)){stack.push(refs.get(token)!);continue}
         const s=token.split(".").at(-1)!
-        const c=instructions.indexOf(s), v=values.indexOf(s), op=operations.indexOf(s)
+        const k=natives.indexOf(s), c=instructions.indexOf(s), v=values.indexOf(s), op=operations.indexOf(s)
         if(c>=0||v>=0) {
-          const args=(c>=0?["n","","","","CC","CC","C","","CC","C","o"][c]:["n","VV","CV"][v])
+          const args=(c>=0?["n","","","","CC","CC","C","","CC","C","o","kC"][c]:["n","VV","CV"][v])
           const row=[c>=0?c:v,...[...args].map(pop)].join(" ")
           stack.push(this.intern(c>=0?"C":"V",row))
-        }else if(op>=0)stack.push({kind:"o",n:op})
+        }else if(k>=0)stack.push({kind:"k",n:k})
+        else if(op>=0)stack.push({kind:"o",n:op})
         else if(/^\d+$/.test(s)&&BigInt(s)<2n**64n)stack.push({kind:"n",n:0,decimal:s})
         else throw Error("Unexpected token "+token+" in "+lhs)
       }
