@@ -486,7 +486,7 @@ is replaced, not shadowed, so `Typed` now also asks that the globals' names be d
 level and re-declares `n` (`redecl-checks`, `redecl-env`); inside a statement it is refused (`redecl-inner`).
 An assignment inside an expression still keeps `x`'s type: what a branch leaves would need a join (option 1b).
 
-How far the checker reaches is measured by `tools/python/check_coverage.py`, on programs from eval's M4
+How far the checker reaches is measured by `tools/typescript/src/check_coverage.ts`, on programs from eval's M4
 generator; `#2127` records each measurement. `proofs/CheckAgree.antt`, which that tool writes, holds 15
 programs' 78 statements, each the tool's answer, under the declarations before it, as a `refl` proof of the
 kernel's `chk_top`, so the measurement's mirror stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
