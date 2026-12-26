@@ -124,6 +124,15 @@ LIFTED = {
     "callable objects (`(f::F)(x) = …`)",            # #1850
     "inner constructors",                            # #1700
     "`do` blocks",                                   # #1660
+    # Decided on 2026-12-26 at 7087fd688 (#2678), by the same check over Base, and by how many statements
+    # each would leave unclassified (4 in all: `@nospecialize` beside an unnamed parameter or in an inner
+    # constructor, and a `const` over a `do` block). `x::T` (#2080; 2 alone, 530 lower), indexed
+    # assignment (#2090; 1, 197) and computed types in a signature (#2088; 2, 141) pass the first test
+    # but not the second: 6, 1 and 20 more statements, from `const` fields, typed `for` variables,
+    # `@inbounds a[i] = x` and `::typeof(f)` unnamed.
+    "annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …)",  # #2077: 0 alone, 1,411 lower
+    "`const` globals",                               # #1867: 0 alone, 696 lower
+    "return types (`f(x)::T`)",                      # #2085: 0 alone, 76 lower
 }
 
 FOREIGN = ("call:ccall", "call:cglobal", "call:llvmcall")
