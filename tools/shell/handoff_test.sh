@@ -2,7 +2,7 @@
 # Tests of tools/shell/handoff.sh against a fake `gh` on the PATH, without the network: the label-only
 # fallback for an account that can't write the schedule project (#1461), the `**Handed off**` comments,
 # a second run posting nothing new, a PR that closes issues its title doesn't name (#2340), each PR's mergeable state with a warning on a conflict, and a gh as old as 2.46, which has no `closingIssuesReferences` in
-# `gh pr view --json` (#1526), and a refusal code named twice across the open PRs (#2544). The presubmit's static checks run it.
+# `gh pr view --json` (#1526), a refusal code named twice across the open PRs (#2544), and a closing keyword in prose. The presubmit's static checks run it.
 #
 #   tools/shell/handoff_test.sh
 set -euo pipefail
@@ -15,7 +15,8 @@ mkdir -p "$WORK/bin" "$WORK/comments"
 # PRs: 1470 closes #1460 and names it; 1471 closes #1461, a sub-issue of #1459, and names #1459 (an
 # open issue) and #1470 (a PR), and GitHub doesn't know yet whether it merges; 1472 closes #1461, names
 # it and #1300 (closed) and conflicts with its base; 1473 closes #1460, which it names, and #122 and #843,
-# which it doesn't (#2337's "close: #122 #843"). FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
+# which it doesn't (#2337's "close: #122 #843"); 1474 closes #1460 by a line of its own, and #2525 by
+# prose in its body and a commit's message. FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
 # FAKE_GH_RATE=1: the GraphQL API answers with the burst rate limit as the real one does (`gh api graphql`
 # writes the error as JSON on stdout as well; `gh project` says only "unknown owner type"), and REST
 # still works. FAKE_GH_RATE=all: REST answers with it too.
@@ -29,7 +30,14 @@ info() {  # a PR's number, URL, mergeable state and base, closing issues, and ti
     1471) printf '1471 https://github.com/crutcher/verne/pull/1471 UNKNOWN crutcher/a/base\n1461\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
     1472) printf '1472 https://github.com/crutcher/verne/pull/1472 CONFLICTING main\n1461\nmore of #1461 (#1300)\n' ;;
     1473) printf '1473 https://github.com/crutcher/verne/pull/1473 MERGEABLE main\n1460 122 843\nschedule.py sync (#1460)\n' ;;
+    1474) printf '1474 https://github.com/crutcher/verne/pull/1474 MERGEABLE main\n1460 2525\nround (#1460)\n' ;;
     *) echo "no PR $1" >&2; exit 1 ;;
+  esac
+}
+words() {  # a PR's title, body and commits' messages, as handoff.sh's jq writes them
+  case "$1" in
+    1474) printf '%s\n' '{"title":"round (#1460)","body":"Closes #1460\n\nRebased after #2525 closed #2525.","commits":{"nodes":[{"commit":{"message":"round\n\nThis fixed #2525 too."}}]}}' ;;
+    *) printf '{"title":"t","body":"Closes #%s","commits":{"nodes":[]}}\n' "$1" ;;
   esac
 }
 limit() { echo "GraphQL: API rate limit already exceeded for user ID 1." >&2; exit 1; }
@@ -53,6 +61,7 @@ case "$1 $2" in
   "api graphql")
     n=$(sed -nE 's/.* -F n=([0-9]+) .*/\1/p' <<< "$*")
     if [[ "$*" == *"parent { number }"* ]]; then [ "$n" != 1461 ] || echo 1459; exit 0; fi
+    if [[ "$*" == *"commits(first: 100)"* ]]; then words "$n"; exit 0; fi
     [[ "$*" == *"mergeable baseRefName closingIssuesReferences(first: 50)"* ]] || { echo "fake gh: unexpected query: $*" >&2; exit 3; }
     info "$n" ;;
   *)
@@ -214,7 +223,17 @@ expect_eq "--yes #122" "$(comments 122)" '**Handed off** #1473 by `napes/7f3a21`
 expect_eq "--yes #843" "$(comments 843)" '**Handed off** #1473 by `napes/7f3a21`'
 expect_eq "--yes actuals" "$(cat "$WORK/actuals")" "122 843 1460 --apply"
 
-# 9. A refusal code named twice across the open PRs (#2544): the PRs' numbers go to the check, from a URL
+# 9. A closing keyword in prose: the stop names each, in the body and a commit's message, and nothing is
+#    written, with --yes too; the line of its own ("Closes #1460") passes.
+rm -f "$WORK/comments/"*
+code=0; run --agent napes/7f3a21 --yes 1470 1474 || code=$?
+expect_eq "prose exit" "$code" 1
+expect_eq "prose lines" "$(grep '^  - ' "$WORK/err")" "$(printf '  - #1474: "closed #2525" in the body, line 3, would close #2525\n  - #1474: "fixed #2525" in commit 1'"'"'s message, line 3, would close #2525')"
+grep -q 'a line of its own' "$WORK/err" || fail "the prose stop doesn't say what to do: $(cat "$WORK/err")"
+grep -q -- '-X POST' "$WORK/log" && fail "the prose stop wrote: $(grep -- '-X POST' "$WORK/log")"
+expect_eq "prose output" "$(cat "$WORK/out")" ""
+
+# 10. A refusal code named twice across the open PRs (#2544): the PRs' numbers go to the check, from a URL
 #    too; a clash stops the run before any write, and says which PR takes another code.
 rm -f "$WORK/comments/"*
 code=0; FAKE_REFUSALS_CLASH="R1504 has 2 names: a.b.c (#2623); a.b.d (#1470)" run --agent napes/7f3a21 1470 https://github.com/crutcher/verne/pull/1471 || code=$?
