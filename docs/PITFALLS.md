@@ -404,8 +404,10 @@ a sibling layer, so the rule is what to do before handing off.
   `bun tools/typescript/src/builtins_table.ts` and take its outputs, never either side's. Test an
   operation with its generated `ops::is_<key>(o)` (spec `ops.is_<key>`, `ops.OP_<KEY>`), never
   `o == N`: a number, even a named constant, ends up in the goal's name (`if-o-eq36`), and the
-  predicate's goal is `if-is_colon` (#1766). `builtins.rt`'s `call` chain still has numbers until
-  #1766's last layer.
+  predicate's goal is `if-is_colon` (#1766). An order test takes the constants,
+  `(ops::OP_FIRST <= o) & (o <= ops::OP_FIRSTINDEX)`, whose goal is named after `o` alone. `presubmit
+  --static` runs `bun tools/typescript/src/ops_keys.ts --check`; after a rebase over #1766, `--write`
+  rewrites a branch's numbers and its proofs' `if-o-eqN` names by key.
 - **The spec's `op_of` is shut, so that the table's size never reaches a goal** (#2762). While it was an
   `abbrev`, every goal about `op_of name` let the default tactic unfold the whole table, and each new row
   made those goals dearer, until #2760's 18 rows pushed `sub_index` and `main_read` past the tactic. Now
