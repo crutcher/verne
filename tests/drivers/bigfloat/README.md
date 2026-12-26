@@ -37,6 +37,10 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
     `false`, or the error's kind (`empty`, `premature`, `overflow`, `extra`, `boolempty`, `boolblank`,
     `notbool`, or `digit_B_C` with the base and the first byte of the character Julia shows, in
     decimal); `error` for a width or base Julia has no type or method for.
+  - `f64parse t 0 0` (#2002): `numtext`'s `parse(Float64, text)` (`floats::read_f64`), the text being
+    `t`'s bytes: the value's pattern in hex (a NaN's payload too), or why rc1's `tryparse` gives
+    `nothing`, by `Base.Parsers`' kind: `invalid`, `overflow` or `underflow`. The two zeros only fill the line
+    to the four words a reply needs.
 - **Output:** one line for each operation: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for
   `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0 or of 2^62 and past
   (what `BigFloat`'s `requires` allow), or a shift or decimal exponent that doesn't fit a signed word;
