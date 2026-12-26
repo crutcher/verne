@@ -1,14 +1,21 @@
 # The trajectory console
 
-The page of the trajectory console (#1327): https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA. It
-opens on a compact strip (the milestones' ETAs and figure tiles) above the domain bars, and has no
-prose beyond one folded note on the forecast: other explanations are in hover titles. Time is in
-days: the pace is closed a day, and every ETA is days from the build, with its date in the hover
-title. It shows Verne's ranked queue as Now, Next and Later, each open milestone's ETA inside its
-estimation margin, milestones, pace, plan steps, schedule health, parked upstream reports, and the
-Handoff and Float items ([FLOW.md](../../FLOW.md#handoff)), PRs grouped by stack, with a chip for
-each; neither is in the estimate. Handoff and Float are always counted apart (tiles, the panel's
-counts, each stack's summary): Handoff is mergeable by the agent once triaged, Float is never merged.
+The page of the trajectory console (#1327): https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA. It has
+three tabs, the one shown named in the URL's hash (`#timeline`, `#coverage`, `#decisions`), so a link
+or a reload keeps it; the tab bar stays at the top and is sized for a phone. It has no prose beyond one
+folded note on the forecast: other explanations are in hover titles. Time is in days: every ETA is days
+from the build, with its date in the hover title.
+
+- **Timeline**: each open milestone's finish day inside its estimation margin (below), the summary
+  tiles (when the queue clears, ranked items, estimate coverage, in progress, waiting on you, blocked,
+  parked upstream reports, and Handoff and Float, counted apart: Handoff is mergeable by the agent
+  once triaged, Float is never merged; [FLOW.md](../../FLOW.md#handoff)), and the domain bars.
+- **Coverage**: the Base and stdlib coverage map (below).
+- **Decisions**, its tab showing how many wait: the open `decision` issues (below).
+
+The ranked queue as Now, Next and Later, the milestone list, the close rate, plan steps and schedule
+health were dropped at the maintainer's request (2026-12-26): `schedule.py list` and `schedule.py
+audit` show the queue and the checks.
 
 ## Milestone finish days
 
@@ -36,10 +43,7 @@ on every build, from `schedule.py`'s own code, so the console and the project's 
 - **No forecast**: a milestone with no open issues is *done*; one whose open issues are none of them
   ranked in the queue is *not ranked*.
 
-The queue's rows show each item's Day iteration and its estimates in the hover. Now is today's day
-iteration (and earlier ones), with everything claimed, in review or waiting on a decision; Next is
-tomorrow's; Later the rest, the day after tomorrow's counting as Soon (`bands_by_day`). A tile shows
-the estimate coverage: how many open tasks carry an `Estimate (h)` (and `Layers`, in its hover).
+A tile shows the estimate coverage: how many open tasks carry an `Estimate (h)` (and `Layers`, in its hover).
 `trajectory.json`'s `estimate` holds the room, the medians, the last 7 days, the cone's factors, the
 coverage and the scale, which the page's note reads.
 
@@ -56,7 +60,7 @@ its merged pull requests.
 | Chunk | An issue that is work: not a log, an upstream report or an epic, not closed as not planned, and not a layer (a sub-issue of a non-epic issue) |
 | Done layers | Merged PRs whose title names the chunk or one of its layers as `#N`, or, with none in the title, whose body closes it or names it as "part of", "for" or "of"; at least the closed layers, and at least one for a closed chunk |
 | Layers left | Its open layer sub-issues; with none, an estimate (striped): the domain's mean layers per closed chunk, less those done, at least one |
-| Scheduled | Open chunks in Now, Next or Soon: today's, tomorrow's and the next day's iterations (and claimed work), from `trajectory.py`'s `bands_by_day()`, which the queue's columns read too |
+| Scheduled | Open chunks in Now, Next or Soon: today's, tomorrow's and the next day's iterations (and claimed work), from `trajectory.py`'s `bands_by_day()`: Now is today's day iteration (and earlier ones), with everything claimed, in review or waiting on a decision; Next is tomorrow's; Soon the day after |
 | Pending | Every other open chunk |
 | Unplanned | What the expected size leaves; a volt mark shows the expected size where the plan runs past it |
 
@@ -80,6 +84,18 @@ The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/desi
 `trajectory.py --coverage` reads into `trajectory.json`'s `coverage`. Without `--coverage` the section
 is hidden. Measuring again takes an hour or more and is done when the inventory pages are
 regenerated, not at every plan step.
+
+## Decisions
+
+The **Decisions** tab lists the open issues labelled `decision` (`trajectory.py`'s `decisions_of`):
+first those *waiting on you*, whose latest question has no answer after it, then those *answered, label
+still on*. Each links to its issue, to its latest question and to its latest answer, and shows the
+first line of the question (of the answer, once answered). A question is a comment (or the issue's
+own body) whose first line asks: "**Decision for the maintainer: …**", "**Decision needed: …**",
+"**Decision: …**", one that names a question, or "**Still open for the maintainer …**". An answer's
+first line is "**Decision (maintainer, DATE): …**" or "**Maintainer's answer …**". An issue with no
+question found still counts as waiting, as its label says. The tab's count is the waiting ones, as is
+the Timeline's *Waiting on you* tile.
 
 It reads a `trajectory.json` beside it. `tools/python/trajectory.py` builds that file from the issues
 and the schedule project. Nothing in it is stored in the repository ([docs/PLANNING.md](../../docs/PLANNING.md)).

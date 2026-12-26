@@ -1,6 +1,6 @@
-"""Tests for trajectory.py's pure parts: the close rate, what counts toward it, the forecast from
-schedule.py's room and packing and the milestones' ETAs, the planning log's steps, the queue state, the
-bands by day and the domain view."""
+"""Tests for trajectory.py's pure parts: the forecast from schedule.py's room and packing and the
+milestones' ETAs, the planning log's steps, the open decisions, the queue state, the bands by day, the
+domain view and the coverage map."""
 
 import datetime
 import unittest
@@ -13,52 +13,6 @@ D = datetime.date
 def item(number, layers=(), labels=(), status=None, blockers=()):
     return {"number": number, "layers": [{"done": d} for d in layers], "labels": list(labels), "status": status,
             "blockers": list(blockers)}
-
-
-class CloseRate(unittest.TestCase):
-    def test_days_from_the_first_close(self):
-        closed = [D(2026, 12, 20)] * 2 + [D(2026, 12, 21)] * 8 + [D(2026, 12, 22)] * 11 + [D(2026, 12, 23)] * 2
-        rate = trajectory.close_rate(closed, D(2026, 12, 24))
-        self.assertEqual([d["closed"] for d in rate["days"]], [2, 8, 11, 2])
-        self.assertEqual(rate["days"][0]["date"], "2026-12-20")
-        self.assertEqual(rate["mid"], 35)
-        self.assertEqual((rate["low"], rate["high"]), (14.0, 61.2))
-        self.assertEqual(rate["day"], {"mid": 5.0, "low": 2.0, "high": 8.8})
-
-    def test_today_is_left_out(self):
-        rate = trajectory.close_rate([D(2026, 12, 23), D(2026, 12, 24)], D(2026, 12, 24))
-        self.assertEqual([d["closed"] for d in rate["days"]], [1])
-
-    def test_no_closes(self):
-        rate = trajectory.close_rate([], D(2026, 12, 24))
-        self.assertEqual((rate["mid"], rate["low"], rate["high"]), (0, 0, 0))
-
-
-class QueuedWork(unittest.TestCase):
-    def closed(self, hours, reason="COMPLETED", labels=(), number=5, kind=None):
-        start = datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc)
-        return {"number": number, "stateReason": reason, "labels": [{"name": l} for l in labels],
-                "issueType": {"name": kind, "color": "RED"} if kind else None,
-                "createdAt": start.isoformat().replace("+00:00", "Z"),
-                "closedAt": (start + datetime.timedelta(hours=hours)).isoformat().replace("+00:00", "Z")}
-
-    def test_counts_completed_work_that_waited(self):
-        self.assertTrue(trajectory.queued_work(self.closed(30)))
-
-    def test_leaves_out_same_session_issues(self):
-        self.assertFalse(trajectory.queued_work(self.closed(3)))
-
-    def test_leaves_out_not_planned_upstream_and_logs(self):
-        self.assertFalse(trajectory.queued_work(self.closed(30, reason="NOT_PLANNED")))
-        self.assertFalse(trajectory.queued_work(self.closed(30, labels=("upstream-julia",))))
-        self.assertFalse(trajectory.queued_work(self.closed(30, number=39)))
-
-    def test_reads_the_issue_type_before_the_fallback_lists(self):
-        self.assertFalse(trajectory.queued_work(self.closed(30, kind="Upstream report")))
-        self.assertFalse(trajectory.queued_work(self.closed(30, number=77, kind="Log")))
-        # A type overrides the fallback: #39 typed Task is work, and so is a Bug with a stray label.
-        self.assertTrue(trajectory.queued_work(self.closed(30, number=39, kind="Task")))
-        self.assertTrue(trajectory.queued_work(self.closed(30, labels=("upstream-julia",), kind="Bug")))
 
 
 class Types(unittest.TestCase):
@@ -169,6 +123,38 @@ class PlanSteps(unittest.TestCase):
         steps = trajectory.plan_steps(comments)
         self.assertEqual([(s["n"], s["date"], s["title"], s["lead"]) for s in steps],
                          [(2, "2026-12-25", "re-rank", "Moved M9 up."), (1, "2026-12-24", "first cleanup", "The cleanup.")])
+
+
+class Decisions(unittest.TestCase):
+    URL = "https://github.com/o/r/issues/"
+
+    def issue(self, number, body, *comments):
+        return {"number": number, "title": f"t{number}", "url": f"{self.URL}{number}", "body": body,
+                "createdAt": "2026-12-20T00:00:00Z",
+                "comments": [{"url": f"{self.URL}{number}#c{k}", "createdAt": f"2026-12-2{k}T00:00:00Z", "body": b}
+                             for k, b in comments]}
+
+    def test_the_latest_question_and_whether_an_answer_followed(self):
+        out = trajectory.decisions_of([
+            self.issue(1, "Part of #9.", (1, "**Decision: where state lives**\n\n(A) or (B)?"),
+                       (2, "**Decision (maintainer, 2026-12-22): (A).**"), (3, "**Handed off** #5"),
+                       (4, "**Decision needed: what `===` says**")),
+            self.issue(2, "**Decision for the maintainer: which table?**", (2, "**Maintainer's answer:** the host's")),
+            self.issue(3, "A bug.", (1, "**Layer plan.** With a question at the end."), (2, "More cases."))])
+        self.assertEqual([(d["number"], d["waiting"]) for d in out], [(1, True), (3, True), (2, False)])
+        one, three, two = out
+        self.assertEqual((one["question"]["url"], one["answer"]["url"]), (f"{self.URL}1#c4", f"{self.URL}1#c2"))
+        self.assertEqual(one["question"]["lead"], "Decision needed: what `===` says")
+        self.assertEqual((three["question"]["url"], three["answer"]), (f"{self.URL}3#c1", None))
+        # The body asks and a comment answers: the question is the issue itself, and it no longer waits.
+        self.assertEqual((two["question"]["url"], two["answer"]["url"]), (f"{self.URL}2", f"{self.URL}2#c2"))
+
+    def test_no_question_found_still_waits(self):
+        [d] = trajectory.decisions_of([self.issue(4, "Which one?", (1, "Status."))])
+        self.assertEqual((d["question"], d["answer"], d["waiting"]), (None, None, True))
+
+    def test_a_long_lead_is_cut(self):
+        self.assertEqual(len(trajectory.lead("**Question** " + "x" * 400)), trajectory.LEAD_CHARS)
 
 
 class StateOf(unittest.TestCase):

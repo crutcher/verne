@@ -56,8 +56,9 @@ decision that is the maintainer's.
 2. Read the latest comment on #39, the current state.
 3. Go to `Decisions`.
 
-The trajectory console (https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA) shows the ranked queue as
-Now, Next and Later, with each milestone's ETA and its margin from recent throughput, as of the last plan step. How the plan is
+The trajectory console (https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA) shows, as of the last plan
+step, each milestone's ETA and its margin from recent throughput, the summary counts and the domains
+(Timeline), the Base and stdlib coverage map (Coverage), and the open decisions (Decisions). How the plan is
 kept, the work queue and plan steps: [PLANNING.md](PLANNING.md). The schedule project
 (https://github.com/users/crutcher/projects/4, read with `tools/python/schedule.py list`) holds the order
 to take it in, and the one-day iteration (Day N) that order puts each issue in, filled by each task's

@@ -4,7 +4,7 @@
 Everything here is derived from GitHub: the "Verne schedule" project (rank, Kind, Status, its Day
 iterations, the estimates and actuals), the issues (milestones, labels, blockers, layer sub-issues,
 domains and areas), the "Domain map" issue, the merged pull requests, the planning log (#1340) and the
-close rate. Nothing is stored in the repository (docs/PLANNING.md). A plan step runs this and
+open `decision` issues. Nothing is stored in the repository (docs/PLANNING.md). A plan step runs this and
 republishes the console; between plan steps the console is not refreshed.
 
 The forecast is `schedule.py`'s own: its measured room a day (`capacity`: agent-hours and layers) and
@@ -63,7 +63,6 @@ def upstream_of(issue, labels):
         return (which or ["julia"])[0] if kind == UPSTREAM_TYPE else None
     return which[0] if which else None
 SHOWN_LABELS = ("decision", "epic", "bug", "parsimony", "proof-debt", "findability")
-RATE_DAYS = 14
 
 
 def gh_json(*args):
@@ -115,37 +114,6 @@ def project_items(proj):
         after = page["pageInfo"]["endCursor"]
 
 
-def close_rate(closed, today, days=RATE_DAYS):
-    """Issues closed on each of the last `days` full days (from the first close on, if later), oldest
-    first, and the weekly rate: seven times the median day, with the lower and upper quartile days as
-    its range; `day` holds the same per day (the console shows days). `closed` holds closing dates."""
-    first = min(closed) if closed else today
-    start = max(today - datetime.timedelta(days=days), first)
-    span = [start + datetime.timedelta(days=k) for k in range((today - start).days)]
-    counts = [sum(1 for c in closed if c == d) for d in span]
-    if len(counts) >= 2:
-        q = statistics.quantiles(counts, n=4, method="inclusive")
-        low, high = q[0], q[2]
-    else:
-        low = high = counts[0] if counts else 0
-    week = lambda x: round(7 * x, 1)
-    mid = statistics.median(counts) if counts else 0
-    return {"days": [{"date": d.isoformat(), "closed": n} for d, n in zip(span, counts)],
-            "mid": week(mid), "low": week(low), "high": week(high),
-            "day": {"mid": round(mid, 1), "low": round(low, 1), "high": round(high, 1)}}
-
-
-def queued_work(c):
-    """Whether a closed issue counts toward the close rate: completed, not an upstream report or a
-    log, and open at least a day. Issues filed and closed in one session are smaller than what waits
-    in the queue, and counting them made the whole queue look a week long."""
-    def at(t):
-        return datetime.datetime.fromisoformat(t.replace("Z", "+00:00"))
-    waited = at(c["closedAt"]) - at(c["createdAt"]) >= datetime.timedelta(days=1)
-    return (c.get("stateReason") == "COMPLETED" and waited and not is_log(c)
-            and not upstream_of(c, [l["name"] for l in c["labels"]]))
-
-
 def units(item):
     """How much of the queue an issue is: its open layers, or one if it has none."""
     return max(1, sum(1 for l in item["layers"] if not l["done"]))
@@ -174,7 +142,7 @@ def spread_of(days):
     """The cone's factors from the recent days' agent-hours (`schedule.actual_days`, the last
     `SPREAD_DAYS`): their interquartile range over their median, (third quartile, first quartile), so
     the band is the likely range and not the worst day; (1, 1) with no hours. The days before the
-    first with any hours are left out: the record hadn't started (as in `close_rate`)."""
+    first with any hours are left out: the record hadn't started."""
     days = list(itertools.dropwhile(lambda h: not h, days))
     if len(days) < 2:
         return 1.0, 1.0
@@ -274,6 +242,51 @@ def plan_steps(comments):
         out.append({"n": int(m.group(1)), "date": m.group(2) or c["createdAt"][:10], "title": m.group(3).strip(),
                     "at": c["createdAt"], "url": c["url"], "lead": rest[:400]})
     return sorted(out, key=lambda s: s["n"], reverse=True)
+
+
+# A comment that asks the maintainer a question, by its first line: "**Decision for the maintainer: ...**",
+# "**Decision needed: ...**", "**Decision: ...**", "... with a question at the end", "**Still open for
+# the maintainer ...**". An answer: "**Decision (maintainer, DATE): ...**", "**Maintainer's answer ...**".
+ASKS = re.compile(r"\bquestion|\bdecision(?: for the maintainer| needed)?\s*:|still open for the maintainer", re.I)
+ANSWERS = re.compile(r"\bdecision\s*\(maintainer|maintainer'?s answer", re.I)
+
+
+LEAD_CHARS = 240
+
+
+def first_line(text):
+    return next((line for line in (text or "").splitlines() if line.strip()), "")
+
+
+def lead(text):
+    """A post's first line as plain text, for the console: Markdown's emphasis marks dropped, cut at
+    `LEAD_CHARS`."""
+    line = re.sub(r"\*\*|__", "", first_line(text)).strip()
+    return line if len(line) <= LEAD_CHARS else line[:LEAD_CHARS - 1].rstrip() + "…"
+
+
+def decisions_of(issues):
+    """The console's Decisions tab: each open `decision` issue (`gh issue list --json
+    number,title,url,body,createdAt,comments`) with `question`, its latest comment that asks (`ASKS`,
+    read on the first line; the issue's own body if it asks and no comment does), and `answer`, the
+    latest that answers (`ANSWERS`), each as {"url", "at", "lead"} (`lead`) or None. `waiting` is whether the question is
+    still open: no answer since it (an issue with no question found waits too, as its label says).
+    Waiting issues first, then by the question's time, newest first."""
+    out = []
+    for i in issues:
+        posts = [{"url": i["url"], "at": i.get("createdAt"), "text": i.get("body")}]
+        posts += [{"url": c["url"], "at": c["createdAt"], "text": c.get("body")} for c in i.get("comments") or ()]
+        line = lambda p: first_line(p["text"])
+        asks = [p for p in posts if ASKS.search(line(p)) and not ANSWERS.search(line(p))]
+        answers = [p for p in posts if ANSWERS.search(line(p))]
+        pick = lambda ps: {"url": ps[-1]["url"], "at": ps[-1]["at"], "lead": lead(ps[-1]["text"])} if ps else None
+        question, answer = pick(asks), pick(answers)
+        waiting = not answer or bool(question and (question["at"] or "") > (answer["at"] or ""))
+        out.append({"number": i["number"], "title": i["title"], "url": i["url"], "question": question,
+                    "answer": answer, "waiting": waiting})
+    out.sort(key=lambda d: (d["question"] or {}).get("at") or "", reverse=True)
+    out.sort(key=lambda d: not d["waiting"])
+    return out
 
 
 def state_of(item):
@@ -535,11 +548,6 @@ def build(today=None):
     every = project_items(proj)
     open_items = [i for i in every if i["open"]]
     queue, upstream, parked_issues = queue_of(open_items)
-    since = (today - datetime.timedelta(days=RATE_DAYS)).isoformat()
-    closed = gh_json("issue", "list", "-R", f"{OWNER}/{REPO}", "--state", "closed", "--limit", "3000",
-                     "--search", f"closed:>={since}", "--json", "number,createdAt,closedAt,stateReason,labels,issueType")
-    closed_dates = [datetime.date.fromisoformat(c["closedAt"][:10]) for c in closed if queued_work(c)]
-    rate = close_rate(closed_dates, today)
     # The forecast, as schedule.py makes it: its rows, its measured room, its packing.
     srows_all = schedule.items(proj)
     srows = schedule.scheduled(proj, srows_all)
@@ -562,18 +570,16 @@ def build(today=None):
     doms = domains(fetch_domain_map(), repo_issues(), prs, band,
                    {i["number"]: {"queue": i["queue"], "eta": i["eta"]} for i in queue})
     log = gh_json("issue", "view", str(PLAN_LOG), "-R", f"{OWNER}/{REPO}", "--json", "comments")
-    repo_open = schedule.repo_open_issues()
     project_prs = schedule.project_prs(proj)
-    found = schedule.audit(schedule.items(proj), repo_open, datetime.datetime.now(datetime.timezone.utc),
-                           prs=project_prs, main_at=schedule.main_moved_at())
     waiting = schedule.parked_work([], project_prs, schedule.open_prs())
+    asked = gh_json("issue", "list", "-R", f"{OWNER}/{REPO}", "--label", "decision", "--state", "open",
+                    "--limit", "200", "--json", "number,title,url,body,createdAt,comments")
     milestones = [{"title": m["title"], "open": m["open_issues"], "closed": m["closed_issues"], "due": m.get("due_on"),
                    "description": (m.get("description") or "")[:300]}
                   for m in gh_json("api", f"repos/{OWNER}/{REPO}/milestones?state=all&per_page=100")]
     return {
         "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="minutes"),
         "today": today.isoformat(),
-        "rate": rate,
         "estimate": {**hist, "window": schedule.RATE_DAYS,
                      "budget": list(cap["budget"]) if isinstance(cap, dict) else None,
                      "default": list(cap["default"]) if isinstance(cap, dict) else None,
@@ -597,8 +603,7 @@ def build(today=None):
         "domains": doms,
         "milestones": milestone_etas(sorted(milestones, key=lambda m: (m["title"][0], int(re.sub(r"\D", "", m["title"].split()[0]) or 0))),
                                      queue, hist, ends, planned),
-        "health": {k: {"label": schedule.AUDIT_NAMES[k], "items": [list(x) if isinstance(x, tuple) else x for x in v]}
-                   for k, v in found.items()},
+        "decisions": decisions_of(asked),
     }
 
 
@@ -676,7 +681,7 @@ def main(argv=None):
     room = (f"{e['budget'][0]:g} agent-hours and {e['budget'][1]:g} layers a day" if e["budget"]
             else f"{e['per_iteration']} tasks a day")
     print(f"{path}: {len(data['queue'])} queued, {sum(len(v) for v in data['upstream'].values())} upstream, "
-          f"{len(data['steps'])} plan steps, room {room}, cone x{e['factors'][1]}..x{e['factors'][0]}, "
+          f"{len(data['steps'])} plan steps, {sum(d['waiting'] for d in data['decisions'])} decisions waiting, room {room}, cone x{e['factors'][1]}..x{e['factors'][0]}, "
           f"queue clears day {e['clears'] and e['clears']['days_mid']}; estimates on "
           f"{e['coverage']['hours']}/{e['coverage']['tasks']} tasks (hours), {e['coverage']['layers']} (layers)")
     if cov is not None:
