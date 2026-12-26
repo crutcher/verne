@@ -181,6 +181,48 @@ export function genStrArg(c: Choices): bigint {
   return BigInt(`0x3${hex([...bs, ...Array(Math.max(0, 4 - bs.length)).fill(0)])}`);
 }
 
+/** A `parse` line's function (#2612): `parse` (0) or `tryparse` (1). */
+export const genParseTried: Generator = (c) => c.draw(1);
+
+/** A `parse` line's type, by its index in eval.jl's PARSE_TYPES: Int64, Bool, then UInt8 to UInt128. */
+export const genParseType: Generator = (c) => c.draw(10);
+
+/**
+ * The pieces a `parse` line's text is made of: digits and letters (in some base or none), signs, the
+ * prefixes, `true` and `false`, ASCII and wider white space (U+00A0, U+0085, U+2028, U+3000), and
+ * characters that are neither (`é`, `_`, `.`, U+200B).
+ */
+const PARSE_PIECES: number[][] = [
+  "0", "1", "2", "5", "7", "9", "a", "f", "F", "z", "x", "o", "b", "+", "-", " ", "\t", "\n", "\u00a0", "\u0085",
+  "\u2028", "\u3000", "\u200b", "\u00e9", "_", ".", "0x", "0o", "0b", "true", "false",
+].map(utf8);
+
+/**
+ * A `parse` line's text, as `str_arg` reads it (kind 2, a `String`; sometimes kind 5, the whole of it as a
+ * `SubString`): pieces; or a type's bound (2^k, 2^k - 1, 2^k + 1 for the widths), signed sometimes,
+ * spaced sometimes, in decimal or hex; or a long run of digits, to reach past 128 bits.
+ */
+export function genParseText(c: Choices): bigint {
+  let bs: number[] = [];
+  const k = c.draw(4);
+  if (k <= 1n) {
+    for (let i = at([0n, 1n, 2n, 2n, 3n, 4n, 6n, 9n], c.draw(7)); i > 0n; i--) bs.push(...at(PARSE_PIECES, c.draw(BigInt(PARSE_PIECES.length) - 1n)));
+  } else if (k <= 3n) {
+    const e = at([7n, 8n, 15n, 16n, 31n, 32n, 63n, 64n, 127n, 128n], c.draw(9));
+    const n = (1n << e) + c.draw(2) - 1n;
+    const hexed = c.draw(3) === 0n;
+    const sign = at(["", "", "-", "+"], c.draw(3));
+    const pad = at(["", "", " ", "\t"], c.draw(3));
+    bs = utf8(`${pad}${sign}${hexed ? "0x" + n.toString(16) : n.toString()}${pad}`);
+  } else {
+    const digits: string[] = [];
+    for (let i = c.draw(44) + 1n; i > 0n; i--) digits.push(String(c.draw(9)));
+    bs = utf8(at(["", "-", "0x", "0b"], c.draw(3)) + digits.join(""));
+  }
+  if (c.draw(4) === 0n) return BigInt(`0x5${word16(1n)}${word16(BigInt(bs.length))}${hex(bs)}`);
+  return BigInt(`0x2${hex(bs)}`);
+}
+
 /**
  * A function of a `seq` line (#2057), by its index in eval.jl's SEQ_NAMES: `length`, `getindex`, `first`,
  * `last`, `iterate`, `lastindex`, `firstindex`.
@@ -201,6 +243,9 @@ export const GENERATORS: Record<string, Generator> = {
   sname: genStrName,
   sarity: genStrArity,
   sarg: genStrArg,
+  ptried: genParseTried,
+  ptype: genParseType,
+  ptext: genParseText,
 };
 
 export const CRATE: Crate = {
@@ -213,5 +258,6 @@ export const CRATE: Crate = {
     floatlit: ["floatlit"],
     intr: ["intrinsic", "f64any", "f64any", "f64any"],
     str: ["sname", "sarity", "sarg", "sarg", "sarg"],
+    parse: ["ptried", "ptype", "ptext"],
   },
 };
