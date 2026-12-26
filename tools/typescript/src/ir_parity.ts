@@ -43,7 +43,7 @@ export const CORPUS: Record<string, string[]> = {
   indexing: [
     "a = (1, 2)\na[2]", "a = (1, 2)\na[end]", "a[i] = v", "a[i, j] = f(v)", "a[i, end] = f(v)", "a[begin] = v", "a[f(end)] = v",
     "a[b[end]] = v", "a[i] += v", "a[f(i), 2] += v", "f()[1] *= 2", "a[end] -= 1", "a[i, end] ^= -1",
-    "a[i, s...] = v", "a[f(i), s..., end] = v", "a[1, s..., end, t...] = v", "a[i, s...] += v", "f()[s..., g()] -= v",
+    "a[i, s...] = v", "a[f(i), s..., end] = v", "a[1, s..., end, t...] = v", "a[i, s...] += v", "f()[s..., g()] -= v", "a[i] = b[j] = f(x)", "a[i] = x = 1",
   ],
   "if/while": [
     "x = 1\nif x < 2\n print(1)\nend", "x = 1\nif x < 2\n print(1)\nelse\n print(2)\nend", "x = 1\nx < 2 ? 3 : 4", "x = true\nx && print(1)",

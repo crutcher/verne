@@ -124,8 +124,15 @@ indices so, then `a` unless it `stays` (`#u0`), and its `Base.getindex` is the s
 (`a[i, s...] = v` is `(ssa #u1 i (ssa #u2 s (ssa #rhs v (seq (call Core._apply_iterate Base.setindex!
 (call Core.tuple a #rhs #u1) #u2) #rhs))))`.)
 
-Not yet (`bad`): a keyword index, a value that is itself an assignment (a chain, which
-JuliaLowering evaluates before every left side), and an `end` that the replacement doesn't reach
+A chain whose first left side is an index, `a[i] = b[j] = v` (`chain_of`), is JuliaLowering's
+`expand_assignment` of a chain: the last value first, bound to `#chain` unless it is a name, which each
+left side then reads again; then each left side assigned it, the innermost first (`set_of`, or `assign`
+for a name; any other left side `bad`); then the value, read again. A chain whose first left side is a
+name still nests, `x = (a[end] = v)`: the same but where an inner index names `end` or `begin` (rc1 reads
+`v` before `a` there) or a name is read again; doing it exactly needs `eq_of`'s name clause, which the M4
+proofs (`proofs/Front.antt`) reduce by `refl` (#2090).
+
+Not yet (`bad`): a keyword index, and an `end` that the replacement doesn't reach
 (in an assignment, a scope block, a loop or a function, or in the body of an inner indexed assignment).
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level

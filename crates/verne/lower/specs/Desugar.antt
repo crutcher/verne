@@ -2012,9 +2012,8 @@ const_of d other = bad
 --   they are;
 -- - then `v`, bound to `set_rhs`;
 -- - then the call: `a`, unless it is bound, and the indices, as its arguments.
--- With a splatted index the indices are bound first (`set_splat`, below). Not yet (`bad`): a keyword
--- index, and a value that is itself an assignment (a chain, which JuliaLowering evaluates first of all).
--- `a[i] op= v` is below (`upd_of`).
+-- With a splatted index the indices are bound first (`set_splat`, below); a chain, `a[i] = l = v`, evaluates
+-- `v` first of all (`chain_of`, below). Not yet (`bad`): a keyword index. `a[i] op= v` is below (`upd_of`).
 
 abbrev pub set_arr : List ℕ
 set_arr = bytes "#arr"
@@ -2266,13 +2265,51 @@ abbrev pub upd_of : (Expr → Core) → List ℕ → List Expr → Expr → Core
 upd_of d t [] r = bad
 upd_of d t (a ∷ is) r = cond (kw_index is) bad (cond (any_splat is) (splat_update d t a is r) (index_update d t a is r))
 
+-- ---- Chains with an indexed left side (#2090)
+--
+-- `l₁ = l₂ = … = r` with `l₁` an index is JuliaLowering's `expand_assignment` of a chain: `r` first, bound to
+-- `#chain` unless it is a name, which each left side then reads again; then each left side assigned it,
+-- the innermost first (`set_of` for an index, `assign` for a name; any other left side `bad`); then its
+-- value, read again. A chain whose first left side is a name still nests (`x = (a[i] = v)`), which is the
+-- same but where an inner index names `end` (its `a` is then read before `r`) or a name is read again.
+
+abbrev pub chain_name : List ℕ
+chain_name = bytes "#chain"
+
+-- The left sides past the first, the innermost first, with their spans; and the last value.
+abbrev pub chain_rest : Expr → List (Expr × Span) × Expr
+chain_rest (e_app (e_app (e_head h sp) l) v) = cond (same_head h (HeadToken Eq))
+  ((chain_rest v).0 ++ ((l, sp) ∷ []), (chain_rest v).1) ([], e_app (e_app (e_head h sp) l) v)
+chain_rest other = ([], other)
+
+-- What each left side is assigned: the name `r`, read again, or `#chain`.
+abbrev pub chain_read : Expr → Core
+chain_read (e_sym x sp) = ref x
+chain_read other = ssa_ref chain_name
+
+-- One left side assigned `c`.
+abbrev pub chain_one : (Expr → Core) → Expr → Span → Core → Core
+chain_one d (e_sym x xsp) sp c = assign x sp c
+chain_one d l sp c = cond (doc_root Ref l) (set_of d (spine l).1 c) bad
+
+-- The left sides, the innermost first, each assigned the read of `r`; then that read, the value.
+abbrev pub chain_sets : (Expr → Core) → List (Expr × Span) → Expr → Core
+chain_sets d [] r = chain_read r
+chain_sets d (p ∷ ps) r = seq (chain_one d p.0 p.1 (chain_read r)) (chain_sets d ps r)
+
+-- `l = v`, `l` an index and `v` an assignment, at `sp`.
+abbrev pub chain_of : (Expr → Core) → Span → Expr → Expr → Core
+chain_of d sp l v = cond (is_sym (chain_rest v).1)
+  (chain_sets d ((chain_rest v).0 ++ ((l, sp) ∷ [])) (chain_rest v).1)
+  (ssa_let chain_name (d (chain_rest v).1) (chain_sets d ((chain_rest v).0 ++ ((l, sp) ∷ [])) (chain_rest v).1))
+
 -- `x = v`; `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
 -- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x _ ∷ v ∷ []) = assign x sp (d v)
 eq_of d h sp (l ∷ v ∷ []) = cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
   (cond (is_where l) (def_where d (Span.start sp) l (d v))
-  (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) bad (set_of d (spine l).1 (d v)))
+  (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) (chain_of d sp l v) (set_of d (spine l).1 (d v)))
   (cond (is_getter (d l)) (setter (d l) (d v))
     (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))))
 eq_of d h sp args = generic d h args
