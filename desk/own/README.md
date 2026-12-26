@@ -123,7 +123,7 @@ In the resulting table, `previous` is the historical classification and
 the observation. A dash means no comparison. Streams are byte strings.
 For untouched Julia runs the yardstick stores stderr as decoded text.
 Exclude the uncaught error diagnostic at the yardstick's load-error marker,
-keeping warnings before it. The image supplies the exception name. Direct
+keeping warnings before it. The image can supply a missing exception name. Direct
 Julia supplies the status and output. These checks cannot compare arbitrary
 returned values or certify the exporter.
 
@@ -228,3 +228,38 @@ in the proof of the new fold. There is no separate handwritten AnTT lemma.
 The main changes are in `gen/folds.ts` and `gen/quote.ts`. The fold proof
 changes in the generated `src/Folds.antt` under the project printed by the
 generator.
+
+## Measuring inside the machine
+
+At `0ae55d267` (stage `union`) the right fold replaces the recursive
+construction of `Types.union_of`. Its two measure lines count in the
+loop column. For a second view of cost, use the following commands with
+that driver's step and view.
+
+```sh
+nice -n 19 bun desk/own/counter.ts --clock
+nice -n 19 bun desk/own/native.ts union >"$W/union-clock"
+PROGRAMS=C135,C151,D0241,D0438,D0509,D0822,D0018,U002,C091 PREFIX=650 \
+    nice -n 19 bun desk/own/native.ts union >"$W/union-clock650"
+```
+
+These give `NATIVE.tsv` and `NATIVE_LONG.tsv`. The clock instrument is
+an unproved copy. Each replay must give the plain driver's transcript.
+It times just the call to the native, including declines. It also times
+the enclosing driver calls, one per move and one per observation. Divide
+the sum over native slots by the sum for `driver`. These elapsed times
+include descheduling and instrument overhead. Use them only to distinguish
+broad costs. In particular, a timer can cost more than a short call.
+
+The comparison now extracts the exception name from a direct diagnostic
+when it begins with a type ending in `Error` or `Exception`. For a plain
+message the corresponding kind column in `ANSWERS.tsv` says `image`.
+This table compares each eligible reference with the image and the two
+untouched runs, even when the proved driver times out. A difference in
+exception fields can change the judge's verdict even if the observed
+type and streams match.
+
+Stage `closed` is `e11b6febd`. Here `instant` recognizes two new cases,
+a closed lambda and a closed literal. In the counter, an owner marker
+on the operand must be skipped for this test as well as on ordinary
+operands. The change in the proof of `closedE` counts one edited line.

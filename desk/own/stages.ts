@@ -21,6 +21,7 @@ function law(spec:string):number{
 function loops(names:string){
   if(!names)return 0
   return names.split(" ").reduce((total,name)=>{
+    if(name.endsWith("-size"))return total+count(inv.split("abbrev pub "+name+" {")[1].split("\n\n")[0])
     const source=inv.split("abbrev pub "+name+" {")[1]
     if(!source)throw Error(name)
     return total+count(source.split("\n\n")[0])
@@ -40,7 +41,7 @@ const stages=[
   ["values","Types.same_val","Names:45"],
   ["join","Lists.join","Append:1:27","append rebuild"],
   ["locals","variable access","Local:1:41","slot"],
-  ["combo","application and closed terms","Sound:167"],
+  ["combo","application and closed terms","Sound:169"],
   ["marks","Types.same_ty on prefixes","Shapes:1:43+Vars:49"],
   ["contains","Types.has_ty","Shapes:44:68","contains_ty"],
   ["alike","Types.alike","Shapes:69:80"],
@@ -66,11 +67,13 @@ const stages=[
   ["below","share closed subtyping operators"],
   ["standard","List append in the standard library","Append:29"],
   ["kinds","Choice.another on singleton type objects","gen/Another:70:84+gen/Another:91:93+gen/Filter:18:19+gen/Filter:54:55+gen/Sift:64:68+gen/Sift:73:73"],
-  ["atomic","immediate operands","Sound:31:79+machine/Cache:28:52"],
-  ["seek","walk consecutive split arms","Sound:146:156","seek"],
+  ["atomic","immediate operands","Sound:31:44+Sound:47:81+machine/Cache:28:52"],
+  ["seek","walk consecutive split arms","Sound:148:158","seek"],
   ["table","index the declaration kinds in each scan","machine/Kinds","index_kinds"],
-  ["sequence","immediate sequence results","Sound:80:90"],
+  ["sequence","immediate sequence results","Sound:82:92"],
   ["ways","delay alternative answers"],
+  ["union","Types.union_of","Unions","collapse-size"],
+  ["closed","immediate closed lambdas and literals","Sound:45:46+Sound:182:182"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))
