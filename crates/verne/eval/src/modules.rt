@@ -1,6 +1,6 @@
 //! Modules as values (#2352): a module's globals read by name, and the builtins that reflect on a module,
 //! `getproperty`, `getglobal`, `isdefined`, `isdefinedglobal`, `isconst`, `parentmodule`, `nameof` and
-//! `fullname`, on Main's bindings (`specs/Modules.antt`).
+//! `fullname`, on Main's bindings and on the modules the program made (#2353; `specs/Modules.antt`).
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use core::marker::Model;
@@ -8,10 +8,12 @@ use crate::builtins;
 use crate::eval::{base_name, named_module};
 use crate::eval_ir::core_name;
 use crate::ops;
-use crate::process::{assign_error, find, held, BindingKind, Global};
+use crate::process::{find, held, BindingKind, Global, UserModule};
 use lexer::scan::same;
 
 ghost { use Rattle.eval.specs.Modules as md };
+ghost { from std.List use map };
+ghost { from Rattle.base.specs use symbol };
 
 /// Whether Base has no name `n` (`md.base_lacks`, #2525).
 fn base_lacks(n: &[u8]) -> bool
@@ -76,9 +78,32 @@ fn core_get(n: &[u8]) -> Outcome
     }
 }
 
-/// Module `k`'s global `n` (`md.module_get`).
-pub fn module_get(k: u32, n: &[u8], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.module_get k n.now gs.now }
+/// An outcome of Main's read as a user module's whose printed name is `s` (`md.in_module`, #2353): an
+/// `UndefVarError` names the module.
+fn in_module(s: &[u8], o: Outcome) -> Outcome
+    ensures { result ≡ md.in_module s.now o }
+{
+    match o {
+        Outcome::Thrown(Exception::UndefVarError(x, VarScope::Main)) => {
+            Outcome::Thrown(Exception::UndefVarError(x, VarScope::Module(Box::new(s.to_vec()), false)))
+        }
+        Outcome::Thrown(Exception::UndefVarError(x, VarScope::Declared)) => {
+            Outcome::Thrown(Exception::UndefVarError(x, VarScope::Module(Box::new(s.to_vec()), true)))
+        }
+        o => o,
+    }
+}
+
+/// A user module's global `n`, read as Main's are (`md.user_read`, #2353).
+fn user_read(m: &UserModule, n: &[u8]) -> Outcome
+    ensures { result ≡ md.user_read m.now n.now }
+{
+    in_module(&m.shown, main_read(n, &m.globals))
+}
+
+/// Module `k`'s global `n` (`md.module_get`), Main's bindings being `gs` and the user modules `us`.
+pub fn module_get(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.module_get k n.now gs.now us.now }
 {
     if k == 0 {
         main_read(n, gs)
@@ -87,7 +112,12 @@ pub fn module_get(k: u32, n: &[u8], gs: &[Global]) -> Outcome
     } else if k == 2 {
         core_get(n)
     } else {
-        Outcome::Thrown(Exception::Unsupported)
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            user_read(&us[j], n)
+        } else {
+            Outcome::Thrown(Exception::Refused(4004))
+        }
     }
 }
 
@@ -127,10 +157,19 @@ fn main_defined(n: &[u8], gs: &[Global]) -> Outcome
 }
 
 /// `isdefined(M, :n)` for module `k` (`md.module_defined`).
-fn module_defined(k: u32, n: &[u8], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.module_defined k n.now gs.now }
+fn module_defined(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.module_defined k n.now gs.now us.now }
 {
-    if k == 0 { main_defined(n, gs) } else { sure(module_get(k, n, gs)) }
+    if k == 0 {
+        return main_defined(n, gs);
+    }
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return main_defined(n, &us[j].globals);
+        }
+    }
+    sure(module_get(k, n, gs, us))
 }
 
 /// `isconst(Main, :n)` (`md.main_const`).
@@ -146,10 +185,19 @@ fn main_const(n: &[u8], gs: &[Global]) -> Outcome
 }
 
 /// `isconst(M, :n)` for module `k` (`md.module_const`).
-fn module_const(k: u32, n: &[u8], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.module_const k n.now gs.now }
+fn module_const(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.module_const k n.now gs.now us.now }
 {
-    if k == 0 { main_const(n, gs) } else { sure(module_get(k, n, gs)) }
+    if k == 0 {
+        return main_const(n, gs);
+    }
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return main_const(n, &us[j].globals);
+        }
+    }
+    sure(module_get(k, n, gs, us))
 }
 
 /// Whether `k` is one of the operations on modules alone (`md.module_op`).
@@ -188,21 +236,21 @@ fn type_error_in(nm: &[u8], e: &[u8], v: &Value) -> Outcome
 }
 
 /// `getproperty(M, :x)` (`md.getproperty_m`).
-fn getproperty_m(vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.getproperty_m vs.now gs.now }
+fn getproperty_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.getproperty_m vs.now gs.now us.now }
 {
     if vs.len() != 2 {
         return Outcome::Thrown(Exception::Unsupported);
     }
     match (&vs[0], &vs[1]) {
-        (Value::Module(k, _), Value::Symbol(x)) => module_get(*k, x, gs),
+        (Value::Module(k, _), Value::Symbol(x)) => module_get(*k, x, gs, us),
         _ => Outcome::Thrown(Exception::Unsupported),
     }
 }
 
 /// `getglobal(M, :x)` (`md.getglobal_m`).
-fn getglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.getglobal_m vs.now gs.now }
+fn getglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.getglobal_m vs.now gs.now us.now }
 {
     if vs.len() < 2 {
         return builtins::arity_thrown(b"getglobal", true, 2);
@@ -215,7 +263,7 @@ fn getglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
-            Value::Symbol(x) => module_get(*k, x, gs),
+            Value::Symbol(x) => module_get(*k, x, gs, us),
             w => type_error_in(b"getglobal", b"Symbol", w),
         },
         v => type_error_in(b"getglobal", b"Module", v),
@@ -223,8 +271,8 @@ fn getglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
 }
 
 /// `isdefined(M, :x)` (`md.isdefined_m`).
-fn isdefined_m(vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.isdefined_m vs.now gs.now }
+fn isdefined_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.isdefined_m vs.now gs.now us.now }
 {
     if vs.len() < 2 {
         return builtins::arity_thrown(b"isdefined", true, 2);
@@ -237,7 +285,7 @@ fn isdefined_m(vs: &[Value], gs: &[Global]) -> Outcome
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
-            Value::Symbol(x) => module_defined(*k, x, gs),
+            Value::Symbol(x) => module_defined(*k, x, gs, us),
             w => type_error_in(b"isdefined", b"Symbol", w),
         },
         _ => Outcome::Thrown(Exception::Unsupported),
@@ -245,8 +293,8 @@ fn isdefined_m(vs: &[Value], gs: &[Global]) -> Outcome
 }
 
 /// `isdefinedglobal(M, :x)` (`md.isdefinedglobal_m`).
-fn isdefinedglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.isdefinedglobal_m vs.now gs.now }
+fn isdefinedglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.isdefinedglobal_m vs.now gs.now us.now }
 {
     if vs.len() < 2 {
         return builtins::arity_thrown(b"isdefined", true, 2);
@@ -259,7 +307,7 @@ fn isdefinedglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
-            Value::Symbol(x) => module_defined(*k, x, gs),
+            Value::Symbol(x) => module_defined(*k, x, gs, us),
             w => type_error_in(b"isdefined", b"Symbol", w),
         },
         v => type_error_in(b"isdefined", b"Module", v),
@@ -267,14 +315,14 @@ fn isdefinedglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
 }
 
 /// `isconst(M, :x)` (`md.isconst_m`).
-fn isconst_m(vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.isconst_m vs.now gs.now }
+fn isconst_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.isconst_m vs.now gs.now us.now }
 {
     if vs.len() != 2 {
         return Outcome::Thrown(Exception::Unsupported);
     }
     match (&vs[0], &vs[1]) {
-        (Value::Module(k, _), Value::Symbol(x)) => module_const(*k, x, gs),
+        (Value::Module(k, _), Value::Symbol(x)) => module_const(*k, x, gs, us),
         _ => Outcome::Thrown(Exception::Unsupported),
     }
 }
@@ -286,49 +334,107 @@ fn made(k: u32) -> bool
     (k == 0) | (k == 1) | (k == 2)
 }
 
+/// `parentmodule(M)`, `nameof(M)` and `fullname(M)` of a module Verne makes, by `which` 0, 1 and 2
+/// (`md.about_m`).
+fn about_m(which: u8, k: u32, n: &[u8]) -> Outcome
+    ensures { result ≡ md.about_m which k n.now }
+{
+    if which == 0 {
+        if k == 2 { Outcome::Ok(base::values::core_module()) } else { Outcome::Ok(base::values::main_module()) }
+    } else if which == 1 {
+        Outcome::Ok(Value::Symbol(Box::new(n.to_vec())))
+    } else {
+        let mut out: Vec<Value> = Vec::new();
+        out.push(Value::Symbol(Box::new(n.to_vec())));
+        Outcome::Ok(Value::Tuple(out))
+    }
+}
+
+/// A user module's parent as a value (`md.parent_value`, #2353).
+fn parent_value(k: u32, us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.parent_value k us.now }
+{
+    if k == 0 {
+        return Outcome::Ok(base::values::main_module());
+    }
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return Outcome::Ok(Value::Module(k, Box::new(us[j].shown.to_vec())));
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4005))
+}
+
+/// Names as symbols (`map symbol`).
+fn symbols(xs: &[Vec<u8>]) -> Vec<Value>
+    ensures { result ≡ map symbol xs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    for x in xs {
+        out.push(Value::Symbol(Box::new(x.to_vec())));
+    }
+    out
+}
+
+/// What `which` asks of a user module (`md.about_user`, #2353): its parent, its name, its full name.
+fn about_user(which: u8, m: &UserModule, us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.about_user which m.now us.now }
+{
+    if which == 0 {
+        parent_value(m.parent, us)
+    } else if which == 1 {
+        Outcome::Ok(Value::Symbol(Box::new(m.name.to_vec())))
+    } else {
+        Outcome::Ok(Value::Tuple(symbols(&m.full)))
+    }
+}
+
 /// `parentmodule(M)`, `nameof(M)` and `fullname(M)`, by `which` 0, 1 and 2 (`md.about`).
-fn about(which: u8, vs: &[Value]) -> Outcome
-    ensures { result ≡ md.about which vs.now }
+fn about(which: u8, vs: &[Value], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.about which vs.now us.now }
 {
     if vs.len() != 1 {
         return Outcome::Thrown(Exception::Unsupported);
     }
     match &vs[0] {
         Value::Module(k, n) => {
-            if !made(*k) {
-                return Outcome::Thrown(Exception::Unsupported);
+            if made(*k) {
+                return about_m(which, *k, n);
             }
-            if which == 0 {
-                if *k == 2 { Outcome::Ok(base::values::core_module()) } else { Outcome::Ok(base::values::main_module()) }
-            } else if which == 1 {
-                Outcome::Ok(Value::Symbol(Box::new(n.as_ref().clone())))
-            } else {
-                let mut out: Vec<Value> = Vec::new();
-                out.push(Value::Symbol(Box::new(n.as_ref().clone())));
-                Outcome::Ok(Value::Tuple(out))
+            if *k >= 3 {
+                let j = (*k - 3) as usize;
+                if j < us.len() {
+                    return about_user(which, &us[j], us);
+                }
             }
+            Outcome::Thrown(Exception::Refused(4006))
         }
         _ => Outcome::Thrown(Exception::Unsupported),
     }
 }
 
-/// An implicit import's error, assigned through Main (`md.import_error`, #2525).
-fn import_error(n: &[u8]) -> Exception
-    ensures { result ≡ md.import_error n.now }
+/// An implicit import's error, assigned through module `nm` (`md.import_error`, #2525).
+fn import_error(nm: &[u8], n: &[u8]) -> Exception
+    ensures { result ≡ md.import_error nm.now n.now }
 {
-    let mut m: Vec<u8> = b"cannot assign a value to imported variable Base.".to_vec();
-    m.extend_from_slice(n);
-    m.extend_from_slice(b" from module Main");
+    let mut m: Vec<u8> = Vec::new();
+    base::print::append(&mut m, b"cannot assign a value to imported variable Base.");
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b" from module ");
+    base::print::append(&mut m, nm);
     Exception::ErrorException(m)
 }
 
 /// `absent_error`'s first line (`md.absent_head`).
-fn absent_head(n: &[u8]) -> Vec<u8>
-    ensures { result ≡ md.absent_head n.now }
+fn absent_head(nm: &[u8], n: &[u8]) -> Vec<u8>
+    ensures { result ≡ md.absent_head nm.now n.now }
 {
-    let mut m: Vec<u8> = b"Global Main.".to_vec();
-    m.extend_from_slice(n);
-    m.extend_from_slice(b" does not exist and cannot be assigned.");
+    let mut m: Vec<u8> = b"Global ".to_vec();
+    base::print::append(&mut m, nm);
+    base::print::append(&mut m, b".");
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b" does not exist and cannot be assigned.");
     m
 }
 
@@ -342,69 +448,99 @@ fn absent_note() -> Vec<u8>
 }
 
 /// `absent_error`'s hint (`md.absent_hint`).
-fn absent_hint(n: &[u8]) -> Vec<u8>
-    ensures { result ≡ md.absent_hint n.now }
+fn absent_hint(nm: &[u8], n: &[u8]) -> Vec<u8>
+    ensures { result ≡ md.absent_hint nm.now n.now }
 {
-    let mut m: Vec<u8> = b"Hint: Declare it using `global ".to_vec();
-    m.extend_from_slice(n);
-    m.extend_from_slice(b"` inside `Main` before attempting assignment.");
+    let mut m: Vec<u8> = Vec::new();
+    base::print::append(&mut m, b"Hint: Declare it using `global ");
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b"` inside `");
+    base::print::append(&mut m, nm);
+    base::print::append(&mut m, b"` before attempting assignment.");
     m
 }
 
-/// A name Main holds no binding for, assigned through Main (`md.absent_error`, #2525).
-fn absent_error(n: &[u8]) -> Exception
-    ensures { result ≡ md.absent_error n.now }
+/// A name module `nm` holds no binding for, assigned through it (`md.absent_error`, #2525).
+fn absent_error(nm: &[u8], n: &[u8]) -> Exception
+    ensures { result ≡ md.absent_error nm.now n.now }
 {
-    let mut m = absent_head(n);
+    let mut m = absent_head(nm, n);
     m.push(10);
     let note = absent_note();
     m.extend_from_slice(&note);
-    let hint = absent_hint(n);
+    let hint = absent_hint(nm, n);
     m.extend_from_slice(&hint);
     Exception::ErrorException(m)
 }
 
-/// Why a name Main holds no binding for can't be assigned through Main (`md.unbound_blocks`, #2525).
-fn unbound_blocks(n: &[u8]) -> Exception
-    ensures { result ≡ md.unbound_blocks n.now }
+/// A constant's error, assigned through module `nm` (`md.const_assign`).
+fn const_assign(nm: &[u8], n: &[u8]) -> Exception
+    ensures { result ≡ md.const_assign nm.now n.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    base::print::append(&mut m, b"invalid assignment to constant ");
+    base::print::append(&mut m, nm);
+    base::print::append(&mut m, b".");
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b". This redefinition may be permitted using the `const` keyword.");
+    Exception::ErrorException(m)
+}
+
+/// Why a name module `nm` holds no binding for can't be assigned through it (`md.unbound_blocks`, #2525).
+fn unbound_blocks(nm: &[u8], n: &[u8]) -> Exception
+    ensures { result ≡ md.unbound_blocks nm.now n.now }
 {
     match base_name(n) {
-        Outcome::Ok(_) => import_error(n),
-        Outcome::Thrown(Exception::UndefVarError(_, _)) => absent_error(n),
+        Outcome::Ok(_) => import_error(nm, n),
+        Outcome::Thrown(Exception::UndefVarError(_, _)) => absent_error(nm, n),
         Outcome::Thrown(_) => Exception::Refused(4003),
     }
 }
 
-/// Why Main's global `n` can't be assigned through Main (`md.main_blocks`).
-fn main_blocks(n: &[u8], gs: &[Global]) -> Option<Exception>
-    ensures { result ≡ md.main_blocks n.now gs.now }
+/// Why global `n` of module `nm`, its bindings being `gs`, can't be assigned through the module
+/// (`md.binding_blocks`).
+fn binding_blocks(nm: &[u8], n: &[u8], gs: &[Global]) -> Option<Exception>
+    ensures { result ≡ md.binding_blocks nm.now n.now gs.now }
 {
     match find(gs, n) {
         Some(BindingKind::Assigned(_)) => None,
         Some(BindingKind::Declared) => None,
-        Some(BindingKind::Constant(v)) => Some(assign_error(n, &Some(BindingKind::Constant(v)))),
-        Some(BindingKind::Imported) => Some(import_error(n)),
+        Some(BindingKind::Constant(_)) => Some(const_assign(nm, n)),
+        Some(BindingKind::Imported) => Some(import_error(nm, n)),
         Some(BindingKind::Typed(_, _)) => Some(Exception::Unsupported),
-        None => Some(unbound_blocks(n)),
+        None => Some(unbound_blocks(nm, n)),
     }
 }
 
-/// Assigning module `k`'s global `n` to `v`: `v`, or why it can't be (`md.set_out`).
-fn set_out(k: u32, n: &[u8], v: &Value, gs: &[Global]) -> Outcome
-    ensures { result ≡ md.set_out k n.now v.now gs.now }
+/// Why module `k`'s global `n` can't be assigned through it (`md.module_blocks`).
+fn module_blocks(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Option<Exception>
+    ensures { result ≡ md.module_blocks k n.now gs.now us.now }
 {
-    if k != 0 {
-        return Outcome::Thrown(Exception::Unsupported);
+    if k == 0 {
+        return binding_blocks(b"Main", n, gs);
     }
-    match main_blocks(n, gs) {
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return binding_blocks(&us[j].name, n, &us[j].globals);
+        }
+    }
+    Some(Exception::Refused(4007))
+}
+
+/// Assigning module `k`'s global `n` to `v`: `v`, or why it can't be (`md.set_out`).
+fn set_out(k: u32, n: &[u8], v: &Value, gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.set_out k n.now v.now gs.now us.now }
+{
+    match module_blocks(k, n, gs, us) {
         Some(e) => Outcome::Thrown(e),
         None => Outcome::Ok(v.clone()),
     }
 }
 
 /// `setglobal!(M, :x, v)` (`md.setglobal_m`).
-fn setglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.setglobal_m vs.now gs.now }
+fn setglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.setglobal_m vs.now gs.now us.now }
 {
     if vs.len() < 3 {
         return builtins::arity_thrown(b"setglobal!", true, 3);
@@ -417,7 +553,7 @@ fn setglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
-            Value::Symbol(x) => set_out(*k, x, &vs[2], gs),
+            Value::Symbol(x) => set_out(*k, x, &vs[2], gs, us),
             w => type_error_in(b"setglobal!", b"Symbol", w),
         },
         v => type_error_in(b"setglobal!", b"Module", v),
@@ -425,21 +561,22 @@ fn setglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
 }
 
 /// `setproperty!(M, :x, v)` (`md.setproperty_m`).
-fn setproperty_m(vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.setproperty_m vs.now gs.now }
+fn setproperty_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.setproperty_m vs.now gs.now us.now }
 {
     if vs.len() != 3 {
         return Outcome::Thrown(Exception::Unsupported);
     }
     match (&vs[0], &vs[1]) {
-        (Value::Module(k, _), Value::Symbol(x)) => set_out(*k, x, &vs[2], gs),
+        (Value::Module(k, _), Value::Symbol(x)) => set_out(*k, x, &vs[2], gs, us),
         _ => Outcome::Thrown(Exception::Unsupported),
     }
 }
 
-/// The global of Main a call of operation `k` on `vs` assigns, and its value (`md.module_store`).
-pub fn module_store(k: u64, vs: &[Value], gs: &[Global]) -> Option<(Vec<u8>, Value)>
-    ensures { result ≡ md.module_store k vs.now gs.now }
+/// The global a call of operation `k` on `vs` assigns: its module's index, its name and the value
+/// (`md.module_store`).
+pub fn module_store(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule]) -> Option<(u32, Vec<u8>, Value)>
+    ensures { result ≡ md.module_store k vs.now gs.now us.now }
 {
     if !(ops::is_setglobal(k) | ops::is_setproperty(k)) {
         return None;
@@ -448,15 +585,10 @@ pub fn module_store(k: u64, vs: &[Value], gs: &[Global]) -> Option<(Vec<u8>, Val
         return None;
     }
     match (&vs[0], &vs[1]) {
-        (Value::Module(m, _), Value::Symbol(n)) => {
-            if *m != 0 {
-                return None;
-            }
-            match main_blocks(n, gs) {
-                Some(_) => None,
-                None => Some((n.as_ref().clone(), vs[2].clone())),
-            }
-        }
+        (Value::Module(m, _), Value::Symbol(n)) => match module_blocks(*m, n, gs, us) {
+            Some(_) => None,
+            None => Some((*m, n.as_ref().clone(), vs[2].clone())),
+        },
         _ => None,
     }
 }
@@ -486,30 +618,31 @@ pub fn typed_target(k: u64, vs: &[Value], gs: &[Global]) -> Option<(bool, Vec<u8
     }
 }
 
-/// A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs` (`md.module_call`).
-pub fn module_call(k: u64, vs: &[Value], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.module_call k vs.now gs.now }
+/// A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs` and the user modules
+/// `us` (`md.module_call`).
+pub fn module_call(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.module_call k vs.now gs.now us.now }
 {
     if ops::is_getproperty(k) {
-        getproperty_m(vs, gs)
+        getproperty_m(vs, gs, us)
     } else if ops::is_getglobal(k) {
-        getglobal_m(vs, gs)
+        getglobal_m(vs, gs, us)
     } else if ops::is_isdefined(k) {
-        isdefined_m(vs, gs)
+        isdefined_m(vs, gs, us)
     } else if ops::is_isdefinedglobal(k) {
-        isdefinedglobal_m(vs, gs)
+        isdefinedglobal_m(vs, gs, us)
     } else if ops::is_isconst(k) {
-        isconst_m(vs, gs)
+        isconst_m(vs, gs, us)
     } else if ops::is_parentmodule(k) {
-        about(0, vs)
+        about(0, vs, us)
     } else if ops::is_nameof(k) {
-        about(1, vs)
+        about(1, vs, us)
     } else if ops::is_fullname(k) {
-        about(2, vs)
+        about(2, vs, us)
     } else if ops::is_setglobal(k) {
-        setglobal_m(vs, gs)
+        setglobal_m(vs, gs, us)
     } else if ops::is_setproperty(k) {
-        setproperty_m(vs, gs)
+        setproperty_m(vs, gs, us)
     } else {
         Outcome::Thrown(Exception::Unsupported)
     }
