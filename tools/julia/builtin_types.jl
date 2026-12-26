@@ -25,7 +25,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #2199: `strip`'s and `chop`'s result, a view of a `String`.
     SubString{String},
     # #2352: a module's type, `typeof(Main)`.
-    Module]
+    Module,
+    # #2585: a type variable's type, `typeof(TypeVar(:T))`, and a value a program calls.
+    TypeVar]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)

@@ -1,0 +1,20 @@
+# `typeof` of an open type is its kind, as Julia 1.14 answers (#2518, #2585): `TypeVar` for a variable,
+# `DataType` for a tuple of a free variable, `Union` for a union, `TypeEq` for `Type{T}`, `UnionAll` for a
+# binder. `TypeVar` and `UnionAll` are values a program calls, and a variable prints with its bounds.
+T = TypeVar(:T)
+println(T)
+println(typeof(T))
+println(typeof(Tuple{T}))
+println(typeof(Union{T, Int}))
+println(typeof(Type{T}))
+println(typeof(UnionAll(T, Tuple{T})))
+println(UnionAll(T, Tuple{T}))
+S = Core.TypeVar(:S, Integer)
+println(S)
+println(typeof(S))
+println(Core.TypeVar(:L, Int, Real))
+println(TypeVar(:G, Int, Any))
+println(Tuple{S})
+println(UnionAll(S, Tuple{S}))
+println(T === T, " ", TypeVar(:T) === TypeVar(:T))
+println(TypeVar, " ", typeof(TypeVar))
