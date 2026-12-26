@@ -74,6 +74,12 @@ function callee(g)
     k == "generic" ? (k, string(parentmodule(v), ".", nameof(v))) : (k, string(nameof(v)))
 end
 
+# A foreign call's C name: `:jl_types_equal`, `(:jl_types_equal,)` (a value or a `tuple` expression) or
+# `(:f, "lib")` give `jl_types_equal`.
+cname(x) = x isa QuoteNode ? cname(x.value) :
+    x isa Tuple && !isempty(x) ? cname(first(x)) :
+    x isa Expr && x.head === :tuple && !isempty(x.args) ? cname(x.args[1]) : string(x)
+
 # Each function the method's lowered code names (1.14 lowers a call's callee to a statement of its own,
 # `%1 = Base.add_int; (%1)(x, y)`, so every name is counted, called here or passed on), and each foreign call.
 function callees(m::Method)
@@ -85,7 +91,7 @@ function callees(m::Method)
     end
     walk(x) = (c = callee(x); c === nothing || push!(out, c); nothing)
     function walk(e::Expr)
-        e.head === :foreigncall && !isempty(e.args) && push!(out, ("foreigncall", string(e.args[1])))
+        e.head === :foreigncall && !isempty(e.args) && push!(out, ("foreigncall", cname(e.args[1])))
         foreach(walk, e.args)
     end
     foreach(walk, ci.code)
