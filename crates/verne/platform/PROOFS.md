@@ -5,6 +5,6 @@ What `platform` claims, and how each claim stands (#369; the format is `tools/ty
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
 | `platform.reply` | the reference binding's reply to a request is `specs.reply`'s: each bound entry's, by name and signature, and a refusal otherwise | proved: `reply` | |
-| `platform.laws` | the reference binding keeps the laws of `eval`'s trait `Foreign`: a computed pointer and an unbound name are refused, and a refusal leaves the process as it was | proved: `reference-pointer` | |
+| `platform.laws` | the reference binding keeps the laws of `eval`'s trait `Foreign`: a computed pointer and an unbound name are refused, and a refusal leaves the binding's state as it was | proved: `reference-pointer` | |
 | `platform.reference` | each bound entry answers as Julia 1.14.0-rc1 does on the reference platform | checked: `uname_is_linux` | |
 | `platform.marks` | every function ends and never panics | proved: `marks` | |
