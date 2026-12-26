@@ -18,6 +18,10 @@ says how the setup is picked.
   function nothing calls keeps its tests skipped as `function`. A module of the file that holds tests
   (`module TestMod7648 … @test … end`) is setup the same way for a later test that reads it, each of its
   tests `nothing`.
+- A test that keeps a `@test_throws`'s result, `ex = @test_throws T f(x)`, and a later test that reads
+  it (`ex.value.msg`): the first is a `@test_throws` program, and in the later one's setup `ex` is
+  `(; value = <the exception>)`, which is all of Test's result such a test reads. A program whose frame
+  binds `repr` (`let repr = sprint(…)`) prints with `Base.repr`.
 - [`files.txt`](files.txt): the reference Julia's commit the tests are read at, and the files in the
   corpus. It moves with `tools/reference_julia`.
 - [`passing.txt`](passing.txt): the expected-pass set, `ID<TAB>HASH` (the program's text's SHA-256, 16

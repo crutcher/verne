@@ -30,6 +30,9 @@
  *   of the file, Base or Core (by Test, or by a package); and when the file `include`s a helper file
  *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree, also
  *   when the program reads the helper's module by name (`X = Main.X`).
+ * - `ex = @test_throws T f(x)` is a test, and setup for a later test that reads `ex`, as
+ *   `ex = (; value = <the exception>)`: what of Test's result such a test reads (`ex.value.msg`); a name an
+ *   `if` assigns in a branch, or `eval(Meta.parse("function f(x) … end"))` defines, is defined after it.
  * A `@__DIR__` in the program is the test file's directory in the exported tree. A name a loop or `let`
  * binds hides the same name outside it. Too much setup is harmless, as Julia's
  * run of the program is the expectation; too little makes Julia fail, and the program is dropped.
@@ -65,6 +68,12 @@ export interface Stmt {
   /** A definition that adds a method to a function the file doesn't define (`Base.isless(a::T, b::T) = …`). */
   extends?: boolean;
   cmp?: Comparison;
+  /**
+   * The name a `@test_throws` binds, `ex = @test_throws T f(x)`, for later tests that read its result
+   * (`ex.value.msg`): as their setup it is `ex = (; value = <the exception>)`, which is what of Test's
+   * `Pass` they read.
+   */
+  bind?: string;
   /** An `if`'s `elseif` and `else` branches that hold tests, each an `if` of its own with `cond`. */
   alt?: Stmt[];
   /** A branch's conditions: each one's span, and whether it is negated (1): `if !(a) && (b)`. */
@@ -178,7 +187,14 @@ const statementText = (src: Buffer, st: Stmt) => stripInferred(src, st.s, st.e, 
  * a helper function's. A `using` or `import` is, for the names it binds (`using Dates`, `import .Mod: x as y`).
  */
 const isSetup = (st: Stmt) =>
-  !TEST_KINDS.has(st.k) && !CONTAINERS.has(st.k) && st.k !== "include" && (st.buried === undefined || st.tests !== undefined);
+  (!TEST_KINDS.has(st.k) || st.bind !== undefined) &&
+  !CONTAINERS.has(st.k) &&
+  st.k !== "include" &&
+  (st.buried === undefined || st.tests !== undefined);
+
+/** `ex = @test_throws T f(x)` as setup: `ex` bound to what later tests read of Test's result, its `value`, the exception. */
+const bindText = (src: Buffer, st: Stmt) =>
+  `${st.bind} = (; value = (try; ${stripInferred(src, st.x?.[0] ?? 0, st.x?.[1] ?? 0, st.inf).trim()}; catch err; err; end))`;
 
 /**
  * A helper function's text (#2551) with each of its tests `nothing`, but `t`, which is `lines`, indented
@@ -272,7 +288,8 @@ const branchHeader = (src: Buffer, b: Stmt) =>
  * statement in `texts` is written as its text there (a helper function with its test made the program's).
  */
 function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string>, texts = new Map<Stmt, string>()): { text: string; setup: Stmt[] } {
-  const statementText = (src: Buffer, st: Stmt) => texts.get(st) ?? (st.tests !== undefined ? helperText(src, st) : stripInferred(src, st.s, st.e, st.inf));
+  const statementText = (src: Buffer, st: Stmt) =>
+    texts.get(st) ?? (st.bind !== undefined ? bindText(src, st) : st.tests !== undefined ? helperText(src, st) : stripInferred(src, st.s, st.e, st.inf));
   // Inside out: the innermost frame first.
   let inner: string[] = [last];
   const setup: Stmt[] = [];
@@ -361,12 +378,21 @@ function withKeywords(src: Buffer, t: Stmt): string | null {
 const OPERAND = "operand_";
 
 /**
+ * The functions a program prints with: Base's own where a frame around the test binds `repr` or `println`
+ * and so hides Base's (`let repr = sprint(show, …)`, test/show.jl).
+ */
+export const printers = (bound: Set<string> = new Set()) => ({
+  repr: bound.has("repr") ? "Base.repr" : "repr",
+  println: bound.has("println") ? "Base.println" : "println",
+});
+
+/**
  * A comparison test's last lines (#2557, the maintainer's decision: "verdict and operands"): each term
  * evaluated once, in order, as Test does, then the verdict and each term's `repr`, a line each, so that
  * a Verne that computes both sides wrong the same way still differs from Julia. `null` for a test that
  * isn't a comparison, or whose text already uses the names the program would bind.
  */
-export function comparisonLines(src: Buffer, t: Stmt): string | null {
+export function comparisonLines(src: Buffer, t: Stmt, p = printers()): string | null {
   const c = t.cmp;
   if (c === undefined || c.ops.length !== c.terms.length - 1 || c.ops.length === 0) return null;
   const terms = c.terms.map(([s = 0, e = 0]) => stripInferred(src, s, e, t.inf).trim());
@@ -384,7 +410,7 @@ export function comparisonLines(src: Buffer, t: Stmt): string | null {
   }
   if (c.neg) verdict = `!(${verdict})`;
   const lets = names.map((n, i) => `${n} = (${terms[i]})`).join(", ");
-  return [`let ${lets}`, `    println(repr(${verdict}))`, ...names.map((n) => `    println(repr(${n}))`), "end"].join("\n");
+  return [`let ${lets}`, `    ${p.println}(${p.repr}(${verdict}))`, ...names.map((n) => `    ${p.println}(${p.repr}(${n}))`), "end"].join("\n");
 }
 
 /**
@@ -458,7 +484,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
         return;
       }
       const base = { id: idOf(st.line), path: shape.path, line: st.line, kind: st.k };
-      const last = lastLines(st);
+      const last = lastLines(st, bindings(frames));
       out.push(typeof last === "string" ? program(base, st, frames, last, new Set(st.use ?? []), []) : { ...base, ...last });
     });
   };
@@ -476,7 +502,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     const names = new Set(def.def ?? []);
     const site = leaves.find(({ st }) => st.s >= def.e && st.k !== "def" && intersects(st.use, names));
     if (site === undefined) return { ...base, skip: "function" };
-    const last = lastLines(t);
+    const last = lastLines(t, bindings(site.frames));
     if (typeof last !== "string") return { ...base, ...last };
     const texts = new Map([[def, helperText(src, def, t, last)]]);
     // What the test itself needs too, as the function's text holds it: a macro only the tests call.
@@ -485,13 +511,20 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     return done.program !== undefined && !done.setup.includes(def) ? { ...base, skip: "function" } : done;
   };
 
-  /** A test's last lines: its value printed, a comparison's verdict and terms, or a `@test_throws`'s expression; or why there are none. */
-  const lastLines = (st: Stmt): string | { skip: string } => {
+  /** The names the frames around a test bind (`let repr = …`): what may hide `repr` or `println`. */
+  const bindings = (frames: Frame[]) => new Set(frames.flatMap((f) => f.owner?.def ?? []));
+
+  /**
+   * A test's last lines: its value printed, a comparison's verdict and terms, or a `@test_throws`'s
+   * expression; or why there are none. `bound` are the names that may hide the printers (`printers`).
+   */
+  const lastLines = (st: Stmt, bound: Set<string>): string | { skip: string } => {
+    const p = printers(bound);
     if (st.k !== "test" && st.k !== "throws") return { skip: st.k };
     const kwnames = st.kwnames ?? [];
     if (kwnames.includes("broken")) return { skip: "broken" };
     if (kwnames.includes("skip")) return { skip: "skip" };
-    const compared = st.k === "test" ? comparisonLines(src, st) : null;
+    const compared = st.k === "test" ? comparisonLines(src, st, p) : null;
     let ex: string | null;
     if (compared !== null) {
       ex = compared;
@@ -501,7 +534,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     } else {
       ex = stripInferred(src, st.x?.[0] ?? 0, st.x?.[1] ?? 0, st.inf).trim();
     }
-    return compared ?? (st.k === "test" ? `println(repr(${ex}))` : ex);
+    return compared ?? (st.k === "test" ? `${p.println}(${p.repr}(${ex}))` : ex);
   };
 
   /**
