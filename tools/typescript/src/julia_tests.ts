@@ -19,6 +19,8 @@
  *     bun tools/typescript/src/julia_tests.ts check                every program of the expected-pass set must
  *                                                                  still be extracted the same and agree, and
  *                                                                  every known difference must still differ
+ *     bun tools/typescript/src/julia_tests.ts check --prune        the same, but a known difference that now
+ *                                                                  agrees or is refused leaves the list
  *
  *     bun tools/typescript/src/julia_tests.ts rank                 the call graph of the last run's programs, their
  *                                                                  dependency order, and the blockers of the
@@ -49,7 +51,8 @@
  * Known differences, `tests/conformance/julia_tests/known_differences.txt` (`ID # why, #ISSUE`), are
  * programs on which Verne is known to differ from Julia, each for a filed bug. A run counts them as
  * `known`, not `differ`; `check` runs them too, and fails for one that no longer differs, which then
- * leaves the list (and `run --update` adds it to the set if it agrees).
+ * leaves the list (and `run --update` adds it to the set if it agrees). `check --prune` takes such lines
+ * off itself (#2686: a layer that newly refuses a listed program otherwise costs a presubmit run).
  *
  * `rank` reads the call graph first (layer 4): `tools/julia/julia_tests_calls.jl`, in the reference Julia,
  * gives the Base, Core and stdlib functions each program calls, and those they call in turn, from Julia's
@@ -163,6 +166,29 @@ export function parseKnown(text: string): Map<string, string> {
     out.set(id, why);
   }
   return out;
+}
+
+/**
+ * `known_differences.txt` without the lines of `ids` (#2686): `check --prune` takes off the known
+ * differences that now agree or are refused, which `check` would fail on. A line that says only `as ID`
+ * of a line taken off gets that line's reason, the first such; the others then say `as` the first.
+ */
+export function pruneKnown(text: string, ids: Set<string>): string {
+  const lines = text.split("\n");
+  const idOf = (line: string) => { const t = line.trim(); if (t === "" || t.startsWith("#")) return null; const at = t.indexOf(" #"); return (at < 0 ? t : t.slice(0, at)).trim(); };
+  const why = new Map(lines.flatMap((l) => { const id = idOf(l); return id === null ? [] : [[id, l.slice(l.indexOf(" #") + 2).trim()] as const]; }));
+  const heir = new Map<string, string>();  // a removed id → the first kept line that said `as` it
+  return lines.flatMap((line) => {
+    const id = idOf(line);
+    if (id === null) return [line];
+    if (ids.has(id)) return [];
+    const as = /^as (\S+), (#\d+.*)$/.exec(why.get(id) ?? "");
+    const gone = as?.[1];
+    if (gone === undefined || !ids.has(gone)) return [line];
+    const first = heir.get(gone);
+    if (first === undefined) { heir.set(gone, id); return [`${id} # ${why.get(gone)}`]; }
+    return [`${id} # as ${first}, ${as![2]}`];
+  }).join("\n");
 }
 
 /** A program's hash, as `passing.txt` records it: its text's SHA-256, the first 16 digits. */
@@ -795,7 +821,8 @@ export async function main(argv: string[]): Promise<number> {
     const [command = "", ...rest] = argv;
     const update = rest.includes("--update");
     const byFile = rest.includes("--files");
-    const paths = rest.filter((a) => a !== "--update" && a !== "--files");
+    const prune = rest.includes("--prune");
+    const paths = rest.filter((a) => a !== "--update" && a !== "--files" && a !== "--prune");
     const { commit, files } = parseFiles(readFileSync(join(DIR, "files.txt"), "utf8"));
     const passingPath = join(DIR, "passing.txt");
     const passing = parsePassing(existsSync(passingPath) ? readFileSync(passingPath, "utf8") : "");
@@ -867,7 +894,7 @@ export async function main(argv: string[]): Promise<number> {
       console.log("the programs in dependency order: build/julia_tests/order.tsv; the functions by use: functions.tsv");
       return 0;
     }
-    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check | rank", 2);
+    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check [--prune] | rank", 2);
     const checked = (id: string) => passing.has(id) || known.has(id);
     const chosen =
       command === "check" ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;
@@ -895,7 +922,12 @@ export async function main(argv: string[]): Promise<number> {
     }
     for (const v of bad) console.log(`FAIL ${v.id}: ${v.verdict === "agree" ? "extracted otherwise (its hash changed)" : `${v.verdict}: ${v.detail}`}`);
     for (const id of missing) console.log(`FAIL ${id}: no longer extracted`);
-    for (const v of stale) console.log(`FAIL ${v.id}: a known difference that is now ${v.verdict}: take it off known_differences.txt`);
+    if (prune && stale.length > 0) {
+      writeFileSync(knownPath, pruneKnown(readFileSync(knownPath, "utf8"), new Set(stale.map((v) => v.id))));
+      for (const v of stale) console.log(`pruned ${v.id}: a known difference that is now ${v.verdict}`);
+      return bad.length + missing.length > 0 ? 1 : 0;
+    }
+    for (const v of stale) console.log(`FAIL ${v.id}: a known difference that is now ${v.verdict}: take it off known_differences.txt (\`check --prune\` does)`);
     return bad.length + missing.length + stale.length > 0 ? 1 : 0;
   } catch (e) {
     if (e instanceof Exit) {

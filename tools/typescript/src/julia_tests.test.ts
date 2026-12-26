@@ -20,6 +20,7 @@ import {
   type Outcome,
   parseFiles,
   parseKnown,
+  pruneKnown,
   parsePassing,
   programHash,
   ratchet,
@@ -742,4 +743,21 @@ test("Verne stopping at a Base name or a macro it lacks is a refusal; at the pro
   const report: Verdict[] = [{ id: "t.jl:1", verdict: "refused", detail: "lacks include", hash: "" }];
   const all: Extracted[] = [{ id: "t.jl:1", path: "t.jl", line: 1, kind: "test", program: "x", globals: [] }];
   expect([...(blockers(all, report, new Map(), new Set()).blocked.get("t.jl:1") ?? [])]).toEqual(["name:include"]);
+});
+
+test("pruning known differences takes their lines off; a line `as` one taken off inherits its reason (#2686)", () => {
+  const text = [
+    "# a comment",
+    "test/a.jl:1 # one bug, #10",
+    "test/a.jl:2 # as test/a.jl:1, #10",
+    "test/a.jl:3 # as test/a.jl:1, #10",
+    "test/b.jl:7 # `<<` as for `>>`, #11",
+    "test/b.jl:8 # another, #12",
+    "",
+  ].join("\n");
+  expect(pruneKnown(text, new Set(["test/a.jl:1", "test/b.jl:8"]))).toBe(
+    ["# a comment", "test/a.jl:2 # one bug, #10", "test/a.jl:3 # as test/a.jl:2, #10", "test/b.jl:7 # `<<` as for `>>`, #11", ""].join("\n"),
+  );
+  expect(parseKnown(pruneKnown(text, new Set(["test/a.jl:1"]))).size).toBe(4);
+  expect(pruneKnown(text, new Set())).toBe(text);
 });
