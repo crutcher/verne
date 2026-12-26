@@ -27,7 +27,7 @@ from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
 from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa
 from Rattle.lower.specs.Desugar use tuple_count, short
-from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, ssa_ref as c_ssa_ref, top_ref as c_top_ref, path_ref as c_path_ref
+from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, where_m as c_where, ssa_ref as c_ssa_ref, top_ref as c_top_ref, path_ref as c_path_ref
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
     destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl, lambda, const_decl, typed_decl
@@ -62,6 +62,7 @@ direct (decl_global x) = record { assigned = []; decls = (x, true) ∷ [] }
 direct (next_elem x) = record { assigned = x ∷ []; decls = [] }
 direct (c_seq a b) = join (direct a) (direct b)
 direct (c_ssa_let x a b) = join (direct a) (direct b)
+direct (c_where x a b) = join (direct a) (direct b)
 direct (destructure p sp v) = join (record { assigned = pnames p; decls = [] }) (direct v)
 direct (let_in k x v body) = direct v
 direct (loop_for l it body) = join (direct it) (direct body)
@@ -82,6 +83,9 @@ pub data Bound : Type 0 where
   local : ℕ → Bound
   declared : Bound
   implicit : Bound
+  -- A method's static parameter (#1519), by its index from 1: neither a local nor a global; a `where`'s
+  -- frame binds it, around the method.
+  static : ℕ → Bound
 
 -- ---- The resolved tree
 
@@ -92,6 +96,11 @@ pub data Res : Type 0 where
   r_core : List ℕ → Res
   -- A value bound to a name for the body alone, with no local, and the name read (#1235): a curly's bounds.
   r_ssa_let : List ℕ → Res → Res → Res
+  -- A static parameter of the definition inside (#1519): its name, its `Core.TypeVar` call, and the
+  -- definition, whose signature and body name it; and one read, by its index from 1 (in the method's body,
+  -- its value; in a later bound, its `TypeVar`).
+  r_where : List ℕ → Res → Res → Res
+  r_static : ℕ → Res
   r_ssa_ref : List ℕ → Res
   r_head : Head → Res
   r_named : List ℕ → Res
@@ -165,6 +174,7 @@ rsize (init k v b) = rsize v + rsize b + 1
 rsize (loop l it b) = rsize it + rsize b + 1
 rsize (r_seq a b) = rsize a + rsize b + 1
 rsize (r_ssa_let x a b) = rsize a + rsize b + 1
+rsize (r_where x a b) = rsize a + rsize b + 1
 rsize (r_destructure p v) = rsize p + rsize v + 1
 rsize (r_method f at ns ts b) = rsize b + 1
 rsize (r_closure self at ns ts cs b) = rsize b + 1
@@ -221,7 +231,7 @@ lookup (f ∷ fs) x = elim (in_frame f.binds x) [ | some b ↦ some b | none ↦
 abbrev pub top_global : List Frame → List ℕ → Bool
 top_global [] x = false
 top_global (f ∷ fs) x = elim (in_frame f.binds x) [
-  | some b ↦ elim b [ | local k ↦ false | declared ↦ f.top | implicit ↦ f.top ]
+  | some b ↦ elim b [ | local k ↦ false | declared ↦ f.top | implicit ↦ f.top | static k ↦ false ]
   | none ↦ top_global fs x
 ]
 
@@ -255,6 +265,11 @@ pub data Error : Type 0 where
   -- vararg with no declared type before it (4), fewer arguments than types (5), more with no vararg (6), a
   -- splatted type not last (7); `cglobal` with neither one nor two arguments (8).
   foreign_syntax : ℕ → Error
+  -- A static parameter assigned (#1519): 1.14's "cannot overwrite a static parameter".
+  static_write : Error
+  -- `local T` in a method whose `T` is a static parameter (#1519): 1.14's "local variable name `T`
+  -- conflicts with an existing static parameter from the same scope".
+  static_local : List ℕ → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -290,6 +305,7 @@ open_decls ((x, g) ∷ rest) o = open_decls rest (elim (in_frame o.binds x) [
       | local k ↦ cond g (record { binds = o.binds; ids = o.ids; st = fail o.st (conflict true x) }) o
       | declared ↦ cond g o (record { binds = o.binds; ids = o.ids; st = fail o.st (conflict false x) })
       | implicit ↦ cond g o (record { binds = o.binds; ids = o.ids; st = fail o.st (conflict false x) })
+      | static k ↦ o
     ]
   | none ↦ cond g (record { binds = o.binds ++ ((x, declared) ∷ []); ids = o.ids; st = o.st })
       (record { binds = o.binds ++ ((x, local (length o.st.names)) ∷ []); ids = o.ids ++ (length o.st.names ∷ []); st = fresh o.st x })
@@ -310,6 +326,7 @@ first_assign x (typed_decl y t) = first_assign x t
 first_assign x (destructure p sp v) = cond (mem x (pnames p)) (some sp) (first_assign x v)
 first_assign x (c_seq a b) = first_of (first_assign x a) (first_assign x b)
 first_assign x (c_ssa_let y a b) = first_of (first_assign x a) (first_assign x b)
+first_assign x (c_where y a b) = first_of (first_assign x a) (first_assign x b)
 first_assign x (let_in k y v body) = first_assign x v
 first_assign x (loop_for l it body) = first_of (first_assign x it) (first_assign x body)
 first_assign x other = none
@@ -334,6 +351,7 @@ open_assigned known env top permeable body (a ∷ rest) o = open_assigned known 
             | local k ↦ o
             | declared ↦ cond (top_global env a) (new_local permeable a (first_assign a body) o) o
             | implicit ↦ cond (top_global env a) (new_local permeable a (first_assign a body) o) o
+            | static k ↦ o
           ]
       ])
 ])
@@ -353,11 +371,15 @@ is_hard neutral = false
 
 -- A name read: the innermost binding, or a global.
 abbrev pub read : List Frame → List ℕ → Res
-read env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ slot k | declared ↦ global x | implicit ↦ global x ] | none ↦ global x ]
+read env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ slot k | declared ↦ global x | implicit ↦ global x | static k ↦ r_static k ] | none ↦ global x ]
 
 -- Whether a name's innermost binding is a local.
 abbrev pub is_local : List Frame → List ℕ → Bool
-is_local env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ true | declared ↦ false | implicit ↦ false ] | none ↦ false ]
+is_local env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ true | declared ↦ false | implicit ↦ false | static k ↦ false ] | none ↦ false ]
+
+-- Whether a name's innermost binding is a static parameter (#1519).
+abbrev pub is_static : List Frame → List ℕ → Bool
+is_static env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ false | declared ↦ false | implicit ↦ false | static k ↦ true ] | none ↦ false ]
 
 -- ---- Typed locals (#2080)
 
@@ -388,7 +410,7 @@ reads_globals env (ty_app f a) = reads_globals env f && reads_globals env a
 -- its own locals (`bs`). One of another name is left out: `typed_decl` refuses it where it stands.
 abbrev pub own_type : List (List ℕ × Bound) → List ℕ → Core → List (List ℕ × Option TExpr)
 own_type bs x t = elim (in_frame bs x) [
-  | some b ↦ elim b [ | local k ↦ (x, texpr_of t) ∷ [] | declared ↦ [] | implicit ↦ [] ]
+  | some b ↦ elim b [ | local k ↦ (x, texpr_of t) ∷ [] | declared ↦ [] | implicit ↦ [] | static k ↦ [] ]
   | none ↦ []
 ]
 
@@ -398,6 +420,7 @@ types_in bs (assign x sp v) = types_in bs v
 types_in bs (typed_decl x t) = own_type bs x t
 types_in bs (c_seq a b) = types_in bs a ++ types_in bs b
 types_in bs (c_ssa_let x a b) = types_in bs a ++ types_in bs b
+types_in bs (c_where x a b) = types_in bs a ++ types_in bs b
 types_in bs (destructure p sp v) = types_in bs v
 types_in bs (let_in k x v body) = types_in bs v
 types_in bs (loop_for l it body) = types_in bs it ++ types_in bs body
@@ -449,7 +472,7 @@ typed_slot env (some none) k v = r_bad
 
 -- A name assigned: a typed local's value converted (#2080).
 abbrev pub write : List Frame → List ℕ → Res → Res
-write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ typed_slot env (type_of env x) k v | declared ↦ set_global x v | implicit ↦ set_global x v ] | none ↦ set_global x v ]
+write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ typed_slot env (type_of env x) k v | declared ↦ set_global x v | implicit ↦ set_global x v | static k ↦ r_bad ] | none ↦ set_global x v ]
 
 -- A local that takes a value by other means than an assignment (a `for`'s element, a `let`'s value, a
 -- destructuring): a typed one isn't supported yet (1.14 converts there too).
@@ -475,6 +498,7 @@ outers (assign x sp v) = outers v
 outers (typed_decl x t) = outers t
 outers (c_seq a b) = outers a ++ outers b
 outers (c_ssa_let x a b) = outers a ++ outers b
+outers (c_where x a b) = outers a ++ outers b
 outers (let_in k x v body) = outers v
 outers (loop_for l it body) = outers it ++ outers body
 outers (next_outer x) = x ∷ []
@@ -485,7 +509,7 @@ outers other = []
 abbrev pub check_outers : List Frame → List (List ℕ) → State → State
 check_outers env [] st = st
 check_outers env (x ∷ xs) st = check_outers env xs (elim (lookup env x) [
-  | some b ↦ elim b [ | local k ↦ st | declared ↦ fail st outer_missing | implicit ↦ fail st outer_missing ]
+  | some b ↦ elim b [ | local k ↦ st | declared ↦ fail st outer_missing | implicit ↦ fail st outer_missing | static k ↦ fail st outer_missing ]
   | none ↦ fail st outer_missing
 ])
 
@@ -512,6 +536,7 @@ jl_first (let_in k x v b) = or_else (jl_first v) (jl_first b)
 jl_first (loop_for l it b) = or_else (jl_first it) (jl_first b)
 jl_first (c_seq a b) = or_else (jl_first a) (jl_first b)
 jl_first (c_ssa_let x a b) = or_else (jl_first a) (jl_first b)
+jl_first (c_where x a b) = or_else (jl_first a) (jl_first b)
 jl_first (destructure p sp v) = cond (short p v) (some short_tuple) (jl_first v)
 jl_first (method f at ps b) = jl_first b
 jl_first (lambda self at ps b) = jl_first b
@@ -529,6 +554,7 @@ has_invalid (let_in k x v b) = has_invalid v || has_invalid b
 has_invalid (loop_for l it b) = has_invalid it || has_invalid b
 has_invalid (c_seq a b) = has_invalid a || has_invalid b
 has_invalid (c_ssa_let x a b) = has_invalid a || has_invalid b
+has_invalid (c_where x a b) = has_invalid a || has_invalid b
 has_invalid (destructure p sp v) = has_invalid p || has_invalid v
 has_invalid (method f at ps b) = has_invalid b
 has_invalid (lambda self at ps b) = has_invalid b
@@ -545,6 +571,7 @@ has_const (let_in k x v b) = has_const v || has_const b
 has_const (loop_for l it b) = has_const it || has_const b
 has_const (c_seq a b) = has_const a || has_const b
 has_const (c_ssa_let x a b) = has_const a || has_const b
+has_const (c_where x a b) = has_const a || has_const b
 has_const (destructure p sp v) = has_const p || has_const v
 has_const (method f at ps b) = has_const b
 has_const (lambda self at ps b) = has_const b
@@ -561,6 +588,7 @@ fn_const (let_in k x v b) = fn_const v || fn_const b
 fn_const (loop_for l it b) = fn_const it || fn_const b
 fn_const (c_seq a b) = fn_const a || fn_const b
 fn_const (c_ssa_let x a b) = fn_const a || fn_const b
+fn_const (c_where x a b) = fn_const a || fn_const b
 fn_const (destructure p sp v) = fn_const p || fn_const v
 fn_const (method f at ps b) = has_const b
 fn_const (lambda self at ps b) = has_const b
@@ -606,9 +634,16 @@ param_binds i (x ∷ xs) = (x, local i) ∷ param_binds (min (i + 1) 18446744073
 -- body's code), which a method that fills defaults calls (#745), its parameters' locals (from id 1), then
 -- its own declarations and what it assigns, as a hard block's (an assignment makes a local, even of a top-scope
 -- global, with no warning: JuliaLowering's lambda scope). The state's names are the body's.
+-- The first name a method's own `local`s declare that is one of its static parameters (#1519), Julia's
+-- error.
+abbrev pub static_decl : List Frame → List (List ℕ × Bool) → Option (List ℕ)
+static_decl env [] = none
+static_decl env ((x, g) ∷ ds) = cond (not g && is_static env x) (some x) (static_decl env ds)
+
 abbrev pub open_method : List (List ℕ) → List Frame → List (List ℕ) → Direct → Core → State → Frame × List ℕ × State
 open_method known env ns d body st =
-  let o1 = open_decls d.decls (record { binds = (bytes "#self#", local 0) ∷ param_binds 1 ns; ids = []; st = st }) in
+  let st1 : State = elim (static_decl env d.decls) [ | some x ↦ fail st (static_local x) | none ↦ st ] in
+  let o1 = open_decls d.decls (record { binds = (bytes "#self#", local 0) ∷ param_binds 1 ns; ids = []; st = st1 }) in
   let o2 = open_assigned known env false false body d.assigned o1 in
   let wt = with_types o2.binds body o2.st in
   (record { top = false; binds = o2.binds; types = wt.0 }, o2.ids, wt.1)
@@ -657,6 +692,7 @@ visible_in seen ((x, b) ∷ bs) = cond (has seen x) (visible_in seen bs) (elim b
   | local k ↦ (x, k) ∷ visible_in (seen ++ x ∷ []) bs
   | declared ↦ visible_in (seen ++ x ∷ []) bs
   | implicit ↦ visible_in (seen ++ x ∷ []) bs
+  | static k ↦ visible_in (seen ++ x ∷ []) bs
 ])
 
 -- Possible captures, each visible local with an id of the closure's own, from `i` on, and the enclosing
@@ -723,6 +759,17 @@ closure_st ns cs st =
 abbrev pub closure_fin : Bool → List Frame → List ℕ → Res × State → Res × State
 closure_fin lf env f r = cond lf (write env f r.0, r.1) r
 
+-- Whether a frame binds a static parameter (#1519).
+abbrev pub binds_static : List (List ℕ × Bound) → Bool
+binds_static [] = false
+binds_static ((x, b) ∷ bs) = elim b [ | local k ↦ binds_static bs | declared ↦ binds_static bs | implicit ↦ binds_static bs | static k ↦ true ]
+
+-- Whether the frames bind one: a closure inside a method with static parameters (JuliaLowering gives it a
+-- parametric closure type) isn't supported yet.
+abbrev pub has_static : List Frame → Bool
+has_static [] = false
+has_static (f ∷ fs) = binds_static (Frame.binds f) || has_static fs
+
 -- A closure resolved (none: a parameter isn't supported): a method's scope, inside the enclosing ones,
 -- with the captures' frame between them, which binds each local visible there to a new id of the
 -- closure's (after its parameters), which its body reads and assigns as its own. `go` resolves its body
@@ -730,7 +777,7 @@ closure_fin lf env f r = cond lf (write env f r.0, r.1) r
 -- names again.
 abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
-closure_case known env lf self at ps body st go = elim (params ps) [
+closure_case known env lf self at ps body st go = cond (has_static env) (closure_fin lf env self (r_bad, st)) (elim (params ps) [
   | some pt ↦
       let cs = caps_of env (length pt.0) in
       let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (closure_st pt.0 cs st) in
@@ -739,7 +786,7 @@ closure_case known env lf self at ps body st go = elim (params ps) [
         (r_closure self at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
          record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
   | none ↦ closure_fin lf env self (r_bad, st)
-]
+])
 
 abbrev pub res : List (List ℕ) → List Frame → Bool → Core → State → Res × State
 res known env h (c_lit l) st = (r_lit l, st)
@@ -756,7 +803,7 @@ res known env h (c_app f a) st =
   let rf = res known env h f st in
   let ra = res known env h a rf.1 in
   (r_app rf.0 ra.0, ra.1)
-res known env h (assign x sp v) st = let rv = res known env h v st in (write env x rv.0, rv.1)
+res known env h (assign x sp v) st = let rv = res known env h v st in cond (is_static env x) (r_bad, fail rv.1 static_write) (write env x rv.0, rv.1)
 res known env h (decl_local x) st = (void, st)
 res known env h (decl_global x) st = (void, st)
 res known env h (c_seq a b) st =
@@ -768,6 +815,15 @@ res known env h (c_ssa_let x a b) st =
   let rb = res known env h b ra.1 in
   (r_ssa_let x ra.0 rb.0, rb.1)
 res known env h (c_ssa_ref x) st = (r_ssa_ref x, st)
+-- A static parameter (#1519), at the top: its `TypeVar` call resolved where it stands (an earlier
+-- parameter read as its index), then the definition inside a frame of the top that binds it to the next
+-- index, the frames' count (only the top scope and the `where`s around it are there). Below the top, not
+-- supported yet.
+res known env h (c_where x a b) st = cond (at_top env)
+  (let ra = res known env h a st in
+   let rb = res known (record { top = true; binds = (x, static (length env)) ∷ []; types = [] } ∷ env) h b ra.1 in
+   (r_where x ra.0 rb.0, rb.1))
+  (r_bad, st)
 res known env h (scope k body) st =
   let o = open_block known env false (not (is_hard k) && not h) none (direct body) body (check_outers env (outers body) st) in
   let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
@@ -783,14 +839,14 @@ res known env h (loop_for l it body) st =
   let rb = res known env h body ri.1 in
   (loop l ri.0 rb.0, rb.1)
 res known env h (next_elem x) st =
-  (elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ cond (is_typed env x) r_bad (take_slot k) | declared ↦ take_global x | implicit ↦ take_global x ] | none ↦ take_global x ], st)
+  (elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ cond (is_typed env x) r_bad (take_slot k) | declared ↦ take_global x | implicit ↦ take_global x | static k ↦ r_bad ] | none ↦ take_global x ], st)
 res known env h (destructure p sp v) st =
   let rv = res known env h v st in
   let rp = res known env h p rv.1 in
   -- A typed local among the names (#2080) would take its element unconverted: refused.
   (cond (any_typed env (pnames p)) r_bad (r_destructure rp.0 rv.0), rp.1)
 res known env h (next_outer x) st = elim (lookup (outside env) x) [
-  | some b ↦ elim b [ | local k ↦ (cond (is_typed (outside env) x) r_bad (take_slot k), st) | declared ↦ (take_global x, fail st outer_missing) | implicit ↦ (take_global x, fail st outer_missing) ]
+  | some b ↦ elim b [ | local k ↦ (cond (is_typed (outside env) x) r_bad (take_slot k), st) | declared ↦ (take_global x, fail st outer_missing) | implicit ↦ (take_global x, fail st outer_missing) | static k ↦ (r_bad, st) ]
   | none ↦ (take_global x, fail st outer_missing)
 ]
 res known env h the_elem st = (r_elem, st)

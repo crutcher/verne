@@ -18,6 +18,8 @@ pub enum Bound {
     Local(usize),
     Declared,
     Implicit,
+    /// A method's static parameter (#1519), by its index from 1.
+    Static(usize),
 }
 
 impl Model for Bound {
@@ -25,6 +27,7 @@ impl Model for Bound {
     ghost Local = { sc.local };
     ghost Declared = { sc.declared };
     ghost Implicit = { sc.implicit };
+    ghost Static = { sc.static };
 }
 
 /// A typed local's type (`sc.TExpr`, #2080): a global, a global of Core, a curly's head, and
@@ -86,6 +89,10 @@ pub enum Error {
     MultiType(Vec<u8>),
     /// A foreign call's or global's syntax error, by its code (#2083, `sc.foreign_syntax`).
     ForeignSyntax(u8),
+    /// A static parameter assigned (#1519, `sc.static_write`).
+    StaticWrite,
+    /// `local T` of a static parameter in its method (#1519, `sc.static_local`).
+    StaticLocal(Vec<u8>),
 }
 
 impl Model for Error {
@@ -101,6 +108,8 @@ impl Model for Error {
     ghost GlobalTypeFn = { sc.global_type_fn };
     ghost MultiType = { sc.multi_type };
     ghost ForeignSyntax = { sc.foreign_syntax };
+    ghost StaticWrite = { sc.static_write };
+    ghost StaticLocal = { sc.static_local };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -139,6 +148,10 @@ pub enum Res {
     CoreRef(Vec<u8>),
     /// A value bound to a name for the body alone, with no local, and the name read (#1235).
     SsaLet(Vec<u8>, Box<(Res, Res)>),
+    /// A static parameter of the definition inside (#1519): its name, its `TypeVar` call, the definition.
+    Where(Vec<u8>, Box<(Res, Res)>),
+    /// A static parameter read, by its index from 1 (#1519).
+    Static(usize),
     SsaRef(Vec<u8>),
     Head(Head),
     Named(Vec<u8>),
@@ -195,6 +208,8 @@ impl Model for Res {
     ghost Quoted = { sc.r_quoted };
     ghost CoreRef = { sc.r_core };
     ghost SsaLet = { λ x pair. sc.r_ssa_let x pair.0 pair.1 };
+    ghost Where = { λ x pair. sc.r_where x pair.0 pair.1 };
+    ghost Static = { sc.r_static };
     ghost SsaRef = { sc.r_ssa_ref };
     ghost Head = { sc.r_head };
     ghost Named = { sc.r_named };
@@ -333,6 +348,7 @@ fn top_global(env: &[Frame], x: &[u8]) -> bool
     for f in env {
         match in_frame(&f.binds, x) {
             Some(Bound::Local(_)) => return false,
+            Some(Bound::Static(_)) => return false,
             Some(_) => return f.top,
             None => {}
         }
@@ -392,6 +408,7 @@ fn direct(c: &Core) -> Direct
         Core::NextElem(x) => Direct { assigned: one(copy(x)), decls: Vec::new() },
         Core::Seq(p) => join(direct(&p.0), direct(&p.1)),
         Core::SsaLet(_, p) => join(direct(&p.0), direct(&p.1)),
+        Core::Where(_, p) => join(direct(&p.0), direct(&p.1)),
         Core::LetIn(_, _, p) => direct(&p.0),
         Core::LoopFor(_, p) => join(direct(&p.0), direct(&p.1)),
         Core::Destructure(p, _) => {
@@ -451,6 +468,7 @@ fn open_decls(ds: &[(Vec<u8>, bool)], o: &mut Opening)
                     fail(&mut o.st, Error::Conflict(true, copy(x)));
                 }
             }
+            Some(Bound::Static(_)) => {}
             Some(_) => {
                 if !g {
                     fail(&mut o.st, Error::Conflict(false, copy(x)));
@@ -502,6 +520,7 @@ fn first_assign(x: &[u8], c: &Core) -> Option<Span>
         }
         Core::Seq(p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
         Core::SsaLet(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
+        Core::Where(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
         Core::LetIn(_, _, p) => first_assign(x, &p.0),
         Core::LoopFor(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
         Core::TypedDecl(_, t) => first_assign(x, t),
@@ -536,6 +555,7 @@ fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, permeable: bool, b
                     match lookup(env, a) {
                         None => new_local(permeable & has(known, a), a, first_assign(a, body), o),
                         Some(Bound::Local(_)) => {}
+                        Some(Bound::Static(_)) => {}
                         Some(_) => {
                             if top_global(env, a) {
                                 new_local(permeable, a, first_assign(a, body), o);
@@ -644,9 +664,26 @@ fn first_dup(xs: &[Vec<u8>]) -> Option<Vec<u8>>
 
 /// A method body's scope (`sc.open_method`): its parameters' locals, then its own declarations and
 /// what it assigns, as a hard block's.
+/// The first name a method's own `local`s declare that is one of its static parameters (`sc.static_decl`,
+/// #1519).
+fn static_decl(env: &[Frame], ds: &[(Vec<u8>, bool)]) -> Option<Vec<u8>>
+    ensures { result ≡ sc.static_decl env.now ds.now }
+{
+    match ds.split_first() {
+        None => None,
+        Some((d, rest)) => {
+            if !d.1 & is_static(env, &d.0) { Some(copy(&d.0)) } else { static_decl(env, rest) }
+        }
+    }
+}
+
 fn open_method(known: &[Vec<u8>], env: &[Frame], ns: &[Vec<u8>], d: &Direct, body: &Core, st: State) -> (Frame, Vec<usize>, State)
     ensures { result ≡ sc.open_method known.now env.now ns.now d.now body.now st }
 {
+    let mut st = st;
+    if let Some(x) = static_decl(env, &d.decls) {
+        fail(&mut st, Error::StaticLocal(x));
+    }
     let mut binds: Vec<(Vec<u8>, Bound)> = Vec::new();
     binds.push((b"#self#".to_vec(), Bound::Local(0)));
     let mut i = 1;
@@ -679,7 +716,18 @@ fn read(env: &[Frame], x: Vec<u8>) -> Res
 {
     match lookup(env, &x) {
         Some(Bound::Local(k)) => Res::Slot(k),
+        Some(Bound::Static(k)) => Res::Static(k),
         _ => Res::Global(x),
+    }
+}
+
+/// Whether a name's innermost binding is a static parameter (`sc.is_static`, #1519).
+fn is_static(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.is_static env.now x.now }
+{
+    match lookup(env, x) {
+        Some(Bound::Static(_)) => true,
+        _ => false,
     }
 }
 
@@ -767,6 +815,12 @@ fn types_in(bs: &[(Vec<u8>, Bound)], c: &Core) -> Vec<(Vec<u8>, Option<TExpr>)>
             a.append(&mut b);
             a
         }
+        Core::Where(_, p) => {
+            let mut a = types_in(bs, &p.0);
+            let mut b = types_in(bs, &p.1);
+            a.append(&mut b);
+            a
+        }
         Core::Destructure(p, _) => types_in(bs, &p.1),
         Core::LetIn(_, _, p) => types_in(bs, &p.0),
         Core::LoopFor(_, p) => {
@@ -845,6 +899,7 @@ fn write(env: &[Frame], x: Vec<u8>, v: Res) -> Res
 {
     match lookup(env, &x) {
         Some(Bound::Local(k)) => typed_slot(env, type_of(env, &x), k, v),
+        Some(Bound::Static(_)) => Res::Bad,
         _ => Res::SetGlobal(x, Box::new(v)),
     }
 }
@@ -895,6 +950,12 @@ fn outers(c: &Core) -> Vec<Vec<u8>>
             out.append(&mut more);
             out
         }
+        Core::Where(_, p) => {
+            let mut out = outers(&p.0);
+            let mut more = outers(&p.1);
+            out.append(&mut more);
+            out
+        }
         Core::LetIn(_, _, p) => outers(&p.0),
         Core::LoopFor(_, p) => {
             let mut out = outers(&p.0);
@@ -935,6 +996,7 @@ fn jl_first(c: &Core) -> Option<Error>
         Core::LoopFor(_, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::Seq(p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::SsaLet(_, p) => jl_or_else(jl_first(&p.0), &p.1),
+        Core::Where(_, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::Destructure(p, _) => {
             if short(&p.0, &p.1) {
                 Some(Error::ShortTuple)
@@ -973,6 +1035,7 @@ fn has_invalid(c: &Core) -> bool
         Core::LoopFor(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Seq(p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::SsaLet(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
+        Core::Where(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Destructure(p, _) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Method(_, _, p) => has_invalid(&p.1),
         Core::Lambda(_, _, p) => has_invalid(&p.1),
@@ -994,6 +1057,7 @@ fn has_const(c: &Core) -> bool
         Core::LoopFor(_, p) => has_const(&p.0) | has_const(&p.1),
         Core::Seq(p) => has_const(&p.0) | has_const(&p.1),
         Core::SsaLet(_, p) => has_const(&p.0) | has_const(&p.1),
+        Core::Where(_, p) => has_const(&p.0) | has_const(&p.1),
         Core::Destructure(p, _) => has_const(&p.0) | has_const(&p.1),
         Core::Method(_, _, p) => has_const(&p.1),
         Core::Lambda(_, _, p) => has_const(&p.1),
@@ -1015,6 +1079,7 @@ fn fn_const(c: &Core) -> bool
         Core::LoopFor(_, p) => fn_const(&p.0) | fn_const(&p.1),
         Core::Seq(p) => fn_const(&p.0) | fn_const(&p.1),
         Core::SsaLet(_, p) => fn_const(&p.0) | fn_const(&p.1),
+        Core::Where(_, p) => fn_const(&p.0) | fn_const(&p.1),
         Core::Destructure(p, _) => fn_const(&p.0) | fn_const(&p.1),
         Core::Method(_, _, p) => has_const(&p.1),
         Core::Lambda(_, _, p) => has_const(&p.1),
@@ -1059,6 +1124,22 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let (rb, st2) = res(known, env, h, b, st1);
             (Res::SsaLet(x, Box::new((ra, rb))), st2)
         }
+        // A static parameter (#1519), at the top: its `TypeVar` call, then the definition in a frame that
+        // binds it to the next index, the frames' count.
+        Core::Where(x, p) => {
+            if !at_top(env) {
+                return (Res::Bad, st);
+            }
+            let (a, b) = *p;
+            let (ra, st1) = res(known, env, h, a, st);
+            let k = env.len();
+            let mut binds: Vec<(Vec<u8>, Bound)> = Vec::new();
+            binds.push((copy(&x), Bound::Static(k)));
+            env.insert(0, Frame { top: true, binds, types: Vec::new() });
+            let (rb, st2) = res(known, env, h, b, st1);
+            env.remove(0);
+            (Res::Where(x, Box::new((ra, rb))), st2)
+        }
         Core::Head(g) => (Res::Head(g), st),
         Core::Named(t) => (Res::Named(t), st),
         Core::Kw => (Res::Kw, st),
@@ -1070,6 +1151,12 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         }
         Core::Assign(x, _, v) => {
             let (rv, st1) = res(known, env, h, *v, st);
+            // A static parameter assigned (#1519): Julia's error.
+            if is_static(env, &x) {
+                let mut st2 = st1;
+                fail(&mut st2, Error::StaticWrite);
+                return (Res::Bad, st2);
+            }
             (write(env, x, rv), st1)
         }
         Core::DeclLocal(_) => (Res::Void, st),
@@ -1123,6 +1210,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             Some(Bound::Local(k)) => {
                 if is_typed(env, &x) { (Res::Bad, st) } else { (Res::TakeSlot(k), st) }
             }
+            Some(Bound::Static(_)) => (Res::Bad, st),
             _ => (Res::TakeGlobal(x), st),
         },
         Core::Destructure(p, _) => {
@@ -1139,6 +1227,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 Some(Bound::Local(k)) => {
                     if typed { (Res::Bad, st) } else { (Res::TakeSlot(k), st) }
                 }
+                Some(Bound::Static(_)) => (Res::Bad, st),
                 _ => {
                     let mut st1 = st;
                     fail(&mut st1, Error::OuterMissing);
@@ -1395,11 +1484,38 @@ fn closure_fin(lf: bool, env: &[Frame], f: Vec<u8>, r: Res, st: State) -> (Res, 
     if lf { (write(env, f, r), st) } else { (r, st) }
 }
 
+/// Whether a frame binds a static parameter (`sc.binds_static`, #1519).
+fn binds_static(bs: &[(Vec<u8>, Bound)]) -> bool
+    ensures { result ≡ sc.binds_static bs.now }
+{
+    match bs.split_first() {
+        None => false,
+        Some((b, rest)) => match b.1 {
+            Bound::Static(_) => true,
+            _ => binds_static(rest),
+        },
+    }
+}
+
+/// Whether the frames bind one (`sc.has_static`, #1519).
+fn has_static(env: &[Frame]) -> bool
+    ensures { result ≡ sc.has_static env.now }
+{
+    match env.split_first() {
+        None => false,
+        Some((f, rest)) => binds_static(&f.binds) | has_static(rest),
+    }
+}
+
 /// A closure resolved (`sc.closure_case`, its body by `sc.res`): a local function's when `lf`.
 fn closure_res(known: &[Vec<u8>], env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
     ensures { result ≡ sc.closure_case known.now env.old lf f at ps body st (λ e s. sc.res known.now e true body s) }
     ensures same { env.new ≡ env.old }
 {
+    // A closure inside a method with static parameters (#1519) isn't supported yet.
+    if has_static(env) {
+        return closure_fin(lf, env, f, Res::Bad, st);
+    }
     match params(&ps) {
         None => closure_fin(lf, env, f, Res::Bad, st),
         Some((ns, ts)) => {

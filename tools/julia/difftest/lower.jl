@@ -53,6 +53,9 @@ function error_code(msg)
         "gc_safe must be true or false", "too many options provided to @ccall", "bad option to ccall",
         "@ccall function name must be", "interpolated value should be a variable", "expected call expression with return type")) &&
         return "foreign"
+    # A static parameter assigned, or declared `local` in its method (#1519).
+    startswith(msg, "syntax: cannot overwrite a static parameter") && return "static_write"
+    occursin("conflicts with an existing static parameter from the same scope", msg) && return "static_local"
     "other"
 end
 

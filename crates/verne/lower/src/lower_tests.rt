@@ -8,7 +8,7 @@ use check::{check_kept_pure, Choices, Config, Property};
 use lower_testing::{definition, program, statement};
 use eval::eval_ir::{eval_ir, run_ir, Run};
 use eval::process::{start, BindingKind, Event, Global, Observer, Process, Stream};
-use expect::{eq, note, quoted, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
+use expect::{elements_are, eq, is_empty, note, quoted, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
 use crate::reval::{reval, Flow, RCtx, RState, Stop};
@@ -1412,6 +1412,72 @@ fn resolves_typed_locals() -> u8
     }).finish()
 }
 
+/// A method's static parameters (#1519): bound in its frame, read by index in its body and in a later
+/// bound; assigning one, or `local` of one in its method, is 1.14's error; a closure inside isn't supported
+/// yet, nor a `where` below the top.
+#[test]
+#[partial]
+fn resolves_static_parameters() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let known: Vec<Vec<u8>> = Vec::new();
+        let err = |src: &[u8]| -> Vec<u8> total_if { ⊤ } {
+            let (_, st) = crate::scopes::resolve(&known, crate::desugar_first(src));
+            match st.err {
+                Some(crate::scopes::Error::StaticWrite) => b"write".to_vec(),
+                Some(crate::scopes::Error::StaticLocal(x)) => x,
+                Some(_) => b"other".to_vec(),
+                None => Vec::new(),
+            }
+        };
+        expect_that_pure!(log, err(b"function f(x::T) where T; T = 1; end"), eq(b"write".to_vec()));
+        expect_that_pure!(log, err(b"function f(x::T) where T; local T; 1; end"), eq(b"T".to_vec()));
+        expect_that_pure!(log, err(b"function f(x::T) where T; let; T = 1; end; end"), eq(b"write".to_vec()));
+        expect_that_pure!(log, err(b"function f(x::T) where T; let; local T = 1; end; end"), eq(Vec::new()));
+        expect_that_pure!(log, err(b"f(x::T) where T = T"), eq(Vec::new()));
+        let reads = |src: &[u8]| -> Vec<usize> total_if { ⊤ } {
+            let (r, _) = crate::scopes::resolve(&known, crate::desugar_first(src));
+            statics_read(&r)
+        };
+        expect_that_pure!(log, reads(b"f(x::T) where T = T"), elements_are![eq(1)]);
+        // `S`'s bound reads `T`, its `TypeVar`; the body reads both.
+        expect_that_pure!(log, reads(b"f(x::S) where {T, S<:Vector{T}} = (T, S)"), elements_are![eq(1), eq(1), eq(2)]);
+        // A local of the same name in a nested scope hides it.
+        expect_that_pure!(log, reads(b"function f(x::T) where T; let T = 1; T; end; end"), is_empty());
+        // A closure inside: refused (a parametric closure type, not supported yet); a `where` below the top too.
+        expect_that_pure!(log, reads(b"function f(x::T) where T; g() = T; g(); end"), elements_are![eq(0)]);
+        expect_that_pure!(log, reads(b"let\n  f(x::T) where T = T\nend"), elements_are![eq(0)]);
+            Ok(())
+    }).finish()
+}
+
+/// The static parameters a resolved tree reads, in tree order, through `where`s and methods' bodies (#1519);
+/// 0 for a refusal (`Bad`).
+fn statics_read(r: &crate::scopes::Res) -> Vec<usize> {
+    use crate::scopes::Res;
+    let mut out: Vec<usize> = Vec::new();
+    let mut todo: Vec<&Res> = Vec::new();
+    todo.push(r);
+    for _ in 0..WALK_STEPS {
+        let Some(t) = todo.pop() else { return out };
+        match t {
+            Res::Static(k) => out.push(*k),
+            Res::Bad => out.push(0),
+            Res::Where(_, p) | Res::SsaLet(_, p) | Res::App(p) | Res::Init(_, p) | Res::Loop(_, p) | Res::Seq(p) | Res::Destructure(p) => {
+                todo.push(&p.1);
+                todo.push(&p.0);
+            }
+            Res::SetSlot(_, v) | Res::SetGlobal(_, v) | Res::Block(_, v) | Res::Method(_, _, _, _, v) => todo.push(v),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// How many nodes `has_form` looks at, at most: far more than any test's tree has.
 const WALK_STEPS: usize = 1 << 20;
 
@@ -1434,7 +1500,7 @@ fn has_form(r: &crate::scopes::Res, bad: bool) -> bool {
                     return true;
                 }
             }
-            Res::App(p) | Res::Init(_, p) | Res::Loop(_, p) | Res::Seq(p) | Res::Destructure(p) => {
+            Res::App(p) | Res::Init(_, p) | Res::Loop(_, p) | Res::Seq(p) | Res::Destructure(p) | Res::Where(_, p) => {
                 todo.push(&p.1);
                 todo.push(&p.0);
             }

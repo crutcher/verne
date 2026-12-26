@@ -242,6 +242,9 @@ pub enum Core {
     FnDecl(Vec<u8>),
     /// A method's definition: its function's name, then its parameters and its body (#656).
     Method(Vec<u8>, usize, Box<(Core, Core)>),
+    /// A static parameter of the definition inside (#1519): its name, its `Core.TypeVar` call, and the
+    /// definition.
+    Where(Vec<u8>, Box<(Core, Core)>),
     /// An anonymous function (#1578): its name (`#->#` or `#anon#`), where it starts, then its parameters
     /// and its body.
     Lambda(Vec<u8>, usize, Box<(Core, Core)>),
@@ -292,6 +295,7 @@ impl Model for Core {
     ghost Destructure = { λ pair sp. ds.destructure pair.0 sp pair.1 };
     ghost FnDecl = { ds.fn_decl };
     ghost Method = { λ f at pair. ds.method f at pair.0 pair.1 };
+    ghost Where = { λ x pair. ds.where_m x pair.0 pair.1 };
     ghost Lambda = { λ f at pair. ds.lambda f at pair.0 pair.1 };
     ghost Param = { ds.param };
     ghost TypeDecl = { ds.type_decl };
@@ -508,7 +512,7 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                         let value = dsg(n, v);
                         return def_of(n, sp.start, l, value);
                     }
-                    // `f(x::T) where T = …` (#1235): static parameters aren't supported yet.
+                    // `f(x::T) where T = …` (#1519): a method with static parameters.
                     if is_where(&l) {
                         let value = dsg(n, v);
                         return def_where(n, sp.start, l, value);
@@ -3556,6 +3560,7 @@ pub fn has_def(c: &Core) -> bool
         Core::Scope(_, b) => has_def(b),
         Core::LetIn(_, _, p) => has_def(&p.0) | has_def(&p.1),
         Core::SsaLet(_, p) => has_def(&p.0) | has_def(&p.1),
+        Core::Where(_, p) => has_def(&p.0) | has_def(&p.1),
         Core::LoopFor(_, p) => has_def(&p.0) | has_def(&p.1),
         Core::Destructure(p, _) => has_def(&p.0) | has_def(&p.1),
         _ => false,
@@ -3596,21 +3601,56 @@ fn where_inner(e: &Expr) -> Option<Expr>
     }
 }
 
-/// A `where` signature's call, its bounds dropped (`ds.where_call`, #1235).
-fn where_call(e: Expr) -> Expr
-    ensures { result ≡ ds.where_call e }
+/// Whether an expression is the head `where` (`ds.is_where_head`, #1519).
+fn is_where_head(e: &Expr) -> bool
+    ensures { result ≡ ds.is_where_head e.now }
 {
-    match where_inner(&e) {
-        Some(c) => c,
-        None => e,
+    match e {
+        Expr::Head(g, _) => same_head(*g, Head::Token(TokenKind::KwWhere)),
+        _ => false,
     }
 }
 
-/// A method with static parameters (`ds.def_where`, #1235): `bad` applied to the method without them.
+/// One static parameter around a definition (`ds.wrap_static`'s step, #1519): a `Where` with its
+/// `Core.TypeVar(:T, …)` call.
+fn static1(x: (Vec<u8>, Vec<Core>), m: Core) -> Core
+    ensures { result ≡ ds.wrap_static (x ∷ []) m }
+{
+    let (t, args) = x;
+    let tv = capply_all(app(app(Core::Head(Head::Call), Core::CoreRef(b"TypeVar".to_vec())), Core::Quoted(t.clone())), args);
+    Core::Where(t, Box::new((tv, m)))
+}
+
+/// A definition's static parameters around it, the first outermost (`ds.wrap_static`, #1519).
+fn wrap_static(bs: Vec<(Vec<u8>, Vec<Core>)>, m: Core) -> Core
+    ensures { result ≡ ds.wrap_static bs m }
+{
+    let mut acc = m;
+    let mut rest = bs;
+    while rest.len() > 0 {
+        let Some(x) = rest.pop() else { return acc };
+        acc = static1(x, acc);
+    }
+    acc
+}
+
+/// A method with static parameters (`ds.def_where`, #1519): its definition with each `where` bound
+/// around it; unsupported for a `where` around a `where`, or a bound that isn't one.
 fn def_where(n: u64, at: usize, sig: Expr, body: Core) -> Core
     ensures { result ≡ ds.def_where (ds.dsg n) at sig body }
 {
-    Core::App(Box::new((Core::Bad, def_of(n, at, where_call(sig), body))))
+    match &sig {
+        Expr::App(_) => {}
+        _ => return Core::Bad,
+    }
+    let (h, rev) = spine(sig);
+    let mut rest = rev;
+    let Some(c) = rest.pop() else { return Core::Bad };
+    if !is_where_head(&h) | is_where(&c) {
+        return Core::Bad;
+    }
+    let Some(bs) = tv_bounds(n, rest) else { return Core::Bad };
+    wrap_static(bs, def_of(n, at, c, body))
 }
 
 /// A definition by its signature (`ds.def_any`, #1235): with static parameters, or not.

@@ -141,6 +141,11 @@ pub data Core : Type 0 where
   -- A method's definition (#656): its function's name, where the definition starts (its first byte,
   -- #642), its parameters (a `Tuple` head over `param`s), and its body.
   method : List ℕ → ℕ → Core → Core → Core
+  -- A static parameter of the definition inside (#1519; `f(x::T) where T = …`): its name, its
+  -- `Core.TypeVar(:T, …)` call, evaluated before the definition (a bound may name the parameters outside
+  -- it), and the definition (another `where_m`, the next parameter, or the method), whose signature and body
+  -- may name it.
+  where_m : List ℕ → Core → Core → Core
   -- An anonymous function (#1578): `x -> body` (named `#->#`, as JuliaLowering names it) or
   -- `function (x) … end` (`#anon#`); where it starts (its first byte, which finds its closure's name in
   -- lowering); its parameters (a `Tuple` head over `param`s, as a method's); and its body.
@@ -177,6 +182,7 @@ csize (scope k b) = csize b + 1
 csize (let_in k x v b) = csize v + csize b + 1
 csize (ssa_let x v b) = csize v + csize b + 1
 csize (path_ref m s d) = csize s + csize d + 1
+csize (where_m x v b) = csize v + csize b + 1
 csize (loop_for l it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
 csize (destructure p sp v) = csize p + csize v + 1
@@ -772,6 +778,37 @@ def_of d at sig body = cond (is_rettype sig) (def_rt d at sig body) (def_call d 
 abbrev pub is_def_lhs : Expr → Bool
 is_def_lhs l = is_call l || is_rettype l
 
+-- ---- `where` (#1235)
+
+-- `T<:U` and `T>:L`, by the head: the variable, and its `Core.TypeVar`'s arguments after its name, `U`,
+-- and `L` and `Core.Any`.
+abbrev pub tv_pair : (Expr → Core) → Head → List ℕ → Expr → Option (List ℕ × List Core)
+tv_pair d h t u = cond (same_head h (HeadToken Subtype)) (some (t, d u ∷ []))
+  (cond (same_head h (HeadToken Supertype)) (some (t, d u ∷ core_ref (bytes "Any") ∷ [])) none)
+
+-- `L<:T<:U` and `U>:T>:L`, by the comparison's operators: the variable, and `L` and `U`, the lower bound
+-- first as Julia evaluates them.
+abbrev pub tv_chain : (Expr → Core) → List ℕ → List ℕ → List ℕ → Expr → Expr → Option (List ℕ × List Core)
+tv_chain d o o2 t l u = cond (same o (bytes "<:") && same o2 (bytes "<:")) (some (t, d l ∷ d u ∷ []))
+  (cond (same o (bytes ">:") && same o2 (bytes ">:")) (some (t, d u ∷ d l ∷ [])) none)
+
+-- A `where` bound, by its spine: `T`, `T<:U`, `T>:L`, `L<:T<:U` or `U>:T>:L`. Anything else is Julia's
+-- syntax error ("expected type name or type bounds").
+abbrev pub tv_shape : (Expr → Core) → Expr → List Expr → Option (List ℕ × List Core)
+tv_shape d (e_sym t _) [] = some (t, [])
+tv_shape d (e_head h _) (e_sym t _ ∷ u ∷ []) = tv_pair d h t u
+tv_shape d (e_head h _) (l ∷ e_sym o _ ∷ e_sym t _ ∷ e_sym o2 _ ∷ u ∷ []) = cond (same_head h Comparison) (tv_chain d o o2 t l u) none
+tv_shape d other args = none
+
+abbrev pub tv_of : (Expr → Core) → Expr → Option (List ℕ × List Core)
+tv_of d e = let (h, args) = spine e in tv_shape d h args
+
+-- A `where`'s bounds, each by `tv_of`, after `acc`: ast splices braces, so `A where {T, S<:T}` is
+-- `(where A T (<: S T))` and `A where {}` is `(where A)` (#296 layer 4).
+abbrev pub tv_bounds : (Expr → Core) → List (List ℕ × List Core) → List Expr → Option (List (List ℕ × List Core))
+tv_bounds d acc [] = some acc
+tv_bounds d acc (b ∷ bs) = elim (tv_of d b) [ | some x ↦ tv_bounds d (acc ++ (x ∷ [])) bs | none ↦ none ]
+
 -- Whether a signature is a `where`: `f(x::T) where T = …` and `function f(x::T) where T … end` define a
 -- method with static parameters (#1235).
 abbrev pub is_where : Expr → Bool
@@ -787,17 +824,32 @@ where_inner (e_app (e_head g sp) x) = cond (same_head g (HeadToken KwWhere)) (so
 where_inner (e_app f a) = where_inner f
 where_inner other = none
 
--- A `where` signature's call, its bounds dropped. (By clauses, so that it stays folded where `e` is
--- unknown, as in `eq_of`'s other branches.)
-abbrev pub where_call : Expr → Expr
-where_call (e_app f a) = elim (where_inner (e_app f a)) [ | some c ↦ c | none ↦ e_app f a ]
-where_call other = other
 
--- A method with static parameters (#1235) isn't supported yet (#1236 adds their IR): `bad` applied to the
--- method without them, which throws `Unsupported` when it runs, and whose scopes are still resolved. (A
--- static parameter in its body is read as a global there, and assigning it isn't Julia's error.)
+-- Whether an expression is the head `where`.
+abbrev pub is_where_head : Expr → Bool
+is_where_head (e_head g sp) = same_head g (HeadToken KwWhere)
+is_where_head other = false
+
+-- A definition's static parameters around it (#1519), the first outermost: each a `where_m` with its
+-- `Core.TypeVar(:T, …)` call.
+abbrev pub wrap_static : List (List ℕ × List Core) → Core → Core
+wrap_static [] m = m
+wrap_static (x ∷ rest) m = where_m x.0 (capply (head Call) (core_ref (bytes "TypeVar") ∷ quoted x.0 ∷ x.1)) (wrap_static rest m)
+
+-- A `where` signature's spine (#1519): `(where call b…)`, its call and its bounds (ast splices braces, so
+-- `where {T, S}` is two). A `where` around a `where` (`f(x) where T where S`) isn't supported yet, nor a
+-- bound that isn't a name or `T<:U`, `T>:L`, `L<:T<:U`.
+abbrev pub where_def : (Expr → Core) → ℕ → Expr → List Expr → Core → Core
+where_def d at h [] body = bad
+where_def d at h (c ∷ bs) body = cond (is_where_head h && not (is_where c))
+  (elim (tv_bounds d [] bs) [ | some xs ↦ wrap_static xs (def_of d at c body) | none ↦ bad ]) bad
+
+-- A method with static parameters (#1519): its definition with each `where` bound around it, as
+-- JuliaLowering evaluates them before `define_method`. (By clauses, so that it stays folded where `sig` is
+-- unknown, as in `eq_of`'s other branches.)
 abbrev pub def_where : (Expr → Core) → ℕ → Expr → Core → Core
-def_where d at sig body = app bad (def_of d at (where_call sig) body)
+def_where d at (e_app f a) body = let (h, args) = spine (e_app f a) in where_def d at h args body
+def_where d at other body = bad
 
 -- A definition by its signature: with static parameters, or not.
 abbrev pub def_any : (Expr → Core) → ℕ → Expr → Core → Core
@@ -818,6 +870,7 @@ has_def (seq a b) = has_def a || has_def b
 has_def (scope k b) = has_def b
 has_def (let_in k x v b) = has_def v || has_def b
 has_def (ssa_let x v b) = has_def v || has_def b
+has_def (where_m x v b) = has_def v || has_def b
 has_def (loop_for l it b) = has_def it || has_def b
 has_def (destructure p sp v) = has_def p || has_def v
 has_def other = false
@@ -1016,36 +1069,7 @@ struct_of d at args = bad
 abbrev pub quote_of : List Expr → Core
 quote_of args = bad
 
--- ---- `where` (#1235)
-
--- `T<:U` and `T>:L`, by the head: the variable, and its `Core.TypeVar`'s arguments after its name, `U`,
--- and `L` and `Core.Any`.
-abbrev pub tv_pair : (Expr → Core) → Head → List ℕ → Expr → Option (List ℕ × List Core)
-tv_pair d h t u = cond (same_head h (HeadToken Subtype)) (some (t, d u ∷ []))
-  (cond (same_head h (HeadToken Supertype)) (some (t, d u ∷ core_ref (bytes "Any") ∷ [])) none)
-
--- `L<:T<:U` and `U>:T>:L`, by the comparison's operators: the variable, and `L` and `U`, the lower bound
--- first as Julia evaluates them.
-abbrev pub tv_chain : (Expr → Core) → List ℕ → List ℕ → List ℕ → Expr → Expr → Option (List ℕ × List Core)
-tv_chain d o o2 t l u = cond (same o (bytes "<:") && same o2 (bytes "<:")) (some (t, d l ∷ d u ∷ []))
-  (cond (same o (bytes ">:") && same o2 (bytes ">:")) (some (t, d u ∷ d l ∷ [])) none)
-
--- A `where` bound, by its spine: `T`, `T<:U`, `T>:L`, `L<:T<:U` or `U>:T>:L`. Anything else is Julia's
--- syntax error ("expected type name or type bounds").
-abbrev pub tv_shape : (Expr → Core) → Expr → List Expr → Option (List ℕ × List Core)
-tv_shape d (e_sym t _) [] = some (t, [])
-tv_shape d (e_head h _) (e_sym t _ ∷ u ∷ []) = tv_pair d h t u
-tv_shape d (e_head h _) (l ∷ e_sym o _ ∷ e_sym t _ ∷ e_sym o2 _ ∷ u ∷ []) = cond (same_head h Comparison) (tv_chain d o o2 t l u) none
-tv_shape d other args = none
-
-abbrev pub tv_of : (Expr → Core) → Expr → Option (List ℕ × List Core)
-tv_of d e = let (h, args) = spine e in tv_shape d h args
-
--- A `where`'s bounds, each by `tv_of`, after `acc`: ast splices braces, so `A where {T, S<:T}` is
--- `(where A T (<: S T))` and `A where {}` is `(where A)` (#296 layer 4).
-abbrev pub tv_bounds : (Expr → Core) → List (List ℕ × List Core) → List Expr → Option (List (List ℕ × List Core))
-tv_bounds d acc [] = some acc
-tv_bounds d acc (b ∷ bs) = elim (tv_of d b) [ | some x ↦ tv_bounds d (acc ++ (x ∷ [])) bs | none ↦ none ]
+-- ---- `where` (#1235): the bounds' parts are above, with a method's.
 
 -- One bound around `body`, as Julia 1.14 lowers `body where T`: a hard block whose own local `T` starts as
 -- `Core.TypeVar(:T, …)`, evaluated outside it, and whose value is `Core.UnionAll(T, body)`.
