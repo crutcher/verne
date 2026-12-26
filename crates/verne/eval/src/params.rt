@@ -14,8 +14,10 @@ use types::gshow::show_open;
 use types::gstore::{put_g, union_all, GNode};
 use types::gunion::union_g;
 use types::show::show_type;
+use types::named::{instantiate_named, Named};
 use types::structs::{declare_name, g_handle, instantiate_struct, name_of};
 use types::templates::Instance;
+use types::type_of::type_value;
 use types::{intern, Node, Param};
 use crate::define;
 use lexer::scan::same;
@@ -388,7 +390,8 @@ fn found(d: u32, ds: &mut Defs) -> Outcome
     Outcome::Ok(Value::Type(TyRef::TyA(n as u32), Box::new(shown)))
 }
 
-/// `Core.apply_type(P, X…)` of the wrapper at open store handle `h` (`pm.apply_param`, #1236): the
+/// `Core.apply_type(P, X…)` of the wrapper at open store handle `h` (`pm.apply_param`, #1236), or of
+/// `NamedTuple` (`apply_named`, #2044): the
 /// instance `instantiate_struct` finds or makes, as a type value printed as Julia shows it (`P{Int64}`);
 /// Julia's `TypeError` for a parameter outside its bounds. A head that is no declared type name's wrapper,
 /// a parameter that isn't a Stage A type, and anything `instantiate_struct` doesn't make (another number of
@@ -397,6 +400,12 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (pm.apply_param h args.now ds.old).0 }
     ensures defs { ds.new ≡ (pm.apply_param h args.now ds.old).1 }
 {
+    if h == NAMED_HEAD {
+        if args.len() != 2 {
+            return Outcome::Thrown(Exception::Refused(3025));
+        }
+        return apply_named(&args[0], &args[1], ds);
+    }
     let Some(k) = name_of(&ds.wrappers, h) else {
         return Outcome::Thrown(Exception::Refused(3020));
     };
@@ -413,6 +422,144 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
         return Outcome::Thrown(misfit_error(ds, k, *i, args));
     }
     Outcome::Thrown(Exception::Refused(3022))
+}
+
+// ---- `NamedTuple{names, T}` (#2044, layer 3)
+
+/// The handle `NamedTuple`'s value carries (`pm.NAMED_HEAD`, #2044). Its wrapper, `NamedTuple{names, T}
+/// where T<:Tuple where names`, isn't in the open store: its bound `Union{}` would need a node of the
+/// store a process starts with. So the value is told apart by this handle, which no wrapper of the open
+/// store reaches in practice (`put_g` stops at 2^32 nodes), and `apply_param` checks it first.
+pub const NAMED_HEAD: u32 = 4294967295;
+
+/// `NamedTuple`, the type name's wrapper as a value (`pm.named_head`): Core's and Base's binding.
+pub fn named_head() -> Value
+    ensures { result ≡ pm.named_head }
+{
+    Value::Type(TyRef::TyG(NAMED_HEAD, OpenKind::All, false), Box::new(b"NamedTuple".to_vec()))
+}
+
+/// A type Base and Core name, as a value (`pm.base_type`, #655, #2044): a Stage A type (`type_value`), or
+/// `NamedTuple`'s wrapper (`named_head`).
+pub fn base_type(n: &[u8]) -> Option<Value>
+    ensures { result ≡ pm.base_type n.now }
+{
+    match type_value(n) {
+        Some((h, shown)) => Some(base::values::stage_type(h, shown)),
+        None => {
+            if same(n, b"NamedTuple") {
+                Some(named_head())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The symbols of `vs` up to the first value that isn't one, and that value (`pm.sym_prefix`).
+fn sym_prefix(vs: &[Value]) -> (Vec<Vec<u8>>, Option<Value>)
+    ensures { result ≡ pm.sym_prefix vs.now [] }
+{
+    let mut acc: Vec<Vec<u8>> = Vec::new();
+    for v in vs {
+        match v {
+            Value::Symbol(x) => acc.push(x.as_ref().clone()),
+            _ => return (acc, Some(v.clone())),
+        }
+    }
+    (acc, None)
+}
+
+/// The names `NamedTuple{names, T}` reads (`pm.names_read`), and Julia 1.14's `TypeError` for the first
+/// that isn't a symbol, or for `names` that aren't a tuple: those before it are read, since rc1 checks
+/// each name in turn, a repeat before the error that follows.
+fn names_read(n: &Value) -> (Vec<Vec<u8>>, Option<Exception>)
+    ensures { result ≡ pm.names_read n.now }
+{
+    match n {
+        Value::Tuple(xs) => {
+            let (ns, bad) = sym_prefix(xs);
+            match bad {
+                Some(x) => (ns, Some(Exception::TypeErrorIn(
+                    Box::new(b"NamedTuple".to_vec()), Box::new(b"name".to_vec()), Box::new(b"Symbol".to_vec()), Box::new(x)))),
+                None => (ns, None),
+            }
+        }
+        _ => (Vec::new(), Some(Exception::TypeErrorIn(
+            Box::new(b"NamedTuple".to_vec()), Box::new(b"names".to_vec()), Box::new(b"Tuple".to_vec()), Box::new(n.clone())))),
+    }
+}
+
+/// Julia 1.14's error for a name of `NamedTuple{names, T}` that repeats an earlier one, name `i`
+/// (`pm.repeated_error`).
+fn repeated_error(names: &[Vec<u8>], i: usize) -> Exception
+    ensures { result ≡ pm.repeated_error names.now i }
+{
+    let mut m: Vec<u8> = b"duplicate field name in NamedTuple: \"".to_vec();
+    if i < names.len() {
+        m.extend_from_slice(&names[i]);
+    }
+    m.extend_from_slice(b"\" is not unique");
+    Exception::ErrorException(m)
+}
+
+/// The error read from the names, if there was one, else `e` (`pm.or_bad`).
+fn or_bad(bad: Option<Exception>, e: Exception) -> Exception
+    ensures { result ≡ pm.or_bad bad e }
+{
+    match bad {
+        Some(b) => b,
+        None => e,
+    }
+}
+
+/// The declaration `instantiate_named` made, if the names were all read (`pm.named_ok`).
+fn named_ok(r: &Named, bad: &Option<Exception>) -> Option<u32>
+    ensures { result ≡ pm.named_ok r.now bad.now }
+{
+    match r {
+        Named::NamedOk(d) => match bad {
+            None => Some(*d),
+            Some(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// Julia 1.14's error for what `instantiate_named` gave (`pm.named_error`): rc1 checks `T`'s bound, then
+/// each name (`names_read`'s error, `bad`), then `T`.
+fn named_error(r: &Named, names: &[Vec<u8>], x: &Value, bad: Option<Exception>) -> Exception
+    ensures { result ≡ pm.named_error r.now names.now x.now bad }
+{
+    match r {
+        Named::NamedMisfit(_) => Exception::TypeErrorIn(
+            Box::new(b"NamedTuple".to_vec()), Box::new(b"T".to_vec()), Box::new(b"T<:Tuple".to_vec()), Box::new(x.clone())),
+        Named::NamedRepeated(i) => repeated_error(names, *i),
+        Named::NamedLengths => or_bad(bad, Exception::ErrorException(b"NamedTuple names and field types must have matching lengths".to_vec())),
+        Named::NamedNotData => or_bad(bad, Exception::ErrorException(b"NamedTuple field type must be a tuple datatype".to_vec())),
+        _ => or_bad(bad, Exception::Refused(3027)),
+    }
+}
+
+/// `Core.apply_type(NamedTuple, n, x)` (`pm.apply_named`, #2044): the type `instantiate_named` finds or
+/// makes, as a type value printed `@NamedTuple{a::Int64}`, or Julia 1.14's error, in its order: `x`
+/// outside `T<:Tuple`; a name that repeats an earlier one, or the first that isn't a symbol (`names_read`);
+/// names and field types of different lengths; a union `x`. A `x` that isn't a Stage A type, and what
+/// `instantiate_named` can't make (`T` is `Union{}`), aren't supported yet.
+pub fn apply_named(n: &Value, x: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.apply_named n.now x.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.apply_named n.now x.now ds.old).1 }
+{
+    let Some(t) = a_handle(x) else {
+        return Outcome::Thrown(Exception::Refused(3026));
+    };
+    let (names, bad) = names_read(n);
+    let r = instantiate_named(&mut ds.store, &mut ds.decls, &names, t);
+    ds.cache = new_cache();
+    if let Some(d) = named_ok(&r, &bad) {
+        return found(d, ds);
+    }
+    Outcome::Thrown(named_error(&r, &names, x, bad))
 }
 
 /// The type of an open type value, by the kind it carries (`pm.typeof_open`, #2518): `UnionAll` for a
