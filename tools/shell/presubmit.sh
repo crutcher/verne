@@ -239,6 +239,16 @@ case $code in
   *) fail "an unsupported/ program cites no issue, or only closed ones: see tools/typescript/src/unsupported.ts" ;;
 esac
 
+step "Every refusal names a registered site, lifted by an open issue (#2544)"
+# Each `Exception::Refused(N)` is in tests/refusals/registry.tsv, each row is thrown and cites an open issue,
+# and no file has more bare `Exception::Unsupported` than tests/refusals/unmigrated.tsv allows.
+code=0; bun tools/typescript/src/refusals.ts --check || code=$?
+case $code in
+  0) ;;
+  2) echo "warning: the refusal codes' issues' states skipped, since GitHub can't be asked" >&2 ;;
+  *) fail "a refusal is unregistered or bare, or its code is stale: see tools/typescript/src/refusals.ts" ;;
+esac
+
 step "The lexer's and parser's specs check with AnTT alone (#610)"
 tools/shell/spec_check.sh > $TMP/spec_check.$$ 2>&1 || { tail -20 $TMP/spec_check.$$; rm -f $TMP/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
 tail -1 $TMP/spec_check.$$
