@@ -1,7 +1,6 @@
-# A chain whose first left side is a name and whose next is an index naming `end`, `x = a[end] = v`
-# (#2603): 1.14 evaluates `v` first, then `a` and `lastindex(a)` (`expand_assignment`). Verne nested it,
-# `x = (a[end] = v)`, which reads `a` before `v`, so it refuses the form until it follows 1.14's order.
-# Lifted by: #2603
+# A chain whose first left side is a name and whose next is an index naming `end` or `begin`,
+# `x = a[end] = v` (#2603): 1.14 evaluates `v` first, then `a` and `lastindex(a)` (`expand_assignment`),
+# then assigns `x`. Nested, `x = (a[end] = v)`, it would read `a` before `v`.
 mutable struct Box
     x::Int
     y::Int
@@ -20,3 +19,5 @@ x = p("a", b)[end] = p("v", 5)
 println(x, b)
 x = b[begin] = p("v", 6)
 println(x, b)
+f(b) = (x = b[end] = p("v", 8); x)
+println(f(b), b)

@@ -1,7 +1,6 @@
 # A chain whose first left side is a name and whose next is an index with a splat, `r = (g[i, s...] = v)`
-# (#2603): 1.14 evaluates `v` first, then the indices (`expand_assignment`). Verne nested it, which binds
-# the indices before `v`, so it refuses the form until it follows 1.14's order.
-# Lifted by: #2603
+# (#2603): 1.14 evaluates `v` first, then the indices (`expand_assignment`). Nested, it would bind the
+# indices before `v`.
 mutable struct Box
     x::Int
     y::Int
