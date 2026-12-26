@@ -27,7 +27,11 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #2352: a module's type, `typeof(Main)`.
     Module,
     # #2585: a type variable's type, `typeof(TypeVar(:T))`, and a value a program calls.
-    TypeVar]
+    TypeVar,
+    # #2609: the rounding modes' types, each `RoundingMode{T}` of a symbol, whose one value is a constant
+    # (`RoundNearest`, rounding.jl), until a program's parametric structs (#1237).
+    RoundingMode{:Nearest}, RoundingMode{:NearestTiesAway}, RoundingMode{:NearestTiesUp}, RoundingMode{:ToZero},
+    RoundingMode{:FromZero}, RoundingMode{:Up}, RoundingMode{:Down}]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
@@ -52,16 +56,23 @@ end
 # M9 (#1224): a parametric instantiation is an instance of its type name (Julia's `TypeName`, which an
 # alias shares: `AbstractVector{Int64}` is `AbstractArray{Int64, 1}`), with its parameters. A type name
 # isn't a declaration: it is in a table of its own. A parameter is a declared type (kind 0, its
-# declaration's index), an `Int` (kind 1) or a `Bool` (kind 2); a builtin instance has at most two.
+# declaration's index), an `Int` (kind 1), a `Bool` (kind 2) or a `Symbol` (kind 3, its index in the
+# `SYM_` tables, #2609); a builtin instance has at most two.
 const NO_WRAPPER = 65535
 const TYPENAMES = unique([T.name for T in TYPES if T isa DataType && !isempty(T.parameters)])
 wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
 params(T) = T isa DataType ? collect(T.parameters) : []
+# The symbols that are parameters, in order (kind 3's values).
+const SYMS = unique([p for T in TYPES for p in params(T) if p isa Symbol])
+syms = [string(p) for p in SYMS]
+sstarts = cumsum([0; length.(codeunits.(syms))])[1:end-1]
+sbytes = isempty(syms) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in syms])
 function param(p)
     p isa Type && return (0, index(p))
     p isa Bool && return (2, Int(p))
     p isa Int && 0 <= p < 2^32 && return (1, p)
-    error("a builtin instance's parameter $p isn't a declared type, a small Int or a Bool")
+    p isa Symbol && return (3, findfirst(==(p), SYMS) - 1)
+    error("a builtin instance's parameter $p isn't a declared type, a small Int, a Bool or a Symbol")
 end
 for T in TYPES
     length(params(T)) <= 2 || error("$T has more than two parameters: widen the tables")
@@ -253,7 +264,8 @@ println(io, """
 //! primitive type's size in bytes (`Nothing`'s is 0). An instance of an applied type (#1224) names its
 //! type name, `WRAPPERS[i]` (`NO_WRAPPER_INDEX` for any other), an index into the type names'
 //! `TYPENAME_NAMES` tables, and its `PARAM_COUNTS[i]` parameters (at most two): each a kind (0, a
-//! declared type; 1, an `Int`; 2, a `Bool`) and a value.
+//! declared type; 1, an `Int`; 2, a `Bool`; 3, a `Symbol`, the `SYM_LENS[v]` bytes of `SYM_NAMES` from
+//! `SYM_STARTS[v]`) and a value.
 """)
 table(name, xs) = println(io, "pub const $name: [u32; $(length(xs))] = [", join(xs, ", "), "];\n")
 println(io, "/// The supertype of a declaration whose supertype is `Any`.\npub const NO_SUPER: u32 = $NO_SUPER;\n")
@@ -264,6 +276,7 @@ println(io, "/// The wrapper of a declaration that is no instance of an applied 
 table("WRAPPERS", wrapper.(TYPES)); table("PARAM_COUNTS", pcount.(TYPES))
 table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [pcol(T, 1, 2) for T in TYPES])
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
+table("SYM_NAMES", sbytes); table("SYM_STARTS", sstarts); table("SYM_LENS", length.(codeunits.(syms)))
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
 println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`. Every declaration that is no instance is `Core`'s.")
