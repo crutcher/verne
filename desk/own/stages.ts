@@ -74,6 +74,7 @@ const stages=[
   ["ways","delay alternative answers"],
   ["union","Types.union_of","Unions","collapse-size"],
   ["closed","immediate closed lambdas and literals","Sound:45:46+Sound:182:182"],
+  ["give","Verbs.bind on give","gen/Give"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))

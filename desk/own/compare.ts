@@ -13,11 +13,18 @@ const historic=new Set(read("right").trim().split(/\s+/))
 const history=new Map(readFileSync("docs/frontier/rfc02/yardstick/table-repaired.tsv","utf8")
   .trimEnd().split("\n").map(line=>{const a=line.split("\t");return [a[0],a[2]] as const}))
 const rows=[["id","previous","judge","moves","stage","limit_s","elapsed_s","outcome","ending","unproved","wrapped","rc1_1","rc1_2","fuel","completed_moves"]]
-const runs=[["id","batch","stage","limit_s","elapsed_s","fuel","completed_moves","outcome","requests"]]
+const runs=[["id","batch","stage","limit_s","elapsed_s","fuel","completed_moves","outcome","requests","detail"]]
 function why(r:any){
+  if(r.end==="no view")return "no view"
   if(r.reason==="over")return "over"
   if(!r.reason.startsWith("Error:"))return r.reason
-  return r.reason.startsWith("Error: Run failed")&&r.wall>=r.limit-0.1?"timeout":"driver error"
+  const killed=/SIG(KILL|TERM)\b/.test(r.reason)||r.reason.includes("playback limit")
+  return killed&&r.wall>=r.limit-0.1?"timeout":"driver error"
+}
+function detail(r:any){
+  if(r.reason.includes("Unexpected token"))return "wide literal"
+  if(r.reason.includes("playback limit"))return "playback limit"
+  return r.reason.match(/SIG(KILL|TERM)\b/)?.[0]??"-"
 }
 const details=(r:any)=>[String(r.fuel??2000000000),String(r.moves??"-")]
 const queue:{id:string,moves:number}[]=[]
@@ -78,10 +85,10 @@ for(const id of ids){
   }
   const results=attempts.filter(k=>have(k+"/"+id+".json")).map(k=>{
     const r=json(k+"/"+id)
-    runs.push([id,k,r.stage,String(r.limit),r.wall.toFixed(3),...details(r),why(r),String(r.requests??"-")])
+    runs.push([id,k,r.stage,String(r.limit),r.wall.toFixed(3),...details(r),why(r),String(r.requests??"-"),detail(r)])
     return r
   })
-  const result=results.find(r=>r.reason==="over")??results.at(-1)
+  const result=results.find(r=>why(r)==="over")??results.at(-1)
   if(!result){
     let why="outside"
     if(!a||old||judge==="right"){
@@ -97,7 +104,7 @@ for(const id of ids){
   }
   const r=result
   row.push(r.stage,String(r.limit),r.wall.toFixed(3))
-  if(r.reason!=="over"){
+  if(why(r)!=="over"){
     rows.push([...row,issue(why(r)),"-","-","-","-","-",...details(r)])
     if(why(r)==="driver error")console.error(id,r.reason)
     continue

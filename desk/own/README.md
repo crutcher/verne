@@ -263,3 +263,56 @@ Stage `closed` is `e11b6febd`. Here `instant` recognizes two new cases,
 a closed lambda and a closed literal. In the counter, an owner marker
 on the operand must be skipped for this test as well as on ordinary
 operands. The change in the proof of `closedE` counts one edited line.
+
+## Final comparison
+
+The last stage, `give` at `528616b32`, can return a closure as the result of
+a native call. A new instruction in such a closure has no source label of
+its own. It inherits the active owner in the counter. Only loaded code
+has independent labels. The uninstrumented driver measures time.
+
+Use the commands in the evaluator README to build, check and run the small
+and writing examples. Use `--no-cache` on the generator. The four C053 runs
+use the budgets and fuel there. For the table in the report, the left half
+selects rows of `STAGES.tsv`. The right half uses `FAMILIES.tsv`. These
+samples were taken during development. For the headline comparison put
+the port and final build in the same sequence of passes.
+
+```sh
+nice -n 19 bun desk/own/repeat.ts together 3 port give
+nice -n 19 bun desk/own/batch.ts give >"$W/batched-give.tsv"
+PROGRAMS=C135,C151,D0241,D0438,D0509,D0822,D0018,U002,C091 PREFIX=650 \
+    nice -n 19 bun desk/own/repeat.ts long-final 3 ways give
+```
+
+These give `TOGETHER.tsv`, the `give` rows of `BATCH.tsv` and
+`LONG_FINAL.tsv`. Use the same two clock commands as for `union` with
+`give` for `CALLS.tsv` and `CALLS_LONG.tsv`. A count of calls includes
+the work done in cache misses. A native answer requires no retry.
+
+The yardstick move sum in the report uses
+`awk -F '\t' '$4~/^[0-9]+$/{n++;m+=$4}END{print n,m}' "$D/../yardstick/table-repaired.tsv"`.
+One millisecond per move means 3,600,000 moves per core-hour. The sum
+uses historical moves. The new images and definition can change them.
+
+The following commands combine attempt folders in order. Use your own
+batch names for a fresh run. The final command requires an answer and
+an attempt for every eligible program. It verifies the reported end,
+move count and agreement columns against the reference table.
+
+```sh
+nice -n 19 bun desk/own/compare.ts final batch1 again1 batch2 again2 batch3 sample \
+    batch4 again3 third2 batch5 batch6 retry batch7 batch8
+nice -n 19 bun desk/own/summary.ts final --save
+```
+
+`CORPUS.tsv` includes the programs outside the two right sets.
+`UNFINISHED.tsv` lists only selected programs that never completed.
+`RUNS.tsv` includes the initial reader rejection on a wide natural in
+C091, C063's first timeout and D0534's two interruptions. All three
+finished on retry. A signal at the limit or the player's own deadline
+counts as a timeout. A signal before the limit is an error. A missing
+view counts as incomplete. An interrupted process can give no last move
+count. In that case the moves column comes from the unproved run.
+The unproved runner uses `careful` from `definition/tools/running.py`. This
+can stop on a missing method. The proved driver always uses `ours`.
