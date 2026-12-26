@@ -383,7 +383,13 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
     const hash = programHash(x.program);
     const path = join(programs, fileName(x.id));
     writeFileSync(path, x.program);
-    const key = createHash("sha256").update(identity).update("\0").update(x.program).digest("hex");
+    // A program that loads a file of the tree depends on what the tree holds, too.
+    const key = createHash("sha256")
+      .update(identity)
+      .update("\0")
+      .update(x.program)
+      .update(x.program.includes("include(") ? `\0${EXPORTED.join(" ")}` : "")
+      .digest("hex");
     const kept = join(cache, `${key}.json`);
     let expected: Outcome;
     if (existsSync(kept)) expected = JSON.parse(readFileSync(kept, "utf8")) as Outcome;
