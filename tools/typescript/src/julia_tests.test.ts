@@ -25,6 +25,7 @@ import {
   parseBlockers,
   parseRegistry,
   statusOf,
+  textUpTo,
   survey,
   tally,
   type Verdict,
@@ -218,6 +219,14 @@ test("a run's status is `ok`, or its error's first line", () => {
   expect(statusOf(1, "ERROR: LoadError: DivideError: integer division error\nStacktrace:\n")).toBe("DivideError: integer division error");
   expect(statusOf(1, "ERROR: not supported by verne yet\n")).toBe("not supported by verne yet");
   expect(statusOf(137, "")).toBe("exit 137");
+});
+
+test("a run's output is read up to a bound; past it, the run is stopped and there is no text", async () => {
+  const stream = (...parts: string[]) => new Blob(parts).stream();
+  let stopped = 0;
+  expect(await textUpTo(stream("ab", "c"), 3, () => stopped++)).toBe("abc");
+  expect(await textUpTo(stream("ab", "cd"), 3, () => stopped++)).toBeNull();
+  expect(stopped).toBe(1);
 });
 
 test("the verdict: agree, differ, refused, and the extractor's own failures", () => {
