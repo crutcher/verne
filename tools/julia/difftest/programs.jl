@@ -23,6 +23,8 @@ show_value(x::Union{Int8, UInt8, Int16, UInt16, Int32, UInt32, UInt64, Int128, U
     "x" * bytes2hex(codeunits(string(typeof(x), "(", x, ")")))
 # A `BigInt` (#1450): as an integer of another width is, `x` and its type and printed value.
 show_value(x::BigInt) = "x" * bytes2hex(codeunits(string("BigInt(", x, ")")))
+# A `BigFloat` (#1450, layer 5b): the same, `BigFloat(1.5)`.
+show_value(x::BigFloat) = "x" * bytes2hex(codeunits(string("BigFloat(", x, ")")))
 show_value(x) = "Unsupported"
 
 

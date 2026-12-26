@@ -54,7 +54,7 @@ function unsupported_width(f, args)
 end
 
 # What Verne refuses of a call with a `BigInt` (#1450, eval's `big_refusal` and `bigs`): `big` or `BigInt` of
-# other than one integer or float (`big` of a float is a `BigFloat`, not a value yet); `===` of two; a
+# other than one integer or float (`big` of a float is a `BigFloat`, #1450's layer 5b); a
 # collection's operation on one; any operation but the arithmetic, the comparisons and those that only read
 # one; a comparison of one argument (a function, as of other numbers); and of the arithmetic, a step with a float that isn't a comparison, `/`, a shift of a machine integer
 # by a `BigInt`, a left shift by 2^24 bits or more (rc1 runs out of memory), and a step with no number.
@@ -80,7 +80,7 @@ function unsupported_big(f, args)
     if f === big || f === BigInt
         length(args) == 1 || return true
         a = args[1]
-        return a isa Float64 ? f === big : !(a isa Integer)
+        return !(a isa Integer || a isa Float64)
     end
     any(a -> a isa BigInt, args) || return false
     any(g -> f === g, BIG_READS) && return false
