@@ -6,6 +6,10 @@ a loop head. `flatten.ts` asks AnTT for these stops, follows the branches and
 writes a function on words and lists. Its proof replays the definition. A mistake
 in a jump, heap update or move count has to survive that check.
 
+The [seven methods drawn from Base](lot/README.md) have separate images,
+statements, path probes and comparisons with Julia. They include calls the
+generator cannot handle yet.
+
 ## Run it
 
 Use Bun, Julia 1.14.0-rc1, AnTT and the Bazel toolchain of this checkout.
@@ -35,6 +39,15 @@ For a quicker edit, set up the local project with `./antt.sh --version` and run
 `bun flatten.ts s` or `bun flatten.ts countdown Countdown --image OtherImage --source other.jl`.
 This uses an existing image registered in `src/Lib.antt`. Add `--line N` if the
 function has several bodies in that file. This mode checks just the output module.
+For a vector wrapper whose loop lives in another method in the same file,
+add `--loop FUNCTION:LINE`. The scan enters that helper before looking for
+back edges. The proof checks the wrapper, the loop and the caller return.
+For one fixed-size vector, `--window` uses [Windows](src/Windows.antt)
+with a capacity bound and arbitrary unused cells before and after the data.
+Only the physical addresses in the replay change.
+Use `--types 'Vector{Int},Vector{Int}'` to select vector arguments for a
+generic two-argument signature. For an operator starting with a dash,
+put the options first and the name and module after `--`.
 
 ## Add a function
 

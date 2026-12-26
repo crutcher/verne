@@ -1,7 +1,7 @@
-// bun flatten.ts FUNCTION Module [--image ImageModule] [--source FILE.jl]
+// bun flatten.ts FUNCTION Module [--image ImageModule] [--source FILE.jl] [--loop FUNCTION:LINE]
 // Explore with abstract words and addresses. At every cut, emit an equation
 // for the actual state. Only the checker can decide whether those cuts suffice.
-import { args, code, fun, heads, job, keep, label, method, number, specialized } from "./input";
+import { args, code, fun, heads, job, keep, label, loopArity, loopNumber, method, number, specialized, windowed } from "./input";
 import { fail, items, lit, nice, shape, show, type T } from "./terms";
 import { generate, query, questions } from "./checker";
 import { prefixes } from "./prefix";
@@ -120,20 +120,21 @@ const track = (c: Context, j: number) => {
 const outcomes = new Set<string>();
 let vectorReturn: boolean | undefined;
 let returnedRef: string | undefined;
-// A wrapper can call another method of the same function. Save the
-// continuation on entry so a loop exit runs the wrappers too.
+// Save the caller at entry to the loop helper. A back edge belongs to
+// the helper only, even if the wrapper uses the same statement number.
 let wrapper: { depth: number; probe: string; params: string[]; real: string } | undefined;
 function scan(c: Context, first: boolean): [number, T, number] {
   const h = c.root;
-  const extra = h && wrapper ? wrapper.params : [];
+  const extra = h && wrapper ? [...words, ...wrapper.params] : [];
   const params = terms("(w : Rest)", h ? atParams(h) : terms("(g : Frame)", group(words, "ℕ")),
     h && wrapper ? "(g : Frame)" : "", group(extra, "ℕ"),
     group(["dest", "src", "addr", "memA", "memB", "localA", "localB"], "Ref"), group([...c.bind.keys()], "ℕ"));
   const vars = terms("w", h ? atVars(h) : terms("g", ...words), h && wrapper ? "g" : "", ...extra, "dest src addr memA memB localA localB", ...c.bind.keys());
-  const fs = job.loopLine && !wrapper ? list([number]) : "[]";
+  const seeking = job.loopLine && !wrapper;
+  const fs = seeking ? list([loopNumber]) : "[]";
   return query(`${h?.def ?? ""}
 abbrev question : ${params} → ℕ × ℕ × Mark
-question ${vars} = scan 650 ${!first} 0 ${c.depth} ${wrapper?.depth ?? 1} ${list(heads)} ${list(keep)} ${fs} (${c.state})
+question ${vars} = scan 650 ${!first} 0 ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
 `);
 }
 
@@ -158,7 +159,11 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
   };
   switch (event.op) {
     case "invoke": {
-      if (!job.loopLine || wrapper || !vec || words.length) fail("unsupported wrapper arguments");
+      if (!job.loopLine || wrapper || !vec) fail("unsupported wrapper arguments");
+      // An intermediate wrapper may have the same function name. The
+      // scan supplies the callee slots up to and including its last argument.
+      if (items(x).length !== loopArity)
+        return explore({ ...c, depth: depth + 1, state: `moved 1 ${here}` }, false, moves + 1, level + 1);
       const frame = `rest_of (moved 1 ${here})`;
       const real = substitute(frame, c).replace(call(true), call(false)).replace(/\bdest\b/g, "a.front.p");
       wrapper = { depth: depth + 1, probe: frame.replaceAll("num_", "outer_"),
@@ -205,8 +210,9 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       const j = refNames.indexOf(x.op);
       if (!vec || j < 0) fail("unknown read " + shape(event));
       const { xs, has, a } = track(c, j);
-      if (y.op === "1") return load(val("tuple " + name(`(len ${xs})`)), val(`tuple (len ${xs})`), `(size_is ${a} ${xs} ${m.heap} ${has})`);
-      if (y.op === "0") return load(val(`element_at ${j ? "memB" : "memA"} 0`), val(`element_at ${a}.mem.p 0`), `(mem_is ${a} ${xs} ${m.heap} ${has})`);
+      const header = windowed ? has + ".0" : has;
+      if (y.op === "1") return load(val("tuple " + name(`(len ${xs})`)), val(`tuple (len ${xs})`), `(size_is ${a} ${xs} ${m.heap} ${header})`);
+      if (y.op === "0") return load(val(`element_at ${j ? "memB" : "memA"} 0`), val(`element_at ${a}.mem.p ${windowed ? apply("offset", a) : "0"}`), `(mem_is ${a} ${xs} ${m.heap} ${header})`);
       return fail("unsupported header field");
     }
     case "write_at": {
@@ -234,11 +240,13 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       // On a closed word AnTT computes both the offset and the successor in ltb.
       const rawIndex = !fresh ? raw : /^\d+$/.test(raw) ? String(BigInt.asUintN(64, BigInt(raw) - 1n)) : apply("sub", raw, "1");
       const index = substitute(rawIndex, c);
+      // The probe uses logical indices. Only the replay touches physical slots.
+      const slot = windowed ? apply("slot", a, index) : index;
       const cond = /^\d+$/.test(index) ? `leb ${BigInt(index) + 1n} (len ${xs})` : `ltb ${index} (len ${xs})`;
       const e = c.facts.get(cond);
       if (!e || e === "false") fail(`no successful check for ${cond}, saw ${[...c.facts.keys()]}`);
       if (fresh) return resume(`after_value ${here} (element_at ${x.op} ${rawIndex})`,
-        s => `after_value ${s} (element_at ${a}.mem.p ${index})`,
+        s => `after_value ${s} (element_at ${a}.mem.p ${slot})`,
         s => `point ${a} ${xs} ${s} ${has} ${substitute(raw, c)} ${e}`);
       if (vs.length === 4) {
         const value = `(get_word ${xs} ${index})`;
@@ -251,9 +259,9 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       const rawVal = word(vs[2]!);
       const v = substitute(rawVal, c);
       const saved = apply("set", xs, index, v);
-      const heap = apply("write", a + ".mem.p", index, v, m.heap);
+      const heap = apply("write", a + ".mem.p", slot, v, m.heap);
       return resume(`doing ${here} (storing ${x.op} ${rawIndex} ${rawVal})`,
-        s => `doing ${s} (storing ${a}.mem.p ${index} ${v})`,
+        s => `doing ${s} (storing ${a}.mem.p ${slot} ${v})`,
         s => `save ${a} ${xs} ${s} ${has} ${index} ${v} ${e}`, dual ? {
           value: j ? apply("cond same", saved, m.value) : saved,
           right: j ? saved : apply("cond same", saved, m.right!), heap,
@@ -269,7 +277,7 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       const h = found.get(to)!, nums: string[] = [], loose: string[] = [];
       h.slots.forEach((slot, i) => {
         const actual = slots[i]!;
-        if (slot.op === "none") loose.push(show(nice(actual), true));
+        if (slot.op === "none") loose.push(substitute(show(nice(actual), true), c));
         else fields(slot, "", nums, actual);
       });
       h.live.forEach((cell, i) => fields(cell, "", nums, live[i]!));

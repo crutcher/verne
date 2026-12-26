@@ -1,0 +1,11 @@
+# Ordinary, last normal exponent, subnormals, overflow and underflow.
+t001() = exp10(0)
+t002() = exp10(1)
+t003() = exp10(-1)
+t004() = exp10(308)
+t005() = exp10(-308)
+t006() = exp10(-323)
+t007() = exp10(309)
+t008() = exp10(-324)
+t009() = exp10(typemin(Int))
+t010() = exp10(typemax(Int))

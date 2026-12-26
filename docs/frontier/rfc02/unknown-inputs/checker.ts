@@ -1,11 +1,16 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { fun, imageName, job, mod, specialize } from "./input";
+import { fun, imageName, job, mod, specialize, windowed } from "./input";
 import { compact, fail, operators, parse, type T } from "./terms";
 
 const here = import.meta.dir, src = here + "/src/", file = src + mod + ".antt";
 const antt = process.env.ANTT ?? process.env.HOME + "/.local/share/rattle-toolchains/3237c149/antt";
 const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
   const has = (n: string) => new RegExp(`(^|[\\s(\\[])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[\\s)\\],.])`, "m").test(body);
+  const arrayImports: [string, string[]][] = windowed ? [
+    ["unknown.Arrays", ["tuple", "get_word", "storing", "bounds_error", "scalar_error"]],
+    ["unknown.LotWindow", ["Vec", "Has", "Tracks", "set_word", "point", "fetch", "save"]],
+    ["unknown.Windows", ["size_is", "mem_is", "slot", "offset"]],
+  ] : [["unknown.Arrays", ["Vec", "Has", "Tracks", "Link", "source", "size_is", "mem_is", "tuple", "get_word", "set_word", "point", "fetch", "save", "storing", "bounds_error", "scalar_error"]]];
   const all: [string, string[]][] = [
     ["Prim.Native.Nat", ["bit_and", "bit_or", "bit_xor", "suc", "zero", "ℕ"]], ["Prim.Native.Nat", ["◌%◌", "◌*◌", "◌+◌", "◌-◌", "◌/◌", "◌^◌"]], ["native.Bool", ["eqb", "leb", "ltb"]], ["std.Bool", ["Bool", "cond", "false", "true"]],
     ["std.List", ["List", "[]", "◌∷◌", "reverse"]], ["std.Option", ["Option", "none", "some"]], ["std.Path", ["ap", "refl", "sym", "◌∙◌", "◌≡◌"]], ["julia.Bits", ["lifted"]],
@@ -21,7 +26,7 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
     ["unknown.Memories", ["element_at"]], ["unknown.Vector", ["vector_at"]],
     ["unknown.Paths", ["Throws", "Runs", "charge", "arrive", "fork", "empty_case"]],
     ["unknown.Both", ["Both", "on_left", "on_right"]],
-    ["unknown.Arrays", ["Vec", "Has", "Tracks", "Link", "source", "size_is", "mem_is", "tuple", "get_word", "set_word", "point", "fetch", "save", "storing", "bounds_error", "scalar_error"]],
+    ...arrayImports,
     ["unknown.Reads", ["after_test", "after_read", "reading", "todo", "after_value", "doing"]]];
   const m = new Map<string, string[]>();
   for (const [from, names] of all) for (const n of names) { const op = /^◌(.*)◌$/.exec(n); if (n === "[]" || n === "◌∷◌" ? body.includes("[") : op ? body.includes(` ${op[1]} `) : has(n)) m.set(from, [...(m.get(from) ?? []), n]); }
