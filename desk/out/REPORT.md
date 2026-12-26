@@ -35,18 +35,14 @@ term. `machine/src/Cache.antt` justifies reuse and its fuel charge.
 are unchanged. Only a field projection changed at lines 161–162, in
 port `243353335`. Loading the matching code, state and input log is assumed.
 
-**Ran** rc1 twice on all inputs. Whole runs continue. The first 509
-completions across builds all agree with the unproved evaluator on
-moves, ending and both streams. Four differ from direct rc1. C142, C144
-and C188 have warnings only in rc1. U005 prints an extra `checked` in both
-evaluators. **Read** [C177](../../docs/frontier/rfc02/yardstick/table-repaired.tsv#L177).
-The exception fields differ but the visible type agrees. The comparison
-uses status and exception name and strips the uncaught error diagnostic.
-
-**Ran** separate instruments. One native costs one tick. The [top twenty](TOP.tsv)
-now start with binding (5.9%) and subtyping (5.9%). All native calls together
-took [2.6%](CALLS.tsv) of measured elapsed time, [4.6%](CALLS_LONG.tsv) on
-longer prefixes. **Guess** that more individual shortcuts will yield less.
-The costs are spread out. The [per-stage counts](STAGES.tsv) already total
-1,568 local law lines and 143 lines of invariants and measures. The next
-large gain likely needs to reduce work common to all calls.
+**Ran** all 1,163 through the unproved evaluator and twice in rc1. The
+historical table calls 699 right. The fresh wrapped comparison calls 707
+right. Their union has [708 inputs](ANSWERS.tsv). Of the first 597
+completions across builds, all agree with the unproved evaluator on moves,
+ending and both streams. Five differ from direct rc1. C142, C144 and C188
+have warnings only in rc1. D0109 prints `Any[]`. U005 prints an extra
+`checked`. Whole runs continue. **Read** the [yardstick rule](../../docs/frontier/rfc02/yardstick/yardstick.py#L533)
+and [C177](../../docs/frontier/rfc02/yardstick/table-repaired.tsv#L177).
+A wrong exception field in the image can leave the visible type unchanged.
+The checks use status and exception name and strip the uncaught error
+diagnostic. Five names come from the image alone.

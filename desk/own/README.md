@@ -302,7 +302,7 @@ move count and agreement columns against the reference table.
 
 ```sh
 nice -n 19 bun desk/own/compare.ts final batch1 again1 batch2 again2 batch3 sample \
-    batch4 again3 third2 batch5 batch6 retry batch7 batch8
+    batch4 again3 third2 batch5 batch6 retry batch7 batch8 batch9 rawcheck
 nice -n 19 bun desk/own/summary.ts final --save
 ```
 
@@ -316,3 +316,22 @@ view counts as incomplete. An interrupted process can give no last move
 count. In that case the moves column comes from the unproved run.
 The unproved runner uses `careful` from `definition/tools/running.py`. This
 can stop on a missing method. The proved driver always uses `ours`.
+
+The two direct references are the raw stdout byte list, UTF-8 decoded
+stderr and status in `rc1/ID.json`. No replacement character occurs in this
+set. Five pairs differ between runs, all outside both right sets. To list
+the counts and those IDs, run the following from the same scratch setup.
+
+```sh
+nice -n 19 jq -r '[length,.[0]==.[1],any(.[]; .err|contains("�"))]|@tsv' "$W"/rc1/*.json | sort | uniq -c
+nice -n 19 jq -r 'select(.[0]!=.[1]) | input_filename | split("/")[-1]' "$W"/rc1/*.json
+```
+
+The diagnostic rule follows `yardstick/yardstick.py` lines 533–540.
+The wrapper's exception comparison can see fields in
+`definition/tools/running.py` lines 150–154. The observation hides those
+fields in `definition/src/Meaning.antt` lines 55–59. D0109 prints `Any[]`
+where direct rc1 prints `Union{Missing, Int64}[]`. U005 prints an extra
+line containing `checked`. To read their bytes, use
+`nice -n 19 jq -c '.[0].out|implode' "$W/rc1/D0109.json"` and
+`nice -n 19 jq -r .out "$W/answers/D0109.json"` (hex), then repeat for U005.
