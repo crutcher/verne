@@ -46,7 +46,7 @@ use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous, GaveUp, Dispatched
-from Rattle.types.types use Node, Any, TypeOf, Nominal, Tuple, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-NO_SUPER, builtins-ABSTRACTARRAY_INT64_1
+from Rattle.types.types use Node, Any, TypeOf, Nominal, Tuple, Decl, gstore-GNode, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-NO_SUPER, builtins-ABSTRACTARRAY_INT64_1
 use Rattle.types.specs.Flags as fl
 use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
@@ -58,10 +58,12 @@ use Rattle.eval.specs.Construct as cs
 
 -- ---- The machine
 
--- A frame: each slot's value, none where it is undefined; and each statement's value, once it has run.
+-- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; and
+-- the static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level.
 pub record Frame : Type 0 where
   pub slots : List (Option Value)
   pub values : List (Option Value)
+  pub statics : List Value
 
 pub record Machine : Type 0 where
   pub frame : Frame
@@ -73,19 +75,21 @@ pub record Machine : Type 0 where
 abbrev pub entry : CodeInfo → Process → Machine
 entry ci p =
   record { frame = record { slots = replicate (length (CodeInfo.slotnames ci)) none;
-                            values = replicate (length (CodeInfo.code ci)) none };
+                            values = replicate (length (CodeInfo.code ci)) none; statics = [] };
            process = p; world = pr.Defs.world (Process.defs p) }
 
 -- Slot `s` (from 1) set to `x` (none makes it undefined).
 abbrev pub put_slot : ℕ → Option Value → Machine → Machine
 put_slot s x m =
-  record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m) };
+  record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m);
+             statics = Frame.statics (Machine.frame m) };
            process = Machine.process m; world = Machine.world m }
 
 -- Statement `i`'s value (from 1).
 abbrev pub put_value : ℕ → Value → Machine → Machine
 put_value i v m =
-  record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v) };
+  record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v);
+             statics = Frame.statics (Machine.frame m) };
            process = Machine.process m; world = Machine.world m }
 
 abbrev pub with_process : Process → Machine → Machine
@@ -226,7 +230,7 @@ inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? st
 abbrev pub call_entry : CodeInfo → List Value → Machine → Machine
 call_entry body vals m = record {
   frame = record { slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
-                   values = replicate (length (CodeInfo.code body)) none };
+                   values = replicate (length (CodeInfo.code body)) none; statics = [] };
   process = Machine.process m; world = Machine.world m }
 
 -- What the callee's run gives the caller: its value or exception, and its process. Running out of fuel
@@ -266,7 +270,25 @@ ready_m k m = (map_step ready (k m).0, (k m).1)
 abbrev pub entry_frame : CodeInfo → List Value → Frame
 entry_frame body vals = record {
   slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
-  values = replicate (length (CodeInfo.code body)) none }
+  values = replicate (length (CodeInfo.code body)) none;
+  statics = [] }
+
+-- A frame with the static parameters' values `vs` (#1236, layer 4b).
+abbrev pub with_statics : List Value → Frame → Frame
+with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs }
+
+-- The static parameters entry `e` runs with, for a call of type `ct` in world `w` (#1236, layer 4b):
+-- dispatch's values (`static_params`, outermost first, as the signature's `UnionAll`s bind them), each
+-- a type as a value, and the store they are in. None for a method without them.
+abbrev pub statics_in : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Entry → List Node × List Value
+statics_in st ds g w ct e =
+  ((dp.static_params st ds g w ct e).0, map (rf.type_at (dp.static_params st ds g w ct e).0 ds) (dp.static_params st ds g w ct e).1)
+
+-- Those of table entry `k` of the definitions; none past the table.
+abbrev pub statics_at : pr.Defs → ℕ → ℕ → ℕ → List Node × List Value
+statics_at ds w ct k = elim (get_elem? (pr.Defs.table ds) k) [
+  | some e ↦ statics_in (pr.Defs.store ds) (pr.Defs.decls ds) (pr.Defs.g ds) w ct e
+  | none ↦ (pr.Defs.store ds, []) ]
 
 -- `T(x)` for a type `T` under `Number` that no method takes `x` for (#1104): `convert(T, x)`. Julia's
 -- `convert(T, x::Number)` is `T(x)::T`, and `T(x::T)` is `x` (`(::Type{T})(x::T) where T<:Number`), so the
@@ -300,7 +322,10 @@ s_apply bs dl fv vs m =
           | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
               | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
                   | some body ↦ elim (args_for body vs) [
-                      | some xs ↦ (done (enter (suc (Entry.method e)) (entry_frame body (fv ∷ xs))), m2)
+                      | some xs ↦
+                          let sp = statics_at (d.with_store ty.0 defs) (Machine.world m) ct k in
+                          (done (enter (suc (Entry.method e)) (with_statics sp.1 (entry_frame body (fv ∷ xs)))),
+                            with_process (pr.set_defs (d.with_store sp.0 defs) p) m)
                       | none ↦ (stop unsupported, m2)
                     ]
                   | none ↦ (stop unsupported, m2)
@@ -931,6 +956,11 @@ abbrev pub foreign_name : Option (List ℕ) → List ℕ
 foreign_name (some n) = n
 foreign_name none = []
 
+-- Static parameter `k` (from 1) of a frame's values.
+abbrev pub static_at : List Value → ℕ → Option Value
+static_at vs zero = none
+static_at vs (suc k) = get_elem? vs k
+
 -- Statement `i`, run.
 abbrev pub step_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine Control
 step_with r bs ci i (call xs) = bind (call_with r bs ci xs) (λ v. stored i v)
@@ -945,8 +975,12 @@ step_with r bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined
 step_with r bs ci i (declare_function f) = declare_m f
 step_with r bs ci i (define_method f ts [] b) = define_m ci f ts b (isva_at bs b)
 step_with r bs ci i (define_method f ts (v ∷ vs) b) = define_where ci f ts (v ∷ vs) b (isva_at bs b)
--- A static parameter's read is refused until a frame carries the values its call pinned (#1236, layer 4b).
-step_with r bs ci i (static_param k) = throw (refused 1501)
+-- A static parameter's read (#1236, layer 4b): the value the frame's call pinned. One the call didn't
+-- pin (Julia's `UndefVarError` for a variable the signature leaves out, which `define_open` refuses to
+-- make) is refused.
+step_with r bs ci i (static_param k) = λ m. elim (static_at (Frame.statics (Machine.frame m)) k) [
+  | some v ↦ (done next, put_value i v m)
+  | none ↦ (stop (refused 1506), m) ]
 step_with r bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
 step_with r bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
 step_with r bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
