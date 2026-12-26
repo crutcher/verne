@@ -310,6 +310,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gunion-union-julia` | `union_g` gives Julia 1.14's members of `Union{…}` over `TypeVar`s (`Base.uniontypes`), or gives up | checked: `unions_as_julia` | `types.gunion-union_g` |
 | `types.gnodes-closed_id` | `gnodes::closed_id` is `GNodes.closed_id`: a handle's Stage A handle, when its node is `Closed` (#1763: the one copy, for `GSearch`, `GUnion` and `GSettle`) | proved: `closed_id` | |
 | `types.gnodes-is_all` | `gnodes::is_all` is `GNodes.is_all`: whether a handle's node is a `UnionAll` (#1763: the one copy, for `GShow` and `GSearch`) | proved: `is_all` | |
+| `types.gnodes-open_ref` | `gnodes::open_ref` is `GNodes.open_ref`: the `TyG` handle of an open type value, with its node's kind (`node_kind`: `typeof` as 1.14 answers) and whether a free variable occurs in it (`not (no_free g h)`), the one place a `TyG` is made (#2518) | proved: `open_ref` | `types.gstore-no_free` |
 | `types.gnodes-free_id` | `gnodes::free_id` is `GNodes.free_id`: a handle's free variable identity, when its node is `Free` (#1763: the one copy, for `GShow` and `GUnion`) | proved: `free_id` | |
 | `types.gunion-closed_from` | `gunion::closed_from` is `GUnion.closed_from`: every handle's Stage A handle, when all are closed | proved: `closed_from` | `types.gnodes-closed_id` |
 | `types.nodes-is_bottom` | `nodes::is_bottom` is `Nodes.is_bottom`, at a handle (#1763: the one copy, for `instances`, `normal`, `specific` and `gsettle`) | proved: `is_bottom` | `types.nodes-is_bottom_node` |

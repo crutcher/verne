@@ -5,10 +5,10 @@
 //! a `TypeVar`'s lower bound, and `Core.apply_type` of `Tuple`, `Union` and `Type` over open types, each a
 //! value printed as Julia 1.14 prints it, a closed one a Stage A type.
 
-use base::values::{Exception, Outcome, TyRef, Value};
+use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use dispatch::{new_cache, Entry};
 use types::builtins::{ANYTYPE, COUNT, UNION};
-use types::gnodes::{closed_id, free_id};
+use types::gnodes::{closed_id, free_id, open_ref};
 use types::gsettle::{apply_tuple_g, typeof_g};
 use types::gshow::show_open;
 use types::gstore::{put_g, union_all, GNode};
@@ -84,7 +84,7 @@ pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
     }
     ds.tvars.push((name.clone(), lb, ub));
     match put_g(&mut ds.g, GNode::Free(id as u32)) {
-        Some(h) => Outcome::Ok(Value::Type(TyRef::TyG(h), Box::new(name))),
+        Some(h) => Outcome::Ok(Value::Type(open_ref(&ds.g, h), Box::new(name))),
         None => Outcome::Thrown(Exception::Unsupported),
     }
 }
@@ -106,7 +106,7 @@ pub fn open_value(h: u32, ds: &Defs) -> Outcome
         }
         None => {
             show_open(&ds.store, &ds.decls, &ds.g, &ds.tvars, h, &mut shown);
-            Outcome::Ok(Value::Type(TyRef::TyG(h), Box::new(shown)))
+            Outcome::Ok(Value::Type(open_ref(&ds.g, h), Box::new(shown)))
         }
     }
 }
@@ -116,7 +116,7 @@ fn var_of(v: &Value, ds: &Defs) -> Option<(u32, Vec<u8>, u32, u32)>
     ensures { result ≡ pm.var_of v.now ds.now }
 {
     let h = match v {
-        Value::Type(TyRef::TyG(h), _) => *h,
+        Value::Type(TyRef::TyG(h, _, _), _) => *h,
         _ => return None,
     };
     let Some(id) = free_id(&ds.g, h) else {
@@ -246,7 +246,7 @@ pub fn has_open(t: &[Entry]) -> bool
     ensures { result ≡ pm.has_open t.now }
 {
     for e in t {
-        if let TyRef::TyG(_) = e.sig {
+        if let TyRef::TyG(_, _, _) = e.sig {
             return true;
         }
     }
@@ -292,7 +292,7 @@ pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], b: usize, va: bool) -> 
     }
     let sig = match closed_id(&ds.g, h) {
         Some(a) => TyRef::TyA(a),
-        None => TyRef::TyG(h),
+        None => open_ref(&ds.g, h),
     };
     ds.table.push(Entry { sig, method: b as u32, min: ds.world + 1, max: None });
     ds.world = ds.world + 1;
@@ -334,7 +334,7 @@ pub fn declare_params(t: &[u8], mu: bool, fs: &[Vec<u8>], sup: &Value, ts: &[Val
     match declare_name(&mut ds.g, &mut ds.names, &ds.tvars, t, mu, a, fs, ts, ps) {
         Some(wh) => {
             ds.wrappers.push(wh);
-            Outcome::Ok(Value::Type(TyRef::TyG(wh), Box::new(t.to_vec())))
+            Outcome::Ok(Value::Type(open_ref(&ds.g, wh), Box::new(t.to_vec())))
         }
         None => Outcome::Thrown(Exception::Unsupported),
     }
@@ -414,23 +414,17 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     Outcome::Thrown(Exception::Unsupported)
 }
 
-/// The type of the open type value at `h` (`pm.typeof_open`): `UnionAll` for a binder (a wrapper, or
-/// `Tuple{T} where T`); `Union` for a union; `DataType` for a tuple, an applied type or a `Type{T}` with a
-/// variable in it; anything else (a `TypeVar`, whose type Verne doesn't declare yet) isn't supported.
-pub fn typeof_open(h: u32, ds: &Defs) -> Outcome
-    ensures { result ≡ pm.typeof_open h ds.now }
+/// The type of an open type value, by the kind it carries (`pm.typeof_open`, #2518): `UnionAll` for a
+/// binder (a wrapper, or `T where T`), `Union`, `DataType` for `Tuple{T}` or `P{T}`, `TypeEq` for
+/// `Type{T}`, as Julia 1.14 answers. A `TypeVar`'s isn't supported yet: Stage A has no `TypeVar`.
+pub fn typeof_open(k: &OpenKind) -> Outcome
+    ensures { result ≡ pm.typeof_open k.now }
 {
-    let i = h as usize;
-    if i >= ds.g.len() {
-        return Outcome::Thrown(Exception::Unsupported);
-    }
-    match &ds.g[i] {
-        GNode::All(_, _, _, _) => Outcome::Ok(base::values::stage_type(types::builtins::UNIONALL, b"UnionAll".to_vec())),
-        GNode::GUnion(_) => Outcome::Ok(base::values::stage_type(UNION, b"Union".to_vec())),
-        GNode::GTuple(_) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
-        GNode::GVararg(_, _) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
-        GNode::App(_, _) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
-        GNode::GTypeOf(_) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
-        _ => Outcome::Thrown(Exception::Unsupported),
+    match k {
+        OpenKind::All => Outcome::Ok(base::values::stage_type(types::builtins::UNIONALL, b"UnionAll".to_vec())),
+        OpenKind::Union => Outcome::Ok(base::values::stage_type(UNION, b"Union".to_vec())),
+        OpenKind::Data => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
+        OpenKind::TypeEq => Outcome::Ok(base::values::stage_type(types::builtins::TYPEEQ, b"TypeEq".to_vec())),
+        OpenKind::Var => Outcome::Thrown(Exception::Unsupported),
     }
 }

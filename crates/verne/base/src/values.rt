@@ -155,13 +155,36 @@ pub fn typed(v: &Value) -> Option<(u32, bool, u128)>
     }
 }
 
+/// The kind of an open type, `typeof(T)` as Julia 1.14 answers it (`specs.OpenKind`, #2518): a
+/// `TypeVar`; a `DataType` (`Tuple{T}`, `Ref{T}`); a `Union` (`Union{T, Int}`); a `TypeEq` (`Type{T}`); a
+/// `UnionAll` (`Vector`, `Tuple{T} where T`).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum OpenKind {
+    Var,
+    Data,
+    Union,
+    TypeEq,
+    All,
+}
+
+impl Model for OpenKind {
+    ghost Value = { specs.OpenKind };
+    ghost Var = { specs.var_k };
+    ghost Data = { specs.data_k };
+    ghost Union = { specs.union_k };
+    ghost TypeEq = { specs.typeeq_k };
+    ghost All = { specs.all_k };
+}
+
 /// A type value's handle (#1236, docs/design/parametric.md §3): in the process's Stage A store
 /// (`TyA`), which holds the types without variables or binders, or in its open store (`TyG`), which
-/// holds the rest: a `UnionAll` such as `Vector`, `Array{T, 1} where T` (`specs.TyRef`).
+/// holds the rest: a `UnionAll` such as `Vector`, `Array{T, 1} where T` (`specs.TyRef`). An open one
+/// carries its kind and whether a free variable occurs in it, read off its node when it is made
+/// (`types::gnodes::open_ref`, #2518), so that messages, which have no store, write its type.
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub enum TyRef {
     TyA(u32),
-    TyG(u32),
+    TyG(u32, OpenKind, bool),
 }
 
 impl Model for TyRef {
@@ -176,7 +199,7 @@ pub fn same_ref(a: &TyRef, b: &TyRef) -> bool
 {
     match (a, b) {
         (TyRef::TyA(x), TyRef::TyA(y)) => *x == *y,
-        (TyRef::TyG(x), TyRef::TyG(y)) => *x == *y,
+        (TyRef::TyG(x, _, _), TyRef::TyG(y, _, _)) => *x == *y,
         _ => false,
     }
 }
@@ -554,22 +577,43 @@ fn kind_text_a(h: u32, n: &[u8], out: &mut Vec<u8>)
     }
 }
 
-/// A type value's own type's name, appended (`specs.kind_text`): an open one is a `UnionAll` (#1236).
+/// An open type's kind's name, appended (`specs.open_kind_text`, #2518).
+fn open_kind_text(k: &OpenKind, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.open_kind_text k.now }
+{
+    match k {
+        OpenKind::Var => out.extend_from_slice(b"TypeVar"),
+        OpenKind::Data => out.extend_from_slice(b"DataType"),
+        OpenKind::Union => out.extend_from_slice(b"Union"),
+        OpenKind::TypeEq => out.extend_from_slice(b"TypeEq"),
+        OpenKind::All => out.extend_from_slice(b"UnionAll"),
+    }
+}
+
+/// A type value's own type's name, appended (`specs.kind_text`): an open one's by the kind it carries
+/// (#1236, #2518).
 fn kind_text(r: &TyRef, n: &[u8], out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.kind_text r.now n.now }
 {
     match r {
         TyRef::TyA(h) => kind_text_a(*h, n, out),
-        TyRef::TyG(_) => out.extend_from_slice(b"UnionAll"),
+        TyRef::TyG(_, k, _) => open_kind_text(k, out),
     }
 }
 
 /// The type by which a call looks `v` up, as a `MethodError` lists its arguments', appended
-/// (`specs.lookup_of`, #1004): `Core.TypeEgal{T}` for a type `T`, any other value's own type.
+/// (`specs.lookup_of`, #1004): `Core.TypeEgal{T}` for a type `T`; `Type{T}` for one a free variable
+/// occurs in, and `TypeVar` for a variable, as rc1 writes them (#2518); any other value's own type.
 pub fn lookup_of(v: &Value, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.lookup_of v.now }
 {
     match v {
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => out.extend_from_slice(b"TypeVar"),
+        Value::Type(TyRef::TyG(_, _, true), n) => {
+            out.extend_from_slice(b"Type{");
+            out.extend_from_slice(n);
+            out.push(b'}');
+        }
         Value::Type(_, n) => {
             if same_bytes(n, b"Union{}") {
                 out.extend_from_slice(b"Core.TypeofBottom");
