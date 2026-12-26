@@ -63,3 +63,16 @@ module DirHelper
     include(joinpath(@__DIR__, "testhelpers", "Helper.jl"))
 end
 @test DirHelper.Helper.twice(4) == 8
+
+# A module read only as `M.@m` inside a quote, as test/syntax.jl's `:(MacroExpandTestModule.@test_basic(5))`.
+let ex = :(Mod.@plus1(2))
+    @test eval(ex) == 3
+end
+@test eval(:(@Mod.plus1(3))) == 4
+
+# A module that reads another of the file's as `..Mod`, as test/syntax.jl's `Mod2`; and Test by name.
+module Mod2
+import ..Mod.x as xm
+end
+@test Mod2.xm == 1
+@test isdefined(Test, :Pass)

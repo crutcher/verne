@@ -146,10 +146,21 @@ function uses!(out, macros, x, bound = Set{Symbol}())
     end
     return out
 end
-"The interpolations `\$x` in a quoted expression, as uses."
+"""
+The interpolations `\$x` in a quoted expression, as uses; and the module `M` of a macro call `M.@m` in it
+(`:(M.@m(5))`, `:(@M.m)`), which the quote's expansion reads where it is evaluated, mostly in `Main`.
+"""
 function interpolated!(out, macros, x, bound)
     x isa Expr || return out
-    x.head === Symbol("\$") ? foreach(y -> uses!(out, macros, y, bound), x.args) : foreach(y -> interpolated!(out, macros, y, bound), x.args)
+    if x.head === Symbol("\$")
+        foreach(y -> uses!(out, macros, y, bound), x.args)
+        return out
+    end
+    if x.head == :macrocall && x.args[1] isa Expr && x.args[1].head == :. && x.args[1].args[1] isa Symbol
+        m = x.args[1].args[1]
+        m in bound || push!(out, m)
+    end
+    foreach(y -> interpolated!(out, macros, y, bound), x.args)
     return out
 end
 
@@ -177,10 +188,15 @@ end
 "The paths a `using` or `import` reads modules by: the root of a list, or every path."
 import_paths(ex) = (items = import_items(ex); any(q -> q[3], items) ? [p for (p, _, root) in items if root] : [p for (p, _, _) in items])
 path_parts(p) = p isa Expr && p.head == :. ? p.args : Any[p]
-"The file's own module a path starts from, `Mod` in `.Mod.x`; nothing for a package, `..Mod` or `.Main.X`."
+"""
+The file's own module a path starts from, `Mod` in `.Mod.x`, or in `..Mod.x` (inside a module of the file,
+`..` is `Main`: test/syntax.jl's `module Mod2 import ..Mod.x as x_from_mod end`); nothing for a package or
+`.Main.X`.
+"""
 function local_module(p)
     a = path_parts(p)
-    return length(a) >= 2 && a[1] === :. && a[2] isa Symbol && a[2] !== :. && a[2] !== :Main ? a[2] : nothing
+    i = length(a) >= 3 && a[1] === :. && a[2] === :. ? 3 : 2
+    return length(a) >= i && a[1] === :. && a[i] isa Symbol && a[i] !== :. && a[i] !== :Main ? a[i] : nothing
 end
 """
 The names a `using` or `import` binds: an alias, a listed name, or the path's last part (`using Dates` binds
@@ -601,11 +617,14 @@ the expressions `exs`), for the ranking's stand-in (#2551): which of them Verne 
 """
 function put_names!(d, use, macros, file_names, exs = Any[])
     # A macro the file defines (`macro m` is `@m`) is a use, so its definition is picked as setup.
-    d["use"] = sort!(unique([[String(s) for s in use if s in file_names]; [x for x in macros if Symbol(x) in file_names]]))
-    d["ext"] = sort!([String(s) for s in use if !(s in file_names) && !isdefined(CLEAN, s) && !(s in KEYWORDS)])
+    # `Test` is the harness's, whichever `using Test` of the file binds it (test/syntax.jl's first is inside
+    # a module): a program reads it through `using Test`, never through setup.
+    d["use"] = sort!(unique([[String(s) for s in use if s in file_names && s !== :Test]; [x for x in macros if Symbol(x) in file_names]]))
+    d["ext"] = sort!([String(s) for s in use if (s === :Test || !(s in file_names)) && !isdefined(CLEAN, s) && !(s in KEYWORDS)])
     m = sort!([x for x in macros if !haskey(TEST_MACROS, x) && x != "@inferred"])
     isempty(m) || (d["mac"] = m)
-    t = [x for x in d["ext"] if Base.isexported(TEST, Symbol(x))]
+    # Test's exports, and `Test` itself (`Test.collect_test_logs()`), come with `using Test`.
+    t = [x for x in d["ext"] if x == "Test" || Base.isexported(TEST, Symbol(x))]
     isempty(t) || (d["testnames"] = t)
     g = Set{String}(String(s) for s in use if !(s in file_names) && isdefined(CLEAN, s) && !(s in KEYWORDS) && !(getfield(CLEAN, s) isa Module))
     foreach(x -> qualified!(g, x), exs)

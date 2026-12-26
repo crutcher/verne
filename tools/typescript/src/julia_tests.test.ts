@@ -212,7 +212,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -340,7 +340,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["27", "2", "8", "5", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["28", "2", "8", "5", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)
@@ -590,6 +590,35 @@ test("an include under `if !isdefined(@__MODULE__, :X)` loads its file as a plai
   expect(guarded?.program?.split("\n")[2]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
 });
 
+test("a module read only as `M.@m` or `@M.m` inside a quote comes as setup", () => {
+  expect(imports().get("69")?.program).toContain("module Mod");
+  expect(imports().get("71")?.program).toContain("module Mod");
+});
+
+test("a module that reads another as `..Mod` brings it; `Test` read by name brings `using Test`", () => {
+  const nested = imports().get("77")?.program ?? "";
+  expect(nested.indexOf("module Mod\n")).toBeGreaterThan(0);
+  expect(nested.indexOf("module Mod\n")).toBeLessThan(nested.indexOf("module Mod2"));
+  expect(imports().get("78")?.program?.split("\n")[1]).toBe("using Test");
+});
+
+test("a module's `using ..Test` is `using Test` in the program, which runs in Main", () => {
+  const program = byId(sample()).get("91")?.program ?? "";
+  expect(program).toContain("\nusing Test\n");
+  expect(program).not.toContain("..Test");
+});
+
+test("a `using .X` of an included helper's module is kept, after the load", () => {
+  const used = included()[5];
+  expect(used?.need).toBe("included");
+  expect(used?.program?.split("\n").slice(1, 5)).toEqual([
+    "using Test",
+    'include("../src/C/test/testhelpers/Helper.jl")',
+    "using Base.MathConstants",
+    "using .Helper",
+  ]);
+});
+
 const imports = () =>
   new Map(
     extract(
@@ -674,7 +703,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("every program of the imports f
     const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
     outs.push(`${id} ${done.exitCode} ${done.stdout.toString().split("\n")[0]}`);
   }
-  expect(outs).toEqual(["13 0 true", "16 0 true", "22 0 true", "25 0 true", "30 0 true", "34 0 true", "39 0 true", "43 0 true", "46 0 true", "55 0 true", "58 0 true", "65 0 true"]);
+  expect(outs).toEqual(["13 0 true", "16 0 true", "22 0 true", "25 0 true", "30 0 true", "34 0 true", "39 0 true", "43 0 true", "46 0 true", "55 0 true", "58 0 true", "65 0 true", "69 0 true", "71 0 true", "77 0 true", "78 0 true"]);
 }, JULIA_MS);
 
 test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helper runs in Julia from where programs are written (needs the reference Julia)", () => {

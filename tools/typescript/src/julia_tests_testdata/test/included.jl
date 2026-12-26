@@ -2,7 +2,8 @@
 # test/operators.jl loads irutils.jl, and by a literal path, as test/numbers.jl loads Furlongs. A later
 # test's names come from a package, not from those helpers. Last, a method whose argument is only
 # `::Type{Tag}`, as test/mpfr.jl's `Base.precision(::Type{DeprecatedSetprecType})`; and an include under
-# `if !isdefined(@__MODULE__, :X)`, as test/abstractarray.jl loads arrayindexingtypes.jl.
+# `if !isdefined(@__MODULE__, :X)`, as test/abstractarray.jl loads arrayindexingtypes.jl; then a
+# `using .X` of the helper's module, as test/math.jl's `using .ULPError`.
 using Base.MathConstants
 
 @testset "joined" begin
@@ -32,3 +33,5 @@ end
 @testset "guarded" begin
     @test Helper.twice(2) == 4
 end
+using .Helper
+@test twice(5) == 10
