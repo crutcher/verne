@@ -755,7 +755,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   lowered against the current module's bindings (`rn.here`), and their code and bodies are made the module's
   (`homes::home_ci`, `specs/Homes.antt`: Main's globals become `Module::User(k)`, and `declare_global`'s
   module is the module itself). `lemmas/Modules.antt` proves that a statement that isn't a module block
-  opens to itself, is no marker, and with no user modules runs as before (`run_one-main`), so the M4
+  opens to itself, is no marker, and run in Main (`Process.current` 0: neither in a user module nor in Base's own source, #2065) runs as before (`run_one-main`), so the M4
   agreement (`proofs/Front.antt`) holds for the statements it covers. The conformance programs
   `module_block.jl` and `module_globals.jl` agree with Julia 1.14.
 - **Forms only the top level allows** (#2353): desugaring makes a `module` or `baremodule` block

@@ -68,11 +68,29 @@ abbrev pub is_undef : Exception → Bool
 is_undef (undef_var_error n s) = true
 is_undef other = false
 
--- Whether Base has no name `n` (#2525): an unbound global of Main read is Julia's `UndefVarError`, which
--- adds "Hint: a global variable of this name also exists in Base." when Base has it (refused here, as is
--- a name Base gives that Verne doesn't hold).
-abbrev pub base_lacks : List ℕ → Bool
-base_lacks n = elim (base_name n) [ | ok v ↦ false | thrown e ↦ is_undef e ]
+-- ---- Base's own bindings (#2065)
+
+-- A global of Base's, Base's own bindings being `bg` (#2065): the name Verne's static table gives
+-- (`base_name`); where it gives none, the value of Base's own binding of it (what Base's source bound,
+-- `Process.base_globals`), else the static table's exception. The static table comes first: Base's
+-- source adds methods to the functions it holds, and binds only names it doesn't hold.
+abbrev pub base_read : List Global → List ℕ → Outcome
+base_read bg n = elim (base_name n) [
+  | ok v ↦ ok v
+  | thrown e ↦ elim (find n bg) [ | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown e ] | none ↦ thrown e ]
+]
+
+-- A global of Base's as a module that uses Base sees it (Main, and a user module, by `using Base`):
+-- `base_read` for a name Base exports, the static table's alone for any other (Base's own helpers aren't
+-- seen).
+abbrev pub base_seen : List Global → List ℕ → Outcome
+base_seen bg n = cond (is_base_export n) (base_read bg n) (base_name n)
+
+-- Whether Base has no name `n` (#2525), its own bindings being `bg`: an unbound global of Main read is
+-- Julia's `UndefVarError`, which adds "Hint: a global variable of this name also exists in Base." when
+-- Base has it (refused here, as is a name Base gives that Verne doesn't hold).
+abbrev pub base_lacks : List Global → List ℕ → Bool
+base_lacks bg n = elim (base_read bg n) [ | ok v ↦ false | thrown e ↦ is_undef e ]
 
 -- A global of Main, Main's bindings being `gs`: its binding's value, `UndefVarError` if it holds none,
 -- and Base's names as Main sees them where it has no binding (`base_name`). `EvalIr.read_global` is it
@@ -85,10 +103,11 @@ hinted (typed h ov) = refused 4001
 hinted declared = refused 4001
 hinted other = refused 4002
 
-abbrev pub main_read : List ℕ → List Global → Outcome
-main_read n gs = elim (find n gs) [
-  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (base_name n) (thrown (cond (base_lacks n) (unbound_error n k) (hinted k))) ]
-  | none ↦ base_name n
+-- Base's own bindings are `bg` (#2065): Main sees those of the names Base exports (`base_seen`).
+abbrev pub main_read : List ℕ → List Global → List Global → Outcome
+main_read n gs bg = elim (find n gs) [
+  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (base_seen bg n) (thrown (cond (base_lacks bg n) (unbound_error n k) (hinted k))) ]
+  | none ↦ base_seen bg n
 ]
 
 -- ---- A module's globals (#2352)
@@ -121,27 +140,27 @@ bare_seen n = cond (is_core_export n) (base_name n) (thrown (undef_var_error n m
 -- Such a name read: as `bare_seen`, but a name Base has is refused, for rc1's `UndefVarError` adds
 -- "Hint: a global variable of this name also exists in Base.", which Verne doesn't print yet (#2589).
 abbrev pub bare_unbound : List ℕ → Outcome
-bare_unbound n = cond (is_core_export n || base_lacks n) (bare_seen n) (thrown (refused 4010))
+bare_unbound n = cond (is_core_export n || base_lacks [] n) (bare_seen n) (thrown (refused 4010))
 
 -- A `baremodule`'s global `n`, its bindings being `gs`: as `main_read`, with Core's exports where it has no
 -- binding (`bare_unbound`) in place of Base's.
 abbrev pub bare_read : List ℕ → List Global → Outcome
 bare_read n gs = elim (find n gs) [
-  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (bare_unbound n) (thrown (cond (base_lacks n) (unbound_error n k) (hinted k))) ]
+  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (bare_unbound n) (thrown (cond (base_lacks [] n) (unbound_error n k) (hinted k))) ]
   | none ↦ bare_unbound n
 ]
 
 -- A user module's global `n`, read as Main's are (`main_read`): a module made by `module` sees Base's
 -- names, by its implicit `using Base`, as Main does; a `baremodule`, Core's (`bare_read`, #2353).
-abbrev pub user_read : UserModule → List ℕ → Outcome
-user_read m n = in_module (UserModule.shown m) (cond (UserModule.bare m) (bare_read n (UserModule.globals m)) (main_read n (UserModule.globals m)))
+abbrev pub user_read : UserModule → List ℕ → List Global → Outcome
+user_read m n bg = in_module (UserModule.shown m) (cond (UserModule.bare m) (bare_read n (UserModule.globals m)) (main_read n (UserModule.globals m) bg))
 
--- Module `k`'s global `n` (`getglobal(M, :n)`, and `M.n`), Main's bindings being `gs` and the user
--- modules `us`: Main's by `main_read`, Base's by `base_name` (`known`), Core's by `core_get`, a user
--- module's by `user_read`; an index that names none is refused.
-abbrev pub module_get : ℕ → List ℕ → List Global → List UserModule → Outcome
-module_get k n gs us = cond (eqb k 0) (main_read n gs) (cond (eqb k 1) (known (base_name n)) (cond (eqb k 2) (core_get n)
-  (elim (user_at k us) [ | some m ↦ user_read m n | none ↦ thrown (refused 4004) ])))
+-- Module `k`'s global `n` (`getglobal(M, :n)`, and `M.n`), Main's bindings being `gs`, the user modules
+-- `us` and Base's own bindings `bg` (#2065): Main's by `main_read`, Base's by `base_read` (`known`),
+-- Core's by `core_get`, a user module's by `user_read`; an index that names none is refused.
+abbrev pub module_get : ℕ → List ℕ → List Global → List UserModule → List Global → Outcome
+module_get k n gs us bg = cond (eqb k 0) (main_read n gs bg) (cond (eqb k 1) (known (base_read bg n)) (cond (eqb k 2) (core_get n)
+  (elim (user_at k us) [ | some m ↦ user_read m n bg | none ↦ thrown (refused 4004) ])))
 
 -- Whether a read of Main's name found a value: an `UndefVarError` is none; a refusal stays one.
 abbrev pub defined_of : Outcome → Outcome
@@ -156,10 +175,10 @@ sure (thrown e) = thrown unsupported
 
 -- `isdefined(Main, :n)`: whether its binding holds a value (a global only declared, typed or not,
 -- holds none), else whether Main sees one of Base's (`base_name`).
-abbrev pub main_defined : List ℕ → List Global → Outcome
-main_defined n gs = elim (find n gs) [
-  | some k ↦ elim (held k) [ | some v ↦ ok (bool true) | none ↦ cond (is_imported k) (defined_of (base_name n)) (ok (bool false)) ]
-  | none ↦ defined_of (base_name n)
+abbrev pub main_defined : List ℕ → List Global → List Global → Outcome
+main_defined n gs bg = elim (find n gs) [
+  | some k ↦ elim (held k) [ | some v ↦ ok (bool true) | none ↦ cond (is_imported k) (defined_of (base_seen bg n)) (ok (bool false)) ]
+  | none ↦ defined_of (base_seen bg n)
 ]
 
 -- `isdefined` of a `baremodule`'s global: as `main_defined`, with Core's exports in place of Base's.
@@ -171,33 +190,33 @@ bare_defined n gs = elim (find n gs) [
 
 -- `isdefined(M, :n)` for module `k`: Main's by `main_defined`, a user module's alike on its bindings;
 -- Base's and Core's names Verne holds are defined, and the rest refused.
-abbrev pub module_defined : ℕ → List ℕ → List Global → List UserModule → Outcome
-module_defined k n gs us = cond (eqb k 0) (main_defined n gs)
-  (elim (user_at k us) [ | some m ↦ cond (UserModule.bare m) (bare_defined n (UserModule.globals m)) (main_defined n (UserModule.globals m)) | none ↦ sure (module_get k n gs us) ])
+abbrev pub module_defined : ℕ → List ℕ → List Global → List UserModule → List Global → Outcome
+module_defined k n gs us bg = cond (eqb k 0) (main_defined n gs bg)
+  (elim (user_at k us) [ | some m ↦ cond (UserModule.bare m) (bare_defined n (UserModule.globals m)) (main_defined n (UserModule.globals m) bg) | none ↦ sure (module_get k n gs us bg) ])
 
 -- `isconst` of a binding of Main: a constant is, an assigned, declared or typed global isn't, and an
 -- imported one is Base's binding, which is a constant for every name Verne holds of Base's
 -- (`base_value`'s, and the modules).
-abbrev pub kind_const : List ℕ → BindingKind → Outcome
-kind_const n (constant v) = ok (bool true)
-kind_const n imported = sure (base_name n)
-kind_const n other = ok (bool false)
+abbrev pub kind_const : List ℕ → BindingKind → List Global → Outcome
+kind_const n (constant v) bg = ok (bool true)
+kind_const n imported bg = sure (base_seen bg n)
+kind_const n other bg = ok (bool false)
 
 -- `isconst(Main, :n)`: its binding's (`kind_const`), or, where it has none, whether Main sees a
 -- constant of Base's: every name Verne holds of Base's is one, so it is `defined_of`'s answer (1.14:
 -- `isconst(Main, :sin)` is true, `isconst(Main, :zz)` false).
-abbrev pub main_const : List ℕ → List Global → Outcome
-main_const n gs = elim (find n gs) [ | some k ↦ kind_const n k | none ↦ defined_of (base_name n) ]
+abbrev pub main_const : List ℕ → List Global → List Global → Outcome
+main_const n gs bg = elim (find n gs) [ | some k ↦ kind_const n k bg | none ↦ defined_of (base_seen bg n) ]
 
 -- `isconst` of a `baremodule`'s global: as `main_const`, with Core's exports in place of Base's.
 abbrev pub bare_const : List ℕ → List Global → Outcome
-bare_const n gs = elim (find n gs) [ | some k ↦ kind_const n k | none ↦ defined_of (bare_seen n) ]
+bare_const n gs = elim (find n gs) [ | some k ↦ kind_const n k [] | none ↦ defined_of (bare_seen n) ]
 
 -- `isconst(M, :n)` for module `k`: Main's by `main_const`, a user module's alike on its bindings; Base's
 -- and Core's names Verne holds are all constants, and the rest refused.
-abbrev pub module_const : ℕ → List ℕ → List Global → List UserModule → Outcome
-module_const k n gs us = cond (eqb k 0) (main_const n gs)
-  (elim (user_at k us) [ | some m ↦ cond (UserModule.bare m) (bare_const n (UserModule.globals m)) (main_const n (UserModule.globals m)) | none ↦ sure (module_get k n gs us) ])
+abbrev pub module_const : ℕ → List ℕ → List Global → List UserModule → List Global → Outcome
+module_const k n gs us bg = cond (eqb k 0) (main_const n gs bg)
+  (elim (user_at k us) [ | some m ↦ cond (UserModule.bare m) (bare_const n (UserModule.globals m)) (main_const n (UserModule.globals m) bg) | none ↦ sure (module_get k n gs us bg) ])
 
 -- ---- The builtins
 
@@ -235,45 +254,45 @@ on_module f v w = thrown unsupported
 
 -- `getproperty(M, :x)`, which `M.x` lowers to: module `M`'s global; anything else is refused (Julia's
 -- `MethodError` for a name that isn't a `Symbol`, whose candidates name Base's methods).
-abbrev pub getproperty_m : List Value → List Global → List UserModule → Outcome
-getproperty_m (m ∷ x ∷ []) gs us = on_module (λ k n. module_get k n gs us) m x
-getproperty_m vs gs us = thrown unsupported
+abbrev pub getproperty_m : List Value → List Global → List UserModule → List Global → Outcome
+getproperty_m (m ∷ x ∷ []) gs us bg = on_module (λ k n. module_get k n gs us bg) m x
+getproperty_m vs gs us bg = thrown unsupported
 
 -- `getglobal(M, :x)`: module `M`'s global, with Julia's `TypeError`s (`global_at`) and its `ArgumentError`
 -- for fewer than two arguments or more than three. An order (a third) isn't supported.
-abbrev pub getglobal_m : List Value → List Global → List UserModule → Outcome
-getglobal_m [] gs us = b.arity_thrown (bytes "getglobal") true 2
-getglobal_m (m ∷ []) gs us = b.arity_thrown (bytes "getglobal") true 2
-getglobal_m (m ∷ x ∷ []) gs us = global_at (bytes "getglobal") (λ k n. module_get k n gs us) m x
-getglobal_m (m ∷ x ∷ o ∷ []) gs us = thrown unsupported
-getglobal_m (m ∷ x ∷ o ∷ y ∷ vs) gs us = b.arity_thrown (bytes "getglobal") false 3
+abbrev pub getglobal_m : List Value → List Global → List UserModule → List Global → Outcome
+getglobal_m [] gs us bg = b.arity_thrown (bytes "getglobal") true 2
+getglobal_m (m ∷ []) gs us bg = b.arity_thrown (bytes "getglobal") true 2
+getglobal_m (m ∷ x ∷ []) gs us bg = global_at (bytes "getglobal") (λ k n. module_get k n gs us bg) m x
+getglobal_m (m ∷ x ∷ o ∷ []) gs us bg = thrown unsupported
+getglobal_m (m ∷ x ∷ o ∷ y ∷ vs) gs us bg = b.arity_thrown (bytes "getglobal") false 3
 
 -- `isdefined(M, :x)` (`module_defined`): Julia's `TypeError` for a name that isn't a `Symbol`, and its
 -- `ArgumentError` for fewer than two arguments or more than three. `isdefined` of any other value is
 -- whether it has a field, which isn't supported yet, nor is an order (a third).
-abbrev pub isdefined_m : List Value → List Global → List UserModule → Outcome
-isdefined_m [] gs us = b.arity_thrown (bytes "isdefined") true 2
-isdefined_m (m ∷ []) gs us = b.arity_thrown (bytes "isdefined") true 2
-isdefined_m (module_v k n ∷ x ∷ []) gs us = global_at (bytes "isdefined") (λ j y. module_defined j y gs us) (module_v k n) x
-isdefined_m (m ∷ x ∷ []) gs us = thrown unsupported
-isdefined_m (m ∷ x ∷ o ∷ []) gs us = thrown unsupported
-isdefined_m (m ∷ x ∷ o ∷ y ∷ vs) gs us = b.arity_thrown (bytes "isdefined") false 3
+abbrev pub isdefined_m : List Value → List Global → List UserModule → List Global → Outcome
+isdefined_m [] gs us bg = b.arity_thrown (bytes "isdefined") true 2
+isdefined_m (m ∷ []) gs us bg = b.arity_thrown (bytes "isdefined") true 2
+isdefined_m (module_v k n ∷ x ∷ []) gs us bg = global_at (bytes "isdefined") (λ j y. module_defined j y gs us bg) (module_v k n) x
+isdefined_m (m ∷ x ∷ []) gs us bg = thrown unsupported
+isdefined_m (m ∷ x ∷ o ∷ []) gs us bg = thrown unsupported
+isdefined_m (m ∷ x ∷ o ∷ y ∷ vs) gs us bg = b.arity_thrown (bytes "isdefined") false 3
 
 -- `isdefinedglobal(M, :x)`: as `isdefined` of a module, its errors under `isdefined`'s name, as Julia
 -- names them; a value that isn't a module is a `TypeError`. Whether to look through imports and an
 -- order (a third and a fourth) aren't supported; past four, Julia's `ArgumentError`.
-abbrev pub isdefinedglobal_m : List Value → List Global → List UserModule → Outcome
-isdefinedglobal_m [] gs us = b.arity_thrown (bytes "isdefined") true 2
-isdefinedglobal_m (m ∷ []) gs us = b.arity_thrown (bytes "isdefined") true 2
-isdefinedglobal_m (m ∷ x ∷ []) gs us = global_at (bytes "isdefined") (λ j y. module_defined j y gs us) m x
-isdefinedglobal_m (m ∷ x ∷ a ∷ []) gs us = thrown unsupported
-isdefinedglobal_m (m ∷ x ∷ a ∷ o ∷ []) gs us = thrown unsupported
-isdefinedglobal_m (m ∷ x ∷ a ∷ o ∷ y ∷ vs) gs us = b.arity_thrown (bytes "isdefined") false 4
+abbrev pub isdefinedglobal_m : List Value → List Global → List UserModule → List Global → Outcome
+isdefinedglobal_m [] gs us bg = b.arity_thrown (bytes "isdefined") true 2
+isdefinedglobal_m (m ∷ []) gs us bg = b.arity_thrown (bytes "isdefined") true 2
+isdefinedglobal_m (m ∷ x ∷ []) gs us bg = global_at (bytes "isdefined") (λ j y. module_defined j y gs us bg) m x
+isdefinedglobal_m (m ∷ x ∷ a ∷ []) gs us bg = thrown unsupported
+isdefinedglobal_m (m ∷ x ∷ a ∷ o ∷ []) gs us bg = thrown unsupported
+isdefinedglobal_m (m ∷ x ∷ a ∷ o ∷ y ∷ vs) gs us bg = b.arity_thrown (bytes "isdefined") false 4
 
 -- `isconst(M, :x)` (`module_const`); its other methods aren't supported.
-abbrev pub isconst_m : List Value → List Global → List UserModule → Outcome
-isconst_m (m ∷ x ∷ []) gs us = on_module (λ k n. module_const k n gs us) m x
-isconst_m vs gs us = thrown unsupported
+abbrev pub isconst_m : List Value → List Global → List UserModule → List Global → Outcome
+isconst_m (m ∷ x ∷ []) gs us bg = on_module (λ k n. module_const k n gs us bg) m x
+isconst_m vs gs us bg = thrown unsupported
 
 -- Whether `k` is a module Verne makes: Main, Base or Core.
 abbrev pub made : ℕ → Bool
@@ -424,15 +443,15 @@ typed_target k vs gs = cond (ops.is_setglobal k || ops.is_setproperty k) (elim (
     | none ↦ none
   ]) none
 
--- A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs` and the user modules
--- `us`.
-abbrev pub module_call : ℕ → List Value → List Global → List UserModule → Outcome
-module_call k vs gs us =
-  cond (ops.is_getproperty k) (getproperty_m vs gs us)
-    (cond (ops.is_getglobal k) (getglobal_m vs gs us)
-    (cond (ops.is_isdefined k) (isdefined_m vs gs us)
-    (cond (ops.is_isdefinedglobal k) (isdefinedglobal_m vs gs us)
-    (cond (ops.is_isconst k) (isconst_m vs gs us)
+-- A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs`, the user modules
+-- `us` and Base's own bindings `bg` (#2065).
+abbrev pub module_call : ℕ → List Value → List Global → List UserModule → List Global → Outcome
+module_call k vs gs us bg =
+  cond (ops.is_getproperty k) (getproperty_m vs gs us bg)
+    (cond (ops.is_getglobal k) (getglobal_m vs gs us bg)
+    (cond (ops.is_isdefined k) (isdefined_m vs gs us bg)
+    (cond (ops.is_isdefinedglobal k) (isdefinedglobal_m vs gs us bg)
+    (cond (ops.is_isconst k) (isconst_m vs gs us bg)
     (cond (ops.is_parentmodule k) (about 0 vs us)
     (cond (ops.is_nameof k) (about 1 vs us)
     (cond (ops.is_fullname k) (about 2 vs us)
