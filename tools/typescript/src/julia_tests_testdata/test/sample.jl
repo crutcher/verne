@@ -78,3 +78,9 @@ end
 foreach((1, 2)) do k
     @test k > 0
 end
+function helper(x)
+    y = x + 1
+    @test y > x
+    @test_throws DomainError sqrt(-@inferred(float(x)))
+end
+helper(2)

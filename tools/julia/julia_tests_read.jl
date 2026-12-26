@@ -223,6 +223,17 @@ function tests_in(n, out = Any[])
     return out
 end
 
+"Every `@test`-family call inside `n`, as `tests_in` finds them: the nodes."
+function test_nodes(n, out = Any[])
+    t = test_kind(n)
+    t !== nothing && t != "testset" && push!(out, n)
+    foreach(c -> test_nodes(c, out), kids(n))
+    return out
+end
+
+"Whether a `@testset` is inside `n`."
+has_testset(n) = test_kind(n) == "testset" || any(has_testset, kids(n))
+
 "`@inferred X` and `@inferred T X` inside `n`: each call's span and its last argument's."
 function inferred_in(n, out = Any[])
     if macro_name(n) == "@inferred"
@@ -381,6 +392,10 @@ function statement(n, file_names)
         why = kd == JS.K"try" ? "try" : ex isa Expr && ex.head == :do ? "do" : d["k"] == "def" ? "function" : kd == JS.K"macrocall" ? "macro" : "other"
         foreach(b -> b["why"] = why, buried)
         d["buried"] = buried
+        # A helper function's tests in full, as statements of their own, in `buried`'s order: the
+        # extractor makes a program of each from a call of the function (#2551). Not for one that holds
+        # a `@testset`, which a program can't run without Test.
+        why == "function" && !has_testset(n) && (d["tests"] = [statement(t, file_names) for t in test_nodes(n)])
     end
     return d
 end

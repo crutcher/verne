@@ -157,6 +157,16 @@ test("a call with a `do` block keeps its header around the test, with the setup 
   expect(xs.get("79")?.need).toBe("wrapped");
 });
 
+test("a test inside a helper function runs from the function's first call: it is the program's lines there, its other tests `nothing`", () => {
+  const xs = byId(sample());
+  const fn = (inner: string, other: string) => `function helper(x)\n    y = x + 1\n${inner}\n${other}\nend\nhelper(2)\n`;
+  expect(body(xs.get("83"))).toBe(fn(cmp(1, "operand_1 > operand_2", "y", "x"), "    nothing"));
+  expect(xs.get("83")?.need).toBe("helpers");
+  expect(body(xs.get("84"))).toBe(fn("    nothing", "    sqrt(-(float(x)))"));
+  expect(xs.get("84")?.kind).toBe("throws");
+  expect(xs.get("46")).toMatchObject({ skip: "function" });
+});
+
 test("a program's Base names are those of its test, setup and headers, qualified ones written so", () => {
   const xs = byId(sample());
   expect(xs.get("69")?.globals).toEqual(["==", "Base.isless", "Int", "min"]);
@@ -197,7 +207,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -288,7 +298,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["26", "1", "8", "3", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["27", "2", "8", "5", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)
@@ -494,7 +504,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is
 test("a test whose names come from an included helper file loads it from the tree; without the tree it is skipped", () => {
   const [needs, plain] = helped("../src/C");
   expect(needs?.need).toBe("included");
-  expect(needs?.program?.split("\n").slice(1, 3)).toEqual(['include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
+  expect(needs?.program?.split("\n").slice(1, 4)).toEqual(["using Test", 'include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
   expect(plain?.need).toBe("literal");
   expect(plain?.program).not.toContain("include");
   expect(helped()[0]?.skip).toBe("include");
@@ -519,9 +529,9 @@ test("an include by joinpath(@__DIR__, …) loads its joined path; one inside an
   const [joined, own, pkg] = included();
   const load = 'include("../src/C/test/testhelpers/Helper.jl")';
   expect(joined?.need).toBe("included");
-  expect(joined?.program?.split("\n")[1]).toBe(load);
+  expect(joined?.program?.split("\n").slice(1, 3)).toEqual(["using Test", load]);
   expect(own?.need).toBe("included");
-  expect(own?.program?.split("\n")[1]).toBe(load);
+  expect(own?.program?.split("\n").slice(1, 3)).toEqual(["using Test", load]);
   expect(pkg?.need).toBe("package");
   expect(pkg?.program?.split("\n")[1]).toBe("using Base.MathConstants");
   expect(pkg?.program?.split("\n").slice(1).join("\n")).not.toContain("include(");
@@ -530,6 +540,12 @@ test("an include by joinpath(@__DIR__, …) loads its joined path; one inside an
 test("a method whose argument is only `::Type{T}` needs T: the struct comes with it", () => {
   const tagged = included()[3];
   expect(tagged?.program?.split("\n").slice(1, 4)).toEqual(["struct Tag end", "const tagged = Ref(1)", "Base.precision(::Type{Tag}) = tagged[]"]);
+});
+
+test("an include under `if !isdefined(@__MODULE__, :X)` loads its file as a plain one does", () => {
+  const guarded = included()[4];
+  expect(guarded?.need).toBe("included");
+  expect(guarded?.program?.split("\n")[2]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
 });
 
 test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helper runs in Julia from where programs are written (needs the reference Julia)", () => {
