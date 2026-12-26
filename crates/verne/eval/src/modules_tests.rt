@@ -1,0 +1,150 @@
+//! Modules the program made (#2353, layer 1): the table `Process.modules`, made by `new_module`, and the
+//! builtins that reflect on a module and assign through it, as Julia 1.14.0-rc1 answers them for
+//! `module M; module N; end; end`.
+
+use base::values::{Exception, Outcome, Value, VarScope};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+
+use crate::process::{find, new_module, start, BindingKind, Global, Process};
+use crate::reflect::run_builtin;
+
+fn sym(n: &[u8]) -> Value {
+    Value::Symbol(Box::new(n.to_vec()))
+}
+
+fn module(k: u32, shown: &[u8]) -> Value {
+    Value::Module(k, Box::new(shown.to_vec()))
+}
+
+/// A builtin on a module and a name, with a value when one is given.
+fn on(p: &mut Process, f: &[u8], m: &Value, x: &[u8], v: Option<Value>) -> Outcome {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(m.clone());
+    vs.push(sym(x));
+    if let Some(w) = v {
+        vs.push(w);
+    }
+    run_builtin(f, &vs, p)
+}
+
+/// A builtin on a module alone.
+fn of(p: &mut Process, f: &[u8], m: &Value) -> Outcome {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(m.clone());
+    run_builtin(f, &vs, p)
+}
+
+/// User module `j`'s binding of `n`, if it has one.
+fn user_find(p: &Process, j: usize, n: &[u8]) -> Option<BindingKind> {
+    match p.modules.get(j) {
+        Some(m) => find(&m.globals, n),
+        None => None,
+    }
+}
+
+fn error(m: &[u8]) -> Outcome {
+    Outcome::Thrown(Exception::ErrorException(m.to_vec()))
+}
+
+/// `module M; module N; end; end` as a table: each made under its parent, its index 3 more than its place,
+/// its own name a constant of itself; no module under Base or Core, nor under an index with none.
+#[test]
+#[partial]
+fn makes_modules() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut p = start();
+        expect_that_pure!(log, new_module(&mut p, b"M", 0), eq(Some(3)));
+        expect_that_pure!(log, new_module(&mut p, b"N", 3), eq(Some(4)));
+        expect_that_pure!(log, new_module(&mut p, b"B", 1), eq(None));
+        expect_that_pure!(log, new_module(&mut p, b"C", 2), eq(None));
+        expect_that_pure!(log, new_module(&mut p, b"Z", 9), eq(None));
+        expect_that_pure!(log, p.modules.len(), eq(2));
+        let n = module(4, b"Main.M.N");
+        expect_that_pure!(log, user_find(&p, 1, b"N"), eq(Some(BindingKind::Constant(n.clone()))));
+        expect_that_pure!(log, p.modules[1].shown.clone(), eq(b"Main.M.N".to_vec()));
+        // Main's bindings stay as they were.
+        expect_that_pure!(log, find(&p.globals, b"M"), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// Reading and reflecting through a user module, as rc1 does: `M.M === M`; a name it has no binding for
+/// is Base's, as Main sees it, else rc1's `UndefVarError` naming `Main.M`; `isdefined` and `isconst` on its
+/// bindings; `parentmodule`, `nameof` and `fullname`.
+#[test]
+#[partial]
+fn reads_user_modules() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut p = start();
+        let _ = new_module(&mut p, b"M", 0);
+        let _ = new_module(&mut p, b"N", 3);
+        let m = module(3, b"Main.M");
+        let n = module(4, b"Main.M.N");
+        expect_that_pure!(log, on(&mut p, b"getproperty", &m, b"M", None), eq(Outcome::Ok(m.clone())));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &n, b"N", None), eq(Outcome::Ok(n.clone())));
+        expect_that_pure!(log, on(&mut p, b"getproperty", &m, b"nothing", None), eq(Outcome::Ok(Value::Nothing)));
+        let undefined = Outcome::Thrown(Exception::UndefVarError(b"q".to_vec(), VarScope::Module(Box::new(b"Main.M.N".to_vec()), false)));
+        expect_that_pure!(log, on(&mut p, b"getproperty", &n, b"q", None), eq(undefined));
+        // A child isn't bound in its parent until a `module` block binds it (layer 3).
+        expect_that_pure!(log, on(&mut p, b"isdefined", &m, b"N", None), eq(Outcome::Ok(Value::Bool(false))));
+        expect_that_pure!(log, on(&mut p, b"isdefined", &m, b"M", None), eq(Outcome::Ok(Value::Bool(true))));
+        expect_that_pure!(log, on(&mut p, b"isdefined", &m, b"nothing", None), eq(Outcome::Ok(Value::Bool(true))));
+        expect_that_pure!(log, on(&mut p, b"isdefined", &m, b"q", None), eq(Outcome::Ok(Value::Bool(false))));
+        expect_that_pure!(log, on(&mut p, b"isconst", &m, b"M", None), eq(Outcome::Ok(Value::Bool(true))));
+        expect_that_pure!(log, on(&mut p, b"isconst", &m, b"q", None), eq(Outcome::Ok(Value::Bool(false))));
+        expect_that_pure!(log, of(&mut p, b"parentmodule", &m), eq(Outcome::Ok(base::values::main_module())));
+        expect_that_pure!(log, of(&mut p, b"parentmodule", &n), eq(Outcome::Ok(m.clone())));
+        expect_that_pure!(log, of(&mut p, b"nameof", &n), eq(Outcome::Ok(sym(b"N"))));
+        let mut full: Vec<Value> = Vec::new();
+        full.push(sym(b"Main"));
+        full.push(sym(b"M"));
+        full.push(sym(b"N"));
+        expect_that_pure!(log, of(&mut p, b"fullname", &n), eq(Outcome::Ok(Value::Tuple(full))));
+        // An index that names no module is refused.
+        expect_that_pure!(log, of(&mut p, b"nameof", &module(7, b"X")), eq(Outcome::Thrown(Exception::Refused(4006))));
+        Ok(())
+    }).finish()
+}
+
+/// Assigning through a user module, as rc1 does: a declared global takes the value, in that module only;
+/// a name it has no binding for, an implicit import and a constant are rc1's errors, naming the module
+/// by its name alone.
+#[test]
+#[partial]
+fn assigns_through_user_modules() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut p = start();
+        let _ = new_module(&mut p, b"M", 0);
+        let m = module(3, b"Main.M");
+        p.modules[0].globals.push(Global { name: b"y".to_vec(), kind: BindingKind::Declared });
+        let declared = Outcome::Thrown(Exception::UndefVarError(b"y".to_vec(), VarScope::Module(Box::new(b"Main.M".to_vec()), true)));
+        expect_that_pure!(log, on(&mut p, b"getproperty", &m, b"y", None), eq(declared));
+        expect_that_pure!(log, on(&mut p, b"setglobal!", &m, b"y", Some(Value::Int(2))), eq(Outcome::Ok(Value::Int(2))));
+        expect_that_pure!(log, on(&mut p, b"getproperty", &m, b"y", None), eq(Outcome::Ok(Value::Int(2))));
+        expect_that_pure!(log, on(&mut p, b"setproperty!", &m, b"y", Some(Value::Int(3))), eq(Outcome::Ok(Value::Int(3))));
+        expect_that_pure!(log, user_find(&p, 0, b"y"), eq(Some(BindingKind::Assigned(Value::Int(3)))));
+        expect_that_pure!(log, find(&p.globals, b"y"), eq(None));
+        let absent = error(b"Global M.z does not exist and cannot be assigned.\nNote: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\nHint: Declare it using `global z` inside `M` before attempting assignment.");
+        expect_that_pure!(log, on(&mut p, b"setglobal!", &m, b"z", Some(Value::Int(1))), eq(absent));
+        expect_that_pure!(log, on(&mut p, b"setproperty!", &m, b"nothing", Some(Value::Int(1))), eq(error(b"cannot assign a value to imported variable Base.nothing from module M")));
+        expect_that_pure!(log, on(&mut p, b"setproperty!", &m, b"M", Some(Value::Int(2))), eq(error(b"invalid assignment to constant M.M. This redefinition may be permitted using the `const` keyword.")));
+        // Main's errors name Main, as before.
+        expect_that_pure!(log, on(&mut p, b"setglobal!", &base::values::main_module(), b"Main", Some(Value::Int(2))), eq(error(b"invalid assignment to constant Main.Main. This redefinition may be permitted using the `const` keyword.")));
+        Ok(())
+    }).finish()
+}
