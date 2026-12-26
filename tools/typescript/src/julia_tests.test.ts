@@ -2,9 +2,13 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
 import { comparisonLines, extract, type Extracted, type FileShape } from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
+  asIssues,
+  bare,
+  blockers,
   bothPasses,
   formatPassing,
   formatRank,
@@ -17,11 +21,13 @@ import {
   ratchet,
   rank,
   refusalCode,
+  parseBlockers,
   parseRegistry,
   statusOf,
   survey,
   tally,
   type Verdict,
+  withDownstream,
   withKnown,
 } from "./julia_tests.ts";
 
@@ -173,7 +179,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
     ["d", 4, 1],
   ]);
   expect([at("a")?.alone, at("b")?.alone, at("c")?.alone, at("b")?.programs, at("a")?.issues]).toEqual([2, 1, 0, 4, "#1"]);
-  expect(formatRank(rows).split("\n")[1]).toBe("a\t#1\t2\t2\t1\t2\tp1");
+  expect(formatRank(rows).split("\n")[1]).toBe("a\t#1\t2\t2\t1\t2\t0\t0\t0\tp1");
   // Two blockers that only free programs together are never reached by the greedy order.
   const stuck = rank(new Map([["p", new Set(["x", "y"])]]));
   expect(stuck.map((r) => r.step)).toEqual([0, 0]);
@@ -264,4 +270,187 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
   expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["24", "1", "8", "3", "0", "1"]);
+});
+
+// ---- the call graph (layer 4)
+
+/** A graph from `[program, direct callees]` and `[function, callees]` pairs. */
+function graphOf(programs: [string, string[]][], calls: [string, string[]][]): Graph {
+  const g = emptyGraph();
+  for (const [id, d] of programs) g.direct.set(id, new Set(d));
+  for (const [f, cs] of calls) g.calls.set(f, new Set(cs));
+  for (const s of [...g.calls.values(), ...g.direct.values()]) for (const f of s) if (!g.calls.has(f)) g.calls.set(f, new Set());
+  return g;
+}
+
+test("a batch's lines join into methods of functions: a method's lines are merged, its own calls dropped, numbers are the batch's", () => {
+  const g = emptyGraph();
+  joinBatch(
+    g,
+    [
+      '{"id":"t.jl:1","direct":[1]}',
+      '{"node":1,"module":"Base","name":"gcd","probe":"gcd","file":"intfuncs.jl","line":53,"spec":"s","calls":[2]}',
+      '{"node":2,"module":"Base","name":"_gcd","probe":"Base._gcd","file":"intfuncs.jl","line":80,"spec":"s","calls":[]}',
+      '{"node":3,"module":"Base","name":"gcd","probe":"gcd","file":"intfuncs.jl","line":159,"spec":"s","calls":[1]}',
+      '{"node":2,"module":"Base","name":"_gcd","probe":"Base._gcd","file":"intfuncs.jl","line":80,"spec":"s","calls":[4]}',
+      '{"node":4,"module":"Base","name":"abs","probe":"abs","file":"int.jl","line":1,"spec":"s","calls":[]}',
+      '{"id":"t.jl:2","direct":[3],"error":"UndefVarError: x"}',
+      "",
+    ].join("\n"),
+  );
+  joinBatch(g, '{"id":"t.jl:3","direct":[1]}\n{"node":1,"module":"Base","name":"abs","probe":"abs","file":"int.jl","line":1,"spec":"s","calls":[]}\n');
+  const gcd53 = "gcd @ Base intfuncs.jl:53 s";
+  const gcd159 = "gcd @ Base intfuncs.jl:159 s";
+  const _gcd = "Base._gcd @ Base intfuncs.jl:80 s";
+  const abs = "abs @ Base int.jl:1 s";
+  expect([...(g.direct.get("t.jl:1") ?? [])]).toEqual([gcd53]);
+  expect([...(g.direct.get("t.jl:3") ?? [])]).toEqual([abs]);
+  expect([...(g.calls.get(gcd53) ?? [])]).toEqual([_gcd]);
+  expect([...(g.calls.get(gcd159) ?? [])]).toEqual([gcd53]);
+  expect([...(g.calls.get(_gcd) ?? [])]).toEqual([abs]);
+  expect([fnOf(g, gcd159), fnOf(g, _gcd), fnOf(g, "x")]).toEqual(["gcd", "Base._gcd", "x"]);
+  expect(methodsOf(g).get("gcd")?.size).toBe(2);
+  expect(g.errors.get("t.jl:2")).toBe("UndefVarError: x");
+});
+
+test("bit sets count and list their members", () => {
+  const b = new Uint32Array(3);
+  for (const i of [0, 31, 32, 70]) b[i >>> 5] = (b[i >>> 5] ?? 0) | (1 << (i & 31));
+  expect(countBits(b)).toBe(4);
+  expect([...eachBit(b)]).toEqual([0, 31, 32, 70]);
+});
+
+test("components: a cycle is one; a component comes after those it reaches; closures share a cycle's set", () => {
+  // 0 → 1 ⇄ 2 → 3; 4 alone.
+  const succ = [[1], [2], [1, 3], [], []];
+  const { comp, count } = components(5, (i) => succ[i] ?? []);
+  expect(count).toBe(4);
+  expect(comp[1]).toBe(comp[2]);
+  expect((comp[3] as number) < (comp[1] as number) && (comp[1] as number) < (comp[0] as number)).toBe(true);
+  const sets = closures(5, (i) => succ[i] ?? [], (i) => [i], 5);
+  expect(sets.map((s) => [...eachBit(s)])).toEqual([[0, 1, 2, 3], [1, 2, 3], [1, 2, 3], [3], [4]]);
+  expect(sets[1]).toBe(sets[2] as Uint32Array);
+  // A long chain does not overflow the stack.
+  const n = 200_000;
+  const chain = closures(n, (i) => (i + 1 < n ? [i + 1] : []), (i) => (i === n - 1 ? [0] : []), 1);
+  expect(countBits(chain[0] as Uint32Array)).toBe(1);
+});
+
+test("the dependency order: a program whose reach holds another's comes after it", () => {
+  const g = graphOf(
+    [
+      ["big", ["f"]],
+      ["small", ["h"]],
+      ["mid", ["g"]],
+      ["other", ["k"]],
+    ],
+    [
+      ["f", ["g", "k"]],
+      ["g", ["h"]],
+      ["h", []],
+      ["k", []],
+    ],
+  );
+  expect(order(g).map((p) => [p.id, p.reach])).toEqual([
+    ["other", 1],
+    ["small", 1],
+    ["mid", 2],
+    ["big", 4],
+  ]);
+  const u = uses(g);
+  expect([u.get("h"), u.get("f")]).toEqual([
+    { direct: 1, reach: 3 },
+    { direct: 1, reach: 1 },
+  ]);
+  expect(uses(g, (id) => id === "mid").get("h")).toEqual({ direct: 0, reach: 1 });
+});
+
+test("downstream: what a lacking function needs passes through lacking functions; a function Verne has is a leaf", () => {
+  // p1 → f (lacks) → g (lacks) → h (has) → k (lacks); p2 → h; p3 → g, and a name of its own.
+  const g = graphOf(
+    [
+      ["p1", ["f"]],
+      ["p2", ["h"]],
+      ["p3", ["g"]],
+    ],
+    [
+      ["f", ["g"]],
+      ["g", ["h"]],
+      ["h", ["k"]],
+      ["k", []],
+    ],
+  );
+  const lacks = (f: string) => f !== "h";
+  const gaps = new Map([
+    ["p1", new Set(["name:f"])],
+    ["p2", new Set(["R7 x"])],
+    ["p3", new Set(["name:g", "name:typemax"])],
+  ]);
+  const d = downstream(g, lacks, gaps);
+  // g: below p1, p3 and f; alone for f (its only need besides itself) and none else.
+  expect(d.get("name:g")).toEqual({ programs: 2, functions: 1, alone: 1 });
+  expect(d.get("name:f")).toEqual({ programs: 1, functions: 0, alone: 0 });
+  // k is behind h, which Verne has: nothing needs it.
+  expect(d.get("name:k")).toBeUndefined();
+  expect(d.get("R7 x")).toEqual({ programs: 1, functions: 0, alone: 1 });
+  expect(d.get("name:typemax")).toEqual({ programs: 1, functions: 0, alone: 0 });
+  // By issue: f and g lifted by one issue, so p1 and f have it alone; p3 needs typemax too.
+  const byIssue = downstream(g, lacks, gaps, (b) => (b === "name:f" || b === "name:g" ? "#9" : b));
+  expect(byIssue.get("#9")).toEqual({ programs: 2, functions: 1, alone: 2 });
+});
+
+test("today's blockers gain the lacking functions a refused program calls, written bare", () => {
+  const all: Extracted[] = [
+    { id: "t.jl:1", path: "t.jl", line: 1, kind: "test", program: "x", globals: ["typemax"] },
+    { id: "t.jl:2", path: "t.jl", line: 2, kind: "test", program: "y", globals: [] },
+    { id: "t.jl:3", path: "t.jl", line: 3, kind: "test", program: "z", globals: [] },
+  ];
+  const report: Verdict[] = ["t.jl:1", "t.jl:2", "t.jl:3"].map((id) => ({ id, verdict: "refused", detail: id === "t.jl:3" ? "[R4]" : "(unnamed)", hash: "" }));
+  const g = graphOf(
+    [
+      ["t.jl:1", ["getindex"]],
+      ["t.jl:2", ["Base.literal_pow"]],
+    ],
+    [],
+  );
+  const lacks = new Set(["typemax", "getindex", "Base.literal_pow"]);
+  const { blocked, unexplained } = blockers(all, report, new Map([[4, { name: "base.x", issues: "#2" }]]), lacks, g);
+  expect([...(blocked.get("t.jl:1") ?? [])]).toEqual(["name:typemax", "name:getindex"]);
+  expect(unexplained).toEqual(["t.jl:2"]);
+  expect([...(blocked.get("t.jl:3") ?? [])]).toEqual(["R4 base.x"]);
+  expect([bare("gcd"), bare("=="), bare("Base.divgcd"), bare("Base.:(==)"), bare("Base.Math.sin_kernel")]).toEqual([true, true, false, false, false]);
+});
+
+test("rows gain downstream counts, and blockers only the graph finds; issues group blockers", () => {
+  const rows = rank(new Map([["p", new Set(["name:a"])]]));
+  const down = new Map([
+    ["name:a", { programs: 1, functions: 0, alone: 1 }],
+    ["name:Base.b", { programs: 1, functions: 3, alone: 0 }],
+  ]);
+  const all = withDownstream(rows, down, (b) => (b === "name:Base.b" ? "#5" : ""));
+  expect(all.map((r) => [r.blocker, r.step, r.down.functions, r.issues])).toEqual([
+    ["name:a", 1, 0, ""],
+    ["name:Base.b", 0, 3, "#5"],
+  ]);
+  expect(parseBlockers("# c\nname://\t#10, #11\tRational\n")).toEqual(new Map([["name://", "#10, #11"]]));
+  expect(() => parseBlockers("name:x\t10\n")).toThrow();
+  const issues = (b: string) => (b === "name:a" || b === "name:b" ? "#1" : "");
+  expect(asIssues(new Map([["p", new Set(["name:a", "name:b", "name:c"])]]), issues)).toEqual(new Map([["p", new Set(["#1", "name:c"])]]));
+});
+
+test("a function's methods count once downstream, their needs joined; a program reaches only the methods it calls", () => {
+  // show has two methods: one needs a (lacking), one needs b (lacking). p calls the first only.
+  const g = graphOf([["p", ["show1"]]], [
+    ["show1", ["a"]],
+    ["show2", ["b"]],
+  ]);
+  g.fn.set("show1", "show");
+  g.fn.set("show2", "show");
+  const d = downstream(g, () => true, new Map([["p", new Set<string>()]]));
+  expect(d.get("name:a")).toEqual({ programs: 1, functions: 1, alone: 0 });
+  // p needs show and a; show's methods together need a and b.
+  expect(d.get("name:b")).toEqual({ programs: 0, functions: 1, alone: 0 });
+  expect(d.get("name:show")).toEqual({ programs: 1, functions: 0, alone: 0 });
+  expect(uses(g).get("show")).toEqual({ direct: 1, reach: 1 });
+  expect(uses(g).get("b")).toEqual({ direct: 0, reach: 0 });
 });

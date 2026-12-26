@@ -20,15 +20,19 @@
  *                                                                  still be extracted the same and agree, and
  *                                                                  every known difference must still differ
  *
- *     bun tools/typescript/src/julia_tests.ts rank                 the blockers of the last run's refused programs,
- *                                                                  ranked by how many programs they free
- *                                                                  (build/julia_tests/rank.tsv)
+ *     bun tools/typescript/src/julia_tests.ts rank                 the call graph of the last run's programs, their
+ *                                                                  dependency order, and the blockers of the
+ *                                                                  refused ones, ranked by how many programs they
+ *                                                                  free and how much of the graph is downstream
+ *                                                                  (build/julia_tests/rank.tsv, rank_issues.tsv,
+ *                                                                  order.tsv, functions.tsv)
  *
  * PATH is a file of the Julia tree, `test/int.jl`. The tree is the reference Julia's at the commit that
  * `tests/conformance/julia_tests/files.txt` pins, read from the clone at `JULIA_SRC` (default
  * `~/git/julia`) by `git archive` into `build/julia_tests/src/COMMIT`: the clone's checkout is never
  * touched. Programs are written to `build/julia_tests/programs/`, and the last run's report, a row a
- * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv`. Julia's runs are remembered
+ * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv` (`check`'s to `check.tsv`, so
+ * that `rank` still reads the last `run`'s). Julia's runs are remembered
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
  * bytes and which Julia ran it. Verne is the built binary: `bazel build //crates/verne/cli/verne` first.
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
@@ -45,12 +49,25 @@
  * `known`, not `differ`; `check` runs them too, and fails for one that no longer differs, which then
  * leaves the list (and `run --update` adds it to the set if it agrees).
  *
- * `rank` gives each refused program of the last run its blockers: the refusal code Verne printed
- * (`not supported by verne yet [R3001]`, named by #2544's `tests/refusals/registry.tsv`), and, standing
- * in until every refusal has a code, the Base and Core names the program reads that Verne lacks (a name
- * lacks when `x = (NAME)` doesn't run on the built binary). Each blocker's row counts the programs it
- * blocks, those it alone blocks, and its step in the greedy order that frees the most programs at each
- * step. Base methods reached by call dependency (layer 4) and #2541's detectors are not counted yet.
+ * `rank` reads the call graph first (layer 4): `tools/julia/julia_tests_calls.jl`, in the reference Julia,
+ * gives the Base, Core and stdlib functions each program calls, and those they call in turn, from Julia's
+ * inference (`lib/julia_calls.ts` says what is made of it). Each file's programs are read in batches,
+ * each under `tools/shell/probe.sh --mem 1G`, and remembered in the reuse store (`julia-tests-calls/`).
+ * From the graph:
+ * - `order.tsv`: the programs in dependency order, a program before every program whose reach holds
+ *   its own. `check` reports failures in this order, so a cause comes before what it breaks;
+ * - `functions.tsv`: each function, whether Verne has it, and how many programs, and refused programs,
+ *   call it and reach it: which functions most programs need next.
+ * Then each refused program gets its blockers: the refusal code Verne printed (`not supported by verne
+ * yet [R3001]`, named by #2544's `tests/refusals/registry.tsv`), and, standing in until every refusal
+ * has a code, the names Verne lacks (`x = (NAME)` doesn't run on the built binary) among the Base and
+ * Core names the program reads and the functions it calls, those it writes bare. Each blocker's row in
+ * `rank.tsv` counts the programs it blocks, those it alone blocks, its step in the greedy order that frees
+ * the most programs at each step, and what has it **downstream** in the graph: the refused programs and
+ * the functions Verne lacks that need it, through functions Verne lacks (a function Verne has is a leaf),
+ * and those it alone blocks so. `rank_issues.tsv` is the same with blockers joined into the issues that
+ * lift them (the registry's, and `tests/conformance/julia_tests/blockers.tsv` for names), which the
+ * feature-order review reads into the schedule's Rank. #2541's detectors are not counted yet.
  *
  * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool.
  */
@@ -59,6 +76,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
+import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
 import { extract, type Extracted, type FileShape, NEEDS, SKIPS } from "../lib/julia_tests.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
@@ -67,6 +85,9 @@ import { agree, normalize } from "./compare.ts";
 export const DIR = join(ROOT, "tests", "conformance", "julia_tests");
 const BUILD = join(ROOT, "build", "julia_tests");
 const READER = join(ROOT, "tools", "julia", "julia_tests_read.jl");
+const CALLS = join(ROOT, "tools", "julia", "julia_tests_calls.jl");
+/** Programs a Julia reads for the call graph at once: a file's 800 took 0.8 GB. */
+const BATCH = 250;
 const BINARY = join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne");
 /** Programs run at once: four Julias are about 1 GB. */
 const JOBS = 4;
@@ -391,8 +412,12 @@ export interface RankRow {
   /** Its step in the greedy order (0: not reached), and the programs that step frees. */
   step: number;
   frees: number;
+  /** By the call graph (`julia_calls.ts`'s `downstream`): refused programs and functions Verne lacks that have it downstream, and those it alone blocks so. */
+  down: Downstream;
   example: string;
 }
+
+const noDown = (): Downstream => ({ programs: 0, functions: 0, alone: 0 });
 
 /**
  * Blocking features ranked by how much of the corpus they unblock (#2551): `blocked` gives each refused
@@ -405,7 +430,7 @@ export function rank(blocked: Map<string, Set<string>>, issues: (b: string) => s
   const rows = new Map<string, RankRow>();
   for (const [id, bs] of [...blocked].sort(([a], [b]) => byCodePoint(a, b))) {
     for (const b of bs) {
-      const row = rows.get(b) ?? { blocker: b, issues: issues(b), programs: 0, alone: 0, step: 0, frees: 0, example: id };
+      const row = rows.get(b) ?? { blocker: b, issues: issues(b), programs: 0, alone: 0, step: 0, frees: 0, down: noDown(), example: id };
       row.programs++;
       if (bs.size === 1) row.alone++;
       rows.set(b, row);
@@ -429,10 +454,59 @@ export function rank(blocked: Map<string, Set<string>>, issues: (b: string) => s
   return [...rows.values()].sort((a, b) => order(a) - order(b) || b.programs - a.programs || byCodePoint(a.blocker, b.blocker));
 }
 
+/**
+ * The rows with their downstream counts (layer 4), and a row for each blocker that only the call graph
+ * finds (a function that no refused program calls itself, but that functions it needs call). Rows in the
+ * greedy order come first; the rest by what they have downstream, then by programs.
+ */
+export function withDownstream(rows: RankRow[], down: Map<string, Downstream>, issues: (b: string) => string = () => ""): RankRow[] {
+  const by = new Map(rows.map((r) => [r.blocker, r]));
+  for (const [b, d] of down) {
+    const row = by.get(b) ?? { blocker: b, issues: issues(b), programs: 0, alone: 0, step: 0, frees: 0, down: noDown(), example: "" };
+    row.down = d;
+    by.set(b, row);
+  }
+  const order = (r: RankRow) => (r.step === 0 ? Number.MAX_SAFE_INTEGER : r.step);
+  const reach = (r: RankRow) => r.down.programs + r.down.functions;
+  return [...by.values()].sort(
+    (a, b) => order(a) - order(b) || reach(b) - reach(a) || b.programs - a.programs || byCodePoint(a.blocker, b.blocker),
+  );
+}
+
 /** `rank.tsv`'s text: a header, then a row a blocker. */
 export function formatRank(rows: RankRow[]): string {
-  const head = "blocker\tissues\tprograms\talone\tgreedy_step\tgreedy_frees\texample\n";
-  return head + rows.map((r) => `${r.blocker}\t${r.issues}\t${r.programs}\t${r.alone}\t${r.step || ""}\t${r.step ? r.frees : ""}\t${r.example}\n`).join("");
+  const head = "blocker\tissues\tprograms\talone\tgreedy_step\tgreedy_frees\tdownstream_programs\tdownstream_functions\tdownstream_alone\texample\n";
+  return (
+    head +
+    rows
+      .map(
+        (r) =>
+          `${r.blocker}\t${r.issues}\t${r.programs}\t${r.alone}\t${r.step || ""}\t${r.step ? r.frees : ""}\t${r.down.programs}\t${r.down.functions}\t${r.down.alone}\t${r.example}\n`,
+      )
+      .join("")
+  );
+}
+
+/**
+ * `blockers.tsv`: the issue whose work lifts a blocker that has no refusal code yet (a name Verne
+ * lacks), `BLOCKER<TAB>#N[,#M]<TAB>why`; `#` lines are comments. The feature-order review keeps it.
+ */
+export function parseBlockers(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    if (line.trim() === "" || line.startsWith("#")) continue;
+    const [b = "", issues = ""] = line.split("\t");
+    if (!/^#\d+(,\s*#\d+)*$/.test(issues.trim())) throw new Exit(`error: blockers.tsv: ${b}: \`${issues}\` is not \`#N[,#M]\``, 2);
+    out.set(b, issues.trim());
+  }
+  return out;
+}
+
+/** A program's blockers as issues: each blocker's issues, or the blocker itself where none is filed. */
+export function asIssues(blocked: Map<string, Set<string>>, issues: (b: string) => string): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const [id, bs] of blocked) out.set(id, new Set([...bs].flatMap((b) => (issues(b) === "" ? [b] : issues(b).split(/,\s*/)))));
+  return out;
 }
 
 /**
@@ -468,13 +542,19 @@ function registry(): Map<number, Refusal> {
 
 /**
  * Each refused program of the last run's report, with its blockers: its refusal's code, where Verne
- * printed one, and the Base names it reads that Verne lacks.
+ * printed one; the Base names it reads that Verne lacks (`lacks`); and, by the call graph, the functions
+ * it calls that Verne lacks, those it writes bare (`gcd`, not `Base.divgcd`, which lowering may call
+ * for a form Verne runs its own way: `Base.literal_pow` for `x^2`).
  */
-async function blockers(all: Extracted[], report: Verdict[], codes: Map<number, Refusal>): Promise<{ blocked: Map<string, Set<string>>; unexplained: string[] }> {
+export function blockers(
+  all: Extracted[],
+  report: Verdict[],
+  codes: Map<number, Refusal>,
+  lacks: Set<string>,
+  calls: Graph = emptyGraph(),
+): { blocked: Map<string, Set<string>>; unexplained: string[] } {
   const byId = new Map(all.map((x) => [x.id, x]));
   const refused = report.filter((v) => v.verdict === "refused" && byId.has(v.id));
-  const names = [...new Set(refused.flatMap((v) => byId.get(v.id)?.globals ?? []))].sort(byCodePoint);
-  const lacks = await lacking(names);
   const blocked = new Map<string, Set<string>>();
   const unexplained: string[] = [];
   for (const v of refused) {
@@ -482,10 +562,105 @@ async function blockers(all: Extracted[], report: Verdict[], codes: Map<number, 
     const code = refusalCode(v.detail);
     if (code !== null) bs.add(`R${code} ${codes.get(code)?.name ?? "(unregistered)"}`);
     for (const n of byId.get(v.id)?.globals ?? []) if (lacks.has(n)) bs.add(`name:${n}`);
+    for (const m of calls.direct.get(v.id) ?? []) {
+      const f = fnOf(calls, m);
+      if (bare(f) && lacks.has(f)) bs.add(`name:${f}`);
+    }
     if (bs.size === 0) unexplained.push(v.id);
     else blocked.set(v.id, bs);
   }
   return { blocked, unexplained };
+}
+
+// ---- the call graph (layer 4)
+
+/** Verdicts of programs that Julia ran as extracted: the call graph is read for these. */
+const RAN = new Set(["agree", "differ", "known", "refused", "timeout"]);
+
+/**
+ * One run of the walker over `batch` (`ID<TAB>PATH` lines), given `seconds`: its whole output, or what it
+ * wrote before it failed (its last line cut off, if it was) and why.
+ */
+function walk(batch: string, seconds: number): { out: string; why?: string } {
+  const [cmd = "", ...args] = juliaCommand(CALLS);
+  // `timeout` inside the cap's scope: killing `probe.sh` alone would leave the Julia running.
+  const done = Bun.spawnSync([join(ROOT, "tools", "shell", "probe.sh"), "--mem", "1G", "timeout", "-s", "KILL", `${seconds}s`, cmd, ...args], {
+    cwd: BUILD,
+    stdin: Buffer.from(batch),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const out = done.stdout.toString();
+  if (done.exitCode === 0) return { out };
+  const err = done.stderr.toString().trim().split("\n");
+  const why = done.exitCode === 137 && !err.some((l) => l.includes("memory cap")) ? `no answer in ${seconds} s` : `exit ${done.exitCode}: ${err[err.length - 1] ?? ""}`;
+  return { out: out.slice(0, out.lastIndexOf("\n") + 1), why };
+}
+
+/**
+ * The programs' call graph: `julia_tests_calls.jl` over each file's programs that Julia ran, in batches
+ * of `BATCH`, one at a time, each under `tools/shell/probe.sh --mem 1G`. A batch's output is remembered
+ * in the reuse store (`julia-tests-calls/`), keyed by the walker, the Julia and the batch's programs. When
+ * a batch fails (the memory cap, or no answer in 30 s and half a second a program, where most take 5 to
+ * 15 s in all), what it wrote is kept, the program it stopped in is left out with why, and the programs
+ * after it run as a batch of their own.
+ */
+export function callGraph(all: Extracted[], report: Verdict[]): { graph: Graph; failed: Map<string, string> } {
+  requireReferenceJulia();
+  const ran = new Set(report.filter((v) => RAN.has(v.verdict)).map((v) => v.id));
+  const programs = all.filter((x) => x.program !== undefined && ran.has(x.id));
+  const dir = join(BUILD, "programs");
+  mkdirSync(dir, { recursive: true });
+  const cache = join(storeDir(), "julia-tests-calls");
+  mkdirSync(cache, { recursive: true });
+  const identity = juliaIdentity(juliaCommand());
+  const walker = readFileSync(CALLS);
+  const graph = emptyGraph();
+  const failed = new Map<string, string>();
+  const run = (xs: Extracted[]): void => {
+    if (xs.length === 0) return;
+    const key = createHash("sha256").update(identity).update("\0").update(walker);
+    for (const x of xs) key.update("\0").update(x.id).update("\0").update(x.program as string);
+    const kept = join(cache, `${key.digest("hex")}.jsonl`);
+    if (existsSync(kept)) {
+      joinBatch(graph, readFileSync(kept, "utf8"));
+      return;
+    }
+    const lines = xs.map((x) => {
+      const path = join(dir, fileName(x.id));
+      writeFileSync(path, x.program as string);
+      return `${x.id}\t${path}\n`;
+    });
+    const got = walk(lines.join(""), 30 + Math.ceil(xs.length / 2));
+    joinBatch(graph, got.out);
+    if (got.why === undefined) {
+      writeFileSync(kept, got.out);
+      return;
+    }
+    const at = xs.findIndex((x) => !graph.direct.has(x.id));
+    if (at < 0) return;
+    failed.set((xs[at] as Extracted).id, got.why);
+    console.error(`call graph: ${(xs[at] as Extracted).id} not read: ${got.why}`);
+    run(xs.slice(at + 1));
+  };
+  const byFile = new Map<string, Extracted[]>();
+  for (const x of programs) byFile.set(x.path, [...(byFile.get(x.path) ?? []), x]);
+  for (const [path, xs] of [...byFile].sort(([a], [b]) => byCodePoint(a, b))) {
+    console.error(`call graph: ${path}, ${xs.length} programs`);
+    for (let i = 0; i < xs.length; i += BATCH) run(xs.slice(i, i + BATCH));
+  }
+  return { graph, failed };
+}
+
+/** A name of a function that a program writes bare (`gcd`, `==`), not qualified (`Base.divgcd`). */
+export const bare = (f: string) => !/^[A-Za-z_][\w!]*\./.test(f);
+
+/** `order.tsv`'s text: the programs in dependency order, each with its verdict and how many functions it reaches and calls. */
+export function formatOrder(placed: Placed[], verdicts: Map<string, string>): string {
+  return (
+    "position\tid\tverdict\treach\tdirect\n" +
+    placed.map((p, i) => `${i + 1}\t${p.id}\t${verdicts.get(p.id) ?? ""}\t${p.reach}\t${p.direct}\n`).join("")
+  );
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -515,18 +690,54 @@ export async function main(argv: string[]): Promise<number> {
           const [id = "", verdict = "", hash = "", detail = ""] = l.split("\t");
           return { id, verdict, hash, detail } as Verdict;
         });
+      const verdicts = new Map(report.map((v) => [v.id, v.verdict]));
       const ran = [...new Set(report.map((v) => v.id.split(":")[0] ?? ""))].sort(byCodePoint);
+      const all = extractAll(commit, ran);
       const codes = registry();
-      const { blocked, unexplained } = await blockers(extractAll(commit, ran), report, codes);
-      const rows = rank(blocked, (b) => {
+      const blockersPath = join(DIR, "blockers.tsv");
+      const filed = parseBlockers(existsSync(blockersPath) ? readFileSync(blockersPath, "utf8") : "");
+      const issues = (b: string) => {
         const code = /^R(\d+) /.exec(b);
-        return code ? (codes.get(Number(code[1]))?.issues ?? "") : "";
-      });
+        return code ? (codes.get(Number(code[1]))?.issues ?? "") : (filed.get(b) ?? "");
+      };
+      const { graph, failed } = callGraph(all, report);
+      const placed = order(graph);
+      writeFileSync(join(BUILD, "order.tsv"), formatOrder(placed, verdicts));
+      const refusedIds = new Set(report.filter((v) => v.verdict === "refused").map((v) => v.id));
+      const names = new Set(all.filter((x) => refusedIds.has(x.id)).flatMap((x) => x.globals ?? []));
+      for (const m of graph.calls.keys()) names.add(fnOf(graph, m));
+      const lacks = await lacking([...names].sort(byCodePoint));
+      const { blocked, unexplained } = blockers(all, report, codes, lacks, graph);
+      const down = downstream(graph, (f) => lacks.has(f), blocked);
+      const rows = withDownstream(rank(blocked, issues), down, issues);
       writeFileSync(join(BUILD, "rank.tsv"), formatRank(rows));
+      const byIssue = withDownstream(
+        rank(asIssues(blocked, issues)),
+        downstream(graph, (f) => lacks.has(f), blocked, (b) => issues(b) || b),
+      );
+      writeFileSync(join(BUILD, "rank_issues.tsv"), formatRank(byIssue));
+      const methods = methodsOf(graph);
+      const all_ = uses(graph);
+      const refusedUse = uses(graph, (id) => refusedIds.has(id));
+      const fns = [...all_].sort(([a, x], [b, y]) => (refusedUse.get(b)?.reach ?? 0) - (refusedUse.get(a)?.reach ?? 0) || y.reach - x.reach || byCodePoint(a, b));
+      writeFileSync(
+        join(BUILD, "functions.tsv"),
+        "function\tverne\tmethods\tdirect\treach\trefused_direct\trefused_reach\tcalls\n" +
+          fns
+            .map(([f, u]) => {
+              const r = refusedUse.get(f) ?? { direct: 0, reach: 0 };
+              return `${f}\t${lacks.has(f) ? "lacks" : "has"}\t${methods.get(f)?.size ?? 0}\t${u.direct}\t${u.reach}\t${r.direct}\t${r.reach}\t${new Set([...(methods.get(f) ?? [])].flatMap((m) => [...(graph.calls.get(m) ?? [])].map((c) => fnOf(graph, c)))).size}\n`;
+            })
+            .join(""),
+      );
       const coded = [...blocked.values()].filter((bs) => [...bs].some((b) => b.startsWith("R"))).length;
+      console.log(
+        `call graph: ${graph.direct.size} programs, ${graph.calls.size} specialisations of ${methods.size} functions; ${graph.errors.size} read in part, ${failed.size} not read`,
+      );
       console.log(`${blocked.size + unexplained.length} refused programs: ${coded} with a refusal code, ${unexplained.length} with no blocker found`);
       console.log(formatRank(rows.slice(0, 30)).trimEnd());
-      console.log(`\nall ${rows.length} blockers: build/julia_tests/rank.tsv`);
+      console.log(`\nall ${rows.length} blockers: build/julia_tests/rank.tsv; by issue: rank_issues.tsv`);
+      console.log("the programs in dependency order: build/julia_tests/order.tsv; the functions by use: functions.tsv");
       return 0;
     }
     if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check | rank", 2);
@@ -536,7 +747,8 @@ export async function main(argv: string[]): Promise<number> {
     const all = extractAll(commit, chosen);
     const vs = await runAll(command === "check" ? all.filter((x) => checked(x.id)) : all, known);
     mkdirSync(BUILD, { recursive: true });
-    writeFileSync(join(BUILD, "report.tsv"), vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
+    // `check`'s report is its own: `rank` reads the last `run`'s, which covers the files.
+    writeFileSync(join(BUILD, command === "check" ? "check.tsv" : "report.tsv"), vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
     console.log(tally(vs).trimEnd());
     const { bad, missing, fresh, stale } = ratchet(passing, chosen, vs, known);
     if (update) {
@@ -545,6 +757,14 @@ export async function main(argv: string[]): Promise<number> {
       console.log(`\nexpected-pass set: ${fresh.length} added, ${passing.size} in all`);
     } else if (fresh.length > 0) {
       console.log(`\n${fresh.length} programs agree outside the expected-pass set: \`run --update\` adds them`);
+    }
+    // In dependency order when `rank` has written it: a failure whose program reaches less comes first,
+    // and is more likely the cause of those after it.
+    const orderPath = join(BUILD, "order.tsv");
+    if (existsSync(orderPath)) {
+      const at = new Map(readFileSync(orderPath, "utf8").split("\n").slice(1).map((l, i) => [l.split("\t")[1] ?? "", i] as const));
+      const pos = (id: string) => at.get(id) ?? Number.MAX_SAFE_INTEGER;
+      bad.sort((a, b) => pos(a.id) - pos(b.id));
     }
     for (const v of bad) console.log(`FAIL ${v.id}: ${v.verdict === "agree" ? "extracted otherwise (its hash changed)" : `${v.verdict}: ${v.detail}`}`);
     for (const id of missing) console.log(`FAIL ${id}: no longer extracted`);
