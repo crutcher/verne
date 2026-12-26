@@ -15,7 +15,7 @@ use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
 use crate::process::{assign, assign_error, assignable, const_error, constable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
-use dispatch::{dispatch_cached, new_cache, Dispatched};
+use dispatch::{dispatch_cached, new_cache, static_params, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::lookup_tuple;
 use types::builtins::{ABSTRACTARRAY_INT64_1, COUNT, FUNCTION, NUMBER};
@@ -23,6 +23,8 @@ use types::flags::decl_abstract;
 use types::{intern, nominal_le, Decl, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { use Rattle.eval.specs.Reflect as rf };
+ghost { from std.List use map };
 ghost { use Rattle.eval.specs.Construct as cs };
 ghost { use Rattle.eval.specs.Eval as e };
 ghost { use Rattle.eval.specs.Monad as mo };
@@ -46,11 +48,13 @@ ghost { from Rattle.types.specs.Sets use WellFormed };
 pub struct Frame {
     pub slots: Vec<Option<Value>>,
     pub values: Vec<Option<Value>>,
+    /// The static parameters' values the frame's call pinned (#1236, layer 4b), outermost first.
+    pub statics: Vec<Value>,
 }
 
 impl Model for Frame {
     ghost Value = { spec.Frame };
-    ghost Frame = { λ slots values. record { slots = slots; values = values } };
+    ghost Frame = { λ slots values statics. record { slots = slots; values = values; statics = statics } };
 }
 
 /// The frame and the process (`spec.Machine`).
@@ -175,7 +179,7 @@ pub fn entry(ci: &CodeInfo, p: Process) -> Machine
     ensures { result ≡ spec.entry ci.now p }
 {
     let w = p.defs.world;
-    Machine { frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()) }, process: p, world: w }
+    Machine { frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()), statics: Vec::new() }, process: p, world: w }
 }
 
 /// A list's element `i`, none past its end (`get_or l i none`).
@@ -836,6 +840,16 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
         2 => Stepped::Fail(define::cannot_define(f)),
         _ => Stepped::Fail(Exception::Unsupported),
     }
+}
+
+/// Static parameter `k` (from 1) of a frame's values (`spec.static_at`, #1236, layer 4b).
+fn static_at(vs: &[Value], k: usize) -> Option<Value>
+    ensures { result ≡ spec.static_at vs.now k }
+{
+    if (k == 0) | (k > vs.len()) {
+        return None;
+    }
+    Some(vs[k - 1].clone())
 }
 
 /// Whether body `b` of a program's takes the rest of a call's arguments as a tuple (`spec.isva_at`, #739).
@@ -1591,7 +1605,38 @@ fn entry_frame(body: &CodeInfo, fv: &Value, vs: &[Value]) -> Frame
     while slots.len() < body.slotnames.len() {
         slots.push(None);
     }
-    Frame { slots, values: undefined(body.code.len()) }
+    Frame { slots, values: undefined(body.code.len()), statics: Vec::new() }
+}
+
+/// Types `hs` as values (`map (rf.type_at st ds) hs`).
+fn type_values(st: &[Node], ds: &[Decl], hs: &[u32]) -> Vec<Value>
+    ensures { result ≡ map (rf.type_at st.now ds.now) hs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    for h in hs {
+        out.push(crate::reflect::type_at(st, ds, *h));
+    }
+    out
+}
+
+/// The static parameters table entry `k` runs with, for a call of type `ct` in world `w`
+/// (`spec.statics_at`, #1236, layer 4b): dispatch's values, each a type as a value, in the store the
+/// search left. Only a method over an open signature has them: another's store stays as it was, with
+/// dispatch's cache.
+fn statics_d(defs: &mut Defs, w: u64, ct: u32, k: usize) -> Vec<Value>
+    ensures { result ≡ (spec.statics_at defs.old w ct k).1 }
+    ensures defs { defs.new ≡ dd.with_store (spec.statics_at defs.old w ct k).0 defs.old }
+{
+    if k >= defs.table.len() {
+        return Vec::new();
+    }
+    if let TyRef::TyA(_) = defs.table[k].sig {
+        return Vec::new();
+    }
+    let env = static_params(&mut defs.store, &defs.decls, &defs.g, w, ct, &defs.table[k]);
+    // The search may have interned a union: the cache holds for the store no more.
+    defs.cache = new_cache();
+    type_values(&defs.store, &defs.decls, &env)
 }
 
 /// `apply`, the body not run (`spec.s_apply`): the method by dispatch, and its body to enter with its
@@ -1625,7 +1670,13 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             }
             let body = &bs[b];
             match args_for(body, vs) {
-                Some(xs) => SValued::Done(Called::Enter(b + 1, entry_frame(body, fv, &xs))),
+                Some(xs) => {
+                    // Its static parameters (#1236, layer 4b), in the frame its body runs in.
+                    let svs = statics_d(&mut m.process.defs, m.world, ct as u32, k);
+                    let mut fr = entry_frame(body, fv, &xs);
+                    fr.statics = svs;
+                    SValued::Done(Called::Enter(b + 1, fr))
+                }
                 None => SValued::Fail(Exception::Unsupported),
             }
         }
@@ -2100,7 +2151,13 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
             }
             plain(define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m))
         }
-        Stmt::StaticParam(_) => SStepped::Fail(Exception::Refused(1501)),
+        Stmt::StaticParam(k) => match static_at(&m.frame.statics, *k) {
+            Some(v) => {
+                put_value(i, v, m);
+                SStepped::Done(SControl::Plain(Control::Next))
+            }
+            None => SStepped::Fail(Exception::Refused(1506)),
+        },
         Stmt::DeclareConst(x, v) => match read(ci, v, m) {
             Outcome::Ok(w) => plain(declare_const_v(x, w, m)),
             Outcome::Thrown(e) => SStepped::Fail(e),
