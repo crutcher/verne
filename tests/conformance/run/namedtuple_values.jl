@@ -1,0 +1,22 @@
+# NamedTuple values (#2044): `NamedTuple{names, T}(t)` converts the tuple's values to `T`'s, and the
+# value is read by name and by index, iterated, and measured as Base's methods do.
+const T = NamedTuple{(:a, :b), Tuple{Int64, Float64}}
+x = T((1, 2))
+println(x.a)
+println(x.b)
+println(x[1])
+println(x[2])
+println(x[:a])
+println(x[:b])
+println(length(x))
+println(first(x))
+println(last(x))
+println(firstindex(x), " ", lastindex(x))
+println(iterate(x))
+println(iterate(x, 2))
+println(iterate(x, 3))
+println(typeof(x.b))
+println(x === x)
+E = NamedTuple{(), Tuple{}}(())
+println(length(E))
+println(iterate(E))

@@ -1,0 +1,367 @@
+//! `NamedTuple`'s values (#2044, `specs/NamedTuples.antt`): an instance of a declaration that
+//! `types::named::instantiate_named` made, `Value::Instance(d, n, fields)`, `n` the type as Julia shows it
+//! (`@NamedTuple{a::Int64, b::Float64}`). Its construction (`named_new`, `construct`), the builtins Base
+//! has for one (`named_op`: `length`, `getindex`, `first`, `last`, `firstindex`, `lastindex`, `iterate`,
+//! `indexed_iterate`), and the guard that refuses any other builtin given one (`named_call`), so none
+//! prints or compares a NamedTuple in a tuple's or a struct's form.
+
+use base::values::{Exception, Outcome, TyRef, Value};
+use crate::ops;
+use crate::process::Defs;
+use crate::reflect::{convert_h, fields_in, find_field};
+use types::builtins::TYPENAME_NAMEDTUPLE;
+use types::{Decl, Node, Param};
+
+ghost { use Rattle.eval.specs.NamedTuples as nt };
+ghost { use Rattle.eval.specs.Construct as cs };
+ghost { from native.List use get_elem? };
+
+/// Whether declaration `d` is one of NamedTuple's instances (`nt.is_named`).
+pub fn is_named(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ nt.is_named ds.now d }
+{
+    let i = d as usize;
+    if i < ds.len() { ds[i].wrapper == TYPENAME_NAMEDTUPLE } else { false }
+}
+
+/// The name Julia's `nameof` gives declaration `dc`'s type, shown `n` (`nt.label_of`): `NamedTuple` for one.
+pub fn label_of(dc: &Decl, n: &[u8]) -> Vec<u8>
+    ensures { result ≡ nt.label_of dc.now n.now }
+{
+    if dc.wrapper == TYPENAME_NAMEDTUPLE { b"NamedTuple".to_vec() } else { n.to_vec() }
+}
+
+/// The same, by declaration `d` (`nt.type_label`).
+pub fn type_label(ds: &[Decl], d: u32, n: &[u8]) -> Vec<u8>
+    ensures { result ≡ nt.type_label ds.now d n.now }
+{
+    let i = d as usize;
+    if i < ds.len() { label_of(&ds[i], n) } else { n.to_vec() }
+}
+
+/// Whether a value holds a NamedTuple, itself or inside a tuple or an instance (`nt.has_named`).
+fn has_named(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ nt.has_named ds.now v.now }
+{
+    match v {
+        Value::Tuple(xs) => named_in(ds, xs),
+        Value::Instance(d, _, t) => is_named(ds, *d) | has_named(ds, t),
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`nt.named_in`).
+pub fn named_in(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ nt.named_in ds.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if has_named(ds, &vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Declaration `d`'s field names (`nt.fields_of`).
+fn names_of(ds: &[Decl], d: u32) -> &[Vec<u8>]
+    ensures { result.now ≡ nt.fields_of ds.now d }
+{
+    let i = d as usize;
+    if i < ds.len() { &ds[i].fields } else { &[] }
+}
+
+/// `BoundsError` at `k` for the NamedTuple `v`.
+fn out_of_bounds(v: &Value, k: u64) -> Outcome
+    ensures { result ≡ nt.bounds_at v.now k }
+{
+    let mut ks: Vec<Value> = Vec::new();
+    ks.push(Value::Int(k));
+    Outcome::Thrown(Exception::BoundsError(v.clone(), ks))
+}
+
+/// Field `k`, from 1, of the NamedTuple `v` with fields `xs` (`nt.field_k`): rc1's `getfield(v, k)`.
+fn field_k(v: &Value, xs: &[Value], k: u64) -> Outcome
+    ensures { result ≡ nt.field_k v.now xs.now k }
+{
+    if (k >= 1) & (k <= xs.len() as u64) & (k < 9223372036854775808) {
+        let i = (k - 1) as usize;
+        if i < xs.len() {
+            return Outcome::Ok(xs[i].clone());
+        }
+    }
+    out_of_bounds(v, k)
+}
+
+/// Its field named `x` (`nt.field_x`): rc1's `FieldError`, naming the type `NamedTuple`, for none.
+fn field_x(xs: &[Value], ns: &[Vec<u8>], x: &[u8]) -> Outcome
+    ensures { result ≡ nt.field_x xs.now ns.now x.now }
+{
+    match find_field(ns, x) {
+        Some(i) => {
+            if i < xs.len() {
+                Outcome::Ok(xs[i].clone())
+            } else {
+                Outcome::Thrown(Exception::Refused(4606))
+            }
+        }
+        None => Outcome::Thrown(Exception::FieldError(Box::new(b"NamedTuple".to_vec()), Box::new(x.to_vec()), Box::new(ir::copy_names(ns)))),
+    }
+}
+
+/// `getindex(v, i)` by an `Int64` position or a `Symbol` name (`nt.index_by`).
+fn index_by(v: &Value, xs: &[Value], ns: &[Vec<u8>], ws: &[Value]) -> Outcome
+    ensures { result ≡ nt.index_by v.now xs.now ns.now ws.now }
+{
+    if ws.len() == 1 {
+        match &ws[0] {
+            Value::Int(k) => return field_k(v, xs, *k),
+            Value::Symbol(x) => return field_x(xs, ns, x),
+            _ => {}
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4602))
+}
+
+/// Field `k` and the next state (`nt.indexed_k`): rc1's `indexed_iterate(v, k)`.
+fn indexed_k(v: &Value, xs: &[Value], k: u64) -> Outcome
+    ensures { result ≡ nt.indexed_k v.now xs.now k }
+{
+    if (k >= 1) & (k <= xs.len() as u64) & (k < 9223372036854775808) {
+        let i = (k - 1) as usize;
+        if i < xs.len() {
+            let mut pair: Vec<Value> = Vec::new();
+            pair.push(xs[i].clone());
+            pair.push(Value::Int(k + 1));
+            return Outcome::Ok(Value::Tuple(pair));
+        }
+    }
+    out_of_bounds(v, k)
+}
+
+/// `iterate(v, k)` (`nt.iterate_k`): `nothing` past the last field.
+fn iterate_k(v: &Value, xs: &[Value], k: u64) -> Outcome
+    ensures { result ≡ nt.iterate_k v.now xs.now k }
+{
+    if ((xs.len() as u64) < k) & (k < 9223372036854775808) {
+        return Outcome::Ok(Value::Nothing);
+    }
+    indexed_k(v, xs, k)
+}
+
+/// `iterate(v)` and `iterate(v, k)` (`nt.iterate_by`).
+fn iterate_by(v: &Value, xs: &[Value], ws: &[Value]) -> Outcome
+    ensures { result ≡ nt.iterate_by v.now xs.now ws.now }
+{
+    if ws.len() == 0 {
+        return iterate_k(v, xs, 1);
+    }
+    if ws.len() == 1 {
+        if let Value::Int(k) = &ws[0] {
+            return iterate_k(v, xs, *k);
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4602))
+}
+
+/// `indexed_iterate(v, i)` and `indexed_iterate(v, i, state)` (`nt.indexed_by`).
+fn indexed_by(v: &Value, xs: &[Value], ws: &[Value]) -> Outcome
+    ensures { result ≡ nt.indexed_by v.now xs.now ws.now }
+{
+    if (ws.len() == 1) | (ws.len() == 2) {
+        if let Value::Int(k) = &ws[0] {
+            return indexed_k(v, xs, *k);
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4602))
+}
+
+/// `first(v)` (`nt.first_of`): rc1's `ArgumentError` with no fields.
+fn first_of(xs: &[Value]) -> Outcome
+    ensures { result ≡ nt.first_of xs.now }
+{
+    if xs.len() == 0 {
+        return Outcome::Thrown(Exception::ArgumentError(b"collection must be non-empty".to_vec()));
+    }
+    Outcome::Ok(xs[0].clone())
+}
+
+/// Builtin operation `o` on the NamedTuple `v` (fields `xs`, names `ns`) and the arguments after it, `ws`
+/// (`nt.named_op`): Base's methods for one.
+fn named_op(o: u64, v: &Value, xs: &[Value], ns: &[Vec<u8>], ws: &[Value]) -> Outcome
+    ensures { result ≡ nt.named_op o v.now xs.now ns.now ws.now }
+{
+    let alone = ws.len() == 0;
+    if ops::is_length(o) {
+        return if alone { Outcome::Ok(Value::Int(xs.len() as u64)) } else { Outcome::Thrown(Exception::Refused(4602)) };
+    }
+    if ops::is_getindex(o) {
+        return index_by(v, xs, ns, ws);
+    }
+    if ops::is_first(o) {
+        return if alone { first_of(xs) } else { Outcome::Thrown(Exception::Refused(4602)) };
+    }
+    if ops::is_last(o) {
+        return if alone { field_k(v, xs, xs.len() as u64) } else { Outcome::Thrown(Exception::Refused(4602)) };
+    }
+    if ops::is_firstindex(o) {
+        return if alone { Outcome::Ok(Value::Int(1)) } else { Outcome::Thrown(Exception::Refused(4602)) };
+    }
+    if ops::is_lastindex(o) {
+        return if alone { Outcome::Ok(Value::Int(xs.len() as u64)) } else { Outcome::Thrown(Exception::Refused(4602)) };
+    }
+    if ops::is_iterate(o) {
+        return iterate_by(v, xs, ws);
+    }
+    if ops::is_indexed_iterate(o) {
+        return indexed_by(v, xs, ws);
+    }
+    Outcome::Thrown(Exception::Refused(4601))
+}
+
+/// Whether operation `o` takes a NamedTuple as it takes any value (`nt.keeps`): `===`, `!==`, `tuple`.
+fn keeps(o: u64) -> bool
+    ensures { result ≡ nt.keeps o }
+{
+    ops::is_egal(o) | ops::is_not_egal(o) | ops::is_tuple(o)
+}
+
+/// Whether the builtin runs on arguments that hold a NamedTuple, `ws` those after the first (`nt.passes`).
+fn passes(ds: &[Decl], o: u64, ws: &[Value]) -> Option<Outcome>
+    ensures { result ≡ nt.passes ds.now o ws.now }
+{
+    let moves = ops::is_getindex(o) | ops::is_getfield(o) | ops::is_first(o) | ops::is_last(o) | ops::is_iterate(o) | ops::is_indexed_iterate(o)
+        | ops::is_length(o) | ops::is_firstindex(o) | ops::is_lastindex(o);
+    if !named_in(ds, ws) & moves {
+        None
+    } else {
+        Some(Outcome::Thrown(Exception::Refused(4600)))
+    }
+}
+
+/// Builtin operation `o` on arguments that hold a NamedTuple (`nt.named_held`).
+fn named_held(ds: &[Decl], o: u64, vs: &[Value]) -> Option<Outcome>
+    ensures { result ≡ nt.named_held ds.now o vs.now }
+{
+    if vs.len() == 0 {
+        return None;
+    }
+    let (first, ws) = vs.split_at(1);
+    if let Value::Instance(d, _, t) = &first[0] {
+        if is_named(ds, *d) {
+            if named_in(ds, ws) {
+                return Some(Outcome::Thrown(Exception::Refused(4600)));
+            }
+            return Some(named_op(o, &first[0], fields_in(t), names_of(ds, *d), ws));
+        }
+    }
+    passes(ds, o, ws)
+}
+
+/// What runs builtin operation `o` on `vs` (`nt.named_call`): none (the builtin itself) for an operation
+/// that `keeps` any value, or when none of them holds a NamedTuple.
+pub fn named_call(ds: &[Decl], o: u64, vs: &[Value]) -> Option<Outcome>
+    ensures { result ≡ nt.named_call ds.now o vs.now }
+{
+    if keeps(o) {
+        return None;
+    }
+    if named_in(ds, vs) {
+        named_held(ds, o, vs)
+    } else {
+        None
+    }
+}
+
+/// Builtin `n` called on `ws` (`nt.call_full`), appending what it prints (`nt.printed`) to `out`: a
+/// NamedTuple's own operation, or the guard's refusal, printing nothing; else `builtins::call`.
+pub fn call(ds: &[Decl], n: &[u8], ws: &[Value], out: &mut Vec<u8>) -> Outcome
+    ensures { result ≡ nt.call_full ds.now n.now ws.now }
+    ensures printed { out.new ≡ out.old ++ nt.printed ds.now n.now ws.now }
+{
+    match named_call(ds, crate::builtins::op_of(n), ws) {
+        Some(r) => r,
+        None => crate::builtins::call(n, ws, out),
+    }
+}
+
+/// Whether a type's node is a NamedTuple's (`nt.named_at`).
+pub fn named_at(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ nt.named_at ds.now (get_elem? store.now h) }
+{
+    let i = h as usize;
+    if i < store.len() {
+        if let Node::Nominal(d) = &store[i] {
+            return is_named(ds, *d);
+        }
+    }
+    false
+}
+
+/// The NamedTuple declaration a type value names, and the type as it shows (`nt.named_type`).
+pub fn named_type(store: &[Node], ds: &[Decl], fv: &Value) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ nt.named_type store.now ds.now fv.now }
+{
+    if let Value::Type(TyRef::TyA(h), n) = fv {
+        let i = *h as usize;
+        if i < store.len() {
+            if let Node::Nominal(d) = &store[i] {
+                if is_named(ds, *d) {
+                    return Some((*d, n.as_ref().clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `T` of `NamedTuple{names, T}`, declaration `d`'s second parameter (`cs.named_t`).
+fn named_t(ds: &[Decl], d: u32) -> Option<u32>
+    ensures { result ≡ cs.named_t ds.now d }
+{
+    let i = d as usize;
+    if i < ds.len() {
+        if ds[i].params.len() > 1 {
+            if let Param::Ty(t) = &ds[i].params[1] {
+                return Some(*t);
+            }
+        }
+    }
+    None
+}
+
+/// A NamedTuple of declaration `d`, shown `n`, with the fields a conversion gave (`cs.named_fields`).
+fn named_fields(d: u32, n: Vec<u8>, o: Outcome) -> Outcome
+    ensures { result ≡ cs.named_fields d n o }
+{
+    match o {
+        Outcome::Ok(Value::Tuple(ys)) => Outcome::Ok(Value::Instance(d, Box::new(n), Box::new(Value::Tuple(ys)))),
+        Outcome::Ok(_) => Outcome::Thrown(Exception::Refused(4605)),
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `NamedTuple{names, T}(args)` of declaration `d`, shown `n` (`cs.named_new`).
+pub fn named_new(d: u32, n: Vec<u8>, vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (cs.named_new d n vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (cs.named_new d n vs.now ds.old).1 }
+{
+    if vs.len() != 1 {
+        return Outcome::Thrown(Exception::Refused(4603));
+    }
+    let xs = match &vs[0] {
+        Value::Tuple(xs) => xs,
+        _ => return Outcome::Thrown(Exception::Refused(4604)),
+    };
+    if xs.len() != names_of(&ds.decls, d).len() {
+        return Outcome::Thrown(Exception::ArgumentError(b"Wrong number of arguments to named tuple constructor.".to_vec()));
+    }
+    match named_t(&ds.decls, d) {
+        Some(t) => {
+            let o = convert_h(t, &vs[0], ds);
+            named_fields(d, n, o)
+        }
+        None => Outcome::Thrown(Exception::Refused(4605)),
+    }
+}
