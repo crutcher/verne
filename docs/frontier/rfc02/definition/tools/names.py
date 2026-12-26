@@ -22,7 +22,7 @@ jl_ptr_to_genericmemory jl_rethrow jl_rethrow_other jl_is_task_started jl_get_ex
 jl_set_zero_subnormals jl_get_zero_subnormals jl_eqtable_pop jl_eqtable_nextind jl_idset_pop jl_type_morespecific
 jl_new_method_table jl_gc_safepoint jl_enter_threaded_region jl_exit_threaded_region jl_in_threaded_region jl_throw
 jl_sigatomic_begin jl_sigatomic_end jl_iolock_begin jl_iolock_end jl_generating_output jl_is_debugbuild jl_is_assertsbuild
-jl_is_char_signed jl_ver_major jl_ver_minor jl_getuid jl_gettimeofday""".split()
+jl_is_char_signed jl_ver_major jl_ver_minor jl_getuid jl_gettimeofday jl_load_ jl_set_istopmod jl_prepend_cwd jl_uv_puts jl_uv_putb jl_uv_flush""".split()
 ran = [l.split()[1] for l in open(surface) if l.startswith("c ")]
 seen, foreign = set(), []
 for n in ran + more:

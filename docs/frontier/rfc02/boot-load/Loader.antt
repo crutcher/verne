@@ -1,0 +1,336 @@
+-- The parser and lowerer supply these forms. An export updates the module.
+-- A thunk begins a new top-level frame in the latest world.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from std.Bool use Bool, cond, false, true
+from text.TextBytes use bytes
+use julia.State as S
+from julia.Outside use same_request
+from julia.Lists use same
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+use julia.Known as K
+from julia.State use Cell, Event, Ref, Val, Vals, constant, def, means, more, ref, struct, uses, variable
+from julia.State use Body, Defs, Ending, Image, Map, Obj, State, Text, exports, quiet, returned, start, statement
+from julia.Types use is_named
+from julia.Calls use frame_of
+from julia.Globals use own
+from julia.Choice use ours
+from julia.Lists use each, from, join, len
+use julia.Maps as Maps
+from julia.Maps use get, put
+from julia.Rows use unit
+from julia.Run use booted
+from julia.Step use move
+from julia.Verbs use with_defs
+from cold.Hooks use linked
+from cold.Lower use until_lower
+
+pub data Action : Type 0 where
+  publish : ℕ → List Text → Action
+  thunk : Map Obj → Body → Action
+  lower : Map Obj → Body → List Val → Val → Action
+  begin_module : ℕ → Text → ℕ → Action
+  end_module : ℕ → Action
+  mark_public : ℕ → List Text → Action
+  post_boot : Map Obj → Val → Action
+
+pub data Form : Type 0 where
+  line : List Action → Form
+  opening : Action → List (S.Request × S.Datum) → ℕ → Text → Form
+  closing : Form
+  including : Action → List (S.Request × S.Datum) → ℕ → Text → List Action → Form
+
+-- Use the definition's main thread and task. The first thunk supplies the code.
+abbrev pub start_at : Image → State
+start_at im = booted im unit []
+
+abbrev pub enter_body : Body → State → State
+enter_body b s =
+  let fr = frame_of none b [] [] (len s.defs.events) in
+  record s {
+    tasks = put (start 0) (record { stack = [ fr ]; doing = statement; caught = []; scope = unit }) s.tasks;
+    over = none
+  }
+
+abbrev pub pending : State → Option S.Request
+pending s = elim (get (start 0) s.tasks) [
+    some task ↦ elim task.doing [ S.waiting q ↦ some q | _ ↦ none ]
+  | none ↦ none
+  ]
+
+-- Run to a return, a host question, an error or exhaustion.
+abbrev pub execute : ℕ → State → ℕ × State
+execute zero s = (0, s)
+execute (suc n) s = elim s.over [
+    some _ ↦ (suc n, s)
+  | none ↦ elim (pending s) [ some _ ↦ (suc n, s) | none ↦ execute n (move ours 0 quiet s) ]
+  ]
+
+-- Input object names lie between start 0 and all earlier inputs.
+abbrev pub insert_input : Map Obj → Map Obj → Map Obj
+insert_input xs [] = xs
+insert_input xs (task ∷ rest) = task ∷ join xs rest
+
+-- Standard imports after Base exists (toplevel.c:41–61). Each callable
+-- captures the new module. Its type is found in the world being loaded.
+abbrev pub into : Defs → ℕ → Text → ℕ → Text → List Event
+into d m x target field = elim (own m x d.events) [
+    some (constant (some (S.typ t))) ↦
+      [ means target field (constant (some (struct t (more (def K.Module target) S.empty)))) ]
+  | _ ↦ []
+  ]
+
+abbrev pub standard : Defs → ℕ → ℕ → List Event
+standard d zero i = []
+standard d (suc b) i = join (into d (suc b) (bytes "IncludeInto") i (bytes "include"))
+                             (into d 0 (bytes "EvalInto") i (bytes "eval"))
+
+abbrev pub action : ℕ → Action → State → ℕ × State
+action fuel (publish m names) s =
+  let t = with_defs [] [] (each (exports m) names) s in
+  (fuel, record t { over = some (returned unit) })
+action fuel (thunk data_in b) s = execute fuel (enter_body b (record s { heap = insert_input data_in s.heap }))
+action fuel (lower data_in b args result) s =
+  let u = enter_body b (record s { heap = insert_input data_in s.heap }) in
+  let (left, t) = until_lower fuel u args result in execute left t
+
+-- During boot Base does not yet exist. A new module uses Core, exports
+-- its own name and is bound in the parent (toplevel.c:134–179 and
+-- module.c:627–650). The module expression returns the module.
+action fuel (begin_module parent x base) s =
+  let i = len s.defs.modules in
+  let binding = constant (some (def K.Module i)) in
+  let t = with_defs [] [ (x, parent) ] (join [ uses i base, means i x binding, exports i x ] (join (standard s.defs base i) [ means parent x binding ])) s in
+  (fuel, record t { over = some (returned unit) })
+action fuel (end_module i) s = (fuel, record s { over = some (returned (def K.Module i)) })
+
+-- module.c:1720–1741. Public without export is a reflection flag.
+-- It changes no partition. Carry it in the observation below.
+action fuel (mark_public _ _) s = (fuel, record s { over = some (returned unit) })
+
+-- jlapi.c:68–89 installs the command-line vector before the driver.
+action fuel (post_boot data_in argv) s = elim (linked s.defs) [
+    some types ↦
+      let defs = record s.defs { types = types } in
+      let t = with_defs [] [] [ means 0 (bytes "ARGS") (constant (some argv)) ] s in
+      (fuel, record t { heap = insert_input data_in s.heap; defs = record t.defs { types = defs.types }; over = some (returned unit) })
+  | none ↦ (fuel, record s { over = some (S.stops (S.impossible (bytes "missing boot types"))) })
+  ]
+
+abbrev pub succeeded : Option Ending → Bool
+succeeded (some (returned _)) = true
+succeeded _ = false
+
+abbrev pub actions : ℕ → List Action → State → ℕ × State
+actions fuel [] s = (fuel, s)
+actions fuel (a ∷ rest) s =
+  let (left, t) = action fuel a s in
+  elim (succeeded t.over) [ true ↦ actions left rest t | false ↦ (left, t) ]
+
+abbrev pub answer : ℕ → State → S.Datum → ℕ × State
+answer zero s i = (0, s)
+answer (suc n) s i = execute n (move ours 0 (S.answers i) s)
+
+-- Base.include obtains the working directory, writes the filename and
+-- flushes its output. Reply only if each request matches, including bytes.
+abbrev pub exchange : List (S.Request × S.Datum) → ℕ → State → ℕ × State
+exchange [] n s = (n, s)
+exchange ((q, d) ∷ rest) n s = elim (pending s) [
+    some p ↦ cond (same_request p q)
+      (let (left, t) = answer n s d in exchange rest left t)
+      (n, record s { over = some (S.stops (S.impossible (bytes "unexpected host request"))) })
+  | none ↦ (n, s)
+  ]
+
+-- Save the suspended task. The included module uses the same definitions,
+-- objects and allocation counters. Its value goes back to the waiting call.
+abbrev pub included : ℕ → State → ℕ → Text → List Action → ℕ × State × ℕ
+included n s m path body = elim (pending s) [
+    some q ↦ cond (same_request q (S.system (bytes "jl_load_") [ S.number m, S.bytes path ]))
+      (let (left, t) = actions n body (record s { over = none }) in
+       elim t.over [
+           some (returned v) ↦
+             let (remaining, result) = answer left (record t { tasks = s.tasks; over = none }) (S.file_result v) in
+             (remaining, result, n - left)
+         | _ ↦ (left, t, n - left)
+         ]) (n, s, 0)
+  | none ↦ (n, s, 0)
+  ]
+
+-- Record host effects separately. jl_set_istopmod affects subsequent
+-- lowering, not the bindings of the module or its Julia world age.
+abbrev pub Saved : Type 0
+Saved = List (Map S.Task)
+
+abbrev pub one : ℕ → Form → Saved → State → ℕ × State × Option S.Request × ℕ
+one fuel (line xs) stack s =
+  let (left, t) = actions fuel xs s in
+  let q : Option S.Request = elim t.over [ none ↦ pending t | _ ↦ none ] in
+  let (remaining, result) : ℕ × State = elim q [
+      some (S.system x (S.number m ∷ S.number b ∷ [])) ↦
+        cond (same x (bytes "jl_set_istopmod")) (answer left t (S.number 0)) (left, t)
+    | _ ↦ (left, t)
+    ] in
+  (remaining, result, q, 0)
+-- The outer call stays suspended while the trace observes each form in
+-- the file. Only closing supplies a reply to the waiting call.
+one fuel (opening a host m path) stack s =
+  let (budget, u) = action fuel a s in
+  let (left, t) = exchange host budget u in
+  let v : State = elim (pending t) [
+      some q ↦ cond (same_request q (S.system (bytes "jl_load_") [ S.number m, S.bytes path ]))
+        (record t { over = some (returned unit) }) t
+    | none ↦ t
+    ] in
+  (left, v, pending t, 0)
+one fuel closing (tasks ∷ stack) s = elim s.over [
+    some (returned v) ↦
+      let (left, t) = answer fuel (record s { tasks = tasks; over = none }) (S.file_result v) in
+      (left, t, none, 0)
+  | _ ↦ (fuel, s, none, 0)
+  ]
+one fuel closing [] s = (fuel, record s { over = some (S.stops (S.impossible (bytes "no waiting include"))) }, none, 0)
+one fuel (including a host m path body) stack s =
+  let (budget, u) = action fuel a s in
+  let (left, t) = exchange host budget u in
+  let (remaining, result, inner) = included left t m path body in
+  (remaining, result, pending t, inner)
+
+-- The top frame stays in the state when the task ends, even on a stop.
+abbrev pub pc_of : State → ℕ
+pc_of s = elim (get (start 0) s.tasks) [
+    some t ↦ elim t.stack [ fr ∷ _ ↦ fr.pc | [] ↦ 0 ]
+  | none ↦ 0
+  ]
+
+-- Dereference stored constants and mutable globals in the observed state.
+-- Keep only the cells, so that the trace need not print the whole heap.
+abbrev pub contents : Map Obj → Ref → Map (List Cell)
+contents heap r = elim (get r heap) [ some obj ↦ [ (r, obj.cells) ] | none ↦ [] ]
+
+abbrev mutual
+  pub referenced : Map Obj → Val → Map (List Cell)
+  referenced heap (ref _ r) = contents heap r
+  referenced heap (struct _ vs) = referenced_fields heap vs
+  referenced heap _ = []
+
+  pub referenced_fields : Map Obj → Vals → Map (List Cell)
+  referenced_fields heap (more v vs) = join (referenced heap v) (referenced_fields heap vs)
+  referenced_fields heap _ = []
+
+-- Read a vector's dimensions and its backing memory. String arguments
+-- need one further lookup per element.
+abbrev pub strings : Map Obj → List Cell → Map (List Cell)
+strings heap [] = []
+strings heap (some v ∷ cs) = join (referenced heap v) (strings heap cs)
+strings heap (_ ∷ cs) = strings heap cs
+
+abbrev pub vector_contents : Map Obj → Ref → Map (List Cell)
+vector_contents heap r = elim (get r heap) [
+    some a ↦ elim a.cells [
+        some (S.item _ m _) ∷ _ ↦ elim (get m heap) [
+            some mem ↦ (r, a.cells) ∷ (m, mem.cells) ∷ strings heap mem.cells
+          | none ↦ []
+          ]
+      | _ ↦ []
+      ]
+  | none ↦ []
+  ]
+
+abbrev pub objects_of : Map Obj → List Event → Map (List Cell)
+objects_of heap [] = []
+objects_of heap (means _ _ (constant (some (ref t r))) ∷ es) =
+  join (cond (is_named K.Array′ t) (vector_contents heap r) (contents heap r)) (objects_of heap es)
+objects_of heap (means _ _ (constant (some v)) ∷ es) = join (referenced heap v) (objects_of heap es)
+objects_of heap (_ ∷ es) = objects_of heap es
+
+-- All newly allocated cells follow the lowerer's input objects.
+abbrev pub allocated : Map Obj → Map Obj
+allocated ((start _ , _) ∷ xs) = allocated xs
+allocated xs = xs
+
+-- Match the hint cells in allocation order. Emitting just the nonzero
+-- bytes keeps the observation small. A missing cell is an error.
+abbrev pub hints : List Event → List Ref
+hints [] = []
+hints (S.name_hint _ r ∷ es) = r ∷ hints es
+hints (_ ∷ es) = hints es
+
+abbrev pub settings : Map Obj → List Ref → Map (List Cell)
+settings heap [] = []
+settings [] (r ∷ rs) = [ (r, []) ]
+settings ((k, obj) ∷ heap) (r ∷ rs) = elim (Maps.same_ref k r) [
+    false ↦ settings heap (r ∷ rs)
+  | true ↦ elim obj.cells [
+        some (S.bits _ zero) ∷ some (S.bits _ zero) ∷ [] ↦ settings heap rs
+      | _ ↦ (r, obj.cells) ∷ settings heap rs
+      ]
+  ]
+
+abbrev pub globals_of : Map Obj → List Event → Map (List Cell)
+globals_of heap [] = []
+globals_of heap (means _ _ (variable r _) ∷ es) = join (contents heap r) (globals_of heap es)
+globals_of heap (means _ _ (constant (some (ref t (S.made a b)))) ∷ es) =
+  join (cond (is_named K.Array′ t) (vector_contents heap (S.made a b)) []) (globals_of heap es)
+globals_of heap (_ ∷ es) = globals_of heap es
+
+-- Trace successful forms and the first failure. Indices start at one.
+-- Only the newly appended rows are kept in the trace. The final state keeps all rows.
+pub record Entry : Type 0 where
+  pub index : ℕ
+  pub moves : ℕ
+  pub why : Option Ending
+  pub pc : ℕ
+  pub changes : Defs
+  pub objects : Map (List Cell)
+  pub request : Option S.Request
+  pub included_moves : ℕ
+  pub published : List (ℕ × Text)
+
+abbrev pub delta : Defs → Defs → Defs
+delta d e = record {
+  types = from (len d.types) e.types;
+  modules = from (len d.modules) e.modules;
+  events = from (len d.events) e.events
+}
+
+pub record Result : Type 0 where
+  pub count : ℕ
+  pub moves : ℕ
+  pub state : State
+
+abbrev pub walk : ℕ → List Form → ℕ → ℕ → Saved → State → Result × List Entry
+walk fuel [] k n stack s = (record { count = k; moves = n; state = s }, [])
+walk fuel (f ∷ fs) k n stack s =
+  let (left, t, q, inside) = one fuel f stack s in
+  let saved : Saved = elim f [
+      opening _ _ _ _ ↦ t.tasks ∷ stack
+    | closing ↦ elim stack [ _ ∷ rest ↦ rest | [] ↦ [] ]
+    | _ ↦ stack
+    ] in
+  let used = fuel - left in
+  let total = n + used in
+  let change = delta s.defs t.defs in
+  let diff : Defs = elim f [ line (post_boot _ _ ∷ _) ↦ record change { types = t.defs.types } | _ ↦ change ] in
+  let fresh = allocated t.heap in
+  let row : Entry = record {
+    index = suc k; moves = used; why = t.over;
+    pc = elim f [ line (publish _ _ ∷ []) ↦ 0 | _ ↦ pc_of t ]; changes = diff;
+    objects = join (objects_of t.heap diff.events) (join (globals_of fresh t.defs.events) (settings fresh (hints t.defs.events)));
+    request = q; included_moves = inside;
+    published = elim f [ line (mark_public m xs ∷ []) ↦ each (λ x. (m, x)) xs | _ ↦ [] ]
+  } in
+  elim (succeeded t.over) [
+      false ↦ (record { count = k; moves = total; state = t }, [ row ])
+    | true ↦ let rest = walk fuel fs (suc k) total saved t in (rest.0, row ∷ rest.1)
+  ]
+
+-- Fuel is a bound for each thunk. An unfinished thunk never enters the next one.
+abbrev pub load : ℕ → List Form → State → Result
+load fuel fs s = (walk fuel fs 0 0 [] s).0
+
+abbrev pub trace : ℕ → List Form → State → List Entry
+trace fuel fs s = (walk fuel fs 0 0 [] s).1
+
+abbrev pub conclusion : Result → ℕ × ℕ × Bool × Defs
+conclusion r = (r.count, r.moves, succeeded r.state.over, r.state.defs)

@@ -287,6 +287,9 @@ expression_rhs c e =
   (cond (is e.head "new") (all_args e.args new)
   (cond (is e.head "splatnew") (two_args e.args)
   (cond (is e.head "foreigncall") (c e.args)
+  -- As in tools/export.jl:410, take the symbol address. The following
+  -- bitcast sets its pointer type.
+  (cond (is e.head "foreignglobal") (elim e.args [ f ∷ _ ↦ do p ← c_function f; give (arg p) | _ ↦ undefined_behavior "a foreign global with no name" ])
   (cond (is e.head "isdefined") (one_arg e.args isdefined)
   (cond (is e.head "the_exception") (give the_exception)
   (cond (is e.head "copyast") (one_arg e.args copyast)
@@ -295,7 +298,7 @@ expression_rhs c e =
   (cond (is e.head "static_parameter") (do a ← static_from e; give (arg a))
   (cond (is e.head "cfunction") (all_args e.args cfunction)
   (cond (is e.head "new_opaque_closure") (all_args e.args closure)
-  (not_yet "this kind of expression in code"))))))))))))
+  (not_yet "this kind of expression in code")))))))))))))
 
 abbrev pub rhs_of : (List Val → Do Rhs) → Val → Do Rhs
 rhs_of c (ref t r) = cond (alike K.Expr t) (do e ← expression r; expression_rhs c e) (give (arg (lit (ref t r))))
@@ -319,9 +322,14 @@ expression_stmt c v e =
     ])
   (cond (is e.head "leave") (give (leave (not_nothing e.args)))
   (cond (is e.head "pop_exception") (elim e.args [ struct t vs ∷ _ ↦ give (pop_exception (first_number vs)) | _ ↦ undefined_behavior "`pop_exception` of nothing" ])
+  -- A lambda can still spell ReturnNode(v) as Expr(:return, v) (method.c:635–636).
+  (cond (is e.head "return") (elim e.args [
+      w ∷ [] ↦ do a ← arg_of w; give (return a)
+    | _ ↦ undefined_behavior "a return without its value"
+    ])
   (cond (is e.head "latestworld") (give latestworld)
   (cond (no_meaning e.head) (give skip)
-  (do r ← expression_rhs c e; give (eval r))))))
+  (do r ← expression_rhs c e; give (eval r)))))))
 
 abbrev pub branch_of : Vals → Do Stmt
 branch_of (more c (more (bits t n) vs)) = do a ← arg_of c; give (gotoifnot a n)
@@ -387,3 +395,44 @@ body_of c r name home statics file = do
   isva ← field_of r (bytes "isva")
   give (record { name = name; code = stmts; slots = names_of ns; nargs = number_of nargs; isva = eqb (number_of isva) 1; statics = statics;
                  home = home; file = file; lines = [] })
+
+-- A closure interpolated into a top-level definition reaches the installer
+-- as a lambda (method.c:1367–1371). Take the block and slot table directly
+-- (500–521, 676–705). The signature supplies nargs and isva. Debug locations
+-- and optimization flags are outside Body, as for a CodeInfo above.
+abbrev pub array_values : Val → Do (List Val)
+array_values v = do cs ← items v; values cs
+
+abbrev pub local_names : List Val → Do (List Text)
+local_names [] = give []
+local_names (v ∷ vs) = do
+  parts ← array_values v
+  elim parts [
+      sym x ∷ _ ↦ do rest ← local_names vs; give (x ∷ rest)
+    | _ ↦ undefined_behavior "a slot with no name"
+    ]
+
+abbrev pub lambda_body : (List Val → Do Rhs) → Ref → Text → ℕ → List Var → Text → Do (Body × List Val)
+lambda_body c r name home statics file = do
+  e ← expression r
+  cond (is e.head "lambda") (elim e.args [
+      args ∷ info ∷ (ref t block ∷ (_ ∷ (_ ∷ []))) ↦ do
+        check ← array_values args
+        meta ← array_values info
+        elim meta [
+            slots ∷ _ ↦ do
+              vars ← array_values slots
+              names ← local_names vars
+              cond (alike K.Expr t) (do
+                body ← expression block
+                cond (is body.head "block") (do
+                  code ← stmts_of c body.args
+                  give (record { name = name; code = code; slots = names; nargs = len check; isva = false;
+                                 statics = statics; home = home; file = file; lines = [] }, body.args)) bad) bad
+          | _ ↦ bad
+          ]
+    | _ ↦ bad
+    ]) (not_yet "a method whose code isn't lowered yet")
+  where
+    bad : Do (Body × List Val)
+    bad = undefined_behavior "a malformed method lambda"

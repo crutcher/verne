@@ -6,17 +6,19 @@ from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
+use julia.Known as K
 use julia.Names as N
 from julia.Names use Foreign
 from julia.State use
     Datum, Place, Request, Text, Ty, Val, bits, clock, entropy, entry, event, letters, nowhere, number, ptr, read, system, write
 use julia.State as S
-from julia.Lists use len, same
+from julia.Lists use join, len, same
 from julia.Verbs use Do, give, ◌>>=◌
 from julia.Bytes use byte_list, of_byte_list
-from julia.Memory use peek, poke
-from julia.Rows use Judge, can't_happen, no_row, not_yet, undefined_behavior, unit
-from julia.Runtime use runtime, text_at
+from julia.Memory use peek, poke, read_text
+from julia.Types use alike, same_val
+from julia.Rows use Judge, complain, new_text, can't_happen, no_row, not_yet, undefined_behavior, unit
+from julia.Runtime use c_string, runtime, text_at
 
 -- What such a row has at the end: a value, or a question.
 pub data Asked : Type 0 where
@@ -26,6 +28,7 @@ pub data Asked : Type 0 where
 abbrev pub same_datum : Datum → Datum → Bool
 same_datum (number n) (number m) = eqb n m
 same_datum (S.bytes x) (S.bytes y) = same x y
+same_datum (S.file_result v) (S.file_result w) = same_val v w
 same_datum a b = false
 
 abbrev pub same_data : List Datum → List Datum → Bool
@@ -51,6 +54,7 @@ asking none q k = give (wonders q)
 -- a number that the host answered, as a value of type `t`
 abbrev pub answer_number : Ty → Datum → Do Asked
 answer_number t (number n) = give (says (bits t n))
+answer_number t (S.file_result v) = can't_happen "a Julia result in place of a number"
 answer_number t (S.bytes bs) = can't_happen "the host answered with a text where a number was asked for"
 
 -- The streams that C itself opens: input, output, errors. Any other `ios_t` is memory whose first 8 bytes hold the host's number for it.
@@ -64,7 +68,19 @@ stream p o = peek p o 8
 abbrev pub outside : Foreign → Judge → ℕ → Option (Request × Datum) → Ty → List Val → Do Asked
 outside N.jl_hrtime J w d t [] = asking d clock (answer_number t)
 outside N.jl_clock_now J w d t [] = asking d (system (bytes "time") []) (answer_number t)
-outside N.jl_rand J w d t [] = asking d (entropy 8) (λ a. elim a [ number n ↦ give (says (bits t n)) | S.bytes bs ↦ give (says (bits t (of_byte_list bs))) ])
+outside N.jl_rand J w d t [] = asking d (entropy 8) (λ a. elim a [ number n ↦ give (says (bits t n)) | S.bytes bs ↦ give (says (bits t (of_byte_list bs))) | _ ↦ can't_happen "a Julia result in place of entropy" ])
+-- During startup jl_uv_puts can write to a file descriptor directly.
+-- Later it can enqueue a write. The host owns the queue (jl_uv.c:743–808).
+outside N.jl_uv_puts J w d t (ptr a p o ∷ ptr b q i ∷ (bits u n ∷ [])) = do
+  fd ← stream p o
+  x ← cond (eqb n 0) (give 0) (peek q i n)
+  asking d (write fd (byte_list n x)) (λ _. give (says unit))
+outside N.jl_uv_putb J w d t (ptr a p o ∷ bits u c ∷ []) = do
+  fd ← stream p o
+  asking d (write fd [ c ]) (λ _. give (says unit))
+outside N.jl_uv_flush J w d t (ptr a p o ∷ []) = do
+  fd ← stream p o
+  asking d (system (bytes "flush") [ number fd ]) (λ _. give (says unit))
 outside N.ios_write J w d t (ptr a p o ∷ ptr b q i ∷ (bits u n ∷ [])) = do
   fd ← stream p o
   x ← cond (eqb n 0) (give 0) (peek q i n)
@@ -74,7 +90,11 @@ outside N.ios_putc J w d t (bits u c ∷ ptr a p o ∷ []) = do
   asking d (write fd (c ∷ [])) (λ _. give (says (bits t c)))
 outside N.getenv J w d t (ptr a p o ∷ []) = do
   x ← text_at p o
-  asking d (system (bytes "getenv") (S.bytes x ∷ [])) (λ a. give (says (elim a [ number n ↦ ptr t nowhere 0 | S.bytes bs ↦ ptr t (letters bs) 0 ])))
+  asking d (system (bytes "getenv") (S.bytes x ∷ [])) (λ a. elim a [
+      number n ↦ give (says (ptr t nowhere 0))
+    | S.bytes bs ↦ give (says (ptr t (letters bs) 0))
+    | _ ↦ can't_happen "a Julia result in place of an environment variable"
+    ])
 outside N.jl_getuid J w d t [] = asking d (system (bytes "getuid") []) (answer_number t)
 -- the host says how many microseconds have passed since 1970, and here they are written as two numbers, seconds and the rest
 outside N.jl_gettimeofday J w d t (ptr a p o ∷ []) = asking d (system (bytes "gettimeofday") []) (λ x. elim x [
@@ -104,9 +124,38 @@ outside N.jl_fs_write J w d t (bits u fd ∷ ptr a p o ∷ (bits v n ∷ (bits z
   asking d (write fd (byte_list n x)) (answer_number t))
 outside N.jl_fs_read J w d t (bits u fd ∷ ptr a p o ∷ (bits v n ∷ [])) = asking d (read fd n) (λ a. elim a [
     number e ↦ give (says (bits t e))
+  | S.file_result _ ↦ can't_happen "a Julia result in place of input"
   | S.bytes [] ↦ give (says (bits t 0))
   | S.bytes (b ∷ bs) ↦ cond (ltb n (len (b ∷ bs))) (can't_happen "the host gave more than it was asked for")
       (do y ← poke p o (len (b ∷ bs)) (of_byte_list (b ∷ bs)); give (says (bits t (len (b ∷ bs)))))
   ])
+-- toplevel.c:998–1013. The host supplies uv_cwd's bytes, or an error.
+outside N.jl_prepend_cwd J w d t (S.ref u r ∷ []) =
+  cond (alike K.String u) (do
+    path ← read_text r
+    asking d (system (bytes "cwd") []) (λ reply. elim reply [
+        number _ ↦ complain K.ErrorException (bytes "could not get current directory")
+      | S.file_result _ ↦ can't_happen "a Julia result in place of the directory"
+      | S.bytes dir ↦
+          let file = c_string path in
+          cond (ltb (len file + len dir) 1024)
+            (do v ← new_text (join dir (47 ∷ file)); give (says v))
+            (complain K.ErrorException (bytes "use a bigger buffer for jl_fullpath"))
+      ])) (undefined_behavior "jl_prepend_cwd needs a String")
+-- Loading a file invokes the source loader while the including frame waits
+-- (toplevel.c:957–964). The loader runs the nested forms in this state.
+-- Its answer is the value of the final form, with the same object names.
+outside N.jl_load_ J w d t (S.def a m ∷ S.ref b r ∷ []) =
+  cond (alike K.Module a && alike K.String b) (do
+    path ← read_text r
+    asking d (system (bytes "jl_load_") [ number m, S.bytes path ]) (λ reply. elim reply [
+        S.file_result v ↦ give (says v)
+      | _ ↦ can't_happen "the loader omitted the value of the file"
+      ])) (undefined_behavior "bad module or path in jl_load_")
+-- The host doing lowering owns the top-module flags and default (module.c:864–870).
+outside N.jl_set_istopmod J w d t (S.def a m ∷ bits b primary ∷ []) =
+  cond (alike K.Module a && alike K.Bool b)
+    (asking d (system (bytes "jl_set_istopmod") [ number m, number primary ]) (λ _. give (says unit)))
+    (undefined_behavior "bad arguments to jl_set_istopmod")
 outside (N.other x) J w d t [] = cond (is x "verne_event") (asking d event (answer_number t)) (no_row x)
 outside f J w d t vs = do v ← runtime f J w t vs; give (says v)
