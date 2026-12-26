@@ -36,7 +36,9 @@ variables, project fields, compose, fork, make or call closures, split at
 zero, open fixed points, do [arithmetic](arithmetic) and try native code.
 A closed term starts with zero in its environment. A call can keep the
 function in a frame until its argument returns, then enter it directly.
-The positive branch of split gets the predecessor. A fixed point receives
+The positive branch of split gets the predecessor. Consecutive positive
+branches form a case table. The machine follows them in one borrowed walk
+and builds the remaining predecessor at the default arm. A fixed point receives
 its own closure with the original parameters. Every transition spends
 fuel. When a literal, variable, projection or lambda can supply an
 operand directly, the enclosing sequence, fork or application can
@@ -182,7 +184,10 @@ cases. The work inside it is bounded by the native's own termination proof.
 * [Filter](gen/Filter.antt) factors candidate search into a shortlist
   followed by the full matching rules. The [native](gen/Sift.antt) can
   discard an event only with a reason from the original filter. A
-  survivor still has its original event number. Module lookup uses
+  survivor still has its original event number. [Kinds](machine/src/Kinds.antt)
+  proves that the scan can index declaration kinds once in a vector. It
+  proves each bit equal to the corresponding lookup in the same input.
+  Module lookup uses
   [Events](gen/Events.antt) and [Imports](gen/Imports.antt).
   [Ground](terms/src/Ground.antt) proves that one bounded search for
   variables suffices to answer two different tests on closed types.
