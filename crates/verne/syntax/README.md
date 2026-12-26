@@ -115,7 +115,9 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
 - **Mutants** (#1710): recorded a file at a time in `tests/mutants/syntax/FILE.txt`
   (`tools/python/mutants.py syntax --coverage`), the build's proofs and every test under this directory
   (`syntax_matchers`' included) against each. Recorded so far: `lib.rt` and `tree.rt` (no mutants),
-  `messages.rt`, `shape.rt`, `align.rt` (all killed) and `validate.rt` (103 of 106; the 3 are
+  `messages.rt`, `shape.rt`, `align.rt`, `stream.rt` and `escapes.rt` (all killed), `literal.rt` (160 of
+  163; the 3 are equivalent: two hex bounds that let in only `g` or `G`, whose value there is the 16 of
+  "no digit", and a bound whose arms agree at equality) and `validate.rt` (103 of 106; the 3 are
   equivalent: an unreachable arm and two shortcuts the general test agrees with). A mutant here takes
   about 80 s, so `parser.rt` (3,360 mutants) and `classes.rt` (935) are left to presubmit's sampled
   kill rate.
