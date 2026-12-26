@@ -36,8 +36,9 @@ export function matrix(k:string){
     let q:E=a
     for(const step of steps){
       const i=Number(step)
-      if(single)q={c:"(now "+q.c+")",p:"(nowE "+q.p+")"}
-      q=turn(q,single?(i===0?"L":"R"):"R".repeat(Math.floor(i/2))+"L"+(i%2?"R":"L"))
+      if(!single)q=turn(q,"R".repeat(Math.floor(i/2))+"L")
+      q={c:"(now "+q.c+")",p:"(nowE "+q.p+")"}
+      q=turn(q,i%2?"R":"L")
     }
     return {...q,value:[a.value,...steps].join("."),t:unit}
   }

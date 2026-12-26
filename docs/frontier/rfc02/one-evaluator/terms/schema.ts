@@ -63,18 +63,18 @@ function generate(module: string, group: string[]) {
   out.push("", "  pub induct : (x : Node) → P x", ...group.map(s => `  induct (from${s} x) = on${s} x`),
     "", "-- Data and result trees use the same untyped pair spine.",
     "mod _ {ℓ} {V : Type ℓ} (num : ℕ → V) (pair : V → V → V) where",
-    "  mod _ (answer : Node → V) where", "    abbrev mutual")
+    "  mod _ (delay : V → V) (answer : Node → V) where", "    abbrev mutual")
   for (const s of group) {
     out.push(`      below${s} : ${s} → V`)
     for (const c of constructors.filter(c => c.sort === s)) {
-      const hs = c.recursive.map(f => `(pair (answer (from${f.type} ${f.v})) (below${f.type} ${f.v}))`)
+      const hs = c.recursive.map(f => `(delay (pair (answer (from${f.type} ${f.v})) (below${f.type} ${f.v})))`)
       out.push(`      below${s} ${c.value} = ${spine(hs)}`)
     }
   }
   out.push("", "    abbrev pub history : Node → V",
     ...group.map(s => `    history (from${s} x) = pair (answer (from${s} x)) (below${s} x)`),
     "", "    abbrev pub pack : List Node → V",
-    "    pack [] = num 0", "    pack (x ∷ xs) = pair (history x) (pack xs)",
+    "    pack [] = num 0", "    pack (x ∷ xs) = pair (delay (history x)) (pack xs)",
     "", "    pub tree : (x : Node) → pair (answer x) (pack (children x)) ≡ history x",
     ...constructors.map(c => `    tree ${c.node} = refl`),
     "", external.length ? "  mod _ " + enumerate(external, t => `(encode${t} : ${t} → V)`) + " where" : "  mod _ where", "    abbrev mutual")
@@ -101,7 +101,7 @@ function generate(module: string, group: string[]) {
     ...(external.includes("Foreign") ? ["from julia.Names use Foreign"] : []),
     "from machine.Core use V, Code, num, pair, left, seq",
     "from terms.Sound use Eval, leftE",
-    "from terms.Rules use Is, second, change, atL",
+    "from terms.Rules use Is, Later, second, change, atL",
     "from terms.Term use Times",
     "from terms.History use Table, Values, Shape, tab",
     "use terms.History as H",
@@ -111,7 +111,7 @@ function generate(module: string, group: string[]) {
     "fields = " + list(constructors.map(c => list(c.recursive.map(f => String(f.index))))),
     "", "abbrev pub program : Code → Code", "program = tab fields",
     "", "abbrev pub Hist : (Node → V → Type 0) → Node → V → Type 0",
-    "Hist B = history (λ n. Is (num n)) Times B",
+    "Hist B = history (λ n. Is (num n)) Times Later B",
     "", "mod _ (B : Node → V → Type 0) where",
     "  pub expose : (x : Node) (v : V) → Hist B x v → Times (B x) (Values (Hist B) (children x)) v",
     ...constructors.map(c => `  expose ${c.node} v p = p`),

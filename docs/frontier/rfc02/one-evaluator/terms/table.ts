@@ -34,7 +34,7 @@ use julia.Names as N
 from machine.Core use Code, V, seq, fork, lam, left, right, num, pair
 from terms.Term use Ty, El, Rep, Term, dataT, arr, base, Times
 from terms.Sound use Eval, lamE, callE, leftE, rightE, combine, both
-from terms.Rules use Is, test, testE, first, second, invoke, cases, armE, atL, change
+from terms.Rules use Is, Later, test, testE, first, second, invoke, cases, armE, atL, change
 from terms.Enc use reference
 from terms.WriteRef use text
 from terms.${module} use Node, ${sorts.map(t=>"from"+t).join(", ")}, children
@@ -62,7 +62,7 @@ for(const s of sorts) {
   put("    pub below"+s+" : (x : J."+s+") → Children"+s+" "+els+" x → V → Type 0")
   for (const c of constructors.filter(c=>c.t===s))
     put("    below"+s+" "+c.x+" h = "+times(c.kids.map(({i,k,u},a)=>
-      "(Times (Rep F"+k+" h."+2*a+") (below"+u+" v"+i+" h."+(2*a+1)+"))")))
+      "(Later (Times (Rep F"+k+" h."+2*a+") (below"+u+" v"+i+" h."+(2*a+1)+")))")))
 }
 for(const s of sorts) put("", "  "+pub("history"+s+" : Ty"),
   "  history"+s+" = dataT (History"+s+" "+els+") (λ z. Times (Is (enc"+s+" z.0)) (below"+s+" z.0 z.1))")
