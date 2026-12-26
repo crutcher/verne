@@ -32,6 +32,10 @@ for(const folder of ["work","labels"]) {
         const [tag,k,slow]=r(t)
         if(tag===11 && k>=Number(limit)){
           t=slow
+          if(r(t)[0]===13){
+            for(let j=0;j<n;j++)t=expect(t,13)[1]
+            return visit(expect(t,14)[1])
+          }
           for(let j=0;j<n;j++){
             const [,fork,call]=expect(t,4)
             expect(call,7)
