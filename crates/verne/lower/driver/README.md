@@ -12,8 +12,11 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   names it warns about, and `E:` its lowering error (`both:x` for E1, `enclosing:x` for E2, `-` for
   none), each sorted; on an error, the error alone, as Julia stops there. A source that doesn't
   desugar prints `bad`.
-- `run T`: the program `T` (in hex) run through lowering from a new process (`lower::run::
-  run_program`, the `difftest` profile's fuel: 100,000 steps a statement today). It prints its outcome as
+- `run T`: the program `T` (in hex) run through lowering from Base's process, as the `verne` binary runs
+  it (`lower::base_source::base_process`, the small prelude run as Base's, #2748; `lower::run::
+  run_program_from_by`), so a call a builtin defers reaches rc1's method. Building that process costs
+  about 2.7 ms of CPU a case (difftest lower, 2084 cases: 17.0 s before, 20.8 s after). The `difftest`
+  profile's fuel: 100,000 steps a statement today). It prints its outcome as
   [`driver_outcome`](../../../../tests/driver/outcome) writes one (`error` for a lowering error,
   `outoffuel`; a tuple is `t` and a range `r` and its printed text in hex), then what it printed to
   standard output in hex (`-` for nothing). With a syntax error, the statements before it run first,
@@ -38,7 +41,7 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
 - `ir T base`: the same, each statement first expanded as `Base`'s own code (`lower::in_module`,
   #2449), so Base's annotation macros resolve by their bare names. The Base inventory
   (`docs/design/base-inventory.md`) lowers `base/`'s statements so.
-- `premises T`: the program `T` (in hex) run as `run` runs it, then the load checks of `sub_env`'s store
+- `premises T`: the program `T` (in hex) run from a new process (`run_program`, no prelude), then the load checks of `sub_env`'s store
   premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the
   names of the checks that fail. It isn't part of the difftest. It checks the stores that real
   programs build: on 2026-12-24, all 477 `.jl` programs under `tests/conformance` printed `ok`.
