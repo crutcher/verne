@@ -349,4 +349,5 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gstore-copy_node` | `gstore::copy_node` gives its node back | proved: `copy_node` | |
 | `types.gshow-closed_any` | `gshow::closed_any` is `GShow.g_any` | proved: `closed_any` | |
 | `types.gshow-closed_bottom` | `gshow::closed_bottom` is `GShow.g_bottom` | proved: `closed_bottom` | |
+| `types.gshow-wrapper_at` | `gshow::wrapper_at` is `GShow.wrapper_at` (#2044): a run of binders over a type name applied to their variables in order, each with the name's own bounds, which Julia prints as the name alone and, as a bound, without parentheses (`print_without_params`); `bound_shown` asks it. Checked against rc1 by `wrapper_bounds_print_as_julia` | proved: `wrapper_at` | `types.gshow-closed_any` |
 | `types.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
