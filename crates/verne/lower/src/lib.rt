@@ -1881,6 +1881,9 @@ fn param_shape(h: Expr, rev: Vec<Expr>) -> Core
                 param_typed(sp, rev)
             } else if same_head(hd, Head::Splat) {
                 param_splat(rev)
+            } else if same_head(hd, Head::Tuple) {
+                // `(a, b)`, destructured (#2079).
+                Core::Param(destruct_name(sp), None)
             } else {
                 Core::Bad
             }
@@ -1906,7 +1909,14 @@ fn param_splat(rev: Vec<Expr>) -> Core
                     if args.len() == 0 { Core::Param(x, Some(PType::VaAny)) } else { Core::Bad }
                 }
                 Expr::Head(hd, sp) => {
-                    if same_head(hd, Head::Token(TokenKind::ColonColon)) { splat_typed(sp, args) } else { Core::Bad }
+                    if same_head(hd, Head::Token(TokenKind::ColonColon)) {
+                        splat_typed(sp, args)
+                    } else if same_head(hd, Head::Tuple) {
+                        // `(a, b)...`, destructured (#2079).
+                        Core::Param(destruct_name(sp), Some(PType::VaAny))
+                    } else {
+                        Core::Bad
+                    }
                 }
                 _ => Core::Bad,
             }
@@ -2197,7 +2207,18 @@ fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
             },
             None => Core::Bad,
         },
-        _ => Core::Bad,
+        // `(a, b)::T`, destructured (#2079).
+        Some(x) => match tuple_span(&x) {
+            Some(tsp) => match rest.pop() {
+                Some(t) => match ptype_of(t) {
+                    Some(p) => Core::Param(destruct_name(tsp), Some(p)),
+                    None => Core::Bad,
+                },
+                None => Core::Bad,
+            },
+            None => Core::Bad,
+        },
+        None => Core::Bad,
     }
 }
 
@@ -2208,6 +2229,35 @@ fn unused_name(sp: Span) -> Vec<u8>
     let mut out = b"#unused#".to_vec();
     push_decimal(&mut out, sp.start as u64);
     out
+}
+
+/// A destructured parameter's name, by where its tuple starts (`ds.destruct_name`, #2079): `#destruct#12`.
+fn destruct_name(sp: Span) -> Vec<u8>
+    ensures { result ≡ ds.destruct_name sp }
+{
+    let mut out = b"#destruct#".to_vec();
+    push_decimal(&mut out, sp.start as u64);
+    out
+}
+
+/// Where a tuple starts, by its spine's head (`ds.tuple_at`, #2079).
+fn tuple_at(h: &Expr) -> Option<Span>
+    ensures { result ≡ ds.tuple_at h.now }
+{
+    match h {
+        Expr::Head(hd, sp) => {
+            if same_head(*hd, Head::Tuple) { Some(*sp) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// Where a tuple starts, `(a, b)`'s (`ds.tuple_span`, #2079); none for anything else.
+fn tuple_span(e: &Expr) -> Option<Span>
+    ensures { result ≡ ds.tuple_span e.now }
+{
+    let (h, _) = spine(ast::copy_expr(e));
+    tuple_at(&h)
 }
 
 /// The parameters after `ps`, given the latest first (`ds.capply` of `ds.param_of`'s `map`).
@@ -2359,10 +2409,15 @@ fn def_call(n: u64, at: usize, sig: Expr, body: Core) -> Core
     match h {
         Expr::Head(hd, _) => {
             if same_head(hd, Head::Call) {
-                def_args(n, at, rev, body)
+                // Its destructured parameters first (#2079).
+                let ps = in_order(rev);
+                match destructed_body(n, call_params(&ps), body) {
+                    Some(b) => def_args(n, at, in_order(ps), b),
+                    None => Core::Bad,
+                }
             } else if same_head(hd, Head::Tuple) {
                 // `function (x) … end` (#1578).
-                Core::Lambda(b"#anon#".to_vec(), at, Box::new((lambda_params(rev), body)))
+                lambda_of(n, b"#anon#".to_vec(), at, in_order(rev), body)
             } else {
                 Core::Bad
             }
@@ -2377,6 +2432,209 @@ fn lambda_params(rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.lambda_params (reverse rev) }
 {
     if has_default(&rev) { Core::Bad } else { params_from(Core::Head(Head::Tuple), rev) }
+}
+
+// ---- Destructuring parameters (#2079)
+
+/// A tuple, itself (`ds.tuple_itself`); none for anything else.
+fn tuple_itself(e: Expr) -> Option<Expr>
+    ensures { result ≡ ds.tuple_itself e }
+{
+    match tuple_span(&e) {
+        Some(_) => Some(e),
+        None => None,
+    }
+}
+
+/// A parameter's tuple, typed or not, by its spine, the arguments given the latest first
+/// (`ds.typed_tuple_shape`): `(a, b)`, or `(a, b)::T`'s `(a, b)`.
+fn typed_tuple_shape(e: Expr, h: Expr, rev: Vec<Expr>) -> Option<Expr>
+    ensures { result ≡ ds.typed_tuple_shape e h (reverse rev) }
+{
+    let mut rest = rev;
+    match h {
+        Expr::Head(hd, _) => {
+            if (rest.len() == 2) & same_head(hd, Head::Token(TokenKind::ColonColon)) {
+                match rest.pop() {
+                    Some(x) => tuple_itself(x),
+                    None => None,
+                }
+            } else {
+                tuple_itself(e)
+            }
+        }
+        _ => tuple_itself(e),
+    }
+}
+
+/// A parameter's tuple, typed or not (`ds.typed_tuple`).
+fn typed_tuple(e: Expr) -> Option<Expr>
+    ensures { result ≡ ds.typed_tuple e }
+{
+    let (h, rev) = spine(ast::copy_expr(&e));
+    typed_tuple_shape(e, h, rev)
+}
+
+/// A parameter's destructured tuple (`ds.destructured_at`): typed or not, with a default, or splatted.
+fn destructured_at(q: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.destructured_at q.now }
+{
+    match q {
+        Expr::App(p) => match &p.0 {
+            Expr::App(r) => match &r.0 {
+                Expr::Kw => typed_tuple(ast::copy_expr(&r.1)),
+                _ => typed_tuple(ast::copy_expr(q)),
+            },
+            Expr::Head(h, _) => {
+                if same_head(*h, Head::Splat) { typed_tuple(ast::copy_expr(&p.1)) } else { typed_tuple(ast::copy_expr(q)) }
+            }
+            _ => typed_tuple(ast::copy_expr(q)),
+        },
+        _ => typed_tuple(ast::copy_expr(q)),
+    }
+}
+
+/// A parameter's destructured tuple (`ds.destructured`): `(a, b)`, `(a, b)::T`, `(a, b) = v` or
+/// `(a, b)...`'s `(a, b)`; none for a parameter that isn't destructured.
+fn destructured(p: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.destructured p.now }
+{
+    destructured_at(&unspec(ast::copy_expr(p)))
+}
+
+/// A tuple's statements before `body` (`ds.destruct_one`): its names declared local, then the parameter
+/// destructured into them, as JuliaLowering's `local (a, b) = arg`; none if it isn't a pattern of names.
+fn destruct_one(n: u64, te: Expr, body: Core) -> Option<Core>
+    ensures { result ≡ ds.destruct_one (ds.dsg n) te body }
+{
+    match tuple_span(&te) {
+        Some(sp) => {
+            let c = dsg(n, te);
+            if !pat(&c) {
+                return None;
+            }
+            let names = pnames(&c);
+            let d = Core::Destructure(Box::new((c, Core::Ref(destruct_name(sp)))), sp);
+            Some(Core::Seq(Box::new((decl_all(false, names), Core::Seq(Box::new((d, body)))))))
+        }
+        None => None,
+    }
+}
+
+/// The parameters' destructurings before `body`, in order (`ds.destructs`); none if a tuple isn't a pattern.
+fn destructs(n: u64, ps: &[Expr], body: Core) -> Option<Core>
+    ensures { result ≡ ds.destructs (ds.dsg n) ps.now body }
+{
+    match ps.split_first() {
+        None => Some(body),
+        Some((p, rest)) => match destructs(n, rest, body) {
+            Some(r) => match destructured(p) {
+                Some(te) => destruct_one(n, te, r),
+                None => Some(r),
+            },
+            None => None,
+        },
+    }
+}
+
+/// The names the parameters destructure into, in order (`ds.destruct_names`).
+fn destruct_names(n: u64, ps: &[Expr]) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.destruct_names (ds.dsg n) ps.now }
+{
+    match ps.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => match destructured(p) {
+            Some(te) => {
+                let c = dsg(n, te);
+                let mut out = pnames(&c);
+                let mut more = destruct_names(n, rest);
+                out.append(&mut more);
+                out
+            }
+            None => destruct_names(n, rest),
+        },
+    }
+}
+
+/// A parameter's left side, without its default (`ds.kw_lhs`).
+fn kw_lhs(e: &Expr) -> Expr
+    ensures { result ≡ ds.kw_lhs e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Kw => ast::copy_expr(&q.1),
+                _ => ast::copy_expr(e),
+            },
+            _ => ast::copy_expr(e),
+        },
+        _ => ast::copy_expr(e),
+    }
+}
+
+/// The names of the parameters that aren't destructured (`ds.plain_names`).
+fn plain_names(ps: &[Expr]) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.plain_names ps.now }
+{
+    match ps.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => match destructured(p) {
+            Some(_) => plain_names(rest),
+            None => match pair_of(param_of(kw_lhs(&unspec(ast::copy_expr(p))))) {
+                Some((x, _)) => {
+                    let mut out: Vec<Vec<u8>> = Vec::new();
+                    out.push(x);
+                    let mut more = plain_names(rest);
+                    out.append(&mut more);
+                    out
+                }
+                None => plain_names(rest),
+            },
+        },
+    }
+}
+
+/// Whether a destructured name other than `_` is repeated, or is another parameter's (`ds.destruct_clash`).
+fn destruct_clash(xs: &[Vec<u8>], plain: &[Vec<u8>]) -> bool
+    ensures { result ≡ ds.destruct_clash xs.now plain.now }
+{
+    match xs.split_first() {
+        None => false,
+        Some((x, rest)) => (!same(x, b"_") & (mem(x, rest) | mem(x, plain))) | destruct_clash(rest, plain),
+    }
+}
+
+/// A method's body with its parameters' destructurings first (`ds.destructed_body`); none if a tuple isn't
+/// a pattern, or a name clashes.
+fn destructed_body(n: u64, ps: &[Expr], body: Core) -> Option<Core>
+    ensures { result ≡ ds.destructed_body (ds.dsg n) ps.now body }
+{
+    let names = destruct_names(n, ps);
+    let plain = plain_names(ps);
+    if destruct_clash(&names, &plain) {
+        return None;
+    }
+    destructs(n, ps, body)
+}
+
+/// A call's parameters, without its function's name (`ds.call_params`).
+fn call_params(ps: &[Expr]) -> &[Expr]
+    ensures { result.now ≡ ds.call_params ps.now }
+{
+    match ps.split_first() {
+        Some((Expr::Sym(_, _), rest)) => rest,
+        _ => ps,
+    }
+}
+
+/// An anonymous function named `f` (`ds.lambda_of`, #1578), its parameters destructured as a method's.
+fn lambda_of(n: u64, f: Vec<u8>, at: usize, ps: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.lambda_of (ds.dsg n) f at ps body }
+{
+    match destructed_body(n, &ps, body) {
+        Some(b) => Core::Lambda(f, at, Box::new((lambda_params(in_order(ps)), b))),
+        None => Core::Bad,
+    }
 }
 
 // ---- Foreign calls (#2083)
@@ -3210,14 +3468,14 @@ fn arrow_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
     match h {
         Expr::Head(hd, _) => {
             if same_head(hd, Head::Tuple) {
-                Core::Lambda(b"#->#".to_vec(), at, Box::new((lambda_params(args), dsg(n, body))))
+                lambda_of(n, b"#->#".to_vec(), at, in_order(args), dsg(n, body))
             } else if same_head(hd, Head::Block) {
                 Core::Bad
             } else {
-                Core::Lambda(b"#->#".to_vec(), at, Box::new((lambda_params(vec![p]), dsg(n, body))))
+                lambda_of(n, b"#->#".to_vec(), at, vec![p], dsg(n, body))
             }
         }
-        _ => Core::Lambda(b"#->#".to_vec(), at, Box::new((lambda_params(vec![p]), dsg(n, body)))),
+        _ => lambda_of(n, b"#->#".to_vec(), at, vec![p], dsg(n, body)),
     }
 }
 
