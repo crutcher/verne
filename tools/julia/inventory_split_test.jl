@@ -13,6 +13,10 @@ const CASES = [
     ("f((a, b)::Tuple{Int,Int} = (1, 2)) = a", ["sig:pattern"], String[]),
     ("f(x::Tuple{Int,Int}) = x", String[], ["sig:pattern"]),
     ("f(::Tuple{Int,Int}) = 1", ["sig:anon"], ["sig:pattern"]),
+    # a default under `@nospecialize` parses as `=`: no pattern (#2079); a destructured one still is
+    ("f(@nospecialize(x = 1)) = x", String[], ["sig:pattern"]),
+    ("f(@nospecialize(x::Int = 1)) = x", String[], ["sig:pattern"]),
+    ("f(@nospecialize((a, b) = (1, 2))) = a", ["sig:pattern"], String[]),
     # indexed assignment (#2090): a target, or a `:ref` among a tuple's targets (#2522), nested too
     ("a[i] = x", ["assign:index"], String[]),
     ("a[i] += x", ["assign:index"], String[]),

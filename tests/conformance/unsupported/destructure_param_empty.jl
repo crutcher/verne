@@ -1,4 +1,4 @@
-# An empty destructured parameter (#2079), `f(())`, which takes any empty iterable.
-# Lifted by: #2079
+# An empty destructured parameter (#2079, #2671), `f(())`, which takes any argument and destructures nothing.
+# Lifted by: #2671
 f(()) = 1
 println(f(()))

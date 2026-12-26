@@ -176,7 +176,11 @@ function ptype(p, out, pre = "sig")
     p.head == :kw && return ptype(p.args[1], out, pre)
     if p.head == :macrocall
         push!(out, "macro:" * String(name_of(p.args[1])))
-        return ptype(p.args[end], out, pre)
+        # A default under a macro, `@nospecialize(x = v)`, parses as `=`, not `kw` (#2079: 15 of Base's 37
+        # destructuring parameters were these).
+        q = p.args[end]
+        q isa Expr && q.head == :(=) && return ptype(Expr(:kw, q.args...), out, pre)
+        return ptype(q, out, pre)
     end
     p.head == :(::) || (push!(out, "sig:pattern"); return)
     length(p.args) == 1 && push!(out, "sig:anon")
