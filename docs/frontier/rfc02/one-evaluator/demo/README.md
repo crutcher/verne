@@ -39,12 +39,12 @@ Two references to one row share a node in memory.
    | `13 i j` | Evaluate a function and its argument, then invoke the function |
    | `14 i` | Run a closed term with a zero environment |
 
-   Primitive numbers 0 through 12 select Add, Sub, Mul, Div, Mod, Pow,
+   Primitive numbers 0 through 13 select Add, Sub, Mul, Div, Mod, Pow,
    Max, Min, Xor, And, Or, Log and Cmp in that order.
-   Native numbers 0 through 12 select list indexing, map lookup, the first
+   Native numbers 0 through 13 select list indexing, map lookup, the first
    type of a signature, text equality, a full prefix, name lookup,
    a history without removals, type equality, value equality, list append,
-   type membership, matching names and non-union members.
+   type membership, matching names, non-union members and the method filter.
 2. Each value is `0 n` for a natural, `1 i j` for a pair of values or
    `2 c i` for a closure with instruction `c` and saved value `i`.
 3. Each request is `fuel c i`. It runs instruction `c` on value `i`.

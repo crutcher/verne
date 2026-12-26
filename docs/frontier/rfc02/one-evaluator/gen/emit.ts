@@ -123,6 +123,7 @@ const wrappers = new Map([
   [j("Types.has_ty"), "B.search"],
   [j("Types.alike"), "B.names"],
   [j("Types.members"), "B.add"],
+  [j("Choice.another"), "H.quick"],
 ])
 
 function define(k:string,x:Node) {
@@ -209,7 +210,7 @@ function headerFor() {
   return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl",
     "from terms.Term use Term, app, lam, pop, top, link, hold, force, delayT, arr, prod, natT, unitT, Ty, El, mean",
     "from terms.Small use boolT, refT, listT, optionT, sideT, orderT",
-    "use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
+    "use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
     "use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
     "from std.List use [], ◌∷◌, ◌++◌","from std.Bool use false, true, ◌&&◌, ◌||◌",
     "from julia.Verbs use ◌>>=◌, ◌>>◌"].join("\n")
