@@ -129,9 +129,10 @@ A chain whose first left side is an index, `a[i] = b[j] = v` (`chain_of`), is Ju
 `expand_assignment` of a chain: the last value first, bound to `#chain` unless it is a name, which each
 left side then reads again; then each left side assigned it, the innermost first (`set_of`, or `assign`
 for a name; any other left side `bad`); then the value, read again. A chain whose first left side is a
-name still nests, `x = (a[end] = v)`: the same but where an inner index names `end` or `begin` (rc1 reads
-`v` before `a` there) or a name is read again; doing it exactly needs `eq_of`'s name clause, which the M4
-proofs (`proofs/Front.antt`) reduce by `refl` (#2090).
+name still nests, `x = (a[i] = v)`. That is the same but where the index names `end` or `begin` (rc1
+reads `v` before `a` there), is splatted (rc1 reads `v` before the indices), or `v` is a name (rc1 reads it
+again after `setindex!`): those three are refused (`chain_differs`, `bad`) until they follow rc1's order
+(#2603). The M4 proofs (`proofs/Front.antt`) show that no M4 value is refused so (`m4-not-differs`).
 
 Not yet (`bad`): a keyword index, and an `end` that the replacement doesn't reach
 (in an assignment, a scope block, a loop or a function, or in the body of an inner indexed assignment).
