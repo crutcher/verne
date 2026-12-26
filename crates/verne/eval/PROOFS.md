@@ -89,6 +89,14 @@ What `eval` claims, and how each claim stands (#369; the format is `tools/typesc
 | `eval.machine-eval_ir_in` | `s_eval_ir_in` is the spec's: `eval_ir_in`'s root on the machine | proved: `s_eval_ir_in` | `eval.machine` |
 | `eval.machine-program` | `s_run_program` is the spec's: `run_program`'s root on the machine | proved: `s_run_program` | `eval.machine` |
 | `eval.machine-agrees` | the two evaluators agree exactly (#921): `s_run_program` is `run_program` and `s_eval_ir_in` is `eval_ir_in`, result and process (with `s_eval_ir-flat`, every root): `StackOverflowError` at the same call, out of fuel at the same move; by a simulation (`sim`) on the levels of calls left and the fuel, each step `step-factor` | proved: `s_run_program-agrees` | `eval.machine`, `eval.calls` |
+| `eval.prelude-ne` | the sealed != body agrees with its host call on all Int64 pairs with at least seven steps | proved: `ne` | `eval.eval_ir` |
+| `eval.prelude-complement` | the Integer fallback for ~ agrees with the host on Int64 words with at least six steps | proved: `complement` | `eval.eval_ir` |
+| `eval.prelude-first` | generic first agrees with the host on all nonempty tuples with at least fifteen steps | proved: `first` | `eval.eval_ir` |
+| `eval.prelude-tuple` | the Tuple body of first agrees with the host on nonempty tuples with at least three steps | proved: `tuple_first` | `eval.eval_ir` |
+| `eval.prelude-empty` | generic first of the empty tuple stops at Base.throw with refusal 2500 with at least eleven steps | proved: `empty` | `eval.eval_ir` |
+| `eval.prelude-host-empty` | the host reports the tuple-specific ArgumentError for first of the empty tuple | proved: `host_empty` | `eval.process-ops` |
+| `eval.prelude-call` | for any body satisfying Same, returning to the caller gives exactly the host outcome and caller machine | proved: `same_call` | `eval.calls` |
+| `eval.prelude-machine` | a return satisfying Body holds on the explicit stack with the same process | proved: `machine` | `eval.machine-agrees` |
 | `eval.roots` | `eval_ir_by` runs code with no bodies by either evaluator a host chooses (`Root`: `Recursion` or `Machine`, #921), with `eval_ir`'s contract: the machine's by `s_eval_ir-flat` | proved: `eval_ir_by` | `eval.machine-eval_ir` |
 | `eval.roots-in` | `eval_ir_in_by` runs a statement's code with the program's bodies by either evaluator, with `eval_ir_in`'s contract: the machine's by `s_eval_ir_in-agrees` | proved: `eval_ir_in_by` | `eval.machine-agrees` |
 | `eval.roots-program` | `run_program_by` runs a program by either evaluator, with `run_program`'s contract: the machine's by `s_run_program-agrees` | proved: `run_program_by` | `eval.machine-agrees` |
