@@ -51,6 +51,9 @@ const stages=[
   ["sift","Choice.candidates","gen/Filter+gen/Sift","sift"],
   ["args","Types.same_ty arguments","Args","arguments"],
   ["binders","variables and calls in generated matches","Local:43"],
+  ["children","delay recursive fields","History:69:85"],
+  ["lengths","Lists.len","Cells:1:25","count_cells"],
+  ["cells","Types.given","Cells:27","given"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))
