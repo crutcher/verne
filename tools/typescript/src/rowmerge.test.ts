@@ -1,10 +1,10 @@
 // Tests of tools/typescript/src/rowmerge.ts (#1742).
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bothAdded, DRIVER, mergeThree, resolveMarkers } from "./rowmerge.ts";
+import { bothAdded, DRIVER, mergeThree, ordered, resolveMarkers, sortRows } from "./rowmerge.ts";
 
 const DATA = join(import.meta.dir, "rowmerge_testdata");
 const data = (name: string) => join(DATA, name);
@@ -148,4 +148,16 @@ test("on a commit from before the tool, the installed driver falls back to git's
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("ordered row files", () => {
+    test("the refusal registry's rows sort by code under the header, blank lines dropped", () => {
+        const t = "code\tname\n4001\tn\n4520\tp\n4002\to\n\n10000\tq\n";
+        expect(ordered("tests/refusals/registry.tsv", t)).toBe("code\tname\n4001\tn\n4002\to\n4520\tp\n10000\tq\n");
+        expect(sortRows("h\n2\tb\n1\ta", 1)).toBe("h\n1\ta\n2\tb");
+    });
+    test("a file with no order, or a row whose key isn't a number, is left as it is", () => {
+        expect(ordered("README.md", "b\na\n")).toBe("b\na\n");
+        expect(sortRows("h\nx\ty\n1\ta\n", 1)).toBe("h\nx\ty\n1\ta\n");
+    });
 });

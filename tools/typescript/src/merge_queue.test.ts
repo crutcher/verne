@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { closingCitations, rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -662,4 +662,39 @@ test("rangeArgs keeps every PR, with or without --record and --lane", () => {
   expect(rangeArgs(["--record", "2401", "2402"], "1")).toEqual({ record: true, lane: "1", prs: [2401, 2402] });
   expect(rangeArgs(["--record", "--lane", "2", "2401"], "1")).toEqual({ record: true, lane: "2", prs: [2401] });
   expect(rangeArgs(["2401", "--lane", "1", "2402"], undefined)).toEqual({ record: false, lane: "1", prs: [2401, 2402] });
+});
+
+test("closingCitations: a citation the batch leaves on closed issues only, named with the PR that closes it", () => {
+  const closes = new Map([[2601, [2525]], [2621, [2585]]]);
+  const cites: [string, number[]][] = [
+    ["R1503", [2525]],                 // every issue closed by the batch
+    ["R4003", [101, 30]],              // none closed by it
+    ["open_type_kinds.jl", [2585, 7]], // closes one, the other already closed
+    ["R4001", [2589, 2525]],           // closes one, the other open
+    ["R9", []],                        // cites nothing: the static check's
+  ];
+  const state = new Map([[7, "CLOSED"], [2589, "OPEN"], [101, "CLOSED"], [30, "CLOSED"]]);
+  const found = closingCitations(closes, cites, state);
+  expect(found.map(f => f.detail.split(" ")[0])).toEqual(["R1503", "open_type_kinds.jl"]);
+  expect(found[0]!.detail).toContain("#2525 (closed by #2601)");
+  expect(found[1]!.detail).toContain("#2585 (closed by #2621)");
+  // GitHub unasked: the other issues count as open, so only a citation the batch closes entirely is reported.
+  expect(closingCitations(closes, cites, null).map(f => f.detail.split(" ")[0])).toEqual(["R1503"]);
+});
+
+test("picking puts the refusal registry's rows back in code order, a clean pick or a resolved one (B79)", () => {
+  const { work, commit } = fixture();
+  const head = "code\tname\n";
+  commit("tests/refusals/registry.tsv", `${head}1\ta\n4000\tm\n`, "registry");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "layer");
+  const parse = commit("tests/refusals/registry.tsv", `${head}1\ta\n4000\tm\n4520\tp\n`, "parse adds 4520");
+  git(run, work, "checkout", "-q", "-b", "batch", "origin/main");
+  commit("tests/refusals/registry.tsv", `${head}1\ta\n4001\tn\n`, "modules: 4000 goes, 4001 comes");
+  commit("tests/refusals/registry.tsv", `${head}1\ta\n4001\tn\n4002\to\n`, "modules adds 4002");
+  const r = pickAll(run, work, [parse]);
+  expect(r.stoppedAt).toBeNull();
+  expect(r.notes).toContain("tests/refusals/registry.tsv: rows put back in order");
+  expect(readFileSync(join(work, "tests/refusals/registry.tsv"), "utf8")).toBe(`${head}1\ta\n4001\tn\n4002\to\n4520\tp\n`);
+  expect(git(run, work, "status", "--porcelain")).toBe("");
 });

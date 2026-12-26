@@ -32,7 +32,9 @@
  *   layer changed after its base; a layer edits a file that `main` or an earlier layer deleted or moved; two
  *   layers move or delete one file differently; each layer matched to its PR's commit by `range --record`'s
  *   origins, and a file a batch commit's message names in a line `Repaired: PATH` left out, once the
- *   repair is made); then `tools/shell/presubmit.sh --static`, which checks every
+ *   repair is made), and no refusal code or unsupported program left citing only closed issues by the
+ *   issues the batch's PRs close (`closingCitations`: GitHub closes them at the merge, and the next main's
+ *   static check fails; R1503 in B78); then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
  *   stops before the last two.
@@ -64,8 +66,10 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { closingCitations, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
+import { parseRegistry, REGISTRY } from "./refusals.ts";
+import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
 
 const REPO = "crutcher/verne";
 const STATE = join(ROOT, "build", "merge_queue");
@@ -96,6 +100,51 @@ function recordedOrigins(): Map<string, string> {
     }
   }
   return m;
+}
+
+/** The batch's PRs: those whose recorded picks (`range --record`) are among the commits on HEAD past `base`. */
+function batchPrs(base: string): number[] {
+  const dir = join(STATE, "origins");
+  if (!existsSync(dir)) return [];
+  const keys = new Set(git(run, ROOT, "rev-list", "--no-merges", `${base}..HEAD`).split("\n").filter(Boolean).map(c => commitKey(run, ROOT, c)));
+  const prs: number[] = [];
+  for (const f of readdirSync(dir)) {
+    if (!/^\d+$/.test(f)) continue;
+    const lines = readFileSync(join(dir, f), "utf8").split("\n");
+    if (lines.some(l => l.lastIndexOf("\t") > 0 && keys.has(l.slice(0, l.lastIndexOf("\t"))))) prs.push(Number(f));
+  }
+  return prs.sort((a, b) => a - b);
+}
+
+/**
+ * The issues each PR closes when it merges: GitHub's closing references, and the `Closes #N` (`Fixes`,
+ * `Resolves`) lines of its body, since GitHub links them only for a PR on the default branch, not for a
+ * layer stacked on another. Null when GitHub can't be asked.
+ */
+function closedBy(prs: number[]): Map<number, number[]> | null {
+  const m = new Map<number, number[]>();
+  for (const pr of prs) {
+    const r = run(["gh", "pr", "view", String(pr), "-R", REPO, "--json", "body,closingIssuesReferences"], ROOT);
+    if (r.status !== 0) return null;
+    const j = JSON.parse(r.stdout) as { body: string; closingIssuesReferences: { number: number }[] };
+    const ns = new Set(j.closingIssuesReferences.map(x => x.number));
+    for (const x of (j.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)/gi)) ns.add(Number(x[1]));
+    m.set(pr, [...ns].sort((a, b) => a - b));
+  }
+  return m;
+}
+
+/** What the batch's landing would leave citing only closed issues (`closingCitations`), on HEAD's tree. */
+function closingFindings(base: string): Finding[] {
+  const closes = closedBy(batchPrs(base));
+  if (closes === null) { out("  (citations the batch closes: unchecked, since GitHub can't be asked)"); return []; }
+  const cites: [string, number[]][] = [
+    ...parseRegistry(readFileSync(join(ROOT, REGISTRY), "utf8")).codes.map(c => [`${REGISTRY}: R${c.code} (${c.name})`, c.issues] as [string, number[]]),
+    ...[...programs()].map(([f, ns]) => [`${UNSUPPORTED_DIR}/${f}`, ns ?? []] as [string, number[]]),
+  ];
+  const closing = new Set([...closes.values()].flat());
+  const others = [...new Set(cites.flatMap(([, ns]) => ns))].filter(n => !closing.has(n));
+  return closingCitations(closes, cites, issueStates(others));
 }
 
 /** Put juliaup's reference Julia first on PATH, as presubmit needs (`julia` may be another version). */
@@ -170,6 +219,7 @@ function main(argv: string[]): number {
       ...deletedButImported(run, ROOT, "origin/main"),
       ...strayFiles(run, ROOT, "origin/main"),
       ...stalePorts(run, ROOT, "origin/main", recordedOrigins()),
+      ...closingFindings("origin/main"),
     ];
     for (const f of found) out(`  ${f.check}: ${f.detail}`);
     if (found.length > 0) { out("PRECHECK FAIL: quick checks"); return 1; }

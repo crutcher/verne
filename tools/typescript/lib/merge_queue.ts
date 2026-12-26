@@ -13,6 +13,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hasMarkers, resolveText } from "./merge3.ts";
+import { ORDERED, ordered } from "../src/rowmerge.ts";
 
 /** Runs a command in a directory: its status and output. */
 export type Runner = (cmd: string[], cwd: string, input?: string) => { status: number; stdout: string; stderr: string };
@@ -147,6 +148,26 @@ export function patchId(run: Runner, cwd: string, sha: string): string {
 
 // ---- Picking
 
+/**
+ * After a pick, the row files that must stay in key order (`rowmerge.ts`'s `ORDERED`) put back in it,
+ * amending the pick: git places a row where its side had it, so a clean pick can leave two layers'
+ * codes out of order as well as a resolved one (B79).
+ */
+function reorderRows(run: Runner, cwd: string): string[] {
+  const notes: string[] = [];
+  const touched = git(run, cwd, "diff", "--name-only", "HEAD~1", "HEAD").split("\n").filter(f => f in ORDERED);
+  for (const f of touched) {
+    const path = join(cwd, f);
+    const text = readFileSync(path, "utf8"), want = ordered(f, text);
+    if (want === text) continue;
+    writeFileSync(path, want);
+    git(run, cwd, "add", f);
+    notes.push(`${f}: rows put back in order`);
+  }
+  if (notes.length > 0) git(run, cwd, "-c", "core.editor=true", "commit", "-q", "--amend", "--no-edit");
+  return notes;
+}
+
 export interface PickResult { picked: string[]; stoppedAt: string | null; notes: string[] }
 
 /**
@@ -161,6 +182,7 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
       const r = regenerateBuiltins(run, cwd, c, true);
       notes.push(...r.notes);
       if (!r.ok) return { picked, stoppedAt: c, notes };
+      notes.push(...reorderRows(run, cwd));
       picked.push(git(run, cwd, "rev-parse", "HEAD"));
       continue;
     }
@@ -192,6 +214,7 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
     if (!regen.ok) return { picked, stoppedAt: c, notes };
     const cont = run(["git", "-c", "core.editor=true", "cherry-pick", "--continue"], cwd);
     if (cont.status !== 0) return { picked, stoppedAt: c, notes: [...notes, cont.stderr.trim()] };
+    notes.push(...reorderRows(run, cwd));
     picked.push(git(run, cwd, "rev-parse", "HEAD"));
   }
   return { picked, stoppedAt: null, notes };
@@ -536,6 +559,38 @@ export function strayFiles(run: Runner, cwd: string, base: string): Finding[] {
 }
 
 export interface Finding { check: string; detail: string }
+
+// ---- Citations a landing closes (B77, B78)
+
+/**
+ * Citations that go stale when a batch lands. GitHub closes each PR's closing issues (`Closes #N`) as it
+ * merges, so a refusal code (`tests/refusals/registry.tsv`) or an unsupported program
+ * (`tests/conformance/unsupported/`, its `# Lifted by:` line) that then cites only closed issues fails
+ * `refusals.ts --check` or `unsupported.ts --check` on the next main, for every batch after it. R1503
+ * cited #2525, which #2601 closed in B78; `open_type_kinds.jl` cited #2585, which #2621 closed in B77.
+ *
+ * `closes` maps each of the batch's PRs to the issues it closes; `cites`, each citing row or file to its
+ * issues; `state`, the states of the issues the batch doesn't close (null when GitHub can't be asked:
+ * they count as open). A citation is reported when each issue it cites is closed after the landing and
+ * the batch closes at least one of them; one that was stale before is the static check's to report.
+ */
+export function closingCitations(closes: Map<number, number[]>, cites: [string, number[]][], state: Map<number, string> | null): Finding[] {
+  const by = new Map<number, number>();
+  for (const [pr, ns] of closes) for (const n of ns) by.set(n, pr);
+  const out: Finding[] = [];
+  for (const [what, ns] of cites) {
+    if (ns.length === 0 || !ns.some(n => by.has(n))) continue;
+    if (!ns.every(n => by.has(n) || state?.get(n) === "CLOSED")) continue;
+    const why = ns.filter(n => by.has(n)).map(n => `#${n} (closed by #${by.get(n)})`).join(", ");
+    out.push({
+      check: "citation the batch closes",
+      detail: `${what} cites ${ns.map(n => `#${n}`).join(", ")}, all closed once the batch lands: ${why}. ` +
+        "Cite the open issue that would lift it, in the layer that closes the issue, or lift the refusal",
+    });
+  }
+  return out;
+}
+
 
 // ---- Stale ports (#2015)
 

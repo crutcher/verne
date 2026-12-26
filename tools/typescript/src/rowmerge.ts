@@ -10,7 +10,8 @@
 // a conflict is resolved when, past the lines its three sides share at its start and end, the base
 // has nothing left, so each side only added lines. Then ours' lines stay, and theirs' follow, less
 // any line ours already has. A conflict where a side changed or removed a line is left as git
-// wrote it, for a person.
+// wrote it, for a person. A row file whose rows must stay in key order (`ORDERED`: the refusal
+// registry, by code) is sorted after a clean merge, since keeping both sides puts theirs after ours.
 //
 // `.gitattributes` gives the row files `merge=rows`. A clone runs this for them once `--install` has
 // set `merge.rows.driver` in its git config (shared by its worktrees); without that, git merges them
@@ -78,6 +79,33 @@ export function bothAdded(c: Conflict, dedupe = true): string[] | null {
         added.shift();
     }
     return [...prefix, ...ours, ...added, ...suffix];
+}
+
+/**
+ * Row files whose rows must stay in key order, by path: a merge that keeps both sides' rows puts theirs
+ * after ours, and git's own merge puts a row where its side had it, so two layers that each add codes
+ * can leave them out of order (B79: `refusals.ts --check` failed on R4520 after R4001). Each sorts the
+ * rows below its header by their first cell, a number, stably.
+ */
+export const ORDERED: Record<string, (text: string) => string> = {
+    "tests/refusals/registry.tsv": (text) => sortRows(text, 1),
+};
+
+/** `text`'s lines past the first `header`, sorted by their first tab-separated cell as a number; blank lines and a final newline kept. */
+export function sortRows(text: string, header: number): string {
+    const end = text.endsWith("\n");
+    const lines = (end ? text.slice(0, -1) : text).split("\n");
+    const rows = lines.slice(header).filter((l) => l.trim() !== "");
+    const key = (l: string) => Number(l.split("\t")[0]);
+    if (rows.some((l) => Number.isNaN(key(l)))) return text;
+    rows.sort((a, b) => key(a) - key(b));
+    return [...lines.slice(0, header), ...rows].join("\n") + (end ? "\n" : "");
+}
+
+/** `text` as the row file at `path` must be ordered: unchanged for a path that has no order. */
+export function ordered(path: string, text: string): string {
+    const f = ORDERED[path.replace(/^\.\//, "")];
+    return f ? f(text) : text;
 }
 
 /**
@@ -168,7 +196,7 @@ function main(argv: string[]): number {
     if (mode === "--driver" && rest.length >= 3) {
         const [base, ours, theirs] = rest as [string, string, string];
         const merged = mergeThree(base, ours, theirs);
-        writeFileSync(ours, merged.text);
+        writeFileSync(ours, merged.left === 0 && rest[3] ? ordered(rest[3], merged.text) : merged.text);
         if (merged.resolved > 0) {
             console.error(`rowmerge: ${rest[3] ?? ours}: kept both sides of ${merged.resolved} conflict(s)`);
         }
