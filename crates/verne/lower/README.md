@@ -753,6 +753,17 @@ decision, if it is kept, or else to the gaps, with its issue.
   left to do is those events before what it has left, so both evaluators hand on the same events, in
   order (`proofs/Heard.antt`). The test `hands_each_event_on` runs seven programs on both roots and
   checks that each event came by itself, the same as a whole run's, with the process left empty.
+- **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
+  top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
+  `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives
+  `Going::Includes(path, statement, r, p)`, and the host runs the file in process `p`, then goes on with
+  `resume(r, w, q)`, `w` the file's last value and `q` the process it left. Each step keeps what
+  `whole_in` (`specs/Run.antt`) says is left, an `Until`: the program's end, or the next `include` and what
+  follows it (`proofs/Loading.antt`), and `whole_of`, with the `include` run as any other statement, as
+  before. `put_back` hands a host that doesn't load the statement back. The test `includes_run_as_inlined`
+  serves six programs' files from memory on both roots, 1, 7 and 10^6 moves at a time: in Main, in a
+  module's body, nested, a file that throws, two on a line, and none in a `baremodule`; each does what the
+  program with the files' text in place of its `include`s does.
 - **Which statement stopped a run** (#360): `run::run_program_at` runs a program as `run_program`
   does and also gives the number of the top-level child whose statement stopped it (`a; b` on one
   line is one child), for `julia FILE`'s `in expression starting at FILE:LINE`; `lemmas/RunAt.antt`
