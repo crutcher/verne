@@ -21,10 +21,12 @@ function indexed_iterate(I, i)
   `generated.ts --check` fails while it is stale.
 
 **How it runs.** `cli::base_process` parses the text and runs it with `lower::base_source::run_base`: each
-statement expanded as Base's, a definition of Base's function renamed `Base.f`, its bodies' globals made
-Base's, Base sealed after it (lower's README, "Base's own source"). It is program code that eval runs: no
-axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. For now its statements
-may only add methods to functions Base already binds; Base's own helpers wait for modules (#2353).
+statement expanded as Base's, a definition of Base's function renamed `Base.f`, run in Base so its code's
+globals are Base's and a name it binds is Base's own, Base sealed after it (lower's README, "Base's own
+source"). It is program code that eval runs: no
+axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. Its statements may add
+methods to functions Base already binds, and bind Base's own helpers (`_findfirst_rec`), which Main sees
+only where Base exports the name.
 
 **When it is reached.** The host's builtins answer first. A builtin of Base's whose inner call meets a
 method of the program's (`first` of a program's iterator calls the program's `iterate`) refuses with

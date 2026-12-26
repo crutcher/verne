@@ -7,18 +7,19 @@
 -- - each top-level statement is first expanded as Base's (`in_base`, #2449), and a definition of a
 --   function Base binds is renamed by Base's path (`base_def`): `function first(itr)` lowers as
 --   `function Base.first(itr)` does, a method on `typeof(Base.first)` (#2064);
--- - the statements run from a new process with Base open to them (`pr.open_base`): eval lets Base's
---   own source define any method of a builtin's function, where a program may define only those #2064
---   allows;
--- - at the end (`seal`), each method body's globals are made Base's (`rehome_stmt`): `Main.iterate`
---   becomes `Base.iterate`, so that a program's own `iterate` in Main never stands for Base's. Base is
---   sealed at the current world (`pr.seal_base`): the entries before it are Base's.
+-- - the statements run from a new process with Base open to them (`pr.open_base`), in Base (module 1,
+--   #2065): eval lets Base's own source define any method of a builtin's function, where a program may
+--   define only those #2064 allows, and a name a statement binds (a helper such as `_findfirst_rec`) is
+--   Base's own (`Process.base_globals`);
+-- - each statement's code and bodies are made Base's as they lower (`Run.home`, by `Homes.home_ci`):
+--   `Main.iterate` becomes `Base.iterate`, so that a program's own `iterate` in Main never stands for
+--   Base's;
+-- - at the end (`seal`), Base is sealed at the current world (`pr.seal_base`): the entries before it are
+--   Base's; and the statements that follow run in Main.
 --
--- Base's source may only add methods to Base's functions, for now: a statement that binds a name in
--- Main, changes Main's naming state, writes anything, or leaves a body that assigns a global or declares
--- anything, is refused (`refused 10000`). Base's own new bindings (helpers such as `_findfirst_rec`) come
--- with a later layer, on #2353's modules. A line of statements separated by `;` (a `toplevel` within the
--- file's) isn't renamed; the prelude has none.
+-- A statement that binds a name in Main, changes Main's naming state, writes anything, or leaves a body
+-- that assigns a global or declares anything, is refused (`refused 10000`). A line of statements
+-- separated by `;` (a `toplevel` within the file's) isn't renamed; the prelude has none.
 from Prim.Native.Nat use ℕ, suc, zero
 from native.Bool use eqb, ltb
 from native.List use length
@@ -85,35 +86,7 @@ abbrev pub base_top : Expr → Expr
 base_top (e_app f x) = e_app (base_top f) (base_def (ds.in_base x))
 base_top other = other
 
--- ---- Base's globals in the bodies
-
--- An operand with Main's global made Base's.
-abbrev pub rehome_op : Operand → Operand
-rehome_op (global m n) = elim m [ | m_main ↦ global m_base n | m_base ↦ global m_base n | other ↦ global other n ]
-rehome_op other = other
-
--- An assignment's value, its operands rehomed.
-abbrev pub rehome_rhs : Rhs → Rhs
-rehome_rhs (rhs_call xs) = rhs_call (map rehome_op xs)
-rehome_rhs (rhs_atom x) = rhs_atom (rehome_op x)
-
--- A statement, its operands rehomed.
-abbrev pub rehome_stmt : Stmt → Stmt
-rehome_stmt (call xs) = call (map rehome_op xs)
-rehome_stmt (atom x) = atom (rehome_op x)
-rehome_stmt (assign t r) = assign t (rehome_rhs r)
-rehome_stmt (gotoifnot x k) = gotoifnot (rehome_op x) k
-rehome_stmt (ret x) = ret (rehome_op x)
-rehome_stmt (define_method f ts sps k) = define_method f (map rehome_op ts) (map rehome_op sps) k
-rehome_stmt (new_struct xs) = new_struct (map rehome_op xs)
-rehome_stmt (goto k) = goto k
-rehome_stmt unreachable = unreachable
-rehome_stmt (newvar k) = newvar k
-rehome_stmt (isdefined k) = isdefined k
-rehome_stmt latestworld = latestworld
-rehome_stmt (static_param k) = static_param k
--- A declaration or a foreign call, which `base_ok_stmt` refuses, so that no body runs one.
-rehome_stmt other = unreachable
+-- ---- What Base's source may do
 
 -- Whether a statement may stand in a body of Base's source: anything but an assignment of a global, a
 -- named function's method or declaration, any other declaration, and a foreign call.
@@ -139,19 +112,16 @@ abbrev pub bodies_ok : List CodeInfo → Bool
 bodies_ok [] = true
 bodies_ok (c ∷ cs) = base_ok (CodeInfo.code c) && bodies_ok cs
 
--- A body with its globals Base's.
-abbrev pub rehome_ci : CodeInfo → CodeInfo
-rehome_ci c = record c { code = map rehome_stmt (CodeInfo.code c) }
-
 -- ---- The run
 
--- A new process with Base open to its source.
+-- A new process with Base open to its source, its statements run in Base (module 1, #2065): what they
+-- bind is Base's own (`Process.base_globals`), and their code and bodies are made Base's (`Run.home`).
 abbrev pub opened : Process
-opened = record start { defs = open_base (Process.defs start) }
+opened = record start { defs = open_base (Process.defs start); current = 1 }
 
--- Base sealed at the current world.
+-- Base sealed at the current world, and the statements that follow run in Main.
 abbrev pub shut : Process → Process
-shut p = record p { defs = seal_base (Process.defs p) }
+shut p = record p { defs = seal_base (Process.defs p); current = 0 }
 
 -- Whether a run of Base's source left Main as it found it: its three module constants, its naming
 -- state new, nothing written; and every body Base's (`bodies_ok`).
@@ -159,16 +129,12 @@ abbrev pub kept : Process → Bool
 kept p = eqb (length (Process.globals p)) 3 && eqb (Gen.counter (Process.naming p)) 1 && eqb (length (Gen.reserved (Process.naming p))) 0
   && eqb (length (Process.trace p)) 0 && bodies_ok (prog_bodies (Process.bodies p))
 
--- The process after a run of Base's source that `kept` Main: its bodies' globals Base's, and Base sealed.
-abbrev pub sealed_process : Process → Process
-sealed_process p = record (shut p) { bodies = elim (Process.bodies p) [ | none ↦ none | some bs ↦ some (map rehome_ci bs) ] }
-
 -- How a run of Base's source ends: its value, if it ran and `kept` Main; its exception or lowering error;
 -- or refused (10000). Base is sealed whichever.
 abbrev pub seal : Ended × Process → Ended × Process
 seal r = elim r.0 [
   | ran o ↦ elim o [
-      | ok v ↦ cond (kept r.1) (ran (ok v), sealed_process r.1) (ran (thrown (refused 10000)), shut r.1)
+      | ok v ↦ cond (kept r.1) (ran (ok v), shut r.1) (ran (thrown (refused 10000)), shut r.1)
       | thrown y ↦ (ran (thrown y), shut r.1)
     ]
   | lowering_error x ↦ (lowering_error x, shut r.1)
