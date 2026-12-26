@@ -27,7 +27,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #2352: a module's type, `typeof(Main)`.
     Module,
     # #2585: a type variable's type, `typeof(TypeVar(:T))`, and a value a program calls.
-    TypeVar]
+    TypeVar,
+    # #1450: the integers and floats of any size, `Base.GMP`'s and `Base.MPFR`'s.
+    BigInt, BigFloat]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
@@ -97,16 +99,15 @@ function tn_module(tn)
 end
 
 # M9 (#1377): each type name's module, for the order of a union's members (`datatype_name_cmp` compares
-# modules first: `Union{Int64, UnitRange{Int64}}`'s members are `UnitRange{Int64}`, `Base`'s, then `Int64`,
-# `Core`'s). A declaration that is no instance is `Core`'s, as every builtin one is.
+# modules first, by their own names: `Union{Int64, UnitRange{Int64}}`'s members are `UnitRange{Int64}`,
+# `Base`'s, then `Int64`, `Core`'s). A declaration that is no instance has a module too (#1450: `BigInt`'s
+# is `GMP`, `BigFloat`'s `MPFR`; the others are `Core`'s), in `DECL_MODULES`.
 tmodule(T) = string(nameof(Base.unwrap_unionall(T).name.module))
-for T in TYPES
-    wrapper(T) == NO_WRAPPER && tmodule(T) != "Core" && error("$T isn't Core's: give declarations a module")
-end
-mnames = sort(unique([tmodule(t.wrapper) for t in TYPENAMES]))
+mnames = sort(unique([[tmodule(t.wrapper) for t in TYPENAMES]; [tmodule(T) for T in TYPES]]))
 mstarts = cumsum([0; length.(codeunits.(mnames))])[1:end-1]
 mbytes = isempty(mnames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in mnames])
 tmodules = [findfirst(==(tmodule(t.wrapper)), mnames) - 1 for t in TYPENAMES]
+dmodules = [findfirst(==(tmodule(T)), mnames) - 1 for T in TYPES]
 
 # M9 (#1227): each type name's own parameters, as its wrapper binds them (`T.name.wrapper`), for printing
 # a `UnionAll` (`show_typeparams` drops a trailing variable with the wrapper's own bounds). A bound is
@@ -272,8 +273,10 @@ table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [p
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
-println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`. Every declaration that is no instance is `Core`'s.")
+println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`.")
 table("TYPENAME_MODULES", tmodules); table("MODULE_NAMES", mbytes); table("MODULE_STARTS", mstarts); table("MODULE_LENS", length.(codeunits.(mnames)))
+println(io, "/// Declaration `i`'s module (#1450), `DECL_MODULES[i]`, indexing the same module names: what\n/// `datatype_name_cmp` reads of a declaration that is no instance (`GMP` for `BigInt`, `Core` for `Int64`).")
+table("DECL_MODULES", dmodules)
 println(io, "/// Declaration `i`'s type name's module (#1610), `NAME_MODULES[i]`, an index into `build_ids`' table, and\n/// `NAME_INITS[i]`, 1 when `jl_init_types` made the type name (its hash reads build id 0); `TYPENAME_NAME_MODULES[w]`\n/// and `TYPENAME_INITS[w]` are type name `w`'s.")
 table("NAME_MODULES", [tn_module(Base.typename(T)) for T in TYPES]); table("NAME_INITS", [tn_init(Base.typename(T)) for T in TYPES])
 table("TYPENAME_NAME_MODULES", tn_module.(TYPENAMES)); table("TYPENAME_INITS", tn_init.(TYPENAMES))

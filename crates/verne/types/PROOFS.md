@@ -202,7 +202,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.order-cmp_by` | `order::cmp_by` is `Order.cmp_by` over any `View`'s `view`: two parameters with fuel, two datatypes by `name_by`, two `UnionAll`s by their bodies, two values by `value_cmp` (#1759) | proved: `cmp_by` | `types.order-name_by`, `types.order-value_cmp` |
 | `types.order-closed_rank` | `order::closed_rank` is `Order.closed_rank`: a component's rank in `union_sort_cmp` | proved: `closed_rank` | |
 | `types.order-key_at` | `order::key_at` is `Order.key_at`: what a component compares by within its rank | proved: `key_at` | |
-| `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp`: `order_by` over Stage A's view (`ParamView`) | proved: `union_cmp` | `types.typename_module`, `types.order-name_by`, `types.order-closed_rank`, `types.order-key_at` |
+| `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp`: `order_by` over Stage A's view (`ParamView`) | proved: `union_cmp` | `types.typename_module`, `types.decl_module`, `types.order-name_by`, `types.order-closed_rank`, `types.order-key_at` |
 | `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |
 | `types.union_cmp-instances` | `union_cmp` orders instances of applied types as Julia 1.14's `union_sort_cmp`: by the type name's module and name, then the parameters (#1377) | checked: `instances_order_as_julia` | `types.union_cmp` |
 | `types.order-num_cmp` | `order::num_cmp` is `Order.num_cmp` | proved: `num_cmp` | |
@@ -219,7 +219,9 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.order-dt_param` | `order::dt_param` is `Order.dt_param` | proved: `dt_param` | |
 | `types.order-value_rank` | `order::value_rank` is `Order.value_rank` | proved: `value_rank` | |
 | `types.order-value_cmp` | `order::value_cmp` is `Order.value_cmp` | proved: `value_cmp` | |
-| `types.typename_module` | `typename_module` is `specs.typename_module`, a builtin type name's module from the generated tables | proved: `typename_module` | |
+| `types.typename_module` | `typename_module` is `specs.typename_module`, a builtin type name's module from the generated tables | proved: `typename_module` | `types.module_name` |
+| `types.module_name` | `module_name` is `specs.module_name`, module `m`'s name in the generated tables | proved: `module_name` | |
+| `types.decl_module` | `decl_module` is `specs.decl_module`, a builtin declaration's module (`GMP` for `BigInt`, #1450), `Core` past them | proved: `decl_module` | `types.module_name` |
 | `types.union_of` | `normal::union_of` is `specs/Normal.antt`'s `union_of` | proved: `union_of` | `types.is_subtype`, `types.union_cmp`, `types.normal-isort` |
 | `types.union_of-julia` | `union_of` gives Julia 1.14's normal forms (subsumption, order, `Vararg` merging) | checked: `normalizes_as_julia` | `types.union_of` |
 | `types.tuple_of` | `normal::tuple_of` is `specs/Normal.antt`'s `tuple_of` | proved: `tuple_of` | |
