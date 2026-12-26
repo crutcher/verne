@@ -132,6 +132,9 @@ const wrappers = new Map([
 ])
 
 function share(k:string,t:string) {
+  // The closed operator builds its eliminator before seeing either
+  // operand. Reuse that closure across separate invocations.
+  if (k == j("Verbs.◌>>=◌")) return "(Y.mark ("+t+"))"
   return k == j("Choice.choose") ? "(Y.three ("+t+"))" : t
 }
 
