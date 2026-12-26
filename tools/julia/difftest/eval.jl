@@ -241,8 +241,25 @@ function str(k, n, a1, a2, a3)
     shown * " " * (isempty(printed) ? "-" : bytes2hex(printed))
 end
 
+# `parse(T, s)` and `tryparse(T, s)` (#2612): `T` by its index in `PARSE_TYPES` (the driver's `parse_type`),
+# `s` as `str_arg` reads it; an `ArgumentError` or an `OverflowError` with its message in hex.
+const PARSE_TYPES = [Int64, Bool, UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128]
+
+function parse_line(t, k, a)
+    T = PARSE_TYPES[min(k, 10) + 1]
+    s = str_arg(a)
+    result = try
+        t == 0 ? parse(T, s) : tryparse(T, s)
+    catch e
+        e isa ArgumentError ? Symbol("ArgumentError:" * bytes2hex(codeunits(e.msg))) :
+            e isa OverflowError ? Symbol("OverflowError:" * bytes2hex(codeunits(e.msg))) : nameof(typeof(e))
+    end
+    result isa Symbol ? string(result) : show_value(result)
+end
+
 const OPS = Dict(
     "intr" => intr,
+    "parse" => parse_line,
     "call" => call,
     "seq" => seq,
     "str" => str,

@@ -1,0 +1,177 @@
+//! Julia 1.14's `parse(T, s)` and `tryparse(T, s)` of the fixed-width integer types and `Bool` (#2612,
+//! `specs/Parse.antt`), over numtext's `read_int` and `read_bool` (#2002), which follow rc1's
+//! `parseint_utf8` and `tryparse_internal(::Type{Bool}, …)`. A failure is `nothing` for `tryparse`, and
+//! for `parse` the exception rc1's `throw_parseint_error` throws, its message written from numtext's error
+//! and the string's `repr`. `Float64`, `BigInt` and the keyword `base` aren't read yet: refused.
+
+ghost { use Rattle.eval.specs.Parse as spec };
+ghost { from Rattle.base.specs use refused };
+
+use base::print;
+use base::values::{self, Exception, Outcome, TyRef, Value};
+use numtext::IntError;
+use numtext::ints::{read_bool, read_int};
+use syntax::messages::{repr_char, repr_invalid};
+use types::builtins::{BOOL, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use crate::text;
+
+/// A type handle's width and signedness (`spec.int_width`): Julia's fixed-width integer types, and `Bool`
+/// as width 1; width 0 for any other type.
+fn int_width(h: u32) -> (u32, bool)
+    ensures { result ≡ spec.int_width h }
+{
+    if h == INT64 {
+        (64, true)
+    } else if h == BOOL {
+        (1, false)
+    } else if h == UINT8 {
+        (8, false)
+    } else if h == INT8 {
+        (8, true)
+    } else if h == UINT16 {
+        (16, false)
+    } else if h == INT16 {
+        (16, true)
+    } else if h == UINT32 {
+        (32, false)
+    } else if h == INT32 {
+        (32, true)
+    } else if h == UINT64 {
+        (64, false)
+    } else if h == INT128 {
+        (128, true)
+    } else if h == UINT128 {
+        (128, false)
+    } else {
+        (0, false)
+    }
+}
+
+/// The type a call names first, as `int_width` gives it; width 0 for any value that isn't a type
+/// (`spec.width_of`).
+fn width_of(v: &Value) -> (u32, bool)
+    ensures { result ≡ spec.width_of v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => int_width(*h),
+        _ => (0, false),
+    }
+}
+
+/// A magnitude as a 128-bit two's complement word, negated when `neg` (`spec.word_of`).
+fn word_of(neg: bool, m: u128) -> u128
+    ensures { result ≡ spec.word_of neg m }
+{
+    if neg & (m != 0) {
+        u128::MAX - m + 1
+    } else {
+        m
+    }
+}
+
+/// `a` then `b` (`a ++ b`).
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ a.now ++ b.now }
+{
+    let mut out = a.to_vec();
+    out.extend_from_slice(b);
+    out
+}
+
+/// The character that starts at byte `i` of `t`, from 0 (Julia's index `i + 1`), as `repr` writes it
+/// (`spec.char_repr`); nothing past the end, which numtext never names.
+fn char_repr(t: &[u8], i: usize) -> Vec<u8>
+    ensures { result ≡ spec.char_repr t.now i }
+{
+    if i >= t.len() {
+        return Vec::new();
+    }
+    let (w, _) = text::iterate_in(t, i as u64 + 1);
+    let mut c: Vec<u8> = Vec::new();
+    print::print_char(&mut c, w);
+    repr_char(&c)
+}
+
+/// The message of rc1's error for `t` (`spec.int_message`).
+fn int_message(t: &[u8], e: IntError) -> Vec<u8>
+    ensures { result ≡ spec.int_message t.now e }
+{
+    match e {
+        IntError::Empty => b"input string is empty or only contains whitespace".to_vec(),
+        IntError::Premature => joined(b"premature end of integer: ", &repr_invalid(t)),
+        IntError::Overflow => joined(b"overflow parsing ", &repr_invalid(t)),
+        IntError::Extra => joined(b"extra characters after whitespace in ", &repr_invalid(t)),
+        IntError::Digit(b, i) => {
+            let mut m = b"invalid base ".to_vec();
+            print::push_decimal(&mut m, b);
+            m.extend_from_slice(b" digit ");
+            m.extend_from_slice(&char_repr(t, i));
+            m.extend_from_slice(b" in ");
+            m.extend_from_slice(&repr_invalid(t));
+            m
+        }
+        IntError::BoolEmpty => b"input string is empty".to_vec(),
+        IntError::BoolBlank => b"input string only contains whitespace".to_vec(),
+        IntError::NotBool => joined(b"invalid Bool representation: ", &repr_invalid(t)),
+    }
+}
+
+/// What `parse` throws for `t` (`spec.int_failure`): an `OverflowError` for a value past the type's
+/// range, an `ArgumentError` for any other failure.
+fn int_failure(t: &[u8], e: IntError) -> Exception
+    ensures { result ≡ spec.int_failure t.now e }
+{
+    match e {
+        IntError::Overflow => Exception::OverflowError(int_message(t, e)),
+        _ => Exception::ArgumentError(int_message(t, e)),
+    }
+}
+
+/// A failed read's outcome (`spec.failed`): `nothing` for `tryparse`, else rc1's exception.
+fn failed(tried: bool, t: &[u8], e: IntError) -> Outcome
+    ensures { result ≡ spec.failed tried t.now e }
+{
+    if tried {
+        Outcome::Ok(Value::Nothing)
+    } else {
+        Outcome::Thrown(int_failure(t, e))
+    }
+}
+
+/// `parse` (`tried` false) or `tryparse` (`tried` true) of `t` as the type of width `w` (1 for `Bool`)
+/// and signedness `s` (`spec.parse_of`).
+fn parse_of(tried: bool, w: u32, s: bool, t: &[u8]) -> Outcome
+    requires { (1 ≤ w) × (w ≤ 128) }
+    ensures { result ≡ spec.parse_of tried w s t.now }
+{
+    if w == 1 {
+        match read_bool(t, 0) {
+            Ok(b) => Outcome::Ok(Value::Bool(b)),
+            Err(e) => failed(tried, t, e),
+        }
+    } else {
+        match read_int(t, s, w, 0) {
+            Ok((neg, m)) => Outcome::Ok(values::of_typed(w, s, word_of(neg, m))),
+            Err(e) => failed(tried, t, e),
+        }
+    }
+}
+
+/// `parse(T, s)` (`tried` false) and `tryparse(T, s)` (`tried` true) (`spec.parse_call`): of a
+/// fixed-width integer type or `Bool`, and a `String` or `SubString`. Refused: any other type (`Float64`,
+/// #2612; `BigInt`, #1450), and any other second argument (a `Char`, rc1's digit `parse`).
+pub fn parse_call(tried: bool, vs: &[Value]) -> Outcome
+    ensures { result ≡ spec.parse_call tried vs.now }
+{
+    if vs.len() != 2 {
+        return Outcome::Thrown(Exception::Refused(4520));
+    }
+    let (w, s) = width_of(&vs[0]);
+    if (w == 0) | (w > 128) {
+        return Outcome::Thrown(Exception::Refused(4520));
+    }
+    match values::text_bytes(&vs[1]) {
+        Some(t) => parse_of(tried, w, s, t),
+        None => Outcome::Thrown(Exception::Refused(4521)),
+    }
+}
