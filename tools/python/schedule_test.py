@@ -927,6 +927,11 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(len(posted), 1)
         self.assertIn("| **all** | 2 |", posted[0])
         self.assertEqual(schedule.last_calibration([{"body": posted[0], "at": "t"}])[0]["hours"], 4)
+        # A later comment that quotes the mark in prose is skipped for the older real one.
+        quoted = {"body": "The mark is `<!-- calibration {...} -->`.\n<!-- calibration {...} -->", "at": "u"}
+        self.assertEqual(schedule.last_calibration([{"body": posted[0], "at": "t"}, quoted]),
+                         (schedule.last_calibration([{"body": posted[0], "at": "t"}])[0], "t"))
+        self.assertEqual(schedule.last_calibration([quoted]), (None, None))
         self.assertEqual(set(fake.placed().values()) - {None}, {"Iteration 1"})
         # The next run compares with this one.
         self.assertIn("- median hours: 4 -> 4 (+0%)", self.run_main("calibrate"))
