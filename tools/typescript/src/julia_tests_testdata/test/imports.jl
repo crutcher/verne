@@ -58,3 +58,8 @@ function usesmac()
     @test @same(5) == 5
 end
 usesmac()
+
+module DirHelper
+    include(joinpath(@__DIR__, "testhelpers", "Helper.jl"))
+end
+@test DirHelper.Helper.twice(4) == 8
