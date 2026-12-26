@@ -139,6 +139,7 @@ function share(k:string,t:string) {
   // The closed operator builds its eliminator before seeing either
   // operand. Reuse that closure across separate invocations.
   if (k == j("Verbs.◌>>=◌")) return "(Y.mark ("+t+"))"
+  if (k == j("Types.super_of")) return "(Y.two ("+t+"))"
   return k == j("Choice.choose") ? "(Y.three ("+t+"))" : t
 }
 
