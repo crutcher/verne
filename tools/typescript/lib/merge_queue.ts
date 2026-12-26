@@ -380,11 +380,14 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
     // false alarm when #1928 removed eval's function `foreign`) or a definition inside a `mutual` block.
     if (parsed.some(p => definedName(p.text.trimStart(), p.f) === name)) continue;
     // A file that binds the name itself (a local, a parameter, a closure's or a λ's argument) means its
-    // own; its lines aren't uses of the removed definition.
+    // own; its lines aren't uses of the removed definition. So does a Rattle file that imports an AnTT name
+    // of that spelling for its contracts, `ghost { from M use a, NAME }` (B83: #2750 removed base's Rattle
+    // `same_by`; types' fast.rt and gsearch.rt name facts' AnTT `same_by` in ensures).
     const binds = (f: string) => {
       const text = existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "";
       const b = f.endsWith(".rt")
-        ? new RegExp(`\\blet\\s+(?:mut\\s+)?${esc}\\b|[(,]\\s*(?:mut\\s+)?${esc}\\s*:|\\|[^|\\n]*\\b${esc}\\b[^|\\n]*\\||\\bfor\\s+${esc}\\b`)
+        ? new RegExp(`\\blet\\s+(?:mut\\s+)?${esc}\\b|[(,]\\s*(?:mut\\s+)?${esc}\\s*:|\\|[^|\\n]*\\b${esc}\\b[^|\\n]*\\||\\bfor\\s+${esc}\\b`
+          + `|\\bghost\\s*\\{\\s*from\\s+[\\w.]+\\s+use\\s+[^}]*(?<![\\w'\\-])${esc}(?![\\w'\\-])`)
         : new RegExp(`\\blet\\s+${esc}(?![\\w'\\-])|\\(${esc}\\s*:|λ[^.\\n]*(?<![\\w'\\-])${esc}(?![\\w'\\-])`);
       return b.test(text);
     };

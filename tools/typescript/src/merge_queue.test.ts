@@ -68,6 +68,19 @@ test("a name one layer removes and another still uses (B31's closed_of)", () => 
   expect(removedButUsed(run, work, "origin/main")).toEqual([]);
 });
 
+test("a removed Rattle name that a Rattle file imports from AnTT for its contracts is not used (B83's same_by)", () => {
+  const { work, commit } = fixture();
+  commit("v.rt", "fn same_by(a: u64, b: u64) -> bool { a == b }\nfn eq(a: u64) -> bool { same_by(a, a) }\n", "define");
+  commit("f.rt", "ghost { from Rattle.facts.specs.Lemmas.Lists use all_of, same_by };\nfn g(xs: &[u64]) -> bool\n    ensures { result ≡ same_by eq xs xs }\n{ true }\n", "a contract names the AnTT one");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("v.rt", "fn eq(a: u64) -> bool { a == a }\n", "a layer removes the Rattle one");
+  expect(removedButUsed(run, work, "origin/main")).toEqual([]);
+  // a Rattle file with no such import still counts
+  commit("h.rt", "fn h() -> bool { same_by(1, 1) }\n", "a real use");
+  expect(removedButUsed(run, work, "origin/main").map(f => f.detail)).toEqual(["`same_by`: h.rt:1:fn h() -> bool { same_by(1, 1) }"]);
+});
+
 test("a removed name that is another module's constructor is not used (B57's foreign)", () => {
   const { work, commit } = fixture();
   commit("e.antt", "pub foreign : ℕ → Bool\nforeign n = true\n", "define");
