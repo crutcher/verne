@@ -296,6 +296,58 @@ export function genLowerRunProgram(c: Choices): bigint {
   return genM5RunProgram(c);
 }
 
+/**
+ * Indexed assignment (#2090, #2457): two instances of a mutable struct whose `getindex`, `setindex!`,
+ * `firstindex` and `lastindex` print what they are given (one index, several, and the dimension asked);
+ * then up to five statements, at top level or in a function of the two, each `a[I…] = v`, `a[I…] op= v`,
+ * a chain `a[I…] = b[J…] = v` or `a[I…] = x = v` (`x` printed), or `r = (a[I…] op= v)`. The object
+ * is a name or a call that prints; an index a literal, a name, a call that prints, `end` or `begin`
+ * (sometimes less one), or a splat of a tuple, named or printed. A value is a literal, a name, a call
+ * that prints, or another instance's index read. JuliaLowering's order shows in what is printed.
+ * Each program adds four methods to Base's functions in the oracle's one process: cheap for a run (500
+ * cases in about 4 s), but a case that differs is shrunk through many more programs, and Julia then
+ * grew past 5 GB in 20 minutes (#2090), so look for differences under `tools/shell/probe.sh --mem`.
+ */
+export function genIndexRunProgram(c: Choices): bigint {
+  const lit = () => String(1n + c.draw(2));
+  const obj = () => ix(["g", "h", "p(g)", "p(h)"], c.draw(3));
+  const index = (): string =>
+    ix([lit(), "i", `p(${lit()})`, "end", "begin", "end - 1", "s...", "p(s)...", `(${lit()},)...`], c.draw(8));
+  const indices = () => joined(1n + c.draw(2), ", ", index);
+  const value = (): string => ix([lit(), "i", `p(${lit()})`, `${ix(["g", "h"], c.draw(1))}[${lit()}]`], c.draw(3));
+  const op = () => ix(["+=", "-=", "*="], c.draw(2));
+  const stmt = (): string => {
+    const k = c.draw(4);
+    if (k === 0n) return `${obj()}[${indices()}] = ${value()}`;
+    if (k === 1n) return `${obj()}[${indices()}] ${op()} ${value()}`;
+    if (k === 2n) {
+      const inner = c.draw(1) === 0n ? `${obj()}[${indices()}]` : "x";
+      const last = c.draw(3) === 0n ? `${obj()}[${indices()}] ${op()} ${value()}` : value();
+      return `${obj()}[${indices()}] = ${inner} = ${last}${inner === "x" ? "\nprintln(x)" : ""}`;
+    }
+    // `r = (a[I…] = v)` is a chain whose first left side is a name, which Verne still nests (#2090): 1.14
+    // evaluates `v` first of all, so where `I` holds `end`, `begin` or a splat (whose other indices are
+    // then bound before `v`), the order differs. So `=` here takes none of those; `+=` isn't a chain.
+    const update = c.draw(1) === 1n;
+    const plain = () => joined(1n + c.draw(1), ", ", () => ix([lit(), "i", `p(${lit()})`, "s..."], c.draw(update ? 3 : 2)));
+    return `r = (${obj()}[${plain()}] ${update ? "+=" : "="} ${value()})\nprintln(r)`;
+  };
+  const stmts = joined(1n + c.draw(4), "\n", stmt);
+  const head = [
+    "mutable struct G\n    x::Int\nend",
+    "Base.getindex(g::G, i...) = (println(\"get \", i); g.x)",
+    "Base.setindex!(g::G, v, i...) = (println(\"set \", v, \" \", i); g.x = v; g)",
+    "Base.firstindex(g::G) = (println(\"first\"); 1)",
+    "Base.firstindex(g::G, d) = (println(\"first \", d); 1)",
+    "Base.lastindex(g::G) = (println(\"last\"); 3)",
+    "Base.lastindex(g::G, d) = (println(\"last \", d); 2)",
+    "p(v) = (println(\"p \", v); v)",
+    "g = G(1)\nh = G(2)\ns = (1, 2)\ni = 2\nx = 0",
+  ].join("\n");
+  const body = c.draw(2) === 0n ? `function f(g, h)\n${stmts}\n(g, h)\nend\nprintln(f(g, h))` : stmts;
+  return textInt(`${head}\n${body}\nprintln(g, h)\n`);
+}
+
 /** Which of x, y, z and i are globals before the TLE, as a bitmask (#334). */
 export const genScopeKnown: Generator = (c) => c.draw(15);
 
@@ -350,6 +402,7 @@ export const GENERATORS: Record<string, Generator> = {
   scopetle: genScopeTle,
   typerun: genTypeRunProgram,
   lowerrun: genLowerRunProgram,
+  indexrun: genIndexRunProgram,
 };
 
 export const CRATE: Crate = {
@@ -357,6 +410,8 @@ export const CRATE: Crate = {
   binary: `bazel-bin/${cratePath("lower")}/driver/lower_driver_unproved`,
   ops: {
     scopes: ["scopeknown", "scopetle"],
+    // Indexed assignment's programs (#2090), run as `run` runs them.
+    irun: ["indexrun"],
     run: ["lowerrun"],
     // The same programs run by the machine (#921): the other evaluator, which agrees.
     mrun: ["lowerrun"],
