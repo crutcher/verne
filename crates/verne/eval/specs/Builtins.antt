@@ -7,7 +7,7 @@ from native.Bool use eqb, leb, ltb
 from Rattle.types.types use build_ids-MODULE_BASE, build_ids-MODULE_CORE
 from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-SYMBOL, builtins-BUILTIN,
     builtins-UNSIGNED, builtins-SIGNED, builtins-UINT8, builtins-INT8, builtins-UINT16, builtins-INT16, builtins-UINT32, builtins-INT32, builtins-UINT64, builtins-INT128, builtins-UINT128, builtins-TYPEVAR, builtins-UNIONALL,
-    builtins-FLOAT16, builtins-FLOAT32, builtins-INTEGER, builtins-STRING
+    builtins-FLOAT16, builtins-FLOAT32, builtins-INTEGER, builtins-STRING, builtins-BIGINT, builtins-BIGFLOAT
 from Rattle.types.specs.Typeof use function_decl
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -29,7 +29,8 @@ from RattleIeee.Bits use of_bits
 from RattleIeee.Float use binary64
 from Prim.Native.Nat use ◌^◌, ◌/◌, ◌%◌, ◌*◌
 use Rattle.base.specs.Print as p
-from RattleIntegers.Integer use ℤ, pos, neg_ℤ, eqb_ℤ
+from RattleIntegers.Integer use ℤ, pos, neg_ℤ, eqb_ℤ, ltb_ℤ, magnitude, floor_div, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌
+from Rattle.bigint.types use Division, Truncate, Floor, Ceiling
 use Rattle.bigint.specs as bi
 -- Julia's `repr` of a string and of a character (#744), as `syntax`'s error messages already write them.
 from Rattle.syntax.specs.Validate use repr_invalid, repr_char
@@ -166,9 +167,10 @@ kind_op h = cond (eqb h builtins-UINT8) ops.OP_UINT8 (cond (eqb h builtins-INT8)
   cond (eqb h builtins-UINT64) ops.OP_UINT64 (cond (eqb h builtins-INT128) ops.OP_INT128 (cond (eqb h builtins-UINT128) ops.OP_UINT128 0))))))))
 
 -- The operation that `TypeVar`'s and `UnionAll`'s values run (#2585), as lowering's `Core.TypeVar` callee runs
--- it (`Params.where_op`); else `kind_op`'s.
+-- it (`Params.where_op`); `BigInt`'s (#1450); else `kind_op`'s.
 abbrev pub where_type_op : ℕ → ℕ
-where_type_op h = cond (eqb h builtins-TYPEVAR) ops.OP_TYPEVAR (cond (eqb h builtins-UNIONALL) ops.OP_UNIONALL (kind_op h))
+where_type_op h = cond (eqb h builtins-TYPEVAR) ops.OP_TYPEVAR (cond (eqb h builtins-UNIONALL) ops.OP_UNIONALL
+  (cond (eqb h builtins-BIGINT) ops.OP_BIGINT (kind_op h)))
 
 -- The operation behind a value a call can run (#667): a builtin's function (667b), or a type that
 -- converts, `Float64`, `Int64` (also `Int`) and `Bool` (667c-1), or an intrinsic's value (#1607); 0 for
@@ -285,6 +287,110 @@ abbrev pub big_equal : Value → Value → Bool
 big_equal a b = elim (as_big a) [
   | some x ↦ elim (as_big b) [ | some y ↦ eqb_ℤ x y | none ↦ big_float_eq x b ]
   | none ↦ elim (as_big b) [ | some y ↦ big_float_eq y a | none ↦ false ]
+]
+
+-- ---- `BigInt` arithmetic (#1450, layer 3), on the integers themselves (bigint's contracts)
+
+abbrev pub big_value : ℤ → Outcome
+big_value x = ok (bigint x)
+
+-- How `÷` (4), `%` (5), `mod` (6), `fld` (7) and `cld` (8) round: `div` and `rem` toward zero, `cld` up,
+-- `fld` and `mod` down.
+abbrev pub big_division : ℕ → Division
+big_division o = cond (eqb o 4 || eqb o 5) Truncate (cond (eqb o 8) Ceiling Floor)
+
+-- A division of two integers, one a `BigInt` (gmp.jl's `div`, `rem`, `mod`, `fld`, `cld`): `rem` and `mod`
+-- give the remainder, the rest the quotient; by 0 Julia's `DivideError`.
+abbrev pub big_divs : ℕ → ℤ → ℤ → Outcome
+big_divs o x y = cond (eqb_ℤ y (pos 0)) (thrown divide_error)
+  (big_value (cond (eqb o 5 || eqb o 6) (bi.remainder_by (big_division o) x y) (bi.quotient_by (big_division o) x y)))
+
+-- A count's magnitude for a right shift: past 2^64 - 1 bits, as many as that (every bit of a `BigInt` is
+-- out by then, so the result is the same: 0, or -1 for a negative one).
+abbrev pub right_count : ℕ → ℕ
+right_count m = cond (ltb m (2 ^ 64)) m (2 ^ 64 - 1)
+
+-- `x << c` (`left`) or `x >> c` and `x >>> c` of a `BigInt` by a count of any integer type (int.jl's
+-- `<<(x::Integer, c::Integer)`: a negative count shifts the other way; `>>>` of a `BigInt` is `>>`). A left
+-- shift by 2^24 bits or more is refused (1453): rc1 allocates the result, or runs out of memory.
+abbrev pub big_shift : Bool → ℤ → ℤ → Outcome
+big_shift left x c = cond (cond left (not (ltb_ℤ c (pos 0))) (ltb_ℤ c (pos 0)))
+  (cond (ltb (magnitude c) (2 ^ 24)) (big_value (x *ℤ pos (2 ^ magnitude c))) (thrown (refused 1453)))
+  (big_value (floor_div x (2 ^ right_count (magnitude c))))
+
+-- Two integers, one a `BigInt`, promoted to `BigInt` as rc1's `promote_rule(::Type{BigInt}, ::Type{<:Integer})`
+-- does: `+ - *`, `& | ⊻` on two's complement, the divisions, the shifts and the comparisons, exact. `/` gives a
+-- `BigFloat`, which isn't a value yet (1452). `~` of two has no method.
+abbrev pub big_ints : ℕ → List ℕ → ℤ → ℤ → Outcome
+big_ints o name x y =
+  cond (eqb o 1) (big_value (x +ℤ y)) (
+  cond (eqb o 2) (big_value (x -ℤ y)) (
+  cond (eqb o 3) (big_value (x *ℤ y)) (
+  cond (eqb o 9) (big_value (bi.int_and x y)) (
+  cond (eqb o 10) (big_value (bi.int_or x y)) (
+  cond (eqb o 11) (big_value (bi.int_xor x y)) (
+  cond (leb 4 o && leb o 8) (big_divs o x y) (
+  cond (leb 12 o && leb o 14) (big_shift (eqb o 12) x y) (
+  cond (eqb o 17) (ok (bool (ltb_ℤ x y))) (
+  cond (eqb o 18) (ok (bool (not (ltb_ℤ y x)))) (
+  cond (eqb o 19) (ok (bool (ltb_ℤ y x))) (
+  cond (eqb o 20) (ok (bool (not (ltb_ℤ x y)))) (
+  cond (eqb o 27) (thrown (refused 1452)) (thrown (method_error name []))))))))))))))
+
+-- Comparison `e` (17 `<`, 18 `<=`, 19 `>`, 20 `>=`) of an integer and a float, from `bi.cmp_float`'s sign.
+abbrev pub big_float_cmp : ℕ → ℤ → Bool
+big_float_cmp e s = cond (eqb e 17) (ltb_ℤ s (pos 0)) (cond (eqb e 18) (not (ltb_ℤ (pos 0) s))
+  (cond (eqb e 19) (ltb_ℤ (pos 0) s) (not (ltb_ℤ s (pos 0)))))
+
+-- The comparison seen from the other side: `<` for `>`, `<=` for `>=`.
+abbrev pub flip_cmp : ℕ → ℕ
+flip_cmp o = cond (leb o 18) (o + 2) (o - 2)
+
+-- A `BigInt` `x` and a float `y`, the float on the left when `swapped`. A comparison is exact, with no
+-- rounding of `x` (gmp.jl's `cmp(::BigInt, ::CdoubleMax)`), and false for a NaN. Arithmetic gives a
+-- `BigFloat`, which isn't a value yet (1452).
+abbrev pub big_float_op : ℕ → ℤ → Float → Bool → Outcome
+big_float_op o x y swapped = cond (leb 17 o && leb o 20)
+  (ok (bool (f.feq y y && big_float_cmp (cond swapped (flip_cmp o) o) (bi.cmp_float x y))))
+  (thrown (refused 1452))
+
+-- Two values, at least one a `BigInt`: two integers by `big_ints`, but a shift of an integer by a `BigInt`
+-- count is refused (rc1's result has the shifted integer's type); a `BigInt` and a float by
+-- `big_float_op`; anything else refused (1450: Julia's `MethodError` lists candidates Verne doesn't have).
+abbrev pub bigs : ℕ → List ℕ → Value → Value → Outcome
+bigs o name a b = elim (as_big a) [
+  | some x ↦ elim (as_big b) [
+      | some y ↦ cond (leb 12 o && leb o 14 && not (is_big a)) (thrown (refused 1450)) (big_ints o name x y)
+      | none ↦ elim b [ | float y ↦ big_float_op o x y false | other ↦ thrown (refused 1450) ]
+    ]
+  | none ↦ elim (as_big b) [
+      | some y ↦ elim a [ | float x ↦ big_float_op o y x true | other ↦ thrown (refused 1450) ]
+      | none ↦ thrown (refused 1450)
+    ]
+]
+
+-- One `BigInt`: `+`, `*`, `&`, `|` and `⊻` give it back, `-` negates it and `~` is its two's complement
+-- `not`; a comparison of one argument is a function, refused as `unary` refuses it of other numbers; anything
+-- else has no method, as of other numbers.
+abbrev pub big_unary : ℕ → List ℕ → ℤ → Outcome
+big_unary o name x =
+  cond (eqb o 1 || eqb o 3 || eqb o 9 || eqb o 10 || eqb o 11) (big_value x) (
+  cond (eqb o 2) (big_value (neg_ℤ x)) (
+  cond (eqb o 24) (big_value (bi.int_not x)) (
+  cond (leb 15 o && leb o 20) (thrown (refused 1450)) (thrown (method_error name [])))))
+
+-- `big(x)` and `BigInt(x)` of one value (gmp.jl): of an integer of any type or a `Bool`, its `BigInt`;
+-- `BigInt` of a float, its value if it is whole, else Julia's `InexactError`; `big` of a float is a
+-- `BigFloat`, which isn't a value yet (1452); of anything else, Julia's `MethodError` lists candidates
+-- Verne doesn't have (1454).
+abbrev pub big_of : ℕ → Value → Outcome
+big_of o a = elim (as_big a) [
+  | some x ↦ big_value x
+  | none ↦ elim a [
+      | float y ↦ cond (ops.is_big o) (thrown (refused 1452))
+          (elim (bi.exact_int y) [ | some x ↦ big_value x | none ↦ thrown (inexact_error (bytes "BigInt") (float y)) ])
+      | other ↦ thrown (refused 1454)
+    ]
 ]
 
 -- `==` of values that aren't both tuples: numbers by their value, exactly with a float, anything
@@ -558,10 +664,11 @@ binary o name a b =
   cond (eqb o 16) (ok (bool (not (equal a b)))) (
   cond (eqb o 21) (ok (bool (identical a b))) (
   cond (eqb o 22) (ok (bool (not (identical a b)))) (
+  cond (is_big a || is_big b) (bigs o name a b) (
   cond ((eqb o 1 || eqb o 2 || eqb o 3) && (is_range a || is_range b)) (thrown unsupported) (
   cond (leb 17 o && leb o 20 && (is_seq a || is_seq b)) (ordered o a b)
     (cond (is_fixed a || is_fixed b) (fixeds o name a b)
-      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b))))))))))
+      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))))))))
 
 -- A conversion of one value (28 `Float64`, 29 `Int64`, 30 `Bool`): exact, or `InexactError`; `nothing`
 -- is a `MethodError`.
@@ -635,7 +742,10 @@ egal_arity few = arity_thrown (bytes "===") few 2
 -- `!` and `~` negate. A comparison of one argument is a function, which isn't supported, and `===`
 -- of one is Julia's `ArgumentError` (`egal_arity`).
 abbrev pub unary : ℕ → List ℕ → Value → Outcome
-unary o name a = cond (eqb o 21) (egal_arity true) (cond (is_fixed a) (fixed_unary o name a) (
+unary o name (bigint x) = cond (eqb o 21) (egal_arity true) (cond (ops.is_big o || ops.is_bigint o) (big_of o (bigint x))
+  (big_unary o name x))
+unary o name a = cond (eqb o 21) (egal_arity true) (cond (ops.is_big o || ops.is_bigint o) (big_of o a) (
+  cond (is_fixed a) (fixed_unary o name a) (
   cond (eqb o 1) (elim (as_int a) [ | some x ↦ ok (int x) | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
   cond (eqb o 2) (elim (as_int a) [ | some x ↦ ok (int (i.neg x)) | none ↦ elim a [ | float x ↦ ok (float (f.fneg x)) | other ↦ thrown (method_error name []) ] ]) (
   cond (eqb o 3) (elim (as_int a) [ | some x ↦ ok a | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
@@ -643,7 +753,7 @@ unary o name a = cond (eqb o 21) (egal_arity true) (cond (is_fixed a) (fixed_una
   cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | function d n ↦ thrown unsupported | other ↦ thrown (method_error name []) ]) (
   cond (eqb o 24) (elim a [ | bool b ↦ ok (bool (not b)) | int w ↦ ok (int (i.bnot w)) | other ↦ thrown (method_error name []) ]) (
   cond (leb 28 o && leb o 30) (convert o name a) (
-  cond (leb 15 o && leb o 20) (thrown unsupported) (thrown (method_error name [])))))))))))
+  cond (leb 15 o && leb o 20) (thrown unsupported) (thrown (method_error name []))))))))))))
 
 -- The method Julia reports a `MethodError` from, for a call of operation `o` on `vs`: its function under
 -- the name Julia prints (`canon`, so `÷`'s is `div`), or where Julia's generic method calls another that
@@ -1949,7 +2059,8 @@ unreal other = false
 -- seeded type, Julia's `MethodError`.
 abbrev pub no_bound : List ℕ → ℕ → Outcome
 no_bound name h = cond (eqb h builtins-FLOAT16 || eqb h builtins-FLOAT32) (thrown (refused 1002))
-  (cond (leb builtins-COUNT h) (thrown (refused 1003)) (thrown (method_error name [])))
+  (cond (eqb h builtins-BIGINT || eqb h builtins-BIGFLOAT) (thrown (refused 1455))
+    (cond (leb builtins-COUNT h) (thrown (refused 1003)) (thrown (method_error name []))))
 
 abbrev pub or_else : Option Value → Outcome → Outcome
 or_else (some v) e = ok v
@@ -2196,15 +2307,36 @@ abbrev pub both_hold : ℕ → List Value → Bool
 both_hold k (a ∷ c ∷ []) = leb k (big_hold c) && leb k (big_hold a)
 both_hold k other = false
 
--- What a call on `BigInt`s refuses (#1450), 0 for none: 1450 for an operation that doesn't read one yet
--- (one that moves a tuple's elements takes them, but not a `BigInt` among its first three arguments);
--- 1451 for `===` or `!==` of two values that both hold one, and `==` or `!=` of two that both hold one
--- under an instance, since a `BigInt` is a mutable object whose identity Verne's values don't carry yet.
+-- The operations that compute with a `BigInt` (layer 3): `+ - *`, the divisions, `& | ⊻`, the shifts, the
+-- comparisons, `~` and `/` (which `bigs` refuses until `BigFloat`).
+abbrev pub big_arith : ℕ → Bool
+big_arith o = (leb 1 o && leb o 14) || (leb 17 o && leb o 20) || eqb o 24 || eqb o 27
+
+-- A value that holds a `BigInt` inside a tuple or an instance, not as itself.
+abbrev pub nested_hold : Value → Bool
+nested_hold (bigint x) = false
+nested_hold other = ltb 0 (big_hold other)
+
+abbrev pub nested_in : List Value → Bool
+nested_in [] = false
+nested_in (v ∷ vs) = nested_hold v || nested_in vs
+
+abbrev pub one_arg : List Value → Bool
+one_arg (v ∷ []) = true
+one_arg other = false
+
+-- What a call on `BigInt`s refuses (#1450), 0 for none: 1454 for `big` or `BigInt` of no argument or of
+-- several, whose `MethodError` lists candidates Verne doesn't have (`BigInt()` is 0 in rc1, by a keyword
+-- method); 1450 for an operation that doesn't read one yet (one that moves a tuple's elements takes them,
+-- but not a `BigInt` among its first three arguments; the arithmetic takes them, but not inside a tuple or
+-- an instance); 1451 for `===` or `!==` of two values that both hold one, and `==` or `!=` of two that both
+-- hold one under an instance, since a `BigInt` is a mutable object whose identity Verne's values don't
+-- carry yet.
 abbrev pub big_refusal : ℕ → List Value → ℕ
-big_refusal o vs = cond (big_reads o)
+big_refusal o vs = cond (ops.is_big o || ops.is_bigint o) (cond (one_arg vs) 0 1454) (cond (big_reads o)
   (cond (((eqb o 21 || eqb o 22) && both_hold 1 vs) || ((eqb o 15 || eqb o 16) && both_hold 2 vs)) 1451 0)
   (cond (big_moves o) (cond (eqb (kind0 vs) 6 || eqb (kind1 vs) 6 || eqb (kind2 vs) 6) 1450 0)
-    (cond (ltb 0 (holds_in vs)) 1450 0))
+    (cond (ltb 0 (holds_in vs)) (cond (big_arith o && not (nested_in vs)) 0 1450) 0)))
 
 -- Whether no argument is a range.
 abbrev pub no_range : List Value → Bool
@@ -2234,9 +2366,10 @@ kind_refusing o vs =
 abbrev pub refusing : List ℕ → List Value → Bool
 refusing name vs = kind_refusing (op_of name) vs || print_refusing name vs || text_refusing name vs
 
--- Whether a call on `BigInt`s is refused, with code 1450 or 1451 (#1450).
+-- Whether a call on `BigInt`s is refused, with code 1450, 1451 or 1454 (#1450).
 abbrev pub big_refused : List ℕ → List Value → Bool
 big_refused name vs = eqb (big_refusal (op_of name) vs) 1450 || eqb (big_refusal (op_of name) vs) 1451
+  || eqb (big_refusal (op_of name) vs) 1454
 
 abbrev pub call_plain : List ℕ → List Value → Outcome
 call_plain name vs = cond (refusing name vs) (thrown unsupported)

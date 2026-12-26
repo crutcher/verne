@@ -6,7 +6,7 @@ use base::int64;
 use base::int_power;
 use base::ints;
 use base::print;
-use bigint::BigInt;
+use bigint::{BigInt, Division};
 use nat::Nat;
 use base::values::{self, same as identical, string, Exception, Outcome, TyRef, Value};
 use syntax::messages::{repr_char, repr_invalid};
@@ -17,7 +17,7 @@ use crate::chars;
 use crate::classes;
 use crate::parse;
 use crate::candidates;
-use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32, INTEGER, STRING};
+use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32, INTEGER, STRING, BIGINT, BIGFLOAT};
 use types::type_of::declare_function;
 use types::build_ids::{MODULE_BASE, MODULE_CORE};
 use types::{Decl, NO_WRAPPER};
@@ -200,7 +200,8 @@ pub fn core_type_of(x: &[u8]) -> Option<Value>
     }
 }
 
-/// The operation that `TypeVar`'s and `UnionAll`'s values run (`b.where_type_op`, #2585); else `kind_op`'s.
+/// The operation that `TypeVar`'s and `UnionAll`'s values run (`b.where_type_op`, #2585); `BigInt`'s (#1450);
+/// else `kind_op`'s.
 fn where_type_op(h: u32) -> u64
     ensures { result ≡ b.where_type_op h }
 {
@@ -208,6 +209,8 @@ fn where_type_op(h: u32) -> u64
         ops::OP_TYPEVAR
     } else if h == UNIONALL {
         ops::OP_UNIONALL
+    } else if h == BIGINT {
+        ops::OP_BIGINT
     } else {
         kind_op(h)
     }
@@ -689,6 +692,213 @@ fn big_equal(a: &Value, c: &Value) -> bool
         None => match as_big(c) {
             Some(y) => big_float_eq(&y, a),
             None => false,
+        },
+    }
+}
+
+// ---- `BigInt` arithmetic (#1450, layer 3): bigint's operations, called by their contracts
+
+/// A `BigInt` result (`b.big_value`).
+fn big_value(x: BigInt) -> Outcome
+    ensures { result ≡ b.big_value x }
+{
+    Outcome::Ok(Value::BigInt(Box::new(x)))
+}
+
+/// How a division `o` rounds (`b.big_division`).
+fn division_of(o: u64) -> Division
+    ensures { result ≡ b.big_division o }
+{
+    if (o == 4) | (o == 5) {
+        Division::Truncate
+    } else if o == 8 {
+        Division::Ceiling
+    } else {
+        Division::Floor
+    }
+}
+
+/// `÷`, `%`, `mod`, `fld` or `cld` of two integers, one a `BigInt` (`b.big_divs`).
+fn big_divs(o: u64, x: &BigInt, y: &BigInt) -> Outcome
+    ensures { result ≡ b.big_divs o x.now y.now }
+{
+    if y.is_zero() {
+        return Outcome::Thrown(Exception::DivideError);
+    }
+    let (q, r) = x.divide(y, division_of(o));
+    if (o == 5) | (o == 6) {
+        big_value(r)
+    } else {
+        big_value(q)
+    }
+}
+
+/// A shift of a `BigInt` by a count of any integer type, `<<` if `left` (`b.big_shift`): a negative count
+/// shifts the other way; a left shift by 2^24 bits or more is refused.
+fn big_shift(left: bool, x: &BigInt, c: &BigInt) -> Outcome
+    ensures { result ≡ b.big_shift left x.now c.now }
+{
+    let up = if left { !c.is_negative() } else { c.is_negative() };
+    let m = c.magnitude();
+    if up {
+        match m.to_u64() {
+            Some(k) => {
+                if k < 16777216 {
+                    big_value(x.shl(k))
+                } else {
+                    Outcome::Thrown(Exception::Refused(1453))
+                }
+            }
+            None => Outcome::Thrown(Exception::Refused(1453)),
+        }
+    } else {
+        match m.to_u64() {
+            Some(k) => big_value(x.shr(k)),
+            None => big_value(x.shr(18446744073709551615)),
+        }
+    }
+}
+
+/// Two integers, one a `BigInt`, promoted to `BigInt` (`b.big_ints`).
+fn big_ints(o: u64, name: &[u8], x: &BigInt, y: &BigInt) -> Outcome
+    ensures { result ≡ b.big_ints o name.now x.now y.now }
+{
+    if o == 1 {
+        big_value(x.add(y))
+    } else if o == 2 {
+        big_value(x.sub(y))
+    } else if o == 3 {
+        big_value(x.mul(y))
+    } else if o == 9 {
+        big_value(x.and(y))
+    } else if o == 10 {
+        big_value(x.or(y))
+    } else if o == 11 {
+        big_value(x.xor(y))
+    } else if (4 <= o) & (o <= 8) {
+        big_divs(o, x, y)
+    } else if (12 <= o) & (o <= 14) {
+        big_shift(o == 12, x, y)
+    } else if o == 17 {
+        Outcome::Ok(Value::Bool(x.less(y)))
+    } else if o == 18 {
+        Outcome::Ok(Value::Bool(!y.less(x)))
+    } else if o == 19 {
+        Outcome::Ok(Value::Bool(y.less(x)))
+    } else if o == 20 {
+        Outcome::Ok(Value::Bool(!x.less(y)))
+    } else if o == 27 {
+        Outcome::Thrown(Exception::Refused(1452))
+    } else {
+        method_error(name)
+    }
+}
+
+/// Comparison `e` of an integer and a float, from the sign `s` of their difference (`b.big_float_cmp`).
+fn big_float_cmp(e: u64, s: i8) -> bool
+    ensures { result ≡ b.big_float_cmp e s }
+{
+    if e == 17 {
+        s < 0
+    } else if e == 18 {
+        !(0 < s)
+    } else if e == 19 {
+        0 < s
+    } else {
+        !(s < 0)
+    }
+}
+
+/// The comparison seen from the other side (`b.flip_cmp`).
+fn flip_cmp(o: u64) -> u64
+    requires { 17 ≤ o }
+    requires { o ≤ 20 }
+    ensures { result ≡ b.flip_cmp o }
+{
+    if o <= 18 {
+        o + 2
+    } else {
+        o - 2
+    }
+}
+
+/// A `BigInt` and a float, the float on the left if `swapped` (`b.big_float_op`): compared exactly, never
+/// true of a NaN; arithmetic refused until `BigFloat`.
+fn big_float_op(o: u64, x: &BigInt, y: f64, swapped: bool) -> Outcome
+    ensures { result ≡ b.big_float_op o x.now y swapped }
+{
+    if (17 <= o) & (o <= 20) {
+        let e = if swapped { flip_cmp(o) } else { o };
+        let s = x.cmp_f64(y);
+        Outcome::Ok(Value::Bool(float64::feq(y, y) & big_float_cmp(e, s)))
+    } else {
+        Outcome::Thrown(Exception::Refused(1452))
+    }
+}
+
+/// Two values, at least one a `BigInt` (`b.bigs`).
+fn bigs(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.bigs o name.now a.now c.now }
+{
+    match as_big(a) {
+        Some(x) => match as_big(c) {
+            Some(y) => {
+                if (12 <= o) & (o <= 14) & !is_big(a) {
+                    Outcome::Thrown(Exception::Refused(1450))
+                } else {
+                    big_ints(o, name, &x, &y)
+                }
+            }
+            None => match c {
+                Value::Float(y) => big_float_op(o, &x, *y, false),
+                _ => Outcome::Thrown(Exception::Refused(1450)),
+            },
+        },
+        None => match as_big(c) {
+            Some(y) => match a {
+                Value::Float(x) => big_float_op(o, &y, *x, true),
+                _ => Outcome::Thrown(Exception::Refused(1450)),
+            },
+            None => Outcome::Thrown(Exception::Refused(1450)),
+        },
+    }
+}
+
+/// An operation on one `BigInt` (`b.big_unary`).
+fn big_unary(o: u64, name: &[u8], x: &BigInt) -> Outcome
+    ensures { result ≡ b.big_unary o name.now x.now }
+{
+    if (o == 1) | (o == 3) | (o == 9) | (o == 10) | (o == 11) {
+        big_value(x.clone())
+    } else if o == 2 {
+        big_value(x.negate())
+    } else if o == 24 {
+        big_value(x.not())
+    } else if (15 <= o) & (o <= 20) {
+        Outcome::Thrown(Exception::Refused(1450))
+    } else {
+        method_error(name)
+    }
+}
+
+/// `big(x)` or `BigInt(x)` (`b.big_of`).
+fn big_of(o: u64, a: &Value) -> Outcome
+    ensures { result ≡ b.big_of o a.now }
+{
+    match as_big(a) {
+        Some(x) => big_value(x),
+        None => match a {
+            Value::Float(y) => {
+                if ops::is_big(o) {
+                    Outcome::Thrown(Exception::Refused(1452))
+                } else {
+                    match BigInt::from_f64(*y) {
+                        Some(x) => big_value(x),
+                        None => Outcome::Thrown(Exception::InexactError(b"BigInt".to_vec(), Value::Float(*y))),
+                    }
+                }
+            }
+            _ => Outcome::Thrown(Exception::Refused(1454)),
         },
     }
 }
@@ -2277,6 +2487,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if o == 22 {
         Outcome::Ok(Value::Bool(!identical(a, c)))
+    } else if is_big(a) | is_big(c) {
+        bigs(o, name, a, c)
     } else if ((o == 1) | (o == 2) | (o == 3)) & (is_range(a) | is_range(c)) {
         Outcome::Thrown(Exception::Unsupported)
     } else if ((17 <= o) & (o <= 20)) & (is_seq(a) | is_seq(c)) {
@@ -2418,6 +2630,12 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
 {
     if o == 21 {
         return egal_arity(true);
+    }
+    if ops::is_big(o) | ops::is_bigint(o) {
+        return big_of(o, a);
+    }
+    if let Value::BigInt(x) = a {
+        return big_unary(o, name, x);
     }
     if is_fixed(a) {
         return fixed_unary(o, name, a);
@@ -3836,6 +4054,9 @@ fn call_plain(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if k == 1451 {
         return Outcome::Thrown(Exception::Refused(1451));
     }
+    if k == 1454 {
+        return Outcome::Thrown(Exception::Refused(1454));
+    }
     let r = if no_scalar(o, vs) { method_error(name) } else { call_inner(name, vs, out) };
     match r {
         Outcome::Ok(v) => Outcome::Ok(v),
@@ -4030,11 +4251,44 @@ fn both_hold(k: u64, vs: &[Value]) -> bool
     false
 }
 
-/// What a call on `BigInt`s refuses, 0 for none (`b.big_refusal`, #1450): 1450 for an operation that doesn't
-/// read one yet, 1451 for `===`, `!==`, `==` or `!=` where a `BigInt`'s identity would count.
+/// Whether an operation computes with a `BigInt` (`b.big_arith`, layer 3).
+fn big_arith(o: u64) -> bool
+    ensures { result ≡ b.big_arith o }
+{
+    ((1 <= o) & (o <= 14)) | ((17 <= o) & (o <= 20)) | (o == 24) | (o == 27)
+}
+
+/// Whether a value holds a `BigInt` inside a tuple or an instance (`b.nested_hold`).
+fn nested_hold(v: &Value) -> bool
+    ensures { result ≡ b.nested_hold v.now }
+{
+    match v {
+        Value::BigInt(_) => false,
+        other => 0 < big_hold(other),
+    }
+}
+
+/// Whether any of the values does (`b.nested_in`).
+fn nested_in(vs: &[Value]) -> bool
+    ensures { result ≡ b.nested_in vs.now }
+{
+    for v in vs {
+        if nested_hold(v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What a call on `BigInt`s refuses, 0 for none (`b.big_refusal`, #1450): 1454 for `big` or `BigInt` of
+/// other than one argument, 1450 for an operation that doesn't read one yet, 1451 for `===`, `!==`, `==` or
+/// `!=` where a `BigInt`'s identity would count.
 fn big_refusal(o: u64, vs: &[Value]) -> u64
     ensures { result ≡ b.big_refusal o vs.now }
 {
+    if ops::is_big(o) | ops::is_bigint(o) {
+        return if vs.len() == 1 { 0 } else { 1454 };
+    }
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 34) | (o == 42)
         | (o == 43) | (o == 50) | (o == 51);
     if reads {
@@ -4051,6 +4305,9 @@ fn big_refusal(o: u64, vs: &[Value]) -> u64
         return 0;
     }
     if 0 < holds_in(vs) {
+        if big_arith(o) & !nested_in(vs) {
+            return 0;
+        }
         return 1450;
     }
     0
@@ -4398,6 +4655,9 @@ fn no_bound(name: &[u8], h: u32) -> Outcome
 {
     if (h == FLOAT16) | (h == FLOAT32) {
         Outcome::Thrown(Exception::Refused(1002))
+    } else if (h == BIGINT) | (h == BIGFLOAT) {
+        // `floatmin(BigFloat)` and the rest read the precision (#1450's layer 5).
+        Outcome::Thrown(Exception::Refused(1455))
     } else if COUNT as u32 <= h {
         Outcome::Thrown(Exception::Refused(1003))
     } else {
