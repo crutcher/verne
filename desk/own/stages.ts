@@ -46,7 +46,7 @@ const stages=[
   ["alike","Types.alike","Shapes:69:80"],
   ["shapes","Types.members","Shapes:81"],
   ["another","Choice.another","gen/Another","kind_at"],
-  ["memo","Choice.choose replay","machine/Cache","measure find empty"],
+  ["memo","Choice.choose replay","machine/Cache:1:17+machine/Cache:23:106+Memo:1:17","measure find empty"],
   ["cut","Lists.upto proper prefixes","Take:27:41","shorter"],
   ["sift","Choice.candidates","gen/Filter+gen/Sift","sift"],
   ["args","Types.same_ty arguments","Args:1:50+Args:78:121+Args:124","arguments"],
@@ -60,6 +60,9 @@ const stages=[
   ["effect","share the closed bind operator"],
   ["orderkey","Maps.side","Order","rank"],
   ["putmap","Maps.put","Put","put"],
+  ["free","Types.any_free","Ground:1:95"],
+  ["ground","Choice.tight","Ground:96"],
+  ["super","Types.super_of nested replay","machine/Cache:18:22+machine/Cache:108+Memo:19"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))

@@ -151,3 +151,10 @@ With replay enabled, the counter charges a cache miss to the code executed
 to find the first return. On a hit it counts the executed transitions.
 The profile log also lists the number of hits and the extra logical fuel
 spent on them. The driver enforces this fuel even on a hit.
+
+To measure the cost of loading tables, use
+`nice -n 19 bun desk/own/batch.ts super >"$W/batched.tsv"`.
+Each process reads the tables once and executes five independent copies
+of a request. Each copy has fresh fuel and starts with an empty cache.
+The script checks all five against a separate run. Sum CPU seconds over
+IDs for each pass and divide by the total moves in that pass.

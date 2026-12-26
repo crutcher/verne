@@ -27,13 +27,13 @@ const one=source("src/lib.rt")
         counts[owner] += 1;
         m = match m {`)
   .replaceAll("Control::Go(c, e) => {\n                ",`Control::Go(c, e) => {
-                let inner = match c.as_ref() {
+                let instruction = match c.as_ref() {
                     Code::Owner(_, a) => a.as_ref(),
                     a => a,
                 };
                 `)
-  .replaceAll("let next = enter(c.as_ref(),","let next = enter(inner,")
-  .replace("Code::Memo(body) = c.as_ref()","Code::Memo(body) = inner")
+  .replaceAll("let next = enter(c.as_ref(),","let next = enter(instruction,")
+  .replaceAll("Code::Memo(body) = c.as_ref()","Code::Memo(body) = instruction")
   .replace("return Some(hit);",`let mut line = Vec::new();
         line.extend_from_bytes(b"hit ");
         line.extend_from_bytes(&Nat::from_u64(hit.0).to_text(10));

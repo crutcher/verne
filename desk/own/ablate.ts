@@ -4,7 +4,7 @@
 import {mkdirSync,readFileSync,writeFileSync,symlinkSync} from "node:fs"
 import {Graph,natives} from "../../docs/frontier/rfc02/one-evaluator/graph"
 const W=process.env.EVAL_WORK!
-const [base,from,dest,limit]=process.argv.slice(2)
+const [base,from,dest,limit,arity]=process.argv.slice(2)
 const path=(n:string)=>readFileSync(W+"/"+n+".path","utf8").trim()
 const d=W+"/variant-"+dest
 const instructions="lit ident left right seq fork lam call split fix prim attempt access applied closed memo".split(" ")
@@ -30,7 +30,15 @@ for(const folder of ["work","labels"]) {
         let n=0, t=i
         while(r(t)[0]===6){n++;t=r(t)[1]}
         const [tag,k,slow]=r(t)
-        if(tag===11 && k>=Number(limit)){
+        // A suffix of a three-argument wrapper also starts with two
+        // lambdas. Check the application spine before removing it.
+        let arityMatch=!arity
+        if(arity && tag===11 && n===Number(arity)){
+          let probe=slow
+          for(let j=0;j<n && r(probe)[0]===13;j++)probe=r(probe)[1]
+          arityMatch=r(probe)[0]===14
+        }
+        if(tag===11 && k>=Number(limit) && arityMatch){
           t=slow
           if(r(t)[0]===13){
             for(let j=0;j<n;j++)t=expect(t,13)[1]
