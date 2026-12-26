@@ -49,6 +49,8 @@ export interface Stmt {
   body?: Stmt[];
   loop?: Stmt;
   buried?: { k: string; line: number; why: string }[];
+  /** A helper function's tests in full, in `buried`'s order: each a program made from a call of the function. */
+  tests?: Stmt[];
   mods?: string[];
   x?: number[];
   kw?: number[][];
@@ -139,29 +141,61 @@ interface Frame {
 /** The text of `src`'s bytes `[s, e)`. */
 const slice = (src: Buffer, s: number, e: number) => src.subarray(s, e).toString("utf8");
 
-/** `text` (bytes `[s, e)` of `src`) with each `@inferred X` inside it replaced by `(X)`. */
-function stripInferred(src: Buffer, s: number, e: number, inf: number[][] = []): string {
+/** `text` (bytes `[s, e)` of `src`) with each span `[rs, re)` of `reps` replaced by its text; a span inside one before it is left out. */
+function replaced(src: Buffer, s: number, e: number, reps: [number, number, string][]): string {
   let out = "";
   let at = s;
-  for (const [is = 0, ie = 0, xs = 0, xe = 0] of [...inf].sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0))) {
-    if (is < at || ie > e) continue;
-    out += slice(src, at, is) + "(" + slice(src, xs, xe) + ")";
-    at = ie;
+  for (const [rs, re, text] of [...reps].sort((a, b) => a[0] - b[0])) {
+    if (rs < at || re > e) continue;
+    out += slice(src, at, rs) + text;
+    at = re;
   }
   return out + slice(src, at, e);
 }
 
+/** The `@inferred X` calls `inf` as replacements by `(X)`. */
+const inferredReps = (src: Buffer, inf: number[][] = []): [number, number, string][] =>
+  inf.map(([is = 0, ie = 0, xs = 0, xe = 0]) => [is, ie, "(" + slice(src, xs, xe) + ")"]);
+
+/** `text` (bytes `[s, e)` of `src`) with each `@inferred X` inside it replaced by `(X)`. */
+const stripInferred = (src: Buffer, s: number, e: number, inf: number[][] = []): string => replaced(src, s, e, inferredReps(src, inf));
+
 const statementText = (src: Buffer, st: Stmt) => stripInferred(src, st.s, st.e, st.inf);
 
 /** Whether a statement may be setup: not a test, and not a block that holds tests. */
-const isSetup = (st: Stmt) => !TEST_KINDS.has(st.k) && !CONTAINERS.has(st.k) && st.k !== "using" && st.k !== "include" && st.buried === undefined;
+/** Whether a statement may be setup: not a test, not a block that holds tests, and no tests buried in it but a helper function's. */
+const isSetup = (st: Stmt) =>
+  !TEST_KINDS.has(st.k) && !CONTAINERS.has(st.k) && st.k !== "using" && st.k !== "include" && (st.buried === undefined || st.tests !== undefined);
+
+/**
+ * A helper function's text (#2551) with each of its tests `nothing`, but `t`, which is `lines`, indented
+ * after the first as `t` is; and `@inferred` dropped outside the tests.
+ */
+function helperText(src: Buffer, def: Stmt, t?: Stmt, last?: string): string {
+  const tests = def.tests ?? [];
+  const inside = (is: number, ie: number) => tests.some((o) => o.s <= is && ie <= o.e);
+  let lines = "nothing";
+  if (t !== undefined && last !== undefined) {
+    const lineStart = src.lastIndexOf(10, t.s - 1) + 1;
+    const indent = /^[ \t]*/.exec(slice(src, lineStart, t.s))?.[0] ?? "";
+    lines = last.replace(/\n/g, "\n" + indent);
+  }
+  const reps: [number, number, string][] = [
+    ...tests.map((o): [number, number, string] => [o.s, o.e, o === t ? lines : "nothing"]),
+    ...inferredReps(src, def.inf).filter(([is, ie]) => !inside(is, ie)),
+  ];
+  return replaced(src, def.s, def.e, reps);
+}
 
 const intersects = (a: string[] | undefined, b: Set<string>) => (a ?? []).some((x) => b.has(x));
 
-/** The statements of `frame`'s body that the names in `needed` pick, in source order; `needed` grows. */
-function pickInFrame(frame: Frame, needed: Set<string>): Stmt[] {
+/**
+ * The statements of `frame`'s body that the names in `needed` pick, in source order; `needed` grows.
+ * Those `texts` rewrites are candidates too.
+ */
+function pickInFrame(frame: Frame, needed: Set<string>, texts: Map<Stmt, string>): Stmt[] {
   const loop = frame.owner !== null && (frame.owner.k === "for" || frame.owner.k === "while");
-  const candidates = frame.body.filter((st, i) => isSetup(st) && (i < frame.index || (loop && i > frame.index)));
+  const candidates = frame.body.filter((st, i) => (isSetup(st) || texts.has(st)) && (i < frame.index || (loop && i > frame.index)));
   const picked = new Set<Stmt>();
   for (let grew = true; grew; ) {
     grew = false;
@@ -185,14 +219,18 @@ function pickInFrame(frame: Frame, needed: Set<string>): Stmt[] {
 const branchHeader = (src: Buffer, b: Stmt) =>
   "if " + (b.cond ?? []).map(([s = 0, e = 0, neg = 0]) => `${neg === 1 ? "!" : ""}(${stripInferred(src, s, e, b.inf).trim()})`).join(" && ");
 
-/** The program's lines for a test, inside out: each frame's setup, and the frames' headers around them. */
-function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string>): { text: string; setup: Stmt[] } {
+/**
+ * The program's lines for a test, inside out: each frame's setup, and the frames' headers around them. A
+ * statement in `texts` is written as its text there (a helper function with its test made the program's).
+ */
+function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string>, texts = new Map<Stmt, string>()): { text: string; setup: Stmt[] } {
+  const statementText = (src: Buffer, st: Stmt) => texts.get(st) ?? (st.tests !== undefined ? helperText(src, st) : stripInferred(src, st.s, st.e, st.inf));
   // Inside out: the innermost frame first.
   let inner: string[] = [last];
   const setup: Stmt[] = [];
   for (let f = frames.length - 1; f >= 0; f--) {
     const frame = frames[f] as Frame;
-    const picked = pickInFrame(frame, needed);
+    const picked = pickInFrame(frame, needed, texts);
     setup.push(...picked);
     const before = picked.filter((st) => frame.body.indexOf(st) < frame.index).map((st) => statementText(src, st));
     const after = picked.filter((st) => frame.body.indexOf(st) > frame.index).map((st) => statementText(src, st));
@@ -221,6 +259,9 @@ const before = (frames: Frame[]) => frames.flatMap((f) => f.body.slice(0, f.inde
 const INCLUDE =
   /^\s*(?:isdefined\(Main,\s*:\w+\)\s*\|\|\s*)?(?:@eval\s+Main\s+)?include\((?:"([^"$\\]+)"|joinpath\(\s*@__DIR__\s*((?:,\s*"[^"$\\]+"\s*)+)\))\)\s*$/;
 
+/** A statement's text without an `if !isdefined(@__MODULE__, :X) … end` around it, as test/abstractarray.jl guards an include. */
+const unguarded = (text: string) => /^\s*if\s+!isdefined\((?:@__MODULE__|Main),\s*:\w+\)\s*\n([^\n]*)\n\s*end\s*$/.exec(text)?.[1] ?? text;
+
 /** The path an `INCLUDE` match names, from the test file's directory. */
 const includePath = (m: RegExpExecArray) => m[1] ?? [...(m[2] ?? "").matchAll(/"([^"]+)"/g)].map((p) => p[1]).join("/");
 
@@ -231,7 +272,7 @@ const includePath = (m: RegExpExecArray) => m[1] ?? [...(m[2] ?? "").matchAll(/"
  */
 const includes = (src: Buffer, frames: Frame[], path: string, tree: string) =>
   before(frames)
-    .map((st) => INCLUDE.exec(statementText(src, st)))
+    .map((st) => INCLUDE.exec(unguarded(statementText(src, st))))
     .filter((m): m is RegExpExecArray => m !== null)
     .map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`)})`);
 
@@ -307,38 +348,85 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
 
   // `body` is `owner`'s (null: the file's), written around what it holds as `how` says; `outer` are the
   // frames that hold `owner`.
+  // The statements that are neither tests nor blocks, with their frames, in file order: where a helper
+  // function's call is looked for.
+  const leaves: { st: Stmt; frames: Frame[] }[] = [];
+  // A helper function's tests, each with its id, made into programs once every call is known.
+  const helped: { id: string; t: Stmt; def: Stmt }[] = [];
   const visit = (body: Stmt[], owner: Stmt | null, how: Frame["how"], outer: Frame[]) => {
     body.forEach((st, index) => {
       const frames: Frame[] = [...outer, { body, index, owner, how }];
-      for (const b of st.buried ?? []) out.push({ id: idOf(b.line), path: shape.path, line: b.line, kind: b.k, skip: b.why });
+      if (st.tests !== undefined && st.tests.length === (st.buried ?? []).length) {
+        for (const t of st.tests) helped.push({ id: idOf(t.line), t, def: st });
+      } else {
+        for (const b of st.buried ?? []) out.push({ id: idOf(b.line), path: shape.path, line: b.line, kind: b.k, skip: b.why });
+      }
       if (st.k === "testset" && st.loop !== undefined) return visit([st.loop], st, "flat", frames);
       for (const alt of st.alt ?? []) visit(alt.body ?? [], alt, "wrap", frames);
       if (CONTAINERS.has(st.k) && st.body !== undefined) return visit(st.body, st, howOf(st), frames);
-      if (!TEST_KINDS.has(st.k)) return;
-      out.push(one(st, frames));
+      if (!TEST_KINDS.has(st.k)) {
+        if (!CONTAINERS.has(st.k)) leaves.push({ st, frames });
+        return;
+      }
+      const base = { id: idOf(st.line), path: shape.path, line: st.line, kind: st.k };
+      const last = lastLines(st);
+      out.push(typeof last === "string" ? program(base, st, frames, last, new Set(st.use ?? []), []) : { ...base, ...last });
     });
   };
 
-  const one = (st: Stmt, frames: Frame[]): Extracted => {
-    const base = { id: idOf(st.line), path: shape.path, line: st.line, kind: st.k };
-    if (st.k !== "test" && st.k !== "throws") return { ...base, skip: st.k };
+  /**
+   * A test inside a helper function (#2551): the program is the first statement after the function that
+   * calls it, with its setup, the function among it; in the function's text this test is the program's
+   * last lines, and each other test `nothing`. A function no statement calls keeps its tests skipped as
+   * `function`, as does one that holds a `@testset` (the reader gives no `tests` for it).
+   */
+  const fromCall = ({ id, t, def }: { id: string; t: Stmt; def: Stmt }): Extracted => {
+    const base = { id, path: shape.path, line: t.line, kind: t.k };
+    const names = new Set(def.def ?? []);
+    const site = leaves.find(({ st }) => st.s >= def.e && st.k !== "def" && intersects(st.use, names));
+    if (site === undefined) return { ...base, skip: "function" };
+    const last = lastLines(t);
+    if (typeof last !== "string") return { ...base, ...last };
+    const texts = new Map([[def, helperText(src, def, t, last)]]);
+    const done = program(base, t, site.frames, stripInferred(src, site.st.s, site.st.e, site.st.inf), new Set(site.st.use ?? []), [site.st], texts);
+    return done.program !== undefined && !done.setup.includes(def) ? { ...base, skip: "function" } : done;
+  };
+
+  /** A test's last lines: its value printed, a comparison's verdict and terms, or a `@test_throws`'s expression; or why there are none. */
+  const lastLines = (st: Stmt): string | { skip: string } => {
+    if (st.k !== "test" && st.k !== "throws") return { skip: st.k };
     const kwnames = st.kwnames ?? [];
-    if (kwnames.includes("broken")) return { ...base, skip: "broken" };
-    if (kwnames.includes("skip")) return { ...base, skip: "skip" };
+    if (kwnames.includes("broken")) return { skip: "broken" };
+    if (kwnames.includes("skip")) return { skip: "skip" };
     const compared = st.k === "test" ? comparisonLines(src, st) : null;
     let ex: string | null;
     if (compared !== null) {
       ex = compared;
     } else if (kwnames.length > 0) {
       ex = st.k === "test" ? withKeywords(src, st) : null;
-      if (ex === null) return { ...base, skip: "keywords" };
+      if (ex === null) return { skip: "keywords" };
     } else {
       ex = stripInferred(src, st.x?.[0] ?? 0, st.x?.[1] ?? 0, st.inf).trim();
     }
-    const last = compared ?? (st.k === "test" ? `println(repr(${ex}))` : ex);
-    const { text, setup } = assemble(src, frames, last, new Set(st.use ?? []));
+    return compared ?? (st.k === "test" ? `println(repr(${ex}))` : ex);
+  };
+
+  /**
+   * The program that ends with `last` in `frames`, its setup picked for `needed`: the test `st`'s, or a
+   * call of the helper function that holds it, with `also` (the call) and `texts` (the function's text).
+   */
+  const program = (
+    base: Omit<Extracted, "need" | "skip" | "program" | "globals">,
+    st: Stmt,
+    frames: Frame[],
+    last: string,
+    needed: Set<string>,
+    also: Stmt[],
+    texts?: Map<Stmt, string>,
+  ): Extracted & { setup: Stmt[] } => {
+    const { text, setup } = assemble(src, frames, last, needed, texts);
     // What the program holds: the test, its setup, and the headers of the frames around it.
-    const held = [st, ...setup, ...frames.flatMap((f) => (f.owner !== null && f.how === "wrap" ? [f.owner] : []))];
+    const held = [st, ...also, ...setup, ...frames.flatMap((f) => (f.owner !== null && f.how === "wrap" ? [f.owner] : []))];
     const ext = new Set(held.flatMap((x) => x.ext ?? []));
     const testNames = new Set(held.flatMap((x) => x.testnames ?? []));
     const macros = held.flatMap((x) => x.mac ?? []);
@@ -351,14 +439,15 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
         prelude = ["using Test"];
       } else if (hasInclude(frames)) {
         const loads = tree === undefined ? [] : includes(src, frames, shape.path, tree);
-        if (loads.length === 0) return { ...base, skip: "include" };
+        if (loads.length === 0) return { ...base, skip: "include", setup };
         need = "included";
-        prelude = [...(testNames.size > 0 ? ["using Test"] : []), ...loads, ...pkgs];
+        // A helper file may use Test's macros itself (testhelpers/StridedArrays.jl does), so Test comes first.
+        prelude = ["using Test", ...loads, ...pkgs];
       } else if (pkgs.length > 0) {
         need = "package";
         prelude = testNames.size > 0 ? ["using Test", ...pkgs] : pkgs;
       } else {
-        return { ...base, skip: "unresolved" };
+        return { ...base, skip: "unresolved", setup };
       }
     } else if (macros.length > 0) need = "macros";
     else if (setup.some((x) => x.k === "def")) need = "helpers";
@@ -366,9 +455,11 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     else if (frames.some((f) => f.owner !== null && f.how === "wrap")) need = "wrapped";
     else need = "literal";
     const globals = [...new Set([...held.flatMap((x) => x.glob ?? []), ...(need === "included" ? ["include"] : [])])].sort();
-    return { ...base, need, program: [header(base.id, st.k, source), ...prelude, text, ""].join("\n"), globals };
+    return { ...base, need, program: [header(base.id, st.k, source), ...prelude, text, ""].join("\n"), globals, setup };
   };
 
   visit(top, null, "top", []);
-  return out.sort((a, b) => a.line - b.line);
+  for (const h of helped) out.push(fromCall(h));
+  // `setup` is the assembly's, not the result's.
+  return out.map(({ setup: _, ...x }: Extracted & { setup?: Stmt[] }) => x).sort((a, b) => a.line - b.line);
 }

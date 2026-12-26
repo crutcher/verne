@@ -1,7 +1,8 @@
 # A test file whose testsets load a helper for their own tests: by joinpath(@__DIR__, …), as
 # test/operators.jl loads irutils.jl, and by a literal path, as test/numbers.jl loads Furlongs. A later
 # test's names come from a package, not from those helpers. Last, a method whose argument is only
-# `::Type{Tag}`, as test/mpfr.jl's `Base.precision(::Type{DeprecatedSetprecType})`.
+# `::Type{Tag}`, as test/mpfr.jl's `Base.precision(::Type{DeprecatedSetprecType})`; and an include under
+# `if !isdefined(@__MODULE__, :X)`, as test/abstractarray.jl loads arrayindexingtypes.jl.
 using Base.MathConstants
 
 @testset "joined" begin
@@ -24,3 +25,10 @@ struct Tag end
 const tagged = Ref(1)
 Base.precision(::Type{Tag}) = tagged[]
 @test tagged[] == 1
+
+if !isdefined(@__MODULE__, :Guarded)
+    include("testhelpers/Helper.jl")
+end
+@testset "guarded" begin
+    @test Helper.twice(2) == 4
+end

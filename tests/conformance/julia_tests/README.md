@@ -11,6 +11,11 @@ the recursion and with `--machine`, and agrees only if both do.
 `tools/typescript/src/julia_tests.ts` extracts, runs and checks them; `tools/typescript/lib/julia_tests.ts`
 says how the setup is picked.
 
+- A test inside a helper function (`function test_get(…) … @test … end`, called later as
+  `test_get(TestAbstractArray)`) runs from the first statement after the function that calls it: the
+  program defines the function with that test as its last lines and each other test `nothing`, then
+  makes the call. Another helper function the program needs comes with each of its tests `nothing`. A
+  function nothing calls keeps its tests skipped as `function`.
 - [`files.txt`](files.txt): the reference Julia's commit the tests are read at, and the files in the
   corpus. It moves with `tools/reference_julia`.
 - [`passing.txt`](passing.txt): the expected-pass set, `ID<TAB>HASH` (the program's text's SHA-256, 16
@@ -20,7 +25,8 @@ says how the setup is picked.
   agree. A program leaves the set only by hand, with the reason in the commit. The full presubmit runs
   `check`, after the `verne` binary is built.
 - A test whose names come from a helper file that its test file `include`s (`testhelpers/OffsetArrays.jl`)
-  loads that file from the exported tree, `include("../src/COMMIT/test/testhelpers/…")`; a path given as
+  loads that file from the exported tree, `include("../src/COMMIT/test/testhelpers/…")`, after `using Test`
+  (a helper may use Test's macros itself); a path given as
   `joinpath(@__DIR__, "…")` is joined the same way. Only an include in the file's top level or a block
   that holds the test counts: one inside an earlier `@testset` loads a helper for that testset's tests.
   Verne lacks `include` (#2355), so these programs are refused for now, as `lacks include`.
