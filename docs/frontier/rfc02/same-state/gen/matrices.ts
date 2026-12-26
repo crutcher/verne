@@ -15,9 +15,9 @@ export function rawIn(k:string){
   if(k.startsWith('"julia.FreeVars.'))return true
   // A serial table key carries no right to inspect an object.
   if(k==j("Hash.bound")||k==j("Hash.mutable_id"))return true
+  if(helper(k)&&helperType(k).d==j("State.Var"))return true
   if(k.startsWith('"julia.Hash.key_ty.')&&helper(k))return helperType(k).d==j("State.Ty")
   if(!/^"julia\.(Types|Choice|Layout|Specific|Written)\./.test(k))return false
-  if(helper(k)&&helperType(k).d==j("State.Var"))return true
   return !!(sig.get(k)?.includes(j("State.Ref"))||raw.get(k)?.includes(j("Types.var_ref")))
 }
 export const tables=["Nat","List","Ty","Var","Val","Place","Vals"].map(x=>"History"+x)

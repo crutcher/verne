@@ -97,7 +97,11 @@ export class Parser {
     return term(w)
   }
   program():Term {
-    if(this.words[this.index+1]!=="←")return this.expr()
+    if(this.words[this.index+1]!=="←"){
+      const e=this.expr()
+      if(this.next===";")throw Error("statement without a name")
+      return e
+    }
     const n=this.take(); this.take("←")
     const call=this.expr(); this.take(";")
     return term("bind",term(n),call,this.program())
@@ -124,10 +128,17 @@ export class Parser {
   }
 }
 export type Row = {mod:string,fn:string,lhs:string,rhs:string}
+// A `do` over several lines: each line that stands as far in as the first is a statement of its own.
+function statements(s:string) {
+  const [head,...lines]=s.split("\n").filter(l=>l.trim())
+  if(head!=="do"||!lines.length)return s
+  const depth=(l:string)=>l.length-l.trimStart().length
+  return "do "+lines.map((l,i)=>(i&&depth(l)===depth(lines[0])?"; ":"")+l.trim()).join(" ")
+}
 export function rows(mod:string,fn:string) {
   // Each top-level clause has its own unindented left hand side.
   const matches=source(mod).matchAll(new RegExp("^("+fn+"(?: [^=\\n]+)?) = ?([^\\n]*(?:\\n[ \\t]+[^\\n]*)*)","gm"))
-  return Array.from(matches,([,lhs,rhs]):Row=>({mod,fn,lhs,rhs:rhs.trim()}))
+  return Array.from(matches,([,lhs,rhs]):Row=>({mod,fn,lhs,rhs:statements(rhs.trim())}))
 }
 export const eq = (s:string) => new Parser(s).all()
 export function signature(mod:string,fn:string):Term[] {

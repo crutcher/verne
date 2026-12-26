@@ -25,7 +25,7 @@ function input(t:string,j:number,k:number,worker:Worker):Pair{
   const n=random(159),f=worker.row.fn
   if(worker.row.name==="jl_value_ptr"&&j===1&&k===0)return ["Ty::Named(28, Vec::new())","(jstate.named 28 jstate.empty)"]
   if(worker.reads&&t==="Ty"&&(worker.row.mod==="Intrinsics"||k%2===0))return ["Ty::Named(0, Vec::new())","(jstate.named 0 jstate.empty)"]
-  if(worker.reads&&t==="Ref"&&(k<2||worker.row.name==="jl_is_task_started"&&j>0&&k===2))return ["Ref::Start(7)","(jstate.start 7)"]
+  if(worker.reads&&t==="Ref"&&(k<Math.min(worker.inputs.length,2)||worker.row.name==="jl_is_task_started"&&j>0&&k===2))return ["Ref::Start(7)","(jstate.start 7)"]
   const bits:Pair=["Val::Bits(Ty::Bottom, Nat::from_u64("+n+"))","(jstate.bits jstate.bottom "+n+")"]
   if(t==="u64"&&worker.row.name.startsWith("jl_module_")&&k===0)return ["0","0"]
   if(t==="Val"&&worker.row.name==="jl_bpart_get_restriction_value"&&k%2){

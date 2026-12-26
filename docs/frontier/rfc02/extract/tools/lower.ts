@@ -262,7 +262,7 @@ const variant=(p:Term)=>["∷","[]","suc","zero"].includes(p.op)||ctors[p.op]||c
 
 // At each split we keep wildcard clauses in source order. Rows refining
 // the same constructor share the outer match.
-function matrix(cols:Value[],cs:Clause[],ret:string,depth=0):string {
+export function matrix(cols:Value[],cs:Clause[],ret:string,depth=0):string {
   const first=cs[0]
   if(cols.length!==first.ps.length)throw Error("arity mismatch")
   const i=first.ps.findIndex(variant)

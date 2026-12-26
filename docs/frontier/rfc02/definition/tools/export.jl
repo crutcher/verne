@@ -915,12 +915,27 @@ function brought_in(m::Module, n::Symbol)
     there.mod, there.name, Base.binding_kind(p) == Base.PARTITION_KIND_IMPORTED
 end
 
+"""
+Which modules does each of the program's own use? All that rc1 lists count, also those that give no name: two of them may export one name, and then nobody
+has it. `Main` counts from the moment that it uses one of the program's modules. Until then it has what every `Main` has.
+"""
+function all_usings()
+    usings(m) = Module[k for k in ccall(:jl_module_usings, Any, (Any,), m)]
+    Pair{Module,Vector{Module}}[m => usings(m) for m in (Main, OWN_MODULES...) if m !== Main || any(of_programs, usings(m))]
+end
+
 "What the names mean, and which have no place."
 function meanings(names)
     known, left_out = Tuple{App,String}[], String[]
+    usings = all_usings()
     # what the program's own modules get by a `using` that they ran themselves: only now is it known which modules they use
     late = unique((k, n) for (m, n) in names if of_programs(m) && giver(m, n) === nothing && !has_value(m, n)
         for k in ccall(:jl_module_usings, Any, (Any,), m) if Base.invokelatest(Base.isexported, k, n) && has_value(k, n))
+    # what two of them export: the program may ask for it by a name that it makes
+    for (m, ks) in usings, k in ks, n in (of_programs(k) ? Base.names(k) : Symbol[]), j in ks
+        j !== k && all(k -> has_value(k, n) && Base.invokelatest(Base.isexported, k, n), (j, k)) && append!(late, ((j, n), (k, n)))
+    end
+    unique!(late)
     names, todo = NAMES(), [collect(names); late]
     while !isempty(todo)
         x = pop!(todo)
@@ -933,7 +948,7 @@ function meanings(names)
     for (k, n) in sort!(late; by = p -> (home(p[1]), String(p[2])))
         any(p -> p.second === k && p.first[2] === n, given) || push!(known, (app("exports", home(k), text(n)), string(plainly(k), " exports ", n)))
     end
-    for (m, k) in sort!(unique((m, k) for ((m, _), k) in given); by = p -> map(home, p))
+    for (m, k) in sort!(unique([[(m, k) for ((m, _), k) in given]; [(m, k) for (m, ks) in usings for k in ks]]); by = p -> map(home, p))
         push!(known, (app("uses", home(m), home(k)), string(plainly(m), " uses ", plainly(k))))
     end
     for (m, n) in sort!(collect(union(names, ((k, n) for ((_, n), k) in given))); by = p -> (home(p[1]), String(p[2])))

@@ -8,7 +8,7 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
     Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, every, exits, gap, more, named, number, only, quiet, read,
-    ref, returned, struct, system, type, typ, uncaught, write
+    ref, returned, struct, system, type, typ, uncaught, union, write
 from julia.Known use String
 from julia.Types use alike, field_types, given, isa_type, same_ty, same_val
 from julia.Lists use all_of, join, len, nth, same
@@ -110,9 +110,18 @@ same_decl s n m = leb (len image.defs.types) n && elim (nth s.defs.types n) [
   | none ↦ false
   ]
 
-abbrev same_type : State → Ty → Ty → Bool
-same_type s (named n empty) (named m empty) = eqb n m || same_decl s n m
-same_type s t u = same_ty t u
+abbrev mutual
+  same_type : State → Ty → Ty → Bool
+  same_type s (named n ps) (named m qs) = (eqb n m || same_decl s n m) && same_params s ps qs
+  same_type s (union a b) (union c d) = same_type s a c && same_type s b d
+  same_type s t u = same_ty t u
+
+  same_params : State → Vals → Vals → Bool
+  same_params s (more (typ t) ps) (more (typ u) qs) = same_type s t u && same_params s ps qs
+  same_params s (more v ps) (more w qs) = same_val v w && same_params s ps qs
+  same_params s (gap ps) (gap qs) = same_params s ps qs
+  same_params s empty empty = true
+  same_params s ps qs = false
 
 abbrev mutual
   as_expected : State → Val → Val → Bool

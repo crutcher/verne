@@ -56,7 +56,8 @@ applies the selected worker's equation. Edit the scripts and
 `tools/invariants.in` to change `src/rows.rt`, `proofs/Dispatch.antt` and
 `proofs/Invariants.antt`. Other library files are shared support and three
 hand trials. [lot.tsv](lot.tsv) tracks a fixed sample from an older quotation,
-less `Verbs.share` and `Verbs.stretched`, which the definition no longer has.
+less `Verbs.share`, `Verbs.stretched` and `TypeRows.sort_text`, which the
+definition no longer has.
 The first generator prelisted the initial successes as helpers.
 
 The reader assumes the spelling and layout of these modules. Review the

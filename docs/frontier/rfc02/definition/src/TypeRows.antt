@@ -1,5 +1,5 @@
 -- Rows about types: `isa`, `<:`, `typeassert`, `apply_type`, `fieldtype`, `sizeof`, and those that only put values together.
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -11,11 +11,12 @@ from julia.State use
     Defs, Map, Ref, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, made, more, named, only, primitive, ptr, ref, start, struct,
     sym, tvar, typ, type, union, var, vararg, varargs
 from julia.Maps use same_ref
-from julia.Lists use all_of, each, join, len, nth, or_else, same, upto
+from julia.Lists use all_of, each, if_some, join, len, nth, or_else, same, then_some, upto
 from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, any_free, bind, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, put_val,
-    put_vals, same_ty, same_val, spread, stands_for, typeof, types_given, under_one, union_of, upper, var_name, var_ref, wrapper
+    alike, any_free, any_free_val, bind, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, open_ty, pack, place_of, put_ty,
+    put_vals, same_ty, same_val, spread, typeof, types_given, under_one, union_of, upper, var_name, var_ref, wrapper
+from julia.Bytes use byte_list
 from julia.Layout use by_kind, concrete, element, fields_placed, is_bits, layout_of, stride
 from julia.Rows use Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
 from julia.Fields use elements
@@ -90,11 +91,32 @@ svec_ref_row v i = type_error "_svec_ref" "" K.SimpleVector v
 
 -- ---- Unions, as rc1 writes them: without members that another one covers, and in an order of their names
 
--- is `a` covered by `b`? With free variables in one of them, only what's plain to see
-abbrev pub covered : Judge → Defs → Ty → Ty → Do Bool
-covered J D a b = cond (same_ty a b || alike K.Any b) (give true) (cond (open_ty [] a || open_ty [] b)
-  (elim a [ var v ↦ give (alike K.Any (upper v) && alike K.Any b || same_ty (upper v) b) | _ ↦ give false ])
-  (settle (J.sub D a b)))
+abbrev pub no_smaller : Defs → Ty → Bool
+no_smaller D bottom = true
+no_smaller D (type x) = true
+no_smaller D (only x) = true
+no_smaller D t = concrete D t
+
+-- Is `a` covered by `b`? With free variables in one of them, only what's plain to see (`simple_subtype`, jltypes.c): `otherwise` says what then.
+abbrev pub plainly : Judge → Defs → Ty → Ty → Do Bool → Do Bool
+plainly J D a b otherwise = cond (same_ty a b || alike K.Any b || same_ty a bottom) (give true) (cond (open_ty [] a || open_ty [] b) otherwise (settle (J.sub D a b)))
+
+-- A variable on the right is as good as its lower bound. If that is one concrete type, `Tuple{Union{Int,T},T} where T>:Int` isn't `Tuple{T,T} where T>:Int`.
+abbrev mutual
+  pub covered_low : Judge → Defs → Ty → Ty → Do Bool
+  covered_low J D a (var v) = plainly J D a (var v) (by_lower J D a v)
+  covered_low J D a b = plainly J D a b (give false)
+
+  pub by_lower : Judge → Defs → Ty → Var → Do Bool
+  by_lower J D a (tvar r x lo hi) = cond (no_smaller D lo) (give false) (covered_low J D a lo)
+
+abbrev mutual
+  pub covered : Judge → Defs → Ty → Ty → Do Bool
+  covered J D (var v) b = plainly J D (var v) b (upper_covered J D v b)
+  covered J D a b = covered_low J D a b
+
+  pub upper_covered : Judge → Defs → Var → Ty → Do Bool
+  upper_covered J D (tvar r x lo hi) b = covered J D hi b
 
 abbrev pub covered_by_some : Judge → Defs → Ty → List Ty → Do Bool
 covered_by_some J D a [] = give false
@@ -118,49 +140,125 @@ rank D (type x) = 3
 rank D (only x) = 3
 rank D t = 4
 
+-- Which one comes first, if that is decided: `some true` is the left one. `if_none`: go on with the next question.
+abbrev pub if_none : Option Bool → Option Bool → Option Bool
+if_none (some x) y = some x
+if_none none y = y
+
+abbrev pub number_order : ℕ → ℕ → Option Bool
+number_order a b = cond (eqb a b) none (some (ltb a b))
+
+abbrev pub text_order : Text → Text → Option Bool
+text_order [] [] = none
+text_order [] (y ∷ ys) = some true
+text_order (x ∷ xs) [] = some false
+text_order (x ∷ xs) (y ∷ ys) = cond (eqb x y) (text_order xs ys) (some (ltb x y))
+
 abbrev pub module_text : Defs → ℕ → Text
 module_text D m = elim (nth D.modules m) [ some p ↦ p.0 | none ↦ [] ]
 
--- a declared type's module and name, with a zero in between
-abbrev pub sort_text : Defs → Ty → Text
-sort_text D (named n ps) = elim (nth D.types n) [ some d ↦ join (module_text D d.home) (0 ∷ join d.name (0 ∷ len (given ps) ∷ [])) | none ↦ [] ]
-sort_text D (every v t) = sort_text D t
-sort_text D (type (typ t)) = sort_text D t
-sort_text D (only (typ t)) = sort_text D t
-sort_text D t = []
+-- the bytes of a plain value, if none of them is padding
+abbrev mutual
+  pub plain_bytes : Defs → Val → Option (List ℕ)
+  plain_bytes D (bits t n) = if_some (layout_of D t) (λ l. byte_list l.size n)
+  plain_bytes D (struct t vs) = then_some (all_bytes D vs) (λ bs. then_some (layout_of D t) (λ l. cond (is_bits D t && eqb l.size (len bs)) (some bs) none))
+  plain_bytes D v = none
 
-abbrev pub text_before : Text → Text → Bool
-text_before xs [] = false
-text_before [] (y ∷ ys) = true
-text_before (x ∷ xs) (y ∷ ys) = cond (ltb x y) true (cond (eqb x y) (text_before xs ys) false)
+  pub all_bytes : Defs → Vals → Option (List ℕ)
+  all_bytes D empty = some []
+  all_bytes D (more v vs) = then_some (plain_bytes D v) (λ bs. if_some (all_bytes D vs) (λ cs. join bs cs))
+  all_bytes D (gap vs) = none
 
--- up to three parameters decide between two of one name
-abbrev pub params_text : Defs → Ty → Text
-params_text D (named n ps) = join_all (each (λ v. sort_text D (the_type v)) (given ps))
+-- rc1 compares by names: the module's, the type's own, how many parameters, and the first three of these (`datatype_name_cmp`, jltypes.c). Where that
+-- doesn't tell two apart, the one that was there first stays first. `inside`: look through a `where`.
+abbrev pub named_before : Defs → ℕ → ℕ → Option Bool
+named_before D n m = cond (eqb n m) none (elim (nth D.types n) [
+    some d ↦ elim (nth D.types m) [
+        some e ↦ if_none (text_order (module_text D d.home) (module_text D e.home)) (text_order d.name e.name)
+      | none ↦ none
+      ]
+  | none ↦ none
+  ])
+
+abbrev pub bytes_before : Defs → Val → Val → Option Bool
+bytes_before D p q = elim (plain_bytes D p) [ some bs ↦ elim (plain_bytes D q) [ some cs ↦ text_order bs cs | none ↦ none ] | none ↦ none ]
+
+abbrev pub types_before : Defs → Ty → Ty → Option Bool
+types_before D (named n ps) (named m qs) = named_before D n m
+types_before D t u = none
+
+-- a type without its `where`s
+abbrev pub body_of_all : Ty → Ty
+body_of_all (every v t) = body_of_all t
+body_of_all t = t
+
+-- numbers with a sign, by their 64 bits
+abbrev pub signed_order : ℕ → ℕ → Option Bool
+signed_order a b = number_order (from_least a) (from_least b)
   where
-    join_all : List Text → Text
-    join_all [] = []
-    join_all (x ∷ xs) = join x (0 ∷ join_all xs)
-params_text D t = []
+    from_least : ℕ → ℕ
+    from_least n = (n + 2 ^ 63) % 2 ^ 64
+
+abbrev mutual
+  pub name_order : Defs → Bool → Ty → Ty → Option Bool
+  name_order D inside (every v t) u = cond inside (name_order D true t u) (elim u [ named m qs ↦ some false | _ ↦ none ])
+  name_order D inside (named n ps) u = elim (cond inside (body_of_all u) u) [
+      named m qs ↦ if_none (named_before D n m) (if_none (number_order (len (given ps)) (len (given qs))) (params_order D 3 ps qs))
+    | _ ↦ some true
+    ]
+  name_order D inside t u = elim (cond inside (body_of_all u) u) [ named m qs ↦ some false | _ ↦ none ]
+
+  pub params_order : Defs → ℕ → Vals → Vals → Option Bool
+  params_order D (suc k) (more p ps) (more q qs) = if_none (cond (same_val p q) none (param_order D p q)) (params_order D k ps qs)
+  params_order D k ps qs = none
+
+  -- two types by their names, two values by their types and then by themselves
+  pub param_order : Defs → Val → Val → Option Bool
+  param_order D (typ (named n ps)) (typ (named m qs)) = name_order D false (named n ps) (named m qs)
+  param_order D (typ (every v t)) (typ (every w u)) = name_order D true t u
+  param_order D (typ t) q = none
+  param_order D p (typ u) = none
+  param_order D (sym x) (sym y) = text_order x y
+  param_order D (bits t a) (bits u b) = cond (not (same_ty t u)) (name_order D false t u) (cond (alike K.Int64 t) (signed_order a b) (bytes_before D (bits t a) (bits u b)))
+  param_order D (struct t vs) (struct u ws) = cond (not (same_ty t u)) (name_order D false t u) (bytes_before D (struct t vs) (struct u ws))
+  param_order D (bits t a) (struct u ws) = name_order D false t u
+  param_order D (struct t vs) (bits u b) = name_order D false t u
+  param_order D (sym x) q = types_before D K.Symbol (typeof q)
+  param_order D p (sym y) = types_before D (typeof p) K.Symbol
+  param_order D p q = none
+
+abbrev pub union_order : Defs → Ty → Ty → Option Bool
+union_order D (type x) (type y) = name_order D false (the_type x) (the_type y)
+union_order D (type x) (only y) = name_order D false (the_type x) (the_type y)
+union_order D (only x) (type y) = name_order D false (the_type x) (the_type y)
+union_order D (only x) (only y) = name_order D false (the_type x) (the_type y)
+union_order D a b = name_order D true a b
 
 abbrev pub comes_before : Defs → Ty → Ty → Bool
-comes_before D a b = ltb (rank D a) (rank D b) || (eqb (rank D a) (rank D b) && (text_before (sort_text D a) (sort_text D b)
-  || (same (sort_text D a) (sort_text D b) && text_before (params_text D a) (params_text D b))))
+comes_before D a b = elim (if_none (number_order (rank D a) (rank D b)) (union_order D a b)) [ some first ↦ first | none ↦ false ]
 
+-- Not every two can be told apart, so it matters how they are sorted: each new one goes past those before it, from the last one down, as long as it comes
+-- before them (`isort_union`). `done` has the last one first.
 abbrev pub inserted : Defs → Ty → List Ty → List Ty
 inserted D t [] = t ∷ []
-inserted D t (u ∷ us) = cond (comes_before D t u) (t ∷ (u ∷ us)) (u ∷ inserted D t us)
+inserted D t (u ∷ us) = cond (comes_before D t u) (u ∷ inserted D t us) (t ∷ (u ∷ us))
 
 abbrev pub in_order : Defs → List Ty → List Ty → List Ty
 in_order D done [] = done
 in_order D done (t ∷ ts) = in_order D (inserted D t done) ts
 
+-- the members of a type; a `where` around a union goes around each of its members
+abbrev pub laid_out : Ty → List Ty
+laid_out (union a b) = join (laid_out a) (laid_out b)
+laid_out (every v t) = elim (laid_out t) [ x ∷ (y ∷ ys) ↦ each (under_one v) (x ∷ (y ∷ ys)) | _ ↦ every v t ∷ [] ]
+laid_out bottom = []
+laid_out t = t ∷ []
+
 abbrev pub all_members : List Ty → List Ty
 all_members [] = []
-all_members (t ∷ ts) = members t (all_members ts)
+all_members (t ∷ ts) = join (laid_out t) (all_members ts)
 
--- `Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}}` is `Tuple{Vararg{T}}`, as in rc1. The members are walked from the last one down, so the list is
--- turned round here; one that went into another leaves `none` behind, and nothing is looked for beyond that.
+-- `Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}}` is `Tuple{Vararg{T}}`, as in rc1. The members are walked from the last one down; one that went into another leaves `none` behind, and nothing is looked for beyond that.
 abbrev pub all_are : Ty → List Val → Bool
 all_are t [] = true
 all_are t (v ∷ vs) = same_val (typ t) v && all_are t vs
@@ -196,15 +294,11 @@ merged (suc n) (u ∷ us) = elim (repeats u) [
       join (merged n rest) (named K.Tuple′ (pack (join (all_of m (typ r.0)) (typ (vararg r.0) ∷ []))) ∷ [])
   ]
 
-abbrev pub turned : List Ty → List (Option Ty) → List (Option Ty)
-turned [] us = us
-turned (t ∷ ts) us = turned ts (some t ∷ us)
-
 abbrev pub united : Judge → Defs → List Ty → Do Ty
 united J D ts = do
   us ← uncovered J D [] (all_members ts)
   let ts = in_order D [] us
-  give (union_of (merged (suc (len ts)) (turned ts [])))
+  give (union_of (merged (suc (len ts)) (each some ts)))
 
 -- ---- apply_type
 
@@ -288,11 +382,6 @@ only_name D t = []
 
 abbrev pub bad_type : {A : Type 0} → String → String → Ty → Val → Do A
 bad_type who which expected got = bad_param (bytes who) (bytes which) expected got
-
--- a type without its `where`s
-abbrev pub body_of_all : Ty → Ty
-body_of_all (every v t) = body_of_all t
-body_of_all t = t
 
 -- `NamedTuple{names, T}`: as many different names as types
 abbrev pub names_fit : Defs → List Text → Vals → Do (Unit {0})
@@ -402,23 +491,87 @@ applied_later J D t ps = do u ← applied_from J D (len ps) 0 (cond (names_own t
 abbrev pub applied : Judge → Defs → Ty → List Val → Do Ty
 applied J D t ps = elim (unfit D ps) [ some p ↦ type_error "Type" "parameter" TYPE p | none ↦ applied_later J D t ps ]
 
--- After variables were replaced, unions inside may need their order again.
+abbrev pub has_bottom : Vals → Bool
+has_bottom (more (typ bottom) vs) = true
+has_bottom (more v vs) = has_bottom vs
+has_bottom (gap vs) = has_bottom vs
+has_bottom empty = false
+
+-- After variables were replaced, unions inside may need their order again, and `after` is done with all parameters.
 abbrev mutual
-  pub tidy : Judge → Defs → Ty → Do Ty
-  tidy J D (named n ps) = do qs ← tidy_all J D ps; give (named n qs)
-  tidy J D (union a b) = do a' ← tidy J D a; b' ← tidy J D b; united J D (a' ∷ b' ∷ [])
-  tidy J D (every v t) = do t' ← tidy J D t; give (every v t')
-  tidy J D (type x) = do x' ← tidy_val J D x; give (type x')
-  tidy J D t = give t
+  pub ty_in_order : (Vals → Do Vals) → Judge → Defs → Ty → Do Ty
+  ty_in_order after J D (named n ps) = do
+    qs ← all_in_order after J D ps
+    cond (eqb n K.Tuple′ && has_bottom qs) (complain K.ErrorException (bytes "Tuple field type cannot be Union{}")) (do rs ← after qs; give (named n rs))
+  ty_in_order after J D (union a b) = do a' ← ty_in_order after J D a; b' ← ty_in_order after J D b; united J D (a' ∷ b' ∷ [])
+  -- a variable that goes out of the type by that takes its `where` with it (jltypes.c, `inst_type_w_`): `Union{Any,B}` is `Any`
+  ty_in_order after J D (every v t) = do
+    v' ← var_in_order after J D v; t' ← ty_in_order after J D t
+    give (cond (any_free (same_ref (var_ref v)) [] t && not (any_free (same_ref (var_ref v)) [] t')) t' (every v' t'))
+  ty_in_order after J D (var v) = do v' ← var_in_order after J D v; give (var v')
+  ty_in_order after J D (type x) = do x' ← val_in_order after J D x; give (type x')
+  ty_in_order after J D (only x) = do x' ← val_in_order after J D x; give (only x')
+  ty_in_order after J D (vararg t) = do t' ← ty_in_order after J D t; give (vararg t')
+  ty_in_order after J D (varargs t n) = do t' ← ty_in_order after J D t; give (varargs t' n)
+  ty_in_order after J D t = give t
 
-  pub tidy_val : Judge → Defs → Val → Do Val
-  tidy_val J D (typ t) = do t' ← tidy J D t; give (typ t')
-  tidy_val J D v = give v
+  pub var_in_order : (Vals → Do Vals) → Judge → Defs → Var → Do Var
+  var_in_order after J D (tvar r x lo hi) = do lo' ← ty_in_order after J D lo; hi' ← ty_in_order after J D hi; give (tvar r x lo' hi')
 
-  pub tidy_all : Judge → Defs → Vals → Do Vals
-  tidy_all J D empty = give empty
-  tidy_all J D (more v vs) = do v' ← tidy_val J D v; vs' ← tidy_all J D vs; give (more v' vs')
-  tidy_all J D (gap vs) = do vs' ← tidy_all J D vs; give (gap vs')
+  pub val_in_order : (Vals → Do Vals) → Judge → Defs → Val → Do Val
+  val_in_order after J D (typ t) = do t' ← ty_in_order after J D t; give (typ t')
+  val_in_order after J D v = give v
+
+  pub all_in_order : (Vals → Do Vals) → Judge → Defs → Vals → Do Vals
+  all_in_order after J D empty = give empty
+  all_in_order after J D (more v vs) = do v' ← val_in_order after J D v; vs' ← all_in_order after J D vs; give (more v' vs')
+  all_in_order after J D (gap vs) = do vs' ← all_in_order after J D vs; give (gap vs')
+
+-- How often does `r` stand where a smaller type makes the whole smaller? None: it stands elsewhere, or in a `Vararg` though its bound isn't `one` concrete type.
+abbrev pub plus : Option ℕ → Option ℕ → Option ℕ
+plus (some a) (some b) = some (a + b)
+plus a b = none
+
+abbrev mutual
+  pub uses_of : Bool → Ref → Ty → Option ℕ
+  uses_of one r (var v) = some (cond (same_ref r (var_ref v)) 1 0)
+  uses_of one r (named n ps) = cond (eqb n K.Tuple′) (uses_in one r ps) (cond (any_free (same_ref r) [] (named n ps)) none (some 0))
+  uses_of one r (union a b) = plus (uses_of one r a) (uses_of one r b)
+  uses_of one r (every (tvar q x lo hi) t) = cond (same_ref r q) (some 0) (plus (uses_of one r lo) (plus (uses_of one r hi) (uses_of one r t)))
+  uses_of one r (vararg t) = cond (one || not (any_free (same_ref r) [] t)) (uses_of one r t) none
+  uses_of one r (varargs t n) = cond (any_free_val (same_ref r) [] n || not one && any_free (same_ref r) [] t) none (uses_of one r t)
+  uses_of one r t = cond (any_free (same_ref r) [] t) none (some 0)
+
+  pub uses_in : Bool → Ref → Vals → Option ℕ
+  uses_in one r empty = some 0
+  uses_in one r (more (typ t) vs) = plus (uses_of one r t) (uses_in one r vs)
+  uses_in one r (more v vs) = uses_in one r vs
+  uses_in one r (gap vs) = uses_in one r vs
+
+-- A parameter as rc1 keeps it (`normalize_unionalls`, jltypes.c): `Tuple{T} where T<:Real` is `Tuple{Real}`. A variable gives way to its upper bound if it
+-- can be nothing else, or if it stands once and in no parameter but a tuple's.
+abbrev pub gives_way : Defs → Var → Ty → Bool
+gives_way D v t = not (same_ty bottom (upper v)) && (same_ty (lower v) (upper v) || elim (uses_of (concrete D (upper v)) (var_ref v) t) [ some n ↦ leb n 1 || concrete D (upper v) | none ↦ false ])
+
+abbrev pub normal : Judge → Defs → Ty → Do Ty
+normal J D (union a b) = do a' ← normal J D a; b' ← normal J D b; give (union a' b')
+normal J D (type (typ t)) = do t' ← normal J D t; give (type (typ (cond (same_ty (kind_of t) (kind_of t')) t' t)))
+normal J D (every v t) = do
+  t' ← normal J D t
+  fits ← within J D v (typ (upper v))
+  cond (fits && gives_way D v t') (ty_in_order give J D (put_ty ((var_ref v, typ (upper v)) ∷ []) t')) (give (every v t'))
+normal J D (vararg t) = do t' ← normal J D t; give (vararg t')
+normal J D (varargs t n) = do t' ← normal J D t; give (varargs t' n)
+normal J D t = give t
+
+abbrev pub normals : Judge → Defs → Vals → Do Vals
+normals J D (more (typ t) vs) = do t' ← normal J D t; vs' ← normals J D vs; give (more (typ t') vs')
+normals J D (more v vs) = do vs' ← normals J D vs; give (more v vs')
+normals J D (gap vs) = do vs' ← normals J D vs; give (gap vs')
+normals J D empty = give empty
+
+abbrev pub tidy : Judge → Defs → Ty → Do Ty
+tidy J D t = ty_in_order (normals J D) J D t
 
 abbrev pub some_type_not : List Val → Option Val
 some_type_not [] = none
@@ -448,7 +601,7 @@ abbrev pub apply_type_row : Judge → List Val → Do Val
 apply_type_row J (typ (named n ps) ∷ vs) = do
   D ← definitions
   cond (same_ty (named n ps) (named K.Tuple′ (more (typ (vararg K.Any)) empty)))
-    (do qs ← tuple_params D vs; give (typ (named K.Tuple′ (spread (pack qs)))))
+    (do qs ← tuple_params D vs; ps ← normals J D (pack qs); give (typ (named K.Tuple′ (spread ps))))
     (cond (same_ty (named n ps) K.Union)
       (elim (some_type_not vs) [ some v ↦ type_error "Union" "" TYPE v | none ↦ do u ← united J D (each the_type vs); give (typ u) ])
       (cond (same_ty (named n ps) K.TypeEq) (equal_type D vs) (cond (same_ty (named n ps) K.TypeEgal) (egal_type D vs)
@@ -478,53 +631,56 @@ abbrev pub unwrapped : Ty → Ty
 unwrapped (vararg t) = t
 unwrapped t = t
 
--- Can a field's type be made when these values stand for its struct's variables? If not, rc1 has `Union{}` in its place (jltypes.c:2857–2881)
+-- Are the parameters in a field's type within their bounds when these values stand for its struct's variables?
 abbrev pub within_all : Judge → Defs → Ty → List Val → Do Bool
 within_all J D (every v t) (x ∷ xs) = do ok ← within J D v x; cond ok (within_all J D (put_ty ((var_ref v, x) ∷ []) t) xs) (give false)
 within_all J D t xs = give true
 
-abbrev pub is_count : Val → Bool
-is_count (bits t n) = alike K.Int64 t && ltb n (2 ^ 63)
-is_count (typ t) = elim (body_of_all t) [ var v ↦ true | union a b ↦ true | _ ↦ false ]
-is_count v = false
-
 abbrev mutual
-  -- `must`: must a variable stand for a type here? As a parameter it needn't
-  pub can_be_made : Judge → Defs → Map Val → Bool → Ty → Do Bool
-  can_be_made J D e must (var v) = give (not must || elim (stands_for e (var v)) [ some x ↦ elim x [ typ t ↦ true | _ ↦ false ] | none ↦ true ])
-  can_be_made J D e must (union a b) = do x ← can_be_made J D e true a; y ← can_be_made J D e true b; give (x && y)
-  can_be_made J D e must (every (tvar r x lo hi) t) = do
-    x ← can_be_made J D e true lo
-    y ← can_be_made J D e true hi
-    z ← can_be_made J D e true t
+  pub within_bounds : Judge → Defs → Map Val → Ty → Do Bool
+  within_bounds J D e (union a b) = do x ← within_bounds J D e a; y ← within_bounds J D e b; give (x && y)
+  within_bounds J D e (every (tvar r x lo hi) t) = do
+    x ← within_bounds J D e lo
+    y ← within_bounds J D e hi
+    z ← within_bounds J D e t
     give (x && y && z)
-  can_be_made J D e must (vararg t) = can_be_made J D e false t
-  can_be_made J D e must (varargs t n) = do x ← can_be_made J D e false t; give (x && is_count (put_val e n))
-  can_be_made J D e must (type x) = param_made J D e x
-  can_be_made J D e must (named n ps) = do
-    x ← params_made J D e ps
+  within_bounds J D e (vararg t) = within_bounds J D e t
+  within_bounds J D e (varargs t n) = within_bounds J D e t
+  within_bounds J D e (type (typ t)) = within_bounds J D e t
+  within_bounds J D e (named n ps) = do
+    x ← params_within J D e ps
     cond x (within_all J D (or_else (wrapper D n) bottom) (given (put_vals e ps))) (give false)
-  can_be_made J D e must t = give true
+  within_bounds J D e t = give true
 
-  pub param_made : Judge → Defs → Map Val → Val → Do Bool
-  param_made J D e (typ t) = can_be_made J D e false t
-  param_made J D e x = give true
-
-  pub params_made : Judge → Defs → Map Val → Vals → Do Bool
-  params_made J D e (more x vs) = do y ← param_made J D e x; z ← params_made J D e vs; give (y && z)
-  params_made J D e vs = give true
+  pub params_within : Judge → Defs → Map Val → Vals → Do Bool
+  params_within J D e (more (typ t) vs) = do y ← within_bounds J D e t; z ← params_within J D e vs; give (y && z)
+  params_within J D e (more v vs) = params_within J D e vs
+  params_within J D e vs = give true
 
 abbrev pub field_made : Judge → Defs → Ty → ℕ → Do Bool
 field_made J D (named n ps) i = cond (eqb n K.Tuple′ || eqb n K.NamedTuple′) (give true) (elim (nth D.types n) [
-    some d ↦ elim (nth (types_given D n d) i) [ some u ↦ can_be_made J D (bind d.params (given ps)) true u | none ↦ give true ]
+    some d ↦ elim (nth (types_given D n d) i) [ some u ↦ within_bounds J D (bind d.params (given ps)) u | none ↦ give true ]
   | none ↦ give true
   ])
 field_made J D t i = give true
 
+-- a field's type after the parameters are in it
+abbrev pub remade : Judge → Defs → Ty → Ty → Do Ty
+remade J D (named n empty) u = give u
+remade J D t u = tidy J D u
+
+-- the types of all its fields
+abbrev pub made_types : Judge → Defs → Ty → Do (List Ty)
+made_types J D t = from_place 0 (field_types D t)
+  where
+    from_place : ℕ → List Ty → Do (List Ty)
+    from_place i [] = give []
+    from_place i (u ∷ us) = do ok ← field_made J D t i; v ← remade J D t u; vs ← from_place (suc i) us; give (cond ok v bottom ∷ vs)
+
 -- `fieldtype(t, f)`. `strict`: a field that isn't there is an error; else it's `Union{}`, as one member of a union may have it.
 abbrev pub at_place : Judge → Defs → Bool → Ty → Val → ℕ → Do Ty
 at_place J D strict t f i = elim (nth (field_types D t) i) [
-    some u ↦ do ok ← field_made J D t i; give (cond ok (unwrapped u) bottom)
+    some u ↦ cond (same_ty u bottom) (give bottom) (do ok ← field_made J D t i; v ← remade J D t (unwrapped u); give (cond ok v bottom))
   | none ↦ elim (last_vararg (field_types D t)) [ some w ↦ give w | none ↦ cond strict (out_of_bounds (typ t) f) (give bottom) ]
   ]
 
@@ -563,6 +719,7 @@ fieldtype_in (suc n) J D strict (named k (more names (more (typ (var v)) empty))
         place_of x [] i = none
         place_of x (y ∷ ys) i = cond (same_val x y) (some i) (place_of x ys (suc i))
     number_of (struct t vs) (bits u i) = cond (leb 1 i && leb i (len (given vs))) (some (bits u i)) none
+    number_of (typ (var w)) (bits u i) = cond (alike K.Int64 u) (some (bits u i)) none  -- `NamedTuple`: the names aren't known
     number_of v f = none
 fieldtype_in (suc n) J D strict (named k ps) f = own_field J D strict (named k ps) f
 fieldtype_in (suc n) J D strict t f = type_error "fieldtype" "" K.DataType (typ t)

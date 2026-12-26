@@ -27,7 +27,6 @@ export function sample(add:(k:string,t:string,call:string,line:string)=>void){
     'for (n, xs) in &rows::characters_with_char(&num(65), &[num(97), num(98)], Vec::new()) { crate::tag("cons"); crate::tag("pair"); crate::nat(n); crate::numbers(xs); } crate::tag("nil");')
   plain("ℕ","ja.root_below 8 121","crate::nat(&rows::arithmetic_root_below(&num(8), &num(121)));")
   plain("jstate.Val","jknown.eqtable_pop","crate::value(&rows::known_eqtable_pop());")
-  plain("List ℕ","jr.sort_text s.defs (jstate.named 0 jstate.empty)","crate::numbers(&rows::typerows_sort_text(&heap.defs, &Ty::Named(0, Vec::new())));")
   plain("jstate.Ty","jknown.Int32","crate::ty(&rows::known_Int32());")
   plain("jstate.Vals","jtypes.spread (jstate.more (jstate.typ (jstate.varargs jstate.bottom (jstate.bits jstate.bottom 2))) jstate.empty)",
     'let t = Ty::Varargs(Box::new(Ty::Bottom), Box::new(Val::Bits(Ty::Bottom, num(2)))); crate::cells(&rows::types_spread(&[Some(Val::Typ(t))]));')

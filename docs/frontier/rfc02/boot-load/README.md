@@ -66,9 +66,9 @@ What it doesn't say:
   `Cwstring`, which Base makes. What needs those doesn't work in this world
   yet: finalizers, `gensym`, splatting an iterator, `modifyfield!` and
   its relatives, a quoted expression in a function (`:(a + b)`), `WeakRef(x)`,
-  and probably tasks, generated functions and `exit`. **These don't stop the
-  run: they throw a `MethodError` that a program can catch, so an answer can be
-  wrong without a word** (F74 in [the register](../register/findings.md)).
+  and probably tasks, generated functions and `exit`. A call of a value that
+  isn't there stops the run and says so (F74 in
+  [the register](../register/findings.md)).
 
 ## Files
 

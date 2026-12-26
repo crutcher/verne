@@ -28,6 +28,14 @@ does not supply the values of globals. Those still need ordinary bindings.
 The raw binding partition row still uses the older sparse export facts.
 It does not reconstruct every partition flag.
 
+## What an image leaves out
+
+An image says which modules a program's own modules use. It leaves out three
+things of rc1's state: what `Main` uses while the program has no module of its
+own, the flags of a binding, and most names of the modules that aren't the
+program's. A run that asks for such a name stops and says so. Nothing notices
+that a program asks for one of the other two.
+
 * [Directory](src/Directory.antt) answers export queries and the default
   name query outside Main. A missing directory, a request for private names
   or a different combination of flags stops the run. Order belongs to this
