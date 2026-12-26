@@ -21,6 +21,9 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   otherwise `error`.
 - `types T`: the same, for the programs that ask about types (`typeof`, `isa`, `<:` over defined
   abstract types and structs, #740), which `difftest.ts lower` generates as an operation of their own.
+- `irun T`: the same, for indexed assignment's programs (#2090): a mutable struct whose `getindex`,
+  `setindex!`, `firstindex` and `lastindex` print what they are given, assigned through `a[I…] = v`,
+  `op=`, splats and chains (`genIndexRunProgram`), an operation of their own in `difftest.ts lower`.
 - `mrun T`: `run T`, with each statement run by the machine instead of the recursion
   (`lower::run::run_program_by` with `Root::Machine`, #921). The two evaluators are proved to agree
   (`eval`'s `lemmas/Agree.antt`); `difftest.ts lower` draws `run` and `mrun` alike, so both roots are
