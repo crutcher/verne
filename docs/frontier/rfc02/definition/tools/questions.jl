@@ -471,16 +471,24 @@ end
 function main(n, seed, path)
     n, seed = parse(Int, n), parse(Int, seed)
     Random.seed!(RNG, seed)
+    start_export()
+    below = subtypes(n)
+    more = specific(n)
+    calls, methods_ = choices(ONLY == "" ? n : 1, 40)
+    fitting = fitted(ONLY == "" ? cld(n, 2) : n)
+    write_questions(n, seed, path, below, more, calls, methods_, fitting)
+end
+
+function start_export()
     for (name, from) in ("runs" => "julia.Rows", "nobody" => "julia.Rows", "several" => "julia.Rows", "Choice" => "julia.Rows", "Bool" => "std.Bool", "Option" => "std.Option")
         Export.MODULE_OF[name] = from
         push!(Export.TAKEN, name)
     end
     foreach(name -> push!(Export.TAKEN, name), ("defs", "subtypes", "specific", "fitted", "a_method"))
     Export.begin_with_the_known()
-    below = subtypes(n)
-    more = specific(n)
-    calls, methods_ = choices(ONLY == "" ? n : 1, 40)
-    fitting = fitted(ONLY == "" ? cld(n, 2) : n)
+end
+
+function write_questions(n, seed, path, below, more, calls, methods_, fitting)
     declarations = Export.declarations([]; with_fields = false)
 
     said(x) = Export.plainly(x)
@@ -513,6 +521,9 @@ function main(n, seed, path)
         length(declarations), " declarations")
 end
 
+include("flood.jl")
 end
 
-Questions.main(ARGS...)
+if abspath(PROGRAM_FILE) == @__FILE__
+    !isempty(ARGS) && ARGS[1] == "--flood" ? Questions.flood(ARGS[2:end]...) : Questions.main(ARGS...)
+end
