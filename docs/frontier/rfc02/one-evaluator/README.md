@@ -161,6 +161,8 @@ Fuel bounds transitions. The cost of a transition depends on arithmetic,
 allocation and release. An elementary power refuses exponents above 4096.
 [Power](terms/src/Power.antt) uses two such powers for exponents up to
 8192. Set `SINGLE_POWER=1` at generation to reproduce the shorter range.
+Both terms have the same mathematical meaning. A successful call is
+correct with either term, but the two can finish different programs.
 An arithmetic refusal and a fuel refusal both give no value. File numerals
 fit in 64 bits. Intermediate naturals may grow larger. Recording retains
 one observation per move, and the host has separate process time, output
