@@ -1,12 +1,13 @@
 // Tests of tools/typescript/src/julia_tests.ts and lib/julia_tests.ts (#2551).
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
 import { comparisonLines, extract, type Extracted, type FileShape } from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
   asIssues,
+  capped,
   bare,
   blockers,
   bothPasses,
@@ -47,7 +48,7 @@ const cmp = (depth: number, verdict: string, ...terms: string[]) => {
 
 test.skipIf(juliaVersion() !== referenceJulia())("the fixture's shape is what the reader gives (needs the reference Julia)", () => {
   const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/sample.jl");
-  const done = Bun.spawnSync([cmd, ...args], { cwd: ROOT });
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.exitCode).toBe(0);
   expect(JSON.parse(done.stdout.toString())).toEqual(shape());
 });
@@ -453,4 +454,56 @@ test("a function's methods count once downstream, their needs joined; a program 
   expect(d.get("name:show")).toEqual({ programs: 1, functions: 0, alone: 0 });
   expect(uses(g).get("show")).toEqual({ direct: 1, reach: 1 });
   expect(uses(g).get("b")).toEqual({ direct: 0, reach: 0 });
+});
+
+// ---- scale (layer 5)
+
+const helped = (tree?: string) =>
+  extract(
+    JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")) as FileShape,
+    readFileSync(join(DATA, "test", "helped.jl")),
+    "Julia X",
+    tree,
+  );
+
+test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is what the reader gives (needs the reference Julia)", () => {
+  const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/helped.jl");
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.exitCode).toBe(0);
+  expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")));
+});
+
+test("a test whose names come from an included helper file loads it from the tree; without the tree it is skipped", () => {
+  const [needs, plain] = helped("../src/C");
+  expect(needs?.need).toBe("included");
+  expect(needs?.program?.split("\n").slice(1, 3)).toEqual(['include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
+  expect(plain?.need).toBe("literal");
+  expect(plain?.program).not.toContain("include");
+  expect(helped()[0]?.skip).toBe("include");
+});
+
+test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helper runs in Julia from where programs are written (needs the reference Julia)", () => {
+  const dir = join(ROOT, "build", "julia_tests_test", "programs");
+  mkdirSync(dir, { recursive: true });
+  cpSync(join(DATA, "test"), join(ROOT, "build", "julia_tests_test", "src", "C", "test"), { recursive: true });
+  const x = helped("../src/C")[0] as Extracted;
+  writeFileSync(join(dir, "helped.jl"), x.program as string);
+  const [cmd = "", ...args] = juliaCommand(join(dir, "helped.jl"));
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.stdout.toString()).toBe("true\n4\n4\n");
+});
+
+test("Verne stopping at a Base name or a macro it lacks is a refusal; at the program's own name, a difference", () => {
+  const julia: Outcome = { status: "ok", stdout: "true\n", timedOut: false };
+  const verne = (name: string): Outcome => ({ status: `UndefVarError: \`${name}\` not defined in \`Main\``, stdout: "", timedOut: false });
+  const lacks = (n: string) => n.startsWith("@") || n === "include";
+  expect(judge("test", julia, verne("include"), "p.jl", lacks)).toEqual({ verdict: "refused", detail: "lacks include" });
+  expect(judge("test", julia, verne("@test"), "p.jl", lacks)).toEqual({ verdict: "refused", detail: "lacks @test" });
+  expect(judge("test", julia, verne("x"), "p.jl", lacks).verdict).toBe("differ");
+  // Julia's own error is the same: the program agrees.
+  const same: Outcome = { status: "UndefVarError: `include` not defined in `Main`", stdout: "", timedOut: false };
+  expect(judge("throws", same, verne("include"), "p.jl", lacks).verdict).toBe("agree");
+  const report: Verdict[] = [{ id: "t.jl:1", verdict: "refused", detail: "lacks include", hash: "" }];
+  const all: Extracted[] = [{ id: "t.jl:1", path: "t.jl", line: 1, kind: "test", program: "x", globals: [] }];
+  expect([...(blockers(all, report, new Map(), new Set()).blocked.get("t.jl:1") ?? [])]).toEqual(["name:include"]);
 });

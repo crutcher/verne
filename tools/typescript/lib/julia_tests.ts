@@ -22,7 +22,8 @@
  *   a `@testset … begin` becomes the `let` that Test makes of it, and a `@testset … for` its loop; a
  *   `begin` block adds nothing;
  * - the file's `using` and `import` lines are kept when a name the program needs is defined by none of
- *   the file, Base or Core (by Test, or by a package).
+ *   the file, Base or Core (by Test, or by a package); and when the file `include`s a helper file
+ *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree.
  * A name a loop or `let` binds hides the same name outside it. Too much setup is harmless, as Julia's
  * run of the program is the expectation; too little makes Julia fail, and the program is dropped.
  */
@@ -81,11 +82,12 @@ export interface FileShape {
 }
 
 /**
- * What a test needs, most demanding first (the survey's columns): a package's names (`using` kept), Test's
- * own, a macro besides Test's, helper definitions (functions, types, constants), setup statements, only
- * the `for`, `while`, `let` or `if` around it, or nothing but Base: literals and Base's functions.
+ * What a test needs, most demanding first (the survey's columns): a package's names (`using` kept), a
+ * helper file the test file `include`s (loaded from the tree), Test's own, a macro besides Test's, helper
+ * definitions (functions, types, constants), setup statements, only the `for`, `while`, `let` or `if`
+ * around it, or nothing but Base: literals and Base's functions.
  */
-export const NEEDS = ["package", "Test", "macros", "helpers", "setup", "wrapped", "literal"] as const;
+export const NEEDS = ["package", "included", "Test", "macros", "helpers", "setup", "wrapped", "literal"] as const;
 export type Need = (typeof NEEDS)[number];
 
 /** Why a test isn't made into a program. */
@@ -210,6 +212,20 @@ function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string
 /** The statements before the test in each of its frames, outermost first. */
 const before = (frames: Frame[]) => frames.flatMap((f) => f.body.slice(0, f.index));
 
+/** An `include` of a helper file by a literal path, as test files load them: `include("testhelpers/X.jl")`, also under `isdefined(Main, :X) || @eval Main`. */
+const INCLUDE = /^\s*(?:isdefined\(Main,\s*:\w+\)\s*\|\|\s*)?(?:@eval\s+Main\s+)?include\("([^"$\\]+)"\)\s*$/;
+
+/**
+ * The helper files loaded before the test, in any of its frames, as lines that load them from the
+ * exported tree: `tree` is the tree's path from the program's directory, and the path is the test file's
+ * directory's (`include` reads a path from the file's own directory).
+ */
+const includes = (src: Buffer, frames: Frame[], path: string, tree: string) =>
+  before(frames)
+    .map((st) => INCLUDE.exec(statementText(src, st)))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${m[1]}`)})`);
+
 /** The `using`/`import` lines before the test, in any of its frames. */
 const usings = (src: Buffer, frames: Frame[]) => before(frames).filter((st) => st.k === "using").map((st) => statementText(src, st));
 
@@ -258,8 +274,12 @@ export function header(id: string, kind: string, source: string): string {
   return `# ${kind === "throws" ? "@test_throws" : "@test"} at ${id} of ${source}, extracted by tools/typescript/src/julia_tests.ts (#2551)`;
 }
 
-/** Every test of a file: a program for each one that can have one, and why not for the others. */
-export function extract(shape: FileShape, src: Buffer, source: string): Extracted[] {
+/**
+ * Every test of a file: a program for each one that can have one, and why not for the others. `tree`,
+ * the Julia tree's path from the directory the programs are written to, lets a test whose names come
+ * from a helper file the test file `include`s load it from there; without it such a test is skipped.
+ */
+export function extract(shape: FileShape, src: Buffer, source: string, tree?: string): Extracted[] {
   const out: Extracted[] = [];
   const perLine = new Map<number, number>();
   const idOf = (line: number) => {
@@ -318,7 +338,10 @@ export function extract(shape: FileShape, src: Buffer, source: string): Extracte
         need = "Test";
         prelude = ["using Test"];
       } else if (hasInclude(frames)) {
-        return { ...base, skip: "include" };
+        const loads = tree === undefined ? [] : includes(src, frames, shape.path, tree);
+        if (loads.length === 0) return { ...base, skip: "include" };
+        need = "included";
+        prelude = [...(testNames.size > 0 ? ["using Test"] : []), ...loads, ...pkgs];
       } else if (pkgs.length > 0) {
         need = "package";
         prelude = testNames.size > 0 ? ["using Test", ...pkgs] : pkgs;
@@ -330,7 +353,7 @@ export function extract(shape: FileShape, src: Buffer, source: string): Extracte
     else if (setup.length > 0) need = "setup";
     else if (frames.some((f) => f.owner !== null && f.how === "wrap")) need = "wrapped";
     else need = "literal";
-    const globals = [...new Set(held.flatMap((x) => x.glob ?? []))].sort();
+    const globals = [...new Set([...held.flatMap((x) => x.glob ?? []), ...(need === "included" ? ["include"] : [])])].sort();
     return { ...base, need, program: [header(base.id, st.k, source), ...prelude, text, ""].join("\n"), globals };
   };
 

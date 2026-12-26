@@ -32,6 +32,8 @@
 # - A node is a specialisation, not a method: a method's specialisations together reach far more than
 #   any one does (`+(::Number, ::Number)` promotes, so its specialisations reach every type's `+`), and
 #   merged they make one cycle of most of Base.
+# - A helper file the program `include`s is loaded into `Main`, from beside the program, as when Julia
+#   runs it. Its methods are the program's own, looked through as the program's are.
 # - The test harness's own printing, `println(repr(X))`, is read as `X`: what the test needs is its value.
 #   (A test that itself is `println(repr(X))` loses its printing, which is rare.)
 #
@@ -193,11 +195,12 @@ method_of(e) = e isa Method ? e : e isa Core.MethodInstance ? e.def : (d = e.def
 "The specialisation an edge names (a `CodeInstance`'s `MethodInstance`), or a dynamic site's `Method`."
 spec_of(e) = e isa Method || e isa Core.MethodInstance ? e : (d = e.def; d isa Core.MethodInstance ? d : d.def)
 
-"Whether a method is the program's own: defined in the program's module or one inside it."
+"Whether a method is the program's own: defined in the program's module, or in `Main` (a helper file's), or a module inside either."
 function own(m::Method, M::Module)
     mod = m.module
     while true
-        mod === M && return true
+        (mod === M || mod === Main) && return true
+        Base.is_root_module(mod) && return false  # Base, Core, a package: `parentmodule(Base) === Main`
         p = parentmodule(mod)
         p === mod && return false
         mod = p
@@ -355,6 +358,11 @@ end
 "A top-level statement: a definition is evaluated; another is typed, then evaluated unless it is the last."
 function step!(direct::Set{Int}, M::Module, x, last::Bool, seen::IdDict{Any,Bool})
     x = unharness(macroexpand(M, x))
+    # A helper file goes into `Main`, as when Julia runs the program: it is then `using .Main.Helper`.
+    if x isa Expr && x.head == :call && x.args[1] === :include
+        Core.eval(Main, x)
+        return
+    end
     if defines(x)
         Core.eval(M, x)
         return
@@ -401,5 +409,6 @@ end
 for l in eachline(stdin)
     isempty(l) && continue
     id, path = split(l, '\t'; limit = 2)
-    analyze(String(id), String(path))
+    # The program's own path, so that its `include("…")` reads from beside it, as when Julia runs it.
+    task_local_storage(() -> analyze(String(id), String(path)), :SOURCE_PATH, abspath(path))
 end
