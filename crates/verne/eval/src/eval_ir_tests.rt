@@ -924,6 +924,120 @@ fn declares_constants() -> u8
     }).finish()
 }
 
+/// `Core.declare_global(Main, :x, strong)`, as lowering calls it (#2525).
+fn declare(x: &[u8], strong: bool) -> Stmt {
+    let mut ops = Vec::new();
+    ops.push(Operand::Global(Module::Core, b"declare_global".to_vec()));
+    ops.push(Operand::Literal(base::values::main_module()));
+    ops.push(Operand::Literal(Value::Symbol(Box::new(x.to_vec()))));
+    ops.push(Operand::Literal(Value::Bool(strong)));
+    Stmt::Call(ops)
+}
+
+/// Statements run in a new process, then `nothing` returned: how the run ended, and `x`'s binding.
+fn declared(mut s: Vec<Stmt>) -> (Run, Option<BindingKind>) {
+    s.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+    let (run, p) = run_ir(1000, &code(s, &[]));
+    (run, find(&p.globals, b"x"))
+}
+
+/// An untyped declaration (#2525), as 1.14.0-rc1's `jl_declare_global` makes it: a weak one declares a
+/// name Main doesn't bind, a strong one makes it a global of type `Any`, also from a weak one, and a
+/// global, a constant or a typed global stays. What follows tells them apart as rc1 does: a typed
+/// declaration and `const` over a strong one are Julia's errors, over a weak one they bind; an
+/// assignment makes either an untyped global with the value. A read of a declared global with no value
+/// is refused (rc1: "This global was declared but not assigned."), and so are other arguments.
+#[test]
+#[partial]
+fn declares_untyped_globals() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let int = || -> Operand total_if { ⊤ } { Operand::Global(Module::Main, b"Int".to_vec()) };
+        let one = || -> Rhs total_if { ⊤ } { Rhs::Atom(Operand::Literal(Value::Int(1))) };
+        let to_x = || -> Target total_if { ⊤ } { Target::ToGlobal(Module::Main, b"x".to_vec()) };
+        let weak = || -> Option<BindingKind> total_if { ⊤ } { Some(BindingKind::Declared) };
+        let strong = || -> Option<BindingKind> total_if { ⊤ } { Some(BindingKind::Typed(crate::process::ANY_HANDLE, None)) };
+        // `Any`'s handle is the seeded store's `Any`.
+        let store = types::type_of::seeded();
+        let any = match store.get(crate::process::ANY_HANDLE as usize) {
+            Some(types::Node::Any) => true,
+            _ => false,
+        };
+        expect_that_pure!(log, any, eq(true));
+        // Weak, strong, and strong over weak, and weak over strong.
+        let mut a = Vec::new();
+        a.push(declare(b"x", false));
+        expect_that_pure!(log, declared(a), eq((Run::returned(Value::Nothing), weak())));
+        let mut b = Vec::new();
+        b.push(declare(b"x", true));
+        expect_that_pure!(log, declared(b), eq((Run::returned(Value::Nothing), strong())));
+        let mut c = Vec::new();
+        c.push(declare(b"x", false));
+        c.push(declare(b"x", true));
+        c.push(declare(b"x", false));
+        expect_that_pure!(log, declared(c), eq((Run::returned(Value::Nothing), strong())));
+        // A global with a value, a constant and a typed global stay.
+        let mut d = Vec::new();
+        d.push(Stmt::Assign(to_x(), one()));
+        d.push(declare(b"x", true));
+        d.push(declare(b"x", false));
+        expect_that_pure!(log, declared(d), eq((Run::returned(Value::Nothing), Some(BindingKind::Assigned(Value::Int(1))))));
+        let mut e = Vec::new();
+        e.push(Stmt::DeclareConst(b"x".to_vec(), Operand::Literal(Value::Int(2))));
+        e.push(declare(b"x", true));
+        expect_that_pure!(log, declared(e), eq((Run::returned(Value::Nothing), Some(BindingKind::Constant(Value::Int(2))))));
+        let mut f = Vec::new();
+        f.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        f.push(declare(b"x", true));
+        f.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        expect_that_pure!(log, declared(f).0, eq(Run::returned(Value::Nothing)));
+        // Assigned after either: a global with the value.
+        let mut g = Vec::new();
+        g.push(declare(b"x", true));
+        g.push(Stmt::Assign(to_x(), one()));
+        expect_that_pure!(log, declared(g), eq((Run::returned(Value::Nothing), Some(BindingKind::Assigned(Value::Int(1))))));
+        let mut h = Vec::new();
+        h.push(declare(b"x", false));
+        h.push(Stmt::Assign(to_x(), one()));
+        expect_that_pure!(log, declared(h), eq((Run::returned(Value::Nothing), Some(BindingKind::Assigned(Value::Int(1))))));
+        // A typed declaration and `const`: bound over a weak one, Julia's errors over a strong one.
+        let mut i = Vec::new();
+        i.push(declare(b"x", false));
+        i.push(Stmt::DeclareConst(b"x".to_vec(), Operand::Literal(Value::Int(2))));
+        expect_that_pure!(log, declared(i), eq((Run::returned(Value::Nothing), Some(BindingKind::Constant(Value::Int(2))))));
+        let mut j = Vec::new();
+        j.push(declare(b"x", true));
+        j.push(Stmt::DeclareConst(b"x".to_vec(), Operand::Literal(Value::Int(2))));
+        expect_that_pure!(log, declared(j).0, eq(Run::threw(Exception::ErrorException(b"cannot declare Main.x constant; it was already declared global".to_vec()))));
+        let mut k = Vec::new();
+        k.push(declare(b"x", false));
+        k.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        expect_that_pure!(log, declared(k).0, eq(Run::returned(Value::Nothing)));
+        let mut l = Vec::new();
+        l.push(declare(b"x", true));
+        l.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        expect_that_pure!(log, declared(l).0, eq(Run::threw(Exception::ErrorException(b"cannot set type for global Main.x. It already has a value or is already set to a different type.".to_vec()))));
+        // A read of a declared global with no value, and other arguments: refused.
+        let mut r = Vec::new();
+        r.push(declare(b"x", false));
+        r.push(Stmt::Atom(Operand::Global(Module::Main, b"x".to_vec())));
+        expect_that_pure!(log, declared(r).0, eq(Run::threw(Exception::Unsupported)));
+        let mut w = Vec::new();
+        let mut ops = Vec::new();
+        ops.push(Operand::Global(Module::Core, b"declare_global".to_vec()));
+        ops.push(Operand::Literal(base::values::base_module()));
+        ops.push(Operand::Literal(Value::Symbol(Box::new(b"x".to_vec()))));
+        ops.push(Operand::Literal(Value::Bool(false)));
+        w.push(Stmt::Call(ops));
+        expect_that_pure!(log, declared(w), eq((Run::threw(Exception::Unsupported), None)));
+        Ok(())
+    }).finish()
+}
+
 /// The last declaration's flags, and how many field names and types it has.
 fn last_decl(ds: &[types::Decl]) -> (u32, usize, usize) {
     let n = ds.len();
