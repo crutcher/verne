@@ -31,7 +31,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 
   | Operation | Contract |
   |---|---|
-  | `add`, `mul`, `pow(e)` | `self + other`, `self * other`, `self ^ e`. `mul` is long multiplication in place: each limb of `other` adds its row into one vector, a multiply and an add a limb (#122) |
+  | `add`, `mul`, `pow(e)` | `self + other`, `self * other`, `self ^ e`. `mul` is long multiplication in place: each limb of `other` adds its row into one vector, a multiply and an add a limb (#122). From 128 limbs in both factors, it is Karatsuba's method: three products of half the size in place of four |
   | `sub` | `self - other`, which requires `other ≤ self` |
   | `mul_small_add(f, t)` | `self * f + t`, for a word `f` and `t` |
   | `divrem(d)`, `divrem_small(d)` | `(self / d, self % d)`, which requires `0 < d`. `divrem` is long division a word at a time, normalized as in Knuth's algorithm D (#122) |
@@ -99,7 +99,7 @@ Every function is total and proved. A `requires` is the only way an operation ca
 | `Bits.antt` | Limbs as bits: a limb of a value, logic on limbs, counting ones |
 | `Digits.antt` | Digit lists and their values, and a word of digits at a time (`chunk-step`, `digit-push`, `rest-below`) |
 | `Round.antt` | Rounding: `log2-unique`, `round-core`, and the cases that carry into a new bit |
-| `Mul.antt` | Long multiplication in place: writing one limb (`value-set`), weights adding as exponents (`weight-add`), a row's step (`row-step`), and a limb past a number's weight being 0 (`zero-at-weight`) |
+| `Mul.antt` | Long multiplication in place: writing one limb (`value-set`), weights adding as exponents (`weight-add`), a row's step (`row-step`), and a limb past a number's weight being 0 (`zero-at-weight`). Karatsuba's method: a number as its halves (`value-halves`), the middle product (`karatsuba`), and the halves' sums having at most one limb more (`short-sum`), which makes the recursion end |
 | `Invariants.antt` | Each loop's invariant |
 | `Impls.antt` | The comparison traits' laws |
 | `Lib.antt` | The answers to the goals the default tactic leaves |
