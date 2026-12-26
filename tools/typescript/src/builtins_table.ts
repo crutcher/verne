@@ -19,7 +19,9 @@
  * - `prints`, `nothrow`, `min` and `max` (`-` for any number) are the facts `proofs/Table.antt`'s `Sound`
  *   states, proved for each row here (`proofs/TableSound.antt`).
  * - `flags`, comma-separated or `-`: `core` (Core's function, under `Core.Builtin`), `proc` (reads the
- *   process's definitions), `nofn` (no function value a program can read), and `fuzz` (eval's difftest
+ *   process's definitions), `nofn` (no function value a program can read), `kw` (Base's function has
+ *   methods that take keywords, `!isempty(Base.kwarg_decl(m))` for one of `methods(f)` in the reference
+ *   Julia: a keyword call of it is refused, not a `MethodError`, #2559), and `fuzz` (eval's difftest
  *   driver calls it by name, in table order).
  *
  * Each intrinsic is also called by the name its value shows, `Core.Intrinsics.NAME`; those rows are
@@ -42,7 +44,7 @@ export const INTRINSIC_BASE = 1000;
 /** How many names each part of `op_of`'s code looks up (#2352). */
 const LOOKUP_PART = 80;
 export const INTRINSIC_PREFIX = "Core.Intrinsics.";
-const FLAGS = new Set(["core", "proc", "nofn", "fuzz"]);
+const FLAGS = new Set(["core", "proc", "nofn", "kw", "fuzz"]);
 const HEADER = "key\tname\tkind\tprints\tnothrow\tmin\tmax\tflags";
 
 export type Row = {
@@ -195,6 +197,7 @@ export function code(rows: Row[]): string {
   const last = intr.length ? intr[intr.length - 1]!.op : INTRINSIC_BASE - 1;
   const core = member(flagged(rows, "core"));
   const proc = member(flagged(rows, "proc"));
+  const kw = member(flagged(rows, "kw"));
   const nofn = notMember(flagged(rows, "nofn"));
   const o: string[] = [];
   o.push(
@@ -226,6 +229,13 @@ export function code(rows: Row[]): string {
     `    ensures { result ≡ spec.proc_op k }`,
     `{`,
     `    ${proc.code}`,
+    `}`,
+    ``,
+    `/// Whether operation \`k\`'s function in Base has methods that take keywords (\`spec.kw_op\`, #2559).`,
+    `pub fn kw_op(k: u64) -> bool`,
+    `    ensures { result ≡ spec.kw_op k }`,
+    `{`,
+    `    ${kw.code}`,
     `}`,
     ``,
     `/// Whether operation \`k\`'s function is Core's (\`spec.core_op\`).`,
@@ -307,6 +317,7 @@ export function spec(rows: Row[]): string {
   const last = intr.length ? intr[intr.length - 1]!.op : INTRINSIC_BASE - 1;
   const core = member(flagged(rows, "core"));
   const proc = member(flagged(rows, "proc"));
+  const kw = member(flagged(rows, "kw"));
   const nofn = notMember(flagged(rows, "nofn"));
   const o: string[] = [];
   o.push(
@@ -397,6 +408,11 @@ export function spec(rows: Row[]): string {
     `-- \`Reflect.run_builtin\`, never by \`call_full\`, which has no definitions to read.`,
     `abbrev pub proc_op : ℕ → Bool`,
     `proc_op k = ${proc.spec}`,
+    ``,
+    `-- Whether operation \`k\`'s function in Base has methods that take keywords (#2559): a keyword call`,
+    `-- of it may run, or throw what its keywords' names decide, which \`Core.kwcall\` doesn't get yet (#2046).`,
+    `abbrev pub kw_op : ℕ → Bool`,
+    `kw_op k = ${kw.spec}`,
     ``,
     `-- Whether operation \`k\`'s function is Core's, under \`Core.Builtin\`.`,
     `abbrev pub core_op : ℕ → Bool`,
