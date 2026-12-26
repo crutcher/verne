@@ -543,13 +543,14 @@ as Base's, from a new process: the small prelude's methods, which a program then
 (`in_base`, #2449), and a definition of a function Base binds is renamed by Base's path (`base_def`):
 `function first(itr)` lowers as `function Base.first(itr)` does, a method on `typeof(Base.first)`. The
 statements run with Base open to them (eval's `pr.open_base`), so they may add a method of any of Base's
-functions, where a program may add only #2064's. At the end (`seal`) every method body's globals are made
-Base's (`rehome_stmt`: `Main.iterate` becomes `Base.iterate`, so a program's own `iterate` in Main never
-stands for Base's), and Base is sealed at the current world (`pr.seal_base`): the entries before it are
-Base's. Base's source may only add methods to Base's functions, for now: a run that binds a name in
-Main, changes Main's naming state, writes anything, or leaves a body that assigns a global or declares
-anything ends refused, `R10000`. Base's own new bindings (helpers such as `_findfirst_rec`) wait for
-modules (#2353).
+functions, where a program may add only #2064's. They run in Base (module 1, `Process.current`): a name a
+statement binds (a helper such as `_findfirst_rec`) is Base's own (`Process.base_globals`), and each
+statement's code and bodies are made Base's as they lower (`rn.home`, by `homes::home_ci`, as a user
+module's are: `Main.iterate` becomes `Base.iterate`, so a program's own `iterate` in Main never stands
+for Base's). At the end (`seal`) Base is sealed at the current world (`pr.seal_base`): the entries before
+it are Base's, and what follows runs in Main. A run that binds a name in Main, changes Main's naming
+state, writes anything, or leaves a body that assigns a global or declares anything ends refused,
+`R10000`.
 
 
 **Constants (#1867).** Desugaring makes `const x = v` the value bound to `#const` (`const_ssa`, a name no
