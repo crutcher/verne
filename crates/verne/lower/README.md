@@ -129,10 +129,10 @@ A chain whose first left side is an index, `a[i] = b[j] = v` (`chain_of`), is Ju
 `expand_assignment` of a chain: the last value first, bound to `#chain` unless it is a name, which each
 left side then reads again; then each left side assigned it, the innermost first (`set_of`, or `assign`
 for a name; any other left side `bad`); then the value, read again. A chain whose first left side is a
-name still nests, `x = (a[i] = v)`. That is the same but where the index names `end` or `begin` (rc1
-reads `v` before `a` there), is splatted (rc1 reads `v` before the indices), or `v` is a name (rc1 reads it
-again after `setindex!`): those three are refused (`chain_differs`, `bad`) until they follow rc1's order
-(#2603). The M4 proofs (`proofs/Front.antt`) show that no M4 value is refused so (`m4-not-differs`).
+name and whose next is an index, `x = a[end] = v`, is the same chain (`eq_of`'s name clause, `set_eq`,
+#2603): nesting it, `x = (a[end] = v)`, would read `a` before `v`, bind splatted indices before `v`, and
+read a name `v` once. A chain of names only, `x = y = v`, nests. No M4 value assigns to an index
+(`m4-not-set`, `proofs/Front.antt`), so M4's proofs see `x = v` as `assign`.
 
 Not yet (`bad`): a keyword index, and an `end` that the replacement doesn't reach
 (in an assignment, a scope block, a loop or a function, or in the body of an inner indexed assignment).

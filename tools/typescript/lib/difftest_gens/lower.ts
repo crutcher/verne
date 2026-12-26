@@ -300,8 +300,8 @@ export function genLowerRunProgram(c: Choices): bigint {
  * Indexed assignment (#2090, #2457): two instances of a mutable struct whose `getindex`, `setindex!`,
  * `firstindex` and `lastindex` print what they are given (one index, several, and the dimension asked);
  * then up to five statements, at top level or in a function of the two, each `a[I…] = v`, `a[I…] op= v`,
- * a chain `a[I…] = b[J…] = v` or `a[I…] = x = v` (`x` printed), or `r = (a[I…] op= v)`. The object
- * is a name or a call that prints; an index a literal, a name, a call that prints, `end` or `begin`
+ * a chain `a[I…] = b[J…] = v` or `a[I…] = x = v` (`x` printed), or `r = (a[I…] = v)` or
+ * `r = (a[I…] += v)`. The object is a name or a call that prints; an index a literal, a name, a call that prints, `end` or `begin`
  * (sometimes less one), or a splat of a tuple, named or printed. A value is a literal, a name, a call
  * that prints, or another instance's index read. JuliaLowering's order shows in what is printed.
  * Each program adds four methods to Base's functions in the oracle's one process: cheap for a run (500
@@ -325,13 +325,11 @@ export function genIndexRunProgram(c: Choices): bigint {
       const last = c.draw(3) === 0n ? `${obj()}[${indices()}] ${op()} ${value()}` : value();
       return `${obj()}[${indices()}] = ${inner} = ${last}${inner === "x" ? "\nprintln(x)" : ""}`;
     }
-    // `r = (a[I…] = v)` is a chain whose first left side is a name, which Verne still nests, and refuses
-    // where that differs from 1.14 (#2603): `I` holding `end`, `begin` or a splat, or `v` a name. So `=`
-    // here takes none of those; `+=` isn't a chain.
-    const update = c.draw(1) === 1n;
-    const plain = () => joined(1n + c.draw(1), ", ", () => ix([lit(), "i", `p(${lit()})`, "s..."], c.draw(update ? 3 : 2)));
-    const v = update ? value() : ix([lit(), `p(${lit()})`, `${ix(["g", "h"], c.draw(1))}[${lit()}]`], c.draw(2));
-    return `r = (${obj()}[${plain()}] ${update ? "+=" : "="} ${v})\nprintln(r)`;
+    // `r = (a[I…] = v)` is a chain whose first left side is a name, which 1.14 lowers as one chain, `v`
+    // first (#2603): so its indices are any, `end`, `begin` and splats too, and `v` may be a name.
+    if (c.draw(1) === 0n) return `r = (${obj()}[${indices()}] = ${value()})\nprintln(r)`;
+    const plain = () => joined(1n + c.draw(1), ", ", () => ix([lit(), "i", `p(${lit()})`, "s..."], c.draw(3)));
+    return `r = (${obj()}[${plain()}] += ${value()})\nprintln(r)`;
   };
   const stmts = joined(1n + c.draw(4), "\n", stmt);
   const head = [

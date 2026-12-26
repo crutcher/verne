@@ -1,7 +1,6 @@
 # A chain whose first left side is a name and whose last value is a name, `x = a[i] = y` (#2603): 1.14
 # reads `y` again for each left side (`expand_assignment`), after `setindex!`, which here rebinds it.
-# Verne nested it, `x = (a[i] = y)`, which reads `y` once, so it refuses the form until it follows 1.14.
-# Lifted by: #2603
+# Nested, `x = (a[i] = y)`, it would read `y` once.
 mutable struct Box
     x::Int
     y::Int
