@@ -325,12 +325,13 @@ export function genIndexRunProgram(c: Choices): bigint {
       const last = c.draw(3) === 0n ? `${obj()}[${indices()}] ${op()} ${value()}` : value();
       return `${obj()}[${indices()}] = ${inner} = ${last}${inner === "x" ? "\nprintln(x)" : ""}`;
     }
-    // `r = (a[I…] = v)` is a chain whose first left side is a name, which Verne still nests (#2090): 1.14
-    // evaluates `v` first of all, so where `I` holds `end`, `begin` or a splat (whose other indices are
-    // then bound before `v`), the order differs. So `=` here takes none of those; `+=` isn't a chain.
+    // `r = (a[I…] = v)` is a chain whose first left side is a name, which Verne still nests, and refuses
+    // where that differs from 1.14 (#2603): `I` holding `end`, `begin` or a splat, or `v` a name. So `=`
+    // here takes none of those; `+=` isn't a chain.
     const update = c.draw(1) === 1n;
     const plain = () => joined(1n + c.draw(1), ", ", () => ix([lit(), "i", `p(${lit()})`, "s..."], c.draw(update ? 3 : 2)));
-    return `r = (${obj()}[${plain()}] ${update ? "+=" : "="} ${value()})\nprintln(r)`;
+    const v = update ? value() : ix([lit(), `p(${lit()})`, `${ix(["g", "h"], c.draw(1))}[${lit()}]`], c.draw(2));
+    return `r = (${obj()}[${plain()}] ${update ? "+=" : "="} ${v})\nprintln(r)`;
   };
   const stmts = joined(1n + c.draw(4), "\n", stmt);
   const head = [
