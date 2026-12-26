@@ -100,13 +100,20 @@ the position and answer of each consumed reply and reconstructs the
 streams. No unproved result supplies a machine transition.
 
 Each queue contains available states ordered by the unproved move count.
-The final two run arguments are the worker index and worker count. Use
+The optional last two arguments are a worker index and worker count. Use
 disjoint subsets on overlapping waves. Put further attempts in separate
 folders. Pass all the folders to the comparison script. It prefers the
-first complete answer and otherwise shows the last attempt. The last
-argument before the queue is a timeout in seconds per driver invocation.
+first complete answer and otherwise shows the last attempt. The separate
+runs table keeps all results. The last
+argument before the queue is a timeout in seconds across playback.
+The initial runs through batch3 and again1 set it per driver invocation.
+A limit written as `@file` reads seconds from a scratch file before each run.
+Workers on the same batch claim IDs by creating a directory. Creating a
+file named `pause` in that batch stops them before taking another ID.
 The limiting move count is a million. Each step and observation has two
-billion ticks of fuel.
+billion ticks of fuel by default. Set `FUEL=100000000000` to repeat the
+later runs. Results can slightly exceed a timeout for process startup,
+shutdown and file I/O.
 
 In the resulting table, `previous` is the historical classification and
 `judge` is the fresh wrapped comparison. Try the union of both right sets.

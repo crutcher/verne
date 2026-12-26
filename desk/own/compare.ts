@@ -10,7 +10,14 @@ const have=(file:string)=>existsSync(W+"/"+file)
 const [file,...attempts]=process.argv.slice(2)
 const ids=Object.keys(json("names")).sort()
 const historic=new Set(read("right").trim().split(/\s+/))
-const rows=[["id","previous","judge","moves","stage","limit_s","elapsed_s","outcome","ending","unproved","wrapped","rc1_1","rc1_2"]]
+const rows=[["id","previous","judge","moves","stage","limit_s","elapsed_s","outcome","ending","unproved","wrapped","rc1_1","rc1_2","fuel","completed_moves"]]
+const runs=[["id","batch","stage","limit_s","elapsed_s","fuel","completed_moves","outcome","requests"]]
+function why(r:any){
+  if(r.reason==="over")return "over"
+  if(!r.reason.startsWith("Error:"))return r.reason
+  return r.reason.startsWith("Error: Run failed")&&r.wall>=r.limit-0.1?"timeout":"driver error"
+}
+const details=(r:any)=>[String(r.fuel??2000000000),String(r.moves??"-")]
 const queue:{id:string,moves:number}[]=[]
 const totals=new Map<string,number>()
 function issue(reason:string){
@@ -47,7 +54,11 @@ for(const id of ids){
   const a=have("answers/"+id+".json")?json("answers/"+id):null
   const judge=a?.verdict??(!have("logs/"+id+".export")?"not exported":read("logs/"+id+".export").startsWith("OK ")?"no answer":"export failed")
   const row=[id,old?"right":"-",judge,String(a?.moves??"-")]
-  const results=attempts.filter(k=>have(k+"/"+id+".json")).map(k=>json(k+"/"+id))
+  const results=attempts.filter(k=>have(k+"/"+id+".json")).map(k=>{
+    const r=json(k+"/"+id)
+    runs.push([id,k,r.stage,String(r.limit),r.wall.toFixed(3),...details(r),why(r),String(r.requests??"-")])
+    return r
+  })
   const result=results.find(r=>r.reason==="over")??results.at(-1)
   if(!result){
     let why="outside"
@@ -65,19 +76,18 @@ for(const id of ids){
   const r=result
   row.push(r.stage,String(r.limit),r.wall.toFixed(3))
   if(r.reason!=="over"){
-    const why=r.reason.startsWith("Error: Run failed")&&r.wall>=r.limit-0.1?"timeout":
-      r.reason.startsWith("Error:")?"driver error":r.reason
-    rows.push([...row,issue(why)])
-    if(why==="driver error")console.error(id,r.reason)
+    rows.push([...row,issue(why(r)),"-","-","-","-","-",...details(r)])
+    if(why(r)==="driver error")console.error(id,r.reason)
     continue
   }
   const w=wrapped(id),raw=json("rc1/"+id),u=equal(r,a),v=equal(r,w)
   const d=raw.map((t:any)=>direct(r,w,t))
   const good=[u,v,...d].every(x=>x==="ok")
   const end=r.end.startsWith("stopped ")?"stopped":r.end
-  rows.push([...row,issue(good?"match":"check"),end,u,v,...d])
+  rows.push([...row,issue(good?"match":"check"),end,u,v,...d,...details(r)])
   if(!good)console.log(id,end,a.end,w.end,u,v,...d)
 }
+writeFileSync(W+"/"+file+"-runs.tsv",runs.map(row=>row.join("\t")+"\n").join(""))
 writeFileSync(W+"/"+file+".tsv",rows.map(row=>row.concat(Array(rows[0].length-row.length).fill("-")).join("\t")+"\n").join(""))
 writeFileSync(W+"/"+file+".queue",queue.sort((a,b)=>a.moves-b.moves).map(x=>x.id+"\n").join(""))
 console.log(Object.fromEntries(totals))

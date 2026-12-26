@@ -1,8 +1,8 @@
 # Speed of the complete evaluator
 
 **Ran** the [ten prefixes](../own/README.md) on the normal driver.
-The version with delayed fields uses **2,703 µs of CPU per move** over
-851 moves. Its median elapsed time is 4,874 µs. Three passes include
+The version with free variable comparison uses **3,067 µs of CPU per move** over
+851 moves. Its median elapsed time is 4,851 µs. Three passes include
 loading, observation and printing. CPU time is user plus system time.
 These are short runs on a shared machine. See [each family](FAMILIES.tsv)
 and [every stage with proof lines](STAGES.tsv).
@@ -18,10 +18,12 @@ and [every stage with proof lines](STAGES.tsv).
 | Method shortlist | 88,182,630 | 2,914 |
 | With type arguments | 82,741,639 | 2,750 |
 | Generated binders | 75,803,224 | 2,515 |
-| [Delayed fields](AFTER.tsv) | 70,410,058 | 2,703 |
+| Delayed fields | 70,410,058 | 2,703 |
+| List length and present values | 67,115,584 | 2,233 |
+| [Free variables and tags](AFTER.tsv) | 54,355,005 | 3,067 |
 
 **Proved** in the [evaluator](../../docs/frontier/rfc02/one-evaluator)
-at `744075b21`. The port is `243353335`. The trial rule in
+at `6ec452856`. The port is `243353335`. The trial rule in
 `terms/src/Fast.antt` handles an arbitrary result relation and stack.
 The native laws justify successful answers. Refusal enters the old code.
 `machine/src/Cache.antt` proves the cost and result of a replay above
@@ -33,8 +35,10 @@ statements of `gen/Talk.antt` are unchanged.
 evaluation and complete proved runs continue. C142 and C188 agree with the wrapped
 image, but direct rc1 also emits a soft-scope warning. The comparison
 retains it.
+U005 prints an extra line in both evaluators and the wrapped image.
+C091 passes with wide input enabled at `18b8939ad`.
 
-**Ran** one cache hit on the ten prefixes. Writing types
-and binding still cost most. **Guess** that the expense of executing
+**Ran** one cache hit on the ten prefixes. Binding effects
+and subtyping still cost most. **Guess** that the expense of executing
 all the smaller functions on pairs and closures will limit further gains.
 A single fast primitive can remove many ticks and save little elapsed time.
