@@ -83,7 +83,7 @@ test("the codemod finds each site's function and spec, and the spec's refusals i
   const sites = [{ line: 6, fn: "f", spec: "f" }, { line: 8, fn: "f", spec: "f" }, { line: 11, fn: "g", spec: "g" }, { line: 12, fn: "g", spec: "g" }, { line: 13, fn: "h", spec: null }];
   const counts: Record<string, number> = { f: 2, g: 1 };
   expect(plan(sites, (s) => counts[s] ?? 0, 2500).map((a) => [a.fn, a.codes, a.specDone])).toEqual([
-    ["f", [2500, 2501], true], ["g", [2502, 2502], true], ["h", [2503], false],
+    ["f", [2500, 2501], true], ["g", [2502, 2503], false], ["h", [2504], false],
   ]);
 });
 

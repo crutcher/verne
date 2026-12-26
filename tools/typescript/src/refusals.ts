@@ -227,8 +227,9 @@ export interface Assigned {
   specDone: boolean;
 }
 
-/** Codes for a file's sites: one each where the spec says `unsupported` as often as the code (in the
- * same order), one for all where the spec says it once, and one each, the spec left to the hand, else. */
+/** Codes for a file's sites, one each; the spec rewritten where it says `unsupported` as often as the code
+ * (in the same order), else left to the hand. A spec that says it less often usually refuses the rest in
+ * helpers (layer 3 of #2544 found three such): sharing one code there would not prove. */
 export function plan(sites: Site[], specCount: (spec: string) => number, first: number): Assigned[] {
   const byFn = new Map<string, Site[]>();
   for (const s of sites) byFn.set(s.fn, [...(byFn.get(s.fn) ?? []), s]);
@@ -237,10 +238,9 @@ export function plan(sites: Site[], specCount: (spec: string) => number, first: 
   for (const [fn, ss] of byFn) {
     const spec = ss[0]!.spec;
     const m = spec === null ? 0 : specCount(spec);
-    const shared = m === 1 && ss.length > 1;
-    const codes = shared ? ss.map(() => next) : ss.map((_, i) => next + i);
-    next += shared ? 1 : ss.length;
-    out.push({ fn, spec, specFile: null, lines: ss.map((s) => s.line), codes, specDone: m === ss.length || shared });
+    const codes = ss.map((_, i) => next + i);
+    next += ss.length;
+    out.push({ fn, spec, specFile: null, lines: ss.map((s) => s.line), codes, specDone: m === ss.length });
   }
   return out;
 }
