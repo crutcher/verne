@@ -1,6 +1,6 @@
 # For tools/typescript/src/julia_tests.ts: reads Julia's own test files (`test/`, `stdlib/*/test`) and
 # writes, for each, the shape the extractor needs, as one line of JSON: each top-level statement, and
-# inside `@testset`s, `for`, `while`, `let`, `if` and `begin` blocks, each statement of the body. A
+# inside `@testset`s, `for`, `while`, `let`, `if`, `begin` and `do` blocks, each statement of the body. A
 # statement has its byte span (0-based, end exclusive, in the file's UTF-8 bytes), its first line, the
 # names it defines, the names it uses, and which of those no definition in the file or Base explains
 # (`ext`). Every `@test`-family macro call is either a statement of its own (`test`, `throws`, `broken`,
@@ -333,6 +333,8 @@ function statement(n, file_names)
     elseif kd == JS.K"let"
         c = kids(n)
         return container("let", n, c[end], file_names)
+    elseif kd == JS.K"call" && !isempty(kids(n)) && k(kids(n)[end]) == JS.K"do"
+        return do_block(n, file_names)
     elseif kd == JS.K"if"
         c = kids(n)
         d = container("if", n, c[2], file_names)
@@ -400,6 +402,24 @@ function container(kind, n, body, file_names)
 end
 
 """
+A call with a `do` block whose body holds tests, `setprecision(53) do … end`: a container whose header,
+the call and the `do` with its arguments, is kept around the test as written. The arguments are what it
+defines, as a `for`'s variables are; the call is what it uses.
+"""
+function do_block(n, file_names)
+    ex = Expr(n)  # (:do, call, (:->, (:tuple, args…), block))
+    call, lambda = ex.args[1], ex.args[2]
+    body = kids(kids(n)[end])[end]
+    d = Dict{String,Any}("k" => "do", "s" => span(n)[1], "e" => span(n)[2], "line" => line(n),
+        "he" => span(body)[1], "inf" => inferred_in(n), "def" => collect(bound!(Set{Symbol}(), lambda.args[1])))
+    hu = Set{Symbol}(); hm = Set{String}()
+    uses!(hu, hm, call)
+    put_names!(d, hu, hm, file_names, Any[call])
+    d["body"] = [statement(c, file_names) for c in kids(body)]
+    return d
+end
+
+"""
 An `elseif` or `else` branch of the `if` `ifnode`, as a container whose header the extractor writes
 from `cond`: each condition before it negated, and its own (for an `elseif`) as it is, each `[s, e, neg]`.
 """
@@ -438,6 +458,7 @@ function file_defined(tree)
         union!(out, defines(ex))
         ex isa Expr && ex.head in (:for, :let) && union!(out, bound!(Set{Symbol}(), first_lhs(ex.args[1])))
         ex isa Expr && ex.head in (:function, :(->)) && union!(out, bound!(Set{Symbol}(), ex.args[1]))
+        ex isa Expr && ex.head == :do && union!(out, bound!(Set{Symbol}(), ex.args[2].args[1]))  # `f(x) do k`'s `k`
         ex isa Expr && union!(out, assigned(ex))
         foreach(walk, kids(n))
     end

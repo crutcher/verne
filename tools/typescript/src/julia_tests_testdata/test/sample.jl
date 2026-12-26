@@ -71,3 +71,10 @@ write(io, "a")
 for c in (pi, length(randstring(4)))
     @test c > 3
 end
+setprecision(53) do
+    s = 2
+    @test s + 1 == 3
+end
+foreach((1, 2)) do k
+    @test k > 0
+end

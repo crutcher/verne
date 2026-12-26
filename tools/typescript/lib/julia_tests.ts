@@ -8,7 +8,7 @@
  *
  * The file's shape comes from `tools/julia/julia_tests_read.jl` (JuliaSyntax, in the reference Julia):
  * a tree of statements, each with its byte span, the names it defines and uses, and, for `@testset`s,
- * `for`, `while`, `let`, `if` and `begin` blocks that hold tests, the statements of the body. This
+ * `for`, `while`, `let`, `if`, `begin` and `do` blocks that hold tests, the statements of the body. This
  * module picks the setup and writes the program; it reads no Julia itself.
  *
  * The setup of a test is picked frame by frame, from the body that holds the test out to the file:
@@ -17,8 +17,9 @@
  *   a `!` function, or of a call made for its effect, `write(io, x)`), or add a method that mentions one
  *   to a function the file doesn't define (`Base.isless(a::T, b::T) = …`), or that break or continue a
  *   loop; a picked statement's names are needed in turn, until nothing more is picked;
- * - each enclosing `for`, `while`, `let` and `if` is kept around the test with its header, as written,
- *   and an `elseif` or `else` branch as `if !(a) && (b)`: the conditions before it false, its own true;
+ * - each enclosing `for`, `while`, `let`, `if` and call with a `do` block (`setprecision(53) do`) is kept
+ *   around the test with its header, as written, and an `elseif` or `else` branch as `if !(a) && (b)`:
+ *   the conditions before it false, its own true;
  *   a `@testset … begin` becomes the `let` that Test makes of it, and a `@testset … for` its loop; a
  *   `begin` block adds nothing;
  * - the file's `using` and `import` lines are kept when a name the program needs is defined by none of
@@ -84,8 +85,8 @@ export interface FileShape {
 /**
  * What a test needs, most demanding first (the survey's columns): a package's names (`using` kept), a
  * helper file the test file `include`s (loaded from the tree), Test's own, a macro besides Test's, helper
- * definitions (functions, types, constants), setup statements, only the `for`, `while`, `let` or `if`
- * around it, or nothing but Base: literals and Base's functions.
+ * definitions (functions, types, constants), setup statements, only the `for`, `while`, `let`, `if` or
+ * `do` around it, or nothing but Base: literals and Base's functions.
  */
 export const NEEDS = ["package", "included", "Test", "macros", "helpers", "setup", "wrapped", "literal"] as const;
 export type Need = (typeof NEEDS)[number];
@@ -123,7 +124,7 @@ export interface Extracted {
 }
 
 const TEST_KINDS = new Set(["test", "throws", "broken", "skip", "other_test"]);
-const CONTAINERS = new Set(["testset", "for", "while", "let", "if", "block", "module"]);
+const CONTAINERS = new Set(["testset", "for", "while", "let", "if", "do", "block", "module"]);
 
 /** A body with the test's place in it, and what encloses the body. */
 interface Frame {
