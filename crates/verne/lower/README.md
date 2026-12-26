@@ -530,12 +530,16 @@ kernel's `chk_top`, so the measurement's mirror stays checked against the real o
 with a `toplevel` among them flattened (`flat`): JuliaSyntax gives `a; b` on one line of a file as a
 `toplevel` inside the file's, and `include` runs each of its arguments as a statement of its own, so
 `y = 2; local y = y` lowers its second statement knowing `y` is a global. Each statement has `fuel`
-steps of its own. The globals a statement's scopes know are the process's assigned ones (`names`), so an
-assignment in one statement makes a global the next ones see. Only assigned globals count, as Julia
-1.14 tests `binding_kind(m, x) === PARTITION_KIND_GLOBAL` (JuliaLowering's
-`is_defined_and_owned_global`, rechecked for #336): a declared-only global, a constant and an import
-don't, so assigning one in a soft scope makes a local, with no warning. M5 makes assigned globals
-only; M6's `const` and later kinds meet this rule.
+steps of its own. For scope resolution, `names` includes assigned globals and typed declarations,
+even those without a value. Julia 1.14 tests `binding_kind(m, x) === PARTITION_KIND_GLOBAL`
+(JuliaLowering's `is_defined_and_owned_global`, rechecked for #336). An untyped declaration
+alone, a constant and an import do not count. Assigning one in a soft scope makes a local
+without a warning.
+
+`run::lower_in` borrows the bindings of the module that a statement runs in. Scope resolution
+looks for a name in them only for a possible soft-scope warning (`scopes::Known`). Closure
+naming sees all the bindings. Each lookup can still scan the whole slice. Callers with two
+lists of names can use `run::lower_stmt_warns`, which shares the same lowering code.
 
 **Base's own source (#2065, `specs/BaseSource.antt`).** `base_source::run_base` runs a file of Julia source
 as Base's, from a new process: the small prelude's methods, which a program then runs after
