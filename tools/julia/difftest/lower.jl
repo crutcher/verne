@@ -55,6 +55,10 @@ function error_code(msg)
         return "foreign"
     # A static parameter assigned, or declared `local` in its method (#1519).
     startswith(msg, "syntax: cannot overwrite a static parameter") && return "static_write"
+    # A destructured parameter's name (#2079) that is an argument's, a static parameter's or one destructured
+    # before it; checked before `static_local`, whose text ends alike.
+    d = match(r"^syntax: destructured argument name `([^`]*)` conflicts with an existing (argument|static parameter|local variable) from the same scope", msg)
+    d !== nothing && return Dict("argument" => "destruct_arg:", "static parameter" => "destruct_static:", "local variable" => "destruct_local:")[d.captures[2]] * d.captures[1]
     occursin("conflicts with an existing static parameter from the same scope", msg) && return "static_local"
     "other"
 end
