@@ -37,12 +37,13 @@ export const genArity: Generator = (c) => at([0n, 1n, 1n, 2n, 2n, 2n, 3n, 3n], c
 /**
  * A value's type: an Int64 most often, then a Float64, a Bool, an integer of another width (4 to 12:
  * `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, #1645), nothing,
- * and a kind that is no number (13 to 18, #2057: a symbol, a type, a tuple, a range, a struct's instance,
- * a function).
+ * a kind that is no number (13 to 18, #2057: a symbol, a type, a tuple, a range, a struct's instance,
+ * a function), and a `BigInt` (19 and 20, #1450: the word's `Int64` value, and that times 2^64 plus the word).
  */
 export function genVtag(c: Choices): bigint {
-  const t = at([0n, 0n, 0n, 3n, 3n, 1n, 1n, 2n, 4n, 4n, 13n, 13n], c.draw(11));
+  const t = at([0n, 0n, 0n, 3n, 3n, 1n, 1n, 2n, 4n, 4n, 13n, 13n, 19n], c.draw(12));
   if (t === 13n) return 13n + c.draw(5);
+  if (t === 19n) return 19n + c.draw(1);
   return t === 4n ? 4n + c.draw(8) : t;
 }
 

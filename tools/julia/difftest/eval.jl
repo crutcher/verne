@@ -9,7 +9,8 @@ const NAMES = let root = dirname(dirname(dirname(@__DIR__))),
     [String(r[2]) for r in rows if length(r) == 8 && "fuzz" in split(r[8], ',')]
 end
 
-# Tags 4 to 12 are integers of other widths (#1645), as the driver's `value` makes them.
+# Tags 4 to 12 are integers of other widths (#1645), as the driver's `value` makes them. Tags 19 and 20 are
+# `BigInt`s (#1450): the word as an `Int64`'s value, and that times 2^64 plus the word.
 const WIDE = (UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64)
 # Tags 13 to 18 are the kinds a builtin for numbers must not answer for (#2057): a symbol, a type, a tuple,
 # a range, an instance of a struct with no fields, and a function.
@@ -18,7 +19,8 @@ difftest_f() = 0
 value(tag, w) = tag == 13 ? :s : tag == 14 ? Int64 : tag == 15 ? (reinterpret(Int64, UInt64(w)), isodd(w)) :
     tag == 16 ? (1:Int64(w % 4)) : tag == 17 ? DifftestS() : tag == 18 ? difftest_f : tag == 0 ? reinterpret(Int64, UInt64(w)) : tag == 1 ? isodd(w) : tag == 3 ? reinterpret(Float64, UInt64(w)) :
     4 <= tag <= 10 ? UInt64(w) % WIDE[tag - 3] : tag == 11 ? Int128(reinterpret(Int64, UInt64(w))) :
-    tag == 12 ? (UInt128(w) << 64) | UInt128(w) : nothing
+    tag == 12 ? (UInt128(w) << 64) | UInt128(w) : tag == 19 ? BigInt(reinterpret(Int64, UInt64(w))) :
+    tag == 20 ? (BigInt(reinterpret(Int64, UInt64(w))) << 64) + w : nothing
 
 include(joinpath(@__DIR__, "programs.jl"))
 
@@ -31,6 +33,7 @@ include(joinpath(@__DIR__, "programs.jl"))
 const OTHER_WIDTH = Union{UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128}
 nofit(x) = x isa OTHER_WIDTH && !(typemin(Int64) <= x <= typemax(Int64))
 const SCALAR = (length, getindex, first, last, iterate, lastindex, firstindex)
+# `typemax` and its kin, and `round` and its kin, of two arguments have no method, whatever their types (#2605, #2609).
 const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^, typemax, typemin, floatmax, floatmin, round, trunc, floor, ceil, SCALAR...)
 function refused_pair(f, x, y)
     any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
@@ -46,6 +49,49 @@ function unsupported_width(f, args)
         refused_pair(f, args[1], args[2]) && return true
         r = try f(args[1], args[2]) catch; return false end
         return refused_pair(f, r, args[3])
+    end
+    false
+end
+
+# What Verne refuses of a call with a `BigInt` (#1450, eval's `big_refusal` and `bigs`): `big` or `BigInt` of
+# other than one integer or float (`big` of a float is a `BigFloat`, not a value yet); `===` of two; a
+# collection's operation on one; any operation but the arithmetic, the comparisons and those that only read
+# one; a comparison of one argument (a function, as of other numbers); and of the arithmetic, a step with a float that isn't a comparison, `/`, a shift of a machine integer
+# by a `BigInt`, a left shift by 2^24 bits or more (rc1 runs out of memory), and a step with no number.
+const BIG_READS = (==, !=, ===, !==, println, print, tuple, typeof, isa, string, repr, getfield)
+const BIG_ARITH = (+, -, *, div, rem, mod, fld, cld, &, |, xor, <<, >>, >>>, <, <=, >, >=, ~, /)
+const SHIFTS = (<<, >>, >>>)
+function big_step_refused(f, x, y)
+    x isa BigInt || y isa BigInt || return false
+    if x isa Integer && y isa Integer
+        f === (/) && return true
+        f === (~) && return false
+        if any(g -> f === g, SHIFTS)
+            x isa BigInt || return true
+            up = (f === (<<)) == (y >= 0)
+            return up && abs(big(y)) >= 2^24
+        end
+        return false
+    end
+    (x isa Float64 || y isa Float64) && return !any(g -> f === g, (<, <=, >, >=))
+    true
+end
+function unsupported_big(f, args)
+    if f === big || f === BigInt
+        length(args) == 1 || return true
+        a = args[1]
+        return a isa Float64 ? f === big : !(a isa Integer)
+    end
+    any(a -> a isa BigInt, args) || return false
+    any(g -> f === g, BIG_READS) && return f === (===) || f === (!==) ? all(a -> a isa BigInt, args) && length(args) == 2 : false
+    any(g -> f === g, SCALAR) && return true
+    any(g -> f === g, BIG_ARITH) || return true
+    length(args) == 1 && return any(g -> f === g, (<, <=, >, >=))
+    length(args) == 2 && return big_step_refused(f, args...)
+    if length(args) == 3 && any(g -> f === g, NARY)
+        big_step_refused(f, args[1], args[2]) && return true
+        r = try f(args[1], args[2]) catch; return false end
+        return big_step_refused(f, r, args[3])
     end
     false
 end
@@ -130,6 +176,7 @@ call(k, n, t1, v1, t2, v2, t3, v3) = call_of(getfield(Base, Symbol(NAMES[k + 1])
 function call_of(f, n, t1, v1, t2, v2, t3, v3)
     # A tuple: an array would promote a Bool among Int64s.
     args = (value(t1, v1), value(t2, v2), value(t3, v3))[1:min(n, 3)]
+    unsupported_big(f, args) && return "Unsupported -"
     unsupported_kinds(f, args) && return "Unsupported -"
     unsupported_second(f, args) && return "Unsupported -"
     unsupported_many(f, args) && return "Unsupported -"
