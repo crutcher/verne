@@ -23,7 +23,7 @@ entries that need a model eval doesn't have yet: a raw pointer (survey #2486), a
 
 | Item | Contract |
 |---|---|
-| `Reference` | `Foreign` with the model `specs.answer`: each request's reply is `specs.reply`'s, and the process is unchanged. It keeps the trait's laws (`proofs/Impls.antt`). |
+| `Reference` | `Foreign` with the model `specs.answer`: each request's reply is `specs.reply`'s, over the binding's own state `specs.Kept` (empty so far), which a reply keeps. It keeps the trait's laws (`proofs/Impls.antt`). |
 | `reply(req)` | `specs.reply`: the entry's reply by its name; `Refused(Unbound)` for a name it doesn't bind, `Refused(Pointer)` for a computed pointer, `Refused(Signature)` for a bound name called with another signature. |
 
 The entries bound:
@@ -40,8 +40,10 @@ The entries bound:
    into Julia, for `Reenter` (#2484).
 2. **Spec it** in `specs/Lib.antt`: a function `Request → Reply` for its reply, its signature checked
    (`nullary` for a `ccall` of no arguments; add a checker beside it for others), a `Refused signature`
-   otherwise. Add its name to `binds` and a branch to `named`. An entry that reads or changes the process
-   changes `answer` from `(reply q, p)` to its own; `RefusalKeeps` must still hold.
+   otherwise. Add its name to `binds` and a branch to `named`. The binding doesn't see the process (ADR 0010,
+   case 0003): what an entry reads comes in the request. An entry that keeps state of its own (an errno, a
+   flag) gives `Kept` that field and changes `answer` from `(reply q, s)` to its own; `RefusalKeeps` must
+   still hold.
 3. **Code it** in `src/lib.rt` with the spec as its contract, and a branch in `reply`.
 4. **Prove** the laws again: `proofs/Impls.antt`'s `reference-unbound` follows `named`'s branches.
 5. **Test it** in `src/tests.rt` against rc1's answer (the probe's output in the test's comment), and its
