@@ -30,6 +30,13 @@ says how the setup is picked.
   longer extracted, or is extracted otherwise; `julia_tests.ts run --update` adds the programs that
   agree. A program leaves the set only by hand, with the reason in the commit. The full presubmit runs
   `check`, after the `verne` binary is built.
+- A name the program reads that neither the file, Base nor Core defines (a package's macro too,
+  `@dateformat_str`; not a dotted operator, `.+`) keeps the file's `using` lines before the test, but of
+  a whole package's `using` (`using Random, LinearAlgebra`) only the packages that export such a name,
+  by `tools/julia/julia_tests_exports.jl` in the reference Julia, Test, and those that don't load: a
+  program that reads only `Random`'s `randstring` doesn't load LinearAlgebra too. A name a `using` picked
+  as setup binds needs no other line. When no line binds a name, the reader took a local name for one
+  from outside, and the program runs without them: Julia's run says which it was.
 - A test whose names come from a helper file that its test file `include`s (`testhelpers/OffsetArrays.jl`)
   loads that file from the exported tree, `include("../src/COMMIT/test/testhelpers/…")`, after `using Test`
   (a helper may use Test's macros itself); a path given as

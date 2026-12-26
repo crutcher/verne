@@ -27,7 +27,8 @@
  *   it; a name interpolated into a quote (`:($M.@m)`) is a use; `(c::T)(x) = …` is a method on calls of a
  *   T, picked with T;
  * - the file's other `using` and `import` lines are kept when a name the program needs is defined by none
- *   of the file, Base or Core (by Test, or by a package); and when the file `include`s a helper file
+ *   of the file, Base or Core (by Test, or by a package): of a whole package's `using`, only those whose
+ *   package exports such a name, or whose exports aren't known; and when the file `include`s a helper file
  *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree, also
  *   when the program reads the helper's module by name (`X = Main.X`).
  * - `ex = @test_throws T f(x)` is a test, and setup for a later test that reads `ex`, as
@@ -347,22 +348,51 @@ const includeMatches = (src: Buffer, frames: Frame[]) =>
 /** The modules the helper files included before the test define, by the files' names: `OffsetArrays` for `testhelpers/OffsetArrays.jl`. */
 const includedModules = (src: Buffer, frames: Frame[]) => new Set(includeMatches(src, frames).map((m) => (includePath(m).split("/").pop() ?? "").replace(/\.jl$/, "")));
 
+/** Each package a `using` of the corpus names (`Random`, `Base.MathConstants`), and the names it exports. */
+export type Exports = Map<string, Set<string>>;
+
+/** A whole package's `using`, which binds its exports: `using Dates`, not `using Dates: Second` or `import Dates`. */
+const WHOLE_USING = /^\s*using\s+[^:]*$/;
+
+/**
+ * Of a whole package's `using` (`using Random`, `using Random, LinearAlgebra`), the packages to keep: those
+ * that export a name of `wanted`, and those whose exports aren't known (`exports` lacks them: they didn't
+ * load, or are a helper file's `.Main.X`), and Test. Null for every other form, which is kept as written: `using M: x`
+ * and `import M` bind only names the file defines, which are picked as setup.
+ */
+export const keptPackages = (text: string, mods: string[], wanted: Set<string>, exports: Exports): string[] | null => {
+  if (!WHOLE_USING.test(text) || mods.length === 0) return null;
+  return mods.filter((m) => {
+    // Test's macros are left out of the reader's names (a test is a statement of its own), so its
+    // exports can't say whether a setup's macro (`@testintersect`, which writes `@test`) needs it.
+    if (m === "Test") return true;
+    const names = exports.get(m);
+    return names === undefined || [...wanted].some((n) => names.has(n));
+  });
+};
+
 /**
  * The `using`/`import` lines before the test, in any of its frames, but those picked as setup and those
- * of the file's own modules (`import .Mod: x`), which only setup can bring in. A relative one of a module
+ * of the file's own modules (`import .Mod: x`), which only setup can bring in. Given `exports`, a whole
+ * package's `using` keeps only the packages that export a name `wanted` the program reads from outside the
+ * file (`using Random, LinearAlgebra` is `using Random` for a program that reads only `randstring`), and
+ * is left out when none does. A relative one of a module
  * that an included helper file defines (`using .ULPError` after `include("testhelpers/ULPError.jl")`) is
  * kept: the program loads that file, and the module's exports are names no statement of the file defines.
  * A module's `using ..Test` (test/syntax.jl's `module ImplicitCurlies`) is `using Test` in the program,
  * which runs in `Main`, where `..Test` is bound only once `using Test` has run.
  */
-const usings = (src: Buffer, frames: Frame[], setup: Stmt[], helpers: Set<string>) =>
-  before(frames)
-    .filter((st) => {
-      if (st.k !== "using" || setup.includes(st)) return false;
-      const relative = /^\s*(?:using|import)\s+\.(?!Main\b)(\w+)/.exec(slice(src, st.s, st.e));
-      return relative === null || helpers.has(relative[1] ?? "");
-    })
-    .map((st) => statementText(src, st).replace(/^(\s*)using\s+\.\.Test\s*$/, "$1using Test"));
+const usings = (src: Buffer, frames: Frame[], setup: Stmt[], helpers: Set<string>, wanted: Set<string>, exports?: Exports) =>
+  before(frames).flatMap((st) => {
+    if (st.k !== "using" || setup.includes(st)) return [];
+    const text = slice(src, st.s, st.e);
+    const relative = /^\s*(?:using|import)\s+\.(?!Main\b)(\w+)/.exec(text);
+    if (relative !== null && !helpers.has(relative[1] ?? "")) return [];
+    const mods = st.mods ?? [];
+    const kept = exports === undefined ? null : keptPackages(text, mods, wanted, exports);
+    if (kept !== null && kept.length < mods.length) return kept.length === 0 ? [] : [`using ${kept.join(", ")}`];
+    return [statementText(src, st).replace(/^(\s*)using\s+\.\.Test\s*$/, "$1using Test")];
+  });
 
 /** The text of `@test ex kw=v…`'s call, with the keywords Test adds to it: `f(a, b; kw=v)`. */
 function withKeywords(src: Buffer, t: Stmt): string | null {
@@ -442,8 +472,10 @@ export function header(id: string, kind: string, source: string): string {
  * Every test of a file: a program for each one that can have one, and why not for the others. `tree`,
  * the Julia tree's path from the directory the programs are written to, lets a test whose names come
  * from a helper file the test file `include`s load it from there; without it such a test is skipped.
+ * `exports`, the names each package exports, keeps only the `using` lines of packages that export a name
+ * the program reads; without it, every `using` of the file before the test is kept.
  */
-export function extract(shape: FileShape, src: Buffer, source: string, tree?: string): Extracted[] {
+export function extract(shape: FileShape, src: Buffer, source: string, tree?: string, exports?: Exports): Extracted[] {
   const out: Extracted[] = [];
   const perLine = new Map<number, number>();
   const idOf = (line: number) => {
@@ -563,7 +595,13 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     let need: Need;
     let prelude: string[] = [];
     if (ext.size > 0 || readsHelper) {
-      const pkgs = usings(src, frames, setup, helperModules);
+      // A name a `using` picked as setup binds (`using Dates` for a test that reads `Dates.Hour` and
+      // `DateTime`) needs no other line.
+      const bySetup = new Set(
+        setup.flatMap((x) => (x.k === "using" && WHOLE_USING.test(slice(src, x.s, x.e)) ? (x.mods ?? []).flatMap((m) => [...(exports?.get(m) ?? [])]) : [])),
+      );
+      const wanted = new Set([...ext, ...macros].filter((n) => !bySetup.has(n)));
+      const pkgs = usings(src, frames, setup, helperModules, wanted, exports);
       if (!readsHelper && [...ext].every((n) => testNames.has(n))) {
         need = "Test";
         prelude = ["using Test"];
@@ -573,7 +611,13 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
         need = "included";
         // A helper file may use Test's macros itself (testhelpers/StridedArrays.jl does), so Test comes first.
         prelude = ["using Test", ...loads, ...pkgs];
-      } else if (pkgs.length > 0) {
+      } else if (
+        pkgs.length > 0 ||
+        [...ext].every((n) => bySetup.has(n) || testNames.has(n)) ||
+        // The file's lines bind none of the names, by their packages' exports: the reader took a local
+        // name for one from outside (`where {Inner}`), and Julia's run of the program says which it is.
+        (exports !== undefined && usings(src, frames, setup, helperModules, wanted).length > 0)
+      ) {
         need = "package";
         prelude = testNames.size > 0 ? ["using Test", ...pkgs] : pkgs;
       } else {
