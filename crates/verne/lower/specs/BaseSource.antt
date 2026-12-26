@@ -1,0 +1,181 @@
+-- Base's own source run as Base's code (#2065, the small prelude): Julia methods of Base's functions,
+-- given as source, run from a new process before a program's first statement.
+--
+-- Julia lowers Base's files in `Base`, where a definition `function first(itr) … end` adds a method to
+-- Base's `first`, and every free name in its body is Base's binding. Verne's lowering resolves names in
+-- `Main`, so a statement of Base's source is run as follows:
+-- - each top-level statement is first expanded as Base's (`in_base`, #2449), and a definition of a
+--   function Base binds is renamed by Base's path (`base_def`): `function first(itr)` lowers as
+--   `function Base.first(itr)` does, a method on `typeof(Base.first)` (#2064);
+-- - the statements run from a new process with Base open to them (`pr.open_base`): eval lets Base's
+--   own source define any method of a builtin's function, where a program may define only those #2064
+--   allows;
+-- - at the end (`seal`), each method body's globals are made Base's (`rehome_stmt`): `Main.iterate`
+--   becomes `Base.iterate`, so that a program's own `iterate` in Main never stands for Base's. Base is
+--   sealed at the current world (`pr.seal_base`): the entries before it are Base's.
+--
+-- Base's source may only add methods to Base's functions, for now: a statement that binds a name in
+-- Main, changes Main's naming state, writes anything, or leaves a body that assigns a global or declares
+-- anything, is refused (`refused 10000`). Base's own new bindings (helpers such as `_findfirst_rec`) come
+-- with a later layer, on #2353's modules. A line of statements separated by `;` (a `toplevel` within the
+-- file's) isn't renamed; the prelude has none.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+from std.Option use Option, some, none
+from std.List use List, [], ◌∷◌, map
+from Rattle.ast.specs use Expr, Span
+from Rattle.ast.specs use sym as e_sym, head as e_head, quoted as e_quoted, app as e_app
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Call
+from Rattle.lexer.types use Eq, KwFunction, ColonColon, KwWhere, Dot
+from Rattle.syntax.specs.Classes use same_head
+from text.TextBytes use bytes
+from Rattle.base.specs use ok, thrown, refused, Outcome
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, Target, Rhs, Module, main as m_main, base as m_base
+from Rattle.ir.specs use global, slot, ssa, literal, to_slot, to_global, rhs_call, rhs_atom
+from Rattle.ir.specs use call, atom, assign, goto, gotoifnot, ret, unreachable, newvar, isdefined, declare_function,
+    define_method, latestworld, declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct,
+    declare_global, foreign_call, foreign_global, static_param
+from Rattle.eval.specs.Process use Process, Gen, open_base, seal_base, start
+from Rattle.eval.specs.EvalIr use prog_bodies
+from Rattle.lower.specs.Run use Ended, ran, lowering_error, ran_out, run_stmts, flat
+from Rattle.base.specs use nothing
+use Rattle.ast.specs as a
+use Rattle.lower.specs.Desugar as ds
+
+-- ---- Renaming a definition of Base's function
+
+-- `Base.n`, as the parser gives it, at the name's span.
+abbrev pub base_dot : List ℕ → Span → Expr
+base_dot n sp = e_app (e_app (e_head (HeadToken Dot) sp) (e_sym (bytes "Base") sp)) (e_quoted (e_sym n sp))
+
+-- A callee by Base's path, where Base binds the name to a function (`ds.is_base_fn`).
+abbrev pub callee_base : Expr → Expr
+callee_base (e_sym n sp) = cond (ds.is_base_fn n) (base_dot n sp) (e_sym n sp)
+callee_base other = other
+
+-- Whether a head wraps a signature: `where` or `::` (a return type).
+abbrev pub is_wrap : Head → Bool
+is_wrap h = same_head h (HeadToken KwWhere) || same_head h (HeadToken ColonColon)
+
+-- A signature with its callee by Base's path (`callee_base`): a call's first argument, or that of the
+-- signature a `where` or a `::` wraps. Anything else is as it was.
+abbrev pub base_sig : Expr → Expr
+base_sig (e_app x y) = elim x [
+  | e_head h sp ↦ cond (same_head h Call) (e_app (e_head h sp) (callee_base y))
+      (cond (is_wrap h) (e_app (e_head h sp) (base_sig y)) (e_app (e_head h sp) y))
+  | other ↦ e_app (base_sig x) y
+]
+base_sig other = other
+
+-- Whether a head defines a function: `function` or `=`.
+abbrev pub is_def : Head → Bool
+is_def h = same_head h (HeadToken KwFunction) || same_head h (HeadToken Eq)
+
+-- A statement of Base's source as Base's: a definition `function f(…) … end` or `f(…) = …`, with `f` by
+-- Base's path where Base binds it (`base_sig`); any other statement as it was.
+abbrev pub base_def : Expr → Expr
+base_def (e_app (e_app (e_head h sp) s) b) = cond (is_def h) (e_app (e_app (e_head h sp) (base_sig s)) b) (e_app (e_app (e_head h sp) s) b)
+base_def other = other
+
+-- A file of Base's source, each top-level statement expanded as Base's (`ds.in_base`) and renamed
+-- (`base_def`); the file's own head as it was.
+abbrev pub base_top : Expr → Expr
+base_top (e_app f x) = e_app (base_top f) (base_def (ds.in_base x))
+base_top other = other
+
+-- ---- Base's globals in the bodies
+
+-- An operand with Main's global made Base's.
+abbrev pub rehome_op : Operand → Operand
+rehome_op (global m n) = elim m [ | m_main ↦ global m_base n | m_base ↦ global m_base n | other ↦ global other n ]
+rehome_op other = other
+
+-- An assignment's value, its operands rehomed.
+abbrev pub rehome_rhs : Rhs → Rhs
+rehome_rhs (rhs_call xs) = rhs_call (map rehome_op xs)
+rehome_rhs (rhs_atom x) = rhs_atom (rehome_op x)
+
+-- A statement, its operands rehomed.
+abbrev pub rehome_stmt : Stmt → Stmt
+rehome_stmt (call xs) = call (map rehome_op xs)
+rehome_stmt (atom x) = atom (rehome_op x)
+rehome_stmt (assign t r) = assign t (rehome_rhs r)
+rehome_stmt (gotoifnot x k) = gotoifnot (rehome_op x) k
+rehome_stmt (ret x) = ret (rehome_op x)
+rehome_stmt (define_method f ts sps k) = define_method f (map rehome_op ts) (map rehome_op sps) k
+rehome_stmt (new_struct xs) = new_struct (map rehome_op xs)
+rehome_stmt (goto k) = goto k
+rehome_stmt unreachable = unreachable
+rehome_stmt (newvar k) = newvar k
+rehome_stmt (isdefined k) = isdefined k
+rehome_stmt latestworld = latestworld
+rehome_stmt (static_param k) = static_param k
+-- A declaration or a foreign call, which `base_ok_stmt` refuses, so that no body runs one.
+rehome_stmt other = unreachable
+
+-- Whether a statement may stand in a body of Base's source: anything but an assignment of a global, a
+-- named function's method or declaration, any other declaration, and a foreign call.
+abbrev pub base_ok_stmt : Stmt → Bool
+base_ok_stmt (assign t r) = elim t [ | to_slot k ↦ true | to_global m x ↦ false ]
+base_ok_stmt (declare_function f) = false
+base_ok_stmt (define_method f ts sps k) = eqb (length f) 0
+base_ok_stmt (declare_type t x) = false
+base_ok_stmt (declare_struct t x mu fs ts ps) = false
+base_ok_stmt (declare_const t x) = false
+base_ok_stmt (reserve_struct t x mu fs) = false
+base_ok_stmt (fill_struct x ts) = false
+base_ok_stmt (declare_global t x) = false
+base_ok_stmt (foreign_call f xs) = false
+base_ok_stmt (foreign_global e x) = false
+base_ok_stmt other = true
+
+abbrev pub base_ok : List Stmt → Bool
+base_ok [] = true
+base_ok (s ∷ ss) = base_ok_stmt s && base_ok ss
+
+abbrev pub bodies_ok : List CodeInfo → Bool
+bodies_ok [] = true
+bodies_ok (c ∷ cs) = base_ok (CodeInfo.code c) && bodies_ok cs
+
+-- A body with its globals Base's.
+abbrev pub rehome_ci : CodeInfo → CodeInfo
+rehome_ci c = record c { code = map rehome_stmt (CodeInfo.code c) }
+
+-- ---- The run
+
+-- A new process with Base open to its source.
+abbrev pub opened : Process
+opened = record start { defs = open_base (Process.defs start) }
+
+-- Base sealed at the current world.
+abbrev pub shut : Process → Process
+shut p = record p { defs = seal_base (Process.defs p) }
+
+-- Whether a run of Base's source left Main as it found it: its three module constants, its naming
+-- state new, nothing written; and every body Base's (`bodies_ok`).
+abbrev pub kept : Process → Bool
+kept p = eqb (length (Process.globals p)) 3 && eqb (Gen.counter (Process.naming p)) 1 && eqb (length (Gen.reserved (Process.naming p))) 0
+  && eqb (length (Process.trace p)) 0 && bodies_ok (prog_bodies (Process.bodies p))
+
+-- The process after a run of Base's source that `kept` Main: its bodies' globals Base's, and Base sealed.
+abbrev pub sealed_process : Process → Process
+sealed_process p = record (shut p) { bodies = elim (Process.bodies p) [ | none ↦ none | some bs ↦ some (map rehome_ci bs) ] }
+
+-- How a run of Base's source ends: its value, if it ran and `kept` Main; its exception or lowering error;
+-- or refused (10000). Base is sealed whichever.
+abbrev pub seal : Ended × Process → Ended × Process
+seal r = elim r.0 [
+  | ran o ↦ elim o [
+      | ok v ↦ cond (kept r.1) (ran (ok v), sealed_process r.1) (ran (thrown (refused 10000)), shut r.1)
+      | thrown y ↦ (ran (thrown y), shut r.1)
+    ]
+  | lowering_error x ↦ (lowering_error x, shut r.1)
+  | ran_out ↦ (ran_out, shut r.1)
+]
+
+-- A file of Base's source run from a new process, each statement with `fuel` steps, as Base's: the
+-- ending, and the process a program then starts from.
+abbrev pub run_base : ℕ → Expr → Ended × Process
+run_base fuel top = seal (run_stmts fuel nothing (flat (a.spine (base_top top)).1) opened)

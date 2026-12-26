@@ -40,6 +40,7 @@ Each crate numbers its codes in a range of its own, so that layers in different 
 | 6500–6999 | lower, linearize.rt |
 | 7000–7499 | lower, scopes.rt |
 | 7500–9999 | lower, desugar (lib.rt) |
+| 10000–10499 | lower, any other file (`base_source.rt`, …) |
 
 `bun tools/typescript/src/refusals.ts --check` (a static presubmit step) checks:
 - that every code in the code or a spec is registered;
