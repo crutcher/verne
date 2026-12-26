@@ -29,6 +29,9 @@
 # 11 issues, and the hand-off posted on 15 and rewrote their actuals. It prints the issues; fix the
 # body (or name the issue in the title), or give `--yes` when each is meant to close.
 #
+# It also stops (exit 1, nothing posted), --yes or not, on a closing keyword in prose: "closed #N" in a
+# sentence of a PR's body or a commit's message closes N (closing_words.ts); only a line of its own
+# (`Closes #N`) or an issue the title names is meant.
 # It also stops (exit 1, nothing posted) when a refusal code is named twice across main, the open PRs in
 # Handoff and these PRs (`refusals.ts --check-open`): the PR handed off later takes another code.
 #
@@ -157,6 +160,14 @@ pr_graphql() {
       | "\(.number) \(.url) \(.mergeable) \(.baseRefName)\n\([.closingIssuesReferences.nodes[].number] | map(tostring) | join(" "))\n\(.title)"'
 }
 
+# A PR's title, body and commits' messages, as JSON for closing_words.ts.
+pr_words() {
+  gh api graphql -F n="$1" -f owner="${REPO%/*}" -f name="${REPO#*/}" \
+    -f query='query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
+      pullRequest(number: $n) { title body commits(first: 100) { nodes { commit { message } } } } } }' \
+    --jq '.data.repository.pullRequest'
+}
+
 # An issue's parent (GitHub's sub-issues), or nothing: also when GitHub can't say.
 parent_of() {
   gh api graphql -F n="$1" -f owner="${REPO%/*}" -f name="${REPO#*/}" \
@@ -194,6 +205,29 @@ if [ -n "$STRAY" ] && [ $YES = no ]; then
        "an issue number as closing it, with or without a colon (#2340: \"close: #122\" closed 11 issues). Edit the" \
        "PR body so that it closes only what it means to, or name the issue in the title; or, if each is meant to" \
        "close, run again with --yes." >&2
+  exit 1
+fi
+
+# A closing keyword in prose (closing_words.ts): GitHub reads "closed #N" in a sentence of a PR's body or
+# a commit's message as closing N, and --yes then posted on #2525 and rewrote its actuals. A keyword is
+# meant only on a line of its own (`Closes #N`) or naming an issue the title names; any other stops the
+# run, --yes or not. A PR read through REST (a rate limit) goes unchecked, with a warning.
+WORDS=$(cd "$(dirname "$0")/../typescript" && pwd)/src/closing_words.ts
+PROSE=""
+for K in "${!INFOS[@]}"; do
+  [ "${CODES[$K]}" = 0 ] || continue
+  N=$(sed -n 1p <<< "${INFOS[$K]}" | cut -d' ' -f1)
+  if GOT=$(pr_words "$N" 2> "$ERR"); then
+    SAID=$(bun "$WORDS" <<< "$GOT") || PROSE+=$(sed "s/^/#$N: /" <<< "$SAID")$'\n'
+  else
+    echo "handoff.sh: warning: #$N's body and commits unread, so their closing keywords unchecked: $(tr '\n' ' ' < "$ERR")" >&2
+  fi
+done
+if [ -n "$PROSE" ]; then
+  echo "handoff.sh: a closing keyword in prose would close an issue that the PR's title doesn't name; nothing was posted:" >&2
+  sed 's/^/  - /' <<< "${PROSE%$'\n'}" >&2
+  echo "handoff.sh: reword it (\"#N, now closed\", \"after #N\"), or put it on a line of its own (\"Closes #N\") if it is" \
+       "meant to close; a commit's message is fixed by a new commit or a rebase. --yes doesn't pass it." >&2
   exit 1
 fi
 
