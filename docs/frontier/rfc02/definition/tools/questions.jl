@@ -522,8 +522,11 @@ function write_questions(n, seed, path, below, more, calls, methods_, fitting)
 end
 
 include("flood.jl")
+include("families.jl")
+include("choices.jl")
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    !isempty(ARGS) && ARGS[1] == "--flood" ? Questions.flood(ARGS[2:end]...) : Questions.main(ARGS...)
+    ways = Dict("--flood" => Questions.flood, "--families" => Questions.families, "--pairs" => Questions.pairs_again, "--shrink" => Questions.shrink, "--judge" => Questions.judge, "--contradictions" => Questions.contradictions)
+    !isempty(ARGS) && haskey(ways, ARGS[1]) ? ways[ARGS[1]](ARGS[2:end]...) : Questions.main(ARGS...)
 end
