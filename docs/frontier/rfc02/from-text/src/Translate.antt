@@ -1,0 +1,208 @@
+-- One IR statement usually gives one statement of the machine. Local slots,
+-- SSA values and jumps all count from one. The exception is a global write.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from native.Bool use eqb
+from native.List use take, drop
+from Rattle.lower.specs.Desugar use is_intrinsic
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use Rattle.ir.specs as ir
+use Rattle.base.specs as va
+from Rattle.core.specs.Numbers.F64 use to_bits
+use julia.Known as K
+use julia.State as S
+from julia.State use Text, Ty, Val, Arg, Body, State
+from julia.Lists use len, same, each, join, at1, all_of
+from julia.Rows use bool, int, unit, new_text, not_yet
+from julia.Verbs use Do, definitions, defines, perform, give, got, new, ◌>>=◌, ◌>>◌
+from julia.Types use pack, field_names, open_ty
+from julia.Globals use read_global, own
+from julia.Define use generic_row, replaced
+from julia.Choice use ours
+
+abbrev kind : va.IntKind → Ty
+kind va.i8k = K.Int8
+kind va.i16k = K.Int16
+kind va.i32k = K.Int32
+kind va.i128k = K.Int128
+kind va.u8k = K.UInt8
+kind va.u16k = K.UInt16
+kind va.u32k = K.UInt32
+kind va.u64k = K.UInt64
+kind va.u128k = K.UInt128
+
+abbrev value : va.Value → Do Val
+value (va.int n) = give (int n)
+value (va.float f) = give (S.bits K.Float64 (to_bits f))
+value (va.fixed k n) = give (S.bits (kind k) n)
+value (va.bool b) = give (bool b)
+value va.nothing = give unit
+value (va.str s) = new_text s
+value (va.chr c) = give (S.bits K.Char c)
+value (va.symbol x) = give (S.sym x)
+value other = not_yet "literal"
+
+abbrev home : ir.Module → ℕ
+home ir.core = 0
+home ir.base = 1
+home ir.main = 2
+
+-- Expand a global write into evaluation, declaration, latestworld and
+-- setglobal!. Fresh Main variables have type Any. No typed globals here.
+abbrev starts : ℕ → List ir.Stmt → List ℕ
+starts n [] = []
+starts n (ir.assign (ir.to_global m x) r ∷ tail) = n ∷ starts (n + 4) tail
+starts n (_ ∷ tail) = n ∷ starts (suc n) tail
+
+abbrev index : List ℕ → ℕ → Do ℕ
+index offsets i = elim (at1 offsets i) [ some k ↦ give k | none ↦ not_yet "statement number" ]
+
+-- Core.Intrinsics may have a different module number in each image.
+abbrev intrinsic : Text → Do Arg
+intrinsic x = do
+  d ← definitions
+  m ← read_global (len d.events) 0 (bytes "Intrinsics")
+  elim m [ S.def t n ↦ give (S.global n x) | _ ↦ not_yet "intrinsic module" ]
+
+abbrev operand : List ℕ → ir.Operand → Do Arg
+operand t (ir.literal v) = do a ← value v; give (S.lit a)
+operand t (ir.ssa n) = do i ← index t n; give (S.ssa i)
+operand t (ir.slot n) = give (S.slot n)
+operand t (ir.global ir.core x) =
+  cond (same (take 16 x) (bytes "Core.Intrinsics.")) (intrinsic (drop 16 x))
+    (cond (is_intrinsic x) (intrinsic x)
+      (cond (same x (bytes "kwcall")) (not_yet "keyword names") (give (S.global 0 x))))
+operand t (ir.global m x) = cond (same x (bytes "kwcall")) (not_yet "keyword names") (give (S.global (home m) x))
+
+abbrev args : List ℕ → List ir.Operand → Do (List Arg)
+args t [] = give []
+args t (x ∷ xs) = do a ← operand t x; rest ← args t xs; give (a ∷ rest)
+
+abbrev rhs : List ℕ → ir.Rhs → Do S.Rhs
+rhs t (ir.rhs_atom x) = do a ← operand t x; give (S.arg a)
+rhs t (ir.rhs_call xs) = do a ← args t xs; give (S.call a)
+
+abbrev main_module : Arg
+main_module = S.lit (S.def K.Module 2)
+
+abbrev statement : List ℕ → ℕ → ir.Stmt → Do (List S.Stmt)
+statement t i (ir.assign (ir.to_global ir.main x) r) = do
+  a ← rhs t r
+  k ← index t i
+  let name = S.lit (S.sym x)
+  give [
+    S.eval a,
+    S.eval (S.call [ S.global 0 (bytes "declare_global"), main_module, name, S.lit (bool true) ]),
+    S.latestworld,
+    S.eval (S.call [ S.global 0 (bytes "setglobal!"), main_module, name, S.ssa k ]) ]
+statement t i (ir.assign (ir.to_slot n) r) = do a ← rhs t r; give [ S.assign n a ]
+statement t i (ir.call xs) = do a ← args t xs; give [ S.eval (S.call a) ]
+statement t i (ir.atom x) = do a ← operand t x; give [ S.eval (S.arg a) ]
+statement t i (ir.goto n) = do k ← index t n; give [ S.goto k ]
+statement t i (ir.gotoifnot x n) = do a ← operand t x; k ← index t n; give [ S.gotoifnot a k ]
+statement t i (ir.ret x) = do a ← operand t x; give [ S.return a ]
+statement t i (ir.newvar n) = give [ S.newvar n ]
+statement t i (ir.isdefined n) = give [ S.eval (S.isdefined (S.slot n)) ]
+statement t i (ir.declare_const x o) = do
+  a ← operand t o
+  give [ S.eval (S.call [ S.global 0 (bytes "declare_const"), main_module, S.lit (S.sym x), a ]) ]
+statement t i ir.latestworld = give [ S.latestworld ]
+statement t i other = not_yet "statement"
+
+abbrev statements : List ℕ → ℕ → List ir.Stmt → Do (List S.Stmt)
+statements t i [] = give []
+statements t i (x ∷ xs) = do
+  a ← statement t i x
+  r ← statements t (suc i) xs
+  give (join a r)
+
+abbrev pub body : Text → ir.CodeInfo → Do Body
+body name c = do
+  ss ← statements (starts 1 c.code) 1 c.code
+  give (record { name = name; code = ss; slots = c.slotnames; nargs = c.nargs; isva = c.isva;
+                 statics = []; home = 2; file = []; lines = [] })
+
+-- A named method occupies a whole top-level thunk. Admit only bare type
+-- names. Check the reads, the indices of the signature operands, the two
+-- world changes and the return. Never pick a method by guessing its name.
+abbrev as_type : Val → Do Ty
+as_type (S.typ S.bottom) = not_yet "empty argument type"
+as_type (S.typ (S.vararg t)) = not_yet "variadic method"
+as_type (S.typ (S.varargs t n)) = not_yet "variadic method"
+as_type (S.typ t) = cond (open_ty [] t) (not_yet "open argument type") (give t)
+as_type v = not_yet "argument type"
+
+abbrev type_at : ℕ → List Ty → ir.Operand → Do Ty
+type_at w reads (ir.ssa k) = elim (at1 reads (k - 2)) [ some t ↦ give t | none ↦ not_yet "signature index" ]
+type_at w reads (ir.global ir.core x) = do v ← read_global w 0 x; as_type v
+type_at w reads x = not_yet "type operand"
+
+abbrev signature : ℕ → List Ty → List ir.Operand → Do (List Ty)
+signature w reads [] = give []
+signature w reads (x ∷ xs) = do
+  t ← type_at w reads x
+  ts ← signature w reads xs
+  give (t ∷ ts)
+
+-- The same event as Define.method_row for a closed, ordinary method.
+-- The body is already data. There is no CodeInfo object to decode.
+abbrev pub install : Text → Ty → List Ty → Body → Do Val
+install name f ts b = do
+  d ← definitions
+  let sig = S.named K.Tuple′ (pack (each S.typ (f ∷ ts)))
+  old ← replaced ours d none sig d.events 0
+  r ← new K.Method 208 (all_of (len (field_names d K.Method)) none)
+  defines [] [] (join (each S.removes old) [ S.adds (record {
+    name = name; home = 2; sig = sig; body = some b; generator = none; object = r; table = none }) ])
+  give (S.struct f S.empty)
+
+-- A method would need to declare these names at installation time.
+abbrev local_only : List ir.Stmt → Bool
+local_only [] = true
+local_only (ir.assign (ir.to_global m x) r ∷ _) = false
+local_only (ir.declare_const x o ∷ _) = false
+local_only (_ ∷ rest) = local_only rest
+
+abbrev finish : Text → Ty → List ir.CodeInfo → List Ty → List ir.Stmt → Do Val
+finish x f bodies reads (ir.atom (ir.global ir.main y) ∷ rest) = do
+  d ← definitions
+  v ← read_global (len d.events) 2 y
+  t ← as_type v
+  finish x f bodies (join reads [ t ]) rest
+finish x f bodies reads (ir.define_method y args0 zero ∷ ir.latestworld ∷ ir.atom (ir.global ir.main z) ∷ ir.ret (ir.ssa i) ∷ []) =
+  elim bodies [
+    c ∷ [] ↦ cond (same x y && same x z && eqb i (len reads + 5) && local_only c.code && not c.isva && eqb c.nargs (suc (len args0)))
+      (do
+        d ← definitions
+        ts ← signature (len d.events) reads args0
+        b ← body x c
+        install x f ts b)
+      (not_yet "method shape")
+    | _ ↦ not_yet "body count" ]
+finish x f bodies reads other = not_yet "method thunk"
+
+-- The first two statements don't produce types. Reject a signature that
+-- refers to them. SSA indices start at three for the first type read.
+abbrev method : Text → List ir.CodeInfo → List ir.Stmt → Do Val
+method x bodies tail = do
+  d ← definitions
+  elim (own 2 x d.events) [
+    none ↦ do
+      v ← generic_row 2 x
+      finish x (S.named (len d.types) S.empty) bodies [] tail
+    | _ ↦ not_yet "redefinition" ]
+
+pub data Action : Type 0 where
+  thunk : Body → Action
+  defined : Val → Action
+
+abbrev action : List ir.CodeInfo → ir.CodeInfo → Do Action
+action bs c = elim c.code [
+  ir.declare_function f ∷ ir.latestworld ∷ rest ↦ do v ← method f bs rest; give (defined v)
+  | _ ↦ elim bs [ [] ↦ do b ← body [] c; give (thunk b) | _ ↦ not_yet "nested definition" ] ]
+
+abbrev pub translate : State → List ir.CodeInfo → ir.CodeInfo → Option (Action × State)
+translate s bs c = let p = perform (S.start 0) (action bs c) s in
+  elim p.0 [ got a ↦ some (a, p.1) | _ ↦ none ]
