@@ -18,6 +18,9 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
     ["julia.Calls", ["Next"]], ["julia.State", ["Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "start", "start_in", "together", ...(job.compact ? [] : ["sub"])]],
     [`unknown.${imageName}`, ["image"]], ["unknown.Flat", ["Back_in", "Back"]], ["unknown.Local", ["method_at", "specialized", "body_of_in", "calls_in", "got_back_in", "state_at_in", "task_of", "with_heap", "Cells", "Rest", "body_of", "calls", "cells", "got_back", "rest_of", "state_at", "vals_of"]],
     ["unknown.Scan", ["Mark", "scan", "assume_name"]],
+    ["unknown.BranchScan", ["Batch", "branches"]],
+    ["julia.Known", ["UInt64"]], ["julia.Choice", ["choose"]], ["julia.Rows", ["runs"]],
+    ["julia.Lists", ["each"]], ["julia.Types", ["looked_up"]], ["unknown.Local", ["now_in"]],
     ["unknown.LotRecorded", ["field", "recorded", "InstalledAt"]],
     ["julia.Run", ["lasts"]], ["julia.Choice", ["ours"]], ["unknown.BaseErrors", ["M", "call", "checked_abs", "both"]],
     ["unknown.BaseCalls", ["Site", "launch_in", "delivered_in", "Callee_in", "Returns_in", "through_in", "resumed_in", "launch", "main", "within", "Callee", "Returns", "delivered", "hop", "through", "resumed", "Reaches"]],
@@ -46,11 +49,17 @@ const previous = await old.exists() ? readFileSync(file, "utf8") : undefined;
 const banner = "-- Written by flatten.ts";
 if (previous && !previous.startsWith(banner)) fail("the output module is handwritten");
 
+export class ScanLimit extends Error {}
 function run(...command: string[]): string {
   const p = Bun.spawnSync(["nice", "-n", "19", antt, ...command], { cwd: here });
   if (p.exitCode !== 0 && process.env.TRACE && process.env.EVAL_WORK) writeFileSync(process.env.EVAL_WORK + "/" + mod + ".antt", readFileSync(file));
   if (p.exitCode !== 0) {
     if (process.env.TRACE) console.error(command.join(" "), p.stderr.toString(), p.stdout.toString().slice(0, 6000));
+    const reason = p.stderr.toString();
+    const limit = reason.includes("stopped at the step limit") ? "step limit"
+      : reason.includes("out of room:") ? "memory limit" : "";
+    if (limit && command[0] === "nf") throw new ScanLimit("AnTT " + limit + " during scan");
+    if (limit) fail("AnTT " + limit + " checking the proof");
     fail(`AnTT could not ${command[0] === "nf" ? "follow a path in" : "check the proof for"} ${fun}. Set TRACE=1 for details.`);
   }
   return p.stdout.toString();

@@ -35,6 +35,49 @@ interpreter must know how to represent them. This command does no image
 export. The check covers the selected methods and the two Base gcd methods.
 It cannot establish that a source file has the same global environment.
 
+## A complete call in another image
+
+In a private copy of `unknown-inputs`, generate a standalone proof with
+`flatten.ts --dispatch`. Keep its image and proof side by side. From
+this folder run the following with the same name, source, line and
+types as that command.
+
+```sh
+nice -n 19 bun emit.ts --call "$project/src/$image.antt" --proof "$module" \
+  --source "$file" --line "$line" --types "$types" -- "$name"
+```
+
+Use `--select-only` in place of `--proof "$module"` to check the event
+lookup and input support. That mode builds nothing. See [the measured
+run](../unknown-inputs/next-method) for an automated example.
+
+[call.ts](tools/call.ts) uses the call and cost equations from this
+export. Its output goes into a fresh `binary/` beside `src/`.
+[direct.sh](tools/direct.sh) calls Rattle directly. It uses the prebuilt
+standard library and toolchain described by
+[common.sh](../lanes/running/common.sh). Set `RATTLE` to the full checkout
+and, if needed, `RATTLE_BIN` to the compiler and `BAZEL_ROOT` to an
+existing output tree with the standard library proofs and Linux logic.
+
+Run `binary/instant` with unsigned decimal input bits, using 0 or 1 for
+a Boolean. Pass the scalars in order, then the elements of the vector
+if there is one. It prints result bits and moves. With a vector there
+is a third number. A 1 means a bounds error, with the offending index
+in the result field. A 0 means a normal return.
+
+For every caller, the contract of `run` states what the caller observes
+after exactly that many moves. The input and output tags are fixed in
+`binary/specs/Lib.antt`. For one read-only vector the contract assumes
+the header and storage described by `unknown.Arrays.Has`. It covers
+return and the throw before unwinding. The command line just exercises
+this function.
+
+Only loop-free calls with supported word expressions work here. Scalar
+calls need a single result tag. A reader can return an integer or raise
+one form of bounds error. There is no table installation, budget check
+or mid-call resume. In particular an ID in this image cannot stand for
+an ID in the installed stackless machine.
+
 ## Where a row comes from
 
 The image fixes dispatch and the available frame and word tags.

@@ -74,6 +74,27 @@ as the import list alone does not determine which call the proof covers.
 
 ## Add a function
 
+For a fresh image and a concrete signature see [the next-method
+experiment](next-method). The standalone command accepts two more flags.
+
+* `--dispatch` takes `--image` and `--types`. It makes arbitrary inputs
+  of those types and checks that the definition chooses the requested
+  event. `selected` in the generated proof states this equality.
+  This also handles generic and variable-arity signatures. Use `Int`,
+  `UInt64`, `Bool`, `Char` or `Vector{Int}`. Give a source and line when
+  the image contains several bodies. Do not combine with `--loop`,
+  `--loop-only` or replay.
+* `--batch-tests` can ask about eight successive tests at once. A test
+  with a known answer continues on that path. A symbolic test keeps
+  both continuations. On a memory or step limit the script retries
+  with one test at a time. With `--dispatch`, a vector wrapper with no back
+  edge of its own also looks for a loop in a callee. The selected
+  method object identifies the callee. This uses the existing frame
+  proof for a single helper. It cannot supply the invariant or settle
+  a new loop layout. All generated paths still need the final check.
+
+For a catalogue entry, use the following procedure.
+
 Copy [base/reverse.jl](base/reverse.jl) to a new file in `base/`. Start the
 filename with a lowercase letter and use lowercase letters, digits and single
 underscores between words. Define the function there or call one in Base. Small numbered

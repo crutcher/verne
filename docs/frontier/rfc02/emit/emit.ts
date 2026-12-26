@@ -7,11 +7,13 @@ import { root, read, compare, select, bodies, world } from "./tools/image";
 import { compile, table } from "./tools/write";
 import { compileVector } from "./tools/vector";
 import { binary, baseMethods, baseWorld, baseEvent } from "./tools/binary";
+import { call } from "./tools/call";
 
 const { positionals, values } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
   options: { check: { type: "boolean" }, write: { type: "boolean" }, source: { type: "string" },
-    refusals: { type: "boolean" } },
+    refusals: { type: "boolean" }, call: { type: "string" }, proof: { type: "string" },
+    line: { type: "string" }, types: { type: "string" }, "select-only": { type: "boolean" } },
 });
 
 function refusals() {
@@ -90,7 +92,13 @@ ${modules}pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
   }
 }
 try {
-  if (values.refusals) refusals();
+  if (values.call) {
+    if (values.check || values.write || values.refusals || !values.line || !values.types || !values.source ||
+        positionals.length !== 1 || !!values.proof === !!values["select-only"])
+      throw Error("use --call src/Image.antt --source FILE --line N --types TYPES (--proof MODULE or --select-only) -- NAME");
+    call(values.call, values.source, values.line, positionals[0]!, values.types.split(","), values.proof);
+  } else if (values.proof || values.line || values.types || values["select-only"]) throw Error("use --call with these options");
+  else if (values.refusals) refusals();
   else generate();
 } catch (error) {
   console.error((error as Error).message);

@@ -1,13 +1,16 @@
 // bun flatten.ts FUNCTION Module [--image ImageModule] [--source FILE.jl] [--loop FUNCTION:LINE]
 // Explore with abstract words and addresses. At every cut, emit an equation
 // for the actual state. Only the checker can decide whether those cuts suffice.
-import { args, code, fun, heads, id, image, job, keep, label, loopArity, loopNumber, loopOnly, method, number, specialized, windowed } from "./input";
+import { args, batchTests, dispatch, entryLayout, event as selectedEvent, fun, helpers,
+  id, image, job, loopNumber, loopOnly, number, windowed } from "./input";
 import { fail, items, lit, nice, shape, show, type T } from "./terms";
-import { generate, query, questions } from "./checker";
+import { ask, generate, query, questions, ScanLimit } from "./checker";
 import { prefixes } from "./prefix";
 import { allocate, lookup, store, type History } from "./history";
 
-const began = performance.now(), N = code.length;
+const began = performance.now();
+let { heads, keep, label, method, specialized } = entryLayout;
+let N = entryLayout.code.length;
 const list = (xs: (number | string)[]) => xs.length ? `[ ${xs.join(", ")} ]` : "[]";
 const terms = (...parts: string[]) => parts.filter(Boolean).join(" ");
 const group = (names: string[], type: string) => names.length ? `(${names.join(" ")} : ${type})` : "";
@@ -22,11 +25,16 @@ const word = (v: T) => {
 const vectors = args.filter(a => a.kind === "vec");
 const boxes = args.filter(a => a.kind === "box");
 const vec = vectors.length > 0, two = vectors.length === 2;
+const candidates = batchTests && dispatch && vec && !heads.length ? helpers() : undefined;
 if (vectors.length > 2 || boxes.length > 1 || (vec && boxes.length))
   fail("object arguments must be one single-field box or at most two vectors");
 const refNames = vec ? (two ? ["dest", "src"] : ["dest"]) : ["addr"];
+// Type reflection can itself run a loop. Only use the vector wrapper
+// rule when a callee actually receives a caller vector.
+const carriesVector = (v: T): boolean =>
+  (v.op === "ref" && refNames.includes(v.args[1]!.op)) || v.args.some(carriesVector);
 const names = ["a", "b"];
-const scalars = args.filter(a => a.kind === "word" || a.kind === "bool" || a.kind === "char");
+const scalars = args.filter(a => a.kind === "word" || a.kind === "uint" || a.kind === "bool" || a.kind === "char");
 const words = scalars.map(a => a.name);
 const paramsOf = scalars.some(a => a.kind === "bool")
   ? scalars.map(a => group([a.name], a.kind === "bool" ? "Bool" : "ℕ")).join(" ")
@@ -34,6 +42,7 @@ const paramsOf = scalars.some(a => a.kind === "bool")
 type Choices = Record<string, string>;
 const argList = (probe: boolean, choices: Choices = {}) => list(args.map(a => {
   if (a.kind === "word") return `i ${a.name}`;
+  if (a.kind === "uint") return `bits UInt64 ${a.name}`;
   if (a.kind === "char") return `bits Char ${a.name}`;
   if (a.kind === "bool") return `bool ${choices[a.name] ?? a.name}`;
   if (a.kind === "box") return `ref ${a.ty} ${probe ? "addr" : "loc.p"}`;
@@ -123,6 +132,7 @@ let history = false;
 // the real list lengths, lookup results and names, which may be large terms.
 type Context = {
   depth: number; root?: Head; state: string; mem: Memory; bind: Map<string, string>; facts: Map<string, string>;
+  ahead?: T;
 };
 type Tree = { moves: number; end: End };
 type End =
@@ -145,7 +155,22 @@ let returnedRef: string | undefined;
 // Save the caller at entry to the loop helper. A back edge belongs to
 // the helper only, even if the wrapper uses the same statement number.
 let wrapper: { depth: number; probe: string; params: string[]; real: string } | undefined;
-function scan(c: Context, first: boolean): [number, T, number] {
+// The optional lookahead ends at the first non-test. A split on a
+// symbolic test leaves an elim with one normal form for each result.
+function unpack(batch: T): [number, T, number, T?] {
+  const [steps, depth, mark, next] = batch.args;
+  if (!steps || !depth || !mark || lit(steps) === undefined || lit(depth) === undefined)
+    fail("scan stuck: " + shape(batch).slice(0, 160));
+  if (batch.op === "leaf") return [Number(steps.op), mark, Number(depth.op)];
+  if (batch.op === "calling_at" && next?.op === "invoke")
+    return [Number(steps.op), { op: "invoke", args: [...next.args, mark] }, Number(depth.op)];
+  if (batch.op === "split_at" && next)
+    return [Number(steps.op), { op: "test", args: [mark] }, Number(depth.op), next];
+  fail("unknown scan result: " + batch.op);
+}
+let batchSize = 8;
+function scan(c: Context, first: boolean): [number, T, number, T?] {
+  if (c.ahead && c.ahead.op !== "pending") return unpack(c.ahead);
   const h = c.root;
   const extra = h && wrapper ? [...words, ...wrapper.params] : [];
   const params = terms("(w : Rest)", h ? atParams(h) : terms("(g : Frame)", paramsOf),
@@ -153,7 +178,20 @@ function scan(c: Context, first: boolean): [number, T, number] {
     group(["dest", "src", "addr", "memA", "memB", "localA", "localB"], "Ref"), group([...c.bind.keys()], "ℕ"));
   const vars = terms("w", h ? atVars(h) : terms("g", ...words), h && wrapper ? "g" : "", ...extra, "dest src addr memA memB localA localB", ...c.bind.keys());
   const seeking = job.loopLine && !wrapper;
-  const fs = seeking ? list([loopNumber]) : "[]";
+  const fs = seeking ? list([loopNumber]) : candidates && !wrapper ? list(candidates.ids) : "[]";
+  if (batchTests) {
+    const batch = () => unpack(ask(`${h?.def ?? ""}
+abbrev question : ${params} → Batch
+question ${vars} = branches ${batchSize} ${!first} ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
+`));
+    // A single path can fit where the tree of its continuations cannot.
+    // Retry only a resource refusal. Keep the smaller queries from here on.
+    try { return batch(); } catch (e) {
+      if (!(e instanceof ScanLimit) || batchSize === 1) throw e;
+      batchSize = 1;
+      return batch();
+    }
+  }
   return query(`${h?.def ?? ""}
 abbrev question : ${params} → ℕ × ℕ × Mark
 question ${vars} = scan 650 ${!first} 0 ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
@@ -161,9 +199,10 @@ question ${vars} = scan 650 ${!first} 0 ${c.depth} ${wrapper?.depth ?? 1} ${list
 }
 
 function explore(c: Context, first = true, count = 0, level = 0): Tree {
-  if (questions > 240 || level > 120) fail("too many paths or pauses");
-  const [k, event, depth] = scan(c, first);
-  c = { ...c, depth };
+  if (questions > 240 || level > 120)
+    fail(`too many paths or pauses (${questions} queries, depth ${level})`);
+  const [k, event, depth, next] = scan(c, first);
+  c = { ...c, depth, ahead: undefined };
   const [x, y, z] = event.args as [T, T, T];
   const here = `(moved ${k} (${c.state}))`;
   const moves = count + k, m = c.mem;
@@ -181,26 +220,34 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
   };
   switch (event.op) {
     case "invoke": {
-      if (!job.loopLine || wrapper || !vec) fail("unsupported wrapper arguments");
+      if ((!job.loopLine && !candidates) || wrapper || !vec) fail("unsupported wrapper arguments");
       // An intermediate wrapper may have the same function name. The
       // scan supplies the callee slots up to and including its last argument.
-      if (items(x).length !== loopArity)
+      const helper = candidates ? candidates.byObject.get(Number(y?.op)) : entryLayout;
+      if (!helper || (candidates && !carriesVector(x)) || items(x).length !== helper.loopArity)
         return explore({ ...c, depth: depth + 1, state: `moved 1 ${here}` }, false, moves + 1, level + 1);
+      ({ heads, keep, label, method, specialized } = helper);
+      N = helper.code.length;
       const frame = `rest_of (moved 1 ${here})`;
-      const real = substitute(frame, c).replace(call(true), call(false)).replace(/\bdest\b/g, "a.front.p");
+      const real = substitute(frame, c).replace(call(true), call(false)).replace(/\bdest\b/g, "a.front.p")
+        .replace(/\bsrc\b/g, "b.front.p");
       wrapper = { depth: depth + 1, probe: frame.replaceAll("num_", "outer_"),
         params: [...c.bind.keys()].map(x => x.replace("num_", "outer_")), real };
       return explore({ ...c, depth: depth + 1, state: `moved 1 ${here}` }, false, moves + 1, level + 1);
     }
     case "test": {
-      if (lit(x) !== undefined) return advance(`moved 1 ${here}`);
+      if (lit(x) !== undefined) {
+        c.ahead = next;
+        return advance(`moved 1 ${here}`);
+      }
       const t = nice(x);
       if (t.op !== "cond" || shape(t.args[1]!) !== "1" || shape(t.args[2]!) !== "0") fail("unknown test " + shape(t).slice(0, 180));
       const cond = substitute(show(t.args[0]!), c);
       const child = (b: boolean) => {
         const facts = new Map(c.facts);
         facts.set(cond, b ? `test′${level}` : "false");
-        return explore({ ...c, facts, bind: new Map(c.bind), state: `after_test ${here} ${b}` }, false, 0, level + 1);
+        const ahead = next?.op === "elim" ? next.args.slice(1).find(a => a.op === String(b))?.args[0] : undefined;
+        return explore({ ...c, facts, ahead, bind: new Map(c.bind), state: `after_test ${here} ${b}` }, false, 0, level + 1);
       };
       return { moves: moves + 1, end: { kind: "test", cond, yes: child(true), no: child(false), id: level } };
     }
@@ -358,7 +405,7 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
         // A self-contained exception needs no new decoding rule. Keep
         // its type and fields, including values read from the input.
         if (y.op !== "struct" || /\b(ref|item|ptr|start|sym)\(/.test(shape(y)))
-          fail("exception needs a word, a vector bounds error or a self-contained struct");
+          fail("exception needs a word, a vector bounds error or a self-contained struct: " + shape(y).slice(0, 120));
         outcomes.add("raised_value");
         return { moves, end: { kind: "exit", mem: m, depth: Number(x.op),
           answer: "raised_value " + substitute(show(nice(y), true), c) } };
@@ -582,6 +629,15 @@ ${indent(indent(trackWord(entry, false)))}
 }
 
 function build() {
+  const signature = terms(locations(), paramsOf);
+  const vars = terms(...names.slice(0, vectors.length), ...words);
+  const choice = `elim (choose image.defs (now_in image) (each looked_up (fn ${number} ∷ ${argList(false)}))) [ runs j _ ↦ some j | _ ↦ none ]`;
+  if (dispatch) {
+    const selected = ask(`abbrev question : ${signature} → Option ℕ
+question ${vars} = ${choice}
+`);
+    if (shape(selected) !== `some(${selectedEvent})`) fail(`dispatch expected event ${selectedEvent}, got ${shape(selected)}`);
+  }
   let entry: Tree | undefined;
   try { entry = discover(); } catch (e) {
     if (e !== needBoth) throw e;
@@ -614,7 +670,11 @@ ${equations(false)}
 ${equations(true)}
 ${postDef()}
 ${loops}`;
-  return `-- The plain function. None means that the fuel ran out.
+  return `${dispatch ? `-- Dispatch in the image selects this event for every argument.
+pub selected : ${signature} → ${choice} ≡ some ${selectedEvent}
+selected ${vars} = refl
+
+` : ""}-- The plain function. None means that the fuel ran out.
 ${answerDef()}
 ${equations(false)}
 abbrev pub plain : ℕ → ${pureParams} → Option ${type()}
