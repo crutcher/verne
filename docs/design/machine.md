@@ -57,7 +57,13 @@ is the callee's last move, not one more.
 
 `s_run` moves until the run ends. It is total by a measure, not by a budget: `weight` bounds the moves
 left (`cost f d` for an activation with `f` fuel and room for `d` more callers, summed over the callers),
-and every move that goes on lowers it (`move-weight`). The code's loop has the same measure.
+and every move that goes on lowers it (`move-weight`), as does serving a request record (`serve-weight`; both: `turn-weight`). The code's loop has the same measure.
+
+**The foreign binding stays out of the move** (#2479, layer 3c). A step that calls a foreign entry pushes a
+request record; the drivers (`s_run_with`, `s_listen_with`), which hold the binding and its state beside
+the machine (`Machine × S`), serve it at the next turn (`turn`) by the binding's model, and `move` never
+sees the binding. So lowering's proofs, over the refusing binding's instances `s_run` and `s_listen`, are
+unchanged, and the agreement (`s_eval_ir_in_with-agrees`) holds for every binding's model and state.
 
 ## What stays
 
