@@ -30,7 +30,6 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |
 | `base.shortest` | the shortest digits read back as the same float (#322) | proved: `shortest` | |
 | `base.same` | `same` is `===` | proved: `same` | |
-| `base.alike` | `alike`, `==` on values for tests, is `===` but for two `BigInt`s, alike by their integers (#1450); both are partial equivalences (`values-impl-PartialEq-for-Value-laws`, `identical-laws`) | proved: `alike` | `base.same` |
 | `base.type-ref` | a type value's handle is in the Stage A store or the open one (#1236), an open one with its kind (`OpenKind`) and whether a free variable occurs in it (#2518): `same_ref` is `specs.same_ref`, symmetric and transitive (`same_ref-symm`, `same_ref-trans`) | proved: `same_ref` | `base.same` |
 | `base.stage-type` | `stage_type(h, shown)` is the Stage A type value `specs.typ (specs.ty_a h) shown` | proved: `stage_type` | `base.type-ref` |
 | `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |
