@@ -12,6 +12,7 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.ints-julia` | those are Julia's on every pair of types: promotion, the mixed-signedness divisions, `Bool` operands, comparisons by value, shifts by counts of any type | checked: `difftest base yadd`, `difftest base ydiv`, `difftest base ymod`, `difftest base ylt`, `difftest base yshl` | `base.ints` |
 | `base.print-word` | `print_word` writes a word of any width as `print` does, signed or not (`p.print_word`), through `push_decimal_wide`; `show_hex` writes `0x` and the low hex digits, as `show` writes an unsigned word (#1645) | proved: `print_word` | `base.word` |
 | `base.print-word-julia` | those are Julia's `string(x)` and `repr(x)` at each of the ten types | checked: `difftest base xprint`, `difftest base xshow` | `base.print-word` |
+| `base.print-bigfloat` | `print_bigfloat` writes a `BigFloat` as `print` does (`p.print_bigfloat`): numtext's `text_of`, Julia's `string(x)`, through `numtext::text_within`; nothing past its limits, where eval makes no value (#1450) | proved: `print_bigfloat` | `numtext.text_within` |
 | `base.print-big` | `print_bigint` writes a `BigInt` as `print` does (`p.print_big`): a `-` for a negative one, then its magnitude in decimal by `push_decimal_nat`, with a digit of fuel for each bit (#1450) | proved: `print_bigint` | |
 | `base.wide` | `wide` and `halves` go between a 128-bit word and the two halves `Int128` and `UInt128` hold | proved: `wide` | |
 | `base.power` | `power` is `x ^ p` mod 2^64 (#940) | proved: `power` | |
