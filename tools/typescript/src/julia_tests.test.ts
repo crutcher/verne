@@ -7,6 +7,7 @@ import { comparisonLines, extract, type Extracted, type FileShape } from "../lib
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
   asIssues,
+  capped,
   bare,
   blockers,
   bothPasses,
@@ -47,7 +48,7 @@ const cmp = (depth: number, verdict: string, ...terms: string[]) => {
 
 test.skipIf(juliaVersion() !== referenceJulia())("the fixture's shape is what the reader gives (needs the reference Julia)", () => {
   const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/sample.jl");
-  const done = Bun.spawnSync([cmd, ...args], { cwd: ROOT });
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.exitCode).toBe(0);
   expect(JSON.parse(done.stdout.toString())).toEqual(shape());
 });
@@ -467,7 +468,7 @@ const helped = (tree?: string) =>
 
 test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is what the reader gives (needs the reference Julia)", () => {
   const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/helped.jl");
-  const done = Bun.spawnSync([cmd, ...args], { cwd: ROOT });
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.exitCode).toBe(0);
   expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")));
 });
@@ -488,7 +489,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helpe
   const x = helped("../src/C")[0] as Extracted;
   writeFileSync(join(dir, "helped.jl"), x.program as string);
   const [cmd = "", ...args] = juliaCommand(join(dir, "helped.jl"));
-  const done = Bun.spawnSync([cmd, ...args], { cwd: ROOT });
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
   expect(done.stdout.toString()).toBe("true\n4\n4\n");
 });
 

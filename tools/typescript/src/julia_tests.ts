@@ -34,7 +34,9 @@
  * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv` (`check`'s to `check.tsv`, so
  * that `rank` still reads the last `run`'s). Julia's runs are remembered
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
- * bytes and which Julia ran it. Verne is the built binary: `bazel build //crates/verne/cli/verne` first.
+ * bytes and which Julia ran it. Every Julia this tool starts runs inside a 1 GB cap (`capped`:
+ * `tools/shell/probe.sh --mem 1G`), the reader 20 files at a time. Verne is the built binary: `bazel build
+ * //crates/verne/cli/verne` first.
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
  * default evaluator (the recursion) and with `--machine`; it agrees only if both agree with Julia, and a
  * verdict that only the machine gives says `[--machine]`.
@@ -91,6 +93,25 @@ const BATCH = 250;
 const BINARY = join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne");
 /** Programs run at once: four Julias are about 1 GB. */
 const JOBS = 4;
+
+/**
+ * A Julia command line inside a 1 GB cap (`tools/shell/probe.sh`; every Julia process stays inside it,
+ * 2026-12-26), killed after `seconds` by `timeout` inside the cap: killing `probe.sh` alone would leave
+ * the Julia running. Either end is exit 137, the cap's said on stderr.
+ */
+export const capped = (cmd: string[], seconds: number): string[] => [
+  join(ROOT, "tools", "shell", "probe.sh"),
+  "--mem",
+  "1G",
+  "timeout",
+  "-s",
+  "KILL",
+  `${seconds}s`,
+  ...cmd,
+];
+
+/** Files the reader reads in one Julia, inside the cap. */
+const READ_BATCH = 20;
 
 /** `files.txt`: the pinned commit (`commit SHA`), then the corpus's files, one a line; `#` starts a comment. */
 export function parseFiles(text: string): { commit: string; files: string[] } {
@@ -177,14 +198,13 @@ function allTestFiles(root: string): string[] {
 
 /** The files' shapes, by the reader in the reference Julia. */
 function shapes(root: string, files: string[]): FileShape[] {
-  const [cmd = "", ...args] = juliaCommand(READER, root, ...files);
-  const done = Bun.spawnSync([cmd, ...args], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
-  if (done.exitCode !== 0) throw new Exit(`error: julia_tests_read.jl failed:\n${done.stderr}`, 2);
-  return done.stdout
-    .toString()
-    .split("\n")
-    .filter((l) => l !== "")
-    .map((l) => JSON.parse(l) as FileShape);
+  const out: FileShape[] = [];
+  for (let i = 0; i < files.length; i += READ_BATCH) {
+    const done = Bun.spawnSync(capped(juliaCommand(READER, root, ...files.slice(i, i + READ_BATCH)), 900), { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+    if (done.exitCode !== 0) throw new Exit(`error: julia_tests_read.jl failed:\n${done.stderr}`, 2);
+    for (const l of done.stdout.toString().split("\n")) if (l !== "") out.push(JSON.parse(l) as FileShape);
+  }
+  return out;
 }
 
 function extractAll(commit: string, files: string[]): Extracted[] {
@@ -252,6 +272,8 @@ async function runOne(cmd: string[], file: string, seconds: number): Promise<Out
   const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
   const exit = await p.exited;
   clearTimeout(timer);
+  // A `capped` run killed by its own `timeout` (exit 137, not at the cap) ran out of time too.
+  if (exit === 137 && !stderr.includes("memory cap") && cmd[0]?.endsWith("probe.sh")) timedOut = true;
   return { status: timedOut ? "timeout" : statusOf(exit, stderr), stdout, timedOut };
 }
 
@@ -337,8 +359,9 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
     let expected: Outcome;
     if (existsSync(kept)) expected = JSON.parse(readFileSync(kept, "utf8")) as Outcome;
     else {
-      expected = await runOne(julia, path, 300);
-      if (!expected.timedOut) writeFileSync(kept, JSON.stringify(expected));
+      expected = await runOne(capped(julia, 300), path, 310);
+      // A run stopped at the cap or the clock is not Julia's answer: it is not kept.
+      if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
     }
     const lacks = (n: string) => n.startsWith("@") || (x.globals ?? []).includes(n);
     const recursion = judge(x.kind, expected, await runOne([BINARY], path, 60), path, lacks);
@@ -594,9 +617,7 @@ const RAN = new Set(["agree", "differ", "known", "refused", "timeout"]);
  * wrote before it failed (its last line cut off, if it was) and why.
  */
 function walk(batch: string, seconds: number): { out: string; why?: string } {
-  const [cmd = "", ...args] = juliaCommand(CALLS);
-  // `timeout` inside the cap's scope: killing `probe.sh` alone would leave the Julia running.
-  const done = Bun.spawnSync([join(ROOT, "tools", "shell", "probe.sh"), "--mem", "1G", "timeout", "-s", "KILL", `${seconds}s`, cmd, ...args], {
+  const done = Bun.spawnSync(capped(juliaCommand(CALLS), seconds), {
     cwd: BUILD,
     stdin: Buffer.from(batch),
     stdout: "pipe",
