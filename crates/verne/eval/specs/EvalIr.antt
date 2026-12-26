@@ -53,6 +53,7 @@ use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
 from Rattle.types.specs use intern, nominal_le
 from Rattle.ir.specs use declare_global, foreign_call, foreign_global
+from Rattle.eval.specs.Foreign use Request, Reply, Answer, call_request, global_request, refuse, outcome_of
 -- A type's constructor outside dispatch, shared with the tree evaluator and `reval` (#2435).
 pub from Rattle.eval.specs.Construct use lacks_node, lacks_ctors, tuple_node, num_ctor, call_type, dispatch_type, open_call, open_v, any_open, is_typ, convert_one
 use Rattle.eval.specs.Construct as cs
@@ -173,12 +174,12 @@ kwcall_m ci (nt ∷ f ∷ args) =
 kwcall_m ci other = throw unsupported
 
 
--- The declaration of a callee's type, as `apply` takes it: a function value's.
+-- The declaration of a callee's type, as `s_apply` takes it: a function value's.
 abbrev pub decl_of : Value → ℕ
 decl_of (function d n) = d
--- A type, called (#740): its handle; `apply` dispatches on `Tuple{Type{T}, …}` as on any callee's type.
+-- A type, called (#740): its handle; `s_apply` dispatches on `Tuple{Type{T}, …}` as on any callee's type.
 decl_of (typ (ty_a h) n) = h
--- An instance, called (#1578): a closure's, whose type has a method (`define_method` with no name); `apply`
+-- An instance, called (#1578): a closure's, whose type has a method (`define_method` with no name); `s_apply`
 -- dispatches on `Tuple{T, …}`, `T` its type.
 decl_of (instance d n t) = d
 -- Any other value, called (#1801): dispatched as any callee (its declaration isn't asked for), so that
@@ -237,12 +238,12 @@ call_entry body vals m = record {
                    values = replicate (length (CodeInfo.code body)) none; statics = [] };
   process = Machine.process m; world = Machine.world m }
 
--- What the callee's run gives the caller: its value or exception, and its process. Running out of fuel
--- inside a call is `exhausted`, which `eval_ir` makes the run's end.
-abbrev pub returned_from : Result × Machine → Machine → Step Value × Machine
-returned_from r m = elim r.0 [
-  | finished o ↦ (o, with_process (Machine.process r.1) m)
-  | out_of_fuel ↦ (stop exhausted, with_process (Machine.process r.1) m)
+-- What the callee's run gives the caller: its value or exception, its process, and the binding's state.
+-- Running out of fuel inside a call is `exhausted`, which `eval_ir` makes the run's end.
+abbrev pub returned_from : {S : Type 0} → Result × (Machine × S) → Machine × S → Step Value × (Machine × S)
+returned_from r ms = elim r.0 [
+  | finished o ↦ (o, (with_process (Machine.process r.1.0) ms.0, r.1.1))
+  | out_of_fuel ↦ (stop exhausted, (with_process (Machine.process r.1.0) ms.0, r.1.1))
 ]
 
 -- A run's method bodies: none before the program defines anything.
@@ -360,19 +361,14 @@ body_at bs zero = none
 body_at bs (suc b) = get_elem? (prog_bodies bs) b
 
 -- A call's result, run by `r` (the recursion): a value as it is; a body entered, run to its end in the
--- callee's first frame, in the caller's world, with the process, and what it gives back
--- (`returned_from`).
-abbrev pub run_called : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → Called → MS Machine Value
+-- callee's first frame, in the caller's world, with the process and the binding's state, and what it gives
+-- back (`returned_from`).
+abbrev pub run_called : {S : Type 0} → (CodeInfo → Machine × S → Result × (Machine × S)) → Option (List CodeInfo) → Called → MS (Machine × S) Value
 run_called r bs (ready v) = pure v
 run_called r bs (enter k fr) = elim (body_at bs k) [
-  | some body ↦ λ m. returned_from (r body (with_frame fr m)) m
+  | some body ↦ λ ms. returned_from (r body (with_frame fr ms.0, ms.1)) ms
   | none ↦ throw unsupported
 ]
-
--- The method a call runs, and its run (#654): the machine's dispatch (`s_apply`), then the body run by `r`
--- (`run_called`). So both evaluators dispatch by the same definition, and differ only in how a body runs.
-abbrev pub apply : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Value
-apply r bs dl fv vs = bind (s_apply bs dl fv vs) (run_called r bs)
 
 -- Whether a callee is Base's or Core's builtin, called by its name; any other callee is read as a value.
 abbrev pub by_name : Operand → Bool
@@ -578,23 +574,6 @@ owned_arg st ds other = false
 abbrev pub opens_decl : ℕ → Bool
 opens_decl dl = elim (b.builtin_of (function dl [])) [ | some n ↦ opens n | none ↦ false ]
 
--- A call of a callee read as a value: a global of Main (`read_global`: Base's behind a name Main doesn't bind
--- or imports, #656), or what an earlier statement read (1.14's `%1 = Main.f`, #667); then its arguments,
--- then the call of the value (667c-1). A value that a builtin runs is that
--- builtin, by its name (#667); any other value, its method by dispatch on `Tuple{typeof(f), …}`, or
--- `MethodError` (`s_apply`; an object's is `objects of type … are not callable`, #1801). A run with no
--- method bodies (`eval_ir`, as lowering's theorem has it) dispatches nothing: the arguments read, a type is
--- constructed as `cs.bare_ctor` says (#2435) and any other value throws `not_callable` (`bare_m`), as
--- `reval` and the tree evaluator do.
--- In a run with method bodies, a builtin's call goes through `s_builtin` (#2064): a method of the program's
--- on Base's function before the builtin.
-abbrev pub user_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Value
-user_call r bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
-    | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. bind (s_builtin bs n vs) (run_called r bs)))
-        (bind (traverse (read_m ci) args) (λ vs. invoke n vs))
-    | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (apply r bs (decl_of fv) fv vs) (bare_m fv vs))
-  ])
-
 -- ---- Splatting (#2084)
 --
 -- `f(a, xs...)` lowers to `Core._apply_iterate(Base.iterate, f, (a,), xs)`: the callee called on the values
@@ -626,37 +605,6 @@ splat_v other = cond (once other) (done (other ∷ [])) (stop unsupported)
 abbrev pub splats : List Value → Step (List Value)
 splats [] = done []
 splats (c ∷ cs) = elim (splat_v c) [ | done xs ↦ map_step (λ ys. xs ++ ys) (splats cs) | stop y ↦ stop y ]
-
--- A value called on values, with `r` running a method's body: a builtin's, by its name (with the program's
--- methods, `s_builtin`'s, as `user_call` calls one, #2064); any other value's method by dispatch, as
--- `user_call` calls one (with no bodies, `not_callable`).
-abbrev pub value_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → Value → List Value → MS Machine Value
-value_call r bs fv vs = elim (b.builtin_of fv) [
-    | some n ↦ cond (has_bodies bs) (bind (s_builtin bs n vs) (run_called r bs)) (invoke n vs)
-    | none ↦ cond (has_bodies bs) (apply r bs (decl_of fv) fv vs) (throw (not_callable fv vs))
-  ]
-
--- The callee called on the values the arguments give, or what stopped them.
-abbrev pub splat_then : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → Value → Step (List Value) → MS Machine Value
-splat_then r bs fv (done vs) = value_call r bs fv vs
-splat_then r bs fv (stop y) = throw y
-
--- `Core._apply_iterate(iterate, f, a…)`: `iterate`, the callee and the arguments read in order, then the
--- callee called on the values the arguments give (`splats`). Lowering passes `Base.iterate`, which Verne
--- doesn't call: it iterates the values itself, as Julia's builtin does a tuple.
-abbrev pub splat_m : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Value
-splat_m r bs ci (it ∷ f ∷ args) = bind (read_m ci it) (λ iv. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args)
-  (λ cs. splat_then r bs fv (splats cs))))
-splat_m r bs ci other = throw unsupported
-
--- A call, with `r` running a method's body: its callee, then its arguments in order, then the builtin or
--- the method; or `Core.kwcall`, or `Core._apply_iterate`. By Base's name in a run with method bodies,
--- `s_named` (#2064).
-abbrev pub call_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Value
-call_with r bs ci [] = throw unsupported
-call_with r bs ci (f ∷ args) = cond (is_kwcall f) (kwcall_m ci args)
-  (cond (is_apply_iterate f) (splat_m r bs ci args)
-  (cond (by_name f) (cond (has_bodies bs) (bind (s_named bs ci f args) (run_called r bs)) (builtin_call ci f args)) (user_call r bs ci f args)))
 
 -- ---- Statements
 
@@ -700,9 +648,52 @@ store (to_global (user k) n) v m = zoom machine_process (λ p.
   ]) m
 store (to_global other n) v m = (stop unsupported, m)
 
-abbrev pub rhs_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Value
-rhs_with r bs ci (rhs_call xs) = call_with r bs ci xs
-rhs_with r bs ci (rhs_atom x) = read_m ci x
+-- Where a callee's value goes in its caller: statement `i`'s value (`%i = f(x)`), or an assignment's
+-- target (`x = f(y)`, which 1.14 lowers too). A store to a global can still throw, in the caller.
+pub data Dest : Type 0 where
+  to_ssa : ℕ → Dest
+  to_place : Target → Dest
+
+-- A value delivered to where it goes.
+abbrev pub deliver : Dest → Value → MS Machine Control
+deliver (to_ssa i) v = stored i v
+deliver (to_place t) v = store t v
+
+-- ---- A foreign call's answer (ADR 0010, case 0006; #2479)
+--
+-- A foreign call halts or runs. It halts as any step does (`stop`, unwinding, never resumed): an operand
+-- that can't be read, or a refusal. It runs through the binding: the recursion calls it in place
+-- (`run_control`'s `s_ask`), and the machine pushes a request record that its drivers serve (`serve`).
+-- Both answer by `answered`, so they agree by definition.
+--
+-- The binding's model `fa` (`fx.Answer S`) and its own state `S` ride on the drivers alone (case 0003): the
+-- drivers' state is the machine and `S`, and a statement's step sees only the machine (`on_m`). The
+-- collecting roots run with the refusing binding, whose state is `tt` (`alone`).
+
+-- An outcome delivered where it goes: a value stored, or an exception thrown.
+abbrev pub replied : Dest → Outcome → MS Machine Control
+replied dst (ok v) = deliver dst v
+replied dst (thrown y) = throw y
+
+-- The drivers' state: the machine, and the binding's own state, which only the binding's answer reads.
+abbrev pub on_machine : {S : Type 0} → Lens (Machine × S) Machine
+on_machine = record { get = λ ms. ms.0; set = λ m ms. (m, ms.1); get-set = λ a ms. refl; set-get = λ ms. refl; set-set = λ a b ms. refl }
+
+-- An action on the machine, run on the drivers' state: the binding's state left as it was (`zoom`, whose
+-- frame rule is `keeps-zoom`).
+abbrev pub on_m : {S A : Type 0} → MS Machine A → MS (Machine × S) A
+on_m k = zoom on_machine k
+
+-- A request answered by the binding's model `fa`, from its state, and the reply's value delivered to `dst`;
+-- a refusal halts, naming the entry (`fx.outcome_of`). The answer is a `State S` action on the pair's second
+-- part, and the delivery an action on its first.
+abbrev pub answered : {S : Type 0} → Answer S → Request → Dest → MS (Machine × S) Control
+answered fa q dst ms =
+  ((replied dst (outcome_of q (fa ms.1 q).0) ms.0).0, ((replied dst (outcome_of q (fa ms.1 q).0) ms.0).1, (fa ms.1 q).1))
+
+-- An action on the drivers' state, run with the refusing binding, whose state is `tt`: on the machine alone.
+abbrev pub alone : {X : Type 0} → (Machine × Unit {0} → X × (Machine × Unit {0})) → Machine → X × Machine
+alone k m = ((k (m, tt)).0, (k (m, tt)).1.0)
 
 -- Whether slot `s` holds a value.
 abbrev pub defined : ℕ → Machine → Bool
@@ -994,50 +985,135 @@ new_m i vs m =
       ]
   ]
 
--- A foreign entry's name, as its refusal gives it (#2083): empty for a computed pointer.
-abbrev pub foreign_name : Option (List ℕ) → List ℕ
-foreign_name (some n) = n
-foreign_name none = []
-
 -- Static parameter `k` (from 1) of a frame's values.
 abbrev pub static_at : List Value → ℕ → Option Value
 static_at vs zero = none
 static_at vs (suc k) = get_elem? vs k
 
--- Statement `i`, run.
-abbrev pub step_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine Control
-step_with r bs ci i (call xs) = bind (call_with r bs ci xs) (λ v. stored i v)
-step_with r bs ci i (atom x) = bind (read_m ci x) (λ v. stored i v)
-step_with r bs ci i (assign t x) = bind (rhs_with r bs ci x) (λ v. store t v)
-step_with r bs ci i (goto l) = pure (jump l)
-step_with r bs ci i (gotoifnot c l) = bind (read_m ci c) (λ v. branch v l)
-step_with r bs ci i (ret x) = bind (read_m ci x) (λ v. pure (returned v))
-step_with r bs ci i unreachable = throw unsupported
-step_with r bs ci i (newvar s) = λ m. (done next, put_slot s none m)
-step_with r bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
-step_with r bs ci i (declare_function f) = declare_m f
-step_with r bs ci i (define_method f ts [] b) = define_m ci f ts b (isva_at bs b)
-step_with r bs ci i (define_method f ts (v ∷ vs) b) = define_where ci f ts (v ∷ vs) b (isva_at bs b)
+-- Statement `i`, run in its activation: every statement but a call, an assignment and a foreign call, which
+-- are `s_step`'s own (and here `Unsupported`, never reached).
+abbrev pub local_step : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine Control
+local_step bs ci i (call xs) = throw unsupported
+local_step bs ci i (atom x) = bind (read_m ci x) (λ v. stored i v)
+local_step bs ci i (assign t x) = throw unsupported
+local_step bs ci i (goto l) = pure (jump l)
+local_step bs ci i (gotoifnot c l) = bind (read_m ci c) (λ v. branch v l)
+local_step bs ci i (ret x) = bind (read_m ci x) (λ v. pure (returned v))
+local_step bs ci i unreachable = throw unsupported
+local_step bs ci i (newvar s) = λ m. (done next, put_slot s none m)
+local_step bs ci i (isdefined s) = λ m. (done next, put_value i (bool (defined s m)) m)
+local_step bs ci i (declare_function f) = declare_m f
+local_step bs ci i (define_method f ts [] b) = define_m ci f ts b (isva_at bs b)
+local_step bs ci i (define_method f ts (v ∷ vs) b) = define_where ci f ts (v ∷ vs) b (isva_at bs b)
 -- A static parameter's read (#1236, layer 4b): the value the frame's call pinned. One the call didn't
 -- pin (Julia's `UndefVarError` for a variable the signature leaves out, which `define_open` refuses to
 -- make) is refused.
-step_with r bs ci i (static_param k) = λ m. elim (static_at (Frame.statics (Machine.frame m)) k) [
+local_step bs ci i (static_param k) = λ m. elim (static_at (Frame.statics (Machine.frame m)) k) [
   | some v ↦ (done next, put_value i v m)
   | none ↦ (stop (refused 1506), m) ]
-step_with r bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
-step_with r bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
-step_with r bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
-step_with r bs ci i (declare_global x v) = bind (read_m ci v) (λ w. declare_global_v x w)
--- A foreign call or global (#2083) is the environment's to resolve (#2473), never the evaluator's; no
--- environment binds an entry yet, so each is refused with its entry's name.
-step_with r bs ci i (foreign_call f xs) = throw (foreign_unbound false (foreign_name (ir.Foreign.entry f)))
-step_with r bs ci i (foreign_global e x) = throw (foreign_unbound true (foreign_name e))
-step_with r bs ci i (declare_struct t s mu fs ts ps) =
+local_step bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
+local_step bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
+local_step bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
+local_step bs ci i (declare_global x v) = bind (read_m ci v) (λ w. declare_global_v x w)
+local_step bs ci i (foreign_call f xs) = throw unsupported
+local_step bs ci i (foreign_global e x) = throw unsupported
+local_step bs ci i (declare_struct t s mu fs ts ps) =
   bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. bind (traverse (read_m ci) ps) (λ pvs.
     cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs) (declare_param_v t mu fs v vs pvs))))
-step_with r bs ci i (reserve_struct t s mu fs) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v)
-step_with r bs ci i (fill_struct x ts) = bind (read_m ci x) (λ v. bind (traverse (read_m ci) ts) (λ vs. fill_struct_v v vs))
-step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
+local_step bs ci i (reserve_struct t s mu fs) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v)
+local_step bs ci i (fill_struct x ts) = bind (read_m ci x) (λ v. bind (traverse (read_m ci) ts) (λ vs. fill_struct_v v vs))
+local_step bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
+
+-- ---- Calls (#654, #921)
+--
+-- A call is the machine's: a builtin's value is ready, and a method's body is entered (`s_call`); the
+-- recursion then runs the body to its end (`run_control`), so both evaluators call by one definition.
+
+-- A call of a callee read as a value: a global of Main (`read_global`: Base's behind a name Main doesn't
+-- bind or imports, #656), or what an earlier statement read (1.14's `%1 = Main.f`, #667); then its
+-- arguments, then the call of the value (667c-1). A value that a builtin runs is that builtin, by its name
+-- (#667); any other value enters its method by dispatch on `Tuple{typeof(f), …}`, or throws `MethodError`
+-- (`s_apply`; an object's is `objects of type … are not callable`, #1801). A run with no method bodies
+-- (`eval_ir`, as lowering's theorem has it) dispatches nothing: the arguments read, a type is constructed as
+-- `cs.bare_ctor` says (#2435) and any other value throws `not_callable` (`bare_m`), as `reval` and the tree
+-- evaluator do. In a run with method bodies, a builtin's call goes through `s_builtin` (#2064): a method of
+-- the program's on Base's function before the builtin.
+abbrev pub s_user_call : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
+s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
+    | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs))
+        (ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs)))
+    | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
+  ])
+
+-- A value called on values: a builtin's, by its name (with the program's methods, `s_builtin`'s, #2064);
+-- any other value's method by dispatch (with no bodies, `not_callable`).
+abbrev pub s_value_call : Option (List CodeInfo) → Value → List Value → MS Machine Called
+s_value_call bs fv vs = elim (b.builtin_of fv) [
+    | some n ↦ cond (has_bodies bs) (s_builtin bs n vs) (ready_m (invoke n vs))
+    | none ↦ cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs))
+  ]
+
+-- The callee called on the values the arguments give, or what stopped them.
+abbrev pub s_splat_then : Option (List CodeInfo) → Value → Step (List Value) → MS Machine Called
+s_splat_then bs fv (done vs) = s_value_call bs fv vs
+s_splat_then bs fv (stop y) = throw y
+
+-- `Core._apply_iterate(iterate, f, a…)`: `iterate`, the callee and the arguments read in order, then the
+-- callee called on the values the arguments give (`splats`). Lowering passes `Base.iterate`, which Verne
+-- doesn't call: it iterates the values itself, as Julia's builtin does a tuple.
+abbrev pub s_splat_m : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
+s_splat_m bs ci (it ∷ f ∷ args) = bind (read_m ci it) (λ iv. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args)
+  (λ cs. s_splat_then bs fv (splats cs))))
+s_splat_m bs ci other = throw unsupported
+
+-- A call: its callee, then its arguments in order, then the builtin or the method's body to enter; or
+-- `Core.kwcall`, or `Core._apply_iterate`. By Base's name in a run with method bodies, `s_named` (#2064).
+abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
+s_call_with bs ci [] = throw unsupported
+s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (ready_m (kwcall_m ci args))
+  (cond (is_apply_iterate f) (s_splat_m bs ci args)
+  (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (ready_m (builtin_call ci f args))) (s_user_call bs ci f args)))
+
+abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Called
+s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
+s_rhs_with bs ci (rhs_atom x) = ready_m (read_m ci x)
+
+-- Where control goes after a statement: today's `Control`; into a method's body (its code and first
+-- frame), the value to go to `Dest`; or to the binding, with a request whose reply's value goes to `Dest`
+-- (a foreign call's run, ADR 0010 case 0006).
+pub data SControl : Type 0 where
+  plain : Control → SControl
+  s_call : ℕ → Frame → Dest → SControl
+  s_ask : Request → Dest → SControl
+
+abbrev pub plain_m : MS Machine Control → MS Machine SControl
+plain_m k m = (map_step plain (k m).0, (k m).1)
+
+abbrev pub on_called : Dest → Called → MS Machine SControl
+on_called dst (ready v) = plain_m (deliver dst v)
+on_called dst (enter k fr) = pure (s_call k fr dst)
+
+-- A step's control, run by `r` (the recursion) through the binding's model `fa`: control as it is; a body
+-- entered, run to its end, and its value delivered where it goes; a request answered in place. The
+-- recursion's step is the machine's, then this (`step_with`).
+abbrev pub run_control : {S : Type 0} → Answer S → (CodeInfo → Machine × S → Result × (Machine × S)) → Option (List CodeInfo) → SControl → MS (Machine × S) Control
+run_control fa r bs (plain c) = pure c
+run_control fa r bs (s_call k fr dst) = bind (run_called r bs (enter k fr)) (λ v. on_m (deliver dst v))
+run_control fa r bs (s_ask q dst) = answered fa q dst
+
+-- Statement `i`, run in the running activation only: a call into a body is `s_call`, and a foreign call's
+-- request is `s_ask`. Other statements are `local_step`'s, as none of them leaves the activation.
+abbrev pub s_step : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine SControl
+s_step bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
+s_step bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
+s_step bs ci i (foreign_call f xs) = bind (traverse (read_m ci) xs) (λ vs. pure (s_ask (call_request f vs) (to_ssa i)))
+s_step bs ci i (foreign_global e x) = bind (read_m ci x) (λ v. pure (s_ask (global_request e v) (to_ssa i)))
+s_step bs ci i st = plain_m (local_step bs ci i st)
+
+-- Statement `i`, run by `r` (the recursion) through `fa`: the machine's step, on the machine alone, then its
+-- control run in place. One definition of a step serves both evaluators (#2479, layer 3b).
+abbrev pub step_with : {S : Type 0} → Answer S → (CodeInfo → Machine × S → Result × (Machine × S)) → Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS (Machine × S) Control
+step_with fa r bs ci i st = bind (on_m (s_step bs ci i st)) (run_control fa r bs)
 
 -- ---- Running
 
@@ -1050,16 +1126,17 @@ abbrev pub step_result : Step Control → Control ⊎ Result
 step_result (done c) = inl c
 step_result (stop y) = inr (finished (thrown y))
 
--- From statement `i`, with `f` steps left; a step's calls run their methods with the steps left after
--- it (`r f`, #664). Past the code (which well-formed code never reaches) isn't supported.
-abbrev pub run_from_with : (ℕ → CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine → Result × Machine
-run_from_with r bs ci zero i m = (out_of_fuel, m)
-run_from_with r bs ci (suc f) i m = elim (stmt_at ci i) [
-  | none ↦ (finished (thrown unsupported), m)
-  | some st ↦ bind_split step_result (step_with (r f) bs ci i st m) (λ c m1. elim c [
-      | next ↦ run_from_with r bs ci f (suc i) m1
-      | jump l ↦ run_from_with r bs ci f l m1
-      | returned v ↦ (finished (ok v), m1)
+-- From statement `i`, with `f` steps left, through the binding's model `fa`; a step's calls run their
+-- methods with the steps left after it (`r f`, #664). Past the code (which well-formed code never reaches)
+-- isn't supported.
+abbrev pub run_from_with : {S : Type 0} → Answer S → (ℕ → CodeInfo → Machine × S → Result × (Machine × S)) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine × S → Result × (Machine × S)
+run_from_with fa r bs ci zero i ms = (out_of_fuel, ms)
+run_from_with fa r bs ci (suc f) i ms = elim (stmt_at ci i) [
+  | none ↦ (finished (thrown unsupported), ms)
+  | some st ↦ bind_split step_result (step_with fa (r f) bs ci i st ms) (λ c ms1. elim c [
+      | next ↦ run_from_with fa r bs ci f (suc i) ms1
+      | jump l ↦ run_from_with fa r bs ci f l ms1
+      | returned v ↦ (finished (ok v), ms1)
     ])
 ]
 
@@ -1073,23 +1150,21 @@ depth = Limits.call_depth lim.cli
 -- A method's body (one of the program's, `bs`) run in the callee's machine, `k` calls deep at most, with
 -- `f` steps: the caller's left (#664), so a method that doesn't end ends the run out of fuel; at no
 -- depth left, `StackOverflowError`. Opaque to the tactic, which would otherwise unfold every level.
-unfoldable pub runner : Option (List CodeInfo) → ℕ → ℕ → CodeInfo → Machine → Result × Machine
-runner bs zero f body m = (finished (thrown stack_overflow), m)
-runner bs (suc k) f body m = run_from_with (runner bs k) bs body f 1 m
+unfoldable pub runner : {S : Type 0} → Answer S → Option (List CodeInfo) → ℕ → ℕ → CodeInfo → Machine × S → Result × (Machine × S)
+runner fa bs zero f body ms = (finished (thrown stack_overflow), ms)
+runner fa bs (suc k) f body ms = run_from_with fa (runner fa bs k) bs body f 1 ms
 
--- The evaluator of a program that has defined nothing (#656): no call of a function, so a step's runner
--- (here with no fuel) is never run.
-abbrev pub call_m : CodeInfo → List Operand → MS Machine Value
-call_m ci xs = call_with (runner none depth 0) none ci xs
+-- The recursion with the refusing binding, on the machine alone: what the collecting roots run.
+abbrev pub run_alone : Option (List CodeInfo) → ℕ → CodeInfo → ℕ → ℕ → Machine → Result × Machine
+run_alone bs d ci f i = alone (run_from_with refuse (runner refuse bs d) bs ci f i)
 
-abbrev pub rhs_m : CodeInfo → Rhs → MS Machine Value
-rhs_m ci x = rhs_with (runner none depth 0) none ci x
-
+-- A program that has defined nothing (#656): no call of a function, so a step's runner (here with no fuel)
+-- is never run.
 abbrev pub step : CodeInfo → ℕ → Stmt → MS Machine Control
-step ci i st = step_with (runner none depth 0) none ci i st
+step ci i st = alone (step_with refuse (runner refuse none depth 0) none ci i st)
 
 abbrev pub run_from : CodeInfo → ℕ → ℕ → Machine → Result × Machine
-run_from ci f i m = run_from_with (runner none depth) none ci f i m
+run_from ci f i m = run_alone none depth ci f i m
 
 -- Running out of fuel inside a call ends the run as out of fuel (#654). `eval_ir` has no method bodies, so
 -- none of its calls runs one; `run_program` maps it.
@@ -1114,91 +1189,29 @@ run_ir fuel ci = let r = eval_ir fuel ci start in (r.0, ending r.0 r.1)
 -- the run sees none in its process, and they come back after.
 abbrev pub eval_ir_in : ℕ → CodeInfo → Process → Result × Process
 eval_ir_in fuel ci p =
-  let r = run_from_with (runner (Process.bodies p) depth) (Process.bodies p) ci fuel 1 (entry ci (pr.with_bodies none p)) in
+  let r = run_alone (Process.bodies p) depth ci fuel 1 (entry ci (pr.with_bodies none p)) in
   (out_of_calls r.0, pr.with_bodies (Process.bodies p) (Machine.process r.1))
 
 -- A program with method bodies (#654): its top-level thunk, and the bodies its `define_method`s name.
 abbrev pub run_program : ℕ → CodeInfo → List CodeInfo → Result × Process
 run_program fuel ci bs =
-  let r = run_from_with (runner (some bs) depth) (some bs) ci fuel 1 (entry ci start) in
+  let r = run_alone (some bs) depth ci fuel 1 (entry ci start) in
   (out_of_calls r.0, ending (out_of_calls r.0) (Machine.process r.1))
 
+-- ---- The roots through any binding (#2479, layer 3c): its model `fa`, and its state `s` at the start
+
+-- `eval_ir` through the binding: how the run ends, the process after, and the binding's state after.
+abbrev pub eval_ir_with : {S : Type 0} → Answer S → ℕ → CodeInfo → Process → S → Result × Process × S
+eval_ir_with fa fuel ci p s =
+  let r = run_from_with fa (runner fa none depth) none ci fuel 1 (entry ci p, s) in (r.0, Machine.process r.1.0, r.1.1)
+
+-- `eval_ir_in` through the binding.
+abbrev pub eval_ir_in_with : {S : Type 0} → Answer S → ℕ → CodeInfo → Process → S → Result × Process × S
+eval_ir_in_with fa fuel ci p s =
+  let r = run_from_with fa (runner fa (Process.bodies p) depth) (Process.bodies p) ci fuel 1 (entry ci (pr.with_bodies none p), s) in
+  (out_of_calls r.0, pr.with_bodies (Process.bodies p) (Machine.process r.1.0), r.1.1)
+
 -- ---- The machine (docs/design/machine.md, #921): the callers as data
-
--- A call of a callee read as a value, in the machine: `user_call`'s, except that a function of the program
--- enters its method (`s_apply`), where `user_call` runs it to its end.
-abbrev pub s_user_call : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
-s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
-    | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs))
-        (ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs)))
-    | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
-  ])
-
--- `value_call` in the machine: a method's body entered, where `value_call` runs it to its end.
-abbrev pub s_value_call : Option (List CodeInfo) → Value → List Value → MS Machine Called
-s_value_call bs fv vs = elim (b.builtin_of fv) [
-    | some n ↦ cond (has_bodies bs) (s_builtin bs n vs) (ready_m (invoke n vs))
-    | none ↦ cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs))
-  ]
-
-abbrev pub s_splat_then : Option (List CodeInfo) → Value → Step (List Value) → MS Machine Called
-s_splat_then bs fv (done vs) = s_value_call bs fv vs
-s_splat_then bs fv (stop y) = throw y
-
--- `splat_m` in the machine.
-abbrev pub s_splat_m : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
-s_splat_m bs ci (it ∷ f ∷ args) = bind (read_m ci it) (λ iv. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args)
-  (λ cs. s_splat_then bs fv (splats cs))))
-s_splat_m bs ci other = throw unsupported
-
--- A call in the machine: its callee, then its arguments in order, then the builtin or the method's body to
--- enter; or `Core.kwcall`, or `Core._apply_iterate`.
-abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
-s_call_with bs ci [] = throw unsupported
-s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (ready_m (kwcall_m ci args))
-  (cond (is_apply_iterate f) (s_splat_m bs ci args)
-  (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (ready_m (builtin_call ci f args))) (s_user_call bs ci f args)))
-
-abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Called
-s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
-s_rhs_with bs ci (rhs_atom x) = ready_m (read_m ci x)
-
--- Where a callee's value goes in its caller: statement `i`'s value (`%i = f(x)`), or an assignment's
--- target (`x = f(y)`, which 1.14 lowers too). A store to a global can still throw, in the caller.
-pub data Dest : Type 0 where
-  to_ssa : ℕ → Dest
-  to_place : Target → Dest
-
--- Where control goes after a statement: today's `Control`, or into a method's body (its code and first
--- frame), the value to go to `Dest`.
-pub data SControl : Type 0 where
-  plain : Control → SControl
-  s_call : ℕ → Frame → Dest → SControl
-
-abbrev pub plain_m : MS Machine Control → MS Machine SControl
-plain_m k m = (map_step plain (k m).0, (k m).1)
-
--- A value delivered to where it goes.
-abbrev pub deliver : Dest → Value → MS Machine Control
-deliver (to_ssa i) v = stored i v
-deliver (to_place t) v = store t v
-
-abbrev pub on_called : Dest → Called → MS Machine SControl
-on_called dst (ready v) = plain_m (deliver dst v)
-on_called dst (enter k fr) = pure (s_call k fr dst)
-
--- A step's control, run by `r` (the recursion): control as it is; a body entered, run to its end, and its
--- value delivered where it goes. The recursion's step is the machine's, then this (`step-factor`).
-abbrev pub run_control : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → SControl → MS Machine Control
-run_control r bs (plain c) = pure c
-run_control r bs (s_call k fr dst) = bind (run_called r bs (enter k fr)) (deliver dst)
-
--- Statement `i`, run in the running activation only: a call into a body is `s_call`. Statements other
--- than calls are `step_with`'s, as none of them runs a body.
-abbrev pub s_step : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine SControl
-s_step bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
-s_step bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
-s_step bs ci i st = plain_m (step_with (runner bs depth 0) bs ci i st)
 
 -- A frame's code: 0 the run's own, `b + 1` the program's body `b`.
 abbrev pub code_at : CodeInfo → Option (List CodeInfo) → ℕ → Option CodeInfo
@@ -1215,14 +1228,23 @@ pub record Suspended : Type 0 where
   pub world : ℕ
   pub dest : Dest
 
--- The running activation (its code, its statement, its fuel left, and the machine), and the callers
--- waiting for it, the innermost last (the top of the code's stack is its end).
+-- A request record (ADR 0010, case 0006): a foreign call's request, waiting on top of the stack for the
+-- binding, and where its reply's value goes in the activation below. It holds all a server needs, so a
+-- scheduler can serve the records of many threads' states (none is built yet).
+pub record Pending : Type 0 where
+  pub request : Request
+  pub dest : Dest
+
+-- The running activation (its code, its statement, its fuel left, and the machine), the callers waiting for
+-- it, the innermost last (the top of the code's stack is its end), and a request record above it, if a
+-- foreign call is waiting for its reply.
 pub record State : Type 0 where
   pub code : ℕ
   pub pc : ℕ
   pub fuel : ℕ
   pub m : Machine
   pub callers : List Suspended
+  pub pending : Option Pending
 
 -- After one move: running on, or stopped with how the run ends.
 pub data Moved : Type 0 where
@@ -1237,7 +1259,7 @@ resumed c m = record { frame = Suspended.frame c; process = Machine.process m; w
 abbrev pub returned_to : Suspended → List Suspended → Value → Machine → Moved
 returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
   | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c;
-      m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs })
+      m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs; pending = none })
   | stop y ↦ stopped (finished (thrown y)) (deliver (Suspended.dest c) v (resumed c m)).1
 ]
 
@@ -1249,10 +1271,11 @@ suspend k i f m dst = record { code = k; pc = suc i; fuel = f; frame = Machine.f
 -- activation, with room for `lim` callers (StackOverflowError past it, as `runner` at no depth left), and
 -- the callee starts with the caller's `f`, as `runner` gives it; a body that isn't the program's isn't
 -- supported (`body_at`, as `run_called`). A
--- return pops the running activation, into the caller on top.
+-- return pops the running activation, into the caller on top. A foreign call pushes its request record,
+-- the activation gone on past it.
 abbrev pub moved : ℕ → CodeInfo → Option (List CodeInfo) → ℕ → ℕ → ℕ → List Suspended → SControl → Machine → Moved
-moved lim ci bs k i f cs (plain next) m = going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs })
-moved lim ci bs k i f cs (plain (jump l)) m = going (record { code = k; pc = l; fuel = f; m = m; callers = cs })
+moved lim ci bs k i f cs (plain next) m = going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = none })
+moved lim ci bs k i f cs (plain (jump l)) m = going (record { code = k; pc = l; fuel = f; m = m; callers = cs; pending = none })
 moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs - 1)) [
   | none ↦ stopped (finished (ok v)) m
   | some c ↦ returned_to c (take (length cs - 1) cs) v m
@@ -1260,13 +1283,16 @@ moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs 
 moved lim ci bs k i f cs (s_call b fr dst) m = elim (body_at bs b) [
   | none ↦ stopped (finished (thrown unsupported)) m
   | some c2 ↦ cond (ltb (length cs) lim)
-      (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []) }))
+      (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
       (stopped (finished (thrown stack_overflow)) m)
 ]
+moved lim ci bs k i f cs (s_ask q dst) m =
+  going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = some (record { request = q; dest = dst }) })
 
--- One move: with no fuel left, the run ends out of fuel (as `run_from_with` at zero); else a step of the
--- running activation, which spends one; a throw ends the run (no handlers yet). Code that isn't there, or
--- a statement past it, isn't supported.
+-- One move of the running activation, which sees no binding: with no fuel left, the run ends out of fuel
+-- (as `run_from_with` at zero); else a step, which spends one; a throw ends the run (no handlers yet). Code
+-- that isn't there, or a statement past it, isn't supported. The drivers never move a state with a request
+-- record on top (`turn` serves it first).
 abbrev pub move : ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
 move lim ci bs s = elim (State.fuel s) [
   | zero ↦ stopped out_of_fuel (State.m s)
@@ -1282,33 +1308,67 @@ move lim ci bs s = elim (State.fuel s) [
     ]
 ]
 
+-- The drivers' serving of a request record on top, through the binding's model `fa` from its state `s`: the
+-- call made as the recursion makes it (`answered`), and the record replaced by the reply, delivered to the
+-- activation below, which goes on; or the run halted. It spends no fuel: the foreign call's statement spent
+-- its unit.
+abbrev pub serve : {S : Type 0} → Answer S → Pending → State → S → Moved × S
+serve fa p st s = elim (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).0 [
+  | done c ↦ (going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st;
+      m = (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0; callers = State.callers st; pending = none }),
+      (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
+  | stop y ↦ (stopped (finished (thrown y)) (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0,
+      (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
+]
+
+-- One turn of the drivers: a request record on top served through the binding; else a move.
+abbrev pub turn : {S : Type 0} → Answer S → ℕ → CodeInfo → Option (List CodeInfo) → State → S → Moved × S
+turn fa lim ci bs st s = elim (State.pending st) [
+  | some p ↦ serve fa p st s
+  | none ↦ (move lim ci bs st, s)
+]
+
 -- ---- The machine's run: total by a measure, its limits the recursion's
 
 -- A bound on the moves an activation with `f` fuel and room for `d` more callers makes, its callees'
--- included: a step, then (for a call) the callee's with one less room, and the rest with the fuel left.
+-- included: a step and the serving of a request record it may push, then (for a call) the callee's with
+-- one less room, and the rest with the fuel left.
 unfoldable pub cost : ℕ → ℕ → ℕ
 cost zero d = 1
-cost (suc f) zero = suc (cost f zero)
-cost (suc f) (suc d) = suc (cost f d + cost f (suc d))
+cost (suc f) zero = suc (suc (cost f zero))
+cost (suc f) (suc d) = suc (suc (cost f d + cost f (suc d)))
 
 -- The callers' bounds, the `j`th from the bottom with room for `lim - j` more above it.
 unfoldable pub waiting : ℕ → ℕ → List Suspended → ℕ
 waiting lim j [] = 0
 waiting lim j (c ∷ cs) = cost (Suspended.fuel c) (lim - j) + waiting lim (suc j) cs
 
+-- A request record waiting to be served: one move.
+abbrev pub pend : Option Pending → ℕ
+pend none = 0
+pend (some p) = 1
+
 -- A state's measure: every move that goes on makes it smaller (`move-weight`).
 unfoldable pub weight : ℕ → State → ℕ
-weight lim s = cost (State.fuel s) (lim - length (State.callers s)) + waiting lim 0 (State.callers s)
+weight lim s = cost (State.fuel s) (lim - length (State.callers s)) + waiting lim 0 (State.callers s) + pend (State.pending s)
 
--- `n` moves at most, with room for `lim` callers.
-abbrev pub s_go : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
-s_go zero lim ci bs s = (out_of_fuel, State.m s)
-s_go (suc n) lim ci bs s = elim (move lim ci bs s) [ | going s2 ↦ s_go n lim ci bs s2 | stopped r m ↦ (r, m) ]
+-- `n` turns at most, with room for `lim` callers, through the binding's model `fa` from its state `s`: how
+-- the run ends, the machine, and the binding's state.
+abbrev pub s_go : {S : Type 0} → Answer S → ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → S → Result × (Machine × S)
+s_go fa zero lim ci bs st s = (out_of_fuel, (State.m st, s))
+s_go fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
+  | going st2 ↦ s_go fa n lim ci bs st2 (turn fa lim ci bs st s).1
+  | stopped r m ↦ (r, (m, (turn fa lim ci bs st s).1))
+]
 
--- The run to its end. `weight` moves always suffice, so the bound is never what stops it: its limits are
--- the recursion's, `lim` callers deep and each activation's fuel.
+-- The run to its end, through the binding. `weight` turns always suffice, so the bound is never what stops
+-- it: its limits are the recursion's, `lim` callers deep and each activation's fuel.
+abbrev pub s_run_with : {S : Type 0} → Answer S → ℕ → CodeInfo → Option (List CodeInfo) → State → S → Result × (Machine × S)
+s_run_with fa lim ci bs st s = s_go fa (weight lim st) lim ci bs st s
+
+-- The run to its end with the refusing binding.
 abbrev pub s_run : ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
-s_run lim ci bs s = s_go (weight lim s) lim ci bs s
+s_run lim ci bs st = ((s_run_with refuse lim ci bs st tt).0, (s_run_with refuse lim ci bs st tt).1.0)
 
 -- ---- A run part-way, its events taken as they happen (#921)
 
@@ -1317,15 +1377,19 @@ s_run lim ci bs s = s_go (weight lim s) lim ci bs s
 abbrev pub heard : State → Bool
 heard s = elim (Process.trace (Machine.process (State.m s))) [ | [] ↦ false | e ∷ es ↦ true ]
 
--- Up to `n` moves, stopping where the run stops, or after the first move that leaves an event in the trace:
--- a run that is still going keeps its `State`, to go on from. An eager host (the default binding, #367)
--- performs that event before the run moves again.
-abbrev pub s_listen : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
-s_listen zero lim ci bs s = going s
-s_listen (suc n) lim ci bs s = elim (move lim ci bs s) [
-  | going s2 ↦ cond (heard s2) (going s2) (s_listen n lim ci bs s2)
-  | stopped r m ↦ stopped r m
+-- Up to `n` turns through the binding, stopping where the run stops, or after the first turn that leaves an
+-- event in the trace: a run that is still going keeps its `State`, to go on from, and the binding its state.
+-- An eager host (the default binding, #367) performs that event before the run turns again.
+abbrev pub s_listen_with : {S : Type 0} → Answer S → ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → S → Moved × S
+s_listen_with fa zero lim ci bs st s = (going st, s)
+s_listen_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
+  | going st2 ↦ cond (heard st2) (going st2, (turn fa lim ci bs st s).1) (s_listen_with fa n lim ci bs st2 (turn fa lim ci bs st s).1)
+  | stopped r m ↦ (stopped r m, (turn fa lim ci bs st s).1)
 ]
+
+-- Up to `n` turns with the refusing binding.
+abbrev pub s_listen : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
+s_listen n lim ci bs st = (s_listen_with refuse n lim ci bs st tt).0
 
 -- ---- Through a binding (#921)
 
@@ -1339,14 +1403,14 @@ quiet_m m = with_process (quiet_p (Machine.process m)) m
 
 -- A state with its events taken out: the rest as it was.
 abbrev pub quiet : State → State
-quiet s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; callers = State.callers s;
+quiet s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; callers = State.callers s; pending = State.pending s;
   m = with_process (record { globals = Process.globals (Machine.process (State.m s)); trace = [];
     defs = Process.defs (Machine.process (State.m s)); bodies = Process.bodies (Machine.process (State.m s));
     heap = Process.heap (Machine.process (State.m s)); naming = Process.naming (Machine.process (State.m s)); modules = Process.modules (Machine.process (State.m s)); current = Process.current (Machine.process (State.m s)) }) (State.m s) }
 
 -- A run's first state: its own code from statement `i`, with `f` fuel, no caller waiting.
 abbrev pub start_at : ℕ → ℕ → Machine → State
-start_at i f m = record { code = 0; pc = i; fuel = f; m = m; callers = [] }
+start_at i f m = record { code = 0; pc = i; fuel = f; m = m; callers = []; pending = none }
 
 -- A move, as the code returns it: none while running on, the state kept; or how the run ends.
 abbrev pub as_moved : Option Result → State → Moved
@@ -1372,3 +1436,13 @@ abbrev pub s_run_program : ℕ → CodeInfo → List CodeInfo → Result × Proc
 s_run_program fuel ci bs =
   let r = s_run depth ci (some bs) (start_at 1 fuel (entry ci start)) in
   (out_of_calls r.0, ending (out_of_calls r.0) (Machine.process r.1))
+
+-- `s_eval_ir` through any binding: `eval_ir_with`'s shape.
+abbrev pub s_eval_ir_with : {S : Type 0} → Answer S → ℕ → CodeInfo → Process → S → Result × Process × S
+s_eval_ir_with fa fuel ci p s = let r = s_run_with fa depth ci none (start_at 1 fuel (entry ci p)) s in (r.0, Machine.process r.1.0, r.1.1)
+
+-- `s_eval_ir_in` through any binding: `eval_ir_in_with`'s shape.
+abbrev pub s_eval_ir_in_with : {S : Type 0} → Answer S → ℕ → CodeInfo → Process → S → Result × Process × S
+s_eval_ir_in_with fa fuel ci p s =
+  let r = s_run_with fa depth ci (Process.bodies p) (start_at 1 fuel (entry ci (pr.with_bodies none p))) s in
+  (out_of_calls r.0, pr.with_bodies (Process.bodies p) (Machine.process r.1.0), r.1.1)

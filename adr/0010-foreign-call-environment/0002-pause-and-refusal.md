@@ -1,6 +1,8 @@
 # 0010/0002: A foreign call pauses eval; a refusal is an outcome of its own
 
-- **Status:** Decided by the maintainer on #2479 (2026-12-26). Built by #2479's layer 3 (eval's step
+- **Status:** Decided by the maintainer on #2479 (2026-12-26). Its pause is refined by case 0006: a
+  foreign call halts or runs, the recursion calls the binding in place, and the machine serves a request
+  record. Built by #2479's layer 3 (eval's step
   yields `Ask`) and layer 4 (the cli's driver answers it).
 - **Amends:** decision 1's steps 3 and 4 (eval "calls the binding": it no longer does) and decision 4's
   last point (the machine "doesn't pause at a request for now": it now always does).
