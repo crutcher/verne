@@ -9,10 +9,11 @@ from native.List use length, get_elem?
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, typ, ty_a, ty_g, of_list, Outcome, thrown, unsupported, method_candidates
+from Rattle.base.specs use Value, typ, ty_a, ty_g, of_list, to_list, Outcome, ok, thrown, unsupported, refused, method_candidates, tuple, instance, argument_error
+from text.TextBytes use bytes
 from Rattle.eval.specs.Process use Defs
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous, GaveUp
-from Rattle.types.types use Node, Any, Nominal, Tuple, Decl, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER
+from Rattle.types.types use Node, Any, Nominal, Tuple, Decl, Param, Ty, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER
 from Rattle.types.specs use nominal_le
 use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.Define as d
@@ -23,6 +24,7 @@ use Rattle.types.specs.Flags as fl
 use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Closest as cl
 use Rattle.eval.specs.Params as pm
+use Rattle.eval.specs.NamedTuples as nt
 
 -- Whether Julia may have constructors that Verne lacks for a type with this node (#1052), so that finding
 -- none here says nothing of Julia's: a builtin's own (`Integer(1)`), but for `Any` and `Function`, which have
@@ -32,7 +34,7 @@ use Rattle.eval.specs.Params as pm
 abbrev pub lacks_node : List Decl → Bool → Node → Bool
 lacks_node ds bare Any = false
 lacks_node ds bare (Nominal d) = (ltb d builtins-COUNT && not (eqb d builtins-FUNCTION)) || nominal_le ds d builtins-NUMBER
-  || (bare && not (fl.decl_abstract ds d))
+  || (bare && not (fl.decl_abstract ds d)) || nt.is_named ds d
 lacks_node ds bare other = true
 
 abbrev pub lacks_ctors : List Node → List Decl → ℕ → Bool → Bool
@@ -49,7 +51,7 @@ tuple_node other = false
 -- its constructor with one argument, where no method of Verne's takes it, `convert(T, x)` (`ctor_convert`,
 -- #1104); or a tuple type, whose constructor of a tuple Base defines as `convert` (`tuple_node`, #2344).
 abbrev pub num_ctor : List Node → List Decl → ℕ → Bool
-num_ctor store ds h = sa.is_sub store ds h builtins-NUMBER || tuple_node (get_elem? store h)
+num_ctor store ds h = sa.is_sub store ds h builtins-NUMBER || tuple_node (get_elem? store h) || nt.named_at ds (get_elem? store h)
 
 -- The type a call is dispatched on, `Tuple{typeof(f), typeof(x)…}`, a type argument's `Core.TypeEgal{T}`, interned into the store: opaque to the
 -- tactic, which would otherwise take it apart.
@@ -86,9 +88,45 @@ is_typ (typ h n) = true
 is_typ other = false
 
 -- `convert(T, x)` of the one argument, as a constructor that `num_ctor` allows (`ctor_convert`).
+abbrev pub convert_only : Value → List Value → Defs → Outcome × Defs
+convert_only fv (v ∷ []) ds = rf.convert_of fv v ds
+convert_only fv other ds = (thrown unsupported, ds)
+
+-- `T` of `NamedTuple{names, T}`, declaration `d`'s second parameter.
+abbrev pub named_t : List Decl → ℕ → Option ℕ
+named_t ds d = elim (get_elem? ds d) [
+  | some dc ↦ elim (get_elem? (Decl.params dc) 1) [ | some p ↦ elim p [ | Ty t ↦ some t | other ↦ none ] | none ↦ none ]
+  | none ↦ none
+]
+
+-- A NamedTuple of declaration `d`, shown `n`, with the fields a conversion to `T` gave.
+abbrev pub named_fields : ℕ → List ℕ → Outcome → Outcome
+named_fields d n (ok (tuple ys)) = ok (instance d n (tuple ys))
+named_fields d n (ok other) = thrown (refused 4605)
+named_fields d n (thrown e) = thrown e
+
+-- `NamedTuple{names, T}(args)` of declaration `d`, shown `n` (#2044), as rc1's `namedtuple.jl:115` (and
+-- boot.jl's for `args::T`): a tuple as long as the names, converted to `T` (rc1's `T(args)`, which converts
+-- each element to its field's type, `rf.convert_h`), whose elements are the fields; its `ArgumentError`
+-- for another length. Another number of arguments (rc1's `MethodError`) and one that isn't a tuple (rc1's
+-- constructor from an iterable) aren't supported yet.
+abbrev pub named_new : ℕ → List ℕ → List Value → Defs → Outcome × Defs
+named_new d n (tuple xs ∷ []) ds = cond (eqb (length (to_list xs)) (length (nt.fields_of (Defs.decls ds) d)))
+  (elim (named_t (Defs.decls ds) d) [
+    | some t ↦ (named_fields d n (rf.convert_h t (tuple xs) ds).0, (rf.convert_h t (tuple xs) ds).1)
+    | none ↦ (thrown (refused 4605), ds)
+  ])
+  (thrown (argument_error (bytes "Wrong number of arguments to named tuple constructor.")), ds)
+named_new d n (v ∷ []) ds = (thrown (refused 4604), ds)
+named_new d n vs ds = (thrown (refused 4603), ds)
+
+-- A type called as a constructor that `num_ctor` allows: a NamedTuple's (`named_new`), else `convert(T, x)`
+-- of the one argument (`convert_only`).
 abbrev pub convert_one : Value → List Value → Defs → Outcome × Defs
-convert_one fv (v ∷ []) ds = rf.convert_of fv v ds
-convert_one fv other ds = (thrown unsupported, ds)
+convert_one fv vs ds = elim (nt.named_type (Defs.store ds) (Defs.decls ds) fv) [
+  | some dn ↦ named_new dn.0 dn.1 vs ds
+  | none ↦ convert_only fv vs ds
+]
 
 -- Type `h`, named `n`, called on `vs` where no method body can run, in definitions `ds` whose store
 -- already holds the call's type `ct` (`ty`): what `s_apply`'s `NoMethod` arm gives, with no bodies for the
