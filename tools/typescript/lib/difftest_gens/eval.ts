@@ -111,7 +111,7 @@ export function genCallVword(c: Choices): bigint {
 
 // The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
 // `str_name`.
-export const STR_NAMES = 41;
+export const STR_NAMES = 43;
 
 /** A string builtin of eval's driver, by its index in eval.jl's STR_NAMES. */
 export const genStrName: Generator = (c) => c.draw(STR_NAMES - 1);

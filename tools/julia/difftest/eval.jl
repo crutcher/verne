@@ -190,7 +190,7 @@ const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "t
     "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println",
     "prevind", "isvalid", "cmp", "startswith", "endswith", "occursin", "^",
     "findfirst", "findnext", "getindex", "reverse", "Symbol", "lpad", "rpad", "escape_string", "unescape_string",
-    "SubString", "String", "strip", "lstrip", "rstrip", "chop", "chomp"]
+    "SubString", "String", "strip", "lstrip", "rstrip", "chop", "chomp", "findlast", "findprev"]
 
 # A string call's argument, as the driver's `str_arg` reads it: the first hex digit is its kind, and the rest
 # its payload: `1` an `Int64` (16 digits), `2` a `String` (hex pairs), `3` a `Char` (Julia's word, 8 digits),
