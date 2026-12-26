@@ -6,6 +6,69 @@ AnTT checks the translation. The two closed programs we need have meanings
 `move ours` and `view`. They include the choice of methods. A change to a
 Julia operation can change these programs without changing the evaluator.
 
+## How fast it is
+
+**A move takes 1.0 to 1.3 ms on short pieces of programs and about 2 ms on
+longer ones**, as a second agent measured it. That is at least 13 times
+faster than the first complete version, and about ten times slower than the
+[interpreter whose code a script writes](../speed/DESIGN.md) on ten very small programs
+(2,701 against 275 µs).
+
+| CPU µs per move | First version | Now | Times faster | Now, nine longer pieces |
+|---|--:|--:|--:|--:|
+| Checked by a second agent | 17,673 | 1,316 | 13.4 | 2,022 |
+| Checked again, both versions built anew | 16,898 | 1,034 | 16.3 | 1,875 |
+| Measured by its author | 11,833 | 752 | 15.7 | 1,212 |
+
+Each row is the median of three passes on one shared machine. The short sample is ten
+programs with 851 moves together: four ended, six were stopped at 100 moves.
+The longer pieces have 5,850 moves. The time is that of the whole process:
+it includes loading, one view for each move, printing and freeing memory.
+Runs of the same build differ by up to 75%, so read a time as a range.
+
+**What it ran.** 708 programs of the conformance set were tried, each on one
+or more of the builds made along the way, for up to 590 s each. 664 finished,
+with the moves, ending and output of the unproved evaluator. The other 44 ran
+out of time. The build that is here finished 159 of the 203 that its author
+tried on it, and 435 of 437 in the check. The two groups overlap. No single
+build was shown to finish 500 programs *and* to take 1 ms a move.
+
+**Against Julia 1.14.0-rc1**, 657 of the 664 agree on output and on the type
+of an uncaught exception. For five of the 657, rc1 printed only a message, and
+the type came from the program's image. In another of them the type agrees and the
+exception's fields don't. Return values and those fields aren't compared at
+all. The seven that differ: three warnings about scope on stderr, and the
+numbers in closure names, an array's type, a weak reference and an extra line
+on stdout. The theorem says nothing about Julia.
+
+**Where the time goes now** is spread out: binding effects and subtyping lead,
+with 5.9% of the machine's steps each. The 24 native operations together take
+3 to 8% of the time. One more of them would probably gain little; that is a guess.
+
+The scripts and raw tables of the author's runs were removed in 39418c733.
+The commit before it has them.
+
+## The definition that this follows
+
+The proofs are about the definition **on this branch**, and that has moved on
+elsewhere. Against `rfc02/trunk` at d8f12eb8b, `generate.ts` doesn't get
+through. We tried, going around each stop to see the next. The checker then
+accepted 5,964 declarations and not 257; most of those only depend on these:
+
+* the generator refuses two functions that call each other on the same type
+  (`argument_type` and `type_inside` in `Define`) and a triple in the state
+  (the `directory` event), and its proof of one pattern match in
+  `TypeRows.name_order` fails;
+* the event numbers for names, `using` and exports moved by one. They are
+  written out in `gen`, in `machine/src/Core.antt` and in `src/lib.rt`;
+* a recorded answer can now hold any value (`file_result`). The proof that
+  an observation has one encoding, and the reader in `gen/Talk.antt`,
+  need a case for that;
+* `terms/table.ts` must run first, and the check needs a higher step limit.
+
+So it takes work by hand in the generator and in a few small proofs, and then
+the one command again. More may come up behind the 257.
+
 ## The design in one page
 
 **Boundary.** Start with a state `s`, a log `l`, a move budget `b` and fuel
@@ -86,7 +149,8 @@ checkout, `ANTT` to the checker, and `EVAL_WORK` to an existing scratch
 directory. Set `IMAGES` to a directory with single-program AnTT images and
 runners from the [conformance exporter](../definition/tools). For the example
 it must contain `C053Image.antt` and `RunC053.antt`. Run from the repository
-root. The first three commands after the build need no images.
+root. In a new checkout run `docs/frontier/rfc02/definition/check.sh` once first: it writes the
+project file that `generate.ts` reads. The first three commands after the build need no images.
 
 ```sh
 D=docs/frontier/rfc02/one-evaluator
