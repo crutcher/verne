@@ -38,7 +38,9 @@ on a failed check. Set `TRACE=1` for diagnostics.
 
 For a quicker edit, set up the local project with `./antt.sh --version` and run
 `bun flatten.ts s` or `bun flatten.ts countdown Countdown --image OtherImage --source other.jl`.
-This uses an existing image registered in `src/Lib.antt`. Add `--line N` if the
+This uses an existing image registered in `src/Lib.antt`. The function's body always comes
+from the image: `--source` only gives the file's name to look for there, and the
+file itself isn't read. So a function of your own needs an image of its own first. Add `--line N` if the
 function has several bodies in that file. This mode checks just the output module.
 For a vector wrapper whose loop lives in another method in the same file,
 add `--loop FUNCTION:LINE`. The scan enters that helper before looking for
