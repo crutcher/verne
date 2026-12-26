@@ -1,0 +1,83 @@
+// List all attempts, including timeouts. Compare the complete observation
+// to the unproved driver and to both untouched Julia runs. The wrapped
+// Julia reference supplies the name of the exception in a failed run.
+import {existsSync,readFileSync,writeFileSync} from "node:fs"
+import {wanted} from "../../docs/frontier/rfc02/evaluator/answer"
+const W=process.env.EVAL_WORK!
+const read=(file:string)=>readFileSync(W+"/"+file,"utf8")
+const json=(file:string)=>JSON.parse(read(file+".json"))
+const have=(file:string)=>existsSync(W+"/"+file)
+const [file,...attempts]=process.argv.slice(2)
+const ids=Object.keys(json("names")).sort()
+const historic=new Set(read("right").trim().split(/\s+/))
+const rows=[["id","previous","judge","moves","stage","limit_s","elapsed_s","outcome","ending","unproved","wrapped","rc1_1","rc1_2"]]
+const queue:{id:string,moves:number}[]=[]
+const totals=new Map<string,number>()
+function issue(reason:string){
+  totals.set(reason,(totals.get(reason)??0)+1)
+  return reason
+}
+type Answer={out:string,err:string,end:string}
+const equal=(a:Answer,b:Answer)=>["end","out","err"].filter(k=>a[k as keyof Answer]!==b[k as keyof Answer]).join("+")||"ok"
+function wrapped(id:string){
+  const runner=read("project/src/Run"+id+".antt"),image=read("project/src/"+id+"Image.antt")
+  const {out,err}=wanted(runner,image,"answer")
+  const [,list,index]=runner.match(/^answer = report \w+ \(nth (\w+) (\d+)\)/m)!
+  const row=image.slice(image.indexOf("\n"+list+" = [")).split(/\n(?=  \()/)[Number(index)+1]
+  let end="came_back"
+  if(list==="throws"){
+    const m=row.match(/^\s*\([^,]*,\s*(sym\b|(?:struct|bits|ref) (?:\(named )?([^\s()]+))/)
+    end=m?"fell "+(m[2]?.replace(/′$/,"").replace(/^'(.*)'$/,"$1")??"Symbol"):"unknown"
+  }
+  if(list==="leavers")end="left "+row.match(/^\s*\([^,]*,\s*(\d+)/)?.[1]
+  return {end,out:out.toString("hex"),err:err.toString("hex")}
+}
+function direct(result:Answer,expected:Answer,raw:{out:number[],status:number,err:string}) {
+  let end="came_back",err=raw.err
+  if(expected.end.startsWith("fell ")&&raw.status===1){
+    end=expected.end
+    const k=err.indexOf("ERROR: LoadError: ")
+    if(k>=0)err=err.slice(0,k)
+  }else if(expected.end.startsWith("left "))end="left "+raw.status
+  else if(raw.status!==0)end="status "+raw.status
+  return equal(result,{end,err:Buffer.from(err).toString("hex"),out:Buffer.from(raw.out).toString("hex")})
+}
+for(const id of ids){
+  const old=historic.has(id)
+  const a=have("answers/"+id+".json")?json("answers/"+id):null
+  const judge=a?.verdict??(!have("logs/"+id+".export")?"not exported":read("logs/"+id+".export").startsWith("OK ")?"no answer":"export failed")
+  const row=[id,old?"right":"-",judge,String(a?.moves??"-")]
+  const results=attempts.filter(k=>have(k+"/"+id+".json")).map(k=>json(k+"/"+id))
+  const result=results.find(r=>r.reason==="over")??results.at(-1)
+  if(!result){
+    let why="outside"
+    if(!a||old||judge==="right"){
+      if(!a)why=judge
+      else if(!have("shared/"+id))why="no state"
+      else {
+        why="pending"
+        queue.push({id,moves:a.moves})
+      }
+    }
+    rows.push([...row,"-","-","-",issue(why)])
+    continue
+  }
+  const r=result
+  row.push(r.stage,String(r.limit),r.wall.toFixed(3))
+  if(r.reason!=="over"){
+    const why=r.reason.startsWith("Error: Run failed")&&r.wall>=r.limit-0.1?"timeout":
+      r.reason.startsWith("Error:")?"driver error":r.reason
+    rows.push([...row,issue(why)])
+    if(why==="driver error")console.error(id,r.reason)
+    continue
+  }
+  const w=wrapped(id),raw=json("rc1/"+id),u=equal(r,a),v=equal(r,w)
+  const d=raw.map((t:any)=>direct(r,w,t))
+  const good=[u,v,...d].every(x=>x==="ok")
+  const end=r.end.startsWith("stopped ")?"stopped":r.end
+  rows.push([...row,issue(good?"match":"check"),end,u,v,...d])
+  if(!good)console.log(id,end,a.end,w.end,u,v,...d)
+}
+writeFileSync(W+"/"+file+".tsv",rows.map(row=>row.concat(Array(rows[0].length-row.length).fill("-")).join("\t")+"\n").join(""))
+writeFileSync(W+"/"+file+".queue",queue.sort((a,b)=>a.moves-b.moves).map(x=>x.id+"\n").join(""))
+console.log(Object.fromEntries(totals))

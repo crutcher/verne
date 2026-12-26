@@ -29,7 +29,7 @@ function visit(i:number,who:number):[number,number] {
       }
     }
   }
-  const refs=({4:[1,2],5:[1,2],6:[1],8:[1,2],9:[1],11:[2],13:[1,2],14:[1]} as Record<number,number[]>)[op]??[]
+  const refs=({4:[1,2],5:[1,2],6:[1],8:[1,2],9:[1],11:[2],13:[1,2],14:[1],15:[1]} as Record<number,number[]>)[op]??[]
   const words=code.code[i].split(" ")
   const stamp=words.slice()
   for(const j of refs){
@@ -60,13 +60,15 @@ for(const id of cases){
   const check=Bun.spawnSync([ordinary.driver],{stdin:Buffer.from(ordinary.g.input(cmd(ordinary.step,ordinary.see))),timeout:180000})
   if(!check.success||!sample.success||!check.stdout.equals(sample.stdout))throw Error(id+" transcript mismatch")
   const ns=names.map(()=>0)
+  let hits=0,savedTicks=0
   for(const line of sample.stderr.toString().trimEnd().split("\n")){
+    if(line.startsWith("hit ")){hits++;savedTicks+=Number(line.slice(4));continue}
     const [owner,n]=line.split(" ").map(Number)
     ns[owner]+=n
   }
   ns.forEach((n,i)=>counts[i].push(n))
   for(const row of ordinary.g.data.splice(start))ordinary.g.pool.delete("V"+row)
-  console.log(id,ns.reduce((a,b)=>a+b),check.stdout.toString().split("\n")[0].slice(0,45))
+  console.log(id,ns.reduce((a,b)=>a+b),hits,savedTicks,check.stdout.toString().split("\n")[0].slice(0,45))
 }
 const rowsOut=counts.map((xs,i)=>[names[i],xs.reduce((a,b)=>a+b),...xs]).sort((a,b)=>Number(b[1])-Number(a[1]))
 writeFileSync(work+"/"+dest+".ticks",[["owner","ticks",...cases],...rowsOut].map(r=>r.join("\t")+"\n").join(""))

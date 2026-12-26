@@ -1,24 +1,36 @@
 # Speed of the complete evaluator
 
-**Proved** at `243353335`. The new state puts the ending tenth. The
-updated `prefix/src/lib.rt` and `gen/Talk.antt` agree on its position.
-The generated step includes `publish` and `placed`. The fresh AnTT check
-accepted all 5,537 declarations. The prefix test passed.
+**Ran** the [ten prefixes](../own/README.md) on the normal driver.
+The version with method replay uses **3,561 µs of CPU per move** over
+851 moves. Its median elapsed time is 5,768 µs. Three passes include
+loading, observation and printing. CPU time is user plus system time.
+These are short runs on a shared machine. See [each family](FAMILIES.tsv)
+and [every stage with proof lines](STAGES.tsv).
 
-**Ran** the [ten-program measurement](../own/README.md). Across 851
-moves the [baseline](BEFORE.tsv) costs 825,899,894 ticks including views.
-List indexing takes 224,727,920. The next three are map lookup, method
-queries and global lookup. [Times](before.json) use the regular driver.
-Native and full corpus measurements are pending.
+| Measured stage | Machine ticks | CPU µs per move |
+|---|---:|---:|
+| [Before](BEFORE.tsv) | 825,899,894 | 17,485 |
+| Native list index | 601,358,839 | 13,561 |
+| Map lookup | 488,380,087 | 11,539 |
+| Name and event lookups included | 265,555,307 | 6,745 |
+| Method filter included | 104,974,867 | 3,079 |
+| [With replay](AFTER.tsv) | 104,402,342 | 3,561 |
 
-**Proved** the trial rule in `terms/src/Fast.antt` and list indexing
-in `terms/src/Index.antt`, `src/lib.rt` and `proofs/Invariants.antt`.
-**Ran** the same commands with stage `nth`. The 851 moves take
-601,358,839 ticks and 14,167 µs per move, down from 19,261 µs.
-The updated prefix test includes an index of 2^64 and a fallback.
+**Proved** in the [evaluator](../../docs/frontier/rfc02/one-evaluator)
+at `193c53cc1`. The port is `243353335`. The trial rule in
+`terms/src/Fast.antt` handles an arbitrary result relation and stack.
+The native laws justify successful answers. Refusal enters the old code.
+`machine/src/Cache.antt` proves the cost and result of a replay above
+any continuation. `src/lib.rt` and `prefix/src/lib.rt` implement these
+rules. The generated project admitted all 5,565 declarations. The
+statements of `gen/Talk.antt` are unchanged.
 
-**Proved** the next seven trial laws in `terms/src/{Map,First,Strings,Take,Names}.antt`
-and `gen/Events.antt`. The generated project with both name comparisons
-admits 5,553 declarations. **Ran** the same ten prefixes through `values`.
-They now take 195,430,911 ticks. The largest costs are list append,
-method candidates and writing types. Full runs and timing repeats continue.
+**Ran** two direct rc1 passes on all 1,163 inputs. Export, reference
+evaluation and complete proved runs continue. C188 agrees with the wrapped
+image, but direct rc1 also emits a soft-scope warning. The comparison
+retains it.
+
+**Ran** one cache hit on the ten prefixes. Method candidate selection
+and writing types still cost most. **Guess** that the expense of executing
+all the smaller functions on pairs and closures will limit further gains.
+A single fast primitive can remove many ticks and save little elapsed time.

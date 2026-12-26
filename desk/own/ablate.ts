@@ -7,7 +7,7 @@ const W=process.env.EVAL_WORK!
 const [base,from,dest,limit]=process.argv.slice(2)
 const path=(n:string)=>readFileSync(W+"/"+n+".path","utf8").trim()
 const d=W+"/variant-"+dest
-const instructions="lit ident left right seq fork lam call split fix prim attempt access applied closed".split(" ")
+const instructions="lit ident left right seq fork lam call split fix prim attempt access applied closed memo".split(" ")
 const ops="addN subN mulN divN modN powN maxN minN xorN andN orN logN cmpN".split(" ")
 for(const folder of ["work","labels"]) {
   mkdirSync(d+"/"+folder,{recursive:true})
@@ -46,7 +46,7 @@ for(const folder of ["work","labels"]) {
           return visit(body)
         }
       }
-      for(const j of ([4,5,8,13].includes(op)?[1,2]:[6,9,14].includes(op)?[1]:op===11?[2]:[]))
+      for(const j of ([4,5,8,13].includes(op)?[1,2]:[6,9,14,15].includes(op)?[1]:op===11?[2]:[]))
         row[j]=String(visit(+row[j]))
       const id=h.intern("C",row.join(" ")).n
       seen.set(i,id)

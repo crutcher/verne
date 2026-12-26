@@ -1,0 +1,84 @@
+// Regenerate the comparison tables. Count lines of the local AnTT law
+// and the Rattle loop invariant. The model, implementation and shared
+// combinators are separate. Phase names also identify the scratch files.
+import {readFileSync,writeFileSync} from "node:fs"
+import {cases} from "./time"
+const W=process.env.EVAL_WORK!
+const read=(name:string)=>readFileSync(name,"utf8")
+const out=(name:string,rows:(number|string)[][])=>writeFileSync("desk/out/"+name+".tsv",rows.map(row=>row.join("\t")+"\n").join(""))
+const D="docs/frontier/rfc02/one-evaluator/"
+const inv=read(D+"proofs/Invariants.antt")
+const count=(s:string)=>s.split("\n").filter(l=>l.trim()&&!l.trim().startsWith("--")).length
+function law(spec:string){
+  if(!spec)return 0
+  const [key,l,h]=spec.split(":")
+  const [dir,name]=key.includes("/")?key.split("/"):["terms",key]
+  const source=read(D+dir+(dir==="gen"?"/":"/src/")+name+".antt").split("\n")
+  if(name==="Take"&&!l)source.splice(26,15)
+  return count(source.slice(Number(l??1)-1,h?Number(h):undefined).join("\n"))
+}
+function loops(names:string){
+  if(!names)return 0
+  return names.split(" ").reduce((total,name)=>{
+    const source=inv.split("abbrev pub "+name+" {")[1]
+    if(!source)throw Error(name)
+    return total+count(source.split("\n\n")[0])
+  },0)
+}
+const stages=[
+  ["port","original"],
+  ["nth","Lists.nth","Index:55","lookup"],
+  ["get","Maps.get","Map","same_key fetch"],
+  ["signature","Choice.first_in","First","first_in"],
+  ["same","Lists.same","Strings","same_text"],
+  ["take","Lists.upto","Take","covers"],
+  ["lazy","keep recursive calls delayed"],
+  ["namesonly","Globals.own","gen/Events:1:132","latest"],
+  ["events","Choice.removed","gen/Events:133","retained"],
+  ["typesonly","Types.same_ty on names","Names:1:44"],
+  ["values","Types.same_val","Names:45"],
+  ["join","Lists.join","Append","append rebuild"],
+  ["locals","variable access","Local","slot"],
+  ["combo","application and closed terms","Sound:99"],
+  ["marks","Types.same_ty on prefixes","Shapes:1:52"],
+  ["contains","Types.has_ty","Shapes:53:77","contains_ty"],
+  ["alike","Types.alike","Shapes:78:89"],
+  ["shapes","Types.members","Shapes:90"],
+  ["another","Choice.another","gen/Another","kind_at"],
+  ["memo","Choice.choose replay","machine/Cache","measure find empty"],
+  ["cut","Lists.upto proper prefixes","Take:27:41","shorter"],
+]
+const files=process.argv.slice(2)
+const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))
+const table:(string|number)[][]=[["stage","change","ticks","saved","cpu_us_per_move","wall_us_per_move","law_lines","loop_lines","law"]]
+const per:(string|number)[][]=[["id","family","moves","before_cpu_us","after_cpu_us","before_wall_us","after_wall_us"]]
+const families=["subtyping","field types","division","no method","scope","strings","ambiguity","documentation","arrays","blocks"]
+function times(stage:string,id?:string){
+  const rows=data.filter(row=>row[0]===stage&&(!id||row[2]===id))
+  const samples=[0,1,2].map(r=>{
+    const xs=rows.filter(row=>Number(row[1])===r)
+    const sum=(i:number)=>xs.reduce((s,row)=>s+Number(row[i]),0)
+    if(xs.length!==(id?1:cases.length)||new Set(xs.map(x=>x[2])).size!==xs.length)throw Error(stage+" pass "+r)
+    return [sum(3),sum(4)*1e6/sum(3),sum(5)*1e6/sum(3)]
+  })
+  return samples[0].map((_,j)=>Math.round(samples.map(x=>x[j]).sort((a,b)=>a-b)[1]))
+}
+let previous=0,after="port"
+for(const [stage,task,spec="",names=""] of stages){
+  if(!data.some(row=>row[0]===stage))break
+  after=stage
+  const ticks=read(W+"/"+stage+".ticks").trim().split("\n").slice(1).reduce((s,row)=>s+Number(row.split("\t")[1]),0)
+  const [n,cpu,wall]=times(stage)
+  if(n!==851)throw Error(stage+" moves")
+  table.push([stage,task,ticks,previous?previous-ticks:"-",cpu,wall,law(spec),loops(names),spec||"-"])
+  previous=ticks
+}
+for(const [i,id] of cases.entries()){
+  const [n,c,w]=times("port",id),[m,d,t]=times(after,id)
+  if(n!==m)throw Error(id)
+  per.push([id,families[i],m,c,d,w,t])
+}
+out("STAGES",table)
+out("FAMILIES",per)
+writeFileSync("desk/out/AFTER.tsv",read(W+"/"+after+".ticks"))
+console.log(after,previous)

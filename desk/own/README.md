@@ -31,6 +31,7 @@ done
 nice -n 19 bun desk/own/time.ts "$stage"
 nice -n 19 bun desk/own/labels.ts "$P"
 nice -n 19 bun desk/own/counter.ts
+cp "$W/counter/run" "$W/$stage-counter"
 nice -n 19 bun desk/own/profile.ts "$stage"
 ```
 
@@ -70,3 +71,74 @@ These intermediate measurements use derived code trees. The full groups
 have independently generated and checked equations. The instrumentation
 and timing scripts are outside those proofs. The scratch checker
 `nice -n 19 bun desk/own/check.ts Names` tests a single terms module.
+
+## Whole programs
+
+Use the same scratch area for the collector, exports and images. Save the
+historical right set from the repaired table. The other column is optional
+for scheduling. Run the first command for every ID, or pass comma-separated
+batches to the export command as above. The direct comparison needs two
+untouched runs, made by the existing rc1 command.
+
+```sh
+nice -n 19 python3 "$Y" export "$W"
+nice -n 19 python3 "$Y" rc1 "$W"
+awk -F '\t' '$3=="right" && $4~/^[0-9]+$/ {print $1}' "$D/../yardstick/table-repaired.tsv" >"$W/right"
+nice -n 19 bun desk/own/prepare.ts
+nice -n 19 bun desk/own/prepare.ts --states
+nice -n 19 bun desk/own/compare.ts first
+nice -n 19 bun desk/own/run.ts "$stage" batch 120 first.queue 0 1
+nice -n 19 bun desk/own/compare.ts last batch
+```
+
+Preparation can run again as more exports arrive. Use one writer per step.
+The state files here use the `port` project. All versions share its value
+encoding. The reference script uses the unproved evaluator's printer,
+packer, driver and judge. Its runner also returns the final sight and the
+reply log. The proved driver starts again at the original state, checks
+the position and answer of each consumed reply and reconstructs the
+streams. No unproved result supplies a machine transition.
+
+Each queue contains available states ordered by the unproved move count.
+The final two run arguments are the worker index and worker count. Use
+disjoint subsets on overlapping waves. Put further attempts in separate
+folders. Pass all the folders to the comparison script. It prefers the
+first complete answer and otherwise shows the last attempt. The last
+argument before the queue is a timeout in seconds per driver invocation.
+The limiting move count is a million. Each step and observation has two
+billion ticks of fuel.
+
+In the resulting table, `previous` is the historical classification and
+`judge` is the fresh wrapped comparison. Try the union of both right sets.
+`unproved`, `wrapped` and the two `rc1` columns name differing parts of
+the observation. A dash means no comparison. Streams are byte strings.
+For untouched Julia runs the yardstick stores stderr as decoded text.
+Exclude the uncaught error diagnostic at the yardstick's load-error marker,
+keeping warnings before it. The image supplies the exception name. Direct
+Julia supplies the status and output. These checks cannot compare arbitrary
+returned values or certify the exporter.
+
+## Reading the tables
+
+`stages.ts` takes names of completed timing logs in the scratch area.
+For example, use `nice -n 19 bun desk/own/stages.ts timed` after timing
+all stages in one file. The logs must contain three complete passes per
+stage. It takes the median of three totals for each column and divides by
+the fixed move count. In the family table it does this per program. Times
+are microseconds per move. CPU precision on each process is limited by
+GNU time's hundredths of a second. The older single elapsed pass is kept
+in `before.json` for comparison.
+
+The law column names an AnTT file under `terms/src` unless qualified.
+A range counts inclusive source lines. Both line columns omit comments
+and blanks. The first counts the local law, including imports and the
+wrapper. It excludes the old quoted index and the shared trial rules.
+The second counts the associated loop invariants. The machine model and
+Rattle bodies have separate costs. The two prefix rows split the same
+file at the new cut lemma. The machine cache law is separate from the
+marker in `terms/src/Memo.antt`. Proof and timing deltas can interact.
+
+With replay enabled, the counter charges a cache miss to the code executed
+to find the first return. On a hit it counts the executed transitions.
+The profile log also lists the number of hits and the extra logical fuel
+spent on them. The driver enforces this fuel even on a hit.
