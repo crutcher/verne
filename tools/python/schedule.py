@@ -1321,7 +1321,8 @@ def calibration(rows):
 PLAN_LOG = 1340
 # An issue whose actual ran more than this many times over its estimate, or under it, is flagged.
 CALIBRATION_FLAG = 4
-CALIBRATION_MARK = re.compile(r"<!-- calibration (\{.*?\}) -->")
+# Only a mark that starts a line counts: prose that quotes one in backticks is not a mark.
+CALIBRATION_MARK = re.compile(r"^<!-- calibration (\{.*?\}) -->", re.M)
 
 
 def calibration_summary(rows):
@@ -1339,9 +1340,13 @@ def last_calibration(comments):
     """The newest `calibrate` comment's summary and when it was posted, from a thread's comments
     (oldest first): ({...}, at), or (None, None) if none carries the mark."""
     for c in reversed(comments):
-        m = CALIBRATION_MARK.search(c["body"] or "")
-        if m:
-            return json.loads(m.group(1)), c["at"]
+        for m in CALIBRATION_MARK.finditer(c["body"] or ""):
+            try:
+                summary = json.loads(m.group(1))
+            except ValueError:
+                continue
+            if isinstance(summary, dict):
+                return summary, c["at"]
     return None, None
 
 
