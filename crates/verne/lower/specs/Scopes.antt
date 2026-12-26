@@ -25,7 +25,7 @@ from Rattle.ast.specs use bool as l_bool
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
-from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err
+from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa
 from Rattle.lower.specs.Desugar use tuple_count, short
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, where_m as c_where, ssa_ref as c_ssa_ref, top_ref as c_top_ref, path_ref as c_path_ref
@@ -59,6 +59,8 @@ direct (c_app f a) = join (direct f) (direct a)
 direct (assign x sp v) = join (record { assigned = x ∷ []; decls = [] }) (direct v)
 direct (typed_decl x t) = join (record { assigned = x ∷ []; decls = [] }) (direct t)
 direct (decl_local x) = record { assigned = []; decls = (x, false) ∷ [] }
+-- A destructured parameter's name (#2079) is a local declared.
+direct (decl_arg x) = record { assigned = []; decls = (x, false) ∷ [] }
 direct (decl_global x) = record { assigned = []; decls = (x, true) ∷ [] }
 direct (next_elem x) = record { assigned = x ∷ []; decls = [] }
 direct (c_seq a b) = join (direct a) (direct b)
@@ -271,6 +273,10 @@ pub data Error : Type 0 where
   -- `local T` in a method whose `T` is a static parameter (#1519): 1.14's "local variable name `T`
   -- conflicts with an existing static parameter from the same scope".
   static_local : List ℕ → Error
+  -- A destructured parameter's name (#2079) that is an argument's (0), a static parameter's (1), or one
+  -- destructured before it (2): 1.14's "destructured argument name `a` conflicts with an existing argument
+  -- from the same scope" (static parameter, local variable).
+  destructured_arg : ℕ → List ℕ → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -621,6 +627,25 @@ params (c_head g) = cond (same_head g Tuple) (some ([], [])) none
 params (c_app ps (param x t)) = elim (params ps) [ | some r ↦ some (r.0 ++ (x ∷ []), r.1 ++ (t ∷ [])) | none ↦ none ]
 params other = none
 
+-- A body's destructured names (#2079), in order: its `decl_arg`s, which desugar puts first.
+abbrev pub arg_decls : Core → List (List ℕ)
+arg_decls (c_seq a b) = arg_decls a ++ arg_decls b
+arg_decls (decl_arg x) = x ∷ []
+arg_decls other = []
+
+-- The first destructured name (#2079) that clashes, as JuliaLowering checks each in order: with an argument
+-- (`ns`), a static parameter, or a name destructured before it (`seen`); `_` never does.
+abbrev pub arg_clash : List Frame → List (List ℕ) → List (List ℕ) → List (List ℕ) → Option Error
+arg_clash env ns seen [] = none
+arg_clash env ns seen (x ∷ xs) = cond (same x (bytes "_")) (arg_clash env ns seen xs)
+  (cond (has ns x) (some (destructured_arg 0 x))
+  (cond (is_static env x) (some (destructured_arg 1 x))
+  (cond (has seen x) (some (destructured_arg 2 x)) (arg_clash env ns (x ∷ seen) xs))))
+
+-- The state with a method's destructured names checked (#2079): its parameters `ns`, the callee's among them.
+abbrev pub arg_check : List Frame → List (List ℕ) → Core → State → State
+arg_check env ns body st = elim (arg_clash env ns [] (arg_decls body)) [ | some e ↦ fail st e | none ↦ st ]
+
 -- The first name a list has twice.
 abbrev pub first_dup : List (List ℕ) → Option (List ℕ)
 first_dup [] = none
@@ -657,7 +682,7 @@ method_open known env ps body st = elim (params ps) [
   | some pt ↦
       let st0 : State = record { names = bytes "#self#" ∷ pt.0; warns = State.warns st; err = State.err st } in
       let st1 : State = elim (first_dup pt.0) [ | some x ↦ fail st0 (dup_param x) | none ↦ st0 ] in
-      let o = open_method known env pt.0 (direct body) body st1 in
+      let o = open_method known env pt.0 (direct body) body (arg_check env pt.0 body st1) in
       some (o.0, o.1, o.2, pt.1)
   | none ↦ none
 ]
@@ -670,7 +695,7 @@ call_open known env ps body st = elim (params ps) [
       | self ∷ rest ↦
           let st0 : State = record { names = self ∷ rest; warns = State.warns st; err = State.err st } in
           let st1 : State = elim (first_dup pt.0) [ | some x ↦ fail st0 (dup_param x) | none ↦ st0 ] in
-          let o = open_method known env rest (direct body) body st1 in
+          let o = open_method known env rest (direct body) body (arg_check env pt.0 body st1) in
           some (record { top = Frame.top o.0; binds = (self, local 0) ∷ Frame.binds o.0; types = Frame.types o.0 }, o.1, o.2, pt.1)
       -- (Desugaring always gives a callee; with none, a method's scope.)
       | [] ↦ method_open known env ps body st
@@ -781,7 +806,7 @@ abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ �
 closure_case known env lf self at ps body st go = cond (has_static env) (closure_fin lf env self (r_bad, st)) (elim (params ps) [
   | some pt ↦
       let cs = caps_of env (length pt.0) in
-      let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (closure_st pt.0 cs st) in
+      let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (arg_check env pt.0 body (closure_st pt.0 cs st)) in
       let rb = go (o.0 ∷ cap_frame env cs ∷ env) o.2 in
       closure_fin lf env self
         (r_closure self at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
@@ -864,6 +889,7 @@ res known env h (c_app f a) st =
   (r_app rf.0 ra.0, ra.1)
 res known env h (assign x sp v) st = let rv = res known env h v st in cond (is_static env x) (r_bad, fail rv.1 static_write) (write env x rv.0, rv.1)
 res known env h (decl_local x) st = (void, st)
+res known env h (decl_arg x) st = (void, st)
 res known env h (decl_global x) st = (cond (in_method env) void (decl_call x false), st)
 res known env h (c_seq a b) st =
   let ra = res known env h a st in

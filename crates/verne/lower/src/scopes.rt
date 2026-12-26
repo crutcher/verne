@@ -93,6 +93,9 @@ pub enum Error {
     StaticWrite,
     /// `local T` of a static parameter in its method (#1519, `sc.static_local`).
     StaticLocal(Vec<u8>),
+    /// A destructured parameter's name that is an argument's (0), a static parameter's (1) or one
+    /// destructured before it (2) (#2079, `sc.destructured_arg`).
+    DestructuredArg(u8, Vec<u8>),
 }
 
 impl Model for Error {
@@ -110,6 +113,7 @@ impl Model for Error {
     ghost ForeignSyntax = { sc.foreign_syntax };
     ghost StaticWrite = { sc.static_write };
     ghost StaticLocal = { sc.static_local };
+    ghost DestructuredArg = { sc.destructured_arg };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -404,6 +408,8 @@ fn direct(c: &Core) -> Direct
             join(mine, direct(v))
         }
         Core::DeclLocal(x) => Direct { assigned: Vec::new(), decls: decl(x, false) },
+        // A destructured parameter's name (#2079) is a local declared.
+        Core::DeclArg(x) => Direct { assigned: Vec::new(), decls: decl(x, false) },
         Core::DeclGlobal(x) => Direct { assigned: Vec::new(), decls: decl(x, true) },
         Core::NextElem(x) => Direct { assigned: one(copy(x)), decls: Vec::new() },
         Core::Seq(p) => join(direct(&p.0), direct(&p.1)),
@@ -651,6 +657,59 @@ fn params(ps: &Core) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
 }
 
 /// The first name a list has twice (`sc.first_dup`).
+/// A body's destructured names (`sc.arg_decls`, #2079), in order: its `DeclArg`s, which desugar puts first.
+fn arg_decls(c: &Core) -> Vec<Vec<u8>>
+    ensures { result ≡ sc.arg_decls c.now }
+{
+    match c {
+        Core::Seq(p) => {
+            let mut out = arg_decls(&p.0);
+            let mut more = arg_decls(&p.1);
+            out.append(&mut more);
+            out
+        }
+        Core::DeclArg(x) => one(copy(x)),
+        _ => Vec::new(),
+    }
+}
+
+/// The first destructured name that clashes (`sc.arg_clash`, #2079): with an argument, a static parameter,
+/// or a name destructured before it (`seen`); `_` never does.
+fn arg_clash(env: &[Frame], ns: &[Vec<u8>], seen: Vec<Vec<u8>>, xs: &[Vec<u8>]) -> Option<Error>
+    ensures { result ≡ sc.arg_clash env.now ns.now seen xs.now }
+{
+    match xs.split_first() {
+        None => None,
+        Some((x, rest)) => {
+            if same(x, b"_") {
+                arg_clash(env, ns, seen, rest)
+            } else if has(ns, x) {
+                Some(Error::DestructuredArg(0, copy(x)))
+            } else if is_static(env, x) {
+                Some(Error::DestructuredArg(1, copy(x)))
+            } else if has(&seen, x) {
+                Some(Error::DestructuredArg(2, copy(x)))
+            } else {
+                let mut more = seen;
+                more.insert(0, copy(x));
+                arg_clash(env, ns, more, rest)
+            }
+        }
+    }
+}
+
+/// The state with a method's destructured names checked (`sc.arg_check`, #2079).
+fn arg_check(env: &[Frame], ns: &[Vec<u8>], body: &Core, st: State) -> State
+    ensures { result ≡ sc.arg_check env.now ns.now body.now st }
+{
+    let mut st = st;
+    let xs = arg_decls(body);
+    if let Some(e) = arg_clash(env, ns, Vec::new(), &xs) {
+        fail(&mut st, e);
+    }
+    st
+}
+
 fn first_dup(xs: &[Vec<u8>]) -> Option<Vec<u8>>
     ensures { result ≡ sc.first_dup xs.now }
 {
@@ -1274,6 +1333,7 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             (write(env, x, rv), st1)
         }
         Core::DeclLocal(_) => (Res::Void, st),
+        Core::DeclArg(_) => (Res::Void, st),
         Core::DeclGlobal(x) => {
             if in_method(env) { (Res::Void, st) } else { (decl_call(&x, false), st) }
         }
@@ -1647,6 +1707,7 @@ fn closure_res(known: &[Vec<u8>], env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
             let cs = caps_of(env, ns.len());
             let outer = crate::reval::copy_names(&st.names);
             let st0 = closure_st(&ns, &cs, st);
+            let st0 = arg_check(env, &ns, &body, st0);
             let d = direct(&body);
             let types = cap_types(env, &cs);
             env.insert(0, Frame { top: false, binds: cap_binds(&cs), types });
@@ -1681,6 +1742,7 @@ fn method_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: Sta
             if let Some(x) = first_dup(&ns) {
                 fail(&mut st0, Error::DupParam(x));
             }
+            let st0 = arg_check(env, &ns, body, st0);
             let d = direct(body);
             let (fr, ids, st1) = open_method(known, env, &ns, &d, body, st0);
             Some((fr, ids, st1, ts))
@@ -1710,6 +1772,7 @@ fn call_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: State
             if let Some(x) = first_dup(&ns) {
                 fail(&mut st0, Error::DupParam(x));
             }
+            let st0 = arg_check(env, &ns, body, st0);
             let d = direct(body);
             let (fr, ids, st1) = open_method(known, env, &rest, &d, body, st0);
             let Frame { top, binds, types } = fr;
