@@ -196,6 +196,43 @@ const INTRINSICS = [
 ]
 intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 
+# The integer intrinsics (#2733), in the order of the driver's `int_intrinsic_name`, each called compiled from
+# a closure. Verne refuses what `int_refused` says, as eval's `int_intrinsics` does: an operand that is no
+# integer or `Bool`; on `Bool`s, the divisions and `slt_int` and `sle_int`, where C's eight bits and compiled
+# code's one bit answer differently; and a division by zero or of signed `typemin` by -1. Operands of two
+# types are rc1's `ErrorException`, compiled as at top level.
+const INT_INTRINSICS = [
+    (a, b) -> Core.Intrinsics.add_int(a, b), (a, b) -> Core.Intrinsics.sub_int(a, b),
+    (a, b) -> Core.Intrinsics.mul_int(a, b), (a, b) -> Core.Intrinsics.and_int(a, b),
+    (a, b) -> Core.Intrinsics.or_int(a, b), (a, b) -> Core.Intrinsics.xor_int(a, b),
+    (a, b) -> Core.Intrinsics.sdiv_int(a, b), (a, b) -> Core.Intrinsics.udiv_int(a, b),
+    (a, b) -> Core.Intrinsics.srem_int(a, b), (a, b) -> Core.Intrinsics.urem_int(a, b),
+    (a, b) -> Core.Intrinsics.eq_int(a, b), (a, b) -> Core.Intrinsics.ne_int(a, b),
+    (a, b) -> Core.Intrinsics.slt_int(a, b), (a, b) -> Core.Intrinsics.ult_int(a, b),
+    (a, b) -> Core.Intrinsics.sle_int(a, b), (a, b) -> Core.Intrinsics.ule_int(a, b),
+    (a, b) -> Core.Intrinsics.neg_int(a), (a, b) -> Core.Intrinsics.not_int(a),
+]
+const INT_OPERAND = Union{Bool, Int64, OTHER_WIDTH}
+function int_refused(k, a, b)
+    a isa INT_OPERAND || return true
+    k >= 16 && return false
+    b isa INT_OPERAND || return true
+    typeof(a) === typeof(b) || return false
+    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14
+    6 <= k <= 9 || return false
+    # `sdiv_int` and `srem_int` read any type's bits as signed.
+    iszero(b) || ((k == 6 || k == 8) && signed(a) == typemin(signed(typeof(a))) && signed(b) == -1)
+end
+function iintr(k, t, a, u, b)
+    x, y = value(t, a), value(u, b)
+    int_refused(k, x, y) && return "Unsupported"
+    try
+        show_value(Base.inferencebarrier(INT_INTRINSICS[k + 1])(Base.inferencebarrier(x), Base.inferencebarrier(y)))
+    catch e
+        e isa ErrorException ? "ErrorException" : rethrow()
+    end
+end
+
 # String builtins (#2120), called on `String`, `Char` and `Int64` values, in the order of the driver's
 # `str_name`. Append only, so that two layers' additions merge.
 const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
@@ -271,6 +308,7 @@ end
 
 const OPS = Dict(
     "intr" => intr,
+    "iintr" => iintr,
     "parse" => parse_line,
     "call" => call,
     "seq" => seq,
