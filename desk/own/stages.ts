@@ -9,8 +9,9 @@ const out=(name:string,rows:(number|string)[][])=>writeFileSync("desk/out/"+name
 const D="docs/frontier/rfc02/one-evaluator/"
 const inv=read(D+"proofs/Invariants.antt")
 const count=(s:string)=>s.split("\n").filter(l=>l.trim()&&!l.trim().startsWith("--")).length
-function law(spec:string){
+function law(spec:string):number{
   if(!spec)return 0
+  if(spec.includes("+"))return spec.split("+").reduce((sum,name)=>sum+law(name),0)
   const [key,l,h]=spec.split(":")
   const [dir,name]=key.includes("/")?key.split("/"):["terms",key]
   const source=read(D+dir+(dir==="gen"?"/":"/src/")+name+".antt").split("\n")
@@ -38,7 +39,7 @@ const stages=[
   ["typesonly","Types.same_ty on names","Names:1:44"],
   ["values","Types.same_val","Names:45"],
   ["join","Lists.join","Append","append rebuild"],
-  ["locals","variable access","Local","slot"],
+  ["locals","variable access","Local:1:41","slot"],
   ["combo","application and closed terms","Sound:99"],
   ["marks","Types.same_ty on prefixes","Shapes:1:52"],
   ["contains","Types.has_ty","Shapes:53:77","contains_ty"],
@@ -47,6 +48,9 @@ const stages=[
   ["another","Choice.another","gen/Another","kind_at"],
   ["memo","Choice.choose replay","machine/Cache","measure find empty"],
   ["cut","Lists.upto proper prefixes","Take:27:41","shorter"],
+  ["sift","Choice.candidates","gen/Filter+gen/Sift","sift"],
+  ["args","Types.same_ty arguments","Args","arguments"],
+  ["binders","variables and calls in generated matches","Local:43"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))
