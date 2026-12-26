@@ -253,6 +253,7 @@ const ctors:Record<string,[string,...string[]]>={
   typ:["Val::Typ","Ty"],bits:["Val::Bits","Ty","Nat"],some:["Some","Val"],none:["None"],
   sym:["Val::Sym","Vec<u8>"],ref:["Val::Ref","Ty","Ref"],
   "S.bytes":["Datum::Bytes","Vec<u8>"],number:["Datum::Number","u64"],
+  "S.file_result":["Datum::FileResult","Val"],file_result:["Datum::FileResult","Val"],
   write:["Request::Write","u64","Vec<u8>"],read:["Request::Read","u64","u64"],
   clock:["Request::Clock"],event:["Request::Event"],entropy:["Request::Entropy","u64"],
   system:["Request::System","Vec<u8>","Vec<Datum>"],
