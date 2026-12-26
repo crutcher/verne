@@ -1,7 +1,7 @@
 // Quote the current definitions in dependency order. Each term packages
 // its meaning and the proof for running its instructions.
 import {simplify} from "./simplify"
-import {T,arr,j,raw,direct,reach,show,targets,un,unit,nat,list,option,bool,data} from "./core"
+import {filtered,T,arr,j,raw,direct,reach,show,targets,un,unit,nat,list,option,bool,data} from "./core"
 import {Node,apply,compile,lams,lifted,node} from "./quote"
 import {after,header,imports,name,ordering,ref,side,signature,type} from "./types"
 import {ids,recordTag,stem,tab} from "./alphabet"
@@ -124,6 +124,7 @@ const wrappers = new Map([
   [j("Types.alike"), "B.names"],
   [j("Types.members"), "B.add"],
   [j("Choice.another"), "H.quick"],
+  ['"own.Filter.sift"', "G.quick"],
 ])
 
 function share(k:string,t:string) {
@@ -158,6 +159,14 @@ function raised(k:string,x:Node) {
 function composer() {
   const proved = new Set<string>(), composed = new Set<string>(), cost = new Map<string,number>()
   return (k:string,x:Node,first:boolean,need:(d:string,s:string)=>void) => {
+    if (k==j("Choice.candidates")) {
+      need(filtered,key(filtered))
+      need(filtered,eqKey(filtered))
+      composed.add(k); proved.add(k)
+      return ["abbrev pub "+key(k)+" : Term unitT "+typeCode(x.t),
+        key(k)+" = "+key(filtered),law(k).split("\n")[0],
+        eqKey(k)+" = "+eqKey(filtered)+" ∙ Jown_Filter.agrees",""].join("\n")
+    }
     if (k==j("Lists.nth")){
       proved.add(k)
       return "abbrev pub qLists_nth : "+bind(k)+"Term unitT "+typeCode(x.t)+"\nqLists_nth = index\n"+law(k)
@@ -211,10 +220,10 @@ function composer() {
 }
 
 function headerFor() {
-  return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl",
+  return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl, ◌∙◌",
     "from terms.Term use Term, app, lam, pop, top, link, hold, force, delayT, arr, prod, natT, unitT, Ty, El, mean",
     "from terms.Small use boolT, refT, listT, optionT, sideT, orderT",
-    "use terms.Memo as Y","use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
+    "use terms.Memo as Y","use own.Sift as G","use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
     "use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
     "from std.List use [], ◌∷◌, ◌++◌","from std.Bool use false, true, ◌&&◌, ◌||◌",
     "from julia.Verbs use ◌>>=◌, ◌>>◌"].join("\n")

@@ -20,7 +20,7 @@ numbered from zero. A reference within a table must name an earlier row.
 Two references to one row share a node in memory.
 
 1. Each instruction starts with a tag. Its arguments are instruction
-   references except for a literal or a primitive number.
+   references except for literals, depths and operation numbers.
 
    | Row | Instruction |
    |---|---|
@@ -40,12 +40,13 @@ Two references to one row share a node in memory.
    | `14 i` | Run a closed term with a zero environment |
    | `15 i` | Run `i`, allowing exact replay of the call and its fuel cost |
 
-   Primitive numbers 0 through 13 select Add, Sub, Mul, Div, Mod, Pow,
+   Primitive numbers 0 through 12 select Add, Sub, Mul, Div, Mod, Pow,
    Max, Min, Xor, And, Or, Log and Cmp in that order.
-   Native numbers 0 through 13 select list indexing, map lookup, the first
+   Native numbers 0 through 14 select list indexing, map lookup, the first
    type of a signature, text equality, a list prefix, name lookup,
    a history without removals, type equality, value equality, list append,
-   type membership, matching names, non-union members and the method filter.
+   type membership, matching names, non-union members, the method filter
+   and the list of methods still to match.
 2. Each value is `0 n` for a natural, `1 i j` for a pair of values or
    `2 c i` for a closure with instruction `c` and saved value `i`.
 3. Each request is `fuel c i`. It runs instruction `c` on value `i`.

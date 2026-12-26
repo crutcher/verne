@@ -95,13 +95,17 @@ for(const line of readFileSync("work/roots","utf8").split("\n")){
   }else if((m=line.match(/^("[^"]+") (?:\{[^}]*\} )?: (.*)$/)))sig.set(m[1],m[2])
   else if((m=line.match(/^("[^"]+") = (.*)$/)))raw.set(m[1],m[2])
 }
+// Quote the proved factorization in Filter. The emitter must compose
+// its equation with Filter.agrees before any caller can use the result.
+export const filtered = '"own.Filter.filtered"'
+raw.set(j("Choice.candidates"),filtered)
 const bodies=new Map<string,T>()
 export function body(k:string):T{
   if(!bodies.has(k))bodies.set(k,parse(raw.get(k)!))
   return bodies.get(k)!
 }
 export const isType=(k:string)=>sig.get(k)?.includes("Type ") && /(?: : |→ |^)Type [^ ]+$/.test(sig.get(k)!)
-export const callable=(k:string)=>raw.has(k) && !k.startsWith('"Prim.') && !k.startsWith('"own.') && !rec(k) && !isType(k)
+export const callable=(k:string)=>raw.has(k) && !k.startsWith('"Prim.') && (!k.startsWith('"own.')||k.startsWith('"own.Filter.')) && !rec(k) && !isType(k)
 export const direct=(k:string)=>new Set(Array.from(raw.get(k)!.matchAll(/"(?:\\.|[^"\\])*"/g),m=>m[0]).filter(callable))
 export const targets=["Lists.nth","Maps.get","Maps.put","Hash.scrambled","Written.written_ty","Verbs.perform","Calls.run_intrinsic","Choice.is_below","Step.settled","Step.move","Choice.ours"].map(j)
 export function reach(keys:string[]){
