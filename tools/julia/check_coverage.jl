@@ -6,9 +6,9 @@
 #   julia check_coverage.jl measure PROGRAMS [DUMP]    coverage of the programs (separated by `#==CASE==#` lines);
 #                                                      DUMP gets each statement's declarations and answer
 #
-# Run it through tools/shell/julia_probe.sh, or as tools/python/check_coverage.py does. Each program's
+# Run it through tools/shell/julia_probe.sh, or as tools/typescript/src/check_coverage.ts does. Each program's
 # declarations come from its own code: a global is declared at its first top-level assignment whose right side
-# checks, with that side's type. The mirror is checked against the kernel's `chk`: `check_coverage.py --agree`
+# checks, with that side's type. The mirror is checked against the kernel's `chk`: `check_coverage.ts --agree`
 # writes `proofs/CheckAgree.antt`, each statement's answer as a `refl` proof.
 const TS = Dict(Int64 => "tint", Bool => "tbool", Float64 => "tfloat", Nothing => "tnothing")
 const NUM = (Int64, Bool, Float64)
