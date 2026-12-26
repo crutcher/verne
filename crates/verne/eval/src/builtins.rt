@@ -14,7 +14,7 @@ use crate::text;
 use crate::chars;
 use crate::classes;
 use crate::candidates;
-use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32};
 use types::type_of::declare_function;
 use types::build_ids::{MODULE_BASE, MODULE_CORE};
 use types::{Decl, NO_WRAPPER};
@@ -967,7 +967,8 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
 {
     let o = op_of(name);
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 50) | (o == 51) | (o == 57)
-        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84) | ((85 <= o) & (o <= 89)) | class_op(o) | ops::is_textwidth(o) | ops::is_setindex(o);
+        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84) | ((85 <= o) & (o <= 89)) | class_op(o) | ops::is_textwidth(o) | ops::is_setindex(o)
+        | bound_op(o);
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
 
@@ -2472,7 +2473,14 @@ pub fn show_value(out: &mut Vec<u8>, v: &Value)
         Value::Char(c) => {
             let mut text: Vec<u8> = Vec::new();
             print::print_char(&mut text, *c);
-            out.extend_from_slice(&repr_char(&text));
+            if chars::malformed(*c as u64) {
+                // Julia's `show_invalid`: every byte of the word (#2605: `typemax(Char)` is no string's).
+                out.push(39);
+                unicode::escape::push_hex_escapes(out, &text);
+                out.push(39);
+            } else {
+                out.extend_from_slice(&repr_char(&text));
+            }
         }
         // An intrinsic's value: its path (#1607).
         Value::Instance(d, _, _) => {
@@ -3895,6 +3903,9 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if ops::is_setindex(o) {
         return setindex_call(name, vs);
     }
+    if bound_op(o) {
+        return bound_call(o, name, vs);
+    }
     if o >= ops::INTRINSIC_BASE {
         return intrinsic_named(name, o, vs);
     }
@@ -3994,6 +4005,216 @@ fn setindex_call(name: &[u8], vs: &[Value]) -> Outcome
             }
         }
         None => Outcome::Thrown(Exception::Refused(1001)),
+    }
+}
+
+// ---- `typemax`, `typemin`, `floatmax` and `floatmin` (#2605): Base 1.14's literals, transcribed
+// (`specs/Builtins.antt` cites each line); `hi` asks for the greatest.
+
+/// An integer type's bound as its word, the type `w` bits wide and signed if `s` (`b.bound_word`).
+fn bound_word(hi: bool, w: u32, s: bool) -> u128
+    requires { (w ≡ 8) ⊎ (w ≡ 16) ⊎ (w ≡ 32) ⊎ (w ≡ 64) ⊎ (w ≡ 128) }
+    ensures { result ≡ b.bound_word hi w s }
+{
+    let top: u128 = if w == 8 {
+        255
+    } else if w == 16 {
+        65535
+    } else if w == 32 {
+        4294967295
+    } else if w == 64 {
+        18446744073709551615
+    } else {
+        340282366920938463463374607431768211455
+    };
+    if s {
+        if hi { top / 2 } else { top / 2 + 1 }
+    } else {
+        if hi { top } else { 0 }
+    }
+}
+
+/// The bound of an integer type of `w` bits, or of `Bool` (`w` 1) (`b.int_bound`).
+fn int_bound(hi: bool, w: u32, s: bool) -> Value
+    requires { (w ≡ 1) ⊎ (w ≡ 8) ⊎ (w ≡ 16) ⊎ (w ≡ 32) ⊎ (w ≡ 64) ⊎ (w ≡ 128) }
+    ensures { result ≡ b.int_bound hi w s }
+{
+    if w == 1 {
+        Value::Bool(hi)
+    } else {
+        values::of_typed(w, s, bound_word(hi, w, s))
+    }
+}
+
+/// `Inf` (`hi`) or `-Inf` (`b.inf_v`).
+fn inf(hi: bool) -> Value
+    ensures { result ≡ b.inf_v hi }
+{
+    Value::Float(f64::from_bits(if hi { 9218868437227405312 } else { 18442240474082181120 }))
+}
+
+/// `floatmax(Float64)` (`hi`) or `floatmin(Float64)` (`b.float_bound`).
+fn float_bound(hi: bool) -> Value
+    ensures { result ≡ b.float_bound hi }
+{
+    Value::Float(f64::from_bits(if hi { 9218868437227405311 } else { 4503599627370496 }))
+}
+
+/// `typemax(T)` or `typemin(T)` of the type with handle `h`, if Verne holds its value (`b.type_bound`).
+fn type_bound(hi: bool, h: u32) -> Option<Value>
+    ensures { result ≡ b.type_bound hi h }
+{
+    if h == CHAR {
+        return Some(Value::Char(if hi { 4294967295 } else { 0 }));
+    }
+    if h == FLOAT64 {
+        return Some(inf(hi));
+    }
+    if h == BOOL {
+        return Some(Value::Bool(hi));
+    }
+    if h == INT64 {
+        return Some(int_bound(hi, 64, true));
+    }
+    let k = kind_op(h);
+    if 0 < k {
+        let (w, s) = ctor_type(k);
+        Some(int_bound(hi, w, s))
+    } else {
+        None
+    }
+}
+
+/// `typemax(x)` or `typemin(x)` of a number: its type's (`b.value_bound`).
+fn value_bound(hi: bool, v: &Value) -> Option<Value>
+    ensures { result ≡ b.value_bound hi v.now }
+{
+    if let Value::Float(_) = v {
+        return Some(inf(hi));
+    }
+    match values::typed(v) {
+        Some((w, s, _)) => Some(int_bound(hi, w, s)),
+        None => None,
+    }
+}
+
+/// Whether a value is of a type Base has no `typemax` for (`b.unreal`).
+fn unreal(v: &Value) -> bool
+    ensures { result ≡ b.unreal v.now }
+{
+    match v {
+        Value::Nothing => true,
+        Value::Tuple(_) => true,
+        Value::Range(_, _) => true,
+        Value::Symbol(_) => true,
+        Value::Function(_, _) => true,
+        Value::Char(_) => true,
+        Value::Str(_) => true,
+        Value::Sub(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// A type with no bound here (`b.no_bound`): refused for `Float16`, `Float32` and a type the program made, else
+/// Julia's `MethodError`.
+fn no_bound(name: &[u8], h: u32) -> Outcome
+    ensures { result ≡ b.no_bound name.now h }
+{
+    if (h == FLOAT16) | (h == FLOAT32) {
+        Outcome::Thrown(Exception::Refused(1002))
+    } else if COUNT as u32 <= h {
+        Outcome::Thrown(Exception::Refused(1003))
+    } else {
+        method_error(name)
+    }
+}
+
+/// `typemax` or `typemin` of one argument (`b.bound_one`).
+fn bound_one(name: &[u8], hi: bool, v: &Value) -> Outcome
+    ensures { result ≡ b.bound_one name.now hi v.now }
+{
+    if let Value::Type(TyRef::TyA(h), _) = v {
+        return match type_bound(hi, *h) {
+            Some(r) => Outcome::Ok(r),
+            None => no_bound(name, *h),
+        };
+    }
+    if unreal(v) {
+        return method_error(name);
+    }
+    match value_bound(hi, v) {
+        Some(r) => Outcome::Ok(r),
+        None => Outcome::Thrown(Exception::Refused(1004)),
+    }
+}
+
+/// `floatmax` or `floatmin` of one argument (`b.float_one`).
+fn float_one(name: &[u8], hi: bool, v: &Value) -> Outcome
+    ensures { result ≡ b.float_one name.now hi v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => {
+            if *h == FLOAT64 {
+                Outcome::Ok(float_bound(hi))
+            } else {
+                no_bound(name, *h)
+            }
+        }
+        Value::Float(_) => Outcome::Ok(float_bound(hi)),
+        _ => {
+            if unreal(v) | is_number(v) {
+                method_error(name)
+            } else {
+                Outcome::Thrown(Exception::Refused(1005))
+            }
+        }
+    }
+}
+
+/// Whether a value is a type the program made, or an open one (`b.made_type`).
+fn made_type(v: &Value) -> bool
+    ensures { result ≡ b.made_type v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => COUNT as u32 <= *h,
+        Value::Type(TyRef::TyG(_, _, _), _) => true,
+        _ => false,
+    }
+}
+
+/// The four's operations (`b.bound_op`).
+fn bound_op(o: u64) -> bool
+    ensures { result ≡ b.bound_op o }
+{
+    ops::is_typemax(o) | ops::is_typemin(o) | ops::is_floatmax(o) | ops::is_floatmin(o)
+}
+
+/// A call of one of the four, operation `o` (`b.bound_call`).
+fn bound_call(o: u64, name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.bound_call o name.now vs.now }
+{
+    let types = ops::is_typemax(o) | ops::is_typemin(o);
+    match vs.split_first() {
+        None => {
+            if types {
+                method_error(name)
+            } else {
+                Outcome::Ok(float_bound(ops::is_floatmax(o)))
+            }
+        }
+        Some((v, rest)) => {
+            if rest.len() == 0 {
+                if types {
+                    bound_one(name, ops::is_typemax(o), v)
+                } else {
+                    float_one(name, ops::is_floatmax(o), v)
+                }
+            } else if made_type(v) {
+                Outcome::Thrown(Exception::Refused(1006))
+            } else {
+                method_error(name)
+            }
+        }
     }
 }
 
