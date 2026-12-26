@@ -3,9 +3,10 @@ from Prim.Native.Nat use ℕ, zero, suc
 from std.List use List, [], ◌∷◌
 from std.Option use some, none, Option
 from std.Path use ◌≡◌, ap, sym, subst, refl
+use machine.Core as C
 from machine.Core use applied, argument, function, closed, branch, number,
     V, num, pair, clos, K, next, more, join, M, go, back, done, bad, step, run,
-    Code, ident, left, right, lit, lam, call, seq, fork, fix, split, prim
+    Code, access, ident, left, right, lit, lam, call, seq, fork, fix, split, prim
 from ops use Op, calc, exact, value
 
 abbrev pub Ends : M → List K → V → Type 0
@@ -27,6 +28,55 @@ pub ret : (e : V) (k : List K) (r : V) → Ends (back e) k r →
 ret e k r (zero, h) = absurd cc
 ret e k r (suc n, h) = (n, h)
 
+-- Expand a fused transition back into the two transitions of the
+-- operand. All other evaluation rules can keep their continuations.
+valueOf : (m : M) (v : V) → C.returned m ≡ some v → m ≡ back v
+valueOf (back w) v p = cc
+valueOf m v p = absurd cc
+
+direct : (c : Code) (e v : V) (k : List K) → C.instant c e ≡ some v →
+    C.enter c e k ≡ (back v, k)
+direct (lit _) e v k p = cc
+direct ident e v k p = cc
+direct left e v k p = ap (λ m. (m, k)) (valueOf (C.fst e) v p)
+direct right e v k p = ap (λ m. (m, k)) (valueOf (C.snd e) v p)
+direct (access n) e v k p = ap (λ m. (m, k)) (valueOf (C.slot e n) v p)
+direct (lam _) e v k p = cc
+direct c e v k p = absurd cc
+
+abbrev After : M × List K → V → Type 0
+After p r = Ends p.0 p.1 r
+
+expand : (c : Code) (e v : V) (f : K) (k : List K) (r : V) → C.instant c e ≡ some v →
+    After (C.supply v f k) r → Ends (go c e) (f ∷ k) r
+expand c e v f k r p (n, h) =
+    let eq = direct c e v (f ∷ k) p in
+    (suc (suc n), subst (λ z. run (suc n) z.0 z.1 ≡ some r) (sym eq) h)
+
+beginWith : (c : Code) (e : V) (f : K) (k : List K) (r : V) →
+    After (C.beginWith (C.instant c e) c e f k) r → Ends (go c e) (f ∷ k) r
+beginWith c e f k r = resume (C.instant c e) refl
+  where
+    resume : (a : Option V) → C.instant c e ≡ a → After (C.beginWith a c e f k) r → Ends (go c e) (f ∷ k) r
+    resume none p h = h
+    resume (some v) p h = expand c e v f k r p h
+
+finishPair : (c : Code) (e u : V) (k : List K) (r : V) →
+    After (C.combine (C.instant c e) c e u k) r → Ends (go c e) (join u ∷ k) r
+finishPair c e u k r = resume (C.instant c e) refl
+  where
+    resume : (a : Option V) → C.instant c e ≡ a → After (C.combine a c e u k) r → Ends (go c e) (join u ∷ k) r
+    resume none p h = h
+    resume (some v) p h = expand c e v (join u) k r p h
+
+finishApp : (c : Code) (e u : V) (k : List K) (r : V) →
+    After (C.send (C.instant c e) c e u k) r → Ends (go c e) (function u ∷ k) r
+finishApp c e u k r = resume (C.instant c e) refl
+  where
+    resume : (a : Option V) → C.instant c e ≡ a → After (C.send a c e u k) r → Ends (go c e) (function u ∷ k) r
+    resume none p h = h
+    resume (some v) p h = expand c e v (function u) k r p h
+
 pub result : (e r : V) → Ends (done e) [] r → e ≡ r
 result e r (zero, h) = absurd cc
 result e r (suc n, h) = cc
@@ -39,21 +89,21 @@ sound {c} {e} {P} p n r h =
 pub bind : {a b : Code} {e : V} {P Q : V → Type 0} → Eval a e P →
     ((v : V) → P v → Eval b v Q) → Eval (seq a b) e Q
 bind {a} {b} {e} p q k r h =
-  let x = p (next b ∷ k) r (start (seq a b) e k r h) in
+  let x = p (next b ∷ k) r (beginWith a e (next b) k r (start (seq a b) e k r h)) in
   q x.0 x.1 k r (ret x.0 (next b ∷ k) r x.2)
 
 pub both : {a b : Code} {e : V} {P Q R : V → Type 0} → Eval a e P → Eval b e Q →
     ((x y : V) → P x → Q y → R (pair x y)) → Eval (fork a b) e R
 both {a} {b} {e} p q f k r h =
-  let x = p (more b e ∷ k) r (start (fork a b) e k r h) in
-  let y = q (join x.0 ∷ k) r (ret x.0 (more b e ∷ k) r x.2) in
+  let x = p (more b e ∷ k) r (beginWith a e (more b e) k r (start (fork a b) e k r h)) in
+  let y = q (join x.0 ∷ k) r (finishPair b e x.0 k r (ret x.0 (more b e ∷ k) r x.2)) in
   (pair x.0 y.0, f x.0 y.0 x.1 y.1, ret y.0 (join x.0 ∷ k) r y.2)
 
 pub combine : {a b c : Code} {e : V} {P Q R : V → Type 0} → Eval a e P → Eval b e Q →
     ((x y : V) → P x → Q y → Eval c (pair x y) R) → Eval (seq (fork a b) c) e R
 combine {a} {b} {c} {e} p q f k r h =
-  let x = p (more b e ∷ next c ∷ k) r (start (fork a b) e (next c ∷ k) r (start (seq (fork a b) c) e k r h)) in
-  let y = q (join x.0 ∷ next c ∷ k) r (ret x.0 (more b e ∷ next c ∷ k) r x.2) in
+  let x = p (more b e ∷ next c ∷ k) r (beginWith a e (more b e) (next c ∷ k) r (start (fork a b) e (next c ∷ k) r (start (seq (fork a b) c) e k r h))) in
+  let y = q (join x.0 ∷ next c ∷ k) r (finishPair b e x.0 (next c ∷ k) r (ret x.0 (more b e ∷ next c ∷ k) r x.2)) in
   f x.0 y.0 x.1 y.1 k r (ret (pair x.0 y.0) (next c ∷ k) r (ret y.0 (join x.0 ∷ next c ∷ k) r y.2))
 
 pub identE : {e : V} {P : V → Type 0} → P e → Eval ident e P
@@ -103,8 +153,8 @@ primE {op} {a} {b} {P} p k r h = final (calc op a b) refl (start (prim op) (pair
 pub appliedE : {a b : Code} {e : V} {P Q R : V → Type 0} → Eval a e P → Eval b e Q →
     ((x y : V) → P x → Q y → Eval call (pair x y) R) → Eval (applied a b) e R
 appliedE {a} {b} {e} p q f k r h =
-  let x = p (argument b e ∷ k) r (start (applied a b) e k r h) in
-  let y = q (function x.0 ∷ k) r (ret x.0 (argument b e ∷ k) r x.2) in
+  let x = p (argument b e ∷ k) r (beginWith a e (argument b e) k r (start (applied a b) e k r h)) in
+  let y = q (function x.0 ∷ k) r (finishApp b e x.0 k r (ret x.0 (argument b e ∷ k) r x.2)) in
   let z = ret y.0 (function x.0 ∷ k) r y.2 in
   f x.0 y.0 x.1 y.1 k r (suc z.0, z.1)
 

@@ -1159,6 +1159,60 @@ fn slot(root: &V, depth: u64) -> Control
     }
 }
 
+// Only take an operand when its next transition would return a value.
+// A bad projection goes through the ordinary machine.
+fn instant(c: &Code, e: &Rc<V>) -> Option<Rc<V>>
+    ensures { result ≡ C.instant c.now e.now }
+{
+    match c {
+        Code::Lit(n) => Some(Rc::new(V::Num(n.clone()))),
+        Code::Id => Some(e.clone()),
+        Code::Left => {
+            let V::Pair(a, _) = e.as_ref() else { return None; };
+            Some(a.clone())
+        }
+        Code::Right => {
+            let V::Pair(_, b) = e.as_ref() else { return None; };
+            Some(b.clone())
+        }
+        Code::Access(n) => {
+            let Control::Back(v) = slot(e.as_ref(), *n) else { return None; };
+            Some(v)
+        }
+        Code::Lam(body) => Some(Rc::new(V::Clos(body.clone(), e.clone()))),
+        _ => None,
+    }
+}
+
+// A pair and an application differ only in how they use the second
+// operand. A delayed return must remember the first one in a frame.
+fn finish_pair(d: Rc<Code>, e: Rc<V>, v: Rc<V>, k: &mut Vec<Frame>) -> Control
+    ensures { (result, reverse k.new) ≡ C.combine (C.instant d e) d e v (reverse k.old) }
+{
+    if let Some(w) = instant(d.as_ref(), &e) {
+        release(e);
+        release_code(d);
+        return Control::Back(Rc::new(V::Pair(v, w)));
+    }
+    k.push(Frame::Join(v));
+    Control::Go(d, e)
+}
+
+fn finish_call(x: Rc<Code>, e: Rc<V>, v: Rc<V>, k: &mut Vec<Frame>) -> Control
+    ensures { (result, reverse k.new) ≡ C.send (C.instant x e) x e v (reverse k.old) }
+{
+    if let Some(w) = instant(x.as_ref(), &e) {
+        let next = invoke(v.as_ref(), &w);
+        release(e);
+        release_code(x);
+        release(v);
+        release(w);
+        return next;
+    }
+    k.push(Frame::Function(v));
+    Control::Go(x, e)
+}
+
 fn enter(c: &Code, e: Rc<V>, k: &mut Vec<Frame>) -> Control
     ensures { (result, reverse k.new) ≡ C.enter c.now e (reverse k.old) }
 {
@@ -1179,10 +1233,17 @@ fn enter(c: &Code, e: Rc<V>, k: &mut Vec<Frame>) -> Control
             next
         }
         Code::Seq(a, b) => {
+            if let Some(v) = instant(a.as_ref(), &e) {
+                release(e);
+                return Control::Go(b.clone(), v);
+            }
             k.push(Frame::Next(b.clone()));
             Control::Go(a.clone(), e)
         }
         Code::Fork(a, b) => {
+            if let Some(v) = instant(a.as_ref(), &e) {
+                return finish_pair(b.clone(), e, v, k);
+            }
             k.push(Frame::More(b.clone(), e.clone()));
             Control::Go(a.clone(), e)
         }
@@ -1203,6 +1264,9 @@ fn enter(c: &Code, e: Rc<V>, k: &mut Vec<Frame>) -> Control
             next
         }
         Code::Applied(f, x) => {
+            if let Some(v) = instant(f.as_ref(), &e) {
+                return finish_call(x.clone(), e, v, k);
+            }
             k.push(Frame::Argument(x.clone(), e.clone()));
             Control::Go(f.clone(), e)
         }
@@ -1239,14 +1303,8 @@ fn leave(v: Rc<V>, k: &mut Vec<Frame>) -> Control
     match k.pop() {
         None => Control::Done(v),
         Some(Frame::Next(d)) => Control::Go(d, v),
-        Some(Frame::More(d, e)) => {
-            k.push(Frame::Join(v));
-            Control::Go(d, e)
-        }
-        Some(Frame::Argument(x, e)) => {
-            k.push(Frame::Function(v));
-            Control::Go(x, e)
-        }
+        Some(Frame::More(d, e)) => finish_pair(d, e, v, k),
+        Some(Frame::Argument(x, e)) => finish_call(x, e, v, k),
         Some(Frame::Function(f)) => {
             let next = invoke(f.as_ref(), &v);
             release(f);
