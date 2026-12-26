@@ -41,7 +41,7 @@ export class Graph {
           stack.push(this.intern(c>=0?"C":"V",row))
         }else if(k>=0)stack.push({kind:"k",n:k})
         else if(op>=0)stack.push({kind:"o",n:op})
-        else if(/^\d+$/.test(s)&&BigInt(s)<2n**64n)stack.push({kind:"n",n:0,decimal:s})
+        else if(/^\d+$/.test(s))stack.push({kind:"n",n:0,decimal:s})
         else throw Error("Unexpected token "+token+" in "+lhs)
       }
       if(stack.length!=1)throw Error("Not one node "+lhs)

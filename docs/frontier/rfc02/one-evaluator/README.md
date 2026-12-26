@@ -200,8 +200,8 @@ Fuel bounds transitions. The cost of a transition depends on arithmetic,
 allocation and release. An elementary power refuses exponents above 4096.
 [Power](terms/src/Power.antt) uses two such powers for exponents up to
 8192. Set `SINGLE_POWER=1` at generation to reproduce the shorter range.
-An arithmetic refusal and a fuel refusal both give no value. File numerals
-fit in 64 bits. Intermediate naturals may grow larger. Recording retains
+An arithmetic refusal and a fuel refusal both give no value. File indices and budgets
+fit in 64 bits. Literals and values may be larger. Recording retains
 one observation per move, and the host has separate process time, output
 buffer and entropy limits. None of these limits establishes a bound on
 how many moves a Julia program needs.
