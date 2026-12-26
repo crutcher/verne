@@ -92,3 +92,10 @@ export function indexedFold(t:T,indices:T[],two:boolean){
     "  ]) "+l+pack("s")
   return tag(two?"foldIndexedWith":"foldIndexed",fn(indices,t),rhs)
 }
+
+// In a chain of alternative answers, the rest and the induction
+// hypothesis on it are both suspended. Neither changes its meaning.
+export const deferred = (k:string)=>k==j("Choice.way")
+export function stored(k:string,ts:T[]):T[]{
+  return deferred(k)?ts.map((t,i)=>i===0?t:["delayT",t]):ts
+}

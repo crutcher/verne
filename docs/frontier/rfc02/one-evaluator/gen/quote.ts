@@ -1,10 +1,10 @@
-import {selected,decide} from "./lazy"
+import {selected,decide,hold,force} from "./lazy"
 import {helper,matrix,recursor,helperType} from "./history"
 // Bidirectional quotation. Read type arguments on core definitions, infer
 // the (unprinted) arguments on constructors from the expected result type.
 import {T,arr,show,subst,fn,j,tail,nat,char,str,unit,list,bool,head,parse,body,raw,ctors,records,data,generic,callable} from "./core"
 import {type,ty,after,domain,domains,signature,ordering,score} from "./types"
-import {indexedFold,intro,nativeOp,recordTag,tuple,tag,fold,fields,group} from "./alphabet"
+import {indexedFold,intro,nativeOp,recordTag,tuple,tag,fold,fields,group,stored,deferred} from "./alphabet"
 
 export type Node={label:string,t:T,kids:Node[],params:T[]}
 export const node=(label:string,t:T,kids:Node[]=[],params:T[]=[]):Node=>({label,t,kids,params})
@@ -33,6 +33,21 @@ function project(x:Node,f:string):Node{
   const field=records.get(d)?.find(z=>z.key==f)
   if(!field)throw Error("missing ."+f+" on "+show(x.t))
   return apply(node(recordTag(d,f),arrow(x.t,ty(field.ty))),x)
+}
+// The second answer can contain another entire search. Use the same
+// three arms as Choice.or_try at a motive with a delayed argument.
+// The equation against the original caller checks the expansion.
+function alternatives(first:Node,second:Node){
+  const a=j("Choice.Answer"),binders:T=[list,j("Choice.Binder")],text:T=[list,nat]
+  const arg:T=["delayT",a],r=arrow(arg,a)
+  const way=node(intro(j("Choice.way")),fn([binders,arg],a))
+  const rest=apply(node("#1",r),node("#0",arg))
+  const yes=lams([binders,a,r,arg],apply(apply(way,node("#3",binders)),hold(rest)))
+  const next=force(node("#0",arg))
+  const no=lams([arg],next)
+  const unsure=node(j("Choice.or_unclear"),fn([text,a],a))
+  const unclear=lams([text,arg],apply(apply(unsure,node("#1",text)),next))
+  return apply(selected(a,unit,r,[yes,no,unclear],first),hold(second))
 }
 function expression(g:Ctx,k:string,xs:T[],expected?:T):Node{
   if(g.some(([n])=>k==n))return call(g,variable(g,k),xs)
@@ -109,6 +124,11 @@ function expression(g:Ctx,k:string,xs:T[],expected?:T):Node{
       if(head(out)!=c.owner)throw Error("expected "+c.owner+" saw "+show(out))
       t=subst(t,new Map([["A",out[1]]]))
     }
+    if(deferred(k)){
+      if(xs.length!==2)throw Error("expected both fields of "+k)
+      const args=domains(t,2),make=node(intro(k),fn(stored(k,args),c.owner))
+      return apply(apply(make,quote(g,xs[0],args[0])),hold(quote(g,xs[1],args[1])))
+    }
     return call(g,node(intro(k),t),xs)
   }
   if(nativeOp(k))return call(g,node(intro(k),prim(k)),xs)
@@ -122,6 +142,10 @@ function expression(g:Ctx,k:string,xs:T[],expected?:T):Node{
       return false
     })
     if(m.size!=s.params.size)throw Error("missing type for "+k)
+    if(k==j("Choice.or_try") && xs.length==2){
+      const a=j("Choice.Answer")
+      return alternatives(quote(g,xs[0],a),quote(g,xs[1],a))
+    }
     const mode=[j("Specific.decide"),j("Specific.both"),j("Specific.either")].indexOf(k)
     if(mode>=0&&xs.length==(mode?2:3)){
       const v=j("Rows.Verdict"),[b,y,n]=xs.map(x=>quote(g,x,v))

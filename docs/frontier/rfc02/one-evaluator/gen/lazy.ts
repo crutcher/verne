@@ -1,7 +1,7 @@
 // Retarget the eliminator to the very same meaning with delayed results.
 // Thus a nullary case can be a large program without running on every call.
 import {T,fn,data,head,generic,list,nat} from "./core"
-import {fields,fold} from "./alphabet"
+import {fields,fold,deferred,stored} from "./alphabet"
 import {Node,node,apply,lams} from "./quote"
 
 export const delay=(r:T):T=>["delayT",r]
@@ -46,7 +46,11 @@ function branch(x:Node,before:T[],after:T[],strict:boolean):Node {
 export function selected(d:string,a:T,r:T,arms:Node[],scr?:Node) {
   const cs=data.get(d)!
   const demand=d==list||d==nat
-  const delayed=arms.map((x,i)=>branch(x,fields(cs[i],a,r).ts,fields(cs[i],a,delay(r)).ts,demand))
+  const delayed=arms.map((x,i)=>{
+    const c=cs[i],ts=fields(c,a,delay(r)).ts
+    const arm=branch(x,fields(c,a,r).ts,ts,demand)
+    return deferred(c.key)?branch(arm,ts,stored(c.key,ts),true):arm
+  })
   const source=generic.has(d)?[d,a]:d
   const t=fn([...delayed.map(x=>x.t),source],demand?r:delay(r))
   const label=demand?(d==list?"D.foldList":"D.foldNat"):fold(d)

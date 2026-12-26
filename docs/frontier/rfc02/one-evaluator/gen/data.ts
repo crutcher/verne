@@ -3,7 +3,7 @@
 // own canonical encodings at the boundary of the generic fold.
 import {T,arr,one,j,nat,list,option,unit,fn,family,records,data,ctors,generic,head,tail,char,str,bool} from "./core"
 import {ty,name,ref,ordering,side,score} from "./types"
-import {ids,tab,stem,fields} from "./alphabet"
+import {ids,tab,stem,fields,stored,deferred} from "./alphabet"
 import {E,term,tc,last,turn,literal,spine,pair,canonical,tagNumber,prefix,save} from "./laws"
 export const foreign=j("Names.Foreign"), effect=j("Verbs.Do")
 export const isEnum=(d:string)=>!!data.get(d)?.every(c=>c.fields.length==0)
@@ -38,6 +38,7 @@ export function types(){
         const vs=ids(ts.length)
         const value=vs.length?"("+name(c.key)+" "+vs.join(" ")+")":name(c.key)
         const body=ts.map((t,i)=>"("+(head(t)==d?rel+arg:"Rep "+tc(t))+" "+vs[i]+")")
+        if(deferred(c.key))body[1]="(Later "+body[1]+")"
         lines.push(rel+arg+" "+value+" = tag "+tagNumber(c.key)+" "+rels(body))
       }
       lines.push("abbrev pub "+tname(d)+" : "+(gen?"Ty → ":"")+"Ty",tname(d)+arg+" = dataT "+src+" ("+rel+arg+")")
@@ -78,7 +79,7 @@ export function introductions(){
         return a
       })
       const body=pair(literal(tagNumber(c.key)),d==foreign?xs[0]:spine(xs,exact),exact)
-      out.push(term(k,ty(c.ty),n,name(c.key),body,tab.get(k)!.params))
+      out.push(term(k,deferred(c.key)?fn(stored(c.key,args),d):ty(c.ty),n,name(c.key),body,tab.get(k)!.params))
     }
   }
   save("Intro",prefix()+extraTypes+imports("Data",ordinary.map(tname))+"from terms.Table use foreign\n"+out.join("\n"))

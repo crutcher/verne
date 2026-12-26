@@ -1,5 +1,5 @@
 import {T,fn,tail,head,one,j,generic,data,family,ctors} from "./core"
-import {fields,ids,stem,tab} from "./alphabet"
+import {fields,ids,stem,tab,stored,deferred} from "./alphabet"
 import {name,ty} from "./types"
 import {Arg,E,term,tc,save,prefix,apply,field,tagNumber,parameters,context,apps,turn,canonical,last,literal} from "./laws"
 
@@ -43,7 +43,7 @@ export function fold(d:string){
 // recursive field. An induction on the source value justifies calling self.
 export function recursiveFold(d:string){
   const key="fold"+stem(d),spec=tab.get(key)!
-  const cs=data.get(d)!,n=cs.length+1,xs=ids(n),ts=[...cs.map(c=>fn(fields(c).ts,"R")),d]
+  const cs=data.get(d)!,n=cs.length+1,xs=ids(n),ts=[...cs.map(c=>fn(stored(c.key,fields(c).ts),"R")),d]
   const t=fn(ts,"R")
   function lifted(a:E):E{return {c:"(C.seq C.right "+a.c+")",p:"(second "+a.p+")"}}
   const raw={...lifted(last(0,"q"+(n-1))),t:d,value:"z"}
@@ -62,8 +62,13 @@ export function recursiveFold(d:string){
       a=apply(a,arg)
       if(head(t)==d){
         const call=goal+" R "+[...xs.slice(0,-1),v,"e",...ids(n-1,"w"),"child",...ids(n-1,"q"),"ok"].join(" ")
-        a=apply(a,{t:"R",value:"("+partial+" "+v+")",c:"(invoke C.left "+arg.c+")",
-          p:"(nextE "+arg.p+" (λ child ok. "+call+"))"})
+        const delayed=deferred(c.key)
+        const value=delayed?"(now "+arg.c+")":arg.c
+        const law=delayed?"(nowE "+arg.p+")":arg.p
+        const code="(invoke C.left "+value+")"
+        const proof="(nextE "+law+" (λ child ok. "+call+"))"
+        a=apply(a,{t:delayed?["delayT","R"]:"R",value:"("+partial+" "+v+")",
+          c:delayed?"(later "+code+")":code,p:delayed?"(laterE "+proof+")":proof})
       }else if(family.includes(head(t)))a=apply(a,{t:"unitT",value:"tt",...literal(0)})
     }
     const tag=tagNumber(c.key)

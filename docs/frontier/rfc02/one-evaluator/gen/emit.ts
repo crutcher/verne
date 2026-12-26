@@ -1,7 +1,7 @@
 // Quote the current definitions in dependency order. Each term packages
 // its meaning and the proof for running its instructions.
 import {simplify} from "./simplify"
-import {filtered,T,arr,j,raw,direct,reach,show,targets,un,unit,nat,list,option,bool,data} from "./core"
+import {filtered,T,arr,j,raw,reach,show,targets,un,unit,nat,list,option,bool,data} from "./core"
 import {Node,apply,compile,lams,lifted,node} from "./quote"
 import {after,header,imports,name,ordering,ref,side,signature,type} from "./types"
 import {ids,recordTag,stem,tab} from "./alphabet"
@@ -270,8 +270,15 @@ export function emitAll(save:(name:string,text:string)=>void) {
       deps.get(file)!.add(s)
     }
     const lines = keys.map(k => {
-      for (const d of direct(k)) need(d,key(d))
-      return emit(k,simplify(compile(k)),f=="First",need)
+      // A delayed branch can refer to a definition one level further
+      // down the source call graph. Import the links in the actual term.
+      function links(x:Node){
+        if(x.label.startsWith('"'))need(x.label,key(x.label))
+        else x.kids.forEach(links)
+      }
+      const t=simplify(compile(k))
+      links(t)
+      return emit(k,t,f=="First",need)
     })
     const uses = [...deps].map(([m,names])=>"from own."+m+" use "+[...names].join(", "))
     save(f,clean([headerFor(),...uses,"",...lines].join("\n")))
