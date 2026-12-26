@@ -15,7 +15,7 @@ use crate::chars;
 use crate::classes;
 use crate::parse;
 use crate::candidates;
-use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32};
+use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32, INTEGER};
 use types::type_of::declare_function;
 use types::build_ids::{MODULE_BASE, MODULE_CORE};
 use types::{Decl, NO_WRAPPER};
@@ -970,7 +970,7 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 50) | (o == 51) | (o == 57)
         | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84) | ((85 <= o) & (o <= 89)) | class_op(o) | ops::is_textwidth(o) | ops::is_setindex(o)
         | ops::is_parse(o) | ops::is_tryparse(o)
-        | bound_op(o);
+        | bound_op(o) | round_op(o);
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
 
@@ -4011,6 +4011,9 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if ops::is_tryparse(o) {
         return parse::parse_call(true, vs);
     }
+    if round_op(o) {
+        return round_call(o, name, vs);
+    }
     if o >= ops::INTRINSIC_BASE {
         return intrinsic_named(name, o, vs);
     }
@@ -4327,6 +4330,156 @@ fn bound_call(o: u64, name: &[u8], vs: &[Value]) -> Outcome
                 method_error(name)
             }
         }
+    }
+}
+
+// ---- `round`, `trunc`, `floor` and `ceil` (#2609, layer 1): Base's methods, transcribed (`specs/Builtins.antt`
+// cites each line).
+
+/// Operation `o`'s rounding of a float (`b.round_float`).
+fn round_float(o: u64, x: f64) -> f64
+    ensures { result ≡ b.round_float o x }
+{
+    if ops::is_trunc(o) {
+        float64::ftrunc(x)
+    } else if ops::is_floor(o) {
+        float64::ffloor(x)
+    } else if ops::is_ceil(o) {
+        float64::fceil(x)
+    } else {
+        float64::fround(x)
+    }
+}
+
+/// Whether a value is an integer of any width or a `Bool` (`b.is_integer_value`).
+fn is_integer_value(v: &Value) -> bool
+    ensures { result ≡ b.is_integer_value v.now }
+{
+    match v {
+        Value::Int(_) => true,
+        Value::Bool(_) => true,
+        _ => is_fixed(v),
+    }
+}
+
+/// `round(x)` (`b.round_one`).
+fn round_one(o: u64, v: &Value) -> Outcome
+    ensures { result ≡ b.round_one o v.now }
+{
+    if let Value::Float(x) = v {
+        return Outcome::Ok(Value::Float(round_float(o, *x)));
+    }
+    if is_integer_value(v) {
+        Outcome::Ok(v.clone())
+    } else {
+        Outcome::Thrown(Exception::Refused(1008))
+    }
+}
+
+/// `convert(T, x)` of a number, as `Float64`, `Int64` or `Bool` (`b.convert_by`).
+fn convert_by(o: u64, name: &[u8], v: &Value) -> Outcome
+    ensures { result ≡ b.convert_by o name.now v.now }
+{
+    if is_fixed(v) {
+        fixed_convert(o, name, v)
+    } else {
+        convert(o, name, v)
+    }
+}
+
+/// `trunc(Int, x)` past the range: refused (`b.trunc_guard`).
+fn trunc_guard(o: u64, r: Outcome) -> Outcome
+    ensures { result ≡ b.trunc_guard o r }
+{
+    match r {
+        Outcome::Ok(v) => Outcome::Ok(v),
+        Outcome::Thrown(e) => {
+            if ops::is_trunc(o) {
+                Outcome::Thrown(Exception::Refused(1009))
+            } else {
+                Outcome::Thrown(e)
+            }
+        }
+    }
+}
+
+/// `round(T, x)` of a float rounded to `r` (`b.round_float_to`).
+fn round_float_to(o: u64, h: u32, r: f64) -> Outcome
+    ensures { result ≡ b.round_float_to o h r }
+{
+    if h == FLOAT64 {
+        Outcome::Ok(Value::Float(r))
+    } else if (h == INT64) | (h == SIGNED) | (h == INTEGER) {
+        trunc_guard(o, float64::to_int(r))
+    } else if h == BOOL {
+        convert(ops::OP_BOOL, b"Bool", &Value::Float(r))
+    } else if (0 < kind_op(h)) | (h == UNSIGNED) {
+        Outcome::Thrown(Exception::Refused(1010))
+    } else {
+        Outcome::Thrown(Exception::Refused(1011))
+    }
+}
+
+/// `round(T, x)` of an integer `v` (`b.round_int_to`).
+fn round_int_to(h: u32, v: &Value) -> Outcome
+    ensures { result ≡ b.round_int_to h v.now }
+{
+    if h == FLOAT64 {
+        convert_by(ops::OP_FLOAT64, b"Float64", v)
+    } else if h == INT64 {
+        convert_by(ops::OP_INT64, b"Int64", v)
+    } else if h == BOOL {
+        convert_by(ops::OP_BOOL, b"Bool", v)
+    } else if h == INTEGER {
+        Outcome::Ok(v.clone())
+    } else if (0 < kind_op(h)) | (h == SIGNED) | (h == UNSIGNED) {
+        int_target(h, v)
+    } else {
+        Outcome::Thrown(Exception::Refused(1011))
+    }
+}
+
+/// `round(T, x)` (`b.round_typed`).
+fn round_typed(o: u64, h: u32, x: &Value) -> Outcome
+    ensures { result ≡ b.round_typed o h x.now }
+{
+    if let Value::Float(y) = x {
+        return round_float_to(o, h, round_float(o, *y));
+    }
+    if is_integer_value(x) {
+        round_int_to(h, x)
+    } else {
+        Outcome::Thrown(Exception::Refused(1011))
+    }
+}
+
+/// The four's operations (`b.round_op`).
+fn round_op(o: u64) -> bool
+    ensures { result ≡ b.round_op o }
+{
+    ops::is_round(o) | ops::is_trunc(o) | ops::is_floor(o) | ops::is_ceil(o)
+}
+
+/// A call of one of the four, operation `o` (`b.round_call`).
+fn round_call(o: u64, name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.round_call o name.now vs.now }
+{
+    if vs.len() == 0 {
+        return method_error(name);
+    }
+    if vs.len() == 1 {
+        return round_one(o, &vs[0]);
+    }
+    if vs.len() > 2 {
+        if made_type(&vs[0]) {
+            return Outcome::Thrown(Exception::Refused(1012));
+        }
+        return method_error(name);
+    }
+    match &vs[0] {
+        Value::Type(TyRef::TyA(h), _) => round_typed(o, *h, &vs[1]),
+        Value::Type(TyRef::TyG(_, _, _), _) => Outcome::Thrown(Exception::Refused(1011)),
+        _ => method_error(name),
     }
 }
 

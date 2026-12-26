@@ -7,7 +7,7 @@ from native.Bool use eqb, leb, ltb
 from Rattle.types.types use build_ids-MODULE_BASE, build_ids-MODULE_CORE
 from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-SYMBOL, builtins-BUILTIN,
     builtins-UNSIGNED, builtins-SIGNED, builtins-UINT8, builtins-INT8, builtins-UINT16, builtins-INT16, builtins-UINT32, builtins-INT32, builtins-UINT64, builtins-INT128, builtins-UINT128, builtins-TYPEVAR, builtins-UNIONALL,
-    builtins-FLOAT16, builtins-FLOAT32
+    builtins-FLOAT16, builtins-FLOAT32, builtins-INTEGER
 from Rattle.types.specs.Typeof use function_decl
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -1920,6 +1920,74 @@ bound_op k = ops.is_typemax k || ops.is_typemin k || ops.is_floatmax k || ops.is
 abbrev pub text_unanswered : ℕ → Bool
 text_unanswered o = (leb 52 o && leb o 56) || (leb 69 o && leb o 82) || ops.is_findlast o || ops.is_findprev o
 
+-- ---- `round`, `trunc`, `floor` and `ceil` (#2609, layer 1)
+--
+-- Base 1.14's own methods, transcribed: `round(x)` is `round(x, RoundNearest)`, and the others by their modes
+-- (rounding.jl:480-483); of a `Float64` the mode's intrinsic (`rint_llvm`, `trunc_llvm`, `floor_llvm`,
+-- `ceil_llvm`, float.jl:458-461), of an integer itself (`round(x::Integer, r) = x`, rounding.jl:497).
+-- `round(T, x)` is `convert(T, round(x, r))` (`_round_convert`, rounding.jl:485-491; `Integer` and `Signed`
+-- are `Int`, float.jl:454-456), but `trunc` of a float to an integer type has its own method
+-- (float.jl:889-925), whose `InexactError` names the mode, which no value holds yet: refused past the range.
+-- `RoundingMode` values are not here yet, nor is a float to an integer type other than `Int64` (#1868).
+
+-- Operation `o`'s rounding of a float.
+abbrev pub round_float : ℕ → Float → Float
+round_float o x = cond (ops.is_trunc o) (f.ftrunc x) (cond (ops.is_floor o) (f.ffloor x) (cond (ops.is_ceil o) (f.fceil x) (f.fround x)))
+
+abbrev pub is_integer_value : Value → Bool
+is_integer_value (int w) = true
+is_integer_value (bool b) = true
+is_integer_value (fixed k w) = true
+is_integer_value other = false
+
+-- `round(x)`: of anything but a number, Julia's `MethodError` names `RoundingMode{:Nearest}`: refused.
+abbrev pub round_one : ℕ → Value → Outcome
+round_one o (float x) = ok (float (round_float o x))
+round_one o other = cond (is_integer_value other) (ok other) (thrown (refused 1008))
+
+-- `convert(T, x)` of a number, as `Float64(x)`, `Int64(x)` and `Bool(x)` convert it (`convert_one`'s cases).
+abbrev pub convert_by : ℕ → List ℕ → Value → Outcome
+convert_by o name (fixed k w) = fixed_convert o name (fixed k w)
+convert_by o name other = convert o name other
+
+-- `trunc(Int, x)` past the range throws `InexactError(:round, Int64, x, RoundToZero)`: refused.
+abbrev pub trunc_guard : ℕ → Outcome → Outcome
+trunc_guard o (ok v) = ok v
+trunc_guard o (thrown e) = cond (ops.is_trunc o) (thrown (refused 1009)) (thrown e)
+
+-- `round(T, x)` of a float rounded to `r`.
+abbrev pub round_float_to : ℕ → ℕ → Float → Outcome
+round_float_to o h r = cond (eqb h builtins-FLOAT64) (ok (float r))
+  (cond (eqb h builtins-INT64 || eqb h builtins-SIGNED || eqb h builtins-INTEGER) (trunc_guard o (f.to_int r))
+  (cond (eqb h builtins-BOOL) (convert ops.OP_BOOL (bytes "Bool") (float r))
+  (cond (ltb 0 (kind_op h) || eqb h builtins-UNSIGNED) (thrown (refused 1010)) (thrown (refused 1011)))))
+
+-- `round(T, x)` of an integer `v`: `convert(T, v)`.
+abbrev pub round_int_to : ℕ → Value → Outcome
+round_int_to h v = cond (eqb h builtins-FLOAT64) (convert_by ops.OP_FLOAT64 (bytes "Float64") v)
+  (cond (eqb h builtins-INT64) (convert_by ops.OP_INT64 (bytes "Int64") v)
+  (cond (eqb h builtins-BOOL) (convert_by ops.OP_BOOL (bytes "Bool") v)
+  (cond (eqb h builtins-INTEGER) (ok v)
+  (cond (ltb 0 (kind_op h) || eqb h builtins-SIGNED || eqb h builtins-UNSIGNED) (int_target h v) (thrown (refused 1011))))))
+
+abbrev pub round_typed : ℕ → ℕ → Value → Outcome
+round_typed o h (float x) = round_float_to o h (round_float o x)
+round_typed o h other = cond (is_integer_value other) (round_int_to h other) (thrown (refused 1011))
+
+-- A call of one of the four (operation `o`): with no arguments, two whose first is no type, or three or more
+-- (no value is a `RoundingMode` yet), Julia's `MethodError`; but a type the program made first may be
+-- `Union{}`, whose method throws a `MethodError` that reads otherwise: refused.
+abbrev pub round_call : ℕ → List ℕ → List Value → Outcome
+round_call o name [] = thrown (method_error name [])
+round_call o name (v ∷ []) = round_one o v
+round_call o name (typ (ty_a h) n ∷ x ∷ []) = round_typed o h x
+round_call o name (typ (ty_g h k b) n ∷ x ∷ []) = thrown (refused 1011)
+round_call o name (v ∷ x ∷ []) = thrown (method_error name [])
+round_call o name (a ∷ b ∷ c ∷ rest) = cond (made_type a) (thrown (refused 1012)) (thrown (method_error name []))
+
+abbrev pub round_op : ℕ → Bool
+round_op k = ops.is_round k || ops.is_trunc k || ops.is_floor k || ops.is_ceil k
+
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
@@ -1954,8 +2022,9 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (bound_op (op_of name)) (bound_call (op_of name) name vs)
   (cond (ops.is_parse (op_of name)) (ps.parse_call false vs)
   (cond (ops.is_tryparse (op_of name)) (ps.parse_call true vs)
+  (cond (round_op (op_of name)) (round_call (op_of name) name vs)
   (cond (leb INTRINSIC_BASE (op_of name)) (intrinsic_named name (op_of name) vs)
-  (apply (op_of name) name vs)))))))))))))))))))))))))))))))))
+  (apply (op_of name) name vs))))))))))))))))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
@@ -1970,7 +2039,7 @@ print_refusing name vs = (eqb (op_of name) 25 || eqb (op_of name) 26) && refs_in
 -- (`typeof`, `isa` and the other process operations are `Reflect`'s.)
 abbrev pub text_op : ℕ → Bool
 text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26 || eqb k 31 || eqb k 50 || eqb k 51 || eqb k 57
-  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68) || eqb k 83 || eqb k 84 || (leb 85 k && leb k 89) || class_op k || ops.is_textwidth k || ops.is_setindex k || bound_op k
+  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68) || eqb k 83 || eqb k 84 || (leb 85 k && leb k 89) || class_op k || ops.is_textwidth k || ops.is_setindex k || bound_op k || round_op k
   || ops.is_parse k || ops.is_tryparse k
 
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
