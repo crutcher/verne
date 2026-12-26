@@ -547,6 +547,13 @@ Main, changes Main's naming state, writes anything, or leaves a body that assign
 anything ends refused, `R10000`. Base's own new bindings (helpers such as `_findfirst_rec`) wait for
 modules (#2353).
 
+**From source to a host answer (#2703).** [`SourceBodies`](proofs/SourceBodies.antt) checks four
+individual snippets from rc1. `sealed` takes the bytes through lexing, parsing, validation,
+AST construction and `run_base`. It requires success and the exact list of sealed method bodies.
+`source_ne`, for example, pairs that code with [eval's law](../eval/lemmas/Prelude.antt) for
+`!=` on every pair of Int64 words. See [eval](../eval/README.md#checking-the-source) for the
+commands and the limits of this comparison.
+
 
 **Constants (#1867).** Desugaring makes `const x = v` the value bound to `#const` (`const_ssa`, a name no
 program can write) around `const_decl x`; scope resolution resolves `x` as an assignment's target, so a

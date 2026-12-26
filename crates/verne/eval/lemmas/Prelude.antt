@@ -1,0 +1,124 @@
+-- Substituting a host call for a selected Base body (#2703).
+-- Keep the whole process and world. Only the callee's local frame goes away.
+from Prim.Native.Nat use ℕ, ◌<◌, zero, suc, ◌≤◌, ◌-◌, ◌+◌
+from native.Bool use eqb
+from std.Bool use not
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Values, Outcome, int, bool, tuple, vcons, vnil, ok, thrown, argument_error, refused
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, runner, call_entry, invoke, returned_from, with_process, depth, s_run, start_at, out_of_calls
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Lemmas.PreludeBodies use ne_body, first_body, tuple_body, complement_body
+use Rattle.eval.specs.Builtins as b
+use Rattle.base.specs.Int64 as i
+from Rattle.eval.specs.Lemmas.Agree use s_run-agrees, occ-ok
+
+-- The result before the caller resumes. In particular, exhaustion cannot pass for a throw.
+abbrev pub visible : Result × Machine → Result × Process × ℕ
+visible r = (r.0, Machine.process r.1, Machine.world r.1)
+
+-- Any caller, world and list of method bodies, including those left by the prelude.
+-- Slot 1 can even hold an arbitrary value. These methods never read it.
+abbrev pub Body : CodeInfo → List Value → ℕ → Outcome → Type 0
+Body ci args n answer = (bs : List CodeInfo) (self : Value) (m : Machine) (d fuel : ℕ) → n ≤ fuel →
+  visible (runner (some bs) (suc d) fuel ci (call_entry ci (self ∷ args) m))
+    ≡ (finished answer, Machine.process m, Machine.world m)
+
+-- Both executions must reach the stated outcome and preserve the caller's state.
+abbrev pub Same : CodeInfo → List ℕ → List Value → ℕ → Outcome → Type 0
+Same ci name args n answer =
+  Body ci args n answer × ((m : Machine) → invoke name args m ≡ (answer, m))
+
+-- Return through the evaluator's own call boundary. The caller sees exactly the host pair,
+-- including its frame, whether the method returned a value or threw an exception.
+pub same_call : (ci : CodeInfo) (name : List ℕ) (args : List Value) (n : ℕ) (answer : Outcome) →
+  Same ci name args n answer → (bs : List CodeInfo) (self : Value) (m : Machine) (d fuel : ℕ) → n ≤ fuel →
+  returned_from (runner (some bs) (suc d) fuel ci (call_entry ci (self ∷ args) m)) m ≡ invoke name args m
+same_call ci name args n answer same bs self m d fuel h =
+  let back = λ (z : Result × Process × ℕ). returned_from (z.0, with_process z.1 m) m in
+  ap back (same.0 bs self m d fuel h) ∙ sym (same.1 m)
+
+-- The two Int64 arguments are bit patterns. No range premise is needed.
+abbrev pub NotEqual : CodeInfo → Type 0
+NotEqual ci = (x y : ℕ) → Same ci (bytes "!=") [ int x, int y ] 7 (ok (bool (not (eqb x y))))
+
+-- The head can itself be nothing. The empty tuple has a different method in Julia.
+abbrev pub First : ℕ → CodeInfo → Type 0
+First n ci = (x : Value) (xs : Values) → Same ci (bytes "first") [ tuple (vcons x xs) ] n (ok x)
+
+-- Expose just the next n successors to the evaluator. Native addition is stuck at unknown fuel.
+abbrev reserve : ℕ → ℕ → ℕ
+reserve zero rest = rest
+reserve (suc n) rest = suc (reserve n rest)
+
+count : (n rest : ℕ) → reserve n rest ≡ n + rest
+count zero rest = omega
+count (suc n) rest = omega (count n rest)
+
+enough : (n fuel : ℕ) → n ≤ fuel → fuel ≡ reserve n (fuel - n)
+enough n fuel h = omega (count n (fuel - n))
+
+-- The Int64 tags select word equality. Its symbolic Bool passes directly to !.
+pub ne : NotEqual ne_body
+unfolding native.List.replicate runner b.call b.printed_raw
+ne x y =
+  ((λ bs self m d fuel h. rw (enough 7 fuel h) refl),
+   λ m. refl)
+
+-- iterate returns the pair (x, 2). The test against nothing jumps to statement 17.
+pub first : First 15 first_body
+unfolding native.List.replicate runner b.call b.printed_raw
+first x xs =
+  ((λ bs self m d fuel h. rw (enough 15 fuel h) refl),
+   λ m. refl)
+
+-- The empty tuple takes the fall-through edge of statement 10. Evaluation stops at
+-- the read of Base.throw, before the ArgumentError constructor is even reached.
+pub empty : Body first_body [ tuple vnil ] 11 (thrown (refused 2500))
+unfolding native.List.replicate runner b.call b.printed_raw Rattle.eval.specs.BaseNames.is_base_export
+empty bs self m d fuel h = rw (enough 11 fuel h) refl
+
+pub host_empty : (m : Machine) →
+  invoke (bytes "first") [ tuple vnil ] m ≡ (thrown (argument_error (bytes "tuple must be non-empty")), m)
+unfolding b.call b.printed_raw
+host_empty m = refl
+
+-- The method rc1 actually selects for nonempty tuples.
+pub tuple_first : First 3 tuple_body
+unfolding native.List.replicate runner b.call b.printed_raw
+tuple_first x xs =
+  ((λ bs self m d fuel h. rw (enough 3 fuel h) refl),
+   λ m. refl)
+
+-- The fallback ~(n::Integer) = -n-1. On Int64 rc1 normally picks the BitInteger method.
+abbrev pub Complement : CodeInfo → Type 0
+Complement ci = (x : ℕ) → x < i.W → Same ci (bytes "~") [ int x ] 6 (ok (int (i.bnot x)))
+
+wrap : (x : ℕ) → x < i.W → i.sub (i.neg x) 1 ≡ i.bnot x
+wrap x hx = omega
+
+-- Rewrite the answer while fuel is still a variable. Once enough exposes six steps,
+-- another rewrite would search inside the running evaluator.
+pub complement : Complement complement_body
+unfolding native.List.replicate runner b.call b.printed_raw
+complement x hx =
+  ((λ bs self m d fuel h. rw (← wrap x hx, enough 6 fuel h) refl),
+   λ m. refl)
+
+-- A return proved above also holds for eval's explicit stack, with the same process.
+-- The runner spends one level of depth before entering run_from_with.
+pub machine : (ci : CodeInfo) (args : List Value) (n : ℕ) (v : Value) → Body ci args n (ok v) →
+  (bs : List CodeInfo) (self : Value) (m : Machine) (fuel : ℕ) → n ≤ fuel →
+  let r = s_run depth ci (some bs) (start_at 1 fuel (call_entry ci (self ∷ args) m)) in
+  (r.0 ≡ finished (ok v)) × (Machine.process r.1 ≡ Machine.process m)
+unfolding runner
+machine ci args n v body bs self m fuel h =
+  let cm = call_entry ci (self ∷ args) m in
+  let r = s_run depth ci (some bs) (start_at 1 fuel cm) in
+  let agree = s_run-agrees ci (some bs) fuel cm in
+  let e = body bs self m depth fuel h in
+  (occ-ok r.0 v (agree.0 ∙ ap (λ x. out_of_calls x.0) e),
+   agree.1 ∙ ap (λ x. x.1) e)

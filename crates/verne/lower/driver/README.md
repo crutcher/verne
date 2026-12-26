@@ -38,6 +38,11 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
 - `ir T base`: the same, each statement first expanded as `Base`'s own code (`lower::in_module`,
   #2449), so Base's annotation macros resolve by their bare names. The Base inventory
   (`docs/design/base-inventory.md`) lowers `base/`'s statements so.
+- `prelude T` runs the source through `base_source::run_base`. On success it prints the sealed
+  bodies in hex. Each starts with `body N V S` for the argument count (including self), vararg
+  flag (0 or 1) and definition offset (`-` if absent), then slots and statements as for `ir`.
+  A failed run gives the hex of `error` and a newline. The display is for inspection and small
+  fixed examples. It does not escape delimiters inside names or literals.
 - `premises T`: the program `T` (in hex) run as `run` runs it, then the load checks of `sub_env`'s store
   premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the
   names of the checks that fail. It isn't part of the difftest. It checks the stores that real

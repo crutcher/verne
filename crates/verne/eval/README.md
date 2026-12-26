@@ -168,6 +168,44 @@ The roots over `XCode`: `Rattle.eval.specs.Lemmas.AgreeX`. So `lower-refines` ch
 | `eval_ir_x-embed`, `run_ir_x-embed`, `eval_ir_in_x-embed`, `run_program_x-embed`, `s_eval_ir_x-embed`, `s_eval_ir_in_x-embed`, `s_run_program_x-embed` | Running `embed c` (with `embed_all bs`) is running `c` (with `bs`), at every root of both evaluators: the same result and process, exactly, at any fuel and depth. |
 | `s_eval_ir_x-flat`, `s_eval_ir_in_x-agrees`, `s_run_program_x-agrees` | The machine's `XCode` roots are the recursion's, from `s_eval_ir-flat` and `Agree.antt`'s theorems. |
 
+## Base bodies and their host calls (#2703)
+
+[`lemmas/Prelude.antt`](lemmas/Prelude.antt) compares a selected method body with the host call.
+`Same` requires both to produce the specified outcome. It covers every caller, world and method
+table, including the process after Base is sealed. The callee needs one level of call depth and
+the fuel below. Its private frame may change. Its world and the full process, including the heap
+and event trace, stay the same. `same_call` returns through `returned_from` and gives exactly the
+host outcome and caller machine. `machine` carries a successful return to the explicit stack via
+`s_run-agrees`.
+
+| Lemma | Source method and arguments | Sufficient fuel | Result |
+|---|---|---:|---|
+| `ne` | `!=(x, y)` on two Int64 words | 7 | Negated word equality |
+| `complement` | `~(n::Integer)` on an Int64 word | 6 | Bitwise complement, including at the signed minimum |
+| `tuple_first` | `first(t::Tuple)` on any nonempty tuple | 3 | Its head |
+| `first` | `first(itr)` on any nonempty tuple | 15 | Its head, even if that is `nothing` |
+
+**Method choice matters.** On Int64, Julia normally picks `~(::BitInteger)`. On tuples it picks
+tuple methods. For the empty tuple, `empty` shows that generic `first` stops on the read of
+`Base.throw` at statement 11 with refusal 2500. By `host_empty`, the host instead throws
+`ArgumentError("tuple must be non-empty")`. A switch to generic `first` for all tuples would be wrong.
+
+### Checking the source
+
+Set `JULIA_BASE` to Julia 1.14.0-rc1's `base` directory. From the repository root run
+
+```sh
+bazel build //crates/verne/lower/driver:lower_driver_unproved
+bun crates/verne/eval/prelude.ts "$JULIA_BASE" --check
+bazel build //crates/verne/eval //crates/verne/lower
+```
+
+Omit `--check` to rewrite [`PreludeBodies.antt`](lemmas/PreludeBodies.antt). Each pinned snippet
+is a file on its own, ending in a newline. The script reads the lower driver's sealed bodies.
+Its reader only handles the display forms needed here. [Lower's proof](../lower/proofs/SourceBodies.antt)
+checks the entire generated `CodeInfo` again from the source bytes. A proof starts after method
+choice. It says nothing about running out of resources below the stated bounds.
+
 ## How it is checked
 
 - **Proofs:** every function is proved equal to its spec.
