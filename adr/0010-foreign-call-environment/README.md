@@ -1,6 +1,6 @@
 # 0010: Foreign calls resolve through eval's environment binding, each bound entry under a formal contract
 
-- **Status:** Accepted, 2026-12-26. Its cases 0001 to 0005 (the maintainer's decision on #2479, the
+- **Status:** Accepted, 2026-12-26. Its cases 0001 to 0006 (the maintainer's decisions on #2479, the
   same day) amend decisions 1, 2 and 4: read them with it.
 - **Decided by:** the maintainer, on #2473: "This is every bit as much a semantic boundary as the pseudo
   main. This should be modeled as an env binding; as this is the seam retargetting and embedding uses
@@ -222,5 +222,6 @@ The four options of #2473:
 | [0003](0003-binding-state.md) | A binding's model is `answer : S → Request → Reply × S`, its state private | 2 |
 | [0004](0004-allocation.md) | Allocation is a far-side request; C's writes come back in the reply (the frame rule) | 2 |
 | [0005](0005-equivalence.md) | Equivalence of runs: the same interaction under every binding, up to handles | 2 |
+| [0006](0006-halt-or-run.md) | A foreign call halts or runs; the recursion calls the binding in place, the machine through a request record | 1; case 0002 |
 
 Still to come, each a case here: the pointer model, the I/O treatment, and the form of `Reenter`.

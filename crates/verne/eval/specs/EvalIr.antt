@@ -53,6 +53,7 @@ use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
 from Rattle.types.specs use intern, nominal_le
 from Rattle.ir.specs use declare_global, foreign_call, foreign_global
+from Rattle.eval.specs.Foreign use Request, Reply, call_request, global_request, refuse, outcome_of
 -- A type's constructor outside dispatch, shared with the tree evaluator and `reval` (#2435).
 pub from Rattle.eval.specs.Construct use lacks_node, lacks_ctors, tuple_node, num_ctor, call_type, dispatch_type, open_call, open_v, any_open, is_typ, convert_one
 use Rattle.eval.specs.Construct as cs
@@ -700,6 +701,39 @@ store (to_global (user k) n) v m = zoom machine_process (λ p.
   ]) m
 store (to_global other n) v m = (stop unsupported, m)
 
+-- Where a callee's value goes in its caller: statement `i`'s value (`%i = f(x)`), or an assignment's
+-- target (`x = f(y)`, which 1.14 lowers too). A store to a global can still throw, in the caller.
+pub data Dest : Type 0 where
+  to_ssa : ℕ → Dest
+  to_place : Target → Dest
+
+-- A value delivered to where it goes.
+abbrev pub deliver : Dest → Value → MS Machine Control
+deliver (to_ssa i) v = stored i v
+deliver (to_place t) v = store t v
+
+-- ---- A foreign call's answer (ADR 0010, case 0006; #2479)
+--
+-- A foreign call halts or runs. It halts as any step does (`stop`, unwinding, never resumed): an operand
+-- that can't be read, or a refusal. It runs through the binding: the recursion calls it in place
+-- (`run_control`'s `s_ask`), and the machine pushes a request record that its next move serves (`serve`).
+-- Both answer by `answered`, so they agree by definition.
+
+-- The binding's reply to a request: the refusing model's (`fx.refuse`), the only binding eval's runs take
+-- yet; any binding's model comes with #2479's layer 3c.
+abbrev pub answer_of : Request → Reply
+answer_of q = (refuse {S = Unit {0}} tt q).0
+
+-- An outcome delivered where it goes: a value stored, or an exception thrown.
+abbrev pub replied : Dest → Outcome → MS Machine Control
+replied dst (ok v) = deliver dst v
+replied dst (thrown y) = throw y
+
+-- A request answered, the reply's value delivered to `dst`; a refusal halts, naming the entry
+-- (`fx.outcome_of`).
+abbrev pub answered : Request → Dest → MS Machine Control
+answered q dst = replied dst (outcome_of q (answer_of q))
+
 abbrev pub rhs_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Value
 rhs_with r bs ci (rhs_call xs) = call_with r bs ci xs
 rhs_with r bs ci (rhs_atom x) = read_m ci x
@@ -994,11 +1028,6 @@ new_m i vs m =
       ]
   ]
 
--- A foreign entry's name, as its refusal gives it (#2083): empty for a computed pointer.
-abbrev pub foreign_name : Option (List ℕ) → List ℕ
-foreign_name (some n) = n
-foreign_name none = []
-
 -- Static parameter `k` (from 1) of a frame's values.
 abbrev pub static_at : List Value → ℕ → Option Value
 static_at vs zero = none
@@ -1028,10 +1057,10 @@ step_with r bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_
 step_with r bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
 step_with r bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
 step_with r bs ci i (declare_global x v) = bind (read_m ci v) (λ w. declare_global_v x w)
--- A foreign call or global (#2083) is the environment's to resolve (#2473), never the evaluator's; no
--- environment binds an entry yet, so each is refused with its entry's name.
-step_with r bs ci i (foreign_call f xs) = throw (foreign_unbound false (foreign_name (ir.Foreign.entry f)))
-step_with r bs ci i (foreign_global e x) = throw (foreign_unbound true (foreign_name e))
+-- A foreign call or global (#2083) is the binding's to answer (ADR 0010): its operands read in order,
+-- then the request answered in place, its value the statement's.
+step_with r bs ci i (foreign_call f xs) = bind (traverse (read_m ci) xs) (λ vs. answered (call_request f vs) (to_ssa i))
+step_with r bs ci i (foreign_global e x) = bind (read_m ci x) (λ v. answered (global_request e v) (to_ssa i))
 step_with r bs ci i (declare_struct t s mu fs ts ps) =
   bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. bind (traverse (read_m ci) ps) (λ pvs.
     cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs) (declare_param_v t mu fs v vs pvs))))
@@ -1163,25 +1192,16 @@ abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machi
 s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
 s_rhs_with bs ci (rhs_atom x) = ready_m (read_m ci x)
 
--- Where a callee's value goes in its caller: statement `i`'s value (`%i = f(x)`), or an assignment's
--- target (`x = f(y)`, which 1.14 lowers too). A store to a global can still throw, in the caller.
-pub data Dest : Type 0 where
-  to_ssa : ℕ → Dest
-  to_place : Target → Dest
-
--- Where control goes after a statement: today's `Control`, or into a method's body (its code and first
--- frame), the value to go to `Dest`.
+-- Where control goes after a statement: today's `Control`; into a method's body (its code and first
+-- frame), the value to go to `Dest`; or to the binding, with a request whose reply's value goes to `Dest`
+-- (a foreign call's run, ADR 0010 case 0006).
 pub data SControl : Type 0 where
   plain : Control → SControl
   s_call : ℕ → Frame → Dest → SControl
+  s_ask : Request → Dest → SControl
 
 abbrev pub plain_m : MS Machine Control → MS Machine SControl
 plain_m k m = (map_step plain (k m).0, (k m).1)
-
--- A value delivered to where it goes.
-abbrev pub deliver : Dest → Value → MS Machine Control
-deliver (to_ssa i) v = stored i v
-deliver (to_place t) v = store t v
 
 abbrev pub on_called : Dest → Called → MS Machine SControl
 on_called dst (ready v) = plain_m (deliver dst v)
@@ -1192,12 +1212,15 @@ on_called dst (enter k fr) = pure (s_call k fr dst)
 abbrev pub run_control : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → SControl → MS Machine Control
 run_control r bs (plain c) = pure c
 run_control r bs (s_call k fr dst) = bind (run_called r bs (enter k fr)) (deliver dst)
+run_control r bs (s_ask q dst) = answered q dst
 
 -- Statement `i`, run in the running activation only: a call into a body is `s_call`. Statements other
 -- than calls are `step_with`'s, as none of them runs a body.
 abbrev pub s_step : Option (List CodeInfo) → CodeInfo → ℕ → Stmt → MS Machine SControl
 s_step bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
 s_step bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
+s_step bs ci i (foreign_call f xs) = bind (traverse (read_m ci) xs) (λ vs. pure (s_ask (call_request f vs) (to_ssa i)))
+s_step bs ci i (foreign_global e x) = bind (read_m ci x) (λ v. pure (s_ask (global_request e v) (to_ssa i)))
 s_step bs ci i st = plain_m (step_with (runner bs depth 0) bs ci i st)
 
 -- A frame's code: 0 the run's own, `b + 1` the program's body `b`.
@@ -1215,14 +1238,23 @@ pub record Suspended : Type 0 where
   pub world : ℕ
   pub dest : Dest
 
--- The running activation (its code, its statement, its fuel left, and the machine), and the callers
--- waiting for it, the innermost last (the top of the code's stack is its end).
+-- A request record (ADR 0010, case 0006): a foreign call's request, waiting on top of the stack for the
+-- binding, and where its reply's value goes in the activation below. It holds all a server needs, so a
+-- scheduler can serve the records of many threads' states (none is built yet).
+pub record Pending : Type 0 where
+  pub request : Request
+  pub dest : Dest
+
+-- The running activation (its code, its statement, its fuel left, and the machine), the callers waiting for
+-- it, the innermost last (the top of the code's stack is its end), and a request record above it, if a
+-- foreign call is waiting for its reply.
 pub record State : Type 0 where
   pub code : ℕ
   pub pc : ℕ
   pub fuel : ℕ
   pub m : Machine
   pub callers : List Suspended
+  pub pending : Option Pending
 
 -- After one move: running on, or stopped with how the run ends.
 pub data Moved : Type 0 where
@@ -1237,7 +1269,7 @@ resumed c m = record { frame = Suspended.frame c; process = Machine.process m; w
 abbrev pub returned_to : Suspended → List Suspended → Value → Machine → Moved
 returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
   | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c;
-      m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs })
+      m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs; pending = none })
   | stop y ↦ stopped (finished (thrown y)) (deliver (Suspended.dest c) v (resumed c m)).1
 ]
 
@@ -1249,10 +1281,11 @@ suspend k i f m dst = record { code = k; pc = suc i; fuel = f; frame = Machine.f
 -- activation, with room for `lim` callers (StackOverflowError past it, as `runner` at no depth left), and
 -- the callee starts with the caller's `f`, as `runner` gives it; a body that isn't the program's isn't
 -- supported (`body_at`, as `run_called`). A
--- return pops the running activation, into the caller on top.
+-- return pops the running activation, into the caller on top. A foreign call pushes its request record,
+-- the activation gone on past it.
 abbrev pub moved : ℕ → CodeInfo → Option (List CodeInfo) → ℕ → ℕ → ℕ → List Suspended → SControl → Machine → Moved
-moved lim ci bs k i f cs (plain next) m = going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs })
-moved lim ci bs k i f cs (plain (jump l)) m = going (record { code = k; pc = l; fuel = f; m = m; callers = cs })
+moved lim ci bs k i f cs (plain next) m = going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = none })
+moved lim ci bs k i f cs (plain (jump l)) m = going (record { code = k; pc = l; fuel = f; m = m; callers = cs; pending = none })
 moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs - 1)) [
   | none ↦ stopped (finished (ok v)) m
   | some c ↦ returned_to c (take (length cs - 1) cs) v m
@@ -1260,45 +1293,66 @@ moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs 
 moved lim ci bs k i f cs (s_call b fr dst) m = elim (body_at bs b) [
   | none ↦ stopped (finished (thrown unsupported)) m
   | some c2 ↦ cond (ltb (length cs) lim)
-      (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []) }))
+      (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
       (stopped (finished (thrown stack_overflow)) m)
 ]
+moved lim ci bs k i f cs (s_ask q dst) m =
+  going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = some (record { request = q; dest = dst }) })
 
--- One move: with no fuel left, the run ends out of fuel (as `run_from_with` at zero); else a step of the
--- running activation, which spends one; a throw ends the run (no handlers yet). Code that isn't there, or
--- a statement past it, isn't supported.
+-- The move that finds a request record on top: the binding's call, made as the recursion makes it
+-- (`answered`), and the record replaced by the reply, delivered to the activation below, which goes on; or
+-- the run halted. It spends no fuel: the foreign call's statement spent its unit.
+abbrev pub serve : Pending → State → Moved
+serve p s = elim (answered (Pending.request p) (Pending.dest p) (State.m s)).0 [
+  | done c ↦ going (record { code = State.code s; pc = State.pc s; fuel = State.fuel s;
+      m = (answered (Pending.request p) (Pending.dest p) (State.m s)).1; callers = State.callers s; pending = none })
+  | stop y ↦ stopped (finished (thrown y)) (answered (Pending.request p) (Pending.dest p) (State.m s)).1
+]
+
+-- One move: a request record on top is served; else, with no fuel left, the run ends out of fuel (as
+-- `run_from_with` at zero); else a step of the running activation, which spends one; a throw ends the run
+-- (no handlers yet). Code that isn't there, or a statement past it, isn't supported.
 abbrev pub move : ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
-move lim ci bs s = elim (State.fuel s) [
-  | zero ↦ stopped out_of_fuel (State.m s)
-  | suc f ↦ elim (code_at ci bs (State.code s)) [
-      | none ↦ stopped (finished (thrown unsupported)) (State.m s)
-      | some c ↦ elim (stmt_at c (State.pc s)) [
-          | none ↦ stopped (finished (thrown unsupported)) (State.m s)
-          | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
-              | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
-              | stop y ↦ stopped (finished (thrown y)) (s_step bs c (State.pc s) st (State.m s)).1
-            ]
-        ]
-    ]
+move lim ci bs s = elim (State.pending s) [
+  | some p ↦ serve p s
+  | none ↦ elim (State.fuel s) [
+    | zero ↦ stopped out_of_fuel (State.m s)
+    | suc f ↦ elim (code_at ci bs (State.code s)) [
+        | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+        | some c ↦ elim (stmt_at c (State.pc s)) [
+            | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+            | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
+                | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
+                | stop y ↦ stopped (finished (thrown y)) (s_step bs c (State.pc s) st (State.m s)).1
+              ]
+          ]
+      ]
+  ]
 ]
 
 -- ---- The machine's run: total by a measure, its limits the recursion's
 
 -- A bound on the moves an activation with `f` fuel and room for `d` more callers makes, its callees'
--- included: a step, then (for a call) the callee's with one less room, and the rest with the fuel left.
+-- included: a step and the serving of a request record it may push, then (for a call) the callee's with
+-- one less room, and the rest with the fuel left.
 unfoldable pub cost : ℕ → ℕ → ℕ
 cost zero d = 1
-cost (suc f) zero = suc (cost f zero)
-cost (suc f) (suc d) = suc (cost f d + cost f (suc d))
+cost (suc f) zero = suc (suc (cost f zero))
+cost (suc f) (suc d) = suc (suc (cost f d + cost f (suc d)))
 
 -- The callers' bounds, the `j`th from the bottom with room for `lim - j` more above it.
 unfoldable pub waiting : ℕ → ℕ → List Suspended → ℕ
 waiting lim j [] = 0
 waiting lim j (c ∷ cs) = cost (Suspended.fuel c) (lim - j) + waiting lim (suc j) cs
 
+-- A request record waiting to be served: one move.
+abbrev pub pend : Option Pending → ℕ
+pend none = 0
+pend (some p) = 1
+
 -- A state's measure: every move that goes on makes it smaller (`move-weight`).
 unfoldable pub weight : ℕ → State → ℕ
-weight lim s = cost (State.fuel s) (lim - length (State.callers s)) + waiting lim 0 (State.callers s)
+weight lim s = cost (State.fuel s) (lim - length (State.callers s)) + waiting lim 0 (State.callers s) + pend (State.pending s)
 
 -- `n` moves at most, with room for `lim` callers.
 abbrev pub s_go : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → Result × Machine
@@ -1339,14 +1393,14 @@ quiet_m m = with_process (quiet_p (Machine.process m)) m
 
 -- A state with its events taken out: the rest as it was.
 abbrev pub quiet : State → State
-quiet s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; callers = State.callers s;
+quiet s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; callers = State.callers s; pending = State.pending s;
   m = with_process (record { globals = Process.globals (Machine.process (State.m s)); trace = [];
     defs = Process.defs (Machine.process (State.m s)); bodies = Process.bodies (Machine.process (State.m s));
     heap = Process.heap (Machine.process (State.m s)); naming = Process.naming (Machine.process (State.m s)); modules = Process.modules (Machine.process (State.m s)); current = Process.current (Machine.process (State.m s)) }) (State.m s) }
 
 -- A run's first state: its own code from statement `i`, with `f` fuel, no caller waiting.
 abbrev pub start_at : ℕ → ℕ → Machine → State
-start_at i f m = record { code = 0; pc = i; fuel = f; m = m; callers = [] }
+start_at i f m = record { code = 0; pc = i; fuel = f; m = m; callers = []; pending = none }
 
 -- A move, as the code returns it: none while running on, the state kept; or how the run ends.
 abbrev pub as_moved : Option Result → State → Moved

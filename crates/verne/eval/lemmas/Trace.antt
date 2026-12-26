@@ -33,7 +33,10 @@ from Rattle.eval.specs.EvalIr use
     static_at, put_value, declare_m, define_vals, define_wvals, define_where, define_typed, define_m, new_type, declared_type, declare_type_v, declare_const_v, declare_global_v, declare_struct_v, declare_param_v, reserve_struct_v, fill_struct_v, new_m, step_with, runner, depth, code_at, stmt_at,
     Called, ready, enter, ready_m, s_apply, s_user_call, s_builtin, s_named, s_found, guarded, hidden, settled, deferred, deferred_found, defers, probe, may_take, s_call_with, is_apply_iterate, splats, s_value_call, s_splat_then, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, plain_m,
     deliver, on_called, s_step, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move, s_go, s_run, weight, quiet,
-    with_frame, suspend, body_at, run_called, run_control, returned_from, run_from_with, step_result, trace_m, quiet_m
+    with_frame, suspend, body_at, run_called, run_control, returned_from, run_from_with, step_result, trace_m, quiet_m,
+    s_ask, Pending, serve, answered, replied, answer_of
+from Rattle.eval.specs.Foreign use Request, outcome_of, call_request, global_request
+from Rattle.base.specs use Outcome
 from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind
 from Rattle.eval.specs.Process use Process, Event, hear_all, hear_all-++
 use Rattle.eval.specs.Process as pr
@@ -335,6 +338,14 @@ pub blind-on_called : (t : List Event) (d : Dest) (c : Called) → Blind (after_
 blind-on_called t d (ready v) m = blind-plain t (deliver d v) (blind-deliver t d v) m
 blind-on_called t d (enter k fr) m = refl
 
+-- A foreign call's reply, delivered: the binding sees only the request, and the delivery is blind.
+pub blind-replied : (t : List Event) (d : Dest) (o : Outcome) → Blind (after_m t) (replied d o)
+blind-replied t d (ok v) m = blind-deliver t d v m
+blind-replied t d (thrown y) m = refl
+
+pub blind-answered : (t : List Event) (q : Request) (d : Dest) → Blind (after_m t) (answered q d)
+blind-answered t q d m = blind-replied t d (outcome_of q (answer_of q)) m
+
 pub blind-declare : (t : List Event) (f : List ℕ) → Blind (after_m t) (declare_m f)
 blind-declare t f m = grind
 
@@ -420,8 +431,10 @@ blind-s_step t bs ci j (i.gotoifnot c l) m =
 blind-s_step t bs ci j (i.ret x) m =
   blind-plain t _ (blind-bind (after_m t) (read_m ci x) _ (blind-read t ci x) (λ v u. refl)) m
 blind-s_step t bs ci j i.unreachable m = refl
-blind-s_step t bs ci j (i.foreign_call f xs) m = refl
-blind-s_step t bs ci j (i.foreign_global e x) m = refl
+blind-s_step t bs ci j (i.foreign_call f xs) m =
+  blind-bind (after_m t) (traverse (read_m ci) xs) _ (blind-reads t ci xs) (λ vs u. refl) m
+blind-s_step t bs ci j (i.foreign_global e x) m =
+  blind-bind (after_m t) (read_m ci x) _ (blind-read t ci x) (λ v u. refl) m
 blind-s_step t bs ci j (i.newvar s) m = refl
 blind-s_step t bs ci j (i.isdefined s) m = refl
 blind-s_step t bs ci j (i.declare_function f) m =
@@ -455,7 +468,7 @@ blind-s_step t bs ci j i.latestworld m = refl
 -- ---- The machine
 
 abbrev pub after_s : List Event → State → State
-after_s t s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = after_m t (State.m s); callers = State.callers s }
+after_s t s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = after_m t (State.m s); callers = State.callers s; pending = State.pending s }
 
 abbrev pub after_moved : List Event → Moved → Moved
 after_moved t (going s) = going (after_s t s)
@@ -478,6 +491,17 @@ moved-after t lim ci bs k j f cs (plain (jump l)) m = refl
 moved-after t lim ci bs k j f cs (plain (returned v)) m =
   grind (λ (c : Suspended). returned_to-after t c (take (length cs - 1) cs) v m)
 moved-after t lim ci bs k j f cs (s_call l fr dst) m = grind
+moved-after t lim ci bs k j f cs (s_ask q dst) m = refl
+
+-- The serving of a request record, blind to the trace.
+pub serve-after : (t : List Event) (p : Pending) (s : State) → serve p (after_s t s) ≡ after_moved t (serve p s)
+serve-after t p s =
+  let h = blind-answered t (Pending.request p) (Pending.dest p) (State.m s) in
+  elim (answered (Pending.request p) (Pending.dest p) (State.m s)).0
+    as (λ x. (answered (Pending.request p) (Pending.dest p) (State.m s)).0 ≡ x → serve p (after_s t s) ≡ after_moved t (serve p s)) [
+      | done c ↦ λ e. grind (h, e)
+      | stop y ↦ λ e. grind (h, e)
+    ] refl
 
 -- What `move` does with a step, `f` fuel left after it.
 abbrev pub stepped : ℕ → CodeInfo → Option (List CodeInfo) → ℕ → State → Step SControl × Machine → Moved
@@ -500,7 +524,11 @@ step-after t lim ci bs f c st s =
 
 pub move-after : (t : List Event) (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
     → move lim ci bs (after_s t s) ≡ after_moved t (move lim ci bs s)
-move-after t lim ci bs s = grind (λ (f : ℕ) (c : CodeInfo) (st : Stmt). step-after t lim ci bs f c st s)
+move-after t lim ci bs s =
+  elim (State.pending s) as (λ x. State.pending s ≡ x → move lim ci bs (after_s t s) ≡ after_moved t (move lim ci bs s)) [
+    | some p ↦ λ ep. grind (ep, serve-after t p s)
+    | none ↦ λ ep. grind (ep, λ (f : ℕ) (c : CodeInfo) (st : Stmt). step-after t lim ci bs f c st s)
+  ] refl
 
 pub s_go-after : (t : List Event) (n lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (s : State)
     → s_go n lim ci bs (after_s t s) ≡ left_after (after_m t) (s_go n lim ci bs s)
@@ -529,7 +557,7 @@ s_run-after t lim ci bs s =
 pub quiet-after : (s : State) → after_s (Process.trace (Machine.process (State.m s))) (quiet s) ≡ s
 quiet-after s =
   let p = Machine.process (State.m s) in
-  ap (λ tr. record { code = State.code s; pc = State.pc s; fuel = State.fuel s; callers = State.callers s;
+  ap (λ tr. record { code = State.code s; pc = State.pc s; fuel = State.fuel s; callers = State.callers s; pending = State.pending s;
       m = with_process (record { globals = Process.globals p; trace = tr; defs = Process.defs p; bodies = Process.bodies p; heap = Process.heap p; naming = Process.naming p; modules = Process.modules p; current = Process.current p }) (State.m s) })
     (append-nil (Process.trace p))
 
@@ -566,6 +594,7 @@ pub blind-run_control : (t : List Event) (r : CodeInfo → Machine → Result ×
 blind-run_control t r bs (plain c) h m = refl
 blind-run_control t r bs (s_call k fr dst) h m =
   blind-bind (after_m t) (run_called r bs (enter k fr)) (deliver dst) (blind-run_called t r bs (enter k fr) h) (blind-deliver t dst) m
+blind-run_control t r bs (s_ask q dst) h m = blind-answered t q dst m
 
 -- **A statement run by the recursion,** with a blind runner: the machine's step, then the body.
 pub blind-step_with : (t : List Event) (r : CodeInfo → Machine → Result × Machine) (bs : Option (List CodeInfo)) (ci : CodeInfo) (i : ℕ) (st : Stmt)
