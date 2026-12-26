@@ -16,7 +16,7 @@ Verne's `main` computes some `Int64` operations with hand-written code. For 13 f
 | `>>>` | `Shifts.ushr` 201 / 228 | 0 | 15 |
 | `x^0, x^1, x^2, x^3` | `Powers` 219 / 22, 221 / 11, 210 / 15, 223 / 31 | 65 | 0 |
 | `x^-1, x^-2` | `Inverse` 226 / 52, 231 / 57 | 74 | 0 |
-| `string(x)` | `String.string` 114 / some finite n | 423 | 1269 |
+| `string(x)` | `String.string` 114 / some finite n | 430 | 1333 |
 | Shared | Setup, guards, rounding, counts, headers | 340 | 28 |
 
 ## What agrees
@@ -63,12 +63,13 @@ Use an absolute `EVAL_WORK` directory outside the checkout. Set `JULIA`, `ANTT` 
 ```sh
 nice -n 19 ./image.sh
 nice -n 19 bun generate.ts
+nice -n 19 bun moves.ts
 nice -n 19 bun writer.ts
 nice -n 19 ./check.sh --no-cache src
 wc -l src/*.antt *.ts
 ```
 
-We ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,803 declarations in 29 modules, zero with holes, and elaborated all 401 dependency modules.
+We ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,819 declarations in 30 modules, zero with holes, and elaborated all 401 dependency modules.
 
 Sample calls collect methods. The proofs use the images, never the lists of expected sample answers ([image.sh](image.sh#L4), `../definition/tools/export.jl:1229–1287` and [check.sh](check.sh#L7)). In each image Julia includes the checkout path in two comments about `detours`. `image.sh` makes just these paths relative, keeping the file and line. `check.sh` verifies the full files before building a fresh AnTT project.
 
@@ -82,14 +83,14 @@ The project links to the original definition and spec files, including Base, Int
 2. Split the effect of a checked primitive into a throw and a returned value. [Remainder](src/Remainder.antt), [Divide](src/Divide.antt) and [Modulo](src/Modulo.antt) prove this. For `ifelse`, split the condition inside the value. `Common.cut` resumes at that instruction. AnTT checks the step by reduction. Lift each equality through the remaining drive with `ap` and check both endings. This leaves the arithmetic guard and result to prove.
 3. [generate.ts](generate.ts#L15) reads IDs, emits the five links to the named calls and writes all three shift proofs from recipes and sample step counts. It does not discover where to split. [Counts](src/Counts.antt) proves the handling of negative counts through −2^63 and magnitudes ≥64. [Rounding](src/Rounding.antt) shares one fact between `fld` and `cld`. For positive a and b, one plus (a−1) ÷ b equals a ÷ b at a multiple and its successor otherwise. The adjusted dividend also passes the division guard.
 
-`string` is proved through [Sizes](src/Sizes.antt), [Width](src/Width.antt), [Table](src/Table.antt), [Writer](src/Writer.antt) and [Pairs](src/Pairs.antt). For nonzero inputs the bit length leaves two candidate widths. The proofs check 64 bit positions, 20 powers of ten and all 100 digit pairs. A table access takes 42 moves. The writer is unrolled for both signs at lengths 1 through 19, with the digits symbolic. The stores, including a minus sign overwriting a digit, are related to `Print.decimal_go`. Zero finishes separately in 1,469 moves (rc1 `base/intfuncs.jl:983–1018,1101–1112` and `crates/verne/base/specs/Print.antt:15–25`).
+`string` is proved through [Sizes](src/Sizes.antt), [Width](src/Width.antt), [Table](src/Table.antt), [Writer](src/Writer.antt) and [Pairs](src/Pairs.antt). For nonzero inputs the bit length leaves two candidate widths. The proofs check 64 bit positions, 20 powers of ten and all 100 digit pairs. The numbers of moves between the points that these proofs name are in [Moves](src/Moves.antt). After a change of the definition or the exporter, [moves.ts](moves.ts) counts them anew on seven runs, and AnTT checks them. The writer is unrolled for both signs at lengths 1 through 19, with the digits symbolic. The stores, including a minus sign overwriting a digit, are related to `Print.decimal_go`. Zero finishes separately in 1,260 moves (rc1 `base/intfuncs.jl:983–1018,1101–1112` and `crates/verne/base/specs/Print.antt:15–25`).
 
 ## How lines are counted
 
-`wc -l src/*.antt *.ts` counts physical proof lines with imports, comments and blanks. We omit the 28-line module index, exports, generated Rattle context and scripts. The two proof generators themselves take 85 and 92 lines. The table totals 1,310 hand lines and 1,377 generated lines.
+`wc -l src/*.antt *.ts` counts physical proof lines with imports, comments and blanks. We omit the 29-line module index, exports, generated Rattle context and scripts. The two proof generators themselves take 85 and 93 lines, and moves.ts 123. The table totals 1,317 hand lines and 1,441 generated lines.
 
 * Shared hand lines are Common, Named, Guard, Rounding and Counts. Division and Shifts include 13 and 15 shared header lines. Individual blocks include their leading blank.
 * Floor goes with Fld and Ceiling with Cld. Powers includes the literal interface and the coverage result. Inverse covers both negative powers.
-* String includes Cases, Strings, Sizes, Width, Table, Pairs and String. [writer.ts](writer.ts#L1) emits Writer (1,235 lines) and the 34 lines marked as generated in Width (31–48 and 82–85) and Table (45–56).
+* String includes Cases, Strings, Sizes, Width, Table, Pairs and String. [writer.ts](writer.ts#L1) emits Writer (1,236 lines) and the 34 lines marked as generated in Width (32–49 and 86–89) and Table (46–57). moves.ts emits Moves (63 lines).
 
 For a similar checked primitive we expect 26–44 hand lines and 7 generated, using `rem` and `div` as bounds. A simple comparison took 19–20 hand lines. Another shift with the same control flow would probably cost one row of TypeScript and 15 generated lines. A new loop needs its own bound and a proof about the memory it touches.

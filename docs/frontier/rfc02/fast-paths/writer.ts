@@ -1,6 +1,6 @@
 // Specialize just the length and sign. The input, each quotient, the index
 // of each pair and every stored byte stay symbolic. Counts are checked by
-// conversion. Each invocation of read accounts for 42 actual steps.
+// conversion, and moves.ts writes them.
 import { readFileSync, writeFileSync } from "node:fs";
 function writer(n: number, neg: boolean) {
   const size = n + Number(neg), sign = String(neg);
@@ -16,21 +16,21 @@ function writer(n: number, neg: boolean) {
   ];
   const calls: string[] = [];
   if (big) {
-    lines.push("  let check = q env 184 begin in", "  let passed = branch check 120 true in");
-    calls.push("prefix env begin passed 185 bs (ap (λ b. ([], branch check 120 b)) (narrow m hm))");
+    lines.push("  let check = q env to_wide begin in", "  let passed = branch check 120 true in");
+    calls.push("prefix env begin passed (to_wide + 1) bs (ap (λ b. ([], branch check 120 b)) (narrow m hm))");
   }
   for (let j = 0; j < blocks; j++) {
     const prev = j ? "s" + (j - 1) : big ? "passed" : "begin";
-    const pre = j ? 563 : big ? 273 : 444;
+    const pre = j ? "next_pair" : big ? "first_wide" : "first_pair";
     const y = j ? "y" + j : "m", hy = j ? "h" + j : "hm";
     if (j) {
       const last = j === 1 ? "m" : "y" + (j - 1);
       lines.push(`  let ${y} = ${last} / 100 in`, `  let ${hy} : ${y} < W = omega (div-le_self ${last} 100) in`);
     }
     lines.push(`  let a${j} = q env ${pre} ${prev} in`, `  let s${j} = answer a${j} ${y} in`);
-    calls.push(`prefix env ${prev} s${j} ${pre + 42} bs (read env a${j} ${y} ${hy})`);
+    calls.push(`prefix env ${prev} s${j} (${pre} + reading) bs (read env a${j} ${y} ${hy})`);
   }
-  const tail = neg ? 441 : n === 1 ? 438 : n % 2 ? 557 : 422;
+  const tail = "end_" + (neg ? "minus" : n === 1 ? "one" : n % 2 ? "odd" : "even");
   if (calls.length) lines.push("  " + calls.join("\n    (") + `\n    (${tail}, refl)` + ")".repeat(calls.length - 1));
   else lines.splice(2, 2, `  (${tail}, refl)`);
   return lines.join("\n");
@@ -43,6 +43,7 @@ from std.Bool use Bool, true, false
 from std.Path use ap, refl, subst, ◌≡◌
 from julia.Driven use Host
 from fast.Guard use q
+from fast.Moves use end_even, end_minus, end_odd, end_one, first_pair, first_wide, next_pair, reading, to_wide
 from fast.Width use counted
 from fast.Cases use Each, entry
 from fast.Sizes use branch, narrow
