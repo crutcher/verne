@@ -7,12 +7,19 @@
 --   syntax error once the statements before it have run;
 -- - a statement out of fuel (each statement has `fuel` steps).
 -- Its outcome is the last statement's value (`nothing` for none), or the exception. A line's statements
--- separated by `;` are top-level statements each (`flat`).
+-- separated by `;` are top-level statements each (`flat`). A `module n … end` is its statements, run in
+-- module `n` (#2353): entering it, the body's statements, each lowered with `n`'s globals and its code
+-- made `n`'s, then leaving it (`open_go`).
 from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌
 from std.Logic use ◌⊎◌
-from std.List use List, [], ◌∷◌, ◌++◌, reverse
-from std.Bool use Bool, cond, true, false
-from Rattle.syntax.types use tree-Head as Head, Toplevel
+from std.List use List, [], ◌∷◌, ◌++◌, reverse, map
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from Rattle.syntax.types use tree-Head as Head, Toplevel, Token as HeadToken
+from Rattle.lexer.types use KwModule
+from native.Bool use eqb
+from Rattle.ir.specs use user
+from Rattle.lower.specs.Homes use home_ci
+from Rattle.base.specs use Exception, module_v
 from Rattle.syntax.specs.Classes use same_head
 from std.Option use Option, some, none
 from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
@@ -20,6 +27,7 @@ from Rattle.ir.specs use CodeInfo
 from Rattle.ir.specs.Linear use renumber
 from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, typed, Event, emit_all, log, soft_scope, with_bodies
 from Rattle.eval.specs.Process use Gen, set_naming
+use Rattle.eval.specs.Process as pr
 from Rattle.lower.specs.Closures use named
 from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult, prog_bodies,
     Machine, State as MState, s_run, depth, weight, out_of_calls
@@ -136,21 +144,91 @@ ended_of r = elim r.0 [
   | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
 ]
 
+-- The bindings of the module the statements run in (#2353): Main's, or a user module's inside it.
+abbrev pub here : Process → List Global
+here p = pr.module_bindings (Process.current p) p
+
+-- Code in the module the statements run in (#2353): in user module `k`, with Main's globals made `k`'s
+-- (`Homes.home_ci`); in Main, as lowered.
+abbrev pub home : Process → CodeInfo → CodeInfo
+home p ci = elim (pr.user_at (Process.current p) (Process.modules p)) [
+  | some m ↦ home_ci (user (Process.current p)) (module_v (Process.current p) (pr.UserModule.shown m)) ci
+  | none ↦ ci
+]
+
 -- A statement run once it has lowered (or not): it runs with Main's naming state as its lowering left
--- it (#1578).
+-- it (#1578), its code and bodies in the module it runs in (`home`, #2353).
 abbrev pub after_lower : ℕ → a.Expr → Process → Result CodeInfo Error → Step
 after_lower fuel e p lo = elim lo [
   | Err x ↦ stop (lowering_error x) p
-  | Ok ci ↦ ended_of (run_code fuel ci
+  | Ok ci ↦ ended_of (run_code fuel (home p ci)
       (next_bodies (Process.bodies p) (has_def (desugar e))
-        (stmt_bodies (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e))
-      (emit_all (logs_of (stmt_warns (names (Process.globals p)) e))
-        (set_naming (stmt_gen (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) e) p)))
+        (map (home p) (stmt_bodies (names (here p)) (all_names (here p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)))
+      (emit_all (logs_of (stmt_warns (names (here p)) e))
+        (set_naming (stmt_gen (names (here p)) (all_names (here p)) (Process.naming p) e) p)))
 ]
 
+-- A statement lowered with the globals of the module it runs in, and run.
+abbrev pub run_plain : ℕ → a.Expr → Process → Step
+run_plain fuel e p = after_lower fuel e p
+  (lower_stmt (names (here p)) (all_names (here p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)
+
+-- ---- `module n … end` (#2353)
+
+-- Entering module `n`, or leaving the one the statements run in.
+pub data Marker : Type 0 where
+  enter : List ℕ → Marker
+  leave : Marker
+
+-- Whether an expression is `module`'s head.
+abbrev pub module_head : a.Expr → Bool
+module_head (a.head h sp) = same_head h (HeadToken KwModule)
+module_head other = false
+
+-- Whether an expression is `true`, which a `module`'s first argument is (`false` for `baremodule`).
+abbrev pub is_true : a.Expr → Bool
+is_true (a.lit (a.bool true) sp) = true
+is_true other = false
+
+-- A `module`'s name, if it is a symbol.
+abbrev pub name_of : a.Expr → Option (List ℕ)
+name_of (a.sym n sp) = some n
+name_of other = none
+
+-- The name a `module` head `hd` over its first two arguments enters, if it is `module n` with `n` a symbol
+-- (a `baremodule` isn't run yet).
+abbrev pub enters : a.Expr → a.Expr → a.Expr → Option (List ℕ)
+enters hd bl nm = cond (module_head hd && is_true bl) (name_of nm) none
+
+-- What a statement does to the module the statements run in: `module n`'s head over its first two
+-- arguments enters `n`, and its head alone leaves it (`open_go` makes both); any other statement, none.
+abbrev pub marker_of : a.Expr → Option Marker
+marker_of (a.app (a.app hd bl) nm) = elim (enters hd bl nm) [ | some n ↦ some (enter n) | none ↦ none ]
+marker_of other = cond (module_head other) (some leave) none
+
+-- A marker done: `enter n` makes module `n` under the current one and runs in it (`pr.enter_module`, which
+-- may throw); `leave` runs in its parent again.
+abbrev pub marked : Marker → Process → Option Exception × Process
+marked (enter n) p = pr.enter_module n p
+marked leave p = (none, pr.leave_module p)
+
+-- The statement a marker runs as, once done: `nothing`.
+abbrev pub nothing_stmt : a.Expr
+nothing_stmt = a.lit a.nothing (record { start = 0; stop = 0 })
+
+-- After a marker is done: it runs as `nothing`, or what it threw stops the run, recorded as uncaught.
+abbrev pub after_mark : ℕ → Option Exception × Process → Step
+after_mark fuel (none, q) = run_plain fuel nothing_stmt q
+after_mark fuel (some y, q) = stop (ran (thrown y)) (emit (uncaught y) q)
+
+-- One statement run in process `p` with `fuel` steps: a marker is done, then runs as `nothing`; any other
+-- statement is lowered and run (`run_plain`).
+abbrev pub run_by : ℕ → a.Expr → Option Marker → Process → Step
+run_by fuel e none p = run_plain fuel e p
+run_by fuel e (some mk) p = after_mark fuel (marked mk p)
+
 abbrev pub run_one : ℕ → a.Expr → Process → Step
-run_one fuel e p = after_lower fuel e p
-  (lower_stmt (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)
+run_one fuel e p = run_by fuel e (marker_of e) p
 
 -- The statements run in turn from process `p`, each with `fuel` steps; `v` is the value of the last
 -- one run so far.
@@ -163,22 +241,41 @@ abbrev pub top_head : a.Expr → Bool
 top_head (a.head h sp) = same_head h Toplevel
 top_head other = false
 
+-- A top-level statement's statements (`true`), or a module body's (`false`), as they run (#2353):
+-- `module n … end` (a symbol `n`) is entering `n` (its head over its first two arguments), its body's
+-- statements, then leaving it (its head alone); any other statement is itself. A body is its block's
+-- arguments, each opened the same way, as 1.14 runs a module's body statement by statement
+-- (`toplevel.c:596-616`).
+abbrev pub open_go : Bool → a.Expr → List a.Expr
+open_go true (a.app (a.app (a.app hd bl) nm) body) = elim (enters hd bl nm) [
+  | some n ↦ a.app (a.app hd bl) nm ∷ (open_go false body ++ (hd ∷ []))
+  | none ↦ a.app (a.app (a.app hd bl) nm) body ∷ []
+]
+open_go true other = other ∷ []
+open_go false (a.app f x) = open_go false f ++ open_go true x
+open_go false other = []
+
+-- Statements opened in turn.
+abbrev pub opens : List a.Expr → List a.Expr
+opens [] = []
+opens (e ∷ es) = open_go true e ++ opens es
+
+-- A top-level child's statements: a `toplevel`'s arguments, or itself, each opened.
+abbrev pub parts : a.Expr → List a.Expr
+parts e = cond (top_head (a.spine e).0) (opens (a.spine e).1) (open_go true e)
+
 -- A program's statements: JuliaSyntax gives `a; b` on a line of a file as a `toplevel` within the
 -- file's, and `include` runs each of its arguments as a top-level statement of its own. (A `toplevel`
 -- holds no `toplevel` in what JuliaSyntax gives: `(a; b)` is a block.)
 abbrev pub flat : List a.Expr → List a.Expr
 flat [] = []
-flat (e ∷ es) = cond (top_head (a.spine e).0) ((a.spine e).1 ++ flat es) (e ∷ flat es)
+flat (e ∷ es) = parts e ++ flat es
 
 -- A program's top-level expression run from a new process.
 abbrev pub run_program : ℕ → a.Expr → Ended × Process
 run_program fuel top = run_stmts fuel nothing (flat (a.spine top).1) start
 
 -- ---- Which top-level statement stopped a run (#360)
-
--- A top-level child's statements: a `toplevel`'s arguments, or itself.
-abbrev pub parts : a.Expr → List a.Expr
-parts e = cond (top_head (a.spine e).0) (a.spine e).1 (e ∷ [])
 
 -- Statements run in turn: the last value and the process, or what stopped the run.
 abbrev pub steps : ℕ → Value → List a.Expr → Process → Step

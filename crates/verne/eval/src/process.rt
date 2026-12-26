@@ -191,11 +191,14 @@ pub struct Process {
     pub naming: Gen,
     /// The modules the program made (#2353), by their index less 3.
     pub modules: Vec<UserModule>,
+    /// The module the top-level statements run in (#2353): 0 for Main, or a user module's index inside its
+    /// `module … end`.
+    pub current: u32,
 }
 
 impl Model for Process {
     ghost Value = { pr.Process };
-    ghost Process = { λ globals trace defs bodies heap naming modules. record { globals = globals; trace = trace; defs = defs; bodies = bodies; heap = heap; naming = naming; modules = modules } };
+    ghost Process = { λ globals trace defs bodies heap naming modules current. record { globals = globals; trace = trace; defs = defs; bodies = bodies; heap = heap; naming = naming; modules = modules; current = current } };
 }
 
 /// `Union{}`'s handle in the store a process starts from (`pr.BOTTOM_TYPE`, #2044): after
@@ -289,7 +292,7 @@ pub fn module_globals() -> Vec<Global>
 pub fn start() -> Process
     ensures { result ≡ pr.start }
 {
-    Process { globals: module_globals(), trace: Vec::new(), defs: start_defs(), bodies: None, heap: Vec::new(), naming: gen0(), modules: Vec::new() }
+    Process { globals: module_globals(), trace: Vec::new(), defs: start_defs(), bodies: None, heap: Vec::new(), naming: gen0(), modules: Vec::new(), current: 0 }
 }
 
 /// A global's binding (`pr.find`).
@@ -394,6 +397,24 @@ pub fn const_error(n: &[u8], k: &Option<BindingKind>) -> Exception
         Some(BindingKind::Imported) => Exception::Refused(3507),
         None => Exception::Refused(3508),
     }
+}
+
+/// `const_error` in a user module printed `m` (`pr.const_error_in`, #2353): the error names it.
+pub fn const_error_in(m: &[u8], n: &[u8], k: &Option<BindingKind>) -> Exception
+    ensures { result ≡ pr.const_error_in m.now n.now k.now }
+{
+    match k {
+        Some(BindingKind::Assigned(_)) => {}
+        Some(BindingKind::Typed(_, _)) => {}
+        _ => return const_error(n, k),
+    }
+    let mut msg: Vec<u8> = Vec::new();
+    base::print::append(&mut msg, b"cannot declare ");
+    base::print::append(&mut msg, m);
+    msg.push(46);
+    base::print::append(&mut msg, n);
+    base::print::append(&mut msg, b" constant; it was already declared global");
+    Exception::ErrorException(msg)
 }
 
 fn copy(bytes: &[u8]) -> Vec<u8>
@@ -667,6 +688,114 @@ pub fn module_declare(p: &mut Process, k: u32, n: &[u8], s: bool)
     if j < p.modules.len() {
         declare(&mut p.modules[j].globals, n, s);
     }
+}
+
+/// Module `k`'s binding of `n` (`pr.find` of `pr.module_bindings`, #2353): a user module's for its index,
+/// Main's for any other.
+pub fn module_find(p: &Process, k: u32, n: &[u8]) -> Option<BindingKind>
+    ensures { result ≡ pr.find n.now (pr.module_bindings k p.now) }
+{
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.modules.len() {
+            return find(&p.modules[j].globals, n);
+        }
+    }
+    find(&p.globals, n)
+}
+
+/// The current module's binding of `n` (`pr.cur_find`, #2353).
+pub fn cur_find(p: &Process, n: &[u8]) -> Option<BindingKind>
+    ensures { result ≡ pr.cur_find n.now p.now }
+{
+    module_find(p, p.current, n)
+}
+
+/// Module `k`'s `n` bound as a constant to `v` (`pr.module_define_const`, #2353): a user module's for its
+/// index, Main's for any other.
+pub fn module_define_const(p: &mut Process, k: u32, n: &[u8], v: Value)
+    ensures { p.new ≡ pr.module_define_const k n.now v p.old }
+{
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.modules.len() {
+            define_const(&mut p.modules[j].globals, n, v);
+            return;
+        }
+    }
+    define_const(&mut p.globals, n, v);
+}
+
+/// `n` bound as a constant to `v` in the current module (`pr.cur_define_const`, #2353).
+pub fn cur_define_const(p: &mut Process, n: &[u8], v: Value)
+    ensures { p.new ≡ pr.cur_define_const n.now v p.old }
+{
+    let k = p.current;
+    module_define_const(p, k, n, v);
+}
+
+/// Module `k`'s name as `print` writes it (`pr.module_shown`, #2353).
+pub fn module_shown(p: &Process, k: u32) -> Vec<u8>
+    ensures { result ≡ pr.module_shown k p.now }
+{
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.modules.len() {
+            return copy(&p.modules[j].shown);
+        }
+    }
+    b"Main".to_vec()
+}
+
+/// Why `n` can't be declared constant in the current module (`pr.cur_const_error`, #2353).
+pub fn cur_const_error(n: &[u8], k: &Option<BindingKind>, p: &Process) -> Exception
+    ensures { result ≡ pr.cur_const_error n.now k.now p.now }
+{
+    let c = p.current;
+    if c >= 3 {
+        let j = (c - 3) as usize;
+        if j < p.modules.len() {
+            return const_error_in(&p.modules[j].shown, n, k);
+        }
+    }
+    const_error(n, k)
+}
+
+/// `module n … end` begun (`pr.enter_module`, #2353): a new module under the current one, its name bound
+/// there as a constant to it, and the current module; or the error, and nothing changed.
+pub fn enter_module(p: &mut Process, n: &[u8]) -> Option<Exception>
+    ensures { result ≡ (pr.enter_module n.now p.old).0 }
+    ensures process { p.new ≡ (pr.enter_module n.now p.old).1 }
+{
+    let b = cur_find(p, n);
+    if !constable(&b) {
+        return Some(cur_const_error(n, &b, p));
+    }
+    let par = p.current;
+    match new_module(p, n, par) {
+        Some(k) => {
+            let shown = module_shown(p, k);
+            cur_define_const(p, n, Value::Module(k, Box::new(shown)));
+            p.current = k;
+            None
+        }
+        None => Some(Exception::Refused(3509)),
+    }
+}
+
+/// `module … end` ended (`pr.leave_module`, #2353): the statements that follow run in its parent.
+pub fn leave_module(p: &mut Process)
+    ensures { p.new ≡ pr.leave_module p.old }
+{
+    let k = p.current;
+    let mut par: u32 = 0;
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.modules.len() {
+            par = p.modules[j].parent;
+        }
+    }
+    p.current = par;
 }
 
 impl Show for Stream {

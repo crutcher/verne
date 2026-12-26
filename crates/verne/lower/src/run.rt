@@ -5,8 +5,10 @@
 //! A program can also run part-way (`begin_program`, `advance`, `take_trace`, #921): for a host that
 //! writes what it does as it runs. `advance_to` does so through a binding (an `Observer`): its events go
 //! there as they happen, on the machine at each pause and on the recursion as each step ends.
+//! A `module n … end` runs as its statements (#2353): entering `n`, its body's, each lowered with `n`'s
+//! globals and its code made `n`'s (`homes`), then leaving it.
 
-use ast::{fold, spine, Expr, Span};
+use ast::{fold, spine, Expr, Lit, Span};
 use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
 use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, eval_ir_in_to, eval_ir_to, room, s_listen, start_state, take_events, Root, Run, State};
@@ -14,8 +16,9 @@ use eval::process::{start, BindingKind, Event, Gen, Global, Log, Observer, Proce
 use ir::CodeInfo;
 use syntax::parser::same_head;
 use syntax::tree::Head;
+use lexer::token::Kind;
 
-ghost { from std.List use reverse, [], ◌∷◌ };
+ghost { from std.List use reverse, [], ◌∷◌, map };
 ghost { from native.List use length };
 ghost { from Prim.Native.Nat use ℕ, ◌^◌ };
 ghost { from std.Option use none };
@@ -211,23 +214,66 @@ impl Model for Begun {
     ghost Stops = { rn.stops };
 }
 
-/// Statement `e` lowered in process `p`, its warnings logged, and the bodies it runs with made: run to its
-/// end with any fuel, it does what `rn.run_one` does with that fuel.
-pub fn begin_one(e: Expr, p: Process) -> Begun
-    ensures { (fuel : ℕ) → rn.begun_end fuel result ≡ rn.run_one fuel e p }
+/// The bindings of the module the statements run in (`rn.here`, #2353): their names lowering counts as
+/// existing, and all their names.
+fn here_names(p: &Process) -> (Vec<Vec<u8>>, Vec<Vec<u8>>)
+    ensures { result ≡ (rn.names (rn.here p.now), rn.all_names (rn.here p.now)) }
+{
+    let k = p.current;
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.modules.len() {
+            return (names(&p.modules[j].globals), all_names(&p.modules[j].globals));
+        }
+    }
+    (names(&p.globals), all_names(&p.globals))
+}
+
+/// Code in the module the statements run in (`rn.home`, #2353): in a user module, Main's globals made
+/// its own.
+fn home(p: &Process, ci: CodeInfo) -> CodeInfo
+    ensures { result ≡ rn.home p.now ci }
+{
+    let k = p.current;
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.modules.len() {
+            let v = Value::Module(k, Box::new(crate::closures::copy_bytes(&p.modules[j].shown)));
+            return crate::homes::home_ci(ir::Module::User(k), &v, &ci);
+        }
+    }
+    ci
+}
+
+/// Bodies in the module the statements run in (`map rn.home`, #2353).
+fn home_all(p: &Process, cs: Vec<CodeInfo>) -> Vec<CodeInfo>
+    ensures { result ≡ map (rn.home p.now) cs }
+{
+    let mut out: Vec<CodeInfo> = Vec::new();
+    for c in cs {
+        out.push(home(p, c));
+    }
+    out
+}
+
+/// Statement `e` lowered in process `p` with the globals of the module it runs in, its warnings logged, and
+/// the bodies it runs with made: run to its end with any fuel, it does what `rn.run_plain` does with that
+/// fuel.
+fn begin_plain(e: Expr, p: Process) -> Begun
+    ensures { (fuel : ℕ) → rn.begun_end fuel result ≡ rn.run_plain fuel e p }
     ensures bare { rn.Bare result }
 {
-    let known = names(&p.globals);
-    let others = all_names(&p.globals);
+    let (known, others) = here_names(&p);
     let k = match &p.bodies {
         Some(b) => b.len(),
         None => 0,
     };
-    let (res, fresh, warns, defines, g1) = lower_stmt_warns(&known, &others, &p.naming, k, e);
+    let (res, fresh0, warns, defines, g1) = lower_stmt_warns(&known, &others, &p.naming, k, e);
     let ci = match res {
-        Ok(ci) => ci,
+        Ok(ci) => home(&p, ci),
         Err(x) => return Begun::Stops(Ended::LoweringError(x), p),
     };
+    let fresh = home_all(&p, fresh0);
     let mut p1 = p;
     p1.naming = g1;
     emit_logs(warns, &mut p1);
@@ -235,6 +281,202 @@ pub fn begin_one(e: Expr, p: Process) -> Begun
     core::mem::swap(&mut old, &mut p1.bodies);
     let bs = next_bodies(old, defines, fresh);
     Begun::Runs(ci, bs, p1)
+}
+
+/// What a statement does to the module the statements run in (`rn.Marker`, #2353).
+#[derive(Drop)]
+enum Marker {
+    /// `module n`'s head over its first two arguments: entering `n`.
+    Enter(Vec<u8>),
+    /// `module`'s head alone: leaving the module.
+    Leave,
+}
+
+impl Model for Marker {
+    ghost Value = { rn.Marker };
+    ghost Enter = { rn.enter };
+    ghost Leave = { rn.leave };
+}
+
+/// Whether an expression is `module`'s head (`rn.module_head`).
+fn module_head(e: &Expr) -> bool
+    ensures { result ≡ rn.module_head e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Token(Kind::KwModule)),
+        _ => false,
+    }
+}
+
+/// Whether an expression is `true` (`rn.is_true`).
+fn is_true(e: &Expr) -> bool
+    ensures { result ≡ rn.is_true e.now }
+{
+    match e {
+        Expr::Lit(Lit::Bool(b), _) => *b,
+        _ => false,
+    }
+}
+
+/// The name `module`'s head `hd` over `bl` and `nm` enters, if it does (`rn.enters`).
+fn enters(hd: &Expr, bl: &Expr, nm: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ rn.enters hd.now bl.now nm.now }
+{
+    if !(module_head(hd) & is_true(bl)) {
+        return None;
+    }
+    match nm {
+        Expr::Sym(n, _) => Some(n.clone()),
+        _ => None,
+    }
+}
+
+/// A statement's marker, if it is one (`rn.marker_of`).
+fn marker_of(e: &Expr) -> Option<Marker>
+    ensures { result ≡ rn.marker_of e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match enters(&q.0, &q.1, &p.1) {
+                Some(n) => Some(Marker::Enter(n)),
+                None => None,
+            },
+            _ => None,
+        },
+        _ => {
+            if module_head(e) { Some(Marker::Leave) } else { None }
+        }
+    }
+}
+
+/// A marker done (`rn.marked`): entering a module, which may throw, or leaving one.
+fn marked(mk: Marker, p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (rn.marked mk p.old).0 }
+    ensures process { p.new ≡ (rn.marked mk p.old).1 }
+{
+    match mk {
+        Marker::Enter(n) => eval::process::enter_module(p, &n),
+        Marker::Leave => {
+            eval::process::leave_module(p);
+            None
+        }
+    }
+}
+
+/// The statement a marker runs as, once done (`rn.nothing_stmt`).
+fn nothing_stmt() -> Expr
+    ensures { result ≡ rn.nothing_stmt }
+{
+    Expr::Lit(Lit::Nothing, Span { start: 0, stop: 0 })
+}
+
+/// Statement `e` begun in process `p`: a marker done, then `nothing` begun; any other statement lowered,
+/// its warnings logged, and the bodies it runs with made. Run to its end with any fuel, it does what
+/// `rn.run_one` does with that fuel.
+pub fn begin_one(e: Expr, p: Process) -> Begun
+    ensures { (fuel : ℕ) → rn.begun_end fuel result ≡ rn.run_one fuel e p }
+    ensures bare { rn.Bare result }
+{
+    let Some(mk) = marker_of(&e) else {
+        return begin_plain(e, p)
+    };
+    let mut q = p;
+    match marked(mk, &mut q) {
+        None => begin_plain(nothing_stmt(), q),
+        Some(y) => {
+            q.trace.push(Event::Uncaught(y.clone()));
+            Begun::Stops(Ended::Ran(Outcome::Thrown(y)), q)
+        }
+    }
+}
+
+/// `module`'s head, copied (`open_into`'s leaving).
+fn head_copy(e: &Expr) -> Expr
+    requires { rn.module_head e.now ≡ true }
+    ensures { result ≡ e.now }
+{
+    match e {
+        Expr::Head(h, sp) => Expr::Head(*h, Span { start: sp.start, stop: sp.stop }),
+        _ => Expr::Kw,
+    }
+}
+
+/// `e`'s statements in order, appended to `out` (`rn.open_go stmt e`, #2353): a top-level statement's
+/// (`stmt`) or a module body's.
+fn open_into(stmt: bool, e: Expr, out: &mut Vec<Expr>)
+    ensures { out.new ≡ out.old ++ rn.open_go stmt e }
+{
+    if !stmt {
+        if let Expr::App(p) = e {
+            let (f, x) = *p;
+            open_into(false, f, out);
+            open_into(true, x, out);
+        }
+        return;
+    }
+    match e {
+        Expr::App(p) => {
+            let (f1, body) = *p;
+            match f1 {
+                Expr::App(p1) => {
+                    let (f2, nm) = *p1;
+                    match f2 {
+                        Expr::App(p2) => {
+                            let (hd, bl) = *p2;
+                            match enters(&hd, &bl, &nm) {
+                                Some(_) => {
+                                    let leave = head_copy(&hd);
+                                    out.push(Expr::App(Box::new((Expr::App(Box::new((hd, bl))), nm))));
+                                    open_into(false, body, out);
+                                    out.push(leave);
+                                }
+                                None => out.push(Expr::App(Box::new((Expr::App(Box::new((Expr::App(Box::new((hd, bl))), nm))), body)))),
+                            }
+                        }
+                        other => out.push(Expr::App(Box::new((Expr::App(Box::new((other, nm))), body)))),
+                    }
+                }
+                other => out.push(Expr::App(Box::new((other, body)))),
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+/// A list reversed.
+fn reversed(xs: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ reverse xs }
+{
+    let mut rest = xs;
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        let Some(x) = rest.pop() else {
+            return out
+        };
+        out.push(x);
+    }
+    out
+}
+
+/// A top-level child's statements, the latest first (`rn.parts`, reversed): a `toplevel`'s arguments, or
+/// itself, each opened (`open_into`).
+fn opened(e: Expr) -> Vec<Expr>
+    ensures { reverse result ≡ rn.parts e }
+{
+    let (h, ks) = spine(e);
+    let mut fwd: Vec<Expr> = Vec::new();
+    if top_head(&h) {
+        let mut rest = ks;
+        while rest.len() > 0 {
+            let Some(k) = rest.pop() else {
+                return reversed(fwd)
+            };
+            open_into(true, k, &mut fwd);
+        }
+    } else {
+        open_into(true, fold(h, ks), &mut fwd);
+    }
+    reversed(fwd)
 }
 
 /// How a statement's run ended (`rn.ended_of`): out of fuel, an exception (recorded as uncaught), or a
@@ -288,23 +530,12 @@ pub fn run_stmts(root: Root, fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, P
         let Some(e) = rest.pop() else {
             return (Ended::Ran(Outcome::Ok(last)), now)
         };
-        let (h, kids) = spine(e);
-        if top_head(&h) {
-            let mut k = kids;
-            while k.len() > 0 {
-                let Some(c) = k.pop() else {
-                    return (Ended::Ran(Outcome::Ok(last)), now)
-                };
-                match run_one(root, fuel, c, now) {
-                    Step::GoOn(w, q) => {
-                        last = w;
-                        now = q;
-                    }
-                    Step::Stop(x, q) => return (x, q),
-                }
-            }
-        } else {
-            match run_one(root, fuel, fold(h, kids), now) {
+        let mut k = opened(e);
+        while k.len() > 0 {
+            let Some(c) = k.pop() else {
+                return (Ended::Ran(Outcome::Ok(last)), now)
+            };
+            match run_one(root, fuel, c, now) {
                 Step::GoOn(w, q) => {
                     last = w;
                     now = q;
@@ -329,8 +560,7 @@ pub fn run_top(root: Root, fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Pro
         let Some(e) = rest.pop() else {
             return (Ended::Ran(Outcome::Ok(last)), now, 0)
         };
-        let (h, kids) = spine(e);
-        let mut kk = if top_head(&h) { kids } else { one_expr(fold(h, kids)) };
+        let mut kk = opened(e);
         while kk.len() > 0 {
             let Some(c) = kk.pop() else {
                 return (Ended::Ran(Outcome::Ok(last)), now, 0)
@@ -346,15 +576,6 @@ pub fn run_top(root: Root, fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Pro
         k += 1;
     }
     (Ended::Ran(Outcome::Ok(last)), now, 0)
-}
-
-/// One expression, as a list.
-fn one_expr(e: Expr) -> Vec<Expr>
-    ensures { result ≡ e ∷ [] }
-{
-    let mut out: Vec<Expr> = Vec::new();
-    out.push(e);
-    out
 }
 
 /// A program run from a new process, and the number of the top-level child that stopped it
@@ -530,9 +751,7 @@ fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, r
     let Some(e) = rest.pop() else {
         return Going::Over(Ended::Ran(Outcome::Ok(last)), p, 0)
     };
-    let (h, ks) = spine(e);
-    let opened = if top_head(&h) { ks } else { one_expr(fold(h, ks)) };
-    Going::More(Running { root, fuel, last, k: k + 1, kids: opened, rest, now: Now::Between(p) })
+    Going::More(Running { root, fuel, last, k: k + 1, kids: opened(e), rest, now: Now::Between(p) })
 }
 
 /// Up to `n` moves inside a statement, stopping after the first that makes an event (`s_listen`), and past
