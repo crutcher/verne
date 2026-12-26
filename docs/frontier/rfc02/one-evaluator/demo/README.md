@@ -38,9 +38,9 @@ Two references to one row share a node in memory.
 
    Primitive numbers 0 through 12 select Add, Sub, Mul, Div, Mod, Pow,
    Max, Min, Xor, And, Or, Log and Cmp in that order.
-   Native numbers 0 through 6 select list indexing, map lookup, the first
-   type of a signature, text equality, a full prefix, name lookup and
-   a history without removals.
+   Native numbers 0 through 8 select list indexing, map lookup, the first
+   type of a signature, text equality, a full prefix, name lookup,
+   a history without removals, type equality and value equality.
 2. Each value is `0 n` for a natural, `1 i j` for a pair of values or
    `2 c i` for a closure with instruction `c` and saved value `i`.
 3. Each request is `fuel c i`. It runs instruction `c` on value `i`.
