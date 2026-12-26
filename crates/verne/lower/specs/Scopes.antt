@@ -25,7 +25,7 @@ from Rattle.ast.specs use bool as l_bool
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
-from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg
+from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa
 from Rattle.lower.specs.Desugar use tuple_count, short
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, where_m as c_where, ssa_ref as c_ssa_ref, top_ref as c_top_ref, path_ref as c_path_ref
@@ -281,6 +281,10 @@ pub data Error : Type 0 where
   -- (#1054): 1.14's "local variable name `x` conflicts with an existing argument from the same scope"
   -- ("global variable name …").
   arg_decl : Bool → List ℕ → Error
+  -- A form only the top level allows (#2353): in a function, 1.14's validation's "this syntax is only allowed
+  -- at top level" (`true`: a `module`, `struct` or `abstract type`); elsewhere below the top, its desugaring's
+  -- "`module` is only allowed at top level" (`false`).
+  top_only : Bool → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -553,63 +557,43 @@ jl_first (method f at ps b) = jl_first b
 jl_first (lambda self at ps b) = jl_first b
 jl_first kw_repeat = some repeated_kw
 jl_first (ffi_err k) = some (foreign_syntax k)
+jl_first module_block = some (top_only false)
 jl_first other = none
 
--- Whether a statement has an `&`.
-abbrev pub has_invalid : Core → Bool
-has_invalid (c_app f a) = has_invalid f || has_invalid a
-has_invalid (assign x sp v) = has_invalid v
-has_invalid (typed_decl x t) = has_invalid t
-has_invalid (scope k b) = has_invalid b
-has_invalid (let_in k x v b) = has_invalid v || has_invalid b
-has_invalid (loop_for l it b) = has_invalid it || has_invalid b
-has_invalid (c_seq a b) = has_invalid a || has_invalid b
-has_invalid (c_ssa_let x a b) = has_invalid a || has_invalid b
-has_invalid (c_where x a b) = has_invalid a || has_invalid b
-has_invalid (destructure p sp v) = has_invalid p || has_invalid v
-has_invalid (method f at ps b) = has_invalid b
-has_invalid (lambda self at ps b) = has_invalid b
-has_invalid invalid = true
-has_invalid other = false
+-- The first of 1.14's validation errors in a tree, in tree order (#405, #1867, #2353): an `&` anywhere
+-- (`&x`, address-of outside `ccall`); in a function's body (`in_fn`), a `const`, or a form only the top
+-- level allows (a `module`, `struct` or `abstract type`). Validation runs before desugaring, so these come
+-- before `jl_first`'s.
+abbrev pub valid_first : Bool → Core → Option Error
+valid_first in_fn (c_app f a) = or_else (valid_first in_fn f) (valid_first in_fn a)
+valid_first in_fn (assign x sp v) = valid_first in_fn v
+valid_first in_fn (typed_decl x t) = valid_first in_fn t
+valid_first in_fn (scope k b) = valid_first in_fn b
+valid_first in_fn (let_in k x v b) = or_else (valid_first in_fn v) (valid_first in_fn b)
+valid_first in_fn (loop_for l it b) = or_else (valid_first in_fn it) (valid_first in_fn b)
+valid_first in_fn (c_seq a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
+valid_first in_fn (c_ssa_let x a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
+valid_first in_fn (c_where x a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
+valid_first in_fn (destructure p sp v) = or_else (valid_first in_fn p) (valid_first in_fn v)
+valid_first in_fn (method f at ps b) = valid_first true b
+valid_first in_fn (lambda self at ps b) = valid_first true b
+valid_first in_fn invalid = some invalid_syntax
+valid_first in_fn (const_decl x) = cond in_fn (some const_function) none
+valid_first in_fn module_block = cond in_fn (some (top_only true)) none
+valid_first in_fn (struct_decl at t s m ns ts dc) = cond in_fn (some (top_only true)) none
+valid_first in_fn (type_decl t s) = cond in_fn (some (top_only true)) none
+valid_first in_fn other = none
 
--- Whether a tree declares a constant (#1867), in a function in it or not.
-abbrev pub has_const : Core → Bool
-has_const (c_app f a) = has_const f || has_const a
-has_const (assign x sp v) = has_const v
-has_const (typed_decl x t) = has_const t
-has_const (scope k b) = has_const b
-has_const (let_in k x v b) = has_const v || has_const b
-has_const (loop_for l it b) = has_const it || has_const b
-has_const (c_seq a b) = has_const a || has_const b
-has_const (c_ssa_let x a b) = has_const a || has_const b
-has_const (c_where x a b) = has_const a || has_const b
-has_const (destructure p sp v) = has_const p || has_const v
-has_const (method f at ps b) = has_const b
-has_const (lambda self at ps b) = has_const b
-has_const (const_decl x) = true
-has_const other = false
+-- Whether a statement is a `module` block itself (#2353): at top level, so no error; `run` opens a `module`'s,
+-- and lowering refuses a `baremodule`'s.
+abbrev pub top_module : Core → Bool
+top_module module_block = true
+top_module other = false
 
--- Whether a function in a tree declares a constant (#1867): 1.14's validation refuses it.
-abbrev pub fn_const : Core → Bool
-fn_const (c_app f a) = fn_const f || fn_const a
-fn_const (assign x sp v) = fn_const v
-fn_const (typed_decl x t) = fn_const t
-fn_const (scope k b) = fn_const b
-fn_const (let_in k x v b) = fn_const v || fn_const b
-fn_const (loop_for l it b) = fn_const it || fn_const b
-fn_const (c_seq a b) = fn_const a || fn_const b
-fn_const (c_ssa_let x a b) = fn_const a || fn_const b
-fn_const (c_where x a b) = fn_const a || fn_const b
-fn_const (destructure p sp v) = fn_const p || fn_const v
-fn_const (method f at ps b) = has_const b
-fn_const (lambda self at ps b) = has_const b
-fn_const other = false
-
--- The statement's first syntax error: an `&` anywhere, which JuliaLowering finds before all the
--- others (#405); then a `const` in a function, which its validation finds too (#1867); else
--- `jl_first`'s.
+-- The statement's first syntax error: none for a `module` block at top level; its validation's (#405,
+-- #1867, #2353); else desugaring's, `jl_first`'s.
 abbrev pub first_err : Core → Option Error
-first_err c = cond (has_invalid c) (some invalid_syntax) (cond (fn_const c) (some const_function) (jl_first c))
+first_err c = cond (top_module c) none (or_else (valid_first false c) (jl_first c))
 
 -- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
 -- ---- Definitions (#656)
@@ -947,6 +931,7 @@ res known env h (next_outer x) st = elim (lookup (outside env) x) [
 res known env h the_elem st = (r_elem, st)
 res known env h kw_repeat st = (r_bad, st)
 res known env h (ffi_err k) st = (r_bad, st)
+res known env h module_block st = (r_bad, st)
 res known env h invalid st = (r_bad, st)
 res known env h c_bad st = (r_bad, st)
 res known env h (fn_decl f) st = cond (at_top env) (r_fn_decl f, st) (r_bad, st)

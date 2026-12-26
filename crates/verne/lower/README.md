@@ -555,8 +555,8 @@ modules (#2353).
 **Constants (#1867).** Desugaring makes `const x = v` the value bound to `#const` (`const_ssa`, a name no
 program can write) around `const_decl x`; scope resolution resolves `x` as an assignment's target, so a
 local is 1.14's `unsupported `const` declaration on local variable`, and a `const` anywhere in a function
-is its validation's `unsupported `const` inside function` (`fn_const`, after `&` and before desugaring's
-errors); a global is `r_const x`, which `cmp` lowers to `declare_const x o` and `latestworld`, `o` the
+is its validation's `unsupported `const` inside function` (`valid_first`, in tree order with `&` and
+before desugaring's errors); a global is `r_const x`, which `cmp` lowers to `declare_const x o` and `latestworld`, `o` the
 operand bound to `#const` and the statement's value (`const_node`). `const x::T = v` (#2351) binds
 `Base.convert(T, v)` instead, `T` first (`top_ref`, JuliaLowering's `top`: `r_top`, called by `top_call`
 with its callee in the call; outside the refinement theorem too). `global const x = v` and `const global
@@ -758,8 +758,17 @@ decision, if it is kept, or else to the gaps, with its issue.
   opens to itself, is no marker, and with no user modules runs as before (`run_one-main`), so the M4
   agreement (`proofs/Front.antt`) holds for the statements it covers. The conformance programs
   `module_block.jl` and `module_globals.jl` agree with Julia 1.14.
-- **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every other
-  syntax error of its statement, as JuliaLowering does; a call whose keyword names repeat is marked
+- **Forms only the top level allows** (#2353): desugaring makes a `module` or `baremodule` block
+  `module_block`, its body unread. As the statement itself it is at top level (`top_module`: no error;
+  `run` opens a `module`'s, and a `baremodule`'s is refused). Below that, in a function's body, it, a
+  `struct` or an `abstract type` is 1.14's validation error "this syntax is only allowed at top level"
+  (`top_only true`); elsewhere a `module` is desugaring's "`module` is only allowed at top level" (`top_only
+  false`, `jl_first`). Validation's errors (`valid_first`: an `&` anywhere, a `const` or such a form in a
+  function) come first, in tree order, then desugaring's. The conformance programs `module_in_function.jl`,
+  `module_in_block.jl`, `struct_in_function.jl` and `module_in_function_order.jl` agree with Julia 1.14.
+- **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every syntax error
+  of its statement but validation's earlier ones (a `const` or a top-level-only form in a function before
+  it, #2353), as JuliaLowering does; a call whose keyword names repeat is marked
   but kept, so an `&` in it is still found. Four planted bugs were refused. 15 hand-picked programs
   agree with Julia 1.14 as runs and as scope errors, and `m5run` makes `print(&x)` now and then.
 - **Repeated keyword names** (#397): `entry_name`, `entries_from`, `kw_name_of`, `arg_names`,
