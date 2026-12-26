@@ -1,0 +1,144 @@
+#![targets("x86_64-linux")]
+
+use core::hint::black_box;
+use speed::{Machine, Site, Word, run};
+use stackless::{Input, Reason};
+use stackless::data as st;
+use std::os::linux;
+
+// CLOCK_PROCESS_CPUTIME_ID includes user and system CPU time.
+#[unconfined]
+fn nanos() -> u64 {
+    let mut bytes = [0u8; 16];
+    assert!(linux::clock_gettime(2, &mut bytes) == 0);
+    let [a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p] = bytes;
+    let secs = u64::from_le_bytes([a,b,c,d,e,f,g,h]);
+    let ns = u64::from_le_bytes([i,j,k,l,m,n,o,p]);
+    secs.wrapping_mul(1_000_000_000).wrapping_add(ns)
+}
+
+fn fresh(site: Site) -> Machine {
+    Machine { site, x: 123, y: 60, cell: None }
+}
+
+fn correct(op: Site, value: Option<Word>) -> bool {
+    match (op, value) {
+        (Site::GetField, Some(Word::Int(123))) => true,
+        (Site::Isa, Some(Word::Bool(true))) => true,
+        (Site::Egal, Some(Word::Bool(false))) => true,
+        (Site::Tuple, Some(Word::Pair(123, 60))) => true,
+        (Site::Bitcast, Some(Word::Unsigned(123))) => true,
+        (Site::TypeAssert, Some(Word::Int(123))) => true,
+        (Site::AndInt, Some(Word::Int(56))) => true,
+        (Site::TypeOf, Some(Word::IntType)) => true,
+        (Site::GetGlobal, Some(Word::IntType)) => true,
+        (Site::ApplyType, Some(Word::TupleType)) => true,
+        (Site::SmallIsa, Some(Word::Bool(true))) => true,
+        (Site::SmallEgal, Some(Word::Bool(false))) => true,
+        (Site::SmallTuple, Some(Word::Pair(123, 60))) => true,
+        (Site::SmallAnd, Some(Word::Int(56))) => true,
+        _ => false,
+    }
+}
+
+// Check the edges separately from the measured one-move budget.
+#[unconfined]
+fn boundaries() {
+    let mut s = fresh(Site::Egal);
+    assert!(matches!(run(&mut s, &[], 0), (0, Reason::Budget)));
+    assert!(matches!(run(&mut s, &[(1, Input::Quiet)], 1), (0, Reason::NotCovered)));
+    assert!(matches!(run(&mut s, &[(0, Input::Event(2))], 1), (0, Reason::NotCovered)));
+    assert!(s.cell.is_none());
+    s.x = u64::MAX;
+    s.y = u64::MAX;
+    assert!(matches!(run(&mut s, &[(0, Input::Quiet)], 2), (1, Reason::NotCovered)));
+    assert!(matches!(run(&mut s, &[], 1), (0, Reason::NotCovered)));
+    assert!(matches!(s.cell, Some(Word::Bool(true))));
+    let mut t = Machine { site: Site::AndInt, x: u64::MAX, y: 1 << 63, cell: None };
+    assert!(matches!(run(&mut t, &[], 1), (1, Reason::Budget)));
+    assert!(matches!(t.cell, Some(Word::Int(0x8000_0000_0000_0000))));
+}
+
+#[unconfined]
+fn batch(s: &mut Machine, op: Site, n: usize) -> u64 {
+    let start = nanos();
+    for _ in 0..n {
+        s.cell = None;
+        let (moves, reason) = run(black_box(&mut *s), &[], 1);
+        assert!(moves == 1 && matches!(reason, Reason::Budget));
+        assert!(correct(op, black_box(s.cell)));
+    }
+    nanos().wrapping_sub(start)
+}
+
+#[unconfined]
+fn measure(name: &str, op: Site) {
+    let mut s = fresh(op);
+    let _ = batch(&mut s, op, 10_000);
+    for i in 0..9 {
+        let elapsed = batch(&mut s, op, 1_000_000);
+        println!("compiled\t{}\t{}\t1000000\t{}", name, i, elapsed);
+    }
+}
+
+// Compare with the fixed image in this checkout. These two methods and
+// the loaded callee at PC 2 are the ones in the model of the compiled site.
+fn reference(and: bool) -> st::Machine {
+    use st::Word::{And, AndInt, Egal, Equal, Int};
+    let method = if and { st::Method::And } else { st::Method::Equal };
+    let f = st::Frame {
+        method, pc: 2, slots: vec![Some(if and { And } else { Equal }), Some(Int(123)), Some(Int(60))],
+        vals: vec![Some(if and { AndInt } else { Egal }), None, None],
+    };
+    st::Machine { deep: false, mode: st::Mode::Going, stack: vec![f], over: None }
+}
+
+#[unconfined]
+fn baseline(s: &mut st::Machine, and: bool, n: usize) -> u64 {
+    let start = nanos();
+    for _ in 0..n {
+        let fr = s.stack.first_mut().unwrap();
+        fr.pc = 2;
+        *fr.vals.get_mut(1).unwrap() = None;
+        let (moves, reason) = stackless::run(black_box(&mut *s), &[], 1);
+        assert!(moves == 1 && matches!(reason, Reason::Budget));
+        let f = s.stack.first().unwrap();
+        assert!(f.pc == 3);
+        let value = black_box(*f.vals.get(1).unwrap());
+        if and { assert!(matches!(value, Some(st::Word::Int(56)))); }
+        else { assert!(matches!(value, Some(st::Word::Bool(false)))); }
+    }
+    nanos().wrapping_sub(start)
+}
+
+#[unconfined]
+fn compare(name: &str, and: bool) {
+    let mut s = reference(and);
+    let _ = baseline(&mut s, and, 10_000);
+    for i in 0..9 {
+        let elapsed = baseline(&mut s, and, 1_000_000);
+        println!("stackless\t{}\t{}\t1000000\t{}", name, i, elapsed);
+    }
+}
+
+#[unconfined]
+fn main() {
+    boundaries();
+    println!("engine\tprimitive\tbatch\tmoves\tcpu_ns");
+    measure("getfield", Site::GetField);
+    measure("isa", Site::Isa);
+    measure("egal", Site::Egal);
+    measure("tuple", Site::Tuple);
+    measure("bitcast", Site::Bitcast);
+    measure("typeassert", Site::TypeAssert);
+    measure("and_int", Site::AndInt);
+    measure("typeof", Site::TypeOf);
+    measure("getglobal", Site::GetGlobal);
+    measure("apply_type", Site::ApplyType);
+    measure("small_isa", Site::SmallIsa);
+    measure("small_egal", Site::SmallEgal);
+    measure("small_tuple", Site::SmallTuple);
+    measure("small_and_int", Site::SmallAnd);
+    compare("egal", false);
+    compare("and_int", true);
+}
