@@ -18,7 +18,7 @@ export const HOSTS: Record<string, Record<string, string>> = {
   "crates/rattle/bench/tests/host": { "impl-Suite-for-Sleeps::run": "its benchmarks sleep" },
   "crates/rattle/fuzz": { host: "reads the clock, the arguments and files, and writes" },
   "crates/verne/cli": { interpret_deep: "starts a thread for its 1 GiB stack" },
-  "crates/verne/cli/verne": { home_tags: "reads the file system and HOME", "impl-Teller-for-Writes::tell": "writes the output as the program runs, and exits if a write fails", perform: "runs the program, which the binding writes" },
+  "crates/verne/cli/verne": { home_tags: "reads the file system and HOME", "impl-Teller-for-Writes::tell": "writes the output as the program runs, and exits if a write fails", perform: "runs the program, which the binding writes", serving: "reads each file the program includes (#2355)" },
   "tests/driver": { read_all: "reads standard input", write_all: "writes to standard output" },
 };
 
