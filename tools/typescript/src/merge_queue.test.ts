@@ -153,6 +153,17 @@ test("a PR's own commits skip what main has, by patch or by subject", () => {
   expect(cs.map(c => [c.sha, c.verdict])).toEqual([[landed, "in main? (subject)"], [mine, "pick"]]);
 });
 
+test("a PR's own commits skip a stale copy of a lower layer of the batch, by its subject", () => {
+  const { work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "pr");
+  const stale = commit("a.txt", "a\n", "layer one");  // the lower PR has since been rebased: its pick is another commit
+  const mine = commit("b.txt", "b\n", "layer two");
+  git(run, work, "push", "-q", "origin", "pr");
+  git(run, work, "fetch", "-q", "origin");
+  const cs = ownCommits(run, work, { base: "main", head: "pr" }, new Set(), new Set(["layer one"]));
+  expect(cs.map(c => [c.sha, c.verdict])).toEqual([[stale, "in a lower PR"], [mine, "pick"]]);
+});
+
 /** A GitHub that merges by fast-forwarding origin's main to the PR's branch (the tree is what counts). */
 function fakeHub(origin: string, work: string, prs: Map<number, PrInfo>, stacks: Stack[]): Hub & { calls: string[] } {
   const calls: string[] = [];

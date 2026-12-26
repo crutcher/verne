@@ -119,14 +119,17 @@ export function knownSubjects(run: Runner, cwd: string, ledger: string | null): 
   return s;
 }
 
-export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" }
+export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" | "in a lower PR" }
 
 /**
  * A PR's commits from its base to its head, each with whether to pick it: merge commits never; a commit
  * whose patch main already has (`git cherry`), or whose subject marks it as landed, is skipped. The base
- * is the merge base with main for a PR on main, else its base branch.
+ * is the merge base with main for a PR on main, else its base branch. A commit with the subject of one
+ * that `lower` holds, a lower layer's pick in the same batch, is that layer's: a branch that still carries
+ * the old copy of a layer its owner rebased below it (L2-B31: #2679 held #2672's layer 16 as it was
+ * before #2672's rebase) would otherwise pick it twice, and `land` would then stop on it.
  */
-export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>): OwnCommit[] {
+export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>, lower: Set<string> = new Set()): OwnCommit[] {
   const head = git(run, cwd, "rev-parse", `origin/${info.head}`);
   const base = info.base === "main" ? git(run, cwd, "merge-base", "origin/main", head) : git(run, cwd, "rev-parse", `origin/${info.base}`);
   const shas = git(run, cwd, "rev-list", "--reverse", `${base}..${head}`).split("\n").filter(Boolean);
@@ -136,6 +139,7 @@ export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" |
     if (parents > 1) return { sha, subject, verdict: "merge" as const };
     if (git(run, cwd, "cherry", "origin/main", sha, `${sha}~1`).startsWith("-")) return { sha, subject, verdict: "in main" as const };
     if (known.has(subject)) return { sha, subject, verdict: "in main? (subject)" as const };
+    if (lower.has(subject)) return { sha, subject, verdict: "in a lower PR" as const };
     return { sha, subject, verdict: "pick" as const };
   });
 }

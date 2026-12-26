@@ -13,7 +13,8 @@
  *     bun tools/typescript/src/merge_queue.ts unhold PR...                 # out of the batch: the label off
  *
  * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
- *   `pick`, `merge` (skipped), `in main` (git cherry), or `in main? (subject)` (main has a commit of that
+ *   `pick`, `merge` (skipped), `in main` (git cherry), `in a lower PR` (an earlier PR of the range picks a commit of
+ *   that subject: a stale copy of a layer below), or `in main? (subject)` (main has a commit of that
  *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed). The
  *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check, and their SHAs by author time and subject for
  *   precheck's stale ports, and holds each PR in the
@@ -80,9 +81,10 @@ const FRESH = join(STATE, "fresh.tsv");  // each passing fresh presubmit: time, 
 const run = spawnRunner;
 const out = (s: string) => console.log(s);
 
-function picksFor(pr: number, known: Set<string>, hub = ghHub(run, ROOT, REPO), verbose = false): string[] {
+function picksFor(pr: number, known: Set<string>, hub = ghHub(run, ROOT, REPO), verbose = false, lower: Set<string> = new Set()): string[] {
   const info = hub.pr(pr);
-  const cs = ownCommits(run, ROOT, info, known);
+  const cs = ownCommits(run, ROOT, info, known, lower);
+  for (const c of cs) if (c.verdict === "pick") lower.add(c.subject);
   if (verbose) {
     out(`== #${pr} base=${info.base} head=${info.head} draft=${info.draft}`);
     for (const c of cs) out(`   ${c.verdict.padEnd(18)} ${c.sha.slice(0, 8)} ${c.subject}`);
@@ -182,8 +184,9 @@ function main(argv: string[]): number {
     const known = knownSubjects(run, ROOT, LEDGER);
     if (record) ensureBatchLabel(run, ROOT, REPO);
     let failed = false;
+    const lower = new Set<string>();  // the subjects of the picks so far: a later PR's copy of one isn't its own
     for (const pr of prs) {
-      const picks = picksFor(pr, known, undefined, true);
+      const picks = picksFor(pr, known, undefined, true, lower);
       out(`PICK ${pr} ${picks.join(" ")}`);
       if (record) {
         mkdirSync(join(STATE, "picks"), { recursive: true });
