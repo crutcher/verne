@@ -66,7 +66,8 @@
  * Then each refused program gets its blockers: the refusal code Verne printed (`not supported by verne
  * yet [R3001]`, named by #2544's `tests/refusals/registry.tsv`), and, standing in until every refusal
  * has a code, the names Verne lacks (`x = (NAME)` doesn't run on the built binary) among the Base and
- * Core names the program reads and the functions it calls, those it writes bare. Each blocker's row in
+ * Core names the program reads and the functions it calls, those it writes bare, and the modules its
+ * `using` and `import` lines load that Verne can't (`load:Random`; `load:.` for its own modules). Each blocker's row in
  * `rank.tsv` counts the programs it blocks, those it alone blocks, its step in the greedy order that frees
  * the most programs at each step, and what has it **downstream** in the graph: the refused programs and
  * the functions Verne lacks that need it, through functions Verne lacks (a function Verne has is a leaf),
@@ -686,6 +687,74 @@ async function lacking(names: string[]): Promise<Set<string>> {
   return new Set(names.filter((n) => known.get(n) !== "ok"));
 }
 
+/**
+ * The modules a program's `using` and `import` statements load, each `KEYWORD PATH` (`using Random`,
+ * `import Base.Ryu`, `using .Mod`), a statement continued over lines (`import Base: a,` and its next
+ * line) read whole: `import Base: a, b` loads `Base`, `using A, B as C` loads `A` and `B`.
+ */
+export function loads(program: string): string[] {
+  const out = new Set<string>();
+  const lines = program.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*(using|import)\s+(.*)$/.exec(lines[i] ?? "");
+    if (m === null) continue;
+    let rest = (m[2] ?? "").replace(/#.*$/, "");
+    while (/[,:]\s*$/.test(rest) && i + 1 < lines.length) rest += ` ${(lines[++i] ?? "").replace(/#.*$/, "").trim()}`;
+    const colon = /(?<!\.):/.exec(rest);
+    const paths = colon !== null ? [rest.slice(0, colon.index)] : rest.split(",");
+    for (const p of paths) {
+      const path = (p.trim().split(/\s+as\s+/)[0] ?? "").trim().replace(/\.:.*$/, "");
+      if (/^\.*\w+(\.\w+)*$/.test(path)) out.add(`${m[1]} ${path}`);
+    }
+  }
+  return [...out];
+}
+
+/** A load's blocker: `load:` and the module's path (`load:Random`, `load:Base.Ryu`), or `load:.` for any of the program's own modules. */
+export const loadBlocker = (load: string) => {
+  const path = load.split(" ")[1] ?? "";
+  return `load:${path.startsWith(".") ? "." : path}`;
+};
+
+/**
+ * A blocker's issues, as `blockers.tsv` files them: a load's by its module's path or the nearest
+ * module above it that has a line (`load:Base.Ryu` by `load:Base`).
+ */
+export function filedIssues(filed: Map<string, string>, b: string): string {
+  if (filed.has(b) || !b.startsWith("load:")) return filed.get(b) ?? "";
+  for (let at = b; at.includes("."); ) {
+    at = at.slice(0, at.lastIndexOf("."));
+    if (filed.has(at)) return filed.get(at) ?? "";
+  }
+  return "";
+}
+
+/**
+ * Which `loads` the built Verne can't run, as the stand-in for a `using` or `import` refused without a
+ * code: each run alone (one of the program's own modules after an empty `module X end`). Remembered per
+ * binary, in `build/julia_tests/names/HASH.loads.tsv`.
+ */
+async function lackingLoads(all: string[]): Promise<Set<string>> {
+  const binary = createHash("sha256").update(readFileSync(BINARY)).digest("hex").slice(0, 16);
+  const dir = join(BUILD, "names");
+  mkdirSync(join(dir, "probes"), { recursive: true });
+  const kept = join(dir, `${binary}.loads.tsv`);
+  const known = new Map<string, string>();
+  if (existsSync(kept)) for (const l of readFileSync(kept, "utf8").split("\n")) if (l) known.set(l.split("\t")[0] ?? "", l.split("\t")[1] ?? "");
+  const todo = all.filter((l) => !known.has(l));
+  const got = await pool(todo, JOBS, async (l) => {
+    const [kw = "", path = ""] = l.split(" ");
+    const own = /^\.+(?:Main\.)?(\w+)/.exec(path)?.[1];
+    const text = own !== undefined ? `module ${own} end\n${kw} .${own}\n` : `${l}\n`;
+    const file = join(dir, "probes", `${createHash("sha256").update(text).digest("hex").slice(0, 16)}.jl`);
+    writeFileSync(file, text);
+    return (await runOne([BINARY], file, 30)).status;
+  });
+  todo.forEach((l, i) => known.set(l, got[i] ?? ""));
+  writeFileSync(kept, [...known].sort(([a], [b]) => byCodePoint(a, b)).map(([l, st]) => `${l}\t${st}\n`).join(""));
+  return new Set(all.filter((l) => known.get(l) !== "ok"));
+}
+
 /** The registry of refusal codes, when #2544's is there. */
 function registry(): Map<number, Refusal> {
   const at = join(ROOT, "tests", "refusals", "registry.tsv");
@@ -697,7 +766,8 @@ function registry(): Map<number, Refusal> {
  * printed one, or the name Verne stopped at (`lacks include`); the Base names it reads that Verne lacks
  * (`lacks`); and, by the call graph, the functions
  * it calls that Verne lacks, those it writes bare (`gcd`, not `Base.divgcd`, which lowering may call
- * for a form Verne runs its own way: `Base.literal_pow` for `x^2`).
+ * for a form Verne runs its own way: `Base.literal_pow` for `x^2`); and each module it loads by a
+ * `using` or `import` that Verne can't run (`loadLacks`, by `loads`), as `load:PATH`.
  */
 export function blockers(
   all: Extracted[],
@@ -705,6 +775,7 @@ export function blockers(
   codes: Map<number, Refusal>,
   lacks: Set<string>,
   calls: Graph = emptyGraph(),
+  loadLacks: Set<string> = new Set(),
 ): { blocked: Map<string, Set<string>>; unexplained: string[] } {
   const byId = new Map(all.map((x) => [x.id, x]));
   const refused = report.filter((v) => v.verdict === "refused" && byId.has(v.id));
@@ -721,6 +792,7 @@ export function blockers(
       const f = fnOf(calls, m);
       if (bare(f) && lacks.has(f)) bs.add(`name:${f}`);
     }
+    for (const l of loads(byId.get(v.id)?.program ?? "")) if (loadLacks.has(l)) bs.add(loadBlocker(l));
     if (bs.size === 0) unexplained.push(v.id);
     else blocked.set(v.id, bs);
   }
@@ -852,7 +924,7 @@ export async function main(argv: string[]): Promise<number> {
       const filed = parseBlockers(existsSync(blockersPath) ? readFileSync(blockersPath, "utf8") : "");
       const issues = (b: string) => {
         const code = /^R(\d+) /.exec(b);
-        return code ? (codes.get(Number(code[1]))?.issues ?? "") : (filed.get(b) ?? "");
+        return code ? (codes.get(Number(code[1]))?.issues ?? "") : filedIssues(filed, b);
       };
       const { graph, failed } = callGraph(all, report);
       const placed = order(graph);
@@ -861,7 +933,8 @@ export async function main(argv: string[]): Promise<number> {
       const names = new Set(all.filter((x) => refusedIds.has(x.id)).flatMap((x) => x.globals ?? []));
       for (const m of graph.calls.keys()) names.add(fnOf(graph, m));
       const lacks = await lacking([...names].sort(byCodePoint));
-      const { blocked, unexplained } = blockers(all, report, codes, lacks, graph);
+      const loadLacks = await lackingLoads([...new Set(all.filter((x) => refusedIds.has(x.id)).flatMap((x) => loads(x.program ?? "")))].sort(byCodePoint));
+      const { blocked, unexplained } = blockers(all, report, codes, lacks, graph, loadLacks);
       const down = downstream(graph, (f) => lacks.has(f), blocked);
       const rows = withDownstream(rank(blocked, issues), down, issues);
       writeFileSync(join(BUILD, "rank.tsv"), formatRank(rows));

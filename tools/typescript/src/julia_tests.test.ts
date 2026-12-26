@@ -13,9 +13,12 @@ import {
   blockers,
   bothPasses,
   formatPassing,
+  filedIssues,
   formatRank,
   inSetup,
   judge,
+  loadBlocker,
+  loads,
   MAX_OUTPUT,
   type Outcome,
   parseFiles,
@@ -503,6 +506,32 @@ test("today's blockers gain the lacking functions a refused program calls, writt
   expect(unexplained).toEqual(["t.jl:2"]);
   expect([...(blocked.get("t.jl:3") ?? [])]).toEqual(["R4 base.x"]);
   expect([bare("gcd"), bare("=="), bare("Base.divgcd"), bare("Base.:(==)"), bare("Base.Math.sin_kernel")]).toEqual([true, true, false, false, false]);
+});
+
+test("a program's loads are its `using` and `import` lines' modules, a continued line read whole", () => {
+  const program = "import Base: checked_abs,\n    checked_neg # a note\nusing Random, Sockets\nusing .Main.Helper\nimport Base.Ryu\nimport Base.:+\nimport .Mod: x as y\nx = 1";
+  expect(loads(program)).toEqual(["import Base", "using Random", "using Sockets", "using .Main.Helper", "import Base.Ryu", "import .Mod"]);
+  expect(loads(program).map(loadBlocker)).toEqual(["load:Base", "load:Random", "load:Sockets", "load:.", "load:Base.Ryu", "load:."]);
+});
+
+test("a load blocker's issues are its module's line in blockers.tsv, or the nearest module above it that has one", () => {
+  const filed = new Map([
+    ["load:Base", "#2354"],
+    ["load:Base.Ryu.Deep", "#9"],
+    ["name:x", "#1"],
+  ]);
+  expect(["load:Base.Ryu", "load:Base.Ryu.Deep.More", "load:Random", "name:x", "name:x.y"].map((b) => filedIssues(filed, b))).toEqual(["#2354", "#9", "", "#1", ""]);
+});
+
+test("a refused program is blocked by each module it loads that Verne can't", () => {
+  const all: Extracted[] = [
+    { id: "t.jl:1", path: "t.jl", line: 1, kind: "test", program: "using Random\nusing Base.Ryu\nx", globals: [] },
+    { id: "t.jl:2", path: "t.jl", line: 2, kind: "test", program: "using Test\ny", globals: [] },
+  ];
+  const report: Verdict[] = ["t.jl:1", "t.jl:2"].map((id) => ({ id, verdict: "refused", detail: "(unnamed)", hash: "" }));
+  const { blocked, unexplained } = blockers(all, report, new Map(), new Set(), emptyGraph(), new Set(["using Random", "using Base.Ryu"]));
+  expect([...(blocked.get("t.jl:1") ?? [])]).toEqual(["load:Random", "load:Base.Ryu"]);
+  expect(unexplained).toEqual(["t.jl:2"]);
 });
 
 test("rows gain downstream counts, and blockers only the graph finds; issues group blockers", () => {

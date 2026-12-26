@@ -65,7 +65,9 @@ From it, under `build/julia_tests/`:
 Then it gives each refused program its blockers. One is the refusal code Verne printed (`[R3001]`, named
 by #2544's `tests/refusals/registry.tsv`). Until every refusal has a code, a stand-in is used too: the
 names Verne lacks (`x = (NAME)` doesn't run) among the Base and Core names the program reads and the
-functions it calls. Each blocker's row in `rank.tsv` counts:
+functions it calls, and the modules its `using` and `import` lines load that Verne can't (the line run
+alone fails), as `load:PATH` (`load:Random`, `load:Base.Ryu`; `load:.` for the program's own modules).
+Each blocker's row in `rank.tsv` counts:
 - the programs it blocks;
 - those it alone blocks;
 - its step in the greedy order, which frees the most programs at each step;
