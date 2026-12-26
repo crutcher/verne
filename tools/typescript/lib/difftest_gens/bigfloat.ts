@@ -95,6 +95,69 @@ export function genFloatText(c: Choices): bigint {
   return bytesInt(out);
 }
 
+const INT_SPACES = [" ", "\t", "\n", "\u00a0", "\u0085", "\u1680", "\u2000", "\u2028", "\u3000", "\u202f"].map(utf8);
+const INT_SIGNS = ["", "", "-", "+"].map(ascii);
+const INT_PREFIXES = ["", "", "", "0x", "0o", "0b", "0X", "0B", "0"].map(ascii);
+const INT_BASES = [10n, 10n, 16n, 2n, 8n, 36n, 62n];
+const INT_WIDTHS = [7n, 8n, 15n, 16n, 31n, 32n, 63n, 64n, 127n, 128n];
+const BOOL_WORDS = ["true", "false", "tru", "TRUE", "truee", "0", "1", "01", "0x1", "2"].map(ascii);
+
+/** `n` in `base` with Julia's digits (`0`-`9`, then `a`-`z` up to base 36, `A`-`Z` and `a`-`z` past it), letters in either case up to 36 when `upper`. */
+function intDigits(n: bigint, base: bigint, upper: boolean): number[] {
+  const out: number[] = [];
+  do {
+    const d = Number(n % base);
+    out.push(d < 10 ? 48 + d : base <= 36n ? (upper ? 55 : 87) + d : d < 36 ? 55 + d : 61 + d);
+    n /= base;
+  } while (n > 0n);
+  return out.reverse();
+}
+
+/**
+ * Text for `parse(T, text; base)` of an integer or `Bool` (#2002): spaces (Unicode ones too), a sign,
+ * spaces, a prefix (`0x`, `0o`, `0b`, upper case too), then the digits of a number in a base, small,
+ * near a width's limit or of any size up to 130 bits, then spaces; or one of `Bool`'s words. Sometimes
+ * a byte is replaced with any byte.
+ */
+export function genIntText(c: Choices): bigint {
+  const out: number[] = [];
+  for (let i = c.draw(2) === 0n ? c.draw(2) : 0n; i > 0n; i--) out.push(...at(INT_SPACES, c.draw(INT_SPACES.length - 1)));
+  if (c.draw(6) === 0n) out.push(...at(BOOL_WORDS, c.draw(BOOL_WORDS.length - 1)));
+  else {
+    out.push(...at(INT_SIGNS, c.draw(3)));
+    if (c.draw(5) === 0n) out.push(...at(INT_SPACES, c.draw(INT_SPACES.length - 1)));
+    out.push(...at(INT_PREFIXES, c.draw(INT_PREFIXES.length - 1)));
+    const k = c.draw(2);
+    let n: bigint;
+    if (k === 0n) n = c.draw(300);
+    else if (k === 1n) n = (1n << at(INT_WIDTHS, c.draw(INT_WIDTHS.length - 1))) - 2n + c.draw(3);
+    else n = c.draw((1n << c.draw(130)) - 1n);
+    const base = c.draw(3) === 0n ? 2n + c.draw(60) : at(INT_BASES, c.draw(INT_BASES.length - 1));
+    if (c.draw(8) !== 0n) out.push(...intDigits(n, base, c.draw(1) === 1n));
+  }
+  for (let i = c.draw(2) === 0n ? c.draw(2) : 0n; i > 0n; i--) out.push(...at(INT_SPACES, c.draw(INT_SPACES.length - 1)));
+  if (out.length > 0 && c.draw(7) === 0n) {
+    const i = c.draw(out.length - 1);
+    out[Number(i < 0n ? BigInt(out.length) + i : i)] = Number(c.draw(255));
+  }
+  return bytesInt(out);
+}
+
+/** Whether the type is signed: 0 or 1. */
+export const genIntSigned = (c: Choices): bigint => c.draw(1);
+
+/** A width of Julia's integer types, or 1 for `Bool`. */
+export const genIntBits = (c: Choices): bigint => at([1n, 8n, 16n, 32n, 64n, 128n], c.draw(5));
+
+/** A base for `parse`: none (0) half the time, else 2 to 62, or rarely 1 or 63, which Julia refuses. */
+export function genIntBase(c: Choices): bigint {
+  const k = c.draw(15);
+  if (k < 8n) return 0n;
+  if (k === 8n) return 1n + 62n * c.draw(1);
+  if (k === 9n) return 2n + c.draw(60);
+  return at([2n, 8n, 10n, 16n, 36n, 62n], k - 10n);
+}
+
 /**
  * A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's exact and
  * far paths meet), or near MPFR's exponent range of ±(2^62 - 1).
@@ -181,6 +244,10 @@ export const GENERATORS: Record<string, Generator> = {
   strprecision: genStrPrecision,
   strexp: genStrExp,
   floattext: genFloatText,
+  inttext: genIntText,
+  intsigned: genIntSigned,
+  intbits: genIntBits,
+  intbase: genIntBase,
 };
 
 export const CRATE: Crate = {
@@ -206,6 +273,7 @@ export const CRATE: Crate = {
     dec: ["int", "decexp", "precision", "bfmode"],
     decz: ["int", "bigdecexp", "precision", "bfmode"],
     parse: ["floattext", "precision", "bfmode"],
+    intparse: ["inttext", "intsigned", "intbits", "intbase"],
     sci: ["int", "precision", "bfexp", "precision"],
     str: ["strint", "strprecision", "strexp"],
     toint: ["int", "precision", "bfexp", "bfmode"],

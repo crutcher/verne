@@ -31,6 +31,12 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   - `sin a pa ka p mode` and `cos a pa ka p mode` (#1449): sin x and cos x, as `mpfr_sin` and `mpfr_cos`, with 12 rounds; `none` for an x of exponent above 2^12 or below -2^14, for now.
   - `tan a pa ka p mode` (#1449): tan x, as `mpfr_tan`, with 12 rounds; `none` for an x of exponent above 2^12 or below -2^14, for now.
   - `add`, `sub`, `div`: `a pa ka b pb kb p mode`
+  - `intparse t signed bits base` (#2002): `numtext`'s `parse(T, text; base)`, the text being `t`'s
+    bytes (the most significant first), for the integer type of `bits` bits (8 to 128), signed unless
+    `signed` is 0, or `Bool` for a width of 1; base 0 is none. The value in signed hex, `true` or
+    `false`, or the error's kind (`empty`, `premature`, `overflow`, `extra`, `boolempty`, `boolblank`,
+    `notbool`, or `digit_B_C` with the base and the first byte of the character Julia shows, in
+    decimal); `error` for a width or base Julia has no type or method for.
 - **Output:** one line for each operation: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for
   `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0 or of 2^62 and past
   (what `BigFloat`'s `requires` allow), or a shift or decimal exponent that doesn't fit a signed word;

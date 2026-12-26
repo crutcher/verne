@@ -1,0 +1,284 @@
+//! Integers and `Bool` read from text as Julia 1.14.0-rc1's `parse` and `tryparse` read them (#2002):
+//! `read_int` is `parse(T, text; base)` for an integer type of 8 to 128 bits, and `read_bool` is
+//! `parse(Bool, text; base)`, each the value or the error Julia throws, as data
+//! (`specs/Ints.antt`). Each helper is one of the spec's functions.
+
+use crate::{at, c_space, wide_space, stripped_end, IntError};
+
+ghost { use Rattle.numtext.specs.Ints as is };
+ghost { from native.List use take, drop, length };
+
+/// `is.space_at`: the length of the space character that starts at `i`, or 0.
+fn space_at(s: &[u8], i: usize) -> usize
+    ensures { result ≡ is.space_at s.now i }
+{
+    if i >= s.len() {
+        return 0;
+    }
+    let a = at(s, i);
+    if c_space(a) {
+        return 1;
+    }
+    let b = at(s, i + 1);
+    if (a == 194) & ((b == 133) | (b == 160)) {
+        return 2;
+    }
+    if wide_space(a, b, at(s, i + 2)) {
+        return 3;
+    }
+    0
+}
+
+/// `is.skip`: where the spaces from `i` end (`Base.skipspace`).
+fn skip(s: &[u8], i: usize) -> usize
+    ensures { result ≡ is.skip s.now i }
+    ensures bound { (i ≤ result) × ((result ≡ i) ⊎ (result ≤ length s.now)) }
+{
+    let mut j = i;
+    loop {
+        let k = space_at(s, j);
+        if k == 0 {
+            return j;
+        }
+        j += k;
+    }
+}
+
+/// `is.digit_value`: a byte's value as a digit in `base`, or 255.
+fn digit_value(base: u64, b: u64) -> u64
+    ensures { result ≡ is.digit_value base b }
+{
+    if (48 <= b) & (b <= 57) {
+        return b - 48;
+    }
+    if (65 <= b) & (b <= 90) {
+        return b - 55;
+    }
+    if (97 <= b) & (b <= 122) {
+        if base <= 36 {
+            return b - 87;
+        }
+        return b - 61;
+    }
+    255
+}
+
+/// `is.digits_read base lim 0`: the digits' value, or `None` at a byte that isn't a digit or once the
+/// value passes `lim`.
+fn digits_read(s: &[u8], base: u64, lim: u128) -> Option<u128>
+    ensures { result ≡ is.digits_read base lim 0 s.now }
+{
+    let mut acc: u128 = 0;
+    for &b in s {
+        let d = digit_value(base, b as u64);
+        if d >= base {
+            return None;
+        }
+        let next = match acc.checked_mul(base as u128) {
+            Some(m) => m.checked_add(d as u128),
+            None => None,
+        };
+        match next {
+            Some(n) => {
+                if n > lim {
+                    return None;
+                }
+                acc = n;
+            }
+            None => return None,
+        }
+    }
+    Some(acc)
+}
+
+/// `is.digit_count`: how many digits the bytes begin with.
+fn digit_count(s: &[u8], base: u64) -> usize
+    ensures { result ≡ is.digit_count base s.now }
+    ensures bound { result ≤ length s.now }
+{
+    let mut n = 0;
+    for &b in s {
+        if digit_value(base, b as u64) >= base {
+            return n;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// `is.limit`: the largest magnitude a value of `bits` bits may have.
+fn limit(signed: bool, bits: u32, neg: bool) -> u128
+    requires { (1 ≤ bits) × (bits ≤ 128) }
+    ensures { result ≡ is.limit signed bits neg }
+{
+    if signed {
+        let m = (1u128 << (bits - 1)) - 1;
+        if neg {
+            return m + 1;
+        }
+        return m;
+    }
+    if bits == 128 {
+        return 340282366920938463463374607431768211455;
+    }
+    (1u128 << bits) - 1
+}
+
+/// `is.after_sign`: the index after the leading spaces, a sign the type reads, and its spaces.
+fn after_sign(s: &[u8], signed: bool) -> usize
+    ensures { result ≡ is.after_sign signed s.now }
+{
+    let i = skip(s, 0);
+    let c = at(s, i);
+    if signed & ((c == 45) | (c == 43)) {
+        return skip(s, i + 1);
+    }
+    i
+}
+
+/// `is.base_of`: the base the digits are read in.
+fn base_of(s: &[u8], a: usize, base: u64) -> u64
+    requires { a ≤ length s.now }
+    ensures { result ≡ is.base_of_at s.now a base }
+{
+    if base != 0 {
+        return base;
+    }
+    if (a + 2 <= s.len()) & (at(s, a) == 48) {
+        let c = at(s, a + 1);
+        if c == 98 {
+            return 2;
+        }
+        if c == 111 {
+            return 8;
+        }
+        if c == 120 {
+            return 16;
+        }
+    }
+    10
+}
+
+/// `is.digit_error`: why the digits from `d` don't read.
+fn digit_error(s: &[u8], d: usize, base: u64, lim: u128) -> IntError
+    requires { d ≤ length s.now }
+    ensures { result ≡ is.digit_error s.now d base lim }
+{
+    let (_, rest) = s.split_at(d);
+    let k = stripped_end(rest);
+    let (ds, _) = rest.split_at(k);
+    let p = digit_count(ds, base);
+    let (head, _) = rest.split_at(p);
+    if p > 0 {
+        if let None = digits_read(head, base, lim) {
+            return IntError::Overflow;
+        }
+        if space_at(s, d + p) != 0 {
+            return IntError::Extra;
+        }
+    }
+    IntError::Digit(base, d + p)
+}
+
+/// Julia's `parse(T, text; base)` for an integer type `T` of `bits` bits, signed or not, with `base` 0
+/// when none is given (`is.read_int`): the sign and the magnitude, or the error Julia throws.
+/// `tryparse` gives `nothing` for every error.
+pub fn read_int(s: &[u8], signed: bool, bits: u32, base: u64) -> Result<(bool, u128), IntError>
+    requires { (1 ≤ bits) × (bits ≤ 128) × (base ≤ 62) × (base ≢ 1) }
+    ensures { result ≡ is.read_int signed bits base s.now }
+{
+    let a = after_sign(s, signed);
+    if a >= s.len() {
+        return Err(IntError::Empty);
+    }
+    let i = skip(s, 0);
+    let neg = signed & (at(s, i) == 45);
+    let b = base_of(s, a, base);
+    let mut d = a;
+    if (base == 0) & (b != 10) {
+        if s.len() <= a + 2 {
+            return Err(IntError::Premature);
+        }
+        d = a + 2;
+    }
+    let lim = limit(signed, bits, neg);
+    let (_, rest) = s.split_at(d);
+    let k = stripped_end(rest);
+    let (ds, _) = rest.split_at(k);
+    if k > 0 {
+        if let Some(v) = digits_read(ds, b, lim) {
+            return Ok((neg, v));
+        }
+    }
+    Err(digit_error(s, d, b, lim))
+}
+
+/// `is.word_at`: whether the text, from `i`, begins with `w`.
+fn word_at(s: &[u8], i: usize, w: &[u8]) -> bool
+    requires { i ≤ length s.now }
+    ensures { result ≡ is.word_at s.now i w.now }
+{
+    let mut j = i;
+    for &c in w {
+        if at(s, j) != c as u64 {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// `is.spaced_word`: whether the text is `w` with spaces around it.
+fn spaced_word(s: &[u8], w: &[u8]) -> bool
+    ensures { result ≡ is.spaced_word s.now w.now }
+{
+    let i = skip(s, 0);
+    if !word_at(s, i, w) {
+        return false;
+    }
+    skip(s, i + w.len()) == s.len()
+}
+
+/// `is.bool_fail`: only spaces, or anything else.
+fn bool_fail(s: &[u8]) -> IntError
+    ensures { result ≡ is.bool_fail s.now }
+{
+    if skip(s, 0) == s.len() {
+        return IntError::BoolBlank;
+    }
+    IntError::NotBool
+}
+
+/// Julia's `parse(Bool, text; base)`, with `base` 0 when none is given (`is.read_bool`): a lone `0` or
+/// `1`; text that begins with a digit, read as `UInt8`, if it is 0 or 1; or `true` or `false` with
+/// spaces around it. Else the error Julia throws; `tryparse` gives `nothing` for every error.
+pub fn read_bool(s: &[u8], base: u64) -> Result<bool, IntError>
+    requires { (base ≤ 62) × (base ≢ 1) }
+    ensures { result ≡ is.read_bool base s.now }
+{
+    if s.len() == 0 {
+        return Err(IntError::BoolEmpty);
+    }
+    let c = at(s, 0);
+    if (48 <= c) & (c <= 57) {
+        if (s.len() == 1) & (c <= 49) {
+            return Ok(c == 49);
+        }
+        if let Ok((_, v)) = read_int(s, false, 8, base) {
+            if v == 1 {
+                return Ok(true);
+            }
+            if v == 0 {
+                return Ok(false);
+            }
+        }
+        return Err(bool_fail(s));
+    }
+    if spaced_word(s, b"true") {
+        return Ok(true);
+    }
+    if spaced_word(s, b"false") {
+        return Ok(false);
+    }
+    Err(bool_fail(s))
+}
