@@ -6,17 +6,19 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length, take
+from native.List use get_elem?, get_or, length, take
 from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-from Rattle.base.specs use TyRef, Value, Outcome, ok, thrown, unsupported, refused, typ, ty_a, ty_g, symbol, type_error_in, Exception, OpenKind, var_k, data_k, union_k, typeeq_k, all_k
+from Rattle.base.specs use TyRef, Value, Outcome, ok, thrown, unsupported, refused, typ, ty_a, ty_g, symbol, type_error_in, Exception,
+    error_exception, tuple, to_list, nothing, OpenKind, var_k, data_k, union_k, typeeq_k, all_k
 from Rattle.types.types use Node, Decl, Bottom, Nominal, Param, Ty, gstore-GNode, Closed, Free, All, structs-TypeName, templates-Instance, Found, Misfit,
     Unmade, builtins-COUNT, builtins-UNIONALL, builtins-UNION, builtins-ANYTYPE, builtins-DATATYPE, builtins-TYPEEQ, builtins-TYPEVAR, gsettle-Settle,
-    GUnion, GTuple, GVararg, App, GTypeOf
+    GUnion, GTuple, GVararg, App, GTypeOf, named-Named, NamedOk, NamedMisfit, NamedRepeated, NamedLengths, NamedNotData, NamedUnmade
 from Rattle.types.specs use intern
+from Rattle.types.specs.Typeof use type_value
 from Rattle.types.specs.Show use show_type
 from Rattle.types.specs.GStore use put_g
 use Rattle.types.specs.GStore as sg
@@ -25,6 +27,7 @@ use Rattle.types.specs.GShow as sh
 use Rattle.types.specs.GSettle as sgs
 use Rattle.types.specs.GUnion as gu
 use Rattle.types.specs.Structs as st
+use Rattle.types.specs.Named as snm
 from Rattle.facts.specs.Lemmas.State use Step, step_value, done, stop
 from Rattle.eval.specs.Process use Defs, BindingKind, declared
 from Rattle.dispatch.types use Entry
@@ -296,12 +299,79 @@ instanced k args (r, (s, dls, g)) ds =
     | Misfit i ↦ (thrown (misfit_error ds1 k i args), ds1)
     | Unmade ↦ (thrown (refused 3022), ds1) ]
 
+-- ---- `NamedTuple{names, T}` (#2044, layer 3)
+
+-- The handle `NamedTuple`'s value carries: its wrapper isn't in the open store (`params.rt` says why).
+abbrev pub NAMED_HEAD : ℕ
+NAMED_HEAD = 4294967295
+
+abbrev pub named_head : Value
+named_head = typ (ty_g NAMED_HEAD all_k false) (bytes "NamedTuple")
+
+-- A type Base and Core name (#655, #2044): a Stage A type (`type_value`), or `NamedTuple`'s wrapper.
+abbrev pub base_type : List ℕ → Option Value
+base_type n = elim (type_value n) [
+  | some t ↦ some (typ (ty_a t.0) t.1)
+  | none ↦ cond (same n (bytes "NamedTuple")) (some named_head) none ]
+
+-- The symbols up to the first value that isn't one, after `acc`, and that value.
+abbrev pub sym_prefix : List Value → List (List ℕ) → List (List ℕ) × Option Value
+sym_prefix [] acc = (acc, none)
+sym_prefix (symbol x ∷ vs) acc = sym_prefix vs (acc ++ (x ∷ []))
+sym_prefix (v ∷ vs) acc = (acc, some v)
+
+abbrev pub bad_name : Option Value → Option Exception
+bad_name (some x) = some (type_error_in (bytes "NamedTuple") (bytes "name") (bytes "Symbol") x)
+bad_name none = none
+
+-- The names read, and Julia 1.14's `TypeError` for the first that isn't a symbol, or for names that
+-- aren't a tuple.
+abbrev pub names_read : Value → List (List ℕ) × Option Exception
+names_read (tuple xs) = ((sym_prefix (to_list xs) []).0, bad_name (sym_prefix (to_list xs) []).1)
+names_read v = ([], some (type_error_in (bytes "NamedTuple") (bytes "names") (bytes "Tuple") v))
+
+abbrev pub repeated_error : List (List ℕ) → ℕ → Exception
+repeated_error ns i = error_exception (bytes "duplicate field name in NamedTuple: \"" ++ get_or ns i [] ++ bytes "\" is not unique")
+
+abbrev pub or_bad : Option Exception → Exception → Exception
+or_bad (some b) e = b
+or_bad none e = e
+
+-- Julia 1.14's error for what `instantiate_named` gave: rc1 checks `T`'s bound, then each name, then `T`.
+abbrev pub named_error : named-Named → List (List ℕ) → Value → Option Exception → Exception
+named_error (NamedMisfit i) ns x bad = type_error_in (bytes "NamedTuple") (bytes "T") (bytes "T<:Tuple") x
+named_error (NamedRepeated i) ns x bad = repeated_error ns i
+named_error NamedLengths ns x bad = or_bad bad (error_exception (bytes "NamedTuple names and field types must have matching lengths"))
+named_error NamedNotData ns x bad = or_bad bad (error_exception (bytes "NamedTuple field type must be a tuple datatype"))
+named_error r ns x bad = or_bad bad (refused 3027)
+
+-- The declaration made, if the names were all read.
+abbrev pub named_ok : named-Named → Option Exception → Option ℕ
+named_ok (NamedOk dl) none = some dl
+named_ok r bad = none
+
+abbrev pub named_made : named-Named → List (List ℕ) → Value → Option Exception → Defs → Outcome × Defs
+named_made r ns x bad ds = elim (named_ok r bad) [ | some dl ↦ found dl ds | none ↦ (thrown (named_error r ns x bad), ds) ]
+
+abbrev pub with_decls : List Node → List Decl → Defs → Defs
+with_decls s dls ds = record { store = s; decls = dls; table = Defs.table ds; world = Defs.world ds; g = Defs.g ds;
+  tvars = Defs.tvars ds; names = Defs.names ds; wrappers = Defs.wrappers ds }
+
+abbrev pub apply_named : Value → Value → Defs → Outcome × Defs
+apply_named n x ds = elim (a_handle x) [
+  | some t ↦
+      let r = snm.instantiate_named (Defs.store ds) (Defs.decls ds) (names_read n).0 t in
+      named_made r.0 (names_read n).0 x (names_read n).1 (with_decls r.1 r.2 ds)
+  | none ↦ (thrown (refused 3026), ds) ]
+
 abbrev pub apply_param : ℕ → List Value → Defs → Outcome × Defs
-apply_param h args ds = elim (st.name_of (Defs.wrappers ds) h 0) [
-  | some k ↦ elim (stage_params args []) [
-      | some ps ↦ instanced k args (st.instantiate_struct FUEL [] (Defs.names ds) k ps (Defs.store ds, Defs.decls ds, Defs.g ds)) ds
-      | none ↦ (thrown (refused 3021), ds) ]
-  | none ↦ (thrown (refused 3020), ds) ]
+apply_param h args ds = cond (eqb h NAMED_HEAD)
+  (cond (eqb (length args) 2) (apply_named (get_or args 0 nothing) (get_or args 1 nothing) ds) (thrown (refused 3025), ds))
+  (elim (st.name_of (Defs.wrappers ds) h 0) [
+    | some k ↦ elim (stage_params args []) [
+        | some ps ↦ instanced k args (st.instantiate_struct FUEL [] (Defs.names ds) k ps (Defs.store ds, Defs.decls ds, Defs.g ds)) ds
+        | none ↦ (thrown (refused 3021), ds) ]
+    | none ↦ (thrown (refused 3020), ds) ])
 
 -- ---- `typeof` of an open type
 
