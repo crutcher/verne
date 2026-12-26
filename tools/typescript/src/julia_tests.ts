@@ -190,7 +190,8 @@ function shapes(root: string, files: string[]): FileShape[] {
 function extractAll(commit: string, files: string[]): Extracted[] {
   const root = tree(commit);
   const source = `Julia ${referenceJulia()} (${commit.slice(0, 10)})`;
-  return shapes(root, files).flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source)));
+  // Programs are written to `build/julia_tests/programs/`, beside the tree's `src/COMMIT`.
+  return shapes(root, files).flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`)));
 }
 
 // ---- survey
@@ -282,14 +283,21 @@ const fileName = (id: string) => `${id.replace(/[/:#]/g, "_")}.jl`;
 const shown = (o: Outcome, path: string) =>
   normalize(Buffer.from(`${o.status}\n${o.stdout}`, "utf8").toString("latin1"), ["paths"], { path, home: homedir() });
 
-/** Whether Verne's outcome agrees with Julia's, for a program of kind `kind` (`test` or `throws`). */
-export function judge(kind: string, julia: Outcome, verne: Outcome, path: string): Omit<Verdict, "id" | "hash"> {
+/**
+ * Whether Verne's outcome agrees with Julia's, for a program of kind `kind` (`test` or `throws`).
+ * `lacks(NAME)` says whether NAME is one of Base's or Core's that the program reads, or a macro's: Verne
+ * stopping at `UndefVarError` for one (`include`, `@test`), where Julia doesn't, lacks it, a refusal
+ * (`lacks include`), not a difference.
+ */
+export function judge(kind: string, julia: Outcome, verne: Outcome, path: string, lacks: (name: string) => boolean = () => false): Omit<Verdict, "id" | "hash"> {
   if (julia.timedOut) return { verdict: "julia_error", detail: "timeout" };
   if (kind === "test" && julia.status !== "ok") return { verdict: "julia_error", detail: julia.status };
   if (kind === "throws" && julia.status === "ok") return { verdict: "no_throw", detail: "" };
   if (verne.timedOut) return { verdict: "timeout", detail: "" };
   const refusal = /not supported by verne yet:? ?(.*)$/.exec(verne.status);
   if (refusal) return { verdict: "refused", detail: refusal[1] || "(unnamed)" };
+  const undefined_ = /^UndefVarError: `([^`]+)` not defined/.exec(verne.status);
+  if (undefined_ && lacks(undefined_[1] ?? "") && julia.status !== verne.status) return { verdict: "refused", detail: `lacks ${undefined_[1]}` };
   const why = agree(shown(julia, path), shown(verne, path), ["float"], path, []);
   return why === null ? { verdict: "agree", detail: "" } : { verdict: "differ", detail: `${verne.status} | ${why.split("\n")[0]}` };
 }
@@ -332,8 +340,9 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
       expected = await runOne(julia, path, 300);
       if (!expected.timedOut) writeFileSync(kept, JSON.stringify(expected));
     }
-    const recursion = judge(x.kind, expected, await runOne([BINARY], path, 60), path);
-    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path) : recursion;
+    const lacks = (n: string) => n.startsWith("@") || (x.globals ?? []).includes(n);
+    const recursion = judge(x.kind, expected, await runOne([BINARY], path, 60), path, lacks);
+    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path, lacks) : recursion;
     return { id: x.id, hash, ...withKnown(bothPasses(recursion, machine), known.get(x.id)) };
   });
 }
@@ -542,7 +551,8 @@ function registry(): Map<number, Refusal> {
 
 /**
  * Each refused program of the last run's report, with its blockers: its refusal's code, where Verne
- * printed one; the Base names it reads that Verne lacks (`lacks`); and, by the call graph, the functions
+ * printed one, or the name Verne stopped at (`lacks include`); the Base names it reads that Verne lacks
+ * (`lacks`); and, by the call graph, the functions
  * it calls that Verne lacks, those it writes bare (`gcd`, not `Base.divgcd`, which lowering may call
  * for a form Verne runs its own way: `Base.literal_pow` for `x^2`).
  */
@@ -561,6 +571,8 @@ export function blockers(
     const bs = new Set<string>();
     const code = refusalCode(v.detail);
     if (code !== null) bs.add(`R${code} ${codes.get(code)?.name ?? "(unregistered)"}`);
+    const lack = /^lacks (.+)$/.exec(v.detail);
+    if (lack) bs.add(`name:${lack[1]}`);
     for (const n of byId.get(v.id)?.globals ?? []) if (lacks.has(n)) bs.add(`name:${n}`);
     for (const m of calls.direct.get(v.id) ?? []) {
       const f = fnOf(calls, m);

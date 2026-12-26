@@ -19,6 +19,11 @@ says how the setup is picked.
   longer extracted, or is extracted otherwise; `julia_tests.ts run --update` adds the programs that
   agree. A program leaves the set only by hand, with the reason in the commit. The full presubmit runs
   `check`, after the `verne` binary is built.
+- A test whose names come from a helper file that its test file `include`s (`testhelpers/OffsetArrays.jl`)
+  loads that file from the exported tree, `include("../src/COMMIT/test/testhelpers/…")`. Verne lacks
+  `include` (#2355), so these programs are refused for now, as `lacks include`.
+- Verne stopping at `UndefVarError` for a Base or Core name the program reads (or a macro's), where
+  Julia doesn't, is a refusal (`lacks NAME`), not a difference: Verne lacks the name.
 - [`known_differences.txt`](known_differences.txt): programs on which Verne is known to differ from
   Julia, `ID # why, #ISSUE`, each for a filed bug. A run counts them as `known`, not `differ`; `check`
   runs them too and fails for one that no longer differs, which then leaves the list.
