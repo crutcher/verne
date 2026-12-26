@@ -35,7 +35,7 @@ command fail.
   and method bodies as rc1's, but for `Core.Vararg.T`**, which is unset in rc1
   and `Any` in the definition. This is compared after each form. What names
   mean through a `using` is compared after boot.jl and at the end.
-* **The loaded world works.** The 40 calls give what rc1 gives: values,
+* **The loaded world can go on, but not everywhere.** The 40 calls give what rc1 gives: values,
   exceptions and their fields. The definition names some types by fixed
   numbers (`Float64`, `BoundsError`), and boot.jl's types take them when they
   are made (`with_type` in [Verbs.antt](../definition/src/Verbs.antt)).
@@ -64,7 +64,11 @@ What it doesn't say:
 * 58 kept numbers are vacant at the start, and boot.jl's types take 26. The
   other 32 are the definition's prelude, which isn't loaded, and `Cstring` and
   `Cwstring`, which Base makes. What needs those doesn't work in this world
-  yet: finalizers, `gensym`, splatting an iterator.
+  yet: finalizers, `gensym`, splatting an iterator, `modifyfield!` and
+  its relatives, a quoted expression in a function (`:(a + b)`), `WeakRef(x)`,
+  and probably tasks, generated functions and `exit`. **These don't stop the
+  run: they throw a `MethodError` that a program can catch, so an answer can be
+  wrong without a word** (F74 in [the register](../register/findings.md)).
 
 ## Files
 
