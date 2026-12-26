@@ -259,10 +259,14 @@ export function code(rows: Row[]): string {
     `    (${INTRINSIC_BASE} <= k) & (k <= ${last})`,
     `}`,
     ``,
-    `/// A builtin's operation, by its name (\`spec.op_of\`): 0 for a name that isn't one.`,
+    `/// A builtin's operation, by its name (\`spec.op_of\`): 0 for a name that isn't one. The spec's \`op_of\` is`,
+    `/// shut (#2762), so its one goal is answered in \`proofs/Ops.antt\`, where it is opened.`,
     `pub fn op_of(n: &[u8]) -> u64`,
     `    ensures { result ≡ spec.op_of n.now }`,
     `{`,
+    `    op_of_from_0(n)`,
+    `}`,
+    ``,
   );
   // In parts of `LOOKUP_PART` names (#2352): each goal of one function knows every name before it isn't
   // the one asked, so one function over all of them meets the tactic's limit at its last names.
@@ -270,13 +274,12 @@ export function code(rows: Row[]): string {
   const parts: (typeof names)[] = [];
   for (let i = 0; i < names.length; i += LOOKUP_PART) parts.push(names.slice(i, i + LOOKUP_PART));
   parts.forEach((part, p) => {
-    if (p > 0)
-      o.push(
-        `/// The names from the ${p * LOOKUP_PART}th on (\`spec.lookup_from\`).`,
-        `fn op_of_from_${p * LOOKUP_PART}(n: &[u8]) -> u64`,
-        `    ensures { result ≡ spec.lookup_from ${p * LOOKUP_PART} n.now }`,
-        `{`,
-      );
+    o.push(
+      p === 0 ? `/// The names from the first on (\`spec.lookup_from\`).` : `/// The names from the ${p * LOOKUP_PART}th on (\`spec.lookup_from\`).`,
+      `fn op_of_from_${p * LOOKUP_PART}(n: &[u8]) -> u64`,
+      `    ensures { result ≡ spec.lookup_from ${p * LOOKUP_PART} n.now }`,
+      `{`,
+    );
     for (const l of part) o.push(`    if same(n, b"${rattleBytes(l.name)}") {`, `        return ${l.row.op};`, `    }`);
     o.push(p + 1 < parts.length ? `    op_of_from_${(p + 1) * LOOKUP_PART}(n)` : `    0`, `}`, ``);
   });
@@ -366,8 +369,10 @@ export function spec(rows: Row[]): string {
     `lookup n [] = 0`,
     `lookup n (x ∷ xs) = cond (same n (Builtin.name x)) (Builtin.op x) (lookup n xs)`,
     ``,
-    `-- A builtin's operation, by its name: 0 for a name that isn't one.`,
-    `abbrev pub op_of : List ℕ → ℕ`,
+    `-- A builtin's operation, by its name: 0 for a name that isn't one. Shut (#2762): a goal about a name the`,
+    `-- table doesn't spell out sees \`op_of n\` as one unknown, so its proof costs the same however many rows`,
+    `-- there are. Unfold it only to compute it at a name written out (\`unfolding op_of\`, as \`TableSound\` does).`,
+    `unfoldable pub op_of : List ℕ → ℕ`,
     `op_of n = lookup n table`,
     ``,
     `-- The operation of a name among the table's from the \`k\`th on (#2352): the code looks names up in parts.`,
@@ -466,7 +471,7 @@ export function sound(rows: Row[]): string {
     `from std.Bool use true, false`,
     `from std.Option use some, none`,
     `from text.TextBytes use bytes`,
-    `from Rattle.eval.specs.Ops use table, entry`,
+    `from Rattle.eval.specs.Ops use table, entry, op_of`,
     `from Rattle.eval.specs.Builtins use printed_raw, call`,
     `from Rattle.eval.crate.proofs.Table use Sound, AllSound, IsOk, IsThrown, AboveMax, below1, below2, below3, above1, above2, above3`,
     ``,
@@ -475,7 +480,7 @@ export function sound(rows: Row[]): string {
     const r = l.row;
     o.push(
       `pub sound-${l.key} : Sound (entry (bytes "${anttString(l.name)}") ${r.op} ${r.prints} ${r.nothrow} ${r.min} ${maxOf(r)})`,
-      `unfolding printed_raw call IsOk IsThrown Sound AboveMax`,
+      `unfolding printed_raw call IsOk IsThrown Sound AboveMax op_of`,
       `sound-${l.key} = ${soundProof(l.name, r)}`,
       ``,
     );
