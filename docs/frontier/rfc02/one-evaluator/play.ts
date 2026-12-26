@@ -99,7 +99,8 @@ export class Player {
       default:throw Error("Unknown host request")
     }
   }
-  play(image:string,budget:number,fuel=500000000,hints:string="") {
+  play(image:string,budget:number,fuel=500000000,hints:string="",limitSeconds=Infinity) {
+    const deadline=performance.now()+1000*limitSeconds
     const state=this.g.read(image)
     if(state.kind!="V")throw Error("Expected a state")
     const log:number[]=[], answered:number[]=[]
@@ -124,7 +125,9 @@ export class Player {
     for(;;){
       const input=this.g.input([[budget,fuel,this.step,this.see,state.n,this.quiet,log.length,...log].join(" ")])
       const t=performance.now()
-      const p=Bun.spawnSync([this.driver],{stdin:Buffer.from(input),maxBuffer:128*1024*1024,timeout:Number(process.env.TIMEOUT_MS??600000)})
+      const timeout=Math.min(Number(process.env.TIMEOUT_MS??600000),Math.ceil(deadline-t))
+      if(timeout<=0)throw Error("Run failed after reaching the playback limit")
+      const p=Bun.spawnSync([this.driver],{stdin:Buffer.from(input),maxBuffer:128*1024*1024,timeout,killSignal:"SIGKILL"})
       const seconds=(performance.now()-t)/1000
       total+=seconds
       if(!p.success)throw Error("Run failed after "+seconds.toFixed(3)+"s: "+(p.signalCode??p.exitCode)+" "+p.stderr.toString().slice(0,160))
