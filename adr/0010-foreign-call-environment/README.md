@@ -1,6 +1,7 @@
 # 0010: Foreign calls resolve through eval's environment binding, each bound entry under a formal contract
 
-- **Status:** Accepted, 2026-12-26
+- **Status:** Accepted, 2026-12-26. Its cases 0001 to 0005 (the maintainer's decision on #2479, the
+  same day) amend decisions 1, 2 and 4: read them with it.
 - **Decided by:** the maintainer, on #2473: "This is every bit as much a semantic boundary as the pseudo
   main. This should be modeled as an env binding; as this is the seam retargetting and embedding uses
   for encapsulation. We don't want direct calls in the evaluator, want to model the ffi call as a formal
@@ -214,4 +215,12 @@ The four options of #2473:
 
 ## Cases
 
-None yet. The pointer model, the I/O treatment, and the form of `Reenter` will each be a case here.
+| Case | What it decides | Amends |
+|---|---|---|
+| [0001](0001-semantic-layers.md) | Four semantic layers (environment, binding store versioned by world age, frame, far side) | 1, 2 |
+| [0002](0002-pause-and-refusal.md) | A foreign call pauses eval (`Ask`, `resume`); a foreign refusal is an outcome of its own | 1, 4 |
+| [0003](0003-binding-state.md) | A binding's model is `answer : S → Request → Reply × S`, its state private | 2 |
+| [0004](0004-allocation.md) | Allocation is a far-side request; C's writes come back in the reply (the frame rule) | 2 |
+| [0005](0005-equivalence.md) | Equivalence of runs: the same interaction under every binding, up to handles | 2 |
+
+Still to come, each a case here: the pointer model, the I/O treatment, and the form of `Reenter`.
