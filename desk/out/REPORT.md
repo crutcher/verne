@@ -1,8 +1,8 @@
 # Speed of the complete evaluator
 
 **Ran** the [ten prefixes](../own/README.md) on the normal driver.
-The version with free variable comparison uses **3,067 µs of CPU per move** over
-851 moves. Its median elapsed time is 4,851 µs. Three passes include
+The version with module event scans uses **1,751 µs of CPU per move** over
+851 moves. Its median elapsed time is 3,491 µs. Three passes include
 loading, observation and printing. CPU time is user plus system time.
 These are short runs on a shared machine. See [each family](FAMILIES.tsv)
 and [every stage with proof lines](STAGES.tsv).
@@ -20,15 +20,16 @@ and [every stage with proof lines](STAGES.tsv).
 | Generated binders | 75,803,224 | 2,515 |
 | Delayed fields | 70,410,058 | 2,703 |
 | List length and present values | 67,115,584 | 2,233 |
-| [Free variables and tags](AFTER.tsv) | 54,355,005 | 3,067 |
+| Free variables and tags | 54,355,005 | 3,067 |
+| [Module events](AFTER.tsv) | 51,298,214 | 1,751 |
 
 **Proved** in the [evaluator](../../docs/frontier/rfc02/one-evaluator)
-at `6ec452856`. The port is `243353335`. The trial rule in
+at `1eb614887`. The port is `243353335`. The trial rule in
 `terms/src/Fast.antt` handles an arbitrary result relation and stack.
 The native laws justify successful answers. Refusal enters the old code.
 `machine/src/Cache.antt` proves the cost and result of a replay above
 any continuation. `src/lib.rt` and `prefix/src/lib.rt` implement these
-rules. The generated project admitted all 5,598 declarations. The
+rules. The generated project admitted all 5,606 declarations. The
 statements of `gen/Talk.antt` are unchanged.
 
 **Ran** two direct rc1 passes on all 1,163 inputs. Export, reference

@@ -55,6 +55,9 @@ const stages=[
   ["lengths","Lists.len","Cells:1:25","count_cells"],
   ["cells","Types.given","Cells:27","given"],
   ["varargs","Types.same_ty variables and argument tags","Vars:1:47+Args:52:77+Args:122:123"],
+  ["used","Globals.used_by","gen/Imports:1:54","used_by"],
+  ["exports","Globals.exported","gen/Imports:55","exported"],
+  ["effect","share the closed bind operator"],
 ]
 const files=process.argv.slice(2)
 const data=files.flatMap(f=>read(W+"/"+f).trim().split("\n").map(l=>l.split("\t")))
