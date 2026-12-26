@@ -84,3 +84,9 @@ function helper(x)
     @test_throws DomainError sqrt(-@inferred(float(x)))
 end
 helper(2)
+
+# A test inside a module that reads Test as `..Test`, as test/syntax.jl's `module ImplicitCurlies`.
+module Inner
+    using ..Test
+    @test !@isdefined(nowhere_defined)
+end

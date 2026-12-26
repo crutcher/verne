@@ -302,12 +302,20 @@ const includedModules = (src: Buffer, frames: Frame[]) => new Set(includeMatches
 
 /**
  * The `using`/`import` lines before the test, in any of its frames, but those picked as setup and those
- * of the file's own modules (`import .Mod: x`), which only setup can bring in.
+ * of the file's own modules (`import .Mod: x`), which only setup can bring in. A relative one of a module
+ * that an included helper file defines (`using .ULPError` after `include("testhelpers/ULPError.jl")`) is
+ * kept: the program loads that file, and the module's exports are names no statement of the file defines.
+ * A module's `using ..Test` (test/syntax.jl's `module ImplicitCurlies`) is `using Test` in the program,
+ * which runs in `Main`, where `..Test` is bound only once `using Test` has run.
  */
-const usings = (src: Buffer, frames: Frame[], setup: Stmt[]) =>
+const usings = (src: Buffer, frames: Frame[], setup: Stmt[], helpers: Set<string>) =>
   before(frames)
-    .filter((st) => st.k === "using" && !setup.includes(st) && !/^\s*(?:using|import)\s+\.(?!Main\b)\w/.test(slice(src, st.s, st.e)))
-    .map((st) => statementText(src, st));
+    .filter((st) => {
+      if (st.k !== "using" || setup.includes(st)) return false;
+      const relative = /^\s*(?:using|import)\s+\.(?!Main\b)(\w+)/.exec(slice(src, st.s, st.e));
+      return relative === null || helpers.has(relative[1] ?? "");
+    })
+    .map((st) => statementText(src, st).replace(/^(\s*)using\s+\.\.Test\s*$/, "$1using Test"));
 
 /** The text of `@test ex kw=v…`'s call, with the keywords Test adds to it: `f(a, b; kw=v)`. */
 function withKeywords(src: Buffer, t: Stmt): string | null {
@@ -491,7 +499,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
     let need: Need;
     let prelude: string[] = [];
     if (ext.size > 0 || readsHelper) {
-      const pkgs = usings(src, frames, setup);
+      const pkgs = usings(src, frames, setup, helperModules);
       if (!readsHelper && [...ext].every((n) => testNames.has(n))) {
         need = "Test";
         prelude = ["using Test"];
