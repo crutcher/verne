@@ -122,6 +122,12 @@ export function generators(): Generator[] {
       needs: null,
     },
     {
+      gen: "tools/typescript/src/prelude.ts",
+      command: ["bun", "tools/typescript/src/prelude.ts"],
+      outputs: ["crates/verne/cli/src/prelude_text.rt"],
+      needs: null,
+    },
+    {
       gen: "tools/typescript/src/answer_unfolded.ts",
       command: null,
       outputs: [`${lexer}/proofs/LexerUnfolded.antt`, `${lexer}/proofs/LiteralsUnfolded.antt`, `${lexer}/proofs/OpsUnfolded.antt`],
