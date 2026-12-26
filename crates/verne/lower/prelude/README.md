@@ -20,7 +20,7 @@ function indexed_iterate(I, i)
 - `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, the files' bytes as one constant;
   `generated.ts --check` fails while it is stale.
 
-**How it runs.** `cli::base_process` parses the text and runs it with `lower::base_source::run_base`: each
+**How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_base`: each
 statement expanded as Base's, a definition of Base's function renamed `Base.f`, run in Base so its code's
 globals are Base's and a name it binds is Base's own, Base sealed after it (lower's README, "Base's own
 source"). It is program code that eval runs: no
