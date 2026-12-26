@@ -184,7 +184,9 @@ export function genTypeRunProgram(c: Choices): bigint {
  * struct's instance called, a call method (#1850) with an argument it doesn't take, or a value that isn't
  * callable (#1801); `run` compares the exception by its name, `MethodError`. A local function in a `let`
  * has a second method now and then, on the same closure type (#1732). A struct has a call method now and
- * then (#1850), with or without a default.
+ * then (#1850), with or without a default. A method or anonymous function destructures a parameter now and
+ * then (#2079), plain, nested, typed, with a default or splatted; or one of its names clashes, 1.14's
+ * lowering error.
  */
 export function genClosureRunProgram(c: Choices): bigint {
   const small = () => String(c.draw(9));
@@ -262,6 +264,19 @@ export function genClosureRunProgram(c: Choices): bigint {
       calls = [`C(${small()})(${small()})`];
     }
     stmts.push(`println(${calls.join(', " ", ')})`);
+  }
+  // A destructured parameter now and then (#2079): plain, nested, `_` and typed, with a default, splatted,
+  // in an anonymous function; or a name that clashes, with an argument, a static parameter or another
+  // destructured name: 1.14's lowering error, which ends the run.
+  if (c.draw(3) === 0n) {
+    const k = c.draw(6);
+    if (k === 0n) stmts.push(`d((a, b)) = ${body(["a", "b"])}`, `println(d((${small()}, ${small()})))`);
+    else if (k === 1n) stmts.push("d((a, (b, c)), x) = a + b * c - x", `println(d((${small()}, (${small()}, ${small()})), ${small()}))`);
+    else if (k === 2n) stmts.push(`d((_, b)::Tuple{Int, Int}) = ${body(["b"])}`, `println(d((${small()}, ${small()})))`);
+    else if (k === 3n) stmts.push(`d(x, (a, b) = (${small()}, ${small()})) = x * a + b`, `println(d(${small()}), " ", d(${small()}, (${small()}, ${small()})))`);
+    else if (k === 4n) stmts.push(`d((a, b)...) = ${body(["a", "b"])}`, `println(d(${small()}, ${small()}))`);
+    else if (k === 5n) stmts.push(`dg = ((a, b), c) -> ${body(["a", "b", "c"])}`, `println(dg((${small()}, ${small()}), ${small()}))`);
+    else stmts.push(choose(c, ["d((a, a)) = a", "d(a, (a, b)) = a", "d(x, (T, b)) where T = x", "d((a, b), (c, a)) = a", "dg = ((a, b), a) -> a"]));
   }
   // A call with no method (#1661), which ends the run.
   if (c.draw(3) === 0n) {
