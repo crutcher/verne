@@ -12,6 +12,7 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.ints-julia` | those are Julia's on every pair of types: promotion, the mixed-signedness divisions, `Bool` operands, comparisons by value, shifts by counts of any type | checked: `difftest base yadd`, `difftest base ydiv`, `difftest base ymod`, `difftest base ylt`, `difftest base yshl` | `base.ints` |
 | `base.print-word` | `print_word` writes a word of any width as `print` does, signed or not (`p.print_word`), through `push_decimal_wide`; `show_hex` writes `0x` and the low hex digits, as `show` writes an unsigned word (#1645) | proved: `print_word` | `base.word` |
 | `base.print-word-julia` | those are Julia's `string(x)` and `repr(x)` at each of the ten types | checked: `difftest base xprint`, `difftest base xshow` | `base.print-word` |
+| `base.print-big` | `print_bigint` writes a `BigInt` as `print` does (`p.print_big`): a `-` for a negative one, then its magnitude in decimal by `push_decimal_nat`, with a digit of fuel for each bit (#1450) | proved: `print_bigint` | |
 | `base.wide` | `wide` and `halves` go between a 128-bit word and the two halves `Int128` and `UInt128` hold | proved: `wide` | |
 | `base.power` | `power` is `x ^ p` mod 2^64 (#940) | proved: `power` | |
 | `base.pow` | `Int64 ^ Int64` is that power, 1 or -1 for one of those to a negative power, and otherwise a `DomainError` with its text (#940) | proved: `pow` | `base.power` |
@@ -29,6 +30,7 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.print` | `print` of an `Int64`, a `Bool`, `nothing` and a `Float64` (shortest digits) | proved: `print_float` | |
 | `base.shortest` | the shortest digits read back as the same float (#322) | proved: `shortest` | |
 | `base.same` | `same` is `===` | proved: `same` | |
+| `base.alike` | `alike`, `==` on values for tests, is `===` but for two `BigInt`s, alike by their integers (#1450); both are partial equivalences (`values-impl-PartialEq-for-Value-laws`, `identical-laws`) | proved: `alike` | `base.same` |
 | `base.type-ref` | a type value's handle is in the Stage A store or the open one (#1236), an open one with its kind (`OpenKind`) and whether a free variable occurs in it (#2518): `same_ref` is `specs.same_ref`, symmetric and transitive (`same_ref-symm`, `same_ref-trans`) | proved: `same_ref` | `base.same` |
 | `base.stage-type` | `stage_type(h, shown)` is the Stage A type value `specs.typ (specs.ty_a h) shown` | proved: `stage_type` | `base.type-ref` |
 | `base.same-bytes` | `same_bytes` is equality of byte strings (a symbol's name, #740), symmetric and transitive as `===` needs | proved: `same_bytes` | |

@@ -6,6 +6,8 @@ use base::int64;
 use base::int_power;
 use base::ints;
 use base::print;
+use bigint::BigInt;
+use nat::Nat;
 use base::values::{self, same as identical, string, Exception, Outcome, TyRef, Value};
 use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
@@ -637,10 +639,67 @@ fn fixed_equal(a: &Value, c: &Value) -> bool
     }
 }
 
+/// Whether a value is a `BigInt` (`b.is_big`, #1450).
+fn is_big(v: &Value) -> bool
+    ensures { result ≡ b.is_big v.now }
+{
+    match v {
+        Value::BigInt(_) => true,
+        _ => false,
+    }
+}
+
+/// An integer value as the integer it stands for (`b.as_big`, #1450): a `BigInt`'s own; an integer of any
+/// width or a `Bool` by its sign and magnitude.
+fn as_big(v: &Value) -> Option<BigInt>
+    ensures { result ≡ b.as_big v.now }
+{
+    if let Value::BigInt(x) = v {
+        return Some(x.as_ref().clone());
+    }
+    match values::typed(v) {
+        Some((w, s, x)) => {
+            let (neg, m) = ints::value_of(w, s, x);
+            let n = Nat::from_u128(m);
+            Some(if neg { BigInt::from_negated_nat(n) } else { BigInt::from_nat(n) })
+        }
+        None => None,
+    }
+}
+
+/// `==` of an integer and a value that isn't one (`b.big_float_eq`): a float by its exact value.
+fn big_float_eq(x: &BigInt, v: &Value) -> bool
+    ensures { result ≡ b.big_float_eq x.now v.now }
+{
+    match v {
+        Value::Float(y) => x.eq_f64(*y),
+        _ => false,
+    }
+}
+
+/// `==` where one side is a `BigInt` (`b.big_equal`, #1450).
+fn big_equal(a: &Value, c: &Value) -> bool
+    ensures { result ≡ b.big_equal a.now c.now }
+{
+    match as_big(a) {
+        Some(x) => match as_big(c) {
+            Some(y) => x.equal(&y),
+            None => big_float_eq(&x, c),
+        },
+        None => match as_big(c) {
+            Some(y) => big_float_eq(&y, a),
+            None => false,
+        },
+    }
+}
+
 /// `==` of values that aren't both tuples (`b.number_equal`).
 fn number_equal(a: &Value, c: &Value) -> bool
     ensures { result ≡ b.number_equal a.now c.now }
 {
+    if is_big(a) | is_big(c) {
+        return big_equal(a, c);
+    }
     if is_fixed(a) | is_fixed(c) {
         return fixed_equal(a, c);
     }
@@ -2561,6 +2620,8 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::Sub(x, o, n) => out.extend_from_slice(values::sub_bytes(x, *o, *n)),
         // A module (#2352): its name.
         Value::Module(_, n) => out.extend_from_slice(n),
+        // A `BigInt` (#1450): its value in decimal.
+        Value::BigInt(x) => print::print_bigint(out, x.as_ref()),
     }
 }
 
@@ -3768,6 +3829,13 @@ fn call_plain(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) {
         return Outcome::Thrown(Exception::Unsupported);
     }
+    let k = big_refusal(o, vs);
+    if k == 1450 {
+        return Outcome::Thrown(Exception::Refused(1450));
+    }
+    if k == 1451 {
+        return Outcome::Thrown(Exception::Refused(1451));
+    }
     let r = if no_scalar(o, vs) { method_error(name) } else { call_inner(name, vs, out) };
     match r {
         Outcome::Ok(v) => Outcome::Ok(v),
@@ -3823,6 +3891,7 @@ fn kind_of(v: &Value) -> u64
         Value::Function(_, _) => 2,
         Value::Type(_, _) => 3,
         Value::Symbol(_) => 4,
+        Value::BigInt(_) => 6,
         other => {
             if is_fixed(other) {
                 5
@@ -3916,6 +3985,75 @@ pub fn refs_in(vs: &[Value]) -> bool
         i += 1;
     }
     false
+}
+
+/// Where a value holds a `BigInt` (`b.big_hold`, #1450): 0 nowhere, 1 as itself or through tuples, 2 under an
+/// instance.
+fn big_hold(v: &Value) -> u64
+    ensures { result ≡ b.big_hold v.now }
+{
+    match v {
+        Value::BigInt(_) => 1,
+        Value::Tuple(xs) => holds_in(xs),
+        Value::Instance(_, _, t) => {
+            if big_hold(t) == 0 {
+                0
+            } else {
+                2
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// The deepest any of the values holds one (`b.holds_in`).
+fn holds_in(vs: &[Value]) -> u64
+    ensures { result ≡ b.holds_in vs.now }
+{
+    let mut m: u64 = 0;
+    let mut i = vs.len();
+    while i > 0 {
+        i -= 1;
+        let h = big_hold(&vs[i]);
+        m = if h <= m { m } else { h };
+    }
+    m
+}
+
+/// Two arguments that both hold a `BigInt` at level `k` or deeper (`b.both_hold`), the second read first.
+fn both_hold(k: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.both_hold k vs.now }
+{
+    if vs.len() == 2 {
+        return (k <= big_hold(&vs[1])) & (k <= big_hold(&vs[0]));
+    }
+    false
+}
+
+/// What a call on `BigInt`s refuses, 0 for none (`b.big_refusal`, #1450): 1450 for an operation that doesn't
+/// read one yet, 1451 for `===`, `!==`, `==` or `!=` where a `BigInt`'s identity would count.
+fn big_refusal(o: u64, vs: &[Value]) -> u64
+    ensures { result ≡ b.big_refusal o vs.now }
+{
+    let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 34) | (o == 42)
+        | (o == 43) | (o == 50) | (o == 51);
+    if reads {
+        if (((o == 21) | (o == 22)) & both_hold(1, vs)) | (((o == 15) | (o == 16)) & both_hold(2, vs)) {
+            return 1451;
+        }
+        return 0;
+    }
+    let moves = (o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41));
+    if moves {
+        if (kind0(vs) == 6) | (kind1(vs) == 6) | (kind2(vs) == 6) {
+            return 1450;
+        }
+        return 0;
+    }
+    if 0 < holds_in(vs) {
+        return 1450;
+    }
+    0
 }
 
 /// `print` or `println` of a mutable instance (`b.print_refusing`, #740): not supported yet.

@@ -65,6 +65,10 @@ pub enum Value {
     /// A module (#2352): its index in the process's module table (`Main` 0, `Base` 1, `Core` 2), and how
     /// Julia prints it, boxed (`specs.module_v`). `===` by its index.
     Module(u32, Box<Vec<u8>>),
+    /// A `BigInt` (#1450): `bigint`'s integer of any size, boxed so that a `Value` stays as small as it was
+    /// (`specs.bigint`). `same` holds of no two: rc1's `===` tells them apart by their addresses. `==` on
+    /// values (`alike`, for tests) compares their integers.
+    BigInt(Box<bigint::BigInt>),
 }
 
 impl Model for Value {
@@ -93,6 +97,7 @@ impl Model for Value {
     ghost UInt128 = { λ hi lo. specs.fixed specs.u128k (hi * 2 ^ 64 + lo) };
     ghost Sub = { specs.substr };
     ghost Module = { specs.module_v };
+    ghost BigInt = { specs.bigint };
 }
 
 /// A 128-bit word from its high and low halves, as `Int128` and `UInt128` hold it.
@@ -264,16 +269,18 @@ impl Clone for Value {
             Value::Sub(x, o, n) => Value::Sub(Box::new(x.as_ref().clone()), *o, *n),
             Value::Module(k, n) => Value::Module(*k, Box::new(n.as_ref().clone())),
             Value::UInt128(hi, lo) => Value::UInt128(*hi, *lo),
+            Value::BigInt(x) => Value::BigInt(Box::new(x.as_ref().clone())),
         }
     }
 }
 
-/// `==` on values, for tests: Julia's `===` (`same`), so a NaN equals itself and `0.0` isn't `-0.0`.
+/// `==` on values, for tests: `alike`, Julia's `===` (`same`) but for two `BigInt`s, which are alike by
+/// their integers (#1450). So a NaN equals itself and `0.0` isn't `-0.0`.
 impl PartialEq for Value {
-    ghost eq = { specs.identical };
+    ghost eq = { specs.alike };
 
     fn eq(&self, other: &Value) -> bool {
-        same(self, other)
+        alike(self, other)
     }
 }
 
@@ -727,6 +734,7 @@ pub fn type_of(v: &Value, out: &mut Vec<u8>)
         Value::UInt128(_, _) => out.extend_from_slice(b"UInt128"),
         Value::Sub(_, _, _) => out.extend_from_slice(b"SubString{String}"),
         Value::Module(_, _) => out.extend_from_slice(b"Module"),
+        Value::BigInt(_) => out.extend_from_slice(b"BigInt"),
         Value::Tuple(xs) => {
             out.extend_from_slice(b"Tuple{");
             let mut i = 0;
@@ -800,9 +808,26 @@ pub fn text_bytes(v: &Value) -> Option<&[u8]>
 }
 
 /// Whether two values are the same as Julia's `===` sees them: the same type, and the same word, the
-/// same bits for floats (so a NaN is itself, and `0.0` isn't `-0.0`), or the same `Bool`.
+/// same bits for floats (so a NaN is itself, and `0.0` isn't `-0.0`), or the same `Bool`. No two
+/// `BigInt`s are: each is its own mutable object in rc1.
 pub fn same(a: &Value, b: &Value) -> bool
     ensures { result ≡ specs.identical a.now b.now }
+{
+    same_by(a, b, false)
+}
+
+/// Whether two values are alike, the equality tests use (`impl PartialEq for Value`, #1450): `same`,
+/// except that two `BigInt`s are alike when their integers are equal, and so are tuples and instances
+/// that hold them. `bigint` gives each integer one form, so alike values are alike in every part.
+pub fn alike(a: &Value, b: &Value) -> bool
+    ensures { result ≡ specs.alike a.now b.now }
+{
+    same_by(a, b, true)
+}
+
+/// `same` (`bigs` false) or `alike` (`bigs` true): they differ only on two `BigInt`s.
+fn same_by(a: &Value, b: &Value, bigs: bool) -> bool
+    ensures { result ≡ specs.identical_by bigs a.now b.now }
 {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => *x == *y,
@@ -812,7 +837,7 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::Range(a, z), Value::Range(c, d)) => (*a == *c) & (*z == *d),
         (Value::Function(d, _), Value::Function(e, _)) => *d == *e,
         (Value::Type(a, _), Value::Type(b, _)) => same_ref(a, b),
-        (Value::Instance(d, _, t), Value::Instance(e, _, u)) => (*d == *e) & same(t, u),
+        (Value::Instance(d, _, t), Value::Instance(e, _, u)) => (*d == *e) & same_by(t, u, bigs),
         (Value::Symbol(x), Value::Symbol(y)) => same_bytes(x, y),
         (Value::Ref(_, c, _), Value::Ref(_, k, _)) => *c == *k,
         // A string by its bytes, as Julia's `===` compares two `String`s (#744).
@@ -829,13 +854,14 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::UInt128(a, b), Value::UInt128(c, d)) => (*a == *c) & (*b == *d),
         (Value::Sub(x, o, n), Value::Sub(y, p, m)) => same_bytes(x, y) & ((*o == *p) & (*n == *m)),
         (Value::Module(j, _), Value::Module(k, _)) => *j == *k,
+        (Value::BigInt(x), Value::BigInt(y)) => bigs & x.equal(y),
         (Value::Tuple(xs), Value::Tuple(ys)) => {
             if xs.len() != ys.len() {
                 return false;
             }
             let mut i = 0;
             while i < xs.len() {
-                if !same(&xs[i], &ys[i]) {
+                if !same_by(&xs[i], &ys[i], bigs) {
                     return false;
                 }
                 i += 1;
@@ -962,6 +988,11 @@ fn show_value(v: &Value, out: &mut Text) {
             out.push(n);
             out.push(b", 0x");
             out.push_hex(*k as u64);
+            out.push_byte(b')');
+        }
+        Value::BigInt(x) => {
+            out.push(b"BigInt(");
+            x.as_ref().show(out);
             out.push_byte(b')');
         }
         Value::Sub(x, o, n) => {
