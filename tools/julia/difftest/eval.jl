@@ -198,7 +198,7 @@ intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 
 # The integer intrinsics (#2733), in the order of the driver's `int_intrinsic_name`, each called compiled from
 # a closure. Verne refuses what `int_refused` says, as eval's `int_intrinsics` does: an operand that is no
-# integer or `Bool`; on `Bool`s, the divisions and `slt_int` and `sle_int`, where C's eight bits and compiled
+# integer or `Bool`; on `Bool`s, the divisions, `slt_int`, `sle_int`, the shifts and `checked_*`, where C's eight bits and compiled
 # code's one bit answer differently; and a division by zero or of signed `typemin` by -1. Operands of two
 # types are rc1's `ErrorException`, compiled as at top level.
 const INT_INTRINSICS = [
@@ -211,14 +211,29 @@ const INT_INTRINSICS = [
     (a, b) -> Core.Intrinsics.slt_int(a, b), (a, b) -> Core.Intrinsics.ult_int(a, b),
     (a, b) -> Core.Intrinsics.sle_int(a, b), (a, b) -> Core.Intrinsics.ule_int(a, b),
     (a, b) -> Core.Intrinsics.neg_int(a), (a, b) -> Core.Intrinsics.not_int(a),
+    (a, b) -> Core.Intrinsics.shl_int(a, b),
+    (a, b) -> Core.Intrinsics.lshr_int(a, b),
+    (a, b) -> Core.Intrinsics.ashr_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_sadd_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_uadd_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_ssub_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_usub_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_smul_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_umul_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_sdiv_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_udiv_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_srem_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_urem_int(a, b),
 ]
 const INT_OPERAND = Union{Bool, Int64, OTHER_WIDTH}
 function int_refused(k, a, b)
     a isa INT_OPERAND || return true
-    k >= 16 && return false
+    16 <= k <= 17 && return false
     b isa INT_OPERAND || return true
+    # The shifts take a count of any integer type; a `Bool` to shift is refused.
+    18 <= k <= 20 && return a isa Bool
     typeof(a) === typeof(b) || return false
-    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14
+    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14 || k >= 18
     6 <= k <= 9 || return false
     # `sdiv_int` and `srem_int` read any type's bits as signed.
     iszero(b) || ((k == 6 || k == 8) && signed(a) == typemin(signed(typeof(a))) && signed(b) == -1)
@@ -229,7 +244,7 @@ function iintr(k, t, a, u, b)
     try
         show_value(Base.inferencebarrier(INT_INTRINSICS[k + 1])(Base.inferencebarrier(x), Base.inferencebarrier(y)))
     catch e
-        e isa ErrorException ? "ErrorException" : rethrow()
+        e isa ErrorException ? "ErrorException" : e isa DivideError ? "DivideError" : rethrow()
     end
 end
 
