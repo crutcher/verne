@@ -136,3 +136,9 @@ typegroup
     end
 end
 @test TGB(TGA(nothing)).a.b === nothing
+# The code a macro writes calls what it quotes: the function comes with the macro.
+quoted_helper(x) = x + 1
+macro callsquoted(x)
+    Expr(:call, :quoted_helper, esc(x))
+end
+@test @callsquoted(1) == 2

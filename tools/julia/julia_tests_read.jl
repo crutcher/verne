@@ -115,6 +115,9 @@ function uses!(out, macros, x, bound = Set{Symbol}())
             sig isa Expr && sig.head == :call && foreach(a -> a isa Expr && a.head == :(::) && uses!(out, macros, a.args[end], inner), sig.args[2:end])  # `x::T` and `::T`
             sig isa Expr && sig.head == :call && sig.args[1] isa Expr && sig.args[1].head == :(::) && uses!(out, macros, sig.args[1].args[end], inner)  # `(i::T)(x)`
             length(x.args) > 1 && uses!(out, macros, x.args[2], union(inner, assigned(x.args[2])))
+            # The code a macro writes calls what it quotes (test/bitarray.jl's `Expr(:call,
+            # :check_bitop_call, …)`): a use, where the macro is expanded, of a name of the file.
+            h == :macro && length(x.args) > 1 && quoted!(out, x.args[2])
         elseif h in (:let, :for)
             inner = union(bound, bound!(Set{Symbol}(), first_lhs(x.args[1])))
             uses_rhs!(out, macros, x.args[1], bound)
@@ -146,6 +149,21 @@ function uses!(out, macros, x, bound = Set{Symbol}())
     end
     return out
 end
+"""
+The file's names that `x` quotes, `:f` or inside `:(…)`, as uses: what the code a macro writes reads.
+Only the file's (`FILE_NAMES`): a quoted `:call` is no name from outside.
+"""
+function quoted!(out, x, inquote = false)
+    if x isa Symbol
+        inquote && x in FILE_NAMES && push!(out, x)
+    elseif x isa QuoteNode
+        x.value isa Symbol ? (x.value in FILE_NAMES && push!(out, x.value)) : quoted!(out, x.value, true)
+    elseif x isa Expr
+        foreach(y -> quoted!(out, y, x.head == :quote ? true : x.head === Symbol("\$") ? false : inquote), x.args)
+    end
+    return out
+end
+
 """
 The interpolations `\$x` in a quoted expression, as uses; and the module `M` of a macro call `M.@m` in it
 (`:(M.@m(5))`, `:(@M.m)`), which the quote's expansion reads where it is evaluated, mostly in `Main`.
@@ -331,6 +349,9 @@ function tests_in(n, out = Any[])
     foreach(c -> tests_in(c, out), kids(n))
     return out
 end
+
+"The names the file being read defines anywhere (`read_file` fills it): which quoted symbols are uses."
+const FILE_NAMES = Set{Symbol}()
 
 "The functions of the file being read whose definitions hold tests, by name (`read_file` fills it)."
 const TESTED = Set{Symbol}()
@@ -697,6 +718,7 @@ function read_file(root, rel)
     end
     try
         file_names = file_defined(tree)
+        empty!(FILE_NAMES); union!(FILE_NAMES, file_names)
         empty!(TESTED); tested_functions!(TESTED, tree)
         out["body"] = [statement(c, file_names) for c in kids(tree)]
     catch e  # a form the reader doesn't know: the file is counted as unread, with why
