@@ -1,0 +1,1 @@
+f(::NamedTuple) = 1

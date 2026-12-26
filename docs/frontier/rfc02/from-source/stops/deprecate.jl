@@ -1,0 +1,1 @@
+@deprecate f() true false
