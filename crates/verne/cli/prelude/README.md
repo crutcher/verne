@@ -38,7 +38,4 @@ until Verne runs that text.
 | Block | rc1 | Reached by |
 |---|---|---|
 | `first(itr)` | `base/abstractarray.jl:474-478` | `first` of a program's iterator: conformance `run/base_method_first.jl`, `run/base_method_first_more.jl` (the builtin defers, R1507) |
-
-`indexed_iterate(I, i)` (`base/tuple.jl:163-172`), which destructuring a program's iterator needs, waits
-until `Base.indexed_iterate` is a function value of Base's: today it is an operation of lowering's only,
-and a definition of it here would be Main's, which `run_base` refuses.
+| `indexed_iterate(I, i)`, `indexed_iterate(I, i, state)` | `base/tuple.jl:163-172` | destructuring a program's iterator, and `Base.indexed_iterate` called on one: conformance `run/base_method_destructure.jl`, `run/base_method_destructure_more.jl` (the builtin's `iterate` meets the program's method and defers, R1507) |
