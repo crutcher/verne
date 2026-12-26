@@ -342,7 +342,7 @@ one table since #1766):
   its function, `kw` if Base's function has methods that take keywords, `fuzz` if eval's difftest
   driver should call it). An alias is a row of kind `=KEY`.
   Then `bun tools/typescript/src/builtins_table.ts` writes `src/ops.rt` (`OPS`, `canon`, `op_of`,
-  `core_op`, `proc_op`, `kw_op`, `fn_op`, `is_intrinsic_op`), `specs/Ops.antt` (the spec's `table` and the
+  `core_op`, `proc_op`, `kw_op`, `num_op`, `fn_op`, `is_intrinsic_op`), `specs/Ops.antt` (the spec's `table` and the
   same functions), `proofs/TableSound.antt` (each row's `Sound` proof and `table-sound`) and the
   driver's `driver/src/names.rt`; `generated.ts --check` holds them. Its operation's number is its
   place among its section's rows, never written by hand, and the file merges by rows.
