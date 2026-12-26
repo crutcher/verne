@@ -1,4 +1,4 @@
-//! Run categorical combinators. The only recursion in evaluation is in the data.
+//! Run categorical combinators on explicit stacks. Cache key comparisons have a fixed depth limit.
 #![targets("x86_64-linux")]
 #![total]
 #![never_panics]
@@ -9,6 +9,7 @@ use arithmetic::{Op, calc};
 use nat::Nat;
 
 ghost { use machine.Core as C };
+ghost { use machine.Cache as A };
 ghost { from std.List use reverse };
 
 #[derive(Clone, Copy)]
@@ -64,6 +65,7 @@ pub enum Code {
     Access(u64),
     Applied(Rc<Code>, Rc<Code>),
     Closed(Rc<Code>),
+    Memo(Rc<Code>),
 }
 
 impl Model for Code {
@@ -83,6 +85,7 @@ impl Model for Code {
     ghost Access = { C.access };
     ghost Applied = { C.applied };
     ghost Closed = { C.closed };
+    ghost Memo = { C.memo };
 }
 
 #[derive(Drop)]
@@ -165,7 +168,7 @@ fn release_code(root: Rc<Code>) {
                 pending.push(b);
                 x = a;
             }
-            Some(Code::Lam(body)) | Some(Code::Fix(body)) | Some(Code::Try(_, body)) | Some(Code::Closed(body)) => x = body,
+            Some(Code::Lam(body)) | Some(Code::Fix(body)) | Some(Code::Try(_, body)) | Some(Code::Closed(body)) | Some(Code::Memo(body)) => x = body,
             _ => {
                 let Some(c) = pending.pop() else { return; };
                 x = c;
@@ -834,6 +837,7 @@ fn enter(c: &Code, e: Rc<V>, k: &mut Vec<Frame>) -> Control
             k.push(Frame::Argument(x.clone(), e.clone()));
             Control::Go(f.clone(), e)
         }
+        Code::Memo(body) => Control::Go(body.clone(), e),
         Code::Closed(body) => {
             release(e);
             Control::Go(body.clone(), Rc::new(V::Num(Nat::zero())))
@@ -909,10 +913,113 @@ fn clear(mut k: Vec<Frame>) {
     }
 }
 
+// Run only to the first return to the empty stack. The inner loop treats
+// a nested marker as an ordinary instruction, so it never calls itself.
+fn measure(fuel: u64, code: Rc<Code>, input: Rc<V>) -> Option<(u64, Rc<V>)>
+    ensures { result ≡ A.measure fuel (C.go code input) [] }
+{
+    let mut m = Control::Go(code, input);
+    let mut k: Vec<Frame> = Vec::new();
+    let mut n = fuel;
+    while n != 0 {
+        m = match m {
+            Control::Go(c, e) => {
+                let next = enter(c.as_ref(), e, &mut k);
+                release_code(c);
+                next
+            }
+            Control::Back(v) => {
+                if k.is_empty() {
+                    return Some((n, v));
+                }
+                leave(v, &mut k)
+            }
+            Control::Done(v) => {
+                release(v);
+                clear(k);
+                return None;
+            }
+            Control::Bad => {
+                clear(k);
+                return None;
+            }
+        };
+        n -= 1;
+    }
+    discard(m);
+    clear(k);
+    None
+}
+
+// Each entry owns its keys. Identity implies equality. For fresh pairs,
+// inspect only a bounded tree and decline if any part remains in doubt.
+pub type Ticket = (Rc<Code>, Rc<V>, u64, Rc<V>);
+
+fn identical(a: &Rc<V>, b: &Rc<V>, depth: u64) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    if Rc::ptr_eq(a, b) { return true; }
+    if depth == 0 { return false; }
+    match (a.as_ref(), b.as_ref()) {
+        (V::Num(m), V::Num(n)) => m.equal(n),
+        (V::Pair(x, xs), V::Pair(y, ys)) => {
+            identical(x, y, depth - 1) && identical(xs, ys, depth - 1)
+        }
+        _ => false,
+    }
+}
+
+fn find(bank: &[Ticket], code: &Rc<Code>, input: &Rc<V>) -> Option<(u64, Rc<V>)>
+    requires { A.Valid bank.now }
+    ensures { A.Correct code.now input.now result }
+{
+    let mut i = bank.len();
+    while i != 0 {
+        i -= 1;
+        let Some(t) = bank.get(i) else { return None; };
+        if Rc::ptr_eq(&t.0, code) && identical(&t.1, input, 20) {
+            return Some((t.2, t.3.clone()));
+        }
+    }
+    None
+}
+
+pub fn empty(bank: &mut Vec<Ticket>)
+    ensures { bank.new ≡ [] }
+{
+    'drain: loop {
+        let Some((c, e, _, v)) = bank.pop() else { return; };
+        release_code(c);
+        release(e);
+        release(v);
+    }
+}
+
+fn consult(bank: &mut Vec<Ticket>, fuel: u64, code: &Rc<Code>, input: &Rc<V>) -> Option<(u64, Rc<V>)>
+    requires { A.Valid bank.old }
+    ensures preserved { A.Valid bank.new }
+    ensures answer { A.Correct code.now input.now result }
+{
+    if let Some(hit) = find(bank.as_slice(), code, input) {
+        return Some(hit);
+    }
+    let Some((left, v)) = measure(fuel, code.clone(), input.clone()) else { return None; };
+    if left > fuel {
+        release(v);
+        return None;
+    }
+    let used = fuel - left;
+    if bank.len() >= 64 { empty(bank); }
+    bank.push((code.clone(), input.clone(), used, v.clone()));
+    Some((used, v))
+}
+
 /// A result includes all the steps of an expression. A refusal or exhausted
 /// budget returns no value, even in the middle of a recursive call.
-pub fn run(fuel: u64, code: Rc<Code>, input: Rc<V>) -> Option<Rc<V>>
-    ensures { result ≡ C.run fuel (C.go code input) [] }
+pub fn cached(fuel: u64, code: Rc<Code>, input: Rc<V>, bank: &mut Vec<Ticket>) -> Option<Rc<V>>
+    requires { A.Valid bank.old }
+    ensures preserved { A.Valid bank.new }
+    ensures outcome { result ≡ C.run fuel (C.go code input) [] }
 {
     let mut m = Control::Go(code, input);
     let mut k: Vec<Frame> = Vec::new();
@@ -921,6 +1028,18 @@ pub fn run(fuel: u64, code: Rc<Code>, input: Rc<V>) -> Option<Rc<V>>
         n -= 1;
         m = match m {
             Control::Go(c, e) => {
+                if let Code::Memo(body) = c.as_ref() {
+                    if let Some((cost, v)) = consult(bank, n, body, &e) {
+                        if cost <= n {
+                            n -= cost;
+                            release_code(c);
+                            release(e);
+                            m = Control::Back(v);
+                            continue;
+                        }
+                        release(v);
+                    }
+                }
                 let next = enter(c.as_ref(), e, &mut k);
                 release_code(c);
                 next
@@ -939,4 +1058,13 @@ pub fn run(fuel: u64, code: Rc<Code>, input: Rc<V>) -> Option<Rc<V>>
     discard(m);
     clear(k);
     None
+}
+
+pub fn run(fuel: u64, code: Rc<Code>, input: Rc<V>) -> Option<Rc<V>>
+    ensures { result ≡ C.run fuel (C.go code input) [] }
+{
+    let mut bank = Vec::new();
+    let result = cached(fuel, code, input, &mut bank);
+    empty(&mut bank);
+    result
 }

@@ -38,6 +38,7 @@ Two references to one row share a node in memory.
    | `12 n` | Read the variable under `n` later binders |
    | `13 i j` | Evaluate a function and its argument, then invoke the function |
    | `14 i` | Run a closed term with a zero environment |
+   | `15 i` | Run `i`, allowing exact replay of the call and its fuel cost |
 
    Primitive numbers 0 through 13 select Add, Sub, Mul, Div, Mod, Pow,
    Max, Min, Xor, And, Or, Log and Cmp in that order.

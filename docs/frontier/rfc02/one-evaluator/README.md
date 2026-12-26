@@ -31,16 +31,25 @@ Nothing requires equality of closure syntax or termination of the call.
 A term packages instructions, a function from environments to meanings,
 and the proof that running the instructions respects this relation.
 
-**Machine.** [Twelve instructions](machine/src/Core.antt) read a literal,
-pass the input through, project left or right, compose, fork, make or call a
-closure, split at zero, open a fixed point, do [natural arithmetic](arithmetic), or try a native operation.
+**Machine.** The [instructions](machine/src/Core.antt) read literals and
+variables, project fields, compose, fork, make or call closures, split at
+zero, open fixed points, do [arithmetic](arithmetic) and try native code.
+A closed term starts with zero in its environment. A call can keep the
+function in a frame until its argument returns, then enter it directly.
 The positive branch of split gets the predecessor. A fixed point receives
-its own closure with the original parameters. Three kinds of frames say
-what is left to do. Run the second program on the result, run it on a saved
-input, or pair the result with a saved value. Every transition spends fuel.
-A return with no frames enters the final state. Reading that state costs
-one more tick. The Rattle contract is equality with `Core.run`, even on
-malformed inputs.
+its own closure with the original parameters. Every transition spends
+fuel. Returning with no frames enters the final state. Reading that state
+costs one more tick. The Rattle contract is equality with `Core.run`,
+including on malformed input.
+
+**Sharing calls.** A `memo` instruction enters its body. The [replay
+proof](machine/src/Cache.antt) lets the driver remember the result up to
+the first return to an empty stack. That result costs exactly the same
+fuel above any caller's stack. Each prefix keeps up to 64 such results
+for method choice, then clears them together. A hit requires the same
+code and equal input trees. A shared pointer proves equality. Fresh pairs
+and numbers can also match up to a depth limit. A miss or an incomplete
+comparison cannot supply an answer.
 
 **Execution.** `Rc` shares the trees. The proof sees ordinary values. The
 evaluation loop, its continuations and the release of last owners use
@@ -119,14 +128,17 @@ cases. The work inside it is bounded by the native's own termination proof.
    `Native`, dispatch in `native` and prove equality with the tree function.
    A borrowing loop can keep the answer unchanged as its invariant. See
    `lookup` in [Invariants](proofs/Invariants.antt). Append the opcode to
-   the wire reader and the two normal form readers in `graph.ts` and `small.ts`.
+   the wire reader and the shared native table in `graph.ts`.
 3. Prove that each answer represents the original meaning for every
    related environment. [Fast.trial](terms/src/Fast.antt) handles refusal
    and arbitrary continuations once. For a curried two-argument function,
    `Fast.binary` puts the trial inside both binders. [Index](terms/src/Index.antt)
    proves the result by induction over the source list. The proof never
    inspects the element. The generator uses this term for `Lists.nth`.
-4. Keep the old meaning and its equation. Check both a hit and a decline,
+4. Add the wrapper to `wrappers` in [emit.ts](gen/emit.ts). Pass the old
+   term and its equation, including when the proof composes other equations.
+   A proof using generated data types belongs beside [Events](gen/Events.antt).
+   Register that module in `gen/gen.ts`. Check both a hit and a decline,
    build the libraries and rerun the full generator check above. No change
    to the definition, the prefix proof or the other terms is needed.
 

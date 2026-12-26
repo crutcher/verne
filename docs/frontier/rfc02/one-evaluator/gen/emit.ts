@@ -126,12 +126,16 @@ const wrappers = new Map([
   [j("Choice.another"), "H.quick"],
 ])
 
+function share(k:string,t:string) {
+  return k == j("Choice.choose") ? "(Y.three ("+t+"))" : t
+}
+
 function define(k:string,x:Node) {
   const code = body(x)
   const wrap = wrappers.get(k)
   const term = wrap ? "("+wrap+" ("+code+") refl)" : code
   return ["-- "+un(k), "abbrev pub "+key(k)+" : "+bind(k)+"Term unitT "+typeCode(x.t),
-    key(k)+params(k)+" = "+term,""].join("\n")
+    key(k)+params(k)+" = "+share(k,term),""].join("\n")
 }
 
 // The checker returned two matches with a type argument after the match.
@@ -202,7 +206,7 @@ function composer() {
     const prop = named(k) ? law(k).split("\n")[0] : "pub "+eq+" : "+bind(k)+"mean ("+q+p+") tt ≡ "+rhs("1")
     return ["-- "+un(k),"abbrev body"+q+" : "+bind(k)+"Term unitT "+typeCode(opened.t),
       "body"+q+p+" = "+body(opened),"abbrev pub "+q+" : "+bind(k)+"Term unitT "+typeCode(x.t),
-      q+p+" = "+term,"",prop,eq+p+" = λ i. "+rhs("i"),""].join("\n")
+      q+p+" = "+share(k,term),"",prop,eq+p+" = λ i. "+rhs("i"),""].join("\n")
   }
 }
 
@@ -210,7 +214,7 @@ function headerFor() {
   return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl",
     "from terms.Term use Term, app, lam, pop, top, link, hold, force, delayT, arr, prod, natT, unitT, Ty, El, mean",
     "from terms.Small use boolT, refT, listT, optionT, sideT, orderT",
-    "use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
+    "use terms.Memo as Y","use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
     "use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
     "from std.List use [], ◌∷◌, ◌++◌","from std.Bool use false, true, ◌&&◌, ◌||◌",
     "from julia.Verbs use ◌>>=◌, ◌>>◌"].join("\n")
