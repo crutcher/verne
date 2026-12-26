@@ -249,6 +249,11 @@ case $code in
   *) fail "a refusal is unregistered or bare, or its code is stale: see tools/typescript/src/refusals.ts" ;;
 esac
 
+step "Every builtin is classed a primitive or a stand-in, each stand-in with its reason (#2725)"
+# eval's builtins_audit.tsv against its builtins.tsv, with no Julia; generated.ts --check below reruns its
+# writer against rc1 when an input changes.
+bun tools/typescript/src/builtins_audit.ts --check || fail "a builtin has no class, or a stand-in no reason: see eval's README, \"Primitives and stand-ins\""
+
 step "The lexer's and parser's specs check with AnTT alone (#610)"
 tools/shell/spec_check.sh > $TMP/spec_check.$$ 2>&1 || { tail -20 $TMP/spec_check.$$; rm -f $TMP/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
 tail -1 $TMP/spec_check.$$

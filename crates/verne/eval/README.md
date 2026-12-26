@@ -287,6 +287,40 @@ The roots over `XCode`: `Rattle.eval.specs.Lemmas.AgreeX`. So `lower-refines` ch
   - typemin;
   - an empty program.
 
+## Primitives and stand-ins
+
+The maintainer's decision on #2065 (option 1, audited in #2725): the builtin table should hold what is
+primitive in Julia, and nothing that Base writes in Julia. Each row of `builtins.tsv` is classed in
+[`builtins_audit.tsv`](builtins_audit.tsv), generated against rc1 by
+`bun tools/typescript/src/builtins_audit.ts`:
+
+- a **primitive** is a Core builtin (`isa(f, Core.Builtin)`: `===`, `typeof`, `isa`, `getfield`,
+  `tuple`, …) or an intrinsic (`Core.IntrinsicFunction`: `add_float`, …). rc1 has no Julia source for
+  it, so the host must give it;
+- a **stand-in** is a generic function whose methods rc1 defines in Julia (`+`, `print`, `parse`,
+  `Int64(x)`, `TypeVar(:T)`). Its row lists the rc1 methods it stands for (`sources`, `file:line`
+  under rc1's `share/julia`): those rc1 picks for calls on the values Verne has.
+
+The policy:
+
+- **New builtins are primitives.** A function Base defines in Julia comes from Base's source, through
+  the prelude (`cli`'s `prelude/`, #2065), not from a new row.
+- **A new stand-in needs a stated reason.** The audit's `reason` column, the one written by hand, says
+  why the function can't come from Base's source yet, with the issue that would let it. A new stand-in's
+  row is written with `?`, and the presubmit's check fails until it says why. The stand-ins held before
+  the audit say `before #2725`.
+- **A stand-in defers where the prelude has rc1's method:** it refuses with R1507 (`deferred`), and
+  `eval_ir` runs the prelude's method. Any other refusal stands, so a program is refused, never answered
+  wrongly.
+- **A stand-in is retired** when Base's own source for it loads and passes the same conformance programs
+  and difftests: its row leaves `builtins.tsv`, and the audit drops it. The order of retirement is
+  ranked on #2725, by how much of Base's source each needs and by the `julia_tests` programs that call it.
+
+The class is checked twice: `builtins_audit.ts --check` (static, no Julia) fails when a row of
+`builtins.tsv` has no class, is out of order, or is a stand-in with no reason; `generated.ts --check`
+reruns the writer when `builtins.tsv`, the Julia script or rc1 changes (a keyed generator), and fails
+when a class or a source is stale.
+
 ## Adding a builtin
 
 What else changes when the table gains an operation (#794 item 5, from spill 023 and #740's ops 42 to 44;
@@ -302,6 +336,9 @@ one table since #1766):
   same functions), `proofs/TableSound.antt` (each row's `Sound` proof and `table-sound`) and the
   driver's `driver/src/names.rt`; `generated.ts --check` holds them. Its operation's number is its
   place among its section's rows, never written by hand, and the file merges by rows.
+- **Its class** (above): `bun tools/typescript/src/builtins_audit.ts` adds its row to
+  `builtins_audit.tsv`, and `bun tools/typescript/src/generated.ts --keys tools/typescript/src/builtins_audit.ts`
+  records the new key. A primitive needs nothing more; a stand-in needs its reason written.
 - **Testing for it:** the generator gives each operation `is_KEY` (code `ops::is_KEY(o)`, spec
   `ops.is_KEY o`) and `OP_KEY`. Write those, never its number: a number in a test, even a named
   constant, becomes part of a proof goal's name (`if-o-eq36`), which moves when the numbers do; the
