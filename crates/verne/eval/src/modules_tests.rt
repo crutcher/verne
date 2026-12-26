@@ -1,10 +1,14 @@
 //! Modules the program made (#2353, layer 1): the table `Process.modules`, made by `new_module`, and the
 //! builtins that reflect on a module and assign through it, as Julia 1.14.0-rc1 answers them for
-//! `module M; module N; end; end`.
+//! `module M; module N; end; end`; and statements that read, assign and declare a user module's globals
+//! (layer 2: the IR's `Module::User(k)`).
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 
+use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
+
+use crate::eval_ir::{eval_ir, Run};
 use crate::process::{find, new_module, start, BindingKind, Global, Process};
 use crate::reflect::run_builtin;
 
@@ -145,6 +149,89 @@ fn assigns_through_user_modules() -> u8
         expect_that_pure!(log, on(&mut p, b"setproperty!", &m, b"M", Some(Value::Int(2))), eq(error(b"invalid assignment to constant M.M. This redefinition may be permitted using the `const` keyword.")));
         // Main's errors name Main, as before.
         expect_that_pure!(log, on(&mut p, b"setglobal!", &base::values::main_module(), b"Main", Some(Value::Int(2))), eq(error(b"invalid assignment to constant Main.Main. This redefinition may be permitted using the `const` keyword.")));
+        Ok(())
+    }).finish()
+}
+
+/// Statements run in `p`, the last one's value returned: how the run ended, and the process after it.
+fn run_in(mut s: Vec<Stmt>, p: Process) -> (Run, Process) {
+    let n = s.len();
+    s.push(Stmt::Ret(Operand::Ssa(n)));
+    eval_ir(1000, &CodeInfo { code: s, slotnames: Vec::new(), nargs: 0, isva: false, site: None }, p)
+}
+
+fn global(n: &[u8]) -> Operand {
+    Operand::Global(Module::User(3), n.to_vec())
+}
+
+fn set(n: &[u8], v: Value) -> Stmt {
+    Stmt::Assign(Target::ToGlobal(Module::User(3), n.to_vec()), Rhs::Atom(Operand::Literal(v)))
+}
+
+/// `Core.declare_global(M, :n, strong)`, as lowering calls it, for module `m`.
+fn declare_in(m: Value, n: &[u8], strong: bool) -> Stmt {
+    let mut ops = Vec::new();
+    ops.push(Operand::Global(Module::Core, b"declare_global".to_vec()));
+    ops.push(Operand::Literal(m));
+    ops.push(Operand::Literal(sym(n)));
+    ops.push(Operand::Literal(Value::Bool(strong)));
+    Stmt::Call(ops)
+}
+
+/// A process with `module M end` made: its index is 3.
+fn with_m() -> Process {
+    let mut p = start();
+    let _ = new_module(&mut p, b"M", 0);
+    p
+}
+
+/// Statements in `module M`, as rc1 runs `module M; x = 1; x; end`: `x = 1` makes M's global, not Main's,
+/// and a read gives it; a name M doesn't bind reads Base's (`using Base`), and one Base hasn't is
+/// `UndefVarError` naming `Main.M`; M's own name is a constant, whose assignment is rc1's error naming
+/// M; `global y` declares M's `y`, whose read is the declared global's `UndefVarError`; Base's and
+/// Core's globals aren't declared so.
+#[test]
+#[partial]
+fn runs_statements_in_user_modules() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut s = Vec::new();
+        s.push(set(b"x", Value::Int(1)));
+        s.push(Stmt::Atom(global(b"x")));
+        let (r, p) = run_in(s, with_m());
+        expect_that_pure!(log, r, eq(Run::Finished(Outcome::Ok(Value::Int(1)))));
+        expect_that_pure!(log, user_find(&p, 0, b"x"), eq(Some(BindingKind::Assigned(Value::Int(1)))));
+        expect_that_pure!(log, find(&p.globals, b"x"), eq(None));
+
+        let mut s = Vec::new();
+        s.push(Stmt::Atom(global(b"nothing")));
+        expect_that_pure!(log, run_in(s, with_m()).0, eq(Run::Finished(Outcome::Ok(Value::Nothing))));
+
+        let mut s = Vec::new();
+        s.push(Stmt::Atom(global(b"q")));
+        let undef = Exception::UndefVarError(b"q".to_vec(), VarScope::Module(Box::new(b"Main.M".to_vec()), false));
+        expect_that_pure!(log, run_in(s, with_m()).0, eq(Run::Finished(Outcome::Thrown(undef))));
+
+        let mut s = Vec::new();
+        s.push(set(b"M", Value::Int(2)));
+        let constant = Exception::ErrorException(b"invalid assignment to constant M.M. This redefinition may be permitted using the `const` keyword.".to_vec());
+        expect_that_pure!(log, run_in(s, with_m()).0, eq(Run::Finished(Outcome::Thrown(constant))));
+
+        let mut s = Vec::new();
+        s.push(declare_in(module(3, b"Main.M"), b"y", true));
+        s.push(Stmt::Atom(global(b"y")));
+        let (r, p) = run_in(s, with_m());
+        let declared = Exception::UndefVarError(b"y".to_vec(), VarScope::Module(Box::new(b"Main.M".to_vec()), true));
+        expect_that_pure!(log, r, eq(Run::Finished(Outcome::Thrown(declared))));
+        expect_that_pure!(log, find(&p.globals, b"y"), eq(None));
+
+        let mut s = Vec::new();
+        s.push(declare_in(module(1, b"Base"), b"y", true));
+        expect_that_pure!(log, run_in(s, with_m()).0, eq(Run::Finished(Outcome::Thrown(Exception::Refused(1503)))));
         Ok(())
     }).finish()
 }
