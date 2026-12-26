@@ -25,6 +25,7 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 | [tasks](tasks) | Julia's tasks, threads and waiting: what to settle before proving an engine, and what may follow a pause | an exact replay and the facts about switching are proved, and two mistakes found here are repaired in the definition; the recommendations are not |
 | [own-lowering](own-lowering) | `Base`'s methods as Verne's own parser and lowerer make them, run in place of Julia's | counted: 47.6% of the statements taken; 1,877 of 1,897 methods that ran agree |
 | [boot-load](boot-load) | Julia's own `boot.jl` and `essentials.jl`, loaded by the definition from an empty world, and compared with Julia | ran and replayed as a theorem; what needs our own prelude doesn't work in that world yet |
+| [walls](walls) | What gets slow in Verne's `main` as the library grows, measured with one command | ran, on made-up definitions |
 | [floor](floor) | What runs while the first 29 files of Julia's `Base` load, name by name, with Julia's answers | measured on 1.14.0-rc1; not proved to be the smallest set |
 | [transcribe](transcribe) | Rattle code whose contracts are about the definition's own functions | proved, 38 functions; a trial |
 | [kernel](kernel) | Julia's own `Base` on a kernel in Rattle | runs all 204 test programs; **nothing proved** |
