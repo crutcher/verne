@@ -1,5 +1,6 @@
 // Tests of tools/typescript/src/julia_tests.ts and lib/julia_tests.ts (#2551).
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
@@ -15,6 +16,7 @@ import {
   formatRank,
   inSetup,
   judge,
+  MAX_OUTPUT,
   type Outcome,
   parseFiles,
   parseKnown,
@@ -26,7 +28,7 @@ import {
   parseBlockers,
   parseRegistry,
   statusOf,
-  textUpTo,
+  readBounded,
   traceLines,
   survey,
   tally,
@@ -236,12 +238,22 @@ test("a run's status is `ok`, or its error's first line", () => {
   expect(statusOf(137, "")).toBe("exit 137");
 });
 
-test("a run's output is read up to a bound; past it, the run is stopped and there is no text", async () => {
+test("a run's output is held up to a bound, and all of it is counted and hashed", async () => {
   const stream = (...parts: string[]) => new Blob(parts).stream();
-  let stopped = 0;
-  expect(await textUpTo(stream("ab", "c"), 3, () => stopped++)).toBe("abc");
-  expect(await textUpTo(stream("ab", "cd"), 3, () => stopped++)).toBeNull();
-  expect(stopped).toBe(1);
+  const sha = (t: string) => createHash("sha256").update(t).digest("hex");
+  expect(await readBounded(stream("ab", "c"), 3)).toEqual({ text: "abc", bytes: 3, digest: sha("abc") });
+  expect(await readBounded(stream("ab", "cd", "ef"), 3)).toEqual({ text: "abc", bytes: 6, digest: sha("abcdef") });
+});
+
+test("output past the bound agrees only if the two print the same bytes in all", () => {
+  const head = "x".repeat(8);
+  const out = (tail: string): Outcome => ({ status: "ok", stdout: head, timedOut: false, bytes: MAX_OUTPUT + tail.length, digest: tail });
+  expect(judge("test", out("ab"), out("ab"), "p.jl").verdict).toBe("agree");
+  const past = judge("test", out("ab"), out("ac"), "p.jl");
+  expect(past.verdict).toBe("differ");
+  expect(past.detail).toContain(`past its first ${MAX_OUTPUT} bytes`);
+  const short: Outcome = { status: "ok", stdout: head, timedOut: false };
+  expect(judge("test", out("ab"), short, "p.jl").detail).toContain("8 bytes against");
 });
 
 test("an error's lines are those of the program its stack trace and its expression name", () => {

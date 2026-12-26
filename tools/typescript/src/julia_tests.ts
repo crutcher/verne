@@ -259,6 +259,12 @@ export interface Outcome {
   timedOut: boolean;
   /** For an error, the program's lines its stack trace names (`@ … prog.jl:4:5`, `in expression starting at prog.jl:3`). */
   lines?: number[];
+  /**
+   * For output past `MAX_OUTPUT` bytes: how many it printed in all, and their SHA-256. `stdout` is then the
+   * first `MAX_OUTPUT` bytes only.
+   */
+  bytes?: number;
+  digest?: string;
 }
 
 /** The lines of `file` (a program's path) that an error's stack trace in `stderr` names, in order, once each. */
@@ -280,24 +286,25 @@ export function statusOf(exit: number | null, stderr: string): string {
 }
 
 /**
- * The most a run may print. A program past it is stopped: one of `setprecision(10_000) do`'s, which
- * prints a 10,000-bit number a turn, once grew the tool past its memory while it held the output.
+ * The most of a run's output that is held. One of `setprecision(10_000) do`'s programs, which prints a
+ * 10,000-bit number a turn, once grew the tool past its memory while it held all of it. Past the bound a
+ * run goes on, and the rest is only counted and hashed: 31 programs, tests inside loops of 10^4 to 10^6
+ * turns (test/ranges.jl's `loop_range_values`, test/core.jl's `resize!(A, 1048577)`), print 1 to 135 MB
+ * in a few seconds, and are judged by the hash (`judge`).
  */
 export const MAX_OUTPUT = 1 << 20;
 
-/** A stream's text, or `null` once it passes `max` bytes (`over` is then called, once). */
-export async function textUpTo(stream: ReadableStream<Uint8Array>, max: number, over: () => void): Promise<string | null> {
+/** A stream read in full: its first `max` bytes as text, how many bytes it had, and their SHA-256. */
+export async function readBounded(stream: ReadableStream<Uint8Array>, max: number): Promise<{ text: string; bytes: number; digest: string }> {
   const chunks: Uint8Array[] = [];
-  let size = 0;
+  const hash = createHash("sha256");
+  let bytes = 0;
   for await (const chunk of stream) {
-    size += chunk.length;
-    if (size > max) {
-      over();
-      return null;
-    }
-    chunks.push(chunk);
+    hash.update(chunk);
+    if (bytes < max) chunks.push(chunk.subarray(0, max - bytes));
+    bytes += chunk.length;
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return { text: Buffer.concat(chunks).toString("utf8"), bytes, digest: hash.digest("hex") };
 }
 
 async function runOne(cmd: string[], file: string, seconds: number): Promise<Outcome> {
@@ -307,14 +314,15 @@ async function runOne(cmd: string[], file: string, seconds: number): Promise<Out
     timedOut = true;
     p.kill(9);
   }, seconds * 1000);
-  const [stdout, stderr] = await Promise.all([textUpTo(p.stdout, MAX_OUTPUT, () => p.kill(9)), new Response(p.stderr).text()]);
+  const [out, stderr] = await Promise.all([readBounded(p.stdout, MAX_OUTPUT), new Response(p.stderr).text()]);
   const exit = await p.exited;
   clearTimeout(timer);
-  if (stdout === null) return { status: `printed more than ${MAX_OUTPUT} bytes`, stdout: "", timedOut: false };
+  const stdout = out.text;
+  const over = out.bytes > MAX_OUTPUT ? { bytes: out.bytes, digest: out.digest } : {};
   // A `capped` run killed by its own `timeout` (exit 137, not at the cap) ran out of time too.
   if (exit === 137 && !stderr.includes("memory cap") && cmd[0]?.endsWith("probe.sh")) timedOut = true;
   const status = timedOut ? "timeout" : statusOf(exit, stderr);
-  return status === "ok" || timedOut ? { status, stdout, timedOut } : { status, stdout, timedOut, lines: traceLines(stderr, file) };
+  return status === "ok" || timedOut ? { status, stdout, timedOut, ...over } : { status, stdout, timedOut, ...over, lines: traceLines(stderr, file) };
 }
 
 /** `f` over `items`, at most `jobs` at once, the results in `items`' order. */
@@ -373,7 +381,13 @@ export function judge(
   const undefined_ = /^UndefVarError: `([^`]+)` not defined/.exec(verne.status);
   if (undefined_ && lacks(undefined_[1] ?? "") && julia.status !== verne.status) return { verdict: "refused", detail: `lacks ${undefined_[1]}` };
   const why = agree(shown(julia, path), shown(verne, path), ["float"], path, []);
-  return why === null ? { verdict: "agree", detail: "" } : { verdict: "differ", detail: `${verne.status} | ${why.split("\n")[0]}` };
+  if (why !== null) return { verdict: "differ", detail: `${verne.status} | ${why.split("\n")[0]}` };
+  // Past the held bytes, the two must print the same bytes: a float printed otherwise there differs.
+  if (julia.bytes !== verne.bytes || julia.digest !== verne.digest) {
+    const size = (o: Outcome) => o.bytes ?? Buffer.byteLength(o.stdout);
+    return { verdict: "differ", detail: `${verne.status} | the output differs past its first ${MAX_OUTPUT} bytes: ${size(verne)} bytes against ${size(julia)}` };
+  }
+  return { verdict: "agree", detail: "" };
 }
 
 /**
@@ -427,7 +441,9 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
       .digest("hex");
     const kept = join(cache, `${key}.json`);
     let expected: Outcome;
-    if (existsSync(kept)) expected = JSON.parse(readFileSync(kept, "utf8")) as Outcome;
+    // A run kept as stopped at the old output bound (`printed more than …`, before 2026-12-26) runs again.
+    const keptOutcome = existsSync(kept) ? (JSON.parse(readFileSync(kept, "utf8")) as Outcome) : undefined;
+    if (keptOutcome !== undefined && !keptOutcome.status.startsWith("printed more than")) expected = keptOutcome;
     else {
       expected = await runOne(capped(julia, 300), path, 310);
       // A run stopped at the cap or the clock is not Julia's answer: it is not kept.
