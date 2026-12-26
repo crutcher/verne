@@ -54,7 +54,7 @@ for(const id of cases){
   if(state.kind!=="V"||ordinary.g.data.some(v=>v.startsWith("2 ")))throw Error("Unexpected closure")
   counted.data=ordinary.g.data
   const cmd=(s:number,v:number)=>[[budget,fuel,s,v,state.n,ordinary.quiet,0].join(" ")]
-  const sample=Bun.spawnSync([work+"/counter/run"],{stdin:Buffer.from(counted.input(cmd(step,see))),timeout:180000})
+  const sample=Bun.spawnSync([work+"/"+name+"-counter"],{stdin:Buffer.from(counted.input(cmd(step,see))),timeout:180000})
   const check=Bun.spawnSync([ordinary.driver],{stdin:Buffer.from(ordinary.g.input(cmd(ordinary.step,ordinary.see))),timeout:180000})
   if(!check.success||!sample.success||!check.stdout.equals(sample.stdout))throw Error(id+" transcript mismatch")
   const ns=names.map(()=>0)

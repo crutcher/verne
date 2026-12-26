@@ -45,3 +45,28 @@ The script checks that removing labels recovers both original trees and
 that the measured transcript equals the ordinary transcript byte for byte.
 It writes a row even for an unused definition. Suffixes on names are from
 the standalone core, including generated match helpers.
+
+Use `cp "$W/counter/run" "$W/$stage-counter"` after compiling each
+instrument. Keep the normal driver at `$W/$stage`. A stage is one set of
+step and view programs and the corresponding two drivers. With these
+in place, `nice -n 19 bun desk/own/repeat.ts timed 3 port nth get` times
+three passes alternating forward and reverse. The tab-separated log in
+`$W/timed` is append-only. It gives stage, pass, ID, moves, CPU seconds
+(user plus system from GNU time) and elapsed seconds. The script compares
+the full driver transcripts, including all intermediate views.
+
+To isolate one addition in a group, remove the newest wrappers from
+the two code trees. The first command checks exact recovery of the
+previous stage. The second keeps just the first two additions.
+
+```sh
+nice -n 19 bun desk/own/ablate.ts get take strip 2
+nice -n 19 bun desk/own/ablate.ts - take same 4
+nice -n 19 bun desk/own/time.ts same
+nice -n 19 bun desk/own/profile.ts same
+```
+
+These intermediate measurements use derived code trees. The full groups
+have independently generated and checked equations. The instrumentation
+and timing scripts are outside those proofs. The scratch checker
+`nice -n 19 bun desk/own/check.ts Names` tests a single terms module.
