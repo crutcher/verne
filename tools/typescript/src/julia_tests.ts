@@ -168,15 +168,22 @@ export function parseKnown(text: string): Map<string, string> {
 /** A program's hash, as `passing.txt` records it: its text's SHA-256, the first 16 digits. */
 export const programHash = (program: string) => createHash("sha256").update(program).digest("hex").slice(0, 16);
 
-/** The Julia tree at `commit`, exported once. */
+/**
+ * The directories of the Julia tree that are exported: the tests, and what they `include` from outside
+ * them (test/operators.jl and test/abstractarray.jl load `Compiler/test/irutils.jl`).
+ */
+const EXPORTED = ["test", "stdlib", "Compiler/test"];
+
+/** The Julia tree at `commit`, exported once; again when `EXPORTED` has changed since. */
 function tree(commit: string): string {
   const at = join(BUILD, "src", commit);
-  if (existsSync(join(at, ".done"))) return at;
+  const done = join(at, ".done");
+  if (existsSync(done) && readFileSync(done, "utf8") === EXPORTED.join(" ")) return at;
   const clone = process.env.JULIA_SRC ?? join(homedir(), "git", "julia");
   mkdirSync(at, { recursive: true });
-  const archive = Bun.spawnSync(["sh", "-c", 'git -C "$0" archive "$1" test stdlib | tar -x -C "$2"', clone, commit, at]);
+  const archive = Bun.spawnSync(["sh", "-c", 'c=$0 r=$1 a=$2; shift 2; git -C "$c" archive "$r" "$@" | tar -x -C "$a"', clone, commit, at, ...EXPORTED]);
   if (archive.exitCode !== 0) throw new Exit(`error: can't export ${commit} from ${clone} (JULIA_SRC): ${archive.stderr}`, 2);
-  writeFileSync(join(at, ".done"), "");
+  writeFileSync(done, EXPORTED.join(" "));
   return at;
 }
 
