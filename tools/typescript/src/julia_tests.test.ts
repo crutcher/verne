@@ -156,6 +156,12 @@ test("a macro from a package is a name from outside: given the exports, only its
   expect(body(byId(sample()).get("128"))?.split("\n").slice(0, 2)).toEqual(["using Random", "using Printf"]);
 });
 
+test("1.14's `typegroup … end` is a definition of each of its structs: setup for a test that reads one", () => {
+  const x = byId(sample()).get("138");
+  expect(x?.need).toBe("helpers");
+  expect(body(x)?.startsWith("typegroup\n    struct TGA\n")).toBe(true);
+});
+
 test("a whole package's `using` keeps the packages that export a wanted name, or whose exports aren't known; other forms are kept as written", () => {
   const exports = new Map([
     ["Random", new Set(["randstring"])],
@@ -264,7 +270,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115, 122, 125, 128]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115, 122, 125, 128, 138]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -402,7 +408,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["36", "3", "8", "5", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["37", "3", "8", "6", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)

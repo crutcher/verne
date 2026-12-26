@@ -126,3 +126,13 @@ get!(() -> 2, d2, :k)
 # A macro from a package is a name from outside: of the `using` lines, only its package's comes with it.
 using Printf
 @test @sprintf("%d", 1) == "1"
+# 1.14's `typegroup … end` defines each of its structs.
+typegroup
+    struct TGA
+        b::Union{Nothing,TGB}
+    end
+    struct TGB
+        a::TGA
+    end
+end
+@test TGB(TGA(nothing)).a.b === nothing
