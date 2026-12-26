@@ -26,13 +26,18 @@ Base's, Base sealed after it (lower's README, "Base's own source"). It is progra
 axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. For now its statements
 may only add methods to functions Base already binds; Base's own helpers wait for modules (#2353).
 
+**When it is reached.** The host's builtins answer first. A builtin of Base's whose inner call meets a
+method of the program's (`first` of a program's iterator calls the program's `iterate`) refuses with
+R1507, and eval then runs the method dispatch finds for Base's function on those arguments
+(`deferred`): the prelude's rc1 method, when it has one. A call the host can answer never reaches it.
+
 **Adding a method.** Copy rc1's lines with their pin into the file named after rc1's, rerun the generator,
 and add a conformance program that reaches it. A block that can't be rc1's text verbatim doesn't go here
 until Verne runs that text.
 
 | Block | rc1 | Reached by |
 |---|---|---|
-| `first(itr)` | `base/abstractarray.jl:474-478` | not yet (#2065's next layer) |
+| `first(itr)` | `base/abstractarray.jl:474-478` | `first` of a program's iterator: conformance `run/base_method_first.jl`, `run/base_method_first_more.jl` (the builtin defers, R1507) |
 
 `indexed_iterate(I, i)` (`base/tuple.jl:163-172`), which destructuring a program's iterator needs, waits
 until `Base.indexed_iterate` is a function value of Base's: today it is an operation of lowering's only,
