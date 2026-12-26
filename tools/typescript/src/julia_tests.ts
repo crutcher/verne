@@ -36,7 +36,9 @@
  * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv` (`check`'s to `check.tsv`, so
  * that `rank` still reads the last `run`'s). Julia's runs are remembered
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
- * bytes and which Julia ran it. Every Julia this tool starts runs inside a 1 GB cap (`capped`:
+ * bytes and which Julia ran it. Which names each package of the files' `using` lines exports comes from
+ * `tools/julia/julia_tests_exports.jl` (remembered under `julia-tests-exports/`), so that a program keeps
+ * only the `using` lines of packages that export a name it reads. Every Julia this tool starts runs inside a 1 GB cap (`capped`:
  * `tools/shell/probe.sh --mem 1G`), the reader 20 files at a time. Verne is the built binary: `bazel build
  * //crates/verne/cli/verne` first.
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
@@ -83,7 +85,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
-import { extract, type Extracted, type FileShape, NEEDS, SKIPS } from "../lib/julia_tests.ts";
+import { type Exports, extract, type Extracted, type FileShape, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
 import { agree, normalize } from "./compare.ts";
@@ -92,6 +94,7 @@ export const DIR = join(ROOT, "tests", "conformance", "julia_tests");
 const BUILD = join(ROOT, "build", "julia_tests");
 const READER = join(ROOT, "tools", "julia", "julia_tests_read.jl");
 const CALLS = join(ROOT, "tools", "julia", "julia_tests_calls.jl");
+const EXPORTS = join(ROOT, "tools", "julia", "julia_tests_exports.jl");
 /** Programs a Julia reads for the call graph at once: a file's 800 took 0.8 GB. */
 const BATCH = 250;
 const BINARY = join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne");
@@ -241,11 +244,48 @@ function shapes(root: string, files: string[]): FileShape[] {
   return out;
 }
 
+/** The packages the files' whole-package `using` lines name (`Random`, `Base.MathConstants`), not their own modules. */
+export function packagesOf(files: FileShape[]): string[] {
+  const out = new Set<string>();
+  const visit = (st: Stmt): void => {
+    if (st.k === "using") for (const m of st.mods ?? []) if (/^\w+(\.\w+)*$/.test(m)) out.add(m);
+    for (const x of [...(st.body ?? []), ...(st.alt ?? []), ...(st.tests ?? []), ...(st.loop === undefined ? [] : [st.loop])]) visit(x);
+  };
+  for (const f of files) for (const st of f.body ?? []) visit(st);
+  return [...out].sort(byCodePoint);
+}
+
+/**
+ * The names each package exports, by `julia_tests_exports.jl` in the reference Julia, a package a Julia,
+ * each inside the cap, remembered in the reuse store (`julia-tests-exports/`) by the script, the Julia and
+ * the package. A package that doesn't load is left out (and remembered so): its `using` lines are kept.
+ */
+function exportsOf(packages: string[]): Exports {
+  const cache = join(storeDir(), "julia-tests-exports");
+  mkdirSync(cache, { recursive: true });
+  const identity = juliaIdentity(juliaCommand());
+  const script = readFileSync(EXPORTS);
+  const out: Exports = new Map();
+  for (const p of packages) {
+    const kept = join(cache, createHash("sha256").update(identity).update("\0").update(script).update("\0").update(p).digest("hex"));
+    if (!existsSync(kept)) {
+      const done = Bun.spawnSync(capped(juliaCommand(EXPORTS, p), 300), { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+      if (done.exitCode !== 0) console.error(`exports: ${p} doesn't load; its \`using\` lines are kept`);
+      writeFileSync(kept, done.exitCode === 0 ? `ok\n${done.stdout.toString()}` : "failed\n");
+    }
+    const [status, ...names] = readFileSync(kept, "utf8").split("\n");
+    if (status === "ok") out.set(p, new Set(names.filter((n) => n !== "")));
+  }
+  return out;
+}
+
 function extractAll(commit: string, files: string[]): Extracted[] {
   const root = tree(commit);
   const source = `Julia ${referenceJulia()} (${commit.slice(0, 10)})`;
+  const read = shapes(root, files);
+  const exports = exportsOf(packagesOf(read));
   // Programs are written to `build/julia_tests/programs/`, beside the tree's `src/COMMIT`.
-  return shapes(root, files).flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`)));
+  return read.flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`, exports)));
 }
 
 // ---- survey

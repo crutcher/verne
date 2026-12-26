@@ -655,16 +655,23 @@ function put_names!(d, use, macros, file_names, exs = Any[])
     # `Test` is the harness's, whichever `using Test` of the file binds it (test/syntax.jl's first is inside
     # a module): a program reads it through `using Test`, never through setup.
     d["use"] = sort!(unique([[String(s) for s in use if s in file_names && s !== :Test]; [x for x in macros if Symbol(x) in file_names]]))
-    d["ext"] = sort!([String(s) for s in use if (s === :Test || !(s in file_names)) && !isdefined(CLEAN, s) && !(s in KEYWORDS)])
+    # A macro neither the file, Base nor Test's harness defines comes from a package (`@dateformat_str`
+    # from Dates): it is `ext`, so that the package's `using` comes with it.
+    outside = [x for x in macros if startswith(x, "@") && !haskey(TEST_MACROS, x) && x != "@inferred" && !(Symbol(x) in file_names) && !isdefined(CLEAN, Symbol(x))]
+    d["ext"] = sort!([[String(s) for s in use if (s === :Test || !(s in file_names)) && !isdefined(CLEAN, s) && !(s in KEYWORDS) && !dotted(s)]; outside])
     m = sort!([x for x in macros if !haskey(TEST_MACROS, x) && x != "@inferred"])
     isempty(m) || (d["mac"] = m)
     # Test's exports, and `Test` itself (`Test.collect_test_logs()`), come with `using Test`.
     t = [x for x in d["ext"] if x == "Test" || Base.isexported(TEST, Symbol(x))]
     isempty(t) || (d["testnames"] = t)
-    g = Set{String}(String(s) for s in use if !(s in file_names) && isdefined(CLEAN, s) && !(s in KEYWORDS) && !(getfield(CLEAN, s) isa Module))
+    # A dotted operator (`.<<`) is Base's too: a Verne that stops at it lacks it.
+    g = Set{String}(String(s) for s in use if !(s in file_names) && ((isdefined(CLEAN, s) && !(s in KEYWORDS) && !(getfield(CLEAN, s) isa Module)) || dotted(s)))
     foreach(x -> qualified!(g, x), exs)
     isempty(g) || (d["glob"] = sort!(collect(g)))
 end
+
+"A dotted operator of Base's (`.+`, `.//`): broadcast syntax, not a name a package defines."
+dotted(s) = (t = String(s); length(t) > 1 && t[1] == '.' && Base.isoperator(Symbol(t[2:end])) && isdefined(CLEAN, Symbol(t[2:end])))
 
 "The names `Base.x` and `Core.x` that `x` reads (`Base.:+` too), written so."
 function qualified!(out, x)

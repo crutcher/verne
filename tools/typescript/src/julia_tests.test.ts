@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
-import { comparisonLines, extract, type Extracted, type FileShape, testLines } from "../lib/julia_tests.ts";
+import { comparisonLines, extract, type Extracted, type FileShape, keptPackages, testLines } from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
   asIssues,
@@ -20,6 +20,7 @@ import {
   loadBlocker,
   loads,
   MAX_OUTPUT,
+  packagesOf,
   type Outcome,
   parseFiles,
   parseKnown,
@@ -131,6 +132,51 @@ test("a name from a package keeps the file's `using` lines; a test inside a func
   expect(xs.get("46")).toMatchObject({ skip: "function" });
 });
 
+test("given the packages' exports, a whole package's `using` is kept only when it exports a name the program reads", () => {
+  const withExports = (names: string[]) =>
+    byId(extract(shape(), readFileSync(join(DATA, "test", "sample.jl")), "Julia X", undefined, new Map([["Random", new Set(names)]])));
+  expect(body(withExports(["randstring", "shuffle"]).get("43"))).toBe(`using Random\n${cmp(0, "operand_1 isa operand_2", "randstring()", "String")}\n`);
+  // No line binds `randstring` by its package's exports: the program has none, and Julia's run says whether
+  // the name was a local one the reader took for one from outside.
+  expect(body(withExports(["shuffle"]).get("43"))).toBe(`${cmp(0, "operand_1 isa operand_2", "randstring()", "String")}\n`);
+  // A package whose exports aren't known keeps its line.
+  const unknown = byId(extract(shape(), readFileSync(join(DATA, "test", "sample.jl")), "Julia X", undefined, new Map()));
+  expect(unknown.get("43")?.need).toBe("package");
+});
+
+test("a macro from a package is a name from outside: given the exports, only its package's `using` comes with it", () => {
+  const exports = new Map([
+    ["Random", new Set(["randstring"])],
+    ["Printf", new Set(["@printf", "@sprintf"])],
+  ]);
+  const x = byId(extract(shape(), readFileSync(join(DATA, "test", "sample.jl")), "Julia X", undefined, exports)).get("128");
+  expect(x?.need).toBe("package");
+  expect(body(x)).toBe(`using Printf\n${cmp(0, "operand_1 == operand_2", '@sprintf("%d", 1)', '"1"')}\n`);
+  // Without the exports, every `using` before the test is kept.
+  expect(body(byId(sample()).get("128"))?.split("\n").slice(0, 2)).toEqual(["using Random", "using Printf"]);
+});
+
+test("a whole package's `using` keeps the packages that export a wanted name, or whose exports aren't known; other forms are kept as written", () => {
+  const exports = new Map([
+    ["Random", new Set(["randstring"])],
+    ["LinearAlgebra", new Set(["I", "norm"])],
+  ]);
+  const wanted = new Set(["norm"]);
+  expect(keptPackages("using Random", ["Random"], wanted, exports)).toEqual([]);
+  expect(keptPackages("using LinearAlgebra", ["LinearAlgebra"], wanted, exports)).toEqual(["LinearAlgebra"]);
+  expect(keptPackages("using Random, LinearAlgebra", ["Random", "LinearAlgebra"], wanted, exports)).toEqual(["LinearAlgebra"]);
+  expect(keptPackages("using .Main.OffsetArrays, Dates", [".Main.OffsetArrays", "Dates"], wanted, exports)).toEqual([".Main.OffsetArrays", "Dates"]);
+  expect(keptPackages("using Test, Random", ["Test", "Random"], wanted, exports)).toEqual(["Test"]);
+  expect(keptPackages("using Random: shuffle", ["Random"], wanted, exports)).toBeNull();
+  expect(keptPackages("import Random", ["Random"], wanted, exports)).toBeNull();
+});
+
+test("the packages are the whole-package `using`s' paths, in any block, not the file's own modules", () => {
+  const st = (k: string, mods: string[], body: object[] = []) => ({ k, s: 0, e: 0, line: 1, mods, body });
+  const f = { path: "t.jl", body: [st("using", ["Random"]), st("testset", [], [st("using", ["Base.MathConstants", ".Mod", "..Test"])])] } as FileShape;
+  expect(packagesOf([f])).toEqual(["Base.MathConstants", "Random"]);
+});
+
 test("a comparison prints its verdict, then each term (#2557): chains, `!`, `isequal`, `<:`; other tests print their value", () => {
   const xs = byId(sample());
   expect(body(xs.get("49"))).toBe(`${cmp(0, "!(operand_1 == operand_2)", "1", "2")}\n`);
@@ -218,7 +264,7 @@ test("blockers rank by what they alone block, and in the greedy order that frees
 });
 
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115, 122, 125]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72, 76, 79, 83, 84, 91, 93, 98, 99, 108, 112, 115, 122, 125, 128]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -356,7 +402,7 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["35", "3", "8", "5", "0", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["36", "3", "8", "5", "0", "1"]);
 });
 
 // ---- the call graph (layer 4)
