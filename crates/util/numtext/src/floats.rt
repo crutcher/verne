@@ -1,0 +1,238 @@
+//! `Float64` read from text as Julia 1.14.0-rc1's `parse(Float64, s)` and `tryparse` read it (#2002):
+//! `read_f64` is the correctly rounded value, or why Julia fails, as data (`specs/Floats.antt`). The
+//! rounding is nat's `ratio_to_f64_bits`, RattleIeee's `round` of the exact ratio; the grammar is
+//! `Base.Parsers.parsefloat`'s. Each helper is one of the spec's functions.
+
+use nat::Nat;
+use crate::{at, lower, c_space, skip_spaces, matches, nan_tail, run, FloatError};
+
+ghost { use Rattle.numtext.specs.Floats as fl };
+ghost { from native.List use take, drop, length };
+ghost { from RattleIeee.Round use round };
+ghost { from RattleIeee.Float use binary64 };
+ghost { from RattleIntegers.Integer use pos, neg_ℤ, ltb_ℤ, positive_part, negative_part };
+
+/// `fl.ascii_end_f`: where `s` ends once trailing ASCII spaces are stripped.
+fn ascii_end(s: &[u8]) -> usize
+    ensures { result ≡ fl.ascii_end_f (length s.now) s.now (length s.now) }
+    ensures bound { result ≤ length s.now }
+{
+    let mut e = s.len();
+    while e >= 1 {
+        if !c_space(s[e - 1] as u64) {
+            return e;
+        }
+        e -= 1;
+    }
+    e
+}
+
+/// `fl.exponent (drop i s)`: the exponent from `i` to the end, or `None`.
+fn exponent(s: &[u8], i: usize) -> Option<i64>
+    requires { (length s.now < 2 ^ 60) × (i ≤ length s.now + 1) }
+    ensures { result ≡ fl.exponent (drop i s.now) }
+    ensures small { (x : ℤ) → result ≡ Some x → (positive_part x < 1000000000) × (negative_part x < 1000000000) }
+{
+    let first = at(s, i);
+    let neg = first == 45;
+    let j = if neg | (first == 43) { i + 1 } else { i };
+    if j >= s.len() {
+        return None;
+    }
+    let mut e: u64 = 0;
+    let mut k = j;
+    while k < s.len() {
+        let b = s[k] as u64;
+        if !((48 <= b) & (b <= 57)) {
+            return None;
+        }
+        if e < 100000000 {
+            e = e * 10 + (b - 48);
+        }
+        k += 1;
+    }
+    Some(if neg { -(e as i64) } else { e as i64 })
+}
+
+/// `fl.payload_of`: a NaN's payload from the characters between its parentheses.
+fn payload_of(inner: &[u8]) -> u64
+    requires { length inner.now < 2 ^ 60 }
+    ensures { result ≡ fl.payload_of inner.now }
+{
+    let base: u64 = if at(inner, 0) == 48 {
+        if (inner.len() >= 2) & (lower(at(inner, 1)) == 120) { 16 } else { 8 }
+    } else {
+        10
+    };
+    let start: usize = if base == 16 { 2 } else { 0 };
+    let (value, count, stop) = run(inner, start, base, Nat::zero());
+    if (count == 0) | (stop < inner.len()) {
+        return 0;
+    }
+    match value.to_u64() {
+        Some(p) => p % 2251799813685248,
+        None => 2251799813685247,
+    }
+}
+
+/// `fl.nan_payload`: the payload of `nan` or `nan(chars)`.
+fn nan_payload(v: &[u8]) -> u64
+    requires { length v.now < 2 ^ 60 }
+    ensures { result ≡ fl.nan_payload v.now }
+    ensures small { result < 2 ^ 51 }
+{
+    if v.len() < 5 {
+        return 0;
+    }
+    payload_of(&v[4..v.len() - 1])
+}
+
+/// The sign's word: 2^63 for a negative value.
+fn sign_word(neg: bool) -> u64
+    ensures { result ≡ cond neg (2 ^ 63) 0 }
+{
+    if neg { 9223372036854775808 } else { 0 }
+}
+
+/// `fl.special`: `inf`, `infinity`, `nan` or `nan(chars)`, in any case.
+fn special(neg: bool, v: &[u8]) -> Result<f64, FloatError>
+    requires { length v.now < 2 ^ 60 }
+    ensures { result ≡ fl.special neg v.now }
+{
+    let n = v.len();
+    if ((n == 3) & matches(v, b"inf", 0)) | ((n == 8) & matches(v, b"infinity", 0)) {
+        return Ok(f64::from_bits(sign_word(neg) + 9218868437227405312));
+    }
+    if matches(v, b"nan", 0) & nan_tail(v, 3) {
+        return Ok(f64::from_bits(sign_word(neg) + 9221120237041090560 + nan_payload(v)));
+    }
+    Err(FloatError::FloatInvalid)
+}
+
+/// `fl.on_round (round binary64 neg num den)`: the float nearest to `num / den`, or why Julia fails.
+fn rounded(neg: bool, num: &Nat, den: &Nat) -> Result<f64, FloatError>
+    requires { 0 < den.now }
+    ensures { result ≡ fl.on_round (round binary64 neg num.now den.now) }
+{
+    let bits = num.ratio_to_f64_bits(den, neg);
+    let magnitude = bits % 9223372036854775808;
+    if magnitude == 9218868437227405312 {
+        return Err(FloatError::FloatOverflow);
+    }
+    if magnitude == 0 {
+        return Err(FloatError::FloatUnderflow);
+    }
+    Ok(f64::from_bits(bits))
+}
+
+/// `fl.decimal`: `± d × 10^e`, for `0 < d < 10^nd`. From 10^309 every value overflows, and below
+/// 10^-324 every value underflows, so only the exponents between are computed.
+fn decimal(neg: bool, d: &Nat, e: i128, nd: u64) -> Result<f64, FloatError>
+    requires { (0 < d.now) × (d.now < 10 ^ nd) × (nd < 2 ^ 62) }
+    requires range { (ltb_ℤ e (neg_ℤ (pos (2 ^ 62))) ≡ false) × (ltb_ℤ (pos (2 ^ 62)) e ≡ false) }
+    ensures { result ≡ fl.decimal neg d.now e }
+{
+    if e >= 309 {
+        return Err(FloatError::FloatOverflow);
+    }
+    let ten = Nat::from_u64(10);
+    if e >= 0 {
+        return rounded(neg, &d.mul(&ten.pow(e as u64)), &Nat::from_u64(1));
+    }
+    let m = (-e) as u64;
+    if m >= nd + 324 {
+        return Err(FloatError::FloatUnderflow);
+    }
+    rounded(neg, d, &ten.pow(m))
+}
+
+/// `fl.binary`: `± d × 2^k`, for `0 < d < 16^nd`. From 2^1024 every value overflows, and below
+/// 2^-1075 every value underflows, so only the exponents between are computed.
+fn binary(neg: bool, d: &Nat, k: i128, nd: u64) -> Result<f64, FloatError>
+    requires { (0 < d.now) × (d.now < 16 ^ nd) × (nd < 2 ^ 61) }
+    requires range { (ltb_ℤ k (neg_ℤ (pos (2 ^ 63))) ≡ false) × (ltb_ℤ (pos (2 ^ 63)) k ≡ false) }
+    ensures { result ≡ fl.binary neg d.now k }
+{
+    let w = d.bit_length();
+    let one = Nat::from_u64(1);
+    if k >= 0 {
+        let up = k as u64;
+        if (up as u128) + w > 1024 {
+            return Err(FloatError::FloatOverflow);
+        }
+        return rounded(neg, &d.shl(up), &one);
+    }
+    let m = (-k) as u64;
+    if w + 1075 <= (m as u128) {
+        return Err(FloatError::FloatUnderflow);
+    }
+    rounded(neg, d, &one.shl(m))
+}
+
+/// `fl.number`: a number in `base` (10 or 16) from `i`.
+fn number(v: &[u8], i: usize, neg: bool, base: u64) -> Result<f64, FloatError>
+    requires bases { (base ≡ 10) ⊎ (base ≡ 16) }
+    requires short { (length v.now < 2 ^ 60) × (i ≤ length v.now) }
+    ensures { result ≡ fl.number neg base v.now i }
+{
+    let (whole, nw, j) = run(v, i, base, Nat::zero());
+    let j2 = if at(v, j) == 46 { j + 1 } else { j };
+    let (d, nf, r) = run(v, j2, base, whole);
+    if nw + nf == 0 {
+        return Err(FloatError::FloatInvalid);
+    }
+    let marker: u64 = if base == 10 { 101 } else { 112 };
+    let x = if lower(at(v, r)) == marker {
+        exponent(v, r + 1)
+    } else if r == v.len() {
+        Some(0)
+    } else {
+        None
+    };
+    let Some(x) = x else {
+        return Err(FloatError::FloatInvalid);
+    };
+    if d.is_zero() {
+        return Ok(f64::from_bits(sign_word(neg)));
+    }
+    if base == 10 {
+        return decimal(neg, &d, (x as i128) - (nf as i128), nw + nf);
+    }
+    binary(neg, &d, (x as i128) - 4 * (nf as i128), nw + nf)
+}
+
+/// `fl.read_body`: the text without its spaces.
+fn read_body(u: &[u8]) -> Result<f64, FloatError>
+    requires { length u.now < 2 ^ 60 }
+    ensures { result ≡ fl.read_body u.now }
+{
+    let first = at(u, 0);
+    let neg = first == 45;
+    let v = if neg | (first == 43) { &u[1..] } else { u };
+    if v.len() == 0 {
+        return Err(FloatError::FloatInvalid);
+    }
+    let b = at(v, 0);
+    if !(((48 <= b) & (b <= 57)) | (b == 46)) {
+        return special(neg, v);
+    }
+    if (b == 48) & (lower(at(v, 1)) == 120) {
+        return number(v, 2, neg, 16);
+    }
+    number(v, 0, neg, 10)
+}
+
+/// `text` as a `Float64`, as Julia 1.14.0-rc1's `parse(Float64, text)` reads it (`fl.read_f64`): the
+/// correctly rounded value (to nearest, ties to even), `inf`, `infinity` and `nan` in any case, and a
+/// NaN's payload from `nan(n)`; or `FloatInvalid` for text the grammar refuses, `FloatOverflow` past
+/// the largest float, `FloatUnderflow` for a nonzero value that rounds to zero. `tryparse` gives
+/// `nothing` for each failure, and `parse` throws `cannot parse "…" as Float64`.
+pub fn read_f64(text: &[u8]) -> Result<f64, FloatError>
+    requires short { length text.now < 2 ^ 60 }
+    ensures { result ≡ fl.read_f64 text.now }
+{
+    let i = skip_spaces(text, 0);
+    let u = &text[i..];
+    let e = ascii_end(u);
+    read_body(&u[..e])
+}

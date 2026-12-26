@@ -7,10 +7,11 @@ digits are prettified are Julia's rules, so they live in util. `to_text` reads a
 `BigFloat::parts()`, whose contract ties the parts to the value.
 
 And `ints::read_int` and `ints::read_bool` read an integer of 8 to 128 bits, or a `Bool`, from run-time
-text as Julia's `parse` and `tryparse` do (#2002), giving the error `parse` throws as data (`IntError`).
+text as Julia's `parse` and `tryparse` do (#2002), giving the error `parse` throws as data (`IntError`);
+`floats::read_f64` reads a `Float64`, correctly rounded, as `parse(Float64, s)` does (#2002).
 
-**Use it when** you need a BigFloat from Julia source text, or Julia's text of one; or an integer or a
-`Bool` from text as `parse(T, s; base)` reads it.
+**Use it when** you need a BigFloat from Julia source text, or Julia's text of one; or an integer, a
+`Bool` or a `Float64` from text as `parse(T, s; base)` reads it.
 
 **Not for** the arithmetic (that is `bigfloat`), integer literals in source (the lexer's rules:
 underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's convention).
@@ -21,6 +22,8 @@ underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's c
 | `to_text(x)` | `specs.text_of`, or `specs.text_exact` past a binary exponent of 2^17: Julia's `string(x)`, which is MPFR's `%Re` (`sig_digits p = 1 + ceil(p·log₁₀2)` digits, to nearest, ties to even) through Julia's `_prettify_bigfloat` (trailing zeros stripped; plain for decimal exponents from -4 to 5, `d.ddde±X` otherwise). `NaN`, `Inf`, `-Inf`, `0.0`, `-0.0`. Past a binary exponent of 2^17 the digits come from `sci_far` (Ziv's strategy, #253, `SCI_FUEL` rounds): the exact digits (`scientific_exact`), or `None` when its rounds don't decide, never a wrong digit. Past a precision of 2^16 (#1572), `text_exact` up to 2^20 bits and `None` past it: the digits are computed exactly (`sci_exact`) within a binary exponent of twice the precision, where they may end in zeros or a tie, which Ziv's bounds never decide, and by `sci_far` past it, where neither arises. `sci` gives the digits and exponent alone. |
 | `ints::read_int(text, signed, bits, base)` | `specs.Ints.read_int`: Julia 1.14.0-rc1's `parse(T, text; base)` for the integer type of `bits` bits (1 to 128), signed or not, `base` 0 for none (`Base.parseint_utf8` and `Base.throw_parseint_error`, over `Base.Parsers.parseint`): `Ok((negative, magnitude))`, or the error Julia throws, where `tryparse` gives `nothing`. Julia's `isspace` before and after the number and after a sign, one sign for a signed type only, a `0x`/`0o`/`0b` prefix only when no base is given, bases 2 to 62 by `Parsers.digitvalue` (lower case is 36 to 61 past base 36), and overflow by the width's bounds. |
 | `ints::read_bool(text, base)` | `specs.Ints.read_bool`: `parse(Bool, text; base)`: a lone `0` or `1`, text that begins with a digit read as `UInt8` if it is 0 or 1, or `true`/`false` with spaces around it. |
+| `floats::read_f64(text)` | `specs.Floats.read_f64`: Julia 1.14.0-rc1's `parse(Float64, text)` (`tryparse_internal(::Type{Float64}, …)` over `Base.Parsers.parsefloat`): ASCII spaces stripped from both ends, a sign, then `inf`, `infinity`, `nan` or `nan(chars)` in any case (the payload as rc1 reads it, glibc's way), a hex float after `0x`, or a decimal with an optional point and exponent; no underscores. A number is its exact value rounded by RattleIeee's `round` (nat's `ratio_to_f64_bits`): the correctly rounded `Float64`, subnormals included. Past the largest float it is `FloatOverflow`, and a nonzero value that rounds to zero is `FloatUnderflow`, where Julia's `tryparse` gives `nothing`; exponents past those every value overflows or underflows at are answered without computing their powers. |
+| `FloatError` | Why text isn't a `Float64`: `FloatInvalid`, `FloatOverflow`, `FloatUnderflow` (`Base.Parsers`' `INVALID`, `OVERFLOW`, `UNDERFLOW`). The caller writes `cannot parse "…" as Float64`. |
 | `IntError` | Why text isn't an integer or a `Bool`, as the error `parse` throws: `Empty`, `Premature`, `Overflow`, `Extra`, `Digit(base, i)` (the character that starts at byte `i`), and `Bool`'s `BoolEmpty`, `BoolBlank`, `NotBool`. A caller writes the message, with the text's `repr`. |
 | `ParseError` | `Invalid` for text the grammar refuses (where Julia's `tryparse` gives `nothing`, a 0 byte included), and `TooLarge` for a decimal past 30,000 and inside 2^62 that Ziv's strategy doesn't decide (#253). |
 | `decimal_length`, `decimal_exponent`, `round_scaled`, `sci` | the decimal digits and exponent `to_text` writes, for the driver and tests. |
@@ -54,6 +57,15 @@ underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's c
   table of 87 texts with the reference Julia's answers (each error by its message), and the law that
   `n` written in any base reads back as `n` at every width that holds it, signed, negative and around
   spaces, and overflows past it. Against Julia: the bigfloat difftest's `intparse` operation.
+- **`Float64`** (#2002): `src/floats.rt` is proved equal to `specs/Floats.antt` (the exponent's loop by
+  `proofs/Invariants.antt`; `proofs/Floats.antt` shows that every exponent the code doesn't compute
+  overflows or underflows, `round-over` and `round-under`, and bounds the digits `run` reads). Tests: a
+  table of 142 texts with the reference Julia's answers (each failure by its `Base.Parsers` kind), and
+  the law `parse(Float64, string(BigFloat(x))) === x` on 5,000 patterns of every kind (17 digits, by
+  this crate's `to_text`). Against Julia: the bigfloat difftest's `f64parse` operation, which fuzzes decimals at
+  the midpoints between floats. Why not `parse` at 53 bits then `Float64`: that rounds twice, and
+  below the normal range a value just past a midpoint lands on it at 53 bits and then goes to even
+  (#2002: `(2.5 + 2^-60)·2^-1074` reads as 2 units, where the answer is 3).
 - **Against Julia:** the bigfloat difftest's `parse` and `string` operations (texts with exponents of
   up to 30 digits, and `string` at binary exponents up to 2^63, since #253, and at precisions just past
   2^16, since #1572), through

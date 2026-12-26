@@ -95,6 +95,89 @@ export function genFloatText(c: Choices): bigint {
   return bytesInt(out);
 }
 
+const F64_SPACES = [" ", "\t", "\n", "\x0b", "\x0c", "\r", "\u00a0", "\u2000"].map(utf8);
+const F64_WORDS = [
+  "inf", "infinity", "nan", "nan()", "nan(123)", "nan(0x1F)", "nan(017)", "nan(08)", "nan(x_1)", "nan(",
+  "infin", "nan(18446744073709551616)", "nan(0x)", "nan(1))",
+].map(ascii);
+const F64_RADIXES = [
+  ["", "0123456789"],
+  ["", "0000000123456789"],
+  ["0x", "0123456789abcdefABCDEF"],
+  ["0X", "0f"],
+].map(([prefix, digits]) => [ascii(prefix as string), ascii(digits as string)] as const);
+
+/**
+ * The exact decimal of a binary64 midpoint (or float) near a random pattern, as `digits` `e` `exponent`:
+ * sometimes cut to fewer significant digits, and nudged by -1, 0 or 1 in its last digit. Rounding is
+ * hardest there: up to 767 significant digits decide it.
+ */
+function nearMidpoint(c: Choices): number[] {
+  const k = c.draw(3);
+  const field = k === 0n ? c.draw(2046) : k === 1n ? c.draw(3) : k === 2n ? 2044n + c.draw(2) : 1023n + c.draw(60) - 30n;
+  const frac = c.draw((1n << 52n) - 1n);
+  const m = field === 0n ? frac : frac | (1n << 52n);
+  const e = (field === 0n ? 1n : field) - 1075n;
+  const twice = 2n * m + (c.draw(3) !== 0n ? 1n : 0n);
+  let digits = e - 1n >= 0n ? twice << (e - 1n) : twice * 5n ** (1n - e);
+  let exp = e - 1n >= 0n ? 0n : e - 1n;
+  const text = digits.toString();
+  if (c.draw(1) === 0n && text.length > 1) {
+    const keep = 1 + Number(c.draw(BigInt(Math.min(text.length - 1, 40))));
+    digits = BigInt(text.slice(0, keep));
+    exp += BigInt(text.length - keep);
+  }
+  digits += c.draw(2) - 1n;
+  if (digits < 0n) digits = 0n;
+  return ascii(`${digits}e${exp}`);
+}
+
+/**
+ * Text for parse(Float64, ...) (#2002), as a number whose bytes are the text: ASCII spaces (a
+ * non-ASCII one sometimes, which rc1 refuses), a sign, then a word (inf, infinity, nan with a payload)
+ * in any case, a decimal near a midpoint between two floats, or digits in decimal or after 0x with a
+ * point and an exponent (e or p, small, near the range's ends, or far past them); then spaces.
+ * Sometimes a byte is replaced with any byte but a digit.
+ */
+export function genF64Text(c: Choices): bigint {
+  const out: number[] = [];
+  for (let i = c.draw(2) === 0n ? c.draw(2) : 0n; i > 0n; i--) out.push(...at(F64_SPACES, c.draw(7)));
+  out.push(...at(SIGNS, c.draw(3)));
+  const kind = c.draw(5);
+  if (kind === 0n) {
+    for (const ch of at(F64_WORDS, c.draw(13))) out.push(97 <= ch && ch <= 122 && c.draw(1) !== 0n ? ch ^ 32 : ch);
+  } else if (kind === 1n) {
+    out.push(...nearMidpoint(c));
+  } else {
+    const [prefix, digits] = at(F64_RADIXES, c.draw(1) !== 0n ? c.draw(3) : 0n);
+    const hex = prefix.length > 0;
+    out.push(...prefix);
+    const many = c.draw(7) === 0n ? 20n + c.draw(30) : c.draw(19);
+    for (let i = many; i > 0n; i--) out.push(at(digits, c.draw(digits.length - 1)));
+    if (c.draw(1) !== 0n) {
+      out.push(0x2e);
+      for (let i = c.draw(7) === 0n ? 20n + c.draw(30) : c.draw(8); i > 0n; i--) out.push(at(digits, c.draw(digits.length - 1)));
+    }
+    if (c.draw(1) !== 0n) {
+      out.push(at(hex ? ascii("pP") : ascii("eE"), c.draw(1)));
+      out.push(...at(EXPONENT_SIGNS, c.draw(2)));
+      const r = c.draw(3);
+      const n = r === 0n ? c.draw(30) : r === 1n ? (hex ? 1000n : 280n) + c.draw(hex ? 120n : 60n) : r === 2n ? c.draw(400) : c.draw(10n ** 12n);
+      out.push(...ascii(n.toString()));
+    }
+  }
+  for (let i = c.draw(2) === 0n ? c.draw(2) : 0n; i > 0n; i--) out.push(...at(F64_SPACES, c.draw(7)));
+  if (out.length > 0 && c.draw(15) === 0n) {
+    const b = Number(c.draw(255));
+    const i = c.draw(out.length - 1);
+    out[Number(i)] = 48 <= b && b <= 57 ? 58 : b;
+  }
+  return bytesInt(out);
+}
+
+/** A word that only fills a line to the four words the driver replies to (`f64parse`); no choice drawn. */
+export const genZero = (_c: Choices): bigint => 0n;
+
 const INT_SPACES = [" ", "\t", "\n", "\u00a0", "\u0085", "\u1680", "\u2000", "\u2028", "\u3000", "\u202f"].map(utf8);
 const INT_SIGNS = ["", "", "-", "+"].map(ascii);
 const INT_PREFIXES = ["", "", "", "0x", "0o", "0b", "0X", "0B", "0"].map(ascii);
@@ -244,6 +327,8 @@ export const GENERATORS: Record<string, Generator> = {
   strprecision: genStrPrecision,
   strexp: genStrExp,
   floattext: genFloatText,
+  f64text: genF64Text,
+  zero: genZero,
   inttext: genIntText,
   intsigned: genIntSigned,
   intbits: genIntBits,
@@ -274,6 +359,7 @@ export const CRATE: Crate = {
     decz: ["int", "bigdecexp", "precision", "bfmode"],
     parse: ["floattext", "precision", "bfmode"],
     intparse: ["inttext", "intsigned", "intbits", "intbase"],
+    f64parse: ["f64text", "zero", "zero"],
     sci: ["int", "precision", "bfexp", "precision"],
     str: ["strint", "strprecision", "strexp"],
     toint: ["int", "precision", "bfexp", "bfmode"],

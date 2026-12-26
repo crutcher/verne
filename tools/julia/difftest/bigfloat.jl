@@ -79,6 +79,21 @@ function int_parse(t, sg, bits, base)
     end
 end
 
+# `tryparse(Float64, text)` as the driver writes it (#2002): the pattern in hex, or for `nothing` the
+# `Base.Parsers` failure `parsefloat` gives the text without its ASCII spaces, as rc1's `tryparse` reads it.
+function f64_parse(t, _, _)
+    s = text_of(t)
+    r = tryparse(Float64, s)
+    r === nothing || return Symbol(string(reinterpret(UInt64, r), base = 16))
+    i, j = 1, ncodeunits(s)
+    while i <= j && Base.isspace_ascii(codeunit(s, i)); i += 1; end
+    while j >= i && Base.isspace_ascii(codeunit(s, j)); j -= 1; end
+    k = Base.Parsers.parsefloat(Float64, codeunits(s), i, j)
+    k === Base.Parsers.OVERFLOW && return :overflow
+    k === Base.Parsers.UNDERFLOW && return :underflow
+    return :invalid
+end
+
 OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
@@ -96,6 +111,8 @@ OPS = Dict(
     end,
     # `parse(T, text; base)` for an integer type, or `Bool` for a width of 1 (#2002).
     "intparse" => int_parse,
+    # `parse(Float64, text)` (#2002).
+    "f64parse" => f64_parse,
     # m significant digits of a × 2^k (to nearest), and the decimal exponent: MPFR's %.(m-1)Re.
     "sci" => (a, pa, k, m) -> (pa < 1 || m < 1) ? :error : begin
         x = scaled(a, pa, k)

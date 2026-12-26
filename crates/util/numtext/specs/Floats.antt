@@ -1,0 +1,150 @@
+-- `Float64` read from text as Julia 1.14.0-rc1's `parse(Float64, s)` and `tryparse(Float64, s)` read
+-- it (#2002): `tryparse_internal(::Type{T}, s, i, j)` in `base/parse.jl`, which strips ASCII spaces
+-- from both ends and hands the rest to `Base.Parsers.parsefloat` (`base/parsers/floats.jl`). Indices
+-- are 0-based, where Julia's are 1-based.
+--
+-- The grammar, on the bytes: [ASCII spaces] [sign] then `inf`, `infinity`, `nan` or `nan(chars)`
+-- in any case; or `0x` (any case) and hex digits with an optional point and an optional `p`
+-- exponent; or decimal digits with an optional point and an optional `e` exponent (either case);
+-- then [ASCII spaces]. At least one digit; an exponent has an optional sign and at least one
+-- decimal digit. No underscores, no other spaces.
+--
+-- A number's value is its exact value, `d × 10^e` or `d × 2^k`, rounded to binary64 by RattleIeee's
+-- `round` (to nearest, ties to even, subnormals as the format has them): the correctly rounded
+-- value. Julia fails where it overflows to an infinity (`OVERFLOW`) or where a nonzero value rounds
+-- to zero (`UNDERFLOW`). The only departure from the exact value is Julia's own: an exponent's
+-- digits stop growing once it reaches 10^8 (`scanexponent`), which only a text of more than 10^8
+-- digits can tell apart.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌, ◌%◌
+from RattleGenerated.Prelude use Bool, false, true, cond, not, eqb, ltb, leb, ◌&&◌, ◌||◌, Result, Ok, Err
+from RattleGenerated.Prelude use Option, Some, None
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌, positive_part, negative_part
+from RattleIeee.Float use Float, nan, inf, fin, binary64
+from RattleIeee.Round use round
+from native.List use length, take, drop
+from std.List use List, [], ◌∷◌
+from Rattle.numtext.specs use at, c_space, lower, matches, nan_tail, skip_spaces, signed, Run, run
+from Rattle.numtext.types use FloatError, FloatInvalid, FloatOverflow, FloatUnderflow
+
+-- ---- Spaces
+
+-- Where `t` ends once trailing ASCII spaces (`isspace_ascii`: C's `isspace`) are stripped from its
+-- first `e` bytes, by fuel `f` (each step takes one byte, so `e` is enough).
+abbrev pub ascii_end_f : ℕ → List ℕ → ℕ → ℕ
+ascii_end_f zero t e = e
+ascii_end_f (suc f) t e = cond (leb 1 e && c_space (at t (e - 1))) (ascii_end_f f t (e - 1)) e
+
+-- The text without ASCII spaces at either end.
+abbrev pub trimmed : List ℕ → List ℕ
+trimmed t = let u = skip_spaces t in take (ascii_end_f (length u) u (length u)) u
+
+-- ---- The value
+
+-- A rounded value as Julia's `parsefloat` gives it: an infinity is `OVERFLOW`, and a zero (from a
+-- nonzero value) `UNDERFLOW`.
+abbrev pub on_round : Float → Result Float FloatError
+on_round (nan s q p) = Ok (nan s q p)
+on_round (inf s) = Err FloatOverflow
+on_round (fin s m e) = cond (eqb m 0) (Err FloatUnderflow) (Ok (fin s m e))
+
+-- `± d × 10^e`, for `0 < d`, correctly rounded.
+abbrev pub decimal : Bool → ℕ → ℤ → Result Float FloatError
+decimal neg d e = on_round (round binary64 neg (d * 10 ^ positive_part e) (10 ^ negative_part e))
+
+-- `± d × 2^k`, for `0 < d`, correctly rounded.
+abbrev pub binary : Bool → ℕ → ℤ → Result Float FloatError
+binary neg d k = on_round (round binary64 neg (d * 2 ^ positive_part k) (2 ^ negative_part k))
+
+-- ---- Numbers
+
+-- An exponent's decimal digits, all of the list (`scanexponent`): the value stops growing once it
+-- reaches 10^8. `None` at a byte that isn't a digit.
+abbrev pub exp_digits : ℕ → List ℕ → Option ℕ
+exp_digits acc [] = Some acc
+exp_digits acc (b ∷ rest) =
+    cond (leb 48 b && leb b 57) (exp_digits (cond (ltb acc 100000000) (acc * 10 + (b - 48)) acc) rest) None
+
+abbrev pub signed_exp : Bool → Option ℕ → Option ℤ
+signed_exp s None = None
+signed_exp s (Some n) = Some (signed s n)
+
+-- An exponent after its marker, to the end of the text: an optional sign, then one digit or more.
+abbrev pub exponent : List ℕ → Option ℤ
+exponent l =
+    let neg = eqb (at l 0) 45 in
+    let ds = cond (neg || eqb (at l 0) 43) (drop 1 l) l in
+    cond (eqb (length ds) 0) None (signed_exp neg (exp_digits 0 ds))
+
+-- The exponent's marker in `base`: `e` for 10, `p` for 16.
+abbrev pub marker_of : ℕ → ℕ
+marker_of base = cond (eqb base 10) 101 112
+
+-- The value of the digits `d`, `nf` of them after the point, with the exponent `x`: a zero keeps the
+-- sign; else the digits times 10^(x - nf), or 2^(x - 4·nf) in hex.
+abbrev pub value_of : Bool → ℕ → ℕ → ℕ → Option ℤ → Result Float FloatError
+value_of neg base d nf None = Err FloatInvalid
+value_of neg base d nf (Some x) =
+    cond (eqb d 0) (Ok (fin neg 0 (pos 0)))
+      (cond (eqb base 10) (decimal neg d (x -ℤ pos nf)) (binary neg d (x -ℤ pos (4 * nf))))
+
+-- A number in `base` (10 or 16) from `i` of `v`: digits, an optional point and digits (one digit at
+-- least in all), then the marker and an exponent, or the end. Numtext's `run` reads the digits.
+abbrev pub number : Bool → ℕ → List ℕ → ℕ → Result Float FloatError
+number neg base v i =
+    let w = run base 0 0 (drop i v) in
+    let j = i + Run.count w in
+    let j2 = cond (eqb (at v j) 46) (j + 1) j in
+    let f = run base (Run.acc w) 0 (drop j2 v) in
+    let r = j2 + Run.count f in
+    let x = cond (eqb (lower (at v r)) (marker_of base)) (exponent (drop (r + 1) v))
+      (cond (eqb r (length v)) (Some (pos 0)) None) in
+    cond (eqb (Run.count w + Run.count f) 0) (Err FloatInvalid) (value_of neg base (Run.acc f) (Run.count f) x)
+
+-- ---- inf and nan
+
+-- A NaN's payload from the characters inside `nan(…)` (`nanpayload`): read as C's `strtoull` reads
+-- an unsigned integer (decimal, `0x` hex or `0` octal) when it reads all of them, `2^64 - 1` past
+-- `UInt64`, else 0; kept to the 51 bits below the quiet bit.
+abbrev pub payload_of : List ℕ → ℕ
+payload_of inner =
+    let base = cond (eqb (at inner 0) 48) (cond (leb 2 (length inner) && eqb (lower (at inner 1)) 120) 16 8) 10 in
+    let r = run base 0 0 (drop (cond (eqb base 16) 2 0) inner) in
+    cond (ltb 0 (Run.count r) && eqb (length (Run.rest r)) 0)
+      (cond (ltb (Run.acc r) (2 ^ 64)) (Run.acc r % 2 ^ 51) (2 ^ 51 - 1)) 0
+
+-- The payload of `nan` (0) or `nan(chars)`: the characters between the parentheses.
+abbrev pub nan_payload : List ℕ → ℕ
+nan_payload v = cond (leb 5 (length v)) (payload_of (drop 4 (take (length v - 1) v))) 0
+
+abbrev pub inf_word : List ℕ
+inf_word = 105 ∷ 110 ∷ 102 ∷ []
+
+abbrev pub infinity_word : List ℕ
+infinity_word = 105 ∷ 110 ∷ 102 ∷ 105 ∷ 110 ∷ 105 ∷ 116 ∷ 121 ∷ []
+
+abbrev pub nan_word : List ℕ
+nan_word = 110 ∷ 97 ∷ 110 ∷ []
+
+-- `inf`, `infinity`, `nan` or `nan(chars)` after the sign, in any case (`parsespecial`); `chars` are
+-- ASCII letters, digits and `_`.
+abbrev pub special : Bool → List ℕ → Result Float FloatError
+special neg v =
+    cond ((eqb (length v) 3 && matches v inf_word 0) || (eqb (length v) 8 && matches v infinity_word 0)) (Ok (inf neg))
+      (cond (matches v nan_word 0 && nan_tail (drop 3 v)) (Ok (nan neg true (nan_payload v))) (Err FloatInvalid))
+
+-- ---- The whole text
+
+-- What the text without its spaces reads as (`parsefloat`): a sign, then a special word unless the
+-- next byte is a digit or a point, then a hex number after `0x`, else a decimal one.
+abbrev pub read_body : List ℕ → Result Float FloatError
+read_body u =
+    let neg = eqb (at u 0) 45 in
+    let v = cond (neg || eqb (at u 0) 43) (drop 1 u) u in
+    let b = at v 0 in
+    cond (eqb (length v) 0) (Err FloatInvalid)
+      (cond (not ((leb 48 b && leb b 57) || eqb b 46)) (special neg v)
+        (cond (eqb b 48 && eqb (lower (at v 1)) 120) (number neg 16 v 2) (number neg 10 v 0)))
+
+-- `parse(Float64, text)`: the value, or why Julia fails (`tryparse` gives `nothing` for each).
+abbrev pub read_f64 : List ℕ → Result Float FloatError
+read_f64 t = read_body (trimmed t)
