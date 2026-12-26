@@ -27,7 +27,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from RattleGenerated.Prelude use min
 from Rattle.base.specs use Value, bool, int, nothing, ok, thrown, symbol
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit, int as lit_int
 from Rattle.syntax.specs.Literal use IntLiteral
@@ -113,10 +113,11 @@ abbrev pub place : ℕ → Build → Build
 place l b = record { items = Build.items b ++ (label l ∷ []); temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
   base = Build.base b; defs = Build.defs b }
 
--- The bindings' slots, and the labels that continue and break each enclosing loop, the innermost first.
+-- The bindings' slots, and for each enclosing loop, the innermost first, the labels that continue and
+-- break it and the slot its value is left in (#962: a `break` sets it, as the loop's normal exit does).
 pub record Ctx : Type 0 where
   pub slots : ℕ
-  pub loops : List (ℕ × ℕ)
+  pub loops : List (ℕ × ℕ × ℕ)
   -- The innermost `for`'s element, which its variable takes (`nothing` outside one).
   pub elem : LOperand
   -- Inside an index of `x[i, ...]` (#417): `x`'s value, which `end` and `begin` there are the
@@ -160,6 +161,13 @@ abbrev pub merge_slot : Ctx → Build → ℕ × Build
 merge_slot c b = (sat_add (sat_add (Ctx.slots c) (Build.extra b)) 1,
   record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = sat_add (Build.extra b) 1;
            base = Build.base b; defs = Build.defs b })
+
+-- The frame holds slot `s`: `extra` at least `s`'s place past the bindings' slots (#962). A `break` writes
+-- its loop's result slot, which `merge_slot` made before the loop's body, so there this changes nothing;
+-- it makes the slot's range a fact of the `break` itself, rather than one carried down from its loop.
+abbrev pub hold_slot : Ctx → ℕ → Build → Build
+hold_slot c s b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;
+  extra = cond (ltb (Build.extra b) (s - Ctx.slots c)) (s - Ctx.slots c) (Build.extra b); base = Build.base b; defs = Build.defs b }
 
 abbrev pub nothing_op : LOperand
 nothing_op = l_literal nothing
@@ -602,16 +610,19 @@ if_node go c (k ∷ t ∷ rest) b =
   meet s.0 le.0 (set_to s.0 rx.0 rx.1)
 if_node go c other b = unsupported b
 
--- `while`: the condition at the top; `continue` goes there, and `break` past the loop.
+-- `while`: the condition at the top; `continue` goes there, and `break` past the loop. The loop's value
+-- is its result slot's, read past the loop: `nothing`, set before the condition's branch out, or a
+-- `break`'s value (#962).
 abbrev pub while_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
 while_node go c (k ∷ body ∷ []) b =
   let top = new_label b in
   let ex = new_label top.1 in
-  let rk = go c k (place top.0 ex.1) in
-  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
+  let r = merge_slot c ex.1 in
+  let rk = go c k (place top.0 r.1) in
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0, r.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
     pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
-  let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
-  (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
+  let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) (set_to r.0 nothing_op rk.1)) in
+  meet r.0 ex.0 (emit_ (l_goto top.0) rb.1)
 while_node go c other b = unsupported b
 
 -- ---- Leaving `try` blocks (#2091), as `linear_ir.jl:192` and `:248` do
@@ -644,11 +655,14 @@ loop_tries c = take (length (Ctx.tries c) - Ctx.mark c) (Ctx.tries c)
 abbrev pub exit_blocks : List (Bool × LOperand) → Build → Build
 exit_blocks ts b = leave_all (handlers_of ts) (pop_to (outer_catch ts) b)
 
--- `break` and `continue` (`true`), out of the `try` blocks inside the loop; outside a loop unsupported.
+-- `break` and `continue` (`true`), outside a loop unsupported: out of the `try` blocks inside the loop, a
+-- jump to the innermost loop's exit or top; a `break` sets the loop's result slot first (`hold_slot` keeps
+-- it among the frame's).
 abbrev pub jump_node : Bool → Ctx → Build → LOperand × Build
 jump_node is_continue c b = elim (Ctx.loops c) [
   | [] ↦ unsupported b
-  | l ∷ ls ↦ (nothing_op, emit_ (l_goto (cond is_continue l.0 l.1)) (exit_blocks (loop_tries c) b))
+  | l ∷ ls ↦ cond is_continue (nothing_op, emit_ (l_goto l.0) (exit_blocks (loop_tries c) b))
+      (nothing_op, emit_ (l_goto l.1) (exit_blocks (loop_tries c) (set_to l.2 nothing_op (hold_slot c l.2 b))))
 ]
 
 -- Out of every `try` block by a `return`: one `leave` of every handler, then `pop_exception` to the
@@ -799,9 +813,13 @@ destructure_node go unp c p v b =
 -- `getfield(next, 1)` and `getfield(next, 2)`, and the variable takes the element in the body
 -- (`take_slot`, `take_global`); `continue` goes on to `next = iterate(it, state)`, then the top, and
 -- `break` past the loop, or for a later spec of the same `for` (`later`), past the whole of it (the
--- enclosing loop's). Its value is `nothing`.
+-- enclosing loop's). Its value is its result slot's, as `while_node`'s is; a `break` in a later spec
+-- sets the whole `for`'s (`result_of`).
 abbrev pub break_of : Bool → Ctx → ℕ → ℕ
 break_of later c ex = cond later (elim (Ctx.loops c) [ | [] ↦ ex | l ∷ ls ↦ l.1 ]) ex
+
+abbrev pub result_of : Bool → Ctx → ℕ → ℕ
+result_of later c r = cond later (elim (Ctx.loops c) [ | [] ↦ r | l ∷ ls ↦ l.2 ]) r
 
 abbrev pub for_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Bool → Res → Res → Build → LOperand × Build
 for_node go c later it body b =
@@ -811,16 +829,17 @@ for_node go c later it body b =
   let top = new_label (set_to m.0 s0.0 s0.1) in
   let cont = new_label top.1 in
   let ex = new_label cont.1 in
-  let n = emit (l_atom (l_slot m.0)) (place top.0 ex.1) in
+  let r = merge_slot c ex.1 in
+  let n = emit (l_atom (l_slot m.0)) (place top.0 r.1) in
   let done = call_of (l_global base (bytes "===")) (n.0 ∷ nothing_op ∷ []) n.1 in
   let going = call_of (l_global base (bytes "!")) (done.0 ∷ []) done.1 in
-  let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) going.1) in
+  let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) (set_to r.0 nothing_op going.1)) in
   let st = field_op n.0 2 e.1 in
-  let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0;
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0, result_of later c r.0) ∷ Ctx.loops c; elem = e.0;
     target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
-  (nothing_op, place ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1)))
+  meet r.0 ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1))
 
 -- ---- Lowering
 
