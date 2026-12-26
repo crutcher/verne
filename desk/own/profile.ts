@@ -4,9 +4,11 @@
 import {readFileSync, writeFileSync} from "node:fs"
 import {Graph} from "../../docs/frontier/rfc02/one-evaluator/graph"
 import {Player} from "../../docs/frontier/rfc02/one-evaluator/play"
-import {budget,cases,fuel} from "./time"
+import {budget as cap,cases as ten,fuel} from "./time"
 const work=process.env.EVAL_WORK!
 const name=process.argv[2]
+const budget=Number(process.argv[3]??cap),cases=process.argv[4]?.split(",")??ten
+const dest=process.argv[4]?name+"-"+budget:name
 const dir=readFileSync(work+"/"+name+".path","utf8").trim()
 const labels=dir+"/labels"
 const names=readFileSync(labels+"/names","utf8").trimEnd().split("\n")
@@ -67,4 +69,4 @@ for(const id of cases){
   console.log(id,ns.reduce((a,b)=>a+b),check.stdout.toString().split("\n")[0].slice(0,45))
 }
 const rowsOut=counts.map((xs,i)=>[names[i],xs.reduce((a,b)=>a+b),...xs]).sort((a,b)=>Number(b[1])-Number(a[1]))
-writeFileSync(work+"/"+name+".ticks",[["owner","ticks",...cases],...rowsOut].map(r=>r.join("\t")+"\n").join(""))
+writeFileSync(work+"/"+dest+".ticks",[["owner","ticks",...cases],...rowsOut].map(r=>r.join("\t")+"\n").join(""))

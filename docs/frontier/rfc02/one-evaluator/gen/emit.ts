@@ -85,7 +85,7 @@ function body(root:Node) {
     const child = (i:number) => parts ? showPart(parts[i]) : text(x.kids[i])
     const k = x.label
     if (k == "S.powN" && !process.env.SINGLE_POWER) return "(P.wide)"
-    if (k[0] == "#") return ids(+k.slice(1)).reduce(y=>"(pop "+y+")","top")
+    if (k[0] == "#") return k == "#0" ? "top" : "(L.variable "+ids(+k.slice(1)).reduce(y=>"(L.there "+y+")","L.here")+")"
     if (k[0] == '"') return link(x)
     if (k == "app") return "(app {A = "+typeCode(x.kids[1].t)+"} "+child(0)+" "+child(1)+")"
     if (["choose","both","either"].includes(k)) return "(D."+k+(k=="choose"?" {A = "+typeCode(x.t)+"}":"")+" "+x.kids.map((_,i)=>child(i)).join(" ")+")"
@@ -206,7 +206,7 @@ function headerFor() {
   return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl",
     "from terms.Term use Term, app, lam, pop, top, link, hold, force, delayT, arr, prod, natT, unitT, Ty, El, mean",
     "from terms.Small use boolT, refT, listT, optionT, sideT, orderT",
-    "use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
+    "use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use terms.Map as M","use terms.First as F","use terms.Strings as T","use terms.Take as U",
     "use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
     "from std.List use [], ◌∷◌, ◌++◌","from std.Bool use false, true, ◌&&◌, ◌||◌",
     "from julia.Verbs use ◌>>=◌, ◌>>◌"].join("\n")

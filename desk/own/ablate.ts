@@ -7,7 +7,7 @@ const W=process.env.EVAL_WORK!
 const [base,from,dest,limit]=process.argv.slice(2)
 const path=(n:string)=>readFileSync(W+"/"+n+".path","utf8").trim()
 const d=W+"/variant-"+dest
-const instructions="lit ident left right seq fork lam call split fix prim attempt".split(" ")
+const instructions="lit ident left right seq fork lam call split fix prim attempt access".split(" ")
 const ops="addN subN mulN divN modN powN maxN minN xorN andN orN logN cmpN".split(" ")
 for(const folder of ["work","labels"]) {
   mkdirSync(d+"/"+folder,{recursive:true})
@@ -51,7 +51,7 @@ for(const folder of ["work","labels"]) {
     const result=visit(root)
     const rows=h.code.map((line,i)=>{
       const [tag,...args]=line.split(" "),op=Number(tag)
-      return "x"+i+" = "+[instructions[op],...args.map((x,j)=>op===0?x:op===10?ops[+x]:op===11&&!j?natives[+x]:"x"+x)].join(" ")+"\n"
+      return "x"+i+" = "+[instructions[op],...args.map((x,j)=>op===0||op===12?x:op===10?ops[+x]:op===11&&!j?natives[+x]:"x"+x)].join(" ")+"\n"
     })
     if(base!=="-"&&result!==h.codeId(path(base)+f))throw Error("Does not recover "+base+f)
     writeFileSync(d+f,rows.join("")+"root = x"+result+"\n")
