@@ -24,8 +24,8 @@ what a program means. A cache, a fast path or a clever data structure would make
 read, and would need its own proof that it changes nothing, in code whose whole worth is that it is
 obviously right.
 
-There is also a timing rule from the maintainer: no optimization until the language features are
-complete. That rule is about when; this decision is about where, and it does not expire.
+There is also a timing rule, below. It is about when; this decision is about where, and it does not
+expire.
 
 ## Decision
 
@@ -42,6 +42,17 @@ complete. That rule is about when; this decision is about where, and it does not
    calls `run_builtin` today, and as #2813 would have it call `eval_ir`'s method runner (#2748's option
    A). The shared step may be as fast as its own owner needs; the tree evaluator's own code around the
    call stays plain.
+
+## The timing rule: a working rule, not part of this decision
+
+While scoping refusals to foreign calls (#2479), the maintainer said: "we probably won't be
+implementing optimization while the language features are incomplete". That is a working rule about
+timing, for the whole of Verne: speed work in `eval_ir`, the machine or a JIT waits, as a rule of
+thumb, until the language features are complete. It is softer than this decision, and it ends.
+
+The two are distinct. When the language features are complete, the timing rule lapses and speed work
+may begin, in the places decision 3 names. Decision 1 still holds then: the tree evaluators stay
+plain.
 
 ## Consequences
 
