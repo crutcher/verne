@@ -188,6 +188,10 @@ cases. The work inside it is bounded by the native's own termination proof.
   suspends the second search. Each caller still has to satisfy its equation
   against the source. Asking for the first successful binding need only
   construct that answer and a closure for the rest.
+* [Give](gen/Give.antt) shows how a native can return a function. For
+  `give x >>= f` the first call returns a closure holding `x`. Once it
+  receives `f`, it calls it on `x`. The law works for any representation
+  of `x` and any related continuation. The other eleven effects decline.
 * [Filter](gen/Filter.antt) factors candidate search into a shortlist
   followed by the full matching rules. The [native](gen/Sift.antt) can
   discard an event only with a reason from the original filter. A

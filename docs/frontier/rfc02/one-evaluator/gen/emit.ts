@@ -140,7 +140,7 @@ const wrappers = new Map([
 function share(k:string,t:string) {
   // The closed operator builds its eliminator before seeing either
   // operand. Reuse that closure across separate invocations.
-  if (k == j("Verbs.◌>>=◌")) return "(Y.mark ("+t+"))"
+  if (k == j("Verbs.◌>>=◌")) return "(Give.quick A B (Y.mark ("+t+")) refl)"
   if (k == j("Choice.below_by") || k == j("Choice.ask")) return "(Y.mark ("+t+"))"
   if (k == j("Types.super_of")) return "(Y.two ("+t+"))"
   return k == j("Choice.choose") ? "(Y.three ("+t+"))" : t
@@ -238,7 +238,7 @@ function headerFor() {
   return ["-- Term bodies from the standalone core.",header,"from std.Path use ◌≡◌, refl, ◌∙◌",
     "from terms.Term use Term, app, lam, pop, top, link, hold, force, delayT, arr, prod, natT, unitT, Ty, El, mean",
     "from terms.Small use boolT, refT, listT, optionT, sideT, orderT",
-    "use terms.Unions as Unions","use terms.Ground as Ground","use terms.Cells as Cells","use terms.Memo as Y","use own.Sift as G","use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use own.Imports as Imports","use terms.Map as M","use terms.Order as Order","use terms.Put as Put","use terms.First as F","use terms.Strings as T","use terms.Take as U",
+    "use own.Give as Give","use terms.Unions as Unions","use terms.Ground as Ground","use terms.Cells as Cells","use terms.Memo as Y","use own.Sift as G","use own.Another as H","use terms.Shapes as B","use terms.Local as L","use terms.Append as J","use terms.Names as N","use own.Events as E","use own.Imports as Imports","use terms.Map as M","use terms.Order as Order","use terms.Put as Put","use terms.First as F","use terms.Strings as T","use terms.Take as U",
     "use terms.Power as P","from terms.Index use index","use terms.Demand as D","use terms.Small as S","use own.Extra as X",imports(),
     "from std.List use [], ◌∷◌, ◌++◌","from std.Bool use false, true, ◌&&◌, ◌||◌",
     "from julia.Verbs use ◌>>=◌, ◌>>◌"].join("\n")
