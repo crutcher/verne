@@ -64,7 +64,13 @@ const NO_WRAPPER = 65535
 # Type names that no builtin declaration instantiates, but that are needed as type names (#2044):
 # `NamedTuple`, whose instances are made at run time.
 const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name]
-# PROTOTYPE: a memory and its reference have three parameters, which the tables don't hold yet.
+# A memory and its reference have three parameters, one a symbol and one an address space (`Core.CPU`),
+# which the tables don't hold. So these two are declared as no instance of a type name, with no parameters:
+# their name, supertype, flags and size are Julia's, and those decide `<:`, `===`, disjointness and
+# printing. What reads a type name or parameters would answer wrongly of them (their hashes, their place in
+# a union's order, a match against `GenericMemory`), and is never asked: no name gives these types to a
+# program (`type_value` binds no name with a `{`), `GenericMemory` isn't among the type names, and no value
+# has them. A slice that gives a program either type has to hold its parameters first.
 unheld(T) = T === Memory{Any} || T === MemoryRef{Any}
 const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters) && !unheld(T)]; EXTRA_TYPENAMES])
 wrapper(T) = T isa DataType && !isempty(T.parameters) && !unheld(T) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
@@ -74,7 +80,7 @@ function param(p)
     p isa Type && return (0, index(p))
     p isa Bool && return (2, Int(p))
     p isa Int && 0 <= p < 2^32 && return (1, p)
-    error("a builtin instance's parameter $p isn't a declared type, a small Int or a Bool")
+    error("a builtin instance's parameter $p isn't a declared type, a small Int, a Bool or Any")
 end
 for T in TYPES
     length(params(T)) <= 2 || error("$T has more than two parameters: widen the tables")
@@ -268,7 +274,8 @@ println(io, """
 //! primitive type's size in bytes (`Nothing`'s is 0). An instance of an applied type (#1224) names its
 //! type name, `WRAPPERS[i]` (`NO_WRAPPER_INDEX` for any other), an index into the type names'
 //! `TYPENAME_NAMES` tables, and its `PARAM_COUNTS[i]` parameters (at most two): each a kind (0, a
-//! declared type; 1, an `Int`; 2, a `Bool`) and a value.
+//! declared type; 1, an `Int`; 2, a `Bool`; 3, `Any`) and a value. `Memory{Any}` and `MemoryRef{Any}`
+//! have three parameters in Julia, and are held here with no type name and none (#2058).
 """)
 table(name, xs) = println(io, "pub const $name: [u32; $(length(xs))] = [", join(xs, ", "), "];\n")
 println(io, "/// The supertype of a declaration whose supertype is `Any`.\npub const NO_SUPER: u32 = $NO_SUPER;\n")
