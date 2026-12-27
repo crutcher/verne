@@ -77,6 +77,19 @@
  * lift them (the registry's, and `tests/conformance/julia_tests/blockers.tsv` for names), which the
  * feature-order review reads into the schedule's Rank. #2541's detectors are not counted yet.
  *
+ *     bun tools/typescript/src/julia_tests.ts coverage [--json OUT]
+ *                                                                  the last run's report per test file and per
+ *                                                                  area of Julia's code it tests, for the
+ *                                                                  coverage map (#2862)
+ *
+ * `coverage` reads `build/julia_tests/report.tsv` and `report.meta.json` (the Verne commit, the date and
+ * the Julia of the run, which `run` writes beside it), and places each test file on the coverage map
+ * (#2541) by `tests/conformance/julia_tests/areas.tsv`: `test/strings/basic.jl` tests `base/strings/`,
+ * `stdlib/X/test/…` the package X. Per file and per area it counts the tests, the programs extracted,
+ * each verdict, and those in the expected-pass set, with the top refusal blockers (a refusal code, or a
+ * name Verne lacks) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
+ * `--json OUT` writes the export that `trajectory.py --tests` reads (`docs/design/julia-tests-coverage.json`).
+ *
  * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool.
  */
 import { createHash } from "node:crypto";
@@ -86,6 +99,7 @@ import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
 import { type Exports, extract, type Extracted, type FileShape, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
+import { type AreaRule, COUNTS, type Counts, coverageOf, formatCoverage, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
 import { agree, normalize } from "./compare.ts";
@@ -930,13 +944,90 @@ export function formatOrder(placed: Placed[], verdicts: Map<string, string>): st
   );
 }
 
+// ---- coverage (#2862)
+
+/**
+ * What a run is measured at, for `report.meta.json`: today's date, the reference Julia, and the Verne the
+ * binary is built from: the last commit that changed `crates/` (`+` if `crates/` has changes), so that a
+ * run on a tooling branch names the main commit its Verne is, not the branch's own.
+ */
+function runMeta(commit: string): Measured {
+  const git = (...args: string[]) => Bun.spawnSync(["git", "-C", ROOT, ...args]).stdout.toString().trim();
+  const dirty = git("status", "--porcelain", "--untracked-files=no", "--", "crates") !== "";
+  const verne = git("log", "-1", "--format=%h", "--abbrev=10", "HEAD", "--", "crates");
+  return { measured: new Date().toLocaleDateString("en-CA"), verne: `${verne}${dirty ? "+" : ""}`, julia: referenceJulia(), julia_commit: commit };
+}
+
+/** The paths of `base/` and `stdlib/` at `commit`, from the clone at `JULIA_SRC` (`git ls-tree`; nothing is exported). */
+function juliaPaths(commit: string): Set<string> {
+  const clone = process.env.JULIA_SRC ?? join(homedir(), "git", "julia");
+  const out = Bun.spawnSync(["git", "-C", clone, "ls-tree", "-r", "--name-only", commit, "base", "stdlib"]);
+  if (out.exitCode !== 0) throw new Exit(`error: can't list ${commit} in ${clone} (JULIA_SRC): ${out.stderr}`, 2);
+  return new Set(out.stdout.toString().split("\n").filter((l) => l !== ""));
+}
+
+/**
+ * `coverage [--json OUT]`: the last run's report by test file and by area of Julia's code
+ * (`areas.tsv`), for the coverage map (`lib/julia_tests_coverage.ts`). With `--json`, written to OUT;
+ * either way the areas are printed as a table.
+ */
+function coverage(commit: string, passing: Map<string, string>, out: string | undefined): number {
+  const reportPath = join(BUILD, "report.tsv");
+  const metaPath = join(BUILD, "report.meta.json");
+  if (!existsSync(reportPath)) throw new Exit("error: no build/julia_tests/report.tsv: `julia_tests.ts run` first", 2);
+  if (!existsSync(metaPath)) throw new Exit("error: no build/julia_tests/report.meta.json (a run before #2862 wrote none): `julia_tests.ts run` again", 2);
+  const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Measured;
+  if (meta.julia_commit !== commit) throw new Exit(`error: the report is of Julia ${meta.julia_commit.slice(0, 10)}, files.txt pins ${commit.slice(0, 10)}: \`julia_tests.ts run\` again`, 2);
+  const report = readFileSync(reportPath, "utf8")
+    .split("\n")
+    .filter((l) => l !== "")
+    .map((l) => {
+      const [id = "", verdict = "", , detail = ""] = l.split("\t");
+      return { id, verdict, detail };
+    });
+  let rules: AreaRule[];
+  try {
+    rules = parseAreas(readFileSync(join(DIR, "areas.tsv"), "utf8"));
+  } catch (e) {
+    throw new Exit(`error: ${(e as Error).message}`, 2);
+  }
+  const codes = registry();
+  const blockersPath = join(DIR, "blockers.tsv");
+  const filed = parseBlockers(existsSync(blockersPath) ? readFileSync(blockersPath, "utf8") : "");
+  const issues = (b: string) => {
+    const code = /^R(\d+)$/.exec(b);
+    return code ? (codes.get(Number(code[1]))?.issues ?? "") : filedIssues(filed, b);
+  };
+  const tree = juliaPaths(commit);
+  const label = (b: string) => {
+    const code = /^R(\d+)$/.exec(b);
+    const name = code ? codes.get(Number(code[1]))?.name : undefined;
+    return name ? `${b} ${name}` : b;
+  };
+  const cov = coverageOf(report, new Set(passing.keys()), rules, issues, meta, (f) => tree.has(f), label);
+  if (out !== undefined) writeFileSync(out, formatCoverage(cov));
+  const head = ["area", "files", ...COUNTS].join("\t");
+  const row = (name: string, files: number, c: Counts) => [name, String(files), ...COUNTS.map((k) => String(c[k]))].join("\t");
+  console.log(`measured ${cov.measured} at Verne ${cov.verne}, Julia ${cov.julia}`);
+  console.log(head);
+  for (const a of cov.areas) console.log(row(`${a.root}:${a.group}`, a.files, a.counts));
+  for (const [r, c] of Object.entries(cov.roots)) console.log(row(`= ${r}`, cov.areas.filter((a) => a.root === r).reduce((n, a) => n + a.files, 0), c));
+  console.log(row("= all", cov.files.length + cov.unmapped.length, cov.totals));
+  if (cov.unmapped.length > 0) console.log(`not in areas.tsv: ${cov.unmapped.join(", ")}`);
+  if (out !== undefined) console.log(`written: ${out}`);
+  return 0;
+}
+
 export async function main(argv: string[]): Promise<number> {
   try {
     const [command = "", ...rest] = argv;
     const update = rest.includes("--update");
     const byFile = rest.includes("--files");
     const prune = rest.includes("--prune");
-    const paths = rest.filter((a) => a !== "--update" && a !== "--files" && a !== "--prune");
+    const jsonAt = rest.indexOf("--json");
+    const jsonOut = jsonAt < 0 ? undefined : rest[jsonAt + 1];
+    if (jsonAt >= 0 && (jsonOut === undefined || jsonOut.startsWith("--"))) throw new Exit("usage: julia_tests.ts coverage [--json OUT]", 2);
+    const paths = rest.filter((a, i) => a !== "--update" && a !== "--files" && a !== "--prune" && (jsonAt < 0 || (i !== jsonAt && i !== jsonAt + 1)));
     const { commit, files } = parseFiles(readFileSync(join(DIR, "files.txt"), "utf8"));
     const passingPath = join(DIR, "passing.txt");
     const passing = parsePassing(existsSync(passingPath) ? readFileSync(passingPath, "utf8") : "");
@@ -1009,7 +1100,8 @@ export async function main(argv: string[]): Promise<number> {
       console.log("the programs in dependency order: build/julia_tests/order.tsv; the functions by use: functions.tsv");
       return 0;
     }
-    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check [--prune] | rank", 2);
+    if (command === "coverage") return coverage(commit, passing, jsonOut);
+    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check [--prune] | rank | coverage [--json OUT]", 2);
     const checked = (id: string) => passing.has(id) || known.has(id);
     const chosen =
       command === "check" ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;
@@ -1018,6 +1110,9 @@ export async function main(argv: string[]): Promise<number> {
     mkdirSync(BUILD, { recursive: true });
     // `check`'s report is its own: `rank` reads the last `run`'s, which covers the files.
     writeFileSync(join(BUILD, command === "check" ? "check.tsv" : "report.tsv"), vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
+    // What `coverage` says the report was measured at: the Verne the binary is taken to be built from
+    // (`runMeta`), the date, and the reference Julia.
+    if (command === "run") writeFileSync(join(BUILD, "report.meta.json"), `${JSON.stringify(runMeta(commit))}\n`);
     console.log(tally(vs).trimEnd());
     const { bad, missing, fresh, stale } = ratchet(passing, chosen, vs, known);
     if (update) {
