@@ -319,7 +319,7 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
       if (end.a.n === 1n && end.b.a.n === 2n) throw new Handoff("throw");
       throw new Stop("caller access inside method");
     }
-    return out;
+    return { out, projections };
   }
 
   const entry = link(initial).block;
@@ -329,9 +329,12 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
       const { lines, ref } = writer(regs);
       let exit: Exit;
       try {
-        const out = reduce(block.tree, path);
+        const { out, projections } = reduce(block.tree, path);
         const { block: target, from } = link(out);
         exit = { tag: "next", result: ref(out), actual: from.map(ref), block: target, copies: [] };
+        // Core stops at half of a number, also where nothing uses the half. So one half stays, as the check.
+        for (const [left, right] of projections.values())
+          if (!(left && regs.has(left)) && !(right && regs.has(right))) ref((left ?? right)!);
       } catch (err) {
         if (err instanceof Handoff) {
           exit = { tag: "handoff", why: err.why };
@@ -486,6 +489,7 @@ export function execute(cursor: ReturnType<typeof start>, t: Counts) {
         }
         case "left": case "right":
           inspect(t, a);
+          if (a.k !== Kind.Pair) return;
           t.env++;
           regs[line.dst] = line.op === "left" ? a.a : a.b;
           break;

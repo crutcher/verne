@@ -2,7 +2,7 @@
 
 [The definition](../definition) says what one *move* of a Julia program is: it takes the whole state (heap, tasks, methods, types) and gives the next one. All of it,
 the choice of methods included, exists as one term of a small language, run by one interpreter (`one-evaluator` on the branch `rfc02/engines-fast`). [specialise.ts](specialise.ts),
-442 lines, works out ahead of time everything in that term that doesn't depend on a method's inputs. **The question: is what's left compiled code, or still an interpreter?**
+517 lines, works out ahead of time everything in that term that doesn't depend on a method's inputs. **The question: is what's left compiled code, or still an interpreter?**
 
 **The answer, for ten small methods on `Int64`: compiled code, up to the last move.** That one, the `return` or the `throw`, melts only if nobody called the method: how a value is delivered depends
 on the statement that waits for it. So with an unknown caller the code stops before it and leaves it to the interpreter, for 2,752 to 3,388 instructions a call (8,382 for the `throw`). **Nothing here is proved**, and the
@@ -83,6 +83,10 @@ None of these twenty takes an object from its caller, or reads one that it didn'
 For a block and the state that its registers stand for: if the residual code gives a next state, then the interpreter, given enough fuel, gives the same one, and the registers of the next block stand for it.
 By induction that gives every stop after any number of moves. Hard: that relation around a loop, with its facts about shared values and remembered writes; work that is dropped and might have failed; and that
 the three shortcuts may be moved past what isn't known yet.
+
+One gap that the proof showed is closed: the script dropped a step that takes half of a pair if nothing used the half, though the interpreter stops there when the value is no pair. Now one such step stays, as the check. That added
+4 or 8 instructions to five of the thirty, none of the 19, and changed no other number here. A state that the definition can reach always has a pair there. Other assumptions of this kind are left: that
+an unknown under arithmetic is a number, and that the three shortcuts find proper lists.
 
 ## Repeat it
 
