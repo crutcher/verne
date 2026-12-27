@@ -1,6 +1,9 @@
 # The small prelude (#2065): Julia 1.14.0-rc1's own text, each block pinned to its lines by the `#@` line
 # above it. Checked by tools/typescript/src/prelude.ts --check; see ../README.md.
 
+#@ base/essentials.jl:7-7
+const Bottom = Union{}
+
 #@ base/essentials.jl:523-523
 argtail(_, rest...) = rest
 
