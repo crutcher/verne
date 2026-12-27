@@ -95,7 +95,11 @@ and evaluation sees ordinary methods. The names follow rc1's, so that printing a
   - **c2. Called**: (c2a, done) in a run with method bodies, every call of `Core.kwcall`, lowered from a keyword
     call or of its value, dispatches on `Core.kwcall`'s methods (`eval_ir`'s `s_kw`): a program's sorter where one
     applies, else `keywords::kw_call`'s answer, as before. The tree evaluators define no method with a body, so their
-    `kw_call` stands. Then (c2b and on) `Core.kwcall` dispatching to a program's methods, from a keyword call and from a call
+    `kw_call` stands. (c2b, done) what a sorter calls on its way to the body: `isdefined` of a `NamedTuple` by a
+    name (`named_tuples::isdefined_of`), `isempty` of a tuple or a `NamedTuple` and `Base.diff_names`, stand-ins
+    (builtins.tsv rows) until Base's tuple.jl and namedtuple.jl load, whose rc1 source eval can't run yet. Left
+    (c2c): `Base.kwerr` (refused, R4601 today), the keyword `TypeError` and `UndefKeywordError`. The plan as first
+    written: `Core.kwcall` dispatching to a program's methods, from a keyword call and from a call
     of its value (a shorter sorter calls `#kwcall_self#`), after #2046's calls land; and what the sorters
     call: `isdefined`/`getfield` of a `NamedTuple` by name, `Base.diff_names`, `isempty` of a tuple,
     `Base.kwerr` (a `MethodError` through `Core.kwcall`, as #2046 reports it), the keyword `TypeError`'s
