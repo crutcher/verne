@@ -142,6 +142,9 @@ async function ask(tag: string, graphs: Graph[], by = (_: number) => julia): Pro
 //   plain  the same, and without each `global x` that an import replaces: what follows is as if it had never been  (number 6)
 //   cut    the one of these two that the world belongs to, stopped at that world                                  (number 2)
 //   lost   the same, stopped after an import that the rule warns about and rc2 doesn't: the name had a meaning there, and then has none (numbers 3, 9)
+//
+// The Julia with the repair names another owner after some of the imports of number 6. There the owner has to be the one that `plain` has on rc2
+// itself (number 7).
 
 const fields = ["value", "defined", "owner", "public", "exported", "names", "all", "imported", "usings", "allFlags"];
 // What a later constant changes in an older world: value, defined, owner, and `names` with `all=true` (number 2)
@@ -182,12 +185,13 @@ async function compare() {
 }
 
 type Settled = { numbers: number[]; wrong: string[]; unclear: number };
-/** Settles programs with the answers of one Julia, which for number 6 may be the one with the repair. */
-async function settleWith(tag: string, exe: string, todo: number[], repair: boolean): Promise<Map<number, Settled>> {
+/** Settles programs with the answers of one Julia, which for number 6 may be the one with the repair. `plains` then has rc2's own answers without the `global x`; else they are put there. */
+async function settleWith(tag: string, exe: string, todo: number[], repair: boolean, plains: Map<number, Asked>): Promise<Map<number, Settled>> {
   const { answers } = load(), by = () => exe;
   const first = await ask(tag + "-kept", todo.map(i => keptOf(programs[i], answers[i])), by);
   // the repaired Julia takes these imports itself
   const second = repair ? first : await ask(tag + "-plain", todo.map(i => plainOf(programs[i], answers[i])), by);
+  if (!repair) todo.forEach((i, n) => plains.set(i, second[n]));
   const out = new Map<number, Settled>(todo.map(i => [i, { numbers: [], wrong: [], unclear: 0 }]));
   const cuts: { i: number; q: number; j: number[]; g: Graph }[] = [], losses: { i: number; k: number; g: Graph }[] = [];
   todo.forEach((i, n) => {
@@ -212,7 +216,13 @@ async function settleWith(tag: string, exe: string, todo: number[], repair: bool
     });
     g.queries.forEach(([w, m, x], q) => {
       const at = g.events.length + 10 * q, b = w <= since ? kept : plain;
-      const off = fields.map((_, j) => j).filter(j => a.rows[at + j] !== b.rows[at + j]);
+      const off = fields.map((_, j) => j).filter(j => {
+        if (a.rows[at + j] === b.rows[at + j]) return false;
+        const p = repair && fields[j] === "owner" && w > since ? plains.get(i) : undefined;
+        if (!p || "stopped" in p || p.rows[at + j] !== a.rows[at + j]) return true;
+        s.numbers.push(7);
+        return false;
+      });
       if (!off.length) return;
       // a later constant of that name, or of one that it is imported as, which rc2 lets the older world see
       const names = new Set([x, ...g.events.flatMap(e => { const t = target(e.term).map(pair); return t.length && t[0][1] === x ? [t[1][1]] : []; })]);
@@ -222,7 +232,7 @@ async function settleWith(tag: string, exe: string, todo: number[], repair: bool
         cuts.push({ i, q, j: [...new Set([...off, ...ofWorld])], g: { ...from, events: from.events.slice(0, w), queries: [[w, m, x]] } });
       } else off.forEach(j => fail(g.queries[q].join(), fields[j], a.rows[at + j], b.rows[at + j]));
     });
-    s.numbers = [...numbers];
+    s.numbers = [...new Set([...s.numbers, ...numbers])];
   });
   const third = await ask(tag + "-cut", cuts.map(c => c.g), by), fourth = await ask(tag + "-lost", losses.map(c => c.g), by);
   cuts.forEach(({ i, q, j, g }, n) => {
@@ -233,8 +243,11 @@ async function settleWith(tag: string, exe: string, todo: number[], repair: bool
   });
   losses.forEach(({ i, k, g }, n) => {
     const s = out.get(i)!, b = fourth[n];
-    const meant = (q: number) => (b as Rows).rows[g.events.length + 10 * q + 1];
-    if ("stopped" in b || !meant(0) || meant(2) || meant(3)) s.wrong.push([ids[i], `${k} ${g.events[k].term}`, "not lost by this import", "", "stopped" in b ? "stopped" : [0, 1, 2, 3].map(meant).join("")].join("\t"));
+    const has = (q: number, field: string) => (b as Rows).rows[g.events.length + 10 * q + fields.indexOf(field)];
+    // A `global x` without a value isn't defined, but it has an owner. A name without a meaning is owned by the module that is asked.
+    const by = g.queries[0][1], meant = (q: number) => has(q, "defined") === 1 || has(q, "owner") !== by;
+    if ("stopped" in b || !meant(0) || meant(2) || meant(3)) s.wrong.push([ids[i], `${k} ${g.events[k].term}`, "not lost by this import", "",
+      "stopped" in b ? "stopped" : [0, 1, 2, 3].map(q => has(q, "defined") + ":" + has(q, "owner")).join()].join("\t"));
   });
   return out;
 }
@@ -242,11 +255,12 @@ async function settleWith(tag: string, exe: string, todo: number[], repair: bool
 async function settle() {
   const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json"));
   const todo = programs.flatMap((_, i) => (same(answers[i], rc2[i]) || "stopped" in rc2[i] ? [] : [i]));
-  const stock = await settleWith("stock", julia, todo, false);
+  const plains = new Map<number, Asked>();
+  const stock = await settleWith("stock", julia, todo, false, plains);
   // A program that did something with the `global x` before the import replaced it isn't the one without it.
   const rest = todo.filter(i => stock.get(i)!.wrong.length && weak(answers[i]));
   if (rest.length && !repaired) console.log(`REPAIRED isn't set: ${rest.length} programs with number 6 stay wrong`);
-  const other = rest.length && repaired ? await settleWith("repaired", repaired, rest, true) : new Map<number, Settled>();
+  const other = rest.length && repaired ? await settleWith("repaired", repaired, rest, true, plains) : new Map<number, Settled>();
   write("settled.json", JSON.stringify({ stock: [...stock], repaired: [...other] }));
 }
 
