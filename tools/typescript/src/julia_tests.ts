@@ -12,7 +12,9 @@
  *                                                                  test/ and stdlib/NAME/test that holds a test
  *     bun tools/typescript/src/julia_tests.ts run [PATH...]        extract, run on Julia and on Verne, and tally
  *                                                                  agree / differ / refused; by default the
- *                                                                  files of tests/conformance/julia_tests/files.txt
+ *                                                                  files of tests/conformance/julia_tests/files.txt;
+ *                                                                  fails for a program that differs and isn't a
+ *                                                                  known difference (#3117)
  *     bun tools/typescript/src/julia_tests.ts run --update [PATH...]
  *                                                                  the same, then adds each program that agrees
  *                                                                  to the expected-pass set (passing.txt)
@@ -673,21 +675,24 @@ export function tally(vs: Verdict[]): string {
 /**
  * What a run means for the expected-pass set and the known differences: the set's programs that fail
  * (no longer agree, or are written otherwise), the programs of either that the files no longer give,
- * those outside the set that agree, and the known differences that no longer differ.
+ * those outside the set that agree, the known differences that no longer differ, and the programs
+ * outside the set that differ and aren't known differences (#3117: a refusal lifted into a wrong answer,
+ * as `test/show.jl:3599` was after #2931, passed every gate).
  */
 export function ratchet(
   passing: Map<string, string>,
   files: string[],
   vs: Verdict[],
   known: Map<string, string> = new Map(),
-): { bad: Verdict[]; missing: string[]; fresh: Verdict[]; stale: Verdict[] } {
+): { bad: Verdict[]; missing: string[]; fresh: Verdict[]; stale: Verdict[]; untracked: Verdict[] } {
   const ran = new Set(vs.map((v) => v.id));
   const bad = vs.filter((v) => passing.has(v.id) && (v.verdict !== "agree" || passing.get(v.id) !== v.hash));
   const inFiles = (id: string) => files.includes(id.split(":")[0] ?? "");
   const missing = [...new Set([...passing.keys(), ...known.keys()])].filter((id) => inFiles(id) && !ran.has(id)).sort(byCodePoint);
   const fresh = vs.filter((v) => v.verdict === "agree" && !passing.has(v.id));
   const stale = vs.filter((v) => known.has(v.id) && v.verdict !== "known");
-  return { bad, missing, fresh, stale };
+  const untracked = vs.filter((v) => v.verdict === "differ" && !passing.has(v.id) && !known.has(v.id));
+  return { bad, missing, fresh, stale, untracked };
 }
 
 // ---- rank
@@ -1333,7 +1338,7 @@ export async function main(argv: string[]): Promise<number> {
     // (`runMeta`), the date, and the reference Julia.
     if (command === "run") writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
     console.log(tally(vs).trimEnd());
-    const { bad, missing, fresh, stale } = ratchet(passing, chosen, vs, known);
+    const { bad, missing, fresh, stale, untracked } = ratchet(passing, chosen, vs, known);
     if (update) {
       for (const v of fresh) passing.set(v.id, v.hash);
       writeFileSync(passingPath, formatPassing(passing));
@@ -1351,13 +1356,14 @@ export async function main(argv: string[]): Promise<number> {
     }
     for (const v of bad) console.log(`FAIL ${v.id}: ${v.verdict === "agree" ? "extracted otherwise (its hash changed)" : `${v.verdict}: ${v.detail}`}`);
     for (const id of missing) console.log(`FAIL ${id}: no longer extracted`);
+    for (const v of untracked) console.log(`FAIL ${v.id}: differs, and isn't a known difference: fix it, or list it with its issue: ${v.detail}`);
     if (prune && stale.length > 0) {
       writeFileSync(knownPath, pruneKnown(readFileSync(knownPath, "utf8"), new Set(stale.map((v) => v.id))));
       for (const v of stale) console.log(`pruned ${v.id}: a known difference that is now ${v.verdict}`);
-      return bad.length + missing.length > 0 ? 1 : 0;
+      return bad.length + missing.length + untracked.length > 0 ? 1 : 0;
     }
     for (const v of stale) console.log(`FAIL ${v.id}: a known difference that is now ${v.verdict}: take it off known_differences.txt (\`check --prune\` does)`);
-    return bad.length + missing.length + stale.length > 0 ? 1 : 0;
+    return bad.length + missing.length + stale.length + untracked.length > 0 ? 1 : 0;
   } catch (e) {
     if (e instanceof Exit) {
       console.error(e.message);
