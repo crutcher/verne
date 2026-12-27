@@ -12,10 +12,10 @@
 -- differ only in when they reach the host: through its binding (`step_to`, a `Teller`), the machine's
 -- each come at the pause after the event, and the recursion's as each step ends (lower's `advance_to`,
 -- #921), so either way each is performed before the program's next step.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, suc, zero
 from native.Bool use ltb
 from native.List use length, get_or
-from std.Bool use Bool, cond, not, ◌||◌
+from std.Bool use Bool, cond, not, true, false, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌, foldl
 from std.Option use Option, some, none
 from std.Path use ◌≡◌
@@ -24,10 +24,16 @@ from Rattle.cli.types use session-Effect as Effect, Write, Exit
 from Rattle.utf8.specs use valid_text
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
 from Rattle.cli.specs.Paths use resolve, shown
-from Rattle.cli.specs use interpret, run_line, run_trace, render_log, stderr_report, exit_code, ending_at, line_from
+from Rattle.cli.specs use render_log, stderr_report, exit_code, ending_at, line_from, starting_at, Ending, ran as finished, too_large, syntax_error,
+    prepared, Prepared, fuel, base_process
 from Rattle.eval.specs.Process use Process, Event, write, uncaught, log, stdout, stderr
 from Rattle.syntax.types use tree-Node as Node
 use Rattle.lower.specs.Run as rn
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Process as pr
+use Rattle.ast.specs as a
+from Rattle.base.specs use Value, nothing, str, str_of, refused, ok, thrown
+from native.Bool use leb
 
 -- verne's own error line, and status 1.
 abbrev pub fail : List ℕ → List Effect
@@ -45,13 +51,144 @@ abbrev pub effects_of : List ℕ → List ℕ → List Event → List Effect
 effects_of sh src [] = []
 effects_of sh src (e ∷ es) = effect_of sh src e ++ effects_of sh src es
 
--- A file run: what it did, in order, then the ending's report, then the status. The file is `full` where
--- Julia writes its whole path, and `sh` where it writes the home directory as `~` (the warning's location
--- and the stack frame, #487).
-abbrev pub ran : List ℕ → List ℕ → List ℕ → List Effect
-ran full sh src =
-    effects_of sh src (run_trace src)
-      ++ (Write 2 (stderr_report full sh src (interpret src).0 (run_line src)) ∷ Exit (exit_code (interpret src).0) ∷ [])
+-- ---- A file's `include`s (#2355)
+--
+-- A program stops before each top-level `include("path")` (lower's `whole_in`, an `Until`), and the session
+-- serves it: it asks the host for the file through the binding's entry `verne_read_file` (ADR 0010; conv
+-- `verne`, so no `ccall` reaches it), runs the file's statements in the same process, then goes on after
+-- the include. An error in an included file is reported once, with one `in expression starting at` line
+-- for each file, innermost first, as rc1 writes it. What the session does is parametric in the binding's
+-- model `fa` and its state `s` (ADR 0010, case 0003): the host's answers are the binding's.
+
+-- A file the session runs or waits in: its whole path, the path its location lines show, its source, and
+-- what the report of its end needs (`Prepared`).
+pub record File : Type 0 where
+  pub full : List ℕ
+  pub sh : List ℕ
+  pub src : List ℕ
+  pub nodes : List Node
+  pub broken : Bool
+  pub error : Option ℕ
+
+-- The line of a file's top-level child `k`, or its syntax error's.
+abbrev pub line_in : File → ℕ → Option ℕ
+line_in f k = line_from (File.src f) (File.nodes f) (File.error f) k
+
+-- A file waiting for the one it includes: the file, the child the include is in, and what follows it
+-- there (that child's statements, then the children after it).
+pub record Waiting : Type 0 where
+  pub file : File
+  pub k : ℕ
+  pub es : List a.Expr
+  pub rest : List a.Expr
+
+-- `in expression starting at` for each file waiting, innermost first.
+abbrev pub chain : List Waiting → List ℕ
+chain [] = []
+chain (w ∷ ws) = starting_at (File.full (Waiting.file w)) (line_in (Waiting.file w) (Waiting.k w)) ++ chain ws
+
+-- The end of a session in a file: its report (`stderr_report`), then the chain of the files waiting, then
+-- the status.
+abbrev pub report_at : List ℕ → List ℕ → List ℕ → List Waiting → Ending → Option ℕ → List Effect
+report_at full sh src ws e line = Write 2 (stderr_report full sh src e line ++ chain ws) ∷ Exit (exit_code e) ∷ []
+
+-- The end of a session at file `f`'s child `k`.
+abbrev pub report_in : File → List Waiting → Ending → ℕ → List Effect
+report_in f ws e k = report_at (File.full f) (File.sh f) (File.src f) ws e (line_in f k)
+
+-- How many files a session may enter and leave in all: past it, it stops (an `include` of itself, at
+-- any depth, would never end).
+abbrev pub budget : ℕ
+budget = 1048576
+
+-- The end of a session past its budget.
+abbrev pub too_many : List Effect
+too_many = fail (bytes "verne included too many files")
+
+-- The value an ending gives, if it is one.
+abbrev pub value_of : Ending → Option Value
+value_of (finished (ok v)) = some v
+value_of other = none
+
+-- The request for file `full`'s bytes: the entry `verne_read_file`, conv `verne`, its path as a `String`.
+abbrev pub read_request : List ℕ → fx.Request
+read_request full = record {
+  global = false; entry = some (bytes "verne_read_file"); conv = bytes "verne"; nreq = 0; nargs = 1; operands = str full ∷ [] }
+
+-- The path that `include(path)` in file `full` names: relative to the file's directory (1.14's
+-- `:SOURCE_PATH`), normalized.
+abbrev pub in_dir : List ℕ → List ℕ → List ℕ
+in_dir full path = elim (resolve (some (full ++ bytes "/..")) path) [ | none ↦ path | some x ↦ x ]
+
+-- What a session has left past a file's end or its start, given what the rest is (`go`, of the binding's
+-- state, the file, the files waiting, and what the file's program has left).
+abbrev pub Next : Type 0 → Type 0
+Next S = S → File → List Waiting → rn.Until → List Effect
+
+-- File `f`, at child `k`, ended with `e` in process `q`: with no file waiting, its report; else a value
+-- goes on in the file that included it, after the include, and any other ending is reported, chained.
+abbrev pub ended : {S : Type 0} → Next S → S → File → List Waiting → Ending → Process → ℕ → List Effect
+ended go s f [] e q k = report_in f [] e k
+ended go s f (w ∷ ws) e q k = elim (value_of e) [
+  | some v ↦ go s (Waiting.file w) ws (rn.go true fuel v (Waiting.k w) (Waiting.es w) (Waiting.rest w) q)
+  | none ↦ report_in f (w ∷ ws) e k
+]
+
+-- A file entered, its bytes `src`, from process `p`: too large, a syntax error before any statement, or
+-- its program begun, to stop before each `include` too.
+abbrev pub entered : {S : Type 0} → Next S → S → List ℕ → List ℕ → List Waiting → Process → List Effect
+entered go s full src ws p =
+  cond (leb 1152921504606846976 (length src)) (report_at full full src ws too_large none)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ report_at full full src ws syntax_error (Prepared.error (prepared src))
+      | some x ↦ go s (record { full = full; sh = full; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+          error = Prepared.error (prepared src) }) ws (rn.go_rest true fuel nothing 0 (a.spine x).1 p)
+    ])
+
+-- The request for file `full` served, file `w` waiting on it: the binding's answer (`fa`, from state `s`)
+-- is the file's text, which is entered, or an exception, reported at the include. A reply that is a
+-- value but not a `String` is refused (R100).
+abbrev pub served : {S : Type 0} → fx.Answer S → Next S → S → Waiting → List Waiting → List ℕ → Process → List Effect
+served fa go s w ws full p =
+  elim (fx.outcome_of (read_request full) (fa s (read_request full)).0) [
+    | thrown x ↦ report_in (Waiting.file w) ws (finished (thrown x)) (Waiting.k w)
+    | ok v ↦ elim (str_of v) [
+        | none ↦ report_in (Waiting.file w) ws (finished (thrown (refused 100))) (Waiting.k w)
+        | some src ↦ entered go (fa s (read_request full)).1 full src (w ∷ ws) p
+      ]
+  ]
+
+-- What a session has left in file `f` whose program has `u` left: the events before its end or its
+-- next include, then the end, or the include served.
+abbrev pub on_until : {S : Type 0} → fx.Answer S → Next S → S → File → List Waiting → rn.Until → List Effect
+on_until fa go s f ws (rn.ran_to x q k) =
+  effects_of (File.sh f) (File.src f) (Process.trace q) ++ ended go s f ws (ending_at (File.broken f) x) (pr.quiet_p q) k
+on_until fa go s f ws (rn.asks path v k es rest p) =
+  effects_of (File.sh f) (File.src f) (Process.trace p)
+    ++ served fa go s (record { file = f; k = k; es = es; rest = rest }) ws (in_dir (File.full f) path) (pr.quiet_p p)
+
+-- What a session has left with `b` files still to enter or leave.
+abbrev pub loaded : {S : Type 0} → fx.Answer S → ℕ → S → File → List Waiting → rn.Until → List Effect
+loaded fa zero s f ws u = on_until fa (λ s2 f2 ws2 u2. too_many) s f ws u
+loaded fa (suc b) s f ws u = on_until fa (λ s2 f2 ws2 u2. loaded fa b s2 f2 ws2 u2) s f ws u
+
+-- What follows a file's start or end with `b` left: the next file's, with one fewer, or the end past it.
+abbrev pub next : {S : Type 0} → fx.Answer S → ℕ → Next S
+next fa zero = λ s2 f2 ws2 u2. too_many
+next fa (suc b) = λ s2 f2 ws2 u2. loaded fa b s2 f2 ws2 u2
+
+-- A file run, from the binding's state `s`: what it did, in order, then the ending's report, then the
+-- status; each `include` served through the binding on the way. The file is `full` where Julia writes its
+-- whole path, and `sh` where it writes the home directory as `~` (the warning's location and the stack
+-- frame, #487).
+abbrev pub ran : {S : Type 0} → fx.Answer S → S → List ℕ → List ℕ → List ℕ → List Effect
+ran fa s full sh src =
+  cond (leb 1152921504606846976 (length src)) (report_at full sh src [] too_large none)
+    (elim (Prepared.program (prepared src)) [
+      | none ↦ report_at full sh src [] syntax_error (Prepared.error (prepared src))
+      | some x ↦ loaded fa budget s (record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
+          error = Prepared.error (prepared src) }) [] (rn.go_rest true fuel nothing 0 (a.spine x).1 base_process)
+    ])
 
 -- Whether an argument chooses the evaluator (#1566): `--machine`, or `--recursion` (the default).
 abbrev pub is_root_option : List ℕ → Bool
@@ -93,59 +230,85 @@ abbrev pub wanted_file : List (List ℕ) → Option (List ℕ) → Option (List 
 wanted_file args cwd = wanted_at (file_at args) args cwd
 
 -- A run of the resolved file: what reading it gave, and the file named by its resolved path.
-abbrev pub ran_read : List ℕ → List ℕ → Option (List ℕ) → List Effect
-ran_read full sh read = elim read [ | none ↦ fail (bytes "can't read the file") | some src ↦ ran full sh src ]
+abbrev pub ran_read : {S : Type 0} → fx.Answer S → S → List ℕ → List ℕ → Option (List ℕ) → List Effect
+ran_read fa s full sh read = elim read [ | none ↦ fail (bytes "can't read the file") | some src ↦ ran fa s full sh src ]
 
 -- The run of the file that argument `k` names. `tags` is what the binary found walking the resolved
 -- path's prefixes (`Paths.shown`): which, if any, is the home directory.
-abbrev pub session_at : ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → List Effect
-session_at k args cwd tags read =
+abbrev pub session_at : {S : Type 0} → fx.Answer S → S → ℕ → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → List Effect
+session_at fa s k args cwd tags read =
     cond (not (ltb k (length args))) (fail usage)
       (cond (not (valid_text (get_or args k []))) (fail (bytes "the path isn't UTF-8"))
         (elim (resolve cwd (get_or args k [])) [
           | none ↦ fail (bytes "can't find the working directory")
-          | some full ↦ ran_read full (shown tags full) read
+          | some full ↦ ran_read fa s full (shown tags full) read
         ]))
 
-abbrev pub session : List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → List Effect
-session args cwd tags read =
+abbrev pub session : {S : Type 0} → fx.Answer S → S → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ) → List Effect
+session fa s args cwd tags read =
     cond (ltb (length args) 1) (Exit 2 ∷ [])
       (cond (is_help (get_or args 1 [])) (Write 1 help ∷ Exit 0 ∷ [])
-        (session_at (file_at args) args cwd tags read))
+        (session_at fa s (file_at args) args cwd tags read))
+
+-- ---- The binding of a host that reads files itself (#2355)
+
+-- The one entry it binds.
+abbrev pub supplied_binds : List ℕ → Bool
+supplied_binds n = same_bytes n (bytes "verne_read_file")
+
+-- What stays of a supplied reply once it is given: a refusal stays, as every refusal changes nothing; any
+-- other is used once.
+abbrev pub kept : fx.Reply → Option fx.Reply
+kept (fx.refused x) = some (fx.refused x)
+kept other = none
+
+-- Its model: `verne_read_file` with conv `verne` answered with the reply the host supplied (none supplied:
+-- refused as unbound); another conv refused as the wrong signature; any other entry refused.
+abbrev pub supplied : fx.Answer (Option fx.Reply)
+supplied s q = elim (fx.Request.entry q) [
+  | none ↦ (fx.refused fx.pointer, s)
+  | some n ↦ cond (supplied_binds n)
+      (cond (same_bytes (fx.Request.conv q) (bytes "verne"))
+        (elim s [ | none ↦ (fx.refused fx.unbound, none) | some r ↦ (r, kept r) ])
+        (fx.refused fx.signature, s))
+      (fx.refused fx.unbound, s)
+]
 
 -- ---- A little at a time
 
--- A program that is running: the file as `ran` names it, its source, what the report of its end needs
--- (`Prepared`), and the program where it is paused.
+-- A program that is running: its file, the program where it is paused, the files waiting on it, and how
+-- many files it may still enter or leave.
 pub record Live : Type 0 where
-  pub full : List ℕ
-  pub sh : List ℕ
-  pub src : List ℕ
-  pub nodes : List Node
-  pub broken : Bool
-  pub error : Option ℕ
+  pub file : File
   pub running : rn.Running
+  pub outer : List Waiting
+  pub budget : ℕ
 
--- The effects of a program's end: what it did last, the ending's report, and the status.
-abbrev pub end_of : Live → rn.Ended × Process × ℕ → List Effect
-end_of l w =
-  let e = ending_at (Live.broken l) w.0 in
-  effects_of (Live.sh l) (Live.src l) (Process.trace w.1)
-    ++ (Write 2 (stderr_report (Live.full l) (Live.sh l) (Live.src l) e (line_from (Live.src l) (Live.nodes l) (Live.error l) w.2)) ∷ Exit (exit_code e) ∷ [])
+-- A request for a file's bytes, made and not yet served (#2479's record, served by the next step): the
+-- file waiting on it, the files waiting on that one, the budget, the file's whole path, and the process
+-- the file runs in.
+pub record Asking : Type 0 where
+  pub here : Waiting
+  pub outer : List Waiting
+  pub budget : ℕ
+  pub full : List ℕ
+  pub process : Process
 
--- A session part-way: a program running, or effects with nothing left to run.
+-- A session part-way: a program running, a request to serve, or effects with nothing left to run.
 pub data Stage : Type 0 where
   live : Live → Stage
+  asking : Asking → Stage
   last : List Effect → Stage
 
--- The effects a stage has left to do; none after the end.
-abbrev pub left_of : Stage → List Effect
-left_of (live l) = end_of l (rn.whole_of (Live.running l))
-left_of (last es) = es
+-- The effects a stage has left to do, through the binding `fa` from state `s`; none after the end.
+abbrev pub left_of : {S : Type 0} → fx.Answer S → S → Stage → List Effect
+left_of fa s (live l) = loaded fa (Live.budget l) s (Live.file l) (Live.outer l) (rn.whole_in (Live.running l))
+left_of fa s (asking q) = served fa (next fa (Asking.budget q)) s (Asking.here q) (Asking.outer q) (Asking.full q) (Asking.process q)
+left_of fa s (last es) = es
 
-abbrev pub left : Option Stage → List Effect
-left none = []
-left (some s) = left_of s
+abbrev pub left : {S : Type 0} → fx.Answer S → S → Option Stage → List Effect
+left fa s none = []
+left fa s (some st) = left_of fa s st
 
 -- ---- Through a binding (#921)
 
