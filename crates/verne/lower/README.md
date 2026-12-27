@@ -452,10 +452,10 @@ The refinement theorem relates the code to `reval`. These proofs relate `reval` 
 | Assignment | `assign-corr` |
 | `&&` and `||` | `and-corr` and `or-corr`, through `decide-corr` |
 | Calls without keywords | `call-corr` |
-| Calls with keywords | `call-kw-corr` |
+| Calls with keywords | not covered yet: `M4` takes only calls without keywords (`kw_any rest ≡ false`) |
 | Comparison chains | `chain-corr` |
 
-Calls with keywords compare `eval`'s three passes (`passL`) with `kw_r`'s `prep_r` and reads (`PassRel`, `PrepOut`). `simple-atom` shows that a translation is a name or a literal exactly when the expression is an atom, so both sides read the same arguments later.
+Calls with keywords are left out for now (#2046): `eval` now builds and interns the keywords' NamedTuple type and runs `Keywords.kw_call`, as `reval` does, through `prep_e` and `args_e`, which mirror `kw_r`'s `prep_r` and `args_r`; the correspondence over them, which removes the narrowing, is the next layer. `KwArgs` and `simple-atom` stay for it: a translation is a name or a literal exactly when the expression is an atom, so both sides read the same arguments later.
 
 **Supporting results.**
 - **`supp-m4`:** every translation meets `lower-refines`' premise.
@@ -529,8 +529,7 @@ accepted chain's outcome its type (`fin-stop`, `link-stop`).
 `tnone` is Julia's `Union{}`: no value has it, so a statement of type `tnone` always throws (`chk-throws`: no run
 of it goes on). It is the type of a name Base has no value for (`z`, never set: `z-throws`), of a call
 `Base.return_types` finds no method for (the table's `tnone` rows, each proved to throw:
-`nomethod-throws`), of a builtin called with a keyword argument (`kwcall-sound`: the passes run, then
-`MethodError`; `kw-throws`), of any block, call, assignment or `&&`/`||` that runs a `tnone` step
+`nomethod-throws`), of any block, call, assignment or `&&`/`||` that runs a `tnone` step
 first (`res-none`), and of `a && b` or `a || b` whose left side is any type but `Bool`: a `TypeError`, as
 Julia's "non-boolean used in boolean context", and the right side never runs (`n && true`, `and-throws`). A
 `tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
