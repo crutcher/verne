@@ -13,6 +13,7 @@
  * to name a refusal's issues in, the export out, sorted, so that the same run gives the same bytes.
  */
 import { byCodePoint } from "./toolkit.ts";
+import { devBlockerOf } from "./verne_dev.ts";
 
 /** A row of `areas.tsv`. */
 export interface AreaRule {
@@ -109,14 +110,17 @@ export const TOP_BLOCKERS = 3;
 
 /**
  * A refused program's blocker, from its detail: its refusal code (`R3001`, #2544), or what Verne named
- * without a code (`lacks include` is `name:include`, as `blockers.tsv` and `rank` name it; any other text
- * as written, cut at 80 characters).
+ * without a code (`lacks include` is `name:include`, as `blockers.tsv` and `rank` name it), or for a
+ * refusal with neither, what Verne's development mode named (`at:STATEMENT` or `exception:SHOW`, #2879;
+ * `lib/verne_dev.ts`); any other text as written, cut at 80 characters.
  */
 export function blockerOf(detail: string): string {
   const code = /\[R(\d+)\]/.exec(detail);
   if (code) return `R${code[1]}`;
   const lack = /^lacks (\S+)$/.exec(detail);
   if (lack) return `name:${lack[1]}`;
+  const dev = devBlockerOf(detail);
+  if (dev !== null) return dev;
   const text = detail.trim() === "" || detail.trim() === "(unnamed)" ? "(no refusal code)" : detail.trim();
   return text.length > 80 ? `${text.slice(0, 79)}…` : text;
 }

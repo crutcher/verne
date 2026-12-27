@@ -36,6 +36,7 @@ import {
   readBounded,
   traceLines,
   survey,
+  TALLY_BLOCKERS,
   tally,
   type Verdict,
   withDownstream,
@@ -399,7 +400,24 @@ test("the tally counts verdicts, then refusals and skips by reason", () => {
     { id: "c", verdict: "agree", detail: "", hash: "" },
     { id: "d", verdict: "skipped", detail: "else", hash: "" },
   ];
-  expect(tally(vs)).toBe("refused\t2\nagree\t1\nskipped\t1\n\nrefused, by what Verne names:\n  2\t(unnamed)\n\nnot extracted, by why:\n  1\telse\n");
+  expect(tally(vs)).toBe("refused\t2\nagree\t1\nskipped\t1\n\nrefused, by blocker:\n  2\t(no refusal code)\n\nnot extracted, by why:\n  1\telse\n");
+});
+
+test("the tally names refusals by blocker, the development mode's too, and folds the long tail", () => {
+  const refused = (id: string, detail: string): Verdict => ({ id, verdict: "refused", detail, hash: "" });
+  const vs = [refused("a", "[R3001]"), refused("b", "(unnamed) | at:x = Ref(1)"), refused("c", "(unnamed) | at:x = Ref(1)")];
+  expect(tally(vs)).toContain("refused, by blocker:\n  2\tat:x = Ref(1)\n  1\tR3001\n");
+  const many = Array.from({ length: TALLY_BLOCKERS + 3 }, (_, i) => refused(`p${i}`, `[R${1000 + i}]`));
+  expect(tally(many)).toContain(`  3\t(3 more blockers: julia_tests.ts coverage, rank)\n`);
+});
+
+test("a refusal with no code is named by the development mode's statement (#2879)", () => {
+  const ok: Outcome = { status: "ok", stdout: "true\n", timedOut: false };
+  const refused = (dev?: Outcome["dev"]): Outcome => ({ status: "not supported by verne yet", stdout: "", timedOut: false, ...(dev ? { dev } : {}) });
+  expect(judge("test", ok, refused({ exception: "Unsupported", at: "p.jl:3", statement: "f(x)" }), "p.jl")).toEqual({ verdict: "refused", detail: "(unnamed) | at:f(x)" });
+  expect(judge("test", ok, refused(), "p.jl")).toEqual({ verdict: "refused", detail: "(unnamed)" });
+  const coded: Outcome = { status: "not supported by verne yet [R3001]", stdout: "", timedOut: false, dev: { statement: "f(x)" } };
+  expect(judge("test", ok, coded, "p.jl").detail).toBe("[R3001]");
 });
 
 test("the survey counts each group's tests by kind, need and skip", () => {
