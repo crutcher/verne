@@ -49,7 +49,7 @@ use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous, GaveUp, Dispatched
-from Rattle.types.types use Node, Any, TypeOf, Nominal, Tuple, Decl, gstore-GNode, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-NO_SUPER, builtins-ABSTRACTARRAY_INT64_1
+from Rattle.types.types use Node, Any, TypeOf, TypeEgal, Nominal, Tuple, Decl, gstore-GNode, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-BUILTIN, builtins-DATATYPE, builtins-NUMBER, builtins-NO_SUPER, builtins-ABSTRACTARRAY_INT64_1
 use Rattle.types.specs.Flags as fl
 use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
@@ -762,60 +762,90 @@ declare_m f m = zoom machine_process (λ p.
     ])
     (stop unsupported, p)) m
 
+-- Whether a program's method of a value of declaration `dl` is limited: a builtin's function (#2064);
+-- `Type` and `DataType`, which have types whose calls a builtin answers among their instances; and
+-- `Function`, `Core.Builtin` and `Core.IntrinsicFunction`, which take none in rc1 either (`cannot add methods
+-- to builtin function`).
+abbrev pub shut_decl : ℕ → Bool
+shut_decl dl = b.op_decl dl || b.is_intrinsic_decl dl || eqb dl builtins-FUNCTION || eqb dl builtins-BUILTIN
+  || eqb dl builtins-ANYTYPE || eqb dl builtins-DATATYPE
+
+-- Whether `dl` is `Type` or `DataType`: a method of its values may have the program's own type first.
+abbrev pub meta_decl : ℕ → Bool
+meta_decl dl = eqb dl builtins-ANYTYPE || eqb dl builtins-DATATYPE
+
+-- Whether every call of a method on the argument types `vs` has the program's own type first (`owned_arg`):
+-- not if the first is the rest's (`va`), which a call without arguments fits too.
+abbrev pub owned_first : List Value → Bool → pr.Defs → Bool
+owned_first vs va defs = owned_arg (pr.Defs.store defs) (pr.Defs.decls defs) vs && not (va && eqb (length vs) 1)
+
+-- Whether calls would find a program's method of the callee `c` (#2915). A builtin answers its calls without
+-- a look at the method (`(::Type{Int})(x::String)`, `Base.length(x::Tuple)`), but for the program's own type
+-- first, which it leaves to dispatch or refuses. `Base.length(x::A...)` is one of those: only its call without
+-- arguments is the builtin's still. Base's own source (#2065) may define any method, while it runs.
+abbrev pub reached : Node → List Value → Bool → pr.Defs → Bool
+reached (Nominal dl) vs va defs = not (pr.sealed defs) || not (shut_decl dl) || (opens_decl dl && owned_arg (pr.Defs.store defs) (pr.Defs.decls defs) vs)
+  || (meta_decl dl && owned_first vs va defs)
+reached (TypeEgal k t) vs va defs = not (pr.sealed defs) || eqb (b.value_op (typ (ty_a t) [])) 0 || owned_first vs va defs
+reached other vs va defs = true
+
 -- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655): with a variable
--- in one (#1236), its signature made in the open store (`define_open`).
-abbrev pub define_vals : Node → List Value → ℕ → Bool → MS Machine Control
-define_vals dl vs b va m = zoom machine_process (λ p.
+-- in one (#1236), its signature made in the open store (`define_open`). Stops with `e` if no call would find
+-- it (`reached`).
+abbrev pub define_vals : Exception → Node → List Value → ℕ → Bool → MS Machine Control
+define_vals e dl vs b va m = cond (reached dl vs va (Process.defs (Machine.process m))) (zoom machine_process (λ p.
   elim (d.type_handles vs []) [
     | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b va).1 (done next) (stop unsupported),
         pr.set_defs (d.define_defs (Process.defs p) dl hs b va).0 p)
     | none ↦ (cond (pm.define_open (Process.defs p) dl vs [] b va).1 (done next) (stop unsupported),
         pr.set_defs (pm.define_open (Process.defs p) dl vs [] b va).0 p)
-  ]) m
+  ]) m) (stop e, m)
 
 -- A method of the function whose type is `dl`, its arguments' types the values `vs`, its static
 -- parameters the `TypeVar`s `ws` (#1236, layer 4): its signature made in the open store and wrapped in a
--- `UnionAll` for each (`define_open`).
+-- `UnionAll` for each (`define_open`). Refused if no call would find it (`reached`).
 abbrev pub define_wvals : Node → List Value → List Value → ℕ → Bool → MS Machine Control
-define_wvals dl vs ws b va m = zoom machine_process (λ p.
+define_wvals dl vs ws b va m = cond (reached dl vs va (Process.defs (Machine.process m))) (zoom machine_process (λ p.
   (cond (pm.define_open (Process.defs p) dl vs ws b va).1 (done next) (stop (refused 1505)),
-    pr.set_defs (pm.define_open (Process.defs p) dl vs ws b va).0 p)) m
+    pr.set_defs (pm.define_open (Process.defs p) dl vs ws b va).0 p)) m) (stop (refused 1514), m)
 
 -- Whether body `b` of a program's takes the rest of a call's arguments as a tuple (#739).
 abbrev pub isva_at : Option (List CodeInfo) → ℕ → Bool
 isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva ci | none ↦ false ]
 
--- A method whose callee's type is the first of the values (#1578): `Tuple{T, ts…}`, for a closure's type
--- `T`, a declared type; or `Type{P}` (#1700), a method of the type `P` as its constructors are (`P`'s
--- `Core.TypeEgal`, `d.callee_node`'s), defined as `(::Type{P})(x) = …` or as an inner constructor. Any
--- other first value isn't supported, nor `Type{Any}`, as `callee_node` refuses `Any`.
--- A method on a builtin's function (#2064, `Base.f(…) = …`) only of one `opens` names, and only on the
--- program's own type first (`owned_arg`), so that it never replaces one of Base's methods (`define_fn`, which
--- stops with `e` otherwise).
-abbrev pub define_fn : Exception → ℕ → List Value → ℕ → Bool → MS Machine Control
-define_fn e dl vs k va m = cond (b.op_decl dl && pr.sealed (Process.defs (Machine.process m)))
-  (cond (opens_decl dl && owned_arg (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) vs)
-    (define_vals (Nominal dl) vs k va m) (stop e, m))
-  (define_vals (Nominal dl) vs k va m)
+-- The function a method is added to, where the first of the values is its type (#1578): `Tuple{T, ts…}`,
+-- for a closure's type `T`, a declared type; or `Type{P}` (#1700), a method of the type `P` as its
+-- constructors are (`P`'s `Core.TypeEgal`, `d.callee_node`'s), defined as `(::Type{P})(x) = …` or as an
+-- inner constructor. None for any other first value, nor for `Type{Any}`, as `callee_node` refuses `Any`.
+abbrev pub typed_callee : List Value → pr.Defs → Option Node
+typed_callee (typ (ty_a h) n ∷ vs) defs = elim (get_elem? (pr.Defs.store defs) h) [
+  | some (Nominal dl) ↦ some (Nominal dl)
+  | some (TypeOf t) ↦ d.callee_node (pr.Defs.store defs) (some (constant (typ (ty_a t) [])))
+  | some other ↦ none
+  | none ↦ none
+]
+typed_callee other defs = none
 
+-- A method whose callee's type is the first of the values (`typed_callee`), the rest its arguments' types.
 abbrev pub define_typed : List Value → ℕ → Bool → MS Machine Control
-define_typed (typ (ty_a h) n ∷ vs) k va m = elim (get_elem? (pr.Defs.store (Process.defs (Machine.process m))) h) [
-  | some (Nominal dl) ↦ define_fn unsupported dl vs k va m
-  | some (TypeOf t) ↦ elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (some (constant (typ (ty_a t) [])))) [
-      | some c ↦ define_vals c vs k va m
-      | none ↦ (stop unsupported, m)
-    ]
-  | some other ↦ (stop unsupported, m)
+define_typed vs k va m = elim (typed_callee vs (Process.defs (Machine.process m))) [
+  | some c ↦ define_vals unsupported c (drop 1 vs) k va m
   | none ↦ (stop unsupported, m)
 ]
-define_typed other k va m = (stop unsupported, m)
+
+-- The same with static parameters, the `TypeVar`s `ws` (#2915): `(a::A)(x::T) where {T} = …`.
+abbrev pub define_wtyped : List Value → List Value → ℕ → Bool → MS Machine Control
+define_wtyped vs ws k va m = elim (typed_callee vs (Process.defs (Machine.process m))) [
+  | some c ↦ define_wvals c (drop 1 vs) ws k va m
+  | none ↦ (stop (refused 1515), m)
+]
 
 -- A method of the function an explicit import of `f` gives (`import Base: f; f(x) = …`, #2354): as
--- `Base.f(x) = …` defines it (`define_fn`), and refused (#2082) where that refuses.
+-- `Base.f(x) = …` defines it (`define_vals`), and refused (#2082) where that refuses.
 abbrev pub define_import : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
 define_import ci f ts b va m = elim (pr.cur_find f (Machine.process m)) [
   | some k ↦ elim (md.fn_of (md.imp_value k (Process.modules (Machine.process m)) (Process.base_globals (Machine.process m)))) [
-      | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_fn (refused 1570) dl vs b va) m
+      | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals (refused 1570) (Nominal dl) vs b va) m
       | none ↦ (stop (refused 1572), m)
     ]
   | none ↦ (stop (refused 1571), m)
@@ -828,19 +858,20 @@ define_import ci f ts b va m = elim (pr.cur_find f (Machine.process m)) [
 abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
 define_m ci f ts b va m = cond (eqb (length f) 0) (bind (traverse (read_m ci) ts) (λ vs. define_typed vs b va) m)
   (elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (pr.cur_find f (Machine.process m))) [
-    | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals c vs b va) m
+    | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals unsupported c vs b va) m
     | none ↦ define_import ci f ts b va m
   ])
 
 -- `define_method f ts vs b` with static parameters, the `TypeVar`s `vs` (#1236, layer 4): the types read,
--- then the variables, as `svec(svec(…), svec(…), …)` reads them. A closure's method (no name) with
--- static parameters isn't lowered yet: `callee_node` finds no function for it, so it is refused.
+-- then the variables, as `svec(svec(…), svec(…), …)` reads them. The function is the current module's
+-- (#2353); with no name, the first of the types is the callee's, as `define_m` has it.
 abbrev pub define_where : CodeInfo → List ℕ → List Operand → List Operand → ℕ → Bool → MS Machine Control
-define_where ci f ts vs b va m =
-  elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (find f (Process.globals (Machine.process m)))) [
+define_where ci f ts vs b va m = cond (eqb (length f) 0)
+  (bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wtyped xs ws b va)) m)
+  (elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (pr.cur_find f (Machine.process m))) [
     | some c ↦ bind (traverse (read_m ci) ts) (λ xs. bind (traverse (read_m ci) vs) (λ ws. define_wvals c xs ws b va)) m
     | none ↦ (stop (refused 1504), m)
-  ]
+  ])
 
 -- A new type `t` (#740), declared by `dc`: its declaration added, its node interned, and the name bound
 -- to it as a constant in the current module (#2353), the type shown as Julia shows its name (`var"#1#2"` for a closure's, #1578). Past
