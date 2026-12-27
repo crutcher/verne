@@ -10,7 +10,7 @@ use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
 use crate::eval_ir::{eval_ir, read_global, Run};
-use crate::modules::{import_names, import_paths, use_paths};
+use crate::modules::{import_names, import_paths, sys_modules, use_paths};
 use crate::process::{declare_public, enter_module, find, public_flag, leave_module, module_assign, new_module, new_root, package_module, start, BindingKind, Global, Process};
 use crate::reflect::run_builtin;
 use crate::store;
@@ -65,7 +65,8 @@ fn error(m: &[u8]) -> Outcome {
 }
 
 /// `module M; module N; end; end` as a table: each made under its parent, its index 3 more than its place,
-/// its own name a constant of itself; no module under Base or Core, nor under an index with none.
+/// its own name a constant of itself; one under Base, as its submodules are (#2845); none under Core, nor
+/// under an index with none.
 #[test]
 #[partial]
 fn makes_modules() -> u8
@@ -78,13 +79,15 @@ fn makes_modules() -> u8
         let mut p = start();
         expect_that_pure!(log, new_module(&mut p, b"M", 0, false), eq(Some(3)));
         expect_that_pure!(log, new_module(&mut p, b"N", 3, false), eq(Some(4)));
-        expect_that_pure!(log, new_module(&mut p, b"B", 1, false), eq(None));
         expect_that_pure!(log, new_module(&mut p, b"C", 2, false), eq(None));
         expect_that_pure!(log, new_module(&mut p, b"Z", 9, false), eq(None));
         expect_that_pure!(log, store::modules_of(&p).len(), eq(2));
         let n = module(4, b"Main.M.N");
         expect_that_pure!(log, user_find(&p, 1, b"N"), eq(Some(BindingKind::Constant(n.clone()))));
         expect_that_pure!(log, store::modules_of(&p)[1].shown.clone(), eq(b"Main.M.N".to_vec()));
+        // One of Base's submodules (#2845).
+        expect_that_pure!(log, new_module(&mut p, b"B", 1, false), eq(Some(5)));
+        expect_that_pure!(log, store::modules_of(&p)[2].shown.clone(), eq(b"Base.B".to_vec()));
         // Main's bindings stay as they were.
         expect_that_pure!(log, find(store::globals_of(&p), b"M"), eq(None));
         Ok(())
@@ -658,6 +661,48 @@ fn finds_packages_root_modules() -> u8
         expect_that_pure!(log, use_paths(&mut p, &path(0, &[b"Unicode"])), eq(None));
         expect_that_pure!(log, read_global(b"normalize", &p), eq(Outcome::Ok(Value::Int(1))));
         expect_that_pure!(log, read_global(b"Unicode", &p), eq(Outcome::Ok(u.clone())));
+        Ok(())
+    }).finish()
+}
+
+/// Base's submodules (#2845), as `sys_modules` makes them after Base's source, here on a new process:
+/// `Base.Iterators` is Base's binding, which Main sees (Base exports it), and prints `Base.Iterators`; its
+/// parent is Base, its name and full name rc1's; a name it shares with Base (`Base`) is Base's, and any
+/// other is refused, never undefined; `Base.Libc.Libdl` nests, and `Base.BinaryPlatforms.Libdl` is it. A
+/// `using` of one is refused for now, and so is an assignment through one.
+#[test]
+#[partial]
+fn makes_base_submodules() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } {
+        let mut p = start();
+        sys_modules(&mut p);
+        let base = base::values::base_module();
+        let it = module(4, b"Base.Iterators");
+        expect_that_pure!(log, read_global(b"Iterators", &p), eq(Outcome::Ok(it.clone())));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &base, b"Iterators", None), eq(Outcome::Ok(it.clone())));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &base, b"Ryu", None), eq(Outcome::Ok(module(3, b"Base.Ryu"))));
+        expect_that_pure!(log, of(&mut p, b"parentmodule", &it), eq(Outcome::Ok(base.clone())));
+        expect_that_pure!(log, of(&mut p, b"nameof", &it), eq(Outcome::Ok(sym(b"Iterators"))));
+        let mut full: Vec<Value> = Vec::new();
+        full.push(sym(b"Base"));
+        full.push(sym(b"Iterators"));
+        expect_that_pure!(log, of(&mut p, b"fullname", &it), eq(Outcome::Ok(Value::Tuple(full))));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &it, b"Iterators", None), eq(Outcome::Ok(it.clone())));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &it, b"Base", None), eq(Outcome::Ok(base.clone())));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &it, b"take", None), eq(Outcome::Thrown(Exception::Refused(4119))));
+        expect_that_pure!(log, on(&mut p, b"isdefined", &it, b"take", None), eq(Outcome::Thrown(Exception::Refused(4119))));
+        expect_that_pure!(log, on(&mut p, b"isconst", &it, b"Base", None), eq(Outcome::Ok(Value::Bool(true))));
+        expect_that_pure!(log, on(&mut p, b"setglobal!", &it, b"x", Some(Value::Int(1))), eq(Outcome::Thrown(Exception::Refused(4120))));
+        // Base.Libc.Libdl, and Base.BinaryPlatforms' name for it.
+        let libc = module(14, b"Base.Libc");
+        let libdl = module(15, b"Base.Libc.Libdl");
+        expect_that_pure!(log, on(&mut p, b"getglobal", &libc, b"Libdl", None), eq(Outcome::Ok(libdl.clone())));
+        expect_that_pure!(log, of(&mut p, b"parentmodule", &libdl), eq(Outcome::Ok(libc.clone())));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &module(16, b"Base.BinaryPlatforms"), b"Libdl", None), eq(Outcome::Ok(libdl.clone())));
+        expect_that_pure!(log, use_paths(&mut p, &path(0, &[b"Base", b"Iterators"])), eq(Some(Exception::Refused(4102))));
         Ok(())
     }).finish()
 }
