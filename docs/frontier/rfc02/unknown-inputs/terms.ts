@@ -69,6 +69,8 @@ export function show(t: T, inner = false): string {
   const p = (s: string) => inner ? `(${s})` : s;
   if (lit(t) === B64) return p("2 ^ 64");
   if (!t.args.length) return t.op;
+  if (t.op === "∷") return p(`${show(t.args[0]!, true)} ∷ ${show(t.args[1]!, true)}`);
+  if (t.op === "start" || t.op === "sym") return p((t.op === "start" ? "image_ref " : "symbol_value ") + show(t.args[0]!, true));
   if (/^◌\S+◌$/.test(t.op) && t.args.length === 2) return p(`${show(t.args[0]!, true)} ${t.op.slice(1, -1)} ${show(t.args[1]!, true)}`);
   if (/^(elim|λ|apply|record)/.test(t.op)) fail(`a term that the script can't write: ${shape(t).slice(0, 300)}`);
   return p(`${t.op} ${t.args.map(a => show(a, true)).join(" ")}`);

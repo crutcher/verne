@@ -12,8 +12,10 @@ have separate images, statements, path probes and comparisons with
 Julia. They include calls the generator cannot handle yet. Run the lot
 commands separately from `--all`.
 
-How far the scripts get alone, with no line by hand: [1 of 20 methods](next-method) that a lot chose,
-and after two general repairs [4 of 20 new ones](blind-20).
+The scripts alone proved [1 of 20 methods](next-method) drawn by lot.
+After two general repairs they proved [4 of 20 new ones](blind-20).
+With [split scans](split-scan) the previous lots give 5 and 8 out of 20.
+On the next blind draw, 1 of 20 passed.
 
 ## Run it
 

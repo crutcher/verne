@@ -45,6 +45,24 @@ function direct(code, x)
     x isa QuoteNode ? x.value : x
 end
 
+# A literal module property is a global lookup too. On untaken paths the
+# trace has no question for it. Record the name, then let the usual image
+# writer find its binding in the initial world. Do not call getproperty.
+function module_names!(names, m::Method)
+    K.only_generated(m) && return
+    code = Base.uncompressed_ir(m).code
+    for s in code
+        s isa Expr && s.head === :(=) && (s = s.args[2])
+        s isa Expr && s.head === :call && length(s.args) >= 3 || continue
+        f = direct(code, s.args[1])
+        f === getproperty || f === Core.getglobal || f === Core.getfield || continue
+        mod = direct(code, s.args[2])
+        key = direct(code, s.args[3])
+        mod isa Module && key isa Symbol || continue
+        has_value(mod, key) && writable(value_of(mod, key)) && push!(names, (mod, key))
+    end
+end
+
 function fallback!(out, code, s)
     s isa Expr && s.head === :(=) && (s = s.args[2])
     s isa Expr && s.head === :call || return
@@ -120,6 +138,9 @@ function follow_paths!(programs)
                 end
             end
         end
+    end
+    for m in traced
+        module_names!(first(programs).trace.asked, m)
     end
     println("Paths: depth ", PATH_DEPTH, ", frames ", frames, "/", PATH_FRAMES,
             ", added ", added, "/", PATH_BODIES, " bodies (", added - inferred,

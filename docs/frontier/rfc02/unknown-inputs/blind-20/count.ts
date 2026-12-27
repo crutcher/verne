@@ -5,14 +5,17 @@ import { resolve } from "node:path";
 
 const here = import.meta.dir, u = resolve(here, ".."), previous = u + "/next-method";
 const definition = resolve(u, "../definition");
-const old = process.argv[2] === "--old";
-if (process.argv.length > (old ? 3 : 2)) throw Error("usage: bun count.ts [--old]");
-const list = (old ? previous : here) + "/lot.txt";
+const split = process.argv[2] === "--split";
+const lot = split ? process.argv[3] : process.argv[2] === "--old" ? "first" : "second";
+const old = lot === "first";
+if (!lot || !["first", "second", "blind"].includes(lot) || process.argv.length !== (split ? 4 : old ? 3 : 2))
+  throw Error("usage: bun count.ts [--old | --split first|second|blind]");
+const list = (old ? previous : lot === "second" ? here : u + "/split-scan") + "/lot.txt";
 const read = (p: string) => readFileSync(p, "utf8");
 const rows = read(list).trim().split("\n").slice(1);
 const work = process.env.EVAL_WORK;
 if (!work) throw Error("Set EVAL_WORK to an existing scratch directory");
-const dir = mkdtempSync(resolve(work, old ? "old-" : "blind-"));
+const dir = mkdtempSync(resolve(work, split ? "split-" + lot + "-" : old ? "old-" : "blind-"));
 console.log(dir);
 const julia = [process.env.JULIA || process.env.HOME + "/.local/opt/julia-1.14.0-rc1/bin/julia",
   "-O1", "--startup-file=no", "--threads=1", "-C", "x86-64"];
@@ -31,7 +34,10 @@ const names = new Map(setup([...julia, previous + "/probes.jl", dir, list]).spli
   .map(s => s.split("\t") as [string, string]));
 if (rows.length !== 20 || names.size !== rows.length) throw Error("incomplete lot");
 
-type Row = { rank: string; call: string; why: string; seconds: string; cuts: number };
+// One worker can export while the other holds the checker. Time in the
+// queue belongs to neither method's 600 seconds.
+let available = Promise.resolve();
+type Row = { rank: string; call: string; why: string; seconds: string; cuts: number; pieces: number };
 async function test(row: string): Promise<Row> {
   const [rank, call, , at] = row.split("\t") as [string, string, string, string];
   const name = names.get(rank)!;
@@ -42,8 +48,8 @@ async function test(row: string): Promise<Row> {
   for (const s of readdirSync(u)) if (s.endsWith(".ts") || ["src", "base"].includes(s))
     cpSync(u + "/" + s, stage + "/" + s, { recursive: true });
   cpSync(dir + "/project/antt-project.json", stage + "/antt-project.json");
-  const start = performance.now();
-  let cuts = 0;
+  let start = performance.now();
+  let cuts = 0, pieces = 0;
   const elapsed = () => (performance.now() - start) / 1000;
   async function run(label: string, cmd: string[]) {
     const remaining = 600 - elapsed();
@@ -71,20 +77,28 @@ async function test(row: string): Promise<Row> {
     return "";
   }
   let why = await run("export", [...julia, definition + "/tools/export.jl", "--batch", "probe.jl", "src"]);
-  if (!why) {
-    const lib = stage + "/src/Lib.antt";
-    writeFileSync(lib, read(lib) + "pub mod ProbeImage\n");
-    why = await run("flatten", ["bun", "flatten.ts", "--image", "ProbeImage", "--dispatch", "--batch-tests",
-      "--float-terms", "--source", file!, "--line", line!, "--types", types, "--", name, "Candidate"]);
-  }
-  if (!why) why = await run("witness", ["bun", previous + "/whole.ts"]);
-  if (!why) {
-    if (!/^pub whole : /m.test(read(stage + "/src/Whole.antt"))) throw Error("missing whole theorem");
-    why = await run("whole", [antt, "check", "-j", "2", "--process-memory", "4GiB", "src/Whole.antt"]);
-  }
+  const wait = performance.now(), turn = available;
+  let release!: () => void;
+  available = new Promise<void>(resolve => { release = resolve; });
+  await turn;
+  start += performance.now() - wait;
+  try {
+    if (!why) {
+      const lib = stage + "/src/Lib.antt";
+      writeFileSync(lib, read(lib) + "pub mod ProbeImage\n");
+      why = await run("flatten", ["bun", "flatten.ts", "--image", "ProbeImage", "--dispatch", "--batch-tests",
+        "--float-terms", ...(split ? ["--split-scan"] : []), "--source", file!, "--line", line!, "--types", types, "--", name, "Candidate"]);
+      if (!why) pieces = (read(stage + "/src/Candidate.antt").match(/^piece\d+ :/gm) ?? []).length;
+    }
+    if (!why) why = await run("witness", ["bun", previous + "/whole.ts"]);
+    if (!why) {
+      if (!/^pub whole : /m.test(read(stage + "/src/Whole.antt"))) throw Error("missing whole theorem");
+      why = await run("whole", [antt, "check", "-j", "2", "--process-memory", "6GiB", "src/Whole.antt"]);
+    }
+  } finally { release(); }
   const seconds = elapsed().toFixed(2);
   console.log(rank, call, seconds, why.slice(0, 120) || "whole");
-  const result = { rank, call, why, seconds, cuts };
+  const result = { rank, call, why, seconds, cuts, pieces };
   writeFileSync(stage + "/result.json", JSON.stringify(result, null, 2));
   return result;
 }
@@ -98,15 +112,15 @@ async function worker() {
   }
 }
 await Promise.all([worker(), worker()]);
-const lines = ["Rank\tCall\tTheorem\tSeconds\tFloat cuts\tFirst stop"];
+const lines = ["Rank\tCall\tTheorem\tSeconds\tFloat cuts\t" + (split ? "Checked pieces\t" : "") + "First stop"];
 for (const r of results)
-  lines.push([r.rank, r.call, r.why ? "no" : "yes", r.seconds, r.cuts, r.why || "-"].join("\t"));
+  lines.push([r.rank, r.call, r.why ? "no" : "yes", r.seconds, r.cuts, ...(split ? [r.pieces] : []), r.why || "-"].join("\t"));
 writeFileSync(dir + "/results.tsv", lines.join("\n") + "\n");
 console.log(dir + "/results.tsv", results.filter(r => !r.why).length, "of", results.length);
 
 // The immediate baseline for these repairs is the previous repaired
 // pass. Include its initial blind results separately for context.
-if (old) {
+if (old && !split) {
   const baseline = (pass: string) => read(previous + "/" + pass + ".tsv").trim().split("\n").slice(1)
     .map(line => line.split("\t"));
   const first = baseline("before"), before = baseline("after");

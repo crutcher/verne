@@ -18,7 +18,11 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
     ["julia.Calls", ["Next"]], ["julia.State", ["Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "start", "start_in", "together", ...(job.compact ? [] : ["sub"])]],
     [`unknown.${imageName}`, ["image", "without_method"]], ["unknown.Flat", ["Back_in", "Back"]], ["unknown.Local", ["method_at", "specialized", "body_of_in", "calls_in", "got_back_in", "state_at_in", "task_of", "with_heap", "Cells", "Rest", "body_of", "calls", "cells", "got_back", "rest_of", "state_at", "vals_of"]],
     ["unknown.Scan", ["Mark", "scan", "assume_name"]],
-    ["unknown.BranchScan", ["Batch", "branches_with"]],
+    ["unknown.BranchScan", ["Batch", "branches_with", "bounded"]],
+    ["unknown.Segments", ["resume_stack", "resume_frame", "division_ok", "division_word", "division_verb", "symbol_value", "image_ref"]],
+    ["julia.Names", ["sdiv_int", "udiv_int", "srem_int", "urem_int", "checked_sdiv_int", "checked_udiv_int", "checked_srem_int", "checked_urem_int"]],
+    ["julia.State", ["type", "only", "tvar", "var", "vararg", "varargs", "union", "every", "bottom", "gap", "item", "def"]],
+    ["julia.Known", ["DivideError"]],
     ["unknown.FloatTerms", ["fp_word", "fp_test"]],
     ["julia.Names", [...new Set([...body.matchAll(/\b(?:fp_word image\.defs|fp_test) (\w+) /g)].map(m => m[1]!))]],
     ["julia.Known", ["UInt64"]], ["julia.Choice", ["choose"]], ["julia.Rows", ["runs"]],
@@ -30,11 +34,12 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
     ["julia.Known", ["Char"]], ["julia.Rows", ["bool"]], ["julia.Maps", ["get"]], ["julia.Lists", ["len", "set", "upto", "join"]],
     ["unknown.Objects", ["Loc", "Holds", "Extra", "replaced", "fresh", "grown", "object", "initial", "updated", "write", "allocated", "first"]],
     ["unknown.History", ["Change", "birth", "edit", "replay", "resources", "fields", "field_at", "born", "across_birth", "across_write", "changed", "consecutive"]],
+    ["unknown.History", ["birth_cells", "earlier", "born_cells", "across_cells"]],
     ["unknown.Memories", ["element_at"]], ["unknown.Vector", ["vector_at"]],
     ["unknown.Paths", ["Throws", "Runs", "charge", "arrive", "fork", "empty_case"]],
     ["unknown.Both", ["Both", "on_left", "on_right"]],
     ...arrayImports,
-    ["unknown.Reads", ["after_test", "after_read", "reading", "todo", "after_value", "doing"]]];
+    ["unknown.Reads", ["after_test", "after_read", "reading", "todo", "after_value", "doing", "peeled"]]];
   const m = new Map<string, string[]>();
   for (const [from, names] of all) for (const n of names) { const op = /^◌(.*)◌$/.exec(n); if (n === "[]" || n === "◌∷◌" ? body.includes("[") : op ? body.includes(` ${op[1]} `) : has(n)) m.set(from, [...(m.get(from) ?? []), n]); }
   return [...m].map(([from, ns]) => `from ${from} use ${ns.join(", ")}`).join("\n"); };
@@ -71,7 +76,7 @@ export let questions = 0;
 export function normal(body: string, raw = false) {
   writeFileSync(file, raw ? body : source(body));
   questions++;
-  return run("nf", "--whole", "-j", "1", "--process-memory", "3GiB", file, "question")
+  return run("nf", "--whole", "-j", "1", "--process-memory", "6GiB", file, "question")
     .trim().replace(/^λ [^.]*\. /, "");
 }
 export const ask = (body: string) => parse(normal(body));
@@ -115,7 +120,7 @@ export function generate(build: () => string, raw = false) {
     const note = banner + " from the lowered code of `" + fun + "` and the definition's own runs.\n";
     const hand = !raw && job.invariant ? "\n-- The invariant supplied with the probes.\n" + job.invariant + "\n" : "";
     writeFileSync(file, note + (raw ? body + hand : source((job.compact ? unfold(body) : body) + hand)));
-    run("check", "-j", "2", "--process-memory", "4GiB", file);
+    run("check", "-j", "2", "--process-memory", "6GiB", file);
     if (raw) console.log(mod, readFileSync(file, "utf8").trimEnd().split("\n").length, "lines,", questions, "queries");
   } catch (e) {
     if (previous === undefined) rmSync(file, { force: true });

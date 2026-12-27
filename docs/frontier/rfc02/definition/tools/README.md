@@ -65,6 +65,11 @@ inference frame. It follows all arms, including splats, iterator calls
 and calls that return an argument to a throw. Inference supplies edges.
 The bodies still come from the original lowered code.
 
+For each of those bodies the exporter also looks for `getproperty`,
+`getfield` and `getglobal` on a known module with a known Symbol. It follows SSA copies of
+globals and literals. It records representable bindings in the initial world,
+even for a call the probes never made. It does not evaluate a property method.
+
 The search follows at most six edges from a root. It examines up to 512
 specializations and adds at most 64 bodies. When inference gives no edge,
 it also tries a direct global or literal callee in the lowered code. It

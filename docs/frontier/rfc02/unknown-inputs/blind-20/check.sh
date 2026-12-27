@@ -22,7 +22,7 @@ generate() {
 }
 whole() {
     bun "$here/next-method/whole.ts"
-    timeout -k 2 600 "$ANTT" check -j 1 --process-memory 4GiB src/Whole.antt
+    timeout -k 2 600 "$ANTT" check -j 1 --process-memory 6GiB src/Whole.antt
 }
 guard=$(grep -n '^guarded(' example.jl | cut -d: -f1)
 calc=$(grep -n '^calc(' example.jl | cut -d: -f1)

@@ -6,12 +6,14 @@ import { fail, parse, type T, shape } from "./terms";
 
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
-  options: { "float-terms": { type: "boolean" }, dispatch: { type: "boolean" }, "batch-tests": { type: "boolean" }, image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, bind: { type: "string" }, "loop-only": { type: "boolean" } },
+  options: { "split-scan": { type: "boolean" }, "float-terms": { type: "boolean" }, dispatch: { type: "boolean" }, "batch-tests": { type: "boolean" }, image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, bind: { type: "string" }, "loop-only": { type: "boolean" } },
 });
 export const replay = values.replay;
 export const bindings = values.bind;
 if (bindings !== undefined && !replay) fail("--bind requires --replay");
 export const batchTests = values["batch-tests"];
+export const splitScan = !!values["split-scan"];
+if (splitScan && !batchTests) fail("--split-scan requires --batch-tests");
 export const floatTerms = !!values["float-terms"];
 if (floatTerms && !batchTests) fail("--float-terms requires --batch-tests");
 export const dispatch = values.dispatch;
@@ -58,6 +60,14 @@ function receiver(body: string, name: string) {
 export const number = receiver(entry, fun);
 export const loopNumber = loop ? receiver(text, loop[1]!) : number;
 const events = new Map([...image.matchAll(/^  adds (\S+?),? +-- (\d+)$/gm)].map(m => [m[1]!, Number(m[2])]));
+const byMethod = new Map<string, number>();
+for (const match of image.matchAll(/^(\S+) = record \{\n  sig = .*\n  name = .*?object = start (\d+);/gm)) {
+  const index = events.get(match[1]!);
+  if (index !== undefined) byMethod.set(match[2]!, index);
+}
+export function methodEvent(obj: string) {
+  return byMethod.get(obj) ?? fail("checkpoint needs an exported method object: " + obj);
+}
 export const event = events.get(text.split(" ")[0]!)!;
 if (dispatch && !Number.isSafeInteger(event)) fail("no event for the selected method");
 
@@ -97,17 +107,21 @@ export const { method, code, heads, keep, label } = entryLayout;
 export function helpers() {
   const byObject = new Map<number, ReturnType<typeof layout>>();
   const ids = new Set<number>();
+  const types = new Map([...image.matchAll(/^(\S+) = named (\d+) empty$/gm)].map(m => [m[1]!, Number(m[2])]));
   for (const block of image.split("\n\n")) {
     if (!block.includes("body = some") || !block.includes("      goto")) continue;
     const decl = /^(\S+) = record \{/m.exec(block)?.[1];
     const index = decl && events.get(decl);
     const p = /object = start (\d+);/.exec(block)?.[1];
-    const fn = /\(typ typeof⟨([^⟩]+)⟩\)/.exec(block)?.[1];
-    if (typeof index !== "number" || !p || !fn) continue;
+    // A keyword wrapper can pass a function as a later argument. Only
+    // the first slot is the receiver, even when it has a generated name.
+    const fn = /named Tuple′ \(more \(typ (\S+?)\)/.exec(block)?.[1];
+    const receiver = fn && types.get(fn);
+    if (typeof index !== "number" || !p || typeof receiver !== "number") continue;
     const frame = layout(block, index);
     if (!frame.heads.length) continue;
     byObject.set(Number(p), frame);
-    ids.add(id(fn));
+    ids.add(receiver);
   }
   return { byObject, ids: [...ids] };
 }
