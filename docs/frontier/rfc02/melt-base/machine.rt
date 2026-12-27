@@ -1,0 +1,194 @@
+//! Template for emit.ts. This driver uses one quiet thread at a top-level
+//! call. The immutable image supplies every field outside this projection.
+//! The book and the state shapes come from the same build.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use core::hint::black_box;
+use std::time::Instant;
+
+type Buffer = Vec<(u64, u64)>;
+type Report = (u64, u64, u64); // Moves, state shape and observed word.
+
+#[derive(Clone, Copy)]
+struct Call {
+    image: u64, world: u64, func: u64, signature: u64,
+    x: u64, y: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    func: u64, object: u64, code: u64,
+}
+
+struct Header {
+    key: u64, reference: u64, address: u64, bytes: u64,
+    memory: u64, offset: u64, length: u64, capacity: u64,
+}
+
+struct Book {
+    image: u64, version: u64, heap: u64,
+    table: Vec<Entry>, headers: Vec<Header>,
+}
+
+struct Site {
+    image: u64, version: u64, func: u64, signature: u64, hit: Entry,
+}
+
+fn miss() -> Report { (0, 0, 0) }
+
+fn header(rows: &[Header], key: u64) -> Option<&Header> {
+    if key < 100000 { return None; }
+    let h = rows.get(((key - 100000) / 2) as usize)?;
+    if h.key != key || h.bytes != 24 || h.offset > h.capacity ||
+        h.length > h.capacity - h.offset { return None; }
+    Some(h)
+}
+
+// The index contains every method body, sorted by singleton type.
+// Only known concrete signatures have code. Each compiled arm checks
+// the entire key and object again before accepting the dispatch move.
+#[inline(never)]
+fn find(rows: &[Entry], func: u64) -> Option<Entry> {
+    let mut lo = 0;
+    let mut hi = rows.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if rows[mid].func < func { lo = mid + 1; } else { hi = mid; }
+    }
+    while lo < rows.len() {
+        let row = rows[lo];
+        if row.func != func { break; }
+        if row.code != 0 { return Some(row); }
+        lo += 1;
+    }
+    None
+}
+
+#[inline(never)]
+fn enter(s: &Call, book: &Book, cache: &Site, budget: u64, stage: u64, out: &mut Buffer) -> Report {
+    if stage == 0 { return (0, 0, s.x); }
+    if book.version != s.world || book.image != s.image { return miss(); }
+    let hit = if (stage == 6 || stage == 7 || stage >= 9) && cache.version == book.version &&
+            cache.image == s.image && cache.func == s.func && cache.signature == s.signature {
+        cache.hit
+    } else {
+        let Some(row) = find(&book.table, s.func) else { return miss(); };
+        row
+    };
+    if stage == 1 { return (0, 0, hit.object); }
+    let heap = book.heap;
+    match hit.code {
+        // METHODS
+        _ => miss(),
+    }
+}
+
+fn decimal(s: &str) -> u64 {
+    let mut x = 0u64;
+    for b in s.as_bytes().iter() { x = x * 10 + (*b - b'0') as u64; }
+    x
+}
+
+fn load(path: &str) -> (Book, Call, Site) {
+    let data = std::fs::read(path).unwrap();
+    let mut words = Vec::new();
+    let mut n = 0u64;
+    for &b in data.iter() {
+        if b == 32 || b == 10 {
+            words.push(n);
+            n = 0;
+        } else { n = n * 10 + (b - 48) as u64; }
+    }
+    let s = Call { image: words[0], world: words[1], func: words[2], signature: words[3], x: 0, y: 0 };
+    let mut table = Vec::new();
+    let mut pos = 6;
+    for _i in 0..words[5] {
+        table.push(Entry { func: words[pos], object: words[pos+1], code: words[pos+2] });
+        pos += 3;
+    }
+    let mut headers = Vec::new();
+    while pos < words.len() {
+        let w = &words[pos..];
+        headers.push(Header { key: w[0], reference: w[1], address: w[2], bytes: w[3],
+            memory: w[4], offset: w[5], length: w[6], capacity: w[7] });
+        pos += 8;
+    }
+    let cache = Site { version: s.world, image: s.image, func: s.func, signature: s.signature,
+        hit: find(&table, s.func).unwrap() };
+    let book = Book { image: s.image, version: s.world, heap: words[4], table, headers };
+    (book, s, cache)
+}
+
+// Input generation belongs to the loop on each side. The returned word
+// enters the sum, and the caller can inspect the complete state each time.
+#[inline(never)]
+fn batch(mut s: Call, book: &Book, cache: &Site, stage: u64, count: u64, out: &mut Buffer) -> u64 {
+    let mut total = 0u64;
+    for i in 1..(count + 1) {
+        if !book.headers.is_empty() {
+            s.x = 100000 + 2 * (i & 15);
+            s.y = i;
+        } else if cache.hit.code == 41 {
+            s.x = 1 + (i & 15);
+        } else if cache.hit.code == 1 {
+            s.x = black_box(16u64);
+        } else {
+            s.x = i;
+            s.y = if cache.hit.code == 28 || cache.hit.code == 4 { i ^ 262144 } else { i + 262145 };
+        }
+        let r = enter(&s, book, cache, 1000000000, stage, out);
+        let observed = if cache.hit.code == 42 {
+            (r.2 == book.headers[(i & 15) as usize].reference) as u64
+        } else { r.2 };
+        total = total.wrapping_add(observed);
+        black_box(&*out);
+    }
+    total
+}
+
+fn dump(r: Report, out: &Buffer) {
+    print!("{} {} {}", r.0, r.1, r.2);
+    for (a, b) in out.iter() { print!(" {} {}", a, b); }
+    println!();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let (book, mut s, mut cache) = load(&args[2]);
+    let stage = decimal(&args[3]);
+    let mut out = Buffer::new();
+    if args[1] == "dump" {
+        s.x = decimal(&args[4]);
+        s.y = decimal(&args[5]);
+        for k in 0..decimal(&args[6]) {
+            dump(enter(&s, &book, &cache, k, stage, &mut out), &out);
+        }
+    } else if args[1] == "guards" {
+        // A stale site must take the search path. An uninstalled version
+        // or a call with no compiled signature must leave the state alone.
+        if !book.headers.is_empty() { s.x = 100000; }
+        cache.version += 1;
+        let r = enter(&s, &book, &cache, 1, stage, &mut out);
+        assert!(r.0 == 1);
+        let mut other = s;
+        other.world += 1;
+        assert!(enter(&other, &book, &cache, 1, stage, &mut out).0 == 0);
+        other = s;
+        other.signature += 1;
+        assert!(enter(&other, &book, &cache, 1, stage, &mut out).0 == 0);
+        if !book.headers.is_empty() {
+            other = s;
+            other.x = 100001;
+            assert!(enter(&other, &book, &cache, 1, stage, &mut out).0 == 0);
+        }
+        println!("ok");
+    } else {
+        let count = decimal(&args[4]);
+        black_box(batch(s, &book, &cache, stage, 2048, &mut out));
+        let now = Instant::now();
+        let total = batch(s, &book, &cache, stage, count, &mut out);
+        let ns = now.elapsed().as_nanos();
+        println!("{} {}", ns, total);
+    }
+}

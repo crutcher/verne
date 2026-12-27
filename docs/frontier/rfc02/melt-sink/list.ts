@@ -3,15 +3,16 @@
 import { strict as assert } from "node:assert";
 import { writeFileSync } from "node:fs";
 import { type V } from "../melt/values";
-import { ended } from "../melt/baseline";
 import { type Arg } from "./words";
-import { sink, hole, slot, pc, type Block, type Plan, type SetReg } from "./sink";
+import { sink, hole, slot, pc, terminal, type Block, type Plan, type SetReg } from "./sink";
 import { cases, melt } from "./cases";
 
 const name = (x: Arg) => typeof x === "number" ? x < 0 ? "t" + -x : "r" + x : String(BigInt.asIntN(64, x));
 function word(l: SetReg) {
   const a = name(l.a), b = name(l.b);
-  const op = { mov: "", add: "+", sub: "-", signed: "<s", eq: "==", lt: "<u", plus: "+", cmp: "cmp", minus: "-" }[l.op];
+  if (l.op === "clz") return name(l.dst) + " = clz " + a;
+  const op = { mov: "", add: "+", sub: "-", signed: "<s", eq: "==", lt: "<u", plus: "+", cmp: "cmp",
+    minus: "-", mul: "*", product: "*%", quot: "/", rem: "%", xor: "^", log: "log" }[l.op];
   return name(l.dst) + " = " + a + (op ? " " + op + " " + b : "");
 }
 export function listing(graph: ReturnType<typeof sink>) {
@@ -38,12 +39,12 @@ export function listing(graph: ReturnType<typeof sink>) {
     }
     const root = ref(b.tree);
     cold.push("M" + id(b) + "  # k is a shared constant. r names a register.", ...rows,
-      ended(b.tree) ? "  return " + root : "  # Exact now starts on " + root + " at the old block.", "");
+      terminal(b) ? "  return " + root : "  # Exact now starts on " + root + " at the old block.", "");
     return rows.length;
   }
   for (const b of blocks) {
     const i = id(b), pairs = materialize(b);
-    if (ended(b.tree)) {
+    if (terminal(b)) {
       text.push("M" + i + "  build " + pairs + " pairs and return", "");
       continue;
     }
@@ -57,7 +58,7 @@ export function listing(graph: ReturnType<typeof sink>) {
         return;
       }
       const k = t.costs.length, old = t.costs.reduce((a, b) => a + b);
-      const dest = (ended(t.to.tree) ? "M" : "H") + id(t.to);
+      const dest = (terminal(t.to) ? "M" : "H") + id(t.to);
       text.push(pad + "# " + k + " moves, " + old + " -> " + (tests + t.ops.length + 4),
         pad + "# Before by move  " + t.costs.join(" "),
         pad + "t1 = left <u " + k + "   # budget",
@@ -65,10 +66,10 @@ export function listing(graph: ReturnType<typeof sink>) {
         pad + "left -= " + k + "   # count once");
       for (const l of t.ops) {
         assert(l.op !== "put");
-        const comment = ended(t.to.tree) ? "exit state" : l.op === "mov" ? "register transfer" : "C arithmetic";
+        const comment = terminal(t.to) ? "exit state" : l.op === "mov" ? "register transfer" : "C arithmetic";
         text.push(pad + word(l) + "   # " + comment);
       }
-      text.push(pad + "jump " + dest + (ended(t.to.tree) ? "   # exit" : "   # C control flow"));
+      text.push(pad + "jump " + dest + (terminal(t.to) ? "   # exit" : "   # C control flow"));
     }
     text.push("H" + i + "  # pc " + pc(b));
     walk(plans.get(b)!, 0, "  ");

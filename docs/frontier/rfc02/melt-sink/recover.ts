@@ -22,10 +22,11 @@ function inverse(out: Row, dst: number): SetReg | undefined {
   return recipe;
 }
 
-export function recover(entry: Block, plans: Map<Block, Plan>, rows: Map<Edge, Row>) {
+export function recover(entry: Block, plans: Map<Block, Plan>, rows: Map<Edge, Row>,
+                        pinned: ReadonlySet<Block> = new Set()) {
   const restores = new Map<Block, SetReg[]>();
   for (const [head, plan] of plans) {
-    if (head === entry) continue;
+    if (head === entry || pinned.has(head)) continue;
     const incoming = [...rows].filter(([e]) => e.to === head);
     const exits: Edge[] = [], used = new Set<number | bigint>();
     function walk(t: Plan) {

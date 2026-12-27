@@ -5,9 +5,8 @@ import { type V, num, pair, field } from "../melt/values";
 import { start, execute, type Program } from "../melt/specialise";
 import { shortcut } from "../melt/native";
 import { stats } from "../melt/counter";
-import { ended } from "../melt/baseline";
 import { width, type Arg } from "./words";
-import { type Block, type Edge, type sink, type SetReg, type Recipe, hole, slot } from "./sink";
+import { type Block, type Edge, type sink, type SetReg, type Recipe, hole, slot, terminal, opaque } from "./sink";
 
 export type Visit = (b: Block, path: Edge, cost: number) => void;
 export function drive(p: Program, { plans, restores, usesLog }: ReturnType<typeof sink>, entry: V, budget: number, visit?: Visit) {
@@ -16,18 +15,30 @@ export function drive(p: Program, { plans, restores, usesLog }: ReturnType<typeo
   const regs: bigint[] = [], log: (Recipe | bigint)[] = [];
   let b = p.entry, heap = entry.a;
   const initial = start(p, entry);
+  assert(!initial.declined, "entry mismatch");
+  // References to immutable trees (caller, vector identity, header fields)
+  // travel as handles, distinct from all natural numbers.
+  const refs: V[] = [];
+  const value = (w: bigint) => w < 0n ? refs[Number(-w) - 1] : num(w);
   for (const x of b.args) if (hole(x) && x !== b.tree.a) {
     const d = slot(b, x);
-    regs[d] = initial.args[d].n;
+    regs[d] = opaque(x) ? -BigInt(refs.push(initial.args[d])) : initial.args[d].n;
   }
   const get = (a: Arg) => typeof a === "number" ? regs[a] : a;
   function evalWord(l: SetReg) {
     const x = get(l.a), y = get(l.b);
+    if (l.op !== "mov") assert(x >= 0n && y >= 0n);
     switch (l.op) {
       case "mov": return x;
       case "add": return BigInt.asUintN(64, x + y);
       case "sub": return BigInt.asUintN(64, x - y);
       case "plus": return x + y;
+      case "product": return BigInt.asUintN(64, x * y);
+      case "mul": return x * y;
+      case "quot": return x / y;
+      case "rem": return x % y;
+      case "xor": return x ^ y;
+      case "clz": return BigInt(x === 0n ? 64 : 64 - x.toString(2).length);
       case "signed": return BigInt(BigInt.asIntN(64, x) < BigInt.asIntN(64, y));
       case "lt": return BigInt(x < y);
       case "eq": return BigInt(x === y);
@@ -40,7 +51,7 @@ export function drive(p: Program, { plans, restores, usesLog }: ReturnType<typeo
   const maker = field(entry, 1).b.a.b.a.n;
   let fast = 0, rebuild = 0;
   const wide = usesLog && maker + BigInt(budget) >= width;
-  while (!wide && !ended(b.tree)) {
+  while (!wide && !terminal(b)) {
     let path = plans.get(b)!;
     const before = fast;
     while (path.tag === "if") {
@@ -71,7 +82,7 @@ export function drive(p: Program, { plans, restores, usesLog }: ReturnType<typeo
   // once, including saved values needed to resume the original code.
   let pos = 0;
   function restore(r: Recipe): V {
-    if (typeof r === "number") return num(log[pos++] as bigint);
+    if (typeof r === "number") return value(log[pos++] as bigint);
     if ("k" in r) return r;
     rebuild++;
     return pair(restore(r.a), restore(r.b));
@@ -89,19 +100,22 @@ export function drive(p: Program, { plans, restores, usesLog }: ReturnType<typeo
     if (!x.open) return x;
     const i = slot(b, x);
     if (args[i]) return args[i];
-    if (hole(x)) return args[i] = x === b.tree.a ? heap : num(regs[i]);
+    if (hole(x)) return args[i] = x === b.tree.a ? heap : value(regs[i]);
     rebuild++;
     return args[i] = pair(build(x.a), build(x.b));
   }
   let state = build(b.tree);
   const exact = stats();
-  if (budget && !ended(state)) {
+  if (budget && !terminal(b)) {
     b.args.forEach(build);
     const cursor = { block: b, args };
-    while (budget && !ended(state)) {
+    while (budget && !terminal(cursor.block)) {
       state = execute(cursor, exact)!;
+      assert(state);
       budget--;
     }
+    b = cursor.block;
   }
-  return { state, moves: left - budget, fast, rebuild, exact: exact.ops, ops: fast + rebuild + exact.ops + 1 };
+  const handoff = b.body.exit.tag === "handoff" ? b.body.exit.why : undefined;
+  return { state, handoff, moves: left - budget, fast, rebuild, exact: exact.ops, ops: fast + rebuild + exact.ops + 1 };
 }

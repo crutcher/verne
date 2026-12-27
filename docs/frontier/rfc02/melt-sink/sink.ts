@@ -6,7 +6,7 @@ import { type V, field } from "../melt/values";
 import { type Program } from "../melt/specialise";
 import { ended } from "../melt/baseline";
 import { stack } from "../melt/check";
-import { type Tree, type Expr, type Arg, type Bin, prim, less, parts, scalar, textEq } from "./words";
+import { type Tree, type Expr, type Arg, type Bin, prim, less, parts, scalar, textEq, width, bound } from "./words";
 
 export type Block = Program["entry"];
 type Path = Block["body"];
@@ -16,19 +16,24 @@ export type Put = { op: "put"; shape: Recipe; words: Arg[] };
 export type Edge = { tag: "go"; costs: number[]; ops: (SetReg | Put)[]; to: Block };
 export type Plan = Edge | { tag: "if"; test: SetReg[]; yes: Plan; no: Plan };
 export const hole = (x: V) => "op" in x;
+export const opaque = (x: V) => hole(x) && !("natural" in x && x.natural);
 export const slot = (b: Block, x: V) => b.slots[b.args.indexOf(x)];
 export const pc = (b: Block) => Number(field(stack(b.tree).b.a, 1).n);
+// The pre-delivery state of a method with arbitrary callers is a stop.
+export const terminal = (b: Block) => ended(b.tree) || b.body.exit.tag === "handoff";
 
-function heads(p: Program) {
+function heads(p: Program, delivery: boolean) {
   const cuts = new Set([p.entry]), seen = new Set(cuts);
   for (const b of seen) {
-    if (ended(b.tree)) continue;
+    if (terminal(b)) continue;
     function visit({ exit: x }: Path) {
       if (x.tag === "case") return x.arms.forEach(visit);
+      if (x.tag === "handoff") return; // May disappear on constant folding.
       assert(x.tag === "next", "needs a closed graph");
       const t = x.block;
       seen.add(t);
-      if (ended(t.tree) || (stack(b.tree).b.a.a === stack(t.tree).b.a.a && pc(t) <= pc(b)))
+      if (delivery && ended(t.tree)) cuts.add(b);
+      if (terminal(t) || (stack(b.tree).b.a.a === stack(t.tree).b.a.a && pc(t) <= pc(b)))
         cuts.add(t);
     }
     visit(b.body);
@@ -46,8 +51,9 @@ function lower() {
     if (typeof x !== "object") return x;
     if (known.has(x)) return known.get(x)!;
     const { op } = x;
-    assert(op !== "cmp" && op !== "minus", "unlowered natural");
-    if (op === "plus") assert(x.b === 1n, "expected allocation increment");
+    assert(op !== "cmp" && op !== "minus" && op !== "log", "unlowered natural " + op);
+    if ((op === "plus" && x.b !== 1n) || op === "mul")
+      assert(bound(x) < width, "wide natural " + op);
     const a = emit(x.a), b = emit(x.b), d = dst ?? --temp;
     const line = { op, a, b, dst: d };
     if (dst === undefined) ops.push(line);
@@ -94,21 +100,26 @@ function lower() {
   return { emit, put, assign, finish };
 }
 
-export function sink(p: Program, single = false) {
+export function sink(p: Program, single = false, delivery = false) {
   const queue = new Set([p.entry]);
   const rows = new Map<Edge, Map<number, Expr>>();
-  const cuts = heads(p), plans = new Map<Block, Plan>();
+  const cuts = heads(p, delivery), plans = new Map<Block, Plan>();
   // Each edge can forward just one heap. Its only dynamic operation
   // here is put. The first pass already forwarded every read.
   function build(b: Block, q: Path, regs: Map<number, Tree>, costs: number[],
-                 stores: Tree[], work = 0): Plan {
+                 stores: Tree[], work = 0, positive?: Expr): Plan {
     assert(costs.length < p.blocks, "cycle without a cut");
     const get = (x: number | V): Tree => typeof x === "number" ? regs.get(x)! : x;
     for (const l of q.lines) {
       const a = get(l.a), y = get(l.b);
       let v: Tree;
       if (l.op === "pair") v = { a, b: y };
-      else if (l.op === "prim") v = prim(l.i, scalar(a), scalar(y));
+      else if (l.op === "prim") {
+        const word = scalar(a);
+        if (l.i === 11 && typeof word !== "bigint")
+          assert(word === positive && bound(word) < width, "log needs a positive word");
+        v = prim(l.i, word, scalar(y));
+      }
       else if (l.op === "native" && l.i === 3) v = textEq(a);
       else {
         assert(l.op === "native" && l.i === 20);
@@ -122,13 +133,18 @@ export function sink(p: Program, single = false) {
     work += q.lines.length + 1;
     if (x.tag === "case") {
       const test = scalar(get(x.test));
-      const arm = (i: number): Plan =>
-        build(b, x.arms[i], new Map(regs), costs, stores, work);
+      const arm = (i: number, nonzero = positive): Plan =>
+        build(b, x.arms[i], new Map(regs), costs, stores, work, nonzero);
       if (typeof test === "bigint") return arm(Math.min(Number(test), x.arms.length - 1));
       const code = lower();
       if (x.arms.length === 3) {
         const [u, v] = x.arms;
         assert(typeof test === "object" && test.op === "cmp");
+        if (test.b === 0n) {
+          // No natural is negative. Zero and positive are arms 1 and 2.
+          code.emit({ op: "eq", a: test.a, b: 0n });
+          return { tag: "if", test: code.finish() as SetReg[], yes: arm(1), no: arm(2, test.a) };
+        }
         assert(u.exit.tag === "next" && v.exit.tag === "next" && u.exit.block === v.exit.block);
         assert.deepEqual(u, v);
         code.emit(less(test));
@@ -139,7 +155,7 @@ export function sink(p: Program, single = false) {
       const yes = x.arms.length === 3 ? 0 : 1;
       return { tag: "if", test: code.finish() as SetReg[], yes: arm(yes), no: arm(x.arms.length - 1 - yes) };
     }
-    assert(x.tag === "next");
+    assert(x.tag === "next", "conditional handoff needs a cut before the test");
     for (const [dst, src] of x.copies) regs.set(dst, get(src));
     const to = x.block;
     costs = [...costs, work + x.copies.length];
@@ -160,7 +176,7 @@ export function sink(p: Program, single = false) {
   }
 
   for (const b of queue) {
-    if (ended(b.tree)) continue;
+    if (terminal(b)) continue;
     const regs = new Map<number, Tree>();
     function shape(x: V): Tree {
       if (!x.open) return x;
@@ -172,5 +188,10 @@ export function sink(p: Program, single = false) {
     plans.set(b, build(b, b.body, regs, [], []));
   }
   const usesLog = [...rows.keys()].some(e => e.ops.some(l => l.op === "put"));
-  return { plans, usesLog, restores: single ? new Map<Block, SetReg[]>() : recover(p.entry, plans, rows) };
+  // A separate consumer reads every live word before doing the final
+  // move. Do not defer recovery into that move.
+  const pinned = new Set<Block>();
+  if (delivery) for (const [b, t] of plans)
+    if (t.tag === "go" && ended(t.to.tree)) pinned.add(b);
+  return { plans, usesLog, restores: single ? new Map<Block, SetReg[]>() : recover(p.entry, plans, rows, pinned) };
 }
