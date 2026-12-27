@@ -1,5 +1,8 @@
 # Agreement for every client of a fixed overload
 
+For nested conditionals and the rewrite checker, see [the second round](FLOW.md).
+The command below checks both rounds.
+
 Run this from the repository root with the toolchains in the
 [parent README](../README.md), GNU sed, patch and an absolute scratch
 directory in `EVAL_WORK`. Only Julia rc1 is needed.

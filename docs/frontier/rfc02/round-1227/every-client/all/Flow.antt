@@ -1,0 +1,111 @@
+-- A block falls through. A test has two arms and one shared continuation.
+from Prim.Native.Nat use ℕ, suc, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+from native.List use drop
+from own.Client use Op, step, instr, command, cursor
+use own.Client as client
+from text.TextBytes use bytes
+use Rattle.ir.specs as ir
+use Rattle.base.specs as va
+use julia.State as st
+from julia.Rows use int
+
+pub data Block : Type 0 where
+  pass : Block
+  act : Op → Block → Block
+  test : ℕ → Block → Block → Block → Block
+
+-- Discard control transfers. Keep exactly the executed operations.
+abbrev pub Plan : Type 0
+Plan = ℕ → List Op
+
+abbrev pub halt : Plan
+halt x = []
+
+abbrev pub before : Op → Plan → Plan
+before a k x = a ∷ k (step a x)
+
+abbrev pub select : ℕ → Plan → Plan → Plan
+select n p q x = cond (eqb x n) (p x) (q x)
+
+abbrev pub path : Block → Plan → Plan
+path pass k = k
+path (act a p) k = before a (path p k)
+path (test n p q r) k =
+  let tail = path r k in select n (path p tail) (path q tail)
+
+-- Labels and SSA references count from one. In the proof, i counts
+-- statements before the current one. Jump destinations below are cursors.
+pub data Line : Type 0 where
+  plain : Op → Line
+  check : ℕ → Line
+  branch : ℕ → ℕ → Line
+  skip : ℕ → Line
+  exit : Line
+
+abbrev pub source : Line → ir.Stmt
+source (plain a) = instr a
+source (check n) = ir.call [ ir.global ir.core (bytes "==="), ir.slot 1, ir.literal (va.int n) ]
+source (branch i j) = ir.gotoifnot (ir.ssa (suc i)) (suc j)
+source (skip j) = ir.goto (suc j)
+source exit = ir.ret (ir.slot 1)
+
+abbrev pub target : Line → st.Stmt
+target (plain a) = command a
+target (check n) = st.eval (st.call [ st.global 0 (bytes "==="), st.slot 1, st.lit (int n) ])
+target (branch i j) = st.gotoifnot (st.ssa (suc i)) (suc j)
+target (skip j) = st.goto (suc j)
+target exit = st.return (st.slot 1)
+
+abbrev pub two : ℕ → ℕ
+two i = suc (suc i)
+
+abbrev pub after : Block → ℕ → ℕ
+after pass i = i
+after (act a p) i = after p (suc i)
+after (test n p q r) i = after r (after q (suc (after p (two i))))
+
+abbrev pub emit : {A : Type 0} → (Line → A) → Block → ℕ → List A → List A
+emit enc pass i tail = tail
+emit enc (act a p) i tail = enc (plain a) ∷ emit enc p (suc i) tail
+emit enc (test n p q r) i tail =
+  let j = suc (after p (two i)) in
+  let l = after q j in
+  enc (check n) ∷ enc (branch i j) ∷
+    emit enc p (two i) (enc (skip l) ∷ emit enc q j (emit enc r l tail))
+
+abbrev pub code : ℕ → Block → ir.CodeInfo
+code x p = record (client.code x []) {
+  code = client.initial x ∷ emit source p 1 [ source exit ] }
+
+abbrev pub body : ℕ → Block → st.Body
+body x p = record (client.body x []) {
+  code = client.first x ∷ emit target p 1 [ target exit ] }
+
+-- Locate the suffix even if this block is never executed.
+pub beyond : {A : Type 0} (enc : Line → A) (p : Block) (i : ℕ) (tail xs : List A) →
+  drop i xs ≡ emit enc p i tail → drop (after p i) xs ≡ tail
+beyond enc pass i tail xs e = e
+beyond enc (act a p) i tail xs e =
+  beyond enc p (suc i) tail xs (cursor xs i (enc (plain a)) (emit enc p (suc i) tail) e).2
+beyond enc (test n p q r) i tail xs e =
+  let h = after p (two i) in
+  let j = suc h in
+  let l = after q j in
+  let end = emit enc r l tail in
+  let right = emit enc q j end in
+  let more = enc (skip l) ∷ right in
+  let left = emit enc p (two i) more in
+  let f = (cursor xs i (enc (check n)) (enc (branch i j) ∷ left) e).2 in
+  let g = (cursor xs (suc i) (enc (branch i j)) left f).2 in
+  let z = beyond enc p (two i) more xs g in
+  beyond enc r l tail xs (beyond enc q j end xs (cursor xs h (enc (skip l)) right z).2)
+
+abbrev pub larger : ℕ → ℕ → ℕ
+larger a b = cond (leb a b) b a
+
+pub covers : (a b : ℕ) → (a ≤ larger a b) × (b ≤ larger a b)
+covers a b = grind

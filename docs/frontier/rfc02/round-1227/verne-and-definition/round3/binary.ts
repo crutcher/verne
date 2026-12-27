@@ -22,7 +22,8 @@ for(const id of process.argv.slice(2)){
     const globals=args.map((x,i)=>"abcdefghij"[i]+" = "+x+"\n").join("")
     const lines=read(id+".jl").trimEnd().split("\n")
     const last=lines.pop()
-    const text=globals+lines.join("\n")+"\nprintln("+last+")\n"
+    const result=id==="Control"?"("+last+", a, b, c, d, e, f, g, h, i, j)":last
+    const text=globals+lines.join("\n")+"\nprintln("+result+")\n"
     let want=read("info.tsv").split("\n").find(l=>l.startsWith(id+"\t"))!.split("\t")[3]
     if(id==="Control") want="(1, "+want.slice(1,-1)+")"
     const [code,out,err]=execute("client"+id+".jl",text)

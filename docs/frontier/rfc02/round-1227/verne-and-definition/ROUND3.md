@@ -1,67 +1,80 @@
-# Read the tests, then prove both arms
+# The definition can write the replacement
 
-**Eight of ten so far.** *Proved.* A translator read Julia’s decisions
-from the definition and generated scalar Julia. The evaluator spec
-agrees for **every assignment of Int64 words to the input cells**.
-Lengths, scalar arguments and storage layout stay as sampled.
+**Nine of ten.** *Proved.* For these calls, the generated scalar
+Julia agrees with the definition for **all Int64 contents**, including
+ties and unsorted inputs. Length, storage layout and scalar arguments
+stay fixed. The unit is one call.
 
-*Ran.* The yardstick’s archived `verne-head` refused all ten original
-calls in isolation. It accepted these eight translations and printed
-the reference answers. The mutation control is extra.
+*Ran.* The [rule fixed before inspection](./round3/DRAW.md)
+screened 427 documentation programs the definition got right and
+the binary refused. From 50 eligible vector literal calls, hash order
+picked [ten names in ten programs](./round3/lot.tsv). The binary
+refused all ten calls separately and printed the expected answers for
+the nine replacements at the sampled inputs.
 
-| Program | Method | Free cells |
-|---|---|---:|
-| D0012 | length | 4 |
-| D0512 | iszero | 3 |
-| D0617 | minimum | 3 |
-| D0623 | findmin | 4 |
-| D0625 | argmax | 4 |
-| D0751 | searchsortedfirst, key 5 | 6 |
-| D0752 | searchsortedlast, key 9 | 6 |
-| D0753 | insorted, key 9 | 6 |
+| Program | Method | Free words | Leaves |
+|---|---|---:|---:|
+| D0012 | length | 4 | 1 |
+| D0512 | iszero | 3 | 4 |
+| D0617 | minimum | 3 | 4 |
+| D0623 | findmin | 4 | 8 |
+| D0625 | argmax | 4 | 8 |
+| D0750 | searchsorted, key 0 | 6 | 54 |
+| D0751 | searchsortedfirst, key 5 | 6 | 7 |
+| D0752 | searchsortedlast, key 9 | 6 | 7 |
+| D0753 | insorted, key 9 | 6 | 54 |
 
-*Proved* by `definition` and `target` in each generated ID module.
-Both use `shared`, a single decision tree with paired answers. One side
-starts at dispatch on an exported Base image. It checks the return,
-silence for any host, and the final contents of every old heap object.
-The other starts with the words bound in the prelude, parses and
-executes the comparisons, then installs and calls the selector in
-the resulting process. It checks success, empty output and unchanged
-foreign state. These are scalar replacements for individual calls.
-The proof stops before reinserting them into a caller.
+## Read each decision just before use
 
-*Read.* [Draw and failure criteria](./round3/DRAW.md), [lot](./round3/lot.tsv).
-This is a stress test of literal vector calls. The yardstick’s
-`main-pace/README.md:2–4` identifies the binary as `fd2e374bf`.
-The [proof setup](./round3/README.md) uses the later evaluator
-spec `512cc8b03`. Export, type staging and the binary are outside the proof.
+*Ran.* The normal form of three-word minimum exceeded a megabyte.
+I ran a concrete call alongside free words. At each comparison I
+followed its choice and queued the other arm. Reading types, results
+and final cells produced this entire D0617 client.
 
-## What surprised me
+```julia
+flags = (b < a, c < a, c < b,)
+keptD0617(a, b, c, flags) = (flags[1] ? (flags[3] ? c : b) : (flags[2] ? c : a))
+keptD0617(a, b, c, flags)
+```
 
-*Ran.* Normalizing minimum on three unknown words exceeded a megabyte.
-Reading each Boolean just before use gave two small comparisons
-on the sampled path. A second run can take the opposite arm. The
-proof checks all four paths against the original machine.
+*Proved.* [Layout](./round3/Layout.antt) follows each argument
+to its backing store. Each generated `definition` starts at dispatch
+and checks the return, silence for any host and every old heap object.
+Its `target` parses and runs the file with those words bound in the
+prelude. It checks success, silence, unchanged foreign state and every
+final input global. Both reduce to projections of the same `shared` tree.
 
-*Proved* in Control. No mutator made the draw. In Julia rc1’s
-`test/arrayops.jl:1809`, `reverse!([1:10;],1,4)` changes the first
-four cells. The translation returns their new order, the six untouched
-words and a tag meaning the original array. All ten words are free.
+*Proved* separately in `Control`. No mutator made the draw. For
+`reverse!([1:10;],1,4)` from rc1 `test/arrayops.jl:1809`, four globals
+are written. All ten final words and the return tag for the original
+array agree for every input.
 
-*Ran.* A blind helper found a limit. Two vectors starting at `[1]`
-and ending at `[2]` returned 1 and 2. Spare capacity decided whether
-a reshape kept seeing the write. See [capacity.jl](./round3/capacity.jl).
+## The one miss
 
-## What remains
+*Ran.* Only D0083, `issetequal([a,b],[c,d])`, needs two vectors.
+I supplied both by hand. The reader met a hash-dependent address.
 
-*Ran.* The final search tree for D0750 is still under test.
-For D0083, `issetequal`, changing one key moved the first dictionary
-lookup from bucket 2 to 1. A Boolean answer cannot supply an address.
+*Proved.* [The sample](./round3/SetSample.antt) returns true.
+The [bounds check](./round3/Bounds.antt) at move 3383 always
+passes. **Split earlier on the integer.** [Place.lookup](./round3/Place.antt)
+checks all 16 offsets at move 3024. After 3396 moves, the next read
+selects a byte by the low four hash bits of `c`. Its current value is
+always zero. Later insertions and lookups remain open.
 
-*Guess.* Next expose symbolic reads as well as comparisons. Start
-with the small dictionary, including colliding keys and a missing key.
+*Ran.* A blind helper found a limit. [Spare capacity](./round3/capacity.jl)
+changes a return from 1 to 2 despite identical initial and final words.
 
-*Ran.* Repeat from the root with the local tools.
+*Guess.* Start translating whole callers with private temporaries
+alongside the forty primitive proofs. Track writes by slot and prove
+which subsequent reads see them.
+
+*Read.* [Scope and prior work](./round3/README.md). The binary
+(`fd2e374bf`), export and type staging lie outside the proof against
+evaluator spec `512cc8b03`.
+
+*Ran.* All 18 checks passed with `FRESH=1`, zero rejections and zero
+holes. The clean `insorted` retry took 100 seconds. Set `PROBE=1` to include
+the two normal-form diagnostics.
 
 ```sh
 nice -n 19 taskset -c 0 bash docs/frontier/rfc02/round-1227/verne-and-definition/round3/check.sh

@@ -1,0 +1,147 @@
+-- Before relying on an image, ask about negative facts at partial
+-- modules. The image provider answers both questions for each key.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, false≢true, not, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from julia.Globals use Key, among, same_key
+from julia.State use Meaning, ELSEWHERE, Text
+from package.own.Snapshot use Log
+from package.own.Cycle use split, tail
+from package.own.Updates use key_eq
+from package.own.Tables use View, view
+from package.own.Row use Request
+from package.third.Bridge use has, rows, row, partials, children, warn
+from package.third.Plan use State
+from package.third.Cover use keys
+from package.third.Lookup use covers, find
+from package.third.Region use Stable, footprint, again, reach
+from package.third.Import use link
+from package.third.Relink use relink
+
+abbrev partial : View → ℕ → Bool
+partial v i = has ELSEWHERE (v.users i)
+
+abbrev exports : View → Text → List ℕ → List Key
+exports v x [] = []
+exports v x (i ∷ is) =
+  let rest = exports v x is in
+  cond (eqb i ELSEWHERE) rest (cond (v.gives i x) rest
+    (cond (partial v i) ((i, x) ∷ rest) rest))
+
+abbrev ask : View → Key → Option Meaning → List Key
+ask v k (some a) = []
+ask v k none =
+  let rest = exports v k.1 (v.users k.0) in
+  cond (partial v k.0) (k ∷ rest) rest
+
+abbrev collect : View → List Key → List Key
+collect v [] = []
+collect v (k ∷ ks) = ask v k (v.local_at k.0 k.1) ++ collect v ks
+
+abbrev pub lookup_needs : Log → Key → List Key
+lookup_needs es k = collect (view es) ((footprint (view es) (keys es) (covers es) k).seen false)
+
+abbrev pub needs : Log → Request → List Key
+needs es r = lookup_needs es r.to ++ lookup_needs es r.src
+
+-- Keep the interface of the image fixed. A completion can fill in
+-- missing locals and exports, at any number of partial modules.
+abbrev Equal : View → View → Key → Type 0
+Equal v u k = (v.local_at k.0 k.1 ≡ u.local_at k.0 k.1) × (v.gives k.0 k.1 ≡ u.gives k.0 k.1)
+
+pub record Fills (v u : View) : Type 0 where
+  pub uses : v.users ≡ u.users
+  pub absent : v.absent ≡ u.absent
+  pub full : (k : Key) → partial v k.0 ≡ false → Equal v u k
+  pub local : (k : Key) (a : Meaning) → v.local_at k.0 k.1 ≡ some a → u.local_at k.0 k.1 ≡ some a
+  pub given : (k : Key) → v.gives k.0 k.1 ≡ true → u.gives k.0 k.1 ≡ true
+
+abbrev pub Confirmed : View → View → List Key → Type 0
+Confirmed v u [] = true ≡ true
+Confirmed v u (k ∷ ks) = Equal v u k × Confirmed v u ks
+
+cut : (v u : View) (xs ys : List Key) → Confirmed v u (xs ++ ys) → Confirmed v u xs × Confirmed v u ys
+cut v u [] ys h = (refl, h)
+cut v u (i ∷ xs) ys h =
+  let t = cut v u xs ys h.1 in ((h.0, t.0), t.1)
+
+edges : (v u : View) → Fills v u → (x : Text) (is : List ℕ) →
+    Confirmed v u (exports v x is) → children v x is ≡ children u x is
+edges v u f x [] h = refl
+edges v u f x (i ∷ is) h =
+  let go = edges v u f x is in
+  let add = λ (ks : List Key). (i,x) ∷ ks in
+  split (eqb i ELSEWHERE) (λ e. rw e (go (rw e at h))) (λ e.
+    split (v.gives i x)
+      (λ a. rw (e, a, f.given (i,x) a) (ap add (go (rw (e,a) at h))))
+      (λ a. split (partial v i)
+        (λ b. let z : Equal v u (i,x) × Confirmed v u (exports v x is) = rw (e,a,b) at h in
+          rw (e, a, sym z.0.1 ∙ a) (go z.1))
+        (λ b. rw (e, a, sym (f.full (i,x) b).1 ∙ a) (go (rw (e,a,b) at h)))))
+
+gaps : (v u : View) → Fills v u → (is : List ℕ) → partials v is ≡ partials u is
+gaps v u f [] = refl
+gaps v u f (i ∷ is) = ap₂ ◌||◌ (ap (λ j. has ELSEWHERE (j i)) f.uses) (gaps v u f is)
+
+-- Bound places never consult the providers. Even a positive answer at
+-- an unbound place needs the negative export facts of its neighbors.
+abbrev Ready : View → View → Key → Type 0
+Ready v u k = (v.local_at k.0 k.1 ≡ u.local_at k.0 k.1) × (rows v k ≡ rows u k)
+
+open_row : (v u : View) → Fills v u → (k : Key) → Confirmed v u (exports v k.1 (v.users k.0)) →
+    row v k none ≡ row u k none
+open_row v u f k h =
+  let uses = ap (λ j. j k.0) f.uses in
+  let links = edges v u f k.1 (v.users k.0) h ∙ ap (children u k.1) uses in
+  let flag = gaps v u f (v.users k.0) ∙ ap (partials u) uses in
+  λ i. record {
+    kids = links i; pass = not (f.absent i k.0 k.1); alias = false; blank = none;
+    signal = λ p. warn ((p && not (f.absent i k.0 k.1)) && (has ELSEWHERE (uses i) || flag i)) }
+
+bound : (v u : View) (k : Key) (a : Meaning) → row v k (some a) ≡ row u k (some a)
+bound v u k a = grind_qf
+
+ready : (v u : View) → Fills v u → (k : Key) (a : Option Meaning) →
+    v.local_at k.0 k.1 ≡ a → Confirmed v u (ask v k a) → Ready v u k
+ready v u f k (some a) e h =
+  let eq = f.local k a e in
+  (e ∙ sym eq, rw (e, eq) (bound v u k a))
+ready v u f k none e h =
+  let ok : Equal v u k → Confirmed v u (exports v k.1 (v.users k.0)) → Ready v u k = λ (t : Equal v u k) (z : Confirmed v u (exports v k.1 (v.users k.0))).
+      (t.0, rw (e, sym t.0 ∙ e) (open_row v u f k z)) in
+  split (partial v k.0)
+    (λ a. let z : Equal v u k × Confirmed v u (exports v k.1 (v.users k.0)) = rw a at h in ok z.0 z.1)
+    (λ a. ok (f.full k a) (rw a at h))
+
+each : (v u : View) → Fills v u → (ks : List Key) → Confirmed v u (collect v ks) →
+    (i : Key) → among i ks ≡ true → Ready v u i
+each v u f [] h i e = absurd (false≢true e)
+each v u f (k ∷ ks) h i e =
+  let t = cut v u (ask v k (v.local_at k.0 k.1)) (collect v ks) h in
+  split (same_key i k)
+    (λ a. rw (key_eq i k a) (ready v u f k (v.local_at k.0 k.1) refl t.0))
+    (λ a. each v u f ks t.1 i (sym (tail i k ks a) ∙ e))
+
+pub stable : (v u : View) → Fills v u → (s : State) → Confirmed v u (collect v (s.seen false)) → Stable v u s
+stable v u f s h =
+  let step = each v u f (s.seen false) h in
+  record {binding = λ i e. (step i e).0; form = λ i e. (step i e).1}
+
+pub lookup : (es fs : Log) (k : Key) → Fills (view es) (view fs) →
+    Confirmed (view es) (view fs) (lookup_needs es k) → find es [] k ≡ find fs [] k
+lookup es fs k f h =
+  let s = footprint (view es) (keys es) (covers es) k in
+  let t = reach (view es) (keys es) (covers es) k in
+  again (view es) (view fs) (keys es) (keys fs) (covers es) (covers fs) s
+    (record {safe = t.0; stable = stable (view es) (view fs) f s h}) [] k t.1
+
+pub enough : (es fs : Log) (r : Request) → Fills (view es) (view fs) →
+    Confirmed (view es) (view fs) (needs es r) → link es r ≡ link fs r
+enough es fs r f h =
+  let q = cut (view es) (view fs) (lookup_needs es r.to) (lookup_needs es r.src) h in
+  let a = footprint (view es) (keys es) (covers es) in
+  relink (view es) (view fs) (keys es) (keys fs) (covers es) (covers fs) r
+    (stable (view es) (view fs) f (a r.to) q.0) (stable (view es) (view fs) f (a r.src) q.1)

@@ -1,58 +1,63 @@
 # Issues to file, best first
 
-## 1. The first call can disappear from an exported result
+## 1. Keep dispatch tickets attached to the code that gives their numbers meaning
 
-In `docs/frontier/rfc02/round-1227/check-an-image/cases/state.jl` a cell starts at `Left(0)`. The entry
-tests its type, writes `Right(0)` and returns the test. Image and
-replay agree on false. A fresh call gives true.
+Run `nice -n 19 bash docs/frontier/rfc02/round-1227/check-an-image/round2/run.sh`. Compare C136 and C137.
+The complete lists of 79 numeric tickets are byte-for-byte equal.
+In one list a type number denotes immutable P. In the other it denotes
+mutable M. Today's reader regenerates tickets separately. A shared cache
+indexed by those lists would lose the difference.
 
-Plain batches have no setup roots before that first run. Even an earlier
-snapshot loses the type. In `cases/edge.jl` it also confuses a reference
-with integer 2. Run both with `docs/frontier/rfc02/round-1227/check-an-image/run.sh`.
+**First step.** Check a ticket bundle against the actual image, program,
+entry, Julia version and initial definitions as a unit. Make reuse across
+images require an explicit correspondence of types, bindings and methods.
+Start with these two programs and a second run of each.
 
-**First step.** Let discovery nominate roots. Reload and serialize them
-before calling anything. Tag primitive values, typed records, unassigned
-fields and reference edges. Check sharing across roots with maps in both
-directions. Preserve the first disagreement. Run the reference separately.
+**Exit test.** Repeats can reuse evidence. The mutable and immutable
+declarations stay distinct even if all dispatch numbers match. Drop
+cross-image reuse if the correspondence costs more than rereading.
 
-**Exit test.** Both calls start at the original graph and give true,
-or export refuses them. Check a cycle, aliases, equal but unshared cells
+## 2. Check the cost of defining a type once for a batch of scripts
+
+In the five scripts, 395 of 403 dispatch tickets are first used before
+statement two. The wrapper, Base's constructor builder and the prelude
+all contribute. We have no measurement of how much of that work a shared
+checked library could save.
+
+**First step.** Record time and bytes for reading each distinct method's
+lowered code separately from looking up each tuple. Share the checked
+code for unchanged Base methods. Keep the environment check from issue 1
+and ask about dispatch in each world. Include C050's two installations,
+even though it calls neither constructor.
+
+**Exit test.** Repeat on the next silent scripts, recording total wall
+time, memory and bytes. Keep the simpler reader if sharing saves little.
+Reject any cache that loses the switch from no method to the new winner.
+
+## 3. Preserve the first call when a program changes its own data
+
+Run `nice -n 19 bash docs/frontier/rfc02/round-1227/check-an-image/run.sh`. In `docs/frontier/rfc02/round-1227/check-an-image/cases/state.jl`
+the first call changes Left(0) to Right(0) and returns true. Export
+and replay agree on false. Earlier snapshots also merge the two types.
+In `cases/edge.jl` they confuse a reference with integer 2. The new
+world checks cover no such starting state.
+
+**First step.** Let discovery nominate roots. Reload before any call.
+Compare typed graphs with distinct representations for bits, records,
+unassigned fields and edges. Map shared references in both directions.
+Keep the first disagreement.
+
+**Exit test.** Recover both original starts and the first answers or refuse
+the export. Exercise a cycle, a shared cell, two equal unshared cells
 and a pure control. Drop any encoding that still merges the examples.
 
-## 2. Require checked answers for dispatch in input theorems
+## 4. Attribute warnings to the call that emitted them
 
-The pilot checks six positive queries but assumes one fixed world and
-scalar arguments. A producer's list can agree with its own faulty image.
-
-**First step.** Record program and environment identity, entry, operation,
-method table, world, full receiver and arguments, winner, static values
-and body or explicit failure. Separate absence from ambiguity. Name
-exclusions and cutoffs. Recompute answers in rc1. Map worlds to event
-prefixes and run the existing unknown-input proofs with checked rows.
-
-**Exit test.** Preserve the word proofs. The small image must stop.
-Reject any design that reuses a row after the winning method changes.
-
-## 3. Check binder identity and module order before replay
-
-In `cases/world.jl` the image joins distinct binders and loses the
-difference between opposite `using` orders.
-
-**First step.** Compare the partition of binder identities in a fresh
-load to the partition of image references. Include nested bounds.
-Store ordered edges per module and specify their traversal direction.
-
-**Exit test.** Match the live binder and order observations with either
-allocation order. Reject any repair that splits the true alias.
-
-## 4. Capture reference output at the process boundary
-
-In `cases/warn.jl` the C warning reaches outer stderr while the row
-is empty. Several calls can share that stream.
+In `docs/frontier/rfc02/round-1227/check-an-image/cases/warn.jl` a C warning reaches outer stderr while
+the result row is empty. Multiple calls can share that stream.
 
 **First step.** Capture descriptors 1 and 2 until exit for one process
-per call. Separate the result channel. Reject noisy setup. Compare the
-outside rows again.
+per call. Separate the result channel and reject noisy setup.
 
 **Exit test.** Each warning arrives once. Silent neighbours stay empty.
 Reject attribution if a delayed write can land in another row.

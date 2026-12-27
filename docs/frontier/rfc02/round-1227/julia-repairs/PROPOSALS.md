@@ -1,25 +1,53 @@
 # Next issues
 
-## A local name in a type annotation changes a keyword call
+## A local type name inside a bound changes keyword dispatch
 
 ```julia
-f(x::(let U=Int; U end)=1; k::T) where T = k
-g(x::(let T=Int; T end)=1; k::T) where T = k
-f(k=1)
-g(k=1)
+f(x::S; k::T) where {T, S<:(Vector{U} where U)} = k
+g(x::S; k::T) where {T, S<:(Vector{T} where T)} = k
+f([1]; k=2)
+g([1]; k=2)
 ```
 
-Both annotations evaluate to Int. The local variable dies inside the
-annotation. Yet JuliaLowering gives 1 for the first call and an undefined
-T for the second. The old lowerer rejects the second definition.
-See `docs/frontier/rfc02/round-1227/julia-repairs/annotation.jl`. The repairs to defaults leave this case open.
+Both bounds accept any Vector. On the patched JuliaLowering, the
+first call gives 2. The second raises an undefined T. The local T
+belongs only to the inner `where`. See `docs/frontier/rfc02/round-1227/julia-repairs/bounds.jl`.
 
-The wrappers still pick static parameters by searching the syntax of
-argument types. First, give each use in an annotation the identity of its
-binding before choosing the wrapper parameters. Follow the bounds of
-parameters that survive. Finish when both calls give 1 in both lowerers,
-a real reference in place of the local still binds T, and moving the local
-into a lambda or comprehension makes no difference.
+The fix for a local in an argument annotation now asks the scope
+resolver which T a reference uses. The transitive search still scans
+the spelling of names in bounds. Start by sharing the resolved
+dependencies of each bound between the body and its wrappers. Avoid
+expanding the bound a second time, which can create extra methods.
+Finish when both calls return 2 without warnings, with a control
+`S<:AbstractVector{T}` that still enforces the real dependency.
+
+For a second control, replace the local with `only([T for T in (Int,)])`
+in an argument annotation. The default lowerer handles this. Legacy
+flisp still treats that T as an outer use. The same goes for a lambda
+and a generator. See `docs/frontier/rfc02/round-1227/julia-repairs/annotation_forms.jl`. Check the iterator
+source separately. In `only(T for T in (T,))`, the final T is a real
+outer reference.
+
+## Check when an overflowing partial result can still lead to an exact answer
+
+```julia
+lcm(Int8[12, 11, 0])
+gcd(Int8[0, -128, 1])
+lcm(Int16(1), Int8(126), Int8(127))
+```
+
+Stock rc2 throws for all three. The local branch returns 0, 1 and
+16002. With narrow integers the first two partial results do not fit.
+In the third example the entire call has a wider result type.
+
+The checks cover the direct primitive integer calls and dense vectors.
+A user can also spell these operations with `reduce`, an iterator,
+a view, or a vector with abstract element type. Decide which of those
+forms promise a single exact result and which promise a sequence of
+checked binary calls. First replay the same triples through each form
+and compare exception types as well as values. Finish with a documented
+boundary and a regression test on each side. Stop expanding the repair
+where the contract explicitly requires the intermediate exception.
 
 ## Valid UTF-8 fails at the last machine index
 

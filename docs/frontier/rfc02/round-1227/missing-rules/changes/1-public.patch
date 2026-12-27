@@ -1,0 +1,98 @@
+--- a/src/Directory.antt
++++ b/src/Directory.antt
+@@ -23,6 +23,25 @@
+ abbrev pub is_exported : Text → Entries → Bool
+ is_exported x [] = false
+ is_exported x ((y, exported, deprecated) ∷ ys) = cond (same x y) exported (is_exported x ys)
++-- module.c:1833–1837 reads the binding itself, independently of the caller's
++-- world. A directory is a snapshot. Reexports can be exported without a
++-- public flag. Main's directory may also include private globals.
++abbrev pub public_in : Ty → Text → Entries → Do Val
++public_in t x [] = give (bits t 0)
++public_in t x ((y, exported, deprecated) ∷ ys) =
++  cond (same x y)
++    (cond exported (not_yet "an export may be implicit") (give (bits t 1)))
++    (public_in t x ys)
++
++abbrev pub public_row : ℕ → Text → Ty → Do Val
++public_row m x t = do
++  D ← definitions
++  elim (lookup_directory m D.events) [
++      some (false, xs) ↦ public_in t x xs
++    | some (true, _) ↦ not_yet "Main also lists private globals"
++    | none ↦ not_yet "no public names for this module"
++    ]
++
+
+ abbrev pub exports_row : ℕ → ℕ → Text → Ty → Do Val
+ exports_row w m x t = do
+--- a/src/Runtime.antt
++++ b/src/Runtime.antt
+@@ -28,7 +28,7 @@
+     Judge, can't_happen, complain, decimal, equal_types, int, letter_cells, new_text, no_row, not_yet, out_of_bounds, svec, tuple_of,
+     type_error, undefined_behavior, unit
+ from julia.TypeRows use TYPE, made_types
+-from julia.Directory use exports_row, names_row
++from julia.Directory use exports_row, names_row, public_row
+ from julia.Matching use matching_methods
+ from julia.FreeVars use free_value
+ from julia.Intersect use intersection_row
+@@ -288,6 +288,7 @@
+ runtime N.jl_get_field_offset J w t (typ a ∷ bits u i ∷ []) = do D ← definitions; o ← offset_of D a i; give (bits t o)
+ runtime N.jl_object_id J w t (v ∷ []) = do h ← object_id v; give (bits t h)
+ runtime N.jl_matching_methods J w t vs = matching_methods vs
++runtime N.jl_module_public_p J w t (def u m ∷ sym x ∷ []) = public_row m x t
+ runtime N.jl_module_exports_p J w t (def u m ∷ sym x ∷ []) = exports_row w m x t
+ runtime N.jl_module_names J w t (def u m ∷ bits a zero ∷ bits b zero ∷ bits c zero ∷ bits d v ∷ []) = names_row v m
+ runtime N.jl_module_name J w t (def u m ∷ []) = do D ← definitions; give (sym (module_name D m))
+--- a/table.tsv
++++ b/table.tsv
+@@ -309,7 +309,7 @@
+ jl_gf_invoke_lookup	foreign	(types, mt, world::UInt) -> Any	types	DM	n	-	S	gf.c:5561	The one method that `invoke` would use for a signature, or `nothing`.	Calls
+ jl_has_typevar	foreign	(t, v::TypeVar) -> Cint	bits	-	n	-	M	jltypes.c:342	Whether the variable occurs free in the type.	Runtime
+ jl_islayout_inline	foreign	(T, size::Ptr, align::Ptr) -> Cint	types	DS	n	-	M	datatype.c:437	Union component count if stored inline, writing element size and alignment; else 0.	-
+-jl_module_public_p	foreign	(m::Module, s::Symbol) -> Cint	types	D	n	-	S	module.c:1794	Whether the module marks the name public; imports are not walked.	-
++jl_module_public_p	foreign	(m::Module, s::Symbol) -> Cint	types	D	n	-	S	module.c:1794	Whether the module marks the name public; imports are not walked.	Runtime
+ jl_toplevel_eval_in	foreign	(m::Module, ex) -> Any	control	DWT	y	ErrorException	S	toplevel.c:830	`Core.eval`: calls `Core._toplevel_eval` in the newest world. Before it exists, accepts an already lowered thunk.	Calls
+ utf8proc_charwidth	foreign	(c::UInt32) -> Cint	bits	-	n	-	S	unicode.jl:281	The column width of a code point, from the profile's Unicode tables.	Runtime
+ __gmpz_add	foreign	(r, a, b::Ref{BigInt}) -> Cvoid	memory	LSM	n	-	S	gmp.jl:194	r = a+b.	-
+--- a/tools/toy.jl
++++ b/tools/toy.jl
+@@ -390,7 +390,7 @@
+     if c === :jl_module_names && haskey(ENV, "UNTIL_UNWRITTEN") && length(args) == 5 && any(!iszero, args[2:4])
+         throw(Unwritten("jl_module_names"))
+     end
+-    c in (:jl_module_names, :jl_module_exports_p) && push!(DIRECTORIES, args[1])
++    c in (:jl_module_names, :jl_module_exports_p, :jl_module_public_p) && push!(DIRECTORIES, args[1])
+     # The row constructs this result type even when no Julia code looks up its name.
+     c === :jl_matching_methods && push!(ASKED, (Core, :MethodMatch))
+     names_asked(args)
+--- a/tools/export.jl
++++ b/tools/export.jl
+@@ -19,7 +19,7 @@
+ module Export
+
+ const HERE = @__DIR__
+-VERSION == v"1.14.0-rc1" || error("this is for Julia 1.14.0-rc1")
++VERSION in (v"1.14.0-rc1", v"1.14.0-rc2") || error("expected Julia 1.14.0-rc1 or rc2")
+ include("toy.jl")
+ const K = Toy
+
+@@ -1301,7 +1301,7 @@
+     g = gather([p], [callee, arguments])
+     threw, answer = p.ended
+     write_file(joinpath(HERE, "..", "src", name * ".antt"), g, function (io)
+-            println(io, "-- What `", call, "` runs in Julia 1.14.0-rc1, as data: `callee` and `arguments` go in, and `image` is what the run needs.")
++            println(io, "-- What `", call, "` runs in Julia $(VERSION), as data: `callee` and `arguments` go in, and `image` is what the run needs.")
+             println(io, "-- Written by tools/export.jl from the program ", basename(program), ":")
+             foreach(l -> println(io, "--     ", l), eachline(program))
+             println(io, "-- rc1 ", threw ? "throws " : "answers ", shown(answer), !threw && plain(answer) ? string(", here `", whole(val(answer)), "`") : "",
+@@ -1370,7 +1370,7 @@
+     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
+     pairs(xs) = [(string("(", whole(a), ", ", whole(b), ", ", w, ")"), string(i - 1, " ", note)) for (i, (a, b, w, note)) in enumerate(xs)]
+     write_file(joinpath(outdir, name * ".antt"), g, function (io)
+-            println(io, "-- Small programs and how they end in Julia 1.14.0-rc1, as data: `image` is what all of them need. `calls` has each function with")
++            println(io, "-- Small programs and how they end in Julia $(VERSION), as data: `image` is what all of them need. `calls` has each function with")
+             println(io, "-- its answer, `throws` each that throws, with the exception, where a gap is what can't be compared, and `leavers` each that leaves, with its status. Then what it writes to the")
+             println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
+             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")

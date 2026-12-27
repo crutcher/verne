@@ -8,6 +8,11 @@ antt=${ANTT:-$HOME/.local/share/rattle-toolchains/3237c149/antt}
 julia=${JULIA_RC1:-$HOME/.local/opt/julia-1.14.0-rc1/bin/julia}
 rfc=../../../
 narrow=false
+example=false
+if [[ ${1:-} == --example ]]; then
+    shift
+    example=true
+fi
 pin=ba38c75b3da751a7d5c3445ef831e76908a009efdb8b43dbfa70890d44858de3
 if [[ ${1:-} == --narrow ]]; then
     shift
@@ -63,4 +68,8 @@ patch -s --fuzz=0 "$dest/Translate.antt" < port.patch
 cat translation.inc >> "$dest/Translate.antt"
 bash digits/install.sh "$dest"
 cd "$project"
+if [[ $example == true ]]; then
+    timeout -k 1 105s "$antt" nf -j 2 --process-memory 4GiB src/Example.antt inspect
+    exit
+fi
 timeout -k 1 115s "$antt" check -j 4 --process-memory 6GiB --no-cache src

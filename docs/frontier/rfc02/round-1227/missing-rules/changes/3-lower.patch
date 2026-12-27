@@ -1,0 +1,267 @@
+--- a/src/Outside.antt
++++ b/src/Outside.antt
+@@ -1,8 +1,8 @@
+ -- C functions that touch the outside. Each asks one question of the host, in plain data, and its statement runs again with the answer.
+-from Prim.Native.Nat use ℕ, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
++from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+ from Prim.Native.String use String
+ from native.Bool use eqb, leb, ltb
+-from std.Bool use Bool, cond, false, not, true, ◌&&◌
++from std.Bool use Bool, cond, false, true, not, true, ◌&&◌
+ from std.List use List, [], ◌∷◌
+ from std.Option use Option, none, some
+ from text.TextBytes use bytes
+@@ -10,13 +10,14 @@
+ use julia.Names as N
+ from julia.Names use Foreign
+ from julia.State use
+-    Datum, Place, Request, Text, Ty, Val, bits, clock, entropy, entry, event, letters, nowhere, number, ptr, read, system, write
++    Datum, Place, Request, Text, Ty, Val, bits, empty, more, ref, struct, sym, clock, entropy, entry, event, letters, nowhere, number, ptr, read, system, write
+ use julia.State as S
+ from julia.Lists use join, len, same
+-from julia.Verbs use Do, give, ◌>>=◌, ◌>>◌
++from julia.Verbs use Do, definitions, give, ◌>>=◌, ◌>>◌
+ from julia.Bytes use byte_list, of_byte_list
+ from julia.Memory use peek, poke, read_text
+-from julia.Types use alike, same_val
++from julia.Types use alike, same_val, same_ty, is_named
++from julia.Code use array_values, expression
+ from julia.Rows use Judge, complain, new_text, can't_happen, no_row, not_yet, undefined_behavior, unit
+ from julia.Runtime use c_string, runtime, text_at
+
+@@ -114,8 +115,63 @@
+   x ← peek p (o + offset) n
+   cond (eqb n 16 && not (eqb x 0)) (not_yet "file timestamp conversion") (give (says (bits t x)))
+
++-- The nested lowerer returns its input with the code. Compare syntax, not
++-- allocation order. Traverse only Expr, argument vectors and quotes. Stop
++-- if the tree is cyclic, too deep, or outside this representation.
++abbrev pub same_nodes : (Val → Val → Do Bool) → List Val → List Val → Do Bool
++same_nodes f [] [] = give true
++same_nodes f (x ∷ xs) (y ∷ ys) = do
++  equal ← f x y
++  cond equal (same_nodes f xs ys) (give false)
++same_nodes f _ _ = give false
++
++abbrev pub same_syntax : ℕ → Val → Val → Do Bool
++same_syntax zero _ _ = not_yet "syntax deeper than the lowerer can compare"
++same_syntax (suc n) (ref t r) (ref u s) = cond (same_ty t u)
++  (cond (alike K.Expr t) (do
++    a ← expression r
++    b ← expression s
++    cond (same a.head b.head) (same_nodes (same_syntax n) a.args b.args) (give false))
++  (cond (is_named K.Array′ t) (do
++    xs ← array_values (ref t r)
++    ys ← array_values (ref u s)
++    same_nodes (same_syntax n) xs ys)
++  (cond (alike K.String t) (do x ← read_text r; y ← read_text s; give (same x y))
++    (not_yet "a mutable leaf in generated syntax")))) (give false)
++same_syntax (suc n) (struct t (more a empty)) (struct u (more b empty)) =
++  cond (alike K.QuoteNode t && alike K.QuoteNode u) (same_syntax n a b)
++    (give (same_val (struct t (more a empty)) (struct u (more b empty))))
++same_syntax (suc n) x y = give (same_val x y)
++
++abbrev pub lowered : Val → Val → Datum → Do Asked
++lowered tree loc (S.file_result (struct t (more ex (more at_ (more code (more slots (more nargs empty))))))) = do
++  ok ← same_syntax 128 tree ex
++  cond (ok && alike K.SimpleVector t && same_val loc at_)
++    (give (says (struct t (more ex (more at_ (more code (more slots (more nargs empty))))))))
++    (not_yet "lowering input differs from the recorded tree or location")
++lowered tree loc _ = not_yet "no lowering for this request"
++
++abbrev pub got_edition : Ty → Datum → Do Asked
++got_edition t (number ed) = cond (ltb 0 ed && ltb ed (2 ^ 32)) (give (says (bits t ed))) (not_yet "invalid module edition")
++got_edition t _ = not_yet "no edition for this module"
++
++
+
+ abbrev pub outside : Foreign → Judge → ℕ → Option (Request × Datum) → Ty → List Val → Do Asked
++-- Generated bodies only. The host can look up the tree by the main task's
++-- allocation number in the suspended state. The call must see the current
++-- world. The caller passes the module's edition, never a process default.
++outside N.jl_get_module_edition J w d t (S.def a m ∷ []) =
++  cond (alike a K.Module) (asking d (system (bytes "jl_get_module_edition") [ number m ]) (got_edition t))
++    (not_yet "expected module for edition")
++outside (N.other x) J w d t (S.def a m ∷ ref b (S.made (S.start zero) i) ∷ bits _ world ∷ bits _ warn ∷
++    struct u (more (bits l line) (more (sym file) empty)) ∷ bits _ ed ∷ []) = do
++  D ← definitions
++  let loc = struct u (more (bits l line) (more (sym file) empty))
++  cond (is x "verne_lower" && alike a K.Module && alike b K.Expr && alike u K.LineNumberNode && eqb warn 0 && eqb world (len D.events))
++    (asking d (system (bytes "jl_lower") [ number m, number ed, number world, number warn, number i, number line, S.bytes file ])
++      (lowered (ref b (S.made (S.start 0) i)) loc))
++    (not_yet "lowering outside the current world or generated form")
+ outside N.ios_file J w d t (ptr _ p o ∷ ptr _ q i ∷ bits _ rd ∷ bits _ wr ∷ bits _ create ∷ bits _ trunc ∷ []) = do
+   path ← text_at q i
+   asking d (system (bytes "ios_file") [ S.bytes path, number rd, number wr, number create, number trunc ]) (opened t p o)
+--- a/src/Calls.antt
++++ b/src/Calls.antt
+@@ -220,8 +220,21 @@
+   D ← definitions
+   value (method_or_nothing D (h.judge.choose D (min w (len D.events)) (tys_of (params a))))
+ foreign N.jl_eval_thunk h t (def a m ∷ ref u r ∷ _) = thunk_in h m r
+--- Julia's lowerer is Julia code too, but C has its own. It's asked here only for the constructors that `Base._defaultctors` writes.
+-foreign N.jl_lower h t vs = give (calls K.lower vs h.world)
++-- Keep the constructor path. For generated bodies, Base uses only element
++-- one of the result (expr.jl:1858). Do not expose that projection as the
++-- full result of an arbitrary jl_lower call.
++foreign N.jl_lower h t (a ∷ ref u r ∷ b ∷ c ∷ d ∷ []) =
++  cond (alike u K.Expr) (do
++    ex ← expression r
++    let body : Bool = elim h.task.stack [
++        f ∷ _ ↦ eqb f.body.home 1 && same f.body.name (bytes "generated_body_to_codeinfo")
++      | [] ↦ false
++      ]
++    cond (same ex.head (bytes "lambda") || (body && same ex.head (bytes "toplevel_pure")))
++      (give (calls K.lower [ a, ref u r, b, c, d ] h.world))
++      (not_yet "lowering outside constructors or generated bodies"))
++    (not_yet "lowering a non-expression")
++foreign N.jl_lower h t vs = not_yet "other arguments to jl_lower"
+ foreign N.jl_method_def h t (about ∷ table ∷ (code ∷ (def a m ∷ []))) = value (method_row h.judge h.world m (own_table table) about code)
+ foreign N.jl_resolve_typegroup h t (def a m ∷ vars ∷ (infos ∷ (olds ∷ []))) = value (typegroup_row h.judge m vars infos olds)
+ -- The host may answer with the code of the file. Then the file is a frame above the one that includes it, so a `try` around the call catches
+--- a/src/Fields.antt
++++ b/src/Fields.antt
+@@ -318,7 +318,7 @@
+ abbrev pub name_at : Defs → Ty → ℕ → Text
+ name_at D t i = or_else (nth (field_names D t) i) []
+
+--- A `Method` is only a name in the heap: what it answers is read off the event that defined it.
++-- Most fields of a `Method` come from the event that defined it.
+ abbrev pub method_at : List Event → Ref → ℕ → Option (ℕ × Method)
+ method_at [] r i = none
+ method_at (adds m ∷ es) r i = cond (same_ref m.object r) (some (i, m)) (method_at es r (suc i))
+@@ -334,7 +334,10 @@
+       (cond (is x "primary_world") (give (bits K.UInt64 (suc i)))
+       (elim m.body [
+           some b ↦ cond (is x "file") (give (sym b.file)) (cond (is x "nargs") (give (bits K.Int32 b.nargs)) (cond (is x "isva") (give (bool b.isva)) (not_yet "this field of a Method")))
+-        | none ↦ not_yet "this field of a Method"
++        | none ↦ cond (is x "file" || is x "line" || is x "nargs" || is x "isva") (do
++            c ← cell r (or_else (place_of x (field_names D K.Method) 0) 0)
++            elim c [ some (some v) ↦ give v | _ ↦ not_yet "missing generated method metadata" ])
++            (not_yet "this field of a Method")
+         ]))))
+   ]
+
+--- a/prelude/Prelude.jl
++++ b/prelude/Prelude.jl
+@@ -498,7 +498,13 @@
+ end
+
+ function lower(mod, lambda, world, warn, loc)
+-    lambda isa Expr && lambda.head === :lambda && item(item(lambda.args, 1), 1) === SELF || ccall(:verne_no_lowerer, Union{}, ())
++    if !(lambda isa Expr && lambda.head === :lambda && item(item(lambda.args, 1), 1) === SELF)
++        edition = ccall(:jl_get_module_edition, UInt32, (Any,), mod)
++        packet = ccall(:verne_lower, Any, (Any, Any, UInt, Cint, Any, UInt32), mod, lambda, world, warn, loc, edition)
++        # The generated-body caller takes just the first result. Build a new
++        # CodeInfo, since the caller sets its isva and edges.
++        return svec(code_info(packet[3], packet[4], packet[5], loc.file))
++    end
+     args, body = item(lambda.args, 1), item(lambda.args, 2).args
+     new = item(item(body, length(body)).args, 1).args       # of the last statement, `return new(T, ...)`
+     self, code = SlotNumber(1), svec()
+--- a/tools/toy.jl
++++ b/tools/toy.jl
+@@ -21,6 +21,7 @@
+ # What a run asked: which method runs for these types, and what these names mean; and the methods whose code came from a generator. An image has to know.
+ const QUESTIONS, ASKED, GENERATED = Base.IdSet{Any}(), Set{Tuple{Module,Symbol}}(), Base.IdSet{Method}()
+ const DIRECTORIES = Base.IdSet{Module}()   # modules whose public names an image must carry in binding order
++const LOWERED = Any[]    # nested lowerings of the current run
+ # A type that still has a variable in it, as while `Vector{T} where T` is put together, is new each time. The question is then noted with its kind.
+ closed(@nospecialize(p)) = p isa Type && Base.has_free_typevars(p) ? (Base.isType(p) ? typeof(p.parameters[1]) : Any) : p
+ function question(@nospecialize(tt))
+@@ -429,8 +430,21 @@
+         info, sparams, all, _ = args
+         return (push!(st.frames, frame(Code(info, Int(info.nargs), info.isva, sparams, nothing), all[1], collect(Any, all)[2:end], fr.world)); nothing)
+     end
+-    c === :verne_no_lowerer && throw(Stop("rc1's lowerer, for more than the constructors of a struct"))
+     c === :jl_eval_thunk && return enter_thunk!(st, args[2])
++    if c === :verne_lower
++        m, ex, w, warn, loc, edition = args
++        ex isa Expr && ex.head === :toplevel_pure && iszero(warn) &&
++            loc isa LineNumberNode || throw(Stop("not a generated body"))
++        actual = ccall(:jl_get_module_edition, UInt32, (Any,), m)
++        actual == edition || throw(Stop("module edition changed during lowering"))
++        # Lower at this point, with the original module, world and source.
++        result = ccall(:jl_lower, Any, (Any, Any, UInt, Cint, Any), m, ex, w, warn, loc)
++        ci = result[1]
++        ci isa Core.CodeInfo || throw(Stop("the lowerer returned no code"))
++        packet = Core.svec(ex, loc, getfield(ci, :code), getfield(ci, :slotnames), Int(getfield(ci, :nargs)))
++        push!(LOWERED, (m, edition, packet))
++        return store!(fr, packet)
++    end
+     c === :jl_get_tls_world_age && return store!(fr, fr.world)
+     c === :verne_event && throw(Stop("no task can go on before something happens outside"))
+     if c in (:jl_exit, :verne_exit)
+--- a/tools/export.jl
++++ b/tools/export.jl
+@@ -513,6 +513,14 @@
+     name = free_name(string(spelled(String(m.name)), "‹", spelled(basename(file)), ":", m.line, "›"))
+     generator = generates && isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
+     its_object = object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line))
++    # A generator can have no ordinary body. Its stub still reads source
++    # coordinates and the varargs flag from the defining Method.
++    if generates && isdefined(m, :generator)
++        for field in fieldnames(Method)
++            push!(its_object.cells, field in (:file, :line, :isva, :nargs) ?
++                app("some", val(getfield(m, field))) : app("none"))
++        end
++    end
+     slots = Any[text(x) for x in (info === nothing ? Symbol[] : info.slotnames)]
+     Ran(m, name, mentions, ty(m_sig), vars, code, slots, lines, text(file), generator, its_object.start)
+ end
+@@ -639,8 +647,11 @@
+     empty!(K.LOANS); merge!(K.LOANS, lent)
+ end
+
++const LOWERINGS = IdDict{Any,Vector{Any}}()
++
+ "Runs a program on the toy. Gives how it ended."
+ function toy!(p::Program)
++    empty!(K.LOWERED)
+     empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+     steps = 0
+     (p.steps, threw, value), wrote = captured() do
+@@ -654,6 +665,7 @@
+             steps, false, e
+         end
+     end
++    LOWERINGS[p.f] = copy(K.LOWERED)
+     look_at_detours!(p.trace)
+     union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
+     foreach(m -> note_method(p.trace, m), K.GENERATED)
+@@ -1364,7 +1376,11 @@
+     exits = [(val(p.f), p.ended[2].status, wrote(p), said(p)) for p in kept if p.ended[2] isa K.Left]
+     throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
+     get(ENV, "EXPORT_PATHS", "") == "1" && follow_paths!(kept)
+-    g = gather(kept, Any[x for c in [calls; throws; exits] for x in c[1:2]])
++    # The transcript is host input, separate from the expected answer. Its
++    # trees, locations and lowered statements refer to objects in this image.
++    packets = [(nameof(p.f), home(m), edition, val(packet))
++        for p in kept for (m, edition, packet) in get(LOWERINGS, p.f, ())]
++    g = gather(kept, [Any[x for c in [calls; throws; exits] for x in c[1:2]]; Any[last(t) for t in packets]])
+
+     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")
+     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
+@@ -1383,6 +1399,11 @@
+             a_list(io, "pub calls", "(Val × Val × List ℕ × List ℕ)", pairs(calls))
+             a_list(io, "pub throws", "(Val × Val × List ℕ × List ℕ)", pairs(throws))
+             a_list(io, "pub leavers", "(Val × ℕ × List ℕ × List ℕ)", pairs(exits))
++            if !isempty(packets)
++                a_list(io, "pub lowerings", "(ℕ × ℕ × ℕ × Val)", [
++                    ("($(parse(Int, String(f)[2:end])), $m, $edition, $(whole(v)))", "lowered in module $m")
++                    for (f, m, edition, v) in packets])
++            end
+         end)
+     report(name, g, string(length(calls), " calls, ", length(throws), " throws, ", isempty(exits) ? "" : string(length(exits), " exits, "), length(skipped), " programs left out"))
+     foreach(l -> println("  ", l), reasons)
+--- a/table.tsv
++++ b/table.tsv
+@@ -348,7 +348,7 @@
+ jl_gc_new_weakref_th	foreign	(ptls, x) -> WeakRef	memory	M	n	-	S	gc-stock.c:381	A new WeakRef; with no collection it keeps its value for ever.	Calls
+ jl_gc_run_pending_finalizers	foreign	(ct::Ptr{Cvoid}) -> Cvoid	inert	T	y	-	S	gc-common.c:331	Runs finalizers that collection queued, unless held back; none without collection.	Runtime
+ jl_gensym	foreign	() -> Symbol	memory	S	n	-	S	symbol.c:133	A Symbol `##n` from one global counter: two tasks share it.	prelude
+-jl_get_module_edition	foreign	(m::Module) -> UInt32	types	D	n	-	S	module.c:791	The syntax edition the module was made with.	-
++jl_get_module_edition	foreign	(m::Module) -> UInt32	types	D	n	-	S	module.c:791	The syntax edition the module was made with.	Outside
+ jl_idset_put_idx	foreign	(keys::Memory{Any}, idxs, i::Int) -> Any	memory	LSKM	n	-	M	idset.c:110	Indexes key i of an IdSet, or rebuilds the index when i is negative.	prelude
+ jl_idset_put_key	foreign	(keys::Memory{Any}, x, max::Ptr, idx::Ptr) -> Any	memory	LSKM	n	-	M	idset.c:83	Appends a key, compacting or growing; a negative idx asks for a rebuild of the index.	prelude
+ jl_lseek	foreign	(fd::OS_HANDLE, off::Int64, whence::Int32) -> Int64	asks	A	n	-	S	sys.c:73	Moves the file position; -1 on error.	-

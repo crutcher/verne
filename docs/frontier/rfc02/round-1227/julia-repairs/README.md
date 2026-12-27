@@ -41,7 +41,7 @@ Use the same architecture for both runs.
 * `scope.jl` is separate. Run it as
   `nice -n 19 "$EVAL_WORK/julia/julia" -O1 --startup-file=no --threads=1 docs/frontier/rfc02/round-1227/julia-repairs/scope.jl`
   on both builds to see cases where the new dispatch rule changes behavior.
-* `annotation.jl` shows the remaining scope problem in positional type
+* `annotation.jl` shows the original scope problem in positional type
   annotations. Run it like `scope.jl`. To use the older lowerer, set
   `JULIA_USE_FLISP_LOWERING=1` before starting Julia. A syntax error from
   the second definition is one of the outcomes under investigation.
@@ -118,3 +118,82 @@ nice -n 19 env JULIA_CPU_THREADS=4 JULIA_NUM_PRECOMPILE_TASKS=2 \
 
 A first run may use most of the time to populate the depot. The initial
 attempt used `JULIA_CPU_THREADS=2` and `timeout -k 7 120`.
+
+## Round two
+
+From the worktree, run the local Julia branch with
+
+```sh
+nice -n 19 bash docs/frontier/rfc02/round-1227/julia-repairs/round2.sh "$EVAL_WORK/julia" --complete
+```
+
+Each Julia process has one thread and a 115 second timeout. The full
+sweep runs 16 partitions in sequence. Omit `--complete` for a short run.
+This still tests every representable triple. It checks every GCD
+overflow but only LCM triple overflows with last operand 2.
+
+* `examples.jl` checks the reported next power and reductions, including
+  both orders and vector calls.
+* `previous.jl` prints the results of three large powers. When supplied
+  with a source file it loads just its `prevpow` definition in the current
+  process and asserts agreement with repeated BigInt multiplication.
+  The script uses a local copy of rc2 with the integer function change
+  from [PR 66160](https://github.com/JuliaLang/julia/pull/66160/files)
+  applied, at `$EVAL_WORK/pr66160.jl`. Supply another such copy with
+  `PREVPOW_SOURCE`. The upstream patch is outside both branches.
+* `bindings.jl` checks both lowerers on a local name, an initializer
+  that reads the surrounding variable, a nested `where` and a generated
+  method. `bounds.jl` is a separate probe for a remaining problem in
+  transitive bounds. Run it like `annotation.jl`.
+* `powers.jl` covers every pair of Int8 and UInt8 inputs for the two
+  powers, GCD and LCM, including mixed pairs. The power oracle advances a
+  BigInt by multiplication as the target grows. It checks domains and
+  result types separately, including the base-two shortcut.
+* `reductions.jl` enumerates same-type pairs and triples in both
+  public forms, as separate arguments and as vectors.
+  It stores one row per distinct exact pair result. Each cell uses the
+  binary BigInt operation again. Storing the exact result in Int is safe
+  because even 255 cubed fits. This checks only the direct public calls.
+  To repeat one partition, pass `--complete Int8 -128:-97`, for example.
+
+For the stock comparison run both numeric scripts from the worktree.
+
+```sh
+for probe in powers reductions; do
+    nice -n 19 "$HOME/.local/opt/julia-1.14.0-rc2/bin/julia" -O1 --startup-file=no --threads=1 \
+        "docs/frontier/rfc02/round-1227/julia-repairs/$probe.jl" --baseline
+done
+```
+
+For Julia's own integer tests use the file-group command above with
+`intfuncs`, then `numbers`. Regression tests are in `test/intfuncs.jl`,
+`test/keywordargs.jl` and
+`JuliaLowering/test/functions.jl`.
+
+The full sweep was partitioned by the first input as in the script.
+For the second pass we used the newly linked Base image while the final
+image was compiling. To select that same image, add
+`-J "$EVAL_WORK/julia/usr/lib/julia/sysbase.so"` to Julia's flags.
+The legacy source can be rebuilt separately with
+`nice -n 19 make -C "$EVAL_WORK/julia" -j1 julia-src-release`.
+
+For the remaining scope cases run
+
+```sh
+for mode in 0 1; do
+    for file in bounds annotation_forms; do
+        nice -n 19 env JULIA_USE_FLISP_LOWERING=$mode "$EVAL_WORK/julia/julia" \
+            -O1 --startup-file=no --threads=1 "docs/frontier/rfc02/round-1227/julia-repairs/$file.jl"
+    done
+done
+```
+
+The first script uses a local variable in the bound of another type.
+The second compares three local binders in the argument type itself.
+Append `--check` to the latter to require unchanged results on renaming.
+The default lowerer passes that check. Flisp still reports unbound T.
+
+For round two the source package groups used the rebuilt binary as
+the second argument to `lowering.sh`, with a 119 second timeout per
+group. The full vendored test command above had a 121 second timeout
+and was also tried with `-O1`.

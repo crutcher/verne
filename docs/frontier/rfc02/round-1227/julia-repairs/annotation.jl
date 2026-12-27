@@ -1,4 +1,4 @@
-# A remaining binding problem in a positional type annotation.
+# The original binding problem in a positional type annotation.
 module Annotation
 f(x::(let U=Int; U end)=1; k::T) where T = k
 g(x::(let T=Int; T end)=1; k::T) where T = k

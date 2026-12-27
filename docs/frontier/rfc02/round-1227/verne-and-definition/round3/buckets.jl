@@ -7,6 +7,8 @@ function path(second)
         if fr.code.method.name === :hashindex && fr.pc == 1
             k, sz = fr.slots[2:3]
             println("first hashindex at ", st.run.steps, " key ", k, " length ",sz," bucket ",Base.hashindex(k,sz)[1])
+        elseif fr.code.method.name === :isslotempty && fr.pc == 1
+            println("first isslotempty at ", st.run.steps, " index ",fr.slots[3])
             throw(Export.K.Stop("recorded"))
         end
     end

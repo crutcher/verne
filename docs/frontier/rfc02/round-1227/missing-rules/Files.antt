@@ -1,0 +1,129 @@
+-- A small outside for the examples. Flat names, initially empty. A path maps
+-- to a file number. Each open gets a fresh stream, even after close. The
+-- stream keeps its file number after unlink. An absent answer stops the run.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from julia.State use Datum, Request, Text, number, system, write
+use julia.State as S
+from julia.Lists use all_of, find, from, join, len, nth, same, set, upto
+from julia.Outside use is
+from julia.Bytes use byte_list
+
+pub record Handle : Type 0 where
+  pub inode : ℕ
+  pub pos : ℕ
+  pub opened : Bool
+  pub rd : Bool
+  pub wr : Bool
+
+pub record Files : Type 0 where
+  pub names : List (Text × ℕ)
+  pub contents : List Text
+  pub streams : List Handle
+
+abbrev pub blank : Files
+blank = record { names = []; contents = []; streams = [] }
+
+abbrev pub Reply : Type 0
+Reply = Option (Datum × Files)
+
+abbrev pub answer : Files → ℕ → Reply
+answer f n = some (number n, f)
+
+abbrev pub test : Files → Bool → Reply
+test f b = answer f (cond b 1 0)
+
+abbrev pub valid : Text → Bool
+valid p = not (same p [] || is p "." || is p "..") && leb (len p) 255 && elim (find (eqb 47) p 0) [ none ↦ true | _ ↦ false ]
+
+abbrev pub add_handle : Files → ℕ → ℕ → ℕ → Reply
+add_handle f k rd wr =
+  let h : Handle = record { inode = k; pos = 0; opened = true; rd = eqb rd 1; wr = eqb wr 1 } in
+  answer (record f { streams = join f.streams [ h ] }) (3 + len f.streams)
+
+abbrev pub open_file : Files → Text → ℕ → ℕ → ℕ → ℕ → Reply
+open_file f p rd wr create trunc = cond (valid p && leb rd 1 && leb wr 1 && leb create 1 && leb trunc wr && leb 1 (rd + wr))
+  (elim (find (λ kv. same kv.0 p) f.names 0) [
+      some (_, (_, k)) ↦ add_handle (record f { contents = cond (eqb trunc 1) (set f.contents k []) f.contents }) k rd wr
+    | none ↦ let k = len f.contents in cond (eqb create 1)
+        (add_handle (record f { names = (p, k) ∷ f.names; contents = join f.contents [ [] ] }) k rd wr) none
+    ]) none
+
+-- A synthetic regular file on one device. Clock values are the epoch.
+abbrev pub stat_bytes : ℕ → ℕ → Text
+stat_bytes k n = join (byte_list 8 1) (join (byte_list 8 33188) (join (byte_list 8 1)
+  (join (all_of 24 0) (join (byte_list 8 (suc k)) (join (byte_list 8 n)
+    (join (byte_list 8 4096) (join (byte_list 8 (8 * ((n + 4095) / 4096))) (all_of 80 0))))))))
+
+abbrev pub by_path : Files → Text → Text → Reply
+by_path f op p = cond (valid p && (is op "jl_stat" || is op "jl_lstat" || is op "unlink"))
+  (elim (find (λ kv. same kv.0 p) f.names 0) [
+      none ↦ answer f 4294967294
+    | some (i, (_, k)) ↦ cond (is op "unlink")
+        (answer (record f { names = join (upto i f.names) (from (suc i) f.names) }) 0)
+        (elim (nth f.contents k) [ some bs ↦ some (S.bytes (stat_bytes k (len bs)), f) | none ↦ none ])
+    ]) none
+
+abbrev pub through : ℕ → Text → ℕ
+through delim bs = elim (find (eqb delim) bs 0) [ some (i, _) ↦ suc i | none ↦ len bs ]
+
+abbrev pub drop_end : ℕ → ℕ → Text → Text
+drop_end delim mode xs =
+  let n = len xs in
+  let cr = leb 2 n && elim (nth xs (n - 2)) [ some c ↦ eqb c 13 | none ↦ false ] in
+  let ends : Bool = elim (nth xs (n - 1)) [ some c ↦ eqb c delim | none ↦ false ] in
+  cond (ends && not (eqb mode 0)) (upto (n - cond (cr && eqb mode 2) 2 1) xs) xs
+
+abbrev pub read_part : Files → ℕ → Handle → Text → ℕ → ℕ → ℕ → Reply
+read_part f i h remaining n delim mode =
+  let xs = upto n remaining in
+  let after = record h { pos = h.pos + len xs } in
+  cond (h.rd && h.opened && leb mode 2)
+    (some (S.bytes (drop_end delim mode xs), record f { streams = set f.streams i after })) none
+
+abbrev pub operate : Files → ℕ → Handle → Text → Text → List Datum → Reply
+operate f i h body op [] =
+  let left = len body - h.pos in
+  cond (is op "isopen") (test f h.opened)
+  (cond (is op "ios_close") (answer (record f { streams = set f.streams i (record h { opened = false }) }) 0)
+  (cond (not h.opened) none
+  (cond (is op "writable") (test f h.wr)
+  (cond (is op "ios_get_readable") (test f h.rd)
+  (cond (is op "ios_seek_end") (answer (record f { streams = set f.streams i (record h { pos = len body }) }) 0)
+  (cond (is op "ios_eof_blocking" && h.rd) (test f (eqb left 0))
+  (cond (is op "ios_fillbuf" && h.rd && eqb h.pos 0 && ltb left 32768) (answer f left) none)))))))
+operate f i h body op (S.bytes bs ∷ []) =
+  let last = h.pos + len bs in
+  let contents = join (upto h.pos body) (join bs (from last body)) in
+  cond (is op "write" && h.wr && h.opened && leb h.pos (len body))
+    (answer (record f { contents = set f.contents h.inode contents; streams = set f.streams i (record h { pos = last }) }) (len bs)) none
+operate f i h body op (number n ∷ []) =
+  cond (is op "ios_readall") (read_part f i h (from h.pos body) n 0 0) none
+operate f i h body op (number delim ∷ number n ∷ []) =
+  let left = from h.pos body in
+  cond (is op "jl_readuntil") (read_part f i h left (through delim left) delim n)
+    (cond (is op "jl_readuntil_buf") (read_part f i h left (through delim (upto n left)) delim 0) none)
+operate f i h body op _ = none
+
+abbrev pub by_stream : Files → ℕ → Text → List Datum → Reply
+by_stream f fd op args = cond (leb 3 fd) (elim (nth f.streams (fd - 3)) [
+    some h ↦ elim (nth f.contents h.inode) [ some bs ↦ operate f (fd - 3) h bs op args | none ↦ none ]
+  | none ↦ none
+  ]) none
+
+abbrev pub serve : (Request → Datum) → Files → Request → Reply
+serve base f (system op (S.bytes p ∷ number r ∷ number w ∷ number c ∷ number t ∷ [])) =
+  cond (is op "ios_file") (open_file f p r w c t) none
+serve base f (system op (S.bytes p ∷ [])) = cond (is op "getenv") (answer f 0) (by_path f op p)
+serve base f (system op (number fd ∷ args)) = by_stream f fd op args
+serve base f (write fd bs) = cond (leb fd 2) (answer f (len bs)) (by_stream f fd (bytes "write") [ S.bytes bs ])
+serve base f q = some (base q, f)
+
+abbrev pub refused : Request → Text
+refused (system op _) = join (bytes "file host refused ") op
+refused (write fd _) = bytes "file host refused write"
+refused _ = bytes "outside this file host"

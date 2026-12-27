@@ -40,3 +40,5 @@ E.write_file("src/Inputs.antt",g,io -> println(io,"-- Identity example, ",VERSIO
 end)
 println("A === B ",A === B,", A.var === B.var ",A.var === B.var)
 println("same export name ", E.ty(A) === E.ty(B))
+@assert A === B && A.var !== B.var
+@assert E.ty(A) === E.ty(B)

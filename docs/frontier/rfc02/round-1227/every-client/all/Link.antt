@@ -1,0 +1,107 @@
+-- One induction for both semantics. A successor is a promise for every
+-- input arriving at a given cursor. The join promise is used twice.
+from Prim.Native.Nat use ℕ, suc, ◌+◌
+from native.List use get_elem?, drop
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+from julia.Lists use nth
+from own.Client use Op, cursor
+from own.Definition use ticks
+from own.Flow use Line, Block, Plan, pass, act, test, path, halt, before, select,
+  check, two, plain, branch, skip, exit, larger, after, emit, beyond,
+  code, body, source, target
+use own.EvalFlow as ev
+use own.DefFlow as de
+
+abbrev pub Price : Type 0
+Price = Op → ℕ → ℕ
+
+-- The true arm pays for a jump over the false arm. Both arms pay for
+-- the two guard statements and the single copy of the code after them.
+abbrev pub cost : Price → Block → ℕ → ℕ
+cost fee pass b = b
+cost fee (act a p) b = fee a (cost fee p b)
+cost fee (test n p q r) b =
+  let rest = cost fee r b in
+  two (larger (cost fee p (suc rest)) (cost fee q rest))
+
+abbrev pub eval_fee : Price
+eval_fee a b = suc b
+
+abbrev pub def_fee : Price
+def_fee a b = suc (ticks a 8645 + b)
+
+abbrev At : {A : Type 0} → List A → ℕ → A → Type 0
+At xs i x = (get_elem? xs i ≡ some x) × (nth xs i ≡ some x)
+
+here : {A : Type 0} (xs : List A) (i : ℕ) (x : A) (tail : List A) →
+  drop i xs ≡ x ∷ tail → At xs i x
+here xs i x tail e =
+  let z = cursor xs i x tail e in (z.0, z.1)
+
+mod _ {ℓ} {A : Type 0} (enc : Line → A) (xs : List A) (R : ℕ → Plan → ℕ → Type ℓ)
+  (fee : Price)
+  (linear : (i : ℕ) (a : Op) (k : Plan) (b : ℕ) →
+    At xs i (enc (plain a)) → R (suc i) k b → R i (before a k) (fee a b))
+  (jump : (i j : ℕ) (k : Plan) (b : ℕ) →
+    At xs i (enc (skip j)) → R j k b → R i k (suc b))
+  (fork : (i j n : ℕ) (p q : Plan) (u v : ℕ) →
+    At xs i (enc (check n)) → At xs (suc i) (enc (branch i j)) →
+    R (two i) p u → R j q v → R i (select n p q) (two (larger u v))) where
+
+  attach : (p : Block) (i : ℕ) (tail : List A) (k : Plan) (b : ℕ) →
+    drop i xs ≡ emit enc p i tail →
+    R (after p i) k b → R i (path p k) (cost fee p b)
+  attach pass i tail k b e rest = rest
+  attach (act a p) i tail k b e rest =
+    let z = cursor xs i (enc (plain a)) (emit enc p (suc i) tail) e in
+    linear i a (path p k) (cost fee p b) (z.0, z.1) (attach p (suc i) tail k b z.2 rest)
+  attach (test n p q r) i tail k b e rest =
+    let h = after p (two i) in
+    let j = suc h in
+    let l = after q j in
+    let shared = emit enc r l tail in
+    let right = emit enc q j shared in
+    let more = enc (skip l) ∷ right in
+    let left = emit enc p (two i) more in
+    let f = cursor xs i (enc (check n)) (enc (branch i j) ∷ left) e in
+    let g = cursor xs (suc i) (enc (branch i j)) left f.2 in
+    let z = cursor xs h (enc (skip l)) right (beyond enc p (two i) more xs g.2) in
+    let dest = beyond enc q j shared xs z.2 in
+    let plan = path r k in
+    let t = cost fee r b in
+    let common = attach r l tail k b dest rest in
+    let over = jump h l plan t (z.0, z.1) common in
+    fork i j n (path p plan) (path q plan) (cost fee p (suc t)) (cost fee q t)
+      (f.0, f.1) (g.0, g.1)
+      (attach p (two i) more plan (suc t) g.2 over)
+      (attach q j shared plan t z.2 common)
+
+  pub build : (p : Block) (b : ℕ) →
+    drop 1 xs ≡ emit enc p 1 [ enc exit ] →
+    ((i : ℕ) → At xs i (enc exit) → R i halt b) →
+    R 1 (path p halt) (cost fee p b)
+  build p b e ends =
+    let last = beyond enc p 1 [ enc exit ] xs e in
+    attach p 1 [ enc exit ] halt b e (ends (after p 1) (here xs (after p 1) (enc exit) [] last))
+
+pub evaluator : (x : ℕ) (p : Block) →
+  ev.Ready (code x p) 1 (path p halt) (cost eval_fee p 0)
+evaluator x p =
+  let ci = code x p in
+  build source ci.code (ev.Ready ci) eval_fee
+    (λ i a k b e. ev.then_at ci i a k b e.0)
+    (λ i j k b e. ev.goto_at ci i j k b e.0)
+    (λ i j n l r u v e f. ev.fork_at ci i j n l r u v e.0 f.0)
+    p 0 refl (λ i e. ev.end_at ci i e.0)
+
+pub definition : (x : ℕ) (p : Block) →
+  de.Ready (body x p) 1 (path p halt) (cost def_fee p 1)
+definition x p =
+  let c = body x p in
+  build target c.code (de.Ready c) def_fee
+    (λ i a k b e. de.then_at c i a k b e.1)
+    (λ i j k b e. de.goto_at c i j k b e.1)
+    (λ i j n l r u v e f. de.fork_at c i j n l r u v e.1 f.1)
+    p 1 refl (λ i e. de.end_at c i e.1)

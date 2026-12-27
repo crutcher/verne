@@ -1,7 +1,7 @@
 #!/bin/bash
 # From any directory. Large generated modules stay in EVAL_WORK.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../../../../.."
 source docs/frontier/rfc02/round-1227/check-an-image/env.sh
 work=$(mktemp -d "$work/replay.XXXXXX")
 echo "Project in $work"

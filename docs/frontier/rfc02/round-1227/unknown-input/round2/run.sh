@@ -21,7 +21,7 @@ done
 export OPENBLAS_NUM_THREADS=1 JULIA_NUM_GC_THREADS=1
 antt=${ANTT:-antt}
 julia=${JULIA:-${JULIAS:-/opt}/julia-1.14.0-rc1/bin/julia}
-rattle=${RATTLE_ROOT:-/opt/rattle}
+rattle=${RATTLE:-/opt/rattle}
 scratch=${EVAL_WORK:-/tmp/work}
 mkdir -p "$scratch"
 dir=$(mktemp -d "$scratch"/openbase.XXXXXXXX)

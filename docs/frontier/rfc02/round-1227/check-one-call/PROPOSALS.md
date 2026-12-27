@@ -5,12 +5,13 @@ The first example is outside the frozen draw.
 
 ## Preserve bound variable identity when exporting equal Julia types
 
-**Ran.** In `docs/frontier/rfc02/round-1227/check-one-call/round3/identity.jl`, two declarations of
-`Tuple{T,T} where T` have distinct variables. On rc1 and rc2, testing
+**Ran.** In `docs/frontier/rfc02/round-1227/check-one-call/round3/identity.jl`, the declarations
+`const A = Tuple{T,T} where T` and `const B = Tuple{T,T} where T`
+give `A === B` but `A.var !== B.var`. On rc1 and rc2, testing
 `(p ? A : B).var === A.var` always returns true under normal compilation.
 Swapping the arms and negating the input always returns false. Both
-follow the input with minimal compilation. Each passes a single
-carefully chosen witness.
+follow the input with `--compile=min`. The tracer agrees with the
+first on true only and the second on false only.
 
 **Proved.** `round3/src/Identity.antt` confirms the first optimization
 on the image and detects the second conflict. **Read.** The exporter
@@ -26,21 +27,38 @@ identity. Until then decline replacements depending on such reads.
 
 The remaining paths are under `docs/frontier/rfc02/round-1227/check-one-call/round2`.
 
-## Let the checker skip a library call inside an unfinished proof
+## Skip a call to string iteration inside an unfinished proof
 
 **Proved.** `src/Caller.antt` returns to an unknown caller after
 25 moves for the first byte of many strings. The skipped path originally
 took 707 or 728 moves. The two runs meet in the same state. The proof
-needs only a header and a byte. A complex parser can use this result
-even if checking the whole parser takes too long.
+needs only a header and a byte. The guard can return `nothing` to a
+caller after just three moves. Running 25 moves blindly risks
+executing caller code on that value. `../round3/Handoff.antt`
+tests the conditions first. It returns a reachable state on every
+input, taking one ordinary move on a miss.
 
-**Guess.** We lack a way to discover and apply such results automatically.
-First teach the evaluator to recognize this one method at the proved
-world, discharge the two heap reads and resume from the checked
-return. Try it during parsing and padding. Count the cost of looking up
+**Guess.** The missing piece is a runtime match to that exact entry state.
+First recognize this method in the proved image and world, discharge
+the two heap reads and resume from the checked return. Try it during
+parsing and padding. Count the cost of looking up
 and testing the guard, including misses. Stop if checking the conditions
 costs as much as replay or the state fails to match at any return.
 Try a second method only if the first pays on calls from other files.
+
+## Find the branches a proof needs by changing one byte
+
+**Ran.** In `../round3/Probe.antt` a changed input locates the first
+branch that goes a different way in each of two runs. **Proved.**
+For five-byte length, `../round3/certify.jl` generates `Split.five`.
+It checks four matching decisions for unknown bytes, without the
+handwritten path proof. Iteration makes an extra decision in the source
+after 604 moves. The guard has no corresponding split on this pair.
+
+**Guess.** Try a one-sided split on that decision and share the
+continuation once the two source paths agree on the returned value.
+Keep the same heap and caller obligations. Drop automatic pairing
+if it still needs a manual list of stops or a new path lemma per case.
 
 ## Check the translation of Julia's optimized branches
 

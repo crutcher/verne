@@ -4,7 +4,9 @@ import {readFileSync, writeFileSync, existsSync} from "node:fs"
 const read=(p:string)=>readFileSync(p,"utf8")
 const names="abcdefghij".split("")
 type Job={id:string,steps:number,m:number,n:number,path:number[][]}
-const cases:Job[]=read("info.tsv").trim().split("\n").map(l=>{
+// The automated reader handles a single backing store. Multi-vector
+// dispatch goes to the separate, unscored prefix check in Place.
+const cases:Job[]=read("info.tsv").trim().split("\n").filter(l=>!l.split("\t")[2].includes(",")).map(l=>{
     const [id,k,t]=l.split("\t"), [m,n]=t.split(":").map(Number)
     return {id,steps:Math.max(750,Number(k)+450),m,n,path:[]}
 })
@@ -59,7 +61,7 @@ function guard(g:string){
 function consume(j:Job,raw:string,queue:Job[],trees:any) {
     const pair=raw.split("std.Option.some (julia.State.returned ")
     if(pair.length!==2) throw Error(key(j)+" no answer "+raw.slice(-350))
-    const [answer,stores]=pair[1].split(", std.Option.some (std.Option.some",2)
+    const [answer]=pair[1].split(", std.Option.some (std.Option.some",2)
     const words=(s:string)=>[...s.matchAll(/julia.State.bits \(julia.State.named (12|16) julia.State.empty\) ([0-9]+|[a-j])\)/g)].map(m=>m[2])
     const old=words(raw.slice(raw.indexOf(", std.Option.some (std.Option.some")))
     if(old.length!==j.n) throw Error("missing cells "+key(j))
@@ -75,28 +77,41 @@ function consume(j:Job,raw:string,queue:Job[],trees:any) {
         queue.push({...j,path:[...seen,[i,1-w]]})
         seen.push([i,w]); t=t[w]
     }
-    t.val=answer.includes("julia.State.ref")?["alias"]:words(answer)
+    // Keep the observed type too. A pair of words may be a range.
+    const name=answer.match(/^\(julia.State\.(bits|struct|ref) \(julia.State.named (\d+) /)
+    if(!name)throw Error("unknown result "+answer.slice(0,100))
+    t.tag=name[2]
+    t.val=name[1]==="ref"?["alias"]:words(answer)
     t.cells=old
     console.log(key(j),seen.length,t.val.join(","))
 }
-let todo=cases.filter(c=>c.id!=="D0083"), trees:any={}
-let index=0
-if (process.argv[2]==="seed") {
-    const seed=read("batch.raw").split(/\(900\d\d, /).slice(1)
-    const init=todo.splice(0,9)
-    for(const [i,j] of init.entries())consume(j,seed[i],todo,trees)
+// Finish the small arrays' initial paths before queueing continuations.
+// Bound each invocation by the sum of the proposed path budgets.
+function batch(jobs:Job[]){
+    const group:Job[]=[]
+    let cost=0
+    while(jobs.length && cost+jobs[0].steps<4800) {
+        const j=jobs.shift()!
+        group.push(j); cost+=j.steps
+    }
+    if(!group.length)throw Error("probe budget exceeded")
+    return group
 }
+const initial=cases.filter(c=>c.n<=6)
+const todo=cases.filter(c=>c.n>6), trees:any={}
+let startIndex=-1
+while(initial.length){
+    const group=batch(initial)
+    const answers=ask(group,startIndex--)
+    group.forEach((j,i)=>consume(j,answers[i],todo,trees))
+}
+let index=0
 const priority="D0012 Control D0617 D0512 D0752 D0751 D0625 D0623 D0753 D0750"
 while(todo.length){
     if (index === Number(process.env.LIMIT)) break
     todo.sort((a,b)=>priority.indexOf(a.id)-priority.indexOf(b.id))
-    const group:Job[]=[]
-    let cost=0
-    while(todo.length && cost+todo[0].steps<4800) {
-        const j=todo.shift()!
-        group.push(j); cost+=j.steps
-    }
-    if(!group.length || index>=100) throw Error("probe budget exceeded")
+    const group=batch(todo)
+    if(index>=100) throw Error("probe budget exceeded")
     console.log("ask",index,group.map(key).join(" "))
     let out=ask(group,index++)
     group.forEach((j,i)=>consume(j,out[i],todo,trees))

@@ -1,3 +1,4 @@
+#!/usr/bin/env -S nice -n 19 taskset -c 17 timeout -k 2s 115s /opt/julia-1.14.0-rc2/bin/julia -O1 --startup-file=no --threads=1 --depwarn=error
 # Repeat the installed rc2 tests verbatim. Their module boundaries
 # keep them separate. Check the intermediate world of the split export.
 const test = readlines(joinpath(Sys.BINDIR, "../share/julia/test/rebinding.jl"))
@@ -9,6 +10,12 @@ function source(name)
 end
 
 println("Julia ", VERSION)
+# Main also uses MainInclude on rc2. Check every initial provider.
+providers(m) = ccall(:jl_module_usings, Any, (Any,), m)
+@assert filter(m -> Base.isexported(m, :+), providers(Main)) == [Base]
+@assert Base.include(Main, joinpath(@__DIR__, "small.jl")) === false
+@assert Base.isexported(P, :+) && P in providers(Main)
+println("Main.+ is ambiguous with P")
 for name in ("RebindingAmbiguousSource", "ExportSeveralNames", "ReimportSource")
     Base.include_string(Module(:Run), source(name))
     println("Passed ", name)
@@ -37,6 +44,10 @@ function split_export(reverse)
 end
 split_export(false)
 split_export(true)
+Base.include_string(Module(:Order), read(joinpath(@__DIR__, "order.jl"), String))
+Base.include_string(Module(:Partial), read(joinpath(@__DIR__, "partial.jl"), String))
+Base.include_string(Module(:Hidden), read(joinpath(@__DIR__, "hidden.jl"), String))
+Base.include_string(Module(:Swaps), read(joinpath(@__DIR__, "swap.jl"), String))
 
 cd(@__DIR__) do
     # Keep the reference probe small and capped independently of AnTT.
