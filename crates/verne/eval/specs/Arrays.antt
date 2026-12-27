@@ -1,0 +1,205 @@
+-- `Vector{Any}` (#2060, docs/design/arrays.md §1.3 to §1.6), on the heap's cells (#2059). A vector's value
+-- is a `ref` to a cell of two fields, as rc1's `Array` has: its `MemoryRef` (the memory's cell and an offset,
+-- 1 here) and its size, a tuple of one `Int`. Its elements are in the memory's cell, each assigned or not.
+--
+-- What rc1's Base defines for a vector is transcribed here for the operations of `runs`: `Any[…]`, `length`,
+-- `firstindex`, `lastindex`, `a[i]`, `a[i] = x`, `push!`, `pop!` and `iterate`, each the method of
+-- `base/array.jl`, `base/essentials.jl` or `base/abstractarray.jl` cited above it. None of these calls back
+-- into the program: an element of a `Vector{Any}` is kept as it is, with no conversion. Any other builtin
+-- given a vector, itself or inside a tuple or an instance, is refused (`refuses`), but for those that ask
+-- nothing of the vector but which one it is (`keeps`).
+--
+-- Nothing reads a vector's `ref` yet (`a.ref` is refused), so the memory holds just the vector's elements:
+-- rc1's spare capacity (`_growend!`) isn't kept, and `push!` adds to the memory in its cell.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌, ◌%◌
+from native.Bool use eqb, ltb, leb
+from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from native.List use get_elem?, length, set, take
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Values, vnil, vcons, Outcome, ok, thrown, refused, tuple, instance, int, nothing, typ, ty_a, ref,
+    argument_error, bounds_error, Exception
+from Rattle.base.specs.Print use print_int
+from Rattle.types.types use builtins-COUNT, builtins-VECTOR_ANY, builtins-MEMORY_ANY, builtins-MEMORYREF_ANY
+from Rattle.eval.specs.Process use Cell, object, memory
+use Rattle.eval.specs.Ops as ops
+
+-- ---- Which calls are here
+
+-- Whether a value holds a vector, itself or inside a tuple or an instance.
+abbrev mutual
+  pub has_vector : Value → Bool
+  has_vector (tuple xs) = any_vector xs
+  has_vector (instance d n t) = has_vector t
+  has_vector (ref d c n) = eqb d builtins-VECTOR_ANY
+  has_vector other = false
+  pub any_vector : Values → Bool
+  any_vector vnil = false
+  any_vector (vcons x xs) = has_vector x || any_vector xs
+
+abbrev pub vector_in : List Value → Bool
+vector_in [] = false
+vector_in (v ∷ vs) = has_vector v || vector_in vs
+
+-- The operations that take a vector as they take any value: they ask only which one it is, or its type.
+-- `print` and `println` read their arguments from the heap (`Reflect.materialize`), which refuses a vector.
+abbrev pub keeps : ℕ → Bool
+keeps o = ops.is_egal o || ops.is_not_egal o || ops.is_tuple o || ops.is_typeof o || ops.is_isa o || ops.is_typeassert o
+  || ops.is_print o || ops.is_println o
+
+-- Whether a value is the type `Any`.
+abbrev pub any_type : Value → Bool
+any_type (typ (ty_a h) n) = eqb h builtins-COUNT
+any_type other = false
+
+abbrev pub first_any : List Value → Bool
+first_any [] = false
+first_any (v ∷ vs) = any_type v
+
+-- Whether `op` on `vs` is a call `call` answers, or refuses: `Any[…]`, `push!` and `pop!` of anything, and
+-- any operation but those that `keeps` names on arguments that hold a vector.
+abbrev pub handles : ℕ → List Value → Bool
+handles o vs = (ops.is_getindex o && first_any vs) || ops.is_push o || ops.is_pop o || (not (keeps o) && vector_in vs)
+
+-- ---- The cells
+
+-- The value of the `MemoryRef` to memory cell `m`'s first element.
+abbrev pub ref_to : ℕ → Value
+ref_to m = instance builtins-MEMORYREF_ANY (bytes "MemoryRef{Any}") (tuple (vcons (int 1) (vcons (ref builtins-MEMORY_ANY m (bytes "Memory{Any}")) vnil)))
+
+-- A vector's cell: its elements in memory cell `m`, `n` of them.
+abbrev pub vector_cell : ℕ → ℕ → Cell
+vector_cell m n = object builtins-VECTOR_ANY (bytes "Vector{Any}") (ref_to m ∷ tuple (vcons (int n) vnil) ∷ [])
+
+-- The memory's cell a vector's first field names.
+abbrev pub mem_of : Value → Option ℕ
+mem_of (instance d n (tuple (vcons (int o) (vcons (ref e m k) vnil)))) = some m
+mem_of other = none
+
+abbrev pub size_of : Value → Option ℕ
+size_of (tuple (vcons (int n) vnil)) = some n
+size_of other = none
+
+abbrev pub parts_of : Cell → Option (ℕ × ℕ)
+parts_of (object d n (r ∷ s ∷ [])) = elim (mem_of r) [ | some m ↦ elim (size_of s) [ | some k ↦ some (m, k) | none ↦ none ] | none ↦ none ]
+parts_of other = none
+
+-- Vector cell `c`'s memory's cell and its size.
+abbrev pub parts : List Cell → ℕ → Option (ℕ × ℕ)
+parts h c = elim (get_elem? h c) [ | some x ↦ parts_of x | none ↦ none ]
+
+-- Memory cell `m`'s elements.
+abbrev pub slots : List Cell → ℕ → Option (List (Option Value))
+slots h m = elim (get_elem? h m) [
+  | some (memory d xs) ↦ some xs
+  | some (object d n fs) ↦ none
+  | none ↦ none
+]
+
+-- Memory cell `m` holding `xs`.
+abbrev pub put_slots : List Cell → ℕ → List (Option Value) → List Cell
+put_slots h m xs = elim (get_elem? h m) [
+  | some (memory d ys) ↦ set h m (memory d xs)
+  | some (object d n fs) ↦ h
+  | none ↦ h
+]
+
+-- A new vector of the elements `xs`: its memory's cell, then its own.
+abbrev pub new_vector : List Value → List Cell → Outcome × List Cell
+new_vector xs h = cond (ltb (suc (length h)) (2 ^ 32))
+  (ok (ref builtins-VECTOR_ANY (suc (length h)) (bytes "Vector{Any}")),
+    h ++ (memory builtins-MEMORY_ANY (map some xs) ∷ vector_cell (length h) (length xs) ∷ []))
+  (thrown (refused 4700), h)
+
+-- ---- The operations, on a vector `v` whose cell is `c`, its memory's cell `m` and its size `n`
+
+-- Element `i`, from 1: rc1's `memoryrefget`. An unassigned one is `UndefRefError` there, refused here.
+abbrev pub element : List Cell → ℕ → ℕ → Outcome
+element h m i = elim (slots h m) [
+  | some xs ↦ elim (get_elem? xs (i - 1)) [ | some (some x) ↦ ok x | some none ↦ thrown (refused 4701) | none ↦ thrown (refused 4702) ]
+  | none ↦ thrown (refused 4702)
+]
+
+-- `checkbounds(Bool, a, i)`: an index is a word, so one below 1 is 0 or past any size.
+abbrev pub inside : ℕ → ℕ → Bool
+inside n i = leb 1 i && leb i n
+
+-- `getindex(A::Array, i::Int)` (`essentials.jl:1073`). Another index, or several, is refused.
+abbrev pub get_at : Value → ℕ → ℕ → List Value → List Cell → Outcome
+get_at v m n (int i ∷ []) h = cond (inside n i) (element h m i) (thrown (bounds_error v (int i ∷ [])))
+get_at v m n ws h = thrown (refused 4703)
+
+-- `setindex!(A::Array{Any}, x, i::Int)` (`essentials.jl:1079`): the vector.
+abbrev pub set_at : Value → ℕ → ℕ → List Value → List Cell → Outcome × List Cell
+set_at v m n (x ∷ int i ∷ []) h = cond (inside n i)
+  (elim (slots h m) [ | some xs ↦ (ok v, put_slots h m (set xs (i - 1) (some x))) | none ↦ (thrown (refused 4702), h) ])
+  (thrown (bounds_error v (int i ∷ [])), h)
+set_at v m n ws h = (thrown (refused 4703), h)
+
+-- `push!(a::Vector{Any}, x...)` (`array.jl:1323`): the elements added at the end; the vector.
+abbrev pub push : Value → ℕ → ℕ → ℕ → List Value → List Cell → Outcome × List Cell
+push v c m n ws h = elim (slots h m) [
+  | some xs ↦ (ok v, set (put_slots h m (xs ++ map some ws)) c (vector_cell m ((n + length ws) % 2 ^ 64)))
+  | none ↦ (thrown (refused 4702), h)
+]
+
+-- `pop!(a::Vector)` (`array.jl:1366`): the last element, taken away; the error of an empty one.
+abbrev pub pop : ℕ → ℕ → ℕ → List Cell → Outcome × List Cell
+pop c m n h = cond (eqb n 0) (thrown (argument_error (bytes "array must be non-empty")), h)
+  (elim (element h m n) [
+    | ok x ↦ elim (slots h m) [
+        | some xs ↦ (ok x, set (put_slots h m (take (n - 1) xs)) c (vector_cell m (n - 1)))
+        | none ↦ (thrown (refused 4702), h)
+      ]
+    | thrown e ↦ (thrown e, h)
+  ])
+
+-- `_iterate_abstractarray(A, state::Integer)` (`abstractarray.jl:1253`): the element and the next index, or
+-- `nothing` for an index outside the vector as it is now.
+abbrev pub iterate_at : ℕ → ℕ → ℕ → List Cell → Outcome
+iterate_at m n i h = cond (inside n i)
+  (elim (element h m i) [ | ok x ↦ ok (tuple (vcons x (vcons (int ((i + 1) % 2 ^ 64)) vnil))) | thrown e ↦ thrown e ])
+  (ok nothing)
+
+-- `iterate(a)` and `iterate(a, i)` for an `Int` state; another state is refused.
+abbrev pub iterate_from : ℕ → ℕ → List Value → List Cell → Outcome
+iterate_from m n [] h = iterate_at m n 1 h
+iterate_from m n (int i ∷ []) h = iterate_at m n i h
+iterate_from m n ws h = thrown (refused 4703)
+
+-- An operation of one argument, the vector.
+abbrev pub alone : List Value → Value → Outcome
+alone [] x = ok x
+alone (w ∷ ws) x = thrown (refused 4703)
+
+-- Operation `o` on the vector `v` and the arguments after it, `ws`.
+abbrev pub vector_op : ℕ → Value → ℕ → ℕ → ℕ → List Value → List Cell → Outcome × List Cell
+vector_op o v c m n ws h =
+  cond (ops.is_getindex o) (get_at v m n ws h, h)
+    (cond (ops.is_iterate o) (iterate_from m n ws h, h)
+      (cond (ops.is_length o || ops.is_lastindex o) (alone ws (int n), h)
+        (cond (ops.is_firstindex o) (alone ws (int 1), h)
+          (cond (ops.is_setindex o) (set_at v m n ws h)
+            (cond (ops.is_push o) (push v c m n ws h)
+              (cond (ops.is_pop o) (elim ws [ | [] ↦ pop c m n h | w ∷ rest ↦ (thrown (refused 4703), h) ])
+                (thrown (refused 4704), h)))))))
+
+-- A call that `handles` says is here.
+abbrev pub call : ℕ → List Value → List Cell → Outcome × List Cell
+call o [] h = (thrown (refused 4704), h)
+call o (ref d c k ∷ ws) h = cond (eqb d builtins-VECTOR_ANY)
+  (elim (parts h c) [ | some p ↦ vector_op o (ref d c k) c p.0 p.1 ws h | none ↦ (thrown (refused 4702), h) ])
+  (thrown (refused 4704), h)
+call o (v ∷ ws) h = cond (ops.is_getindex o && any_type v) (new_vector ws h) (thrown (refused 4704), h)
+
+-- ---- An error's report
+
+-- An error as its report reads it: a `BoundsError` on a vector describes it by the size it has when the
+-- report is written, not when it was thrown (`4-element Vector{Any}`); any other error is as it is.
+abbrev pub told : List Cell → Exception → Exception
+told h (bounds_error (ref d c k) ws) = elim (parts h c) [
+  | some p ↦ bounds_error (instance d (print_int p.1 ++ bytes "-element " ++ k) nothing) ws
+  | none ↦ bounds_error (ref d c k) ws
+]
+told h e = e

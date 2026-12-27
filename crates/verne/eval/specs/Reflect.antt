@@ -20,13 +20,13 @@ use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, get_or, length, take, drop
 from Rattle.facts.specs.Lemmas.State use map_step
-from Rattle.eval.specs.Process use Process, Global, UserModule, module_assign, assign, Defs, printed, set_defs, set_dh, Cell, process_dh, find, set_globals, set_kind, typed, type_case, type_error_of, type_held, assign_error
+from Rattle.eval.specs.Process use Process, Global, UserModule, module_assign, assign, Defs, printed, set_defs, set_dh, Cell, process_dh, object, memory, find, set_globals, set_kind, typed, type_case, type_error_of, type_held, assign_error
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 from Rattle.facts.specs.Lemmas.Reader use magnify
 from native.List use set
 from Rattle.types.specs.Show use show_type
 from Rattle.types.specs.Nodes use is_any, is_bottom
-from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, gsets-Verdict, Yes, No, GaveUp,
+from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-VECTOR_ANY, gsets-Verdict, Yes, No, GaveUp,
     gstore-GNode, Closed
 from Rattle.types.specs.GStore use put_g
 use Rattle.types.specs.GRefute as sr
@@ -41,6 +41,7 @@ use Rattle.eval.specs.Ops as ops
 use Rattle.eval.specs.Define as d
 use Rattle.eval.specs.Params as pm
 use Rattle.eval.specs.NamedTuples as nt
+use Rattle.eval.specs.Arrays as ar
 -- A name's position (`find_field`), a declaration's field names (`fields_of`) and an instance's fields
 -- (`fields_in`), moved to `NamedTuples.antt` (#2044), which reads them below this file.
 pub from Rattle.eval.specs.NamedTuples use find_field, fields_of, fields_in
@@ -492,7 +493,8 @@ call_defs n vs ds =
 -- Cell `c`'s field `k`, in heap `h`.
 abbrev pub cell_field : List Cell → ℕ → ℕ → Outcome
 cell_field h c k = elim (get_elem? h c) [
-  | some cl ↦ elim (get_elem? (Cell.fields cl) k) [ | some v ↦ ok v | none ↦ thrown unsupported ]
+  | some (object d n fs) ↦ elim (get_elem? fs k) [ | some v ↦ ok v | none ↦ thrown unsupported ]
+  | some (memory d xs) ↦ thrown unsupported
   | none ↦ thrown unsupported
 ]
 
@@ -539,7 +541,8 @@ abbrev pub setprop : Value → Value → Value → Defs → List Cell → Outcom
 setprop (ref d c n) (symbol x) v ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
   | some k ↦ elim (field_value ds d k v).0 [
       | ok w ↦ elim (get_elem? h c) [
-          | some cl ↦ (ok w, ((field_value ds d k v).1, set h c (record { decl = Cell.decl cl; name = Cell.name cl; fields = set (Cell.fields cl) k w })))
+          | some (object e m fs) ↦ (ok w, ((field_value ds d k v).1, set h c (object e m (set fs k w))))
+          | some (memory e xs) ↦ (thrown unsupported, ((field_value ds d k v).1, h))
           | none ↦ (thrown unsupported, ((field_value ds d k v).1, h))
         ]
       | thrown e ↦ (thrown e, ((field_value ds d k v).1, h))
@@ -618,17 +621,18 @@ circular n k = typ (ty_a 0) (n ++ bytes "(#= circular reference @-" ++ pt.print_
 -- A value with each mutable instance in it replaced by an immutable one of the same declaration, name
 -- and fields, read from its cell: Julia prints the two alike (`M(1)`), so `print_value` prints it. `up`
 -- holds the structs' instances and tuples it is inside, each a level, the innermost first; one met again
--- inside itself is `circular`. Running out of the fuel `f`, which every call spends, isn't supported.
+-- inside itself is `circular`. A vector's own printing isn't here yet (#2063): none. Running out of the fuel `f`, which every call spends, isn't supported.
 abbrev mutual
   pub materialize : ℕ → List Cell → List Value → Value → Option Value
   materialize zero h up v = none
   materialize (suc f) h up (ref d c n) = elim (levels_up (ref d c n) up 1) [
       | some k ↦ some (circular n k)
       | none ↦ elim (get_elem? h c) [
-          | some cl ↦ elim (materialize_all f h (ref d c n ∷ up) (Cell.fields cl)) [
+          | some (object e m fs) ↦ cond (eqb d builtins-VECTOR_ANY) none (elim (materialize_all f h (ref d c n ∷ up) fs) [
               | some ws ↦ some (instance d n (tuple (of_list ws)))
               | none ↦ none
-            ]
+            ])
+          | some (memory e xs) ↦ none
           | none ↦ none
         ]
     ]
@@ -730,6 +734,8 @@ print_args ds h vs = elim (cond (b.refs_in vs) (materialize_all print_fuel h [] 
 abbrev pub heap_args : List Decl → List Cell → List ℕ → List Value → Option (List Value)
 heap_args ds h n vs = cond (ops.is_println (b.op_of n) || ops.is_print (b.op_of n)) (print_args ds h vs) (some vs)
 
+-- A call on a vector, or that makes one (`Arrays.handles`, #2060), runs on the heap alone, before the rest.
+--
 -- A builtin in any state whose definitions and heap the lens `dh` sees (#864), whose Main bindings `gl`
 -- reads, whose user modules `gu` reads (#2353) and whose Base's own bindings `gb` reads (#2065): a call on a module (`Modules.is_module_call`, #2352) on
 -- those bindings, the state kept but for the global it assigns (`Modules.module_store`: the module's index,
@@ -741,7 +747,9 @@ heap_args ds h n vs = cond (ops.is_println (b.op_of n) || ops.is_print (b.op_of 
 -- operation, or the guard's refusal, before the builtin, #2044), with what it prints (`NamedTuples.printed`) written by `pr`. `run_builtin` (a process, `Process.module_assign` setting the global) and `eval`'s
 -- `named_call` (the tree evaluator's state) are its instances.
 abbrev pub run_builtin_at : {S : Type 0} → Lens S (Defs × List Cell) → (S → List Global) → (S → List UserModule) → (S → List Global) → (ℕ → List ℕ → Value → S → S) → (Bool × List ℕ × ℕ × Value → S → Outcome × S) → (List ℕ → S → S) → List ℕ → List Value → S → Outcome × S
-run_builtin_at dh gl gu gb wr ts pr n vs s = cond (b.proc_op (b.op_of n))
+run_builtin_at dh gl gu gb wr ts pr n vs s = cond (ar.handles (b.op_of n) vs)
+  (zoom dh (λ q. ((ar.call (b.op_of n) vs q.1).0, (q.0, (ar.call (b.op_of n) vs q.1).1))) s)
+  (cond (b.proc_op (b.op_of n))
   (cond (md.is_module_call (b.op_of n) vs)
     (elim (md.typed_target (b.op_of n) vs (gl s)) [
       | some a ↦ ts a s
@@ -752,7 +760,7 @@ run_builtin_at dh gl gu gb wr ts pr n vs s = cond (b.proc_op (b.op_of n))
     | some ws ↦ (nt.call_full (magnify dh (λ q. Defs.store q.0) s) (magnify dh (λ q. Defs.decls q.0) s) n ws,
         pr (nt.printed (magnify dh (λ q. Defs.store q.0) s) (magnify dh (λ q. Defs.decls q.0) s) n ws) s)
     | none ↦ (thrown unsupported, s)
-  ])
+  ]))
 
 -- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions and heap; any
 -- other on its values alone (`b.call_full`, `print`'s arguments read from the heap), with what it

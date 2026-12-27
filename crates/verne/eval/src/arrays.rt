@@ -1,0 +1,414 @@
+//! `Vector{Any}` (#2060, docs/design/arrays.md) on the heap's cells (`specs/Arrays.antt`): what Base's
+//! `array.jl`, `essentials.jl` and `abstractarray.jl` define for `Any[…]`, `length`, `a[i]`, `a[i] = x`,
+//! `push!`, `pop!` and `iterate`; any other builtin given a vector is refused.
+
+use base::print::print_int;
+use base::values::{Exception, Outcome, TyRef, Value};
+use crate::ops;
+use crate::process::Cell;
+use types::builtins::{COUNT, MEMORYREF_ANY, MEMORY_ANY, VECTOR_ANY};
+
+ghost { use Rattle.eval.specs.Arrays as ar };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+/// Whether a value holds a vector, itself or inside a tuple or an instance (`ar.has_vector`).
+fn has_vector(v: &Value) -> bool
+    ensures { result ≡ ar.has_vector v.now }
+{
+    match v {
+        Value::Tuple(xs) => vector_in(xs),
+        Value::Instance(_, _, t) => has_vector(t),
+        Value::Ref(d, _, _) => *d == VECTOR_ANY,
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`ar.vector_in`).
+fn vector_in(vs: &[Value]) -> bool
+    ensures { result ≡ ar.vector_in vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if has_vector(&vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether operation `o` takes a vector as it takes any value (`ar.keeps`).
+fn keeps(o: u64) -> bool
+    ensures { result ≡ ar.keeps o }
+{
+    ops::is_egal(o) | ops::is_not_egal(o) | ops::is_tuple(o) | ops::is_typeof(o) | ops::is_isa(o) | ops::is_typeassert(o)
+        | ops::is_print(o) | ops::is_println(o)
+}
+
+/// Whether a value is the type `Any` (`ar.any_type`).
+fn any_type(v: &Value) -> bool
+    ensures { result ≡ ar.any_type v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => *h as usize == COUNT,
+        _ => false,
+    }
+}
+
+/// Whether the first value is the type `Any` (`ar.first_any`).
+fn first_any(vs: &[Value]) -> bool
+    ensures { result ≡ ar.first_any vs.now }
+{
+    match vs.split_first() {
+        Some((v, _)) => any_type(v),
+        None => false,
+    }
+}
+
+/// Whether operation `o` on `vs` is a call that `call` answers or refuses (`ar.handles`).
+pub fn handles(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ ar.handles o vs.now }
+{
+    if ops::is_getindex(o) {
+        if first_any(vs) {
+            return true;
+        }
+    }
+    if ops::is_push(o) | ops::is_pop(o) {
+        return true;
+    }
+    if keeps(o) {
+        return false;
+    }
+    vector_in(vs)
+}
+
+/// The value of the `MemoryRef` to memory cell `m`'s first element (`ar.ref_to`).
+fn ref_to(m: u32) -> Value
+    ensures { result ≡ ar.ref_to m }
+{
+    let mut xs: Vec<Value> = Vec::new();
+    xs.push(Value::Int(1));
+    xs.push(Value::Ref(MEMORY_ANY, m, Box::new(b"Memory{Any}".to_vec())));
+    Value::Instance(MEMORYREF_ANY, Box::new(b"MemoryRef{Any}".to_vec()), Box::new(Value::Tuple(xs)))
+}
+
+/// A vector's cell, its `n` elements in memory cell `m` (`ar.vector_cell`).
+fn vector_cell(m: u32, n: u64) -> Cell
+    ensures { result ≡ ar.vector_cell m n }
+{
+    let mut size: Vec<Value> = Vec::new();
+    size.push(Value::Int(n));
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(ref_to(m));
+    fs.push(Value::Tuple(size));
+    Cell::Object(VECTOR_ANY, b"Vector{Any}".to_vec(), fs)
+}
+
+/// The memory's cell a vector's first field names (`ar.mem_of`).
+fn mem_of(v: &Value) -> Option<u32>
+    ensures { result ≡ ar.mem_of v.now }
+{
+    if let Value::Instance(_, _, t) = v {
+        if let Value::Tuple(xs) = t.as_ref() {
+            if xs.len() == 2 {
+                if let (Value::Int(_), Value::Ref(_, m, _)) = (&xs[0], &xs[1]) {
+                    return Some(*m);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The size a vector's second field holds (`ar.size_of`).
+fn size_of(v: &Value) -> Option<u64>
+    ensures { result ≡ ar.size_of v.now }
+{
+    if let Value::Tuple(xs) = v {
+        if xs.len() == 1 {
+            if let Value::Int(n) = &xs[0] {
+                return Some(*n);
+            }
+        }
+    }
+    None
+}
+
+/// Vector cell `c`'s memory's cell and its size (`ar.parts`).
+fn parts(h: &[Cell], c: u32) -> Option<(u32, u64)>
+    ensures { result ≡ ar.parts h.now c }
+{
+    if (c as usize) >= h.len() {
+        return None;
+    }
+    if let Cell::Object(_, _, fs) = &h[c as usize] {
+        if fs.len() == 2 {
+            if let Some(m) = mem_of(&fs[0]) {
+                if let Some(n) = size_of(&fs[1]) {
+                    return Some((m, n));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether memory cell `m` is one, and its elements.
+fn slots(h: &[Cell], m: u32) -> Option<&[Option<Value>]>
+    ensures { result ≡ ar.slots h.now m }
+{
+    if (m as usize) < h.len() {
+        if let Cell::Memory(_, xs) = &h[m as usize] {
+            return Some(xs);
+        }
+    }
+    None
+}
+
+/// A new vector of `xs` (`ar.new_vector`).
+pub fn new_vector(xs: &[Value], h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (ar.new_vector xs.now h.old).0 }
+    ensures heap { h.new ≡ (ar.new_vector xs.now h.old).1 }
+{
+    let m = h.len();
+    if m >= 4294967295 {
+        return Outcome::Thrown(Exception::Refused(4700));
+    }
+    let mut ys: Vec<Option<Value>> = Vec::new();
+    for x in xs {
+        ys.push(Some(x.clone()));
+    }
+    h.push(Cell::Memory(MEMORY_ANY, ys));
+    h.push(vector_cell(m as u32, xs.len() as u64));
+    Outcome::Ok(Value::Ref(VECTOR_ANY, m as u32 + 1, Box::new(b"Vector{Any}".to_vec())))
+}
+
+/// Element `i`, from 1, of memory cell `m` (`ar.element`).
+fn element(h: &[Cell], m: u32, i: u64) -> Outcome
+    ensures { result ≡ ar.element h.now m i }
+{
+    let Some(xs) = slots(h, m) else {
+        return Outcome::Thrown(Exception::Refused(4702));
+    };
+    let k = i.saturating_sub(1) as usize;
+    if k >= xs.len() {
+        return Outcome::Thrown(Exception::Refused(4702));
+    }
+    match &xs[k] {
+        Some(x) => Outcome::Ok(x.clone()),
+        None => Outcome::Thrown(Exception::Refused(4701)),
+    }
+}
+
+/// Whether index `i` is one of `n` elements' (`ar.inside`).
+fn inside(n: u64, i: u64) -> bool
+    ensures { result ≡ ar.inside n i }
+{
+    (1 <= i) & (i <= n)
+}
+
+/// `BoundsError` at index `i` of the vector `v`.
+fn out_of_bounds(v: &Value, i: u64) -> Outcome
+    ensures { result ≡ thrown (bounds_error v.now (int i ∷ [])) }
+{
+    let mut at: Vec<Value> = Vec::new();
+    at.push(Value::Int(i));
+    Outcome::Thrown(Exception::BoundsError(v.clone(), at))
+}
+
+/// `a[i]` (`ar.get_at`).
+fn get_at(v: &Value, m: u32, n: u64, ws: &[Value], h: &[Cell]) -> Outcome
+    ensures { result ≡ ar.get_at v.now m n ws.now h.now }
+{
+    if ws.len() == 1 {
+        if let Value::Int(i) = &ws[0] {
+            return if inside(n, *i) { element(h, m, *i) } else { out_of_bounds(v, *i) };
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4703))
+}
+
+/// `a[i] = x` (`ar.set_at`).
+fn set_at(v: &Value, m: u32, n: u64, ws: &[Value], h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (ar.set_at v.now m n ws.now h.old).0 }
+    ensures heap { h.new ≡ (ar.set_at v.now m n ws.now h.old).1 }
+{
+    if ws.len() == 2 {
+        if let Value::Int(i) = &ws[1] {
+            if !inside(n, *i) {
+                return out_of_bounds(v, *i);
+            }
+            if (m as usize) < h.len() {
+                if let Cell::Memory(_, xs) = &mut h[m as usize] {
+                    let k = i.saturating_sub(1) as usize;
+                    if k < xs.len() {
+                        xs[k] = Some(ws[0].clone());
+                    }
+                    return Outcome::Ok(v.clone());
+                }
+            }
+            return Outcome::Thrown(Exception::Refused(4702));
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4703))
+}
+
+/// Vector cell `c` set to `n` elements in memory cell `m`.
+fn put_vector(h: &mut Vec<Cell>, c: u32, m: u32, n: u64)
+    ensures { h.new ≡ set h.old c (ar.vector_cell m n) }
+{
+    if (c as usize) < h.len() {
+        h[c as usize] = vector_cell(m, n);
+    }
+}
+
+/// `push!(a, x...)` (`ar.push`).
+fn push(v: &Value, c: u32, m: u32, n: u64, ws: &[Value], h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (ar.push v.now c m n ws.now h.old).0 }
+    ensures heap { h.new ≡ (ar.push v.now c m n ws.now h.old).1 }
+{
+    if (m as usize) >= h.len() {
+        return Outcome::Thrown(Exception::Refused(4702));
+    }
+    let Cell::Memory(_, xs) = &mut h[m as usize] else {
+        return Outcome::Thrown(Exception::Refused(4702));
+    };
+    for w in ws {
+        xs.push(Some(w.clone()));
+    }
+    put_vector(h, c, m, n.wrapping_add(ws.len() as u64));
+    Outcome::Ok(v.clone())
+}
+
+/// `pop!(a)` (`ar.pop`).
+fn pop(c: u32, m: u32, n: u64, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (ar.pop c m n h.old).0 }
+    ensures heap { h.new ≡ (ar.pop c m n h.old).1 }
+{
+    if n == 0 {
+        return Outcome::Thrown(Exception::ArgumentError(b"array must be non-empty".to_vec()));
+    }
+    let x = match element(h, m, n) {
+        Outcome::Ok(x) => x,
+        Outcome::Thrown(e) => return Outcome::Thrown(e),
+    };
+    if (m as usize) >= h.len() {
+        return Outcome::Thrown(Exception::Refused(4702));
+    }
+    let Cell::Memory(_, xs) = &mut h[m as usize] else {
+        return Outcome::Thrown(Exception::Refused(4702));
+    };
+    xs.truncate((n - 1) as usize);
+    put_vector(h, c, m, n - 1);
+    Outcome::Ok(x)
+}
+
+/// `iterate(a, i)` (`ar.iterate_at`).
+fn iterate_at(m: u32, n: u64, i: u64, h: &[Cell]) -> Outcome
+    ensures { result ≡ ar.iterate_at m n i h.now }
+{
+    if !inside(n, i) {
+        return Outcome::Ok(Value::Nothing);
+    }
+    match element(h, m, i) {
+        Outcome::Ok(x) => {
+            let mut xs: Vec<Value> = Vec::new();
+            xs.push(x);
+            xs.push(Value::Int(i.wrapping_add(1)));
+            Outcome::Ok(Value::Tuple(xs))
+        }
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `iterate(a)` or `iterate(a, i)` (`ar.iterate_from`).
+fn iterate_from(m: u32, n: u64, ws: &[Value], h: &[Cell]) -> Outcome
+    ensures { result ≡ ar.iterate_from m n ws.now h.now }
+{
+    if ws.len() == 0 {
+        return iterate_at(m, n, 1, h);
+    }
+    if ws.len() == 1 {
+        if let Value::Int(i) = &ws[0] {
+            return iterate_at(m, n, *i, h);
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4703))
+}
+
+/// An operation of the vector alone (`ar.alone`).
+fn alone(ws: &[Value], x: u64) -> Outcome
+    ensures { result ≡ ar.alone ws.now (int x) }
+{
+    if ws.len() == 0 { Outcome::Ok(Value::Int(x)) } else { Outcome::Thrown(Exception::Refused(4703)) }
+}
+
+/// Operation `o` on the vector `v` (`ar.vector_op`).
+fn vector_op(o: u64, v: &Value, c: u32, m: u32, n: u64, ws: &[Value], h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (ar.vector_op o v.now c m n ws.now h.old).0 }
+    ensures heap { h.new ≡ (ar.vector_op o v.now c m n ws.now h.old).1 }
+{
+    if ops::is_getindex(o) {
+        return get_at(v, m, n, ws, h);
+    }
+    if ops::is_iterate(o) {
+        return iterate_from(m, n, ws, h);
+    }
+    if ops::is_length(o) | ops::is_lastindex(o) {
+        return alone(ws, n);
+    }
+    if ops::is_firstindex(o) {
+        return alone(ws, 1);
+    }
+    if ops::is_setindex(o) {
+        return set_at(v, m, n, ws, h);
+    }
+    if ops::is_push(o) {
+        return push(v, c, m, n, ws, h);
+    }
+    if ops::is_pop(o) {
+        return if ws.len() == 0 { pop(c, m, n, h) } else { Outcome::Thrown(Exception::Refused(4703)) };
+    }
+    Outcome::Thrown(Exception::Refused(4704))
+}
+
+/// A call that `handles` says is here (`ar.call`).
+pub fn call(o: u64, vs: &[Value], h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (ar.call o vs.now h.old).0 }
+    ensures heap { h.new ≡ (ar.call o vs.now h.old).1 }
+{
+    let Some((v, ws)) = vs.split_first() else {
+        return Outcome::Thrown(Exception::Refused(4704));
+    };
+    if let Value::Ref(d, c, _) = v {
+        if *d == VECTOR_ANY {
+            return match parts(h, *c) {
+                Some((m, n)) => vector_op(o, v, *c, m, n, ws, h),
+                None => Outcome::Thrown(Exception::Refused(4702)),
+            };
+        }
+        return Outcome::Thrown(Exception::Refused(4704));
+    }
+    if ops::is_getindex(o) & any_type(v) { new_vector(ws, h) } else { Outcome::Thrown(Exception::Refused(4704)) }
+}
+
+/// An error as its report reads it (`ar.told`): a `BoundsError` on a vector names the size it has now.
+pub fn told(h: &[Cell], e: Exception) -> Exception
+    ensures { result ≡ ar.told h.now e }
+{
+    match e {
+        Exception::BoundsError(Value::Ref(d, c, k), ws) => match parts(h, c) {
+            Some((_, n)) => {
+                let mut s: Vec<u8> = Vec::new();
+                print_int(&mut s, n);
+                s.extend_from_slice(b"-element ");
+                s.extend_from_slice(&k);
+                Exception::BoundsError(Value::Instance(d, Box::new(s), Box::new(Value::Nothing)), ws)
+            }
+            None => Exception::BoundsError(Value::Ref(d, c, k), ws),
+        },
+        other => other,
+    }
+}
