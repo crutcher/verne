@@ -169,6 +169,18 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 | `after_m-after_m`, `quiet_m-after`, `quiet_m-quiet`, `run_from_with-quiet`, `step_with-quiet` | A machine is its events before its quiet self (`quiet_m`), so the recursion from it is the recursion from the quiet machine with those events in front: why it can hand each step's events to a binding and go on. |
 | `Told`, `told-start`, `told-on`, `told-end` | A run part-way through a binding: the binding has heard what the rest leaves out (`run_from_to`'s loop invariant), from the start, through each step, to the end. |
 
+## Exported lemmas (`lemmas/Shortcut.antt`, #2703)
+
+Replacing a stretch of a machine run by its proved result: `Rattle.eval.specs.Lemmas.Shortcut`. Nothing in
+the evaluator uses it yet.
+
+| Name | Says |
+|---|---|
+| `Shortcuts`, `Silent`, `Sound` | A shortcut gives, from a state, a number of turns and the state after them. It is sound when that number is positive and the machine makes these turns by itself, with no request to serve and no event in the trace at any of them. The state includes the fuel, exactly. |
+| `listen_by`, `drive` | `s_listen_with`, taking a shortcut wherever there is one and enough turns are left for it, and one ordinary turn otherwise. |
+| `listen_by-agrees` | With sound shortcuts, `listen_by` is `s_listen_with`: for every number of turns, every state and every binding, the same pause or result, trace included, and the same state of the binding. |
+| `lap`, `lap-sound`, `lap-agrees` | An example: a loop of two jumps, one lap skipped at once. With one turn left it makes the first jump and pauses there. |
+
 ## Exported lemmas (`lemmas/AgreeX.antt`, #1692)
 
 The roots over `XCode`: `Rattle.eval.specs.Lemmas.AgreeX`. So `lower-refines` chains into `embed` (RFC 13).
