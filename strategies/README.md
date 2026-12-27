@@ -6,7 +6,7 @@ prover is doing), an example from this repository, and what to try when it doesn
 
 This is the layer above the other documents:
 - [docs/PITFALLS.md](../docs/PITFALLS.md) lists mistakes that cost a cycle;
-- the `verne` skill's "Proof patterns" (`.claude/skills/verne/SKILL.md`) lists idioms, the syntax of a move;
+- the `verne` skill's proof idioms (`.claude/skills/verne/references/proofs.md`) list idioms, the syntax of a move;
 - these pages say **which move to make, and in what order**.
 
 Where a page needs an idiom or a pitfall, it links to it rather than repeating it.
