@@ -57,12 +57,16 @@ export function mutual(job:Job,hidden:Term):Term{
                 const k=table!.get(head(x.t))
                 if(!k)stop("no companion "+key)
                 const child=x
-                // The public wrapper can put the recursive input before
-                // its accumulator. Insert the child back in that slot.
-                const slot=job.args.indexOf(subject)
-                return {...atom("smaller",fn(rest.map(a=>a.t),parts(signature(k).type).out)),recur:args=>{
+                // Each companion has its own parameters. The type and value
+                // cases need not take the same number, as in can_be_made.
+                const sig=parts(signature(k).type), ts=sig.ts.slice()
+                const caller=job.args.indexOf(subject)
+                const slot=caller<0?(single?prefix.length:ts.length-1):caller+ts.length-job.args.length
+                if(slot<0||head(ts[slot])!=head(child.t))stop("unknown recursive argument")
+                ts.splice(slot,1)
+                return {...atom("smaller",fn(ts.slice(prefix.length),sig.out)),recur:args=>{
                     const xs=[...prefix,...args]
-                    xs.splice(single?prefix.length:slot<0?xs.length:slot,0,child)
+                    xs.splice(slot,0,child)
                     return app(atom(k,signature(k).type),...xs)
                 }}
             }

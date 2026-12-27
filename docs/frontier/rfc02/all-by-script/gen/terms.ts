@@ -68,7 +68,7 @@ export function capture(t:T,b:Term,v:Term):Term {
             return atom("$capture"+args.indexOf(x),x.t)
         }
         if(x.body||x.recur||!(getters.has(x.key)||packs.has(x.key)||builtins.has(x.key)||x.key.startsWith("S.lit ")||
-            x.key.startsWith('"julia.')&&!x.key.includes(".@")||['"std.Bool.not"','"std.Bool.◌||◌"','"std.Bool.◌&&◌"'].includes(x.key)))stop("open function at "+x.key)
+            x.key.startsWith('"julia.')&&!x.key.includes(".@")||['S.pair','S.fst','S.snd','"std.Bool.not"','"std.Bool.◌||◌"','"std.Bool.◌&&◌"'].includes(x.key)))stop("open function at "+x.key)
         return {...x,args:x.args.map(walk)}
     }
     const template=walk(b)
@@ -132,6 +132,8 @@ export function specification(job:Job){
         if(x.key=="S.nil")return "[]"
         if(x.key.startsWith("S.lit "))return x.key.slice(6)
         if(x.key=="S.just")return x.args.length?"(Some "+arg(x.args[0])+")":"Some"
+        if(x.key=="S.pair")return "("+x.args.map(arg).join(", ")+")"
+        if(x.key=="S.fst"||x.key=="S.snd")return "("+arg(x.args[0])+")"+(x.key=="S.fst"?".0":".1")
         if(x.key=="S.cons")return "("+arg(x.args[0])+" ∷ "+arg(x.args[1])+")"
         if(x.key=='"std.Bool.not"')return "(not "+arg(x.args[0])+")"
         if(x.key=='"std.Bool.◌||◌"'||x.key=='"std.Bool.◌&&◌"')return "("+arg(x.args[0])+" "+tail(x.key).slice(1,-1)+" "+arg(x.args[1])+")"

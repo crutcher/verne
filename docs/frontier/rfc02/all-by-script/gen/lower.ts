@@ -74,12 +74,12 @@ export class Lower {
         return {...atom("IH",t),recur:rest=>{
             const args=this.job.args.slice()
             const i=args.indexOf(subject)
-            if(i<0||trail.length!=rest.length||trail.some(y=>!args.includes(y))||
+            if(i<0||this.job.k==j("TypeRows.names_own")&&i==1||trail.length!=rest.length||trail.some(y=>!args.includes(y))||
                 !this.job.act&&show(folded.t)!=show(this.job.result)){
                 // Inline short inner eliminations. An unknown tail still
                 // refuses, even when the outer recursion has fuel left.
                 const n=folded.unroll??0
-                if(n>=(["Choice.straight","Choice.topmost","Choice.is_noted"].map(j).includes(this.job.k)?2:1)||this.job.k==j("Choice.given_as")&&head(folded.t)!=list||!this.job.k.startsWith('"julia.Choice.'))stop("local recursion")
+                if(this.job.k==j("TypeRows.names_own")?n>=2:n>=(["Choice.straight","Choice.topmost","Choice.is_noted"].map(j).includes(this.job.k)?2:1)||!this.job.k.startsWith('"julia.Choice.'))stop("local recursion")
                 return {...folded,unroll:n+1,args:[...folded.args.slice(0,-trail.length-1),x,...rest]}
             }
             args[i]=x
@@ -130,7 +130,7 @@ export class Lower {
             const arms:string[]=[]
             for(const [i,c] of cs.entries()){
                 if(!this.allow(this.job.k,c.key))continue
-                if(this.job.id=="Choice_below_by_every"&&!["named","every","bottom","only","type"].includes(tail(c.key)))continue
+                if(this.job.id=="Choice_below_by_every"&&!["named","every","bottom","only","type","var","union"].includes(tail(c.key)))continue
                 // Only the one-index form is enabled at this frontier.
                 if(this.job.k==j("TypeRows.fieldtype_row")&&d==list&&subject!=this.job.args[2]&&variant(c.key)=="Cons")continue
                 const ts=fields(c,p).raw
@@ -140,9 +140,14 @@ export class Lower {
                 const pos=this.job.args.indexOf(subject)
                 const split=pos>=0&&((c.key==j("State.every")&&this.job.k==j("Written.written_ty"))||
                     (d==opType&&[j("Intrinsics.intrinsic"),j("Calls.run_intrinsic")].includes(this.job.k))||
+                    (pos==0&&this.job.k==j("Memory.egal"))||
+                    (pos==1&&["Memory_egal_bits","Memory_egal_ref"].includes(this.job.id))||
                     (pos==0&&d==j("Names.Builtin")&&this.job.k==j("Calls.builtin"))||
-                    (pos==0&&d==j("Names.Foreign")&&this.job.k==j("Calls.foreign"))||
+                    (pos==0&&d==j("Names.Foreign")&&[j("Calls.foreign"),j("Outside.outside")].includes(this.job.k))||
                     (pos==4&&this.job.k==j("Choice.below_by"))||
+                    (pos==4&&this.job.k==j("TypeRows.fieldtype_in"))||
+                    (pos==4&&this.job.k==j("TypeRows.can_be_made"))||
+                    (pos==2&&this.job.k==j("TypeRows.within_all")&&c.key==j("State.every"))||
                     (pos==3&&this.job.id=="Choice_below_by_every")||
                     (pos==1&&c.key==j("State.struct")&&this.job.k==j("TypeRows.fieldtype_row")))
                 const body=this.branch(()=>{
@@ -203,11 +208,17 @@ export class Lower {
         if(++this.branches>12000)stop("large decision tree")
         const {key:b,args:a,t}=x
         if(x.recur)return this.emit(x.recur(a),e,k)
+        // The byte reader implements contiguous reads only. The compound
+        // and write paths still need proofs about shifts and slicing.
+        if(b==j("Bytes.shifted")&&this.job.id=="Memory_gather_members")stop("compound read")
+        if(b==j("Bytes.cut")&&this.job.id.startsWith("Memory_scatter"))stop("compound write")
+        if(b==j("Outside.outside")&&!["Calls_foreign_jl_fs_write","Calls_foreign_jl_symbol_n"].includes(this.job.id))stop("foreign fallback")
+        if(this.job.id=="Outside_outside_jl_fs_write"&&b==j("Runtime.runtime"))stop("write arguments")
         if(b==j("Intrinsics.two_values")&&builtins.has(a[0].key)&&!operations.includes(tail(builtins.get(a[0].key)!)))stop("not a binary selector")
         if(b==j("Intrinsics.one_value")&&builtins.has(a[0].key)&&!unary.includes(tail(builtins.get(a[0].key)!)))stop("not a unary selector")
         if(b==j("Bits.fits_quotient")||b==j("Bits.fits_checked"))return this.emit(open(b,x.params,a),e,k)
         if(b.startsWith("digits::"))return this.values(a,vs=>k(b+"("+vs.join(", ")+")?"))
-        if(b=='"text.TextBytes.bytes"'&&/^(Code_|Calls_foreign|TypeRows_subtype_row|TypeRows_THE|Tasks_|Rows_type_error)/.test(this.job.id))return k(literal(a[0]))
+        if(b=='"text.TextBytes.bytes"'&&/^(Code_|Calls_foreign|Fields_scope_index|Fields_datatype_field|Fields_type_field|TypeRows_subtype_row|TypeRows_THE|Tasks_|Rows_type_error)/.test(this.job.id))return k(literal(a[0]))
         if(b.startsWith("$")||b.startsWith("S.lit "))return this.value(x,v=>k(clone(v,t)))
         if(b=='"std.Bool.cond"')return this.value(a[0],v=>{
             const first=this.branch(()=>this.emit(a[1],e,k)), second=this.branch(()=>this.emit(a[2],e,k))
@@ -222,7 +233,7 @@ export class Lower {
         if(b==perform)return this.emit(a[1],{me:a[0],s:a[2]},k)
         if(b.startsWith('"julia.')&&t==nat&&!a.length&&raw.get(b)?.startsWith("\\nat "))return this.emit(open(b),e,k)
         if(b=="X.tabulateList"||b=="X.tabulateTy"||b.includes(".@")&&raw.get(b)?.includes(".rec_below"))return this.emit(mutual(this.job,x),e,k)
-        if(b.includes(".@where.")||b==j("Choice.and_then")&&[j("Choice.both_ways"),j("Choice.in_bounds"),j("Choice.below_bound")].includes(this.job.k))return this.emit(open(b,x.params,a),e,k)
+        if(b.includes(".@where.")||b==j("Choice.and_then")&&[j("Choice.both_ways"),j("Choice.closing"),j("Choice.in_bounds"),j("Choice.below_bound")].includes(this.job.k))return this.emit(open(b,x.params,a),e,k)
         if(this.job.id=="Choice_below_by_type"&&b==j("Choice.below_every"))stop("type binder")
         if(b==j("Choice.ask"))return this.values(a,([n,d])=>k("Rc::new(JChoice_Ask { patience: "+n+", defs: "+d+".clone() })"))
         if(getters.has(b)&&a[0].t==judge){
@@ -247,15 +258,16 @@ export class Lower {
                     this.emit(app(record.args[slot],...a.slice(1)),e,k)
             })
         }
-        if([j("Orders.one_order"),j("Globals.named_in"),j("Globals.of_binding"),j("Code.is"),j("Specific.decide"),j("Intrinsics.changed"),j("TypeRows.need_type"),j("Lists.if_some"),j("Lists.then_some"),j("Rows.with_count"),j("Calls.well_typed"),j("Calls.value"),j("Verbs.◌>>◌"),j("Verbs.change")].includes(b))
+        if([j("Fields.is"),j("Orders.one_order"),j("Globals.named_in"),j("Globals.of_binding"),j("Code.is"),j("Specific.decide"),j("Intrinsics.changed"),j("TypeRows.need_type"),j("Lists.if_some"),j("Lists.then_some"),j("Rows.with_count"),j("Calls.well_typed"),j("Calls.value"),j("Verbs.◌>>◌"),j("Verbs.change")].includes(b))
             return this.emit(open(b,x.params,a),e,k)
         if(e)return this.action(x,e,k)
         if(b=="X.tuple0")return k("()")
-        // A false right argument alone settles a conjunction.
-        if(this.job.k==j("TypeRows.applied")&&b=='"std.Bool.◌&&◌"')
-            return this.value(a[1],v=>"if "+v+" { return None; }\n"+k("false"))
+        // A false left argument alone settles a conjunction.
+        if(this.job.k==j("TypeRows.applied_later")&&b=='"std.Bool.◌&&◌"')
+            return this.value(a[0],v=>"if "+v+" { return None; }\n"+k("false"))
         if(this.job.k==j("TypeRows.is_whole")&&b=='"std.Bool.◌&&◌"')
             return this.value(a[0],v=>"if "+v+" { return None; }\n"+k("false"))
+        if(this.job.k==j("TypeRows.comes_before")&&b=='"std.Bool.◌&&◌"')return this.value(a[0],v=>"if "+v+" { return None; }\n"+k("false"))
         if(this.job.k==j("Layout.lay")&&b=='"std.Bool.◌&&◌"')
             return this.value(a[0],v=>"if "+v+" {\n"+indent(this.branch(()=>this.emit(a[1],e,k)))+"\n} else {\n"+indent(k("false"))+"\n}")
         if(b=="S.modN"&&a[1].key=="S.powN"&&a[1].args[0].key=="S.lit 2")
@@ -265,7 +277,7 @@ export class Lower {
         if(b=='"std.Bool.not"')return this.value(a[0],v=>k("!"+v))
         if(b=="S.succ"||b=="S.addN"||b=="S.mulN")return this.values(a,([l,r])=>
             k(l+(b=="S.mulN"?".checked_mul(":".checked_add(")+(r??"1")+")?"))
-        if(this.job.k==j("Intrinsics.on_two")){
+        if(this.job.k==j("Intrinsics.on_two")||this.job.k==j("Outside.outside")||this.job.k==j("Bytes.shifted")||this.job.k==j("Bytes.cut")){
             const power=b=="S.subN"&&a[1].key=="S.lit 1"?a[0]:x
             if(power.key=="S.powN"&&power.args[0].key=="S.lit 2")
                 return this.value(power.args[1],v=>k("digits::power_minus_"+(power==x?"0":"1")+"("+v+")?"))
@@ -321,6 +333,12 @@ export class Lower {
             })
             return this.emit(app(p.args[i],...args,e.s),undefined,k)
         }
+        // The handler sees the result (including exceptions) and the new state.
+        if(b==j("Verbs.on_end")){
+            const result=call(perform,[e.me,a[0],e.s],[a[0].t[1]])
+            return this.value(result,v=>this.emit(app(a[1],project(result,0,result.t[1])),
+                {me:e.me,s:project(result,1,state)},k))
+        }
         if(b==j("Verbs.◌>>=◌")){
             if(a[0].key==j("Verbs.definitions"))return this.emit(app(a[1],app(atom(at(state,"defs"),fn([state],j("State.Defs"))),e.s)),e,k)
             if(builtins.get(a[0].key)==j("Verbs.give"))return this.emit(app(a[1],a[0].args[0]),e,k)
@@ -358,7 +376,7 @@ export class Lower {
             })
             code="match "+argName(job.args[i])+".as_ref() {\n"+indent(arms.join("\n")+"\n_ => return None,")+"\n}"
         }else code=write(job.args)
-        if(["Choice_below_open","Choice_below_arms","Choice_below_every","Choice_below_by_every"].includes(job.id))
+        if(["Choice_below_each","Choice_below_by_every_var","TypeRows_can_be_made_named","TypeRows_within_all_every","TypeRows_fieldtype_in_named","Choice_below_open","Choice_below_arms","Choice_below_every","Choice_below_by_every"].includes(job.id))
             code=code.replace(/return Some\((\w+\(depth - 1, [^\n]+\))\?\);/g,"return $1;")
         const guard=this.rec?"if depth == 0 { return None; }\n":""
         return [sig,contract,"{",indent(guard+code),"}"].join("\n")

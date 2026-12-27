@@ -91,7 +91,7 @@ agreement proof.
 
 For the specific representation generated for Julia, call
 `prefix::interrupted` on the returned state when the answer is absent.
-It looks at just the option tag of the seventh field. The proof
+It looks at just the option tag of the tenth field. The proof
 [missing](../gen/Talk.antt) identifies this with the flag of
 `State.over`. It supplies a reason and the same Report for this case,
 including at zero fuel. An ending may exist that cannot be displayed.

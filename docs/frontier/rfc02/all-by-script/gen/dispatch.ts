@@ -41,6 +41,7 @@ export const selected=`
 _apply_iterate _call_in_world_total _equiv_typedef _import _setsuper
 _svec_len _svec_ref _task _using
 apply_type bitsizeof current_scope donotdelete egal
+bitcast jl_fs_write jl_symbol_n
 fieldtype finalizer getfield has_free_typevars ifelse
 invoke_in_world invokelatest isa isdefined
 memoryrefoffset nfields subtype svec task_result_type

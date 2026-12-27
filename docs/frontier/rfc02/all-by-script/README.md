@@ -92,7 +92,9 @@ nice -n 19 bazel build --jobs=3 //docs/frontier/rfc02/all-by-script/...
   [transcribe](../transcribe). The list heap has linear lookup. The
   [map workers](trees/src/lib.rt) specify `Maps.get` and `Maps.put`
   directly. [Storage](storage/src/lib.rt) checks cell reads, writes
-  and allocation against `Verbs.perform`. Sharing through `Rc` leaves
+  and allocation against `Verbs.perform`. The heap test checks that a new
+  object starts without a published address.
+  Publishing the same address twice spends space only once. Sharing through `Rc` leaves
   the model unchanged.
 * [Terms](gen/terms.ts) specializes polymorphic calls, closed functions,
   captured variables and literals. A lifted function's name depends on
@@ -101,7 +103,7 @@ nice -n 19 bazel build --jobs=3 //docs/frontier/rfc02/all-by-script/...
   table projections into calls on smaller inputs. [Lower](gen/lower.ts)
   turns eliminators into matches and continuations into sequences of
   calls. It reduces known actions against the actual core of `perform`
-  and uses the [bind law](storage/specs/Lib.antt) to sequence unknown
+  and uses the [bind and completion laws](storage/specs/Lib.antt) to sequence unknown
   results. The successful arm of each contract names the original
   function. A checked depth argument supplies a decreasing measure.
 * The public primitive entries are `Calls_builtin` and `Calls_foreign`
@@ -118,6 +120,15 @@ nice -n 19 bazel build --jobs=3 //docs/frontier/rfc02/all-by-script/...
   the remaining closed signatures, dropping workers over 160 lines,
   known proof failures and callers left with no success branch.
   These extra crates let us check pieces before their callers work.
+* The [joined loop](../joined) also exercises the cases where a
+  worker declines. Its traces led to inlining the continuation in
+  `Choice.closing`, handling short bound lists in `Choice.joined`,
+  following the mutual helpers in `TypeRows.field_made`, checking
+  parameter names in `TypeRows.applied_later`, and preparing C arguments
+  in `Step.c_arguments`. Each is still partial. For example, the short
+  scan for a binder's own name can decline on a third parameter.
+  The generator also handles some bit casts and contiguous byte reads
+  for write requests. A completed worker still owes the same equality.
 
 ## Limits
 

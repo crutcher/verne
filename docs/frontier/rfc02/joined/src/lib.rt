@@ -1,0 +1,224 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! Execute one prefix with two representations. The evaluator gets the
+//! original input of a refused move. No speculative state escapes.
+use std::rc::Rc;
+use core::marker::Model;
+use data::{JRows_Judge, JState_Defs, JState_Input, JState_State, JState_Task};
+use one::{Code, V};
+use outbound::{encode_input, number, pair};
+
+ghost { use basis.Prefix as P };
+ghost { use codec.Tree as E };
+
+#[derive(Drop)]
+pub enum Cursor {
+    Fast(Rc<JState_State>),
+    Slow(Rc<V>),
+}
+
+impl Model for Cursor {
+    ghost Value = { specs.Store };
+    ghost Fast = { specs.typed };
+    ghost Slow = { specs.tree };
+}
+
+#[derive(Clone, Copy)]
+pub enum Reason {
+    Over,
+    Budget,
+    Failed,
+}
+
+impl Model for Reason {
+    ghost Value = { P.Reason };
+    ghost Over = { P.over };
+    ghost Budget = { P.budget };
+    ghost Failed = { P.uncovered };
+}
+
+fn first(v: &Rc<V>) -> Rc<V>
+    ensures { result ≡ specs.first v.now }
+{
+    match v.as_ref() {
+        V::Pair(x, _) => x.clone(),
+        _ => v.clone(),
+    }
+}
+
+fn rest(v: &Rc<V>) -> Rc<V>
+    ensures { result ≡ specs.rest v.now }
+{
+    match v.as_ref() {
+        V::Pair(_, y) => y.clone(),
+        _ => v.clone(),
+    }
+}
+
+fn tag(v: &V) -> bool
+    ensures { result ≡ specs.tag v.now }
+{
+    if let V::Pair(a, _) = v {
+        if let V::Num(n) = a.as_ref() {
+            return n.equal(&nat::Nat::from_u64(1));
+        }
+    }
+    false
+}
+
+fn closed(x: &Cursor) -> bool
+    ensures { result ≡ specs.closed x.now }
+{
+    match x {
+        Cursor::Fast(s) => s.f_over.is_some(),
+        Cursor::Slow(v) => {
+            let ending = first(&rest(&rest(&rest(&rest(&rest(&rest(&rest(&rest(&rest(v))))))))));
+            tag(ending.as_ref())
+        }
+    }
+}
+
+fn item(log: &[(usize, Rc<JState_Input>)], n: usize) -> (usize, Rc<JState_Input>)
+    ensures { result ≡ P.item log.now n }
+{
+    if n >= log.len() { return (0, Rc::new(JState_Input::V_quiet)); }
+    (log[n].0, log[n].1.clone())
+}
+
+// Keep one table in both representations. Equality of allocations
+// suffices to reuse it. On a miss we encode the current table afresh.
+type Cache = Option<(Rc<JState_Defs>, Rc<V>)>;
+
+fn image(x: &Cursor, cache: &mut Cache) -> Rc<V>
+    requires { specs.Valid cache.old }
+    ensures { result ≡ specs.image x.now }
+    ensures valid { specs.Valid cache.new }
+{
+    match x {
+        Cursor::Fast(s) => {
+            if let Some((d, v)) = cache.as_ref() {
+                if Rc::ptr_eq(&s.f_defs, d) {
+                    return outbound::reuse(s.as_ref(), v);
+                }
+            }
+            let v = outbound::encode_JState_Defs(s.f_defs.as_ref());
+            *cache = Some((s.f_defs.clone(), v.clone()));
+            outbound::reuse(s.as_ref(), &v)
+        }
+        Cursor::Slow(v) => v.clone(),
+    }
+}
+
+fn attempt(c: &Rc<Code>, fuel: u64, x: &Cursor, i: u64, u: &Rc<JState_Input>, cache: &mut Cache) -> Option<Cursor>
+    requires { specs.Valid cache.old }
+    ensures { specs.Attempt c.now fuel x.now i u.now result }
+    ensures valid { specs.Valid cache.new }
+{
+    if let Cursor::Fast(s) = x {
+        let judge = Rc::new(JRows_Judge { version: 0 });
+        if let Some(next) = work::Step_move(2048, judge, i, u.clone(), s.clone()) {
+            return Some(Cursor::Fast(next));
+        }
+    }
+    let input = pair(number(i), encode_input(u.as_ref()));
+    let next = one::run(fuel, c.clone(), pair(input, image(x, cache)))?;
+    Some(Cursor::Slow(next))
+}
+
+// Refusing a conversion only changes scheduling. The evaluator keeps
+// its state even when a natural is too wide for the generated workers.
+fn recover(x: Cursor, retry: bool, cache: &Cache) -> Cursor
+    requires { specs.Valid cache.now }
+    ensures { specs.image result ≡ specs.image x }
+{
+    if retry {
+        if let Cursor::Slow(v) = &x {
+            let typed = match cache {
+                Some((d, w)) => inbound::reuse(v.as_ref(), d, w),
+                None => inbound::decode(v.as_ref()),
+            };
+            if let Some(s) = typed {
+                return Cursor::Fast(s);
+            }
+        }
+    }
+    x
+}
+
+// The trace is for the host. It says which machine moved, whether the
+// previous state was typed, and keeps the task for answers and misses.
+// Neither machine consults it. No claim about this trace is in Report.
+pub type Note = (bool, bool, Option<Rc<JState_Task>>, Option<Rc<V>>);
+
+fn current(s: &JState_State, i: u64) -> Option<Rc<JState_Task>> {
+    let threads = trees::Lists_nth_JState_Thread(2048, s.f_threads.clone(), i)?;
+    if let Some(t) = threads.as_ref() {
+        let row = trees::Maps_get_JState_Task(2048, t.f_runs.clone(), s.f_tasks.clone())?;
+        if let Some(task) = row.as_ref() {
+            return Some(task.clone());
+        }
+    }
+    None
+}
+
+fn observe(x: &Cursor, i: u64, u: &JState_Input, slow: bool) -> Note {
+    let answering = match u { JState_Input::V_answers(_) => true, _ => false };
+    match x {
+        Cursor::Fast(s) => {
+            let task = if slow | answering { current(s.as_ref(), i) } else { None };
+            (slow, true, task, None)
+        }
+        Cursor::Slow(v) => {
+            if answering { return (slow, false, None, Some(v.clone())); }
+            (slow, false, None, None)
+        }
+    }
+}
+
+// A stretch of one tries the fast engine again after every slow move.
+// No bound on the stretch enters the invariant or the contract.
+pub fn resume(s: &Cursor, log: &[(usize, Rc<JState_Input>)], budget: usize, fuel: u64,
+           step: &Rc<Code>, stretch: usize, trace: &mut Vec<Note>) -> ((usize, Reason), Cursor)
+    ensures { E.Step step.now → specs.From s.now log.now budget step.now fuel result }
+{
+    let mut x = duplicate(s);
+    let mut n = 0;
+    let mut left = 0usize;
+    let mut cache = None;
+    while n < budget {
+        if closed(&x) { return ((n, Reason::Over), x); }
+        let (i, u) = item(log, n);
+        let next = match attempt(step, fuel, &x, i as u64, &u, &mut cache) {
+            None => return ((n, Reason::Failed), x),
+            Some(y) => y,
+        };
+        let slow = match &next { Cursor::Slow(_) => true, _ => false };
+        trace.push(observe(&x, i as u64, u.as_ref(), slow));
+        if slow {
+            if left == 0 { left = stretch; }
+            left = left.saturating_sub(1);
+        }
+        x = recover(next, left == 0, &cache);
+        n += 1;
+    }
+    if closed(&x) { return ((n, Reason::Over), x); }
+    ((n, Reason::Budget), x)
+}
+
+fn duplicate(s: &Cursor) -> Cursor
+    ensures { result ≡ s.now }
+{
+    match s {
+        Cursor::Fast(t) => Cursor::Fast(t.clone()),
+        Cursor::Slow(v) => Cursor::Slow(v.clone()),
+    }
+}
+
+pub fn run(s: &Rc<JState_State>, log: &[(usize, Rc<JState_Input>)], budget: usize, fuel: u64,
+           step: &Rc<Code>, stretch: usize, trace: &mut Vec<Note>) -> ((usize, Reason), Cursor)
+    ensures { E.Step step.now → specs.Result s.now log.now budget step.now fuel result }
+{
+    resume(&Cursor::Fast(s.clone()), log, budget, fuel, step, stretch, trace)
+}

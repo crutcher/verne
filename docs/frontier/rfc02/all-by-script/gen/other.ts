@@ -14,7 +14,7 @@ export type Output={g:Lower,code:string}
 const excluded=new Set(`
 Characters.category_name Flags.free_in Layout.may_meet Define.called_name
 Choice.below_each Choice.below_arms Choice.below_every Choice.renamed Record.pads_in
-TypeRows.names_own TypeRows.sort_text
+TypeRows.names_own TypeRows.sort_text TypeRows.within_all
 `.trim().split(/\s+/).map(j))
 export function others(known:Map<string,Output>,active:(k:string,c:string)=>boolean){
     const pending=new Map<string,Job>(),omit=new Set<string>()

@@ -1,0 +1,170 @@
+//! Compare one trusted local fixture. The expected answers stay in the
+//! comparator. Only the starting state, log, code and limits enter the run.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod codec;
+mod profile;
+mod tree;
+
+use arithmetic::Op;
+use data::*;
+use joined::{Cursor, Reason};
+use nat::Nat;
+use one::Code;
+use std::rc::Rc;
+use std::time::Instant;
+
+struct Reader {
+    words: Vec<u64>,
+    pos: usize,
+}
+
+impl Reader {
+    fn open(path: &str) -> Reader {
+        let bytes = std::fs::read(path).unwrap();
+        let mut words = Vec::with_capacity(bytes.len() / 8);
+        for b in bytes.chunks(8) {
+            words.push(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+        }
+        Reader { words, pos: 0 }
+    }
+
+    fn word(&mut self) -> u64 {
+        let n = self.words[self.pos];
+        self.pos += 1;
+        n
+    }
+
+    fn program(&mut self) -> Rc<Code> {
+        let mut cs: Vec<Rc<Code>> = Vec::new();
+        for _ in 0..self.word() {
+            let c = match self.word() {
+                0 => Code::Lit(Nat::from_u64(self.word())),
+                1 => Code::Id,
+                2 => Code::Left,
+                3 => Code::Right,
+                4 => Code::Seq(cs[self.word() as usize].clone(), cs[self.word() as usize].clone()),
+                5 => Code::Fork(cs[self.word() as usize].clone(), cs[self.word() as usize].clone()),
+                6 => Code::Lam(cs[self.word() as usize].clone()),
+                7 => Code::Call,
+                8 => Code::Split(cs[self.word() as usize].clone(), cs[self.word() as usize].clone()),
+                9 => Code::Fix(cs[self.word() as usize].clone()),
+                10 => Code::Prim(match self.word() {
+                    0 => Op::Add, 1 => Op::Sub, 2 => Op::Mul, 3 => Op::Div, 4 => Op::Mod,
+                    5 => Op::Pow, 6 => Op::Max, 7 => Op::Min, 8 => Op::Xor, 9 => Op::And,
+                    10 => Op::Or, 11 => Op::Log, 12 => Op::Cmp, _ => panic!("operation"),
+                }),
+                _ => panic!("instruction"),
+            };
+            cs.push(Rc::new(c));
+        }
+        let step = cs[self.word() as usize].clone();
+        assert!(self.pos == self.words.len());
+        step
+    }
+}
+
+fn roundtrip(state: &Rc<JState_State>, words: &[u64]) {
+    let start = Instant::now();
+    let tree = outbound::encode(state.as_ref());
+    let encode = start.elapsed().as_nanos() as u64;
+    let begin = Instant::now();
+    let back = inbound::decode(tree.as_ref()).unwrap();
+    let decode = begin.elapsed().as_nanos() as u64;
+    let mut after = Vec::new();
+    codec::store(&back, &mut after);
+    assert!(after.as_slice() == words);
+    one::release(tree);
+    println!("roundtrip {} {} {}", words.len(), encode, decode);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut r = Reader::open(&args[1]);
+    let wide = args.len() > 6 && args[6] == "tree";
+    let state = if wide {
+        Cursor::Slow(tree::read(&mut r))
+    } else {
+        Cursor::Fast(codec::state(&mut r))
+    };
+    if args[2] == "roundtrip" {
+        let Cursor::Fast(s) = state else { panic!("expected a typed fixture") };
+        roundtrip(&s, &r.words[..r.pos]);
+        return;
+    }
+    let mut log = Vec::new();
+    for _ in 0..r.word() {
+        log.push((r.word() as usize, codec::input(&mut r)));
+    }
+    assert!(r.pos == r.words.len());
+    let mut file = Reader::open(&args[2]);
+    let step = file.program();
+    let budget = args[3].parse::<usize>().unwrap();
+    let fuel = args[4].parse::<u64>().unwrap();
+    let stretch = args[5].parse::<usize>().unwrap();
+    let mut trace = Vec::new();
+    let start = Instant::now();
+    let ((n, why), last) = match &state {
+        Cursor::Fast(s) => joined::run(s, &log, budget, fuel, &step, stretch, &mut trace),
+        Cursor::Slow(_) => joined::resume(&state, &log, budget, fuel, &step, stretch, &mut trace),
+    };
+    let ns = start.elapsed().as_nanos() as u64;
+    assert!(n == trace.len());
+    let reason = match why {
+        Reason::Over => "over",
+        Reason::Budget => "budget",
+        Reason::Failed => "failed",
+    };
+    let mut slow = 0;
+    let mut switches = if wide { 1 } else { 0 };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut requests = Vec::new();
+    for (i, (used, typed, task, pending)) in trace.iter().enumerate() {
+        if *used {
+            slow += 1;
+            if *typed { switches += 2; }
+            match &state {
+                Cursor::Fast(s) => println!("slow {} {}", i, profile::family(task, s)),
+                Cursor::Slow(_) => println!("slow {} tree", i),
+            }
+        }
+        if i < log.len() && matches!(log[i].1.as_ref(), JState_Input::V_answers(_)) {
+            let q = if let Some(v) = pending {
+                tree::request(v.as_ref(), log[i].0)
+            } else {
+                let doing = task.as_ref().expect("reply has no task").f_doing.as_ref();
+                let JState_Doing::V_waiting(q) = doing else { panic!("unsolicited reply") };
+                q.clone()
+            };
+            requests.push(i);
+            if let JState_Request::V_write(fd, data) = q.as_ref() {
+                let bytes = if *fd <= 1 { &mut out } else { &mut err };
+                let mut p = data.as_ref();
+                while let L::Cons(v, tail) = p {
+                    assert!(*v < 256);
+                    bytes.push(*v as u8);
+                    p = tail.as_ref();
+                }
+            }
+        }
+    }
+    match last {
+        Cursor::Fast(s) => {
+            let mut end = Vec::new();
+            codec::ending(&s.f_over, &mut end);
+            println!("end {:?}", end);
+        }
+        Cursor::Slow(v) => {
+            switches -= 1;
+            println!("tree {:?}", tree::ending(v.as_ref()));
+            one::release(v);
+        }
+    }
+    println!("run {} {} {} {} {} {}", n, reason, n - slow, slow, switches, ns);
+    println!("requests {:?}", requests);
+    println!("out {:?}", out);
+    println!("err {:?}", err);
+    one::release(Rc::new(one::V::Clos(step, outbound::number(0))));
+}
