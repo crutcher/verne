@@ -5,14 +5,15 @@ import { type V, type Code, num, nil, one, zero, equal, field, loadCode, loadDat
 import { type Bank, stats, run, charge, markTables } from "./counter";
 import { entries, stack, input } from "./check";
 import { type Type, items, list, set, tag, record, value, argumentsOf, instantiate, verifyEntry, header,
-  methodId, text } from "./entry";
+  methodId, text, storage, types, vectorOf } from "./entry";
 import { term } from "./prepare";
 import { size, ended } from "./baseline";
 import { lot } from "./draw";
 import { samples, result, nested } from "./samples";
 import { dispatch, exported } from "./pool";
-import { type Program, callers, execute, start, specialise, parameter, checkedMap } from "./specialise";
-import { audit } from "./audit";
+import { type Program, callers, execute, start, specialise, parameter, checkedMap, cells } from "./specialise";
+import { audit, unexpected } from "./audit";
+import { examples } from "./inputs";
 
 // An ordinary caller with a catch block. Step it into the call, so the
 // saved scope, argument layout and dispatched method all come from Core.
@@ -35,20 +36,35 @@ export function caught(root: Code, state: V, fn: V, args: V[], bank: Bank) {
   return s;
 }
 
-export function compile(root: Code, state: V, ts: Type[], top = false, repair = false) {
+export function compile(root: Code, state: V, ts: Type[], top = false, phase = "before") {
+  const stores = !["before", "after"].includes(phase);
+  const numeric = phase === "numeric";
+  const lists = phase === "lists" || numeric;
+  const wide = phase === "wide" || lists;
   const rows: [V, V][] = [];
+  function bind(x: V, element: "Int64" | "UInt64") {
+    const m = parameter();
+    rows.push([x, header(parameter(), parameter(true), m, parameter(true), parameter(true), types[element])]);
+    if (stores) rows.push([m, storage(parameter(), parameter(true), cells(element), types[element])]);
+  }
+  // The image can name a vector independently of the arguments. Check
+  // its rows on the actual entry heap. Neither data nor length is fixed.
+  if (wide) for (const row of items(state.a)) {
+    for (const kind of ["Int64", "UInt64"] as const)
+      if (equal(row.b.a, vectorOf(types[kind]))) bind(row.a, kind);
+  }
+  const globalRows = rows.length;
   const args = ts.map(t => {
     const x = parameter(t !== "Vector");
-    if (repair && t === "Vector") rows.push([x,
-      header(parameter(), parameter(true), parameter(), parameter(true), parameter(true))]);
+    if (phase !== "before" && t === "Vector") bind(x, "Int64");
     return value(t, x);
   });
   const pattern = instantiate(state, args,
     rows.length ? checkedMap(rows) : parameter(), top ? nil : callers(), parameter(true));
   const before = performance.now();
-  const p = specialise(root, pair(zero, nil), pattern);
+  const p = specialise(root, pair(zero, nil), pattern, { storage: stores, wide, lists, numeric });
   const ms = Math.round(performance.now() - before);
-  return { p, ms, instructions: p.instructions, blocks: p.blocks, reasons: p.reasons, kinds: audit(p) };
+  return { p, ms, globalRows, instructions: p.instructions, blocks: p.blocks, reasons: p.reasons, kinds: audit(p) };
 }
 
 export function trace(stack: V) {
@@ -122,10 +138,11 @@ function example(ts: Type[], n: number) {
   });
 }
 
-export function measure(root: Code, index: number, repair = false) {
+export function measure(root: Code, index: number, phase = "before") {
   const bank: Bank = new Map(), replay: Bank = new Map();
   const original = index < 10 ? entries(process.env.STARTS!)[index] : undefined;
-  const pick = lot()[index - 10];
+  const fresh = index >= 40;
+  const pick = lot(fresh)[index - (fresh ? 40 : 10)];
   const selected = stats();
   function entry() {
     if (original) {
@@ -144,9 +161,11 @@ export function measure(root: Code, index: number, repair = false) {
     return { state: pair(boot.a, state.b), name: row.name, ts: pick.ts, fn: row.f! };
   }
   const { state, name, ts, fn } = entry();
-  const { p, ...graph } = compile(root, state, ts, false, repair);
+  const { p, ...graph } = compile(root, state, ts, false, phase);
   const analysis = inspect(p);
   if (!analysis.first && !graph.kinds.handoff) analysis.first = "no handoff";
+  const denied = unexpected(graph.kinds);
+  if (denied) analysis.first ||= "residual instruction " + denied;
   const top = original ? compile(root, state, ts, true) : undefined;
   const fixed = original && stack(nested(original, root, bank)).b.b;
   const count = Number(original ? process.env.SAMPLES ?? 1000 : process.env.COUNT ?? 8);
@@ -161,7 +180,8 @@ export function measure(root: Code, index: number, repair = false) {
   for (let trial = 0; trial < count; trial++) {
     if (trial % 4 === 0) previous = state;
     const { args, heap } = argumentsOf(original ? previous : state, ts,
-      original ? inputs[trial] : example(ts, trial), trial % 3 === 0, 100000 + trial * 100);
+      original ? inputs[trial] : fresh && !process.env.HARD ? examples(ts, trial) : example(ts, trial),
+      trial % 3 === 0, 100000 + trial * 100);
     const made = original ? field(previous, 1).b.a.b.a : zero;
     const initial = instantiate(state, args, heap, nil, made);
     for (const t of [empty, suspended]) {
@@ -254,5 +274,5 @@ export function measure(root: Code, index: number, repair = false) {
 
 if (import.meta.main) {
   const { root } = loadCode(term + "/step");
-  console.log(JSON.stringify(measure(root, Number(process.argv[2]), process.argv[3] === "after")));
+  console.log(JSON.stringify(measure(root, Number(process.argv[2]), process.argv[3])));
 }

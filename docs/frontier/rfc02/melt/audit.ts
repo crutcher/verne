@@ -9,6 +9,14 @@ import { entries } from "./check";
 import { term } from "./prepare";
 import { startPath, fill } from "./baseline";
 
+// No arbitrary native access, projection from an unknown tree or
+// interpreter call is allowed in the successful instruction census.
+const permitted = new Set(["pair", "prim", "case", "next", "copy", "handoff",
+  "native3", "native20", "load", "store", "reload", "repeat", "round"]);
+export function unexpected(kinds: Record<string, number>) {
+  return Object.keys(kinds).find(k => !permitted.has(k));
+}
+
 export function audit(p: Program) {
   type Block = Program["entry"];
   const seen = new Set<Block>([p.entry]), kinds: Record<string, number> = {};

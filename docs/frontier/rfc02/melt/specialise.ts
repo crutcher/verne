@@ -1,23 +1,31 @@
 // Specialise a repeated Core call. Parameters are opaque trees or numbers.
 // A block accepts one exact pattern of pairs with parameters at the holes.
 // It returns a complete tree and transfers registers to the next block.
-import { type Code, type V, Kind, Op, zero, num, pair, clos, calc, equal, field } from "./values";
+import { type Code, type V, Kind, Op, form, code, zero, one, nil, cons, num, pair, clos, calc, equal, field } from "./values";
 import { inspect, nativeRead, type Counts } from "./counter";
 import { shortcut } from "./native";
+import { value, some, set, tag, named } from "./entry";
+import { setArgs, setAt, repeatArgs } from "./lists";
+import { widen } from "./liveness";
+import { integerBits } from "./rounding";
 
 class Stop {
   constructor(readonly why: string) {}
 }
-type Action = "arg" | "left" | "right" | "prim" | "pair" | "native";
+type Action = "arg" | "left" | "right" | "prim" | "pair" | "native" | "load" | "store" | "reload" | "copy" | "repeat" | "round";
 class Expr implements V {
   open = true;
   callers = false;
   mark = 0;
   c!: Code;
   writes: [V, V][] = [];
-  // Simultaneous observations of this exact map. Keys may alias. A
-  // write creates a new map with no observations, even for other keys.
+  // Simultaneous observations of this exact map. Keys may alias.
   reads: [V, V][] = [];
+  // Only a checked list of present word cells has an extent. A strict
+  // comparison with that length can justify a later cell access.
+  extent?: V;
+  element: "Int64" | "UInt64" | "UInt8" = "Int64";
+  below?: V;
   previous?: Expr;
   constructor(readonly op: Action, readonly natural: boolean, readonly i = 0,
               readonly a: V = zero, readonly b: V = zero) {}
@@ -27,7 +35,13 @@ class Expr implements V {
   get n(): bigint { throw new Stop("number"); }
 }
 export const parameter = (natural = false): V => new Expr("arg", natural);
-// Keys must be ordinary entry parameters. Row templates have fresh
+export function cells(element: "Int64" | "UInt64"): V {
+  const xs = new Expr("arg", false);
+  xs.extent = parameter(true);
+  xs.element = element;
+  return xs;
+}
+// Keys come from arguments or earlier checked rows. Templates have fresh
 // parameters. The entry binder checks every row before taking a move.
 export function checkedMap(rows: [V, V][]): V {
   const map = new Expr("arg", false);
@@ -57,6 +71,51 @@ function same(x: V, y: V): boolean | undefined {
   const a = same(x.a, y.a), b = same(x.b, y.b);
   return a === false || b === false ? false : a && b;
 }
+
+const bits = (element: Expr["element"], n: V) => element === "UInt8" ? tag(10, named(18), n) : value(element, n);
+function wordCell(x: V, element: Expr["element"]) {
+  if (x instanceof Expr || x.k !== Kind.Pair || x.b instanceof Expr || x.b.k !== Kind.Pair ||
+      x.b.b instanceof Expr || x.b.b.k !== Kind.Pair ||
+      x.b.b.b instanceof Expr || x.b.b.b.k !== Kind.Pair) return false;
+  const n = x.b.b.b.a;
+  return (n instanceof Expr ? n.natural : n.k === Kind.Num) && same(x, some(bits(element, n))) === true;
+}
+
+function repeated(n: bigint, x: V) {
+  let xs = nil;
+  while (n-- > 0n) xs = cons(x, xs);
+  return xs;
+}
+
+// The quoted conversion is passed around as a curried function. Use a
+// private node as the body of three lambdas. It never enters the graph.
+const convert = code(Op.Id);
+const rounding = code(Op.Lam, 0, code(Op.Lam, 0, code(Op.Lam, 0, convert)));
+
+// A single replacement in one observed store preserves the row's
+// metadata and length. Another store may be the very same one. Load its
+// cells from the new heap. A vector header cannot be that store because
+// both object types were checked on the same heap.
+function observeWrite(heap: Expr, key: V, row: V, next: Expr) {
+  const old = heap.reads.find(([k]) => k === key)?.[1];
+  if (!old || row instanceof Expr || row.k !== Kind.Pair) return;
+  const xs = field(old, 3);
+  if (!(xs instanceof Expr && xs.extent) || row.b instanceof Expr || row.b.b instanceof Expr ||
+      row.b.b.b instanceof Expr) return;
+  const ys = field(row, 3);
+  if (!(ys instanceof Expr && ys.op === "store" && ys.a === xs && ys.extent) ||
+      !same(row, set(old, 3, ys))) return;
+  next.writes = [];
+  next.reads = heap.reads.map(([k, r]) => {
+    if (k === key) return [key, row];
+    const data = field(r, 3);
+    if (!(data instanceof Expr && data.extent)) return [k, r];
+    const fresh = new Expr("reload", false, 0, next, k);
+    fresh.extent = data.extent;
+    fresh.element = data.element;
+    return [k, set(r, 3, fresh)];
+  });
+}
 class Branch {
   constructor(readonly x: Expr, readonly count: number) {}
 }
@@ -76,7 +135,7 @@ class Patterns {
     this.ids.set(x, id);
     return id;
   }
-  describe(x: V) {
+  describe(x: V, bounds = new Map<V, V>()) {
     const from: V[] = [], to: V[] = [], seen = new Map<V, number>();
     const tags: string[] = [];
     function visit(this: Patterns, v: V): V {
@@ -90,6 +149,11 @@ class Patterns {
         const arg = new Expr("arg", v.natural);
         arg.callers = v.callers;
         to[index] = arg;
+        if (v.extent) {
+          tags.push(v.element);
+          arg.element = v.element;
+          arg.extent = visit.call(this, v.extent);
+        }
         tags.push("w" + v.writes.length);
         for (const [k, val] of v.writes) arg.writes.push([visit.call(this, k), visit.call(this, val)]);
         if (v.reads.length) {
@@ -103,9 +167,16 @@ class Patterns {
       return to[index] = pair(visit.call(this, v.a), visit.call(this, v.b));
     }
     const tree = visit.call(this, x);
-    // Forget a successor fact when either end stops being live.
+    // Forget a relation when either end stops being live.
     from.forEach((v, i) => {
-      if (!(v instanceof Expr) || !v.previous) return;
+      if (!(v instanceof Expr)) return;
+      const limit = bounds.get(v) ?? v.below;
+      if (limit && seen.has(limit)) {
+        const j = seen.get(limit)!;
+        tags.push(i + "<" + j);
+        (to[i] as Expr).below = to[j];
+      }
+      if (!v.previous) return;
       const j = seen.get(v.previous);
       if (j === undefined) return;
       tags.push(i + ">" + j);
@@ -146,14 +217,23 @@ function writer(regs: Map<V, number>) {
   return { lines, ref };
 }
 
-export function specialise(root: Code, fixed: V, initial: V): Program {
+type Options = { storage?: boolean; wide?: boolean; lists?: boolean; numeric?: boolean };
+export function specialise(root: Code, fixed: V, initial: V,
+                           { storage, wide, lists, numeric }: Options = {}): Program {
   const bank = new Map<Code, { arg: V; value: V }[]>();
   const shapes = new Patterns(), known = new Map<string, Block>(), queue: Block[] = [];
   const reasons = new Set<string>();
   let instructions = 0, skipped = 0;
 
-  function link(v: V) {
-    const { tree, key, from, to } = shapes.describe(v);
+  function link(v: V, bounds?: Map<V, V>, split = false) {
+    const widened = wide && bounds ? widen(v, x =>
+      x instanceof Expr ? x : new Expr("copy", false, 0, x),
+      split ? x => new Expr("copy", true, 0, x) : undefined) : undefined;
+    const { tree, key, from, to } = shapes.describe(widened?.state ?? v, bounds);
+    if (widened) from.forEach((x, i) => {
+      const old = widened.aliases.get(x);
+      if (old) from[i] = old.open ? old : new Expr("copy", false, 0, old);
+    });
     let block = known.get(key);
     if (!block) {
       if (known.size >= 2048) throw new Stop("block limit");
@@ -169,6 +249,8 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
     let touched = false;
     const projections = new Map<V, Expr[]>();
     const tests = new Map<Expr, number>();
+    const bounds = new Map<V, V>();
+    const lengths = new Set<V>();
     function project(x: V, right: boolean): V {
       if (x instanceof Expr) {
         // Probe with an empty tail only to identify the final move.
@@ -198,7 +280,14 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
       while (--left > 0) {
         switch (c.op) {
           case Op.Lit: return c.lit;
-          case Op.Id: return e;
+          case Op.Id: {
+            if (c !== convert) return e;
+            const size = e.a.a.b, sign = e.a.b, n = e.b;
+            if (size.open) throw new Stop("dynamic format");
+            const format = Number(size.a.n);
+            return sign.open || n.open ? new Expr("round", true, format, sign, n)
+              : num(integerBits(format, sign.n, n.n));
+          }
           case Op.Left: case Op.Right: return project(e, c.op === Op.Right);
           case Op.Access:
             for (let n = c.i; n; n--) e = project(e, false);
@@ -207,6 +296,45 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
           case Op.Fork: return pair(go(c.p, e), go(c.q, e));
           case Op.Lam: return clos(c.p, e);
           case Op.Applied: case Op.Call: {
+            // For positive n, log2(n xor (n - 1)) counts trailing
+            // zeroes. At zero the bounded fold returns the full bound.
+            if (numeric && c.op === Op.Applied) {
+              if (c.p.op === Op.Closed && form(c.p.p) === "size") {
+                const n = go(c.q, e);
+                return math(0, math(11, n, zero), math(7, n, one));
+              }
+              if (c.p.op === Op.Applied && c.p.p.op === Op.Closed && form(c.p.p.p) === "trailing") {
+                const k = go(c.p.q, e), n = go(c.q, e);
+                const count = math(11, math(8, n, math(1, n, one)), zero);
+                return math(0, math(7, k, count), math(2, k, math(1, one, math(7, n, one))));
+              }
+            }
+            const fill = lists && repeatArgs(c);
+            if (fill) {
+              const n = go(fill.count, e), item = go(fill.item, e);
+              const x = fill.mapper ? go(fill.mapper, pair(zero, item)) : item;
+              if (!n.open && n.n <= 1024n) return repeated(n.n, x);
+              const xs = new Expr("repeat", false, 0, n, x);
+              for (const kind of ["Int64", "UInt64", "UInt8"] as const) {
+                if (!wordCell(x, kind)) continue;
+                xs.extent = n;
+                xs.element = kind;
+                break;
+              }
+              return xs;
+            }
+            const update = storage && setArgs(c);
+            if (update) {
+              const xs = go(update[0], e);
+              if (xs instanceof Expr && xs.extent) {
+                const i = go(update[1], e), cell = go(update[2], e);
+                if (!wordCell(cell, xs.element)) throw new Stop("different cell type");
+                const result = new Expr("store", false, 0, xs, pair(i, cell));
+                result.extent = xs.extent;
+                result.element = xs.element;
+                return result;
+              }
+            }
             const f = c.op === Op.Call ? project(e, false) : go(c.p, e);
             const x = c.op === Op.Call ? project(e, true) : go(c.q, e);
             if (f instanceof Expr || f.k !== Kind.Clos) throw new Stop("call");
@@ -232,6 +360,12 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
                 }
                 arm = choices[branch++];
                 if (arm < count) tests.set(x, arm);
+                // ltb i n lowers to compare (i + 1) n, accepting less
+                // and equal. A default arm need not be an exact tag.
+                if (x.op === "prim" && x.i === 12 && arm < count && lengths.has(x.b)) {
+                  if (arm === 0) bounds.set(x.a, x.b);
+                  if (arm <= 1 && x.a instanceof Expr && x.a.previous) bounds.set(x.a.previous, x.b);
+                }
               }
               arm = Math.min(arm, count);
               for (let j = 0; j < arm; j++) c = c.q;
@@ -256,6 +390,30 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
             try { v = shortcut(c.i, e); }
             catch (err) {
               if (err instanceof Stop) {
+                if (storage && c.i === 15 && e.b instanceof Expr && e.b.extent) {
+                  lengths.add(e.b.extent);
+                  return e.b.extent;
+                }
+                if (storage && form(c) === "nth" && e.a.b instanceof Expr && e.a.b.extent) {
+                  const xs = e.a.b, i = e.b;
+                  const known = bounds.get(i) ?? (i instanceof Expr ? i.below : undefined);
+                  if (known !== xs.extent) {
+                    const cmp = math(12, i, xs.extent!);
+                    if (cmp instanceof Expr) {
+                      if (touched) throw new Stop("decision after caller access");
+                      if (branch === choices.length) throw new Branch(cmp, 1);
+                      if (choices[branch++]) return nil;
+                      bounds.set(i, xs.extent!);
+                    } else if (cmp.n !== 0n) return nil;
+                  }
+                  return some(some(bits(xs.element, new Expr("load", true, 0, xs, i))));
+                }
+                // On a known list, let the index operation's own
+                // recursive code test the index and the end of the list.
+                if (lists && form(c) === "nth" && !(e.a.b instanceof Expr) && e.b instanceof Expr) {
+                  c = c.q;
+                  break;
+                }
                 // These shortcuts always succeed on this outer shape.
                 // Drop the unused environment under the arguments.
                 const n = c.i === 20 ? 3 : [1, 3].includes(c.i) ? 2 : 0;
@@ -270,12 +428,16 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
                 // For encoded maps, lookup after insert observes the
                 // most recent equal key. Remember at most two rows.
                 const rows = arg.b instanceof Expr ? arg.b.writes : [];
-                if (c.i === 20)
-                  result.writes = [[arg.a.a.b, arg.a.b], ...rows.slice(0, 1)];
+                if (c.i === 20) {
+                  const key = arg.a.a.b;
+                  const older = lists ? rows.filter(([k]) => !same(k, key)) : rows;
+                  result.writes = [[key, arg.a.b], ...older.slice(0, 1)];
+                  if (storage && arg.b instanceof Expr) observeWrite(arg.b, arg.a.a.b, arg.a.b, result);
+                }
                 if (c.i === 1) {
                   if (arg.b instanceof Expr) {
                     for (const [key, val] of arg.b.reads)
-                      if (key === arg.a.b) return pair(num(1), val);
+                      if (same(key, arg.a.b)) return pair(num(1), val);
                   }
                   for (const [key, val] of rows) {
                     const hit = same(key, arg.a.b);
@@ -291,7 +453,10 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
             c = c.q;
             break;
           }
-          case Op.Closed: e = zero; c = c.p; break;
+          case Op.Closed:
+            e = zero;
+            c = numeric && form(c.p) === "number" ? rounding : c.p;
+            break;
           case Op.Memo: {
             c = c.p;
             if (e.open) break;
@@ -319,7 +484,7 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
       if (end.a.n === 1n && end.b.a.n === 2n) throw new Handoff("throw");
       throw new Stop("caller access inside method");
     }
-    return { out, projections };
+    return { out, bounds, projections };
   }
 
   const entry = link(initial).block;
@@ -329,8 +494,8 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
       const { lines, ref } = writer(regs);
       let exit: Exit;
       try {
-        const { out, projections } = reduce(block.tree, path);
-        const { block: target, from } = link(out);
+        const { out, bounds, projections } = reduce(block.tree, path);
+        const { block: target, from } = link(out, bounds, path.length !== 0);
         exit = { tag: "next", result: ref(out), actual: from.map(ref), block: target, copies: [] };
         // Core stops at half of a number, also where nothing uses the half. So one half stays, as the check.
         for (const [left, right] of projections.values())
@@ -450,13 +615,25 @@ export function start(program: Program, tree: V) {
     if (!v.open) return equal(v, x);
     if (inputs.has(v)) return equal(inputs.get(v)!, x);
     inputs.set(v, x);
-    if (v instanceof Expr) return !v.natural || x.k === Kind.Num;
+    if (v instanceof Expr) {
+      if (v.extent) {
+        let n = 0;
+        while (x.k === Kind.Pair && x.a.n === 1n && x.b.k === Kind.Pair) {
+          if (!wordCell(x.b.a, v.element)) return false;
+          n++;
+          x = x.b.b;
+        }
+        return equal(x, nil) && match(v.extent, num(n));
+      }
+      return !v.natural || x.k === Kind.Num;
+    }
     return x.k === Kind.Pair && match(v.a, x.a) && match(v.b, x.b);
   }
   for (const v of program.entry.args) {
     if (!(v instanceof Expr)) continue;
     for (const [key, row] of v.reads) {
-      const k = inputs.get(key);
+      if (declined) break;
+      const k = key.open ? inputs.get(key) : key;
       if (!k) throw Error("map key must be an entry argument");
       lookups++;
       const found = shortcut(1, pair(pair(zero, k), inputs.get(v)!));
@@ -479,6 +656,25 @@ export function execute(cursor: ReturnType<typeof start>, t: Counts) {
       t.ops++;
       switch (line.op) {
         case "pair": regs[line.dst] = pair(a, b); break;
+        case "copy": regs[line.dst] = a; break;
+        case "load": {
+          inspect(t, a);
+          let xs = a;
+          for (let i = b.n; i && xs.a.n; i--) xs = xs.b.b;
+          if (!xs.a.n) throw Error("lost cell bound");
+          regs[line.dst] = field(xs.b.a.b, 2);
+          break;
+        }
+        case "store": inspect(t, a); regs[line.dst] = setAt(a, b); break;
+        case "repeat": regs[line.dst] = repeated(a.n, b); break;
+        case "round": regs[line.dst] = num(integerBits(line.i, a.n, b.n)); break;
+        case "reload": {
+          inspect(t, a);
+          const row = shortcut(1, pair(pair(zero, b), a));
+          if (!row?.a.n) throw Error("lost storage");
+          regs[line.dst] = field(row.b, 3);
+          break;
+        }
         case "prim": regs[line.dst] = num(calc(line.i, a.n, b.n)); break;
         case "native": {
           nativeRead(t, line.i, a);

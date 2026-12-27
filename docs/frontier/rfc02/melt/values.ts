@@ -6,6 +6,10 @@ export const enum Op {
   Lit, Id, Left, Right, Seq, Fork, Lam, Call, Split, Fix, Prim, Attempt, Access, Applied, Closed, Memo,
 }
 export type Code = { op: Op; i: number; p: Code; q: Code; lit: V; id: number };
+// Graph interns by constructor and operands. Reading a small reference
+// term in the same graph identifies a subterm only on an exact match.
+const forms = new WeakMap<Code, string>();
+export const form = (c: Code) => forms.get(c);
 export function code(op: Op, i = 0, p?: Code, q?: Code, id = -1): Code {
   return { op, i, p: p!, q: q!, lit: num(i), id };
 }
@@ -38,6 +42,16 @@ export function loadCode(path: string) {
     const x = code(+op, +i, nodes[+i], nodes[+j], nodes.length);
     if (x.op === Op.Lit) x.lit = num(BigInt(i));
     nodes.push(x);
+  }
+  if (path.endsWith("/step") || path.startsWith(import.meta.dir + "/forms/")) {
+    for (const name of ["replace", "fill", "each", "nth", "size", "trailing", "number"]) {
+      const ref = g.codeId(import.meta.dir + "/forms/" + name);
+      if (ref >= nodes.length) continue;
+      const c = nodes[ref];
+      if (name === "nth" && (c.op !== Op.Lam || c.p.op !== Op.Lam ||
+          c.p.p.op !== Op.Attempt || c.p.p.i !== 0)) throw Error("unexpected list lookup");
+      forms.set(name === "nth" ? c.p.p : c, name);
+    }
   }
   return { root: nodes[root], size: nodes.length };
 }

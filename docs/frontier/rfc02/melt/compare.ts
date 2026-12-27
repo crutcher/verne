@@ -4,12 +4,14 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import type { Row } from "./table";
 import { lot } from "./draw";
+import { unexpected } from "./audit";
 
-type Trial = Row & { seconds: number };
-const load = (path: string): Trial[] => readFileSync(path, "utf8").trim().split("\n").map(x => JSON.parse(x));
+export type Trial = Row & { seconds: number };
+export const load = (path: string): Trial[] => readFileSync(path, "utf8").trim().split("\n").map(x => JSON.parse(x));
 const sum = (ns: number[]) => ns.reduce((a, b) => a + b, 0);
-function check(rows: Trial[], vectors: boolean) {
-  const picks = lot();
+export function check(rows: Trial[], phase: string) {
+  const fresh = rows[0].index >= 40;
+  const picks = lot(fresh);
   const total = { controls: 0, draw: 0, prefixMoves: 0, instructions: 0, pairs: 0,
     beforeEnd: 0, stateChecks: 0, traces: 0, guardLookups: 0, workerSeconds: 0 };
   for (const r of rows) {
@@ -18,8 +20,9 @@ function check(rows: Trial[], vectors: boolean) {
     const old = r.index < 10;
     assert.equal(sum(Object.values(r.kinds)), r.instructions);
     assert.equal(r.empty.moves, r.suspended.moves);
-    const args = old ? [] : picks[r.index - 10].ts;
-    const lookups = vectors ? args.filter(t => t === "Vector").length : 0;
+    const args = old ? [] : picks[r.index - (fresh ? 40 : 10)].ts;
+    const perVector = phase === "before" ? 0 : phase === "after" ? 1 : 2;
+    const lookups = perVector * args.filter(t => t === "Vector").length + (r.globalRows ?? 0);
     for (const t of [r.empty, r.suspended]) {
       assert(t.checked >= 51 * r.count);
       assert.equal(t.lookups ?? 0, lookups * r.count);
@@ -41,21 +44,22 @@ function check(rows: Trial[], vectors: boolean) {
     }
     if (!r.first) {
       assert(r.kinds.handoff && !r.kinds.resume && !r.reasons.length);
-      for (const k of Object.keys(r.kinds))
-        assert(["pair", "prim", "case", "next", "copy", "handoff", "native3", "native20"].includes(k), k);
+      assert.equal(unexpected(r.kinds), undefined);
+      assert.equal(sum(Object.values(r.ending)), r.count);
       total.prefixMoves += r.suspended.moves;
       total.instructions += r.instructions;
       total.pairs += r.kinds.pair ?? 0;
       if (old) total.controls++; else total.draw++;
     }
   }
-  console.error(vectors ? "After" : "Before", JSON.stringify(total));
+  console.error(phase, JSON.stringify(total));
+  return total;
 }
 
 function cause(r: Trial) {
   const why = r.first;
   if (!why) return "yes";
-  if (why.startsWith("attempt 0")) return why.includes("diff_names") ? "tuple" : "header";
+  if (why.startsWith("attempt 0")) return "index";
   if (why.startsWith("attempt 15")) return "storage";
   if (why.startsWith("fork limit")) return "forks";
   if (why.startsWith("block limit")) return "blocks";
@@ -66,8 +70,8 @@ export function compare(a: string, b: string) {
   const before = load(a), after = load(b);
   assert.equal(before.length, after.length);
   assert.equal(before.length, new Set(before.map(r => r.index)).size);
-  check(before, false);
-  check(after, true);
+  check(before, "before");
+  check(after, "after");
   console.log("| # | method | before | after | blocks | instructions | ms | seconds |");
   console.log("|---:|---|---|---|---:|---:|---:|---:|");
   for (const [i, x] of before.entries()) {

@@ -22,8 +22,9 @@ export const vals = (...xs: V[]) => xs.reduceRight((t, x) => tag(25, x, t), tag(
 export const named = (id: number, ...xs: V[]) => tag(0, num(id), vals(...xs));
 export const typ = (t: V) => tag(17, t);
 const int = named(16);
-const word = (n: V) => tag(10, int, n);
-const vector = named(35, typ(int), word(one));
+export const word = (n: V) => tag(10, int, n);
+export const vectorOf = (element: V) => named(35, typ(element), word(one));
+const vector = vectorOf(int);
 const start = (i: number) => pair(zero, num(i));
 export const types = { Int64: int, UInt64: named(21), Bool: named(12), Char: named(26), Vector: vector };
 export type Type = keyof typeof types;
@@ -33,11 +34,13 @@ export const value = (type: Type, x: V) => tag(type === "Vector" ? 12 : 10, type
 // Memories}.antt. Spare cells follow the live data. References can alias.
 const order = tag(16, list(Array.from(new TextEncoder().encode("not_atomic"), num)));
 const space = tag(10, named(34, tag(18, named(29), zero)), zero);
-const memory = (id: number) => named(id, order, typ(int), space);
-export function header(at: V, bytes: V, m: V, offset: V, length: V) {
+const memory = (id: number, element = int) => named(id, order, typ(element), space);
+export const storage = (at: V, bytes: V, cells: V, element = int) =>
+  record(memory(32, element), at, bytes, cells);
+export function header(at: V, bytes: V, m: V, offset: V, length: V, element = int) {
   const tuple = tag(11, named(10, typ(int)), vals(word(length)));
-  const ref = tag(13, memory(33), m, offset);
-  return record(vector, at, bytes, list([some(ref), some(tuple)]));
+  const ref = tag(13, memory(33, element), m, offset);
+  return record(vectorOf(element), at, bytes, list([some(ref), some(tuple)]));
 }
 export function argumentsOf(s: V, ts: Type[], data: (bigint | bigint[])[], alias = false, base = 100000) {
   const rows: V[] = [];
@@ -50,7 +53,7 @@ export function argumentsOf(s: V, ts: Type[], data: (bigint | bigint[])[], alias
     first ??= p;
     const cells = [...xs, 99n].map(x => some(word(num(x))));
     rows.push(pair(p, header(nil, num(24), m, zero, num(xs.length))),
-      pair(m, record(memory(32), nil, num(cells.length * 8), list(cells))));
+      pair(m, storage(nil, num(cells.length * 8), list(cells))));
     return value(t, p);
   });
   if (!rows.length) return { heap: s.a, args };
