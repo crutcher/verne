@@ -1833,7 +1833,7 @@ fn hear_trace<O: Observer>(m: &mut Machine, obs: &mut O)
 /// `run_body` through a binding: the body entered and run by `run_from_to`, whose steps hand their events
 /// to `obs`; every event of the machine's, its own before the call's included, goes there. Its foreign
 /// calls go to `env`.
-fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64, obs: &mut O, env: &mut F) -> Valued
+fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Valued
     ensures { result ≡ (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ spec.quiet_m (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.1 }
@@ -1841,6 +1841,7 @@ fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, de
         O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
             (spec.trace_m (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.0)
     }
+    ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.called_trace (spec.runner F-Foreign.answer bodies.now depth fuel) (spec.trunner F-Foreign.answer bodies.now depth fuel) bodies.now k fr (m.old, F-Foreign.state env.old)) }
 {
     let bs = match bodies {
         Some(bs) => bs,
@@ -1864,7 +1865,7 @@ fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, de
         hear_trace(&mut callee, obs);
         Run::Finished(Outcome::Thrown(Exception::StackOverflowError))
     } else {
-        run_from_to(body, fuel, 1, &mut callee, depth - 1, bodies, obs, env)
+        run_traced_to(body, k, fuel, 1, &mut callee, depth - 1, bodies, obs, env, tr)
     };
     core::mem::swap(&mut callee.process, &mut m.process);
     match r {
@@ -1877,7 +1878,7 @@ fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, de
 /// Statement `i` run by the recursion through a binding (`spec.step_with`): the machine's step, a body it
 /// enters run by `run_body_to`, and the value delivered, or a request answered by `env` in place; the
 /// step's events go to `obs` as it ends.
-fn step_to<O: Observer, F: Foreign>(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64, obs: &mut O, env: &mut F) -> Stepped
+fn step_to<O: Observer, F: Foreign>(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Stepped
     ensures { result ≡ (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ spec.quiet_m (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.1 }
@@ -1885,13 +1886,14 @@ fn step_to<O: Observer, F: Foreign>(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut 
         O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
             (spec.trace_m (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.0)
     }
+    ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.step_trace (spec.runner F-Foreign.answer bodies.now depth fuel) (spec.trunner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)) }
 {
     match s_step(ci, i, st, m, bodies) {
         SStepped::Done(SControl::Plain(c)) => {
             hear_trace(m, obs);
             Stepped::Done(c)
         }
-        SStepped::Done(SControl::Call(k, fr, dest)) => match run_body_to(k, fr, m, depth, bodies, fuel, obs, env) {
+        SStepped::Done(SControl::Call(k, fr, dest)) => match run_body_to(k, fr, m, depth, bodies, fuel, obs, env, tr) {
             Valued::Done(v) => {
                 let r = deliver(dest, v, m);
                 hear_trace(m, obs);
@@ -1924,20 +1926,47 @@ pub fn run_from_to<O: Observer, F: Foreign>(ci: &CodeInfo, fuel: u64, start_at: 
             (spec.trace_m (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0)
     }
 {
+    let mut tr: Vec<TraceEntry> = Vec::new();
+    run_traced_to(ci, 0, fuel, start_at, m, depth, bodies, obs, env, &mut tr)
+}
+
+/// `run_from_to` of code `kc` (0 the run's own, `b + 1` the program's body `b`), its trace kept in `tr`
+/// (#2899): where a step throws, the entries its callee's run left, then the step's own, so a throw that
+/// leaves the run leaves its waiting calls innermost first (`spec.rtrace_from`). A run that returns or runs
+/// out of fuel keeps none.
+pub fn run_traced_to<O: Observer, F: Foreign>(ci: &CodeInfo, kc: usize, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<CodeInfo>>, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Run
+    ensures { result ≡ (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).0 }
+    ensures { m.new ≡ spec.quiet_m (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0 }
+    ensures state { F-Foreign.state env.new ≡ (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.1 }
+    ensures heard {
+        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+            (spec.trace_m (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0)
+    }
+    ensures trace { tr.new ≡ tr.old ++ spec.thrown_trace result (spec.rtrace_from F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) (spec.trunner F-Foreign.answer bodies.now depth) bodies.now ci.now kc fuel start_at (m.old, F-Foreign.state env.old)) }
+{
     hear_trace(m, obs);
     let mut f = fuel;
     let mut i = start_at;
     while f > 0 {
         if (i == 0) | (i > ci.code.len()) {
+            tr.push(TraceEntry { code: kc, stmt: i });
             return Run::Finished(Outcome::Thrown(Exception::Unsupported));
         }
-        match step_to(ci, i, &ci.code[i - 1], m, depth, bodies, f - 1, obs, env) {
+        let n0 = tr.len();
+        match step_to(ci, i, &ci.code[i - 1], m, depth, bodies, f - 1, obs, env, tr) {
             Stepped::Done(Control::Next) => i += 1,
             Stepped::Done(Control::Jump(l)) => i = l,
             Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
             Stepped::Fail(e) => match catch_in(e, m) {
-                Caught::Done(l) => i = l,
-                Caught::Fail(e) => return Run::Finished(Outcome::Thrown(e)),
+                Caught::Done(l) => {
+                    // A handler here took the throw: the entries its callees left go (#2899).
+                    tr.truncate(n0);
+                    i = l
+                }
+                Caught::Fail(e) => {
+                    tr.push(TraceEntry { code: kc, stmt: i });
+                    return Run::Finished(Outcome::Thrown(e));
+                }
             },
         }
         f -= 1;
