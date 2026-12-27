@@ -60,9 +60,10 @@ end
 # `PARAM_MODULES`); a builtin instance has at most two.
 const NO_WRAPPER = 65535
 # Type names that no builtin declaration instantiates, but that are needed as type names (#2044):
-# `NamedTuple`, whose instances are made at run time. Then type names placed last (#2058: `AddrSpace`,
+# `NamedTuple`, whose instances are made at run time, and Core's `DenseArray` and `Array` (#2058), which
+# only aliases instantiate. Then type names placed last (#2058: `AddrSpace`,
 # which `Core.AddrSpace{Core}` instantiates), so that adding one leaves the others' indices as they are.
-const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name]
+const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name, DenseArray.body.body.name, Array.body.body.name]
 const LATE_TYPENAMES = [Base.unwrap_unionall(Core.AddrSpace).name]
 const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters) && !(T.name in LATE_TYPENAMES)];
     EXTRA_TYPENAMES; LATE_TYPENAMES])
