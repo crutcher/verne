@@ -6,11 +6,23 @@ import { type Code, type V, Kind, Op, pair, zero, one } from "../melt/values";
 import { term } from "../melt/prepare";
 import { type Body, type Run, cited, isReg, program as compiled } from "./emit";
 
-export function wire({ root, q: quiet, made: { blocks, tickets } }: Omit<ReturnType<typeof compiled>, "name">) {
-  const path = term + "/step";
+// A batch of independent graphs can share the parsing of a fixed step.
+// Copy all three tables before interning anything specific to a graph.
+export function parseStep() {
+  const graph = new Graph(), step = graph.codeId(term + "/step");
+  return { graph, step };
+}
+
+export function wire({ root, q: quiet, made: { blocks, tickets } }: Omit<ReturnType<typeof compiled>, "name">,
+                     base?: ReturnType<typeof parseStep>) {
   const { bank: used, number } = cited(blocks, tickets);
 
-  const graph = new Graph(), step = graph.codeId(path);
+  const graph = new Graph(), step = base ? base.step : graph.codeId(term + "/step");
+  if (base) {
+    graph.code = base.graph.code.slice();
+    graph.data = base.graph.data.slice();
+    graph.pool = new Map(base.graph.pool);
+  }
   if (root.id !== step) throw Error("Different step tables");
   function code(c: Code): number {
     if (c.id >= 0) return c.id;

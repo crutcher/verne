@@ -1,4 +1,4 @@
-# How the printer and its proofs work
+# The earlier word printer
 
 This experiment turns the word operations of a residual Julia program into
 Rattle. Each function returns a move count and enough words to recover
@@ -7,6 +7,10 @@ interpreter. A caller can use even a short prefix of a loop.
 
 ## Run from the repository root
 
+This page covers the eight scalar kernels. Run this earlier experiment
+on the engines-fast tree with `melt`, `melt-proof`, `melt-sink` and
+`melt-rattle` present. For the 35 wide graphs see [README.md](README.md).
+
 Use the project's Linux x86-64 toolchain, Bun and Bazel. Set `EVAL_WORK`
 to a writable scratch directory. Use absolute paths for tool locations.
 The default `RATTLE` is a checkout beside the main checkout of this
@@ -14,7 +18,7 @@ repository. The default `ANTT` is the executable
 in the installed 3237c149 toolchain. Both can be set in the environment.
 
 ```sh
-nice -n 19 docs/frontier/rfc02/melt-rattle/run.sh
+nice -n 19 docs/frontier/rfc02/melt-rattle/scalar.sh
 ```
 
 No saved terms, graphs or binaries are needed. The command creates a new

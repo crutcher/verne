@@ -19,7 +19,7 @@ class Leave extends Error {}
 class Never extends Leave {}
 // Two indexed updates and the comparison arms fit the 32-fork budget.
 export const storeLimit = 12;
-class Reg {
+export class Reg {
   open = true; mark = 0; c!: Code;
   constructor(readonly natural: boolean, readonly i: number, readonly caller = false) {}
   get k(): Kind { throw new Unknown("shape"); }
@@ -30,7 +30,7 @@ class Reg {
 export const isReg = (v: V): v is Reg & V => v instanceof Reg;
 
 // Numbers that a loop may change, although this run knows them.
-const soft = new WeakSet<V>(), softly = new Map<V, boolean>();
+const soft = new WeakSet<V>(), softly = new WeakMap<V, boolean>();
 function isSoft(v: V): boolean {
   if (v.open) return true;
   if (v.k === Kind.Num) return soft.has(v);
@@ -48,7 +48,7 @@ export type Body = { tag: "leave"; why: string } | { tag: "line"; line: Line; re
   | { tag: "jump"; block: Block; ns: V[]; vs: V[]; moves: Move[]; entry: Due[]; premises: number[] };
 // A row means that looking up k in this heap returns present(value).
 // A successor records the addN instruction that proves two slots differ.
-type Row = { tag: "row"; heap: V; k: V; value: V; element?: "Int64" | "UInt64"; origin?: number };
+export type Row = { tag: "row"; heap: V; k: V; value: V; element?: "Int64" | "UInt64"; origin?: number };
 type Fact = Row | { tag: "next"; x: V; y: V };
 type Show = (v: V) => string;
 type Proof = number | string | ((show: Show) => string);

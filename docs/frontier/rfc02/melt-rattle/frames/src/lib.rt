@@ -1,0 +1,196 @@
+//! Registers for a compiled block. Keep the incoming frame until a jump
+//! commits. A failed guard must still be able to rebuild the old state.
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use core::marker::Model;
+use std::rc::Rc;
+use checker::{Tree, Word};
+use nat::Nat;
+use one::V;
+
+ghost { use melted.Tree as T };
+ghost { use melted.Residual as B };
+ghost { from Prim.Native.Nat use suc };
+
+#[derive(Drop)]
+enum History {
+    Load(Vec<Nat>, Vec<Rc<V>>),
+    Number(Rc<History>, u64, Nat),
+    Cell(Rc<History>, u64, Rc<V>),
+}
+
+impl Model for History {
+    ghost Value = { ℕ × T.Regs };
+    ghost Load = { λ ns vs. (0, specs.load ns vs) };
+    ghost Number = { λ h i n. (suc h.0, T.setN h.1 i n) };
+    ghost Cell = { λ h i v. (suc h.0, T.setV h.1 i v) };
+}
+
+#[derive(Drop)]
+pub struct Frame {
+    file: Rc<History>,
+}
+
+impl Model for Frame {
+    ghost Value = { T.Regs };
+    ghost Frame = { λ file. file.1 };
+}
+
+pub fn load(ns: Vec<Nat>, vs: Vec<Rc<V>>) -> Frame
+    ensures { result ≡ specs.load ns vs }
+{
+    Frame { file: Rc::new(History::Load(ns, vs)) }
+}
+
+pub fn keep(s: &Frame) -> Frame
+    ensures { result ≡ s.now }
+{
+    Frame { file: s.file.clone() }
+}
+
+pub fn set_num(s: Frame, i: u64, x: Nat) -> Frame
+    ensures { result ≡ T.setN s i x }
+{
+    Frame { file: Rc::new(History::Number(s.file, i, x)) }
+}
+
+pub fn set_val(s: Frame, i: u64, x: Rc<V>) -> Frame
+    ensures { result ≡ T.setV s i x }
+{
+    Frame { file: Rc::new(History::Cell(s.file, i, x)) }
+}
+
+fn read_num(h: &History, i: u64) -> Nat
+    ensures { result ≡ h.now.1.n i }
+{
+    match h {
+        History::Load(ns, _) => {
+            if (i as usize) < ns.len() { return ns[i as usize].clone(); }
+            Nat::zero()
+        }
+        History::Number(t, k, x) => {
+            if i == *k { return x.clone(); }
+            read_num(t.as_ref(), i)
+        }
+        History::Cell(t, _, _) => read_num(t.as_ref(), i),
+    }
+}
+
+fn read_val(h: &History, i: u64) -> Rc<V>
+    ensures { result ≡ h.now.1.v i }
+{
+    match h {
+        History::Load(_, vs) => {
+            if (i as usize) < vs.len() { return vs[i as usize].clone(); }
+            Rc::new(V::Num(Nat::zero()))
+        }
+        History::Cell(t, k, x) => {
+            if i == *k { return x.clone(); }
+            read_val(t.as_ref(), i)
+        }
+        History::Number(t, _, _) => read_val(t.as_ref(), i),
+    }
+}
+
+pub fn number(s: &Frame, i: u64) -> Nat
+    ensures { result ≡ s.now.n i }
+{
+    read_num(s.file.as_ref(), i)
+}
+
+pub fn value(s: &Frame, i: u64) -> Rc<V>
+    ensures { result ≡ s.now.v i }
+{
+    read_val(s.file.as_ref(), i)
+}
+
+pub fn word(s: &Frame, x: &Word) -> Nat
+    ensures { result ≡ T.value s.now x.now }
+{
+    match x {
+        Word::Reg(i) => number(s, *i),
+        Word::Lit(n) => n.clone(),
+    }
+}
+
+pub fn build(s: &Frame, t: &Tree) -> Rc<V>
+    ensures { result ≡ T.build s.now t.now }
+{
+    match t {
+        Tree::Known(v) => v.clone(),
+        Tree::Nat(i) => Rc::new(V::Num(number(s, *i))),
+        Tree::Any(i) => value(s, *i),
+        Tree::Pair(a, b) => Rc::new(V::Pair(build(s, a.as_ref()), build(s, b.as_ref()))),
+        Tree::Clos(c, a) => Rc::new(V::Clos(c.clone(), build(s, a.as_ref()))),
+    }
+}
+
+pub fn enter(s: &Frame, ns: &[Word], vs: &[Rc<Tree>]) -> Frame
+    ensures { result ≡ T.enter s.now ns.now vs.now }
+{
+    let mut nums = Vec::new();
+    for x in ns { nums.push(word(s, x)); }
+    let mut vals = Vec::new();
+    for t in vs { vals.push(build(s, t.as_ref())); }
+    load(nums, vals)
+}
+
+#[derive(Drop)]
+pub struct Jump {
+    pub moves: u64,
+    pub block: usize,
+    pub regs: Frame,
+}
+
+impl Model for Jump {
+    ghost Value = { B.Jump };
+    ghost Jump = { λ moves block regs. record { moves = moves; block = block; regs = regs } };
+}
+
+#[derive(Drop)]
+pub struct Stop {
+    pub moves: u64,
+    pub state: Rc<V>,
+}
+
+impl Model for Stop {
+    ghost Value = { B.Stop };
+    ghost Stop = { λ moves state. record { moves = moves; state = state } };
+}
+
+pub fn copy_word(w: &Word) -> Word
+    ensures { result ≡ w.now }
+{
+    match w {
+        Word::Lit(x) => Word::Lit(x.clone()),
+        Word::Reg(i) => Word::Reg(*i),
+    }
+}
+
+pub fn copy_words(ws: &[Word]) -> Vec<Word>
+    ensures { result ≡ ws.now }
+{
+    let mut out = Vec::new();
+    for x in ws { out.push(copy_word(x)); }
+    out
+}
+
+pub fn copy_trees(ts: &[Rc<Tree>]) -> Vec<Rc<Tree>>
+    ensures { result ≡ ts.now }
+{
+    let mut out = Vec::new();
+    for t in ts { out.push(t.clone()); }
+    out
+}
+
+/// A declined shortcut differs from every proposed answer.
+pub fn agrees(actual: Option<Rc<V>>, expected: Rc<V>) -> bool
+    ensures { result ≡ B.replies.0 actual (Some expected) }
+{
+    match actual {
+        Some(x) => checker::same_value(&x, &expected),
+        None => false,
+    }
+}
