@@ -45,6 +45,8 @@ export const CORPUS: Record<string, string[]> = {
     "a[b[end]] = v", "a[i] += v", "a[f(i), 2] += v", "f()[1] *= 2", "a[end] -= 1", "a[i, end] ^= -1",
     "a[i, s...] = v", "a[f(i), s..., end] = v", "a[1, s..., end, t...] = v", "a[i, s...] += v", "f()[s..., g()] -= v", "a[i] = b[j] = f(x)", "a[i] = x = 1",
   ],
+  // Vector literals (#2060) and typed ones (#2061).
+  vectors: ["[1, 2]", "[]", "x = 1\n[x, x + 1]", "[f(1), [2]]", "Int[1, 2]", "Int[]"],
   "if/while": [
     "x = 1\nif x < 2\n print(1)\nend", "x = 1\nif x < 2\n print(1)\nelse\n print(2)\nend", "x = 1\nx < 2 ? 3 : 4", "x = true\nx && print(1)",
     "x = false\nx || print(1)", "x = 0\nwhile x < 3\n global x = x + 1\nend", "let i = 0\n while i < 3\n  i = i + 1\n end\nend",
