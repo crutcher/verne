@@ -76,3 +76,13 @@ import ..Mod.x as xm
 end
 @test Mod2.xm == 1
 @test isdefined(Test, :Pass)
+
+# A change through Base's properties is setup only for a test that reads that path, not for every test
+# that reads Base (test/errorshow.jl's `pop!` of a hint handler a dropped `@test` registered).
+pop!(Base.Experimental._hint_handlers[Core.typename(MethodError)])
+@test Base.Experimental.register_error_hint(identity, KeyError) === nothing
+@test Base.Experimental._hint_handlers isa AbstractDict
+
+# `@enum` defines its type and each instance.
+@enum Fruit apple orange
+@test apple < orange

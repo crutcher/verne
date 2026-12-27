@@ -256,6 +256,49 @@ function assigned(x, out = Set{Symbol}())
     return out
 end
 
+"""
+A chain of properties from Base or Core, `Base.Experimental._hint_handlers`, as one name of that text;
+`nothing` for anything else.
+"""
+function base_path(x)
+    parts = Symbol[]
+    while x isa Expr && x.head == :. && length(x.args) == 2 && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+        pushfirst!(parts, x.args[2].value)
+        x = x.args[1]
+    end
+    return x in (:Base, :Core) && !isempty(parts) ? Symbol(join([x; parts], ".")) : nothing
+end
+
+"Each prefix of each chain of Base's or Core's properties that `x` reads: `Base.a` and `Base.a.b` of `Base.a.b.c`'s value."
+function base_paths!(out, x)
+    x isa Expr || return out
+    p = base_path(x)
+    if p !== nothing
+        parts = split(String(p), ".")
+        foreach(i -> push!(out, Symbol(join(parts[1:i], "."))), 2:length(parts))
+        return out
+    end
+    x.head in (:quote, :inert) || foreach(y -> base_paths!(out, y), x.args)
+    return out
+end
+
+"""
+What a change to `a` changes (`a` is `x[i]`, `x.f`, or `x` itself, of `push!(x, 1)` or `x[i] = v`): the
+name `x`; or, through Base's or Core's properties, the path (`Base.Experimental._hint_handlers` of
+`pop!(Base.Experimental._hint_handlers[k])`, #2551), so that only a statement that reads that path picks
+it as setup, not every statement that reads Base. `nothing` for a change to Base or Core reached some
+other way.
+"""
+function changed_root(a)
+    while a isa Expr && a.head == :ref; a = a.args[1]; end
+    p = base_path(a)
+    p === nothing || return p
+    while a isa Expr && a.head in (:ref, :.); a = a.args[1]; end
+    return a isa Symbol && !(a in (:Base, :Core)) ? a : nothing
+end
+
+is_path(s) = occursin('.', String(s)) && !Base.isoperator(s)
+
 "What a statement defines at its own level: names a later statement can use."
 defines(ex) = Symbol[s for s in defines_any(ex) if s isa Symbol]
 function defines_any(ex)
@@ -271,8 +314,8 @@ function defines_any(ex)
         if a isa Symbol || (a isa Expr && a.head in (:tuple, :(::), :parameters))
             append!(out, bound!(Symbol[], a))
         elseif a isa Expr && a.head in (:ref, :.)  # x[i] = v, x.f = v: a change to x
-            n = a.args[1]; while n isa Expr && n.head in (:ref, :.); n = n.args[1]; end
-            n isa Symbol && push!(out, n)
+            n = changed_root(a)
+            n === nothing || push!(out, n)
         end
     elseif h in (:const, :global, :local)
         foreach(a -> append!(out, defines_any(a isa Symbol ? Expr(:(=), a, nothing) : a)), ex.args)
@@ -286,6 +329,18 @@ function defines_any(ex)
         push!(out, ex.args[2])
     elseif h in (:using, :import)
         append!(out, import_binds(ex))
+    elseif h == :macrocall && ex.args[1] === Symbol("@enum") && length(ex.args) >= 4
+        # `@enum Fruit apple orange`, `@enum T::UInt8 a=1 b=2`, `@enum T begin a; b = 2 end`: the type
+        # and each instance (#2551).
+        t = ex.args[3]
+        t isa Expr && t.head == :(::) && (t = t.args[1])
+        t isa Symbol && push!(out, t)
+        vals = filter(a -> !(a isa LineNumberNode), ex.args[4:end])
+        length(vals) == 1 && vals[1] isa Expr && vals[1].head == :block && (vals = filter(a -> !(a isa LineNumberNode), vals[1].args))
+        for v in vals
+            v isa Expr && v.head == :(=) && (v = v.args[1])
+            v isa Symbol && push!(out, v)
+        end
     elseif h == :macrocall && length(ex.args) >= 3  # @noinline f(x) = …, @kwdef struct …
         append!(out, defines_any(ex.args[end]))
     elseif h in (:if, :elseif, :block)
@@ -412,9 +467,8 @@ end
 function mutated!(out, ex)
     if ex isa Expr
         if ex.head == :call && length(ex.args) >= 2 && endswith(string(ex.args[1]), "!")
-            a = ex.args[2]
-            while a isa Expr && a.head in (:ref, :.); a = a.args[1]; end
-            a isa Symbol && push!(out, a)
+            a = changed_root(ex.args[2])
+            a === nothing || push!(out, a)
         end
         foreach(y -> mutated!(out, y), ex.args)
     end
@@ -563,7 +617,7 @@ function statement(n, file_names)
         !isempty(args) && args[1] isa Expr && args[1].head == :(->) && (args = args[2:end])
         !isempty(args) && args[1] isa Symbol && push!(mut, args[1])
     end
-    d["mut"] = sort!([String(x) for x in mut if x in file_names])
+    d["mut"] = sort!([String(x) for x in mut if x in file_names || is_path(x)])
     d["k"] == "def" && extends(ex) && (d["extends"] = true)
     if d["k"] == "using"
         d["mods"] = [modname(a isa Expr && a.head == :(:) ? a.args[1] : a) for a in ex.args]
@@ -662,6 +716,7 @@ function file_defined(tree)
         ex isa Expr && ex.head in (:function, :(->)) && union!(out, bound!(Set{Symbol}(), ex.args[1]))
         ex isa Expr && ex.head == :do && union!(out, bound!(Set{Symbol}(), ex.args[2].args[1]))  # `f(x) do k`'s `k`
         ex isa Expr && union!(out, assigned(ex))
+        ex isa Expr && union!(out, filter(is_path, mutated!(Set{Symbol}(), ex)))  # `pop!(Base.a[k])`'s `Base.a`
         foreach(walk, kids(n))
     end
     walk(tree)
@@ -677,7 +732,9 @@ function put_names!(d, use, macros, file_names, exs = Any[])
     # A macro the file defines (`macro m` is `@m`) is a use, so its definition is picked as setup.
     # `Test` is the harness's, whichever `using Test` of the file binds it (test/syntax.jl's first is inside
     # a module): a program reads it through `using Test`, never through setup.
-    d["use"] = sort!(unique([[String(s) for s in use if s in file_names && s !== :Test]; [x for x in macros if Symbol(x) in file_names]]))
+    # A path of Base's or Core's that the file changes (`Base.methodloc_callback[] = f`) is a use too.
+    paths = [String(p) for x in exs for p in base_paths!(Set{Symbol}(), x) if p in file_names]
+    d["use"] = sort!(unique([[String(s) for s in use if s in file_names && s !== :Test]; [x for x in macros if Symbol(x) in file_names]; paths]))
     # A macro neither the file, Base nor Test's harness defines comes from a package (`@dateformat_str`
     # from Dates): it is `ext`, so that the package's `using` comes with it.
     outside = [x for x in macros if startswith(x, "@") && !haskey(TEST_MACROS, x) && x != "@inferred" && !(Symbol(x) in file_names) && !isdefined(CLEAN, Symbol(x))]
