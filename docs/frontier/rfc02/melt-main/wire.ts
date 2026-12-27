@@ -92,14 +92,14 @@ export function wire(path: string, root: Code, quiet: V, { blocks, tickets }: Re
     switch (b.tag) {
       case "line": plan(b.rest, out); break;
       case "leave": out.push(0); break;
-      case "jump": out.push(1, 1); trace(b, tickets.length, out); break;
+      case "jump": out.push(1, 1); trace(b, tickets.length, out); out.push(0); break;
       case "down": out.push(2); plan(b.yes, out); plan(b.no, out);
     }
   }
 
   const q = value(quiet);
   const program = blocks.map(b => {
-    const out = [tree(b.state)];
+    const out = [tree(b.state), 0]; // No premises.
     body(b.body, out);
     return out.join(" ");
   });

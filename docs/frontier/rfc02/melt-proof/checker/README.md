@@ -22,7 +22,13 @@ The contracts concern in-memory inputs. Use enough stack for recursion
 on the code, trees, fuel and lists, including their destruction.
 
 [bench](bench/src/main.rt) is a measuring tool. [input.ts](input.ts)
-writes the subset used by the specialiser, with empty block premises,
-three scan operations and no budget branches. The reader bounds body
+writes the subset used by the specialiser. Each block starts with its
+state and the count and operands of lookup premises, newest last on
+the wire. Each edge ends with a count and as many fact indices, one
+per premise of its destination. Use the matching writer and reader.
+The reader knows the shortcut tags for data operations. It refuses
+the six operations that search the table of definitions.
+Body tag 7 checks that a scan returns a particular tree. A failed guard
+stops before the move. This format has no budget branches. The reader bounds body
 and plan nesting at 256. Use it only with the generator. There is no
 proof connecting a file to a Julia method. See the [commands](../COMMANDS.md).

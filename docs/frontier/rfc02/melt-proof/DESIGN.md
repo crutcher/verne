@@ -49,6 +49,8 @@ Registers *worked out from others*, such as a counter's old value, are equations
 
 ## What the wide specialiser adds
 
+**This was the plan. It's done, in a simpler way,** in [melt-proved](../melt-proved). One new line of a graph, `verify`, checks the whole expected answer of a shortcut before it's used. On success the checker may use the fact, on failure the graph leaves the state as it was. That covers cells of a vector and rows after a write, so the step and the table of shortcuts stayed as they are.
+
 [specialise.ts](../melt/specialise.ts) melts 25 of 30 methods of Base that it hadn't seen, without certificates. [emit.ts](emit.ts) has the certificates and lacks those features. The checker replays the real step, so a feature is free if it only chooses *what to forget* or *what to ask*. It costs something if it *skips* a piece of Core. (Read in both scripts, not tried.)
 
 | Feature | In emit.ts |

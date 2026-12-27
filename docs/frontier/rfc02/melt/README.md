@@ -81,7 +81,7 @@ them. (The order is from the commits and the author's log, where no new method's
   off at 2,000 moves on 18 and 6 of theirs.
 
 The five that fail: a comparison of two objects that may be the same (`_growend_internal!`, `resize!`), a vector forgotten after an allocation (`filter`), the signs in a division (`fld`), and a method that the image lacks (`_memory_offset`).
-[fresh.tsv](fresh.tsv) is the draw. [TABLES.md](TABLES.md) has every method, its size, and what each of the four steps below gained; where a method fails it says why (`length`: a vector's memory of unknown length; `index`: an unknown index; `blocks`, `forks`: over 2,048 blocks, or over 32
+[fresh.tsv](fresh.tsv) is the draw. A third one, [blind.tsv](blind.tsv), belongs to [melt-proved](../melt-proved), where the graphs are checked too. [TABLES.md](TABLES.md) has every method, its size, and what each of the four steps below gained; where a method fails it says why (`length`: a vector's memory of unknown length; `index`: an unknown index; `blocks`, `forks`: over 2,048 blocks, or over 32
 questions in one; `stop`: the image lacks something). As in the first lot, the quotas make this no share of the 283, and no estimate for Julia programs.
 
 **What made the script wider,** in the order in which it was added, with the count for the first thirty:
@@ -144,7 +144,7 @@ bun table.ts fresh                    # the thirty new ones, with the widest scr
 SAMPLES=32 bun experiment.ts | diff TABLES.md -   # all seventy, after each step: hours on a busy machine, 20 minutes on an idle one
 HARD=1 COUNT=40 bun measure.ts 15 after  # one of them on harder inputs: its rank plus 9
 bun pool.ts > $EVAL_WORK/pool
-bun draw.ts $EVAL_WORK/pool original | diff lot.tsv -; bun draw.ts $EVAL_WORK/pool | diff fresh.tsv -
+bun draw.ts $EVAL_WORK/pool original | diff lot.tsv -; bun draw.ts $EVAL_WORK/pool | diff fresh.tsv -; bun draw.ts $EVAL_WORK/pool blind | diff blind.tsv -
 bun audit.ts $STARTS; bun cost.ts $STARTS; bun antt.ts $STARTS
 bun catch.ts; bun headers.ts numeric; bun calls.ts   # a handler in the caller; vectors at an offset; calls inside a method
 bun loops.ts 7; bun loops.ts 10; bun numbers.ts      # `power` and `ndigits0zpb` near their limits; the operations on numbers

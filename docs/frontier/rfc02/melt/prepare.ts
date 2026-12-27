@@ -14,7 +14,7 @@ export const methods = selection.map(({ suite, name, argc }: { suite: string; na
 });
 
 export function run(cwd: string, ...cmd: string[]) {
-  const p = Bun.spawnSync(cmd, { cwd, stderr: "inherit", maxBuffer: 64 << 20 });
+  const p = Bun.spawnSync(cmd, { cwd, env: { ...process.env }, stderr: "inherit", maxBuffer: 64 << 20 });
   if (!p.success) throw Error("failed " + cmd.join(" "));
   return p.stdout.toString().trim();
 }

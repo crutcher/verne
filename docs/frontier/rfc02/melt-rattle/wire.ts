@@ -32,6 +32,7 @@ export function read(path: string): Block[] {
       return n;
     }
     const state = take();
+    check.equal(take(), 0, "expect no premises");
     const regs = new Set<number>(), any = new Set<number>(), seen = new Set<number>();
     function visit(j: number) {
       if (seen.has(j)) return;

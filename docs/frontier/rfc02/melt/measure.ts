@@ -123,7 +123,7 @@ function hard(ts: Type[], n: number) {
     return n < 144 ? edges[(i % 2 ? Math.floor(n / 12) : n) % 12] : wide();
   });
 }
-function example(ts: Type[], n: number) {
+export function example(ts: Type[], n: number) {
   if (process.env.HARD) return hard(ts, n);
   // Small natural words exercise lengths and bounds without asking
   // internal allocation helpers for an arbitrary number of bytes.

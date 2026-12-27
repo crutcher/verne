@@ -9,6 +9,7 @@
 > same pauses as the definition alone.
 
 It's proved without holes or axioms. The checker is a function in our proof language, and also a program in [Rattle](checker/src/lib.rt), proved to give the same answer on every input. The program accepts the graphs of ten Julia methods, of up to 1,060 blocks.
+It has since accepted 25 of 30 methods drawn by lot, from a script that copes with more: [melt-proved](../melt-proved).
 [DESIGN.md](DESIGN.md) says how it works and what comes next, [COMMANDS.md](COMMANDS.md) has every command.
 
 ## Can a graph skip a state in which something happens?
