@@ -53,6 +53,7 @@ test("a refused program's blocker is its refusal code, or the name it lacks, or 
   expect(blockerOf("foreign call `jl_getuid`")).toBe("foreign call `jl_getuid`");
   expect(blockerOf("")).toBe("(no refusal code)");
   expect(blockerOf("(unnamed)")).toBe("(no refusal code)");
+  expect(blockerOf("(unnamed) | at:r = Ref(1)")).toBe("at:r = Ref(1)");
   expect(blockerOf("x".repeat(100))).toHaveLength(80);
 });
 
