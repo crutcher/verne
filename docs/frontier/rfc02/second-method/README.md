@@ -29,8 +29,8 @@ interpreter can't jump into that one.
 |---|---|---|
 | `-`, `&`, `==` | theorem; two moves to the `return` | not tried |
 | `ifelse(::Bool, ::Int64, ::Int64)` | no: the unknown condition stays in the state, and AnTT gives up after 50 million steps. With a case for each value of a `Bool` input ([split.ts](split.ts), 60 lines, made afterwards) seven moves either way | **theorem and code**, no line; that route takes such cases by itself |
-| `~` | no: the interpreter's image doesn't contain it. A theorem with an image of its own | theorem; the code needs one line in `compile` for `2^64 - 1 - x`, tried and not kept |
-| `<<` with a signed count | no: its body isn't in the image. With one of its own the run doesn't get to its end: the script never tries the two answers of an unknown test one by one, and the older one does | theorem, once `min` is on the list of names in [checker.ts](../unknown-inputs/checker.ts), tried and not kept; the code needs a form for the signed shift to the right |
+| `~` | no: the interpreter's image doesn't contain it. A theorem with an image of its own | **theorem and code**, since `compile` has a line for `2^64 - 1 - x` |
+| `<<` with a signed count | no: its body isn't in the image. With one of its own the run doesn't get to its end: the script never tries the two answers of an unknown test one by one, and the older one does | theorem, since `min` is on the list of names in [checker.ts](../unknown-inputs/checker.ts); the code needs a form for the signed shift to the right |
 | `f(x) = x*x + 1`, which nobody had installed | theorem, ten moves to the `return`; no jump, since `lower.ts` takes the interpreter's image only | **theorem and code**, no line |
 
 ## What a method that the interpreter doesn't have still needs
@@ -68,6 +68,7 @@ nice -n 19 bun run.ts                                              # everything 
 nice -n 19 bun trial.ts '>' ii Greater                             # one theorem against its target; i is Int64, b is Bool
 nice -n 19 bun alone.ts fresh.jl f Int fresh.jl:1                  # a function alone, compared with Julia
 nice -n 19 bun alone.ts choice.jl ifelse Bool,Int,Int essentials.jl:894
+nice -n 19 bun alone.ts more.jl '~' Int int.jl:385                 # '<<' Int,Int int.jl:617 gets its theorem and stops at the code
 ```
 
 The theorems aren't kept here and **no Bazel target checks them:** `run.ts` writes them anew, twice, compares the bytes and has AnTT check them with an empty cache. They stay in

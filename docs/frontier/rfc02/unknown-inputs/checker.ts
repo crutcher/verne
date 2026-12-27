@@ -12,7 +12,7 @@ const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
     ["unknown.Windows", ["size_is", "mem_is", "slot", "offset"]],
   ] : [["unknown.Arrays", ["Vec", "Has", "Tracks", "Link", "source", "size_is", "mem_is", "tuple", "get_word", "set_word", "point", "fetch", "save", "storing", "bounds_error", "scalar_error"]]];
   const all: [string, string[]][] = [
-    ["Prim.Native.Nat", ["bit_and", "bit_or", "bit_xor", "log2", "suc", "zero", "ℕ"]], ["Prim.Native.Nat", ["◌%◌", "◌*◌", "◌+◌", "◌-◌", "◌/◌", "◌^◌"]], ["native.Bool", ["eqb", "leb", "ltb"]], ["std.Bool", ["Bool", "cond", "false", "true"]],
+    ["Prim.Native.Nat", ["bit_and", "bit_or", "bit_xor", "log2", "min", "suc", "zero", "ℕ"]], ["Prim.Native.Nat", ["◌%◌", "◌*◌", "◌+◌", "◌-◌", "◌/◌", "◌^◌"]], ["native.Bool", ["eqb", "leb", "ltb"]], ["std.Bool", ["Bool", "cond", "false", "true"]],
     ["julia.Bits", job.compact ? [] : ["low_zeros", "high_zeros"]],
     ["std.List", ["List", "[]", "◌∷◌", "reverse"]], ["std.Option", ["Option", "none", "some"]], ["std.Path", ["ap", "refl", "sym", "◌∙◌", "◌≡◌"]], ["julia.Bits", ["lifted"]],
     ["julia.Calls", ["Next"]], ["julia.State", ["Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "start", "start_in", "together", ...(job.compact ? [] : ["sub"])]],
