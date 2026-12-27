@@ -7,7 +7,8 @@ import { scripts } from "./ages";
 import { antt, julia, writeProject } from "./project";
 
 const cores = Number(process.env.CORES ?? 8), work = join(process.env.WORK!, "ages");
-const cases = [...scripts()];
+// `ages.ts` has no edit for `function f end`, since its own model could not tell a missing function from a missing method.
+const cases = [...scripts()].map(c => ({ ...c, edits: c.source.includes("function f end\n") ? ["declare 2 generic", ...c.edits] : c.edits }));
 if (new Set(cases.map(c => c.source)).size !== cases.length) throw Error("a program is there twice");
 async function each<T>(jobs: T[], f: (job: T, i: number) => Promise<void>) {
   let next = 0;
@@ -21,7 +22,7 @@ async function command(args: string[], cwd: string) {
 const header = `from Prim.Native.Nat use ℕ
 from std.List use List, [], ◌∷◌
 from naming.Ages use
-    batch, call, caller, closure, declare, elapsed, emitted, fixed, generator, get, invoke, latest, link, method, sameType, save, shape, store, top,
+    batch, call, caller, closure, declare, elapsed, emitted, fixed, generator, generic, get, invoke, latest, link, method, sameType, save, shape, store, top,
     typed, weak
 
 results : List (List ℕ)
@@ -68,7 +69,7 @@ async function compare() {
     const rest = (t: string) => (c.family === "counter" ? t.slice(t.indexOf("\n")) : t); // number 5: the first line is a difference of two worlds
     const ends = a.indexOf("9006\n"); // a function that is not there yet: `UndefVarError`, which the program does not catch
     const right = ends < 0 ? b.code === 0 && rest(a) === rest(b.out) : b.code === 1 && a.slice(0, ends) === b.out && /UndefVarError: `f` not defined/.test(b.err);
-    if (right) { s[1]++; ended += Number(ends >= 0); by5 += Number(a !== b.out); }
+    if (right) { s[1]++; ended += Number(ends >= 0); by5 += Number(ends < 0 && a !== b.out); }
     else wrong.push([c.family, i, a.replaceAll("\n", " "), b.out.replaceAll("\n", " "), b.code, b.err.split("\n")[0]].join("\t"));
   });
   writeFileSync(join(work, "wrong.tsv"), wrong.join("\n") + "\n");
