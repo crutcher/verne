@@ -33,3 +33,36 @@ false for some argument the signature allows. "Expected false" means 50 or more.
 | `ismutable`, `ismutabletype`, `isstructtype`, `isprimitivetype`, `isabstracttype`, `isconcretetype`, `isdispatchtuple` | 5 each | they unwrap, ask whether it's a `DataType`, and read a flag that is set when the type is made |
 
 Expected false: 13 of 26.
+
+# Second prediction: by the rule, for the other marks
+
+Written after the 33 marks above were tried, and before any of the marks below was. The rule
+(`rule.jl`, its output in `out/1.14.0-rc2/RULE.tsv`) was made from what the 33 showed, so only the
+marks below test it.
+
+**The rule.** A mark on a function is suspect when the promise relies on a call to a public function
+which a program can extend for a type of its own: `getproperty(::Type{Mine}, name)`,
+`convert(Mine, x)`, `pointer(::Mine, i)`. The mark stays when the method is added. That the compiler
+derives the same effect without the mark is no defence, because it does so in Base's own world.
+Suspect too, for "no error": an assertion or a type application on a value which the signature
+doesn't guarantee.
+
+It says `extensible` for these marks outside the 33. Expected, by the rule and by what each promises:
+
+| Marks | Expected | Why |
+|---|---|---|
+| `fieldcount`, `fieldtypes`, `isconst` (2), `isfieldatomic` (2), the 8 readers of a layout (`datatype_alignment` … `datatype_layoutsize`) | false, reachable | they read `T.name`, `T.layout` … by `getproperty`; a method for one's own type that has an effect, or answers by a state, is folded away |
+| `array_subpadding`, `struct_subpadding`, `packedsize`, `has_bit_padding` | false, reachable | through `fieldcount` and `datatype_*`; by `reinterpret` |
+| `supertype(::UnionAll)`, `unwrap_unionall`, `rewrap_unionall` (2), `typesplit`, `typejoin` (2), `typejoin_union_tuple`, `tailjoin` | false, reachable | the same, by `.body` and `.var` of a parametric type of one's own, or by `.super` |
+| `_front_type`, `tuple_type_tail`, `tuple_type_cons`, `parameter_upper_bound`, `isvatuple` | false | the same, by `.parameters`; for a tuple type or a deprecated function, so far from a usual program |
+| `getindex(T, vals...)` | false, reachable | known, #2890 |
+| `lessrational` | false, reachable | known, #2889 |
+| `KeyValue.set(dict, key, val)` without types, `HAMT` from a pair | false, reachable | `convert` to the key's or value's type is the program's |
+| `KeyValue.set(dict, key)` , `KeyValue.set(dict, key::K, val::V)`, `KeyValue.set(dict, key::K)` | not false | the `convert` there is to types of Base |
+| `hash_bytes` (3), `memcpy`, `memmove`, `memset`, `memcmp`, `unsafe_copyto!` | false by the text only | "ends always": an endless `iterate`, `length` or `convert` of one's own; a loop doesn't show |
+| `merge_fallback`, `diff_types`, `diff_fallback` | not false | the open call is `setindex!` on Base's own `Vector{Any}` |
+| `two_mul`, `fma` | not false | only for Base's own floats |
+| `_growbeg!`, `_growend!`, `_growat!`, `_insert!`, `path` | not false | they promise only no undefined behaviour, and the open call is on an error's way or can't touch the bounds |
+| `chomp` | not false | only for `String` and `SubString{String}` |
+
+And of the marks where the rule says something else, none is false in a way that a program can reach.
