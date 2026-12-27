@@ -1,5 +1,4 @@
 # `break` out of an inner `try` removes only its handler; the outer `catch` still applies.
-# Lifted by: #2091
 try
     while true
         try

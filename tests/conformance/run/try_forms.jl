@@ -1,5 +1,4 @@
 # Each form of `try` gives the value of the arm that ran, `nothing` for an empty arm.
-# Lifted by: #2091
 println(try 42 catch e; -1 end)
 println(try throw(:boom) catch e; e end)
 println(try throw(:ignored) catch _; :placeholder end)

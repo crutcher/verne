@@ -1,5 +1,4 @@
 # The value of a `try` comes from the arm that ran, never from `finally`.
-# Lifted by: #2091
 function choose(fail)
     x = try
         fail && throw(:bad)
