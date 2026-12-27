@@ -544,7 +544,13 @@ any state, a value meeting `Q` or an exception but `StackOverflowError`, with `p
 `post-elim`, `post-weaken` and `post-defs` (a step on the definitions, zoomed into the state, keeps the
 globals). `kw_type-safe`: the keywords' `NamedTuple` type (`kw_type_e`, which is `partial_named`,
 `partial_made` and `open_value`) is `open_value`'s value at the handle `partial_g` gave (`PartialTy`), with
-the globals kept, or a refusal.
+the globals kept, or a refusal. `value-safe`: that type called on the keyword values' tuple (`value_call ty
+(t ∷ [])`) keeps the globals or throws, but never `StackOverflowError`. `open_value` takes its open arm at
+the handle `partial_g` returned, since that handle holds the `UnionAll` put last (`partial-open`, from types'
+`intern_by-at`), so no builtin runs the type (`IsOpen`); `bare_ctor` constructs `NamedTuple{names,
+typeof(t)}(t)` (`partial_new`, `partial_typed`, `named_with`, `named_made`, `found`), whose exceptions are
+refusals and Julia's own errors, and ends in `convert_one`, which `value-safe` takes as a hypothesis
+(`ConvSafe`) until the conversions are proved.
 
 A top-level `x = e` re-declares `x` with `e`'s type from then on (layer 10, #2127's option 1a), as an untyped
 Julia global takes any value. `chk_top` is `chk` but for such a statement, whose type is `e`'s whatever `x`
