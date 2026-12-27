@@ -173,10 +173,13 @@ export function compile(m: Body) {
 export function compileRows(m: Body, rows: Path[], crate = "emit") {
   if (m.vector) throw Error("needs the heap reader");
   const supplied = rows.some(p => p.back?.kind === "expression");
+  const terms = rows.flatMap(p => [...p.writes.values()].map(c => spec(c.value))
+    .concat(p.back ? [spec(p.back)] : [])).join(" ");
+  const extra = ["bit_or", "bit_xor"].filter(op => terms.includes(op)).map(op => ", " + op).join("");
   const name = m.tag!;
   const id = name.toLowerCase();
   let specText = `-- Generated from ${m.decl} by emit.ts.
-from Prim.Native.Nat use ℕ, bit_and, ◌*◌, ◌%◌, ◌^◌
+from Prim.Native.Nat use ℕ, bit_and, ◌*◌, ◌%◌, ◌^◌${extra}${terms.includes(" - ") ? ", ◌-◌" : ""}
 from native.Bool use eqb
 from native.List use set, length, get_elem?
 from std.Bool use true, false, cond
@@ -188,7 +191,7 @@ from julia.Rows use int, bool
 from basis.Frames use frame, fn${supplied ? ", intr" : ""}
 from basis.Dispatch use ${m.method}
 ${m.code.some(s => s.includes("'>>'")) ? "from basis.Shift use half" : ""}
-from unknown.Common use moved, less, add, sub
+from unknown.Common use moved, less, add, sub${terms.includes("at_most") ? ", at_most" : ""}
 from unknown.Local use Cells, cells, uncells
 from unknown.Reads use after_test
 from Rattle.jump.specs.Rule use here, Path, Return, expand

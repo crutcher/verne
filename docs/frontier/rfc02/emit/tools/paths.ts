@@ -17,8 +17,8 @@ export type Path = {
   sizeAt?: number; indexAt?: number; index?: string;
 };
 const word = (rt: string, spec = rt): Int => ({ kind: "int", rt, spec });
-function global(name: string): Fn {
-  return { kind: "fn", name, ...globalWord(name) };
+function global(name: string, home?: number): Fn {
+  return { kind: "fn", name, ...globalWord(name, home) };
 }
 
 // Move prices include dispatch and return. Each is a conjecture until the
@@ -60,20 +60,23 @@ export function paths(body: Body): Path[] {
   const heads = new Set<number>();
   const cuts = new Set<number>();
   const calls = new Map<number, string>();
+  const homes = new Map<number, number>();
   for (const [i, text] of code.entries()) {
     const go = /^goto(?:ifnot .*)? (\d+)$/.exec(text);
     if (go && Number(go[1]) <= i + 1) heads.add(Number(go[1]));
     const call = /call \[ ssa (\d+),/.exec(text);
     if (!call) continue;
     const target = code[Number(call[1]) - 1]!;
-    const name = /^eval \(arg \(global \d+ '([^']+)'\)\)$/.exec(target)?.[1];
+    const ref = /^eval \(arg \(global (\d+) '([^']+)'\)\)$/.exec(target);
+    const name = ref?.[2], home = Number(ref?.[1]);
     if (!name) throw Error(`pc ${i + 1}: indirect call`);
     calls.set(i + 1, name);
+    homes.set(i + 1, home);
     if (!["+", "-", "*", "&", ">>", ">", "<", "!=", "=="].includes(name) &&
         !(body.vector && (name === "length" || name === "<="))) {
       // A call to another method of this image goes through normal dispatch.
-      if (!/^eval \(arg \(global 2 /.test(target)) throw Error(`pc ${i + 1}: call to ${name}`);
-      globalWord(name);
+      if (home < 2) throw Error(`pc ${i + 1}: call to ${name}`);
+      globalWord(name, home);
       cuts.add(i + 1);
     }
   }
@@ -125,10 +128,10 @@ export function paths(body: Body): Path[] {
       const dest = stmt[2] ? "slot " + stmt[2] : "ssa " + pc;
       const rhs = stmt[3]!;
       const arg = /^arg \((.*)\)$/.exec(rhs);
-      const fn = /^arg \(global \d+ '([^']+)'\)$/.exec(rhs);
+      const fn = /^arg \(global (\d+) '([^']+)'\)$/.exec(rhs);
       let v: Value | Test;
       if (arg) {
-        v = fn ? global(fn[1]!) : read(arg[1]!);
+        v = fn ? global(fn[2]!, Number(fn[1])) : read(arg[1]!);
         p.moves++;
       } else if (body.vector && calls.get(pc) === "length") {
         if (!/^call \[ ssa \d+, slot 2 \]$/.test(rhs) || p.sizeAt !== undefined)
@@ -148,7 +151,7 @@ export function paths(body: Body): Path[] {
         const operands = /^call \[ (.+) \]$/.exec(rhs)?.[1]?.split(", ");
         if (!operands || operands.length !== 3) throw Error(`pc ${pc}: ${rhs}`);
         const key = operands[0]!;
-        const target = global(calls.get(pc)!);
+        const target = global(calls.get(pc)!, homes.get(pc));
         if (!p.writes.has(key)) p.inputs.set(key, { ...locate(key), value: target });
         const [cost, result] = call(target.name, read(operands[1]!), read(operands[2]!), p.moves);
         p.moves += cost;

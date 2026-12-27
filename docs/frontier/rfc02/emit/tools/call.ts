@@ -72,6 +72,9 @@ export function compile(tree: Term, names: string[]): string {
       if (x === "add" || x === "sub") return `${recur(y!)}.wrapping_${x}(${recur(z!)})`;
       if (y === "/" || y === "+") return `(${recur(x!)} ${y} ${recur(z!)})`;
       if (y === "-" && x === String(2n ** 64n - 1n)) return `(${recur(x)} - ${recur(z!)})`;  // `~`: never below zero
+      if (y === "%" && show(z!) === "(2 ^ 64)" && Array.isArray(x) &&
+          x[1] === "-" && show(x[0]!) === "(2 ^ 64)")
+        return `0u64.wrapping_sub(${recur(x[2]!)})`;
       if (y === "%" && show(z!) === "(2 ^ 64)" && Array.isArray(x) && x[1] === "*")
         return `${recur(x[0]!)}.wrapping_mul(${recur(x[2]!)})`;
       const op = new Map([["eqb", "=="], ["ltb","<"], ["leb","<="], ["bit_and","&"], ["bit_or","|"], ["bit_xor","^"]]).get(String(x));

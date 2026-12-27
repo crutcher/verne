@@ -31,7 +31,7 @@ trial("&", "ii");
 attempt(() => trial("<<", "ii"), "unknown.Scan.blocked");
 trial("==", "ii");
 attempt(() => trial("ifelse", "bii"), "stopped at the step limit");
-attempt(() => trial("~", "i"), "no function singleton");
+trial("~", "i");
 attempt(() => trial("<<", "ii", undefined, here + "/more.jl"), "trial.Observe.limit");
 trial("~", "i", undefined, here + "/more.jl");
 if (split("ifelse", 3) !== split("ifelse", 3)) throw Error("non-repeatable case split");

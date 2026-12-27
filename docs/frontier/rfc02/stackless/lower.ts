@@ -1,74 +1,80 @@
 // Run with bun from this directory. This reads a tiny subset of the exporter's
 // notation. Rattle checks the resulting code vectors against the image itself.
-const image = await Bun.file("basis/src/ProgramsImage.antt").text();
-const entries: Record<string, number> = {
-    F: 233, G: 294, Sum: 296, Gcds: 321, Pairs: 327, Twice: 329, Power: 325,
-    And: 273, Times: 285,
-    Greater: 234, Less: 235, Plus: 236, Minus: 264, Equal: 257, Different: 322, Negate: 323,
-};
-const globals: Record<string, string> = {
-    "1 <": "Less", "1 ==": "Equal", "1 !": "Negate", "1 ===": "Egal",
-    "1 add_int": "AddInt", "1 sub_int": "SubInt", "1 slt_int": "SltInt", "1 not_int": "NotInt",
-    "1 mul_int": "MulInt", "1 and_int": "AndInt",
-    "2 ==": "MainEqual", "2 *": "Times", "2 &": "And", "2 >>": "Shift",
-    "2 >": "Greater", "2 <": "MainLess", "2 +": "Plus", "2 -": "Minus", "2 !=": "Different",
-    "2 g": "G", "2 s": "Sum", "2 down": "Down", "2 minus": "DownMinus", "2 lt": "Lt",
-};
-function operand(s: string): string {
-    const source = /^(ssa|slot) (\d+)$/.exec(s);
-    if (source) return (source[1] === "ssa" ? "Ssa(" : "Slot(") + source[2] + ")";
-    const lit = /^lit \(bits Int64 (\d+)\)$/.exec(s);
-    if (lit) return "Lit(Int(" + lit[1] + "))";
-    throw Error("Unknown operand " + s);
-}
-function rhs(s: string): string {
-    const g = /^arg \(global (\d+) '(.+)'\)$/.exec(s);
-    if (g) {
-        const name = globals[g[1] + " " + g[2]];
-        if (!name) throw Error("Unknown global " + s);
-        return "Global(Name::" + name + ")";
+import { readFileSync, writeFileSync } from "node:fs";
+import { registry } from "../install/image";
+import { dispatch } from "../install/dispatch";
+import { checkpoint } from "../install/checkpoint";
+
+const root = import.meta.dir + "/";
+const read = (file: string) => readFileSync(root + file, "utf8");
+export function generate(image: string, list: string) {
+    const registryData = registry(image, list);
+    const depthNames: Record<string,string> = { "2 down": "Down", "2 minus": "DownMinus", "2 lt": "Lt" };
+    function operand(s: string): string {
+        const source = /^(ssa|slot) (\d+)$/.exec(s);
+        if (source) return (source[1] === "ssa" ? "Ssa(" : "Slot(") + source[2] + ")";
+        const lit = /^lit \(bits Int64 (\d+)\)$/.exec(s);
+        if (lit) return "Lit(Int(" + lit[1] + "))";
+        throw Error("Unknown operand " + s);
     }
-    if (s.startsWith("arg (")) return "Read(" + operand(s.slice(5,-1)) + ")";
-    if (!s.startsWith("call [ ")) throw Error("Unknown expression " + s);
-    const args = s.slice(7,-2).split(", ").map(operand);
-    return (args.length === 2 ? "One(" : "Two(") + args.join(", ") + ")";
-}
-function instruction(s: string): string {
-    const op = /^(eval|assign|gotoifnot|goto|return) (.*)$/.exec(s);
-    if (!op) throw Error("Unknown instruction " + s);
-    const a = op[2];
-    switch (op[1]) {
-        case "eval": return "Eval(" + rhs(a.slice(1,-1)) + ")";
-        case "assign": return "Assign(" + a.split(" ")[0] + ", " + rhs(a.slice(a.indexOf("(")+1,-1)) + ")";
-        case "goto": return "Goto(" + a + ")";
-        case "gotoifnot": return "Test(" + operand(a.slice(1,a.lastIndexOf(")"))) + ", " + a.split(" ").at(-1) + ")";
-        default: return "Ret(" + operand(a.slice(1,-1)) + ")";
+    function rhs(s: string): string {
+        const g = /^arg \(global (\d+) '(.+)'\)$/.exec(s);
+        if (g) {
+            const key = g[1] + " " + g[2];
+            const name = registryData.globals.get(key)?.tag ?? depthNames[key];
+            if (!name) throw Error("Unknown global " + s);
+            return "Global(Name::" + name + ")";
+        }
+        if (s.startsWith("arg (")) return "Read(" + operand(s.slice(5,-1)) + ")";
+        if (!s.startsWith("call [ ")) throw Error("Unknown expression " + s);
+        const args = s.slice(7,-2).split(", ").map(operand);
+        if (args.length !== 2 && args.length !== 3) throw Error("unsupported call arity: " + s);
+        return (args.length === 2 ? "One(" : "Two(") + args.join(", ") + ")";
     }
+    function instruction(s: string): string {
+        const op = /^(eval|assign|gotoifnot|goto|return) (.*)$/.exec(s);
+        if (!op) throw Error("Unknown instruction " + s);
+        const a = op[2];
+        switch (op[1]) {
+            case "eval": return "Eval(" + rhs(a.slice(1,-1)) + ")";
+            case "assign": return "Assign(" + a.split(" ")[0] + ", " + rhs(a.slice(a.indexOf("(")+1,-1)) + ")";
+            case "goto": return "Goto(" + a + ")";
+            case "gotoifnot": return "Test(" + operand(a.slice(1,a.lastIndexOf(")"))) + ", " + a.split(" ").at(-1) + ")";
+            default: return "Ret(" + operand(a.slice(1,-1)) + ")";
+        }
+    }
+    const source = read("basis/src/Frames.antt");
+    const depth = source.split("  code = [\n")[1].split(" ] }")[0].split("\n").map(line =>
+        instruction(line.trim().replace(/,$/, "").replaceAll("S.", "").replaceAll(/\(bytes "(.+)"\)/g, "'$1'").replaceAll("(int ", "(bits Int64 ")));
+    const out: string[] = [
+        "//! Generated by lower.ts. Each vector must be the method's code, statement for statement.",
+        "use crate::data::{Method, Name, Op};",
+        "use crate::data::Op::{Assign, Eval, Goto, Ret, Test};",
+        "use crate::data::Rhs::{Global, One, Read, Two};",
+        "use crate::data::Source::{Lit, Slot, Ssa};",
+        "use crate::data::Word::Int;",
+        "",
+        "pub fn code(m: Method) -> Vec<Op>",
+        "    ensures { result ≡ m.body.code }",
+        "{",
+        "    match m {",
+    ];
+    for (const { tag, code } of [...registryData.methods, { tag: "Down", code: undefined }]) {
+        const ops = code ? code.map(instruction) : depth;
+        out.push("        Method::" + tag + " => return vec![", ...ops.map(op => "            " + op + ","), "        ],");
+    }
+    return { ...dispatch(registryData), ...checkpoint(registryData),
+        "src/code.rt": [...out, "    }", "}", ""].join("\n") };
 }
-function body(event: number): string[] {
-    const name = new RegExp("^  adds ([^ ,]+),? +-- " + event + "$", "m").exec(image)?.[1];
-    const text = image.split("\n" + name + " = record {")[1]?.split("    code = [\n")[1]?.split("\n    ];")[0];
-    if (!text) throw Error("Missing method #" + event);
-    return text.split("\n").map(line => instruction(line.trim().replace(/,? +-- \d+$/, "")));
+
+if (import.meta.main) {
+    const list = read("methods.tsv");
+    const files = generate(read("basis/src/ProgramsImage.antt"), list);
+    for (const [path, text] of Object.entries(files)) {
+        if (process.argv.includes("--check")) {
+            if (text !== read(path)) throw Error("stale " + path);
+        } else writeFileSync(root + path, text);
+    }
+    console.log(list.trim().split("\n").length - 1, "methods,", Object.keys(files).length, "generated files,",
+        Object.values(files).reduce((n, text) => n + text.split("\n").length - 1, 0), "lines");
 }
-const source = await Bun.file("basis/src/Frames.antt").text();
-const depth = source.split("  code = [\n")[1].split(" ] }")[0].split("\n").map(line =>
-    instruction(line.trim().replace(/,$/, "").replaceAll("S.", "").replaceAll(/\(bytes "(.+)"\)/g, "'$1'").replaceAll("(int ", "(bits Int64 ")));
-const out: string[] = [
-    "//! Generated by lower.ts. Each vector must be the method's code, statement for statement.",
-    "use crate::data::{Method, Name, Op};",
-    "use crate::data::Op::{Assign, Eval, Goto, Ret, Test};",
-    "use crate::data::Rhs::{Global, One, Read, Two};",
-    "use crate::data::Source::{Lit, Slot, Ssa};",
-    "use crate::data::Word::Int;",
-    "",
-    "pub fn code(m: Method) -> Vec<Op>",
-    "    ensures { result ≡ m.body.code }",
-    "{",
-    "    match m {",
-];
-for (const name of [...Object.keys(entries), "Down"]) {
-    const ops = name === "Down" ? depth : body(entries[name]);
-    out.push("        Method::" + name + " => return vec![", ...ops.map(op => "            " + op + ","), "        ],");
-}
-await Bun.write("src/code.rt", [...out, "    }", "}", ""].join("\n"));

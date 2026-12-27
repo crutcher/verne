@@ -1,5 +1,9 @@
 # The second method: from the definition of Julia to a proved jump, with no rule for its operator
 
+The account below describes the original 330-event image. [Install](../install)
+now generates interpreter cases too. The current image includes additions,
+and the targets below refer to the current world.
+
 [emit](../emit) writes a fast version of a Julia method together with its proof, but it knows each operation by a rule that a person wrote. Here a
 script asks [the definition](../definition) instead: it runs the method on unknown inputs and reads off how many moves it takes, where it ends, what every
 variable holds then, and what it returns.

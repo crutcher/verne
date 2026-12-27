@@ -1,23 +1,21 @@
 // Read the method events of the same export that the stackless proofs import.
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { entries, registry } from "../../install/image";
 
 export const root = resolve(import.meta.dir, "..");
 export function read(path: string) {
   return readFileSync(resolve(root, path), "utf8");
 }
 const image = read("../stackless/basis/src/ProgramsImage.antt");
-const machine = read("../stackless/src/data.rt");
-const bindings = read("../stackless/basis/src/Dispatch.antt");
-const functions = new Map([...image.matchAll(/^typeof⟨(.+?)⟩ = named (\d+) empty$/gm)]
-  .map(m => [m[1]!, Number(m[2])]));
-const words = new Map([...machine.matchAll(/ghost (\w+) = \{ B.fn (\d+) \};/g)]
-  .map(m => [Number(m[2]), m[1]!]));
+const { ids: functions, bodies: exported } = entries(image);
+const installed = registry(image, read("../stackless/methods.tsv"));
 
-export function globalWord(name: string) {
-  const id = functions.get(name);
-  const tag = id && (words.get(id) ?? (["length", "<="].includes(name) ? "Func" : undefined));
-  if (!tag) throw Error(`no Word for global ${name}`);
+export function globalWord(name: string, home?: number) {
+  const binding = installed.globals.get(home + " " + name);
+  const id = binding?.value.startsWith("fn ") ? Number(binding.value.slice(3)) : functions.get(name);
+  const tag = id && (installed.words.get("fn " + id) ?? (["length", "<="].includes(name) ? "Func" : undefined));
+  if (!id || !tag) throw Error(`no Word for global ${name}`);
   return { id, tag };
 }
 
@@ -25,26 +23,9 @@ export type Body = {
   name: string; home: number; decl: string; event: number; slots: number; arity: number;
   code: string[]; method?: string; tag?: string; vector: boolean;
 };
-const blocks = new Map(image.split("\n\n").map(block => {
-  const decl = /^([^\s]+) = record \{/m.exec(block)?.[1];
-  return [decl, block] as const;
-}));
-export const bodies: Body[] = [];
-const events = [...image.matchAll(/^  adds (\S+?),? +-- (\d+)$/gm)];
-export const world = Number(events.at(-1)![2]) + 1;
-for (const [, decl, index] of events) {
-  const text = blocks.get(decl);
-  if (!text?.includes("body = some")) continue;
-  const [, name, home] = /name = '([^']+)'; home = (\d+);/.exec(text)!;
-  const slots = text.match(/slots = \[([^\]]*)\]/)?.[1]?.match(/'[^']*'/g)?.length ?? 0;
-  const code = [...text.slice(text.indexOf("code = ["), text.indexOf("lines = ["))
-    .matchAll(/^      (.*?),?  -- (\d+)$/gm)].map(m => m[1]!);
-  const method = new RegExp(`^(\\w+) = template false ${index} `, "m").exec(bindings)?.[1];
-  const tag = method && new RegExp(`ghost (\\w+) = \\{ M\\.${method} \\};`).exec(machine)?.[1];
-  const vector = /sig = .*typ \(named Array′ \(more \(typ Int64\) \(more \(bits Int64 1\) empty\)\)\)/.test(text);
-  bodies.push({ name: name!, home: Number(home), decl: decl!, event: Number(index), slots, code, vector,
-    arity: Number(/nargs = (\d+)/.exec(text)?.[1]) - 1, method, tag });
-}
+export const world = Number([...image.matchAll(/^  adds \S+?,? +-- (\d+)$/gm)].at(-1)![1]) + 1;
+export const bodies: Body[] = [...exported.values()].map(m =>
+  installed.methods.find(b => b.event === m.event) ?? m);
 
 export function select(name: string) {
   const found = bodies.filter(b => b.name === name && b.home === 2);

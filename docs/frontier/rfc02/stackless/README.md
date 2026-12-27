@@ -8,9 +8,9 @@ finished in another process. It's written in Rattle and proved against the [defi
 
 The contract names no case that's covered (`basis/src/Prefix.antt`, `Report`). It held when the interpreter refused everything, and doesn't change when it learns more.
 
-The first image covers `f`, `s`, `gcds`, `pairs`, `twice` and `power` of [unknown-inputs](../unknown-inputs) on Int64 arguments, plus the small methods they call.
-The second image has a recursive countdown (`depth.jl`). Both have one thread and a fixed heap. The first image is a copy, since its method numbers are in the code.
-Run `bun lower.ts` in this directory to regenerate the instruction vectors. A build checks them against that copy.
+The original image covers `f`, `s`, `gcds`, `pairs`, `twice` and `power` of [unknown-inputs](../unknown-inputs) on Int64 arguments, plus the small methods they call.
+The second image has a recursive countdown (`depth.jl`). Both have one thread and a fixed heap. The first image grows by appending entries. See [install](../install).
+Run `bun lower.ts` here to regenerate the names, dispatch, proofs, checkpoint tags and instruction vectors from `methods.tsv` and the image. Use `--check` to compare them. A build checks the generated code against the image.
 
 For nested loops and calls, start with `first(false, Word::Pairs, Word::Int(4))` or `first(false, Word::Twice, Word::Int(4))`.
 The [checkpoint tests](checkpoint/src/tests.rt) save before dispatch and after 100 moves, restore and check the remaining count and result.
