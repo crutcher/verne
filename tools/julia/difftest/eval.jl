@@ -36,6 +36,9 @@ const SCALAR = (length, getindex, first, last, iterate, lastindex, firstindex)
 # `typemax` and its kin, and `round` and its kin, of two arguments have no method, whatever their types (#2605, #2609).
 const NOT_ARITH = (===, !==, println, print, throw, Char, Float64, Int64, Bool, ^, typemax, typemin, floatmax, floatmin, round, trunc, floor, ceil, SCALAR...)
 function refused_pair(f, x, y)
+    # A `BigInt` with any number is `unsupported_big`'s to refuse: its `/` and its step with a float give a
+    # `BigFloat`, by promotion, whatever the other's width (#1450's layer 6).
+    (x isa BigInt || y isa BigInt) && return false
     any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
     (x isa Float64 || y isa Float64) && (nofit(x) || nofit(y)) && return true
     # `/` converts each integer to a float at its own type (#2166): Verne has it where an `Int64` holds each.
@@ -56,7 +59,7 @@ end
 # What Verne refuses of a call with a `BigInt` (#1450, eval's `big_refusal` and `bigs`): `big`, `BigInt` or
 # `BigFloat` of other than one integer or float (`big` of a float is a `BigFloat`, #1450's layer 5b); a
 # collection's operation on one; any operation but the arithmetic, the comparisons and those that only read
-# one; a comparison of one argument (a function, as of other numbers); and of the arithmetic, a step with a float that isn't a comparison, `/`, a shift of a machine integer
+# one; a comparison of one argument (a function, as of other numbers); and of the arithmetic, a step with a float that isn't `+ - * /` or a comparison (#1450's layer 6), a shift of a machine integer
 # by a `BigInt`, a left shift by 2^24 bits or more (rc1 runs out of memory), and a step with no number.
 const BIG_READS = (==, !=, ===, !==, println, print, tuple, typeof, isa, string, repr, getfield, throw)
 const BIG_ARITH = (+, -, *, div, rem, mod, fld, cld, &, |, xor, <<, >>, >>>, <, <=, >, >=, ~, /)
@@ -64,7 +67,6 @@ const SHIFTS = (<<, >>, >>>)
 function big_step_refused(f, x, y)
     x isa BigInt || y isa BigInt || return false
     if x isa Integer && y isa Integer
-        f === (/) && return true
         f === (~) && return false
         if any(g -> f === g, SHIFTS)
             x isa BigInt || return true
@@ -73,7 +75,7 @@ function big_step_refused(f, x, y)
         end
         return false
     end
-    (x isa Float64 || y isa Float64) && return !any(g -> f === g, (<, <=, >, >=))
+    (x isa Float64 || y isa Float64) && return !any(g -> f === g, (<, <=, >, >=, +, -, *, /))
     true
 end
 function unsupported_big(f, args)
