@@ -27,6 +27,7 @@ Add a case there first, then its write-up here.
 | [0008](0008-bigint-second-sign.md) | `parse(BigInt, …)` accepts a second sign and inner spaces that every other integer type rejects | #189 |
 | [0009](0009-bottom-bound-specificity.md) | Two types can each be more specific than the other, through a variable bounded by `Union{}` | #2393 |
 | [0010](0010-unpacking-value.md) | An assignment that unpacks into its own right-hand side has the wrong value | #3035 |
+| [0011](0011-static-parameter-order.md) | Whether a static parameter has a value can depend on how the `where` is written | #3053 |
 
 ## Fixes in the fork's Julia
 
