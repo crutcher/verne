@@ -41,6 +41,9 @@ arguments, the heap, how many objects there are. Serial numbers, published addre
 | of the 19, ever returned normally | 14 |
 | of the 19, can go round a loop | 0 |
 
+The lot had quotas: twenty places went to kinds that we wanted to see (three methods that write to a vector, three that read one, four with a loop, two that throw, and so on), ten to any method. Of those ten, 6 melt blind
+and 7 after the repair; of the four with a loop, none. So neither number is a share of the 283.
+
 **Read 19 of 30 as "straight code melts".** Of the 14 that return, 12 took the same number of moves on every input we gave them: `length`, `firstindex`, `eachindex`, `axes1`, `midpoint`, `+%`, `-`, `<`, `bswap`,
 `top_set_bit`, `unchecked_oneto` and a constructor, `Box`. `StepRange` and `UInt64(::Int64)` have more than one path. The four drawn for their loops all fail. Five only throw: four as Julia does,
 and `collect_to!` with a `MethodError` where Julia returns the vector, since our image lacks a method of `iterate`. That one says nothing.
