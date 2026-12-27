@@ -1,0 +1,131 @@
+-- A driver of the actual move. The log is a witness for proofs.
+-- At run time keep the current state, the cursor and the count.
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌-◌, ◌≤◌
+from native.Bool use leb, leb-eq-true_iff
+from native.Nat use le_trans, sub-zero, suc-sub-suc
+from std.Bool use Bool, cond, false, true
+from std.List use [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Datum, Ending, Input, Map, Request, State, Task, Text
+from julia.Lists use join, len
+from julia.Rows use Judge
+from julia.Step use move
+from julia.Meaning use Log, Sight, beginning, run, talk, view
+from julia.Driven use Begins, Talk
+
+-- One concrete depth policy counts even suspended tasks. A starting
+-- state should already fit. Each check is on the proposed successor.
+abbrev pub deepest : Map Task → ℕ
+deepest [] = 0
+deepest ((r, t) ∷ ts) = max (len t.stack) (deepest ts)
+
+abbrev pub depth : State → ℕ
+depth s = deepest s.tasks
+
+-- This is a pure proposal. No device operation is performed here.
+-- A cursor may hold the remaining input or a scheduler and a host model.
+abbrev pub Plan : Type 0 → Type 0
+Plan C = C → Sight → ℕ × Input × C
+
+abbrev pub Slice : Type 0 → Type 0
+Slice C = Log × C
+
+abbrev prepend : {C : Type 0} → ℕ → Input → Slice C → Slice C
+prepend i u x = ((i, u) ∷ x.0, x.1)
+
+mod _ {C : Type 0} (J : Judge) (choose : Plan C) (need : State → ℕ) where
+  abbrev pub drive : ℕ → ℕ → State → C → Slice C
+  drive zero d s c = ([], c)
+  drive (suc f) d s c = elim s.over [
+      some e ↦ ([], c)
+    | none ↦
+      let p = choose c (view s) in
+      let t = move J p.0 p.1 s in
+      cond (leb (need t) d) (prepend p.0 p.1 (drive f d t p.2)) ([], c)
+    ]
+
+  -- Continue from a recorded prefix, charging only for the accepted moves.
+  abbrev pub resume : ℕ → ℕ → State → Slice C → Slice C
+  resume f d s x =
+    let y = drive (f - len x.0) d (run J x.0 s) x.1 in
+    (join x.0 y.0, y.1)
+
+  empty : (m b : ℕ) (s : State) (c : C) → drive m b s c ≡ resume m b s ([], c)
+  empty m b s c = rw (sub-zero m) refl
+
+  next : (m b : ℕ) (s : State) (i : ℕ) (u : Input) (x : Slice C) →
+      prepend i u (resume m b (move J i u s) x) ≡ resume (suc m) b s (prepend i u x)
+  next m b s i u x = rw (suc-sub-suc m (len x.0)) refl
+
+  -- Increasing either bound can only extend the execution. The equality
+  -- includes the final host cursor, even for two successive cuts.
+  pub extend : (n m a b : ℕ) (s : State) (c : C) → n ≤ m → a ≤ b →
+      drive m b s c ≡ resume m b s (drive n a s c)
+  extend zero m a b s c fuel room = empty m b s c
+  extend (suc n) zero a b s c fuel room = absurd omega
+  extend (suc n) (suc m) a b s c fuel room =
+    let p = choose c (view s) in
+    let t = move J p.0 p.1 s in
+    split s.over refl (leb (need t) a) refl (extend n m a b t p.2 omega room)
+    where
+      p : ℕ × Input × C
+      p = choose c (view s)
+      t : State
+      t = move J p.0 p.1 s
+      split : (o : Option Ending) → s.over ≡ o → (ok : Bool) → leb (need t) a ≡ ok →
+          drive m b t p.2 ≡ resume m b t (drive n a t p.2) →
+          drive (suc m) b s c ≡ resume (suc m) b s (drive (suc n) a s c)
+      split (some e) ended ok test ih = rw ended (rw ended at (empty (suc m) b s c))
+      split none live false test ih = simp (live, test) (simp live at (empty (suc m) b s c))
+      split none live true test ih =
+        let allow = (leb-eq-true_iff (need t) b).1 (le_trans ((leb-eq-true_iff (need t) a).0 test) room) in
+        simp (live, test, allow) (ap (prepend p.0 p.1) ih ∙ next m b s p.0 p.1 (drive n a t p.2))
+
+  -- The whole conversation, including writes and their replies, in order.
+  pub prefix : (n m a b : ℕ) (s : State) (c : C) → n ≤ m → a ≤ b →
+      Begins (talk J (drive n a s c).0 s) (talk J (drive m b s c).0 s)
+  prefix n m a b s c fuel room =
+    let x = drive n a s c in
+    let t = run J x.0 s in
+    let y = drive (m - len x.0) b t x.1 in
+    (talk J y.0 t, ap (λ z. talk J z.0 s) (extend n m a b s c fuel room) ∙ beginning J x.0 y.0 s)
+
+  still : (n a : ℕ) (s : State) (c : C) (e : Ending) → s.over ≡ some e → drive n a s c ≡ ([], c)
+  still zero a s c e done = refl
+  still (suc n) a s c e done = rw done refl
+
+  no_more : (l : Log) → join l [] ≡ l
+  no_more [] = refl
+  no_more (p ∷ l) = ap (λ r. p ∷ r) (no_more l)
+
+  -- This covers returned values, uncaught exceptions, exits and every Stop.
+  -- The very same log implies the same state by applying run J to both sides.
+  pub finished : (n m a b : ℕ) (s : State) (c : C) (e : Ending) → n ≤ m → a ≤ b →
+      (run J (drive n a s c).0 s).over ≡ some e →
+      drive m b s c ≡ drive n a s c
+  finished n m a b s c e fuel room done =
+    let x = drive n a s c in
+    extend n m a b s c fuel room
+    ∙ ap (λ y. (join x.0 y.0, y.1)) (still (m - len x.0) b (run J x.0 s) x.1 e done)
+    ∙ ap (λ l. (l, x.1)) (no_more x.0)
+
+-- Any fixed stateful output rule can interpret write acknowledgements,
+-- for instance by keeping just the number of bytes actually accepted.
+-- It acts once per exchange. There is no extra flush at a cut.
+mod _ {H : Type 0} (emit : H → Request → Datum → H × Text) where
+  abbrev pub output : H → Talk → Text
+  output h [] = []
+  output h ((q, d) ∷ l) = let e = emit h q d in e.1 ++ output e.0 l
+
+  suffix : (h : H) (l r : Talk) → (more : Text) × (output h (join l r) ≡ output h l ++ more)
+  suffix h [] r = (output h r, refl)
+  suffix h ((q, d) ∷ l) r =
+    let e = emit h q d in
+    let (more, eq) = suffix e.0 l r in
+    (more, ap (λ bs. e.1 ++ bs) eq ∙ sym (append_assoc e.1 (output e.0 l) more))
+
+  -- Apply to the two transcripts and the witness returned by prefix.
+  pub bytes_prefix : (h : H) (l k : Talk) → Begins l k →
+      (more : Text) × (output h k ≡ output h l ++ more)
+  bytes_prefix h l k (r, eq) = rw eq (suffix h l r)

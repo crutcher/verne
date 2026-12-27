@@ -1,0 +1,20 @@
+import { run } from "./driver";
+import { controls } from "./controls";
+import { laws } from "./laws";
+import { transport } from "./transport";
+import { source, archive } from "./source";
+import { versions } from "./versions";
+import { searches } from "./search";
+import { predict, proof } from "./predict";
+
+const selection = process.argv.slice(2);
+const want = (s: string) => !selection.length || selection.includes(s);
+if (want("controls")) run("controls", controls);
+if (want("transport")) run("transport", transport);
+if (want("boundaries")) run("boundaries", laws);
+if (want("source")) run("source", source);
+if (want("search")) run("search", searches);
+if (want("predict")) run("predict", predict());
+if (want("versions")) versions();
+if (want("archive")) archive();
+if (want("proof")) proof();

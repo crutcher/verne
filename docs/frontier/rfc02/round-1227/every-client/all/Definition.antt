@@ -1,0 +1,250 @@
+-- One thread in the exported world. Between calls keep an arbitrary heap,
+-- allocator and address state. The slot, code, and program counter are live.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌
+from native.List use drop
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use State, Body, Cell, Frame, Stmt, Task, Thread, Val, Ref, Ending,
+  start, write, number, statement, returned, return, slot
+from julia.Lists use len, at1, set1, join, all_of
+from julia.Verbs use perform, on_end, Do
+from julia.Rows use unit, int, can't_happen
+from julia.Calls use frame_of, Next
+from julia.Step use here, done, complete, settled, outcome, put_value, move
+from julia.Driven use Host, Talk, drive, input_for
+from julia.Run use booted
+from julia.Choice use ours
+from julia.Meaning use heard
+from native.Nat use zero-add, suc-add
+from own.CallsImage use image
+from own.Client use Op, bump, add, reset, say, command, script, body, value, step, outputs, cursor
+from Rattle.base.specs.Print use print_int
+
+abbrev pub accept : Host
+accept t (write fd bs) = number (len bs)
+accept t q = number 0
+
+abbrev pub initial : State
+initial = booted image unit []
+
+abbrev world : ℕ
+world = len image.defs.events
+
+abbrev thread : Thread
+thread = record { number = 0; runs = start 0; next = none }
+
+abbrev task : Frame → Task
+task fr = record { stack = [ fr ]; doing = statement; caught = [] }
+
+abbrev pub active : State → Frame → State
+active h fr = record h { tasks = [ (start 0, task fr) ]; defs = image.defs;
+  threads = [ thread ]; over = none }
+
+abbrev pub live : Body → ℕ → List Cell → ℕ → Frame
+live c i vs x = record (frame_of none c [] [] world) {
+  pc = suc i; slots = [ some (int x) ]; vals = vs }
+
+-- Expose just the fetch in the real first move. On return Julia fetches
+-- the same statement a second time to decide where the value goes.
+abbrev pub resume : State → Frame → Option Stmt → State
+resume h fr fetch =
+  let t = task fr in
+  let attempt : Do Next = elim fetch [
+    some st ↦ done (here ours thread t fr.world none) [] fr st
+    | none ↦ can't_happen "past the end of the code" ] in
+  let (g, s) = perform (start 0) (on_end attempt (complete (start 0) t)) (active h fr) in
+  settled 0 thread (outcome (start 0) t g) s
+
+abbrev pub run : ℕ → State → Talk × State
+run k s = drive ours accept k ([], s)
+
+pub fetch : (h : State) (fr : Frame) (st : Stmt) → at1 fr.body.code fr.pc ≡ some st →
+  run 1 (active h fr) ≡ ([], resume h fr (some st))
+fetch h fr st e = ap (λ p. ([], resume h fr p)) e
+
+abbrev pub saved : Op → ℕ → List Cell → List Cell
+saved say i vs = set1 vs (suc i) (some unit)
+saved _ i vs = vs
+
+abbrev delivered : Op → ℕ → Val
+delivered say x = unit
+delivered op x = int (step op x)
+
+pub save : (a : Op) (c : Body) (i : ℕ) (vs : List Cell) (x : ℕ) →
+  at1 c.code (suc i) ≡ some (command a) →
+  put_value (delivered a x) (live c i vs x)
+    ≡ live c (suc i) (saved a i vs) (step a x)
+save bump c i vs x e = rw e
+save (reset b) c i vs x e = rw e
+save (add n) c i vs x e = rw e
+save say c i vs x e = rw e
+
+-- Count moves after the caller has entered the method.
+abbrev pub Silent : Op → ℕ → Type 0
+Silent a k = (h : State) (c : Body) (i : ℕ) (vs : List Cell) (x : ℕ) →
+  let fr = live c i vs x in
+  run k (resume h fr (some (command a))) ≡ ([], active h (put_value (int (step a x)) fr))
+
+pub bump_returns : Silent bump 6
+bump_returns h c i vs x = refl
+
+pub reset_returns : (b : Bool) → Silent (reset b) 1
+reset_returns b h c i vs x = refl
+
+pub add_returns : (n : ℕ) → Silent (add n) 3
+add_returns n h c i vs x = refl
+
+-- A print certificate mentions only the input state and the word. It must
+-- work under every client, with the real stack, including the return.
+abbrev pub writes : ℕ → Talk
+writes x = [ (write 1 (print_int x), number (len (print_int x))), (write 1 [ 10 ], number 1) ]
+
+abbrev pub Prints : State → ℕ → State → Type 0
+Prints h x t = (c : Body) (i : ℕ) (vs : List Cell) → (k : ℕ) ×
+  let fr = live c i vs x in
+  run k (resume h fr (some (command say))) ≡ (writes x, active t (put_value unit fr))
+
+abbrev pub Lines : State → List ℕ → Type 0
+Lines h [] = Unit {0}
+Lines h (x ∷ xs) = (t : State) × Prints h x t × Lines t xs
+
+abbrev pub transcript : List ℕ → Talk
+transcript [] = []
+transcript (x ∷ xs) = join (writes x) (transcript xs)
+
+-- How to compose two segments. The host accepts every write independently
+-- of the history, so shifting a history through a drive is sound.
+assoc : (a b c : Talk) → join (join a b) c ≡ join a (join b c)
+assoc [] b c = refl
+assoc (x ∷ xs) b c = ap (λ ys. x ∷ ys) (assoc xs b c)
+
+pub split : (a b : ℕ) (p : Talk × State) →
+  drive ours accept (a + b) p ≡ drive ours accept b (drive ours accept a p)
+split zero b p = rw zero-add
+split (suc a) b (t, s) = rw suc-add (split a b (drive ours accept 1 (t, s)))
+
+abbrev prepend : Talk → Talk × State → Talk × State
+prepend a p = (join a p.0, p.1)
+
+shift : (a : Talk) (k : ℕ) (b : Talk) (s : State) →
+  drive ours accept k (join a b, s) ≡ prepend a (drive ours accept k (b, s))
+shift a zero b s = refl
+shift a (suc k) b s =
+  let u = input_for accept b s in
+  let t = move ours 0 u s in
+  ap (λ v. drive ours accept k (v, t)) (assoc a b (heard s 0 u)) ∙
+  shift a k (join b (heard s 0 u)) t
+
+abbrev pub observe : Talk × State → Talk × Option Ending
+observe r = (r.0, r.1.over)
+
+abbrev Answers : State → ℕ → Talk → ℕ → Type 0
+Answers s k t x = observe (run k s) ≡ (t, some (returned (int x)))
+
+-- Here the prefixes have either zero or two packets.
+pub nil : (t : Talk) → join t [] ≡ t
+nil [] = refl
+nil (x ∷ xs) = ap (λ ys. x ∷ ys) (nil xs)
+
+chain : (s t : State) (a b : ℕ) (p q : Talk) (x : ℕ) →
+  run a s ≡ (p, t) → Answers t b q x → Answers s (a + b) (join p q) x
+chain s t a b p q x e f = ap observe (split a b ([], s)) ∙
+  ap (λ r. observe (drive ours accept b r)) e ∙
+  ap (λ l. observe (drive ours accept b (l, t))) (sym (nil p)) ∙
+  ap observe (shift p b [] t) ∙ ap (λ r. (join p r.0, r.1)) f
+
+abbrev pub ticks : Op → ℕ → ℕ
+ticks bump k = 6
+ticks (reset b) k = 1
+ticks (add n) k = 3
+ticks say k = k
+
+abbrev pub moves : Body → ℕ → List Cell → (ops : List Op) (x : ℕ) (h : State) → Lines h (outputs ops x) → ℕ
+moves c i vs [] x h cert = 1
+moves c i vs (say ∷ ops) x h cert = suc ((cert.1 c i vs).0 + moves c (suc i) (saved say i vs) ops x cert.0 cert.2)
+moves c i vs (a ∷ ops) x h cert = suc (ticks a 0 + moves c (suc i) vs ops (step a x) h cert)
+
+abbrev prefix : Op → ℕ → Talk
+prefix say x = writes x
+prefix _ x = []
+
+mod _ (c : Body) (i : ℕ) (vs : List Cell) (x : ℕ) (h : State) where
+  advance : (a : Op) (ops : List Op) → drop i c.code ≡ script (a ∷ ops) →
+    (k : ℕ) (t : State) →
+    run k (resume h (live c i vs x) (some (command a))) ≡
+      (prefix a x, active t (put_value (delivered a x) (live c i vs x))) →
+    (b : ℕ) (q : Talk) (y : ℕ) →
+    (drop (suc i) c.code ≡ script ops →
+      Answers (active t (live c (suc i) (saved a i vs) (step a x))) b q y) →
+    Answers (active h (live c i vs x)) (suc (k + b)) (join (prefix a x) q) y
+  advance a ops e k t call b q y tail =
+    let cur = cursor c.code i (command a) (script ops) e in
+    let fr = live c i vs x in
+    let next = active t (live c (suc i) (saved a i vs) (step a x)) in
+    let result = call ∙ ap (λ r. (prefix a x, active t r)) (save a c i vs x cur.1) in
+    ap (λ r. observe (drive ours accept (k + b) r)) (fetch h fr (command a) cur.1) ∙
+      chain (resume h fr (some (command a))) next k b (prefix a x) q y result (tail cur.2)
+
+rest : (ops : List Op) (c : Body) (i : ℕ) (vs : List Cell) (x : ℕ) (h : State)
+  (cert : Lines h (outputs ops x)) → drop i c.code ≡ script ops →
+  Answers (active h (live c i vs x)) (moves c i vs ops x h cert) (transcript (outputs ops x)) (value ops x)
+rest [] c i vs x h cert e =
+  let st = return (slot 1) in
+  ap observe (fetch h (live c i vs x) st (cursor c.code i st [] e).1)
+rest (bump ∷ ops) c i vs x h cert e =
+  let y = step bump x in
+  advance c i vs x h bump ops e 6 h (bump_returns h c i vs x)
+    (moves c (suc i) vs ops y h cert) (transcript (outputs ops y)) (value ops y)
+    (rest ops c (suc i) vs y h cert)
+rest (reset b ∷ ops) c i vs x h cert e =
+  advance c i vs x h (reset b) ops e 1 h (reset_returns b h c i vs x)
+    (moves c (suc i) vs ops 99 h cert) (transcript (outputs ops 99)) (value ops 99)
+    (rest ops c (suc i) vs 99 h cert)
+rest (add n ∷ ops) c i vs x h cert e =
+  let y = step (add n) x in
+  advance c i vs x h (add n) ops e 3 h (add_returns n h c i vs x)
+    (moves c (suc i) vs ops y h cert) (transcript (outputs ops y)) (value ops y)
+    (rest ops c (suc i) vs y h cert)
+rest (say ∷ ops) c i vs x h cert e =
+  advance c i vs x h say ops e (cert.1 c i vs).0 cert.0 (cert.1 c i vs).1
+    (moves c (suc i) (saved say i vs) ops x cert.0 cert.2) (transcript (outputs ops x)) (value ops x)
+    (rest ops c (suc i) (saved say i vs) x cert.0 cert.2)
+
+-- Start as a top-level thunk in the loaded world, with no running client.
+abbrev pub enter : Body → State
+enter c = active initial (frame_of none c [] [] world)
+
+abbrev pub budget : (n : ℕ) (ops : List Op) → Lines initial (outputs ops n) → ℕ
+budget n ops cert =
+  let c = body n ops in
+  suc (moves c 1 (all_of (len c.code) none) ops n initial cert)
+
+pub runs : (n : ℕ) (ops : List Op) (cert : Lines initial (outputs ops n)) →
+  observe (run (budget n ops cert) (enter (body n ops))) ≡
+    (transcript (outputs ops n), some (returned (int (value ops n))))
+runs n ops cert =
+  let c = body n ops in
+  rest ops c 1 (all_of (len c.code) none) n initial cert refl
+
+-- The actual first move enters a frame with a particular Method object
+-- and an empty list of static arguments. No result inspection is needed.
+abbrev target : Talk × State → Option (Ref × List Val)
+target ([], s) = elim s.tasks [
+  (start zero, t) ∷ [] ↦ elim t.stack [
+    fr ∷ _ ↦ elim fr.method [ some r ↦ some (r, fr.statics) | none ↦ none ]
+  | [] ↦ none ]
+  | _ ↦ none ]
+target _ = none
+
+abbrev pub Selects : Op → ℕ → Type 0
+Selects a k = (h : State) (c : Body) (i : ℕ) (vs : List Cell) (x : ℕ) →
+  at1 c.code (suc i) ≡ some (command a) →
+  target (run 1 (active h (live c i vs x))) ≡ some (start k, [])
+
+pub specific : Selects bump 3
+specific h c i vs x e = ap target (fetch h (live c i vs x) (command bump) e)
+
+pub fallback : (b : Bool) → Selects (reset b) 221
+fallback b h c i vs x e = ap target (fetch h (live c i vs x) (command (reset b)) e)

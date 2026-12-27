@@ -1,0 +1,105 @@
+-- Two local rounding choices for direct Float64 calls of muladd_float.
+-- The left edge is always the original move. Only the right edge uses
+-- the fma intrinsic. Keep the operand bits at the fork for inspection.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from julia.Calls use value
+from julia.Choice use ours
+from julia.Intrinsics use intrinsic, intrinsic_of
+from julia.Known use Float64
+from julia.Lists use at1
+from julia.Maps use get
+from julia.Names use fma_float, muladd_float
+from julia.Run use quietly
+from julia.State use
+    Arg, Ending, Frame, State, Stmt, Task, Text, Thread, Val, assign, bits, call, calling, eval, quiet, statement
+from julia.Step use complete, move, operands, outcome, settled, spot_of
+from julia.Types use same_ty
+from julia.Verbs use got, on_end, perform
+
+abbrev pub Triple : Type 0
+Triple = ℕ × ℕ × ℕ
+
+-- Record the frame just below the intrinsic caller. In these images the
+-- top frame belongs to Base.muladd. Keep the statement number since a
+-- line can contain multiple calls. This label never controls execution.
+abbrev pub Caller : Type 0
+Caller = Option (Text × ℕ × ℕ)
+
+abbrev pub Site : Type 0
+Site = Caller × Triple
+
+abbrev caller : List Frame → Caller
+caller (top ∷ fr ∷ rest) = some (fr.body.name, (spot_of fr).line, fr.pc)
+caller stack = none
+
+-- Use the ordinary intrinsic checks, exception handling and delivery.
+abbrev candidate : Thread → Task → State → List Val → Option (Site × State)
+candidate th task s (fn ∷ bits t x ∷ bits u y ∷ bits v z ∷ []) =
+  elim (intrinsic_of fn) [
+    some muladd_float ↦
+      let args = [ bits t x, bits u y, bits v z ] in
+      let act = on_end (value (intrinsic fma_float ours args)) (complete th.runs task) in
+      let (g, next) = perform th.runs act s in
+      cond (same_ty t Float64 && same_ty u Float64 && same_ty v Float64)
+        (some ((caller task.stack, (x, y, z)), settled 0 th (outcome th.runs task g) next)) none
+  | _ ↦ none ]
+candidate th task s vs = none
+
+abbrev direct : Option Stmt → Option (List Arg)
+direct (some (eval (call args))) = some args
+direct (some (assign n (call args))) = some args
+direct _ = none
+
+-- Read the callee as a value. The source may call an alias. If fetching
+-- any operand fails, there is no arithmetic choice at this move.
+abbrev look : Thread → Task → State → Frame → Option (Site × State)
+look th task s fr = elim (direct (at1 fr.body.code fr.pc)) [
+    some args ↦ let (g, next) = perform th.runs (operands fr args) s in
+      elim g [ got vs ↦ candidate th task next vs | _ ↦ none ]
+  | none ↦ none ]
+
+abbrev pub alternative : State → Option (Site × State)
+alternative s = elim s.over [
+    some e ↦ none
+  | none ↦ elim s.threads [
+      [] ↦ none
+    | th ∷ rest ↦ elim (get th.runs s.tasks) [
+        none ↦ none
+      | some task ↦ elim task.doing [
+          calling fn args w ↦ candidate th task s (fn ∷ args)
+        | statement ↦ elim task.stack [ [] ↦ none | fr ∷ below ↦ look th task s fr ]
+        | _ ↦ none ] ] ] ]
+
+pub data Tree : Type 0 where
+  leaf : Option Ending → Tree
+  fork : Site → Tree → Tree → Tree
+
+-- Every branch gets the same move limit. A leaf keeps any timeout (none),
+-- refusal, exception or exit. Our tests demand an actual Bool return.
+abbrev pub explore : ℕ → State → Tree
+explore zero s = leaf s.over
+explore (suc n) s =
+  let normal = explore n (move ours 0 quiet s) in
+  elim (alternative s) [ none ↦ normal | some p ↦ fork p.0 normal (explore n p.1) ]
+
+abbrev pub original : Tree → Option Ending
+original (leaf e) = e
+original (fork xyz l r) = original l
+
+-- For every start and budget, ignoring all alternatives recovers exactly
+-- the ending (including absence of one) of the definition's quiet run.
+pub baseline : (n : ℕ) (s : State) → original (explore n s) ≡ (quietly ours n s).over
+baseline zero s = refl
+baseline (suc n) s = pick (alternative s) (baseline n (move ours 0 quiet s))
+  where
+    pick : (a : Option (Site × State)) →
+      original (explore n (move ours 0 quiet s)) ≡ (quietly ours (suc n) s).over →
+      original (elim a [ none ↦ explore n (move ours 0 quiet s)
+                       | some p ↦ fork p.0 (explore n (move ours 0 quiet s)) (explore n p.1) ])
+      ≡ (quietly ours (suc n) s).over
+    pick none ih = ih
+    pick (some p) ih = ih

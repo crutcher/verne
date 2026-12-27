@@ -1,0 +1,170 @@
+-- The evaluator has two reachable type stores. Only the first call on a
+-- Boolean interns a new tuple. Keep the trace and foreign state arbitrary.
+from Prim.Native.Nat use ℕ, suc, ◌-◌
+from native.List use drop, get_elem?, length, set
+from native.Bool use eqb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌, ap
+from text.TextBytes use bytes
+from own.Setup use setup, thunk
+from own.Client use Op, bump, reset, add, say, args, instr, step, code, listing, outputs, value, cursor
+from Rattle.eval.specs.Process use Process, Event, write, stdout, start, with_bodies, printed, emit
+from Rattle.eval.specs.Foreign use Answer
+from Rattle.eval.specs.EvalIr use Machine, eval_ir_in, runner, depth, step_with, entry, next, Result, finished, run_from_with, stmt_at, eval_ir_in_with, s_call_with, Called, enter
+from Rattle.facts.specs.Lemmas.State use done
+from Rattle.ir.specs use CodeInfo, Stmt, ret, slot
+from Rattle.base.specs use Value, int, bool, nothing, ok
+from Rattle.base.specs.Print use print_int
+from Rattle.eval.specs.Monad use Step
+
+abbrev pub installed : Process
+installed = elim setup [ none ↦ start | some p ↦ p ]
+
+-- This expression just names the second process. No warm-up is run by the client.
+abbrev pub store : Bool → Process
+store false = installed
+store true = (eval_ir_in 10 (thunk (bytes "pick") (bool true)) installed).1
+
+pub stores : (setup ≡ some installed) × (length (store false).defs.store ≡ 124) × (length (store true).defs.store ≡ 125)
+unfolding own.File.RUN
+stores = (refl, refl, refl)
+
+abbrev warm : Op → Bool → Bool
+warm (reset b) z = true
+warm _ z = z
+
+abbrev pub line : ℕ → List ℕ
+line n = (print_int n ++ []) ++ [ 10 ]
+
+abbrev tell : List Event → ℕ → List Event
+tell l x = l ++ [ write stdout (line x) ]
+
+abbrev log : Op → ℕ → List Event → List Event
+log say x t = tell t x
+log _ x t = t
+
+abbrev pub events : List Event → List ℕ → List Event
+events t [] = t
+events t (x ∷ xs) = events (tell t x) xs
+
+abbrev Vals : Type 0
+Vals = List (Option Value)
+
+abbrev save : Op → ℕ → Vals → Vals
+save say i vs = set vs (i - 1) (some nothing)
+save _ i vs = vs
+
+abbrev live : Bool → List Event → Vals → ℕ → Machine
+live z t vs x = record {
+  frame = record { slots = [ some (int x) ]; values = vs; statics = []; handlers = []; excs = [] };
+  process = record (with_bodies none (store z)) { trace = t };
+  world = installed.defs.world }
+
+abbrev bodies : Option (List CodeInfo)
+bodies = installed.bodies
+
+-- Keep a reserve for the longest body even at the last call.
+abbrev reserve : ℕ → ℕ
+reserve k = suc (suc (suc (suc k)))
+
+abbrev One : Op → Bool → Type 1
+One a z = (S : Type 0) (fa : Answer S) (s : S) (k : ℕ) (ci : CodeInfo) (i : ℕ)
+  (t : List Event) (vs : Vals) (x : ℕ) →
+  step_with fa (runner fa bodies depth (reserve k)) bodies ci i (instr a) (live z t vs x, s)
+  ≡ (done next, (live (warm a z) (log a x t) (save a i vs) (step a x), s))
+
+newline : (digits : List ℕ) (p : Process) →
+  printed (digits ++ [ 10 ]) p ≡ emit (write stdout (digits ++ [ 10 ])) p
+newline [] p = refl
+newline (b ∷ bs) p = refl
+
+showing : (z : Bool) (t : List Event) (vs : Vals) (i x : ℕ) →
+  record (live z t (save say i vs) x) { process = printed (line x) (live z t vs x).process } ≡
+  live z (tell t x) (save say i vs) x
+showing z t vs i x = rw (newline (print_int x ++ []) (live z t vs x).process)
+
+one : (a : Op) (z : Bool) → One a z
+unfolding own.File.RUN
+one bump false S fa s k ci i t vs x = refl
+one bump true S fa s k ci i t vs x = refl
+one (reset b) false S fa s k ci i t vs x = refl
+one (reset b) true S fa s k ci i t vs x = refl
+one (add n) false S fa s k ci i t vs x = refl
+one (add n) true S fa s k ci i t vs x = refl
+one say false S fa s k ci i t vs x = ap (λ m. (done next, (m, s))) (showing false t vs i x)
+one say true S fa s k ci i t vs x = ap (λ m. (done next, (m, s))) (showing true t vs i x)
+
+fetch : (ci : CodeInfo) (i : ℕ) (st : Stmt) →
+  get_elem? ci.code i ≡ some st → stmt_at ci (suc i) ≡ some st
+fetch ci i st e =
+  let nz : eqb (suc i) 0 ≡ false = grind in
+  let pred : suc i - 1 ≡ i = omega in
+  rw (nz, pred) e
+
+-- An unbounded program has its own budget. Adding slack is harmless.
+abbrev cost : List Op → ℕ → ℕ
+cost [] k = k
+cost (a ∷ ops) k = suc (cost ops k)
+
+abbrev pub fuel : List Op → ℕ → ℕ
+fuel ops k = suc (reserve (cost ops k))
+
+told : (a : Op) (ops : List Op) (x : ℕ) (t : List Event) →
+  events (log a x t) (outputs ops (step a x)) ≡ events t (outputs (a ∷ ops) x)
+told bump ops x t = refl
+told (add n) ops x t = refl
+told (reset b) ops x t = refl
+told say ops x t = refl
+
+mod _ {S : Type 0} (fa : Answer S) (s : S) where
+  abbrev observe : Result × (Machine × S) → Result × List Event × S
+  observe r = (r.0, r.1.0.process.trace, r.1.1)
+
+  abbrev from_here : CodeInfo → ℕ → ℕ → Machine → Result × List Event × S
+  from_here ci i k m = observe (run_from_with fa (runner fa bodies depth) bodies ci k (suc i) (m, s))
+
+  rest : (ops : List Op) (k : ℕ) (ci : CodeInfo) (i : ℕ) → drop i ci.code ≡ listing ops →
+    (z : Bool) (t : List Event) (vs : Vals) (x : ℕ) →
+    from_here ci i (reserve (cost ops k)) (live z t vs x)
+      ≡ (finished (ok (int (value ops x))), events t (outputs ops x), s)
+  rest [] k ci i here z t vs x =
+    rw (fetch ci i (ret (slot 1)) (cursor ci.code i (ret (slot 1)) [] here).0)
+  rest (a ∷ ops) k ci i here z t vs x =
+    let c = cursor ci.code i (instr a) (listing ops) here in
+    rw (fetch ci i (instr a) c.0, one a z S fa s (cost ops k) ci (suc i) t vs x, ← told a ops x t)
+      (rest ops k ci (suc i) c.2 (warm a z) (log a x t) (save a (suc i) vs) (step a x))
+
+  abbrev pub actual : ℕ → List Op → ℕ → Result × List Event × S
+  actual n ops k =
+    let r = eval_ir_in_with fa (fuel ops k) (code n ops) installed s in (r.0, r.1.trace, r.2)
+
+  pub runs : (n : ℕ) (ops : List Op) (k : ℕ) →
+    actual n ops k ≡ (finished (ok (int (value ops n))), events [] (outputs ops n), s)
+  unfolding own.File.RUN
+  runs n ops k =
+    let ci = code n ops in
+    let vs = (entry ci (with_bodies none installed)).frame.values in
+    ap (λ r. (Rattle.eval.specs.EvalIr.out_of_calls r.0, r.1, r.2))
+      (rest ops k ci 1 refl false [] vs n)
+
+-- Observe entry separately. At x = 98 a return of 99 cannot distinguish
+-- the two methods. An entered body's code number is its index plus one.
+abbrev target : Step Called → Option (ℕ × List Value)
+target (done (enter k fr)) = some (k, fr.statics)
+target _ = none
+
+abbrev pub Selects : Op → ℕ → Type 0
+Selects a k = (z : Bool) (t : List Event) (vs : Vals) (x : ℕ) (ci : CodeInfo) →
+  target (s_call_with bodies ci (args a) (live z t vs x)).0 ≡ some (k, [])
+
+pub specific : Selects bump 38
+unfolding own.File.RUN
+specific false t vs x ci = refl
+specific true t vs x ci = refl
+
+pub fallback : (b : Bool) → Selects (reset b) 39
+unfolding own.File.RUN
+fallback b false t vs x ci = refl
+fallback b true t vs x ci = refl

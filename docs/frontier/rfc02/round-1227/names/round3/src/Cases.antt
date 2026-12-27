@@ -1,0 +1,189 @@
+-- Compute the finite resolver itself, including cases that defeat
+-- simpler pruning rules and the old depth guard.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from std.Bool use Bool, true, false, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.LengthImage use image
+from julia.State use Event, State, Val, Text, def, bits, sym, start, constant, ELSEWHERE,
+    NOWHERE, uses, exports, means, imported, bottom, every, more, named, empty, typ, var, tvar
+from julia.Globals use declare_const_row, Finding, walk, it_is, not_here, too_deep, read_global, clashing, nothing_known
+from julia.Define use import_row
+from julia.Verbs use Do, throw, stop, threw, stopped, defines, definitions, got, perform, ◌>>=◌, ◌>>◌, give
+from julia.Lists use join, len
+from julia.Rows use decimal
+from package.third.Lookup use find
+use package.third.Import as I
+
+-- A real image has both a via-using success and incomplete modules.
+length : find image.defs.events [] (2, bytes "length") ≡
+    walk 20 image.defs.events [] 2 (bytes "length")
+length = refl
+
+owner : (find image.defs.events [] (2, bytes "length")).1 ≡ some (1, bytes "length")
+owner = refl
+
+partial : find image.defs.events [] (2, bytes "__name_outside_this_image__") ≡ (not_here, none)
+partial = refl
+
+-- The attacks in round2/src/Visits.antt.
+abbrev a : Text
+a = bytes "a"
+
+-- The first trip to 2 is through a known miss. The second is direct.
+abbrev gap : List Event
+gap = [ uses 0 1, uses 0 2, exports 1 a, means 1 a (imported NOWHERE a false),
+       uses 1 2, exports 2 a, uses 2 3, uses 3 ELSEWHERE ]
+
+-- Two closed Tuple{T,T} where T constants. Equality forgets the binder.
+abbrev pair : ℕ → Val
+pair i =
+  let t = tvar (start i) (bytes "T") bottom K.Any in
+  typ (every t (named K.Tuple′ (more (typ (var t)) (more (typ (var t)) empty))))
+
+-- Re-entering 0 in the other mode reaches 3 before 4.
+abbrev loop : List Event
+loop = [ uses 0 1, uses 0 3, exports 0 a, exports 1 a, means 1 a (imported NOWHERE a false),
+         uses 1 2, exports 2 a, uses 2 0, uses 2 4, exports 3 a, exports 4 a,
+         means 3 a (constant (some (pair 3))), means 4 a (constant (some (pair 4))) ]
+
+lost : find gap [] (0, a) ≡ (not_here, none)
+lost = refl
+
+changed : find loop [] (0, a) ≡ (it_is (constant (some (pair 4))), none)
+changed = refl
+
+-- Julia's ReimportSource as in round2/src/Replay.antt, up to the
+-- destination search in the second request. Module 0 is Source.
+abbrev set : ℕ → ℕ → Do Val
+set m v = declare_const_row (def K.Module m) (sym a) (some (bits K.Int64 v))
+
+abbrev link : Bool → ℕ → ℕ → Bool → Do Text
+link c t s b = do
+  r ← import_row c (def K.Module t) (def K.Module s) (sym a) (sym a) b
+  defines [] [] r.1
+  give r.0
+
+abbrev via : ℕ → ℕ
+via zero = 0
+via (suc n) = 6 + n
+
+abbrev client : Bool → Bool → Text
+client true true = bytes "ImportImport"
+client true false = bytes "ImportUsing"
+client false true = bytes "UsingImport"
+client false false = bytes "UsingUsing"
+
+abbrev names : ℕ → Text → List (Text × ℕ)
+names zero x = [ (bytes "Source", 4), (bytes "Reexporter", 4), (bytes "Other", 4),
+                 (x, 5), (bytes "Env", 4), (bytes "Clients", 4) ]
+names (suc n) x = names n x ++ [ (join (bytes "Via") (decimal (suc n)), 4) ]
+
+abbrev init : ℕ → Text → State
+init n x = record {
+  heap = []; makers = []; numbers = []; serial = 0; sites = []; room = 0; tasks = [];
+  defs = record {types = []; modules = names n x; events = []}; threads = []; over = none
+}
+
+abbrev chain : Bool → ℕ → Do Text
+chain c zero = give []
+chain c (suc n) = chain c n >> link c (via (suc n)) (via n) false
+
+abbrev before : Bool → Bool → Do (Finding × Finding)
+before c i = do
+  set 0 1
+  link c 1 0 true
+  set 2 1
+  chain c 19
+  link c 3 (via 19) i
+  d ← definitions
+  give (walk 20 d.events [] 3 a, find d.events [] (3, a))
+
+long : (c i j : Bool) → (perform (start 0) (before c i) (init 19 (client i j))).0 ≡
+       got ((too_deep, none), (it_is (constant (some (bits K.Int64 1))), some (0, a)))
+long c i j = refl
+
+-- Install the new rule's events without replacing any Julia definition.
+abbrev bring : Bool → ℕ → Text → ℕ → Text → Bool → Do (List Event)
+bring c t x s y imp = do
+  d ← definitions
+  elim (I.link d.events (record {to = (t,x); src = (s,y); circles = c; explicit = imp})) [
+    got es ↦ defines [] [] es >> give es
+    | threw e ↦ throw e
+    | stopped w ↦ stop w
+  ]
+
+abbrev relays : Bool → ℕ → Do (List Event)
+relays c zero = give []
+relays c (suc n) = relays c n >> bring c (via (suc n)) a (via n) a false
+
+abbrev retry : Bool → Bool → Bool → Do (List Event × Val)
+retry c i j = do
+  set 0 1
+  bring c 1 a 0 a true
+  set 2 1
+  relays c 19
+  bring c 3 a (via 19) a i
+  change ← bring c 3 a 1 a j
+  bring c (via 19) a 2 a false
+  set 2 2
+  d ← definitions
+  v ← read_global (len d.events) 3 a
+  give (change, v)
+
+repaired : (c i j : Bool) → (perform (start 0) (retry c i j) (init 19 (client i j))).0 ≡
+    got ([ means 3 a (imported 1 a (j || i)) ], bits K.Int64 1)
+repaired c i j = refl
+
+-- ExportSeveralNames. Renaming Z.x to N.y makes two additions of
+-- exports at M change U.y twice. M, Z, N, U are 0, 1, 2, 3.
+abbrev x : Text
+x = bytes "x"
+abbrev y : Text
+y = bytes "y"
+abbrev known : ℕ → Text → ℕ → Event
+known m z n = means m z (constant (some (bits K.Int64 n)))
+
+abbrev split_export : ℕ → ℕ → Do (Finding × (Finding × Finding))
+split_export first second = do
+  defines [] [] [ known 0 x 1, known 0 y 2, uses 1 0 ]
+  bring true 2 y 1 x true
+  defines [] [] [ exports 2 y, uses 3 first, uses 3 second ]
+  d ← definitions
+  defines [] [] [ exports 0 x ]
+  e ← definitions
+  defines [] [] [ exports 0 y ]
+  f ← definitions
+  give (find d.events [] (3,y), (find e.events [] (3,y), find f.events [] (3,y)))
+
+abbrev changes : ℕ → ℕ → Type 0
+changes i j = (perform (start 0) (split_export i j) (init 0 (bytes "U"))).0 ≡
+  got ((nothing_known, none), ((it_is (constant (some (bits K.Int64 1))), some (0,x)), (clashing, none)))
+
+before_M : changes 2 0
+before_M = refl
+
+after_M : changes 0 2
+after_M = refl
+
+-- RebindingAmbiguousSource. Unlike a new export, installing an explicit
+-- alias can remove edges. Both clients recover the other value.
+abbrev ambiguous : Do (Finding × (Finding × (Finding × Finding)))
+ambiguous = do
+  defines [] [] [ known 0 x 1, exports 0 x, known 1 x 2, exports 1 x, exports 3 x, uses 3 0, uses 3 1 ]
+  bring true 4 x 3 x true
+  defines [] [] [ exports 4 x, uses 5 3, uses 5 1, uses 6 4, uses 6 1 ]
+  d ← definitions
+  bring true 3 x 2 x true
+  f ← definitions
+  give (find d.events [] (5,x), (find d.events [] (6,x), (find f.events [] (5,x), find f.events [] (6,x))))
+
+abbrev two : Finding
+two = (it_is (constant (some (bits K.Int64 2))), some (1,x))
+
+recovered : (perform (start 0) ambiguous (init 1 (bytes "Ambiguous"))).0 ≡
+    got ((clashing, none), ((clashing, none), (two, two)))
+recovered = refl

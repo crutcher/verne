@@ -1,0 +1,128 @@
+-- When can replay stand in for obtaining each next Form on demand?
+-- H is the supplier's private state. For source it must include the
+-- source position, pending work, host state and any observations.
+-- The supplier also sees the exact loader cursor. It may return a changed
+-- Julia state, for example when a macro mutates an object before execution.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+from native.Nat use add-zero, suc-add, zero-add
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from julia.Lists use each, join, len
+from julia.State use State
+from cold.Loader use Form, Result, load, succeeded
+from own.Cut use Cursor, agrees, failed, initial, ready, result, run, tick
+
+pub data Response (H : Type 0) : Type 0 where
+  missing : Response H
+  eof : Response H
+  issue : H → State → Form → Response H
+
+abbrev pub clean : Cursor → Bool
+clean (ready [] r) = succeeded r.state.over
+clean _ = false
+
+-- Expansion may change Julia state. It cannot silently revive a failed
+-- walk, lose a caller, or change the loader's counters.
+abbrev pub install : State → Cursor → Cursor
+install s (failed r) = failed r
+install s (ready stack r) = ready stack (record r { state = s })
+
+-- An ordinary captured Form claims no change to the shared state during
+-- production. A second kind of entry makes that change explicit.
+pub data Entry : Type 0 where
+  plain : Form → Entry
+  changed : State → Form → Entry
+
+abbrev pub form : Entry → Form
+form (plain f) = f
+form (changed s f) = f
+
+abbrev pub shared : Entry → Cursor → State
+shared (plain f) c = (result c).state
+shared (changed s f) c = s
+
+abbrev pub advance : ℕ → Entry → Cursor → Cursor
+advance fuel e c = tick fuel (form e) (install (shared e c) c)
+
+abbrev pub replay : ℕ → List Entry → Cursor → Cursor
+replay fuel [] c = c
+replay fuel (e ∷ es) c = replay fuel es (advance fuel e c)
+
+pub plain_run : (fuel : ℕ) (fs : List Form) (c : Cursor)
+  → replay fuel (each plain fs) c ≡ run fuel fs c
+plain_run fuel [] c = refl
+plain_run fuel (f ∷ fs) (ready stack r) = plain_run fuel fs (tick fuel f (ready stack r))
+plain_run fuel (f ∷ fs) (failed r) = plain_run fuel fs (failed r)
+
+mod _ {H : Type 0} (ask : H → Cursor → Response H) (fuel : ℕ) where
+  -- This driver has no tape. Only explicit EOF with a successful result
+  -- and no waiting caller can produce an answer. The bound counts Forms.
+  abbrev pub drive : ℕ → H → Cursor → Option (H × Cursor)
+  drive zero h c = elim (ask h c) [
+      eof ↦ elim (clean c) [ true ↦ some (h, c) | false ↦ none ]
+    | _ ↦ none
+    ]
+  drive (suc n) h c = elim (ask h c) [
+      eof ↦ elim (clean c) [ true ↦ some (h, c) | false ↦ none ]
+    | issue k s f ↦ drive n k (tick fuel f (install s c))
+    | missing ↦ none
+    ]
+
+  -- One equation per reached request. Each is at its actual input, and
+  -- covers the next private state, the shared state and the entire Form.
+  abbrev pub Links : List Entry → H → Cursor → H → Type 0
+  Links [] h c z = h ≡ z
+  Links (e ∷ es) h c z = (k : H) × (ask h c ≡ issue k (shared e c) (form e))
+    × Links es k (advance fuel e c) z
+
+  -- Any amount of future work can follow the segment, even across an
+  -- include boundary. It need not be supplied in advance.
+  pub segment : (es : List Entry) (h : H) (c : Cursor) (z : H) (n : ℕ)
+    → Links es h c z → drive (len es + n) h c ≡ drive n z (replay fuel es c)
+  segment [] h c z n p = rw (zero-add n, p) refl
+  segment (e ∷ es) h c z n (k, eq, tail) =
+    rw (suc-add (len es) n, eq) (segment es k (advance fuel e c) z n tail)
+
+  abbrev pub Boot : List Entry → H → Cursor → H → Type 0
+  Boot es h c z = Links es h c z
+    × (ask z (replay fuel es c) ≡ eof) × (clean (replay fuel es c) ≡ true)
+
+  pub certified : (es : List Entry) (h : H) (c : Cursor) (z : H)
+    → Boot es h c z → drive (len es) h c ≡ some (z, replay fuel es c)
+  certified es h c z (links, end_eq, ok) =
+    rw (← add-zero (len es), segment es h c z 0 links, end_eq, ok) refl
+
+  -- An unchanged tape certified this way yields the original Loader.load
+  -- result, including its heap. No rule for Julia syntax is assumed here.
+  abbrev pub output : Option (H × Cursor) → Option (H × Result)
+  output none = none
+  output (some (h, c)) = some (h, result c)
+
+  pub promote : (fs : List Form) (h : H) (s : State) (z : H)
+    → Boot (each plain fs) h (initial s) z
+    → output (drive (len (each plain fs)) h (initial s)) ≡ some (z, load fuel fs s)
+  promote fs h s z proof =
+    ap output (certified (each plain fs) h (initial s) z proof)
+      ∙ ap (λ c. some (z, result c)) (plain_run fuel fs (initial s))
+      ∙ ap (λ r. some (z, r)) (agrees fuel fs (initial s))
+
+  -- A segment checked on its own names its exact output endpoint. The
+  -- next proof can refer only to that endpoint. Glue uses neither side's
+  -- computation by reduction, only the local proofs and their types.
+  abbrev pub Receipt : List Entry → H → Cursor → H → Cursor → Type 0
+  Receipt es h c z d = Links es h c z × (replay fuel es c ≡ d)
+
+  pub glue : (xs ys : List Entry) (h : H) (c : Cursor) (k : H) (d : Cursor) (z : H) (t : Cursor)
+    → Receipt xs h c k d → Receipt ys k d z t → Receipt (join xs ys) h c z t
+  glue [] ys h c k d z t (eq, same) r = rw (eq, same) r
+  glue (e ∷ es) ys h c k d z t ((j, eq, tail), same) r =
+    let (links, saved) = glue es ys j (advance fuel e c) k d z t (tail, same) r in
+    ((j, eq, links), saved)
+
+  pub finish : (es : List Entry) (h : H) (c : Cursor) (z : H) (d : Cursor)
+    → Receipt es h c z d → ask z d ≡ eof → clean d ≡ true
+    → drive (len es) h c ≡ some (z, d)
+  finish es h c z d (links, eq) last ok =
+    rw (← add-zero (len es), segment es h c z 0 links, eq, last, ok) refl

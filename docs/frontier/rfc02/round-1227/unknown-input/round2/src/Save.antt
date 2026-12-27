@@ -1,0 +1,136 @@
+-- A hint says how far to run and which saved statement value to try.
+-- A hint can be wrong. Only a payload of 0 or 1 permits a shortcut.
+-- The type tag is carried along unchanged.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+from julia.State use Cell, Frame, Map, State, Task, bits
+from julia.Lists use set, set1
+
+-- A missing SSA cell reads as empty. Out-of-range writes do nothing.
+abbrev pub get : List Cell → ℕ → Cell
+get [] i = none
+get (v ∷ vs) zero = v
+get (v ∷ vs) (suc n) = get vs n
+
+get_put : (vs : List Cell) (n : ℕ) → set vs n (get vs n) ≡ vs
+get_put [] n = refl
+get_put (v ∷ vs) zero = refl
+get_put (v ∷ vs) (suc n) = ap (λ tail. v ∷ tail) (get_put vs n)
+
+abbrev pub peek : List Cell → ℕ → Cell
+peek vs zero = none
+peek vs (suc n) = get vs n
+
+at_same : (vs : List Cell) (j : ℕ) → set1 vs j (peek vs j) ≡ vs
+at_same vs zero = refl
+at_same vs (suc n) = get_put vs n
+
+abbrev pub from_stack : ℕ → List Frame → Cell
+from_stack j [] = none
+from_stack j (f ∷ fs) = peek f.vals j
+
+abbrev pub into_stack : ℕ → Cell → List Frame → List Frame
+into_stack j c [] = []
+into_stack j c (f ∷ fs) = record f { vals = set1 f.vals j c } ∷ fs
+
+stack_same : (j : ℕ) (fs : List Frame) → into_stack j (from_stack j fs) fs ≡ fs
+stack_same j [] = refl
+stack_same j (f ∷ fs) = rw (at_same f.vals j) refl
+
+abbrev pub from_tasks : ℕ → Map Task → Cell
+from_tasks j [] = none
+from_tasks j (p ∷ ps) = from_stack j p.1.stack
+
+abbrev pub into_tasks : ℕ → Cell → Map Task → Map Task
+into_tasks j c [] = []
+into_tasks j c (p ∷ ps) = (p.0, record p.1 { stack = into_stack j c p.1.stack }) ∷ ps
+
+tasks_same : (j : ℕ) (ts : Map Task) → into_tasks j (from_tasks j ts) ts ≡ ts
+tasks_same j [] = refl
+tasks_same j (p ∷ ps) = rw (stack_same j p.1.stack) refl
+
+abbrev pub read : ℕ → State → Cell
+read j s = from_tasks j s.tasks
+
+abbrev pub write : ℕ → State → Cell → State
+write j s c = record s { tasks = into_tasks j c s.tasks }
+
+pub restore : (j : ℕ) (s : State) → write j s (read j s) ≡ s
+restore j s = rw (tasks_same j s.tasks) refl
+
+abbrev pub set_bit : Cell → Bool → Cell
+set_bit (some (bits t n)) b = some (bits t (cond b 1 0))
+set_bit _ b = none
+
+abbrev pub fork : ℕ → State → Bool → State
+fork j s b = write j s (set_bit (read j s) b)
+
+-- No guess about the payload of an unrecognized cell is necessary.
+abbrev pub decide : {A : Type 0} → Cell → A → A → A → A
+decide (some (bits t zero)) l r fallback = r
+decide (some (bits t (suc zero))) l r fallback = l
+decide _ l r fallback = fallback
+
+-- A schedule contains arbitrary blocks of actual execution. The
+-- following blocks can differ between the two branches when the state
+-- directs them to different code. Both get the same schedule.
+abbrev pub Schedule : Type 0
+Schedule = List ((State → State) × ℕ)
+
+abbrev pub run : Schedule → State → State
+run [] s = s
+run (p ∷ ps) s = run ps (p.0 s)
+
+pub data Plan (I A : Type 0) : Type 0 where
+  emit : (I → A) → Plan I A
+  ask : (I → Cell) → Plan I A → Plan I A → Plan I A
+
+abbrev pub save : {I A : Type 0} → Schedule → (I → State) → (State → A) → Plan I A
+save [] f end = emit (λ i. end (f i))
+save {I} (p ∷ ps) f end =
+  let s : I → State = λ i. p.0 (f i) in
+  ask (λ i. read p.1 (s i))
+    (save ps (λ i. fork p.1 (s i) true) end)
+    (save ps (λ i. fork p.1 (s i) false) end)
+
+abbrev pub play : {I A : Type 0} → Plan I A → I → Option A
+play (emit a) i = some (a i)
+play (ask q l r) i = decide (q i) (play l i) (play r i) none
+
+-- None declines to predict anything. Some must be exactly right.
+abbrev pub Correct : {A : Type 0} → Option A → A → Type 0
+Correct none a = Unit
+Correct (some b) a = b ≡ a
+
+cell_ok : {A : Type 0} (k : Cell → A) (c : Cell) (l r : Option A) →
+  Correct l (k (set_bit c true)) → Correct r (k (set_bit c false)) →
+  Correct (decide c l r none) (k c)
+cell_ok k (some (bits t zero)) l r hl hr = hr
+cell_ok k (some (bits t (suc zero))) l r hl hr = hl
+cell_ok k _ l r hl hr = tt
+
+-- k can perform arbitrary effects in the definition and return the
+-- entire resulting state. No congruence proof for a row occurs here.
+pub fork_ok : {A : Type 0} (k : State → A) (j : ℕ) (s : State) (l r : Option A) →
+  Correct l (k (fork j s true)) → Correct r (k (fork j s false)) →
+  Correct (decide (read j s) l r none) (k s)
+fork_ok {A} k j s l r hl hr =
+  back (k (write j s (read j s))) (ap k (restore j s))
+    (cell_ok (λ c. k (write j s c)) (read j s) l r hl hr)
+  where
+    back : (v : A) → v ≡ k s → Correct (decide (read j s) l r none) v →
+      Correct (decide (read j s) l r none) (k s)
+    back v e proof = rw (← e) proof
+
+pub correct : {I A : Type 0} (ps : Schedule) (f : I → State) (end : State → A) (i : I) →
+  Correct (play (save ps f end) i) (end (run ps (f i)))
+correct [] f end i = refl
+correct {I} (p ∷ ps) f end i =
+  fork_ok (λ s. end (run ps s)) p.1 (p.0 (f i))
+    (play (save {I = I} ps (λ x. fork p.1 (p.0 (f x)) true) end) i)
+    (play (save {I = I} ps (λ x. fork p.1 (p.0 (f x)) false) end) i)
+    (correct ps (λ x. fork p.1 (p.0 (f x)) true) end i)
+    (correct ps (λ x. fork p.1 (p.0 (f x)) false) end i)

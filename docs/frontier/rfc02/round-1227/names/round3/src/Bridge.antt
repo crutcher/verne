@@ -1,0 +1,313 @@
+-- Every lookup, at any path and depth, is a walk on these rows.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Event, ELSEWHERE, Meaning, Text, constant, declared, imported, variable
+from julia.Globals use
+    Finding, Found, Key, among, back_to, clashing, closer, ended_at, exported, from_used, is_nowhere,
+    it_is, not_here, nothing_known, offered, one_place, own, same_meaning, used_by, walk
+from package.own.Snapshot use finish, given, live, pair_up, select
+from package.own.Tables use View, view
+from package.third.Rule use Answer, Graph, Row, deep, done, empty, fold, hole, node, restore, slow, unit
+from package.third.Band use assoc, closure, left, mix, norm, right
+
+-- Keep order and multiplicity. ELSEWHERE signals a partial image.
+abbrev pub children : View → Text → List ℕ → List Key
+children v x [] = []
+children v x (j ∷ js) =
+  let ks = children v x js in
+  cond (eqb j ELSEWHERE) ks (cond (v.gives j x) ((j, x) ∷ ks) ks)
+
+abbrev pub has : ℕ → List ℕ → Bool
+has n [] = false
+has n (j ∷ js) = eqb n j || has n js
+
+abbrev pub partials : View → List ℕ → Bool
+partials v [] = false
+partials v (j ∷ js) = has ELSEWHERE (v.users j) || partials v js
+
+abbrev pub warn : Bool → Finding
+warn b = cond b hole empty
+
+abbrev pub row : View → Key → Option Meaning → Row
+row v k (some (imported j y b)) = record {
+  kids = [ (j, y) ]; pass = true; signal = λ _. empty; blank = none; alias = true }
+row v k (some (constant none)) = record {
+  kids = []; pass = true; signal = λ _. empty; blank = some k; alias = false }
+row v k (some a) = record {
+  kids = []; pass = true; signal = λ _. (it_is a, some k); blank = none; alias = false }
+row v k none =
+  let js = v.users k.0 in
+  let pass = not (v.absent k.0 k.1) in
+  record {
+    kids = children v k.1 js; pass = pass; blank = none; alias = false;
+    signal = λ p. warn ((p && pass) && (has ELSEWHERE js || partials v js)) }
+
+abbrev pub rows : View → Graph
+rows v k = row v k (v.local_at k.0 k.1)
+
+abbrev pub graph : List Event → Graph
+graph es = rows (view es)
+
+-- A result offered by a using edge has no bare declaration and no import.
+-- A false flag hides only reports of an incomplete image.
+abbrev clean : Finding → Finding
+clean a = live (offered a)
+
+abbrev valid : Finding → Type 0
+valid a = norm a ≡ a
+
+abbrev mask : Bool → Finding → Finding
+mask true a = a
+mask false (not_here, s) = empty
+mask false a = a
+
+record Fits (a : Finding) (r : Answer) : Type 0 where
+  ready : valid (clean a)
+  tracks : (t : Bool) → r.at t ≡ mask t (clean a)
+  restores : restore r ≡ live a
+
+mask_valid : (t : Bool) (a : Finding) → valid a → valid (mask t a)
+mask_valid true a h = h
+mask_valid false (not_here, s) h = refl
+mask_valid false a h = h
+
+already : (a : Finding) → valid (live a) → clean a ≡ live a
+already (it_is (constant none), s) h = absurd cc
+already (it_is a, s) h = refl
+already (f, s) h = refl
+
+abbrev join : Finding → Finding → Finding
+join a b = live (pair_up a b)
+
+-- Pushing a mask through agreement does not change the winning source.
+distribute : (t : Bool) (a b : Finding) →
+    join (mask t (live a)) (mask t (live b)) ≡ mask t (join a b)
+distribute true (it_is a, s) (it_is b, q) = refl
+distribute true (it_is a, some k) (g, q) = refl
+distribute true (it_is a, none) (g, q) = refl
+distribute true (f, s) (it_is b, q) = refl
+distribute true (f, s) (g, q) = refl
+distribute false (it_is a, s) (it_is b, q) =
+  go (same_meaning a b) (one_place (it_is a, s) (it_is b, q))
+  where
+    go : (c : Bool) (p : Option Key) → live (cond c (it_is a) clashing, p) ≡ mask false (live (cond c (it_is a) clashing, p))
+    go true p = refl
+    go false p = refl
+distribute false (it_is a, some k) (g, q) = refl
+distribute false (it_is a, none) (g, q) = refl
+distribute false (f, s) (it_is b, q) = refl
+distribute false (f, s) (g, q) = refl
+
+combine : (a b : Finding) → valid (live a) → valid (live b) → (t : Bool) →
+    mix (mask t (live a)) (mask t (live b)) ≡ mask t (join a b)
+combine a b h i t =
+  ap₂ join (mask_valid t (live a) h) (mask_valid t (live b) i) ∙ distribute t a b
+
+combined : (a b : Finding) → valid (live a) → valid (live b) → valid (join a b)
+combined a b h i = rw (← combine a b h i true) (closure (live a) (live b))
+
+-- A warning can be moved past a successful answer. Moving two successes
+-- past each other would need more, since the first picks the representative.
+swap : (a : Finding) → join hole a ≡ join a hole
+swap (it_is a, some k) = refl
+swap (it_is a, none) = refl
+swap (f, s) = refl
+
+front : (u : Bool) (a : Finding) → mix (warn u) a ≡ mix a (warn u)
+front false a = left a ∙ sym (right a)
+front true a = swap (norm a)
+
+move : (u : Bool) (a b : Finding) → mix (warn u) (mix a b) ≡ mix a (mix (warn u) b)
+move u a b = sym (assoc (warn u) a b) ∙ ap (λ z. mix z b) (front u a) ∙ assoc a (warn u) b
+
+both : (t u v : Bool) → warn (t && (u || v)) ≡ mix (warn (t && v)) (warn (t && u))
+both false u v = refl
+both true true true = refl
+both true true false = refl
+both true false true = refl
+both true false false = refl
+
+split : (t u v : Bool) (a : Finding) →
+    mix (warn (t && (u || v))) a ≡ mix (warn (t && v)) (mix (warn (t && u)) a)
+split t u v a = ap (λ z. mix z a) (both t u v) ∙ assoc (warn (t && v)) (warn (t && u)) a
+
+-- Compare an entire using list. Hoist all its ELSEWHERE entries into
+-- one signal. Keep a separate test for partial images one level down.
+record Offers (a : Finding) (u : Bool) (f : Bool → Finding) : Type 0 where
+  ready : valid (live a)
+  tracks : (t : Bool) → mix (warn (t && u)) (f t) ≡ mask t (live a)
+
+raise : (t u : Bool) (a : Finding) →
+    mix (warn (t && (true || u))) a ≡ mix (mask t hole) (mix (warn (t && u)) a)
+raise false u a = split false u true a
+raise true false a = split true false true a
+raise true true a = split true true true a
+
+advance : (out sell : Bool) (a b : Finding) (u : Bool) (g : Key → Answer) (k : Key) (ks : List Key) →
+    Fits a (g k) → Offers b u (fold mix g ks).at →
+    Offers (pair_up (given out sell a) b) (out || u)
+      (fold mix g (cond out ks (cond sell (k ∷ ks) ks))).at
+advance true sell a b u g k ks h z = record {
+  ready = combined hole b refl z.ready;
+  tracks = λ t. raise t u ((fold mix g ks).at t) ∙
+    ap (mix (mask t hole)) (z.tracks t) ∙ combine hole b refl z.ready t }
+advance false false a b u g k ks h z = record { ready = z.ready; tracks = z.tracks }
+advance false true a b u g k ks h z = record {
+  ready = combined (offered a) b h.ready z.ready;
+  tracks = λ t. move (t && u) ((g k).at t) ((fold mix g ks).at t) ∙
+    ap₂ mix (h.tracks t) (z.tracks t) ∙ combine (offered a) b h.ready z.ready t }
+
+flip : (j k : ℕ) → eqb j k ≡ eqb k j
+flip j k = grind
+
+uses : (es : List Event) (x : Text) (f : ℕ → Finding) (g : Key → Answer) →
+    ((j : ℕ) → Fits (f j) (g (j, x))) → (js : List ℕ) →
+    Offers (from_used f es x js) (has ELSEWHERE js) (fold mix g (children (view es) x js)).at
+uses es x f g ih [] = record { ready = refl; tracks = go }
+  where
+    go : (t : Bool) → mix (warn (t && false)) empty ≡ mask t empty
+    go false = refl
+    go true = refl
+uses es x f g ih (j ∷ js) = rw (flip ELSEWHERE j)
+  (advance (eqb j ELSEWHERE) (exported j x es) (f j) (from_used f es x js) (has ELSEWHERE js)
+    g (j, x) (children (view es) x js) (ih j) (uses es x f g ih js))
+
+-- The image can explicitly say there is no binding. In that case it
+-- suppresses both the warning from this row and those from its children.
+abbrev adjust : Bool → Bool → Found → Found
+adjust absent down nothing_known = cond (down && not absent) not_here nothing_known
+adjust absent down not_here = cond absent nothing_known not_here
+adjust absent down f = f
+
+abbrev answer : Key → Bool → Bool → Finding → Finding
+answer k absent down a = ended_at k (adjust absent down a.0, a.1)
+
+observe : (t absent down : Bool) (k : Key) (a : Finding) →
+    join (warn ((t && not absent) && down)) (mask (t && not absent) (live a)) ≡
+    mask t (live (answer k absent down a))
+observe false true true k (nothing_known, s) = refl
+observe false true false k (nothing_known, s) = refl
+observe false false true k (nothing_known, s) = refl
+observe false false false k (nothing_known, s) = refl
+observe false true d k (not_here, s) = refl
+observe false false d k (not_here, s) = refl
+observe false b d k (f, s) = refl
+observe true true true k (nothing_known, s) = refl
+observe true true false k (nothing_known, s) = refl
+observe true true d k (not_here, s) = refl
+observe true true d k (f, s) = refl
+observe true false true k (nothing_known, s) = refl
+observe true false true k (not_here, s) = refl
+observe true false true k (f, s) = refl
+observe true false false k (nothing_known, s) = refl
+observe true false false k (not_here, s) = refl
+observe true false false k (f, s) = refl
+
+warning : (t : Bool) → valid (warn t)
+warning true = refl
+warning false = refl
+
+conclude : (k : Key) (absent down : Bool) (a : Finding) (u : Bool) (f : Bool → Finding) →
+    Offers a u f → (t : Bool) →
+    mix (warn ((t && not absent) && (u || down))) (f (t && not absent)) ≡
+      mask t (live (answer k absent down a))
+conclude k b d a u f z t =
+  let p = t && not b in
+  split p u d (f p) ∙ ap (mix (warn (p && d))) (z.tracks p) ∙
+  ap₂ join (warning (p && d)) (mask_valid p (live a) z.ready) ∙ observe t b d k a
+
+-- A using row can never return a bare declaration.
+fitted : (a : Finding) (r : Answer) → r.blank ≡ none → valid (r.at true) →
+    ((t : Bool) → r.at t ≡ mask t (live a)) → Fits a r
+fitted a r h v e =
+  let q : valid (live a) = rw (← e true) v in
+  let p = already a q in
+  record {
+    ready = rw p q;
+    tracks = λ t. e t ∙ ap (mask t) (sym p);
+    restores = rw h (e true) }
+
+through : (es : List Event) (k : Key) (f : ℕ → Finding) (g : Key → Answer) →
+    ((j : ℕ) → Fits (f j) (g (j, k.1))) →
+    Fits (finish es k.0 k.1 (from_used f es k.1 (used_by k.0 es)))
+      (node mix (row (view es) k none) (fold mix g (children (view es) k.1 (used_by k.0 es))))
+through es k f g ih =
+  let v = view es in
+  let js = v.users k.0 in
+  let r = row v k none in
+  let a = from_used f es k.1 js in
+  let s = fold mix g r.kids in
+  fitted (finish es k.0 k.1 a) (node mix r s) refl (closure (r.signal true) (s.at r.pass))
+    (conclude k (is_nowhere k.0 k.1 es) (partials v js) a (has ELSEWHERE js) s.at
+      (uses es k.1 f g ih js))
+
+-- An explicit import has a single successor. Its row copies that
+-- successor's blank field as well as both of its masked answers.
+single : (a : Finding) (r : Answer) → Fits a r → (t : Bool) →
+    mix empty (mix (r.at (t && true)) empty) ≡ r.at t
+single a r h t =
+  left (mix (r.at (t && true)) empty) ∙ closure (r.at (t && true)) empty ∙
+  right (r.at (t && true)) ∙ ap norm (h.tracks (t && true)) ∙
+  mask_valid (t && true) (clean a) h.ready ∙ ap (λ b. mask b (clean a)) (identity t) ∙ sym (h.tracks t)
+  where
+    identity : (b : Bool) → (b && true) ≡ b
+    identity true = refl
+    identity false = refl
+
+relay : (a : Finding) (r : Answer) → Fits a r →
+    Fits a (record {blank = r.blank; at = λ t. mix empty (mix (r.at (t && true)) empty)})
+relay a r h = record {
+  ready = h.ready;
+  tracks = λ t. single a r h t ∙ h.tracks t;
+  restores = ap restore (λ i. record {blank = r.blank; at = λ t. single a r h t i}) ∙ h.restores }
+
+fixed : (a : Finding) → a ≡ mask false a → (t : Bool) → a ≡ mask t a
+fixed a h true = refl
+fixed a h false = h
+
+step : (es : List Event) (k : Key) (seen : Bool) (s : Option Key) (d : Option Meaning)
+    (f : ℕ → Text → Finding) (g : Key → Answer) → ((j : Key) → Fits (f j.0 j.1) (g j)) →
+    Fits (cond seen (nothing_known, s) (select k.0 k.1 d f
+      (finish es k.0 k.1 (from_used (λ j. f j k.1) es k.1 (used_by k.0 es)))))
+      (cond seen (unit empty)
+        (node mix (row (view es) k d) (fold mix g (row (view es) k d).kids)))
+step es k true s d f g ih = record { ready = refl; tracks = fixed empty refl; restores = refl }
+step es k false s (some (imported j y b)) f g ih = relay (f j y) (g (j, y)) (ih (j, y))
+step es k false s (some (constant none)) f g ih = record {
+  ready = refl; tracks = fixed empty refl; restores = refl }
+step es k false s (some (constant (some v))) f g ih = record {
+  ready = refl; tracks = fixed (it_is (constant (some v)), some k) refl; restores = refl }
+step es k false s (some (variable r t)) f g ih = record {
+  ready = refl; tracks = fixed (it_is (variable r t), some k) refl; restores = refl }
+step es k false s (some (declared r)) f g ih = record {
+  ready = refl; tracks = fixed (it_is (declared r), some k) refl; restores = refl }
+step es k false s none f g ih = through es k (λ j. f j k.1) g (λ j. ih (j, k.1))
+
+complete : (n : ℕ) (es : List Event) (p : List Key) (k : Key) →
+    Fits (walk n es p k.0 k.1) (slow mix n (graph es) p k)
+complete zero es p k = record { ready = refl; tracks = fixed deep refl; restores = refl }
+complete (suc n) es p k =
+  step es k (among k p) (closer (back_to k p) es) (own k.0 k.1 es)
+    (walk n es (k ∷ p)) (slow mix n (graph es) (k ∷ p)) (complete n es (k ∷ p))
+
+budget : (a : Finding) → done (clean a) ≡ done a
+budget (it_is (constant none), s) = refl
+budget (it_is a, s) = refl
+budget (f, s) = refl
+
+pub depth : (n : ℕ) (es : List Event) (p : List Key) (k : Key) →
+    done ((slow mix n (graph es) p k).at true) ≡ done (walk n es p k.0 k.1)
+depth n es p k = ap done ((complete n es p k).tracks true) ∙ budget (walk n es p k.0 k.1)
+
+pub agrees : (n : ℕ) (es : List Event) (p : List Key) (k : Key) →
+    restore (slow mix n (graph es) p k) ≡ live (walk n es p k.0 k.1)
+agrees n es p k = (complete n es p k).restores
+
+pub bridge : (n : ℕ) (es : List Event) (p : List Key) (k : Key) → done (walk n es p k.0 k.1) ≡ true →
+    (done ((slow mix n (graph es) p k).at true) ≡ true) ×
+    (restore (slow mix n (graph es) p k) ≡ live (walk n es p k.0 k.1))
+bridge n es p k h = (depth n es p k ∙ h, agrees n es p k)

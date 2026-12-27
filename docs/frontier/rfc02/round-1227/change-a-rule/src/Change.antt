@@ -1,0 +1,128 @@
+-- Change one move. An overflow can be recognised in the old state.
+-- Until then the step is literally julia.Step.move.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Names as N
+from julia.State use
+    Arg, Doing, Frame, Input, State, Stmt, Task, Text, Thread, Val, answers, assign, bits, call, calling,
+    empty, eval, happens, interrupts, named, quiet, statement, waiting
+from julia.Lists use at1, if_some, nth, same, then_some
+from julia.Maps use get
+from julia.Verbs use got, on_end, perform
+from julia.Rows use Judge, complain
+from julia.Bits use lossy
+from julia.Intrinsics use intrinsic_of, width
+from julia.Step use complete, move, operands, outcome, settled
+
+-- Julia's own checked rows supply the overflow bit. Width comes from the image.
+abbrev checked : Bool → N.Intrinsic → Option (Text × N.Intrinsic)
+checked signed N.add_int = some (bytes "+", cond signed N.checked_sadd_int N.checked_uadd_int)
+checked signed N.sub_int = some (bytes "-", cond signed N.checked_ssub_int N.checked_usub_int)
+checked signed N.mul_int = some (bytes "*", cond signed N.checked_smul_int N.checked_umul_int)
+checked signed _ = none
+
+pub record Loss : Type 0 where
+  pub op : Text
+  pub ty : ℕ
+  pub size : ℕ
+  pub a : ℕ
+  pub b : ℕ
+  pub result : ℕ
+
+-- The ten parameterless fixed integer types are numbered 13 through 22
+-- (Known.antt). Exclude Bool, user primitives, symbolic addresses and shifts.
+abbrev pub loss : State → Val → List Val → Option Loss
+loss s f (bits (named t empty) a ∷ (bits (named u empty) b ∷ [])) =
+  then_some (intrinsic_of f) (λ i.
+    cond (eqb t u && leb 13 t && leb t 22)
+      (then_some (checked (leb t 17) i) (λ p.
+        then_some (lossy p.1) (λ test.
+          let w = width s.defs (named t empty) in
+          let r = test w a b in
+          cond r.1 (some (record { op = p.0; ty = t; size = w; a = a; b = b; result = r.0 })) none)))
+      none)
+loss s f vs = none
+
+-- Keep the operands' effects for the replacement step. The scan itself is pure.
+pub record Hit : Type 0 where
+  pub loss_at : Loss
+  pub thread : Thread
+  pub task : Task
+  pub before : State
+  pub direct : Bool
+
+abbrev in_frame : State → Thread → Task → Frame → List Arg → Option Hit
+in_frame s th t fr (a ∷ (b ∷ (c ∷ []))) =
+  let r = perform th.runs (operands fr (a ∷ b ∷ c ∷ [])) s in
+  elim r.0 [
+    got (f ∷ vs) ↦ if_some (loss r.1 f vs) (λ l. record { loss_at = l; thread = th; task = t; before = r.1; direct = true })
+  | _ ↦ none
+  ]
+in_frame s th t fr xs = none
+
+abbrev at_stmt : State → Thread → Task → Frame → Stmt → Option Hit
+at_stmt s th t fr (eval (call xs)) = in_frame s th t fr xs
+at_stmt s th t fr (assign n (call xs)) = in_frame s th t fr xs
+at_stmt s th t fr _ = none
+
+abbrev top : State → Thread → Task → Option Hit
+top s th t = elim t.stack [
+    [] ↦ none
+  | fr ∷ _ ↦ then_some (at1 fr.body.code fr.pc) (at_stmt s th t fr)
+  ]
+
+-- These are the ways Step.attempt can be about to call an intrinsic.
+abbrev active : State → Thread → Task → Doing → Input → Option Hit
+active s th t d (interrupts e) = none
+active s th t d (happens n) = none
+active s th t (calling f vs w) u =
+  if_some (loss s f vs) (λ l. record { loss_at = l; thread = th; task = t; before = s; direct = false })
+active s th t statement u = top s th t
+active s th t (waiting q) quiet = none
+active s th t (waiting q) (answers d) = top s th t
+
+abbrev pub scan : ℕ → Input → State → Option Hit
+scan i u s = elim s.over [
+    some _ ↦ none
+  | none ↦ then_some (nth s.threads i) (λ th.
+      then_some (get th.runs s.tasks) (λ t. active s th t t.doing u))
+  ]
+
+abbrev pub Policy : Type 0
+Policy = Hit → Bool
+
+abbrev pub primitive : Policy
+primitive h = true
+
+-- In these images module 1 is Base. Only a direct call from the matching
+-- ordinary operator is checked. Explicit +%, -%, *% keep wrapping.
+abbrev pub ordinary : Policy
+ordinary h = h.direct && elim h.task.stack [
+    [] ↦ false
+  | fr ∷ _ ↦ eqb fr.body.home 1 && same fr.body.name h.loss_at.op
+  ]
+
+abbrev pub selected : Policy → Option Hit → Option Hit
+selected p none = none
+selected p (some h) = cond (p h) (some h) none
+
+-- Take the normal exception route, including allocation of the message,
+-- scope restoration, handler search and stack traces. A catch can keep going.
+abbrev pub raise : ℕ → Hit → State
+raise i h =
+  let me = h.thread.runs in
+  let action = on_end (complain K.OverflowError (bytes "integer overflow")) (complete me h.task) in
+  let r = perform me action h.before in
+  settled i h.thread (outcome me h.task r.0) r.1
+
+abbrev pub resolve : Judge → ℕ → Input → State → Option Hit → State
+resolve J i u s none = move J i u s
+resolve J i u s (some h) = raise i h
+
+abbrev pub changed : Policy → Judge → ℕ → Input → State → State
+changed p J i u s = resolve J i u s (selected p (scan i u s))

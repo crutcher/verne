@@ -1,0 +1,117 @@
+-- Two completed root lookups suffice. The extra calls made by the old
+-- decision are then guaranteed to finish within the same bound.
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌<◌
+from std.Bool use Bool, true, false, false≢true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Ref, State
+from julia.Globals use Key, PASSED_ON, among, same_key
+from package.own.Cycle use Bound, Reach, advance, head, later, split, tail
+from package.own.Markers use ordinary
+from package.own.Snapshot use Log
+from package.own.Tables use view
+from package.own.Updates use hop, key_eq, self
+from package.own.Row use Request, row
+from package.third.Band use mix, ok
+from package.third.Bridge use depth, graph
+from package.third.Lookup use total
+from package.third.Mature use Total, mix_done
+from package.third.Rule use Answer, Graph, done, fold, slow
+from package.third.Import use link
+from package.third.Paths use Finished
+from package.third.Exact use Complete, actual
+
+abbrev Ready : Answer → Bool → Type 0
+Ready a q = done (a.at q) ≡ true
+
+all_ready : (ks : List Key) (f : Key → Answer) (q : Bool) →
+    ((i : Key) → among i ks ≡ true → Ready (f i) q) → Ready (fold mix f ks) q
+all_ready [] f q h = refl
+all_ready (k ∷ ks) f q h =
+  mix_done ((f k).at q) ((fold mix f ks).at q) (h k (head k k ks (self k)))
+    (all_ready ks f q (λ i e. h i (later i k ks e)))
+
+move : (ks : List Key) (f g : Key → Answer) (q : Bool) →
+    ((i : Key) → Ready (f i) q → Ready (g i) q) → Ready (fold mix f ks) q → Ready (fold mix g ks) q
+move [] f g q h d = refl
+move (k ∷ ks) f g q h d =
+  let a = ok ((f k).at q) ((fold mix f ks).at q) d in
+  mix_done ((g k).at q) ((fold mix g ks).at q) (h k a.0) (move ks f g q h a.1)
+
+blocked : (n : ℕ) (g : Graph) (p : List Key) (k : Key) (q : Bool) →
+    zero < n → among k p ≡ true → Ready (slow mix n g p k) q
+blocked zero g p k q h e = absurd omega
+blocked (suc n) g p k q h e = rw e refl
+
+-- We can unmask a key for one extra step if all its successors
+-- are immediately blocked on the new path.
+abbrev Shift : ℕ → ℕ → Graph → List Key → List Key → Key → Type 0
+Shift n d g p r k = (i : Key) → among i p ≡ true → among i r ≡ false →
+    (n < d) × ((j : Key) → among j (g i).kids ≡ true → among j (k ∷ r) ≡ true)
+
+next : (n d : ℕ) (g : Graph) (p r : List Key) (k j : Key) → Shift (suc n) (suc d) g p r k →
+    Shift n d g (k ∷ p) (k ∷ r) j
+next n d g p r k j s i h e = split (same_key i k)
+  (λ a. absurd (false≢true (sym e ∙ head i k r a)))
+  (λ a. let y = s i (sym (tail i k p a) ∙ h) (sym (tail i k r a) ∙ e) in
+    (omega y.0, λ u t. later u j (k ∷ r) (y.1 u t)))
+
+transfer : (n d : ℕ) → n ≤ d → (g : Graph) → Total g → (p r : List Key) (k : Key) (q : Bool) →
+    Shift n d g p r k → Ready (slow mix n g p k) q → Ready (slow mix d g r k) q
+transfer zero d le g good p r k q s h = absurd (false≢true h)
+transfer (suc n) zero le g good p r k q s h = absurd omega
+transfer (suc n) (suc d) le g good p r k q s h =
+  let f = slow mix n g (k ∷ p) in
+  let v = slow mix d g (k ∷ r) in
+  let a = g k in
+  let b = q && a.pass in
+  split (among k r) (λ e. rw e refl)
+    (λ e. rw e (mix_done (a.signal q) ((fold mix v a.kids).at b) (good k q)
+      (split (among k p)
+        (λ u. let y = s k u e in
+          all_ready a.kids v b (λ i t. blocked d g (k ∷ r) i b (omega y.0) (y.1 i t)))
+        (λ u. move a.kids f v b
+          (λ i. transfer n d omega g good (k ∷ p) (k ∷ r) i b (next n d g p r k i s))
+          (ok (a.signal q) ((fold mix f a.kids).at b) (rw u at h)).1))))
+
+shift : (n d : ℕ) → n ≤ d → (es : Log) (p r : List Key) (k : Key) →
+    Shift n d (graph es) p r k → Finished n es p k → Finished d es r k
+shift n d le es p r k s h = sym (depth d es r k) ∙
+  transfer n d le (graph es) (total (view es)) p r k true s (depth n es p k ∙ h)
+
+pub masked : (n : ℕ) (es : Log) (p : List Key) (k : Key) → Finished n es [] k → Finished n es p k
+masked n es p k = shift n n omega es [] p k (λ i h e. absurd (false≢true h))
+
+only : (i k : Key) → among i [ k ] ≡ true → i ≡ k
+only i k h = key_eq i k (split (same_key i k) (λ e. e)
+  (λ e. absurd (false≢true (sym (tail i k [] e) ∙ h))))
+
+-- From t the first step visits its alias target k. Starting at k
+-- restores that step. If we later encounter t it can only return to k.
+pub onward : (n : ℕ) (es : Log) (t k : Key) (b : Bool) → Bound es t k b →
+    Finished n es [] t → Finished n es [] k
+onward zero es t k b h d = absurd (false≢true d)
+onward (suc n) es t k b h d = shift n (suc n) omega es [ t ] [] k
+  (λ i e u. (omega, λ j a. rw (only i t e, h) at a)) (sym (ap done (hop n es t k b h)) ∙ d)
+
+follows : (m n : ℕ) (es : Log) (k : Key) → Finished n es [] k →
+    (i : Key) → Reach m es [] k i → Finished n es [] i
+follows zero n es k h i e = absurd (false≢true e)
+follows (suc m) n es k h i e = split (same_key i k)
+  (λ a. rw (key_eq i k a) h)
+  (λ a. let t = advance m es [] k i a e in
+    follows m n es t.0 (onward n es k t.0 t.1 t.2 h) i t.3)
+
+pub sufficient : (es : Log) (t j : Key) → Finished PASSED_ON es [] j → Finished PASSED_ON es [] t →
+    Complete PASSED_ON es t j
+sufficient es t j source target = record {
+  source = source; target = target; masked = masked PASSED_ON es [ t ] j source;
+  from_source = λ i r e. follows PASSED_ON PASSED_ON es j source i r;
+  from_target = λ i r e. follows PASSED_ON PASSED_ON es t target i r
+  }
+
+pub exact : (s : State) (me : Ref) (r : Request) →
+    (r.circles ≡ false → ordinary s.defs.events ≡ true) →
+    Finished PASSED_ON s.defs.events [] r.src → Finished PASSED_ON s.defs.events [] r.to →
+    row s me r ≡ link s.defs.events r
+exact s me r ok source target = actual s me r ok (sufficient s.defs.events r.to r.src source target)
