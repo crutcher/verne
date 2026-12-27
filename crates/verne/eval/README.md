@@ -143,6 +143,19 @@ About the machine that keeps callers as data ([the design](../../../docs/design/
 | `move-above`, `s_walk-above` | A move, or a walk still running, with callers `k` below its own (`above`) is the same with `length k` more room; a return from the bottom returns into `k` (`lifted`). What a proof about calls needs. |
 | `s_listen-going`, `s_listen-stopped`, `s_listen-weight` | A run paused by `s_listen` (#921) has left the run from where it paused, or has ended as the run ends; and a pause after at least one move has a smaller `weight`, so a host that pauses at every event can't stand still. |
 
+## Exported lemmas (`lemmas/Laws.antt`, #1637)
+
+The laws of catching (RFC 02): what `catch_in`, which both evaluators share, does. Their agreement can't say
+it, since a bug in it would be in both. `Rattle.eval.specs.Lemmas.Laws`.
+
+| Name | Says |
+|---|---|
+| `uncatchable-kinds` | What no handler takes is decided by the exception's kind alone: a refusal (`Unsupported`), running out of fuel (`Exhausted`) or the call-depth limit (`StackOverflowError`, #2240). |
+| `catch-limit`, `refused-never`, `unbound-never`, `unsupported-never`, `fuel-never`, `overflow-never` | Such an exception leaves the activation, the machine as it was, whatever handlers are open. |
+| `catch-catches`, `catch-none` | Anything else is caught by the innermost open handler; with none open, nothing is caught. |
+| `catch-is`, `catch-parts`, `catch-closes`, `catch-handles` | All that a catch does: the innermost handler, closed (so no handler takes a second throw), its world back, the exception the newest being handled, the rest as it was. |
+| `catch-leaves` | What isn't caught is the exception itself, and leaves the machine as it was. |
+
 ## Exported lemmas (`lemmas/Agree.antt`, #921)
 
 The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.

@@ -3,7 +3,7 @@
 //! effects are #347's monad over a machine (the frame and the process).
 
 use base::print;
-use base::values::{Exception, Outcome, TyRef, Value, VarScope};
+use base::values::{Exception, ExceptionKind, Outcome, TyRef, Value, VarScope};
 use core::marker::Model;
 use show::{Show, Text};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
@@ -43,6 +43,19 @@ ghost { use Rattle.eval.specs.Define as dd };
 ghost { use Rattle.eval.specs.Ambiguity as ams };
 ghost { from Rattle.types.specs.Sets use WellFormed };
 
+/// An open handler (`spec.Handler`, RFC 02): the statement its catch block starts at, and the world at its
+/// `enter`.
+#[derive(Clone, Drop)]
+pub struct Handler {
+    pub target: usize,
+    pub world: u64,
+}
+
+impl Model for Handler {
+    ghost Value = { spec.Handler };
+    ghost Handler = { λ target world. record { target = target; world = world } };
+}
+
 /// A frame (`spec.Frame`): each slot's value, and each statement's once it has run.
 #[derive(Drop)]
 pub struct Frame {
@@ -50,11 +63,15 @@ pub struct Frame {
     pub values: Vec<Option<Value>>,
     /// The static parameters' values the frame's call pinned (#1236, layer 4b), outermost first.
     pub statics: Vec<Value>,
+    /// The handlers open in the frame, the innermost last (RFC 02).
+    pub handlers: Vec<Handler>,
+    /// The exceptions the frame's catch blocks are handling, the newest last (#1637).
+    pub excs: Vec<Exception>,
 }
 
 impl Model for Frame {
     ghost Value = { spec.Frame };
-    ghost Frame = { λ slots values statics. record { slots = slots; values = values; statics = statics } };
+    ghost Frame = { λ slots values statics handlers excs. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs } };
 }
 
 /// The frame and the process (`spec.Machine`).
@@ -97,6 +114,53 @@ impl Model for Stepped {
     ghost Value = { mo.Step spec.Control };
     ghost Done = { st.done };
     ghost Fail = { st.stop };
+}
+
+/// A catch's step (`mo.Step` of a statement): where the catch block starts, or the exception that leaves the
+/// activation.
+#[derive(Drop)]
+pub enum Caught {
+    Done(usize),
+    Fail(Exception),
+}
+
+impl Model for Caught {
+    ghost Value = { mo.Step ℕ };
+    ghost Done = { st.done };
+    ghost Fail = { st.stop };
+}
+
+/// Whether a program may catch `y` (`spec.catchable`): by its kind, never a refusal, running out of fuel or
+/// the call-depth limit (#2240).
+pub fn catchable(y: &Exception) -> bool
+    ensures { result ≡ spec.catchable y.now }
+{
+    match y.kind() {
+        ExceptionKind::Unsupported => false,
+        ExceptionKind::Exhausted => false,
+        ExceptionKind::StackOverflowError => false,
+        _ => true,
+    }
+}
+
+/// What the running activation does with `y` (`spec.catch_in`, RFC 02): goes on at its innermost handler's
+/// catch block, that handler closed, `y` the newest exception being handled and the world the handler's; or
+/// leaves the activation with `y`, the machine as it was. Both evaluators ask it, and nothing else does.
+pub fn catch_in(y: Exception, m: &mut Machine) -> Caught
+    ensures { result ≡ (spec.catch_in y m.old).0 }
+    ensures { m.new ≡ (spec.catch_in y m.old).1 }
+{
+    if !catchable(&y) {
+        return Caught::Fail(y);
+    }
+    match m.frame.handlers.pop() {
+        None => Caught::Fail(y),
+        Some(h) => {
+            m.world = h.world;
+            m.frame.excs.push(y);
+            Caught::Done(h.target)
+        }
+    }
 }
 
 /// A value's step (`mo.Step` of a `Value`).
@@ -179,7 +243,11 @@ pub fn entry(ci: &CodeInfo, p: Process) -> Machine
     ensures { result ≡ spec.entry ci.now p }
 {
     let w = p.defs.world;
-    Machine { frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()), statics: Vec::new() }, process: p, world: w }
+    Machine {
+        frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() },
+        process: p,
+        world: w,
+    }
 }
 
 /// A list's element `i`, none past its end (`get_or l i none`).
@@ -1812,7 +1880,7 @@ fn entry_frame(body: &CodeInfo, fv: &Value, vs: &[Value]) -> Frame
     while slots.len() < body.slotnames.len() {
         slots.push(None);
     }
-    Frame { slots, values: undefined(body.code.len()), statics: Vec::new() }
+    Frame { slots, values: undefined(body.code.len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() }
 }
 
 /// Types `hs` as values (`map (rf.type_at st ds) hs`).
