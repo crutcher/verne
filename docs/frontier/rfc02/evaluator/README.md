@@ -5,7 +5,7 @@ each whether it ends and writes as in Julia 1.14.0-rc1. Then it compares with an
 
 The definition is written for a proof checker, AnTT, and the checker can run it: for the 76,771 moves of C001 a proof of the run takes 3.9 s and
 0.9 GB, and `antt nf`, which also prints the answer, 32 s and 2.5 GB. The evaluator in this folder loads the same checked definition as data, and needs 1.9 s for them. **It is unproved.** It has given the checker's own answer, to the
-last byte and move, for all 1,163 programs of the yardstick that have one. What it says is a good reason to look. A claim still needs the checker.
+last byte and move, for all 1,163 programs of the yardstick that have one, on the definition of 2026-12-26 before its 17 repairs. What it says is a good reason to look. A claim still needs the checker.
 
 ## What it needs
 
@@ -17,7 +17,7 @@ last byte and move, for all 1,163 programs of the yardstick that have one. What 
 
 ## The commands
 
-From the root of the repository. `Y` is a folder with images and the checker's answers, such as the yardstick's `corrected/`.
+From the root of the repository. `Y` is a folder with images and the checker's answers, such as the yardstick's `corrected/`. **These files aren't in the checkout,** so on a fresh one only the `programs` commands below work. They run your program in Julia too, so give them only what you trust.
 
 ```sh
 E=docs/frontier/rfc02/evaluator
@@ -45,6 +45,21 @@ A program is run from a copy of the definition, so go on editing while it counts
 
 `--against` takes a `table.tsv` (the yardstick's, or one of an earlier count), a folder with the checker's answers (`ID.json`), or the folder of
 an earlier count. A table has only the verdicts and the moves. The other two have every byte and the whole ending, and all of it is compared.
+
+**Programs are found there by name, not by number.** `C001`, `C002`, … are given in the order of collection, so they shift when a test is added to this
+repository: of the 233 conformance programs of the yardstick only 13 have the same number in today's checkout. The names come from the `names.json` in
+the folder of images or beside it, and from the table, or from the `names.json` beside the answers. The count lists the programs that have another
+number there, and those that aren't there. If one side has no names, it compares by number and says so.
+
+`--replace DIR` takes a second folder of images, whose programs replace those of the same number in the first. If a number has another name there, or no
+image in the first folder, nothing is run. So the yardstick's count of today is one command:
+
+```sh
+bun $E/count.ts images $Y/images --replace $Y/../corrected-x86-64/images --against docs/frontier/rfc02/yardstick/table-repaired.tsv
+```
+
+On 2026-12-27 it said: 716 right, 442 stops, 5 differs, 1 skipped. It ends with 1, for `run/type_error`: the image expects the wrong exception there, and the table has it as right by hand
+([the count](../yardstick/LOG.md#the-count-today)).
 
 ## What comes back
 
@@ -76,7 +91,7 @@ and the commit if it is in a checkout. Each count copies the definition and prin
 | `no answer` | The evaluator gave none: over `--limit`, or AnTT refuses the image. It says nothing about Julia |
 | `not wrapped` | `programs` only: the exporter made no image, and says why |
 | `wrapping`, `chance` | Whole scripts only: right as the exporter wrapped it, but the file itself writes something else in rc1, or something else each time |
-| `skipped` | Known to have no answer. Today only `run/many_methods` (C105), where the checker gave up after 41 minutes with 34 GB. `--only C105` runs it all the same |
+| `skipped` | Known to have no answer. Only `run/many_methods` (`C105` in the saved yardstick), where the checker gave up after 41 minutes with 34 GB. `--only C105` runs it all the same. It's known by its name, so without a `names.json` it isn't skipped |
 
 *Better* and *worse* go by this order: `right`, `stops`, `too long`, `differs`, `no answer`. Stopping honestly is better than a wrong answer.
 So a program that was wrong at its end and now stops at its start counts as better, and that's what the 12 above are. Look at the moves too.
@@ -93,6 +108,7 @@ Measured on a machine with 32 virtual cores that others used too:
 | What | How many at once | Time |
 |---|---|---|
 | All 1,163 images, a definition that AnTT hasn't seen | 12 | 7 min 30 s |
+| The same on the definition of 2026-12-27 | 20 | 7 min 30 s |
 | The same after a change of one row, or once more | 12 | 6 min |
 | The same once more, with a quota of 4 cores and 14 GB | 4 | 16 min |
 | The 181 images `C...` after a change of one row | 4 | 40 s |
@@ -149,7 +165,7 @@ bytes to streams 1 and 2. **It does not say** that Julia does the same. The imag
 It is one run, with fixed inputs. The judge of types stops where the image lacks a method. Of the end it says what a host sees, not the exception's
 fields; nor how the two streams interleave. It trusts AnTT, with its native numbers and strings.
 
-**Cost,** for all 705 programs that are `right` here (40.6 million moves): all are theorems, 86 minutes of CPU, 18 minutes on 16 cores. The median
+**Cost,** for all 705 programs that were `right` on that definition (40.6 million moves): all are theorems, 86 minutes of CPU, 18 minutes on 16 cores. The median
 takes 3.3 s and 0.5 GB, the largest (D0441, 598 thousand moves) 99 s and 16 GB. A check is not cut in pieces, so memory grows with the moves.
 
 # Working on the evaluator itself
@@ -160,7 +176,7 @@ evaluate it. A separate JSON dictionary lets the driver put names back. Give it 
 `run.ts` runs a few programs one at a time, and has the switches. It needs a folder with a project, such as the one that `count.ts --keep` leaves.
 
 ```sh
-bun $E/count.ts images $Y/images --only C006 --keep --out /tmp/c006
+bun $E/count.ts images $Y/images --only C006,D0559 --keep --out /tmp/c006
 export EVAL_SAMPLE=/tmp/c006/work EVAL_WORK=/tmp/run     # another EVAL_SAMPLE or definition: all in it is made anew
 bun $E/run.ts C006                      # --nf: compares with `antt nf` too. --plain: without the hints. --off=NAME: without one
 ```
@@ -207,6 +223,7 @@ W=$EVAL_WORK; B=bazel-bin/$E/evaluator_unproved
 bun "$E/run.ts" C006 --off=julia.Lists.nth
 bun "$E/check.ts" "$W/marked/C006" "$B"
 bun "$E/profile.ts" "$W/marked/C006" "$B" --plain
+bun "$E/run.ts" D0559 --pack-only
 bun "$E/profile.ts" "$W/marked/D0559" "$B"
 bun "$E/tests/check.ts"              # small terms that are hard on such a machine, against `antt nf`
 ```

@@ -8,7 +8,7 @@ import { pack } from "./pack";
 
 export type Job = {
   antt: string; bin: string; project: string; cache: string; limit: number;
-  against?: string;       // a folder with the checker's answers, or with those of an earlier count
+  there?: Record<string, string>;       // for each id a file with the checker's answer, or with that of an earlier count
   batch: string; folder: string; programs: Program[];
 };
 export type Answer = Judged & { said: string };
@@ -22,9 +22,9 @@ const line = (e: unknown) => (e instanceof Error ? e.message : String(e)).replac
 function one(p: Program, unprinted?: string) {
   const row: Row = { id: p.id, note: "", ns: 0 }, file = job.folder + "/" + p.image;
   try {
-    const want = wanted(src("Run" + p.image), src(p.image + "Image"), p.term), there = job.against + "/" + p.id + ".json";
+    const want = wanted(src("Run" + p.image), src(p.image + "Image"), p.term), there = job.there?.[p.id];
     row.note = want.note;
-    if (job.against && existsSync(there)) {
+    if (there && existsSync(there)) {
       const text = JSON.parse(readFileSync(there, "utf8")).out as string, s = read(text);
       row.there = { ...judge(s, want), said: written(s) };
     }
