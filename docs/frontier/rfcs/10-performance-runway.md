@@ -45,7 +45,7 @@ will is open.
 
 Accepting this merges nothing. Three answers let us go on:
 
-1. Is the lemma of step 1 (139 lines, no running code) welcome in `eval`? You'd see it as a pull request first.
+1. Is the lemma of step 1 (#2917: 139 lines, no running code) welcome in `eval`?
 2. [ADR 0011][adr] puts speed work after the language features. May we build steps 2 and 3 in Float before that?
 3. Is "after dispatch, in the machine's listener" the right place to enter fast code?
 
@@ -73,7 +73,7 @@ state, a row does one of two things:
 We keep that for new contracts. But `main` already promises to pause after `n` turns ([`eval.pause`][pause]), so this
 adds no promise. In a long loop it costs one test and one subtraction a trip.
 
-**The lemma that carries it** (†‡), over `main`'s own machine. `Sound sc` is the contract above, for a table `sc`:
+**The lemma that carries it** (#2917, open; it builds and its full test passed), over `main`'s own machine. `Sound sc` is the contract above, for a table `sc`:
 
 ```antt
 listen_by-agrees : … → Sound lim ci bs sc → … → listen_by lim ci bs sc fa n st s ≡ s_listen_with fa n lim ci bs st s
@@ -97,7 +97,7 @@ evidence for the checker. Joining the two scripts is under way.
 | loop → Rattle code | **ran**: [1,108 stops compared][sink] | nothing |
 | Rattle code → executable | Rattle's own verdict and trusted base | the same |
 | a running state is one that the row fits | [proved for one call][redefine]; a guard for any graph, proved †‡ but not yet in Rattle | **only with this method alone in the program** |
-| enter, leave, go on | proved †‡: same states, counts and pauses, for every graph that the checker accepts | proved †‡, for sound rows |
+| enter, leave, go on | proved †‡: same states, counts and pauses, for every graph that the checker accepts | [proved][lemma], for sound rows |
 
 **Three gaps matter most:** Rattle code from a graph, with proof; a guard that works with `Base` loaded; and the
 whole step of `main`, proved to melt right.
@@ -139,7 +139,7 @@ to `XCode` (#2413). The row for `>` also needs #2730. Rows help only runs throug
 
 | Step | Useful by itself | Costs you | To take it back |
 |---|---|---|---|
-| **1. The lemma** | says what any fast path in the machine owes | 139 lines of AnTT to read, a few changed at the `XCode` switch (guess). Nothing runs | delete one file |
+| **1. The lemma,** #2917 | says what any fast path in the machine owes | 139 lines of AnTT to read, a few changed at the `XCode` switch (guess). Nothing runs | delete one file |
 | **2. The hook, with an empty table** | a tested place for proved replacements | 100 to 200 lines in `eval` (guess), one test per turn, and the table as an argument on the way from `cli` through `lower`. `s_listen_with`'s contract stays word for word | empty table = today's code |
 | **3. Two rows by hand:** the sum loop, then `>` on `Int64` | the loop, whose theorem exists, shows the speed. `>`, once it's Julia's source again (#2730), shows whether a guard holds with `Base` loaded | 200 to 500 lines each (guess), outside `main` until the numbers are in | remove the rows |
 | **4. Rows from the script** | no proof by hand per method, so a change of `move` means running it again | the checker: 1,600 lines of Rattle, specs and proofs, resting on 4,200 lines of AnTT ‡. The proof from graph to Rattle, not written: size unknown. Generated files in the build | remove the rows; the checker can stay outside |
@@ -201,6 +201,7 @@ A low number tells us what to improve next. It doesn't end the research, and put
 [listen]: https://github.com/crutcher/verne/blob/df4811234/crates/verne/eval/specs/EvalIr.antt#L1422
 [pause]: https://github.com/crutcher/verne/blob/df4811234/crates/verne/eval/PROOFS.md?plain=1#L79
 [ledger]: https://github.com/crutcher/verne/blob/df4811234/docs/PROOFS.md?plain=1#L12
+[lemma]: https://github.com/crutcher/verne/blob/54e086bac2bea9fda61d7a346f78e02440cb082d/crates/verne/eval/lemmas/Shortcut.antt
 [progs]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/unknown-inputs/programs.jl#L5
 [trunk]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/README.md#what-is-sure-and-what-isnt
 [wide]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/melt/README.md#thirty-more-with-a-wider-script
