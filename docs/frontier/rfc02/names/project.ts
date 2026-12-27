@@ -9,6 +9,9 @@ const rattle = process.env.RATTLE ?? join(dirname(git.stdout.trim()), "..", "rat
 export const antt = process.env.ANTT ?? [join(homedir(), ".local/share/rattle-toolchains/3237c149/antt"), join(rattle, "antt/target/release/antt")].find(existsSync)!;
 export const julia = process.env.JULIA ?? join(homedir(), ".local/opt/julia-1.14.0-rc2/bin/julia");
 
+/** rc2 with one more kind of binding in the condition at src/module.c:1546, `|| btokind == PARTITION_KIND_DECLARED`: number 6 in DEPARTURES.md. */
+export const repaired = process.env.REPAIRED;
+
 const libs = {
   std: join(rattle, "antt/lib"), native: join(rattle, "antt/lib/native"), text: join(rattle, "antt/lib/native-text"),
   RattleIeee: join(rattle, "rattle/logic/semantics/ieee"), RattleIntegers: join(rattle, "rattle/logic/semantics/integers"),

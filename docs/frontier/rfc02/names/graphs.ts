@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { circle } from "./circles";
 import { graph, render, type Graph } from "./graph";
-import { antt, julia, writeProject } from "./project";
+import { antt, julia, repaired, writeProject } from "./project";
 
 const [phase, set, first, count] = Bun.argv.slice(2);
 const draw = { names: graph, circles: circle }[set];
@@ -82,7 +82,7 @@ async function predict() {
 
 // ---- Julia
 
-const runner = `VERSION == v"1.14.0-rc2" || error(VERSION)
+const runner = `string(VERSION) in ("1.14.0-rc2", "1.14.0-rc2.0") || error(VERSION)
 include(ARGS[1])
 for line in eachline(ARGS[2])
     file, edition = split(line)
@@ -100,7 +100,7 @@ for line in eachline(ARGS[2])
 end
 `;
 type Asked = { rows: number[]; said: string } | { stopped: string };
-async function ask(tag: string, graphs: Graph[]): Promise<Asked[]> {
+async function ask(tag: string, graphs: Graph[], by = (_: number) => julia): Promise<Asked[]> {
   mkdirSync(path("julia"), { recursive: true });
   write("run.jl", runner);
   const files = graphs.map((g, i) => {
@@ -109,10 +109,12 @@ async function ask(tag: string, graphs: Graph[]): Promise<Asked[]> {
     return f;
   });
   const stopped = new Map<string, string>();
-  await each(chunks(files.map((f, i) => `${f} ${graphs[i].edition ?? "1.14"}`), 100), async (lines, n) => {
+  const jobs = [...new Set(graphs.map((_, i) => by(i)))].flatMap(exe =>
+    chunks(files.flatMap((f, i) => (by(i) === exe ? [`${f} ${graphs[i].edition ?? "1.14"}`] : [])), 100).map(lines => ({ exe, lines })));
+  await each(jobs, async ({ exe, lines }, n) => {
     while (lines.length) {
       write(`julia/${tag}-list-${n}`, lines.join("\n") + "\n");
-      const r = await command([julia, "--depwarn=error", "-O1", "--startup-file=no", "--threads=1", "run.jl", join(import.meta.dir, "GraphProbe.jl"), `julia/${tag}-list-${n}`], work);
+      const r = await command([exe, "--depwarn=error", "-O1", "--startup-file=no", "--threads=1", "run.jl", join(import.meta.dir, "GraphProbe.jl"), `julia/${tag}-list-${n}`], work);
       const done = r.out.split("\n").filter(Boolean).length;
       if (r.code === 0 && done !== lines.length) throw Error("Julia ended early");
       if (r.code !== 0) {
@@ -150,7 +152,7 @@ function older(g: Graph, a: Answer, b: { rows: number[] }) {
 
 /** Without the warnings about a cycle that comes back by a plain `using`: rc2 has none there (number 3). */
 function without_using(a: Answer) {
-  const ways = a.left.filter(x => x > 1);
+  const ways = a.left.map(x => x % 4).filter(x => x > 1);
   let n = 0;
   return a.said.split("\n").filter(l => !l.includes(" forms a cycle, ") || ways[n++] === 3).join("\n");
 }
@@ -161,14 +163,24 @@ async function compare() {
   write("rc2.json", JSON.stringify(await ask("all", programs)));
 }
 
+/** Is action `k` a `global x` that a later import replaces? */
+function replaced(g: Graph, a: Answer, k: number) {
+  const t = /^letGlobal (\(\d+, \d+\))/.exec(g.events[k].term);
+  return !!t && g.events.some((e, i) => i > k && a.left[i] >= 4 && e.term.startsWith(`take ${t[1]} `));
+}
+
 async function settle() {
   const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json"));
   const without: { id: number; g: Graph }[] = [], cut: { id: number; q: number; g: Graph }[] = [];
   programs.forEach((g, i) => {
     if (!differs(answers[i], rc2[i])) return;
-    if (answers[i].left.includes(1)) without.push({ id: i, g: { ...g, events: g.events.map((e, k) => (answers[i].left[k] === 1 ? { ...e, expr: ":(nothing)", term: "nothing" } : e)) } });
+    // numbers 3 and 6: the same questions, without the imports that the rule leaves out, and to the Julia with the repair
+    if (answers[i].left.some(x => x >= 4 || x === 1)) without.push({ id: i, g: { ...g, events: g.events.map((e, k) => (answers[i].left[k] % 4 === 1 ? { ...e, expr: ":(nothing)", term: "nothing" } : e)) } });
   });
-  const second = await ask("without", without.map(x => x.g));
+  const weak = (id: number) => answers[id].left.some(x => x >= 4);
+  if (!repaired && without.some(x => weak(x.id))) throw Error("REPAIRED must name the Julia with the repair of number 6");
+  const which = (id: number) => (weak(id) ? repaired! : julia);
+  const second = await ask("without", without.map(x => x.g), k => which(without[k].id));
   const base = new Map(without.map((x, k) => [x.id, second[k]]));
   programs.forEach((g, i) => {
     const b = base.get(i) ?? rc2[i], from = without.find(x => x.id === i)?.g ?? g;
@@ -178,15 +190,18 @@ async function settle() {
       cut.push({ id: i, q, g: { ...from, events: from.events.slice(0, w), queries: [[w, k, x]] } });
     }
   });
-  const third = await ask("cut", cut.map(x => x.g));
-  write("settled.json", JSON.stringify({ without: [...base], cut: cut.map((x, k) => [x.id, x.q, third[k]]) }));
+  const third = await ask("cut", cut.map(x => x.g), k => which(cut[k].id));
+  // number 7: rc2 as it is, on the program without the declarations that an import replaces
+  const bare = without.filter(x => weak(x.id));
+  const fourth = await ask("bare", bare.map(({ id, g }) => ({ ...g, events: g.events.map((e, k) => (replaced(programs[id], answers[id], k) ? { ...e, expr: ":(nothing)", term: "nothing" } : e)) })));
+  write("settled.json", JSON.stringify({ bare: bare.map((x, k) => [x.id, fourth[k]]), without: [...base], cut: cut.map((x, k) => [x.id, x.q, third[k]]) }));
 }
 
 function summary() {
   const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json"));
-  const settled = existsSync(path("settled.json")) ? JSON.parse(read("settled.json")) : { without: [], cut: [] };
-  const without = new Map<number, Asked>(settled.without), cuts = new Map<string, Asked>(settled.cut.map(([i, q, a]: any) => [`${i} ${q}`, a]));
-  const sums = { programs: programs.length, same: 0, "by number 2": 0, "by number 3": 0, "by numbers 2 and 3": 0, wrong: 0 };
+  const settled = existsSync(path("settled.json")) ? JSON.parse(read("settled.json")) : { without: [], cut: [], bare: [] };
+  const bare = new Map<number, Asked>(settled.bare), without = new Map<number, Asked>(settled.without), cuts = new Map<string, Asked>(settled.cut.map(([i, q, a]: any) => [`${i} ${q}`, a]));
+  const sums = { programs: programs.length, same: 0, "by number 2": 0, "by number 3": 0, "by numbers 2 and 3": 0, "by number 6, some also by 2 or 3": 0, "by numbers 6 and 7": 0, wrong: 0 };
   const lines: string[] = [], kinds = new Map<string, number>();
   programs.forEach((g, i) => {
     const a = answers[i];
@@ -194,8 +209,9 @@ function summary() {
     const b = without.get(i) ?? rc2[i];
     if ("stopped" in b) { sums.wrong++; lines.push([ids[i], "stopped", b.stopped.split("\n")[0]].join("\t")); return; }
     const wrong: string[] = [];
-    let by2 = false;
-    const by3 = without.has(i) || a.said !== b.said && without_using(a) === b.said;
+    let by2 = false, by7 = false;
+    const by6 = without.has(i) && a.left.some(x => x >= 4);
+    const by3 = a.left.some(x => x % 4 === 1) && without.has(i) || a.said !== b.said && without_using(a) === b.said;
     a.rows.forEach((x, k) => {
       if (x === b.rows[k]) return;
       const j = k - g.events.length, q = Math.floor(j / 10), at = cuts.get(`${i} ${q}`);
@@ -204,13 +220,16 @@ function summary() {
       const names = new Set([name, ...g.events.flatMap(e => { const t = /^take \(\d+, (\d+)\) \(\d+, (\d+)\)/.exec(e.term); return t && +t[1] === name ? [+t[2]] : []; })]);
       const later = j >= 0 && g.events.slice(w).some(e => { const t = /^letConst \(\d+, (\d+)\)/.exec(e.term); return !!t && names.has(+t[1]); });
       if (j >= 0 && named(j % 10) && later && at && !("stopped" in at) && at.rows[at.rows.length - 10 + (j % 10)] === x) { by2 = true; return; }
+      // number 7: the owner of a name without a meaning is the one that rc2 names when the replaced `global x` was never there
+      const plain = bare.get(i), at0 = g.events.length + 10 * q;
+      if (j >= 0 && j % 10 === 2 && !a.rows[at0 + 1] && !b.rows[at0 + 1] && plain && !("stopped" in plain) && plain.rows[k] === x) { by7 = true; return; }
       wrong.push([ids[i], j < 0 ? `${k} ${g.events[k].term}` : g.queries[q].join(","), j < 0 ? "status" : fields[j % 10], x, b.rows[k]].join("\t"));
     });
-    if (a.said !== b.said && !by3 || by3 && without_using(a) !== b.said) wrong.push([ids[i], "", "warnings", JSON.stringify(a.said), JSON.stringify(b.said)].join("\t"));
+    if (a.said !== b.said && !by3 || by3 && without_using(a) !== b.said && a.said !== b.said) wrong.push([ids[i], "", "warnings", JSON.stringify(a.said), JSON.stringify(b.said)].join("\t"));
     if (wrong.length) {
       sums.wrong++; lines.push(...wrong);
       for (const f of new Set(wrong.map(l => l.split("\t")[2]))) kinds.set(f, (kinds.get(f) ?? 0) + 1);
-    } else sums[by3 ? (by2 ? "by numbers 2 and 3" : "by number 3") : "by number 2"]++;
+    } else sums[by7 ? "by numbers 6 and 7" : by6 ? "by number 6, some also by 2 or 3" : by3 ? (by2 ? "by numbers 2 and 3" : "by number 3") : "by number 2"]++;
   });
   write("wrong.tsv", ["program\twhere\twhat\tdefinition\trc2", ...lines].join("\n") + "\n");
   console.log(set, first, count, JSON.stringify({ ...sums, warnings: rc2.reduce((n, b) => n + ("said" in b ? b.said.split("WARNING:").length - 1 : 0), 0), wrongIn: Object.fromEntries(kinds) }));

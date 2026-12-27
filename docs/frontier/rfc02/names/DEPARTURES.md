@@ -58,7 +58,21 @@ Each program is drawn from its number alone, by the generator of this commit.
 - **More of number 2: `names(m; all=true, world=w)`** (13 programs: 6 of the 15,000, 7 of the 4,000). A name that was only declared, by
   `global x`, is missing from the answer for an older world once a later `const x = 1` has come. Before, rc2 has it there. The reason is number
   2 itself: what comes later changes an older world. It is tested in the same way, by the program that stops at `w`.
+- **Number 6: an import by name replaces a `global x` alone** (crutcher/verne#3042; added after the rule had run). rc2 ignores the import, with
+  the warning "conflicts with an existing identifier". The rule takes it, with `import` and with `using M: x`, also under another name, and also
+  when `setglobal!` had given that `x` a value. A global with a type or with an assignment in its own module still wins, as in rc2. The reason:
+  the manual ranks `global x` without a type below an import by name, and lets the stronger one replace the weaker
+  (`doc/src/manual/modules.md`, "Precedence order of definitions"); `src/julia.h` says the same of this kind of binding. The test: the
+  rule's answers are those of rc2 with one more kind in the condition at `src/module.c:1546`, `btokind == PARTITION_KIND_DECLARED`. The
+  Julia used for it has a second repair, for a global that is declared again after its deletion, which no program here does.
+- **Number 7: who owns a name without a meaning, after such an import closed a circle** (7 of the 4,000). The Julia with the repair names the
+  module of the replaced `global x`, since other modules keep the source that they had looked up. The rule names the same module as when the
+  `global x` had never been there. The test: so does rc2 itself, on the program without that declaration.
 
 What the first run also showed, and what was then repaired in the definition instead of listed: which module of a circle Julia names as the
 owner, whether a repeated import in a circle warns again, and the errors for a macro whose name was imported (`generic_row`). The first run had
 73 wrong of the 4,000 circles and 6 of the 15,000 graphs; the harness then also learned that defining a macro isn't a `const`.
+
+The first run of the 3,700 programs about loading had 1,008 wrong, all of them programs with `using ..A: A` or `using Base: @eval`. The programs
+and the rule stayed as they were; [programs.ts](programs.ts) now writes these three imports for the definition as the source has them. It had
+named the module by a number that only the earlier loader understood, and had left out the first name of `using ..A: A, @emit as @change`.
