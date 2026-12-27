@@ -14,7 +14,7 @@ from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, 
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
-from Rattle.syntax.types use Comparison, Macrocall
+from Rattle.syntax.types use Comparison, Macrocall, StringLit
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
@@ -1795,8 +1795,13 @@ annot_kind t xs =
 -- before `Docs` replaces it (`boot.jl`): a definition runs and gives its value, which is also what
 -- Julia's `Docs.docm` gives back for it; a name, a signature or a tuple of them documents nothing
 -- and gives `nothing` (in Julia with `Docs` loaded, a `Docs.Binding`, which Verne has no value for).
--- Not yet: an interpolated docstring, whose parts Julia evaluates, and what Julia can't document
--- (`"…" 1`, Julia's error), which stay the macro call that no evaluator runs.
+-- An interpolated docstring (#2133) runs its parts too, as Julia's `Docs.docm` and `CoreDocs.docm` do
+-- (`lazy_iterpolate` makes the string `Core.svec(parts...)`): the definition, then each part in order, their
+-- values dropped, then the definition's value again (`objectdoc`'s `val`); for a name or a signature, the
+-- parts, then `nothing`. A part that throws leaves the definition made. Not yet: an interpolated docstring on
+-- a module, whose parts `Docs` evaluates inside the module after its body (and `CoreDocs`, while Base
+-- loads, before it); and what Julia can't document (`"…" 1`, Julia's error). Those stay the macro call
+-- that no evaluator runs.
 
 -- Whether a macro's name is `@doc`: the parser's `Core.@doc`, or `@doc` written.
 abbrev pub doc_macro : Expr → Bool
@@ -1804,10 +1809,21 @@ doc_macro (e_global m t sp) = same m (bytes "Core") && same t (bytes "@doc")
 doc_macro (e_sym t sp) = same t (bytes "@doc")
 doc_macro other = false
 
--- Whether a docstring is a string literal, with no interpolation.
-abbrev pub doc_text : Expr → Bool
-doc_text (e_lit (l_str s) sp) = true
-doc_text other = false
+-- An interpolated string's parts, given its spine (#2133): a `string` node's arguments, in order.
+abbrev pub str_parts : Expr → List Expr → Option (List Expr)
+str_parts (e_head g sp) args = cond (same_head g StringLit) (some args) none
+str_parts other args = none
+
+-- `doc_parts`, the latest first, as code finds them (`ast.spine`'s arguments reversed).
+abbrev pub rev_parts : Option (List Expr) → Option (List Expr)
+rev_parts (some r) = some (reverse r)
+rev_parts none = none
+
+-- A docstring's parts, which Julia evaluates (#2133): none for a string literal; an interpolated string's
+-- (`str_parts`); and for any other text, not a docstring that lowering supports.
+abbrev pub doc_parts : Expr → Option (List Expr)
+doc_parts (e_lit (l_str s) sp) = some []
+doc_parts other = str_parts (spine other).0 (spine other).1
 
 -- A name as Core's `isbasicdoc` reads it: a name, a quoted name (`:f`), or a dotted path (`Base.f`).
 abbrev pub doc_name : Expr → Bool
@@ -1896,11 +1912,41 @@ doc_fn_def other = false
 abbrev pub doc_defines : Expr → Bool
 doc_defines x = doc_kw x || doc_eq x || (doc_root Macrocall x && doc_fn_def x)
 
--- A macro call's documented expression, when it is a docstring that lowering supports: `@doc`, a string
--- literal, and an expression documented alone or a definition.
-abbrev pub doc_target : List Expr → Option Expr
-doc_target (m ∷ s ∷ x ∷ []) = cond (doc_macro m && doc_text s && (doc_only x || doc_defines x)) (some x) none
+-- Whether a documented expression is a module (`module` or `baremodule`), whose interpolated docstring isn't
+-- lowered yet (#2133).
+abbrev pub doc_module : Expr → Bool
+doc_module x = doc_root (HeadToken KwModule) x || doc_root (HeadToken KwBaremodule) x
+
+-- The documented expression and the docstring's parts, given its text's (`doc_parts`) and whether `@doc`
+-- documents `x` (`doc_only` or `doc_defines`).
+abbrev pub doc_with : Option (List Expr) → Expr → Bool → Option (List Expr × Expr)
+doc_with (some ps) x good = cond good (some (ps, x)) none
+doc_with none x good = none
+
+-- A macro call's docstring parts and documented expression, when it is a docstring that lowering supports:
+-- `@doc`, a string literal or an interpolated string (`doc_parts`), and an expression documented alone or a
+-- definition.
+abbrev pub doc_target : List Expr → Option (List Expr × Expr)
+doc_target (m ∷ s ∷ x ∷ []) = doc_with (doc_parts s) x (doc_macro m && (doc_only x || doc_defines x))
 doc_target other = none
+
+-- The name a documented definition's value is held by while its docstring's parts run (#2133), as `const_ssa`.
+abbrev pub doc_ssa : List ℕ
+doc_ssa = bytes "#doc"
+
+-- Each of a docstring's parts in order, their values dropped, then `last` (#2133).
+abbrev pub doc_seq : List Core → Core → Core
+doc_seq [] last = last
+doc_seq (p ∷ ps) last = seq p (doc_seq ps last)
+
+-- A docstring lowered, given its parts desugared and the documented expression: with no parts (a string
+-- literal), the expression kept (a definition) or `nothing` (a name or a signature), as #2076 has it; with
+-- parts, the definition, then the parts, then its value; or the parts, then `nothing`. On a module, refused
+-- (`bad`), where a literal's is the module block that the statement refuses.
+abbrev pub doc_of : (Expr → Core) → List Core → Expr → Core
+doc_of d [] x = cond (doc_only x) (lit l_nothing) (d x)
+doc_of d (p ∷ ps) x = cond (doc_module x) bad (cond (doc_only x) (doc_seq (p ∷ ps) (lit l_nothing))
+  (ssa_let doc_ssa (d x) (doc_seq (p ∷ ps) (ssa_ref doc_ssa))))
 
 -- An annotation macro's call, by `annot_kind` (#2077): kept, `nothing`, its last argument, `false` or `true`.
 abbrev pub by_annot : (Expr → Core) → Head → List Expr → List Expr → ℕ → Core
@@ -1977,10 +2023,10 @@ in_module m_base e = in_base e
 in_module other e = e
 
 -- A macro call: a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
--- the text dropped; an annotation macro (`annot_of`, #2077) or `@ccall` (`ccall_macro_of`, #2083); any other, the head over its arguments,
+-- the text dropped and its interpolated parts run (`doc_of`, #2133); an annotation macro (`annot_of`, #2077) or `@ccall` (`ccall_macro_of`, #2083); any other, the head over its arguments,
 -- which no evaluator runs.
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
-macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) (lit l_nothing) (d x) | none ↦ annot_of d h args ]
+macrocall_of d h args = elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ]
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, `const x = v` (#1867), implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
