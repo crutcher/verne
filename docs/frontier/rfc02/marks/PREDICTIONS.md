@@ -96,3 +96,10 @@ from more than 1,000 methods to less than a tenth of that by (b); the second com
 
 **Outside `base/`:** `Compiler/` is clean of the `getproperty` kind, since its own `getproperty` is
 `getfield`. In `stdlib/` fewer than 10 suspects.
+
+## What came of the third prediction
+
+`getfield` for `T.name` repaired the 49 rows as expected, and invalidations fell from 6,305 code instances
+to 0. Only 15 marks can go, not 26: a recursive function had proved itself by its own mark (5), and 7
+functions lose `:nothrow` where inference knows the argument better than by its declared type. The scripts are
+in `repair/`: `free.jl` and `narrow.jl` find these two cases.
