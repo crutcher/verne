@@ -1,5 +1,4 @@
 # An explicit keyword skips the side effect of its default.
-# Lifted by: #1851
 function default_value()
     println("default")
     return 7
