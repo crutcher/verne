@@ -40,7 +40,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, const_ssa, gtype_ssa
 from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.lower.specs.Desugar use FCallee, f_call, f_global
-from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global, l_static_param
+from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global, l_static_param, l_pop_exception, l_leave
 from Rattle.lower.specs.Scopes use Res
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -1010,7 +1010,7 @@ while_node-ok go ih c cc (k ∷ body ∷ []) hs b e =
   let rk = go c k b0 in
   let hk = ih c cc k (and-l (slots_in S k) (slots_in S body && true) hs) b0 e in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (top.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c; tries = lw.Ctx.tries c; mark = length (lw.Ctx.tries c) } in
   let b1 = lw.emit_ (l_gotoifnot rk.0 ex.0) rk.1 in
   let h1 = emit-fine S (l_gotoifnot rk.0 ex.0) rk.1 hk.1.0.1 (ns-lop (S + lw.Build.extra rk.1) rk.0 hk.0) in
   let rb = go inner body b1 in
@@ -1022,20 +1022,47 @@ while_node-ok go ih c cc (k ∷ body ∷ []) hs b e =
       (fine-then S rb.1 b2 (lw.place ex.0 b2) (emit-fine S (l_goto top.0) rb.1 eb refl) (place-fine S ex.0 b2 eb))))))
 while_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
 
-pub jump-on : (S : ℕ) (ic : Bool) (b : lw.Build) (o : List (ℕ × ℕ)) → lw.Build.extra b ≤ lw.top
-    → Ok S b (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) b) ])
-jump-on S ic b [] e = unsupported-ok S b e
-jump-on S ic b (l ∷ ls) e = (refl, emit-fine S (l_goto (cond ic l.0 l.1)) b e refl)
+-- Leaving `try` blocks (#2091): `leave` and `pop_exception` name no slot.
+pub pop_to-fine : (S : ℕ) (o : Option LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine S b (lw.pop_to o b)
+pop_to-fine S none b e = fine-refl S b e
+pop_to-fine S (some h) b e = emit-fine S (l_pop_exception h) b e refl
+
+pub leave_all-fine : (S : ℕ) (hs : List LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine S b (lw.leave_all hs b)
+leave_all-fine S [] b e = fine-refl S b e
+leave_all-fine S (h ∷ hs) b e = emit-fine S (l_leave (h ∷ hs)) b e refl
+
+pub exit_blocks-fine : (S : ℕ) (ts : List (Bool × LOperand)) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine S b (lw.exit_blocks ts b)
+exit_blocks-fine S ts b e =
+  let b1 = lw.pop_to (lw.outer_catch ts) b in
+  let f1 = pop_to-fine S (lw.outer_catch ts) b e in
+  fine-then S b b1 (lw.exit_blocks ts b) f1 (leave_all-fine S (lw.handlers_of ts) b1 f1.0.1)
+
+pub exit_all-fine : (S : ℕ) (c : lw.Ctx) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine S b (lw.exit_all c b)
+exit_all-fine S c b e =
+  let b1 = lw.leave_all (lw.handlers_of (lw.Ctx.tries c)) b in
+  let f1 = leave_all-fine S (lw.handlers_of (lw.Ctx.tries c)) b e in
+  fine-then S b b1 (lw.exit_all c b) f1 (pop_to-fine S (lw.outer_catch (lw.Ctx.tries c)) b1 f1.0.1)
+
+pub jump-on : (S : ℕ) (ic : Bool) (b : lw.Build) (ts : List (Bool × LOperand)) (o : List (ℕ × ℕ)) → lw.Build.extra b ≤ lw.top
+    → Ok S b (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) (lw.exit_blocks ts b)) ])
+jump-on S ic b ts [] e = unsupported-ok S b e
+jump-on S ic b ts (l ∷ ls) e =
+  let f1 = exit_blocks-fine S ts b e in
+  (refl, fine-then S b (lw.exit_blocks ts b) (lw.emit_ (l_goto (cond ic l.0 l.1)) (lw.exit_blocks ts b)) f1 (emit-fine S (l_goto (cond ic l.0 l.1)) (lw.exit_blocks ts b) f1.0.1 refl))
 
 pub return_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
     → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.return_node go c args)
-return_node-ok go ih c cc [] hs b e = (refl, emit-fine (lw.Ctx.slots c) (l_ret lw.nothing_op) b e refl)
+return_node-ok go ih c cc [] hs b e =
+  let f1 = exit_all-fine (lw.Ctx.slots c) c b e in
+  (refl, fine-then (lw.Ctx.slots c) b (lw.exit_all c b) (lw.emit_ (l_ret lw.nothing_op) (lw.exit_all c b)) f1 (emit-fine (lw.Ctx.slots c) (l_ret lw.nothing_op) (lw.exit_all c b) f1.0.1 refl))
 return_node-ok go ih c cc (x ∷ xs) hs b e =
   let S = lw.Ctx.slots c in
   let hr = ih c cc x (and-l (slots_in S x) (all_in S xs) hs) b e in
-  let R : lw.Build = lw.emit_ (l_ret (go c x b).0) (go c x b).1 in
-  (refl, fine-then S b (go c x b).1 R hr.1
-    (emit-fine S (l_ret (go c x b).0) (go c x b).1 hr.1.0.1 (ns-lop (S + lw.Build.extra (go c x b).1) (go c x b).0 hr.0)))
+  let b1 = lw.exit_all c (go c x b).1 in
+  let f1 = exit_all-fine S c (go c x b).1 hr.1.0.1 in
+  let R : lw.Build = lw.emit_ (l_ret (go c x b).0) b1 in
+  (refl, fine-then S b b1 R (fine-then S b (go c x b).1 b1 hr.1 f1)
+    (emit-fine S (l_ret (go c x b).0) b1 f1.0.1 (ns-lop (S + lw.Build.extra b1) (go c x b).0 hr.0)))
 
 pub node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (h : Head) (args : List Res)
     → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.node go c h args)
@@ -1048,8 +1075,8 @@ node-ok go ih c cc h args hs b e =
   cond-of O (same_head h Comparison) _ _ (chain_node-ok go ih c cc args hs b e) (
   cond-of O (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) _ _ (if_node-ok go ih c cc args hs b e) (
   cond-of O (same_head h (HeadToken KwWhile)) _ _ (while_node-ok go ih c cc args hs b e) (
-  cond-of O (same_head h (HeadToken KwBreak)) _ _ (jump-on (lw.Ctx.slots c) false b (lw.Ctx.loops c) e) (
-  cond-of O (same_head h (HeadToken KwContinue)) _ _ (jump-on (lw.Ctx.slots c) true b (lw.Ctx.loops c) e) (
+  cond-of O (same_head h (HeadToken KwBreak)) _ _ (jump-on (lw.Ctx.slots c) false b (lw.loop_tries c) (lw.Ctx.loops c) e) (
+  cond-of O (same_head h (HeadToken KwContinue)) _ _ (jump-on (lw.Ctx.slots c) true b (lw.loop_tries c) (lw.Ctx.loops c) e) (
   cond-of O (same_head h (HeadToken KwReturn)) _ _ (return_node-ok go ih c cc args hs b e) (
   cond-of O (same_head h Tuple) _ _ (tuple_node-ok go ih c cc args hs b e) (
   cond-of O (same_head h Ref) _ _ (ref_node-ok go ih c cc args hs b e) (
@@ -1186,7 +1213,7 @@ for_node-ok go ih c cc later it body hit hbody b e =
         (fine-then S done.1 going.1 st.1 hgoing.1 (fine-then S going.1 b1 st.1 (emit-fine S (l_gotoifnot going.0 ex.0) going.1 ex0 refl)
           (fine-then S b1 ee.1 st.1 he.1 hst.1))))))))) in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (cont.0, lw.break_of later c ex.0) ∷ lw.Ctx.loops c; elem = ee.0;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c; tries = lw.Ctx.tries c; mark = length (lw.Ctx.tries c) } in
   let rb = go inner body st.1 in
   let hb = ih inner (refl, cc.1, cc.2) body hbody st.1 ex0 in
   let eb = hb.1.0.1 in
@@ -1786,7 +1813,7 @@ cmp-slots (suc n) c cc other hr b e = unsupported-ok (lw.Ctx.slots c) b e
 pub lower_build-slots : (names : List (List ℕ)) (k : ℕ) (t : Bool) (r : Res) → slots_in (length names) r ≡ true
     → Good (length names) (lw.lower_build names k t r)
 lower_build-slots names k t r hr =
-  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = [] } in
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = []; tries = []; mark = 0 } in
   let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
   let h = cmp-slots lw.fuel c0 (refl, refl, refl) r hr (lw.empty_at k) (grind) in
   (emit-fine (length names) (l_ret res.0) res.1 h.1.0.1 (ns-lop (length names + lw.Build.extra res.1) res.0 h.0)).1 (h.1.1 (refl, refl))

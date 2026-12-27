@@ -209,7 +209,9 @@ its own where it stands, so a call's arguments are read left to right; a call's 
 of Main (#656), with Base's builtin behind a name Main doesn't bind, or a local that holds a function
 (#745), and any other is unsupported; `&&`, `||`, comparison chains and `if` branch to labels, their values meeting in a slot of
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
-`continue` to the innermost loop's labels; a block's locals are made undefined as it is entered
+`continue` to the innermost loop's labels, first leaving the `try` blocks inside that loop (`Ctx.tries`, #2091:
+`pop_exception` to the outermost `catch` block left, then one `leave` of the handlers, innermost first), and
+`return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
 sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values, a bare name
 there its own); Julia's first pass (`prep`) evaluates, in source order, each that isn't a name or a
