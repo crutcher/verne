@@ -11,6 +11,9 @@ use types::builtins::{COUNT, MEMORYREF_ANY, MEMORY_ANY, VECTOR_ANY};
 ghost { use Rattle.eval.specs.Arrays as ar };
 ghost { from std.List use map };
 ghost { from std.Option use some };
+ghost { from native.List use set };
+ghost { from Rattle.base.specs use int };
+
 
 /// Whether a value holds a vector, itself or inside a tuple or an instance (`ar.has_vector`).
 fn has_vector(v: &Value) -> bool
@@ -46,6 +49,38 @@ fn keeps(o: u64) -> bool
         | ops::is_print(o) | ops::is_println(o)
 }
 
+/// Whether a value is a tuple or an instance (`ar.holder`).
+fn holder(v: &Value) -> bool
+    ensures { result ≡ ar.holder v.now }
+{
+    match v {
+        Value::Tuple(_) => true,
+        Value::Instance(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether operation `o` reads an element or a field of its first argument (`ar.reads`).
+fn reads(o: u64) -> bool
+    ensures { result ≡ ar.reads o }
+{
+    ops::is_getindex(o) | ops::is_getfield(o) | ops::is_getproperty(o) | ops::is_iterate(o) | ops::is_length(o)
+        | ops::is_firstindex(o) | ops::is_lastindex(o) | ops::is_first(o)
+}
+
+/// Whether operation `o` only reads what a holder of a vector holds, or stores one in a field (`ar.into`).
+fn into(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ ar.into o vs.now }
+{
+    let Some((v, ws)) = vs.split_first() else {
+        return false;
+    };
+    if reads(o) & holder(v) {
+        return !vector_in(ws);
+    }
+    if ops::is_setproperty(o) { !has_vector(v) } else { false }
+}
+
 /// Whether a value is the type `Any` (`ar.any_type`).
 fn any_type(v: &Value) -> bool
     ensures { result ≡ ar.any_type v.now }
@@ -78,7 +113,7 @@ pub fn handles(o: u64, vs: &[Value]) -> bool
     if ops::is_push(o) | ops::is_pop(o) {
         return true;
     }
-    if keeps(o) {
+    if keeps(o) || into(o, vs) {
         return false;
     }
     vector_in(vs)
@@ -110,16 +145,19 @@ fn vector_cell(m: u32, n: u64) -> Cell
 fn mem_of(v: &Value) -> Option<u32>
     ensures { result ≡ ar.mem_of v.now }
 {
-    if let Value::Instance(_, _, t) = v {
-        if let Value::Tuple(xs) = t.as_ref() {
-            if xs.len() == 2 {
-                if let (Value::Int(_), Value::Ref(_, m, _)) = (&xs[0], &xs[1]) {
-                    return Some(*m);
-                }
-            }
-        }
+    let Value::Instance(_, _, t) = v else {
+        return None;
+    };
+    let Value::Tuple(xs) = t.as_ref() else {
+        return None;
+    };
+    if xs.len() != 2 {
+        return None;
     }
-    None
+    match (&xs[0], &xs[1]) {
+        (Value::Int(_), Value::Ref(_, m, _)) => Some(*m),
+        _ => None,
+    }
 }
 
 /// The size a vector's second field holds (`ar.size_of`).
@@ -155,16 +193,13 @@ fn parts(h: &[Cell], c: u32) -> Option<(u32, u64)>
     None
 }
 
-/// Whether memory cell `m` is one, and its elements.
-fn slots(h: &[Cell], m: u32) -> Option<&[Option<Value>]>
-    ensures { result ≡ ar.slots h.now m }
+/// The values added at the end, each assigned.
+fn add_all(xs: &mut Vec<Option<Value>>, ws: &[Value])
+    ensures { xs.new ≡ xs.old ++ map some ws.now }
 {
-    if (m as usize) < h.len() {
-        if let Cell::Memory(_, xs) = &h[m as usize] {
-            return Some(xs);
-        }
+    for w in ws {
+        xs.push(Some(w.clone()));
     }
-    None
 }
 
 /// A new vector of `xs` (`ar.new_vector`).
@@ -177,9 +212,7 @@ pub fn new_vector(xs: &[Value], h: &mut Vec<Cell>) -> Outcome
         return Outcome::Thrown(Exception::Refused(4700));
     }
     let mut ys: Vec<Option<Value>> = Vec::new();
-    for x in xs {
-        ys.push(Some(x.clone()));
-    }
+    add_all(&mut ys, xs);
     h.push(Cell::Memory(MEMORY_ANY, ys));
     h.push(vector_cell(m as u32, xs.len() as u64));
     Outcome::Ok(Value::Ref(VECTOR_ANY, m as u32 + 1, Box::new(b"Vector{Any}".to_vec())))
@@ -189,7 +222,10 @@ pub fn new_vector(xs: &[Value], h: &mut Vec<Cell>) -> Outcome
 fn element(h: &[Cell], m: u32, i: u64) -> Outcome
     ensures { result ≡ ar.element h.now m i }
 {
-    let Some(xs) = slots(h, m) else {
+    if (m as usize) >= h.len() {
+        return Outcome::Thrown(Exception::Refused(4702));
+    }
+    let Cell::Memory(_, xs) = &h[m as usize] else {
         return Outcome::Thrown(Exception::Refused(4702));
     };
     let k = i.saturating_sub(1) as usize;
@@ -209,9 +245,9 @@ fn inside(n: u64, i: u64) -> bool
     (1 <= i) & (i <= n)
 }
 
-/// `BoundsError` at index `i` of the vector `v`.
+/// `BoundsError` at index `i` of the vector `v` (`ar.outside`).
 fn out_of_bounds(v: &Value, i: u64) -> Outcome
-    ensures { result ≡ thrown (bounds_error v.now (int i ∷ [])) }
+    ensures { result ≡ ar.outside v.now i }
 {
     let mut at: Vec<Value> = Vec::new();
     at.push(Value::Int(i));
@@ -242,11 +278,10 @@ fn set_at(v: &Value, m: u32, n: u64, ws: &[Value], h: &mut Vec<Cell>) -> Outcome
             }
             if (m as usize) < h.len() {
                 if let Cell::Memory(_, xs) = &mut h[m as usize] {
-                    let k = i.saturating_sub(1) as usize;
-                    if k < xs.len() {
-                        xs[k] = Some(ws[0].clone());
+                    if *i as usize <= xs.len() {
+                        xs[i.saturating_sub(1) as usize] = Some(ws[0].clone());
+                        return Outcome::Ok(v.clone());
                     }
-                    return Outcome::Ok(v.clone());
                 }
             }
             return Outcome::Thrown(Exception::Refused(4702));
@@ -275,9 +310,7 @@ fn push(v: &Value, c: u32, m: u32, n: u64, ws: &[Value], h: &mut Vec<Cell>) -> O
     let Cell::Memory(_, xs) = &mut h[m as usize] else {
         return Outcome::Thrown(Exception::Refused(4702));
     };
-    for w in ws {
-        xs.push(Some(w.clone()));
-    }
+    add_all(xs, ws);
     put_vector(h, c, m, n.wrapping_add(ws.len() as u64));
     Outcome::Ok(v.clone())
 }
@@ -394,21 +427,39 @@ pub fn call(o: u64, vs: &[Value], h: &mut Vec<Cell>) -> Outcome
     if ops::is_getindex(o) & any_type(v) { new_vector(ws, h) } else { Outcome::Thrown(Exception::Refused(4704)) }
 }
 
-/// An error as its report reads it (`ar.told`): a `BoundsError` on a vector names the size it has now.
-pub fn told(h: &[Cell], e: Exception) -> Exception
+/// A vector as an error's report describes it, by the size it has now (`ar.sized`); any other value as it is.
+fn sized(h: &[Cell], v: &Value) -> Value
+    ensures { result ≡ ar.sized h.now v.now }
+{
+    let Value::Ref(d, c, k) = v else {
+        return v.clone();
+    };
+    let Some((_, n)) = parts(h, *c) else {
+        return v.clone();
+    };
+    let mut s: Vec<u8> = Vec::new();
+    print_int(&mut s, n);
+    s.extend_from_slice(b"-element ");
+    s.extend_from_slice(k);
+    Value::Instance(*d, Box::new(s), Box::new(Value::Nothing))
+}
+
+/// An error as its report reads it (`ar.told`).
+fn told(h: &[Cell], e: Exception) -> Exception
     ensures { result ≡ ar.told h.now e }
 {
     match e {
-        Exception::BoundsError(Value::Ref(d, c, k), ws) => match parts(h, c) {
-            Some((_, n)) => {
-                let mut s: Vec<u8> = Vec::new();
-                print_int(&mut s, n);
-                s.extend_from_slice(b"-element ");
-                s.extend_from_slice(&k);
-                Exception::BoundsError(Value::Instance(d, Box::new(s), Box::new(Value::Nothing)), ws)
-            }
-            None => Exception::BoundsError(Value::Ref(d, c, k), ws),
-        },
+        Exception::BoundsError(v, ws) => Exception::BoundsError(sized(h, &v), ws),
         other => other,
+    }
+}
+
+/// A run's outcome as it is reported (`ar.told_out`), with the heap as the run left it.
+pub fn told_out(h: &[Cell], o: Outcome) -> Outcome
+    ensures { result ≡ ar.told_out h.now o }
+{
+    match o {
+        Outcome::Thrown(e) => Outcome::Thrown(told(h, e)),
+        Outcome::Ok(v) => Outcome::Ok(v),
     }
 }

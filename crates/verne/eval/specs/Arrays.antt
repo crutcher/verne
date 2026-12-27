@@ -48,6 +48,21 @@ abbrev pub keeps : ℕ → Bool
 keeps o = ops.is_egal o || ops.is_not_egal o || ops.is_tuple o || ops.is_typeof o || ops.is_isa o || ops.is_typeassert o
   || ops.is_print o || ops.is_println o
 
+-- Reading a field or an element of a tuple or an instance that holds a vector gives what it holds, whatever
+-- that is; so does storing one in a field of a program's own mutable struct (`Reflect.setprop`).
+abbrev pub holder : Value → Bool
+holder (tuple xs) = true
+holder (instance d n t) = true
+holder other = false
+
+abbrev pub reads : ℕ → Bool
+reads o = ops.is_getindex o || ops.is_getfield o || ops.is_getproperty o || ops.is_iterate o || ops.is_length o
+  || ops.is_firstindex o || ops.is_lastindex o || ops.is_first o
+
+abbrev pub into : ℕ → List Value → Bool
+into o [] = false
+into o (v ∷ ws) = (reads o && holder v && not (vector_in ws)) || (ops.is_setproperty o && not (has_vector v))
+
 -- Whether a value is the type `Any`.
 abbrev pub any_type : Value → Bool
 any_type (typ (ty_a h) n) = eqb h builtins-COUNT
@@ -58,9 +73,9 @@ first_any [] = false
 first_any (v ∷ vs) = any_type v
 
 -- Whether `op` on `vs` is a call `call` answers, or refuses: `Any[…]`, `push!` and `pop!` of anything, and
--- any operation but those that `keeps` names on arguments that hold a vector.
+-- any operation on arguments that hold a vector, but those that `keeps` or `into` names.
 abbrev pub handles : ℕ → List Value → Bool
-handles o vs = (ops.is_getindex o && first_any vs) || ops.is_push o || ops.is_pop o || (not (keeps o) && vector_in vs)
+handles o vs = (ops.is_getindex o && first_any vs) || ops.is_push o || ops.is_pop o || (not (keeps o || into o vs) && vector_in vs)
 
 -- ---- The cells
 
@@ -125,26 +140,33 @@ element h m i = elim (slots h m) [
 abbrev pub inside : ℕ → ℕ → Bool
 inside n i = leb 1 i && leb i n
 
+-- `BoundsError(v, i)`.
+abbrev pub outside : Value → ℕ → Outcome
+outside v i = thrown (bounds_error v (int i ∷ []))
+
 -- `getindex(A::Array, i::Int)` (`essentials.jl:1073`). Another index, or several, is refused.
 abbrev pub get_at : Value → ℕ → ℕ → List Value → List Cell → Outcome
-get_at v m n (int i ∷ []) h = cond (inside n i) (element h m i) (thrown (bounds_error v (int i ∷ [])))
+get_at v m n (int i ∷ []) h = cond (inside n i) (element h m i) (outside v i)
 get_at v m n ws h = thrown (refused 4703)
 
 -- `setindex!(A::Array{Any}, x, i::Int)` (`essentials.jl:1079`): the vector.
 abbrev pub set_at : Value → ℕ → ℕ → List Value → List Cell → Outcome × List Cell
 set_at v m n (x ∷ int i ∷ []) h = cond (inside n i)
-  (elim (slots h m) [ | some xs ↦ (ok v, put_slots h m (set xs (i - 1) (some x))) | none ↦ (thrown (refused 4702), h) ])
-  (thrown (bounds_error v (int i ∷ [])), h)
+  (elim (slots h m) [
+    | some xs ↦ cond (leb i (length xs)) (ok v, put_slots h m (set xs (i - 1) (some x))) (thrown (refused 4702), h)
+    | none ↦ (thrown (refused 4702), h)
+  ])
+  (outside v i, h)
 set_at v m n ws h = (thrown (refused 4703), h)
 
--- `push!(a::Vector{Any}, x...)` (`array.jl:1323`): the elements added at the end; the vector.
+-- `push!(a::Vector{Any}, x...)` (`array.jl:1368, 1373`): the elements added at the end; the vector.
 abbrev pub push : Value → ℕ → ℕ → ℕ → List Value → List Cell → Outcome × List Cell
 push v c m n ws h = elim (slots h m) [
   | some xs ↦ (ok v, set (put_slots h m (xs ++ map some ws)) c (vector_cell m ((n + length ws) % 2 ^ 64)))
   | none ↦ (thrown (refused 4702), h)
 ]
 
--- `pop!(a::Vector)` (`array.jl:1366`): the last element, taken away; the error of an empty one.
+-- `pop!(a::Vector)` (`array.jl:1721`): the last element, taken away; the error of an empty one.
 abbrev pub pop : ℕ → ℕ → ℕ → List Cell → Outcome × List Cell
 pop c m n h = cond (eqb n 0) (thrown (argument_error (bytes "array must be non-empty")), h)
   (elim (element h m n) [
@@ -155,7 +177,7 @@ pop c m n h = cond (eqb n 0) (thrown (argument_error (bytes "array must be non-e
     | thrown e ↦ (thrown e, h)
   ])
 
--- `_iterate_abstractarray(A, state::Integer)` (`abstractarray.jl:1253`): the element and the next index, or
+-- `_iterate_abstractarray(A, state::Integer)` (`abstractarray.jl:1261`): the element and the next index, or
 -- `nothing` for an index outside the vector as it is now.
 abbrev pub iterate_at : ℕ → ℕ → ℕ → List Cell → Outcome
 iterate_at m n i h = cond (inside n i)
@@ -197,9 +219,15 @@ call o (v ∷ ws) h = cond (ops.is_getindex o && any_type v) (new_vector ws h) (
 
 -- An error as its report reads it: a `BoundsError` on a vector describes it by the size it has when the
 -- report is written, not when it was thrown (`4-element Vector{Any}`); any other error is as it is.
+abbrev pub sized : List Cell → Value → Value
+sized h (ref d c k) = elim (parts h c) [ | some p ↦ instance d (print_int p.1 ++ bytes "-element " ++ k) nothing | none ↦ ref d c k ]
+sized h v = v
+
 abbrev pub told : List Cell → Exception → Exception
-told h (bounds_error (ref d c k) ws) = elim (parts h c) [
-  | some p ↦ bounds_error (instance d (print_int p.1 ++ bytes "-element " ++ k) nothing) ws
-  | none ↦ bounds_error (ref d c k) ws
-]
+told h (bounds_error v ws) = bounds_error (sized h v) ws
 told h e = e
+
+-- How a run's outcome is reported, with the heap as the run left it.
+abbrev pub told_out : List Cell → Outcome → Outcome
+told_out h (thrown e) = thrown (told h e)
+told_out h (ok v) = ok v
