@@ -1,0 +1,58 @@
+# Where the joined rule of names departs from 1.14.0-rc2
+
+One rule says what a name means, in [Globals.antt](../definition/src/Globals.antt), and loading files asks that rule. It gives rc2's
+answers except in the places below. **This list, the generators and the ranges below were committed before the rule was run on any
+program.** What turns up later goes under "Found after the run", with its reason; the first list isn't edited.
+
+rc2 is asked with `--depwarn=error`. By default it differs in many more programs, all of them under number 1.
+
+## The list
+
+| | Place | rc2 | The rule | Why |
+|---|---|---|---|---|
+| 1 | Code of an older world reads a constant that was first defined later, or asks `isdefined` for it | By default it gives the constant and `true`, with a warning at the first read. With `--depwarn=error`: `UndefVarError` and `false` | `UndefVarError` and `false`, whatever the option | The manual's world ages. rc2's own warning says "This code will error in future versions of Julia" |
+| 2 | The same, when the older world has the name through `using`, or when `Base.binding_module` is asked in it | Also with `--depwarn=error`, the later constant changes answers of the older world: a name that was clear becomes ambiguous, and the owner of an unknown name is the later constant's module. It depends on whether somebody had looked before | Nothing that happens later changes what a name means in a world | A world is a fixed set of definitions |
+| 3 | A module imports a name explicitly, and then imports it back from a module that has it from there by a plain `using` (crutcher/verne#3098) | No warning. In edition 1.13 the name is lost | In edition 1.13 the module keeps the source that it had. In 1.14 the name is undefined, as in rc2, and there is the warning about a cycle | `doc/src/manual/editions.md`, edition 1.14: the two editions differ just so, and it doesn't ask how the other module got the name |
+| 4 | A name is imported explicitly from two modules whose constants are equal by `===` but are two objects, such as `const a = 1000` in both | "ignoring conflicting import", and the first source stays | One constant, so the later import counts, without a warning | `===` can't tell the two apart, and a plain `using` of both modules treats them as one, in rc2 too |
+| 5 | The number of a world | A counter, with several steps for some definitions | The number of events so far | No text gives the numbers a meaning. Only differences between two are printed, in the family `counter` of the ages |
+
+Example for 1. `f.jl` holds `const X = 1`, `y = 2` and `throw(13)`, one on a line:
+
+```julia
+try
+    include("f.jl")
+catch
+    println(isdefined(Main, :X), " ", isdefined(Main, :y))
+end
+println(isdefined(Main, :X), " ", isdefined(Main, :y))
+```
+
+rc2 prints `true false` and `true true`; with `--depwarn=error`, and by the rule, `false false` and `true true`.
+
+## How a difference is counted
+
+A program that differs in any answer is wrong, unless each of its differences passes a test against rc2 itself:
+
+- **For 2:** the question is about an older world `w`, and a constant of that name is defined after `w`. The rule's answer is then the one that
+  rc2 gives when the same program stops at `w`.
+- **For 3:** the program has an import that comes back by a plain `using`. In edition 1.13 the rule's answers are the ones that rc2 gives when
+  that import is left out; in 1.14 only the warning differs.
+- **For 4:** the two constants aren't the same object. None of the programs below has such constants: theirs are small integers, which rc2 keeps
+  only once.
+- **For 5:** only the printed difference between two worlds.
+
+## The programs
+
+| Set | Programs | Generator | Range |
+|---|---|---|---|
+| names | 15,000 | [graph.ts](graph.ts), as it was | 0 to 14,999, edition 1.14 |
+| loading | 3,700 | [programs.ts](programs.ts), as it was, with both lowerers | all |
+| ages | 1,445 | [ages.ts](ages.ts), as it was, but the family `first` (8 programs) catches the error that number 1 now gives | all |
+| new: circles | 4,000 | [circles.ts](circles.ts), new | 0 to 3,999; even numbers in edition 1.14, odd ones in 1.13 |
+| new: files | 1,000 | [files.ts](files.ts), new: a file that stops half way inside a `try` | 0 to 999, with both lowerers |
+
+Each program is drawn from its number alone, by the generator of this commit.
+
+## Found after the run
+
+Nothing yet.
