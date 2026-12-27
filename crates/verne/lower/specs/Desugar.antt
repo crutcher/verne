@@ -782,6 +782,76 @@ defaults_with d f at req ps body =
 abbrev pub defaults_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
 defaults_def d f at ps body = defaults_with d f at [] ps body
 
+-- ---- Keyword methods (#1851, docs/design/keywords.md)
+--
+-- `f(x; k = 1) = body` is, as 1.14's `keywords_method_def_expr` makes it (desugaring.jl:2770):
+-- `function f end`; the body method, `#f#kw_body#N(k, #self#::typeof(f), x) = body`, its parameters the
+-- keywords, `#self#` (the function `f`) and every positional one; then the plain methods, as for positional
+-- defaults, the last calling the body with each keyword's default. The keyword sorters (`Core.kwcall`'s
+-- methods) are not made yet, so a call with keywords doesn't reach these methods.
+
+-- The name the body method has until closure naming names it `#f#kw_body#N` (`Closures.antt`'s `kw_named`):
+-- `@`, where the definition starts, `#`, then the function's name. No name a program binds both starts with
+-- `@` and has a `#` after it.
+abbrev pub kwd_mark : List ℕ → ℕ → List ℕ
+kwd_mark f at = bytes "@" ++ decimal at ++ bytes "#" ++ f
+
+-- Whether a name is a body method's mark: it starts with `@`.
+abbrev pub is_kwd_mark : List ℕ → Bool
+is_kwd_mark [] = false
+is_kwd_mark (c ∷ cs) = eqb c 64
+
+-- The type of the module's function `f`, `typeof(f)`: the body method's `#self#`.
+abbrev pub kwd_self : List ℕ → PType
+kwd_self f = tcurly (tn_name (bytes "typeof") ∷ tn_name f ∷ tn_call 1 ∷ [])
+
+-- The body method's parameters: the keywords, each with its type; `#self#`; then the positional ones,
+-- those with defaults included.
+abbrev pub kwd_sig : List ℕ → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core
+kwd_sig f ks req opt = capply (head Tuple)
+  (map opt_param ks ++ (param (bytes "#self#") (some (kwd_self f)) ∷ (map req_param req ++ map opt_param opt)))
+
+-- The body method `m` called with the keywords' values, `#self#`, then the positional parameters.
+abbrev pub kwd_call : List ℕ → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core
+kwd_call m ks req opt = capply (head Call)
+  (ref m ∷ (map (λ x. ref x.0) ks ++ (ref (bytes "#self#") ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))))
+
+-- Each keyword bound to its default by a hard `let`, in order, around the call `c`: a default sees the
+-- positional parameters and the keywords before it, and its own name outside (`f(; k = k)` reads the global
+-- `k`). 1.14 writes the defaults into the call when none names a keyword, and binds them in nested scopes
+-- when one does; both give these values.
+abbrev pub kwd_lets : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → Core
+kwd_lets d c [] = c
+kwd_lets d c (x ∷ xs) = let_in hard x.0 (d x.2) (kwd_lets d c xs)
+
+-- Whether a spine is rooted at head `h`: `h` applied to its arguments.
+abbrev pub doc_root : Head → Expr → Bool
+doc_root h (e_app f a) = doc_root h f
+doc_root h (e_head g sp) = same_head g h
+doc_root h other = false
+
+-- Whether a definition's parameters start with a `parameters` block: it has keywords. As in Julia's `Expr`,
+-- the block comes first, wherever the `;` is written (`ast`'s `reorder`).
+abbrev pub kwd_first : List Expr → Bool
+kwd_first [] = false
+kwd_first (p ∷ ps) = doc_root Parameters p
+
+-- A definition of `f` with keywords, its `parameters` block first among its parameters: `function f end`,
+-- the body method, then the plain methods. Refused (`bad`): a keyword with no default, whose default would
+-- throw `UndefKeywordError`, and `kws...` (each a keyword `scan` puts among the required); and what `scan`
+-- refuses of the positional parameters.
+abbrev pub kwd_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
+kwd_def d f at [] body = bad
+kwd_def d f at (kp ∷ pos) body =
+  let k = scan ([], [], true) (spine kp).1 in
+  let s = scan ([], [], true) pos in
+  cond (k.2 && eqb (length k.0) 0 && s.2)
+    (seq (fn_decl f) (seq (method (kwd_mark f at) at (kwd_sig f k.1 s.0 s.1) body)
+      (methods_split d f at s.0 s.1 [] s.1 (kwd_lets d (kwd_call (kwd_mark f at) k.1 s.0 s.1) k.1))))
+    bad
+
 -- Whether a name is in a list.
 abbrev pub mem : List ℕ → List (List ℕ) → Bool
 mem x [] = false
@@ -880,11 +950,11 @@ call_def d at c ps body = cond (has_default ps)
   (method [] at (capply (head Tuple) (self_param c ∷ map param_of ps)) body)
 
 -- A signature `f(params…)`, with `f` a name, and the body: the method, or with defaults its methods
--- (#739); with `(q::Q)` for `f`, a call method (`call_def`). Any other signature (`where`, a return
--- type, a qualified name) isn't supported yet.
+-- (#739), or with keywords its methods (`kwd_def`, #1851); with `(q::Q)` for `f`, a call method
+-- (`call_def`). Any other signature (`where`, a return type, a qualified name) isn't supported yet.
 abbrev pub def_args : (Expr → Core) → ℕ → List Expr → Core → Core
-def_args d at (e_sym f _ ∷ ps) body =
-  cond (has_default ps) (defaults_def d f at ps body) (method f at (capply (head Tuple) (map param_of ps)) body)
+def_args d at (e_sym f _ ∷ ps) body = cond (kwd_first ps) (kwd_def d f at ps body)
+  (cond (has_default ps) (defaults_def d f at ps body) (method f at (capply (head Tuple) (map param_of ps)) body))
 def_args d at (c ∷ ps) body = call_def d at c ps body
 def_args d at [] body = bad
 
@@ -1376,12 +1446,6 @@ do_spine d l h [] = bad
 abbrev pub do_of : (Expr → Core) → List Expr → Core
 do_of d (c ∷ l ∷ []) = cond (is_call c) (do_spine d l (spine c).0 (spine c).1) bad
 do_of d other = bad
-
--- Whether a spine is rooted at head `h`: `h` applied to its arguments.
-abbrev pub doc_root : Head → Expr → Bool
-doc_root h (e_app f a) = doc_root h f
-doc_root h (e_head g sp) = same_head g h
-doc_root h other = false
 
 -- ---- Splatting (#2084)
 --
