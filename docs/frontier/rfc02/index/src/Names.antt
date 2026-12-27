@@ -1,6 +1,9 @@
 -- A recursive name lookup makes several different searches. Factor
 -- out those four operations. The checker compares the result at the
 -- list endpoint with Globals and Bindings, including the fuel limit.
+-- Which import closed a circle depends on the order of events about
+-- several names, so no view of one name answers it. That part is given
+-- to the index as it stands in Globals. No name's meaning uses it.
 from Prim.Native.Nat use ℕ, zero, suc
 from native.Bool use eqb
 from std.Bool use Bool, false, not, cond, ◌&&◌, ◌||◌
@@ -8,8 +11,10 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use refl, ◌∙◌, ◌≡◌
 from julia.State use Event, Text, Meaning, Val, ELSEWHERE, constant, variable, declared, imported, typ
-from julia.Globals use Found, nothing_known, not_here, too_deep, it_is, agreed, PASSED_ON
+from julia.Globals use Found, Finding, Key, nothing_known, not_here, too_deep, it_is, agreed, among, back_to, ended_at, first_in,
+    latest_of, closed_by, offered, one_place, PASSED_ON
 from julia.Bindings use binding
+from julia.Lists use upto
 use julia.Globals as G
 use julia.Bindings as P
 use index.Search as Q
@@ -21,22 +26,26 @@ pub record Reads : Type 0 where
   pub marker : ℕ → Text → Bool
   pub exported : ℕ → Text → Bool
   pub used : ℕ → List ℕ
+  pub closing : List Key  -- the names whose import closed a circle
+  pub latest : List Key → Option Key  -- which of these was given a meaning last
 
-abbrev pub indexed : Q.View → Reads
-indexed v = record {
+abbrev pub indexed : Q.View → List Event → Reads
+indexed v es = record {
   own = λ m x. G.own m x (v (0 ∷ m ∷ x));
   marker = λ m x. G.is_nowhere m x (v (0 ∷ m ∷ x));
   exported = λ m x. G.exported m x (v (1 ∷ m ∷ x));
-  used = λ m. G.used_by m (v [ 2, m ])
+  used = λ m. G.used_by m (v [ 2, m ]);
+  closing = closed_by PASSED_ON [] [] es; latest = λ ks. latest_of ks es
 }
 
-abbrev pub world : C.Index → ℕ → Reads
-world t w = indexed (Q.visible t.by_key w)
+abbrev pub world : C.Index → List Event → ℕ → Reads
+world t es w = indexed (Q.visible t.by_key w) (upto w es)
 
 abbrev lists : List Event → Reads
 lists es = record {
   own = λ m x. G.own m x es; marker = λ m x. G.is_nowhere m x es;
-  exported = λ m x. G.exported m x es; used = λ m. G.used_by m es
+  exported = λ m x. G.exported m x es; used = λ m. G.used_by m es;
+  closing = closed_by PASSED_ON [] [] es; latest = λ ks. latest_of ks es
 }
 
 mod _ (r : Reads) where
@@ -56,97 +65,105 @@ mod _ (r : Reads) where
   unknown m x not_here = cond (r.marker m x) nothing_known not_here
   unknown m x f = f
 
-  abbrev used : (ℕ → Found) → Text → List ℕ → Found
-  used f x [] = nothing_known
-  used f x (k ∷ ks) = agreed
-    (cond (eqb k ELSEWHERE) not_here (cond (r.exported k x) (f k) nothing_known)) (used f x ks)
+  abbrev used : (ℕ → Finding) → Text → List ℕ → Finding
+  used f x [] = (nothing_known, none)
+  used f x (k ∷ ks) =
+    let a = cond (eqb k ELSEWHERE) (not_here, none) (cond (r.exported k x) (offered (f k)) (nothing_known, none)) in
+    let b = used f x ks in
+    (agreed a.0 b.0, one_place a b)
+
+  abbrev closer : List Key → Option Key
+  closer ks = elim (first_in ks r.closing) [ some k ↦ some k | none ↦ r.latest ks ]
+
+  abbrev pub walk : ℕ → List Key → ℕ → Text → Finding
+  walk zero path m x = (too_deep, none)
+  walk (suc n) path m x = cond (among (m, x) path) (nothing_known, closer (back_to (m, x) path)) (elim (r.own m x) [
+      some a ↦ elim a [
+        imported k y b ↦ walk n ((m, x) ∷ path) k y
+      | constant c ↦ (it_is (constant c), some (m, x))
+      | variable l t ↦ (it_is (variable l t), some (m, x))
+      | declared l ↦ (it_is (declared l), some (m, x)) ]
+    | none ↦
+        let f = used (λ k. walk n ((m, x) ∷ path) k x) x (r.used m) in
+        ended_at (m, x) (unknown m x f.0, f.1)
+    ])
 
   abbrev pub resolve : ℕ → ℕ → Text → Found
-  resolve zero m x = too_deep
-  resolve (suc n) m x = elim (r.own m x) [
-      some a ↦ elim a [
-        imported k y b ↦ resolve n k y
-      | constant c ↦ it_is (constant c)
-      | variable l t ↦ it_is (variable l t)
-      | declared l ↦ it_is (declared l) ]
-    | none ↦ unknown m x (used (λ k. resolve n k x) x (r.used m))
-    ]
+  resolve n m x = (walk n [] m x).0
 
-  abbrev one : (ℕ → Text → Option (ℕ × Text)) → Text → List ℕ → Option (ℕ × Text)
-  one f x [] = none
-  one f x (k ∷ ks) = elim (cond (r.exported k x) (f k x) none) [ some p ↦ some p | none ↦ one f x ks ]
+  abbrev pub source : ℕ → ℕ → Text → Option Key
+  source n m x = (walk n [] m x).1
 
-  abbrev pub source : ℕ → ℕ → Text → Option (ℕ × Text)
-  source zero m x = none
-  source (suc n) m x = elim (r.own m x) [
-      some a ↦ elim a [ imported k y b ↦ source n k y | _ ↦ some (m, x) ]
-    | none ↦ one (source n) x (r.used m)
-    ]
-
-  abbrev pub had_from : ℕ → Text → ℕ
-  had_from m x = elim (r.own m x) [
+  -- These three take the search as an argument. So the proofs below replace it whole, and never compute its 20 steps.
+  abbrev had_by : (ℕ → Finding) → ℕ → Text → ℕ
+  had_by f m x = elim (r.own m x) [
       some a ↦ elim a [ imported k y b ↦ k | _ ↦ m ]
     | none ↦ first (r.used m)
     ]
     where
       first : List ℕ → ℕ
       first [] = m
-      first (k ∷ ks) = cond (r.exported k x) (elim (resolve PASSED_ON k x) [
-          it_is a ↦ elim a [ constant c ↦ k | _ ↦ elim (source PASSED_ON k x) [ some p ↦ p.0 | none ↦ k ] ]
+      first (k ∷ ks) = cond (r.exported k x) (elim (f k).0 [
+          it_is a ↦ elim a [ constant c ↦ k | _ ↦ elim (f k).1 [ some p ↦ p.0 | none ↦ k ] ]
         | _ ↦ first ks ]) (first ks)
 
-  abbrev pub by_using : ℕ → Text → ℕ × Option Val
-  by_using m x = elim (resolve PASSED_ON m x) [
+  abbrev by_finding : Finding → ℕ × Option Val
+  by_finding f = elim f.0 [
       it_is a ↦ elim a [
         constant c ↦ (4, c)
-      | _ ↦ (3, elim (source PASSED_ON m x) [ some s ↦ some (binding s.0 s.1) | none ↦ none ]) ]
+      | _ ↦ (3, elim f.1 [ some s ↦ some (binding s.0 s.1) | none ↦ none ]) ]
     | nothing_known ↦ (9, none)
     | _ ↦ (7, none)
     ]
 
-  abbrev pub said : ℕ → Text → ℕ × Option Val
-  said m x = elim (r.own m x) [
+  abbrev said_by : Finding → ℕ → Text → ℕ × Option Val
+  said_by f m x = elim (r.own m x) [
       some a ↦ elim a [
         constant c ↦ (elim c [ some v ↦ 0 | none ↦ 10 ], c)
       | variable l t ↦ (2, some (typ t))
       | declared l ↦ (8, none)
-      | imported k y b ↦ (cond b 6 5, some (binding k y)) ]
-    | none ↦ by_using m x
+      | imported k y b ↦ (cond (among (m, x) r.closing) (cond b 13 12) (cond b 6 5), some (binding k y)) ]
+    | none ↦ by_finding f
     ]
+
+  abbrev pub had_from : ℕ → Text → ℕ
+  had_from m x = had_by (λ k. walk PASSED_ON [] k x) m x
+
+  abbrev pub by_using : ℕ → Text → ℕ × Option Val
+  by_using m x = by_finding (walk PASSED_ON [] m x)
+
+  abbrev pub said : ℕ → Text → ℕ × Option Val
+  said m x = said_by (walk PASSED_ON [] m x) m x
 
 mod _ (v : Q.View) (es : List Event) (h : Q.Covers v es) where
-  agree : indexed v ≡ lists es
+  agree : indexed v es ≡ lists es
   agree = λ i. record {
     own = λ m x. Q.own v es h m x i; marker = λ m x. Q.is_nowhere v es h m x i;
-    exported = λ m x. Q.exported v es h m x i; used = λ m. Q.used_by v es h m i
+    exported = λ m x. Q.exported v es h m x i; used = λ m. Q.used_by v es h m i;
+    closing = closed_by PASSED_ON [] [] es; latest = λ ks. latest_of ks es
   }
 
-  resolution : (n m : ℕ) (x : Text) → resolve (lists es) n m x ≡ G.resolve n es m x
-  resolution zero m x = refl
-  resolution (suc n) m x = λ i. elim (G.own m x es) [
-      some a ↦ elim a [ imported k y b ↦ resolution n k y i | constant c ↦ it_is (constant c)
-      | variable l t ↦ it_is (variable l t) | declared l ↦ it_is (declared l) ]
-    | none ↦ G.if_unknown es m x (G.from_used (λ k. resolution n k x i) es x (G.used_by m es))
-    ]
+  walked : (n : ℕ) (path : List Key) (m : ℕ) (x : Text) → walk (lists es) n path m x ≡ G.walk n es path m x
+  walked zero path m x = refl
+  walked (suc n) path m x = λ i. cond (among (m, x) path) (nothing_known, G.closer (back_to (m, x) path) es) (elim (G.own m x es) [
+      some a ↦ elim a [ imported k y b ↦ walked n ((m, x) ∷ path) k y i | constant c ↦ (it_is (constant c), some (m, x))
+      | variable l t ↦ (it_is (variable l t), some (m, x)) | declared l ↦ (it_is (declared l), some (m, x)) ]
+    | none ↦
+        let f = G.from_used (λ k. walked n ((m, x) ∷ path) k x i) es x (G.used_by m es) in
+        ended_at (m, x) (G.if_unknown es m x f.0, f.1)
+    ])
 
-  location : (n m : ℕ) (x : Text) → source (lists es) n m x ≡ G.source n es m x
-  location zero m x = refl
-  location (suc n) m x = λ i. elim (G.own m x es) [
-      some a ↦ elim a [ imported k y b ↦ location n k y i | _ ↦ some (m, x) ]
-    | none ↦ G.source_in (λ k y. location n k y i) es x (G.used_by m es)
-    ]
+  pub resolved : (n m : ℕ) (x : Text) → resolve (indexed v es) n m x ≡ G.resolve n es m x
+  resolved n m x = (λ i. resolve (agree i) n m x) ∙ (λ i. (walked n [] m x i).0)
 
-  pub resolved : (n m : ℕ) (x : Text) → resolve (indexed v) n m x ≡ G.resolve n es m x
-  resolved n m x = (λ i. resolve (agree i) n m x) ∙ resolution n m x
+  pub origin : (n m : ℕ) (x : Text) → source (indexed v es) n m x ≡ G.source n es m x
+  origin n m x = (λ i. source (agree i) n m x) ∙ (λ i. (walked n [] m x i).1)
 
-  pub origin : (n m : ℕ) (x : Text) → source (indexed v) n m x ≡ G.source n es m x
-  origin n m x = (λ i. source (agree i) n m x) ∙ location n m x
+  pub provider : (m : ℕ) (x : Text) → had_from (indexed v es) m x ≡ G.had_from es m x
+  provider m x = (λ i. had_from (agree i) m x) ∙ (λ i. had_by (lists es) (λ k. walked PASSED_ON [] k x i) m x)
 
-  pub provider : (m : ℕ) (x : Text) → had_from (indexed v) m x ≡ G.had_from es m x
-  provider m x = λ i. had_from (agree i) m x
+  pub using_eq : (m : ℕ) (x : Text) → by_using (indexed v es) m x ≡ P.found_by_using es m x
+  using_eq m x = (λ i. by_using (agree i) m x) ∙ (λ i. by_finding (lists es) (walked PASSED_ON [] m x i))
 
-  pub using_eq : (m : ℕ) (x : Text) → by_using (indexed v) m x ≡ P.found_by_using es m x
-  using_eq m x = λ i. by_using (agree i) m x
-
-  pub partition : (m : ℕ) (x : Text) → said (indexed v) m x ≡ P.said es m x
-  partition m x = λ i. said (agree i) m x
+  pub partition : (m : ℕ) (x : Text) → said (indexed v es) m x ≡ P.said es m x
+  partition m x = (λ i. said (agree i) m x) ∙ (λ i. said_by (lists es) (walked PASSED_ON [] m x i) m x)
