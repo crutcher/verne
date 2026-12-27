@@ -471,7 +471,7 @@ check_binary() {
 # The ratchet: each program of tests/conformance/julia_tests/passing.txt, extracted from the pinned
 # Julia tree (exported once a worktree from @julia_src, which Bazel fetches, or from JULIA_SRC's clone when
 # set, #2970), must still be extracted the same
-# and agree with Julia, as `verne FILE` and `verne --machine FILE`; each known difference must still
+# and agree with Julia, as `verne --recursion FILE` and `verne --machine FILE`; each known difference must still
 # differ. Julia runs only the programs the reuse store hasn't seen. `--all` replays every other program
 # too (#3223): one that now differs and isn't a known difference fails, as a refusal a change lifted into a
 # wrong answer (B98's test/core.jl:8703 and test/show.jl:3603). About three minutes, against `check`'s 40 s.
