@@ -63,7 +63,7 @@ const found = new Map<Text, Image[]>(texts.map(t => [t, []]));
 const lost: Image[] = [];
 for (const i of images) {
     const near = texts.filter(t => t.file === i.file && t.kind === i.kind && t.bits === i.bits && t.first - 1 <= i.line && i.line <= t.last)
-        .sort((a, b) => (a.last - a.first) - (b.last - b.first) || Math.abs(a.lines[0] - i.line) - Math.abs(b.lines[0] - i.line));
+        .sort((a, b) => (a.last - a.first) - (b.last - b.first) || +(i.line < a.first) - +(i.line < b.first) || Math.abs(a.lines[0] - i.line) - Math.abs(b.lines[0] - i.line));
     // two marks of a kind in one definition: the last that starts at or before the line
     const same = near.filter(t => t.first === near[0].first && t.last === near[0].last).sort((a, b) => a.lines[0] - b.lines[0]);
     const pick = same.length > 1 ? same.filter(t => t.lines[0] <= i.line).at(-1) ?? same[0] : near[0];
