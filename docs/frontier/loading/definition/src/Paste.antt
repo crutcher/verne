@@ -1,0 +1,110 @@
+-- A proof about the caller, including failures and cuts inside nested files.
+from Prim.Native.Nat use ℕ, zero, suc
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.Path use refl, ◌≡◌, ◌∙◌, ap, sym
+from std.Option use some
+from loading.Driver use Host, State, Move, Form, Jobs, take, step, run, command, apply,
+    halt, push, install, enqueue, switch, print, get, into, raw, absent, act, load, fresh,
+    dispatch, schedule, global, mapped, Ctx
+from loading.Laws use idle, prepend, paste
+
+abbrev pub with-work : State → Jobs → State
+with-work s js = record s { todo = js }
+abbrev pub attach : State → Jobs → State
+attach s rest = with-work s (s.todo ++ rest)
+
+unfoldable pub keep : Move → Bool
+keep (halt k) = false
+keep other = true
+
+-- Moves push onto the front. A halt drops the entire tail.
+more : (s : State) (rest : Jobs) (x : Move)
+  → apply (attach s rest) x ≡ attach (apply s x) (cond (keep x) rest [])
+unfolding apply keep
+more s rest (halt k) = refl
+more s rest (print k) = refl
+more s rest (push js) = rw (append_assoc js s.todo rest) refl
+more s rest (install w js) = rw (append_assoc js s.todo rest) refl
+more s rest (switch w js) = rw (append_assoc js s.todo rest) refl
+more s rest (enqueue os ms js) = rw (append_assoc js s.todo rest) refl
+
+both : (a b : Bool) (rest : Jobs) → cond a (cond b rest []) [] ≡ cond (a && b) rest []
+both true b rest = refl
+both false b rest = refl
+
+-- Charge only actual steps, stopping at an empty stack. The flag records
+-- whether the caller survives. The clock is proof instrumentation only.
+unfoldable pub clock : Host → ℕ → State → Jobs → ℕ × Bool
+clock h zero s js = (0, true)
+clock h (suc n) s [] = (0, true)
+clock h (suc n) s (j ∷ js) =
+  let t = take h s (j ∷ js) in
+  let z = clock h n t t.todo in
+  (suc z.0, z.1 && keep (command h s j))
+
+pub carry : (h : Host) (n : ℕ) (s : State) (js rest : Jobs)
+  → run h (clock h n s js).0 (with-work s (js ++ rest)) ≡
+    attach (run h n (with-work s js)) (cond (clock h n s js).1 rest [])
+unfolding run clock take
+carry h zero s js rest = refl
+carry h (suc n) s [] rest = rw (idle h n (with-work s []) refl) refl
+carry h (suc n) s (j ∷ js) rest =
+  let t = take h s (j ∷ js) in
+  let x = command h s j in
+  let z = clock h n t t.todo in
+  ap (run h z.0) (more (with-work s js) rest x)
+  ∙ carry h n t t.todo (cond (keep x) rest [])
+  ∙ ap (attach (run h n t)) (both z.1 (keep x) rest)
+
+abbrev pub body : State → ℕ → ℕ → List Form → State
+body s m d es = record s { todo = schedule (global m d) [] 0 es; view = s.live }
+
+-- After entering the include, compare at any cut of the corresponding
+-- file children. No charge for idle steps at the end. The only extra
+-- continuation is a return refresh, dropped too if any child failed.
+pub file-cut : (h : Host) (s : State) (m d p n : ℕ) (es : List Form)
+  → (get s.view m 1).1 ≡ into m → raw s.view 0 7 ≡ absent
+  → h.read d p ≡ some (d, es)
+  → let t = body s m d es in
+    let z = clock h n t t.todo in
+    run h (suc (suc z.0)) (prepend s [ act (global m d) (load 1 0 p 0) ]) ≡
+      attach (run h n t) (cond z.1 (fresh ∷ s.todo) [])
+unfolding run take dispatch apply
+file-cut h s m d p n es route standard file =
+  let t = body s m d es in
+  let z = clock h n t t.todo in
+  ap (run h (suc z.0)) (paste h s m d p es route standard file)
+  ∙ ap (λ js. run h z.0 (with-work t js)) (append_assoc t.todo [ fresh ] s.todo)
+  ∙ carry h n t t.todo (fresh ∷ s.todo)
+
+-- The next independent file child sets its own world. This consumes
+-- the extra return refresh. If the body failed neither side gets there.
+align : (h : Host) (u : State) (b : Bool) (c : Ctx) (e : Form) (rest : Jobs)
+  → u.todo ≡ []
+  → step h (step h (attach u (cond b (fresh ∷ mapped c [] 0 e ∷ rest) [])))
+    ≡ step h (attach u (cond b (mapped c [] 0 e ∷ rest) []))
+unfolding take dispatch apply
+align h u true c e rest done = rw done refl
+align h u false c e rest done = rw done refl
+
+pub through-next : (h : Host) (s : State) (m d p n further : ℕ) (es : List Form)
+    (next : Form) (rest : Jobs)
+  → (get s.view m 1).1 ≡ into m → raw s.view 0 7 ≡ absent
+  → h.read d p ≡ some (d, es)
+  → s.todo ≡ mapped (global m d) [] 0 next ∷ rest
+  → let t = body s m d es in
+    let z = clock h n t t.todo in
+    (run h n t).todo ≡ [] →
+    run h further (step h (step h (run h (suc (suc z.0)) (prepend s [ act (global m d) (load 1 0 p 0) ]))))
+    ≡ run h further (step h (run h z.0 (attach t s.todo)))
+through-next h s m d p n further es next rest route standard file tail done =
+  let t = body s m d es in
+  let z = clock h n t t.todo in
+  let u = run h n t in
+  let follow = λ (x : State). run h further (step h x) in
+  ap (λ x. follow (step h x)) (file-cut h s m d p n es route standard file)
+  ∙ ap (λ js. follow (step h (attach u (cond z.1 (fresh ∷ js) [])))) tail
+  ∙ ap (run h further) (align h u z.1 (global m d) next rest done)
+  ∙ ap (λ js. follow (attach u (cond z.1 js []))) (sym tail)
+  ∙ ap follow (sym (carry h n t t.todo s.todo))

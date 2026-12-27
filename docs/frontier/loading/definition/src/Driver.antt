@@ -1,0 +1,294 @@
+-- Loader over a projection of parsed forms. Module, name and path IDs are interned.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
+from std.Option use Option, none, some
+
+mutual
+  pub data Form : Type 0 where
+    absent : Form
+    num : ℕ → Form
+    cell : ℕ → Form
+    alias : ℕ → ℕ → Form
+    into : ℕ → Form
+    evaluator : ℕ → Form
+    method : Forms → Form
+    macro : Bool → Forms → Form → Form
+    link : ℕ → ℕ → Form
+    top : Forms → Form
+    block : Forms → Form
+    scope : ℕ → Forms → Form
+    unit : Bool → ℕ → Forms → Form
+    define : ℕ → Form → Form
+    base : Form
+    invoke : ℕ → Form
+    capture : ℕ → Form
+    say : ℕ → Form
+    see : ℕ → ℕ → Form
+    has : ℕ → ℕ → Form
+    load : ℕ → ℕ → ℕ → ℕ → Form
+    evaluate : ℕ → ℕ → Form → Form
+    fail : Form
+    at : ℕ → ℕ → Form → Form
+    builtin : Form
+  pub data Forms : Type 0 where
+    nil : Forms
+    more : Form → Forms → Forms
+
+unfoldable pub many : Forms → List Form
+many nil = []
+many (more x xs) = x ∷ many xs
+
+-- A read returns the directory and parsed children. A mapper returns an
+-- effect to perform before evaluation and the expression to evaluate.
+pub record Host : Type 0 where
+  pub flisp : Bool
+  pub read : ℕ → ℕ → Option (ℕ × List Form)
+  pub transform : ℕ → Form → Form × Form
+
+abbrev pub World : Type 0
+World = List (ℕ × ℕ × Form)
+
+unfoldable pub raw : World → ℕ → ℕ → Form
+raw [] m k = absent
+raw (a ∷ w) m k = cond (eqb a.0 m && eqb a.1 k) a.2 (raw w m k)
+
+-- Imports point at a canonical owner. A simple alias may copy the callable.
+unfoldable pub resolve : World → ℕ → Form → ℕ × Form
+resolve w m (link a b) = (a, raw w a b)
+resolve w m f = (m, f)
+abbrev pub get : World → ℕ → ℕ → ℕ × Form
+get w m k = resolve w m (raw w m k)
+
+-- Existing mutable globals share a cell. For a previously absent number
+-- rc1 can backdate the first constant, never a later replacement or import.
+unfoldable pub earlier : Form → Form
+earlier (num n) = num n
+earlier other = absent
+unfoldable pub value : Form → Form → Form → Form
+value absent first latest = earlier first
+value (cell n) first latest = latest
+value f first latest = f
+abbrev pub access : World → World → ℕ → ℕ → Form
+access live w m k = value (get w m k).1 (raw (reverse live) m k) (get live m k).1
+
+-- include, eval, Core, Base, @eval, __init__, delegated include, K = 1..8.
+abbrev pub prelude : ℕ → World
+prelude m = [ (m, 4, num 4), (m, 5, builtin) ]
+abbrev pub defaults : Bool → ℕ → World
+defaults std m = (m, 3, num 3) ∷ cond std ((m, 1, into m) ∷ (m, 2, evaluator m) ∷ prelude m) []
+
+-- Evaluation module, lexical module, directory, local K (0 if none), hygienic layer.
+abbrev pub Ctx : Type 0
+Ctx = ℕ × ℕ × ℕ × ℕ × Bool
+abbrev pub global : ℕ → ℕ → Ctx
+global m d = (m, m, d, 0, false)
+abbrev pub target : ℕ → ℕ → ℕ
+target m a = cond (eqb a 0) m a
+
+pub data Job : Type 0 where
+  scan : Bool → List (Ctx × Form) → List (Ctx × Form) → Job
+  act : Ctx → Form → Job
+  inner : Ctx → Form → Job
+  restore : World → Job
+  fresh : Job
+  mapped : Ctx → World → ℕ → Form → Job
+  register : ℕ → ℕ → Job
+  finish : Ctx → ℕ → Job
+  init : Ctx → ℕ → Job
+
+abbrev pub Jobs : Type 0
+Jobs = List Job
+pub record State : Type 0 where
+  pub todo : Jobs
+  pub live : World
+  pub view : World
+  pub opened : List (ℕ × ℕ)
+  pub waiting : List (ℕ × ℕ)
+  pub output : List ℕ
+  pub error : ℕ
+
+abbrev pub root : Ctx → Form → Job
+root c e = scan true [ (c, e) ] []
+abbrev pub start : World → Jobs → State
+start w js = record { todo = js; live = w; view = w; opened = []; waiting = []; output = []; error = 0 }
+
+-- Each job emits one change. Only install adds definitions. An error
+-- discards all pending work. Stops caused by a step budget keep the work.
+pub data Move : Type 0 where
+  push : Jobs → Move
+  install : World → Jobs → Move
+  switch : World → Jobs → Move
+  enqueue : List (ℕ × ℕ) → List (ℕ × ℕ) → Jobs → Move
+  print : ℕ → Move
+  halt : ℕ → Move
+
+unfoldable pub apply : State → Move → State
+apply s (push js) = record s { todo = js ++ s.todo }
+apply s (install w js) = record s { live = w ++ s.live; view = w ++ s.live; todo = js ++ s.todo }
+apply s (switch w js) = record s { view = w; todo = js ++ s.todo }
+apply s (enqueue os ms js) = record s { opened = os; waiting = ms; todo = js ++ s.todo }
+apply s (print n) = record s { output = n ∷ s.output }
+apply s (halt n) = record s { todo = []; error = n }
+
+abbrev pub code : Ctx → Forms → Jobs
+code c es = map (inner c) (many es)
+abbrev pub batch : Ctx → Forms → List (Ctx × Form)
+batch c es = map (λ e. (c, e)) (many es)
+abbrev pub resume : Bool → World → Job
+resume refresh w = cond refresh fresh (restore w)
+abbrev pub schedule : Ctx → World → ℕ → List Form → Jobs
+schedule c w t es = map (mapped c (cond (eqb t 0) [] w) t) es
+
+unfoldable pub open-file : World → ℕ → ℕ → Option (ℕ × List Form) → Job → Move
+open-file w m t none j = halt 3
+open-file w m t (some f) j = push (fresh ∷ (schedule (global m f.0) w t f.1 ++ [ j ]))
+
+unfoldable pub delegate : Host → World → Ctx → ℕ → ℕ → ℕ → Job → Form → Move
+delegate h w c m path t j absent = open-file w m t (h.read c.2 path) j
+delegate h w c m path t j (method es) = push (code (global m c.2) es ++ [ j ])
+delegate h w c m path t j f = halt 4
+
+unfoldable pub call : Host → World → Ctx → ℕ → ℕ → Job → Form → Move
+call h w c p t j (into m) = delegate h w c m p t j (cond (eqb t 0) (raw w 0 7) absent)
+call h w c p t j (method es) = push (code c es ++ [ j ])
+call h w c p t j absent = halt 1
+call h w c p t j f = halt 4
+
+unfoldable pub read-number : Form → Move
+read-number (num n) = print n
+read-number (cell n) = print n
+read-number absent = halt 1
+read-number other = halt 4
+unfoldable pub present : Form → ℕ
+present absent = 0
+present other = 1
+
+unfoldable pub eval-in : Ctx → Form → Job → Form → Move
+eval-in c e j (evaluator m) = push [ fresh, root (global m c.2) e, j ]
+eval-in c e j absent = halt 1
+eval-in c e j f = halt 4
+
+unfoldable pub execute : Host → World → World → Ctx → Form → Move
+execute h live w c (say n) = print n
+execute h live w c (has a k) = print (present (access live w (target c.1 a) k))
+execute h live w c (see a k) = read-number (cond (eqb a 0 && eqb k 8)
+    (cond (eqb c.3 0) (access live w c.1 k) (num c.3)) (access live w (target c.1 a) k))
+execute h live w c (alias k n) =
+  let f = (get w c.1 n).1 in
+  cond (eqb (present f) 0) (halt 1) (install [ (c.0, k, f) ] [])
+execute h live w c (define k (cell n)) =
+  let new = eqb (present (raw w c.0 k)) 0 in
+  install [ (c.0, k, cell n) ] (cond new [] [ restore w ])
+execute h live w c (define k f) = install [ (cond (eqb k 7) 0 c.0, k, f) ] []
+execute h live w c base = install (prelude c.0) []
+execute h live w c (load k a p t) =
+  let direct = eqb k 1 && cond h.flisp (cond c.4 false true) true in
+  cond (eqb k 0) (open-file w (target c.0 a) t (h.read c.2 p) (restore w))
+    (call h w c p t (resume direct w) (get w c.1 k).1)
+execute h live w c (evaluate k a e) =
+  eval-in c e (restore w)
+    (cond (eqb k 0) (evaluator (target c.0 a)) (get w c.1 k).1)
+execute h live w c (at k a e) = eval-in c e fresh (evaluator (target c.0 a))
+execute h live w c (top es) = push [ fresh, root (c.0, c.1, c.2, 0, c.4) (top es), fresh ]
+execute h live w c fail = halt 2
+execute h live w c (num n) = push []
+execute h live w c f = halt 4
+
+-- A macro runs its effects now. The returned syntax goes back to the
+-- scanner, with the caller's layer for esc and the definition's otherwise.
+unfoldable pub expand : World → Bool → Ctx → List (Ctx × Form) → List (Ctx × Form) → ℕ → Form → Move
+expand w r c xs acc m (macro esc effects e) =
+  let def : Ctx = (c.0, m, c.2, 0, true) in
+  let origin = cond esc c def in
+  switch w (code def effects ++ [ restore w, scan r ((origin, e) ∷ xs) acc ])
+expand w r c xs acc m absent = halt 1
+expand w r c xs acc m f = halt 4
+
+unfoldable pub freeze : Bool → Ctx → List (Ctx × Form) → List (Ctx × Form) → Form → Move
+freeze r c xs acc (num n) = push [ scan r ((c, say n) ∷ xs) acc ]
+freeze r c xs acc (cell n) = push [ scan r ((c, say n) ∷ xs) acc ]
+freeze r c xs acc other = halt 1
+
+unfoldable pub eval-macro : Form → Ctx → ℕ → Form → List (Ctx × Form) → List (Ctx × Form) → Move
+eval-macro builtin c a e xs acc = push [ scan false xs ((c, at 5 a e) ∷ acc) ]
+eval-macro f c a e xs acc = halt 1
+
+unfoldable pub lower : Host → State → Bool → Ctx → Form → List (Ctx × Form) → List (Ctx × Form) → Move
+lower h s true c (top es) xs acc = push (map (root c) (many es))
+lower h s true c (unit std m es) xs acc =
+  let child : Ctx = global m c.2 in
+  install ((c.0, m, num m) ∷ (m, m, num m) ∷ defaults std m) (register c.0 m ∷ (map (root child) (many es) ++ [ finish c m ]))
+lower h s false c (unit std m es) xs acc = halt 4
+lower h s r c (invoke k) xs acc =
+  let w = cond h.flisp s.live s.view in
+  let f = get w c.1 k in
+  expand w r c xs acc f.0 f.1
+lower h s r c (capture k) xs acc = freeze r c xs acc (access s.live (cond h.flisp s.live s.view) c.1 k)
+lower h s r c (block es) xs acc = push [ scan false (batch c es ++ xs) acc ]
+lower h s r c (scope n es) xs acc =
+  push [ scan false (batch (c.0, c.1, c.2, target c.3 n, c.4) es ++ xs) acc ]
+lower h s r c (at k a e) xs acc =
+  eval-macro (get (cond h.flisp s.live s.view) c.1 k).1 c a e xs acc
+lower h s r c e xs acc = push [ scan false xs ((c, e) ∷ acc) ]
+
+unfoldable pub initialize : World → Ctx → Form → Move
+initialize w c absent = push []
+initialize w c (method es) = switch w (code c es)
+initialize w c f = halt 4
+
+-- Only completions below the closing root are due. An include can target
+-- an already completed module while another module is open.
+abbrev pub Owners : Type 0
+Owners = List (ℕ × ℕ)
+unfoldable pub family : Owners → ℕ → ℕ → ℕ
+family [] p m = m
+family (o ∷ os) p m = cond (eqb p o.0) o.1 (family os p m)
+
+unfoldable pub split : ℕ → Owners → List ℕ × Owners
+split m [] = ([], [])
+split m (a ∷ ms) =
+  let r = split m ms in
+  cond (eqb a.0 m) (a.1 ∷ r.0, r.1) (r.0, a ∷ r.1)
+
+unfoldable pub close : Ctx → ℕ → Owners → Owners → Move
+close c m [] ms = halt 4
+close c m (o ∷ os) ms =
+  let q = ms ++ [ (o.1, m) ] in
+  let due = split m q in
+  cond (eqb m o.1) (enqueue os due.1 (fresh ∷ (map (init c) due.0 ++ [ fresh ])))
+    (enqueue os q [ fresh ])
+
+unfoldable pub dispatch : Host → State → Job → Move
+dispatch h s fresh = switch s.live []
+dispatch h s (restore w) = switch w []
+dispatch h s (act c e) = execute h s.live s.view c e
+-- Already lowered effects inside a method never request a top-level refresh.
+dispatch h s (inner c (at k a e)) = eval-in c e (restore s.view) (evaluator (target c.1 a))
+dispatch h s (inner c (load (suc k) a p t)) =
+  call h s.view c p t (restore s.view) (get s.view c.1 (suc k)).1
+dispatch h s (inner c e) = execute h s.live s.view c e
+dispatch h s (scan r [] acc) = switch s.live (map (λ a. act a.0 a.1) (reverse acc) ++ [ fresh ])
+dispatch h s (scan r (x ∷ xs) acc) = lower h s r x.0 x.1 xs acc
+dispatch h s (mapped c w zero e) = switch s.live [ root c e ]
+dispatch h s (mapped c w t e) =
+  let pair = h.transform t e in
+  switch w [ inner c pair.0, fresh, root c pair.1 ]
+dispatch h s (register p m) = enqueue ((m, family s.opened p m) ∷ s.opened) s.waiting []
+dispatch h s (finish c m) = close c m s.opened s.waiting
+dispatch h s (init c m) = initialize s.live (global m c.2) (raw s.live m 6)
+
+-- A job cannot inspect its continuation. A halt is the sole way to discard it.
+abbrev pub command : Host → State → Job → Move
+command h s j = dispatch h (record s { todo = [] }) j
+
+unfoldable pub take : Host → State → Jobs → State
+take h s [] = s
+take h s (j ∷ js) = apply (record s { todo = js }) (command h s j)
+abbrev pub step : Host → State → State
+step h s = take h s s.todo
+
+unfoldable pub run : Host → ℕ → State → State
+run h zero s = s
+run h (suc n) s = run h n (step h s)
