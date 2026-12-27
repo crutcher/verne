@@ -38,6 +38,7 @@ every mistake that has cost a cycle here. This page has the ones that cost most.
 
 | Need | Look in |
 |---|---|
+| Where a name is defined, its contract, specs, goal names and the proofs answering them; a spec's users; a refusal code's row and sites; a builtin's row and handlers | `bun tools/typescript/src/where.ts NAME` (`--kind`, `--crate`): before any grep for a definition |
 | A lemma about ℕ, bits, lists, ratios or binary64 | `bun tools/typescript/src/lemmas.ts WORDS` (or `--name`), then `crates/rattle/facts` |
 | Whether a helper's name is taken in its crate | `bun tools/typescript/src/lemmas.ts --symbols CRATE WORD` (src, specs, lemmas, proofs: `.rt` items and private names too) |
 | Widths, IEEE rounding of integers | `crates/math/nat/lemmas` (`Widths`, `Ieee`) |

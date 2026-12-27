@@ -35,7 +35,7 @@ cycle here, grouped by where they bite. Add one when it costs you a cycle.
 
 ## Before writing a utility
 
-Look in [the crate index](crates/README.md) first: its groups list every library. Before proving a general lemma, search for it with `bun tools/typescript/src/lemmas.ts` (by the symbols it states, such as `bun tools/typescript/src/lemmas.ts take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet [docs/CRATES.md](docs/CRATES.md)'s foundation standard: docs written for agents, grouped by meaning, and tested beyond their proofs.
+Look in [the crate index](crates/README.md) first: its groups list every library. Before proving a general lemma, search for it with `bun tools/typescript/src/lemmas.ts` (by the symbols it states, such as `bun tools/typescript/src/lemmas.ts take ++ get_or`). To find where a name is (a Rattle fn with its contract, goal names and the proofs answering them; a spec or lemma and its users; a refusal code; a builtin), run `bun tools/typescript/src/where.ts NAME` before grepping (#2818). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet [docs/CRATES.md](docs/CRATES.md)'s foundation standard: docs written for agents, grouped by meaning, and tested beyond their proofs.
 
 ## Layout
 
