@@ -799,6 +799,11 @@ decision, if it is kept, or else to the gaps, with its issue.
   contracts by `lemmas/RunWith.antt`'s bridges (`whole_of-refuse` and its kin: at `refuse`, the `_w` specs
   are `Run`'s). `take_trace` says what it takes (`trace_of`) and leaves (`quieted`); `quieted-taken_w`
   is that the rest is the same, with those events in front, through any binding (`proofs/Advance.antt`).
+- **A whole program through a foreign binding** (#2481, layer 4d): `run::run_program_from_with(root, fuel,
+  top, p, env)` is `run_program_from_by` with each statement's foreign calls answered by `env` (`run_one_with`:
+  the recursion's `run_one_kept`, or the machine's `s_eval_ir_with`), for a host that runs a program at once,
+  such as cli's `interpret`. Its contract is `specs/RunWith.antt`'s `run_at_w` of the program's children,
+  and `env`'s state as that leaves it (`proofs/Answered.antt`).
 - **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
   top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
   `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives

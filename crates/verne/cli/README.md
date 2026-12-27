@@ -3,7 +3,8 @@
 What `verne FILE` does with a source file (#291): parse it as JuliaSyntax's `parse!` does
 (`syntax::validate::parse_validated`), build its `Expr` (`ast::to_expr`), and run it from no globals
 through lowering (`lower::run::run_program`, #335): each top-level statement lowered and run by
-`eval_ir` in turn, as Julia's `include` runs a file. `interpret` returns how the run ended and appends what the program prints; it is
+`eval_ir` in turn, as Julia's `include` runs a file, its foreign calls answered by the reference platform's binding
+(`platform::Reference`, #2481; `specs.run_reference`). `interpret` returns how the run ended and appends what the program prints; it is
 proved equal to `specs/Lib.antt`. The [`verne`](verne) binary reads the file and writes what this
 gives.
 
