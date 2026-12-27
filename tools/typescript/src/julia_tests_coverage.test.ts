@@ -51,7 +51,8 @@ test("a refused program's blocker is its refusal code, or the name it lacks, or 
   expect(blockerOf("[R3001] a type parameter")).toBe("R3001");
   expect(blockerOf("lacks include")).toBe("name:include");
   expect(blockerOf("foreign call `jl_getuid`")).toBe("foreign call `jl_getuid`");
-  expect(blockerOf("")).toBe("(unnamed)");
+  expect(blockerOf("")).toBe("(no refusal code)");
+  expect(blockerOf("(unnamed)")).toBe("(no refusal code)");
   expect(blockerOf("x".repeat(100))).toHaveLength(80);
 });
 

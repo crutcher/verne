@@ -117,7 +117,7 @@ export function blockerOf(detail: string): string {
   if (code) return `R${code[1]}`;
   const lack = /^lacks (\S+)$/.exec(detail);
   if (lack) return `name:${lack[1]}`;
-  const text = detail.trim() || "(unnamed)";
+  const text = detail.trim() === "" || detail.trim() === "(unnamed)" ? "(no refusal code)" : detail.trim();
   return text.length > 80 ? `${text.slice(0, 79)}…` : text;
 }
 
