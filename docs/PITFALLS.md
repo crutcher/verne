@@ -200,6 +200,10 @@ belongs to.
   just its own, so the goal `eq-…-ends` is false (#755). Compare such values another way.
 - **A linear value must be passed on:** a `Recorder` is `finish`ed, not dropped.
 - **`gen` is a keyword** (reserved, as in Rust 2024), so a module can't be named `gen`.
+- **A new IO helper in a crate with `specs/Allows.antt` needs its own row,** even when it is
+  `#[unconfined]` and its only caller has one: `goal metadata-effects: DoesNoOther (… (is_dir-allows …))`
+  is the sign (#2967, the verne binary's `is_dir`). Add `("NAME", unrestricted)` in the list's order,
+  and name it in `limits.ts`' `HOSTS` too.
 
 ## Macros and tests
 
