@@ -37,10 +37,17 @@ abbrev pub named_module : List ℕ → Option Value
 named_module n = cond (same (bytes "Core") n) (some core_module)
   (cond (same (bytes "Base") n) (some base_module) (cond (same (bytes "Main") n) (some main_module) none))
 
+-- Whether `n` names a builtin of Core's that Core doesn't export (#2975): `get_binding_type`, the one such
+-- row, which a program reaches by its path alone (`Core.get_binding_type`, `core_fn_of`), and Main doesn't
+-- see. (By the operation, not `is_core_export`, so a call's proof computes it on a literal name.)
+abbrev pub hidden_core : List ℕ → Bool
+hidden_core n = ops.is_get_binding_type (b.op_of n)
+
 -- A name that Main has no global for, as Base gives it, other than a module's (`base_name`): `nothing`, `Inf` and `NaN` (0x7ff0… and
 -- 0x7ff8…); a type the program can name, as a value (#655, `Typeof.type_value`); a builtin, as a
 -- value, isn't supported, nor any other name Base or Core exports (#513:
--- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`.
+-- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`, a
+-- builtin of Core's that Core doesn't export (`hidden_core`: `Core.get_binding_type`, #2975) included.
 abbrev pub base_value : List ℕ → Outcome
 base_value n =
   cond (same n (bytes "nothing")) (ok nothing)
@@ -48,7 +55,7 @@ base_value n =
     (cond (same n (bytes "NaN")) (ok (float (of_bits binary64 9221120237041090560)))
     (elim (pm.base_type n) [
       | some v ↦ ok v
-      | none ↦ cond (eqb (b.op_of n) 0) (cond (is_base_export n) (thrown (refused 2500)) (thrown (undef_var_error n main_scope)))
+      | none ↦ cond (eqb (b.op_of n) 0 || hidden_core n) (cond (is_base_export n) (thrown (refused 2500)) (thrown (undef_var_error n main_scope)))
           (elim (b.fn_of_op (b.op_of n)) [ | some f ↦ ok f | none ↦ thrown (refused 2501) ])
     ])))
 
@@ -338,17 +345,13 @@ module_const k n gs us bg = cond (eqb k 0) (cond (via_using n 0 gs us) (thrown (
 -- Whether `k` is one of the operations on modules alone.
 abbrev pub module_op : ℕ → Bool
 module_op k = ops.is_getglobal k || ops.is_isdefined k || ops.is_isdefinedglobal k || ops.is_isconst k
-  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k
+  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k || ops.is_get_binding_type k
 
--- Whether the arguments start with a module.
-abbrev pub module_first : List Value → Bool
-module_first (module_v k n ∷ vs) = true
-module_first other = false
-
--- Whether a call of operation `k` on `vs` is a module's (`module_call`): one of `module_op`'s, or
--- `setproperty!` of a module. (`getproperty(M, :x)` is Base's source, `getglobal(M, :x)`, #2748.)
+-- Whether a call of operation `k` on `vs` is a module's (`module_call`): one of `module_op`'s.
+-- (`getproperty(M, :x)` and `setproperty!(M, :x, v)` are Base's source, over `getglobal` and
+-- `Core.get_binding_type` with `setglobal!`, #2748, #2975.)
 abbrev pub is_module_call : ℕ → List Value → Bool
-is_module_call k vs = module_op k || (ops.is_setproperty k && module_first vs)
+is_module_call k vs = module_op k
 
 -- `TypeError: in NM, expected E, got a value of type T`, for `v` given to `nm`.
 abbrev pub type_error_out : List ℕ → List ℕ → Value → Outcome
@@ -521,46 +524,76 @@ user_store_blocks k n us = elim (user_at k us) [
 abbrev pub set_out : ℕ → List ℕ → Value → List Global → List UserModule → Outcome
 set_out k n v gs us = elim (module_blocks k n gs us) [ | some e ↦ thrown e | none ↦ ok v ]
 
+-- Whether a memory order is `:monotonic`, the one rc1's `setproperty!(x::Module, …)` gives `setglobal!`
+-- (#2975), which is `setglobal!` with no order.
+abbrev pub monotonic : Value → Bool
+monotonic (symbol o) = same o (bytes "monotonic")
+monotonic other = false
+
 -- `setglobal!(M, :x, v)`: `v`, module `M`'s global taking it (`module_store`), with Julia's `TypeError`s
 -- (`global_at`) and its `ArgumentError` for fewer than three arguments or more than four. An order (a
--- fourth) isn't supported.
+-- fourth) is supported only as `:monotonic` (`monotonic`).
 abbrev pub setglobal_m : List Value → List Global → List UserModule → Outcome
 setglobal_m [] gs us = b.arity_thrown (bytes "setglobal!") true 3
 setglobal_m (m ∷ []) gs us = b.arity_thrown (bytes "setglobal!") true 3
 setglobal_m (m ∷ x ∷ []) gs us = b.arity_thrown (bytes "setglobal!") true 3
 setglobal_m (m ∷ x ∷ v ∷ []) gs us = global_at (bytes "setglobal!") (λ k n. set_out k n v gs us) m x
-setglobal_m (m ∷ x ∷ v ∷ o ∷ []) gs us = thrown (refused 4026)
+setglobal_m (m ∷ x ∷ v ∷ o ∷ []) gs us = cond (monotonic o) (global_at (bytes "setglobal!") (λ k n. set_out k n v gs us) m x) (thrown (refused 4026))
 setglobal_m (m ∷ x ∷ v ∷ o ∷ y ∷ vs) gs us = b.arity_thrown (bytes "setglobal!") false 4
 
--- `setproperty!(M, :x, v)`, which `M.x = v` lowers to: as `setglobal!`, for a module and a `Symbol`; anything
--- else is refused (Julia's `MethodError`). A typed global, which it would convert to, is refused too.
-abbrev pub setproperty_m : List Value → List Global → List UserModule → Outcome
-setproperty_m (m ∷ x ∷ v ∷ []) gs us = on_module (λ k n. set_out k n v gs us) m x
-setproperty_m vs gs us = thrown (refused 4027)
+-- `Core.get_binding_type(M, :x)` (#2975), which rc1's `setproperty!(x::Module, …)` converts to: `Any` for a
+-- global of Main or of a user module that has no type (a user module holds no typed global yet), with
+-- Julia's `TypeError`s (`global_at`) and its `ArgumentError` for other than two arguments. A typed global of
+-- Main's needs the definitions to show its type, so `run_builtin_at` answers it (`typed_target`), and it is
+-- refused here; Base's and Core's globals are refused.
+abbrev pub any_or : ℕ → Outcome
+any_or c = elim (pm.base_type (bytes "Any")) [ | some a ↦ ok a | none ↦ thrown (refused c) ]
 
--- The name and value a call assigns, if it assigns any: a module, a `Symbol` and a value.
+abbrev pub binding_type_at : ℕ → List ℕ → List Global → List UserModule → Outcome
+binding_type_at k n gs us = cond (eqb k 0)
+  (elim (type_held (find n gs)) [ | some h ↦ thrown (refused 4031) | none ↦ any_or 4031 ])
+  (elim (user_at k us) [ | some m ↦ any_or 4031 | none ↦ thrown (refused 4030) ])
+
+abbrev pub get_binding_type_m : List Value → List Global → List UserModule → Outcome
+get_binding_type_m [] gs us = b.arity_thrown (bytes "get_binding_type") true 2
+get_binding_type_m (m ∷ []) gs us = b.arity_thrown (bytes "get_binding_type") true 2
+get_binding_type_m (m ∷ x ∷ []) gs us = global_at (bytes "get_binding_type") (λ k n. binding_type_at k n gs us) m x
+get_binding_type_m (m ∷ x ∷ y ∷ vs) gs us = b.arity_thrown (bytes "get_binding_type") false 2
+
+-- The name and value a call assigns, if it assigns any: a module, a `Symbol` and a value, and an order
+-- only if it is `:monotonic`.
 abbrev pub set_args : List Value → Option (ℕ × List ℕ × Value)
 set_args (module_v k m ∷ symbol n ∷ v ∷ []) = some (k, n, v)
+set_args (module_v k m ∷ symbol n ∷ v ∷ o ∷ []) = cond (monotonic o) (some (k, n, v)) none
 set_args vs = none
 
 -- The global a call of operation `k` on `vs` assigns: its module's index, its name and the value,
--- `setglobal!`'s or `setproperty!`'s, when it gives the value (`set_out`). The state's bindings take it
+-- `setglobal!`'s, when it gives the value (`set_out`). The state's bindings take it
 -- (`run_builtin_at`, `Process.module_assign`).
 abbrev pub module_store : ℕ → List Value → List Global → List UserModule → Option (ℕ × List ℕ × Value)
-module_store k vs gs us = cond (ops.is_setglobal k || ops.is_setproperty k) (elim (set_args vs) [
+module_store k vs gs us = cond (ops.is_setglobal k) (elim (set_args vs) [
     | some a ↦ elim (module_blocks a.0 a.1 gs us) [ | some e ↦ none | none ↦ some a ]
     | none ↦ none
   ]) none
 
--- The typed global of Main a call of operation `k` on `vs` assigns (#2352): whether it converts
--- (`setproperty!`, as 1.14's converts to the binding's type; `setglobal!` takes only a value of it), the
--- name, its type's handle, and the value. `run_builtin_at` stores it through the definitions, which the
--- conversion needs; `module_call` refuses it (`kind_blocks`). A user module holds no typed global yet.
+-- The module and name `Core.get_binding_type` reads, if its arguments are a module and a `Symbol`.
+abbrev pub binding_args : List Value → Option (ℕ × List ℕ)
+binding_args (module_v k m ∷ symbol n ∷ []) = some (k, n)
+binding_args vs = none
+
+-- The typed global of Main a call of operation `k` on `vs` reads or assigns (#2352): whether it reads
+-- (`Core.get_binding_type`, #2975: its type; `setglobal!` takes only a value of it), the name, its type's
+-- handle, and the value (`nothing` for a read). `run_builtin_at` answers it through the definitions,
+-- which showing its type and checking the value need; `module_call` refuses it (`kind_blocks`,
+-- `binding_type_at`). A user module holds no typed global yet.
 abbrev pub typed_target : ℕ → List Value → List Global → Option (Bool × List ℕ × ℕ × Value)
-typed_target k vs gs = cond (ops.is_setglobal k || ops.is_setproperty k) (elim (set_args vs) [
-    | some a ↦ cond (eqb a.0 0) (elim (type_held (find a.1 gs)) [ | some h ↦ some (ops.is_setproperty k, a.1, h, a.2) | none ↦ none ]) none
+typed_target k vs gs = cond (ops.is_setglobal k) (elim (set_args vs) [
+    | some a ↦ cond (eqb a.0 0) (elim (type_held (find a.1 gs)) [ | some h ↦ some (false, a.1, h, a.2) | none ↦ none ]) none
     | none ↦ none
-  ]) none
+  ]) (cond (ops.is_get_binding_type k) (elim (binding_args vs) [
+    | some a ↦ cond (eqb a.0 0) (elim (type_held (find a.1 gs)) [ | some h ↦ some (true, a.1, h, nothing) | none ↦ none ]) none
+    | none ↦ none
+  ]) none)
 
 -- A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs`, the user modules
 -- `us` and Base's own bindings `bg` (#2065).
@@ -574,7 +607,7 @@ module_call k vs gs us bg =
     (cond (ops.is_nameof k) (about 1 vs us)
     (cond (ops.is_fullname k) (about 2 vs us)
     (cond (ops.is_setglobal k) (setglobal_m vs gs us)
-    (cond (ops.is_setproperty k) (setproperty_m vs gs us) (thrown (refused 4029))))))))))
+    (cond (ops.is_get_binding_type k) (get_binding_type_m vs gs us) (thrown (refused 4029))))))))))
 
 -- ---- A module's standard bindings (#2355)
 

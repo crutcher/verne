@@ -14,6 +14,7 @@ use crate::modules::{import_names, import_paths, use_paths};
 use crate::process::{declare_public, enter_module, find, public_flag, leave_module, module_assign, new_module, new_root, package_module, start, BindingKind, Global, Process};
 use crate::reflect::run_builtin;
 use crate::store;
+use crate::builtins;
 
 fn sym(n: &[u8]) -> Value {
     Value::Symbol(Box::new(n.to_vec()))
@@ -32,6 +33,16 @@ fn on(p: &mut Process, f: &[u8], m: &Value, x: &[u8], v: Option<Value>) -> Outco
         vs.push(w);
     }
     run_builtin(f, &vs, p)
+}
+
+/// `setglobal!(m, :x, v, :monotonic)`, the call rc1's `setproperty!(x::Module, …)` makes (#2975).
+fn ordered(p: &mut Process, m: &Value, x: &[u8], v: Value) -> Outcome {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(m.clone());
+    vs.push(sym(x));
+    vs.push(v);
+    vs.push(sym(b"monotonic"));
+    run_builtin(b"setglobal!", &vs, p)
 }
 
 /// A builtin on a module alone.
@@ -143,13 +154,29 @@ fn assigns_through_user_modules() -> u8
         expect_that_pure!(log, on(&mut p, b"getglobal", &m, b"y", None), eq(declared));
         expect_that_pure!(log, on(&mut p, b"setglobal!", &m, b"y", Some(Value::Int(2))), eq(Outcome::Ok(Value::Int(2))));
         expect_that_pure!(log, on(&mut p, b"getglobal", &m, b"y", None), eq(Outcome::Ok(Value::Int(2))));
-        expect_that_pure!(log, on(&mut p, b"setproperty!", &m, b"y", Some(Value::Int(3))), eq(Outcome::Ok(Value::Int(3))));
+        expect_that_pure!(log, ordered(&mut p, &m, b"y", Value::Int(3)), eq(Outcome::Ok(Value::Int(3))));
         expect_that_pure!(log, user_find(&p, 0, b"y"), eq(Some(BindingKind::Assigned(Value::Int(3)))));
         expect_that_pure!(log, find(store::globals_of(&p), b"y"), eq(None));
         let absent = error(b"Global M.z does not exist and cannot be assigned.\nNote: Julia 1.9 and 1.10 inadvertently omitted this error check (#56933).\nHint: Declare it using `global z` inside `M` before attempting assignment.");
         expect_that_pure!(log, on(&mut p, b"setglobal!", &m, b"z", Some(Value::Int(1))), eq(absent));
-        expect_that_pure!(log, on(&mut p, b"setproperty!", &m, b"nothing", Some(Value::Int(1))), eq(error(b"cannot assign a value to imported variable Base.nothing from module M")));
-        expect_that_pure!(log, on(&mut p, b"setproperty!", &m, b"M", Some(Value::Int(2))), eq(error(b"invalid assignment to constant M.M. This redefinition may be permitted using the `const` keyword.")));
+        expect_that_pure!(log, ordered(&mut p, &m, b"nothing", Value::Int(1)), eq(error(b"cannot assign a value to imported variable Base.nothing from module M")));
+        expect_that_pure!(log, on(&mut p, b"setglobal!", &m, b"M", Some(Value::Int(2))), eq(error(b"invalid assignment to constant M.M. This redefinition may be permitted using the `const` keyword.")));
+        // Another order than `:monotonic` is refused (R4026).
+        let mut vs: Vec<Value> = Vec::new();
+        vs.push(m.clone());
+        vs.push(sym(b"y"));
+        vs.push(Value::Int(4));
+        vs.push(sym(b"release"));
+        expect_that_pure!(log, run_builtin(b"setglobal!", &vs, &mut p), eq(Outcome::Thrown(Exception::Refused(4026))));
+        // `Core.get_binding_type` (#2975): `Any` for an untyped global, defined or not; Base's refused.
+        let any = crate::params::base_type(b"Any");
+        expect_that_pure!(log, any.is_some(), eq(true));
+        if let Some(a) = any {
+            expect_that_pure!(log, on(&mut p, b"get_binding_type", &m, b"y", None), eq(Outcome::Ok(a.clone())));
+            expect_that_pure!(log, on(&mut p, b"get_binding_type", &base::values::main_module(), b"zz", None), eq(Outcome::Ok(a)));
+        }
+        expect_that_pure!(log, on(&mut p, b"get_binding_type", &module(1, b"Base"), b"pi", None), eq(Outcome::Thrown(Exception::Refused(4030))));
+        expect_that_pure!(log, of(&mut p, b"get_binding_type", &m), eq(builtins::arity_thrown(b"get_binding_type", true, 2)));
         // Main's errors name Main, as before.
         expect_that_pure!(log, on(&mut p, b"setglobal!", &base::values::main_module(), b"Main", Some(Value::Int(2))), eq(error(b"invalid assignment to constant Main.Main. This redefinition may be permitted using the `const` keyword.")));
         Ok(())
