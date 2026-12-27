@@ -34,6 +34,13 @@ describe("reading", () => {
     expect(statement("static_parameter 2")).toEqual(["static_parameter", 2]);
   });
 
+  test("a try's statements (#2091)", () => {
+    expect(statement("enter #6")).toEqual(["enter", ["label", 6]]);
+    expect(statement("leave %6, %4")).toEqual(["leave", [["ssa", 6], ["ssa", 4]]]);
+    expect(statement("pop_exception %1")).toEqual(["pop_exception", ["ssa", 1]]);
+    expect(statement("the_exception")).toEqual(["the_exception"]);
+  });
+
   test("Julia's exprs", () => {
     expect((statement("$(meta)(:nkw, Int64(0x1))") as V[])[0]).toBe("expr");
   });

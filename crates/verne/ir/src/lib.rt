@@ -146,6 +146,15 @@ pub enum Stmt {
     /// A static parameter's value (#1236; 1.14's `Expr(:static_parameter, k)`): the `k`th (from 1) of the
     /// running method's static parameters, as its call pinned them. It has a value.
     StaticParam(usize),
+    /// A `try`'s statements (#2091; 1.14's `EnterNode`, `:leave`, `:pop_exception` and `:the_exception`,
+    /// docs/design/exceptions.md): `Enter(l)` installs a handler whose catch block starts at statement `l`,
+    /// and has a value, the token `Leave` and `PopException` name it by; `Leave(hs)` removes the handlers of
+    /// the `Enter`s that `hs` names, innermost first; `PopException(h)` cuts the exceptions being handled
+    /// back to what they were at `h`'s `Enter`; `TheException` is the newest exception being handled.
+    Enter(usize),
+    Leave(Vec<Operand>),
+    PopException(Operand),
+    TheException,
 }
 
 impl Model for Stmt {
@@ -172,6 +181,10 @@ impl Model for Stmt {
     ghost ForeignCall = { specs.foreign_call };
     ghost ForeignGlobal = { specs.foreign_global };
     ghost StaticParam = { specs.static_param };
+    ghost Enter = { specs.enter };
+    ghost Leave = { specs.leave };
+    ghost PopException = { specs.pop_exception };
+    ghost TheException = { specs.the_exception };
 }
 
 /// Names, copied (a struct's fields, #740).
@@ -218,6 +231,8 @@ fn has_value(s: &Stmt) -> bool
         Stmt::ForeignCall(_, _) => true,
         Stmt::ForeignGlobal(_, _) => true,
         Stmt::StaticParam(_) => true,
+        Stmt::Enter(_) => true,
+        Stmt::TheException => true,
         _ => false,
     }
 }
@@ -273,6 +288,11 @@ fn spread(j: usize, p: usize, s: &Stmt, ms: &mut Vec<bool>) -> bool
     match s {
         Stmt::Goto(l) => mark(j, *l, ms),
         Stmt::GotoIfNot(_, l) => {
+            let a = mark(j, p + 1, ms);
+            let b = mark(j, *l, ms);
+            a | b
+        }
+        Stmt::Enter(l) => {
             let a = mark(j, p + 1, ms);
             let b = mark(j, *l, ms);
             a | b
@@ -354,6 +374,51 @@ fn operand_ok(code: &[Stmt], n: usize, i: usize, x: &Operand) -> bool
     }
 }
 
+/// Whether a statement is an `Enter` (`specs.is_enter`).
+fn is_enter(s: &Stmt) -> bool
+    ensures { result ≡ specs.is_enter s.now }
+{
+    match s {
+        Stmt::Enter(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether statement `j` (from 1) is an `Enter` (`specs.enter_at`).
+fn enter_at(code: &[Stmt], j: usize) -> bool
+    ensures { result ≡ specs.enter_at code.now j }
+{
+    let k = j.saturating_sub(1);
+    if k < code.len() {
+        is_enter(&code[k])
+    } else {
+        false
+    }
+}
+
+/// An operand that names a handler (`specs.handler_ok`, #2091): the value of an earlier `Enter` that
+/// dominates statement `i`.
+fn handler_ok(code: &[Stmt], i: usize, h: &Operand) -> bool
+    ensures { result ≡ specs.handler_ok code.now i h.now }
+{
+    match h {
+        Operand::Ssa(j) => ssa_ok(code, i, *j) & enter_at(code, *j),
+        _ => false,
+    }
+}
+
+/// Operands that each name a handler (`specs.handlers_ok`).
+fn handlers_ok(code: &[Stmt], i: usize, hs: &[Operand]) -> bool
+    ensures { result ≡ specs.handlers_ok code.now i hs.now }
+{
+    for h in hs {
+        if !handler_ok(code, i, h) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether an operand can stand as an argument (`specs.is_arg`): any but a global of `Main` or a user module.
 fn is_arg(x: &Operand) -> bool
     ensures { result ≡ specs.is_arg x.now }
@@ -432,6 +497,10 @@ fn stmt_ok(code: &[Stmt], n: usize, i: usize, s: &Stmt) -> bool
         Stmt::ForeignCall(_, xs) => operands_ok(code, n, i, xs),
         Stmt::ForeignGlobal(_, x) => arg_ok(code, n, i, x),
         Stmt::StaticParam(k) => 1 <= *k,
+        Stmt::Enter(l) => (1 <= *l) & (*l <= code.len()),
+        Stmt::Leave(hs) => handlers_ok(code, i, hs),
+        Stmt::PopException(h) => handler_ok(code, i, h),
+        Stmt::TheException => true,
     }
 }
 
@@ -650,6 +719,24 @@ impl Show for Stmt {
                 out.push(b"static_parameter ");
                 out.push_decimal(*k as u64);
             }
+            Stmt::Enter(l) => {
+                out.push(b"enter #");
+                out.push_decimal(*l as u64);
+            }
+            Stmt::Leave(hs) => {
+                out.push(b"leave");
+                let mut first = true;
+                for h in hs {
+                    out.push(if first { b" " as &[u8] } else { b", " as &[u8] });
+                    h.show(out);
+                    first = false;
+                }
+            }
+            Stmt::PopException(h) => {
+                out.push(b"pop_exception ");
+                h.show(out);
+            }
+            Stmt::TheException => out.push(b"the_exception"),
             Stmt::DeclareGlobal(x, v) => {
                 out.push(b"declare_global ");
                 out.push(x);
