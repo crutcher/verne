@@ -112,7 +112,10 @@ and evaluation sees ordinary methods. The names follow rc1's, so that printing a
     `Base.pairs(Core.NamedTuple)`; it is untyped here, as `#kws#` is. A call of such a method is refused at
     `Core.NamedTuple()` or `Base.pairs` until `Base.Pairs` exists (#2045, after #2041 and #2043); the
     definition runs.
-  - **d2.** Keyword methods in a user module, whose body's name `#f#kw_body#N` isn't an identifier (R1510).
+  - **d2. In a user module** (done): the body's name `#f#kw_body#N` isn't an identifier, and eval refused a new
+    function of such a name in a user module (R1510, for an operator's). A name that starts with `#`,
+    which only lowering makes, is now declared as in Main (`eval_ir::declare_stmt`). Its type and `repr` print
+    without rc1's `var"…"`, in Main as in a module: #3122.
   - **d3.** Splats at a call, `f(x; kw...)`: rc1 merges the groups left to right into one `NamedTuple`
     (`Core.NamedTuple()` first when a splat comes first, `Base.merge` for each later group), and with no
     named keyword calls `f(x)` plainly when it is empty (`Base.isempty`). Needs `Base.merge` of two
