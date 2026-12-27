@@ -80,9 +80,23 @@ and evaluation sees ordinary methods. The names follow rc1's, so that printing a
   hard `let` in the plain method, in order, around the body call: the same values as rc1's two shapes. Still
   refused: a keyword with no default (`UndefKeywordError` is not one of eval's exceptions yet), `kws...`,
   and keywords on a call method or under `where`.
-- **c. The keyword sorter**: the `Core.kwcall` methods, with `isdefined`/`getfield` of a `NamedTuple`,
-  `Base.diff_names`, `Base.kwerr` (a `MethodError` through `Core.kwcall`, as #2046 reports it), and
-  `Core.kwcall` dispatching to a program's methods. `UndefKeywordError`, and the keyword `TypeError`.
+- **c. The keyword sorter**, in two parts.
+  - **c1. Lowered and defined**: each sorter is a call method on `typeof(Core.kwcall)` (`Core.kwcall` is a
+    builtin row for its value alone), its parameters `#kwcall_self#`, `#kws#` (a name no program binds, where
+    rc1's is a hygienic `kws`; untyped, where rc1's is `::NamedTuple`, as eval defines no method on
+    `NamedTuple`'s wrapper yet), `#kwself#::typeof(f)` (rc1's `#self#`, which in Verne's scopes always names
+    slot 1, the callee), `#self#::typeof(f)` and the positional ones, one per method
+    `methods_split` gives. Each keyword is bound in turn by a hard `let` to
+    `isdefined(#kws#, :k) ? getfield(#kws#, :k) : default`, a typed one checked by `isa` against its type
+    as written and else `throw(TypeError(Symbol("keyword argument"), :k, T, v))`; then
+    `isempty(Base.diff_names(Base.keys(#kws#), (:k, …))) || Base.kwerr(#kws#, #kwself#, x…)`; then the
+    body's call. eval defines a method of `Core.kwcall` only on a `NamedTuple` and then a program function's
+    type (`sorts_own`). Nothing calls the sorters yet.
+  - **c2. Called**: `Core.kwcall` dispatching to a program's methods, from a keyword call and from a call
+    of its value (a shorter sorter calls `#kwcall_self#`), after #2046's calls land; and what the sorters
+    call: `isdefined`/`getfield` of a `NamedTuple` by name, `Base.diff_names`, `isempty` of a tuple,
+    `Base.kwerr` (a `MethodError` through `Core.kwcall`, as #2046 reports it), the keyword `TypeError`'s
+    text, and `UndefKeywordError`.
 - **d. `kws...`**, once `Base.pairs` of a `NamedTuple` and `Base.structdiff` exist.
 
 Printing a keyword method's keywords (`g(x; k)` in `methods` and in a `MethodError`'s candidates) needs
