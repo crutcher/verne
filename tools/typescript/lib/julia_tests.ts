@@ -28,8 +28,9 @@
  *   reads the file's own module it names; a macro the file defines is setup for the statements that call
  *   it; a name interpolated into a quote (`:($M.@m)`) is a use; `(c::T)(x) = …` is a method on calls of a
  *   T, picked with T;
- * - the file's other `using` and `import` lines are kept when a name the program needs is defined by none
- *   of the file, Base or Core (by Test, or by a package): of a whole package's `using`, only those whose
+ * - the file's other whole-package `using` lines are kept when a name the program needs is defined by none
+ *   of the file, Base or Core (by Test, or by a package); a line that binds names of its own (`import
+ *   LibGit2`, `using Base: Bottom`) comes only as setup, above. Of a whole package's `using`, only those whose
  *   package exports such a name, or whose exports aren't known; and when the file `include`s a helper file
  *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree if the
  *   helper defines such a name (`helperDefines`: its statements' names, its modules' exports) or the
@@ -476,12 +477,22 @@ export const usesTest = (testNames: Set<string>, body: string): boolean => testN
  * A module's `using ..Test` (test/syntax.jl's `module ImplicitCurlies`) is `using Test` in the program,
  * which runs in `Main`, where `..Test` is bound only once `using Test` has run. One of a helper's module
  * the program doesn't load (`using .Main.OffsetArrays`, test/enums.jl's `using Main.MacroCalls`, `dropped`)
- * is left out.
+ * is left out. Unless `named`, so is a line that binds names of its own (`import LibGit2`, `import
+ * Base.*`, `using Base: Bottom`): it is setup for them, picked when the program reads one, so one not
+ * picked binds nothing the program reads (test/show.jl's tests ran `import LibGit2`, #2924).
  */
-const usings = (src: Buffer, frames: Frame[], setup: Stmt[], helpers: Set<string>, wanted: Set<string>, exports?: Exports, dropped = new Set<string>()) =>
+const usings = (
+  src: Buffer,
+  frames: Frame[],
+  setup: Stmt[],
+  helpers: Set<string>,
+  wanted: Set<string>,
+  { exports, dropped = new Set<string>(), named = true }: { exports?: Exports; dropped?: Set<string>; named?: boolean } = {},
+) =>
   before(frames).flatMap((st) => {
     if (st.k !== "using" || setup.includes(st)) return [];
     const text = slice(src, st.s, st.e);
+    if (!named && !WHOLE_USING.test(text)) return [];
     const relative = /^\s*(?:using|import)\s+\.(?!Main\b)(\w+)/.exec(text);
     if (relative !== null && !helpers.has(relative[1] ?? "")) return [];
     const viaMain = /^\s*(?:using|import)\s+\.?Main\.(\w+)/.exec(text);
@@ -731,7 +742,7 @@ export function extract(
       });
       const keptModules = new Set(kept.map((l) => l.module));
       const dropped = new Set(loaded.filter((l) => !kept.includes(l)).map((l) => l.module));
-      const pkgs = usings(src, frames, setup, keptModules, wanted, exports, dropped);
+      const pkgs = usings(src, frames, setup, keptModules, wanted, { exports, dropped, named: false });
       const test = usesTest(testNames, text) ? ["using Test"] : [];
       if (!readsHelper && [...ext].every((n) => testNames.has(n))) {
         need = "Test";
@@ -747,7 +758,7 @@ export function extract(
         [...ext].every((n) => bySetup.has(n) || testNames.has(n)) ||
         // The file's lines bind none of the names, by their packages' exports: the reader took a local
         // name for one from outside (`where {Inner}`), and Julia's run of the program says which it is.
-        (exports !== undefined && usings(src, frames, setup, keptModules, wanted, undefined, dropped).length > 0)
+        (exports !== undefined && usings(src, frames, setup, keptModules, wanted, { dropped }).length > 0)
       ) {
         need = "package";
         prelude = [...test, ...pkgs];

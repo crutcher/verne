@@ -4,6 +4,8 @@ include("testhelpers/Env.jl")
 isdefined(Main, :Helper) || @eval Main include("testhelpers/Helper.jl")
 using .Main.Helper
 using Main.Helper
+import LibGit2
+import Base.Meta
 
 @testset "helped" begin
     @test twice(2) == 4
@@ -15,3 +17,6 @@ end
 @test Tuple{} <: Tuple{Vararg{Union{},N}} where N
 # A name only the environment helper defines: the program loads that file alone.
 @test env_flag
+# A module an `import` binds, read by the test: the line is its setup. `import LibGit2`, read by no
+# test, is in no program.
+@test Meta.isexpr(:(f()), :call)

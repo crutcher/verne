@@ -723,6 +723,13 @@ test("what a helper file defines: its statements' names at any depth, and its mo
   expect(helperFiles(shape, readFileSync(join(DATA, "test", "helped.jl")))).toEqual(["test/testhelpers/Env.jl", "test/testhelpers/Helper.jl"]);
 });
 
+test("a `using` or `import` that binds names of its own comes only as setup, when the program reads one", () => {
+  const xs = helped("../src/C", known());
+  for (const x of xs) expect(x.program ?? "").not.toContain("LibGit2");
+  const meta = xs.at(-1)?.program ?? "";
+  expect(meta).toContain("\nimport Base.Meta\n");
+});
+
 test("a program loads only the helper files that define a name it reads (#2924); unknown ones, all", () => {
   const [needs, , where, env] = helped("../src/C", known());
   expect(needs?.program).not.toContain("Env.jl");
