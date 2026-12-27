@@ -43,7 +43,11 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.copy_node` | `gstore::copy_node` and `meet::copy_node` give the node itself | proved: `copy_node` | |
 | `types.copy_store` | `gstore::copy_store` gives the open store itself, node by node (#1231) | proved: `copy_store` | `types.copy_node` |
 | `types.search` | `gsearch::search` is `GSearch.search` at a budget of 256 tries, over the right side's union choices (#1231 layer 1), each matching up to 256 of the left side's (layer 2) | proved: `search` | `types.copy_store`, `types.values`, `types.fresh` |
-| `types.search-ok` | `search`'s verdict keeps its promise in the store it leaves: each `Yes` is `try_env`'s, against the original `b` in the original open store (#1231 layer 1) | proved: `search-ok` | `types.search` |
+| `types.search-certified` | `search` gives up or returns the exact values that passed `check` against the original signature and produced the final store (#1485) | proved: `search-certified` | `types.search` |
+| `types.static-slots` | `gsearch::static_slots` implements `GSearch.static_slots`. Every present slot is the checked witness at its index with a pin or covariant evidence (#1485) | proved: `static_slots-source` | `types.search-certified` |
+| `types.search-trace` | A successful search follows the recorded misses to a checked candidate (#1485) | proved: `search-trace` | `types.search` |
+| `types.protect-read` | A retry can only withhold evidence at an index (#1485) | proved: `protect-read` | `types.search-trace` |
+| `types.search-ok` | `search`'s verdict keeps its promise in the store it leaves (#1231 layer 1) | proved: `search-ok` | `types.search-certified` |
 | `types.upper_at` | `gsearch::upper_at` is `GSearch.upper_at`: an open type's run of binders closed by their upper bounds, a binder only where it occurs covariantly in what follows it or its bounds close to one type, and only where the closings' meaning is proved (`tfree`, `tcov`, #1305) (#1385); what follows the run closed by `eclose_at` (#1518) | proved: `upper_at` | `types.eclose_at` |
 | `types.gsets-param_at` | `gsets::param_at` is `GSets.param_at`: a closed handle as an instance's parameter, a declared type by its declaration; public for `eclose_at` (#1518) | proved: `param_at` | |
 | `types.gsets-instance_at` | `gsets::instance_at` is `GSets.instance_at`: a type name's instance with the parameters given, as a `Nominal` put by the mode; public for `eclose_at` (#1518) | proved: `instance_at` | |
@@ -62,7 +66,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gsets-found_at` | `gsets::found_at` is `GSets.found_at`; public for `grefute` (#1233) | proved: `found_at` | |
 | `types.gsets-lb_ok` | `gsets::lb_ok` is `GSets.lb_ok`; public for `grefute` (#1233) | proved: `lb_ok` | |
 | `types.gsets-ub_ok` | `gsets::ub_ok` is `GSets.ub_ok`; public for `grefute` (#1233) | proved: `ub_ok` | |
-| `types.gsets-intern_pass` | `gsets::intern_pass` is `GSets.intern_pass`; public for `grefute` (#1233) | proved: `intern_pass` | |
+| `types.gsets-intern_pass` | `gsets::intern_pass` gives both the store and the success flag of `GSets.intern_pass` (#1233, #1485) | proved: `intern_pass` | |
 | `types.upper_env` | `grefute::upper_env` is `GRefute.upper_env`: the values of a run of binders, each its upper bound closed under the values before it, interned (#1233) | proved: `upper_env` | |
 | `types.refute_find` | `grefute::refute_find` is `GRefute.refute_find`: a run of binders with given values, checked as `check_find` checks them, then the body closed by `Find` with a value the right side lacks (`out_run`) (#1233, #2259) | proved: `refute_find` | `types.out_run` |
 | `types.cov_ok` | `grefute::cov_ok` is `GRefute.cov_ok`: a term of closed types, binders, free variables, unions, tuples and `Vararg`s (#2227) | proved: `cov_ok` | |
