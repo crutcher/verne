@@ -12,9 +12,12 @@
 //! starting at` names, read from its file. They are read from the report this host has just written, so
 //! nothing proved changes; without the variable the output is the proxy's, byte for byte.
 
+use base::values::{Exception, Outcome};
+use cli::Ending;
 use cli::session::{asked_file, file_reply, open, root_of, step, step_to, wanted_file, Effect, Stage, Supplied, Teller};
 use refusal_registry::REGISTRY_TSV;
 use semantics::profile::{Effects, Root};
+use show::{Show, Text};
 use std::env;
 use std::ffi::RefOsStr;
 use std::fs;
@@ -70,12 +73,14 @@ const MOVES: u64 = 65536;
 /// the exit status kept for `main`. A write that fails ends the process at once with status 1, as no later
 /// output can follow it, even inside a statement that never ends. In development mode (`dev`, #2879) it
 /// also keeps the last write to stderr, which at a failure is the report: the session writes a report
-/// whole, just before the exit status.
+/// whole, just before the exit status; and the exception a run ended in, as the session tells its binding
+/// (`ended`), shown as Verne holds it.
 #[derive(Drop)]
 struct Writes {
     code: u8,
     dev: bool,
     report: Vec<u8>,
+    thrown: Option<Vec<u8>>,
 }
 
 impl Teller for Writes {
@@ -100,6 +105,16 @@ impl Teller for Writes {
                     }
                 }
                 Effect::Exit(code) => self.code = code,
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn ended(&mut self, ending: &Ending) {
+        if self.dev {
+            if let Ending::Ran(Outcome::Thrown(x)) = ending {
+                self.thrown = Some(shown(x));
             }
         }
     }
@@ -136,7 +151,7 @@ fn serving(asked: Option<Vec<u8>>) -> Supplied {
 #[never_panics]
 #[unconfined]
 fn perform(first: Stage, dev: bool) -> Writes {
-    let mut writes = Writes { code: 0, dev, report: Vec::new() };
+    let mut writes = Writes { code: 0, dev, report: Vec::new(), thrown: None };
     let mut next = Some(first);
     match semantics::profile::cli().effects {
         Effects::Eager => {
@@ -159,6 +174,24 @@ fn perform(first: Stage, dev: bool) -> Writes {
         }
     }
     writes
+}
+
+/// An exception as Verne holds it (`Exception`'s `Show`): its variant, with its payload, on one line (a
+/// newline in a message is written `\n`).
+#[partial]
+#[never_panics]
+fn shown(x: &Exception) -> Vec<u8> {
+    let mut t = Text::new();
+    x.show(&mut t);
+    let mut out: Vec<u8> = Vec::new();
+    for &b in t.bytes() {
+        if b == 10 {
+            out.extend_from_slice(b"\\n");
+        } else {
+            out.push(b);
+        }
+    }
+    out
 }
 
 /// Whether the development mode is on (#2879): `VERNE_DEV` is `1`.
@@ -305,16 +338,21 @@ fn statement_at(place: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The development mode's lines (#2879), after a failed run's `report`, run by `evaluator`: the evaluator,
-/// a refusal's code with its registry row, and where the report says the run stopped, with that
-/// statement's first line.
+/// the exception it ended in as Verne holds it (`thrown`, if it ended in one), a refusal's code with its
+/// registry row, and where the report says the run stopped, with that statement's first line.
 #[partial]
 #[never_panics]
 #[unconfined]
-fn dev_note(report: &[u8], evaluator: &[u8]) -> Vec<u8> {
+fn dev_note(report: &[u8], evaluator: &[u8], thrown: &Option<Vec<u8>>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(b"verne dev: evaluator: ");
     out.extend_from_slice(evaluator);
     out.push(10);
+    if let Some(x) = thrown {
+        out.extend_from_slice(b"verne dev: exception: ");
+        out.extend_from_slice(x);
+        out.push(10);
+    }
     if let Some(rest) = after(report, b"not supported by verne yet [R") {
         if let Some(code) = decimal(&rest) {
             out.extend_from_slice(b"verne dev: refusal R");
@@ -391,7 +429,7 @@ fn main() -> u8 {
         || {
             let writes = perform(open(&args, &cwd, &tags, &read), dev);
             if dev && writes.code != 0 {
-                let _ = io::write_all(2, &dev_note(&writes.report, evaluator));
+                let _ = io::write_all(2, &dev_note(&writes.report, evaluator, &writes.thrown));
             }
             writes.code
         },
@@ -420,20 +458,20 @@ mod tests {
         }
     }
 
-    /// The development mode's lines (#2879) for a report of refusal R4: the evaluator, the code's registry
-    /// row, and the place, whose file doesn't exist; for a bare refusal, its line; for another exception,
-    /// the evaluator and the place alone. 0 when they hold.
+    /// The development mode's lines (#2879) for a report of refusal R4: the evaluator, the exception, the
+    /// code's registry row, and the place, whose file doesn't exist; for a bare refusal, its line; for
+    /// another exception, the evaluator and the exception alone. 0 when they hold.
     #[test]
     #[partial]
     #[never_panics]
     #[unconfined]
     fn the_development_lines_name_the_code_and_the_place() -> u8 {
-        let coded = dev_note(b"ERROR: LoadError: not supported by verne yet [R4]\nin expression starting at /nonexistent-verne-test/x.jl:3\n", b"machine");
-        let bare = dev_note(b"ERROR: LoadError: not supported by verne yet\nin expression starting at /nonexistent-verne-test/x.jl:3\n", b"recursion");
-        let other = dev_note(b"ERROR: LoadError: DivideError: integer division error\n", b"recursion");
-        let coded_want: &[u8] = b"verne dev: evaluator: machine\nverne dev: refusal R4 base.not_callable.ref (values::not_callable in base; lifted by #2086): a call of a `Ref` (rc1: \"objects of type Base.RefValue{T} are not callable\")\nverne dev: at /nonexistent-verne-test/x.jl:3\n";
+        let coded = dev_note(b"ERROR: LoadError: not supported by verne yet [R4]\nin expression starting at /nonexistent-verne-test/x.jl:3\n", b"machine", &Some(b"Unsupported(4)".to_vec()));
+        let bare = dev_note(b"ERROR: LoadError: not supported by verne yet\nin expression starting at /nonexistent-verne-test/x.jl:3\n", b"recursion", &None);
+        let other = dev_note(b"ERROR: LoadError: DivideError: integer division error\n", b"recursion", &Some(b"DivideError".to_vec()));
+        let coded_want: &[u8] = b"verne dev: evaluator: machine\nverne dev: exception: Unsupported(4)\nverne dev: refusal R4 base.not_callable.ref (values::not_callable in base; lifted by #2086): a call of a `Ref` (rc1: \"objects of type Base.RefValue{T} are not callable\")\nverne dev: at /nonexistent-verne-test/x.jl:3\n";
         let bare_want: &[u8] = b"verne dev: evaluator: recursion\nverne dev: refusal with no code: a bare `Unsupported` (#2544)\nverne dev: at /nonexistent-verne-test/x.jl:3\n";
-        let other_want: &[u8] = b"verne dev: evaluator: recursion\n";
+        let other_want: &[u8] = b"verne dev: evaluator: recursion\nverne dev: exception: DivideError\n";
         if coded.as_slice() == coded_want && bare.as_slice() == bare_want && other.as_slice() == other_want {
             0
         } else {
