@@ -107,12 +107,14 @@ export interface Crate {
   driver: string;
   binary: string;
   ops: string[];
+  /** The operations whose first operand a regression may write by name (#3113), each with its names. */
+  names?: Record<string, () => string[]>;
 }
 
 /** Every crate's driver and operations, from its module in `lib/difftest_gens/`. */
 export function crates(): Record<string, Crate> {
   const table: Record<string, Crate> = {};
-  for (const [name, spec] of Object.entries(TS_CRATES)) table[name] = { driver: spec.driver, binary: spec.binary, ops: Object.keys(spec.ops).sort(byCodePoint) };
+  for (const [name, spec] of Object.entries(TS_CRATES)) table[name] = { driver: spec.driver, binary: spec.binary, ops: Object.keys(spec.ops).sort(byCodePoint), ...(spec.names ? { names: spec.names } : {}) };
   return table;
 }
 
@@ -716,14 +718,36 @@ export function parseArgs(argv: string[], crateNames: string[]): Args | "help" {
   return args;
 }
 
-/** The regressions of a crate: each line's operation and operands, written as the driver reads them. */
-export function readRegressions(text: string): Case[] {
+/**
+ * The regressions of a crate: each line's operation and operands, written as the driver reads them. An
+ * operation in `names` may write its first operand `:name`, resolved to its index in that list (#3113);
+ * a name the list lacks is an error.
+ */
+export function readRegressions(text: string, names: Record<string, () => string[]> = {}): Case[] {
   const out: Case[] = [];
   for (const row of splitLines(text)) {
     const words = pySplit(row.split("#")[0] ?? "");
-    if (words.length) out.push({ line: [words[0], ...words.slice(1).map((w) => hex(pyInt(w, 16)))].join(" "), stream: [] });
+    if (!words.length) continue;
+    const op = words[0] as string;
+    const operand = (w: string, i: number) => {
+      if (i > 0 || !w.startsWith(":")) return hex(pyInt(w, 16));
+      const list = names[op]?.();
+      if (list === undefined) throw new Error(`regression \`${row.trim()}\`: ${op} takes no names`);
+      const at = list.indexOf(w.slice(1));
+      if (at < 0) throw new Error(`regression \`${row.trim()}\`: ${op} has no ${w}`);
+      return hex(BigInt(at));
+    };
+    out.push({ line: [op, ...words.slice(1).map(operand)].join(" "), stream: [] });
   }
   return out;
+}
+
+/** A case's line as a regression keeps it: its first operand by name, for an operation in `names` (#3113). */
+export function namedLine(line: string, names: Record<string, () => string[]> = {}): string {
+  const words = line.split(" ");
+  const list = names[words[0] as string]?.();
+  const name = list === undefined || words.length < 2 ? undefined : list[Number(pyInt(words[1] as string, 16))];
+  return name === undefined ? line : [words[0], `:${name}`, ...words.slice(2)].join(" ");
 }
 
 const print = (text: string) => writeOut(`${text}\n`);
@@ -781,7 +805,7 @@ export async function main(argv: string[]): Promise<number> {
     }
 
     const regressions = join(ROOT, `tests/difftest/${args.crate}/regressions.txt`);
-    const old = existsSync(regressions) ? readRegressions(readFileSync(regressions, "utf8")) : [];
+    const old = existsSync(regressions) ? readRegressions(readFileSync(regressions, "utf8"), spec.names) : [];
     const fresh = await gens.fuzz(args.fuzz, args.seed);
 
     // A pass on the same inputs is reported, not run again (#2253). Not with --save, --tally or
@@ -839,7 +863,7 @@ export async function main(argv: string[]): Promise<number> {
     for (const [c, generated] of slowCases.slice(0, 5)) {
       const withStream = generated && c.stream.length > 0;
       print(`  too slow: ${c.line}` + (withStream ? `\n    stream: ${showStream(c.stream)}` : ""));
-      if (args.save && withStream) save(`${c.line}  # seed ${args.seed}, too slow\n`);
+      if (args.save && withStream) save(`${namedLine(c.line, spec.names)}  # seed ${args.seed}, too slow\n`);
     }
     for (const [c, [g, w]] of badOld.slice(0, 5)) print(`  regression ${c.line}\n    driver: ${g}\n    julia:  ${w}`);
     const seen = new Set<string>();
@@ -852,7 +876,7 @@ export async function main(argv: string[]): Promise<number> {
       const [verdict] = await compare(args.crate, binary, [m]);
       if (!verdict) throw new TypeError("cannot unpack non-iterable NoneType object");
       print(`  ${m.line}\n    stream: ${showStream(m.stream)}\n    driver: ${verdict[0]}\n    julia:  ${verdict[1]}`);
-      if (args.save) save(`${m.line}  # seed ${args.seed}\n`);
+      if (args.save) save(`${namedLine(m.line, spec.names)}  # seed ${args.seed}\n`);
     }
     return badOld.length || badNew.length || slowCases.length ? 1 : 0;
   } finally {
