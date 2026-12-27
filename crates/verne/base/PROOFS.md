@@ -88,6 +88,7 @@ What `base` claims, and how each claim stands (#369; the format is `tools/typesc
 | `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
 | `base.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
 | `base.exception-kind` | `Exception::kind` is an exception's Julia type, `specs.exception_kind` (MethodError's three printings and TypeError's two each one kind) | proved: `Exception::kind` | |
+| `base.exception-value` | `exception_value(e)` is the value an exception holds as Julia's exception stack holds it, `specs.exception_value` (#2732): a thrown value as thrown, none for Verne's own exceptions and refusals | proved: `exception_value` | |
 | `base.throws` | `base_testing`'s `throws(kind)` builds the matcher of an outcome that threw an exception of that kind | proved: `throws` | |
 | `base.throws-that` | `throws_that(m)` builds the matcher of an outcome that threw an exception whose kind `m` matches | proved: `throws_that` | |
 | `base.thrown` | `thrown(m)` builds the matcher of an outcome that threw an exception `m` matches | proved: `thrown` | |
