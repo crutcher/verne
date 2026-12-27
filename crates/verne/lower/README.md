@@ -656,7 +656,8 @@ kept in the global `#T` (`self_name`, a name no program can write, as a closure'
 types read with `#T` for `T` (`ren_types`); then `fill_struct`, which sets them and binds `T`. The struct's
 declaration is the binder its field types refer to, as 1.14's `resolve_typegroup` resolves its
 placeholder. The callees are qualified, so a
-program's own `convert` can't capture them; `function f end` to `declare_function f`,
+program's own `convert` can't capture them; `function f end` to `Core.declare_global(Main, :f, false)` (#2910: a
+method doesn't declare its name, so one on a type of Base's name is the type's), `declare_function f`,
 `latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
 again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
 `Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
