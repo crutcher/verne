@@ -1,5 +1,4 @@
 # `throw` takes any value, and `catch` gets that same value.
-# Lifted by: #2091
 function caught(x)
     try
         throw(x)

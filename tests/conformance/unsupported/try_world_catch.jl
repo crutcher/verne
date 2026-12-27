@@ -1,5 +1,5 @@
 # A `catch` block runs in the world age of its `try`: a constant keeps its old value there, a global does not.
-# Lifted by: #2091
+# Lifted by: #3140
 const c = 10
 g = 1
 begin

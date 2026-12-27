@@ -1,5 +1,4 @@
 # `return` takes its value before `finally` runs, through two of them, the inner one first.
-# Lifted by: #2091
 function f()
     x = 1
     try
