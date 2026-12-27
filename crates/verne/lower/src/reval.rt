@@ -17,7 +17,7 @@ use crate::scopes::Res;
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Reval as rv };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
-ghost { from Rattle.base.specs use int };
+ghost { from Rattle.base.specs use int, unsupported };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.lower.specs.Lower as lw };
 ghost { from Rattle.eval.specs.EvalIr use core_name };
@@ -77,12 +77,15 @@ pub struct RCtx {
     pub elem: Value,
     /// The values bound to names (#1235), the innermost first.
     pub ssa: Vec<(Vec<u8>, Value)>,
+    /// The exception the innermost catch block around the node handles (#1637), if any.
+    pub caught: Option<Box<Exception>>,
 }
 
 impl Model for RCtx {
     ghost Value = { rv.RCtx };
     ghost RCtx = {
-        λ names in_loop target pos count elem ssa. record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa }
+        λ names in_loop target pos count elem ssa caught.
+            record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa; caught = caught }
     };
 }
 
@@ -118,7 +121,7 @@ fn with_ssa_r(c: &RCtx, x: Vec<u8>, w: Value) -> RCtx
     for p in &c.ssa {
         ssa.push((copy(&p.0), p.1.clone()));
     }
-    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa }
+    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa, caught: c.caught.clone() }
 }
 
 
@@ -736,7 +739,10 @@ fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut
     match rest.pop() {
         None => Flow::Val(Vec::new()),
         Some(i) => {
-            let at = RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa) };
+            let at = RCtx {
+                names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
+                caught: c.caught.clone(),
+            };
             match reval(f, &at, i, s) {
                 Flow::Val(v) => {
                     let more = indices_r(f, c, t, k.saturating_add(1), m, rest, s);
@@ -1006,7 +1012,10 @@ fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> 
     }
     match reval(f, c, dup_res(k), s) {
         Flow::Val(Value::Bool(true)) => {
-            let inner = RCtx { names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa) };
+            let inner = RCtx {
+                names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
+                caught: c.caught.clone(),
+            };
             match reval(f, &inner, dup_res(body), s) {
                 Flow::Val(_) => while_r(fuel - 1, f, c, k, body, s),
                 Flow::Stop(Stop::Continued) => while_r(fuel - 1, f, c, k, body, s),
@@ -1231,6 +1240,7 @@ fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: V
                                     Flow::Val(sv) => {
                                         let inner = RCtx {
                                             names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: ev, ssa: copy_ssa_r(&c.ssa),
+                                            caught: c.caught.clone(),
                                         };
                                         match reval(f, &inner, dup_res(body), s) {
                                             Flow::Val(_) => next_r(fuel - 1, f, c, later, iv, body, sv, s),
@@ -1279,6 +1289,113 @@ fn for_r(f: u64, c: &RCtx, later: bool, it: &Res, body: &Res, s: &mut RState) ->
     }
 }
 
+/// The context of a catch block that handles `y` (`rv.caught_r`).
+fn caught_r(c: &RCtx, y: Exception) -> RCtx
+    ensures { result ≡ rv.caught_r c.now y }
+{
+    RCtx {
+        names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
+        caught: Some(Box::new(y)),
+    }
+}
+
+/// After a `try`'s body gave `v`: the `else`'s value, if there is one, or `v` (`rv.else_r`).
+fn else_r(f: u64, c: &RCtx, v: Value, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.else_r (rv.reval f) c.now v (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.else_r (rv.reval f) c.now v (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Flow::Val(v),
+        Some(x) => reval(f, c, x, s),
+    }
+}
+
+/// `try`'s body, its `catch` block and its `else`, if any (`rv.catch_r`, #1637): the body's value goes on to
+/// the `else`; a throw a program may catch (`eval_ir::catchable`, #2240) goes to the catch block, which
+/// handles it; anything else leaves as it came.
+fn catch_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.catch_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.catch_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => unreachable_r(),
+        Some(body) => catch_body(f, c, body, rest, s),
+    }
+}
+
+/// `catch_r` after its body was taken from the arguments, the rest reversed in `rev`.
+fn catch_body(f: u64, c: &RCtx, body: Res, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.catch_r (rv.reval f) c.now (body ∷ reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.catch_r (rv.reval f) c.now (body ∷ reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    let Some(arm) = rest.pop() else { return unreachable_r() };
+    match reval(f, c, body, s) {
+        Flow::Val(v) => else_r(f, c, v, rest, s),
+        Flow::Stop(Stop::Threw(y)) => {
+            if eval::eval_ir::catchable(&y) {
+                let inner = caught_r(c, y);
+                reval(f, &inner, arm, s)
+            } else {
+                Flow::Stop(Stop::Threw(y))
+            }
+        }
+        Flow::Stop(Stop::Broke(w)) => Flow::Stop(Stop::Broke(w)),
+        Flow::Stop(Stop::Continued) => Flow::Stop(Stop::Continued),
+        Flow::Stop(Stop::Returned(w)) => Flow::Stop(Stop::Returned(w)),
+        Flow::Stop(Stop::Starved) => Flow::Stop(Stop::Starved),
+    }
+}
+
+/// `try` with a `finally` (`rv.finally_r`, #2091): the `try` part, then the block, then the way the `try`
+/// part ended, unless the block ends otherwise. After a throw a program may catch, the block runs handling
+/// it, and it is thrown again; a throw no program may catch, or running out of fuel, leaves at once.
+fn finally_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.finally_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.finally_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    if rev.len() != 2 {
+        return unreachable_r();
+    }
+    let mut rest = rev;
+    let Some(inner) = rest.pop() else { return unreachable_r() };
+    let Some(blk) = rest.pop() else { return unreachable_r() };
+    match reval(f, c, inner, s) {
+        Flow::Stop(Stop::Threw(y)) => {
+            if eval::eval_ir::catchable(&y) {
+                let inner_c = caught_r(c, y.clone());
+                match reval(f, &inner_c, blk, s) {
+                    Flow::Val(_) => Flow::Stop(Stop::Threw(y)),
+                    other => other,
+                }
+            } else {
+                Flow::Stop(Stop::Threw(y))
+            }
+        }
+        Flow::Stop(Stop::Starved) => Flow::Stop(Stop::Starved),
+        fl => match reval(f, c, blk, s) {
+            Flow::Val(_) => fl,
+            other => other,
+        },
+    }
+}
+
+/// `the_exception` (`rv.the_exc_r`): refused until a catch block can see its exception (#2898).
+fn the_exc_r(c: &RCtx, s: &RState) -> Flow<Value>
+    ensures { result ≡ (rv.the_exc_r c.now s.now).0 }
+{
+    Flow::Stop(Stop::Threw(Exception::Refused(6000)))
+}
+
+/// What lowering leaves `unreachable`, which throws `Unsupported` when it is reached.
+fn unreachable_r() -> Flow<Value>
+    ensures { result ≡ rv.threw unsupported }
+{
+    Flow::Stop(Stop::Threw(Exception::Unsupported))
+}
+
 /// An inner node, by its head (`rv.node_r`).
 fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.node_r f (rv.reval f) c.now h (reverse rev) s.old).0 }
@@ -1298,11 +1415,11 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Valu
         if_r(f, c, rev, s)
     } else if same_head(h, Head::Token(TokenKind::KwWhile)) {
         if rev.len() != 2 {
-            return Flow::Stop(Stop::Threw(Exception::Unsupported));
+            return unreachable_r();
         }
         let mut rest = rev;
-        let Some(k) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
-        let Some(body) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+        let Some(k) = rest.pop() else { return unreachable_r() };
+        let Some(body) = rest.pop() else { return unreachable_r() };
         while_r(f, f, c, &k, &body, s)
     } else if same_head(h, Head::Token(TokenKind::KwBreak)) {
         jump_r(Flow::Stop(Stop::Broke(Value::Nothing)), c, s)
@@ -1320,8 +1437,14 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Valu
         dot_r(f, c, rev, s)
     } else if same_head(h, Head::StringLit) {
         string_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::KwCatch)) {
+        catch_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::KwTry)) {
+        the_exc_r(c, s)
+    } else if same_head(h, Head::Token(TokenKind::KwFinally)) {
+        finally_r(f, c, rev, s)
     } else {
-        Flow::Stop(Stop::Threw(Exception::Unsupported))
+        unreachable_r()
     }
 }
 
