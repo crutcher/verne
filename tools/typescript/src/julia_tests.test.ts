@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
-import { comparisonLines, extract, type Extracted, type FileShape, keptPackages, testLines } from "../lib/julia_tests.ts";
+import { comparisonLines, extract, type Extracted, type FileShape, helperNeedsTest, keptPackages, testLines, usesTest } from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
   asIssues,
@@ -173,7 +173,8 @@ test("a whole package's `using` keeps the packages that export a wanted name, or
   expect(keptPackages("using LinearAlgebra", ["LinearAlgebra"], wanted, exports)).toEqual(["LinearAlgebra"]);
   expect(keptPackages("using Random, LinearAlgebra", ["Random", "LinearAlgebra"], wanted, exports)).toEqual(["LinearAlgebra"]);
   expect(keptPackages("using .Main.OffsetArrays, Dates", [".Main.OffsetArrays", "Dates"], wanted, exports)).toEqual([".Main.OffsetArrays", "Dates"]);
-  expect(keptPackages("using Test, Random", ["Test", "Random"], wanted, exports)).toEqual(["Test"]);
+  expect(keptPackages("using Test, Random", ["Test", "Random"], wanted, exports)).toEqual([]);
+  expect(keptPackages("using Test", ["Test"], wanted, exports)).toEqual([]);
   expect(keptPackages("using Random: shuffle", ["Random"], wanted, exports)).toBeNull();
   expect(keptPackages("import Random", ["Random"], wanted, exports)).toBeNull();
 });
@@ -638,6 +639,24 @@ test("a function's methods count once downstream, their needs joined; a program 
   expect(uses(g).get("b")).toEqual({ direct: 0, reach: 0 });
 });
 
+test("a program starts with `using Test` only when it uses Test: a macro of Test's, Test named, or an export read", () => {
+  const none = new Set<string>();
+  expect(usesTest(none, "x = 1\nprintln(repr(x + 1))")).toBe(false);
+  expect(usesTest(none, "macro testintersect(a, b)\n    :(@test $a <: $b)\nend")).toBe(true);
+  expect(usesTest(none, "@testset \"t\" begin end")).toBe(true);
+  expect(usesTest(none, "s = Test.GenericString(\"a\")")).toBe(true);
+  expect(usesTest(none, "module Inner\n    using ..Test\nend")).toBe(true);
+  expect(usesTest(new Set(["GenericString"]), "GenericString(\"a\")")).toBe(true);
+  // A name that only starts like Test's, or a field so called, is not Test.
+  expect(usesTest(none, "struct TestNumber end\n@testintersect2 x\ny = a.Test")).toBe(false);
+});
+
+test("a helper file that uses Test without loading it brings `using Test`; one that loads it doesn't", () => {
+  expect(helperNeedsTest("function generic_map_tests(m)\n    @test m(+, [1]) == [1]\nend")).toBe(true);
+  expect(helperNeedsTest("module StridedArrays\nusing Test: @test_throws\nf(a) = @test_throws ErrorException a()\nend")).toBe(false);
+  expect(helperNeedsTest("module OffsetArrays\nstruct OffsetArray end\nend")).toBe(false);
+});
+
 // ---- scale (layer 5)
 
 const helped = (tree?: string) =>
@@ -658,7 +677,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is
 test("a test whose names come from an included helper file loads it from the tree; without the tree it is skipped", () => {
   const [needs, plain] = helped("../src/C");
   expect(needs?.need).toBe("included");
-  expect(needs?.program?.split("\n").slice(1, 4)).toEqual(["using Test", 'include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
+  expect(needs?.program?.split("\n").slice(1, 3)).toEqual(['include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
   expect(plain?.need).toBe("literal");
   expect(plain?.program).not.toContain("include");
   expect(helped()[0]?.skip).toBe("include");
@@ -683,9 +702,9 @@ test("an include by joinpath(@__DIR__, …) loads its joined path; one inside an
   const [joined, own, pkg] = included();
   const load = 'include("../src/C/test/testhelpers/Helper.jl")';
   expect(joined?.need).toBe("included");
-  expect(joined?.program?.split("\n").slice(1, 3)).toEqual(["using Test", load]);
+  expect(joined?.program?.split("\n")[1]).toBe(load);
   expect(own?.need).toBe("included");
-  expect(own?.program?.split("\n").slice(1, 3)).toEqual(["using Test", load]);
+  expect(own?.program?.split("\n")[1]).toBe(load);
   expect(pkg?.need).toBe("package");
   expect(pkg?.program?.split("\n")[1]).toBe("using Base.MathConstants");
   expect(pkg?.program?.split("\n").slice(1).join("\n")).not.toContain("include(");
@@ -699,7 +718,7 @@ test("a method whose argument is only `::Type{T}` needs T: the struct comes with
 test("an include under `if !isdefined(@__MODULE__, :X)` loads its file as a plain one does", () => {
   const guarded = included()[4];
   expect(guarded?.need).toBe("included");
-  expect(guarded?.program?.split("\n")[2]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
+  expect(guarded?.program?.split("\n")[1]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
 });
 
 test("a module read only as `M.@m` or `@M.m` inside a quote comes as setup", () => {
@@ -741,8 +760,7 @@ test("a `using .Main: X` picked as setup reads what a helper file defines in Mai
 test("a `using .X` of an included helper's module is kept, after the load", () => {
   const used = included()[5];
   expect(used?.need).toBe("included");
-  expect(used?.program?.split("\n").slice(1, 5)).toEqual([
-    "using Test",
+  expect(used?.program?.split("\n").slice(1, 4)).toEqual([
     'include("../src/C/test/testhelpers/Helper.jl")',
     "using Base.MathConstants",
     "using .Helper",
@@ -828,7 +846,7 @@ test("`@__DIR__` in a program is the test file's directory in the exported tree"
 test("a helper module read by its name (`Helper = Main.Helper`) loads its include", () => {
   const x = imports().get("39");
   expect(x?.need).toBe("included");
-  expect(x?.program?.split("\n").slice(1, 3)).toEqual(["using Test", 'include("../src/C/test/testhelpers/Helper.jl")']);
+  expect(x?.program?.split("\n")[1]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
 });
 
 test.skipIf(juliaVersion() !== referenceJulia())("every program of the imports fixture runs in Julia (needs the reference Julia)", () => {

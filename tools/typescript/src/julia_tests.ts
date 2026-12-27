@@ -101,7 +101,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
-import { type Exports, extract, type Extracted, type FileShape, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
+import { type Exports, extract, type Extracted, type FileShape, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
 import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
@@ -305,7 +305,13 @@ function extractAll(commit: string, files: string[]): Extracted[] {
   const read = shapes(root, files);
   const exports = exportsOf(packagesOf(read));
   // Programs are written to `build/julia_tests/programs/`, beside the tree's `src/COMMIT`.
-  return read.flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`, exports)));
+  // Whether a helper file a test file includes uses Test without loading it, read once a file.
+  const needsTest = new Map<string, boolean>();
+  const helperTest = (file: string) => {
+    if (!needsTest.has(file)) needsTest.set(file, existsSync(join(root, file)) ? helperNeedsTest(readFileSync(join(root, file), "utf8")) : true);
+    return needsTest.get(file) ?? true;
+  };
+  return read.flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`, exports, helperTest)));
 }
 
 // ---- survey

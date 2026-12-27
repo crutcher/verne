@@ -32,7 +32,8 @@
  *   of the file, Base or Core (by Test, or by a package): of a whole package's `using`, only those whose
  *   package exports such a name, or whose exports aren't known; and when the file `include`s a helper file
  *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree, also
- *   when the program reads the helper's module by name (`X = Main.X`).
+ *   when the program reads the helper's module by name (`X = Main.X`). `using Test` is the program's first
+ *   line only when the program uses Test (`usesTest`), whatever the file's lines say;
  * - `ex = @test_throws T f(x)` is a test, and setup for a later test that reads `ex`, as
  *   `ex = (; value = <the exception>)`: what of Test's result such a test reads (`ex.value.msg`); a name an
  *   `if` assigns in a branch, or `eval(Meta.parse("function f(x) … end"))` defines, is defined after it.
@@ -40,6 +41,7 @@
  * binds hides the same name outside it. Too much setup is harmless, as Julia's
  * run of the program is the expectation; too little makes Julia fail, and the program is dropped.
  */
+import { posix } from "node:path";
 
 /** A statement of a test file, as `julia_tests_read.jl` writes it. */
 export interface Stmt {
@@ -341,6 +343,23 @@ const includePath = (m: RegExpExecArray) => m[1] ?? [...(m[2] ?? "").matchAll(/"
 const includes = (src: Buffer, frames: Frame[], path: string, tree: string) =>
   includeMatches(src, frames).map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`)})`);
 
+/** The helper files loaded before the test, as paths of the tree (`Compiler/test/irutils.jl`, `..` resolved). */
+const includedFiles = (src: Buffer, frames: Frame[], path: string) =>
+  includeMatches(src, frames).map((m) => posix.normalize(`${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`));
+
+/**
+ * Whether a helper file's text uses Test without loading it itself (test/generic_map_tests.jl calls
+ * `@test` and relies on the test file's `using Test`; testhelpers/StridedArrays.jl has its own `using Test:
+ * @test_throws`): a program that loads such a file starts with `using Test`.
+ */
+export const helperNeedsTest = (text: string): boolean => TEST_USE.test(text) && !/^\s*(?:using|import)\s+Test\b/m.test(text);
+
+/**
+ * Without the tree's files at hand, whether a helper file needs Test is guessed from its path: the files
+ * of `testhelpers/` don't (the only one that uses Test loads it), any other may.
+ */
+const guessNeedsTest = (file: string) => !file.includes("testhelpers/");
+
 /** The literal includes before the test, in any of its frames. */
 const includeMatches = (src: Buffer, frames: Frame[]) =>
   before(frames)
@@ -359,19 +378,35 @@ const WHOLE_USING = /^\s*using\s+[^:]*$/;
 /**
  * Of a whole package's `using` (`using Random`, `using Random, LinearAlgebra`), the packages to keep: those
  * that export a name of `wanted`, and those whose exports aren't known (`exports` lacks them: they didn't
- * load, or are a helper file's `.Main.X`), and Test. Null for every other form, which is kept as written: `using M: x`
+ * load, or are a helper file's `.Main.X`); never Test, which the program's first line brings when the
+ * program uses it (`usesTest`). Null for every other form, which is kept as written: `using M: x`
  * and `import M` bind only names the file defines, which are picked as setup.
  */
 export const keptPackages = (text: string, mods: string[], wanted: Set<string>, exports: Exports): string[] | null => {
   if (!WHOLE_USING.test(text) || mods.length === 0) return null;
   return mods.filter((m) => {
-    // Test's macros are left out of the reader's names (a test is a statement of its own), so its
-    // exports can't say whether a setup's macro (`@testintersect`, which writes `@test`) needs it.
-    if (m === "Test") return true;
+    if (m === "Test") return false;
     const names = exports.get(m);
     return names === undefined || [...wanted].some((n) => names.has(n));
   });
 };
+
+/**
+ * A call of one of Test's macros (`@test`, `@test_throws`, `@testset`, `@inferred`: what a setup's own
+ * macro writes, `@testintersect`'s `@test`), or Test named (`Test.GenericString`, a module's `using ..Test`).
+ */
+const TEST_USE = /(?<![\w.])@(?:test(?:_\w+|set)?|inferred)\b|(?:^|[^\w.]|\.\.)Test\b/m;
+
+/**
+ * Whether a program uses Test (#2551): it reads one of Test's exports (`testNames`, the reader's: the
+ * macros aren't among them, a test being a statement of its own), or its text (`body`: the setup, the
+ * frames and the last lines) calls one of Test's macros or names Test (`TEST_USE`). Only then does it
+ * start with `using Test`: the file's own `using Test` line says nothing of one program, and Verne runs
+ * no stdlib package yet (#120), so a program that kept it for nothing was refused at its first line.
+ * A program that loads a helper file using Test without loading it (test/generic_map_tests.jl) starts
+ * with it too (`helperNeedsTest`).
+ */
+export const usesTest = (testNames: Set<string>, body: string): boolean => testNames.size > 0 || TEST_USE.test(body);
 
 /**
  * The `using`/`import` lines before the test, in any of its frames, but those picked as setup and those
@@ -477,7 +512,14 @@ export function header(id: string, kind: string, source: string): string {
  * `exports`, the names each package exports, keeps only the `using` lines of packages that export a name
  * the program reads; without it, every `using` of the file before the test is kept.
  */
-export function extract(shape: FileShape, src: Buffer, source: string, tree?: string, exports?: Exports): Extracted[] {
+export function extract(
+  shape: FileShape,
+  src: Buffer,
+  source: string,
+  tree?: string,
+  exports?: Exports,
+  includedNeedsTest: (file: string) => boolean = guessNeedsTest,
+): Extracted[] {
   const out: Extracted[] = [];
   const perLine = new Map<number, number>();
   const idOf = (line: number) => {
@@ -606,6 +648,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
       );
       const wanted = new Set([...ext, ...macros].filter((n) => !bySetup.has(n)));
       const pkgs = usings(src, frames, setup, helperModules, wanted, exports);
+      const test = usesTest(testNames, text) ? ["using Test"] : [];
       if (!readsHelper && [...ext].every((n) => testNames.has(n))) {
         need = "Test";
         prelude = ["using Test"];
@@ -613,8 +656,8 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
         const loads = tree === undefined ? [] : includes(src, frames, shape.path, tree);
         if (loads.length === 0) return { ...base, skip: "include", setup };
         need = "included";
-        // A helper file may use Test's macros itself (testhelpers/StridedArrays.jl does), so Test comes first.
-        prelude = ["using Test", ...loads, ...pkgs];
+        const helpersTest = test.length === 0 && includedFiles(src, frames, shape.path).some(includedNeedsTest) ? ["using Test"] : [];
+        prelude = [...test, ...helpersTest, ...loads, ...pkgs];
       } else if (
         pkgs.length > 0 ||
         [...ext].every((n) => bySetup.has(n) || testNames.has(n)) ||
@@ -623,7 +666,7 @@ export function extract(shape: FileShape, src: Buffer, source: string, tree?: st
         (exports !== undefined && usings(src, frames, setup, helperModules, wanted).length > 0)
       ) {
         need = "package";
-        prelude = testNames.size > 0 ? ["using Test", ...pkgs] : pkgs;
+        prelude = [...test, ...pkgs];
       } else {
         return { ...base, skip: "unresolved", setup };
       }
