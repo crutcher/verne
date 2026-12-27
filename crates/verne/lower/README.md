@@ -469,7 +469,7 @@ Calls with keywords (#2046, option B): `eval` builds and interns the keywords' N
 
 A first worked use of the theorems above, from a program's bytes to what the binary does
 (`docs/design/proofs-about-programs.md`). `greater`: for every `Int64` in Main's `n`, `run_one` of
-`n + 1 > n` goes on with `true`, or `false` at `typemax(Int64)`, and leaves a process matching
+`n < n + 1` goes on with `true`, or `false` at `typemax(Int64)`, and leaves a process matching
 `eval`'s state, so nothing is printed. The front end and `eval` compute in the kernel (`eval-is`),
 one `grind` gives the Int64 fact (`succ-less`), and `stmt-runs` carries it to `run_one`. Lexing in
 the kernel opens `util/unicode`'s grapheme table, so `lower` names that crate directly.
@@ -477,7 +477,7 @@ the kernel opens `util/unicode`'s grapheme table, so `lower` names that crate di
 `proofs/Stable.antt` (#2112) states type stability semantically, as Jules's Def. 4.4(1) would be with
 a sound inference: `Stable In P x R`, every run of `x` on an input of kind `In` that goes on gives a
 value `R` accepts. `same-run` shows two "every fuel past `k`" claims name one value, so `stable-of`
-turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `n > 0 && n`
+turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `0 < n && n`
 stable for neither `Int64` nor `Bool`, from its runs at `n = 5` and `n = 0`.
 
 ### A type checker over M4 (`proofs/Check.antt`, #2127)
@@ -508,7 +508,7 @@ by induction on the nesting: from a state whose globals `g` types (`Typed`), `ev
 a value of type `t` and a state `g` still types, or throws, but never `StackOverflowError`. That last part
 is what `chk-stable` needs: `stmt-runs` claims nothing of a run that overflows. `chk-stable` makes every
 accepted statement `Stable` for its type; `greater-stable-chk` re-derives `Stable.greater-stable` from it,
-and `and-refused` shows the checker refuses `n > 0 && n`.
+and `and-refused` shows the checker refuses `0 < n && n`.
 
 Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
 `global n::Int64` declares it (Julia infers `Any` for an undeclared global); inside a statement, `x = e` is
