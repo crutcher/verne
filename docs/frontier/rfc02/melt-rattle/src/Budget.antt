@@ -1,0 +1,129 @@
+-- If every jump costs a move or more, one more block than there are
+-- moves left suffices. This lets the loop carry just one runtime budget.
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌, ◌<◌, ◌+◌, ◌-◌
+from native.Bool use leb, leb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, true, false
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, ◌∙◌, ap, refl, subst
+from ops use calc
+from machine.Core use shortcut
+from melted.Tree use Regs, setN, setV, value, build
+from melted.Residual use Body, Program, Block, Jump, Stop, leave, jump, down, arith, scan, unnum,
+  walk, exec, stay, onward, then, pick, numeral
+
+abbrev pub positive : Body → Type 0
+positive leave = Unit {0}
+positive (jump k d ns vs) = 0 < k
+positive (down a r x y) = positive x × positive y
+positive (arith r op a b t) = positive t
+positive (scan r op e t) = positive t
+positive (unnum a r t) = positive t
+positive _ = ⊥
+
+abbrev pub Strict : Program → Type 0
+Strict [] = Unit {0}
+Strict (b ∷ p) = positive b.body × Strict p
+
+at : (p : Program) → Strict p → (i : ℕ) (b : Block) → get_elem? p i ≡ some b → positive b.body
+at [] h i b e = absurd cc
+at (b ∷ p) h zero d e = subst (λ b. positive b.body) (let q : b ≡ d = cc in q) h.0
+at (b ∷ p) h (suc i) d e = at p h.1 i d e
+
+abbrev Good : Option Jump → Type 0
+Good none = Unit {0}
+Good (some j) = 0 < j.moves
+
+bind : {A : Type 0} (o : Option A) (f : A → Option Jump) → ((x : A) → Good (f x)) → Good (then o f)
+bind none f h = tt
+bind (some x) f h = h x
+
+progress : (b : Body) → positive b → (n : ℕ) (s : Regs) → Good (walk n b s)
+progress leave h n s = tt
+progress (jump k d ns vs) h n s = h
+progress (down a r x y) h n s = elim (s.n a) as (λ z. Good (pick z (walk n x s) (λ m. walk n y (setN s r m)))) [
+  zero ↦ progress x h.0 n s | suc m ↦ progress y h.1 n (setN s r m) ]
+progress (arith r op a b t) h n s = bind (calc op (value s a) (value s b))
+  (λ x. walk n t (setN s r x)) (λ x. progress t h n (setN s r x))
+progress (scan r op e t) h n s = bind (shortcut op (build s e))
+  (λ x. walk n t (setV s r x)) (λ x. progress t h n (setV s r x))
+progress (unnum a r t) h n s = bind (numeral (s.v a))
+  (λ x. walk n t (setN s r x)) (λ x. progress t h n (setN s r x))
+progress _ h n s = absurd h
+
+-- One unfolding, with the decision available as a parameter.
+abbrev pub after : Program → ℕ → ℕ → Stop → Option Jump → Stop
+after p g n z o = elim o [ none ↦ z
+  | some j ↦ cond (leb j.moves n)
+    (elim (get_elem? p j.block) [ none ↦ z | some d ↦ onward j.moves (exec p g (n - j.moves) d j.regs) ]) z ]
+
+mod _ (p : Program) (ok : Strict p) where
+  pub stable : (g f n : ℕ) → n < g → n < f → (b : Block) → positive b.body → (s : Regs) →
+      exec p g n b s ≡ exec p f n b s
+  stable zero f n hg hf b h s = absurd omega
+  stable (suc g) zero n hg hf b h s = absurd omega
+  stable (suc g) (suc f) n hg hf b h s = same (stable g f) (walk n b.body s) (progress b.body h n s)
+    where
+      z : Stop
+      z = stay b s
+      same : ((m : ℕ) → m < g → m < f → (d : Block) → positive d.body → (r : Regs) → exec p g m d r ≡ exec p f m d r) → (t : Option Jump) → Good t → after p g n z t ≡ after p f n z t
+      same ih none good = refl
+      same ih (some j) good = dest (get_elem? p j.block) refl
+        where
+          dest : (o : Option Block) → get_elem? p j.block ≡ o →
+            cond (leb j.moves n) (elim o [ none ↦ z | some d ↦ onward j.moves (exec p g (n - j.moves) d j.regs) ]) z ≡
+            cond (leb j.moves n) (elim o [ none ↦ z | some d ↦ onward j.moves (exec p f (n - j.moves) d j.regs) ]) z
+          dest none e = refl
+          dest (some d) e = take (leb j.moves n) refl
+            where
+              take : (yes : Bool) → leb j.moves n ≡ yes →
+                cond yes (onward j.moves (exec p g (n - j.moves) d j.regs)) z ≡
+                cond yes (onward j.moves (exec p f (n - j.moves) d j.regs)) z
+              take false a = refl
+              take true a =
+                let paid = (leb-eq-true_iff j.moves n).0 a in
+                let pos : 0 < j.moves = good in
+                ap (onward j.moves) (ih (n - j.moves) omega omega d (at p ok j.block d e) j.regs)
+
+-- Prefix count plus what remains. 'spent' needs no machine register.
+abbrev pub charged : Program → ℕ → ℕ → Block → Regs → Stop
+charged p total n b s = onward (total - n) (exec p (suc n) n b s)
+
+abbrev pub saved : ℕ → Block → Regs → Stop
+saved m b r = record { moves = m; state = build r b.state }
+
+abbrev pub hop : ℕ → ℕ → Regs → Option Jump
+hop k j t = some (record { moves = k; block = j; regs = t })
+
+pub pay-hop : (p : Program) → Strict p → (total n : ℕ) → n ≤ total →
+    (b : Block) (s : Regs) (k j : ℕ) (d : Block) (t : Regs) →
+    0 < k → get_elem? p j ≡ some d →
+    onward (total - n) (after p n n (stay b s) (hop k j t)) ≡ cond (leb k n) (charged p total (n - k) d t) (saved (total - n) b s)
+pay-hop p ok total n enough b s k j d t pos e =
+  ap (λ o. onward (total - n) (cond (leb k n)
+    (elim o [ none ↦ stay b s | some y ↦ onward k (exec p n (n - k) y t) ]) (stay b s))) e ∙
+  pay (leb k n) refl
+  where
+    pay : (c : Bool) → leb k n ≡ c →
+        onward (total - n) (cond c (onward k (exec p n (n - k) d t)) (stay b s)) ≡
+        cond c (charged p total (n - k) d t) (saved (total - n) b s)
+    pay false a = ap (λ m. saved m b s) (let q : total - n + 0 ≡ total - n = omega in q)
+    pay true a =
+      let paid = (leb-eq-true_iff k n).0 a in
+      let z = exec p n (n - k) d t in
+      let sum : total - n + (k + z.moves) ≡ total - (n - k) + z.moves = omega in
+      ap (λ m. record { moves = m; state = z.state }) sum ∙
+      ap (onward (total - (n - k))) (stable p ok n (suc (n - k)) (n - k) omega omega d (at p ok j d e) t)
+
+pub done : (p : Program) (total n : ℕ) (b : Block) (s : Regs) → walk n b.body s ≡ none →
+    charged p total n b s ≡ saved (total - n) b s
+done p total n b s w =
+  ap (λ x. onward (total - n) (after p n n (stay b s) x)) w ∙
+  ap (λ m. saved m b s) (let q : total - n + 0 ≡ total - n = omega in q)
+
+pub start : (p : Program) (n : ℕ) (b : Block) (s : Regs) →
+    charged p n n b s ≡ exec p (suc n) n b s
+start p n b s =
+  let z = exec p (suc n) n b s in
+  ap (λ m. record { moves = m; state = z.state }) (let q : n - n + z.moves ≡ z.moves = omega in q)
