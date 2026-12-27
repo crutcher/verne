@@ -791,6 +791,13 @@ decision, if it is kept, or else to the gaps, with its issue.
   false`, `jl_first`). Validation's errors (`valid_first`: an `&` anywhere, a `const` or such a form in a
   function) come first, in tree order, then desugaring's. The conformance programs `module_in_function.jl`,
   `module_in_block.jl`, `struct_in_function.jl` and `module_in_function_order.jl` agree with Julia 1.14.
+- **Named jumps** (#962): desugaring makes `break name` or `continue name` (a name other than `_`)
+  `label_jump`, and `label_first` reports it after validation's and desugaring's errors as 1.14's lowering
+  error `bad_label`: inside a loop, lexically (through a function's or a closure's body, and a `while`'s
+  condition), that no `@label name` encloses it; outside any, the loop's lack. Verne has no `@label`
+  yet, so every named jump is that error, as it is in 1.14 without one. The conformance programs
+  `labelled_break_name.jl`, `labelled_continue_name.jl` and `labelled_break_outside.jl` agree with Julia
+  1.14, and the scope oracle reads by 1.14's grammar (`set_syntax_version`), as `julia FILE` does.
 - **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every syntax error
   of its statement but validation's earlier ones (a `const` or a top-level-only form in a function before
   it, #2353), as JuliaLowering does; a call whose keyword names repeat is marked
