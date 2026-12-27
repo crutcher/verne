@@ -104,7 +104,19 @@ and evaluation sees ordinary methods. The names follow rc1's, so that printing a
     call: `isdefined`/`getfield` of a `NamedTuple` by name, `Base.diff_names`, `isempty` of a tuple,
     `Base.kwerr` (a `MethodError` through `Core.kwcall`, as #2046 reports it), the keyword `TypeError`'s
     text, and `UndefKeywordError`.
-- **d. `kws...`**, once `Base.pairs` of a `NamedTuple` and `Base.structdiff` exist.
+- **d. `kws...`**, in parts.
+  - **d1. Defined** (done): a rest keyword, last among the keywords, is the body method's parameter after the
+    named keywords (`kwd_rest`, `with_rest`). The plain methods bind it to `Base.pairs(Core.NamedTuple())`; a
+    sorter binds it to `Base.pairs(Base.structdiff(#kws#, NamedTuple{(:k, …)}))` (`Base.pairs(#kws#)` with no
+    named keyword) and makes no `Base.kwerr` check, as rc1's do. Departure: rc1 types the body's parameter
+    `Base.pairs(Core.NamedTuple)`; it is untyped here, as `#kws#` is. A call of such a method is refused at
+    `Core.NamedTuple()` or `Base.pairs` until `Base.Pairs` exists (#2045, after #2041 and #2043); the
+    definition runs.
+  - **d2.** Keyword methods in a user module, whose body's name `#f#kw_body#N` isn't an identifier (R1510).
+  - **d3.** Splats at a call, `f(x; kw...)`: rc1 merges the groups left to right into one `NamedTuple`
+    (`Core.NamedTuple()` first when a splat comes first, `Base.merge` for each later group), and with no
+    named keyword calls `f(x)` plainly when it is empty (`Base.isempty`). Needs `Base.merge` of two
+    `NamedTuple`s; of a `Base.Pairs` (a forwarded `kws...`), #2045.
 
 Printing a keyword method's keywords (`g(x; k)` in `methods` and in a `MethodError`'s candidates) needs
 the body method's argument names, and comes after c.
