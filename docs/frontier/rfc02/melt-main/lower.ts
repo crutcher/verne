@@ -1,6 +1,7 @@
-// Decode just the grammar used by these two displays. Operators are
+// Decode just the grammar used by these displays. Operators are
 // values in SSA cells. A call carries no hint about its arithmetic.
 import { read } from "./stage"
+import { ir } from "./controls"
 
 export type Instruction = {term: string, reads: number[], global?: number, branch?: number, returns?: boolean}
 export type Method = {id: string, source: string, display: string, name: number, slots: number,
@@ -9,16 +10,16 @@ export const list = (xs: string[]) => xs.length ? "[ " + xs.join(", ") + " ]" : 
 
 export function lower(file: string): Method {
     const source = read(import.meta.dir + "/" + file + ".jl")
-    const exe = process.env.LOWER ?? process.env.EVAL_WORK + "/lower"
-    const driver = Bun.spawnSync([exe], {stdin: Buffer.from("ir " + Buffer.from(source).toString("hex") + "\n")})
-    const hex = driver.stdout.toString().trim()
-    if (!driver.success || !/^(?:[a-f0-9A-F]{2})+$/.test(hex)) throw Error("lower failed on " + file)
-    const display = Buffer.from(hex,"hex").toString()
+    const display = ir(source)
     const [top, body, extra] = display.trimEnd().split("\nbody\n")
     const fn = top.match(/\ndefine_method ([a-z])\(Core.Any\) body #0\n/)
     if (!fn || !body || extra !== undefined) throw Error("Expected one unary method")
+    return decode(file,source,display,body,fn[1],2,0)
+}
+
+export function decode(file:string, source:string, display:string, body:string, name:string, nargs:number, site:number): Method {
     const [names, ...lines] = body.split("\n")
-    if (!/^slots #self#,[a-z](,[a-z])*$/.test(names)) throw Error("Unexpected slots")
+    if (!/^slots #self#,[a-z]+(,[a-z]*)*$/.test(names)) throw Error("Unexpected slots")
     const slots = names.slice(6).split(",")
     const code = lines.map((line, i): Instruction => {
         const reads: number[] = []
@@ -30,15 +31,21 @@ export function lower(file: string): Method {
                 reads.push((slot ? 0 : slots.length) + j - 1)
                 return "(ir." + (slot ? "slot " : "ssa ") + j + ")"
             }
+            if (token === "nothing") return "(ir.literal nothing)"
             const word = /^Int64\(0x([\da-f]+)\)$/.exec(token)
             if (word) return "(ir.literal (int " + BigInt("0x"+word[1]) + "))"
             throw Error("Unsupported operand " + token)
         }
         let m
-        if ((m = /^Main\.([+<-])$/.exec(line))) {
+        if ((m = /^Main\.([+<f-])$/.exec(line))) {
             const global = m[1].charCodeAt(0)
             return {reads, global, term: `ir.atom (ir.global ir.main [ ${global} ])`}
         }
+        if ((m = /^(Base|Core)\.(iterate|===|!|getfield|getindex)\((.*)\)$/.exec(line))) {
+            const callee = `(ir.global ir.${m[1].toLowerCase()} ${list([...Buffer.from(m[2])].map(String))})`
+            return {reads, term: "ir.call " + list([callee,...m[3].split(", ").map(operand)])}
+        }
+        if ((m = /^(%\d+)\((%\d+)\)$/.exec(line))) return {reads,term:"ir.call "+list(m.slice(1).map(operand))}
         if ((m = /^(%\d+)\((.+), (.+)\)$/.exec(line))) {
             return {reads, term: "ir.call " + list(m.slice(1).map(operand))}
         }
@@ -55,11 +62,11 @@ export function lower(file: string): Method {
         return {reads,term:"ir.atom " + operand(line)}
     })
     // Show prints slot names and statements. Supply the three hidden
-    // fields for a non-variadic unary definition at byte zero.
+    // fields for a non-variadic definition at the supplied source location.
     const definition = `abbrev pub method : ir.CodeInfo
 method = record {
   code = ${list(code.map(s => s.term))};
   slotnames = ${list(slots.map(s => list([...Buffer.from(s)].map(String))))};
-  nargs = 2; isva = false; site = some 0 }`
-    return {id:file, source, display, name:fn[1].charCodeAt(0), slots:slots.length, code, definition}
+  nargs = ${nargs}; isva = false; site = some ${site} }`
+    return {id:file, source, display, name:name.charCodeAt(0), slots:slots.length, code, definition}
 }

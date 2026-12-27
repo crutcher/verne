@@ -5,7 +5,7 @@ import { dirname, resolve } from "node:path"
 import { declarations, types } from "../fast-paths/types"
 
 const here = import.meta.dir
-const project = resolve(here, "../../../..")
+const project = process.env.SOURCE ?? process.env.EVAL_WORK + "/main"
 export const read = (path: string) => readFileSync(path, "utf8")
 export function write(path: string, content: string) {
     mkdirSync(dirname(path), {recursive: true})
@@ -60,8 +60,8 @@ export function stage() {
     mount("terms", resolve(here, "../one-evaluator/terms/src"))
     mount("melted", resolve(here, "../melt-proof/src"))
     const src = mounts.Rattle + "/src/"
-    const crates = ["rattle/facts","rattle/show","math/nat","util/utf8","util/unicode","util/normalize",
-        ...["semantics","base","lexer","syntax","ast","types","ir","dispatch","eval"].map(x => "verne/" + x)]
+    const crates = ["rattle/facts","rattle/show","math/nat","math/bigint","math/bigfloat","util/numtext","util/utf8","util/unicode","util/normalize",
+        ...["semantics","base","lexer","syntax","ast","types","ir","dispatch","xir","eval"].map(x => "verne/" + x)]
     mods(src + "Lib", ["core","std", ...crates.map(x => x.split("/")[1])])
     for (const [name, children] of [["core",["Numbers","Lemmas","Sequences","Unsafe"]], ["std",["System"]]] as const) {
         mods(src + name, ["specs"])
@@ -74,18 +74,27 @@ export function stage() {
     }
     const wanted: typeof types = {
         ...types, semantics: {lib: "Limits"}, normalize: {tables:"*"},
+        dispatch: {lib: "Dispatched Hit Cache SLOTS"},
+        bigint: {lib:"Division"}, bigfloat: {lib:"Mode Class"}, numtext: {lib:"ParseError IntError FloatError WriteError"},
         types: {...types.types, build_ids: "MODULE_BASE MODULE_CORE MODULE_MAIN",
+            genv: "Opened", gspecific: "Side PSide PList Shape TupView", named: "Named",
             gstore: "GArg GNode Check Rewrite", templates: "Instance", structs: "Var", gsets: "Put Verdict", gunion: "Up Key", gsettle: "Settle"},
         eval: {...types.eval, base_names: "*"},
     }
     for (const path of crates) {
         const name = path.split("/")[1], base = project + "/crates/" + path, items = wanted[name]
         mods(src + name, items ? ["types","specs"] : ["specs"])
-        if (items) write(src + name + "/types.antt",
-            declarations(name, base, items) + (name === "types" ? typeName(base) : name === "syntax" ? literal : ""))
+        if (items) {
+            const baseTypes = declarations(name, base, items)
+            write(src + name + "/types.antt", supplement(name, base, baseTypes))
+        }
         const dest = src + name + "/specs/"
         for (const f of readdirSync(base + "/specs")) copyModule(base + "/specs/" + f, dest + f)
         if (existsSync(base + "/lemmas")) copyModule(base + "/lemmas", dest + "Lemmas")
+        if (name === "eval") {
+            const head = dest + "Lemmas/Machine.antt"
+            write(head, "pub mod Budget\npub mod BudgetProof\n" + read(head))
+        }
     }
     write(dir + "/antt-project.json", JSON.stringify({name:"sample", mounts, "native-extensions":["nat","char","string"]}))
     return dir
@@ -93,9 +102,11 @@ export function stage() {
 
 export function antt(dir: string, command: string, ...args: string[]) {
     const exe = process.env.ANTT ?? "antt"
-    const run = Bun.spawnSync([exe,command,"-j","1","--process-memory","8GiB",...args],
+    const start = performance.now()
+    const run = Bun.spawnSync(["timeout","595",exe,command,"-j","1","--process-memory","12GiB",...args],
         {cwd:dir, maxBuffer: 32 * 1024 * 1024})
     const log = run.stderr.toString(), out = run.stdout.toString()
+    console.log(command, args.join(" "), ((performance.now()-start)/1000).toFixed(3)+" s")
     write(dir + "/" + command + ".log", log)
     if (!run.success) {
         write(dir + "/" + command + ".out", out)
@@ -116,3 +127,27 @@ export function index(dir: string) {
     const files = readdirSync(dir+"/src").filter(f => f !== "Lib.antt" && f.endsWith(".antt"))
     mods(dir+"/src/Lib",files.map(f => f.slice(0,-5)))
 }
+
+// Supply the four declarations outside the table reader's grammar.
+function supplement(name: string, base: string, text: string) {
+    if (name === "types") return text + typeName(base)
+    if (name === "syntax") return text + literal
+    if (name === "numtext") {
+        const limit = read(base+"/src/lib.rt").match(/pub const PAD_LIMIT: u64 = (\d+);/)![1]
+        return text + "\nabbrev pub PAD_LIMIT : ℕ\nPAD_LIMIT = " + limit + "\n"
+    }
+    if (name === "dispatch") {
+        const fields = read(base+"/src/lib.rt").match(/pub struct Entry \{([^}]+)\}/)![1]
+        if (fields.replace(/\s+/g,"") !== "pubsig:TyRef,pubmethod:u32,pubmin:u64,pubmax:Option<u64>,")
+            throw Error("Unexpected dispatch entry")
+        return "from Rattle.base.specs use TyRef\n" + text + entry
+    }
+    return text
+}
+const entry = `
+pub record Entry : Type 0 where
+  pub sig : TyRef
+  pub method : ℕ
+  pub min : ℕ
+  pub max : Option ℕ
+`

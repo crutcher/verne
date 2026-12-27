@@ -78,10 +78,14 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌, ◌≤◌, ◌-◌
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr
-from std.Option use some
-from std.Path use ◌≡◌, refl
-from Rattle.eval.specs.EvalIr use Suspended, s_listen
-from sample.Listener use resume
+from std.Option use some, none
+from std.Path use ◌≡◌, refl, sym, subst
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.EvalIr use Pending, Suspended, State, s_listen_with
+from Rattle.eval.specs.Foreign use Answer
+from Rattle.eval.specs.Lemmas.Machine.Budget use Row, Silent, Sound, listen
+from Rattle.eval.specs.Lemmas.Machine.BudgetProof use budget, silent-prefix
+use sample.Listener as L
 use Rattle.base.specs.Int64 as signed
 from machine.Core use num, pair
 from melted.Tree use Regs, nth
@@ -133,20 +137,46 @@ exact c cs x f g n l =
     z.moves (start c x) f z.state h.1 l)
 
 pub sameListener : (c : Context) (cs : List Suspended) (x f g n : ℕ) →
-    let z = result c x f g n in live z.state ≡ true →
-    s_listen (n - z.moves) c.limit c.top (some [ M.method ]) (decode c ${m.name} cs ${m.slots} z.state) ≡
-    s_listen n c.limit c.top (some [ M.method ]) (restore c ${m.name} cs (view (start c x)) f)
-sameListener c cs x f g n l =
+    let z = result c x f g n in live z.state ≡ true → (S : Type 0) (fa : Answer S) (s : S) →
+    s_listen_with fa n c.limit c.top (some [ M.method ]) (restore c ${m.name} cs (view (start c x)) f) s ≡
+    s_listen_with fa (n - z.moves) c.limit c.top (some [ M.method ]) (decode c ${m.name} cs ${m.slots} z.state) s
+sameListener c cs x f g n l S fa s =
   let z = result c x f g n in
   let h = exact c cs x f g n l in
-  resume c.limit c.top (some [ M.method ]) z.moves n
-    (restore c ${m.name} cs (view (start c x)) f) (decode c ${m.name} cs ${m.slots} z.state) h.0 h.1
+  silent-prefix c.limit c.top (some [ M.method ]) fa z.moves n
+    (restore c ${m.name} cs (view (start c x)) f) (decode c ${m.name} cs ${m.slots} z.state) s h.0 h.1
+
+-- Run the graph only on a recognised entry. g bounds graph work.
+-- n caps the proposed hit. Budget.fits may still reject it.
+mod _ (lim : ℕ) (ci : CodeInfo) (g n : ℕ) where
+  abbrev pub offer : (st : State) → L.Offer lim ci (some [ M.method ]) st
+  offer st = L.bind (L.matchEntry lim ci ${m.name} ${m.slots-2} ${m.code.length} st) (λ a.
+    let c = L.context lim ci st a.0 in
+    let z = result c a.1 st.fuel g n in
+    let t = decode c ${m.name} st.callers ${m.slots} z.state in
+    L.bind (L.holds (live z.state)) (λ l.
+      some (z.moves, t, subst (λ u. Silent lim ci (some [ M.method ]) z.moves u t) (sym a.2)
+        (exact c st.callers a.1 st.fuel g n l).1)))
+
+  abbrev pub shortcut : Row
+  shortcut = L.row lim ci (some [ M.method ]) offer
+
+  pub pendingMiss : (st : State) (p : Pending) → shortcut (record st { pending = some p }) ≡ none
+  pendingMiss st p = refl
+
+  pub sound : Sound lim ci (some [ M.method ]) shortcut
+  sound = L.sound lim ci (some [ M.method ]) offer
+
+  pub repeated : (S : Type 0) (fa : Answer S) (turns : ℕ) (st : State) (s : S) →
+      listen lim ci (some [ M.method ]) shortcut fa turns st s ≡
+      s_listen_with fa turns lim ci (some [ M.method ]) st s
+  repeated = budget lim ci (some [ M.method ]) shortcut sound
 `
     const path = "src/"+mod+"Link.antt"
     write(dir+"/"+path,text)
     index(dir)
     antt(dir,"check",path)
-    console.log(mod, "prefix checked")
+    console.log(mod, "prefix and Budget.Sound checked")
 }
 
 export function foundation(dir: string) {

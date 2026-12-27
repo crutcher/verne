@@ -1,22 +1,11 @@
-// The proof experiment's separate compiler is a command line program.
-// Expose its private register and printer in a scratch TypeScript copy.
-// Only its example driver needs Julia images. Keep the compiler unchanged.
-import { resolve } from "node:path"
+// Reuse the checker emitter for the two compact reference graphs.
+import { compile, print, parameter } from "./emit"
 import { loadCode, zero, pair, num, type V } from "../melt/values"
-import { antt, index, read, write } from "./stage"
+import { antt, index, write } from "./stage"
 import { type Method, list, lower } from "./lower"
 import { project } from "./inspect"
 import { prove } from "./prove"
 import { foundation, link } from "./link"
-
-async function emitter(dir: string) {
-    const original = resolve(import.meta.dir,"../melt-proof")
-    const text = read(original+"/emit.ts").split("if (import.meta.main) {")[0]
-        .replace(/^import .* from "\.\.\/melt\/(check|baseline|prepare)";$/gm,"")
-        .replaceAll('from "../','from "'+resolve(original,"..")+'/')
-    write(dir+"/emit.ts", text + "\nexport { Reg, print }\n")
-    return await import(dir+"/emit.ts")
-}
 
 export function input(m: Method, decl: V, x: V, f: V) {
     let stack = pair(pair(zero,pair(num(3),pair(decl,num(m.name)))),pair(num(1),x))
@@ -24,7 +13,7 @@ export function input(m: Method, decl: V, x: V, f: V) {
     return pair(f,pair(stack,num(1)))
 }
 
-type Emitted = Awaited<ReturnType<typeof emitter>>
+type Emitted = typeof import("./emit")
 type Block = ReturnType<Emitted["compile"]>["blocks"][number]
 
 // Cut any transfer to a terminal block. Exhaustion and return belong to
@@ -37,8 +26,7 @@ function cut(body: Block["body"]): Block["body"] {
 }
 
 export async function certify(dir: string, m: Method, {method,path}: {method:string,path:string}) {
-    const { Reg, compile, print } = await emitter(dir)
-    const nat = (n: number) => new Reg(true,n)
+    const nat = parameter
     const {blocks,tickets} = compile(loadCode(path).root,zero,input(m,nat(1),nat(2),nat(0)))
     if (tickets.length) throw Error("No closed calls expected")
     for (const block of blocks) block.body = cut(block.body)

@@ -12,7 +12,7 @@ const op = (name: string, a: string, b: string) => seq(fork(a,b), "(prim "+name+
 const at = (width: number, i: number) => seq("right","(access "+(width-i)+")")
 
 // Separate tuple fields and list elements only at this depth.
-function split(s: string, sep: string): string[] {
+export function split(s: string, sep: string): string[] {
     let depth = 0, start = 0
     const parts: string[] = []
     for (let i=0; i<s.length; i++) {
@@ -27,12 +27,12 @@ function split(s: string, sep: string): string[] {
     if (depth) throw Error("Unclosed parentheses")
     return [...parts, s.slice(start)]
 }
-function tuple(s: string, count: number) {
+export function tuple(s: string, count: number) {
     const fields = split(s.slice(1,-1),", ")
     if (!s.startsWith("(") || !s.endsWith(")") || fields.length !== count) throw Error("Expected tuple " + s)
     return fields
 }
-function items(s: string) {
+export function items(s: string) {
     const xs = split(s," ∷ ")
     if (xs.pop() !== "[]") throw Error("Expected list " + s)
     return xs

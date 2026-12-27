@@ -46,7 +46,7 @@ pub ${row} : (c : Context) ${after.pc ? "(cs : List ev.Suspended) " : ""}(f : �
     (move c method (${start}) ≡ ${actual}) ×
     (run 520 (go step (pair (num 0) (tree ${before.pc} (suc f) ${sl(input)} ${vs(input)}))) [] ≡
       some (${target} ${sl(output)} ${vs(output)}))
-${m.code[before.pc-1].term.startsWith("ir.call ") ? "unfolding Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw\n" : ""}${row} c ${after.pc ? "cs " : ""}f ${args.join(" ")} = (refl, fire dispatch (pair (store ${sl(input)} ${vs(input)}) (num ${before.pc})) f _ ${proof})
+${m.code[before.pc-1].term.startsWith("ir.call ") ? "unfolding Rattle.eval.specs.Ops.op_of Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.eval.specs.NamedTuples.call_full Rattle.eval.specs.NamedTuples.printed\n" : m.code[before.pc-1].global ? "unfolding Rattle.eval.specs.BaseNames.is_base_export Rattle.eval.specs.Ops.op_of\n" : ""}${row} c ${after.pc ? "cs " : ""}f ${args.join(" ")} = (refl, fire dispatch (pair (store ${sl(input)} ${vs(input)}) (num ${before.pc})) f _ ${proof})
 `
 }
 
