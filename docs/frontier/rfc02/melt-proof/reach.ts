@@ -11,9 +11,9 @@ import { fill, ended } from "../melt/baseline";
 import { samples, nested } from "../melt/samples";
 import { type Bank, run, stats } from "../melt/counter";
 import { term } from "../melt/prepare";
-import { compile, registers } from "./emit";
+import { program as compiled } from "./emit";
 
-type Compiled = ReturnType<typeof compile>;
+type Compiled = ReturnType<typeof compiled>["made"];
 type Block = Compiled["blocks"][number];
 type Regs = { n: bigint[]; v: V[] };
 const isReg = (v: any): v is { natural: boolean; i: number } => typeof v.natural === "boolean";
@@ -85,9 +85,8 @@ if (import.meta.main) {
   console.log("method\tblocks\tcalls\tmoves done\tof\tcalls up to the last move\tstops");
   for (const m of entries(process.env.STARTS!)) {
     if (wanted.length && !wanted.includes(m.name)) continue;
-    const { args, heap, below, made } = registers(m.argc);
     try {
-      const p = compile(root, quiet, fill(m.state, args, heap, below, made)), r = reach(m, p, count);
+      const p = compiled(m.name, false).made, r = reach(m, p, count);
       console.log([m.name, p.blocks.length, count, r.done, r.all, r.whole, [...r.why].map(([w, n]) => w + " " + n).join(", ")].join("\t"));
     } catch (err) { console.log(m.name + "\t" + (err as Error).message); }
   }

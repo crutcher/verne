@@ -1,0 +1,324 @@
+-- The certificate is data. Only the implication from acceptance to Checked
+-- needs a proof. Search, including the choice of fuel, stays outside.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, and-eq-true_iff
+from std.List use List, [], ◌∷◌, map
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, ◌∙◌, subst, sym
+from machine.Core use Code, V, num, Native, shortcut, atKey, putOp, textEq
+use machine.Core as C
+from melted.Tree use Tree, Word, Regs, tree, build, known, nat, any, pair
+from melted.Facts use Fact, Follows, each, same, succ, calls, ran, declines, gives
+from melted.Residual use Block, Body, Program, leave, jump, down, arith, scan, unpair, unnum, covers
+from melted.Check use Checked, Each, GoodBlock, Good, Chain, Arrives, allKeep, every, but, refill
+from melted.Reduce use Rest, join, reduce
+from melted.Sound use joined
+from melted.Theorem use arrived
+from melted.Rules use Ready, Reason, premise, compute, check, correct
+from melted.Equal use trees
+use melted.Down
+
+pub record Checker (c : Code) (q : V) : Type 1 where
+  pub Certificate : Type 0
+  pub verdict : Program → Certificate → Bool
+  pub right : (p : Program) (w : Certificate) → verdict p w ≡ true → Checked c q p
+
+abbrev pub Fs : Type 0
+Fs = List (Fact Tree)
+
+-- A scan keeps just the last two or three operands of its environment.
+-- It may have packed part of that spine into a constant.
+abbrev pub trimV : ℕ → V → V
+trimV zero v = num 0
+trimV (suc n) (C.pair a b) = C.pair (trimV n a) b
+trimV (suc n) v = v
+
+abbrev pub trim : ℕ → Tree → Tree
+trim zero a = known (num 0)
+trim (suc n) (known v) = known (trimV (suc n) v)
+trim (suc n) (pair a b) = join (trim n a) b
+trim (suc n) x = x
+
+-- A register might hide part of the spine. Work only at the pairs
+-- that the checker can see. A hidden part is left alone.
+abbrev pub narrow : Native → Tree → Tree
+narrow atKey a = trim 2 a
+narrow textEq a = trim 2 a
+narrow putOp a = trim 3 a
+narrow _ a = a
+
+-- If there are fewer than n visible pairs, trimming has no effect.
+trimmed : (s : Regs) (n : ℕ) (a : Tree) →
+    (build s (trim n a) ≡ trimV n (build s a)) ⊎ (build s (trim n a) ≡ build s a)
+trimmed s zero a = inl refl
+trimmed s (suc n) (known v) = inl refl
+trimmed s (suc n) (pair a b) = elim (trimmed s n a) [
+    inl e ↦ inl (joined s (trim n a) b ∙ ap (λ x. C.pair x (build s b)) e)
+  | inr e ↦ inr (joined s (trim n a) b ∙ ap (λ x. C.pair x (build s b)) e) ]
+trimmed s (suc n) _ = inr refl
+
+two : (op : Native) (s : Regs) (a : Tree) →
+    ((v : V) → shortcut op (trimV 2 v) ≡ shortcut op v) →
+    shortcut op (build s (trim 2 a)) ≡ shortcut op (build s a)
+two op s a h = elim (trimmed s 2 a) [
+    inl e ↦ ap (shortcut op) e ∙ h (build s a) | inr e ↦ ap (shortcut op) e ]
+
+key-trim : (v : V) → shortcut atKey (trimV 2 v) ≡ shortcut atKey v
+key-trim (C.pair (C.pair _ _) _) = refl
+key-trim _ = refl
+
+text-trim : (v : V) → shortcut textEq (trimV 2 v) ≡ shortcut textEq v
+text-trim (C.pair (C.pair _ _) _) = refl
+text-trim _ = refl
+
+put-trim : (v : V) → shortcut putOp (trimV 3 v) ≡ shortcut putOp v
+put-trim (C.pair (C.pair (C.pair _ _) _) _) = refl
+put-trim _ = refl
+
+narrowed : (op : Native) (s : Regs) (a : Tree) →
+    shortcut op (build s (narrow op a)) ≡ shortcut op (build s a)
+narrowed atKey s a = two atKey s a key-trim
+narrowed textEq s a = two textEq s a text-trim
+narrowed putOp s a = elim (trimmed s 3 a) [
+    inl e ↦ ap (shortcut putOp) e ∙ put-trim (build s a) | inr e ↦ ap (shortcut putOp) e ]
+narrowed _ s a = refl
+
+-- For a symbolic shortcut the reducer already knows the input. The
+-- certificate need not repeat it. Scan indices count from the newest fact.
+pub data Hint : Type 0 where
+  cite : Reason → Hint
+  decide : Hint
+  scanned : ℕ → Hint
+
+abbrev pub one : Fs → Fs → Fact Tree → Hint → Bool
+one ts fs f (cite w) = check ts fs f w
+one ts fs (ran op a b) decide = check ts fs (ran op a b) (compute op a)
+one ts fs (declines op a) decide = check ts fs (declines op a) (compute op a)
+one ts fs (ran op a b) (scanned i) = check ts fs (ran op (narrow op a) b) (premise i)
+one _ _ _ _ = false
+
+just : (ts fs : Fs) (f : Fact Tree) (w : Hint) → Ready ts →
+    one ts fs f w ≡ true → Follows fs (f ∷ [])
+just ts fs f (cite w) ok e = correct ts ok fs f w e
+just ts fs (ran op a b) decide ok e = correct ts ok fs (ran op a b) (compute op a) e
+just ts fs (declines op a) decide ok e = correct ts ok fs (declines op a) (compute op a) e
+just ts fs (ran op a b) (scanned i) ok e = λ s h.
+    (sym (narrowed op s a) ∙ (correct ts ok fs (ran op (narrow op a) b) (premise i) e s h).0, tt)
+just _ _ _ _ ok e = absurd cc
+
+abbrev pub justify : Fs → Fs → Fs → List Hint → Bool
+justify ts fs [] [] = true
+justify ts fs (f ∷ gs) (w ∷ ws) = one ts fs f w && justify ts fs gs ws
+justify ts fs _ _ = false
+
+justified : (ts fs gs : Fs) (ws : List Hint) → Ready ts →
+    justify ts fs gs ws ≡ true → Follows fs gs
+justified ts fs [] [] ok e s h = tt
+justified ts fs (f ∷ gs) (w ∷ ws) ok e s h =
+    let parts = (and-eq-true_iff (one ts fs f w) (justify ts fs gs ws)).0 e in
+    ((just ts fs f w ok parts.0 s h).0, justified ts fs gs ws ok parts.1 s h)
+justified ts fs _ _ ok e s h = absurd cc
+
+pub record Trace : Type 0 where
+  pub fuel : ℕ
+  pub answers : List (Option Tree)
+  pub reasons : List Hint
+
+pub record Ticket : Type 0 where
+  pub code : Code
+  pub env : Tree
+  pub value : Tree
+  pub trace : Trace
+
+-- Reject a missing or extra answer. Pass the computed state to the next
+-- run, so a stretch of k moves need only name its final state.
+abbrev pub resume : Fs → Fs → List Hint → (Tree → Bool) → Option (Tree × Rest) → Bool
+resume ts fs ws next (some (m, ([], gs))) = justify ts fs gs ws && next m
+resume _ _ _ _ _ = false
+
+abbrev pub replay : Fs → Fs → Code → Tree → Trace → (Tree → Bool) → Bool
+replay ts fs c a w next = resume ts fs w.reasons next (reduce w.fuel c a (w.answers, []))
+
+resumed : (ts fs : Fs) (ws : List Hint) (next : Tree → Bool) (x : Option (Tree × Rest)) →
+    Ready ts → resume ts fs ws next x ≡ true → (m : Tree) × Arrives fs m x × (next m ≡ true)
+resumed ts fs ws next (some (m, ([], gs))) ok e =
+    let h = (and-eq-true_iff (justify ts fs gs ws) (next m)).0 e in
+    (m, (refl, justified ts fs gs ws ok h.0), h.1)
+resumed ts fs ws next _ ok e = absurd cc
+
+replayed : (ts fs : Fs) (c : Code) (a : Tree) (w : Trace) (next : Tree → Bool) →
+    Ready ts → replay ts fs c a w next ≡ true →
+    (m : Tree) × Arrives fs m (reduce w.fuel c a (w.answers, [])) × (next m ≡ true)
+replayed ts fs c a w next = resumed ts fs w.reasons next (reduce w.fuel c a (w.answers, []))
+
+-- The bank grows only after a successful run with no premises. Tickets
+-- may refer to earlier tickets. Zero names the most recently checked one.
+abbrev pub issue : Ticket → Fact Tree
+issue t = gives t.code t.env t.value
+
+abbrev pub approve : Fs → Ticket → Bool
+approve ts t = replay ts [] t.code t.env t.trace (trees.0 t.value)
+
+approved : (ts : Fs) (t : Ticket) → Ready ts → approve ts t ≡ true → Ready (issue t ∷ ts)
+approved ts t ok e =
+    let h = replayed ts [] t.code t.env t.trace (trees.0 t.value) ok e in
+    let r = subst (λ m. Arrives [] m (reduce t.trace.fuel t.code t.env (t.trace.answers, [])))
+                  (sym (trees.1 t.value h.0 h.2)) h.1 in
+    (λ s. arrived t.code t.env t.value [] t.trace.fuel t.trace.answers r s tt, ok)
+
+-- Only branch points and jumps consume data.
+pub data Plan : Type 0 where
+  stop : Plan
+  edge : List Trace → List Hint → Plan
+  both : Plan → Plan → Plan
+
+mod _ (c : Code) (q : V) (ts : Fs) where
+  abbrev pub stretch : Fs → ℕ → Tree → List Trace → Tree → Bool
+  stretch fs zero b [] a = trees.0 a b
+  stretch fs (suc k) b (w ∷ ws) a = replay ts fs c (join (known q) a) w (stretch fs k b ws)
+  stretch _ _ _ _ _ = false
+
+  stretched : (fs : Fs) (k : ℕ) (b : Tree) (ws : List Trace) (a : Tree) →
+      Ready ts → stretch fs k b ws a ≡ true → Chain c q fs k a b
+  stretched fs zero b [] a ok e = trees.1 a b e
+  stretched fs (suc k) b (w ∷ ws) a ok e =
+      let h = replayed ts fs c (join (known q) a) w (stretch fs k b ws) ok e in
+      (h.0, record { fuel = w.fuel; answers = w.answers; runs = h.1 }, stretched fs k b ws h.0 ok h.2)
+  stretched _ _ _ _ _ ok e = absurd cc
+
+  abbrev pub land : Tree → Fs → ℕ → List Word → List Tree → Plan → Option Block → Bool
+  land a fs k ns vs (edge ws hs) (some d) =
+      stretch fs k (refill ns vs d.state) ws a && justify ts fs (map (each (refill ns vs)) d.facts) hs
+  land _ _ _ _ _ _ _ = false
+
+  landed : (a : Tree) (fs : Fs) (k : ℕ) (ns : List Word) (vs : List Tree) (w : Plan) (x : Option Block) →
+      Ready ts → land a fs k ns vs w x ≡ true →
+      (d : Block) × (x ≡ some d) × Chain c q fs k a (refill ns vs d.state) ×
+      Follows fs (map (each (refill ns vs)) d.facts)
+  landed a fs k ns vs (edge ws hs) (some d) ok e =
+      let b = refill ns vs d.state in
+      let gs = map (each (refill ns vs)) d.facts in
+      let h = (and-eq-true_iff (stretch fs k b ws a) (justify ts fs gs hs)).0 e in
+      (d, refl, stretched fs k b ws a ok h.0, justified ts fs gs hs ok h.1)
+  landed _ _ _ _ _ _ _ ok e = absurd cc
+
+  -- Extend the premises exactly at the points where Good extends them.
+  -- The freshness tests inspect the old premises and the old state.
+  mod _ (p : Program) (a : Tree) where
+    abbrev pub lines : Fs → Body → Plan → Bool
+    lines fs leave stop = true
+    lines fs (jump k j ns vs) w = land a fs k ns vs w (get_elem? p j)
+    lines fs (down x r t u) (both v w) =
+        lines (same (nat x) (known (num 0)) ∷ fs) t v &&
+        (allKeep (but r) every (nat x ∷ a ∷ []) fs && lines (succ (nat r) (nat x) ∷ fs) u w)
+    lines fs (arith r op x y t) w =
+        allKeep (but r) every (tree x ∷ tree y ∷ a ∷ []) fs &&
+        lines (calls op (tree x) (tree y) (nat r) ∷ fs) t w
+    lines fs (scan r op e t) w =
+        allKeep every (but r) (e ∷ a ∷ []) fs && lines (ran op e (any r) ∷ fs) t w
+    lines fs (unpair x l r t) w =
+        not (eqb l r) && (allKeep every (λ i. cond (but l i) (but r i) false) (any x ∷ a ∷ []) fs &&
+        lines (same (any x) (pair (any l) (any r)) ∷ fs) t w)
+    lines fs (unnum x r t) w =
+        allKeep (but r) every (any x ∷ a ∷ []) fs && lines (same (any x) (nat r) ∷ fs) t w
+    lines fs (covers k t u) (both v w) = lines fs t v && lines fs u w
+    lines _ _ _ = false
+
+    checked-lines : (fs : Fs) (b : Body) (w : Plan) → Ready ts →
+        lines fs b w ≡ true → Good c q p a fs b
+    checked-lines fs leave stop ok h = tt
+    checked-lines fs (jump k j ns vs) w ok h = landed a fs k ns vs w (get_elem? p j) ok h
+    checked-lines fs (down x r t u) (both v w) ok h =
+        let zs = same (nat x) (known (num 0)) ∷ fs in
+        let ss = succ (nat r) (nat x) ∷ fs in
+        let fresh = allKeep (but r) every (nat x ∷ a ∷ []) fs in
+        let g = (and-eq-true_iff (lines zs t v) (fresh && lines ss u w)).0 h in
+        let f = (and-eq-true_iff fresh (lines ss u w)).0 g.1 in
+        (checked-lines zs t v ok g.0, f.0, checked-lines ss u w ok f.1)
+    checked-lines fs (arith r op x y t) w ok h =
+        let gs = calls op (tree x) (tree y) (nat r) ∷ fs in
+        let g = (and-eq-true_iff (allKeep (but r) every (tree x ∷ tree y ∷ a ∷ []) fs) (lines gs t w)).0 h in
+        (g.0, checked-lines gs t w ok g.1)
+    checked-lines fs (scan r op e t) w ok h =
+        let gs = ran op e (any r) ∷ fs in
+        let g = (and-eq-true_iff (allKeep every (but r) (e ∷ a ∷ []) fs) (lines gs t w)).0 h in
+        (g.0, checked-lines gs t w ok g.1)
+    checked-lines fs (unpair x l r t) w ok h =
+        let gs = same (any x) (pair (any l) (any r)) ∷ fs in
+        let fresh = allKeep every (λ i. cond (but l i) (but r i) false) (any x ∷ a ∷ []) fs in
+        let g = (and-eq-true_iff (not (eqb l r)) (fresh && lines gs t w)).0 h in
+        let f = (and-eq-true_iff fresh (lines gs t w)).0 g.1 in
+        (grind_qf g.0, f.0, checked-lines gs t w ok f.1)
+    checked-lines fs (unnum x r t) w ok h =
+        let gs = same (any x) (nat r) ∷ fs in
+        let g = (and-eq-true_iff (allKeep (but r) every (any x ∷ a ∷ []) fs) (lines gs t w)).0 h in
+        (g.0, checked-lines gs t w ok g.1)
+    checked-lines fs (covers k t u) (both v w) ok h =
+        let g = (and-eq-true_iff (lines fs t v) (lines fs u w)).0 h in
+        (checked-lines fs t v ok g.0, checked-lines fs u w ok g.1)
+    checked-lines _ _ _ ok h = absurd cc
+
+  abbrev pub blocks : Program → Program → List Plan → Bool
+  blocks p [] [] = true
+  blocks p (b ∷ bs) (w ∷ ws) = lines p b.state b.facts b.body w && blocks p bs ws
+  blocks _ _ _ = false
+
+  checked-blocks : (p bs : Program) (ws : List Plan) → Ready ts →
+      blocks p bs ws ≡ true → Each c q (GoodBlock c q p) bs
+  checked-blocks p [] [] ok h = tt
+  checked-blocks p (b ∷ bs) (w ∷ ws) ok h =
+      let g = (and-eq-true_iff (lines p b.state b.facts b.body w) (blocks p bs ws)).0 h in
+      (checked-lines p b.state b.facts b.body w ok g.0, checked-blocks p bs ws ok g.1)
+  checked-blocks _ _ _ ok h = absurd cc
+
+abbrev pub Certificate : Type 0
+Certificate = List Ticket × List Plan
+
+mod _ (c : Code) (q : V) (p : Program) (ws : List Plan) where
+  abbrev pub audit : Fs → List Ticket → Bool
+  audit ts [] = blocks c q ts p p ws
+  audit ts (t ∷ more) = approve ts t && audit (issue t ∷ ts) more
+
+  audited : (ts : Fs) (bank : List Ticket) → Ready ts → audit ts bank ≡ true → Checked c q p
+  audited ts [] ok h = checked-blocks c q ts p p ws ok h
+  audited ts (t ∷ more) ok h =
+      let g = (and-eq-true_iff (approve ts t) (audit (issue t ∷ ts) more)).0 h in
+      audited (issue t ∷ ts) more (approved ts t ok g.0) g.1
+
+abbrev pub verdict : Code → V → Program → Certificate → Bool
+verdict c q p w = audit c q p w.1 [] w.0
+
+pub right : (c : Code) (q : V) (p : Program) (w : Certificate) → verdict c q p w ≡ true → Checked c q p
+right c q p w = audited c q p w.1 [] w.0 tt
+
+abbrev pub checker : (c : Code) (q : V) → Checker c q
+checker c q = record { Certificate = Certificate; verdict = verdict c q; right = right c q }
+
+-- The countdown. In the two-move body the first answers refer back
+-- across the facts introduced by the second part of the trip.
+abbrev start : Plan
+start = edge [ record { fuel = 20; answers = []; reasons = [] } ] []
+
+abbrev last : Trace
+last = record { fuel = 20; answers = [ none ]; reasons = [ cite (premise 0) ] }
+
+abbrev add : ℕ → ℕ → ℕ → ℕ → Trace
+add x y i j = record { fuel = 20; answers = [ some (nat x), some (nat y) ];
+  reasons = [ cite (premise i), cite (premise j) ] }
+
+abbrev loop : Plan
+loop = both (edge [ last ] []) (edge [ add 2 3 0 1 ] [])
+
+pub plainly : (w : (checker Down.code (num 0)).Certificate) × ((checker Down.code (num 0)).verdict Down.plain w ≡ true)
+plainly = (([], [ start, loop, stop ]), refl)
+
+abbrev fast : Plan
+fast = both (both (edge [ last ] []) (both
+    (edge [ add 2 3 1 2, last ] [])
+    (edge [ add 2 3 2 3, add 4 5 0 1 ] []))) (edge [] [])
+
+pub pairwise : (w : (checker Down.code (num 0)).Certificate) × ((checker Down.code (num 0)).verdict Down.paired w ≡ true)
+pairwise = (([], [ start, fast, loop, stop ]), refl)

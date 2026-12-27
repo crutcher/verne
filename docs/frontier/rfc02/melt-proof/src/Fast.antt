@@ -1,0 +1,116 @@
+-- The language of ../melt-sink: 64-bit registers, one instruction a line, and
+-- one budget test for a whole path. `lean` turns such a program into what
+-- `melted.Slim` takes. The registers keep the numbers that the pass gave them.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌%◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, ◌∙◌, ap, refl, sym
+from machine.Core use num
+from melted.Tree use Regs, Tree, Word, build, value, setN, enter, nth, lit, known
+from melted.Residual use Body, down, arith, jump, pick
+from melted.Slim use Hop, Lean
+use ops as O
+from melted.Words use W, signed-less
+
+pub data Op : Type 0 where
+  mov : Op
+  add : Op
+  sub : Op
+
+pub data Test : Type 0 where
+  signed : Test
+  below : Test
+  same : Test
+
+pub data Set : Type 0 where
+  set : ℕ → Op → Word → Word → Set
+
+abbrev pub word : Op → ℕ → ℕ → ℕ
+word mov a b = a
+word add a b = (a + b) % W
+word sub a b = (a + (W - b)) % W
+
+abbrev pub holds : Test → ℕ → ℕ → Bool
+holds signed a b = signed-less a b
+holds below a b = ltb a b
+holds same a b = eqb a b
+
+abbrev pub sets : List Set → Regs → Regs
+sets [] r = r
+sets (set to op a b ∷ xs) r = sets xs (setN r to (word op (value r a) (value r b)))
+
+pub data Plan : Type 0 where
+  -- So many moves in one go, the instructions that do them, and where to.
+  go : ℕ → List Set → ℕ → Plan
+  branch : Test → Word → Word → Plan → Plan → Plan
+  leave : Plan
+
+abbrev pub path : Plan → Regs → Option (Hop Regs)
+path (go k xs j) r = some (record { moves = k; block = j; regs = sets xs r })
+path (branch t a b x y) r = cond (holds t (value r a) (value r b)) (path x r) (path y r)
+path leave r = none
+
+abbrev pub yes-of : Plan → Plan
+yes-of (branch t a b x y) = x
+yes-of p = leave
+
+abbrev pub no-of : Plan → Plan
+no-of (branch t a b x y) = y
+no-of p = leave
+
+abbrev pub done : Plan → Regs → Regs
+done (go k xs j) r = sets xs r
+done p r = r
+
+-- What only a stop needs is worked out there, and then the state is built.
+pub record Head : Type 0 where
+  pub state : Tree
+  pub restore : List Set
+  pub words : List Word
+  pub trees : List Tree
+  pub plan : Plan
+
+abbrev pub shown : Head → Regs → Regs
+shown h r = enter (sets h.restore r) h.words h.trees
+
+abbrev pub lean : Head → Lean Regs
+lean h = record { stop = λ r. build (shown h r) h.state; step = λ n r. path h.plan r }
+
+abbrev pub all : List Head → List (Lean Regs)
+all [] = []
+all (h ∷ hs) = lean h ∷ all hs
+
+-- Two ways to fill the registers agree if they agree entry by entry.
+entry : {A B : Type 0} (f : A → B) (d : A) (xs : List A) (i : ℕ) → f (nth d xs i) ≡ nth (f d) (map f xs) i
+entry f d [] i = refl
+entry f d (x ∷ xs) zero = refl
+entry f d (x ∷ xs) (suc i) = entry f d xs i
+
+pub entered : (s t : Regs) (ns ms : List Word) (vs us : List Tree) → map (value s) ns ≡ map (value t) ms →
+    map (build s) vs ≡ map (build t) us → enter s ns vs ≡ enter t ms us
+entered s t ns ms vs us p q = λ j. record {
+  n = λ i. (entry (value s) (lit 0) ns i ∙ ap (λ xs. nth 0 xs i) p ∙ sym (entry (value t) (lit 0) ms i)) j;
+  v = λ i. (entry (build s) (known (num 0)) vs i ∙ ap (λ xs. nth (num 0) xs i) q ∙ sym (entry (build t) (known (num 0)) us i)) j;
+}
+
+-- Where a body of arithmetic and one comparison with outcome c jumps from,
+-- and what it hands on.
+abbrev pub reach : ℕ → Body → Regs → Regs
+reach c (down x r a b) s = pick c (reach 0 a s) (λ m. reach m b (setN s r m))
+reach c (arith to op x y b) s = reach c b (setN s to (O.value op (value s x) (value s y)))
+reach c b s = s
+
+abbrev pub given : ℕ → Body → List Word × List Tree
+given c (down x r a b) = pick c (given 0 a) (λ m. given m b)
+given c (arith to op x y b) = given c b
+given c (jump k j ns vs) = (ns, vs)
+given c b = ([], [])
+
+-- After outcome c the checked graph hands on what a stop at h would read.
+pub landed : (h : Head) (r s : Regs) (c : ℕ) (b : Body) →
+    let g = given c b in let t = reach c b s in
+    map (value t) g.0 ≡ map (value (sets h.restore r)) h.words → map (build t) g.1 ≡ map (build (sets h.restore r)) h.trees →
+    enter t g.0 g.1 ≡ shown h r
+landed h r s c b = let g = given c b in entered (reach c b s) (sets h.restore r) g.0 h.words g.1 h.trees

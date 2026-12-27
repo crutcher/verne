@@ -1,0 +1,1344 @@
+//! Check moves on trees with registers. Keep shared Core constants and
+//! closures in the evaluator's representation. Each run consumes answers
+//! and records the facts they incur, newest first.
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use std::rc::Rc;
+use core::marker::Model;
+use one::{Code, Native, V};
+use arithmetic::{Op, calc};
+use nat::Nat;
+
+ghost { use machine.Core as C };
+ghost { use melted.Tree as T };
+ghost { use melted.Reduce as R };
+ghost { use melted.Facts as F };
+
+#[derive(Drop)]
+pub enum Tree {
+    Known(Rc<V>),
+    Nat(u64),
+    Any(u64),
+    Pair(Rc<Tree>, Rc<Tree>),
+    Clos(Rc<Code>, Rc<Tree>),
+}
+
+impl Model for Tree {
+    ghost Value = { T.Tree };
+    ghost Known = { T.known };
+    ghost Nat = { T.nat };
+    ghost Any = { T.any };
+    ghost Pair = { T.pair };
+    ghost Clos = { T.clos };
+}
+
+#[derive(Drop)]
+pub enum Fact {
+    Same(Rc<Tree>, Rc<Tree>),
+    Succ(Rc<Tree>, Rc<Tree>),
+    Below(u64, Rc<Tree>),
+    Calls(Op, Rc<Tree>, Rc<Tree>, Rc<Tree>),
+    Ran(Native, Rc<Tree>, Rc<Tree>),
+    Declines(Native, Rc<Tree>),
+    Gives(Rc<Code>, Rc<Tree>, Rc<Tree>),
+}
+
+impl Model for Fact {
+    ghost Value = { F.Fact T.Tree };
+    ghost Same = { F.same };
+    ghost Succ = { F.succ };
+    ghost Below = { F.below };
+    ghost Calls = { F.calls };
+    ghost Ran = { F.ran };
+    ghost Declines = { F.declines };
+    ghost Gives = { F.gives };
+}
+
+#[derive(Drop)]
+pub enum Facts {
+    Empty,
+    More(Fact, Rc<Facts>),
+}
+
+impl Model for Facts {
+    ghost Value = { List (F.Fact T.Tree) };
+    ghost Empty = { [] };
+    ghost More = { λ f fs. f ∷ fs };
+}
+
+#[derive(Drop)]
+pub enum Answers {
+    Empty,
+    More(Option<Rc<Tree>>, Rc<Answers>),
+}
+
+impl Model for Answers {
+    ghost Value = { List (Option T.Tree) };
+    ghost Empty = { [] };
+    ghost More = { λ t ts. t ∷ ts };
+}
+
+pub type Rest = (Rc<Answers>, Rc<Facts>);
+type ResultTree = Option<(Rc<Tree>, Rest)>;
+type Halves = Option<((Rc<Tree>, Rc<Tree>), Rest)>;
+
+fn shortcut(op: Native, env: Rc<V>) -> Option<Rc<V>>
+    ensures { result ≡ C.shortcut op env }
+{
+    one::run(3, Rc::new(Code::Try(op, Rc::new(Code::Left))), env)
+}
+
+fn join(a: Rc<Tree>, b: Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ R.join a b }
+{
+    if let Tree::Known(x) = a.as_ref() {
+        if let Tree::Known(y) = b.as_ref() {
+            return Rc::new(Tree::Known(Rc::new(V::Pair(x.clone(), y.clone()))));
+        }
+    }
+    Rc::new(Tree::Pair(a, b))
+}
+
+fn close(c: Rc<Code>, a: Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ R.close c a }
+{
+    if let Tree::Known(x) = a.as_ref() {
+        return Rc::new(Tree::Known(Rc::new(V::Clos(c, x.clone()))));
+    }
+    Rc::new(Tree::Clos(c, a))
+}
+
+fn body(x: &Tree) -> Option<(Rc<Code>, Rc<Tree>)>
+    ensures { result ≡ R.body x.now }
+{
+    match x {
+        Tree::Known(v) => match v.as_ref() {
+            V::Clos(c, e) => Some((c.clone(), Rc::new(Tree::Known(e.clone())))),
+            _ => None,
+        },
+        Tree::Clos(c, e) => Some((c.clone(), e.clone())),
+        _ => None,
+    }
+}
+
+fn known(n: Nat) -> Rc<Tree>
+    ensures { result ≡ T.known (C.num n) }
+{
+    Rc::new(Tree::Known(Rc::new(V::Num(n))))
+}
+
+fn halves(e: Rc<Tree>, r: Rest) -> Halves
+    ensures { result ≡ R.halve e r }
+{
+    match e.as_ref() {
+        Tree::Known(v) => match v.as_ref() {
+            V::Pair(a, b) => Some(((Rc::new(Tree::Known(a.clone())), Rc::new(Tree::Known(b.clone()))), r)),
+            _ => None,
+        },
+        Tree::Pair(a, b) => Some(((a.clone(), b.clone()), r)),
+        Tree::Any(_) => match r.0.as_ref() {
+            Answers::More(Some(t), ws) => match t.as_ref() {
+                Tree::Pair(a, b) => Some(((a.clone(), b.clone()),
+                    (ws.clone(), Rc::new(Facts::More(Fact::Same(e.clone(), t.clone()), r.1))))),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn ask(x: Rc<Tree>, r: Rest) -> Option<(Option<Rc<Tree>>, Rest)>
+    ensures { result ≡ R.ask x r }
+{
+    match r.0.as_ref() {
+        Answers::Empty => None,
+        Answers::More(None, ws) =>
+            Some((None, (ws.clone(), Rc::new(Facts::More(Fact::Same(x, known(Nat::zero())), r.1))))),
+        Answers::More(Some(p), ws) =>
+            Some((Some(p.clone()), (ws.clone(), Rc::new(Facts::More(Fact::Succ(p.clone(), x), r.1))))),
+    }
+}
+
+fn peel(x: Rc<Tree>, r: Rest) -> Option<(Option<Rc<Tree>>, Rest)>
+    ensures { result ≡ R.peel x r }
+{
+    match x.as_ref() {
+        Tree::Known(v) => match v.as_ref() {
+            V::Num(n) => {
+                if n.is_zero() { return Some((None, r)); }
+                Some((Some(known(n.sub(&Nat::from_u64(1)))), r))
+            }
+            _ => None,
+        },
+        Tree::Nat(_) | Tree::Any(_) => ask(x.clone(), r),
+        _ => None,
+    }
+}
+
+fn math(op: Op, a: Rc<Tree>, b: Rc<Tree>, r: Rest) -> ResultTree
+    ensures { result ≡ R.math op a b r }
+{
+    if let Tree::Known(x) = a.as_ref() {
+        if let V::Num(i) = x.as_ref() {
+            if let Tree::Known(y) = b.as_ref() {
+                if let V::Num(j) = y.as_ref() {
+                    return match calc(op, i, j) {
+                        Some(n) => Some((known(n), r)),
+                        None => None,
+                    };
+                }
+            }
+        }
+    }
+    match r.0.as_ref() {
+        Answers::More(Some(t), ws) => Some((t.clone(),
+            (ws.clone(), Rc::new(Facts::More(Fact::Calls(op, a, b, t.clone()), r.1))))),
+        _ => None,
+    }
+}
+
+fn lookup(i: u64, e: Rc<Tree>, r: Rest) -> ResultTree
+    ensures { result ≡ R.lookup i e r }
+{
+    let Some(((a, b), next)) = halves(e, r) else { return None; };
+    if i == 0 { return Some((b, next)); }
+    lookup(i - 1, a, next)
+}
+
+/// Fuel bounds the depth of each run, including a call through a closure.
+/// Both children of a fork receive the same smaller depth. The second
+/// child gets only the answers left by the first.
+pub fn reduce(fuel: u64, c: &Rc<Code>, e: Rc<Tree>, r: Rest) -> ResultTree
+    ensures { result ≡ R.reduce fuel c.now e r }
+{
+    if fuel == 0 { return None; }
+    let n = fuel - 1;
+    match c.as_ref() {
+        Code::Lit(i) => Some((known(i.clone()), r)),
+        Code::Id => Some((e, r)),
+        Code::Left => {
+            let Some(((a, _), next)) = halves(e, r) else { return None; };
+            Some((a, next))
+        }
+        Code::Right => {
+            let Some(((_, b), next)) = halves(e, r) else { return None; };
+            Some((b, next))
+        }
+        Code::Seq(p, q) => {
+            let Some((a, next)) = reduce(n, p, e, r) else { return None; };
+            reduce(n, q, a, next)
+        }
+        Code::Fork(p, q) => {
+            let Some((a, next)) = reduce(n, p, e.clone(), r) else { return None; };
+            let Some((b, last)) = reduce(n, q, e, next) else { return None; };
+            Some((join(a, b), last))
+        }
+        Code::Lam(p) => Some((close(p.clone(), e), r)),
+        Code::Call => {
+            let Some(((f, x), next)) = halves(e, r) else { return None; };
+            let Some((p, env)) = body(f.as_ref()) else { return None; };
+            reduce(n, &p, join(env, x), next)
+        }
+        Code::Split(p, q) => {
+            let Some(((a, b), next)) = halves(e, r) else { return None; };
+            let Some((pred, last)) = peel(a, next) else { return None; };
+            match pred {
+                None => reduce(n, p, b, last),
+                Some(x) => reduce(n, q, join(x, b), last),
+            }
+        }
+        Code::Fix(p) => {
+            let Some(((a, b), next)) = halves(e, r) else { return None; };
+            let f = close(c.clone(), a.clone());
+            reduce(n, p, join(f, join(a, b)), next)
+        }
+        Code::Prim(op) => {
+            let Some(((a, b), next)) = halves(e, r) else { return None; };
+            math(*op, a, b, next)
+        }
+        Code::Try(op, p) => {
+            if let Tree::Known(v) = e.as_ref() {
+                return match shortcut(*op, v.clone()) {
+                    Some(x) => Some((Rc::new(Tree::Known(x)), r)),
+                    None => reduce(n, p, e, r),
+                };
+            }
+            match r.0.as_ref() {
+                Answers::Empty => None,
+                Answers::More(Some(t), ws) => Some((t.clone(),
+                    (ws.clone(), Rc::new(Facts::More(Fact::Ran(*op, e, t.clone()), r.1))))),
+                Answers::More(None, ws) => {
+                    let due = Fact::Declines(*op, e.clone());
+                    reduce(n, p, e, (ws.clone(), Rc::new(Facts::More(due, r.1))))
+                }
+            }
+        }
+        Code::Access(i) => lookup(*i, e, r),
+        Code::Applied(p, q) => {
+            let Some((f, next)) = reduce(n, p, e.clone(), r) else { return None; };
+            let Some((x, last)) = reduce(n, q, e, next) else { return None; };
+            let Some((code, env)) = body(f.as_ref()) else { return None; };
+            reduce(n, &code, join(env, x), last)
+        }
+        Code::Closed(p) => reduce(n, p, known(Nat::zero()), r),
+        Code::Memo(p) => match r.0.as_ref() {
+            Answers::Empty => reduce(n, p, e, r),
+            Answers::More(None, ws) => reduce(n, p, e, (ws.clone(), r.1)),
+            Answers::More(Some(t), ws) => Some((t.clone(),
+                (ws.clone(), Rc::new(Facts::More(Fact::Gives(p.clone(), e, t.clone()), r.1))))),
+        },
+    }
+}
+
+ghost { use melted.Checker as K };
+ghost { use melted.Rules as D };
+ghost { use melted.Residual as B };
+ghost { use melted.Check as G };
+ghost { use melted.Equal as E };
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
+
+#[derive(Drop)]
+pub enum Reason {
+    Premise(u64),
+    Saved(u64),
+    Identity(Rc<Tree>),
+    Via(u64, u64),
+    After(u64, Rc<Tree>),
+    Compute(Native, Rc<Tree>),
+}
+
+impl Model for Reason {
+    ghost Value = { D.Reason };
+    ghost Premise = { D.premise };
+    ghost Saved = { D.saved };
+    ghost Identity = { D.identity };
+    ghost Via = { D.via };
+    ghost After = { D.after };
+    ghost Compute = { D.compute };
+}
+
+#[derive(Drop)]
+pub enum Hint {
+    Cite(Reason),
+    Decide,
+    Scanned(u64),
+}
+
+impl Model for Hint {
+    ghost Value = { K.Hint };
+    ghost Cite = { K.cite };
+    ghost Decide = { K.decide };
+    ghost Scanned = { K.scanned };
+}
+
+#[derive(Drop)]
+pub struct Trace {
+    pub fuel: u64,
+    pub answers: Rc<Answers>,
+    pub reasons: Vec<Hint>,
+}
+
+impl Model for Trace {
+    ghost Value = { K.Trace };
+    ghost Trace = { λ fuel answers reasons. record { fuel = fuel; answers = answers; reasons = reasons } };
+}
+
+#[derive(Drop)]
+pub struct Ticket {
+    pub code: Rc<Code>,
+    pub env: Rc<Tree>,
+    pub value: Rc<Tree>,
+    pub trace: Trace,
+}
+
+impl Model for Ticket {
+    ghost Value = { K.Ticket };
+    ghost Ticket = { λ code env value trace. record { code = code; env = env; value = value; trace = trace } };
+}
+
+#[derive(Drop)]
+pub enum Word {
+    Lit(Nat),
+    Reg(u64),
+}
+
+impl Model for Word {
+    ghost Value = { T.Word };
+    ghost Lit = { T.lit };
+    ghost Reg = { T.reg };
+}
+
+#[derive(Drop)]
+pub enum Plan {
+    Stop,
+    Edge(Vec<Trace>, Vec<Hint>),
+    Both(Rc<Plan>, Rc<Plan>),
+}
+
+impl Model for Plan {
+    ghost Value = { K.Plan };
+    ghost Stop = { K.stop };
+    ghost Edge = { K.edge };
+    ghost Both = { K.both };
+}
+
+#[derive(Drop)]
+pub enum Body {
+    Leave,
+    Jump(u64, usize, Vec<Word>, Vec<Rc<Tree>>),
+    Down(u64, u64, Rc<Body>, Rc<Body>),
+    Arith(u64, Op, Word, Word, Rc<Body>),
+    Scan(u64, Native, Rc<Tree>, Rc<Body>),
+    Unpair(u64, u64, u64, Rc<Body>),
+    Unnum(u64, u64, Rc<Body>),
+    Covers(u64, Rc<Body>, Rc<Body>),
+}
+
+impl Model for Body {
+    ghost Value = { B.Body };
+    ghost Leave = { B.leave };
+    ghost Jump = { B.jump };
+    ghost Down = { B.down };
+    ghost Arith = { B.arith };
+    ghost Scan = { B.scan };
+    ghost Unpair = { B.unpair };
+    ghost Unnum = { B.unnum };
+    ghost Covers = { B.covers };
+}
+
+#[derive(Drop)]
+pub struct Block {
+    pub state: Rc<Tree>,
+    pub facts: Rc<Facts>,
+    pub body: Body,
+}
+
+impl Model for Block {
+    ghost Value = { B.Block };
+    ghost Block = { λ state facts body. record { state = state; facts = facts; body = body } };
+}
+
+fn word(x: &Word) -> Rc<Tree>
+    ensures { result ≡ T.tree x.now }
+{
+    match x {
+        Word::Lit(n) => known(n.clone()),
+        Word::Reg(i) => Rc::new(Tree::Nat(*i)),
+    }
+}
+
+fn refill(ns: &[Word], vs: &[Rc<Tree>], t: &Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ G.refill ns.now vs.now t.now }
+{
+    match t.as_ref() {
+        Tree::Known(_) => t.clone(),
+        Tree::Nat(i) => match ns.get(*i as usize) {
+            Some(w) => word(w),
+            None => known(Nat::zero()),
+        },
+        Tree::Any(i) => match vs.get(*i as usize) {
+            Some(v) => v.clone(),
+            None => known(Nat::zero()),
+        },
+        Tree::Pair(a, b) => join(refill(ns, vs, a), refill(ns, vs, b)),
+        Tree::Clos(c, a) => close(c.clone(), refill(ns, vs, a)),
+    }
+}
+
+fn refill_fact(ns: &[Word], vs: &[Rc<Tree>], f: &Fact) -> Fact
+    ensures { result ≡ F.each (G.refill ns.now vs.now) f.now }
+{
+    match f {
+        Fact::Same(a,b) => Fact::Same(refill(ns, vs, a), refill(ns, vs, b)),
+        Fact::Succ(a,b) => Fact::Succ(refill(ns, vs, a), refill(ns, vs, b)),
+        Fact::Below(n,a) => Fact::Below(*n, refill(ns, vs, a)),
+        Fact::Calls(op,a,b,r) => Fact::Calls(*op, refill(ns, vs, a), refill(ns, vs, b), refill(ns, vs, r)),
+        Fact::Ran(op,e,r) => Fact::Ran(*op, refill(ns, vs, e), refill(ns, vs, r)),
+        Fact::Declines(op,e) => Fact::Declines(*op, refill(ns, vs, e)),
+        Fact::Gives(c,e,r) => Fact::Gives(c.clone(), refill(ns, vs, e), refill(ns, vs, r)),
+    }
+}
+
+fn obligations(ns: &[Word], vs: &[Rc<Tree>], fs: &Facts) -> Rc<Facts>
+    ensures { result ≡ map (F.each (G.refill ns.now vs.now)) fs.now }
+{
+    match fs {
+        Facts::Empty => Rc::new(Facts::Empty),
+        Facts::More(f, rest) => Rc::new(Facts::More(refill_fact(ns, vs, f), obligations(ns, vs, rest.as_ref()))),
+    }
+}
+
+// The only writes are to one numeric register, one tree register or
+// two tree registers. None may already appear on this path.
+#[derive(Clone, Copy)]
+enum Write {
+    Number(u64),
+    Single(u64),
+    Two(u64, u64),
+}
+
+fn keeps(w: Write, t: &Tree) -> bool
+    ensures { result ≡ G.keeps (specs.nums w) (specs.vals w) t.now }
+{
+    match t {
+        Tree::Known(_) => true,
+        Tree::Nat(i) => match w {
+            Write::Number(r) => *i != r,
+            _ => true,
+        },
+        Tree::Any(i) => match w {
+            Write::Number(_) => true,
+            Write::Single(r) => *i != r,
+            Write::Two(l, r) => *i != l && *i != r,
+        },
+        Tree::Pair(a, b) => keeps(w, a.as_ref()) && keeps(w, b.as_ref()),
+        Tree::Clos(_, a) => keeps(w, a.as_ref()),
+    }
+}
+
+fn keeps_fact(w: Write, f: &Fact) -> bool
+    ensures { result ≡ G.keepsFact (specs.nums w) (specs.vals w) f.now }
+{
+    match f {
+        Fact::Same(a,b) | Fact::Succ(a,b) | Fact::Ran(_,a,b) | Fact::Gives(_,a,b) =>
+            keeps(w, a.as_ref()) && keeps(w, b.as_ref()),
+        Fact::Below(_,a) | Fact::Declines(_,a) => keeps(w, a.as_ref()),
+        Fact::Calls(_,a,b,r) => keeps(w, a.as_ref()) && keeps(w, b.as_ref()) && keeps(w, r.as_ref()),
+    }
+}
+
+fn fresh(w: Write, fs: &Facts) -> bool
+    ensures { result ≡ G.allKeep (specs.nums w) (specs.vals w) [] fs.now }
+{
+    match fs {
+        Facts::Empty => true,
+        Facts::More(f, rest) => keeps_fact(w, f) && fresh(w, rest.as_ref()),
+    }
+}
+
+fn justify(ts: &Facts, fs: &Facts, gs: &Facts, hs: &[Hint]) -> bool
+    ensures { result ≡ K.justify ts.now fs.now gs.now hs.now }
+{
+    match gs {
+        Facts::Empty => hs.is_empty(),
+        Facts::More(g, rest) => {
+            let Some((h, tail)) = hs.split_first() else { return false; };
+            one(ts, fs, g, h) && justify(ts, fs, rest.as_ref(), tail)
+        }
+    }
+}
+
+fn approve(ts: &Facts, t: &Ticket) -> bool
+    ensures { result ≡ K.approve ts.now t.now }
+{
+    let empty = Rc::new(Facts::Empty);
+    let r = (t.trace.answers.clone(), empty.clone());
+    let Some((m, (ws, gs))) = reduce(t.trace.fuel, &t.code, t.env.clone(), r) else { return false; };
+    matches!(ws.as_ref(), Answers::Empty) &&
+        justify(ts, empty.as_ref(), gs.as_ref(), &t.trace.reasons) && equal_tree(&t.value, &m)
+}
+
+fn stretch(c: &Rc<Code>, q: &Rc<V>, ts: &Facts, fs: &Facts,
+                         k: u64, b: &Rc<Tree>, ws: &[Trace], a: Rc<Tree>) -> bool
+    ensures { result ≡ K.stretch c.now q.now ts.now fs.now k b.now ws.now a }
+{
+    let Some((w, tail)) = ws.split_first() else { return k == 0 && equal_tree(&a, b); };
+    if k == 0 { return false; }
+    let x = join(Rc::new(Tree::Known(q.clone())), a);
+    let r = (w.answers.clone(), Rc::new(Facts::Empty));
+    let Some((m, (rest, gs))) = reduce(w.fuel, c, x, r) else { return false; };
+    if !matches!(rest.as_ref(), Answers::Empty) { return false; }
+    if !justify(ts, fs, gs.as_ref(), &w.reasons) { return false; }
+    stretch(c, q, ts, fs, k - 1, b, tail, m)
+}
+
+fn land(c: &Rc<Code>, q: &Rc<V>, ts: &Facts, a: &Rc<Tree>, fs: &Facts,
+                      k: u64, ns: &[Word], vs: &[Rc<Tree>], w: &Plan, p: &[Block], j: usize) -> bool
+    ensures { result ≡ K.land c.now q.now ts.now a.now fs.now k ns.now vs.now w.now (get_elem? p.now j) }
+{
+    let Plan::Edge(ws, hs) = w else { return false; };
+    let Some(b) = p.get(j) else { return false; };
+    let target = refill(ns, vs, &b.state);
+    if !stretch(c, q, ts, fs, k, &target, ws, a.clone()) { return false; }
+    let gs = obligations(ns, vs, b.facts.as_ref());
+    justify(ts, fs, gs.as_ref(), hs)
+}
+
+fn lines(c: &Rc<Code>, q: &Rc<V>, ts: &Facts, p: &[Block], a: &Rc<Tree>,
+                       fs: &Rc<Facts>, b: &Body, w: &Plan) -> bool
+    ensures { result ≡ K.lines c.now q.now ts.now p.now a.now fs.now b.now w.now }
+{
+    match b {
+        Body::Leave => return matches!(w, Plan::Stop),
+        Body::Jump(k, j, ns, vs) => return land(c, q, ts, a, fs.as_ref(), *k, ns, vs, w, p, *j),
+        Body::Down(x, r, t, u) => {
+            let Plan::Both(v, z) = w else { return false; };
+            let f = Fact::Same(Rc::new(Tree::Nat(*x)), known(Nat::zero()));
+            let zs = Rc::new(Facts::More(f, fs.clone()));
+            if !lines(c, q, ts, p, a, &zs, t.as_ref(), v.as_ref()) { return false; }
+            let write = Write::Number(*r);
+            if *x == *r || !keeps(write, a.as_ref()) || !fresh(write, fs.as_ref()) { return false; }
+            let g = Fact::Succ(Rc::new(Tree::Nat(*r)), Rc::new(Tree::Nat(*x)));
+            let ss = Rc::new(Facts::More(g, fs.clone()));
+            return lines(c, q, ts, p, a, &ss, u.as_ref(), z.as_ref());
+        }
+        Body::Arith(r, op, x, y, t) => {
+            let l = word(x);
+            let bval = word(y);
+            let write = Write::Number(*r);
+            if !keeps(write, l.as_ref()) || !keeps(write, bval.as_ref()) ||
+                !keeps(write, a.as_ref()) || !fresh(write, fs.as_ref()) { return false; }
+            let f = Fact::Calls(*op, l, bval, Rc::new(Tree::Nat(*r)));
+            let gs = Rc::new(Facts::More(f, fs.clone()));
+            return lines(c, q, ts, p, a, &gs, t.as_ref(), w);
+        }
+        Body::Scan(r, op, e, t) => {
+            let write = Write::Single(*r);
+            if !keeps(write, e.as_ref()) || !keeps(write, a.as_ref()) || !fresh(write, fs.as_ref()) { return false; }
+            let f = Fact::Ran(*op, e.clone(), Rc::new(Tree::Any(*r)));
+            let gs = Rc::new(Facts::More(f, fs.clone()));
+            return lines(c, q, ts, p, a, &gs, t.as_ref(), w);
+        }
+        Body::Unpair(x, l, r, t) => {
+            let write = Write::Two(*l, *r);
+            if *l == *r || *x == *l || *x == *r || !keeps(write, a.as_ref()) || !fresh(write, fs.as_ref()) {
+                return false;
+            }
+            let v = Tree::Pair(Rc::new(Tree::Any(*l)), Rc::new(Tree::Any(*r)));
+            let f = Fact::Same(Rc::new(Tree::Any(*x)), Rc::new(v));
+            let gs = Rc::new(Facts::More(f, fs.clone()));
+            return lines(c, q, ts, p, a, &gs, t.as_ref(), w);
+        }
+        Body::Unnum(x, r, t) => {
+            let write = Write::Number(*r);
+            if !keeps(write, a.as_ref()) || !fresh(write, fs.as_ref()) { return false; }
+            let f = Fact::Same(Rc::new(Tree::Any(*x)), Rc::new(Tree::Nat(*r)));
+            let gs = Rc::new(Facts::More(f, fs.clone()));
+            return lines(c, q, ts, p, a, &gs, t.as_ref(), w);
+        }
+        Body::Covers(_, t, u) => {
+            let Plan::Both(v, z) = w else { return false; };
+            return lines(c, q, ts, p, a, fs, t.as_ref(), v.as_ref()) &&
+                lines(c, q, ts, p, a, fs, u.as_ref(), z.as_ref());
+        }
+    }
+}
+
+fn blocks(c: &Rc<Code>, q: &Rc<V>, ts: &Facts, p: &[Block],
+                        bs: &[Block], ws: &[Plan]) -> bool
+    ensures { result ≡ K.blocks c.now q.now ts.now p.now bs.now ws.now }
+{
+    let Some((b, more)) = bs.split_first() else { return ws.is_empty(); };
+    let Some((w, rest)) = ws.split_first() else { return false; };
+    if !lines(c, q, ts, p, &b.state, &b.facts, &b.body, w) { return false; }
+    blocks(c, q, ts, p, more, rest)
+}
+
+fn audit(c: &Rc<Code>, q: &Rc<V>, p: &[Block], ws: &[Plan],
+                       ts: Rc<Facts>, bank: &[Ticket]) -> bool
+    ensures { result ≡ K.audit c.now q.now p.now ws.now ts bank.now }
+{
+    let Some((t, more)) = bank.split_first() else { return blocks(c, q, ts.as_ref(), p, p, ws); };
+    if !approve(ts.as_ref(), t) { return false; }
+    let claim = Fact::Gives(t.code.clone(), t.env.clone(), t.value.clone());
+    audit(c, q, p, ws, Rc::new(Facts::More(claim, ts)), more)
+}
+
+/// Check every ticket, then every path in every block. Rejection can
+/// mean an incomplete witness even when the graph is correct.
+pub fn verdict(c: &Rc<Code>, q: &Rc<V>, p: &[Block], bank: &[Ticket], ws: &[Plan]) -> bool
+    ensures value { result ≡ K.verdict c.now q.now p.now (bank.now, ws.now) }
+    ensures sound { result ≡ true → G.Checked c.now q.now p.now }
+{
+    audit(c, q, p, ws, Rc::new(Facts::Empty), bank)
+}
+
+// Address equality is sufficient but never necessary. Compare the
+// constructors of distinct nodes, including the code in closures.
+fn same_native(a: Native, b: Native) -> bool
+    ensures sound { result ≡ true → a ≡ b }
+    ensures complete { a ≡ b → result ≡ true }
+{
+    match a {
+        Native::AtIndex => return matches!(b, Native::AtIndex),
+        Native::AtKey => return matches!(b, Native::AtKey),
+        Native::FirstIn => return matches!(b, Native::FirstIn),
+        Native::TextEq => return matches!(b, Native::TextEq),
+        Native::FullPrefix => return matches!(b, Native::FullPrefix),
+        Native::OwnName => return matches!(b, Native::OwnName),
+        Native::NoRemovals => return matches!(b, Native::NoRemovals),
+        Native::TypeEq => return matches!(b, Native::TypeEq),
+        Native::ValEq => return matches!(b, Native::ValEq),
+        Native::Append => return matches!(b, Native::Append),
+        Native::Contains => return matches!(b, Native::Contains),
+        Native::Alike => return matches!(b, Native::Alike),
+        Native::Members => return matches!(b, Native::Members),
+        Native::OtherMethod => return matches!(b, Native::OtherMethod),
+        Native::Shortlist => return matches!(b, Native::Shortlist),
+        Native::Length => return matches!(b, Native::Length),
+        Native::Given => return matches!(b, Native::Given),
+        Native::Used => return matches!(b, Native::Used),
+        Native::Exported => return matches!(b, Native::Exported),
+        Native::Side => return matches!(b, Native::Side),
+        Native::Put => return matches!(b, Native::Put),
+        Native::Free => return matches!(b, Native::Free),
+        Native::Union => return matches!(b, Native::Union),
+        Native::Give => return matches!(b, Native::Give),
+    }
+}
+
+fn same_op(a: Op, b: Op) -> bool
+    ensures sound { result ≡ true → a ≡ b }
+    ensures complete { a ≡ b → result ≡ true }
+{
+    match a {
+        Op::Add => return matches!(b, Op::Add),
+        Op::Sub => return matches!(b, Op::Sub),
+        Op::Mul => return matches!(b, Op::Mul),
+        Op::Div => return matches!(b, Op::Div),
+        Op::Mod => return matches!(b, Op::Mod),
+        Op::Pow => return matches!(b, Op::Pow),
+        Op::Max => return matches!(b, Op::Max),
+        Op::Min => return matches!(b, Op::Min),
+        Op::Xor => return matches!(b, Op::Xor),
+        Op::And => return matches!(b, Op::And),
+        Op::Or => return matches!(b, Op::Or),
+        Op::Log => return matches!(b, Op::Log),
+        Op::Cmp => return matches!(b, Op::Cmp),
+    }
+}
+
+fn same_code(a: &Rc<Code>, b: &Rc<Code>) -> bool
+    ensures sound { result ≡ true → a.now ≡ b.now }
+    ensures complete { a.now ≡ b.now → result ≡ true }
+{
+    if Rc::ptr_eq(a, b) { return true; }
+    match (a.as_ref(), b.as_ref()) {
+        (Code::Lit(x), Code::Lit(y)) => return x.equal(y),
+        (Code::Access(i), Code::Access(j)) => return *i == *j,
+        (Code::Id, Code::Id) | (Code::Left, Code::Left) |
+        (Code::Right, Code::Right) | (Code::Call, Code::Call) => return true,
+        (Code::Seq(x,y), Code::Seq(u,v)) | (Code::Fork(x,y), Code::Fork(u,v)) |
+        (Code::Split(x,y), Code::Split(u,v)) | (Code::Applied(x,y), Code::Applied(u,v)) =>
+            return same_code(x,u) && same_code(y,v),
+        (Code::Fix(x), Code::Fix(y)) | (Code::Lam(x), Code::Lam(y)) |
+        (Code::Closed(x), Code::Closed(y)) | (Code::Memo(x), Code::Memo(y)) => return same_code(x,y),
+        (Code::Prim(x), Code::Prim(y)) => return same_op(*x, *y),
+        (Code::Try(i,x), Code::Try(j,y)) => return same_native(*i,*j) && same_code(x,y),
+        _ => false,
+    }
+}
+
+fn same_value(a: &Rc<V>, b: &Rc<V>) -> bool
+    ensures sound { result ≡ true → a.now ≡ b.now }
+    ensures complete { a.now ≡ b.now → result ≡ true }
+{
+    if Rc::ptr_eq(a, b) { return true; }
+    match (a.as_ref(), b.as_ref()) {
+        (V::Num(x), V::Num(y)) => x.equal(y),
+        (V::Pair(x,y), V::Pair(u,v)) => same_value(x,u) && same_value(y,v),
+        (V::Clos(c,x), V::Clos(k,y)) => same_code(c,k) && same_value(x,y),
+        _ => false,
+    }
+}
+
+fn same_tree(a: &Rc<Tree>, b: &Rc<Tree>) -> bool
+    ensures sound { result ≡ true → a.now ≡ b.now }
+    ensures complete { a.now ≡ b.now → result ≡ true }
+{
+    if Rc::ptr_eq(a, b) { return true; }
+    match (a.as_ref(), b.as_ref()) {
+        (Tree::Known(x), Tree::Known(y)) => same_value(x,y),
+        (Tree::Nat(i), Tree::Nat(j)) | (Tree::Any(i), Tree::Any(j)) => *i == *j,
+        (Tree::Pair(x,y), Tree::Pair(u,v)) => same_tree(x,u) && same_tree(y,v),
+        (Tree::Clos(c,x), Tree::Clos(k,y)) => same_code(c,k) && same_tree(x,y),
+        _ => false,
+    }
+}
+
+fn same_fact(a: &Fact, b: &Fact) -> bool
+    ensures sound { result ≡ true → a.now ≡ b.now }
+    ensures complete { a.now ≡ b.now → result ≡ true }
+{
+    match (a,b) {
+        (Fact::Same(x,y), Fact::Same(u,v)) | (Fact::Succ(x,y), Fact::Succ(u,v)) =>
+            same_tree(x,u) && same_tree(y,v),
+        (Fact::Below(i,x), Fact::Below(j,y)) => *i == *j && same_tree(x,y),
+        (Fact::Calls(i,x,y,r), Fact::Calls(j,u,v,s)) =>
+            same_op(*i,*j) && same_tree(x,u) && same_tree(y,v) && same_tree(r,s),
+        (Fact::Ran(i,x,y), Fact::Ran(j,u,v)) => same_native(*i,*j) && same_tree(x,u) && same_tree(y,v),
+        (Fact::Declines(i,x), Fact::Declines(j,y)) => same_native(*i,*j) && same_tree(x,y),
+        (Fact::Gives(c,x,y), Fact::Gives(k,u,v)) => same_code(c,k) && same_tree(x,u) && same_tree(y,v),
+        _ => false,
+    }
+}
+
+ghost { use melted.Natural as N };
+
+fn equal_tree(a: &Rc<Tree>, b: &Rc<Tree>) -> bool
+    ensures { result ≡ E.trees.0 a.now b.now }
+{
+    same_tree(a,b)
+}
+
+fn matches_fact(f: Option<Fact>, g: &Fact) -> bool
+    ensures { result ≡ D.facts.0 f (Some g.now) }
+{
+    match f {
+        Some(x) => same_fact(&x, g),
+        None => false,
+    }
+}
+
+fn copy_fact(f: &Fact) -> Fact
+    ensures { result ≡ f.now }
+{
+    match f {
+        Fact::Same(x,y) => Fact::Same(x.clone(), y.clone()),
+        Fact::Succ(x,y) => Fact::Succ(x.clone(), y.clone()),
+        Fact::Below(k,x) => Fact::Below(*k, x.clone()),
+        Fact::Calls(op,x,y,r) => Fact::Calls(*op, x.clone(), y.clone(), r.clone()),
+        Fact::Ran(op,e,r) => Fact::Ran(*op, e.clone(), r.clone()),
+        Fact::Declines(op,e) => Fact::Declines(*op, e.clone()),
+        Fact::Gives(c,e,r) => Fact::Gives(c.clone(), e.clone(), r.clone()),
+    }
+}
+
+fn cited(fs: &Facts, i: u64) -> Option<Fact>
+    ensures { result ≡ get_elem? fs.now i }
+{
+    let Facts::More(f, rest) = fs else { return None; };
+    if i == 0 { return Some(copy_fact(f)); }
+    cited(rest.as_ref(), i - 1)
+}
+
+fn relay(x: Option<Fact>, y: Option<Fact>) -> Option<Fact>
+    ensures { result ≡ D.relay x y }
+{
+    let Some(Fact::Same(a,b)) = x else { return None; };
+    match y {
+        Some(Fact::Same(c,d)) => if equal_tree(&b,&c) { Some(Fact::Same(a,d)) } else { None },
+        Some(Fact::Succ(d,c)) => if equal_tree(&b,&c) { Some(Fact::Succ(d,a)) } else { None },
+        _ => None,
+    }
+}
+
+fn same_key(x: &V, y: &V) -> bool
+    ensures { result ≡ C.sameKey x.now y.now }
+{
+    let V::Pair(_, a) = x else { return false; };
+    let V::Pair(_, b) = y else { return false; };
+    match (a.as_ref(), b.as_ref()) {
+        (V::Num(i), V::Num(j)) => i.equal(j),
+        (V::Pair(p, u), V::Pair(q, v)) => {
+            let V::Num(i) = u.as_ref() else { return false; };
+            let V::Num(j) = v.as_ref() else { return false; };
+            i.equal(j) && same_key(p.as_ref(), q.as_ref())
+        }
+        _ => false,
+    }
+}
+
+fn pair(a: Rc<Tree>, b: Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ T.pair a b }
+{
+    Rc::new(Tree::Pair(a,b))
+}
+
+fn recall(b: Rc<Tree>, x: Option<Fact>) -> Option<Fact>
+    ensures { result ≡ D.recall b x }
+{
+    let Some(Fact::Ran(Native::Put, e, w)) = x else { return None; };
+    let Tree::Pair(args, _) = e.as_ref() else { return None; };
+    let Tree::Pair(left, v) = args.as_ref() else { return None; };
+    let Tree::Pair(_, key) = left.as_ref() else { return None; };
+    let Tree::Known(k) = key.as_ref() else { return None; };
+    if !same_key(k.as_ref(), k.as_ref()) { return None; }
+    let request = pair(pair(b, key.clone()), w);
+    let found = pair(known(Nat::from_u64(1)), v.clone());
+    Some(Fact::Ran(Native::AtKey, request, found))
+}
+
+fn pack(t: Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ D.pack t }
+{
+    match t.as_ref() {
+        Tree::Pair(a,b) => join(pack(a.clone()), pack(b.clone())),
+        Tree::Clos(c,a) => close(c.clone(), pack(a.clone())),
+        _ => t,
+    }
+}
+
+fn trim_v(n: u64, v: &Rc<V>) -> Rc<V>
+    ensures { result ≡ K.trimV n v.now }
+{
+    if n == 0 { return Rc::new(V::Num(Nat::zero())); }
+    match v.as_ref() {
+        V::Pair(a,b) => Rc::new(V::Pair(trim_v(n-1,a), b.clone())),
+        _ => v.clone(),
+    }
+}
+
+fn trim(n: u64, t: &Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ K.trim n t.now }
+{
+    if n == 0 { return known(Nat::zero()); }
+    match t.as_ref() {
+        Tree::Known(v) => Rc::new(Tree::Known(trim_v(n, v))),
+        Tree::Pair(a,b) => join(trim(n-1,a), b.clone()),
+        _ => t.clone(),
+    }
+}
+
+fn narrow(op: Native, t: &Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ K.narrow op t.now }
+{
+    match op {
+        Native::AtKey | Native::TextEq => trim(2,t),
+        Native::Put => trim(3,t),
+        _ => t.clone(),
+    }
+}
+
+fn infer(ts: &Facts, fs: &Facts, w: &Reason) -> Option<Fact>
+    ensures { result ≡ D.infer ts.now fs.now w.now }
+{
+    match w {
+        Reason::Premise(i) => cited(fs, *i),
+        Reason::Saved(i) => cited(ts, *i),
+        Reason::Identity(a) => Some(Fact::Same(a.clone(), a.clone())),
+        Reason::Via(i,j) => relay(cited(fs,*i), cited(fs,*j)),
+        Reason::After(i,b) => recall(b.clone(), cited(fs,*i)),
+        Reason::Compute(op, e) => match symbolic(*op, e) {
+            None => None,
+            Some(None) => Some(Fact::Declines(*op, e.clone())),
+            Some(Some(x)) => Some(Fact::Ran(*op, e.clone(), pack(x))),
+        },
+    }
+}
+
+fn check(ts: &Facts, fs: &Facts, g: &Fact, w: &Reason) -> bool
+    ensures { result ≡ D.check ts.now fs.now g.now w.now }
+{
+    matches_fact(infer(ts,fs,w), g)
+}
+
+fn one(ts: &Facts, fs: &Facts, g: &Fact, h: &Hint) -> bool
+    ensures { result ≡ K.one ts.now fs.now g.now h.now }
+{
+    match h {
+        Hint::Cite(w) => return check(ts,fs,g,w),
+        Hint::Decide => match g {
+            Fact::Ran(op,e,_) | Fact::Declines(op,e) =>
+                return check(ts,fs,g,&Reason::Compute(*op,e.clone())),
+            _ => return false,
+        },
+        Hint::Scanned(i) => {
+            let Fact::Ran(op,e,v) = g else { return false; };
+            let trimmed = Fact::Ran(*op, narrow(*op,e), v.clone());
+            check(ts,fs,&trimmed,&Reason::Premise(*i))
+        }
+    }
+}
+
+// A definite answer is Some(Some(tree)), a definite refusal Some(None).
+// None means that these rules do not establish either result.
+type Answer = Option<Option<Rc<Tree>>>;
+
+fn constant(v: Rc<V>) -> Rc<Tree>
+    ensures { result ≡ T.known v }
+{
+    Rc::new(Tree::Known(v))
+}
+
+fn cons(a: Rc<Tree>, xs: Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ N.cons a xs }
+{
+    pair(known(Nat::from_u64(1)), pair(a,xs))
+}
+
+fn nil() -> Rc<Tree>
+    ensures { result ≡ N.nil }
+{
+    let z = Rc::new(V::Num(Nat::zero()));
+    constant(Rc::new(V::Pair(z.clone(),z)))
+}
+
+fn hit(a: Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ N.hit a }
+{
+    pair(known(Nat::from_u64(1)),a)
+}
+
+fn bind(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.bind e.now) }
+{
+    let Tree::Pair(_, x) = e else { return None; };
+    let Tree::Pair(tag, rest) = x.as_ref() else { return None; };
+    let Tree::Known(v) = tag.as_ref() else { return None; };
+    let V::Num(n) = v.as_ref() else { return None; };
+    if !n.is_zero() { return Some(None); }
+    let Tree::Pair(y, _) = rest.as_ref() else { return None; };
+    let c = Code::Applied(Rc::new(Code::Right), Rc::new(Code::Left));
+    Some(Some(Rc::new(Tree::Clos(Rc::new(c),y.clone()))))
+}
+
+fn fetch(k: &Rc<V>, m: &Tree) -> Option<Rc<Tree>>
+    ensures { result ≡ specs.erase (N.fetch k.now m.now) }
+{
+    match m {
+        Tree::Known(v) => {
+            let args = Rc::new(V::Pair(Rc::new(V::Num(Nat::zero())), k.clone()));
+            let x = shortcut(Native::AtKey, Rc::new(V::Pair(args,v.clone())))?;
+            Some(constant(x))
+        }
+        Tree::Pair(_, fields) => {
+            let Tree::Pair(row, tail) = fields.as_ref() else { return None; };
+            match row.as_ref() {
+                Tree::Pair(key, a) => {
+                    let Tree::Known(h) = key.as_ref() else { return None; };
+                    if same_key(k.as_ref(), h.as_ref()) { return Some(hit(a.clone())); }
+                }
+                Tree::Known(v) => {
+                    let V::Pair(h,a) = v.as_ref() else { return None; };
+                    if same_key(k.as_ref(), h.as_ref()) { return Some(hit(constant(a.clone()))); }
+                }
+                _ => return None,
+            }
+            fetch(k,tail.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn find(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.find e.now) }
+{
+    let Tree::Pair(a, xs) = e else { return None; };
+    match a.as_ref() {
+        Tree::Pair(_, b) => {
+            let Tree::Known(k) = b.as_ref() else { return None; };
+            return Some(Some(fetch(k,xs.as_ref())?));
+        }
+        Tree::Known(v) => {
+            let V::Pair(_, k) = v.as_ref() else { return None; };
+            return Some(Some(fetch(k,xs.as_ref())?));
+        }
+        _ => return None,
+    }
+}
+
+fn digit(a: &Nat, b: &Nat, old: u64) -> u64
+    ensures { result ≡ C.digit a.now b.now old }
+{
+    if a.less(b) { return 0; }
+    if a.equal(b) { return old; }
+    2
+}
+
+fn rank(x: &V, y: &V, old: u64) -> u64
+    ensures { result ≡ C.rank x.now y.now old }
+{
+    let V::Pair(_,a) = x else { return old; };
+    let V::Pair(_,b) = y else { return old; };
+    match (a.as_ref(),b.as_ref()) {
+        (V::Num(i),V::Num(j)) => digit(i,j,old),
+        (V::Num(_),V::Pair(_,_)) => 0,
+        (V::Pair(_,_),V::Num(_)) => 2,
+        (V::Pair(p,u),V::Pair(q,v)) => {
+            let V::Num(i) = u.as_ref() else { return old; };
+            let V::Num(j) = v.as_ref() else { return old; };
+            rank(p.as_ref(), q.as_ref(), digit(i,j,old))
+        }
+        _ => old,
+    }
+}
+
+fn order(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.order e.now) }
+{
+    let Tree::Pair(a,b) = e else { return None; };
+    let Tree::Pair(_,x) = a.as_ref() else { return None; };
+    match x.as_ref() {
+        Tree::Known(v) => {
+            let Tree::Known(w) = b.as_ref() else { return None; };
+            Some(Some(known(Nat::from_u64(rank(v.as_ref(), w.as_ref(), 1)))))
+        }
+        Tree::Clos(_,_) | Tree::Nat(_) => Some(Some(known(Nat::from_u64(1)))),
+        _ => None,
+    }
+}
+
+fn nth(xs: &Tree, i: u64) -> Option<Rc<Tree>>
+    ensures { result ≡ specs.erase (N.nth xs.now i) }
+{
+    match xs {
+        Tree::Known(v) => {
+            let args = Rc::new(V::Pair(Rc::new(V::Num(Nat::zero())),v.clone()));
+            let x = shortcut(Native::AtIndex, Rc::new(V::Pair(args,Rc::new(V::Num(Nat::from_u64(i))))))?;
+            Some(constant(x))
+        }
+        Tree::Pair(_, fields) => {
+            let Tree::Pair(a, tail) = fields.as_ref() else { return None; };
+            if i == 0 { return Some(hit(a.clone())); }
+            nth(tail.as_ref(),i - 1)
+        }
+        _ => None,
+    }
+}
+
+fn select(xs: &Tree, i: u64) -> Answer
+    ensures { result ≡ N.answer (N.done (N.nth xs.now i)) }
+{
+    Some(Some(nth(xs,i)?))
+}
+
+fn element(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.element e.now) }
+{
+    let Tree::Pair(a,b) = e else { return None; };
+    let Tree::Pair(_,xs) = a.as_ref() else { return None; };
+    let Tree::Known(v) = b.as_ref() else { return None; };
+    let V::Num(n) = v.as_ref() else { return None; };
+    let Some(i) = n.to_u64() else { return Some(None); };
+    select(xs.as_ref(), i)
+}
+
+fn count(xs: &Tree) -> Option<Nat>
+    ensures { result ≡ specs.erase (N.count xs.now) }
+{
+    match xs {
+        Tree::Known(v) => {
+            let x = shortcut(Native::Length, Rc::new(V::Pair(Rc::new(V::Num(Nat::zero())),v.clone())))?;
+            let V::Num(n) = x.as_ref() else { return None; };
+            Some(n.clone())
+        }
+        Tree::Pair(_, fields) => {
+            let Tree::Pair(_, tail) = fields.as_ref() else { return None; };
+            Some(count(tail.as_ref())?.add(&Nat::from_u64(1)))
+        }
+        _ => None,
+    }
+}
+
+fn length(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.size e.now) }
+{
+    let Tree::Pair(_,xs) = e else { return None; };
+    Some(Some(known(count(xs.as_ref())?)))
+}
+
+fn prepend(xs: &V, y: &Rc<Tree>) -> Option<Rc<Tree>>
+    ensures { result ≡ specs.erase (N.prepend xs.now y.now) }
+{
+    let V::Pair(_,fields) = xs else { return Some(y.clone()); };
+    let V::Pair(a,tail) = fields.as_ref() else { return Some(y.clone()); };
+    Some(cons(constant(a.clone()),prepend(tail.as_ref(),y)?))
+}
+
+fn cat(xs: &Tree, y: &Rc<Tree>) -> Option<Rc<Tree>>
+    ensures { result ≡ specs.erase (N.cat xs.now y.now) }
+{
+    match xs {
+        Tree::Known(v) => prepend(v.as_ref(),y),
+        Tree::Pair(_,fields) => {
+            let Tree::Pair(a,tail) = fields.as_ref() else { return None; };
+            Some(cons(a.clone(),cat(tail.as_ref(),y)?))
+        }
+        _ => None,
+    }
+}
+
+fn concat(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.concat e.now) }
+{
+    let Tree::Pair(a,b) = e else { return None; };
+    match a.as_ref() {
+        Tree::Pair(_,xs) => Some(Some(cat(xs.as_ref(), b)?)),
+        Tree::Known(v) => {
+            let V::Pair(_,xs) = v.as_ref() else { return None; };
+            Some(Some(prepend(xs.as_ref(), b)?))
+        }
+        _ => None,
+    }
+}
+
+// Preserve the packed tail under an open insertion. Never descend past
+// the first greater or equal key. All copied rows get the canonical tag.
+fn packed(k: &Rc<V>, v: &Rc<Tree>, m: &V) -> Option<Rc<Tree>>
+    ensures { result ≡ specs.erase (N.packed k.now v.now m.now) }
+{
+    let new = pair(constant(k.clone()), v.clone());
+    let V::Pair(t, fields) = m else { return Some(cons(new,nil())); };
+    let V::Pair(row, xs) = fields.as_ref() else { return Some(cons(new,nil())); };
+    let V::Pair(h, a) = row.as_ref() else { return Some(cons(new,nil())); };
+    let old = pair(constant(h.clone()),constant(a.clone()));
+    let n = rank(k.as_ref(),h.as_ref(),1);
+    if n == 0 {
+        let rest = pair(constant(t.clone()),pair(old,constant(xs.clone())));
+        return Some(cons(new,rest));
+    }
+    if n == 1 { return Some(cons(new,constant(xs.clone()))); }
+    Some(cons(old,packed(k,v,xs.as_ref())?))
+}
+
+fn insert(k: &Rc<V>, v: &Rc<Tree>, m: &Tree) -> Option<Rc<Tree>>
+    ensures { result ≡ specs.erase (N.insert k.now v.now m.now) }
+{
+    if let Tree::Known(data) = m { return packed(k,v,data.as_ref()); }
+    let Tree::Pair(t,fields) = m else { return None; };
+    let Tree::Pair(row,xs) = fields.as_ref() else { return None; };
+    let (h,a) = match row.as_ref() {
+        Tree::Pair(key,a) => {
+            let Tree::Known(h) = key.as_ref() else { return None; };
+            (h.clone(),a.clone())
+        }
+        Tree::Known(data) => {
+            let V::Pair(h,a) = data.as_ref() else { return None; };
+            (h.clone(),constant(a.clone()))
+        }
+        _ => return None,
+    };
+    let new = pair(constant(k.clone()), v.clone());
+    let old = pair(constant(h.clone()),a);
+    let n = rank(k.as_ref(),h.as_ref(),1);
+    if n == 0 { return Some(cons(new,pair(t.clone(),pair(old,xs.clone())))); }
+    if n == 1 { return Some(cons(new,xs.clone())); }
+    Some(cons(old,insert(k,v,xs.as_ref())?))
+}
+
+fn added(k: &Rc<V>, v: &Rc<Tree>, m: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.done (N.insert k.now v.now m.now)) }
+{
+    Some(Some(insert(k,v,m)?))
+}
+
+fn write(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.write e.now) }
+{
+    let Tree::Pair(args,xs) = e else { return None; };
+    match args.as_ref() {
+        Tree::Pair(first,v) => match first.as_ref() {
+            Tree::Pair(_,key) => {
+                let Tree::Known(k) = key.as_ref() else { return None; };
+                return added(k,v,xs.as_ref());
+            }
+            Tree::Known(data) => {
+                let V::Pair(_,k) = data.as_ref() else { return None; };
+                return added(k,v,xs.as_ref());
+            }
+            _ => return None,
+        }
+        Tree::Known(data) => {
+            let V::Pair(first,v) = data.as_ref() else { return None; };
+            let V::Pair(_,k) = first.as_ref() else { return None; };
+            return added(k,&constant(v.clone()),xs.as_ref());
+        }
+        _ => None,
+    }
+}
+
+fn expose(v: &Rc<V>) -> Rc<Tree>
+    ensures { result ≡ N.expose v.now }
+{
+    match v.as_ref() {
+        V::Pair(a,b) => pair(expose(a), expose(b)),
+        _ => constant(v.clone()),
+    }
+}
+
+fn spread(t: &Rc<Tree>) -> Rc<Tree>
+    ensures { result ≡ N.spread t.now }
+{
+    match t.as_ref() {
+        Tree::Pair(a,b) => pair(spread(a),spread(b)),
+        Tree::Known(v) => expose(v),
+        _ => t.clone(),
+    }
+}
+
+fn compare(x: &Tree, y: &Tree) -> Option<bool>
+    ensures { result ≡ specs.erase (N.compare x.now y.now) }
+{
+    let Tree::Pair(_, a) = x else { return None; };
+    let Tree::Pair(_, b) = y else { return None; };
+    match a.as_ref() {
+        Tree::Known(v) => {
+            let V::Num(_) = v.as_ref() else { return None; };
+            match b.as_ref() {
+                Tree::Known(w) => match w.as_ref() {
+                    V::Num(_) => return Some(true),
+                    _ => return None,
+                },
+                Tree::Pair(_,_) => return Some(false),
+                _ => return None,
+            }
+        }
+        Tree::Pair(left,xs) => {
+            let Tree::Known(v) = left.as_ref() else { return None; };
+            let V::Num(i) = v.as_ref() else { return None; };
+            match b.as_ref() {
+                Tree::Known(w) => match w.as_ref() {
+                    V::Num(_) => return Some(false),
+                    _ => return None,
+                },
+                Tree::Pair(right,ys) => {
+                    let Tree::Known(w) = right.as_ref() else { return None; };
+                    let V::Num(j) = w.as_ref() else { return None; };
+                    if !i.equal(j) { return Some(false); }
+                    return compare(xs.as_ref(),ys.as_ref());
+                }
+                _ => return None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn text_eq(x: &Rc<Tree>, y: &Rc<Tree>) -> Answer
+    ensures { result ≡ N.answer (N.equal x.now y.now) }
+{
+    let b = compare(spread(x).as_ref(), spread(y).as_ref())?;
+    if b { return Some(Some(known(Nat::from_u64(1)))); }
+    Some(Some(known(Nat::zero())))
+}
+
+fn strings(e: &Tree) -> Answer
+    ensures { result ≡ N.answer (N.strings e.now) }
+{
+    let Tree::Pair(args,y) = e else { return None; };
+    match args.as_ref() {
+        Tree::Pair(_,x) => return text_eq(x,y),
+        Tree::Known(v) => {
+            let V::Pair(_,x) = v.as_ref() else { return None; };
+            return text_eq(&constant(x.clone()),y);
+        }
+        _ => None,
+    }
+}
+
+fn symbolic(op: Native, e: &Rc<Tree>) -> Answer
+    ensures { result ≡ N.run op e.now }
+{
+    if let Tree::Known(v) = e.as_ref() {
+        return match shortcut(op,v.clone()) {
+            Some(w) => Some(Some(constant(w))),
+            None => Some(None),
+        };
+    }
+    match op {
+        Native::Give => return bind(e.as_ref()),
+        Native::AtKey => return find(e.as_ref()),
+        Native::Put => return write(e.as_ref()),
+        Native::AtIndex => return element(e.as_ref()),
+        Native::Length => return length(e.as_ref()),
+        Native::Append => return concat(e.as_ref()),
+        Native::Side => return order(e.as_ref()),
+        Native::TextEq => return strings(e.as_ref()),
+        _ => None,
+    }
+}

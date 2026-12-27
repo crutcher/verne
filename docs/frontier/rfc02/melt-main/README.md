@@ -56,7 +56,8 @@ What else is in the way, from reading and not from trying:
 
 ## Repeat it
 
-On the branch `rfc02/engines-fast`, with [melt's setup](../melt#repeat-it), and this folder, `melt` and `melt-proof` from here beside it. A minute, once the printer is there.
+On the branch `rfc02/engines-fast`, with [melt's setup](../melt#repeat-it), and this folder and `melt` from here beside it. It was checked with an earlier [melt-proof](../melt-proof), whose compiler takes other arguments, and stops with an error on today's. So take that one from
+`7c16542c3`: `git checkout 7c16542c3 -- docs/frontier/rfc02/melt-proof`. A minute, once the printer is there.
 
 ```sh
 bazel build //crates/verne/lower/driver:lower_driver_unproved    # Verne's lowering as a program; no proofs

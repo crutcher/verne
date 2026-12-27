@@ -1,0 +1,270 @@
+-- A shortcut may answer, decline to the original code, or get stuck on
+-- a register. In the first two cases it works for every completion.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, ◌∙◌
+use machine.Core as C
+from machine.Core use V, Native, num, shortcut, atIndex, atKey, textEq, appendOp, lengthOp, sideOp, putOp, giveOp
+from melted.Tree use Regs, Tree, build, known, any
+use melted.Tree as T
+
+abbrev pub Finds : (Tree → Option (Option Tree)) → List Tree → Type 0
+Finds run [] = Unit {0}
+Finds run (e ∷ es) = ((t : Tree) × (run e ≡ some (some t))) × Finds run es
+
+-- An answer, a refusal, or nothing at all when a register is in the way.
+-- The examples must get an answer.
+abbrev pub Symbolic : Native → List Tree → Type 0
+Symbolic op examples = (run : Tree → Option (Option Tree)) ×
+  ((e t : Tree) → run e ≡ some (some t) → (s : Regs) → shortcut op (build s e) ≡ some (build s t)) ×
+  ((e : Tree) → run e ≡ some none → (s : Regs) → shortcut op (build s e) ≡ none) ×
+  Finds run examples
+
+abbrev pub key : Tree
+key = known (C.pair (num 0) (num 5))
+
+abbrev pub other : Tree
+other = known (C.pair (num 0) (num 6))
+
+abbrev pub cons : Tree → Tree → Tree
+cons a t = T.pair (known (num 1)) (T.pair a t)
+
+abbrev pub nil : Tree
+nil = known (C.pair (num 0) (num 0))
+
+abbrev pub args : Tree → Tree → Tree
+args a b = T.pair (T.pair (any 0) a) b
+
+-- Keep the equation next to each decision. Reading an answer only needs
+-- the constructor and the payload. The equation is for the proof below.
+pub data Trial {A B : Type 0} (view : Regs → A → B) (f : Regs → B) : Type 0 where
+  wait : Trial view f
+  got : (x : A) → ((s : Regs) → f s ≡ view s x) → Trial view f
+
+abbrev pub choose : {A B : Type 0} {view : Regs → A → B} {f g : Regs → B} (p : Bool) →
+    Trial view f → Trial view g → Trial view (λ s. cond p (f s) (g s))
+choose true x y = x
+choose false x y = y
+
+abbrev pub read : Regs → Option Tree → Option V
+read s none = none
+read s (some t) = some (build s t)
+
+abbrev pub Value : (Regs → V) → Type 0
+Value = Trial build
+
+abbrev pub Result : (Regs → Option V) → Type 0
+Result = Trial read
+
+abbrev pub done : {f : Regs → V} → Value f → Result (λ s. some (f s))
+done wait = wait
+done (got x h) = got (some x) (λ s. ap some (h s))
+
+abbrev pub answer : {f : Regs → Option V} → Result f → Option (Option Tree)
+answer wait = none
+answer (got x _) = some x
+
+pub valid : {f : Regs → Option V} (r : Result f) (x : Option Tree) → answer r ≡ some x →
+    (s : Regs) → f s ≡ read s x
+valid wait x e s = absurd cc
+valid (got y h) x e s = h s ∙ ap (read s) (cc)
+
+abbrev pub Run : Native → Type 0
+Run op = (e : Tree) → Result (λ s. shortcut op (build s e))
+
+-- Bind returns a closure over the payload, even when it is unknown.
+abbrev pub bind : Run giveOp
+bind (T.pair _ (T.pair (known (num zero)) (T.pair x _))) =
+    got (some (T.clos (C.applied C.right C.left) x)) (λ _. refl)
+bind (T.pair _ (T.pair (known (num (suc _))) _)) = got none (λ _. refl)
+bind _ = wait
+
+-- A lookup that runs out of list still succeeds. Its result is the
+-- encoded empty option. Stop at the first matching key.
+abbrev pub hit : Tree → Tree
+hit a = T.pair (known (num 1)) a
+
+abbrev pub fetch : (k : V) (m : Tree) → Value (λ s. C.fetch k (build s m))
+fetch k (known m) = got (known (C.fetch k m)) (λ _. refl)
+fetch k (T.pair _ (T.pair (T.pair (known h) a) xs)) =
+    choose (C.sameKey k h) (got (hit a) (λ _. refl)) (fetch k xs)
+fetch k (T.pair _ (T.pair (known (C.pair h a)) xs)) =
+    choose (C.sameKey k h) (got (hit (known a)) (λ _. refl)) (fetch k xs)
+fetch k _ = wait
+
+abbrev pub find : Run atKey
+find (T.pair (T.pair _ (known k)) xs) = done (fetch k xs)
+find (T.pair (known (C.pair _ k)) xs) = done (fetch k xs)
+find _ = wait
+
+-- On insertion the earlier rows are rebuilt with the canonical tag.
+abbrev pub push : {f : Regs → V} (a : Tree) → Value f → Value (λ s. C.consV (build s a) (f s))
+push a wait = wait
+push a (got t h) = got (cons a t) (λ s. ap (C.consV (build s a)) (h s))
+
+abbrev pub row : (k : V) (v t : Tree) (h : V) (a xs : Tree) →
+    Value (λ s. C.putV k (build s v) (build s xs)) →
+    Value (λ s. C.putV k (build s v) (C.pair (build s t) (C.pair (C.pair h (build s a)) (build s xs))))
+row k v t h a xs more =
+  let n = C.rank k h 1 in
+  let new = T.pair (known k) v in
+  let old = T.pair (known h) a in
+  choose (eqb n 0) (got (cons new (T.pair t (T.pair old xs))) (λ _. refl))
+    (choose (eqb n 1) (got (cons new xs) (λ _. refl)) (push old more))
+
+-- A packed tail can still receive an open value. Follow its spine only.
+abbrev pub packed : (k : V) (v : Tree) (m : V) → Value (λ s. C.putV k (build s v) m)
+packed k v (C.pair t (C.pair (C.pair h a) xs)) =
+    row k v (known t) h (known a) (known xs) (packed k v xs)
+packed k v _ = got (cons (T.pair (known k) v) nil) (λ _. refl)
+
+abbrev pub insert : (k : V) (v m : Tree) → Value (λ s. C.putV k (build s v) (build s m))
+insert k v (known m) = packed k v m
+insert k v (T.pair t (T.pair (T.pair (known h) a) xs)) = row k v t h a xs (insert k v xs)
+insert k v (T.pair t (T.pair (known (C.pair h a)) xs)) = row k v t h (known a) xs (insert k v xs)
+insert k v _ = wait
+
+abbrev pub write : Run putOp
+write (T.pair (T.pair (T.pair _ (known k)) v) xs) = done (insert k v xs)
+write (T.pair (T.pair (known (C.pair _ k)) v) xs) = done (insert k v xs)
+write (T.pair (known (C.pair (C.pair _ k) v)) xs) = done (insert k (known v) xs)
+write _ = wait
+
+-- The index must fit a word. Only earlier cells and the chosen one
+-- have to be visible. The tail after that cell can be a register.
+abbrev pub nth : (xs : Tree) (i : ℕ) → Value (λ s. C.lookup (build s xs) i)
+nth (known xs) i = got (known (C.lookup xs i)) (λ _. refl)
+nth (T.pair _ (T.pair a xs)) i =
+    choose (eqb i 0) (got (hit a) (λ _. refl)) (nth xs (i - 1))
+nth _ _ = wait
+
+abbrev pub element : Run atIndex
+element (T.pair (T.pair _ xs) (known (num i))) =
+    choose (ltb i (2 ^ 64)) (done (nth xs i)) (got none (λ _. refl))
+element _ = wait
+
+abbrev pub count : (xs : Tree) → Trial (λ _ n. n) (λ s. C.lengthV (build s xs))
+count (known xs) = got (C.lengthV xs) (λ _. refl)
+count (T.pair _ (T.pair _ xs)) =
+    elim (count xs) [ wait ↦ wait | got n h ↦ got (suc n) (λ s. ap suc (h s)) ]
+count _ = wait
+
+abbrev pub size : Run lengthOp
+size (T.pair _ xs) =
+    elim (count xs) [ wait ↦ wait | got n h ↦ got (some (known (num n))) (λ s. ap (λ m. some (num m)) (h s)) ]
+size _ = wait
+
+-- Append reads no part of the second list.
+abbrev pub prepend : (xs : V) (y : Tree) → Value (λ s. C.appendV xs (build s y))
+prepend (C.pair _ (C.pair a xs)) y = push (known a) (prepend xs y)
+prepend _ y = got y (λ _. refl)
+
+abbrev pub cat : (xs y : Tree) → Value (λ s. C.appendV (build s xs) (build s y))
+cat (known xs) y = prepend xs y
+cat (T.pair _ (T.pair a xs)) y = push a (cat xs y)
+cat _ y = wait
+
+abbrev pub concat : Run appendOp
+concat (T.pair (T.pair _ xs) y) = done (cat xs y)
+concat (T.pair (known (C.pair _ xs)) y) = done (prepend xs y)
+concat _ = wait
+
+-- A closure or number in the first position leaves the rank unchanged.
+abbrev pub order : Run sideOp
+order (T.pair (T.pair _ (known a)) (known b)) = got (some (known (num (C.rank a b 1)))) (λ _. refl)
+order (T.pair (T.pair _ (T.clos _ _)) _) = got (some (known (num 1))) (λ _. refl)
+order (T.pair (T.pair _ (T.nat _)) _) = got (some (known (num 1))) (λ _. refl)
+order _ = wait
+
+-- Expose packed pairs so the two texts can be read in lockstep. Keep
+-- numbers, closures and registers as leaves.
+abbrev pub expose : V → Tree
+expose (C.pair a b) = T.pair (expose a) (expose b)
+expose v = known v
+
+abbrev pub spread : Tree → Tree
+spread (known v) = expose v
+spread (T.pair a b) = T.pair (spread a) (spread b)
+spread t = t
+
+exposed : (s : Regs) (v : V) → v ≡ build s (expose v)
+exposed s (C.pair a b) = rw (← exposed s a, ← exposed s b) refl
+exposed s _ = refl
+
+pub unchanged : (s : Regs) (t : Tree) → build s t ≡ build s (spread t)
+unchanged s (known x) = exposed s x
+unchanged s (T.pair a b) = rw (← unchanged s a, ← unchanged s b) refl
+unchanged s _ = refl
+
+abbrev pub compare : (x y : Tree) → Trial (λ _ b. b) (λ s. C.sameText (build s x) (build s y))
+compare (T.pair _ (known (num _))) (T.pair _ (known (num _))) = got true (λ _. refl)
+compare (T.pair _ (known (num _))) (T.pair _ (T.pair _ _)) = got false (λ _. refl)
+compare (T.pair _ (T.pair (known (num _)) _)) (T.pair _ (known (num _))) = got false (λ _. refl)
+compare (T.pair _ (T.pair (known (num a)) xs)) (T.pair _ (T.pair (known (num b)) ys)) =
+    choose (eqb a b) (compare xs ys) (got false (λ _. refl))
+compare _ _ = wait
+
+abbrev pub equal : (x y : Tree) → Result (λ s. some (C.truth (C.sameText (build s x) (build s y))))
+equal x y = elim (compare (spread x) (spread y)) [
+    wait ↦ wait
+  | got b h ↦ got (some (known (C.truth b))) (λ s. ap (λ d. some (C.truth d))
+      (ap (λ a. C.sameText a (build s y)) (unchanged s x) ∙
+       ap (C.sameText (build s (spread x))) (unchanged s y) ∙ h s)) ]
+
+abbrev pub strings : Run textEq
+strings (T.pair (T.pair _ x) y) = equal x y
+strings (T.pair (known (C.pair _ x)) y) = equal (known x) y
+strings _ = wait
+
+-- The checker uses one test for every operation. Closed inputs can go
+-- straight to Core. Unsupported open cases stay undecided.
+abbrev pub attempt : (op : Native) → Run op
+attempt op (known v) = elim (shortcut op v) as (λ r. Result (λ _. r)) [
+    none ↦ got none (λ _. refl) | some x ↦ got (some (known x)) (λ _. refl) ]
+attempt giveOp e = bind e
+attempt atKey e = find e
+attempt putOp e = write e
+attempt atIndex e = element e
+attempt lengthOp e = size e
+attempt appendOp e = concat e
+attempt sideOp e = order e
+attempt textEq e = strings e
+attempt _ _ = wait
+
+abbrev pub run : Native → Tree → Option (Option Tree)
+run op e = answer (attempt op e)
+
+pub accepts : (op : Native) (e t : Tree) → run op e ≡ some (some t) → (s : Regs) →
+    shortcut op (build s e) ≡ some (build s t)
+accepts op e t = valid (attempt op e) (some t)
+
+pub refuses : (op : Native) (e : Tree) → run op e ≡ some none → (s : Regs) →
+    shortcut op (build s e) ≡ none
+refuses op e = valid (attempt op e) none
+
+abbrev pub give : Symbolic giveOp (T.pair (any 0) (T.pair (known (num 0)) (T.pair (any 1) (any 2))) ∷ [])
+give = (run giveOp, accepts giveOp, refuses giveOp, ((_, refl), tt))
+
+abbrev pub key-of : Symbolic atKey (args key (cons (T.pair other (any 1)) (cons (T.pair key (any 2)) (any 3))) ∷ [])
+key-of = (run atKey, accepts atKey, refuses atKey, ((_, refl), tt))
+
+abbrev pub put : Symbolic putOp (T.pair (args key (any 1)) (cons (T.pair key (any 2)) (any 3)) ∷ [])
+put = (run putOp, accepts putOp, refuses putOp, ((_, refl), tt))
+
+abbrev pub index : Symbolic atIndex (args (cons (any 1) (any 2)) (known (num 0)) ∷ args (cons (any 1) (cons (any 2) nil)) (known (num 1)) ∷ [])
+index = (run atIndex, accepts atIndex, refuses atIndex, ((_, refl), ((_, refl), tt)))
+
+abbrev pub length : Symbolic lengthOp (T.pair (any 0) (cons (any 1) nil) ∷ [])
+length = (run lengthOp, accepts lengthOp, refuses lengthOp, ((_, refl), tt))
+
+abbrev pub append : Symbolic appendOp (args (cons (any 1) nil) (any 2) ∷ [])
+append = (run appendOp, accepts appendOp, refuses appendOp, ((_, refl), tt))
+
+abbrev pub side : Symbolic sideOp (args key other ∷ [])
+side = (run sideOp, accepts sideOp, refuses sideOp, ((_, refl), tt))
+
+abbrev pub text : Symbolic textEq (args (cons (known (num 4)) (any 1)) (cons (known (num 5)) (any 2)) ∷ [])
+text = (run textEq, accepts textEq, refuses textEq, ((_, refl), tt))

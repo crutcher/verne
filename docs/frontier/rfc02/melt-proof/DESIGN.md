@@ -1,84 +1,68 @@
 # The definition as its own compiler: the theorem
 
-Julia is defined here by `move ours`, a function that takes a state one step further. A program in a small language, *Core* (16 instructions on trees of numbers, pairs and closures), computes it, provably. An untrusted specialiser runs that program on a state known only in part: one method, with unknown arguments, callers and heap. A graph of blocks on registers remains, without a trace of the interpreter. Here is what we claim of such a graph, and why it holds.
+Julia is defined here by `move ours`, a function that takes a state one step further. A program in a small language, *Core* (16 instructions on trees of numbers, pairs and closures), computes it, provably. An untrusted specialiser runs that program on a state known only in part: one method, with unknown arguments, callers and heap. What remains is a graph of blocks on registers, without a trace of the interpreter. This page says what we claim of such graphs, why it holds, and what is open.
 
-**Both theorems below are proved,** without holes or axioms (`bun check.ts`, 8 s from nothing). Graphs of ten Julia methods pass the check in AnTT, but two of them stop a third of the way or sooner; [the README](README.md) has the results and their limits. What is left makes the check faster and joins the graphs to the driver.
+## The theorem
 
-## The choice: search outside, one proved run inside
-
-| | Proved once | When the specialiser changes |
-|---|---|---|
-| (a) prove the specialiser | its 500 lines, every heuristic | prove again |
-| (b) prove each output | nothing | nothing, but each method needs a proof about whole states |
-| **(c) chosen** | `reduce`, Core on trees with registers: 114 lines, 400 of proof | nothing |
-
-Which blocks to make, what to forget at a loop, when to give up: that is search, and stays in TypeScript ([emit.ts](emit.ts)). The output is *right* because Core, run on a tree with registers, arrives at the tree of the next block. `reduce` is that run. Where it would have to look into a register, it asks. The certificate is the **list of answers**, with a short proof term for the facts they rely on. AnTT repeats the run and compares by `refl`.
-
-**To trust at the end:** AnTT's kernel with its built-in numbers, the definition and its encoding of states, and 156 lines that give graphs their meaning ([Tree](src/Tree.antt), [Residual](src/Residual.antt)). Turning blocks into machine code is a separate question.
-
-**Cost in AnTT,** one core: `*` (5 blocks) 4 to 9 s. `s`, a loop (90 blocks), 44 s and 1.8 GB. `gcds` (1,060 blocks, about 30,000 instructions) 274 s and 13 GB. A checker in Rattle, modules 3 to 5, should need about a second for `gcds` (a guess), but adds Rattle's compiler to what is trusted.
-
-**I'd change my mind** if certificates came to need long proofs, or if some method had to be *guaranteed* to compile. Only (a) can promise that.
-
-## The language
-
-A block has a *state* (a tree with registers), *facts* that it relies on, and a *body*:
-
-```
-body ::= leave | jump k block registers | covers k body body        stop; k moves are done; is the budget ≥ k?
-       | down x r body body | arith r op a b body                   x = 0 or x = r + 1; r := a op b
-       | scan r shortcut tree body | unpair x l r body | unnum x r body
-```
-
-`exec p blocks moves b s` returns `{moves; state}`: how far it got, and the state, which it builds only there. Whatever can fail is a line that stops.
-
-## The first theorem
-
-*Started on registers that stand for a state, a checked graph stops within the budget, in exactly the state that the definition reaches after the number of moves that the graph reports.*
+*Take any graphs. If the checker says yes to them, the driver that uses them as shortcuts can't be told from the definition: same states, counts of moves, pauses and reasons to stop.*
 
 ```antt
-compiled : (c : Code) (q : V) (p : Program) → Checked c q p →
-  (j : ℕ) (b : Block) → get_elem? p j ≡ some b → (s : Regs) → All s b.facts → (blocks moves : ℕ) →
-  let x = exec p blocks moves b s in (x.moves ≤ moves) × Moves c q x.moves (build s b.state) x.state
+theorem : (graphs : List Graph) → accepted (watch step see calm) quiet graphs ≡ true →
+  (s : State) (v : V) → S s v → (l : Log) (log : List V) → Schedule I l log → (blocks b fuel : ℕ) →
+  Same see asks S O s l b fuel just
+    (drive just just step see asked log quiet fuel (shortcuts blocks graphs log) b b 0 v)
 ```
 
-`Moves` is a chain of runs of the definition. [Hit.antt](src/Hit.antt) says the same with `move ours`, and no Core is left in it.
+A `Graph` is a program and its evidence, both plain data. The premises are all in the type: one Boolean, that `v` encodes the state `s`, and that `log` encodes the log `l`. `Same` is what was proved of the driver without shortcuts. [Julia.antt](fast/Julia.antt) has this for `move ours`, and [Carried](src/Carried.antt) for any step and view with correct programs.
 
-* **Out of budget, declined, unknown caller:** the graph stops *before* what it can't do, and the definition goes on from there. A decline at the entry is 0 moves and the same state. So the claim is about an exact prefix of moves, not about calls.
-* **Unknown parts** are registers. The claim holds for all their contents, also senseless ones. Core's own fuel is hidden in `Moves`.
-* **As a shortcut in a loop** (RFC 14, and `Budget` on `main`): `offered` gives nothing, or `(k, t)` with `0 < k ≤ budget` and a chain of `k` moves. [Pause.antt](src/Pause.antt) proves for *any* loop that such hits change no answer. By its form it serves both machines, but `main` needs graphs made from its own move.
-* **Not claimed:** progress, as a graph that stops at once is correct. That no state on the way asks for anything is a check of its own (`silent`, module 6).
+The Boolean is `verdict`, for each graph. A function in [Rattle](checker/src/lib.rt), proved equal to it, answers yes for all ten graphs in 2.5 to 5 s of processor time (3.5 and 9 s by the clock in two runs on a busy machine), with at most 26 MB. `gcds`, with 1,060 blocks, takes 0.5 to 0.8 s of it.
 
-## The second theorem
+**To trust:** AnTT's kernel with its built-in numbers, the definition and its encoding of states, and what `drive` and `exec` say. If the Boolean comes from the Rattle program, also Rattle's compiler, and the reader that brings step and graph into its memory: AnTT has not computed the Boolean itself, and the theorem takes it as a premise.
 
-The first already covers words in registers, states built only at stops, one budget test per trip of `k` moves, and a twin loop for short budgets: a block may lie `k` checked moves after another. It doesn't cover registers *worked out from others*, such as a counter's old value or a heap write that waits. Those are equations on registers and have nothing to do with Julia. So [Slim.antt](src/Slim.antt) is a **separate theorem, composed with the first**. Take blocks over registers of any type, each with a function that builds the state at a stop, and a relation `Mirror` between old and new registers. If the checked graph matches every step, with equal counts and `Mirror` kept, the new blocks have the first theorem's property. [Light.antt](src/Light.antt) does it for a loop that no longer adds up its sum. [Words.antt](src/Words.antt) has the equations on 64-bit words that Julia's loops need.
+**Not claimed:** progress (a graph that stops at once is correct), how blocks become machine code, and anything about `main`'s own machine, whose driver needs a theorem of its own. A graph is used only in a state with one thread that waits for nothing, and only once the log has been read to its end: in any other state the driver is the definition alone. If the fuel runs out, the theorem gives the state and the count so far, and doesn't say that the definition would stop there.
 
-## The hard spots
+## Why it holds
 
-| | What deals with it |
+1. **One proved run, and search outside.** Which blocks to make and what to forget at a loop is search, and stays in TypeScript ([emit.ts](emit.ts)). The checker runs Core on *trees with registers* ([`reduce`](src/Reduce.antt)) and compares with the next block. Where the run would look into a register, it asks, and the evidence is the list of answers. So nothing is proved again when the specialiser changes.
+2. **No loop invariants.** To generalise is to jump with a constant in a register: substitution commutes with building.
+3. **A graph makes a prefix of moves.** Out of budget, declined, unknown caller: it stops *before* what it can't do, and the definition goes on. `compiled` ([Theorem](src/Theorem.antt)) says that it stops within the budget, in exactly the state after the moves that it reports, for all contents of the registers.
+4. **No pause is skipped.** A state that shows a request, an end or an event must not be passed. Instead of a second checker, [Watch](src/Watch.antt) has a second *program*: `watch step see w` takes the step, looks at the state before it, and gets stuck unless the view was `w`, the view of a calm state. The same checker on that program settles both.
+5. **The driver** ([Table](src/Table.antt), `held`) asks the graphs before each move, gives them at most the budget that is left, and offers nothing while the log has inputs.
+
+## The entry
+
+A graph fixes 128,000 to 145,000 nodes of the state at its entry, nearly all in the table of definitions. [Enter](src/Enter.antt) is the guard in the theorem: one walk down the block's pattern, which fills the registers on the way, builds nothing, and compares each part without registers as a whole. Proved: if it answers, the registers stand for the state.
+
+If a comparison may stop at equal addresses, as in our Rattle code, and the state shares its definitions with the graph, an entry visits **57 to 69 nodes** in each of the ten graphs. In a TypeScript copy that took 1 to 4 µs on the busy machine. Without sharing it is all of them, 128,101 to 145,073 nodes, 3 to 17 ms. So the runtime must load a graph's constants from the state, once. A Rattle version of the guard isn't written.
+
+Three lengths instead of an address would do in principle: `nothing-redefined` ([Stamp](src/Stamp.antt)) proves that definitions with equal lengths of types, modules and events, reached from the same state, are equal. Missing are that a table has only one encoding, and lengths that can be read without counting. It would only replace one address comparison.
+
+## Faster loops, by a separate theorem
+
+Registers *worked out from others*, such as a counter's old value, are equations on registers and have nothing to do with Julia. [Slim](src/Slim.antt) composes: if a checked graph matches every step of a leaner one, the leaner one keeps the property. The loop of `s` from the second pass ([melt-sink](../melt-sink)), on machine words with one budget test per 24 moves, goes through it ([Loop](fast/Loop.antt), [Drive](fast/Drive.antt)). Such a loop is an `Engine` for `held` and not yet data for the theorem above.
+
+## What is open
+
+* **Rows of the heap as data.** `two_boxes` and `per_round` can carry two rows through their loops with proof terms ([Writes](src/Writes.antt)). As data they stop there instead (19 blocks for 62, 31 for 145).
+* **A redefinition spoils a graph,** also an unrelated one. To survive it, the table has to be a register, and the graph owes only its lookups. [redefine](../redefine) proves when the choice of a method stays.
+* `fast.ts` takes loops on words, not loops that write to the heap. With `PATHS=1` the emitter doesn't finish on `gcds`.
+
+## What the wide specialiser adds
+
+[specialise.ts](../melt/specialise.ts) melts 25 of 30 methods of Base that it hadn't seen, without certificates. [emit.ts](emit.ts) has the certificates and lacks those features. The checker replays the real step, so a feature is free if it only chooses *what to forget* or *what to ask*. It costs something if it *skips* a piece of Core. (Read in both scripts, not tried.)
+
+| Feature | In emit.ts |
 |---|---|
-| Loops that close on generalised facts | No invariant is needed. To generalise is to *jump with a constant in a register*: `refilled` (substitution commutes with building), and `entering` for the facts |
-| Unused work that could have failed | Kept as a line that stops. Only what can't fail may go: module 8 |
-| Shortcuts on unknowns | The owed `shortcut op (build s e) ≡ some (build s t)` holds by `refl` for a variable `s`, so for every completion. Outside AnTT: module 3 |
-| Remembered writes | Two laws of maps, ill-formed ones too: module 2 |
+| Widening of loops, liveness | **As it is:** a hidden cell is a jump with that cell in a register. Take it first: `gcds` went from 1,018 blocks to 47 |
+| Unknown caller; other views of a written store | **As they are:** `leave`, and `scan atKey` in the new heap |
+| Stores bound at entry | **As it is,** with a `scan atKey` at the first use. To save that lookup, make the row a fact of block 0. Then the guard must look it up: a new lemma, no new rule |
+| Loads from a store | **As it is:** `scan atIndex`, then `unpair` and `unnum`, which stop at a cell that is no word. Facts like "all cells are words" would only save tests |
+| Known list, unknown index | **As it is,** with `scan atIndex` on the constant list. The wide script goes into the code behind the shortcut, and the checker doesn't allow that when the shortcut answers |
+| Older rows kept after a write | **Two new rules** in [Rules](src/Rules.antt), from the lemmas in [Writes](src/Writes.antt): the row just written under a child reference, and an older one carried past it |
+| Writes to a store (`Lists.set`) | **A new shortcut** in Core, with its proof and its case in [Natural](src/Natural.antt): `reduce` can't walk a list of unknown length. This changes the step |
+| Repeated cells | **A new shortcut** of the same kind. It brought one method: later |
+| Bit length, trailing zeros, integer to float | **Leave out.** Each needs a proof about its own piece of Core. Together they brought no method and doubled the code |
 
-## What remains
+I'd take them in this order: widening, stores by `scan`, the shortcut for `set`, the two rules.
 
-Fixed statements with holes are in [open/src](open/src) (`bun check.ts open`). Sizes are guesses, in lines.
-
-| | Module | Says | Size | Needs |
-|---|---|---|---:|---|
-| 1 | Equal | equality tests; match a state against a block | 150 | |
-| 2 | Store | lookup after insertion | 150 | |
-| 3 | Natural | eight shortcuts on trees with registers | 400 | |
-| 4 | Rules | facts and evidence as data | 250 | 1, 2, 3 |
-| 5 | Checker | `verdict p w ≡ true → Checked c q p` | 300, Rattle 1,000 | 4 |
-| 6 | Turn | the driver with hits is still correct; `silent` | 250 | 1 |
-| 7 | Library | two checked graphs side by side | 120 | |
-| 8 | Tidy | unused lines go | 200 | |
-
-Start with 2, 6 and 7, which are useful without a Rattle checker.
-
-**Doubts.** At the entry, thousands of fixed nodes must be the expected ones. Comparing them is too slow for each call, so it takes a stamp for "nothing was redefined" and a theorem about it. And `emit.ts` writes one move per block and forgets heap writes, so it gives up earlier than the experiment on `two_boxes` and `per_round`, where they read an object back.
-
-**Try it.** `bun real.ts '*' s` compiles methods, checks them, and proves the theorem about `move ours` for each. On an overloaded machine that took 37 s and 215 s.
+[COMMANDS.md](COMMANDS.md) has the commands.
