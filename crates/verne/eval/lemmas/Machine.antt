@@ -32,13 +32,13 @@ from Rattle.eval.specs.EvalIr use
     run_called, run_control, stored, store, builtin_call, kwcall_m, invoke, s_apply, s_listen, heard, s_builtin, s_named,
     is_apply_iterate, splats, s_value_call, s_splat_then, s_splat_m, decl_of, local_step,
     s_ask, Pending, pend, serve, answered, replied, on_m, turn, s_run_with, s_listen_with, run_from_with, eval_ir_with, s_eval_ir_with,
-    alone, run_alone
+    alone, run_alone, catch_in, under, unwind, raise, caught, step_result
 from Rattle.eval.specs.Foreign use Answer, refuse
 from Rattle.ir.specs use foreign_call, foreign_global, to_slot, to_global, main, user
 from Rattle.eval.specs.Foreign use Request, outcome_of
 from Rattle.base.specs use Outcome
 from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
-from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, assoc, left-id
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, assoc, left-id, map_step, bind_split
 from Rattle.eval.specs.Process use Process
 from Rattle.base.specs use Exception
 use Rattle.eval.specs.Builtins as b
@@ -166,6 +166,97 @@ pub weight-is : (lim : ℕ) (s : State)
 unfolding weight
 weight-is lim s = refl
 
+-- ---- Throws (RFC 02; napes's `bound`, `under-weight`, `unwind-weight`, `raise-weight` on `rfc02/next`, with the
+-- request record carried)
+
+-- A state's bound with `j` callers below it that aren't in it.
+pub bound : ℕ → ℕ → State → ℕ
+bound lim j s = cost (State.fuel s) (lim - (j + length (State.callers s))) + waiting lim j (State.callers s) + pend (State.pending s)
+
+-- One more caller at the bottom.
+bound-under : (lim j : ℕ) (c : Suspended) (s : State)
+    → bound lim j (record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = c ∷ State.callers s; pending = State.pending s })
+      ≡ cost (Suspended.fuel c) (lim - j) + bound lim (suc j) s
+unfolding bound waiting
+bound-under lim j c s =
+  let n : j + length (c ∷ State.callers s) ≡ suc j + length (State.callers s) = grind (lengths) in
+  let w : waiting lim j (c ∷ State.callers s) ≡ cost (Suspended.fuel c) (lim - j) + waiting lim (suc j) (State.callers s) = refl in
+  let d = ap (λ x. cost (State.fuel s) (lim - x)) n in
+  omega (w, d)
+
+under-weight : (lim j : ℕ) (c : Suspended) (x : Moved) (w : ℕ) (s2 : State) → ((s : State) → x ≡ going s → bound lim (suc j) s ≤ w)
+    → under c x ≡ going s2 → bound lim j s2 ≤ cost (Suspended.fuel c) (lim - j) + w
+unfolding bound waiting
+under-weight lim j c (going s) w s2 ih h =
+  let e : record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = c ∷ State.callers s; pending = State.pending s } ≡ s2 = cc (h) in
+  subst (λ x. bound lim j x ≤ cost (Suspended.fuel c) (lim - j) + w) e (omega (bound-under lim j c s, ih s refl))
+under-weight lim j c (stopped (finished (thrown y)) m) w s2 ih h =
+  elim (catch_in y (resumed c m)).0 as (λ x. (catch_in y (resumed c m)).0 ≡ x → bound lim j s2 ≤ cost (Suspended.fuel c) (lim - j) + w) [
+    | done l ↦ λ d.
+        let u : under c (stopped (finished (thrown y)) m) ≡ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (resumed c m)).1; callers = []; pending = none }) = rw (d) refl in
+        let e : record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (resumed c m)).1; callers = []; pending = none } ≡ s2 = cc (u, h) in
+        let z : j + length {A = Suspended} [] ≡ j = grind (lengths) in
+        let q = ap (λ x. cost (Suspended.fuel c) (lim - x)) z in
+        subst (λ x. bound lim j x ≤ cost (Suspended.fuel c) (lim - j) + w) e (omega (q))
+    | stop z ↦ λ d.
+        let u : under c (stopped (finished (thrown y)) m) ≡ stopped (finished (thrown z)) (catch_in y (resumed c m)).1 = rw (d) refl in
+        absurd (cc (u, h))
+  ] refl
+under-weight lim j c (stopped (finished (ok v)) m) w s2 ih h = absurd (cc (h))
+under-weight lim j c (stopped out_of_fuel m) w s2 ih h = absurd (cc (h))
+
+-- A caller that catches has no more moves left than all the callers had.
+pub unwind-weight : (lim j : ℕ) (y : Exception) (cs : List Suspended) (m : Machine) (s2 : State) → unwind y cs m ≡ going s2 → bound lim j s2 ≤ waiting lim j cs
+unfolding waiting
+unwind-weight lim j y [] m s2 h = absurd (cc (h))
+unwind-weight lim j y (c ∷ cs) m s2 h =
+  under-weight lim j c (unwind y cs m) (waiting lim (suc j) cs) s2 (λ s e. unwind-weight lim (suc j) y cs m s e) h
+
+-- **A throw makes no moves of its own:** where it is caught, the measure is no larger than with `f` fuel here.
+pub raise-weight : (lim k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) (s2 : State) → raise k f cs y m ≡ going s2
+    → weight lim s2 ≤ cost f (lim - length cs) + waiting lim 0 cs
+unfolding bound
+raise-weight lim k f cs y m s2 h =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → weight lim s2 ≤ cost f (lim - length cs) + waiting lim 0 cs) [
+    | done l ↦ λ d.
+        let u : raise k f cs y m ≡ going (record { code = k; pc = l; fuel = f; m = (catch_in y m).1; callers = cs; pending = none }) = rw (d) refl in
+        let e : record { code = k; pc = l; fuel = f; m = (catch_in y m).1; callers = cs; pending = none } ≡ s2 = cc (u, h) in
+        subst (λ x. weight lim x ≤ cost f (lim - length cs) + waiting lim 0 cs) e (omega (weight-of lim k l f (catch_in y m).1 cs))
+    | stop z ↦ λ d.
+        let u : raise k f cs y m ≡ unwind z cs (catch_in y m).1 = rw (d) refl in
+        let b = unwind-weight lim 0 z cs (catch_in y m).1 s2 (sym u ∙ h) in
+        let n : 0 + length (State.callers s2) ≡ length (State.callers s2) = omega in
+        let q = ap (λ x. cost (State.fuel s2) (lim - x)) n in
+        omega (b, q, weight-is lim s2)
+  ] refl
+
+-- What a throw comes to: caught here, or the callers'.
+pub raise-done : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) (l : ℕ) → (catch_in y m).0 ≡ done l
+    → raise k f cs y m ≡ going (record { code = k; pc = l; fuel = f; m = (catch_in y m).1; callers = cs; pending = none })
+raise-done k f cs y m l d = rw (d) refl
+
+pub raise-stop : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine) (z : Exception) → (catch_in y m).0 ≡ stop z
+    → raise k f cs y m ≡ unwind z cs (catch_in y m).1
+raise-stop k f cs y m z d = rw (d) refl
+
+-- What a throw does, by what it is: kept apart, so that the tactic need not look into `catch_in`.
+pub returned_to-stop : (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) (y : Exception) → (deliver (Suspended.dest c) v (resumed c m)).0 ≡ stop y
+    → returned_to c cs v m ≡ raise (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1
+returned_to-stop c cs v m y e =
+  ap (λ (x : Step Control). elim x [
+    | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c;
+        m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs; pending = none })
+    | stop z ↦ raise (Suspended.code c) (Suspended.fuel c) cs z (deliver (Suspended.dest c) v (resumed c m)).1
+  ]) e
+
+pub call-none : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (b : ℕ) (fr : Frame) (dst : Dest) (m : Machine)
+    → body_at bs b ≡ none → moved lim ci bs k i f cs (s_call b fr dst) m ≡ raise k f cs unsupported m
+call-none lim ci bs k i f cs b fr dst m e = rw (e) refl
+
+pub call-full : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (b : ℕ) (fr : Frame) (dst : Dest) (m : Machine) (c2 : CodeInfo)
+    → body_at bs b ≡ some c2 → ltb (length cs) lim ≡ false → moved lim ci bs k i f cs (s_call b fr dst) m ≡ raise k f cs stack_overflow m
+call-full lim ci bs k i f cs b fr dst m c2 e t = rw (e, t) refl
+
 -- A control step that goes on, from an activation that had `suc f` fuel: the measure falls.
 pub moved-weight : (lim : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (k i f : ℕ) (cs : List Suspended) (sc : SControl)
     (m : Machine) (s2 : State) → moved lim ci bs k i f cs sc m ≡ going s2 → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs
@@ -194,12 +285,22 @@ moved-weight lim ci bs k i f cs (plain (returned v)) m s2 h =
               let ln : lim - (0 + length (take (length cs - 1) cs)) ≡ lim - length (take (length cs - 1) cs) = omega in
               let pos = cost-gt (suc f) (lim - length cs) in
               subst (λ x. weight lim x < cost (suc f) (lim - length cs) + waiting lim 0 cs) e2 (grind (w2, ws, ln, pos))
-          | stop y ↦ λ d. absurd (grind (d, r))
+          | stop y ↦ λ d.
+              let r2 : raise (Suspended.code c) (Suspended.fuel c) (take (length cs - 1) cs) y (deliver (Suspended.dest c) v (resumed c m)).1 ≡ going s2 =
+                sym (returned_to-stop c (take (length cs - 1) cs) v m y d) ∙ r in
+              let w2 = raise-weight lim (Suspended.code c) (Suspended.fuel c) (take (length cs - 1) cs) y (deliver (Suspended.dest c) v (resumed c m)).1 s2 r2 in
+              let ws : waiting lim 0 cs ≡ waiting lim 0 (take (length cs - 1) cs) + cost (Suspended.fuel c) (lim - (0 + length (take (length cs - 1) cs))) =
+                ap (waiting lim 0) sp ∙ waiting-snoc lim 0 (take (length cs - 1) cs) c in
+              let ln : lim - (0 + length (take (length cs - 1) cs)) ≡ lim - length (take (length cs - 1) cs) = omega in
+              let pos = cost-gt (suc f) (lim - length cs) in
+              omega (w2, ws, ap (cost (Suspended.fuel c)) ln, pos)
         ] refl
   ] refl
 moved-weight lim ci bs k i f cs (s_call b fr dst) m s2 h =
   elim (body_at bs b) as (λ x. body_at bs b ≡ x → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs) [
-    | none ↦ λ e. absurd (grind (e, h))
+    | none ↦ λ e.
+        let w2 = raise-weight lim k f cs unsupported m s2 (sym (call-none lim ci bs k i f cs b fr dst m e) ∙ h) in
+        omega (w2, cost-step f (lim - length cs))
     | some c2 ↦ λ e. elim (ltb (length cs) lim) as (λ y. ltb (length cs) lim ≡ y → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs) [
         | true ↦ λ t.
             let e2 : record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none } ≡ s2 = grind (e, t, h) in
@@ -212,7 +313,9 @@ moved-weight lim ci bs k i f cs (s_call b fr dst) m s2 h =
             let ra : lim - (0 + length cs) ≡ lim - length cs = omega in
             let cl = cost-call f (lim - suc (length cs)) in
             subst (λ x. weight lim x < cost (suc f) (lim - length cs) + waiting lim 0 cs) e2 (grind (w2, ws, fu, ln, room, ra, cl))
-        | false ↦ λ t. absurd (grind (e, t, h))
+        | false ↦ λ t.
+            let w2 = raise-weight lim k f cs stack_overflow m s2 (sym (call-full lim ci bs k i f cs b fr dst m c2 e t) ∙ h) in
+            omega (w2, cost-step f (lim - length cs))
       ] refl
   ] refl
 moved-weight lim ci bs k i f cs (s_ask q dst) m s2 h =
@@ -235,7 +338,12 @@ serve-weight fa lim p st st2 s ep h =
         let w1 = weight-is lim st in
         let p1 : pend (State.pending st) ≡ 1 = ap pend ep in
         subst (λ x. weight lim x < weight lim st) e2 (omega (w1, w2, p1))
-    | stop y ↦ λ d. absurd (grind (d, h))
+    | stop y ↦ λ d.
+        let r : raise (State.code st) (State.fuel st) (State.callers st) y A.1.0 ≡ going st2 = grind (d, h) in
+        let w2 = raise-weight lim (State.code st) (State.fuel st) (State.callers st) y A.1.0 st2 r in
+        let w1 = weight-is lim st in
+        let p1 : pend (State.pending st) ≡ 1 = ap pend ep in
+        omega (w1, w2, p1)
   ] refl
 
 -- **Every move that goes on makes the measure smaller.**
@@ -250,10 +358,14 @@ move-weight lim ci bs s s2 h =
             ap (λ x. cost x (lim - length (State.callers s))) ef in
           omega (w, cf) in
         elim (code_at ci bs (State.code s)) as (λ oc. code_at ci bs (State.code s) ≡ oc → weight lim s2 < weight lim s) [
-          | none ↦ λ ec. absurd (grind (ef, ec, h))
+          | none ↦ λ ec.
+              let r : raise (State.code s) f (State.callers s) unsupported (State.m s) ≡ going s2 = grind (ef, ec, h) in
+              omega (ws, raise-weight lim (State.code s) f (State.callers s) unsupported (State.m s) s2 r, cost-step f (lim - length (State.callers s)))
           | some c ↦ λ ec.
               elim (stmt_at c (State.pc s)) as (λ o. stmt_at c (State.pc s) ≡ o → weight lim s2 < weight lim s) [
-                | none ↦ λ e. absurd (grind (ef, ec, e, h))
+                | none ↦ λ e.
+                    let r : raise (State.code s) f (State.callers s) unsupported (State.m s) ≡ going s2 = grind (ef, ec, e, h) in
+                    omega (ws, raise-weight lim (State.code s) f (State.callers s) unsupported (State.m s) s2 r, cost-step f (lim - length (State.callers s)))
                 | some st ↦ λ e.
                     elim (s_step bs c (State.pc s) st (State.m s)).0
                       as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → weight lim s2 < weight lim s) [
@@ -262,7 +374,10 @@ move-weight lim ci bs s s2 h =
                             grind (ef, ec, e, dd, h) in
                           let lt = moved-weight lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1 s2 hm in
                           omega (ws, lt)
-                      | stop y ↦ λ dd. absurd (grind (ef, ec, e, dd, h))
+                      | stop y ↦ λ dd.
+                          let r : raise (State.code s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1 ≡ going s2 = grind (ef, ec, e, dd, h) in
+                          omega (ws, raise-weight lim (State.code s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1 s2 r,
+                            cost-step f (lim - length (State.callers s)))
                     ] refl
               ] refl
         ] refl
@@ -349,10 +464,18 @@ s_go-flat fa (suc (suc n)) (suc f) lim ci i m s lt =
                     | done c ↦ λ ea.
                         let nx : c ≡ next = answered-next fa qq dst (m1, s) c ea in
                         grind (e, sf, dd, q, ea, nx, s_go-flat fa n f lim ci (suc i) A.1.0 A.1.1 (omega (lt)))
-                    | stop y ↦ λ ea. grind (e, sf, dd, q, ea)
+                    | stop y ↦ λ ea.
+                        elim (catch_in y A.1.0).0 as (λ z. (catch_in y A.1.0).0 ≡ z → G ≡ R) [
+                          | done l ↦ λ cd. grind (e, sf, dd, q, ea, cd, s_go-flat fa n f lim ci l (catch_in y A.1.0).1 A.1.1 (omega (lt)))
+                          | stop z ↦ λ cd. grind (e, sf, dd, q, ea, cd)
+                        ] refl
                   ] refl
             ] refl
-          | stop y ↦ λ dd. grind (e, sf, dd)
+          | stop y ↦ λ dd.
+              elim (catch_in y m1).0 as (λ z. (catch_in y m1).0 ≡ z → G ≡ R) [
+                | done l ↦ λ cd. grind (e, sf, dd, cd, s_go-flat fa (suc n) f lim ci l (catch_in y m1).1 s (omega (lt)))
+                | stop z ↦ λ cd. grind (e, sf, dd, cd)
+              ] refl
         ] refl
   ] refl
 
@@ -385,16 +508,72 @@ abbrev pub above : List Suspended → State → State
 above k s = record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = k ++ State.callers s; pending = State.pending s }
 
 -- What a move becomes above `k`: the same, except that a return from the bottom activation returns to
--- `k`'s top.
+-- `k`'s top, and a throw that leaves it goes to `k`'s callers (napes's, RFC 02).
 abbrev pub lifted : List Suspended → Moved → Moved
 lifted k (going s) = going (above k s)
 lifted k (stopped r m) = elim r [
   | finished o ↦ elim o [
       | ok v ↦ elim (get_elem? k (length k - 1)) [ | none ↦ stopped (finished (ok v)) m | some c ↦ returned_to c (take (length k - 1) k) v m ]
-      | thrown y ↦ stopped (finished (thrown y)) m
+      | thrown y ↦ unwind y k m
     ]
   | out_of_fuel ↦ stopped out_of_fuel m
 ]
+
+-- Above nothing, a move is itself.
+lifted-none : (x : Moved) → lifted [] x ≡ x
+lifted-none (going s) = refl
+lifted-none (stopped (finished (ok v)) m) = refl
+lifted-none (stopped (finished (thrown y)) m) = refl
+lifted-none (stopped out_of_fuel m) = refl
+
+-- A throw never becomes a return.
+abbrev pub NoValue : Moved → Type 0
+NoValue x = (v : Value) (m : Machine) → x ≡ stopped (finished (ok v)) m → ⊥
+
+under-no-value : (c : Suspended) (x : Moved) → NoValue x → NoValue (under c x)
+under-no-value c (going s) n v m h = absurd (cc (h))
+under-no-value c (stopped (finished (thrown y)) m1) n v m h =
+  elim (catch_in y (resumed c m1)).0 as (λ x. (catch_in y (resumed c m1)).0 ≡ x → ⊥) [
+    | done l ↦ λ d.
+        let u : under c (stopped (finished (thrown y)) m1) ≡ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (resumed c m1)).1; callers = []; pending = none }) = rw (d) refl in
+        cc (u, h)
+    | stop z ↦ λ d.
+        let u : under c (stopped (finished (thrown y)) m1) ≡ stopped (finished (thrown z)) (catch_in y (resumed c m1)).1 = rw (d) refl in
+        cc (u, h)
+  ] refl
+under-no-value c (stopped (finished (ok w)) m1) n v m h = n w m1 refl
+under-no-value c (stopped out_of_fuel m1) n v m h = absurd (cc (h))
+
+pub unwind-no-value : (y : Exception) (cs : List Suspended) (m : Machine) → (v : Value) (m2 : Machine) → unwind y cs m ≡ stopped (finished (ok v)) m2 → ⊥
+unwind-no-value y [] m v m2 h = absurd (cc (h))
+unwind-no-value y (c ∷ cs) m v m2 h = under-no-value c (unwind y cs m) (unwind-no-value y cs m) v m2 h
+
+under-lifted : (c : Suspended) (k : List Suspended) (x : Moved) → NoValue x → under c (lifted k x) ≡ lifted (c ∷ k) x
+under-lifted c k (going s) n = refl
+under-lifted c k (stopped (finished (thrown y)) m) n = refl
+under-lifted c k (stopped (finished (ok v)) m) n = absurd (n v m refl)
+under-lifted c k (stopped out_of_fuel m) n = refl
+
+-- **A throw above `k`** is tried by the callers above `k`, then by `k`'s.
+pub unwind-above : (y : Exception) (cs k : List Suspended) (m : Machine) → unwind y (k ++ cs) m ≡ lifted k (unwind y cs m)
+unwind-above y cs [] m = sym (lifted-none (unwind y cs m))
+unwind-above y cs (c ∷ k) m = ap (under c) (unwind-above y cs k m) ∙ under-lifted c k (unwind y cs m) (unwind-no-value y cs m)
+
+pub raise-above : (kc f : ℕ) (cs k : List Suspended) (y : Exception) (m : Machine) → raise kc f (k ++ cs) y m ≡ lifted k (raise kc f cs y m)
+raise-above kc f cs k y m =
+  elim (catch_in y m).0 as (λ x. (catch_in y m).0 ≡ x → raise kc f (k ++ cs) y m ≡ lifted k (raise kc f cs y m)) [
+    | done l ↦ λ d. raise-done kc f (k ++ cs) y m l d ∙ ap (lifted k) (sym (raise-done kc f cs y m l d))
+    | stop z ↦ λ d. raise-stop kc f (k ++ cs) y m z d ∙ unwind-above z cs k (catch_in y m).1 ∙ ap (lifted k) (sym (raise-stop kc f cs y m z d))
+  ] refl
+
+-- What the code's loop does with a throw that leaves an activation: its caller, popped, has it.
+pub raise-pop : (k f : ℕ) (cs : List Suspended) (c : Suspended) (y z : Exception) (m : Machine) → (catch_in y m).0 ≡ stop z
+    → raise k f (cs ++ (c ∷ [])) y m ≡ raise (Suspended.code c) (Suspended.fuel c) cs z (resumed c (catch_in y m).1)
+raise-pop k f cs c y z m d =
+  let m1 = (catch_in y m).1 in
+  raise-stop k f (cs ++ (c ∷ [])) y m z d ∙ unwind-above z (c ∷ []) cs m1
+    ∙ sym (raise-above (Suspended.code c) (Suspended.fuel c) [] cs z (resumed c m1))
+    ∙ ap (λ l. raise (Suspended.code c) (Suspended.fuel c) l z (resumed c m1)) (append-nil cs)
 
 -- A return into a caller, above `k`.
 pub returned_to-above : (c : Suspended) (cs k : List Suspended) (v : Value) (m : Machine)
@@ -403,7 +582,9 @@ returned_to-above c cs k v m =
   elim (deliver (Suspended.dest c) v (resumed c m)).0
     as (λ x. (deliver (Suspended.dest c) v (resumed c m)).0 ≡ x → returned_to c (k ++ cs) v m ≡ lifted k (returned_to c cs v m)) [
     | done k2 ↦ λ e. grind (e)
-    | stop y ↦ λ e. grind (e)
+    | stop y ↦ λ e. returned_to-stop c (k ++ cs) v m y e
+        ∙ raise-above (Suspended.code c) (Suspended.fuel c) cs k y (deliver (Suspended.dest c) v (resumed c m)).1
+        ∙ ap (lifted k) (sym (returned_to-stop c cs v m y e))
   ] refl
 
 -- A control step above `k`, with `length k` more room.
@@ -427,10 +608,12 @@ moved-above lim ci bs kc i f cs k (plain (returned v)) m =
 moved-above lim ci bs kc i f cs k (s_call b fr dst) m =
   let room : ltb (length (k ++ cs)) (lim + length k) ≡ ltb (length cs) lim = grind (lengths) in
   elim (body_at bs b) as (λ o. body_at bs b ≡ o → moved (lim + length k) ci bs kc i f (k ++ cs) (s_call b fr dst) m ≡ lifted k (moved lim ci bs kc i f cs (s_call b fr dst) m)) [
-    | none ↦ λ ec. grind (ec)
+    | none ↦ λ ec. call-none (lim + length k) ci bs kc i f (k ++ cs) b fr dst m ec ∙ raise-above kc f cs k unsupported m
+        ∙ ap (lifted k) (sym (call-none lim ci bs kc i f cs b fr dst m ec))
     | some c2 ↦ λ ec. elim (ltb (length cs) lim) as (λ x. ltb (length cs) lim ≡ x → moved (lim + length k) ci bs kc i f (k ++ cs) (s_call b fr dst) m ≡ lifted k (moved lim ci bs kc i f cs (s_call b fr dst) m)) [
         | true ↦ λ e. grind (ec, e, room, append_assoc)
-        | false ↦ λ e. grind (ec, e, room)
+        | false ↦ λ e. call-full (lim + length k) ci bs kc i f (k ++ cs) b fr dst m c2 ec (room ∙ e) ∙ raise-above kc f cs k stack_overflow m
+            ∙ ap (lifted k) (sym (call-full lim ci bs kc i f cs b fr dst m c2 ec e))
       ] refl
   ] refl
 
@@ -443,7 +626,11 @@ serve-above fa k p st s =
   elim (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).0
     as (λ x. (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).0 ≡ x → serve fa p (above k st) s ≡ (lifted k (serve fa p st s).0, (serve fa p st s).1)) [
     | done c ↦ λ e. grind (e)
-    | stop y ↦ λ e. grind (e)
+    | stop y ↦ λ e.
+        let A = answered fa (Pending.request p) (Pending.dest p) (State.m st, s) in
+        let l1 : serve fa p (above k st) s ≡ (raise (State.code st) (State.fuel st) (k ++ State.callers st) y A.1.0, A.1.1) = grind (e) in
+        let l2 : serve fa p st s ≡ (raise (State.code st) (State.fuel st) (State.callers st) y A.1.0, A.1.1) = grind (e) in
+        l1 ∙ ap (λ x. (x, A.1.1)) (raise-above (State.code st) (State.fuel st) (State.callers st) k y A.1.0) ∙ ap (λ x. (lifted k x.0, x.1)) (sym l2)
   ] refl
 
 -- **The stack-generic lemma, one move:** a move above any stack `k` is the same move with `length k`
@@ -455,15 +642,15 @@ move-above lim ci bs k s =
     | zero ↦ λ ef. grind (ef)
     | suc f ↦ λ ef.
         elim (code_at ci bs (State.code s)) as (λ oc. code_at ci bs (State.code s) ≡ oc → move (lim + length k) ci bs (above k s) ≡ lifted k (move lim ci bs s)) [
-          | none ↦ λ ec. grind (ef, ec)
+          | none ↦ λ ec. grind (ef, ec, raise-above (State.code s) f (State.callers s) k unsupported (State.m s))
           | some c ↦ λ ec.
               elim (stmt_at c (State.pc s)) as (λ o. stmt_at c (State.pc s) ≡ o → move (lim + length k) ci bs (above k s) ≡ lifted k (move lim ci bs s)) [
-                | none ↦ λ e. grind (ef, ec, e)
+                | none ↦ λ e. grind (ef, ec, e, raise-above (State.code s) f (State.callers s) k unsupported (State.m s))
                 | some st ↦ λ e.
                     elim (s_step bs c (State.pc s) st (State.m s)).0
                       as (λ x. (s_step bs c (State.pc s) st (State.m s)).0 ≡ x → move (lim + length k) ci bs (above k s) ≡ lifted k (move lim ci bs s)) [
                       | done sc ↦ λ dd. grind (ef, ec, e, dd, moved-above lim ci bs (State.code s) (State.pc s) f (State.callers s) k sc (s_step bs c (State.pc s) st (State.m s)).1)
-                      | stop y ↦ λ dd. grind (ef, ec, e, dd)
+                      | stop y ↦ λ dd. grind (ef, ec, e, dd, raise-above (State.code s) f (State.callers s) k y (s_step bs c (State.pc s) st (State.m s)).1)
                     ] refl
               ] refl
         ] refl

@@ -1853,7 +1853,10 @@ pub fn run_from_to<O: Observer, F: Foreign>(ci: &CodeInfo, fuel: u64, start_at: 
             Stepped::Done(Control::Next) => i += 1,
             Stepped::Done(Control::Jump(l)) => i = l,
             Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
-            Stepped::Fail(e) => return Run::Finished(Outcome::Thrown(e)),
+            Stepped::Fail(e) => match catch_in(e, m) {
+                Caught::Done(l) => i = l,
+                Caught::Fail(e) => return Run::Finished(Outcome::Thrown(e)),
+            },
         }
         f -= 1;
     }
@@ -2678,11 +2681,14 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
             }
             None => SStepped::Fail(Exception::Refused(1506)),
         },
-        // A `try`'s statements (#2091) are refused until the evaluators run handlers (#1637).
-        Stmt::Enter(_) => SStepped::Fail(Exception::Refused(1560)),
-        Stmt::Leave(_) => SStepped::Fail(Exception::Refused(1560)),
-        Stmt::PopException(_) => SStepped::Fail(Exception::Refused(1560)),
-        Stmt::TheException => SStepped::Fail(Exception::Refused(1560)),
+        // A `try`'s statements (#2091, #1637).
+        Stmt::Enter(l) => plain(enter_stmt(i, *l, m)),
+        Stmt::Leave(hs) => plain(leave_stmt(hs.len(), m)),
+        Stmt::PopException(h) => match read(ci, h, m) {
+            Outcome::Ok(v) => plain(pop_to(v, m)),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::TheException => plain(the_exception(i, m)),
         Stmt::DeclareConst(x, v) => match read(ci, v, m) {
             Outcome::Ok(w) => plain(declare_const_v(x, w, m)),
             Outcome::Thrown(e) => SStepped::Fail(e),
@@ -2729,6 +2735,70 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
     }
 }
 
+/// `enter l` at statement `i` (`spec.enter_m`): a handler opens, its catch block at `l`, in the running world;
+/// its value is how many exceptions are being handled now.
+fn enter_stmt(i: usize, l: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.enter_m i l m.old).0 }
+    ensures { m.new ≡ (spec.enter_m i l m.old).1 }
+{
+    let d = m.frame.excs.len();
+    put_value(i, Value::Int(d as u64), m);
+    let w = m.world;
+    m.frame.handlers.push(Handler { target: l, world: w });
+    Stepped::Done(Control::Next)
+}
+
+/// `leave` of `n` handlers, the innermost first (`spec.leave_m`).
+fn leave_stmt(n: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.leave_m n m.old).0 }
+    ensures { m.new ≡ (spec.leave_m n m.old).1 }
+{
+    let k = m.frame.handlers.len();
+    let keep = if n <= k { k - n } else { 0 };
+    m.frame.handlers.truncate(keep);
+    Stepped::Done(Control::Next)
+}
+
+/// `pop_exception`, given its `enter`'s value (`spec.pop_to`): as many exceptions being handled as there were
+/// then.
+fn pop_to(v: Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.pop_to v m.old).0 }
+    ensures { m.new ≡ (spec.pop_to v m.old).1 }
+{
+    match v {
+        Value::Int(d) => {
+            m.frame.excs.truncate(d as usize);
+            Stepped::Done(Control::Next)
+        }
+        _ => Stepped::Fail(Exception::Refused(1561)),
+    }
+}
+
+/// What a catch block sees of the exception it handles (`spec.caught_value`): none yet (#2898).
+fn caught_value(_y: &Exception) -> Option<Value>
+    ensures { result ≡ spec.caught_value _y.now }
+{
+    None
+}
+
+/// `the_exception` at statement `i` (`spec.the_exception_m`): the newest exception being handled, as a value.
+fn the_exception(i: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.the_exception_m i m.old).0 }
+    ensures { m.new ≡ (spec.the_exception_m i m.old).1 }
+{
+    let n = m.frame.excs.len();
+    if n == 0 {
+        return Stepped::Fail(Exception::Refused(1561));
+    }
+    match caught_value(&m.frame.excs[n - 1]) {
+        Some(v) => {
+            put_value(i, v, m);
+            Stepped::Done(Control::Next)
+        }
+        None => Stepped::Fail(Exception::Refused(1562)),
+    }
+}
+
 /// A callee's value, delivered to its caller (`spec.deliver`).
 fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.deliver dest v m.old).0 }
@@ -2759,8 +2829,35 @@ fn answered<F: Foreign>(req: Request, dest: Dest, m: &mut Machine, env: &mut F) 
     }
 }
 
+/// A throw in the running activation (`spec.raise`, napes's `raised`): it catches it, or the callers are popped
+/// until one does (each asked by `catch_in`), or the run ends. Every exception goes this way, a limit's too.
+fn raised(e: Exception, s: &mut State) -> Option<Run>
+    requires { spec.State.pending s.old ≡ none }
+    ensures { spec.as_moved result s.new ≡ spec.raise (spec.State.code s.old) (spec.State.fuel s.old) (spec.State.callers s.old) e (spec.State.m s.old) }
+{
+    let mut thrown = e;
+    'unwind: loop {
+        match catch_in(thrown, &mut s.m) {
+            Caught::Done(l) => {
+                s.pc = l;
+                return None;
+            }
+            Caught::Fail(e) => thrown = e,
+        }
+        match s.callers.pop() {
+            None => return Some(Run::Finished(Outcome::Thrown(thrown))),
+            Some(Suspended { code, pc: _, fuel, frame, world, dest: _ }) => {
+                s.code = code;
+                s.fuel = fuel;
+                s.m.frame = frame;
+                s.m.world = world;
+            }
+        }
+    }
+}
+
 /// The serving of a request record on top (`spec.serve`): the binding's call, as the recursion makes it,
-/// and the record replaced by the reply: delivered, the run going on, or the run halted.
+/// and the record replaced by the reply: delivered, the run going on, or a throw, which goes to `raised`.
 fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
     requires { spec.State.pending s.old ≡ none }
     ensures { spec.as_moved result s.new ≡ (spec.serve F-Foreign.answer p s.old (F-Foreign.state env.old)).0 }
@@ -2769,7 +2866,7 @@ fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
     let Pending { request, dest } = p;
     match answered(request, dest, &mut s.m, env) {
         Stepped::Done(_) => None,
-        Stepped::Fail(e) => Some(Run::Finished(Outcome::Thrown(e))),
+        Stepped::Fail(e) => raised(e, s),
     }
 }
 
@@ -2793,20 +2890,20 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
         match bodies {
             Some(bs) => {
                 if s.code - 1 >= bs.len() {
-                    return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                    return raised(Exception::Unsupported, s);
                 }
                 &bs[s.code - 1]
             }
-            None => return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported))),
+            None => return raised(Exception::Unsupported, s),
         }
     };
     let i = s.pc;
     if (i == 0) | (i > c.code.len()) {
-        return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+        return raised(Exception::Unsupported, s);
     }
     let sc = match s_step(c, i, &c.code[i - 1], &mut s.m, bodies) {
         SStepped::Done(sc) => sc,
-        SStepped::Fail(e) => return Some(Run::Finished(Outcome::Thrown(e))),
+        SStepped::Fail(e) => return raised(e, s),
     };
     match sc {
         SControl::Plain(Control::Next) => {
@@ -2822,34 +2919,34 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
             Some(Suspended { code, pc, fuel, frame, world, dest }) => {
                 s.m.frame = frame;
                 s.m.world = world;
+                s.code = code;
+                s.fuel = fuel;
                 match deliver(dest, v, &mut s.m) {
                     Stepped::Done(_) => {
-                        s.code = code;
                         s.pc = pc;
-                        s.fuel = fuel;
                         None
                     }
-                    Stepped::Fail(e) => Some(Run::Finished(Outcome::Thrown(e))),
+                    Stepped::Fail(e) => raised(e, s),
                 }
             }
         },
         SControl::Call(k, fr, dest) => {
             // The callee's code is one of the program's (`spec.body_at`); it is read again when it runs.
             let _callee: &CodeInfo = if k == 0 {
-                return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                return raised(Exception::Unsupported, s);
             } else {
                 match bodies {
                     Some(bs) => {
                         if k - 1 >= bs.len() {
-                            return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                            return raised(Exception::Unsupported, s);
                         }
                         &bs[k - 1]
                     }
-                    None => return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported))),
+                    None => return raised(Exception::Unsupported, s),
                 }
             };
             if s.callers.len() >= lim {
-                return Some(Run::Finished(Outcome::Thrown(Exception::StackOverflowError)));
+                return raised(Exception::StackOverflowError, s);
             }
             let mut fr = fr;
             core::mem::swap(&mut fr, &mut s.m.frame);
