@@ -1,6 +1,6 @@
 // Module graphs: the definition answers first, then Julia 1.14.0-rc2.
 //
-//   WORK=DIR bun graphs.ts predict|compare|settle|summary names|circles FIRST COUNT
+//   WORK=DIR bun graphs.ts predict|compare|settle|summary names|circles|long FIRST COUNT
 //
 // `predict` lets AnTT evaluate every program and stores a manifest of programs and answers. `compare` refuses if anything in it has changed, and
 // asks Julia with --depwarn=error. `settle` asks Julia again about the places in DEPARTURES.md, with other programs, see below. `summary` counts;
@@ -9,11 +9,12 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { circle } from "./circles";
 import { graph, render, type Graph } from "./graph";
+import { long, relays } from "./long";
 import { antt, julia, repaired, writeProject } from "./project";
 
 const [phase, set, first, count] = Bun.argv.slice(2);
-const draw = { names: graph, circles: circle }[set];
-if (!process.env.WORK || !draw || !(Number(count) > 0)) throw Error("WORK=DIR bun graphs.ts predict|compare|settle|summary names|circles FIRST COUNT");
+const draw = { names: graph, circles: circle, long }[set];
+if (!process.env.WORK || !draw || !(Number(count) > 0)) throw Error("WORK=DIR bun graphs.ts predict|compare|settle|summary names|circles|long FIRST COUNT");
 const work = join(process.env.WORK, `${set}-${first}-${count}`);
 const cores = Number(process.env.CORES ?? 8);
 const path = (f: string) => join(work, f);
@@ -138,7 +139,7 @@ async function ask(tag: string, graphs: Graph[], by = (_: number) => julia): Pro
 // are asked too, and each number has to be the one of the program that DEPARTURES.md names for its place. A program that rc2 can't finish, here or
 // there, is wrong.
 //
-//   kept   without the imports that the rule leaves out in edition 1.13                                        (number 3)
+//   kept   without the imports that the rule leaves out in edition 1.13: an `import` names the source that the name has already   (number 3)
 //   plain  the same, and without each `global x` that an import replaces: what follows is as if it had never been  (number 6)
 //   cut    the one of these two that the world belongs to, stopped at that world                                  (number 2)
 //   lost   the same, stopped after an import that the rule warns about and rc2 doesn't: the name had a meaning there, and then has none (numbers 3, 9)
@@ -163,7 +164,13 @@ const kind = (x: number) => x % 4, replaces = (x: number) => (x & 4) !== 0, befo
 const leaves = (a: Answer) => a.left.some(x => kind(x) === 1);
 const weak = (a: Answer) => a.left.some(replaces);
 const without = (g: Graph, out: (k: number) => boolean): Graph => ({ ...g, events: g.events.map((e, k) => (out(k) ? { ...e, ...nothing } : e)) });
-const keptOf = (g: Graph, a: Answer) => without(g, k => kind(a.left[k]) === 1);
+// Such an `import` still turns `using` into `import`, as rc2 does where every step back is an import by name.
+const keptOf = (g: Graph, a: Answer): Graph => ({ ...g, events: g.events.map((e, k) => {
+  if (kind(a.left[k]) !== 1) return e;
+  const old = g.events.slice(0, k).findLast((f, i) => kind(a.left[i]) !== 1 && target(f.term)[0] === target(e.term)[0]);
+  if (!old || !e.term.endsWith(" true true")) return { ...e, ...nothing };
+  return { ...e, expr: old.expr.replace("using", "import"), term: old.term.replace("false true", "true true") };
+}) });
 /** Is action `k` a `global x` that a later import replaces? */
 const replaced = (g: Graph, a: Answer, k: number) => {
   const t = /^letGlobal (\(\d+, \d+\))/.exec(g.events[k].term);
@@ -176,6 +183,16 @@ const parts = (a: Rows, g: Graph) => {
   const out = a.said.split("\x1f");
   if (out.length !== g.events.length + 1 || out.pop()) throw Error("the standard error stream isn't in one part for each action");
   return out;
+};
+
+// The definition may stop at a route that is longer than its searches, if it says so. Until then its answer has to be rc2's.
+const gaveUp = (a: Answer) => a.rows.includes(9000);
+const rightUntil = (a: Answer, b: Asked, g: Graph) => {
+  if ("stopped" in b) return false;
+  const k = a.rows.indexOf(9000), ours = parts(a, g), theirs = parts(b, g);
+  if (k >= g.events.length) // it only stops at a read: all else is there to be compared
+    return a.said === b.said && a.rows.every((x, i) => x === 9000 || x === b.rows[i]);
+  return ours[k] === "a name passed on through too many modules" && a.rows.slice(0, k).every((x, i) => x === b.rows[i] && ours[i] === theirs[i]);
 };
 
 async function compare() {
@@ -244,9 +261,10 @@ async function settleWith(tag: string, exe: string, todo: number[], repair: bool
   losses.forEach(({ i, k, g }, n) => {
     const s = out.get(i)!, b = fourth[n];
     const has = (q: number, field: string) => (b as Rows).rows[g.events.length + 10 * q + fields.indexOf(field)];
-    // A `global x` without a value isn't defined, but it has an owner. A name without a meaning is owned by the module that is asked.
-    const by = g.queries[0][1], meant = (q: number) => has(q, "defined") === 1 || has(q, "owner") !== by;
-    if ("stopped" in b || !meant(0) || meant(2) || meant(3)) s.wrong.push([ids[i], `${k} ${g.events[k].term}`, "not lost by this import", "",
+    // A `global x` without a value isn't defined, but it has an owner, which it loses here. `summary` counts the programs that rest on this.
+    const only = !("stopped" in b) && !has(0, "defined") && has(0, "owner") !== g.queries[0][1] && has(2, "owner") !== has(0, "owner");
+    if (only) s.unclear++;
+    if ("stopped" in b || !(has(0, "defined") || only) || has(2, "defined") || has(3, "defined")) s.wrong.push([ids[i], `${k} ${g.events[k].term}`, "not lost by this import", "",
       "stopped" in b ? "stopped" : [0, 1, 2, 3].map(q => has(q, "defined") + ":" + has(q, "owner")).join()].join("\t"));
   });
   return out;
@@ -254,7 +272,7 @@ async function settleWith(tag: string, exe: string, todo: number[], repair: bool
 
 async function settle() {
   const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json"));
-  const todo = programs.flatMap((_, i) => (same(answers[i], rc2[i]) || "stopped" in rc2[i] ? [] : [i]));
+  const todo = programs.flatMap((_, i) => (gaveUp(answers[i]) || same(answers[i], rc2[i]) || "stopped" in rc2[i] ? [] : [i]));
   const plains = new Map<number, Asked>();
   const stock = await settleWith("stock", julia, todo, false, plains);
   // A program that did something with the `global x` before the import replaced it isn't the one without it.
@@ -267,10 +285,17 @@ async function settle() {
 function summary() {
   const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json")), settled = JSON.parse(read("settled.json"));
   const stock = new Map<number, Settled>(settled.stock), other = new Map<number, Settled>(settled.repaired);
-  const sums = { programs: programs.length, same: 0, "of these with an error on both sides": 0, wrong: 0, listed: 0, "of these only by the repaired Julia": 0, "a run that stopped": 0 };
+  const sums = { programs: programs.length, same: 0, "of these with an error on both sides": 0, wrong: 0, listed: 0, "of these only by the repaired Julia": 0, "of these with a loss that only the owner shows": 0, "a run that stopped": 0 };
   const lines: string[] = [], numbers: Record<string, number> = {}, repairedOnly: string[] = [];
+  const gave = new Map<number, number>();
   programs.forEach((g, i) => {
     const a = answers[i], b = rc2[i];
+    if (set === "long" && gaveUp(a) && !a.rows.some(x => x > 9000)) {
+      const ok = relays(ids[i]) > 18 && rightUntil(a, b, g);
+      if (ok) gave.set(relays(ids[i]), (gave.get(relays(ids[i])) ?? 0) + 1);
+      else { sums.wrong++; lines.push([ids[i], "", `stopped with ${relays(ids[i])} relays`, a.rows.indexOf(9000), g.events.length].join("\t")); }
+      return;
+    }
     if (a.rows.some(x => x >= 9000)) throw Error("the definition stopped in program " + ids[i]);
     if ("stopped" in b) { sums["a run that stopped"]++; sums.wrong++; lines.push([ids[i], "", "stopped", "", b.stopped.split("\n")[0]].join("\t")); return; }
     if (same(a, b)) { sums.same++; sums["of these with an error on both sides"] += Number(a.rows.slice(0, g.events.length).some(x => x > 0 && x < 6 || x === 8)); return; }
@@ -278,12 +303,14 @@ function summary() {
     if (s.wrong.length) { sums.wrong++; lines.push(...s.wrong); if (two) lines.push(...two.wrong.map(l => l + "\trepaired")); return; }
     if (!s.numbers.length) throw Error("a difference without a number: " + ids[i]);
     sums.listed++;
+    if (s.unclear) sums["of these with a loss that only the owner shows"]++;
     if (s === two) { sums["of these only by the repaired Julia"]++; repairedOnly.push(ids[i] + "\t" + one.wrong[0]); }
     const name = s.numbers.sort().join("+");
     numbers[name] = (numbers[name] ?? 0) + 1;
   });
   write("wrong.tsv", ["program\twhere\twhat\tdefinition\trc2", ...lines].join("\n") + "\n");
   write("repaired.tsv", repairedOnly.join("\n") + "\n");
+  if (set === "long") console.log("the definition gave up, by relays:", JSON.stringify(Object.fromEntries([...gave].sort((a, b) => a[0] - b[0]))));
   console.log(set, first, count, JSON.stringify({ ...sums, numbers }));
 }
 

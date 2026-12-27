@@ -4,7 +4,7 @@ export type Event = {m: number; expr: string; term: string};
 export type Query = [number, number, number];
 export type Graph = {edition?: string; size: number; bare: number[]; events: Event[]; queries: Query[]};
 export const symbols = ["", "Base", "Core", "Main", "M4", "M5", "M6", "M7", "M8", "M9",
-  "vx", "vy", "@vm", "@vn", "Int", "println", "@isdefined", "eval", "include"];
+  "vx", "vy", "@vm", "@vn", "Int", "println", "@isdefined", "eval", "include", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"];
 const key = (m: number, x: number) => `(${m}, ${x})`;
 const list = (xs: (number | string)[]) => xs.length ? "[ " + xs.join(", ") + " ]" : "[]";
 const label = (m: number) => symbols[m];

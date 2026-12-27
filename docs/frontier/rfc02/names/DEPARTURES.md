@@ -102,6 +102,13 @@ give it, both with the same constant. rc2 then says "cannot assign a value to im
 (`update_implicit_resolution` in `src/module.c`). The definition named the first of them. It now says what rc2 says
 ([Globals.antt](../definition/src/Globals.antt), `had_from`).
 
+**A third, found by a proof: a route of more than 18 relays.** The definition looks at no more than 20 places for one name. A read that needs more
+stopped and said so. But the comparison of the old source with the new one, in an import, took "not found within 20" for "another thing", ignored
+the import, and a later read could give another value than rc2. Now an import stops too, with the same words, if one of the searches that decide
+it ran out (`import_unsure` in [Globals.antt](../definition/src/Globals.antt)). [long.ts](long.ts) has 720 programs with 12 to 23 relays and no
+read before the end. Up to 18 relays the rule never stops; with 19 or more it does in 299 of 300 programs, and all that comes before the stop is
+as in rc2. Before the repair, 19 of these programs were wrong, each with 19 relays. A search without a limit is still to be made.
+
 **Number 9: the warning about a circle also comes when the name was never imported by name before.** A module has a name by a plain `using`, or its
 own `global x` was replaced (number 6), and imports it by name from a module that has it from there by a plain `using`. rc2 takes the import,
 and from then on the name is undefined in both, in both editions, without a word. The rule gives the same meanings and warns. These programs had
@@ -113,7 +120,8 @@ name, and its text, "which is now undefined", is as true here. The cause in rc2 
 
 - **For 2:** the program that stops at `w` must agree in the value, in `isdefined`, in the owner and in `isexported` together, and not only
   in what differed.
-- **For 3 in edition 1.13:** rc2's whole answer without that import.
+- **For 3 in edition 1.13:** rc2's whole answer without that import. If it was an `import`, one from the source that the name has already stands in its
+  place: it turns `using` into `import` there too, as rc2 does in a circle that is made of imports by name only.
 - **For 3 in edition 1.14, and for 9:** nothing but that one line may differ. And rc2 itself, stopped before and after the import, must say that
   the other module had the name before and that neither has it after.
 - **For 6:** rc2 as it is, on the program without the replaced `global x`, and on the program as it was for all that comes before the import. Where
@@ -134,6 +142,7 @@ A run that stops is never replaced by another one. An answer that ends with an e
 | loading, in each edition | 7,400 | 0 | 224 | 1,718 | 5,458 |
 | files | 4,000 | 0 | 0 | 1,492 | 2,508 |
 | ages | 1,445 | 0 | 343 | 32 | 1,070 |
+| long routes | 720, of which 299 stop at the limit | 0 | 78 | 0 | 343 |
 | the second reader's own | 2,000 | 0 | 185 | not counted apart | 1,815 the same |
 
 As listed, by number:
@@ -141,6 +150,7 @@ As listed, by number:
 - names: 309 by 2, 22 by 3, 419 by 6, 27 by 9, and 45 by two numbers (24 by 6 and 7, 12 by 2 and 6, 4 by 6 and 9, 3 by 3 and 6, 1 by 2 and 9, 1 by 2
   and 3)
 - circles: 13 by 2, 254 by 3, 148 by 6, 102 by 9, and 11 by two numbers (7 by 6 and 9, 3 by 3 and 6, 1 by 2 and 3)
+- long routes: 77 by 3, 1 by 9
 - loading: 224 by 8; ages: 343 by 5; the second reader's own: 123 by 4, 62 by 6
 
 In names and circles, "the same error" means that one of the actions in the program was refused on both sides, with the same text. 75 programs rest on the

@@ -1,4 +1,7 @@
 // nice -n 19 bun docs/frontier/rfc02/needs/run.ts
+//
+// `--hosts NAME ...` only compares these programs with rc1 and Verne's compiler, and `--controls` only runs the reference controls. So the last
+// part can run as nine processes side by side. Build the compiler first and point VERNE at it, or each of them builds it.
 import { copyFileSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { antt, evaluator } from "../evaluator/find";
@@ -54,12 +57,13 @@ function evaluate(module: string, term: string, bin: string) {
   console.log("Evaluator " + term + "  " + values.join("  "));
 }
 
-function compare(cli: string) {
+function compare(cli: string, names = programs) {
   console.log("Program   rc1   verne   verne --machine");
   const expected = ["overflow", "20", "18", "ready>3", "40", "42", "42", "ready>3"];
   const main = ["overflow", "20", "unsupported", "ready>unsupported", "unsupported", "42", "42", "ready>unsupported"];
   const rows: string[] = [];
   for (const [index, name] of programs.entries()) {
+    if (!names.includes(name)) continue;
     const call = index === 0 ? "descend(1000000)" : "t00" + (index + 1) + "()";
     write(work + "/" + name + ".jl", program(name) + "println(" + call + ")\n");
     const row = [name];
@@ -79,10 +83,22 @@ function compare(cli: string) {
     console.log(row.join("  "));
   }
   write(work + "/hosts.tsv", rows.join("\n") + "\n");
+}
+
+function reference() {
   const controls = run([...rc1, here + "/controls.jl"]).out.trimEnd();
   console.log(controls);
   if (controls !== "threw 17 in leaf four three two one\ncannot serialize a running Task\nretained 2/10\nios_putc AB returned 1 1")
     throw Error("Revisit the reference controls");
+}
+
+const chosen = Bun.argv.slice(2).filter(a => !a.startsWith("--"));
+if (Bun.argv.includes("--hosts") || Bun.argv.includes("--controls")) {
+  const unknown = chosen.filter(n => !programs.includes(n));
+  if (unknown.length || Bun.argv.includes("--hosts") !== chosen.length > 0) throw Error("Expected --hosts with some of " + programs.join(" "));
+  if (chosen.length) compare(verne(), chosen);
+  if (Bun.argv.includes("--controls")) reference();
+  process.exit(0);
 }
 
 images();
@@ -96,3 +112,4 @@ const bin = resolve(evaluator());
 evaluate("Sample", "seven", bin);
 if (Bun.argv.includes("--deep-probe")) evaluate("Count", "big", bin);
 compare(verne());
+reference();
