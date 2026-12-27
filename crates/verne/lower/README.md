@@ -661,6 +661,11 @@ reserved in it. Each derivation is a step of facts' `PSt Gen`:
 - `kw_body_name f`: `#f#kw_body#k`, from the counter, in desugaring, before any closure of its statement;
 - `generator_name others f`: `#f@generator##i`.
 
+Running a statement borrows the globals of the module it runs in (`run::here`,
+`mangle::Bindings`). Only a search for a free binding scans them. It counts every kind of
+binding, even one without a value. Callers with an explicit list of names use the same
+search. Both have the list as their model.
+
 `name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). `Gen` is `eval`'s: the process keeps
 Main's (`Process.naming`) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
 programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
