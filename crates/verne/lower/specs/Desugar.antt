@@ -603,6 +603,16 @@ ptype_of other = elim (core_type_expr other) [
   | none ↦ elim (curly_nodes curly_depth other) [ | some ns ↦ cond (va_curly ns) none (some (tcurly ns)) | none ↦ none ]
 ]
 
+-- `Vararg{T}`'s `T`, a name (#2978): a parameter of that type takes the rest of a call's arguments, as
+-- `x::T...` does (Julia's lowering reads both forms as varargs).
+abbrev pub vararg_elem : Expr → Option (List ℕ)
+vararg_elem (e_app (e_app (e_head h sp) (e_sym v vs)) (e_sym t ts)) = cond (same_head h Curly && same v (bytes "Vararg")) (some t) none
+vararg_elem other = none
+
+-- A named or unnamed parameter's type: `Vararg{T}` (`vararg_elem`), or `ptype_of`'s.
+abbrev pub vtype_of : Expr → Option PType
+vtype_of t = elim (vararg_elem t) [ | some u ↦ some (tva u) | none ↦ ptype_of t ]
+
 -- A macro's name: `@m`, `Base.@m`, or Base's `@m` as `in_base` resolves it, a `GlobalRef` (#2077, #2449;
 -- the annotation macros are read below, with docstrings).
 abbrev pub macro_name_of : Expr → Option (List ℕ)
@@ -648,12 +658,12 @@ tuple_at other = none
 abbrev pub tuple_span : Expr → Option Span
 tuple_span e = tuple_at (spine e).0
 
--- A parameter: `x`, or `x::T` with `T` a name or a curly of names; `::T`, unnamed (#2078); `(a, b)::T`,
--- destructured (#2079). Anything else (a keyword, varargs, another computed type) isn't supported yet; a
+-- A parameter: `x`, or `x::T` with `T` a name or a curly of names, or `Vararg{T}` (#2978); `::T`, unnamed
+-- (#2078); `(a, b)::T`, destructured (#2079). Anything else (a keyword, varargs, another computed type) isn't supported yet; a
 -- default is the definition's (`def_args`, #739).
 abbrev pub param_typed : Span → List Expr → Core
-param_typed sp (e_sym x _ ∷ t ∷ []) = elim (ptype_of t) [ | some p ↦ param x (some p) | none ↦ bad ]
-param_typed sp (t ∷ []) = elim (ptype_of t) [ | some p ↦ param (unused_name sp) (some p) | none ↦ bad ]
+param_typed sp (e_sym x _ ∷ t ∷ []) = elim (vtype_of t) [ | some p ↦ param x (some p) | none ↦ bad ]
+param_typed sp (t ∷ []) = elim (vtype_of t) [ | some p ↦ param (unused_name sp) (some p) | none ↦ bad ]
 param_typed sp (x ∷ t ∷ []) = elim (tuple_span x) [
   | some tsp ↦ elim (ptype_of t) [ | some p ↦ param (destruct_name tsp) (some p) | none ↦ bad ]
   | none ↦ bad
@@ -1188,21 +1198,80 @@ wrap_static (x ∷ rest) m = where_m x.0 (capply (head Call) (core_ref (bytes "T
 -- A `where` signature's spine (#1519): `(where call b…)`, its call and its bounds (ast splices braces, so
 -- `where {T, S}` is two). A `where` around a `where` (`f(x) where T where S`) isn't supported yet, nor a
 -- bound that isn't a name or `T<:U`, `T>:L`, `L<:T<:U`.
-abbrev pub where_def : (Expr → Core) → ℕ → Expr → List Expr → Core → Core
-where_def d at h [] body = bad
-where_def d at h (c ∷ bs) body = cond (is_where_head h && not (is_where c))
-  (elim (tv_bounds d [] bs) [ | some xs ↦ wrap_static xs (def_of d at c body) | none ↦ bad ]) bad
+-- Whether the name `x` is anywhere in an expression (#2978): any `Sym` of it, a quoted one too, so that no
+-- use of it is missed.
+abbrev pub names_in : List ℕ → Expr → Bool
+names_in x (e_sym y sp) = same x y
+names_in x (e_app f a) = names_in x f || names_in x a
+names_in x (e_quoted e) = names_in x e
+names_in x other = false
+
+abbrev pub names_all : List ℕ → List Expr → Bool
+names_all x [] = false
+names_all x (e ∷ es) = names_in x e || names_all x es
+
+-- Whether a `where` bound is the bare name `x`, a static parameter with no bounds.
+abbrev pub is_name : List ℕ → Expr → Bool
+is_name x (e_sym y sp) = same x y
+is_name x other = false
+
+-- The bounds but the bare `x`s.
+abbrev pub drop_bare : List ℕ → List Expr → List Expr
+drop_bare x [] = []
+drop_bare x (e ∷ es) = cond (is_name x e) (drop_bare x es) (e ∷ drop_bare x es)
+
+-- `Vararg{T, N}` with `N` a name (#2978): `Vararg{T}`, and `N`.
+abbrev pub va_uncount : Expr → Option (Expr × List ℕ)
+va_uncount (e_app (e_app (e_app (e_head h sp) (e_sym v vs)) t) (e_sym n ns)) =
+  cond (same_head h Curly && same v (bytes "Vararg")) (some (e_app (e_app (e_head h sp) (e_sym v vs)) t, n)) none
+va_uncount other = none
+
+abbrev pub va_retype : Expr → Option (Expr × List ℕ) → Option (Expr × List ℕ)
+va_retype f (some p) = some (e_app f p.0, p.1)
+va_retype f none = none
+
+-- A parameter `x::Vararg{T, N}` or `::Vararg{T, N}`, as `x::Vararg{T}`, and `N`.
+abbrev pub va_param : Expr → Option (Expr × List ℕ)
+va_param (e_app f t) = cond (doc_root (HeadToken ColonColon) f) (va_retype f (va_uncount t)) none
+va_param other = none
+
+-- A call whose last parameter is `va_param`'s, that parameter's count dropped, and `N`.
+abbrev pub va_call : Expr → Option (Expr × List ℕ)
+va_call (e_app f p) = va_retype f (va_param p)
+va_call other = none
+
+-- A `where` signature's call and bounds, with a last parameter `x::Vararg{T, N}` read as `x::Vararg{T}`
+-- (#2978) where `N` is a static parameter with no bounds that nothing else names: not the call, another
+-- bound or the body `v`. Julia's `Tuple{…, Vararg{T, N}} where N` is `Tuple{…, Vararg{T}}` (`==` in rc1),
+-- and a body that never names `N` can't see its binding, the count, so the method is the same; Verne
+-- holds no counted `Vararg`. rc1's `error(s::Vararg{Any,N}) where {N}` is one (`base/error.jl`). Any
+-- other signature is as written.
+abbrev pub va_strip : Expr → Expr → List Expr → Expr × List Expr
+va_strip c v bs = elim (va_call c) [
+  | some p ↦ cond (eqb (length bs) (suc (length (drop_bare p.1 bs)))
+        && not (names_in p.1 p.0 || names_all p.1 (drop_bare p.1 bs) || names_in p.1 v))
+      (p.0, drop_bare p.1 bs) (c, bs)
+  | none ↦ (c, bs)
+]
+
+-- A `where` signature's head and arguments, the call and its bounds, and the body `v` (#1519; #2978's
+-- `va_strip`).
+abbrev pub where_def : (Expr → Core) → ℕ → Expr → List Expr → Expr → Core
+where_def d at h [] v = bad
+where_def d at h (c ∷ bs) v = cond (is_where_head h && not (is_where c))
+  (let (c2, bs2) = va_strip c v bs in
+    elim (tv_bounds d [] bs2) [ | some xs ↦ wrap_static xs (def_of d at c2 (d v)) | none ↦ bad ]) bad
 
 -- A method with static parameters (#1519): its definition with each `where` bound around it, as
 -- JuliaLowering evaluates them before `define_method`. (By clauses, so that it stays folded where `sig` is
 -- unknown, as in `eq_of`'s other branches.)
-abbrev pub def_where : (Expr → Core) → ℕ → Expr → Core → Core
-def_where d at (e_app f a) body = let (h, args) = spine (e_app f a) in where_def d at h args body
-def_where d at other body = bad
+abbrev pub def_where : (Expr → Core) → ℕ → Expr → Expr → Core
+def_where d at (e_app f a) v = let (h, args) = spine (e_app f a) in where_def d at h args v
+def_where d at other v = bad
 
--- A definition by its signature: with static parameters, or not.
-abbrev pub def_any : (Expr → Core) → ℕ → Expr → Core → Core
-def_any d at sig body = cond (is_where sig) (def_where d at sig body) (def_of d at sig body)
+-- A definition by its signature and its body: with static parameters, or not.
+abbrev pub def_any : (Expr → Core) → ℕ → Expr → Expr → Core
+def_any d at sig v = cond (is_where sig) (def_where d at sig v) (def_of d at sig (d v))
 
 -- Whether a tree defines a function or a method (#656): what gives a statement method bodies, and
 -- puts the program's run past its first definition.
@@ -1227,7 +1296,7 @@ has_def other = false
 -- `function f end`; `function f(x) … end`.
 abbrev pub function_of : (Expr → Core) → ℕ → List Expr → Core
 function_of d at (e_sym f _ ∷ []) = fn_decl f
-function_of d at (sig ∷ body ∷ []) = def_any d at sig (d body)
+function_of d at (sig ∷ body ∷ []) = def_any d at sig body
 function_of d at args = bad
 
 -- Whether a desugared tree is `getproperty(a, :x)`, as `a.x` desugars (`dot_of`, #740).
@@ -2901,7 +2970,7 @@ abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x xsp ∷ v ∷ []) = cond (set_eq v) (chain_of d sp (e_sym x xsp) v) (assign x sp (d v))
 eq_of d h sp (l ∷ v ∷ []) = cond (is_props l) (props_of d sp l (d v))
   (cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
-  (cond (is_where l) (def_where d (Span.start sp) l (d v))
+  (cond (is_where l) (def_where d (Span.start sp) l v)
   (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) (chain_of d sp l v) (set_of d (spine l).1 (d v)))
   (cond (is_getter (d l)) (setter (d l) (d v))
     (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))))))))

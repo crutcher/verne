@@ -549,8 +549,7 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                     }
                     // `f(x::T) where T = …` (#1519): a method with static parameters.
                     if is_where(&l) {
-                        let value = dsg(n, v);
-                        return def_where(n, sp.start, l, value);
+                        return def_where(n, sp.start, l, v);
                     }
                     // `a[i, …] = v` (#2090, #2457): `Base.setindex!`, in JuliaLowering's order.
                     if doc_root(Head::Ref, &l) {
@@ -2371,6 +2370,35 @@ fn ptype_of(e: Expr) -> Option<PType>
     }
 }
 
+/// `Vararg{T}`'s `T`, a name (`ds.vararg_elem`, #2978): a parameter of that type takes the rest of a call's
+/// arguments, as `x::T...` does.
+fn vararg_elem(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.vararg_elem e.now }
+{
+    match e {
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Sym(t, _)) => match (&q.0, &q.1) {
+                (Expr::Head(h, _), Expr::Sym(v, _)) => {
+                    if same_head(*h, Head::Curly) & same(v, b"Vararg") { Some(t.clone()) } else { None }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A named or unnamed parameter's type (`ds.vtype_of`): `Vararg{T}`, or `ptype_of`'s.
+fn vtype_of(e: Expr) -> Option<PType>
+    ensures { result ≡ ds.vtype_of e }
+{
+    match vararg_elem(&e) {
+        Some(u) => Some(PType::Va(u)),
+        None => ptype_of(e),
+    }
+}
+
 /// `x::T`'s parts, given the latest first (`ds.param_typed`); `::T`'s, unnamed (#2078).
 fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.param_typed sp (reverse rev) }
@@ -2378,7 +2406,7 @@ fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     if rest.len() == 1 {
         return match rest.pop() {
-            Some(t) => match ptype_of(t) {
+            Some(t) => match vtype_of(t) {
                 Some(p) => Core::Param(unused_name(sp), Some(p)),
                 None => Core::Bad,
             },
@@ -2390,7 +2418,7 @@ fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
     }
     match rest.pop() {
         Some(Expr::Sym(x, _)) => match rest.pop() {
-            Some(t) => match ptype_of(t) {
+            Some(t) => match vtype_of(t) {
                 Some(p) => Core::Param(x, Some(p)),
                 None => Core::Bad,
             },
@@ -4384,10 +4412,132 @@ fn wrap_static(bs: Vec<(Vec<u8>, Vec<Core>)>, m: Core) -> Core
     acc
 }
 
+/// Whether the name `x` is anywhere in an expression (`ds.names_in`, #2978): any `Sym` of it, a quoted one
+/// too, so that no use of it is missed.
+fn names_in(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.names_in x.now e.now }
+{
+    match e {
+        Expr::Sym(y, _) => same(x, y),
+        Expr::App(p) => names_in(x, &p.0) | names_in(x, &p.1),
+        Expr::Quoted(q) => names_in(x, q),
+        _ => false,
+    }
+}
+
+/// Whether the name `x` is in any of the expressions (`ds.names_all`).
+fn names_all(x: &[u8], es: &[Expr]) -> bool
+    ensures { result ≡ ds.names_all x.now es.now }
+{
+    match es.split_first() {
+        Some((e, rest)) => names_in(x, e) | names_all(x, rest),
+        None => false,
+    }
+}
+
+/// Whether a `where` bound is the bare name `x` (`ds.is_name`).
+fn is_name(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.is_name x.now e.now }
+{
+    match e {
+        Expr::Sym(y, _) => same(x, y),
+        _ => false,
+    }
+}
+
+/// The bounds but the bare `x`s (`ds.drop_bare`).
+fn drop_bare(x: &[u8], es: &[Expr]) -> Vec<Expr>
+    ensures { result ≡ ds.drop_bare x.now es.now }
+{
+    match es.split_first() {
+        Some((e, rest)) => {
+            let mut ys = drop_bare(x, rest);
+            if !is_name(x, e) {
+                ys.insert(0, ast::copy_expr(e));
+            }
+            ys
+        }
+        None => Vec::new(),
+    }
+}
+
+/// `Vararg{T, N}` with `N` a name (`ds.va_uncount`, #2978): `Vararg{T}`, and `N`.
+fn va_uncount(e: &Expr) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_uncount e.now }
+{
+    match e {
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Sym(n, _)) => match &q.0 {
+                Expr::App(r) => match (&r.0, &r.1) {
+                    (Expr::Head(h, _), Expr::Sym(v, _)) => {
+                        if same_head(*h, Head::Curly) & same(v, b"Vararg") {
+                            Some((ast::copy_expr(&p.0), n.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `f` applied to the uncounted type, with its count (`ds.va_retype`).
+fn va_retype(f: &Expr, p: Option<(Expr, Vec<u8>)>) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_retype f.now p }
+{
+    match p {
+        Some((t, n)) => Some((Expr::App(Box::new((ast::copy_expr(f), t))), n)),
+        None => None,
+    }
+}
+
+/// A parameter `x::Vararg{T, N}` or `::Vararg{T, N}`, as `x::Vararg{T}`, and `N` (`ds.va_param`).
+fn va_param(e: &Expr) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_param e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if doc_root(Head::Token(TokenKind::ColonColon), &p.0) { va_retype(&p.0, va_uncount(&p.1)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// A call whose last parameter is `va_param`'s, that parameter's count dropped, and `N` (`ds.va_call`).
+fn va_call(e: &Expr) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_call e.now }
+{
+    match e {
+        Expr::App(p) => va_retype(&p.0, va_param(&p.1)),
+        _ => None,
+    }
+}
+
+/// A `where` signature's call and bounds (`ds.va_strip`, #2978), the bounds in source order: a last parameter
+/// `x::Vararg{T, N}` read as `x::Vararg{T}` where `N` is a static parameter with no bounds that nothing else
+/// names, not the call, another bound or the body `v`. Julia's `Tuple{…, Vararg{T, N}} where N` is
+/// `Tuple{…, Vararg{T}}`, and a body that never names `N` can't see its binding, so the method is the same.
+fn va_strip(c: Expr, v: &Expr, bs: Vec<Expr>) -> (Expr, Vec<Expr>)
+    ensures { result ≡ ds.va_strip c v.now bs }
+{
+    let Some((c2, x)) = va_call(&c) else { return (c, bs) };
+    let ys = drop_bare(&x, &bs);
+    if (bs.len() == ys.len() + 1) & !(names_in(&x, &c2) | names_all(&x, &ys) | names_in(&x, v)) {
+        (c2, ys)
+    } else {
+        (c, bs)
+    }
+}
+
 /// A method with static parameters (`ds.def_where`, #1519): its definition with each `where` bound
-/// around it; unsupported for a `where` around a `where`, or a bound that isn't one.
-fn def_where(n: u64, at: usize, sig: Expr, body: Core) -> Core
-    ensures { result ≡ ds.def_where (ds.dsg n) at sig body }
+/// around it, its body `v`; unsupported for a `where` around a `where`, or a bound that isn't one.
+fn def_where(n: u64, at: usize, sig: Expr, v: Expr) -> Core
+    ensures { result ≡ ds.def_where (ds.dsg n) at sig v }
 {
     match &sig {
         Expr::App(_) => {}
@@ -4399,15 +4549,22 @@ fn def_where(n: u64, at: usize, sig: Expr, body: Core) -> Core
     if !is_where_head(&h) | is_where(&c) {
         return Core::Bad;
     }
-    let Some(bs) = tv_bounds(n, rest) else { return Core::Bad };
-    wrap_static(bs, def_of(n, at, c, body))
+    let (c2, bs2) = va_strip(c, &v, in_order(rest));
+    let Some(bs) = tv_bounds(n, in_order(bs2)) else { return Core::Bad };
+    let body = dsg(n, v);
+    wrap_static(bs, def_of(n, at, c2, body))
 }
 
-/// A definition by its signature (`ds.def_any`, #1235): with static parameters, or not.
-fn def_any(n: u64, at: usize, sig: Expr, body: Core) -> Core
-    ensures { result ≡ ds.def_any (ds.dsg n) at sig body }
+/// A definition by its signature and its body `v` (`ds.def_any`, #1235): with static parameters, or not.
+fn def_any(n: u64, at: usize, sig: Expr, v: Expr) -> Core
+    ensures { result ≡ ds.def_any (ds.dsg n) at sig v }
 {
-    if is_where(&sig) { def_where(n, at, sig, body) } else { def_of(n, at, sig, body) }
+    if is_where(&sig) {
+        def_where(n, at, sig, v)
+    } else {
+        let body = dsg(n, v);
+        def_of(n, at, sig, body)
+    }
 }
 
 /// Whether a left side is a call (`ds.is_call`).
@@ -4437,10 +4594,7 @@ fn function_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
     }
     match rest.pop() {
         Some(sig) => match rest.pop() {
-            Some(body) => {
-                let b = dsg(n, body);
-                def_any(n, at, sig, b)
-            }
+            Some(body) => def_any(n, at, sig, body),
             None => Core::Bad,
         },
         None => Core::Bad,
