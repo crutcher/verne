@@ -1,5 +1,4 @@
-# Keyword methods (#1851) called without keywords: each keyword takes its default.
-# Lifted by: #1851
+# Keyword methods (#1851) called without keywords: the plain method calls the body with each default.
 scaled(x; by = 2) = x * by
 println(scaled(3))
 q(a, b = 2; c = a + b, d = c * 2) = (a, b, c, d)
