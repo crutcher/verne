@@ -6,7 +6,7 @@ const samples = Dict(
     "UInt64" => ["UInt64(0)", "UInt64(1)", "UInt64(2)", "UInt64(3)"],
     "Char" => ["'0'", "'A'", "'g'", "'λ'", "'\\xff'", "' '"],
     "Vector{Int64}" => ["Int[]", "[1]", "[1,2]", "[0,-1]", "[3,1,2]", "[2,2]"])
-for row in eachline(joinpath(@__DIR__, "lot.txt"))
+for row in eachline(get(ARGS, 2, joinpath(@__DIR__, "lot.txt")))
     startswith(row, "#") && continue
     rank, call, _, where_, _ = split(row, '\t')
     name, args = split(chop(call), "(::")

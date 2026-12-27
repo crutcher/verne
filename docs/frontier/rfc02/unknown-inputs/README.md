@@ -12,6 +12,9 @@ have separate images, statements, path probes and comparisons with
 Julia. They include calls the generator cannot handle yet. Run the lot
 commands separately from `--all`.
 
+How far the scripts get alone, with no line by hand: [1 of 20 methods](next-method) that a lot chose,
+and after two general repairs [4 of 20 new ones](blind-20).
+
 ## Run it
 
 Use Bun, Julia 1.14.0-rc1, AnTT and the Bazel toolchain of this checkout.
@@ -75,7 +78,7 @@ as the import list alone does not determine which call the proof covers.
 ## Add a function
 
 For a fresh image and a concrete signature see [the next-method
-experiment](next-method). The standalone command accepts two more flags.
+experiment](next-method). The standalone command accepts these flags.
 
 * `--dispatch` takes `--image` and `--types`. It makes arbitrary inputs
   of those types and checks that the definition chooses the requested
@@ -92,6 +95,17 @@ experiment](next-method). The standalone command accepts two more flags.
   method object identifies the callee. This uses the existing frame
   proof for a single helper. It cannot supply the invariant or settle
   a new loop layout. All generated paths still need the final check.
+* `--float-terms` with `--batch-tests` pauses at successful floating-point
+  intrinsics. The scan gives a symbolic result a temporary name and
+  splits comparisons on their Boolean value. The equation uses
+  [the row on the original operands](src/FloatTerms.antt). AnTT replays
+  the moves with the definition's own arithmetic. Large expressions,
+  long paths and unsupported values can still stop generation.
+
+For branches the probes did not enter, [extend the batch
+export](../definition/tools/README.md#calls-outside-a-trace). A missing
+method stops discovery. The batch scan accepts a `MethodError` only
+when the image records the same dispatch tuple in `without_method`.
 
 For a catalogue entry, use the following procedure.
 

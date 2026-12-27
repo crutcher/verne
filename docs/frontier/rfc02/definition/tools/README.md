@@ -55,3 +55,26 @@ Run the script tests from this folder with
 ```sh
 julia -O1 --startup-file=no --threads=1 -C x86-64 test_setup.jl
 ```
+
+## Calls outside a trace
+
+For symbolic inputs use `EXPORT_PATHS=1` with `export.jl --batch`.
+[paths.jl](paths.jl) starts at dispatch tuples from the probes whose
+selected methods ran. It asks rc1 for call targets in each unoptimized
+inference frame. It follows all arms, including splats, iterator calls
+and calls that return an argument to a throw. Inference supplies edges.
+The bodies still come from the original lowered code.
+
+The search follows at most six edges from a root. It examines up to 512
+specializations and adds at most 64 bodies. When inference gives no edge,
+it also tries a direct global or literal callee in the lowered code. It
+uses the arity if known and accepts up to four possible methods there.
+These less precise paths run last and can add at most 16 of the 64 bodies.
+The `Paths` line gives the counts. Unresolved dynamic targets, bindings,
+unsupported bodies and calls beyond these bounds can still be missing.
+
+Only traced questions go into `without_method`. The [symbolic
+scanner](../../unknown-inputs/src/Scan.antt) checks a dispatch failure
+against this list before treating it as a Julia exception. This protects
+against an absent method. It cannot detect every wrong choice between
+a present method and a more specific one that was left out.

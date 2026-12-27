@@ -1315,6 +1315,8 @@ end
 
 # ---- Many programs in one image
 
+include("paths.jl")
+
 function batch(file, outdir)
     programs = [Program(f) for f in tests()]
     isempty(programs) && isempty(tests(r"^x\d+$")) && error(file, " defines no function of no argument that's called t and a number")
@@ -1361,6 +1363,7 @@ function batch(file, outdir)
     calls = [(val(p.f), val(p.ended[2]), wrote(p), said(p)) for p in kept if !p.ended[1] && !(p.ended[2] isa K.Left)]
     exits = [(val(p.f), p.ended[2].status, wrote(p), said(p)) for p in kept if p.ended[2] isa K.Left]
     throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
+    get(ENV, "EXPORT_PATHS", "") == "1" && follow_paths!(kept)
     g = gather(kept, Any[x for c in [calls; throws; exits] for x in c[1:2]])
 
     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")

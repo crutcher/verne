@@ -1,7 +1,7 @@
 // bun flatten.ts FUNCTION Module [--image ImageModule] [--source FILE.jl] [--loop FUNCTION:LINE]
 // Explore with abstract words and addresses. At every cut, emit an equation
 // for the actual state. Only the checker can decide whether those cuts suffice.
-import { args, batchTests, dispatch, entryLayout, event as selectedEvent, fun, helpers,
+import { args, batchTests, dispatch, floatTerms, entryLayout, event as selectedEvent, fun, helpers,
   id, image, job, loopNumber, loopOnly, number, windowed } from "./input";
 import { fail, items, lit, nice, shape, show, type T } from "./terms";
 import { ask, generate, query, questions, ScanLimit } from "./checker";
@@ -141,7 +141,15 @@ type End =
   | { kind: "jump"; to: string; nums: string[]; loose: string[]; mem: Memory }
   | { kind: "exit"; answer: string; mem: Memory; depth?: number };
 
-const substitute = (s: string, c: Context) => s.replace(/\b\w+\b/g, k => c.bind.get(k) ?? k);
+const substitute = (s: string, c: Context) => {
+  let size = 0;
+  return s.replace(/\b\w+\b/g, k => {
+    const value = c.bind.get(k) ?? k;
+    size += value.length;
+    if (floatTerms && size > 1000000) fail("expanded expression exceeds one million characters");
+    return value;
+  });
+};
 const track = (c: Context, j: number) => {
   const m = c.mem;
   if (dual) return { xs: j ? m.right! : m.value, has: `${m.has}.${j}`, a: names[j]! };
@@ -182,7 +190,7 @@ function scan(c: Context, first: boolean): [number, T, number, T?] {
   if (batchTests) {
     const batch = () => unpack(ask(`${h?.def ?? ""}
 abbrev question : ${params} → Batch
-question ${vars} = branches ${batchSize} ${!first} ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
+question ${vars} = branches_with ${floatTerms} without_method ${batchSize} ${!first} ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
 `));
     // A single path can fit where the tree of its continuations cannot.
     // Retry only a resource refusal. Keep the smaller queries from here on.
@@ -235,14 +243,38 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
         params: [...c.bind.keys()].map(x => x.replace("num_", "outer_")), real };
       return explore({ ...c, depth: depth + 1, state: `moved 1 ${here}` }, false, moves + 1, level + 1);
     }
+    case "missing": {
+      const n = x.op === "named" ? x.args[0]?.op : undefined;
+      const ty = n && image.split("\n").find(l => l.endsWith(` = named ${n} empty`))?.split(" = ")[0];
+      return fail("missing method in image, no matching rc1 refusal for " + (ty ?? shape(x).slice(0, 100)));
+    }
+    case "refused":
+      return fail("definition stopped: " + new TextDecoder().decode(Uint8Array.from(items(x), b => Number(b.op))));
+    case "float_at":
     case "test": {
-      if (lit(x) !== undefined) {
-        c.ahead = next;
-        return advance(`moved 1 ${here}`);
+      let cond: string;
+      if (event.op === "float_at") {
+        const operands = items(z);
+        if (operands.every(v => v.op === "typ" || v.op === "bits" && lit(v.args[1]!) !== undefined))
+          return advance(`moved 1 ${here}`);
+        const vs = list(operands.map(v => show(nice(v))));
+        if (process.env.TRACE) console.error("float", x.op, vs.slice(0, 150));
+        if (shape(y) !== "named(12,empty)" || operands[0]?.op === "typ") {
+          // Only the scan gets a fresh name. The equation uses the actual
+          // word, and the proof replays the original move at this site.
+          const value = name(substitute(`(fp_word image.defs ${x.op} ${vs})`, c));
+          return advance(`after_value ${here} (bits ${show(y, true)} ${value})`);
+        }
+        cond = substitute(`fp_test ${x.op} ${vs}`, c);
+      } else {
+        if (lit(x) !== undefined) {
+          c.ahead = next;
+          return advance(`moved 1 ${here}`);
+        }
+        const t = nice(x);
+        if (t.op !== "cond" || shape(t.args[1]!) !== "1" || shape(t.args[2]!) !== "0") fail("unknown test " + shape(t).slice(0, 180));
+        cond = substitute(show(t.args[0]!), c);
       }
-      const t = nice(x);
-      if (t.op !== "cond" || shape(t.args[1]!) !== "1" || shape(t.args[2]!) !== "0") fail("unknown test " + shape(t).slice(0, 180));
-      const cond = substitute(show(t.args[0]!), c);
       const child = (b: boolean) => {
         const facts = new Map(c.facts);
         facts.set(cond, b ? `test′${level}` : "false");
@@ -389,7 +421,7 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
         const n = ty === "Bool" ? lit(x.args[1]!) : undefined;
         answer = terms("returned", n === 0n ? "false" : n === 1n ? "true" : substitute(word(x), c), box ? m.value : "");
       }
-      else answer = x.op === "bits" && shape(x.args[0]!) === "named(16,empty)" ? `i ${substitute(word(x), c)}` : show(nice(x));
+      else answer = x.op === "bits" && shape(x.args[0]!) === "named(16,empty)" ? `i ${substitute(word(x), c)}` : substitute(show(nice(x)), c);
       return { moves: moves + 1, end: { kind: "exit", mem: m, answer } };
     }
     case "raised": {

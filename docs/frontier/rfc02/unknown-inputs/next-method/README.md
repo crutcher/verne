@@ -14,7 +14,7 @@ repairs were chosen from the stops of these same twenty. No name or number
 of the twenty is in the scripts, but which repairs were made, and which
 argument types and exits they handle, follows from this draw. So 4 of 20
 is no forecast for the next twenty. That takes a new draw with the scripts
-as they are now. The 0 of 20 has one plain cause: the compiler script then
+as they are now: [the next draw](../blind-20) gave 4 of 20. The 0 of 20 has one plain cause: the compiler script then
 took only methods defined in `Main` of its own image, so it could take none.
 
 The four are `exp2(Int64)`, `getindex(Vector{Int64}, UInt64)`,

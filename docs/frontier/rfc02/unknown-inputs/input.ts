@@ -6,12 +6,14 @@ import { fail, parse, type T, shape } from "./terms";
 
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
-  options: { dispatch: { type: "boolean" }, "batch-tests": { type: "boolean" }, image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, bind: { type: "string" }, "loop-only": { type: "boolean" } },
+  options: { "float-terms": { type: "boolean" }, dispatch: { type: "boolean" }, "batch-tests": { type: "boolean" }, image: { type: "string" }, source: { type: "string" }, line: { type: "string" }, loop: { type: "string" }, window: { type: "boolean" }, types: { type: "string" }, replay: { type: "string" }, bind: { type: "string" }, "loop-only": { type: "boolean" } },
 });
 export const replay = values.replay;
 export const bindings = values.bind;
 if (bindings !== undefined && !replay) fail("--bind requires --replay");
 export const batchTests = values["batch-tests"];
+export const floatTerms = !!values["float-terms"];
+if (floatTerms && !batchTests) fail("--float-terms requires --batch-tests");
 export const dispatch = values.dispatch;
 if (dispatch && (!values.types || !values.image || values.loop || replay || values["loop-only"]))
   fail("--dispatch needs --types and --image on a whole call");
