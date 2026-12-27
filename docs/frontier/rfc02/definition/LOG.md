@@ -74,7 +74,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 5. **Names are (maker, count).** *Lost:* the heap's length; the address as the name; a tree of tasks.
 6. **Maps are lists in the order of names,** and their laws hold for every list, ordered or not: no invariant to carry. *Lost:* functions in the state (the kill test); a balanced tree (the invariant).
 7. **Types are terms over numbered declarations.** rc1 makes struct types whole since `jl_resolve_typegroup`, so nothing has to be patched later.
-8. **World w is the first w events** of one list. *Lost:* ranges on each entry. rc1 has one kindness that breaks "an older world never changes": a constant that nobody had declared can be read by older code, with a warning. It's in, as a rule of its own (`Globals.later`).
+8. **World w is the first w events** of one list. *Lost:* ranges on each entry. rc1 has one kindness that breaks "an older world never changes": a constant that nobody had declared can be read by older code, with a warning. It's in, as a rule of its own (`Globals.later`). *Changed on 27 December:* the rule is gone, and an older world never changes. That is what rc2 does with `--depwarn=error`, and number 1 of the [departures](../names/DEPARTURES.md).
 9. **Defining clashes with every question about definitions.** Coarse on purpose.
 10. **A frame holds its body whole.** No store of code.
 11. **No continuation in the state.** A caller stands at its statement. Primitives that call back into Julia become a small prelude in Julia.

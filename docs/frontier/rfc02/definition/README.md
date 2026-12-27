@@ -57,6 +57,10 @@ that a program asks for one of the other two.
   older method table gives no guarantee that the next method is absent.
   The row leaves ordering and ambiguity unanswered.
 
+* [Globals](src/Globals.antt) says what a name means, for everything that
+  asks. [Loading](src/Loading.antt) loads files of parsed code, and has no
+  lookup of its own. [names](../names/README.md) compares both with Julia.
+
 The dispatcher is [Runtime](src/Runtime.antt). The table and the generated
 names must agree. The headers of `tools/names.py` and `tools/table.py` give
 the commands to regenerate their AnTT files.
