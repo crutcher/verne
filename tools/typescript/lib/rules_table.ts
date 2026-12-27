@@ -398,7 +398,6 @@ println(f())`,
 ([\`finally\`](julia:doc/src/manual/control-flow.md#L898)). A \`return\` leaves before that. The same is true of
 \`break\` and \`continue\`, which Julia's tests hold
 ([exceptions](julia:JuliaLowering/test/exceptions.jl#L481)).`,
-        refused: { code: "R2500", liftedBy: [2091] },
       },
       {
         slug: "catch_negative_length",
