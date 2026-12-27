@@ -12,7 +12,7 @@ function shape(cell: string) {
     if (cell.startsWith("(named ")) return cell
     throw Error("Unsupported input " + cell)
 }
-function infer(groups: Arm[][]) {
+export function infer(groups: Arm[][]) {
     const types = groups.map(g => g[0].before.cells.map(c => shape(c.term)))
     let changed = true
     while (changed) {
@@ -34,10 +34,10 @@ function infer(groups: Arm[][]) {
 }
 const variable = (t:string) => !t.startsWith("(")
 const arg = (t:string,i:number) => t==="ℕ" ? "n"+i : t==="Bool" ? "b"+i : "z"+i
-function cells(types:string[]) {
+export function cells(types:string[]) {
     return types.map((t,i) => t==="ℕ" ? "(word n"+i+")" : t==="Bool" ? "(flag b"+i+")" : variable(t) ? arg(t,i) : t)
 }
-function pattern(pc:number, types:string[], values:string[]) {
+export function pattern(pc:number, types:string[], values:string[]) {
     return "(at"+pc+" "+types.flatMap((t,i) => {
         if (t==="Cell") return [values[i]]
         if (shape(values[i]) !== t) throw Error("Unsupported edge into pc "+pc)

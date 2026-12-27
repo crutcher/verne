@@ -1,16 +1,18 @@
 # How it works, for whoever works on this
 
 [README.md](README.md) says what is claimed and how to repeat it. The script
-quotes `EvalIr.move` once, checks its meaning in AnTT and specialises its
+quotes `EvalIr.move` once per revision, checks its meaning in AnTT and specialises its
 Core code with a [certificate emitter](emit.ts), an earlier form of the one
 in [melt-proof](../melt-proof). [Integration](INTEGRATION.md) describes the
 runtime work that remains.
 
 ## What a run leaves
 
-Each run uses a fresh directory. `source.sh` archives Verne at
-`df4811234e33` and adds the two modules in `budget/`. `driver.sh` adds a trace command to a
-scratch copy of the lowerer's driver. `run.ts` builds the examples and
+Each run uses a fresh directory. `check.sh` stages the engine and
+checker. For each of `df4811234e33` and `5711185c01f2`, `source.sh`
+archives Verne and adds the two modules in `budget/`. `driver.sh` builds
+the file command and adds trace and session commands to a scratch copy
+of the lowerer's driver. `run.ts` builds the earlier examples and
 exports the whole program. `finish.ts` derives the proof, reads back
 the code, specialises it, runs the checker and checks the complete AnTT
 project with `--no-cache`. Intermediate calls may use the cache.
@@ -24,11 +26,59 @@ modules (`src`), shared Core programs (`whole.core`, `term.nf` and
 `step.nf`), checker inputs (`graphs/*.wire`) and the final `check.log`.
 The normal forms can be large.
 
-The complete sample project took 51.76 seconds for the cache-disabled
-check of 30,830 declarations in 166 modules. This includes the earlier
-controls, five graphs and their entry proofs. Each timing here and
-in the next section covers one check on a shared machine. It excludes
-generation and normal-form export.
+## From a file to a graph entry
+
+1. [programs.ts](programs.ts) writes three files, runs the ordinary CLI
+   in both modes, and gives the same absolute file name and bytes to
+   [session.rt](session.rt). The observer uses `cli::session::open` and
+   `step(1, ...)`. It supplies no home-directory abbreviations. None of
+   these programs reads a second file. The only changes to the library
+   copies for observation are visibility changes. The observer records
+   states before the turn. It records effects after it, since a listener
+   may drain an output buffer.
+2. Each `state` line gives code, pc, fuel, frame world, latest world,
+   Base world, sizes of Main and Base globals, type store, declarations,
+   method table, body table, heap, callers and trace, pending flag, static
+   count and the values of `+`, `<`, `-`. After the bars come the three
+   Main binding presence bits, slots, SSA results and any vector memory
+   address, size and first three cells. An underscore means undefined.
+   Unknown value tags print a question mark. A matched frame containing
+   one fails replay. Constructor and wrapper frames outside the target
+   can also appear in the file.
+3. [open.ts](open.ts) compiles a graph once per method, independently
+   of these observations. Block zero has fuel and the input words in
+   numeric registers. It carries every other slot and SSA cell, including
+   self, in a separate opaque register. A full representative is built
+   with code 1, a singleton table, a private process and no callers.
+   For the vector, [Vector.antt](Vector.antt) supplies a private memory
+   at 0 and a reference to cell 1. The three words are dynamic. The
+   index increment in `Arrays.iterate_at` takes a remainder. Disable
+   widening of constant remainders for this graph to retain concrete
+   indices. Dynamic additions still use the normal word arithmetic.
+4. The [wire](wire.ts) file goes to the same Rattle checker as the old
+   graphs. The replay requires consecutive observations from pc 1 to
+   the boundary. A missing turn or write in that interval fails. On
+   every jump it compares the built tree with a fresh Core step, and
+   the live pc, fuel, slots and SSA with the observed frame. It also
+   checks unchanged context summaries. The proof covers the full
+   untouched context without needing a byte dump of that context.
+5. [points.ts](points.ts) proposes reachable shapes for the transfer
+   proof. The scalar cases use the operand requirements computed by
+   `link.ts` to close the countdown back edge, with both branch arms.
+   The collection cases use 59 symbolic frames obtained by normalising
+   a tuple traversal on three words and arbitrary initial cells.
+   For the vector this only suggests a path. [transfer.ts](transfer.ts)
+   has AnTT check every step against the **vector** move with the actual
+   `parts` and `slots` facts. The final `iterate` needs only `parts`.
+   The reference goes back into slot 2 and, after pc 3, SSA 3.
+6. [Lift.antt](Lift.antt) inducts over silent moves. Each `Transfer*.next`
+   supplies both a new representative and the actual move equation.
+   Neither exhaustion nor the return can continue in the representative.
+   [offer.ts](offer.ts) checks the register encoding, recognises the
+   live entry and combines `WholeHit.hit` with this transfer. The
+   [witnesses](witness.ts) check the guard's positive direction and
+   actual progress with arbitrary old frame cells. As in the earlier
+   proofs, the source of the code selection fact belongs to the runtime.
 
 ## How the other definition works
 
@@ -74,10 +124,10 @@ the following modules from the dependency closure of `move` alone.
   the equation to give callers the original meaning while retaining the
   generated code. This keeps later checks small. Sealed bodies open
   locally. An unknown rule stops generation.
-* Of 3,009 terms, 2,920 have individual equations. Eight lenses and one
-  list length use separate rules. The 77 compiler helpers and three
-  private byte encoders have typed terms whose meanings are checked in
-  their callers. There is no independent public equation for these 80.
+* Of 3,009 terms, 2,920 have individual equations. On the vector
+  revision the counts are 3,048 and 2,956. Eight lenses and one
+  list length use separate rules on each. The remaining 80 or 83
+  terms have their meanings checked in their callers.
   No dependency is assumed correct as an opaque Core operation.
 * `Quoted.agrees` gives `mean quoted tt ≡ EvalIr.move`. Its arguments
   are the stack limit, outer code, optional body table and state.
@@ -102,11 +152,13 @@ There are five differences worth checking on a later revision.
   reachable `Rattle.bigint` definitions use integer and natural arithmetic.
   No new Core opcode or foreign service is needed.
 
-The previous 145,795-node program lost the second member of two pairs.
+On the main revision the previous 145,795-node program lost the second
+member of two pairs.
 The old history reader used the first local eliminator. `front.ts` now
 reads the final product and constructs both members. The corrected
-program has 145,854 shared instructions. `Regressions.antt` checks the
-source answers for materialising an empty list and printing an empty
+program has 145,854 shared instructions. The vector move has 147,594.
+`Regressions.antt` checks the source answers for materialising an empty
+list and printing an empty
 tuple. `regressions.ts` calls both functions in the emitted code.
 
 The direct emitter and the normal form of `Quoted.wholeCode` must have
@@ -122,7 +174,8 @@ pending request or nonempty trace makes it keep that input unchanged.
 Otherwise it applies the quoted move. `Guard.one` proves the rule for
 one completed Core execution.
 
-`Landings.antt` gives the entry states. Register zero holds activation
+`Landings.antt` gives the five original entry states. The numbers
+below are for the main revision. Register zero holds activation
 fuel. The remaining natural registers hold one word or three tuple
 elements. The first four examples use world 1 and small fixed stores.
 The wrapper enters `g` as outer code with `f` in the table and an interned
@@ -131,11 +184,11 @@ specialises the same step for all five, with no per-statement equations.
 
 | Entry | Blocks | Tickets | Extra certificate bytes | Silent sample turns | Answer |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `f(41)` | 9 | 3 | 10,498 | 3 | 42 |
-| Sum down from 5 | 77 | 9 | 240,061 | 77 | 15 |
-| `g(41)` calling `f` | 17 | 3 | 10,904 | 7 | 42 |
-| Loop over `(1,2,3)` | 104 | 7 | 251,265 | 58 | 6 |
-| `f(41)` at body 24 with a caller | 10 | 3 | 10,520 | 4 | 42 |
+| `f(41)` | 9 | 3 | 10,514 | 3 | 42 |
+| Sum down from 5 | 77 | 9 | 240,265 | 77 | 15 |
+| `g(41)` calling `f` | 17 | 3 | 10,936 | 7 | 42 |
+| Loop over `(1,2,3)` | 104 | 7 | 251,501 | 58 | 6 |
+| `f(41)` at body 24 with a caller | 10 | 3 | 10,538 | 4 | 42 |
 
 Blocks include exits. Bytes include extra table rows and count changes
 in the decimal wire format. The shared instruction table lives in the
@@ -162,7 +215,7 @@ wraparound and a signed range exit.
    Equality covers all listener budgets, states, foreign bindings and
    binding states. The listener checks that each hit fits.
 
-## After loading the prelude
+## The earlier prelude control on the main revision
 
 The driver loads 23 bodies before defining `f`. `prelude.rt` checks
 the observed slots, caller and worlds. `prelude.ts` decodes all 24
@@ -197,7 +250,7 @@ AnTT uses its native natural, character and string extensions. Acceptance
 is measured with the compiled Rattle checker on in-memory values supplied
 by the wire reader. The file writer, reader and correspondence to the
 generated AnTT graph are trusted. There is no kernel reduction of those
-five certificate files. No theorem here covers the binary, a deployed
+certificate files. No theorem here covers the binary, a deployed
 row matcher, arbitrary source programs or the speed of a future runtime.
 
 ## Earlier controls
@@ -219,7 +272,8 @@ The same command keeps the earlier experiments as cross-checks.
 * `Calls.antt` specialises a known call by hand. `Loop.antt` checks
   the fixed three-word loop at every pause. `Index.antt` leaves the
   builtin opaque. With the prelude, `vector.jl` stops at `Main.Vector`
-  with R2500. The tuple control uses an unannotated argument.
+  with R2500. This control asks for `Vector{Int64}`. The tuple and new
+  vector tests use an unannotated argument.
 * The replay timings use `../melt/counter.ts` on the common 196 moves.
   Both exclude loading and start after five warmups. The compact path
   averages 100 passes. The general path averages five and reuses

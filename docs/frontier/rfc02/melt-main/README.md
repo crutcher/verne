@@ -4,7 +4,7 @@
 [EvalIr.antt](https://github.com/crutcher/verne/blob/df4811234e33/crates/verne/eval/specs/EvalIr.antt), with one step called `move`. **The question: can methods be melted from that one, with a proof that Verne's evaluator still gives the same answer?**
 
 **The answer: yes, from the whole of `move`, for five small examples.** A script translates `move` into the small language that `melt` reads, and AnTT proves the translation right. One compiler then melts all five from it, and the
-[checker proved in Rattle](../melt-proof) accepts the results. **But nothing can use them yet:** no program recognises a running state as one that a graph fits, and nothing is installed in Verne.
+[checker proved in Rattle](../melt-proof) accepts the results. Four more graphs also **fit states of real runs,** with the prelude loaded, each in three programs. Nothing is installed in Verne, and nothing was timed.
 
 ## What is proved
 
@@ -24,7 +24,28 @@ sample input AnTT computes how many moves are skipped.
 | a loop over a tuple, `(1, 2, 3)` | 104 | 58 | 6 |
 | `f` again, in the table of 24 methods that Verne has after loading its prelude | 10 | 4 | 42 |
 
-The evaluator makes the last move, the return, itself.
+The evaluator makes the last move, the return, itself. These five fix nearly the whole process, so no real run fits them.
+
+## Four graphs that fit real runs
+
+| Example | Verne at | Blocks | Moves skipped, in three programs | Answers |
+|---|---|---:|---:|---:|
+| `f(x) = x + 1` | `main`, `df4811234` | 7 | 3, 3, 3 | 42, 5, 0 |
+| a sum in a loop | the same | 72 | 77, 7, 119 | 15, 0, 36 |
+| a loop over a tuple of three | the same | 104 | 58, 58, 58 | 6, 7, 12 |
+| the same loop over a `Vector{Any}` of three | a branch with vectors, `5711185c0` | 104 | 58, 58, 58 | 6, 7, 12 |
+
+[programs.ts](programs.ts) writes the three programs. One calls the methods directly, one first adds a method, globals, a type and an object, one calls through wrappers. They run with `verne --machine`; without it, Verne uses its older evaluator, which has no such states.
+
+**A graph asks only for what its method reads.** The method's own statements, up to the return; no request or output waiting; the kind of each argument; and what `+` (for the sum also `<` and `-`) means in `Main`. The caller, the fuel, the world, the other methods, the globals and the rest of the heap are free. For the vector: its type, exactly three elements, all `Int64`.
+
+**A program with its own `+` is declined.** We ran seven: `+` defined before or after `f`, defined only for strings, made a constant for `-`, assigned inside `f`, or taken as an argument. In the first four `Main.+` means another function than the graph asks for; in the other two the statements differ. The seventh, without such a `+`, fits. Verne gave Julia's answer in all seven.
+
+**What is proved and what ran:**
+
+* **Proved** (`listener`, for each of the four): Verne's evaluator with this shortcut gives the same answer as without, for every state and budget. Two premises: the method with that number has these statements, and the checker said yes. The test `recognize` looks at the state itself and returns a proof that it fits, or nothing. `takes` shows that it says yes to every state of the kind above.
+* **Ran:** that the states of the twelve calls are of that kind. A script compares what Verne prints about them, before every one of the 560 moves. That Verne loads the program and gets there isn't proved.
+* `recognize` is a definition in AnTT, not a program.
 
 ## Are all 3,009 definitions covered?
 
@@ -33,11 +54,11 @@ the equation for `move` is about the whole, with those 80 inside. AnTT reports n
 
 ## What it doesn't say
 
-* **The graphs fix much more than the translation does.** The first four hold for a limit of one call at a time, a table with only their own methods, and a nearly empty process. Free are the inputs and the fuel.
-* **The fifth isn't a real run after the prelude.** Its table, its caller and its world numbers are the real ones, but the rest of the process is a sample, with nothing in `Base`. A state that the real prelude leaves doesn't fit it.
-* **For real states there's one shortcut, made by hand:** `Prelude.offer`, for `x + 1`. It looks at the state and decides by itself. It's proved for every `x`, caller, world and table with that method in it, as long as `Main` has no `+` of its own.
+* **The first five graphs fix much more than the translation does.** Four hold for a limit of one call at a time, a table with only their own methods, and a nearly empty process. Free are the inputs and the fuel.
+* **The fifth isn't a real run after the prelude.** Its table, its caller and its world numbers are the real ones, but the rest of the process is a sample, with nothing in `Base`.
+* **The four that fit real runs are tiny,** and each collection has exactly three elements. No writes to memory, and no calls of other methods.
 * **Loading the prelude, choosing the method and getting to its first statement** are outside every theorem here.
-* Vectors with the prelude don't get this far: Verne's lowering refuses the example with R2500.
+* `Vector{Int64}` with the prelude doesn't get this far: Verne's lowering refuses the example with R2500, on both versions.
 
 ## What has to be trusted
 
@@ -50,18 +71,17 @@ Not trusted: the translator and the compiler that makes the graphs.
 
 ## How we know
 
-Everything was made and checked from nothing: 30,830 declarations in 166 modules, none refused. The translated code also makes 265 moves of 18 runs exactly as AnTT computes them. **Put in on purpose:** with one change in `move` (a step that costs no fuel) AnTT refuses the translation, and of 120 changed numbers in two graphs' data the checker accepts none.
+Everything was made and checked from nothing: 25,560 declarations for `main` and 23,989 for the branch with vectors, none refused. The translated code also makes 265 moves of 18 runs exactly as AnTT computes them. **Put in on purpose:** with one change in `move` (a step that costs no fuel) AnTT refuses the translation, and of 120 changed numbers in the data of two of the first five graphs the checker accepts none.
 
 ## Repeat it
 
-On the branch `rfc02/engines-fast`, which has `one-evaluator`. The evaluator comes from `main` at `df4811234`, which must be in your clone.
+Three commits must be in your clone: the tip of `rfc02/engines-fast`, `main` at `df4811234`, and `5711185c0` from `napes/2060/vector-any`.
 
 ```sh
-git checkout origin/rfc02/trunk -- docs/frontier/rfc02/{melt,melt-proof,melt-main}
 export RATTLE=... ANTT=... KIT=... EVAL_WORK=$(mktemp -d)
 nice -n 19 bash docs/frontier/rfc02/melt-main/check.sh
 ```
 
-`RATTLE` is Rattle's checkout, `ANTT` the proof checker, and `KIT` a folder with Rattle's libraries compiled without proofs (`lib/*.rti`); no script here makes one. The first run builds the checker with Bazel. After that, `--reuse-checker` skips it.
+`RATTLE` is Rattle's checkout, `ANTT` the proof checker, and `KIT` a folder with Rattle's libraries compiled without proofs (`lib/*.rti`); no script here makes one.
 
 [DETAILS.md](DETAILS.md) says how it works, with the earlier version that treats one statement at a time (`sameListener`). [INTEGRATION.md](INTEGRATION.md) says what a runtime would have to do.

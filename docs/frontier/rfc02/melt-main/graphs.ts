@@ -38,19 +38,19 @@ function fixture(dir: string, name: string) {
     return answer
 }
 
-const product = (...xs: V[]) => xs.reduceRight((b, a) => pair(a, b), zero)
-const some = (v: V) => pair(one, product(v))
-const int = (n: V) => pair(zero, product(n))
-const going = (s: V) => pair(zero,product(s))
+export const product = (...xs: V[]) => xs.reduceRight((b, a) => pair(a, b), zero)
+export const some = (v: V) => pair(one, product(v))
+export const int = (n: V) => pair(zero, product(n))
+export const going = (s: V) => pair(zero,product(s))
 const quiet = (input: V) => pair(one,pair(field(input,0),some(field(input,3))))
-function put(t: V, index: number, v: V): V {
+export function put(t: V, index: number, v: V): V {
     if (t.k !== Kind.Pair) throw Error("Expected a field")
     return index ? pair(t.a, put(t.b, index-1, v)) : pair(v, t.b)
 }
 
 // tuple (of_list [int x, int y, int z]). Keep the constructor numbers
 // of the mutual family from the original three-element tuple.
-function triple(v: V, words: V[]) {
+export function triple(v: V, words: V[]) {
     function replace(t: V, i: number): V {
         if (i === words.length) return t
         return pair(t.a, product(int(words[i]), replace(field(t.b,1), i+1)))
@@ -72,7 +72,7 @@ function start(inputs:V,name:MethodName) {
     return {quiet:data.a,initial:going(state)}
 }
 
-function finished(v: V) {
+export function finished(v: V) {
     return v.a.n === 1n || field(v.b.a,5).a.n !== 0n || field(field(field(v.b.a,3),1),1).a.n !== 0n
 }
 function count(body: Body, totals: Record<string, number>) {
@@ -156,7 +156,7 @@ function replay(root: Code, name: string, q: V, graph: ReturnType<typeof compile
 }
 
 const bench = resolve(import.meta.dir,"../../../../bazel-bin/docs/frontier/rfc02/melt-proof/checker/bench/bench")
-function check(path: string) {
+export function check(path: string) {
     const start = performance.now()
     const r = Bun.spawnSync(["timeout","595",bench],{stdin:Bun.file(path),stderr:"inherit"})
     if (!r.success || r.stdout.toString() !== "1\n") throw Error("Checker did not accept "+path+" (status "+r.exitCode+")")

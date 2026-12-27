@@ -2,6 +2,8 @@
 // the same constructor tree. Intern the two trees in a common table, so
 // equality compares children exactly and ignores the names of shared nodes.
 import {resolve} from "node:path"
+import {existsSync} from "node:fs"
+import {openGraphs} from "./offer"
 import {Graph} from "../one-evaluator/graph"
 import {derive} from "./derive"
 import {graphs,wrap} from "./graphs"
@@ -26,6 +28,7 @@ write(dir+"/graphs/step.core",wrap(read(dir+"/whole.core")))
 compare("graphs/step.core","step.nf")
 projection("Landings","inputs","inputs.nf")
 graphs(dir)
+openGraphs(dir,existsSync(process.env.SOURCE+"/crates/verne/eval/src/arrays.rt"))
 index(dir)
 antt(dir,"check","--no-cache","src")
 console.log(read(dir+"/check.log").trim().split("\n").at(-1))

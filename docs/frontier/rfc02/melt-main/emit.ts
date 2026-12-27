@@ -19,7 +19,7 @@ class Reg {
   get b(): V { throw new Unknown("shape"); }
 }
 export const isReg = (v: V): v is Reg & V => v instanceof Reg;
-export const parameter = (i: number): V => new Reg(true, i) as unknown as V;
+export const parameter = (i: number, natural = true): V => new Reg(natural, i) as unknown as V;
 
 // Numbers that a loop may change, although this run knows them.
 const soft = new WeakSet<V>(), softly = new Map<V, boolean>();
@@ -65,7 +65,7 @@ function liftSymbol(x: V, path: string): V {
 }
 
 export function compile(root: Code, q: V, initial: V, limit = Infinity, symbolSlot = -1,
-    finished: (state: V) => boolean = () => false) {
+    finished: (state: V) => boolean = () => false, widenModulo = true) {
   if (limit !== Infinity && !(Number.isSafeInteger(limit) && limit > 0)) throw Error("Invalid block limit");
   if (!Number.isSafeInteger(symbolSlot) || symbolSlot < -1 || symbolSlot > 1024) throw Error("Invalid slot");
   // As in melt/baseline.ts, reach the top frame, then its slots and list cell.
@@ -183,7 +183,7 @@ export function compile(root: Code, q: V, initial: V, limit = Infinity, symbolSl
       if (!a.open && !b.open) {
         if (a.k !== Kind.Num || b.k !== Kind.Num) throw new Leave("not a number");
         const z = num(calc(op, a.n, b.n));
-        if (op === 4) soft.add(z);
+        if (op === 4 && widenModulo) soft.add(z);
         return z;
       }
       function word(v: V): V {
@@ -378,13 +378,17 @@ export function print(blocks: Block[], tickets: Ticket[], constants?: V) {
     byNode.set(v, name);
     return name;
   }
-  const trees = new Map<V, string>();
+  const trees = new Map<V, string>(), shared = new Map<string, string>();
   function tree(v: V): string {
     if (!v.open) return `(known ${ground(v)})`;
     if (isReg(v)) return v.natural ? `(nat ${v.i})` : `(any ${v.i})`;
     const old = trees.get(v);
     if (old) return old;
-    const text = v.k === Kind.Clos ? `T.clos (${codeText(v.c)}) ${tree(v.a)}` : `T.pair ${tree(v.a)} ${tree(v.b)}`, name = "t·" + trees.size;
+    const text = v.k === Kind.Clos ? `T.clos (${codeText(v.c)}) ${tree(v.a)}` : `T.pair ${tree(v.a)} ${tree(v.b)}`;
+    const common = shared.get(text);
+    if (common) { trees.set(v, common); return common; }
+    const name = "t·" + shared.size;
+    shared.set(text, name);
     trees.set(v, name);
     out.push(`abbrev ${name} : Tree\n${name} = ${text}\n`);
     return name;

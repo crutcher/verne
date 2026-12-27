@@ -2,9 +2,11 @@
 // printer calls the current one-turn listener with the prelude loaded.
 import { read, write } from "./stage"
 
-export function driver(op: string, src: string) {
+export function driver(op: string, src: string, file?: string) {
     const exe = process.env.LOWER ?? process.env.EVAL_WORK + "/lower"
-    const r = Bun.spawnSync([exe], {stdin: Buffer.from(op+" "+Buffer.from(src).toString("hex")+"\n")})
+    const input = file===undefined ? [src] : [src,file]
+    const words = input.map(x=>Buffer.from(x).toString("hex")).join(" ")
+    const r = Bun.spawnSync([exe], {stdin: Buffer.from(op+" "+words+"\n")})
     const hex = r.stdout.toString().trim()
     if (!r.success || !/^(?:[a-f0-9A-F]{2})+$/.test(hex)) throw Error("driver failed for "+op)
     return Buffer.from(hex,"hex").toString()
