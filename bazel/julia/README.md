@@ -19,6 +19,11 @@ runfiles, `_main/bazel/julia/stdlib`.
 keeps the name `verne`, because a crate's name is its target's name: its specs and the tools
 (`//PKG:NAME.dev`) go by it.
 
+`tools/typescript/src/julia_tests.ts` reads Julia's tests (`test/`, `stdlib/*/test/`, `Compiler/test/`) and
+the paths of `base/` and `stdlib/` from `@julia_src` when the commit it is asked for is the one pinned here
+(`bazel cquery @julia_src//:tests` fetches it and names its directory), so it needs no Julia clone;
+`JULIA_SRC` names a clone to read instead (#2970).
+
 **Adding an external stdlib package** (one of rc1's `stdlib/PKG.version` files): one more
 `http_archive` in `MODULE.bazel` at the `PKG_SHA1` that file names, with
 `add_prefix = "stdlib/PKG"`, `build_file = "//bazel/julia:stdlib_package.BUILD.bazel"` and the

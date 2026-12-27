@@ -26,6 +26,7 @@ import {
   bothPasses,
   formatPassing,
   filedIssues,
+  filesUnder,
   formatRank,
   inSetup,
   judge,
@@ -44,6 +45,7 @@ import {
   refusalCode,
   parseBlockers,
   parseRegistry,
+  pinnedCommit,
   statusOf,
   readBounded,
   traceLines,
@@ -1002,4 +1004,23 @@ test("a call made for its effect with a `do` block, or a `->` function first, ch
   const xs = byId(sample());
   expect(body(xs.get("122"))?.split("\n").slice(0, 4)).toEqual(["d1 = Dict{Symbol,Int}()", "get!(d1, :k) do", "    1", "end"]);
   expect(body(xs.get("125"))?.split("\n").slice(0, 2)).toEqual(["d2 = Dict{Symbol,Int}()", "get!(() -> 2, d2, :k)"]);
+});
+
+test("#2970: the commit @julia_src pins is read from MODULE.bazel's rule for it, not from another archive's", () => {
+  const module = readFileSync(join(ROOT, "MODULE.bazel"), "utf8");
+  const files = readFileSync(join(ROOT, "tests/conformance/julia_tests/files.txt"), "utf8");
+  const commit = pinnedCommit(module);
+  expect(commit).toMatch(/^[0-9a-f]{40}$/);
+  expect(files).toContain(commit ?? "-"); // julia_tests' pin and Bazel's agree, so the repository is used
+  const other = 'http_archive(\n    name = "other",\n    strip_prefix = "julia-' + "a".repeat(40) + '",\n)\n';
+  expect(pinnedCommit(other)).toBeUndefined();
+  expect(pinnedCommit(other + 'http_archive(\n    name = "julia_src",\n    sha256 = "x",\n    strip_prefix = "julia-' + "b".repeat(40) + '",\n)\n')).toBe("b".repeat(40));
+});
+
+test("#2970: filesUnder lists files under the directories, sorted, as `git ls-tree -r --name-only` does", () => {
+  const root = join(ROOT, "build", "julia_tests", "test-files-under");
+  mkdirSync(join(root, "base", "strings"), { recursive: true });
+  mkdirSync(join(root, "stdlib", "Dates", "src"), { recursive: true });
+  for (const f of ["base/strings/io.jl", "base/Base.jl", "stdlib/Dates/src/Dates.jl", "README.md"]) writeFileSync(join(root, f), "");
+  expect(filesUnder(root, ["base", "stdlib", "absent"])).toEqual(["base/Base.jl", "base/strings/io.jl", "stdlib/Dates/src/Dates.jl"]);
 });

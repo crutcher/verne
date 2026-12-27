@@ -44,9 +44,10 @@
  *                                                                  order.tsv, functions.tsv)
  *
  * PATH is a file of the Julia tree, `test/int.jl`. The tree is the reference Julia's at the commit that
- * `tests/conformance/julia_tests/files.txt` pins, read from the clone at `JULIA_SRC` (default
- * `~/git/julia`) by `git archive` into `build/julia_tests/src/COMMIT`: the clone's checkout is never
- * touched. Programs are written to `build/julia_tests/programs/`, and the last run's report, a row a
+ * `tests/conformance/julia_tests/files.txt` pins, exported into `build/julia_tests/src/COMMIT`: from the
+ * clone at `JULIA_SRC` by `git archive` when it is set (the clone's checkout is never touched); else, at
+ * the commit `@julia_src` pins (MODULE.bazel, #2967), from that repository, which Bazel fetches, so no
+ * Julia clone is needed (#2970); else from the clone at `~/git/julia`. Programs are written to `build/julia_tests/programs/`, and the last run's report, a row a
  * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv` (`check`'s to `check.tsv`, so
  * that `rank` still reads the last `run`'s). Julia's runs are remembered
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
@@ -261,15 +262,54 @@ export const programHash = (program: string) => createHash("sha256").update(prog
  */
 const EXPORTED = ["test", "stdlib", "Compiler/test"];
 
-/** The Julia tree at `commit`, exported once; again when `EXPORTED` has changed since. */
+/** The commit `@julia_src` pins: the `julia-COMMIT` of its `strip_prefix` in `module` (MODULE.bazel's text), or undefined. */
+export function pinnedCommit(module: string): string | undefined {
+  const rule = /name = "julia_src",([^)]*)\)/.exec(module)?.[1] ?? "";
+  return /strip_prefix = "julia-([0-9a-f]{40})"/.exec(rule)?.[1];
+}
+
+/**
+ * Where the Julia tree at `commit` is read from (#2970): the clone at `JULIA_SRC` when it is set; else, for
+ * the commit `@julia_src` pins, that repository, which Bazel fetches (MODULE.bazel, #2967), so that a
+ * checkout with no Julia clone can run the tool; else the clone at `~/git/julia`.
+ */
+type Source = { kind: "clone"; dir: string } | { kind: "bazel"; dir: string };
+
+function sourceOf(commit: string): Source {
+  const clone = process.env.JULIA_SRC;
+  if (clone !== undefined && clone !== "") return { kind: "clone", dir: clone };
+  if (commit !== pinnedCommit(readFileSync(join(ROOT, "MODULE.bazel"), "utf8"))) return { kind: "clone", dir: join(homedir(), "git", "julia") };
+  return { kind: "bazel", dir: pinnedSource() };
+}
+
+let pinnedDir: string | undefined;
+
+/** `@julia_src`'s directory, fetched if it isn't yet: `bazel cquery` of its `:tests` names a file's path in it. */
+function pinnedSource(): string {
+  if (pinnedDir !== undefined) return pinnedDir;
+  const bazel = (...args: string[]) => {
+    const done = Bun.spawnSync(["bazel", ...args], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+    if (done.exitCode !== 0) throw new Exit(`error: \`bazel ${args.join(" ")}\` failed (set JULIA_SRC to read a Julia clone instead):\n${done.stderr}`, 2);
+    return done.stdout.toString();
+  };
+  const file = bazel("cquery", "@julia_src//:tests", "--output=files").split("\n").find((l) => l.startsWith("external/")) ?? "";
+  const repo = file.split("/").slice(0, 2).join("/");
+  if (repo.split("/").length !== 2) throw new Exit(`error: \`bazel cquery @julia_src//:tests\` named no file of the repository`, 2);
+  pinnedDir = join(bazel("info", "output_base").trim(), repo);
+  return pinnedDir;
+}
+
+/** The Julia tree at `commit`, exported once (`sourceOf`); again when `EXPORTED` has changed since. */
 function tree(commit: string): string {
   const at = join(BUILD, "src", commit);
   const done = join(at, ".done");
   if (existsSync(done) && readFileSync(done, "utf8") === EXPORTED.join(" ")) return at;
-  const clone = process.env.JULIA_SRC ?? join(homedir(), "git", "julia");
+  const src = sourceOf(commit);
   mkdirSync(at, { recursive: true });
-  const archive = Bun.spawnSync(["sh", "-c", 'c=$0 r=$1 a=$2; shift 2; git -C "$c" archive "$r" "$@" | tar -x -C "$a"', clone, commit, at, ...EXPORTED]);
-  if (archive.exitCode !== 0) throw new Exit(`error: can't export ${commit} from ${clone} (JULIA_SRC): ${archive.stderr}`, 2);
+  // From a clone by `git archive` (its checkout is never touched); from `@julia_src`, a copy of its files.
+  const command = src.kind === "clone" ? 'c=$0 r=$1 a=$2; shift 2; git -C "$c" archive "$r" "$@" | tar -x -C "$a"' : 'c=$0 r=$1 a=$2; shift 2; tar -C "$c" -c "$@" | tar -x -C "$a"';
+  const archive = Bun.spawnSync(["sh", "-c", command, src.dir, commit, at, ...EXPORTED]);
+  if (archive.exitCode !== 0) throw new Exit(`error: can't export ${commit} from ${src.dir} (${src.kind === "clone" ? "JULIA_SRC" : "@julia_src"}): ${archive.stderr}`, 2);
   writeFileSync(done, EXPORTED.join(" "));
   return at;
 }
@@ -1059,12 +1099,27 @@ function runMeta(commit: string): Measured {
   return { measured: new Date().toLocaleDateString("en-CA"), verne: `${verne}${dirty ? "+" : ""}`, julia: referenceJulia(), julia_commit: commit };
 }
 
-/** The paths of `base/` and `stdlib/` at `commit`, from the clone at `JULIA_SRC` (`git ls-tree`; nothing is exported). */
+/** The paths of `base/` and `stdlib/` at `commit` (`sourceOf`): a clone's by `git ls-tree`, nothing exported; `@julia_src`'s files. */
 function juliaPaths(commit: string): Set<string> {
-  const clone = process.env.JULIA_SRC ?? join(homedir(), "git", "julia");
-  const out = Bun.spawnSync(["git", "-C", clone, "ls-tree", "-r", "--name-only", commit, "base", "stdlib"]);
-  if (out.exitCode !== 0) throw new Exit(`error: can't list ${commit} in ${clone} (JULIA_SRC): ${out.stderr}`, 2);
+  const src = sourceOf(commit);
+  if (src.kind === "bazel") return new Set(filesUnder(src.dir, ["base", "stdlib"]));
+  const out = Bun.spawnSync(["git", "-C", src.dir, "ls-tree", "-r", "--name-only", commit, "base", "stdlib"]);
+  if (out.exitCode !== 0) throw new Exit(`error: can't list ${commit} in ${src.dir} (JULIA_SRC): ${out.stderr}`, 2);
   return new Set(out.stdout.toString().split("\n").filter((l) => l !== ""));
+}
+
+/** The files (not directories) under `dirs` of `root`, as paths relative to it: what `git ls-tree -r --name-only` lists. */
+export function filesUnder(root: string, dirs: string[]): string[] {
+  const out: string[] = [];
+  const walk = (rel: string) => {
+    for (const e of readdirSync(join(root, rel), { withFileTypes: true })) {
+      const p = `${rel}/${e.name}`;
+      if (e.isDirectory()) walk(p);
+      else out.push(p);
+    }
+  };
+  for (const d of dirs) if (existsSync(join(root, d))) walk(d);
+  return out.sort(byCodePoint);
 }
 
 /**
