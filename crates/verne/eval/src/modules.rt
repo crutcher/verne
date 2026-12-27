@@ -9,7 +9,7 @@ use crate::base_names::{is_base_export, is_core_export};
 use crate::eval::{base_name, named_module};
 use crate::eval_ir::core_name;
 use crate::ops;
-use crate::process::{find, has_index, held, public_flag, BindingKind, Global, Process, UserModule};
+use crate::process::{copy, find, has_index, held, public_flag, BindingKind, Global, Process, UserModule};
 use lexer::scan::same;
 
 ghost { use Rattle.eval.specs.Modules as md };
@@ -51,13 +51,53 @@ fn base_lacks(bg: &[Global], n: &[u8]) -> bool
     }
 }
 
+// ---- Explicit imports' values (#2354, layer 3)
+
+/// A name of Base's or Core's that an import reads (`md.held_there`): its refusal where Verne holds no
+/// value, and refused where Verne calls it undefined.
+fn held_there(o: Outcome) -> Outcome
+    ensures { result ≡ md.held_there o }
+{
+    match o {
+        Outcome::Ok(v) => Outcome::Ok(v),
+        Outcome::Thrown(Exception::UndefVarError(_, _)) => Outcome::Thrown(Exception::Refused(4112)),
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// The value of an import of `m` from module `j` (`md.import_read`): Base's, Core's, or a user module's own
+/// binding's.
+pub fn import_read(j: u32, m: &[u8], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.import_read j m.now us.now bg.now }
+{
+    if j == 1 {
+        return held_there(base_read(bg, m));
+    }
+    if j == 2 {
+        return held_there(core_get(m));
+    }
+    if j >= 3 {
+        let i = (j - 3) as usize;
+        if i < us.len() {
+            return match find(&us[i].globals, m) {
+                Some(k) => match held(k) {
+                    Some(v) => Outcome::Ok(v),
+                    None => Outcome::Thrown(Exception::Refused(4113)),
+                },
+                None => Outcome::Thrown(Exception::Refused(4113)),
+            };
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4109))
+}
+
 /// A global of Main, its bindings being `gs` and Base's own `bg` (`md.main_read`).
 pub fn main_read(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
     ensures { result ≡ md.main_read n.now gs.now bg.now }
 {
     match find(gs, n) {
-        // An imported binding's value is Base's (667c-1).
-        Some(BindingKind::Imported) => base_seen(bg, n),
+        // An explicit import's value is its module's binding's (#2354), here with no user modules.
+        Some(BindingKind::Imported(j, m, _)) => import_read(j, &m, &[], bg),
         // A declared global with no value, typed (#2351) or not (#2525): Julia's "This global was declared
         // but not assigned.", with Base's hint, refused, when Base has the name.
         Some(BindingKind::Typed(_, None)) | Some(BindingKind::Declared) => {
@@ -222,6 +262,7 @@ pub fn seen_read(n: &[u8], c: u32, gs: &[Global], us: &[UserModule], bg: &[Globa
     ensures { result ≡ md.seen_read n.now c gs.now us.now bg.now s.now }
 {
     match find(gs, n) {
+        Some(BindingKind::Imported(j, m, _)) => import_read(j, &m, us, bg),
         Some(_) => main_read(n, gs, bg),
         None => used_read(n, c, us, bg, false, s, main_read(n, gs, bg)),
     }
@@ -232,6 +273,7 @@ fn bare_seen_read(n: &[u8], c: u32, gs: &[Global], us: &[UserModule], s: &[u8]) 
     ensures { result ≡ md.bare_seen_read n.now c gs.now us.now s.now }
 {
     match find(gs, n) {
+        Some(BindingKind::Imported(j, m, _)) => import_read(j, &m, us, &[]),
         Some(_) => bare_read(n, gs),
         None => used_read(n, c, us, &[], true, s, bare_read(n, gs)),
     }
@@ -291,7 +333,7 @@ fn bare_read(n: &[u8], gs: &[Global]) -> Outcome
     ensures { result ≡ md.bare_read n.now gs.now }
 {
     match find(gs, n) {
-        Some(BindingKind::Imported) => bare_unbound(n),
+        Some(BindingKind::Imported(j, m, _)) => import_read(j, &m, &[], &[]),
         Some(BindingKind::Typed(_, None)) | Some(BindingKind::Declared) => {
             if base_lacks(&[], n) {
                 Outcome::Thrown(Exception::UndefVarError(n.to_vec(), VarScope::Declared))
@@ -360,7 +402,7 @@ fn main_defined(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
     ensures { result ≡ md.main_defined n.now gs.now bg.now }
 {
     match find(gs, n) {
-        Some(BindingKind::Imported) => defined_of(base_seen(bg, n)),
+        Some(BindingKind::Imported(j, m, _)) => defined_of(import_read(j, &m, &[], bg)),
         Some(k) => match held(k) {
             Some(_) => Outcome::Ok(Value::Bool(true)),
             None => Outcome::Ok(Value::Bool(false)),
@@ -374,7 +416,7 @@ fn bare_defined(n: &[u8], gs: &[Global]) -> Outcome
     ensures { result ≡ md.bare_defined n.now gs.now }
 {
     match find(gs, n) {
-        Some(BindingKind::Imported) => defined_of(bare_seen(n)),
+        Some(BindingKind::Imported(j, m, _)) => defined_of(import_read(j, &m, &[], &[])),
         Some(k) => match held(k) {
             Some(_) => Outcome::Ok(Value::Bool(true)),
             None => Outcome::Ok(Value::Bool(false)),
@@ -414,7 +456,7 @@ fn main_const(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
 {
     match find(gs, n) {
         Some(BindingKind::Constant(_)) => Outcome::Ok(Value::Bool(true)),
-        Some(BindingKind::Imported) => sure(base_seen(bg, n)),
+        Some(BindingKind::Imported(j, m, _)) => sure(import_read(j, &m, &[], bg)),
         Some(_) => Outcome::Ok(Value::Bool(false)),
         None => defined_of(base_seen(bg, n)),
     }
@@ -426,7 +468,7 @@ fn bare_const(n: &[u8], gs: &[Global]) -> Outcome
 {
     match find(gs, n) {
         Some(BindingKind::Constant(_)) => Outcome::Ok(Value::Bool(true)),
-        Some(BindingKind::Imported) => sure(base_name(n)),
+        Some(BindingKind::Imported(j, m, _)) => sure(import_read(j, &m, &[], &[])),
         Some(_) => Outcome::Ok(Value::Bool(false)),
         None => defined_of(bare_seen(n)),
     }
@@ -754,6 +796,14 @@ fn unbound_blocks(nm: &[u8], n: &[u8]) -> Exception
     }
 }
 
+/// An explicit import's error, assigned through module `nm` (`md.kind_blocks`'s, #2354): an import of
+/// Base's `m` names it; another's is refused.
+fn imported_blocks(nm: &[u8], j: u32, m: &[u8]) -> Exception
+    ensures { result ≡ md.imported_blocks nm.now j m.now }
+{
+    if j == 1 { import_error(nm, m) } else { Exception::Refused(4114) }
+}
+
 /// Why global `n` of module `nm`, its bindings being `gs`, can't be assigned through the module
 /// (`md.binding_blocks`).
 fn binding_blocks(nm: &[u8], n: &[u8], gs: &[Global]) -> Option<Exception>
@@ -763,7 +813,7 @@ fn binding_blocks(nm: &[u8], n: &[u8], gs: &[Global]) -> Option<Exception>
         Some(BindingKind::Assigned(_)) => None,
         Some(BindingKind::Declared) => None,
         Some(BindingKind::Constant(_)) => Some(const_assign(nm, n)),
-        Some(BindingKind::Imported) => Some(import_error(nm, n)),
+        Some(BindingKind::Imported(o, m, _)) => Some(imported_blocks(nm, o, &m)),
         Some(BindingKind::Typed(_, _)) => Some(Exception::Refused(4025)),
         None => Some(unbound_blocks(nm, n)),
     }
@@ -805,7 +855,7 @@ pub fn user_store_blocks(k: u32, n: &[u8], us: &[UserModule]) -> Option<Exceptio
                 Some(BindingKind::Assigned(_)) => None,
                 Some(BindingKind::Declared) => None,
                 Some(BindingKind::Constant(_)) => Some(const_assign(nm, n)),
-                Some(BindingKind::Imported) => Some(import_error(nm, n)),
+                Some(BindingKind::Imported(o, m, _)) => Some(imported_blocks(nm, o, &m)),
                 Some(BindingKind::Typed(_, _)) => Some(Exception::Refused(4009)),
                 None => None,
             };
@@ -1148,4 +1198,229 @@ pub fn use_paths(p: &mut Process, qs: &[(usize, Vec<Vec<u8>>)]) -> Option<Except
         }
     }
     None
+}
+
+// ---- `import` and `using M: x` run (#2354, layer 3)
+
+/// The module and name an import's binding reads, if it is one (`md.import_target`).
+fn import_target(k: &BindingKind) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ md.import_target k.now }
+{
+    match k {
+        BindingKind::Imported(j, m, _) => Some((*j, copy(m))),
+        _ => None,
+    }
+}
+
+/// Whether a binding is `import`'s (`md.import_flag`).
+fn import_flag(k: &BindingKind) -> bool
+    ensures { result ≡ md.import_flag k.now }
+{
+    match k {
+        BindingKind::Imported(_, _, x) => *x,
+        _ => false,
+    }
+}
+
+/// Where an import of `m` from module `j` reads (`md.import_source`).
+fn import_source(j: u32, m: &[u8], us: &[UserModule]) -> Result<(u32, Vec<u8>), Exception>
+    ensures { result ≡ md.import_source j m.now us.now }
+{
+    if j == 1 || j == 2 {
+        return Ok((j, copy(m)));
+    }
+    if j >= 3 {
+        let i = (j - 3) as usize;
+        if i < us.len() {
+            return match find(&us[i].globals, m) {
+                Some(k) => match import_target(&k) {
+                    Some(t) => Ok(t),
+                    None => Ok((j, copy(m))),
+                },
+                None => Err(Exception::Refused(4110)),
+            };
+        }
+    }
+    Err(Exception::Refused(4109))
+}
+
+/// The binding an import of `m` from module `j` as `a` makes in the current module (`md.bind_import`).
+fn bind_import(x: bool, j: u32, m: &[u8], a: &[u8], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.bind_import x j m.now a.now p.old).0 }
+    ensures process { p.new ≡ (md.bind_import x j m.now a.now p.old).1 }
+{
+    match crate::process::cur_find(p, a) {
+        None => {
+            crate::process::cur_set_kind(p, a, BindingKind::Imported(j, copy(m), x));
+            None
+        }
+        Some(k) => match import_target(&k) {
+            Some(t) => {
+                if t.0 == j && same(&t.1, m) {
+                    let y = x || import_flag(&k);
+                    crate::process::cur_set_kind(p, a, BindingKind::Imported(j, copy(m), y));
+                    None
+                } else {
+                    Some(Exception::Refused(4111))
+                }
+            }
+            None => Some(Exception::Refused(4111)),
+        },
+    }
+}
+
+/// An import of `m` from module `j` as `a` (`md.import_from`).
+fn import_from(x: bool, j: u32, m: &[u8], a: &[u8], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.import_from x j m.now a.now p.old).0 }
+    ensures process { p.new ≡ (md.import_from x j m.now a.now p.old).1 }
+{
+    match import_source(j, m, &p.modules) {
+        Ok(t) => bind_import(x, t.0, &t.1, a, p),
+        Err(e) => Some(e),
+    }
+}
+
+/// Whether the current module sees module `k` as `a` already (`md.sees_module`).
+fn sees_module(k: u32, a: &[u8], p: &Process) -> bool
+    ensures { result ≡ md.sees_module k a.now p.now }
+{
+    match module_get(p.current, a, &p.globals, &p.modules, &p.base_globals) {
+        Outcome::Ok(Value::Module(j, _)) => j == k,
+        _ => false,
+    }
+}
+
+/// `import A as a` of a top module `A` (`md.import_root`).
+fn import_root(n: &[u8], a: &[u8], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.import_root n.now a.now p.old).0 }
+    ensures process { p.new ≡ (md.import_root n.now a.now p.old).1 }
+{
+    let k = match root_of(n, p) {
+        Ok(k) => k,
+        Err(e) => return Some(e),
+    };
+    let Some(v) = named_module(n) else {
+        return Some(Exception::Refused(4101))
+    };
+    if sees_module(k, a, p) {
+        return None;
+    }
+    match crate::process::cur_find(p, a) {
+        None => {
+            crate::process::cur_define_const(p, a, v);
+            None
+        }
+        Some(_) => Some(Exception::Refused(4111)),
+    }
+}
+
+/// One path an `import` statement brings in (`md.import_one`): its module's path's dots and names, its
+/// name there, and the name it is bound to.
+fn import_one(i: &(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>), p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.import_one i.now p.old).0 }
+    ensures process { p.new ≡ (md.import_one i.now p.old).1 }
+{
+    if i.0 == 0 && i.1.len() == 0 {
+        return import_root(&i.2, &i.3, p);
+    }
+    match path_module(i.0, &i.1, p) {
+        Ok(j) => import_from(true, j, &i.2, &i.3, p),
+        Err(e) => Some(e),
+    }
+}
+
+/// An `import` statement's paths in turn, stopping at the first error (`md.import_paths`, #2354).
+pub fn import_paths(is: &[(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.import_paths is.now p.old).0 }
+    ensures process { p.new ≡ (md.import_paths is.now p.old).1 }
+{
+    for i in is {
+        if let Some(e) = import_one(i, p) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+/// The names `ms` imported from module `j` in turn, stopping at the first error (`md.import_each`).
+fn import_each(x: bool, j: u32, ms: &[(Vec<u8>, Vec<u8>)], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.import_each x j ms.now p.old).0 }
+    ensures process { p.new ≡ (md.import_each x j ms.now p.old).1 }
+{
+    for m in ms {
+        if let Some(e) = import_from(x, j, &m.0, &m.1, p) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+/// `import P: …` (`x`) or `using P: …` (`md.import_names`, #2354): the module found once, then its names.
+pub fn import_names(x: bool, d: usize, ns: &[Vec<u8>], ms: &[(Vec<u8>, Vec<u8>)], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.import_names x d ns.now ms.now p.old).0 }
+    ensures process { p.new ≡ (md.import_names x d ns.now ms.now p.old).1 }
+{
+    match path_module(d, ns, p) {
+        Ok(j) => import_each(x, j, ms, p),
+        Err(e) => Some(e),
+    }
+}
+
+// ---- Methods of an imported function (#2354, layer 3)
+
+/// An explicit import's value (`md.imp_value`).
+pub fn imp_value(k: &BindingKind, us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.imp_value k.now us.now bg.now }
+{
+    match k {
+        BindingKind::Imported(j, m, _) => import_read(*j, m, us, bg),
+        _ => Outcome::Thrown(Exception::Refused(4117)),
+    }
+}
+
+/// The function a read gives, by its declaration, if it gives one (`md.fn_of`).
+pub fn fn_of(o: &Outcome) -> Option<u32>
+    ensures { result ≡ md.fn_of o.now }
+{
+    match o {
+        Outcome::Ok(Value::Function(d, _)) => Some(*d),
+        _ => None,
+    }
+}
+
+/// rc1's error for a method of a function `using` brought in from Base as `m`, in the module printed as
+/// `cur` (`md.must_import`).
+fn must_import(cur: &[u8], m: &[u8]) -> Exception
+    ensures { result ≡ md.must_import cur.now m.now }
+{
+    let mut msg: Vec<u8> = Vec::new();
+    base::print::append(&mut msg, b"invalid method definition in ");
+    base::print::append(&mut msg, cur);
+    base::print::append(&mut msg, b": function Base.");
+    base::print::append(&mut msg, m);
+    base::print::append(&mut msg, b" must be explicitly imported to be extended");
+    Exception::ErrorException(msg)
+}
+
+/// Why `f(x) = …` can't add a method to the function an explicit import gives, if it can't
+/// (`md.extend_error`): `import`'s of a function may; `using M: f`'s is rc1's error for Base's.
+pub fn extend_error(k: &BindingKind, cur: &[u8], us: &[UserModule], bg: &[Global]) -> Option<Exception>
+    ensures { result ≡ md.extend_error k.now cur.now us.now bg.now }
+{
+    match k {
+        BindingKind::Imported(j, m, x) => match import_read(*j, m, us, bg) {
+            Outcome::Ok(Value::Function(_, _)) => {
+                if *x {
+                    None
+                } else if *j == 1 {
+                    Some(must_import(cur, m))
+                } else {
+                    Some(Exception::Refused(4116))
+                }
+            }
+            Outcome::Ok(_) => Some(Exception::Refused(4116)),
+            Outcome::Thrown(e) => Some(e),
+        },
+        _ => Some(Exception::Refused(4118)),
+    }
 }

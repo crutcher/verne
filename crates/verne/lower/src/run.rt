@@ -57,7 +57,7 @@ pub(crate) fn counts(kind: &BindingKind) -> bool
     ensures {
         result ≡ elim kind.now [
           | pr.assigned v ↦ true | pr.typed h ov ↦ true
-          | pr.constant v ↦ false | pr.declared ↦ false | pr.imported ↦ false
+          | pr.constant v ↦ false | pr.declared ↦ false | pr.imported j m x ↦ false
         ]
     }
 {
@@ -341,6 +341,10 @@ enum Marker {
     Publish(bool, Vec<Vec<u8>>),
     /// `using` of its paths, each its leading dots and its names (#2354).
     Using(Vec<(usize, Vec<Vec<u8>>)>),
+    /// `import` of its paths, each its module's dots and names, its last name and the name it binds (#2354).
+    Import(Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>),
+    /// `import P: …` (`true`) or `using P: …`: `P`'s dots and names, and each name and the name it binds.
+    Names(bool, usize, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>),
 }
 
 impl Model for Marker {
@@ -349,6 +353,8 @@ impl Model for Marker {
     ghost Leave = { rn.leave };
     ghost Publish = { rn.publish };
     ghost Using = { rn.using_m };
+    ghost Import = { rn.import_m };
+    ghost Names = { rn.names_m };
 }
 
 /// Whether an expression is `module`'s head (`rn.module_head`).
@@ -521,15 +527,203 @@ fn using_of(e: &Expr) -> Option<Vec<(usize, Vec<Vec<u8>>)>>
     }
 }
 
-/// A statement's marker, if it is one (`rn.marker_of`): `export`, `public` and `using` (#2354), else
-/// `module_marker`'s.
+/// Whether an expression is `import`'s head (`rn.import_head`, #2354).
+fn import_head(e: &Expr) -> bool
+    ensures { result ≡ rn.import_head e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Token(Kind::KwImport)),
+        _ => false,
+    }
+}
+
+/// Whether an expression is `:`'s head (`rn.colon_head`).
+fn colon_head(e: &Expr) -> bool
+    ensures { result ≡ rn.colon_head e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Token(Kind::Colon)),
+        _ => false,
+    }
+}
+
+/// Whether an expression is `as`'s head (`rn.as_head`).
+fn as_head(e: &Expr) -> bool
+    ensures { result ≡ rn.as_head e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Token(Kind::KwAs)),
+        _ => false,
+    }
+}
+
+/// An import path split at its last name (`rn.item_path`): its module's dots and names, and that name.
+fn item_path(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<u8>)>
+    ensures { result ≡ rn.item_path e.now }
+{
+    match e {
+        Expr::App(p) => match &p.1 {
+            Expr::Sym(n, _) => {
+                if dots_of(n) != 0 {
+                    return None;
+                }
+                match path_of(&p.0) {
+                    Some((d, ns)) => Some((d, ns, n.clone())),
+                    None => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `P as a`'s path split and `a`, if it is one (`rn.as_of`).
+fn as_of(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>
+    ensures { result ≡ rn.as_of e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &p.1 {
+                Expr::Sym(n, _) => {
+                    if !as_head(&q.0) {
+                        return None;
+                    }
+                    match item_path(&q.1) {
+                        Some((d, ns, m)) => Some((d, ns, m, n.clone())),
+                        None => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An import's path split, and the name it binds (`rn.item_of`).
+fn item_of(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>
+    ensures { result ≡ rn.item_of e.now }
+{
+    if let Some(r) = as_of(e) {
+        return Some(r);
+    }
+    match item_path(e) {
+        Some((d, ns, m)) => {
+            let a = m.clone();
+            Some((d, ns, m, a))
+        }
+        None => None,
+    }
+}
+
+/// An `import` statement's paths in order, if all its arguments are paths (`rn.import_of`, #2354).
+fn import_of(e: &Expr) -> Option<Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>>
+    ensures { result ≡ rn.import_of e.now }
+{
+    match e {
+        Expr::App(p) => match import_of(&p.0) {
+            Some(is) => match item_of(&p.1) {
+                Some(i) => {
+                    let mut v = is;
+                    v.push(i);
+                    Some(v)
+                }
+                None => None,
+            },
+            None => None,
+        },
+        _ => {
+            if import_head(e) { Some(Vec::new()) } else { None }
+        }
+    }
+}
+
+/// A name brought in from a module, and the name it binds (`rn.name_item`).
+fn name_item(e: &Expr) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ rn.name_item e.now }
+{
+    match item_of(e) {
+        Some((d, ns, m, a)) => {
+            if d == 0 && ns.len() == 0 { Some((m, a)) } else { None }
+        }
+        None => None,
+    }
+}
+
+/// `:`'s module path and names in order, if each is one (`rn.from_of`).
+fn from_of(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>)>
+    ensures { result ≡ rn.from_of e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if colon_head(&p.0) {
+                return match path_of(&p.1) {
+                    Some((d, ns)) => Some((d, ns, Vec::new())),
+                    None => None,
+                };
+            }
+            match from_of(&p.0) {
+                Some((d, ns, ms)) => match name_item(&p.1) {
+                    Some(i) => {
+                        let mut v = ms;
+                        v.push(i);
+                        Some((d, ns, v))
+                    }
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// An `import P: …` or `using P: …` statement's module path and names (`rn.names_of`, #2354).
+fn names_of(e: &Expr) -> Option<(bool, usize, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>)>
+    ensures { result ≡ rn.names_of e.now }
+{
+    match e {
+        Expr::App(p) => {
+            let x = import_head(&p.0);
+            if !(x || using_head(&p.0)) {
+                return None;
+            }
+            match from_of(&p.1) {
+                Some((d, ns, ms)) => Some((x, d, ns, ms)),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A statement that brings names into the module the statements run in, if it is one (`rn.bring_of`).
+fn bring_of(e: &Expr) -> Option<Marker>
+    ensures { result ≡ rn.bring_of e.now }
+{
+    if let Some(ps) = using_of(e) {
+        return Some(Marker::Using(ps));
+    }
+    if let Some((x, d, ns, ms)) = names_of(e) {
+        return Some(Marker::Names(x, d, ns, ms));
+    }
+    match import_of(e) {
+        Some(is) => Some(Marker::Import(is)),
+        None => None,
+    }
+}
+
+/// A statement's marker, if it is one (`rn.marker_of`): `export`, `public`, `using` and `import` (#2354),
+/// else `module_marker`'s.
 fn marker_of(e: &Expr) -> Option<Marker>
     ensures { result ≡ rn.marker_of e.now }
 {
     match public_of(e) {
         Some((x, ns)) => Some(Marker::Publish(x, ns)),
-        None => match using_of(e) {
-            Some(ps) => Some(Marker::Using(ps)),
+        None => match bring_of(e) {
+            Some(mk) => Some(mk),
             None => module_marker(e),
         },
     }
@@ -566,6 +760,8 @@ fn marked(mk: Marker, p: &mut Process) -> Option<Exception>
         }
         Marker::Publish(x, ns) => eval::process::declare_public(p, x, &ns),
         Marker::Using(ps) => eval::modules::use_paths(p, &ps),
+        Marker::Import(is) => eval::modules::import_paths(&is, p),
+        Marker::Names(x, d, ns, ms) => eval::modules::import_names(x, d, &ns, &ms, p),
     }
 }
 
