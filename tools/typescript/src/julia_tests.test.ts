@@ -384,6 +384,10 @@ test("the expected-pass set: a member that fails or changes is bad; one no longe
   expect(r.bad.map((x) => x.id)).toEqual(["t/a.jl:2", "t/a.jl:3"]);
   expect(r.missing).toEqual(["t/a.jl:4"]);
   expect(r.fresh.map((x) => x.id)).toEqual(["t/a.jl:5"]);
+  // #3117: a program outside both lists that differs is a wrong answer no list tracks
+  expect(r.untracked.map((x) => x.id)).toEqual(["t/a.jl:6"]);
+  const k = ratchet(passing, ["t/a.jl"], vs, new Map([["t/a.jl:6", "why, #1"]]));
+  expect(k.untracked).toEqual([]);
 });
 
 test("known differences: each cites its issue; a listed program that differs is `known`, and one that stops differing is stale", () => {
