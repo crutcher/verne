@@ -30,7 +30,7 @@ from Rattle.eval.specs.EvalIr use
     Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, read_m, with_process, machine_process, callee_m, invoke,
     kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_where_op, where_m, is_declare_op, declare_global_m, builtin_call, decl_of, has_bodies, bare_m, prog_bodies, isva_at, stored, store,
     static_at, put_value, declare_m, define_vals, define_wvals, define_where, define_typed, define_m, define_fn, define_import, new_type, declared_type, declare_type_v, declare_const_v, declare_global_v, declare_struct_v, declare_param_v, reserve_struct_v, fill_struct_v, new_m, local_step, step_with, runner, depth, code_at, stmt_at,
-    Called, ready, enter, ready_m, s_apply, s_user_call, s_builtin, s_base, read_base, s_named, s_found, guarded, hidden, settled, deferred, deferred_found, defers, probe, may_take, s_call_with, is_rethrow, rethrow_m, excs, top, is_apply_iterate, splats, s_value_call, s_splat_then, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, plain_m,
+    Called, ready, enter, ready_m, s_apply, s_user_call, s_builtin, s_kw_found, s_kw, kw_values, s_kwcall_m, kw_m, s_base, read_base, s_named, s_found, guarded, hidden, settled, deferred, deferred_found, defers, probe, may_take, s_call_with, is_rethrow, rethrow_m, excs, top, is_apply_iterate, splats, s_value_call, s_splat_then, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, plain_m,
     deliver, on_called, s_step, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move, s_go, s_run, weight, quiet,
     with_frame, suspend, body_at, run_called, run_control, returned_from, run_from_with, step_result, trace_m, quiet_m, caught,
     s_ask, Pending, serve, answered, replied, on_m, turn, s_run_with, catch_in, under, unwind, raise, the_exception_m, pop_to
@@ -46,6 +46,8 @@ use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.NamedTuples as nt
 from Rattle.types.types use Node, Decl
 from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
 
 -- ---- Actions that don't see a part of the state
 
@@ -242,6 +244,30 @@ blind-s_found t bs n fv vs (some (Ambiguous a)) = blind-s_apply t bs (decl_of fv
 blind-s_found t bs n fv vs (some GaveUp) = λ m. refl
 blind-s_found t bs n fv vs none = blind-guarded t bs n vs
 
+-- A keyword call (#1851): the sorter's entry, or `kw_values` (`kw_m`, which changes nothing, or the builtin's call).
+pub blind-kw_values : (t : List Event) (vs : List Value) → Blind (after_m t) (kw_values vs)
+blind-kw_values t (a ∷ fv ∷ vs) m = refl
+blind-kw_values t (a ∷ []) m = blind-invoke t (bytes "kwcall") (a ∷ []) m
+blind-kw_values t [] m = blind-invoke t (bytes "kwcall") [] m
+
+pub blind-s_kw_found : (t : List Event) (bs : Option (List CodeInfo)) (kf : Value) (vs : List Value) (o : Option Dispatched)
+    → Blind (after_m t) (s_kw_found bs kf vs o)
+blind-s_kw_found t bs kf vs (some NoMethod) = blind-ready t _ (blind-kw_values t vs)
+blind-s_kw_found t bs kf vs (some (Runs k)) = blind-s_apply t bs (decl_of kf) kf vs
+blind-s_kw_found t bs kf vs (some (Ambiguous x)) = blind-s_apply t bs (decl_of kf) kf vs
+blind-s_kw_found t bs kf vs (some GaveUp) = blind-ready t _ (blind-kw_values t vs)
+blind-s_kw_found t bs kf vs none = blind-ready t _ (blind-kw_values t vs)
+
+pub blind-s_kw : (t : List Event) (bs : Option (List CodeInfo)) (vs : List Value) → Blind (after_m t) (s_kw bs vs)
+blind-s_kw t bs vs m =
+  elim (b.fn_of_op (b.op_of (bytes "kwcall"))) as (λ o. b.fn_of_op (b.op_of (bytes "kwcall")) ≡ o → s_kw bs vs (after_m t m) ≡ left_after (after_m t) (s_kw bs vs m)) [
+    | none ↦ λ h. grind only (h, blind-ready t _ (blind-kw_values t vs) m)
+    | some kf ↦ λ h.
+        let bp = blind-probe t kf vs m in
+        let bf = blind-s_kw_found t bs kf vs (probe kf vs m).0 (probe kf vs m).1 in
+        grind only (h, bp, bf)
+  ] refl
+
 -- Base's binding by a name no builtin holds (#2730), or the builtin's refusal: `read_base` reads Base's
 -- globals, which `after t` leaves as they are.
 pub blind-s_base : (t : List Event) (bs : Option (List CodeInfo)) (n : List ℕ) (vs : List Value) → Blind (after_m t) (s_base bs n vs)
@@ -253,16 +279,20 @@ blind-s_base t bs n vs m =
 
 pub blind-s_builtin : (t : List Event) (bs : Option (List CodeInfo)) (n : List ℕ) (vs : List Value) → Blind (after_m t) (s_builtin bs n vs)
 blind-s_builtin t bs n vs m =
-  elim (eqb (b.op_of n) 0) as (λ c. eqb (b.op_of n) 0 ≡ c → s_builtin bs n vs (after_m t m) ≡ left_after (after_m t) (s_builtin bs n vs m)) [
-    | true ↦ λ h0. grind only (h0, blind-s_base t bs n vs m)
-    | false ↦ λ h0. elim (may_take n vs) as (λ c. may_take n vs ≡ c → s_builtin bs n vs (after_m t m) ≡ left_after (after_m t) (s_builtin bs n vs m)) [
-        | false ↦ λ h. grind only (h0, h, blind-guarded t bs n vs m)
-        | true ↦ λ h. elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → s_builtin bs n vs (after_m t m) ≡ left_after (after_m t) (s_builtin bs n vs m)) [
-            | none ↦ λ h2. grind only (h0, h, h2, blind-guarded t bs n vs m)
-            | some fv ↦ λ h2.
-                let bp = blind-probe t fv vs m in
-                let bf = blind-s_found t bs n fv vs (probe fv vs m).0 (probe fv vs m).1 in
-                grind only (h0, h, h2, bp, bf)
+  elim (same n (bytes "kwcall")) as (λ c. same n (bytes "kwcall") ≡ c → s_builtin bs n vs (after_m t m) ≡ left_after (after_m t) (s_builtin bs n vs m)) [
+    | true ↦ λ hk. grind only (hk, blind-s_kw t bs vs m)
+    | false ↦ λ hk.
+      elim (eqb (b.op_of n) 0) as (λ c. eqb (b.op_of n) 0 ≡ c → s_builtin bs n vs (after_m t m) ≡ left_after (after_m t) (s_builtin bs n vs m)) [
+        | true ↦ λ h0. grind only (hk, h0, blind-s_base t bs n vs m)
+        | false ↦ λ h0. elim (may_take n vs) as (λ c. may_take n vs ≡ c → s_builtin bs n vs (after_m t m) ≡ left_after (after_m t) (s_builtin bs n vs m)) [
+            | false ↦ λ h. grind only (hk, h0, h, blind-guarded t bs n vs m)
+            | true ↦ λ h. elim (b.fn_of_op (b.op_of n)) as (λ o. b.fn_of_op (b.op_of n) ≡ o → s_builtin bs n vs (after_m t m) ≡ left_after (after_m t) (s_builtin bs n vs m)) [
+                | none ↦ λ h2. grind only (hk, h0, h, h2, blind-guarded t bs n vs m)
+                | some fv ↦ λ h2.
+                    let bp = blind-probe t fv vs m in
+                    let bf = blind-s_found t bs n fv vs (probe fv vs m).0 (probe fv vs m).1 in
+                    grind only (hk, h0, h, h2, bp, bf)
+              ] refl
           ] refl
       ] refl
   ] refl
@@ -324,6 +354,9 @@ blind-rethrow t m =
     | none ↦ λ e. grind (e)
   ] refl
 
+pub blind-s_kwcall : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) → Blind (after_m t) (s_kwcall_m bs ci xs)
+blind-s_kwcall t bs ci xs = blind-bind (after_m t) (traverse (read_m ci) xs) _ (blind-reads t ci xs) (λ vs. blind-s_kw t bs vs)
+
 pub blind-s_call : (t : List Event) (bs : Option (List CodeInfo)) (ci : CodeInfo) (xs : List Operand) → Blind (after_m t) (s_call_with bs ci xs)
 blind-s_call t bs ci [] m = refl
 blind-s_call t bs ci (f ∷ args) m =
@@ -332,7 +365,9 @@ blind-s_call t bs ci (f ∷ args) m =
   let B = cond (by_name f) N U in
   let A = cond (is_apply_iterate f) (s_splat_m bs ci args) B in
   let R = cond (is_rethrow f args) rethrow_m A in
-  blind-cond (after_m t) (is_kwcall f) (ready_m (kwcall_m ci args)) R (blind-ready t _ (blind-kwcall t ci args))
+  let K = cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) in
+  blind-cond (after_m t) (is_kwcall f) K R
+    (blind-cond (after_m t) (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)) (blind-s_kwcall t bs ci args) (blind-ready t _ (blind-kwcall t ci args)))
     (blind-cond (after_m t) (is_rethrow f args) rethrow_m A (blind-rethrow t)
       (blind-cond (after_m t) (is_apply_iterate f) (s_splat_m bs ci args) B (blind-s_splat t bs ci args)
         (blind-cond (after_m t) (by_name f) N U

@@ -92,7 +92,10 @@ and evaluation sees ordinary methods. The names follow rc1's, so that printing a
     `isempty(Base.diff_names(Base.keys(#kws#), (:k, …))) || Base.kwerr(#kws#, #kwself#, x…)`; then the
     body's call. eval defines a method of `Core.kwcall` only on a `NamedTuple` and then a program function's
     type (`sorts_own`). Nothing calls the sorters yet.
-  - **c2. Called**: `Core.kwcall` dispatching to a program's methods, from a keyword call and from a call
+  - **c2. Called**: (c2a, done) in a run with method bodies, every call of `Core.kwcall`, lowered from a keyword
+    call or of its value, dispatches on `Core.kwcall`'s methods (`eval_ir`'s `s_kw`): a program's sorter where one
+    applies, else `keywords::kw_call`'s answer, as before. The tree evaluators define no method with a body, so their
+    `kw_call` stands. Then (c2b and on) `Core.kwcall` dispatching to a program's methods, from a keyword call and from a call
     of its value (a shorter sorter calls `#kwcall_self#`), after #2046's calls land; and what the sorters
     call: `isdefined`/`getfield` of a `NamedTuple` by name, `Base.diff_names`, `isempty` of a tuple,
     `Base.kwerr` (a `MethodError` through `Core.kwcall`, as #2046 reports it), the keyword `TypeError`'s
