@@ -214,7 +214,8 @@ of Main (#656), with Base's builtin behind a name Main doesn't bind, or a local 
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels, first leaving the `try` blocks inside that loop (`Ctx.tries`, #2091:
 `pop_exception` to the outermost `catch` block left, then one `leave` of the handlers, innermost first), and
-`return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. Labels, Slots and Operands cover these forms, but `Refine` doesn't yet: `reval` has no handlers (#1637), so `SuppNode` is `⊥` for `KwCatch` and `KwTry`; a block's locals are made undefined as it is entered
+`return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. Labels, Slots and Operands cover these forms, but `Refine` doesn't yet: `reval` has no handlers (#1637), so `SuppNode` is `⊥` for `KwCatch` and `KwTry`; a loop's value is a result
+slot of its own, which a `break` sets before its jump and the loop reads past its exit (#962); a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
 sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values; desugaring
 names each entry of a block, `y` as `y = y` and `a.c` as `c = a.c`, `call_entry`, #2046); Julia's first
@@ -389,7 +390,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 3. **What `Sim` says,** per flow:
    - **On a value:** the walk reaches the code's end, its operand reads the value (`Stable`), the earlier values are kept (`Keeps`), and the state still agrees.
    - **On an exception or a `return`:** the run ends with it, and `reval`'s process.
-   - **On `break` or `continue`:** the walk reaches the innermost loop's label (`Jumped`).
+   - **On `break` or `continue`:** the walk reaches the innermost loop's label (`Jumped`); after a `break`, the loop's result slot holds the break's value (`JumpedV`).
 
 `NodeSim n f c rc r` is `Simulates` for `cmp`'s and `reval`'s own code.
 
@@ -419,11 +420,11 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the NamedTuple type called on it, the positional arguments left for later, then `Core.kwcall`'s call (`kwcall-walks`, `kwcall-step`: `Keywords.kw_call`'s outcome, as `reval`'s `kw_res`, #2046). |
 | `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
 | comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
-| `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`. |
-| `for` | `for-sim`, `for-run`, `for-break` | The iterable, `iterate` of it into a state slot past the locals; then by induction on the iterations: the slot's read (`merge-read`), `===` and `!`, the branch to the exit, the element and state (`getfield`), the body in `for_ctx`, `iterate` again into the slot (`agree-past`), and the jump to the top. A later spec's `break` reaches the outer loop's exit (`for-break`). Each step is a `Sim` bound to the rest (`bind-sim`). |
+| `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`, with the loop's result slot (`merge-held`). The slot is set to `nothing` before the condition's branch out, and read at the exit (`merge-read`), where a `break` leaves its value (`JumpedV`). |
+| `for` | `for-sim`, `for-run`, `for-break` | The iterable, `iterate` of it into a state slot past the locals; then by induction on the iterations: the slot's read (`merge-read`), `===` and `!`, the branch to the exit, the element and state (`getfield`), the body in `for_ctx`, `iterate` again into the slot (`agree-past`), and the jump to the top. The result slot is set to `nothing` before the branch, and read at the exit, as `while`'s. A later spec's `break` reaches the outer loop's exit, with the outer loop's result slot (`for-break`, `result-held`). Each step is a `Sim` bound to the rest (`bind-sim`). |
 | destructuring | `destructure-any`, `fast-sim`, `whole-sim`, `unpack-sim`, `unpack-args-sim`, `assign-each-sim` | From a tuple literal of as many elements, their values, each pattern assigned its value's operand, then `Core.tuple`; otherwise the value once, then per pattern `indexed_iterate`, `getfield` 1 into the pattern, and `getfield` 2 for the next state. A pattern's code takes operands that read their values stably (`OpSim`); a target is assigned (`pat-slot-sim`, `pat-global-sim`), and a tuple's parts recurse, by induction on the fuel. |
 | a `for`'s element | `elem-node`, `take-slot-node`, `take-global-node` | The context's element operand (`CtxAgree`), read or stored (`assign-walks`, `assign-global-walks`). |
-| `break`, `continue`, `return` | `jump-sim`, `return-sim`, `return-bare-sim` | A jump to the loop's label (`InLoop`), or the run's end (`ret-walks`). |
+| `break`, `continue`, `return` | `jump-sim`, `break-sim`, `return-sim`, `return-bare-sim` | A jump to the loop's label (`InLoop`); a `break` sets the loop's result slot first, which `InLoop`'s `loops_held` places past the locals (`hold_slot` keeps the frame holding it); or the run's end (`ret-walks`). |
 | indexing | `ref-sim`, `indices-sim` | `x`'s code, the indices in `at_index` (whose target is `x`'s operand), then `getindex`. |
 | `Unsupported` shapes | `unsup-sim`, `unsup-node` | Both sides take them for `Unsupported`. |
 

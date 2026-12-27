@@ -62,12 +62,12 @@ impl Model for Build {
     };
 }
 
-/// The bindings' slots, each enclosing loop's labels, the innermost first, and the innermost `for`'s
-/// element (`lw.Ctx`).
+/// The bindings' slots, each enclosing loop's labels and result slot, the innermost first, and the
+/// innermost `for`'s element (`lw.Ctx`).
 #[derive(Drop)]
 pub struct Ctx {
     pub slots: usize,
-    pub loops: Vec<(usize, usize)>,
+    pub loops: Vec<(usize, usize, usize)>,
     pub elem: LOperand,
     /// Inside an index of `x[i, ...]` (#417): `x`'s value, the index's position from 1, and how many.
     pub target: Option<LOperand>,
@@ -176,6 +176,15 @@ fn merge_slot(c: &Ctx, b: &mut Build) -> usize
     let s = c.slots.saturating_add(b.extra).saturating_add(1);
     b.extra = b.extra.saturating_add(1);
     s
+}
+
+/// The frame holds slot `s` (`lw.hold_slot`): `extra` at least `s`'s place past the bindings' slots. A
+/// `break`'s loop slot is already counted, so for it this changes nothing (#962).
+fn hold_slot(c: &Ctx, s: usize, b: &mut Build)
+    ensures { b.new ≡ lw.hold_slot c.now s b.old }
+{
+    let need = s.saturating_sub(c.slots);
+    b.extra = if b.extra < need { need } else { b.extra };
 }
 
 /// What isn't lowered (`lw.unsupported`).
@@ -930,6 +939,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     let top = new_label(b);
     let cont = new_label(b);
     let ex = new_label(b);
+    let r = merge_slot(c, b);
     place(top, b);
     let nx = emit(LStmt::Atom(LOperand::Slot(m)), b);
     let mut test: Vec<LOperand> = Vec::new();
@@ -939,18 +949,19 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     let mut neg: Vec<LOperand> = Vec::new();
     neg.push(done);
     let going = call_of(LOperand::Global(Module::Base, b"!".to_vec()), neg, b);
+    set_to(r, LOperand::Literal(Value::Nothing), b);
     emit_(LStmt::GotoIfNot(going, ex), b);
     let e = field_op(&nx, 1, b);
     let st = field_op(&nx, 2, b);
-    let brk = if later {
+    let (brk, res) = if later {
         match c.loops.first() {
-            Some(l) => l.1,
-            None => ex,
+            Some(l) => (l.1, l.2),
+            None => (ex, r),
         }
     } else {
-        ex
+        (ex, r)
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len() };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk, res), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len() };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -959,8 +970,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     let s1 = call_of(LOperand::Global(Module::Base, b"iterate".to_vec()), next, b);
     set_to(m, s1, b);
     emit_(LStmt::Goto(top), b);
-    place(ex, b);
-    LOperand::Literal(Value::Nothing)
+    meet(r, ex, b)
 }
 
 /// A pattern's leaf as an assignment's target (`lw.target_of`).
@@ -1238,10 +1248,10 @@ fn if_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
 }
 
 /// The loops' labels, copied.
-fn copy_loops(loops: &[(usize, usize)]) -> Vec<(usize, usize)>
+fn copy_loops(loops: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)>
     ensures { result ≡ loops.now }
 {
-    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
     for &x in loops {
         out.push(x);
     }
@@ -1364,10 +1374,10 @@ fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
 }
 
 /// A loop's labels before the enclosing ones.
-fn inside(l: (usize, usize), loops: &[(usize, usize)]) -> Vec<(usize, usize)>
+fn inside(l: (usize, usize, usize), loops: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)>
     ensures { result ≡ l ∷ loops.now }
 {
-    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
     out.push(l);
     for &x in loops {
         out.push(x);
@@ -1388,11 +1398,12 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     }
     let top = new_label(b);
     let ex = new_label(b);
+    let r = merge_slot(c, b);
     place(top, b);
     let vk = cmp(n, c, k, b);
     let inner = Ctx {
         slots: c.slots,
-        loops: inside((top, ex), &c.loops),
+        loops: inside((top, ex, r), &c.loops),
         elem: dup(&c.elem),
         target: dup_target(&c.target),
         pos: c.pos,
@@ -1403,11 +1414,11 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         tries: copy_tries(&c.tries),
         mark: c.tries.len(),
     };
+    set_to(r, LOperand::Literal(Value::Nothing), b);
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
     emit_(LStmt::Goto(top), b);
-    place(ex, b);
-    LOperand::Literal(Value::Nothing)
+    meet(r, ex, b)
 }
 
 /// `break` and `continue` (`lw.jump_node`).
@@ -1418,9 +1429,16 @@ pub fn jump_node(is_continue: bool, c: &Ctx, b: &mut Build) -> LOperand
     if c.loops.len() == 0 {
         return unsupported(b);
     }
-    let (t, x) = c.loops[0];
-    exit_blocks(loop_tries(c), b);
-    emit_(LStmt::Goto(if is_continue { t } else { x }), b);
+    let (t, x, r) = c.loops[0];
+    if is_continue {
+        exit_blocks(loop_tries(c), b);
+        emit_(LStmt::Goto(t), b);
+    } else {
+        hold_slot(c, r, b);
+        set_to(r, LOperand::Literal(Value::Nothing), b);
+        exit_blocks(loop_tries(c), b);
+        emit_(LStmt::Goto(x), b);
+    }
     LOperand::Literal(Value::Nothing)
 }
 
