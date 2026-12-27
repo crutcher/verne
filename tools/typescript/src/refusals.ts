@@ -23,13 +23,14 @@
  *                                                       for the hand to finish (their `what` starts `TODO`)
  *
  * `--check` exits 1 for a problem, 2 if the offline checks pass but GitHub can't be asked (as
- * `unsupported.ts --check` does; presubmit warns).
+ * `unsupported.ts --check` does; presubmit warns), and 3 if the only closed citations are rows the
+ * branch's base had and origin/main has since dropped or re-cited: a rebase clears them (presubmit warns).
  */
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { states } from "./unsupported.ts";
+import { behindBase, gitShow, splitByMain, states } from "./unsupported.ts";
 
 export const REGISTRY = "tests/refusals/registry.tsv";
 export const UNMIGRATED = "tests/refusals/unmigrated.tsv";
@@ -436,10 +437,24 @@ export function main(args: string[]): number {
   const st = states(issues);
   if (st === null) { console.log("refusals: the registry and the code agree; the issues' states unchecked, since GitHub can't be asked"); return 2; }
   const closed = reg.codes.filter((c) => c.issues.every((n) => st.get(n) === "CLOSED"));
-  for (const c of closed) {
-    console.log(`${REGISTRY}: R${c.code} (${c.name}) cites only closed issues (${c.issues.map((n) => `#${n}`).join(", ")}): if it is lifted, drop the site; else cite the open issue that would lift it`);
+  const base = behindBase();
+  const rowsAt = (rev: string) => {
+    const text = gitShow(rev, REGISTRY);
+    const rows = new Map((text === null ? [] : parseRegistry(text).codes).map((c) => [c.code, c.issues.join(",")]));
+    return (c: Code) => rows.get(c.code) ?? null;
+  };
+  const { mine, rebase } = base === null
+    ? { mine: closed, rebase: [] as Code[] }
+    : splitByMain(closed.map((c) => [c, c.issues.join(",")]), rowsAt(base), rowsAt("origin/main"));
+  const cites = (c: Code) => c.issues.map((n) => `#${n}`).join(", ");
+  for (const c of mine) {
+    console.log(`${REGISTRY}: R${c.code} (${c.name}) cites only closed issues (${cites(c)}): if it is lifted, drop the site; else cite the open issue that would lift it`);
   }
-  if (closed.length > 0) return 1;
+  for (const c of rebase) {
+    console.log(`${REGISTRY}: R${c.code} (${c.name}) cites only closed issues (${cites(c)}), and origin/main has dropped or re-cited it since this branch's base: rebase onto origin/main`);
+  }
+  if (mine.length > 0) return 1;
+  if (rebase.length > 0) return 3;
   const total = [...bare.values()].reduce((a, b) => a + b, 0);
   console.log(`${reg.codes.length} refusal codes, each thrown and lifted by an open issue; ${total} bare refusals left in ${bare.size} files`);
   return 0;
