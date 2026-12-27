@@ -1,6 +1,6 @@
 // Tests of tools/typescript/src/prelude.ts (#2065).
 import { expect, test } from "bun:test";
-import { blocks, differs, rattleFile } from "./prelude.ts";
+import { blocks, codeOf, differs, rattleFile } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -30,4 +30,10 @@ test("the generated file holds the bytes as one constant, and names its sources"
   const out = rattleFile(new Uint8Array([97, 10]), ["a.jl"]);
   expect(out).toContain("//! - `a.jl`");
   expect(out.endsWith("pub const PRELUDE: [u8; 2] = [97, 10];\n")).toBe(true);
+});
+
+test("the generated text is the blocks' code alone: no pins, no comments outside a block, no blank lines between", () => {
+  expect(codeOf("p.jl", "# a comment\n\n#@ base/x.jl:2-4\nfunction f(x)\n    # kept\n    x\nend\n\n#@ base/y.jl:1-1\na\n")).toBe(
+    "function f(x)\n    # kept\n    x\nend\na\n",
+  );
 });

@@ -27,9 +27,9 @@ import { INTRINSIC_BASE, parse, TABLE } from "./builtins_table.ts";
 
 const EVAL = cratePath("eval");
 
-/** The float intrinsics' helpers, whose `o` is an intrinsic's index (its operation less `INTRINSIC_BASE`,
+/** The float and overflow-checking intrinsics' helpers, whose `o` is an intrinsic's index (its operation less `INTRINSIC_BASE`,
  * #2376), not an operation: left as they are. */
-export const INDEXED = new Set(["intrinsic", "intrinsic_arity", "float1", "float2", "intrinsic_one", "intrinsic_two", "intrinsic_three", "interp_one", "interp_two", "interp_three"]);
+export const INDEXED = new Set(["intrinsic", "intrinsic_arity", "float1", "float2", "intrinsic_one", "intrinsic_two", "intrinsic_three", "interp_one", "interp_two", "interp_three", "checked_code", "checked_signed", "checked_pair", "checked_args", "checked_two"]);
 
 /** Each operation's key, by its number: the table's `op` and `intrinsic` rows. */
 export function keysOf(tsv: string): Map<number, string> {
