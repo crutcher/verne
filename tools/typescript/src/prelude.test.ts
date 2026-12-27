@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { blocks, differs, pinsFile, pinsOf, preludeBytes, rattleFile, sourceFiles } from "./prelude.ts";
+import { blocks, codeOf, differs, pinsFile, pinsOf, preludeBytes, rattleFile, sourceFiles } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -54,4 +54,10 @@ test("the prelude's own pins are its blocks'", () => {
     bytes.subarray(p.start, bytes.indexOf(10, p.start)).toString(),
   ]);
   expect(got).toEqual(all.map((b) => [b.rc1, b.from, b.lines[0]!]));
+});
+
+test("the generated text is the blocks under their pins: no comments outside a block, no blank lines between", () => {
+  expect(codeOf("p.jl", "# a comment\n\n#@ base/x.jl:2-4\nfunction f(x)\n    # kept\n    x\nend\n\n#@ base/y.jl:1-1\na\n")).toBe(
+    "#@ base/x.jl:2-4\nfunction f(x)\n    # kept\n    x\nend\n#@ base/y.jl:1-1\na\n",
+  );
 });

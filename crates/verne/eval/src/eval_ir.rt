@@ -293,11 +293,27 @@ pub fn read_global(n: &[u8], p: &Process) -> Outcome
     crate::modules::seen_read(n, 0, &p.globals, &p.modules, &p.base_globals, b"Main")
 }
 
-/// A global of Base's value (`spec.read_base`, #2065): the static table's, else Base's own binding's.
+/// What Base's own source reads where Verne lacks the name (`spec.base_known`, #2065): refused (R4011),
+/// never `UndefVarError`; any other outcome as it was.
+fn base_known(o: Outcome) -> Outcome
+    ensures { result ≡ spec.base_known o }
+{
+    match o {
+        Outcome::Thrown(Exception::UndefVarError(_, _)) => Outcome::Thrown(Exception::Refused(4011)),
+        other => other,
+    }
+}
+
+/// A global of Base's value, read by Base's own code (`spec.read_base`, #2065): an intrinsic's by its bare
+/// name (Base uses `Core.Intrinsics`), else the static table's, else Base's own binding's; a name Verne lacks
+/// is refused (`base_known`).
 pub fn read_base(n: &[u8], p: &Process) -> Outcome
     ensures { result ≡ spec.read_base n.now p.now }
 {
-    crate::modules::base_read(&p.base_globals, n)
+    match builtins::intrinsic_of(n) {
+        Some(v) => Outcome::Ok(v),
+        None => base_known(crate::modules::base_read(&p.base_globals, n)),
+    }
 }
 
 /// A global of user module `k` (`spec.read_user`, #2353).
@@ -724,12 +740,13 @@ fn any_open(vs: &[Value]) -> bool
 }
 
 /// Whether a call's type can't stand for it in dispatch (`spec.open_call`, #2585): its callee is an open
-/// type, or an argument is one and the table has a method over open types, which could tell that argument
-/// (looked up as `Type{X}` by Julia) from its kind (as `call_type` looks it up).
-fn open_call(t: &[dispatch::Entry], fv: &Value, vs: &[Value]) -> bool
-    ensures { result ≡ spec.open_call t.now fv.now vs.now }
+/// type, or an argument is one and the table has a method over open types that the call may reach
+/// (`closest::open_by_any`, #2065), which could tell that argument (looked up as `Type{X}` by Julia) from
+/// its kind (as `call_type` looks it up).
+fn open_call(defs: &Defs, fv: &Value, vs: &[Value]) -> bool
+    ensures { result ≡ spec.open_call (prs.Defs.decls defs.now) (prs.Defs.g defs.now) (prs.Defs.table defs.now) (prs.Defs.store defs.now) fv.now vs.now }
 {
-    open_v(fv) | (crate::params::has_open(t) & any_open(vs))
+    open_v(fv) | (crate::closest::open_by_any(&defs.store, &defs.decls, &defs.g, fv, &defs.table) & any_open(vs))
 }
 
 /// The type a call is dispatched on, interned (`spec.dispatch_type`), in the definitions' store: none for
@@ -737,10 +754,10 @@ fn open_call(t: &[dispatch::Entry], fv: &Value, vs: &[Value]) -> bool
 /// kept only if that added no node, which leaves the store as it was (`types`' `lookup_tuple-same`), and
 /// emptied if not.
 fn call_type_d(defs: &mut Defs, fv: &Value, vs: &[Value]) -> Option<usize>
-    ensures { result ≡ (spec.dispatch_type (prs.Defs.table defs.old) (prs.Defs.store defs.old) fv.now vs.now).1 }
-    ensures defs { defs.new ≡ dd.with_store (spec.dispatch_type (prs.Defs.table defs.old) (prs.Defs.store defs.old) fv.now vs.now).0 defs.old }
+    ensures { result ≡ (spec.dispatch_type (prs.Defs.decls defs.old) (prs.Defs.g defs.old) (prs.Defs.table defs.old) (prs.Defs.store defs.old) fv.now vs.now).1 }
+    ensures defs { defs.new ≡ dd.with_store (spec.dispatch_type (prs.Defs.decls defs.old) (prs.Defs.g defs.old) (prs.Defs.table defs.old) (prs.Defs.store defs.old) fv.now vs.now).0 defs.old }
 {
-    if open_call(&defs.table, fv, vs) {
+    if open_call(defs, fv, vs) {
         return None;
     }
     let before = defs.store.len();
@@ -1175,7 +1192,7 @@ fn define_where(ci: &CodeInfo, f: &[u8], ts: &[Operand], vs: &[Operand], b: usiz
     ensures { result ≡ (spec.define_where ci.now f.now ts.now vs.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_where ci.now f.now ts.now vs.now b va m.old).1 }
 {
-    let k = find(&m.process.globals, f);
+    let k = crate::process::cur_find(&m.process, f);
     let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
         return Stepped::Fail(Exception::Refused(1504))
     };
@@ -2127,8 +2144,9 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             }
         }
         Dispatched::NoMethod => {
-            // The candidates leave a method over open types out (#1236): refused, not a shorter list.
-            if crate::params::has_open(&m.process.defs.table) {
+            // The candidates leave a method over open types out (#1236): refused, not a shorter list, where
+            // the call may reach one (#2065).
+            if crate::closest::open_reached(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, &m.process.defs.table, ct as u32) {
                 return SValued::Fail(Exception::Refused(1582));
             }
             let none: Vec<CodeInfo> = Vec::new();
@@ -2151,7 +2169,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
         }
         Dispatched::Ambiguous(app) => {
-            if is_inst(fv) | crate::params::has_open(&m.process.defs.table) {
+            if is_inst(fv) | crate::closest::open_reached(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, &m.process.defs.table, ct as u32) {
                 return SValued::Fail(Exception::Unsupported);
             }
             if is_typ(fv) & base::values::fn_qualified(&fn_name(fv)) {
@@ -2201,7 +2219,7 @@ pub fn bare_ctor(fv: &Value, vs: &[Value], defs: &mut Defs) -> Outcome
     };
     match d {
         Dispatched::NoMethod => {
-            if crate::params::has_open(&defs.table) {
+            if crate::closest::open_reached(&defs.store, &defs.decls, &defs.g, &defs.table, ct as u32) {
                 return Outcome::Thrown(Exception::Unsupported);
             }
             let none: Vec<CodeInfo> = Vec::new();
