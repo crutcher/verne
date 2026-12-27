@@ -92,7 +92,8 @@ speed belongs in `eval_ir`, the machine or later JIT work.
     number's answer; but `first(x, n)` and `last(x, n)` of a negative `n` are Julia's `ArgumentError` for
     any `x` (`b.take_negative`, #2341).
   - Calls Julia has a method for and the table lacks are `Unsupported` (`b.kind_refusing`, #2057,
-    #2144), not a `MethodError`: `T[…]` (a `Vector{T}`, #2061); `+`, `-`, `*`, `/` and `mod` with a
+    #2144), not a `MethodError`: `T[…]` (a `Vector{T}`, #2061: R1018) and `vect`, which lowering calls
+    for `[…]` (a vector, #2060: R1017), each with its code (`b.refusal`); `+`, `-`, `*`, `/` and `mod` with a
     range; `x % T`; `!f`; two symbols in order; an index, a count or a state of another width than
     `Int64`'s.
 
