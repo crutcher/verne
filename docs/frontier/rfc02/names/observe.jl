@@ -18,7 +18,7 @@ function snapshot(parent, err)
     println("end ", join(fields, ' '))
 end
 
-@assert VERSION == v"1.14.0-rc1"
+@assert VERSION == v"1.14.0-rc2" && Base.JLOptions().depwarn == 2
 @assert Core._toplevel_eval === (ARGS[1] == "old" ? Base.fl_toplevel_eval : Base.JuliaLowering.__script_exit_eval)
 for path in eachline(ARGS[2])
     parent = Module(gensym(:Driver))

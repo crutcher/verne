@@ -1,0 +1,387 @@
+-- Loading files: the order in which the parts of a file are read, expanded, lowered and run, and the world that each part has. **What a name
+-- means is asked of Globals.antt, and definitions are made by the rows of the language.** Nothing here looks a name up.
+--
+-- The source is a projection of parsed code (`Form`), so this is no parser and no lowering. A world is a number of events, as everywhere.
+-- Todo is the continuation: a file, a macro, an `eval` push their jobs in front of it.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌, map, reverse
+from std.Option use Option, none, some
+use julia.Known as K
+use julia.State as S
+from julia.State use Event, Text, Val, bits, constant, def, exports, means, start, sym, uses
+from julia.Lists use len, nth, upto
+from julia.Types use alike
+from julia.Verbs use Do, Got, defines, definitions, give, got, perform, stopped, threw, write, ◌>>=◌, ◌>>◌
+from julia.Globals use PASSED_ON, declare_const_row, declare_global_row, is_defined, own, place_of_global, read_global, source
+from julia.Define use import_row, using_row
+
+-- ---- Code
+
+mutual
+  pub data Form : Type 0 where
+    num : ℕ → Form
+    cell : ℕ → Form  -- `K = n`: an assignment, where `num` is a constant
+    alias : ℕ → ℕ → Form
+    into : ℕ → Form  -- the `include` of a module
+    evaluator : ℕ → Form  -- its `eval`
+    method : Forms → Form
+    macro : Bool → Forms → Form → Form
+    link : ℕ → ℕ → Form  -- `using ..A: x`, from the module of that name beside this one. 0 is `Base`
+    top : Forms → Form
+    block : Forms → Form
+    scope : ℕ → Forms → Form
+    unit : Bool → ℕ → Forms → Form
+    define : ℕ → Form → Form
+    base : Form
+    invoke : ℕ → Form
+    capture : ℕ → Form
+    say : ℕ → Form
+    see : ℕ → ℕ → Form
+    has : ℕ → ℕ → Form
+    load : ℕ → ℕ → ℕ → ℕ → Form
+    evaluate : ℕ → ℕ → Form → Form
+    fail : Form
+    at : ℕ → ℕ → Form → Form
+    builtin : Form
+  pub data Forms : Type 0 where
+    nil : Forms
+    more : Form → Forms → Forms
+
+unfoldable pub many : Forms → List Form
+many nil = []
+many (more x xs) = x ∷ many xs
+
+-- A read returns the directory and the parsed children. A mapper returns an effect to perform before evaluation, and the expression to evaluate.
+pub record Host : Type 0 where
+  pub flisp : Bool
+  pub read : ℕ → ℕ → Option (ℕ × List Form)
+  pub transform : ℕ → Form → Form × Form
+
+-- Evaluation module, lexical module, directory, local K (0 if none), hygienic layer.
+abbrev pub Ctx : Type 0
+Ctx = ℕ × ℕ × ℕ × ℕ × Bool
+
+abbrev pub global : ℕ → ℕ → Ctx
+global m d = (m, m, d, 0, false)
+
+pub data Job : Type 0 where
+  scan : Bool → List (Ctx × Form) → List (Ctx × Form) → Job
+  act : Ctx → Form → Job
+  inner : Ctx → Form → Job
+  restore : ℕ → Job  -- back to this world
+  fresh : Job  -- to the latest one
+  mapped : Ctx → ℕ → ℕ → Form → Job
+  opens : ℕ → Job
+  finish : Ctx → ℕ → Job
+  init : Ctx → ℕ → Job
+
+abbrev pub Jobs : Type 0
+Jobs = List Job
+
+pub record State : Type 0 where
+  pub todo : Jobs
+  pub julia : S.State  -- its events are the definitions
+  pub view : ℕ  -- the world that the code has now
+  pub table : List Form  -- the code of functions and macros. The value of their name is a place in this list
+  pub opened : List ℕ  -- modules whose `end` hasn't come
+  pub waiting : List ℕ  -- finished ones, in that order, whose `__init__` hasn't run
+  pub output : List ℕ
+  pub error : ℕ  -- 1: a name without a meaning, 2: `error("stop")`, 3: a missing file, 4: something that this file has no rule for
+
+abbrev pub root : Ctx → Form → Job
+root c e = scan true [ (c, e) ] []
+
+-- What a job does, besides changing names. An error discards all pending work. A step budget that ends keeps it.
+pub data Move : Type 0 where
+  push : Jobs → Move
+  switch : ℕ → Jobs → Move
+  learn : List Form → Jobs → Move  -- new code, and the latest world
+  enqueue : List ℕ → List ℕ → Jobs → Move
+  print : ℕ → Move
+  halt : ℕ → Move
+
+-- ---- Names
+
+abbrev pub BASE : ℕ
+BASE = 1
+
+abbrev pub CORE : ℕ
+CORE = 2
+
+unfoldable pub name : ℕ → Text
+name k = k ∷ []
+
+abbrev pub latest : Do ℕ
+latest = do D ← definitions; give (len D.events)
+
+unfoldable pub code_value : ℕ → Val
+code_value i = bits K.UInt64 i
+
+-- Reading is `read_global`: a name without a meaning throws.
+unfoldable pub meant : List Form → Val → Option Form
+meant fs (bits t n) = cond (alike K.UInt64 t) (nth fs n) (some (num n))
+meant fs v = none
+
+unfoldable pub read_form : List Form → ℕ → ℕ → ℕ → Do (Option Form)
+read_form fs w m k = do v ← read_global w m (name k); give (meant fs v)
+
+-- the module that a name stands for, here `k` in module `m`. 0 is `here_` itself
+unfoldable pub target : ℕ → ℕ → ℕ → ℕ → Do ℕ
+target w here_ m zero = give here_
+target w here_ m k = do
+  v ← read_global w m (name k)
+  give (elim v [ def t n ↦ n | _ ↦ 0 ])
+
+-- `include`, `eval`, `Core`, `Base`, `@eval`, `__init__`, a method that a program gives to `Base.include`, `K`: 1..8.
+unfoldable pub defined : List Form → Ctx → ℕ → Form → Do Move
+defined fs c k (num n) = do
+  declare_const_row (def K.Module c.0) (sym (name k)) (some (bits K.Int64 n))
+  w ← latest
+  give (switch w [])
+defined fs c k (link zero b) = do
+  r ← import_row false (def K.Module c.0) (def K.Module BASE) (sym (name k)) (sym (name b)) false
+  defines [] [] r.1
+  w ← latest
+  give (switch w [])
+defined fs c k (link a b) = do
+  D ← definitions
+  m ← target (len D.events) 0 (elim (nth D.modules c.0) [ some p ↦ p.1 | none ↦ 0 ]) a
+  r ← import_row false (def K.Module c.0) (def K.Module m) (sym (name k)) (sym (name b)) false
+  defines [] [] r.1
+  w ← latest
+  give (switch w [])
+defined fs c k (cell n) = do
+  D ← definitions
+  declare_global_row (def K.Module c.0) (sym (name k)) (bits K.Bool 1) none
+  w ← latest
+  place ← place_of_global "setglobal!" w (def K.Module c.0) (sym (name k)) (give tt)
+  write place.0 0 (some (bits K.Int64 n))
+  give (elim (own c.0 (name k) D.events) [ some a ↦ push [] | none ↦ switch w [] ])
+defined fs c k f = do
+  declare_const_row (def K.Module (cond (eqb k 7) BASE c.0)) (sym (name k)) (some (code_value (len fs)))
+  give (learn (f ∷ []) [])
+
+-- `module`: a new one, whatever was there by this name
+unfoldable pub new_module : List Form → Ctx → Bool → ℕ → Forms → Do Move
+new_module fs c std k es = do
+  D ← definitions
+  let m = len D.modules
+  let itself = some (def K.Module m)
+  defines [] ((name k, c.0) ∷ []) []
+  declare_const_row (def K.Module c.0) (sym (name k)) itself
+  defines [] [] (means m (name k) (constant itself) ∷ exports m (name k) ∷ uses m (cond std BASE CORE) ∷ cond std (
+    means m (name 1) (constant (some (code_value (len fs)))) ∷ means m (name 2) (constant (some (code_value (suc (len fs))))) ∷ []) [])
+  give (learn (into m ∷ evaluator m ∷ []) (opens m ∷ (map (root (global m c.2)) (many es) ++ [ finish c m ])))
+
+-- ---- Running
+
+unfoldable pub apply : State → Move → State
+apply s (push js) = record s { todo = js ++ s.todo }
+apply s (switch w js) = record s { view = w; todo = js ++ s.todo }
+apply s (learn fs js) = record s { table = s.table ++ fs; view = len s.julia.defs.events; todo = js ++ s.todo }
+apply s (enqueue os ms js) = record s { opened = os; waiting = ms; todo = js ++ s.todo }
+apply s (print n) = record s { output = n ∷ s.output }
+apply s (halt n) = record s { todo = []; error = n }
+
+abbrev pub code : Ctx → Forms → Jobs
+code c es = map (inner c) (many es)
+
+abbrev pub batch : Ctx → Forms → List (Ctx × Form)
+batch c es = map (λ e. (c, e)) (many es)
+
+abbrev pub schedule : Ctx → ℕ → ℕ → List Form → Jobs
+schedule c w t es = map (mapped c w t) es
+
+unfoldable pub open-file : ℕ → ℕ → ℕ → Option (ℕ × List Form) → Job → Move
+open-file w m t none j = halt 3
+open-file w m t (some f) j = push (fresh ∷ (schedule (global m f.0) w t f.1 ++ [ j ]))
+
+-- `include` of module `m` calls `Base.include`, which a program may have given a method of its own.
+unfoldable pub delegate : Host → List Form → ℕ → Ctx → ℕ → ℕ → ℕ → Job → Do Move
+delegate h fs w c m path (suc t) j = give (open-file w m (suc t) (h.read c.2 path) j)
+delegate h fs w c m path zero j = do
+  there ← is_defined w BASE (name 7)
+  cond there (do
+      f ← read_form fs w BASE 7
+      give (elim f [ some g ↦ elim g [ method es ↦ push (code (global m c.2) es ++ [ j ]) | _ ↦ halt 4 ] | none ↦ halt 4 ]))
+    (give (open-file w m zero (h.read c.2 path) j))
+
+unfoldable pub call : Host → List Form → ℕ → Ctx → ℕ → ℕ → Job → Option Form → Do Move
+call h fs w c p t j (some (into m)) = delegate h fs w c m p t j
+call h fs w c p t j (some (method es)) = give (push (code c es ++ [ j ]))
+call h fs w c p t j f = give (halt 4)
+
+unfoldable pub shown : Option Form → Move
+shown (some (num n)) = print n
+shown f = halt 4
+
+unfoldable pub eval-in : Ctx → Form → Job → Option Form → Move
+eval-in c e j (some (evaluator m)) = push [ fresh, root (global m c.2) e, j ]
+eval-in c e j f = halt 4
+
+unfoldable pub execute : Host → List Form → ℕ → Ctx → Form → Do Move
+execute h fs w c (say n) = give (print n)
+execute h fs w c (has a k) = do
+  m ← target w c.1 c.1 a
+  there ← is_defined w m (name k)
+  give (print (cond there 1 0))
+execute h fs w c (see a k) = cond (eqb a 0 && eqb k 8 && not (eqb c.3 0)) (give (print c.3)) (do
+  m ← target w c.1 c.1 a
+  f ← read_form fs w m k
+  give (shown f))
+execute h fs w c (alias k n) = do
+  v ← read_global w c.1 (name n)
+  declare_const_row (def K.Module c.0) (sym (name k)) (some v)
+  now ← latest
+  give (switch now [])
+execute h fs w c (define k f) = defined fs c k f
+execute h fs w c base = do
+  using_row (def K.Module c.0) (def K.Module BASE)
+  now ← latest
+  give (switch now [])
+execute h fs w c (load zero a p t) = do
+  m ← target w c.0 c.1 a
+  give (open-file w m t (h.read c.2 p) (restore w))
+execute h fs w c (load k a p t) = do
+  f ← read_form fs w c.1 k
+  call h fs w c p t (cond (eqb k 1 && not (h.flisp && c.4)) fresh (restore w)) f
+execute h fs w c (evaluate zero a e) = do
+  m ← target w c.0 c.1 a
+  give (eval-in c e (restore w) (some (evaluator m)))
+execute h fs w c (evaluate k a e) = do f ← read_form fs w c.1 k; give (eval-in c e (restore w) f)
+execute h fs w c (at k a e) = do m ← target w c.0 c.1 a; give (eval-in c e fresh (some (evaluator m)))
+execute h fs w c (top es) = give (push [ fresh, root (c.0, c.1, c.2, 0, c.4) (top es), fresh ])
+execute h fs w c fail = give (halt 2)
+execute h fs w c (num n) = give (push [])
+execute h fs w c f = give (halt 4)
+
+-- A macro runs its effects now. The returned syntax goes back to the scanner, with the caller's layer for `esc` and the definition's otherwise.
+unfoldable pub expand : ℕ → Bool → Ctx → List (Ctx × Form) → List (Ctx × Form) → ℕ → Option Form → Move
+expand w r c xs acc m (some (macro esc effects e)) =
+  let layer : Ctx = (c.0, m, c.2, 0, true) in
+  switch w (code layer effects ++ [ restore w, scan r ((cond esc c layer, e) ∷ xs) acc ])
+expand w r c xs acc m f = halt 4
+
+-- the module where the macro was defined
+unfoldable pub home_of : List Event → ℕ → ℕ → ℕ
+home_of es m k = elim (source PASSED_ON es m (name k)) [ some s ↦ s.0 | none ↦ m ]
+
+unfoldable pub lower : Host → List Form → ℕ → ℕ → Bool → Ctx → Form → List (Ctx × Form) → List (Ctx × Form) → Do Move
+lower h fs live view true c (top es) xs acc = give (push (map (root c) (many es)))
+lower h fs live view true c (unit std k es) xs acc = new_module fs c std k es
+lower h fs live view false c (unit std k es) xs acc = give (halt 4)
+lower h fs live view r c (invoke k) xs acc = do
+  let w = cond h.flisp live view
+  f ← read_form fs w c.1 k
+  D ← definitions
+  give (expand w r c xs acc (home_of (upto w D.events) c.1 k) f)
+lower h fs live view r c (capture k) xs acc = do
+  f ← read_form fs (cond h.flisp live view) c.1 k
+  give (elim f [ some g ↦ elim g [ num n ↦ push [ scan r ((c, say n) ∷ xs) acc ] | _ ↦ halt 4 ] | none ↦ halt 4 ])
+lower h fs live view r c (block es) xs acc = give (push [ scan false (batch c es ++ xs) acc ])
+lower h fs live view r c (scope n es) xs acc = give (push [ scan false (batch (c.0, c.1, c.2, cond (eqb n 0) c.3 n, c.4) es ++ xs) acc ])
+lower h fs live view r c (at k a e) xs acc = do
+  f ← read_form fs (cond h.flisp live view) c.1 k
+  give (elim f [ some g ↦ elim g [ builtin ↦ push [ scan false xs ((c, at 5 a e) ∷ acc) ] | _ ↦ halt 4 ] | none ↦ halt 4 ])
+lower h fs live view r c e xs acc = give (push [ scan false xs ((c, e) ∷ acc) ])
+
+-- ---- The end of a module (toplevel.c:185–230)
+--
+-- A finished module waits as long as the module around it is open. Then `__init__` runs in the order of finishing. One that an error ended
+-- stays open for ever, so those in it that were finished never start.
+
+unfoldable pub among : ℕ → List ℕ → Bool
+among m [] = false
+among m (n ∷ ns) = eqb m n || among m ns
+
+unfoldable pub inside : ℕ → List (Text × ℕ) → ℕ → ℕ → Bool
+inside zero ps m k = false
+inside (suc n) ps m k = eqb m k || elim (nth ps k) [ some p ↦ cond (eqb p.1 k) false (inside n ps m p.1) | none ↦ false ]
+
+unfoldable pub without : ℕ → List ℕ → List ℕ
+without m [] = []
+without m (n ∷ ns) = cond (eqb m n) ns (n ∷ without m ns)
+
+unfoldable pub split : (ℕ → Bool) → List ℕ → List ℕ × List ℕ
+split p [] = ([], [])
+split p (m ∷ ms) = let r = split p ms in cond (p m) (m ∷ r.0, r.1) (r.0, m ∷ r.1)
+
+unfoldable pub close : List (Text × ℕ) → Ctx → ℕ → List ℕ → List ℕ → Move
+close ps c m opened waiting =
+  let os = without m opened in
+  let ms = waiting ++ [ m ] in
+  let due = split (inside (len ps) ps m) ms in
+  cond (among (elim (nth ps m) [ some p ↦ p.1 | none ↦ 0 ]) os) (enqueue os ms [ fresh ]) (enqueue os due.1 (fresh ∷ (map (init c) due.0 ++ [ fresh ])))
+
+unfoldable pub initialize : List Form → ℕ → Ctx → ℕ → Do Move
+initialize fs w c m = do
+  there ← is_defined w m (name 6)
+  cond there (do
+      f ← read_form fs w m 6
+      give (elim f [ some g ↦ elim g [ method es ↦ switch w (code (global m c.2) es) | _ ↦ halt 4 ] | none ↦ halt 4 ]))
+    (give (push []))
+
+-- ---- One job
+
+unfoldable pub dispatch : Host → List Form → ℕ → List ℕ → List ℕ → Job → Do Move
+dispatch h fs view os ms j = do
+  D ← definitions
+  let live = len D.events
+  elim j [
+      fresh ↦ give (switch live [])
+    | restore w ↦ give (switch w [])
+    | act c e ↦ execute h fs view c e
+    | inner c e ↦ elim e [
+        -- What a method does never asks for a newer world.
+        at k a e ↦ do m ← target view c.1 c.1 a; give (eval-in c e (restore view) (some (evaluator m)))
+      | load k a p t ↦ cond (eqb k 0) (execute h fs view c (load k a p t)) (do f ← read_form fs view c.1 k; call h fs view c p t (restore view) f)
+      | e ↦ execute h fs view c e
+      ]
+    | scan r xs acc ↦ elim xs [
+        [] ↦ give (switch live (map (λ a. act a.0 a.1) (reverse acc) ++ [ fresh ]))
+      | x ∷ xs ↦ lower h fs live view r x.0 x.1 xs acc
+      ]
+    | mapped c w t e ↦ cond (eqb t 0) (give (switch live [ root c e ]))
+        (let pair = h.transform t e in give (switch w [ inner c pair.0, fresh, root c pair.1 ]))
+    | opens m ↦ give (enqueue (m ∷ os) ms [])
+    | finish c m ↦ give (close D.modules c m os ms)
+    | init c m ↦ initialize fs live c m
+    ]
+
+unfoldable pub outcome : Got Move → Move
+outcome (got m) = m
+outcome (threw (S.struct t vs)) = cond (alike K.UndefVarError t) (halt 1) (halt 4)
+outcome (threw e) = halt 4
+outcome (stopped w) = halt 4
+
+unfoldable pub take : Host → State → Jobs → State
+take h s [] = s
+take h s (j ∷ js) =
+  let r = perform (start 0) (dispatch h s.table s.view s.opened s.waiting j) s.julia in
+  apply (record s { todo = js; julia = r.1 }) (outcome r.0)
+
+abbrev pub step : Host → State → State
+step h s = take h s s.todo
+
+unfoldable pub run : Host → ℕ → State → State
+run h zero s = s
+run h (suc n) s = run h n (step h s)
+
+-- Module 3 is the one that the first file is included into.
+unfoldable pub begin : List Form → State
+begin es = record {
+  todo = schedule (global 3 0) 0 0 es;
+  julia = record {
+    heap = []; makers = []; numbers = []; serial = 0; sites = []; room = 0; tasks = []; threads = []; over = none;
+    defs = record {
+      types = [];
+      modules = ([], 0) ∷ (name 4, 1) ∷ (name 3, 2) ∷ ([], 3) ∷ [];
+      events = means CORE (name 3) (constant (some (def K.Module CORE))) ∷ exports CORE (name 3) ∷ uses BASE CORE ∷ exports BASE (name 3) ∷
+        means BASE (name 4) (constant (some (def K.Module BASE))) ∷ exports BASE (name 4) ∷ means BASE (name 5) (constant (some (code_value 0))) ∷
+        exports BASE (name 5) ∷ uses 3 BASE ∷ means 3 (name 1) (constant (some (code_value 1))) ∷ means 3 (name 2) (constant (some (code_value 2))) ∷ [];
+    };
+  };
+  view = 11; table = builtin ∷ into 3 ∷ evaluator 3 ∷ []; opened = []; waiting = []; output = []; error = 0;
+}

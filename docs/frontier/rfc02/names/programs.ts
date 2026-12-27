@@ -83,7 +83,7 @@ for (const escape of [false,true]) for (const effect of [0,1,2,3]) {
     add("worlds", [unit([put(1),pick,defineMacro(tree,effects,escape),...enclose(treeCall,outer),observe])], files);
 }
 
-const importMacro = expr("using ..A: A, @emit as @change", "define 13 (link 30 14)");
+const importMacro = expr("using ..A: A, @emit as @change", "block (seq [ define 30 (link 30 30), define 13 (link 30 14) ])");
 const both = [see(), see(30)];
 const hygienicResults = [see(), call, observe, top(observe,see()), block([see(),call]),
     scope([observe],6), top(top(),call,see()), load(), block([load(),see()]), evaluate(2,put(4))];
@@ -144,7 +144,7 @@ for (const k of [0,1,9]) for (const inner of [0,1,9]) for (const p of [3,4]) {
     const files = {"sub/part.jl":[x,load(inner,p),y], [p === 3 ? "leaf.jl" : "sub/leaf.jl"]:[fail]};
     add("missing",[unit([put(1),alias,load(k,2),see()])],files);
 }
-const importA = expr("using ..A: A","define 30 (link 10 30)");
+const importA = expr("using ..A: A","define 30 (link 30 30)");
 const bind = (local:number,remote:number) => expr("using ..A: " + names[remote] + (local === remote ? "" : " as " + names[local]),
     "define " + local + " (link 30 " + remote + ")");
 const provider = unit([put(9),pick],30);
@@ -169,7 +169,7 @@ for (const [std,setup,k,m] of routes) for (const w of [0,1,2,3]) for (const es o
     add("routes",[provider,unit(body,20,std)],{"part.jl":es});
 }
 
-const asEval = expr("using Base: @eval as @execute","define 16 (link 20 5)");
+const asEval = expr("using Base: @eval as @execute","define 16 (link 0 5)");
 for (const w of [0,1,2,3]) for (const k of [0,2,5,16]) for (const target of [0,30])
 for (const payload of [put(2),block([put(3),see()]),block([x,fail,y]),load(),block([put(4),observe])]) {
     const op = k === 16 ? expr(evaluate(5,payload,target).jl.replace("@eval","@execute"),
