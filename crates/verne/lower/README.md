@@ -315,6 +315,11 @@ passes relate `reval` to the tree evaluator. It makes each of `lower`'s choices,
 A node ends as a `Flow`: a value, an exception, `break`, `continue`, `return`, or out of fuel. It runs
 every form `lower` lowers.
 
+`reval` never optimizes ([ADR 0011](../../../adr/0011-plain-tree-evaluators/README.md)): it is the
+semantics the refinement theorem proves lowered code against, so it is written to be read. No caches,
+fast paths, specializations or clever data structures in it, in the spec or in `src/reval.rt`; speed
+belongs in `eval_ir`, the machine or later JIT work.
+
 Its executable twin, `reval::reval` (`src/reval.rt`, #434), is proved equal to the spec. The property
 `reval_agrees_with_lowered_code` difftests the spec itself: on 3000 generated programs (`statement`:
 `if`, `while`, `for` with patterns and two specs, `let`, `local`, destructuring and keyword calls, #480), `reval` of the
