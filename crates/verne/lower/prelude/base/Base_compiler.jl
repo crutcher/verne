@@ -30,3 +30,6 @@ function setproperty!(x::Module, f::Symbol, v, order::Symbol=:monotonic)
     val = v isa ty ? v : convert(ty, v)
     return setglobal!(x, f, val, order)
 end
+
+#@ base/Base_compiler.jl:321-321
+==(x, y) = x === y
