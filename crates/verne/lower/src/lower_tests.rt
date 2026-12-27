@@ -15,13 +15,19 @@ use crate::reval::{reval, Flow, RCtx, RState, Stop};
 use crate::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, tree_run};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
-/// well formed (none if it didn't lower).
+/// well formed (none if it didn't lower). It runs from Base's process (`base_source::base_process`,
+/// #2748), as every run does: `a.x` is Base's `getproperty`, which a process with no prelude refuses.
 fn run(src: &[u8]) -> Option<(Run, Process, bool)> {
     match lower_first(src) {
         Some(ci) => {
             let ok = well_formed(&ci);
-            let (r, p) = run_ir(1000000, &ci);
-            Some((r, p, ok))
+            let top = parse_top(src)?;
+            let (ended, p, _) = crate::run::run_program_from_by(eval::eval_ir::Root::Recursion, 1000000, top, crate::base_source::base_process());
+            match ended {
+                crate::run::Ended::Ran(o) => Some((Run::Finished(o), p, ok)),
+                crate::run::Ended::RanOut => Some((Run::OutOfFuel, p, ok)),
+                crate::run::Ended::LoweringError(_) => None,
+            }
         }
         None => None,
     }
@@ -799,6 +805,12 @@ impl Property for LowersAsEvaluated {
             return false;
         }
         let (Some((want, printed)), Some((got, p, ok))) = (tree, lowered) else { return false };
+        // The tree evaluator runs no method bodies, so it refuses a stand-in retired to Base's source (`>`,
+        // `getproperty`: R2500, #2748, decision B), which the lowered code runs from Base's process. A
+        // refusal is never a wrong answer (#5).
+        if let Outcome::Thrown(Exception::Refused(_)) = want {
+            return verify_that_why!(why, ok, eq(true));
+        }
         verify_that_why!(why, ok, eq(true))
             && verify_that_why!(why, got, eq(Run::Finished(want)))
             && verify_that_why!(why, stdout(&p), eq(printed))
@@ -1093,7 +1105,7 @@ impl Property for RevalAgrees {
 }
 
 /// A stand-in retired to Base's source (#2730, #2748, decision B): `reval`, a tree evaluator with no method
-/// bodies, refuses `>`, `>=`, `!=`, `≠` and `≥` as R2500, as `eval_ir` of the lowered code does from a
+/// bodies, refuses `>`, `>=`, `!=`, `≠`, `≥` and `getproperty` as R2500, as `eval_ir` of the lowered code does from a
 /// process without Base's source; from Base's process the lowered code runs rc1's methods.
 fn reval_outcome(src: &[u8]) -> Option<Outcome> {
     let Some((names, res)) = resolve_first(src) else { return None };
@@ -1123,6 +1135,8 @@ fn reval_refuses_retired_stand_ins() -> u8
         for src in [&b"2 > 1"[..], b"2 >= 1", b"1 != 2", b"1 \xe2\x89\xa0 2", b"2 \xe2\x89\xa5 1"] {
             expect_that_pure!(log, reval_outcome(src), eq(Some(Outcome::Thrown(Exception::Refused(2500)))));
         }
+        // `a.x` is Base's `getproperty` (#2748): no builtin, so refused too.
+        expect_that_pure!(log, reval_outcome(b"let t = (1, 2); t.x end"), eq(Some(Outcome::Thrown(Exception::Refused(2500)))));
         expect_that_pure!(log, reval_outcome(b"1 < 2"), eq(Some(Outcome::Ok(Value::Bool(true)))));
         Ok(())
     }).finish()
@@ -1823,7 +1837,8 @@ fn has_form(r: &crate::scopes::Res, bad: bool) -> bool {
 fn run_defs(src: &[u8]) -> Option<(Run, Vec<u8>)> {
     match parse_top(src) {
         Some(top) => {
-            let (ended, p) = crate::run::run_program(1000000, top);
+            // From Base's process, as every run (#2748): `a.x` is Base's `getproperty`.
+            let (ended, p, _) = crate::run::run_program_from_by(eval::eval_ir::Root::Recursion, 1000000, top, crate::base_source::base_process());
             match ended {
                 crate::run::Ended::Ran(o) => Some((Run::Finished(o), stdout(&p))),
                 crate::run::Ended::RanOut => Some((Run::OutOfFuel, stdout(&p))),
@@ -2896,7 +2911,9 @@ fn runs_base_source() -> u8
         expect_that_pure!(log, base_run(b"helper(x) = x\nnothing\n"), eq(Some((ok(Value::Nothing), 1, false))));
         let helpers: &[u8] = b"_g(x) = x * 10\n_k(x) = _g(x) + 1\nnothing\n";
         expect_that_pure!(log, base_run(helpers), eq(Some((ok(Value::Nothing), 2, false))));
-        expect_that_pure!(log, after_base(helpers, b"println(Base._k(2))\n"), eq(Some((ok(Value::Nothing), b"21\n".to_vec()))));
+        // `Base._k` is `getproperty(Base, :_k)`, Base's source's method (#2748), which `helpers` doesn't have:
+        // so `getglobal`, the primitive that method calls.
+        expect_that_pure!(log, after_base(helpers, b"println(getglobal(Base, :_k)(2))\n"), eq(Some((ok(Value::Nothing), b"21\n".to_vec()))));
         let undef = Exception::UndefVarError(b"_k".to_vec(), VarScope::Main);
         expect_that_pure!(log, after_base(helpers, b"_k(2)\n"), eq(Some((threw(undef), Vec::new()))));
         // `indexed_iterate` is Base's function (#2065, layer 4): its method is Base's, and destructuring a
