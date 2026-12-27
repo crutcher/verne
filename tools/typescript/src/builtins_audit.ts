@@ -26,6 +26,10 @@
  * - `reason` is the one column written by hand, and the writer keeps it: why a stand-in is one, `-` for a
  *   primitive. A row the writer hasn't seen gets `?`, and `--check` fails until the row says why. The
  *   stand-ins held before the audit say `before #2725`.
+ * - A stand-in whose row leaves builtins.tsv because Base's own source now gives its methods (#2748) stays,
+ *   after the table's rows, as `retired`: the writer keeps its other columns as they were last written and
+ *   gives it the reason `?` until the row says which issue retired it and which of the prelude's blocks
+ *   holds its methods.
  *
  * Every column but `reason` is a function of builtins.tsv and rc1, so `generated.ts --check` reruns the
  * writer (keyed: only when either changes) and fails on a stale class; `--check`, a static presubmit step,
@@ -50,7 +54,7 @@ export const UNSTATED = "?";
 export type Audit = {
   key: string;
   name: string;
-  cls: "primitive" | "stand-in";
+  cls: "primitive" | "stand-in" | "retired";
   rc1: string;
   methods: number;
   covers: number | null;
@@ -95,9 +99,13 @@ export function groupSources(at: string[]): string {
     .join(";");
 }
 
-/** The audit rows the probe gives, each keeping the reason `old` has for its key. */
-export function audit(probe: Probe[], old: Map<string, string>): Audit[] {
-  return probe.map((p, i) => {
+/**
+ * The audit rows the probe gives, each keeping the reason `old` has for its key; then the retired rows:
+ * `old`'s retired rows and stand-ins that are no longer rows of the table, in their order, each a stand-in
+ * newly retired with the reason `?`.
+ */
+export function audit(probe: Probe[], old: Map<string, string>, oldRows: Audit[] = []): Audit[] {
+  const live = probe.map((p, i) => {
     if (p.kind === "missing") throw new Error(`${TABLE}: ${p.key} (${p.name}) names nothing in rc1: a builtin is a primitive of rc1's or stands in for one of its functions`);
     const prim = p.kind === "builtin" || p.kind === "intrinsic";
     const kept = old.get(p.key);
@@ -111,8 +119,13 @@ export function audit(probe: Probe[], old: Map<string, string>): Audit[] {
       sources: prim ? "-" : groupSources(p.covered) || "-",
       reason: prim ? "-" : kept === undefined || kept === "-" ? UNSTATED : kept,
       line: i + 2,
-    };
+    } as Audit;
   });
+  const keys = new Set(probe.map((p) => p.key));
+  const gone = oldRows
+    .filter((r) => !keys.has(r.key) && r.cls !== "primitive")
+    .map((r, i) => ({ ...r, cls: "retired" as const, reason: r.cls === "retired" ? r.reason : UNSTATED, line: live.length + i + 2 }));
+  return [...live, ...gone];
 }
 
 export function render(rows: Audit[]): string {
@@ -131,16 +144,29 @@ export function parseAudit(text: string): Audit[] {
     const f = l.split("\t");
     if (f.length !== 8) throw new Error(`${AUDIT}:${n}: expected 8 tab-separated fields, found ${f.length}`);
     const [key, name, cls, rc1, methods, covers, sources, reason] = f as [string, string, string, string, string, string, string, string];
-    if (cls !== "primitive" && cls !== "stand-in") throw new Error(`${AUDIT}:${n}: class is primitive or stand-in, not ${JSON.stringify(cls)}`);
+    if (cls !== "primitive" && cls !== "stand-in" && cls !== "retired") throw new Error(`${AUDIT}:${n}: class is primitive, stand-in or retired, not ${JSON.stringify(cls)}`);
     out.push({ key, name, cls, rc1, methods: Number(methods), covers: covers === "-" ? null : Number(covers), sources, reason, line: n });
   });
   return out;
 }
 
 /** What is wrong with the audit table against builtins.tsv's rows (key and name, in order); empty if nothing. */
-export function problems(table: { key: string; name: string }[], rows: Audit[]): string[] {
+export function problems(table: { key: string; name: string }[], all: Audit[]): string[] {
   const out: string[] = [];
   const fix = "rerun `bun tools/typescript/src/builtins_audit.ts`";
+  const rows = all.filter((r) => r.cls !== "retired");
+  const tableKeys = new Set(table.map((t) => t.key));
+  const firstRetired = all.findIndex((r) => r.cls === "retired");
+  for (const [i, r] of all.entries()) {
+    if (r.cls !== "retired") {
+      if (firstRetired >= 0 && i > firstRetired) out.push(`${AUDIT}:${r.line}: ${r.key} comes after a retired row: the retired rows follow the table's: ${fix}`);
+      continue;
+    }
+    if (tableKeys.has(r.key)) out.push(`${AUDIT}:${r.line}: ${r.key} (${r.name}) is retired but is still a row of ${TABLE}: ${fix}`);
+    if (r.reason === UNSTATED || r.reason === "-" || r.reason.trim() === "") {
+      out.push(`${AUDIT}:${r.line}: ${r.key} (${r.name}) is retired: say in its reason column which issue retired it and which of the prelude's blocks (crates/verne/lower/prelude/) holds rc1's methods for it`);
+    }
+  }
   for (let i = 0; i < Math.max(table.length, rows.length); i++) {
     const t = table[i];
     const r = rows[i];
@@ -172,11 +198,10 @@ function runProbe(table: string): string {
   return r.stdout;
 }
 
-/** The reasons the checked-in audit table gives, by key. */
-function oldReasons(): Map<string, string> {
+/** The checked-in audit table's rows. */
+function oldRows(): Audit[] {
   const path = join(ROOT, AUDIT);
-  if (!existsSync(path)) return new Map();
-  return new Map(parseAudit(readFileSync(path, "utf8")).map((r) => [r.key, r.reason]));
+  return existsSync(path) ? parseAudit(readFileSync(path, "utf8")) : [];
 }
 
 function main(args: string[]): number {
@@ -187,19 +212,21 @@ function main(args: string[]): number {
       console.error(`${AUDIT} is missing: run \`bun tools/typescript/src/builtins_audit.ts\``);
       return 1;
     }
-    const rows = parseAudit(readFileSync(path, "utf8"));
-    const bad = problems(table, rows);
+    const all = parseAudit(readFileSync(path, "utf8"));
+    const bad = problems(table, all);
     for (const p of bad) console.error(p);
     if (bad.length > 0) return 1;
+    const rows = all.filter((r) => r.cls !== "retired");
     const stand = rows.filter((r) => r.cls === "stand-in").length;
-    console.log(`builtins_audit.ts: ${rows.length} builtins classed, ${rows.length - stand} primitives and ${stand} stand-ins, each with its reason`);
+    console.log(`builtins_audit.ts: ${rows.length} builtins classed, ${rows.length - stand} primitives and ${stand} stand-ins, each with its reason; ${all.length - rows.length} retired`);
     return 0;
   }
   if (args.length !== 0) {
     console.error("usage: builtins_audit.ts [--check]");
     return 2;
   }
-  const rows = audit(readProbe(runProbe(join(ROOT, TABLE))), oldReasons());
+  const old = oldRows();
+  const rows = audit(readProbe(runProbe(join(ROOT, TABLE))), new Map(old.map((r) => [r.key, r.reason])), old);
   writeFileSync(join(ROOT, AUDIT), render(rows));
   return 0;
 }

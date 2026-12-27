@@ -29,6 +29,13 @@ export function countEvalNames(): number {
   return evalNameList().length;
 }
 
+/** The index of builtin `name` among the names eval's driver calls; throws if it isn't one. */
+export function evalNameIndex(name: string): bigint {
+  const i = evalNameList().indexOf(name);
+  if (i < 0) throw new Error(`eval's driver calls no builtin named ${name}: builtins.tsv has no row for it flagged fuzz`);
+  return BigInt(i);
+}
+
 /** A builtin of eval's driver, by its index in tools/julia/difftest/eval.jl's NAMES. */
 export const genBuiltin: Generator = (c) => c.draw(countEvalNames() - 1);
 
@@ -95,7 +102,9 @@ export function genVword(c: Choices): bigint {
 // integers of other widths and opposite signedness, with small words, half of them negative. `/` of such a
 // pair was wrong for months: each field drawn on its own met one about once in 12,000 cases. The focus is
 // kept on the choices `c` (`Choices.focus`, `Choices.tags`), so a case is still a function of its stream.
-const DIVIDING = [34n, 34n, 34n, 34n, 34n, 3n, 5n, 7n, 8n, 9n, 20n];
+// By name, so a row added to or retired from builtins.tsv (#2730) moves no index here.
+const DIVIDING_NAMES = ["/", "/", "/", "/", "/", "÷", "%", "mod", "fld", "cld", "<"];
+let dividing: bigint[] | null = null;
 const SIGNED_TAGS = [5n, 7n, 9n, 11n];
 const UNSIGNED_TAGS = [4n, 6n, 8n, 10n, 12n];
 
@@ -106,7 +115,8 @@ const UNSIGNED_TAGS = [4n, 6n, 8n, 10n, 12n];
 export function genCallBuiltin(c: Choices): bigint {
   c.focus = c.draw(2) === 0n;
   c.tags = [];
-  return c.focus ? at(DIVIDING, c.draw(DIVIDING.length - 1)) : genBuiltin(c);
+  dividing ??= DIVIDING_NAMES.map(evalNameIndex);
+  return c.focus ? at(dividing, c.draw(dividing.length - 1)) : genBuiltin(c);
 }
 
 /** A call's arity: `genArity`'s, or under the focus two, three times in four. */

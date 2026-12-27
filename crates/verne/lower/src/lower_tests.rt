@@ -1092,6 +1092,42 @@ impl Property for RevalAgrees {
     }
 }
 
+/// A stand-in retired to Base's source (#2730, #2748, decision B): `reval`, a tree evaluator with no method
+/// bodies, refuses `>`, `>=`, `!=`, `≠` and `≥` as R2500, as `eval_ir` of the lowered code does from a
+/// process without Base's source; from Base's process the lowered code runs rc1's methods.
+fn reval_outcome(src: &[u8]) -> Option<Outcome> {
+    let Some((names, res)) = resolve_first(src) else { return None };
+    let mut locals = Vec::new();
+    for _ in names.iter() {
+        locals.push(None);
+    }
+    let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new() };
+    let mut st = RState { locals, process: start() };
+    match reval(10000, &ctx, res, &mut st) {
+        Flow::Val(v) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
+        Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
+        _ => None,
+    }
+}
+
+#[test]
+#[partial]
+fn reval_refuses_retired_stand_ins() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        for src in [&b"2 > 1"[..], b"2 >= 1", b"1 != 2", b"1 \xe2\x89\xa0 2", b"2 \xe2\x89\xa5 1"] {
+            expect_that_pure!(log, reval_outcome(src), eq(Some(Outcome::Thrown(Exception::Refused(2500)))));
+        }
+        expect_that_pure!(log, reval_outcome(b"1 < 2"), eq(Some(Outcome::Ok(Value::Bool(true)))));
+        Ok(())
+    }).finish()
+}
+
 /// `reval` runs keyword calls in Julia's order (#436), as the lowered code does: on the programs
 /// whose outcomes and output `lowers_keyword_calls` checks against Julia's.
 #[test]
@@ -1838,7 +1874,7 @@ fn both_roots_agree() -> u8
         progs.push(b"q(x::Int) = x\nq(1.5)\n");
         progs.push(b"m(x) = 1\nm(0)\nm(x) = 2\nm(0)\n");
         progs.push(b"g(x) = 2x\ny = g(21)\ny + 1\n");
-        progs.push(b"function h(x)\n  if x > 0\n    return h(x - 1) + 1\n  end\n  0\nend\nh(50)\n");
+        progs.push(b"function h(x)\n  if 0 < x\n    return h(x - 1) + 1\n  end\n  0\nend\nh(50)\n");
         for src in progs {
             // The recursion needs a deep stack for a call that recurses to the call depth (200,000), as the
             // binary gives it (1 GiB, reserved, not used until needed); the machine runs on the test's own.
@@ -2126,7 +2162,7 @@ fn runs_definitions() -> u8
         expect_that_pure!(log, run_defs(b"function f(x::Int)\n  x + 1\nend\nf(3)\n"), eq(ran(4)));
         expect_that_pure!(log, run_defs(b"g(x) = 2x\ng(21)\n"), eq(ran(42)));
         expect_that_pure!(log, run_defs(b"fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)\nfact(10)\n"), eq(ran(3628800)));
-        expect_that_pure!(log, run_defs(b"function h(x)\n  if x > 0\n    return 1\n  end\n  -1\nend\nh(5) * 10 + h(-5)\n"), eq(ran(9)));
+        expect_that_pure!(log, run_defs(b"function h(x)\n  if 0 < x\n    return 1\n  end\n  -1\nend\nh(5) * 10 + h(-5)\n"), eq(ran(9)));
         // A body's assignment makes a local: the global `z` stays.
         expect_that_pure!(log, run_defs(b"z = 7\nfunction k(y)\n  z = y\n  z\nend\nk(1) + z\n"), eq(ran(8)));
         // Redefined: the later method runs, in the next statement's world.
@@ -2669,7 +2705,7 @@ fn runs_return_types() -> u8
         let ran = |v: Value, out: &[u8]| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(v), out.to_vec())) };
         expect_that_pure!(log, run_defs(b"f(x)::Int = x\nf(2.0)\n"), eq(ran(Value::Int(2), b"")));
         expect_that_pure!(log, run_defs(b"g(x)::Float64 = x\ng(3)\n"), eq(ran(Value::Float(3.0), b"")));
-        expect_that_pure!(log, run_defs(b"function h(x)::Float64\n    x > 0 && return x\n    -x\nend\nh(2) + h(-1)\n"),
+        expect_that_pure!(log, run_defs(b"function h(x)::Float64\n    0 < x && return x\n    -x\nend\nh(2) + h(-1)\n"),
             eq(ran(Value::Float(3.0), b"")));
         expect_that_pure!(log, run_defs(b"t(T)::T = 1\nt(Float64)\n"), eq(ran(Value::Float(1.0), b"")));
         expect_that_pure!(log, run_defs(b"k()::(print(1); Int) = (print(2); 3)\nk()\n"), eq(ran(Value::Int(3), b"12")));
@@ -2843,11 +2879,15 @@ fn runs_base_source() -> u8
         let threw = |e: Exception| -> Option<Run> total_if { ⊤ } { Some(Run::Finished(Outcome::Thrown(e))) };
         // A method of Base's function, its body naming only Base's globals.
         expect_that_pure!(log, base_run(first), eq(Some((ok(Value::Nothing), 1, false))));
+        // An operator Base exports, defined by its source (#2730): its type prints bare, `typeof(!=)`, so it
+        // is defined; one Base doesn't export would print as `Base.:⊗`, which Verne's names don't hold (R1510).
+        expect_that_pure!(log, base_run(b"!=(x, y) = !(x == y)\nnothing\n"), eq(Some((ok(Value::Nothing), 1, false))));
+        expect_that_pure!(log, base_run(b"\xe2\x8a\x97(x, y) = x\nnothing\n"), eq(Some((threw(Exception::Refused(1510)), 0, false))));
         // The host's `first` of a tuple answers as before.
         expect_that_pure!(log, after_base(first, b"println(first((4, 5)))\n"), eq(Some((ok(Value::Nothing), b"4\n".to_vec()))));
         // A program's iterator: the builtin `first` defers (R1507) to Base's source's `first(itr)`, which
         // calls the program's `iterate` (#2065, layer 3).
-        let count: &[u8] = b"struct C\n    n::Int\nend\nBase.iterate(c::C, s = 1) = s > c.n ? nothing : (s * 10, s + 1)\nprintln(first(C(3)))\n";
+        let count: &[u8] = b"struct C\n    n::Int\nend\nBase.iterate(c::C, s = 1) = c.n < s ? nothing : (s * 10, s + 1)\nprintln(first(C(3)))\n";
         expect_that_pure!(log, after_base(first_gp, count), eq(Some((ok(Value::Nothing), b"10\n".to_vec()))));
         // Base is sealed after its source: a program may not add a method of `first` on `Int`, as before.
         expect_that_pure!(log, after_base(first, b"Base.first(x::Int) = 5\n"), eq(Some((threw(Exception::Unsupported), Vec::new()))));
@@ -2862,7 +2902,7 @@ fn runs_base_source() -> u8
         // `indexed_iterate` is Base's function (#2065, layer 4): its method is Base's, and destructuring a
         // program's iterator defers to it (R1507), while a tuple's is the builtin's.
         expect_that_pure!(log, base_run(indexed), eq(Some((ok(Value::Nothing), 2, false))));
-        let pair: &[u8] = b"struct C\n    n::Int\nend\nBase.iterate(c::C, s = 1) = s > c.n ? nothing : (s * 10, s + 1)\na, = C(3)\nprintln(a)\np, q = C(2)\nprintln(p + q)\nb, c = (4, 5)\nprintln(b + c)\n";
+        let pair: &[u8] = b"struct C\n    n::Int\nend\nBase.iterate(c::C, s = 1) = c.n < s ? nothing : (s * 10, s + 1)\na, = C(3)\nprintln(a)\np, q = C(2)\nprintln(p + q)\nb, c = (4, 5)\nprintln(b + c)\n";
         expect_that_pure!(log, after_base(indexed_gp, pair), eq(Some((ok(Value::Nothing), b"10\n30\n9\n".to_vec()))));
         expect_that_pure!(log, after_base(b"helper(x) = x\n", b"Base.first(x::Int) = 5\n"), eq(Some((threw(Exception::Unsupported), Vec::new()))));
         // Base's source writes nothing: a statement that does is refused.
@@ -2914,8 +2954,8 @@ fn run_defs_plain(src: &[u8]) -> Option<(Option<Run>, Vec<u8>)> {
 
 /// A program's own number (#1070, layer 1): a builtin arithmetic, comparison or conversion given an
 /// instance of a program's struct under `Number` is refused (R4609), where rc1 runs Base's generic methods
-/// and Verne answered `false` (`S(1) == 1`) or its own `MethodError`. `==` and `!=` of two of one type are
-/// rc1's `x === y`, which the builtin answers; `string` refuses only under `Integer`.
+/// and Verne answered `false` (`S(1) == 1`) or its own `MethodError`. `==` of two of one type is rc1's
+/// `x === y`, which the builtin answers (`!=` is Base's `!(x == y)`, #2730); `string` refuses only under `Integer`.
 #[test]
 #[partial]
 fn refuses_own_numbers() -> u8
@@ -2948,8 +2988,16 @@ fn refuses_own_numbers() -> u8
                 _ => None,
             }
         };
-        expect_that_pure!(log, ok_printed(run_defs(&with(b"println(S(1) == S(1))\nprintln(S(1) != S(1))\nprintln(string(S(1)))\nprintln(W(1) == W(1))\n"))),
-            eq(Some(b"true\nfalse\nS(1)\ntrue\n".to_vec())));
+        expect_that_pure!(log, ok_printed(run_defs(&with(b"println(S(1) == S(1))\nprintln(string(S(1)))\nprintln(W(1) == W(1))\n"))),
+            eq(Some(b"true\nS(1)\ntrue\n".to_vec())));
+        // `!=` is Base's source (#2730), rc1's `!(x == y)`: from Base's process, the builtin's `==`.
+        let printed = |o: Option<(Option<Run>, Vec<u8>)>| -> Option<Vec<u8>> total_if { ⊤ } {
+            match o {
+                Some((Some(Run::Finished(Outcome::Ok(_))), out)) => Some(out),
+                _ => None,
+            }
+        };
+        expect_that_pure!(log, printed(from_prelude(&with(b"println(S(1) != S(1))\nprintln(S(1) != S(2))\n"))), eq(Some(b"false\ntrue\n".to_vec())));
         Ok(())
     }).finish()
 }

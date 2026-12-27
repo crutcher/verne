@@ -346,7 +346,7 @@ primitive in Julia, and nothing that Base writes in Julia. Each row of `builtins
 The policy:
 
 - **New builtins are primitives.** A function Base defines in Julia comes from Base's source, through
-  the prelude (`cli`'s `prelude/`, #2065), not from a new row.
+  the prelude (`lower`'s `prelude/`, #2065), not from a new row.
 - **A new stand-in needs a stated reason.** The audit's `reason` column, the one written by hand, says
   why the function can't come from Base's source yet, with the issue that would let it. A new stand-in's
   row is written with `?`, and the presubmit's check fails until it says why. The stand-ins held before
@@ -355,7 +355,15 @@ The policy:
   `eval_ir` runs the prelude's method. Any other refusal stands, so a program is refused, never answered
   wrongly.
 - **A stand-in is retired** when Base's own source for it loads and passes the same conformance programs
-  and difftests: its row leaves `builtins.tsv`, and the audit drops it. The order of retirement is
+  and difftests (#2748, the maintainer's decision B): its row leaves `builtins.tsv`, and the audit keeps
+  it after the table's rows as `retired`, its reason naming the issue and the prelude's block. The name
+  is then Base's own binding, which `eval_ir` and the machine run from the prelude, a call by its name (a
+  comparison chain's link) too (`eval_ir::s_base`). The tree evaluators
+  (`e.run`, lower's `reval`) run no method bodies, so there it refuses (R2500, a Base export Verne holds
+  no value for; eval's driver writes a run's refusal as `refused`), and difftest eval loses the cases
+  that called it: each retirement's PR records how many
+  (#2813 is the one call semantics that gives them back). `!=`, `>`, `>=`, `≠` and `≥` were the first
+  (#2730). The order of retirement is
   ranked by `bun tools/typescript/src/builtins_rank.ts` (posted on #2725; the first ones are sub-issues
   of #2065): first the stand-ins whose methods all lower and name no primitive Verne lacks, then by the
   `julia_tests` programs that call each and the Base functions it would load.

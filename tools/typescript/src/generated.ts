@@ -101,6 +101,8 @@ export function generators(): Generator[] {
       outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
       needs: "julia",
       keyed: true,
+      // It reads each operator's code by its key from ops.rt, so a renumbering reruns it (#2730).
+      inputs: [`${cratePath("eval")}/src/ops.rt`],
     },
     {
       gen: "tools/julia/builtin_types.jl",

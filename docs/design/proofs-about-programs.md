@@ -11,9 +11,9 @@ The issue is #356, under the horizon epic #101, for RFC 11 (#949). This page doe
 Definition and theorem numbers are the papers' own (extended versions). File references are to
 `main` at the time of writing.
 
-## A worked path: `n + 1 > n`
+## A worked path: `n < n + 1`
 
-The program is one line, `n + 1 > n`. Julia's `Int64` wraps, so the line is true for every `n` but
+The program is one line, `n < n + 1`. Julia's `Int64` wraps, so the line is true for every `n` but
 `typemax(Int64)`. `crates/verne/lower/proofs/Claims.antt` proves this, from the bytes, for every
 `Int64`:
 
@@ -24,7 +24,7 @@ pub greater : (w : ℕ) → w < i64.W
       × MatchesP (S w) q
 ```
 
-- **The input.** `stmt` is the first statement of `program_of (bytes "n + 1 > n\n")`, which lexes,
+- **The input.** `stmt` is the first statement of `program_of (bytes "n < n + 1\n")`, which lexes,
   parses, validates and builds the bytes as the `cli` spec does. `P w` is a process where Main holds
   the global `n = w` and nothing is defined.
 - **The function.** `run_one` is the step `run_program` takes for each top-level statement: desugar,
@@ -32,7 +32,7 @@ pub greater : (w : ℕ) → w < i64.W
 - **The claim.** With enough fuel the statement goes on with `true`, or with `false` at
   `tmax = 2^63 - 1`. It leaves a process `q` that matches `S w`: Main's globals are unchanged and
   nothing was printed.
-- **A whole-program check.** `at-typemax` runs `n = 9223372036854775807; println(n + 1 > n)` through
+- **A whole-program check.** `at-typemax` runs `n = 9223372036854775807; println(n < n + 1)` through
   `run_program`, by computation, and gets `false\n`.
 - **Agreement with Julia.** Julia 1.14.0-rc1 prints `false` for that program. It gives `true` at
   `0`, `5`, `-1`, `typemin` and `typemax - 1`, and `false` at `typemax`.
@@ -208,7 +208,7 @@ pub and-unstable : (Stable Int64 P and_stmt is_int → ⊥) × (Stable Int64 P a
 
 - **What it took:** `same-run`, which shows that two "every fuel past `k`" claims name one value.
   With it, `stable-of` turns a claim like `greater` into stability, in one line. `and-unstable` is
-  for `n > 0 && n`, Jules's kind of unstable code: `5` at `n = 5`, `false` at `n = 0`, as in Julia.
+  for `0 < n && n`, Jules's kind of unstable code: `5` at `n = 5`, `false` at `n = 0`, as in Julia.
   It comes from the binary's step at those two points.
 - **Stage 2 (#2127):** for every statement in a class, a small type checker over M4, proved sound
   against `eval` and carried over by `stmt-runs`. The forecast is 400–800 lines. That checker is the
