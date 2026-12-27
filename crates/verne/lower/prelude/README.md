@@ -26,7 +26,9 @@ globals are Base's and a name it binds is Base's own, Base sealed after it (lowe
 source"). It is program code that eval runs: no
 axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. Its statements may add
 methods to functions Base already binds, and bind Base's own helpers (`_findfirst_rec`), which Main sees
-only where Base exports the name.
+only where Base exports the name. Every block must run: `base_process` keeps whatever process the run
+leaves, so a statement Verne refuses or that throws would silently lose every block after it. lower's test
+`the_prelude_runs_to_its_end` fails instead, naming what stopped it (#2832).
 
 **When it is reached.** The host's builtins answer first. A builtin of Base's whose inner call meets a
 method of the program's (`first` of a program's iterator calls the program's `iterate`) refuses with
@@ -50,5 +52,5 @@ until Verne runs that text.
 | `findfirst(f::Function, t::Tuple)`, `findlast(f::Function, t::Tuple)`, with Base's helpers `_findfirst_rec`, `_findfirst_loop`, `_findlast_rec`, `_findlast_loop` | `base/tuple.jl:527-547` | `findfirst`/`findlast` of a predicate over a tuple: the builtin, a stand-in for strings' methods, defers (R1507, `builtins::prelude_call`). Conformance `run/base_find_tuple.jl`. A tuple of 32 or more needs `eachindex`, refused (R2500) |
 | `revargs`, `reverse(t::Tuple)` | `base/tuple.jl:673-676` | `reverse` of a tuple: the builtin defers (R1507). Conformance `run/base_find_tuple.jl` |
 | `argtail`, `tail(x::Tuple)`, `tail(::Tuple{})` | `base/essentials.jl:523`, `:541-542` | Base's own helper, which `_findfirst_rec` calls, and `Base.tail` |
-| `Exception`, `ErrorException(msg)`, `ArgumentError(msg)` (types, with their inner constructors) | `base/boot.jl:464-468`, `:544-547` | Core's exception types as values (#2732): conformance `run/exception_values.jl`. `throw` of Base's own `ErrorException` or `ArgumentError` is base's exception, reported by its own `showerror` (`reflect::throw_p`; conformance `reports/throw_error_exception.jl`, `throw_argument_error.jl`); a program's own type of that name is thrown as it is (`throw_own_error_exception.jl`). `error(msg...)` (`base/error.jl:47-57`) can't come yet: its `Vararg{Any,N} where {N}` signature is refused, and a refused prelude statement would stop the prelude |
+| `Exception`, `ErrorException(msg)`, `ArgumentError(msg)` (types, with their inner constructors) | `base/boot.jl:464-468`, `:544-547` | Core's exception types as values (#2732): conformance `run/exception_values.jl`. `throw` of Base's own `ErrorException` or `ArgumentError` is base's exception, reported by its own `showerror` (`reflect::throw_p`; conformance `reports/throw_error_exception.jl`, `throw_argument_error.jl`); a program's own type of that name is thrown as it is (`throw_own_error_exception.jl`). `error(msg...)` (`base/error.jl:47-57`) can't come yet: its `Vararg{Any,N} where {N}` signature is refused, and a refused prelude statement fails `the_prelude_runs_to_its_end` (#2832) |
 | `isnothing(x)` | `base/some.jl:67` | an export Verne didn't hold (R2500), now Base's own binding, which Main sees: rc1's only method |
