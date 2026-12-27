@@ -6,7 +6,7 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{elements_are, eq, is_empty, some, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
-use crate::eval_ir::{backtrace, catch_in, catchable, entry, eval_ir, Caught, Handler, eval_ir_in, eval_ir_in_to, room, run_ir, run_program, s_listen, s_run_program, start_state, take_events, Dest, Frame, Run, Suspended, TraceEntry};
+use crate::eval_ir::{backtrace, catch_in, catchable, entry, eval_ir, Caught, Handler, eval_ir_in, eval_ir_in_to, room, run_ir, run_program, s_listen, s_run, s_run_program, start_state, take_events, Dest, Frame, Run, Suspended, TraceEntry};
 use crate::process::start;
 use crate::process::{find, BindingKind, Event, Observer, Stream};
 
@@ -2278,6 +2278,120 @@ fn backtrace_lists_the_waiting_calls() -> u8
             want.push(*n);
         }
         expect_that_pure!(log, flat(&backtrace(&st)), eq(want));
+        Ok(())
+    }).finish()
+}
+
+/// The entries a run's driver leaves at its stop (#2899), flat, from code `ci` with `bodies`: by `s_run`
+/// with room for `lim` callers, then by `s_listen` (the program makes no event, so it runs to its stop);
+/// with how each run ended.
+fn traced(ci: &CodeInfo, bodies: &[CodeInfo], lim: usize) -> (Run, Vec<usize>, Option<Run>, Vec<usize>) {
+    let prog = Some(bodies.to_vec());
+    let mut st = start_state(1000, entry(ci, start()));
+    let r = s_run(lim, ci, &prog, &mut st);
+    let mut st2 = start_state(1000, entry(ci, start()));
+    let r2 = s_listen(100000, lim, ci, &prog, &mut st2);
+    (r, flat(&backtrace(&st)), r2, flat(&backtrace(&st2)))
+}
+
+/// The drivers leave the uncaught exception's waiting calls in the state they stop in (#2899): `g(x) =
+/// f(x)`, `f(x) = div(x, 0)`, `g(1)` stops in `f` under `g`'s call under the run's; `h(x) = h(x)` stops at
+/// the call that found no room, each caller's call below it.
+#[test]
+#[partial]
+fn the_drivers_leave_the_trace_at_the_stop() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t, r2, t2) = traced(&ci, &bodies, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(1usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::DivideError))));
+        expect_that_pure!(log, t2, eq(t));
+        // Room for 3 callers: the 4th call finds none.
+        let mut h = Vec::new();
+        h.push(call(main_fn(b"h"), vec![Operand::Slot(2)]));
+        h.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut hb = Vec::new();
+        hb.push(body(h, &[b"x"]));
+        let mut s2 = Vec::new();
+        defines(&mut s2, b"h", 0);
+        s2.push(call(main_fn(b"h"), vec![int(1)]));
+        s2.push(Stmt::Ret(Operand::Ssa(5)));
+        let ci2 = code(s2, &[]);
+        let (r, t, r2, t2) = traced(&ci2, &hb, 3);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::StackOverflowError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(5usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::StackOverflowError))));
+        expect_that_pure!(log, t2, eq(t));
+        Ok(())
+    }).finish()
+}
+
+/// Over the try line (#1637, #2899): a throw a caller's handler takes leaves no trace, and the run's trace
+/// is the throw that ends it, where it was thrown, not where the unwinding stopped. `g(x)` catches `f(x)`'s
+/// `DivideError`, then throws its own: the trace ends at `g`'s statement 3. A refusal passes `g`'s handler
+/// (no program catches one): the trace ends inside `f`, under `g`'s call.
+#[test]
+#[partial]
+fn the_trace_is_the_throw_no_handler_takes() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(Stmt::Enter(3));
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        g.push(Stmt::Ret(Operand::Ssa(3)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t, r2, t2) = traced(&ci, &bodies, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(3usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::DivideError))));
+        expect_that_pure!(log, t2, eq(t));
+        // `f` refuses: `g`'s handler can't take it, and the trace is still `f`'s.
+        let mut f2 = Vec::new();
+        f2.push(Stmt::Unreachable);
+        let mut g2 = Vec::new();
+        g2.push(Stmt::Enter(3));
+        g2.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g2.push(Stmt::Ret(int(7)));
+        let mut bodies2 = Vec::new();
+        bodies2.push(body(f2, &[b"x"]));
+        bodies2.push(body(g2, &[b"x"]));
+        let (r, t, r2, t2) = traced(&ci, &bodies2, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(2usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::Unsupported))));
+        expect_that_pure!(log, t2, eq(t));
         Ok(())
     }).finish()
 }
