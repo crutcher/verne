@@ -19,6 +19,8 @@ Logging.catch_exceptions(::Grab) = false
 
 function module_with(known)
     m = Module()
+    # A new module reads 1.13's grammar; `julia FILE`'s `Main` reads its own version's (#962: `break name`).
+    isdefined(Base, :set_syntax_version) && Base.set_syntax_version(m, VersionNumber(VERSION.major, VERSION.minor))
     for (k, n) in enumerate(NAMES)
         (known >> (k - 1)) & 1 == 1 && Core.eval(m, :($(Symbol(n)) = 0))
     end
@@ -66,13 +68,18 @@ function error_code(msg)
     # A form only the top level allows (#2353): in a function, validation's; elsewhere, `module`'s.
     startswith(msg, "syntax: this syntax is only allowed at top level") && return "top_only"
     startswith(msg, "syntax: `module` is only allowed at top level") && return "module_only"
+    # A named `break` or `continue` (#962): inside a loop, or outside any.
+    occursin(r"^syntax: `(break|continue) .*` is not inside a `@label", msg) && return "label_in_loop"
+    (startswith(msg, "syntax: labeled `break` outside of loop") || startswith(msg, "syntax: `continue` outside of a `while` or `for` loop")) &&
+        return "label_outside"
     "other"
 end
 
 # One top-level expression, `src` parsed as `ex`, lowered as `julia case.jl` lowers it, with the globals in
 # `known` defined: Julia's `syntax:` error (or nothing), its warnings, and the lowered code (nothing after
-# an error). `scopes` and lower_probe.jl's `probe` both ask through here, so that they answer by one path.
-function lowering(known, src, ex)
+# an error, and no code when `Meta.parse`'s older grammar refused it: `parsed` false). `scopes` and lower_probe.jl's
+# `probe` both ask through here, so that they answer by one path.
+function lowering(known, src, ex; parsed = true)
     err = nothing
     g = Grab(String[])
     with_logger(g) do
@@ -85,7 +92,7 @@ function lowering(known, src, ex)
             end
         end
     end
-    code = err === nothing ? Meta.lower(module_with(known), ex) : nothing
+    code = err === nothing && parsed ? Meta.lower(module_with(known), ex) : nothing
     (; err, warnings = g.msgs, code)
 end
 
@@ -93,13 +100,16 @@ end
 # lowering error: each sorted. Errors when it runs don't matter here.
 function scopes(known, t)
     src = text_of(t)
-    ex = try
-        Meta.parse(src; raise = true)
+    # `Meta.parse` reads by 1.13's grammar, which hasn't `break name` (#962); `include_string` reads a
+    # file's, so a program only the latter parses is still asked for its lowering error.
+    parsed, ex = try
+        true, Meta.parse(src; raise = true)
     catch e
-        return "error"
+        false, nothing
     end
-    low = lowering(known, src, ex)
+    low = lowering(known, src, ex; parsed)
     low.err === nothing || return "L: W: E:" * error_code(low.err)
+    parsed || return "error"
     warns = sort([match(r"`([^`]*)`", w).captures[1] for w in low.warnings if occursin("soft scope is ambiguous", w)])
     slots = String[]
     ci = low.code

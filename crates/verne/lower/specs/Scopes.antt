@@ -25,7 +25,9 @@ from Rattle.ast.specs use bool as l_bool
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
-from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block
+from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump
+from Rattle.lexer.types use KwWhile
+from Rattle.syntax.types use Token as HeadToken
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa
 from Rattle.lower.specs.Desugar use tuple_count, short
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, where_m as c_where, ssa_ref as c_ssa_ref, top_ref as c_top_ref, path_ref as c_path_ref
@@ -285,6 +287,11 @@ pub data Error : Type 0 where
   -- at top level" (`true`: a `module`, `struct` or `abstract type`); elsewhere below the top, its desugaring's
   -- "`module` is only allowed at top level" (`false`).
   top_only : Bool → Error
+  -- `break name` or `continue name` (`true`, #962), and whether a loop encloses it: 1.14's "`break name` is
+  -- not inside a `@label name` block" ("`continue name` is not inside a `@label name` loop"), or outside any
+  -- loop, "labeled `break` outside of loop or symbolic block" ("`continue` outside of a `while` or `for`
+  -- loop"). No `@label` encloses one before macros (M12).
+  bad_label : Bool → Bool → List ℕ → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -584,6 +591,31 @@ valid_first in_fn (struct_decl at t s m ns ts dc) = cond in_fn (some (top_only t
 valid_first in_fn (type_decl t s) = cond in_fn (some (top_only true)) none
 valid_first in_fn other = none
 
+-- Whether an application's function is a `while`'s head and condition, so that its argument is the
+-- body.
+abbrev pub heads_while : Core → Bool
+heads_while (c_app (c_head h) k) = same_head h (HeadToken KwWhile)
+heads_while other = false
+
+-- The first named jump in a tree (#962), as `bad_label` with whether a loop encloses it (`in_loop`): a
+-- `while`'s body or a `for`'s iterations, and through a method's or a closure's body, as 1.14 finds them.
+-- (A jump in a loop's condition or iterator is refused before this, #962.)
+abbrev pub label_first : Bool → Core → Option Error
+label_first in_loop (c_app f a) = or_else (label_first in_loop f) (label_first (in_loop || heads_while f) a)
+label_first in_loop (assign x sp v) = label_first in_loop v
+label_first in_loop (typed_decl x t) = label_first in_loop t
+label_first in_loop (scope k b) = label_first in_loop b
+label_first in_loop (let_in k x v b) = or_else (label_first in_loop v) (label_first in_loop b)
+label_first in_loop (loop_for l it b) = or_else (label_first in_loop it) (label_first true b)
+label_first in_loop (c_seq a b) = or_else (label_first in_loop a) (label_first in_loop b)
+label_first in_loop (c_ssa_let x a b) = or_else (label_first in_loop a) (label_first in_loop b)
+label_first in_loop (c_where x a b) = or_else (label_first in_loop a) (label_first in_loop b)
+label_first in_loop (destructure p sp v) = or_else (label_first in_loop p) (label_first in_loop v)
+label_first in_loop (method f at ps b) = label_first in_loop b
+label_first in_loop (lambda self at ps b) = label_first in_loop b
+label_first in_loop (label_jump q x) = some (bad_label q in_loop x)
+label_first in_loop other = none
+
 -- Whether a statement is a `module` block itself (#2353): at top level, so no error; `run` opens a `module`'s
 -- and a `baremodule`'s, and lowering refuses one it hasn't opened.
 abbrev pub top_module : Core → Bool
@@ -591,9 +623,9 @@ top_module module_block = true
 top_module other = false
 
 -- The statement's first syntax error: none for a `module` block at top level; its validation's (#405,
--- #1867, #2353); else desugaring's, `jl_first`'s.
+-- #1867, #2353); else desugaring's, `jl_first`'s; else a named jump's (#962, `label_first`).
 abbrev pub first_err : Core → Option Error
-first_err c = cond (top_module c) none (or_else (valid_first false c) (jl_first c))
+first_err c = cond (top_module c) none (or_else (valid_first false c) (or_else (jl_first c) (label_first false c)))
 
 -- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
 -- ---- Definitions (#656)
@@ -931,6 +963,7 @@ res known env h (next_outer x) st = elim (lookup (outside env) x) [
 res known env h the_elem st = (r_elem, st)
 res known env h kw_repeat st = (r_bad, st)
 res known env h (ffi_err k) st = (r_bad, st)
+res known env h (label_jump q x) st = (r_bad, st)
 res known env h module_block st = (r_bad, st)
 res known env h invalid st = (r_bad, st)
 res known env h c_bad st = (r_bad, st)
