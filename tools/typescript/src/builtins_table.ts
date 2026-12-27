@@ -21,7 +21,8 @@
  * - `flags`, comma-separated or `-`: `core` (Core's function, under `Core.Builtin`), `proc` (reads the
  *   process's definitions), `nofn` (no function value a program can read), `kw` (Base's function has
  *   methods that take keywords, `!isempty(Base.kwarg_decl(m))` for one of `methods(f)` in the reference
- *   Julia: a keyword call of it is refused, not a `MethodError`, #2559), `num` (Base's methods of it on a
+ *   Julia; also `push!` and `pop!`, whose `MethodError` would name a vector's type, #2060: a keyword call
+ *   of it is refused, not a `MethodError`, #2559), `num` (Base's methods of it on a
  *   `Number` go through promotion or `Number`'s generic fallbacks: an instance of a program's own number
  *   given to it is refused, #1070), and `fuzz` (eval's difftest driver calls it by name, in table order).
  *
