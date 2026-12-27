@@ -21,7 +21,8 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
 - `run::run_program(fuel, top)` runs a whole program through lowering, as Julia's `include` runs a
   file: each top-level statement in turn desugared, resolved with the globals that exist when it is
   reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
-  it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`), at a
+  it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`, its types
+  written as Main sees them then, eval's `seen::report_view`, #2844), at a
   lowering error (`LoweringError(e)`, with scope resolution's `Error`, for its text, #418; `lower_stmt`
   gives the `CodeInfo` or the error), or out of fuel. A statement's lowering warnings are `log` events
   in the trace, before it runs (`stmt_warns`, `logs_of`, #367), as Julia logs them when it lowers it.
