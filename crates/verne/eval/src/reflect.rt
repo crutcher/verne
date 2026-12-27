@@ -16,6 +16,9 @@ use base::print;
 use lexer::scan::same;
 use crate::define;
 use types::subtype::is_subtype;
+use types::grefute::{sub_closed, sub_open};
+use types::gsets::Verdict;
+use types::gstore::{put_g, GNode};
 use types::type_of::{lookup_type, type_kind, typeof_value};
 
 ghost { use Rattle.eval.specs.Reflect as rf };
@@ -78,7 +81,7 @@ fn isa_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
 {
     let h = match t {
         Value::Type(TyRef::TyA(h), _) => *h,
-        Value::Type(TyRef::TyG(_, _, _), _) => return Outcome::Thrown(Exception::Unsupported),
+        Value::Type(TyRef::TyG(g, _, _), _) => return isa_open(v, *g, ds),
         _ => return not_type(b"isa", t),
     };
     let before = ds.store.len();
@@ -127,17 +130,87 @@ fn typeassert_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
     }
 }
 
-/// `S <: T` (`rf.sub_of`).
-fn sub_of(a: &Value, c: &Value, ds: &Defs) -> Outcome
-    ensures { result ≡ (rf.sub_of a.now c.now ds.now).0 }
+/// What a decision of `a <: b` over the open store found, as `<:` answers (`rf.verdict_out`, #2044): `true`
+/// for `Yes`, `false` for `No`; refused where it can't tell.
+fn verdict_out(v: &Verdict) -> Outcome
+    ensures { result ≡ rf.verdict_out v.now }
+{
+    match v {
+        Verdict::Yes(_) => Outcome::Ok(Value::Bool(true)),
+        Verdict::No => Outcome::Ok(Value::Bool(false)),
+        Verdict::GaveUp => Outcome::Thrown(Exception::Refused(2040)),
+    }
+}
+
+/// `c <: b`, `c` a Stage A type and `b` an open one (`rf.closed_sub`, #2044): `grefute::sub_closed`'s verdict,
+/// as dispatch asks it of a call's type and a `where` signature, which keeps its promise.
+fn closed_sub(c: u32, b: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.closed_sub c b ds.old).0 }
+    ensures defs { ds.new ≡ (rf.closed_sub c b ds.old).1 }
+{
+    let v = sub_closed(&mut ds.store, &ds.decls, &ds.g, c, b);
+    ds.cache = new_cache();
+    verdict_out(&v)
+}
+
+/// `a <: b` with both sides open (`rf.open_sub`, #2044): `grefute::sub_open`'s verdict, which keeps its promise.
+fn open_sub(a: u32, b: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.open_sub a b ds.old).0 }
+    ensures defs { ds.new ≡ (rf.open_sub a b ds.old).1 }
+{
+    let v = sub_open(&mut ds.store, &ds.decls, &ds.g, a, b);
+    ds.cache = new_cache();
+    verdict_out(&v)
+}
+
+/// `a <: c`, `a` open and `c` a Stage A type (`rf.open_sub_closed`, #2044): `c`'s `Closed` node, then `open_sub`.
+fn open_sub_closed(a: u32, c: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.open_sub_closed a c ds.old).0 }
+    ensures defs { ds.new ≡ (rf.open_sub_closed a c ds.old).1 }
+{
+    // A new node of the open store, which dispatch reads: the cache holds for it no more.
+    let Some(h) = put_g(&mut ds.g, GNode::Closed(c)) else {
+        ds.cache = new_cache();
+        return Outcome::Thrown(Exception::Refused(2041));
+    };
+    ds.cache = new_cache();
+    open_sub(a, h, ds)
+}
+
+/// `isa(v, T)` for an open `T` at handle `b` (`rf.isa_open`, #2044): `v`'s type as a call looks it up, then
+/// `closed_sub`.
+fn isa_open(v: &Value, b: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_open v.now b ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_open v.now b ds.old).1 }
+{
+    let found = lookup_type(&mut ds.store, v);
+    ds.cache = new_cache();
+    let Some(k) = found else {
+        return Outcome::Thrown(Exception::Refused(2042));
+    };
+    if k >= 4294967296 {
+        return Outcome::Thrown(Exception::Refused(2042));
+    }
+    closed_sub(k as u32, b, ds)
+}
+
+/// `S <: T` (`rf.sub_of`): of two Stage A types, `is_subtype`; with an open one (#2044), the open store's
+/// decisions (`closed_sub`, `open_sub`, `open_sub_closed`); Julia's `TypeError` for a value that isn't a type.
+fn sub_of(a: &Value, c: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.sub_of a.now c.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.sub_of a.now c.now ds.old).1 }
 {
     match a {
         Value::Type(TyRef::TyA(x), _) => match c {
             Value::Type(TyRef::TyA(y), _) => Outcome::Ok(Value::Bool(is_subtype(&ds.store, &ds.decls, *x, *y))),
-            Value::Type(TyRef::TyG(_, _, _), _) => Outcome::Thrown(Exception::Unsupported),
+            Value::Type(TyRef::TyG(y, _, _), _) => closed_sub(*x, *y, ds),
             _ => not_type(b"<:", c),
         },
-        Value::Type(TyRef::TyG(_, _, _), _) => Outcome::Thrown(Exception::Unsupported),
+        Value::Type(TyRef::TyG(x, _, _), _) => match c {
+            Value::Type(TyRef::TyA(y), _) => open_sub_closed(*x, *y, ds),
+            Value::Type(TyRef::TyG(y, _, _), _) => open_sub(*x, *y, ds),
+            _ => not_type(b"<:", c),
+        },
         _ => not_type(b"<:", a),
     }
 }
