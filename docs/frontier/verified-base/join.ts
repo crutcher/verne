@@ -51,7 +51,8 @@ function obstacle(r: Record<string, string> | undefined): string {
     return undefined;
   };
   const note = r.note ?? "";
-  if (/^refused R1507/.test(worst) && new RegExp(`(nomethod|nofn|gaveup) ${r.name!.replace(/\W/g, "\\$&")}(;|$)`).test(note) && /^[A-Z]/.test(r.name!)) return "a constructor of a builtin type makes a new function";
+  if (/^refused R1507/.test(worst) && new RegExp(`(nomethod|nofn) ${r.name!.replace(/\W/g, "\\$&")}(;|$)`).test(note) && /^[A-Z]/.test(r.name!)) return "a constructor of a builtin type makes a new function";
+  if (/^refused R1507/.test(worst) && /^gaveup/.test(note)) return "the choice of a method gives up";
   const own = stops.filter((s) => s.startsWith(r.method + " "));
   if (/^unloaded/.test(worst)) {
     for (const s of [...own.filter((s) => !s.endsWith("thrown")), ...stops]) { const w = why(s); if (w) return w; }
@@ -73,7 +74,7 @@ function theorem(key: string): string {
   return old ? `${no}; ${old}` : no;
 }
 
-const head = ["key", "name", "call", "method", "today", "theorem", "melts", "definition", "obstacle", ...scenarios];
+const head = ["key", "name", "call", "method", "today", "theorem", "melts", "definition", "obstacle", "next", ...scenarios];
 const rows = calls.map((c) => {
   const m = ran.get("main")?.get(c.key!);
   const d = definition.get(c.key!);
@@ -81,7 +82,7 @@ const rows = calls.map((c) => {
   return [c.key!, c.name!, c.trial!, m?.method ?? "", m?.today ?? "", theorem(c.key!),
     w ? `${w.method === "other" ? `another method (${w.arguments}): ` : ""}${w.melts}` : "not tried",
     d ? (d.trial === "right" && d.edge === "right" ? "right" : `${d.trial}/${d.edge}`) : "?",
-    obstacle(m), ...scenarios.map((s) => { const r = ran.get(s)!.get(c.key!); return !r ? "?" : both(r) ? "right" : r.trial === "right" ? `edge ${r.edge}` : r.trial!; })];
+    obstacle(m), obstacle(ran.get("all")?.get(c.key!)), ...scenarios.map((s) => { const r = ran.get(s)!.get(c.key!); return !r ? "?" : both(r) ? "right" : r.trial === "right" ? `edge ${r.edge}` : r.trial!; })];
 });
 const args = process.argv.slice(2);
 const out = args[args.indexOf("--out") + 1];
@@ -97,5 +98,7 @@ console.log("our definition right:", count((r) => r[at("definition")] === "right
 console.log("a theorem for the trial call's method:", count((r) => r[at("theorem")]!.startsWith("yes")), "; tried and none:", count((r) => r[at("theorem")]!.startsWith("no:")), "; not tried:", count((r) => r[at("theorem")]!.startsWith("not")));
 console.log("melts, the trial call's method:", count((r) => /^yes/.test(r[at("melts")]!)), "; no:", count((r) => /^no:/.test(r[at("melts")]!)), "; another method:", count((r) => /^another/.test(r[at("melts")]!)));
 for (const s of scenarios) console.log(`right from source, ${s}:`, count((r) => r[at(s)] === "right"));
-console.log("first obstacles on main:");
-for (const [k, v] of tally("obstacle")) if (k) console.log(`  ${v}\t${k}`);
+for (const [n, t] of [["obstacle", "first obstacles on main"], ["next", "first obstacles with all six closed"]] as const) {
+  console.log(`${t}:`);
+  for (const [k, v] of tally(n)) if (k) console.log(`  ${v}\t${k}`);
+}

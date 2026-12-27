@@ -25,6 +25,7 @@ ctor lab ctor
 ints lab-ints bare
 throw lab-throw
 all lab-both where,splat,bare,ctor
+integers lab-ints where,splat,bare
 all-but-where lab-both splat,bare,ctor
 all-but-splat lab-both where,bare,ctor
 all-but-ctor lab-both where,splat,bare
