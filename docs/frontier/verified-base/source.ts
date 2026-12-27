@@ -5,15 +5,24 @@
  * prelude, one statement after the other; a statement that stops is left out and noted; then the call runs
  * with the stand-in off, on both evaluators, and is held against rc1.
  *
- *     bun docs/frontier/verified-base/source.ts --lab BINARY [--out FILE] [--key KEY ...] [--methods FILE]
+ *     bun docs/frontier/verified-base/source.ts --lab BINARY [--out FILE] [--key KEY ...] [--methods FILE] [--as FIX,FIX...]
+ *         [--answers FILE] [--trial]
  *
  * One function at a time: the functions below it that have a row of `builtins.tsv` stay stand-ins.
  * Columns: `today` (who answers the call on `main` as it is: source, stand-in, primitive, or the refusal), then for
  * the trial call `loads` (the statements that stop, as `place code`), `runs` (right, refused CODE, wrong, or
  * `unloaded` if the method itself doesn't load), and `edge`, the same for the edge call. BINARY is this
  * branch's `verne_unproved` (`crates/verne/eval/src/lab.rs`: the trace, the switch, the prelude from a file).
+ *
+ * `--as` asks what lies behind a gap of `main`, by a switch or a change of the text that closes it:
+ *   where   a method with static parameters may define a function of Base (`VERNE_LAB_FIX`)
+ *   splat   `Union{X...}` is written out
+ *   bare    `add_int(x, y)` becomes `Base.add_int(x, y)`
+ *   ctor    `Int8(x) = …` becomes `(::Type{Int8})(x) = …`
+ * `--answers` keeps rc1's answers in a file for the next run; `--trial` leaves the edge calls out.
+ * `throw` and the integer intrinsics are pull requests, so other binaries.
  */
-import { mkdirSync, readdirSync, readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -36,6 +45,19 @@ const unescape = (s: string): string => s.replace(/\\(u[0-9a-f]{1,4}|U[0-9a-f]{1
 
 export const stock = readdirSync(PRELUDE).filter((f) => f.endsWith(".jl")).sort().map((f) => readFileSync(join(PRELUDE, f), "utf8")).join("\n");
 
+const tuples = new Map<string, string>();
+let intrinsics: RegExp | undefined;
+const BUILT = "Int8|UInt8|Int16|UInt16|Int32|UInt32|Int64|UInt64|Int128|UInt128|Int|UInt|Bool|Char|Float16|Float32|Float64|String|Symbol|SubString|TypeVar|UnionAll|BigInt";
+
+/** A text of rc1 with some of `main`'s gaps written around. */
+export function rewritten(text: string, as: Set<string>): string {
+  let t = text;
+  if (as.has("splat")) t = t.replace(/(\w+)\.\.\.(?=[,}])/g, (all, n: string) => tuples.get(n) ?? all);
+  if (as.has("bare") && intrinsics) t = t.replace(intrinsics, "Base.$1");
+  if (as.has("ctor")) t = t.replace(new RegExp(`^(@inline\\s+|function\\s+)?(${BUILT})\\((?!::Type)`), "$1(::Type{$2})(");
+  return t;
+}
+
 /** rc1's side: the method of each call, and the methods and constants below it. */
 export function statements(file = ""): Statement[] {
   let text = "";
@@ -47,13 +69,17 @@ export function statements(file = ""): Statement[] {
     if (r.status !== 0) throw new Error(r.stderr);
     text = r.stdout;
   }
-  return tsv(text).map(([what, key, call, depth, at, mod, kind, sig, body]) => ({ what: what!, key: key!, call: call!, depth: Number(depth), at: at!, mod: mod!, kind: kind!, sig: sig!, text: unescape(body ?? "") }));
+  for (const l of tsv(text)) {
+    if (l[0] === "tuple") tuples.set(l[1]!, l[2]!);
+    if (l[0] === "intrinsics") intrinsics = new RegExp(`(?<![\\w.:])(${l[1]!.split(" ").filter((n) => /^\w+$/.test(n)).join("|")})(?=\\()`, "g");
+  }
+  return tsv(text).filter((l) => l[0] === "method" || l[0] === "name").map(([what, key, call, depth, at, mod, kind, sig, body]) => ({ what: what!, key: key!, call: call!, depth: Number(depth), at: at!, mod: mod!, kind: kind!, sig: sig!, text: unescape(body ?? "") }));
 }
 
 export class Lab {
   private dir = mkdtempSync(join(tmpdir(), "vbase-"));
   private names = new Map<string, boolean>();
-  constructor(readonly lab: string, readonly julia = juliaCommand()) {}
+  constructor(readonly lab: string, readonly as = new Set<string>(), readonly julia = juliaCommand()) {}
 
   program(c: Call, expr: string): string {
     const f = join(this.dir, "call.jl");
@@ -63,7 +89,7 @@ export class Lab {
   trace(root: string, file: string, prelude: string, off: string) {
     const p = join(this.dir, "prelude.jl");
     writeFileSync(p, prelude);
-    return trace(this.lab, root, file, { VERNE_LAB_PRELUDE: p, VERNE_LAB_RETIRE: off });
+    return trace(this.lab, root, file, { VERNE_LAB_PRELUDE: p, VERNE_LAB_RETIRE: off, VERNE_LAB_FIX: [...this.as].join(" ") });
   }
   /** How the prelude ends: "" if it runs to its end, else the code. */
   loads(prelude: string, off = ""): string {
@@ -82,7 +108,7 @@ export class Lab {
   /** The call `expr` with the stand-in off and `below` in the prelude, against Julia's run of it. */
   call(c: Call, expr: string, below: Statement[], j: Ran): Result {
     const own = below.at(-1);
-    const todo = below.filter((s) => s.text !== "" && !(s.what === "name" && this.knows(s.sig)) && !(s.what === "method" && stock.includes(s.text)));
+    const todo = below.map((s) => ({ ...s, text: rewritten(s.text, this.as) })).filter((s) => s.text !== "" && !(s.what === "name" && this.knows(s.sig)) && !(s.what === "method" && stock.includes(s.text)));
     const texts = [...new Map(todo.map((s) => [s.at, s])).values()];
     const stops: Stop[] = below.filter((s) => s.what === "name" && s.kind === "none" && !this.knows(s.at)).map((s) => ({ at: s.at, code: "missing", text: "", sig: s.at }));
     let prelude = [stock, ...texts.map((s) => s.text)].join("\n");
@@ -103,6 +129,9 @@ export class Lab {
     const [a, b] = got as [(typeof got)[0], (typeof got)[0]];
     const status = (e: string) => (e === "" ? 0 : 1);
     const v = judge(j, { status: status(a.t.err), out: a.t.out, err: a.t.err, ms: 0 });
+    // A name that rc1's Base has and Verne's doesn't: `verne` says `UndefVarError` where it should refuse.
+    const undef = a.t.err.match(/UndefVarError: `([^`]+)` not defined/);
+    if (v.verdict === "wrong" && undef && !j.err.includes(undef[0]!)) return { verdict: "undefined", code: undef[1]!, note: "", stops, own, used: [], loaded: texts.length };
     const used = a.t.steps.filter((s) => s.who !== "host").map((s) => `${s.who} ${s.name}`);
     if (a.t.out !== b.t.out || a.t.err !== b.t.err) return { verdict: "roots differ", code: "", note: "", stops, own, used, loaded: texts.length };
     const ran = a.t.steps.some((s) => s.who === "source" && (s.name === c.name || s.name.endsWith(`.${c.name}`)));
@@ -130,27 +159,40 @@ if (import.meta.main) {
   let out = "";
   let methods = "";
   let verbose = false;
+  let answers = "";
+  let trialOnly = false;
+  let as = new Set<string>();
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--lab") binary = args[++i]!;
     else if (args[i] === "--out") out = args[++i]!;
     else if (args[i] === "--methods") methods = args[++i]!;
     else if (args[i] === "--key") only.push(args[++i]!);
+    else if (args[i] === "--as") as = new Set(args[++i]!.split(",").filter((x) => x));
+    else if (args[i] === "--answers") answers = args[++i]!;
+    else if (args[i] === "--trial") trialOnly = true;
     else if (args[i] === "--verbose") verbose = true;
   }
-  const lab = new Lab(binary);
+  const lab = new Lab(binary, as);
   const all = statements(methods);
+  const kept: Record<string, Ran> = answers && existsSync(answers) ? JSON.parse(readFileSync(answers, "utf8")) : {};
+  const fresh = answers !== "" && Object.keys(kept).length === 0;
   const rows = [["key", "name", "method", "today", "today_edge", "helpers", "stops", "trial", "edge", "note"].join("\t")];
   for (const c of calls()) {
     if (only.length && !only.includes(c.key)) continue;
     const r = (["trial", "edge"] as const).map((which) => {
-      const j = run([...lab.julia, lab.program(c, c[which])]);
-      return { now: today(lab, c, c[which], j), res: lab.call(c, c[which], all.filter((s) => s.key === c.key && s.call === which), j) };
+      const id = `${c.key} ${which}`;
+      const j = kept[id] ?? run([...lab.julia, lab.program(c, c[which])]);
+      kept[id] = j;
+      if (trialOnly && which === "edge") return undefined;
+      return { now: as.size || trialOnly ? "" : today(lab, c, c[which], j), res: lab.call(c, c[which], all.filter((s) => s.key === c.key && s.call === which), j) };
     });
-    const [t, e] = r as [(typeof r)[0], (typeof r)[0]];
-    const show = (x: Result) => (x.own && x.stops.some((s) => s.at === x.own!.at) ? `unloaded ${x.stops.find((s) => s.at === x.own!.at)!.code}` : `${x.verdict}${x.code ? ` ${x.code}` : ""}`);
-    rows.push([c.key, c.name, t.res.own?.at ?? "-", t.now, e.now, String(Math.max(0, t.res.loaded - 1)), t.res.stops.map((s) => `${s.at} ${s.code}`).join(";"), show(t.res), show(e.res), t.res.used.slice(-3).join(";")].join("\t"));
+    const t = r[0]!;
+    const e = r[1];
+    const show = (x: Result | undefined) => !x ? "" : (x.own && x.stops.some((s) => s.at === x.own!.at) ? `unloaded ${x.stops.find((s) => s.at === x.own!.at)!.code}` : `${x.verdict}${x.code ? ` ${x.code}` : ""}`);
+    rows.push([c.key, c.name, t.res.own?.at ?? "-", t.now, e?.now ?? "", String(Math.max(0, t.res.loaded - 1)), t.res.stops.map((s) => `${s.at} ${s.code}`).join(";"), show(t.res), show(e?.res), t.res.used.slice(-3).join(";")].join("\t"));
     if (verbose) for (const s of t.res.stops) console.error(`${c.key}\t${s.code}\t${s.at}\t${s.text.split("\n")[0]}`);
     if (!out) console.log(rows.at(-1));
   }
+  if (fresh) writeFileSync(answers, JSON.stringify(kept));
   if (out) writeFileSync(out, rows.join("\n") + "\n");
 }

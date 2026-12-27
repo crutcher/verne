@@ -199,3 +199,11 @@ for l in eachline(ARGS[1])
         emit(f[1], call, 0, mm.method, seen)
     end
 end
+
+# Constants that hold a tuple of types, for the text rewrite `splat`; and the intrinsics, for `bare`.
+for s in sort!(names(Base; all = true))
+    isdefined(Base, s) || continue
+    v = getglobal(Base, s)
+    v isa Tuple && !isempty(v) && all(t -> t isa Type, v) && println("tuple\t", s, "\t", join(v, ", "))
+end
+println("intrinsics\t", join(sort!([string(s) for s in names(Core.Intrinsics; all = true) if getglobal(Core.Intrinsics, s) isa Core.IntrinsicFunction]), " "))
