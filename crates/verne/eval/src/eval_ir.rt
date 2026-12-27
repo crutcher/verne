@@ -1118,15 +1118,15 @@ fn define_import(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m:
 }
 
 /// A method of the function whose type is `Nominal(dl)` on the argument types `vs` (`spec.define_fn`, #2064):
-/// a builtin's function, once Base is sealed, takes one only where `opens` names it and the first argument
-/// is the program's own type; else it stops with `e`.
+/// a builtin's function, once Base is sealed, takes one only where `may_extend` allows it (#2082); else it
+/// stops with `e`.
 fn define_fn(e: Exception, dl: u32, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.define_fn e dl vs.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_fn e dl vs.now b va m.old).1 }
 {
     // Base's own source (#2065) defines any method of a builtin's function while it runs.
     if crate::builtins::op_decl(dl) & crate::process::sealed(&m.process.defs) {
-        let base_fn = opens_decl(dl) & owned_arg(&m.process.defs.store, &m.process.defs.decls, vs);
+        let base_fn = may_extend(&m.process.defs.store, &m.process.defs.decls, dl, vs, va);
         if !(base_fn | (sorter_decl(dl) & sorts_own(&m.process.defs.store, vs))) {
             return Stepped::Fail(e);
         }
@@ -1169,6 +1169,21 @@ fn opens(n: &[u8]) -> bool
         | same(n, b"setindex!")
 }
 
+/// Whether a program may add a method to Base's function `n` on its own types alone (`spec.fresh`, #2082).
+fn fresh(n: &[u8]) -> bool
+    ensures { result ≡ spec.fresh n.now }
+{
+    same(n, b"<") | same(n, b"<=") | same(n, b">") | same(n, b">=") | same(n, b"isless") | same(n, b"+")
+        | same(n, b"-") | same(n, b"*") | same(n, b"ncodeunits")
+}
+
+/// Whether rc1 has no method of Base's `n` for a program's types under `Any` alone (`spec.closed`, #2082).
+fn closed(n: &[u8]) -> bool
+    ensures { result ≡ spec.closed n.now }
+{
+    same(n, b"isless") | same(n, b"-") | same(n, b"ncodeunits")
+}
+
 /// Whether declaration `d` is one the program made (`spec.program_decl`, #2064): a test by name, as
 /// `is_intrinsic_decl` is, so that no goal holds a number that moves with `OPS`.
 fn program_decl(d: u64) -> bool
@@ -1193,7 +1208,7 @@ fn may_take(g: &[u8], xs: &[Value]) -> bool
     ensures { result ≡ spec.may_take g.now xs.now }
 {
     match xs.split_first() {
-        Some((x, _)) => program_value(x) && opens(g),
+        Some((x, _)) => program_value(x) && (opens(g) | fresh(g)),
         None => false,
     }
 }
@@ -1282,6 +1297,114 @@ fn sorts_own(store: &[Node], vs: &[Value]) -> bool
         Node::Nominal(t) => program_decl(*t as u64),
         _ => false,
     }
+}
+
+/// Whether a value is an instance of the program's type under its own abstract types (`spec.owned_value`, #2082).
+fn owned_value(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.owned_value ds.now v.now }
+{
+    match v {
+        Value::Instance(d, _, _) => owned_from(ds.len(), ds, *d as u64),
+        Value::Ref(d, _, _) => owned_from(ds.len(), ds, *d as u64),
+        _ => false,
+    }
+}
+
+/// Whether each value is one (`spec.all_owned`, #2082).
+fn all_owned(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.all_owned ds.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if !owned_value(ds, &vs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A builtin's `MethodError` for `g` on `xs`, from its call of `n`, that no program's method matched
+/// (`spec.unmatched`, #2082): refused where rc1's generic methods may have met one.
+fn unmatched(n: &[u8], g: Vec<u8>, xs: Vec<Value>, ds: &[Decl]) -> Exception
+    ensures { result ≡ spec.unmatched n.now g xs ds.now }
+{
+    if fresh(&g) && !(same(n, &g) && closed(&g) && all_owned(ds, &xs)) {
+        Exception::Refused(1512)
+    } else {
+        Exception::MethodError(g, xs)
+    }
+}
+
+/// A builtin's inner call that met a program's method on `xs` (`spec.met`, #2082): deferred where the first
+/// is the program's under `Any`, else refused.
+fn met(ds: &[Decl], xs: &[Value]) -> Exception
+    ensures { result ≡ spec.met ds.now xs.now }
+{
+    match xs.split_first() {
+        Some((x, _)) => {
+            if owned_value(ds, x) { Exception::Refused(1507) } else { Exception::Refused(1512) }
+        }
+        None => Exception::Refused(1512),
+    }
+}
+
+/// Whether a value read as an argument type is the program's own type (`spec.program_type`, #2082).
+fn program_type(store: &[Node], ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.program_type store.now ds.now v.now }
+{
+    let h = match v {
+        Value::Type(TyRef::TyA(h), _) => *h as usize,
+        _ => return false,
+    };
+    if h >= store.len() {
+        return false;
+    }
+    match &store[h] {
+        Node::Nominal(t) => program_decl(*t as u64) & !crate::named_tuples::is_named(ds, *t),
+        _ => false,
+    }
+}
+
+/// Whether each value is one (`spec.all_typed`, #2082).
+fn all_typed(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.all_typed store.now ds.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if !program_type(store, ds, &vs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether a method's argument types are at least one, each the program's (`spec.owned_sig`, #2082).
+fn owned_sig(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.owned_sig store.now ds.now vs.now }
+{
+    match vs.split_first() {
+        Some((v, rest)) => program_type(store, ds, v) && all_typed(store, ds, rest),
+        None => false,
+    }
+}
+
+/// Whether a builtin's function, by its declaration, is one `fresh` names (`spec.fresh_decl`, #2082).
+fn fresh_decl(dl: u32) -> bool
+    ensures { result ≡ spec.fresh_decl dl }
+{
+    match crate::builtins::builtin_of(&Value::Function(dl, Vec::new())) {
+        Some(n) => fresh(&n),
+        None => false,
+    }
+}
+
+/// Whether a program may add this method to the builtin's function `dl` (`spec.may_extend`, #2082).
+fn may_extend(store: &[Node], ds: &[Decl], dl: u32, vs: &[Value], va: bool) -> bool
+    ensures { result ≡ spec.may_extend store.now ds.now dl vs.now va }
+{
+    (opens_decl(dl) && owned_arg(store, ds, vs)) || ((opens_decl(dl) || fresh_decl(dl)) && !va && owned_sig(store, ds, vs))
 }
 
 /// A method whose callee's type is the first value (`spec.define_typed`, #1578): a closure's.
@@ -2088,10 +2211,11 @@ fn probe(fv: &Value, xs: &[Value], m: &mut Machine) -> Option<Dispatched>
     dispatch_through(&mut m.process.defs, m.world, ct as u32)
 }
 
-/// A builtin's error, refused where it went past a method of the program's (`spec.hidden`, #2064).
-fn hidden(e: Exception, m: &mut Machine) -> SValued
-    ensures { result ≡ (spec.hidden e m.old).0 }
-    ensures { m.new ≡ (spec.hidden e m.old).1 }
+/// A builtin's error from its call of `n`, refused where it went past a method of the program's
+/// (`spec.hidden`, #2064).
+fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.hidden n.now e m.old).0 }
+    ensures { m.new ≡ (spec.hidden n.now e m.old).1 }
 {
     let (g, xs) = match e {
         Exception::MethodError(g, xs) => (g, xs),
@@ -2104,10 +2228,10 @@ fn hidden(e: Exception, m: &mut Machine) -> SValued
         return SValued::Fail(Exception::MethodError(g, xs))
     };
     match probe(&fv, &xs, m) {
-        Some(Dispatched::NoMethod) => SValued::Fail(Exception::MethodError(g, xs)),
+        Some(Dispatched::NoMethod) => SValued::Fail(unmatched(n, g, xs, &m.process.defs.decls)),
         // rc1's generic method calls the program's: deferred to Base's source (#2065, `defers`).
-        Some(_) => SValued::Fail(Exception::Refused(1507)),
-        None => SValued::Fail(Exception::MethodError(g, xs)),
+        Some(_) => SValued::Fail(met(&m.process.defs.decls, &xs)),
+        None => SValued::Fail(unmatched(n, g, xs, &m.process.defs.decls)),
     }
 }
 
@@ -2149,7 +2273,7 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeInfo
 {
     match invoke(n, vs, m) {
         Valued::Done(v) => SValued::Done(Called::Ready(v)),
-        Valued::Fail(e) => match hidden(e, m) {
+        Valued::Fail(e) => match hidden(n, e, m) {
             SValued::Fail(x) => {
                 if defers(&x) { deferred(n, vs, x, m, bodies) } else { SValued::Fail(x) }
             }
