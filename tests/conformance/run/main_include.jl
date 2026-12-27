@@ -15,3 +15,7 @@ println(M.include, " ", M.include === Base.IncludeInto(M))
 baremodule B
 end
 println(isdefined(B, :include))
+# rc1 shows an `IncludeInto` that isn't its module's own `include` as a struct (`show.jl:3557`): Base's
+# `include` is a function, and Core binds none (`test/show.jl:3599`).
+println(repr(Base.IncludeInto(Base)), " ", Base.IncludeInto(Core), " ", (Base.IncludeInto(Base), 1))
+println(string(Base.IncludeInto(Core)), " ", Base.IncludeInto(Main), " ", repr(Base.IncludeInto(M)))
