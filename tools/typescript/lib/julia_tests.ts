@@ -13,8 +13,10 @@
  *
  * The setup of a test is picked frame by frame, from the body that holds the test out to the file:
  * - in each body, the statements before the test (and after it, in a loop's body, as the next turn sees
- *   them) that define a name the test needs, or change one in place (`push!(v, 1)`, the first argument of
- *   a `!` function, or of a call made for its effect, `write(io, x)`), or add a method that mentions one
+ *   them) that define a name the test needs (`@enum T a b` defines `T`, `a` and `b`), or change one in
+ *   place (`push!(v, 1)`, the first argument of a `!` function, or of a call made for its effect,
+ *   `write(io, x)`; a change through Base's or Core's properties, `pop!(Base.Experimental._hint_handlers[k])`,
+ *   is to that path, which only a test that reads it needs, not to Base), or add a method that mentions one
  *   to a function the file doesn't define (`Base.isless(a::T, b::T) = …`), or that break or continue a
  *   loop; a picked statement's names are needed in turn, until nothing more is picked;
  * - each enclosing `for`, `while`, `let`, `if` and call with a `do` block (`setprecision(53) do`) is kept

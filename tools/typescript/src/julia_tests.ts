@@ -270,8 +270,10 @@ function exportsOf(packages: string[]): Exports {
     const kept = join(cache, createHash("sha256").update(identity).update("\0").update(script).update("\0").update(p).digest("hex"));
     if (!existsSync(kept)) {
       const done = Bun.spawnSync(capped(juliaCommand(EXPORTS, p), 300), { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
-      if (done.exitCode !== 0) console.error(`exports: ${p} doesn't load; its \`using\` lines are kept`);
-      writeFileSync(kept, done.exitCode === 0 ? `ok\n${done.stdout.toString()}` : "failed\n");
+      // Exit 3: a path that names no package (`Main.M`, `import Base.copy`), not a package that doesn't
+      // load; its lines are kept too, without a word.
+      if (done.exitCode !== 0 && done.exitCode !== 3) console.error(`exports: ${p} doesn't load; its \`using\` lines are kept`);
+      writeFileSync(kept, done.exitCode === 0 ? `ok\n${done.stdout.toString()}` : done.exitCode === 3 ? "not a module\n" : "failed\n");
     }
     const [status, ...names] = readFileSync(kept, "utf8").split("\n");
     if (status === "ok") out.set(p, new Set(names.filter((n) => n !== "")));
