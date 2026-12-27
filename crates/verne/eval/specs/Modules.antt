@@ -4,20 +4,24 @@
 -- them, and on the modules the program made (#2353, `Process.modules`; the tree evaluator makes none). Below `Reflect.antt`, whose `run_builtin_at` runs them; `Eval.antt` and `EvalIr.antt` pass on
 -- the readers they used to hold (`base_name`, `core_name`).
 from Prim.Native.Nat use ℕ
-from native.Bool use eqb
-from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
+from native.Bool use eqb, ltb
+from RattleGenerated.Prelude use Result, Ok, Err, length
+use Rattle.eval.specs.Process as pr
+from native.List use get_elem?
+from Prim.Native.Nat use suc, zero, ◌^◌, ◌-◌
+from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, refused, undef_var_error, main_scope, declared_scope, module_scope, Exception, error_exception, typ, ty_a, float, nothing,
-    main_module, base_module, core_module, module_v, symbol, bool, tuple, of_list, type_error_in
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, refused, undef_var_error, main_scope, declared_scope, module_scope, implicit_scope, Exception, error_exception, typ, ty_a, float, nothing,
+    main_module, base_module, core_module, module_v, symbol, bool, tuple, of_list, type_error_in, function
 from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.BaseNames use is_base_export, is_core_export
 from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, assigned, declared, typed, find, held, is_imported, unbound_error, type_held,
-    UserModule, user_at
+    UserModule, user_at, Space, public_flag, has_index, Process
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Ops as ops
 use Rattle.eval.specs.Params as pm
@@ -150,17 +154,88 @@ bare_read n gs = elim (find n gs) [
   | none ↦ bare_unbound n
 ]
 
--- A user module's global `n`, read as Main's are (`main_read`): a module made by `module` sees Base's
--- names, by its implicit `using Base`, as Main does; a `baremodule`, Core's (`bare_read`, #2353).
-abbrev pub user_read : UserModule → List ℕ → List Global → Outcome
-user_read m n bg = in_module (UserModule.shown m) (cond (UserModule.bare m) (bare_read n (UserModule.globals m)) (main_read n (UserModule.globals m) bg))
+-- ---- What a module sees through `using` (#2354, layer 2)
+
+-- What user module `m` offers module `c` for `n`: 0 nothing (`c` doesn't use `m`, or `m` doesn't export
+-- `n`), 1 its own binding, 2 an export it binds nothing for.
+abbrev pub offer : List ℕ → ℕ → UserModule → ℕ
+offer n c m = cond (has_index c (Space.users (UserModule.space m)) && eqb (public_flag n (Space.publics (UserModule.space m))) 2)
+  (elim (find n (UserModule.globals m)) [ | some k ↦ 1 | none ↦ 2 ]) 0
+
+-- The module at place `j` of the user modules, after `a`: the place of the first that offers its binding,
+-- how many do (2 for two or more), and whether any exports `n` binding nothing.
+abbrev pub offer_step : List ℕ → ℕ → ℕ × ℕ × Bool → ℕ → UserModule → ℕ × ℕ × Bool
+offer_step n c a j m = cond (eqb (offer n c m) 1) (cond (eqb a.1 0) (j, 1, a.2) (a.0, 2, a.2))
+  (a.0, a.1, cond (eqb (offer n c m) 2) true a.2)
+
+abbrev pub offers_go : List ℕ → ℕ → ℕ × ℕ × Bool → ℕ → List UserModule → ℕ × ℕ × Bool
+offers_go n c a j [] = a
+offers_go n c a j (m ∷ ms) = offers_go n c (offer_step n c a j m) (suc j) ms
+
+-- What the user modules `us` offer module `c` for `n` (`offer_step` over them in order): 1.14's implicit
+-- resolution through `c`'s usings, which each module here keeps as its users.
+abbrev pub offers : List ℕ → ℕ → List UserModule → ℕ × ℕ × Bool
+offers n c us = offers_go n c (0, 0, false) 0 us
+
+-- The own binding of `n` of the user module at place `j`, read in a module that prints as `s`: its value, or
+-- rc1's `UndefVarError` with no hint for a binding that holds none.
+abbrev pub offered : List ℕ → List UserModule → ℕ → List ℕ → Outcome
+offered n us j s = elim (get_elem? us j) [
+  | some m ↦ elim (find n (UserModule.globals m)) [
+      | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown (undef_var_error n (implicit_scope s 0)) ]
+      | none ↦ thrown (refused 4105)
+    ]
+  | none ↦ thrown (refused 4105)
+]
+
+-- Whether what a module sees with no `using` has `n` too: Base's exports, or Core's in a `baremodule`.
+abbrev pub sees_too : Bool → List ℕ → Bool
+sees_too bare n = cond bare (is_core_export n) (is_base_export n)
+
+-- A name two modules give different bindings for, read in a module that prints as `s`: rc1's
+-- `UndefVarError` with the ambiguity hint, and then Base's when Base has the name. A `baremodule`'s is
+-- refused.
+abbrev pub ambiguous : Bool → List ℕ → List ℕ → List Global → Outcome
+ambiguous bare n s bg = cond bare (thrown (refused 4106))
+  (cond (base_lacks bg n) (thrown (undef_var_error n (implicit_scope s 1))) (thrown (undef_var_error n (implicit_scope s 2))))
+
+-- A name module `c` binds nothing for, read through the modules it uses (1.14's implicit resolution, on each
+-- read): `fb`, what it sees with none, when no module offers it; the one module's binding when one does and
+-- what it sees with none doesn't export the name; else an ambiguity. An export that binds nothing, which
+-- 1.14 resolves through that module's own usings, is refused. Base's own bindings are `bg`.
+abbrev pub used_read : List ℕ → ℕ → List UserModule → List Global → Bool → List ℕ → Outcome → Outcome
+used_read n c us bg bare s fb = cond (offers n c us).2 (thrown (refused 4105))
+  (cond (eqb (offers n c us).1 0) fb
+    (cond (eqb (offers n c us).1 1 && not (sees_too bare n)) (offered n us (offers n c us).0 s) (ambiguous bare n s bg)))
+
+-- Main's or a `module`'s global `n`, module `c` printed as `s` with bindings `gs`: its own binding
+-- (`main_read`), else through the modules it uses, else Base's, its own bindings being `bg` (#2065).
+abbrev pub seen_read : List ℕ → ℕ → List Global → List UserModule → List Global → List ℕ → Outcome
+seen_read n c gs us bg s = elim (find n gs) [ | some k ↦ main_read n gs bg | none ↦ used_read n c us bg false s (main_read n gs bg) ]
+
+-- A `baremodule`'s, alike, with Core's exports in place of Base's (`bare_read`).
+abbrev pub bare_seen_read : List ℕ → ℕ → List Global → List UserModule → List ℕ → Outcome
+bare_seen_read n c gs us s = elim (find n gs) [ | some k ↦ bare_read n gs | none ↦ used_read n c us [] true s (bare_read n gs) ]
+
+-- Whether module `c`, its bindings being `gs`, binds nothing for `n` that a module it uses offers or
+-- exports: `isdefined`, `isconst` and an assignment through the module are refused for it.
+unfoldable pub via_using : List ℕ → ℕ → List Global → List UserModule → Bool
+via_using n c gs us = elim (find n gs) [ | some k ↦ false | none ↦ not (eqb (offers n c us).1 0) || (offers n c us).2 ]
+
+-- User module `k`'s global `n`, read as Main's are (`seen_read`): a module made by `module` sees Base's
+-- names, by its implicit `using Base`, as Main does; a `baremodule`, Core's (`bare_seen_read`, #2353); and
+-- each, the modules it uses (#2354), `us` being all the user modules and `bg` Base's own bindings.
+abbrev pub user_read : ℕ → UserModule → List ℕ → List UserModule → List Global → Outcome
+user_read k m n us bg = in_module (UserModule.shown m)
+  (cond (UserModule.bare m) (bare_seen_read n k (UserModule.globals m) us (UserModule.shown m))
+    (seen_read n k (UserModule.globals m) us bg (UserModule.shown m)))
 
 -- Module `k`'s global `n` (`getglobal(M, :n)`, and `M.n`), Main's bindings being `gs`, the user modules
--- `us` and Base's own bindings `bg` (#2065): Main's by `main_read`, Base's by `base_read` (`known`),
+-- `us` and Base's own bindings `bg` (#2065): Main's by `seen_read`, Base's by `base_read` (`known`),
 -- Core's by `core_get`, a user module's by `user_read`; an index that names none is refused.
 abbrev pub module_get : ℕ → List ℕ → List Global → List UserModule → List Global → Outcome
-module_get k n gs us bg = cond (eqb k 0) (main_read n gs bg) (cond (eqb k 1) (known (base_read bg n)) (cond (eqb k 2) (core_get n)
-  (elim (user_at k us) [ | some m ↦ user_read m n bg | none ↦ thrown (refused 4004) ])))
+module_get k n gs us bg = cond (eqb k 0) (seen_read n 0 gs us bg (bytes "Main")) (cond (eqb k 1) (known (base_read bg n)) (cond (eqb k 2) (core_get n)
+  (elim (user_at k us) [ | some m ↦ user_read k m n us bg | none ↦ thrown (refused 4004) ])))
 
 -- Whether a read of Main's name found a value: an `UndefVarError` is none; a refusal stays one.
 abbrev pub defined_of : Outcome → Outcome
@@ -191,8 +266,12 @@ bare_defined n gs = elim (find n gs) [
 -- `isdefined(M, :n)` for module `k`: Main's by `main_defined`, a user module's alike on its bindings;
 -- Base's and Core's names Verne holds are defined, and the rest refused.
 abbrev pub module_defined : ℕ → List ℕ → List Global → List UserModule → List Global → Outcome
-module_defined k n gs us bg = cond (eqb k 0) (main_defined n gs bg)
-  (elim (user_at k us) [ | some m ↦ cond (UserModule.bare m) (bare_defined n (UserModule.globals m)) (main_defined n (UserModule.globals m) bg) | none ↦ sure (module_get k n gs us bg) ])
+module_defined k n gs us bg = cond (eqb k 0) (cond (via_using n 0 gs us) (thrown (refused 4107)) (main_defined n gs bg))
+  (elim (user_at k us) [
+    | some m ↦ cond (via_using n k (UserModule.globals m) us) (thrown (refused 4107))
+        (cond (UserModule.bare m) (bare_defined n (UserModule.globals m)) (main_defined n (UserModule.globals m) bg))
+    | none ↦ sure (module_get k n gs us bg)
+  ])
 
 -- `isconst` of a binding of Main: a constant is, an assigned, declared or typed global isn't, and an
 -- imported one is Base's binding, which is a constant for every name Verne holds of Base's
@@ -215,8 +294,12 @@ bare_const n gs = elim (find n gs) [ | some k ↦ kind_const n k [] | none ↦ d
 -- `isconst(M, :n)` for module `k`: Main's by `main_const`, a user module's alike on its bindings; Base's
 -- and Core's names Verne holds are all constants, and the rest refused.
 abbrev pub module_const : ℕ → List ℕ → List Global → List UserModule → List Global → Outcome
-module_const k n gs us bg = cond (eqb k 0) (main_const n gs bg)
-  (elim (user_at k us) [ | some m ↦ cond (UserModule.bare m) (bare_const n (UserModule.globals m)) (main_const n (UserModule.globals m) bg) | none ↦ sure (module_get k n gs us bg) ])
+module_const k n gs us bg = cond (eqb k 0) (cond (via_using n 0 gs us) (thrown (refused 4107)) (main_const n gs bg))
+  (elim (user_at k us) [
+    | some m ↦ cond (via_using n k (UserModule.globals m) us) (thrown (refused 4107))
+        (cond (UserModule.bare m) (bare_const n (UserModule.globals m)) (main_const n (UserModule.globals m) bg))
+    | none ↦ sure (module_get k n gs us bg)
+  ])
 
 -- ---- The builtins
 
@@ -380,8 +463,11 @@ binding_blocks nm n gs = elim (find n gs) [ | some k ↦ kind_blocks nm n k | no
 -- `binding_blocks` (#2353). Base's and Core's are refused: their errors depend on which of them owns the
 -- binding (`Base.Main = 1` is an import's error, `Core.Core = 1` a constant's), which Verne doesn't hold.
 abbrev pub module_blocks : ℕ → List ℕ → List Global → List UserModule → Option Exception
-module_blocks k n gs us = cond (eqb k 0) (binding_blocks (bytes "Main") n gs)
-  (elim (user_at k us) [ | some m ↦ binding_blocks (UserModule.name m) n (UserModule.globals m) | none ↦ some (refused 4007) ])
+module_blocks k n gs us = cond (eqb k 0) (cond (via_using n 0 gs us) (some (refused 4107)) (binding_blocks (bytes "Main") n gs))
+  (elim (user_at k us) [
+    | some m ↦ cond (via_using n k (UserModule.globals m) us) (some (refused 4107)) (binding_blocks (UserModule.name m) n (UserModule.globals m))
+    | none ↦ some (refused 4007)
+  ])
 
 -- Why a statement `n = v` in user module `nm` can't assign binding `k` of `n` (#2353), if it can't: as
 -- through the module (`kind_blocks`), but a typed global is refused (a user module holds none until
@@ -458,3 +544,113 @@ module_call k vs gs us bg =
     (cond (ops.is_fullname k) (about 2 vs us)
     (cond (ops.is_setglobal k) (setglobal_m vs gs us)
     (cond (ops.is_setproperty k) (setproperty_m vs gs us) (thrown (refused 4029)))))))))))
+
+-- ---- `using` run (#2354, layer 2)
+
+-- Module `k`'s parent, for a relative path's dots: a user module's own; Main's, and any other's, Main.
+abbrev pub parent_of : ℕ → List UserModule → ℕ
+parent_of k us = elim (user_at k us) [ | some m ↦ UserModule.parent m | none ↦ 0 ]
+
+-- `d` parents up from module `k`.
+abbrev pub up : ℕ → ℕ → List UserModule → ℕ
+up zero k us = k
+up (suc d) k us = up d (parent_of k us) us
+
+-- `invalid using path: "n" does not name a module` (Base's `error`, `eval_import_path`).
+abbrev pub not_module : List ℕ → Exception
+not_module n = error_exception ((bytes "invalid using path: \"" ++ n) ++ bytes "\" does not name a module")
+
+-- The module a path with no dots starts at, from its first name `n`: Core, Base, Main, or a package's
+-- (`Process.package_module`; one Verne doesn't load is refused, as is an index a module value can't hold).
+abbrev pub root_of : List ℕ → Process → Result ℕ Exception
+root_of n p = cond (same n (bytes "Core")) (Ok 2) (cond (same n (bytes "Base")) (Ok 1) (cond (same n (bytes "Main")) (Ok 0)
+  (elim (pr.package_module p n) [ | some k ↦ cond (ltb k (2 ^ 32)) (Ok k) (Err (refused 4101)) | none ↦ Err (refused 4101) ])))
+
+-- The module index a value names, if it is a module.
+abbrev pub module_index : Value → Option ℕ
+module_index (module_v k s) = some k
+module_index other = none
+
+-- A path's step from module `k` to its global `n` (`module_get`), which must be a module: else rc1's error,
+-- or a refusal for what Base or Core gives, whose modules Verne doesn't hold (`Base.Iterators`).
+abbrev pub step_of : ℕ → List ℕ → Process → Result ℕ Exception
+step_of k n p = elim (module_get k n (Process.globals p) (Process.modules p) (Process.base_globals p)) [
+  | ok v ↦ elim (module_index v) [ | some j ↦ Ok j | none ↦ Err (not_module n) ]
+  | thrown e ↦ Err (cond (eqb k 1 || eqb k 2) (refused 4102) e)
+]
+
+-- The module that names `ns` reach from module `k`, one step each.
+abbrev pub walk : ℕ → List (List ℕ) → Process → Result ℕ Exception
+walk k [] p = Ok k
+walk k (n ∷ ns) p = elim (step_of k n p) [ | Ok j ↦ walk j ns p | Err e ↦ Err e ]
+
+-- The module a path of `d` dots and then names `ns` reaches, run in process `p`: from its root with no dots,
+-- else from the current module, a parent up for each dot past the first.
+abbrev pub path_module : ℕ → List (List ℕ) → Process → Result ℕ Exception
+path_module zero [] p = Err (refused 4101)
+path_module zero (n ∷ ns) p = elim (root_of n p) [ | Ok k ↦ walk k ns p | Err e ↦ Err e ]
+path_module (suc d) ns p = walk (up d (Process.current p) (Process.modules p)) ns p
+
+-- Whether a value is a type or a function, which rc1 prints by its bare name once Main sees it by that name
+-- (`show_type_name`, `typeof(f)`), where Verne prints its module's name.
+abbrev pub names_type : Value → Bool
+names_type (typ t s) = true
+names_type (function d s) = true
+names_type other = false
+
+-- Whether a module's export `e`, its bindings being `gs`, would print otherwise once Main uses the module:
+-- an exported name bound to a type or a function, or to nothing of its own.
+abbrev pub shown_export : List Global → List ℕ × Bool → Bool
+shown_export gs e = cond e.1 (elim (find e.0 gs) [ | some k ↦ elim (held k) [ | some v ↦ names_type v | none ↦ false ] | none ↦ true ]) false
+
+abbrev pub shown_any : List Global → List (List ℕ × Bool) → Bool
+shown_any gs [] = false
+shown_any gs (e ∷ es) = cond (shown_export gs e) true (shown_any gs es)
+
+-- Whether module `k`'s exports would print otherwise once Main uses it (`shown_export`).
+abbrev pub main_shows : ℕ → List UserModule → Bool
+main_shows k us = elim (user_at k us) [ | some m ↦ shown_any (UserModule.globals m) (Space.publics (UserModule.space m)) | none ↦ false ]
+
+-- A path's last name, the name `using` binds its module to.
+abbrev pub last_name : List (List ℕ) → Option (List ℕ)
+last_name ns = cond (eqb (length ns) 0) none (get_elem? ns (length ns - 1))
+
+-- Whether a binding's value is module `k`.
+abbrev pub value_is_module : ℕ → Value → Bool
+value_is_module k (module_v j s) = eqb j k
+value_is_module k other = false
+
+abbrev pub module_is : ℕ → Option Value → Bool
+module_is k (some v) = value_is_module k v
+module_is k none = false
+
+-- `using` binds the module's own name `n` in the current module, as 1.14's `using A` imports `A`
+-- (`jl_module_using` after `import A`): a user module's, bound as a constant where the name is unbound,
+-- nothing where it is that module already. Another binding of the name (rc1 warns and goes on) is refused.
+abbrev pub bind_used : ℕ → Option (List ℕ) → Process → Option Exception × Process
+bind_used k none p = (none, p)
+bind_used k (some n) p = cond (ltb k 3) (none, p) (elim (pr.cur_find n p) [
+  | none ↦ (none, pr.cur_define_const n (module_v k (pr.module_shown k p)) p)
+  | some b ↦ cond (module_is k (held b)) (none, p) (some (refused 4108), p)
+])
+
+-- `using` of module `k`, reached by the path names `ns`, in the current module: its name bound
+-- (`bind_used`), then the module used (`Process.add_using`). Refused: Main used by a user module, whose
+-- exports aren't read for it yet; and a module Main uses whose exports would print by their bare names
+-- (`main_shows`), until printing asks what Main sees.
+abbrev pub use_module : ℕ → List (List ℕ) → Process → Option Exception × Process
+use_module k ns p = cond (eqb k 0 && not (eqb (Process.current p) 0)) (some (refused 4103), p)
+  (cond (eqb (Process.current p) 0 && main_shows k (Process.modules p)) (some (refused 4104), p)
+    (elim (bind_used k (last_name ns) p).0 [
+      | some e ↦ (some e, p)
+      | none ↦ (none, pr.add_using k (bind_used k (last_name ns) p).1)
+    ]))
+
+-- `using` of paths `qs` in turn (JuliaLowering's `eval_using`, one path at a time), stopping at the first
+-- error, with the modules before it used.
+abbrev pub use_paths : List (ℕ × List (List ℕ)) → Process → Option Exception × Process
+use_paths [] p = (none, p)
+use_paths (q ∷ qs) p = elim (path_module q.0 q.1 p) [
+  | Ok k ↦ elim (use_module k q.1 p).0 [ | some e ↦ (some e, (use_module k q.1 p).1) | none ↦ use_paths qs (use_module k q.1 p).1 ]
+  | Err e ↦ (some e, p)
+]
