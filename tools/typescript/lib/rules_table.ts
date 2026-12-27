@@ -575,7 +575,7 @@ println((f(Float64), f(Int)))`,
 \`Float64\` fits the first two methods, and \`Int\` fits all three. The method for any type also takes types such as
 \`Vector\`, which aren't a \`DataType\`. Julia's tests fix both halves
 ([specificity](julia:test/specificity.jl#L332)).`,
-        refused: { liftedBy: [1503] },
+        refused: { code: "R1580", liftedBy: [1503] },
       },
       {
         slug: "alias_zero_length",
