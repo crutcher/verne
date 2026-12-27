@@ -31,6 +31,8 @@ rc2 prints `true false` and `true true`; with `--depwarn=error`, and by the rule
 
 ## How a difference is counted
 
+*These were the first tests. Stricter ones replaced them, see "Corrected after an independent check".*
+
 A program that differs in any answer is wrong, unless each of its differences passes a test against rc2 itself:
 
 - **For 2:** the question is about an older world `w`, and a constant of that name is defined after `w`. The rule's answer is then the one that
@@ -83,3 +85,66 @@ owner, whether a repeated import in a circle warns again, and the errors for a m
 The first run of the 3,700 programs about loading had 1,008 wrong, all of them programs with `using ..A: A` or `using Base: @eval`. The programs
 and the rule stayed as they were; [programs.ts](programs.ts) now writes these three imports for the definition as the source has them. It had
 named the module by a number that only the earlier loader understood, and had left out the first name of `using ..A: A, @emit as @change`.
+
+## Corrected after an independent check
+
+A second reader wrote 2,000 programs of his own and read the comparison. He found one wrong answer of the rule, and tests here that excused too
+much.
+
+**The wrong answer: a file that closes a circle of imports by name, in edition 1.14.** rc2 warns, and both names are undefined. The definition kept
+them: [Loading.antt](../definition/src/Loading.antt) had edition 1.13's rule for circles written into it. Now each module has an edition, from the
+module around it, and an import asks the edition of the module that it runs in, as `base/module.jl:106` does. The programs here couldn't show the
+fault: none had a circle through a file, and all of them ran in edition 1.13, which a module made by `Module()` has. Programs 1000 to 1999 of
+[files.ts](files.ts) are new and have such circles, in both editions, and the programs about loading now run in both.
+
+**A second wrong answer, found by the stricter tests: the text of one error** (191 of the 15,000). A module assigns to a name that two used modules
+give it, both with the same constant. rc2 then says "cannot assign a value to imported variable M6.vx" and names no other module, since there are two
+(`update_implicit_resolution` in `src/module.c`). The definition named the first of them. It now says what rc2 says
+([Globals.antt](../definition/src/Globals.antt), `had_from`).
+
+**Number 9: the warning about a circle also comes when the name was never imported by name before.** A module has a name by a plain `using`, or its
+own `global x` was replaced (number 6), and imports it by name from a module that has it from there by a plain `using`. rc2 takes the import,
+and from then on the name is undefined in both, in both editions, without a word. The rule gives the same meanings and warns. These programs had
+been counted under number 3, whose text asks for an earlier import by name and whose test in edition 1.13 they fail. They aren't number 3: in
+edition 1.13 there is no import whose source could be kept. The reason to warn: rc2 does warn in the same place when the way back is an import by
+name, and its text, "which is now undefined", is as true here. The cause in rc2 is the one of number 3 (crutcher/verne#3098).
+
+**The tests now.** A whole answer is compared: every number, every byte of the standard error stream, action by action, and the text of each error.
+
+- **For 2:** the program that stops at `w` must agree in the value, in `isdefined`, in the owner and in `isexported` together, and not only
+  in what differed.
+- **For 3 in edition 1.13:** rc2's whole answer without that import.
+- **For 3 in edition 1.14, and for 9:** nothing but that one line may differ. And rc2 itself, stopped before and after the import, must say that
+  the other module had the name before and that neither has it after.
+- **For 6:** rc2 as it is, on the program without the replaced `global x`, and on the program as it was for all that comes before the import. Where
+  the declaration did something else first, this can't agree, and the Julia with the repair is asked instead.
+- **For 7:** the owner is the only thing that differs from the Julia with the repair, and it is the one that rc2 as it is gives on the program without
+  the replaced `global x`.
+- **For 8:** a single `0` at the front of each `toplevel` that a macro returns, and none elsewhere. That is the exact place: rc2 goes on into
+  such a `toplevel` with the world from before the macro ran (`lower_step` in `JuliaLowering/src/eval.jl`). So the statement that is
+  expanded too early is the first one inside, or the next one if there is none inside.
+- **For ages:** the 32 programs that end with an `UndefVarError` run a second time with that error caught, so what comes after it is compared too.
+
+A run that stops is never replaced by another one. An answer that ends with an error on both sides is counted apart.
+
+| Set | Answers | Wrong | As listed | The same error on both sides | The same without an error |
+|---|---|---|---|---|---|
+| names | 15,000 | 0 | 822 | 8,649 | 5,529 |
+| circles | 4,000 | 0 | 528 | 888 | 2,584 |
+| loading, in each edition | 7,400 | 0 | 224 | 1,718 | 5,458 |
+| files | 4,000 | 0 | 0 | 1,492 | 2,508 |
+| ages | 1,445 | 0 | 343 | 32 | 1,070 |
+| the second reader's own | 2,000 | 0 | 185 | not counted apart | 1,815 the same |
+
+As listed, by number:
+
+- names: 309 by 2, 22 by 3, 419 by 6, 27 by 9, and 45 by two numbers (24 by 6 and 7, 12 by 2 and 6, 4 by 6 and 9, 3 by 3 and 6, 1 by 2 and 9, 1 by 2
+  and 3)
+- circles: 13 by 2, 254 by 3, 148 by 6, 102 by 9, and 11 by two numbers (7 by 6 and 9, 3 by 3 and 6, 1 by 2 and 3)
+- loading: 224 by 8; ages: 343 by 5; the second reader's own: 123 by 4, 62 by 6
+
+In names and circles, "the same error" means that one of the actions in the program was refused on both sides, with the same text. 75 programs rest on the
+Julia with the repair, 46 of the names and 29 of the circles. For all others rc2 as it is was enough.
+
+**Still not compared:** the `LoadError` around an error that ends a program, the hint after an `UndefVarError`, and the order between the output
+and the standard error stream. `Base.delete_binding` isn't in the definition.

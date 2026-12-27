@@ -11,7 +11,8 @@ first and saves it. Then Julia is asked, with `--depwarn=error`.
 | `bun ages-run.ts predict`, then `compare` | 1,445 about world ages |
 | `bun loading.ts predict loading`, then `compare loading` | 3,700 sets of files, with both lowerers |
 | `PADDED=1 bun loading.ts compare loading`, before the plain `compare` | the test for number 8 of the departures |
-| the same with `files` or `issue` | 1,000 sets with a file that stops half way inside a `try`, and the program of crutcher/verne#3087 |
+| the same with `files` or `issue` | 1,000 sets with a file that stops half way inside a `try`, 1,000 with circles of imports through files, and the program of crutcher/verne#3087 |
+| `EDITION=14` with any of the last three | the programs of `loading` and `issue` in edition 1.14 instead of 1.13. Those of `files` have their own |
 
 `WORK` is a folder for large temporary files and `CORES` the number of processes. `REPAIRED` is a Julia with the repair of number 6: the
 condition at `src/module.c:1546` also accepts `PARTITION_KIND_DECLARED`. [project.ts](project.ts) says how AnTT and Julia are found.
