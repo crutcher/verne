@@ -51,3 +51,12 @@ doesn't guarantee.
 
 `PREDICTIONS.md` has what was expected, before the marks were tried. The first version of the rule
 didn't look inside marked functions that the body calls; the second does, and `RULE.tsv` is from it.
+
+## Issues
+
+- crutcher/verne#3130: a program's own `getproperty` on a type; it refutes 49 of the 68 rows that are false
+- crutcher/verne#2889, crutcher/verne#2890, crutcher/verne#2891, crutcher/verne#3108: the others, with `fieldoffset`,
+  `init_hamt` and `__unsafe_string!` in comments there
+
+"False" always means: for some program that Julia accepts. The documentation of `getproperty` doesn't exclude methods on types;
+if it did, those 49 rows would be open again.
