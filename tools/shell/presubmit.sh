@@ -236,6 +236,7 @@ code=0; bun tools/typescript/src/unsupported.ts --check || code=$?
 case $code in
   0) ;;
   2) echo "warning: their issues' states skipped, since GitHub can't be asked" >&2 ;;
+  3) echo "warning: this branch is behind origin/main, which has re-cited or lifted those programs: rebase" >&2 ;;
   *) fail "an unsupported/ program cites no issue, or only closed ones: see tools/typescript/src/unsupported.ts" ;;
 esac
 
@@ -246,6 +247,7 @@ code=0; bun tools/typescript/src/refusals.ts --check || code=$?
 case $code in
   0) ;;
   2) echo "warning: the refusal codes' issues' states skipped, since GitHub can't be asked" >&2 ;;
+  3) echo "warning: this branch is behind origin/main, which has dropped or re-cited those codes: rebase" >&2 ;;
   *) fail "a refusal is unregistered or bare, or its code is stale: see tools/typescript/src/refusals.ts" ;;
 esac
 
