@@ -422,6 +422,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
 | [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
 | [docs/design/fidelity.md](docs/design/fidelity.md) | What "the same as Julia" means: the reference profile, the classes of output, numerics and version as data |
+| [docs/rules/](docs/rules/README.md) | The rulebook of Julia: what 1.14 does where a reader of its manual could guess wrong, each rule with a program and how far you can rely on it |
 | [docs/design/text.md](docs/design/text.md) | Strings, `show` and `print` as generic functions, and IO values: the survey and the plan for M10's text |
 | [docs/design/proofs-about-programs.md](docs/design/proofs-about-programs.md) | A first claim from a program's bytes to the binary, proved; the Jules and Juliette calculi against Verne; first theorems for proofs about programs |
 | [docs/design/base-inventory.md](docs/design/base-inventory.md) | How far each file of Julia 1.14's `base/` gets through Verne, and the gaps that stop the most |

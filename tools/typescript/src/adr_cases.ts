@@ -55,7 +55,7 @@ export function cases(): Case[] {
       file: "0004-unsound-tuples-of-unions.md",
       issue: 540,
       what: "`<:` is unsound on tuples of unions",
-      places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`],
+      places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`, "tests/conformance/run/known_differences.txt", "docs/rules/types.md"],
     },
     {
       n: "0005",
@@ -93,6 +93,13 @@ export function cases(): Case[] {
       issue: 2393,
       what: "Two types can each be more specific than the other, through a variable bounded by `Union{}`",
       places: [`${types}/src/gspecific/tests.rt`, `${types}/specs/GSpecific.antt`, "README.md"],
+    },
+    {
+      n: "0010",
+      file: "0010-unpacking-value.md",
+      issue: 3035,
+      what: "An assignment that unpacks into its own right-hand side has the wrong value",
+      places: ["tests/conformance/run/known_differences.txt", "docs/rules/assignment.md"],
     },
   ];
 }
