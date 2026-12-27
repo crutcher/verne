@@ -18,9 +18,9 @@ A case's `verne` is one of:
 
 | Word | Means |
 |---|---|
-| `agree` | Verne answers as rc1 does |
-| `gave_up` | Verne gives up (`refused`), which is allowed. `sub_env` never says no yet, so each of rc1's noes is here |
-| `fixed` | Verne gives the right answer where rc1 is wrong, under an [ADR 0001](../../../adr/0001-fix-proven-julia-bugs/README.md) case |
+| `agree` | Verne answers as Julia does |
+| `gave_up` | Verne gives up (`refused`), which is allowed. `sub_env` never says no yet, so each of Julia's noes is here |
+| `fixed` | Verne gives the right answer where Julia is wrong, under an [ADR 0001](../../../adr/0001-fix-proven-julia-bugs/README.md) case |
 | `differ` | Verne answers otherwise, which is a bug with an issue |
 | `unposed` | Verne can't be asked yet, and `why` says what is missing: mostly a `where` on the left (`sub_env` takes a closed left side, #1231), declarations Verne doesn't have (`Ref`, `Array`, `String`, `Val`; task 19 and M8), a `where` inside a parameter or a union, and variable `Vararg` lengths (task 11) |
 
