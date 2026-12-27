@@ -779,7 +779,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   a whole statement) and gives `Going::More` or `Going::Over`, and `take_trace(r)` takes out what it did so
   far. The contracts say that `whole_of`, what the program has left to do, doesn't change, and that
   `advance` with `n > 0` ends it or takes it nearer its end (`Nearer`), so a loop over it can't stand still
-  (`proofs/Paused.antt`, with `lemmas/Pause.antt`). `run_one` is `begin_one`, then `run_code`, then
+  (`proofs/Advance.antt`, with `lemmas/Pause.antt`). `run_one` is `begin_one`, then `run_code`, then
   `end_run`. The test `runs_the_same_in_pieces` runs seven programs on both roots, 1, 2, 7 and 10^6 moves
   at a time, and checks that the machine paused at each event.
 - **A program through a binding** (#921, the maintainer's decision: keep the recursion, give it the
@@ -788,8 +788,17 @@ decision, if it is kept, or else to the gaps, with its issue.
   inside calls and loops too (`run_one_to`, `run_code_to`, by eval's `eval_ir_to`/`eval_ir_in_to`). Its
   contract is `Taken` (`lemmas/Pause.antt`): the binding heard some events, and what the program had
   left to do is those events before what it has left, so both evaluators hand on the same events, in
-  order (`proofs/Heard.antt`). The test `hands_each_event_on` runs seven programs on both roots and
+  order (`proofs/Advance.antt`). The test `hands_each_event_on` runs seven programs on both roots and
   checks that each event came by itself, the same as a whole run's, with the process left empty.
+- **A program through a foreign binding** (#2481, layer 4 of #2479; ADR 0010): `run::advance_with(n, r,
+  obs, env)` is `advance_to` with the program's foreign calls answered by `env`, an eval `Foreign`, in
+  place, on either root (`run_code_to` and `move_on` run eval's `eval_ir_with`/`s_listen_with`). Its
+  contract is `TakenW` (`lemmas/PauseWith.antt`): `Taken` of what `specs/RunWith.antt`'s `whole_of_w`
+  says the program has left through `env`'s model from its state, and `env`'s state as that leaves it;
+  `TakenInW` likewise of `whole_in_w`. `advance_to` and `advance` are it at `Refusing`, and keep their
+  contracts by `lemmas/RunWith.antt`'s bridges (`whole_of-refuse` and its kin: at `refuse`, the `_w` specs
+  are `Run`'s). `take_trace` says what it takes (`trace_of`) and leaves (`quieted`); `quieted-taken_w`
+  is that the rest is the same, with those events in front, through any binding (`proofs/Advance.antt`).
 - **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
   top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
   `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives
