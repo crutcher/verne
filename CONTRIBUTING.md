@@ -66,7 +66,7 @@ runs the full presubmit and adds `mergeable`). It needs the reference Julia on t
 `PATH` and fails without it:
 
 ```sh
-PATH=$HOME/.julia/juliaup/julia-1.14.0-rc1+0.x64.linux.gnu/bin:$PATH \
+PATH=$HOME/.julia/juliaup/julia-1.14.0-rc2+0.x64.linux.gnu/bin:$PATH \
   tools/shell/presubmit_snapshot.sh REV
 ```
 

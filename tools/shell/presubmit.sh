@@ -253,7 +253,7 @@ esac
 
 step "Every builtin is classed a primitive or a stand-in, each stand-in with its reason (#2725)"
 # eval's builtins_audit.tsv against its builtins.tsv, with no Julia; generated.ts --check below reruns its
-# writer against rc1 when an input changes.
+# writer against the reference Julia when an input changes.
 bun tools/typescript/src/builtins_audit.ts --check || fail "a builtin has no class, or a stand-in no reason: see eval's README, \"Primitives and stand-ins\""
 
 step "eval tests a builtin operation by its key, never its number (#1766)"
@@ -283,14 +283,14 @@ step "The conformance profiles, and each profile's own expectations (#1536)"
 bun tools/typescript/src/profiles.ts check || fail "a conformance profile or an X@PROFILE expectation is out of step: tests/conformance/profiles/README.md"
 bun tools/typescript/src/profiles.ts list
 
-step "The small prelude is rc1's text, each block as its pin says (#2065)"
+step "The small prelude is the reference Julia's text, each block as its pin says (#2065)"
 if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
-  bun tools/typescript/src/prelude.ts --check || fail "a block of the small prelude (cli's prelude/) differs from rc1's lines its pin names"
+  bun tools/typescript/src/prelude.ts --check || fail "a block of the small prelude (cli's prelude/) differs from the lines its pin names"
 else
   echo "skipped: the reference Julia isn't installed"
 fi
 
-step "The pinned stdlib sources are rc1's, byte for byte (#2355)"
+step "The pinned stdlib sources are the reference Julia's, byte for byte (#2355)"
 if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
   bun tools/typescript/src/stdlib.ts --check || fail "a pinned stdlib file (cli's stdlib/) differs from the reference Julia's: rerun \`bun tools/typescript/src/stdlib.ts add PKG\`"
 else

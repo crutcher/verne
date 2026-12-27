@@ -16,7 +16,7 @@ Verne is, how it is put together, and what is proved about each part.
   width it was compiled for, a `muladd` is fused or not as the optimiser chooses, and some names and
   hashes depend on the process. So the claim is a refinement, checked against one reference profile:
   the official Julia 1.14 build for 64-bit Linux on x86-64 with FMA (`tools/reference_julia`:
-  1.14.0-rc1 until 1.14.0 is out, #366), run as `julia -O1 --startup-file=no`. Each observable is
+  1.14.0-rc2 until 1.14.0 is out, #366, #3099), run as `julia -O1 --startup-file=no`. Each observable is
   compared by its class: exactly, exactly given that profile, up to a named normalisation (such as
   world numbers or file paths), not at all where Julia allows many outputs, or refused as not
   supported. [ADR 0008](../adr/0008-fidelity-contract/README.md) decides it, and
@@ -224,7 +224,7 @@ Subtyping of Existential Types for Julia* (PLDI 2024).
   - It is complete on the dispatch fragment (a concrete left side): there it ends with yes or no, and
     a yes carries the least static parameters. Completeness on a wider fragment, PLDI 2024's
     stratified one, comes later, and is stated when it is proved.
-  - Where 1.14.0-rc1 is wrong, Verne copies, fixes or refuses its answer, by the cause, with an ADR
+  - Where the reference is wrong, Verne copies, fixes or refuses its answer, by the cause, with an ADR
     0001 case for each fix.
   - Reflexivity and transitivity are tested, not promised: 1.14's `<:` has neither in general.
 - Total.

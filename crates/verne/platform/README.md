@@ -3,7 +3,7 @@
 Base calls C (`ccall`, `@ccall`, `cglobal`; 914 calls to 708 entries in Base 1.14). ADR 0010 makes each
 such call a request to eval's environment binding (`eval::foreign`'s trait `Foreign`), so that the
 evaluator names no entry. This crate is the binding for ADR 0008's reference profile, Linux on x86-64,
-answering as Julia 1.14.0-rc1 does there. `Reference` binds a table of entries. Each entry is a name, a
+answering as Julia 1.14.0-rc2 does there. `Reference` binds a table of entries. Each entry is a name, a
 signature check and a reply under a spec in `specs/Lib.antt`. A name it doesn't bind, a call with another
 signature, and a call through a computed pointer are refused, and eval then ends the run naming the
 entry: ``foreign call `NAME` is not supported by verne``. That name is the climb signal.

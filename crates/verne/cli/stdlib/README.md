@@ -3,7 +3,7 @@
 Each folder is one package of Julia's stdlib, as the reference Julia ships it in
 `share/julia/stdlib/v1.14/PKG/`. Of each package, three parts are copied byte for byte: its
 `Project.toml`, its licence when it has one (`LICENSE.md`), and every file under `src/`. Its docs and
-tests are left out. These are rc1's sources, not transcriptions: verne runs them as they are. A
+tests are left out. These are the reference's sources, not transcriptions: verne runs them as they are. A
 package verne can't run yet shows up as a refusal or an error, never as an edited copy.
 
 - `bun tools/typescript/src/stdlib.ts add PKG...` copies packages (it needs the reference Julia).
@@ -17,6 +17,6 @@ loads layer 7 measures, and what they use from the stdlib.
 `require` (layer 6) loads `PKG/src/PKG.jl` from here, through the same file-reading binding as
 `include`. The host's stdlib root is a session input, as the working directory is.
 
-The same packages, and every other in rc1's tree, are also fetched by Bazel as `//bazel/julia:stdlib`
+The same packages, and every other in the reference's tree, are also fetched by Bazel as `//bazel/julia:stdlib`
 (#2967, [bazel/julia](../../../../bazel/julia/README.md)); these seven are byte-identical to it.
 Whether these copies stay, as an offline fallback, or go is #2971.

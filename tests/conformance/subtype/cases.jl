@@ -240,8 +240,8 @@ held("#1146 T<:Union{Int,String} declared inside S", Tuple{T,T,Ref{S}} where {T<
      (x, y) -> all(T -> (Tuple{T,T,Ref{S}} where S) <: y, (Int, String)); verne = :unposed, why = "$NO_DECL `Ref`; $LEFT_WHERE")
 held("diagonal: Ref{T}, T<:Int, has two values", Ref{T} where T<:Int, Union{Ref{Int},Ref{Union{}}}, false, true,
      (x, y) -> Ref{Int} <: y && Ref{Union{}} <: y; verne = :unposed, why = "the survey's finite range again, which RFC 05 copies")
-held("#1148 a type that can't be made", Tuple{(Tuple{Q1{T}} where String<:T<:String)}, Tuple{Tuple{S}} where S, :throws, true,
-     (x, y) -> !(String <: Integer); verne = :unposed, why = "a declared struct with a bound; a `where` inside a parameter")
+held("#1148 a type that can't be made", Tuple{(Tuple{Q1{T}} where String<:T<:String)}, Tuple{Tuple{S}} where S, true, true, nothing;
+     verne = :unposed, why = "a declared struct with a bound; a `where` inside a parameter")
 
 # ---- Checking, and the record
 

@@ -105,7 +105,7 @@ required tool is missing, and it only reads: it installs and changes nothing.
 
 | Tool | For | Without it |
 |---|---|---|
-| Julia 1.14.0-rc1 (`tools/reference_julia`), run as `julia -O1 --startup-file=no` (`tools/reference_julia_flags`), found as `julia_probe.sh` finds it (`julia`, or juliaup's `julia +VERSION`; `$JULIA` overrides) | difftests, conformance, the Julia generators | no items whose acceptance compares with Julia (difftests, conformance) |
+| Julia 1.14.0-rc2 (`tools/reference_julia`), run as `julia -O1 --startup-file=no` (`tools/reference_julia_flags`), found as `julia_probe.sh` finds it (`julia`, or juliaup's `julia +VERSION`; `$JULIA` overrides) | difftests, conformance, the Julia generators | no items whose acceptance compares with Julia (difftests, conformance) |
 | `systemd-run --user`, with the memory controller | `probe.sh`'s memory caps | no limit probes |
 | `gh` | `schedule.py`'s claims, `handoff.sh`, pull requests | the claim comment and the PR made on GitHub by hand |
 | kache | speed only, for Rust builds such as Rattle's bootstrap | nothing |
