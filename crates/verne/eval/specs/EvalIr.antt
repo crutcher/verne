@@ -1248,6 +1248,37 @@ new_m i vs m =
       ]
   ]
 
+-- ---- A `try`'s statements (RFC 02, #1637; napes's `enter_m`, `leave_m`, `pop_to` and `the_exception_m`)
+
+-- `enter l` at statement `i`: a handler opens, its catch block at `l`, in the running world. Its value, the
+-- token that `leave` and `pop_exception` name it by, is how many exceptions are being handled now.
+abbrev pub enter_m : ℕ → ℕ → MS Machine Control
+enter_m i l m = (done next,
+  with_handling (handlers m ++ (record { target = l; world = Machine.world m } ∷ [])) (excs m) (put_value i (int (length (excs m))) m))
+
+-- `leave` of `n` handlers, the innermost first.
+abbrev pub leave_m : ℕ → MS Machine Control
+leave_m n m = (done next, with_handling (take (length (handlers m) - n) (handlers m)) (excs m) m)
+
+-- `pop_exception`, given its `enter`'s value: as many exceptions being handled as there were then. Any other
+-- value is code that lowering never makes (R1561).
+abbrev pub pop_to : Value → MS Machine Control
+pop_to (int d) m = (done next, with_handling (handlers m) (take d (excs m)) m)
+pop_to other m = (stop (refused 1561), m)
+
+-- What a catch block sees of the exception it handles (`catch e`). None yet: until it has one (#2898), a
+-- catch block that names its exception is refused (R1562).
+abbrev pub caught_value : Exception → Option Value
+caught_value y = none
+
+-- `the_exception` at statement `i`: the newest exception being handled, as a value. With none being handled,
+-- it is code that lowering never makes (R1561).
+abbrev pub the_exception_m : ℕ → MS Machine Control
+the_exception_m i m = elim (top (excs m)) [
+  | some y ↦ elim (caught_value y) [ | some v ↦ stored i v m | none ↦ (stop (refused 1562), m) ]
+  | none ↦ (stop (refused 1561), m)
+]
+
 -- Static parameter `k` (from 1) of a frame's values.
 abbrev pub static_at : List Value → ℕ → Option Value
 static_at vs zero = none
@@ -1274,11 +1305,11 @@ local_step bs ci i (define_method f ts (v ∷ vs) b) = define_where ci f ts (v �
 local_step bs ci i (static_param k) = λ m. elim (static_at (Frame.statics (Machine.frame m)) k) [
   | some v ↦ (done next, put_value i v m)
   | none ↦ (stop (refused 1506), m) ]
--- A `try`'s statements (#2091) are refused until the evaluators run handlers (#1637).
-local_step bs ci i (enter l) = throw (refused 1560)
-local_step bs ci i (leave hs) = throw (refused 1560)
-local_step bs ci i (pop_exception h) = throw (refused 1560)
-local_step bs ci i the_exception = throw (refused 1560)
+-- A `try`'s statements (#2091, #1637).
+local_step bs ci i (enter l) = enter_m i l
+local_step bs ci i (leave hs) = leave_m (length hs)
+local_step bs ci i (pop_exception h) = bind (read_m ci h) pop_to
+local_step bs ci i the_exception = the_exception_m i
 local_step bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
 local_step bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
 local_step bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
@@ -1394,14 +1425,21 @@ abbrev pub step_result : Step Control → Control ⊎ Result
 step_result (done c) = inl c
 step_result (stop y) = inr (finished (thrown y))
 
+-- A step's end, a throw of it caught by the running activation if it may be (`catch_in`, RFC 02): then control
+-- jumps to the catch block. It is a step's own throw, a callee's that came back to it, the depth limit's or a
+-- foreign call's answer's, all alike. So a catch costs the step that threw, and no more (napes's `caught`).
+abbrev pub caught : {S : Type 0} → Step Control × (Machine × S) → Step Control × (Machine × S)
+caught (done c, ms) = (done c, ms)
+caught (stop y, ms) = (map_step jump (catch_in y ms.0).0, ((catch_in y ms.0).1, ms.1))
+
 -- From statement `i`, with `f` steps left, through the binding's model `fa`; a step's calls run their
--- methods with the steps left after it (`r f`, #664). Past the code (which well-formed code never reaches)
--- isn't supported.
+-- methods with the steps left after it (`r f`, #664), and a throw may be caught (`caught`). Past the code
+-- (which well-formed code never reaches) isn't supported.
 abbrev pub run_from_with : {S : Type 0} → Answer S → (ℕ → CodeInfo → Machine × S → Result × (Machine × S)) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine × S → Result × (Machine × S)
 run_from_with fa r bs ci zero i ms = (out_of_fuel, ms)
 run_from_with fa r bs ci (suc f) i ms = elim (stmt_at ci i) [
   | none ↦ (finished (thrown unsupported), ms)
-  | some st ↦ bind_split step_result (step_with fa (r f) bs ci i st ms) (λ c ms1. elim c [
+  | some st ↦ bind_split step_result (caught (step_with fa (r f) bs ci i st ms)) (λ c ms1. elim c [
       | next ↦ run_from_with fa r bs ci f (suc i) ms1
       | jump l ↦ run_from_with fa r bs ci f l ms1
       | returned v ↦ (finished (ok v), ms1)
@@ -1523,12 +1561,37 @@ pub data Moved : Type 0 where
 abbrev pub resumed : Suspended → Machine → Machine
 resumed c m = record { frame = Suspended.frame c; process = Machine.process m; world = Suspended.world c }
 
+-- What becomes of caller `c` once the callers above it have been tried (napes's `under`): if one of those
+-- caught, `c` still waits below it; if the exception left them all, `c` is asked (`catch_in`), with the fuel it
+-- had left, and catches it or is left too.
+abbrev pub under : Suspended → Moved → Moved
+under c (going s) = going (record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = c ∷ State.callers s; pending = State.pending s })
+under c (stopped (finished (thrown y)) m) = elim (catch_in y (resumed c m)).0 [
+  | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (resumed c m)).1; callers = []; pending = none })
+  | stop z ↦ stopped (finished (thrown z)) (catch_in y (resumed c m)).1
+]
+under c (stopped r m) = stopped r m
+
+-- An exception that left the running activation goes to the callers, the last (the innermost) first: each is
+-- asked, and one that doesn't catch it is popped. If none does, it ends the run.
+abbrev pub unwind : Exception → List Suspended → Machine → Moved
+unwind y [] m = stopped (finished (thrown y)) m
+unwind y (c ∷ cs) m = under c (unwind y cs m)
+
+-- A throw in the running activation, code `k` with `f` fuel left and callers `cs`: it catches it, or its callers
+-- have it (napes's `raise`). Every exception goes this way, a limit's too, which `catch_in` never catches.
+abbrev pub raise : ℕ → ℕ → List Suspended → Exception → Machine → Moved
+raise k f cs y m = elim (catch_in y m).0 [
+  | done l ↦ going (record { code = k; pc = l; fuel = f; m = (catch_in y m).1; callers = cs; pending = none })
+  | stop z ↦ unwind z cs (catch_in y m).1
+]
+
 -- A callee returned `v` to caller `c`, with `cs` below it: the caller goes on with the fuel it had left.
 abbrev pub returned_to : Suspended → List Suspended → Value → Machine → Moved
 returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
   | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c;
       m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs; pending = none })
-  | stop y ↦ stopped (finished (thrown y)) (deliver (Suspended.dest c) v (resumed c m)).1
+  | stop y ↦ raise (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1
 ]
 
 -- The caller, suspended at statement `i` of code `k` with `f` fuel left: it goes on after the statement.
@@ -1549,28 +1612,28 @@ moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs 
   | some c ↦ returned_to c (take (length cs - 1) cs) v m
 ]
 moved lim ci bs k i f cs (s_call b fr dst) m = elim (body_at bs b) [
-  | none ↦ stopped (finished (thrown unsupported)) m
+  | none ↦ raise k f cs unsupported m
   | some c2 ↦ cond (ltb (length cs) lim)
       (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
-      (stopped (finished (thrown stack_overflow)) m)
+      (raise k f cs stack_overflow m)
 ]
 moved lim ci bs k i f cs (s_ask q dst) m =
   going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = some (record { request = q; dest = dst }) })
 
 -- One move of the running activation, which sees no binding: with no fuel left, the run ends out of fuel
--- (as `run_from_with` at zero); else a step, which spends one; a throw ends the run (no handlers yet). Code
--- that isn't there, or a statement past it, isn't supported. The drivers never move a state with a request
+-- (as `run_from_with` at zero); else a step, which spends one; a throw goes to the innermost open handler,
+-- here or in a caller (`raise`). Code that isn't there, or a statement past it, isn't supported. The drivers never move a state with a request
 -- record on top (`turn` serves it first).
 abbrev pub move : ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
 move lim ci bs s = elim (State.fuel s) [
   | zero ↦ stopped out_of_fuel (State.m s)
   | suc f ↦ elim (code_at ci bs (State.code s)) [
-      | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+      | none ↦ raise (State.code s) f (State.callers s) unsupported (State.m s)
       | some c ↦ elim (stmt_at c (State.pc s)) [
-          | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+          | none ↦ raise (State.code s) f (State.callers s) unsupported (State.m s)
           | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
               | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
-              | stop y ↦ stopped (finished (thrown y)) (s_step bs c (State.pc s) st (State.m s)).1
+              | stop y ↦ raise (State.code s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1
             ]
         ]
     ]
@@ -1578,14 +1641,14 @@ move lim ci bs s = elim (State.fuel s) [
 
 -- The drivers' serving of a request record on top, through the binding's model `fa` from its state `s`: the
 -- call made as the recursion makes it (`answered`), and the record replaced by the reply, delivered to the
--- activation below, which goes on; or the run halted. It spends no fuel: the foreign call's statement spent
--- its unit.
+-- activation below, which goes on; or a throw, which that activation may catch (`raise`, RFC 02). It spends no
+-- fuel: the foreign call's statement spent its unit.
 abbrev pub serve : {S : Type 0} → Answer S → Pending → State → S → Moved × S
 serve fa p st s = elim (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).0 [
   | done c ↦ (going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st;
       m = (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0; callers = State.callers st; pending = none }),
       (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
-  | stop y ↦ (stopped (finished (thrown y)) (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0,
+  | stop y ↦ (raise (State.code st) (State.fuel st) (State.callers st) y (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0,
       (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
 ]
 
