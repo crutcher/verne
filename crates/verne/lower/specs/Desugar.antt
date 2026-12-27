@@ -180,6 +180,10 @@ pub data Core : Type 0 where
   -- `break name` or `continue name` (`true`), with a name other than `_` (#962): no `@label` can enclose one
   -- before macros (M12), so it is 1.14's syntax error (`sc.bad_label`), by whether a loop encloses it.
   label_jump : Bool → List ℕ → Core
+  -- A syntax error JuliaLowering's desugaring finds, by its code (#2044, `sc.syntax_code`): a named tuple's
+  -- repeated field name (0), invalid element (1) or invalid field name (2). A node of its own, as `ffi_err`,
+  -- so the statement's errors come in Julia's order.
+  syntax_err : ℕ → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -1365,9 +1369,144 @@ splat_from d acc run (x ∷ xs) = cond (kw_arg x) bad
 abbrev pub splat_call : (Expr → Core) → Head → Core → List Expr → Core
 splat_call d h f args = splat_from d (app (app (head h) (core_ref (bytes "_apply_iterate"))) f) none args
 
--- A tuple: with a splatted element, `Core.tuple`'s splatted call; else the tuple as it is.
+-- ---- Named tuples (#2044)
+--
+-- `(a = 1, b = 2)` and `(; a, x.c)` desugar as rc1's JuliaLowering expands them (`expand_named_tuple`):
+-- `Core.apply_type(Core.NamedTuple, Core.tuple(:a, :b))(Core.tuple(1, 2))`. The callee, a curly that
+-- lowering makes `Core.apply_type`, is bound first, as `call_of` binds one that isn't a name. An element is
+-- a field `x = v`, a name `x` (`x = x`) or a property `a.x` (`x = a.x`). JuliaLowering's errors in its loop
+-- over them are `syntax_err`'s codes 0 to 2 (`nt_err`). A splat or a pair among them (`Base.merge`'s, #1239
+-- C6), `(;)` (`Core.NamedTuple()`), and an element that validation refuses first, are refused (`bad`).
+
+-- A short definition's left side (`is_short_function_def`): a call, under `where`s and return types.
+abbrev pub lhs_sig : Expr → Bool
+lhs_sig (e_app (e_head g sp) x) =
+  same_head g Call || ((same_head g (HeadToken KwWhere) || same_head g (HeadToken ColonColon)) && lhs_sig x)
+lhs_sig (e_app f a) = lhs_sig f
+lhs_sig other = false
+
+-- `f(x) = …`.
+abbrev pub fn_short : Expr → Bool
+fn_short (e_app (e_app (e_head g sp) l) r) = same_head g (HeadToken Eq) && lhs_sig l
+fn_short other = false
+
+-- Whether an element is an assignment, `l = v` that defines no method: a tuple with one is a named tuple.
+abbrev pub is_assign_e : Expr → Bool
+is_assign_e e = doc_root (HeadToken Eq) e && not (fn_short e)
+
+abbrev pub any_assign : List Expr → Bool
+any_assign [] = false
+any_assign (x ∷ xs) = is_assign_e x || any_assign xs
+
+-- Whether an element is a pair, `a => b`.
+abbrev pub is_pair : Expr → Bool
+is_pair (e_app (e_app (e_app (e_head h sp) (e_sym o osp)) a) b) = same_head h Call && same o (bytes "=>")
+is_pair other = false
+
+-- Whether an expression is a quoted name, as `a.x`'s second part.
+abbrev pub is_qsym : Expr → Bool
+is_qsym (e_quoted (e_sym x sp)) = true
+is_qsym other = false
+
+-- Whether a field's left side, not a name, is one that validation lets by (a property, an index, a tuple
+-- or a typed name), so that JuliaLowering names it an `invalid named tuple field name`. Validation refuses
+-- any other first.
+abbrev pub field_lhs : Expr → Bool
+field_lhs l = doc_root (HeadToken Dot) l || doc_root Ref l || doc_root Tuple l || doc_root (HeadToken ColonColon) l
+
+-- How an element reads, `p` if it is a `parameters` entry (whose `=` the parser makes `kw`, and where
+-- validation refuses what isn't a name, a field, a property, a pair or a splat): a field (0), an `invalid
+-- named tuple element` (1), an `invalid named tuple field name` (2), or refused (3). A field's left side
+-- `l` and value `v`: a splatted value is JuliaLowering's error of its own, refused.
+abbrev pub field_kind : Bool → Expr → Expr → ℕ
+field_kind p l v = cond (is_sym l) (cond (is_splat v) 3 0) (cond (field_lhs l && not p) 2 3)
+
+-- An element of two parts under the head `h`: `l = v` (a method's definition, `f(x) = v`, is an invalid
+-- element), or `a.x`.
+abbrev pub two_kind : Bool → Head → Expr → Expr → ℕ
+two_kind p h l v = cond (same_head h (HeadToken Eq)) (cond (lhs_sig l && not p) 1 (field_kind p l v))
+  (cond (same_head h (HeadToken Dot) && is_qsym v) 0 (cond p 3 1))
+
+abbrev pub elem_kind : Bool → Expr → ℕ
+elem_kind p (e_sym x sp) = 0
+elem_kind p (e_app (e_app (e_head h sp) l) v) = two_kind p h l v
+elem_kind p (e_app (e_app e_kw l) v) = cond p (field_kind p l v) 1
+elem_kind p (e_app (e_head h sp) x) = cond (same_head h Splat) 3 (cond p 3 1)
+elem_kind p other = cond p 3 1
+
+abbrev pub nt_kind : Bool → Expr → ℕ
+nt_kind p e = cond (is_pair e) 3 (elem_kind p e)
+
+abbrev pub sym_name : Expr → List ℕ
+sym_name (e_sym x sp) = x
+sym_name other = []
+
+abbrev pub qsym_name : Expr → List ℕ
+qsym_name (e_quoted (e_sym x sp)) = x
+qsym_name other = []
+
+-- A field's name: a name's own, `x = v`'s `x`, `a.x`'s `x`.
+abbrev pub nt_name : Expr → List ℕ
+nt_name (e_sym x sp) = x
+nt_name (e_app (e_app (e_head h sp) l) v) = cond (same_head h (HeadToken Dot)) (qsym_name v) (sym_name l)
+nt_name (e_app (e_app e_kw l) v) = sym_name l
+nt_name other = []
+
+-- A field's value: `x = v`'s `v`; a name or a property itself.
+abbrev pub nt_value : Expr → Expr
+nt_value (e_app (e_app (e_head h sp) l) v) = cond (same_head h (HeadToken Dot)) (e_app (e_app (e_head h sp) l) v) v
+nt_value (e_app (e_app e_kw l) v) = v
+nt_value other = other
+
+-- The first of JuliaLowering's errors in its loop over the elements, `seen` the names of the fields before
+-- them: a repeated name (0), an invalid element (1), an invalid field name (2). A refused element has
+-- none, and the loop goes on, as Julia's goes on past a splat or a pair.
+abbrev pub nt_err : Bool → List (List ℕ) → List Expr → Option ℕ
+nt_err p seen [] = none
+nt_err p seen (x ∷ xs) = cond (eqb (nt_kind p x) 0)
+  (cond (mem (nt_name x) seen) (some 0) (nt_err p (seen ++ (nt_name x ∷ [])) xs))
+  (cond (eqb (nt_kind p x) 3) (nt_err p seen xs) (some (nt_kind p x)))
+
+abbrev pub all_fields : Bool → List Expr → Bool
+all_fields p [] = true
+all_fields p (x ∷ xs) = eqb (nt_kind p x) 0 && all_fields p xs
+
+-- A field's name, quoted, and its value, desugared.
+abbrev pub nt_q : Expr → Core
+nt_q x = quoted (nt_name x)
+
+abbrev pub nt_v : (Expr → Core) → Expr → Core
+nt_v d x = d (nt_value x)
+
+-- The fields' named tuple: `Core.NamedTuple{(:a, …)}`, bound first, called on `Core.tuple(v, …)`.
+abbrev pub nt_built : (Expr → Core) → List Expr → Core
+nt_built d xs = ssa_let (bytes "#callee")
+  (capply (head Curly) (core_ref (bytes "NamedTuple") ∷ capply tuple_call (map nt_q xs) ∷ []))
+  (capply (head Call) (ssa_ref (bytes "#callee") ∷ capply tuple_call (map (nt_v d) xs) ∷ []))
+
+-- A named tuple of the elements: JuliaLowering's first error, or the fields' named tuple, or `bad` when an
+-- element is refused.
+abbrev pub nt_of : (Expr → Core) → Bool → List Expr → Core
+nt_of d p xs = elim (nt_err p [] xs) [ | some k ↦ syntax_err k | none ↦ cond (all_fields p xs) (nt_built d xs) bad ]
+
+-- The entries of `(; …)`: a tuple whose one element is a `parameters` block.
+abbrev pub lone_params : List Expr → Option (List Expr)
+lone_params (x ∷ []) = cond (doc_root Parameters x) (some (spine x).1) none
+lone_params other = none
+
+abbrev pub any_params : List Expr → Bool
+any_params [] = false
+any_params (x ∷ xs) = doc_root Parameters x || any_params xs
+
+-- A tuple: `(; …)`, a named tuple (`(;)` refused); a `parameters` block among other elements, validation's
+-- error, refused; with an assignment among its elements, a named tuple (#2044); with a splatted element,
+-- `Core.tuple`'s splatted call; else the tuple as it is.
 abbrev pub tuple_of : (Expr → Core) → Head → List Expr → Core
-tuple_of d h args = cond (any_splat args) (splat_call d Call (core_ref (bytes "tuple")) args) (generic d h args)
+tuple_of d h args = elim (lone_params args) [
+  | some es ↦ cond (eqb (length es) 0) bad (nt_of d true es)
+  | none ↦ cond (any_params args) bad (cond (any_assign args) (nt_of d false args)
+      (cond (any_splat args) (splat_call d Call (core_ref (bytes "tuple")) args) (generic d h args)))
+]
 
 -- ---- Foreign calls (#2083)
 --
@@ -1721,18 +1860,6 @@ dot_of d other = bad
 abbrev pub fn_long : Expr → Bool
 fn_long (e_app (e_app (e_head g sp) s) b) = same_head g (HeadToken KwFunction)
 fn_long other = false
-
--- A short definition's left side (`is_short_function_def`): a call, under `where`s and return types.
-abbrev pub lhs_sig : Expr → Bool
-lhs_sig (e_app (e_head g sp) x) =
-  same_head g Call || ((same_head g (HeadToken KwWhere) || same_head g (HeadToken ColonColon)) && lhs_sig x)
-lhs_sig (e_app f a) = lhs_sig f
-lhs_sig other = false
-
--- `f(x) = …`.
-abbrev pub fn_short : Expr → Bool
-fn_short (e_app (e_app (e_head g sp) l) r) = same_head g (HeadToken Eq) && lhs_sig l
-fn_short other = false
 
 -- A function's definition, long, short or anonymous, as Julia's `is_function_def` reads it under macro
 -- calls (`unwrap_macrocalls`: a macro call's last argument).

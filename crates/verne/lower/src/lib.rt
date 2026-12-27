@@ -273,6 +273,9 @@ pub enum Core {
     ModuleBlock,
     /// `break name` or `continue name` (`true`), the name not `_` (#962, `ds.label_jump`): 1.14's syntax error.
     LabelJump(bool, Vec<u8>),
+    /// A syntax error JuliaLowering's desugaring finds, by its code (#2044, `ds.syntax_err`): a named tuple's
+    /// repeated field name (0), invalid element (1) or invalid field name (2).
+    SyntaxErr(u8),
     Bad,
 }
 
@@ -317,6 +320,7 @@ impl Model for Core {
     ghost DeclArg = { ds.decl_arg };
     ghost ModuleBlock = { ds.module_block };
     ghost LabelJump = { ds.label_jump };
+    ghost SyntaxErr = { ds.syntax_err };
     ghost Bad = { ds.bad };
 }
 
@@ -5895,14 +5899,308 @@ fn splat_call(n: u64, hd: Head, f: Core, rev: Vec<Expr>) -> Core
     splat_from(n, app(app(Core::Head(hd), Core::CoreRef(b"_apply_iterate".to_vec())), f), None, rev)
 }
 
-/// A tuple, splatted when an element is (`ds.tuple_of`, #2084).
+/// A tuple (`ds.tuple_of`): `(; …)` and one with an assignment among its elements a named tuple (#2044),
+/// splatted when an element is (#2084).
 fn tuple_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.tuple_of (ds.dsg n) hd (reverse rev) }
 {
+    if rev.len() == 1 {
+        if doc_root(Head::Parameters, &rev[0]) {
+            let mut rest = rev;
+            let Some(x) = rest.pop() else { return Core::Bad };
+            let (_, es) = spine(x);
+            if es.len() == 0 {
+                return Core::Bad;
+            }
+            return nt_of(n, true, es);
+        }
+    }
+    if any_params_from(&rev, rev.len()) {
+        return Core::Bad;
+    }
+    if any_assign_from(&rev, rev.len()) {
+        return nt_of(n, false, rev);
+    }
     if any_splat_from(&rev, rev.len()) {
         splat_call(n, Head::Call, Core::CoreRef(b"tuple".to_vec()), rev)
     } else {
         generic_from(n, Core::Head(hd), rev)
+    }
+}
+
+// ---- Named tuples (#2044): `(a = 1, b = 2)`, `(; a, x.c)`, as rc1's JuliaLowering expands them.
+
+/// Whether an element is a `parameters` block, the elements given the latest first: `rev[k - 1]` down to
+/// `rev[0]` (`ds.any_params` of them in order).
+fn any_params_from(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.any_params (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        doc_root(Head::Parameters, &rev[k - 1]) | any_params_from(rev, k - 1)
+    } else {
+        false
+    }
+}
+
+/// Whether an element is an assignment that defines no method (`ds.is_assign_e`).
+fn is_assign_e(e: &Expr) -> bool
+    ensures { result ≡ ds.is_assign_e e.now }
+{
+    doc_root(Head::Token(TokenKind::Eq), e) & !fn_short(e)
+}
+
+/// Whether an element is an assignment, the elements given the latest first (`ds.any_assign`).
+fn any_assign_from(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.any_assign (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        is_assign_e(&rev[k - 1]) | any_assign_from(rev, k - 1)
+    } else {
+        false
+    }
+}
+
+/// Whether an element is a pair, `a => b` (`ds.is_pair`).
+fn is_pair(e: &Expr) -> bool
+    ensures { result ≡ ds.is_pair e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::App(r) = &q.0 {
+                if let (Expr::Head(h, _), Expr::Sym(o, _)) = (&r.0, &r.1) {
+                    return same_head(*h, Head::Call) & same(o, b"=>");
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether an expression is a quoted name (`ds.is_qsym`).
+fn is_qsym(e: &Expr) -> bool
+    ensures { result ≡ ds.is_qsym e.now }
+{
+    if let Expr::Quoted(x) = e {
+        if let Expr::Sym(_, _) = &**x {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a field's left side, not a name, is one validation lets by (`ds.field_lhs`).
+fn field_lhs(l: &Expr) -> bool
+    ensures { result ≡ ds.field_lhs l.now }
+{
+    doc_root(Head::Token(TokenKind::Dot), l) | doc_root(Head::Ref, l) | doc_root(Head::Tuple, l)
+        | doc_root(Head::Token(TokenKind::ColonColon), l)
+}
+
+/// How a field `l = v` reads (`ds.field_kind`): 0 a field, 2 an invalid field name, 3 refused.
+fn field_kind(p: bool, l: &Expr, v: &Expr) -> u8
+    ensures { result ≡ ds.field_kind p l.now v.now }
+{
+    if is_sym(l) {
+        if is_splat(v) { 3 } else { 0 }
+    } else if field_lhs(l) & !p {
+        2
+    } else {
+        3
+    }
+}
+
+/// How an element of two parts under `h` reads (`ds.two_kind`).
+fn two_kind(p: bool, h: Head, l: &Expr, v: &Expr) -> u8
+    ensures { result ≡ ds.two_kind p h l.now v.now }
+{
+    if same_head(h, Head::Token(TokenKind::Eq)) {
+        if lhs_sig(l) & !p { 1 } else { field_kind(p, l, v) }
+    } else if same_head(h, Head::Token(TokenKind::Dot)) & is_qsym(v) {
+        0
+    } else if p {
+        3
+    } else {
+        1
+    }
+}
+
+/// How an element reads, by its shape (`ds.elem_kind`).
+fn elem_kind(p: bool, e: &Expr) -> u8
+    ensures { result ≡ ds.elem_kind p e.now }
+{
+    let other: u8 = if p { 3 } else { 1 };
+    match e {
+        Expr::Sym(_, _) => 0,
+        Expr::App(a) => match &a.0 {
+            Expr::App(b) => match &b.0 {
+                Expr::Head(h, _) => two_kind(p, *h, &b.1, &a.1),
+                Expr::Kw => {
+                    if p { field_kind(p, &b.1, &a.1) } else { 1 }
+                }
+                _ => other,
+            },
+            Expr::Head(h, _) => {
+                if same_head(*h, Head::Splat) { 3 } else { other }
+            }
+            _ => other,
+        },
+        _ => other,
+    }
+}
+
+/// How an element reads (`ds.nt_kind`): a field (0), an invalid element (1), an invalid field name (2),
+/// refused (3).
+fn nt_kind(p: bool, e: &Expr) -> u8
+    ensures { result ≡ ds.nt_kind p e.now }
+{
+    if is_pair(e) { 3 } else { elem_kind(p, e) }
+}
+
+/// A name's text (`ds.sym_name`).
+fn sym_name(e: &Expr) -> Vec<u8>
+    ensures { result ≡ ds.sym_name e.now }
+{
+    match e {
+        Expr::Sym(x, _) => x.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// A quoted name's text (`ds.qsym_name`).
+fn qsym_name(e: &Expr) -> Vec<u8>
+    ensures { result ≡ ds.qsym_name e.now }
+{
+    if let Expr::Quoted(x) = e {
+        if let Expr::Sym(t, _) = &**x {
+            return t.clone();
+        }
+    }
+    Vec::new()
+}
+
+/// A field's name (`ds.nt_name`).
+fn nt_name(e: &Expr) -> Vec<u8>
+    ensures { result ≡ ds.nt_name e.now }
+{
+    match e {
+        Expr::Sym(x, _) => x.clone(),
+        Expr::App(a) => match &a.0 {
+            Expr::App(b) => match &b.0 {
+                Expr::Head(h, _) => {
+                    if same_head(*h, Head::Token(TokenKind::Dot)) { qsym_name(&a.1) } else { sym_name(&b.1) }
+                }
+                Expr::Kw => sym_name(&b.1),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// A field's value (`ds.nt_value`): `x = v`'s `v`; a name or a property itself.
+fn nt_value(e: Expr) -> Expr
+    ensures { result ≡ ds.nt_value e }
+{
+    match e {
+        Expr::App(a) => {
+            let (f, v) = *a;
+            match f {
+                Expr::App(b) => {
+                    let (g, l) = *b;
+                    match g {
+                        Expr::Head(h, sp) => {
+                            if same_head(h, Head::Token(TokenKind::Dot)) {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), l))), v)))
+                            } else {
+                                v
+                            }
+                        }
+                        Expr::Kw => v,
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, l))), v))),
+                    }
+                }
+                other => Expr::App(Box::new((other, v))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// JuliaLowering's first error in its loop over the elements, those given the latest first: `rev[k - 1]`
+/// down to `rev[0]`, after the fields named `seen` (`ds.nt_err`).
+fn nt_err_from(p: bool, seen: Vec<Vec<u8>>, rev: &[Expr], k: usize) -> Option<u8>
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.nt_err p seen (reverse (take k rev.now)) }
+{
+    if k == 0 {
+        return None;
+    }
+    let e = &rev[k - 1];
+    let kind = nt_kind(p, e);
+    if kind == 0 {
+        let x = nt_name(e);
+        if mem(&x, &seen) {
+            return Some(0);
+        }
+        let mut more = seen;
+        more.push(x);
+        nt_err_from(p, more, rev, k - 1)
+    } else if kind == 3 {
+        nt_err_from(p, seen, rev, k - 1)
+    } else {
+        Some(kind)
+    }
+}
+
+/// Whether every element is a field, the elements given the latest first (`ds.all_fields`).
+fn all_fields_from(p: bool, rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.all_fields p (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        (nt_kind(p, &rev[k - 1]) == 0) & all_fields_from(p, rev, k - 1)
+    } else {
+        true
+    }
+}
+
+/// The fields' named tuple, given the latest first (`ds.nt_built`): `Core.NamedTuple{(:a, …)}`, bound
+/// first, called on `Core.tuple(v, …)`.
+fn nt_built(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.nt_built (ds.dsg n) (reverse rev) }
+{
+    let mut names = app(Core::Head(Head::Call), Core::CoreRef(b"tuple".to_vec()));
+    let mut vals = app(Core::Head(Head::Call), Core::CoreRef(b"tuple".to_vec()));
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => {
+                names = app(names, Core::Quoted(nt_name(&a)));
+                vals = app(vals, dsg(n, nt_value(a)));
+            }
+            None => {}
+        }
+    }
+    let curly = app(app(Core::Head(Head::Curly), Core::CoreRef(b"NamedTuple".to_vec())), names);
+    let call = app(app(Core::Head(Head::Call), Core::SsaRef(b"#callee".to_vec())), vals);
+    Core::SsaLet(b"#callee".to_vec(), Box::new((curly, call)))
+}
+
+/// A named tuple of the elements, given the latest first (`ds.nt_of`): JuliaLowering's first error, the
+/// fields' named tuple, or `bad` when an element is refused.
+fn nt_of(n: u64, p: bool, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.nt_of (ds.dsg n) p (reverse rev) }
+{
+    if let Some(k) = nt_err_from(p, Vec::new(), &rev, rev.len()) {
+        return Core::SyntaxErr(k);
+    }
+    if all_fields_from(p, &rev, rev.len()) {
+        nt_built(n, rev)
+    } else {
+        Core::Bad
     }
 }
 

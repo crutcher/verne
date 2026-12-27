@@ -72,6 +72,10 @@ function error_code(msg)
     occursin(r"^syntax: `(break|continue) .*` is not inside a `@label", msg) && return "label_in_loop"
     (startswith(msg, "syntax: labeled `break` outside of loop") || startswith(msg, "syntax: `continue` outside of a `while` or `for` loop")) &&
         return "label_outside"
+    # A named tuple's syntax error (#2044), JuliaLowering's `expand_named_tuple`'s, by Verne's code.
+    startswith(msg, "syntax: repeated named tuple field name") && return "syntax:0"
+    startswith(msg, "syntax: invalid named tuple element") && return "syntax:1"
+    startswith(msg, "syntax: invalid named tuple field name") && return "syntax:2"
     "other"
 end
 
