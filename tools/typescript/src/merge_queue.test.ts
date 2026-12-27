@@ -92,6 +92,22 @@ test("a removed name that is another module's constructor is not used (B57's for
   expect(removedButUsed(run, work, "origin/main")).toEqual([]);
 });
 
+test("a removed AnTT name another file imports from a different module is not used (#3016's is_gt)", () => {
+  const { work, commit } = fixture();
+  commit("crates/e/specs/Ops.antt", "pub is_gt : ℕ → Bool\nis_gt n = true\n", "define");
+  commit("crates/x/specs/Lib.antt", "from Rattle.core.specs.Traits.Cmp use Ordering, is_ge, is_gt\nabove = is_gt\n", "core's is_gt");
+  commit("crates/e/specs/Use.antt", "from Rattle.e.specs.Ops use is_gt\nf = is_gt\n", "eval's own");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("crates/e/specs/Ops.antt", "pub other : ℕ → Bool\nother n = true\n", "a layer removes eval's is_gt");
+  expect(removedButUsed(run, work, "origin/main").map(f => f.detail.split(":")[0])).toEqual(["`is_gt`", "`is_gt`"]);
+  expect(removedButUsed(run, work, "origin/main").every(f => f.detail.includes("crates/e/specs/Use.antt"))).toBe(true);
+});
+
+test("a deleted file's definitions are removed from it, not from /dev/null", () => {
+  expect(removedDefinitions("--- a/gone.rt\n+++ /dev/null\n-pub fn gone() {}\n")).toEqual(["gone"]);
+});
+
 const stack = (number: number, prs: [number, string][]): Stack => ({ number, base: "main", prs: prs.map(([n, s]) => ({ number: n, state: s })) });
 
 test("the plan: a stack's bottom layers at once, everything else alone", () => {

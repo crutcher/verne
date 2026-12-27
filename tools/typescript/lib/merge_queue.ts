@@ -341,13 +341,18 @@ export function removedDefinitions(diff: string): string[] {
 
 /** `removedDefinitions`, each name with the file kinds (`.rt`, `.antt`) it was defined in. */
 export function removedDefinitionsByKind(diff: string): Map<string, Set<string>> {
+  return new Map([...removedDefinitionsByFile(diff)].map(([n, fs]) => [n, new Set([...fs].map(f => (f.endsWith(".rt") ? ".rt" : ".antt")))]));
+}
+
+/** `removedDefinitions`, each name with the files it was removed from. */
+export function removedDefinitionsByFile(diff: string): Map<string, Set<string>> {
   const removed = new Map<string, Set<string>>(), added = new Set<string>();
   let file = "";
   for (const line of diff.split("\n")) {
-    if (line.startsWith("+++ ")) { file = line.slice(6); continue; }
-    if (line.startsWith("--- ")) continue;
-    const kind = file.endsWith(".rt") ? ".rt" : ".antt";
-    if (line.startsWith("-")) { const n = definedName(line.slice(1), file); if (n) removed.set(n, (removed.get(n) ?? new Set()).add(kind)); }
+    // A deleted file's `+++` is /dev/null: its name is on the `---` line.
+    if (line.startsWith("--- ")) { if (line !== "--- /dev/null") file = line.slice(6); continue; }
+    if (line.startsWith("+++ ")) { if (line !== "+++ /dev/null") file = line.slice(6); continue; }
+    if (line.startsWith("-")) { const n = definedName(line.slice(1), file); if (n) removed.set(n, (removed.get(n) ?? new Set()).add(file)); }
     else if (line.startsWith("+")) { const n = definedName(line.slice(1), file); if (n) added.add(n); }
   }
   for (const n of added) removed.delete(n);
@@ -370,7 +375,9 @@ export function codeOf(line: string, file: string): string {
 export function removedButUsed(run: Runner, cwd: string, base: string): Finding[] {
   const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
   const out: Finding[] = [];
-  for (const [name, kinds] of [...removedDefinitionsByKind(diff)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+  let anttFiles: string[] | null = null;
+  for (const [name, from] of [...removedDefinitionsByFile(diff)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const kinds = new Set([...from].map(f => (f.endsWith(".rt") ? ".rt" : ".antt")));
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const word = new RegExp(`(?<![\\w'\\-])${esc}(?![\\w'\\-])`);
     const globs = [...kinds].map(k => `*${k}`);
@@ -389,7 +396,15 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
         ? new RegExp(`\\blet\\s+(?:mut\\s+)?${esc}\\b|[(,]\\s*(?:mut\\s+)?${esc}\\s*:|\\|[^|\\n]*\\b${esc}\\b[^|\\n]*\\||\\bfor\\s+${esc}\\b`
           + `|\\bghost\\s*\\{\\s*from\\s+[\\w.]+\\s+use\\s+[^}]*(?<![\\w'\\-])${esc}(?![\\w'\\-])`)
         : new RegExp(`\\blet\\s+${esc}(?![\\w'\\-])|\\(${esc}\\s*:|λ[^.\\n]*(?<![\\w'\\-])${esc}(?![\\w'\\-])`);
-      return b.test(text);
+      if (b.test(text)) return true;
+      // An AnTT file that imports the name from a module other than the one it was removed from means
+      // that module's (#3016: #2944 removed eval's `is_gt`; rattle/expect imports core's `Traits.Cmp.is_gt`).
+      if (f.endsWith(".antt")) {
+        anttFiles ??= run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+        const files = anttFiles;
+        return anttImports(text.split("\n"), f).some(i => i.name === name && !moduleFiles(i.mod, files).some(m => from.has(m)));
+      }
+      return false;
     };
     const bound = new Map<string, boolean>();
     const uses = parsed.filter(p => {
