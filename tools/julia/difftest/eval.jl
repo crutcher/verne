@@ -310,10 +310,10 @@ end
 
 # `parse(T, s)` and `tryparse(T, s)` (#2612): `T` by its index in `PARSE_TYPES` (the driver's `parse_type`),
 # `s` as `str_arg` reads it; an `ArgumentError` or an `OverflowError` with its message in hex.
-const PARSE_TYPES = [Int64, Bool, UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128]
+const PARSE_TYPES = [Int64, Bool, UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128, Float64]
 
 function parse_line(t, k, a)
-    T = PARSE_TYPES[min(k, 10) + 1]
+    T = PARSE_TYPES[min(k, 11) + 1]
     s = str_arg(a)
     result = try
         t == 0 ? parse(T, s) : tryparse(T, s)
