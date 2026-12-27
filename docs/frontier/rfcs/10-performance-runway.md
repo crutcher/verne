@@ -13,8 +13,8 @@ Verne already writes down what one step of a Julia program does: `move` in [`Eva
 most of such a step is known beforehand: which statement comes next, what `+` names, which method a call chooses.
 A script works all that out ahead of time. What's left, arithmetic, branches and the new state, is the compiled
 method. We call this *melting* (the usual name is partial evaluation). The script needn't be trusted: a proved
-checker can accept or refuse each result. So **one definition gives both the meaning and the fast code**. (Today's
-widest script still has three operations on numbers by hand.)
+checker can accept or refuse each result. So **one definition gives both the meaning and the fast code**. (The script
+behind the times below still has three operations on numbers by hand; the one whose graphs are checked has none.)
 
 This is the summing loop, from [`programs.jl`][progs]:
 
@@ -37,7 +37,7 @@ if (0u64 as i64) < (n as i64) {
 }
 ```
 
-That is a result on our research definition of Julia (#2239), not on `main`'s, and this code ran but isn't proved.
+That is a result on our research definition of Julia (#2239), not on `main`'s, and this code ran but isn't proved. A plainer version of it [is][rattlefn].
 The upside is large: fast code that is right because the definition says so, for every method that melts. How many
 will is open.
 
@@ -84,36 +84,38 @@ So with sound rows the listener answers as before, for every state, budget and f
 ## From Julia's text to the answer
 
 Two warnings. Most of our evidence is about the definition that doesn't ship; `main` needs the right-hand column. And
-**the graphs that are proved aren't the ones that were timed:** a plainer script makes them, one that also writes the
-evidence for the checker. Joining the two scripts is under way.
+**what is proved isn't what was timed.** [One script][proved] now makes graphs for many methods and the evidence for the
+checker too, but the times below belong to older code, without a proof.
 
 | Link | Research definition | `main`'s `EvalIr` |
 |---|---|---|
 | Julia's text → statements | trusted: Julia lowers, a script exports | tested; [not proved for method bodies][ledger] |
 | the definition is Julia | tested: [of 1,163 programs][trunk] 716 end as in Julia, 5 differ, 442 stop | tested: the conformance programs |
-| one step → a program that can melt | [proved][C56], for an older version | two methods: [proved, statement by statement][main]. The whole step: ran on 265 moves †‡ |
-| that program → a graph of blocks | [proved][proof] for each graph that the checker accepts: ten methods, two of them only up to an early stop | the same theorem, for the two |
-| graph → loop on machine words | proved for the loop above †‡; the others ran | nothing |
-| loop → Rattle code | **ran**: [1,108 stops compared][sink] | nothing |
+| one step → a program that can melt | [proved][C56], for an older version | [proved][main] for the whole of `move`: when the translated code finishes, it has made the same move |
+| that program → a graph of blocks | [proved][proof] for each graph that the checker accepts: [25 of 30 methods by lot][proved], blind, up to the last move | the same theorem, for five small examples. That the checker saw the graph in the theorem is trusted, on both sides |
+| graph → Rattle code | [proved][rattlefn] for eight small methods on numbers, for every budget and argument. That the checker saw the same graph is trusted. The code that was timed only ran: [1,108 stops compared][sink] | nothing |
 | Rattle code → executable | Rattle's own verdict and trusted base | the same |
-| a running state is one that the row fits | [proved for one call][redefine]; a guard for any graph, proved †‡ but not yet in Rattle | **only with this method alone in the program** |
-| enter, leave, go on | proved †‡: same states, counts and pauses, for every graph that the checker accepts | [proved][lemma], for sound rows |
+| a running state is one that the row fits | [proved for one call][redefine]; a guard for any graph, [proved][driver] but not yet in Rattle | no guard for a graph. One written by hand for `x + 1` is [proved][main] for any process in which `Main` has no `+` of its own |
+| enter, leave, go on | [proved][driver]: same states, counts and pauses, for every graph that the checker accepts, and [for the eight functions][rattlefn]. Rows are used only with one thread that waits for nothing, after all input is read | [proved][main] for every accepted graph, and [for sound rows][lemma] |
 
-**Three gaps matter most:** Rattle code from a graph, with proof; a guard that works with `Base` loaded; and the
-whole step of `main`, proved to melt right.
+**Three gaps matter most:** a guard in Rattle that recognises a running state, with the code that reads the arguments out
+and writes the new state back; Rattle code for graphs that write to memory; and graphs of `main`'s step that hold with
+`Base` loaded.
 
-`main`'s two methods are `x + 1` and a sum. [The theorem][main] covers every argument, caller, fuel and budget, but
-only from the first statement up to the last, for the evaluator of `e3caf81f5`. A newer trial †‡ repeats it at
-`df4811234` and adds one call by hand.
+`main`'s five examples are `x + 1`, a sum, a call, a loop over a tuple, and `x + 1` in the table of methods that the
+prelude leaves. [The theorem][main] is about `EvalIr` at `df4811234` and covers every state and budget, but it holds
+for any way to look a graph up, also one that never finds any. The five graphs fix a nearly empty process, so no
+state of a real run with the prelude fits one.
 
 ## What the numbers say
 
-All are from a shared, mostly busy machine, and from the research definition. **None of the fast code here is proved.**
+All are from a shared, mostly busy machine, and from the research definition. **None of the code timed here is proved.**
 
 | Question | Answer | Limits |
 |---|---|---|
 | How many methods melt, chosen by lot and unseen? | [25 of 30][wide], all but the last move | 19 of them return Julia's answer on at least half of the inputs. Nine are two to four moves long, three have a loop, one goes over a vector. The lot had quotas: no share of `Base` |
-| Loops over vectors? | 6 of 20, after repairs 10 of 20 others; 12 with a longer limit of moves †‡ | tested on eight inputs each, nothing proved or timed |
+| The same, with graphs that the proved checker accepts? | [25 of 30][proved] others, all but the last move | 22 return on at least half of the inputs. Half make 18 moves or fewer; six can loop, four of these over a vector. Three throw on some input where Julia returns, because our image lacks methods. Nothing timed |
+| Loops over vectors? | 6 of 20; with repairs, 10 of 20 others; 12 with a longer limit of moves †‡ | tested on eight inputs each, nothing proved or timed |
 | Work per trip of such a loop? | `_foldl_impl` from 3,912 to 244 instructions, `clamp!` from 7,333 to 520 †‡ | counted, not timed |
 | A million trips of the sum? | [262 µs][sink]. Plain Rattle 203, `julia -O1` 340 | **`julia -O2`, the default: some 2 ns.** It finds the formula |
 | One short call from outside, 13 functions? | [94 to 501 ns][base], `julia -O2` 1.8 to 3.2 | four fifths go into writing the state, twice. Written once, and with the chosen method remembered: 55 to 264 |
@@ -142,7 +144,7 @@ to `XCode` (#2413). The row for `>` also needs #2730. Rows help only runs throug
 | **1. The lemma,** #2917 | says what any fast path in the machine owes | 139 lines of AnTT to read, a few changed at the `XCode` switch (guess). Nothing runs | delete one file |
 | **2. The hook, with an empty table** | a tested place for proved replacements | 100 to 200 lines in `eval` (guess), one test per turn, and the table as an argument on the way from `cli` through `lower`. `s_listen_with`'s contract stays word for word | empty table = today's code |
 | **3. Two rows by hand:** the sum loop, then `>` on `Int64` | the loop, whose theorem exists, shows the speed. `>`, once it's Julia's source again (#2730), shows whether a guard holds with `Base` loaded | 200 to 500 lines each (guess), outside `main` until the numbers are in | remove the rows |
-| **4. Rows from the script** | no proof by hand per method, so a change of `move` means running it again | the checker: 1,600 lines of Rattle, specs and proofs, resting on 4,200 lines of AnTT ‡. The proof from graph to Rattle, not written: size unknown. Generated files in the build | remove the rows; the checker can stay outside |
+| **4. Rows from the script** | no proof by hand per method, so a change of `move` means running it again | the checker: 1,600 lines of Rattle, specs and proofs, resting on 4,300 lines of AnTT. For each method 120 to 790 printed lines of Rattle and proof (the [eight][rattlefn] that exist, for the research definition). Printing for `main`'s step: not written, size unknown. Generated files in the build | remove the rows; the checker can stay outside |
 | **5. Loops, then vectors** | the first programs where it should show | `Vector` on `main` (#2060). Size unknown | the same |
 
 **Build time.** We have no figure for `main` **[open number: steps 2 and 3 measure it]**. In a research build, adding
@@ -162,7 +164,7 @@ would need a `verne build FILE` and Rattle installed: later, and not promised he
 | Instead | It wins when | It loses when |
 |---|---|---|
 | **Fast paths by hand,** as today's stand-ins | there are few, and small. `!=` took 13 lines of proof by hand (#2703) | they bypass a method that the user defined, or there are many |
-| **A script that writes Rattle straight from Julia's lowered form,** with a theorem for each method | numbers without objects. It exists: [15 `Int64` methods][C37], proved down to Rattle, `gcd` in 41 to 59 ns (`julia -O1` 56 to 67). It has the link that melting lacks, and step 4 should borrow its last part | 1,215 lines by hand for 15 methods, with rules of their own for loops and products. It gives answers, not states after `k` turns |
+| **A script that writes Rattle straight from Julia's lowered form,** with a theorem for each method | numbers without objects. It exists: [15 `Int64` methods][C37], proved down to Rattle, `gcd` in 41 to 59 ns (`julia -O1` 56 to 67) | 1,215 lines by hand for 15 methods, with rules of their own for loops and products. It gives answers, not states after `k` turns |
 | **One faster interpreter** | code runs once, calls are short, nobody has Rattle. It helps every program | long loops: it still reads each statement each time |
 | **Rewrites inside `XCode`** (#1695, #1711) | the result is still `XCode`, as with inlining | the interpreter's cost per statement stays. They combine: melting takes whatever `XCode` it gets |
 | **A proof per method in AnTT,** without a checker | there are one or two rows (step 3) | graphs are large: 274 s for one, above |
@@ -178,9 +180,9 @@ WebAssembly, and reports 2.17 times on a JavaScript one. So melting alone is no 
 
 | Risk | Shown by |
 |---|---|
-| **The guard eats the gain.** A look at a prepared table takes [about 2 ns][redefine], but nothing fills the table at run time. The general guard visits 57 to 69 values if state and row share the definitions in memory, 144,000 if not †‡ | step 3: a million calls of `>`, with and without the row |
-| **`main`'s step doesn't melt whole.** Its 3,009 definitions are translated, without a proof †‡ | under way, outside `main` |
-| **Only small methods melt.** Graphs over the size limit, lists of unknown length and vectors that grow stop the rest | the next blind draw, with its count of accepted graphs **[open number]** |
+| **The guard eats the gain.** A look at a prepared table takes [about 2 ns][redefine], but nothing fills the table at run time. The general guard [visits][driver] 57 to 69 values if state and row share the definitions in memory, 128,000 to 145,000 if not | step 3: a million calls of `>`, with and without the row |
+| **`main`'s graphs fit no real state.** Its step of 3,009 definitions is [translated, with proof][main], but the graphs made from it hold for a nearly empty process | a graph entered from a state that the prelude really leaves **[not tried]** |
+| **Only small methods melt.** In the [last blind draw][proved] 25 of 30 graphs were accepted and got to the last move, but most are short. Tests on unknown objects, and too many cases, stop three of the rest | the next draw, from methods that programs spend their time in **[not tried]** |
 | **Rows that never hit.** Right code may do nothing at all | a test for each row that fails when the table is emptied |
 | **The definition is wrong,** and the fast code with it | conformance runs against Julia, as today |
 
@@ -193,7 +195,7 @@ A low number tells us what to improve next. It doesn't end the research, and put
 | The three under *What we ask* | the maintainer |
 | May proved rows stand beside Julia's source for `Base`, where stand-ins would be deleted? | the maintainer, on #2065 |
 | Which of the two definitions is Julia (#2239)? Steps 1 to 3 use `main`'s | both sides, later |
-| Prove the printer to Rattle once, or let Rattle check each function? | RFC 10's authors, by trying both on the sum |
+| Prove the printer to Rattle once, or let Rattle check each function? The second [works for eight][rattlefn] | RFC 10's authors |
 | Does a row survive an unrelated definition? At first, any change switches it off | RFC 10's authors, with #1553 |
 | May a host give up exact pauses, for more speed? | the maintainer, with RFC 03 |
 
@@ -207,7 +209,10 @@ A low number tells us what to improve next. It doesn't end the research, and put
 [wide]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/melt/README.md#thirty-more-with-a-wider-script
 [sink]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/melt-sink/README.md
 [base]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/melt-base/README.md
-[main]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/melt-main/README.md
+[main]: https://github.com/crutcher/verne/blob/e036bf03b/docs/frontier/rfc02/melt-main/README.md
+[driver]: https://github.com/crutcher/verne/blob/e036bf03b/docs/frontier/rfc02/melt-proof/README.md
+[rattlefn]: https://github.com/crutcher/verne/blob/9a1d5fc22/docs/frontier/rfc02/melt-rattle/README.md
+[proved]: https://github.com/crutcher/verne/blob/bd94fafa1/docs/frontier/rfc02/melt-proved/README.md
 [proof]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/melt-proof/README.md
 [redefine]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/redefine/README.md
 [C37]: https://github.com/crutcher/verne/blob/7c16542c3/docs/frontier/rfc02/register/claims.md
