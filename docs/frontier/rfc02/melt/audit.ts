@@ -2,7 +2,7 @@
 // with a resume can still enter the full move. Report native numbers
 // separately to distinguish map writes and equality from table queries.
 import { strict as assert } from "node:assert";
-import { type Program, specialise, parameter, start, execute } from "./specialise";
+import { type Program, specialise, parameter, callers, start, execute } from "./specialise";
 import { Op, code, loadCode, num, zero, nil, pair, equal } from "./values";
 import { run, stats } from "./counter";
 import { entries } from "./check";
@@ -60,9 +60,9 @@ if (import.meta.main) {
   for (const m of entries(startPath())) {
     for (const top of [false, true]) {
       const pattern = fill(m.state, Array.from({ length: m.argc }, () => parameter(true)),
-        parameter(), top ? nil : parameter(), parameter(true));
+        parameter(), top ? nil : callers(), parameter(true));
       const p = specialise(root, pair(zero, nil), pattern);
-      console.log(m.name, top ? "top" : "open", p.blocks, p.instructions, JSON.stringify(audit(p)), "skipped", p.skipped);
+      console.log(m.name, top ? "top" : "prefix", p.blocks, p.instructions, JSON.stringify(audit(p)), "skipped", p.skipped);
     }
   }
 }

@@ -2,7 +2,7 @@
 // in EVAL_WORK. The extra pair per method tests the initial dispatch.
 import { appendFileSync, copyFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { selection, source } from "./draw";
+import { selection, source } from "./original";
 
 if (!process.env.TERM_DIR) throw Error("Set TERM_DIR to the folder 'work' under the path that ../one-evaluator/generate.ts prints");
 export const term = process.env.TERM_DIR;
@@ -13,18 +13,23 @@ export const methods = selection.map(({ suite, name, argc }: { suite: string; na
   return { suite, name, id, argc: argc ?? (["gcds", ">", "*"].includes(name) ? 2 : 1) };
 });
 
-function run(cwd: string, ...cmd: string[]) {
+export function run(cwd: string, ...cmd: string[]) {
   const p = Bun.spawnSync(cmd, { cwd, stderr: "inherit", maxBuffer: 64 << 20 });
   if (!p.success) throw Error("failed " + cmd.join(" "));
   return p.stdout.toString().trim();
 }
 
-export function prepare() {
+export function encoder() {
   if (!process.env.EVAL_WORK) throw Error("Set EVAL_WORK to a scratch directory");
   const gen = resolve(import.meta.dir, "../one-evaluator/gen");
   const dir = run(gen, "bun", "stage.ts");
   run(dir, "bun", gen + "/bodies.ts");
   run(dir, "bun", gen + "/gen.ts");
+  return dir;
+}
+
+export function prepare() {
+  const dir = encoder();
   const suites = Array.from(new Set(methods.map(m => m.suite)));
   for (const suite of suites) {
     const file = suite + "Image.antt";

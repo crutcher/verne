@@ -4,9 +4,9 @@
 the choice of methods included, exists as one term of a small language, run by one interpreter (`one-evaluator` on the branch `rfc02/engines-fast`). [specialise.ts](specialise.ts),
 442 lines, works out ahead of time everything in that term that doesn't depend on a method's inputs. **The question: is what's left compiled code, or still an interpreter?**
 
-**The answer, for ten small methods on `Int64`: compiled code, if nobody called the method.** If the caller is unknown, every move melts except the last one, the `return` or
-the `throw`, and that one goes back to the interpreter: how a value is delivered depends on the statement that waits for it. **Nothing here is proved**, and the
-specialiser gives up on some other methods (below). When it gives up, the interpreter goes on from the same state.
+**The answer, for ten small methods on `Int64`: compiled code, up to the last move.** That one, the `return` or the `throw`, melts only if nobody called the method: how a value is delivered depends
+on the statement that waits for it. So with an unknown caller the code stops before it and leaves it to the interpreter, for 2,752 to 3,388 instructions a call (8,382 for the `throw`). **Nothing here is proved**, and the
+specialiser gives up on many other methods: [of thirty drawn by lot](#thirty-methods-by-lot) 15 melt, and none of those goes round a loop. When it gives up, the interpreter goes on from the same state.
 
 | Method | Instructions a move, interpreted | Specialised, no caller | Above a caller, last move included | Size, instructions |
 |---|--:|--:|--:|--:|
@@ -32,16 +32,36 @@ heap of up to 207 objects, `two_boxes` takes 34.58 and `per_round` 32.01; `gcds`
 arguments, the heap, how many objects there are. Serial numbers, published addresses, other tasks and caught exceptions are as at the start of a program in the table; hiding them too
 (`HIDE=1`) changes nothing but the cost, by one or two pairs a move, which takes `pairs` to 30.89.
 
+## Thirty methods by lot
+
+| Of 30 methods from the 283 that our exported images have | |
+|---|--:|
+| melt, last move aside, **measured blind** | **15** |
+| melt after one repair made with these in view: a vector's header is checked on entry, and the rest stays unknown | 19 |
+| of the 19, ever returned normally | 14 |
+| of the 19, can go round a loop | 0 |
+
+**Read 19 of 30 as "straight code melts".** Of the 14 that return, 12 took the same number of moves on every input we gave them: `length`, `firstindex`, `eachindex`, `axes1`, `midpoint`, `+%`, `-`, `<`, `bswap`,
+`top_set_bit`, `unchecked_oneto` and a constructor, `Box`. `StepRange` and `UInt64(::Int64)` have more than one path. The four drawn for their loops all fail. Five only throw: four as Julia does,
+and `collect_to!` with a `MethodError` where Julia returns the vector, since our image lacks a method of `iterate`. That one says nothing.
+
+The blind count gave each method eight small inputs, words from 0 to 7 and vectors of up to four. With up to 150 harder ones each (`HARD=1`: the edges of `Int64`, wide random words, malformed characters,
+vectors of up to 30) the code of all 19 still agrees with our interpreter on every state, and the same 14 return.
+
+The other eleven, by the first obstacle: the length of a vector's memory, as soon as an element is read or written (`fill_with!`, `reverse!`, `swap_first!`, `_iterate_abstractarray`, `squares`); the limit on
+blocks (`power`, `ndigits0zpb`); too many questions in one move (`acot`, `acotd`, `_string_n`); a tuple indexed by an unknown number (`dec`). [lot.tsv](lot.tsv) is the draw, [lot-results.tsv](lot-results.tsv) has each method.
+The order: the specialiser was finished, then the lot was drawn, then the test program was written, then it ran once on them.
+
 ## Where it gives up
 
-We tried ten methods more, with no caller: the five example functions that the lot had left out, and five of `Base`. Five melt (`sref`, `sfield`, `twice`, `two_fields`, `abs`). Five don't:
+Before the lot we tried ten methods more, with no caller: the five example functions that the lot had left out, and five of `Base`. Five melt (`sref`, `sfield`, `twice`, `two_fields`, `abs`). Five don't:
 
 * **`div(::Int64, ::Int64)`, `gcd`, `lcm`, `isqrt`:** the definition's own arithmetic asks an unknown number too many questions in one move: signs in a division, bits in a count of zeros.
   The limit is 32 questions a block. With 1,024, `div` melts into 32,570 instructions for one division. `gcd` still gives up, after 6.8 million instructions, and
   `isqrt` wasn't done after five minutes.
 * **`power`,** a loop of nine lines: it needs 6,745 blocks, the limit is 2,048, and comes to 126,967 instructions. There's a block for each way in which registers share values, and those multiply.
 
-None of the twenty takes an object from its caller, or reads one that it didn't make. A value of unknown type means a choice of methods at run time, and that wasn't tried.
+None of these twenty takes an object from its caller, or reads one that it didn't make. A value of unknown type means a choice of methods at run time, and that wasn't tried.
 
 ## How we know
 
@@ -72,8 +92,13 @@ docs/frontier/rfc02/definition/check.sh --version
 cd docs/frontier/rfc02/melt
 export TERM_DIR=$(bun ../one-evaluator/generate.ts | tail -1)/work    # the definition as a term, half a minute
 export STARTS=$(bun prepare.ts)       # the first state of each method, by AnTT
-SAMPLES=10 bun table.ts               # the table; without SAMPLES, 13 minutes
+SAMPLES=10 bun table.ts controls after   # the ten; without SAMPLES, 13 minutes
+export IMAGES=$(bun images.ts)        # every image, by AnTT
+bun table.ts draw                     # the thirty, without the repair and with it
+HARD=1 COUNT=40 bun measure.ts 15 after  # one of them on harder inputs: its rank plus 9
+bun pool.ts > $EVAL_WORK/pool; bun draw.ts $EVAL_WORK/pool | diff lot.tsv -
 bun audit.ts $STARTS; bun cost.ts $STARTS; bun antt.ts $STARTS
+bun catch.ts; bun headers.ts; bun calls.ts   # a handler in the caller; vectors at an offset; calls inside a method
 ```
 
 Other methods: `METHODS="Programs:power:2 Base:gcd:2" bun prepare.ts`, with the same variable for `audit.ts` and `antt.ts`: the image, the name, the number of `Int64` arguments.

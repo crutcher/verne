@@ -1,7 +1,7 @@
 // Specialise a repeated Core call. Parameters are opaque trees or numbers.
 // A block accepts one exact pattern of pairs with parameters at the holes.
 // It returns a complete tree and transfers registers to the next block.
-import { type Code, type V, Kind, Op, zero, num, pair, clos, calc, equal } from "./values";
+import { type Code, type V, Kind, Op, zero, num, pair, clos, calc, equal, field } from "./values";
 import { inspect, nativeRead, type Counts } from "./counter";
 import { shortcut } from "./native";
 
@@ -11,9 +11,13 @@ class Stop {
 type Action = "arg" | "left" | "right" | "prim" | "pair" | "native";
 class Expr implements V {
   open = true;
+  callers = false;
   mark = 0;
   c!: Code;
   writes: [V, V][] = [];
+  // Simultaneous observations of this exact map. Keys may alias. A
+  // write creates a new map with no observations, even for other keys.
+  reads: [V, V][] = [];
   previous?: Expr;
   constructor(readonly op: Action, readonly natural: boolean, readonly i = 0,
               readonly a: V = zero, readonly b: V = zero) {}
@@ -23,6 +27,21 @@ class Expr implements V {
   get n(): bigint { throw new Stop("number"); }
 }
 export const parameter = (natural = false): V => new Expr("arg", natural);
+// Keys must be ordinary entry parameters. Row templates have fresh
+// parameters. The entry binder checks every row before taking a move.
+export function checkedMap(rows: [V, V][]): V {
+  const map = new Expr("arg", false);
+  map.reads = rows;
+  return map;
+}
+export function callers(): V {
+  const tail = new Expr("arg", false);
+  tail.callers = true;
+  return tail;
+}
+class Handoff {
+  constructor(readonly why: "return" | "throw") {}
+}
 
 // On canonical encodings equality is structural. Unknown fields can be
 // the very same parameter. A natural differs from its successor.
@@ -67,11 +86,16 @@ class Patterns {
       const index = from.push(v) - 1;
       seen.set(v, index);
       if (v instanceof Expr) {
-        tags.push(v.natural ? "n" : "v");
+        tags.push(v.callers ? "stack" : v.natural ? "n" : "v");
         const arg = new Expr("arg", v.natural);
+        arg.callers = v.callers;
         to[index] = arg;
         tags.push("w" + v.writes.length);
         for (const [k, val] of v.writes) arg.writes.push([visit.call(this, k), visit.call(this, val)]);
+        if (v.reads.length) {
+          tags.push("r" + v.reads.length);
+          for (const [k, val] of v.reads) arg.reads.push([visit.call(this, k), visit.call(this, val)]);
+        }
         return arg;
       }
       if (v.k !== Kind.Pair) throw new Stop("escaping closure");
@@ -97,6 +121,7 @@ type Block = { tree: V; args: V[]; body: Path; slots: number[] };
 type Copy = [number, number];
 type Exit = { tag: "case"; test: Ref; arms: Path[] }
   | { tag: "next"; result: Ref; actual: Ref[]; block: Block; copies: Copy[] }
+  | { tag: "handoff"; why: "return" | "throw" }
   | { tag: "resume"; why: string };
 type Path = { lines: Line[]; exit: Exit };
 export type Program = { entry: Block; blocks: number; instructions: number; reasons: string[]; skipped: number };
@@ -141,10 +166,14 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
 
   function reduce(tree: V, choices: number[]) {
     let branch = 0, left = 10_000_000;
+    let touched = false;
     const projections = new Map<V, Expr[]>();
     const tests = new Map<Expr, number>();
     function project(x: V, right: boolean): V {
       if (x instanceof Expr) {
+        // Probe with an empty tail only to identify the final move.
+        // Both projections of nil are zero. Never emit this move.
+        if (x.callers) { touched = true; return zero; }
         if (x.natural) throw new Stop("not a pair");
         if (!projections.has(x)) projections.set(x, []);
         return projections.get(x)![+right] ??= new Expr(right ? "right" : "left", false, 0, x);
@@ -197,7 +226,10 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
                 if (!x.natural && branch > 0) throw new Stop("opaque branch");
                 // Comparison has only three results.
                 const max = x.op === "prim" && x.i === 12 ? 2 : count;
-                if (branch === choices.length) throw new Branch(x, Math.min(count, max));
+                if (branch === choices.length) {
+                  if (touched) throw new Stop("decision after caller access");
+                  throw new Branch(x, Math.min(count, max));
+                }
                 arm = choices[branch++];
                 if (arm < count) tests.set(x, arm);
               }
@@ -241,6 +273,10 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
                 if (c.i === 20)
                   result.writes = [[arg.a.a.b, arg.a.b], ...rows.slice(0, 1)];
                 if (c.i === 1) {
+                  if (arg.b instanceof Expr) {
+                    for (const [key, val] of arg.b.reads)
+                      if (key === arg.a.b) return pair(num(1), val);
+                  }
                   for (const [key, val] of rows) {
                     const hit = same(key, arg.a.b);
                     if (hit) return pair(num(1), val);
@@ -275,7 +311,15 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
       }
       throw new Stop("unfold limit");
     }
-    return go(root, pair(fixed, tree));
+    const out = go(root, pair(fixed, tree));
+    if (touched) {
+      // A local catch can need the entire trace and still stay inside.
+      const end = field(out, 9);
+      if (end.a.n === 1n && end.b.a.n === 0n) throw new Handoff("return");
+      if (end.a.n === 1n && end.b.a.n === 2n) throw new Handoff("throw");
+      throw new Stop("caller access inside method");
+    }
+    return out;
   }
 
   const entry = link(initial).block;
@@ -289,7 +333,9 @@ export function specialise(root: Code, fixed: V, initial: V): Program {
         const { block: target, from } = link(out);
         exit = { tag: "next", result: ref(out), actual: from.map(ref), block: target, copies: [] };
       } catch (err) {
-        if (err instanceof Branch && ++forks <= 32 && err.count <= 16) {
+        if (err instanceof Handoff) {
+          exit = { tag: "handoff", why: err.why };
+        } else if (err instanceof Branch && ++forks <= 32 && err.count <= 16) {
           const test = ref(err.x);
           const arms = Array.from({ length: err.count + 1 }, (_, i) => build([...path, i], new Map(regs)));
           exit = { tag: "case", test, arms };
@@ -394,12 +440,33 @@ export function start(program: Program, tree: V) {
     if (!(v instanceof Expr)) { visit(v.a, x.a); visit(v.b, x.b); }
   }
   visit(program.entry.tree, tree);
+  // Bind the extra registers by lookup. Check the closed parts too.
+  // If a row is absent or differs, decline on the unchanged input.
+  let lookups = 0, declined = false;
+  function match(v: V, x: V): boolean {
+    if (!v.open) return equal(v, x);
+    if (inputs.has(v)) return equal(inputs.get(v)!, x);
+    inputs.set(v, x);
+    if (v instanceof Expr) return !v.natural || x.k === Kind.Num;
+    return x.k === Kind.Pair && match(v.a, x.a) && match(v.b, x.b);
+  }
+  for (const v of program.entry.args) {
+    if (!(v instanceof Expr)) continue;
+    for (const [key, row] of v.reads) {
+      const k = inputs.get(key);
+      if (!k) throw Error("map key must be an entry argument");
+      lookups++;
+      const found = shortcut(1, pair(pair(zero, k), inputs.get(v)!));
+      if (!found?.a.n || !match(row, found.b)) declined = true;
+    }
+  }
   const args: V[] = [];
   program.entry.args.forEach((x, j) => args[program.entry.slots[j]] = inputs.get(x)!);
-  return { block: program.entry, args };
+  return { block: program.entry, args, declined, lookups, handoff: undefined as Handoff["why"] | undefined };
 }
 
 export function execute(cursor: ReturnType<typeof start>, t: Counts) {
+  if (cursor.declined) return;
   const regs = cursor.args;
   const get = (r: Ref) => typeof r === "number" ? regs[r] : r;
   let p = cursor.block.body;
@@ -427,6 +494,10 @@ export function execute(cursor: ReturnType<typeof start>, t: Counts) {
     }
     t.ops++;
     const exit = p.exit;
+    if (exit.tag === "handoff") {
+      cursor.handoff = exit.why;
+      return;
+    }
     if (exit.tag === "resume") return;
     if (exit.tag === "next") {
       const result = get(exit.result);

@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { type Code, type V, field, num, nil, pair, equal } from "./values";
 import { type Bank, run } from "./counter";
 import { entries, input, stack } from "./check";
-import { source } from "./draw";
+import { source } from "./original";
 import { ended, fill } from "./baseline";
 
 export type Method = ReturnType<typeof entries>[number];
