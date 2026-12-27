@@ -48,6 +48,10 @@ says how the setup is picked.
 - [`known_differences.txt`](known_differences.txt): programs on which Verne is known to differ from
   Julia, `ID # why, #ISSUE`, each for a filed bug. A run counts them as `known`, not `differ`; `check`
   runs them too and fails for one that no longer differs, which then leaves the list.
+- [`areas.tsv`](areas.tsv): which area of Julia's code each test file tests, for the coverage map
+  (#2541, #2862): `PATTERN<TAB>ROOT<TAB>GROUP<TAB>FILE`, the first matching row winning
+  (`test/strings/*.jl` is `base/strings/`, `stdlib/*/test/*.jl` the package). `julia_tests.ts coverage
+  [--json OUT]` counts the last run's verdicts by test file and by area with it.
 
 The programs themselves are generated, not kept: they are a function of the commit and the extractor,
 written to `build/julia_tests/programs/` with the last run's report (`build/julia_tests/report.tsv`:
