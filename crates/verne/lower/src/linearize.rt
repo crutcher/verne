@@ -53,12 +53,15 @@ pub struct Build {
     pub extra: usize,
     pub base: usize,
     pub defs: Vec<Def>,
+    /// The `finally` blocks being lowered (#2091), the innermost first: the tag's slot, a `return`'s value's
+    /// slot, and the exits through it so far, the last first (`none` a `return`, `some q` a jump).
+    pub fins: Vec<(usize, usize, Vec<Option<bool>>)>,
 }
 
 impl Model for Build {
     ghost Value = { lw.Build };
     ghost Build = {
-        λ items temps labels extra base defs. record { items = items; temps = temps; labels = labels; extra = extra; base = base; defs = defs }
+        λ items temps labels extra base defs fins. record { items = items; temps = temps; labels = labels; extra = extra; base = base; defs = defs; fins = fins }
     };
 }
 
@@ -84,14 +87,17 @@ pub struct Ctx {
     pub tries: Vec<(bool, LOperand)>,
     /// How many of `tries` the innermost loop is in.
     pub mark: usize,
+    /// The `finally` blocks whose `try` the code is in (#2091), the innermost first: the label of the block's
+    /// normal copy, and how many of `tries` are outside its handler.
+    pub finals: Vec<(usize, usize)>,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
     ghost Ctx = {
-        λ slots loops elem target pos count ssa toplevel statics tries mark.
+        λ slots loops elem target pos count ssa toplevel statics tries mark finals.
             record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa; toplevel = toplevel;
-                     statics = statics; tries = tries; mark = mark }
+                     statics = statics; tries = tries; mark = mark; finals = finals }
     };
 }
 
@@ -888,7 +894,7 @@ fn indices(n: u64, c: &Ctx, t: &LOperand, k: u64, m: u64, rev: Vec<Res>, b: &mut
 {
     let mut rest = rev;
     if let Some(i) = rest.pop() {
-        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark };
+        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark, finals: copy_fins(&c.finals) };
         let v = cmp(n, &at, i, b);
         out.push(v);
         indices(n, c, t, k.saturating_add(1), m, rest, b, out);
@@ -961,7 +967,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     } else {
         (ex, r)
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk, res), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len() };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk, res), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len(), finals: copy_fins(&c.finals) };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -1370,7 +1376,7 @@ fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
     for p in &c.ssa {
         ssa.push((copy(&p.0), dup(&p.1)));
     }
-    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark }
+    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark, finals: copy_fins(&c.finals) }
 }
 
 /// A loop's labels before the enclosing ones.
@@ -1380,6 +1386,29 @@ fn inside(l: (usize, usize, usize), loops: &[(usize, usize, usize)]) -> Vec<(usi
     let mut out: Vec<(usize, usize, usize)> = Vec::new();
     out.push(l);
     for &x in loops {
+        out.push(x);
+    }
+    out
+}
+
+/// The `finally` blocks around the code, a copy (`Ctx.finals`, #2091).
+fn copy_fins(fs: &[(usize, usize)]) -> Vec<(usize, usize)>
+    ensures { result ≡ fs.now }
+{
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &x in fs {
+        out.push(x);
+    }
+    out
+}
+
+/// The `finally` blocks with `f` innermost.
+fn inside_fin(f: (usize, usize), fs: &[(usize, usize)]) -> Vec<(usize, usize)>
+    ensures { result ≡ f ∷ fs.now }
+{
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    out.push(f);
+    for &x in fs {
         out.push(x);
     }
     out
@@ -1413,12 +1442,70 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         statics: crate::reval::copy_names(&c.statics),
         tries: copy_tries(&c.tries),
         mark: c.tries.len(),
+        finals: copy_fins(&c.finals),
     };
     set_to(r, LOperand::Literal(Value::Nothing), b);
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
     emit_(LStmt::Goto(top), b);
     meet(r, ex, b)
+}
+
+/// The `try` blocks inside a `finally`'s handler, its own included, which `k` of `tries` are outside
+/// (`lw.fin_tries`, #2091).
+fn fin_tries(k: usize, c: &Ctx) -> &[(bool, LOperand)]
+    ensures { result.now ≡ lw.fin_tries k c.now }
+{
+    let n = c.tries.len() - k.min(c.tries.len());
+    &c.tries[..n]
+}
+
+/// Into the innermost `finally`, whose normal copy is at `f.0`, by the exit `x` (`lw.enter_finally`, as
+/// `linear_ir.jl:226`): a `return`'s value `v` into its slot, the exit's number into the tag, out of the
+/// `try` blocks inside the handler, and a jump to the copy.
+fn enter_finally(c: &Ctx, f: (usize, usize), x: Option<bool>, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.enter_finally c.now f x v b.old }
+{
+    if b.fins.len() == 0 {
+        emit_(LStmt::Unreachable, b);
+        return;
+    }
+    let (t, r, mut xs) = b.fins.remove(0);
+    xs.insert(0, x);
+    let tag = xs.len() as u64;
+    b.fins.insert(0, (t, r, xs));
+    match x {
+        None => set_to(r, v, b),
+        Some(_) => {}
+    }
+    set_to(t, LOperand::Literal(Value::Int(tag)), b);
+    exit_blocks(fin_tries(f.1, c), b);
+    emit_(LStmt::Goto(f.0), b);
+}
+
+/// The innermost `finally` a jump out of the innermost loop goes through (`lw.via_finally`).
+fn via_finally(c: &Ctx) -> Option<(usize, usize)>
+    ensures { result ≡ lw.via_finally c.now }
+{
+    if c.finals.len() == 0 {
+        return None;
+    }
+    let f = c.finals[0];
+    if c.mark <= f.1 { Some(f) } else { None }
+}
+
+/// Out of the loop `l`, to its top (`q`) or past it (`lw.jump_to`): out of the `try` blocks inside the loop
+/// and the jump, or through a `finally`, which takes the jump after its block.
+fn jump_to(q: bool, c: &Ctx, l: (usize, usize, usize), b: &mut Build)
+    ensures { b.new ≡ lw.jump_to q c.now l (lw.via_finally c.now) b.old }
+{
+    match via_finally(c) {
+        Some(f) => enter_finally(c, f, Some(q), LOperand::Literal(Value::Nothing), b),
+        None => {
+            exit_blocks(loop_tries(c), b);
+            emit_(LStmt::Goto(if q { l.0 } else { l.1 }), b);
+        }
+    }
 }
 
 /// `break` and `continue` (`lw.jump_node`): a `break`'s value (#962), then its write and jump.
@@ -1429,10 +1516,8 @@ pub fn jump_node(n: u64, is_continue: bool, c: &Ctx, rev: Vec<Res>, b: &mut Buil
     if c.loops.len() == 0 {
         return unsupported(b);
     }
-    let (t, _, _) = c.loops[0];
     if is_continue {
-        exit_blocks(loop_tries(c), b);
-        emit_(LStmt::Goto(t), b);
+        jump_to(true, c, c.loops[0], b);
     } else {
         let v = else_part(n, c, rev, b);
         break_to(c, c.loops[0], v, b);
@@ -1440,16 +1525,40 @@ pub fn jump_node(n: u64, is_continue: bool, c: &Ctx, rev: Vec<Res>, b: &mut Buil
     LOperand::Literal(Value::Nothing)
 }
 
-/// A `break`'s end (`lw.break_to`): its value in the loop's result slot, then out of the `try` blocks inside
-/// the loop and the jump to its exit.
+/// A `break`'s end (`lw.break_to`): its value in the loop's result slot, then out of the loop (`jump_to`).
 fn break_to(c: &Ctx, l: (usize, usize, usize), v: LOperand, b: &mut Build)
     ensures { b.new ≡ (lw.break_to c.now l (v, b.old)).1 }
 {
-    let (_, x, r) = l;
+    let (_, _, r) = l;
     hold_slot(c, r, b);
     set_to(r, v, b);
-    exit_blocks(loop_tries(c), b);
-    emit_(LStmt::Goto(x), b);
+    jump_to(false, c, l, b);
+}
+
+/// A jump taken again after a `finally`'s block (`lw.leave_loop`): out of the innermost loop, without a
+/// value.
+fn leave_loop(q: bool, c: &Ctx, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.leave_loop q c.now b.old).0 }
+    ensures { b.new ≡ (lw.leave_loop q c.now b.old).1 }
+{
+    if c.loops.len() == 0 {
+        return unsupported(b);
+    }
+    jump_to(q, c, c.loops[0], b);
+    LOperand::Literal(Value::Nothing)
+}
+
+/// A `return` of `v` (`lw.ret_via`, as `linear_ir.jl:257`): through the innermost `finally`, if any; else
+/// out of every `try` block, and the return.
+fn ret_via(c: &Ctx, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.ret_via c.now v b.old }
+{
+    if c.finals.len() == 0 {
+        exit_all(c, b);
+        emit_(LStmt::Ret(v), b);
+    } else {
+        enter_finally(c, c.finals[0], None, v, b);
+    }
 }
 
 /// `return` (`lw.return_node`).
@@ -1459,14 +1568,10 @@ fn return_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
 {
     let mut rest = rev;
     match rest.pop() {
-        None => {
-            exit_all(c, b);
-            emit_(LStmt::Ret(LOperand::Literal(Value::Nothing)), b)
-        }
+        None => ret_via(c, LOperand::Literal(Value::Nothing), b),
         Some(x) => {
             let v = cmp(n, c, x, b);
-            exit_all(c, b);
-            emit_(LStmt::Ret(v), b);
+            ret_via(c, v, b);
         }
     }
     LOperand::Literal(Value::Nothing)
@@ -1494,6 +1599,7 @@ fn in_try(c: &Ctx, k: bool, h: &LOperand) -> Ctx
         statics: crate::reval::copy_names(&c.statics),
         tries,
         mark: c.mark,
+        finals: copy_fins(&c.finals),
     }
 }
 
@@ -1543,6 +1649,146 @@ fn try_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     meet(s, le, b)
 }
 
+/// The context inside a `finally`'s `try` block, whose handler's `enter` is `h` and whose normal copy is at
+/// `l` (`lw.in_finally`, #2091).
+fn in_finally(c: &Ctx, h: &LOperand, l: usize) -> Ctx
+    ensures { result ≡ lw.in_finally c.now h.now l }
+{
+    let mut tries: Vec<(bool, LOperand)> = Vec::new();
+    tries.push((false, dup(h)));
+    for t in &c.tries {
+        tries.push((t.0, dup(&t.1)));
+    }
+    Ctx {
+        slots: c.slots,
+        loops: copy_loops(&c.loops),
+        elem: dup(&c.elem),
+        target: dup_target(&c.target),
+        pos: c.pos,
+        count: c.count,
+        ssa: copy_ssa(&c.ssa),
+        toplevel: c.toplevel,
+        statics: crate::reval::copy_names(&c.statics),
+        tries,
+        mark: c.mark,
+        finals: inside_fin((l, c.tries.len()), &c.finals),
+    }
+}
+
+/// An exit taken after a `finally`'s normal copy, outside its `try` (`lw.fin_exit`): a `return` of the
+/// value in slot `r`, or the jump.
+fn fin_exit(c: &Ctx, r: usize, x: Option<bool>, b: &mut Build)
+    ensures { b.new ≡ lw.fin_exit c.now r x b.old }
+{
+    match x {
+        None => {
+            let v = emit(LStmt::Atom(LOperand::Slot(r)), b);
+            ret_via(c, v, b);
+        }
+        Some(q) => {
+            let _ = leave_loop(q, c, b);
+        }
+    }
+}
+
+/// After a `finally`'s normal copy, each exit through it, the last first, where the tag in slot `t` is its
+/// number (`lw.fin_dispatch`, as `linear_ir.jl:652`).
+fn fin_dispatch(c: &Ctx, t: usize, r: usize, xs: Vec<Option<bool>>, b: &mut Build)
+    ensures { b.new ≡ lw.fin_dispatch c.now t r xs b.old }
+{
+    let mut rest = xs;
+    if rest.len() == 0 {
+        return;
+    }
+    let k = rest.len() as u64;
+    let x = rest.remove(0);
+    let ln = new_label(b);
+    let mut args: Vec<LOperand> = Vec::new();
+    args.push(LOperand::Slot(t));
+    args.push(LOperand::Literal(Value::Int(k)));
+    let q = call_of(LOperand::Global(Module::Core, b"===".to_vec()), args, b);
+    emit_(LStmt::GotoIfNot(q, ln), b);
+    fin_exit(c, r, x, b);
+    place(ln, b);
+    fin_dispatch(c, t, r, rest, b);
+}
+
+/// A `finally` being lowered, its tag in slot `t` and a `return`'s value in slot `r` (`lw.push_fin`).
+fn push_fin(t: usize, r: usize, b: &mut Build)
+    ensures { b.new ≡ lw.push_fin t r b.old }
+{
+    b.fins.insert(0, (t, r, Vec::new()));
+}
+
+/// The exits through the innermost `finally` being lowered, which it leaves (`lw.pop_fin`).
+fn pop_fin(b: &mut Build) -> Vec<Option<bool>>
+    ensures { result ≡ (lw.pop_fin b.old).0 }
+    ensures { b.new ≡ (lw.pop_fin b.old).1 }
+{
+    if b.fins.len() == 0 {
+        return Vec::new();
+    }
+    let (_, _, xs) = b.fins.remove(0);
+    xs
+}
+
+/// `try` with a `finally` (`lw.finally_node`, #2091), as `linear_ir.jl:563`: `enter`, the tag `-1`, the
+/// `try` part, its value into a slot, `leave`; on a throw a copy of the block and `Base.rethrow()`; the
+/// normal copy, then the exit the tag names.
+fn finally_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.finally_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.finally_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(inner) = rest.pop() else { return unsupported(b) };
+    let Some(blk) = rest.pop() else { return unsupported(b) };
+    if rest.len() != 0 {
+        return unsupported(b);
+    }
+    finally_parts(n, c, inner, blk, b)
+}
+
+/// `try` with a `finally`, its `try` part `inner` and its block `blk` (`lw.finally_of`).
+fn finally_parts(n: u64, c: &Ctx, inner: Res, blk: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.finally_of (lw.cmp n) c.now inner blk b.old).0 }
+    ensures { b.new ≡ (lw.finally_of (lw.cmp n) c.now inner blk b.old).1 }
+{
+    let lc = new_label(b);
+    let le = new_label(b);
+    let s = merge_slot(c, b);
+    let h = emit(LStmt::Enter(lc), b);
+    let t = merge_slot(c, b);
+    let r = merge_slot(c, b);
+    set_to(t, LOperand::Literal(Value::Int(18446744073709551615)), b);
+    push_fin(t, r, b);
+    let inside_try = in_finally(c, &h, le);
+    let vb = cmp(n, &inside_try, inner, b);
+    finally_tail(n, c, s, h, t, r, lc, le, blk, vb, b);
+    emit(LStmt::Atom(LOperand::Slot(s)), b)
+}
+
+/// After a `finally`'s `try` part, whose value is `v` (`lw.finally_tail`): the value into `s`, `leave h`; the
+/// catch copy and `Base.rethrow()`; the normal copy, then the exit the tag names.
+fn finally_tail(n: u64, c: &Ctx, s: usize, h: LOperand, t: usize, r: usize, lc: usize, le: usize, blk: Res, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.finally_tail (lw.cmp n) c.now s h t r lc le blk v b.old }
+{
+    set_to(s, v, b);
+    let mut hs: Vec<LOperand> = Vec::new();
+    hs.push(dup(&h));
+    emit_(LStmt::Leave(hs), b);
+    emit_(LStmt::Goto(le), b);
+    place(lc, b);
+    let exits = pop_fin(b);
+    let handler = in_try(c, true, &h);
+    let fin_again = crate::reval::dup_res(&blk);
+    let _ = cmp(n, &handler, fin_again, b);
+    let _ = call_of(LOperand::Global(Module::Base, b"rethrow".to_vec()), Vec::new(), b);
+    ret_via(&handler, LOperand::Literal(Value::Nothing), b);
+    place(le, b);
+    let _ = cmp(n, c, blk, b);
+    fin_dispatch(c, t, r, exits, b);
+}
+
 /// An inner node, by its head (`lw.node`).
 fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.node (lw.cmp n) c.now h (reverse rev) b.old).0 }
@@ -1582,6 +1828,8 @@ fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
         try_node(n, c, rev, b)
     } else if same_head(h, Head::Token(TokenKind::KwTry)) {
         emit(LStmt::TheException, b)
+    } else if same_head(h, Head::Token(TokenKind::KwFinally)) {
+        finally_node(n, c, rev, b)
     } else {
         unsupported(b)
     }
@@ -2072,6 +2320,7 @@ fn copy_ctx(c: &Ctx) -> Ctx
         statics: crate::reval::copy_names(&c.statics),
         tries: copy_tries(&c.tries),
         mark: c.mark,
+        finals: copy_fins(&c.finals),
     }
 }
 
@@ -2728,8 +2977,9 @@ fn lower_build(names: &[Vec<u8>], k: usize, top: bool, r: Res) -> Build
         statics: Vec::new(),
         tries: Vec::new(),
         mark: 0,
+        finals: Vec::new(),
     };
-    let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new() };
+    let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new(), fins: Vec::new() };
     let v = cmp(FUEL, &c, r, &mut b);
     emit_(LStmt::Ret(v), &mut b);
     b
@@ -2740,7 +2990,7 @@ fn linear_of(names: &[Vec<u8>], nargs: usize, isva: bool, site: Option<usize>, b
     ensures { result.0 ≡ lw.linear_of names.now nargs isva site b }
     ensures { result.1 ≡ lw.Build.defs b }
 {
-    let Build { items, temps, labels, extra, base: _, defs } = b;
+    let Build { items, temps, labels, extra, base: _, defs, fins: _ } = b;
     (Linear { items, temps, labels, slotnames: slot_names(names, extra), nargs, isva, site }, defs)
 }
 
