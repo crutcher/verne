@@ -186,6 +186,9 @@ describe("each mode on Julia's recorded output", () => {
     expect(userFrames(julia, place)).toBe(verne);
     expect(userFrames(verne, place)).toBe(verne);
     expect(userFrames(verne.replace("FILE:2:3", "FILE:2:4"), place)).not.toBe(verne);
+    // A multi-file program's frames in its own files, under `DIR/` (#2355), are kept with their paths.
+    const included = "Stacktrace:\n [1] top-level scope\n   @ DIR/sub/p.jl:3:1\n [2] include(mapexpr::Function, mod::Module, _path::String)\n   @ Base Base.jl:359\n [3] top-level scope\n   @ DIR/main.jl:2:1\nin expression starting at DIR/sub/p.jl:3\n";
+    expect(userFrames(included, place)).toBe("Stacktrace:\n [1] top-level scope\n   @ DIR/sub/p.jl:3:1\n [2] top-level scope\n   @ DIR/main.jl:2:1\nin expression starting at DIR/sub/p.jl:3\n");
   });
 
   test("`untraced`: the expectation's trace is cut for a program Verne can't trace yet, and a trace on Verne's side fails", () => {

@@ -21,6 +21,9 @@
  * run with both streams in one pipe, which must give that file up to its first `ERROR: `: the streams'
  * writes are in Julia's order (#957). Programs in `run/known_differences.txt` and
  * `reports/known_differences.txt` are skipped, as the conformance test expects them to differ.
+ * - `tests/conformance/multi` (#2355): each folder is a program of several files, run as `verne main.jl`
+ *   from a copy of the folder. Its stdout and stderr, with the copy's path written `DIR`, are `main.out`
+ *   and `main.err`, by main.jl's modes, and it exits 0 only when stderr has no `ERROR: `.
  *
  * Every check runs twice (#1566): as `verne FILE`, by the default evaluator (the recursion), and as
  * `verne --machine FILE`, by the machine. `verne --help` must write the usage to stdout and exit 0.
@@ -31,7 +34,7 @@
  * compare.ts's functions are called directly, not through its command line.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
@@ -43,6 +46,7 @@ const BINARY = join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne");
 const RUN = join(ROOT, "tests", "conformance", "run");
 const SYNTAX = join(ROOT, "tests", "conformance", "syntax_errors");
 const REPORTS = join(ROOT, "tests", "conformance", "reports");
+const MULTI = join(ROOT, "tests", "conformance", "multi");
 
 /** The passes: the options before FILE, and the name a failure is reported under (#1566). */
 export const PASSES: [string[], string][] = [
@@ -299,6 +303,43 @@ function programs(folder: string): string[] {
 
 const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
+/** Each multi-file program's `main.jl` (#2355): one a folder of `multi/`, sorted. */
+export function multiPrograms(folder = MULTI): string[] {
+  if (!existsSync(folder)) return [];
+  return readdirSync(folder, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && existsSync(join(folder, d.name, "main.jl")))
+    .map((d) => join(folder, d.name, "main.jl"))
+    .sort(byCodePoint);
+}
+
+/** Output with the folder `dir`'s path written `DIR`, as regenerate.sh writes a multi-file program's. */
+export function inDir(output: string, dir: string): string {
+  return output.split(`${utf8(dir)}/`).join("DIR/");
+}
+
+/** Every multi-file program through `verne FLAGS main.jl`, from a fresh copy of its folder in `work`; each difference goes in `bad`. How many runs it checked. */
+function checkMulti(work: string, flags: string[], tag: string, bad: string[]): number {
+  let checked = 0;
+  for (const main of multiPrograms()) {
+    const copy = join(work, "multi");
+    rmSync(copy, { recursive: true, force: true });
+    cpSync(join(main, ".."), copy, { recursive: true });
+    const done = spawnSync(BINARY, [...flags, "main.jl"], { cwd: copy, env: { ...process.env, HOME: "" }, stdio: ["inherit", "pipe", "pipe"], maxBuffer: 1 << 30 });
+    if (done.error !== undefined) throw done.error;
+    const dir = realpathSync(copy);
+    const out = normal(main, inDir(latin1(done.stdout), dir), work);
+    const err = normal(main, inDir(latin1(done.stderr), dir), work);
+    const code = status(done);
+    checked += 1;
+    const problems: string[] = [];
+    if (!same(main, out, read(withSuffix(main, ".out")))) problems.push("stdout");
+    if (!same(main, err, read(withSuffix(main, ".err")))) problems.push("stderr");
+    if ((code === 0) === err.includes("ERROR: ")) problems.push(`status ${code}`);
+    if (problems.length) bad.push(`${rel(join(main, ".."))}${tag}: ${problems.join(", ")} differ`);
+  }
+  return checked;
+}
+
 /** Every conformance program through `verne FLAGS FILE`; each difference goes in `bad`, its name ending in `tag`. How many runs it checked. */
 function checkPass(work: string, flags: string[], tag: string, bad: string[]): number {
   const known = knownDifferences();
@@ -364,13 +405,13 @@ function checkPass(work: string, flags: string[], tag: string, bad: string[]): n
 export async function main(): Promise<number> {
   try {
     if (!existsSync(BINARY)) throw new Exit(`error: no ${rel(BINARY)}: build //${cratePath("cli")}/verne first`);
-    readModes([...programs(SYNTAX), ...programs(REPORTS), ...programs(RUN)]);
+    readModes([...programs(SYNTAX), ...programs(REPORTS), ...programs(RUN), ...multiPrograms()]);
     const bad: string[] = [];
     let checked = 0;
     const work = mkdtempSync(join(tmpdir(), "binary_check-"));
     try {
       mkdirSync(join(work, "sub"));
-      for (const [flags, tag] of PASSES) checked += checkPass(work, flags, tag, bad);
+      for (const [flags, tag] of PASSES) checked += checkPass(work, flags, tag, bad) + checkMulti(work, flags, tag, bad);
       // `--help`: the usage on stdout, nothing on stderr, status 0 (#1566).
       const done = spawnSync(BINARY, ["--help"], { cwd: work, stdio: ["inherit", "pipe", "pipe"], maxBuffer: 1 << 30 });
       if (done.error !== undefined) throw done.error;

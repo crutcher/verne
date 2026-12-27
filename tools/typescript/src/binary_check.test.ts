@@ -2,10 +2,10 @@
 // was compared with tools/python/binary_check.py on full runs, byte for byte (#1890's PR); presubmit runs
 // it on the built binary.
 import { expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ENDLESS, expectedRun, knownDifferences, named, PASSES } from "./binary_check.ts";
+import { ENDLESS, expectedRun, inDir, knownDifferences, multiPrograms, named, PASSES } from "./binary_check.ts";
 
 const latin1 = (s: string) => Buffer.from(s, "utf8").toString("latin1");
 
@@ -42,6 +42,23 @@ test("known differences: one program a line, comments and blank lines left out",
   } finally {
     rmSync(dir, { recursive: true });
   }
+});
+
+test("multi-file programs: a folder each with a main.jl, sorted; their folder's path written DIR (#2355)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "binary_check_test-"));
+  try {
+    for (const name of ["b", "a", "none"]) mkdirSync(join(dir, name));
+    writeFileSync(join(dir, "a", "main.jl"), "");
+    writeFileSync(join(dir, "b", "main.jl"), "");
+    writeFileSync(join(dir, "none", "other.jl"), "");
+    writeFileSync(join(dir, "main.jl"), "");
+    expect(multiPrograms(dir)).toEqual([join(dir, "a", "main.jl"), join(dir, "b", "main.jl")]);
+    expect(multiPrograms(join(dir, "absent"))).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+  // Output is bytes (one character a byte); the folder's path is text. Only the folder itself, with its `/`, is renamed.
+  expect(inDir(latin1("in /w/é/sub/a.jl:2\n   @ /w/é/main.jl:3:1\n/w/éx\n"), "/w/é")).toBe(latin1("in DIR/sub/a.jl:2\n   @ DIR/main.jl:3:1\n/w/éx\n"));
 });
 
 test("both passes: the default evaluator and the machine", () => {
