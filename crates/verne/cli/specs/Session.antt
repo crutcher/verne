@@ -13,9 +13,10 @@
 -- each come at the pause after the event, and the recursion's as each step ends (lower's `advance_to`,
 -- #921), so either way each is performed before the program's next step.
 from Prim.Native.Nat use ℕ, suc, zero
-from native.Bool use ltb
-from native.List use length, get_or
-from std.Bool use Bool, cond, not, true, false, ◌||◌
+from native.Bool use ltb, eqb
+from native.List use length, get_or, take
+from std.Bool use Bool, cond, not, true, false, ◌||◌, ◌&&◌
+from Prim.Native.Nat use ◌-◌
 from std.List use List, [], ◌∷◌, ◌++◌, foldl
 from std.Option use Option, some, none
 from std.Path use ◌≡◌
@@ -23,11 +24,14 @@ from text.TextBytes use bytes
 from Rattle.cli.types use session-Effect as Effect, Write, Exit
 from Rattle.utf8.specs use valid_text
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
-from Rattle.cli.specs.Paths use resolve, shown
+from Rattle.cli.specs.Paths use resolve, shown, normal
 from Rattle.cli.specs use render_log, stderr_report, exit_code, ending_at, line_from, starting_at, Ending, ran as finished, too_large, syntax_error,
     prepared, Prepared, fuel, base_process
 from Rattle.eval.specs.Process use Process, Event, write, uncaught, log, stdout, stderr
-from Rattle.syntax.types use tree-Node as Node
+from Rattle.syntax.types use tree-Node as Node, tree-Head as Head, Macrocall, Token as HeadToken
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.types use KwQuote
+from Rattle.lexer.specs.Lex use same
 use Rattle.lower.specs.Run as rn
 use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.Process as pr
@@ -134,15 +138,58 @@ ended go s f (w ∷ ws) e q k = elim (value_of e) [
   | none ↦ report_in f (w ∷ ws) e k
 ]
 
+-- ---- `@__FILE__` and `@__DIR__` (#2355, layer 4)
+
+-- What a file macro's name `e` gives in file `full`, whose directory is `dir`: `@__FILE__`, the file's
+-- path, and `@__DIR__`, its directory, each a `String` literal where the name is (rc1's
+-- `__source__.file`, and its `dirname`); any other name, none.
+abbrev pub file_macro : List ℕ → List ℕ → a.Expr → Option a.Expr
+file_macro full dir (a.sym t sp) =
+  cond (same t (bytes "@__FILE__")) (some (a.lit (a.str full) sp)) (cond (same t (bytes "@__DIR__")) (some (a.lit (a.str dir) sp)) none)
+file_macro full dir other = none
+
+-- Whether an expression is the head `h`.
+abbrev pub is_head : Head → a.Expr → Bool
+is_head h (a.head g sp) = same_head g h
+is_head h other = false
+
+-- A macro call `f x` with no arguments, as a file macro gives it: `f` the macro call's head, `x` its name.
+abbrev pub file_call : List ℕ → List ℕ → a.Expr → a.Expr → Option a.Expr
+file_call full dir f x = cond (is_head Macrocall f) (file_macro full dir x) none
+
+-- An expression of file `full` (directory `dir`) with each `@__FILE__` and `@__DIR__` its string, as
+-- rc1 expands them where they are written; nothing below a `quote`, whose expression is data. `top`:
+-- whether `e` stands alone rather than as the function of an application, so that a file macro given
+-- arguments (rc1's `MethodError`) stays the macro call.
+abbrev pub at_go : Bool → List ℕ → List ℕ → a.Expr → a.Expr
+at_go top full dir (a.app f x) = elim (cond top (file_call full dir f x) none) [
+  | some l ↦ l
+  | none ↦ cond (is_head (HeadToken KwQuote) f) (a.app f x) (a.app (at_go false full dir f) (at_go true full dir x))
+]
+at_go top full dir other = other
+
+-- A path without the `/` that ends it, unless it is the root.
+abbrev pub unslash : List ℕ → List ℕ
+unslash p = cond (ltb 1 (length p) && eqb (get_or p (length p - 1) 0) 47) (take (length p - 1) p) p
+
+-- The directory of file `full`, an absolute normal path, as rc1's `@__DIR__` gives it (`dirname`): the
+-- path up to its last `/`, or the root.
+abbrev pub dir_of : List ℕ → List ℕ
+dir_of full = unslash (normal (full ++ bytes "/.."))
+
+-- File `full`'s program, its file macros expanded (`at_go`).
+abbrev pub with_file : List ℕ → a.Expr → a.Expr
+with_file full x = at_go true full (dir_of full) x
+
 -- A file entered, its bytes `src`, from process `p`: too large, a syntax error before any statement, or
--- its program begun, to stop before each `include` too.
+-- its program begun, its file macros expanded (`with_file`), to stop before each `include` too.
 abbrev pub entered : {S : Type 0} → Next S → S → List ℕ → List ℕ → List Waiting → Process → List Effect
 entered go s full src ws p =
   cond (leb 1152921504606846976 (length src)) (report_at full full src ws too_large none)
     (elim (Prepared.program (prepared src)) [
       | none ↦ report_at full full src ws syntax_error (Prepared.error (prepared src))
       | some x ↦ go s (record { full = full; sh = full; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
-          error = Prepared.error (prepared src) }) ws (rn.go_rest true fuel nothing 0 (a.spine x).1 p)
+          error = Prepared.error (prepared src) }) ws (rn.go_rest true fuel nothing 0 (a.spine (with_file full x)).1 p)
     ])
 
 -- The request for file `full` served, file `w` waiting on it: the binding's answer (`fa`, from state `s`)
@@ -187,7 +234,7 @@ ran fa s full sh src =
     (elim (Prepared.program (prepared src)) [
       | none ↦ report_at full sh src [] syntax_error (Prepared.error (prepared src))
       | some x ↦ loaded fa budget s (record { full = full; sh = sh; src = src; nodes = Prepared.nodes (prepared src); broken = Prepared.broken (prepared src);
-          error = Prepared.error (prepared src) }) [] (rn.go_rest true fuel nothing 0 (a.spine x).1 base_process)
+          error = Prepared.error (prepared src) }) [] (rn.go_rest true fuel nothing 0 (a.spine (with_file full x)).1 base_process)
     ])
 
 -- Whether an argument chooses the evaluator (#1566): `--machine`, or `--recursion` (the default).
