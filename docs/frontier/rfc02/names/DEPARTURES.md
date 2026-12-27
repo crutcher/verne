@@ -154,7 +154,8 @@ As listed, by number:
 - loading: 224 by 8; ages: 343 by 5; the second reader's own: 123 by 4, 62 by 6
 
 In names and circles, "the same error" means that one of the actions in the program was refused on both sides, with the same text. 75 programs rest on the
-Julia with the repair, 46 of the names and 29 of the circles. For all others rc2 as it is was enough.
+Julia with the repair, 46 of the names and 29 of the circles. For all others rc2 as it is was enough. In 4 of the
+names the lost name was a `global x` without a value, so only its owner shows that it had a meaning.
 
 **Still not compared:** the `LoadError` around an error that ends a program, the hint after an `UndefVarError`, and the order between the output
 and the standard error stream. `Base.delete_binding` isn't in the definition.
