@@ -27,7 +27,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from RattleGenerated.Prelude use min
 from Rattle.base.specs use Value, bool, int, nothing, ok, thrown, symbol
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, leb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit, int as lit_int
 from Rattle.syntax.specs.Literal use IntLiteral
@@ -35,7 +35,7 @@ from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, t
 from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit
 from text.TextBytes use bytes
-from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, Dot
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, KwFinally, Dot
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use main, base, core
@@ -86,19 +86,23 @@ pub record Build : Type 0 where
   -- `define_method`'s body is number `base + length defs` as it is emitted.
   pub base : ℕ
   pub defs : List Def
+  -- The `finally` blocks being lowered (#2091), the innermost first, as `linear_ir.jl`'s `FinallyHandler`s:
+  -- the slot of the tag that says which exit entered the block, the slot of a `return`'s value, and the
+  -- exits through it so far, the last first: `none` a `return`, `some q` a `continue` (`q`) or `break`.
+  pub fins : List (ℕ × ℕ × List (Option Bool))
 
 abbrev pub empty : Build
-empty = record { items = []; temps = 0; labels = 0; extra = 0; base = 0; defs = [] }
+empty = record { items = []; temps = 0; labels = 0; extra = 0; base = 0; defs = []; fins = [] }
 
 -- The builder of a statement after `k` method bodies (#656).
 abbrev pub empty_at : ℕ → Build
-empty_at k = record { items = []; temps = 0; labels = 0; extra = 0; base = k; defs = [] }
+empty_at k = record { items = []; temps = 0; labels = 0; extra = 0; base = k; defs = []; fins = [] }
 
 -- A statement, named by the next temporary.
 abbrev pub emit : LStmt → Build → LOperand × Build
 emit s b = (l_temp (Build.temps b),
   record { items = Build.items b ++ (item (Build.temps b) s ∷ []); temps = sat_add (Build.temps b) 1;
-           labels = Build.labels b; extra = Build.extra b; base = Build.base b; defs = Build.defs b })
+           labels = Build.labels b; extra = Build.extra b; base = Build.base b; defs = Build.defs b; fins = Build.fins b })
 
 -- A statement whose value isn't used.
 abbrev pub emit_ : LStmt → Build → Build
@@ -107,11 +111,11 @@ emit_ s b = (emit s b).1
 abbrev pub new_label : Build → ℕ × Build
 new_label b = (Build.labels b,
   record { items = Build.items b; temps = Build.temps b; labels = sat_add (Build.labels b) 1; extra = Build.extra b;
-           base = Build.base b; defs = Build.defs b })
+           base = Build.base b; defs = Build.defs b; fins = Build.fins b })
 
 abbrev pub place : ℕ → Build → Build
 place l b = record { items = Build.items b ++ (label l ∷ []); temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
-  base = Build.base b; defs = Build.defs b }
+  base = Build.base b; defs = Build.defs b; fins = Build.fins b }
 
 -- The bindings' slots, and for each enclosing loop, the innermost first, the labels that continue and
 -- break it and the slot its value is left in (#962: a `break` sets it, as the loop's normal exit does).
@@ -139,6 +143,10 @@ pub record Ctx : Type 0 where
   pub tries : List (Bool × LOperand)
   -- How many of `tries` the innermost loop is in: a `break` or `continue` leaves the others.
   pub mark : ℕ
+  -- The `finally` blocks whose `try` the code is in (#2091), the innermost first: the label of the block's
+  -- normal copy, and how many of `tries` are outside the block's handler. A `return`, and a jump out of a
+  -- loop outside the handler, go through the innermost (`enter_finally`); the build holds the rest of it.
+  pub finals : List (ℕ × ℕ)
 
 -- The operand bound to a name, the innermost binding's (#1235).
 abbrev pub ssa_op : List ℕ → List (List ℕ × LOperand) → Option LOperand
@@ -148,26 +156,27 @@ ssa_op x (p ∷ ps) = cond (same p.0 x) (some p.1) (ssa_op x ps)
 -- The context with `x` bound to the operand `o` too.
 abbrev pub with_ssa : Ctx → List ℕ → LOperand → Ctx
 with_ssa c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
-  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c }
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- The context with a method's static parameter `x` bound to its `TypeVar`'s operand `o` (#1519), after the
 -- earlier ones.
 abbrev pub with_static : Ctx → List ℕ → LOperand → Ctx
 with_static c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
-  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c ++ (x ∷ []); tries = Ctx.tries c; mark = Ctx.mark c }
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c ++ (x ∷ []); tries = Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- A slot where branches meet, past the bindings' slots.
 abbrev pub merge_slot : Ctx → Build → ℕ × Build
 merge_slot c b = (sat_add (sat_add (Ctx.slots c) (Build.extra b)) 1,
   record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = sat_add (Build.extra b) 1;
-           base = Build.base b; defs = Build.defs b })
+           base = Build.base b; defs = Build.defs b; fins = Build.fins b })
 
 -- The frame holds slot `s`: `extra` at least `s`'s place past the bindings' slots (#962). A `break` writes
 -- its loop's result slot, which `merge_slot` made before the loop's body, so there this changes nothing;
 -- it makes the slot's range a fact of the `break` itself, rather than one carried down from its loop.
 abbrev pub hold_slot : Ctx → ℕ → Build → Build
 hold_slot c s b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;
-  extra = cond (ltb (Build.extra b) (s - Ctx.slots c)) (s - Ctx.slots c) (Build.extra b); base = Build.base b; defs = Build.defs b }
+  extra = cond (ltb (Build.extra b) (s - Ctx.slots c)) (s - Ctx.slots c) (Build.extra b); base = Build.base b; defs = Build.defs b;
+  fins = Build.fins b }
 
 abbrev pub nothing_op : LOperand
 nothing_op = l_literal nothing
@@ -502,7 +511,7 @@ curly_node go c args b = cond (has_assign args) (unsupported b)
 -- The context of index `k` of `m` into the value `t` (#417).
 abbrev pub at_index : Ctx → LOperand → ℕ → ℕ → Ctx
 at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m; ssa = Ctx.ssa c;
-  toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c }
+  toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- The indices' values, index `k` on of `m`, into the value `t`.
 abbrev pub indices : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → ℕ → ℕ → List Res → Build → List LOperand × Build
@@ -620,7 +629,7 @@ while_node go c (k ∷ body ∷ []) b =
   let r = merge_slot c ex.1 in
   let rk = go c k (place top.0 r.1) in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0, r.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
-    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
+    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c); finals = Ctx.finals c } in
   let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) (set_to r.0 nothing_op rk.1)) in
   meet r.0 ex.0 (emit_ (l_goto top.0) rb.1)
 while_node go c other b = unsupported b
@@ -655,19 +664,70 @@ loop_tries c = take (length (Ctx.tries c) - Ctx.mark c) (Ctx.tries c)
 abbrev pub exit_blocks : List (Bool × LOperand) → Build → Build
 exit_blocks ts b = leave_all (handlers_of ts) (pop_to (outer_catch ts) b)
 
--- A `break`'s end, given its value `v` (the value's operand and the build after its code): the loop `l`'s
--- result slot set to it (`hold_slot` keeps the slot among the frame's), then out of the `try` blocks inside
--- the loop and the jump to its exit.
-abbrev pub break_to : Ctx → ℕ × ℕ × ℕ → LOperand × Build → LOperand × Build
-break_to c l v = (nothing_op, emit_ (l_goto l.1) (exit_blocks (loop_tries c) (set_to l.2 v.0 (hold_slot c l.2 v.1))))
+-- ---- Exits through a `finally` (#2091), as `linear_ir.jl:226` enters one
 
--- `break` and `continue` (`true`), outside a loop unsupported: out of the `try` blocks inside the loop, a
--- jump to the innermost loop's exit or top. A `break` first evaluates its value (`break _ v`, #962; `nothing` with none, as `else_part`
--- gives), which the loop's result slot then holds (`break_to`).
+-- The `try` blocks inside a `finally`'s handler, its own included, which `k` of `tries` are outside.
+abbrev pub fin_tries : ℕ → Ctx → List (Bool × LOperand)
+fin_tries k c = take (length (Ctx.tries c) - k) (Ctx.tries c)
+
+-- The build with these `finally` blocks being lowered.
+abbrev pub with_fins : List (ℕ × ℕ × List (Option Bool)) → Build → Build
+with_fins fs b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
+  base = Build.base b; defs = Build.defs b; fins = fs }
+
+-- A `return`'s value `v` into the slot `r`; a jump has none.
+abbrev pub ret_value : Option Bool → ℕ → LOperand → Build → Build
+ret_value none r v b = set_to r v b
+ret_value (some q) r v b = b
+
+-- Into the innermost `finally`, whose normal copy is at `f.0`, by the exit `x`: a `return`'s value into its
+-- slot, the exit's number (from 1, in the order taken) into the tag, `pop_exception` and `leave` out of the `try` blocks inside the
+-- handler, its own included, and a jump to the copy, which goes on by the tag (`fin_dispatch`).
+abbrev pub enter_with : Ctx → ℕ × ℕ → Option Bool → LOperand → List (ℕ × ℕ × List (Option Bool)) → Build → Build
+enter_with c f x v [] b = emit_ l_unreachable b
+enter_with c f x v (g ∷ gs) b =
+  emit_ (l_goto f.0) (exit_blocks (fin_tries f.1 c)
+    (set_to g.0 (l_literal (int (length (x ∷ g.2)))) (ret_value x g.1 v (with_fins ((g.0, g.1, x ∷ g.2) ∷ gs) b))))
+
+abbrev pub enter_finally : Ctx → ℕ × ℕ → Option Bool → LOperand → Build → Build
+enter_finally c f x v b = enter_with c f x v (Build.fins b) b
+
+-- The innermost `finally` a jump out of the innermost loop goes through: one whose handler the loop is
+-- outside of (`linear_ir.jl:334`).
+abbrev pub via_in : ℕ → List (ℕ × ℕ) → Option (ℕ × ℕ)
+via_in m [] = none
+via_in m (f ∷ fs) = cond (leb m f.1) (some f) none
+
+abbrev pub via_finally : Ctx → Option (ℕ × ℕ)
+via_finally c = via_in (Ctx.mark c) (Ctx.finals c)
+
+-- Out of the loop `l` (`true` to its top, `false` past it): out of the `try` blocks inside the loop and the
+-- jump, or through a `finally`, which takes the jump after its block (`linear_ir.jl:343`).
+abbrev pub jump_to : Bool → Ctx → ℕ × ℕ × ℕ → Option (ℕ × ℕ) → Build → Build
+jump_to q c l (some f) b = enter_finally c f (some q) nothing_op b
+jump_to q c l none b = emit_ (l_goto (cond q l.0 l.1)) (exit_blocks (loop_tries c) b)
+
+-- A `break`'s end, given its value `v` (the value's operand and the build after its code): the loop `l`'s
+-- result slot set to it (`hold_slot` keeps the slot among the frame's), then out of the loop (`jump_to`),
+-- as `linear_ir.jl:341` assigns the value before the jump.
+abbrev pub break_to : Ctx → ℕ × ℕ × ℕ → LOperand × Build → LOperand × Build
+break_to c l v = (nothing_op, jump_to false c l (via_finally c) (set_to l.2 v.0 (hold_slot c l.2 v.1)))
+
+-- `break` and `continue` (`true`), outside a loop unsupported: out of the innermost loop (`jump_to`). A
+-- `break` first evaluates its value (`break _ v`, #962; `nothing` with none, as `else_part` gives), which
+-- the loop's result slot then holds (`break_to`).
 abbrev pub jump_node : (Ctx → Res → Build → LOperand × Build) → Bool → Ctx → List Res → Build → LOperand × Build
 jump_node go is_continue c args b = elim (Ctx.loops c) [
   | [] ↦ unsupported b
-  | l ∷ ls ↦ cond is_continue (nothing_op, emit_ (l_goto l.0) (exit_blocks (loop_tries c) b)) (break_to c l (else_part go c args b))
+  | l ∷ ls ↦ cond is_continue (nothing_op, jump_to true c l (via_finally c) b) (break_to c l (else_part go c args b))
+]
+
+-- A jump taken again after a `finally`'s block (`linear_ir.jl:345` replays `break` without its value, which
+-- the result slot already holds): out of the innermost loop (`jump_to`); outside a loop unsupported.
+abbrev pub leave_loop : Bool → Ctx → Build → LOperand × Build
+leave_loop q c b = elim (Ctx.loops c) [
+  | [] ↦ unsupported b
+  | l ∷ ls ↦ (nothing_op, jump_to q c l (via_finally c) b)
 ]
 
 -- Out of every `try` block by a `return`: one `leave` of every handler, then `pop_exception` to the
@@ -675,10 +735,19 @@ jump_node go is_continue c args b = elim (Ctx.loops c) [
 abbrev pub exit_all : Ctx → Build → Build
 exit_all c b = pop_to (outer_catch (Ctx.tries c)) (leave_all (handlers_of (Ctx.tries c)) b)
 
+-- A `return` of `v` (`linear_ir.jl:257`): through the innermost `finally`, if any; else out of every `try`
+-- block, and the return.
+abbrev pub ret_in : Ctx → List (ℕ × ℕ) → LOperand → Build → Build
+ret_in c [] v b = emit_ (l_ret v) (exit_all c b)
+ret_in c (f ∷ fs) v b = enter_finally c f none v b
+
+abbrev pub ret_via : Ctx → LOperand → Build → Build
+ret_via c v b = ret_in c (Ctx.finals c) v b
+
 -- `return x`: the thunk's value, after leaving the `try` blocks.
 abbrev pub return_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
-return_node go c [] b = (nothing_op, emit_ (l_ret nothing_op) (exit_all c b))
-return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, emit_ (l_ret r.0) (exit_all c r.1))
+return_node go c [] b = (nothing_op, ret_via c nothing_op b)
+return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, ret_via c r.0 r.1)
 
 -- ---- `try`/`catch` (#2091), as `linear_ir.jl:571` lowers one for its value
 
@@ -687,7 +756,7 @@ return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, emit_ (l_ret r.
 abbrev pub in_try : Ctx → Bool → LOperand → Ctx
 in_try c k h = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
   pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c;
-  tries = (k, h) ∷ Ctx.tries c; mark = Ctx.mark c }
+  tries = (k, h) ∷ Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- After the body `rb`: with no `else`, its value into `s`, then the handler `h` left; with one, `h` left
 -- first, then the `else`'s value into `s`, outside the `try` block.
@@ -710,6 +779,77 @@ try_node go c (body ∷ ca ∷ rest) b =
   meet s.0 le.0 (emit_ (l_pop_exception h.0) (set_to s.0 rc.0 rc.1))
 try_node go c other b = unsupported b
 
+-- ---- `finally` (#2091), as `linear_ir.jl:563` lowers one for its value
+
+-- The context inside a `finally`'s `try` block, whose handler's `enter` is `h` and whose normal copy is at `l`.
+abbrev pub in_finally : Ctx → LOperand → ℕ → Ctx
+in_finally c h l = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
+  pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c;
+  tries = (false, h) ∷ Ctx.tries c; mark = Ctx.mark c; finals = (l, length (Ctx.tries c)) ∷ Ctx.finals c }
+
+-- `-1`, the tag of the way in that isn't an exit.
+abbrev pub no_tag : LOperand
+no_tag = l_literal (int 18446744073709551615)
+
+-- A `finally` being lowered, its tag in slot `t` and a `return`'s value in slot `r`, with no exits yet.
+abbrev pub push_fin : ℕ → ℕ → Build → Build
+push_fin t r b = with_fins ((t, r, []) ∷ Build.fins b) b
+
+-- The exits through the innermost `finally` being lowered, and the build without it.
+abbrev pub pop_with : List (ℕ × ℕ × List (Option Bool)) → Build → List (Option Bool) × Build
+pop_with [] b = ([], b)
+pop_with (g ∷ gs) b = (g.2, with_fins gs b)
+
+abbrev pub pop_fin : Build → List (Option Bool) × Build
+pop_fin b = pop_with (Build.fins b) b
+
+-- An exit taken after a `finally`'s normal copy, in the context outside its `try`: a `return` of the value
+-- in slot `r`, or the jump.
+abbrev pub fin_exit : Ctx → ℕ → Option Bool → Build → Build
+fin_exit c r none b = let v = emit (l_atom (l_slot r)) b in ret_via c v.0 v.1
+fin_exit c r (some q) b = (leave_loop q c b).1
+
+-- After a `finally`'s normal copy, each exit through it, the last first: where the tag in slot `t` is its
+-- number, which is how many are left, the exit (`linear_ir.jl:652`).
+abbrev pub fin_dispatch : Ctx → ℕ → ℕ → List (Option Bool) → Build → Build
+fin_dispatch c t r [] b = b
+fin_dispatch c t r (x ∷ xs) b =
+  let ln = new_label b in
+  let q = call_of (l_global core (bytes "===")) (l_slot t ∷ l_literal (int (length (x ∷ xs))) ∷ []) ln.1 in
+  fin_dispatch c t r xs (place ln.0 (fin_exit c r x (emit_ (l_gotoifnot q.0 ln.0) q.1)))
+
+-- `try` with a `finally` (the head `KwFinally`, whose `try` part may be a `KwCatch`): `enter` the handler,
+-- the tag `-1`, the `try` part, its value into a slot, `leave`, and a jump to the normal copy. On a throw,
+-- the handler runs a copy of the block, then `Base.rethrow()`; the normal copy is entered by the jump or
+-- an exit, and then takes the exit the tag names, if any. Its value is the `try` part's.
+-- After a `finally`'s `try` part, whose value is `v`, in the build `b`: the value into the slot `s`, `leave h`, a
+-- jump to the normal copy at `le`; the catch copy at `lc`, `Base.rethrow()`; the normal copy, and the exits
+-- by the tag in slot `t`, a `return`'s value in slot `r`.
+abbrev pub finally_tail : (Ctx → Res → Build → LOperand × Build) → Ctx → ℕ → LOperand → ℕ → ℕ → ℕ → ℕ → Res → LOperand → Build
+    → Build
+finally_tail go c s h t r lc le blk v b =
+  let p = pop_fin (place lc (emit_ (l_goto le) (emit_ (l_leave (h ∷ [])) (set_to s v b)))) in
+  let ch = in_try c true h in
+  let rf = go ch blk p.1 in
+  let rt = call_of (l_global base (bytes "rethrow")) [] rf.1 in
+  let rn = go c blk (place le (ret_via ch nothing_op rt.1)) in
+  fin_dispatch c t r p.0 rn.1
+
+abbrev pub finally_of : (Ctx → Res → Build → LOperand × Build) → Ctx → Res → Res → Build → LOperand × Build
+finally_of go c inner blk b =
+  let lc = new_label b in
+  let le = new_label lc.1 in
+  let s = merge_slot c le.1 in
+  let h = emit (l_enter lc.0) s.1 in
+  let t = merge_slot c h.1 in
+  let r = merge_slot c t.1 in
+  let rb = go (in_finally c h.0 le.0) inner (push_fin t.0 r.0 (set_to t.0 no_tag r.1)) in
+  emit (l_atom (l_slot s.0)) (finally_tail go c s.0 h.0 t.0 r.0 lc.0 le.0 blk rb.0 rb.1)
+
+abbrev pub finally_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+finally_node go c (inner ∷ blk ∷ []) b = finally_of go c inner blk b
+finally_node go c other b = unsupported b
+
 -- An inner node, by its head.
 abbrev pub node : (Ctx → Res → Build → LOperand × Build) → Ctx → Head → List Res → Build → LOperand × Build
 node go c h args b =
@@ -729,7 +869,8 @@ node go c h args b =
   cond (same_head h (HeadToken Dot)) (dot_node go c args b) (
   cond (same_head h StringLit) (string_node go c args b) (
   cond (same_head h (HeadToken KwCatch)) (try_node go c args b) (
-  cond (same_head h (HeadToken KwTry)) (emit l_the_exception b) (unsupported b)))))))))))))))))
+  cond (same_head h (HeadToken KwTry)) (emit l_the_exception b) (
+  cond (same_head h (HeadToken KwFinally)) (finally_node go c args b) (unsupported b))))))))))))))))))
 
 -- An application by its spine: a node if its bottom is a head.
 abbrev pub app_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Res × List Res → Build → LOperand × Build
@@ -841,7 +982,7 @@ for_node go c later it body b =
   let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) (set_to r.0 nothing_op going.1)) in
   let st = field_op n.0 2 e.1 in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0, result_of later c r.0) ∷ Ctx.loops c; elem = e.0;
-    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
+    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c); finals = Ctx.finals c } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
   meet r.0 ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1))
@@ -1032,7 +1173,7 @@ static_node c k b = cond (Ctx.toplevel c)
 -- A body kept for the statement's bodies.
 abbrev pub add_def : Def → Build → Build
 add_def d b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
-  base = Build.base b; defs = Build.defs b ++ (d ∷ []) }
+  base = Build.base b; defs = Build.defs b ++ (d ∷ []); fins = Build.fins b }
 
 -- The function declared, the world advanced, as 1.14 begins a definition.
 abbrev pub declared : List ℕ → Build → Build
@@ -1363,7 +1504,7 @@ fuel = 1152921504606846976
 -- (#656).
 abbrev pub lower_build : List (List ℕ) → ℕ → Bool → Res → Build
 lower_build names k t r =
-  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = []; tries = []; mark = 0 } in
+  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = []; tries = []; mark = 0; finals = [] } in
   let res = cmp fuel c0 r (empty_at k) in
   emit_ (l_ret res.0) res.1
 
