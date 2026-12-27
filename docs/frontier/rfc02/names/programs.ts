@@ -2,20 +2,24 @@
 import { posix } from "node:path";
 export type E = { jl: string, term: string };
 type FileSet = Record<string, E[]>;
-export type Program = { family: string, root: E[], files: FileSet };
+// The edition is that of the module around the first file: 13 for 1.13, 14 for 1.14.
+export type Program = { family: string, root: E[], files: FileSet, edition?: number };
 const cases: Program[] = [];
 export const expr = (jl: string, term: string): E => ({ jl, term });
 export const source = (es: E[]) => es.map(e => e.jl).join("\n");
-// With PADDED, a `0` stands around each statement of a module's body and of a `toplevel`. The terms stay the same. It means nothing, but rc2 then
-// expands every such statement in the newest world: the test for number 8 of DEPARTURES.md.
-const padded = (es: E[]): E[] => process.env.PADDED ? [expr("0", ""), ...es.flatMap(e => [e, expr("0", "")])] : es;
+// With PADDED, one `0` stands at the front of each `toplevel` that a macro returns, and nowhere else. The terms stay the same. It means nothing,
+// but it is then the `0` that rc2 expands in the world from before the macro ran, and no other statement: the test for number 8 of DEPARTURES.md.
+const padded = (es: E[]): E[] => process.env.PADDED ? [expr("0", ""), ...es] : es;
 const terms = (es: E[]) => es.length ? "[ " + es.map(e => e.term).join(", ") + " ]" : "[]";
 export const seq = (es: E[]) => "(seq " + terms(es) + ")";
 const names = ["", "include", "eval", "Core", "Base", "@eval", "__init__", "", "K", "alias", "@pick", "X", "Y", "@change"];
+/** How a number of the definition's is spelled here */
+export const spelled = (n: number) => modules.get(n) ?? new Map([[14,"@emit"],[15,"transform"],[18,"@inbounds"]]).get(n) ?? names[n];
+export const file = (n: number) => posix.basename(paths[n]);
 const modules = new Map([[20,"M"], [30,"A"], [40,"B"], [50,"C"]]);
 const paths = ["", "part.jl", "sub/part.jl", "leaf.jl", "../leaf.jl", "tail.jl"];
 export const unit = (es: E[], m = 20, std = true) =>
-    expr((std ? "" : "bare") + "module " + modules.get(m) + "\n" + source(padded(es)) + "\nend",
+    expr((std ? "" : "bare") + "module " + modules.get(m) + "\n" + source(es) + "\nend",
         "unit " + std + " " + m + " " + seq(es));
 export const say = (n: number) => expr("println(" + n + ")", "say " + n);
 export const put = (n: number, k = 8) => expr("const " + names[k] + " = " + n, "define " + k + " (num " + n + ")");
@@ -121,7 +125,7 @@ export const transform = (n:number) => {
         "(println(K); x)", 'error("stop")'];
     return expr("transform(x) = " + returns[n], "define 15 (method nil)");
 };
-export const semi = (...es:E[]) => expr(padded(es).map(e => e.jl).join("; "), "top " + seq(es));
+export const semi = (...es:E[]) => expr(es.map(e => e.jl).join("; "), "top " + seq(es));
 const x = put(11,11), y = put(12,12);
 const contents = [
     [put(2),see(),x], [semi(put(2),see()),x], [x,fail,y], [put(2),call,see()],
