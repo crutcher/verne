@@ -1,7 +1,10 @@
 //! How Julia 1.14 prints a type (#561, `specs/Show.antt`): `show_type`, as `repr` writes it. A union
 //! prints the members an alias shows alone after the others (`union_order`, #1590).
 
-use crate::builtins::{ALIAS_LENS, ALIAS_NAMES, ALIAS_POSITIONS, ALIAS_STARTS, ALIAS_VALUES, ALIAS_WRAPPERS, NO_SUPER};
+use crate::builtins::{ALIAS_LENS, ALIAS_NAMES, ALIAS_STARTS, ALIAS_WRAPPERS, NO_SUPER};
+use crate::builtins::{ALIAS_FIX_BYTES, ALIAS_FIX_BYTE_STARTS, ALIAS_FIX_COUNTS, ALIAS_FIX_KINDS, ALIAS_FIX_LENS, ALIAS_FIX_POSITIONS, ALIAS_FIX_STARTS, ALIAS_FIX_VALUES};
+use crate::instances::{same_bits, same_syms};
+use crate::gmatch::copy_param;
 use crate::builtins::{OPERATOR_COUNT, OPERATOR_LENS, OPERATOR_NAMES, OPERATOR_STARTS, OPERATOR_SUFFIXED};
 use crate::at;
 use crate::nodes::{is_any, is_any_node};
@@ -296,13 +299,11 @@ pub fn show(f: usize, store: &[Node], ds: &[Decl], h: u32, out: &mut Vec<u8>)
 // ---- A union's members in print (#1590)
 
 /// Whether declaration `d`, or one of its supertypes, is an instance of alias `a`'s type name with the
-/// alias's fixed parameter (`ss.family`).
+/// alias's fixed parameters (`ss.family`).
 pub fn family(ds: &[Decl], a: usize, d: u32) -> bool
     ensures { result ≡ ss.family ds.now a d }
 {
     let w = if a < ALIAS_WRAPPERS.len() { ALIAS_WRAPPERS[a] } else { 0 };
-    let pos = if a < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[a] } else { 0 };
-    let v = if a < ALIAS_VALUES.len() { ALIAS_VALUES[a] } else { 0 };
     let mut cur = d;
     let mut fuel = ds.len();
     loop {
@@ -313,7 +314,7 @@ pub fn family(ds: &[Decl], a: usize, d: u32) -> bool
         if i >= ds.len() {
             return false;
         }
-        if (ds[i].wrapper == w) & fixed_at(&ds[i].params, pos as usize, v) {
+        if (ds[i].wrapper == w) & fixes(&ds[i].params, a) {
             return true;
         }
         let s = ds[i].sup;
@@ -721,40 +722,97 @@ pub fn alias_name(a: usize) -> Vec<u8>
     name
 }
 
-/// Whether parameter `pos` is the `Int` `v` (`ss.fixed_at`).
-fn fixed_at(ps: &[Param], pos: usize, v: u32) -> bool
-    ensures { result ≡ ss.fixed_at ps.now pos v }
+/// Row `k`'s bytes (`ss.fix_bytes`): a fixed symbol's, or a fixed bits value's.
+pub(crate) fn fix_bytes(k: usize) -> Vec<u8>
+    ensures { result ≡ ss.fix_bytes k }
 {
-    if pos < ps.len() {
-        match &ps[pos] {
-            Param::IntValue(u) => *u == v as u64,
-            _ => false,
-        }
-    } else {
-        false
+    table_entry(&ALIAS_FIX_BYTES, &ALIAS_FIX_BYTE_STARTS, &ALIAS_FIX_LENS, k)
+}
+
+/// Whether parameter `p` is row `k`'s value (`ss.fix_is`).
+fn fix_is(k: usize, p: &Param) -> bool
+    ensures { result ≡ ss.fix_is k p.now }
+{
+    let kind = at(&ALIAS_FIX_KINDS, k, 0);
+    let v = at(&ALIAS_FIX_VALUES, k, 0);
+    match p {
+        Param::IntValue(u) => (kind == 1) & (*u == v as u64),
+        Param::BoolValue(b) => (kind == 2) & (v == if *b { 1 } else { 0 }),
+        Param::SymValue(x) => (kind == 4) & same_syms(x, &fix_bytes(k)),
+        Param::Bits(d, x) => (kind == 5) & same_bits(*d, x, v, &fix_bytes(k)),
+        _ => false,
     }
 }
 
-/// The first alias of type name `w` that fixes one of `ps` as it is (`ss.alias_of`).
+/// Whether parameters `ps` are as alias `a` fixes them (`ss.fixes`).
+fn fixes(ps: &[Param], a: usize) -> bool
+    ensures { result ≡ ss.fixes ps.now a }
+{
+    let mut k = at(&ALIAS_FIX_STARTS, a, 0) as usize;
+    let mut left = at(&ALIAS_FIX_COUNTS, a, 0) as usize;
+    while left > 0 {
+        let pos = at(&ALIAS_FIX_POSITIONS, k, 0) as usize;
+        if pos >= ps.len() {
+            return false;
+        }
+        if !fix_is(k, &ps[pos]) {
+            return false;
+        }
+        k += 1;
+        left -= 1;
+    }
+    true
+}
+
+/// Whether alias `a` fixes parameter `j` (`ss.fixed_pos`).
+pub(crate) fn fixed_pos(a: usize, j: usize) -> bool
+    ensures { result ≡ ss.fixed_pos a j }
+{
+    let mut k = at(&ALIAS_FIX_STARTS, a, 0) as usize;
+    let mut left = at(&ALIAS_FIX_COUNTS, a, 0) as usize;
+    while left > 0 {
+        if at(&ALIAS_FIX_POSITIONS, k, 0) as usize == j {
+            return true;
+        }
+        k += 1;
+        left -= 1;
+    }
+    false
+}
+
+/// The first alias of type name `w` that fixes `ps` as they are (`ss.alias_of`).
 fn alias_of(w: u32, ps: &[Param]) -> Option<usize>
     ensures { result ≡ ss.alias_of w ps.now }
 {
     let mut i: usize = 0;
     while i < ALIAS_WRAPPERS.len() {
-        if ALIAS_WRAPPERS[i] == w {
-            let pos = if i < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[i] } else { 0 };
-            let v = if i < ALIAS_VALUES.len() { ALIAS_VALUES[i] } else { 0 };
-            if fixed_at(ps, pos as usize, v) {
-                return Some(i);
-            }
+        if (ALIAS_WRAPPERS[i] == w) & fixes(ps, i) {
+            return Some(i);
         }
         i += 1;
     }
     None
 }
 
+/// The parameters that alias `a` leaves free, in order (`ss.free_params`).
+fn free_params(a: usize, ps: &[Param]) -> Vec<Param>
+    ensures { result ≡ ss.free_params a ps.now }
+{
+    let mut out: Vec<Param> = Vec::new();
+    let mut i: usize = 0;
+    for p in ps {
+        if !fixed_pos(a, i) {
+            out.push(copy_param(p));
+        }
+        if i < usize::MAX {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The name of type name `w`'s instance with parameters `ps`, as Julia prints it (`ss.instance_name`,
-/// #1225): by an alias that fixes one of them, the others in braces, or by the type name with all of
+/// #1225): by an alias that fixes some of them, the others in braces, or by the type name with all of
 /// them. An instance keeps it as its declaration's name.
 pub fn instance_name(store: &[Node], ds: &[Decl], w: u32, ps: &[Param]) -> Vec<u8>
     ensures { result ≡ ss.instance_name store.now ds.now w ps.now }
@@ -762,8 +820,8 @@ pub fn instance_name(store: &[Node], ds: &[Decl], w: u32, ps: &[Param]) -> Vec<u
     match alias_of(w, ps) {
         Some(a) => {
             let mut out = alias_name(a);
-            let pos = if a < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[a] as usize } else { 0 };
-            braced(store, ds, ps, pos, &mut out);
+            let free = free_params(a, ps);
+            braced(store, ds, &free, free.len(), &mut out);
             out
         }
         None => {

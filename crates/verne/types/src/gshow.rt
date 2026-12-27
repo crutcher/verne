@@ -12,9 +12,10 @@
 
 use crate::gstore::{GArg, GNode, avoids, copy_arg, free_of};
 use crate::gnodes::{free_id, is_all};
-use crate::instances::same_syms;
-use crate::show::{alias_name, family, mark, order_of, push_bits, push_name, push_syms, show_type, tail_len};
-use crate::builtins::{BOUND_TUPLE, ALIAS_POSITIONS, ALIAS_VALUES, ALIAS_WRAPPERS, TYPENAME_PARAM_COUNTS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS};
+use crate::instances::{same_bits, same_syms};
+use crate::show::{alias_name, family, fix_bytes, fixed_pos, mark, order_of, push_bits, push_name, push_syms, show_type, tail_len};
+use crate::builtins::{ALIAS_FIX_COUNTS, ALIAS_FIX_KINDS, ALIAS_FIX_POSITIONS, ALIAS_FIX_STARTS, ALIAS_FIX_VALUES};
+use crate::builtins::{BOUND_TUPLE, ALIAS_WRAPPERS, TYPENAME_PARAM_COUNTS, TYPENAME_PARAM_LBS, TYPENAME_PARAM_STARTS, TYPENAME_PARAM_UBS};
 use crate::builtins::{NO_SUPER, NO_WRAPPER_INDEX, TYPENAME_SUPER_COUNTS, TYPENAME_SUPER_DECLS, TYPENAME_SUPER_KINDS, TYPENAME_SUPER_STARTS, TYPENAME_SUPER_VALUES, TYPENAME_SUPER_WRAPPERS};
 use crate::{at, typename_name, Decl, Node};
 use base::print::{print_int, push_decimal};
@@ -769,46 +770,63 @@ fn short_args(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>
     }
 }
 
-/// Whether parameter `pos` is the `Int` `v` (`sh.gfixed_at`).
-fn gfixed_at(xs: &[GArg], pos: usize, v: u32) -> bool
-    ensures { result ≡ sh.gfixed_at xs.now pos v }
+/// Whether argument `x` is row `k`'s value (`sh.gfix_is`).
+fn gfix_is(k: usize, x: &GArg) -> bool
+    ensures { result ≡ sh.gfix_is k x.now }
 {
-    if pos < xs.len() {
-        match &xs[pos] {
-            GArg::GInt(u) => *u == v as u64,
-            _ => false,
-        }
-    } else {
-        false
+    let kind = at(&ALIAS_FIX_KINDS, k, 0);
+    let v = at(&ALIAS_FIX_VALUES, k, 0);
+    match x {
+        GArg::GInt(u) => (kind == 1) & (*u == v as u64),
+        GArg::GBool(b) => (kind == 2) & (v == if *b { 1 } else { 0 }),
+        GArg::GSym(y) => (kind == 4) & same_syms(y, &fix_bytes(k)),
+        GArg::GBits(d, y) => (kind == 5) & same_bits(*d, y, v, &fix_bytes(k)),
+        _ => false,
     }
 }
 
-/// The first alias of type name `w` that fixes one of `xs` as it is (`sh.galias_of`).
+/// Whether arguments `xs` are as alias `a` fixes them (`sh.gfixes`).
+fn gfixes(xs: &[GArg], a: usize) -> bool
+    ensures { result ≡ sh.gfixes xs.now a }
+{
+    let mut k = at(&ALIAS_FIX_STARTS, a, 0) as usize;
+    let mut left = at(&ALIAS_FIX_COUNTS, a, 0) as usize;
+    while left > 0 {
+        let pos = at(&ALIAS_FIX_POSITIONS, k, 0) as usize;
+        if pos >= xs.len() {
+            return false;
+        }
+        if !gfix_is(k, &xs[pos]) {
+            return false;
+        }
+        k += 1;
+        left -= 1;
+    }
+    true
+}
+
+/// The first alias of type name `w` that fixes `xs` as they are (`sh.galias_of`).
 fn galias_of(w: u32, xs: &[GArg]) -> Option<usize>
     ensures { result ≡ sh.galias_of w xs.now }
 {
     let mut i: usize = 0;
     while i < ALIAS_WRAPPERS.len() {
-        if ALIAS_WRAPPERS[i] == w {
-            let pos = if i < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[i] } else { 0 };
-            let v = if i < ALIAS_VALUES.len() { ALIAS_VALUES[i] } else { 0 };
-            if gfixed_at(xs, pos as usize, v) {
-                return Some(i);
-            }
+        if (ALIAS_WRAPPERS[i] == w) & gfixes(xs, i) {
+            return Some(i);
         }
         i += 1;
     }
     None
 }
 
-/// The parameters without parameter `p` (`sh.args_without`).
-fn args_without(xs: &[GArg], p: usize) -> Vec<GArg>
-    ensures { result ≡ sh.args_without p xs.now }
+/// The arguments that alias `a` leaves free (`sh.args_without`).
+fn args_without(xs: &[GArg], a: usize) -> Vec<GArg>
+    ensures { result ≡ sh.args_without a xs.now }
 {
     let mut out: Vec<GArg> = Vec::new();
     let mut i: usize = 0;
     for x in xs {
-        if i != p {
+        if !fixed_pos(a, i) {
             out.push(copy_arg(x));
         }
         if i < usize::MAX {
@@ -1085,8 +1103,7 @@ fn run_g(f: usize, store: &[Node], ds: &[Decl], g: &[GNode], tv: &[(Vec<u8>, u32
     match &g[i] {
         GNode::App(w, xs) => match galias_of(*w, xs) {
             Some(a) => {
-                let pos = if a < ALIAS_POSITIONS.len() { ALIAS_POSITIONS[a] as usize } else { 0 };
-                let ys = args_without(xs, pos);
+                let ys = args_without(xs, a);
                 let name = alias_name(a);
                 let fs = frees_of(g, tv, &ys);
                 dt_g(f, store, ds, g, tv, env, &fs, ws, &full, &g[i], &name, &ys, true, out);
@@ -1138,26 +1155,51 @@ fn run_of(g: &[GNode], h: u32) -> (usize, u32)
     (m, cur)
 }
 
-/// Whether argument `x`, under the `m` binders of a member's run, is or may be the `Int` `v`
+/// Whether argument `x`, under the `m` binders of a member's run, is or may be row `k`'s value
 /// (`sh.garg_may`).
-fn garg_may(g: &[GNode], m: usize, v: u32, x: &GArg) -> bool
-    ensures { result ≡ sh.garg_may g.now m v x.now }
+fn garg_may(g: &[GNode], m: usize, k: usize, x: &GArg) -> bool
+    ensures { result ≡ sh.garg_may g.now m k x.now }
 {
     match x {
-        GArg::GInt(u) => *u == v as u64,
-        GArg::GTy(k) => {
-            let i = *k as usize;
+        GArg::GTy(j) => {
+            let i = *j as usize;
             if i < g.len() {
                 match &g[i] {
-                    GNode::BVar(j) => (*j as usize) < m,
+                    GNode::BVar(b) => (*b as usize) < m,
                     _ => false,
                 }
             } else {
                 false
             }
         }
-        _ => false,
+        _ => gfix_is(k, x),
     }
+}
+
+/// Whether type name `w`'s supertype has the parameters that alias `a` fixes, each its row's value or
+/// one that may be (`ss.all_rows (sh.super_fits w) a`).
+fn super_fits(w: usize, a: usize) -> bool
+    ensures { result ≡ ss.all_rows (sh.super_fits w) a }
+{
+    let count = at(&TYPENAME_SUPER_COUNTS, w, 0);
+    let start = at(&TYPENAME_SUPER_STARTS, w, 0) as usize;
+    let mut k = at(&ALIAS_FIX_STARTS, a, 0) as usize;
+    let mut left = at(&ALIAS_FIX_COUNTS, a, 0) as usize;
+    while left > 0 {
+        let pos = at(&ALIAS_FIX_POSITIONS, k, 0);
+        if pos >= count {
+            return false;
+        }
+        let j = start + pos as usize;
+        let kind = at(&TYPENAME_SUPER_KINDS, j, 0);
+        let value = at(&TYPENAME_SUPER_VALUES, j, 0);
+        if !((kind == 0) | ((kind == at(&ALIAS_FIX_KINDS, k, 0)) & (value == at(&ALIAS_FIX_VALUES, k, 0)))) {
+            return false;
+        }
+        k += 1;
+        left -= 1;
+    }
+    true
 }
 
 /// Whether type name `w`'s instances meet alias `a`'s family through its supertypes (`sh.tn_meets`).
@@ -1165,21 +1207,13 @@ fn tn_meets(ds: &[Decl], a: usize, w: u32) -> bool
     ensures { result ≡ sh.tn_meets ds.now a w }
 {
     let aw = at(&ALIAS_WRAPPERS, a, 0);
-    let pos = at(&ALIAS_POSITIONS, a, 0);
-    let v = at(&ALIAS_VALUES, a, 0);
     let mut cur = w;
     let mut fuel = TYPENAME_SUPER_WRAPPERS.len();
     while fuel > 0 {
         let c = cur as usize;
         let s = at(&TYPENAME_SUPER_WRAPPERS, c, NO_WRAPPER_INDEX);
         if s == aw {
-            if pos >= at(&TYPENAME_SUPER_COUNTS, c, 0) {
-                return false;
-            }
-            let k = at(&TYPENAME_SUPER_STARTS, c, 0) as usize + pos as usize;
-            let kind = at(&TYPENAME_SUPER_KINDS, k, 0);
-            let value = at(&TYPENAME_SUPER_VALUES, k, 0);
-            return (kind == 0) | ((kind == 1) & (value == v));
+            return super_fits(c, a);
         }
         if s == NO_WRAPPER_INDEX {
             let d = at(&TYPENAME_SUPER_DECLS, c, NO_SUPER);
@@ -1191,18 +1225,34 @@ fn tn_meets(ds: &[Decl], a: usize, w: u32) -> bool
     false
 }
 
+/// Whether arguments `xs`, under the `m` binders of a member's run, hold or may hold the values that
+/// alias `a` fixes (`ss.all_rows (sh.arg_may g m xs) a`).
+fn args_may(g: &[GNode], m: usize, a: usize, xs: &[GArg]) -> bool
+    ensures { result ≡ ss.all_rows (sh.arg_may g.now m xs.now) a }
+{
+    let mut k = at(&ALIAS_FIX_STARTS, a, 0) as usize;
+    let mut left = at(&ALIAS_FIX_COUNTS, a, 0) as usize;
+    while left > 0 {
+        let pos = at(&ALIAS_FIX_POSITIONS, k, 0) as usize;
+        if pos >= xs.len() {
+            return false;
+        }
+        if !garg_may(g, m, k, &xs[pos]) {
+            return false;
+        }
+        k += 1;
+        left -= 1;
+    }
+    true
+}
+
 /// Whether type name `w` applied to `xs`, under the `m` binders of a member's run, meets alias `a`'s
 /// family (`sh.app_meets`).
 fn app_meets(ds: &[Decl], g: &[GNode], m: usize, a: usize, w: u32, xs: &[GArg]) -> bool
     ensures { result ≡ sh.app_meets ds.now g.now m a w xs.now }
 {
     if w == at(&ALIAS_WRAPPERS, a, 0) {
-        let pos = at(&ALIAS_POSITIONS, a, 0) as usize;
-        if pos < xs.len() {
-            garg_may(g, m, at(&ALIAS_VALUES, a, 0), &xs[pos])
-        } else {
-            false
-        }
+        args_may(g, m, a, xs)
     } else {
         tn_meets(ds, a, w)
     }
