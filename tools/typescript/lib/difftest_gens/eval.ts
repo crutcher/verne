@@ -10,19 +10,23 @@ import { ROOT } from "../toolkit.ts";
 import { at, type Choices, edgyWord, type Generator, genF64Print, genIntNear, pyMod, W } from "./common.ts";
 import type { Crate } from "./index.ts";
 
-let evalNames: number | null = null;
+let evalNames: string[] | null = null;
 
-/** How many names eval's driver calls: builtins.tsv's rows flagged `fuzz` (#1766). Read once, when first asked. */
-export function countEvalNames(): number {
+/** The names eval's driver calls, in order: builtins.tsv's rows flagged `fuzz` (#1766). Read once, when first asked. */
+export function evalNameList(): string[] {
   if (evalNames === null) {
     const table = readFileSync(join(ROOT, cratePath("eval"), "builtins.tsv"), "utf8").split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).slice(1);
-    evalNames = table.filter((t) => {
-      if (!t) return false;
+    evalNames = table.flatMap((t) => {
       const fields = t.split("\t");
-      return fields.length === 8 && (fields[7] as string).split(",").includes("fuzz");
-    }).length;
+      return fields.length === 8 && (fields[7] as string).split(",").includes("fuzz") ? [fields[1] as string] : [];
+    });
   }
   return evalNames;
+}
+
+/** How many names eval's driver calls. */
+export function countEvalNames(): number {
+  return evalNameList().length;
 }
 
 /** A builtin of eval's driver, by its index in tools/julia/difftest/eval.jl's NAMES. */
@@ -342,4 +346,6 @@ export const CRATE: Crate = {
     str: ["sname", "sarity", "sarg", "sarg", "sarg"],
     parse: ["ptried", "ptype", "ptext"],
   },
+  // A builtin's index shifts whenever builtins.tsv flags a row above it `fuzz` (#3113): regressions name it.
+  names: { call: evalNameList },
 };

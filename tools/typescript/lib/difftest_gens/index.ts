@@ -29,6 +29,11 @@ export interface Crate {
   binary: string;
   ops: Record<string, string[]>;
   same?: string[];
+  /**
+   * For an operation whose first operand indexes a list of names that can shift (#3113), that list: a
+   * regression writes the operand `:name` (`call :BigFloat 1 …`), and `difftest.ts` resolves it.
+   */
+  names?: Record<string, () => string[]>;
 }
 
 /** A generator of any kind: an operand, several, or a program. */
