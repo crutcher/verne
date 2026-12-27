@@ -7,7 +7,7 @@
 //! the machine pauses after each event, and the recursion hands each step's on as the step ends. `step`
 //! is `step_to` through the collecting binding, `Vec<Effect>`.
 
-use crate::paths::{resolve, shown};
+use crate::paths::{normal, resolve, shown};
 use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, starting_at, stderr_report, Ending, Prepared, Root};
 use base::values::{string, str_bytes, Exception, Outcome, Value};
 use core::marker::Model;
@@ -15,7 +15,10 @@ use eval::foreign::{outcome_of, Foreign, Refusal, Reply, Request};
 use eval::process::{Event, Observer, Process, Stream};
 use lexer::scan::same;
 use lower::run::{advance_to, begin_program_loading, child, resume_at, Going, Running};
-use syntax::tree::Node;
+use syntax::tree::{Head, Node};
+use syntax::parser::same_head;
+use lexer::token::Kind;
+use ast::{Expr, Lit, Span};
 use utf8::valid_text;
 
 ghost { use Rattle.cli.specs.Session as ss };
@@ -309,6 +312,92 @@ fn ended<F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, e
     }
 }
 
+/// What a file macro's name gives in file `full`, whose directory is `dir` (`ss.file_macro`, #2355):
+/// `@__FILE__` the file's path, `@__DIR__` its directory, each a `String` literal where the name is.
+fn file_macro(full: &[u8], dir: &[u8], e: &Expr) -> Option<Expr>
+    ensures { result ≡ ss.file_macro full.now dir.now e.now }
+{
+    match e {
+        Expr::Sym(t, sp) => {
+            if same(t, b"@__FILE__") {
+                Some(Expr::Lit(Lit::Str(copied(full)), Span { start: sp.start, stop: sp.stop }))
+            } else if same(t, b"@__DIR__") {
+                Some(Expr::Lit(Lit::Str(copied(dir)), Span { start: sp.start, stop: sp.stop }))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether an expression is head `h` (`ss.is_head`).
+fn is_head(h: Head, e: &Expr) -> bool
+    ensures { result ≡ ss.is_head h e.now }
+{
+    match e {
+        Expr::Head(g, _) => same_head(*g, h),
+        _ => false,
+    }
+}
+
+/// A macro call `f x` with no arguments, as a file macro gives it (`ss.file_call`).
+fn file_call(full: &[u8], dir: &[u8], f: &Expr, x: &Expr) -> Option<Expr>
+    ensures { result ≡ ss.file_call full.now dir.now f.now x.now }
+{
+    if is_head(Head::Macrocall, f) {
+        file_macro(full, dir, x)
+    } else {
+        None
+    }
+}
+
+/// An expression with each `@__FILE__` and `@__DIR__` its string (`ss.at_go`): nothing below a `quote`;
+/// `top` whether `e` stands alone rather than as an application's function.
+fn at_go(top: bool, full: &[u8], dir: &[u8], e: Expr) -> Expr
+    ensures { result ≡ ss.at_go top full.now dir.now e }
+{
+    match e {
+        Expr::App(p) => {
+            if top {
+                if let Some(l) = file_call(full, dir, &p.0, &p.1) {
+                    return l;
+                }
+            }
+            let (f, x) = *p;
+            if is_head(Head::Token(Kind::KwQuote), &f) {
+                return Expr::App(Box::new((f, x)));
+            }
+            Expr::App(Box::new((at_go(false, full, dir, f), at_go(true, full, dir, x))))
+        }
+        other => other,
+    }
+}
+
+/// The directory of file `full` (`ss.dir_of`): the path up to its last `/`, or the root.
+fn dir_of(full: &[u8]) -> Vec<u8>
+    ensures { result ≡ ss.dir_of full.now }
+{
+    let mut up = copied(full);
+    up.extend_from_slice(b"/..");
+    let mut d = normal(&up);
+    let k = d.len();
+    if k > 1 {
+        if d[k - 1] == 47 {
+            d.pop();
+        }
+    }
+    d
+}
+
+/// File `full`'s program, its file macros expanded (`ss.with_file`).
+fn with_file(full: &[u8], x: Expr) -> Expr
+    ensures { result ≡ ss.with_file full.now x }
+{
+    let dir = dir_of(full);
+    at_go(true, full, &dir, x)
+}
+
 /// A file entered, its bytes `src`, from process `p` (`ss.entered`): too large, a syntax error before any
 /// statement, or its program begun, to stop before each `include` too.
 fn entered<F: Foreign>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
@@ -332,8 +421,9 @@ fn entered<F: Foreign>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer
                 too_many(out);
                 return None;
             }
+            let y = with_file(&full, x);
             let file = File { full: copied(&full), sh: full, src: copied(src), nodes, broken, error };
-            Some(Stage::Live(Live { file, running: begin_program_loading(root, fuel(), x, p), outer, budget: budget - 1, root }))
+            Some(Stage::Live(Live { file, running: begin_program_loading(root, fuel(), y, p), outer, budget: budget - 1, root }))
         }
     }
 }
@@ -387,8 +477,9 @@ where
             Stage::Last(out)
         }
         Some(x) => {
+            let y = with_file(&full, x);
             let file = File { full, sh, src: copied(src), nodes, broken, error };
-            Stage::Live(Live { file, running: begin_program_loading(root, fuel(), x, crate::base_process()), outer: none, budget: BUDGET, root })
+            Stage::Live(Live { file, running: begin_program_loading(root, fuel(), y, crate::base_process()), outer: none, budget: BUDGET, root })
         }
     }
 }
