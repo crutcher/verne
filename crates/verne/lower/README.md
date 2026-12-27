@@ -67,8 +67,11 @@ desugars as it would undocumented, and gives the same value as Julia's `Docs.doc
 path, a quoted name, a signature (`f(x::T)`, under `where`s) or a tuple of them documents nothing and
 is `nothing`, none of it evaluated. Julia with `Docs` loaded gives a `Docs.Binding` there, which Verne
 has no value for; only a program that uses the docstring's value sees the difference. Verne stores no
-docs yet. Not yet: an interpolated docstring, whose parts Julia evaluates, and what Julia can't
-document (`"…" 1`, its error); both stay the macro call, which no evaluator runs.
+docs yet. An interpolated docstring's parts run after the definition (#2133). A docstring on a
+module, as every stdlib package's `src/PKG.jl` starts, is opened by `run` as the module is (#2828,
+`rn.doc_go`): its parts run in the module after its body, where rc1's `Docs.moduledoc` puts the `doc!`
+call that evaluates them. Not yet: what Julia can't document (`"…" 1`, its error); it stays the macro
+call, which no evaluator runs.
 
 Base's annotation macros (#2077, `annot_of`) add no form either. They only hint to the compiler, so
 desugaring drops them:
@@ -803,12 +806,13 @@ decision, if it is kept, or else to the gaps, with its issue.
   refused (a stop numbered 0, the count from 0, a false `flat-parts`); a test checks four programs.
 - **`module n … end`** (#2353, layer 3): a top-level child's statements are opened (`rn.open_go`,
   `run::opened`): a module block becomes entering `n` (its head over `true` and `n`), its body's
-  statements, then leaving (its head alone). `begin_one` does a marker by eval's `enter_module` and
+  statements, then leaving (its head alone); a docstring on a module opens as the module, its text's parts
+  before the leaving (`open_doc`, #2828). `begin_one` does a marker by eval's `enter_module` and
   `leave_module`, which set the process's `current` module, and then runs `nothing`. Other statements are
   lowered against the current module's bindings (`rn.here`), and their code and bodies are made the module's
   (`homes::home_ci`, `specs/Homes.antt`: Main's globals become `Module::User(k)`, and `declare_global`'s
-  module is the module itself). `lemmas/Modules.antt` proves that a statement that isn't a module block
-  opens to itself, is no marker, and run in Main (`Process.current` 0: neither in a user module nor in Base's own source, #2065) runs as before (`run_one-main`), so the M4
+  module is the module itself). `lemmas/Modules.antt` proves that a statement that is neither a module block
+  nor a macro call opens to itself, is no marker, and run in Main (`Process.current` 0: neither in a user module nor in Base's own source, #2065) runs as before (`run_one-main`), so the M4
   agreement (`proofs/Front.antt`) holds for the statements it covers. The conformance programs
   `module_block.jl` and `module_globals.jl` agree with Julia 1.14.
 - **`export` and `public`** (#2354, layer 1): a statement that is `export` or `public` over names
