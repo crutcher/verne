@@ -26,7 +26,7 @@ It only reads, and lists the tools in two groups, then a `may claim:` line:
   `flock`, `bun`, Python 3.12 or later). If any is missing, it exits 1 and says `may claim: nothing`.
   Stop there: [TOOLCHAIN.md](TOOLCHAIN.md) says how to set each one up.
 - **optional**, and some of these narrow what you may claim, in `except:` lines:
-  - no Julia 1.14.0-rc1: no items whose acceptance compares with Julia (difftests, conformance);
+  - no Julia 1.14.0-rc2: no items whose acceptance compares with Julia (difftests, conformance);
   - no `systemd-run --user` with the memory controller: no limit probes;
   - no `gh`: claim, hand off and open PRs by hand (the comment forms below);
   - no kache, or no slot directory: nothing is ruled out (kache is speed only, and `tools/bazel`

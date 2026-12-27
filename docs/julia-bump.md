@@ -1,8 +1,9 @@
 # Moving to another Julia: the bump playbook
 
-How Verne changes its reference Julia (`tools/reference_julia`): from 1.14.0-rc1 to 1.14.0 when it is
-out (the maintainer's decision of 2026-12-20, on #366), and later to 1.15. One Julia is followed at a
-time, and no proof carries a version parameter ([fidelity.md](design/fidelity.md#version-as-data);
+How Verne changes its reference Julia (`tools/reference_julia`): from 1.14.0-rc1 to 1.14.0-rc2 (the
+maintainer's decision of 2026-12-27, on #3099), to 1.14.0 when it is out (that of 2026-12-20, on #366),
+and later to 1.15. One Julia is followed at a time, and no proof carries a version parameter
+([fidelity.md](design/fidelity.md#version-as-data);
 [ADR 0008](../adr/0008-fidelity-contract/README.md), decision 5).
 
 #366, the move from 1.13.5 to 1.14, rewrote four layers at once and held up M5. This page is the
@@ -49,9 +50,16 @@ bump, most rows are already there.
    - `tools/reference_julia`;
    - `@julia_src` and the external stdlib packages in `MODULE.bazel` (commit, `strip_prefix`, sha256;
      bazel/julia/README.md);
-   - the reference profile (`tests/conformance/profiles/rc1.toml`, once profiles land, #1536), which
-     its check holds equal to the pin;
+   - the reference profile (`tests/conformance/profiles/rc2.toml`, #1536), which its check holds equal to
+     the pin; `tools/julia/build_ids.jl` writes the profile's name into its table;
+   - the values that follow the build ids: two new runs of `tools/julia/typehash_probe.jl` in
+     `tests/typehash/`, and the hashes that the tests of `types`, its driver and `base`'s `objectid` pin,
+     taken from the new Julia;
    - `tests/conformance/regenerate.sh`, run under the new reference, which rewrites the expectations;
+   - Julia's own tests (`tests/conformance/julia_tests/`): the commit in `files.txt`, then `passing.txt`,
+     made anew. Its ids name lines of Julia's test files, which move, and each hash covers its program's
+     first line, which names the version. Compare the programs of the old commit under the new Julia
+     first, so that a program that leaves the set does so for a known reason;
    - SPEC.md, fidelity.md and the READMEs that name the version (`git grep` the old one);
    - `juliaup override set VERSION` in each checkout.
 

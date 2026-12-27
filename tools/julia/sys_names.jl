@@ -1,4 +1,4 @@
-# Writes crates/verne/eval/src/sys_names.rt: Base's submodules that Verne makes (#2845), as rc1's sysimage
+# Writes crates/verne/eval/src/sys_names.rt: Base's submodules that Verne makes (#2845), as the reference Julia's sysimage
 # has them, with what each exports and which of its names are Base's own bindings (`Base.Iterators.zip ===
 # Base.zip`). `eval::modules::sys_modules` makes them after Base's source has run; a name of one that
 # isn't Base's is refused, never called undefined.

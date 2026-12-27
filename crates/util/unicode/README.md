@@ -1,6 +1,6 @@
 # unicode: Julia's Unicode tables, and one proved lookup for all of them
 
-Julia's character properties, generated from the reference Julia (1.14.0-rc1: utf8proc 2.12.0, Unicode
+Julia's character properties, generated from the reference Julia (1.14.0-rc2: utf8proc 2.12.0, Unicode
 18.0.0) by `tools/julia/unicode_tables.jl`, each as a run table: the first code point of each run, rising
 from 0, and the run's value. `lookup` finds a code point's run by binary search, and is proved once, for
 any sorted table, to give what a linear scan of the runs gives (`specs.Runs.run_value`). Each table then
