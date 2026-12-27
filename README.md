@@ -478,4 +478,6 @@ from [crates/README.md](crates/README.md).
 To build Verne you need the Rattle compiler, built from source: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
 Then `bazel build //crates/verne/cli/verne` builds the binary,
 `bazel-bin/crates/verne/cli/verne/verne FILE.jl` runs a program, and `tools/shell/presubmit.sh` runs
-every check.
+every check. Julia's pinned source (`base/`, `stdlib/`) is fetched by Bazel as `@julia_src`, and
+`//crates/verne/cli/verne:verne_lib` is the binary with the stdlib in its runfiles
+([bazel/julia/README.md](bazel/julia/README.md)).

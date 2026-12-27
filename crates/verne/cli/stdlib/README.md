@@ -16,3 +16,7 @@ loads layer 7 measures, and what they use from the stdlib.
 
 `require` (layer 6) loads `PKG/src/PKG.jl` from here, through the same file-reading binding as
 `include`. The host's stdlib root is a session input, as the working directory is.
+
+The same packages, and every other in rc1's tree, are also fetched by Bazel as `//bazel/julia:stdlib`
+(#2967, [bazel/julia](../../../../bazel/julia/README.md)); these seven are byte-identical to it.
+Whether these copies stay, as an offline fallback, or go is #2971.
