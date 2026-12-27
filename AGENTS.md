@@ -129,6 +129,9 @@ issue. How a change lands (picking an issue, a branch never on `main`, stacks, p
 [CONTRIBUTING.md](CONTRIBUTING.md). Who may move work and how, including the PR labels and another
 author's PRs (Handoff and Float), is [FLOW.md](FLOW.md).
 
+- An agent hands off after two layers with a state comment on its issue, and a successor starts from
+  it (#2818): `bun tools/typescript/src/state.ts N --post FILE` posts one, and `state.ts N` prints
+  the issue body and the newest one. Read that, not the whole thread.
 - A milestone is delivered as one stack of small pull requests, each of which builds and proves on
   its own and closes its issue.
 - A later milestone's epic is split into task issues when its turn comes.

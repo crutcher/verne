@@ -80,7 +80,9 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
 - To stop a runaway process, `tools/shell/stop.sh NAME` (or `-f PATTERN`), never `pkill -f`, which
   kills the shell that runs it.
 - **Spend fewer tokens** (#2818): batch independent reads as parallel calls, read line ranges, filter
-  output, and hand off after two layers with a state comment on the issue (docs/META_CYCLE.md).
+  output, and hand off after two layers with a state comment: `bun tools/typescript/src/state.ts N
+  --post FILE`. Orient on an issue with `state.ts N` (its body and newest state comment), not the
+  thread.
 - Commit messages and PR bodies say what changed and how it was checked. When a mistake costs you a
   cycle, add it to `docs/PITFALLS.md`.
 
