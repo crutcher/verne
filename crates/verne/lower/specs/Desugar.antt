@@ -18,7 +18,7 @@ from Rattle.syntax.types use Comparison, Macrocall, StringLit
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use Dollar
+from Rattle.lexer.types use Dollar, KwIf, BarBar
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
 from Rattle.lexer.types use KwReturn, KwBreak, KwContinue, KwTry, KwCatch, KwFinally
 from Rattle.syntax.specs.Classes use same_head
@@ -71,6 +71,8 @@ pub data PType : Type 0 where
   -- The type of Base's function `f`, `typeof(Base.f)` (#2064): the callee's type in a method whose signature
   -- names `Base.f`.
   tfn : List ℕ → PType
+  -- The type of Core's function `f`, `typeof(Core.f)` (#1851): a keyword sorter's callee, `Core.kwcall`.
+  tcorefn : List ℕ → PType
 
 -- A foreign callee (#2083): a foreign call's static parts (`ccall`'s, lowered to `foreigncall`), or a foreign
 -- global's entry (`cglobal`'s, to `foreignglobal`; none: a computed pointer).
@@ -787,8 +789,8 @@ defaults_def d f at ps body = defaults_with d f at [] ps body
 -- `f(x; k = 1) = body` is, as 1.14's `keywords_method_def_expr` makes it (desugaring.jl:2770):
 -- `function f end`; the body method, `#f#kw_body#N(k, #self#::typeof(f), x) = body`, its parameters the
 -- keywords, `#self#` (the function `f`) and every positional one; then the plain methods, as for positional
--- defaults, the last calling the body with each keyword's default. The keyword sorters (`Core.kwcall`'s
--- methods) are not made yet, so a call with keywords doesn't reach these methods.
+-- defaults, the last calling the body with each keyword's default; then the keyword sorters, `Core.kwcall`'s
+-- methods for `f`, which take the keywords out of a `NamedTuple` (`kws_binds`).
 
 -- The name the body method has until closure naming names it `#f#kw_body#N` (`Closures.antt`'s `kw_named`):
 -- `@`, where the definition starts, `#`, then the function's name. No name a program binds both starts with
@@ -812,11 +814,12 @@ abbrev pub kwd_sig : List ℕ → List (List ℕ × Option PType × Expr) → Li
 kwd_sig f ks req opt = capply (head Tuple)
   (map opt_param ks ++ (param (bytes "#self#") (some (kwd_self f)) ∷ (map req_param req ++ map opt_param opt)))
 
--- The body method `m` called with the keywords' values, `#self#`, then the positional parameters.
-abbrev pub kwd_call : List ℕ → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
+-- The body method `m` called with the keywords' values, the function `f` (the local `s`: `#self#` in a plain
+-- method, `#kwself#` in a sorter), then the positional parameters.
+abbrev pub kwd_call : List ℕ → List ℕ → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
   → List (List ℕ × Option PType × Expr) → Core
-kwd_call m ks req opt = capply (head Call)
-  (ref m ∷ (map (λ x. ref x.0) ks ++ (ref (bytes "#self#") ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))))
+kwd_call s m ks req opt = capply (head Call)
+  (ref m ∷ (map (λ x. ref x.0) ks ++ (ref s ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))))
 
 -- Each keyword bound to its default by a hard `let`, in order, around the call `c`: a default sees the
 -- positional parameters and the keywords before it, and its own name outside (`f(; k = k)` reads the global
@@ -825,6 +828,86 @@ kwd_call m ks req opt = capply (head Call)
 abbrev pub kwd_lets : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → Core
 kwd_lets d c [] = c
 kwd_lets d c (x ∷ xs) = let_in hard x.0 (d x.2) (kwd_lets d c xs)
+
+-- ---- The keyword sorters (#1851, layer c)
+--
+-- `(::typeof(Core.kwcall))(kws::NamedTuple, #self#::typeof(f), x)`, as 1.14 makes it (desugaring.jl:2840):
+-- each keyword bound in turn to `getfield(kws, :k)` where `isdefined(kws, :k)`, checked against its declared
+-- type, else to its default; then `Base.kwerr` where `kws` names a keyword `f` doesn't take; then the body's
+-- call. One sorter for each method `methods_split` gives, each shorter one calling `Core.kwcall` with one more
+-- default. Their `NamedTuple` is `#kws#`, a name no program binds, where 1.14's is a hygienic `kws`.
+
+-- A keyword's declared type as written, `k::T = v`'s `T`; none for an untyped one.
+abbrev pub typed_shape : Expr → List Expr → Option Expr
+typed_shape (e_head h sp) (x ∷ t ∷ []) = cond (same_head h (HeadToken ColonColon)) (some t) none
+typed_shape other args = none
+
+abbrev pub kw_shape_type : Expr → List Expr → Option Expr
+kw_shape_type e_kw (p ∷ v ∷ []) = typed_shape (spine (unspec p)).0 (spine (unspec p)).1
+kw_shape_type h args = none
+
+abbrev pub kw_type : Expr → Option Expr
+kw_type p = kw_shape_type (spine (unspec p)).0 (spine (unspec p)).1
+
+-- A sorter's parameters before the positional ones: `Core.kwcall` itself, the keywords' `NamedTuple`, and
+-- `#kwself#`, the function `f` (rc1's `#self#`, which here would name the callee's slot). rc1 types the second `NamedTuple`; eval defines no method on a parametric type's
+-- wrapper yet, so it is untyped here, which only a hand-written `Core.kwcall` call of something else could see.
+abbrev pub kws_req : List ℕ → List (List ℕ × Option PType)
+kws_req f = (bytes "#kwcall_self#", some (tcorefn (bytes "kwcall"))) ∷ (bytes "#kws#", none)
+  ∷ (bytes "#kwself#", some (kwd_self f)) ∷ []
+
+-- `Core.f(#kws#, :k)`: `Core.isdefined(#kws#, :k)` and `Core.getfield(#kws#, :k)`.
+abbrev pub kws_field : List ℕ → List ℕ → Core
+kws_field f k = capply (head Call) (core_ref f ∷ ref (bytes "#kws#") ∷ quoted k ∷ [])
+
+abbrev pub kws_has : List ℕ → Core
+kws_has k = kws_field (bytes "isdefined") k
+
+abbrev pub kws_get : List ℕ → Core
+kws_get k = kws_field (bytes "getfield") k
+
+-- The keyword `k`'s value, checked against its declared type `t`: rc1's
+-- `TypeError(Symbol("keyword argument"), :k, t, v)` for one of another type.
+abbrev pub kws_checked : List ℕ → Core → Core
+kws_checked k t = ssa_let (bytes "#kwtmp#") (kws_get k)
+  (capply (head (HeadToken KwIf))
+    (capply (head Call) (core_ref (bytes "isa") ∷ ssa_ref (bytes "#kwtmp#") ∷ t ∷ [])
+    ∷ ssa_ref (bytes "#kwtmp#")
+    ∷ capply (head Call) (core_ref (bytes "throw") ∷ capply (head Call) (core_ref (bytes "TypeError")
+        ∷ quoted (bytes "keyword argument") ∷ quoted k ∷ t ∷ ssa_ref (bytes "#kwtmp#") ∷ []) ∷ []) ∷ []))
+
+-- The keyword's value as passed, checked where its type is declared.
+abbrev pub kws_got : (Expr → Core) → List ℕ → Option Expr → Core
+kws_got d k (some t) = kws_checked k (d t)
+kws_got d k none = kws_get k
+
+-- The keyword `k`'s value: as passed, or its default `v`.
+abbrev pub kws_value : (Expr → Core) → List ℕ → Expr → Option Expr → Core
+kws_value d k v t = capply (head (HeadToken KwIf)) (kws_has k ∷ kws_got d k t ∷ d v ∷ [])
+
+-- Each keyword bound to its value by a hard `let`, in order, around `c`, its declared type the next of `ts`.
+abbrev pub kws_binds : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → List (Option Expr) → Core
+kws_binds d c [] ts = c
+kws_binds d c (x ∷ xs) [] = let_in hard x.0 (kws_value d x.0 x.2 none) (kws_binds d c xs [])
+kws_binds d c (x ∷ xs) (t ∷ ts) = let_in hard x.0 (kws_value d x.0 x.2 t) (kws_binds d c xs ts)
+
+-- The sorter's end: `Base.kwerr(#kws#, #kwself#, x…)` unless every name `#kws#` has is a keyword's, as
+-- `isempty(Base.diff_names(Base.keys(#kws#), (:k, …)))` decides; then the body's call `c`.
+abbrev pub kws_names : List (List ℕ × Option PType × Expr) → Core
+kws_names ks = capply (head Tuple) (map (λ x. quoted x.0) ks)
+
+abbrev pub kws_err : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
+kws_err req opt = capply (head Call) (top_ref (bytes "kwerr") ∷ ref (bytes "#kws#") ∷ ref (bytes "#kwself#")
+  ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))
+
+abbrev pub kws_tail : List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core → Core
+kws_tail ks req opt c = seq
+  (capply (head (HeadToken BarBar))
+    (capply (head Call) (top_ref (bytes "isempty") ∷ capply (head Call) (top_ref (bytes "diff_names")
+        ∷ capply (head Call) (top_ref (bytes "keys") ∷ ref (bytes "#kws#") ∷ []) ∷ kws_names ks ∷ []) ∷ [])
+    ∷ kws_err req opt ∷ []))
+  c
 
 -- Whether a spine is rooted at head `h`: `h` applied to its arguments.
 abbrev pub doc_root : Head → Expr → Bool
@@ -849,7 +932,10 @@ kwd_def d f at (kp ∷ pos) body =
   let s = scan ([], [], true) pos in
   cond (k.2 && eqb (length k.0) 0 && s.2)
     (seq (fn_decl f) (seq (method (kwd_mark f at) at (kwd_sig f k.1 s.0 s.1) body)
-      (methods_split d f at s.0 s.1 [] s.1 (kwd_lets d (kwd_call (kwd_mark f at) k.1 s.0 s.1) k.1))))
+      (seq (methods_split d f at s.0 s.1 [] s.1 (kwd_lets d (kwd_call (bytes "#self#") (kwd_mark f at) k.1 s.0 s.1) k.1))
+        (seq (methods_split d [] at (kws_req f ++ s.0) s.1 [] s.1
+          (kws_binds d (kws_tail k.1 s.0 s.1 (kwd_call (bytes "#kwself#") (kwd_mark f at) k.1 s.0 s.1)) k.1 (map kw_type (spine kp).1)))
+          (ref f)))))
     bad
 
 -- Whether a name is in a list.
