@@ -29,13 +29,15 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #2585: a type variable's type, `typeof(TypeVar(:T))`, and a value a program calls.
     TypeVar,
     # #1450: the integers and floats of any size, `Base.GMP`'s and `Base.MPFR`'s.
-    BigInt, BigFloat]
+    BigInt, BigFloat,
+    # #2058: the type of `Core.CPU`, the address space in `Memory{T}`'s `GenericMemory{:not_atomic, T, Core.CPU}`.
+    Core.AddrSpace{Core}]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
 # A parametric instantiation is named as Julia prints it (`AbstractVector{Int64}`), any other type by its
-# name, without `Core.` (flag 16 says to print it).
-name(T) = isempty(T.parameters) ? string(nameof(T)) : repr(T)
+# name, without `Core.` (flag 16 says to print it: `AddrSpace{Core}`).
+name(T) = isempty(T.parameters) ? string(nameof(T)) : chopprefix(repr(T), "Core.")
 sup(T) = supertype(T) === Any ? NO_SUPER : index(supertype(T))
 # Bit 0: abstract. Bit 1: primitive. Bit 2: mutable. Bit 3: isbits. Bit 4: Julia prints it with
 # `Core.` first (it isn't visible from Main, as `Core.AnyType` isn't).
@@ -54,19 +56,27 @@ end
 # M9 (#1224): a parametric instantiation is an instance of its type name (Julia's `TypeName`, which an
 # alias shares: `AbstractVector{Int64}` is `AbstractArray{Int64, 1}`), with its parameters. A type name
 # isn't a declaration: it is in a table of its own. A parameter is a declared type (kind 0, its
-# declaration's index), an `Int` (kind 1) or a `Bool` (kind 2); a builtin instance has at most two.
+# declaration's index), an `Int` (kind 1), a `Bool` (kind 2) or a module (kind 3, #2058: its index in
+# `PARAM_MODULES`); a builtin instance has at most two.
 const NO_WRAPPER = 65535
 # Type names that no builtin declaration instantiates, but that are needed as type names (#2044):
-# `NamedTuple`, whose instances are made at run time.
+# `NamedTuple`, whose instances are made at run time. Then type names placed last (#2058: `AddrSpace`,
+# which `Core.AddrSpace{Core}` instantiates), so that adding one leaves the others' indices as they are.
 const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name]
-const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters)]; EXTRA_TYPENAMES])
+const LATE_TYPENAMES = [Base.unwrap_unionall(Core.AddrSpace).name]
+const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters) && !(T.name in LATE_TYPENAMES)];
+    EXTRA_TYPENAMES; LATE_TYPENAMES])
 wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
 params(T) = T isa DataType ? collect(T.parameters) : []
+# The modules that are builtin instances' parameters (#2058), each by its hash (`objectid`, Julia's
+# `m->hash`) and its name as `print` writes it.
+const PARAM_MODULES = unique([p for T in TYPES for p in params(T) if p isa Module])
 function param(p)
     p isa Type && return (0, index(p))
     p isa Bool && return (2, Int(p))
     p isa Int && 0 <= p < 2^32 && return (1, p)
-    error("a builtin instance's parameter $p isn't a declared type, a small Int or a Bool")
+    p isa Module && return (3, findfirst(==(p), PARAM_MODULES) - 1)
+    error("a builtin instance's parameter $p isn't a declared type, a small Int, a Bool or a module")
 end
 for T in TYPES
     length(params(T)) <= 2 || error("$T has more than two parameters: widen the tables")
@@ -280,7 +290,7 @@ println(io, """
 //! primitive type's size in bytes (`Nothing`'s is 0). An instance of an applied type (#1224) names its
 //! type name, `WRAPPERS[i]` (`NO_WRAPPER_INDEX` for any other), an index into the type names'
 //! `TYPENAME_NAMES` tables, and its `PARAM_COUNTS[i]` parameters (at most two): each a kind (0, a
-//! declared type; 1, an `Int`; 2, a `Bool`) and a value.
+//! declared type; 1, an `Int`; 2, a `Bool`; 3, a module of `PARAM_MODULE_HASHES`) and a value.
 """)
 table(name, xs) = println(io, "pub const $name: [u32; $(length(xs))] = [", join(xs, ", "), "];\n")
 println(io, "/// The supertype of a declaration whose supertype is `Any`.\npub const NO_SUPER: u32 = $NO_SUPER;\n")
@@ -291,6 +301,11 @@ println(io, "/// The wrapper of a declaration that is no instance of an applied 
 table("WRAPPERS", wrapper.(TYPES)); table("PARAM_COUNTS", pcount.(TYPES))
 table("PARAM1_KINDS", [pcol(T, 1, 1) for T in TYPES]); table("PARAM1_VALUES", [pcol(T, 1, 2) for T in TYPES])
 table("PARAM2_KINDS", [pcol(T, 2, 1) for T in TYPES]); table("PARAM2_VALUES", [pcol(T, 2, 2) for T in TYPES])
+pmnames = [string(m) for m in PARAM_MODULES]
+println(io, "/// The modules that are parameters (kind 3, #2058): module `m`'s hash is `PARAM_MODULE_HASHES[m]` (Julia's\n/// `m->hash`, its `objectid`), and its name `PARAM_MODULE_LENS[m]` bytes of `PARAM_MODULE_NAMES` from\n/// `PARAM_MODULE_STARTS[m]`, as `print` writes it.")
+println(io, "pub const PARAM_MODULE_HASHES: [u64; $(length(PARAM_MODULES))] = [", join(objectid.(PARAM_MODULES), ", "), "];\n")
+table("PARAM_MODULE_NAMES", reduce(vcat, [collect(codeunits(n)) for n in pmnames]; init = UInt8[]))
+table("PARAM_MODULE_STARTS", cumsum([0; length.(codeunits.(pmnames))])[1:end-1]); table("PARAM_MODULE_LENS", length.(codeunits.(pmnames)))
 println(io, "/// How many builtin type names there are.\npub const TYPENAME_COUNT: usize = $(length(TYPENAMES));\n")
 table("TYPENAME_NAMES", tbytes); table("TYPENAME_STARTS", tstarts); table("TYPENAME_LENS", length.(codeunits.(tnames)))
 println(io, "/// Type name `w`'s module (#1377): `TYPENAME_MODULES[w]` indexes the module names, each `MODULE_LENS[m]` bytes\n/// of `MODULE_NAMES` from `MODULE_STARTS[m]`.")
