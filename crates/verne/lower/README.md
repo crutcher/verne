@@ -826,8 +826,12 @@ decision, if it is kept, or else to the gaps, with its issue.
 - **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
   top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
   `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives
-  `Going::Includes(path, statement, r, p)`, and the host runs the file in process `p`, then goes on with
-  `resume(r, w, q)`, `w` the file's last value and `q` the process it left. Each step keeps what
+  `Going::Needs(Load::File(path), statement, r, p)`, and the host runs the file in process `p`, then goes on
+  with `resume(r, w, q)`, `w` the file's last value and `q` the process it left. It also stops before each
+  top-level `using` that names a package not loaded (layer 6b; `rn.load_here`: no dots, not `Core`, `Base` or
+  `Main`, and no root module of that name, `pr.package_module`), with `Load::Package(name)`: the host loads
+  the package, and `after_load(&l, statement, r)` puts the `using` back to run again and find it (`rn.again`;
+  `lemmas/Pause.antt`'s `reverse-again_kids` relates the code's order to the spec's). Each step keeps what
   `whole_in` (`specs/Run.antt`) says is left, an `Until`: the program's end, or the next `include` and what
   follows it (`proofs/Loading.antt`), and `whole_of`, with the `include` run as any other statement, as
   before. `put_back` hands a host that doesn't load the statement back. The test `includes_run_as_inlined`

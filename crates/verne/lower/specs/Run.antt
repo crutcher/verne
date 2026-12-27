@@ -17,6 +17,7 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from Rattle.syntax.types use tree-Head as Head, Toplevel, Token as HeadToken, Call, Macrocall
 from Rattle.lexer.types use KwModule, KwExport, KwPublic, KwUsing, Dot, KwImport, Colon, KwAs
 from Rattle.lexer.specs.Lex use same
+from text.TextBytes use bytes
 from native.Bool use eqb, ltb
 from Rattle.ir.specs use user, base as m_base
 from Rattle.lower.specs.Homes use home_ci
@@ -573,19 +574,25 @@ whole_of r = cont (Running.fuel r) (Running.k r) (reverse (Running.rest r)) (eli
   | inside i ↦ bind_step (inside_end i) (λ w q. steps (Running.fuel r) w (reverse (Running.kids r)) q)
 ])
 
+-- What a loading program's host loads before a statement (#2355): the file `include(s)` names, or the
+-- package `n` a `using` names that isn't loaded yet.
+pub data Load : Type 0 where
+  load_file : List ℕ → Load
+  load_package : List ℕ → Load
+
 -- Paused again, or over.
--- `includes s e r p` (#2355): the next statement was `e`, `include(s)`, for the host to load in process
--- `p`; `r` holds the statements after it (its `now` is no matter: `resume` gives it the process the file
--- leaves).
+-- `needs l e r p` (#2355): the next statement was `e`, which needs `l` loaded first (`include(s)`, or a
+-- `using` of a package not loaded), for the host to load in process `p`; `r` holds the statements after it
+-- (its `now` is no matter: `resume` gives it the process the file leaves).
 pub data Going : Type 0 where
   more : Running → Going
   over : Ended → Process → ℕ → Going
-  includes : List ℕ → a.Expr → Running → Process → Going
+  needs : Load → a.Expr → Running → Process → Going
 
 abbrev pub left : Going → Ended × Process × ℕ
 left (more r) = whole_of r
 left (over x p k) = (x, p, k)
-left (includes s e r p) = whole_of (running_l (Running.fuel r) (Running.last r) (Running.k r) (Running.kids r ++ (e ∷ [])) (Running.rest r) (between p) (Running.loads r))
+left (needs s e r p) = whole_of (running_l (Running.fuel r) (Running.last r) (Running.k r) (Running.kids r ++ (e ∷ [])) (Running.rest r) (between p) (Running.loads r))
 
 -- How far a paused program is from its end, within its statement: the machine's measure (eval's `weight`,
 -- which every move that goes on lowers), and none between statements.
@@ -597,7 +604,7 @@ moves_left (inside i) = suc (weight depth (Inside.state i))
 -- one, or as many and fewer moves left in the statement it is in. So a loop over `advance` ends.
 abbrev pub Nearer : Going → Running → Type 0
 Nearer (over x p k) r = Unit {0}
-Nearer (includes s e q p) r = Unit {0}
+Nearer (needs s e q p) r = Unit {0}
 Nearer (more s) r =
   (length (Running.rest s) < length (Running.rest r))
   ⊎ ((length (Running.rest s) ≡ length (Running.rest r)) × ((length (Running.kids s) < length (Running.kids r))
@@ -607,13 +614,15 @@ Nearer (more s) r =
 abbrev pub whole_after : List Event → Ended × Process × ℕ → Ended × Process × ℕ
 whole_after t r = (r.0, after t r.1, r.2)
 
--- ---- A program whose `include`s its host loads (#2355)
+-- ---- A program whose `include`s and packages its host loads (#2355)
 --
 -- 1.14's `include(path)` reads a file and runs its top-level statements in the module that calls it. A
 -- program begun to load (`Running.loads`) stops before each top-level statement `include("path")` in a
 -- module that has `include` (any but a `baremodule`), and its host reads, parses and runs the file
--- between statements, then goes on with the statements after it. `whole_in` is what such a program has
--- left to do: its end, or the next `include` with what follows it.
+-- between statements, then goes on with the statements after it. It also stops before each top-level
+-- `using` that names a package not loaded (1.14's `require`, layer 6b): its host loads the package, and
+-- the `using` runs again, which then finds it. `whole_in` is what such a program has left to do: its end,
+-- or the next load with what follows it.
 
 -- `include`.
 abbrev pub include_name : List ℕ
@@ -633,19 +642,60 @@ bare_here p = elim (pr.user_at (Process.current p) (Process.modules p)) [ | some
 abbrev pub include_here : Bool → a.Expr → Process → Option (List ℕ)
 include_here ld e p = cond (ld && not (bare_here p)) (include_of e) none
 
+-- Whether a path's first name is a module every process has: `Core`, `Base` or `Main`.
+abbrev pub fixed_root : List ℕ → Bool
+fixed_root n = same n (bytes "Core") || same n (bytes "Base") || same n (bytes "Main")
+
+-- The package a path of `d` dots and names `ns` starts at, if it isn't loaded: a path with no dots whose
+-- first name isn't a fixed module and names no loaded package (`pr.package_module`), where a `using` of it
+-- would be refused (`md.root_of`).
+abbrev pub unloaded_at : ℕ → List (List ℕ) → Process → Option (List ℕ)
+unloaded_at d [] p = none
+unloaded_at d (n ∷ ns) p = elim (pr.package_module p n) [
+  | some j ↦ none
+  | none ↦ cond (eqb d 0 && not (fixed_root n)) (some n) none
+]
+
+-- The first package not loaded that a `using`'s paths `ps` start at.
+abbrev pub unloaded : List (ℕ × List (List ℕ)) → Process → Option (List ℕ)
+unloaded [] p = none
+unloaded (q ∷ qs) p = elim (unloaded_at q.0 q.1 p) [ | some n ↦ some n | none ↦ unloaded qs p ]
+
+-- What statement `e` needs loaded first, when the program loads (`ld`): the file of `include(s)`
+-- (`include_here`), or the first package its `using` names that isn't loaded.
+abbrev pub load_here : Bool → a.Expr → Process → Option Load
+load_here ld e p = elim (include_here ld e p) [
+  | some s ↦ some (load_file s)
+  | none ↦ cond ld (elim (using_of e) [
+      | some ps ↦ elim (unloaded ps p) [ | some n ↦ some (load_package n) | none ↦ none ]
+      | none ↦ none
+    ]) none
+]
+
+-- What follows a load `l` of statement `e`, before statements `es`: after an `include`, `es`; after a
+-- package, the `using` again, which now finds it, then `es`.
+abbrev pub again : Load → a.Expr → List a.Expr → List a.Expr
+again (load_file s) e es = es
+again (load_package n) e es = e ∷ es
+
+-- `again` in the order the code holds a child's statements, the latest first.
+abbrev pub again_kids : Load → a.Expr → List a.Expr → List a.Expr
+again_kids (load_file s) e ks = ks
+again_kids (load_package n) e ks = ks ++ (e ∷ [])
+
 -- What a loading program has left: its end (the ending, the process, and the child that stopped it), or
--- `include(s)` in child `k`, with the last value, that child's statements after it, the children after
--- it, and the process.
+-- load `l` in child `k`, with the last value, that child's statements after it (`again`), the children
+-- after it, and the process.
 pub data Until : Type 0 where
   ran_to : Ended → Process → ℕ → Until
-  asks : List ℕ → Value → ℕ → List a.Expr → List a.Expr → Process → Until
+  asks : Load → Value → ℕ → List a.Expr → List a.Expr → Process → Until
 
--- Child `k`'s statements `es` run in turn from value `v`, stopping before an `include`; at their end,
--- `kont`; `rest` the children after them.
+-- Child `k`'s statements `es` run in turn from value `v`, stopping before a load; at their end, `kont`;
+-- `rest` the children after them.
 abbrev pub kids_then : Bool → ℕ → ℕ → List a.Expr → (Value → Process → Until) → Value → List a.Expr → Process → Until
 kids_then ld fuel k rest kont v [] p = kont v p
-kids_then ld fuel k rest kont v (e ∷ es) p = elim (include_here ld e p) [
-  | some s ↦ asks s v k es rest p
+kids_then ld fuel k rest kont v (e ∷ es) p = elim (load_here ld e p) [
+  | some l ↦ asks l v k (again l e es) rest p
   | none ↦ elim (run_one fuel e p).0 [
       | done w ↦ kids_then ld fuel k rest kont w es (run_one fuel e p).1
       | halt x ↦ ran_to x (run_one fuel e p).1 k
@@ -661,7 +711,7 @@ go_rest ld fuel v k (c ∷ cs) p = kids_then ld fuel (k + 1) cs (λ w q. go_rest
 abbrev pub go : Bool → ℕ → Value → ℕ → List a.Expr → List a.Expr → Process → Until
 go ld fuel v k es rest p = kids_then ld fuel k rest (λ w q. go_rest ld fuel w k rest q) v es p
 
--- What a paused program has left, stopping before an `include` if it loads.
+-- What a paused program has left, stopping before a load if it loads.
 abbrev pub whole_in : Running → Until
 whole_in r = elim (Running.now r) [
   | between p ↦ go (Running.loads r) (Running.fuel r) (Running.last r) (Running.k r) (reverse (Running.kids r)) (reverse (Running.rest r)) p
@@ -671,12 +721,12 @@ whole_in r = elim (Running.now r) [
     ]
 ]
 
--- What a program after `advance` has left, as `whole_in` says it: at `includes s e r`, the include, then
--- what `r` has left.
+-- What a program after `advance` has left, as `whole_in` says it: at `needs l e r`, the load, then what
+-- follows it (`again`), then what `r` has left.
 abbrev pub left_in : Going → Until
 left_in (more r) = whole_in r
 left_in (over x p k) = ran_to x p k
-left_in (includes s e r p) = asks s (Running.last r) (Running.k r) (reverse (Running.kids r)) (reverse (Running.rest r)) p
+left_in (needs l e r p) = asks l (Running.last r) (Running.k r) (again l e (reverse (Running.kids r))) (reverse (Running.rest r)) p
 
 -- A loading program after its host ran `include(s)`: from value `w` in process `q`, child `k`'s statements
 -- after the include, then the children after it.
