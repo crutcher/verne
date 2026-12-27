@@ -20,7 +20,7 @@ from native.Bool use eqb, ltb, leb
 from std.Bool use Bool, true, false, ◌&&◌, ◌||◌, cond, not
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌, subst, sym
 from text.TextBytes use bytes
 from Rattle.base.specs use ok, thrown, bool, int, symbol
 from Rattle.ast.specs use Lit, int as lit_int
@@ -42,7 +42,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, const_ssa, gtype_ssa
 from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.lower.specs.Desugar use FCallee, f_call, f_global
-from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global, l_static_param, l_enter
+from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global, l_static_param, l_enter, l_pop_exception, l_leave
 from Rattle.lower.specs.Scopes use Res
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -630,7 +630,7 @@ while_node-step go ih c (k ∷ body ∷ []) b e h =
   let rk = go c k g0 in
   let hk = ih c k g0 e0 (up c b g0 u0 h) in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (tp.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c; tries = lw.Ctx.tries c; mark = length (lw.Ctx.tries c) } in
   let b1 = lw.emit_ (l_gotoifnot rk.0 ex.0) rk.1 in
   let u1 : Up b b1 = (grind (u0.0, hk.0.0), hk.0.1) in
   let hin : LB inner b1 = λ lt1.
@@ -656,24 +656,67 @@ while_node-step go ih c (k ∷ body ∷ []) b e h =
 while_node-step go ih c other b e h = unsupported-step b e
 
 -- `break` and `continue`: a jump to the innermost loop's label.
-pub jump-on : (ic : Bool) (b : lw.Build) (o : List (ℕ × ℕ)) → lw.Build.labels b ≤ lw.top
+-- Leaving `try` blocks (#2091): `leave` and `pop_exception` place no label and jump nowhere.
+pub pop_to-step : (o : Option LOperand) (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (lw.pop_to o b)
+pop_to-step none b e = ((grind, e), λ P lt g. g)
+pop_to-step (some h) b e = emit-step (l_pop_exception h) b e refl
+
+pub leave_all-step : (hs : List LOperand) (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (lw.leave_all hs b)
+leave_all-step [] b e = ((grind, e), λ P lt g. g)
+leave_all-step (h ∷ hs) b e = emit-step (l_leave (h ∷ hs)) b e refl
+
+pub pop_to-labels : (o : Option LOperand) (b : lw.Build) → lw.Build.labels (lw.pop_to o b) ≡ lw.Build.labels b
+pop_to-labels none b = refl
+pop_to-labels (some h) b = refl
+
+pub leave_all-labels : (hs : List LOperand) (b : lw.Build) → lw.Build.labels (lw.leave_all hs b) ≡ lw.Build.labels b
+leave_all-labels [] b = refl
+leave_all-labels (h ∷ hs) b = refl
+
+pub exit_blocks-step : (ts : List (Bool × LOperand)) (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (lw.exit_blocks ts b)
+exit_blocks-step ts b e =
+  let b1 = lw.pop_to (lw.outer_catch ts) b in
+  let s1 = pop_to-step (lw.outer_catch ts) b e in
+  step-then b b1 (lw.exit_blocks ts b) s1 (leave_all-step (lw.handlers_of ts) b1 s1.0.1)
+
+pub exit_blocks-labels : (ts : List (Bool × LOperand)) (b : lw.Build) → lw.Build.labels (lw.exit_blocks ts b) ≡ lw.Build.labels b
+exit_blocks-labels ts b =
+  leave_all-labels (lw.handlers_of ts) (lw.pop_to (lw.outer_catch ts) b) ∙ pop_to-labels (lw.outer_catch ts) b
+
+pub exit_all-step : (c : lw.Ctx) (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (lw.exit_all c b)
+exit_all-step c b e =
+  let b1 = lw.leave_all (lw.handlers_of (lw.Ctx.tries c)) b in
+  let s1 = leave_all-step (lw.handlers_of (lw.Ctx.tries c)) b e in
+  step-then b b1 (lw.exit_all c b) s1 (pop_to-step (lw.outer_catch (lw.Ctx.tries c)) b1 s1.0.1)
+
+pub jump-on : (ic : Bool) (b : lw.Build) (ts : List (Bool × LOperand)) (o : List (ℕ × ℕ)) → lw.Build.labels b ≤ lw.top
     → (lw.Build.labels b < lw.top → loops_below (lw.Build.labels b) o ≡ true)
-    → St {A = LOperand} b (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) b) ])
-jump-on ic b [] e h = unsupported-step b e
-jump-on ic b (l ∷ ls) e h =
-  ((grind, e), λ P lt g.
-    let n = lw.Build.labels b in
-    let h1 = and-r (ltb l.0 n) (ltb l.1 n && loops_below n ls) (h lt) in
-    emit-good P (l_goto (cond ic l.0 l.1)) b
-      (cond-of (λ (z : ℕ). ltb z n ≡ true) ic l.0 l.1 (and-l (ltb l.0 n) (ltb l.1 n && loops_below n ls) (h lt))
-        (and-l (ltb l.1 n) (loops_below n ls) h1)) g)
+    → St {A = LOperand} b (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) (lw.exit_blocks ts b)) ])
+jump-on ic b ts [] e h = unsupported-step b e
+jump-on ic b ts (l ∷ ls) e h =
+  let b1 = lw.exit_blocks ts b in
+  let s1 = exit_blocks-step ts b e in
+  let same : lw.Build.labels b1 ≡ lw.Build.labels b = exit_blocks-labels ts b in
+  step-then b b1 (lw.emit_ (l_goto (cond ic l.0 l.1)) b1) s1
+    ((grind (s1.0.1), s1.0.1), λ P lt g.
+      let n = lw.Build.labels b in
+      let lt0 : n < lw.top = grind (lt, same) in
+      let h1 = and-r (ltb l.0 n) (ltb l.1 n && loops_below n ls) (h lt0) in
+      let k : ltb (cond ic l.0 l.1) n ≡ true =
+        cond-of (λ (z : ℕ). ltb z n ≡ true) ic l.0 l.1 (and-l (ltb l.0 n) (ltb l.1 n && loops_below n ls) (h lt0))
+          (and-l (ltb l.1 n) (loops_below n ls) h1) in
+      emit-good P (l_goto (cond ic l.0 l.1)) b1 (subst (λ m. ltb (cond ic l.0 l.1) m ≡ true) (sym same) k) g)
 
 pub return_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
     → CodeC c (lw.return_node go c args)
-return_node-step go ih c [] b e h = emit-step (l_ret lw.nothing_op) b e refl
+return_node-step go ih c [] b e h =
+  let s1 = exit_all-step c b e in
+  step-then b (lw.exit_all c b) (lw.emit_ (l_ret lw.nothing_op) (lw.exit_all c b)) s1 (emit-step (l_ret lw.nothing_op) (lw.exit_all c b) s1.0.1 refl)
 return_node-step go ih c (x ∷ xs) b e h =
   let hr = ih c x b e h in
-  step-then b (go c x b).1 (lw.emit_ (l_ret (go c x b).0) (go c x b).1) hr (emit-step (l_ret (go c x b).0) (go c x b).1 hr.0.1 refl)
+  let b1 = lw.exit_all c (go c x b).1 in
+  let s1 = exit_all-step c (go c x b).1 hr.0.1 in
+  step-then b b1 (lw.emit_ (l_ret (go c x b).0) b1) (step-then b (go c x b).1 b1 hr s1) (emit-step (l_ret (go c x b).0) b1 s1.0.1 refl)
 
 pub node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (hd : Head) (args : List Res)
     → CodeC c (lw.node go c hd args)
@@ -686,8 +729,8 @@ node-step go ih c hd args b e h =
   cond-of O (same_head hd Comparison) _ _ (chain_node-step go ih c args b e h) (
   cond-of O (same_head hd (HeadToken KwIf) || same_head hd (HeadToken KwElseif)) _ _ (if_node-step go ih c args b e h) (
   cond-of O (same_head hd (HeadToken KwWhile)) _ _ (while_node-step go ih c args b e h) (
-  cond-of O (same_head hd (HeadToken KwBreak)) _ _ (jump-on false b (lw.Ctx.loops c) e h) (
-  cond-of O (same_head hd (HeadToken KwContinue)) _ _ (jump-on true b (lw.Ctx.loops c) e h) (
+  cond-of O (same_head hd (HeadToken KwBreak)) _ _ (jump-on false b (lw.loop_tries c) (lw.Ctx.loops c) e h) (
+  cond-of O (same_head hd (HeadToken KwContinue)) _ _ (jump-on true b (lw.loop_tries c) (lw.Ctx.loops c) e h) (
   cond-of O (same_head hd (HeadToken KwReturn)) _ _ (return_node-step go ih c args b e h) (
   cond-of O (same_head hd Tuple) _ _ (tuple_node-step go ih c args b e h) (
   cond-of O (same_head hd Ref) _ _ (ref_node-step go ih c args b e h) (
@@ -799,7 +842,7 @@ for_node-step go ih c later it body b e h =
   let e0 : lw.Build.labels st.1 ≤ lw.top = grind in
   let u0 : Up b st.1 = (grind (hi.0.0, hi.0.1), e0) in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (ct.0, lw.break_of later c ex.0) ∷ lw.Ctx.loops c; elem = ee.0;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c; tries = lw.Ctx.tries c; mark = length (lw.Ctx.tries c) } in
   let hin : LB inner st.1 = λ lt1.
       let L = lw.Build.labels st.1 in
       let lb : loops_below L (lw.Ctx.loops c) ≡ true = up c b st.1 u0 h lt1 in
@@ -1228,7 +1271,7 @@ good-start k = (refl, λ l lt nm. absurd (grind (lt)))
 pub lower_build-labels : (names : List (List ℕ)) (k : ℕ) (t : Bool) (r : Res) → lw.Build.labels (lw.lower_build names k t r) < lw.top
     → Good [] (lw.lower_build names k t r)
 lower_build-labels names k t r lt =
-  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = [] } in
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = []; tries = []; mark = 0 } in
   let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
   let hh = cmp-labels lw.fuel c0 r (lw.empty_at k) (grind) (λ l0. refl) in
   emit-good [] (l_ret res.0) res.1 refl (hh.1 [] lt (good-start k))
@@ -1283,7 +1326,7 @@ ended-labels pre t s ts0 ls0 n len hj hp =
 pub lower-labels : (names : List (List ℕ)) (k : ℕ) (r : Res) → Linear.labels (lw.lower_at names k r) < lw.top
     → stmts_labels (length (CodeInfo.code (renumber (lw.lower_at names k r)))) (CodeInfo.code (renumber (lw.lower_at names k r))) ≡ true
 lower-labels names k r lt =
-  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = true; statics = [] } in
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = true; statics = []; tries = []; mark = 0 } in
   let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
   let bb = lw.lower_build names k true r in
   let g = lower_build-labels names k true r lt in
@@ -1295,7 +1338,7 @@ pub body-labels : (d : lw.Def) → Linear.labels (lw.body_of d) < lw.top
     → stmts_labels (length (CodeInfo.code (renumber (lw.body_of d)))) (CodeInfo.code (renumber (lw.body_of d))) ≡ true
 body-labels d lt =
   let c0 : lw.Ctx = record { slots = length (lw.Def.names d); loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = [];
-    toplevel = false; statics = [] } in
+    toplevel = false; statics = []; tries = []; mark = 0 } in
   let res = lw.cmp lw.fuel c0 (lw.Def.body d) (lw.empty_at 0) in
   let bb = lw.lower_build (lw.Def.names d) 0 false (lw.Def.body d) in
   let g = lower_build-labels (lw.Def.names d) 0 false (lw.Def.body d) lt in
