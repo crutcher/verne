@@ -90,6 +90,9 @@ Next is a gap that is already open:
 | [09](rfcs/09-foreign-surface-and-text.md) | The foreign surface: a ledger, Julia's `Char`, one Unicode crate, a regex subset | `Char` recorded in #744 now, binding at M8; the Unicode crate before #744's layer 3; the ledger when #101 starts | near zero | a `Value` change under every printer |
 | [10](rfcs/10-performance-runway.md) | A performance runway that keeps the contracts | stage 0 now | a short stack of PRs | — (the rules matter more than the speed) |
 | [11](rfcs/11-proofs-about-programs.md) | Proofs about Julia programs, and the specs as a published semantics | after 04 | a demonstrator | the horizon drifts out of reach as the gap widens |
+| [14](rfcs/14-tasks-and-order.md) | Tasks, and the order in which they run (provisional, for comment) | the rules of its stage 0 with #2868; the rest isn't scheduled | four sentences | what belongs to a task has to be taken out of the store again, in every proof |
+
+RFC 12 (limits and profiles) is #1248, and RFC 13 (the compiler stage) is #1690.
 
 ### Order
 
