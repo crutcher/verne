@@ -10,6 +10,7 @@ first and saves it. Then Julia is asked, with `--depwarn=error`.
 | the same with `circles 0 4000` | graphs with explicit circles, in both editions |
 | `bun ages-run.ts predict`, then `compare` | 1,445 about world ages |
 | `bun loading.ts predict loading`, then `compare loading` | 3,700 sets of files, with both lowerers |
+| `PADDED=1 bun loading.ts compare loading`, before the plain `compare` | the test for number 8 of the departures |
 | the same with `files` or `issue` | 1,000 sets with a file that stops half way inside a `try`, and the program of crutcher/verne#3087 |
 
 `WORK` is a folder for large temporary files and `CORES` the number of processes. `REPAIRED` is a Julia with the repair of number 6: the

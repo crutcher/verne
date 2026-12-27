@@ -68,6 +68,13 @@ Each program is drawn from its number alone, by the generator of this commit.
 - **Number 7: who owns a name without a meaning, after such an import closed a circle** (7 of the 4,000). The Julia with the repair names the
   module of the replaced `global x`, since other modules keep the source that they had looked up. The rule names the same module as when the
   `global x` had never been there. The test: so does rc2 itself, on the program without that declaration.
+- **Number 8: the world in which a statement's macros are expanded** (crutcher/verne#3060; 224 of the 3,700 programs about loading, all of them
+  with JuliaLowering only). After a statement that leaves nothing to run, such as a macro that changes a constant and returns an empty
+  `toplevel`, rc2 expands the next statement of a module's body in the old world. In an included file it doesn't, and neither does its older
+  lowerer. The rule: each statement at top level is expanded in the newest world, wherever it stands, and all macros within one statement
+  share one world (crutcher/verne#3110). The test: rc2 itself gives the rule's answer when the same program has a `0` around each statement
+  of a module's body and of a `toplevel`. With that `0`, rc2 agrees on all 3,700 programs, with both lowerers. **The definition had copied this
+  bug until then,** so the earlier count, none wrong of 7,400 answers, had said nothing about it.
 
 What the first run also showed, and what was then repaired in the definition instead of listed: which module of a circle Julia names as the
 owner, whether a repeated import in a circle warns again, and the errors for a macro whose name was imported (`generic_row`). The first run had

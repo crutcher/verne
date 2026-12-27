@@ -6,13 +6,16 @@ export type Program = { family: string, root: E[], files: FileSet };
 const cases: Program[] = [];
 export const expr = (jl: string, term: string): E => ({ jl, term });
 export const source = (es: E[]) => es.map(e => e.jl).join("\n");
+// With PADDED, a `0` stands around each statement of a module's body and of a `toplevel`. The terms stay the same. It means nothing, but rc2 then
+// expands every such statement in the newest world: the test for number 8 of DEPARTURES.md.
+const padded = (es: E[]): E[] => process.env.PADDED ? [expr("0", ""), ...es.flatMap(e => [e, expr("0", "")])] : es;
 const terms = (es: E[]) => es.length ? "[ " + es.map(e => e.term).join(", ") + " ]" : "[]";
 export const seq = (es: E[]) => "(seq " + terms(es) + ")";
 const names = ["", "include", "eval", "Core", "Base", "@eval", "__init__", "", "K", "alias", "@pick", "X", "Y", "@change"];
 const modules = new Map([[20,"M"], [30,"A"], [40,"B"], [50,"C"]]);
 const paths = ["", "part.jl", "sub/part.jl", "leaf.jl", "../leaf.jl", "tail.jl"];
 export const unit = (es: E[], m = 20, std = true) =>
-    expr((std ? "" : "bare") + "module " + modules.get(m) + "\n" + source(es) + "\nend",
+    expr((std ? "" : "bare") + "module " + modules.get(m) + "\n" + source(padded(es)) + "\nend",
         "unit " + std + " " + m + " " + seq(es));
 export const say = (n: number) => expr("println(" + n + ")", "say " + n);
 export const put = (n: number, k = 8) => expr("const " + names[k] + " = " + n, "define " + k + " (num " + n + ")");
@@ -53,7 +56,7 @@ const beginQuote = (e:E) => ":(" + e.jl + ")";
 const quoted = (e:E) => e.jl.startsWith("Expr(") ? e.jl : beginQuote(e);
 // top exists as the result of a macro, not the source-level Expr constructor.
 function top(...es:E[]) {
-    return expr("Expr(:toplevel" + es.map(e => ", " + quoted(e)).join("") + ")", "top " + seq(es));
+    return expr("Expr(:toplevel" + padded(es).map(e => ", " + quoted(e)).join("") + ")", "top " + seq(es));
 }
 function defineMacro(tree:E, effects:E[] = [], escape = true, external = false) {
     const value = escape ? "esc(" + quoted(tree) + ")" : quoted(tree);
@@ -118,7 +121,7 @@ export const transform = (n:number) => {
         "(println(K); x)", 'error("stop")'];
     return expr("transform(x) = " + returns[n], "define 15 (method nil)");
 };
-export const semi = (...es:E[]) => expr(es.map(e => e.jl).join("; "), "top " + seq(es));
+export const semi = (...es:E[]) => expr(padded(es).map(e => e.jl).join("; "), "top " + seq(es));
 const x = put(11,11), y = put(12,12);
 const contents = [
     [put(2),see(),x], [semi(put(2),see()),x], [x,fail,y], [put(2),call,see()],
