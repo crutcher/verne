@@ -111,7 +111,8 @@ In Verne's IR the catch block becomes a successor of `enter`, which `spread`, `f
 
 ## What must never be caught
 
-No handler, and no `finally` block, runs for:
+`exception_kind` decides what may be caught, not a list of exceptions. No handler, and no `finally`
+block, runs for:
 
 - **A refusal:** an exception of kind `Unsupported` (`unsupported`, `refused n`, `foreign_unbound`
   in `crates/verne/base/specs/Lib.antt`). Verne doesn't know what Julia would do, so the run ends
@@ -130,8 +131,9 @@ program throws itself. No program here depends on the answer.
 
 ## The two evaluators
 
-Both run statements with `step_with` or `s_step` (`crates/verne/eval/specs/EvalIr.antt`;
-[machine.md](machine.md)). Today a step's `stop` ends the run. With handlers:
+Both run a statement with one step, `s_step` (`crates/verne/eval/specs/EvalIr.antt`;
+[machine.md](machine.md)); the recursion's `step_with` is `s_step`, then `run_control`. Today a
+`stop` ends the run. With handlers:
 
 - The **exception stack** belongs to the task, so it goes where callees and callers both see it. The
   **handlers** belong to an activation: each holds its `enter`, catch address, scope and world.
@@ -140,9 +142,12 @@ Both run statements with `step_with` or `s_step` (`crates/verne/eval/specs/EvalI
   step gets it and looks in the same way. The effects of the callee on the process stay.
 - **The machine** (`move`, `returned_to`): `Suspended` has to save a caller's handlers. A `stop`
   looks at the running activation's, then pops `callers` from its end until one has a handler, and
-  resumes it with that caller's frame, fuel and world, and the current process. A failed delivery
-  in `returned_to` starts the same search at that caller. The search must lower the measure that
-  `s_run` ends by.
+  resumes it with that caller's frame, fuel and world, and the current process. The search must
+  lower the measure that `s_run` ends by.
+- **Throws from outside `s_step`:** a callee's value that can't be delivered, the call-depth limit
+  and the answer to a foreign request. One function decides whether an activation catches, for these
+  too. In the recursion they are `step_with`'s `stop`; in the machine they come from `returned_to`
+  (the search starts at that caller), `moved` and `serve` (at the running activation).
 - Either way the catching activation keeps its own fuel, as after a return, and the two must still
   agree (`crates/verne/eval/lemmas/Agree.antt`).
 
