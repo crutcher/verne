@@ -33,9 +33,11 @@ const ctor:Record<string,[string,string,...string[]]>={
   letters:["Place","Letters","Vec<u8>"], entry:["Place","Entry","Foreign"],
   gives:["Next","gives","Val"], chooses:["Next","chooses","Ref"],
   calls:["Next","calls","Val","Vec<Val>","Nat"], says:["Asked","says","Val"],
-  wonders:["Asked","wonders","Request"], number:["Datum","Number","u64"],
-  system:["Request","System","Vec<u8>","Vec<Datum>"], clock:["Request","Clock"],
-  entropy:["Request","Entropy","u64"],
+  wonders:["Asked","wonders","Pending"], number:["Datum","Number","u64"],
+  timing:["Pending","Timing","Ty"], sampling:["Pending","Sampling","Ty"],
+  querying:["Pending","Querying","Vec<u8>","Vec<Datum>","Receipt"],
+  time_of_day:["Pending","TimeOfDay","Ty","Place","u64"], total_bytes:["Pending","TotalBytes","Place","u64"],
+  no_result:["Receipt","NoResult"], count_as:["Receipt","CountAs","Ty"],
 }
 function literal(t:Term) {
   if(!/^"(?:[^"\\]|\\.)*"$/.test(t.op))throw Error("dynamic string")
@@ -43,14 +45,10 @@ function literal(t:Term) {
 }
 export function install(){
   extensions.push((x,env,want)=>{
-    const {op,args}=x,[a,b,c]=args
+    const {args}=x,[a,b]=args,op=ctor[x.op.replace(/^S\./,"")]?x.op.replace(/^S\./,""):x.op
     const child=(i:number,t?:string)=>lower(args[i],env,t)
     const arg=(i:number,t?:string)=>own(child(i,t))
-    if(op==="asking"&&c.op==="answer_number"){
-      const q=child(1)
-      if(q.type!=="Request")throw Error("request shape")
-      return val("request_number("+child(0).code+", "+own(q)+", "+lower(c.args[0],env).code+")","Got<Asked>")
-    }
+    if(op==="ask")return val("Got::Got(Asked::wonders("+arg(0,"Pending")+"))","Got<Asked>")
     if(op==="number"&&child(0).type!=="u64")throw Error("unbounded request payload")
     if(op==="give"||op==="throw"){
       const r=child(0)
@@ -134,10 +132,7 @@ export function effect(r:Primitive) {
     }else if(r.mod==="Runtime"||r.mod==="Outside"){
       bind="(judge : "+use("Rows")+".Judge) (w : ℕ) → "
       app+=" judge w"
-      if(r.mod==="Outside"){
-        app+=" "+input("d","Option<(Request, Datum)>")
-        output="Asked"
-      }
+      if(r.mod==="Outside")output="Asked"
     }else if(r.mod==="Intrinsics"){
       bind="(judge : "+use("Rows")+".Judge) → "
       app+=" judge"
