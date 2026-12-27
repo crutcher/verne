@@ -38,7 +38,9 @@
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
  * bytes and which Julia ran it. Which names each package of the files' `using` lines exports comes from
  * `tools/julia/julia_tests_exports.jl` (remembered under `julia-tests-exports/`), so that a program keeps
- * only the `using` lines of packages that export a name it reads. Every Julia this tool starts runs inside a 1 GB cap (`capped`:
+ * only the `using` lines of packages that export a name it reads; what each helper file the test files
+ * `include` defines comes from the reader too, so that a program loads only the helpers whose names it
+ * reads (#2924). Every Julia this tool starts runs inside a 1 GB cap (`capped`:
  * `tools/shell/probe.sh --mem 1G`), the reader 20 files at a time. Verne is the built binary: `bazel build
  * //crates/verne/cli/verne` first.
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
@@ -102,7 +104,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
-import { type Exports, extract, type Extracted, type FileShape, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
+import { type Exports, extract, type Extracted, type FileShape, helperDefines, helperFiles, type Helpers, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
 import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
@@ -314,7 +316,15 @@ function extractAll(commit: string, files: string[]): Extracted[] {
     if (!needsTest.has(file)) needsTest.set(file, existsSync(join(root, file)) ? helperNeedsTest(readFileSync(join(root, file), "utf8")) : true);
     return needsTest.get(file) ?? true;
   };
-  return read.flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`, exports, helperTest)));
+  // What each helper file defines, by the reader, all read at once; one that doesn't read is loaded by
+  // every program that may need it.
+  const srcs = new Map(read.map((s) => [s.path, readFileSync(join(root, s.path))]));
+  const helperPaths = [...new Set(read.flatMap((s) => (s.error !== undefined ? [] : helperFiles(s, srcs.get(s.path) ?? Buffer.alloc(0)))))].filter((f) =>
+    existsSync(join(root, f)),
+  );
+  const defined = new Map(shapes(root, helperPaths).flatMap((h) => (h.error !== undefined ? [] : [[h.path, helperDefines(h)] as const])));
+  const helpers: Helpers = { needsTest: helperTest, defines: (file) => defined.get(file) };
+  return read.flatMap((s) => (s.error !== undefined ? [] : extract(s, srcs.get(s.path) ?? Buffer.alloc(0), source, `../src/${commit}`, exports, helpers)));
 }
 
 // ---- survey

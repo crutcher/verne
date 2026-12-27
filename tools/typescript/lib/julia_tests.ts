@@ -31,9 +31,12 @@
  * - the file's other `using` and `import` lines are kept when a name the program needs is defined by none
  *   of the file, Base or Core (by Test, or by a package): of a whole package's `using`, only those whose
  *   package exports such a name, or whose exports aren't known; and when the file `include`s a helper file
- *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree, also
- *   when the program reads the helper's module by name (`X = Main.X`). `using Test` is the program's first
- *   line only when the program uses Test (`usesTest`), whatever the file's lines say;
+ *   before the test (`testhelpers/OffsetArrays.jl`), the program loads it from the exported tree if the
+ *   helper defines such a name (`helperDefines`: its statements' names, its modules' exports) or the
+ *   program reads the helper's module by name (`X = Main.X`), or what it defines isn't known; not
+ *   otherwise (test/core.jl's `include("testenv.jl")`, #2924), and a name no helper defines either is the
+ *   reader's (test/tuple.jl:903's `where N`). `using Test` is the program's first line only when the
+ *   program uses Test (`usesTest`), whatever the file's lines say;
  * - `ex = @test_throws T f(x)` is a test, and setup for a later test that reads `ex`, as
  *   `ex = (; value = <the exception>)`: what of Test's result such a test reads (`ex.value.msg`); a name an
  *   `if` assigns in a branch, or `eval(Meta.parse("function f(x) … end"))` defines, is defined after it.
@@ -66,6 +69,8 @@ export interface Stmt {
   /** A helper function's tests in full, in `buried`'s order: each a program made from a call of the function. */
   tests?: Stmt[];
   mods?: string[];
+  /** A module's exports, from its `export` lines (`OffsetArray` for test/testhelpers/OffsetArrays.jl's module). */
+  exp?: string[];
   x?: number[];
   kw?: number[][];
   kwnames?: string[];
@@ -336,16 +341,31 @@ const unguarded = (text: string) => /^\s*if\s+!isdefined\((?:@__MODULE__|Main),\
 const includePath = (m: RegExpExecArray) => m[1] ?? [...(m[2] ?? "").matchAll(/"([^"]+)"/g)].map((p) => p[1]).join("/");
 
 /**
- * The helper files loaded before the test, in any of its frames, as lines that load them from the
- * exported tree: `tree` is the tree's path from the program's directory, and the path is the test file's
- * directory's (`include` reads a path from the file's own directory).
+ * A helper file loaded before the test: its path in the tree (`Compiler/test/irutils.jl`, `..` resolved),
+ * the module its name gives (`OffsetArrays` for `testhelpers/OffsetArrays.jl`), and the program's line
+ * that loads it from the exported tree, when the tree is known.
  */
-const includes = (src: Buffer, frames: Frame[], path: string, tree: string) =>
-  includeMatches(src, frames).map((m) => `include(${JSON.stringify(`${tree}/${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`)})`);
+interface Load {
+  file: string;
+  module: string;
+  line?: string;
+}
 
-/** The helper files loaded before the test, as paths of the tree (`Compiler/test/irutils.jl`, `..` resolved). */
-const includedFiles = (src: Buffer, frames: Frame[], path: string) =>
-  includeMatches(src, frames).map((m) => posix.normalize(`${path.split("/").slice(0, -1).join("/")}/${includePath(m)}`));
+/**
+ * The helper files loaded before the test, in any of its frames: `tree` is the tree's path from the
+ * program's directory, and the path is the test file's directory's (`include` reads a path from the
+ * file's own directory).
+ */
+const loadsBefore = (src: Buffer, frames: Frame[], path: string, tree?: string): Load[] =>
+  includeMatches(src, frames).map((m) => {
+    const dir = path.split("/").slice(0, -1).join("/");
+    const rel = includePath(m);
+    return {
+      file: posix.normalize(`${dir}/${rel}`),
+      module: (rel.split("/").pop() ?? "").replace(/\.jl$/, ""),
+      ...(tree === undefined ? {} : { line: `include(${JSON.stringify(`${tree}/${dir}/${rel}`)})` }),
+    };
+  });
 
 /**
  * Whether a helper file's text uses Test without loading it itself (test/generic_map_tests.jl calls
@@ -355,19 +375,56 @@ const includedFiles = (src: Buffer, frames: Frame[], path: string) =>
 export const helperNeedsTest = (text: string): boolean => TEST_USE.test(text) && !/^\s*(?:using|import)\s+Test\b/m.test(text);
 
 /**
- * Without the tree's files at hand, whether a helper file needs Test is guessed from its path: the files
- * of `testhelpers/` don't (the only one that uses Test loads it), any other may.
+ * What the extractor knows of the helper files a test file `include`s, each by its path in the tree
+ * (`test/testenv.jl`): whether it uses Test without loading it (`helperNeedsTest`), and the names it
+ * defines (`helperDefines`), or undefined when they aren't known, so that the program loads it.
  */
-const guessNeedsTest = (file: string) => !file.includes("testhelpers/");
+export interface Helpers {
+  needsTest: (file: string) => boolean;
+  defines: (file: string) => Set<string> | undefined;
+}
+
+/**
+ * Without the tree's files at hand, whether a helper file needs Test is guessed from its path: the files
+ * of `testhelpers/` don't (the only one that uses Test loads it), any other may; and what one defines is
+ * unknown, so every helper file before the test is loaded.
+ */
+const GUESSED: Helpers = { needsTest: (file) => !file.includes("testhelpers/"), defines: () => undefined };
+
+/**
+ * The names a helper file defines, from its shape: what each statement defines, at any depth (testenv.jl
+ * defines everything inside `if !@isdefined(testenv_defined) … end`), and each module's exports. A
+ * program needs the file only when it reads one of them.
+ */
+export function helperDefines(shape: FileShape): Set<string> {
+  const out = new Set<string>();
+  const visit = (st: Stmt): void => {
+    for (const n of [...(st.def ?? []), ...(st.exp ?? [])]) out.add(n);
+    for (const x of [...(st.body ?? []), ...(st.alt ?? []), ...(st.loop === undefined ? [] : [st.loop])]) visit(x);
+  };
+  for (const st of shape.body ?? []) visit(st);
+  return out;
+}
+
+/** Every helper file a test file `include`s by a literal path, anywhere in it, as paths of the tree. */
+export function helperFiles(shape: FileShape, src: Buffer): string[] {
+  const out = new Set<string>();
+  const visit = (st: Stmt): void => {
+    if (!CONTAINERS.has(st.k)) {
+      const m = INCLUDE.exec(unguarded(statementText(src, st)));
+      if (m !== null) out.add(posix.normalize(`${shape.path.split("/").slice(0, -1).join("/")}/${includePath(m)}`));
+    }
+    for (const x of [...(st.body ?? []), ...(st.alt ?? []), ...(st.loop === undefined ? [] : [st.loop])]) visit(x);
+  };
+  for (const st of shape.body ?? []) visit(st);
+  return [...out].sort();
+}
 
 /** The literal includes before the test, in any of its frames. */
 const includeMatches = (src: Buffer, frames: Frame[]) =>
   before(frames)
     .map((st) => INCLUDE.exec(unguarded(statementText(src, st))))
     .filter((m): m is RegExpExecArray => m !== null);
-
-/** The modules the helper files included before the test define, by the files' names: `OffsetArrays` for `testhelpers/OffsetArrays.jl`. */
-const includedModules = (src: Buffer, frames: Frame[]) => new Set(includeMatches(src, frames).map((m) => (includePath(m).split("/").pop() ?? "").replace(/\.jl$/, "")));
 
 /** Each package a `using` of the corpus names (`Random`, `Base.MathConstants`), and the names it exports. */
 export type Exports = Map<string, Set<string>>;
@@ -417,14 +474,18 @@ export const usesTest = (testNames: Set<string>, body: string): boolean => testN
  * that an included helper file defines (`using .ULPError` after `include("testhelpers/ULPError.jl")`) is
  * kept: the program loads that file, and the module's exports are names no statement of the file defines.
  * A module's `using ..Test` (test/syntax.jl's `module ImplicitCurlies`) is `using Test` in the program,
- * which runs in `Main`, where `..Test` is bound only once `using Test` has run.
+ * which runs in `Main`, where `..Test` is bound only once `using Test` has run. One of a helper's module
+ * the program doesn't load (`using .Main.OffsetArrays`, test/enums.jl's `using Main.MacroCalls`, `dropped`)
+ * is left out.
  */
-const usings = (src: Buffer, frames: Frame[], setup: Stmt[], helpers: Set<string>, wanted: Set<string>, exports?: Exports) =>
+const usings = (src: Buffer, frames: Frame[], setup: Stmt[], helpers: Set<string>, wanted: Set<string>, exports?: Exports, dropped = new Set<string>()) =>
   before(frames).flatMap((st) => {
     if (st.k !== "using" || setup.includes(st)) return [];
     const text = slice(src, st.s, st.e);
     const relative = /^\s*(?:using|import)\s+\.(?!Main\b)(\w+)/.exec(text);
     if (relative !== null && !helpers.has(relative[1] ?? "")) return [];
+    const viaMain = /^\s*(?:using|import)\s+\.?Main\.(\w+)/.exec(text);
+    if (viaMain !== null && dropped.has(viaMain[1] ?? "")) return [];
     const mods = st.mods ?? [];
     const kept = exports === undefined ? null : keptPackages(text, mods, wanted, exports);
     if (kept !== null && kept.length < mods.length) return kept.length === 0 ? [] : [`using ${kept.join(", ")}`];
@@ -518,7 +579,7 @@ export function extract(
   source: string,
   tree?: string,
   exports?: Exports,
-  includedNeedsTest: (file: string) => boolean = guessNeedsTest,
+  helpers: Helpers = GUESSED,
 ): Extracted[] {
   const out: Extracted[] = [];
   const perLine = new Map<number, number>();
@@ -633,11 +694,23 @@ export function extract(
     const ext = new Set(held.flatMap((x) => x.ext ?? []));
     const testNames = new Set(held.flatMap((x) => x.testnames ?? []));
     const macros = held.flatMap((x) => x.mac ?? []);
+    const loaded = loadsBefore(src, frames, shape.path, tree);
     // A name of the module a helper file defines, read as the file's own (`X = Main.X` after its include).
-    const helperModules = includedModules(src, frames);
+    const helperModules = new Set(loaded.map((l) => l.module));
     // Or what a helper file defines in `Main` itself, read through `using .Main: TSlow` (test/reinterpretarray.jl).
-    const readsHelper =
-      held.some((x) => intersects(x.use, helperModules)) || setup.some((x) => x.k === "using" && /^\s*(?:using|import)\s+\.Main\s*:/.test(slice(src, x.s, x.e)));
+    const fromMain = setup.filter((x) => x.k === "using" && /^\s*(?:using|import)\s+\.Main\s*:/.test(slice(src, x.s, x.e)));
+    const readsHelper = held.some((x) => intersects(x.use, helperModules)) || fromMain.length > 0;
+    // The need of a program that loads nothing from outside: by its macros, its setup and its frames.
+    const plain = (): Need =>
+      macros.length > 0
+        ? "macros"
+        : setup.some((x) => x.k === "def")
+          ? "helpers"
+          : setup.length > 0
+            ? "setup"
+            : frames.some((f) => f.owner !== null && f.how === "wrap")
+              ? "wrapped"
+              : "literal";
     let need: Need;
     let prelude: string[] = [];
     if (ext.size > 0 || readsHelper) {
@@ -647,34 +720,46 @@ export function extract(
         setup.flatMap((x) => (x.k === "using" && WHOLE_USING.test(slice(src, x.s, x.e)) ? (x.mods ?? []).flatMap((m) => [...(exports?.get(m) ?? [])]) : [])),
       );
       const wanted = new Set([...ext, ...macros].filter((n) => !bySetup.has(n)));
-      const pkgs = usings(src, frames, setup, helperModules, wanted, exports);
+      // The helper files the program loads: each that defines a name the program reads (from outside the
+      // file, a macro, a helper's module, or what a `using .Main: X` it picks binds), and each whose names
+      // aren't known. Not the others: test/core.jl's `include("testenv.jl")` defines nothing that most
+      // of its tests read, and running it is setup they don't need (#2924).
+      const read = new Set([...ext, ...macros, ...held.flatMap((x) => x.use ?? []), ...fromMain.flatMap((x) => x.def ?? [])]);
+      const kept = loaded.filter((l) => {
+        const defined = helpers.defines(l.file);
+        return defined === undefined || [...read].some((n) => defined.has(n));
+      });
+      const keptModules = new Set(kept.map((l) => l.module));
+      const dropped = new Set(loaded.filter((l) => !kept.includes(l)).map((l) => l.module));
+      const pkgs = usings(src, frames, setup, keptModules, wanted, exports, dropped);
       const test = usesTest(testNames, text) ? ["using Test"] : [];
       if (!readsHelper && [...ext].every((n) => testNames.has(n))) {
         need = "Test";
         prelude = ["using Test"];
-      } else if (hasInclude(frames)) {
-        const loads = tree === undefined ? [] : includes(src, frames, shape.path, tree);
+      } else if (hasInclude(frames) && (loaded.length === 0 || kept.length > 0)) {
+        const loads = kept.flatMap((l) => (l.line === undefined ? [] : [l.line]));
         if (loads.length === 0) return { ...base, skip: "include", setup };
         need = "included";
-        const helpersTest = test.length === 0 && includedFiles(src, frames, shape.path).some(includedNeedsTest) ? ["using Test"] : [];
+        const helpersTest = test.length === 0 && kept.some((l) => helpers.needsTest(l.file)) ? ["using Test"] : [];
         prelude = [...test, ...helpersTest, ...loads, ...pkgs];
       } else if (
         pkgs.length > 0 ||
         [...ext].every((n) => bySetup.has(n) || testNames.has(n)) ||
         // The file's lines bind none of the names, by their packages' exports: the reader took a local
         // name for one from outside (`where {Inner}`), and Julia's run of the program says which it is.
-        (exports !== undefined && usings(src, frames, setup, helperModules, wanted).length > 0)
+        (exports !== undefined && usings(src, frames, setup, keptModules, wanted, undefined, dropped).length > 0)
       ) {
         need = "package";
         prelude = [...test, ...pkgs];
+      } else if (loaded.length > 0) {
+        // The helper files before the test define none of the names either: the reader took a local name
+        // for one from outside (test/tuple.jl:903's `where N`), as above.
+        need = plain();
+        prelude = test;
       } else {
         return { ...base, skip: "unresolved", setup };
       }
-    } else if (macros.length > 0) need = "macros";
-    else if (setup.some((x) => x.k === "def")) need = "helpers";
-    else if (setup.length > 0) need = "setup";
-    else if (frames.some((f) => f.owner !== null && f.how === "wrap")) need = "wrapped";
-    else need = "literal";
+    } else need = plain();
     const globals = [...new Set([...held.flatMap((x) => x.glob ?? []), ...(need === "included" ? ["include"] : [])])].sort();
     const text_ = [header(base.id, st.k, source), ...prelude, tree === undefined ? text : atTestDir(text, tree, shape.path), ""].join("\n");
     return { ...base, need, program: text_, globals, setup, ...testLines(text_, own) };

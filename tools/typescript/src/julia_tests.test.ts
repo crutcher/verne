@@ -4,7 +4,19 @@ import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
-import { comparisonLines, extract, type Extracted, type FileShape, helperNeedsTest, keptPackages, testLines, usesTest } from "../lib/julia_tests.ts";
+import {
+  comparisonLines,
+  extract,
+  type Extracted,
+  type FileShape,
+  helperDefines,
+  helperFiles,
+  type Helpers,
+  helperNeedsTest,
+  keptPackages,
+  testLines,
+  usesTest,
+} from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
   asIssues,
@@ -659,13 +671,26 @@ test("a helper file that uses Test without loading it brings `using Test`; one t
 
 // ---- scale (layer 5)
 
-const helped = (tree?: string) =>
+const helped = (tree?: string, helpers?: Helpers) =>
   extract(
     JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")) as FileShape,
     readFileSync(join(DATA, "test", "helped.jl")),
     "Julia X",
     tree,
+    undefined,
+    helpers,
   );
+
+/** The helper files' shapes, as the reader gives them (`helpers.jsonl`), and what each defines. */
+const helperShapes = () =>
+  readFileSync(join(DATA, "helpers.jsonl"), "utf8")
+    .split("\n")
+    .filter((l) => l !== "")
+    .map((l) => JSON.parse(l) as FileShape);
+const known = (): Helpers => {
+  const defined = new Map(helperShapes().map((h) => [h.path, helperDefines(h)]));
+  return { needsTest: () => false, defines: (file) => defined.get(file) };
+};
 
 test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is what the reader gives (needs the reference Julia)", () => {
   const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/helped.jl");
@@ -675,12 +700,42 @@ test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is
 }, JULIA_MS);
 
 test("a test whose names come from an included helper file loads it from the tree; without the tree it is skipped", () => {
-  const [needs, plain] = helped("../src/C");
+  const [needs, plain] = helped("../src/C", known());
   expect(needs?.need).toBe("included");
   expect(needs?.program?.split("\n").slice(1, 3)).toEqual(['include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
   expect(plain?.need).toBe("literal");
   expect(plain?.program).not.toContain("include");
   expect(helped()[0]?.skip).toBe("include");
+});
+
+test.skipIf(juliaVersion() !== referenceJulia())("the helper files' shapes are what the reader gives, a module's exports with them (needs the reference Julia)", () => {
+  const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/testhelpers/Helper.jl", "test/testhelpers/Env.jl");
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.exitCode).toBe(0);
+  expect(done.stdout.toString()).toBe(readFileSync(join(DATA, "helpers.jsonl"), "utf8"));
+}, JULIA_MS);
+
+test("what a helper file defines: its statements' names at any depth, and its modules' exports", () => {
+  const [helper, env] = helperShapes();
+  expect([...helperDefines(helper ?? { path: "" })].sort()).toEqual(["Helper", "twice"]);
+  expect([...helperDefines(env ?? { path: "" })].sort()).toEqual(["env_defined", "env_flag"]);
+  const shape = JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")) as FileShape;
+  expect(helperFiles(shape, readFileSync(join(DATA, "test", "helped.jl")))).toEqual(["test/testhelpers/Env.jl", "test/testhelpers/Helper.jl"]);
+});
+
+test("a program loads only the helper files that define a name it reads (#2924); unknown ones, all", () => {
+  const [needs, , where, env] = helped("../src/C", known());
+  expect(needs?.program).not.toContain("Env.jl");
+  // A name no helper file defines is the reader's mistake: the program runs without them, as Julia says.
+  expect(where?.need).toBe("literal");
+  expect(where?.program).not.toContain("include");
+  expect(where?.program).not.toContain("Main.Helper");
+  expect(env?.need).toBe("included");
+  expect(env?.program?.split("\n").slice(1, 3)).toEqual(['include("../src/C/test/testhelpers/Env.jl")', "println(repr(env_flag))"]);
+  // What the helper files define unknown, every one before the test is loaded.
+  const guessed = helped("../src/C")[0]?.program?.split("\n").slice(1, 4);
+  expect(guessed).toEqual(['include("../src/C/test/testhelpers/Env.jl")', 'include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
+  expect(helped("../src/C")[0]?.program).toContain("\nusing Main.Helper\n");
 });
 
 const included = () =>
