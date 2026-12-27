@@ -225,8 +225,8 @@ names, inline then the blocks' (`kw_names`, `kw_type`; reval's `kw_type_r`; `Ref
 then the keyword values, in the same order, their tuple, and the type called on it, the named tuple
 (`Refine`'s `main-step`); then `Core.kwcall(nt, f, positional...)`, the names and literals among the
 positional arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes
-keywords. The tree evaluator's M4 claim (`Front`) leaves keyword calls out: `reval`, like the lowered
-code, interns the named tuple's types, where the frozen tree evaluator only reads the arguments.
+keywords. The tree evaluator's M4 claim (`Front`) covers keyword calls (#2046, option B): the tree
+evaluator builds and interns the named tuple's type as `reval` does (`call-kw-corr`).
 `f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`, #940):
 JuliaLowering expands every literal power to `Base.literal_pow(^, x, Val(p))`, which with a `p` that isn't negative
 gives the call's value, and with a negative one another (`2^-1` is `0.5`). Only the negative ones desugar to a call
@@ -453,10 +453,10 @@ The refinement theorem relates the code to `reval`. These proofs relate `reval` 
 | Assignment | `assign-corr` |
 | `&&` and `||` | `and-corr` and `or-corr`, through `decide-corr` |
 | Calls without keywords | `call-corr` |
-| Calls with keywords | not covered yet: `M4` takes only calls without keywords (`kw_any rest ≡ false`) |
+| Calls with keywords | `call-kw-corr`, through `fold-corr`, `args-corr` and `rest-corr` |
 | Comparison chains | `chain-corr` |
 
-Calls with keywords are left out for now (#2046): `eval` now builds and interns the keywords' NamedTuple type and runs `Keywords.kw_call`, as `reval` does, through `prep_e` and `args_e`, which mirror `kw_r`'s `prep_r` and `args_r`; the correspondence over them, which removes the narrowing, is the next layer. `KwArgs` and `simple-atom` stay for it: a translation is a name or a literal exactly when the expression is an atom, so both sides read the same arguments later.
+Calls with keywords (#2046, option B): `eval` builds and interns the keywords' NamedTuple type and runs `Keywords.kw_call`, as `reval` does. Its first pass, `prep_e`, walks the spine from the left, so `Front` reads it as a fold over the arguments (`foldP`, `prep-fold`) and relates the fold, from any accumulated arguments, to `prep_r` (`FoldRel`, `fold-corr`): a translation is a name or a literal exactly when the expression is an atom (`simple-atom`), so both sides keep the same arguments to read later (`ARel`, `AsRel`). Then `args_e` against `args_r` (`args-corr`), the names' type (`type-step`, by `syms-agree` and `apply-step`), the tuple, the type's call, the positional values and `Core.kwcall` (`rest-corr`). Both read the same names (`names-m4`, `keys-m4`).
 
 **Supporting results.**
 - **`supp-m4`:** every translation meets `lower-refines`' premise.
