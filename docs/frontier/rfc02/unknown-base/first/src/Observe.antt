@@ -1,0 +1,169 @@
+-- The experiment calls entry(input, true), then f(5, true) from outside,
+-- even after an exception. These two generics have numbers 0 and 1.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true, false≢true
+from std.Path use ap, refl, ◌≡◌
+from own.Machine use Expr, Policy, Result, State, Tree, World,
+  bottom, compile, exact, replay, result, value, constant, enter, finish, flag, fork, input, invalid,
+  leaf, methodError, ordinary, outside, pause, raised, returned, run, send,
+  state, word, x, y
+
+unfoldable pub start : {A : Type 0} → ℕ → A → World A → State A
+start f a h = enter (send ordinary f x y)
+  (record { left = word a; right = flag true; cap = invalid; slot = invalid }) h bottom h
+
+-- Keep a missed dispatch apart from an integer thrown by a method.
+pub data Answer (A : Type 0) : Type 0 where
+  ret err : A → Answer A
+  miss cut other : Answer A
+
+unfoldable pub answer : {A : Type 0} → Result A → Answer A
+answer (finish returned (word a) w) = ret a
+answer (finish raised (word a) w) = err a
+answer (finish raised methodError w) = miss
+answer (pause s) = cut
+answer _ = other
+
+pub data Pair (A : Type 0) : Type 0 where
+  pair : Answer A → Answer A → Pair A
+
+-- Discard the table only after the probe. Emit this small tree for
+-- replay by a host that knows no dispatch, installation or unwinding.
+pub data Plan : Type 0 where
+  emit : Answer Expr → Answer Expr → Plan
+  test : Expr → Plan → Plan → Plan
+
+probe : Answer Expr → Tree → Plan
+unfolding answer
+probe a (leaf r) = emit a (answer r)
+probe a (fork z l r) = test z (probe a l) (probe a r)
+
+after : ℕ → Policy → Result ℕ → Pair ℕ
+unfolding run start answer
+after n p (finish t z h) =
+  pair (answer (finish t z h)) (answer (run n p (start 1 5 h)))
+after n p (pause s) = pair cut cut
+after n p (outside h) = pair other other
+
+unfoldable pub direct : ℕ → ℕ → Policy → World Expr → Pair ℕ
+unfolding after state
+direct n i p w = after n p (run n p (state i (start 0 input w)))
+
+follow : ℕ → Policy → Tree → Plan
+unfolding probe start compile
+follow n p (leaf (finish t z h)) =
+  probe (answer (finish t z h)) (compile n p (start 1 (constant 5) h))
+follow n p (leaf (pause s)) = emit cut cut
+follow n p (leaf (outside h)) = emit other other
+follow n p (fork z l r) = test z (follow n p l) (follow n p r)
+
+unfoldable pub plan : ℕ → Policy → World Expr → Plan
+unfolding follow
+plan n p w = follow n p (compile n p (start 0 input w))
+
+mod _ (i : ℕ) where
+  readout : Answer Expr → Answer ℕ
+  unfolding value
+  readout (ret a) = ret (value i a)
+  readout (err a) = err (value i a)
+  readout miss = miss
+  readout cut = cut
+  readout other = other
+
+  unfoldable pub play : Plan → Pair ℕ
+  unfolding readout
+  play (emit a b) = pair (readout a) (readout b)
+  play (test z l r) = cond (eqb (value i z) 0) (play l) (play r)
+
+  answer_ok : (r : Result Expr) → readout (answer r) ≡ answer (result i r)
+  unfolding readout answer result
+  answer_ok (finish returned (word a) h) = refl
+  answer_ok (finish raised (word a) h) = refl
+  answer_ok (finish raised methodError h) = refl
+  answer_ok (pause s) = refl
+  answer_ok (outside h) = refl
+  answer_ok (finish _ _ _) = refl
+
+  probe_ok : (a : Answer Expr) (tree : Tree) →
+    play (probe a tree) ≡ pair (readout a) (answer (replay i tree))
+  unfolding play probe replay
+  probe_ok a (leaf r) = rw (answer_ok r) refl
+  probe_ok a (fork z l r) =
+    rw (probe_ok a l, probe_ok a r) (pick (eqb (value i z) 0))
+    where
+      pick : (d : Bool) →
+        cond d (pair (readout a) (answer (replay i l))) (pair (readout a) (answer (replay i r))) ≡
+        pair (readout a) (answer (cond d (replay i l) (replay i r)))
+      pick true = refl
+      pick false = refl
+
+  follow_ok : (n : ℕ) (p : Policy) (tree : Tree) →
+    play (follow n p tree) ≡ after n p (replay i tree)
+  unfolding play follow replay after
+  follow_ok n p (leaf (finish t z h)) =
+    rw (probe_ok (answer (finish t z h)) (compile n p (start 1 (constant 5) h)),
+        answer_ok (finish t z h), exact i n p (start 1 (constant 5) h)) refl
+  follow_ok n p (leaf (pause s)) = refl
+  follow_ok n p (leaf (outside h)) = refl
+  follow_ok n p (fork z l r) =
+    rw (follow_ok n p l, follow_ok n p r) (pick (eqb (value i z) 0))
+    where
+      pick : (d : Bool) →
+        cond d (after n p (replay i l)) (after n p (replay i r)) ≡
+        after n p (cond d (replay i l) (replay i r))
+      pick true = refl
+      pick false = refl
+
+  pub sound : (n : ℕ) (p : Policy) (w : World Expr) →
+    play (plan n p w) ≡ direct n i p w
+  unfolding plan direct
+  sound n p w =
+    rw (follow_ok n p (compile n p (start 0 input w)), exact i n p (start 0 input w)) refl
+
+-- Compare exactly the two tagged observations made by the harness.
+equal_answer : Answer ℕ → Answer ℕ → Bool
+equal_answer (ret a) (ret b) = eqb a b
+equal_answer (err a) (err b) = eqb a b
+equal_answer miss miss = true
+equal_answer cut cut = true
+equal_answer other other = true
+equal_answer _ _ = false
+
+unfoldable pub agree : Pair ℕ → Pair ℕ → Bool
+unfolding equal_answer
+agree (pair a b) (pair c d) = cond (equal_answer a c) (equal_answer b d) false
+
+answer_equal : (a b : Answer ℕ) → equal_answer a b ≡ true → a ≡ b
+unfolding equal_answer
+answer_equal (ret a) (ret b) e = ap ret ((eqb-eq-true_iff a b).0 e)
+answer_equal (err a) (err b) e = ap err ((eqb-eq-true_iff a b).0 e)
+answer_equal miss miss e = refl
+answer_equal cut cut e = refl
+answer_equal other other e = refl
+answer_equal _ _ e = absurd (false≢true e)
+
+self_equal : (a : Answer ℕ) → equal_answer a a ≡ true
+unfolding equal_answer
+self_equal (ret a) = (eqb-eq-true_iff a a).1 refl
+self_equal (err a) = (eqb-eq-true_iff a a).1 refl
+self_equal miss = refl
+self_equal cut = refl
+self_equal other = refl
+
+pub equals : (a b : Pair ℕ) → agree a b ≡ true → a ≡ b
+unfolding agree
+equals (pair a b) (pair c d) e =
+  rw (answer_equal a c (left (equal_answer a c) (equal_answer b d) e),
+      answer_equal b d (right (equal_answer a c) (equal_answer b d) e)) refl
+  where
+    left : (p q : Bool) → cond p q false ≡ true → p ≡ true
+    left true q h = refl
+    left false q h = h
+    right : (p q : Bool) → cond p q false ≡ true → q ≡ true
+    right true q h = h
+    right false q h = absurd (false≢true h)
+
+pub agrees : (a b : Pair ℕ) → a ≡ b → agree a b ≡ true
+unfolding agree
+agrees (pair a b) v e = rw (← e, self_equal a, self_equal b) refl
