@@ -746,7 +746,8 @@ decision, if it is kept, or else to the gaps, with its issue.
   `end_run`. The test `runs_the_same_in_pieces` runs seven programs on both roots, 1, 2, 7 and 10^6 moves
   at a time, and checks that the machine paused at each event.
   `src/listener_tests.rt` checks each budget from 0 through 2,000 directly in `s_listen` after the prelude.
-  It compares frames, callers, control and silence against one turn at a time on a sum and a call loop.
+  It compares frames, callers, control and silence against one turn at a time on three sums, a call loop
+  and a wrapping addition after a zero-trip call.
   The test leaves process internals to the proof. Run `bazel test //crates/verne/lower:lower_test`.
 - **A program through a binding** (#921, the maintainer's decision: keep the recursion, give it the
   environment binding): `run::advance_to(n, r, obs)` is `advance` with its events handed to `obs`, an
