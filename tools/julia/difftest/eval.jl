@@ -248,8 +248,98 @@ const INTRINSICS = [
     (a, b, c) -> Core.Intrinsics.ne_float(f64(a), f64(b)),
     (a, b, c) -> Core.Intrinsics.lt_float(f64(a), f64(b)),
     (a, b, c) -> Core.Intrinsics.le_float(f64(a), f64(b)),
+    (a, b, c) -> Core.Intrinsics.fpiseq(f64(a), f64(b)),
 ]
 intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
+
+# The integer intrinsics (#2733), in the order of the driver's `int_intrinsic_name`, each called compiled from
+# a closure. Verne refuses what `int_refused` says, as eval's `int_intrinsics` does: an operand that is no
+# integer or `Bool`; on `Bool`s, the divisions, `slt_int`, `sle_int`, the shifts and `checked_*`, where C's eight bits and compiled
+# code's one bit answer differently; and a division by zero or of signed `typemin` by -1. Operands of two
+# types are rc1's `ErrorException`, compiled as at top level.
+const INT_INTRINSICS = [
+    (a, b) -> Core.Intrinsics.add_int(a, b), (a, b) -> Core.Intrinsics.sub_int(a, b),
+    (a, b) -> Core.Intrinsics.mul_int(a, b), (a, b) -> Core.Intrinsics.and_int(a, b),
+    (a, b) -> Core.Intrinsics.or_int(a, b), (a, b) -> Core.Intrinsics.xor_int(a, b),
+    (a, b) -> Core.Intrinsics.sdiv_int(a, b), (a, b) -> Core.Intrinsics.udiv_int(a, b),
+    (a, b) -> Core.Intrinsics.srem_int(a, b), (a, b) -> Core.Intrinsics.urem_int(a, b),
+    (a, b) -> Core.Intrinsics.eq_int(a, b), (a, b) -> Core.Intrinsics.ne_int(a, b),
+    (a, b) -> Core.Intrinsics.slt_int(a, b), (a, b) -> Core.Intrinsics.ult_int(a, b),
+    (a, b) -> Core.Intrinsics.sle_int(a, b), (a, b) -> Core.Intrinsics.ule_int(a, b),
+    (a, b) -> Core.Intrinsics.neg_int(a), (a, b) -> Core.Intrinsics.not_int(a),
+    (a, b) -> Core.Intrinsics.shl_int(a, b),
+    (a, b) -> Core.Intrinsics.lshr_int(a, b),
+    (a, b) -> Core.Intrinsics.ashr_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_sadd_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_uadd_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_ssub_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_usub_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_smul_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_umul_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_sdiv_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_udiv_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_srem_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_urem_int(a, b),
+]
+const INT_OPERAND = Union{Bool, Int64, OTHER_WIDTH}
+function int_refused(k, a, b)
+    a isa INT_OPERAND || return true
+    16 <= k <= 17 && return false
+    b isa INT_OPERAND || return true
+    # The shifts take a count of any integer type; a `Bool` to shift is refused.
+    18 <= k <= 20 && return a isa Bool
+    typeof(a) === typeof(b) || return false
+    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14 || k >= 18
+    6 <= k <= 9 || return false
+    # `sdiv_int` and `srem_int` read any type's bits as signed.
+    iszero(b) || ((k == 6 || k == 8) && signed(a) == typemin(signed(typeof(a))) && signed(b) == -1)
+end
+function iintr(k, t, a, u, b)
+    x, y = value(t, a), value(u, b)
+    int_refused(k, x, y) && return "Unsupported"
+    try
+        show_value(Base.inferencebarrier(INT_INTRINSICS[k + 1])(Base.inferencebarrier(x), Base.inferencebarrier(y)))
+    catch e
+        e isa ErrorException ? "ErrorException" : e isa DivideError ? "DivideError" : rethrow()
+    end
+end
+
+# The conversions (#2733, layer 3), in the order of the driver's `conv_name`, each called from a closure, on a
+# type of `conv_type`'s tags and a value of `conv_value`'s (`value`'s, and 19 a `Char` of the word's low 32
+# bits). Verne refuses what `conv_refused` says, as eval's `int_intrinsics::convert` does: a target that
+# isn't an integer type (or `Bool`) for the casts, `Float64` for `uitofp` and `sitofp`, or one of those or
+# `Char` for `bitcast`; a value that isn't an integer or `Bool` (or for `bitcast` a `Float64` or `Char`); and
+# where C's 8-bit `Bool` and compiled code's 1-bit one answer differently. Widths that don't fit are rc1's
+# `ErrorException`.
+const CONVERSIONS = [
+    (t, x) -> Core.Intrinsics.trunc_int(t, x), (t, x) -> Core.Intrinsics.sext_int(t, x),
+    (t, x) -> Core.Intrinsics.zext_int(t, x), (t, x) -> Core.Intrinsics.uitofp(t, x),
+    (t, x) -> Core.Intrinsics.sitofp(t, x), (t, x) -> Core.Intrinsics.bitcast(t, x),
+]
+conv_type(tag) = tag == 0 ? Int64 : tag == 1 ? Bool : tag == 3 ? Float64 : 4 <= tag <= 10 ? WIDE[tag - 3] :
+    tag == 11 ? Int128 : tag == 12 ? UInt128 : tag == 19 ? Char : String
+conv_value(tag, w) = tag == 19 ? reinterpret(Char, UInt32(UInt64(w) % 2^32)) : value(tag, w)
+function conv_refused(c, T, x)
+    is_int(U) = U === Bool || U === Int64 || U <: OTHER_WIDTH
+    c <= 2 && !is_int(T) && return true
+    3 <= c <= 4 && T !== Float64 && return true
+    c == 5 && !(is_int(T) || T === Float64 || T === Char) && return true
+    x isa INT_OPERAND || (c == 5 && x isa Union{Float64, Char}) || return true
+    c == 0 && return T === Bool && x isa Union{Int8, UInt8}
+    c == 1 && return x isa Bool && T !== Bool
+    c == 2 && return x isa Bool && (T === Int8 || T === UInt8)
+    c == 4 && return x isa Bool
+    false
+end
+function cintr(c, t, u, b)
+    T, x = conv_type(t), conv_value(u, b)
+    conv_refused(c, T, x) && return "Unsupported"
+    try
+        show_value(Base.inferencebarrier(CONVERSIONS[c + 1])(Base.inferencebarrier(T), Base.inferencebarrier(x)))
+    catch e
+        e isa ErrorException ? "ErrorException" : rethrow()
+    end
+end
 
 # String builtins (#2120), called on `String`, `Char` and `Int64` values, in the order of the driver's
 # `str_name`. Append only, so that two layers' additions merge.
@@ -326,6 +416,8 @@ end
 
 const OPS = Dict(
     "intr" => intr,
+    "iintr" => iintr,
+    "cintr" => cintr,
     "parse" => parse_line,
     "call" => call,
     "seq" => seq,

@@ -1,0 +1,486 @@
+//! `Core.Intrinsics`' integer functions (#2733, `specs/IntIntrinsics.antt`): `add_int` to `not_int`, on two
+//! integers of one type or one integer, rc1's C on the type's bits. The words' arithmetic is `base`'s
+//! (`ints::same_int`, `ints::cmp_int`, `ints::unary`, over its `Word`s); a `Bool`, one bit wide, is answered
+//! here. `builtins::intrinsic` calls `call` for intrinsics 22 on, once it has checked how many arguments
+//! there are, and `convert_call` for `sitofp` and `bitcast`. The conversions (layer 3: `trunc_int`,
+//! `sext_int`, `zext_int`, `uitofp`, `sitofp`, `bitcast`) take a type first, and `fpiseq` two floats.
+
+ghost { use Rattle.eval.specs.IntIntrinsics as spec };
+ghost { use Rattle.base.specs.Intrinsics as it };
+ghost { from Rattle.base.specs use refused };
+ghost { from RattleIeee.Float use binary64 };
+ghost { from RattleIeee.Round use round };
+
+use base::ints;
+use base::values::{self, Exception, Outcome, TyRef, Value};
+use nat::Nat;
+use types::builtins::{CHAR, FLOAT64};
+use crate::parse;
+
+/// Intrinsic `k`'s name, as rc1's messages write it (`spec.name_of`).
+fn name_of(k: u32) -> &'static [u8]
+    ensures { result.now ≡ spec.name_of k }
+{
+    if k == 0 {
+        b"add_int"
+    } else if k == 1 {
+        b"sub_int"
+    } else if k == 2 {
+        b"mul_int"
+    } else if k == 3 {
+        b"and_int"
+    } else if k == 4 {
+        b"or_int"
+    } else if k == 5 {
+        b"xor_int"
+    } else if k == 6 {
+        b"sdiv_int"
+    } else if k == 7 {
+        b"udiv_int"
+    } else if k == 8 {
+        b"srem_int"
+    } else if k == 9 {
+        b"urem_int"
+    } else if k == 10 {
+        b"eq_int"
+    } else if k == 11 {
+        b"ne_int"
+    } else if k == 12 {
+        b"slt_int"
+    } else if k == 13 {
+        b"ult_int"
+    } else if k == 14 {
+        b"sle_int"
+    } else if k == 15 {
+        b"ule_int"
+    } else if k == 16 {
+        b"neg_int"
+    } else if k == 17 {
+        b"not_int"
+    } else if k == 18 {
+        b"shl_int"
+    } else if k == 19 {
+        b"lshr_int"
+    } else if k == 20 {
+        b"ashr_int"
+    } else if k == 21 {
+        b"checked_sadd_int"
+    } else if k == 22 {
+        b"checked_uadd_int"
+    } else if k == 23 {
+        b"checked_ssub_int"
+    } else if k == 24 {
+        b"checked_usub_int"
+    } else if k == 25 {
+        b"checked_smul_int"
+    } else if k == 26 {
+        b"checked_umul_int"
+    } else if k == 27 {
+        b"checked_sdiv_int"
+    } else if k == 28 {
+        b"checked_udiv_int"
+    } else if k == 29 {
+        b"checked_srem_int"
+    } else {
+        b"checked_urem_int"
+    }
+}
+
+/// A word of width `w` (1 for `Bool`) and signedness `s` as a value (`spec.word_value`).
+fn word_value(w: u32, s: bool, r: u128) -> Value
+    ensures { result ≡ spec.word_value w s r }
+{
+    if w == 1 {
+        Value::Bool(r == 1)
+    } else {
+        values::of_typed(w, s, r)
+    }
+}
+
+/// `add_int` to `xor_int` (`k` from 0 to 5) of two `Bool`s' words, 0 or 1: `+`, `-` and `⊻` are `≠`, `*` and
+/// `&` are `&` (`it.same_int` at one bit).
+fn bool_word(k: u32, a: u128, b: u128) -> u128
+    requires { k ≤ 5 }
+    requires { a < 2 }
+    requires { b < 2 }
+    ensures { result ≡ it.same_int k 1 a b }
+{
+    if (k == 2) | (k == 3) {
+        if (a == 1) & (b == 1) { 1 } else { 0 }
+    } else if k == 4 {
+        if (a == 1) | (b == 1) { 1 } else { 0 }
+    } else if a != b {
+        1
+    } else {
+        0
+    }
+}
+
+/// Whether `Bool` operands refuse intrinsic `k` (`spec.bool_refused`): the divisions, the signed comparisons,
+/// the shifts and the `checked_*` intrinsics.
+fn bool_refused(k: u32) -> bool
+    ensures { result ≡ spec.bool_refused k }
+{
+    ((6 <= k) & (k <= 9)) | (k == 12) | (k == 14) | (18 <= k)
+}
+
+/// Whether a division is refused (`spec.div_refused`): by zero, or `sdiv_int` and `srem_int` of signed
+/// `typemin` by -1.
+fn div_refused(k: u32, w: u32, a: u128, b: u128) -> bool
+    requires { it.width w ≡ true }
+    requires { 1 < w }
+    ensures { result ≡ spec.div_refused k w a b }
+{
+    if !((6 <= k) & (k <= 9)) {
+        return false;
+    }
+    if b == 0 {
+        return true;
+    }
+    if (k == 6) | (k == 8) {
+        let h: u128 = 1 << (w - 1);
+        let ones = h - 1 + h;
+        return (a == h) & (b == ones);
+    }
+    false
+}
+
+/// Whether `checked_sdiv_int` to `checked_urem_int` throw `DivideError` (`spec.checked_div_error`): by zero, and
+/// `checked_sdiv_int` of signed `typemin` by -1.
+fn checked_div_error(k: u32, w: u32, a: u128, b: u128) -> bool
+    requires { it.width w ≡ true }
+    requires { 1 < w }
+    ensures { result ≡ spec.checked_div_error k w a b }
+{
+    if k < 27 {
+        return false;
+    }
+    if b == 0 {
+        return true;
+    }
+    if k == 27 {
+        let h: u128 = 1 << (w - 1);
+        let ones = h - 1 + h;
+        return (a == h) & (b == ones);
+    }
+    false
+}
+
+/// rc1's message for operands of two types (`spec.mismatch`).
+fn mismatch(k: u32) -> Vec<u8>
+    ensures { result ≡ spec.mismatch k }
+{
+    let mut msg = name_of(k).to_vec();
+    msg.extend_from_slice(b": types of a and b must match");
+    msg
+}
+
+/// Intrinsic `k` (0 to 15, 18 to 30) of two integers, each its width, signedness and word (`spec.two_words`).
+fn two_words(k: u32, wa: u32, sa: bool, a: u128, wb: u32, sb: bool, b: u128) -> Outcome
+    requires a_word { it.operand wa sa a ≡ true }
+    requires b_word { it.operand wb sb b ≡ true }
+    ensures { result ≡ spec.two_words k (wa, sa, a) (wb, sb, b) }
+{
+    if (18 <= k) & (k <= 20) {
+        if wa == 1 {
+            return Outcome::Thrown(Exception::Refused(4560));
+        }
+        return Outcome::Ok(values::of_typed(wa, sa, ints::shift_bits(k - 18, wa, a, b)));
+    }
+    if (wa != wb) | (sa != sb) {
+        return Outcome::Thrown(Exception::ErrorException(mismatch(k)));
+    }
+    if wa == 1 {
+        if bool_refused(k) {
+            return Outcome::Thrown(Exception::Refused(4560));
+        }
+        if k <= 9 {
+            return Outcome::Ok(Value::Bool(bool_word(k, a, b) == 1));
+        }
+        return Outcome::Ok(Value::Bool(ints::cmp_int(k - 10, 8, a, b)));
+    }
+    if div_refused(k, wa, a, b) {
+        return Outcome::Thrown(Exception::Refused(4561));
+    }
+    if checked_div_error(k, wa, a, b) {
+        return Outcome::Thrown(Exception::DivideError);
+    }
+    if k <= 9 {
+        return Outcome::Ok(values::of_typed(wa, sa, ints::same_int(k, wa, a, b)));
+    }
+    if k <= 17 {
+        return Outcome::Ok(Value::Bool(ints::cmp_int(k - 10, wa, a, b)));
+    }
+    if k <= 26 {
+        let mut pair: Vec<Value> = Vec::new();
+        pair.push(values::of_typed(wa, sa, ints::same_int((k - 21) / 2, wa, a, b)));
+        pair.push(Value::Bool(ints::overflows(k - 21, wa, a, b)));
+        return Outcome::Ok(Value::Tuple(pair));
+    }
+    Outcome::Ok(values::of_typed(wa, sa, ints::same_int(k - 21, wa, a, b)))
+}
+
+// ---- The conversions (layer 3)
+
+/// The bits rc1's C gives an integer type of width `w`: a `Bool` is a byte (`spec.cbits`).
+fn cbits(w: u32) -> u32
+    ensures { result ≡ spec.cbits w }
+{
+    if w == 1 { 8 } else { w }
+}
+
+/// A conversion's target (`spec.target`): kind 0 an integer type, its width and signedness; 1 `Float64`;
+/// 2 `Char`; 3 anything else.
+fn target(t: &Value) -> (u32, u32, bool)
+    ensures { result ≡ spec.target t.now }
+    ensures integer { result.0 ≡ 0 → it.width result.1 ≡ true }
+    ensures float { result.0 ≡ 1 → result.1 ≡ 64 }
+    ensures char { result.0 ≡ 2 → result.1 ≡ 32 }
+{
+    match t {
+        Value::Type(TyRef::TyA(h), _) => {
+            if *h == FLOAT64 {
+                (1, 64, false)
+            } else if *h == CHAR {
+                (2, 32, false)
+            } else {
+                let (w, s) = parse::int_width(*h);
+                if w == 0 { (3, 0, false) } else { (0, w, s) }
+            }
+        }
+        _ => (3, 0, false),
+    }
+}
+
+/// Where rc1's C and compiled code answer a cast differently (`spec.cast_differs`).
+fn cast_differs(c: u32, wt: u32, wx: u32) -> bool
+    ensures { result ≡ spec.cast_differs c wt wx }
+{
+    if c == 0 {
+        (wt == 1) & (wx == 8)
+    } else if c == 1 {
+        (wx == 1) & (wt != 1)
+    } else {
+        (wx == 1) & (wt == 8)
+    }
+}
+
+/// rc1's message for a cast whose widths don't fit (`spec.cast_message`).
+fn cast_message(c: u32) -> Vec<u8>
+    ensures { result ≡ spec.cast_message c }
+{
+    if c == 0 {
+        b"Trunc: output bitsize must be < input bitsize".to_vec()
+    } else if c == 1 {
+        b"SExt: output bitsize must be > input bitsize".to_vec()
+    } else {
+        b"ZExt: output bitsize must be > input bitsize".to_vec()
+    }
+}
+
+/// `trunc_int` (`c` 0), `sext_int` (1) or `zext_int` (2) of an integer, its width, signedness and word, to
+/// an integer type (`spec.cast_words`).
+fn cast_words(c: u32, wt: u32, st: bool, wx: u32, sx: bool, a: u128) -> Outcome
+    requires target { it.width wt ≡ true }
+    requires a_word { it.operand wx sx a ≡ true }
+    ensures { result ≡ spec.cast_words c wt st (wx, sx, a) }
+{
+    if cast_differs(c, wt, wx) {
+        return Outcome::Thrown(Exception::Refused(4564));
+    }
+    let bt = cbits(wt);
+    let bx = cbits(wx);
+    let fits = if c == 0 { bt < bx } else { bx < bt };
+    if !fits {
+        return Outcome::Thrown(Exception::ErrorException(cast_message(c)));
+    }
+    if c == 0 {
+        return Outcome::Ok(word_value(wt, st, a % (1 << wt)));
+    }
+    if (c == 1) & (a >= (1 << (wx - 1))) {
+        let h: u128 = 1 << (wt - 1);
+        let ones = h - 1 + h;
+        let low: u128 = (1 << wx) - 1;
+        return Outcome::Ok(word_value(wt, st, ones - low + a));
+    }
+    Outcome::Ok(word_value(wt, st, a))
+}
+
+/// The nearest `Float64` to an integer given as its sign and magnitude, ties to even.
+fn nearest(neg: bool, m: u128) -> f64
+    ensures { result ≡ round binary64 neg m 1 }
+{
+    f64::from_bits(Nat::from_u128(m).to_f64_bits(neg))
+}
+
+/// `uitofp` (`c` 3) or `sitofp` (4) of an integer to `Float64` (`spec.itofp_words`).
+fn itofp_words(c: u32, w: u32, s: bool, a: u128) -> Outcome
+    requires a_word { it.operand w s a ≡ true }
+    ensures { result ≡ spec.itofp_words c (w, s, a) }
+{
+    if (c == 4) & (w == 1) {
+        return Outcome::Thrown(Exception::Refused(4564));
+    }
+    let h: u128 = 1 << (w - 1);
+    if (c == 4) & (a >= h) {
+        return Outcome::Ok(Value::Float(nearest(true, h - (a - h))));
+    }
+    Outcome::Ok(Value::Float(nearest(false, a)))
+}
+
+/// A primitive value's bits, as C's size and the word (`spec.bits_of`).
+fn bits_of(v: &Value) -> Option<(u32, u128)>
+    ensures { result ≡ spec.bits_of v.now }
+    ensures below { (b : ℕ × ℕ) → result ≡ Some b → b.1 < 2 ^ b.0 }
+{
+    match v {
+        Value::Float(x) => Some((64, x.to_bits() as u128)),
+        Value::Char(c) => Some((32, *c as u128)),
+        _ => match values::typed(v) {
+            Some((w, _, x)) => Some((cbits(w), x)),
+            None => None,
+        },
+    }
+}
+
+/// `bitcast` of a value's bits to a target (`spec.bitcast_bits`).
+fn bitcast_bits(k: u32, w: u32, s: bool, n: u32, x: u128) -> Outcome
+    requires { k < 3 }
+    requires float { k ≡ 1 → w ≡ 64 }
+    requires char { k ≡ 2 → w ≡ 32 }
+    requires { x < 2 ^ n }
+    ensures { result ≡ spec.bitcast_bits (k, w, s) (n, x) }
+{
+    if n != cbits(w) {
+        return Outcome::Thrown(Exception::ErrorException(
+            b"bitcast: argument bitsize does not match bitsize of target type".to_vec()));
+    }
+    if k == 1 {
+        return Outcome::Ok(Value::Float(f64::from_bits(x as u64)));
+    }
+    if k == 2 {
+        return Outcome::Ok(Value::Char(x as u32));
+    }
+    let r = if w == 1 { x % 2 } else { x };
+    Outcome::Ok(word_value(w, s, r))
+}
+
+/// Whether conversion `c` makes a value of a target's kind (`spec.target_takes`).
+fn target_takes(c: u32, k: u32) -> bool
+    ensures { result ≡ spec.target_takes c k }
+{
+    if c <= 2 {
+        k == 0
+    } else if c <= 4 {
+        k == 1
+    } else {
+        k <= 2
+    }
+}
+
+/// Conversion `c` (`trunc_int` 0, `sext_int`, `zext_int`, `uitofp`, `sitofp`, `bitcast` 5) of `v` to the type
+/// `t` names (`spec.convert`).
+fn convert(c: u32, t: &Value, v: &Value) -> Outcome
+    ensures { result ≡ spec.convert c t.now v.now }
+{
+    let (k, w, s) = target(t);
+    if !target_takes(c, k) {
+        return Outcome::Thrown(Exception::Refused(4565));
+    }
+    if c == 5 {
+        return match bits_of(v) {
+            Some((n, x)) => bitcast_bits(k, w, s, n, x),
+            None => Outcome::Thrown(Exception::Refused(4562)),
+        };
+    }
+    match values::typed(v) {
+        Some((wx, sx, x)) => {
+            if c <= 2 {
+                cast_words(c, w, s, wx, sx, x)
+            } else {
+                itofp_words(c, wx, sx, x)
+            }
+        }
+        None => Outcome::Thrown(Exception::Refused(4562)),
+    }
+}
+
+/// `sitofp` (`c` 4) or `bitcast` (5) of its arguments (`spec.convert_args`): `builtins::intrinsic` has checked
+/// there are two.
+pub fn convert_call(c: u32, vs: &[Value]) -> Outcome
+    ensures { result ≡ spec.convert_args c vs.now }
+{
+    if vs.len() == 2 {
+        return convert(c, &vs[0], &vs[1]);
+    }
+    Outcome::Thrown(Exception::Refused(4563))
+}
+
+/// `fpiseq` of two `Float64`s (`spec.fpiseq`): both NaN, or the same bits.
+fn fpiseq(a: &Value, b: &Value) -> Outcome
+    ensures { result ≡ spec.fpiseq a.now b.now }
+{
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => Outcome::Ok(Value::Bool((x.is_nan() & y.is_nan()) | (x.to_bits() == y.to_bits()))),
+        _ => Outcome::Thrown(Exception::Refused(4562)),
+    }
+}
+
+/// Intrinsic `k` of two values (`spec.two`): a conversion, `fpiseq`, or one of two integers.
+fn two(k: u32, a: &Value, b: &Value) -> Outcome
+    ensures { result ≡ spec.two k a.now b.now }
+{
+    if k == 35 {
+        return fpiseq(a, b);
+    }
+    if k >= 31 {
+        return convert(k - 31, a, b);
+    }
+    two_ints(k, a, b)
+}
+
+/// Intrinsic `k` (to 30) of two values (`spec.two_ints`): two integers, else refused.
+fn two_ints(k: u32, a: &Value, b: &Value) -> Outcome
+    ensures { result ≡ spec.two_ints k a.now b.now }
+{
+    match values::typed(a) {
+        Some((wa, sa, x)) => match values::typed(b) {
+            Some((wb, sb, y)) => two_words(k, wa, sa, x, wb, sb, y),
+            None => Outcome::Thrown(Exception::Refused(4562)),
+        },
+        None => Outcome::Thrown(Exception::Refused(4562)),
+    }
+}
+
+/// `neg_int` (16) or `not_int` (17) of a value (`spec.one`): an integer's, else refused.
+fn one(k: u32, a: &Value) -> Outcome
+    ensures { result ≡ spec.one k a.now }
+{
+    match values::typed(a) {
+        Some((w, s, x)) => {
+            if w == 1 {
+                let r = if k == 16 { x } else { 1 - x };
+                Outcome::Ok(Value::Bool(r == 1))
+            } else {
+                Outcome::Ok(values::of_typed(w, s, ints::unary(if k == 16 { 0 } else { 1 }, w, x)))
+            }
+        }
+        None => Outcome::Thrown(Exception::Refused(4562)),
+    }
+}
+
+/// Integer intrinsic `k` (its index from `add_int`, 0) of its arguments (`spec.call`).
+pub fn call(k: u64, vs: &[Value]) -> Outcome
+    ensures { result ≡ spec.call k vs.now }
+{
+    if k > 35 {
+        return Outcome::Thrown(Exception::Refused(4563));
+    }
+    if vs.len() == 1 {
+        return one(k as u32, &vs[0]);
+    }
+    if vs.len() == 2 {
+        return two(k as u32, &vs[0], &vs[1]);
+    }
+    Outcome::Thrown(Exception::Refused(4563))
+}
