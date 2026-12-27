@@ -11,13 +11,15 @@
 //! `sub_closed` is the one dispatch asks of a call's closed type: `gsearch::search`, then `refute_closed`.
 
 use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, put_a, reads_ok, ub_ok, Put, Verdict};
-use crate::gsearch::{search, search_open};
+use crate::gsearch::{search, search_open, tuple_at};
+use crate::gnodes::closed_id;
+use crate::gstore::scoped;
 use crate::gmatch::ancestor_of;
 use crate::gstore::GNode;
 use crate::subtype::is_subtype;
 use crate::kinds::member_kinds;
 use crate::builtins::{NO_SUPER, TYPEOFBOTTOM};
-use crate::{find, nominal_le, Decl, Node};
+use crate::{find, nominal_le, same_list, Decl, Node};
 
 ghost { use Rattle.types.specs.GRefute as sr };
 ghost { use Rattle.types.specs.GStore as sgst };
@@ -766,14 +768,157 @@ pub fn refute_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b:
     }
 }
 
-/// `c <: b` for a closed `c` and an open `b`, as dispatch asks it of a call's type and a `where`
-/// signature (`sr.sub_closed`): `gsearch::search`'s verdict, and where it gives up, `refute_closed`'s.
-/// Its verdict keeps its promise (`lgr.sub_closed-ok`).
-pub fn sub_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
-    ensures { (result, store.new) ≡ sr.sub_closed store.old ds.now g.now c b }
+/// `c <: b` taken whole (`sr.sub_whole`): `gsearch::search`'s verdict, and where it gives up,
+/// `refute_closed`'s.
+fn sub_whole(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_whole store.old ds.now g.now c b }
 {
     match search(store, ds, g, c, b) {
         Verdict::GaveUp => refute_closed(store, ds, g, c, b),
+        v => v,
+    }
+}
+
+// ---- A tuple split by its elements (#3006)
+
+/// The first element pair whose right side isn't closed: its position and the pair (`sr.first_open`).
+fn first_open(g: &[GNode], cs: &[u32], xs: &[u32]) -> Option<(usize, u32, u32)>
+    requires { length cs.now ≡ length xs.now }
+    ensures { result ≡ sr.first_open g.now 0 cs.now xs.now }
+{
+    let mut acc: Option<(usize, u32, u32)> = None;
+    let mut i = cs.len();
+    while i > 0 {
+        i -= 1;
+        acc = match closed_id(g, xs[i]) {
+            Some(_) => acc,
+            None => Some((i, cs[i], xs[i])),
+        };
+    }
+    acc
+}
+
+/// Whether each element pair but the one at `at` is closed on the right and above by `is_subtype`
+/// (`sr.rest_sub`).
+fn rest_sub(store: &[Node], ds: &[Decl], g: &[GNode], at: usize, cs: &[u32], xs: &[u32]) -> bool
+    requires { length cs.now ≡ length xs.now }
+    ensures { result ≡ sr.rest_sub store.now ds.now g.now at 0 cs.now xs.now }
+{
+    let mut acc = true;
+    let mut i = cs.len();
+    while i > 0 {
+        i -= 1;
+        let below = match closed_id(g, xs[i]) {
+            Some(d) => is_subtype(store, ds, cs[i], d),
+            None => false,
+        };
+        acc = ((i == at) | below) & acc;
+    }
+    acc
+}
+
+/// Whether some element pair is closed on the right and not above by `is_subtype` (`sr.closed_out`).
+fn closed_out(store: &[Node], ds: &[Decl], g: &[GNode], cs: &[u32], xs: &[u32]) -> bool
+    requires { length cs.now ≡ length xs.now }
+    ensures { result ≡ sr.closed_out store.now ds.now g.now cs.now xs.now }
+{
+    let mut acc = false;
+    let mut i = cs.len();
+    while i > 0 {
+        i -= 1;
+        let out = match closed_id(g, xs[i]) {
+            Some(d) => !is_subtype(store, ds, cs[i], d),
+            None => false,
+        };
+        acc = out | acc;
+    }
+    acc
+}
+
+/// The elements of the closed tuple at `c` (`sr.tuple_in`).
+fn tuple_in(store: &[Node], c: u32) -> Option<Vec<u32>>
+    ensures { result ≡ sr.tuple_in store.now c }
+{
+    let i = c as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Tuple(ys) => Some(ys.to_vec()),
+        _ => None,
+    }
+}
+
+/// Whether `c` is the tuple of `cs` (`sr.same_tuple`).
+fn same_tuple(store: &[Node], c: u32, cs: &[u32]) -> bool
+    ensures { result ≡ sr.same_tuple store.now c cs.now }
+{
+    match tuple_in(store, c) {
+        Some(ys) => same_list(&ys, cs),
+        None => false,
+    }
+}
+
+/// `Tuple{c…} <: Tuple{b…}` element by element, where element `i` of `b` isn't closed
+/// (`sr.split_tuple`): a tuple of another length, or a closed pair not above, is a no at once; else element `i` taken whole, and every
+/// other closed and above by `is_subtype` for a yes. A no needs every `cⱼ` to have a value. Its verdict keeps its promise (`lgsp.split_tuple-ok`).
+fn split_tuple(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.split_tuple store.old ds.now g.now c b }
+{
+    let cs = match tuple_in(store, c) {
+        Some(cs) => cs,
+        None => return Verdict::GaveUp,
+    };
+    let xs = match tuple_at(g, b) {
+        Some(xs) => xs,
+        None => return Verdict::GaveUp,
+    };
+    if cs.len() != xs.len() {
+        if inh_list(store.len(), store, ds, &cs) {
+            return Verdict::No;
+        }
+        return Verdict::GaveUp;
+    }
+    if g.len() >= 4294967296 {
+        return Verdict::GaveUp;
+    }
+    if !scoped(g, b, 0) {
+        return Verdict::GaveUp;
+    }
+    if closed_out(store, ds, g, &cs, &xs) & inh_list(store.len(), store, ds, &cs) {
+        return Verdict::No;
+    }
+    match first_open(g, &cs, &xs) {
+        Some((i, cj, xj)) => match sub_whole(store, ds, g, cj, xj) {
+            Verdict::Yes(_) => {
+                if same_tuple(store, c, &cs) & rest_sub(store, ds, g, i, &cs, &xs) {
+                    Verdict::Yes(Vec::new())
+                } else {
+                    Verdict::GaveUp
+                }
+            }
+            Verdict::No => {
+                if same_tuple(store, c, &cs) & inh_list(store.len(), store, ds, &cs) {
+                    Verdict::No
+                } else {
+                    Verdict::GaveUp
+                }
+            }
+            Verdict::GaveUp => Verdict::GaveUp,
+        },
+        None => Verdict::GaveUp,
+    }
+}
+
+/// `c <: b` for a closed `c` and an open `b`, as dispatch asks it of a call's type and a `where`
+/// signature (`sr.sub_closed`): `gsearch::search`'s verdict, where it gives up `refute_closed`'s, and
+/// where that gives up, the tuple split by its elements (`split_tuple`). Its verdict keeps its promise
+/// (`lgsp.sub_closed-ok`, `lemmas/GSplit.antt`).
+pub fn sub_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_closed store.old ds.now g.now c b }
+{
+    match sub_whole(store, ds, g, c, b) {
+        Verdict::GaveUp => split_tuple(store, ds, g, c, b),
         v => v,
     }
 }
