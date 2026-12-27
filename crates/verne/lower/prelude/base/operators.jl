@@ -7,8 +7,14 @@
 #@ base/operators.jl:325-325
 const ≠ = !=
 
+#@ base/operators.jl:402-402
+<(x, y) = isless(x, y)
+
 #@ base/operators.jl:428-428
 >(x, y) = y < x
+
+#@ base/operators.jl:452-452
+<=(x, y) = (x < y) | (x == y)
 
 #@ base/operators.jl:484-484
 >=(x, y) = (y <= x)
