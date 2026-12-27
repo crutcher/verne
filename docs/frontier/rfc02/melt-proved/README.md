@@ -24,7 +24,7 @@ By the theorem in [melt-proof](../melt-proof), a graph that the checker accepts 
 * **How far a graph gets isn't proved.** A graph that stops at once passes too. So the counts above come from running each graph, on eight small inputs for each method, and comparing whole states with the interpreter.
 * **The answers aren't always Julia's.** `has_offset_axes(1)`, `f(0)` and `steprange_last(4, 3, 2)` return in Julia 1.14.0-rc1 and throw here, because our exported image lacks a method that they call. All 30 methods themselves are the ones that Julia picks. Where both give a number or a Boolean, they agree. We didn't compare the vectors and other objects.
 * **It's no estimate for Julia programs.** The lot had quotas, for example for methods with loops, and drew from the methods that our own examples reach: 283, less the 60 of two earlier draws.
-* **Writes only to small vectors.** A graph that writes to a vector stops if it has room for more than twelve elements.
+* **Writes only to small vectors.** For methods that write, the trial refuses vectors with room for more than twelve elements. Without that refusal a graph writes the first twelve and stops at a guard.
 * **Nothing about speed.** Nothing here was made into machine code.
 
 ## The five that failed
