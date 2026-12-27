@@ -538,6 +538,14 @@ Julia's "non-boolean used in boolean context", and the right side never runs (`n
 `Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
 which binds exactly the declared globals.
 
+`proofs/CheckKw.antt` (#2937) gathers what the checker needs to type a keyword call `tnone` again: what
+each step of the tree evaluator's keyword call (`e.kwcall`) can give. `Post Q r` is `CheckSound`'s `Res2` on
+any state, a value meeting `Q` or an exception but `StackOverflowError`, with `post-bind`, `post-cond`,
+`post-elim`, `post-weaken` and `post-defs` (a step on the definitions, zoomed into the state, keeps the
+globals). `kw_type-safe`: the keywords' `NamedTuple` type (`kw_type_e`, which is `partial_named`,
+`partial_made` and `open_value`) is `open_value`'s value at the handle `partial_g` gave (`PartialTy`), with
+the globals kept, or a refusal.
+
 A top-level `x = e` re-declares `x` with `e`'s type from then on (layer 10, #2127's option 1a), as an untyped
 Julia global takes any value. `chk_top` is `chk` but for such a statement, whose type is `e`'s whatever `x`
 was declared, and `env_top` is the declarations after it: `(x, t) ∷ g`, which shadows `x`'s old declaration,
