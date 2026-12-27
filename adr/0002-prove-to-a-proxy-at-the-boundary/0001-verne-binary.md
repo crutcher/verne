@@ -7,7 +7,11 @@
   `cli::session::wanted_file`, the one file it reads (#567). Ledger rows `cli.session`,
   `cli.wanted_file`: proved.
 - **Host:** `crates/verne/cli/verne/src/main.rt`'s `main`: it reads its arguments and that file, then
-  performs the effects in order. Accepted by inspection.
+  performs the effects in order. Accepted by inspection. Its one addition, off by default, is the
+  development mode (`VERNE_DEV=1`, #2879, the maintainer's on 2026-12-26): after a failed run's report it
+  writes `verne dev: ` lines read from that report (the evaluator, a refusal code's registry row, the
+  statement's first line). It is outside the proxy's meaning; with the mode off, the output is the
+  proxy's, byte for byte.
 - **Tests:** `tools/typescript/src/binary_check.ts`, in presubmit: every conformance program through the binary,
   byte for byte against the proxy's meaning. A planted wrapper bug made 24 of 47 differ. Ledger row
   `cli.binary`: checked.

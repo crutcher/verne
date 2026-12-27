@@ -25,6 +25,24 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   `ParseError:`, or `not supported by verne yet` for what verne doesn't have yet. Then a line
   `in expression starting at FILE:LINE`. A lowering error's text is Julia's for its kind (#418). At a syntax
   error, the statements before it run first, as in Julia.
+- **Development mode** (#2879): with `VERNE_DEV=1` in the environment, a run that fails is followed on
+  standard error, after the report, by lines that start `verne dev: `: the evaluator that ran it; for a
+  refusal `[RN]`, its row of [`tests/refusals/registry.tsv`](../../../../tests/refusals) (name, function,
+  crate, the issues that lift it, and what it refuses), or which kind of refusal has no code yet; and the
+  place of `in expression starting at`, with the first line of that statement, read from its file. For
+  triaging refusals and failures (julia_tests, conformance diffs, fuzz shrinks): a run that doesn't fail
+  writes nothing more, and with any other value, or none, the output is the default, rc1's, byte for byte.
+  The lines are read from the report the binary has just written (`dev_note`), so nothing proved changes;
+  the registry is embedded at build time (`//tests/refusals:refusal_registry`).
+
+  ```sh
+  $ VERNE_DEV=1 verne a.jl
+  ERROR: LoadError: not supported by verne yet [R2500]
+  in expression starting at /tmp/a.jl:2
+  verne dev: evaluator: recursion
+  verne dev: refusal R2500 eval.eval.base_value.export (eval::base_value in eval; lifted by #101, #30): a name Base or Core exports that Verne holds no value for (…)
+  verne dev: at /tmp/a.jl:2: r = Ref(1)
+  ```
 - **Exit code:** 0 when the program finishes; 1 on an exception, a syntax or lowering error, a file
   too large, a failed read or write, or no file named (`ERROR: usage: verne [--machine | --recursion] FILE`).
   Julia exits 1 on an error too.
@@ -32,7 +50,11 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 ## How it is checked
 
 - **Tests** (`src/main.rt`, #1189): `home_tags` gives no tags for a path under a directory that doesn't
-  exist, whatever `HOME` is. The test is unconfined, as the host is, so it returns its verdict.
+  exist, whatever `HOME` is; the development mode's lines name a refusal's registry row and the place
+  (#2879). The tests are unconfined, as the host is, so they return their verdicts. `binary_check.ts`
+  runs every other check without `VERNE_DEV`, and checks the development mode on the `reports` and
+  `unsupported` programs: the same stdout and status, and stderr the default's followed only by
+  `verne dev: ` lines, each refusal code with its row.
 - **Proved never to panic,** and memory safe: every function is `#[never_panics]`, and the build
   checks them.
 - **What it does is `cli::session`'s** (#313): a pseudo-main with no IO, proved to give every effect
