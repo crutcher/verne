@@ -78,6 +78,19 @@ the maps is a sortable table, by package and folder or by file, with a filter: t
 narrow screen or for a screen reader. The header says when the numbers were measured, at which Verne
 commit, and against which Julia.
 
+**Julia's own tests** (#2862) sit beside the statements that lower, when the build was given
+`--tests`: how each area's tests from Julia's own test files (the julia_tests corpus, #2551; each
+`@test` run as a program on Julia and on Verne) fare on Verne. The table gets a *Julia's tests* column,
+a bar per row of its extracted programs by verdict (agree, known differences, differ, refused, and
+those whose own Julia run errs) with how many agree, sortable by that share; a legend under the colour
+ramp names the verdicts and when the tests were measured. Each root gets a tile of the share that
+agrees, as does the whole corpus. A group's or a file's detail shows its verdicts, how many tests
+weren't extracted and how many are in the expected-pass set, and for a group the refusal blockers that
+stop the most of its tests, each linked to its issues. Which area a test file tests is
+`tests/conformance/julia_tests/areas.tsv` (`test/strings/basic.jl` is `base/strings/`, mostly of
+`base/strings/basic.jl`; `stdlib/X/test/…` is the package X). Areas the map has no group for, and test
+files no row of the table holds, are named under the table.
+
 The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/design/base-inventory.md),
 [docs/design/stdlib-inventory.md](../../docs/design/stdlib-inventory.md)), exported per file by
 `tools/python/inventory.py coverage base stdlib` into `docs/design/inventory-coverage.json`, which
@@ -103,6 +116,29 @@ and the schedule project. Nothing in it is stored in the repository ([docs/PLANN
 At a plan step, and only then:
 
     python3 tools/python/trajectory.py build/trajectory/trajectory.json \
-        --coverage docs/design/inventory-coverage.json
+        --coverage docs/design/inventory-coverage.json \
+        --tests docs/design/julia-tests-coverage.json
 
 Then republish the console with two files: this `index.html`, and that `trajectory.json`.
+
+### The full rebuild
+
+The two exports are measured apart from the plan step and kept in `docs/design/`; measure them again
+when they are stale (the tab says how old each is), then rebuild:
+
+    # The verne binary and the drivers the measurements run.
+    bazel build //crates/verne/cli/verne //crates/verne/lower/driver:lower_driver_unproved \
+        //crates/verne/syntax/driver:syntax_driver_unproved
+    # The coverage map: an hour or more (inventory.py's docstring has the steps and their options).
+    python3 tools/python/inventory.py all base
+    python3 tools/python/inventory.py all stdlib
+    python3 tools/python/inventory.py coverage base stdlib
+    # Julia's own tests: run the corpus (Julia's runs are remembered in the reuse store), then export.
+    bun tools/typescript/src/julia_tests.ts run
+    bun tools/typescript/src/julia_tests.ts coverage --json docs/design/julia-tests-coverage.json
+    # The console's data.
+    python3 tools/python/trajectory.py build/trajectory/trajectory.json \
+        --coverage docs/design/inventory-coverage.json \
+        --tests docs/design/julia-tests-coverage.json
+
+Both exports must be of the same reference Julia commit (`trajectory.py` refuses otherwise).

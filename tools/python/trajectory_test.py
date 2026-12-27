@@ -363,5 +363,96 @@ class Coverage(unittest.TestCase):
                 trajectory.coverage_view(c, D(2026, 12, 26))
 
 
+COUNT_KEYS = ["tests", "extracted", "agree", "passing", "known", "differ", "timeout", "refused", "julia_error",
+              "no_throw", "skipped"]
+
+
+def counts(agree=0, known=0, refused=0, julia_error=0, skipped=0, passing=0):
+    extracted = agree + known + refused + julia_error
+    return {"tests": extracted + skipped, "extracted": extracted, "agree": agree, "passing": passing, "known": known,
+            "differ": 0, "timeout": 0, "refused": refused, "julia_error": julia_error, "no_throw": 0,
+            "skipped": skipped}
+
+
+def tests_file():
+    """`julia_tests.ts coverage --json`'s export, on `cov_file`'s map: two test files of base/, one of
+    Dates, and an area the map has no group for."""
+    blk = [{"blocker": "R3001 eval.params.type_var", "programs": 2, "issues": "#2544"}]
+    return {"measured": "2026-12-25", "verne": "abc1234567", "julia": "1.14.0-rc1", "julia_commit": "31c5bbd047",
+            "counts": COUNT_KEYS,
+            "totals": counts(agree=6, known=1, refused=4, julia_error=1, skipped=3, passing=5),
+            "roots": {"base": counts(agree=5, known=1, refused=3, skipped=2, passing=4),
+                      "stdlib": counts(agree=1, refused=1, julia_error=1, skipped=1, passing=1)},
+            "areas": [{"root": "base", "group": "base/", "files": 2, "counts": counts(agree=4, known=1, refused=2,
+                                                                                         skipped=2, passing=3),
+                       "blockers": blk},
+                      {"root": "base", "group": "base/strings/", "files": 1, "counts": counts(agree=1, refused=1,
+                                                                                                passing=1),
+                       "blockers": []},
+                      {"root": "stdlib", "group": "Dates", "files": 1,
+                       "counts": counts(agree=1, refused=1, julia_error=1, skipped=1, passing=1), "blockers": []}],
+            "files": [{"test": "test/arrayops.jl", "root": "base", "group": "base/", "file": "base/array.jl",
+                       "counts": counts(agree=3, refused=2, passing=2), "blockers": blk},
+                      {"test": "test/core.jl", "root": "base", "group": "base/", "file": None,
+                       "counts": counts(agree=1, known=1, skipped=2, passing=1), "blockers": []},
+                      {"test": "test/strings/basic.jl", "root": "base", "group": "base/strings/",
+                       "file": "base/strings/basic.jl", "counts": counts(agree=1, refused=1, passing=1),
+                       "blockers": []},
+                      {"test": "stdlib/Dates/test/types.jl", "root": "stdlib", "group": "Dates",
+                       "file": "stdlib/Dates/src/types.jl",
+                       "counts": counts(agree=1, refused=1, julia_error=1, skipped=1, passing=1), "blockers": []}],
+            "unmapped": ["test/compiler/x.jl"]}
+
+
+class Tests(unittest.TestCase):
+    def view(self, tests=None, today=D(2026, 12, 26)):
+        return trajectory.tests_view(trajectory.coverage_view(cov_file(), today), tests or tests_file(), today)
+
+    def test_groups_files_and_roots_get_their_tests(self):
+        v = self.view()
+        base, std = v["roots"]
+        group = {g["name"]: g for g in base["groups"]}
+        self.assertEqual((group["base/"]["tests"]["agree"], group["base/"]["tests"]["extracted"],
+                          group["base/"]["tests"]["files"]), (4, 7, 2))
+        self.assertEqual(group["base/"]["tests"]["blockers"], [["R3001 eval.params.type_var", 2, "#2544"]])
+        # A group no test area names has no tests: the page shows it as untested.
+        self.assertNotIn("tests", group["base/compiler/"])
+        array = next(f for f in group["base/"]["files"] if f["path"] == "base/array.jl")
+        self.assertEqual((array["tests"]["agree"], array["tests"]["refused"], array["tests"]["of"]),
+                         (3, 2, ["test/arrayops.jl"]))
+        self.assertNotIn("tests", next(f for f in group["base/"]["files"] if f["path"] == "base/tuple.jl"))
+        self.assertEqual(std["groups"][0]["tests"]["julia_error"], 1)
+        self.assertEqual((base["tests"]["agree"], std["tests"]["extracted"]), (5, 3))
+
+    def test_measurement_orphans_and_unmapped(self):
+        t = self.view()["tests"]
+        self.assertEqual((t["measured"], t["age_days"], t["verne"]), ("2026-12-25", 1, "abc1234567"))
+        self.assertEqual(t["totals"]["agree"], 6)
+        # base/strings/ has tests, but cov_file's map has no such group.
+        self.assertEqual(t["orphans"], ["base:base/strings/"])
+        self.assertEqual(t["unmapped"], ["test/compiler/x.jl"])
+
+    def test_two_test_files_of_one_file_are_summed(self):
+        tests = tests_file()
+        tests["files"][1]["file"] = "base/array.jl"
+        group = self.view(tests)["roots"][0]["groups"][0]
+        array = next(f for f in group["files"] if f["path"] == "base/array.jl")
+        self.assertEqual((array["tests"]["agree"], array["tests"]["of"]), (4, ["test/arrayops.jl", "test/core.jl"]))
+
+    def test_bad_exports_are_refused(self):
+        def bump(c):
+            c["areas"][0]["counts"]["agree"] += 1
+
+        for broken in (lambda c: c.pop("verne"),
+                       lambda c: c.update(julia_commit="0000000000"),
+                       bump,
+                       lambda c: c["totals"].pop("refused"),
+                       lambda c: c["files"][0]["counts"].update(passing=99)):
+            t = tests_file()
+            broken(t)
+            with self.assertRaises(ValueError):
+                self.view(t)
+
+
 if __name__ == "__main__":
     unittest.main()
