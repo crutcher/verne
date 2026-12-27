@@ -3,6 +3,10 @@
 Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` by each evaluator, the core of
 `verne FILE` (#291). It must give the status and output that the reference Julia (1.14, `tools/reference_julia`) gives (#292).
 
+Each program of several files in [`tests/conformance/multi`](../multi) (#2355) runs through `cli::session`, with a
+host that serves its includes from the folder's files (`src/multi.rt`), against its `main.out` and `main.err`.
+`cli::interpret` stays a function of one source: an `include` needs a host to serve the file, which the session has.
+
 ## What it checks
 
 - **Which crate:** [`cli`](../../../crates/verne/cli), and through it the lexer, parser, `ast`, `lower` (each

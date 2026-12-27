@@ -50,7 +50,8 @@
  * - `frames` (#1544): a stack trace is reduced to the *user's* frames, on both sides. In each block
  *   from `Stacktrace:` to the line before `in expression starting at`, a frame is two lines,
  *   ` [N] name(signature)` and `   @ Module file:line:column`. Kept, in order and renumbered from 1:
- *   each frame whose file is the program's own. Dropped: every other frame (Base's, and Verne's
+ *   each frame whose file is the program's own, or, in a multi-file program (`multi/`, #2355), one of
+ *   its files, whose directory the tools write `DIR`. Dropped: every other frame (Base's, and Verne's
  *   prelude's), and the `[inlined]` marker. A fold (Julia's box around frames, ending `repeated N
  *   times`) keeps its frames once, then one line ` (repeated)`: the count is Julia's 80,000-entry
  *   buffer, not the program's. A block with no user frame is cut whole. The error line and `in
@@ -241,10 +242,12 @@ export function userFrames(text: string, { path, home }: Place): string {
         const boxed = /^ ?[\x80-\xff]/.test(line);
         if (boxed && !inFold) [inFold, folded] = [true, 0];
         const file = (where[2] as string).replace(/(:\d+)+$/, "");
-        if (own.has(file)) {
+        // A multi-file program's own files are under its directory, written `DIR/` (#2355): kept as they are.
+        const inDir = file.startsWith("DIR/");
+        if (own.has(file) || inDir) {
           n++;
           if (inFold) folded++;
-          block.push(` [${n}] ${frame[1]}`, `   @ ${where[1] === undefined ? "" : `${where[1]} `}FILE${(where[2] as string).slice(file.length)}`);
+          block.push(` [${n}] ${frame[1]}`, `   @ ${where[1] === undefined ? "" : `${where[1]} `}${inDir ? file : "FILE"}${(where[2] as string).slice(file.length)}`);
         }
         j++;
       } else if (FOLD_END.test(line)) {
