@@ -211,7 +211,7 @@ of Main (#656), with Base's builtin behind a name Main doesn't bind, or a local 
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels, first leaving the `try` blocks inside that loop (`Ctx.tries`, #2091:
 `pop_exception` to the outermost `catch` block left, then one `leave` of the handlers, innermost first), and
-`return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do; a block's locals are made undefined as it is entered
+`return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. Labels, Slots and Operands cover these forms, but `Refine` doesn't yet: `reval` has no handlers (#1637), so `SuppNode` is `⊥` for `KwCatch` and `KwTry`; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
 sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values, a bare name
 there its own); Julia's first pass (`prep`) evaluates, in source order, each that isn't a name or a
