@@ -23,10 +23,11 @@
  *                                                                  the programs only, written to DIR with an
  *                                                                  index.tsv, nothing run; --at REV: by the
  *                                                                  tool as it was at REV
- *     bun tools/typescript/src/julia_tests.ts diff BEFORE AFTER [--ids] [--top N]
+ *     bun tools/typescript/src/julia_tests.ts diff BEFORE AFTER [--ids] [--common] [--top N]
  *                                                                  two extracts (directories) by program, or
  *                                                                  two reports (files) by verdict, per test
- *                                                                  file; --ids lists each change's ids
+ *                                                                  file; --ids lists each change's ids,
+ *                                                                  --common compares only the files both hold
  *     bun tools/typescript/src/julia_tests.ts check                every program of the expected-pass set must
  *                                                                  still be extracted the same and agree, and
  *                                                                  every known difference must still differ
@@ -59,7 +60,10 @@
  * verdict that only the machine gives says `[--machine]`. Verne runs in its development mode (`VERNE_DEV=1`,
  * #2879; `lib/verne_dev.ts`), whose lines after a failed run's report name a refusal that has no code yet
  * (#2544): the report keeps `(unnamed) | at:STATEMENT` (or `exception:SHOW`), and the tally, `rank` and
- * `coverage` count it as that blocker.
+ * `coverage` count it as that blocker. Where the development mode places such a refusal only in the
+ * test's `let` block, the tool narrows it to the statement inside that refused, by running the program cut
+ * short before each of the block's statements (`lib/julia_tests_narrow.ts`), until Verne keeps a
+ * refusal's lines itself (#2899).
  *
  * The expected-pass set, `tests/conformance/julia_tests/passing.txt`, only grows: `check` fails for a
  * program in it that no longer agrees, that is no longer extracted, or that the extractor now writes
@@ -127,7 +131,8 @@ import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
 import { type Exports, extract, type Extracted, type FileShape, helperDefines, helperFiles, type Helpers, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
 import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
-import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReportDiff, type IndexRow, parseIndex, parseReport } from "../lib/julia_tests_diff.ts";
+import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReportDiff, type IndexRow, onCommonFiles, parseIndex, parseReport } from "../lib/julia_tests_diff.ts";
+import { type CutRun, narrow } from "../lib/julia_tests_narrow.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
@@ -603,9 +608,41 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
       if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
       recursion = judge(x.kind, expected, verne, path, lacks, x.test);
     }
+    // A refusal with no code that the development mode places only in the test's `let` block: the tool
+    // narrows it to the statement inside that refused (`lib/julia_tests_narrow.ts`).
+    if (recursion.verdict === "refused" && recursion.detail === UNNAMED) {
+      const top = Number(/:(\d+)$/.exec(verne.dev?.at ?? "")?.[1] ?? 0);
+      const statement = top > 0 ? await narrowed(x.program, top, path) : null;
+      if (statement !== null) recursion = { verdict: "refused", detail: refusalDetail(UNNAMED, { statement }) };
+    }
     const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([verneBinary(), "--machine"], path, 60, true), path, lacks, x.test) : recursion;
     return { id: x.id, hash, ...withKnown(bothPasses(recursion, machine), known.get(x.id)) };
   });
+}
+
+/**
+ * Whether a run refused as a program narrowed at top-level line `top` did: with no code, a bare
+ * `Unsupported`, in the statement at that line.
+ */
+export const refusedAsBlock = (o: Outcome, top: number): boolean =>
+  o.status.trim() === "not supported by verne yet" && o.dev?.exception === "Unsupported" && (o.dev.at ?? "").endsWith(`:${top}`);
+
+/**
+ * The statement inside the block at line `top` of `program` that Verne refused at, by running the program
+ * cut short before each of its statements (`narrow`), each from a file beside `path`; null when no cut
+ * refuses as the whole did.
+ */
+async function narrowed(program: string, top: number, path: string): Promise<string | null> {
+  const cut = path.replace(/\.jl$/, ".cut.jl");
+  try {
+    return await narrow(program, top, async (text): Promise<CutRun> => {
+      writeFileSync(cut, text);
+      const o = await runOne([verneBinary()], cut, 30, true);
+      return refusedAsBlock(o, top) ? "same" : o.status.startsWith("ParseError") ? "parse" : "other";
+    });
+  } finally {
+    rmSync(cut, { force: true });
+  }
 }
 
 /** The most refusal blockers the tally lists. */
@@ -769,7 +806,8 @@ export function formatRank(rows: RankRow[]): string {
 
 /**
  * `blockers.tsv`: the issue whose work lifts a blocker that has no refusal code yet (a name Verne
- * lacks), `BLOCKER<TAB>#N[,#M]<TAB>why`; `#` lines are comments. The feature-order review keeps it.
+ * lacks), `BLOCKER<TAB>#N[,#M]<TAB>why`, or a pattern of the statements a feature's refusals stop at,
+ * `at~REGEX` (`filedIssues`); `#` lines are comments. The feature-order review keeps it.
  */
 export function parseBlockers(text: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -777,6 +815,12 @@ export function parseBlockers(text: string): Map<string, string> {
     if (line.trim() === "" || line.startsWith("#")) continue;
     const [b = "", issues = ""] = line.split("\t");
     if (!/^#\d+(,\s*#\d+)*$/.test(issues.trim())) throw new Exit(`error: blockers.tsv: ${b}: \`${issues}\` is not \`#N[,#M]\``, 2);
+    if (b.startsWith("at~"))
+      try {
+        new RegExp(b.slice(3));
+      } catch (e) {
+        throw new Exit(`error: blockers.tsv: ${b}: not a pattern: ${(e as Error).message}`, 2);
+      }
     out.set(b, issues.trim());
   }
   return out;
@@ -817,9 +861,15 @@ async function lacking(names: string[]): Promise<Set<string>> {
 
 /**
  * A blocker's issues, as `blockers.tsv` files them: a load's by its module's path or the nearest
- * module above it that has a line (`load:Base.Ryu` by `load:Base`).
+ * module above it that has a line (`load:Base.Ryu` by `load:Base`); a statement the development mode or
+ * the tool's narrowing names (`at:A = [1]`) by the first line `at~REGEX` whose pattern finds it in the
+ * statement, as statements that need one feature are written many ways.
  */
 export function filedIssues(filed: Map<string, string>, b: string): string {
+  if (b.startsWith("at:") && !filed.has(b)) {
+    for (const [key, issues] of filed) if (key.startsWith("at~") && new RegExp(key.slice(3)).test(b.slice(3))) return issues;
+    return "";
+  }
   if (filed.has(b) || !b.startsWith("load:")) return filed.get(b) ?? "";
   for (let at = b; at.includes("."); ) {
     at = at.slice(0, at.lastIndexOf("."));
@@ -1068,10 +1118,10 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
 
 const USAGE =
   "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] | rank | coverage [--json OUT]\n" +
-  "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--top N]";
+  "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]";
 
 /** Flags that take no value, and options that take one. */
-const FLAGS = new Set(["--update", "--files", "--prune", "--ids"]);
+const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common"]);
 const VALUED = new Set(["--json", "--report", "--out", "--at", "--top"]);
 
 /** The command line after the command: flags, options with their values, and the rest (paths). */
@@ -1148,21 +1198,22 @@ function extractAt(rev: string, out: string, paths: string[]): number {
 
 /**
  * `diff BEFORE AFTER`: two extracts (directories, compared by program) or two reports (files, compared by
- * verdict), by test file (`lib/julia_tests_diff.ts`).
+ * verdict), by test file (`lib/julia_tests_diff.ts`); with `common`, only on the files both hold.
  */
-function diffCommand(a: string, b: string, withIds: boolean, top: number): string {
+function diffCommand(a: string, b: string, withIds: boolean, top: number, common = false): string {
   const kind = (p: string) => {
     if (!existsSync(p)) throw new Exit(`error: no ${p}`, 2);
     return statSync(p).isDirectory() ? "extract" : "report";
   };
   const [ka, kb] = [kind(a), kind(b)];
   if (ka !== kb) throw new Exit(`error: ${a} is ${ka === "extract" ? "an extract" : "a report"} and ${b} is not`, 2);
-  if (ka === "report") return formatReportDiff(diffReports(parseReport(readFileSync(a, "utf8")), parseReport(readFileSync(b, "utf8"))), top, withIds);
+  const both = <R extends { id: string }>(x: R[], y: R[]): [R[], R[]] => (common ? onCommonFiles(x, y) : [x, y]);
+  if (ka === "report") return formatReportDiff(diffReports(...both(parseReport(readFileSync(a, "utf8")), parseReport(readFileSync(b, "utf8")))), top, withIds);
   const index = (d: string) => {
     if (!existsSync(join(d, "index.tsv"))) throw new Exit(`error: ${d} holds no extract (index.tsv): \`julia_tests.ts extract --out ${d}\``, 2);
     return parseIndex(readFileSync(join(d, "index.tsv"), "utf8"));
   };
-  return formatExtractDiff(diffExtracts(index(a), index(b)), withIds);
+  return formatExtractDiff(diffExtracts(...both(index(a), index(b))), withIds);
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -1176,7 +1227,7 @@ export async function main(argv: string[]): Promise<number> {
     if (command === "diff") {
       const [a, b, ...more] = paths;
       if (a === undefined || b === undefined || more.length > 0) throw new Exit(USAGE, 2);
-      console.log(diffCommand(a, b, flags.has("--ids"), Number(values.get("--top") ?? 40)).trimEnd());
+      console.log(diffCommand(a, b, flags.has("--ids"), Number(values.get("--top") ?? 40), flags.has("--common")).trimEnd());
       return 0;
     }
     const { commit, files } = parseFiles(readFileSync(join(DIR, "files.txt"), "utf8"));

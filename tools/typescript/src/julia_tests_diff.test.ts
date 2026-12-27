@@ -10,6 +10,7 @@ import {
   formatIndex,
   formatReportDiff,
   type IndexRow,
+  onCommonFiles,
   parseIndex,
   parseReport,
   type ReportRow,
@@ -136,4 +137,10 @@ test("diff reads two reports or two extracts from disk, and refuses one of each"
     console.log = log;
     console.error = err;
   }
+});
+
+test("onCommonFiles keeps the rows of the files both reports ran", () => {
+  const [a, b] = onCommonFiles([rr("test/a.jl:1", "agree"), rr("test/b.jl:1", "agree")], [rr("test/a.jl:1", "refused"), rr("test/c.jl:1", "agree")]);
+  expect(a.map((r) => r.id)).toEqual(["test/a.jl:1"]);
+  expect(b.map((r) => r.id)).toEqual(["test/a.jl:1"]);
 });

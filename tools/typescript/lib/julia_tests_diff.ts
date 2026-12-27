@@ -157,6 +157,16 @@ export interface ReportDiff {
 
 const bump = (m: Map<string, number>, k: string, n = 1) => m.set(k, (m.get(k) ?? 0) + n);
 
+/**
+ * The rows of each report whose test file the other report has too: a before and after of runs over
+ * different files (a partial run against a full one) compared on what both ran.
+ */
+export function onCommonFiles<R extends { id: string }>(a: R[], b: R[]): [R[], R[]] {
+  const files = (rs: R[]) => new Set(rs.map((r) => fileOf(r.id)));
+  const [fa, fb] = [files(a), files(b)];
+  return [a.filter((r) => fb.has(fileOf(r.id))), b.filter((r) => fa.has(fileOf(r.id)))];
+}
+
 /** Two reports compared by program. A program whose verdict and blocker didn't change is not a move. */
 export function diffReports(a: ReportRow[], b: ReportRow[]): ReportDiff {
   const before = new Map(a.map((r) => [r.id, r]));
