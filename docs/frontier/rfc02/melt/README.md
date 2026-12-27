@@ -5,8 +5,9 @@ the choice of methods included, exists as one term of a small language, run by o
 517 lines, works out ahead of time everything in that term that doesn't depend on a method's inputs. **The question: is what's left compiled code, or still an interpreter?**
 
 **The answer, for ten small methods on `Int64`: compiled code, up to the last move.** That one, the `return` or the `throw`, melts only if nobody called the method: how a value is delivered depends
-on the statement that waits for it. So with an unknown caller the code stops before it and leaves it to the interpreter, for 2,752 to 3,388 instructions a call (8,382 for the `throw`). **Nothing here is proved**, and the
+on the statement that waits for it. So with an unknown caller the code stops before it and leaves it to the interpreter, for 2,752 to 3,388 instructions a call (8,382 for the `throw`). **This script isn't proved,** and the
 specialiser gives up on many other methods: [of thirty drawn by lot](#thirty-methods-by-lot) 15 melt, and none of those goes round a loop. When it gives up, the interpreter goes on from the same state.
+[melt-proof](../melt-proof) proves the code of a second, plainer script right.
 
 | Method | Instructions a move, interpreted | Specialised, no caller | Above a caller, last move included | Size, instructions |
 |---|--:|--:|--:|--:|
@@ -78,11 +79,10 @@ None of these twenty takes an object from its caller, or reads one that it didn'
   known, or loops don't close; that rule is there for 64-bit arithmetic. Its limits were set by hand. The 24 shortcuts belong to the language and were made for this definition: they know its
   tags. Those that decide on types and methods all run beforehand.
 
-## What a proof would have to say
+## What a proof says, and what these graphs still lack
 
-For a block and the state that its registers stand for: if the residual code gives a next state, then the interpreter, given enough fuel, gives the same one, and the registers of the next block stand for it.
-By induction that gives every stop after any number of moves. Hard: that relation around a loop, with its facts about shared values and remembered writes; work that is dropped and might have failed; and that
-the three shortcuts may be moved past what isn't known yet.
+[melt-proof](../melt-proof) has the theorem, for graphs that pass a check: wherever the code stops, the definition reaches the same state after as many moves. Its graphs come from its own script. To pass the check, the
+ones counted here would need the evidence written along with them: what each block relies on at a loop, and that the three shortcuts may be moved past what isn't known yet.
 
 One gap that the proof showed is closed: the script dropped a step that takes half of a pair if nothing used the half, though the interpreter stops there when the value is no pair. Now one such step stays, as the check. That added
 4 or 8 instructions to five of the thirty, none of the 19, and changed no other number here. A state that the definition can reach always has a pair there. Other assumptions of this kind are left: that
