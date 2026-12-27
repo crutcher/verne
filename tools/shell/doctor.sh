@@ -7,7 +7,8 @@
 #
 # Required: Bazel through Bazelisk (so that `tools/bazel`, the slot gate, runs), the Rattle checkout
 # that MODULE.bazel's `local_path_override` names (or the last `--override_module=rattle=PATH` in
-# user.bazelrc or ~/.bazelrc), at the pin and with its compiler built; `flock` (the gate's); `bun`;
+# user.bazelrc or ~/.bazelrc), at the pin and with its compiler built; a definition of every
+# `--config` the bazelrc files ask for (a worktree's user.bazelrc); `flock` (the gate's); `bun`;
 # and Python 3.12 or later. Optional, and some gate what may be claimed: the reference Julia
 # (tools/reference_julia), found as julia_probe.sh finds it, starting from `$JULIA` (the Python tools'
 # override) or `julia`; `systemd-run --user` with the memory controller (probe.sh's caps); `gh`
@@ -15,7 +16,8 @@
 #
 # It exits 0 when every required tool is present, and 1 otherwise. It only reads: it installs,
 # creates and changes nothing (not even the slot directory, which tools/bazel makes on first use).
-# VERNE_DOCTOR_CGROUP_ROOT (default /sys/fs/cgroup) is for its tests.
+# VERNE_DOCTOR_CGROUP_ROOT (default /sys/fs/cgroup) and VERNE_DOCTOR_CHECKOUT (whose bazelrc files and
+# .git are read for the user.bazelrc item) are for its tests.
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -23,7 +25,7 @@ json=no
 case "${1:-}" in
     --json) json=yes ;;
     "") ;;
-    *) sed -n '2,18p' "$0"; exit 2 ;;
+    *) sed -n '2,20p' "$0"; exit 2 ;;
 esac
 
 names=() kinds=() states=() details=() gates=()
@@ -83,6 +85,37 @@ else
     else
         add rattle required missing "$(tilde "$rattle") ($from) is at ${at:-no commit}, not the pin $pin (docs/TOOLCHAIN.md), which presubmit.sh refuses even --static: check out the pin and rebuild"
     fi
+fi
+
+# The bazelrc files: every `--config=NAME` they ask for must be defined (a `CMD:NAME` line) in one of
+# them, or every build stops at "Config value 'NAME' is not defined". ~/.bazelrc may ask for a config
+# that the checkout's git-ignored user.bazelrc defines, and git doesn't copy that file into a worktree
+# (#2818): a linked worktree with none, beside a main checkout with one, is missing it.
+# VERNE_DOCTOR_CHECKOUT (default: this checkout) is for its tests.
+checkout=${VERNE_DOCTOR_CHECKOUT:-$root}
+rcs=("$checkout/.bazelrc" "$checkout/user.bazelrc" "$HOME/.bazelrc")
+asked=$(for rc in "${rcs[@]}"; do [[ -r "$rc" ]] && grep -v '^ *#' "$rc"; done | grep -oE -- '--config[= ][A-Za-z0-9_-]+' | sed -E 's/--config[= ]//' | awk '!seen[$0]++')
+undefined=()
+for name in $asked; do
+    defined=no
+    for rc in "${rcs[@]}"; do
+        [[ -r "$rc" ]] && grep -qE "^ *[a-z]+:$name( |$)" "$rc" && defined=yes
+    done
+    [[ $defined == yes ]] || undefined+=("$name")
+done
+main=""
+if [[ -f "$checkout/.git" ]]; then
+    gitdir=$(sed -n 's/^gitdir: //p' "$checkout/.git")
+    [[ "$gitdir" == */.git/worktrees/* ]] && main="${gitdir%/.git/worktrees/*}"
+fi
+if [[ -n "$main" && ! -f "$checkout/user.bazelrc" && -f "$main/user.bazelrc" ]]; then
+    add user.bazelrc required missing "this worktree has no user.bazelrc, and the main checkout $(tilde "$main") has one${undefined:+ (it defines what ~/.bazelrc asks for: ${undefined[*]})}: run $(tilde "$main")/tools/shell/worktree.sh $(tilde "$checkout"), which copies it"
+elif (( ${#undefined[@]} > 0 )); then
+    add user.bazelrc required missing "the bazelrc files ask for --config=${undefined[*]}, which none of them defines, so every build fails with \"Config value '${undefined[0]}' is not defined\": define it in user.bazelrc, or drop it from ~/.bazelrc"
+elif [[ -f "$checkout/user.bazelrc" ]]; then
+    add user.bazelrc required ok "$(tilde "$checkout/user.bazelrc"); every --config the bazelrc files ask for is defined"
+else
+    add user.bazelrc required ok "none, and none is needed: every --config the bazelrc files ask for is defined"
 fi
 
 if have bun; then

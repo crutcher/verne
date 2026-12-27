@@ -36,9 +36,11 @@ class Machine {
   readonly bin = this.tree.path("bin");
   readonly rattle = this.tree.path("rattle/rattle");
   readonly cgroups = this.tree.path("cgroup");
+  readonly checkout = this.tree.path("checkout");
 
   constructor() {
-    this.tree.mkdir("home", "bin", "rattle/rattle/build", "cgroup/user");
+    this.tree.mkdir("home", "bin", "rattle/rattle/build", "cgroup/user", "checkout");
+    this.tree.write("checkout/.bazelrc", "build --keep_going\ntry-import %workspace%/user.bazelrc\n");
     for (const name of UTILITIES) this.tree.link(`bin/${name}`, which(name));
     this.tree.link("bin/python3", which("python3"));
     this.tree.write("rattle/rattle/MODULE.bazel", 'module(name = "rattle")\n');
@@ -64,7 +66,7 @@ class Machine {
 
   run(...args: string[]) {
     const env = environment(
-      { PATH: this.bin, HOME: this.home, VERNE_DOCTOR_CGROUP_ROOT: this.cgroups },
+      { PATH: this.bin, HOME: this.home, VERNE_DOCTOR_CGROUP_ROOT: this.cgroups, VERNE_DOCTOR_CHECKOUT: this.checkout },
       (k) => ["JULIA", "JULIAUP_DEPOT_PATH", "VERNE_BAZEL_SLOTS", "VERNE_BAZEL_SLOT_DIR"].includes(k),
     );
     return runScript([DOCTOR, ...args], { env });
@@ -189,6 +191,29 @@ test("rattle override is read from bazelrc", () => {
   const rattle = tool(report, "rattle");
   expect([code, rattle.state]).toEqual([1, "missing"]);
   expect(rattle.detail).toContain("/nowhere/rattle");
+});
+
+test("a --config no bazelrc defines fails (#2818)", () => {
+  machine.tree.write("home/.bazelrc", `common --override_module=rattle=${machine.rattle}\nbuild --config=remote\n`);
+  const [code, report] = machine.report();
+  const rc = tool(report, "user.bazelrc");
+  expect([code, rc.state]).toEqual([1, "missing"]);
+  expect(rc.detail).toContain("Config value 'remote' is not defined");
+  machine.tree.write("checkout/user.bazelrc", "build:remote --show_timestamps\n");
+  const [again, fixed] = machine.report();
+  expect([again, tool(fixed, "user.bazelrc").state]).toEqual([0, "ok"]);
+});
+
+test("a worktree without the main checkout's user.bazelrc fails, naming worktree.sh (#2818)", () => {
+  machine.tree.mkdir("main/.git/worktrees/w");
+  machine.tree.write("main/user.bazelrc", "build:remote --show_timestamps\n");
+  machine.tree.write("checkout/.git", `gitdir: ${machine.tree.path("main/.git/worktrees/w")}\n`);
+  const [code, report] = machine.report();
+  const rc = tool(report, "user.bazelrc");
+  expect([code, rc.state]).toEqual([1, "missing"]);
+  expect(rc.detail).toContain("tools/shell/worktree.sh");
+  machine.tree.write("checkout/user.bazelrc", "build:remote --show_timestamps\n");
+  expect(machine.report()[0]).toBe(0);
 });
 
 test("slot directory is read, not made", () => {
