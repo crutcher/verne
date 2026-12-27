@@ -51,7 +51,7 @@ export function family(tool: string, input: Record<string, unknown>): string {
   c = c.replace(/^\s*cd\s+\S+\s*(&&|;)\s*/, "").replace(/^(\w+=\S+\s+)+/, "").replace(/^timeout\s+\d+\s+/, "");
   const fams: [RegExp, string][] = [
     [/tools\/typescript\/src\/where\.ts/, "where.ts"],
-    [/tools\/shell\/quiet\.sh/, "quiet.sh"],
+    [/tools\/shell\/quiet\.sh|tools\/typescript\/src\/quiet\.ts/, "quiet.sh"],
     [/\.dev\b/, ".dev goals"],
     [/difftest/, "difftest"],
     [/presubmit/, "presubmit"],
@@ -151,7 +151,7 @@ const pct = (a: number, b: number) => `${b ? ((100 * a) / b).toFixed(1) : "0.0"}
 export const ADOPTION: [string, RegExp][] = [
   ["where.ts lookups", /tools\/typescript\/src\/where\.ts/],
   ["lemmas.ts / symbol_index.ts", /tools\/(typescript\/src|python)\/(lemmas|symbol_index)\.(ts|py)/],
-  ["quiet.sh runs", /tools\/shell\/quiet\.sh/],
+  ["quiet.sh runs", /tools\/shell\/quiet\.sh|tools\/typescript\/src\/quiet\.ts/],
   ["state.ts / state comments", /tools\/typescript\/src\/state\.ts|verne-state/],
 ];
 

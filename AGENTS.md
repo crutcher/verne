@@ -67,6 +67,10 @@ lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and 
    its invariant first.
 4. `bazel build //crates/GROUP/NAME` is the verdict. `bazel test //...` runs the tests.
 
+Run each of these, difftest and presubmit through `tools/shell/quiet.sh` (`tools/shell/quiet.sh bazel
+build //crates/GROUP/NAME`): it prints only errors, open goals, failures and `did NOT complete`, then one
+line with the full log's path. Every line you read is read again on each later call (#2818).
+
 **Memory is shared.** At most two Bazel builds run at once on the machine: `tools/bazel`, which bazelisk
 runs in place of Bazel, makes the others wait for a slot. A probe of a limit (deep nesting, deep calls,
 a large input) runs under `tools/shell/probe.sh`, capped at 1 GB: measure small and extrapolate, never

@@ -63,13 +63,15 @@ A utility that existed but wasn't found is a defect: file it with the `findabili
 
 ## The loop, as it is done here
 
-1. Spec in `specs/`, then code and contract. `bazel run //crates/GROUP/NAME:NAME.dev` (add `-- --only
-   PREFIX`) after each edit, filtered: `| sed 's/\x1b\[[0-9;]*m//g' | grep -E '^error|^    goal'`.
+1. Spec in `specs/`, then code and contract. `tools/shell/quiet.sh bazel run //crates/GROUP/NAME:NAME.dev`
+   (add `-- --only PREFIX`) after each edit: `quiet.sh` prints only errors, open goals, failures and
+   `did NOT complete`, then a line with the full log's path (#2818). Run `bazel build`, `bazel test`,
+   difftest and presubmit through it too.
 2. When the output asks for imports ("add `from M use x`") or says a name is declared "further down",
    run `bun tools/typescript/src/fix_dev.ts //crates/GROUP/NAME:NAME` (`--only PREFIX` too): it adds the
    imports, moves each definition above its first use, and reruns until neither is left.
 3. To learn a record's fields or a loop's name, give `record { zzz = ⊤; }`: the error lists them.
-4. `bazel build //crates/GROUP/NAME` is the verdict. Grep its output for `did NOT complete`.
+4. `tools/shell/quiet.sh bazel build //crates/GROUP/NAME` is the verdict: it shows any `did NOT complete`.
 5. **A file left out of the build passes silently:** a new `proofs/NAME.antt` needs its `pub mod NAME`
    in `proofs/Lib.antt`. **Never** `git checkout FILE` to undo an experiment: it throws away
    uncommitted work (a hook, `tools/shell/guard_restore.sh`, refuses it over uncommitted changes).
