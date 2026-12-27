@@ -1,0 +1,94 @@
+//! Pauses inside the two hot methods (#921, #2703). Both programs run after the file command's prelude.
+
+use crate::base_source::base_process;
+use crate::run::{begin_one, run_top, Begun};
+use eval::eval_ir::{entry, room, s_listen, start_state, Dest, Frame, Root, State};
+use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
+
+/// Run the definitions. Leave the final statement ready for its first turn.
+fn prepare(src: &[u8], fuel: u64) -> Option<Begun> {
+    let (_, mut rev) = ast::spine(crate::parse_top(src)?);
+    if rev.len() == 0 {
+        return None;
+    }
+    let call = rev.remove(0);
+    let p = base_process();
+    if p.defs.base_world == 0 {
+        return None;
+    }
+    let (_, q, stopped) = run_top(Root::Machine, fuel, rev, p);
+    if stopped != 0 {
+        return None;
+    }
+    Some(begin_one(call, q))
+}
+
+fn same_frame(a: &Frame, b: &Frame) -> bool {
+    (a.slots == b.slots) & (a.values == b.values) & (a.statics == b.statics)
+}
+
+fn same_dest(a: &Dest, b: &Dest) -> bool {
+    match (a, b) {
+        (Dest::ToSsa(i), Dest::ToSsa(j)) => *i == *j,
+        (Dest::ToPlace(x), Dest::ToPlace(y)) => *x == *y,
+        _ => false,
+    }
+}
+
+/// Compare the active and suspended calls. Both prefixes must still be quiet.
+fn same_pause(a: &State, b: &State) -> bool {
+    if (a.code != b.code) | (a.pc != b.pc) | (a.fuel != b.fuel) | (a.m.world != b.m.world)
+        | !same_frame(&a.m.frame, &b.m.frame) | (a.callers.len() != b.callers.len())
+        | a.pending.is_some() | b.pending.is_some()
+        | (a.m.process.trace.len() != 0) | (b.m.process.trace.len() != 0) {
+        return false;
+    }
+    for i in 0..a.callers.len() {
+        let (Some(x), Some(y)) = (a.callers.get(i), b.callers.get(i)) else { return false };
+        if (x.code != y.code) | (x.pc != y.pc) | (x.fuel != y.fuel) | (x.world != y.world)
+            | !same_frame(&x.frame, &y.frame) | !same_dest(&x.dest, &y.dest) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The first differing budget, or 2001 for success. A single turn is too short for either row.
+/// Reuse the process for successive trials. These prefixes do no writes and cannot reach println.
+/// Dispatch can retain interned types and cached lookups. Each trial gets a new stack and full fuel.
+fn checked_budgets(src: &[u8]) -> u64 {
+    let fuel = semantics::profile::cli().limits.fuel;
+    let Some(Begun::Runs(ci, bodies, p)) = prepare(src, fuel) else { return 0 };
+    let Some(Begun::Runs(_, _, mut trial)) = prepare(src, fuel) else { return 0 };
+    let mut one = start_state(fuel, entry(&ci, p));
+    for n in 0..2001u64 {
+        if n > 0 {
+            if s_listen(1, room(), &ci, &bodies, &mut one).is_some() {
+                return n;
+            }
+        }
+        let mut many = start_state(fuel, entry(&ci, trial));
+        if s_listen(n, room(), &ci, &bodies, &mut many).is_some() | !same_pause(&one, &many) {
+            return n;
+        }
+        trial = many.m.process;
+    }
+    2001
+}
+
+#[test]
+#[partial]
+fn listener_pauses_at_every_budget() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let sum = b"function s(n)\n    a = 0\n    while 0 < n\n        a = a + n\n        n = n - 1\n    end\n    a\nend\nprintln(s(1000000))\n";
+        let calls = b"f(x) = x + 1\nfunction run_calls(n)\n    a = 0\n    while a < n\n        a = f(a)\n    end\n    a\nend\nprintln(run_calls(1000000))\n";
+        expect_that_pure!(log, checked_budgets(sum), eq(2001));
+        expect_that_pure!(log, checked_budgets(calls), eq(2001));
+        Ok(())
+    }).finish()
+}
