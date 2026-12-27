@@ -41,6 +41,12 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
     `t`'s bytes: the value's pattern in hex (a NaN's payload too), or why rc1's `tryparse` gives
     `nothing`, by `Base.Parsers`' kind: `invalid`, `overflow` or `underflow`. The two zeros only fill the line
     to the four words a reply needs.
+  - `inttext n base pad` (#2002): `numtext`'s `string(n; base, pad)` (`ints::write_int`), for `n` an
+    `Int128`, or a `UInt128` past its range, and a signed base and pad: `s_` then the text (`s_` alone for
+    the empty text), or the error's kind: `needsneg` and `badbase` for Julia's two `DomainError`s,
+    `inexact` for a `UInt128` past `Int128` at a base of 0 or below (`convert(Signed, n)`), `toolong`
+    for a pad past numtext's limit of 2^30; `error` for an `n` past both types, or a base or pad that
+    doesn't fit a word.
 - **Output:** one line for each operation: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for
   `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0 or of 2^62 and past
   (what `BigFloat`'s `requires` allow), or a shift or decimal exponent that doesn't fit a signed word;
