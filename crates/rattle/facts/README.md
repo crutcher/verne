@@ -246,7 +246,9 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
 ### `Lens`
 
 - **What it is:** a `Lens S A` names a part `A` of a state `S`: `get` and `set`, with get-set, set-get
-  and set-set. `compose` gives a part of a part, `over` the part changed by a function.
+  and set-set. `compose` gives a part of a part, `over` the part changed by a function. `compose` is an
+  `abbrev`, so a composed lens's `get` and `set` compute to the two lenses' in turn: a field of a part
+  reads as the projections it is (`eval`'s `process_globals`, #2868).
 - **The frame rule:** `zoom l m` runs an action on the part alone, and `keeps-zoom` says it keeps any
   measure of the state that setting the part doesn't change. `lower`'s reval runs builtins and global
   stores as zooms through its process (`process_lens`), so their "the locals keep their length" lemmas

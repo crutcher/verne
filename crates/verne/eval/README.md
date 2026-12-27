@@ -191,12 +191,13 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 
 ## Exported lemmas (`lemmas/Store.antt`, #2868)
 
-The binding store as a part of a process: `Rattle.eval.specs.Lemmas.Store`. Each is facts' `Lens`, its laws its fields, by `refl`.
+The binding store as a part of a process: `Rattle.eval.specs.Lemmas.Store`. Each is facts' `Lens`, its laws its fields, by `refl` or by `compose`.
 
 | Name | Says |
 |---|---|
 | `process_store` | `store_of` and `put_store` are a lens: the store in a process. |
-| `process_globals`, `process_base_globals`, `process_modules`, `process_defs`, `process_bodies`, `process_heap`, `process_naming`, `process_space` | Each field's reader and updater are a lens, so `zoom` and `keeps-zoom` apply to an action on one field. |
+| `store_globals`, `store_base_globals`, `store_modules`, `store_defs`, `store_bodies`, `store_heap`, `store_naming`, `store_space` | Each field of the store is a lens into it: its record field and record update. |
+| `process_globals`, `process_base_globals`, `process_modules`, `process_defs`, `process_bodies`, `process_heap`, `process_naming`, `process_space` | Each field of the store a process holds: facts' `compose` of `process_store` and the field's lens, so `zoom` and `keeps-zoom` apply to an action on one field. Its `-get` and `-set` (`process_globals-get`, …) say it reads and writes as the field's reader and updater, by `refl`. |
 | `set_globals-with`, `set_base_globals-with`, `set_modules-with`, `set_defs-with`, `with_bodies-with`, `set_naming-with`, `set_space-with`, `alloc-with`, `set_dh-with` | `Process.antt`'s updaters are the store's, by definition. |
 | `store_of-emit`, `store_of-emit_all`, `store_of-set_current`, `store_of-quiet_p` | The trace and the current module are no part of the store. |
 
