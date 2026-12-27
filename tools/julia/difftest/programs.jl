@@ -46,6 +46,8 @@ refused_conversion(e, m) = e isa MethodError && any(t -> e.f === t, (Float64, In
 # another type) are `Unsupported`.
 function run(t)
     m = Module()
+    # A new module reads 1.13's grammar; `julia FILE`'s `Main` reads its own version's (#962: `break _ v`).
+    isdefined(Base, :set_syntax_version) && Base.set_syntax_version(m, VersionNumber(VERSION.major, VERSION.minor))
     io = IOBuffer()
     out = IOContext(io, :module => m)
     Core.eval(m, :(println(xs...) = Base.println($out, xs...)))

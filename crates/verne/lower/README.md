@@ -215,7 +215,7 @@ their own past the bindings' (Julia's `@_n`); `while` jumps back to its conditio
 `continue` to the innermost loop's labels, first leaving the `try` blocks inside that loop (`Ctx.tries`, #2091:
 `pop_exception` to the outermost `catch` block left, then one `leave` of the handlers, innermost first), and
 `return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. Labels, Slots and Operands cover these forms, but `Refine` doesn't yet: `reval` has no handlers (#1637), so `SuppNode` is `⊥` for `KwCatch` and `KwTry`; a loop's value is a result
-slot of its own, which a `break` sets before its jump and the loop reads past its exit (#962); a block's locals are made undefined as it is entered
+slot of its own, which a `break` sets before its jump and the loop reads past its exit (#962), to its value's (`break _ v`) or `nothing`; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
 sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values; desugaring
 names each entry of a block, `y` as `y = y` and `a.c` as `c = a.c`, `call_entry`, #2046); Julia's first
@@ -845,6 +845,12 @@ decision, if it is kept, or else to the gaps, with its issue.
   yet, so every named jump is that error, as it is in 1.14 without one. The conformance programs
   `labelled_break_name.jl`, `labelled_continue_name.jl` and `labelled_break_outside.jl` agree with Julia
   1.14, and the scope oracle reads by 1.14's grammar (`set_syntax_version`), as `julia FILE` does.
+- **Jumps to `_`** (#962): `break _ v` desugars to a `break` with its value, and `break _` and `continue _`
+  to the plain jumps (`jump_rest`). `jump_node` lowers the value's code, sets the loop's result slot to it
+  and jumps (`break_to`); `reval`'s `break_r` breaks with it, and `Refine`'s `break-val-sim` proves the
+  two agree. `labelled_break_value.jl` agrees with Julia 1.14, and the random statements
+  (`testing::statement`) that `reval_agrees_with_lowered_code` and `LowersWellFormed` check draw all five
+  jumps.
 - **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every syntax error
   of its statement but validation's earlier ones (a `const` or a top-level-only form in a function before
   it, #2353), as JuliaLowering does; a call whose keyword names repeat is marked
