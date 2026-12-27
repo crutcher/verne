@@ -87,7 +87,7 @@ function own(@nospecialize t)
 end
 
 # The calls to public functions which a program can take over by adding a method for its own type,
-# in the body and in the unmarked functions that it calls. That the compiler can derive an effect
+# in the body and in the functions that it calls, marked or not. That the compiler can derive an effect
 # in Base's own world says nothing about them: a mark stays when a method is added.
 function extensible!(out, seen, frame, depth)
     src = frame.src
@@ -111,7 +111,7 @@ function extensible!(out, seen, frame, depth)
         found isa Vector || continue
         for match in found
             m = match.method
-            (m.purity != 0 || startswith(string(m.file), "/")) && continue
+            startswith(string(m.file), "/") && continue
             mi = C.specialize_method(match)
             mi in seen && continue
             push!(seen, mi)
