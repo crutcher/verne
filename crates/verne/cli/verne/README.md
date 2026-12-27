@@ -55,7 +55,11 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 - **With the stdlib** (#2967): `//crates/verne/cli/verne:verne_lib` is this binary with Julia's
   pinned stdlib (`//bazel/julia:stdlib`, fetched by Bazel: [bazel/julia](../../../../bazel/julia/README.md))
   in its runfiles, for `bazel run` and checks that run the binary. The binary itself keeps the name
-  `verne`, since its crate's name is its target's.
+  `verne`, since its crate's name is its target's. A `using` loads packages from `VERNE_STDLIB` when it
+  is set, else from the first runfiles tree that has `_main/bazel/julia/stdlib`: `RUNFILES_DIR`'s (under
+  `bazel run` and in tests), then `ARGV0.runfiles` beside the binary as it was run, so
+  `bazel-bin/crates/verne/cli/verne/verne_lib FILE` finds it too (`stdlib_dir`). A binary found through
+  `PATH`, or the plain `verne`, has none and needs `VERNE_STDLIB`.
 
 ## How it is checked
 
@@ -90,3 +94,6 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   calls don't use it (90,000 nested calls take 74 MB, not 364 MB), but parsing and lowering still
   recurse along a node, so both evaluators run on the big stack.
 - **Tested:** by the conformance programs (#292), against `julia`'s output and exit code.
+- **Finding the stdlib** (#2967): `stdlib_test` (`stdlib_test.sh`) runs `verne_lib` on `using LibUV_jll`,
+  which loads LibUV_jll and Libdl, with the stdlib found in `RUNFILES_DIR`, by an absolute and a relative
+  `ARGV0`, and checks that a `VERNE_STDLIB` with no packages is refused (R4101).

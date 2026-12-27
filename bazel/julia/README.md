@@ -17,7 +17,8 @@ runfiles, `_main/bazel/julia/stdlib`.
 `//crates/verne/cli/verne:verne_lib` is the `verne` binary with that directory in its runfiles
 (`binary_with_data`, since `rattle_binary` takes no `data`: Rattle note #2972). The `rattle_binary`
 keeps the name `verne`, because a crate's name is its target's name: its specs and the tools
-(`//PKG:NAME.dev`) go by it.
+(`//PKG:NAME.dev`) go by it. The binary looks for the stdlib in `VERNE_STDLIB`, then in `RUNFILES_DIR`'s tree, then in
+`ARGV0.runfiles` beside itself (crates/verne/cli/verne/README.md).
 
 `tools/typescript/src/julia_tests.ts` reads Julia's tests (`test/`, `stdlib/*/test/`, `Compiler/test/`) and
 the paths of `base/` and `stdlib/` from `@julia_src` when the commit it is asked for is the one pinned here
