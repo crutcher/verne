@@ -424,7 +424,7 @@ function checkPass(work: string, flags: string[], tag: string, bad: string[]): n
  * What is wrong with a development-mode run's stderr `dev` (#2879), given the default run's `plain` and
  * whether the run failed: it must be `plain`, then nothing for a run that didn't fail, else whole lines
  * that each start `verne dev: `, the first naming the evaluator; a report with a refusal code `[RN]` must
- * gain the line for `RN` with its registry row.
+ * gain the exception as Verne holds it, `Unsupported(N)`, and the line for `RN` with its registry row.
  */
 export function devProblems(plain: string, dev: string, failed: boolean): string[] {
   if (!dev.startsWith(plain)) return ["stderr doesn't start with the default's"];
@@ -437,6 +437,7 @@ export function devProblems(plain: string, dev: string, failed: boolean): string
   if (!/^verne dev: evaluator: (recursion|machine)$/.test(lines[0] ?? "")) problems.push("the first line doesn't name the evaluator");
   const code = /not supported by verne yet \[R(\d+)\]/.exec(plain)?.[1];
   if (code !== undefined) {
+    if (!lines.includes(`verne dev: exception: Unsupported(${code})`)) problems.push(`no exception line for R${code}`);
     const line = lines.find((l) => l.startsWith(`verne dev: refusal R${code}`));
     if (line === undefined) problems.push(`no line for R${code}`);
     else if (!line.startsWith(`verne dev: refusal R${code} `) || line.includes("not in tests/refusals/registry.tsv")) problems.push(`R${code} has no registry row`);

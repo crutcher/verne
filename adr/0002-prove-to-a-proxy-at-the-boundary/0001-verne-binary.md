@@ -10,7 +10,8 @@
   performs the effects in order. Accepted by inspection. Its one addition, off by default, is the
   development mode (`VERNE_DEV=1`, #2879, the maintainer's on 2026-12-26): after a failed run's report it
   writes `verne dev: ` lines read from that report (the evaluator, a refusal code's registry row, the
-  statement's first line). It is outside the proxy's meaning; with the mode off, the output is the
+  statement's first line) and the uncaught exception as Verne holds it, which the session tells its
+  binding through `Teller::ended`, proved to change nothing the binding is told. It is outside the proxy's meaning; with the mode off, the output is the
   proxy's, byte for byte.
 - **Tests:** `tools/typescript/src/binary_check.ts`, in presubmit: every conformance program through the binary,
   byte for byte against the proxy's meaning. A planted wrapper bug made 24 of 47 differ. Ledger row
