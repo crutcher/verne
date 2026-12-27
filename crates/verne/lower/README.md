@@ -416,7 +416,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 | sequence, block, `let` | `seq-node`, `seq-list-sim`, `block-node`, `init-plain-node`, `init-block-node` | Parts in order; `newvars-sim` makes a block's locals undefined. |
 | call, tuple | `vcall-sim` (`call-any`, `tuple-any`) | The arguments' values (`values-sim`), then the builtin (`call-step`; `Callable`). |
 | a call's callee | `CalleeSim`, `global-callee`, `slot-any-node` | The callee's statement simulates `callee_r`: a global of Main's read, or a local's (#745). `mcall-sim` and `kw-sim` take it as a premise, so another kind of callee needs only its `CalleeSim`. |
-| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the positional arguments left for later, then `Core.kwcall`'s error (`kwcall-walks`). |
+| keyword call | `kw-sim` | Julia's first pass (`prep-sim`, `PSim`), the keyword values left for later (`args-sim`, `ArgsRel`) and the blocks', their tuple, the NamedTuple type called on it, the positional arguments left for later, then `Core.kwcall`'s call (`kwcall-walks`, `kwcall-step`: `Keywords.kw_call`'s outcome, as `reval`'s `kw_res`, #2046). |
 | `&&`, `||`, `if` | `diamond-sim` | One shape for all three: condition, branch, two arms into a merge slot, the slot's read (`merge-read`, `agree-past`). |
 | comparison chain | `chain-sim`, `links-sim` | Each link branches to the chain's `false` label (`LSim`). |
 | `while` | `while-sim`, `while-run` | By induction on the iterations; the body in `loop_ctx`. |
