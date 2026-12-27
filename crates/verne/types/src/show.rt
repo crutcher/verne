@@ -8,12 +8,14 @@ use crate::nodes::{is_any, is_any_node};
 use lexer::ops::suffix_at;
 use syntax::messages::repr_invalid;
 use crate::{typename_name, Decl, Node, Param};
-use base::print::{print_int, push_decimal, push_escape_raw};
+use base::print::{print_char, print_float, print_int, push_decimal, push_decimal_wide, push_escape_raw};
+use crate::builtins::{CHAR, FLOAT64, INT128, INT8, NOTHING, UINT128, UINT8};
 use lexer::scan::{is_identifier, same};
 
 ghost { use Rattle.types.specs.Nodes as nd };
 ghost { use Rattle.types.specs.Show as ss };
 ghost { use Rattle.types.specs.Kinds as sk };
+ghost { use Rattle.base.specs.Print as p };
 ghost { from native.Bool use eqb };
 ghost { from native.List use length, drop, take, get_or };
 
@@ -149,7 +151,7 @@ pub fn push_decl_name(out: &mut Vec<u8>, n: &[u8])
 
 /// A declaration's name as Julia prints it, `Core.` first for one not visible from Main
 /// (`ss.decl_shown`).
-fn decl_shown(ds: &[Decl], d: u32, out: &mut Vec<u8>)
+pub(crate) fn decl_shown(ds: &[Decl], d: u32, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ ss.decl_shown ds.now d }
 {
     let k = d as usize;
@@ -558,6 +560,98 @@ pub fn push_syms(out: &mut Vec<u8>, ns: &[Vec<u8>])
     }
 }
 
+// ---- A value of a primitive type (#2058)
+
+/// A value's bytes, the least significant first, as one word (`ss.le_word`); at most 16 of them.
+pub fn le_word(bs: &[u8]) -> u128
+    requires { length bs.now ≤ 16 }
+    ensures { result ≡ ss.le_word bs.now }
+    ensures bound { result < 2 ^ (8 * length bs.now) }
+{
+    let mut w: u128 = 0;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        w = w * 256 + bs[i] as u128;
+    }
+    w
+}
+
+/// `0x`, then a value's bytes as hex digits, the most significant first (`ss.bits_hex`).
+fn push_bits_hex(out: &mut Vec<u8>, bs: &[u8])
+    ensures { out.new ≡ out.old ++ ss.bits_hex bs.now }
+{
+    out.extend_from_slice(b"0x");
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        let hi = bs[i] / 16 % 16;
+        let lo = bs[i] % 16;
+        out.push(if hi < 10 { 48 + hi } else { 87 + hi });
+        out.push(if lo < 10 { 48 + lo } else { 87 + lo });
+    }
+}
+
+/// A signed integer of `8 * length bs` bits as `print` writes it (`p.print_word … true`): a `-` for a
+/// negative one, then its magnitude, `2 ^ bits - w`, which is `top - (w - top)` below `2 ^ 128`.
+fn push_signed(out: &mut Vec<u8>, bs: &[u8])
+    requires { (1 ≤ length bs.now) × (length bs.now ≤ 16) }
+    ensures { out.new ≡ out.old ++ p.print_word (8 * length bs.now) true (ss.le_word bs.now) }
+{
+    let w = le_word(bs);
+    let top: u128 = 1u128 << (8 * bs.len() - 1);
+    if w >= top {
+        out.push(45);
+        push_decimal_wide(out, top - (w - top));
+    } else {
+        push_decimal_wide(out, w);
+    }
+}
+
+/// A `Char`'s word as `show` writes it (`ss.char_shown`), as eval's `show_value` does.
+fn push_char(out: &mut Vec<u8>, c: u32)
+    ensures { out.new ≡ out.old ++ ss.char_shown c }
+{
+    let mut text: Vec<u8> = Vec::new();
+    print_char(&mut text, c);
+    if unicode::chars::malformed(c as u64) {
+        out.push(39);
+        unicode::escape::push_hex_escapes(out, &text);
+        out.push(39);
+    } else {
+        out.extend_from_slice(&unicode::escape::repr_char(&text));
+    }
+}
+
+/// A value of the primitive type declared at `d`, with the bytes `bs`, as `show` writes it
+/// (`ss.bits_shown`, #2058): `-3`, `0x07`, `3.0`, `'a'`, `nothing`, `Core.AddrSpace{Core}(0x00)`.
+pub(crate) fn push_bits(ds: &[Decl], d: u32, bs: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ ss.bits_shown ds.now d bs.now }
+{
+    let n = bs.len();
+    if (INT8 <= d) & (d <= INT128) & (1 <= n) & (n <= 16) {
+        push_signed(out, bs);
+    } else if (UINT8 <= d) & (d <= UINT128) {
+        push_bits_hex(out, bs);
+    } else if (d == FLOAT64) & (n == 8) {
+        print_float(out, f64::from_bits(le_word(bs) as u64));
+    } else if (d == CHAR) & (n == 4) {
+        push_char(out, le_word(bs) as u32);
+    } else if n == 0 {
+        if d == NOTHING {
+            out.extend_from_slice(b"nothing");
+        } else {
+            decl_shown(ds, d, out);
+            out.extend_from_slice(b"()");
+        }
+    } else {
+        decl_shown(ds, d, out);
+        out.extend_from_slice(b"(");
+        push_bits_hex(out, bs);
+        out.extend_from_slice(b")");
+    }
+}
+
 /// A parameter as Julia prints it inside braces (`ss.param_shown`).
 fn param_shown(store: &[Node], ds: &[Decl], p: &Param, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ ss.param_shown store.now ds.now p.now }
@@ -575,6 +669,7 @@ fn param_shown(store: &[Node], ds: &[Decl], p: &Param, out: &mut Vec<u8>)
         }
         Param::SymValue(x) => push_symbol(out, x),
         Param::Syms(ns) => push_syms(out, ns),
+        Param::Bits(d, bs) => push_bits(ds, *d, bs, out),
     }
 }
 

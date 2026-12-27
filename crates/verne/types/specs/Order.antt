@@ -15,7 +15,8 @@ from native.List use length, get_elem?
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
-from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, NO_WRAPPER, Param, Declared, Ty, IntValue, BoolValue, SymValue, Syms
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, NO_WRAPPER, Param, Declared, Ty, IntValue, BoolValue, SymValue, Syms, Bits,
+    builtins-INT64, builtins-BOOL, builtins-SYMBOL
 from Rattle.types.specs use typename_name, typename_module, decl_module
 from Rattle.types.specs.Nodes use is_dt, is_typeof
 from Rattle.facts.specs.Lemmas.Lists use every
@@ -122,13 +123,17 @@ param_node store (IntValue v) = none
 param_node store (BoolValue b) = none
 param_node store (SymValue s) = none
 param_node store (Syms ns) = none
+param_node store (Bits d b) = none
 
 -- A value parameter's type, ranked as `datatype_name_cmp` orders their names (`Bool`, `Int64`,
--- `Symbol`, `Tuple`: all `Core`'s); a type ranks after them, but never meets a value.
+-- `Symbol`, `Tuple`: all `Core`'s); a type ranks after them, but never meets a value. A value of another
+-- primitive type (#2058) ranks with `Symbol`: values of two declared types are ordered by their types
+-- (`value_by`), so for them the rank only says that they are values.
 abbrev pub value_rank : Param → ℕ
 value_rank (BoolValue b) = 0
 value_rank (IntValue v) = 1
 value_rank (SymValue s) = 2
+value_rank (Bits d b) = 2
 value_rank (Syms ns) = 3
 value_rank (Declared d) = 4
 value_rank (Ty h) = 4
@@ -142,7 +147,8 @@ bool_rank true = 1
 bool_rank false = 0
 
 -- `value_param_cmp`: values of one type by value (an `Int` as a signed number, a `Bool` false first, a
--- `Symbol` by `strcmp`), values of two types by their types. Two tuples of symbols are of one type when
+-- `Symbol` by `strcmp`, a value of another primitive type by `memcmp` of its bytes), values of two types by
+-- their types (for two declared types, `value_by` orders them first). Two tuples of symbols are of one type when
 -- they are as long, and then in no order (a tuple of pointers isn't compared by its bytes); else their
 -- types are in the order of their numbers of parameters.
 abbrev pub value_cmp : Param → Param → ℕ
@@ -150,7 +156,16 @@ value_cmp (IntValue a) (IntValue b) = cond (eqb (bool_rank (neg_word a)) (bool_r
 value_cmp (BoolValue a) (BoolValue b) = num_cmp (bool_rank a) (bool_rank b)
 value_cmp (SymValue a) (SymValue b) = str_cmp a b
 value_cmp (Syms a) (Syms b) = num_cmp (length a) (length b)
+value_cmp (Bits d a) (Bits e b) = str_cmp a b
 value_cmp p q = num_cmp (value_rank p) (value_rank q)
+
+-- A value's type's declaration, for a value of a declared type: none for a tuple of symbols or a type.
+abbrev pub value_decl : Param → Option ℕ
+value_decl (IntValue v) = some builtins-INT64
+value_decl (BoolValue b) = some builtins-BOOL
+value_decl (SymValue s) = some builtins-SYMBOL
+value_decl (Bits d b) = some d
+value_decl p = none
 
 -- Whether a parameter is a value, not a type (`is_value_param`).
 abbrev pub is_value : Param → Bool
@@ -173,6 +188,7 @@ pub record View (P : Type 0) : Type 0 where
   pub value : P → Option Param
   pub ua : P → Bool
   pub unwrap : P → P
+  pub decl : ℕ → P
 
 -- Two parameters that may be missing, given the comparison `c`: equal unless both are there.
 abbrev pub opt_cmp : {P : Type 0} → (P → P → ℕ) → Option P → Option P → ℕ
@@ -195,15 +211,26 @@ name_by v c a b =
         (lex (str_cmp (View.home v a) (View.home v b)) (lex (str_cmp (View.name v a) (View.name v b))
           (lex (num_cmp (View.nparams v a) (View.nparams v b)) (params_by v c 3 0 a b)))))
 
+-- `value_param_cmp` on two values, their types' parameters compared by `c`: of two declared types, by
+-- `datatype_name_cmp` of the types (`name_by` on their declarations), else by `value_cmp`.
+abbrev pub value_by : {P : Type 0} → View P → (P → P → ℕ) → Param → Param → ℕ
+value_by v c p q = elim (value_decl p) [
+  | some d ↦ elim (value_decl q) [
+      | some e ↦ cond (eqb d e) (value_cmp p q) (name_by v c (View.decl v d) (View.decl v e))
+      | none ↦ value_cmp p q
+    ]
+  | none ↦ value_cmp p q
+]
+
 -- Two parameters, with fuel `f`: two datatypes by `name_by`, two `UnionAll`s by their bodies, two
--- values by `value_cmp`, anything else equal (Julia gives up). Julia's shortcut for `===` parameters
+-- values by `value_by`, anything else equal (Julia gives up). Julia's shortcut for `===` parameters
 -- is left out: the comparison finds them equal anyway.
 abbrev pub cmp_by : {P : Type 0} → View P → ℕ → P → P → ℕ
 cmp_by v zero a b = 1
 cmp_by v (suc f) a b =
     cond (View.dt v a && View.dt v b) (name_by v (λ p q. cmp_by v f p q) a b)
       (cond (View.ua v a && View.ua v b) (name_by v (λ p q. cmp_by v f p q) (View.unwrap v a) (View.unwrap v b))
-        (elim (View.value v a) [ | some p ↦ elim (View.value v b) [ | some q ↦ value_cmp p q | none ↦ 1 ] | none ↦ 1 ]))
+        (elim (View.value v a) [ | some p ↦ elim (View.value v b) [ | some q ↦ value_by v (λ p q. cmp_by v f p q) p q | none ↦ 1 ] | none ↦ 1 ]))
 
 -- `union_sort_cmp` on two members, given each one's rank and key: by rank, then `datatype_name_cmp`
 -- of the keys, their parameters compared with fuel `f`.
@@ -234,7 +261,7 @@ param_value p = cond (is_value p) (some p) none
 abbrev pub param_view : List Node → List Decl → View Param
 param_view st ds = record {
   dt = param_dt st; home = param_module st ds; name = param_name st ds; nparams = param_nparams st ds;
-  param = param_nth st ds; value = param_value; ua = λ p. false; unwrap = λ p. p
+  param = param_nth st ds; value = param_value; ua = λ p. false; unwrap = λ p. p; decl = λ d. Declared d
 }
 
 -- A component's rank: singletons 0, isbits datatypes 1, other datatypes 2, `Type{…}` 3, the rest 4.
