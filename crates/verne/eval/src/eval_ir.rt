@@ -13,6 +13,7 @@ use crate::ambiguity::ambiguity;
 use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
+use crate::foreign::{call_request, global_request, outcome_of, refusal, Reply, Request};
 use crate::process::{assign, assign_error, assignable, constable, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
 use dispatch::{dispatch_cached, new_cache, static_params, Dispatched};
 use types::show::{push_decl_name, valid_name};
@@ -1160,16 +1161,6 @@ fn go_on(o: Outcome) -> Stepped
     }
 }
 
-/// A foreign entry's name, as its refusal gives it (`spec.foreign_name`, #2083): empty for a computed pointer.
-fn foreign_name(e: &Option<Vec<u8>>) -> Vec<u8>
-    ensures { result ≡ spec.foreign_name e.now }
-{
-    match e {
-        Some(n) => n.clone(),
-        None => Vec::new(),
-    }
-}
-
 /// `declare_global x t`'s work on the value of `t` (`spec.declare_global_v`, #2351).
 fn declare_global_v(x: &[u8], t: &Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_global_v x.now t.now m.old).0 }
@@ -1492,6 +1483,11 @@ fn step_to<O: Observer>(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, dep
             }
             Valued::Fail(e) => Stepped::Fail(e),
         },
+        SStepped::Done(SControl::Ask(req, dest)) => {
+            let r = answered(*req, dest, m);
+            hear_trace(m, obs);
+            r
+        }
         SStepped::Fail(e) => {
             hear_trace(m, obs);
             Stepped::Fail(e)
@@ -1570,17 +1566,20 @@ impl Model for Dest {
     ghost ToPlace = { spec.to_place };
 }
 
-/// Where control goes after a statement (`spec.SControl`): on, or into a method's body.
+/// Where control goes after a statement (`spec.SControl`): on, into a method's body, or to the binding
+/// with a foreign call's request (ADR 0010, case 0006).
 #[derive(Drop)]
 pub enum SControl {
     Plain(Control),
     Call(usize, Frame, Dest),
+    Ask(Box<Request>, Dest),
 }
 
 impl Model for SControl {
     ghost Value = { spec.SControl };
     ghost Plain = { spec.plain };
     ghost Call = { spec.s_call };
+    ghost Ask = { spec.s_ask };
 }
 
 /// A statement's step in the machine (`mo.Step` of an `SControl`).
@@ -1612,8 +1611,21 @@ impl Model for Suspended {
     ghost Suspended = { λ code pc fuel frame world dest. record { code = code; pc = pc; fuel = fuel; frame = frame; world = world; dest = dest } };
 }
 
-/// The machine's state (`spec.State`): the running activation, with its fuel left, and the callers, the
-/// innermost last.
+/// A request record (`spec.Pending`, ADR 0010 case 0006): a foreign call's request waiting on top of the
+/// machine's stack for the binding, and where its reply's value goes in the activation below.
+#[derive(Drop)]
+pub struct Pending {
+    pub request: Request,
+    pub dest: Dest,
+}
+
+impl Model for Pending {
+    ghost Value = { spec.Pending };
+    ghost Pending = { λ request dest. record { request = request; dest = dest } };
+}
+
+/// The machine's state (`spec.State`): the running activation, with its fuel left, the callers, the
+/// innermost last, and a request record above them all while a foreign call waits for its reply.
 #[derive(Drop)]
 pub struct State {
     pub code: usize,
@@ -1621,11 +1633,12 @@ pub struct State {
     pub fuel: u64,
     pub m: Machine,
     pub callers: Vec<Suspended>,
+    pub pending: Option<Box<Pending>>,
 }
 
 impl Model for State {
     ghost Value = { spec.State };
-    ghost State = { λ code pc fuel m callers. record { code = code; pc = pc; fuel = fuel; m = m; callers = callers } };
+    ghost State = { λ code pc fuel m callers pending. record { code = code; pc = pc; fuel = fuel; m = m; callers = callers; pending = pending } };
 }
 
 /// A value's step as a call's (`map_step spec.ready`).
@@ -2223,9 +2236,15 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
             Outcome::Thrown(e) => SStepped::Fail(e),
         },
         Stmt::Unreachable => SStepped::Fail(Exception::Unsupported),
-        // The environment's to resolve (#2473), never the evaluator's: refused, with the entry's name.
-        Stmt::ForeignCall(f, _) => SStepped::Fail(Exception::ForeignUnbound(false, foreign_name(&f.entry))),
-        Stmt::ForeignGlobal(e, _) => SStepped::Fail(Exception::ForeignUnbound(true, foreign_name(e))),
+        // The binding's to answer (ADR 0010, case 0006): the operands read, then the request handed on.
+        Stmt::ForeignCall(f, xs) => match reads(ci, xs, m) {
+            Values::Done(vs) => SStepped::Done(SControl::Ask(Box::new(call_request(f, vs)), Dest::ToSsa(i))),
+            Values::Fail(e) => SStepped::Fail(e),
+        },
+        Stmt::ForeignGlobal(e, x) => match read(ci, x, m) {
+            Outcome::Ok(v) => SStepped::Done(SControl::Ask(Box::new(global_request(e, v)), Dest::ToSsa(i))),
+            Outcome::Thrown(y) => SStepped::Fail(y),
+        },
         Stmt::Newvar(s) => {
             put_slot(*s, None, m);
             SStepped::Done(SControl::Plain(Control::Next))
@@ -2309,13 +2328,44 @@ fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
     }
 }
 
-/// One move (`spec.move`): with no fuel left, out of fuel; else a step of the running activation, which
+/// A request answered by the binding, its reply's value delivered to `dest` (`spec.answered`): the refusing
+/// model's reply, the only one yet, so a refusal halts, naming the entry.
+fn answered(req: Request, dest: Dest, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.answered req dest m.old).0 }
+    ensures { m.new ≡ (spec.answered req dest m.old).1 }
+{
+    let reply = Reply::Refused(refusal(&req));
+    match outcome_of(&req, reply) {
+        Outcome::Ok(v) => deliver(dest, v, m),
+        Outcome::Thrown(e) => Stepped::Fail(e),
+    }
+}
+
+/// The move that finds a request record on top (`spec.serve`): the binding's call, as the recursion makes
+/// it, and the record replaced by the reply: delivered, the run going on, or the run halted.
+fn serve(p: Pending, s: &mut State) -> Option<Run>
+    requires { spec.State.pending s.old ≡ none }
+    ensures { spec.as_moved result s.new ≡ spec.serve p s.old }
+{
+    let Pending { request, dest } = p;
+    match answered(request, dest, &mut s.m) {
+        Stepped::Done(_) => None,
+        Stepped::Fail(e) => Some(Run::Finished(Outcome::Thrown(e))),
+    }
+}
+
+/// One move (`spec.move`): a request record on top is served; else with no fuel left, out of fuel; else a step of the running activation, which
 /// spends one unit. A call pushes it, with room for `lim` callers, and the callee starts with the fuel the
 /// caller has left; a return pops into the caller on top, which goes on with its own. None while the run
 /// goes on; else how it ends, the machine left in `s`.
 fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ spec.move lim ci.now bodies.now s.old }
 {
+    let mut top: Option<Box<Pending>> = None;
+    core::mem::swap(&mut top, &mut s.pending);
+    if let Some(p) = top {
+        return serve(*p, s);
+    }
     if s.fuel == 0 {
         return Some(Run::OutOfFuel);
     }
@@ -2392,6 +2442,11 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
             s.pc = 1;
             None
         }
+        SControl::Ask(req, dest) => {
+            s.pc = i + 1;
+            s.pending = Some(Box::new(Pending { request: *req, dest: dest }));
+            None
+        }
     }
 }
 
@@ -2451,7 +2506,7 @@ pub fn room() -> usize
 pub fn start_state(fuel: u64, m: Machine) -> State
     ensures { result ≡ spec.start_at 1 fuel m }
 {
-    State { code: 0, pc: 1, fuel: fuel, m: m, callers: Vec::new() }
+    State { code: 0, pc: 1, fuel: fuel, m: m, callers: Vec::new(), pending: None }
 }
 
 /// `CodeInfo` run by the machine in a process (`spec.s_eval_ir`): `eval_ir`'s root on the machine.
