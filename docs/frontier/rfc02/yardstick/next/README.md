@@ -24,6 +24,8 @@
 
 ## Again
 
+Run here with the original inputs. `PROGRAMS` contains the saved `ID.in` files. `VERNE` is the binary being tested. `RESULTS.tsv` must give each id and that binary's verdict (`right`, `refused` or `wrong`), separated by a tab. `YARDSTICK` needs the matching `reach/` and `definition/`. These inputs are external to this folder.
+
 ```
 P=PROGRAMS                                   # folders with ID.in
 JULIA=julia bun record.ts OUT/rec $P

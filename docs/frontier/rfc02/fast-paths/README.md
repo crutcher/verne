@@ -58,6 +58,8 @@ It printed `0.125`. `Powers.minus_three` proves that Verne yields `thrown unsupp
 
 ## Reproduce from an empty work folder
 
+The image hashes below match the exporter at `273dba3b1`. **With today's exporter both fail, and `check.sh` stops there, before it checks a proof.** Its function `detours` has moved from line 624 to 625, and that number is part of a name and a comment in the images. Nothing else in them differs: with 624 put back, both hashes match. To repeat the check, take `definition/tools` from `273dba3b1`. On a fresh checkout, [check the definition](../definition/README.md) first to write its project file for `moves.ts`.
+
 Use an absolute `EVAL_WORK` directory outside the checkout. Set `JULIA`, `ANTT` or `RATTLE` to override the shell scripts' defaults. Run `./image.sh` again if you have older exports, which contain checkout paths.
 
 ```sh
@@ -69,7 +71,7 @@ nice -n 19 ./check.sh --no-cache src
 wc -l src/*.antt *.ts
 ```
 
-We ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,819 declarations in 30 modules, zero with holes, and elaborated all 401 dependency modules.
+When this was written we ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,819 declarations in 30 modules, zero with holes, and elaborated all 401 dependency modules.
 
 Sample calls collect methods. The proofs use the images, never the lists of expected sample answers ([image.sh](image.sh#L4), `../definition/tools/export.jl:1229–1287` and [check.sh](check.sh#L7)). In each image Julia includes the checkout path in two comments about `detours`. `image.sh` makes just these paths relative, keeping the file and line. `check.sh` verifies the full files before building a fresh AnTT project.
 

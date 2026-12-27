@@ -16,5 +16,5 @@ What is here: every type of `State.antt` as a Rattle type whose model is the def
 
 ```sh
 bazel build //docs/frontier/rfc02/transcribe      # with its proofs
-bazel run //docs/frontier/rfc02/transcribe/bench   # the times
+bazel run //docs/frontier/rfc02/transcribe/bench:transcribe_bench   # the times
 ```

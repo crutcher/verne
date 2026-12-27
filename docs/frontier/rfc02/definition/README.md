@@ -13,7 +13,12 @@ directory, check the definition with the following command.
 nice -n 19 ./check.sh check --no-cache -j 1 --process-memory 3GiB src
 ```
 
-For a run, follow [the evaluator instructions](../evaluator/README.md).
+On 2026-12-27 it admitted 6,748 declarations in 58 modules, in 14 s. This also writes
+`antt-project.json`, which other folders here need and git ignores.
+
+To run a few functions of your own and compare them with Julia, see
+[the first example](../README.md#a-first-example). For many programs follow
+[the evaluator instructions](../evaluator/README.md).
 Use Julia 1.14.0-rc1 with `-O1 --startup-file=no --threads=1 -C x86-64`
 for both the input image and the independent reference. For type printing,
 export again with UNTIL_UNWRITTEN unset. Set PATIENCE and MOVES to 5000000

@@ -6,6 +6,8 @@ In [the API](src/lib.rt), which takes `u64` bits, `gcd`, `lcm`, `modulo`, `remai
 
 ## Reproduce it
 
+**The optional fresh export stops today.** It compares its first image with `../unknown-inputs/src/BaseImage.antt`, and the exporter's function `detours` has since moved from line 624 to 625, which is part of a name and a comment in the image. Those five lines are the only difference. The generator check uses the saved images, so it isn't touched.
+
 Set `JULIA` to rc1 and start at the repository root. A fresh export needs `EVAL_WORK`, a scratch directory. Omit `CHECK=1` to regenerate the checked-in files.
 
 ```sh

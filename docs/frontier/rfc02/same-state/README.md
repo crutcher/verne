@@ -7,6 +7,7 @@ table retain names, without keeping their objects alive.
 
 ## Check from scratch
 
+On a fresh checkout, [check the definition](../definition/README.md) first to create its ignored project file.
 Run `nice -n 19 ./check.sh` with Bun, AnTT and a Rattle checkout. Set
 `RATTLE` and `ANTT` to override their locations and `EVAL_WORK` for scratch files.
 The script prints the core of the definition and builds a fresh project in the directory it

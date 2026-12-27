@@ -12,6 +12,8 @@ to an integer, adding to it, and subtracting two addresses of one object need no
 | `Relative` | A new object takes no number and no address (`at_birth`). Comparisons and sums with one pointer work with no addresses left at all (`heap_trip` and its neighbours) |
 | `Shift.skip` | Leave one allocation out: a task that goes on making objects, writing cells and asking for numbers and addresses gets the same answers, though all its later names have moved by one |
 
+Run here. On a fresh checkout set `EVAL_WORK` to an existing scratch directory.
+
 ```sh
 ./antt.sh check --no-cache -j 2 --process-memory 4GiB src     # 77 declarations, 6 s
 ```

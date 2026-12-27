@@ -1,6 +1,6 @@
 # How often does a program ask for an object's number, or for its address?
 
-In our definition of Julia an object has no number until a program asks for one. An `objectid` can then be answered by a counter. A pointer into an object that is turned into an integer needs an answer from outside, and keeps its object for ever. So: how often do programs on Julia's own `Base` do either?
+In our definition of Julia an object has no number until a program asks for one. An `objectid` can then be answered by a counter. In the [current definition](../numbers/README.md) a cast alone needs no digits. When the digits are needed the definition assigns the address itself and the object must stay. So: how often do programs on Julia's own `Base` do either?
 
 **Answer.** An object's number is asked for seldom: by none of the 233 conformance programs, and by 220 of the 1,008 documentation examples, 200 of which do it only where `Base` builds the code of a generated function. A pointer into an object becomes an integer in 146 of the examples (14%), and in *every* program while Julia's parser and lowerer read its text; so if each of these asks outside, no program that is read by Julia's own parser runs without asking. But almost always (98.3% of the programs' own conversions, 99.0% of the reader's) the integer is only compared with null, or compared with or subtracted from a pointer into the same object, which needs no address; that leaves 56 examples, of which 55 only want to know whether two arrays share memory, and one prints the address. (All ran.)
 

@@ -10,7 +10,9 @@
 - **Likeliest failure.** Typed memory read through raw pointers of another type. Second: a primitive that calls back into Julia, which wants a continuation in the state.
 - **What the red team will find:** at least two programs that the state can't express. My guesses: finalizers and weak references, and memory that C gave us.
 
-## Where it stands (20:36 UTC)
+## Where it stood on 2026-12-25, 20:36 UTC
+
+The numbers here are of that day. Today's are in [the README](../README.md#what-is-sure-and-what-isnt).
 
 The state, the step, subtyping, method choice, and 310 of the 438 primitives are written and check from nothing in about 4 s. All that a program can say with `Base` alone runs, but for what is listed under "Not there" in the report.
 

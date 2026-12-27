@@ -7,6 +7,8 @@ each generated implementation. The translator itself has no proof.
 
 ## Rebuild
 
+On a fresh checkout, [check the definition](../definition/README.md) first. The reference comparison uses its ignored project file.
+
 From the repository root on x86-64 Linux, with Bun, Bazel, the Rattle
 toolchain and a writable scratch directory in `EVAL_WORK`, run
 

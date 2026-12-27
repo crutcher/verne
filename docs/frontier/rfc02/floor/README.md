@@ -12,13 +12,13 @@ Cited source lines were read, not run. An evaluator has to supply the initial ty
 
 ## Build these paths first
 
-* `jl_toplevel_eval_in` is called at `boot.jl:293`, before `Core.eval` exists (615). `src/toplevel.c:830–864` falls back to native eval. The definition stops there without a Julia hook (`Calls.antt:144–148`).
+* `jl_toplevel_eval_in` is called at `boot.jl:293`, before `Core.eval` exists (615). `src/toplevel.c:830–864` falls back to native eval. At `94313f993` the definition stopped there without a Julia hook. It can now run an already lowered thunk ([Calls.antt](../definition/src/Calls.antt#L128), lines 128–138 and 166–170).
 * `boot.jl:412` reaches `jl_resolve_typegroup` (lines 396–415). Ordinary structs use type groups. Keep `_structtype` too for generated closures. We saw 43 foreign calls each to `jl_lower` and `jl_method_def`. Default constructors generate lambdas (`essentials.jl:1373–1519`). Definition table line 201 puts the expression first. rc1 takes the module first and uses flisp before `Core._lower` exists (`src/ast.c:1199–1227`). We ran `export foo` through both. The cold result is `:export`. With `Base` loaded it is a thunk (calls/bootstrap.out and runtime.out).
 * [load.tsv](load.tsv) has 38 builtins, 31 intrinsics and 21 ccall targets. For synchronous output, stubbing flush and the two ABI queries is probably enough. Preserve progress bytes, paths, real type and binding identities and callbacks. Keep a logical stdout cell for the `cglobal` read.
 
 ## Differences
 
-Lines refer to `definition/table.tsv`, `definition/src`, `crates/verne/eval/builtins.tsv` and `crates/verne/eval/specs`. The definition table lacks eight C names, and a row for `cglobal`. `jl_lower` says prelude. Twelve names have builtin keys on `main`. Other links to `main` are related IR paths. Dashes mean no match.
+The following comparison describes `94313f993`. Lines refer to `definition/table.tsv`, `definition/src`, `crates/verne/eval/builtins.tsv` and `crates/verne/eval/specs`. That table lacked eight C names and a row for `cglobal`. [Six names](../definition/table.tsv#L440) were added later. Of the 21 C targets only `jl_get_fenv_consts` and `jl_sizeof_jl_options` are still absent, and `cglobal` still has no code. `jl_lower` says prelude. Twelve names have builtin keys on `main`. Other links to `main` are related IR paths. Dashes mean no match.
 
 * `Calls.antt:335–343` ignores using flags. `Define.antt:541–556` stops on a binding conflict where rc1 warns. Lines 181–188 need lowered method code. rc1 converts the installer's three lambda expressions (`src/method.c:1367–1372`). `main` uses its own methods and `Main` globals (`EvalIr.antt:529–574`). Its ccall lowers to a global call (`docs/design/base-inventory.md:117–119`).
 * rc1's `_equiv_typedef` returns true for matching declarations with different field types (calls/types.out). It checks the name and ignores field types (`src/builtins.c:2780–2848`). `Define.antt:469–475,515–529` does the reverse. Type-group reuse only handles singletons (489–493). `main` has separate reserve and fill steps (`EvalIr.antt:613–619,675–706`).
@@ -27,6 +27,8 @@ Lines refer to `definition/table.tsv`, `definition/src`, `crates/verne/eval/buil
 * The definition leaves resource stops to the host (`definition/ARCHITECTURE.md:27`). The fieldtype depth guard signals missing coverage. `main` distinguishes unsupported operations, 32-bit type handle limits (`Reflect.antt:45–57`), fuel exhaustion and stack overflow (`EvalIr.antt:274–278,796–816`).
 
 ## Repeat the count
+
+The stored sheets use the definition table at `94313f993`. Both `--trace` and `--logs` rewrite the sheets before comparing them byte for byte. The table has changed since, so today they differ even with identical traces. Use a scratch copy.
 
 [counts.tsv](counts.tsv) counts per file and [floor.tsv](floor.tsv) per name. "Lower" counts distinct names in printed thunks or installed bodies. "Load" includes inferences, macro expansion, eval and calls into earlier files. Include work belongs to the caller. "Method only" counts body references with no load evidence here. Of 232 such file/name pairs, 65 have load evidence elsewhere. Check `first_load` for use in earlier or later files. A skipped thunk branch like `_equiv_typedef` at boot:258 need never run.
 

@@ -7,4 +7,4 @@
 - **One pass:** lanes store at once. If an event is found, the lanes after it run again and put back what was there before. Their stores go where they went the first time, since the loop doesn't read what it writes.
 - A nest that isn't taken runs on the block engine. `check.jl` prints where each nest ran.
 
-`all.sh set/set.jl` compares with Julia; `time.jl` gives times. Needs rc1 and an NVIDIA GPU.
+From this folder, `./all.sh set/set.jl` compares with Julia; `time.jl` gives times. Needs rc1 and an NVIDIA GPU.

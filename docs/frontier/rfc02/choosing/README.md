@@ -11,8 +11,10 @@ remember the answer. This folder proves when that is safe, for the definition's 
 | `Heads`, `Arity` | Which methods can be skipped without reading their whole signature: another function's, or a wrong number of arguments (with an example where the number alone isn't enough) |
 | `Cases` | Examples: a method removed and added again is refused; a parent declared later changes an old answer |
 
+Run here. On a fresh checkout set `EVAL_WORK` to an existing scratch directory.
+
 ```sh
-./antt.sh check --no-cache src     # 136 declarations, 2 s
+./antt.sh check --no-cache src     # 146 declarations, 4 s
 nice -n 19 bun bench.ts            # a model of the table, unproved: 27 to 50 ns for an answer found again, its key included
 ```
 

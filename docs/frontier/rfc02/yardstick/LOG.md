@@ -166,6 +166,9 @@ A fresh agent got the claims and the files. Each point below was checked again b
 
 ## The final numbers
 
+**The numbers `C001`, `U001`, … are those of the saved tables,** as `collect` gave them at `3963002cf`. It numbers the files in order, so they shift when a test is added: in a checkout of 2026-12-27 only 13 of
+the 233 conformance programs still have theirs (`C105`, `run/many_methods` here, is `C150` there). The 1,008 `D…` haven't moved. Compare by name; `../evaluator/count.ts` does.
+
 **Before the repairs** (definition sha256 `78fee701bdd0`…, `table.tsv`) and **after** them (`2ef5da5941b0`…, `table-repaired.tsv`). After them 214 programs were judged again, on the same images: all that define a struct,
 show an `UndefVarError`, throw anything, or have a statement that is only `nothing`. The others keep their answers.
 
@@ -186,3 +189,15 @@ scope puts `run/undef_local` into *wrapping*, and 12 stop later, at `jl_module_e
 An error that nobody caught is now also refused if one of its fields hasn't the type that its struct declares, whether the expected value has that field or not (`all_typed` in `definition/tools/running.py`).
 
 **Against the forecast:** `run` 87% (forecast 75%), documentation 52% (50%), all 59% (55%), differ 1.4% (2%), without the stop at printing types 85% (75%), not wrapped 6% (10%), primitives reached 215 (230), cases of the step 89% (85%).
+
+## The count today
+
+**On the definition of `b4167253b` (sha256 `1b266524c246`…), 2026-12-27: 716 right, 442 stop, 5 differ, of 1,163 that ran.** One more is skipped (`run/many_methods`), so 1,164 have an image, and 77 of the 1,241 have
+none. Counted by the evaluator, which isn't proved, in 7 min 30 s on 20 cores. The command is in [its README](../evaluator/README.md#the-commands).
+
+- **The images come from two folders.** 42 programs were exported again for `-C x86-64` and replace the older images. Of these 42, 40 are right; with their older images 15 are. With the older images alone it's 691.
+- **None of the 5 is a mistake that we know of.** `run/intrinsics` and two of `unsupported` print a NaN, of which there is only one here (`../definition/DECISIONS.md`). `channels-11` prints an address,
+  which is another one in each run of rc1 too. In `run/type_error` the image expects the wrong exception; the definition's is rc1's.
+- **347 of the 442 stop at the names of a module,** which `Base` looks through to print a type. The older images were made before the exporter wrote these names down in order. How many of the 347 would be right with
+  images made anew hasn't been measured.
+- These verdicts are the evaluator's. The tables above also have verdicts given by hand (`on purpose`, `wrapping`, `chance`), so 716 goes with the 705 of C24 and not with the 699 above.

@@ -19,7 +19,7 @@ Each has my pick, the best case that I can make against it, and what going back 
 
 ## Where it answers otherwise than rc1, on purpose
 
-Everywhere else a different answer is a mistake of ours, and one that I know of is left: which static parameter a method finds, if only a bound inside a bound says it (6 of 4,000 random calls). What we can't say yet ends the run with a reason.
+Everywhere else a different answer is a mistake of ours. One early example was the static parameter a method finds when only a bound inside a bound says it (6 of 4,000 random calls). See the [findings](../register/findings.md) for open cases. What we can't say yet ends the run with a reason.
 
 | | rc1 | Here |
 |---|---|---|
@@ -38,4 +38,4 @@ Everywhere else a different answer is a mistake of ours, and one that I know of 
 ## What isn't decided here
 
 - **Trees or data** as the meaning of a run belongs to `meaning`. Here a run is moves on plain data, and [src/Meaning.antt](src/Meaning.antt) grows the thin tree of requests from it.
-- **How much of rc1's 656 C functions to define.** `Base`'s sources name so many. The table has the 263 that programs reached or that I needed, and 150 of those are written. Of the others most are other people's libraries (libuv, GMP, MPFR, PCRE) or Windows. The question for each library: requests to the host, or code of ours?
+- **How much of rc1's 656 C functions to define.** `Base`'s sources name so many. At `0550ea771` the [table](table.tsv) lists 270 foreign calls. Of these, 161 have a row. Of the others most are other people's libraries (libuv, GMP, MPFR, PCRE) or Windows. The question for each library: requests to the host, or code of ours?

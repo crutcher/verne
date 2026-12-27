@@ -117,13 +117,15 @@ Option B is to lower `Base` itself with our lowerer.
   through ours and ran on Julia's `Base`.
 - **What we lower is right for plain programs** (*ran*): 380 of the 424 examples that ran to an end agree, and 41 of the 44 others are the lost keyword names. It isn't yet right for programs that
   define operators, local functions or types that name themselves, and I expect `Base` to have many of those (*guess*).
-- **Coverage is the whole distance.** On programs *for* `Base`, ours refuses 54 of 100 examples. `Base`'s own source is harder: ours lowers 25% of its 13,273 statements
+- **Coverage is the whole distance.** On programs *for* `Base`, ours refuses 54 of 100 examples. On `Base`'s own source the inventory at `40a7b86f` accepted 25% of its 13,273 statements
   (`docs/design/base-inventory.md`, *read*), and the most frequent gaps there (docstrings, `where`, parametric types, annotation macros) are not the ones here (array literals,
   names in a module, macro calls).
-- **Not measured:** whether `Base` lowered by us behaves as `Base` lowered by Julia. Here `Base` was Julia's code throughout. The mistakes above would be in it, and a mistake there
+- **Outside this survey.** Here `Base` was Julia's code throughout. [A later survey](../own-lowering/README.md) compared methods of `Base` lowered by us with Julia's versions (C36). The mistakes above would be in it, and a mistake there
   is harder to see: `Base` would run, with another meaning.
 
 ## How to run it
+
+Run from the repository root. First create the image with `crates/verne/kernel/export/export.sh JULIA base.img`. Use paths to the rc1 executable for `JULIA`, the kernel binary for `KERNEL` and this image for `IMAGE`.
 
 ```
 bazel build //crates/verne/kernel:kernel_unproved
@@ -132,4 +134,4 @@ crates/verne/kernel/check.py KERNEL IMAGE JULIA --ours --native FOLDER tests/con
 crates/verne/kernel/tests/docs/docs.py KERNEL IMAGE JULIA OUT --ours --native FOLDER
 ```
 
-`crates/verne/kernel/export/export.sh JULIA base.img` makes the image. `--mixed` instead of `--ours` gives the second count. The [log](LOG.md) has the forecast and the mistakes.
+`--mixed` instead of `--ours` gives the second count. The [log](LOG.md) has the forecast and the mistakes.

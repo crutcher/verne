@@ -1,13 +1,13 @@
 # One program, many readings
 
-In [`rfc02/definition`](https://github.com/crutcher/verne/tree/rfc02/definition/docs/frontier/rfc02/definition) each thing that Julia writes in C is a small program over nine verbs: read a cell, write one, make an object, ask for its address, … Such a program is a finite interaction tree, so each new way of reading it is written once, and what's proved of it holds for every primitive.
+In [the definition](../definition/ARCHITECTURE.md) each thing that Julia writes in C is a small program over nine verbs: read a cell, write one, make an object, ask for its address, … Such a program is a finite interaction tree, so each new way of reading it is written once, and what's proved of it holds for every primitive.
 
 | Reading | What it says | State |
 |---|---|---|
 | `perform` | what the primitive does | the definition itself |
 | `touches` | which cells and objects it touches, so which moves of two tasks can change places | proved there, `Commute.antt` |
 | `careful` | an engine that has thrown objects away answers right, if it answers | proved there, `Collect.antt` |
-| **`metered`** | **a limit inside a move: a host is asked before each verb and may refuse** | proved here, [Metered.antt](Metered.antt), 100 lines |
+| **`metered`** | **a limit inside a move: a host is asked before each verb and may refuse** | proved here, [Metered.antt](Metered.antt) |
 | on types | what a primitive may give for arguments of these types | not tried |
 | as code | the primitive printed as Rattle, for a compiled loop or a GPU | not tried; the verbs' continuations are functions, so the program would have to be data first |
 

@@ -2,17 +2,17 @@
 
 This folder lowers methods of Julia's `Base` with Verne's own parser and lowerer, installs them in Verne's kernel in place of the originals, and compares calls. Verne accepted 6,316 of 13,273 statements, and 1,877 of the 1,897 methods that ran agreed on every counted input. The run was then stopped, because calling a function in two worlds can by itself change the answer on this kernel, so these are observations from before the stop and neither the translation nor the kernel is proved.
 
-The only silent disagreement also occurs with the image's original code. Three loud failures survive reduction to ordinary Julia programs, one new and two known.
+The only silent disagreement also occurs with the image's original code. The original survey reduced three loud failures to ordinary Julia programs, one new and two known.
 
 ## Repeat on a new checkout
 
-Use Julia 1.14.0-rc1, its source checkout and a kernel image from that binary. Set `EVAL_WORK` to an absolute scratch directory. From the repository root run
+Use Julia 1.14.0-rc1, its source checkout and a kernel image from that binary. Set `EVAL_WORK` to an absolute scratch directory and `JULIA_SRC` to the rc1 source checkout. From the repository root run
 
 ```sh
 nice -n 19 bun docs/frontier/rfc02/own-lowering/check.ts
 ```
 
-`JULIA`, `JULIA_SRC` and `IMAGE` override the defaults in `inventory.ts` lines 5–11. The image defaults to `$EVAL_WORK/../base.img`. Use the checkout's `base/`, because the installed directory includes generated files. Use trusted sources and images. The interpreter has access to the host. All native runs use `-O1 --startup-file=no --threads=1 -C x86-64`.
+`JULIA` and `IMAGE` override the defaults in `inventory.ts` lines 5–11. The image defaults to `$EVAL_WORK/../base.img`. Use the checkout's `base/`, because the installed directory includes generated files. Use trusted sources and images. The interpreter has access to the host. All native runs use `-O1 --startup-file=no --threads=1 -C x86-64`.
 
 The command builds the unproved kernel and lower driver, repeats the inventory, compares bodies and tests the world control. **When the control fails** it writes a code comparison to `$EVAL_WORK/table.tsv` with no calls credited. That is the current result. [The checked-in table](table.tsv) keeps the observations made before the stop. The final four columns can be reproduced without installing anything in `Base`.
 
@@ -112,7 +112,7 @@ The splitter is the Julia block in [the inventory](../../../design/base-inventor
 
 ## Three-line reductions
 
-Run `nice -n 19 bun docs/frontier/rfc02/own-lowering/examples.ts`. Each program below runs on native rc1 and in the same image with both front ends. The command also prints rc1's `Meta.lower` and saves the kernel traces. All three failures are loud. "New" means absent from the earlier [front-end survey](../front-end/README.md) lines 58–82 and from issues 962, 1992, 2046, 2265 and 2266. The earlier survey at line 104 noted a different lowering for positive powers with no observed failure.
+Run `nice -n 19 bun docs/frontier/rfc02/own-lowering/examples.ts`. Each program below runs on native rc1 and in the same image with both front ends. The command also prints rc1's `Meta.lower` and saves the kernel traces. All three failures were loud in the original survey. "New" means absent from the earlier [front-end survey](../front-end/README.md) lines 58–82 and from issues 962, 1992, 2046, 2265 and 2266. The earlier survey at line 104 noted a different lowering for positive powers with no observed failure.
 
 ### New at the translation boundary: negative literal powers
 
@@ -122,7 +122,7 @@ x = 2.0
 println(f(x))
 ```
 
-Julia prints `0.5`. Verne raises `UndefVarError` for `Core.literal_pow`. Julia calls `Base.literal_pow(^, x, Val(-1))`. Verne uses its internal `Core.literal_pow(^, x, -1)`. The translation treats that as an actual `Core` binding. Changing the module alone would leave the third argument wrong (`crates/verne/lower/src/lib.rt` lines 220–241, `crates/verne/lower/src/tests.rt` lines 603–612, `front.rt` lines 465–483 and rc1 `base/intfuncs.jl` lines 453–479). This failure affects the combined path. Verne's separate evaluator is outside this test.
+Julia prints `0.5`. In the original survey Verne raised `UndefVarError` for `Core.literal_pow`. The translation treated the internal `Core.literal_pow(^, x, -1)` as an actual `Core` binding. It now emits `Base.literal_pow(^, x, Val(-1))` (`front.rt` lines 701–715, C36). Changing the module alone would leave the third argument wrong (`crates/verne/lower/src/lib.rt` lines 220–241, `crates/verne/lower/src/tests.rt` lines 603–612, `front.rt` lines 465–483 and rc1 `base/intfuncs.jl` lines 453–479). This failure affected the combined path. Verne's separate evaluator is outside this test.
 
 In the survey the image returns the following Float64 bits. The replacements all throw on their sole input, the type `Float64`.
 
