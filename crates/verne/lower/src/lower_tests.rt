@@ -1693,6 +1693,7 @@ fn same_in_pieces(root: eval::eval_ir::Root, fuel: u64, n: u64, src: &[u8]) -> b
         events.append(&mut taken);
         match advance(n, now) {
             Going::More(r) => now = r,
+            Going::Includes(_, _, _, _) => return false,
             Going::Over(x, q, j) => {
                 let mut last = q.trace;
                 if machine & (last.len() > 1) {
@@ -1778,6 +1779,7 @@ fn same_through_binding(root: eval::eval_ir::Root, fuel: u64, n: u64, src: &[u8]
     loop {
         match advance_to(n, now, &mut obs) {
             Going::More(r) => now = r,
+            Going::Includes(_, _, _, _) => return false,
             Going::Over(x, q, j) => {
                 let mut one_at_a_time = true;
                 for s in &obs.sizes {
@@ -1816,6 +1818,105 @@ fn hands_each_event_on() -> u8
                 for n in &[1u64, 2, 7, 1000000] {
                     if !expect_that_pure!(log, same_through_binding(*root, 500, *n, src), eq(true)) {
                         log.note(b"program", &quoted(src));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
+/// The text of file `name` among `files`.
+fn file_named<'a>(files: &[(&[u8], &'a [u8])], name: &[u8]) -> Option<&'a [u8]> {
+    for (n, t) in files {
+        if lexer::scan::same(n, name) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// A program begun to load (#2355), run by evaluator `root` `n` moves at a time, each `include("path")`
+/// it stops before served from `files`: the file run as a program of its own in the process, then the
+/// includer resumed with its last value. The ending and every event, in order; `None` for a file not
+/// among `files`, or a source that doesn't parse.
+#[partial]
+fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files: &[(&[u8], &[u8])]) -> Option<(crate::run::Ended, Vec<Event>)> {
+    use crate::run::{advance, begin_program_loading, resume, take_trace, Ended, Going};
+    let mut events: Vec<Event> = Vec::new();
+    let mut outer: Vec<crate::run::Running> = Vec::new();
+    let mut now = begin_program_loading(root, fuel, parse_top(main)?, eval::process::start());
+    loop {
+        let mut taken = take_trace(&mut now);
+        events.append(&mut taken);
+        match advance(n, now) {
+            Going::More(r) => now = r,
+            Going::Includes(path, _, r, p) => {
+                let top = parse_top(file_named(files, &path)?)?;
+                outer.push(r);
+                now = begin_program_loading(root, fuel, top, p);
+            }
+            Going::Over(x, q, _) => {
+                let mut q = q;
+                let mut last: Vec<Event> = Vec::new();
+                core::mem::swap(&mut last, &mut q.trace);
+                events.append(&mut last);
+                match x {
+                    Ended::Ran(Outcome::Ok(v)) => match outer.pop() {
+                        Some(r) => now = resume(r, v, q),
+                        None => return Some((Ended::Ran(Outcome::Ok(v)), events)),
+                    },
+                    other => return Some((other, events)),
+                }
+            }
+        }
+    }
+}
+
+/// Whether a program whose `include`s are served from `files` does what `inlined` does, the files' text
+/// in place of each `include` (#2355): the same ending and the same events, in order.
+#[partial]
+fn loads_as_inlined(root: eval::eval_ir::Root, n: u64, main: &[u8], files: &[(&[u8], &[u8])], inlined: &[u8]) -> bool {
+    let Some(whole) = parse_top(inlined) else {
+        return false
+    };
+    let (ended, p, _) = crate::run::run_program_at(500, whole);
+    match run_loading(root, 500, n, main, files) {
+        Some((x, events)) => (x == ended) & (events == p.trace),
+        None => false,
+    }
+}
+
+/// `include("path")` at top level runs the file's statements in the module that includes it (#2355), as if
+/// its text stood there: in Main, in a module's body, nested, a file that throws, and none in a
+/// `baremodule`, which has no `include` (the statement runs as any other).
+#[test]
+#[partial]
+fn includes_run_as_inlined() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let files: [(&[u8], &[u8]); 4] = [
+            (b"a.jl", b"y = 2\nprintln(\"in a\")\n"),
+            (b"b.jl", b"z = 5\ng() = z + 1\n"),
+            (b"c.jl", b"println(\"c\")\ninclude(\"a.jl\")\nw = y + 1\n"),
+            (b"bad.jl", b"println(\"bad\")\nq + 1\nprintln(\"never\")\n"),
+        ];
+        let cases: [(&[u8], &[u8]); 6] = [
+            (b"x = 1\ninclude(\"a.jl\")\nprintln(x + y)\n", b"x = 1\ny = 2\nprintln(\"in a\")\nprintln(x + y)\n"),
+            (b"module M\ninclude(\"b.jl\")\nend\nprintln(M.g())\n", b"module M\nz = 5\ng() = z + 1\nend\nprintln(M.g())\n"),
+            (b"include(\"c.jl\")\nprintln(w)\n", b"println(\"c\")\ny = 2\nprintln(\"in a\")\nw = y + 1\nprintln(w)\n"),
+            (b"println(0)\ninclude(\"bad.jl\")\nprintln(9)\n", b"println(0)\nprintln(\"bad\")\nq + 1\nprintln(\"never\")\nprintln(9)\n"),
+            (b"include(\"a.jl\"); include(\"a.jl\")\n", b"y = 2; println(\"in a\"); y = 2; println(\"in a\")\n"),
+            (b"baremodule B\ninclude(\"a.jl\")\nend\n", b"baremodule B\ninclude(\"a.jl\")\nend\n"),
+        ];
+        let roots = [eval::eval_ir::Root::Machine, eval::eval_ir::Root::Recursion];
+        for (main, inlined) in &cases {
+            for root in &roots {
+                for n in &[1u64, 7, 1000000] {
+                    if !expect_that_pure!(log, loads_as_inlined(*root, *n, main, &files, inlined), eq(true)) {
+                        log.note(b"program", &quoted(main));
                     }
                 }
             }
