@@ -101,6 +101,7 @@ What `eval` claims, and how each claim stands (#369; the format is `tools/typesc
 | `eval.binding-collect` | through the collecting binding (`Vec<Event>`), the recursion is today's: `run_from` and `eval_ir_in` give the same result and process, their trace the events heard (`hear_all-append`) | proved: `eval_ir_in` | `eval.binding` |
 | `eval.binding-agree` | through any binding, both evaluators hear the same events in order: whatever a binding keeps of them, the machine's run gives what the recursion's does (`s_eval_ir_in-heard`) | proved: `s_eval_ir_in-heard` | `eval.machine` |
 | `eval.machine-start` | `start_state` is a run's first state (`spec.start_at`), as the machine's roots use it | proved: `start_state` | `eval.machine` |
+| `eval.backtrace` | `backtrace` is a machine state's waiting calls as data (`spec.backtrace`, #2899): each caller's call (the statement before the one it goes on at), outermost first, then the running activation's statement; from the state a throw moves from, the uncaught exception's waiting calls | proved: `backtrace` | `eval.machine` |
 | `eval.machine-room` | `room` is the room for waiting callers, `spec.depth` | proved: `room` | `eval.machine` |
 | `eval.machine-eval_ir` | `s_eval_ir` is the spec's: `eval_ir`'s root on the machine, which is `eval_ir` (`s_eval_ir-flat`) | proved: `s_eval_ir` | `eval.machine` |
 | `eval.machine-eval_ir_in` | `s_eval_ir_in` is the spec's: `eval_ir_in`'s root on the machine | proved: `s_eval_ir_in` | `eval.machine` |
