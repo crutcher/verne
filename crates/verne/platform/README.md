@@ -31,6 +31,9 @@ The entries bound:
 | Entry | Signature | Reply | Why |
 |---|---|---|---|
 | `jl_get_UNAME` | `ccall(:jl_get_UNAME, Any, ())` | `:Linux` | Base's first foreign call (`Base.jl:24`, `Sys.KERNEL`); the entry that proves the path end to end |
+| `jl_get_ARCH` | `ccall(:jl_get_ARCH, Any, ())` | `:x86_64` | `Sys.ARCH` (`sysinfo.jl:92`) |
+| `jl_getpagesize` | `ccall(:jl_getpagesize, Clong, ())` | `4096` | `Sys.PAGESIZE` (`sysinfo.jl:176`); `Clong` is `Int64` on the reference platform |
+| `jl_SC_CLK_TCK` | `ccall(:jl_SC_CLK_TCK, Clong, ())` | `100` | `Sys.SC_CLK_TCK` (`sysinfo.jl:173`) |
 
 ## Adding an entry
 
@@ -39,13 +42,15 @@ The entries bound:
    An entry that takes or gives a raw pointer waits for the pointer model (#2486); one that calls back
    into Julia, for `Reenter` (#2484).
 2. **Spec it** in `specs/Lib.antt`: a function `Request → Reply` for its reply, its signature checked
-   (`nullary` for a `ccall` of no arguments; add a checker beside it for others), a `Refused signature`
-   otherwise. Add its name to `binds` and a branch to `named`. The binding doesn't see the process (ADR 0010,
+   (`constant t v` for a `ccall` of no arguments that returns a constant; `nullary` for other such calls;
+   add a checker beside it for others), a `Refused signature` otherwise. Add a branch for its name to
+   `entry`, the table (`binds` and `named` read it). The binding doesn't see the process (ADR 0010,
    case 0003): what an entry reads comes in the request. An entry that keeps state of its own (an errno, a
    flag) gives `Kept` that field and changes `answer` from `(reply q, s)` to its own; `RefusalKeeps` must
    still hold.
 3. **Code it** in `src/lib.rt` with the spec as its contract, and a branch in `reply`.
-4. **Prove** the laws again: `proofs/Impls.antt`'s `reference-unbound` follows `named`'s branches.
+4. **Prove** the laws again: `proofs/Impls.antt`'s `reference-unbound` holds for any table, so a new entry
+   needs nothing there unless it keeps state.
 5. **Test it** in `src/tests.rt` against rc1's answer (the probe's output in the test's comment), and its
    refusal for a wrong signature. A constant of the reference platform is Profile class (ADR 0008).
 6. **Add a row** to the table above, and, once a program reaches it, a conformance program under
