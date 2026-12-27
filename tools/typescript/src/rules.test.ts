@@ -36,11 +36,11 @@ test("a refused program names the issues that would lift it", () => {
   expect(slugs(entries().filter((e) => e.refused?.liftedBy.length === 0))).toEqual([]);
 });
 
-test("where Verne is right and rc1 isn't, a case in variants/ and known_differences.txt say so", () => {
+test("where Verne is right and rc2 isn't, a case in variants/ and known_differences.txt say so", () => {
   const known = read(`${RUN}/known_differences.txt`).split("\n");
   for (const e of entries().filter((e) => !e.refused)) {
     const line = known.find((l) => l.startsWith(`${RUN}/rule_${e.slug}.jl `));
-    if (e.rc1 === undefined) expect([e.slug, e.variant, line]).toEqual([e.slug, undefined, undefined]);
+    if (e.rc2 === undefined) expect([e.slug, e.variant, line]).toEqual([e.slug, undefined, undefined]);
     else {
       expect([e.slug, cases().find((c) => c.n === e.variant)?.issue]).toEqual([e.slug, e.issue]);
       expect(line).toContain(`case ${e.variant}`);
@@ -48,9 +48,9 @@ test("where Verne is right and rc1 isn't, a case in variants/ and known_differen
   }
 });
 
-test("the expected output, which rc1 wrote, is the table's answer of rc1", () => {
+test("the expected output, which rc2 wrote, is the table's answer of rc2", () => {
   for (const e of entries().filter((e) => !e.refused)) {
-    expect([e.slug, read(`${RUN}/rule_${e.slug}.out`)]).toEqual([e.slug, `ok\n${expected(e, "rc1")}\n`]);
+    expect([e.slug, read(`${RUN}/rule_${e.slug}.out`)]).toEqual([e.slug, `ok\n${expected(e, "rc2")}\n`]);
   }
 });
 

@@ -17,7 +17,7 @@ println((Tuple{U,U,U} <: R, x isa Tuple{U,U,U}, x isa R))
 ```
 
 A type is a set of values, and `<:` asks for a subset
-([types](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/devdocs/types.md#L22)). Here `x` is in the left type and not in the right one. Julia stops
+([types](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/devdocs/types.md#L22)). Here `x` is in the left type and not in the right one. Julia stops
 going through the combinations too early.
 
 **The element type of an empty broadcast is a guess of the compiler.**
@@ -29,8 +29,8 @@ println(eltype(typeof.(Int[])))
 ```
 
 Without an element to look at, Julia takes the type that inference expects
-([empty](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/base/broadcast.jl#L961)). Its documentation says that such a guess can change at any time
-([`promote_op`](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/base/promotion.jl#L537)). With `--compile=min`, the same Julia prints
+([empty](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/broadcast.jl#L961)). Its documentation says that such a guess can change at any time
+([`promote_op`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/promotion.jl#L537)). With `--compile=min`, the same Julia prints
 `Core.TypeEgal{Int64}`.
 
 **A type parameter can be without a value in its own method.**
@@ -44,7 +44,7 @@ println((f(()), f((1,))))
 
 `()` matches the signature, but has no element that says what `T` is. The method runs all the same, and reading
 `T` throws an `UndefVarError`. Base has a method that counts on it, and a comment that says so
-([`reduce_empty_iter`](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/base/reduce.jl#L385)).
+([`reduce_empty_iter`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/reduce.jl#L385)).
 
 **`f(::DataType)` wins over `f(::Type{T}) where {T}`, but not when `T` has a bound.**
 *promised* · Exact · Verne refuses it so far ([#1503](https://github.com/crutcher/verne/issues/1503))
@@ -59,7 +59,7 @@ println((f(Float64), f(Int)))
 
 `Float64` fits the first two methods, and `Int` fits all three. The method for any type also takes types such as
 `Vector`, which aren't a `DataType`. Julia's tests fix both halves
-([specificity](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/test/specificity.jl#L332)).
+([specificity](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/test/specificity.jl#L332)).
 
 **`F{0,Int,String}` gives each argument to its own parameter.**
 *a bug* · [#3043](https://github.com/crutcher/verne/issues/3043) · Exact · Verne refuses it so far ([#2474](https://github.com/crutcher/verne/issues/2474))
@@ -71,5 +71,5 @@ println(F{0,Int,String})
 ```
 
 The arguments are put in one after the other, each for the outermost parameter
-([application](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/types.md#L1126)). `NTuple{0,T}` is `Tuple{}`, so Julia drops `T` as unused.
+([application](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/types.md#L1126)). `NTuple{0,T}` is `Tuple{}`, so Julia drops `T` as unused.
 `Int` then lands in `U`, and `String` is lost without an error. Every version since 1.10 does that.

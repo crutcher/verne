@@ -14,7 +14,7 @@ println(f(1) < f(2) < 3)
 ```
 
 The manual calls the order undefined, and promises only that the middle one is evaluated once
-([chained comparisons](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/mathematical-operations.md#L385)). 1.14 goes from left to right,
+([chained comparisons](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/mathematical-operations.md#L385)). 1.14 goes from left to right,
 and so does Verne. 1.13 printed `2 1 true`. Where the order matters, use `&&`.
 
 **In `a.f(...)`, `a.f` is read before the value of a keyword is evaluated.**
@@ -27,7 +27,7 @@ println(a.f(10; base=(a = (f=repr,); 2)))
 ```
 
 1.13 read `a.f` last, called `repr`, and threw an error. A test of Julia's fixes the order of the arguments,
-from left to right ([keywords](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/test/keywordargs.jl#L321)). We found neither a test nor a sentence about
+from left to right ([keywords](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/test/keywordargs.jl#L328)). We found neither a test nor a sentence about
 the function in front of them, so this can change again.
 
 **`v[i] += y` works out the index once, before `y`.**
@@ -43,7 +43,7 @@ println(v)
 
 So it reads and writes the same element, even when `y` changes what the index is made of. 1.13 read `a.i`
 twice: it took the old value from `v[1]`, stored the new one in `v[2]`, and printed `[0, 1]`. A test of 1.14's
-lowering asks for one evaluation ([indices](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/JuliaLowering/test/assignments.jl#L375)).
+lowering asks for one evaluation ([indices](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/JuliaLowering/test/assignments.jl#L375)).
 
 **`x, y = 1, f()` calls `f` before it assigns `x`.**
 *promised* · Exact · Verne agrees
@@ -57,9 +57,9 @@ println((x, y))
 ```
 
 The value on the right is complete before it's taken apart
-([destructuring](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/functions.md#L394)), so `f` sees the old `x`. 1.13 assigned `x` first and
+([destructuring](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/functions.md#L394)), so `f` sees the old `x`. 1.13 assigned `x` first and
 printed `(1, 1)`. A test holds the new order, and says that the older lowering fails it
-([side effects](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/JuliaLowering/test/destructuring.jl#L174)).
+([side effects](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/JuliaLowering/test/destructuring.jl#L174)).
 
 **`a[i] = v` evaluates `v` first, then `a`, then `i`.**
 *promised* · Exact · Verne refuses it so far ([#2061](https://github.com/crutcher/verne/issues/2061))
@@ -74,4 +74,4 @@ println(v)
 
 The right-hand side comes first, and then the target from left to right. Every version since 1.10 does it.
 A test of 1.14's lowering fixes it, for a chain of assignments
-([order](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/JuliaLowering/test/assignments.jl#L187)).
+([order](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/JuliaLowering/test/assignments.jl#L187)).
