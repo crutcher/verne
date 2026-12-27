@@ -10,7 +10,7 @@ shows it, and the place that the rule comes from. The verdict says how far you c
 | *promised* | Its documentation or its tests say so. | The same. |
 | *free* | Its documentation leaves the answer open, and says so. | One of the answers that Julia may give ([ADR 0008](../../adr/0008-fidelity-contract/README.md)). |
 | *a bug* | It breaks a promise. The entry has the number of our issue. | What is right ([ADR 0001](../../adr/0001-fix-proven-julia-bugs/README.md)). |
-| *open* | Nothing we found settles it, or two sources disagree. | The same as 1.14.0-rc1. |
+| *open* | Nothing we found settles it, or two sources disagree. | The same as 1.14.0-rc2. |
 
 The last line of a program is a comment with the right answer, and the answer of a Julia that gives another.
 Without a second answer, 1.14.0-rc1 and 1.14.0-rc2 print the first one. 1.13 stands for 1.13.5, and "every version
