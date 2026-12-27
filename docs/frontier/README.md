@@ -88,7 +88,7 @@ Next is a gap that is already open:
 | [07](rfcs/07-staged-top-level.md) | A staged top level: expansion is evaluation, names carry scope layers | `Name` now; staging before M11 | an abbreviation | a sweep of the largest specs after closures and modules |
 | [08](rfcs/08-fidelity-charter.md) | What "the same as Julia" means: fidelity contract, numerics as Julia source, version as data | before `sum` (M8); #793 now | a document, a harness flag, #793 rewritten | re-specifying reductions and math; an archaeology project per release |
 | [09](rfcs/09-foreign-surface-and-text.md) | The foreign surface: a ledger, Julia's `Char`, one Unicode crate, a regex subset | `Char` recorded in #744 now, binding at M8; the Unicode crate before #744's layer 3; the ledger when #101 starts | near zero | a `Value` change under every printer |
-| [10](rfcs/10-performance-runway.md) | A performance runway that keeps the contracts | stage 0 now | a short stack of PRs | — (the rules matter more than the speed) |
+| [10](rfcs/10-performance-runway.md) | The definition is the compiler: fast code made from it and checked (second version) | the lemma now; the rest after the machine is the default | one file of proofs | a second description of Julia inside a compiler |
 | [11](rfcs/11-proofs-about-programs.md) | Proofs about Julia programs, and the specs as a published semantics | after 04 | a demonstrator | the horizon drifts out of reach as the gap widens |
 
 ### Order
@@ -113,7 +113,7 @@ graph LR
 | **Before M8's first layer** | RFC 01; RFC 02; RFC 03; RFC 05's `Apply`; RFC 06's refusal stage; RFC 08's profile (before `sum` exists) |
 | **Before M9/M10** | RFC 05's algorithmic spec and `Verdict` everywhere; RFC 08's drift harness |
 | **Before M11/M12** | RFC 07's staged top level; RFC 06 stage 1 |
-| **Horizon** | RFC 11; RFC 06 stage 2 (`Compiler/` interpreted); RFC 10 stages 3–5; RFC 09's ledger (when #101 starts) and regex |
+| **Horizon** | RFC 11; RFC 06 stage 2 (`Compiler/` interpreted); RFC 10 from its step 4 on; RFC 09's ledger (when #101 starts) and regex |
 
 ## Quick fixes, ready to be issues today
 
