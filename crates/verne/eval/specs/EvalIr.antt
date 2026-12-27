@@ -16,6 +16,8 @@ from std.Option use Option, some, none
 from Rattle.base.specs use fn_bare, fn_qualified
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.base.specs use Value, ref, bool, symbol, module_v, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
+from Rattle.base.specs use exception_kind
+from Rattle.base.types use values-ExceptionKind as ExceptionKind, Unsupported, Exhausted, StackOverflowError
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 use Rattle.semantics.specs as lim
@@ -62,12 +64,23 @@ use Rattle.eval.specs.Construct as cs
 
 -- ---- The machine
 
--- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; and
--- the static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level.
+-- An open handler (RFC 02; napes's `Handler` on `rfc02/next`): the statement its catch block starts at, and the
+-- world at its `enter`, which a catch goes back to.
+pub record Handler : Type 0 where
+  pub target : ℕ
+  pub world : ℕ
+
+-- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; the
+-- static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level; the
+-- handlers open in it, the innermost last (RFC 02); and the exceptions its catch blocks are handling, the
+-- newest last (#1637). A callee starts with neither: a handler is its activation's own, and what a catch
+-- block handles is only the frame's that caught it (`the_exception` reads the newest).
 pub record Frame : Type 0 where
   pub slots : List (Option Value)
   pub values : List (Option Value)
   pub statics : List Value
+  pub handlers : List Handler
+  pub excs : List Exception
 
 pub record Machine : Type 0 where
   pub frame : Frame
@@ -79,21 +92,21 @@ pub record Machine : Type 0 where
 abbrev pub entry : CodeInfo → Process → Machine
 entry ci p =
   record { frame = record { slots = replicate (length (CodeInfo.slotnames ci)) none;
-                            values = replicate (length (CodeInfo.code ci)) none; statics = [] };
+                            values = replicate (length (CodeInfo.code ci)) none; statics = []; handlers = []; excs = [] };
            process = p; world = pr.Defs.world (Process.defs p) }
 
 -- Slot `s` (from 1) set to `x` (none makes it undefined).
 abbrev pub put_slot : ℕ → Option Value → Machine → Machine
 put_slot s x m =
   record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m);
-             statics = Frame.statics (Machine.frame m) };
+             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m) };
            process = Machine.process m; world = Machine.world m }
 
 -- Statement `i`'s value (from 1).
 abbrev pub put_value : ℕ → Value → Machine → Machine
 put_value i v m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v);
-             statics = Frame.statics (Machine.frame m) };
+             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m) };
            process = Machine.process m; world = Machine.world m }
 
 abbrev pub with_process : Process → Machine → Machine
@@ -112,6 +125,63 @@ machine_process = record {
 -- The frame moved to world `w` (`latestworld`, #654).
 abbrev pub with_world : ℕ → Machine → Machine
 with_world w m = record { frame = Machine.frame m; process = Machine.process m; world = w }
+
+-- ---- Catching (RFC 02, #1637): the one place that decides whether an activation catches, for both evaluators
+--
+-- Every source of an exception goes through `catch_in`: a step's own, a callee's that comes back to its caller,
+-- the depth limit and a foreign call's answer. It goes by the exception's kind (`exception_kind`), so a new
+-- exception of a kind a program may catch is caught with no change here. The laws are `lemmas/Laws.antt`.
+
+-- The open handlers, and the exceptions being handled, of the running activation.
+abbrev pub handlers : Machine → List Handler
+handlers m = Frame.handlers (Machine.frame m)
+
+abbrev pub excs : Machine → List Exception
+excs m = Frame.excs (Machine.frame m)
+
+-- A list's last element, and the rest (napes's `top` and `rest`).
+abbrev pub top : {A : Type 0} → List A → Option A
+top l = get_elem? l (length l - 1)
+
+abbrev pub rest : {A : Type 0} → List A → List A
+rest l = take (length l - 1) l
+
+-- The frame with its handlers `hs` and the exceptions being handled `ys`.
+abbrev pub with_handling : List Handler → List Exception → Machine → Machine
+with_handling hs ys m =
+  record { frame = record { slots = Frame.slots (Machine.frame m); values = Frame.values (Machine.frame m);
+             statics = Frame.statics (Machine.frame m); handlers = hs; excs = ys };
+           process = Machine.process m; world = Machine.world m }
+
+-- Whether a program may catch an exception of kind `k`: never a refusal (a construct or foreign call Verne
+-- doesn't support, `Unsupported`), running out of fuel (`Exhausted`), or the call-depth limit
+-- (`StackOverflowError`, #2240: the maintainer's answer). Those are limits of the evaluator, not of the
+-- program, so a finished program's answer never depends on where they fall; the run ends with them, as it
+-- did before handlers.
+abbrev pub catches_kind : ExceptionKind → Bool
+catches_kind Unsupported = false
+catches_kind Exhausted = false
+catches_kind StackOverflowError = false
+catches_kind other = true
+
+abbrev pub catchable : Exception → Bool
+catchable y = catches_kind (exception_kind y)
+
+-- The machine at the catch block of handler `h`, the innermost, which is closed: `y` is the newest exception
+-- being handled, and the world is the handler's.
+abbrev pub handling : Handler → Exception → Machine → Machine
+handling h y m = with_world (Handler.world h) (with_handling (rest (handlers m)) (excs m ++ (y ∷ [])) m)
+
+-- What the running activation does with `y`: goes on at its innermost handler's catch block (the statement
+-- given), or leaves the activation with `y`, the machine as it was: when `y` may not be caught, or no handler
+-- is open.
+abbrev pub catch_in : Exception → MS Machine ℕ
+catch_in y m = cond (catchable y)
+  (elim (top (handlers m)) [
+    | none ↦ (stop y, m)
+    | some h ↦ (done (Handler.target h), handling h y m)
+  ])
+  (stop y, m)
 
 -- ---- Operands
 
@@ -253,7 +323,7 @@ inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? st
 abbrev pub call_entry : CodeInfo → List Value → Machine → Machine
 call_entry body vals m = record {
   frame = record { slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
-                   values = replicate (length (CodeInfo.code body)) none; statics = [] };
+                   values = replicate (length (CodeInfo.code body)) none; statics = []; handlers = []; excs = [] };
   process = Machine.process m; world = Machine.world m }
 
 -- What the callee's run gives the caller: its value or exception, its process, and the binding's state.
@@ -294,11 +364,11 @@ abbrev pub entry_frame : CodeInfo → List Value → Frame
 entry_frame body vals = record {
   slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
   values = replicate (length (CodeInfo.code body)) none;
-  statics = [] }
+  statics = []; handlers = []; excs = [] }
 
 -- A frame with the static parameters' values `vs` (#1236, layer 4b).
 abbrev pub with_statics : List Value → Frame → Frame
-with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs }
+with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs; handlers = Frame.handlers fr; excs = Frame.excs fr }
 
 -- The static parameters entry `e` runs with, for a call of type `ct` in world `w` (#1236, layer 4b):
 -- dispatch's values (`static_params`, outermost first, as the signature's `UnionAll`s bind them), each
