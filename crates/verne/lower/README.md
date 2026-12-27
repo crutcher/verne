@@ -799,6 +799,10 @@ decision, if it is kept, or else to the gaps, with its issue.
   opens to itself, is no marker, and run in Main (`Process.current` 0: neither in a user module nor in Base's own source, #2065) runs as before (`run_one-main`), so the M4
   agreement (`proofs/Front.antt`) holds for the statements it covers. The conformance programs
   `module_block.jl` and `module_globals.jl` agree with Julia 1.14.
+- **`export` and `public`** (#2354, layer 1): a statement that is `export` or `public` over names
+  (`rn.public_of`) is a marker too, `publish`, done by eval's `declare_public` in the current module. In a
+  function's body it is validation's `this syntax is only allowed at top level`, as `using` and `import`
+  are (`sc.top_form`); below the top level elsewhere (`begin export a end`) it is refused for now.
 - **Forms only the top level allows** (#2353): desugaring makes a `module` or `baremodule` block
   `module_block`, its body unread. As the statement itself it is at top level (`top_module`: no error;
   `run` opens it, #2353's layers 3 and 4). Below that, in a function's body, it, a
