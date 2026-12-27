@@ -1,18 +1,21 @@
 // Sets of files, with both lowerers: the definition answers first, then Julia 1.14.0-rc2 with --depwarn=error.
 //
-//   WORK=DIR bun loading.ts predict|compare loading|files
+//   WORK=DIR bun loading.ts predict|compare loading|files|issue
 //
-// `loading` is the 3,700 programs of programs.ts, `files` the 1,000 of files.ts, where a file stops half way inside a `try`.
+// `loading` is the 3,700 programs of programs.ts, `files` the 1,000 of files.ts, where a file stops half way inside a `try`. `issue` is the one of crutcher/verne#3087.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { COUNT, program } from "./files";
-import programs, { render } from "./programs";
+import { attempt, COUNT, program } from "./files";
+import programs, { expr, fail, load, put, render, type Program } from "./programs";
 import { antt, julia, writeProject } from "./project";
 
 const [phase, set] = Bun.argv.slice(2);
 const cores = Number(process.env.CORES ?? 8), work = join(process.env.WORK!, set);
-const drawn = set === "loading" ? programs : set === "files" ? Array.from({ length: COUNT }, (_, i) => program(i)) : undefined;
-if (!drawn) throw Error("loading or files");
+const exists = (k: number) => expr(`println(Int(isdefined(@__MODULE__, :${k === 11 ? "X" : "Y"})))`, `has 0 ${k}`);
+const both = [exists(11), exists(12)];
+const issue: Program = { family: "issue", root: [attempt([load()], both), ...both], files: { "part.jl": [put(1, 11), expr("Y = 2", "define 12 (cell 2)"), fail] } };
+const drawn = set === "issue" ? [issue] : set === "loading" ? programs : set === "files" ? Array.from({ length: COUNT }, (_, i) => program(i)) : undefined;
+if (!drawn) throw Error("loading, files or issue");
 const cases = drawn.map(p => ({ ...render(p), family: p.family }));
 const signature = (c: (typeof cases)[number]) => JSON.stringify(Object.entries(c.files).sort());
 
@@ -32,7 +35,7 @@ const header = `from Prim.Native.Nat use ℕ
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from julia.Loading use
-    alias, at, base, block, capture, cell, define, evaluate, evaluator, fail, has, into, invoke, link, load, macro, method, nil, num, say, scope, see, top, unit${set === "files" ? ", attempt" : ""}
+    alias, at, base, block, capture, cell, define, evaluate, evaluator, fail, has, into, invoke, link, load, macro, method, nil, num, say, scope, see, top, unit, attempt
 from naming.Files use seq, test
 
 results : List (List ℕ)

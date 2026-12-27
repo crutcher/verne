@@ -45,6 +45,10 @@ mutual
     fail : Form
     at : ℕ → ℕ → Form → Form
     builtin : Form
+    attempt : Forms → Forms → Form  -- `try`, `catch`. The scanner makes it `enter`, the first, `leave`, the second, `done`
+    enter : Form
+    leave : Form
+    done : Form
   pub data Forms : Type 0 where
     nil : Forms
     more : Form → Forms → Forms
@@ -85,6 +89,7 @@ pub record State : Type 0 where
   pub julia : S.State  -- its events are the definitions
   pub view : ℕ  -- the world that the code has now
   pub table : List Form  -- the code of functions and macros. The value of their name is a place in this list
+  pub tries : List ℕ  -- the world that each `try` around the code was entered in, the innermost first
   pub opened : List ℕ  -- modules whose `end` hasn't come
   pub waiting : List ℕ  -- finished ones, in that order, whose `__init__` hasn't run
   pub output : List ℕ
@@ -93,13 +98,15 @@ pub record State : Type 0 where
 abbrev pub root : Ctx → Form → Job
 root c e = scan true [ (c, e) ] []
 
--- What a job does, besides changing names. An error discards all pending work. A step budget that ends keeps it.
+-- What a job does, besides changing names. An error goes to the innermost `try`, and discards all pending work if there is none. A step budget that ends keeps it.
 pub data Move : Type 0 where
   push : Jobs → Move
   switch : ℕ → Jobs → Move
   learn : List Form → Jobs → Move  -- new code, and the latest world
   enqueue : List ℕ → List ℕ → Jobs → Move
   print : ℕ → Move
+  try-enter : Move
+  try-leave : Move
   halt : ℕ → Move
 
 -- ---- Names
@@ -177,13 +184,45 @@ new_module fs c std k es = do
 
 -- ---- Running
 
+-- An error drops what is pending, also the rest of the files being loaded, up to the `leave` of the innermost `try`: its handler is next. The
+-- pending `done` of a `try` whose handler is running is passed over.
+unfoldable pub handler : ℕ → Jobs → Option Jobs
+handler n [] = none
+handler n (act c e ∷ js) = passed n e js (handler n js) (handler (suc n) js) (elim n [ zero ↦ none | suc k ↦ handler k js ])
+  where
+    passed : ℕ → Form → Jobs → Option Jobs → Option Jobs → Option Jobs → Option Jobs
+    passed n enter js here_ deeper out = deeper
+    passed n leave js here_ deeper out = cond (eqb n 0) (some js) here_
+    passed n done js here_ deeper out = cond (eqb n 0) here_ out
+    passed n e js here_ deeper out = here_
+handler n (j ∷ js) = handler n js
+
+-- without an error: what comes after the handler
+unfoldable pub after : ℕ → Jobs → Jobs
+after n [] = []
+after n (act c e ∷ js) = passed n e js (after n js) (after (suc n) js) (elim n [ zero ↦ [] | suc k ↦ after k js ])
+  where
+    passed : ℕ → Form → Jobs → Jobs → Jobs → Jobs → Jobs
+    passed n enter js here_ deeper out = deeper
+    passed n done js here_ deeper out = cond (eqb n 0) js out
+    passed n e js here_ deeper out = here_
+after n (j ∷ js) = after n js
+
+unfoldable pub failed : State → ℕ → State
+failed s n = elim (cond (eqb n 4) none (handler 0 s.todo)) [
+    some js ↦ elim s.tries [ w ∷ ws ↦ record s { todo = js; view = w; tries = ws } | [] ↦ record s { todo = []; error = 4 } ]
+  | none ↦ record s { todo = []; error = n }
+  ]
+
 unfoldable pub apply : State → Move → State
+apply s try-enter = record s { tries = s.view ∷ s.tries }
+apply s try-leave = record s { todo = after 0 s.todo; tries = elim s.tries [ w ∷ ws ↦ ws | [] ↦ [] ] }
 apply s (push js) = record s { todo = js ++ s.todo }
 apply s (switch w js) = record s { view = w; todo = js ++ s.todo }
 apply s (learn fs js) = record s { table = s.table ++ fs; view = len s.julia.defs.events; todo = js ++ s.todo }
 apply s (enqueue os ms js) = record s { opened = os; waiting = ms; todo = js ++ s.todo }
 apply s (print n) = record s { output = n ∷ s.output }
-apply s (halt n) = record s { todo = []; error = n }
+apply s (halt n) = failed s n
 
 abbrev pub code : Ctx → Forms → Jobs
 code c es = map (inner c) (many es)
@@ -254,6 +293,9 @@ execute h fs w c (evaluate k a e) = do f ← read_form fs w c.1 k; give (eval-in
 execute h fs w c (at k a e) = do m ← target w c.0 c.1 a; give (eval-in c e fresh (some (evaluator m)))
 execute h fs w c (top es) = give (push [ fresh, root (c.0, c.1, c.2, 0, c.4) (top es), fresh ])
 execute h fs w c fail = give (halt 2)
+execute h fs w c enter = give try-enter
+execute h fs w c leave = give try-leave
+execute h fs w c done = give (push [])
 execute h fs w c (num n) = give (push [])
 execute h fs w c f = give (halt 4)
 
@@ -281,6 +323,8 @@ lower h fs live view r c (capture k) xs acc = do
   f ← read_form fs (cond h.flisp live view) c.1 k
   give (elim f [ some g ↦ elim g [ num n ↦ push [ scan r ((c, say n) ∷ xs) acc ] | _ ↦ halt 4 ] | none ↦ halt 4 ])
 lower h fs live view r c (block es) xs acc = give (push [ scan false (batch c es ++ xs) acc ])
+lower h fs live view r c (attempt es hs) xs acc = give (push [
+    scan false ((c, enter) ∷ (batch c es ++ ((c, leave) ∷ (batch c hs ++ ((c, done) ∷ xs))))) acc ])
 lower h fs live view r c (scope n es) xs acc = give (push [ scan false (batch (c.0, c.1, c.2, cond (eqb n 0) c.3 n, c.4) es ++ xs) acc ])
 lower h fs live view r c (at k a e) xs acc = do
   f ← read_form fs (cond h.flisp live view) c.1 k
@@ -383,5 +427,5 @@ begin es = record {
         exports BASE (name 5) ∷ uses 3 BASE ∷ means 3 (name 1) (constant (some (code_value 1))) ∷ means 3 (name 2) (constant (some (code_value 2))) ∷ [];
     };
   };
-  view = 11; table = builtin ∷ into 3 ∷ evaluator 3 ∷ []; opened = []; waiting = []; output = []; error = 0;
+  view = 11; table = builtin ∷ into 3 ∷ evaluator 3 ∷ []; tries = []; opened = []; waiting = []; output = []; error = 0;
 }
