@@ -140,7 +140,7 @@ export function generators(): Generator[] {
     {
       gen: "tools/typescript/src/prelude.ts",
       command: ["bun", "tools/typescript/src/prelude.ts"],
-      outputs: ["crates/verne/lower/src/prelude_text.rt"],
+      outputs: ["crates/verne/lower/src/prelude_text.rt", "crates/verne/cli/src/prelude_pins.rt"],
       needs: null,
     },
     {

@@ -596,7 +596,8 @@ functions, where a program may add only #2064's. They run in Base (module 1, `Pr
 statement binds (a helper such as `_findfirst_rec`) is Base's own (`Process.base_globals`), and each
 statement's code and bodies are made Base's as they lower (`rn.home`, by `homes::home_ci`, as a user
 module's are: `Main.iterate` becomes `Base.iterate`, so a program's own `iterate` in Main never stands
-for Base's). At the end (`seal`) Base is sealed at the current world (`pr.seal_base`): the entries before
+for Base's), and their sites are moved past every program's (`homes::BASE_TEXT`, #2911), so that a report
+knows a method of Base's source from the program's. At the end (`seal`) Base is sealed at the current world (`pr.seal_base`): the entries before
 it are Base's, and what follows runs in Main. A run that binds a name in Main, changes Main's naming
 state, writes anything, or leaves a body that assigns a global or declares anything ends refused,
 `R10000`.
