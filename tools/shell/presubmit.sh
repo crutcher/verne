@@ -422,7 +422,8 @@ bun tools/typescript/src/binary_check.ts || fail "verne's binary differs from Ju
 
 step "Julia's own tests in the expected-pass set still agree, by both evaluators (#2551)"
 # The ratchet: each program of tests/conformance/julia_tests/passing.txt, extracted from the pinned
-# Julia tree (exported from ~/git/julia, or JULIA_SRC, once a worktree), must still be extracted the same
+# Julia tree (exported once a worktree from @julia_src, which Bazel fetches, or from JULIA_SRC's clone when
+# set, #2970), must still be extracted the same
 # and agree with Julia, as `verne FILE` and `verne --machine FILE`; each known difference must still
 # differ. Julia runs only the programs the reuse store hasn't seen.
 bun tools/typescript/src/julia_tests.ts check || fail "a program of Julia's own tests left the expected-pass set (julia_tests.ts check)"
