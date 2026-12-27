@@ -606,6 +606,12 @@ test("a load blocker's issues are its module's line in blockers.tsv, or the near
   expect(["load:Base.Ryu", "load:Base.Ryu.Deep.More", "load:Random", "name:x", "name:x.y"].map((b) => filedIssues(filed, b))).toEqual(["#2354", "#9", "", "#1", ""]);
 });
 
+test("a statement blocker's issues are its own line, else the first `at~` pattern that finds it", () => {
+  const filed = parseBlockers("# a comment\nat:x = 1\t#5\twhy\nat~^primitive type \t#1445\twhy\nat~\\[\t#2060\twhy\nat~=\\s*\\[\t#9\twhy\n");
+  expect(["at:x = 1", "at:primitive type P 8 end", "at:A = [1]", "at:x = 2", "name:[", "load:Base"].map((b) => filedIssues(filed, b))).toEqual(["#5", "#1445", "#2060", "", "", ""]);
+  expect(() => parseBlockers("at~([\t#1\twhy\n")).toThrow("not a pattern");
+});
+
 test("a refused program is blocked by each module it loads that Verne can't", () => {
   const all: Extracted[] = [
     { id: "t.jl:1", path: "t.jl", line: 1, kind: "test", program: "using Random\nusing Base.Ryu\nx", globals: [] },

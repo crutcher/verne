@@ -71,7 +71,8 @@ const cut = (s: string) => {
  * else `at:STATEMENT` (whitespace folded, cut at `BLOCKER_WIDTH`; the line is left out, as programs that
  * share a statement share it at different lines), else `null`. A statement whose first line is only a
  * block's keyword (`let`, `begin`: a julia_tests program's test is one `let` block) names no blocker:
- * what refused is somewhere inside it, which only Verne's frame trace will say (#2899).
+ * what refused is somewhere inside it, which only Verne's frame trace will say (#2899); until then
+ * `julia_tests.ts` narrows it itself (`julia_tests_narrow.ts`).
  */
 export function devBlocker(note: DevNote | undefined): string | null {
   if (note === undefined) return null;
