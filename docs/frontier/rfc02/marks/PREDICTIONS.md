@@ -66,3 +66,33 @@ It says `extensible` for these marks outside the 33. Expected, by the rule and b
 | `chomp` | not false | only for `String` and `SubString{String}` |
 
 And of the marks where the rule says something else, none is false in a way that a program can reach.
+
+# Third prediction: what repairs the 68 false rows
+
+Written before any change to Julia. The repairs: (a) delete the mark; (b) `getfield(T, :name)` for
+`T.name` everywhere, and keep the mark; (c) both together; (d) neither, the row needs something else.
+"Repairs" means that the program gives the right answer, compiled and interpreted. "Without a loss"
+means that inference finds every promised effect by itself, for all argument types of the signature.
+
+| Rows | Which | (a) alone | (b) alone | Mark can go after (b) |
+|---|---|---|---|---|
+| 21 | `ismutable`, `ismutabletype`, `datatype_hashiddenfields`, `isstructtype`, `isprimitivetype`, `isbitstype`, `isdispatchtuple`, `datatype_ismutationfree`, `datatype_isidentityfree`, `isconcretetype`, `isabstracttype`, `supertype(::DataType)`, `typejoin` of three and more (2), `typesplit`, `rewrap_unionall` (2), `isconst` and `isfieldatomic` by name, `ispacked`, `datatype_pointerfree` | no: the lost error comes back, but `ismutable(Circle())` still throws | yes | yes |
+| 28 | the other rows that are false only by `getproperty`: the readers of a layout, `fieldcount`, `fieldtypes`, `typejoin(a, b)`, `issingletontype`, the paddings, the tuple functions, `unwrap_unionall`, `supertype(::UnionAll)` and so on | no | yes | no: a loop, a read through a pointer or an open call is in the way |
+| 2 | `_has_ancestor_typename`, `_compute_eltype` | no | only that part; the assertion still throws | no |
+| 17 | not by `getproperty`: `merge_types`, `typeintersect`, `morespecific`, `fieldoffset`, `getindex(T, vals...)`, `rationalize`, `lessrational`, `init_hamt`, `HAMT`, `KeyValue.set`, `__unsafe_string!` (2), `__safe_setindex!`, `__safe_getindex`, `log_proc1` (2), `hash_bytes` | with a loss, so (d): a weaker mark or another body | no | no |
+
+So (b) repairs 49 of 68, and of these the mark can go in 21. Neither repairs 19.
+
+**Marks that can go, false or not:** about 26 of the 183 marked methods: the 21, and `unsafe_codepoint`,
+`rand_uniform_max_int32`, `fullname`, `pow_body(x, n::Integer)` or its like, one `hash_bytes`.
+`__safe_getindex` can go too, and stays unsafe, since the compiler believes `getfield(t, i, false)`.
+
+**Costs:** no effect lost in more than 1 of 100 of the methods' compiled signatures, and those with
+an argument that is known only as `Any`, where a chain of calls becomes too long to follow. System
+image and loading time the same within 1 of 100. Invalidations by one `getproperty(::Type{Mine}, ::Symbol)`:
+from more than 1,000 methods to less than a tenth of that by (b); the second commit changes nothing there.
+
+**Tests:** nothing new fails.
+
+**Outside `base/`:** `Compiler/` is clean of the `getproperty` kind, since its own `getproperty` is
+`getfield`. In `stdlib/` fewer than 10 suspects.
