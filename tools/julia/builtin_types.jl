@@ -157,33 +157,48 @@ tsstarts = cumsum([0; tscounts])[1:end-1]
 
 # M9 (#1225): the aliases Julia prints a type name's instances by (`AbstractVector{Int64}` for
 # `AbstractArray{Int64, 1}`, as rc1's `show_typealias` finds them among Base's bindings): a binding of Base
-# or Core whose value is `W{…} where …`, for a builtin type name `W`, with one parameter fixed to a small
-# `Int` and the others its unbounded variables in their order. Other aliases (a fixed type, bounds, more
-# fixed parameters) aren't needed by any builtin instance yet, and are refused here, not dropped silently.
+# or Core whose value is `W{…} where …`, for a builtin type name `W`, with some parameters fixed and the
+# others its unbounded variables in their order. A fixed parameter (#2058) is a small `Int`, a `Bool`, a
+# symbol or a bits value of a declared type (`Memory{T}` is `GenericMemory{:not_atomic, T, Core.CPU}`).
+# Other aliases (a fixed type, bounds) aren't needed by any builtin instance yet, and are refused here,
+# not dropped silently. A binding that Core and Base both hold is one alias, found first in Base.
+const NO_BYTES = UInt8[]
+function fix_code(p)
+    p isa Bool && return (2, Int(p), NO_BYTES)
+    p isa Int && 0 <= p < 2^32 && return (1, p, NO_BYTES)
+    p isa Symbol && return (4, 0, collect(codeunits(string(p))))
+    p isa Type && return nothing
+    isbits(p) && isprimitivetype(typeof(p)) && findfirst(==(typeof(p)), TYPES) !== nothing &&
+        return (5, index(typeof(p)), collect(reinterpret(UInt8, [p])))
+    nothing
+end
 function alias_rows()
-    rows = Tuple{String, Int, Int, Int}[]
+    rows = Tuple{String, Int, Vector{Tuple{Int, Int, Int, Vector{UInt8}}}}[]
+    seen = Any[]
     for mod in (Base, Core), s in sort(names(mod))
         isdefined(mod, s) || continue
         v = getglobal(mod, s)
         v isa UnionAll || continue
+        any(x -> x === v, seen) && continue
         b = Base.unwrap_unionall(v)
         b isa DataType || continue
         k = findfirst(==(b.name), TYPENAMES)
         (k === nothing || v === b.name.wrapper) && continue
+        push!(seen, v)
         vars = TypeVar[]
         x = v
         while x isa UnionAll
             push!(vars, x.var)
             x = x.body
         end
-        fixed = [(j, p) for (j, p) in enumerate(b.parameters) if !(p isa TypeVar)]
+        fixed = [(j - 1, fix_code(p)) for (j, p) in enumerate(b.parameters) if !(p isa TypeVar)]
         frees = [p for p in b.parameters if p isa TypeVar]
-        simple = length(fixed) == 1 && fixed[1][2] isa Int && 0 <= fixed[1][2] < 2^32 && frees == vars &&
+        simple = !isempty(fixed) && all(f -> f[2] !== nothing, fixed) && frees == vars &&
             all(t -> t.lb === Union{} && t.ub === Any, vars)
         simple || error("alias $mod.$s = $v isn't one this table can hold: widen it")
-        push!(rows, (string(s), k - 1, fixed[1][1] - 1, fixed[1][2]))
+        push!(rows, (string(s), k - 1, [(j, c...) for (j, c) in fixed]))
     end
-    length(unique([r[2:4] for r in rows])) == length(rows) || error("two aliases print the same instances")
+    length(unique([r[2:3] for r in rows])) == length(rows) || error("two aliases print the same instances")
     rows
 end
 const ALIASES = alias_rows()
@@ -246,6 +261,11 @@ obytes = reduce(vcat, [collect(codeunits(n)) for n in onames])
 anames = [r[1] for r in ALIASES]
 astarts = cumsum([0; length.(codeunits.(anames))])[1:end-1]
 abytes = isempty(anames) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in anames])
+afcounts = [length(r[3]) for r in ALIASES]
+afstarts = cumsum([0; afcounts])[1:end-1]
+afixes = reduce(vcat, [r[3] for r in ALIASES])
+afbstarts = cumsum([0; [length(f[4]) for f in afixes]])[1:end-1]
+afbytes = reduce(vcat, [f[4] for f in afixes]; init = UInt8[])
 
 names = [name(T) for T in TYPES]
 starts = cumsum([0; length.(codeunits.(names))])[1:end-1]
@@ -290,9 +310,13 @@ table("TYPENAME_FLAGS", [flags(Base.unwrap_unionall(t.wrapper)) for t in TYPENAM
 table("TYPENAME_SUPER_WRAPPERS", [r[1] for r in SUPER_ROWS]); table("TYPENAME_SUPER_DECLS", [r[2] for r in SUPER_ROWS])
 table("TYPENAME_SUPER_STARTS", tsstarts); table("TYPENAME_SUPER_COUNTS", tscounts)
 table("TYPENAME_SUPER_KINDS", [a[1] for r in SUPER_ROWS for a in r[3]]); table("TYPENAME_SUPER_VALUES", [a[2] for r in SUPER_ROWS for a in r[3]])
-println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with parameter `ALIAS_POSITIONS[a]` fixed to the `Int`\n/// `ALIAS_VALUES[a]`, its other parameters in order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
+println(io, "/// How many aliases print builtin type names' instances (#1225): alias `a` is named by `ALIAS_NAMES`, and\n/// stands for type name `ALIAS_WRAPPERS[a]` with the parameters that its rows fix, its other parameters in\n/// order.\npub const ALIAS_COUNT: usize = $(length(ALIASES));\n")
 table("ALIAS_NAMES", abytes); table("ALIAS_STARTS", astarts); table("ALIAS_LENS", length.(codeunits.(anames)))
-table("ALIAS_WRAPPERS", [r[2] for r in ALIASES]); table("ALIAS_POSITIONS", [r[3] for r in ALIASES]); table("ALIAS_VALUES", [r[4] for r in ALIASES])
+table("ALIAS_WRAPPERS", [r[2] for r in ALIASES])
+println(io, "/// Alias `a`'s fixed parameters (#2058): `ALIAS_FIX_COUNTS[a]` rows from `ALIAS_FIX_STARTS[a]`. Row `k` fixes\n/// parameter `ALIAS_FIX_POSITIONS[k]` to a value of kind `ALIAS_FIX_KINDS[k]`: 1, the `Int` `ALIAS_FIX_VALUES[k]`;\n/// 2, the `Bool` (1 for `true`); 4, the symbol of `ALIAS_FIX_LENS[k]` bytes of `ALIAS_FIX_BYTES` from\n/// `ALIAS_FIX_BYTE_STARTS[k]`; 5, the bits value of declaration `ALIAS_FIX_VALUES[k]` with those bytes.")
+table("ALIAS_FIX_STARTS", afstarts); table("ALIAS_FIX_COUNTS", afcounts)
+table("ALIAS_FIX_POSITIONS", [f[1] for f in afixes]); table("ALIAS_FIX_KINDS", [f[2] for f in afixes]); table("ALIAS_FIX_VALUES", [f[3] for f in afixes])
+table("ALIAS_FIX_BYTE_STARTS", afbstarts); table("ALIAS_FIX_LENS", [length(f[4]) for f in afixes]); table("ALIAS_FIX_BYTES", afbytes)
 println(io, "/// How many of Julia's operators there are (#1225, `show_quoted_sym`): operator `k` is `OPERATOR_LENS[k]` bytes of\n/// `OPERATOR_NAMES` from `OPERATOR_STARTS[k]`, with no suffix character; `OPERATOR_SUFFIXED[k]` is 1 when it\n/// takes one, so that it and a suffix character (and anything after) is an operator too.\npub const OPERATOR_COUNT: usize = $(length(OPERATORS));\n")
 table("OPERATOR_NAMES", obytes); table("OPERATOR_STARTS", ostarts); table("OPERATOR_LENS", length.(codeunits.(onames)))
 table("OPERATOR_SUFFIXED", [Int(r[2]) for r in OPERATORS])
