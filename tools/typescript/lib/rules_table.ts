@@ -109,7 +109,7 @@ println((before, now()))`,
 \`a...\` passes the values that the array contains ([splatting](julia:doc/src/manual/functions.md#L667)). The
 name \`v\` is constant, but its elements aren't. 1.13 and 1.14.0-rc1 keep the elements from when \`now\` was
 compiled. 1.14.0-rc2 is right again (\`JuliaLang/julia#65826\`).`,
-        refused: { liftedBy: [2061, 2066] },
+        refused: { code: "R1017", liftedBy: [2061, 2066] },
       },
       {
         slug: "literal_power",
@@ -178,7 +178,7 @@ println(v)`,
 So it reads and writes the same element, even when \`y\` changes what the index is made of. 1.13 read \`a.i\`
 twice: it took the old value from \`v[1]\`, stored the new one in \`v[2]\`, and printed \`[0, 1]\`. A test of 1.14's
 lowering asks for one evaluation ([indices](julia:JuliaLowering/test/assignments.jl#L375)).`,
-        refused: { liftedBy: [2061] },
+        refused: { code: "R1017", liftedBy: [2061] },
       },
       {
         slug: "right_side_first",
@@ -212,7 +212,7 @@ println(v)`,
 The right-hand side comes first, and then the target from left to right. Every version since 1.10 does it.
 A test of 1.14's lowering fixes it, for a chain of assignments
 ([order](julia:JuliaLowering/test/assignments.jl#L187)).`,
-        refused: { liftedBy: [2061] },
+        refused: { code: "R1017", liftedBy: [2061] },
       },
     ],
   },
@@ -253,7 +253,7 @@ println(a)`,
 The right-hand side is the array itself, not a copy, but both elements are read before one is stored. Storing
 \`a[2]\` first and then reading it would give \`[1, 1]\`. Julia's tests hold this case
 ([no mutation](julia:test/syntax.jl#L3173)).`,
-        refused: { liftedBy: [2061] },
+        refused: { code: "R1017", liftedBy: [2061] },
       },
       {
         slug: "field_assignment_value",
@@ -309,7 +309,7 @@ The docstring describes an update as \`A[:] = broadcast(f, A, B)\`
 ([\`broadcast!\`](julia:base/broadcast.jl#L872)), which gives 2 in both cases. Through the view, the second addition
 reads what the first one stored. Julia's authors have left this open since 2019 (\`JuliaLang/julia#31392\`). Every
 version since 1.10 prints this.`,
-        refused: { liftedBy: [2061, 2093] },
+        refused: { code: "R1017", liftedBy: [2061, 2093] },
       },
     ],
   },
@@ -376,7 +376,7 @@ println(f())`,
 There is one \`x\`, and its last value is 2: an assignment goes to the local that exists
 ([scope](julia:doc/src/manual/variables-and-scoping.md#L238)). Only variables that are new in the body are fresh in
 each round ([loops](julia:doc/src/manual/variables-and-scoping.md#L653)). New in 1.14: 1.13 prints 2.`,
-        refused: { liftedBy: [1658, 2060] },
+        refused: { code: "R1018", liftedBy: [1658, 2060] },
       },
       {
         slug: "return_in_finally",
