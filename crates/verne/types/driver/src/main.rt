@@ -2,13 +2,13 @@
 
 use driver::{hex_bytes, lines, put_hex_bytes, read_all, words, write_all};
 use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPENAME_ABSTRACTARRAY, TYPEOFBOTTOM, UNION, UNIONALL, UNITRANGE_INT64};
-use types::grefute::sub_closed;
+use types::grefute::{refute_closed, sub_closed};
 use types::gsearch::search_open;
 use types::gsets::Verdict;
 use types::gsettle::{apply_g, apply_tuple_g, typeof_g, Settle};
-use types::gstore::{intern_g, union_all, GArg, GNode};
-use types::gunion::union_g;
-use types::gshow::show_open;
+use types::gstore::{avoids, intern_g, union_all, GArg, GNode};
+use types::gunion::{flatten_g, sort_g, union_g};
+use types::gshow::{closed_any, show_open};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
 use types::flags::{is_concrete, is_dispatch_tuple};
@@ -670,6 +670,20 @@ fn wrap_binders(store: &mut Vec<Node>, g: &mut Vec<GNode>, codes: &[u8], body: u
     body
 }
 
+/// The order of the arms decides which variable a call binds (#1485). The variables here are
+/// already bound indices, so we can flatten and sort but lack the free variables' bounds for
+/// `union_g`. An `Any` absorbs even an invariant occurrence that would change the diagonal rule.
+fn open_union(store: &[Node], ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32]) -> Option<u32> {
+    let ms = flatten_g(store, g, xs)?;
+    for &m in &ms {
+        if closed_any(store, g, m) {
+            return Some(m);
+        }
+    }
+    let sorted = sort_g(store, ds, g, &ms);
+    u32::try_from(intern_g(g, GNode::GUnion(sorted))).ok()
+}
+
 /// An open body (#1230): leaves as in `build` (closed, in `store`), binder `k` outermost first
 /// (80 + k, its `BVar` counted from the innermost of `n`), the union of the top `m` (16 + m, m from 2
 /// to 4; `Union{x}` is `x`, so 17 changes nothing), a tuple of the top `m` (32 + m, m up to 4), a tuple
@@ -677,7 +691,7 @@ fn wrap_binders(store: &mut Vec<Node>, g: &mut Vec<GNode>, codes: &[u8], body: u
 /// `AbstractVector{top}` (96). Inner binders (#1518): 112 + c opens one with bound code `c` (`bounds`),
 /// 79 is the innermost open one, and 127 closes it over the top (`top where U`); a program that leaves
 /// one open doesn't read. Gives the body's handle in `g`.
-fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
+fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
     let mut stack: Vec<u32> = Vec::new();
     // The inner binders open (#1518), innermost last, by their bound codes.
     let mut inner: Vec<u8> = Vec::new();
@@ -717,7 +731,9 @@ fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) 
             if stack.len() < m {
                 continue;
             }
-            GNode::GUnion(stack.split_off(stack.len() - m))
+            let xs = stack.split_off(stack.len() - m);
+            stack.push(open_union(store, ds, g, &xs)?);
+            continue;
         } else if (kind == 2) & (m <= 4) {
             if stack.len() < m {
                 continue;
@@ -740,6 +756,17 @@ fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) 
         return None;
     }
     stack.last().copied()
+}
+
+/// Whether each of the `n` parameters still occurs in the signature, as the evaluator's `define_open`
+/// asks of a method: a union that is `Any` can have lost one's last occurrence.
+fn parameters_present(g: &[GNode], body: u32, n: usize) -> bool {
+    for i in 0..n {
+        if avoids(g, body, i) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `subenv p` (#1230): `p` is `n` (1 or 2), the binders' bound codes (outermost first, see `bounds`), a
@@ -774,12 +801,19 @@ fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
         return
     };
     let mut g: Vec<GNode> = Vec::new();
-    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
+    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };
+    let present = parameters_present(&g, body, n);
     let body = wrap_binders(&mut store, &mut g, &prog[1..1 + n], body);
-    match sub_closed(&mut store, &ds, &g, a, body) {
+    // A missing parameter prevents a complete answer. We can still refute the subtype.
+    let verdict = if present {
+        sub_closed(&mut store, &ds, &g, a, body)
+    } else {
+        refute_closed(&mut store, &ds, &g, a, body)
+    };
+    match verdict {
         Verdict::Yes(env) => {
             out.extend_from_slice(b"yes");
             for &t in &env {
@@ -831,7 +865,7 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
         return;
     }
     let mut g: Vec<GNode> = Vec::new();
-    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
+    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };
@@ -853,9 +887,7 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
             return;
         }
     }
-    // Julia makes `Union{Any, Type{T}}` `Any`, which drops `T`'s occurrence and so may make it diagonal;
-    // the body is built as it is written, so a union with `Any` is refused.
-    if any_absorbing(&store, &g) {
+    if !parameters_present(&g, body, n) {
         out.extend_from_slice(b"refused");
         return;
     }
@@ -890,22 +922,6 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// Whether a union of the open store has `Any` among its members (`wdispatch_op`).
-fn any_absorbing(store: &[Node], g: &[GNode]) -> bool {
-    for n in g {
-        if let GNode::GUnion(xs) = n {
-            for &x in xs {
-                if let GNode::Closed(h) = &g[x as usize] {
-                    if let Node::Any = &store[*h as usize] {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 /// The declarations `subopen` reads with (#1518): the builtins, and `AbstractVector{L}` and
 /// `AbstractVector{AbstractVector{L}}` made (`instantiate`) for `L` among `Int64`, `Integer`, `Bool` and
 /// `Float64`, so a closing of either finds its instance.
@@ -928,13 +944,13 @@ fn subopen_decls(store: &mut Vec<Node>) -> Vec<Decl> {
 
 /// One side of `subopen`: `n` (from `min` to 2), each binder's bound code, outermost first, and an open
 /// program for the body (`build_open`); the body wrapped in its binders.
-fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
+fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
     let &n0 = p.first()?;
     let n = n0 as usize;
     if n < min || n > 2 || p.len() < 1 + n {
         return None;
     }
-    let body = build_open(&p[1 + n..], n, store, g)?;
+    let body = build_open(&p[1 + n..], n, store, ds, g)?;
     Some(wrap_binders(store, g, &p[1..1 + n], body))
 }
 
@@ -949,11 +965,11 @@ fn subopen_op(prog: &[u8], out: &mut Vec<u8>) {
     let mut store: Vec<Node> = Vec::new();
     let ds = subopen_decls(&mut store);
     let mut g: Vec<GNode> = Vec::new();
-    let Some(a) = open_side(&prog[..sep], 1, &mut store, &mut g) else {
+    let Some(a) = open_side(&prog[..sep], 1, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };
-    let Some(b) = open_side(&prog[sep + 1..], 0, &mut store, &mut g) else {
+    let Some(b) = open_side(&prog[sep + 1..], 0, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };

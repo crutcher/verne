@@ -92,8 +92,8 @@ export function genTypeProgram(c: Choices, ranges = false): Program {
  * `>:Integer`), a closed left side (mostly a tuple of concrete leaves, `UnitRange{Int64}` among them, now
  * and then `Type{}` of one), and an open body shaped like it: each element a binder, `Type{binder}`,
  * `Union{binder, leaf}` (#1240), `AbstractVector{binder}`, the left side's own leaf or another, any of
- * them sometimes in a union with a leaf either way round (#1231), sometimes with a `Vararg` binder tail or
- * an element more or fewer; the left side is sometimes a union of two tuples (#1231 layer 2). Each binder
+ * them sometimes in a union with a leaf (#1231) or the other binder (#1485), sometimes with a `Vararg`
+ * binder tail or an element more or fewer. The left side can be a union of two tuples (#1231). Each binder
  * appears in the body, though in a union Julia may leave it undetermined (`open`).
  */
 export function genSubenvProgram(c: Choices): Program {
@@ -128,7 +128,7 @@ export function genSubenvProgram(c: Choices): Program {
   const om = Math.max(n, Math.min(3, m + ix([0, 0, 0, 0, 1, -1], d(c, 5))));
   const body: number[] = [];
   for (const i of range(om)) {
-    // The first `n` elements mention each binder once, so none is left undetermined.
+    // Each binder occurs in its own element, though a union can leave it undetermined.
     const k = i < n ? d(c, 2) : d(c, 5);
     const b = i < n ? BINDER + i : binder();
     let el: number[] = [];
@@ -143,9 +143,17 @@ export function genSubenvProgram(c: Choices): Program {
     else el = [leftLeaf()];
     // Sometimes any element is in a union with a leaf, either way round (#1231): the search chooses a
     // member. The leaf draws before the side.
-    if (d(c, 7) === 0) {
+    const wrap = d(c, 7);
+    if (wrap === 0) {
       const other = [leftLeaf()];
       el = [...(d(c, 1) ? [...el, ...other] : [...other, ...el]), UNION_OF + 2];
+    } else if (n === 2 && k <= 2 && wrap <= 2) {
+      // Union{S,T}, Union{leaf,S,T} and Union{AbstractVector{S},T} (#1485).
+      // Put a closed leaf before the binders as Julia does.
+      const other = b === BINDER ? BINDER + 1 : BINDER;
+      if (el[2] === UNION_OF + 2) el = [ix(el, 1), b, other, UNION_OF + 3];
+      else if (k === 2 && wrap === 2) el = [other, ABSTRACTVECTOR, b, UNION_OF + 2];
+      else el = [...el, other, UNION_OF + 2];
     }
     body.push(...el);
   }

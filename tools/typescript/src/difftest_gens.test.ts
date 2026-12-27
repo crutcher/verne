@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { Choices, EDGES, GENERATORS as COMMON } from "../lib/difftest_gens/common.ts";
 import { CRATES, fuzz, GENERATORS, line, made, Program } from "../lib/difftest_gens/index.ts";
-import { genValueProgram } from "../lib/difftest_gens/types.ts";
+import { genSubenvProgram, genValueProgram } from "../lib/difftest_gens/types.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
 import { ROOT } from "../lib/toolkit.ts";
 
@@ -53,9 +53,9 @@ describe("tables", () => {
 });
 
 describe("draws", () => {
-  test("each ported crate's cases are the ones Python made at seed 1", () => {
+  test("each ported crate's cases and streams at seed 1", () => {
     // The first 100 cases of `difftest_cases.py CRATE`'s `fuzz 100 1`, before CRATE.py went (and with
-    // it, #1995, the case server).
+    // it, #1995, the case server). Updated subenv and wdispatch for #1485 with the same streams.
     for (const [crate, spec] of Object.entries(CRATES)) {
       const want = read(`tools/typescript/src/difftest_gens_testdata/${crate}_seed1.txt`).trimEnd().split("\n");
       const ops = Object.keys(spec.ops).sort();
@@ -67,6 +67,12 @@ describe("draws", () => {
         expect(made(spec, ops, new Choices(stream(s ?? ""))).line, crate).toBe(line as string);
       }
     }
+  });
+
+  test("subenv can draw both unions that gave the wrong static parameters (#1485)", () => {
+    const draw = (s: string) => genSubenvProgram(new Choices(stream(s))).hex();
+    expect(draw("1 0 0 1 1 1 0 1 0 1 1 1 0 0 1 2 1 0 5 7 1")).toBe("020000000022ff025051135122");
+    expect(draw("1 0 0 1 1 1 4 1 5 1 1 1 0 0 5 1 2 2 1")).toBe("020000044222ff5051125060511222");
   });
 
   test("the common generators draw as their Python copies did", () => {

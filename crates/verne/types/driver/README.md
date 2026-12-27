@@ -27,21 +27,24 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   `<:Integer`, 2 `>:Integer`), a program for `a` as above (its top type), the byte 255, and a program for
   the body of `b`: leaves, `80 + k` for binder `k` (outermost is 0), unions (`16 + m`, m from 2 to
   4), tuples (`32 + m`), `Vararg` tuples (`48 + m`), `Type{top}` (64, #1240) and `AbstractVector{top}`
-  (96). It prints `yes` and the binders' values that
+  (96). An open union is built as Julia builds it, flattened and sorted, and is `Any` where a
+  member is, before the diagonal rule counts occurrences (#1485); but the binders are indices by
+  then, so no member is dropped for lying below another's bound, as the evaluator's `union_g` does.
+  It prints `yes` and the binders' values that
   `grefute::sub_closed` finds (`gsearch::search`), outermost first, each in hex; `no` where its
   refutation shows `a <: b` false (#1487); `refused` where it gives up; `error` for a program it can't
   read. Julia's side gives the static parameters of a method with signature `b`
   called at `a` (`jl_type_intersection_with_env`), `no` where `a <: b` is false, and `open` where Julia
-  leaves a parameter undefined (`f(::Tuple{T,T}) where T>:Integer` at `(1, true)`), which any answer
-  agrees with: `sub_env`'s values are checked by `try_env`, so any it gives shows `a <: b`.
+  leaves a parameter undefined (`f(::Tuple{T,T}) where T>:Integer` at `(1, true)`). The comparison
+  accepts any answer to `open`. Where such a union has lost a parameter's last occurrence, the
+  driver can still answer `no`, but refuses to give values.
 - **`wdispatch p`** (#1234): `p` is `n` (1 or 2), each binder's bounds (as `subenv`'s), `m`, a program
   as above whose top type is a call's and the `m` below it signatures, the byte 255, and a body as
   `subenv`'s: the `where` signature `body where T1, …`. The table is the `where` signature (entry 0,
   live from world 1), then the others in order (entry `k` from world `k + 1`), and the call is in world
   `m + 1`. It prints `runs k` (`dispatch::dispatch`), and for entry 0 its static parameters
   (`dispatch::static_params`), each in hex; `none`; `ambiguous`; `refused` where dispatch gives up, or
-  where the body isn't a tuple or has a union with `Any` (Julia makes `Union{Any, Type{T}}` `Any`,
-  which changes `T`'s count for the diagonal rule); `bad` where a signature or the call isn't a tuple.
+  where the body isn't a tuple or a union in it has lost a parameter's last occurrence. It prints `bad` where a signature or the call isn't a tuple.
   Julia's side defines the methods in the same order, the `where` one from an expression that names its
   variables, and finds the call's with `which`; `ambiguous` where no method is found but one has the
   call's type under its signature, and `open` where a static parameter is left undefined.
