@@ -217,7 +217,7 @@ belongs to.
 - **`prove_*!` sees through a macro, not a function** (#1714, #1718): a test helper `fn` with no
   `ensures` leaves its result unknown to a proof, so prove-up gives the claim back. Build the
   values and read the results with `macro_rules!` helpers (treeform's `leaf!`, `why!`; utf8's `first!`).
-  The verne skill's Tests section says the same.
+  The verne skill's `references/tests.md` says the same.
 - **On literals, the default tactic computes Bools and enums, but compares only short byte lists**
   (#1714): treeform's `well_formed` on literal trees and `read`'s `Reason` prove, and so does `write` of
   `x::K`, but not of `x::Identifie`. A claim near that edge can stop proving when the other claims in

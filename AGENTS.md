@@ -28,9 +28,9 @@ wrong text. In the Rattle checkout (see [the toolchain page](docs/TOOLCHAIN.md))
 
 Check that `rattle/build/rattle` exists in the Rattle checkout. Building it takes hours.
 
-The `verne` skill (`.claude/skills/verne/SKILL.md`) supplements those two for this repository:
-where the shared libraries and tools are, the loop and the patterns that work here, and corrections
-to the general skills. For proofs, [strategies/](strategies/README.md) says which move to make given what a trial says. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
+The `verne` skill (`.claude/skills/verne/SKILL.md`) supplements those two for this repository: a
+short core (corrections to the general skills, how to find things, the loop) that points to
+references read on demand (`references/`: libraries, proof idioms, tests, checks, workflow). For proofs, [strategies/](strategies/README.md) says which move to make given what a trial says. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
 cycle here, grouped by where they bite. Add one when it costs you a cycle.
 
 ## Before writing a utility
