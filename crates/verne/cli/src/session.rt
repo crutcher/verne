@@ -6,12 +6,15 @@
 //! `step_to` hands them to the host's binding, a `Teller`, as they happen, on either evaluator (#921):
 //! the machine pauses after each event, and the recursion hands each step's on as the step ends. `step`
 //! is `step_to` through the collecting binding, `Vec<Effect>`.
+//! `run_file` opens a session and drives it to its end. With `--budget N` (#664) it runs the program on the
+//! machine and stops just before turn `N + 1`.
 
 use crate::paths::{normal, resolve, shown};
 use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, starting_at, stderr_report, Ending, Prepared, Root};
 use base::values::{string, str_bytes, Exception, Outcome, Value};
 use core::marker::Model;
-use eval::foreign::{outcome_of, Foreign, Refusal, Reply, Request};
+use eval::foreign::{outcome_of, Foreign, Refusal, Request};
+pub use eval::foreign::Reply;
 use eval::process::{Event, Observer, Process, Stream};
 use lexer::scan::same;
 use lower::run::{advance_to, begin_program_loading, child, resume_at, Going, Running};
@@ -24,7 +27,9 @@ use syntax::literal::IntLiteral;
 use utf8::valid_text;
 
 ghost { use Rattle.cli.specs.Session as ss };
-ghost { from native.List use length };
+ghost { use Rattle.cli.specs.Drive as dr };
+ghost { from Rattle.semantics.types use Machine };
+ghost { from native.List use length, get_or };
 ghost { use Rattle.syntax.specs.Validate as v };
 ghost { from Rattle.cli.types use Write, Exit, session-Effect as session_Effect };
 ghost { from Prim.Native.Nat use ℕ };
@@ -285,11 +290,15 @@ pub fn file_reply(full: &[u8], read: Option<Vec<u8>>, errno: u32) -> Reply {
 
 /// File `file`, at child `k`, ended with `ending` in process `q` (`ss.ended`): with no file waiting, its
 /// report; else a value goes on in the file that included it, after the include, and any other ending is
-/// reported, chained. `env` names the binding the rest is served through.
-fn ended<F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, ending: Ending, q: Process, k: u64, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+/// reported, chained. The contract holds for every binding that serves the rest.
+fn ended<level l>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, ending: Ending, q: Process, k: u64, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
     ensures {
-        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.ended (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) file (reverse outer) ending q k
+        (S : Type 0) (fa : fx.Answer S) (s : S) →
+        out.new ++ ss.left fa s result
+          ≡ out.old ++ ss.ended (ss.next fa budget) s file (reverse outer) ending q k
     }
 {
     let mut outer = outer;
@@ -413,10 +422,14 @@ fn with_file(full: &[u8], src: &[u8], x: Expr) -> Expr
 
 /// A file entered, its bytes `src`, from process `p` (`ss.entered`): too large, a syntax error before any
 /// statement, or its program begun, to stop before each `include` too.
-fn entered<F: Foreign>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+fn entered<level l>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
     ensures {
-        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.entered (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) full src.now (reverse outer) p
+        (S : Type 0) (fa : fx.Answer S) (s : S) →
+        out.new ++ ss.left fa s result
+          ≡ out.old ++ ss.entered (ss.next fa budget) s full src.now (reverse outer) p
     }
 {
     if src.len() >= 0x1000000000000000 {
@@ -448,8 +461,23 @@ fn serve<F: Foreign>(a: Asking, env: &mut F, out: &mut Vec<Effect>) -> Option<St
         out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.new) result ≡ out.old ++ ss.left_of F-Foreign.answer (F-Foreign.state env.old) (ss.asking a)
     }
 {
+    let reply = env.call(read_request(&a.full));
+    answered(a, reply, out)
+}
+
+/// The answer `reply` to the file `a` asks for, taken (`serve`'s second half): the stage with the rest. It holds
+/// for every binding that gives this answer, so a host needn't know its later answers yet.
+fn answered<level l>(a: Asking, reply: Reply, out: &mut Vec<Effect>) -> Option<Stage>
+where
+    l >= 1,
+    logic l
+    ensures {
+        (S : Type 0) (fa : fx.Answer S) (s u : S) →
+        (reply, u) ≡ fa s (ss.read_request (ss.Asking.full a)) →
+        out.new ++ ss.left fa u result ≡ out.old ++ ss.left_of fa s (ss.asking a)
+    }
+{
     let Asking { here, outer, budget, full, process, root } = a;
-    let reply = env.call(read_request(&full));
     match outcome_of(&read_request(&full), reply) {
         Outcome::Thrown(x) => {
             report_in(&here.file, &outer, &Ending::Ran(Outcome::Thrown(x)), child(&here.running), out);
@@ -463,7 +491,7 @@ fn serve<F: Foreign>(a: Asking, env: &mut F, out: &mut Vec<Effect>) -> Option<St
             Some(src) => {
                 let mut outer = outer;
                 outer.push(here);
-                entered(root, budget, full, src, outer, process, env, out)
+                entered(root, budget, full, src, outer, process, out)
             }
         },
     }
@@ -556,15 +584,20 @@ impl<T: Teller> Observer for Telling<T> {
 
 /// A running program taken further through the host's binding `teller` (`step_to`'s live case): its events
 /// told as they happen, then its end, or the request of its next include, made.
-fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &F) -> (T, Option<Stage>)
+fn live_on<level u, T: Teller>(n: u64, l: Live, teller: T, left: &mut u64) -> (T, Option<Stage>)
+where
+    u >= 1,
+    logic u
     ensures {
+        (S : Type 0) (fa : fx.Answer S) (s : S) →
         ss.Gave T-Teller.tell_one (T-Teller.told teller) (T-Teller.told result.0)
-          (ss.left_of F-Foreign.answer (F-Foreign.state env.now) (ss.live l)) (ss.left F-Foreign.answer (F-Foreign.state env.now) result.1)
+          (ss.left_of fa s (ss.live l)) (ss.left fa s result.1)
     }
+    ensures balance { left.new ≡ ss.balance n (ss.live l) }
 {
     let Live { file, running, outer, budget, root } = l;
     let mut by = Telling { file, teller };
-    let g = advance_to(n, running, &mut by);
+    let g = advance_to(n, running, &mut by, left);
     let Telling { file, teller } = by;
     match g {
         Going::More(running) => (teller, Some(Stage::Live(Live { file, running, outer, budget, root }))),
@@ -583,7 +616,7 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &F) -> (T, Op
             let ending = ending_at(file.broken, x);
             let mut teller = teller;
             teller.ended(&ending);
-            let st = ended(root, budget, file, outer, ending, quiet(p), k, env, &mut out);
+            let st = ended(root, budget, file, outer, ending, quiet(p), k, &mut out);
             teller.tell(out);
             (teller, st)
         }
@@ -609,7 +642,10 @@ pub fn step_to<T: Teller, F: Foreign>(n: u64, stage: Stage, teller: T, env: &mut
             teller.tell(es);
             (teller, None)
         }
-        Stage::Live(l) => live_on(n, l, teller, env),
+        Stage::Live(l) => {
+            let mut unused = n;
+            live_on(n, l, teller, &mut unused)
+        }
         Stage::Asking(a) => {
             let mut out: Vec<Effect> = Vec::new();
             let st = serve(a, env, &mut out);
@@ -617,6 +653,16 @@ pub fn step_to<T: Teller, F: Foreign>(n: u64, stage: Stage, teller: T, env: &mut
             teller.tell(out);
             (teller, st)
         }
+    }
+}
+
+/// Whether this stage would take a machine turn (`ss.needs_turn`).
+fn needs_turn(stage: &Stage) -> bool
+    ensures { result ≡ ss.needs_turn stage.now }
+{
+    match stage {
+        Stage::Live(l) => lower::run::needs_turn(&l.running),
+        _ => false,
     }
 }
 
@@ -683,23 +729,83 @@ fn is_help(a: &[u8]) -> bool
     same(a, b"--help") | same(a, b"-h")
 }
 
-/// Where the file is among the arguments (`ss.file_at`): after the evaluator option, if one comes
-/// first.
-fn file_at(args: &[Vec<u8>]) -> usize
-    ensures { result ≡ ss.file_at args.now }
+/// Argument `k`, or no bytes when there is none.
+fn arg(args: &[Vec<u8>], k: usize) -> &[u8]
+    ensures { result.now ≡ get_or args.now k [] }
 {
-    if args.len() >= 2 && is_root_option(&args[1]) {
-        2
-    } else {
-        1
+    if k < args.len() {
+        return &args[k];
+    }
+    b""
+}
+
+/// A number of turns, in decimal, below 2^64 (`ss.turns`). A text of more than 20 digits is refused before it is
+/// read, so a long argument costs nothing.
+fn turns(text: &[u8]) -> Option<u64>
+    ensures { result ≡ ss.turns text.now }
+{
+    if text.len() > 20 {
+        return None;
+    }
+    match nat::Nat::from_text(text, 10) {
+        None => None,
+        Some(n) => n.to_u64(),
     }
 }
 
-/// The evaluator the arguments choose (#1566): the machine for `--machine` before the file, the recursion for
-/// `--recursion`, else the `cli` `Semantics` profile's root (#1688), the recursion. No contract says more: the
-/// session's effects are the same whichever runs. Public for the binary's development mode (#2879), which
+/// The file's index `k` and the budget, when there is an argument `k` and `text` is a number of turns
+/// (`ss.limited`). Otherwise the index is past the arguments, a usage error: never a run without a limit.
+fn limited(args: &[Vec<u8>], text: &[u8], k: usize) -> (usize, Option<u64>)
+    ensures { result ≡ ss.limited args.now text.now k }
+{
+    if k < args.len() {
+        if let Some(n) = turns(text) {
+            return (k, Some(n));
+        }
+    }
+    (args.len(), None)
+}
+
+/// Where the file is among the arguments, and the budget of turns, if any (`ss.options`, #1566, #664):
+/// `--machine` may stand before or after `--budget N`, `--recursion` may not.
+pub fn options(args: &[Vec<u8>]) -> (usize, Option<u64>)
+    ensures { result ≡ ss.options args.now }
+{
+    let a = arg(args, 1);
+    let b = arg(args, 2);
+    let c = arg(args, 3);
+    if same(a, b"--budget") {
+        if same(c, b"--recursion") {
+            return (args.len(), None);
+        }
+        return limited(args, b, if same(c, b"--machine") { 4 } else { 3 });
+    }
+    if is_root_option(a) & same(b, b"--budget") {
+        if same(a, b"--machine") {
+            return limited(args, c, 4);
+        }
+        return (args.len(), None);
+    }
+    (if is_root_option(a) { 2 } else { 1 }, None)
+}
+
+/// Where the file is among the arguments (`ss.file_at`): after the options.
+fn file_at(args: &[Vec<u8>]) -> usize
+    ensures { result ≡ ss.file_at args.now }
+{
+    options(args).0
+}
+
+/// The evaluator the arguments choose (#1566): the machine for `--machine` before the file and for a budget
+/// (#664), the recursion for `--recursion`, else the `cli` `Semantics` profile's root (#1688), the recursion.
+/// The session's effects are the same whichever runs. Public for the binary's development mode (#2879), which
 /// names the evaluator after a failed run's report.
-pub fn root_of(args: &[Vec<u8>]) -> Root {
+pub fn root_of(args: &[Vec<u8>]) -> Root
+    ensures { (n : ℕ) → (ss.options args.now).1 ≡ Some n → result ≡ Machine }
+{
+    if options(args).1.is_some() {
+        return Root::Machine;
+    }
     if args.len() >= 2 && same(&args[1], b"--machine") {
         Root::Machine
     } else if args.len() >= 2 && same(&args[1], b"--recursion") {
@@ -713,7 +819,7 @@ pub fn root_of(args: &[Vec<u8>]) -> Root {
 fn usage() -> Vec<u8>
     ensures { result ≡ ss.usage }
 {
-    b"usage: verne [--machine | --recursion] FILE".to_vec()
+    b"usage: verne [--machine | --recursion | --budget N] FILE".to_vec()
 }
 
 /// `--help`'s line for `--recursion` (`ss.help_recursion`).
@@ -728,6 +834,13 @@ fn help_machine() -> Vec<u8>
     ensures { result ≡ ss.help_machine }
 {
     b"  --machine    run calls by the machine, its waiting callers on the heap; the same output".to_vec()
+}
+
+/// `--help`'s line for `--budget` (`ss.help_budget`).
+fn help_budget() -> Vec<u8>
+    ensures { result ≡ ss.help_budget }
+{
+    b"  --budget N   run on the machine for at most N turns across all calls and files (exit 3 if spent)".to_vec()
 }
 
 /// `--help`'s line for itself (`ss.help_help`).
@@ -748,6 +861,9 @@ fn help() -> Vec<u8>
     out.push(10);
     let mut b = help_machine();
     out.append(&mut b);
+    out.push(10);
+    let mut limit = help_budget();
+    out.append(&mut limit);
     out.push(10);
     let mut c = help_help();
     out.append(&mut c);
@@ -816,7 +932,7 @@ where
 
 /// The start of `verne [OPTION] FILE`, from its arguments, the working directory, and what reading the
 /// file gave: all of `ss.session` is left to do, and `step` gives it. The program's name is `args[0]`; an
-/// option may come before the file (`--machine`, `--recursion`, `--help`).
+/// option may come before the file. It runs without a turn budget, which `run_file` keeps (#664).
 /// `tags` is what the binary found walking the resolved path's prefixes (`paths::shown`, #487).
 pub fn open<level l>(args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
 where
@@ -836,4 +952,131 @@ where
         return Stage::Last(out);
     }
     session_at(root_of(args), file_at(args), args, cwd, tags, read)
+}
+
+/// What a spent budget tells the binding (`ss.spent`): the host's own line, and exit status 3.
+fn spent() -> Vec<Effect>
+    ensures { result ≡ ss.spent }
+{
+    let mut out: Vec<Effect> = Vec::new();
+    out.push(Effect::Write(2, b"ERROR: verne budget spent\n".to_vec()));
+    out.push(Effect::Exit(3));
+    out
+}
+
+/// Where a host gets the files that a run `include`s, each when it is asked for. The contract looks back: for
+/// each state the binding may be in after the read (`possible`), there is one before it that answers this path
+/// with this reply. So it fits a host that knows its files and one that learns them from the system.
+pub trait Files {
+    ghost S: { Type 0 };
+
+    ghost answer: { fx.Answer S };
+
+    ghost possible: { Self → S → Type 0 };
+
+    fn read(&mut self, path: &[u8]) -> Reply
+        ensures {
+            (u : S) → possible self.new u →
+            (s : S) × possible self.old s × ((result, u) ≡ answer s (ss.read_request path.now))
+        };
+}
+
+/// `Supplied` as a run's files: one file at most, its reply fixed before the run.
+impl Files for Supplied {
+    ghost S = { Option fx.Reply };
+
+    ghost answer = { ss.supplied };
+
+    ghost possible = { λ h s. h.reply ≡ s };
+
+    fn read(&mut self, path: &[u8]) -> Reply {
+        self.call(read_request(path))
+    }
+}
+
+/// Like `step_to`, with the host's `files` asked for an include's bytes, and the machine turns it did not use
+/// in `left`.
+fn portion<T: Teller, F: Files>(n: u64, stage: Stage, teller: T, files: &mut F, left: &mut u64) -> (T, Option<Stage>)
+    ensures {
+        (u : F-Files.S) → F-Files.possible files.new u →
+        (s : F-Files.S) × F-Files.possible files.old s ×
+        ss.Gave T-Teller.tell_one (T-Teller.told teller) (T-Teller.told result.0)
+          (ss.left_of F-Files.answer s stage) (ss.left F-Files.answer u result.1)
+    }
+    ensures balance { left.new ≡ ss.balance n stage }
+{
+    *left = n;
+    match stage {
+        Stage::Last(es) => {
+            let mut teller = teller;
+            teller.tell(es);
+            (teller, None)
+        }
+        Stage::Live(l) => live_on(n, l, teller, left),
+        Stage::Asking(a) => {
+            let reply = files.read(&a.full);
+            let mut out: Vec<Effect> = Vec::new();
+            let st = answered(a, reply, &mut out);
+            let mut teller = teller;
+            teller.tell(out);
+            (teller, st)
+        }
+    }
+}
+
+/// Whether the budget is spent and this stage needs a turn (`dr.blocked`). With 0 turns left a run still ends a
+/// file and opens the next statement.
+fn blocked(limit: Option<u64>, stage: &Stage) -> bool
+    ensures { result ≡ dr.blocked limit stage.now }
+{
+    match limit {
+        None => false,
+        Some(n) => n == 0 && needs_turn(stage),
+    }
+}
+
+/// Takes a session from stage `first` to its end, or to the first turn past `limit` (#664). Without a limit,
+/// `chunk` (at least 1, or a run stands still) is the most moves between two pauses. The contract is of a run
+/// that returns.
+#[partial]
+pub fn drive<T: Teller, F: Files>(first: Stage, limit: Option<u64>, chunk: u64, teller: T, files: &mut F) -> T
+    ensures {
+        dr.Delivered F-Files.answer T-Teller.tell_one first limit
+          (F-Files.possible files.old) (T-Teller.told teller) (F-Files.possible files.new) (T-Teller.told result)
+    }
+{
+    let mut next = Some(first);
+    let mut remaining = limit;
+    let mut sink = teller;
+    'session: while let Some(stage) = next {
+        if blocked(remaining, &stage) {
+            sink.tell(spent());
+            return sink;
+        }
+        let moves = match remaining {
+            None => chunk,
+            Some(n) => n,
+        };
+        let mut left = moves;
+        let (out, rest) = portion(moves, stage, sink, files, &mut left);
+        sink = out;
+        next = rest;
+        if remaining.is_some() {
+            remaining = Some(left);
+        }
+    }
+    sink
+}
+
+/// `verne [OPTION] FILE` whole: the session opened and driven to its end, or to the budget among the arguments
+/// (#664), against `ss.session` of the same arguments (`dr.Invocation`).
+#[partial]
+pub fn run_file<T: Teller, F: Files>(args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>,
+    chunk: u64, teller: T, files: &mut F) -> T
+    ensures {
+        dr.Invocation F-Files.answer T-Teller.tell_one args.now cwd.now tags.now read.now
+          (F-Files.possible files.old) (T-Teller.told teller) (F-Files.possible files.new) (T-Teller.told result)
+    }
+{
+    drive(open(args, cwd, tags, read), options(args).1, chunk, teller, files)
 }

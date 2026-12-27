@@ -18,6 +18,9 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   - `--machine`: calls run by the machine (#921), which keeps its waiting callers on the heap, not
     on the native stack. The output, the report and the exit code are the same, proved (`cli`'s
     `interpret_trace_by`, by eval's `lemmas/Agree.antt`), and checked on the conformance programs;
+  - `--budget N`: runs on the machine and stops before turn `N + 1` (#664), counted over the whole file, its
+    calls and its `include`s ([below](#a-budget-of-turns)). `N` is a decimal number below 2^64. `--machine`
+    may stand beside it; with `--recursion`, or without a proper `N`, it is a usage error;
   - `--help`, `-h`: writes the usage and these options to standard output, and exits 0.
 - **Output:** on standard output, what the program prints. When it stops at an exception, a syntax
   error or a lowering error, then on standard error Julia's first line, `ERROR: LoadError: ` and
@@ -50,8 +53,34 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   verne dev: at /tmp/a.jl:2: r = Ref(1)
   ```
 - **Exit code:** 0 when the program finishes; 1 on an exception, a syntax or lowering error, a file
-  too large, a failed read or write, or no file named (`ERROR: usage: verne [--machine | --recursion] FILE`).
-  Julia exits 1 on an error too.
+  too large, a failed read or write, or no file named (`ERROR: usage: verne [--machine | --recursion | --budget N] FILE`);
+  3 when the budget is spent. Julia exits 1 on an error too.
+
+## A budget of turns
+
+```sh
+$ cat a.jl
+println("start")
+while true
+end
+$ verne --budget 1000 a.jl
+start
+ERROR: verne budget spent
+$ echo $?
+3
+```
+
+A turn is one step of the machine: one lowered statement, the way into a method or back out of it, or the
+answer to a foreign call. All of them count, in every call and every included file, so a program that never
+ends is stopped, however it loops. What it printed before the cut is written. An end on turn `N` counts as
+the end, also an error's. The cut isn't a Julia exception, so no program can catch it. The same file gives the
+same cut on every machine, until Verne lowers it to other statements.
+
+**A turn is not a time.** One builtin is one turn, however long it works: `print("v" ^ 16777216)` writes 16 MiB
+in one. Parsing, lowering, the prelude and reading files cost no turn. So programs that you don't trust need a
+limit of time and memory too.
+
+What is proved about a cut is in [the machine's design](../../../../docs/design/machine.md#one-budget-over-a-file).
 
 ## How it is checked
 
@@ -68,8 +97,8 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   read. `main` only reads the arguments, the working directory, and the file
   `cli::session::wanted_file` names (by its absolute path, as Julia opens it, #487), and which of
   that path's prefixes is `HOME` (`home_tags`, for the `~` form), and performs
-  the effects in order, each as soon as `cli::session::step_to` tells it (`perform`, through `Writes`,
-  its binding, #921). On either evaluator a program's output is written while it runs, each write before
+  the effects in order, each as soon as `cli::session::run_file` tells it (`perform`, through `Writes`,
+  its binding, #921). `perform`'s contract (`Performed`, #664) says so of the exit status, with a budget too. On either evaluator a program's output is written while it runs, each write before
   the program's next step: the machine pauses after each event, and the recursion (the default) tells each
   step's output as the step ends. A write that fails (a closed pipe) ends the process with status 1 at
   once (`exit_group`), even inside a statement that never ends. Whether effects are performed as they

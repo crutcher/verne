@@ -46,6 +46,11 @@ belongs to.
 
 ## Proofs and tactics
 
+- **Check the level of a hidden read instance at the call site.** In
+  [`session-portion-returns`](../crates/verne/cli/proofs/Drive.antt) the goal has level
+  `{𝓁}`, but a callee that quantifies over binding types needs level at least one.
+  Giving `BigInt-read-Hidden` and `run-Running-read-Hidden` at `{𝓁}` left instance
+  search stuck. Give both at `{𝓁 ⊔ 1}` and keep the goal at `{𝓁}`.
 - **A fact every function must carry: an opaque conjunct of `fits`, kept by an implication on the
   primitives.** syntax's `follows` (the leaves follow the tokens, #634) as a transparent conjunct left 133
   goals; as an `unfoldable` atom, with `ensures follows { follows old → follows new }` on the 24

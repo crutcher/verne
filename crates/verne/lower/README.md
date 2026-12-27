@@ -783,13 +783,17 @@ decision, if it is kept, or else to the gaps, with its issue.
   `end_run`. The test `runs_the_same_in_pieces` runs seven programs on both roots, 1, 2, 7 and 10^6 moves
   at a time, and checks that the machine paused at each event.
 - **A program through a binding** (#921, the maintainer's decision: keep the recursion, give it the
-  environment binding): `run::advance_to(n, r, obs)` is `advance` with its events handed to `obs`, an
+  environment binding): `run::advance_to(n, r, obs, left)` is `advance` with its events handed to `obs`, an
   eval `Observer`, as they happen: on the machine at each pause, on the recursion as each step ends,
   inside calls and loops too (`run_one_to`, `run_code_to`, by eval's `eval_ir_to`/`eval_ir_in_to`). Its
   contract is `Taken` (`lemmas/Pause.antt`): the binding heard some events, and what the program had
   left to do is those events before what it has left, so both evaluators hand on the same events, in
   order (`proofs/Heard.antt`). The test `hands_each_event_on` runs seven programs on both roots and
   checks that each event came by itself, the same as a whole run's, with the process left empty.
+- **One count of turns** (#664): `advance_to` puts the machine turns it did not use in `left` (`rn.balance`).
+  Only moves inside a statement cost a turn. Opening a statement or a child, and what follows a statement's
+  end, are free. A host with a budget passes `left` on as the next `n`, and stops when it is 0 and
+  `needs_turn(&r)`. The recursion spends no turns, since it can't pause inside a statement.
 - **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
   top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
   `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives

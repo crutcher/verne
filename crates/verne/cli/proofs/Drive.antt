@@ -1,0 +1,248 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Drive ⦃this_target : ThisTarget⦄ where
+
+-- The loop needs no extra storage for events or file replies. These lists
+-- are the witnesses of the Teller and file contracts, only in the proof.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌≤◌
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, foldl, foldl-append
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr
+from Rattle.cli.types use session-Effect as Effect
+from Rattle.cli.specs.Drive use Path, start, advance, used, blocked, debit, Result
+use Rattle.cli.specs.Session as ss
+use Rattle.cli.specs.Drive as dr
+from Rattle.cli.crate.proofs.Session use session-file
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Process use foldl-snoc
+from Rattle.eval.specs.Lemmas.Budget use listen-count
+from Rattle.eval.specs.EvalIr use depth
+use Rattle.lower.specs.Run as rn
+from Rattle.bigint.contracts use BigInt-read-Hidden
+from Rattle.bigfloat.contracts use BigFloat-read-Hidden
+from Rattle.lower.contracts use run-Running-read-Hidden
+from Rattle.cli.crate.needs use session-portion-returns-goal, session-drive-session-init-goal,
+    session-drive-session-preserved-goal, session-drive-returns-then-blocked-goal, session-drive-returns-goal
+
+-- Two consecutive advances account for the concatenation, in order.
+pub join : {H : Type 0} (f : H → Effect → H) {a b c : H} {xs ys zs : List Effect}
+    → ss.Gave f a b xs ys → ss.Gave f b c ys zs → ss.Gave f a c xs zs
+join f {a} {zs} p q =
+  (p.0 ++ q.0, q.1 ∙ ap (λ h. foldl f h q.0) p.1 ∙ sym (foldl-append f a p.0 q.0),
+   p.2 ∙ ap (λ es. p.0 ++ es) q.2 ∙ sym (append_assoc p.0 q.0 zs))
+
+-- The whole-file prefix theorem. It includes paths that never reached
+-- another statement, paths paused mid-call and paths through other files.
+pub prefix : {S H : Type 0} {fa : fx.Answer S} {f : H → Effect → H}
+    {first : ss.Stage} {limit : Option ℕ} {s : S} {h : H}
+    {next : Option ss.Stage} {n : Option ℕ} {u : S} {k : H}
+    → Path fa f first limit s h next n u k
+    → ss.Gave f h k (ss.left_of fa s first) (ss.left fa u next)
+prefix start = ([], refl, refl)
+prefix {f} (advance st n p ok g) = join f (prefix p) g
+
+-- A collecting observer sees the actual lists. In particular there is
+-- no assumption of injectivity about arbitrary Teller implementations.
+pub collected : {S : Type 0} {fa : fx.Answer S}
+    {first : ss.Stage} {limit : Option ℕ} {s : S}
+    {next : Option ss.Stage} {n : Option ℕ} {u : S} {t : List Effect}
+    → Path fa (λ es e. es ++ (e ∷ [])) first limit s [] next n u t
+    → ss.left_of fa s first ≡ t ++ ss.left fa u next
+collected {fa} {next} {u} p =
+  let g = prefix p in
+  g.2 ∙ ap (λ es. es ++ ss.left fa u next) (sym (g.1 ∙ foldl-snoc [] g.0))
+
+pub finish : {S H : Type 0} {fa : fx.Answer S} {f : H → Effect → H}
+    {first : ss.Stage} {limit : Option ℕ} {s : S} {h : H}
+    {n : Option ℕ} {u : S} {k : H}
+    → Path fa f first limit s h none n u k
+    → Result fa f first limit s h u k
+finish {f} {h} {n} p =
+  let g = prefix p in
+  inl (n, p, g.1 ∙ ap (foldl f h) (sym (g.2 ∙ append-nil g.0)))
+
+
+-- Counting through every pause. This equation also rules out any cut
+-- when no limit was given. At a cut the remaining balance is some 0.
+abbrev pub restored : Option ℕ → ℕ → Option ℕ
+restored none spent = none
+restored (some n) spent = some (n + spent)
+
+pub account : {S H : Type 0} {fa : fx.Answer S} {f : H → Effect → H}
+    {first : ss.Stage} {limit : Option ℕ} {s : S} {h : H}
+    {next : Option ss.Stage} {n : Option ℕ} {u : S} {k : H}
+    → ((m : ℕ) (st : ss.Stage) → ss.balance m st ≤ m)
+    → (p : Path fa f first limit s h next n u k) → limit ≡ restored n (used p)
+unfolding used
+account smaller start = empty _
+  where
+    empty : (m : Option ℕ) → m ≡ restored m 0
+    empty none = refl
+    empty (some n) = ap some omega
+account smaller (advance st none p ok g) = account smaller p
+account smaller (advance st (some n) p ok g) =
+  account smaller p ∙ ap some (omega (smaller n st))
+
+pub cut : {S H : Type 0} {fa : fx.Answer S} {f : H → Effect → H}
+    {first : ss.Stage} {limit : Option ℕ} {s : S} {h : H}
+    {st : ss.Stage} {n : Option ℕ} {u : S} {k z : H}
+    → ((m : ℕ) (x : ss.Stage) → ss.balance m x ≤ m)
+    → Path fa f first limit s h (some st) n u k
+    → blocked n st ≡ true → z ≡ foldl f k ss.spent
+    → Result fa f first limit s h u z
+cut {n = none} smaller p b w = absurd (cc b)
+cut {n = some (suc n)} smaller p b w = absurd (cc b)
+cut {fa} {f} {first} {limit} {s} {h} {st} {n = some zero} {u} smaller p b w =
+  let g = prefix p in
+  let path = subst (Path fa f first limit s h (some st) (some 0) u) g.1 p in
+  let exact : limit ≡ some (used path) = account smaller path ∙ ap some omega in
+  inr (st, g.0, b, path, exact, g.2,
+    w ∙ ap (λ k. foldl f k ss.spent) g.1 ∙ sym (foldl-append f h g.0 ss.spent))
+
+-- ---- Goals
+
+-- Inside a statement the exact listener theorem identifies the charge
+-- with an ordinary machine walk. No other stage spends a turn.
+pub left-bounded : (n : ℕ) (now : rn.Now) → rn.balance n now ≤ n
+left-bounded n (rn.between p) = omega
+left-bounded n (rn.inside i) =
+  (listen-count fx.refuse n depth (rn.Inside.ci i) (rn.Inside.bodies i) (rn.Inside.state i) tt).0
+
+pub smaller : (n : ℕ) (st : ss.Stage) → ss.balance n st ≤ n
+smaller n (ss.live l) = left-bounded n (rn.Running.now (ss.Live.running l))
+smaller n (ss.asking a) = omega
+smaller n (ss.last es) = omega
+
+-- The read branch relates the same file request to its answer. On other
+-- branches the file source is unchanged, so take the same future twice.
+pub session-portion-returns {𝓁} : ⦃the-BigInt-read : BigInt-read-Hidden {𝓁 ⊔ 1}⦄ → ⦃the-BigFloat-read : BigFloat-read-Hidden {𝓁 ⊔ 1}⦄ → ⦃the-run-Running-read : run-Running-read-Hidden {𝓁 ⊔ 1}⦄ → session-portion-returns-goal {𝓁}
+session-portion-returns generics known u can =
+  let fa = generics.F-Files.answer in
+  let possible = generics.F-Files.possible in
+  let td = generics.T-Teller.told in
+  let lft = ss.left fa u in
+  elim known.match-stage.branch [
+    | inl way ↦
+        let es = way.in-Last.field-0 in
+        let rest = ap (ss.left_of fa u) way.in-Last.is ∙ sym (append-nil es)
+              ∙ sym (ap (λ v. es ++ lft v.1) way.value-is) in
+        (u, subst (λ e. possible e u) way.end-files can,
+            (es, ap (λ v. td v.0) way.value-is ∙ way.tell.ensures.value, rest))
+    | inr (inl way) ↦
+        let g = way.live_on.ensures.value _ fa u in
+        let rest = ap (ss.left_of fa u) way.in-Live.is ∙ g.2
+              ∙ sym (ap (λ v. g.0 ++ lft v.1) way.value-is) in
+        (u, subst (λ e. possible e u) way.end-files can,
+            (g.0, ap (λ v. td v.0) way.value-is ∙ g.1, rest))
+    | inr (inr way) ↦
+        let got = way.read-reply.ensures.value u can in
+        let out = way.borrow-answered.new in
+        let path : way.deref.result.now ≡ ss.Asking.full way.in-Asking.field-0 =
+          grind (way.fields_of-a.is, way.deref.ensures.value) in
+        let a = ss.asking way.in-Asking.field-0 in
+        let by = got.2 ∙ ap (λ p. fa got.0 (ss.read_request p)) path in
+        let sv : out ++ lft way.answered-st.result ≡ ss.left_of fa got.0 a =
+          way.answered-st.ensures.value _ fa got.0 u by
+            ∙ ap (λ o. o ++ ss.left_of fa got.0 a) way.new-out.ensures.value in
+        let rest = ap (ss.left_of fa got.0) way.in-Asking.is ∙ sym sv
+              ∙ sym (ap (λ v. out ++ lft v.1) way.value-is) in
+        (got.0, got.1, (out, ap (λ v. td v.0) way.value-is ∙ way.tell-in-Asking.ensures.value, rest))
+  ]
+
+pub session-drive-session-init {𝓁} : ⦃the-BigInt-read : BigInt-read-Hidden {𝓁}⦄ → ⦃the-BigFloat-read : BigFloat-read-Hidden {𝓁}⦄ → ⦃the-run-Running-read : run-Running-read-Hidden {𝓁}⦄ → session-drive-session-init-goal {𝓁}
+session-drive-session-init generics known u can = (u, can, start)
+
+pub session-drive-session-preserved {𝓁} : ⦃the-BigInt-read : BigInt-read-Hidden {𝓁}⦄ → ⦃the-BigFloat-read : BigFloat-read-Hidden {𝓁}⦄ → ⦃the-run-Running-read : run-Running-read-Hidden {𝓁}⦄ → session-drive-session-preserved-goal {𝓁}
+session-drive-session-preserved generics known u can =
+  let fa = generics.F-Files.answer in
+  let f = generics.T-Teller.tell_one in
+  let td = generics.T-Teller.told in
+  let a = known.args in
+  let st = known.in-Some.field-0 in
+  let n = known.session.remaining in
+  let step = known.portion-out.ensures.value u can in
+  let prev = known.session.invariant step.0 step.1 in
+  let route = Path fa f a.first a.limit prev.0 (td a.teller) in
+  let p = subst (λ x. route x n step.0 (td known.session.sink)) known.in-Some.is prev.2 in
+  let ok = sym known.blocked.ensures.value ∙ known.if-blocked.is in
+  let charged : known.if-is_some.remaining ≡ debit n st =
+    grind only (known.match-remaining.branch, known.is_some.ensures.value, known.if-is_some.branch, known.portion-out.ensures.balance) in
+  let result = known.portion-out.result in
+  (prev.0, prev.1, subst (λ m. route result.1 m u (td result.0)) (sym charged) (advance st n p ok step.2))
+
+pub session-drive-returns-then-blocked {𝓁} : ⦃the-BigInt-read : BigInt-read-Hidden {𝓁}⦄ → ⦃the-BigFloat-read : BigFloat-read-Hidden {𝓁}⦄ → ⦃the-run-Running-read : run-Running-read-Hidden {𝓁}⦄ → session-drive-returns-then-blocked-goal {𝓁}
+session-drive-returns-then-blocked generics known u can =
+  let fa = generics.F-Files.answer in
+  let f = generics.T-Teller.tell_one in
+  let td = generics.T-Teller.told in
+  let a = known.args in
+  let k = td known.session.sink in
+  let prev = known.session.invariant u (subst (λ x. generics.F-Files.possible x u) known.end-files can) in
+  let route = Path fa f a.first a.limit prev.0 (td a.teller) in
+  let p = subst (λ x. route x known.session.remaining u k) known.in-Some.is prev.2 in
+  let stopped = sym known.blocked.ensures.value ∙ known.if-blocked.is in
+  let wrote = known.tell.ensures.value ∙ ap (foldl f k) known.spent.ensures.value in
+  (prev.0, prev.1, cut smaller p stopped wrote)
+
+pub session-drive-returns {𝓁} : ⦃the-BigInt-read : BigInt-read-Hidden {𝓁}⦄ → ⦃the-BigFloat-read : BigFloat-read-Hidden {𝓁}⦄ → ⦃the-run-Running-read : run-Running-read-Hidden {𝓁}⦄ → session-drive-returns-goal {𝓁}
+session-drive-returns generics known u can =
+  let td = generics.T-Teller.told in
+  let a = known.args in
+  let prev = known.session.invariant u (subst (λ x. generics.F-Files.possible x u) known.end-files can) in
+  let route = Path generics.F-Files.answer generics.T-Teller.tell_one a.first a.limit prev.0 (td a.teller) in
+  let p = subst (λ x. route x known.session.remaining u (td known.session.sink)) known.in-None.is prev.2 in
+  (prev.0, prev.1, finish p)
+
+-- Changing the flags preserves the reference effects when both commands
+-- name the same file. This includes validation, open and parse failures.
+pub same-file : {S : Type 0} (fa : fx.Answer S) (s : S) (a b : List (List ℕ))
+    (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ)) (file : List ℕ)
+    → dr.Names a file → dr.Names b file → ss.session fa s a cwd tags read ≡ ss.session fa s b cwd tags read
+same-file fa s a b cwd tags read file p q =
+  let eq : ss.session_at fa s (ss.file_at a) a cwd tags read ≡ ss.session_at fa s (ss.file_at b) b cwd tags read =
+        rw (p.2, p.3, q.2, q.3) refl in
+  session-file fa s a cwd tags read p.0 p.1 ∙ eq ∙ sym (session-file fa s b cwd tags read q.0 q.1)
+
+-- The public file theorem for a collecting host. The same binding and
+-- replies feed the unlimited reference command. A missing limit rules
+-- out the second case of Output, for either evaluator.
+pub file-prefix : {S : Type 0} (fa : fx.Answer S) (a b : List (List ℕ))
+    (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ)) (file : List ℕ)
+    (before after : S → Type 0) (actual : List Effect)
+    → dr.Names a file → dr.Names b file → (ss.options b).1 ≡ none
+    → dr.Invocation fa (λ es e. es ++ (e ∷ [])) a cwd tags read before [] after actual
+    → (u : S) → after u → (s : S) × before s × dr.Output (ss.options a).1 (ss.session fa s b cwd tags read) actual
+file-prefix fa a b cwd tags read file before after actual p q unlimited run u can =
+  let res = run.2 u can in
+  let full = ss.left_of fa res.0 run.0 in
+  let same = run.1 res.0 ∙ same-file fa res.0 a b cwd tags read file p q in
+  (res.0, res.1, elim res.2 [
+    | inl done ↦ inl (done.2 ∙ foldl-snoc [] full ∙ same)
+    | inr hit ↦
+        let tail = ss.left_of fa u hit.0 in
+        let output = hit.6 ∙ foldl-snoc [] (hit.1 ++ ss.spent) in
+        let code : foldl dr.status 0 actual ≡ 3 =
+          ap (foldl dr.status 0) output ∙ foldl-append dr.status 0 hit.1 ss.spent in
+        inr (used hit.3, hit.4, hit.1, tail, sym same ∙ hit.5, output, code)
+  ])
+
+-- Compare two completed invocations directly when the input model fixes
+-- the starting state. Each result may have a different final state.
+pub two-runs : {S : Type 0} (fa : fx.Answer S) (a b : List (List ℕ))
+    (cwd : Option (List ℕ)) (tags : List (List ℕ)) (read : Option (List ℕ)) (file : List ℕ)
+    (before after more : S → Type 0) (actual full : List Effect)
+    → dr.Names a file → dr.Names b file → (ss.options b).1 ≡ none
+    → ((s t : S) → before s → before t → s ≡ t)
+    → dr.Invocation fa (λ es e. es ++ (e ∷ [])) a cwd tags read before [] after actual
+    → dr.Invocation fa (λ es e. es ++ (e ∷ [])) b cwd tags read before [] more full
+    → (u v : S) → after u → more v → dr.Output (ss.options a).1 full actual
+two-runs fa a b cwd tags read file before after more actual full p q unlimited fixed one two u v hu hv =
+  let x = file-prefix fa a b cwd tags read file before after actual p q unlimited one u hu in
+  let y = file-prefix fa b b cwd tags read file before more full q q unlimited two v hv in
+  let reference = λ (s : _). ss.session fa s b cwd tags read in
+  let same : full ≡ reference x.0 = elim y.2 [
+    | inl ok ↦ ok ∙ ap reference (fixed y.0 x.0 y.1 x.1)
+    | inr hit ↦ absurd (cc (sym unlimited ∙ hit.1))
+  ] in
+  subst (λ es. dr.Output (ss.options a).1 es actual) (sym same) x.2

@@ -163,6 +163,19 @@ it, since a bug in it would be in both. `Rattle.eval.specs.Lemmas.Laws`.
 | `catch-is`, `catch-parts`, `catch-closes`, `catch-handles` | All that a catch does: the innermost handler, closed (so no handler takes a second throw), its world back, the exception the newest being handled, the rest as it was. |
 | `catch-leaves` | What isn't caught is the exception itself, and leaves the machine as it was. |
 
+## One turn budget (`lemmas/Budget.antt`, #664)
+
+`eval_ir::s_listen_with(n, room, ci, bodies, state, env, left)` makes up to `n` turns and stops after the
+first that makes an event. It puts the turns it did not use in `left` (`unspent`). To run on one budget,
+take the events with `take_events` and call it again with what is left. When it gives `None` and `left` is
+0, the budget is spent and the state is ready to go on. `s_listen` is the same with the refusing binding.
+
+| Lemma in `Rattle.eval.specs.Lemmas.Budget` | What it says |
+|---|---|
+| `budget-prefix` | A running walk has taken exactly the requested turns. Continuing gives the original run, with the cut's events first. |
+| `budget-ended` | A stopped walk agrees with the full run and every larger budget, through any binding. |
+| `listen-count` | A listener that left `k` of its `n` turns made exactly `n - k` moves (`s_walk`). |
+
 ## Exported lemmas (`lemmas/Agree.antt`, #921)
 
 The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.

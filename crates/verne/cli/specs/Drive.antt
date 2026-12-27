@@ -1,0 +1,112 @@
+-- Whole sessions. The state is the stage and one optional turn balance.
+-- Teller is a Writer (foldl). The file binding is a State action. We can
+-- reason backwards about its state because a host may learn its replies
+-- only as it reads the files. No future files need to be opened early.
+from Prim.Native.Nat use ℕ, zero, ◌-◌, ◌+◌
+from std.List use List, [], ◌∷◌, ◌++◌, foldl
+from std.Bool use Bool, true, false
+from std.Option use Option, some, none
+from std.Path use ◌≡◌
+from std.Logic use ◌⊎◌
+from Rattle.cli.types use session-Effect as Effect, Write, Exit
+from native.Bool use ltb
+from native.List use length, get_or
+use Rattle.eval.specs.Foreign as fx
+use Rattle.cli.specs.Session as ss
+
+-- The status kept by the writing host on a successful return.
+abbrev pub status : ℕ → Effect → ℕ
+status c (Write fd bs) = c
+status c (Exit code) = code
+
+abbrev pub Replies : Type 0
+Replies = List fx.Reply
+
+-- One possible binding for the OS. A future is any suffix of the replies
+-- to includes. Each read puts exactly one reply in front of the suffix.
+abbrev pub replay : fx.Answer (List fx.Reply)
+replay [] q = (fx.refused fx.unbound, [])
+replay (r ∷ rs) q = (r, rs)
+
+-- An absent turn limit is never exhausted. A zero balance is tested
+-- before an advance, even when the last advance wrote something.
+abbrev pub blocked : Option ℕ → ss.Stage → Bool
+blocked (some zero) st = ss.needs_turn st
+blocked _ st = false
+
+abbrev pub debit : Option ℕ → ss.Stage → Option ℕ
+debit none st = none
+debit (some n) st = some (ss.balance n st)
+
+-- The guarantees of a finite sequence of advances. Each link accounts for
+-- the effects and the balance. The final diagnostic is outside the path.
+pub data Path {S H : Type 0} (fa : fx.Answer S) (f : H → Effect → H)
+    (first : ss.Stage) (limit : Option ℕ) (s0 : S) (h0 : H)
+    : Option ss.Stage → Option ℕ → S → H → Type 0 where
+  start : Path fa f first limit s0 h0 (some first) limit s0 h0
+  advance : (st : ss.Stage) (n : Option ℕ) {s u : S} {h k : H} {next : Option ss.Stage}
+    → Path fa f first limit s0 h0 (some st) n s h
+    → blocked n st ≡ false
+    → ss.Gave f h k (ss.left_of fa s st) (ss.left fa u next)
+    → Path fa f first limit s0 h0 next (debit n st) u k
+
+-- The charge of a path is the sum of the turns used on each advance.
+-- Without a limit there is no counter to charge.
+abbrev pub charge : Option ℕ → ss.Stage → ℕ
+charge none st = 0
+charge (some n) st = n - ss.balance n st
+
+unfoldable pub used : {S H : Type 0} {fa : fx.Answer S} {f : H → Effect → H}
+    {first : ss.Stage} {limit : Option ℕ} {s : S} {h : H}
+    {next : Option ss.Stage} {n : Option ℕ} {u : S} {k : H}
+    → Path fa f first limit s h next n u k → ℕ
+used start = 0
+used (advance st n p ok g) = used p + charge n st
+
+-- A file source describes which binding states can supply the files
+-- still to come. For each such state the path has a compatible start.
+abbrev pub Reached : {S H : Type 0} → fx.Answer S → (H → Effect → H)
+    → ss.Stage → Option ℕ → (S → Type 0) → H
+    → Option ss.Stage → Option ℕ → (S → Type 0) → H → Type 0
+Reached {S} fa f first limit before h0 next n after h =
+  (u : S) → after u → (s : S) × before s × Path fa f first limit s h0 next n u h
+
+-- The visible result. Finishing delivers the full effect list, including
+-- its exit. Cutting delivers an initial segment, then the host's error
+-- line and Exit 3. The missing suffix is the very same file continuation.
+abbrev pub Result : {S H : Type 0} → fx.Answer S → (H → Effect → H)
+    → ss.Stage → Option ℕ → S → H → S → H → Type 0
+Result fa f first limit s h0 u k =
+  let full = ss.left_of fa s first in
+  ((n : Option ℕ) × Path fa f first limit s h0 none n u k × (k ≡ foldl f h0 full))
+  ⊎ ((st : ss.Stage) × (t : List Effect) × (ss.needs_turn st ≡ true)
+      × (p : Path fa f first limit s h0 (some st) (some 0) u (foldl f h0 t)) × (limit ≡ some (used p))
+      × (full ≡ t ++ ss.left_of fa u st) × (k ≡ foldl f h0 (t ++ ss.spent)))
+
+abbrev pub Delivered : {S H : Type 0} → fx.Answer S → (H → Effect → H)
+    → ss.Stage → Option ℕ → (S → Type 0) → H → (S → Type 0) → H → Type 0
+Delivered {S} fa f first limit before h0 after k =
+  (u : S) → after u → (s : S) × before s × Result fa f first limit s h0 u k
+
+-- Open and run the command line. In particular the count is the one
+-- parsed from the arguments, and the reference effects are Session.session.
+abbrev pub Invocation : {S H : Type 0} → fx.Answer S → (H → Effect → H)
+    → List (List ℕ) → Option (List ℕ) → List (List ℕ) → Option (List ℕ)
+    → (S → Type 0) → H → (S → Type 0) → H → Type 0
+Invocation {S} fa f args cwd tags read before h0 after k =
+  (first : ss.Stage) × ((s : S) → ss.left_of fa s first ≡ ss.session fa s args cwd tags read)
+    × Delivered fa f first (ss.options args).1 before h0 after k
+
+-- Two argument vectors must actually name the same file. For example,
+-- --help in the first slot would select help, even if it named a file.
+abbrev pub Names : List (List ℕ) → List ℕ → Type 0
+Names args file = (ltb (length args) 1 ≡ false) × (ss.is_help (get_or args 1 []) ≡ false)
+  × (ltb (ss.file_at args) (length args) ≡ true) × (get_or args (ss.file_at args) [] ≡ file)
+
+-- The concrete observation, in order across both streams. The extra
+-- effects belong to the host. In particular we never strip a matching
+-- error message written by the program.
+abbrev pub Output : Option ℕ → List Effect → List Effect → Type 0
+Output limit full actual =
+  (actual ≡ full) ⊎ ((m : ℕ) × (limit ≡ some m) × (t : List Effect) × (rest : List Effect)
+    × (full ≡ t ++ rest) × (actual ≡ t ++ ss.spent) × (foldl status 0 actual ≡ 3))

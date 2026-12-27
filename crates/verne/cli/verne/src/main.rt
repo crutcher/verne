@@ -14,7 +14,7 @@
 
 use base::values::{Exception, Outcome};
 use cli::Ending;
-use cli::session::{asked_file, file_reply, open, root_of, step, step_to, wanted_file, Effect, Stage, Supplied, Teller};
+use cli::session::{root_of, run_file, wanted_file, Effect, Teller};
 use refusal_registry::REGISTRY_TSV;
 use semantics::profile::{Effects, Root};
 use show::{Show, Text};
@@ -26,6 +26,8 @@ use std::os::linux::exit_group;
 use std::os::unix::fs::MetadataExt;
 use std::path::RefPath;
 use std::thread;
+
+ghost { use Rattle.cli.specs.Drive as dr };
 
 /// What Julia's `contractuser` finds walking `path`'s prefixes (#487, `cli::paths::shown`): one tag for
 /// each `/` after the first byte, for the prefix before it, `~` when the prefix is the home directory
@@ -84,11 +86,11 @@ struct Writes {
 }
 
 impl Teller for Writes {
-    ghost Told = { ⊤ };
+    ghost Told = { ℕ };
 
-    ghost told = { λ _. tt };
+    ghost told = { λ w. w.code };
 
-    ghost tell_one = { λ _ _. tt };
+    ghost tell_one = { dr.status };
 
     #[partial]
     #[never_panics]
@@ -120,56 +122,59 @@ impl Teller for Writes {
     }
 }
 
-/// The binding that serves the file a stage asks for (#2355, ADR 0002; `asked_file`): the file's bytes,
-/// read here, or the error number the read failed with; none when it asks for none. The session's proofs
-/// hold for any reply; that this one is the file's is accepted by inspection.
-#[partial]
-#[never_panics]
-#[unconfined]
-fn serving(asked: Option<Vec<u8>>) -> Supplied {
-    match asked {
-        None => Supplied { reply: None },
-        Some(path) => match fs::read(RefPath::new(RefOsStr::from_bytes(&path))) {
-            Ok(bytes) => Supplied { reply: Some(file_reply(&path, Some(bytes), 0)) },
-            Err(e) => {
-                let errno: u32 = match e.raw_os_error() {
-                    Some(n) => if n > 0 { n as u32 } else { 0 },
-                    None => 0,
-                };
-                Supplied { reply: Some(file_reply(&path, None, errno)) }
+/// The binding that reads the files a program `include`s (#2355, ADR 0002): each path once, when the session
+/// asks for it, its bytes or the error number the read failed with. The session's proofs hold for any reply;
+/// that this one is the file's is accepted by inspection.
+mod serving {
+    use cli::session::{file_reply, Files, Reply};
+    use std::ffi::RefOsStr;
+    use std::fs;
+    use std::path::RefPath;
+
+    #[derive(Drop)]
+    pub struct Disk {}
+
+    impl Files for Disk {
+        ghost S = { dr.Replies };
+
+        ghost answer = { dr.replay };
+
+        ghost possible = { λ _ _. ⊤ };
+
+        #[partial]
+        #[never_panics]
+        #[unconfined]
+        fn read(&mut self, path: &[u8]) -> Reply {
+            match fs::read(RefPath::new(RefOsStr::from_bytes(path))) {
+                Ok(bytes) => file_reply(path, Some(bytes), 0),
+                Err(e) => {
+                    let errno: u32 = match e.raw_os_error() {
+                        Some(n) => if n > 0 { n as u32 } else { 0 },
+                        None => 0,
+                    };
+                    file_reply(path, None, errno)
+                }
             }
-        },
+        }
     }
 }
 
-/// Performs a session's effects to its exit status, as the `cli` `Semantics` profile's effect mode says
-/// (#1688): `Eager`, the binary's, performs each as soon as `step_to` tells it; `Collect` keeps them all
-/// (`step`, the collecting binding) and performs them at the end. The effects are the same either way.
-/// Before each step, a file the session asks for is read (`serving`). It loops for as long as the program
-/// runs, which may be for ever.
+/// Performs a session's effects to its exit status (`run_file`), as the `cli` `Semantics` profile's effect mode
+/// says (#1688): `Eager`, the binary's, performs each as soon as it is told; `Collect` keeps them all and performs
+/// them at the end. The effects are the same either way. It loops for as long as the program runs, which may be
+/// for ever, unless the arguments have a budget (#664).
 #[partial]
 #[never_panics]
 #[unconfined]
-fn perform(first: Stage, dev: bool) -> Writes {
+fn perform(args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>, dev: bool) -> Writes
+    ensures { specs.Performed args.now cwd.now tags.now read.now result.code }
+{
+    let mut files = serving::Disk {};
     let mut writes = Writes { code: 0, dev, report: Vec::new(), thrown: None };
-    let mut next = Some(first);
     match semantics::profile::cli().effects {
-        Effects::Eager => {
-            while let Some(stage) = next {
-                let mut host = serving(asked_file(&stage));
-                let (w, rest) = step_to(MOVES, stage, writes, &mut host);
-                writes = w;
-                next = rest;
-            }
-        }
+        Effects::Eager => writes = run_file(args, cwd, tags, read, MOVES, writes, &mut files),
         Effects::Collect => {
-            let mut all: Vec<Effect> = Vec::new();
-            while let Some(stage) = next {
-                let mut host = serving(asked_file(&stage));
-                let (mut some, rest) = step(MOVES, stage, &mut host);
-                all.append(&mut some);
-                next = rest;
-            }
+            let all: Vec<Effect> = run_file(args, cwd, tags, read, MOVES, Vec::new(), &mut files);
             writes.tell(all);
         }
     }
@@ -427,7 +432,7 @@ fn main() -> u8 {
     let (status, _) = thread::join_with_stack(
         1 << 30,
         || {
-            let writes = perform(open(&args, &cwd, &tags, &read), dev);
+            let writes = perform(&args, &cwd, &tags, &read, dev);
             if dev && writes.code != 0 {
                 let _ = io::write_all(2, &dev_note(&writes.report, evaluator, &writes.thrown));
             }

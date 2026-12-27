@@ -16,7 +16,8 @@ inside itself, on the host's stack. Three things follow.
 
 - **The budget can't be shared.** The callee starts with the fuel its caller has left, but nothing comes
   back, so a loop of calls spends the same fuel again in each (#664). The machine keeps this rule for
-  now, so that the two agree; a budget for a whole run is a later choice, for both at once.
+  now, so that the two agree; a budget for a whole run is a later choice, for both at once. A host can count
+  the machine's turns from outside ([below](#one-budget-across-calls)), which changes neither.
 - **Depth costs native stack,** about 3 KB a call, on a thread that has to reserve 1 GiB.
 - **Nobody can look at the callers.** A collector needs their frames as roots (M8), and `try` needs
   their handlers (M10). In the host's stack, neither the spec nor the code can read them.
@@ -64,6 +65,44 @@ request record; the drivers (`s_run_with`, `s_listen_with`), which hold the bind
 the machine (`Machine × S`), serve it at the next turn (`turn`) by the binding's model, and `move` never
 sees the binding. So lowering's proofs, over the refusing binding's instances `s_run` and `s_listen`, are
 unchanged, and the agreement (`s_eval_ir_in_with-agrees`) holds for every binding's model and state.
+
+## One budget across calls
+
+`verne --budget N FILE` runs on the machine and stops it before turn `N + 1` (#664). A turn is one step of
+the machine: one lowered statement, the way into a method or back out of it, or the answer to a foreign call.
+The end takes a turn too, and an end on turn `N` stands, also an error's. The count lives in the host's loop,
+not in the machine: no step, no state and no fuel changed.
+
+For the machine alone, [`Budget.antt`](../../crates/verne/eval/lemmas/Budget.antt) says what `s_walk`, at most `N` turns,
+has to do with the whole run `s_run_with`, through any binding:
+
+- `budget-ended`: a walk that ended has the whole run's result, machine and binding state, and so has every
+  longer walk.
+- `budget-prefix`: a walk that didn't end made exactly `N` turns. The run goes on from there to the same end, and
+  its events are those before the cut, then those after it.
+- `listen-count`: the listener `s_listen_with`, which pauses after each event, made `N - k` turns when it gives
+  back `k`. So the turns of a run add up the same however often it pauses.
+
+## One budget over a file
+
+The binary's loop (`run_file`, `drive`) carries what is left from one advance to the next: past events, into the
+next statement, into an included file and out of it. Opening, parsing and lowering a file or a statement is free,
+so a file can still end with 0 turns left. When 0 are left and the next advance needs a turn, the loop tells the
+host's binding `ERROR: verne budget spent` and exit status 3. That is the host's decision and never an exception
+in the program.
+
+[`Drive.antt`](../../crates/verne/cli/specs/Drive.antt) states it for a run that returns, and
+[its proof](../../crates/verne/cli/proofs/Drive.antt) is of the loop the binary runs:
+
+- The effects are the whole of `Session.session`, the same as without a budget, or a first part of them and then
+  the budget's two effects (`prefix`, `two-runs`). Both runs must get the same bytes for the same files.
+- A cut comes only when the next advance needs a turn, and the turns charged on the way add up to `N` (`account`,
+  `cut`). Each advance is charged what `listen-count` counts.
+
+**What it doesn't say.** `Path` ties each stage to the next by the effects still to come, not by the machine's
+steps. So these theorems don't exclude a loop that charged turns without moving; that the cut falls on the file's
+turn `N`, and that a larger budget never gives less, follows from reading `drive` and is tested. They also say
+nothing of a run that never returns, of the prelude, or of the system's reads and writes.
 
 ## What stays
 
