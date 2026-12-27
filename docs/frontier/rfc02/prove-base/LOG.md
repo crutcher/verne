@@ -108,6 +108,12 @@ The lines are a fair comparison. The minutes are none: both had the old proof's 
 - **The path finder gave way on `powermod`,** whose multiplier for fast division is computed by a loop two calls deeper: 32 paths in 6 minutes and 6 it couldn't join, and some lemmas too long for `rw`. The prover cut the paths at two more places with a script of its own (`antt/steps.py`). `paths.py` was made to turn every word at a head into a variable meanwhile, also in structs and waiting frames; it hasn't been tried on `powermod` since.
 - **A path of this machine was published:** `antt-project.json` in commit `53f1cff9` names the folder of AnTT's library. `run.sh` writes that file now, and git ignores it. The commit stays in the pushed history, since nothing is force-pushed: a line for the report.
 
+## The patched `nextpow` (2026-12-27)
+
+- The machine's part came from `paths.py` without a change: three paths, and a fourth that no x takes (x > 0 and x < 0 at once). The old proof's lemmas about numbers moved to `NextpowNum.antt`, and both proofs use them.
+- **A session of rc1 doesn't lower as the build of rc1 did.** Evaluated in a session, rc1's own `nextpow` has 94 statements, the shipped one 96: the session uses JuliaLowering, the build used the old front end. Neither `Core._setlowerer!` nor `Base.fl_toplevel_eval` alone brings the shipped code back; both together do, and `export.jl` uses them when `PATCH` names a file.
+- *Not tried:* the same theorem for the code that JuliaLowering makes of the patched method.
+
 ## Next step
 
 The report is written. After that: `paths.py` should cut long paths by itself; a heap for `paths.py`, words that compute by themselves when they are closed, and a loop whose head has more frames below than one.

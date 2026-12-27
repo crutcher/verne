@@ -3,6 +3,17 @@
 # The run on SAMPLES finds which methods, types and globals are reached. A method that no sample reaches is missing from
 # the image, and then the kernel gets stuck there: that can make a proof fail and can't make a false one pass.
 include("KBoot.jl")
+# PATCH=FILE evaluates the methods in FILE into Base first. The image is then of rc1 with these methods in place of its own.
+const PATCH=get(ENV,"PATCH","")
+# A session of rc1 lowers with JuliaLowering, but the build of rc1 lowered Base with its old front end, and the code differs a little.
+# So the old one does it here: with rc1's own text as PATCH, the image is the same as without PATCH (`patched/run.ts same`).
+if PATCH!=""
+    let l=Core._lower
+        Core._setlowerer!(Base.fl_lower)
+        Base.fl_toplevel_eval(Base,Base.fl_parse(read(PATCH,String),basename(PATCH),1,0,:all,Base.FLISP_EDITION)[1])
+        Core._setlowerer!(l)
+    end
+end
 const E=Int[0,1,-1,2,-2,3,-3,7,10,12,-12,63,64,100,1000,2^62,typemin(Int),typemin(Int)+1,typemax(Int),typemax(Int)-1]
 const pairs2=[(a,b) for a in E for b in E]
 const SAMPLES=Any[
@@ -129,7 +140,7 @@ open(ARGS[1],"w") do io
     rows(d)=list(["record { asks = $(list(string.(k))); gives = $(d[k]) }" for k in sort!(collect(keys(d)))])
     ft=[(p,rows(facts[p])) for p in fs]
     sort!(collect(primset))
-    println(io,"-- Written by export/export.jl from Julia 1.14.0-rc1: the lowered code of the ten functions and of all that they reach.")
+    println(io,"-- Written by export/export.jl from Julia 1.14.0-rc1$(PATCH=="" ? "" : " with the methods of $(basename(PATCH)) evaluated into Base"): the lowered code of the ten functions and of all that they reach.")
     println(io,"from Prim.Native.Nat use ℕ\nfrom std.Bool use false, true\nfrom std.List use List, [], ◌∷◌\nfrom std.Option use none, some")
     println(io,"from base.Kernel use Body, Entry, Fact, Image, Primitive, Stmt, Tree, Val, atom, bool, call, defined, empty, flt, fn, fork, goto, ifnot, int, leaf, lit, md, more, new, new_of, newvar, nothing, obj, prim, ref, ret, slot, sparam, ssa, str, strange, sym, tip, tup, ty")
     println(io,"from base.Kernel use ",join(sort!(collect(primset)),", "),"\n")

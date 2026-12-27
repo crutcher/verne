@@ -14,4 +14,12 @@ Check everything from nothing: `antt/run.sh check --no-cache src` (5 to 20 s). C
 
 **What is trusted:** AnTT with its native numbers; the exporter and its tables of methods and types, taken from one world of a fresh session; that `step` and the 60 primitives of `Kernel.antt` are Julia's.
 
-**What isn't claimed:** what an exception holds, only its type. `factorial` above 20, `powermod` with a negative power. Which of the many coefficients `gcdx` gives. A vector whose size says more than its memory holds, or whose bytes another memory shares (`unsafe_wrap`). That Julia's compiler, or a processor, keeps the meaning of the lowered code.
+## The patched `nextpow`
+
+`patched/` is about rc1 with one method changed, the `nextpow` of `patched/nextpow.jl` (JuliaLang/julia issue 45880: above 2^62, rc1's own gives a negative number). **For every `x::Int64`, `nextpow(2, x)` throws a `DomainError` if x ≤ 0, returns the least power of two that is at least x if 0 < x ≤ 2^62, and throws an `OverflowError` if x > 2^62. Whenever it returns, the number is right.** These are `Nextpow_patched` and `Never_wrong` in `patched/src/Statement.antt`, proved in `patched/src/Nextpow.antt`.
+
+`bun patched/run.ts check` checks it from nothing (3 s); the head of `run.ts` lists the other commands. The image comes from the same exporter, which first evaluates the method into rc1's `Base`, with the front end that built `Base`. `run.ts same` tests this way of patching: with rc1's own text it gives the image of `antt/src` again. `run.ts mutants` plants four mistakes; each time the proof fails, and AnTT proves that the claim is false there.
+
+Trusted: the same as above. Not claimed: other bases than 2, other types than `Int64`, and what the exceptions hold.
+
+**What isn't claimed of the twenty-two:** what an exception holds, only its type. `factorial` above 20, `powermod` with a negative power. Which of the many coefficients `gcdx` gives. A vector whose size says more than its memory holds, or whose bytes another memory shares (`unsafe_wrap`). That Julia's compiler, or a processor, keeps the meaning of the lowered code.
