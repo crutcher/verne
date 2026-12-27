@@ -1,14 +1,14 @@
 # RFC 10: When fast code may replace a stretch of a run
 
-> **Verdict: pending review.** Third version, 2026-12-27, against `main` at `b08fa24ea`. It replaces
+> **Proposed, third version,** 2026-12-27, against `main` at `b08fa24ea`. It replaces
 > [the second][v2] and [the first][v1]. Tracking issue: #2907.
 
 *Julia means 1.14.0-rc1. **Proved**: accepted by AnTT or Rattle, without holes. **Ran**: compared or measured, not
 proved.*
 
-## What we ask
+## What this decides
 
-Accepting this merges nothing. It ends in [four yes-or-no questions](#questions).
+Where fast code may enter, what it must prove, and when it comes: [four decisions](#decisions).
 
 Speed work waits until the language features are complete, a working rule that [ADR 0011][adr] records. So this RFC
 doesn't argue from speed. It says what a fast version owes the machine, so that one can be added or removed later
@@ -80,12 +80,12 @@ Declining costs time too. Step 2 must show how much.
 
 ## The way into `main`
 
-Each step is its own pull request. Steps 4 and 5 are two ways to fill one table; either can be refused alone. To take a
-step back, delete the lemma's file or the hook, or empty the table.
+Each step is its own pull request. Steps 4 and 5 are two ways to fill one table. To take a step back,
+delete the lemma's file or the hook, or empty the table.
 
 | Step | What you'd read | Merge it if |
 |---|---|---|
-| **1. The lemma,** #2917 | 139 lines of AnTT; nothing runs | it states the contract that you want |
+| **1. The lemma,** #2917 | 139 lines of AnTT; nothing runs | it states the contract above |
 | **2. The hook, with an empty table** | [some 20 lines][hookrt] in `eval_ir.rt`, and their proof | `s_listen_with`'s contract stays word for word, and the cost of asking is shown |
 | **3. Two rows by hand,** with the guard on the value | in the trial [211 lines of Rattle][rows], 97 of specs, 296 of proof | they decline after a `using` that changes `+`, and each has a test that fails when the table is empty |
 | **4. The table filled at run time** | in [the trial][table] some 1,450 lines | a second person has read it, and it passes step 3's tests |
@@ -103,17 +103,18 @@ step back, delete the lemma's file or the hook, or empty the table.
 - **Rewrites inside `XCode`** (#1695, #1711). The interpreter still runs the result. Inlining takes the same things for
   granted as a row.
 
-## Questions
+## Decisions
 
-1. **Is #2917's lemma welcome in `eval`?** If not, it stays on its branch.
-2. **May we propose steps 2 and 3 for `main` before the language features are complete?** If not, they wait on their
-   branches, and nothing else waits for them.
-3. **Is "after dispatch, in the machine's listener" the right place for fast code to enter?** If not, steps 2 to 5 fall.
-4. **May a proved row stand behind `Base`'s source?** Stand-ins such as `!=` are giving way to it (#2065, #2944).
-   The host code could come back as a row: dispatch chooses first, and the guard must cover what the source calls, such as
-   `==`. So a program's own method wins. For `!=` both give the same answer ([proved][theorems]). **Can it be done?
-   Yes for `!=` on two `Int64`, over #2944: a hit gives the machine's own state, proved in a local AnTT trial, to come
-   with the implementation.** A program's own `==` on `Int64` is refused (#3102).
+1. **#2917's lemma belongs in `eval`, as step 1.** It is the contract that every fast version must meet. We'd change it
+   if `State` or `move` changed.
+2. **Steps 2 and 3 wait in float until the language features are complete.** That is ADR 0011's working rule, and
+   nothing else waits for them. If it changes, they come sooner.
+3. **Fast code enters after dispatch, in the machine's listener, and nowhere else.** So a program's own method always
+   wins, and one lemma serves every row. A listener that no longer decides where a run pauses would change this.
+4. **Where a stand-in gives way to `Base`'s source (#2065, #2944), host code comes back only as a proved row behind
+   it.** Its guard covers what the source calls, such as `==`. For `!=` on two `Int64`, over #2944, it can be done: a
+   hit gives the machine's own state, proved in a local AnTT trial, to come with the implementation. We'd drop it if
+   guards cost more than they save.
 
 [v1]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/frontier/rfcs/10-performance-runway.md
 [v2]: https://github.com/crutcher/verne/blob/e54186491/docs/frontier/rfcs/10-performance-runway.md
@@ -139,4 +140,3 @@ step back, delete the lemma's file or the hook, or empty the table.
 [redefine]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/redefine/README.md
 [sink]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-sink/README.md
 [base]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/melt-base/README.md
-[theorems]: https://github.com/crutcher/verne/blob/3933e3bbf/docs/frontier/rfc02/base-theorems/README.md
