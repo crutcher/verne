@@ -21,8 +21,9 @@
  * - `flags`, comma-separated or `-`: `core` (Core's function, under `Core.Builtin`), `proc` (reads the
  *   process's definitions), `nofn` (no function value a program can read), `kw` (Base's function has
  *   methods that take keywords, `!isempty(Base.kwarg_decl(m))` for one of `methods(f)` in the reference
- *   Julia: a keyword call of it is refused, not a `MethodError`, #2559), and `fuzz` (eval's difftest
- *   driver calls it by name, in table order).
+ *   Julia: a keyword call of it is refused, not a `MethodError`, #2559), `num` (Base's methods of it on a
+ *   `Number` go through promotion or `Number`'s generic fallbacks: an instance of a program's own number
+ *   given to it is refused, #1070), and `fuzz` (eval's difftest driver calls it by name, in table order).
  *
  * Each intrinsic is also called by the name its value shows, `Core.Intrinsics.NAME`; those rows are
  * derived, not written.
@@ -44,7 +45,7 @@ export const INTRINSIC_BASE = 1000;
 /** How many names each part of `op_of`'s code looks up (#2352). */
 const LOOKUP_PART = 80;
 export const INTRINSIC_PREFIX = "Core.Intrinsics.";
-const FLAGS = new Set(["core", "proc", "nofn", "kw", "fuzz"]);
+const FLAGS = new Set(["core", "proc", "nofn", "kw", "num", "fuzz"]);
 const HEADER = "key\tname\tkind\tprints\tnothrow\tmin\tmax\tflags";
 
 export type Row = {
@@ -198,6 +199,7 @@ export function code(rows: Row[]): string {
   const core = member(flagged(rows, "core"));
   const proc = member(flagged(rows, "proc"));
   const kw = member(flagged(rows, "kw"));
+  const num = member(flagged(rows, "num"));
   const nofn = notMember(flagged(rows, "nofn"));
   const o: string[] = [];
   o.push(
@@ -236,6 +238,13 @@ export function code(rows: Row[]): string {
     `    ensures { result ≡ spec.kw_op k }`,
     `{`,
     `    ${kw.code}`,
+    `}`,
+    ``,
+    `/// Whether operation \`k\`'s methods in Base on a \`Number\` promote, or are \`Number\`'s generic fallbacks (\`spec.num_op\`, #1070).`,
+    `pub fn num_op(k: u64) -> bool`,
+    `    ensures { result ≡ spec.num_op k }`,
+    `{`,
+    `    ${num.code}`,
     `}`,
     ``,
     `/// Whether operation \`k\`'s function is Core's (\`spec.core_op\`).`,
@@ -321,6 +330,7 @@ export function spec(rows: Row[]): string {
   const core = member(flagged(rows, "core"));
   const proc = member(flagged(rows, "proc"));
   const kw = member(flagged(rows, "kw"));
+  const num = member(flagged(rows, "num"));
   const nofn = notMember(flagged(rows, "nofn"));
   const o: string[] = [];
   o.push(
@@ -418,6 +428,12 @@ export function spec(rows: Row[]): string {
     `-- of it may run, or throw what its keywords' names decide, which \`Core.kwcall\` doesn't get yet (#2046).`,
     `abbrev pub kw_op : ℕ → Bool`,
     `kw_op k = ${kw.spec}`,
+    ``,
+    `-- Whether operation \`k\`'s methods in Base on a \`Number\` go through promotion or \`Number\`'s generic`,
+    `-- fallbacks (#1070): rc1 answers an instance of a program's own number by \`promote\`'s error, or a`,
+    `-- method of Base's that the program's type doesn't have, which no builtin can tell apart, so it is refused.`,
+    `abbrev pub num_op : ℕ → Bool`,
+    `num_op k = ${num.spec}`,
     ``,
     `-- Whether operation \`k\`'s function is Core's, under \`Core.Builtin\`.`,
     `abbrev pub core_op : ℕ → Bool`,
