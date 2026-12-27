@@ -2,4 +2,8 @@
 # Lifted by: #1851
 need(x; k) = x + k
 println(need(1; k = 2))
-need(1)
+try
+    need(1)
+catch e
+    println(typeof(e))
+end

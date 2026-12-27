@@ -2,4 +2,8 @@
 # Lifted by: #1851
 scaled(x; by = 2) = x * by
 println(scaled(3; by = 1))
-scaled(3; times = 2)
+try
+    scaled(3; times = 2)
+catch e
+    println(typeof(e))
+end
