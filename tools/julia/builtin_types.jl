@@ -29,7 +29,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #2585: a type variable's type, `typeof(TypeVar(:T))`, and a value a program calls.
     TypeVar,
     # #1450: the integers and floats of any size, `Base.GMP`'s and `Base.MPFR`'s.
-    BigInt, BigFloat]
+    BigInt, BigFloat,
+    # #2058: the vector of anything and its supertypes, and what its cell holds (#2059).
+    AbstractVector{Any}, DenseVector{Any}, Vector{Any}, Ref{Any}, Memory{Any}, MemoryRef{Any}]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
@@ -42,7 +44,10 @@ sup(T) = supertype(T) === Any ? NO_SUPER : index(supertype(T))
 flags(T) = Int(isabstracttype(T)) | Int(isprimitivetype(T)) << 1 | Int(ismutabletype(T)) << 2 | Int(isbitstype(T)) << 3 |
     Int(startswith(repr(T), "Core.")) << 4
 # A constant's name: the type's name in capitals, its parameters joined by `_` (`ABSTRACTVECTOR_INT64`).
-constname(T) = uppercase(join([string(nameof(T)); [string(p) for p in T.parameters]], "_"))
+# The vector of anything and what its cell holds go by Julia's names, not their `nameof`'s (`Array`).
+const CONSTNAMES = IdDict{Any, String}(AbstractVector{Any} => "ABSTRACTVECTOR_ANY", DenseVector{Any} => "DENSEVECTOR_ANY",
+    Vector{Any} => "VECTOR_ANY", Memory{Any} => "MEMORY_ANY", MemoryRef{Any} => "MEMORYREF_ANY")
+constname(T) = haskey(CONSTNAMES, T) ? CONSTNAMES[T] : uppercase(join([string(nameof(T)); [string(p) for p in T.parameters]], "_"))
 # A concrete bits type's size (a primitive's, `Nothing`'s 0, `UnitRange{Int64}`'s 16); 0 for the rest.
 size(T) = isconcretetype(T) && isbitstype(T) ? sizeof(T) : 0
 
@@ -54,15 +59,18 @@ end
 # M9 (#1224): a parametric instantiation is an instance of its type name (Julia's `TypeName`, which an
 # alias shares: `AbstractVector{Int64}` is `AbstractArray{Int64, 1}`), with its parameters. A type name
 # isn't a declaration: it is in a table of its own. A parameter is a declared type (kind 0, its
-# declaration's index), an `Int` (kind 1) or a `Bool` (kind 2); a builtin instance has at most two.
+# declaration's index), an `Int` (kind 1), a `Bool` (kind 2) or `Any` (kind 3); a builtin instance has at most two.
 const NO_WRAPPER = 65535
 # Type names that no builtin declaration instantiates, but that are needed as type names (#2044):
 # `NamedTuple`, whose instances are made at run time.
 const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name]
-const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters)]; EXTRA_TYPENAMES])
-wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
-params(T) = T isa DataType ? collect(T.parameters) : []
+# PROTOTYPE: a memory and its reference have three parameters, which the tables don't hold yet.
+unheld(T) = T === Memory{Any} || T === MemoryRef{Any}
+const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters) && !unheld(T)]; EXTRA_TYPENAMES])
+wrapper(T) = T isa DataType && !isempty(T.parameters) && !unheld(T) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
+params(T) = T isa DataType && !unheld(T) ? collect(T.parameters) : []
 function param(p)
+    p === Any && return (3, 0)
     p isa Type && return (0, index(p))
     p isa Bool && return (2, Int(p))
     p isa Int && 0 <= p < 2^32 && return (1, p)
