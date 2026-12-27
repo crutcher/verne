@@ -16,6 +16,8 @@ function action(m, expr, probe=false)
             3
         elseif startswith(t, "cannot rename")
             4
+        elseif startswith(t, "invalid method definition")
+            8
         elseif startswith(t, "invalid ") && occursin(" path", t)
             5
         else

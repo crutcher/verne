@@ -43,12 +43,12 @@ const chunks = <T,>(xs: T[], n: number) => Array.from({ length: Math.ceil(xs.len
 type Answer = { rows: number[]; said: string; left: number[] };
 const listing = (xs: (string | number)[]) => (xs.length ? "[ " + xs.join(", ") + " ]" : "[]");
 const term = (g: Graph) =>
-  `batch ${g.edition !== "1.13"} ${g.size} ${listing(g.bare)} ${listing(g.events.map(e => e.term.replace(/^write /, "write_ ")))} ` +
+  `batch ${g.edition !== "1.13"} ${g.size} ${listing(g.bare)} ${listing(g.events.map(e => e.expr.startsWith(":(macro ") ? e.term.replace("letConst", "letMacro") : e.term.replace(/^write /, "write_ ")))} ` +
   listing(g.queries.map(([w, m, x]) => `(${w}, (${m}, ${x}))`));
 const header = `from Prim.Native.Nat use ℕ
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
-from naming.Graphs use batch, flag, letConst, letGlobal, probe, take, useAll, write_
+from naming.Graphs use batch, flag, letConst, letGlobal, letMacro, probe, take, useAll, write_
 
 results : List (List ℕ)
 results = [
@@ -133,15 +133,17 @@ async function ask(tag: string, graphs: Graph[]): Promise<Asked[]> {
 // ---- What differs, and what DEPARTURES.md says about it
 
 const fields = ["value", "defined", "owner", "public", "exported", "names", "all", "imported", "usings", "allFlags"];
+// value, defined, owner, and `names` with `all=true` (DEPARTURES.md, found after the run)
+const named = (field: number) => field < 3 || field === 6 || field === 9;
 const load = () => JSON.parse(read("manifest.json")) as { runner: string; sources: string[]; editions: string[]; answers: Answer[] };
 const differs = (a: Answer, b: Asked) => "stopped" in b || a.said !== b.said || a.rows.some((x, i) => x !== b.rows[i]);
 
-/** The numbers of the questions about an older world that differ only in value, defined or owner. */
+/** The numbers of the questions about an older world that differ in what a later constant can change: `named` below. */
 function older(g: Graph, a: Answer, b: { rows: number[] }) {
   const out = new Set<number>();
   a.rows.forEach((x, i) => {
     const q = Math.floor((i - g.events.length) / 10), field = (i - g.events.length) % 10;
-    if (x !== b.rows[i] && q >= 0 && field < 3 && g.queries[q][0] < g.events.length) out.add(q);
+    if (x !== b.rows[i] && q >= 0 && named(field) && g.queries[q][0] < g.events.length) out.add(q);
   });
   return [...out];
 }
@@ -198,9 +200,10 @@ function summary() {
       if (x === b.rows[k]) return;
       const j = k - g.events.length, q = Math.floor(j / 10), at = cuts.get(`${i} ${q}`);
       const [w, , name] = j < 0 ? [0, 0, 0] : g.queries[q];
-      // a later constant of that name, which rc2 lets the older world see
-      const later = j >= 0 && g.events.slice(w).some(e => /^letConst/.test(e.term));
-      if (j >= 0 && j % 10 < 3 && later && at && !("stopped" in at) && at.rows[at.rows.length - 10 + (j % 10)] === x) { by2 = true; return; }
+      // a later constant of that name, or of one that it is imported as, which rc2 lets the older world see
+      const names = new Set([name, ...g.events.flatMap(e => { const t = /^take \(\d+, (\d+)\) \(\d+, (\d+)\)/.exec(e.term); return t && +t[1] === name ? [+t[2]] : []; })]);
+      const later = j >= 0 && g.events.slice(w).some(e => { const t = /^letConst \(\d+, (\d+)\)/.exec(e.term); return !!t && names.has(+t[1]); });
+      if (j >= 0 && named(j % 10) && later && at && !("stopped" in at) && at.rows[at.rows.length - 10 + (j % 10)] === x) { by2 = true; return; }
       wrong.push([ids[i], j < 0 ? `${k} ${g.events[k].term}` : g.queries[q].join(","), j < 0 ? "status" : fields[j % 10], x, b.rows[k]].join("\t"));
     });
     if (a.said !== b.said && !by3 || by3 && without_using(a) !== b.said) wrong.push([ids[i], "", "warnings", JSON.stringify(a.said), JSON.stringify(b.said)].join("\t"));

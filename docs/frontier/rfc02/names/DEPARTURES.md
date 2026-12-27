@@ -55,4 +55,10 @@ Each program is drawn from its number alone, by the generator of this commit.
 
 ## Found after the run
 
-Nothing yet.
+- **More of number 2: `names(m; all=true, world=w)`** (13 programs: 6 of the 15,000, 7 of the 4,000). A name that was only declared, by
+  `global x`, is missing from the answer for an older world once a later `const x = 1` has come. Before, rc2 has it there. The reason is number
+  2 itself: what comes later changes an older world. It is tested in the same way, by the program that stops at `w`.
+
+What the first run also showed, and what was then repaired in the definition instead of listed: which module of a circle Julia names as the
+owner, whether a repeated import in a circle warns again, and the errors for a macro whose name was imported (`generic_row`). The first run had
+73 wrong of the 4,000 circles and 6 of the 15,000 graphs; the harness then also learned that defining a macro isn't a `const`.
