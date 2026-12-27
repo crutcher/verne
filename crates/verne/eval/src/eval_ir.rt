@@ -17,7 +17,7 @@ use crate::foreign::{call_request, global_request, outcome_of, refusal, Reply, R
 use crate::process::{assign, assign_error, assignable, constable, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
 use dispatch::{dispatch_cached, new_cache, static_params, Dispatched};
 use types::show::{push_decl_name, valid_name};
-use types::type_of::lookup_tuple;
+use types::type_of::{lookup_tuple, typeof_value};
 use types::builtins::{ABSTRACTARRAY_INT64_1, COUNT, FUNCTION, NUMBER};
 use types::flags::decl_abstract;
 use types::{intern, nominal_le, Decl, Node};
@@ -563,6 +563,56 @@ pub fn construct(fv: &Value, vs: &[Value], ds: &mut Defs) -> Outcome
         return Outcome::Thrown(Exception::Unsupported);
     }
     crate::reflect::convert_of(fv, &vs[0], ds)
+}
+
+/// `NamedTuple{names}(args)` (`cs.partial_new`, #2044, layer V3a), as rc1's `(NamedTuple{names})(args::Tuple)`
+/// (boot.jl:1019): `NamedTuple{names, typeof(args)}(args)`, so the names are checked only now
+/// (`params::named_with`), then constructed (`construct`). Another number of arguments, or one that isn't
+/// a tuple (rc1's constructors from a NamedTuple or an iterable, or a `MethodError`), isn't supported yet.
+pub fn partial_new(ns: &[Vec<u8>], vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (cs.partial_new ns.now vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (cs.partial_new ns.now vs.now ds.old).1 }
+{
+    if vs.len() != 1 {
+        return Outcome::Thrown(Exception::Refused(1540));
+    }
+    let Value::Tuple(_) = &vs[0] else {
+        return Outcome::Thrown(Exception::Refused(1540));
+    };
+    let found = typeof_value(&mut ds.store, &vs[0]);
+    ds.cache = new_cache();
+    let Some(k) = found else {
+        return Outcome::Thrown(Exception::Refused(1541));
+    };
+    if k >= 4294967296 {
+        return Outcome::Thrown(Exception::Refused(1541));
+    }
+    let tv = crate::reflect::type_at(&ds.store, &ds.decls, k as u32);
+    match crate::params::named_with(ns, None, &tv, ds) {
+        Outcome::Ok(fv) => construct(&fv, vs, ds),
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// The names of a callee that is `NamedTuple{names}` (`cs.partial_of`, #2044), in the open store `g`.
+fn partial_of(g: &[types::gstore::GNode], fv: &Value) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ cs.partial_of g.now fv.now }
+{
+    match fv {
+        Value::Type(TyRef::TyG(h, _, _), _) => crate::params::partial_names(g, *h),
+        _ => None,
+    }
+}
+
+/// `NamedTuple{names}(args)` called (`spec.partial_m`, #2044): `partial_new` in the machine's definitions.
+fn partial_m(ns: &[Vec<u8>], vs: &[Value], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.partial_m ns.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.partial_m ns.now vs.now m.old).1 }
+{
+    match partial_new(ns, vs, &mut m.process.defs) {
+        Outcome::Ok(v) => SValued::Done(Called::Ready(v)),
+        Outcome::Thrown(e) => SValued::Fail(e),
+    }
 }
 
 /// `T(x)` for a type under `Number` that no method takes `x` for: `convert(T, x)` (`spec.ctor_convert`,
@@ -1715,7 +1765,12 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
     ensures { m.new ≡ (spec.s_apply bodies.now dl fv.now vs.now m.old).1 }
 {
     let Some(ct) = call_type_d(&mut m.process.defs, fv, vs) else {
-        return SValued::Fail(Exception::Unsupported)
+        // An open callee: `NamedTuple{names}` is constructed (#2044); no method can be one of its, since
+        // every method's callee type is closed.
+        return match partial_of(&m.process.defs.g, fv) {
+            Some(ns) => partial_m(&ns, vs, m),
+            None => SValued::Fail(Exception::Unsupported),
+        };
     };
     if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
         return SValued::Fail(Exception::Unsupported);
@@ -1799,6 +1854,12 @@ pub fn bare_ctor(fv: &Value, vs: &[Value], defs: &mut Defs) -> Outcome
 {
     let (h, name) = match fv {
         Value::Type(TyRef::TyA(h), n) => (*h, n.as_ref().clone()),
+        Value::Type(TyRef::TyG(g, _, _), _) => {
+            return match crate::params::partial_names(&defs.g, *g) {
+                Some(ns) => partial_new(&ns, vs, defs),
+                None => Outcome::Thrown(Exception::Unsupported),
+            };
+        }
         _ => return Outcome::Thrown(Exception::Unsupported),
     };
     let Some(ct) = call_type_d(defs, fv, vs) else {
