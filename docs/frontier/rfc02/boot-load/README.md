@@ -29,6 +29,38 @@ nice -n 19 bun docs/frontier/rfc02/boot-load/run.ts --base --prove
 A stopped form, incomplete input or an unexplained difference makes the
 command fail.
 
+## Stopping and resuming
+
+The limit is per form. One Julia move costs one unit. Setting up a form,
+validating a host request and supplying the captured lowerer callback are
+free. [Loader.antt](Loader.antt) reduces this work until the form ends
+or its next move is known. A reply to a host request takes a move.
+
+* `walk fuel forms 0 0 [] (start_at image)` returns a result and trace.
+  The result counts successful forms and every move, including a partial
+  form's. A cut has `some c` in `result.cut`. The pending input is
+  `c.input`. Its command list, current turn and earlier definitions let
+  the loader finish the form and compute its trace row. The trace contains
+  the completed forms and the first failure, with no row for a cut.
+* `resume extra trace` gives the interrupted form `extra` moves and
+  increases the per-form budget by that much for later forms. `paused`
+  proves equality to starting afresh at the larger budget, down to the
+  final state and every trace row. `stable` proves that a larger limit
+  changes nothing after a non-cut outcome, including an error.
+* An include saves the main task. Its file shares the heap, definitions,
+  allocation counters and other tasks. On return the loader restores
+  just the caller and queues `file_value`. Even a `CodeInfo` returned
+  by the file is a value here. The loader handles the cold main thread.
+  A complete script pairs every opening with a closing. The caller may
+  also ask for a prefix that ends inside a file.
+  These laws cover the driver. They exclude capture and the operating
+  system.
+
+[Cuts.antt](Cuts.antt) runs in the initial AnTT checks. It covers two
+writes followed by a file load, split include forms, a lowerer callback
+and missing or mismatched requests. A genuine Julia exception survives
+even when the rest of the script can no longer run.
+
 ## What it says
 
 * **The world has the same names, exports, module uses, type shapes, methods
