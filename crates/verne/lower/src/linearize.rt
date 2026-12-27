@@ -271,26 +271,31 @@ fn seq_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     }
 }
 
-/// An argument as a keyword's value (`true`), or itself, put back together (`lw.kw_of`).
-fn kw_split(e: Res) -> (bool, Res)
-    ensures some { (v : _) → lw.kw_of (lw.rspine e) ≡ some v → result ≡ (true, v) }
-    ensures none { lw.kw_of (lw.rspine e) ≡ none → result ≡ (false, e) }
+/// An argument as a keyword's value (`true`), or itself, put back together (`lw.kw_of`); and the
+/// keyword's name (`lw.entry_name`, #2046).
+fn kw_split(e: Res) -> ((bool, Res), Vec<u8>)
+    ensures some { (v : _) → lw.kw_of (lw.rspine e) ≡ some v → result.0 ≡ (true, v) }
+    ensures none { lw.kw_of (lw.rspine e) ≡ none → result.0 ≡ (false, e) }
+    ensures name { result.1 ≡ lw.entry_name e }
 {
     let (bot, rev) = rspine_go(e, Vec::new());
     match bot {
         Res::Kw => {
             if rev.len() == 2 {
                 let mut two = rev;
-                let _k = two.pop();
+                let k = match two.pop() {
+                    Some(Res::Quoted(x)) => x,
+                    _ => Vec::new(),
+                };
                 match two.pop() {
-                    Some(v) => (true, v),
-                    None => (false, Res::Bad),
+                    Some(v) => ((true, v), k),
+                    None => ((false, Res::Bad), Vec::new()),
                 }
             } else {
-                (false, refold(Res::Kw, rev))
+                ((false, refold(Res::Kw, rev)), Vec::new())
             }
         }
-        other => (false, refold(other, rev)),
+        other => ((false, refold(other, rev)), Vec::new()),
     }
 }
 
@@ -304,20 +309,35 @@ fn is_block(r: &Res) -> bool
     }
 }
 
-/// A `parameters` entry's value (`lw.entry_val`).
-fn entry_val(e: Res) -> Res
-    ensures { result ≡ lw.entry_val e }
+/// A `parameters` entry's value (`lw.entry_val`) and name (`lw.entry_name`).
+fn entry_val(e: Res) -> (Res, Vec<u8>)
+    ensures { result.0 ≡ lw.entry_val e }
+    ensures name { result.1 ≡ lw.entry_name e }
 {
-    let (_, x) = kw_split(e);
-    x
+    let ((_, x), k) = kw_split(e);
+    (x, k)
 }
 
-/// Each entry's value, appended in the entries' order.
-fn push_entries(es: Vec<Res>, ps: &mut Vec<Res>)
+/// Each entry's value and name, appended in the entries' order.
+fn push_entries(es: Vec<Res>, ps: &mut Vec<Res>, ns: &mut Vec<Vec<u8>>)
     ensures { ps.new ≡ ps.old ++ map lw.entry_val es }
+    ensures names { ns.new ≡ ns.old ++ map lw.entry_name es }
 {
     for e in es {
-        ps.push(entry_val(e));
+        let (v, k) = entry_val(e);
+        ps.push(v);
+        ns.push(k);
+    }
+}
+
+/// Names given the latest first, appended in order.
+fn push_names(rev: Vec<Vec<u8>>, out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ reverse rev }
+{
+    let mut rest = rev;
+    if let Some(x) = rest.pop() {
+        out.push(x);
+        push_names(rest, out);
     }
 }
 
@@ -349,33 +369,43 @@ impl Model for Arg {
     ghost Later = { lw.arg_later };
 }
 
-/// One argument sorted (`lw.sort_arg`).
-fn sort_arg(a: Res) -> CallArg
+/// One argument sorted (`lw.sort_arg`), its keyword names appended: an inline keyword's to `ik`, a
+/// block's entries' to `bk` (#2046).
+fn sort_arg(a: Res, ik: &mut Vec<Vec<u8>>, bk: &mut Vec<Vec<u8>>) -> CallArg
     ensures { result ≡ lw.sort_arg a }
+    ensures inline { ik.new ≡ ik.old ++ lw.arg_ikeys a }
+    ensures block { bk.new ≡ bk.old ++ lw.arg_bkeys a }
 {
-    let (is_kw, x) = kw_split(a);
+    let ((is_kw, x), k) = kw_split(a);
     if is_kw {
+        ik.push(k);
         return CallArg::Kw(x);
     }
     let (bot, prev) = rspine_go(x, Vec::new());
     if is_block(&bot) {
-        // The entries' values, the latest first, as the spine gives them.
+        // The entries' values and names, the latest first, as the spine gives them.
         let mut es: Vec<Res> = Vec::new();
-        push_entries(prev, &mut es);
+        let mut nr: Vec<Vec<u8>> = Vec::new();
+        push_entries(prev, &mut es, &mut nr);
+        push_names(nr, bk);
         CallArg::Blk(es)
     } else {
         CallArg::Pos(refold(bot, prev))
     }
 }
 
-/// A call's arguments, the latest first, sorted, the latest first (`lw.classify`).
-pub(crate) fn classify(rev: Vec<Res>, out: &mut Vec<CallArg>)
+/// A call's arguments, the latest first, sorted, the latest first (`lw.classify`); their keyword names
+/// appended in order, the inline keywords' to `ik`, the blocks' to `bk` (`lw.ikeys`, `lw.bkeys`).
+pub(crate) fn classify(rev: Vec<Res>, out: &mut Vec<CallArg>, ik: &mut Vec<Vec<u8>>, bk: &mut Vec<Vec<u8>>)
     ensures { out.new ≡ out.old ++ reverse (lw.classify (reverse rev)) }
+    ensures inline { ik.new ≡ ik.old ++ lw.ikeys (reverse rev) }
+    ensures block { bk.new ≡ bk.old ++ lw.bkeys (reverse rev) }
 {
     let mut rest = rev;
     if let Some(a) = rest.pop() {
-        classify(rest, out);
-        let item = sort_arg(a);
+        // The earliest argument's names first; its item after the later ones', the latest first.
+        let item = sort_arg(a, ik, bk);
+        classify(rest, out, ik, bk);
         out.push(item);
     }
 }
@@ -483,20 +513,52 @@ fn arg_ops(n: u64, c: &Ctx, rev: Vec<Arg>, b: &mut Build, out: &mut Vec<LOperand
     }
 }
 
-/// A call with keyword values (`lw.kw_node`): the first pass, their tuple, then `Core.kwcall`.
-fn kw_node(n: u64, c: &Ctx, f: LOperand, items: Vec<CallArg>, b: &mut Build) -> LOperand
-    ensures { result ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) b.old).0 }
-    ensures { b.new ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) b.old).1 }
+/// The keywords' names as symbols' literals, appended (`lw.sym_ops`).
+fn sym_ops(ns: Vec<Vec<u8>>, out: &mut Vec<LOperand>)
+    ensures { out.new ≡ out.old ++ lw.sym_ops ns }
+{
+    for x in ns {
+        out.push(LOperand::Literal(Value::Symbol(Box::new(x))));
+    }
+}
+
+/// The keywords' `NamedTuple` type (`lw.kw_type`, #2046): `Core.tuple(:a, …)`, then
+/// `Core.apply_type(Core.NamedTuple, %t)`.
+fn kw_type(ns: Vec<Vec<u8>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.kw_type ns b.old).0 }
+    ensures { b.new ≡ (lw.kw_type ns b.old).1 }
+{
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(LOperand::Global(Module::Core, b"tuple".to_vec()));
+    sym_ops(ns, &mut xs);
+    let t = emit(LStmt::Call(xs), b);
+    let mut ys: Vec<LOperand> = Vec::new();
+    ys.push(LOperand::Global(Module::Core, b"apply_type".to_vec()));
+    ys.push(LOperand::Global(Module::Core, b"NamedTuple".to_vec()));
+    ys.push(t);
+    emit(LStmt::Call(ys), b)
+}
+
+/// A call with keyword values (`lw.kw_node`), named `ns`: the first pass, the `NamedTuple` type, the
+/// values' tuple, the type called on it, then `Core.kwcall`.
+fn kw_node(n: u64, c: &Ctx, f: LOperand, items: Vec<CallArg>, ns: Vec<Vec<u8>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) ns b.old).0 }
+    ensures { b.new ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) ns b.old).1 }
 {
     let mut kws: Vec<Arg> = Vec::new();
     let mut poss: Vec<Arg> = Vec::new();
     let mut blks: Vec<Res> = Vec::new();
     prep(n, c, items, b, &mut kws, &mut poss, &mut blks);
+    let ty = kw_type(ns, b);
     let mut tx: Vec<LOperand> = Vec::new();
     tx.push(LOperand::Global(Module::Core, b"tuple".to_vec()));
     arg_ops(n, c, kws, b, &mut tx);
     values(n, c, blks, b, &mut tx);
-    let nt = emit(LStmt::Call(tx), b);
+    let vt = emit(LStmt::Call(tx), b);
+    let mut cx: Vec<LOperand> = Vec::new();
+    cx.push(ty);
+    cx.push(vt);
+    let nt = emit(LStmt::Call(cx), b);
     let mut ps: Vec<LOperand> = Vec::new();
     arg_ops(n, c, poss, b, &mut ps);
     // The callee read into a statement of its own, last, as 1.14's `%9 = Main.f` (#700).
@@ -516,9 +578,12 @@ fn call_read(n: u64, c: &Ctx, f: LOperand, rest: Vec<Res>, b: &mut Build) -> LOp
     ensures { b.new ≡ (lw.call_read (lw.cmp n) c.now f (reverse rest) b.old).1 }
 {
     let mut items: Vec<CallArg> = Vec::new();
-    classify(rest, &mut items);
+    let mut ik: Vec<Vec<u8>> = Vec::new();
+    let mut bk: Vec<Vec<u8>> = Vec::new();
+    classify(rest, &mut items, &mut ik, &mut bk);
     if any_kw(&items) {
-        kw_node(n, c, f, items, b)
+        ik.append(&mut bk);
+        kw_node(n, c, f, items, ik, b)
     } else {
         let mut ps: Vec<Res> = Vec::new();
         pos_of(items, &mut ps);

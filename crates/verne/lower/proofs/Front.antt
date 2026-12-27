@@ -69,7 +69,7 @@ from Rattle.syntax.types use Parameters, Splat
 from Rattle.lexer.types use Eq, AmpAmp, BarBar
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lower.specs.Desugar use has_dup, names_of, capply, dsg, shape, by_head
-from Rattle.lower.specs.Desugar use is_splat, any_splat, named_form, set_eq
+from Rattle.lower.specs.Desugar use is_splat, any_splat, named_form, set_eq, doc_root, call_arg
 use Rattle.lower.specs.Lower as lw
 from std.List use map
 from native.Bool use eqb
@@ -460,8 +460,9 @@ resolve-flat known c fl =
 -- The forms on which `eval` and the lowering agree: those `eval` runs, with what both refuse alike.
 -- Left out, where they differ: `if`, `while`, `for`, `let`, `local` and `global` (`eval` has no rule,
 -- the lowering runs them); `x op= y` (`named`: `eval` refuses it, desugaring assigns); `f(a; k = v)`'s
--- `parameters` node; a destructuring; a repeated keyword name (a lowering error); and a keyword call of
--- a name that isn't a builtin (`eval`'s `MethodError`, the lowering's `Unsupported`).
+-- `parameters` node; a destructuring; a repeated keyword name (a lowering error); and any keyword call
+-- (#2046): `reval`, as the lowered code does, builds the keywords' `NamedTuple`, interning its types in
+-- the definitions, where `eval`'s passes, frozen at M4, only read the arguments.
 
 abbrev pub EachE : (Expr → Type 0) → List Expr → Type 0
 EachE P [] = Unit {0}
@@ -477,12 +478,12 @@ abbrev pub kw_any : List Expr → Bool
 kw_any [] = false
 kw_any (x ∷ xs) = e.is_kw x || kw_any xs
 
--- A call of a builtin by its name: its arguments covered, no keyword name twice, a keyword call only of
--- a builtin, and no foreign call (#2083): `ccall` and `cglobal` are forms in Julia, not calls, whatever
+-- A call of a builtin by its name: its arguments covered, no keyword name twice, no keyword argument
+-- (#2046), and no foreign call (#2083): `ccall` and `cglobal` are forms in Julia, not calls, whatever
 -- binds the names (`ds.named_form`).
 abbrev pub M4Call : (Expr → Type 0) → List Expr → Type 0
 M4Call P (a.sym f sp ∷ rest) = EachE (CallArg P) rest × (has_dup (names_of (a.sym f sp ∷ rest)) ≡ false)
-  × (kw_any rest ≡ true → eqb (b.op_of f) 0 ≡ false)
+  × (kw_any rest ≡ false)
   × ((named_form (bytes "ccall") (a.sym f sp) || named_form (bytes "cglobal") (a.sym f sp)) ≡ false)
 M4Call P other = ⊥
 
@@ -639,6 +640,41 @@ pub callargs-not-splat : (n : ℕ) (xs : List Expr) → EachE (CallArg (M4 n)) x
 callargs-not-splat n [] e = refl
 callargs-not-splat n (x ∷ xs) e = grind (callarg-not-splat n x e.0, callargs-not-splat n xs e.1)
 
+-- ---- No M4 argument is a `parameters` block (#2046), so desugaring names no keyword in it: each
+-- argument desugars as itself (`call_arg`).
+
+pub doc_root-go : (h : Head) (x : Expr) (acc : List Expr) → doc_root h x ≡ doc_root h (a.spine_go x acc).0
+doc_root-go h (a.app f y) acc = doc_root-go h f (y ∷ acc)
+doc_root-go h other acc = refl
+
+pub node-not-params : (P : Expr → Type 0) (h : Head) (args : List Expr) → M4Node P h args → same_head h Parameters ≡ false
+node-not-params P Toplevel args e = refl
+node-not-params P Block args e = refl
+node-not-params P Call args e = refl
+node-not-params P Comparison args e = refl
+node-not-params P (HeadToken Eq) args e = refl
+node-not-params P (HeadToken AmpAmp) args e = refl
+node-not-params P (HeadToken BarBar) args e = refl
+node-not-params P other args e = absurd e
+
+pub spine-not-params : (P : Expr → Type 0) (hd : Expr) (args : List Expr) → M4Spine P hd args → doc_root Parameters hd ≡ false
+spine-not-params P (a.lit l sp) [] e = refl
+spine-not-params P (a.sym x sp) [] e = refl
+spine-not-params P (a.head h sp) args e = node-not-params P h args e
+spine-not-params P other args e = absurd e
+
+pub m4-not-params : (n : ℕ) (x : Expr) → M4 n x → doc_root Parameters x ≡ false
+m4-not-params zero x e = absurd e
+m4-not-params (suc n) x e = doc_root-go Parameters x [] ∙ spine-not-params (M4 n) (a.spine x).0 (a.spine x).1 e
+
+pub callarg-plain : (n m : ℕ) (x : Expr) → CallArg (M4 n) x → call_arg (dsg m) x ≡ dsg m x
+callarg-plain n m (a.app (a.app a.kw (a.sym k sp)) v) e = refl
+callarg-plain n m x e = grind (m4-not-params n x e)
+
+pub callargs-plain : (n m : ℕ) (xs : List Expr) → EachE (CallArg (M4 n)) xs → map (call_arg (dsg m)) xs ≡ map (dsg m) xs
+callargs-plain n m [] e = refl
+callargs-plain n m (x ∷ xs) e = grind (callarg-plain n m x e.0, callargs-plain n m xs e.1)
+
 -- ---- No M4 value is an assignment to an index (#2603), so an M4 `x = v` is never lowered as a chain:
 -- it is `assign` of `v`'s desugaring.
 
@@ -710,7 +746,7 @@ pub flat-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → ((y 
 flat-node n m Toplevel sp args ih le e = flat-capply (c_head Toplevel) (map (dsg m) args) refl (flat-each n m args (λ y. ih y m (grind (le))) e)
 flat-node n m Block sp args ih le e = flat-capply (c_head Block) (map (dsg m) args) refl (flat-each n m args (λ y. ih y m (grind (le))) e)
 flat-node n m Call sp (a.sym f fsp ∷ rest) ih le e =
-  grind (e.1, e.3, callargs-not-splat n rest e.0, flat-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl
+  grind (e.1, e.3, callargs-not-splat n rest e.0, callargs-plain n m rest e.0, flat-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl
     (grind (flat-callargs n m rest ih le e.0, le)))
 flat-node n m Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) ih le e =
   flat-capply (c_head Comparison) (map (dsg m) (x ∷ a.sym op osp ∷ y ∷ rest)) refl
@@ -1593,21 +1629,6 @@ kwcall-apply ev f h sp c0 L s =
   let s2 = (passL ev 1 L s1).1 in
   grind (pass-apply ev 0 h sp c0 L s, pass-apply ev 1 h sp c0 L s1, pass-apply ev 2 h sp c0 L s2)
 
--- `kw_r`, with no `parameters` block: the tuple of the keyword values prints nothing and can't fail.
-pub kw_r-eq : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (f : List ℕ) (cs : List lw.CallArg) (s : rv.RState)
-    → lw.blocks_of cs ≡ [] → rv.kw_r go c (global f) cs s ≡ topR go c f (rv.prep_r go c cs s).0 (rv.prep_r go c cs s).1
-kw_r-eq go c f cs s bc =
-  let P = rv.prep_r go c cs s in
-  elim P.0 as (λ z. P.0 ≡ z → rv.kw_r go c (global f) cs s ≡ topR go c f z P.1) [
-    | halt sx ↦ λ ep. grind (ep)
-    | rv.value kp ↦ λ ep.
-        let K = rv.args_r go c kp.0 P.1 in
-        elim K.0 as (λ w. K.0 ≡ w → rv.kw_r go c (global f) cs s ≡ topR go c f (rv.value kp) P.1) [
-          | halt sx ↦ λ ek. grind (ep, ek)
-          | rv.value kv ↦ λ ek. grind (ep, ek, bc, tuple-invoke (kv ++ []) K.1, append-nil kv)
-        ] refl
-  ] refl
-
 -- The last part: pass 2 against the positional arguments read, then the callee's read and the same error (#700).
 pub fin-out : (c : rv.RCtx) (f : List ℕ) (o : Outcome) (vv : rv.Vals) (s1 : State) (rs1 : rv.RState) → eqb (b.op_of f) 0 ≡ false
     → VOut o vv → Matches s1 rs1 → OutRel (e.kw_last f o s1).0 (rv.kw_fin c (global f) vv rs1).0 × Matches (e.kw_last f o s1).1 (rv.kw_fin c (global f) vv rs1).1
@@ -1637,17 +1658,6 @@ top-out ev go c f L nz (thrown x) (rv.threw y) s1 rs1 po m = (po, m)
 top-out ev go c f L nz (thrown x) rv.starved s1 rs1 po m = (po, m)
 top-out ev go c f L nz ca6 ca7 s1 rs1 po m = absurd po
 
--- A call with keyword arguments, of a builtin, with no `parameters` block: `eval`'s three passes
--- against `kw_r`, the same exception first, or the same `MethodError`, since no builtin takes keywords.
-pub kw-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
-    (f : List ℕ) (L : List Expr) (cs : List lw.CallArg) → KwArgs ev (go c) L cs → lw.blocks_of cs ≡ [] → eqb (b.op_of f) 0 ≡ false
-    → StepRel (kwcallL ev f L) (λ rs. rv.kw_r go c (global f) cs rs)
-kw-corr ev go c f L cs ka bc nz = λ s rs m.
-  let pc = prep-corr ev go c L cs ka s rs m in
-  let P = rv.prep_r go c cs rs in
-  let t = top-out ev go c f L nz (passL ev 0 L s).0 P.0 (passL ev 0 L s).1 P.1 pc.0 pc.1 in
-  subst (λ R. OutRel (kwcallL ev f L s).0 R.0 × Matches (kwcallL ev f L s).1 R.1) (sym (kw_r-eq go c f cs rs bc)) t
-
 -- Classified arguments with no `parameters` block: none of a block's entries, and a keyword exactly
 -- where the source has one.
 pub kwargs-blocks : (ev : Expr → State → Outcome × State) (go : Res → rv.RState → rv.Flow × rv.RState)
@@ -1665,19 +1675,6 @@ kwargs-has ev go (a.app (a.app a.kw k) x ∷ L) (lw.i_kw v ∷ cs) ka = refl
 kwargs-has ev go (y ∷ L) (lw.i_pos r ∷ cs) ka = grind (ka.0.0, kwargs-has ev go L cs ka.1)
 kwargs-has ev go (y ∷ L) (ca ∷ cs) ka = absurd ka.0
 kwargs-has ev go L cs ka = absurd ka
-
--- A call of a builtin with a keyword argument, by its spine: `eval`'s `call` against `call_r`.
-pub call-kw-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
-    (h : Head) (sp fsp : a.Span) (f : List ℕ) (L : List Expr) (rs : List Res)
-    → KwArgs ev (go c) L (lw.classify rs) → kw_any L ≡ true → eqb (b.op_of f) 0 ≡ false
-    → StepRel (λ s. e.call ev (a.apply (a.head h sp) (a.sym f fsp ∷ L)) s) (λ rs1. rv.call_r go c (global f ∷ rs) rs1)
-call-kw-corr ev go c h sp fsp f L rs ka kn nz = λ s rs1 m.
-  let k = kw-corr ev go c f L (lw.classify rs) ka (kwargs-blocks ev (go c) L (lw.classify rs) ka) nz s rs1 m in
-  let ce = callee-apply (a.head h sp) (a.sym f fsp) L in
-  let hk = has_kw-apply-true (a.app (a.head h sp) (a.sym f fsp)) L kn in
-  let kh = kwargs-has ev (go c) L (lw.classify rs) ka in
-  let ka2 = kwcall-apply ev f h sp (a.sym f fsp) L s in
-  grind (k, ce, hk, kh, kn, ka2)
 
 -- ---- The induction's pieces (layer 5a)
 
@@ -1740,7 +1737,7 @@ pub atom-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → M4No
     → atomic (by_head (dsg m) h sp args) ≡ false
 atom-node n m Toplevel sp args e0 = atomic-capply (c_head Toplevel) (map (dsg m) args) refl
 atom-node n m Block sp args e0 = atomic-capply (c_head Block) (map (dsg m) args) refl
-atom-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, e0.3, callargs-not-splat n rest e0.0, atomic-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl)
+atom-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, e0.3, callargs-not-splat n rest e0.0, callargs-plain n m rest e0.0, atomic-capply (c_head Call) (map (dsg m) (a.sym f fsp ∷ rest)) refl)
 atom-node n m Comparison sp args e0 = atomic-capply (c_head Comparison) (map (dsg m) args) refl
 atom-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) e0 =
   subst (λ t. atomic t ≡ false) (sym (eq-name-m4 n m sp x xsp v e0)) refl
@@ -1787,7 +1784,7 @@ pub sort-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → M4No
     → lw.sort_arg (glob (by_head (dsg m) h sp args)) ≡ lw.i_pos (glob (by_head (dsg m) h sp args))
 sort-node n m Toplevel sp args e0 = sort-generic Toplevel (map (dsg m) args) refl
 sort-node n m Block sp args e0 = sort-generic Block (map (dsg m) args) refl
-sort-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, e0.3, callargs-not-splat n rest e0.0, sort-generic Call (map (dsg m) (a.sym f fsp ∷ rest)) refl)
+sort-node n m Call sp (a.sym f fsp ∷ rest) e0 = grind (e0.1, e0.3, callargs-not-splat n rest e0.0, callargs-plain n m rest e0.0, sort-generic Call (map (dsg m) (a.sym f fsp ∷ rest)) refl)
 sort-node n m Comparison sp args e0 = sort-generic Comparison (map (dsg m) args) refl
 sort-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) e0 =
   subst (λ t. lw.sort_arg (glob t) ≡ lw.i_pos (glob t)) (sym (eq-name-m4 n m sp x xsp v e0)) refl
@@ -1955,20 +1952,6 @@ call-pos k c sp fsp fn rest n m1 ih le ea kn =
     (λ rs. ap (λ l. rv.call_r (rv.reval k) c (global fn ∷ l) rs) (sym (reverse-reverse R)))
     cc
 
--- A call with a keyword argument.
-pub call-kw : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
-    → M4Call (M4 n) (a.sym fn fsp ∷ rest) → kw_any rest ≡ true
-    → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
-        (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
-call-kw k c sp fsp fn rest zero m1 ih le e0 kn = absurd (grind (kn, each-zero rest e0.0))
-call-kw k c sp fsp fn rest (suc n0) zero ih le e0 kn = absurd (grind (le))
-call-kw k c sp fsp fn rest (suc n0) (suc m0) ih le e0 kn =
-  call-kw-corr (e.eval k) (rv.reval k) c Call sp fsp fn rest (map glob (map (dsg (suc (suc m0))) rest))
-    (kwargs-of (e.eval k) (rv.reval k c) n0 m0
-      (λ y ey. ih (suc n0) (suc (suc m0)) y ey (grind (le)))
-      (λ y ey. ih (suc n0) (suc m0) y ey (grind (le))) rest e0.0)
-    kn (e0.2 kn)
-
 pub call-any : (k : ℕ) (c : RCtx) (sp fsp : a.Span) (fn : List ℕ) (rest : List Expr) (n m1 : ℕ) → IH k c → 2 * n + 1 ≤ suc m1
     → M4Call (M4 n) (a.sym fn fsp ∷ rest)
     → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
@@ -1978,7 +1961,7 @@ call-any k c sp fsp fn rest n m1 ih le e0 =
       → StepRel (λ s. e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
           (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)) [
     | false ↦ λ kn. call-pos k c sp fsp fn rest n m1 ih le (each-nokw (M4 n) rest kn e0.0) kn
-    | true ↦ λ kn. call-kw k c sp fsp fn rest n m1 ih le e0 kn
+    | true ↦ λ kn. absurd (grind (kn, e0.2))
   ] refl
 
 -- A comparison chain.
@@ -2099,7 +2082,7 @@ corr-node k c n (suc m1) Call sp (a.sym fn fsp ∷ rest) ih le np e0 =
     (λ rs. rv.call_r (rv.reval k) c (global fn ∷ map glob (map (dsg (suc m1)) rest)) rs)
     (λ s. ap (λ b. cond b (e.lit_call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)
       (e.call (e.eval k) (a.apply (a.head Call sp) (a.sym fn fsp ∷ rest)) s)) np) (λ rs. refl)
-    (grind (e0.1, e0.3, callargs-not-splat n rest e0.0))
+    (grind (e0.1, e0.3, callargs-not-splat n rest e0.0, callargs-plain n (suc m1) rest e0.0))
     (call-any k c sp fsp fn rest n m1 ih le e0)
 corr-node k c n (suc m1) Call sp other ih le np e0 = absurd e0
 corr-node k c n zero Comparison sp args ih le np e0 = absurd (grind (le))
@@ -2252,7 +2235,7 @@ supp-node N c n m Toplevel sp args ih l1 l2 e0 = supp-generic N c Toplevel m arg
 supp-node N c n m Block sp args ih l1 l2 e0 = supp-generic N c Block m args (supp-eachmap N c n m args ih l1 (grind (l2)) e0)
 supp-node N c n zero Call sp args ih l1 l2 e0 = absurd (grind (l2))
 supp-node N c n (suc m1) Call sp (a.sym fn fsp ∷ rest) ih l1 l2 e0 =
-  let bh : by_head (dsg (suc m1)) Call sp (a.sym fn fsp ∷ rest) ≡ capply (c_head Call) (map (dsg (suc m1)) (a.sym fn fsp ∷ rest)) = grind (e0.1, e0.3, callargs-not-splat n rest e0.0) in
+  let bh : by_head (dsg (suc m1)) Call sp (a.sym fn fsp ∷ rest) ≡ capply (c_head Call) (map (dsg (suc m1)) (a.sym fn fsp ∷ rest)) = grind (e0.1, e0.3, callargs-not-splat n rest e0.0, callargs-plain n (suc m1) rest e0.0) in
   subst (λ z. Supp (suc N) c (glob z)) (sym bh)
     (supp-generic N c Call (suc m1) (a.sym fn fsp ∷ rest) (supp-call N c fn fsp rest n m1 ih l1 l2 e0))
 supp-node N c n (suc m1) Call sp other ih l1 l2 e0 = absurd e0

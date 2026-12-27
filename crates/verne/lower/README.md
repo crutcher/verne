@@ -216,11 +216,16 @@ their own past the bindings' (Julia's `@_n`); `while` jumps back to its conditio
 `pop_exception` to the outermost `catch` block left, then one `leave` of the handlers, innermost first), and
 `return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. Labels, Slots and Operands cover these forms, but `Refine` doesn't yet: `reval` has no handlers (#1637), so `SuppNode` is `⊥` for `KwCatch` and `KwTry`; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
-sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values, a bare name
-there its own); Julia's first pass (`prep`) evaluates, in source order, each that isn't a name or a
-literal, positional or keyword; then the keyword values, inline then the blocks', their tuple (Julia's
-`NamedTuple`), and `Core.kwcall(nt, f, positional...)`, the names and literals among the positional
-arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
+sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values; desugaring
+names each entry of a block, `y` as `y = y` and `a.c` as `c = a.c`, `call_entry`, #2046); Julia's first
+pass (`prep`) evaluates, in source order, each that isn't a name or a literal, positional or keyword;
+then the keywords' `NamedTuple` type, `Core.apply_type(Core.NamedTuple, Core.tuple(:a, …))` of their
+names, inline then the blocks' (`kw_names`, `kw_type`; reval's `kw_type_r`; `Refine`'s `kw-type-sim`);
+then the keyword values, in the same order, their tuple, and the type called on it, the named tuple
+(`Refine`'s `main-step`); then `Core.kwcall(nt, f, positional...)`, the names and literals among the
+positional arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes
+keywords. The tree evaluator's M4 claim (`Front`) leaves keyword calls out: `reval`, like the lowered
+code, interns the named tuple's types, where the frozen tree evaluator only reads the arguments.
 `f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`, #940):
 JuliaLowering expands every literal power to `Base.literal_pow(^, x, Val(p))`, which with a `p` that isn't negative
 gives the call's value, and with a negative one another (`2^-1` is `0.5`). Only the negative ones desugar to a call
