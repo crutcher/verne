@@ -33,6 +33,7 @@ import { cratePath } from "../lib/crate_dirs.ts";
 import { Key, juliaClosure, tsClosure } from "../lib/reuse.ts";
 import { AUDIT, SCRIPT as AUDIT_SCRIPT } from "./builtins_audit.ts";
 import { OUTPUTS as builtinsOutputs, TABLE as BUILTINS_TABLE } from "./builtins_table.ts";
+import { files as ruleFiles } from "./rules.ts";
 import { byCodePoint, findJulia, haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
 
 /**
@@ -138,6 +139,12 @@ export function generators(): Generator[] {
       gen: "tools/typescript/src/prelude.ts",
       command: ["bun", "tools/typescript/src/prelude.ts"],
       outputs: ["crates/verne/lower/src/prelude_text.rt"],
+      needs: null,
+    },
+    {
+      gen: "tools/typescript/src/rules.ts",
+      command: ["bun", "tools/typescript/src/rules.ts"],
+      outputs: [...ruleFiles().keys()],
       needs: null,
     },
     {
