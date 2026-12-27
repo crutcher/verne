@@ -26,7 +26,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } fro
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { judge, juliaCommand, run, type Ran } from "./answers.ts";
+import { judge as judged, juliaCommand, run, type Ran } from "./answers.ts";
 import { classes, trace } from "./routes.ts";
 
 const HERE = import.meta.dir;
@@ -38,6 +38,10 @@ export type Call = { key: string; name: string; pre: string; trial: string; edge
 export type Statement = { what: string; key: string; call: string; depth: number; at: string; mod: string; kind: string; sig: string; text: string };
 export type Stop = { at: string; code: string; text: string; sig: string };
 export type Result = { verdict: string; code: string; note: string; stops: Stop[]; own: Statement | undefined; used: string[]; loaded: number };
+
+/** The program's folder has another name in each run, and rc1's answers may come from an earlier one. */
+const nameless = (r: Ran): Ran => ({ ...r, err: r.err.replace(/\/vbase-\w+\//g, "/vbase/") });
+const judge = (a: Ran, b: Ran) => judged(nameless(a), nameless(b));
 
 const tsv = (text: string): string[][] => text.trimEnd().split("\n").map((l) => l.split("\t"));
 export const calls = (): Call[] => tsv(readFileSync(join(HERE, "calls.tsv"), "utf8")).slice(1).map(([key, name, pre, trial, edge]) => ({ key: key!, name: name!, pre: pre!, trial: trial!, edge: edge! }));
@@ -131,7 +135,7 @@ export class Lab {
     const v = judge(j, { status: status(a.t.err), out: a.t.out, err: a.t.err, ms: 0 });
     // A name that rc1's Base has and Verne's doesn't: `verne` says `UndefVarError` where it should refuse.
     const undef = a.t.err.match(/UndefVarError: `([^`]+)` not defined/);
-    if (v.verdict === "wrong" && undef && !j.err.includes(undef[0]!)) return { verdict: "undefined", code: undef[1]!, note: "", stops, own, used: [], loaded: texts.length };
+    if ((v.verdict === "wrong" || v.verdict === "text") && undef && !j.err.includes(undef[0]!)) return { verdict: "undefined", code: undef[1]!, note: "", stops, own, used: [], loaded: texts.length };
     const used = a.t.steps.filter((s) => s.who !== "host").map((s) => `${s.who} ${s.name}`);
     if (a.t.out !== b.t.out || a.t.err !== b.t.err) return { verdict: "roots differ", code: "", note: "", stops, own, used, loaded: texts.length };
     const ran = a.t.steps.some((s) => s.who === "source" && (s.name === c.name || s.name.endsWith(`.${c.name}`)));
