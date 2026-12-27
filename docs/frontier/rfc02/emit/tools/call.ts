@@ -41,7 +41,7 @@ export function call(path: string, file: string, line: string, name: string, typ
   if (!result.success || !existsSync(dir + "/binary/instant")) throw Error("Rattle refused the generated jump");
   console.log("Rattle verdict for", image, "event", event);
 }
-function compile(tree: Term, names: string[]): string {
+export function compile(tree: Term, names: string[]): string {
   const recur = (v: Term) => compile(v,names);
   if (typeof tree === "string") {
     if (names.includes(tree) || tree === "true" || tree === "false") return tree;

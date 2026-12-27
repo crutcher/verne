@@ -4,12 +4,14 @@ import { type Body, world } from "./image";
 import { type Cell, type Path, type Value, paths } from "./paths";
 
 export function spec(v: Value) {
+  if (v.kind === "expression") return v.spec;
   if (v.kind === "vector") return "obj";
   if (v.kind === "fn") return `fn ${v.id}`;
   if (v.kind === "bool") return `bool ${v.value}`;
   return `int ${v.spec}`;
 }
 export function rt(v: Value, vector = false) {
+  if (v.kind === "expression") return v.rt;
   if (v.kind === "vector") return "Word::Vector";
   if (v.kind === "fn" && vector) return `Word::Func(${v.id})`;
   if (v.kind === "fn") return `Word::${v.tag}`;
@@ -58,6 +60,10 @@ function pathSpec(m: Body, p: Path, i: number, ns: string[]) {
     ...p.guards.map(t => `${t.spec} ≡ ${t.value}`)];
   const end = `frame ${method} ${p.end} (slots${i} sl${args(ns)}) (vals${i} vs${args(ns)})`;
   const begin = `frame ${method} ${p.start} sl vs`;
+  const offer = p.back?.kind === "expression" ? `
+abbrev pub offer${i} : ${"ℕ → ".repeat(ns.length)}Val
+offer${i}${args(ns)} = ${spec(p.back)}
+` : "";
   const result = p.back ? `Return (${end}) (${spec(p.back)})` : "Unit {0}";
   const proof = [...sl.eqs, ...vs.eqs];
   const terms: string[] = [];
@@ -100,7 +106,7 @@ slots${i} sl${args(ns)} = ${stores("sl", p)}
 
 abbrev pub vals${i} : List Cell → ${"ℕ → ".repeat(ns.length)}List Cell
 vals${i} vs${args(ns)} = ${stores("vs", p)}
-${back}
+${offer}${back}
 pub valid${i} : ${header} → Pre${i} ${use} →
     Path (${begin}) ${p.moves} (${end}) ×
     ${result}
@@ -120,7 +126,8 @@ function pathCode(m: Body, p: Path, i: number, ns: string[]) {
   const fact = `G.Pre${i} sl.old vs.old${args(ns)}`;
   const call = ns.map(x => ", " + x).join("");
   const step = `frame ${m.method} ${p.end} sl.new vs.new`;
-  const back = p.back ? `R.Return (${step}) (${spec(p.back)})` : "⊤";
+  const result = p.back?.kind === "expression" ? `G.offer${i}${args(ns)}` : p.back && spec(p.back);
+  const back = result ? `R.Return (${step}) (${result})` : "⊤";
   return `
 fn store${i}(${slices}${typed})
     requires { ${fact} }
@@ -159,7 +166,13 @@ function arm(p: Path, i: number, ns: string[]) {
 
 export function compile(m: Body) {
   if (m.vector) throw Error("needs the heap reader");
-  const rows = paths(m);
+  return compileRows(m, paths(m));
+}
+
+// Callers with a checked path can skip the instruction rules.
+export function compileRows(m: Body, rows: Path[], crate = "emit") {
+  if (m.vector) throw Error("needs the heap reader");
+  const supplied = rows.some(p => p.back?.kind === "expression");
   const name = m.tag!;
   const id = name.toLowerCase();
   let specText = `-- Generated from ${m.decl} by emit.ts.
@@ -170,9 +183,9 @@ from std.Bool use true, false, cond
 from std.List use List, [], ◌∷◌
 from std.Option use some
 from std.Path use ap, refl, ◌≡◌, ◌∙◌
-from julia.State use Cell
+from julia.State use Cell${supplied ? ", Val" : ""}
 from julia.Rows use int, bool
-from basis.Frames use frame, fn
+from basis.Frames use frame, fn${supplied ? ", intr" : ""}
 from basis.Dispatch use ${m.method}
 ${m.code.some(s => s.includes("'>>'")) ? "from basis.Shift use half" : ""}
 from unknown.Common use moved, less, add, sub
@@ -183,8 +196,8 @@ from Rattle.jump.specs.Rule use here, Path, Return, expand
   let code = `//! Generated from ${m.decl} by emit.ts.
 use stackless::data::Word;
 ${m.code.some(s => s.includes("'>>'")) ? "use stackless::half;" : ""}
-use transcribe::bits::slt64;
-ghost { use Rattle.emit.specs.${name} as G };
+${supplied ? "" : "use transcribe::bits::slt64;"}
+ghost { use Rattle.${crate}.specs.${name} as G };
 ghost { use Rattle.jump.specs.Rule as R };
 ghost { from basis.Frames use frame };
 ghost { from basis.Dispatch use ${m.method} };
@@ -195,8 +208,8 @@ ghost { from unknown.Common use add, sub };
 from RattleGenerated.Prelude use ThisTarget
 mod ${name} ⦃this_target : ThisTarget⦄ where
 
-use Rattle.emit.crate.needs as needs
-use Rattle.emit.specs.${name} as G
+use Rattle.${crate}.crate.needs as needs
+use Rattle.${crate}.specs.${name} as G
 `;
   const arms: string[] = [];
   rows.forEach((p, i) => {

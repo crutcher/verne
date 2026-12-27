@@ -6,11 +6,13 @@ type Int = { kind: "int"; rt: string; spec: string };
 type Fn = { kind: "fn"; name: string; tag: string; id: number };
 type Bool = { kind: "bool"; value: boolean };
 type Test = { kind: "test"; at: number; rt: string; spec: string; negated: boolean; equality: boolean };
-export type Value = Int | Fn | Bool | { kind: "vector" };
+// An external path supplies both terms. The generated proof checks their agreement.
+type Expression = { kind: "expression"; rt: string; spec: string };
+export type Value = Expression | Int | Fn | Bool | { kind: "vector" };
 export type Cell = { place: "sl" | "vs"; index: number; value: Value };
 export type Guard = Test & { value: boolean };
 export type Path = {
-  start: number; end: number; moves: number; reserve: number; back?: Int;
+  start: number; end: number; moves: number; reserve: number; back?: Int | Expression;
   inputs: Map<string, Cell>; writes: Map<string, Cell>; guards: Guard[];
   sizeAt?: number; indexAt?: number; index?: string;
 };
