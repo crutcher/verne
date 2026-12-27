@@ -1,0 +1,320 @@
+//! A single-thread host for the exported cases. Only successful one-byte
+//! writes on stdout are answered. The shortcuts see only calm states.
+#![targets("x86_64-linux")]
+
+use one::{Code, V};
+use checker::Tree;
+use wire::Input;
+use std::rc::Rc;
+use std::time::Instant;
+use std::io;
+ghost { use machine.Cache as A };
+mod measure;
+
+type Node = Rc<V>;
+
+#[derive(Drop)]
+struct Sample {
+    moves: u64,
+    skipped: u64,
+    state: Node,
+    view: Node,
+    written: usize,
+}
+
+#[derive(Drop)]
+struct Row {
+    id: u64,
+    entry: Rc<Tree>,
+    rows: Vec<Rc<Tree>>,
+}
+
+#[derive(Drop)]
+struct Engine {
+    step: Rc<Code>,
+    see: Rc<Code>,
+    quiet: Node,
+    ack: Node,
+    table: Vec<Row>,
+}
+
+fn load(input: &mut Input, vs: &[Node]) -> Option<Vec<Row>> {
+    let mut table = Vec::new();
+    for _i in 0..input.number()? {
+        let id = input.number()?;
+        let index = input.number()?;
+        let mut rows = Vec::new();
+        for _j in 0..input.number()? {
+            let tree = match input.number()? {
+                0 => Tree::Known(input.reference(vs)?),
+                1 => Tree::Nat(input.number()?),
+                2 => Tree::Any(input.number()?),
+                3 => Tree::Pair(input.reference(&rows)?, input.reference(&rows)?),
+                _ => return None,
+            };
+            rows.push(Rc::new(tree));
+        }
+        let entry = rows.get(index as usize)?.clone();
+        table.push(Row { id, entry, rows });
+    }
+    Some(table)
+}
+
+fn right(v: &Node) -> Option<Node> {
+    let V::Pair(_,r) = v.as_ref() else { return None; };
+    Some(r.clone())
+}
+
+fn field(v: &Node, i: usize) -> Option<Node> {
+    let mut u = v.clone();
+    for _j in 0..i { u = right(&u)?; }
+    let V::Pair(x,_) = u.as_ref() else { return None; };
+    Some(x.clone())
+}
+
+fn head(v: &Node) -> Option<u64> { gate::word(v, 2) }
+
+// This index is a hint. It has no say in whether a row may run.
+fn candidate(s: &Node) -> Option<(u64, Node)> {
+    let tasks = field(s, 6)?;
+    let task = right(&field(&tasks, 1)?)?;
+    let frame = field(&field(&task, 0)?, 1)?;
+    if gate::word(&frame, 5)? != 1 { return None; }
+    let f = right(&field(&field(&frame, 2)?, 1)?)?;
+    let ty = field(&f, 1)?;
+    Some((gate::word(&ty, 5)?, frame))
+}
+
+fn attempt(i: usize, rows: &[Rc<Tree>], n: u64, s: &Node) -> Option<(u64, Node)> {
+    match i {
+        // METHODS
+        _ => None,
+    }
+}
+
+fn output(w: &Node) -> Option<Option<u8>> {
+    let requests = field(w, 1)?;
+    let pending = field(&requests, 1)?;
+    if head(&pending)? == 0 { return Some(None); }
+    let req = right(&pending)?;
+    if head(&req)? != 0 || gate::word(&req, 5)? != 1 { return None; }
+    let bytes = field(&req, 2)?;
+    if head(&bytes)? != 1 || head(&right(&right(&bytes)?)?)? != 0 { return None; }
+    let c = gate::word(&bytes, 5)?;
+    if c > 255 { return None; }
+    Some(Some(c as u8))
+}
+
+fn result(s: &Node) -> Option<u64> {
+    let end = right(&field(s, 9)?)?;
+    if head(&end)? != 0 { return None; }
+    let x = field(&end, 1)?;
+    if head(&x)? != 10 { return None; }
+    gate::word(&x, 11)
+}
+
+#[derive(Drop)]
+struct Report {
+    state: Node,
+    view: Node,
+    moves: u64,
+    skipped: u64,
+    out: Vec<u8>,
+}
+
+#[unconfined]
+fn diagnostic(s: &Node, w: &Node, n: u64) {
+    let mut bytes = Vec::new();
+    wire::render(&mut bytes, w.clone());
+    println!("unexpected observation after {} moves", n);
+    io::write_all(2, &bytes);
+    if let Some(done) = field(s, 9) {
+        let mut data = Vec::new();
+        wire::render(&mut data, done);
+        io::write_all(2, &data);
+    }
+}
+
+// Mode 8 runs independently and checks against the plain trace by move.
+// The sweep can reuse the prefix of that FAST run, indexed by turn.
+// Each turn starts with the same state and output length. Every shortcut
+// runs afresh. A shorter jump ends prefix sharing, even for a zero jump.
+#[unconfined]
+fn drive(e: &Engine, initial: &Node, budget: u64, fast: bool, verbose: bool, mode: u64,
+         record: bool, trace: &mut Vec<Sample>, replay: &[Sample],
+         bank: &mut Vec<one::Ticket>) -> Option<Report>
+    requires { A.Valid bank.old }
+    ensures preserved { A.Valid bank.new }
+{
+    let mut s = initial.clone();
+    let mut n = 0u64;
+    let mut out = Vec::new();
+    let mut skipped = 0u64;
+    let mut reuse = replay.len() != 0 && mode != 8;
+    let mut turn = 0usize;
+    'progress: loop {
+        let start = if mode == 4 { Some(Instant::now()) } else { None };
+        if reuse && replay.get(turn)?.moves != n { reuse = false; }
+        if reuse || mode == 8 {
+            let point = replay.get(if reuse { turn } else { n as usize })?;
+            if !checker::same_value(&s, &point.state) || point.written != out.len() {
+                println!("mismatch at {} budget {}", n, budget);
+                return None;
+            }
+        }
+        let w = if reuse && n < budget {
+            replay.get(turn)?.view.clone()
+        } else {
+            one::run(100000000, e.see.clone(), s.clone())?
+        };
+        if mode == 8 && !checker::same_value(&w, &replay.get(n as usize)?.view) {
+            println!("view mismatch at {}", n);
+            return None;
+        }
+        if record {
+            trace.push(Sample { moves: n, skipped, state: s.clone(), view: w.clone(), written: out.len() });
+        }
+        if reuse { turn = turn.checked_add(1)?; }
+        if let Some(clock) = start { println!("view {}", clock.elapsed().as_nanos()); }
+        if head(&w)? == 0 || n == budget {
+            // Only the budget sweep keeps the interpreter cache warm.
+            // The two full runs and each timed run start with an empty bank.
+            if replay.len() == 0 || mode == 8 { one::empty(bank); }
+            return Some(Report { state: s, view: w, moves: n, skipped, out });
+        }
+        let Some(byte) = output(&w) else {
+            diagnostic(&s, &w, n);
+            return None;
+        };
+        if fast && byte.is_none() {
+            if let Some((id,frame)) = candidate(&s) {
+                let mut i = 0usize;
+                while i < e.table.len() {
+                    let row = e.table.get(i)?;
+                    if id == row.id {
+                        let guard = if mode == 4 { Some(Instant::now()) } else { None };
+                        let hit = attempt(i, &row.rows, budget.checked_sub(n)?, &s);
+                        if let Some(clock) = guard { println!("jump {}", clock.elapsed().as_nanos()); }
+                        if mode == 5 && hit.is_some() { measure::guard(i, &row.rows, &s)?; }
+                        if verbose {
+                            let world = gate::word(&field(&frame, 6)?, 1)?;
+                            let made = right(&field(&frame, 7)?)?;
+                            let origin = head(&made)?; // Image (0) or allocated (1).
+                            match &hit {
+                                Some((k,_)) => println!("hit {} {} {} {} {} {}", i, n, k, world, origin, measure::shared(row, &s)?),
+                                None => println!("miss {} {} {} {}", i, n, world, origin),
+                            }
+                        }
+                        if let Some((k,t)) = hit {
+                            if k != 0 {
+                                n = n.checked_add(k)?;
+                                if n > budget { return None; }
+                                skipped = skipped.checked_add(k)?;
+                                s = t;
+                                continue 'progress;
+                            }
+                        }
+                        break;
+                    }
+                    i = i.checked_add(1)?;
+                }
+            }
+        }
+        let input = match byte {
+            None => e.quiet.clone(),
+            Some(c) => e.ack.clone(),
+        };
+        let next = n.checked_add(1)?;
+        // The long run may have made a jump here while this one has
+        // too little budget. Interpret this step and the rest afresh.
+        if reuse && replay.get(turn)?.skipped != skipped { reuse = false; }
+        s = if reuse {
+            replay.get(turn)?.state.clone()
+        } else {
+            let arg = Rc::new(V::Pair(input, s.clone()));
+            let profile = if mode == 4 { Some((measure::pc(&s)?, Instant::now())) } else { None };
+            let Some(t) = one::cached(100000000, e.step.clone(), arg, bank) else {
+                println!("out of fuel at {}", n);
+                return None;
+            };
+            if let Some((pc, clock)) = profile { println!("step {} {}", pc, clock.elapsed().as_nanos()); }
+            t
+        };
+        if let Some(c) = byte { out.push(c); }
+        n = next;
+    }
+}
+
+#[unconfined]
+fn report(r: &Report) -> Option<()> {
+    if head(&r.view)? != 0 || result(&r.state).is_none() {
+        diagnostic(&r.state, &r.view, r.moves);
+        return None;
+    }
+    println!("done {} {} {} {}", r.moves, r.skipped, result(&r.state)?, r.out.len());
+    io::write_all(1, &r.out).ok()
+}
+
+#[unconfined]
+fn test(e: &Engine, s: &Node, mode: u64, input: &mut Input) -> Option<()> {
+    let mut trace = Vec::new();
+    let mut bank = Vec::new();
+    let mut scratch = Vec::new();
+    let empty = Vec::new();
+    if mode >= 2 && mode <= 4 {
+        let start = Instant::now();
+        let r = drive(e, s, 1000000, mode != 2, false, mode, false, &mut scratch, &empty, &mut bank)?;
+        let elapsed = start.elapsed().as_nanos();
+        println!("ns {}", elapsed);
+        return report(&r);
+    }
+    if mode == 0 || mode == 5 {
+        return report(&drive(e, s, 1000000, true, true, mode, false, &mut scratch, &empty, &mut bank)?);
+    }
+    let slow = drive(e, s, 1000000, false, false, mode, true, &mut trace, &empty, &mut bank)?;
+    report(&slow)?;
+    let mut prefix = Vec::new();
+    let fast = drive(e, s, 1000000, true, true, 8, true, &mut prefix, &trace, &mut bank)?;
+    report(&fast)?;
+    if !checker::same_value(&slow.state, &fast.state) || !checker::same_value(&slow.view, &fast.view)
+        || slow.moves != fast.moves || slow.out != fast.out { return None; }
+    let count = input.number()?;
+    'budgets: for _i in 0..count {
+        let b = input.number()?;
+        let r = drive(e, s, b, true, false, mode, false, &mut scratch, &prefix, &mut bank)?;
+        let stop = if b < slow.moves { b } else { slow.moves };
+        let point = trace.get(stop as usize)?;
+        if r.moves != stop || !checker::same_value(&r.state, &point.state)
+            || !checker::same_value(&r.view, &point.view)
+            || r.out.as_slice() != slow.out.get(0..point.written)? { return None; }
+    }
+    one::empty(&mut bank);
+    println!("matched {}", count);
+    Some(())
+}
+
+#[unconfined]
+fn run(input: &mut Input, cs: &[Rc<Code>], vs: &[Node]) -> Option<()> {
+    let step = input.reference(cs)?;
+    let see = input.reference(cs)?;
+    let cases = input.reference(vs)?;
+    let mut table = load(input, vs)?;
+    let q = right(&right(&right(&cases)?)?)?;
+    let s = field(&cases,input.number()? as usize)?;
+    let mode = input.number()?;
+    // Repeat the differential test or the timer with just the first row.
+    if mode == 6 || mode == 7 { table.truncate(1); }
+    let e = Engine { step, see, quiet: field(&q,0)?, ack: right(&q)?, table };
+    test(&e, &s, match mode { 6 => 1, 7 => 3, _ => mode }, input)
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut cs = Vec::new();
+    let mut vs = Vec::new();
+    let Some(mut input) = wire::open(&mut cs, &mut vs) else { println!("invalid tables"); return 1; };
+    let ok = run(&mut input, &cs, &vs);
+    while let Some(_) = vs.pop() {}
+    while let Some(_) = cs.pop() {}
+    if ok.is_some() { 0 } else { 1 }
+}
