@@ -1,0 +1,79 @@
+# Does the definition of Julia melt away for one method?
+
+[The definition](../definition) says what one *move* of a Julia program is: it takes the whole state (heap, tasks, methods, types) and gives the next one. All of it,
+the choice of methods included, exists as one term of a small language, run by one interpreter (`one-evaluator` on the branch `rfc02/engines-fast`). [specialise.ts](specialise.ts),
+442 lines, works out ahead of time everything in that term that doesn't depend on a method's inputs. **The question: is what's left compiled code, or still an interpreter?**
+
+**The answer, for ten small methods on `Int64`: compiled code, if nobody called the method.** If the caller is unknown, every move melts except the last one, the `return` or
+the `throw`, and that one goes back to the interpreter: how a value is delivered depends on the statement that waits for it. **Nothing here is proved**, and the
+specialiser gives up on some other methods (below). When it gives up, the interpreter goes on from the same state.
+
+| Method | Instructions a move, interpreted | Specialised, no caller | Above a caller, last move included | Size, instructions |
+|---|--:|--:|--:|--:|
+| `s`, a sum in a loop | 329,769 | 25.45 | 52.60 | 2,215 |
+| `gcds`, by subtraction | 143,181 | 26.78 | 37.63 | 30,237 |
+| `pairs`, two nested loops | 329,873 | 28.63 | 50.53 | 17,145 |
+| `>` | 178,893 | 18.00 | 475.83 | 169 |
+| `*` | 6,464 | 19.67 | 1005.00 | 60 |
+| `per_round`, a new object in each round | 255,554 | 27.44 | 47.97 | 3,802 |
+| `f`, a branch and a call | 305,060 | 20.13 | 185.80 | 580 |
+| `two_boxes`, two objects | 206,750 | 26.48 | 72.17 | 1,590 |
+| `raise_word`, a `throw` | 6,386 | 15.50 | 4201.00 | 32 |
+| `g` | 641,840 | 20.17 | 583.00 | 122 |
+
+Averages over 1,000 inputs. The first five were chosen, the others drawn by lot from [our example functions](../unknown-inputs); the list was committed before the first run.
+
+**What an instruction is.** One arithmetic operation, one branch or jump, one copy of a register, one new pair, or one whole scan of a list. More than nine of ten build pairs, because the state
+is written anew after every move: `*` is one product, one remainder and 54 pairs. So these numbers say that no interpreter is left. They're no machine instructions and promise no speed. Two scans
+remain and count as one each, whatever their length: writing into the heap (`two_boxes`, `per_round`), and comparing two short lists of numbers for `!=` (`gcds`). Charged by length, with a
+heap of up to 207 objects, `two_boxes` takes 34.58 and `per_round` 32.01; `gcds` 26.90. The interpreter's scans count as one too.
+
+**What is known beforehand:** the program with all its types and methods, the chosen method, the types of its arguments, one thread, no `try` around the call in this frame. **Unknown:** the
+arguments, the heap, how many objects there are. Serial numbers, published addresses, other tasks and caught exceptions are as at the start of a program in the table; hiding them too
+(`HIDE=1`) changes nothing but the cost, by one or two pairs a move, which takes `pairs` to 30.89.
+
+## Where it gives up
+
+We tried ten methods more, with no caller: the five example functions that the lot had left out, and five of `Base`. Five melt (`sref`, `sfield`, `twice`, `two_fields`, `abs`). Five don't:
+
+* **`div(::Int64, ::Int64)`, `gcd`, `lcm`, `isqrt`:** the definition's own arithmetic asks an unknown number too many questions in one move: signs in a division, bits in a count of zeros.
+  The limit is 32 questions a block. With 1,024, `div` melts into 32,570 instructions for one division. `gcd` still gives up, after 6.8 million instructions, and
+  `isqrt` wasn't done after five minutes.
+* **`power`,** a loop of nine lines: it needs 6,745 blocks, the limit is 2,048, and comes to 126,967 instructions. There's a block for each way in which registers share values, and those multiply.
+
+None of the twenty takes an object from its caller, or reads one that it didn't make. A value of unknown type means a choice of methods at run time, and that wasn't tried.
+
+## How we know
+
+* **No lookup is left:** `audit.ts` counts every emitted instruction, also on paths that no input took. With no caller there's no projection, no way back into the interpreter, and of the 24
+  shortcuts only the two scans above. We read the code of `*` whole and that of `s` in part.
+* **It does the same:** after every move the whole state was compared with [counter.ts](counter.ts), our own interpreter of the language, 3.7 million times. **That isn't independent:** both use the same
+  arithmetic and the same copy of the shortcuts ([native.ts](native.ts)), and a wrong heap write put there on purpose passed. [antt.ts](antt.ts) shares neither: AnTT itself runs the definition. On 18
+  calls of the ten methods, 130 moves each, every state is the same, and it finds that mistake. Two thirds of the code for `pairs` ran on no input.
+* **The script names no function of Julia and nothing of the definition's data.** What it does know: that three of the language's shortcuts (reading a map, writing one, comparing lists) always
+  answer, that a read after a write to the same key gives what was written, for the last two writes, that a comparison has three results, and that a remainder should stay in the code even if it's
+  known, or loops don't close; that rule is there for 64-bit arithmetic. Its limits were set by hand. The 24 shortcuts belong to the language and were made for this definition: they know its
+  tags. Those that decide on types and methods all run beforehand.
+
+## What a proof would have to say
+
+For a block and the state that its registers stand for: if the residual code gives a next state, then the interpreter, given enough fuel, gives the same one, and the registers of the next block stand for it.
+By induction that gives every stop after any number of moves. Hard: that relation around a loop, with its facts about shared values and remembered writes; work that is dropped and might have failed; and that
+the three shortcuts may be moved past what isn't known yet.
+
+## Repeat it
+
+**It runs on the branch `rfc02/engines-fast`**, which has `one-evaluator`; its definition is older than this branch's. There, with Bun and that folder's tools:
+
+```sh
+git checkout origin/rfc02/trunk -- docs/frontier/rfc02/melt
+export RATTLE=... ANTT=... EVAL_WORK=$(mktemp -d) JOBS=1     # Rattle's checkout, the proof checker, scratch space
+docs/frontier/rfc02/definition/check.sh --version
+cd docs/frontier/rfc02/melt
+export TERM_DIR=$(bun ../one-evaluator/generate.ts | tail -1)/work    # the definition as a term, half a minute
+export STARTS=$(bun prepare.ts)       # the first state of each method, by AnTT
+SAMPLES=10 bun table.ts               # the table; without SAMPLES, 13 minutes
+bun audit.ts $STARTS; bun cost.ts $STARTS; bun antt.ts $STARTS
+```
+
+Other methods: `METHODS="Programs:power:2 Base:gcd:2" bun prepare.ts`, with the same variable for `audit.ts` and `antt.ts`: the image, the name, the number of `Int64` arguments.
