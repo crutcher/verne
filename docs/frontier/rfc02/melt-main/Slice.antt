@@ -1,0 +1,133 @@
+-- One method in slot 1 of the bodies table. A run starts inside the
+-- method. The global holding the function is the only binding in Main.
+from Prim.Native.Nat use ℕ, suc, Ordering, lt, eq, gt, compare, min, ◌-◌, ◌*◌
+from native.Compare use is_le, is_eq
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, map, foldl
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, ap, ◌∙◌, refl
+from Rattle.base.specs use Value, int, bool, function
+use Rattle.base.specs.Int64 as signed
+use Rattle.ir.specs as ir
+use Rattle.eval.specs.EvalIr as ev
+use Rattle.eval.specs.Process as pr
+from machine.Core use V, num, pair, Code, fork, lit, seq, left, right, ident, split, run, go, branch
+from ops use order
+
+pub record Context : Type 0 where
+  pub top : ir.CodeInfo
+  pub limit : ℕ
+  pub world : ℕ
+  pub decl : ℕ
+  pub process : pr.Process
+
+abbrev pub proc : Context → ℕ → pr.Process
+proc c name = record (Context.process c) {
+  globals = [ record { name = [ name ]; kind = pr.constant (function c.decl [ name ]) } ];
+  trace = [] }
+
+abbrev pub state : Context → ℕ → List ev.Suspended → ℕ → ℕ →
+    List (Option Value) → List (Option Value) → ev.State
+state c name cs pc fuel sl vs = record {
+  code = 1; pc = pc; fuel = fuel; callers = cs;
+  m = record { frame = record { slots = sl; values = vs }; world = c.world; process = proc c name } }
+
+abbrev pub move : Context → ir.CodeInfo → ev.State → ev.Moved
+move c body = ev.move c.limit c.top (some [ body ])
+
+-- A one-byte function name suffices for the two examples and their operators.
+pub data Cell : Type 0 where
+  blank : Cell
+  word : ℕ → Cell
+  flag : Bool → Cell
+  named : ℕ → ℕ → Cell
+
+abbrev pub asValue : Cell → Option Value
+asValue blank = none
+asValue (word n) = some (int n)
+asValue (flag b) = some (bool b)
+asValue (named d x) = some (function d [ x ])
+
+abbrev pub digit : Bool → ℕ
+digit false = 0
+digit true = 1
+
+abbrev pub put : Cell → V
+put blank = num 0
+put (word n) = pair (num 1) (num n)
+put (flag b) = pair (num 2) (num (digit b))
+put (named d x) = pair (num 3) (pair (num d) (num x))
+
+-- The accumulator grows to the left, as Core.access expects.
+abbrev pub store : List Cell → List Cell → V
+store sl vs = foldl (λ t x. pair t (put x)) (num 0) (sl ++ vs)
+
+abbrev pub tree : ℕ → ℕ → List Cell → List Cell → V
+tree pc f sl vs = pair (num f) (pair (store sl vs) (num pc))
+
+-- A stop has pc zero, the whole final frame and either a result or exhaustion.
+abbrev pub ending : V → List Cell → List Cell → V
+ending r sl vs = pair r (pair (store sl vs) (num 0))
+
+abbrev pub empty : Code
+empty = fork (fork (lit 0) (lit 0)) (fork left (lit 0))
+
+abbrev pub wrap : Code → Code
+wrap table = seq right (split empty (seq ident table))
+
+-- Take the fuel test once, for an arbitrary positive fuel. The identity
+-- prevents seek from treating the first split in the table as another tag.
+pub fire : (table : Code) (s : V) (f : ℕ) (out : V) →
+    run 510 (go (seq ident table) (pair (num f) s)) [] ≡ some out →
+    run 512 (go (wrap table) (pair (num 0) (pair (num (suc f)) s))) [] ≡ some out
+fire table s f out h =
+  let k : branch empty (seq ident table) (num (suc f)) s ≡ go (seq ident table) (pair (num f) s) = grind in
+  ap (λ m. run 510 m []) k ∙ h
+
+-- Repeated specialisation also visits the outputs. Pc zero is a terminal
+-- marker. It is absorbing and the driver never charges it another move.
+abbrev pub guard : Code → Code
+guard table = seq (fork (seq right (seq right right)) ident) (split right (seq right (wrap table)))
+
+pub terminal : (table : Code) (r st : V) →
+    let t = pair r (pair st (num 0)) in run 520 (go (guard table) (pair (num 0) t)) [] ≡ some t
+terminal table r st = refl
+
+active : (table : Code) (j : ℕ) (u st : V) →
+    let t = pair (num 0) (pair u (pair st (num (suc j)))) in
+    run 520 (go (guard table) t) [] ≡ run 512 (go (wrap table) t) []
+active table j u st =
+  let t = pair (num 0) (pair u (pair st (num (suc j)))) in
+  let rest = seq right (wrap table) in
+  let k : branch right rest (num (suc j)) t ≡ go rest (pair (num j) t) = grind in
+  ap (λ m. run 513 m []) k
+
+pub exhausted : (c : Context) (body : ir.CodeInfo) (name : ℕ) (cs : List ev.Suspended)
+    (pc : ℕ) (sl vs : List Cell) (table : Code) →
+    let s = state c name cs (suc pc) 0 (map asValue sl) (map asValue vs) in
+    (move c body s ≡ ev.stopped ev.out_of_fuel s.m) ×
+    (run 520 (go (guard table) (pair (num 0) (tree (suc pc) 0 sl vs))) [] ≡
+      some (ending (pair (num 0) (num 0)) sl vs))
+exhausted c body name cs pc sl vs table = (refl, active table pc (num 0) (store sl vs) ∙ refl)
+
+-- The shortcut for signed.less 0 n. Its two comparisons use the tags
+-- lt = 0, eq = 1 and gt = 2 of the existing cmpN instruction.
+abbrev signTest : Ordering → Ordering → Bool
+signTest a b = cond (is_eq (compare 0 (cond (is_le a) 1 0))) (is_le b) false
+
+abbrev bits : Ordering → Ordering → ℕ
+bits a b = (1 - (2 - order a)) * min 1 (2 - order b)
+
+same : (a b : Ordering) → bits a b ≡ digit (signTest a b)
+same lt lt = refl
+same lt eq = refl
+same lt gt = refl
+same eq lt = refl
+same eq eq = refl
+same eq gt = refl
+same gt lt = refl
+same gt eq = refl
+same gt gt = refl
+
+pub positive : (n : ℕ) → bits (compare 9223372036854775808 n) (compare 1 n) ≡ digit (signed.less 0 n)
+positive n = same (compare 9223372036854775808 n) (compare 1 n)
