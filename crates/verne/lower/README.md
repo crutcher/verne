@@ -250,8 +250,8 @@ and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an in
 are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several
 indices (`lastindex(t, k)`), as Julia's lowering gives them (#417): `Ctx.target`, which a nested
 index replaces (`ref_node`, `indices`, `read_global`). The tree evaluator doesn't have them; the
-generated programs it is compared on don't use them. A tuple with an assignment among its elements would be a
-named tuple, which M5 doesn't have, so it is `unreachable` too. A destructuring (#378) is lowered as
+generated programs it is compared on don't use them. A tuple with an assignment among its elements is a
+named tuple, which desugaring makes a call (#2044, below), so `tuple_node` meets none. A destructuring (#378) is lowered as
 Julia 1.14 lowers it: from a tuple literal of as many elements (and no assignment among them), each
 element is evaluated, then each pattern assigned, and the value is `Core.tuple` of them, which is why
 `(a, b) = (b, a)` swaps; otherwise the value is evaluated once, and each pattern takes
@@ -293,6 +293,20 @@ A name twice (1.14's `function static parameter name not unique`) and a `where` 
 method are `unreachable`. Running them is `eval`'s (#1236).
 
 A foreign call, `ccall(name, [conv,] RT, (AT…,), args…)` (#2083), is a form, whatever binds `ccall`: it desugars as rc1's `expand_ccall` does (`call_of`, `ccall_of`), to the return type's value (`#ccrt`), then each argument's type's (`#ccty<k>`; a C vararg's `T...` once for each argument it covers; `Any`, by its name, Core's), then each argument's `Base.cconvert(T, x)` (`#cccv<k>`; none under `Any`), all bound for the call alone (`ssa_lets`), then a call of the foreign callee (`foreign (f_call f)`, whose `ir.Foreign` holds the entry's name, the convention, `nreq` and the argument count) on the library's or computed pointer's operand (`nothing` for neither: `ctarget`, `ctuple`), the return type's, the types', the arguments' (`Base.unsafe_convert(T, c)` of each conversion, or under `Any` the argument itself) and the conversions, the call's GC roots (`one_arg`, `args_from`, `ffi_call`). JuliaLowering keeps the return type and the types as `static_eval` expressions in the `foreigncall`; Verne evaluates them as values first, which a program can't tell apart but by a type that is no constant. Scopes keep the callee (`r_foreign`), and lowering emits `ForeignCall` on the values (`foreign_node`). `cglobal(name)` is `foreignglobal`'s address (`ForeignGlobal`), and `cglobal(name, T)` `Base.bitcast(Core.apply_type(Base.Ptr, T), …)` of it (`cglobal_of`, `global_addr`, `ptr_cast`), as `expand_cglobal`. Julia's syntax errors are rc1's, in `expand_ccall`'s order, each a node of its own (`ffi_err k`) that `jl_first` finds while desugaring, so a statement's errors come in Julia's order (scopes' `foreign_syntax k`, #2083): too few arguments (0), with a convention (1); argument types that aren't a tuple (2, or 3 when the return type is one); a vararg with no declared type before it (4); fewer arguments than types (5), more with no vararg (6); a splatted type not last (7), found after the counts; `cglobal` with neither one nor two arguments (8). `@ccall f(x::T, …; v::V, …)::R` (`ccall_macro_of`, under `annot_of`) is JuliaLowering's `@ccall`: the `ccall` of its callee (a name, `lib.f` or `$p`) with convention `ccall`, its annotations as the types, `nreq` the arguments before the `;`, and `gc_safe` its option's, built as `ccall`'s are; its syntax errors are `ccall_macro_parse`'s, codes 9 to 18, in its order. cli's `foreign_text` gives each its text. No foreign call is the evaluator's: it is a binding of Verne's environment (#2473), which binds none yet, so `eval` refuses each by its entry. `reval` has none either, so `Refine`'s `SuppCall` leaves foreign calls out, and Front's `M4Call` names no `ccall` or `cglobal`, which are forms in Julia and not calls.
+
+A named tuple, `(a = 1, b = 2)` or `(; a, x.c, b = 2)` (#2044), desugars as rc1's `expand_named_tuple` does
+(`tuple_of`, `nt_of`): `Core.NamedTuple{(:a, …)}`, a curly over `Core.tuple` of the quoted names, bound first
+to `#callee` as `call_of` binds a callee that isn't a name, then called on `Core.tuple` of the values
+(`nt_built`); lowering makes the curly `Core.apply_type` (`curly_node`) and the call dynamic, and eval runs it
+by `NamedTuple{names}`'s method (`partial_m`). A tuple is one when an element is an assignment that defines no
+method (`is_assign_e`), or when its only element is a `parameters` block. A name `x` is `x = x`, and a property
+`a.x` is `x = a.x` (`nt_kind`, `nt_name`, `nt_value`); the names never reach scopes. JuliaLowering's errors in its
+loop over the elements are rc1's, each a node of its own (`syntax_err k`) that `jl_first` finds while desugaring
+(scopes' `syntax_code k`; cli's `syntax_text`): a repeated name (0), an element that is none of these (1), a
+field whose left side is a property, an index, a tuple or a typed name (2), the first in the elements' order
+(`nt_err`). Refused (`bad`): a splat or a pair among the elements (rc1's `Base.merge`, #1239 C6), `(;)`
+(`Core.NamedTuple()`), a block beside other elements and what validation refuses before desugaring (a
+literal on the left, `(; 1)`).
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 

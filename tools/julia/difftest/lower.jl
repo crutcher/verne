@@ -66,6 +66,10 @@ function error_code(msg)
     # A form only the top level allows (#2353): in a function, validation's; elsewhere, `module`'s.
     startswith(msg, "syntax: this syntax is only allowed at top level") && return "top_only"
     startswith(msg, "syntax: `module` is only allowed at top level") && return "module_only"
+    # A named tuple's syntax error (#2044), JuliaLowering's `expand_named_tuple`'s, by Verne's code.
+    startswith(msg, "syntax: repeated named tuple field name") && return "syntax:0"
+    startswith(msg, "syntax: invalid named tuple element") && return "syntax:1"
+    startswith(msg, "syntax: invalid named tuple field name") && return "syntax:2"
     "other"
 end
 
