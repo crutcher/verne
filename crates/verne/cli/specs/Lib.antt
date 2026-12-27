@@ -19,9 +19,9 @@ from native.List use length, take, drop, get_elem?, get_or
 from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from Rattle.base.specs use Outcome, ok, thrown, Exception, type_error_in, field_error, undef_var_error, VarScope, main_scope, local_scope, declared_scope, module_scope, divide_error, stack_overflow, exhausted, unsupported, type_name, error_exception,
-    type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str, str_of, text_of, substr, string_index_error,
-    inexact_to, invalid_char_error, code_point_error, construct_error, method_instance, argument_error, foreign_unbound, refused, overflow_error
+from Rattle.base.specs use Outcome, ok, thrown, Exception, type_error_in, field_error, undef_var_error, VarScope, main_scope, local_scope, declared_scope, module_scope, implicit_scope, divide_error, stack_overflow, exhausted, unsupported, type_name, error_exception,
+    fn_bare, fn_home, type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str, str_of, text_of, substr, string_index_error,
+    inexact_to, invalid_char_error, code_point_error, construct_error, method_instance, argument_error, foreign_unbound, refused, overflow_error, thrown_value, system_error
 use Rattle.base.specs.Print as pr
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
@@ -38,11 +38,11 @@ use Rattle.lexer.specs.Lex as lx
 use Rattle.ast.specs as a
 use Rattle.lower.specs.Run as rn
 use Rattle.lower.specs.BaseSource as bs
-from Rattle.cli.types use prelude_text-PRELUDE
 use Rattle.lower.specs.Scopes as sc
 use Rattle.eval.specs.Builtins as Builtins
 use Rattle.eval.specs.Text as tx
 use Rattle.eval.specs.Candidates as cd
+use Rattle.eval.specs.Ops as ops
 from Rattle.eval.specs.Process use Process, Event, write, stdout, log, Log, soft_scope
 use Rattle.eval.specs.Process as Process
 
@@ -94,13 +94,10 @@ parse_error_text src file ds =
 unfoldable pub validated : List ℕ → List Node × List Diagnostic
 validated src = v.validate (p.parse_all depth src (lx.lex src))
 
--- The process a program starts from (#2065): the small prelude (`PRELUDE`, Base's methods as Julia
--- source, `crates/verne/cli/prelude`) run as Base's (`BaseSource.run_base`); a new process if it doesn't
--- parse. Its methods are program code that eval runs, under no new assumption.
-unfoldable pub base_process : Process
-base_process = cond (leb 1152921504606846976 (length prelude_text-PRELUDE)) Process.start
-  (cond (has_error (validated prelude_text-PRELUDE).1) Process.start
-    (elim (a.to_expr prelude_text-PRELUDE (validated prelude_text-PRELUDE).0) [ | none ↦ Process.start | some x ↦ (bs.run_base fuel x).1 ]))
+-- The process a program starts from (#2065): lower's (`BaseSource.base_process`, #2748), the small
+-- prelude (`crates/verne/lower/prelude`) run as Base's.
+abbrev pub base_process : Process
+base_process = bs.base_process
 
 -- An `Expr` run through lowering, from the process the prelude leaves: its ending, and what it wrote to
 -- stdout.
@@ -492,7 +489,32 @@ foreign_entry false n = bytes "foreign call" ++ entry_tail n
 abbrev pub scope_text : VarScope → List ℕ
 scope_text local_scope = bytes "` not defined in local scope"
 scope_text (module_scope m d) = (bytes "` not defined in `" ++ m) ++ bytes "`"
+scope_text (implicit_scope m h) = (bytes "` not defined in `" ++ m) ++ bytes "`"
 scope_text other = bytes "` not defined in `Main`"
+
+-- A call with no method's first line (#2353): a type (`k`) with no candidates (`nc`) has no constructors
+-- (#740); else the function by its bare name (`f`, a user module's `Main.M.f` written bare), a type as it
+-- prints (`Main.M.S`).
+unfoldable pub candidates_line : List ℕ → List Value → Bool → Bool → List ℕ
+candidates_line n vs k nc = cond (k && nc) (bytes "MethodError: no constructors have been defined for " ++ n)
+  (bytes "MethodError: no method matching " ++ function_name (cond k n (fn_bare n)) ++ bytes "(" ++ arg_types vs ++ bytes ")")
+
+-- An ambiguous call's first line (#2353): the function by its bare name.
+unfoldable pub ambiguous_line : List ℕ → List Value → List ℕ
+ambiguous_line n vs = bytes "MethodError: " ++ function_name (fn_bare n) ++ bytes "(" ++ arg_types vs ++ bytes ") is ambiguous."
+
+-- An error number's text, as glibc's `strerror` writes it (#2355): the numbers a file's read gives, else
+-- `Unknown error N`.
+abbrev pub strerror : ℕ → List ℕ
+strerror e = cond (eqb e 1) (bytes "Operation not permitted")
+  (cond (eqb e 2) (bytes "No such file or directory")
+  (cond (eqb e 5) (bytes "Input/output error")
+  (cond (eqb e 13) (bytes "Permission denied")
+  (cond (eqb e 20) (bytes "Not a directory")
+  (cond (eqb e 21) (bytes "Is a directory")
+  (cond (eqb e 36) (bytes "File name too long")
+  (cond (eqb e 40) (bytes "Too many levels of symbolic links")
+  (bytes "Unknown error " ++ pr.decimal e))))))))
 
 abbrev pub render_uncaught : Exception → List ℕ
 render_uncaught (undef_var_error n s) = bytes "UndefVarError: `" ++ n ++ scope_text s
@@ -518,9 +540,8 @@ render_uncaught (construct_error n vs) = no_method_line n vs
 render_uncaught (method_instance t vs [] [] h) = bytes "MethodError: objects of type " ++ t ++ bytes " are not callable."
 render_uncaught (method_instance t vs cs f h) = bytes "MethodError: no method matching (::" ++ t ++ bytes ")(" ++ arg_types vs ++ bytes ")"
 -- A type with no methods at all, called (#740): Julia says no constructor exists (its next line, #775).
-render_uncaught (method_candidates n vs [] true) = bytes "MethodError: no constructors have been defined for " ++ n
-render_uncaught (method_candidates n vs cs k) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
-render_uncaught (method_ambiguity n vs cs t) = bytes "MethodError: " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ") is ambiguous."
+render_uncaught (method_candidates n vs cs k) = candidates_line n vs k (eqb (length cs) 0)
+render_uncaught (method_ambiguity n vs cs t) = ambiguous_line n vs
 render_uncaught (bounds_error c ks) = bytes "BoundsError: attempt to access " ++ described c ++ bytes " at index [" ++ indices ks ++ bytes "]"
 render_uncaught (inexact_error n v) = bytes "InexactError: " ++ n ++ bytes "(" ++ Builtins.show_elem v ++ bytes ")"
 -- Julia's `DomainError` (#940): the value; its message is on the lines after (`uncaught_body`).
@@ -538,6 +559,10 @@ render_uncaught (foreign_unbound g n) = bytes "not supported by verne yet: " ++ 
 render_uncaught (refused c) = bytes "not supported by verne yet [R" ++ pr.decimal c ++ bytes "]"
 -- Julia's `OverflowError` (#2612): its message.
 render_uncaught (overflow_error m) = bytes "OverflowError: " ++ m
+-- Julia's `SystemError` (#2355): what failed, then the error number's text.
+render_uncaught (system_error m e) = bytes "SystemError: " ++ m ++ bytes ": " ++ strerror e
+-- A value a program threw (#2732): rc1's `showerror` of a value that is no exception is its `show`.
+render_uncaught (thrown_value v) = Builtins.show_elem v
 
 
 -- A foreign call's or global's syntax error's text (#2083), rc1's `expand_ccall`'s and `cglobal`'s, by its code.
@@ -578,6 +603,11 @@ foreign_text k = cond (ltb k 9) (ccall_text k) (macro_text k)
 abbrev pub clash_text : ℕ → List ℕ
 clash_text k = cond (eqb k 0) (bytes "argument") (cond (eqb k 1) (bytes "static parameter") (bytes "local variable"))
 
+-- A syntax error's text by `sc.syntax_code`'s code (#2044): a named tuple's.
+abbrev pub syntax_text : ℕ → List ℕ
+syntax_text k = cond (eqb k 0) (bytes "repeated named tuple field name")
+  (cond (eqb k 1) (bytes "invalid named tuple element") (bytes "invalid named tuple field name"))
+
 abbrev pub lowering_text : sc.Error → List ℕ
 lowering_text (sc.conflict true n) = bytes "global variable name `" ++ n ++ bytes "` conflicts with an existing local variable from the same scope"
 lowering_text (sc.conflict false n) = bytes "local variable name `" ++ n ++ bytes "` conflicts with an existing global variable from the same scope"
@@ -600,6 +630,12 @@ lowering_text (sc.arg_decl false x) = bytes "local variable name `" ++ x ++ byte
 -- elsewhere.
 lowering_text (sc.top_only true) = bytes "this syntax is only allowed at top level"
 lowering_text (sc.top_only false) = bytes "`module` is only allowed at top level"
+-- A named jump (#962): inside a loop, that no `@label` of its name encloses it; outside any, the loop's lack.
+lowering_text (sc.bad_label false true x) = bytes "`break " ++ x ++ bytes "` is not inside a `@label " ++ x ++ bytes "` block"
+lowering_text (sc.bad_label true true x) = bytes "`continue " ++ x ++ bytes "` is not inside a `@label " ++ x ++ bytes "` loop"
+lowering_text (sc.bad_label false false x) = bytes "labeled `break` outside of loop or symbolic block"
+lowering_text (sc.bad_label true false x) = bytes "`continue` outside of a `while` or `for` loop"
+lowering_text (sc.syntax_code k) = syntax_text k
 
 -- What follows `ERROR: LoadError: ` on the first line of `julia FILE`'s report of a run that stops: an
 -- exception's text, `ParseError:` for a syntax error, and `syntax: ` and a lowering error's text.
@@ -622,17 +658,17 @@ candidate_lines at path src (c ∷ cs) =
     ++ candidate_lines at path src cs
 
 -- A call with no method's closest candidates (#642), when it has any: the first 3, then `  ...` if more
--- remain, and a blank line.
-abbrev pub closest_block : List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
-closest_block path src [] = []
-closest_block path src (c ∷ cs) =
-  (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ Main ") path src (take 3 (c ∷ cs))
+-- remain, and a blank line. Each is defined in module `m` (#2353): `Main`, or a user module's, `Main.M`.
+abbrev pub closest_block : List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
+closest_block m path src [] = []
+closest_block m path src (c ∷ cs) =
+  (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ " ++ m ++ (32 ∷ [])) path src (take 3 (c ∷ cs))
     ++ cond (ltb 3 (length (c ∷ cs))) (bytes "  ..." ++ (10 ∷ [])) [] ++ (10 ∷ [])
 
 -- Julia's hint after a `MethodError` of `+` whose arguments are all strings (`string_concatenation_hint_handler`,
 -- #1675).
 abbrev pub concat_hint : ℕ → List Value → List ℕ
-concat_hint o vs = cond (eqb o 1 && cd.strings vs)
+concat_hint o vs = cond (eqb o ops.OP_PLUS && cd.strings vs)
   (bytes "String concatenation is performed with * (See also: https://docs.julialang.org/en/v1/manual/strings/#man-concatenation)." ++ (10 ∷ [])) []
 
 -- A builtin's `MethodError` after the line that the function or type exists, when `Candidates` has its list
@@ -690,11 +726,18 @@ number_hint h = cond (eqb h 2) (bytes "Maybe you forgot to use an operator such 
 abbrev pub instance_body : List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ → ℕ → List ℕ
 instance_body path src t cs f h =
   cond (eqb (length cs) 0 && eqb (length f) 0) (not_callable_line t) [] ++ index_hint h
-    ++ cond (eqb (length f) 0) (object_line t) (function_line f) ++ number_hint h ++ closest_block path src cs
+    ++ cond (eqb (length f) 0) (object_line t) (function_line f) ++ number_hint h ++ closest_block (bytes "Main") path src cs
+
+-- What follows an `UndefVarError` for a name read through `using`s (#2354): nothing (0), the ambiguity hint
+-- (1), and Base's hint after it (2).
+abbrev pub implicit_hint : ℕ → List ℕ
+implicit_hint h = cond (eqb h 0) []
+  (bytes "Hint: It looks like two or more modules export different bindings with this name, resulting in ambiguity. Try explicitly importing it from a particular module, or qualifying the name with the module it should come from." ++ (10 ∷ [])
+    ++ cond (eqb h 1) [] (bytes "Hint: a global variable of this name also exists in Base." ++ (10 ∷ [])))
 
 abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
 uncaught_body path src (method_ambiguity n vs cs t) =
-  (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ Main ") path src cs ++ t ++ (10 ∷ [])
+  (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ " ++ fn_home n ++ (32 ∷ [])) path src cs ++ t ++ (10 ∷ [])
 uncaught_body path src (domain_error v m) = m ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n main_scope) = bytes "Suggestion: check for spelling errors or missing imports." ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n declared_scope) =
@@ -704,11 +747,13 @@ uncaught_body path src (undef_var_error n local_scope) =
 uncaught_body path src (undef_var_error n (module_scope m d)) =
   cond d (bytes "Suggestion: add an appropriate import or assignment. This global was declared but not assigned.")
     (bytes "Suggestion: check for spelling errors or missing imports.") ++ (10 ∷ [])
+-- A name read through `using`s (#2354): no hint, or rc1's for an ambiguity, and Base's after it.
+uncaught_body path src (undef_var_error n (implicit_scope m h)) = implicit_hint h
 uncaught_body path src (method_error n vs) = method_error_body n vs
 uncaught_body path src (method_candidates n vs cs k) =
   cond k (bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ []))
-    (bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ []))
-    ++ closest_block path src cs
+    (bytes "The function `" ++ fn_bare n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ []))
+    ++ closest_block (fn_home n) path src cs
 uncaught_body path src (construct_error n vs) = construct_body n vs
 -- An object's (#1661, #1801): `instance_body`.
 uncaught_body path src (method_instance t vs cs f h) = instance_body path src t cs f h

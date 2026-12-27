@@ -6,6 +6,7 @@ use show::{Show, Text};
 
 ghost { use Rattle.facts.specs.Lemmas.Bytes as fb };
 ghost { use Rattle.base.specs.Intrinsics as ints };
+ghost { from native.List use get_or };
 
 /// A value: an `Int64` as its 64-bit word (two's complement), a `Float64`, a `Bool`, `nothing`, or a
 /// `Tuple` of values. `==` (derived, for tests) compares floats as floats, so a NaN isn't equal to
@@ -295,6 +296,9 @@ pub enum VarScope {
     /// A global of a module the program made (#2353): the module as `print` writes it (`Main.M`), and
     /// whether the global is declared with no value.
     Module(Box<Vec<u8>>, bool),
+    /// A name a module reads through its `using`s (#2354): the module as `print` writes it, and the hint, 0
+    /// for none, 1 for an ambiguity, 2 for an ambiguity with a name Base has too.
+    Implicit(Box<Vec<u8>>, u8),
 }
 
 impl Model for VarScope {
@@ -303,6 +307,7 @@ impl Model for VarScope {
     ghost Local = { specs.local_scope };
     ghost Declared = { specs.declared_scope };
     ghost Module = { specs.module_scope };
+    ghost Implicit = { specs.implicit_scope };
 }
 
 /// An exception M4's programs can throw.
@@ -379,6 +384,13 @@ pub enum Exception {
     /// Julia's `OverflowError` (#2612): its message, as `OverflowError(msg)` holds it (`overflow parsing
     /// "128"`).
     OverflowError(Vec<u8>),
+    /// Julia's `SystemError` (#2355): what failed (`opening file "/a/b.jl"`), and the error number, which
+    /// `Libc.strerror` names (`No such file or directory`).
+    SystemError(Vec<u8>, u32),
+    /// A value a program threw, `throw(v)` (#2732): the value as thrown, never made into one of Verne's own
+    /// exceptions, boxed so that an exception stays small. `exception_value` gives it back, for
+    /// `the_exception` (#1637).
+    Thrown(Box<Value>),
 }
 
 impl Model for Exception {
@@ -408,6 +420,8 @@ impl Model for Exception {
     ghost ForeignUnbound = { specs.foreign_unbound };
     ghost Refused = { specs.refused };
     ghost OverflowError = { specs.overflow_error };
+    ghost SystemError = { specs.system_error };
+    ghost Thrown = { specs.thrown_value };
 }
 
 /// An exception's Julia type, without its fields (#977): what a test checks a failure is (with
@@ -433,6 +447,9 @@ pub enum ExceptionKind {
     CodePointError,
     ArgumentError,
     OverflowError,
+    SystemError,
+    /// A value a program threw (#2732), whatever its type.
+    Thrown,
 }
 
 impl Exception {
@@ -466,6 +483,8 @@ impl Exception {
             Exception::ForeignUnbound(_, _) => ExceptionKind::Unsupported,
             Exception::Refused(_) => ExceptionKind::Unsupported,
             Exception::OverflowError(_) => ExceptionKind::OverflowError,
+            Exception::SystemError(_, _) => ExceptionKind::SystemError,
+            Exception::Thrown(_) => ExceptionKind::Thrown,
         }
     }
 }
@@ -506,6 +525,7 @@ impl Clone for Exception {
             Exception::UndefVarError(n, VarScope::Local) => Exception::UndefVarError(n.clone(), VarScope::Local),
             Exception::UndefVarError(n, VarScope::Declared) => Exception::UndefVarError(n.clone(), VarScope::Declared),
             Exception::UndefVarError(n, VarScope::Module(m, d)) => Exception::UndefVarError(n.clone(), VarScope::Module(Box::new(m.as_ref().clone()), *d)),
+            Exception::UndefVarError(n, VarScope::Implicit(m, h)) => Exception::UndefVarError(n.clone(), VarScope::Implicit(Box::new(m.as_ref().clone()), *h)),
             Exception::TypeError(v) => Exception::TypeError(v.clone()),
             Exception::StackOverflowError => Exception::StackOverflowError,
             Exception::Unsupported => Exception::Unsupported,
@@ -527,6 +547,8 @@ impl Clone for Exception {
             Exception::ForeignUnbound(g, n) => Exception::ForeignUnbound(*g, n.clone()),
             Exception::Refused(c) => Exception::Refused(*c),
             Exception::OverflowError(m) => Exception::OverflowError(m.clone()),
+            Exception::SystemError(m, e) => Exception::SystemError(m.clone(), *e),
+            Exception::Thrown(v) => Exception::Thrown(Box::new(v.as_ref().clone())),
         }
     }
 }
@@ -562,7 +584,22 @@ impl Exception {
             Exception::ForeignUnbound(_, _) => b"Unsupported",
             Exception::Refused(_) => b"Unsupported",
             Exception::OverflowError(_) => b"OverflowError",
+            Exception::SystemError(_, _) => b"SystemError",
+            Exception::Thrown(_) => b"Thrown",
         }
+    }
+}
+
+/// The value an exception holds as Julia's exception stack holds it (`specs.exception_value`, #2732): what
+/// `the_exception` gives in a `catch` block (#1637). A value a program threw is given back as thrown. Verne's
+/// own exceptions have none yet (#2732's layer 2 gives some), and a refusal or running out of fuel never
+/// will: no handler may see them (docs/design/exceptions.md, "What must never be caught").
+pub fn exception_value(e: &Exception) -> Option<Value>
+    ensures { result ≡ specs.exception_value e.now }
+{
+    match e {
+        Exception::Thrown(v) => Some(v.as_ref().clone()),
+        _ => None,
     }
 }
 
@@ -690,6 +727,75 @@ pub fn not_callable(v: &Value, vs: Vec<Value>) -> Exception
             Exception::MethodInstance(t, vs, Box::new((Vec::new(), Vec::new(), call_hint(v))))
         }
     }
+}
+
+/// Byte `i` of `n`, 0 past its end (`get_or n i 0`).
+fn byte_at(n: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or n.now i 0 }
+{
+    if i < n.len() { n[i] } else { 0 }
+}
+
+/// Whether a function's name is qualified by Base, `Base.tail` (`specs.fn_in_base`, #2065).
+pub fn fn_in_base(n: &[u8]) -> bool
+    ensures { result ≡ specs.fn_in_base n.now }
+{
+    (byte_at(n, 0) == 66) && (byte_at(n, 1) == 97) && (byte_at(n, 2) == 115) && (byte_at(n, 3) == 101) && (byte_at(n, 4) == 46)
+}
+
+/// Whether a function's name is qualified by its module, `Main.M.f` or `Base.tail` (`specs.fn_qualified`,
+/// #2353, #2065).
+pub fn fn_qualified(n: &[u8]) -> bool
+    ensures { result ≡ specs.fn_qualified n.now }
+{
+    ((byte_at(n, 0) == 77) && (byte_at(n, 1) == 97) && (byte_at(n, 2) == 105) && (byte_at(n, 3) == 110) && (byte_at(n, 4) == 46))
+        || fn_in_base(n)
+}
+
+/// The position after `n`'s last `.`, 0 for none (`specs.last_start 0 0`).
+fn last_start(n: &[u8]) -> usize
+    ensures { result ≡ specs.last_start 0 0 n.now }
+    ensures within { result ≤ length n.now }
+{
+    let mut s: usize = 0;
+    let mut i: usize = 0;
+    for &c in n {
+        i += 1;
+        if c == 46 {
+            s = i;
+        }
+    }
+    s
+}
+
+/// A function's bare name (`specs.fn_bare`, #2353): a qualified one's part after its last `.`.
+pub fn fn_bare(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.fn_bare n.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if fn_qualified(n) {
+        let k = last_start(n);
+        let (_, rest) = n.split_at(k);
+        out.extend_from_slice(rest);
+    } else {
+        out.extend_from_slice(n);
+    }
+    out
+}
+
+/// The module a qualified name's function or type is in (`specs.fn_home`, #2353): `Main` for a bare name.
+pub fn fn_home(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.fn_home n.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if fn_qualified(n) {
+        let k = last_start(n);
+        let (front, _) = n.split_at(k.saturating_sub(1));
+        out.extend_from_slice(front);
+    } else {
+        out.extend_from_slice(b"Main");
+    }
+    out
 }
 
 /// A function value's type, as Julia writes it, appended (`specs.function_type`, #2556): `typeof(f)`,
@@ -1025,6 +1131,8 @@ impl Show for ExceptionKind {
             ExceptionKind::CodePointError => b"CodePointError",
             ExceptionKind::ArgumentError => b"ArgumentError",
             ExceptionKind::OverflowError => b"OverflowError",
+            ExceptionKind::SystemError => b"SystemError",
+            ExceptionKind::Thrown => b"Thrown",
         });
     }
 }
@@ -1149,6 +1257,18 @@ impl Show for Exception {
             Exception::OverflowError(m) => {
                 out.push(b"OverflowError(");
                 out.push(m);
+                out.push_byte(b')');
+            }
+            Exception::SystemError(m, e) => {
+                out.push(b"SystemError(");
+                out.push(m);
+                out.push(b", ");
+                (*e as u64).show(out);
+                out.push_byte(b')');
+            }
+            Exception::Thrown(v) => {
+                out.push(b"Thrown(");
+                v.show(out);
                 out.push_byte(b')');
             }
         }

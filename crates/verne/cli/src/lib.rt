@@ -9,7 +9,6 @@
 pub mod lines;
 pub mod report;
 pub mod paths;
-pub mod prelude_text;
 pub mod session;
 
 use ast::to_expr;
@@ -26,6 +25,7 @@ use lexer::token::Kind;
 use syntax::tree::{Head, Node};
 use syntax::validate::{has_error, parse_validated};
 
+ghost { use Rattle.lower.specs.Scopes as sc };
 ghost { use Rattle.lower.specs.Run as rn };
 ghost { use Rattle.syntax.specs.Validate as v };
 ghost { use Rattle.syntax.specs.Parse as sp };
@@ -43,27 +43,12 @@ fn fuel() -> u64
     semantics::profile::cli().limits.fuel
 }
 
-/// The process a program starts from (`specs.base_process`, #2065): the small prelude (`PRELUDE`, Base's
-/// methods as Julia source) run as Base's (`lower::base_source::run_base`); a new process if it doesn't
-/// parse.
+/// The process a program starts from (`specs.base_process`, #2065): lower's (`lower::base_source::base_process`,
+/// #2748), the small prelude run as Base's.
 pub fn base_process() -> eval::process::Process
     ensures { result ≡ specs.base_process }
 {
-    let src: &[u8] = &crate::prelude_text::PRELUDE;
-    if src.len() >= 0x1000000000000000 {
-        return eval::process::start();
-    }
-    let (nodes, found) = parse_validated(semantics::profile::cli().limits.parse_depth, src);
-    if has_error(&found) {
-        return eval::process::start();
-    }
-    match to_expr(src, &nodes) {
-        Some(x) => {
-            let (_, p) = lower::base_source::run_base(fuel(), x);
-            p
-        }
-        None => eval::process::start(),
-    }
+    lower::base_source::base_process()
 }
 
 /// How a run ends (`specs.Ending`).
@@ -268,6 +253,19 @@ pub fn before_error(nodes: &[Node]) -> Option<Vec<Node>>
     Some(kept)
 }
 
+/// A syntax error's text by its code (`specs.syntax_text`, #2044): a named tuple's, rc1's.
+fn syntax_text(k: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.syntax_text k }
+{
+    if k == 0 {
+        out.extend_from_slice(b"repeated named tuple field name");
+    } else if k == 1 {
+        out.extend_from_slice(b"invalid named tuple element");
+    } else {
+        out.extend_from_slice(b"invalid named tuple field name");
+    }
+}
+
 /// A foreign call's or global's syntax error's text (`specs.foreign_text`, #2083), rc1's, by its code.
 fn ccall_text(k: u8, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.ccall_text k }
@@ -405,6 +403,33 @@ fn lowering_text(x: &ScopeError, out: &mut Vec<u8>)
                 out.extend_from_slice(b"`module` is only allowed at top level");
             }
         }
+        ScopeError::BadLabel(is_continue, in_loop, n) => label_text(*is_continue, *in_loop, n, out),
+        ScopeError::Syntax(k) => syntax_text(*k, out),
+    }
+}
+
+/// A named jump's lowering error (#962, `specs.lowering_text` of `sc.bad_label`).
+fn label_text(is_continue: bool, in_loop: bool, n: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.lowering_text (sc.bad_label is_continue in_loop n.now) }
+{
+    if is_continue {
+        if in_loop {
+            out.extend_from_slice(b"`continue ");
+            out.extend_from_slice(n);
+            out.extend_from_slice(b"` is not inside a `@label ");
+            out.extend_from_slice(n);
+            out.extend_from_slice(b"` loop");
+        } else {
+            out.extend_from_slice(b"`continue` outside of a `while` or `for` loop");
+        }
+    } else if in_loop {
+        out.extend_from_slice(b"`break ");
+        out.extend_from_slice(n);
+        out.extend_from_slice(b"` is not inside a `@label ");
+        out.extend_from_slice(n);
+        out.extend_from_slice(b"` block");
+    } else {
+        out.extend_from_slice(b"labeled `break` outside of loop or symbolic block");
     }
 }
 
@@ -591,10 +616,21 @@ fn candidate_lines(at: &[u8], path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], 
     }
 }
 
+/// A candidate's location's lead (#2353): `lead`, the module `m` the method is defined in, and a space.
+fn at_lead(lead: &[u8], m: &[u8]) -> Vec<u8>
+    ensures { result ≡ lead.now ++ m.now ++ (32 ∷ []) }
+{
+    let mut at: Vec<u8> = Vec::new();
+    base::print::append(&mut at, lead);
+    base::print::append(&mut at, m);
+    at.push(32);
+    at
+}
+
 /// A call with no method's closest candidates, when it has any (`specs.closest_block`, #642): the first
 /// 3, then `  ...` if more remain, and a blank line.
-fn closest_block(path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.closest_block path.now src.now cs.now }
+fn closest_block(m: &[u8], path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.closest_block m.now path.now src.now cs.now }
 {
     if cs.len() == 0 {
         return;
@@ -604,7 +640,8 @@ fn closest_block(path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec
     out.push(10);
     let n = if cs.len() < 3 { cs.len() } else { 3 };
     let (front, _) = cs.split_at(n);
-    candidate_lines(b"   @ Main ", path, src, front, out);
+    let at = at_lead(b"   @ ", m);
+    candidate_lines(&at, path, src, front, out);
     if 3 < cs.len() {
         base::print::append(out, b"  ...");
         out.push(10);
@@ -616,7 +653,7 @@ fn closest_block(path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec
 fn concat_hint(o: u64, vs: &[Value], out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.concat_hint o vs.now }
 {
-    if (o == 1) & eval::candidates::strings(vs) {
+    if (o == eval::ops::OP_PLUS) & eval::candidates::strings(vs) {
         base::print::append(out, b"String concatenation is performed with * (See also: https://docs.julialang.org/en/v1/manual/strings/#man-concatenation).");
         out.push(10);
     }
@@ -677,11 +714,13 @@ fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
                 base::print::append(out, m);
                 out.push(10);
             }
-            Exception::MethodAmbiguity(_, _, p) => {
+            Exception::MethodAmbiguity(n, _, p) => {
                 out.push(10);
                 base::print::append(out, b"Candidates:");
                 out.push(10);
-                candidate_lines(b"    @ Main ", path, src, &p.0, out);
+                let home = base::values::fn_home(n);
+                let at = at_lead(b"    @ ", &home);
+                candidate_lines(&at, path, src, &p.0, out);
                 base::print::append(out, &p.1);
                 out.push(10);
             }
@@ -697,6 +736,7 @@ fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
                 out.extend_from_slice(b"Suggestion: add an appropriate import or assignment. This global was declared but not assigned.");
                 out.push(10);
             }
+            Exception::UndefVarError(_, VarScope::Implicit(_, h)) => implicit_hint(*h, out),
             Exception::UndefVarError(_, VarScope::Module(_, d)) => {
                 if *d {
                     out.extend_from_slice(b"Suggestion: add an appropriate import or assignment. This global was declared but not assigned.");
@@ -713,11 +753,13 @@ fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
                     out.extend_from_slice(b"` exists, but no method is defined for this combination of argument types when trying to construct it.");
                 } else {
                     out.extend_from_slice(b"The function `");
-                    out.extend_from_slice(n);
+                    let bare = base::values::fn_bare(n);
+                    base::print::append(out, &bare);
                     out.extend_from_slice(b"` exists, but no method is defined for this combination of argument types.");
                 }
                 out.push(10);
-                closest_block(path, src, &p.0, out);
+                let home = base::values::fn_home(n);
+                closest_block(&home, path, src, &p.0, out);
             }
             // A builtin type's (#1649): Base's candidates.
             Exception::ConstructError(n, vs) => construct_body(n, vs, out),
@@ -742,7 +784,7 @@ fn instance_body(path: &[u8], src: &[u8], t: &[u8], cs: &[(Vec<u8>, usize)], f: 
         function_line(f, out);
     }
     number_hint(h, out);
-    closest_block(path, src, cs, out);
+    closest_block(b"Main", path, src, cs, out);
 }
 
 /// Whether a closure's name starts with `#` (`specs.is_gensym`, Julia's `isgensym`).
@@ -895,6 +937,41 @@ fn got(v: &Value, out: &mut Vec<u8>)
             base::values::type_of(other, out);
         }
     }
+}
+
+/// A call with no method's first line (`specs.candidates_line`, #2353): a function by its bare name, a type
+/// (`k`) as it prints.
+fn candidates_line(n: &[u8], vs: &[Value], p: &(Vec<(Vec<u8>, usize)>, bool), out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.candidates_line n.now vs.now p.now.1 (eqb (length p.now.0) 0) }
+{
+    let k = p.1;
+    if k & (p.0.len() == 0) {
+        base::print::append(out, b"MethodError: no constructors have been defined for ");
+        base::print::append(out, n);
+        return;
+    }
+    base::print::append(out, b"MethodError: no method matching ");
+    if k {
+        function_name(n, out);
+    } else {
+        let bare = base::values::fn_bare(n);
+        function_name(&bare, out);
+    }
+    out.push(b'(');
+    arg_types(vs, out);
+    out.push(b')');
+}
+
+/// An ambiguous call's first line (`specs.ambiguous_line`, #2353): the function by its bare name.
+fn ambiguous_line(n: &[u8], vs: &[Value], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.ambiguous_line n.now vs.now }
+{
+    base::print::append(out, b"MethodError: ");
+    let bare = base::values::fn_bare(n);
+    function_name(&bare, out);
+    out.push(b'(');
+    arg_types(vs, out);
+    base::print::append(out, b") is ambiguous.");
 }
 
 /// A `MethodError`'s function, as Julia writes it (`specs.function_name`).
@@ -1136,6 +1213,22 @@ fn foreign_entry(g: bool, n: &[u8], out: &mut Vec<u8>)
     entry_tail(n, out);
 }
 
+/// What follows an `UndefVarError` for a name read through `using`s (`specs.implicit_hint`, #2354): nothing,
+/// the ambiguity hint, and Base's hint after it.
+fn implicit_hint(h: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.implicit_hint h }
+{
+    if h == 0 {
+        return;
+    }
+    out.extend_from_slice(b"Hint: It looks like two or more modules export different bindings with this name, resulting in ambiguity. Try explicitly importing it from a particular module, or qualifying the name with the module it should come from.");
+    out.push(10);
+    if h != 1 {
+        out.extend_from_slice(b"Hint: a global variable of this name also exists in Base.");
+        out.push(10);
+    }
+}
+
 /// Where an `UndefVarError`'s name wasn't defined (`specs.scope_text`, #2525).
 fn scope_text(s: &VarScope, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.scope_text s.now }
@@ -1143,6 +1236,11 @@ fn scope_text(s: &VarScope, out: &mut Vec<u8>)
     match s {
         VarScope::Local => out.extend_from_slice(b"` not defined in local scope"),
         VarScope::Module(m, _) => {
+            out.extend_from_slice(b"` not defined in `");
+            out.extend_from_slice(m);
+            out.push(96);
+        }
+        VarScope::Implicit(m, _) => {
             out.extend_from_slice(b"` not defined in `");
             out.extend_from_slice(m);
             out.push(96);
@@ -1195,24 +1293,8 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
         }
         // An ambiguity's first line (#642): its candidates and the fix follow it in Julia's report.
         // A type with no methods at all, called (#740): Julia says no constructor exists.
-        Exception::MethodCandidates(n, _, p) if p.1 & (p.0.len() == 0) => {
-            out.extend_from_slice(b"MethodError: no constructors have been defined for ");
-            out.extend_from_slice(n);
-        }
-        Exception::MethodCandidates(n, vs, _) => {
-            out.extend_from_slice(b"MethodError: no method matching ");
-            function_name(n, out);
-            out.push(b'(');
-            arg_types(vs, out);
-            out.push(b')');
-        }
-        Exception::MethodAmbiguity(n, vs, _) => {
-            out.extend_from_slice(b"MethodError: ");
-            function_name(n, out);
-            out.push(b'(');
-            arg_types(vs, out);
-            out.extend_from_slice(b") is ambiguous.");
-        }
+        Exception::MethodCandidates(n, vs, p) => candidates_line(n, vs, p, out),
+        Exception::MethodAmbiguity(n, vs, _) => ambiguous_line(n, vs, out),
         Exception::BoundsError(c, ks) => {
             out.extend_from_slice(b"BoundsError: attempt to access ");
             described(c, out);
@@ -1262,6 +1344,15 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
             out.extend_from_slice(b"OverflowError: ");
             out.extend_from_slice(m);
         }
+        // Julia's `SystemError` (#2355): what failed, then the error number's text.
+        Exception::SystemError(m, e) => {
+            out.extend_from_slice(b"SystemError: ");
+            out.extend_from_slice(m);
+            out.extend_from_slice(b": ");
+            strerror(*e, out);
+        }
+        // A value a program threw (#2732): rc1's `showerror` of a value that is no exception is its `show`.
+        Exception::Thrown(v) => eval::builtins::show_value(out, v),
         // A builtin type's (#1649).
         Exception::ConstructError(n, vs) => no_method_line(n, vs, out),
         // A call of an instance with no method (#1661).
@@ -1279,6 +1370,27 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
             }
         }
         other => out.extend_from_slice(other.type_name()),
+    }
+}
+
+/// An error number's text, as glibc's `strerror` writes it (`specs.strerror`, #2355): the numbers a file's
+/// read gives, else `Unknown error N`.
+fn strerror(e: u32, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.strerror e }
+{
+    match e {
+        1 => out.extend_from_slice(b"Operation not permitted"),
+        2 => out.extend_from_slice(b"No such file or directory"),
+        5 => out.extend_from_slice(b"Input/output error"),
+        13 => out.extend_from_slice(b"Permission denied"),
+        20 => out.extend_from_slice(b"Not a directory"),
+        21 => out.extend_from_slice(b"Is a directory"),
+        36 => out.extend_from_slice(b"File name too long"),
+        40 => out.extend_from_slice(b"Too many levels of symbolic links"),
+        _ => {
+            out.extend_from_slice(b"Unknown error ");
+            base::print::push_decimal(out, e as u64);
+        }
     }
 }
 

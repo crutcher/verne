@@ -1,7 +1,7 @@
 //! The line of the statement that stopped a run (#360), as `julia FILE` reports it.
 
 use super::{base_process, exit_code, interpret_line, render_logs, render_uncaught, report, stderr_report, Ending, ScopeError};
-use super::session::{open, step, step_to, wanted_file, Effect, Teller};
+use super::session::{asked_file, file_reply, open, step, step_to, wanted_file, Effect, Stage, Supplied, Teller};
 use base::values::{Exception, VarScope};
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 
@@ -20,7 +20,8 @@ fn prelude_state() -> (bool, u64, bool) {
 }
 
 /// The small prelude (#2065) runs clean: Base sealed after it, three methods (rc1's `first(itr)` and its two
-/// generic `indexed_iterate`s) with their bodies, nothing written. A program runs after it as before.
+/// generic `indexed_iterate`s) with their bodies, nothing written. Its method entries, 19 with `ErrorException`'s and
+/// `ArgumentError`'s inner constructors (#2732), count every block it ran: one it stopped before is missing. A program runs after it as before.
 #[test]
 #[partial]
 fn the_prelude_runs_clean() -> u8
@@ -30,7 +31,7 @@ fn the_prelude_runs_clean() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, prelude_state(), eq((true, 17, true)));
+        expect_that_pure!(log, prelude_state(), eq((true, 23, true)));
         expect_that_pure!(log, line_of_run(b"println(first((4, 5)))\n"), eq(None));
         expect_that_pure!(log, line_of_run(b"a, b = (4, 5)\nprintln(a + b)\n"), eq(None));
         Ok(())
@@ -93,6 +94,8 @@ fn the_uncaught_errors_text() -> u8
         expect_that_pure!(log, rendered(Exception::UndefVarError(b"q".to_vec(), VarScope::Module(Box::new(b"Main.N.O".to_vec()), false))), eq(b"UndefVarError: `q` not defined in `Main.N.O`".to_vec()));
         expect_that_pure!(log, rendered(Exception::DivideError), eq(b"DivideError: integer division error".to_vec()));
         expect_that_pure!(log, rendered(Exception::StackOverflowError), eq(b"StackOverflowError:".to_vec()));
+        // A thrown value is shown (#2732): a symbol with its colon.
+        expect_that_pure!(log, rendered(Exception::Thrown(Box::new(base::values::Value::Symbol(Box::new(b"a".to_vec()))))), eq(b":a".to_vec()));
         // A `TypeError` names its value's type, a tuple's elements' too.
         expect_that_pure!(log, rendered(Exception::TypeError(base::values::Value::Int(1))), eq(b"TypeError: non-boolean (Int64) used in boolean context".to_vec()));
         let mut xs = Vec::new();
@@ -135,6 +138,11 @@ fn the_uncaught_errors_text() -> u8
         expect_that_pure!(log, rendered(Exception::ForeignUnbound(false, b"jl_getuid".to_vec())), eq(b"not supported by verne yet: foreign call `jl_getuid`".to_vec()));
         expect_that_pure!(log, rendered(Exception::ForeignUnbound(true, b"jl_options".to_vec())), eq(b"not supported by verne yet: foreign global `jl_options`".to_vec()));
         expect_that_pure!(log, rendered(Exception::ForeignUnbound(false, Vec::new())), eq(b"not supported by verne yet: foreign call through a pointer".to_vec()));
+        // A file `include` can't open (#2355), as rc1 writes it.
+        expect_that_pure!(log, rendered(Exception::SystemError(b"opening file \"/a/nope.jl\"".to_vec(), 2)),
+            eq(b"SystemError: opening file \"/a/nope.jl\": No such file or directory".to_vec()));
+        expect_that_pure!(log, rendered(Exception::SystemError(b"opening file \"/a\"".to_vec(), 21)), eq(b"SystemError: opening file \"/a\": Is a directory".to_vec()));
+        expect_that_pure!(log, rendered(Exception::SystemError(b"x".to_vec(), 99)), eq(b"SystemError: x: Unknown error 99".to_vec()));
         // A refusal that names its site (#2544): its code after `R`.
         expect_that_pure!(log, rendered(Exception::Refused(4)), eq(b"not supported by verne yet [R4]".to_vec()));
         expect_that_pure!(log, rendered(Exception::Refused(3)), eq(b"not supported by verne yet [R3]".to_vec()));
@@ -194,10 +202,22 @@ fn the_lowering_errors_text() -> u8
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::GlobalTypeFn)),
             eq(b"syntax: type declarations for global variables must be at top level, not inside a function".to_vec()));
         // A form only the top level allows (#2353), in a function or elsewhere.
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Syntax(0))), eq(b"syntax: repeated named tuple field name".to_vec()));
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Syntax(1))), eq(b"syntax: invalid named tuple element".to_vec()));
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Syntax(2))), eq(b"syntax: invalid named tuple field name".to_vec()));
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::TopOnly(true))),
             eq(b"syntax: this syntax is only allowed at top level".to_vec()));
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::TopOnly(false))),
             eq(b"syntax: `module` is only allowed at top level".to_vec()));
+        // A named jump (#962), inside a loop or outside any.
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::BadLabel(false, true, b"blk".to_vec()))),
+            eq(b"syntax: `break blk` is not inside a `@label blk` block".to_vec()));
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::BadLabel(true, true, b"blk".to_vec()))),
+            eq(b"syntax: `continue blk` is not inside a `@label blk` loop".to_vec()));
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::BadLabel(false, false, b"blk".to_vec()))),
+            eq(b"syntax: labeled `break` outside of loop or symbolic block".to_vec()));
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::BadLabel(true, false, b"blk".to_vec()))),
+            eq(b"syntax: `continue` outside of a `while` or `for` loop".to_vec()));
         expect_that_pure!(log, reported(Ending::SyntaxError), eq(b"ParseError:".to_vec()));
         expect_that_pure!(log, reported(Ending::RanOut), eq(Vec::new()));
         Ok(())
@@ -409,14 +429,65 @@ fn effects_text(effects: Vec<Effect>) -> Vec<u8> {
 /// (#921) to its end.
 #[partial]
 fn session_in(n: u64, args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Vec<Effect> {
+    let files: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    session_files_in(n, args, cwd, tags, read, &files)
+}
+
+/// The bytes of file `path` among `files` (each a whole path and its bytes), if it is there.
+#[partial]
+fn file_in(files: &[(Vec<u8>, Vec<u8>)], path: &[u8]) -> Option<Vec<u8>> {
+    for (p, bytes) in files {
+        if lexer::scan::same(p, path) {
+            return Some(bytes.clone());
+        }
+    }
+    None
+}
+
+/// The host's reply to what `stage` asks for, if it asks: a file of `files`, or, for one not there, the
+/// `SystemError` of a file that doesn't exist (errno 2).
+#[partial]
+fn reply_for(stage: &Stage, files: &[(Vec<u8>, Vec<u8>)]) -> Supplied {
+    match asked_file(stage) {
+        Some(path) => {
+            let read = file_in(files, &path);
+            Supplied { reply: Some(file_reply(&path, read, 2)) }
+        }
+        None => Supplied { reply: None },
+    }
+}
+
+/// `session_in`, with a host that serves each `include` from `files` (#2355).
+#[partial]
+fn session_files_in(n: u64, args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>, files: &[(Vec<u8>, Vec<u8>)]) -> Vec<Effect> {
     let mut all: Vec<Effect> = Vec::new();
     let mut next = Some(open(args, cwd, tags, read));
     while let Some(stage) = next {
-        let (mut effects, rest) = step(n, stage);
+        let mut host = reply_for(&stage, files);
+        let (mut effects, rest) = step(n, stage, &mut host);
         all.append(&mut effects);
         next = rest;
     }
     all
+}
+
+/// `verne a.jl` on `src`, read from `/w/a.jl`, with `files` to include, stepped `n` moves at a time.
+#[partial]
+fn included_text_in(n: u64, machine: bool, src: &[u8], files: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut all: Vec<Vec<u8>> = Vec::new();
+    all.push(b"verne".to_vec());
+    if machine {
+        all.push(b"--machine".to_vec());
+    }
+    all.push(b"a.jl".to_vec());
+    let mut owned: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for (p, b) in files {
+        owned.push((p.to_vec(), b.to_vec()));
+    }
+    let read: Option<Vec<u8>> = Some(src.to_vec());
+    let cwd: Option<Vec<u8>> = Some(b"/w".to_vec());
+    let tags: Vec<Vec<u8>> = Vec::new();
+    effects_text(session_files_in(n, &all, &cwd, &tags, &read, &owned))
 }
 
 /// `verne` with these arguments (the program's name first) on `src`, read from `/w/a.jl`, stepped `n`
@@ -476,6 +547,56 @@ fn the_evaluator_option() -> u8
     }).finish()
 }
 
+/// `include` (#2355), as rc1 runs it, through the host that reads each file: a path is relative to the
+/// including file's directory, an included file runs in the module that includes it and its values are seen
+/// after it, and an error in an included file, or a file that can't be read, is reported with a line
+/// `in expression starting at` for each file, innermost first. Either evaluator, any step size, the same.
+#[test]
+#[partial]
+fn include_runs_a_file_in_place() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let files: [(&[u8], &[u8]); 7] = [
+            (b"/w/sub/a.jl", b"println(\"in a\")\ny = x + 1\ninclude(\"b.jl\")\n"),
+            (b"/w/sub/b.jl", b"println(\"in b \", y)\n"),
+            (b"/w/sub/bad.jl", b"println(\"bad 1\")\n1 \xc3\xb7 0\n"),
+            (b"/w/sub/m.jl", b"z = 41 + 1\n"),
+            (b"/w/sub/c.jl", b"f() = 1 \xc3\xb7 0\ninclude(\"d.jl\")\n"),
+            (b"/w/sub/d.jl", b"println(\"d\")\nf()\n"),
+            (b"/w/sub/p.jl", b"println(\"p1\")\nx = (1 +\n"),
+        ];
+        let cases: [(&[u8], &[u8]); 6] = [
+            (b"println(\"main 1\")\nx = 1\ninclude(\"sub/a.jl\")\nprintln(\"main after \", y)\n",
+                b"write 1 main 1\n\nwrite 1 in a\n\nwrite 1 in b 2\n\nwrite 1 main after 2\n\nwrite 2 \nexit 0\n"),
+            (b"module M\ninclude(\"sub/m.jl\")\nend\nprintln(M.z)\n", b"write 1 42\n\nwrite 2 \nexit 0\n"),
+            (b"println(\"main 1\")\nx = 1\ninclude(\"sub/a.jl\")\nprintln(\"main after \", y)\ninclude(\"sub/bad.jl\")\nprintln(\"never\")\n",
+                b"write 1 main 1\n\nwrite 1 in a\n\nwrite 1 in b 2\n\nwrite 1 main after 2\n\nwrite 1 bad 1\n\nwrite 2 ERROR: LoadError: DivideError: integer division error\nin expression starting at /w/sub/bad.jl:2\nin expression starting at /w/a.jl:5\n\nexit 1\n"),
+            (b"println(1)\ninclude(\"nope.jl\")\n",
+                b"write 1 1\n\nwrite 2 ERROR: LoadError: SystemError: opening file \"/w/nope.jl\": No such file or directory\nin expression starting at /w/a.jl:2\n\nexit 1\n"),
+            (b"include(\"sub/c.jl\")\n",
+                b"write 1 d\n\nwrite 2 ERROR: LoadError: DivideError: integer division error\nin expression starting at /w/sub/d.jl:2\nin expression starting at /w/sub/c.jl:2\nin expression starting at /w/a.jl:1\n\nexit 1\n"),
+            (b"x = 1\ninclude(x)\n", b""),
+        ];
+        for (src, want) in cases {
+            let plain = included_text_in(65536, false, src, &files);
+            if want.len() > 0 {
+                expect_that_pure!(log, plain.clone(), eq(want.to_vec()));
+            }
+            expect_that_pure!(log, included_text_in(65536, true, src, &files), eq(plain.clone()));
+            for n in [1u64, 3] {
+                expect_that_pure!(log, included_text_in(n, true, src, &files), eq(plain.clone()));
+                expect_that_pure!(log, included_text_in(n, false, src, &files), eq(plain.clone()));
+            }
+        }
+        let parse = included_text_in(65536, false, b"println(1)\ninclude(\"sub/p.jl\")\n", &files);
+        expect_that_pure!(log, parse.starts_with(b"write 1 1\n\nwrite 1 p1\n\nwrite 2 ERROR: LoadError: ParseError:\n"), eq(true));
+        expect_that_pure!(log, parse.ends_with(b"in expression starting at /w/sub/p.jl:3\nin expression starting at /w/a.jl:2\n\nexit 1\n"), eq(true));
+        Ok(())
+    }).finish()
+}
+
 /// A binding that keeps how many effects each telling brought (#921), to show when they come.
 #[derive(Drop)]
 struct Tellings {
@@ -513,7 +634,8 @@ fn told_in(args: &[&[u8]], src: &[u8]) -> (Vec<usize>, Vec<u8>) {
     let mut by = Tellings { sizes: Vec::new(), all: Vec::new() };
     let mut next = Some(open(&all, &cwd, &tags, &read));
     while let Some(stage) = next {
-        let (b, rest) = step_to(65536, stage, by);
+        let mut host = Supplied { reply: None };
+        let (b, rest) = step_to(65536, stage, by, &mut host);
         by = b;
         next = rest;
     }

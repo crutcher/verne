@@ -200,6 +200,10 @@ coordinator.**
    The coordinator files each item in the main checkout (`bun tools/typescript/src/spill.ts report`).
    With no coordinator reading your report, post the section as a comment on the issue.
 
+5. Post a state comment for your successor (#2818): about 25 lines or fewer with the open layers (PR,
+   branch, base), the next step, the files to touch, the traps found and the coordination owed, by
+   `bun tools/typescript/src/state.ts N --post FILE`. A successor reads it with `state.ts N`.
+
 Then you are done. The coordinator runs the full presubmit on the top of the stack and merges it, or
 comments on the PR with what it needs.
 

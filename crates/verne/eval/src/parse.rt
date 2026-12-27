@@ -1,18 +1,25 @@
-//! Julia 1.14's `parse(T, s)` and `tryparse(T, s)` of the fixed-width integer types and `Bool` (#2612,
-//! `specs/Parse.antt`), over numtext's `read_int` and `read_bool` (#2002), which follow rc1's
-//! `parseint_utf8` and `tryparse_internal(::Type{Bool}, …)`. A failure is `nothing` for `tryparse`, and
-//! for `parse` the exception rc1's `throw_parseint_error` throws, its message written from numtext's error
-//! and the string's `repr`. `Float64`, `BigInt` and the keyword `base` aren't read yet: refused.
+//! Julia 1.14's `parse(T, s)` and `tryparse(T, s)` of the fixed-width integer types, `Bool` and `Float64`
+//! (#2612, `specs/Parse.antt`), over numtext's `read_int`, `read_bool` and `read_f64` (#2002), which follow
+//! rc1's `parseint_utf8`, `tryparse_internal(::Type{Bool}, …)` and `Parsers.parsefloat`. A failure is
+//! `nothing` for `tryparse`, and for `parse` the exception rc1's `throw_parseint_error` or `_parse_failure`
+//! throws, its message written from numtext's error and the string's `repr`. `parse(T, c)` of a `Char` is
+//! rc1's digit `parse`. `Float32`, `BigInt` and the keyword `base` aren't read yet: refused.
+//!
+//! A stand-in for Base's `parse` methods (`builtins_audit.tsv`): each type's arm is one of rc1's methods
+//! (`parse(::Type{<:Integer}, …)`, `tryparse_internal(::Type{<:IEEEFloat}, …)`), so Base's source can
+//! replace them one at a time.
 
 ghost { use Rattle.eval.specs.Parse as spec };
 ghost { from Rattle.base.specs use refused };
 
 use base::print;
 use base::values::{self, Exception, Outcome, TyRef, Value};
-use numtext::IntError;
+use numtext::{FloatError, IntError};
+use numtext::floats::read_f64;
 use numtext::ints::{read_bool, read_int};
 use syntax::messages::{repr_char, repr_invalid};
-use types::builtins::{BOOL, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use types::builtins::{BOOL, FLOAT64, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use crate::chars;
 use crate::text;
 
 /// A type handle's width and signedness (`spec.int_width`): Julia's fixed-width integer types, and `Bool`
@@ -157,21 +164,185 @@ fn parse_of(tried: bool, w: u32, s: bool, t: &[u8]) -> Outcome
     }
 }
 
-/// `parse(T, s)` (`tried` false) and `tryparse(T, s)` (`tried` true) (`spec.parse_call`): of a
-/// fixed-width integer type or `Bool`, and a `String` or `SubString`. Refused: any other type (`Float64`,
-/// #2612; `BigInt`, #1450), and any other second argument (a `Char`, rc1's digit `parse`).
-pub fn parse_call(tried: bool, vs: &[Value]) -> Outcome
-    ensures { result ≡ spec.parse_call tried vs.now }
+/// Whether a call names `Float64` first (`spec.is_float64`).
+fn is_float64(v: &Value) -> bool
+    ensures { result ≡ spec.is_float64 v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => *h == FLOAT64,
+        _ => false,
+    }
+}
+
+/// rc1's `_parse_failure(Float64, s)` message (`spec.float_message`).
+fn float_message(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.float_message t.now }
+{
+    let mut m = joined(b"cannot parse ", &repr_invalid(t));
+    m.extend_from_slice(b" as Float64");
+    m
+}
+
+/// `parse` (`tried` false) or `tryparse` (`tried` true) of `t` as a `Float64` (`spec.float_of`): rc1's
+/// `tryparse_internal(::Type{Float64}, …)`, whose `Parsers.parsefloat` numtext's `read_f64` follows. Every
+/// failure is `nothing` for `tryparse` and the same `ArgumentError` for `parse`. A text of 2^60 bytes or
+/// more is refused, past what `read_f64` reads.
+fn float_of(tried: bool, t: &[u8]) -> Outcome
+    ensures { result ≡ spec.float_of tried t.now }
+{
+    if t.len() >= 0x1000000000000000 {
+        return Outcome::Thrown(Exception::Refused(4522));
+    }
+    let r: Result<f64, FloatError> = read_f64(t);
+    match r {
+        Ok(x) => Outcome::Ok(Value::Float(x)),
+        Err(_) => {
+            if tried {
+                Outcome::Ok(Value::Nothing)
+            } else {
+                Outcome::Thrown(Exception::ArgumentError(float_message(t)))
+            }
+        }
+    }
+}
+
+/// Whether the word `u` lies from `lo` to `hi` (`spec.within`), as rc1 orders characters.
+fn within(lo: u32, hi: u32, u: u32) -> bool
+    ensures { result ≡ spec.within lo hi u }
+{
+    (lo <= u) & (u <= hi)
+}
+
+/// The digit `d` (0 to 9) as the type of width `w` (1 for `Bool`) and signedness `s` (`spec.digit_value`):
+/// rc1's `convert(T, d)`, an `InexactError` for a `Bool` past 1.
+fn digit_value(w: u32, s: bool, d: u32) -> Outcome
+    requires { d < 10 }
+    ensures { result ≡ spec.digit_value w s d }
+{
+    if w == 1 {
+        if d <= 1 {
+            Outcome::Ok(Value::Bool(d == 1))
+        } else {
+            Outcome::Thrown(Exception::InexactError(b"Bool".to_vec(), Value::Int(d as u64)))
+        }
+    } else {
+        Outcome::Ok(values::of_typed(w, s, d as u128))
+    }
+}
+
+/// The `Char` with word `u` as `repr` writes it (`spec.char_shown`, as `builtins::show_value` does): a
+/// malformed one with every byte of its word as `\x`, else `repr_char` of its bytes.
+fn char_shown(u: u32) -> Vec<u8>
+    ensures { result ≡ spec.char_shown u }
+{
+    let mut c: Vec<u8> = Vec::new();
+    print::print_char(&mut c, u);
+    if chars::malformed(u as u64) {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(39);
+        unicode::escape::push_hex_escapes(&mut out, &c);
+        out.push(39);
+        out
+    } else {
+        repr_char(&c)
+    }
+}
+
+/// `parse(T, c)` of the `Char` with word `u` (`spec.char_parse`): rc1's
+/// `parse(::Type{T}, c::AbstractChar; base = 10)`. A character from `'0'` to `'9'` (by word, as rc1 compares
+/// them) is its lead byte's digit; a letter is `invalid base 10 digit 'c'`; any other, `invalid digit: 'c'`.
+fn char_parse(w: u32, s: bool, u: u32) -> Outcome
+    ensures { result ≡ spec.char_parse w s u }
+{
+    if within(0x30000000, 0x39000000, u) {
+        return digit_value(w, s, u / 16777216 - 48);
+    }
+    let shown = char_shown(u);
+    if within(0x41000000, 0x5A000000, u) | within(0x61000000, 0x7A000000, u) {
+        Outcome::Thrown(Exception::ArgumentError(joined(b"invalid base 10 digit ", &shown)))
+    } else {
+        Outcome::Thrown(Exception::ArgumentError(joined(b"invalid digit: ", &shown)))
+    }
+}
+
+/// Whether rc1 has no `parse` or `tryparse` method for a second argument of this kind
+/// (`spec.no_text_method`): a number, a `Bool`, `nothing`, a tuple, a range or a `Char`.
+fn no_text_method(v: &Value) -> bool
+    ensures { result ≡ spec.no_text_method v.now }
+{
+    match v {
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Nothing | Value::Tuple(_) | Value::Range(_, _) => true,
+        Value::UInt8(_) | Value::Int8(_) | Value::UInt16(_) | Value::Int16(_) | Value::UInt32(_) | Value::Int32(_) => true,
+        Value::UInt64(_) | Value::Int128(_, _) | Value::UInt128(_, _) | Value::Char(_) => true,
+        _ => false,
+    }
+}
+
+/// `MethodError` of `name`, its arguments filled in by the caller.
+fn method_error(name: &[u8]) -> Outcome
+    ensures { result ≡ spec.no_method name.now }
+{
+    Outcome::Thrown(Exception::MethodError(name.to_vec(), Vec::new()))
+}
+
+/// A second argument that is no text, under the called name (`spec.other_arg`): rc1's `MethodError` where
+/// it has no method for its kind, else refused.
+fn other_arg(name: &[u8], v: &Value) -> Outcome
+    ensures { result ≡ spec.other_arg name.now v.now }
+{
+    if no_text_method(v) {
+        method_error(name)
+    } else {
+        Outcome::Thrown(Exception::Refused(4521))
+    }
+}
+
+/// The second argument of an integer `parse` (`spec.int_arg`): a text, as `parse_of` reads it; a `Char`,
+/// as `char_parse` does (`parse` only: rc1 has no `tryparse` of a `Char`); `other_arg` for any other.
+fn int_arg(tried: bool, name: &[u8], w: u32, s: bool, v: &Value) -> Outcome
+    requires { (1 ≤ w) × (w ≤ 128) }
+    ensures { result ≡ spec.int_arg tried name.now w s v.now }
+{
+    if let Value::Char(u) = v {
+        if tried {
+            return method_error(name);
+        }
+        return char_parse(w, s, *u);
+    }
+    match values::text_bytes(v) {
+        Some(t) => parse_of(tried, w, s, t),
+        None => other_arg(name, v),
+    }
+}
+
+/// `parse` or `tryparse`, called `name`, of the text or `Char` `v` as the type `a` names
+/// (`spec.typed_parse`).
+fn typed_parse(tried: bool, name: &[u8], a: &Value, v: &Value) -> Outcome
+    ensures { result ≡ spec.typed_parse tried name.now a.now v.now }
+{
+    if is_float64(a) {
+        return match values::text_bytes(v) {
+            Some(t) => float_of(tried, t),
+            None => other_arg(name, v),
+        };
+    }
+    let (w, s) = width_of(a);
+    if (w == 0) | (w > 128) {
+        return Outcome::Thrown(Exception::Refused(4520));
+    }
+    int_arg(tried, name, w, s, v)
+}
+
+/// `parse(T, s)` (`tried` false) and `tryparse(T, s)` (`tried` true), called `name` (`spec.parse_call`): of
+/// a fixed-width integer type, `Bool` or `Float64`, and a `String` or `SubString`; `parse` of an integer
+/// type or `Bool` and a `Char`. A second argument rc1 has no method for is its `MethodError` (the caller
+/// fills in the arguments). Refused: any other type (`Float32`; `BigInt`, #1450), and any other second
+/// argument.
+pub fn parse_call(tried: bool, name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ spec.parse_call tried name.now vs.now }
 {
     if vs.len() != 2 {
         return Outcome::Thrown(Exception::Refused(4520));
     }
-    let (w, s) = width_of(&vs[0]);
-    if (w == 0) | (w > 128) {
-        return Outcome::Thrown(Exception::Refused(4520));
-    }
-    match values::text_bytes(&vs[1]) {
-        Some(t) => parse_of(tried, w, s, t),
-        None => Outcome::Thrown(Exception::Refused(4521)),
-    }
+    typed_parse(tried, name, &vs[0], &vs[1])
 }

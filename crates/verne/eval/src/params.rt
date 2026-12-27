@@ -7,11 +7,12 @@
 
 use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use dispatch::{new_cache, Entry};
-use types::builtins::{ANYTYPE, COUNT, UNION};
+use types::builtins::{ANYTYPE, COUNT, TYPENAME_NAMEDTUPLE, UNION};
 use types::gnodes::{closed_id, free_id, open_ref};
 use types::gsettle::{apply_tuple_g, typeof_g};
 use types::gshow::show_open;
-use types::gstore::{free_of, put_g, union_all, GNode};
+use types::gstore::{free_of, put_g, union_all, GArg, GNode};
+use types::instances::copy_syms;
 use types::gunion::union_g;
 use types::show::show_type;
 use types::named::{instantiate_named, Named};
@@ -21,7 +22,7 @@ use types::type_of::type_value;
 use types::{intern, Node, Param};
 use crate::define;
 use lexer::scan::same;
-use crate::process::{BindingKind, Defs, NAMED_HEAD};
+use crate::process::{BindingKind, Defs, BOTTOM_TYPE, NAMED_HEAD};
 
 ghost { use Rattle.eval.specs.Params as pm };
 ghost { use Rattle.types.specs.GStore as sg };
@@ -436,7 +437,8 @@ fn found(d: u32, ds: &mut Defs) -> Outcome
 }
 
 /// `Core.apply_type(P, X…)` of the wrapper at open store handle `h` (`pm.apply_param`, #1236), or of
-/// `NamedTuple` (`apply_named`, #2044): the
+/// `NamedTuple` (`apply_named`, #2044), with one parameter its partial type (`partial_named`), or of that
+/// partial type (`NamedTuple{names}{T}`, `partial_apply`): the
 /// instance `instantiate_struct` finds or makes, as a type value printed as Julia shows it (`P{Int64}`);
 /// Julia's `TypeError` for a parameter outside its bounds. A head that is no declared type name's wrapper,
 /// a parameter that isn't a Stage A type, and anything `instantiate_struct` doesn't make (another number of
@@ -446,13 +448,19 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     ensures defs { ds.new ≡ (pm.apply_param h args.now ds.old).1 }
 {
     if h == NAMED_HEAD {
-        if args.len() != 2 {
-            return Outcome::Thrown(Exception::Refused(3025));
+        if args.len() == 2 {
+            return apply_named(&args[0], &args[1], ds);
         }
-        return apply_named(&args[0], &args[1], ds);
+        if args.len() == 1 {
+            return partial_named(&args[0], ds);
+        }
+        return Outcome::Thrown(Exception::Refused(3025));
     }
     let Some(k) = name_of(&ds.wrappers, h) else {
-        return Outcome::Thrown(Exception::Refused(3020));
+        return match partial_names(&ds.g, h) {
+            Some(ns) => partial_apply(&ns, args, ds),
+            None => Outcome::Thrown(Exception::Refused(3020)),
+        };
     };
     let Some(ps) = stage_params(args) else {
         return Outcome::Thrown(Exception::Refused(3021));
@@ -581,25 +589,181 @@ fn named_error(r: &Named, names: &[Vec<u8>], x: &Value, bad: Option<Exception>) 
     }
 }
 
-/// `Core.apply_type(NamedTuple, n, x)` (`pm.apply_named`, #2044): the type `instantiate_named` finds or
-/// makes, as a type value printed `@NamedTuple{a::Int64}`, or Julia 1.14's error, in its order: `x`
-/// outside `T<:Tuple`; a name that repeats an earlier one, or the first that isn't a symbol (`names_read`);
-/// names and field types of different lengths; a union `x`. A `x` that isn't a Stage A type, and what
+/// `NamedTuple{names, x}` of the names read and the error reading them gave, `bad` (`pm.named_with`, #2044):
+/// the type `instantiate_named` finds or makes, as a type value printed `@NamedTuple{a::Int64}`, or Julia
+/// 1.14's error, in its order: `x` outside `T<:Tuple`; a name that repeats an earlier one, or `bad`; names
+/// and field types of different lengths; a union `x`. A `x` that isn't a Stage A type, and what
 /// `instantiate_named` can't make (`T` is `Union{}`), aren't supported yet.
-pub fn apply_named(n: &Value, x: &Value, ds: &mut Defs) -> Outcome
-    ensures { result ≡ (pm.apply_named n.now x.now ds.old).0 }
-    ensures defs { ds.new ≡ (pm.apply_named n.now x.now ds.old).1 }
+pub fn named_with(names: &[Vec<u8>], bad: Option<Exception>, x: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.named_with names.now bad x.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.named_with names.now bad x.now ds.old).1 }
 {
     let Some(t) = a_handle(x) else {
         return Outcome::Thrown(Exception::Refused(3026));
     };
-    let (names, bad) = names_read(n);
-    let r = instantiate_named(&mut ds.store, &mut ds.decls, &names, t);
+    let r = instantiate_named(&mut ds.store, &mut ds.decls, names, t);
     ds.cache = new_cache();
     if let Some(d) = named_ok(&r, &bad) {
         return found(d, ds);
     }
-    Outcome::Thrown(named_error(&r, &names, x, bad))
+    Outcome::Thrown(named_error(&r, names, x, bad))
+}
+
+/// `Core.apply_type(NamedTuple, n, x)` (`pm.apply_named`, #2044): `named_with` of the names `n` gives
+/// (`names_read`), the first that isn't a symbol, or `n` not a tuple, its error.
+pub fn apply_named(n: &Value, x: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.apply_named n.now x.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.apply_named n.now x.now ds.old).1 }
+{
+    let (names, bad) = names_read(n);
+    named_with(&names, bad, x, ds)
+}
+
+// ---- `NamedTuple{names}`, the partial type (#2044, layer V3a)
+
+/// `NamedTuple{names}`'s node, interned in the open store (`pm.partial_g`): rc1's `NamedTuple{names, T}
+/// where T<:Tuple`, the body over one bound variable under `T<:Tuple`'s binder, as `process::start_g`
+/// builds the wrapper's inner binder. None where a handle doesn't fit.
+fn partial_g(ns: &[Vec<u8>], g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ pm.partial_g ns.now g.old }
+{
+    let Some(v) = put_g(g, GNode::BVar(0)) else {
+        return None;
+    };
+    let mut args: Vec<GArg> = Vec::new();
+    args.push(GArg::GSyms(copy_syms(ns)));
+    args.push(GArg::GTy(v));
+    let Some(body) = put_g(g, GNode::App(TYPENAME_NAMEDTUPLE, args)) else {
+        return None;
+    };
+    let Some(lb) = put_g(g, GNode::Closed(BOTTOM_TYPE)) else {
+        return None;
+    };
+    let Some(ub) = put_g(g, GNode::Closed(COUNT as u32 + 1)) else {
+        return None;
+    };
+    put_g(g, GNode::All(b"T".to_vec(), lb, ub, body))
+}
+
+/// `NamedTuple{names}` (`pm.partial_named`, #2044): rc1's `NamedTuple{names, T} where T<:Tuple`, a
+/// `UnionAll` printed `NamedTuple{(:a,)}` (`open_value`). rc1 checks nothing of the names until `T` is
+/// given; names that aren't a tuple of symbols (`NamedTuple{(1,)}`, `NamedTuple{:a}`) aren't supported yet,
+/// since the open store holds names as symbols.
+fn partial_named(n: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.partial_named n.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.partial_named n.now ds.old).1 }
+{
+    let (ns, bad) = names_read(n);
+    if bad.is_some() {
+        return Outcome::Thrown(Exception::Refused(3040));
+    }
+    // A new node of the open store, which dispatch reads (#1236): the cache holds for it no more.
+    ds.cache = new_cache();
+    match partial_g(&ns, &mut ds.g) {
+        Some(h) => open_value(h, ds),
+        None => Outcome::Thrown(Exception::Refused(3041)),
+    }
+}
+
+/// Whether handle `h` is the `Closed` node of Stage A handle `a` (`pm.closed_is`).
+fn closed_is(g: &[GNode], h: u32, a: u32) -> bool
+    ensures { result ≡ pm.closed_is g.now h a }
+{
+    match closed_id(g, h) {
+        Some(x) => x == a,
+        None => false,
+    }
+}
+
+/// Whether handle `h` is the innermost binder's variable (`pm.bvar0_at`).
+fn bvar0_at(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ pm.bvar0_at g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::BVar(k) => *k == 0,
+        _ => false,
+    }
+}
+
+/// The names of `NamedTuple{names, T}`'s arguments, `T` the innermost binder's variable (`pm.partial_args`).
+fn partial_args(g: &[GNode], args: &[GArg]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ pm.partial_args g.now args.now }
+{
+    if args.len() != 2 {
+        return None;
+    }
+    match &args[0] {
+        GArg::GSyms(ns) => match &args[1] {
+            GArg::GTy(v) => {
+                if bvar0_at(g, *v) {
+                    Some(copy_syms(ns))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The names of the body at handle `b`, if it is `NamedTuple{names, T}` (`pm.partial_body`).
+fn partial_body(g: &[GNode], b: u32) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ pm.partial_body g.now b }
+{
+    let i = b as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::App(w, args) => {
+            if *w == TYPENAME_NAMEDTUPLE {
+                partial_args(g, args)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The names of `NamedTuple{names}` at open store handle `h` (`pm.partial_names`, #2044): `h` is
+/// `NamedTuple{names, T} where T<:Tuple`, as `partial_g` makes it or a `where` does, whatever its binder's
+/// name; none for any other node.
+pub fn partial_names(g: &[GNode], h: u32) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ pm.partial_names g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, lb, ub, b) => {
+            if closed_is(g, *lb, BOTTOM_TYPE) & closed_is(g, *ub, COUNT as u32 + 1) {
+                partial_body(g, *b)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `NamedTuple{names}{T}` (`pm.partial_apply`, #2044): `NamedTuple{names, T}` (`named_with`), as rc1's
+/// `UnionAll` applies its one variable. Other than one parameter (rc1: `too many parameters for type`)
+/// isn't supported yet.
+fn partial_apply(ns: &[Vec<u8>], args: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.partial_apply ns.now args.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.partial_apply ns.now args.now ds.old).1 }
+{
+    if args.len() != 1 {
+        return Outcome::Thrown(Exception::Refused(3042));
+    }
+    named_with(ns, None, &args[0], ds)
 }
 
 /// The type of an open type value, by the kind it carries (`pm.typeof_open`, #2518): `UnionAll` for a

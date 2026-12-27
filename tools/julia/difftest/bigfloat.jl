@@ -94,6 +94,26 @@ function f64_parse(t, _, _)
     return :invalid
 end
 
+# `string(n; base, pad)` as the driver writes it (#2002): `s_` then the text, or the error's kind
+# (`needsneg`, `badbase`, `inexact`); `n` an `Int128`, or a `UInt128` past it. Past numtext's pad limit
+# of 2^30 it is `toolong` once the base passes, where Julia would allocate the string.
+function int_text(n, base, pad)
+    (typemin(Int) <= base <= typemax(Int) && typemin(Int) <= pad <= typemax(Int)) || return :error
+    typemin(Int128) <= n <= typemax(UInt128) || return :error
+    x = n <= typemax(Int128) ? Int128(n) : UInt128(n)
+    try
+        pad > 2^30 && (string(x; base = Int(base)); return :toolong)
+        return Symbol("s_", string(x; base = Int(base), pad = Int(pad)))
+    catch e
+        e isa InexactError && return :inexact
+        e isa DomainError || rethrow()
+        m = sprint(showerror, e)
+        occursin("For negative", m) && return :needsneg
+        occursin("base must satisfy", m) && return :badbase
+        rethrow()
+    end
+end
+
 OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
@@ -113,6 +133,8 @@ OPS = Dict(
     "intparse" => int_parse,
     # `parse(Float64, text)` (#2002).
     "f64parse" => f64_parse,
+    # `string(n; base, pad)` (#2002).
+    "inttext" => int_text,
     # m significant digits of a × 2^k (to nearest), and the decimal exponent: MPFR's %.(m-1)Re.
     "sci" => (a, pa, k, m) -> (pa < 1 || m < 1) ? :error : begin
         x = scaled(a, pa, k)

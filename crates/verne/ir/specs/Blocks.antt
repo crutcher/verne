@@ -1,13 +1,14 @@
 -- Basic blocks (#355): the statements cut where control may enter or leave, as Julia 1.14's
 -- `Compiler/src/ssair/ir.jl` (`basic_blocks_starts`, `compute_basic_blocks`) cuts them. A block starts
 -- at statement 1, at each jump's target, and after each statement that jumps or returns; it runs to
--- the statement before the next block's start, or to the last statement.
+-- the statement before the next block's start, or to the last statement. An `enter` (#2091) is a block of
+-- its own, and its catch block's start a jump's target; a `leave` ends a block.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from native.Bool use eqb, leb
 from native.List use length, set, replicate, get_or
 from std.Bool use Bool, cond, true, false
 from std.List use List, [], ◌∷◌, ◌++◌
-from Rattle.ir.specs use Stmt, goto, gotoifnot, ret, unreachable
+from Rattle.ir.specs use Stmt, goto, gotoifnot, ret, unreachable, enter, leave
 from std.Bool use ◌||◌
 
 -- Statement `s` marked as a block's start (0, no statement, isn't; one past the code's end is dropped).
@@ -20,6 +21,8 @@ lead_one p (goto l) ms = start_at l (start_at (p + 1) ms)
 lead_one p (gotoifnot c l) ms = start_at l (start_at (p + 1) ms)
 lead_one p (ret x) ms = start_at (p + 1) ms
 lead_one p unreachable ms = start_at (p + 1) ms
+lead_one p (enter l) ms = start_at l (start_at (p + 1) (start_at p ms))
+lead_one p (leave hs) ms = start_at (p + 1) ms
 lead_one p other ms = ms
 
 -- The starts the statements from `p` on mark.
@@ -63,13 +66,15 @@ block_for (t ∷ ts) i = cond (leb t i) (suc (block_for ts i)) 0
 
 -- Block `b`'s successors, `nb` blocks in all, by its last statement, in Julia's order: none after a
 -- return; a `goto`'s target's block; a branch's target's block (unless it is the next block), then
--- the next block; any other statement, the next block, if there is one.
+-- the next block; an `enter`, its catch block's, then the next block; any other statement, the next
+-- block, if there is one.
 abbrev pub succs_of : List ℕ → ℕ → ℕ → Stmt → List ℕ
 succs_of ss nb b (ret x) = []
 succs_of ss nb b unreachable = []
 succs_of ss nb b (goto l) = block_for ss l ∷ []
 succs_of ss nb b (gotoifnot c l) =
   cond (eqb (block_for ss l) (b + 1)) [] (block_for ss l ∷ []) ++ cond (leb (b + 1) nb) ((b + 1) ∷ []) []
+succs_of ss nb b (enter l) = block_for ss l ∷ cond (leb (b + 1) nb) ((b + 1) ∷ []) []
 succs_of ss nb b other = cond (leb (b + 1) nb) ((b + 1) ∷ []) []
 
 -- Each block's successors, from block `b` on, given the blocks' ranges.
@@ -85,23 +90,40 @@ abbrev pub has : ℕ → List ℕ → Bool
 has b [] = false
 has b (x ∷ xs) = eqb x b || has b xs
 
--- The blocks from `k` on whose successors include `b`, in order.
-abbrev pub froms : ℕ → ℕ → List (List ℕ) → List ℕ
-froms b k [] = []
-froms b k (ss ∷ rest) = cond (has b ss) (k ∷ froms b (k + 1) rest) (froms b (k + 1) rest)
+-- The block an `enter` (#2091) sends a throw to, by a block's last statement: its catch block's; 0 for any
+-- other statement.
+abbrev pub catch_of : List ℕ → Stmt → ℕ
+catch_of ss (enter l) = block_for ss l
+catch_of ss other = 0
+
+-- Each block's catch block, from block `b` on, given the blocks' ranges.
+abbrev pub catches_from : List Stmt → List ℕ → List (ℕ × ℕ) → List ℕ
+catches_from code ss [] = []
+catches_from code ss (r ∷ rs) = catch_of ss (get_or code (r.1 - 1) unreachable) ∷ catches_from code ss rs
+
+abbrev pub catches : List Stmt → List ℕ
+catches code = catches_from code (starts code) (block_ranges code)
+
+-- The blocks from `k` on whose successors include `b`, in order; after an `enter`'s block, when `b` is its
+-- catch block (`cs`, each block's), 0, the virtual edge from outside that Julia adds there.
+abbrev pub froms : ℕ → ℕ → List (List ℕ) → List ℕ → List ℕ
+froms b k [] cs = []
+froms b k (ss ∷ rest) cs =
+  cond (has b ss) (k ∷ (cond (eqb (get_or cs (k - 1) 0) b) (0 ∷ []) [] ++ froms b (k + 1) rest cs)) (froms b (k + 1) rest cs)
 
 -- Block `b`'s predecessors, as Julia records them: 0 (the entry's virtual one) for block 1, then each
--- block that has `b` as a successor, in order.
-abbrev pub preds_of : List (List ℕ) → ℕ → List ℕ
-preds_of sc b = cond (eqb b 1) (0 ∷ []) [] ++ froms b 1 sc
+-- block that has `b` as a successor, in order. (Julia records an `enter`'s block twice when its catch
+-- block is the next block; lowering never makes that `enter`, and this records it once.)
+abbrev pub preds_of : List (List ℕ) → List ℕ → ℕ → List ℕ
+preds_of sc cs b = cond (eqb b 1) (0 ∷ []) [] ++ froms b 1 sc cs
 
 -- Each block's predecessors, from block `b`, `k` blocks.
-abbrev pub preds_list : List (List ℕ) → ℕ → ℕ → List (List ℕ)
-preds_list sc b zero = []
-preds_list sc b (suc k) = preds_of sc b ∷ preds_list sc (b + 1) k
+abbrev pub preds_list : List (List ℕ) → List ℕ → ℕ → ℕ → List (List ℕ)
+preds_list sc cs b zero = []
+preds_list sc cs b (suc k) = preds_of sc cs b ∷ preds_list sc cs (b + 1) k
 
 abbrev pub preds : List Stmt → List (List ℕ)
-preds code = preds_list (succs code) 1 (length (succs code))
+preds code = preds_list (succs code) (catches code) 1 (length (succs code))
 
 -- ---- What the blocks are claimed to be
 

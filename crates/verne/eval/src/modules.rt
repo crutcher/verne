@@ -5,11 +5,11 @@
 use base::values::{Exception, Outcome, Value, VarScope};
 use core::marker::Model;
 use crate::builtins;
-use crate::base_names::is_core_export;
+use crate::base_names::{is_base_export, is_core_export};
 use crate::eval::{base_name, named_module};
 use crate::eval_ir::core_name;
 use crate::ops;
-use crate::process::{find, held, BindingKind, Global, UserModule};
+use crate::process::{find, has_index, held, public_flag, BindingKind, Global, Process, UserModule};
 use lexer::scan::same;
 
 ghost { use Rattle.eval.specs.Modules as md };
@@ -87,7 +87,7 @@ fn known(o: Outcome) -> Outcome
 {
     match o {
         Outcome::Ok(v) => Outcome::Ok(v),
-        Outcome::Thrown(_) => Outcome::Thrown(Exception::Unsupported),
+        Outcome::Thrown(_) => Outcome::Thrown(Exception::Refused(4011)),
     }
 }
 
@@ -96,7 +96,7 @@ fn core_get(n: &[u8]) -> Outcome
     ensures { result ≡ md.core_get n.now }
 {
     if same(n, b"Base") {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4012));
     }
     match named_module(n) {
         Some(m) => Outcome::Ok(m),
@@ -120,14 +120,144 @@ fn in_module(s: &[u8], o: Outcome) -> Outcome
     }
 }
 
-/// A user module's global `n`, read as Main's are (`md.user_read`, #2353).
-fn user_read(m: &UserModule, n: &[u8], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.user_read m.now n.now bg.now }
+// ---- What a module sees through `using` (#2354, layer 2)
+
+/// What user module `m` offers module `c` for `n` (`md.offer`): 0 nothing, 1 its own binding, 2 an export it
+/// binds nothing for.
+fn offer(n: &[u8], c: u32, m: &UserModule) -> u8
+    ensures { result ≡ md.offer n.now c m.now }
+{
+    if has_index(c, &m.space.users) && public_flag(n, &m.space.publics) == 2 {
+        if find(&m.globals, n).is_some() { 1 } else { 2 }
+    } else {
+        0
+    }
+}
+
+/// What the user modules `us` offer module `c` for `n` (`md.offers`): the place of the first that offers its
+/// binding, how many do (2 for two or more), and whether any exports `n` binding nothing.
+fn offers(n: &[u8], c: u32, us: &[UserModule]) -> (usize, u8, bool)
+    ensures { result ≡ md.offers n.now c us.now }
+{
+    let mut first: usize = 0;
+    let mut count: u8 = 0;
+    let mut odd = false;
+    let mut j: usize = 0;
+    for m in us {
+        let o = offer(n, c, m);
+        if o == 1 {
+            if count == 0 {
+                first = j;
+                count = 1;
+            } else {
+                count = 2;
+            }
+        } else if o == 2 {
+            odd = true;
+        }
+        j += 1;
+    }
+    (first, count, odd)
+}
+
+/// The own binding of `n` of the user module at place `j`, read in a module printed as `s` (`md.offered`).
+fn offered(n: &[u8], us: &[UserModule], j: usize, s: &[u8]) -> Outcome
+    ensures { result ≡ md.offered n.now us.now j s.now }
+{
+    if j < us.len() {
+        match find(&us[j].globals, n) {
+            Some(k) => match held(k) {
+                Some(v) => Outcome::Ok(v),
+                None => Outcome::Thrown(Exception::UndefVarError(n.to_vec(), VarScope::Implicit(Box::new(s.to_vec()), 0))),
+            },
+            None => Outcome::Thrown(Exception::Refused(4105)),
+        }
+    } else {
+        Outcome::Thrown(Exception::Refused(4105))
+    }
+}
+
+/// Whether what a module sees with no `using` has `n` too (`md.sees_too`).
+fn sees_too(bare: bool, n: &[u8]) -> bool
+    ensures { result ≡ md.sees_too bare n.now }
+{
+    if bare { is_core_export(n) } else { is_base_export(n) }
+}
+
+/// A name two modules give different bindings for, read in a module printed as `s` (`md.ambiguous`).
+fn ambiguous(bare: bool, n: &[u8], s: &[u8], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.ambiguous bare n.now s.now bg.now }
+{
+    if bare {
+        return Outcome::Thrown(Exception::Refused(4106));
+    }
+    if base_lacks(bg, n) {
+        return Outcome::Thrown(Exception::UndefVarError(n.to_vec(), VarScope::Implicit(Box::new(s.to_vec()), 1)));
+    }
+    Outcome::Thrown(Exception::UndefVarError(n.to_vec(), VarScope::Implicit(Box::new(s.to_vec()), 2)))
+}
+
+/// A name module `c` binds nothing for, read through the modules it uses (`md.used_read`): `fb` when none
+/// offers it.
+fn used_read(n: &[u8], c: u32, us: &[UserModule], bg: &[Global], bare: bool, s: &[u8], fb: Outcome) -> Outcome
+    ensures { result ≡ md.used_read n.now c us.now bg.now bare s.now fb }
+{
+    let (j, count, odd) = offers(n, c, us);
+    if odd {
+        return Outcome::Thrown(Exception::Refused(4105));
+    }
+    if count == 0 {
+        return fb;
+    }
+    if count == 1 && !sees_too(bare, n) {
+        offered(n, us, j, s)
+    } else {
+        ambiguous(bare, n, s, bg)
+    }
+}
+
+/// Main's or a `module`'s global `n` (`md.seen_read`): its own binding, else through the modules it uses,
+/// else Base's.
+pub fn seen_read(n: &[u8], c: u32, gs: &[Global], us: &[UserModule], bg: &[Global], s: &[u8]) -> Outcome
+    ensures { result ≡ md.seen_read n.now c gs.now us.now bg.now s.now }
+{
+    match find(gs, n) {
+        Some(_) => main_read(n, gs, bg),
+        None => used_read(n, c, us, bg, false, s, main_read(n, gs, bg)),
+    }
+}
+
+/// A `baremodule`'s global `n` (`md.bare_seen_read`).
+fn bare_seen_read(n: &[u8], c: u32, gs: &[Global], us: &[UserModule], s: &[u8]) -> Outcome
+    ensures { result ≡ md.bare_seen_read n.now c gs.now us.now s.now }
+{
+    match find(gs, n) {
+        Some(_) => bare_read(n, gs),
+        None => used_read(n, c, us, &[], true, s, bare_read(n, gs)),
+    }
+}
+
+/// Whether module `c` binds nothing for `n` that a module it uses offers or exports (`md.via_using`).
+fn via_using(n: &[u8], c: u32, gs: &[Global], us: &[UserModule]) -> bool
+    ensures { result ≡ md.via_using n.now c gs.now us.now }
+{
+    match find(gs, n) {
+        Some(_) => false,
+        None => {
+            let (_, count, odd) = offers(n, c, us);
+            count != 0 || odd
+        }
+    }
+}
+
+/// User module `k`'s global `n`, read as Main's are (`md.user_read`, #2353, #2354).
+fn user_read(k: u32, m: &UserModule, n: &[u8], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.user_read k m.now n.now us.now bg.now }
 {
     if m.bare {
-        in_module(&m.shown, bare_read(n, &m.globals))
+        in_module(&m.shown, bare_seen_read(n, k, &m.globals, us, &m.shown))
     } else {
-        in_module(&m.shown, main_read(n, &m.globals, bg))
+        in_module(&m.shown, seen_read(n, k, &m.globals, us, bg, &m.shown))
     }
 }
 
@@ -189,7 +319,7 @@ pub fn module_get(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Glob
     ensures { result ≡ md.module_get k n.now gs.now us.now bg.now }
 {
     if k == 0 {
-        main_read(n, gs, bg)
+        seen_read(n, 0, gs, us, bg, b"Main")
     } else if k == 1 {
         known(base_read(bg, n))
     } else if k == 2 {
@@ -197,7 +327,7 @@ pub fn module_get(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Glob
     } else {
         let j = (k - 3) as usize;
         if j < us.len() {
-            user_read(&us[j], n, bg)
+            user_read(k, &us[j], n, us, bg)
         } else {
             Outcome::Thrown(Exception::Refused(4004))
         }
@@ -211,7 +341,7 @@ fn defined_of(o: Outcome) -> Outcome
     match o {
         Outcome::Ok(_) => Outcome::Ok(Value::Bool(true)),
         Outcome::Thrown(Exception::UndefVarError(_, _)) => Outcome::Ok(Value::Bool(false)),
-        Outcome::Thrown(_) => Outcome::Thrown(Exception::Unsupported),
+        Outcome::Thrown(_) => Outcome::Thrown(Exception::Refused(4013)),
     }
 }
 
@@ -221,7 +351,7 @@ fn sure(o: Outcome) -> Outcome
 {
     match o {
         Outcome::Ok(_) => Outcome::Ok(Value::Bool(true)),
-        Outcome::Thrown(_) => Outcome::Thrown(Exception::Unsupported),
+        Outcome::Thrown(_) => Outcome::Thrown(Exception::Refused(4014)),
     }
 }
 
@@ -258,11 +388,17 @@ fn module_defined(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Glob
     ensures { result ≡ md.module_defined k n.now gs.now us.now bg.now }
 {
     if k == 0 {
+        if via_using(n, 0, gs, us) {
+            return Outcome::Thrown(Exception::Refused(4107));
+        }
         return main_defined(n, gs, bg);
     }
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < us.len() {
+            if via_using(n, k, &us[j].globals, us) {
+                return Outcome::Thrown(Exception::Refused(4107));
+            }
             if us[j].bare {
                 return bare_defined(n, &us[j].globals);
             }
@@ -301,11 +437,17 @@ fn module_const(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global
     ensures { result ≡ md.module_const k n.now gs.now us.now bg.now }
 {
     if k == 0 {
+        if via_using(n, 0, gs, us) {
+            return Outcome::Thrown(Exception::Refused(4107));
+        }
         return main_const(n, gs, bg);
     }
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < us.len() {
+            if via_using(n, k, &us[j].globals, us) {
+                return Outcome::Thrown(Exception::Refused(4107));
+            }
             if us[j].bare {
                 return bare_const(n, &us[j].globals);
             }
@@ -355,11 +497,11 @@ fn getproperty_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) 
     ensures { result ≡ md.getproperty_m vs.now gs.now us.now bg.now }
 {
     if vs.len() != 2 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4015));
     }
     match (&vs[0], &vs[1]) {
         (Value::Module(k, _), Value::Symbol(x)) => module_get(*k, x, gs, us, bg),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => Outcome::Thrown(Exception::Refused(4016)),
     }
 }
 
@@ -374,7 +516,7 @@ fn getglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) ->
         return builtins::arity_thrown(b"getglobal", false, 3);
     }
     if vs.len() == 3 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4017));
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
@@ -396,14 +538,14 @@ fn isdefined_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) ->
         return builtins::arity_thrown(b"isdefined", false, 3);
     }
     if vs.len() == 3 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4018));
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
             Value::Symbol(x) => module_defined(*k, x, gs, us, bg),
             w => type_error_in(b"isdefined", b"Symbol", w),
         },
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => Outcome::Thrown(Exception::Refused(4019)),
     }
 }
 
@@ -418,7 +560,7 @@ fn isdefinedglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Globa
         return builtins::arity_thrown(b"isdefined", false, 4);
     }
     if vs.len() > 2 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4020));
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
@@ -434,11 +576,11 @@ fn isconst_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> O
     ensures { result ≡ md.isconst_m vs.now gs.now us.now bg.now }
 {
     if vs.len() != 2 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4021));
     }
     match (&vs[0], &vs[1]) {
         (Value::Module(k, _), Value::Symbol(x)) => module_const(*k, x, gs, us, bg),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => Outcome::Thrown(Exception::Refused(4016)),
     }
 }
 
@@ -510,7 +652,7 @@ fn about(which: u8, vs: &[Value], us: &[UserModule]) -> Outcome
     ensures { result ≡ md.about which vs.now us.now }
 {
     if vs.len() != 1 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4023));
     }
     match &vs[0] {
         Value::Module(k, n) => {
@@ -525,7 +667,7 @@ fn about(which: u8, vs: &[Value], us: &[UserModule]) -> Outcome
             }
             Outcome::Thrown(Exception::Refused(4006))
         }
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => Outcome::Thrown(Exception::Refused(4024)),
     }
 }
 
@@ -622,7 +764,7 @@ fn binding_blocks(nm: &[u8], n: &[u8], gs: &[Global]) -> Option<Exception>
         Some(BindingKind::Declared) => None,
         Some(BindingKind::Constant(_)) => Some(const_assign(nm, n)),
         Some(BindingKind::Imported) => Some(import_error(nm, n)),
-        Some(BindingKind::Typed(_, _)) => Some(Exception::Unsupported),
+        Some(BindingKind::Typed(_, _)) => Some(Exception::Refused(4025)),
         None => Some(unbound_blocks(nm, n)),
     }
 }
@@ -632,11 +774,17 @@ fn module_blocks(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Option<E
     ensures { result ≡ md.module_blocks k n.now gs.now us.now }
 {
     if k == 0 {
+        if via_using(n, 0, gs, us) {
+            return Some(Exception::Refused(4107));
+        }
         return binding_blocks(b"Main", n, gs);
     }
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < us.len() {
+            if via_using(n, k, &us[j].globals, us) {
+                return Some(Exception::Refused(4107));
+            }
             return binding_blocks(&us[j].name, n, &us[j].globals);
         }
     }
@@ -687,7 +835,7 @@ fn setglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
         return builtins::arity_thrown(b"setglobal!", false, 4);
     }
     if vs.len() == 4 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4026));
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
@@ -703,11 +851,11 @@ fn setproperty_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
     ensures { result ≡ md.setproperty_m vs.now gs.now us.now }
 {
     if vs.len() != 3 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return Outcome::Thrown(Exception::Refused(4027));
     }
     match (&vs[0], &vs[1]) {
         (Value::Module(k, _), Value::Symbol(x)) => set_out(*k, x, &vs[2], gs, us),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => Outcome::Thrown(Exception::Refused(4016)),
     }
 }
 
@@ -782,6 +930,222 @@ pub fn module_call(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &
     } else if ops::is_setproperty(k) {
         setproperty_m(vs, gs, us)
     } else {
-        Outcome::Thrown(Exception::Unsupported)
+        Outcome::Thrown(Exception::Refused(4029))
     }
+}
+
+// ---- `using` run (#2354, layer 2)
+
+/// Module `k`'s parent, for a relative path's dots (`md.parent_of`): a user module's own, else Main.
+fn parent_of(k: u32, us: &[UserModule]) -> u32
+    ensures { result ≡ md.parent_of k us.now }
+{
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return us[j].parent;
+        }
+    }
+    0
+}
+
+/// `d` parents up from module `k` (`md.up`).
+fn up(d: usize, k: u32, us: &[UserModule]) -> u32
+    ensures { result ≡ md.up d k us.now }
+{
+    let mut at = k;
+    let mut left = d;
+    while left > 0 {
+        at = parent_of(at, us);
+        left -= 1;
+    }
+    at
+}
+
+/// `invalid using path: "n" does not name a module` (`md.not_module`).
+fn not_module(n: &[u8]) -> Exception
+    ensures { result ≡ md.not_module n.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    base::print::append(&mut m, b"invalid using path: \"");
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b"\" does not name a module");
+    Exception::ErrorException(m)
+}
+
+/// The module a path with no dots starts at, from its first name (`md.root_of`): Core, Base, Main, or a
+/// package's, refused while Verne loads none.
+fn root_of(n: &[u8], p: &Process) -> Result<u32, Exception>
+    ensures { result ≡ md.root_of n.now p.now }
+{
+    if same(n, b"Core") {
+        return Ok(2);
+    }
+    if same(n, b"Base") {
+        return Ok(1);
+    }
+    if same(n, b"Main") {
+        return Ok(0);
+    }
+    match crate::process::package_module(p, n) {
+        Some(k) => {
+            if k < 4294967296 { Ok(k as u32) } else { Err(Exception::Refused(4101)) }
+        }
+        None => Err(Exception::Refused(4101)),
+    }
+}
+
+/// A path's step from module `k` to its global `n`, which must be a module (`md.step_of`).
+fn step_of(k: u32, n: &[u8], p: &Process) -> Result<u32, Exception>
+    ensures { result ≡ md.step_of k n.now p.now }
+{
+    match module_get(k, n, &p.globals, &p.modules, &p.base_globals) {
+        Outcome::Ok(Value::Module(j, _)) => Ok(j),
+        Outcome::Ok(_) => Err(not_module(n)),
+        Outcome::Thrown(e) => {
+            if k == 1 || k == 2 { Err(Exception::Refused(4102)) } else { Err(e) }
+        }
+    }
+}
+
+/// The module names `ns` reach from module `k`, a step each (`md.walk`).
+fn walk(k: u32, ns: &[Vec<u8>], p: &Process) -> Result<u32, Exception>
+    ensures { result ≡ md.walk k ns.now p.now }
+{
+    let mut at = k;
+    for n in ns {
+        match step_of(at, n, p) {
+            Ok(j) => at = j,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(at)
+}
+
+/// The module a path of `d` dots and then names `ns` reaches (`md.path_module`).
+fn path_module(d: usize, ns: &[Vec<u8>], p: &Process) -> Result<u32, Exception>
+    ensures { result ≡ md.path_module d ns.now p.now }
+{
+    if d == 0 {
+        if ns.len() == 0 {
+            return Err(Exception::Refused(4101));
+        }
+        return match root_of(&ns[0], p) {
+            Ok(k) => walk(k, &ns[1..], p),
+            Err(e) => Err(e),
+        };
+    }
+    walk(up(d - 1, p.current, &p.modules), ns, p)
+}
+
+/// Whether a module's export `e` would print otherwise once Main uses the module (`md.shown_export`).
+fn shown_export(gs: &[Global], e: &(Vec<u8>, bool)) -> bool
+    ensures { result ≡ md.shown_export gs.now e.now }
+{
+    if !e.1 {
+        return false;
+    }
+    match find(gs, &e.0) {
+        Some(k) => match held(k) {
+            Some(Value::Type(_, _)) => true,
+            Some(Value::Function(_, _)) => true,
+            _ => false,
+        },
+        None => true,
+    }
+}
+
+/// Whether any of the exports `es` would (`md.shown_any`).
+fn shown_any(gs: &[Global], es: &[(Vec<u8>, bool)]) -> bool
+    ensures { result ≡ md.shown_any gs.now es.now }
+{
+    for e in es {
+        if shown_export(gs, e) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether module `k`'s exports would print otherwise once Main uses it (`md.main_shows`).
+fn main_shows(k: u32, us: &[UserModule]) -> bool
+    ensures { result ≡ md.main_shows k us.now }
+{
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return shown_any(&us[j].globals, &us[j].space.publics);
+        }
+    }
+    false
+}
+
+/// `using` of module `k` in the current module (`md.use_module`): refused for Main from a user module, and
+/// for a module Main uses whose exports would print by their bare names.
+fn use_module(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.use_module k ns.now p.old).0 }
+    ensures process { p.new ≡ (md.use_module k ns.now p.old).1 }
+{
+    if k == 0 && p.current != 0 {
+        return Some(Exception::Refused(4103));
+    }
+    if p.current == 0 && main_shows(k, &p.modules) {
+        return Some(Exception::Refused(4104));
+    }
+    if let Some(e) = bind_used(k, ns, p) {
+        return Some(e);
+    }
+    crate::process::add_using(k, p);
+    None
+}
+
+/// Whether a binding's value is module `k` (`md.module_is`).
+fn module_is(k: u32, v: &Option<Value>) -> bool
+    ensures { result ≡ md.module_is k v.now }
+{
+    match v {
+        Some(Value::Module(j, _)) => *j == k,
+        _ => false,
+    }
+}
+
+/// `using` binds the module's own name, the path's last, in the current module (`md.bind_used`): a user
+/// module's, where the name is unbound; another binding of it is refused.
+fn bind_used(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
+    ensures { result ≡ (md.bind_used k (md.last_name ns.now) p.old).0 }
+    ensures process { p.new ≡ (md.bind_used k (md.last_name ns.now) p.old).1 }
+{
+    if ns.len() == 0 || k < 3 {
+        return None;
+    }
+    let n = &ns[ns.len() - 1];
+    match crate::process::cur_find(p, n) {
+        None => {
+            let s = crate::process::module_shown(p, k);
+            crate::process::cur_define_const(p, n, Value::Module(k, Box::new(s)));
+            None
+        }
+        Some(b) => {
+            if module_is(k, &held(b)) { None } else { Some(Exception::Refused(4108)) }
+        }
+    }
+}
+
+/// `using` of paths `qs` in turn, stopping at the first error (`md.use_paths`, #2354; JuliaLowering's
+/// `eval_using`).
+pub fn use_paths(p: &mut Process, qs: &[(usize, Vec<Vec<u8>>)]) -> Option<Exception>
+    ensures { result ≡ (md.use_paths qs.now p.old).0 }
+    ensures process { p.new ≡ (md.use_paths qs.now p.old).1 }
+{
+    for q in qs {
+        match path_module(q.0, &q.1, p) {
+            Ok(k) => {
+                if let Some(e) = use_module(k, &q.1, p) {
+                    return Some(e);
+                }
+            }
+            Err(e) => return Some(e),
+        }
+    }
+    None
 }

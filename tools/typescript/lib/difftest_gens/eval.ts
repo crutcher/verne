@@ -185,8 +185,11 @@ export function genStrArg(c: Choices): bigint {
 /** A `parse` line's function (#2612): `parse` (0) or `tryparse` (1). */
 export const genParseTried: Generator = (c) => c.draw(1);
 
-/** A `parse` line's type, by its index in eval.jl's PARSE_TYPES: Int64, Bool, then UInt8 to UInt128. */
-export const genParseType: Generator = (c) => c.draw(10);
+/**
+ * A `parse` line's type, by its index in eval.jl's PARSE_TYPES: Int64, Bool, then UInt8 to UInt128, then
+ * Float64 (twice as often, since its texts are drawn apart).
+ */
+export const genParseType: Generator = (c) => (c.draw(12) >= 11n ? 11n : c.draw(10));
 
 /**
  * The pieces a `parse` line's text is made of: digits and letters (in some base or none), signs, the
@@ -195,18 +198,67 @@ export const genParseType: Generator = (c) => c.draw(10);
  */
 const PARSE_PIECES: number[][] = [
   "0", "1", "2", "5", "7", "9", "a", "f", "F", "z", "x", "o", "b", "+", "-", " ", "\t", "\n", "\u00a0", "\u0085",
-  "\u2028", "\u3000", "\u200b", "\u00e9", "_", ".", "0x", "0o", "0b", "true", "false",
+  "\u2028", "\u3000", "\u200b", "\u00e9", "_", ".", "0x", "0o", "0b", "true", "false", "e", "E", "p", "inf", "nan",
 ].map(utf8);
+
+/**
+ * Float texts at the edges of rc1's `Parsers.parsefloat` (#2612): the specials, the largest and smallest
+ * floats and just past them, halfway cases, hex floats, and grammar it refuses.
+ */
+const FLOAT_TEXTS: string[] = [
+  "inf", "-Inf", "+infinity", "INFINITY", "infin", "NaN", "-nan", "nan(12)", "nan()", "nan(x)", "0x1p-1074", "0x1p-1075",
+  "0x1.fffffffffffffp1023", "0x1.fffffffffffff8p1023", "0x.8p1", "0x1", "0x1.8", "1.7976931348623157e308",
+  "1.7976931348623158e308", "1.7976931348623159e308", "2e308", "4.9e-324", "2.4703282292062327e-324",
+  "2.4703282292062328e-324", "2.2250738585072011e-308", "9007199254740993", "0.1", "1e23", "", " ", ".", "e5",
+  "1.", ".5", "1e+", "1e-", "-.e1", "1e5.0", "1d5", "1f0", "1_000.0", "0b1", "1e999999999999", "1e-999999999999",
+  "00000000000000000000000001.5e-25", "\u00a01.0", "1.0\u00a0",
+];
+
+/**
+ * A `Float64` text: one of `FLOAT_TEXTS`, or a decimal of random digits and exponent (sometimes spaced,
+ * signed or in hex).
+ */
+function floatText(c: Choices): number[] {
+  if (c.draw(2) === 0n) return utf8(at(FLOAT_TEXTS, c.draw(BigInt(FLOAT_TEXTS.length) - 1n)));
+  const hexed = c.draw(5) === 0n;
+  const digit = () => (hexed ? c.draw(15).toString(16) : String(c.draw(9)));
+  const run = (n: bigint) => Array.from({ length: Number(n) }, digit).join("");
+  const whole = run(c.draw(20));
+  const frac = c.draw(2) === 0n ? "" : "." + run(c.draw(20));
+  const mark = hexed ? "p" : at(["e", "E"], c.draw(1));
+  const exp = c.draw(2) === 0n && !hexed ? "" : `${mark}${at(["", "+", "-"], c.draw(2))}${c.draw(c.draw(1) === 0n ? 30n : 1100n)}`;
+  const sign = at(["", "", "-", "+"], c.draw(3));
+  const pad = at(["", "", "", " ", "\t\n"], c.draw(4));
+  return utf8(`${pad}${sign}${hexed ? "0x" : ""}${whole}${frac}${exp}${pad}`);
+}
+
+/**
+ * A `Char`'s word for a `parse` line (kind 3, #2612 layer 3): a digit, a letter, the neighbours of `'0'`,
+ * `'9'`, `'A'`, `'Z'`, `'a'` and `'z'`, a wider character, a malformed one (`'\x80'`, `typemax(Char)`), or
+ * any ASCII character. Only words a decoded `Char` (or `typemax(Char)`) can have: Verne's `Char` is cut at its decoded width, so a malformed word such as `'9'` with
+ * trailing `0xff` bytes doesn't arise.
+ */
+function parseCharWord(c: Choices): bigint {
+  const k = c.draw(3);
+  if (k === 0n) return (0x30n + c.draw(9)) << 24n;
+  if (k === 1n) return (at([0x41n, 0x61n], c.draw(1)) + c.draw(25)) << 24n;
+  if (k === 2n) return at([0x2f000000n, 0x3a000000n, 0x40000000n, 0x5b000000n, 0x60000000n, 0x7b000000n, 0xc3a90000n, 0xd9a30000n, 0xefbc9100n, 0xf09f9880n, 0x80000000n, 0xc0000000n, 0xffffffffn], c.draw(12));
+  return c.draw(127n) << 24n;
+}
 
 /**
  * A `parse` line's text, as `str_arg` reads it (kind 2, a `String`; sometimes kind 5, the whole of it as a
  * `SubString`): pieces; or a type's bound (2^k, 2^k - 1, 2^k + 1 for the widths), signed sometimes,
- * spaced sometimes, in decimal or hex; or a long run of digits, to reach past 128 bits.
+ * spaced sometimes, in decimal or hex; or a long run of digits, to reach past 128 bits; or a float's text;
+ * or, sometimes, a `Char` (kind 3) instead.
  */
 export function genParseText(c: Choices): bigint {
+  if (c.draw(7) === 0n) return BigInt(`0x3${parseCharWord(c).toString(16).padStart(8, "0")}`);
   let bs: number[] = [];
-  const k = c.draw(4);
-  if (k <= 1n) {
+  const k = c.draw(6);
+  if (k >= 5n) {
+    bs = floatText(c);
+  } else if (k <= 1n) {
     for (let i = at([0n, 1n, 2n, 2n, 3n, 4n, 6n, 9n], c.draw(7)); i > 0n; i--) bs.push(...at(PARSE_PIECES, c.draw(BigInt(PARSE_PIECES.length) - 1n)));
   } else if (k <= 3n) {
     const e = at([7n, 8n, 15n, 16n, 31n, 32n, 63n, 64n, 127n, 128n], c.draw(9));

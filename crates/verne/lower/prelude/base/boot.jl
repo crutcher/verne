@@ -1,0 +1,15 @@
+# The small prelude (#2065): Julia 1.14.0-rc1's own text, each block pinned to its lines by the `#@` line
+# above it. Checked by tools/typescript/src/prelude.ts --check; see ../README.md.
+
+#@ base/boot.jl:464-468
+abstract type Exception end
+struct ErrorException <: Exception
+    msg::AbstractString
+    ErrorException(msg::AbstractString) = new(msg)
+end
+
+#@ base/boot.jl:544-547
+struct ArgumentError <: Exception
+    msg::AbstractString
+    ArgumentError(msg::AbstractString) = new(msg)
+end

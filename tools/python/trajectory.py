@@ -13,11 +13,19 @@ week's days would give (`budget_forecast`). Now, Next and Later are the project'
 tomorrow's, and the rest (`bands_by_day`).
 
     python3 tools/python/trajectory.py build/trajectory/trajectory.json \
-        --coverage docs/design/inventory-coverage.json
+        --coverage docs/design/inventory-coverage.json \
+        --tests docs/design/julia-tests-coverage.json
 
 `--coverage FILE` adds the coverage map (#2541): the inventory's per-file counts of the statements of
 Julia's `base/` and `stdlib/` that lower (`tools/python/inventory.py coverage` writes FILE), grouped
 for the console's treemap, with the measurement's commit, date and Julia version.
+
+`--tests FILE` (with `--coverage`) sets Julia's own tests beside those counts (#2862): how the last
+run of the julia_tests corpus (#2551) fared per area (`bun tools/typescript/src/julia_tests.ts coverage
+--json FILE` writes it, from `julia_tests.ts run`'s report). Each group gets its test files' counts
+(tests, programs extracted, agree, in the expected-pass set, known differences, differ, timeout,
+refused, Julia's errors, skipped) and top refusal blockers; each file of Julia's code a test file is
+mostly of, that file's; each root, its totals. `tests_view` says how.
 """
 
 import datetime
@@ -659,6 +667,66 @@ def coverage_view(cov, today):
             "issues_url": f"https://github.com/{OWNER}/{REPO}/issues/"}
 
 
+# The verdicts of a program julia_tests.ts extracted: they sum to `extracted`, which with `skipped` is `tests`.
+RAN_VERDICTS = ("agree", "known", "differ", "timeout", "refused", "julia_error", "no_throw")
+NEEDED_COUNTS = {"tests", "extracted", "skipped", "passing", *RAN_VERDICTS}
+TEST_KEYS = ("measured", "verne", "julia", "julia_commit", "counts", "totals", "roots", "areas", "files", "unmapped")
+
+
+def tests_view(cov, tests, today):
+    """Julia's own tests on the coverage map (#2862): `cov` is `coverage_view`'s result, changed in
+    place; `tests` is `julia_tests.ts coverage --json`'s export. Each group a test area names gets
+    `tests`, its counts with its top blockers (`[blocker, programs, issues]`) and how many test files;
+    each file of Julia's code that test files are of, their counts summed; each root, its totals. The
+    measurement goes in `cov["tests"]`, with the areas that name no group of the map (`orphans`) and the
+    test files no area holds (`unmapped`)."""
+    for k in TEST_KEYS:
+        if k not in tests:
+            raise ValueError(f"tests: no {k!r}")
+    if cov.get("julia_commit") and tests["julia_commit"] != cov["julia_commit"]:
+        raise ValueError(f"tests: measured on Julia {tests['julia_commit'][:10]}, the coverage map on "
+                         f"{cov['julia_commit'][:10]}")
+    keys = list(tests["counts"])
+
+    def counts(c, what):
+        if (sorted(c) != sorted(keys) or not NEEDED_COUNTS <= set(keys)
+                or any(not isinstance(v, int) or v < 0 for v in c.values())):
+            raise ValueError(f"tests: {what}'s counts aren't the export's {keys}")
+        if (sum(c[k] for k in RAN_VERDICTS) != c["extracted"] or c["extracted"] + c["skipped"] != c["tests"]
+                or c["passing"] > c["tests"]):
+            raise ValueError(f"tests: {what}'s counts don't add up")
+        return dict(c)
+
+    groups = {(r["id"], g["name"]): g for r in cov["roots"] for g in r["groups"]}
+    files = {f["path"]: f for g in groups.values() for f in g["files"]}
+    orphans = []
+    for a in tests["areas"]:
+        c = counts(a["counts"], f"{a['root']}:{a['group']}")
+        g = groups.get((a["root"], a["group"]))
+        if g is None:
+            orphans.append(f"{a['root']}:{a['group']}")
+            continue
+        g["tests"] = {**c, "files": a["files"],
+                      "blockers": [[b["blocker"], b["programs"], b["issues"]] for b in a["blockers"]]}
+    for t in tests["files"]:
+        c = counts(t["counts"], t["test"])
+        f = files.get(t.get("file"))
+        if f is None:
+            continue
+        into = f.setdefault("tests", {**{k: 0 for k in keys}, "of": []})
+        for k in keys:
+            into[k] += c[k]
+        into["of"].append(t["test"])
+    for r in cov["roots"]:
+        if r["id"] in tests["roots"]:
+            r["tests"] = counts(tests["roots"][r["id"]], r["id"])
+    measured = datetime.date.fromisoformat(tests["measured"])
+    cov["tests"] = {"measured": tests["measured"], "age_days": (today - measured).days, "verne": tests["verne"],
+                    "julia": tests["julia"], "totals": counts(tests["totals"], "the totals"),
+                    "orphans": sorted(orphans), "unmapped": list(tests["unmapped"])}
+    return cov
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     cov_path = None
@@ -666,12 +734,22 @@ def main(argv=None):
         k = argv.index("--coverage")
         cov_path = argv[k + 1]
         argv = argv[:k] + argv[k + 2:]
+    tests_path = None
+    if "--tests" in argv:
+        k = argv.index("--tests")
+        tests_path = argv[k + 1]
+        argv = argv[:k] + argv[k + 2:]
+        if cov_path is None:
+            sys.exit("trajectory.py: --tests sets the tests on the coverage map: give --coverage too")
     path = argv[0] if argv else "build/trajectory/trajectory.json"
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     cov = None
     if cov_path:  # read first, so that a bad file stops the build before its GitHub calls
         with open(cov_path) as f:
             cov = coverage_view(json.load(f), schedule.local_today())
+        if tests_path:
+            with open(tests_path) as f:
+                tests_view(cov, json.load(f), schedule.local_today())
     data = build()
     if cov is not None:
         data["coverage"] = cov
@@ -688,6 +766,10 @@ def main(argv=None):
         print("coverage: " + "; ".join(f"{r['name']} {r['lower']}/{r['statements']} statements lower"
                                        for r in data["coverage"]["roots"])
               + f", measured {data['coverage']['measured']} at {data['coverage']['verne']}")
+    if cov is not None and "tests" in cov:
+        t = cov["tests"]["totals"]
+        print(f"julia tests: {t['agree']} of {t['extracted']} programs agree ({t['passing']} in the expected-pass set), "
+              f"{t['refused']} refused, measured {cov['tests']['measured']} at {cov['tests']['verne']}")
 
 
 if __name__ == "__main__":

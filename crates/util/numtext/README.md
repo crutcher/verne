@@ -8,10 +8,12 @@ digits are prettified are Julia's rules, so they live in util. `to_text` reads a
 
 And `ints::read_int` and `ints::read_bool` read an integer of 8 to 128 bits, or a `Bool`, from run-time
 text as Julia's `parse` and `tryparse` do (#2002), giving the error `parse` throws as data (`IntError`);
-`floats::read_f64` reads a `Float64`, correctly rounded, as `parse(Float64, s)` does (#2002).
+`floats::read_f64` reads a `Float64`, correctly rounded, as `parse(Float64, s)` does; and
+`ints::write_int` writes an integer as `string(n; base, pad)` does (#2002).
 
 **Use it when** you need a BigFloat from Julia source text, or Julia's text of one; or an integer, a
-`Bool` or a `Float64` from text as `parse(T, s; base)` reads it.
+`Bool` or a `Float64` from text as `parse(T, s; base)` reads it; or an integer's text in a base, with a
+pad.
 
 **Not for** the arithmetic (that is `bigfloat`), integer literals in source (the lexer's rules:
 underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's convention).
@@ -24,6 +26,8 @@ underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's c
 | `ints::read_int(text, signed, bits, base)` | `specs.Ints.read_int`: Julia 1.14.0-rc1's `parse(T, text; base)` for the integer type of `bits` bits (1 to 128), signed or not, `base` 0 for none (`Base.parseint_utf8` and `Base.throw_parseint_error`, over `Base.Parsers.parseint`): `Ok((negative, magnitude))`, or the error Julia throws, where `tryparse` gives `nothing`. Julia's `isspace` before and after the number and after a sign, one sign for a signed type only, a `0x`/`0o`/`0b` prefix only when no base is given, bases 2 to 62 by `Parsers.digitvalue` (lower case is 36 to 61 past base 36), and overflow by the width's bounds. |
 | `ints::read_bool(text, base)` | `specs.Ints.read_bool`: `parse(Bool, text; base)`: a lone `0` or `1`, text that begins with a digit read as `UInt8` if it is 0 or 1, or `true`/`false` with spaces around it. |
 | `floats::read_f64(text)` | `specs.Floats.read_f64`: Julia 1.14.0-rc1's `parse(Float64, text)` (`tryparse_internal(::Type{Float64}, …)` over `Base.Parsers.parsefloat`): ASCII spaces stripped from both ends, a sign, then `inf`, `infinity`, `nan` or `nan(chars)` in any case (the payload as rc1 reads it, glibc's way), a hex float after `0x`, or a decimal with an optional point and exponent; no underscores. A number is its exact value rounded by RattleIeee's `round` (nat's `ratio_to_f64_bits`): the correctly rounded `Float64`, subnormals included. Past the largest float it is `FloatOverflow`, and a nonzero value that rounds to zero is `FloatUnderflow`, where Julia's `tryparse` gives `nothing`; exponents past those every value overflows or underflows at are answered without computing their powers. |
+| `ints::write_int(neg, mag, base, pad)` | `specs.Ints.write_int`: Julia 1.14.0-rc1's `string(n; base, pad)` (`base/intfuncs.jl`'s `bin`, `oct`, `dec`, `hex` and `_base`) for `n` of sign `neg` and magnitude `mag` (up to 128 bits): a positive base writes `-` for a negative `n`, then `pad - ndigits` zeros, then the digits of `|n|`; a negative base writes `n`'s own digits (`mod(x, -b)`, `cld(x, b)`), with no sign. Digits are `0-9a-z` up to a base of 36 and `0-9A-Za-z` past it. `ndigits(0)` is 0, so `string(0, pad = 0)` is the empty text. Errors as data (`WriteError`). A caller holding an unsigned value past its signed type's range throws `InexactError` for a base of 0 or below first, as `convert(Signed, n)` does. |
+| `WriteError` | Why `string(n; base, pad)` gives no text: `NeedsNegativeBase` (`DomainError(n, …)`: a negative `n` at base 0, checked first), `BadBase` (`DomainError(base, "base must satisfy 2 ≤ abs(base) ≤ 62")`), `TooLong` (a pad past `PAD_LIMIT`, 2^30: this crate's limit; Julia allocates the string, and runs out of memory somewhere past it). |
 | `FloatError` | Why text isn't a `Float64`: `FloatInvalid`, `FloatOverflow`, `FloatUnderflow` (`Base.Parsers`' `INVALID`, `OVERFLOW`, `UNDERFLOW`). The caller writes `cannot parse "…" as Float64`. |
 | `IntError` | Why text isn't an integer or a `Bool`, as the error `parse` throws: `Empty`, `Premature`, `Overflow`, `Extra`, `Digit(base, i)` (the character that starts at byte `i`), and `Bool`'s `BoolEmpty`, `BoolBlank`, `NotBool`. A caller writes the message, with the text's `repr`. |
 | `ParseError` | `Invalid` for text the grammar refuses (where Julia's `tryparse` gives `nothing`, a 0 byte included), and `TooLarge` for a decimal past 30,000 and inside 2^62 that Ziv's strategy doesn't decide (#253). |
@@ -67,6 +71,15 @@ underscores, juxtaposition), or `BigInt`'s text (`bigint`, which follows GMP's c
   the midpoints between floats. Why not `parse` at 53 bits then `Float64`: that rounds twice, and
   below the normal range a value just past a midpoint lands on it at 53 bits and then goes to even
   (#2002: `(2.5 + 2^-60)·2^-1074` reads as 2 units, where the answer is 3).
+  The law that `read_f64` agrees with the lexer's literal value on the texts both read is in
+  [`syntax_treeform`](../../verne/syntax_treeform/README.md)'s tests, which see both crates.
+- **Writing integers** (#2002): `ints::write_int` is proved equal to `specs/Ints.antt`'s `write_int`
+  (`base_digits_into` recurses once for each digit; `proofs/Ints.antt`'s `base-fuel-step` shows each
+  digit lowers `2v + [x < 0]`, so the spec's fuel is enough, `base_digits-fuel`). Tests: a table of 193
+  cases with the reference Julia's answers (`Int128` and `UInt128` values, every kind of base, pads
+  from -3 to 140), and the laws that the text reads back by `read_int` as `n` in every base from 2 to
+  62, padded and signed, and that its digits in the negative base are `n`'s value. Against Julia: the
+  bigfloat difftest's `inttext` operation.
 - **Against Julia:** the bigfloat difftest's `parse` and `string` operations (texts with exponents of
   up to 30 digits, and `string` at binary exponents up to 2^63, since #253, and at precisions just past
   2^16, since #1572), through

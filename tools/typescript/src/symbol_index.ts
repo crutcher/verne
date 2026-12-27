@@ -23,7 +23,9 @@
  * Beside the records, it lists every **name** each file declares, with how (`lemmas.ts --symbols`, #794):
  * private AnTT declarations, data constructors and `mutual` blocks' names as well as public ones, and a
  * Verne crate's Rattle items (`fn`, `struct`, `enum`, `const`, `mod`, ..., and an `impl`'s or a trait's
- * functions as `OWNER::NAME`).
+ * functions as `OWNER::NAME`). A Rattle `fn` also carries its last line, its contract's clauses and its
+ * owner's kind (`impl`, `trait` or `mod`), and a crate's `proofs/` give the generated goal names they
+ * mention (`m-f-returns-goal`), each with the first line it is on: `where.ts` (#2818) reads both.
  *
  * Where it looks is `sources()`: AnTT's `native` and `std`, Rattle's libraries' specs, Rattle's logic
  * libraries (each named by its `antt-project.json`), and each Verne crate's `src/`, `specs/`, `lemmas/`
@@ -43,7 +45,7 @@ export { ROOT };
 export const RATTLE = process.env.RATTLE ?? join(ROOT, "..", "rattle");
 export const CACHE = join(ROOT, "build", "symbol_index", "cache.json");
 /** Bumped whenever `parse` changes what it gives, so an old cache is reread. */
-const VERSION = 2;
+const VERSION = 3;
 
 export type Kind = "lemma" | "definition" | "ruleset" | "data" | "record";
 
@@ -62,7 +64,10 @@ export type Decl = {
  * One name a file declares, public or not, and how (`pub`, `abbrev pub`, `private`, `constructor of T`,
  * `pub fn`, ...): every name, where a `Decl` is a public declaration's whole record.
  */
-export type Name = { name: string; how: string; line: number };
+export type Name = { name: string; how: string; line: number; end?: number; clauses?: string[]; scope?: string };
+
+/** A generated goal's name that a file of a crate's `proofs/` mentions, and the first line it is on. */
+export type Goal = { goal: string; line: number };
 
 /**
  * One library root: its name, the module prefix its files are named under, its reach, and the file
@@ -81,6 +86,7 @@ export type Source = {
 type Place = { library: string; module: string; file: string; reach: 0 | 1 | 2; note: string; part: string };
 export type Sym = Decl & Place;
 export type Named = Name & Place;
+export type GoalAt = Goal & Place;
 
 // Python's `\w` knows Unicode letters and digits; JavaScript's knows only ASCII.
 const DECL = /^\s*(abbrev |unfoldable )?pub ([^\s:]+) :(.*)$/u;
@@ -228,16 +234,73 @@ export function anttNames(lines: string[]): Name[] {
 export function rattleNames(lines: string[]): Name[] {
   const out: Name[] = [];
   let owner: string | undefined;
+  let scope: string | undefined;
   lines.forEach((line, k) => {
     if (line[0] !== undefined && line[0].trim()) {
       const m = OWNER.exec(line);
       owner = m && !line.includes(" for ") ? m[1] : undefined;
+      scope = owner ? /\b(impl|trait|mod)\b/.exec(line)?.[1] : undefined;
     }
     const m = ITEM.exec(line);
-    if (m && !m[1]) out.push({ name: m[3] ?? "", how: m[2] ?? "", line: k + 1 });
-    else if (m && owner && (m[1] ?? "").length === 4) out.push({ name: `${owner}::${m[3]}`, how: m[2] ?? "", line: k + 1 });
+    if (!m) return;
+    const indent = (m[1] ?? "").length;
+    const how = m[2] ?? "";
+    let name: Name;
+    if (indent === 0) name = { name: m[3] ?? "", how, line: k + 1 };
+    else if (owner && indent === 4) name = { name: `${owner}::${m[3]}`, how, line: k + 1, scope };
+    else return;
+    if (/\bfn$/.test(how)) Object.assign(name, fnExtent(lines, k, indent));
+    out.push(name);
   });
   return out;
+}
+
+const CLAUSE = /^(requires|ensures|always|total_if|panics_only_if|decreases)\b/;
+/** The longest a clause is kept, in code points: enough to see what it says. */
+const CLAUSE_MAX = 160;
+
+/**
+ * A Rattle `fn`'s last line (1-based) and its contract's clauses, one string each (a clause's continuation
+ * lines joined to it), for the `fn` on line `k` (0-based) at `indent`. The body opens and closes at the
+ * `fn`'s own indent, as the formatter writes it; a `fn` with no body ends at its own line.
+ */
+export function fnExtent(lines: string[], k: number, indent: number): { end: number; clauses: string[] } {
+  const clauses: string[] = [];
+  let end = k;
+  let open = /\{\s*$/.test(lines[k] ?? "") && !/;\s*$/.test(lines[k] ?? "");
+  if (/;\s*$/.test(lines[k] ?? "") || /\}\s*$/.test(lines[k] ?? "")) return { end: k + 1, clauses };
+  for (let j = k + 1; j < lines.length; j++) {
+    const line = lines[j] ?? "";
+    const body = line.trim();
+    if (!body) continue;
+    const at = indentOf(line);
+    if (at < indent) break;
+    if (at === indent) {
+      if (body.startsWith("}")) return { end: j + 1, clauses };
+      if (body.startsWith("{") || body.startsWith("where")) {
+        open = true;
+        end = j;
+        continue;
+      }
+      break;
+    }
+    end = j;
+    if (open) continue;
+    if (CLAUSE.test(body)) clauses.push(body);
+    else if (clauses.length) clauses[clauses.length - 1] += ` ${body}`;
+  }
+  return { end: end + 1, clauses: clauses.map((c) => [...c].slice(0, CLAUSE_MAX).join("")) };
+}
+
+const GOAL = /(?<![\p{L}\p{N}_-])([\p{L}\p{N}_][\p{L}\p{N}_-]*-goal)(?![\p{L}\p{N}_-])/gu;
+
+/** The generated goal names a proofs file mentions, each once, with the first line it is on. */
+export function goalNames(lines: string[]): Goal[] {
+  const seen = new Map<string, number>();
+  lines.forEach((line, k) => {
+    for (const m of line.matchAll(GOAL)) if (!seen.has(m[1] ?? "")) seen.set(m[1] ?? "", k + 1);
+  });
+  return [...seen].map(([goal, line]) => ({ goal, line }));
 }
 
 /**
@@ -317,7 +380,7 @@ export function moduleOf(source: Source, file: string): string {
   return [source.prefix, ...parts].join(".");
 }
 
-type Entry = { size: number; mtimeMs: number; hash: string; decls: Decl[]; names: [string, string, number][] };
+type Entry = { size: number; mtimeMs: number; hash: string; decls: Decl[]; names: Name[]; goals: Goal[] };
 type Cache = { version: number; files: Record<string, Entry> };
 
 export type Stats = { files: number; unread: number; rehashed: number; parsed: number; records: number; names: number };
@@ -338,12 +401,13 @@ export function index(
   srcs: Source[] = sources(),
   cachePath: string = CACHE,
   rebuild = false,
-): { symbols: Sym[]; names: Named[]; stats: Stats } {
+): { symbols: Sym[]; names: Named[]; goals: GoalAt[]; stats: Stats } {
   const old = rebuild ? { version: VERSION, files: {} } : loadCache(cachePath);
   const files: Record<string, Entry> = {};
   const stats: Stats = { files: 0, unread: 0, rehashed: 0, parsed: 0, records: 0, names: 0 };
   const symbols: Sym[] = [];
   const names: Named[] = [];
+  const goals: GoalAt[] = [];
   let changed = rebuild;
   for (const source of srcs) {
     if (!isDir(source.root)) continue;
@@ -364,17 +428,18 @@ export function index(
           stats.parsed += 1;
           const text = new TextDecoder().decode(bytes);
           const rt = file.endsWith(".rt");
-          const named = (rt ? rattleNames : anttNames)(splitLines(text)).map(
-            (x): [string, string, number] => [x.name, x.how, x.line],
-          );
-          entry = { size: st.size, mtimeMs: st.mtimeMs, hash, decls: rt ? [] : parse(text), names: named };
+          const lines = splitLines(text);
+          const named = (rt ? rattleNames : anttNames)(lines);
+          const said = !rt && source.part === "proofs" ? goalNames(lines) : [];
+          entry = { size: st.size, mtimeMs: st.mtimeMs, hash, decls: rt ? [] : parse(text), names: named, goals: said };
         }
       }
       files[file] = entry;
       const module = moduleOf(source, file);
       const place = { library: source.library, module, file, reach: source.reach, note: source.note, part: source.part ?? "" };
       for (const d of entry.decls) symbols.push({ ...d, ...place });
-      for (const [name, how, line] of entry.names) names.push({ name, how, line, ...place });
+      for (const n of entry.names) names.push({ ...n, ...place });
+      for (const g of entry.goals) goals.push({ ...g, ...place });
     }
   }
   if (Object.keys(old.files).some((f) => !(f in files))) changed = true;
@@ -386,7 +451,7 @@ export function index(
   }
   stats.records = symbols.length;
   stats.names = names.length;
-  return { symbols, names, stats };
+  return { symbols, names, goals, stats };
 }
 
 export function main(argv: string[]): number {

@@ -254,6 +254,11 @@ step "Every builtin is classed a primitive or a stand-in, each stand-in with its
 # writer against rc1 when an input changes.
 bun tools/typescript/src/builtins_audit.ts --check || fail "a builtin has no class, or a stand-in no reason: see eval's README, \"Primitives and stand-ins\""
 
+step "eval tests a builtin operation by its key, never its number (#1766)"
+# `ops::is_KEY(o)` and `ops.is_KEY o`, never `o == 31` or `eqb o 31`, so that no proof step is named after an
+# operation's number and rows can be added anywhere without renaming one.
+bun tools/typescript/src/ops_keys.ts --check || fail "a builtin operation is tested by number: run bun tools/typescript/src/ops_keys.ts --write"
+
 step "The lexer's and parser's specs check with AnTT alone (#610)"
 tools/shell/spec_check.sh > $TMP/spec_check.$$ 2>&1 || { tail -20 $TMP/spec_check.$$; rm -f $TMP/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
 tail -1 $TMP/spec_check.$$
@@ -279,6 +284,13 @@ bun tools/typescript/src/profiles.ts list
 step "The small prelude is rc1's text, each block as its pin says (#2065)"
 if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
   bun tools/typescript/src/prelude.ts --check || fail "a block of the small prelude (cli's prelude/) differs from rc1's lines its pin names"
+else
+  echo "skipped: the reference Julia isn't installed"
+fi
+
+step "The pinned stdlib sources are rc1's, byte for byte (#2355)"
+if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
+  bun tools/typescript/src/stdlib.ts --check || fail "a pinned stdlib file (cli's stdlib/) differs from the reference Julia's: rerun \`bun tools/typescript/src/stdlib.ts add PKG\`"
 else
   echo "skipped: the reference Julia isn't installed"
 fi

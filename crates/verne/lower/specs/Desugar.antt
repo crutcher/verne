@@ -14,13 +14,13 @@ from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, 
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
-from Rattle.syntax.types use Comparison, Macrocall
+from Rattle.syntax.types use Comparison, Macrocall, StringLit
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
 from Rattle.lexer.types use Dollar
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
-from Rattle.lexer.types use KwReturn
+from Rattle.lexer.types use KwReturn, KwBreak, KwContinue, KwTry, KwCatch, KwFinally
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.base.specs.Print use decimal
 from Rattle.ir.specs use Foreign
@@ -177,6 +177,13 @@ pub data Core : Type 0 where
   -- (`sc.top_only`), as validation finds it in a function and desugaring elsewhere; as the statement itself,
   -- a top-level block that `run` hasn't opened (one whose name isn't a symbol), which is refused.
   module_block : Core
+  -- `break name` or `continue name` (`true`), with a name other than `_` (#962): no `@label` can enclose one
+  -- before macros (M12), so it is 1.14's syntax error (`sc.bad_label`), by whether a loop encloses it.
+  label_jump : Bool → List ℕ → Core
+  -- A syntax error JuliaLowering's desugaring finds, by its code (#2044, `sc.syntax_code`): a named tuple's
+  -- repeated field name (0), invalid element (1) or invalid field name (2). A node of its own, as `ffi_err`,
+  -- so the statement's errors come in Julia's order.
+  syntax_err : ℕ → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -368,13 +375,100 @@ fors d later (sp ∷ rest) cs body =
 abbrev pub generic : (Expr → Core) → Head → List Expr → Core
 generic d h args = capply (head h) (map d args)
 
+-- ---- Jumps that lowering doesn't model yet (#962)
+--
+-- Julia 1.14's labelled jumps (`break _ v`, `break name`, `continue name`) carry a label and, for `break`,
+-- a value, which the evaluators would drop, running them as plain jumps. And a jump in a `while`'s
+-- condition or a `for`'s iterator belongs to that loop in Julia (its `loop-exit`, the enclosing loop's
+-- `loop-cont`), where both evaluators give it the enclosing loop. Until they model both (#962), each is
+-- refused here (`bad`): a jump with arguments, and a loop whose condition or iterator holds a jump.
+
+-- Whether a head is `break`'s or `continue`'s.
+abbrev pub jump_head : Head → Bool
+jump_head h = same_head h (HeadToken KwBreak) || same_head h (HeadToken KwContinue)
+
+-- Whether an expression holds a `break` or a `continue` anywhere.
+abbrev pub has_jump : Expr → Bool
+has_jump (e_app f a) = has_jump f || has_jump a
+has_jump (e_head h sp) = jump_head h
+has_jump other = false
+
 abbrev pub while_of : (Expr → Core) → List Expr → Core
-while_of d (c ∷ body ∷ []) = capply (head (HeadToken KwWhile)) (d c ∷ scope neutral (d body) ∷ [])
+while_of d (c ∷ body ∷ []) = cond (has_jump c) bad (capply (head (HeadToken KwWhile)) (d c ∷ scope neutral (d body) ∷ []))
 while_of d args = bad
 
+-- ---- `try` (#2091), as JuliaLowering's `expand_try` (`desugaring.jl:2222`)
+--
+-- The body, a `catch` and an `else` are each a neutral block. With a `catch`, a `KwCatch` head over the
+-- body, the catch's block and the `else`'s if any (JuliaLowering's `trycatchelse`); with a `finally`, a
+-- `KwFinally` head over that and the `finally`'s block (`tryfinally`). A `catch e` block starts with
+-- `e = the_exception`, an ordinary assignment, and `the_exception` is the bare head `KwTry` (`the_exc`).
+
+-- The `the_exception` node: the newest exception being handled.
+abbrev pub the_exc : Core
+the_exc = head (HeadToken KwTry)
+
+-- Whether a `try`'s part is missing: the parser's `false`.
+abbrev pub is_false : Expr → Bool
+is_false (e_lit (lit_bool false) sp) = true
+is_false other = false
+
+-- A `catch`'s block: `catch e` assigns `e` first; `catch` and `catch _` assign nothing; any other variable
+-- is JuliaLowering's error (`expected an identifier`), not supported yet.
+abbrev pub catch_arm : (Expr → Core) → Expr → Expr → Core
+catch_arm d (e_sym x sp) c = scope neutral (cond (same x (bytes "_")) (d c) (seq (assign x sp the_exc) (d c)))
+catch_arm d v c = cond (is_false v) (scope neutral (d c)) bad
+
+-- An `else`'s block, if there is one.
+abbrev pub else_arm : (Expr → Core) → Option Expr → List Core
+else_arm d none = []
+else_arm d (some e) = scope neutral (d e) ∷ []
+
+-- The body with its `catch` and `else`: the body's block alone when there is no `catch` (an `else` without
+-- one isn't Julia's).
+abbrev pub try_inner : (Expr → Core) → Expr → Expr → Expr → Option Expr → Core
+try_inner d b v c el = cond (is_false c)
+  (elim el [ | none ↦ scope neutral (d b) | some e ↦ bad ])
+  (capply (head (HeadToken KwCatch)) (scope neutral (d b) ∷ catch_arm d v c ∷ else_arm d el))
+
+-- With a `finally`, if there is one.
+abbrev pub with_finally : (Expr → Core) → Expr → Core → Core
+with_finally d f inner = cond (is_false f) inner (capply (head (HeadToken KwFinally)) (inner ∷ scope neutral (d f) ∷ []))
+
+-- `try`'s arguments, as `ast` gives them: the body, the `catch` variable and block (`false` if missing),
+-- then the `finally` (`false` if missing) and the `else`, if either.
+abbrev pub try_tail : (Expr → Core) → Expr → Expr → Expr → List Expr → Core
+try_tail d b v c [] = try_inner d b v c none
+try_tail d b v c (f ∷ []) = with_finally d f (try_inner d b v c none)
+try_tail d b v c (f ∷ e ∷ []) = with_finally d f (try_inner d b v c (some e))
+try_tail d b v c other = bad
+
+abbrev pub try_of : (Expr → Core) → List Expr → Core
+try_of d (b ∷ v ∷ c ∷ rest) = try_tail d b v c rest
+try_of d other = bad
+
 abbrev pub for_of : (Expr → Core) → List Expr → Core
-for_of d (sps ∷ body ∷ []) = fors d false (parts sps) [] (d body)
+for_of d (sps ∷ body ∷ []) = cond (has_jump sps) bad (fors d false (parts sps) [] (d body))
 for_of d args = bad
+
+-- Whether a node has arguments.
+abbrev pub has_args : List Expr → Bool
+has_args [] = false
+has_args (a ∷ rest) = true
+
+-- A jump's label, when it is a name other than `_`.
+abbrev pub label_of : List Expr → Option (List ℕ)
+label_of (e_sym x _ ∷ rest) = cond (same x (bytes "_")) none (some x)
+label_of other = none
+
+-- A jump with arguments: a named label's error (`label_jump`); `_`, with or without a value, refused.
+abbrev pub jump_of : Head → List Expr → Core
+jump_of h args = elim (label_of args) [ | some x ↦ label_jump (same_head h (HeadToken KwContinue)) x | none ↦ bad ]
+
+-- Any other head over its arguments (`generic`); a jump with a label or a value, `jump_of`. (The head is
+-- tested first, so that for any other head this is `generic` whatever the arguments.)
+abbrev pub other_of : (Expr → Core) → Head → List Expr → Core
+other_of d h args = cond (jump_head h && has_args args) (jump_of h args) (generic d h args)
 
 abbrev pub let_of : (Expr → Core) → List Expr → Core
 let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
@@ -1325,9 +1419,144 @@ splat_from d acc run (x ∷ xs) = cond (kw_arg x) bad
 abbrev pub splat_call : (Expr → Core) → Head → Core → List Expr → Core
 splat_call d h f args = splat_from d (app (app (head h) (core_ref (bytes "_apply_iterate"))) f) none args
 
--- A tuple: with a splatted element, `Core.tuple`'s splatted call; else the tuple as it is.
+-- ---- Named tuples (#2044)
+--
+-- `(a = 1, b = 2)` and `(; a, x.c)` desugar as rc1's JuliaLowering expands them (`expand_named_tuple`):
+-- `Core.apply_type(Core.NamedTuple, Core.tuple(:a, :b))(Core.tuple(1, 2))`. The callee, a curly that
+-- lowering makes `Core.apply_type`, is bound first, as `call_of` binds one that isn't a name. An element is
+-- a field `x = v`, a name `x` (`x = x`) or a property `a.x` (`x = a.x`). JuliaLowering's errors in its loop
+-- over them are `syntax_err`'s codes 0 to 2 (`nt_err`). A splat or a pair among them (`Base.merge`'s, #1239
+-- C6), `(;)` (`Core.NamedTuple()`), and an element that validation refuses first, are refused (`bad`).
+
+-- A short definition's left side (`is_short_function_def`): a call, under `where`s and return types.
+abbrev pub lhs_sig : Expr → Bool
+lhs_sig (e_app (e_head g sp) x) =
+  same_head g Call || ((same_head g (HeadToken KwWhere) || same_head g (HeadToken ColonColon)) && lhs_sig x)
+lhs_sig (e_app f a) = lhs_sig f
+lhs_sig other = false
+
+-- `f(x) = …`.
+abbrev pub fn_short : Expr → Bool
+fn_short (e_app (e_app (e_head g sp) l) r) = same_head g (HeadToken Eq) && lhs_sig l
+fn_short other = false
+
+-- Whether an element is an assignment, `l = v` that defines no method: a tuple with one is a named tuple.
+abbrev pub is_assign_e : Expr → Bool
+is_assign_e e = doc_root (HeadToken Eq) e && not (fn_short e)
+
+abbrev pub any_assign : List Expr → Bool
+any_assign [] = false
+any_assign (x ∷ xs) = is_assign_e x || any_assign xs
+
+-- Whether an element is a pair, `a => b`.
+abbrev pub is_pair : Expr → Bool
+is_pair (e_app (e_app (e_app (e_head h sp) (e_sym o osp)) a) b) = same_head h Call && same o (bytes "=>")
+is_pair other = false
+
+-- Whether an expression is a quoted name, as `a.x`'s second part.
+abbrev pub is_qsym : Expr → Bool
+is_qsym (e_quoted (e_sym x sp)) = true
+is_qsym other = false
+
+-- Whether a field's left side, not a name, is one that validation lets by (a property, an index, a tuple
+-- or a typed name), so that JuliaLowering names it an `invalid named tuple field name`. Validation refuses
+-- any other first.
+abbrev pub field_lhs : Expr → Bool
+field_lhs l = doc_root (HeadToken Dot) l || doc_root Ref l || doc_root Tuple l || doc_root (HeadToken ColonColon) l
+
+-- How an element reads, `p` if it is a `parameters` entry (whose `=` the parser makes `kw`, and where
+-- validation refuses what isn't a name, a field, a property, a pair or a splat): a field (0), an `invalid
+-- named tuple element` (1), an `invalid named tuple field name` (2), or refused (3). A field's left side
+-- `l` and value `v`: a splatted value is JuliaLowering's error of its own, refused.
+abbrev pub field_kind : Bool → Expr → Expr → ℕ
+field_kind p l v = cond (is_sym l) (cond (is_splat v) 3 0) (cond (field_lhs l && not p) 2 3)
+
+-- An element of two parts under the head `h`: `l = v` (a method's definition, `f(x) = v`, is an invalid
+-- element), or `a.x`.
+abbrev pub two_kind : Bool → Head → Expr → Expr → ℕ
+two_kind p h l v = cond (same_head h (HeadToken Eq)) (cond (lhs_sig l && not p) 1 (field_kind p l v))
+  (cond (same_head h (HeadToken Dot) && is_qsym v) 0 (cond p 3 1))
+
+abbrev pub elem_kind : Bool → Expr → ℕ
+elem_kind p (e_sym x sp) = 0
+elem_kind p (e_app (e_app (e_head h sp) l) v) = two_kind p h l v
+elem_kind p (e_app (e_app e_kw l) v) = cond p (field_kind p l v) 1
+elem_kind p (e_app (e_head h sp) x) = cond (same_head h Splat) 3 (cond p 3 1)
+elem_kind p other = cond p 3 1
+
+abbrev pub nt_kind : Bool → Expr → ℕ
+nt_kind p e = cond (is_pair e) 3 (elem_kind p e)
+
+abbrev pub sym_name : Expr → List ℕ
+sym_name (e_sym x sp) = x
+sym_name other = []
+
+abbrev pub qsym_name : Expr → List ℕ
+qsym_name (e_quoted (e_sym x sp)) = x
+qsym_name other = []
+
+-- A field's name: a name's own, `x = v`'s `x`, `a.x`'s `x`.
+abbrev pub nt_name : Expr → List ℕ
+nt_name (e_sym x sp) = x
+nt_name (e_app (e_app (e_head h sp) l) v) = cond (same_head h (HeadToken Dot)) (qsym_name v) (sym_name l)
+nt_name (e_app (e_app e_kw l) v) = sym_name l
+nt_name other = []
+
+-- A field's value: `x = v`'s `v`; a name or a property itself.
+abbrev pub nt_value : Expr → Expr
+nt_value (e_app (e_app (e_head h sp) l) v) = cond (same_head h (HeadToken Dot)) (e_app (e_app (e_head h sp) l) v) v
+nt_value (e_app (e_app e_kw l) v) = v
+nt_value other = other
+
+-- The first of JuliaLowering's errors in its loop over the elements, `seen` the names of the fields before
+-- them: a repeated name (0), an invalid element (1), an invalid field name (2). A refused element has
+-- none, and the loop goes on, as Julia's goes on past a splat or a pair.
+abbrev pub nt_err : Bool → List (List ℕ) → List Expr → Option ℕ
+nt_err p seen [] = none
+nt_err p seen (x ∷ xs) = cond (eqb (nt_kind p x) 0)
+  (cond (mem (nt_name x) seen) (some 0) (nt_err p (seen ++ (nt_name x ∷ [])) xs))
+  (cond (eqb (nt_kind p x) 3) (nt_err p seen xs) (some (nt_kind p x)))
+
+abbrev pub all_fields : Bool → List Expr → Bool
+all_fields p [] = true
+all_fields p (x ∷ xs) = eqb (nt_kind p x) 0 && all_fields p xs
+
+-- A field's name, quoted, and its value, desugared.
+abbrev pub nt_q : Expr → Core
+nt_q x = quoted (nt_name x)
+
+abbrev pub nt_v : (Expr → Core) → Expr → Core
+nt_v d x = d (nt_value x)
+
+-- The fields' named tuple: `Core.NamedTuple{(:a, …)}`, bound first, called on `Core.tuple(v, …)`.
+abbrev pub nt_built : (Expr → Core) → List Expr → Core
+nt_built d xs = ssa_let (bytes "#callee")
+  (capply (head Curly) (core_ref (bytes "NamedTuple") ∷ capply tuple_call (map nt_q xs) ∷ []))
+  (capply (head Call) (ssa_ref (bytes "#callee") ∷ capply tuple_call (map (nt_v d) xs) ∷ []))
+
+-- A named tuple of the elements: JuliaLowering's first error, or the fields' named tuple, or `bad` when an
+-- element is refused.
+abbrev pub nt_of : (Expr → Core) → Bool → List Expr → Core
+nt_of d p xs = elim (nt_err p [] xs) [ | some k ↦ syntax_err k | none ↦ cond (all_fields p xs) (nt_built d xs) bad ]
+
+-- The entries of `(; …)`: a tuple whose one element is a `parameters` block.
+abbrev pub lone_params : List Expr → Option (List Expr)
+lone_params (x ∷ []) = cond (doc_root Parameters x) (some (spine x).1) none
+lone_params other = none
+
+abbrev pub any_params : List Expr → Bool
+any_params [] = false
+any_params (x ∷ xs) = doc_root Parameters x || any_params xs
+
+-- A tuple: `(; …)`, a named tuple (`(;)` refused); a `parameters` block among other elements, validation's
+-- error, refused; with an assignment among its elements, a named tuple (#2044); with a splatted element,
+-- `Core.tuple`'s splatted call; else the tuple as it is.
 abbrev pub tuple_of : (Expr → Core) → Head → List Expr → Core
-tuple_of d h args = cond (any_splat args) (splat_call d Call (core_ref (bytes "tuple")) args) (generic d h args)
+tuple_of d h args = elim (lone_params args) [
+  | some es ↦ cond (eqb (length es) 0) bad (nt_of d true es)
+  | none ↦ cond (any_params args) bad (cond (any_assign args) (nt_of d false args)
+      (cond (any_splat args) (splat_call d Call (core_ref (bytes "tuple")) args) (generic d h args)))
+]
 
 -- ---- Foreign calls (#2083)
 --
@@ -1682,18 +1911,6 @@ abbrev pub fn_long : Expr → Bool
 fn_long (e_app (e_app (e_head g sp) s) b) = same_head g (HeadToken KwFunction)
 fn_long other = false
 
--- A short definition's left side (`is_short_function_def`): a call, under `where`s and return types.
-abbrev pub lhs_sig : Expr → Bool
-lhs_sig (e_app (e_head g sp) x) =
-  same_head g Call || ((same_head g (HeadToken KwWhere) || same_head g (HeadToken ColonColon)) && lhs_sig x)
-lhs_sig (e_app f a) = lhs_sig f
-lhs_sig other = false
-
--- `f(x) = …`.
-abbrev pub fn_short : Expr → Bool
-fn_short (e_app (e_app (e_head g sp) l) r) = same_head g (HeadToken Eq) && lhs_sig l
-fn_short other = false
-
 -- A function's definition, long, short or anonymous, as Julia's `is_function_def` reads it under macro
 -- calls (`unwrap_macrocalls`: a macro call's last argument).
 abbrev pub fn_def : Expr → Bool
@@ -1795,8 +2012,13 @@ annot_kind t xs =
 -- before `Docs` replaces it (`boot.jl`): a definition runs and gives its value, which is also what
 -- Julia's `Docs.docm` gives back for it; a name, a signature or a tuple of them documents nothing
 -- and gives `nothing` (in Julia with `Docs` loaded, a `Docs.Binding`, which Verne has no value for).
--- Not yet: an interpolated docstring, whose parts Julia evaluates, and what Julia can't document
--- (`"…" 1`, Julia's error), which stay the macro call that no evaluator runs.
+-- An interpolated docstring (#2133) runs its parts too, as Julia's `Docs.docm` and `CoreDocs.docm` do
+-- (`lazy_iterpolate` makes the string `Core.svec(parts...)`): the definition, then each part in order, their
+-- values dropped, then the definition's value again (`objectdoc`'s `val`); for a name or a signature, the
+-- parts, then `nothing`. A part that throws leaves the definition made. Not yet: an interpolated docstring on
+-- a module, whose parts `Docs` evaluates inside the module after its body (and `CoreDocs`, while Base
+-- loads, before it); and what Julia can't document (`"…" 1`, Julia's error). Those stay the macro call
+-- that no evaluator runs.
 
 -- Whether a macro's name is `@doc`: the parser's `Core.@doc`, or `@doc` written.
 abbrev pub doc_macro : Expr → Bool
@@ -1804,10 +2026,21 @@ doc_macro (e_global m t sp) = same m (bytes "Core") && same t (bytes "@doc")
 doc_macro (e_sym t sp) = same t (bytes "@doc")
 doc_macro other = false
 
--- Whether a docstring is a string literal, with no interpolation.
-abbrev pub doc_text : Expr → Bool
-doc_text (e_lit (l_str s) sp) = true
-doc_text other = false
+-- An interpolated string's parts, given its spine (#2133): a `string` node's arguments, in order.
+abbrev pub str_parts : Expr → List Expr → Option (List Expr)
+str_parts (e_head g sp) args = cond (same_head g StringLit) (some args) none
+str_parts other args = none
+
+-- `doc_parts`, the latest first, as code finds them (`ast.spine`'s arguments reversed).
+abbrev pub rev_parts : Option (List Expr) → Option (List Expr)
+rev_parts (some r) = some (reverse r)
+rev_parts none = none
+
+-- A docstring's parts, which Julia evaluates (#2133): none for a string literal; an interpolated string's
+-- (`str_parts`); and for any other text, not a docstring that lowering supports.
+abbrev pub doc_parts : Expr → Option (List Expr)
+doc_parts (e_lit (l_str s) sp) = some []
+doc_parts other = str_parts (spine other).0 (spine other).1
 
 -- A name as Core's `isbasicdoc` reads it: a name, a quoted name (`:f`), or a dotted path (`Base.f`).
 abbrev pub doc_name : Expr → Bool
@@ -1896,11 +2129,41 @@ doc_fn_def other = false
 abbrev pub doc_defines : Expr → Bool
 doc_defines x = doc_kw x || doc_eq x || (doc_root Macrocall x && doc_fn_def x)
 
--- A macro call's documented expression, when it is a docstring that lowering supports: `@doc`, a string
--- literal, and an expression documented alone or a definition.
-abbrev pub doc_target : List Expr → Option Expr
-doc_target (m ∷ s ∷ x ∷ []) = cond (doc_macro m && doc_text s && (doc_only x || doc_defines x)) (some x) none
+-- Whether a documented expression is a module (`module` or `baremodule`), whose interpolated docstring isn't
+-- lowered yet (#2133).
+abbrev pub doc_module : Expr → Bool
+doc_module x = doc_root (HeadToken KwModule) x || doc_root (HeadToken KwBaremodule) x
+
+-- The documented expression and the docstring's parts, given its text's (`doc_parts`) and whether `@doc`
+-- documents `x` (`doc_only` or `doc_defines`).
+abbrev pub doc_with : Option (List Expr) → Expr → Bool → Option (List Expr × Expr)
+doc_with (some ps) x good = cond good (some (ps, x)) none
+doc_with none x good = none
+
+-- A macro call's docstring parts and documented expression, when it is a docstring that lowering supports:
+-- `@doc`, a string literal or an interpolated string (`doc_parts`), and an expression documented alone or a
+-- definition.
+abbrev pub doc_target : List Expr → Option (List Expr × Expr)
+doc_target (m ∷ s ∷ x ∷ []) = doc_with (doc_parts s) x (doc_macro m && (doc_only x || doc_defines x))
 doc_target other = none
+
+-- The name a documented definition's value is held by while its docstring's parts run (#2133), as `const_ssa`.
+abbrev pub doc_ssa : List ℕ
+doc_ssa = bytes "#doc"
+
+-- Each of a docstring's parts in order, their values dropped, then `last` (#2133).
+abbrev pub doc_seq : List Core → Core → Core
+doc_seq [] last = last
+doc_seq (p ∷ ps) last = seq p (doc_seq ps last)
+
+-- A docstring lowered, given its parts desugared and the documented expression: with no parts (a string
+-- literal), the expression kept (a definition) or `nothing` (a name or a signature), as #2076 has it; with
+-- parts, the definition, then the parts, then its value; or the parts, then `nothing`. On a module, refused
+-- (`bad`), where a literal's is the module block that the statement refuses.
+abbrev pub doc_of : (Expr → Core) → List Core → Expr → Core
+doc_of d [] x = cond (doc_only x) (lit l_nothing) (d x)
+doc_of d (p ∷ ps) x = cond (doc_module x) bad (cond (doc_only x) (doc_seq (p ∷ ps) (lit l_nothing))
+  (ssa_let doc_ssa (d x) (doc_seq (p ∷ ps) (ssa_ref doc_ssa))))
 
 -- An annotation macro's call, by `annot_kind` (#2077): kept, `nothing`, its last argument, `false` or `true`.
 abbrev pub by_annot : (Expr → Core) → Head → List Expr → List Expr → ℕ → Core
@@ -1977,10 +2240,10 @@ in_module m_base e = in_base e
 in_module other e = e
 
 -- A macro call: a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
--- the text dropped; an annotation macro (`annot_of`, #2077) or `@ccall` (`ccall_macro_of`, #2083); any other, the head over its arguments,
+-- the text dropped and its interpolated parts run (`doc_of`, #2133); an annotation macro (`annot_of`, #2077) or `@ccall` (`ccall_macro_of`, #2083); any other, the head over its arguments,
 -- which no evaluator runs.
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
-macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) (lit l_nothing) (d x) | none ↦ annot_of d h args ]
+macrocall_of d h args = elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ]
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, `const x = v` (#1867), implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
@@ -2460,8 +2723,9 @@ by_head d h sp args =
                         (cond (same_head h (HeadToken KwModule)) module_block
                           (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args)
                             (cond (same_head h (HeadToken KwDo)) (do_of d args)
+                            (cond (same_head h (HeadToken KwTry)) (try_of d args)
                             (cond (same_head h Macrocall) (macrocall_of d h args)
-                            (cond (same_head h Tuple) (tuple_of d h args) (generic d h args))))))))))))))))))))))))
+                            (cond (same_head h Tuple) (tuple_of d h args) (other_of d h args)))))))))))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
 abbrev pub name_getter : Core → Option (List ℕ × List ℕ)

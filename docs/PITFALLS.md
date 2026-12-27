@@ -217,7 +217,7 @@ belongs to.
 - **`prove_*!` sees through a macro, not a function** (#1714, #1718): a test helper `fn` with no
   `ensures` leaves its result unknown to a proof, so prove-up gives the claim back. Build the
   values and read the results with `macro_rules!` helpers (treeform's `leaf!`, `why!`; utf8's `first!`).
-  The verne skill's Tests section says the same.
+  The verne skill's `references/tests.md` says the same.
 - **On literals, the default tactic computes Bools and enums, but compares only short byte lists**
   (#1714): treeform's `well_formed` on literal trees and `read`'s `Reason` prove, and so does `write` of
   `x::K`, but not of `x::Identifie`. A claim near that edge can stop proving when the other claims in
@@ -404,8 +404,17 @@ a sibling layer, so the rule is what to do before handing off.
   `bun tools/typescript/src/builtins_table.ts` and take its outputs, never either side's. Test an
   operation with its generated `ops::is_<key>(o)` (spec `ops.is_<key>`, `ops.OP_<KEY>`), never
   `o == N`: a number, even a named constant, ends up in the goal's name (`if-o-eq36`), and the
-  predicate's goal is `if-is_colon` (#1766). `builtins.rt`'s `call` chain still has numbers until
-  #1766's last layer.
+  predicate's goal is `if-is_colon` (#1766). An order test takes the constants,
+  `(ops::OP_FIRST <= o) & (o <= ops::OP_FIRSTINDEX)`, whose goal is named after `o` alone. `presubmit
+  --static` runs `bun tools/typescript/src/ops_keys.ts --check`; after a rebase over #1766, `--write`
+  rewrites a branch's numbers and its proofs' `if-o-eqN` names by key.
+- **The spec's `op_of` is shut, so that the table's size never reaches a goal** (#2762). While it was an
+  `abbrev`, every goal about `op_of name` let the default tactic unfold the whole table, and each new row
+  made those goals dearer, until #2760's 18 rows pushed `sub_index` and `main_read` past the tactic. Now
+  `op_of name` is one unknown: reason from `known.op_of-o.ensures.value` and the `is_KEY` tests. To
+  compute it at a name written out, write `unfolding op_of` and import it from `Rattle.eval.specs.Ops`,
+  where it is declared (`Builtins`' `pub from` passes on a name that can't be unfolded), as
+  `proofs/Table.antt` and the generated `TableSound.antt` do.
 - **A change to a driver's wire format lands alone, first.** The `types` driver moved from hex text to
   bytes while three sibling layers added ops in the old format; the driver, `types.jl` and three
   generators each needed a repair in the batch (#1664).

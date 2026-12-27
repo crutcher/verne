@@ -41,7 +41,7 @@ from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, const_ssa, gtype_ssa
 from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.lower.specs.Desugar use FCallee, f_call, f_global
-from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global
+from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global, l_pop_exception, l_leave
 from Rattle.lower.specs.Scopes use Res
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -555,23 +555,39 @@ while_node-ok go ih c cc (k ∷ body ∷ []) b g =
   let rk = go c k (lw.place top.0 ex.1) in
   let hk = ih c cc k (lw.place top.0 ex.1) (place-good top.0 ex.1 g) in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (top.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c; tries = lw.Ctx.tries c; mark = length (lw.Ctx.tries c) } in
   let b0 = lw.emit_ (l_gotoifnot rk.0 ex.0) rk.1 in
   let rb = go inner body b0 in
   let hb = ih inner (cc.0, cc.1, cc.2) body b0 (emit-good (l_gotoifnot rk.0 ex.0) rk.1 hk.0 hk.1) in
   (refl, place-good ex.0 (lw.emit_ (l_goto top.0) rb.1) (emit-good (l_goto top.0) rb.1 refl hb.1))
 while_node-ok go ih c cc other b g = unsupported-ok b g
 
-pub jump-on : (ic : Bool) (b : lw.Build) (o : List (ℕ × ℕ)) → Good b
-    → Ok (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) b) ])
-jump-on ic b [] g = unsupported-ok b g
-jump-on ic b (l ∷ ls) g = (refl, emit-good (l_goto (cond ic l.0 l.1)) b refl g)
+-- Leaving `try` blocks (#2091): `leave` and `pop_exception` aren't among the statements `l_ok` checks.
+pub pop_to-good : (o : Option LOperand) (b : lw.Build) → Good b → Good (lw.pop_to o b)
+pop_to-good none b g = g
+pop_to-good (some h) b g = emit-good (l_pop_exception h) b refl g
+
+pub leave_all-good : (hs : List LOperand) (b : lw.Build) → Good b → Good (lw.leave_all hs b)
+leave_all-good [] b g = g
+leave_all-good (h ∷ hs) b g = emit-good (l_leave (h ∷ hs)) b refl g
+
+pub exit_blocks-good : (ts : List (Bool × LOperand)) (b : lw.Build) → Good b → Good (lw.exit_blocks ts b)
+exit_blocks-good ts b g = leave_all-good (lw.handlers_of ts) (lw.pop_to (lw.outer_catch ts) b) (pop_to-good (lw.outer_catch ts) b g)
+
+pub exit_all-good : (c : lw.Ctx) (b : lw.Build) → Good b → Good (lw.exit_all c b)
+exit_all-good c b g =
+  pop_to-good (lw.outer_catch (lw.Ctx.tries c)) (lw.leave_all (lw.handlers_of (lw.Ctx.tries c)) b) (leave_all-good (lw.handlers_of (lw.Ctx.tries c)) b g)
+
+pub jump-on : (ic : Bool) (b : lw.Build) (ts : List (Bool × LOperand)) (o : List (ℕ × ℕ)) → Good b
+    → Ok (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) (lw.exit_blocks ts b)) ])
+jump-on ic b ts [] g = unsupported-ok b g
+jump-on ic b ts (l ∷ ls) g = (refl, emit-good (l_goto (cond ic l.0 l.1)) (lw.exit_blocks ts b) refl (exit_blocks-good ts b g))
 
 pub return_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
     → Code (lw.return_node go c args)
-return_node-ok go ih c cc [] b g = (refl, emit-good (l_ret lw.nothing_op) b refl g)
+return_node-ok go ih c cc [] b g = (refl, emit-good (l_ret lw.nothing_op) (lw.exit_all c b) refl (exit_all-good c b g))
 return_node-ok go ih c cc (x ∷ xs) b g =
-  let hr = ih c cc x b g in (refl, emit-good (l_ret (go c x b).0) (go c x b).1 hr.0 hr.1)
+  let hr = ih c cc x b g in (refl, emit-good (l_ret (go c x b).0) (lw.exit_all c (go c x b).1) hr.0 (exit_all-good c (go c x b).1 hr.1))
 
 pub node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (h : Head) (args : List Res)
     → Code (lw.node go c h args)
@@ -583,8 +599,8 @@ node-ok go ih c cc h args b g =
   cond-of Ok (same_head h Comparison) _ _ (chain_node-ok go ih c cc args b g) (
   cond-of Ok (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) _ _ (if_node-ok go ih c cc args b g) (
   cond-of Ok (same_head h (HeadToken KwWhile)) _ _ (while_node-ok go ih c cc args b g) (
-  cond-of Ok (same_head h (HeadToken KwBreak)) _ _ (jump-on false b (lw.Ctx.loops c) g) (
-  cond-of Ok (same_head h (HeadToken KwContinue)) _ _ (jump-on true b (lw.Ctx.loops c) g) (
+  cond-of Ok (same_head h (HeadToken KwBreak)) _ _ (jump-on false b (lw.loop_tries c) (lw.Ctx.loops c) g) (
+  cond-of Ok (same_head h (HeadToken KwContinue)) _ _ (jump-on true b (lw.loop_tries c) (lw.Ctx.loops c) g) (
   cond-of Ok (same_head h (HeadToken KwReturn)) _ _ (return_node-ok go ih c cc args b g) (
   cond-of Ok (same_head h Tuple) _ _ (tuple_node-ok go ih c cc args b g) (
   cond-of Ok (same_head h Ref) _ _ (ref_node-ok go ih c cc args b g) (
@@ -693,7 +709,7 @@ for_node-ok go ih c cc later it body b g =
   let st = lw.field_op n.0 2 ee.1 in
   let hst = field_op-ok n.0 2 ee.1 refl he.1 in
   let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (cont.0, lw.break_of later c ex.0) ∷ lw.Ctx.loops c; elem = ee.0;
-    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c } in
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c; statics = lw.Ctx.statics c; tries = lw.Ctx.tries c; mark = length (lw.Ctx.tries c) } in
   let rb = go inner body st.1 in
   let hb = ih inner (refl, cc.1, cc.2) body st.1 hst.1 in
   let s1 = lw.call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (lw.place cont.0 rb.1) in
@@ -1035,7 +1051,7 @@ cmp-args (suc n) c cc other b g = unsupported-ok b g
 -- A top-level statement's or a method body's build: its code, and the return of its value.
 pub lower_build-good : (names : List (List ℕ)) (k : ℕ) (t : Bool) (r : Res) → Good (lw.lower_build names k t r)
 lower_build-good names k t r =
-  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = [] } in
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = []; tries = []; mark = 0 } in
   let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
   let h = cmp-args lw.fuel c0 (refl, refl, refl) r (lw.empty_at k) refl in
   emit-good (l_ret res.0) res.1 h.0 h.1

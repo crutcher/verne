@@ -79,14 +79,19 @@ pub struct Ctx {
     pub toplevel: bool,
     /// The static parameters whose `TypeVar`s are bound so far, in `where` order (#1519).
     pub statics: Vec<Vec<u8>>,
+    /// The `try` blocks the code is in (#2091), the innermost first: `(false, h)` in the body of the handler
+    /// whose `enter` is `h`, `(true, h)` in its `catch` block.
+    pub tries: Vec<(bool, LOperand)>,
+    /// How many of `tries` the innermost loop is in.
+    pub mark: usize,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
     ghost Ctx = {
-        λ slots loops elem target pos count ssa toplevel statics.
+        λ slots loops elem target pos count ssa toplevel statics tries mark.
             record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa; toplevel = toplevel;
-                     statics = statics }
+                     statics = statics; tries = tries; mark = mark }
     };
 }
 
@@ -809,7 +814,7 @@ fn indices(n: u64, c: &Ctx, t: &LOperand, k: u64, m: u64, rev: Vec<Res>, b: &mut
 {
     let mut rest = rev;
     if let Some(i) = rest.pop() {
-        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics) };
+        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark };
         let v = cmp(n, &at, i, b);
         out.push(v);
         indices(n, c, t, k.saturating_add(1), m, rest, b, out);
@@ -880,7 +885,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     } else {
         ex
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics) };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len() };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -1189,6 +1194,86 @@ fn copy_ssa(ssa: &[(Vec<u8>, LOperand)]) -> Vec<(Vec<u8>, LOperand)>
     out
 }
 
+/// The `try` blocks, copied.
+fn copy_tries(ts: &[(bool, LOperand)]) -> Vec<(bool, LOperand)>
+    ensures { result ≡ ts.now }
+{
+    let mut out: Vec<(bool, LOperand)> = Vec::new();
+    for t in ts {
+        out.push((t.0, dup(&t.1)));
+    }
+    out
+}
+
+/// The handlers' `enter`s among `try` blocks, innermost first (`lw.handlers_of`, #2091).
+fn handlers_of(ts: &[(bool, LOperand)]) -> Vec<LOperand>
+    ensures { result ≡ lw.handlers_of ts.now }
+{
+    let mut out: Vec<LOperand> = Vec::new();
+    for t in ts {
+        if !t.0 {
+            out.push(dup(&t.1));
+        }
+    }
+    out
+}
+
+/// The `enter` of the outermost `catch` block among `try` blocks, if any (`lw.outer_catch`).
+fn outer_catch(ts: &[(bool, LOperand)]) -> Option<LOperand>
+    ensures { result ≡ lw.outer_catch ts.now }
+{
+    let mut out: Option<LOperand> = None;
+    for t in ts {
+        if t.0 {
+            out = Some(dup(&t.1));
+        }
+    }
+    out
+}
+
+/// `pop_exception h`, if there is an `h` (`lw.pop_to`).
+fn pop_to(h: Option<LOperand>, b: &mut Build)
+    ensures { b.new ≡ lw.pop_to h b.old }
+{
+    match h {
+        Some(h) => emit_(LStmt::PopException(h), b),
+        None => {}
+    }
+}
+
+/// One `leave` of handlers, if any (`lw.leave_all`).
+fn leave_all(hs: Vec<LOperand>, b: &mut Build)
+    ensures { b.new ≡ lw.leave_all hs b.old }
+{
+    if hs.len() > 0 {
+        emit_(LStmt::Leave(hs), b);
+    }
+}
+
+/// Out of `try` blocks by a jump: `pop_exception`, then one `leave` (`lw.exit_blocks`).
+fn exit_blocks(ts: &[(bool, LOperand)], b: &mut Build)
+    ensures { b.new ≡ lw.exit_blocks ts.now b.old }
+{
+    pop_to(outer_catch(ts), b);
+    leave_all(handlers_of(ts), b);
+}
+
+/// Out of every `try` block by a `return`: one `leave`, then `pop_exception` (`lw.exit_all`).
+pub fn exit_all(c: &Ctx, b: &mut Build)
+    ensures { b.new ≡ lw.exit_all c.now b.old }
+{
+    leave_all(handlers_of(&c.tries), b);
+    pop_to(outer_catch(&c.tries), b);
+}
+
+/// The `try` blocks inside the innermost loop (`lw.loop_tries`).
+fn loop_tries(c: &Ctx) -> &[(bool, LOperand)]
+    ensures { result.now ≡ lw.loop_tries c.now }
+{
+    let k = c.tries.len() - c.mark.min(c.tries.len());
+    &c.tries[..k]
+}
+
 /// The operand bound to a name, the innermost binding's (`lw.ssa_op`, #1235).
 fn ssa_op(x: &[u8], ssa: &[(Vec<u8>, LOperand)]) -> Option<LOperand>
     ensures { result ≡ lw.ssa_op x.now ssa.now }
@@ -1210,7 +1295,7 @@ fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
     for p in &c.ssa {
         ssa.push((copy(&p.0), dup(&p.1)));
     }
-    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics) }
+    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark }
 }
 
 /// A loop's labels before the enclosing ones.
@@ -1250,6 +1335,8 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         ssa: copy_ssa(&c.ssa),
         toplevel: c.toplevel,
         statics: crate::reval::copy_names(&c.statics),
+        tries: copy_tries(&c.tries),
+        mark: c.tries.len(),
     };
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
@@ -1259,7 +1346,7 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
 }
 
 /// `break` and `continue` (`lw.jump_node`).
-fn jump_node(is_continue: bool, c: &Ctx, b: &mut Build) -> LOperand
+pub fn jump_node(is_continue: bool, c: &Ctx, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.jump_node is_continue c.now b.old).0 }
     ensures { b.new ≡ (lw.jump_node is_continue c.now b.old).1 }
 {
@@ -1267,6 +1354,7 @@ fn jump_node(is_continue: bool, c: &Ctx, b: &mut Build) -> LOperand
         return unsupported(b);
     }
     let (t, x) = c.loops[0];
+    exit_blocks(loop_tries(c), b);
     emit_(LStmt::Goto(if is_continue { t } else { x }), b);
     LOperand::Literal(Value::Nothing)
 }
@@ -1278,9 +1366,13 @@ fn return_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
 {
     let mut rest = rev;
     match rest.pop() {
-        None => emit_(LStmt::Ret(LOperand::Literal(Value::Nothing)), b),
+        None => {
+            exit_all(c, b);
+            emit_(LStmt::Ret(LOperand::Literal(Value::Nothing)), b)
+        }
         Some(x) => {
             let v = cmp(n, c, x, b);
+            exit_all(c, b);
             emit_(LStmt::Ret(v), b);
         }
     }
@@ -1803,6 +1895,8 @@ fn copy_ctx(c: &Ctx) -> Ctx
         ssa: copy_ssa(&c.ssa),
         toplevel: c.toplevel,
         statics: crate::reval::copy_names(&c.statics),
+        tries: copy_tries(&c.tries),
+        mark: c.mark,
     }
 }
 
@@ -2456,6 +2550,8 @@ fn lower_build(names: &[Vec<u8>], k: usize, top: bool, r: Res) -> Build
         ssa: Vec::new(),
         toplevel: top,
         statics: Vec::new(),
+        tries: Vec::new(),
+        mark: 0,
     };
     let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new() };
     let v = cmp(FUEL, &c, r, &mut b);

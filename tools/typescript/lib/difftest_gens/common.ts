@@ -1693,7 +1693,15 @@ export const DEF_RETURN_TYPES: Record<string, [string, string][]> = {
   Tuple: [["Tuple", "Tuple"], ["Any", "Tuple"]],
 };
 
-export const DOC_TEXTS = ['"Doc."', '"Adds `x`."', '"f(x)\\n\\nTwice."'];
+// A docstring's texts (#2076). The last interpolates a call that prints (#2133): Julia runs it after the
+// definition it documents, or alone before a name or a signature.
+export const DOC_TEXTS = ['"Doc."', '"Adds `x`."', '"f(x)\\n\\nTwice."', '"Doc $(print(0))."'];
+
+/** A docstring's text from `DOC_TEXTS`, as a `string` node's children: its text, or the parts around `print(0)`. */
+export function docParts(text: string): Tree[] {
+  if (!text.includes("$")) return [atom(text)];
+  return [atom('"Doc "'), template("(call print 0)").fill(null, {}), atom('"."')];
+}
 
 /** Python's `list(zip(a, b))`. */
 const zip = <A, B>(a: readonly A[], b: readonly B[]): [A, B][] => a.slice(0, Math.min(a.length, b.length)).map((x, i) => [x, b[i] as B]);
@@ -1953,7 +1961,7 @@ export function genDefRunProgram(c: Choices): bigint {
       // `@boundscheck` expands to an `if` around the definition, which Julia's `Docs` can't document.
       documentable = !macro.includes("boundscheck");
     }
-    if ((k & 3n) === 3n && documentable) tree = T("(doc (string ?s) ?d)").fill(null, { s: atom(choose(c, DOC_TEXTS)), d: tree });
+    if ((k & 3n) === 3n && documentable) tree = T("(doc (string ?s...) ?d)").fill(null, { s: docParts(choose(c, DOC_TEXTS)), d: tree });
     return tree;
   };
 
@@ -1967,7 +1975,7 @@ export function genDefRunProgram(c: Choices): bigint {
   if (c.draw(7) === 7n) {
     const [f, takes] = choose(c, able(null));
     const alone = c.draw(1) !== 0n ? atom(f) : T("(call ?f ?x...)").fill(null, { f: atom(f), x: ["a", "b", "c"].slice(0, takes.length).map((n) => atom(n)) });
-    statements.push(T("(doc (string ?s) ?x)").fill(null, { s: atom(choose(c, DOC_TEXTS)), x: alone }));
+    statements.push(T("(doc (string ?s...) ?x)").fill(null, { s: docParts(choose(c, DOC_TEXTS)), x: alone }));
   }
   const plain = (sort: string) => value(astray(sort));
   for (let i = 1n + c.draw(2); i > 0n; i--) {

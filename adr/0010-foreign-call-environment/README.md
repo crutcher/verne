@@ -1,6 +1,6 @@
 # 0010: Foreign calls resolve through eval's environment binding, each bound entry under a formal contract
 
-- **Status:** Accepted, 2026-12-26. Its cases 0001 to 0005 (the maintainer's decision on #2479, the
+- **Status:** Accepted, 2026-12-26. Its cases 0001 to 0006 (the maintainer's decisions on #2479, the
   same day) amend decisions 1, 2 and 4: read them with it.
 - **Decided by:** the maintainer, on #2473: "This is every bit as much a semantic boundary as the pseudo
   main. This should be modeled as an env binding; as this is the seam retargetting and embedding uses
@@ -59,9 +59,12 @@ session's `Teller` (`crates/verne/cli/src/session.rt`), and the binary's host pe
 ### 1. The binding: one environment, given to eval, with a second operation
 
 - **The environment binding eval already takes gains an operation for foreign calls.** A trait
-  `Foreign` stands beside `Observer`, and eval's roots that take `obs: &mut O` (`O: Observer`) take
-  one value `env: &mut E` with `E: Observer + Foreign`. A host supplies one object for both, and both
-  evaluators thread it as they thread `Observer` now.
+  `Foreign` stands beside `Observer`, and eval's roots that take `obs: &mut O` (`O: Observer`) also
+  take `env: &mut F` (`F: Foreign`): two parameters, not one `E: Observer + Foreign` (the maintainer,
+  #2479, 2026-12-26). The two traits have no laws relating one's operation to the other's state, so
+  with one object eval could not show that hearing an event leaves the binding's state alone, or that a
+  call leaves what was heard. A host with one object for both passes two borrows of its parts. Both
+  evaluators thread `env` as they thread `obs` (case 0006).
 - **No entry's name appears in eval.** Eval knows the statement forms (`ir`'s foreign call and foreign
   global), not what any entry means. Its step for a foreign call:
   1. evaluates the operands, as for any call (Base's `cconvert` and `unsafe_convert` already ran as
@@ -222,5 +225,6 @@ The four options of #2473:
 | [0003](0003-binding-state.md) | A binding's model is `answer : S → Request → Reply × S`, its state private | 2 |
 | [0004](0004-allocation.md) | Allocation is a far-side request; C's writes come back in the reply (the frame rule) | 2 |
 | [0005](0005-equivalence.md) | Equivalence of runs: the same interaction under every binding, up to handles | 2 |
+| [0006](0006-halt-or-run.md) | A foreign call halts or runs; the recursion calls the binding in place, the machine through a request record | 1; case 0002 |
 
 Still to come, each a case here: the pointer model, the I/O treatment, and the form of `Reenter`.

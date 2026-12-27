@@ -103,6 +103,11 @@ pub enum Error {
     /// A form only the top level allows (#2353, `sc.top_only`): in a function (`true`), or elsewhere below
     /// the top (`false`, a `module` block).
     TopOnly(bool),
+    /// `break name` or `continue name` (`true`, #962, `sc.bad_label`), and whether a loop encloses it.
+    BadLabel(bool, bool, Vec<u8>),
+    /// A syntax error JuliaLowering's desugaring finds, by its code (#2044, `sc.syntax_code`): a named
+    /// tuple's repeated field name (0), invalid element (1) or invalid field name (2).
+    Syntax(u8),
 }
 
 impl Model for Error {
@@ -123,6 +128,8 @@ impl Model for Error {
     ghost DestructuredArg = { sc.destructured_arg };
     ghost ArgDecl = { sc.arg_decl };
     ghost TopOnly = { sc.top_only };
+    ghost BadLabel = { sc.bad_label };
+    ghost Syntax = { sc.syntax_code };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -1126,6 +1133,7 @@ fn jl_first(c: &Core) -> Option<Error>
         Core::KwRepeat => Some(Error::RepeatedKw),
         Core::FfiErr(k) => Some(Error::ForeignSyntax(*k)),
         Core::ModuleBlock => Some(Error::TopOnly(false)),
+        Core::SyntaxErr(k) => Some(Error::Syntax(*k)),
         Core::Method(_, _, p) => jl_first(&p.1),
         Core::Lambda(_, _, p) => jl_first(&p.1),
         _ => None,
@@ -1279,8 +1287,18 @@ fn valid_first(in_fn: bool, c: &Core) -> Option<Error>
         Core::ModuleBlock => top_only_in(in_fn),
         Core::StructDecl(_, _, _, _, _, _, _) => top_only_in(in_fn),
         Core::TypeDecl(_, _) => top_only_in(in_fn),
+        Core::Head(g) => if top_form(*g) { top_only_in(in_fn) } else { None },
         _ => None,
     }
+}
+
+/// Whether a head is a form only the top level runs (`sc.top_form`, #2354): `export`, `public`, `using` and
+/// `import`.
+fn top_form(g: Head) -> bool
+    ensures { result ≡ sc.top_form g }
+{
+    same_head(g, Head::Token(lexer::token::Kind::KwExport)) || same_head(g, Head::Token(lexer::token::Kind::KwPublic))
+        || same_head(g, Head::Token(lexer::token::Kind::KwUsing)) || same_head(g, Head::Token(lexer::token::Kind::KwImport))
 }
 
 /// A form only the top level allows, found in a function's body or not (`sc.valid_first`'s, #2353).
@@ -1310,7 +1328,55 @@ fn first_err(c: &Core) -> Option<Error>
     }
     match valid_first(false, c) {
         Some(e) => Some(e),
-        None => jl_first(c),
+        None => match jl_first(c) {
+            Some(e) => Some(e),
+            None => label_first(false, c),
+        },
+    }
+}
+
+/// Whether an application's function is a `while`'s head and condition (`sc.heads_while`, #962).
+fn heads_while(f: &Core) -> bool
+    ensures { result ≡ sc.heads_while f.now }
+{
+    match f {
+        Core::App(p) => match &p.0 {
+            Core::Head(h) => same_head(*h, Head::Token(lexer::token::Kind::KwWhile)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The first named jump in a tree, and whether a loop encloses it (`sc.label_first`, #962).
+fn label_first(in_loop: bool, c: &Core) -> Option<Error>
+    ensures { result ≡ sc.label_first in_loop c.now }
+{
+    match c {
+        Core::App(p) => label_or_else(label_first(in_loop, &p.0), in_loop | heads_while(&p.0), &p.1),
+        Core::Assign(_, _, v) => label_first(in_loop, v),
+        Core::TypedDecl(_, t) => label_first(in_loop, t),
+        Core::Scope(_, b) => label_first(in_loop, b),
+        Core::LetIn(_, _, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
+        Core::LoopFor(_, p) => label_or_else(label_first(in_loop, &p.0), true, &p.1),
+        Core::Seq(p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
+        Core::SsaLet(_, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
+        Core::Where(_, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
+        Core::Destructure(p, _) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
+        Core::Method(_, _, p) => label_first(in_loop, &p.1),
+        Core::Lambda(_, _, p) => label_first(in_loop, &p.1),
+        Core::LabelJump(q, x) => Some(Error::BadLabel(*q, in_loop, x.clone())),
+        _ => None,
+    }
+}
+
+/// A first error found, or the next part's (`sc.or_else` of `sc.label_first`).
+fn label_or_else(a: Option<Error>, in_loop: bool, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.label_first in_loop b.now) }
+{
+    match a {
+        Some(e) => Some(e),
+        None => label_first(in_loop, b),
     }
 }
 
@@ -1454,7 +1520,9 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::TheElem => (Res::Elem, st),
         Core::KwRepeat => (Res::Bad, st),
         Core::FfiErr(_) => (Res::Bad, st),
+        Core::LabelJump(_, _) => (Res::Bad, st),
         Core::ModuleBlock => (Res::Bad, st),
+        Core::SyntaxErr(_) => (Res::Bad, st),
         Core::Invalid => (Res::Bad, st),
         Core::Bad => (Res::Bad, st),
         Core::FnDecl(f) => {

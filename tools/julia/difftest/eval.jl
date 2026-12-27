@@ -34,7 +34,7 @@ const OTHER_WIDTH = Union{UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int
 nofit(x) = x isa OTHER_WIDTH && !(typemin(Int64) <= x <= typemax(Int64))
 const SCALAR = (length, getindex, first, last, iterate, lastindex, firstindex)
 # `typemax` and its kin, and `round` and its kin, of two arguments have no method, whatever their types (#2605, #2609).
-const NOT_ARITH = (===, !==, println, print, Char, Float64, Int64, Bool, ^, typemax, typemin, floatmax, floatmin, round, trunc, floor, ceil, SCALAR...)
+const NOT_ARITH = (===, !==, println, print, throw, Char, Float64, Int64, Bool, ^, typemax, typemin, floatmax, floatmin, round, trunc, floor, ceil, SCALAR...)
 function refused_pair(f, x, y)
     any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
     (x isa Float64 || y isa Float64) && (nofit(x) || nofit(y)) && return true
@@ -58,7 +58,7 @@ end
 # collection's operation on one; any operation but the arithmetic, the comparisons and those that only read
 # one; a comparison of one argument (a function, as of other numbers); and of the arithmetic, a step with a float that isn't a comparison, `/`, a shift of a machine integer
 # by a `BigInt`, a left shift by 2^24 bits or more (rc1 runs out of memory), and a step with no number.
-const BIG_READS = (==, !=, ===, !==, println, print, tuple, typeof, isa, string, repr, getfield)
+const BIG_READS = (==, !=, ===, !==, println, print, tuple, typeof, isa, string, repr, getfield, throw)
 const BIG_ARITH = (+, -, *, div, rem, mod, fld, cld, &, |, xor, <<, >>, >>>, <, <=, >, >=, ~, /)
 const SHIFTS = (<<, >>, >>>)
 function big_step_refused(f, x, y)
@@ -197,7 +197,9 @@ function call_of(f, n, t1, v1, t2, v2, t3, v3)
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
     catch e
-        # An `ArgumentError` with its message in hex, as the driver writes it (#2341).
+        # An `ArgumentError` with its message in hex, as the driver writes it (#2341); a value `throw` threw,
+        # `Thrown:` and its `repr` in hex, its names as the oracle's module sees them, as a program's Main does (#2732).
+        f === throw && length(args) == 1 ? Symbol("Thrown:" * bytes2hex(codeunits(repr(e; context = :module => @__MODULE__)))) :
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError : e isa InexactError ? :InexactError :
             e isa DomainError ? :DomainError : e isa Base.InvalidCharError ? :InvalidCharError :
             e isa Base.CodePointError ? :CodePointError :
@@ -310,10 +312,10 @@ end
 
 # `parse(T, s)` and `tryparse(T, s)` (#2612): `T` by its index in `PARSE_TYPES` (the driver's `parse_type`),
 # `s` as `str_arg` reads it; an `ArgumentError` or an `OverflowError` with its message in hex.
-const PARSE_TYPES = [Int64, Bool, UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128]
+const PARSE_TYPES = [Int64, Bool, UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int128, UInt128, Float64]
 
 function parse_line(t, k, a)
-    T = PARSE_TYPES[min(k, 10) + 1]
+    T = PARSE_TYPES[min(k, 11) + 1]
     s = str_arg(a)
     result = try
         t == 0 ? parse(T, s) : tryparse(T, s)

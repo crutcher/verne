@@ -794,6 +794,15 @@ test("a macro only a helper's tests call comes with the test that calls it", () 
   expect(imports().get("58")?.program?.split("\n")[1]).toBe("macro same(e)");
 });
 
+test("a change through Base's properties is setup only for a test that reads that path (#2551)", () => {
+  expect(imports().get("83")?.program).not.toContain("pop!(");
+  expect(imports().get("84")?.program).toContain("pop!(Base.Experimental._hint_handlers[Core.typename(MethodError)])");
+});
+
+test("`@enum` defines its type and each instance", () => {
+  expect(imports().get("88")?.program).toContain("@enum Fruit apple orange");
+});
+
 test("`@__DIR__` in a program is the test file's directory in the exported tree", () => {
   expect(imports().get("65")?.program).toContain('include(joinpath(joinpath(@__DIR__, "../src/C/test"), "testhelpers", "Helper.jl"))');
 });
@@ -815,7 +824,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("every program of the imports f
     const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
     outs.push(`${id} ${done.exitCode} ${done.stdout.toString().split("\n")[0]}`);
   }
-  expect(outs).toEqual(["13 0 true", "16 0 true", "22 0 true", "25 0 true", "30 0 true", "34 0 true", "39 0 true", "43 0 true", "46 0 true", "55 0 true", "58 0 true", "65 0 true", "69 0 true", "71 0 true", "77 0 true", "78 0 true"]);
+  expect(outs).toEqual(["13 0 true", "16 0 true", "22 0 true", "25 0 true", "30 0 true", "34 0 true", "39 0 true", "43 0 true", "46 0 true", "55 0 true", "58 0 true", "65 0 true", "69 0 true", "71 0 true", "77 0 true", "78 0 true", "83 0 true", "84 0 true", "88 0 true"]);
 }, JULIA_MS);
 
 test.skipIf(juliaVersion() !== referenceJulia())("the program that loads a helper runs in Julia from where programs are written (needs the reference Julia)", () => {

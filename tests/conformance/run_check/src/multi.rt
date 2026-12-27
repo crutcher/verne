@@ -1,0 +1,199 @@
+//! The multi-file programs (#2355, `tests/conformance/multi`): a folder each, run as `verne main.jl`
+//! from inside it. Here the run is `cli::session`'s, stepped as the binary steps it, with a host that
+//! serves each `include` from the folder's embedded files, as the binary's host reads them from disk
+//! (`cli/verne`'s `serving`): a file that isn't there is the `SystemError` of one that doesn't exist.
+//! The folder is `/DIR` to the session, and its path is written `DIR` in what the run writes, as
+//! regenerate.sh and binary_check.ts write the real folder's. Its stdout and stderr are the expectation's
+//! `main.out` and `main.err`, by main.jl's modes (`compare`); both evaluators must give the same, byte for
+//! byte, and the status must be 1 exactly when stderr reports an error.
+
+use cli::session::{asked_file, file_reply, open, step, Effect, Supplied};
+use corpus::Checker;
+use expect::Text;
+use multi_files::FILES;
+use testfiles::find;
+
+use crate::compare::agrees_with_julia;
+use crate::roots_agree;
+
+/// The folder, to the session: its working directory.
+const FOLDER: &[u8] = b"/DIR";
+
+/// How many moves each step makes, as the binary's.
+const MOVES: u64 = 65536;
+
+/// How many steps a run may take: past them it is cut off, and reported as `ran too long`.
+const STEPS: u64 = 1 << 16;
+
+/// The folder of a program, by its main.jl's path as `FILES` names it: the path less `main.jl`, its `/`
+/// kept.
+pub fn folder_of_main(main: &[u8]) -> Vec<u8> {
+    let end: &[u8] = b"main.jl";
+    let keep = if end.len() <= main.len() { main.len() - end.len() } else { 0 };
+    main[..keep].to_vec()
+}
+
+/// The bytes of the file the session asks for, `/DIR/` then a path in the folder `folder`, if `FILES`
+/// has it.
+pub fn served(folder: &[u8], asked: &[u8]) -> Option<Vec<u8>> {
+    let at: &[u8] = b"/DIR/";
+    if !asked.starts_with(at) {
+        return None;
+    }
+    let mut path = folder.to_vec();
+    path.extend_from_slice(&asked[at.len()..]);
+    match find(FILES, &path) {
+        Some(bytes) => Some(bytes.to_vec()),
+        None => None,
+    }
+}
+
+/// `text` with each `/DIR/` written `DIR/`: the folder's path, as the expectations write it.
+pub fn undir(text: &[u8]) -> Vec<u8> {
+    let at: &[u8] = b"/DIR/";
+    let mut out: Vec<u8> = Vec::new();
+    // How many bytes of a `/DIR/` just written are still to pass over.
+    let mut skip: usize = 0;
+    for i in 0..text.len() {
+        if skip > 0 {
+            skip -= 1;
+        } else if text[i..].starts_with(at) {
+            out.extend_from_slice(b"DIR/");
+            skip = 4;
+        } else {
+            out.push(text[i]);
+        }
+    }
+    out
+}
+
+/// What a run wrote: its stdout and its stderr, with the folder written `DIR`, its exit status, and
+/// whether it ended within `STEPS` steps.
+#[derive(Drop)]
+pub struct Ran {
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+    pub code: u8,
+    pub ended: bool,
+}
+
+/// `verne main.jl` from the folder `folder` (its path in `FILES`, ending in `/`), whose main.jl is `src`, by
+/// the machine or the recursion.
+pub fn run_in(machine: bool, folder: &[u8], src: &[u8]) -> Ran {
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    args.push(b"verne".to_vec());
+    if machine {
+        args.push(b"--machine".to_vec());
+    }
+    args.push(b"main.jl".to_vec());
+    let cwd: Option<Vec<u8>> = Some(FOLDER.to_vec());
+    let tags: Vec<Vec<u8>> = Vec::new();
+    let read: Option<Vec<u8>> = Some(src.to_vec());
+    let mut out: Vec<u8> = Vec::new();
+    let mut err: Vec<u8> = Vec::new();
+    let mut code: u8 = 0;
+    let mut next = Some(open(&args, &cwd, &tags, &read));
+    for _ in 0..STEPS {
+        let Some(stage) = next.take() else {
+            break
+        };
+        let mut host = match asked_file(&stage) {
+            Some(full) => {
+                let read = served(folder, &full);
+                Supplied { reply: Some(file_reply(&full, read, 2)) }
+            }
+            None => Supplied { reply: None },
+        };
+        let (effects, rest) = step(MOVES, stage, &mut host);
+        for effect in effects {
+            match effect {
+                Effect::Write(fd, bytes) => {
+                    if fd == 1 {
+                        out.extend_from_slice(&bytes);
+                    } else {
+                        err.extend_from_slice(&bytes);
+                    }
+                }
+                Effect::Exit(c) => code = c,
+            }
+        }
+        next = rest;
+    }
+    let ended = next.is_none();
+    Ran { out: undir(&out), err: undir(&err), code, ended }
+}
+
+/// `run_in` on a stack of 1 GiB, as the binary runs a session (`cli::interpret_deep`).
+pub fn run_deep(machine: bool, folder: &[u8], src: &[u8]) -> Ran
+    total_if { 2 < this-call.lock_limit }
+{
+    let place = folder.to_vec();
+    let text = src.to_vec();
+    let (r, _) = std::thread::join_with_stack(1 << 30, move || total_if { ⊤ } {
+        run_in(machine, &place, &text)
+    }, || total_if { ⊤ } {});
+    r
+}
+
+/// Whether a stream agrees with its expectation `want` (the file at `path`), by main.jl's modes; if not,
+/// `why` shows both.
+fn stream_agrees(main: &[u8], src: &[u8], name: &[u8], want: &[u8], ours: &[u8], why: &mut Text) -> bool {
+    if agrees_with_julia(main, src, want, ours, why) {
+        return true;
+    }
+    why.push(name);
+    why.push(b": verne writes:\n");
+    why.push(ours);
+    why.push(b"\nJulia writes:\n");
+    why.push(want);
+    false
+}
+
+/// A multi-file program (`main.jl`, the path `FILES` names it by): by each evaluator, the same stdout,
+/// stderr and status, which end within `STEPS` steps; then stdout is `main.out` (the expectation) and
+/// stderr `main.err`, by main.jl's modes; and the status is 1 just when stderr has an `ERROR: `.
+pub struct Multis;
+
+impl Checker for Multis {
+    fn agrees(&self, path: &[u8], source: &[u8], expected: &[u8], why: &mut Text) -> bool
+        // `run_deep` runs the program on threads of their own.
+        total_if { 2 < this-call.lock_limit }
+    {
+        let folder = folder_of_main(path);
+        let r = run_deep(false, &folder, source);
+        let m = run_deep(true, &folder, source);
+        if !r.ended || !m.ended {
+            why.push(b"ran too long\n");
+            return false;
+        }
+        if !roots_agree(&r.out, &m.out, why) || !roots_agree(&r.err, &m.err, why) || r.code != m.code {
+            return false;
+        }
+        let mut err_path = folder.clone();
+        err_path.extend_from_slice(b"main.err");
+        let Some(err) = find(FILES, &err_path) else {
+            why.push(b"no main.err\n");
+            return false
+        };
+        if !stream_agrees(path, source, b"stdout", expected, &r.out, why) || !stream_agrees(path, source, b"stderr", err, &r.err, why) {
+            return false;
+        }
+        let failed = has_error(&r.err);
+        if (r.code == 1) != failed || (r.code != 0 && r.code != 1) {
+            why.push(b"the status doesn't match stderr\n");
+            return false;
+        }
+        true
+    }
+}
+
+/// Whether `text` has an `ERROR: `.
+fn has_error(text: &[u8]) -> bool {
+    let at: &[u8] = b"ERROR: ";
+    for i in 0..text.len() {
+        if text[i..].starts_with(at) {
+            return true;
+        }
+    }
+    false
+}

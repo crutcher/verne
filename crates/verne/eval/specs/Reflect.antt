@@ -26,7 +26,12 @@ from Rattle.facts.specs.Lemmas.Reader use magnify
 from native.List use set
 from Rattle.types.specs.Show use show_type
 from Rattle.types.specs.Nodes use is_any, is_bottom
-from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION
+from Rattle.types.types use Node, Decl, TypeOf, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, gsets-Verdict, Yes, No, GaveUp,
+    gstore-GNode, Closed
+from Rattle.types.specs.GStore use put_g
+use Rattle.types.specs.GRefute as sr
+from Rattle.facts.specs.Lemmas.State use Step, step_value
+from RattleGenerated.Prelude use ⊤
 from Rattle.types.specs use intern
 from std.List use ◌++◌
 use Rattle.types.specs.Normal as nm
@@ -70,9 +75,45 @@ typeof_of v ds = with_type (λ st k. ok (typ (ty_a k) (show_type st (Defs.decls 
 
 -- `isa(v, T)`: whether the type a call looks `v` up by, interned, is a subtype of `T` (a type's is
 -- `Core.TypeEgal`, so `isa(Int, Type{Int})` holds; not inside a tuple, #1004); `TypeError` if `T` isn't a type.
+-- ---- `<:` and `isa` with an open type (#2044): the open store's decisions, as dispatch asks them; each
+-- verdict keeps its promise (`types`' `lgr.sub_open-ok`, `lgr.sub_closed-ok`).
+
+abbrev pub verdict_out : gsets-Verdict → Outcome
+verdict_out (Yes e) = ok (bool true)
+verdict_out No = ok (bool false)
+verdict_out GaveUp = thrown (refused 2040)
+
+abbrev pub decided : gsets-Verdict × List Node → Defs → Outcome × Defs
+decided (v, s) ds = (verdict_out v, d.with_store s ds)
+
+-- `c <: b`, `c` a Stage A type and `b` an open one.
+abbrev pub closed_sub : ℕ → ℕ → Defs → Outcome × Defs
+closed_sub c b ds = decided (sr.sub_closed (Defs.store ds) (Defs.decls ds) (Defs.g ds) c b) ds
+
+-- `a <: b` with both sides open.
+abbrev pub open_sub : ℕ → ℕ → Defs → Outcome × Defs
+open_sub a b ds = decided (sr.sub_open (Defs.store ds) (Defs.decls ds) (Defs.g ds) a b) ds
+
+abbrev pub open_sub_at : ℕ → Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
+open_sub_at a (r, g) ds = elim (step_value r) [
+  | some h ↦ open_sub a h (pm.with_g g ds)
+  | none ↦ (thrown (refused 2041), pm.with_g g ds) ]
+
+-- `a <: c`, `a` open and `c` a Stage A type: `c`'s `Closed` node, then `open_sub`.
+abbrev pub open_sub_closed : ℕ → ℕ → Defs → Outcome × Defs
+open_sub_closed a c ds = open_sub_at a (put_g (Closed c) (Defs.g ds)) ds
+
+abbrev pub isa_open_at : ℕ → List Node × Option ℕ → Defs → Outcome × Defs
+isa_open_at b (s, some k) ds = cond (ltb k (2 ^ 32)) (closed_sub k b (d.with_store s ds)) (thrown (refused 2042), d.with_store s ds)
+isa_open_at b (s, none) ds = (thrown (refused 2042), d.with_store s ds)
+
+-- `isa(v, T)` for an open `T` at handle `b`: `v`'s type as a call looks it up, then `closed_sub`.
+abbrev pub isa_open : Value → ℕ → Defs → Outcome × Defs
+isa_open v b ds = isa_open_at b (t.lookup_v (Defs.store ds) v) ds
+
 abbrev pub isa_of : Value → Value → Defs → Outcome × Defs
 isa_of v (typ (ty_a h) n) ds = with_type (λ st k. ok (bool (sa.is_sub st (Defs.decls ds) k h))) (t.lookup_v (Defs.store ds) v) ds
-isa_of v (typ (ty_g h _ _) n) ds = (thrown unsupported, ds)
+isa_of v (typ (ty_g h _ _) n) ds = isa_open v h ds
 isa_of v w ds = (not_type (bytes "isa") w, ds)
 
 -- `typeassert(v, T)` (#2080): `v` itself if `isa(v, T)` holds, else Julia's `TypeError: in typeassert, expected
@@ -86,9 +127,11 @@ typeassert_of v w ds = (not_type (bytes "typeassert") w, ds)
 -- `S <: T`: whether `S` is a subtype of `T`; `TypeError` for the first that isn't a type.
 abbrev pub sub_of : Value → Value → Defs → Outcome × Defs
 sub_of (typ (ty_a a) an) (typ (ty_a c) cn) ds = (ok (bool (sa.is_sub (Defs.store ds) (Defs.decls ds) a c)), ds)
-sub_of (typ (ty_a a) an) (typ (ty_g c _ _) cn) ds = (thrown unsupported, ds)
+sub_of (typ (ty_a a) an) (typ (ty_g c _ _) cn) ds = closed_sub a c ds
 sub_of (typ (ty_a a) an) w ds = (not_type (bytes "<:") w, ds)
-sub_of (typ (ty_g a _ _) an) w ds = (thrown unsupported, ds)
+sub_of (typ (ty_g a _ _) an) (typ (ty_a c) cn) ds = open_sub_closed a c ds
+sub_of (typ (ty_g a _ _) an) (typ (ty_g c _ _) cn) ds = open_sub a c ds
+sub_of (typ (ty_g a _ _) an) w ds = (not_type (bytes "<:") w, ds)
 sub_of v w ds = (not_type (bytes "<:") v, ds)
 
 -- An operation `nm` of one argument; another count is Julia's `ArgumentError` (#2341).
@@ -513,13 +556,45 @@ abbrev pub on3h : (Value → Value → Value → Defs → List Cell → Outcome 
 on3h f (u ∷ w ∷ v ∷ []) ds h = f u w v ds h
 on3h f vs ds h = (thrown unsupported, (ds, h))
 
+-- ---- `getproperty`, a stand-in that defers to Base's source (#2731, #2065)
+
+-- Whether Base's own source has run and been sealed (#2065): its world is past the first, so the
+-- prelude's methods are in the table. A run with no prelude starts at world 1 (`pr.start`), and Base's
+-- source itself runs with Base open (world 0), so neither defers.
+abbrev pub source_loaded : Defs → Bool
+source_loaded ds = ltb 1 (Defs.base_world ds)
+
+-- Whether rc1 picks one of `base/Base_compiler.jl:52,53,56,59`'s methods for `getproperty(vs…)`, which the
+-- prelude holds: a symbol after any value, or an `Int` after a tuple. A module's call never comes here
+-- (`md.is_module_call` answers it first).
+abbrev pub rc1_getproperty : List Value → Bool
+rc1_getproperty (v ∷ symbol x ∷ []) = true
+rc1_getproperty (tuple xs ∷ int i ∷ []) = true
+rc1_getproperty vs = false
+
+-- Whether the `getproperty` builtin defers its call (R1507) to the prelude's methods: Base's source is
+-- loaded and rc1 picks one of them.
+abbrev pub defers_getproperty : Defs → List Value → Bool
+defers_getproperty ds vs = source_loaded ds && rc1_getproperty vs
+
+-- Whether a `getfield` call names its field: two arguments, the second a symbol.
+abbrev pub by_field_name : List Value → Bool
+by_field_name (v ∷ symbol x ∷ []) = true
+by_field_name vs = false
+
+-- `getfield(v, :x)` (#2731): a field by its name, as `getprop` finds it, a mutable instance's from its
+-- cell; any other call is Core's on the values alone (`b.call_full`), as before it read the process.
+abbrev pub getfield_p : List ℕ → List Value → Defs → List Cell → Outcome
+getfield_p n vs ds h = cond (by_field_name vs) (on2h getprop vs ds h) (b.call_full n vs)
+
 -- A process operation `n` on `vs`, with the definitions `ds` and the heap `h`: its outcome, and the
 -- definitions and the heap after.
 abbrev pub call_process : List ℕ → List Value → Defs → List Cell → Outcome × (Defs × List Cell)
 call_process n vs ds h =
-  cond (ops.is_getproperty (b.op_of n)) (on2h getprop vs ds h, (ds, h))
-    (cond (ops.is_setproperty (b.op_of n)) (on3h setprop vs ds h)
-      ((call_defs n vs ds).0, ((call_defs n vs ds).1, h)))
+  cond (ops.is_getproperty (b.op_of n)) (cond (defers_getproperty ds vs) (thrown (refused 1507)) (on2h getprop vs ds h), (ds, h))
+    (cond (ops.is_getfield (b.op_of n)) (getfield_p n vs ds h, (ds, h))
+      (cond (ops.is_setproperty (b.op_of n)) (on3h setprop vs ds h)
+        ((call_defs n vs ds).0, ((call_defs n vs ds).1, h))))
 
 -- ---- Printing mutable instances (#740, mutable structs layer 2c)
 

@@ -154,7 +154,7 @@ done
 # tools/typescript/src/compare.ts applies them; tools/typescript/src/binary_check.ts applies them to
 # verne's side. `normal FILE [--merged]` is a run of FILE's output, normalised by FILE's modes.
 compare=(bun ../../tools/typescript/src/compare.ts)
-"${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl > "$work/modes"
+"${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl multi/*/main.jl > "$work/modes"
 normal() { "${compare[@]}" normalize "$@"; }
 has_mode() { awk -F '\t' -v f="$1" -v m="$2" '$1 == f && (" " $2 " ") ~ (" " m " ") { y = 1 } END { exit !y }' "$work/modes"; }
 merged() { has_mode "$1" merged; }
@@ -231,6 +231,22 @@ for source in syntax_errors/*.jl reports/*.jl; do
     { jl split "$source" 2> /dev/null || true; } > "$work/out"
     record_merged "$source" "$work/out"
   fi
+done
+
+# Multi-file programs (multi/README.md, #2355): a folder each, run as `julia main.jl` from inside it. Its
+# `main.out` is what the run wrote to stdout and its `main.err` all of stderr, each with the folder's path
+# (in full, or with `~` for the home directory) written `DIR`, then normalised by main.jl's modes.
+for main in multi/*/main.jl; do
+  dir=$(dirname "$main")
+  full=$(cd "$dir" && pwd -P)
+  contracted=
+  home=${HOME%/}
+  [ -z "$home" ] || case $full in "$home"/*) contracted="~${full#"$home"}" ;; esac
+  # Each path written DIR: the folder's full path first, then the contracted one (a literal match, by awk).
+  dirs() { LC_ALL=C awk -v a="$full/" -v b="$contracted/" '{ while ((i = index($0, a)) > 0) $0 = substr($0, 1, i - 1) "DIR/" substr($0, i + length(a)); if (b != "/") while ((i = index($0, b)) > 0) $0 = substr($0, 1, i - 1) "DIR/" substr($0, i + length(b)); print }'; }
+  (cd "$dir" && jl split main.jl > "$work/out" 2> "$work/err") || true
+  dirs < "$work/out" | normal "$main" | record "$main" "$dir/main.out"
+  dirs < "$work/err" | normal "$main" | record "$main" "$dir/main.err"
 done
 
 # Programs Verne must refuse (unsupported/README.md): each must be valid Julia, run without error.

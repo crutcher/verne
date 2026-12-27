@@ -28,14 +28,14 @@ wrong text. In the Rattle checkout (see [the toolchain page](docs/TOOLCHAIN.md))
 
 Check that `rattle/build/rattle` exists in the Rattle checkout. Building it takes hours.
 
-The `verne` skill (`.claude/skills/verne/SKILL.md`) supplements those two for this repository:
-where the shared libraries and tools are, the loop and the patterns that work here, and corrections
-to the general skills. For proofs, [strategies/](strategies/README.md) says which move to make given what a trial says. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
+The `verne` skill (`.claude/skills/verne/SKILL.md`) supplements those two for this repository: a
+short core (corrections to the general skills, how to find things, the loop) that points to
+references read on demand (`references/`: libraries, proof idioms, tests, checks, workflow). For proofs, [strategies/](strategies/README.md) says which move to make given what a trial says. Then read [the pitfalls page](docs/PITFALLS.md): the mistakes that have cost a rewrite or a build
 cycle here, grouped by where they bite. Add one when it costs you a cycle.
 
 ## Before writing a utility
 
-Look in [the crate index](crates/README.md) first: its groups list every library. Before proving a general lemma, search for it with `bun tools/typescript/src/lemmas.ts` (by the symbols it states, such as `bun tools/typescript/src/lemmas.ts take ++ get_or`). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet [docs/CRATES.md](docs/CRATES.md)'s foundation standard: docs written for agents, grouped by meaning, and tested beyond their proofs.
+Look in [the crate index](crates/README.md) first: its groups list every library. Before proving a general lemma, search for it with `bun tools/typescript/src/lemmas.ts` (by the symbols it states, such as `bun tools/typescript/src/lemmas.ts take ++ get_or`). To find where a name is (a Rattle fn with its contract, goal names and the proofs answering them; a spec or lemma and its users; a refusal code; a builtin), run `bun tools/typescript/src/where.ts NAME` before grepping (#2818). A utility that existed but wasn't found, or one that was misused, is a defect: file it with the `findability` label. Foundation libraries meet [docs/CRATES.md](docs/CRATES.md)'s foundation standard: docs written for agents, grouped by meaning, and tested beyond their proofs.
 
 ## Layout
 
@@ -66,6 +66,10 @@ lines are the cheap proxy: presubmit warns past 10,000 lines of code, specs and 
 3. `bazel run //crates/GROUP/NAME:NAME.dev` rechecks what changed and prints open goals. Give each loop
    its invariant first.
 4. `bazel build //crates/GROUP/NAME` is the verdict. `bazel test //...` runs the tests.
+
+Run each of these, difftest and presubmit through `tools/shell/quiet.sh` (`tools/shell/quiet.sh bazel
+build //crates/GROUP/NAME`): it prints only errors, open goals, failures and `did NOT complete`, then one
+line with the full log's path. Every line you read is read again on each later call (#2818).
 
 **Memory is shared.** At most two Bazel builds run at once on the machine: `tools/bazel`, which bazelisk
 runs in place of Bazel, makes the others wait for a slot. A probe of a limit (deep nesting, deep calls,
@@ -125,6 +129,9 @@ issue. How a change lands (picking an issue, a branch never on `main`, stacks, p
 [CONTRIBUTING.md](CONTRIBUTING.md). Who may move work and how, including the PR labels and another
 author's PRs (Handoff and Float), is [FLOW.md](FLOW.md).
 
+- An agent hands off after two layers with a state comment on its issue, and a successor starts from
+  it (#2818): `bun tools/typescript/src/state.ts N --post FILE` posts one, and `state.ts N` prints
+  the issue body and the newest one. Read that, not the whole thread.
 - A milestone is delivered as one stack of small pull requests, each of which builds and proves on
   its own and closes its issue.
 - A later milestone's epic is split into task issues when its turn comes.

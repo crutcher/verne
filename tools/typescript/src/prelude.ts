@@ -3,12 +3,12 @@
  * The small prelude (#2065): Base's methods given as Julia source, which the command line runs as Base's
  * before a program's first statement (`lower::base_source::run_base`).
  *
- *     bun tools/typescript/src/prelude.ts           write crates/verne/cli/src/prelude_text.rt from the
+ *     bun tools/typescript/src/prelude.ts           write crates/verne/lower/src/prelude_text.rt from the
  *                                                   source files, in order
  *     bun tools/typescript/src/prelude.ts --check   check each pinned block against the reference Julia's
  *                                                   own base/ files (needs the reference Julia)
  *
- * The source is `crates/verne/cli/prelude/base/*.jl`, read in path order. Each block of text there is
+ * The source is `crates/verne/lower/prelude/base/*.jl`, read in path order. Each block of text there is
  * preceded by a pin, a comment line `#@ base/FILE.jl:A-B`, and is lines A to B of rc1's `base/FILE.jl`,
  * byte for byte (`--check`): the prelude is rc1's text, not a transcription. A block ends at the next pin
  * or at the end of its file, its trailing blank lines left out. Lines before a file's first pin are
@@ -23,8 +23,8 @@ import { spawnSync } from "node:child_process";
 import { ROOT } from "../lib/toolkit.ts";
 import { cratePath } from "../lib/crate_dirs.ts";
 
-export const SOURCE_DIR = `${cratePath("cli")}/prelude/base`;
-export const OUTPUT = `${cratePath("cli")}/src/prelude_text.rt`;
+export const SOURCE_DIR = `${cratePath("lower")}/prelude/base`;
+export const OUTPUT = `${cratePath("lower")}/src/prelude_text.rt`;
 
 /** A pinned block: where it stands in the prelude, the rc1 file and lines it claims, and its text. */
 export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[] };

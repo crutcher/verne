@@ -6,7 +6,11 @@
 //! tests/conformance/parser's, and the printer's generated trees tools/typescript/src/jtree_check.ts --rattle's.
 
 use super::{head_text, passes, project};
-use crate::number::number_text;
+use crate::number::{float64_value, in_reach, number_text};
+use numtext::floats::read_f64;
+use numtext::FloatError;
+use syntax::literal::scaled;
+use lexer::lexer::tokenize;
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use syntax::tree::{Head, Node, HEAD_FLAG, INFIX, SECOND_FLAG, TRIVIA};
 use lexer::token::Kind;
@@ -400,6 +404,149 @@ fn bounds_the_printer_depth() -> u8
         // `(` and `,)` for each level, around `x`.
         expect_that_pure!(log, printed, eq(3 * MAX_DEPTH + 1));
         expect_that_pure!(log, source(&nested(MAX_DEPTH + 1)).is_none(), eq(true));
+        Ok(())
+    }).finish()
+}
+
+/// `k` digits drawn from `ds`.
+#[partial]
+fn digits_drawn(rng: &mut Rng, out: &mut Vec<u8>, ds: &[u8], k: u64) {
+    if ds.len() == 0 {
+        return;
+    }
+    let mut i = 0;
+    while i < k {
+        let j = rng.below(ds.len() as u64 - 1) as usize;
+        if j < ds.len() {
+            out.push(ds[j]);
+        }
+        i += 1;
+    }
+}
+
+/// A float literal that Julia's `parse(Float64, s)` reads too (#2002): decimal digits with or
+/// without a point (`1.`, `.5`), and an `e` or `E` exponent; or a hex float, `0x` digits, a point,
+/// and a `p` exponent. No underscores, no `f`, no sign, no spaces, no `0X`: those are one grammar's
+/// alone.
+/// Often 17 to 25 digits, and exponents near the range's ends.
+#[partial]
+fn float_literal(rng: &mut Rng) -> Vec<u8> {
+    let mut t: Vec<u8> = Vec::new();
+    let hex = rng.below(4) == 0;
+    let ds: &[u8] = if hex { b"0123456789abcdefABCDEF" } else { b"0123456789" };
+    if hex {
+        t.extend_from_slice(b"0x");
+    }
+    let many = if rng.below(3) == 0 { 17 + rng.below(9) } else { rng.below(6) };
+    let point = hex | (rng.below(3) != 0);
+    let long = if rng.below(3) == 0 { 25 } else { 6 };
+    let after = if point { rng.below(long) } else { 0 };
+    let before = if many + after == 0 { 1 } else { many };
+    digits_drawn(rng, &mut t, ds, before);
+    if point {
+        t.push(46);
+        digits_drawn(rng, &mut t, ds, after);
+    }
+    if hex | !point | (rng.below(2) == 0) {
+        t.push(if hex { 112 } else if rng.below(2) == 0 { 101 } else { 69 });
+        let sign = rng.below(3);
+        if sign == 1 {
+            t.push(45);
+        } else if sign == 2 {
+            t.push(43);
+        }
+        let k = rng.below(4);
+        let e = if k == 0 { rng.below(30) } else if k == 1 { 280 + rng.below(60) } else if k == 2 { 1000 + rng.below(120) } else { rng.below(400) };
+        let mut digits: Vec<u8> = Vec::new();
+        let mut x = e;
+        loop {
+            digits.push(48 + (x % 10) as u8);
+            x = x / 10;
+            if x == 0 {
+                break;
+            }
+        }
+        while let Some(d) = digits.pop() {
+            t.push(d);
+        }
+    }
+    t
+}
+
+/// The law at one text the lexer reads as one `Float64` literal: `parse(Float64, s)` (numtext's
+/// `read_f64`) is the literal's value rounded once (`float64_value`), negated too; an overflow where the
+/// literal rounds to an infinity, and an underflow where a nonzero literal rounds to zero. `true` too for
+/// a text the lexer doesn't read as one literal, or past the net exponent the projection computes.
+#[partial]
+fn parse_agrees(text: &[u8]) -> bool {
+    if text.len() >= 1 << 50 {
+        return true;
+    }
+    let tokens = tokenize(text);
+    let one = match tokens.first() {
+        Some(t) => (t.kind == Kind::Float) & (t.length == text.len()),
+        None => false,
+    };
+    if !one {
+        return true;
+    }
+    let sc = scaled(text);
+    if !in_reach(&sc) {
+        return true;
+    }
+    let zero = sc.m.is_zero();
+    let mut negative = b"-".to_vec();
+    negative.extend_from_slice(text);
+    if negative.len() >= 1 << 50 {
+        return true;
+    }
+    let plus = float64_value(false, &sc);
+    let minus = float64_value(true, &sc);
+    let agree = |r: Result<f64, FloatError>, x: f64| -> bool {
+        match r {
+            Ok(y) => y.to_bits() == x.to_bits(),
+            Err(FloatError::FloatOverflow) => x.is_infinite(),
+            Err(FloatError::FloatUnderflow) => (x == 0.0) & !zero,
+            Err(FloatError::FloatInvalid) => false,
+        }
+    };
+    agree(read_f64(text), plus) & agree(read_f64(&negative), minus)
+}
+
+/// How many of the texts the law was asked about the lexer read as one literal in reach.
+#[partial]
+fn literal_in_reach(text: &[u8]) -> bool {
+    if text.len() >= 1 << 50 {
+        return false;
+    }
+    let tokens = tokenize(text);
+    let one = match tokens.first() {
+        Some(t) => (t.kind == Kind::Float) & (t.length == text.len()),
+        None => false,
+    };
+    one && in_reach(&scaled(text))
+}
+
+// The law of #2002: on the texts both read, `parse(Float64, s)` agrees with the lexer's literal value,
+// both rounded once from the exact value, and a literal that overflows or underflows to zero is a
+// failure of `parse`'s of that kind. Most of the texts must be literals in reach, or the law says little.
+#[test]
+#[partial]
+fn float_literals_parse_as_julia_reads_them() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, rng: &mut Rng| -> Result<(), Failure> {
+        let mut k = 0;
+        let mut checked: u64 = 0;
+        while k < 10000 {
+            let t = float_literal(rng);
+            if literal_in_reach(&t) {
+                checked = checked.saturating_add(1);
+            }
+            expect_that_pure!(log, parse_agrees(&t), eq(true));
+            k += 1;
+        }
+        expect_that_pure!(log, checked, eq(10000));
         Ok(())
     }).finish()
 }
