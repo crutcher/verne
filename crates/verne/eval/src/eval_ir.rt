@@ -963,7 +963,24 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
         }
         1 => Stepped::Done(Control::Next),
         2 => Stepped::Fail(define::cannot_define(f)),
-        _ => Stepped::Fail(Exception::Unsupported),
+        _ => declare_imported(f, &m.process),
+    }
+}
+
+/// `declare_function f` where `f` is an explicit import (`spec.declare_imported`, #2354): nothing where its
+/// function may take the program's methods (`modules::extend_error`).
+fn declare_imported(f: &[u8], p: &Process) -> Stepped
+    ensures { result ≡ (spec.declare_imported f.now p.now).0 }
+{
+    match crate::process::cur_find(p, f) {
+        Some(k) => {
+            let cur = crate::process::module_shown(p, p.current);
+            match crate::modules::extend_error(&k, &cur, &p.modules, &p.base_globals) {
+                Some(e) => Stepped::Fail(e),
+                None => Stepped::Done(Control::Next),
+            }
+        }
+        None => Stepped::Fail(Exception::Refused(1571)),
     }
 }
 
@@ -1004,7 +1021,7 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     }
     let k = crate::process::cur_find(&m.process, f);
     let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
-        return Stepped::Fail(Exception::Unsupported)
+        return define_import(ci, f, ts, b, va, m)
     };
     let vs = match reads(ci, ts, m) {
         Values::Done(vs) => vs,
@@ -1031,6 +1048,42 @@ fn define_vals(c: Node, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> St
     } else {
         Stepped::Fail(Exception::Unsupported)
     }
+}
+
+/// A method of the function an explicit import of `f` gives (`spec.define_import`, #2354): as `Base.f(x) = …`
+/// defines it (`define_fn`), refused (R1570, #2082) where that refuses.
+fn define_import(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_import ci.now f.now ts.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_import ci.now f.now ts.now b va m.old).1 }
+{
+    let Some(k) = crate::process::cur_find(&m.process, f) else {
+        return Stepped::Fail(Exception::Refused(1571))
+    };
+    let o = crate::modules::imp_value(&k, &m.process.modules, &m.process.base_globals);
+    let Some(dl) = crate::modules::fn_of(&o) else {
+        return Stepped::Fail(Exception::Refused(1572))
+    };
+    let vs = match reads(ci, ts, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return Stepped::Fail(e),
+    };
+    define_fn(Exception::Refused(1570), dl, &vs, b, va, m)
+}
+
+/// A method of the function whose type is `Nominal(dl)` on the argument types `vs` (`spec.define_fn`, #2064):
+/// a builtin's function, once Base is sealed, takes one only where `opens` names it and the first argument
+/// is the program's own type; else it stops with `e`.
+fn define_fn(e: Exception, dl: u32, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_fn e dl vs.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_fn e dl vs.now b va m.old).1 }
+{
+    // Base's own source (#2065) defines any method of a builtin's function while it runs.
+    if crate::builtins::op_decl(dl) & crate::process::sealed(&m.process.defs) {
+        if !(opens_decl(dl) & owned_arg(&m.process.defs.store, &m.process.defs.decls, vs)) {
+            return Stepped::Fail(e);
+        }
+    }
+    define_vals(Node::Nominal(dl), vs, b, va, m)
 }
 
 /// `define_method f ts vs b` with static parameters, the `TypeVar`s `vs` (`spec.define_where`, #1236,
@@ -1170,13 +1223,8 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     let c = match &m.process.defs.store[h] {
         // A method on a builtin's function (#2064): one `opens` names, on the program's own type first.
         Node::Nominal(dl) => {
-            // Base's own source (#2065) defines any method of a builtin's function while it runs.
-            if crate::builtins::op_decl(*dl) & crate::process::sealed(&m.process.defs) {
-                if !(opens_decl(*dl) & owned_arg(&m.process.defs.store, &m.process.defs.decls, rest)) {
-                    return Stepped::Fail(Exception::Unsupported);
-                }
-            }
-            Node::Nominal(*dl)
+            let d = *dl;
+            return define_fn(Exception::Unsupported, d, rest, b, va, m);
         }
         Node::TypeOf(t) => {
             let k = Some(BindingKind::Constant(Value::Type(TyRef::TyA(*t), Box::new(Vec::new()))));

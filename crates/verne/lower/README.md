@@ -815,6 +815,12 @@ decision, if it is kept, or else to the gaps, with its issue.
   (`rn.public_of`) is a marker too, `publish`, done by eval's `declare_public` in the current module. In a
   function's body it is validation's `this syntax is only allowed at top level`, as `using` and `import`
   are (`sc.top_form`); below the top level elsewhere (`begin export a end`) it is refused for now.
+- **`using` and `import`** (#2354, layers 2 and 3): `using` of module paths (`rn.using_of`, `using_m`),
+  `import` of paths (`import A.b as c, .D`: `rn.import_of`, `import_m`, each path split at its last name
+  by `item_path`) and `import P: …` or `using P: …` (`rn.names_of`, `names_m`) are markers too, done by
+  eval's `use_paths`, `import_paths` and `import_names` in the current module. `lemmas/Pause.antt` proves
+  that none of them sees the trace (`marked-after`), and `lemmas/Modules.antt` that a statement whose head
+  is none of these is no marker (`plain-marker`).
 - **Forms only the top level allows** (#2353): desugaring makes a `module` or `baremodule` block
   `module_block`, its body unread. As the statement itself it is at top level (`top_module`: no error;
   `run` opens it, #2353's layers 3 and 4). Below that, in a function's body, it, a

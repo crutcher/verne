@@ -736,9 +736,20 @@ defined s m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [ | som
 abbrev pub decl_qual : List ℕ → Process → List ℕ
 decl_qual f p = cond (eqb (Process.current p) 1 && is_base_export f) [] (pr.cur_qual p)
 
+-- `declare_function f` where `f` is an explicit import (#2354): nothing where its function may take the
+-- program's methods (`md.extend_error`).
+abbrev pub declare_imported : List ℕ → Process → Step Control × Process
+declare_imported f p = elim (pr.cur_find f p) [
+  | some k ↦ elim (md.extend_error k (pr.module_shown (Process.current p) p) (Process.modules p) (Process.base_globals p)) [
+      | some e ↦ (stop e, p)
+      | none ↦ (done next, p)
+    ]
+  | none ↦ (stop (refused 1571), p)
+]
+
 -- `declare_function f`: a new function, bound as a constant to `f` in the current module (#2353), in a new world; nothing if `f` is
--- one already, or a type (#1056); refused if `f` holds another value (Julia: "cannot define function f; it already has a
--- value") or is imported. In a user module its value carries its qualified name (`Main.M.f`), and one whose
+-- one already, or a type (#1056); Julia's error if `f` holds another value ("cannot define function f; it already has a
+-- value"); an explicit import's function as `declare_imported` allows. In a user module its value carries its qualified name (`Main.M.f`), and one whose
 -- name isn't valid (an operator's) is refused (R1510): rc1 writes its type `typeof(Main.M.:⊕)`.
 abbrev pub declare_m : List ℕ → MS Machine Control
 declare_m f m = zoom machine_process (λ p.
@@ -747,7 +758,7 @@ declare_m f m = zoom machine_process (λ p.
       | zero ↦ cond (not (eqb (length (pr.cur_qual p)) 0) && not (valid_name f)) (stop (refused 1510), p)
           (done next, pr.set_defs (d.declare_defs (Process.defs p) f (decl_qual f p))
             (pr.cur_define_const f (function (length (pr.Defs.decls (Process.defs p))) (pr.cur_qual p ++ f)) p))
-      | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (stop unsupported, p))
+      | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (declare_imported f p))
     ])
     (stop unsupported, p)) m
 
@@ -779,13 +790,17 @@ isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva
 -- `Core.TypeEgal`, `d.callee_node`'s), defined as `(::Type{P})(x) = …` or as an inner constructor. Any
 -- other first value isn't supported, nor `Type{Any}`, as `callee_node` refuses `Any`.
 -- A method on a builtin's function (#2064, `Base.f(…) = …`) only of one `opens` names, and only on the
--- program's own type first (`owned_arg`), so that it never replaces one of Base's methods.
+-- program's own type first (`owned_arg`), so that it never replaces one of Base's methods (`define_fn`, which
+-- stops with `e` otherwise).
+abbrev pub define_fn : Exception → ℕ → List Value → ℕ → Bool → MS Machine Control
+define_fn e dl vs k va m = cond (b.op_decl dl && pr.sealed (Process.defs (Machine.process m)))
+  (cond (opens_decl dl && owned_arg (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) vs)
+    (define_vals (Nominal dl) vs k va m) (stop e, m))
+  (define_vals (Nominal dl) vs k va m)
+
 abbrev pub define_typed : List Value → ℕ → Bool → MS Machine Control
 define_typed (typ (ty_a h) n ∷ vs) k va m = elim (get_elem? (pr.Defs.store (Process.defs (Machine.process m))) h) [
-  | some (Nominal dl) ↦ cond (b.op_decl dl && pr.sealed (Process.defs (Machine.process m)))
-      (cond (opens_decl dl && owned_arg (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) vs)
-        (define_vals (Nominal dl) vs k va m) (stop unsupported, m))
-      (define_vals (Nominal dl) vs k va m)
+  | some (Nominal dl) ↦ define_fn unsupported dl vs k va m
   | some (TypeOf t) ↦ elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (some (constant (typ (ty_a t) [])))) [
       | some c ↦ define_vals c vs k va m
       | none ↦ (stop unsupported, m)
@@ -795,14 +810,26 @@ define_typed (typ (ty_a h) n ∷ vs) k va m = elim (get_elem? (pr.Defs.store (Pr
 ]
 define_typed other k va m = (stop unsupported, m)
 
+-- A method of the function an explicit import of `f` gives (`import Base: f; f(x) = …`, #2354): as
+-- `Base.f(x) = …` defines it (`define_fn`), and refused (#2082) where that refuses.
+abbrev pub define_import : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
+define_import ci f ts b va m = elim (pr.cur_find f (Machine.process m)) [
+  | some k ↦ elim (md.fn_of (md.imp_value k (Process.modules (Machine.process m)) (Process.base_globals (Machine.process m)))) [
+      | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_fn (refused 1570) dl vs b va) m
+      | none ↦ (stop (refused 1572), m)
+    ]
+  | none ↦ (stop (refused 1571), m)
+]
+
 -- `define_method f ts b`: a method of the function `f`, its arguments' types read from `ts`, the last
 -- the rest's if the body is `isva`, `va`. With no name (Julia's `nothing`, #1578), the first of `ts` is the
--- callee's type, as JuliaLowering defines a closure's method.
+-- callee's type, as JuliaLowering defines a closure's method. An explicit import's function takes it as
+-- `define_import` allows.
 abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
 define_m ci f ts b va m = cond (eqb (length f) 0) (bind (traverse (read_m ci) ts) (λ vs. define_typed vs b va) m)
   (elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (pr.cur_find f (Machine.process m))) [
     | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals c vs b va) m
-    | none ↦ (stop unsupported, m)
+    | none ↦ define_import ci f ts b va m
   ])
 
 -- `define_method f ts vs b` with static parameters, the `TypeVar`s `vs` (#1236, layer 4): the types read,
