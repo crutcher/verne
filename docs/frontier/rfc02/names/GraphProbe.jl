@@ -8,6 +8,7 @@ function action(m, expr, probe=false)
     catch e
         e isa ErrorException || rethrow()
         t = e.msg
+        println(stderr, t)
         if startswith(t, "cannot assign") || startswith(t, "invalid assignment") || startswith(t, "Global ")
             1
         elseif startswith(t, "cannot declare") && occursin(" constant", t)
@@ -25,6 +26,7 @@ function action(m, expr, probe=false)
         end
     end
     println(result)
+    print(stderr, '\x1f') # so much came from this action
 end
 
 function moduleid(m)

@@ -14,7 +14,7 @@ const terms = (es: E[]) => es.length ? "[ " + es.map(e => e.term).join(", ") + "
 export const seq = (es: E[]) => "(seq " + terms(es) + ")";
 const names = ["", "include", "eval", "Core", "Base", "@eval", "__init__", "", "K", "alias", "@pick", "X", "Y", "@change"];
 /** How a number of the definition's is spelled here */
-export const spelled = (n: number) => modules.get(n) ?? new Map([[14,"@emit"],[15,"transform"],[18,"@inbounds"]]).get(n) ?? names[n];
+export const spelled = (n: number) => modules.get(n) ?? new Map([[14,"@emit"],[15,"transform"],[17,"@missing"],[18,"@inbounds"]]).get(n) ?? names[n];
 export const file = (n: number) => posix.basename(paths[n]);
 const modules = new Map([[20,"M"], [30,"A"], [40,"B"], [50,"C"]]);
 const paths = ["", "part.jl", "sub/part.jl", "leaf.jl", "../leaf.jl", "tail.jl"];

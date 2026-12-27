@@ -3,9 +3,9 @@
 //   WORK=DIR bun graphs.ts predict|compare|settle|summary names|circles FIRST COUNT
 //
 // `predict` lets AnTT evaluate every program and stores a manifest of programs and answers. `compare` refuses if anything in it has changed, and
-// asks Julia with --depwarn=error. `settle` asks Julia again about the places in DEPARTURES.md: a question about an older world is asked at that
-// world, and an import that the rule leaves out is left out. `summary` counts; what `settle` doesn't explain is wrong.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+// asks Julia with --depwarn=error. `settle` asks Julia again about the places in DEPARTURES.md, with other programs, see below. `summary` counts;
+// what `settle` doesn't explain is wrong.
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { circle } from "./circles";
 import { graph, render, type Graph } from "./graph";
@@ -133,29 +133,47 @@ async function ask(tag: string, graphs: Graph[], by = (_: number) => julia): Pro
 }
 
 // ---- What differs, and what DEPARTURES.md says about it
+//
+// The rule's whole answer is held against rc2's: every number, and every byte of the standard error stream. Where they differ, the programs below
+// are asked too, and each number has to be the one of the program that DEPARTURES.md names for its place. A program that rc2 can't finish, here or
+// there, is wrong.
+//
+//   kept   without the imports that the rule leaves out in edition 1.13                                        (number 3)
+//   plain  the same, and without each `global x` that an import replaces: what follows is as if it had never been  (number 6)
+//   cut    the one of these two that the world belongs to, stopped at that world                                  (number 2)
+//   lost   the same, stopped after an import that the rule warns about and rc2 doesn't: the name had a meaning there, and then has none (numbers 3, 9)
 
 const fields = ["value", "defined", "owner", "public", "exported", "names", "all", "imported", "usings", "allFlags"];
-// value, defined, owner, and `names` with `all=true` (DEPARTURES.md, found after the run)
-const named = (field: number) => field < 3 || field === 6 || field === 9;
+// What a later constant changes in an older world: value, defined, owner, and `names` with `all=true` (number 2)
+const named = [0, 1, 2, 6, 9];
+// What belongs to a world as a whole. The public flag and the list of used modules don't, so `names` can change without a new constant.
+const ofWorld = [0, 1, 2, 4];
 const load = () => JSON.parse(read("manifest.json")) as { runner: string; sources: string[]; editions: string[]; answers: Answer[] };
-const differs = (a: Answer, b: Asked) => "stopped" in b || a.said !== b.said || a.rows.some((x, i) => x !== b.rows[i]);
+type Rows = { rows: number[]; said: string };
+const same = (a: Rows, b: Asked) => !("stopped" in b) && a.said === b.said && a.rows.length === b.rows.length && a.rows.every((x, i) => x === b.rows[i]);
+const nothing = { expr: ":(nothing)", term: "nothing" };
+const target = (term: string) => /^take (\(\d+, \d+\)) (\(\d+, \d+\))/.exec(term)?.slice(1) ?? [];
+const pair = (key: string) => key.slice(1, -1).split(", ").map(Number) as [number, number];
 
-/** The numbers of the questions about an older world that differ in what a later constant can change: `named` below. */
-function older(g: Graph, a: Answer, b: { rows: number[] }) {
-  const out = new Set<number>();
-  a.rows.forEach((x, i) => {
-    const q = Math.floor((i - g.events.length) / 10), field = (i - g.events.length) % 10;
-    if (x !== b.rows[i] && q >= 0 && named(field) && g.queries[q][0] < g.events.length) out.add(q);
-  });
-  return [...out];
-}
+// what Graphs.antt says about an action
+const kind = (x: number) => x % 4, replaces = (x: number) => (x & 4) !== 0, before = (x: number) => (x & 8) !== 0;
+const leaves = (a: Answer) => a.left.some(x => kind(x) === 1);
+const weak = (a: Answer) => a.left.some(replaces);
+const without = (g: Graph, out: (k: number) => boolean): Graph => ({ ...g, events: g.events.map((e, k) => (out(k) ? { ...e, ...nothing } : e)) });
+const keptOf = (g: Graph, a: Answer) => without(g, k => kind(a.left[k]) === 1);
+/** Is action `k` a `global x` that a later import replaces? */
+const replaced = (g: Graph, a: Answer, k: number) => {
+  const t = /^letGlobal (\(\d+, \d+\))/.exec(g.events[k].term);
+  return !!t && g.events.some((e, i) => i > k && replaces(a.left[i]) && target(e.term)[0] === t[1]);
+};
+const plainOf = (g: Graph, a: Answer) => without(keptOf(g, a), k => replaced(g, a, k));
 
-/** Without the warnings about a cycle that comes back by a plain `using`: rc2 has none there (number 3). */
-function without_using(a: Answer) {
-  const ways = a.left.map(x => x % 4).filter(x => x > 1);
-  let n = 0;
-  return a.said.split("\n").filter(l => !l.includes(" forms a cycle, ") || ways[n++] === 3).join("\n");
-}
+/** What each action wrote to the standard error stream */
+const parts = (a: Rows, g: Graph) => {
+  const out = a.said.split("\x1f");
+  if (out.length !== g.events.length + 1 || out.pop()) throw Error("the standard error stream isn't in one part for each action");
+  return out;
+};
 
 async function compare() {
   const m = load();
@@ -163,76 +181,96 @@ async function compare() {
   write("rc2.json", JSON.stringify(await ask("all", programs)));
 }
 
-/** Is action `k` a `global x` that a later import replaces? */
-function replaced(g: Graph, a: Answer, k: number) {
-  const t = /^letGlobal (\(\d+, \d+\))/.exec(g.events[k].term);
-  return !!t && g.events.some((e, i) => i > k && a.left[i] >= 4 && e.term.startsWith(`take ${t[1]} `));
+type Settled = { numbers: number[]; wrong: string[]; unclear: number };
+/** Settles programs with the answers of one Julia, which for number 6 may be the one with the repair. */
+async function settleWith(tag: string, exe: string, todo: number[], repair: boolean): Promise<Map<number, Settled>> {
+  const { answers } = load(), by = () => exe;
+  const first = await ask(tag + "-kept", todo.map(i => keptOf(programs[i], answers[i])), by);
+  // the repaired Julia takes these imports itself
+  const second = repair ? first : await ask(tag + "-plain", todo.map(i => plainOf(programs[i], answers[i])), by);
+  const out = new Map<number, Settled>(todo.map(i => [i, { numbers: [], wrong: [], unclear: 0 }]));
+  const cuts: { i: number; q: number; j: number[]; g: Graph }[] = [], losses: { i: number; k: number; g: Graph }[] = [];
+  todo.forEach((i, n) => {
+    const g = programs[i], a = answers[i], kept = first[n], plain = second[n], s = out.get(i)!, numbers = new Set<number>();
+    const fail = (where: string, what: string, x: unknown, y: unknown) => s.wrong.push([ids[i], where, what, x, y].join("\t"));
+    if ("stopped" in kept || "stopped" in plain) return fail("", "stopped", "", "");
+    if (leaves(a)) numbers.add(3);
+    if (weak(a)) numbers.add(6);
+    const turn = a.left.findIndex(replaces), since = turn < 0 ? Infinity : turn; // worlds up to `since` are from before the first such import
+    const ours = parts(a, g), early = parts(kept, g), late = parts(plain, g);
+    g.events.forEach((e, k) => {
+      const b = k < since ? kept : plain, theirs = (k < since ? early : late)[k], where = `${k} ${e.term}`;
+      if (a.rows[k] !== b.rows[k]) fail(where, "status", a.rows[k], b.rows[k]);
+      if (ours[k] === theirs) return;
+      // The warning that rc2 doesn't give: the way back is a plain `using`. Or it ended at the `global x` that this import replaces: without that
+      // declaration it goes on, by a plain `using`.
+      const mute = kind(a.left[k]) === 2 || !repair && replaces(a.left[k]) && kind(a.left[k]) === 3;
+      if (!mute || ours[k].split("\n").filter(l => !l.includes(" forms a cycle, ")).join("\n") !== theirs) return fail(where, "stderr", JSON.stringify(ours[k]), JSON.stringify(theirs));
+      numbers.add(before(a.left[k]) ? 3 : 9);
+      const from = k < since || repair ? keptOf(g, a) : plainOf(g, a), [to, by] = target(e.term).map(pair);
+      losses.push({ i, k, g: { ...from, events: from.events.slice(0, k + 1), queries: [[k, ...by], [k, ...to], [k + 1, ...by], [k + 1, ...to]] } });
+    });
+    g.queries.forEach(([w, m, x], q) => {
+      const at = g.events.length + 10 * q, b = w <= since ? kept : plain;
+      const off = fields.map((_, j) => j).filter(j => a.rows[at + j] !== b.rows[at + j]);
+      if (!off.length) return;
+      // a later constant of that name, or of one that it is imported as, which rc2 lets the older world see
+      const names = new Set([x, ...g.events.flatMap(e => { const t = target(e.term).map(pair); return t.length && t[0][1] === x ? [t[1][1]] : []; })]);
+      const later = g.events.slice(w).some(e => { const t = /^letConst \(\d+, (\d+)\)/.exec(e.term); return !!t && names.has(+t[1]); });
+      if (w < g.events.length && later && off.every(j => named.includes(j))) {
+        const from = w <= since || repair ? keptOf(g, a) : plainOf(g, a);
+        cuts.push({ i, q, j: [...new Set([...off, ...ofWorld])], g: { ...from, events: from.events.slice(0, w), queries: [[w, m, x]] } });
+      } else off.forEach(j => fail(g.queries[q].join(), fields[j], a.rows[at + j], b.rows[at + j]));
+    });
+    s.numbers = [...numbers];
+  });
+  const third = await ask(tag + "-cut", cuts.map(c => c.g), by), fourth = await ask(tag + "-lost", losses.map(c => c.g), by);
+  cuts.forEach(({ i, q, j, g }, n) => {
+    const s = out.get(i)!, b = third[n], at = programs[i].events.length + 10 * q;
+    s.numbers = [...new Set([...s.numbers, 2])];
+    for (const f of j) if ("stopped" in b || b.rows[g.events.length + f] !== answers[i].rows[at + f])
+      s.wrong.push([ids[i], g.queries[0].join(), fields[f], answers[i].rows[at + f], "stopped" in b ? "stopped" : b.rows[g.events.length + f]].join("\t"));
+  });
+  losses.forEach(({ i, k, g }, n) => {
+    const s = out.get(i)!, b = fourth[n];
+    const meant = (q: number) => (b as Rows).rows[g.events.length + 10 * q + 1];
+    if ("stopped" in b || !meant(0) || meant(2) || meant(3)) s.wrong.push([ids[i], `${k} ${g.events[k].term}`, "not lost by this import", "", "stopped" in b ? "stopped" : [0, 1, 2, 3].map(meant).join("")].join("\t"));
+  });
+  return out;
 }
 
 async function settle() {
   const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json"));
-  const without: { id: number; g: Graph }[] = [], cut: { id: number; q: number; g: Graph }[] = [];
-  programs.forEach((g, i) => {
-    if (!differs(answers[i], rc2[i])) return;
-    // numbers 3 and 6: the same questions, without the imports that the rule leaves out, and to the Julia with the repair
-    if (answers[i].left.some(x => x >= 4 || x === 1)) without.push({ id: i, g: { ...g, events: g.events.map((e, k) => (answers[i].left[k] % 4 === 1 ? { ...e, expr: ":(nothing)", term: "nothing" } : e)) } });
-  });
-  const weak = (id: number) => answers[id].left.some(x => x >= 4);
-  if (!repaired && without.some(x => weak(x.id))) throw Error("REPAIRED must name the Julia with the repair of number 6");
-  const which = (id: number) => (weak(id) ? repaired! : julia);
-  const second = await ask("without", without.map(x => x.g), k => which(without[k].id));
-  const base = new Map(without.map((x, k) => [x.id, second[k]]));
-  programs.forEach((g, i) => {
-    const b = base.get(i) ?? rc2[i], from = without.find(x => x.id === i)?.g ?? g;
-    if (!differs(answers[i], b) || "stopped" in b) return;
-    for (const q of older(g, answers[i], b)) {
-      const [w, k, x] = g.queries[q];
-      cut.push({ id: i, q, g: { ...from, events: from.events.slice(0, w), queries: [[w, k, x]] } });
-    }
-  });
-  const third = await ask("cut", cut.map(x => x.g), k => which(cut[k].id));
-  // number 7: rc2 as it is, on the program without the declarations that an import replaces
-  const bare = without.filter(x => weak(x.id));
-  const fourth = await ask("bare", bare.map(({ id, g }) => ({ ...g, events: g.events.map((e, k) => (replaced(programs[id], answers[id], k) ? { ...e, expr: ":(nothing)", term: "nothing" } : e)) })));
-  write("settled.json", JSON.stringify({ bare: bare.map((x, k) => [x.id, fourth[k]]), without: [...base], cut: cut.map((x, k) => [x.id, x.q, third[k]]) }));
+  const todo = programs.flatMap((_, i) => (same(answers[i], rc2[i]) || "stopped" in rc2[i] ? [] : [i]));
+  const stock = await settleWith("stock", julia, todo, false);
+  // A program that did something with the `global x` before the import replaced it isn't the one without it.
+  const rest = todo.filter(i => stock.get(i)!.wrong.length && weak(answers[i]));
+  if (rest.length && !repaired) console.log(`REPAIRED isn't set: ${rest.length} programs with number 6 stay wrong`);
+  const other = rest.length && repaired ? await settleWith("repaired", repaired, rest, true) : new Map<number, Settled>();
+  write("settled.json", JSON.stringify({ stock: [...stock], repaired: [...other] }));
 }
 
 function summary() {
-  const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json"));
-  const settled = existsSync(path("settled.json")) ? JSON.parse(read("settled.json")) : { without: [], cut: [], bare: [] };
-  const bare = new Map<number, Asked>(settled.bare), without = new Map<number, Asked>(settled.without), cuts = new Map<string, Asked>(settled.cut.map(([i, q, a]: any) => [`${i} ${q}`, a]));
-  const sums = { programs: programs.length, same: 0, "by number 2": 0, "by number 3": 0, "by numbers 2 and 3": 0, "by number 6, some also by 2 or 3": 0, "by numbers 6 and 7": 0, wrong: 0 };
-  const lines: string[] = [], kinds = new Map<string, number>();
+  const { answers } = load(), rc2: Asked[] = JSON.parse(read("rc2.json")), settled = JSON.parse(read("settled.json"));
+  const stock = new Map<number, Settled>(settled.stock), other = new Map<number, Settled>(settled.repaired);
+  const sums = { programs: programs.length, same: 0, "of these with an error on both sides": 0, wrong: 0, listed: 0, "of these only by the repaired Julia": 0, "a run that stopped": 0 };
+  const lines: string[] = [], numbers: Record<string, number> = {}, repairedOnly: string[] = [];
   programs.forEach((g, i) => {
-    const a = answers[i];
-    if (!differs(a, rc2[i])) { sums.same++; return; }
-    const b = without.get(i) ?? rc2[i];
-    if ("stopped" in b) { sums.wrong++; lines.push([ids[i], "stopped", b.stopped.split("\n")[0]].join("\t")); return; }
-    const wrong: string[] = [];
-    let by2 = false, by7 = false;
-    const by6 = without.has(i) && a.left.some(x => x >= 4);
-    const by3 = a.left.some(x => x % 4 === 1) && without.has(i) || a.said !== b.said && without_using(a) === b.said;
-    a.rows.forEach((x, k) => {
-      if (x === b.rows[k]) return;
-      const j = k - g.events.length, q = Math.floor(j / 10), at = cuts.get(`${i} ${q}`);
-      const [w, , name] = j < 0 ? [0, 0, 0] : g.queries[q];
-      // a later constant of that name, or of one that it is imported as, which rc2 lets the older world see
-      const names = new Set([name, ...g.events.flatMap(e => { const t = /^take \(\d+, (\d+)\) \(\d+, (\d+)\)/.exec(e.term); return t && +t[1] === name ? [+t[2]] : []; })]);
-      const later = j >= 0 && g.events.slice(w).some(e => { const t = /^letConst \(\d+, (\d+)\)/.exec(e.term); return !!t && names.has(+t[1]); });
-      if (j >= 0 && named(j % 10) && later && at && !("stopped" in at) && at.rows[at.rows.length - 10 + (j % 10)] === x) { by2 = true; return; }
-      // number 7: the owner of a name without a meaning is the one that rc2 names when the replaced `global x` was never there
-      const plain = bare.get(i), at0 = g.events.length + 10 * q;
-      if (j >= 0 && j % 10 === 2 && !a.rows[at0 + 1] && !b.rows[at0 + 1] && plain && !("stopped" in plain) && plain.rows[k] === x) { by7 = true; return; }
-      wrong.push([ids[i], j < 0 ? `${k} ${g.events[k].term}` : g.queries[q].join(","), j < 0 ? "status" : fields[j % 10], x, b.rows[k]].join("\t"));
-    });
-    if (a.said !== b.said && !by3 || by3 && without_using(a) !== b.said && a.said !== b.said) wrong.push([ids[i], "", "warnings", JSON.stringify(a.said), JSON.stringify(b.said)].join("\t"));
-    if (wrong.length) {
-      sums.wrong++; lines.push(...wrong);
-      for (const f of new Set(wrong.map(l => l.split("\t")[2]))) kinds.set(f, (kinds.get(f) ?? 0) + 1);
-    } else sums[by7 ? "by numbers 6 and 7" : by6 ? "by number 6, some also by 2 or 3" : by3 ? (by2 ? "by numbers 2 and 3" : "by number 3") : "by number 2"]++;
+    const a = answers[i], b = rc2[i];
+    if (a.rows.some(x => x >= 9000)) throw Error("the definition stopped in program " + ids[i]);
+    if ("stopped" in b) { sums["a run that stopped"]++; sums.wrong++; lines.push([ids[i], "", "stopped", "", b.stopped.split("\n")[0]].join("\t")); return; }
+    if (same(a, b)) { sums.same++; sums["of these with an error on both sides"] += Number(a.rows.slice(0, g.events.length).some(x => x > 0 && x < 6 || x === 8)); return; }
+    const one = stock.get(i)!, two = other.get(i), s = one.wrong.length && two && !two.wrong.length ? two : one;
+    if (s.wrong.length) { sums.wrong++; lines.push(...s.wrong); if (two) lines.push(...two.wrong.map(l => l + "\trepaired")); return; }
+    if (!s.numbers.length) throw Error("a difference without a number: " + ids[i]);
+    sums.listed++;
+    if (s === two) { sums["of these only by the repaired Julia"]++; repairedOnly.push(ids[i] + "\t" + one.wrong[0]); }
+    const name = s.numbers.sort().join("+");
+    numbers[name] = (numbers[name] ?? 0) + 1;
   });
   write("wrong.tsv", ["program\twhere\twhat\tdefinition\trc2", ...lines].join("\n") + "\n");
-  console.log(set, first, count, JSON.stringify({ ...sums, warnings: rc2.reduce((n, b) => n + ("said" in b ? b.said.split("WARNING:").length - 1 : 0), 0), wrongIn: Object.fromEntries(kinds) }));
+  write("repaired.tsv", repairedOnly.join("\n") + "\n");
+  console.log(set, first, count, JSON.stringify({ ...sums, numbers }));
 }
 
 const phases: Record<string, () => unknown> = { predict, compare, settle, summary };

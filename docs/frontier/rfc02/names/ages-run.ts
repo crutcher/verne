@@ -61,18 +61,29 @@ async function compare() {
     said[i] = await command([julia, "--depwarn=error", "-O1", "--startup-file=no", "--threads=1", `${i}.jl`], join(work, "julia"));
   });
   if ((await command([julia, "--startup-file=no", "-e", "print(VERSION)"], work)).out !== "1.14.0-rc2") throw Error("another Julia");
+  // A program that calls a function which isn't there yet ends: it catches only a `MethodError`. The same program is asked again with that error
+  // caught too, so that the answers after it are compared as well.
+  const again: { out: string; err: string; code: number }[] = [];
+  await each(cases.flatMap((_, i) => (m.answers[i].includes("9006\n") ? [i] : [])), async i => {
+    const source = cases[i].source.replaceAll("err isa MethodError || rethrow()\n", "err isa MethodError || err isa UndefVarError && err.var === :f || rethrow()\n")
+      .replace(/(err\.var === :f \|\| rethrow\(\)\n\s*)println\(1\)/g, "$1println(err isa MethodError ? 1 : 9006)");
+    writeFileSync(join(work, `julia/${i}-caught.jl`), source);
+    again[i] = await command([julia, "--depwarn=error", "-O1", "--startup-file=no", "--threads=1", `${i}-caught.jl`], join(work, "julia"));
+  });
   const sums: Record<string, number[]> = {}, wrong: string[] = [];
   let by5 = 0, ended = 0;
   cases.forEach((c, i) => {
     const s = (sums[c.family] ??= [0, 0]), a = m.answers[i], b = said[i];
     s[0]++;
-    const rest = (t: string) => (c.family === "counter" ? t.slice(t.indexOf("\n")) : t); // number 5: the first line is a difference of two worlds
+    // number 5: the first line is a difference of two worlds. Both sides must say whether there is one
+    const rest = (t: string) => (c.family === "counter" ? String(Number(t.slice(0, t.indexOf("\n"))) > 0) + t.slice(t.indexOf("\n")) : t);
     const ends = a.indexOf("9006\n"); // a function that is not there yet: `UndefVarError`, which the program does not catch
-    const right = ends < 0 ? b.code === 0 && rest(a) === rest(b.out) : b.code === 1 && a.slice(0, ends) === b.out && /UndefVarError: `f` not defined/.test(b.err);
+    const right = ends < 0 ? b.code === 0 && !b.err && rest(a) === rest(b.out)
+      : b.code === 1 && a.slice(0, ends) === b.out && b.err.startsWith("ERROR: LoadError: UndefVarError: `f` not defined in `Main`\n") && again[i].code === 0 && !again[i].err && a === again[i].out;
     if (right) { s[1]++; ended += Number(ends >= 0); by5 += Number(ends < 0 && a !== b.out); }
     else wrong.push([c.family, i, a.replaceAll("\n", " "), b.out.replaceAll("\n", " "), b.code, b.err.split("\n")[0]].join("\t"));
   });
   writeFileSync(join(work, "wrong.tsv"), wrong.join("\n") + "\n");
-  console.log("family: programs, right", JSON.stringify(sums), `of these only the number of worlds differs (number 5): ${by5}; that end with an UndefVarError for a later function, as in rc2: ${ended}; wrong ${wrong.length}`);
+  console.log("family: programs, right", JSON.stringify(sums), `of these only the number of worlds differs (number 5): ${by5}; the same error on both sides, an UndefVarError for a later function: ${ended}; wrong ${wrong.length}`);
 }
 await { predict, compare }[process.argv[2] as "predict" | "compare"]();

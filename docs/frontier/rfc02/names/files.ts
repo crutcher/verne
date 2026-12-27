@@ -69,6 +69,8 @@ function ring(index: number): Program {
   const mods = [30, 40, 50];
   for (let i = 2; i > 0; --i) { const j = draw(i + 1); [mods[i], mods[j]] = [mods[j], mods[i]]; }
   const [a, b, c] = mods, x = name(), y = name(), z = name(), value = 2 + draw(5);
+  // A bare module has no `@__MODULE__`, but each has its own name.
+  const mine = (m: number, k: number) => expr(`Main.Base.println(Main.Base.Int(Core.isdefined(${spelled(m)}, :${spelled(k)})))`, "has 0 " + k);
   const kids = [
     [draw(3) ? put(value, x) : expr(`${spelled(x)} = ${value}`, `define ${x} (cell ${value})`)],
     [link(a, x, y)],
@@ -85,7 +87,7 @@ function ring(index: number): Program {
   const change = (m: number, e: E): E => {
     if (used === 3 || !draw(6)) return evaluate(0, e, m);
     const [path, number] = paths[used++];
-    files[path] = [...(draw(3) ? [] : [speak()]), e, ...(draw(2) ? [exists(pick([y, z]))] : []), ...(draw(4) ? [] : [stop, speak()])];
+    files[path] = [...(draw(3) ? [] : [speak()]), e, ...(draw(2) ? [mine(m, pick([y, z]))] : []), ...(draw(4) ? [] : [stop, speak()])];
     return load(0, number, 0, m);
   };
   const careful = (e: E) => (draw(3) ? attempt([e, ...looks()], [...looks(), say(51)]) : e);
