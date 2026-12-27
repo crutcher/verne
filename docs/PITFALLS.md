@@ -406,6 +406,13 @@ a sibling layer, so the rule is what to do before handing off.
   `o == N`: a number, even a named constant, ends up in the goal's name (`if-o-eq36`), and the
   predicate's goal is `if-is_colon` (#1766). `builtins.rt`'s `call` chain still has numbers until
   #1766's last layer.
+- **The spec's `op_of` is shut, so that the table's size never reaches a goal** (#2762). While it was an
+  `abbrev`, every goal about `op_of name` let the default tactic unfold the whole table, and each new row
+  made those goals dearer, until #2760's 18 rows pushed `sub_index` and `main_read` past the tactic. Now
+  `op_of name` is one unknown: reason from `known.op_of-o.ensures.value` and the `is_KEY` tests. To
+  compute it at a name written out, write `unfolding op_of` and import it from `Rattle.eval.specs.Ops`,
+  where it is declared (`Builtins`' `pub from` passes on a name that can't be unfolded), as
+  `proofs/Table.antt` and the generated `TableSound.antt` do.
 - **A change to a driver's wire format lands alone, first.** The `types` driver moved from hex text to
   bytes while three sibling layers added ops in the old format; the driver, `types.jl` and three
   generators each needed a repair in the batch (#1664).
