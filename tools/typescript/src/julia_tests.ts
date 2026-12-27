@@ -90,7 +90,8 @@
  * (#2541) by `tests/conformance/julia_tests/areas.tsv`: `test/strings/basic.jl` tests `base/strings/`,
  * `stdlib/X/test/…` the package X. Per file and per area it counts the tests, the programs extracted,
  * each verdict, and those in the expected-pass set, with the top refusal blockers (a refusal code, or a
- * name Verne lacks, or what the development mode named: `at:STATEMENT`) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
+ * name Verne lacks, or what the development mode named: `at:STATEMENT`, a `using` or `import` as the module it
+ * loads, `load:Dates`) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
  * `--json OUT` writes the export that `trajectory.py --tests` reads (`docs/design/julia-tests-coverage.json`).
  *
  * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool.
@@ -102,11 +103,13 @@ import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
 import { type Exports, extract, type Extracted, type FileShape, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
-import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
+import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
 import { agree, normalize } from "./compare.ts";
+
+export { loadBlocker, loads };
 
 export const DIR = join(ROOT, "tests", "conformance", "julia_tests");
 const BUILD = join(ROOT, "build", "julia_tests");
@@ -774,34 +777,6 @@ async function lacking(names: string[]): Promise<Set<string>> {
   return new Set(names.filter((n) => known.get(n) !== "ok"));
 }
 
-/**
- * The modules a program's `using` and `import` statements load, each `KEYWORD PATH` (`using Random`,
- * `import Base.Ryu`, `using .Mod`), a statement continued over lines (`import Base: a,` and its next
- * line) read whole: `import Base: a, b` loads `Base`, `using A, B as C` loads `A` and `B`.
- */
-export function loads(program: string): string[] {
-  const out = new Set<string>();
-  const lines = program.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^\s*(using|import)\s+(.*)$/.exec(lines[i] ?? "");
-    if (m === null) continue;
-    let rest = (m[2] ?? "").replace(/#.*$/, "");
-    while (/[,:]\s*$/.test(rest) && i + 1 < lines.length) rest += ` ${(lines[++i] ?? "").replace(/#.*$/, "").trim()}`;
-    const colon = /(?<!\.):/.exec(rest);
-    const paths = colon !== null ? [rest.slice(0, colon.index)] : rest.split(",");
-    for (const p of paths) {
-      const path = (p.trim().split(/\s+as\s+/)[0] ?? "").trim().replace(/\.:.*$/, "");
-      if (/^\.*\w+(\.\w+)*$/.test(path)) out.add(`${m[1]} ${path}`);
-    }
-  }
-  return [...out];
-}
-
-/** A load's blocker: `load:` and the module's path (`load:Random`, `load:Base.Ryu`), or `load:.` for any of the program's own modules. */
-export const loadBlocker = (load: string) => {
-  const path = load.split(" ")[1] ?? "";
-  return `load:${path.startsWith(".") ? "." : path}`;
-};
 
 /**
  * A blocker's issues, as `blockers.tsv` files them: a load's by its module's path or the nearest
