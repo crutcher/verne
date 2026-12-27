@@ -173,8 +173,9 @@ it, since a bug in it would be in both. `Rattle.eval.specs.Lemmas.Laws`.
 | `uncatchable-kinds` | What no handler takes is decided by the exception's kind alone: a refusal (`Unsupported`), running out of fuel (`Exhausted`) or the call-depth limit (`StackOverflowError`, #2240). |
 | `catch-limit`, `refused-never`, `unbound-never`, `unsupported-never`, `fuel-never`, `overflow-never` | Such an exception leaves the activation, the machine as it was, whatever handlers are open. |
 | `catch-catches`, `catch-none` | Anything else is caught by the innermost open handler; with none open, nothing is caught. |
+| `catch-stale` | A catch whose world's globals Verne doesn't hold (`stale`, #3140: its `try` may have rebound a name, or the current module gained a binding) is refused (R1565), the machine as it was. |
 | `catch-is`, `catch-parts`, `catch-closes`, `catch-handles` | All that a catch does: the innermost handler, closed (so no handler takes a second throw), its world back, the exception the newest being handled, the rest as it was. |
-| `catch-leaves` | What isn't caught is the exception itself, and leaves the machine as it was. |
+| `catch-leaves` | What isn't caught is the exception itself or a stale catch's refusal, and leaves the machine as it was. |
 
 ## Exported lemmas (`lemmas/Agree.antt`, #921)
 

@@ -43,17 +43,20 @@ ghost { use Rattle.eval.specs.Define as dd };
 ghost { use Rattle.eval.specs.Ambiguity as ams };
 ghost { from Rattle.types.specs.Sets use WellFormed };
 
-/// An open handler (`spec.Handler`, RFC 02): the statement its catch block starts at, and the world at its
-/// `enter`.
+/// An open handler (`spec.Handler`, RFC 02): the statement its catch block starts at, the world at its
+/// `enter`, whether the statements it covers may rebind a name, and how many bindings the current module had
+/// at its `enter` (#3140: a catch where either changed is refused).
 #[derive(Clone, Drop)]
 pub struct Handler {
     pub target: usize,
     pub world: u64,
+    pub rebinds: bool,
+    pub bindings: usize,
 }
 
 impl Model for Handler {
     ghost Value = { spec.Handler };
-    ghost Handler = { λ target world. record { target = target; world = world } };
+    ghost Handler = { λ target world rebinds bindings. record { target = target; world = world; rebinds = rebinds; bindings = bindings } };
 }
 
 /// A frame (`spec.Frame`): each slot's value, and each statement's once it has run.
@@ -143,6 +146,14 @@ pub fn catchable(y: &Exception) -> bool
     }
 }
 
+/// Whether a catch by `h` would read globals that its world doesn't hold (`spec.stale`, #3140): its `try` may
+/// have rebound a name, or the current module gained a binding since its `enter`.
+fn stale(h: &Handler, m: &Machine) -> bool
+    ensures { result ≡ spec.stale h.now m.now }
+{
+    h.rebinds | (h.bindings != crate::process::cur_count(&m.process))
+}
+
 /// What the running activation does with `y` (`spec.catch_in`, RFC 02): goes on at its innermost handler's
 /// catch block, that handler closed, `y` the newest exception being handled and the world the handler's; or
 /// leaves the activation with `y`, the machine as it was. Both evaluators ask it, and nothing else does.
@@ -152,6 +163,12 @@ pub fn catch_in(y: Exception, m: &mut Machine) -> Caught
 {
     if !catchable(&y) {
         return Caught::Fail(y);
+    }
+    let n = m.frame.handlers.len();
+    if n > 0 {
+        if stale(&m.frame.handlers[n - 1], m) {
+            return Caught::Fail(Exception::Refused(1565));
+        }
     }
     match m.frame.handlers.pop() {
         None => Caught::Fail(y),
@@ -2712,7 +2729,7 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
             None => SStepped::Fail(Exception::Refused(1506)),
         },
         // A `try`'s statements (#2091, #1637).
-        Stmt::Enter(l) => plain(enter_stmt(i, *l, m)),
+        Stmt::Enter(l) => plain(enter_stmt(ci, i, *l, m)),
         Stmt::Leave(hs) => plain(leave_stmt(hs.len(), m)),
         Stmt::PopException(h) => match read(ci, h, m) {
             Outcome::Ok(v) => plain(pop_to(v, m)),
@@ -2765,16 +2782,59 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
     }
 }
 
-/// `enter l` at statement `i` (`spec.enter_m`): a handler opens, its catch block at `l`, in the running world;
-/// its value is how many exceptions are being handled now.
-fn enter_stmt(i: usize, l: usize, m: &mut Machine) -> Stepped
-    ensures { result ≡ (spec.enter_m i l m.old).0 }
-    ensures { m.new ≡ (spec.enter_m i l m.old).1 }
+/// Whether a statement may change what a name is bound to, not only a global's value (`spec.rebinds`, #3140).
+fn rebinds(s: &Stmt) -> bool
+    ensures { result ≡ spec.rebinds s.now }
 {
+    match s {
+        Stmt::DeclareConst(_, _) => true,
+        Stmt::DeclareType(_, _) => true,
+        Stmt::DeclareStruct(_, _, _, _, _, _) => true,
+        Stmt::ReserveStruct(_, _, _, _) => true,
+        Stmt::FillStruct(_, _) => true,
+        Stmt::DeclareGlobal(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether any of the statements may rebind a name (`spec.rebinds_any`).
+fn rebinds_any(ss: &[Stmt]) -> bool
+    ensures { result ≡ spec.rebinds_any ss.now }
+{
+    for s in ss {
+        if rebinds(s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the statements a `try` entered at statement `i` covers, its catch block at `l`, may rebind a name
+/// (`spec.covered`).
+fn covers_rebind(code: &[Stmt], i: usize, l: usize) -> bool
+    ensures { result ≡ spec.rebinds_any (spec.covered code.now i l) }
+{
+    let a = if i <= code.len() { i } else { code.len() };
+    let (_, after) = code.split_at(a);
+    let n = if l > i { l - i - 1 } else { 0 };
+    let k = if n <= after.len() { n } else { after.len() };
+    let (front, _) = after.split_at(k);
+    rebinds_any(front)
+}
+
+/// `enter l` at statement `i` (`spec.enter_m`): a handler opens, its catch block at `l`, in the running world,
+/// with what a catch needs to tell whether that world's globals are Verne's (#3140); its value is how many
+/// exceptions are being handled now.
+fn enter_stmt(ci: &CodeInfo, i: usize, l: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.enter_m ci.now i l m.old).0 }
+    ensures { m.new ≡ (spec.enter_m ci.now i l m.old).1 }
+{
+    let r = covers_rebind(&ci.code, i, l);
+    let b = crate::process::cur_count(&m.process);
     let d = m.frame.excs.len();
     put_value(i, Value::Int(d as u64), m);
     let w = m.world;
-    m.frame.handlers.push(Handler { target: l, world: w });
+    m.frame.handlers.push(Handler { target: l, world: w, rebinds: r, bindings: b });
     Stepped::Done(Control::Next)
 }
 

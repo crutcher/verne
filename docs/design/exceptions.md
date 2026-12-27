@@ -47,6 +47,11 @@ of the statement see constants and methods as before the `try`, until `latestwor
 top-level statement (`world_catch`). A normal `leave` keeps the newer world (`world_leave`). Which
 bindings have a world range is in [world-age.md](world-age.md).
 
+Verne restores the world on a catch, so methods agree. Its globals have one binding per name, the newest,
+not one per world, so until #3140 a catch that could see an older binding is refused (R1565, `stale` in
+`EvalIr.antt`): when the statements the `try` covers may rebind a name (a constant, type, struct or typed
+global), or the current module gained a binding since the `enter`.
+
 ## Lowering the arms
 
 `catch` and `finally` together are a `try`/`catch`/`else` inside a `try`/`finally`

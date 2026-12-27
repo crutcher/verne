@@ -67,10 +67,14 @@ use Rattle.eval.specs.Construct as cs
 -- ---- The machine
 
 -- An open handler (RFC 02; napes's `Handler` on `rfc02/next`): the statement its catch block starts at, and the
--- world at its `enter`, which a catch goes back to.
+-- world at its `enter`, which a catch goes back to. Then what a catch needs to tell whether that world's
+-- globals are the ones Verne holds (#3140): whether the statements it covers may rebind a name (`rebinds_any`),
+-- and how many bindings the current module had at its `enter` (`pr.cur_count`).
 pub record Handler : Type 0 where
   pub target : ℕ
   pub world : ℕ
+  pub rebinds : Bool
+  pub bindings : ℕ
 
 -- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; the
 -- static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level; the
@@ -174,14 +178,22 @@ catchable y = catches_kind (exception_kind y)
 abbrev pub handling : Handler → Exception → Machine → Machine
 handling h y m = with_world (Handler.world h) (with_handling (rest (handlers m)) (excs m ++ (y ∷ [])) m)
 
+-- Whether a catch by `h` would read globals that its world doesn't hold (#3140). A catch block runs in its
+-- `try`'s world (rc1's `jl_eh_restore_state`), where a binding the `try` made or changed isn't seen yet:
+-- 1.14 gives each a new partition, in a new world. Verne's globals have one binding per name, the newest, so
+-- a catch after the `try` rebound a name, or after the current module gained one, is refused (R1565).
+-- Unfoldable, so that a proof about `catch_in` splits on it once, not on each of its parts.
+unfoldable pub stale : Handler → Machine → Bool
+stale h m = Handler.rebinds h || not (eqb (Handler.bindings h) (pr.cur_count (Machine.process m)))
+
 -- What the running activation does with `y`: goes on at its innermost handler's catch block (the statement
 -- given), or leaves the activation with `y`, the machine as it was: when `y` may not be caught, or no handler
--- is open.
+-- is open. A catch whose world's globals Verne doesn't hold (`stale`) is refused instead, the machine as it was.
 abbrev pub catch_in : Exception → MS Machine ℕ
 catch_in y m = cond (catchable y)
   (elim (top (handlers m)) [
     | none ↦ (stop y, m)
-    | some h ↦ (done (Handler.target h), handling h y m)
+    | some h ↦ cond (stale h m) (stop (refused 1565), m) (done (Handler.target h), handling h y m)
   ])
   (stop y, m)
 
@@ -1250,11 +1262,36 @@ new_m i vs m =
 
 -- ---- A `try`'s statements (RFC 02, #1637; napes's `enter_m`, `leave_m`, `pop_to` and `the_exception_m`)
 
--- `enter l` at statement `i`: a handler opens, its catch block at `l`, in the running world. Its value, the
--- token that `leave` and `pop_exception` name it by, is how many exceptions are being handled now.
-abbrev pub enter_m : ℕ → ℕ → MS Machine Control
-enter_m i l m = (done next,
-  with_handling (handlers m ++ (record { target = l; world = Machine.world m } ∷ [])) (excs m) (put_value i (int (length (excs m))) m))
+-- Whether a statement may change what a name is bound to, not only a global's value (#3140): a constant, an
+-- abstract type, a struct, or a global's declared type. In 1.14 each gives the binding a new partition.
+abbrev pub rebinds : Stmt → Bool
+rebinds (declare_const t x) = true
+rebinds (declare_type t x) = true
+rebinds (declare_struct t x mu fs ts ps) = true
+rebinds (reserve_struct t x mu fs) = true
+rebinds (fill_struct x ts) = true
+rebinds (declare_global t x) = true
+rebinds other = false
+
+abbrev pub rebinds_any : List Stmt → Bool
+rebinds_any [] = false
+rebinds_any (s ∷ ss) = rebinds s || rebinds_any ss
+
+-- The statements of `code` that a `try` entered at statement `i` covers, its catch block at `l`: those after
+-- the `enter` and before the catch block (statement `j` is element `j - 1`), as far as the code goes.
+abbrev pub covered : List Stmt → ℕ → ℕ → List Stmt
+covered code i l =
+  let after = drop (cond (leb i (length code)) i (length code)) code in
+  take (cond (leb (l - suc i) (length after)) (l - suc i) (length after)) after
+
+-- `enter l` at statement `i`: a handler opens, its catch block at `l`, in the running world, with what a catch
+-- needs to tell whether that world's globals are Verne's (`stale`). Its value, the token that `leave` and
+-- `pop_exception` name it by, is how many exceptions are being handled now.
+abbrev pub enter_m : CodeInfo → ℕ → ℕ → MS Machine Control
+enter_m ci i l m = (done next,
+  with_handling (handlers m ++ (record { target = l; world = Machine.world m;
+      rebinds = rebinds_any (covered (CodeInfo.code ci) i l); bindings = pr.cur_count (Machine.process m) } ∷ []))
+    (excs m) (put_value i (int (length (excs m))) m))
 
 -- `leave` of `n` handlers, the innermost first.
 abbrev pub leave_m : ℕ → MS Machine Control
@@ -1303,7 +1340,7 @@ local_step bs ci i (static_param k) = λ m. elim (static_at (Frame.statics (Mach
   | some v ↦ (done next, put_value i v m)
   | none ↦ (stop (refused 1506), m) ]
 -- A `try`'s statements (#2091, #1637).
-local_step bs ci i (enter l) = enter_m i l
+local_step bs ci i (enter l) = enter_m ci i l
 local_step bs ci i (leave hs) = leave_m (length hs)
 local_step bs ci i (pop_exception h) = bind (read_m ci h) pop_to
 local_step bs ci i the_exception = the_exception_m i
