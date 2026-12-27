@@ -778,6 +778,110 @@ fn bigf_in(vs: &[Value]) -> bool
     false
 }
 
+// ---- `BigFloat` arithmetic (#1450, layer 6): at rc1's default 256 bits, rounded to nearest
+
+/// An integer as `BigFloat(x)` makes it, rounded to 256 bits (`b.int_mp`).
+fn int_mp(n: &BigInt) -> BigFloat
+    ensures { result ≡ b.int_mp n.now }
+{
+    BigFloat::from_bigint(n, 256, Mode::Nearest)
+}
+
+/// A float as `BigFloat(x)` makes it, exactly (`b.float_mp`).
+fn float_mp(y: f64) -> BigFloat
+    ensures { result ≡ b.float_mp y }
+{
+    BigFloat::from_f64(y, 256, Mode::Nearest)
+}
+
+/// A number exactly, as mpfr.jl's mixed methods read it (`b.exact_mp`); none for what is no number.
+fn exact_mp(v: &Value) -> Option<BigFloat>
+    ensures { result ≡ b.exact_mp v.now }
+{
+    match v {
+        Value::BigFloat(x) => Some(x.as_ref().clone()),
+        Value::Float(y) => Some(BigFloat::from_f64(*y, 53, Mode::Nearest)),
+        other => match as_big(other) {
+            Some(n) => {
+                let w = n.magnitude().bit_length();
+                let bits = if w == 0 { 1 } else { w };
+                if bits < (1 << 62) {
+                    Some(BigFloat::from_bigint(&n, bits as u64, Mode::Nearest))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+    }
+}
+
+/// Whether an operation takes a `BigFloat` (`b.bigf_arith_op`): `+ - * /` and `< <= > >=`.
+fn bigf_arith_op(o: u64) -> bool
+    ensures { result ≡ b.bigf_arith_op o }
+{
+    ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o) | ops::is_divide(o) | ops::is_lt(o) | ops::is_le(o)
+        | ops::is_gt(o) | ops::is_ge(o)
+}
+
+/// An operation on two `BigFloat`s (`b.bigf_arith`): arithmetic at 256 bits, comparisons exactly.
+fn bigf_arith(o: u64, x: &BigFloat, y: &BigFloat) -> Outcome
+    ensures { result ≡ b.bigf_arith o x.now y.now }
+{
+    if ops::is_plus(o) {
+        bigf_value(x.add(y, 256, Mode::Nearest))
+    } else if ops::is_minus(o) {
+        bigf_value(x.sub(y, 256, Mode::Nearest))
+    } else if ops::is_times(o) {
+        bigf_value(x.mul(y, 256, Mode::Nearest))
+    } else if ops::is_divide(o) {
+        bigf_value(x.div(y, 256, Mode::Nearest))
+    } else if ops::is_lt(o) {
+        Outcome::Ok(Value::Bool(x.lt(y)))
+    } else if ops::is_le(o) {
+        Outcome::Ok(Value::Bool(x.le(y)))
+    } else if ops::is_gt(o) {
+        Outcome::Ok(Value::Bool(y.lt(x)))
+    } else if ops::is_ge(o) {
+        Outcome::Ok(Value::Bool(y.le(x)))
+    } else {
+        Outcome::Thrown(Exception::Refused(1456))
+    }
+}
+
+/// Two values, one a `BigFloat` (`b.bigfs`): the other exactly, but a `BigInt` divided by one is
+/// rounded to 256 bits first.
+fn bigfs(o: u64, a: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.bigfs o a.now c.now }
+{
+    let y = match exact_mp(c) {
+        Some(y) => y,
+        None => return Outcome::Thrown(Exception::Refused(1456)),
+    };
+    if let Value::BigInt(n) = a {
+        if ops::is_divide(o) {
+            return bigf_arith(o, &int_mp(n), &y);
+        }
+    }
+    match exact_mp(a) {
+        Some(x) => bigf_arith(o, &x, &y),
+        None => Outcome::Thrown(Exception::Refused(1456)),
+    }
+}
+
+/// One `BigFloat` (`b.bigf_unary`): `+x` itself, `-x` negated, anything else refused.
+fn bigf_unary(o: u64, x: &BigFloat) -> Outcome
+    ensures { result ≡ b.bigf_unary o x.now }
+{
+    if ops::is_plus(o) {
+        Outcome::Ok(Value::BigFloat(Box::new(x.clone())))
+    } else if ops::is_minus(o) {
+        Outcome::Ok(Value::BigFloat(Box::new(x.negate())))
+    } else {
+        Outcome::Thrown(Exception::Refused(1456))
+    }
+}
+
 // ---- `BigInt` arithmetic (#1450, layer 3): bigint's operations, called by their contracts
 
 /// A `BigInt` result (`b.big_value`).
@@ -870,7 +974,7 @@ fn big_ints(o: u64, name: &[u8], x: &BigInt, y: &BigInt) -> Outcome
     } else if ops::is_ge(o) {
         Outcome::Ok(Value::Bool(!x.less(y)))
     } else if ops::is_divide(o) {
-        Outcome::Thrown(Exception::Refused(1452))
+        bigf_arith(o, &int_mp(x), &int_mp(y))
     } else {
         method_error(name)
     }
@@ -905,7 +1009,7 @@ fn flip_cmp(o: u64) -> u64
 }
 
 /// A `BigInt` and a float, the float on the left if `swapped` (`b.big_float_op`): compared exactly, never
-/// true of a NaN; arithmetic refused until `BigFloat`.
+/// true of a NaN; `+ - * /` of both as `BigFloat`s; the divisions refused (layer 8).
 fn big_float_op(o: u64, x: &BigInt, y: f64, swapped: bool) -> Outcome
     ensures { result ≡ b.big_float_op o x.now y swapped }
 {
@@ -913,6 +1017,12 @@ fn big_float_op(o: u64, x: &BigInt, y: f64, swapped: bool) -> Outcome
         let e = if swapped { flip_cmp(o) } else { o };
         let s = x.cmp_f64(y);
         Outcome::Ok(Value::Bool(float64::feq(y, y) & big_float_cmp(e, s)))
+    } else if ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o) | ops::is_divide(o) {
+        if swapped {
+            bigf_arith(o, &float_mp(y), &int_mp(x))
+        } else {
+            bigf_arith(o, &int_mp(x), &float_mp(y))
+        }
     } else {
         Outcome::Thrown(Exception::Refused(1452))
     }
@@ -2603,6 +2713,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if ops::is_not_egal(o) {
         Outcome::Ok(Value::Bool(!identical(a, c)))
+    } else if is_bigf(a) | is_bigf(c) {
+        bigfs(o, a, c)
     } else if is_big(a) | is_big(c) {
         bigs(o, name, a, c)
     } else if (ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o)) & (is_range(a) | is_range(c)) {
@@ -2752,6 +2864,9 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
     }
     if let Value::BigInt(x) = a {
         return big_unary(o, name, x);
+    }
+    if let Value::BigFloat(x) = a {
+        return bigf_unary(o, x);
     }
     if is_fixed(a) {
         return fixed_unary(o, name, a);
@@ -4408,6 +4523,7 @@ fn nested_hold(v: &Value) -> bool
 {
     match v {
         Value::BigInt(_) => false,
+        Value::BigFloat(_) => false,
         other => 0 < big_hold(other),
     }
 }
@@ -4454,6 +4570,9 @@ fn big_refusal(o: u64, vs: &[Value]) -> u64
     }
     if 0 < holds_in(vs) {
         if bigf_in(vs) {
+            if bigf_arith_op(o) & !nested_in(vs) {
+                return 0;
+            }
             return 1456;
         }
         if big_arith(o) & !nested_in(vs) {

@@ -35,7 +35,7 @@ from RattleIntegers.Integer use ℤ, pos, neg_ℤ, eqb_ℤ, ltb_ℤ, magnitude, 
 from Rattle.bigint.types use Division, Truncate, Floor, Ceiling
 use Rattle.bigint.specs as bi
 use Rattle.bigfloat.specs as bf
-from Rattle.bigfloat.specs use Mp, mp
+from Rattle.bigfloat.specs use Mp, mp, Big
 from Rattle.bigfloat.types use Nearest
 use Rattle.numtext.specs as nt
 use Rattle.nat.specs as nw
@@ -337,6 +337,71 @@ abbrev pub bigf_equal : Value → Value → Bool
 bigf_equal (bigfloat x) b = bigf_eq_with x b
 bigf_equal a b = elim b [ | bigfloat y ↦ bigf_eq_with y a | other ↦ false ]
 
+-- ---- `BigFloat` arithmetic (#1450, layer 6), at rc1's default precision, 256 bits, rounded to nearest
+
+-- An integer as `BigFloat(x)` makes it (promotion's `convert`): rounded to 256 bits.
+abbrev pub int_mp : ℤ → Mp
+int_mp n = mp 256 (bf.round_exact Nearest 256 (ltb_ℤ n (pos 0)) (magnitude n) (pos 0))
+
+-- A float as `BigFloat(x)` makes it: exactly, at 256 bits.
+abbrev pub float_mp : Float → Mp
+float_mp y = mp 256 (bf.of_float_value Nearest 256 y)
+
+-- A number as an operand of mpfr.jl's methods with a `BigFloat` (`mpfr_add_z`, `_d`, `_si`, `_ui`, and
+-- after promotion of a `Bool` or a 128-bit integer, which 256 bits hold): exactly. An integer of 2^62
+-- bits or more, which no `BigInt` reaches, and anything that is no number, none.
+abbrev pub exact_mp : Value → Option Mp
+exact_mp (bigfloat x) = some x
+exact_mp (float y) = some (mp 53 (bf.of_float_value Nearest 53 y))
+exact_mp other = elim (as_big other) [
+  | some n ↦ cond (ltb (exact_bits n) (2 ^ 62))
+      (some (mp (exact_bits n) (bf.round_exact Nearest (exact_bits n) (ltb_ℤ n (pos 0)) (magnitude n) (pos 0))))
+      none
+  | none ↦ none
+]
+
+-- The operations that take a `BigFloat` (layer 6): `+ - * /` and the comparisons `< <= > >=`.
+abbrev pub bigf_arith_op : ℕ → Bool
+bigf_arith_op o = ops.is_plus o || ops.is_minus o || ops.is_times o || ops.is_divide o || ops.is_lt o || ops.is_le o
+  || ops.is_gt o || ops.is_ge o
+
+-- `+`, `-`, `*` or `/` of two `BigFloat`s, the first of precision `p` and value `v`, the second of `q` and
+-- `w`: a new one at 256 bits, rounded to nearest (MPFR's `mpfr_add`, `_sub`, `_mul`, `_div`); `<`, `<=`,
+-- `>` and `>=` exactly, false with a NaN (`mpfr_less_p`, `_lessequal_p`). Anything else refused (1456:
+-- `div`, `rem`, `mod`, `fld`, `cld` and `^` are layer 8's).
+abbrev pub bigf_arith_of : ℕ → ℕ → Big → ℕ → Big → Outcome
+bigf_arith_of o p v q w =
+  cond (ops.is_plus o) (bigf_value (mp 256 (bf.add_value Nearest 256 p v q w))) (
+  cond (ops.is_minus o) (bigf_value (mp 256 (bf.add_value Nearest 256 p v q (bf.neg_big w)))) (
+  cond (ops.is_times o) (bigf_value (mp 256 (bf.mul_value Nearest 256 p v q w))) (
+  cond (ops.is_divide o) (bigf_value (mp 256 (bf.div_value Nearest 256 p v q w))) (
+  cond (ops.is_lt o) (ok (bool (bf.lt_value p v q w))) (
+  cond (ops.is_le o) (ok (bool (bf.le_value p v q w))) (
+  cond (ops.is_gt o) (ok (bool (bf.lt_value q w p v))) (
+  cond (ops.is_ge o) (ok (bool (bf.le_value q w p v))) (thrown (refused 1456)))))))))
+
+abbrev pub bigf_arith : ℕ → Mp → Mp → Outcome
+bigf_arith o x y = bigf_arith_of o (bf.precision_of x) (bf.value_of x) (bf.precision_of y) (bf.value_of y)
+
+-- Two values, one a `BigFloat`: the other read exactly (`exact_mp`), but for `/` of a `BigInt` by a
+-- `BigFloat`, which has no `mpfr_z_div` and promotes the `BigInt` to 256 bits first. A value that is no
+-- number refused (1456: Julia's `MethodError` lists candidates Verne doesn't have).
+abbrev pub bigfs : ℕ → Value → Value → Outcome
+bigfs o (bigint n) b = elim (exact_mp b) [
+  | some y ↦ cond (ops.is_divide o) (bigf_arith o (int_mp n) y)
+      (elim (exact_mp (bigint n)) [ | some x ↦ bigf_arith o x y | none ↦ thrown (refused 1456) ])
+  | none ↦ thrown (refused 1456)
+]
+bigfs o a b = elim (exact_mp a) [
+  | some x ↦ elim (exact_mp b) [ | some y ↦ bigf_arith o x y | none ↦ thrown (refused 1456) ]
+  | none ↦ thrown (refused 1456)
+]
+
+-- One `BigFloat`: `+x` is itself; `-x` negated, at its precision (`mpfr_neg`); anything else refused (1456).
+abbrev pub bigf_unary : ℕ → Mp → Outcome
+bigf_unary o x = cond (ops.is_plus o) (ok (bigfloat x))
+  (cond (ops.is_minus o) (ok (bigfloat (mp (bf.precision_of x) (bf.neg_big (bf.value_of x))))) (thrown (refused 1456)))
+
 -- ---- `BigInt` arithmetic (#1450, layer 3), on the integers themselves (bigint's contracts)
 
 abbrev pub big_value : ℤ → Outcome
@@ -368,7 +433,8 @@ big_shift left x c = cond (cond left (not (ltb_ℤ c (pos 0))) (ltb_ℤ c (pos 0
 
 -- Two integers, one a `BigInt`, promoted to `BigInt` as rc1's `promote_rule(::Type{BigInt}, ::Type{<:Integer})`
 -- does: `+ - *`, `& | ⊻` on two's complement, the divisions, the shifts and the comparisons, exact. `/` gives a
--- `BigFloat`, which isn't a value yet (1452). `~` of two has no method.
+-- `BigFloat`, of each rounded to 256 bits (gmp.jl's `/(x::BigInt, y::BigInt) = float(x)/float(y)`). `~` of
+-- two has no method.
 abbrev pub big_ints : ℕ → List ℕ → ℤ → ℤ → Outcome
 big_ints o name x y =
   cond (ops.is_plus o) (big_value (x +ℤ y)) (
@@ -383,7 +449,7 @@ big_ints o name x y =
   cond (ops.is_le o) (ok (bool (not (ltb_ℤ y x)))) (
   cond (ops.is_gt o) (ok (bool (ltb_ℤ y x))) (
   cond (ops.is_ge o) (ok (bool (not (ltb_ℤ x y)))) (
-  cond (ops.is_divide o) (thrown (refused 1452)) (thrown (method_error name []))))))))))))))
+  cond (ops.is_divide o) (bigf_arith o (int_mp x) (int_mp y)) (thrown (method_error name []))))))))))))))
 
 -- Comparison `e` (17 `<`, 18 `<=`, 19 `>`, 20 `>=`) of an integer and a float, from `bi.cmp_float`'s sign.
 abbrev pub big_float_cmp : ℕ → ℤ → Bool
@@ -395,12 +461,15 @@ abbrev pub flip_cmp : ℕ → ℕ
 flip_cmp o = cond (leb o ops.OP_LE) (o + 2) (o - 2)
 
 -- A `BigInt` `x` and a float `y`, the float on the left when `swapped`. A comparison is exact, with no
--- rounding of `x` (gmp.jl's `cmp(::BigInt, ::CdoubleMax)`), and false for a NaN. Arithmetic gives a
--- `BigFloat`, which isn't a value yet (1452).
+-- rounding of `x` (gmp.jl's `cmp(::BigInt, ::CdoubleMax)`), and false for a NaN. `+ - * /` promote both to
+-- `BigFloat`s, `x` rounded to 256 bits, and give one (layer 6); the divisions `div`, `rem`, `mod`, `fld`
+-- and `cld` of one are refused (1452) until layer 8.
 abbrev pub big_float_op : ℕ → ℤ → Float → Bool → Outcome
 big_float_op o x y swapped = cond (leb ops.OP_LT o && leb o ops.OP_GE)
   (ok (bool (f.feq y y && big_float_cmp (cond swapped (flip_cmp o) o) (bi.cmp_float x y))))
-  (thrown (refused 1452))
+  (cond (ops.is_plus o || ops.is_minus o || ops.is_times o || ops.is_divide o)
+    (cond swapped (bigf_arith o (float_mp y) (int_mp x)) (bigf_arith o (int_mp x) (float_mp y)))
+    (thrown (refused 1452)))
 
 -- Two values, at least one a `BigInt`: two integers by `big_ints`, but a shift of an integer by a `BigInt`
 -- count is refused (rc1's result has the shifted integer's type); a `BigInt` and a float by
@@ -731,11 +800,12 @@ binary o name a b =
   cond (ops.is_ne o) (ok (bool (not (equal a b)))) (
   cond (ops.is_egal o) (ok (bool (identical a b))) (
   cond (ops.is_not_egal o) (ok (bool (not (identical a b)))) (
+  cond (is_bigf a || is_bigf b) (bigfs o a b) (
   cond (is_big a || is_big b) (bigs o name a b) (
   cond ((ops.is_plus o || ops.is_minus o || ops.is_times o) && (is_range a || is_range b)) (thrown unsupported) (
   cond (leb ops.OP_LT o && leb o ops.OP_GE && (is_seq a || is_seq b)) (ordered o a b)
     (cond (is_fixed a || is_fixed b) (fixeds o name a b)
-      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))))))))
+      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b))))))))))))
 
 -- A conversion of one value (28 `Float64`, 29 `Int64`, 30 `Bool`): exact, or `InexactError`; `nothing`
 -- is a `MethodError`.
@@ -811,6 +881,7 @@ egal_arity few = arity_thrown (bytes "===") few 2
 abbrev pub unary : ℕ → List ℕ → Value → Outcome
 unary o name (bigint x) = cond (ops.is_egal o) (egal_arity true) (cond (big_ctor o) (big_of o (bigint x))
   (big_unary o name x))
+unary o name (bigfloat x) = cond (ops.is_egal o) (egal_arity true) (cond (big_ctor o) (big_of o (bigfloat x)) (bigf_unary o x))
 unary o name a = cond (ops.is_egal o) (egal_arity true) (cond (big_ctor o) (big_of o a) (
   cond (is_fixed a) (fixed_unary o name a) (
   cond (ops.is_plus o) (elim (as_int a) [ | some x ↦ ok (int x) | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
@@ -2430,9 +2501,10 @@ big_moves o = ops.is_length o || ops.is_getindex o || ops.is_indexed_iterate o |
 abbrev pub big_arith : ℕ → Bool
 big_arith o = (leb ops.OP_PLUS o && leb o ops.OP_USHR) || (leb ops.OP_LT o && leb o ops.OP_GE) || ops.is_bnot o || ops.is_divide o
 
--- A value that holds a `BigInt` inside a tuple or an instance, not as itself.
+-- A value that holds a `BigInt` or a `BigFloat` inside a tuple or an instance, not as itself.
 abbrev pub nested_hold : Value → Bool
 nested_hold (bigint x) = false
+nested_hold (bigfloat x) = false
 nested_hold other = ltb 0 (big_hold other)
 
 abbrev pub nested_in : List Value → Bool
@@ -2455,13 +2527,15 @@ one_arg other = false
 -- an instance). The operations that read one take it anywhere: `===` and `!==` compare two by their
 -- integers, and so does `==` of two instances that hold them (the maintainer's decision on #1450, option
 -- (B); 1451, which refused them, is retired). A `BigFloat` (layer 5b) is read by the same operations,
--- but for `getfield` of one; any other operation on one is refused (1456), until its arithmetic (layer 6).
+-- but for `getfield` of one; and so is its arithmetic (layer 6: `+ - * /` and the comparisons, `bigfs`),
+-- but not inside a tuple or an instance; any other operation on one is refused (1456).
 abbrev pub big_refusal : ℕ → List Value → ℕ
 big_refusal o vs = cond (big_ctor o) (cond (one_arg vs) 0 1454)
   (cond (big_reads o) (cond (ops.is_getfield o && eqb (kind0 vs) 7) 1456 0)
   (cond (big_moves o) (cond (eqb (kind0 vs) 6 || eqb (kind1 vs) 6 || eqb (kind2 vs) 6) 1450
       (cond (eqb (kind0 vs) 7 || eqb (kind1 vs) 7 || eqb (kind2 vs) 7) 1456 0))
-    (cond (ltb 0 (holds_in vs)) (cond (bigf_in vs) 1456 (cond (big_arith o && not (nested_in vs)) 0 1450)) 0)))
+    (cond (ltb 0 (holds_in vs)) (cond (bigf_in vs) (cond (bigf_arith_op o && not (nested_in vs)) 0 1456)
+      (cond (big_arith o && not (nested_in vs)) 0 1450)) 0)))
 
 -- Whether no argument is a range.
 abbrev pub no_range : List Value → Bool
