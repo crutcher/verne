@@ -24,6 +24,8 @@ names. Include all roots, follow object types and cells, and reserve future name
 [Support](src/Support.antt) spells out the edges through values, code, definitions and
 tasks. An interrupt may carry a reference, and so may a host's reply with the result of a
 nested evaluation. Every other reply carries only data.
+A waiting task also keeps what its question does not show: where a read puts its bytes, and
+the binding that an import still has to make.
 Everything outside the heap stays identical.
 
 * `whole` preserves this relation and the host's view for any thread and permitted input.
