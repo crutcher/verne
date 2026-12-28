@@ -15,9 +15,9 @@ function possible(@nospecialize(s), @nospecialize(x))
     s isa Union && return possible(s.a, x) || possible(s.b, x)
     s isa TypeVar && return (s.lb !== Union{} || possible(s.ub, x))
     s isa Core.TypeofVararg && return !isdefined(s, :T) || possible(s.T, x)
-    if x isa Core.TypeEgal || x isa NamedTuple
+    if x isa Union{Core.TypeEq,Core.TypeEgal,NamedTuple}
         if s isa Union{Core.TypeEq,Core.TypeEgal}
-            a, b = Base.unwrap_unionall(x.T), s.T
+            a, b = first_old(Base.unwrap_unionall(x.T)), s.T
             if a isa DataType
                 b === Union{} && return false
                 b isa TypeVar && return (b.lb !== Union{} || a <: Core.AnyType || may_accept(b.ub, ancestors(a)))
@@ -28,11 +28,23 @@ function possible(@nospecialize(s), @nospecialize(x))
         end
         return may_accept(s, ancestors(typeof(x.T)))
     end
+    x = first_old(x)
     x isa DataType && !(x <: Core.AnyType) || return true
     may_accept(s, ancestors(x))
 end
 
 include("live.jl")
+
+# Keep the kind separate. A child of an old parametric type need not
+# have any parameters itself. Only the declaration and its ancestors
+# are used by the filter, never the child's parameters.
+function first_old(@nospecialize(a))
+    while a isa DataType &&
+            of_programs(a.name.module) && !(a.name in OLD_TYPES)
+        a = supertype(a)
+    end
+    a
+end
 
 # The toy calls this proxy to read the compiler's recorded answer. It
 # must represent a particular method, not shadow the entire generic.
@@ -46,9 +58,12 @@ end
 
 # The same numbers as Rivals.key. Do not add declarations for new
 # program types. Unknown slots (zero) never eliminate a method.
+# Core.Typeof on an open body can give TypeEq. Its head can guide
+# lookup too. No such open tuple may serve as point evidence.
 function slotkey(@nospecialize(x))
-    a = x isa Core.TypeEgal ? Base.unwrap_unionall(x.T) : x
-    a isa DataType && (haskey(NUMBER, a.name) || !of_programs(a.name.module) || a.name in OLD_TYPES) || return 0
+    a = x isa Union{Core.TypeEq,Core.TypeEgal} ? Base.unwrap_unionall(x.T) : x
+    a = first_old(a)
+    a isa DataType || return 0
     3 * number(a.name) + (x isa DataType ? 1 : x.T isa DataType ? 2 : 3)
 end
 
@@ -69,7 +84,7 @@ function leaf(ms, ts)
     try
         sigs = Any[ty(m.sig) for m in ms]
         all(flat, ms) && return app("Rv.check", sigs)
-        pts = Any[(ty(t), Any[ty(m.sig) for m in ms if t <: m.sig]) for t in ts if !is_new(t)]
+        pts = Any[(ty(t), Any[ty(m.sig) for m in ms if t <: m.sig]) for t in ts if !is_new(t) && !Base.has_free_typevars(t)]
         isempty(pts) ? app("Rv.absent") : app("Rv.points", sigs, pts)
     catch e
         e isa NoPlace || rethrow()
@@ -123,7 +138,7 @@ function indexed(old)
         push!(get!(() -> Method[], groups, s isa DataType ? s.name : nothing), m)
     end
     function family(@nospecialize(f))
-        a = f isa Core.TypeEgal ? typeof(f.T) : f
+        a = f isa Union{Core.TypeEq,Core.TypeEgal} ? typeof(f.T) : first_old(f)
         a isa DataType || return old
         candidates = copy(get(groups,nothing,Method[]))
         for n in ancestors(a)
@@ -181,8 +196,32 @@ function census(programs, calls, held, old, family)
 end
 
 const asked_calls = IdDict{Any,Base.IdSet{Any}}()
+
+# A constructor with a known identity can be checked even when its
+# arguments contain new closures. Require the checker to see this exact
+# callee. Bind all variables around the first slot before testing it.
+function constructors(group, ms, broad)
+    tree = broad
+    fs = unique(t.parameters[1] for t in group if is_new(t) || slotkey(t.parameters[1]) == 0)
+    for f in fs
+        f isa Core.TypeEgal && !is_new(f) && !Base.has_free_typevars(f) || continue
+        subset = filter(t -> t.parameters[1] === f, group)
+        rest = filter(ms) do m
+            s = slot(m,1)
+            s isa Core.TypeofVararg || f <: Base.rewrap_unionall(s, m.sig)
+        end
+        tree = app("Rv.pin", ty(f), branches(subset, rest, 1), tree)
+    end
+    tree
+end
+
 function exclusions(programs, calls, methods, without)
     old = live_methods()
+    # A signature can name an old declaration without a global binding.
+    # Never look past that declaration to a more general ancestor.
+    for m in old
+        type_names(tn -> push!(OLD_TYPES, tn), m.sig)
+    end
     family = indexed(old)
     held = Base.IdSet{Method}(r.method for r in methods)
     if any(m -> m.module === K.Recorded && m.name === :return_type, held)
@@ -193,15 +232,22 @@ function exclusions(programs, calls, methods, without)
     filter!(t -> !any(m -> t <: m.sig, old), without)
     ts = by_text(unique(original(t) for t in calls if t isa DataType && !isempty(t.parameters)))
     haskey(ENV, "AUDIT") && census(programs,ts,held,old,family)
+    for p in programs, t in get(open_calls, p, Base.IdSet{Any}())
+        t isa DataType && !isempty(t.parameters) && push!(ts, original(t))
+    end
     groups = Dict{Int,Vector{Any}}()
     for t in ts
         k = slotkey(t.parameters[1])
-        k == 0 || push!(get!(() -> Any[], groups, k), t)
+        push!(get!(() -> Any[], groups, k), t)
     end
     divide(map(sort!(collect(keys(groups)))) do k
         group = groups[k]
-        ms = filter(m -> !(m in held), family(first(group).parameters[1]))
-        (k, branches(group, ms, 1))
+        if k == 0
+            (k, constructors(group, filter(m -> !(m in held), old), app("Rv.absent")))
+        else
+            ms = filter(m -> !(m in held), family(first(group).parameters[1]))
+            (k, constructors(group, ms, branches(group, ms, 1)))
+        end
     end)
 end
 
@@ -211,7 +257,7 @@ function write_index(io, tree)
         replace(whole(tree), " (Rv.fork " => "\n  (Rv.fork "))
 end
 
-# Keep free variables out of the finite index. Check all the questions
+# Keep free variables out of point evidence. Check all the questions
 # whose tuple had to be broadened for that index, before broadening.
 const open_calls = IdDict{Any,Base.IdSet{Any}}()
 function audit_open(folder, programs, old, held)

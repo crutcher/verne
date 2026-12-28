@@ -19,3 +19,14 @@ bounded(::T) where {Tuple{Int}<:T<:Union{}} = 2
 bounded(::String) = 3
 bounded(::Float64) = 4
 t6() = bounded((1.0,))
+
+# The trace uses a type object. The missing specialization is for
+# another type object of the very same kind.
+picktype(::Type) = 1
+picktype(::Type{Int}) = 2
+t7() = picktype(Float64)
+
+# Any has no method for this call. A new child of Parent inherits one.
+abstract type Parent end
+(::Type{T})(::Int) where T<:Parent = 3
+t8() = (identity(Parent); applicable(Any, 1))

@@ -9,11 +9,13 @@ nice -n 19 bun definition/tools/rivals/smoke.ts --no-cache
 nice -n 19 bun definition/tools/rivals/run.ts --no-cache
 ```
 
-The short test exports [six probes](reuse.jl) once. It then asks about
+The short test exports [eight probes](reuse.jl) once. It then asks about
 inputs outside those probes. [Smoke](Smoke.antt) uses declaration numbers
 read from the fresh image. The same judge must block a stale fallback,
 an ambiguity and an unseen vector element type, yet allow a new Boolean
-argument. It checks later removals, additions, an unsupported world and
+argument. It also tests a hidden specialization on the type object Int,
+a direct child of Any and a child with an inherited constructor.
+It checks later removals, additions, an unsupported world and
 a call that really has no method. The scanner and the theorem template
 are the ones in this checkout.
 

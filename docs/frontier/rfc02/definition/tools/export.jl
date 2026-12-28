@@ -714,6 +714,7 @@ function detours()
     end
     K.P.table_find(t, :absent)
     Int32(true)
+    Base.cconvert(Int32, true)
     nothing
 end
 function look_at_detours!(t::Trace)
