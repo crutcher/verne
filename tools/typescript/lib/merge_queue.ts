@@ -223,14 +223,21 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
       const r = regenerateBuiltins(run, cwd, c, true);
       notes.push(...r.notes);
       if (!r.ok) return { picked, stoppedAt: c, notes };
+      const g = regenerateGenerated(run, cwd, c, true);
+      notes.push(...g.notes);
+      if (!g.ok) return { picked, stoppedAt: c, notes };
       notes.push(...reorderRows(run, cwd));
       picked.push(git(run, cwd, "rev-parse", "HEAD"));
       continue;
     }
     const all = git(run, cwd, "diff", "--name-only", "--diff-filter=U").split("\n").filter(Boolean);
-    // What eval's builtins table generates is rerun from the merged table below, never merged by lines.
-    const generated = all.filter(f => builtinsGenerated(cwd).includes(f));
+    // What eval's builtins table generates is rerun from the merged table below, never merged by lines; so is
+    // every file `.gitattributes` marks `merge=generated` (#3390).
+    const marked = generatedOf(run, cwd, all);
+    const generated = all.filter(f => builtinsGenerated(cwd).includes(f) || marked.includes(f));
     for (const f of generated) git(run, cwd, "checkout", "--ours", "--", f);
+    // Marked resolved: when its generator gives back ours exactly, nothing below would stage it.
+    if (generated.length > 0) git(run, cwd, "add", "--", ...generated);
     const files = all.filter(f => !generated.includes(f));
     if (all.length === 0) return { picked, stoppedAt: c, notes: [...notes, `${c}: failed without conflicts`] };
     // Only both-modified files are resolved here. A file deleted on one side and changed on the other has
@@ -253,6 +260,9 @@ export function pickAll(run: Runner, cwd: string, shas: string[]): PickResult {
     const regen = regenerateBuiltins(run, cwd, c, false);
     notes.push(...regen.notes);
     if (!regen.ok) return { picked, stoppedAt: c, notes };
+    const regenAll = regenerateGenerated(run, cwd, c, false);
+    notes.push(...regenAll.notes);
+    if (!regenAll.ok) return { picked, stoppedAt: c, notes };
     const cont = run(["git", "-c", "core.editor=true", "cherry-pick", "--continue"], cwd);
     if (cont.status !== 0) return { picked, stoppedAt: c, notes: [...notes, cont.stderr.trim()] };
     notes.push(...reorderRows(run, cwd));
@@ -290,6 +300,48 @@ export function regenerateBuiltins(run: Runner, cwd: string, c: string, committe
   git(run, cwd, "add", "--", ...outputs);
   if (committed) git(run, cwd, "commit", "-q", "--amend", "--no-edit");
   return { ok: true, notes: [`${table}: regenerated ${changed.length} output(s) from the merged table`] };
+}
+
+const GENERATED_GEN = "tools/typescript/src/generated.ts";
+const MARK = ": merge: generated";
+const GENERATED_KEYS = "tools/generated_keys.tsv";
+
+/** Of `files`, those the checkout's `.gitattributes` gives `merge=generated` (#3390): never merged by lines. */
+export function generatedOf(run: Runner, cwd: string, files: string[]): string[] {
+  if (files.length === 0) return [];
+  return git(run, cwd, "check-attr", "merge", "--", ...files).split("\n").filter(l => l.endsWith(MARK)).map(l => l.slice(0, -MARK.length));
+}
+
+/**
+ * Where commit `c` touched a file `.gitattributes` marks `merge=generated` (#3390), rerun the generators that
+ * write it on the merged inputs (`generated.ts --fix --keyed`) and stage what they rewrote; after a clean pick
+ * (`committed`) amend the commit. The clone's `merge=generated` driver keeps one side of such a file, so
+ * without this a picked layer's outputs would be stale. A generator that fails, or a key it can't record,
+ * stops the pick.
+ */
+export function regenerateGenerated(run: Runner, cwd: string, c: string, committed: boolean): { ok: boolean; notes: string[] } {
+  if (!existsSync(join(cwd, GENERATED_GEN))) return { ok: true, notes: [] };
+  const touched = git(run, cwd, "diff-tree", "--no-commit-id", "--name-only", "-r", c).split("\n").filter(Boolean);
+  const files = generatedOf(run, cwd, touched);
+  if (files.length === 0) return { ok: true, notes: [] };
+  const gen = run([process.execPath, GENERATED_GEN, "--fix", "--keyed", ...files], cwd);
+  if (gen.status !== 0) {
+    const why = (gen.stdout + gen.stderr).trim().split("\n").slice(-1)[0];
+    return { ok: false, notes: [`${GENERATED_GEN} --fix: a generator failed or a key is stale after the pick: ${why}`] };
+  }
+  // A file still unmerged in the middle of a pick is listed once for each stage.
+  const changed = [...new Set(git(run, cwd, "diff", "--name-only").split("\n").filter(Boolean))];
+  if (changed.length === 0) return { ok: true, notes: [] };
+  // Only the generated outputs and the keys file go into the picked commit: any other change in the batch
+  // worktree (a stray edit, a generator writing outside its outputs) would land inside a PR's commit.
+  const outputs = new Set([...generatedOf(run, cwd, changed), GENERATED_KEYS]);
+  const stray = changed.filter(f => !outputs.has(f));
+  if (stray.length > 0) {
+    return { ok: false, notes: [`generated files: other files changed in the worktree, not staged: ${stray.join(", ")}; clean them and rerun the pick`] };
+  }
+  git(run, cwd, "add", "--", ...changed);
+  if (committed) git(run, cwd, "-c", "core.editor=true", "commit", "-q", "--amend", "--no-edit");
+  return { ok: true, notes: [`generated files: regenerated ${changed.length} from the merged inputs (${changed.join(", ")})`] };
 }
 
 // ---- Prechecks
