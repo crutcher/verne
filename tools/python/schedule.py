@@ -1075,9 +1075,10 @@ PLAN_TS = "tools/typescript/src/schedule.ts"
 PLAN_KEYS = ("number", "title", "labels", "epic", "blockers", "estimate", "saves", "subs")
 
 
-def weak_edge_order(proj, rows, edges=WEAK_EDGES, run=subprocess.run):
+def weak_edge_order(proj, rows, edges=WEAK_EDGES, run=subprocess.run, spills="scratch/spill"):
     """The two-pass planner's order of `rows` (#3382; docs/PLANNING.md, "Two passes"): `schedule.ts
-    plan --rows` on the rows read already, with `edges` the weak edges' file. Returns (the rows,
+    plan --rows` on the rows read already, with `edges` the weak edges' file and `spills` the spill log
+    whose `cross-conflict` entries add collisions (relative to the checkout; None for none). Returns (the rows,
     tasks by planned place and then the epics, which `derive` places by their milestone; the plan,
     `lib/plan.ts`'s `Planned` records by place). The order is idempotent: each item's key starts from
     its place in the dragged order, so a second sync gives the same order. Exits if the planner fails."""
@@ -1087,8 +1088,9 @@ def weak_edge_order(proj, rows, edges=WEAK_EDGES, run=subprocess.run):
         src, out = os.path.join(d, "rows.json"), os.path.join(d, "plan.json")
         with open(src, "w") as f:
             json.dump({"default_hours": median or 1, "rows": [{k: r.get(k) for k in PLAN_KEYS} for r in rows]}, f)
+        spill_args = ["--spills", os.path.join(root, spills)] if spills else []
         done = run(["bun", os.path.join(root, PLAN_TS), "plan", "--rows", src, "--edges", os.path.join(root, edges),
-                    "--json", out], capture_output=True, text=True)
+                    *spill_args, "--json", out], capture_output=True, text=True)
         if done.returncode != 0:
             sys.exit(f"schedule.py: {PLAN_TS} plan failed: {(done.stderr or done.stdout).strip()}")
         with open(out) as f:

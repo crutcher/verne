@@ -3,11 +3,13 @@
  * The schedule's verbs in TypeScript (#829). It starts with the two-pass planner (#3382; docs/PLANNING.md,
  * "Two passes"). Everything else is still `tools/python/schedule.py`.
  *
- *     bun tools/typescript/src/schedule.ts plan [--edges FILE] [--rows FILE] [--all] [--json OUT]
+ *     bun tools/typescript/src/schedule.ts plan [--edges FILE] [--spills DIR] [--rows FILE] [--all] [--json OUT]
  *
  * `plan` reads the project's open issues in rank order. Pass 1 takes their blocked-by links. Pass 2
  * takes the weak edges in `docs/weak_edges.json` (`--edges` for another file): blast radius, the soft
- * lowering → eval edge, meta payback and collisions, all in agent-hours (`lib/plan.ts`). It prints the
+ * lowering → eval edge, meta payback and collisions, all in agent-hours (`lib/plan.ts`). `--spills DIR`
+ * adds the collisions the spill log records (the main checkout's `scratch/spill`): each `cross-conflict`
+ * entry with an `issues:` line. It prints the
  * planned order of the items that carry a weak edge or wait on a blocker: each one's place, its place in
  * the rank order, and the reasons, so that every move can be audited. `--all` lists every task, and
  * `--json` writes the whole plan. It writes nothing to GitHub. `--rows FILE` takes the rows from a file
@@ -17,7 +19,7 @@
  * planned order (#3382, layer b).
  */
 import { readFileSync, writeFileSync } from "node:fs";
-import { adjustments, parseEdges, plan, type PlanRow, report } from "../lib/plan.ts";
+import { adjustments, loadEdges, plan, type PlanRow, report } from "../lib/plan.ts";
 import { type Gh, ghCli, project, scheduled } from "../lib/schedule.ts";
 
 export const EDGES = "docs/weak_edges.json";
@@ -42,22 +44,23 @@ export function readRows(source: string): { rows: PlanRow[]; defaultHours: numbe
   return { rows, defaultHours: typeof o.default_hours === "number" && o.default_hours > 0 ? o.default_hours : 1 };
 }
 
-const USAGE = "usage: schedule.ts plan [--edges FILE] [--rows FILE] [--all] [--json OUT]\n";
+const USAGE = "usage: schedule.ts plan [--edges FILE] [--spills DIR] [--rows FILE] [--all] [--json OUT]\n";
 
 export function main(argv: string[], gh: Gh = ghCli, io: Io = realIo): number {
   const [verb, ...rest] = argv;
   if (verb !== "plan") { io.err(USAGE); return 2; }
-  let edgesPath = EDGES, all = false, json: string | null = null, rowsPath: string | null = null;
+  let edgesPath = EDGES, all = false, json: string | null = null, rowsPath: string | null = null, spills: string | null = null;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i]!;
     if (a === "--all") all = true;
     else if (a === "--edges" && i + 1 < rest.length) edgesPath = rest[++i]!;
     else if (a === "--json" && i + 1 < rest.length) json = rest[++i]!;
     else if (a === "--rows" && i + 1 < rest.length) rowsPath = rest[++i]!;
+    else if (a === "--spills" && i + 1 < rest.length) spills = rest[++i]!;
     else { io.err(USAGE); return 2; }
   }
   let edges;
-  try { edges = parseEdges(readFileSync(edgesPath, "utf8")); } catch (e) { io.err(`schedule.ts: ${edgesPath}: ${(e as Error).message}\n`); return 1; }
+  try { edges = loadEdges(edgesPath, spills); } catch (e) { io.err(`schedule.ts: ${edgesPath}: ${(e as Error).message}\n`); return 1; }
   let rows: PlanRow[], defaultHours: number;
   if (rowsPath !== null) {
     try { ({ rows, defaultHours } = readRows(readFileSync(rowsPath, "utf8"))); } catch (e) { io.err(`schedule.ts: ${rowsPath}: ${(e as Error).message}\n`); return 1; }

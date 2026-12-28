@@ -1,7 +1,7 @@
 // Tests of tools/typescript/src/schedule.ts's arguments (#3382): what fails before any GitHub call.
 // lib/plan.test.ts tests the planner itself.
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Gh } from "../lib/schedule.ts";
@@ -40,4 +40,12 @@ test("plan --rows reads the rows from a file, with no GitHub call, and --json wr
   const bad = capture();
   expect(main(["plan", "--rows", join(dir, "bad.json"), "--edges", join(dir, "edges.json")], noGitHub, bad)).toBe(1);
   expect(bad.e).toContain("rows[0]: needs number, title, labels and blockers");
+  // --spills adds the spill log's collisions: #1 now pushes #2 back past it.
+  const spills = join(dir, "spill");
+  mkdirSync(spills);
+  writeFileSync(join(spills, "170-x.md"), "kind: cross-conflict\nissues: #1 #2\nminutes lost: 900\n");
+  const pushed = capture();
+  expect(main(["plan", "--rows", join(dir, "rows.json"), "--edges", join(dir, "edges.json"), "--spills", spills, "--json", join(dir, "plan2.json")], noGitHub, pushed)).toBe(0);
+  expect(JSON.parse(readFileSync(join(dir, "plan2.json"), "utf8")).plan.map((p: { number: number }) => p.number)).toEqual([1, 2]);
+  expect(pushed.o).toContain("collision: collides with #1 (spill 170)");
 });
