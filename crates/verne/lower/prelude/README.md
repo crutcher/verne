@@ -17,7 +17,8 @@ function indexed_iterate(I, i)
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
   `share/julia/base/` (a static presubmit step, where the reference Julia is installed).
-- `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, the files' bytes as one constant;
+- `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, the files' bytes as one constant
+  and the pins as a table;
   `generated.ts --check` fails while it is stale.
 
 **How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_base`: each
@@ -29,6 +30,9 @@ methods to functions Base already binds, and bind Base's own helpers (`_findfirs
 only where Base exports the name. Every block must run: `base_process` keeps whatever process the run
 leaves, so a statement Verne refuses or that throws would silently lose every block after it. lower's test
 `the_prelude_runs_to_its_end` fails instead, naming what stopped it (#2832).
+
+**Where its methods are defined.** A `MethodError` lists a method of the prelude at rc1's own file and line,
+`@ Base some.jl:67`, by the pin of its block (#2911, `cli::places`). A block added here has that at once.
 
 **When it is reached.** The host's builtins answer first. A builtin of Base's whose inner call meets a
 method of the program's (`first` of a program's iterator calls the program's `iterate`) refuses with
