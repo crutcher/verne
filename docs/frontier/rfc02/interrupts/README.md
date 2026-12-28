@@ -24,7 +24,7 @@ end
 
 ## An optimizer moves the interrupt
 
-[Equivalent.antt](src/Equivalent.antt): `x*x + x*x` gives the same bits if the square is computed once, for every `Float64`, and takes 3 moves in place of 4. After three moves the short one has returned, and the long one hasn't. An interrupt there ends the long one with an exception. So two programs with the same answer aren't the same move for move.
+[Equivalent.antt](src/Equivalent.antt): `x*x + x*x` gives the same bits if the square is computed once, for every `Float64`, and takes 3 moves in place of 4. After three moves the short one has returned, and the long one hasn't. An interrupt there ends the long one with an exception. So two programs with the same answer aren't the same move for move. More inputs afterwards don't make up for it ([observable-exits](../observable-exits), C102).
 
 **What isn't covered:** at which points Julia lets an interrupt in, and signals of the operating system. [tasks](../tasks) has more about that. The statements of the programs are written by hand in [Entry.antt](src/Entry.antt), and start behind the parser and the call.
 
