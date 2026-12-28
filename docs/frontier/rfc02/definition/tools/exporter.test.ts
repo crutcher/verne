@@ -129,3 +129,11 @@ test("warnings: an expansion that writes to both streams is refused", () => {
   expect([code, image]).toEqual([1, undefined]);
   expect(err).toContain("cannot replay a rejected statement");
 });
+
+test("streams: a warning from Julia's C code is in the row of the program that caused it", () => {
+  const { err, image } = batch(at("import"));
+  const warning = (to: string) => `WARNING: import of A.origin into ${to} conflicts with an existing identifier; ignored.\n`;
+  expect(err).toBe("");
+  const wrote = { t001: ["", ""], t002: ["", warning("B")], t003: ["", "from Julia\n"], t004: ["before after\n", `left\n${warning("C")}right\n`], t005: ["", ""] };
+  for (const [f, [one, two]] of Object.entries(wrote)) expect(row(image, f)).toContain(`struct Nothing empty, ${bytes(one!)}, ${bytes(two!)})`);
+});

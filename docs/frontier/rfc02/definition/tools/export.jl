@@ -832,7 +832,14 @@ function try_leaving!(p::Program, file, start)
     end
 end
 "The three streams as plain files. rc1 makes others, by what the shell gives it, which hold pointers. What a program writes is the same."
-plain_streams() = foreach((name, n) -> setglobal!(Base, name, Base.Filesystem.File(RawFD(n))), (:stdin, :stdout, :stderr), 0:2)
+function plain_streams()
+    foreach((name, n) -> setglobal!(Base, name, Base.Filesystem.File(RawFD(n))), (:stdin, :stdout, :stderr), 0:2)
+    # The runtime keeps separate handles for JL_STDOUT and JL_STDERR.
+    # Make jl_printf use descriptors 1 and 2 too, so captured redirects
+    # warnings along with the program's writes (rc1 src/jl_uv.c:753–757).
+    Base._redirect_io_cglobal(nothing, 1)
+    Base._redirect_io_cglobal(nothing, 2)
+end
 
 function run_alone()
     plain_streams()
