@@ -153,7 +153,7 @@ A `State` is a value, so a run can stop after any number of moves and go on late
   `advance` runs a whole top-level statement, and its events come out at the statement's end, still in
   order. Through a binding it needn't pause (below): `advance_to` hands each step's events on as it ends.
 - **The recursion through a binding** (the maintainer's decision on #921: keep the recursion, and give it
-  the environment binding). The recursion still can't pause, but it needn't: it runs with an `Observer`,
+  the environment binding). The recursion still can't pause, but it needn't: it runs with a `Binding`,
   the binding's operation for effects (`crates/verne/eval/src/process.rt`), and `run_from_to` hands each
   step's events to it as the step ends, at every depth of calls. So through a binding that writes them out,
   each event reaches the outside before the next step, in order, as on the machine. What a binding keeps
