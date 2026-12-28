@@ -213,6 +213,9 @@ partitions need the ranges, and the messages print world numbers.
   `w`. Verne reads Main's globals so (`find_at`, #2877): the machine at its frame's version, `reval`
   at its state's, through `EvalIr.read_global`. The tree evaluator `eval` holds only plain globals,
   one cell in every version.
+- **The laws, as laws of the store** (#2880): eval's `lemmas/WorldAge.antt` proves that versions only
+  grow, that a definition fixes the past (no dispatch and no binding read at the newest version or
+  before changes), and that a plain global's value has no version.
 - **A backdated const read from an older world:** verne refuses it (#5), not warns. It is the
   case upstream says will become an error, and a refusal is never a wrong answer.
 - **A dispatch cache** (#352) is keyed by world, or by a validity range, as `_gf_invoke_lookup`'s
