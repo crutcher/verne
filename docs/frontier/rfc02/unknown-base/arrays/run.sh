@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Make the draw again, export the images, let the scripts write what they can prove, ask Julia, and check everything from an empty
+# Make both draws again, export the images, let the scripts write what they can prove, ask Julia, and check everything from an empty
 # cache. Everything is written in a new folder under $WORK, or where mktemp puts it.
 #
 #     arrays/run.sh [--warm] [--keep] [--mistakes]
 #
-# --warm uses AnTT's cache, --keep leaves the folder, --mistakes then makes three mistakes and has AnTT refuse each.
+# --warm uses AnTT's cache, --keep leaves the folder, --mistakes then makes five mistakes and has AnTT refuse each.
 set -euo pipefail
 keep=no mistakes=no mode=(--no-cache)
 for option do
@@ -25,23 +25,27 @@ cp src/{Save,Deep,Discover}.antt arrays/src/*.antt "$dir/openbase/src/"
 sed 's/\.vals/\.slots/g;s/ vals =/ slots =/g' src/Save.antt > "$dir/openbase/src/Slots.antt"
 cd "$dir/openbase"
 
-# The draw is made again, and has to be the one that was committed.
-"${julia[@]}" "$arrays/draw.jl" "$lots"/{blind-20,next-method}/lot.txt > "$dir/draw.tsv"
+# The draws are made again, and have to be the ones that were committed.
+"${julia[@]}" "$arrays/draw.jl" 20261229 "$lots"/{blind-20,next-method}/lot.txt > "$dir/draw.tsv"
 cmp "$arrays/draw.tsv" "$dir/draw.tsv"
+"${julia[@]}" "$arrays/folds/draw.jl" > "$dir/folds.tsv"
+cmp "$arrays/folds/draw.tsv" "$dir/folds.tsv"
 
-# Three images and the comparisons with Julia, side by side.
+# Four images and the comparisons with Julia, side by side.
 images() {
   "${julia[@]}" "$arrays/images.jl" src "$dir/draw.tsv" "$@" > "$dir/images$1.log" 2>&1 || { tail "$dir/images$1.log"; return 1; }
   grep '^Batch' "$dir/images$1.log"
 }
 images 29 27 & controls=$!
-images 6 11 & loops=$!
-"${julia[@]}" "$arrays/trials.jl" src/Trials.antt "$dir/draw.tsv" & trials=$!
+{ "${julia[@]}" "$arrays/folds/synth.jl" "$dir/folds.tsv" && "${julia[@]}" "$arrays/folds/writes.jl"; } > "$dir/folds.log" 2>&1 & folds=$!
+"${julia[@]}" "$arrays/trials.jl" src/Trials.antt "$dir/draw.tsv" "$dir/folds.tsv" & trials=$!
 "${julia[@]}" "$arrays/survey.jl" "$dir/draw.tsv" | tee "$dir/survey"
 mapfile -t drawn < <(awk '$1 != "#" && $4 == "try" {print $1}' "$dir/survey")
 ids=("${drawn[@]}" 21 22 23 24 25 26 28)
 images "${ids[@]}"
-wait "$controls"; wait "$loops"; wait "$trials"
+wait "$controls"; wait "$trials"
+wait "$folds" || { tail "$dir/folds.log"; exit 1; }
+grep -E '^(Batch|Skip)' "$dir/folds.log"
 
 check() { nice -n 19 "$ANTT" check -j 2 --step-limit 400000000 --memory-limit 3GiB --process-memory 4GiB "$@"; }
 normal() { nice -n 19 "$ANTT" nf -j 2 --step-limit 90000000 --memory-limit 2GiB --process-memory 3GiB "$@" 2>> "$dir/nf.log"; }
@@ -50,8 +54,10 @@ library() { for f in src/*.antt; do [[ $f == src/Lib.antt ]] || printf 'pub mod 
 
 # Known inputs suggest where to split and what to answer. Nothing that these scripts write is trusted.
 bun "$arrays/seek.ts" "$dir/draw.tsv" probe "${ids[@]}"
+bun "$arrays/folds/probe.ts"
+bun "$arrays/folds/write.ts" probe
 library
-check src/Probes.antt > "$dir/probes.log" 2>&1 || { tail "$dir/probes.log"; exit 1; }
+for f in Probes FoldProbes StoreProbes; do check "src/$f.antt" > "$dir/probes.log" 2>&1 || { tail "$dir/probes.log"; exit 1; }; done
 for i in "${ids[@]}"; do
   normal src/Probes.antt "profile$i" > "pr$i"
   if ! grep -q address "pr$i"; then normal src/Probes.antt "straight$i" > "st$i"; fi
@@ -59,6 +65,17 @@ done
 bun "$arrays/seek.ts" "$dir/draw.tsv" build "${ids[@]}"
 normal src/ProbeLoop.antt all > loop.txt
 bun "$arrays/loops.ts"
+# The loops of the second draw, findmin, and the two that write. The file "meta" has a line for each loop that synth.jl could describe.
+steps() { nice -n 19 "$ANTT" nf -j 2 --step-limit 230000000 --memory-limit 3GiB --process-memory 4GiB "$@" 2>> "$dir/nf.log"; }
+mapfile -t folded < <(cut -f 1 meta)
+while IFS=$'\t' read -r i _ _ _ _ kind _ _ out _; do
+  steps src/FoldProbes.antt "profile$i" > "p$i"
+  steps src/FoldProbes.antt "profile${i}e" > "p${i}e"
+  if [[ $kind == indexed || $out == exists || $out == every ]]; then steps src/FoldProbes.antt "profile${i}b" > "p${i}b"; fi
+done < meta
+for i in 1 2; do steps src/StoreProbes.antt "profile$i" > "w$i"; done
+bun "$arrays/folds/generate.ts"
+bun "$arrays/folds/write.ts"
 
 library
 check "${mode[@]}" src > "$dir/check" 2>&1 || { grep -m 10 -E ':[0-9]+:|[1-9][0-9]* rejected|ResourceLimit' "$dir/check" | cut -c1-190; tail -3 "$dir/check"; exit 1; }
@@ -67,9 +84,10 @@ for i in "${ids[@]}"; do
   grep -q 'pub correct :' "src/Case$i.antt"
   echo "Case$i  $(grep '^  answer =' "src/Case$i.antt")"
 done
-for f in Fill Minimum Any1 Any2 Any3; do grep -q '^pub correct :' "src/$f.antt"; done
-echo "Written by a script: ${drawn[*]}. By hand: 6 and 11."
-echo "$(( ${#drawn[@]} + 2 )) of 20 proved, and outside the draw seven more calls and any(p, A) for three predicates."
+for f in "${folded[@]/#/Fold}" Sweep1 Sweep2 Zero Any1 Any2 Any3; do grep -q '^pub correct :' "src/$f.antt"; done
+echo "First draw: $(( ${#drawn[@]} + 2 )) of 20 proved: ${drawn[*]}, and with a loop 6 (zero) and 11 (findmin)."
+echo "Second draw, of loops: $(( ${#folded[@]} - 1 )) of 12 proved: ${folded[*]::${#folded[@]}-1}."
+echo "Outside the draws: seven more calls, fill!(A, x), and any(p, A) for three predicates."
 if [[ $mistakes == no ]]; then exit; fi
 
 # mistake NAME FILE OLD NEW MODULE LEMMA: with NEW for OLD in FILE, AnTT has to refuse LEMMA of MODULE, because its two sides differ.
@@ -84,9 +102,13 @@ mistake() {
   mv "$dir/kept" "$file"
 }
 mistake 'get(A, i, default) tests i < n instead of i - 1 < n' Case8 'fits = ltb (offset index) n' 'fits = ltb index n' Case8 correct
-mistake 'findmin(A) takes the later one of two equal elements' Minimum \
-  'smaller a i j = ltb (lifted 64 (raw (a (i - 1)))) (lifted 64 (raw (a (j - 1))))' \
-  'smaller a i j = cond (ltb (lifted 64 (raw (a (j - 1)))) (lifted 64 (raw (a (i - 1))))) false true' Minimum question
+mistake 'findmin(A) takes the later one of two equal elements' Fold13 \
+  'test a i u = ltb (lifted 64 (raw (a (i - 1)))) (lifted 64 (raw (a (u - 1))))' \
+  'test a i u = cond (ltb (lifted 64 (raw (a (u - 1)))) (lifted 64 (raw (a (i - 1))))) false true' Fold13 finish
+mistake 'argmax(A) takes the later one of two equal elements' Fold1 \
+  'test a i u = ltb (lifted 64 (raw (a (u - 1)))) (lifted 64 (raw (a (i - 1))))' \
+  'test a i u = cond (ltb (lifted 64 (raw (a (i - 1)))) (lifted 64 (raw (a (u - 1))))) false true' Fold1 finish
+mistake 'a loop leaves out its last element' Fold 'reduce update stop zero i u = update i u' 'reduce update stop zero i u = u' Fold walk
 # Here the ending alone still has a proof, so that it's the heap that AnTT refuses.
 cp "$arrays/Forget.antt" src/
 library

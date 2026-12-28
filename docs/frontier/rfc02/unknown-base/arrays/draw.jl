@@ -1,11 +1,11 @@
-# See DRAW.md. Arguments are the two old lot files.
+# See DRAW.md. The arguments are the seed, and the older lots, whose names stay out of the hat.
 using Random
 @assert VERSION == v"1.14.0-rc1"
 const V = Vector{Int64}
 const I = Int64
 const P = Union{I,UInt64,Bool,V,Nothing}
 const files = split("array.jl abstractarray.jl essentials.jl multidimensional.jl indices.jl abstractarraymath.jl reducedim.jl reduce.jl arraymath.jl")
-const old = Set(split(split(line,'\t')[2], '(')[1] for path in ARGS for line in eachline(path) if !startswith(line,"#"))
+const old = Set(split(split(line,'\t')[2], '(')[1] for path in ARGS[2:end] for line in eachline(path) if !startswith(line,"#"))
 function pool(skip, broad)
     rows = []
     for n in sort!(names(Base), by=string)
@@ -27,7 +27,7 @@ function pool(skip, broad)
     end
     rows
 end
-rng = Xoshiro(20261229)
+rng = Xoshiro(parse(Int,ARGS[1]))
 rows = shuffle!(rng,pool(old,false))
 println("# narrow ",length(rows))
 if length(rows)<20

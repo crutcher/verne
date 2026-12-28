@@ -55,12 +55,6 @@ function emit(ids)
     isempty(g.left_out) || error(g.left_out)
     all(first(item) != :handed_over for item in g.lent) || error("unsupported call")
     Export.write_file(joinpath(ARGS[1],name*".antt"),g,io->println(io,"-- Calls ",ids), function(io)
-        # The empty reduction error holds an image string. Keep the
-        # reference from the export instead of baking its number into a proof.
-        if 11 in ids
-            msg = only(o for o in Export.OBJECTS if startswith(o.note, "\"reducing over an empty collection"))
-            println(io,"\nabbrev pub message : Val\nmessage = ref String (start ",msg.start,")")
-        end
         for (i,p) in enumerate(filters)
             println(io,"\nabbrev pub pred$i : Val\npred$i = ",Export.whole(p))
         end
