@@ -24,6 +24,15 @@
  * split into pieces (`boot_2.jl`) whose pins name the same rc1 file. Beside them stand the pins, by which a
  * report shows a method of Base's source at rc1's file and line (#2911, `cli::places`), each naming its
  * file by that index. `generated.ts --check` keeps them current.
+ *
+ * Base's submodules (#3152): the files of `lower/prelude/Sys/` run in `Base.Sys`, after Base's, as rc1's
+ * `Base.jl:149` runs `osinfo.jl` there (`Core.eval(Sys, :(include("osinfo.jl")))`). They come after Base's
+ * files in the text, from `SYS_FROM` on, and their constants are `SYS_`'s (`SYS_OSINFO_JL`).
+ *
+ * An `expanded` pin, `#@ base/FILE.jl:A-B expanded`, is rc1's lines A to B as rc1 expands them on the
+ * reference platform, where Verne can't run their text yet (an `@eval` loop, M12): each line of the block is
+ * `NAME() = VALUE`, and `--check` asks the reference Julia that the module's `NAME()` is `VALUE` and that its
+ * method of no arguments is defined in FILE at a line from A to B.
  */
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -32,19 +41,37 @@ import { ROOT } from "../lib/toolkit.ts";
 import { cratePath } from "../lib/crate_dirs.ts";
 
 export const SOURCE_DIR = `${cratePath("lower")}/prelude/base`;
+/** The files run in `Base.Sys` (#3152), after Base's. */
+export const SYS_DIR = `${cratePath("lower")}/prelude/Sys`;
 export const OUTPUT = `${cratePath("lower")}/src/prelude_text.rt`;
 export const PINS_OUTPUT = `${cratePath("cli")}/src/prelude_pins.rt`;
 export const SPEC_OUTPUT = `${cratePath("lower")}/specs/PreludeText.antt`;
 export const PROOF_OUTPUT = `${cratePath("lower")}/proofs/PreludeText.antt`;
 
 /** A pinned block: where it stands in the prelude, the rc1 file and lines it claims, and its text. */
-export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[] };
+export type Block = { file: string; line: number; rc1: string; from: number; to: number; lines: string[]; expanded: boolean };
 
-const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)$/;
+const PIN = /^#@ (base\/[A-Za-z0-9_/]+\.jl):(\d+)-(\d+)( expanded)?$/;
 
-/** The prelude's files, in the order they are run. */
+/** The `.jl` files of one directory of the prelude, in path order; none if it doesn't exist. */
+function filesIn(root: string, dir: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(join(root, dir));
+  } catch {
+    return [];
+  }
+  return names.filter((f) => f.endsWith(".jl")).sort().map((f) => `${dir}/${f}`);
+}
+
+/** The prelude's files, in the order they are run: Base's, then `Base.Sys`'s. */
 export function sourceFiles(root: string = ROOT): string[] {
-  return readdirSync(join(root, SOURCE_DIR)).filter((f) => f.endsWith(".jl")).sort().map((f) => `${SOURCE_DIR}/${f}`);
+  return [...filesIn(root, SOURCE_DIR), ...filesIn(root, SYS_DIR)];
+}
+
+/** Whether a source file runs in `Base.Sys`. */
+export function inSys(path: string): boolean {
+  return path.startsWith(`${SYS_DIR}/`);
 }
 
 /** The pinned blocks of one file's text, and any line that looks like a pin but isn't one. */
@@ -65,13 +92,13 @@ export function blocks(file: string, text: string): { blocks: Block[]; problems:
       close();
       const m = PIN.exec(l);
       if (m === null) {
-        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\`, not \`${l}\``);
+        problems.push(`${file}:${i + 1}: a pin is \`#@ base/FILE.jl:A-B\` or \`#@ base/FILE.jl:A-B expanded\`, not \`${l}\``);
         return;
       }
       const from = Number(m[2]);
       const to = Number(m[3]);
       if (from < 1 || to < from) problems.push(`${file}:${i + 1}: the lines ${from}-${to} are no range`);
-      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [] };
+      cur = { file, line: i + 1, rc1: m[1]!, from, to, lines: [], expanded: m[4] !== undefined };
     } else if (cur !== null) {
       cur.lines.push(l);
     }
@@ -92,6 +119,46 @@ export function differs(b: Block, rc1Text: string): string | null {
   return null;
 }
 
+/** One line of an `expanded` block: the module it is run in, the name of a method of no arguments, and the
+ * value it returns, as written. */
+export type Expansion = { at: string; module: string; name: string; value: string; file: string; from: number; to: number };
+
+const EXPANDED = /^([A-Za-z_][A-Za-z0-9_!]*)\(\) = (.+)$/;
+
+/** An `expanded` block's lines, each `NAME() = VALUE`, and any line that isn't one. */
+export function expansions(b: Block): { lines: Expansion[]; problems: string[] } {
+  const lines: Expansion[] = [];
+  const problems: string[] = [];
+  const module = inSys(b.file) ? "Base.Sys" : "Base";
+  const file = b.rc1.slice("base/".length);
+  b.lines.forEach((l, i) => {
+    const m = EXPANDED.exec(l);
+    if (m === null) {
+      problems.push(`${b.file}:${b.line + 1 + i}: a line of an expanded block is \`NAME() = VALUE\`, not \`${l}\``);
+      return;
+    }
+    lines.push({ at: `${b.file}:${b.line + 1 + i}`, module, name: m[1]!, value: m[2]!, file, from: b.from, to: b.to });
+  });
+  if (b.lines.length === 0) problems.push(`${b.file}:${b.line}: an expanded block with no lines`);
+  return { lines, problems };
+}
+
+/** The Julia program that checks expansions against the reference Julia: a line for each that is wrong. */
+export function expansionScript(es: Expansion[]): string {
+  const rows = es.map((e) => `(${e.module}, :${e.name}, ${JSON.stringify(e.value)}, ${JSON.stringify(e.file)}, ${e.from}, ${e.to}, ${JSON.stringify(e.at)})`);
+  return [
+    `for (m, n, v, f, a, b, at) in Any[${rows.join(", ")}]`,
+    "    fn = getfield(m, n)",
+    "    got = repr(fn())",
+    "    ms = collect(methods(fn, ()))",
+    "    w = length(ms) == 1 ? (basename(String(ms[1].file)), Int(ms[1].line)) : (\"\", 0)",
+    "    if got != v || w[1] != f || !(a <= w[2] <= b)",
+    "        println(at, \": rc1's \", m, \".\", n, \"() is \", got, \", defined at \", w[1], \":\", w[2], \"; the block says \", v, \" at \", f, \":\", a, \"-\", b)",
+    "    end",
+    "end",
+  ].join("\n");
+}
+
 /** The most bytes one file's constant may hold: a constant that a spec names may not exceed 10,000 bytes. */
 export const MAX_FILE_BYTES = 10_000;
 
@@ -99,10 +166,15 @@ export const MAX_FILE_BYTES = 10_000;
  * its pins name (after `base/`), and its bytes. */
 export type Part = { path: string; constant: string; rc1: string; bytes: Uint8Array };
 
-/** The constant that holds a source file's bytes: `some.jl` → `SOME_JL`. */
+/** The constant that holds a source file's bytes: `some.jl` → `SOME_JL`, `Sys/osinfo.jl` → `SYS_OSINFO_JL`. */
 export function constantOf(path: string): string {
   const base = path.slice(path.lastIndexOf("/") + 1);
-  return base.replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
+  return (inSys(path) ? "SYS_" : "") + base.replace(/[^A-Za-z0-9]/g, "_").toUpperCase();
+}
+
+/** Where `Base.Sys`'s files start in the prelude's text: the bytes of Base's files. */
+export function sysFrom(parts: Part[]): number {
+  return parts.filter((p) => !inSys(p.path)).reduce((n, p) => n + p.bytes.length, 0);
 }
 
 /** The prelude's parts, in order, and what is wrong with them: a file over `MAX_FILE_BYTES` (split it into
@@ -189,6 +261,9 @@ export function rattleFile(parts: Part[]): string {
   out.push(...(parts.length === 0 ? ["    b\"\""] : ["    } else {", '        b""', "    }"]));
   out.push("}");
   out.push("");
+  out.push("/// Where the files that run in `Base.Sys` start in the prelude's text (#3152): Base's files' bytes.");
+  out.push(`pub const SYS_FROM: usize = ${sysFrom(parts)};`);
+  out.push("");
   out.push("/// The prelude's text, its files one after another (`pt.prelude`).");
   out.push("pub fn prelude() -> Vec<u8>");
   out.push("    ensures { result ≡ pt.prelude }");
@@ -229,7 +304,8 @@ export function specFile(parts: Part[]): string {
 }
 
 /** The generated proof that `prelude()` is `pt.prelude`: its appends, one for each file, in order, a step
- * each, so that no one `grind` reads them all. */
+ * each, each a path written out (`append`'s ensures after `ap` of the step before), not a `grind`: a `grind`
+ * over the growing sum of the files' constants ran past its step limit at thirteen files (#3152). */
 export function proofFile(parts: Part[]): string {
   const suffix = (i: number) => (i === 0 ? "" : `-${i + 1}`);
   const steps: string[] = [];
@@ -237,7 +313,7 @@ export function proofFile(parts: Part[]): string {
   parts.forEach((p, i) => {
     acc = `(${acc} ++ prelude_text-${p.constant})`;
     const before = i === 0 ? "known.new-out.ensures.value" : `s${i - 1}`;
-    steps.push(`  let s${i} : known.borrow-append${suffix(i)}.new ≡ ${acc} = grind only (${before}, known.append${suffix(i)}.ensures.value) in`);
+    steps.push(`  let s${i} : known.borrow-append${suffix(i)}.new ≡ ${acc} = known.append${suffix(i)}.ensures.value ∙ ap (λ o. o ++ prelude_text-${p.constant}) ${before} in`);
   });
   const last = parts.length === 0 ? "known.new-out.ensures.value" : `s${parts.length - 1}`;
   const imports = parts.length === 0 ? [] : [`from Rattle.lower.types use ${parts.map((p) => `prelude_text-${p.constant}`).join(", ")}`];
@@ -249,7 +325,7 @@ export function proofFile(parts: Part[]): string {
     "--",
     "-- Generated by tools/typescript/src/prelude.ts: don't edit it by hand.",
     "from std.List use [], ◌++◌",
-    "from std.Path use ◌≡◌",
+    "from std.Path use ap, ◌≡◌, ◌∙◌",
     "from Rattle.lower.crate.needs use prelude_text-prelude-returns-goal",
     "from Rattle.lower.specs.PreludeText use prelude",
     ...imports,
@@ -257,7 +333,7 @@ export function proofFile(parts: Part[]): string {
     "pub prelude_text-prelude-returns {𝓁} : prelude_text-prelude-returns-goal {𝓁}",
     "prelude_text-prelude-returns known =",
     ...steps,
-    `  unfold prelude in grind only (${last})`,
+    `  unfold prelude in ${last}`,
     "",
   ].join("\n");
 }
@@ -305,12 +381,19 @@ function main(args: string[]): number {
     return 2;
   }
   const problems: string[] = [...partsOf().problems];
+  const expanded: Expansion[] = [];
   let count = 0;
   for (const f of sourceFiles()) {
     const got = blocks(f, readFileSync(join(ROOT, f), "utf8"));
     problems.push(...got.problems);
     for (const b of got.blocks) {
       count++;
+      if (b.expanded) {
+        const e = expansions(b);
+        problems.push(...e.problems);
+        expanded.push(...e.lines);
+        continue;
+      }
       let text: string;
       try {
         text = readFileSync(join(share, b.rc1), "utf8");
@@ -321,6 +404,12 @@ function main(args: string[]): number {
       const d = differs(b, text);
       if (d !== null) problems.push(d);
     }
+  }
+  if (expanded.length > 0) {
+    const cmd = [join(ROOT, "tools/shell/probe.sh"), "--mem", "1G", join(ROOT, "tools/shell/julia_probe.sh"), "-e", expansionScript(expanded)];
+    const r = spawnSync(cmd[0]!, cmd.slice(1), { encoding: "utf8" });
+    if (r.status !== 0) problems.push(`the reference Julia failed checking the expanded blocks:\n${r.stderr}`);
+    else problems.push(...r.stdout.split("\n").filter((l) => l.length > 0));
   }
   for (const p of problems) console.error(p);
   if (problems.length > 0) return 1;
