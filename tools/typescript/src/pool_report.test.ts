@@ -3,7 +3,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { batchOutcome, byPolicy, programOf, classOf, clip, costOf, estimate, handedOff, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readLedger, readRuns, render, renderCost, renderPolicies, report, roleOf, sharesOf, sourcesOf, sourceTotals, union, wholeKind } from "./pool_report.ts";
+import { batchOutcome, byPolicy, inputClassOf, programOf, classOf, clip, costOf, estimate, handedOff, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readLedger, readRuns, render, renderCost, renderPolicies, report, roleOf, sharesOf, sourcesOf, sourceTotals, union, wholeKind } from "./pool_report.ts";
 
 const T0 = Date.parse("2026-12-24T19:00:00Z") / 1000;
 const at = (minutes: number) => new Date((T0 + minutes * 60) * 1000).toISOString();
@@ -299,8 +299,17 @@ test("spend by source (#3412 (d)): each piece's tokens times the calls that read
   // The tool inputs: m1's read by m1 and m2, m2's by m2; m3's text by m3.
   const input = (x: object) => estimate(JSON.stringify(x));
   expect(run.sources).toEqual({ brief: 200, "bash:layer_check": 20, mcp: 0, "compaction summary": 18,
-    "output: tool input": 2 * input({ command: "tools/shell/layer_check.sh --crates eval" }) + input({}), "output: text": 1 });
+    "output: tool input (command)": 2 * input({ command: "tools/shell/layer_check.sh --crates eval" }), "output: tool input (mcp)": input({}), "output: text": 1 });
   expect(classOf("tools/shell/quiet.sh bazel test //x")).toBe("quiet");
+  const bash = (command: string) => inputClassOf("Bash", { command });
+  expect(bash("cd /w && python3 - <<'EOF'\ns = s.replace('a', 'b')\nEOF")).toBe("edit script");
+  expect(bash("cat > /w/a.ts <<'EOF'\nx\nEOF")).toBe("heredoc write");
+  expect(bash("git commit -q -F - <<'EOF'\nmsg\nEOF")).toBe("commit message");
+  expect(bash("gh issue comment 1 --body-file - <<'EOF'\nx\nEOF")).toBe("gh text");
+  expect(bash("sed -i 's/a/b/' f")).toBe("sed -i");
+  expect(bash("git status")).toBe("command");
+  expect(inputClassOf("Write", {})).toBe("Write");
+  expect(inputClassOf("Read", {})).toBe("other");
   expect(programOf("cd /w && FOO=1 bun tools/typescript/src/where.ts x")).toBe("where.ts");
   expect(programOf("sed -n 1,9p a.ts")).toBe("sed");
   expect(programOf("python3 -I tools/python/lemmas.py q")).toBe("lemmas.py");
