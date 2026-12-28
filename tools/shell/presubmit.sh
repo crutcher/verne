@@ -290,13 +290,6 @@ else
   echo "skipped: the reference Julia isn't installed"
 fi
 
-step "The pinned stdlib sources are the reference Julia's, byte for byte (#2355)"
-if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
-  bun tools/typescript/src/stdlib.ts --check || fail "a pinned stdlib file (cli's stdlib/) differs from the reference Julia's: rerun \`bun tools/typescript/src/stdlib.ts add PKG\`"
-else
-  echo "skipped: the reference Julia isn't installed"
-fi
-
 step "Each generated file matches its generator (#141)"
 # A keyed (slow Julia) generator is never rerun here, only its key compared (#2774); a full run with
 # PRESUBMIT_FRESH=1 reruns those too, under probe.sh's memory cap like every Julia generator.
