@@ -37,7 +37,7 @@
  * (tools/reference_julia); one that is not a pure function of the sources is listed, not run.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { Key, juliaClosure, tsClosure } from "../lib/reuse.ts";
@@ -111,6 +111,15 @@ export function generators(): Generator[] {
       outputs: [`${cratePath("eval")}/src/sys_names.rt`],
       needs: "julia",
       keyed: true,
+    },
+    {
+      gen: "tools/julia/prelude_methods.jl",
+      command: julia("tools/julia/prelude_methods.jl"),
+      outputs: [`${cratePath("eval")}/src/prelude_methods.rt`, `${cratePath("eval")}/specs/PreludeMethods.antt`],
+      needs: "julia",
+      keyed: true,
+      // It reads the prelude's pins (#3298), so a new pinned block reruns it.
+      inputs: readdirSync(join(ROOT, cratePath("lower"), "prelude", "base")).sort().map((f) => `${cratePath("lower")}/prelude/base/${f}`),
     },
     {
       gen: "tools/julia/base_methods.jl",
