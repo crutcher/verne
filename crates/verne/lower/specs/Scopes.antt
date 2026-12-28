@@ -26,7 +26,8 @@ from Rattle.ast.specs use bool as l_bool
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
-from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump, syntax_err, unexpanded
+from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump, syntax_err, unexpanded, TNode, tn_name
+from Rattle.lower.specs.Desugar use tname, tcurly, tva, tcore, tfn
 from Rattle.lexer.types use KwWhile
 from Rattle.syntax.types use Token as HeadToken
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa, placeholder
@@ -883,21 +884,68 @@ abbrev pub has_static : List Frame → Bool
 has_static [] = false
 has_static (f ∷ fs) = binds_static (Frame.binds f) || has_static fs
 
--- A closure resolved (none: a parameter isn't supported): a method's scope, inside the enclosing ones,
--- with the captures' frame between them, which binds each local visible there to a new id of the
--- closure's (after its parameters), which its body reads and assigns as its own. `go` resolves its body
--- in the frames given (`res`, by the caller). Then the captures its body uses, and the enclosing scope's
--- names again.
+-- Below the top level an explicit global still defines an ordinary method,
+-- unless we are inside a function, where such a definition is invalid.
+abbrev pub global_method : List Frame → List ℕ → Bool
+global_method env f = (at_top env && not (is_local env f)) || (not (in_method env) && elim (lookup env f) [
+  | some declared ↦ true
+  | other ↦ false
+])
+
+abbrev pub captures_type : List Frame → List TNode → Bool
+captures_type env [] = false
+captures_type env (tn_name x ∷ rest) = is_local env x || captures_type env rest
+captures_type env (other ∷ rest) = captures_type env rest
+
+abbrev pub captures_param : List Frame → Option PType → Bool
+captures_param env (some (tname x)) = is_local env x
+captures_param env (some (tcurly ns)) = captures_type env ns
+captures_param env (some (tva ns)) = captures_type env ns
+captures_param env (some (tcore t)) = hides_global env (bytes "Core")
+captures_param env (some (tfn f)) = hides_global env (bytes "Base")
+captures_param env other = false
+
+abbrev pub captures_signature : List Frame → List (Option PType) → Bool
+captures_signature env [] = false
+captures_signature env (t ∷ ts) = captures_param env t || captures_signature env ts
+
+-- A keyword body or sorter names the local function in its generated self
+-- parameter. Closure naming supplies that type. Check the user parameters.
+abbrev pub kw_captures : List Frame → List (List ℕ) → List (Option PType) → Bool
+kw_captures env [] ts = captures_signature env ts
+kw_captures env (n ∷ ns) ts = elim ts [
+  | [] ↦ false
+  | t ∷ rest ↦ (not (same n (bytes "#self#") || same n (bytes "#kwself#")) && captures_param env t) || kw_captures env ns rest
+]
+
+-- A method's own arguments and declarations cannot replace a static parameter.
+abbrev pub shadows_static : List Frame → List (List ℕ × Bound) → Bool
+shadows_static env [] = false
+shadows_static env ((x, b) ∷ bs) = is_static env x || shadows_static env bs
+
+-- A top-level block can bind locals. As for a closure, give them distinct
+-- slots after the method's own, so a default or return type that uses one
+-- cannot read an argument with the same slot number instead (#3351).
+abbrev pub with_caps : State → List (List ℕ × ℕ × ℕ) → State
+with_caps st cs = record { names = st.names ++ cap_names cs; warns = st.warns; err = st.err }
+
+abbrev pub unsupported_method : List Frame → Frame → List (Option PType) → Bool
+unsupported_method env f ts = shadows_static env f.binds || captures_signature env ts
+
+abbrev pub hidden_super : List Frame → Option (List ℕ) → Bool
+hidden_super env none = false
+hidden_super env (some x) = hides_global env x
+
 abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
 closure_case known env lf self at ps body st go = cond (has_static env) (closure_fin lf env self (r_bad, st)) (elim (params ps) [
-  | some pt ↦
-      let cs = caps_of env (length pt.0) in
+  | some pt ↦ cond (cond (is_kwd_mark self) (kw_captures env pt.0 pt.1) (captures_signature env pt.1)) (closure_fin lf env self (r_bad, st))
+      (let cs = caps_of env (length pt.0) in
       let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (arg_check env pt.0 body (closure_st pt.0 cs st)) in
       let rb = go (o.0 ∷ cap_frame env cs ∷ env) o.2 in
       closure_fin lf env self
         (r_closure self at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
-         record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
+         record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 }))
   | none ↦ closure_fin lf env self (r_bad, st)
 ])
 
@@ -937,7 +985,7 @@ kw_decl a b = false
 abbrev pub sorter_case : List (List ℕ) → List Frame → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
 sorter_case known env at ps body st go = cond (has_static env) (r_bad, st) (elim (params ps) [
-  | some pt ↦ elim pt.0 [
+  | some pt ↦ cond (kw_captures env pt.0 pt.1) (r_bad, st) (elim pt.0 [
       | self ∷ rest ↦
           let cs = caps_of env (length rest) in
           let st0 : State = record { names = self ∷ rest ++ cap_names cs; warns = State.warns st; err = State.err st } in
@@ -947,7 +995,7 @@ sorter_case known env at ps body st go = cond (has_static env) (r_bad, st) (elim
           (r_closure [] at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
            record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
       | [] ↦ (r_bad, st)
-    ]
+    ])
   | none ↦ (r_bad, st)
 ])
 
@@ -1016,7 +1064,7 @@ res known env h (c_quoted k) st = (r_quoted k, st)
 res known env h (c_core_ref k) st = (r_core k, st)
 res known env h (c_top_ref k) st = (r_top k, st)
 res known env h (c_foreign f) st = (r_foreign f, st)
-res known env h (c_path_ref m s d) st = cond (is_local env m) (res known env h d st) (res known env h s st)
+res known env h (c_path_ref m s d) st = cond (hides_global env m) (res known env h d st) (res known env h s st)
 res known env h (c_head g) st = (r_head g, st)
 res known env h (c_named t) st = (r_named t, st)
 res known env h c_kw st = (r_kw, st)
@@ -1085,7 +1133,7 @@ res known env h c_bad st = (r_bad, st)
 -- `function f end` declares the global `f` first (#2910), as 1.14 does and a method doesn't: so it makes a new
 -- function where `f` is Base's, a type's name too.
 res known env h (fn_decl f) st = cond (at_top env) (r_seq (decl_call f false) (r_fn_decl f), st) (r_bad, st)
-res known env h (type_decl t s) st = cond (at_top env) (r_type_decl t s, st) (r_bad, st)
+res known env h (type_decl t s) st = cond (at_top env && not (hidden_super env s)) (r_type_decl t s, st) (r_bad, st)
 -- `const x = v` (#1867): of a global, its declaration; of a local, 1.14's error.
 res known env h (const_decl x) st = cond (is_local env x) (r_bad, fail st const_local) (r_const x, st)
 -- `x::T` (#2351, #2080): of a typed local, nothing, as its frame holds the type (`open_block`) for each
@@ -1095,13 +1143,19 @@ res known env h (typed_decl x t) st = cond (is_local env x)
   (cond (typed_here env x) (void, st) (r_bad, st))
   (cond (in_method env) (r_bad, fail st global_type_fn)
     (let rt = res known env h t st in (r_ssa_let gtype_ssa rt.0 (r_gtype x), rt.1)))
-res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env) (r_struct_decl at t s m ns ts dc, st) (r_bad, st)
+res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env && not (captures_signature env (s ∷ ts)))
+  (r_struct_decl at t s m ns ts dc, st) (r_bad, st)
 res known env h (param x t) st = (r_bad, st)
-res known env h (method f at ps body) st = cond (at_top env) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [
+res known env h (method f at ps body) st = cond (global_method env f) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [
   | some mo ↦
-      let rb = res known (mo.0 ∷ env) true body mo.2 in
+      let cs = cap_ids (length (State.names mo.2)) (visible_in [] (all_binds env)) in
+      let rb = res known (mo.0 ∷ cap_frame env cs ∷ env) true body (with_caps mo.2 cs) in
       let back : State = record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 } in
-      hoist env (gdecls body) (r_method f at (State.names rb.1) mo.3 (block mo.1 rb.0), back)
+      -- Only the method that uses the capture is unavailable. Keep its
+      -- body for naming and declarations, but refuse before it runs.
+      let term = cond (eqb (length (used_caps rb.0 cs)) 0) rb.0 (r_seq r_bad rb.0) in
+      cond (unsupported_method env mo.0 mo.3) (r_bad, back)
+        (hoist env (gdecls body) (r_method f at (State.names rb.1) mo.3 (block mo.1 term), back))
   | none ↦ (r_bad, st)
 -- Below the top scope, a local function (#1578): its closure, which `f` takes; so is a keyword method's body
 -- (#1851), named by its mark, a local of the enclosing scope. A call method (#1850) isn't supported there yet,

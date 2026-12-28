@@ -1466,7 +1466,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::Foreign(f) => (Res::Foreign(f), st),
         Core::PathRef(m, p) => {
             let (s, d) = *p;
-            if is_local(env, &m) { res(known, env, h, d, st) } else { res(known, env, h, s, st) }
+            if hides_global(env, &m) { res(known, env, h, d, st) } else { res(known, env, h, s, st) }
         }
         Core::SsaRef(x) => (Res::SsaRef(x), st),
         Core::SsaLet(x, p) => {
@@ -1611,7 +1611,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             }
         }
         Core::TypeDecl(t, s) => {
-            if at_top(env) { (Res::TypeDecl(t, s), st) } else { (Res::Bad, st) }
+            if at_top(env) & !hidden_super(env, &s) { (Res::TypeDecl(t, s), st) } else { (Res::Bad, st) }
         }
         // `const x = v` (#1867): of a global, its declaration; of a local, the error.
         Core::ConstDecl(x) => {
@@ -1639,7 +1639,11 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             }
         }
         Core::StructDecl(at, t, s, m, ns, ts, dc) => {
-            if at_top(env) { (Res::StructDecl(at, t, s, m, ns, ts, dc), st) } else { (Res::Bad, st) }
+            if at_top(env) & !(captures_param(env, &s) | captures_signature(env, &ts)) {
+                (Res::StructDecl(at, t, s, m, ns, ts, dc), st)
+            } else {
+                (Res::Bad, st)
+            }
         }
         Core::Param(_, _) => (Res::Bad, st),
         Core::Lambda(f, at, p) => {
@@ -1650,7 +1654,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             hoist(env, ds, r)
         }
         Core::Method(f, at, p) => {
-            if !at_top(env) {
+            if !global_method(env, &f) {
                 // A call method (#1850) isn't supported below the top scope yet, but a local function's keyword
                 // sorter is (#1851).
                 if f.len() == 0 {
@@ -1680,13 +1684,22 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             match opened {
                 None => (Res::Bad, State { names: outer, warns: Vec::new(), err: None }),
                 Some((fr, ids, st1, ts)) => {
+                    let unsupported = unsupported_method(env, &fr, &ts);
                     let mut ds: Vec<Vec<u8>> = Vec::new();
                     gdecls(&body, &mut ds);
+                    let cs = cap_ids(st1.names.len(), visible(&all_binds(env)));
+                    let types = cap_types(env, &cs);
+                    env.insert(0, Frame { top: false, binds: cap_binds(&cs), types });
                     env.insert(0, fr);
-                    let (rb, st2) = res(known, env, true, body, st1);
+                    let (rb, st2) = res(known, env, true, body, with_caps(st1, &cs));
+                    env.remove(0);
                     env.remove(0);
                     let State { names, warns, err } = st2;
-                    let r = (Res::Method(f, at, names, ts, Box::new(Res::Block(ids, Box::new(rb)))), State { names: outer, warns, err });
+                    let term = if used_caps(&rb, cs).len() == 0 { rb } else { Res::Seq(Box::new((Res::Bad, rb))) };
+                    if unsupported {
+                        return (Res::Bad, State { names: outer, warns, err });
+                    }
+                    let r = (Res::Method(f, at, names, ts, Box::new(Res::Block(ids, Box::new(term)))), State { names: outer, warns, err });
                     hoist(env, ds, r)
                 }
             }
@@ -1892,6 +1905,104 @@ fn has_static(env: &[Frame]) -> bool
     }
 }
 
+/// A top-level method, including an explicit global inside a block (sc.global_method).
+fn global_method(env: &[Frame], f: &[u8]) -> bool
+    ensures { result ≡ sc.global_method env.now f.now }
+{
+    let declared = match lookup(env, f) {
+        Some(Bound::Declared) => true,
+        _ => false,
+    };
+    (at_top(env) & !is_local(env, f)) | (!in_method(env) & declared)
+}
+
+/// A computed type with an unavailable local (`sc.captures_type`).
+fn captures_type(env: &[Frame], ns: &[crate::TNode]) -> bool
+    ensures { result ≡ sc.captures_type env.now ns.now }
+{
+    match ns.split_first() {
+        None => false,
+        Some((crate::TNode::Name(x), rest)) => is_local(env, x) | captures_type(env, rest),
+        Some((_, rest)) => captures_type(env, rest),
+    }
+}
+
+fn captures_param(env: &[Frame], t: &Option<PType>) -> bool
+    ensures { result ≡ sc.captures_param env.now t.now }
+{
+    match t {
+        Some(PType::Name(x)) => is_local(env, x),
+        Some(PType::Curly(ns)) => captures_type(env, ns),
+        Some(PType::Va(ns)) => captures_type(env, ns),
+        Some(PType::CoreType(_)) => hides_global(env, b"Core"),
+        Some(PType::Fn(_)) => hides_global(env, b"Base"),
+        _ => false,
+    }
+}
+
+/// Whether any type needs a binding its lowered form cannot read (`sc.captures_signature`).
+fn captures_signature(env: &[Frame], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ sc.captures_signature env.now ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((t, rest)) => captures_param(env, t) | captures_signature(env, rest),
+    }
+}
+
+/// The generated self parameter gets its type from closure naming (#1851).
+fn kw_captures(env: &[Frame], ns: &[Vec<u8>], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ sc.kw_captures env.now ns.now ts.now }
+{
+    match ns.split_first() {
+        None => captures_signature(env, ts),
+        Some((n, names)) => match ts.split_first() {
+            None => false,
+            Some((t, rest)) => {
+                let generated = same(n, b"#self#") | same(n, b"#kwself#");
+                (!generated & captures_param(env, t)) | kw_captures(env, names, rest)
+            }
+        },
+    }
+}
+
+/// Whether a method's own bindings hide a static parameter (`sc.shadows_static`).
+fn shadows_static(env: &[Frame], bs: &[(Vec<u8>, Bound)]) -> bool
+    ensures { result ≡ sc.shadows_static env.now bs.now }
+{
+    match bs.split_first() {
+        None => false,
+        Some((b, rest)) => is_static(env, &b.0) | shadows_static(env, rest),
+    }
+}
+
+/// Reserve the possible captures after a method's own slots (sc.with_caps).
+fn with_caps(st: State, cs: &[(Vec<u8>, usize, usize)]) -> State
+    ensures { result ≡ sc.with_caps st cs.now }
+{
+    let mut out = st;
+    let mut extra = cap_names(cs);
+    out.names.append(&mut extra);
+    out
+}
+
+/// A method with a binding its signature or fresh body cannot use (`sc.unsupported_method`).
+fn unsupported_method(env: &[Frame], fr: &Frame, ts: &[Option<PType>]) -> bool
+    ensures { result ≡ sc.unsupported_method env.now fr.now ts.now }
+{
+    shadows_static(env, &fr.binds) | captures_signature(env, ts)
+}
+
+/// An abstract supertype is read by global name (`sc.hidden_super`).
+fn hidden_super(env: &[Frame], s: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ sc.hidden_super env.now s.now }
+{
+    match s {
+        None => false,
+        Some(x) => hides_global(env, x),
+    }
+}
+
 /// A closure resolved (`sc.closure_case`, its body by `sc.res`): a local function's when `lf`.
 fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
     ensures { result ≡ sc.closure_case known.now env.old lf f at ps body st (λ e s. sc.res known.now e true body s) }
@@ -1904,6 +2015,10 @@ fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
     match params(&ps) {
         None => closure_fin(lf, env, f, Res::Bad, st),
         Some((ns, ts)) => {
+            let unsupported = if crate::is_kwd_mark(&f) { kw_captures(env, &ns, &ts) } else { captures_signature(env, &ts) };
+            if unsupported {
+                return closure_fin(lf, env, f, Res::Bad, st);
+            }
             let cs = caps_of(env, ns.len());
             let outer = crate::reval::copy_names(&st.names);
             let st0 = closure_st(&ns, &cs, st);
@@ -1993,7 +2108,7 @@ fn sorter_res(known: &Known<'_>, env: &mut Vec<Frame>, at: usize, ps: Core, body
     match params(&ps) {
         None => (Res::Bad, st),
         Some((ns, ts)) => {
-            if ns.len() == 0 {
+            if kw_captures(env, &ns, &ts) | (ns.len() == 0) {
                 return (Res::Bad, st);
             }
             let mut rest = crate::reval::copy_names(&ns);

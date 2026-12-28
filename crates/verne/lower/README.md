@@ -205,8 +205,8 @@ Unsupported forms (`r_bad`) include a type other than names, Core's names and cu
 local that takes a value other than by `=`: a `for`'s element, a `let`'s own variable, a
 destructuring, `for outer`.
 
-A definition (#656) stands only in the top scope (`at_top`); anywhere else it would be a closure,
-`r_bad` for now. `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
+At the top (`at_top`), definitions use the module. Below it a named method becomes a local
+function (#1578). `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
 body is resolved in an id space of its own (`method_open`), its parameters the first locals
 (`param_binds`), in a frame inside the top scope's, opened as a hard block's (`open_method`). So an
 assignment in it makes a local, even of a top-scope global, with no warning, as JuliaLowering's
@@ -215,8 +215,7 @@ method's own `local x` or `global x` of one of its arguments, the callee's inclu
 name `x` conflicts with an existing argument from the same scope` (`arg_decl`, #1054); `arg_check` walks the
 method's own declarations once, in order, for it and for a static parameter's `local T` (`decl_clash`), after its
 destructured names. The test
-`resolves_definitions` checks these; lowering a definition is #656's next layer, so for now it's
-unsupported.
+`resolves_definitions` checks these.
 
 ## Linearizing
 
@@ -306,6 +305,16 @@ defaults it fills are placed as 1.14's `optional_positional_defs` places them (`
 is a `let`'s variable around the rest, so its value is computed outside it (`f(a, b = b)` reads the outer
 `b`) and a later default sees it; the last is the call's last argument, so the parameters before it are
 read first (`h(x, y = (x = 10; 5))` passes the old `x`).
+
+Names in a definition see the enclosing scope (#3351). An explicit `local` can occur even at
+top level, for example in an `if`. A method there has fresh slots. Give the surrounding locals
+their own slots after the method's. Refuse a signature, field or supertype that needs one.
+If only a method body needs a local, refuse when called. This lets a caller supply all the
+arguments even if a default needs a local.
+
+An expression reads a path through a hidden `Core` or `Base` as an ordinary property. A shortened path needs its original binding.
+Local declarations remember which module a path starts at, so hiding `Base` leaves
+`Core.Builtin` alone.
 
 A method with static parameters (#1519), `f(x::S, y::Vector{T}) where {T, S<:Vector{T}}`, lowers as 1.14
 lowers it (`where_method`): the function declared, then each static parameter's `Core.TypeVar` call in
@@ -654,7 +663,7 @@ refinement theorem (`Supp … = ⊥`).
 is bound), is 1.14's `type declarations for global variables must be at top level, not inside a function`
 (`global_type_fn`); elsewhere scope resolution binds `T`'s value to `#gtype` (`gtype_ssa`) around
 `r_gtype x`, which `cmp` lowers to `declare_global x o` and `latestworld`, its value `nothing`
-(`gtype_node`). A typed local is refused until #2080. Eval converts each later assignment to the global's
+(`gtype_node`). For a local, see typed locals above (#2080). Eval converts each later assignment to the global's
 type (`store_typed`), and `reval`'s `store_global` does the same, so the refinement theorem covers an
 assignment to a typed global; the declaration itself is outside it (`Supp … = ⊥`, #975).
 
@@ -741,8 +750,8 @@ after (`after_lower`'s `set_naming`).
 A local function's first method assigns its slot. Later methods extend that first function
 and read the slot as it stands (#1732). Assigning an anonymous function always replaces the
 value. For a typed binding, `typed_target` finds the same slot inside the conversion.
-Only the first method assigns it and converts the value. A method on a function argument
-or a named definition on an explicit global inside a local block is refused.
+Only the first method assigns it and converts the value. An explicit `global` in a top-level
+block adds ordinary methods to the named global.
 
 A local function has one type across all its methods (#3385). Before lowering moves
 method definitions out of their enclosing function, collect the first site of every
