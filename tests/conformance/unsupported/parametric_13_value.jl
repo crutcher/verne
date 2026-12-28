@@ -1,5 +1,5 @@
 # An integer parameter alone selects between two methods.
-# Also needs parametric struct lowering (#1702) and constructors.
+# Also needs parametric structs' default constructors (#1703).
 # Lifted by: #1236
 struct Tag{N} end
 choose(x::Tag{1}) = "first"
