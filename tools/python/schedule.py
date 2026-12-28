@@ -20,7 +20,9 @@
                                  derives each open issue's Iteration from that order (not with
                                  --claims); then mirrors the claim comments into Status and Agent,
                                  releases expired leases, and gives Status Handoff to the PRs labelled
-                                 `handoff` that have none (handoff.sh's label-only fallback), and
+                                 `handoff` that have none, or whose Status is older than the label
+                                 (handoff.sh's label-only fallback; a contributor's PR that the
+                                 project's Auto-add put in Backlog), and
                                  keeps the claim:* labels and the Claimable field in step (the label
                                  wins). Without --apply all of it is a dry run: nothing is written,
                                  and it prints what --apply would change (#1943). The field gains
@@ -510,14 +512,14 @@ def project_prs(proj):
     """Every pull request in the project, in its manual order, as rows like `items`' (with `pr` true,
     no blockers and no type) and their `author`, `base` and `head` branches, `mergeable` (GitHub's
     MERGEABLE, CONFLICTING or UNKNOWN), `created`, and `head_at`, when their head commit was made (a
-    rebase renews it)."""
+    rebase renews it), and `status_at`, when its Status was last set."""
     out, after = [], None
     while True:
         data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
           items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC}) {
             pageInfo { hasNextPage endCursor }
             nodes { id
-              status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+              status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt } }
               agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
               content { ... on PullRequest { id number title state url createdAt updatedAt mergeable
                 baseRefName headRefName author { login } labels(first: 30) { nodes { name } }
@@ -531,13 +533,14 @@ def project_prs(proj):
             status = (node.get("status") or {}).get("name")
             head = (pr.get("commits") or {}).get("nodes") or [{}]
             out.append(pr_row(pr, item=node["id"], status=status, agent=(node.get("agent") or {}).get("text") or None,
-                              head_at=((head[-1] or {}).get("commit") or {}).get("committedDate")))
+                              head_at=((head[-1] or {}).get("commit") or {}).get("committedDate"),
+                              status_at=(node.get("status") or {}).get("updatedAt")))
         if not page["pageInfo"]["hasNextPage"]:
             return out
         after = page["pageInfo"]["endCursor"]
 
 
-def pr_row(pr, item=None, status=None, agent=None, head_at=None):
+def pr_row(pr, item=None, status=None, agent=None, head_at=None, status_at=None):
     """A pull request as a row, from GraphQL's fields or `gh pr list --json`'s (whose `id` is the node id)."""
     labels = [l["name"] for l in ((pr.get("labels") or {}).get("nodes", []) if isinstance(pr.get("labels"), dict)
                                   else pr.get("labels") or [])]
@@ -545,7 +548,7 @@ def pr_row(pr, item=None, status=None, agent=None, head_at=None):
             "url": pr["url"], "pr": True, "status": status, "queue": queue_state(status), "agent": agent,
             "labels": labels, "author": (pr.get("author") or {}).get("login"), "base": pr.get("baseRefName"),
             "head": pr.get("headRefName"), "mergeable": pr.get("mergeable"), "created": pr.get("createdAt"),
-            "updated": pr.get("updatedAt"), "head_at": head_at, "blockers": [], "type": None, "epic": False,
+            "updated": pr.get("updatedAt"), "head_at": head_at, "status_at": status_at, "blockers": [], "type": None, "epic": False,
             "kind": None, "milestone": None, "rank": None, "prs": []}
 
 
@@ -2576,34 +2579,67 @@ def sync_claims(proj, apply=False, now=None):
     return plan
 
 
-def plan_handoff_sync(project_prs, repo_prs):
+def plan_handoff_sync(project_prs, repo_prs, labelled_at=None):
     """The open PRs labelled `handoff` whose Status `sync` sets to Handoff, without changing it: those
-    the project lacks, and those it holds with no Status. `tools/shell/handoff.sh`, run by an account
-    that can't write the project (RFC #1459), sets the label alone; a Status that triage set (Backlog,
-    say) is left alone, as `parked` reads it. `project_prs` are `project_prs`' rows, `repo_prs`
-    `open_prs`'. Returns [{number, issue, item}] (`item` None for a PR to add)."""
+    the project lacks, those it holds with no Status, and those whose Status was set before their
+    `handoff` label was last put on. `tools/shell/handoff.sh`, run by an account that can't write the
+    project (RFC #1459), sets the label alone; and the project's Auto-add workflow puts a contributor's
+    PR in Backlog the moment a label is put on it (#3182: `float`, then `handoff` three hours later), so
+    such a PR always has a Status, older than its label. A Status set after the label (triage moving
+    handed-off work to Backlog for rework, say) is left alone, as `parked` reads it. `project_prs` are
+    `project_prs`' rows, `repo_prs` `open_prs`'; `labelled_at(numbers)` gives {number: when the `handoff`
+    label was last put on}, for the PRs whose Status needs the comparison (`handoff_labelled_at`).
+    Returns [{number, issue, item}] (`item` None for a PR to add), with `was`, the Status replaced."""
     held = {p["number"]: p for p in project_prs}
-    out = []
+    out, older = [], []
     for p in repo_prs:
         if p.get("state", "OPEN") != "OPEN" or HANDOFF not in (p.get("labels") or ()):
             continue
         q = held.get(p["number"])
         if q is None or not q.get("status"):
             out.append({"number": p["number"], "issue": p.get("issue"), "item": q and q.get("item")})
+        elif q.get("queue") != "handoff":
+            older.append((p, q))
+    if older:
+        at = (labelled_at or handoff_labelled_at)([p["number"] for p, _ in older])
+        for p, q in older:
+            label, status = at.get(p["number"]), q.get("status_at")
+            if label and status and parse_time(label) > parse_time(status):
+                out.append({"number": p["number"], "issue": p.get("issue"), "item": q.get("item"),
+                            "was": q.get("status")})
+        out.sort(key=lambda c: c["number"])
     return out
 
 
-def sync_handoff(proj, apply=False, project_rows=None, repo_prs=None):
+def handoff_labelled_at(numbers):
+    """When the `handoff` label was last put on each pull request in `numbers`: {number: ISO time}, one
+    query for them all (its last 100 label events each); a PR with no such event is left out."""
+    if not numbers:
+        return {}
+    parts = " ".join(f"""p{n}: pullRequest(number: {n}) {{ timelineItems(itemTypes: [LABELED_EVENT], last: 100) {{
+      nodes {{ ... on LabeledEvent {{ createdAt label {{ name }} }} }} }} }}""" for n in numbers)
+    data = graphql(f"""query {{ repository(owner: "{OWNER}", name: "{REPO}") {{ {parts} }} }}""")["repository"]
+    out = {}
+    for n in numbers:
+        times = [e["createdAt"] for e in ((data.get(f"p{n}") or {}).get("timelineItems") or {}).get("nodes") or []
+                 if e and (e.get("label") or {}).get("name") == HANDOFF]
+        if times:
+            out[n] = max(times, key=parse_time)
+    return out
+
+
+def sync_handoff(proj, apply=False, project_rows=None, repo_prs=None, labelled_at=None):
     """Gives the PRs that `plan_handoff_sync` finds Status Handoff, adding them to the project first:
     prints them, and with `apply` makes the changes. Returns the plan."""
     plan = plan_handoff_sync(project_prs(proj) if project_rows is None else project_rows,
-                             open_prs() if repo_prs is None else repo_prs)
+                             open_prs() if repo_prs is None else repo_prs, labelled_at)
     if plan and "handoff" not in proj["statuses"]:
         print(f"{len(plan):4}  labelled handoff, but the {STATUS!r} field has no Handoff option: left alone")
         return plan
     for c in plan:
-        print(f"#{c['number']}: " + ("add to the project; " if not c["item"] else "") + "Status -> Handoff  "
-              "(labelled handoff)")
+        print(f"#{c['number']}: " + ("add to the project; " if not c["item"] else "")
+              + (f"Status {c['was']} -> Handoff  (labelled handoff after it)" if c.get("was")
+                 else "Status -> Handoff  (labelled handoff)"))
     print(f"{len(plan):4}  handoff labels to mirror" + ("" if apply else " (a dry run: --apply makes them)"))
     if apply:
         for c in plan:
