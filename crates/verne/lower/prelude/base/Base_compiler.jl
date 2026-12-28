@@ -45,5 +45,21 @@ function setproperty!(x, f::Symbol, v, order::Symbol)
     return setfield!(x, f, val, order)
 end
 
+#@ base/Base_compiler.jl:91-96
+function swapproperty!(x, f::Symbol, v, order::Symbol=:not_atomic)
+    @inline
+    ty = fieldtype(typeof(x), f)
+    val = v isa ty ? v : convert(ty, v)
+    return Core.swapfield!(x, f, val, order)
+end
+
+#@ base/Base_compiler.jl:101-106
+function replaceproperty!(x, f::Symbol, expected, desired, success_order::Symbol=:not_atomic, fail_order::Symbol=success_order)
+    @inline
+    ty = fieldtype(typeof(x), f)
+    val = desired isa ty ? desired : convert(ty, desired)
+    return Core.replacefield!(x, f, expected, val, success_order, fail_order)
+end
+
 #@ base/Base_compiler.jl:321-321
 ==(x, y) = x === y
