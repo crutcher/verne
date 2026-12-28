@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { changedPackages, crateTargets, closingCitations, rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -51,6 +51,24 @@ test("definitions in Rattle and AnTT, and the ones a diff removes for good", () 
   expect(definedName("  let x : ℕ = 1", "a.antt")).toBeNull();
   const diff = "+++ b/a.rt\n-pub fn gone(x: u64) -> u64\n-fn moved() {}\n+++ b/b.rt\n+fn moved() {}\n";
   expect(removedDefinitions(diff)).toEqual(["gone"]);
+});
+
+test("a name two layers each define in one file (B97's va_call, spill 116)", () => {
+  const { work, commit } = fixture();
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\n", "main");
+  commit("Spec.antt", "abbrev pub old : ℕ\nold = 1\n", "main's spec");
+  commit("m.rt", "impl A {\n    fn new() -> A { A }\n}\nimpl B {\n    fn new() -> B { B }\n}\nfn twice() {}\nfn twice() {}\n", "main's own repeats");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\npub fn va_call(n: u64) -> u64 { n }\n", "a layer adds va_call");
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\npub fn va_call(n: u64) -> u64 { n }\nfn va_call(m: u64) -> u64 { m }\n", "another adds it too");
+  commit("Spec.antt", "abbrev pub old : ℕ\nold = 1\nabbrev pub old : ℕ\nold = 2\n", "a layer defines main's name again");
+  expect(definedTwice(run, work, "origin/main").map(f => f.detail)).toEqual(["`old`: Spec.antt:1,3", "`va_call`: lib.rt:2,3"]);
+  // Main's own repeats, and names in `impl` blocks, are no layer's doing.
+  commit("m.rt", "impl A {\n    fn new() -> A { A }\n}\nimpl B {\n    fn new() -> B { B }\n}\nfn twice() {}\nfn twice() {}\nfn fresh() {}\n", "a new name beside them");
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\npub fn va_call(n: u64) -> u64 { n }\nfn va_splat(m: u64) -> u64 { m }\n", "renamed");
+  commit("Spec.antt", "abbrev pub old : ℕ\nold = 1\n", "dropped");
+  expect(definedTwice(run, work, "origin/main")).toEqual([]);
 });
 
 test("a name one layer removes and another still uses (B31's closed_of)", () => {
@@ -136,6 +154,16 @@ function fixture(): { origin: string; work: string; commit: (file: string, text:
   return { origin, work, commit };
 }
 
+/** A commit of `file` in `work` with the given author and committer dates (git's environment). */
+function commitAt(work: string, file: string, text: string, msg: string, env: Record<string, string>): string {
+  mkdirSync(dirname(join(work, file)), { recursive: true });
+  writeFileSync(join(work, file), text);
+  git(run, work, "add", file);
+  const r = Bun.spawnSync(["git", "commit", "-q", "-m", msg], { cwd: work, env: { ...process.env, ...env } });
+  if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+  return git(run, work, "rev-parse", "HEAD");
+}
+
 test("picking resolves a row both layers edited apart, and stops on an overlap", () => {
   const { work, commit } = fixture();
   git(run, work, "checkout", "-q", "-b", "layer");
@@ -180,6 +208,27 @@ test("a PR's own commits skip what main has, by patch or by subject", () => {
   const known = new Set(["layer one"]);
   const cs = ownCommits(run, work, { base: "main", head: "pr" }, known);
   expect(cs.map(c => [c.sha, c.verdict])).toEqual([[landed, "in main? (subject)"], [mine, "pick"]]);
+});
+
+test("a PR's own commits skip an older version of a layer that main has, by its layer tag", () => {
+  const { work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "pr");
+  const at = (t: number) => ({ GIT_AUTHOR_DATE: `@${t} +0000`, GIT_COMMITTER_DATE: `@${t} +0000` });
+  const older = commitAt(work, "a.txt", "a\n", "eval: a first try (#40, layer 1)", at(1000));
+  const mine = commitAt(work, "b.txt", "b\n", "eval: the next step (#40, layer 2)", at(1100));
+  const untagged = commitAt(work, "c.txt", "c\n", "eval: a fix (#40)", at(1200));
+  const restarted = commitAt(work, "d.txt", "d\n", "eval: a new stack for the issue (#41, layer 1)", at(3000));
+  // main has #40's layer 1 as it landed by another PR (another patch, another subject, the same tag), and
+  // an earlier stack's #41 layer 1, which the new stack's layer 1 isn't
+  git(run, work, "checkout", "-q", "main");
+  commitAt(work, "a.txt", "a, reworked\n", "eval: the first step, reworked (#40, layer 1) (#50)", at(2000));
+  commitAt(work, "e.txt", "e\n", "types: an old stack (#41, layer 1) (#51)", at(2100));
+  git(run, work, "push", "-q", "origin", "main", "pr");
+  git(run, work, "fetch", "-q", "origin");
+  const cs = ownCommits(run, work, { base: "main", head: "pr" }, knownSubjects(run, work, null), new Set(), knownTags(run, work));
+  expect(cs.map(c => [c.sha, c.verdict])).toEqual([[older, "in main? (tag)"], [mine, "pick"], [untagged, "pick"], [restarted, "pick"]]);
+  expect(layerTag("x (#2353, layer 4b) (#2741)")).toBe("tag:#2353 layer 4b");
+  expect(layerTag("x (#3230)")).toBeNull();
 });
 
 test("a PR's own commits skip a stale copy of a lower layer of the batch, by its subject", () => {
@@ -759,4 +808,26 @@ test("build-changed: the packages of the changed Rattle and AnTT files, and thei
     "_binary rule //crates/math/nat/fuzz:fuzz",
   ].join("\n");
   expect(crateTargets(query)).toEqual(["//crates/math/nat/fuzz:fuzz", "//crates/math/nat/laws:laws", "//crates/math/nat/laws:laws.tests"]);
+});
+
+test("a batch's coverage map lands as one commit on its tested head, or not at all when unchanged (#3236)", () => {
+  const { work, commit } = fixture();
+  const tested = commit("crates/a.rt", "fn a() {}\n", "the batch's last layer");
+  const map = join(tempDir("coverage-"), "coverage.json");
+  writeFileSync(map, '{"totals":{"agree":1}}\n');
+  const r = commitCoverage(run, work, tested, map, "l2b1");
+  if ("error" in r) throw new Error(r.error);
+  expect(r.changed).toBe(true);
+  // One commit on the tested head, changing the map alone.
+  expect(git(run, work, "rev-parse", `${r.head}~1`)).toBe(tested);
+  expect(git(run, work, "diff", "--name-only", tested, r.head)).toBe(COVERAGE_FILE);
+  expect(readFileSync(join(work, COVERAGE_FILE), "utf8")).toBe('{"totals":{"agree":1}}\n');
+  // The same map again: nothing to commit, the head lands as it is.
+  const again = commitCoverage(run, work, r.head, map, "l2b2");
+  expect(again).toEqual({ head: r.head, changed: false });
+  // Not on the tested head: refused, nothing written.
+  writeFileSync(map, '{"totals":{"agree":2}}\n');
+  const off = commitCoverage(run, work, tested, map, "l2b3");
+  expect("error" in off && off.error).toContain("not the tested");
+  expect(git(run, work, "status", "--porcelain")).toBe("");
 });

@@ -27,7 +27,10 @@ Who may claim an item is its **Claimable** value, a `claim:*` label mirrored by 
 [docs/AGENT_START.md](docs/AGENT_START.md).
 
 The coordinator's agents work in a fixed pool of up to 12 worktrees under `.claude/worktrees/`,
-which are reused, not re-created, so their Bazel and kache state stays warm.
+which are reused, not re-created, so their Bazel and kache state stays warm. A worktree that is
+dropped is dropped with `tools/shell/drop_worktree.sh PATH`, which expunges its Bazel output base
+(14–40 GB) first; a bare `git worktree remove` leaves the base behind (#3245). The coordinator runs
+`tools/typescript/src/bazel_bases.ts` daily: orphan bases removed, bases idle for 3 days cleaned.
 
 **Branches.** `<login>/<session ref>/<name>` is the preferred style: `crutcher/a469d9/agent-start`
 for the maintainer's agents, `napes/7f3a21/union-vararg` for a contributor's. A ref that might
@@ -172,6 +175,9 @@ with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or
    built on the old head onto the new one, whose tree is the same; `start` refuses otherwise, since
    the mutant sample reads the crates changed since the merge base. On a failure, the fix goes into
    the PR that caused it, as a commit of its own, or that PR leaves the batch with a comment saying why.
+   On a pass, `merge_queue.ts coverage NAME` commits the pass's coverage map of Julia's tests
+   (`docs/design/julia-tests-coverage.json`, from the presubmit's `julia_tests.ts check --all`) onto
+   the batch, a commit that changes that file alone, and prints the head to land (#3236).
 4. **Land**: `merge_queue.ts land HEAD PR=SHA,...`, in tested order. A PR's top commit alone is enough: `land` fills in its lower commits and the batch's fixups on them, says so, and stops when a list given in full differs (#2427). Each PR's branch is rebuilt from
    exactly the tested commits, and it ends only when `main`'s tree equals the tested head.
 5. **Chase** each PR until GitHub shows it merged, and comment on #39 with the batch.

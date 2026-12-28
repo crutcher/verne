@@ -9,7 +9,9 @@ use core::marker::Model;
 use eval::eval_ir::Root;
 use eval::process::{open_base, seal_base, start, Process};
 use eval::store::{bodies_of, globals_of, naming_of};
-use ir::{CodeInfo, Stmt, Target};
+use xir::{XCode, XStmt};
+use ir::{Stmt, Target};
+use lexer::scan::same;
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
@@ -28,13 +30,51 @@ fn base_dot(n: Vec<u8>, sp: Span) -> Expr
     Expr::App(Box::new((dot, Expr::Quoted(Box::new(Expr::Sym(n, sp))))))
 }
 
-/// A callee by Base's path where Base binds it to a function (`bs.callee_base`).
+/// `x y`, or `Base.n` as `n` where `n` is no builtin's function: one of Base's own source (`bs.own_base`,
+/// #2065).
+fn own_base(x: Expr, y: Expr) -> Expr
+    ensures { result ≡ bs.own_base x y }
+{
+    match x {
+        Expr::App(xb) => {
+            let (h, m) = *xb;
+            match h {
+                Expr::Head(hd, hs) => match m {
+                    Expr::Sym(mm, ms) => match y {
+                        Expr::Quoted(q) => match *q {
+                            Expr::Sym(n, sp) => {
+                                if same_head(hd, Head::Token(TokenKind::Dot)) & same(&mm, b"Base") & !crate::is_base_fn(&n) {
+                                    Expr::Sym(n, sp)
+                                } else {
+                                    let x2 = Expr::App(Box::new((Expr::Head(hd, hs), Expr::Sym(mm, ms))));
+                                    Expr::App(Box::new((x2, Expr::Quoted(Box::new(Expr::Sym(n, sp))))))
+                                }
+                            }
+                            other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), Expr::Sym(mm, ms)))), Expr::Quoted(Box::new(other))))),
+                        },
+                        other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), Expr::Sym(mm, ms)))), other))),
+                    },
+                    other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), other))), y))),
+                },
+                other => Expr::App(Box::new((Expr::App(Box::new((other, m))), y))),
+            }
+        }
+        other => Expr::App(Box::new((other, y))),
+    }
+}
+
+/// A callee by Base's path where Base binds it to a function, and `Base.n` of Base's own source as `n`
+/// (`bs.callee_base`).
 fn callee_base(e: Expr) -> Expr
     ensures { result ≡ bs.callee_base e }
 {
     match e {
         Expr::Sym(n, sp) => {
             if crate::is_base_fn(&n) { base_dot(n, sp) } else { Expr::Sym(n, sp) }
+        }
+        Expr::App(b) => {
+            let (x, y) = *b;
+            own_base(x, y)
         }
         other => other,
     }
@@ -141,11 +181,12 @@ fn base_ok_stmt(s: &Stmt) -> bool
 }
 
 /// Whether every statement may stand in Base's body (`bs.base_ok`).
-fn base_ok(ss: &[Stmt]) -> bool
+fn base_ok(ss: &[XStmt]) -> bool
     ensures { result ≡ bs.base_ok ss.now }
 {
     for s in ss {
-        if !base_ok_stmt(s) {
+        let ok = match s { XStmt::Julia(st) => base_ok_stmt(st) };
+        if !ok {
             return false;
         }
     }
@@ -153,7 +194,7 @@ fn base_ok(ss: &[Stmt]) -> bool
 }
 
 /// Whether every body is Base's (`bs.bodies_ok`).
-fn bodies_ok(cs: &[CodeInfo]) -> bool
+fn bodies_ok(cs: &[XCode]) -> bool
     ensures { result ≡ bs.bodies_ok cs.now }
 {
     for c in cs {
@@ -194,6 +235,7 @@ fn seal(ended: Ended, p: Process) -> (Ended, Process)
         Ended::Ran(Outcome::Ok(v)) => {
             let ok = kept(&q);
             seal_base(&mut q.defs);
+            eval::modules::sys_modules(&mut q);
             q.current = 0;
             eval::modules::standard_imports(&mut q);
             if ok {
@@ -204,6 +246,7 @@ fn seal(ended: Ended, p: Process) -> (Ended, Process)
         }
         other => {
             seal_base(&mut q.defs);
+            eval::modules::sys_modules(&mut q);
             q.current = 0;
             eval::modules::standard_imports(&mut q);
             (other, q)
@@ -222,12 +265,13 @@ pub fn run_base(fuel: u64, top: Expr) -> (Ended, Process)
 }
 
 /// The process every run of a program starts from (`bs.base_process`, #2065, #2748): the small prelude
-/// (`prelude_text::PRELUDE`, Base's methods as rc1's Julia source) run as Base's (`run_base`), with the
+/// (`prelude_text::prelude()`, Base's methods as rc1's Julia source) run as Base's (`run_base`), with the
 /// `cli` profile's parse depth and fuel; a new process if it doesn't parse.
 pub fn base_process() -> Process
     ensures { result ≡ bs.base_process }
 {
-    let src: &[u8] = &crate::prelude_text::PRELUDE;
+    let text = crate::prelude_text::prelude();
+    let src: &[u8] = &text;
     if src.len() >= 0x1000000000000000 {
         return start();
     }

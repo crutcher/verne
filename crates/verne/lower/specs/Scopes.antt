@@ -13,7 +13,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from native.Bool use eqb, ltb
 from RattleGenerated.Prelude use min
-from Rattle.syntax.types use Tuple, Call, Curly, Token
+from Rattle.syntax.types use Tuple, Call, Curly, Token, Generator
 from Rattle.lexer.types use KwExport, KwPublic, KwUsing, KwImport
 from Rattle.syntax.specs.Classes use same_head
 from native.List use length
@@ -29,7 +29,7 @@ from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
 from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump, syntax_err
 from Rattle.lexer.types use KwWhile
 from Rattle.syntax.types use Token as HeadToken
-from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa
+from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa, placeholder
 from Rattle.lower.specs.Desugar use tuple_count, short, is_kwd_mark
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, where_m as c_where, ssa_ref as c_ssa_ref, top_ref as c_top_ref, path_ref as c_path_ref
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
@@ -293,9 +293,10 @@ pub data Error : Type 0 where
   -- loop, "labeled `break` outside of loop or symbolic block" ("`continue` outside of a `while` or `for`
   -- loop"). No `@label` encloses one before macros (M12).
   bad_label : Bool → Bool → List ℕ → Error
-  -- A syntax error JuliaLowering's desugaring finds, by its code (#2044, `ds.syntax_err`): a named tuple's
-  -- "repeated named tuple field name" (0), "invalid named tuple element" (1), "invalid named tuple field
-  -- name" (2).
+  -- A syntax error by its code: one JuliaLowering's desugaring finds (#2044, `ds.syntax_err`), a named
+  -- tuple's "repeated named tuple field name" (0), "invalid named tuple element" (1), "invalid named tuple
+  -- field name" (2); or one its validation finds (`valid_first`, #2266), a name of only underscores read,
+  -- "all-underscore identifiers are write-only and their values cannot be used in expressions" (3).
   syntax_code : ℕ → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
@@ -578,12 +579,27 @@ jl_first other = none
 abbrev pub top_form : Head → Bool
 top_form g = same_head g (Token KwExport) || same_head g (Token KwPublic) || same_head g (Token KwUsing) || same_head g (Token KwImport)
 
+-- A name of only underscores read (rc1's `_ident_str`, #2266): `x = _`, `f(_) = _`, `_ += 1`. Assigning
+-- one is no read (`_ = v`, `for _ in xs`, `(a, _) = v`), so a destructuring's pattern isn't looked in.
+-- `break __` reads its label; `break _` is no jump to a label, so `label_jump` never holds `_`.
+abbrev pub under_read : Error
+under_read = syntax_code 3
+
+-- Whether `f a` is a generator over a name of only underscores whose body is that name, `(_ for _ in it)`
+-- (#3219): rc1 lowers a generator whose body is its one variable to `Generator(identity, it)`, which reads
+-- no name. Only the innermost iteration is looked at: `[_ for _ in 1:2, y in 1:2]`, rc1's syntax error, is
+-- let through, to be refused with every generator (no wrong answer).
+abbrev pub placeholder_gen : Core → Core → Bool
+placeholder_gen (c_app (c_head h) (ref x)) (assign y sp v) = same_head h Generator && same x y && placeholder x
+placeholder_gen f a = false
+
 -- The first of 1.14's validation errors in a tree, in tree order (#405, #1867, #2353): an `&` anywhere
--- (`&x`, address-of outside `ccall`); in a function's body (`in_fn`), a `const`, or a form only the top
--- level allows (a `module`, `struct` or `abstract type`). Validation runs before desugaring, so these come
--- before `jl_first`'s.
+-- (`&x`, address-of outside `ccall`); a name of only underscores read (`under_read`, #2266), but the body
+-- of `(_ for _ in it)` (`placeholder_gen`, #3219); in a
+-- function's body (`in_fn`), a `const`, or a form only the top level allows (a `module`, `struct` or
+-- `abstract type`). Validation runs before desugaring, so these come before `jl_first`'s.
 abbrev pub valid_first : Bool → Core → Option Error
-valid_first in_fn (c_app f a) = or_else (valid_first in_fn f) (valid_first in_fn a)
+valid_first in_fn (c_app f a) = cond (placeholder_gen f a) (valid_first in_fn a) (or_else (valid_first in_fn f) (valid_first in_fn a))
 valid_first in_fn (assign x sp v) = valid_first in_fn v
 valid_first in_fn (typed_decl x t) = valid_first in_fn t
 valid_first in_fn (scope k b) = valid_first in_fn b
@@ -592,9 +608,11 @@ valid_first in_fn (loop_for l it b) = or_else (valid_first in_fn it) (valid_firs
 valid_first in_fn (c_seq a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
 valid_first in_fn (c_ssa_let x a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
 valid_first in_fn (c_where x a b) = or_else (valid_first in_fn a) (valid_first in_fn b)
-valid_first in_fn (destructure p sp v) = or_else (valid_first in_fn p) (valid_first in_fn v)
+valid_first in_fn (destructure p sp v) = valid_first in_fn v
 valid_first in_fn (method f at ps b) = valid_first true b
 valid_first in_fn (lambda self at ps b) = valid_first true b
+valid_first in_fn (ref x) = cond (placeholder x) (some under_read) none
+valid_first in_fn (label_jump q x) = cond (placeholder x) (some under_read) none
 valid_first in_fn invalid = some invalid_syntax
 valid_first in_fn (const_decl x) = cond in_fn (some const_function) none
 valid_first in_fn module_block = cond in_fn (some (top_only true)) none

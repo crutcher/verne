@@ -106,6 +106,13 @@ export function generators(): Generator[] {
       keyed: true,
     },
     {
+      gen: "tools/julia/sys_names.jl",
+      command: julia("tools/julia/sys_names.jl"),
+      outputs: [`${cratePath("eval")}/src/sys_names.rt`],
+      needs: "julia",
+      keyed: true,
+    },
+    {
       gen: "tools/julia/base_methods.jl",
       command: julia("tools/julia/base_methods.jl"),
       outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
@@ -150,7 +157,7 @@ export function generators(): Generator[] {
     {
       gen: "tools/typescript/src/prelude.ts",
       command: ["bun", "tools/typescript/src/prelude.ts"],
-      outputs: ["crates/verne/lower/src/prelude_text.rt", "crates/verne/cli/src/prelude_pins.rt"],
+      outputs: ["crates/verne/lower/src/prelude_text.rt", "crates/verne/lower/specs/PreludeText.antt", "crates/verne/lower/proofs/PreludeText.antt", "crates/verne/cli/src/prelude_pins.rt"],
       needs: null,
     },
     {

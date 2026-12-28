@@ -9,9 +9,9 @@
  * a fake GitHub.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { hasMarkers, resolveText } from "./merge3.ts";
 import { ORDERED, ordered } from "../src/rowmerge.ts";
 
@@ -106,6 +106,36 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
 
 // ---- A PR's own commits
 
+/**
+ * A subject's layer tag, `(#ISSUE, layer L)` as `tag:#ISSUE layer L`, or null when it has none (B99):
+ * the key a layer keeps when a rebase or a port changes its subject's other words or its patch.
+ */
+export function layerTag(subject: string): string | null {
+  const m = /\(#(\d+),? layer ([^)\s,]+)\)/.exec(subject);
+  return m === null ? null : `tag:#${m[1]} layer ${m[2]}`;
+}
+
+/**
+ * Main's layer tags (`layerTag`), from its squash titles and their bodies' `* subject` lines, each with
+ * the last time (commit time, seconds) a commit of that tag landed. A tag isn't unique: a later stack
+ * for the same issue may number its layers from 1 again (#1236's and #2479's layer 1 each landed
+ * twice), so a tag marks a commit as landed only if it was written before the landing.
+ */
+export function knownTags(run: Runner, cwd: string): Map<string, number> {
+  const m = new Map<string, number>();
+  const log = git(run, cwd, "log", "--format=%x00%ct%x01%s%n%b", "-3000", "origin/main");
+  for (const entry of log.split("\0")) {
+    if (!entry) continue;
+    const [time, text] = entry.split("\x01");
+    const t = Number(time);
+    for (const line of (text ?? "").split("\n")) {
+      const tag = layerTag(line.startsWith("* ") ? line.slice(2) : line);
+      if (tag !== null && !((m.get(tag) ?? -1) >= t)) m.set(tag, t);
+    }
+  }
+  return m;
+}
+
 /** The subjects that mark a commit as already in main: main's squash titles with and without their
  * trailing ` (#PR)`, the `* subject` lines a squash body lists, and the queue's ledger of landed commits
  * (a PR's title may differ from its commit's subject). */
@@ -119,7 +149,7 @@ export function knownSubjects(run: Runner, cwd: string, ledger: string | null): 
   return s;
 }
 
-export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" | "in a lower PR" }
+export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" | "in main? (tag)" | "in a lower PR" }
 
 /**
  * A PR's commits from its base to its head, each with whether to pick it: merge commits never; a commit
@@ -127,9 +157,13 @@ export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "me
  * is the merge base with main for a PR on main, else its base branch. A commit with the subject of one
  * that `lower` holds, a lower layer's pick in the same batch, is that layer's: a branch that still carries
  * the old copy of a layer its owner rebased below it (L2-B31: #2679 held #2672's layer 16 as it was
- * before #2672's rebase) would otherwise pick it twice, and `land` would then stop on it.
+ * before #2672's rebase) would otherwise pick it twice, and `land` would then stop on it. A commit whose
+ * layer tag (`layerTag`) landed in main after the commit was written (`tags`, `knownTags`) is
+ * `in main? (tag)`: a branch that still carries an older version of a layer that landed through another
+ * PR (B99: #3213 held #2992's layer 1 as it was before #3175 landed it, with another patch and subject)
+ * would otherwise pick it as a change.
  */
-export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>, lower: Set<string> = new Set()): OwnCommit[] {
+export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>, lower: Set<string> = new Set(), tags: Map<string, number> = new Map()): OwnCommit[] {
   const head = git(run, cwd, "rev-parse", `origin/${info.head}`);
   const base = info.base === "main" ? git(run, cwd, "merge-base", "origin/main", head) : git(run, cwd, "rev-parse", `origin/${info.base}`);
   const shas = git(run, cwd, "rev-list", "--reverse", `${base}..${head}`).split("\n").filter(Boolean);
@@ -139,6 +173,9 @@ export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" |
     if (parents > 1) return { sha, subject, verdict: "merge" as const };
     if (git(run, cwd, "cherry", "origin/main", sha, `${sha}~1`).startsWith("-")) return { sha, subject, verdict: "in main" as const };
     if (known.has(subject)) return { sha, subject, verdict: "in main? (subject)" as const };
+    const tag = layerTag(subject);
+    const landed = tag === null ? undefined : tags.get(tag);
+    if (landed !== undefined && Number(git(run, cwd, "log", "-1", "--format=%at", sha)) <= landed) return { sha, subject, verdict: "in main? (tag)" as const };
     if (lower.has(subject)) return { sha, subject, verdict: "in a lower PR" as const };
     return { sha, subject, verdict: "pick" as const };
   });
@@ -413,6 +450,37 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
       return !bound.get(p.f);
     });
     for (const u of uses.slice(0, 5)) out.push({ check: "removed but used", detail: `\`${name}\`: ${u.h.slice(0, 160)}` });
+  }
+  return out;
+}
+
+/**
+ * A name that two layers each define in one file, or that a layer defines where the file already does,
+ * merges cleanly and doesn't build (B97: #3170 and #3165 each added `va_call` to lower's `lib.rt`; Rattle
+ * said "the name `va_call` is already taken" after a four-minute build, spill 116). For each name the
+ * batch adds a top-level definition of (`definedName` on an unindented added line of a `.rt` or `.antt`
+ * file), the file's top-level definitions of it at HEAD: two or more is a finding. Indented definitions
+ * (a method in an `impl`, a constructor) are left out, as a name may repeat there.
+ */
+export function definedTwice(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
+  const added = new Map<string, Set<string>>();
+  let file = "";
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { file = line === "+++ /dev/null" ? "" : line.slice(6); continue; }
+    if (line.startsWith("--- ") || !line.startsWith("+") || file === "" || /^\s/.test(line.slice(1))) continue;
+    const n = definedName(line.slice(1), file);
+    if (n) added.set(file, (added.get(file) ?? new Set()).add(n));
+  }
+  const out: Finding[] = [];
+  for (const [f, names] of [...added].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const path = join(cwd, f);
+    if (!existsSync(path)) continue;
+    const lines = readFileSync(path, "utf8").split("\n");
+    for (const n of [...names].sort()) {
+      const at = lines.flatMap((l, i) => (!/^\s/.test(l) && definedName(l, f) === n ? [i + 1] : []));
+      if (at.length > 1) out.push({ check: "defined twice", detail: `\`${n}\`: ${f}:${at.join(",")}` });
+    }
   }
   return out;
 }
@@ -1211,4 +1279,27 @@ export function heldBranches(branches: string[], prsOf: (branch: string) => Open
   return branches.flatMap(b => prsOf(b).filter(p => p.labels.includes(IN_BATCH)).map(p =>
     `${b}: #${p.number} (${p.url}) is in a merge batch (label \`${IN_BATCH}\`): a lane has tested its commits and lands them as they are. ` +
     `Ask the lane its last **In batch** comment names, or wait until it lands or leaves the batch.`));
+}
+
+/** Where a batch's coverage map of Julia's tests goes in the tree (#3236). */
+export const COVERAGE_FILE = "docs/design/julia-tests-coverage.json";
+
+/**
+ * Commits a batch's coverage map (#3236), `map` (its presubmit's `build/julia_tests/coverage.json`), onto
+ * the tested head `tested`, which `cwd` must have checked out: the map at `COVERAGE_FILE`, in a commit of
+ * its own that changes nothing else, a fixup on the top PR that `land` fills in (`fillPlan`). It returns the
+ * head to land, `tested` itself when the map is unchanged, or the reason it can't.
+ */
+export function commitCoverage(run: Runner, cwd: string, tested: string, map: string, name: string): { head: string; changed: boolean } | { error: string } {
+  const head = git(run, cwd, "rev-parse", "HEAD");
+  if (head !== git(run, cwd, "rev-parse", tested)) return { error: `HEAD is ${head.slice(0, 10)}, not the tested ${tested.slice(0, 10)}: check out the batch` };
+  if (git(run, cwd, "status", "--porcelain", "--untracked-files=no") !== "") return { error: "the tree has uncommitted changes" };
+  const dest = join(cwd, COVERAGE_FILE);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, readFileSync(map));
+  if (git(run, cwd, "status", "--porcelain", "--", COVERAGE_FILE) === "") return { head, changed: false };
+  git(run, cwd, "add", COVERAGE_FILE);
+  const msg = `docs: Julia's tests' coverage map, from batch ${name}'s presubmit (#3236)\n\nGenerated: the full presubmit's \`julia_tests.ts check --all\` on ${head.slice(0, 10)}, through\n\`julia_tests.ts coverage\`; committed by \`merge_queue.ts coverage ${name}\`.\n`;
+  git(run, cwd, "commit", "-q", "-m", msg);
+  return { head: git(run, cwd, "rev-parse", "HEAD"), changed: true };
 }

@@ -6,7 +6,8 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{elements_are, eq, is_empty, some, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
-use crate::eval_ir::{backtrace, catch_in, catchable, entry, eval_ir, Caught, Handler, eval_ir_in, eval_ir_in_to, room, run_ir, run_program, s_listen, s_run_program, start_state, take_events, Dest, Frame, Run, Suspended, TraceEntry};
+use crate::eval_ir::{backtrace, catch_in, catchable, entry, eval_ir, Caught, Handler, eval_ir_in, eval_ir_in_to, room, run_ir, run_program, run_traced_to, s_listen, s_run, s_run_program, start_state, take_events, Dest, Frame, Run, Suspended, TraceEntry};
+use crate::foreign::Refusing;
 use crate::process::start;
 use crate::process::{find, BindingKind, Event, Observer, Stream};
 
@@ -28,12 +29,12 @@ fn call(f: Operand, args: Vec<Operand>) -> Stmt {
     Stmt::Call(xs)
 }
 
-fn code(stmts: Vec<Stmt>, slots: &[&[u8]]) -> CodeInfo {
+fn code(stmts: Vec<Stmt>, slots: &[&[u8]]) -> xir::XCode {
     let mut slotnames = Vec::new();
     for s in slots {
         slotnames.push(s.to_vec());
     }
-    CodeInfo { code: stmts, slotnames, nargs: 0, isva: false, site: None }
+    xir::embed(CodeInfo { code: stmts, slotnames, nargs: 0, isva: false, site: None })
 }
 
 fn wrote(text: &[u8]) -> Event {
@@ -273,7 +274,7 @@ fn defines_a_function() -> u8
 }
 
 /// `declare_function n; n`, with `Core.declare_global(Main, :n, false)` first if `owned`.
-fn declares(n: &[u8], owned: bool) -> CodeInfo {
+fn declares(n: &[u8], owned: bool) -> xir::XCode {
     let mut s = Vec::new();
     if owned {
         let mut xs = Vec::new();
@@ -375,14 +376,14 @@ fn refuses_what_it_cant_define() -> u8
 }
 
 /// A method's body as 1.14 lowers it: slot 1 `#self#`, then its arguments.
-fn body(stmts: Vec<Stmt>, args: &[&[u8]]) -> CodeInfo {
+fn body(stmts: Vec<Stmt>, args: &[&[u8]]) -> xir::XCode {
     let mut slotnames = Vec::new();
     slotnames.push(b"#self#".to_vec());
     for a in args {
         slotnames.push(a.to_vec());
     }
     let nargs = slotnames.len();
-    CodeInfo { code: stmts, slotnames, nargs, isva: false, site: Some(0) }
+    xir::embed(CodeInfo { code: stmts, slotnames, nargs, isva: false, site: Some(0) })
 }
 
 fn main_fn(name: &[u8]) -> Operand {
@@ -401,7 +402,7 @@ fn defines(s: &mut Vec<Stmt>, name: &[u8], b: usize) {
 }
 
 /// `x + 1`.
-fn plus_one() -> CodeInfo {
+fn plus_one() -> xir::XCode {
     let mut s = Vec::new();
     s.push(call(base(b"+"), vec![Operand::Slot(2), int(1)]));
     s.push(Stmt::Ret(Operand::Ssa(1)));
@@ -533,7 +534,7 @@ fn calls_a_closure_by_its_type() -> u8
 }
 
 /// `fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)`.
-fn fact() -> CodeInfo {
+fn fact() -> xir::XCode {
     let mut s = Vec::new();
     s.push(call(base(b"<="), vec![Operand::Slot(2), int(1)]));
     s.push(Stmt::GotoIfNot(Operand::Ssa(1), 4));
@@ -759,7 +760,7 @@ fn the_recursion_hands_each_event_on() -> u8
 }
 
 /// `name(x::Int) = k`.
-fn constant(k: u64) -> CodeInfo {
+fn constant(k: u64) -> xir::XCode {
     let mut s = Vec::new();
     s.push(Stmt::Ret(int(k)));
     body(s, &[b"x"])
@@ -1471,15 +1472,16 @@ fn makes_open_type_values() -> u8
         let mut tk = Vec::new();
         tk.push(call(core(b"typeof"), vec![main(b"TypeVar")]));
         expect_that_pure!(log, type_shown(&ran(tk)), eq(b"ADataType".to_vec()));
-        // Not yet: `UnionAll` of a value that isn't a variable, and `Type{X}` of an open `X` Julia may normalize.
-        let mut m = Vec::new();
-        m.push(call(core(b"UnionAll"), vec![main(b"Int"), main(b"Int")]));
-        expect_that_pure!(log, ran(m), eq(Run::threw(Exception::Refused(3008))));
+        // `Type{X}` of an open `X` (#1236): rc1's `jl_wrap_Type` normalizes no parameter.
         let mut n = Vec::new();
         n.push(call(core(b"TypeVar"), vec![sym(b"T")]));
         n.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
         n.push(call(core(b"apply_type"), vec![main(b"Type"), Operand::Ssa(2)]));
-        expect_that_pure!(log, ran(n), eq(Run::threw(Exception::Refused(3014))));
+        expect_that_pure!(log, type_shown(&ran(n)), eq(b"GType{Tuple{T}}".to_vec()));
+        // Not yet: `UnionAll` of a value that isn't a variable.
+        let mut m = Vec::new();
+        m.push(call(core(b"UnionAll"), vec![main(b"Int"), main(b"Int")]));
+        expect_that_pure!(log, ran(m), eq(Run::threw(Exception::Refused(3008))));
         Ok(())
     }).finish()
 }
@@ -1570,6 +1572,29 @@ fn declares_parametric_structs() -> u8
         };
         expect_that_pure!(log, run3, eq(Run::threw(Exception::TypeErrorIn(Box::new(b"P".to_vec()), Box::new(b"T".to_vec()),
             Box::new(b"T<:Number".to_vec()), Box::new(string)))));
+        // `P{S}` of a `TypeVar` (#1236): an open instance, printed `P{S}`, and `Type{P}` of the wrapper.
+        let mut v = Vec::new();
+        let mut tvs = Vec::new();
+        tvs.push(core(b"TypeVar"));
+        tvs.push(Operand::Literal(Value::Symbol(Box::new(b"S".to_vec()))));
+        v.push(Stmt::Call(tvs));
+        let mut ap = Vec::new();
+        ap.push(core(b"apply_type"));
+        ap.push(main(b"P"));
+        ap.push(Operand::Ssa(3));
+        v.push(Stmt::Call(ap));
+        v.push(Stmt::Ret(Operand::Ssa(4)));
+        let (run5, _) = run_ir(1000, &code(program(v), &[]));
+        expect_that_pure!(log, type_shown(&run5), eq(b"GP{S}".to_vec()));
+        let mut y = Vec::new();
+        let mut ty = Vec::new();
+        ty.push(core(b"apply_type"));
+        ty.push(main(b"Type"));
+        ty.push(main(b"P"));
+        y.push(Stmt::Call(ty));
+        y.push(Stmt::Ret(Operand::Ssa(3)));
+        let (run6, _) = run_ir(1000, &code(program(y), &[]));
+        expect_that_pure!(log, type_shown(&run6), eq(b"GType{P}".to_vec()));
         // `P{Int, Int}`: not yet.
         let mut w = Vec::new();
         w.push(apply(&[b"Int", b"Int"]));
@@ -1889,7 +1914,7 @@ fn foreign_calls_read_their_operands_first() -> u8
         let ci = code(s, &[]);
         let (run, _) = run_ir(1000, &ci);
         expect_that_pure!(log, run, eq(Run::threw(Exception::UndefVarError(b"z".to_vec(), VarScope::Main))));
-        let mut bodies: Vec<CodeInfo> = Vec::new();
+        let mut bodies: Vec<xir::XCode> = Vec::new();
         bodies.push(code(vec![Stmt::Ret(Operand::Literal(Value::Nothing))], &[]));
         let (run, _) = s_run_program(1000, &ci, bodies);
         expect_that_pure!(log, run, eq(Run::threw(Exception::UndefVarError(b"z".to_vec(), VarScope::Main))));
@@ -1897,7 +1922,7 @@ fn foreign_calls_read_their_operands_first() -> u8
         s.push(Stmt::ForeignCall(foreign(Some(b"jl_getuid")), vec![Operand::Literal(Value::Nothing), core(b"UInt64")]));
         s.push(Stmt::Ret(Operand::Ssa(1)));
         let ci = code(s, &[]);
-        let mut bodies: Vec<CodeInfo> = Vec::new();
+        let mut bodies: Vec<xir::XCode> = Vec::new();
         bodies.push(code(vec![Stmt::Ret(Operand::Literal(Value::Nothing))], &[]));
         let (run, _) = s_run_program(1000, &ci, bodies);
         expect_that_pure!(log, run, eq(Run::threw(Exception::ForeignUnbound(false, b"jl_getuid".to_vec()))));
@@ -1921,7 +1946,7 @@ fn defines_where(s: &mut Vec<Stmt>, ts: Vec<Operand>, b: usize) {
 }
 
 /// `x`.
-fn identity_body() -> CodeInfo {
+fn identity_body() -> xir::XCode {
     let mut s = Vec::new();
     s.push(Stmt::Ret(Operand::Slot(2)));
     body(s, &[b"x"])
@@ -1961,19 +1986,33 @@ fn defines_methods_with_static_parameters() -> u8
         s3.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run3, _) = run_program(1000, &code(s3, &[]), bodies.clone());
         expect_that_pure!(log, run3, eq(Run::threw(Exception::Refused(1505))));
-        // With no name (a closure's method), which lowering doesn't make with static parameters: refused.
+        // With no name, the first type is the callee's (#2915): a `TypeVar` is no function's type, refused.
         let mut s4 = Vec::new();
         s4.push(call(core(b"TypeVar"), vec![sym_op(b"T")]));
         s4.push(Stmt::DefineMethod(Vec::new(), vec![Operand::Ssa(1)], vec![Operand::Ssa(1)], 0));
         s4.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run4, _) = run_program(1000, &code(s4, &[]), bodies.clone());
-        expect_that_pure!(log, run4, eq(Run::threw(Exception::Refused(1504))));
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::Refused(1515))));
+        // Nor `(f::Function)(x::T) where T`, which rc1 refuses, nor `(::Type{Int})(x::T) where T`, whose calls
+        // the builtin `Int64` would answer without a look at the method.
+        let type_of = call(core(b"apply_type"), vec![core(b"Type"), main_fn(b"Int")]);
+        let callees = vec![Stmt::Atom(main_fn(b"Function")), type_of];
+        for c in callees {
+            let mut s5 = Vec::new();
+            s5.push(c);
+            s5.push(call(core(b"TypeVar"), vec![sym_op(b"T")]));
+            s5.push(Stmt::DefineMethod(Vec::new(), vec![Operand::Ssa(1), Operand::Ssa(2)], vec![Operand::Ssa(2)], 0));
+            s5.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+            let (run5, p5) = run_program(1000, &code(s5, &[]), bodies.clone());
+            expect_that_pure!(log, run5, eq(Run::threw(Exception::Refused(1514))));
+            expect_that_pure!(log, p5.defs.table.len(), eq(0));
+        }
         Ok(())
     }).finish()
 }
 
 /// `T`, read as static parameter 1 (#1236, layer 4b).
-fn static_body() -> CodeInfo {
+fn static_body() -> xir::XCode {
     let mut s = Vec::new();
     s.push(Stmt::StaticParam(1));
     s.push(Stmt::Ret(Operand::Ssa(1)));
@@ -2278,6 +2317,214 @@ fn backtrace_lists_the_waiting_calls() -> u8
             want.push(*n);
         }
         expect_that_pure!(log, flat(&backtrace(&st)), eq(want));
+        Ok(())
+    }).finish()
+}
+
+/// The entries a run's driver leaves at its stop (#2899), flat, from code `ci` with `bodies`: by `s_run`
+/// with room for `lim` callers, then by `s_listen` (the program makes no event, so it runs to its stop);
+/// with how each run ended.
+fn traced(ci: &xir::XCode, bodies: &[xir::XCode], lim: usize) -> (Run, Vec<usize>, Option<Run>, Vec<usize>) {
+    let prog = Some(bodies.to_vec());
+    let mut st = start_state(1000, entry(ci, start()));
+    let r = s_run(lim, ci, &prog, &mut st);
+    let mut st2 = start_state(1000, entry(ci, start()));
+    let r2 = s_listen(100000, lim, ci, &prog, &mut st2);
+    (r, flat(&backtrace(&st)), r2, flat(&backtrace(&st2)))
+}
+
+/// The drivers leave the uncaught exception's waiting calls in the state they stop in (#2899): `g(x) =
+/// f(x)`, `f(x) = div(x, 0)`, `g(1)` stops in `f` under `g`'s call under the run's; `h(x) = h(x)` stops at
+/// the call that found no room, each caller's call below it.
+#[test]
+#[partial]
+fn the_drivers_leave_the_trace_at_the_stop() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t, r2, t2) = traced(&ci, &bodies, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(1usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::DivideError))));
+        expect_that_pure!(log, t2, eq(t));
+        // Room for 3 callers: the 4th call finds none.
+        let mut h = Vec::new();
+        h.push(call(main_fn(b"h"), vec![Operand::Slot(2)]));
+        h.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut hb = Vec::new();
+        hb.push(body(h, &[b"x"]));
+        let mut s2 = Vec::new();
+        defines(&mut s2, b"h", 0);
+        s2.push(call(main_fn(b"h"), vec![int(1)]));
+        s2.push(Stmt::Ret(Operand::Ssa(5)));
+        let ci2 = code(s2, &[]);
+        let (r, t, r2, t2) = traced(&ci2, &hb, 3);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::StackOverflowError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(5usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::StackOverflowError))));
+        expect_that_pure!(log, t2, eq(t));
+        Ok(())
+    }).finish()
+}
+
+/// Over the try line (#1637, #2899): a throw a caller's handler takes leaves no trace, and the run's trace
+/// is the throw that ends it, where it was thrown, not where the unwinding stopped. `g(x)` catches `f(x)`'s
+/// `DivideError`, then throws its own: the trace ends at `g`'s statement 3. A refusal passes `g`'s handler
+/// (no program catches one): the trace ends inside `f`, under `g`'s call.
+#[test]
+#[partial]
+fn the_trace_is_the_throw_no_handler_takes() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(Stmt::Enter(3));
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        g.push(Stmt::Ret(Operand::Ssa(3)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t, r2, t2) = traced(&ci, &bodies, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(3usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::DivideError))));
+        expect_that_pure!(log, t2, eq(t));
+        // `f` refuses: `g`'s handler can't take it, and the trace is still `f`'s.
+        let mut f2 = Vec::new();
+        f2.push(Stmt::Unreachable);
+        let mut g2 = Vec::new();
+        g2.push(Stmt::Enter(3));
+        g2.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g2.push(Stmt::Ret(int(7)));
+        let mut bodies2 = Vec::new();
+        bodies2.push(body(f2, &[b"x"]));
+        bodies2.push(body(g2, &[b"x"]));
+        let (r, t, r2, t2) = traced(&ci, &bodies2, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(2usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::Unsupported))));
+        expect_that_pure!(log, t2, eq(t));
+        Ok(())
+    }).finish()
+}
+
+/// The recursion's trace of code `ci` with `bodies`, `depth` calls deep at most (#2899), flat, innermost
+/// first; with how the run ended.
+fn rtraced(ci: &xir::XCode, bodies: &[xir::XCode], depth: u32) -> (Run, Vec<usize>) {
+    let prog = Some(bodies.to_vec());
+    let mut m = entry(ci, start());
+    let mut heard: Vec<Event> = Vec::new();
+    let mut env = Refusing {};
+    let mut tr: Vec<TraceEntry> = Vec::new();
+    let r = run_traced_to(ci, 0, 1000, 1, &mut m, depth, &prog, &mut heard, &mut env, &mut tr);
+    (r, flat(&tr))
+}
+
+/// The recursion keeps the trace a throw passes, innermost first (#2899): the machine's backtrace, reversed.
+/// `g(x) = f(x)`, `f(x) = div(x, 0)`, `g(1)`; `h(x) = h(x)` 3 calls deep at most, which stops at the call
+/// that found no room. A run that returns keeps none.
+#[test]
+#[partial]
+fn the_recursion_keeps_the_trace_a_throw_passes() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t) = rtraced(&ci, &bodies, 100);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(1usize), eq(1usize), eq(2usize), eq(1usize), eq(0usize), eq(9usize)]);
+        let mut h = Vec::new();
+        h.push(call(main_fn(b"h"), vec![Operand::Slot(2)]));
+        h.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut hb = Vec::new();
+        hb.push(body(h, &[b"x"]));
+        let mut s2 = Vec::new();
+        defines(&mut s2, b"h", 0);
+        s2.push(call(main_fn(b"h"), vec![int(1)]));
+        s2.push(Stmt::Ret(Operand::Ssa(5)));
+        let ci2 = code(s2, &[]);
+        let (r, t) = rtraced(&ci2, &hb, 3);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::StackOverflowError)));
+        expect_that_pure!(log, t, elements_are![eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(0usize), eq(5usize)]);
+        let mut s3 = Vec::new();
+        defines(&mut s3, b"f", 0);
+        s3.push(call(main_fn(b"f"), vec![int(1)]));
+        s3.push(Stmt::Ret(Operand::Ssa(5)));
+        let mut ok = Vec::new();
+        ok.push(plus_one());
+        let (r, t) = rtraced(&code(s3, &[]), &ok, 100);
+        expect_that_pure!(log, r, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, t, is_empty());
+        // Over the try line: `g(x)` catches `f(x)`'s throw, whose entries go, then throws its own; a refusal
+        // passes `g`'s handler. The machine's traces (`the_trace_is_the_throw_no_handler_takes`), reversed.
+        let mut f4 = Vec::new();
+        f4.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f4.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g4 = Vec::new();
+        g4.push(Stmt::Enter(3));
+        g4.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g4.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        g4.push(Stmt::Ret(Operand::Ssa(3)));
+        let mut b4 = Vec::new();
+        b4.push(body(f4, &[b"x"]));
+        b4.push(body(g4, &[b"x"]));
+        let (r, t) = rtraced(&ci, &b4, 100);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(2usize), eq(3usize), eq(0usize), eq(9usize)]);
+        let mut f5 = Vec::new();
+        f5.push(Stmt::Unreachable);
+        let mut g5 = Vec::new();
+        g5.push(Stmt::Enter(3));
+        g5.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g5.push(Stmt::Ret(int(7)));
+        let mut b5 = Vec::new();
+        b5.push(body(f5, &[b"x"]));
+        b5.push(body(g5, &[b"x"]));
+        let (r, t) = rtraced(&ci, &b5, 100);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, t, elements_are![eq(1usize), eq(1usize), eq(2usize), eq(2usize), eq(0usize), eq(9usize)]);
         Ok(())
     }).finish()
 }

@@ -207,6 +207,10 @@ belongs to.
   later call that `requires` the state's length (`union_all`, `scoped`, with `length g < 2 ^ 32`)
   is a goal the tactic can't close once `g` came back from such a call. Make the checks that need it
   first, or use a fresh store for each case that needs one.
+- **A `rattle_test`'s `size` doesn't lengthen one test's limit** (B98, B100): Rattle's runner
+  (`@rattle//bazel:run_tests.sh`) runs each `#[test]` in its own process and stops it after its
+  SECONDS argument, 60 by default, whatever Bazel's `size`. Give the target `args = ["120"]`, or split
+  a slow test: a corpus by `corpus::run_part` (#3230). `--test_arg=600` raises it for one run.
 - **A test compares a generated table's length with its `COUNT`, never a literal** (spills 023
   and 052): `assert!(ds.len() == 35)` broke when a builtin was added, first in eval's tests and then,
   after eval's fix, in types' (`types/src/tests.rt`). Read `types::builtins::COUNT` or `OPS`; eval's
@@ -504,7 +508,7 @@ a sibling layer, so the rule is what to do before handing off.
 ## Julia oracles
 
 - **`julia` outside the repository isn't the reference.** juliaup's directory override makes the
-  repo's `julia` the reference 1.14.0-rc1; anywhere else (`/tmp`, the scratchpad) it is the default,
+  repo's `julia` the reference 1.14.0-rc2; anywhere else (`/tmp`, the scratchpad) it is the default,
   1.13. Probes run there gave 1.13's answers: `a, b = (1,)` a `BoundsError` where 1.14 has a `syntax`
   error (#340), and `function argument name not unique: "x" around FILE:1` where 1.14 has no location
   (#656); both entries were written, and the second miss came anyway (spill 009). A third: rc1 seemed
@@ -524,7 +528,7 @@ a sibling layer, so the rule is what to do before handing off.
   (#1043, #1093). The scope oracle's `scopes` (tools/julia/difftest/lower.jl) still parses without `mod`, so
   it answers `error` for 1.14's syntax; `lower_probe.sh` once printed 1.13's `ParseError` for `try break
   catch e end` too, and an issue was filed against a parser that was right (#2896). A `ParseError` from
-  an oracle is rc1's only if `julia_probe.sh FILE` gives it as well.
+  an oracle is the reference's only if `julia_probe.sh FILE` gives it as well.
 
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an

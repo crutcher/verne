@@ -253,7 +253,7 @@ esac
 
 step "Every builtin is classed a primitive or a stand-in, each stand-in with its reason (#2725)"
 # eval's builtins_audit.tsv against its builtins.tsv, with no Julia; generated.ts --check below reruns its
-# writer against rc1 when an input changes.
+# writer against the reference Julia when an input changes.
 bun tools/typescript/src/builtins_audit.ts --check || fail "a builtin has no class, or a stand-in no reason: see eval's README, \"Primitives and stand-ins\""
 
 step "eval tests a builtin operation by its key, never its number (#1766)"
@@ -283,14 +283,14 @@ step "The conformance profiles, and each profile's own expectations (#1536)"
 bun tools/typescript/src/profiles.ts check || fail "a conformance profile or an X@PROFILE expectation is out of step: tests/conformance/profiles/README.md"
 bun tools/typescript/src/profiles.ts list
 
-step "The small prelude is rc1's text, each block as its pin says (#2065)"
+step "The small prelude is the reference Julia's text, each block as its pin says (#2065)"
 if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
-  bun tools/typescript/src/prelude.ts --check || fail "a block of the small prelude (cli's prelude/) differs from rc1's lines its pin names"
+  bun tools/typescript/src/prelude.ts --check || fail "a block of the small prelude (cli's prelude/) differs from the lines its pin names"
 else
   echo "skipped: the reference Julia isn't installed"
 fi
 
-step "The pinned stdlib sources are rc1's, byte for byte (#2355)"
+step "The pinned stdlib sources are the reference Julia's, byte for byte (#2355)"
 if tools/shell/julia_probe.sh --bindir > /dev/null 2>&1; then
   bun tools/typescript/src/stdlib.ts --check || fail "a pinned stdlib file (cli's stdlib/) differs from the reference Julia's: rerun \`bun tools/typescript/src/stdlib.ts add PKG\`"
 else
@@ -429,8 +429,15 @@ step "Julia's own tests in the expected-pass set still agree, by both evaluators
 # Julia tree (exported once a worktree from @julia_src, which Bazel fetches, or from JULIA_SRC's clone when
 # set, #2970), must still be extracted the same
 # and agree with Julia, as `verne FILE` and `verne --machine FILE`; each known difference must still
-# differ. Julia runs only the programs the reuse store hasn't seen.
-bun tools/typescript/src/julia_tests.ts check || fail "a program of Julia's own tests left the expected-pass set (julia_tests.ts check)"
+# differ. Julia runs only the programs the reuse store hasn't seen. `--all` replays every other program
+# too (#3223): one that now differs and isn't a known difference fails, as a refusal a change lifted into a
+# wrong answer (B98's test/core.jl:8703 and test/show.jl:3603). About three minutes, against `check`'s 40 s.
+bun tools/typescript/src/julia_tests.ts check --all || fail "a program of Julia's own tests left the expected-pass set, or a refused one now differs (julia_tests.ts check --all)"
+# The coverage map of this tree (#3236), from that report: presubmit_snapshot.sh keeps it on a pass, and
+# the merge queue commits it onto the batch (`merge_queue.ts coverage`), so main's map is main's own.
+rm -f build/julia_tests/coverage.json
+bun tools/typescript/src/julia_tests.ts coverage --report build/julia_tests/check.tsv --json build/julia_tests/coverage.json > /dev/null \
+  || fail "julia_tests.ts coverage couldn't read check --all's report"
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && have_julia; then

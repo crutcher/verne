@@ -26,7 +26,7 @@ export type Entry = {
   /** What Julia 1.14.0-rc1 and rc2 print, where that isn't `answer`. */
   rc1?: string;
   rc2?: string;
-  /** Why. `](julia:PATH#L1)` links to a line of Julia's source at 1.14.0-rc1. */
+  /** Why. `](julia:PATH#L1)` links to a line of Julia's source at 1.14.0-rc2. */
   text: string;
   /** Verne refuses the program so far: the code it prints, if any, and the open issues that would lift it. */
   refused?: { code?: string; liftedBy: number[] };
@@ -35,8 +35,8 @@ export type Entry = {
 /** A topic: one page of docs/rules/. */
 export type Topic = { file: string; title: string; entries: Entry[] };
 
-/** The commit of Julia that the links go to: 1.14.0-rc1. */
-export const JULIA_COMMIT = "31c5bbd047612f15edd28bc59753774b3a217f99";
+/** The commit of Julia that the links go to: 1.14.0-rc2. */
+export const JULIA_COMMIT = "ca0c5c992f978e223b91217c95ee1c758f5b1eba";
 
 export const TOPICS: Topic[] = [
   {
@@ -160,7 +160,7 @@ println(a.f(10; base=(a = (f=repr,); 2)))`,
         answer: "1010",
         text: `
 1.13 read \`a.f\` last, called \`repr\`, and threw an error. A test of Julia's fixes the order of the arguments,
-from left to right ([keywords](julia:test/keywordargs.jl#L321)). We found neither a test nor a sentence about
+from left to right ([keywords](julia:test/keywordargs.jl#L328)). We found neither a test nor a sentence about
 the function in front of them, so this can change again.`,
       },
       {

@@ -1,6 +1,6 @@
 //! A program run through lowering (#335, layer 3; `specs/Run.antt`): each top-level statement in turn
-//! desugared, resolved with the globals that exist, lowered, numbered, and run by `eval_ir` in the
-//! process the statements before it left, with the method bodies the statements so far defined (#656).
+//! desugared, resolved with the globals that exist, lowered, numbered, embedded as `XCode`, and run by
+//! `eval_ir` in the process the statements before it left, with the method bodies the statements so far defined (#656).
 //! Either evaluator runs it (`Root`, #921): the recursion, or the machine; the `_by` functions choose.
 //! A program can also run part-way (`begin_program`, `advance`, `take_trace`, #921): for a host that
 //! writes what it does as it runs. `advance_to` does so through a binding (an `Observer`): its events go
@@ -19,6 +19,7 @@ use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, eval_ir_in_with, eval_ir_w
 use eval::foreign::{Foreign, Refusing};
 use eval::process::{start, BindingKind, Event, Gen, Global, Log, Observer, Process};
 use ir::CodeInfo;
+use xir::{embed, embed_all, XCode};
 use syntax::parser::same_head;
 use syntax::tree::Head;
 use lexer::token::Kind;
@@ -181,34 +182,35 @@ fn bodies_code(defs: Vec<crate::linearize::Def>) -> Vec<CodeInfo>
 /// A statement's code run with the program's bodies (`rn.run_code`, #656): with none, by `eval_ir`;
 /// else by `eval_ir_in`. The process after holds them. `root` says which evaluator runs it (#921); they
 /// agree, so the contract is the same.
-fn run_code(root: Root, fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process) -> (Run, Process)
-    ensures { result ≡ rn.run_code fuel ci.now bs p }
+fn run_code(root: Root, fuel: u64, ci: CodeInfo, bs: Option<Vec<XCode>>, p: Process) -> (Run, Process)
+    ensures { result ≡ rn.run_code fuel ci bs p }
 {
+    let x = embed(ci);
     match bs {
         None => {
-            let (r, mut q) = eval_ir_by(root, fuel, ci, p);
+            let (r, mut q) = eval_ir_by(root, fuel, &x, p);
             q.bodies = None;
             (r, q)
         }
         Some(b) => {
             let mut p1 = p;
             p1.bodies = Some(b);
-            eval_ir_in_by(root, fuel, ci, p1)
+            eval_ir_in_by(root, fuel, &x, p1)
         }
     }
 }
 
 /// The program's bodies after a statement (`rn.next_bodies`): none until its first definition, then each
 /// statement's after the ones before.
-fn next_bodies(old: Option<Vec<CodeInfo>>, defines: bool, fresh: Vec<CodeInfo>) -> Option<Vec<CodeInfo>>
+fn next_bodies(old: Option<Vec<XCode>>, defines: bool, fresh: Vec<CodeInfo>) -> Option<Vec<XCode>>
     ensures { result ≡ rn.next_bodies old defines fresh }
 {
     match old {
         None => {
-            if defines { Some(fresh) } else { None }
+            if defines { Some(embed_all(fresh)) } else { None }
         }
         Some(mut b) => {
-            let mut rest = fresh;
+            let mut rest = embed_all(fresh);
             b.append(&mut rest);
             Some(b)
         }
@@ -249,7 +251,7 @@ impl Model for Step {
 #[derive(Drop)]
 pub enum Begun {
     /// The code, the program's bodies to run it with, and the process, which holds none.
-    Runs(CodeInfo, Option<Vec<CodeInfo>>, Process),
+    Runs(CodeInfo, Option<Vec<XCode>>, Process),
     /// A lowering error, and the process as it was.
     Stops(Ended, Process),
 }
@@ -331,7 +333,7 @@ fn begin_plain<F: Foreign>(e: Expr, p: Process, env: &F) -> Begun
     let mut p1 = p;
     p1.naming = g1;
     emit_logs(warns, &mut p1);
-    let mut old: Option<Vec<CodeInfo>> = None;
+    let mut old: Option<Vec<XCode>> = None;
     core::mem::swap(&mut old, &mut p1.bodies);
     let bs = next_bodies(old, defines, fresh);
     Begun::Runs(ci, bs, p1)
@@ -973,7 +975,7 @@ pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
     match begin_one(e, p, &refusing) {
         Begun::Stops(x, q) => Step::Stop(x, q),
         Begun::Runs(ci, bs, p1) => {
-            let (r, after) = run_code(root, fuel, &ci, bs, p1);
+            let (r, after) = run_code(root, fuel, ci, bs, p1);
             end_run(r, after)
         }
     }
@@ -1074,8 +1076,8 @@ pub fn run_program_by(root: Root, fuel: u64, top: Expr) -> (Ended, Process)
 /// A statement's run in the machine (`rn.Inside`): its code, the program's bodies, and the machine's state.
 #[derive(Drop)]
 pub struct Inside {
-    ci: CodeInfo,
-    bodies: Option<Vec<CodeInfo>>,
+    ci: XCode,
+    bodies: Option<Vec<XCode>>,
     state: State,
 }
 
@@ -1087,16 +1089,17 @@ impl Model for Inside {
 /// A begun statement's code in the machine, from its first statement with `fuel` (`rnw.inside_at`): run to its
 /// end through any foreign binding, it is `run_code`'s run through it (`lemmas/PauseWith.antt`'s
 /// `inside_at-end`, by `Agree.antt`, whichever evaluator `run_code` stands for).
-fn inside_of(fuel: u64, ci: CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process) -> Inside
+fn inside_of(fuel: u64, ci: CodeInfo, bs: Option<Vec<XCode>>, p: Process) -> Inside
     ensures { result ≡ rnw.inside_at fuel ci bs p }
 {
-    let state = start_state(fuel, entry(&ci, p));
-    Inside { ci, bodies: bs, state }
+    let x = embed(ci);
+    let state = start_state(fuel, entry(&x, p));
+    Inside { ci: x, bodies: bs, state }
 }
 
 /// How the machine's run of a statement ended (`rn.ended_in`), `p` its process: with the program's bodies, a
 /// callee's `exhausted` is out of fuel, as `eval_ir_in` has it; the bodies go back into the process.
-fn end_one(r: Run, bodies: Option<Vec<CodeInfo>>, p: Process) -> Step
+fn end_one(r: Run, bodies: Option<Vec<XCode>>, p: Process) -> Step
     ensures { result ≡ rn.ended_in bodies r p }
 {
     let r = match &bodies {
@@ -1401,25 +1404,26 @@ fn hush_step<O: Observer>(st: Step, obs: &mut O) -> Step
 
 /// `run_code` by the recursion through the bindings `obs` and `env` (`rnw.run_code_w`): the code's events go to
 /// `obs` as each step ends, its foreign calls to `env`, and the process comes back quiet.
-fn run_code_to<O: Observer, F: Foreign>(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ pr.quiet_p (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).2 }
+fn run_code_to<O: Observer, F: Foreign>(fuel: u64, ci: CodeInfo, bs: Option<Vec<XCode>>, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (rnw.run_code_w F-Foreign.answer fuel ci bs p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ pr.quiet_p (rnw.run_code_w F-Foreign.answer fuel ci bs p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_code_w F-Foreign.answer fuel ci bs p (F-Foreign.state env.old)).2 }
     ensures heard {
         O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
-            (pr.Process.trace (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).1)
+            (pr.Process.trace (rnw.run_code_w F-Foreign.answer fuel ci bs p (F-Foreign.state env.old)).1)
     }
 {
+    let x = embed(ci);
     match bs {
         None => {
-            let (r, mut q) = eval_ir_with(fuel, ci, p, obs, env);
+            let (r, mut q) = eval_ir_with(fuel, &x, p, obs, env);
             q.bodies = None;
             (r, q)
         }
         Some(b) => {
             let mut p1 = p;
             p1.bodies = Some(b);
-            eval_ir_in_with(fuel, ci, p1, obs, env)
+            eval_ir_in_with(fuel, &x, p1, obs, env)
         }
     }
 }
@@ -1442,7 +1446,7 @@ fn run_one_to<O: Observer, F: Foreign>(fuel: u64, e: Expr, p: Process, obs: &mut
             Step::Stop(x, q)
         }
         Begun::Runs(ci, bs, p1) => {
-            let (r, after) = run_code_to(fuel, &ci, bs, p1, obs, env);
+            let (r, after) = run_code_to(fuel, ci, bs, p1, obs, env);
             hush_step(end_run(r, after), obs)
         }
     }
@@ -1471,21 +1475,22 @@ fn run_one_kept<F: Foreign>(fuel: u64, e: Expr, p: Process, env: &mut F) -> Step
 
 /// `run_code` by the machine through the binding `env` (`rnw.run_code_w`, by eval's `s_eval_ir_with-flat` and
 /// `s_eval_ir_in_with-agrees`): its events kept in the process.
-fn run_code_on<F: Foreign>(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).2 }
+fn run_code_on<F: Foreign>(fuel: u64, ci: CodeInfo, bs: Option<Vec<XCode>>, p: Process, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (rnw.run_code_w F-Foreign.answer fuel ci bs p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ (rnw.run_code_w F-Foreign.answer fuel ci bs p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_code_w F-Foreign.answer fuel ci bs p (F-Foreign.state env.old)).2 }
 {
+    let x = embed(ci);
     match bs {
         None => {
-            let (r, mut q) = s_eval_ir_with(fuel, ci, p, env);
+            let (r, mut q) = s_eval_ir_with(fuel, &x, p, env);
             q.bodies = None;
             (r, q)
         }
         Some(b) => {
             let mut p1 = p;
             p1.bodies = Some(b);
-            s_eval_ir_in_with(fuel, ci, p1, env)
+            s_eval_ir_in_with(fuel, &x, p1, env)
         }
     }
 }
@@ -1501,7 +1506,7 @@ pub fn run_one_with<F: Foreign>(root: Root, fuel: u64, e: Expr, p: Process, env:
         Root::Machine => match begin_one(e, p, env) {
             Begun::Stops(x, q) => Step::Stop(x, q),
             Begun::Runs(ci, bs, p1) => {
-                let (r, after) = run_code_on(fuel, &ci, bs, p1, env);
+                let (r, after) = run_code_on(fuel, ci, bs, p1, env);
                 end_run(r, after)
             }
         },

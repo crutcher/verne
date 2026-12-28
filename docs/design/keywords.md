@@ -92,12 +92,34 @@ and evaluation sees ordinary methods. The names follow rc1's, so that printing a
     `isempty(Base.diff_names(Base.keys(#kws#), (:k, …))) || Base.kwerr(#kws#, #kwself#, x…)`; then the
     body's call. eval defines a method of `Core.kwcall` only on a `NamedTuple` and then a program function's
     type (`sorts_own`). Nothing calls the sorters yet.
-  - **c2. Called**: `Core.kwcall` dispatching to a program's methods, from a keyword call and from a call
+  - **c2. Called**: (c2a, done) in a run with method bodies, every call of `Core.kwcall`, lowered from a keyword
+    call or of its value, dispatches on `Core.kwcall`'s methods (`eval_ir`'s `s_kw`): a program's sorter where one
+    applies, else `keywords::kw_call`'s answer, as before. The tree evaluators define no method with a body, so their
+    `kw_call` stands. (c2b, done) what a sorter calls on its way to the body: `isdefined` of a `NamedTuple` by a
+    name (`named_tuples::isdefined_of`), `isempty` of a tuple or a `NamedTuple` and `Base.diff_names`, stand-ins
+    (builtins.tsv rows) until Base's tuple.jl and namedtuple.jl load, whose rc1 source eval can't run yet. Left
+    (c2c): `Base.kwerr` (refused, R4601 today), the keyword `TypeError` and `UndefKeywordError`. The plan as first
+    written: `Core.kwcall` dispatching to a program's methods, from a keyword call and from a call
     of its value (a shorter sorter calls `#kwcall_self#`), after #2046's calls land; and what the sorters
     call: `isdefined`/`getfield` of a `NamedTuple` by name, `Base.diff_names`, `isempty` of a tuple,
     `Base.kwerr` (a `MethodError` through `Core.kwcall`, as #2046 reports it), the keyword `TypeError`'s
     text, and `UndefKeywordError`.
-- **d. `kws...`**, once `Base.pairs` of a `NamedTuple` and `Base.structdiff` exist.
+- **d. `kws...`**, in parts.
+  - **d1. Defined** (done): a rest keyword, last among the keywords, is the body method's parameter after the
+    named keywords (`kwd_rest`, `with_rest`). The plain methods bind it to `Base.pairs(Core.NamedTuple())`; a
+    sorter binds it to `Base.pairs(Base.structdiff(#kws#, NamedTuple{(:k, …)}))` (`Base.pairs(#kws#)` with no
+    named keyword) and makes no `Base.kwerr` check, as rc1's do. Departure: rc1 types the body's parameter
+    `Base.pairs(Core.NamedTuple)`; it is untyped here, as `#kws#` is. A call of such a method is refused at
+    `Core.NamedTuple()` or `Base.pairs` until `Base.Pairs` exists (#2045, after #2041 and #2043); the
+    definition runs.
+  - **d2. In a user module** (done): the body's name `#f#kw_body#N` isn't an identifier, and eval refused a new
+    function of such a name in a user module (R1510, for an operator's). A name that starts with `#`,
+    which only lowering makes, is now declared as in Main (`eval_ir::declare_stmt`). Its type and `repr` print
+    without rc1's `var"…"`, in Main as in a module: #3122.
+  - **d3.** Splats at a call, `f(x; kw...)`: rc1 merges the groups left to right into one `NamedTuple`
+    (`Core.NamedTuple()` first when a splat comes first, `Base.merge` for each later group), and with no
+    named keyword calls `f(x)` plainly when it is empty (`Base.isempty`). Needs `Base.merge` of two
+    `NamedTuple`s; of a `Base.Pairs` (a forwarded `kws...`), #2045.
 
 Printing a keyword method's keywords (`g(x; k)` in `methods` and in a `MethodError`'s candidates) needs
 the body method's argument names, and comes after c.

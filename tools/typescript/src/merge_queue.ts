@@ -9,13 +9,16 @@
  *     bun tools/typescript/src/merge_queue.ts precheck [--quick] [--build-changed]  # before the full presubmit; stale ports too
  *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
  *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
+ *     bun tools/typescript/src/merge_queue.ts coverage NAME                # the pass's coverage map, onto the batch
  *     bun tools/typescript/src/merge_queue.ts land [--as-given] TESTED PR=SHA[,SHA]...  # in tested order; PR=TOP is enough
  *     bun tools/typescript/src/merge_queue.ts unhold PR...                 # out of the batch: the label off
  *
  * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
  *   `pick`, `merge` (skipped), `in main` (git cherry), `in a lower PR` (an earlier PR of the range picks a commit of
  *   that subject: a stale copy of a layer below), or `in main? (subject)` (main has a commit of that
- *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed). The
+ *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed), or
+ *   `in main? (tag)` (a commit of its layer tag, `(#ISSUE, layer L)`, landed in main after it was
+ *   written: an older version of a layer that landed by another PR, with another patch or subject). The
  *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check, and their SHAs by author time and subject for
  *   precheck's stale ports, and holds each PR in the
  *   batch (#2330): the `in-batch` label, and a comment naming the lane (`--lane L`, or `$MERGE_LANE`), so
@@ -50,6 +53,12 @@
  *   a wait loop). `start` prints the lane's (`$MERGE_LANE`) last fresh pass, a run with `PRESUBMIT_FRESH=1`, and
  *   says to run one when there is none in 24 h (#2253); `wait` records a fresh run's pass in `fresh.tsv`. `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
  *   budget skipped, or a sample that built no mutant; #2366), for the lane to post with the batch.
+ * - **coverage** (#3236), after a pass, with the tested batch checked out: commits the pass's coverage map of
+ *   Julia's tests (`build/merge_queue/NAME.coverage.json`, which the full presubmit's `julia_tests.ts check
+ *   --all` and `coverage` wrote, kept by `presubmit_snapshot.sh` on a pass) to
+ *   `docs/design/julia-tests-coverage.json`, in a commit of its own on the top PR, and prints the head to
+ *   land, `land HEAD TOP=HEAD`. The commit changes that one generated file, so main's map is always main's
+ *   own. With the map unchanged it commits nothing, and the tested head lands as it is.
  * - **land** first fills in each PR's tested commits from the batch (#2427): those whose patch id or origin key
  *   its recording holds, and the fixups that sit on them, so `PR=TOP` is enough; it says what it filled in,
  *   and stops on a given list that differs otherwise (`--as-given` lands the lists as typed). It then checks that each PR's own commits are still those recorded at assembly (patch ids), so
@@ -71,7 +80,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -83,9 +92,9 @@ const FRESH = join(STATE, "fresh.tsv");  // each passing fresh presubmit: time, 
 const run = spawnRunner;
 const out = (s: string) => console.log(s);
 
-function picksFor(pr: number, known: Set<string>, hub = ghHub(run, ROOT, REPO), verbose = false, lower: Set<string> = new Set()): string[] {
+function picksFor(pr: number, known: Set<string>, tags: Map<string, number>, hub = ghHub(run, ROOT, REPO), verbose = false, lower: Set<string> = new Set()): string[] {
   const info = hub.pr(pr);
-  const cs = ownCommits(run, ROOT, info, known, lower);
+  const cs = ownCommits(run, ROOT, info, known, lower, tags);
   for (const c of cs) if (c.verdict === "pick") lower.add(c.subject);
   if (verbose) {
     out(`== #${pr} base=${info.base} head=${info.head} draft=${info.draft}`);
@@ -214,12 +223,12 @@ function main(argv: string[]): number {
   git(run, ROOT, "fetch", "-q", "origin");
   if (cmd === "range") {
     const { record, lane, prs } = rangeArgs(args, process.env.MERGE_LANE);
-    const known = knownSubjects(run, ROOT, LEDGER);
+    const known = knownSubjects(run, ROOT, LEDGER), tags = knownTags(run, ROOT);
     if (record) ensureBatchLabel(run, ROOT, REPO);
     let failed = false;
     const lower = new Set<string>();  // the subjects of the picks so far: a later PR's copy of one isn't its own
     for (const pr of prs) {
-      const picks = picksFor(pr, known, undefined, true, lower);
+      const picks = picksFor(pr, known, tags, undefined, true, lower);
       out(`PICK ${pr} ${picks.join(" ")}`);
       if (record) {
         mkdirSync(join(STATE, "picks"), { recursive: true });
@@ -232,6 +241,15 @@ function main(argv: string[]): number {
       }
     }
     return failed ? 1 : 0;
+  }
+  if (cmd === "coverage" && args.length === 1) {
+    const name = args[0]!, shaFile = join(STATE, `${name}.sha`), map = join(STATE, `${name}.coverage.json`);
+    if (!existsSync(shaFile)) { out(`no presubmit named ${name} (${shaFile})`); return 1; }
+    if (!existsSync(map)) { out(`no coverage map for ${name} (${map}): a pass of the full presubmit writes it`); return 1; }
+    const r = commitCoverage(run, ROOT, readFileSync(shaFile, "utf8").trim(), map, name);
+    if ("error" in r) { out(`COVERAGE STOP: ${r.error}`); return 1; }
+    out(r.changed ? `COVERAGE ${r.head}: land ${r.head.slice(0, 10)} TOP=${r.head.slice(0, 10)} (TOP: the batch's last PR)` : `COVERAGE unchanged: land the tested head as it is`);
+    return 0;
   }
   if (cmd === "unhold" && args.length > 0) {
     const errs = args.map(Number).map(pr => hold(run, ROOT, REPO, pr, false)).filter((e): e is string => e !== null);
@@ -253,6 +271,7 @@ function main(argv: string[]): number {
     const found = [
       ...quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null)),
       ...removedButUsed(run, ROOT, "origin/main"),
+      ...definedTwice(run, ROOT, "origin/main"),
       ...importedButUndefined(run, ROOT, "origin/main"),
       ...deletedButImported(run, ROOT, "origin/main"),
       ...strayFiles(run, ROOT, "origin/main"),
@@ -309,7 +328,10 @@ function main(argv: string[]): number {
       else if (existsSync(freshFile)) rmSync(freshFile);
       out(freshNote(existsSync(FRESH) ? readFileSync(FRESH, "utf8") : "", lane, new Date(), fresh));
       const log = join(STATE, `${b}.log`);
-      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
+      // On a pass, the tree's coverage map (#3236) is kept beside the log, for `coverage NAME`.
+      const map = join(STATE, `${b}.coverage.json`);
+      if (existsSync(map)) rmSync(map);
+      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; if [ $s -eq 0 ] && [ -f build/presubmit.coverage.json ]; then cp build/presubmit.coverage.json '${map}'; fi; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
         { cwd: ROOT, env: withJulia(), detached: true, stdio: "ignore" });
       child.unref();
       out(`started ${b} on ${sha} (log ${log})`);
@@ -333,6 +355,7 @@ function main(argv: string[]): number {
               out(`  a fresh pass (PRESUBMIT_FRESH=1), recorded for lane ${lane}: say so in the batch's #39 post`);
             }
             for (const w of liftedWarnings(text)) out(`  ${w}`);
+            if (existsSync(join(STATE, `${a}.coverage.json`))) out(`  its coverage map: \`merge_queue.ts coverage ${a}\` commits it onto the batch before \`land\``);
             return 0;
           }
           out(`FAIL ${a} (${sha})`);
@@ -366,19 +389,19 @@ function main(argv: string[]): number {
       git(run, worktree, "reset", "-q", "--hard");
     }
     const hub = ghHub(run, ROOT, REPO);
-    const known = knownSubjects(run, ROOT, LEDGER);
+    const known = knownSubjects(run, ROOT, LEDGER), tags = knownTags(run, ROOT);
     process.env.MERGE_QUEUE_PUSH = "1";  // its rebuilds force-push held branches, by design
     const ok = land({
       run, worktree, hub, log: out, sleep: ms => Bun.sleepSync(ms),
       recorded: pr => { const f = join(STATE, "picks", String(pr)); return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean) : null; },
-      currentPicks: pr => picksFor(pr, known, hub),
+      currentPicks: pr => picksFor(pr, known, tags, hub),
     }, git(run, ROOT, "rev-parse", tested!), plan);
     if (ok) for (const [, shas] of plan) for (const c of shas) appendFileSync(LEDGER, git(run, ROOT, "log", "-1", "--format=%s", c) + "\n");
     // Each merged PR's hold ends; one left open stays held until the lane says otherwise (`unhold`).
     for (const [n] of plan) if (hub.pr(n).merged) { const e = hold(run, ROOT, REPO, n, false); if (e !== null) out(`  ${e}`); }
     return ok ? 0 : 1;
   }
-  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 13).join("\n"));
+  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 14).join("\n"));
   return 2;
 }
 

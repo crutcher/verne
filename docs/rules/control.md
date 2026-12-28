@@ -16,9 +16,9 @@ println(isdefined(Main, :f))
 ```
 
 When the condition is false at the start, the body is never evaluated
-([loops](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/control-flow.md#L414)). 1.13 still created `f`, without a method, and printed
+([loops](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/control-flow.md#L414)). 1.13 still created `f`, without a method, and printed
 `true`. Tests of 1.14's lowering hold the new answer
-([definitions](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/JuliaLowering/test/closures.jl#L1342)).
+([definitions](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/JuliaLowering/test/closures.jl#L1342)).
 
 **With `outer`, a new value for `i` is still there in the inner loop's next round.**
 *open* · Exact · Verne agrees
@@ -34,7 +34,7 @@ end
 ```
 
 The manual says that both variables are set again in each round of the inner loop
-([nested loops](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/control-flow.md#L564)). Without `outer` that holds, and the second line is
+([nested loops](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/control-flow.md#L564)). Without `outer` that holds, and the second line is
 `(1, 2)`. It doesn't mention `outer` there. Every version since 1.10 prints this.
 
 **Closures made in a loop share a variable from outside the loop.**
@@ -55,8 +55,8 @@ println(f())
 ```
 
 There is one `x`, and its last value is 2: an assignment goes to the local that exists
-([scope](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/variables-and-scoping.md#L238)). Only variables that are new in the body are fresh in
-each round ([loops](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/variables-and-scoping.md#L653)). New in 1.14: 1.13 prints 2.
+([scope](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/variables-and-scoping.md#L238)). Only variables that are new in the body are fresh in
+each round ([loops](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/variables-and-scoping.md#L653)). New in 1.14: 1.13 prints 2.
 
 **A `return` in `finally` makes the error disappear.**
 *promised* · Exact · Verne agrees
@@ -74,9 +74,9 @@ println(f())
 ```
 
 `finally` runs on the way out, and the error goes on when it's done
-([`finally`](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/control-flow.md#L898)). A `return` leaves before that. The same is true of
+([`finally`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/control-flow.md#L898)). A `return` leaves before that. The same is true of
 `break` and `continue`, which Julia's tests hold
-([exceptions](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/JuliaLowering/test/exceptions.jl#L481)).
+([exceptions](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/JuliaLowering/test/exceptions.jl#L481)).
 
 **`try` catches the error of a negative tuple length, also when the type isn't used.**
 *a bug* · [#2926](https://github.com/crutcher/verne/issues/2926) · Exact · Verne refuses it so far ([#1637](https://github.com/crutcher/verne/issues/1637), [#2091](https://github.com/crutcher/verne/issues/2091))

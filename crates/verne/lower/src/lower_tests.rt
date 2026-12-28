@@ -1,6 +1,6 @@
 //! Lowering end to end, checked with `expect`: a program's first statement desugared, resolved,
 //! lowered and numbered, its code well formed, and run by `eval_ir`. And a property of `check`: on
-//! generated M4 programs, `eval_ir ∘ lower` gives what the tree evaluator gives (#336), the outcome
+//! generated M4 programs, `eval_ir ∘ embed ∘ lower` gives what the tree evaluator gives (#336), the outcome
 //! and every byte printed, and the lowered code is well formed.
 
 use base::values::{Exception, Outcome, Value, VarScope};
@@ -801,7 +801,7 @@ fn a_run_names_the_statement_that_stopped_it() -> u8
     }).finish()
 }
 
-/// `eval_ir ∘ lower` gives the tree evaluator's outcome and output, on well-formed code.
+/// `eval_ir ∘ embed ∘ lower` gives the tree evaluator's outcome and output, on well-formed code.
 struct LowersAsEvaluated;
 
 impl Property for LowersAsEvaluated {
@@ -1074,7 +1074,7 @@ fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
     }
     let Some(ci) = lower_first(src) else { return true };
     let Some((names, res)) = resolve_first(src) else { return true };
-    let (run, lowered) = eval_ir(10000, &ci, start());
+    let (run, lowered) = eval_ir(10000, &xir::embed(ci), start());
     let mut locals = Vec::new();
     for _ in names.iter() {
         locals.push(None);
@@ -1840,6 +1840,53 @@ fn lowers_static_parameters() -> u8
             b"\n1 Core.TypeVar(:T)\n2 Main.Q\n3 define_method (%2, %1) where {%1} body #0\n4 latestworld\n5 return nothing\n\n1 static_parameter 1\n2 return %1\n")));
         // A name twice: not supported yet.
         expect_that_pure!(log, quoted(&codes_text(b"f(x::T) where {T, T} = 1")), eq(quoted(b"\n1 unreachable\n2 return nothing\n")));
+        Ok(())
+    }).finish()
+}
+
+/// A parametric struct lowers as 1.14 lowers one (#1702): each parameter's `Core.TypeVar` in order (a later
+/// bound reading an earlier one), the supertype, the fields' types with a parameter's name its `TypeVar`,
+/// then `declare_struct` with the `TypeVar`s; no default constructors yet (#1703). A name twice, or a field
+/// type naming the struct, isn't supported yet.
+#[test]
+#[partial]
+fn lowers_parametric_structs() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, quoted(&codes_text(b"struct P{T, S<:Vector{T}} <: A\n  x::S\n  y::Vector{T}\n  z\nend")), eq(quoted(
+            b"\n1 Core.TypeVar(:T)\n2 Main.Vector\n3 Core.apply_type(%2, %1)\n4 Core.TypeVar(:S, %3)\n5 Main.A\n6 Main.Vector\n7 Core.apply_type(%6, %1)\n8 declare_struct P{%1, %4} <: %5 {x, y, z}(%4, %7, Core.Any)\n9 latestworld\n10 return nothing\n")));
+        expect_that_pure!(log, quoted(&codes_text(b"struct P{T, T}\n  x::T\nend")), eq(quoted(b"\n1 unreachable\n2 return nothing\n")));
+        expect_that_pure!(log, quoted(&codes_text(b"struct P{T}\n  x::P{T}\nend")), eq(quoted(b"\n1 unreachable\n2 return nothing\n")));
+        Ok(())
+    }).finish()
+}
+
+/// A parametric struct runs (#1702): the name is a `UnionAll` and `P{Int}` its instance; a parameter outside
+/// its bound throws Julia's `TypeError`.
+#[test]
+#[partial]
+fn runs_parametric_structs() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let printed = |t: &[u8]| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Nothing), t.to_vec())) };
+        expect_that_pure!(log, run_defs(b"struct P{T}\n  x::T\nend\nprintln(P{Int})\n"), eq(printed(b"P{Int64}\n")));
+        expect_that_pure!(log, run_defs(b"struct P{T}\n  x::T\nend\nprintln(typeof(P))\n"), eq(printed(b"UnionAll\n")));
+        expect_that_pure!(log, run_defs(b"abstract type A end\nmutable struct Q{T<:Real, U} <: A\n  x::T\n  y::U\n  z::Int\nend\nprintln(Q{Int, String})\n"),
+            eq(printed(b"Q{Int64, String}\n")));
+        let string = match types::type_of::type_value(b"String") {
+            Some((h, n)) => base::values::stage_type(h, n),
+            None => Value::Nothing,
+        };
+        let e = Exception::TypeErrorIn(Box::new(b"P".to_vec()), Box::new(b"T".to_vec()), Box::new(b"T<:Number".to_vec()), Box::new(string));
+        expect_that_pure!(log, run_defs(b"struct P{T<:Number}\n  x::T\nend\nP{String}\n"), eq(Some((Run::threw(e), Vec::new()))));
         Ok(())
     }).finish()
 }
@@ -2845,6 +2892,69 @@ fn resolves_named_tuple_errors() -> u8
     }).finish()
 }
 
+/// A name of only underscores read is rc1's syntax error (#2266, `sc.under_read`), found by validation, so
+/// in tree order with `&x` and before desugaring's errors; assigning one is no read.
+#[test]
+#[partial]
+fn resolves_underscore_reads() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let known: Vec<Vec<u8>> = Vec::new();
+        let err = |src: &[u8]| -> Option<u8> total_if { ⊤ } {
+            if src.len() >= 0x1000000000000000 {
+                return None;
+            }
+            let (_, st) = crate::scopes::resolve(&known, crate::desugar_first(src));
+            match st.err {
+                Some(crate::scopes::Error::Syntax(k)) => Some(k),
+                Some(_) => Some(99),
+                None => None,
+            }
+        };
+        expect_that_pure!(log, err(b"x = _"), eq(Some(3)));
+        expect_that_pure!(log, err(b"x = __"), eq(Some(3)));
+        expect_that_pure!(log, err(b"f(_) = _"), eq(Some(3)));
+        expect_that_pure!(log, err(b"_ += 1"), eq(Some(3)));
+        // Not yet in a signature's types (`f(x::_) = 1`), which validation doesn't walk (#2266).
+        expect_that_pure!(log, err(b"f(x::_) = 1"), eq(None));
+        expect_that_pure!(log, err(b"while true; break __; end"), eq(Some(3)));
+        // In tree order with validation's other errors, and before desugaring's and scopes'.
+        expect_that_pure!(log, err(b"begin (a = 1, a = 2); _ end"), eq(Some(3)));
+        expect_that_pure!(log, err(b"begin local x; global x; _ end"), eq(Some(3)));
+        expect_that_pure!(log, err(b"begin _; &x end"), eq(Some(3)));
+        expect_that_pure!(log, err(b"begin &x; _ end"), eq(Some(99)));
+        // `(; _)` is an invalid element, as rc1 has it, not a read.
+        expect_that_pure!(log, err(b"(; _)"), eq(Some(1)));
+        // Assigned, not read: by `=`, a loop, a destructuring, a `let`, a `catch`; a keyword so named.
+        expect_that_pure!(log, err(b"_ = 5"), eq(None));
+        expect_that_pure!(log, err(b"x = _ = 3"), eq(None));
+        expect_that_pure!(log, err(b"for _ in 1:2, j in 1:3; end"), eq(None));
+        expect_that_pure!(log, err(b"for (a, _) in xs, j in 1:3; end"), eq(None));
+        expect_that_pure!(log, err(b"(a, _) = (1, 2)"), eq(None));
+        expect_that_pure!(log, err(b"let _ = 1; end"), eq(None));
+        expect_that_pure!(log, err(b"try; catch _; end"), eq(None));
+        expect_that_pure!(log, err(b"f(; _ = 3) = 1"), eq(None));
+        expect_that_pure!(log, err(b"while true; break _; end"), eq(None));
+        // A generator whose body is its one variable is rc1's `Generator(identity, it)`, which reads no name
+        // (#3219); any other read of the variable is still rc1's error.
+        expect_that_pure!(log, err(b"[_ for _ in 1:3]"), eq(None));
+        expect_that_pure!(log, err(b"collect(__ for __ = 1:3)"), eq(None));
+        expect_that_pure!(log, err(b"[[_ for _ in 1:2] for y in 1:2]"), eq(None));
+        expect_that_pure!(log, err(b"[1 for _ in 1:3]"), eq(None));
+        expect_that_pure!(log, err(b"[x for (_, x) in xs]"), eq(None));
+        expect_that_pure!(log, err(b"[_ + 1 for _ in 1:3]"), eq(Some(3)));
+        expect_that_pure!(log, err(b"[_ for (_, x) in xs]"), eq(Some(3)));
+        expect_that_pure!(log, err(b"[_ for _ in 1:3 if _ > 1]"), eq(Some(3)));
+        expect_that_pure!(log, err(b"[_ for x in 1:3]"), eq(Some(3)));
+        expect_that_pure!(log, err(b"Dict(_ => 1 for _ in 1:2)"), eq(Some(3)));
+        Ok(())
+    }).finish()
+}
+
 /// A declared return type (#2085): each `return`'s value and the body's converted to it, the type
 /// evaluated once, before the body; a function defined inside keeps its own returns.
 #[test]
@@ -2925,8 +3035,9 @@ fn ended_run(e: crate::run::Ended) -> Option<Run> {
 }
 
 /// Whether a body names any global of Main's.
-fn names_main(ci: &ir::CodeInfo) -> bool {
-    for s in &ci.code {
+fn names_main(ci: &xir::XCode) -> bool {
+    for x in &ci.code {
+        let s = match x { xir::XStmt::Julia(st) => st };
         let ops: &[ir::Operand] = match s {
             ir::Stmt::Call(xs) => xs,
             ir::Stmt::DefineMethod(_, xs, _, _) => xs,
@@ -3003,10 +3114,10 @@ fn after_base(b: &[u8], src: &[u8]) -> Option<(Option<Run>, Vec<u8>)> {
     Some((ended_run(pe), stdout(&q)))
 }
 
-/// How the small prelude (`prelude_text::PRELUDE`) ends when it runs as Base's, with the `cli` profile's
+/// How the small prelude (`prelude_text::prelude()`) ends when it runs as Base's, with the `cli` profile's
 /// fuel, as `base_source::base_process` runs it: `ran to its end`, or what stopped it (#2832).
 fn prelude_ending() -> Vec<u8> {
-    let top = match parse_top(&crate::prelude_text::PRELUDE) {
+    let top = match parse_top(&crate::prelude_text::prelude()) {
         Some(t) => t,
         None => return b"doesn't parse".to_vec(),
     };

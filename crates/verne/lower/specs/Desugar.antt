@@ -363,10 +363,21 @@ takes_of d sp rest = cond (spec_outer sp) (seq (next_outer (spec_var sp)) rest) 
 abbrev pub spec_names : (Expr → Core) → Expr → List (List ℕ)
 spec_names d sp = cond (spec_outer sp) [] (elim (spec_pat d sp) [ | some p ↦ pnames p | none ↦ spec_var sp ∷ [] ])
 
+-- Whether a name is only underscores (rc1's `is_writeonly_est_name`, without its `UNUSED`): a placeholder
+-- (#1055, below), which no program may read (#2266).
+abbrev pub all_under : List ℕ → Bool
+all_under [] = true
+all_under (c ∷ cs) = eqb c 95 && all_under cs
+
+abbrev pub placeholder : List ℕ → Bool
+placeholder [] = false
+placeholder (c ∷ cs) = eqb c 95 && all_under cs
+
+-- Each outer variable copied around `inner`; a placeholder isn't, as no program reads one (#2266).
 abbrev pub copies : List (List ℕ) → Core → Core
 copies [] inner = scope neutral inner
-copies (c ∷ []) inner = let_in neutral c (ref c) inner
-copies (c ∷ cs) inner = let_in neutral c (ref c) (copies cs inner)
+copies (c ∷ []) inner = cond (placeholder c) (scope neutral inner) (let_in neutral c (ref c) inner)
+copies (c ∷ cs) inner = cond (placeholder c) (copies cs inner) (let_in neutral c (ref c) (copies cs inner))
 
 abbrev pub fors : (Expr → Core) → Bool → List Expr → List (List ℕ) → Core → Core
 fors d later [] cs body = bad
@@ -703,16 +714,13 @@ param_of e = let (h, args) = spine (unspec e) in param_shape h args
 -- may be written (`f(_, _)`), and rc1's slot for it has no name. Here its name is `unused_name` of where it
 -- starts, as an unnamed `::T`'s is: one no program can write, a different one for each, so a method that
 -- passes it on (a default's, a keyword method's) passes the right one. A keyword's name is kept: a sorter reads
--- it from the `NamedTuple` by name, as rc1's does (`f(; _ = 1)`).
+-- it from the `NamedTuple` by name, as rc1's does (`f(; _ = 1)`); only the local that holds its value is
+-- renamed (`kw_local`), because no program may read a placeholder (#2266).
 
--- Whether a name is only underscores (rc1's `is_writeonly_est_name`, without its `UNUSED`).
-abbrev pub all_under : List ℕ → Bool
-all_under [] = true
-all_under (c ∷ cs) = eqb c 95 && all_under cs
-
-abbrev pub placeholder : List ℕ → Bool
-placeholder [] = false
-placeholder (c ∷ cs) = eqb c 95 && all_under cs
+-- The local that holds a keyword's value on its way to the body (#2266): its name, or for a placeholder `#`
+-- and its name, which no program writes. Reading the placeholder itself is a syntax error (`sc.under_read`).
+abbrev pub kw_local : List ℕ → List ℕ
+kw_local k = cond (placeholder k) (bytes "#" ++ k) k
 
 -- A parameter's name, renamed if it is a placeholder.
 abbrev pub unplace_name : Expr → Expr
@@ -890,7 +898,7 @@ va_req m c t (x ∷ xs) opt = cond (eqb (length xs) 0 && eqb (length opt) 0 && v
 
 -- The keywords' values, then the function `s`: the body's call's first arguments.
 abbrev pub kwd_pre : List ℕ → List (List ℕ × Option PType × Expr) → List Core
-kwd_pre s ks = map (λ x. ref x.0) ks ++ (ref s ∷ [])
+kwd_pre s ks = map (λ x. ref (kw_local x.0)) ks ++ (ref s ∷ [])
 
 -- The body method `m` called with the keywords' values, the function `f` (the local `s`: `#self#` in a plain
 -- method, `#kwself#` in a sorter), then the positional parameters, as rc1's `m(k…, s, x…)`; a last one that
@@ -906,7 +914,7 @@ kwd_call s m ks req opt = va_req m (capply (app (head Call) (ref m)) (kwd_pre s 
 -- when one does; both give these values.
 abbrev pub kwd_lets : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → Core
 kwd_lets d c [] = c
-kwd_lets d c (x ∷ xs) = let_in hard x.0 (d x.2) (kwd_lets d c xs)
+kwd_lets d c (x ∷ xs) = let_in hard (kw_local x.0) (d x.2) (kwd_lets d c xs)
 
 -- ---- The keyword sorters (#1851, layer c)
 --
@@ -967,8 +975,8 @@ kws_value d k v t = capply (head (HeadToken KwIf)) (kws_has k ∷ kws_got d k t 
 -- Each keyword bound to its value by a hard `let`, in order, around `c`, its declared type the next of `ts`.
 abbrev pub kws_binds : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → List (Option Expr) → Core
 kws_binds d c [] ts = c
-kws_binds d c (x ∷ xs) [] = let_in hard x.0 (kws_value d x.0 x.2 none) (kws_binds d c xs [])
-kws_binds d c (x ∷ xs) (t ∷ ts) = let_in hard x.0 (kws_value d x.0 x.2 t) (kws_binds d c xs ts)
+kws_binds d c (x ∷ xs) [] = let_in hard (kw_local x.0) (kws_value d x.0 x.2 none) (kws_binds d c xs [])
+kws_binds d c (x ∷ xs) (t ∷ ts) = let_in hard (kw_local x.0) (kws_value d x.0 x.2 t) (kws_binds d c xs ts)
 
 -- The sorter's end: `Base.kwerr(#kws#, #kwself#, x…)` unless every name `#kws#` has is a keyword's, as
 -- `isempty(Base.diff_names(Base.keys(#kws#), (:k, …)))` decides; then the body's call `c`.
@@ -1000,20 +1008,78 @@ abbrev pub kwd_first : List Expr → Bool
 kwd_first [] = false
 kwd_first (p ∷ ps) = doc_root Parameters p
 
+-- ---- `kws...` (#1851, layer d)
+--
+-- A rest keyword, `kws...`, last among the keyword parameters: the body method takes it after the named
+-- keywords, as `Base.pairs` of the keywords no name takes (desugaring.jl:2770). The plain methods pass
+-- `Base.pairs(Core.NamedTuple())`; a sorter passes `Base.pairs(Base.structdiff(#kws#, NamedTuple{(:k, …)}))`,
+-- or `Base.pairs(#kws#)` with no named keyword, and makes no `Base.kwerr` check. Each is bound to the rest's
+-- name by a hard `let` around the body's call, as rc1's sorter binds its `kws...`. rc1 types the body's
+-- parameter `Base.pairs(Core.NamedTuple)`; it is untyped here, as `#kws#` is (eval has no `Base.Pairs` yet,
+-- #2041, #2045).
+
+-- A rest keyword's name, by its parameter's spine: `kws...`.
+abbrev pub rest_shape : Expr → List Expr → Option (List ℕ)
+rest_shape (e_head h sp) (e_sym x _ ∷ []) = cond (same_head h Splat) (some x) none
+rest_shape h args = none
+
+abbrev pub rest_name : Expr → Option (List ℕ)
+rest_name p = rest_shape (spine (unspec p)).0 (spine (unspec p)).1
+
+-- The keyword parameters, given the latest first, without the rest keyword, and its name.
+abbrev pub kwd_rest : List Expr → List Expr × Option (List ℕ)
+kwd_rest [] = ([], none)
+kwd_rest (p ∷ ps) = elim (rest_name p) [ | some x ↦ (ps, some x) | none ↦ (p ∷ ps, none) ]
+
+-- The named keywords, then the rest keyword as one more, which the body method takes after them; its
+-- default, `e_kw`, is never read (`rest_let` binds it).
+abbrev pub with_rest : List (List ℕ × Option PType × Expr) → Option (List ℕ) → List (List ℕ × Option PType × Expr)
+with_rest ks none = ks
+with_rest ks (some x) = ks ++ ((x, none, e_kw) ∷ [])
+
+-- `Base.pairs(c)`.
+abbrev pub pairs_of : Core → Core
+pairs_of c = capply (head Call) (top_ref (bytes "pairs") ∷ c ∷ [])
+
+-- The rest keyword bound to `v` by a hard `let` around the body's call `c`.
+abbrev pub rest_let : Option (List ℕ) → Core → Core → Core
+rest_let none v c = c
+rest_let (some x) v c = let_in hard x v c
+
+-- A plain method's rest: `Base.pairs(Core.NamedTuple())`.
+abbrev pub rest_plain : Core
+rest_plain = pairs_of (capply (head Call) (core_ref (bytes "NamedTuple") ∷ []))
+
+-- A sorter's rest: the keywords no name takes, `Base.structdiff(#kws#, NamedTuple{(:k, …)})`'s pairs.
+abbrev pub rest_sorted : List (List ℕ × Option PType × Expr) → Core
+rest_sorted [] = pairs_of (ref (bytes "#kws#"))
+rest_sorted (k ∷ ks) = pairs_of (capply (head Call) (top_ref (bytes "structdiff") ∷ ref (bytes "#kws#")
+  ∷ capply (head Call) (core_ref (bytes "apply_type") ∷ core_ref (bytes "NamedTuple") ∷ kws_names (k ∷ ks) ∷ []) ∷ []))
+
+-- The sorter's end: `kws_tail`'s check, then the body's call `c`; with a rest keyword, its binding around `c`.
+abbrev pub kws_end : List (List ℕ × Option PType × Expr) → Option (List ℕ) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core → Core
+kws_end ks none req opt c = kws_tail ks req opt c
+kws_end ks (some x) req opt c = let_in hard x (rest_sorted ks) c
+
 -- A definition of `f` with keywords, its `parameters` block first among its parameters: `function f end`,
 -- the body method, then the plain methods. Refused (`bad`): a keyword with no default, whose default would
--- throw `UndefKeywordError`, and `kws...` (each a keyword `scan` puts among the required); and what `scan`
--- refuses of the positional parameters.
+-- throw `UndefKeywordError` (each a keyword `scan` puts among the required), a rest keyword anywhere but
+-- last; and what `scan` refuses of the positional parameters.
 abbrev pub kwd_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
 kwd_def d f at [] body = bad
 kwd_def d f at (kp ∷ pos) body =
-  let k = scan ([], [], true) (spine kp).1 in
+  let r = kwd_rest (reverse (spine kp).1) in
+  let k = scan ([], [], true) (reverse r.0) in
   let s = scan ([], [], true) pos in
+  let ks = with_rest k.1 r.1 in
   cond (k.2 && eqb (length k.0) 0 && s.2)
-    (seq (fn_decl f) (seq (method (kwd_mark f at) at (kwd_sig f k.1 s.0 s.1) body)
-      (seq (methods_split d f at s.0 s.1 [] s.1 (kwd_lets d (kwd_call (bytes "#self#") (kwd_mark f at) k.1 s.0 s.1) k.1))
+    (seq (fn_decl f) (seq (method (kwd_mark f at) at (kwd_sig f ks s.0 s.1) body)
+      (seq (methods_split d f at s.0 s.1 [] s.1
+          (kwd_lets d (rest_let r.1 rest_plain (kwd_call (bytes "#self#") (kwd_mark f at) ks s.0 s.1)) k.1))
         (seq (methods_split d [] at (kws_req f ++ s.0) s.1 [] s.1
-          (kws_binds d (kws_tail k.1 s.0 s.1 (kwd_call (bytes "#kwself#") (kwd_mark f at) k.1 s.0 s.1)) k.1 (map kw_type (spine kp).1)))
+          (kws_binds d (kws_end k.1 r.1 s.0 s.1 (kwd_call (bytes "#kwself#") (kwd_mark f at) ks s.0 s.1)) k.1
+            (map kw_type (reverse r.0))))
           (ref f)))))
     bad
 
@@ -1525,17 +1591,56 @@ abbrev pub ctors_rev : (Expr → Core) → ℕ → List Expr → Core
 ctors_rev d k [] = bad
 ctors_rev d k (c ∷ cs) = ctors_acc d k (renew k (d c)) cs
 
+-- ---- A struct's parameters (#1702)
+
+-- `P{b…}` by its spine: the name and its bounds, each by `tv_of` as a `where`'s, at least one.
+abbrev pub curly_sig : (Expr → Core) → Expr → List Expr → Option (List ℕ × List (List ℕ × List Core))
+curly_sig d (e_head g sp) (e_sym t _ ∷ b ∷ bs) =
+  cond (same_head g Curly) (elim (tv_bounds d [] (b ∷ bs)) [ | some xs ↦ some (t, xs) | none ↦ none ]) none
+curly_sig d other args = none
+
+abbrev pub sig_curly : (Expr → Core) → Expr → Option (List ℕ × List (List ℕ × List Core))
+sig_curly d e = let (h, args) = spine e in curly_sig d h args
+
+-- `P{b…}` with the supertype `s`.
+abbrev pub with_sup : Option (List ℕ) → Option (List ℕ × List (List ℕ × List Core)) → Option (List ℕ × Option (List ℕ) × List (List ℕ × List Core))
+with_sup s (some c) = some (c.0, s, c.1)
+with_sup s none = none
+
+-- `P{b…} <: S`'s two sides, `S` a name.
+abbrev pub sub_sig : (Expr → Core) → List Expr → Option (List ℕ × Option (List ℕ) × List (List ℕ × List Core))
+sub_sig d (c ∷ e_sym s _ ∷ []) = with_sup (some s) (sig_curly d c)
+sub_sig d args = none
+
+-- A parametric struct's declared part, by its spine: `P{b…}`, or `P{b…} <: S` with `S` a name. A
+-- supertype with parameters (`<: A{T}`) isn't supported yet.
+abbrev pub param_sig : (Expr → Core) → Expr → List Expr → Option (List ℕ × Option (List ℕ) × List (List ℕ × List Core))
+param_sig d (e_head g sp) args = cond (same_head g (HeadToken Subtype)) (sub_sig d args) (with_sup none (curly_sig d (e_head g sp) args))
+param_sig d other args = none
+
+-- A struct's declared part: `type_sig`'s, with no parameters, or a parametric one, its bounds as a
+-- method's static parameters' (`wrap_static`).
+abbrev pub struct_sig : (Expr → Core) → Expr → Option (List ℕ × Option (List ℕ) × List (List ℕ × List Core))
+struct_sig d e = elim (type_sig e) [
+  | some p ↦ some (p.0, p.1, [])
+  | none ↦ let (h, args) = spine e in param_sig d h args ]
+
 -- A struct from its parts: a field named twice is Julia's syntax error, not supported yet. With no
--- constructor in its body, it has the default ones; with any, those (#1700), after it is declared.
-abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option (List ℕ)) → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
+-- constructor in its body, it has the default ones; with any, those (#1700), after it is declared. A
+-- parametric struct (#1702) is declared inside its parameters' `where_m`s, as a method with static
+-- parameters is, so that its bounds are read as Julia reads them, each seeing the ones before; one with
+-- constructors in its body isn't supported yet (#1704).
+abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option (List ℕ) × List (List ℕ × List Core)) → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
 struct_parts d at m (some p) (some f) = cond (has_dup f.0) bad (elim f.2 [
-    | [] ↦ struct_decl at p.0 p.1 m f.0 f.1 true
-    | c ∷ cs ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
+    | [] ↦ wrap_static p.2 (struct_decl at p.0 p.1 m f.0 f.1 true)
+    | c ∷ cs ↦ elim p.2 [
+        | [] ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
+        | x ∷ xs ↦ bad ]
   ])
 struct_parts d at m p f = bad
 
 -- The struct's name, for its body's constructors.
-abbrev pub sig_name : Option (List ℕ × Option (List ℕ)) → List ℕ
+abbrev pub sig_name : Option (List ℕ × Option (List ℕ) × List (List ℕ × List Core)) → List ℕ
 sig_name (some p) = p.0
 sig_name none = []
 
@@ -1547,7 +1652,7 @@ mutable_of other = none
 -- `struct t <: s … end` and `mutable struct …` (#740): the mutable flag, the declared part, the body.
 abbrev pub struct_of : (Expr → Core) → ℕ → List Expr → Core
 struct_of d at (f ∷ sig ∷ body ∷ []) = elim (mutable_of f) [
-  | some m ↦ struct_parts d at m (type_sig sig) (struct_fields (sig_name (type_sig sig)) body)
+  | some m ↦ struct_parts d at m (struct_sig d sig) (struct_fields (sig_name (struct_sig d sig)) body)
   | none ↦ bad
 ]
 struct_of d at args = bad
@@ -1785,7 +1890,7 @@ two_kind p h l v = cond (same_head h (HeadToken Eq)) (cond (lhs_sig l && not p) 
   (cond (same_head h (HeadToken Dot) && is_qsym v) 0 (cond p 3 1))
 
 abbrev pub elem_kind : Bool → Expr → ℕ
-elem_kind p (e_sym x sp) = 0
+elem_kind p (e_sym x sp) = cond (placeholder x) 1 0
 elem_kind p (e_app (e_app (e_head h sp) l) v) = two_kind p h l v
 elem_kind p (e_app (e_app e_kw l) v) = cond p (field_kind p l v) 1
 elem_kind p (e_app (e_head h sp) x) = cond (same_head h Splat) 3 (cond p 3 1)

@@ -35,13 +35,18 @@
  *                                                                  every known difference must still differ
  *     bun tools/typescript/src/julia_tests.ts check --prune        the same, but a known difference that now
  *                                                                  agrees or is refused leaves the list
+ *     bun tools/typescript/src/julia_tests.ts check --all          the same, and every other program of every
+ *                                                                  file too, as `run` does: one that now differs
+ *                                                                  and isn't a known difference fails (a refusal
+ *                                                                  lifted into a wrong answer, #3223); one that
+ *                                                                  now agrees is only named
  *
  *     bun tools/typescript/src/julia_tests.ts rank                 the call graph of the last run's programs, their
  *                                                                  dependency order, and the blockers of the
  *                                                                  refused ones, ranked by how many programs they
  *                                                                  free and how much of the graph is downstream
  *                                                                  (build/julia_tests/rank.tsv, rank_issues.tsv,
- *                                                                  order.tsv, functions.tsv)
+ *                                                                  order.tsv, functions.tsv, standins.tsv)
  *
  * PATH is a file of the Julia tree, `test/int.jl`. The tree is the reference Julia's at the commit that
  * `tests/conformance/julia_tests/files.txt` pins, exported into `build/julia_tests/src/COMMIT`: from the
@@ -87,7 +92,10 @@
  * - `order.tsv`: the programs in dependency order, a program before every program whose reach holds
  *   its own. `check` reports failures in this order, so a cause comes before what it breaks;
  * - `functions.tsv`: each function, whether Verne has it, and how many programs, and refused programs,
- *   call it and reach it: which functions most programs need next.
+ *   call it and reach it: which functions most programs need next;
+ * - `standins.tsv`: each of eval's stand-ins (builtins_audit.tsv), with the functions Verne lacks that its
+ *   whole call chain meets once it runs from Base's source, nearest first (`retirements`, #3001), which
+ *   `builtins_rank.ts` reads for its `ready` tier.
  * Then each refused program gets its blockers: the refusal code Verne printed (`not supported by verne
  * yet [R3001]`, named by #2544's `tests/refusals/registry.tsv`), and, standing in until every refusal
  * has a code, the names Verne lacks (`x = (NAME)` doesn't run on the built binary) among the Base and
@@ -100,10 +108,11 @@
  * lift them (the registry's, and `tests/conformance/julia_tests/blockers.tsv` for names), which the
  * feature-order review reads into the schedule's Rank. #2541's detectors are not counted yet.
  *
- *     bun tools/typescript/src/julia_tests.ts coverage [--json OUT]
+ *     bun tools/typescript/src/julia_tests.ts coverage [--report REPORT] [--json OUT]
  *                                                                  the last run's report per test file and per
  *                                                                  area of Julia's code it tests, for the
- *                                                                  coverage map (#2862)
+ *                                                                  coverage map (#2862); `--report`: another
+ *                                                                  report of every file, `check --all`'s
  *
  * `coverage` reads `build/julia_tests/report.tsv` and `report.meta.json` (the Verne commit, the date and
  * the Julia of the run, which `run` writes beside it), and places each test file on the coverage map
@@ -113,6 +122,9 @@
  * name Verne lacks, or what the development mode named: `at:STATEMENT`, a `using` or `import` as the module it
  * loads, `load:Dates`) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
  * `--json OUT` writes the export that `trajectory.py --tests` reads (`docs/design/julia-tests-coverage.json`).
+ * The full presubmit writes it from `check --all`'s report (`--report build/julia_tests/check.tsv`, whose
+ * `check.meta.json` `check --all` writes as `run` writes its own), and the merge queue commits it onto each
+ * batch it tests (`merge_queue.ts coverage`, #3236), so main's map is always main's own.
  *
  * Before and after (#2924): to measure an extractor change, `extract --out build/x/before --at HEAD`
  * (or any commit since this command came), make the change, `extract --out build/x/after`, then `diff
@@ -131,7 +143,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, sym
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
-import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
+import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, retirements, uses } from "../lib/julia_calls.ts";
 import { type Exports, extract, type Extracted, type FileShape, helperDefines, helperFiles, type Helpers, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
 import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
 import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReportDiff, type IndexRow, onCommonFiles, parseIndex, parseReport } from "../lib/julia_tests_diff.ts";
@@ -139,6 +151,7 @@ import { type CutRun, narrow } from "../lib/julia_tests_narrow.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
+import { AUDIT, parseAudit } from "./builtins_audit.ts";
 import { agree, normalize } from "./compare.ts";
 
 export { loadBlocker, loads };
@@ -883,6 +896,27 @@ export function asIssues(blocked: Map<string, Set<string>>, issues: (b: string) 
  * a name is lacking when `x = (NAME)` doesn't run. Remembered per binary, in
  * `build/julia_tests/names/HASH.tsv` (`NAME<TAB>ok` or the status).
  */
+/**
+ * `standins.tsv` (#3001): each stand-in of eval's builtins_audit.tsv, the function the call graph names it by
+ * (`-` if no program reaches it), its methods there, and the functions Verne lacks that its full call chain
+ * meets once it and the other stand-ins run from Base's source (`retirements`), nearest first.
+ */
+export function formatStandins(g: Graph, lacks: (f: string) => boolean, audit: { key: string; name: string; cls: string; rc1: string }[]): string {
+  const known = new Set([...g.calls.keys()].map((m) => fnOf(g, m)));
+  const fnFor = (a: { name: string; rc1: string }) => [`${a.rc1}.${a.name}`, `Base.${a.name}`, `Core.${a.name}`, a.name].find((n) => known.has(n));
+  const rows = audit.filter((a) => a.cls === "stand-in").map((a) => ({ a, f: fnFor(a) }));
+  const got = retirements(g, lacks, new Set(rows.flatMap((r) => (r.f === undefined ? [] : [r.f]))));
+  return (
+    "key\tname\tfunction\tmethods\tblockers\tchain\n" +
+    rows
+      .map(({ a, f }) => {
+        const r = f === undefined ? undefined : got.get(f);
+        return `${a.key}\t${a.name}\t${f ?? "-"}\t${r?.methods ?? 0}\t${r?.blockers.length ?? "-"}\t${r?.blockers.join(",") || "-"}\n`;
+      })
+      .join("")
+  );
+}
+
 async function lacking(names: string[]): Promise<Set<string>> {
   const binary = createHash("sha256").update(readFileSync(verneBinary())).digest("hex").slice(0, 16);
   const dir = join(BUILD, "names");
@@ -1127,11 +1161,10 @@ export function filesUnder(root: string, dirs: string[]): string[] {
  * (`areas.tsv`), for the coverage map (`lib/julia_tests_coverage.ts`). With `--json`, written to OUT;
  * either way the areas are printed as a table.
  */
-function coverage(commit: string, passing: Map<string, string>, out: string | undefined): number {
-  const reportPath = join(BUILD, "report.tsv");
-  const metaPath = join(BUILD, "report.meta.json");
-  if (!existsSync(reportPath)) throw new Exit("error: no build/julia_tests/report.tsv: `julia_tests.ts run` first", 2);
-  if (!existsSync(metaPath)) throw new Exit("error: no build/julia_tests/report.meta.json (a run before #2862 wrote none): `julia_tests.ts run` again", 2);
+function coverage(commit: string, passing: Map<string, string>, out: string | undefined, reportPath: string = join(BUILD, "report.tsv")): number {
+  const metaPath = metaBeside(reportPath);
+  if (!existsSync(reportPath)) throw new Exit(`error: no ${reportPath}: \`julia_tests.ts run\` (or \`check --all\`) first`, 2);
+  if (!existsSync(metaPath)) throw new Exit(`error: no ${metaPath} (a run before #2862, or a \`check\` without \`--all\`, wrote none): \`julia_tests.ts run\` again`, 2);
   const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Measured;
   if (meta.julia_commit !== commit) throw new Exit(`error: the report is of Julia ${meta.julia_commit.slice(0, 10)}, files.txt pins ${commit.slice(0, 10)}: \`julia_tests.ts run\` again`, 2);
   const report = readFileSync(reportPath, "utf8")
@@ -1177,11 +1210,11 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
 // ---- before and after (#2924)
 
 const USAGE =
-  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] | rank | coverage [--json OUT]\n" +
+  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] [--all] | rank | coverage [--report REPORT] [--json OUT]\n" +
   "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]";
 
 /** Flags that take no value, and options that take one. */
-const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common"]);
+const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common", "--all"]);
 const VALUED = new Set(["--json", "--report", "--out", "--at", "--top"]);
 
 /** The command line after the command: flags, options with their values, and the rest (paths). */
@@ -1352,6 +1385,9 @@ export async function main(argv: string[]): Promise<number> {
             })
             .join(""),
       );
+      // eval's stand-ins, each with what its full call chain needs if it is retired to Base's source (#3001),
+      // for builtins_rank.ts's `ready`.
+      writeFileSync(join(BUILD, "standins.tsv"), formatStandins(graph, (f) => lacks.has(f), parseAudit(readFileSync(join(ROOT, AUDIT), "utf8"))));
       const coded = [...blocked.values()].filter((bs) => [...bs].some((b) => b.startsWith("R"))).length;
       console.log(
         `call graph: ${graph.direct.size} programs, ${graph.calls.size} specialisations of ${methods.size} functions; ${graph.errors.size} read in part, ${failed.size} not read`,
@@ -1365,7 +1401,10 @@ export async function main(argv: string[]): Promise<number> {
       console.log("the programs in dependency order: build/julia_tests/order.tsv; the functions by use: functions.tsv");
       return 0;
     }
-    if (command === "coverage") return coverage(commit, passing, jsonOut);
+    if (command === "coverage") {
+      const from = values.get("--report");
+      return coverage(commit, passing, jsonOut, from !== undefined ? resolve(from) : undefined);
+    }
     if (command === "extract") {
       const out = values.get("--out");
       if (out === undefined) throw new Exit(USAGE, 2);
@@ -1378,9 +1417,17 @@ export async function main(argv: string[]): Promise<number> {
     if (command !== "run" && command !== "check") throw new Exit(USAGE, 2);
     const reportOut = values.get("--report");
     if (reportOut !== undefined && command !== "run") throw new Exit(USAGE, 2);
-    const checked = (id: string) => passing.has(id) || known.has(id);
+    // `check --all` (#3223) replays every program of every file, as `run` does, so that a program a change
+    // turned from refused into a wrong answer (B98's two) fails as an untracked difference.
+    const everything = flags.has("--all");
+    if (everything && command !== "check") throw new Exit(USAGE, 2);
+    const checked = (id: string) => everything || passing.has(id) || known.has(id);
     const chosen =
-      command === "check" ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;
+      command === "check" && !everything
+        ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint)
+        : paths.length > 0
+          ? paths
+          : files;
     const all = extractAll(commit, chosen);
     const vs = await runAll(command === "check" ? all.filter((x) => checked(x.id)) : all, known);
     mkdirSync(BUILD, { recursive: true });
@@ -1391,7 +1438,8 @@ export async function main(argv: string[]): Promise<number> {
     writeFileSync(reportPath, vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
     // What `coverage` says the report was measured at: the Verne the binary is taken to be built from
     // (`runMeta`), the date, and the reference Julia.
-    if (command === "run") writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
+    // `check --all` covers every file as `run` does, so its report is a coverage map's too (#3236).
+    if (command === "run" || everything) writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
     console.log(tally(vs).trimEnd());
     const { bad, missing, fresh, stale, untracked } = ratchet(passing, chosen, vs, known);
     if (update) {

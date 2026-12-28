@@ -38,6 +38,12 @@
  *   otherwise (test/core.jl's `include("testenv.jl")`, #2924), and a name no helper defines either is the
  *   reader's (test/tuple.jl:903's `where N`). `using Test` is the program's first line only when the
  *   program uses Test (`usesTest`), whatever the file's lines say;
+ * - a test whose expression changes a name in place (`@test pop!(s, 1) == 1`; `read`, `write` and `seek` of a
+ *   stream change it too) is setup for a later test that reads the name, run for its change with its verdict
+ *   dropped (a `@test_throws`'s inside `try`), and so is such a test before it in a helper function (#3135);
+ *   a change to a method table or binding is setup for the names it changes: `Base.delete_method(which(f, …))`
+ *   for `f`, `Base.delete_method(m)` for what the statement defining `m` reads, `Base.delete_binding(M, :x)`
+ *   for `x`, `M.eval(ex)` for `M`; `close(io)` changes `io` as `write` does;
  * - `ex = @test_throws T f(x)` is a test, and setup for a later test that reads `ex`, as
  *   `ex = (; value = <the exception>)`: what of Test's result such a test reads (`ex.value.msg`); a name an
  *   `if` assigns in a branch, or `eval(Meta.parse("function f(x) … end"))` defines, is defined after it.
@@ -63,6 +69,8 @@ export interface Stmt {
   inf?: number[][];
   ctl?: boolean;
   mut?: string[];
+  /** `Base.delete_method(m)`'s `m` (#3135): the statement changes the function whose method the statement that defines `m` finds. */
+  del?: string[];
   he?: number;
   body?: Stmt[];
   loop?: Stmt;
@@ -203,6 +211,19 @@ const isSetup = (st: Stmt) =>
   st.k !== "include" &&
   (st.buried === undefined || st.tests !== undefined);
 
+/**
+ * A test whose expression changes a name in place (`mut`: `@test pop!(s, 1) == 1`, `@test read(f, UInt8) ==
+ * 0x55`) is setup for a later test that reads the name (#3135): run for that change, its verdict dropped.
+ * Without it `@test_throws KeyError pop!(s, 1)` finds the key still there, and Julia throws nothing.
+ */
+const isEffectTest = (st: Stmt) => (st.k === "test" || st.k === "throws") && st.bind === undefined && (st.mut?.length ?? 0) > 0 && st.x !== undefined;
+
+/** An effect test's expression as a statement: a `@test_throws`'s, or one with keywords (`broken=true`), inside `try`. */
+function effectText(src: Buffer, st: Stmt): string {
+  const ex = stripInferred(src, st.x?.[0] ?? 0, st.x?.[1] ?? 0, st.inf).trim();
+  return st.k === "test" && (st.kw?.length ?? 0) === 0 ? ex : `try; ${ex}; catch; end`;
+}
+
 /** `ex = @test_throws T f(x)` as setup: `ex` bound to what later tests read of Test's result, its `value`, the exception. */
 const bindText = (src: Buffer, st: Stmt) =>
   `${st.bind} = (; value = (try; ${stripInferred(src, st.x?.[0] ?? 0, st.x?.[1] ?? 0, st.inf).trim()}; catch err; err; end))`;
@@ -220,8 +241,10 @@ function helperText(src: Buffer, def: Stmt, t?: Stmt, last?: string): string {
     const indent = /^[ \t]*/.exec(slice(src, lineStart, t.s))?.[0] ?? "";
     lines = last.replace(/\n/g, "\n" + indent);
   }
+  // A test before `t` that changes a name in place runs for its change (#3135): `t` may read it.
+  const other = (o: Stmt) => (t !== undefined && o.s < t.s && isEffectTest(o) ? effectText(src, o) : "nothing");
   const reps: [number, number, string][] = [
-    ...tests.map((o): [number, number, string] => [o.s, o.e, o === t ? lines : "nothing"]),
+    ...tests.map((o): [number, number, string] => [o.s, o.e, o === t ? lines : other(o)]),
     ...inferredReps(src, def.inf).filter(([is, ie]) => !inside(is, ie)),
   ];
   return replaced(src, def.s, def.e, reps);
@@ -235,25 +258,38 @@ const intersects = (a: string[] | undefined, b: Set<string>) => (a ?? []).some((
  */
 function pickInFrame(frame: Frame, needed: Set<string>, texts: Map<Stmt, string>): Stmt[] {
   const loop = frame.owner !== null && (frame.owner.k === "for" || frame.owner.k === "while");
-  const candidates = frame.body.filter((st, i) => (isSetup(st) || texts.has(st)) && (i < frame.index || (loop && i > frame.index)));
+  const candidates = frame.body.filter((st, i) => (isSetup(st) || texts.has(st) || isEffectTest(st)) && (i < frame.index || (loop && i > frame.index)));
   // A statement after the test reaches it on the loop's next turn, by the names the loop doesn't bind
   // anew: `f(T, shape)` after the test changes no `T` of `for T in …` that the next turn sees.
   const fresh = new Set(loop ? (frame.owner?.def ?? []) : []);
   const after = (st: Stmt) => frame.body.indexOf(st) > frame.index;
   const reaches = (names: string[] | undefined, st: Stmt) => (names ?? []).some((n) => needed.has(n) && !(after(st) && fresh.has(n)));
+  // `Base.delete_method(m)` reaches the test through the last statement before it that defines `m`
+  // (`m = which(f, ())`), by what that statement reads (#3135). It is picked with that statement alone:
+  // `m` itself isn't needed, or every other `m = …` of the body (each before its own deletion) would be.
+  const definer = (st: Stmt, m: string) => frame.body.slice(0, frame.body.indexOf(st)).reverse().find((o) => (o.def ?? []).includes(m));
+  const deletes = (st: Stmt) => (st.del ?? []).some((m) => reaches(definer(st, m)?.use, st));
   const picked = new Set<Stmt>();
+  const pick = (st: Stmt) => {
+    picked.add(st);
+    for (const n of st.use ?? []) if (!(st.del ?? []).includes(n)) needed.add(n);
+    for (const m of st.del ?? []) {
+      const o = definer(st, m);
+      if (o !== undefined && !picked.has(o)) pick(o);
+    }
+  };
   for (let grew = true; grew; ) {
     grew = false;
     for (const st of candidates) {
       if (picked.has(st)) continue;
       const wanted =
         reaches(st.def, st) ||
-        (st.k === "other" && reaches(st.mut, st)) ||
+        ((st.k === "other" || isEffectTest(st)) && reaches(st.mut, st)) ||
+        deletes(st) ||
         (st.extends === true && intersects(st.use, needed)) ||
         (loop && st.ctl === true);
       if (!wanted) continue;
-      picked.add(st);
-      for (const n of st.use ?? []) needed.add(n);
+      pick(st);
       grew = true;
     }
   }
@@ -300,7 +336,8 @@ const branchHeader = (src: Buffer, b: Stmt) =>
  */
 function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string>, texts = new Map<Stmt, string>()): { text: string; setup: Stmt[] } {
   const statementText = (src: Buffer, st: Stmt) =>
-    texts.get(st) ?? (st.bind !== undefined ? bindText(src, st) : st.tests !== undefined ? helperText(src, st) : stripInferred(src, st.s, st.e, st.inf));
+    texts.get(st) ??
+    (st.bind !== undefined ? bindText(src, st) : st.tests !== undefined ? helperText(src, st) : isEffectTest(st) ? effectText(src, st) : stripInferred(src, st.s, st.e, st.inf));
   // Inside out: the innermost frame first.
   let inner: string[] = [last];
   const setup: Stmt[] = [];

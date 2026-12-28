@@ -35,7 +35,7 @@ const VERDICTS: [Verdict, string, string][] = [
   ["promised", "Its documentation or its tests say so.", "The same."],
   ["free", "Its documentation leaves the answer open, and says so.", "One of the answers that Julia may give ([ADR 0008](../../adr/0008-fidelity-contract/README.md))."],
   ["a bug", "It breaks a promise. The entry has the number of our issue.", "What is right ([ADR 0001](../../adr/0001-fix-proven-julia-bugs/README.md))."],
-  ["open", "Nothing we found settles it, or two sources disagree.", "The same as 1.14.0-rc1."],
+  ["open", "Nothing we found settles it, or two sources disagree.", "The same as 1.14.0-rc2."],
 ];
 
 export const entries = (): Entry[] => TOPICS.flatMap((t) => t.entries);

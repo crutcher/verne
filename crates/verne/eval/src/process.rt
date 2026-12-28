@@ -2,21 +2,22 @@
 //! the trace of events the process makes in its environment.
 
 use base::print;
-use base::values::{Exception, Value};
+use base::values::{Exception, TyRef, Value};
 use core::marker::Model;
 use lexer::scan::same;
 use types::type_of::seeded;
 use types::{builtins, Decl, Node};
 use types::gstore::{GArg, GNode};
+use types::gmatch::peel;
 use types::structs::TypeName;
 use dispatch::{new_cache, Cache, Entry};
-use ir::CodeInfo;
+use crate::code::Code;
 use show::{push_quoted, Show, Text};
 
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.eval.specs.Process use Event };
 ghost { from Rattle.dispatch.specs use CacheOk };
-ghost { from native.List use length };
+ghost { from native.List use length, get_elem? };
 
 /// A stream of the process (`pr.Stream`).
 #[derive(Clone, Copy, PartialEq)]
@@ -215,7 +216,7 @@ pub struct Process {
     pub defs: Defs,
     /// The program's method bodies (#656), which lowering adds each statement's to before it runs; none
     /// before the program defines anything.
-    pub bodies: Option<Vec<CodeInfo>>,
+    pub bodies: Option<Vec<Code>>,
     /// Mutable instances, by their place (#740).
     pub heap: Vec<Cell>,
     /// Main's naming state (#1578), kept across the program's statements.
@@ -343,6 +344,66 @@ fn push_arrays(g: &mut Vec<GNode>)
     g.push(GNode::All(b"T".to_vec(), 0, 1, 39));
     g.push(app1(builtins::TYPENAME_REF, 4));
     g.push(GNode::All(b"T".to_vec(), 0, 1, 41));
+    push_memory(g);
+}
+
+/// `W{:sym, T, Core.CPU} where T`'s body over `start_g`'s `BVar 0`, for memory type name `w`
+/// (`pr.memory_of w sym`): `Core.CPU` is `Core.AddrSpace{Core}`'s value with byte 0.
+fn memory_of(w: u32, sym: &[u8]) -> GNode
+    ensures { result ≡ pr.memory_of w sym.now }
+{
+    let mut args: Vec<GArg> = Vec::new();
+    args.push(GArg::GSym(sym.to_vec()));
+    args.push(GArg::GTy(4));
+    args.push(GArg::GBits(builtins::ADDRSPACE_CORE, vec![0u8]));
+    GNode::App(w, args)
+}
+
+/// Type name `w` applied to `BVar 2`, `BVar 1` and `BVar 0`, its three parameters (`isatomic, T,
+/// addrspace`), at handle `at`, under their binders, the last innermost (`pr.wrapper3 w at`).
+fn push_wrapper3(g: &mut Vec<GNode>, w: u32, at: u32)
+    requires { at + 2 < 2 ^ 32 }
+    ensures { g.new ≡ g.old ++ pr.wrapper3 w at }
+{
+    let mut args: Vec<GArg> = Vec::new();
+    args.push(GArg::GTy(43));
+    args.push(GArg::GTy(3));
+    args.push(GArg::GTy(4));
+    g.push(GNode::App(w, args));
+    g.push(GNode::All(b"addrspace".to_vec(), 0, 1, at));
+    g.push(GNode::All(b"T".to_vec(), 0, 1, at + 1));
+    g.push(GNode::All(b"isatomic".to_vec(), 0, 1, at + 2));
+}
+
+/// Core's memory types' wrappers (`pr.memory_g`, #2058, layer 3d-3), at the handles `params::head_of`
+/// names: `BVar 2`, then `GenericMemory`'s and `GenericMemoryRef`'s, then the aliases'.
+fn push_memory(g: &mut Vec<GNode>)
+    ensures { g.new ≡ g.old ++ pr.memory_g }
+{
+    g.push(GNode::BVar(2));
+    push_wrapper3(g, builtins::TYPENAME_GENERICMEMORY, 44);
+    push_wrapper3(g, builtins::TYPENAME_GENERICMEMORYREF, 48);
+    push_memory_aliases(g);
+}
+
+/// The memory aliases' wrappers, `Memory{T}` and its kin, then the memory types' supertype templates,
+/// `DenseArray{T, 1}` and `Ref{T}` (`pr.memory_aliases_g`).
+fn push_memory_aliases(g: &mut Vec<GNode>)
+    ensures { g.new ≡ g.old ++ pr.memory_aliases_g }
+{
+    g.push(memory_of(builtins::TYPENAME_GENERICMEMORY, b"not_atomic"));
+    g.push(GNode::All(b"T".to_vec(), 0, 1, 52));
+    g.push(memory_of(builtins::TYPENAME_GENERICMEMORY, b"atomic"));
+    g.push(GNode::All(b"T".to_vec(), 0, 1, 54));
+    g.push(memory_of(builtins::TYPENAME_GENERICMEMORYREF, b"not_atomic"));
+    g.push(GNode::All(b"T".to_vec(), 0, 1, 56));
+    g.push(memory_of(builtins::TYPENAME_GENERICMEMORYREF, b"atomic"));
+    g.push(GNode::All(b"T".to_vec(), 0, 1, 58));
+    let mut dense: Vec<GArg> = Vec::new();
+    dense.push(GArg::GTy(3));
+    dense.push(GArg::GInt(1));
+    g.push(GNode::App(builtins::TYPENAME_DENSEARRAY, dense));
+    g.push(app1(builtins::TYPENAME_REF, 3));
 }
 
 /// Each builtin type name's supertype template, by its handle in `start_g` (`pr.HEAD_SUPERS`, #2355), as
@@ -360,6 +421,9 @@ pub fn head_supers() -> Vec<Option<u32>>
     out.push(None);
     out.push(Some(8));
     out.push(Some(27));
+    out.push(None);
+    out.push(Some(60));
+    out.push(Some(61));
     out.push(None);
     out
 }
@@ -427,6 +491,126 @@ pub fn bases_decl(d: &Defs, k: usize) -> bool
     ensures { result ≡ pr.bases_decl d.now k }
 {
     !sealed(d) | (k < d.base_decls)
+}
+
+// ---- A program's own methods of a function (#2992)
+
+/// A closed signature's callee type (`pr.head_a`).
+fn head_a(store: &[Node], h: u32) -> Option<u32>
+    ensures { result ≡ pr.head_a (get_elem? store.now h) }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Tuple(xs) => match xs.split_first() {
+            Some((x, _)) => Some(*x),
+            None => None,
+        },
+        Node::Vararg(xs, _) => match xs.split_first() {
+            Some((x, _)) => Some(*x),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// An open signature's body's callee, in the open store (`pr.head_g`).
+fn head_g(g: &[GNode], h: u32) -> Option<u32>
+    ensures { result ≡ pr.head_g (get_elem? g.now h) }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::GTuple(xs) => match xs.split_first() {
+            Some((x, _)) => Some(*x),
+            None => None,
+        },
+        GNode::GVararg(xs, _) => match xs.split_first() {
+            Some((x, _)) => Some(*x),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// An open store node's Stage A handle, where it is closed (`pr.closed_at`).
+fn closed_at(g: &[GNode], x: Option<u32>) -> Option<u32>
+    ensures { result ≡ pr.closed_at g.now x }
+{
+    let Some(x) = x else {
+        return None
+    };
+    let i = x as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::Closed(a) => Some(*a),
+        _ => None,
+    }
+}
+
+/// Whether a handle is `typeof(f)` for the function of declaration `dl` (`pr.fn_at`).
+fn fn_at(store: &[Node], dl: u32, x: Option<u32>) -> bool
+    ensures { result ≡ pr.fn_at store.now dl x }
+{
+    let Some(x) = x else {
+        return false
+    };
+    let i = x as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(d) => *d == dl,
+        _ => false,
+    }
+}
+
+/// Whether a signature is a method of the function of declaration `dl` (`pr.sig_fn`).
+fn sig_fn(store: &[Node], g: &[GNode], dl: u32, s: &TyRef) -> bool
+    ensures { result ≡ pr.sig_fn store.now g.now dl s.now }
+{
+    match s {
+        TyRef::TyA(h) => fn_at(store, dl, head_a(store, *h)),
+        TyRef::TyG(h, _, _) => {
+            let mut ls: Vec<u32> = Vec::new();
+            let b = peel(g.len(), g, *h, &mut ls);
+            fn_at(store, dl, closed_at(g, head_g(g, b)))
+        }
+    }
+}
+
+/// Whether an entry past world `bw` is a method of `dl`'s function (`pr.own_entry`).
+fn own_entry(bw: u64, store: &[Node], g: &[GNode], dl: u32, e: &Entry) -> bool
+    ensures { result ≡ pr.own_entry bw store.now g.now dl e.now }
+{
+    (bw < e.min) & sig_fn(store, g, dl, &e.sig)
+}
+
+/// Whether any of the entries is (`pr.own_in`).
+fn own_in(bw: u64, store: &[Node], g: &[GNode], dl: u32, table: &[Entry]) -> bool
+    ensures { result ≡ pr.own_in bw store.now g.now dl table.now }
+{
+    let mut i = 0;
+    while i < table.len() {
+        if own_entry(bw, store, g, dl, &table[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether the program has defined a method of the function of declaration `dl` (`pr.own_method`, #2992).
+pub fn own_method(d: &Defs, dl: u32) -> bool
+    ensures { result ≡ pr.own_method d.now dl }
+{
+    sealed(d) & own_in(d.base_world, &d.store, &d.g, dl, &d.table)
 }
 
 /// Main's first globals (`pr.module_globals`, #2352): `Core`, `Base` and `Main`, constants.
@@ -759,7 +943,7 @@ pub fn stdout_of(trace: &[Event], out: &mut Vec<u8>)
 }
 
 /// A parent's full name and printed name, for a new module under it (`pr.parent_names`, #2353): Main's,
-/// or a user module's.
+/// Base's (its submodules, #2845), or a user module's.
 fn parent_names(k: u32, ms: &[UserModule]) -> Option<(Vec<Vec<u8>>, Vec<u8>)>
     ensures { result ≡ pr.parent_names k ms.now }
 {
@@ -767,6 +951,11 @@ fn parent_names(k: u32, ms: &[UserModule]) -> Option<(Vec<Vec<u8>>, Vec<u8>)>
         let mut full: Vec<Vec<u8>> = Vec::new();
         full.push(b"Main".to_vec());
         return Some((full, b"Main".to_vec()));
+    }
+    if k == 1 {
+        let mut full: Vec<Vec<u8>> = Vec::new();
+        full.push(b"Base".to_vec());
+        return Some((full, b"Base".to_vec()));
     }
     if k < 3 {
         return None;
@@ -781,7 +970,7 @@ fn parent_names(k: u32, ms: &[UserModule]) -> Option<(Vec<Vec<u8>>, Vec<u8>)>
 
 /// A module named `n` made under parent `par`, as `module n … end` makes it (`pr.new_module`, #2353): its
 /// index, the table holding it at its end with its own name bound as a constant of itself; none, and
-/// nothing changed, for a parent that isn't Main or a user module.
+/// nothing changed, for a parent that isn't Main, Base (#2845) or a user module.
 pub fn new_module(p: &mut Process, n: &[u8], par: u32, bare: bool) -> Option<u32>
     ensures { result ≡ (pr.new_module n.now par bare p.old).0 }
     ensures process { p.new ≡ (pr.new_module n.now par bare p.old).1 }

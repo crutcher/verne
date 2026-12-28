@@ -1,11 +1,11 @@
 /**
  * The type-hash oracle (#1610; RFC 08's model; ported from `tools/python/typehash_model.py`, #2115):
- * Julia 1.14.0-rc1's `objectid` and `hash` of types, struct instances and modules, recomputed from the
+ * the reference Julia's `objectid` and `hash` of types, struct instances and modules, recomputed from the
  * C runtime's recipe, and checked against `tools/julia/typehash_probe.jl`'s output.
  * `crates/verne/base/src/objectid.rt` ports the same recipe in Rattle; this model is what the port's
  * tests and the types crate's are checked against where no Julia runs.
  *
- *     bun tools/typescript/src/typehash_model.ts tests/typehash/rc1-1.txt [run2.txt ...]
+ *     bun tools/typescript/src/typehash_model.ts tests/typehash/rc2-1.txt [run2.txt ...]
  *     bun tools/typescript/src/typehash_model.ts --rfc09 FILE...     RFC 09's review's probe output
  *     tools/shell/julia_probe.sh tools/julia/typehash_probe.jl > run.txt     a new run
  *
