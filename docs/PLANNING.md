@@ -278,8 +278,9 @@ mirror the comments: the claimer sets them where its account can, and otherwise 
 `schedule.py sync --apply` does, at the next plan step. The Agent field holds the ref alone for the
 maintainer's agents (`a469d9`), and the whole identity for anyone else's (`napes/7f3a21`).
 
-**Claiming with the tool.** `schedule.py claim N --agent REF --branch B --layers TEXT --paths P,...
---env TEXT`, with the session URL from `--session URL`, `--session none` or `$CLAUDE_SESSION_URL`:
+**Claiming with the tool.** `schedule.py claim N [--agent REF] [--branch B] --layers TEXT --paths P,...
+--env TEXT` (the branch by default the worktree's current one, the agent `$VERNE_AGENT` or the
+branch's `<login>/<ref>`), with the session URL from `--session URL`, `--session none` or `$CLAUDE_SESSION_URL`:
 1. it posts the claim comment;
 2. it waits 5 seconds and re-reads the issue's comments;
 3. it settles the race (below). A loser posts `` **Released** `<me>` (lost the race to `<winner>`) ``,

@@ -72,13 +72,15 @@ are written twenty values to a request (`set_values`).
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
   schedule.py setup              creates what is missing of the Agent and Claimable fields and the
                                  claim:* labels; names the Status options still to add
-  schedule.py claim N --agent REF --branch B [--layers TEXT] [--paths P,...] [--env TEXT]
+  schedule.py claim N [--agent REF] [--branch B] [--layers TEXT] [--paths P,...] [--env TEXT]
                     [--session URL] [--lease-hours H] [--force] [--comment-only]
                                  claims issue N for an agent (REF: <login>/<ref>, or a ref alone): posts
                                  the claim comment (the session URL from --session or
                                  $CLAUDE_SESSION_URL), waits, re-reads, and settles the race (a loser
                                  posts a release and exits 1); the winner sets Status In progress and
-                                 Agent, unless --comment-only
+                                 Agent, unless --comment-only. Run in the worktree, after making the
+                                 layer's branch: --branch is the current branch, and --agent is
+                                 $VERNE_AGENT, else the branch's <login>/<ref>/ prefix (claim_defaults)
   schedule.py heartbeat N --agent REF [--lease-hours H]
                                  extends the lease of REF's live claim on issue N
   schedule.py review N           the claim's PR is up: Status In review
@@ -1820,6 +1822,27 @@ def open_row(proj, number):
     return row
 
 
+def claim_defaults(agent, branch, env=os.environ, current=None):
+    """The agent and branch a claim names when the command line leaves them out (#3448: the claim-first
+    rule as one call): the branch is the worktree's current branch, and the agent `$VERNE_AGENT`, else
+    the `<login>/<ref>` of a branch named `<login>/<ref>/<name>`. Raises ValueError when neither can be
+    told: on main, detached, or a branch of another shape."""
+    if branch is None:
+        branch = current() if current else subprocess.run(
+            ["git", "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+        if not branch or branch in ("main", "master"):
+            raise ValueError("no --branch, and the worktree is on " + (branch or "a detached HEAD")
+                             + ": make the layer's branch first (git switch -c <login>/<ref>/<name>)")
+    if agent is None:
+        agent = env.get("VERNE_AGENT") or None
+        parts = branch.split("/")
+        if agent is None and len(parts) >= 3 and all(parts[:3]):
+            agent = "/".join(parts[:2])
+        if agent is None:
+            raise ValueError(f"no --agent: set VERNE_AGENT, or name the branch <login>/<ref>/<name> (it is {branch})")
+    return agent, branch
+
+
 def claim(proj, number, agent, branch, layers=None, session=None, force=False, paths=(), env=None,
           lease_hours=LEASE_HOURS, comment_only=False):
     """Claims issue `number` for the agent `agent` (`<login>/<ref>`, or a ref alone, taken as the
@@ -3222,9 +3245,10 @@ def main(argv=None):
     cl = sub.add_parser("claim", help="claim an issue: the claim comment, the race rule, then Status In progress "
                                       "and Agent")
     cl.add_argument("number", type=int)
-    cl.add_argument("--agent", required=True, metavar="REF",
-                    help="the agent: <login>/<ref>, or the session's short ref alone (the account's login)")
-    cl.add_argument("--branch", required=True, help="the branch; <login>/<ref>/<name> is preferred")
+    cl.add_argument("--agent", metavar="REF",
+                    help="the agent: <login>/<ref>, or the session's short ref alone (the account's login); "
+                         "default $VERNE_AGENT, else the current branch's <login>/<ref>")
+    cl.add_argument("--branch", help="the branch; <login>/<ref>/<name> is preferred; default the current branch")
     cl.add_argument("--layers", metavar="TEXT", help="the planned layers")
     cl.add_argument("--paths", metavar="P,...", default="",
                     help="the files or directories it expects to change, comma-separated")
@@ -3308,6 +3332,12 @@ def main(argv=None):
     if args.command == "heartbeat":
         print(heartbeat(args.number, args.agent, args.lease_hours))
         return 0
+    if args.command == "claim":
+        try:
+            args.agent, args.branch = claim_defaults(args.agent, args.branch)
+        except ValueError as e:
+            print(f"schedule.py claim: {e}", file=sys.stderr)
+            return 2
     if args.command == "claim" and args.comment_only:
         print(claim(None, args.number, args.agent, args.branch, args.layers, args.session, args.force,
                     split_paths(args.paths), args.env, args.lease_hours, comment_only=True))

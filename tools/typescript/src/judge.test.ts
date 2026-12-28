@@ -1,7 +1,7 @@
 // Tests of tools/typescript/src/judge.ts (#3448): the rules on real outputs' shapes, silence when they hold,
 // the command line, the run state that `wait` reads, and the rule file's own well-formedness.
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
@@ -99,6 +99,7 @@ test("a run judges a command, records its verdict, and wait prints it", async ()
   const [qcode, qout] = await call(["refusals", "--as", runId, "--", "true"]);
   expect([qcode, qout]).toEqual([0, ""]);
   expect(await call(["wait", runId])).toEqual([0, ""]);
+  expect(readFileSync(join(ROOT, "build", "judge", `${runId}.log`), "utf8").endsWith("# exit 0\n")).toBe(true);
 });
 
 test("--log judges a file; --wait waits for the done line; usage errors exit 2", async () => {
@@ -112,4 +113,30 @@ test("--log judges a file; --wait waits for the done line; usage errors exit 2",
   expect((await call(["nosuch"]))[0]).toBe(2);
   expect((await call(["wait"]))[0]).toBe(2);
   expect((await call(["wait", "never-started-id"]))[0]).toBe(2);
+});
+
+test("layer_check: only failed steps and their first lines; an all-pass table is silent", () => {
+  const rs = RULES.layer_check!;
+  const pass = "layer_check eval @ abc: all pass in 300 s; logs build/layer_check/t\n  bazel   pass   200s  12 tests\n  static  pass    10s  0 ledger warnings\n";
+  expect(judge("layer_check", rs, pass, 0)).toEqual([]);
+  const fail = "layer_check eval @ abc: 1 FAIL in 90 s; logs build/layer_check/t\n  bazel         fail    80s  3 of 12 tests\n  difftest:eval skip     0s  bazel failed\n-- bazel (build/layer_check/t/bazel.log):\n   error: `x` is not in scope\n";
+  const vs = judge("layer_check", rs, fail, 1);
+  expect(vs.map((v) => v.rule)).toEqual(["layer_check/step-failed"]);
+  expect(vs[0]!.evidence).toEqual(["  bazel         fail    80s  3 of 12 tests", "   error: `x` is not in scope"]);
+  expect(new RegExp(rs.done!).test(fail.split("\n")[0]!)).toBe(true);
+});
+
+test("bazel: build and test get --keep_going, other commands don't", () => {
+  const rs = RULES.bazel!;
+  const sh = (args: string[]) => Bun.spawnSync(["bash", "-c", commandFor(rs, args).replace(/bazel "\$\{a\[@\]\}"$/, 'echo "${a[@]}"')]).stdout.toString().trim();
+  expect(sh(["test", "//crates/verne/eval/..."])).toBe("test //crates/verne/eval/... --keep_going");
+  expect(sh(["run", "//x:y.dev"])).toBe("run //x:y.dev");
+});
+
+test("--log --wait stops at any job's end line: a judged log's `# exit N`, quiet.sh's last line", async () => {
+  const f = join(dir, "job.log");
+  writeFileSync(f, "error: Rattle is at x, and docs/TOOLCHAIN.md pins y\n# exit 1\n");
+  expect((await call(["difftest", "--log", f, "--wait", "--timeout", "1"]))[0]).toBe(1);
+  writeFileSync(f, "1 agree, 0 differ\nquiet: exit 0 in 3 s, kept 1 of 9 lines\n");
+  expect(await call(["julia_tests", "--log", f, "--wait", "--timeout", "1"])).toEqual([0, ""]);
 });

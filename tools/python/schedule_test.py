@@ -469,6 +469,18 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn("#99 isn't in the project (schedule.py add 99)", str(e.exception))
         self.assertEqual(fake.whole_reads, 0)
 
+    def test_claim_defaults_come_from_the_worktree(self):
+        cur = lambda: "crutcher/a469d9/restack"
+        self.assertEqual(schedule.claim_defaults(None, None, {}, cur), ("crutcher/a469d9", "crutcher/a469d9/restack"))
+        self.assertEqual(schedule.claim_defaults(None, None, {"VERNE_AGENT": "a469d9/tool-1"}, cur),
+                         ("a469d9/tool-1", "crutcher/a469d9/restack"))
+        self.assertEqual(schedule.claim_defaults("x", "b", {}, cur), ("x", "b"))
+        for branch in ("main", ""):
+            with self.assertRaisesRegex(ValueError, "make the layer's branch first"):
+                schedule.claim_defaults(None, None, {}, lambda: branch)
+        with self.assertRaisesRegex(ValueError, "no --agent"):
+            schedule.claim_defaults(None, None, {}, lambda: "feature")
+
     def test_claim_reads_its_issue_alone(self):
         fake, proj = self.use([(n, 10 * n, "OPEN", {"status": "Ready"}) for n in range(1, 8)], statuses=FakeProject.QUEUE)
         wait, schedule.CLAIM_WAIT = schedule.CLAIM_WAIT, 0
