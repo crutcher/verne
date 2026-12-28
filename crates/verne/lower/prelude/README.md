@@ -15,6 +15,22 @@ function indexed_iterate(I, i)
     ...
 ```
 
+**Base's submodules (#3152).** `Sys/*.jl` run in `Base.Sys`, after Base's files, as rc1's `Base.jl:149` runs
+`osinfo.jl` there (`Core.eval(Sys, :(include("osinfo.jl")))`). Their text starts at `SYS_FROM` in the
+prelude's (`prelude_text.rt`); `base_source::run_prelude` runs every top-level statement from there on in
+`Base.Sys` (its code `Sys`'s, its sites Base's source's), once Base's submodules are made
+(`eval::modules::sys_modules`). Their foreign calls go to the reference platform's binding
+(`platform::Reference`, ADR 0010): `const KERNEL = ccall(:jl_get_UNAME, Any, ())::Symbol` is `:Linux`, as
+rc1 builds it on the reference platform. No host stand-in answers them.
+
+**Expanded blocks.** Where rc1's text is an `@eval` loop that Verne can't run yet (M12: #1447, #1448), a
+block may give its expansion on the reference platform under an `expanded` pin,
+`#@ base/osinfo.jl:171-171 expanded`: each line `NAME() = VALUE`, the method rc1's loop defines, its value
+computed at build time (`isunix() = true`). `prelude.ts --check` asks the reference Julia that the module's
+`NAME()` is `VALUE` and that its method of no arguments is defined at a line in the pin's range, so the value
+is the reference's, recorded, not written by hand. Such a block goes away when Verne runs rc1's loop.
+`osinfo.jl`'s ten predicates of no arguments are the only ones (#3152's decision comment).
+
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
   `share/julia/base/` (a static presubmit step, where the reference Julia is installed).
@@ -26,7 +42,7 @@ function indexed_iterate(I, i)
   file's pins must name one rc1 file;
   `generated.ts --check` fails while it is stale.
 
-**How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_base`: each
+**How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_prelude` (Base's files by `run_base`, then `Sys/`'s, above): each
 statement expanded as Base's, a definition of Base's function renamed `Base.f`, run in Base so its code's
 globals are Base's and a name it binds is Base's own, Base sealed after it (lower's README, "Base's own
 source"). It is program code that eval runs: no
@@ -74,3 +90,4 @@ until Verne runs that text.
 | `isnothing(x)` | `base/some.jl:67` | an export Verne didn't hold (R2500), now Base's own binding, which Main sees: rc1's only method |
 | `module Checked`'s body: `checked_add`, `checked_sub`, `checked_mul` (with their promotion and multi-argument methods), `checked_neg`, `checked_abs`, `checked_div`, `checked_rem`, `checked_fld`, `checked_mod`, `checked_cld`, `checked_pow`, `checked_length`, `add_with_overflow`, `sub_with_overflow`, `mul_with_overflow`, the helpers `SignedInt`, `UnsignedInt`, `throw_overflowerr_negation`, `throw_overflowerr_binaryop`, `checked_power_by_squaring` | `base/checked.jl:26-33`, `:37`, `:39-40`, `:75-79`, `:92-101`, `:108-114`, `:123-149`, `:156-159`, `:168-173`, `:180-183`, `:200-215`, `:218-222`, `:232-252`, `:261`, `:270`, `:279`, `:288`, `:297`, `:306-310`, `:318` | `Base.checked_add` and kin, and `import Base: checked_add` (#2354), on the overflow-checking intrinsics `Core.Intrinsics.checked_sadd_int` and kin, eval's primitives (#2065). Conformance `run/base_checked.jl`. Bound in Base itself, not in a module `Base.Checked` (Verne holds no module of Base's): `Base.Checked` is refused. Left out: the `module`, `export` and `import` lines; `brokenSignedIntMul` and its `if` (`:54-61`), and the two `if` blocks that are false on a 64-bit machine (`:185-198`); of the two `if Int128 <: …` blocks, true there, their methods alone. Still refused where they need what Verne lacks: an overflow's `OverflowError` (`LazyString`), `checked_abs` of a signed integer (`ifelse`), `Int128`/`UInt128` products (`*%`), `checked_pow` (keywords), and a call that dispatch must choose between `checked_add(x::T, y::T) where T<:Integer` and `checked_add(x::Integer, y::Integer)` |
 | `checked_abs` … `mul_with_overflow` and `checked_pow` of a `BigInt` | `base/gmp.jl:854-866`, `:869-871` | rc1's methods for `BigInt`, so that a `BigInt` never meets `checked.jl`'s generic fallbacks, which would answer otherwise |
+| `Base.Sys`: `const ARCH` (`base/sysinfo.jl:92`, by the reference binding's `jl_get_ARCH`); `export KERNEL, …`, `const KERNEL`, `isunix(os::Symbol)`, `islinux`, `isbsd`, `isfreebsd`, `isopenbsd`, `isnetbsd`, `isdragonfly`, `iswindows`, `isapple`, `isjsvm` of a `Symbol`; and each predicate of no arguments, expanded | `base/osinfo.jl:4-15`, `:22`, `:29-43`, `:51`, `:64`, `:78`, `:92`, `:106`, `:120`, `:128`, `:136`, `:147`; `:171` expanded | `Sys.iswindows()`, `Sys.isapple()`, `Sys.KERNEL`, … (#3152): the jll packages' first statements, R4119 before. `KERNEL` by the reference binding's `jl_get_UNAME`. A call of one no method applies to is refused (R1583): rc1's has BinaryPlatforms' methods too. `detectwsl` (it reads files) isn't here. Conformance `run/base_sys_predicates.jl`, `unsupported/base_sys_no_method.jl` |
