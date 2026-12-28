@@ -210,7 +210,9 @@ partitions need the ranges, and the messages print world numbers.
   - the unique most specific one is chosen, the later `min` winning between type-equal signatures;
   - no candidate, or no unique best, raises `MethodError` with `w`.
 - **A global read in `w`** uses the partition that covers `w`. A guard raises `UndefVarError` with
-  `w`.
+  `w`. Verne reads Main's globals so (`find_at`, #2877): the machine at its frame's version, `reval`
+  at its state's, through `EvalIr.read_global`. The tree evaluator `eval` holds only plain globals,
+  one cell in every version.
 - **A backdated const read from an older world:** verne refuses it (#5), not warns. It is the
   case upstream says will become an error, and a refusal is never a wrong answer.
 - **A dispatch cache** (#352) is keyed by world, or by a validity range, as `_gf_invoke_lookup`'s
