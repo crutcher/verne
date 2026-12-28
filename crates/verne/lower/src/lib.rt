@@ -6890,15 +6890,18 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     match rest.pop() {
         Some(m) => {
+            if let Some(t) = macro_name_of(&m) {
+                let a = atomic_kind(&t);
+                if a != 0 {
+                    return atomics_of(n, hd, a, m, rest);
+                }
+            }
             let kind = match macro_name_of(&m) {
-                Some(t) => if same(&t, b"@ccall") { 5 } else if same(&t, b"@atomic") { 6 } else { kind_of(&m, &t, &rest) },
+                Some(t) => if same(&t, b"@ccall") { 5 } else { kind_of(&m, &t, &rest) },
                 None => 0,
             };
             if kind == 5 {
                 return ccall_macro_of(n, rest);
-            }
-            if kind == 6 {
-                return atomic_of(n, hd, m, rest);
             }
             if kind == 1 {
                 return Core::Lit(Lit::Nothing);
@@ -6939,14 +6942,14 @@ fn atomic_get(n: u64, o: Core, a: &Expr, r: &Expr) -> Option<Core>
     }
 }
 
-/// `@atomic`'s setter of `a.x = v`, `x`'s name quoted (`ds.atomic_set_at`, #3307): `setproperty!(a, :x, v, o)`.
-fn atomic_set_at(n: u64, o: Core, a: &Expr, r: &Expr, v: &Expr) -> Option<Core>
-    ensures { result ≡ ds.atomic_set_at (ds.dsg n) o a.now r.now v.now }
+/// `@atomic`'s setter `f` of `a.x = v`, `x`'s name quoted (`ds.atomic_set_at`, #3307): `f(a, :x, v, o)`.
+fn atomic_set_at(f: &[u8], n: u64, o: Core, a: &Expr, r: &Expr, v: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_set_at f.now (ds.dsg n) o a.now r.now v.now }
 {
     match r {
         Expr::Quoted(q) => match &**q {
             Expr::Sym(x, _) => {
-                let set = app(Core::Head(Head::Call), Core::TopRef(b"setproperty!".to_vec()));
+                let set = app(Core::Head(Head::Call), Core::TopRef(f.to_vec()));
                 let target = app(app(set, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec()));
                 Some(app(app(target, dsg(n, ast::copy_expr(v))), o))
             }
@@ -6956,15 +6959,15 @@ fn atomic_set_at(n: u64, o: Core, a: &Expr, r: &Expr, v: &Expr) -> Option<Core>
     }
 }
 
-/// `@atomic`'s setter of `l = v` when `l` is a field (`ds.atomic_set`, #3307).
-fn atomic_set(n: u64, o: Core, l: &Expr, v: &Expr) -> Option<Core>
-    ensures { result ≡ ds.atomic_set (ds.dsg n) o l.now v.now }
+/// `@atomic`'s setter `f` of `l = v` when `l` is a field (`ds.atomic_set`, #3307).
+fn atomic_set(f: &[u8], n: u64, o: Core, l: &Expr, v: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_set f.now (ds.dsg n) o l.now v.now }
 {
     if let Expr::App(p) = l {
         if let Expr::App(q) = &p.0 {
             if let Expr::Head(g, _) = &q.0 {
                 if same_head(*g, Head::Token(TokenKind::Dot)) {
-                    return atomic_set_at(n, o, &q.1, &p.1, v);
+                    return atomic_set_at(f, n, o, &q.1, &p.1, v);
                 }
                 return None;
             }
@@ -6984,7 +6987,7 @@ fn atomic_access(n: u64, o: Core, e: &Expr) -> Option<Core>
                     return atomic_get(n, o, &q.1, &p.1);
                 }
                 if same_head(*h, Head::Token(TokenKind::Eq)) {
-                    return atomic_set(n, o, &q.1, &p.1);
+                    return atomic_set(b"setproperty!", n, o, &q.1, &p.1);
                 }
                 return None;
             }
@@ -7019,6 +7022,145 @@ fn atomic_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
             rest.push(m);
             generic_from(n, Core::Head(hd), rest)
         }
+    }
+}
+
+/// `@atomicswap`'s `a.x = v` under order `o` (`ds.swap_access`, #3307): `swapproperty!(a, :x, v, o)`, or none.
+fn swap_access(n: u64, o: Core, e: &Expr) -> Option<Core>
+    ensures { result ≡ ds.swap_access (ds.dsg n) o e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Eq)) {
+                    return atomic_set(b"swapproperty!", n, o, &q.1, &p.1);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicswap`'s call, named `m`, its arguments after the name given the latest first (`ds.swap_of`,
+/// #3307): the swap, under `:sequentially_consistent` or the order written first; else the macro call kept.
+fn swap_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.swap_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 1 {
+        swap_access(n, seq_cst(), &rev[0])
+    } else if rev.len() == 2 {
+        swap_access(n, dsg(n, ast::copy_expr(&rev[1])), &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// `@atomicreplace`'s `a.x`, `x`'s name quoted, and `e => v` under the orders `so` and `fo`
+/// (`ds.replace_at`, #3307): `replaceproperty!(a, :x, e, v, so, fo)`, or none.
+fn replace_at(n: u64, so: Core, fo: Core, a: &Expr, r: &Expr, pr: &Expr) -> Option<Core>
+    ensures { result ≡ ds.replace_at (ds.dsg n) so fo a.now r.now pr.now }
+{
+    if let Expr::Quoted(q) = r {
+        if let Expr::Sym(x, _) = &**q {
+            if let Expr::App(p1) = pr {
+                if let Expr::App(p2) = &p1.0 {
+                    if let Expr::App(p3) = &p2.0 {
+                        if let Expr::Head(g, _) = &p3.0 {
+                            if let Expr::Sym(o, _) = &p3.1 {
+                                if same_head(*g, Head::Call) & same(o, b"=>") {
+                                    let f = app(Core::Head(Head::Call), Core::TopRef(b"replaceproperty!".to_vec()));
+                                    let target = app(app(f, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec()));
+                                    let ev = app(app(target, dsg(n, ast::copy_expr(&p2.1))), dsg(n, ast::copy_expr(&p1.1)));
+                                    return Some(app(app(ev, so), fo));
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicreplace`'s field `e` and pair `pr` under the orders `so` and `fo` (`ds.replace_access`, #3307).
+fn replace_access(n: u64, so: Core, fo: Core, e: &Expr, pr: &Expr) -> Option<Core>
+    ensures { result ≡ ds.replace_access (ds.dsg n) so fo e.now pr.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Dot)) {
+                    return replace_at(n, so, fo, &q.1, &p.1, pr);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicreplace`'s call, named `m`, its arguments after the name given the latest first
+/// (`ds.replace_of`, #3307): the field and the pair, after no order, one (evaluated twice) or two; else the
+/// macro call kept.
+fn replace_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.replace_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 2 {
+        replace_access(n, seq_cst(), seq_cst(), &rev[1], &rev[0])
+    } else if rev.len() == 3 {
+        replace_access(n, dsg(n, ast::copy_expr(&rev[2])), dsg(n, ast::copy_expr(&rev[2])), &rev[1], &rev[0])
+    } else if rev.len() == 4 {
+        replace_access(n, dsg(n, ast::copy_expr(&rev[3])), dsg(n, ast::copy_expr(&rev[2])), &rev[1], &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// The atomic macros' kinds (`ds.atomic_kind`, #3307): 6 `@atomic`, 7 `@atomicswap`, 8 `@atomicreplace`, 0
+/// another name.
+fn atomic_kind(t: &[u8]) -> u64
+    ensures { result ≡ ds.atomic_kind t.now }
+{
+    if same(t, b"@atomic") {
+        6
+    } else if same(t, b"@atomicswap") {
+        7
+    } else if same(t, b"@atomicreplace") {
+        8
+    } else {
+        0
+    }
+}
+
+/// An atomic macro's call by its kind `k` (`ds.atomics_of`, #3307).
+fn atomics_of(n: u64, hd: Head, k: u64, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.atomics_of (ds.dsg n) hd k (m ∷ reverse rev) (reverse rev) }
+{
+    if k == 6 {
+        atomic_of(n, hd, m, rev)
+    } else if k == 7 {
+        swap_of(n, hd, m, rev)
+    } else {
+        replace_of(n, hd, m, rev)
     }
 }
 
