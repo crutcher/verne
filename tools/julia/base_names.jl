@@ -19,6 +19,14 @@ core = sort!(String[string(n) for n in names(Core)]; by = codeunits)
 # exported name is one, where `names` also gives those that are public (`Base.Event`).
 is_type(m, n) = Base.isexported(m, n) && isdefined(m, n) && getglobal(m, n) isa Type
 types = sort!(unique!(String[string(n) for m in (Base, Core) for n in names(m) if is_type(m, n)]); by = codeunits)
+# The names of Base's own generic functions that Base exports (#3247): a program may add a method to one Verne
+# holds no value for, which makes Base's function. Not a builtin (`Core.Builtin`), not a type, not Core's.
+function is_func(n)
+    Base.isexported(Base, n) && isdefined(Base, n) || return false
+    v = getglobal(Base, n)
+    v isa Function && !(v isa Core.Builtin) && !(v isa Type) && parentmodule(v) === Base
+end
+funcs = sort!(String[string(n) for n in names(Base) if is_func(n)]; by = codeunits)
 
 # The table as two arrays of integers, which specs can name (`types` holds arrays of up to 10000 known
 # integers): each name's length, and the names' bytes run together.
@@ -42,6 +50,9 @@ const TYPE_BYTES = reduce(vcat, [collect(codeunits(n)) for n in types])
 const SHARED_LENS = [ncodeunits(n) for n in shared]
 const SHARED_BYTES = reduce(vcat, [collect(codeunits(n)) for n in shared])
 length(SHARED_BYTES) <= 10000 || error("$(length(SHARED_BYTES)) bytes: split SHARED_BYTES")
+const FUNC_LENS = [ncodeunits(n) for n in funcs]
+const FUNC_BYTES = reduce(vcat, [collect(codeunits(n)) for n in funcs])
+length(FUNC_BYTES) <= 10000 || error("$(length(FUNC_BYTES)) bytes: split FUNC_BYTES")
 
 function numbers(io, xs)
     for (i, v) in enumerate(xs)
@@ -110,6 +121,13 @@ pub fn is_sub_shared(n: &[u8]) -> bool
 {
     in_flat(n, &SHARED_LENS, &SHARED_BYTES)
 }
+
+/// Whether Base exports `n` as one of its own generic functions (#3247).
+pub fn is_func_export(n: &[u8]) -> bool
+    ensures { result ≡ spec.is_func_export n.now }
+{
+    in_flat(n, &FUNC_LENS, &FUNC_BYTES)
+}
 """)
 print(code, "/// Each name's length.\npub const LENS: [u8; $(length(LENS))] = [")
 numbers(code, LENS)
@@ -134,6 +152,12 @@ numbers(code, SHARED_LENS)
 println(code, "];\n")
 print(code, "/// The names Base's submodules share with Base: their bytes, run together.\npub const SHARED_BYTES: [u8; $(length(SHARED_BYTES))] = [")
 numbers(code, SHARED_BYTES)
+println(code, "];\n")
+print(code, "/// Base's exported generic functions' names' lengths.\npub const FUNC_LENS: [u8; $(length(FUNC_LENS))] = [")
+numbers(code, FUNC_LENS)
+println(code, "];\n")
+print(code, "/// Base's exported generic functions' names' bytes, run together.\npub const FUNC_BYTES: [u8; $(length(FUNC_BYTES))] = [")
+numbers(code, FUNC_BYTES)
 println(code, "];")
 
 spec = """
@@ -149,7 +173,7 @@ from RattleGenerated.Prelude use take, drop, length, leb
 from Prim.Native.Nat use ℕ
 from Rattle.lexer.specs.Lex use same
 from Rattle.eval.types use base_names-LENS, base_names-BYTES, base_names-CORE_LENS, base_names-CORE_BYTES,
-    base_names-TYPE_LENS, base_names-TYPE_BYTES, base_names-SHARED_LENS, base_names-SHARED_BYTES
+    base_names-TYPE_LENS, base_names-TYPE_BYTES, base_names-FUNC_LENS, base_names-FUNC_BYTES, base_names-SHARED_LENS, base_names-SHARED_BYTES
 
 -- Whether a name is one of those whose lengths are `ks`, run together in `bs`; a length past the bytes
 -- ends the search.
@@ -173,8 +197,12 @@ is_type_export n = in_flat n base_names-TYPE_LENS base_names-TYPE_BYTES
 -- exports it, and no such submodule lacks it or binds it to anything else.
 unfoldable pub is_sub_shared : List ℕ → Bool
 is_sub_shared n = in_flat n base_names-SHARED_LENS base_names-SHARED_BYTES
+
+-- Whether Base exports a name as one of its own generic functions (#3247).
+unfoldable pub is_func_export : List ℕ → Bool
+is_func_export n = in_flat n base_names-FUNC_LENS base_names-FUNC_BYTES
 """
 
 write(joinpath(ROOT, crate_path("eval"), "src", "base_names.rt"), take!(code))
 write(joinpath(ROOT, crate_path("eval"), "specs", "BaseNames.antt"), spec)
-println("$(length(exported)) names, $(length(BYTES)) bytes; $(length(shared)) shared by $(length(subs)) submodules")
+println("$(length(exported)) names, $(length(BYTES)) bytes; $(length(funcs)) functions, $(length(FUNC_BYTES)) bytes; $(length(shared)) shared by $(length(subs)) submodules")
