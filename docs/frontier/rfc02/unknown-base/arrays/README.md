@@ -1,0 +1,192 @@
+# The definition of Julia on a vector of unknown length
+
+**What was found:** [the definition of Julia](../../definition) can run a function of `Base` on a `Vector{Int64}` when nobody knows its length or its words, with its own step unchanged.
+A theorem here gives, for every length and all contents, how the call ends and the whole heap afterwards. How many functions have one:
+
+| | Proved | |
+|---|---|---|
+| [**20 functions that the scripts had never seen**](#twenty-that-the-scripts-had-never-seen) | **3 of 20** | the scripts were frozen first, and then run once. One of the three they knew before |
+| [20 functions drawn by lot](#the-twenty-of-the-first-draw) | 10 of 20 | the scripts were developed on these 20 |
+| [12 functions with one loop over the vector](#loops), drawn by lot | 8 of 12 | the script was developed on these 12 |
+
+Outside the draws, seven more calls have a theorem, `fill!(A, x)`, and `any(p, A)` for three predicates `p`.
+
+**Read this first:**
+
+- **Only the first line is a blind test.** For the other two the rule was committed before the draw was made, but the scripts that write proofs were then developed on what had been drawn.
+- **Loops go through one induction**, [Fold.antt](src/Fold.antt), and a script finds what is alive at the start of a turn. It proves `findmin`, too, for which an earlier version needed 241 lines by hand. What it knows is a small grammar: a sum, a winner with its index, and a search that stops early.
+- **`sum`, `extrema` and `mapreduce` fail**, because Julia changes the algorithm from length 16 on. A theorem for all lengths needs both.
+- **`zero(A)` has two limits:** its theorem is for length at least one, and for at most 2^63 / 9 words, about 10^18. In both other cases the definition does something that Julia doesn't. [Below](#two-limits-of-zero) is what.
+- **Empty vectors:** the definition gives each empty array a storage of its own, where Julia has one for each element type (crutcher/verne#3238). [Below](#empty-vectors) is what it means for each statement.
+
+## The idea
+
+A vector here is three things: a header, a length `n`, and a function from positions to words. Its storage has exactly `n` cells, starts at its first one, and nothing else refers to it.
+
+Julia tests an index before it reads: is `i - 1`, as an unsigned number, less than `n`? There the run is split, as in [unknown-base](../README.md). On the side where the answer is yes, **that answer is kept as a fact, and it pays for everything that follows**:
+the address is in range, the storage isn't empty, and the cell holds the word `a (i - 1)`. This is `Access.address`, `read_at` and `written`, proved once. When Julia tests the same index a second time, as `get` does, that costs no second split.
+
+For a loop, the state at its start is described by what is still alive there, for example the array and the current pair. Everything else in the frame is left open, whatever the last turn wrote there. One turn has to lead back to such a state, and then induction does the rest.
+For a loop that writes, the state also names the heap: after `k` turns the first `k` words are the new ones, and the others are as they were ([Paint.antt](src/Paint.antt)).
+
+## Twenty that the scripts had never seen
+
+[The rule](frozen/DRAW.md) was committed first, with the scripts as they stood after the first draw. Then 20 functions were drawn that are in none of the older draws ([draw.tsv](frozen/draw.tsv)), and the scripts were run on them once, with nothing adapted.
+**They prove 3 of 20.** `last` they knew: it's one of the seven calls outside the draws. Without it they prove 2 of 19, and neither of those two reads a word of the vector.
+
+| Drawn | Result |
+|---|---|
+| 2 `ndims(A)` | **proved.** It never looks into the vector |
+| 4 `last(A)` | **proved**, and known before |
+| 14 `foldl(A, x)` | **proved.** The vector stands where the function belongs, and the number is what is folded over. A number is a collection of one element, so the answer is `x` |
+| 1 `count!(A, B)`, 7 `cmp(A, B)`, 8 `argmax(A)`, 9 `collect(A)`, 13 `keepat!(A, i)`, 18 `circshift(A, i)`, 19 `circshift!(A, i)` | not tried: a loop |
+| 3 `copy(A)`, 15 `insert!(A, i, x)` | not tried: new storage |
+| 12 `pop!(A)`, 17 `splice!(A, i)` | not tried: more than one address |
+| 6 `values(A)`, 10 `real(A)` | no proof written: the answer is the vector itself, and the script only knows answers that are numbers or Booleans |
+| 16 `push!(A)` | no proof written: the answer is too large to print within the limit |
+| 5 `findlast(A)` | AnTT refused the proof: the script split at the wrong test |
+| 11 `all(A)`, 20 `copyto!(A, i)` | AnTT refused the proof: the script guessed a wrong ending |
+
+`frozen/run.sh` does all of it again. The script that writes the proofs, [seek.ts](seek.ts), is unchanged since then, letter for letter. `Trace.antt`, which it reads the runs from, has one mark more, for a new storage; `zero` needs it.
+
+## The twenty of the first draw
+
+[DRAW.md](DRAW.md) has the rule, and [draw.tsv](draw.tsv) the draw. The hat holds 96 exported functions of nine source files on arrays, with one ticket each. The "old lots" there are [blind-20](../../unknown-inputs/blind-20) and [next-method](../../unknown-inputs/next-method). `A` is a `Vector{Int64}`, `i` and `x` are `Int64`.
+
+| Drawn | Lines for it alone | Result, for every length, all words and every `i` and `x` |
+|---|---:|---|
+| 1 `prevind(A, i)`, 2 `sizeof(A)`, 13 `reverseind(A, i)`, 18 `lastindex(A)` | 0 | **proved.** They never look into the vector |
+| 3 `setindex!(A, x)` | 8 | **proved.** There is no index: it writes if the length is one, and throws a `BoundsError` otherwise |
+| 6 `zero(A)` | 70 | **proved**, for one word and up to 2^63 / 9: allocation, and [a loop that writes](#loops-that-write) |
+| 8 `get(A, i, x)` | 0 | **proved**, with two uses of one test |
+| 11 `findmin(A)` | 0 | **proved** by [the script for loops](#loops): the least word and its index, the first one of equal ones, and an `ArgumentError` on an empty vector |
+| 14 `findnext(A, i)`, 20 `findfirst(A)` | 0 | **proved.** They look for a `true`, so on integers they give `nothing` past the end and a `TypeError` at the first word they read; `findnext` also a `BoundsError` |
+| 4 `sizehint!(A, i)` | | no: new storage, and copying |
+| 5 `popat!(A, i)` | | no: several addresses, and words are moved |
+| 7 `A * i` | | no: a loop writes a new vector |
+| 9 `setdiff(A, i)`, 10 `unique(A)` | | no: a loop with a hash table |
+| 12 `minimum!(A, B)` | | no: loops over dimensions |
+| 15 `setdiff!(A)`, 17 `intersect!(A)` | | no: two loops that filter |
+| 16 `prod(A)`, 19 `extrema(A)` | | no: a loop that reduces, and [another algorithm from length 16 on](#loops) |
+
+For the ten without a theorem nobody has tried a proof by hand. `survey.jl` runs each on five known vectors, and a loop, an allocation or more than one address sends it out of the reach of [seek.ts](seek.ts), which writes the proofs without a loop.
+
+**Outside the draw:** `first`, `last`, `isempty`, `A[i]`, `A[i] = x`, `any(A)`, and whether two vectors have the same length, all written by the script.
+**`any(p, A)`** for `iszero`, `isone` and `isnegative`: true if one of the words passes, and the heap is as before. One invariant and one induction, by hand ([Orbit.antt](src/Orbit.antt), [Scan.antt](src/Scan.antt)), serve all three; a script finds the test and its place from three known words.
+An empty vector takes at most 145 moves. Otherwise it's 284 and 126 more for each further word, and for `isnegative` 272 and 114.
+
+## Loops
+
+[The rule](folds/DRAW.md) of a second draw takes functions that only read one vector, give a scalar, and at lengths 5 and 8 go over the vector in one loop. 27 qualify, and 12 were drawn ([draw.tsv](folds/draw.tsv)).
+
+| Drawn | Result, for every length below 2^63 and all words |
+|---|---|
+| 1 `argmax(A)`, 7 `findmax(A)` | **proved.** The first one of equal words wins. An `ArgumentError` on an empty vector |
+| 3 `foldl(+, A)` | **proved.** The sum, modulo 2^64 |
+| 5 `foreach(iszero, A)` | **proved.** It gives `nothing` |
+| 9 `∉(iszero, A)` | **proved.** It asks whether the function `iszero` is an element: always `true` |
+| 10 `iszero(A)`, 11 `all(iszero, A)`, 12 `any(iszero, A)` | **proved**, with the turn at which they stop |
+| 2 `foldr(+, A)` | no: it goes backwards, and the script doesn't know that |
+| 4 `extrema(A)`, 6 `sum(A)`, 8 `mapreduce(identity, +, A)` | no: **below length 16 Julia uses one loop, and from 16 on another algorithm** (`_mapreduce` in `base/reduce.jl`). The script notices that the loop isn't there at length 17, and stops |
+
+- **Developed on this draw.** The grammar of what a loop can do was written while looking at these 12, so 8 of 12 says nothing about others. No function has a line of its own, but the sum, for example, has one use only. The eight have four loop bodies between them.
+- **How:** [live.jl](folds/live.jl) finds which cells of the frame can still be read after the start of a turn. [synth.jl](folds/synth.jl) runs the call at lengths 1, 2, 3 and 5 and matches each of them with a constant, a position, or a sum or winner so far. [generate.ts](folds/generate.ts) writes the proof of one turn.
+  AnTT checks it from an arbitrary earlier state, and `Fold.walk` does the induction. None of the three scripts is trusted.
+- **`findmin`** goes the same way, as a 13th function. For that it needs no line of its own.
+- **On an empty vector** the ending and the objects made on the way are copied from a run, and AnTT computes that run again.
+
+### Loops that write
+
+`fill!(A, x)` and `zero(A)` share one loop, in which the word `x` or 0 is written to one cell after the other. The induction is `Fold.walk` again, with the heap at the end as what has to come out. The proof of one turn is a template written by hand for these two, [write.ts](folds/write.ts).
+About 25 of its lines are for `zero` alone: the new storage and the test of its size. [Zero.antt](src/Zero.antt) then says the result without the loop: a new header, and a new storage of `n` zeros.
+
+### Two limits of `zero`
+
+- **At length zero** the definition makes a new empty storage, and Julia takes the one that all empty vectors of the type share. `Zero.of_nothing` says only how the call ends.
+- **Above 2^63 / 9 words** the definition throws an `ArgumentError`. Julia 1.14.0-rc1 throws an `OutOfMemoryError` up to 2^60 − 1 words, and doesn't even make a vector of 2^60. So no call `zero(A)` in Julia ends with that `ArgumentError`, and the theorem doesn't count it as an answer.
+
+Both are on crutcher/verne#3238.
+
+## What is proved
+
+`correct` in `Case1`, `Case2` and so on, in `Fold1` to `Fold13` and `Sweep1`, which the scripts write, and in `Zero` and `Any1` to `Any3`: after a stated number of moves the definition's run has this ending and this heap. The predicted answer has no step of the machine in it.
+
+**Each ending that a theorem gives is one that Julia has.** It comes with its condition on the length, the index and the words, and in the comparison below each occurs in Julia, for the same input.
+One side can't be taken: the script lists a `BoundsError` for `findfirst(A)`, and [Never.antt](src/Never.antt) proves that it doesn't happen.
+
+- **What a caller sees** ([Observe.antt](src/Observe.antt)): after `A[i] = x` in range, the caller's `A` has `x` at `i`. `zero(A)` gives a new vector, and with at least one element also a new storage.
+- **Two heaps that a program can't tell apart** ([Roots.antt](src/Roots.antt)): all paths from the roots show the same labels and agree on what is shared, exactly if the reachable parts correspond. Objects with other names are no difference, and garbage isn't seen. This covers words, structs, references and offsets into a storage; other values are compared as they are.
+- **Why the ending alone isn't enough** ([Digits.antt](src/Digits.antt)): `digits(7)` and `digits(37)` end with the same reference. The heap has one cell for the first and a 3 in the second cell for the other.
+
+No holes and no axioms. AnTT's own natural numbers, characters and strings are used.
+
+**Only compared:** what all 29 theorems answer, the ten of the first draw, the eight of the second and the eleven outside, with Julia 1.14.0-rc1, at lengths 0, 1, 2, 8 and 17: 1,171 calls. That is one vector of length 0 and three of each other length, with equal words and the least and greatest `Int64` among them, and up to eight indices.
+Compared are the value, or the type of the exception with its index or value; whether a returned vector is the caller's and shares its storage; and the caller's vector afterwards. The message of an exception isn't compared.
+
+## Empty vectors
+
+In Julia `Int64[].ref.mem === Int64[].ref.mem` is true, and in the definition it's false (crutcher/verne#3238). Which statements does that touch?
+
+| Statement | At length zero |
+|---|---|
+| `Sweep2.correct` and `Zero.correct`, the heap after `zero(A)`; `Observe.new_memory` | **Would hold for the definition and not for Julia.** All are stated for length at least one only |
+| `Zero.of_nothing`, `Observe.new_vector`, `empty_header`, `empty_length`, `empty_input` | The same in both: `zero` of an empty vector is another vector, and both have length zero. Nothing is said about the storage |
+| `Observe` on `A[i] = x`; `setindex!(A, x)` where it writes | The index is in range, so there is a word |
+| `Fold1.correct`, the heap after `argmax(A)` | **At every length, the definition has one object more than Julia.** While it handles keyword arguments, `argmax` makes an empty `Vector{Symbol}` and drops it. The theorem counts a new storage for it; in Julia that storage is the shared one. Neither the answer nor `A` refers to it |
+| `Digits` | 7 and 37 have one and two digits. No empty vector |
+| The other nine of the ten, the eight loops of the second draw, the seven more calls, `fill!` and `any` | **The start differs, not the answer.** An empty input has a storage of its own here. In Julia it shares it with all empty vectors. None of these functions asks which storage it is, and at length zero each leaves the caller's vector as it was |
+
+`trials.jl` also asks Julia whether `zero` of an empty vector still shares its storage, and stops if that changes.
+
+## What the theorems don't say
+
+- They are about the definition, not about Julia. That the images hold what Julia has is trusted. An image is fixed: nothing is said about methods that are added later.
+- **The input is a plain, fresh vector.** Not one with spare room, not one that starts inside a larger storage, as after `popfirst!`, and not one whose storage something else refers to. For two vectors, the storages are apart.
+- Only `Int64` as element type, and one thread.
+- They hold for every length below 2^63, but a real vector is much shorter.
+- The number of moves is a bound for the definition. It says nothing about speed.
+
+**Tried, to see it refused** (`--mistakes`): a test `i < n` in place of `i - 1 < n` in `get`; the later one of two equal words in `findmin`, and in `argmax`; a loop that leaves out the last word; and for `any` an invariant that leaves the words of `A` open. There AnTT still accepts the ending, and refuses the heap.
+By hand, three wrong answers in the comparison with Julia: another index from `findmin`, a shared storage from `zero`, and another index in a `BoundsError`.
+
+## Run it
+
+On x86-64 Linux with [the toolchain](../../../../TOOLCHAIN.md) and `bun`; no Bazel and no download. With four cores it takes three minutes, and more than ten on a busy machine; the blind test takes two.
+
+```sh
+export RATTLE=$HOME/src/rattle                    # Rattle's checkout
+export ANTT=$RATTLE/antt/target/release/antt      # its proof checker
+export JULIA=$HOME/julia-1.14.0-rc1/bin/julia
+docs/frontier/rfc02/unknown-base/arrays/run.sh --mistakes
+docs/frontier/rfc02/unknown-base/arrays/frozen/run.sh        # the blind test
+```
+
+It makes both draws again and compares them with those kept here, writes five images and the comparisons with Julia side by side, lets the scripts write their proofs, and checks all with an empty cache, the definition included: 6,430 declarations in 61 modules.
+All of it goes into a new folder under `$WORK`, or where `mktemp` puts it. `--keep` leaves it there; then `openbase/src/Case8.antt` is a good one to read, and for a loop `Fold3.antt`. `--warm` uses AnTT's cache.
+
+## The files
+
+| File | What it has |
+|---|---|
+| [Vector.antt](src/Vector.antt), [Access.antt](src/Access.antt) | the unknown vector, and what a passed test of an index pays for |
+| [Cuts.antt](src/Cuts.antt), [Local.antt](src/Local.antt) | splits that keep the answer as a fact, for the result of a statement and for a local variable |
+| [Fold.antt](src/Fold.antt), [Bridge.antt](src/Bridge.antt), [Watch.antt](src/Watch.antt) | the induction for loops, the frame at the start of a turn, and the runs on known vectors that place it |
+| [Paint.antt](src/Paint.antt), [Commit.antt](src/Commit.antt), [Zero.antt](src/Zero.antt) | a storage that is filled word by word, one write of the definition, and `zero` |
+| [folds](folds) | the second draw, and the scripts that describe a loop and write its proof |
+| [frozen](frozen) | the blind test: its rule, its draw and its `run.sh` |
+| [Orbit.antt](src/Orbit.antt), [Scan.antt](src/Scan.antt) | `any(p, A)`: one turn, and all turns |
+| [Roots.antt](src/Roots.antt), [Observe.antt](src/Observe.antt), [Digits.antt](src/Digits.antt) | what a program can see of a heap |
+| [Trace.antt](src/Trace.antt), [seek.ts](seek.ts) | runs on known vectors, and the script that reads a proof off them. It knows the names of no function, but some of its cases were chosen for these twenty |
+| [ProbeLoop.antt](src/ProbeLoop.antt), [loops.ts](loops.ts) | the same for `any(p, A)` |
+| [Never.antt](src/Never.antt) | the side of `findfirst` that no input takes |
+| [Told.antt](src/Told.antt), [trials.jl](trials.jl) | the comparison with Julia |
+| [draw.jl](draw.jl), [survey.jl](survey.jl), [images.jl](images.jl), [Forget.antt](Forget.antt) | the first draw, its first look, the images, and a part of `--mistakes` |
+
+Nothing that a script writes is trusted: a wrong guess is refused by AnTT. The laws for a result of a statement are in [Save.antt](../src/Save.antt), and `run.sh` derives those for a local variable from the same text.
+
+## Next
+
+1. **Two algorithms, one theorem.** Split `sum`, `prod`, `extrema` and `mapreduce` on the length, at 16, and prove each range apart. Below 16 the loop is of a kind that is already there.
+2. **What the blind test missed for little:** an answer that is the vector itself (`values`, `real`), and a script that takes the ending on an empty vector from a run instead of guessing it. The script for loops does that already. Then freeze the scripts again, draw again, and count.
+3. **A loop that writes a new vector,** such as `A * i` and `copy(A)`. `zero` has the new storage, and `Fold.walk` the induction.
+4. **A vector that starts inside its storage**, or has spare room. `popat!` and `sizehint!` need it.
