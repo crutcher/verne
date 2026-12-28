@@ -31,7 +31,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #1450: the integers and floats of any size, `Base.GMP`'s and `Base.MPFR`'s.
     BigInt, BigFloat,
     # #2058: the type of `Core.CPU`, the address space in `Memory{T}`'s `GenericMemory{:not_atomic, T, Core.CPU}`.
-    Core.AddrSpace{Core}]
+    Core.AddrSpace{Core},
+    # #3023: the task, mutable, its 28 fields set by eval (`process::start_defs`), as `jl_init_types` makes it.
+    Task]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
