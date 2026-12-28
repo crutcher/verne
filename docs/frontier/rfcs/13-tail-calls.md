@@ -505,8 +505,8 @@ Epic **#1690**, milestone M10. One stacked PR per layer; each layer is blocked b
 | Layer | Issue | What | Also blocked by |
 |---|---|---|---|
 | 1 | #1691 | **The IR crate**, below eval: `XStmt` (`julia : Stmt`), `XCode`, `embed`, `erase`, `erase (embed c) ≡ c` | — |
-| 2 | #1692 | **Eval runs `XCode` beside `CodeInfo`.** `s_step_x` and the `XCode` roots of both evaluators, by delegation; `run_x (embed c) ≡ run c`; `Agree` over `XCode`. The `CodeInfo` evaluators still run everything. | — |
-| 3 | #1693 | **The switch-over.** `run_program` lowers, `embed`s and runs `XCode`; `Process.bodies` holds `XCode`; the old roots become `run_x ∘ embed`; the end-to-end theorem chains `lower-refines` and `embed`. Reflection keeps lowering's `CodeInfo`. | — |
+| 2 | #1692 | **Eval runs `XCode` beside `CodeInfo`.** `s_step_x` and the `XCode` roots of both evaluators, by delegation; `run_x (embed c) ≡ run c`; `Agree` over `XCode`. The `CodeInfo` evaluators still run everything. *As built:* after #2191's pivot (#2413) the evaluators run `XCode` natively, so the `XCode` roots became compatibility names for the native ones; #2414 removed them, with `run_x (embed c) ≡ run c`. | — |
+| 3 | #1693 | **The switch-over.** `run_program` lowers, `embed`s and runs `XCode`; `Process.bodies` holds `XCode`; the old roots become `run_x ∘ embed`; the end-to-end theorem chains `lower-refines` and `embed`. Reflection keeps lowering's `CodeInfo`. *As built* (#2191, #2413): the native roots run `XCode` under their old names; no `run_x ∘ embed` remains (#2414). | — |
 | 4 | #1695 | **The passes crate**, above eval: the `Refines` preorder; `tail_at` and `tail_at-sound` (`trivial-suffix`) | — |
 | 5 | #1696 | **The `tail_call` node**, which keeps its suffix and runs as `call`; the `mark_tails` pass; `mark_tails-sound`; `Refines` as equality | — |
 | 6 | #1697 | **Tail moves on the machine** under the runtime option; the record (last 5, and a count) per slot; `trace`; `tail-sim`, `trace-tail`, Clinger's bound | #1688 |
