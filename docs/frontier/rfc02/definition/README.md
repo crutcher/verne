@@ -13,7 +13,8 @@ directory, check the definition with the following command.
 nice -n 19 ./check.sh check --no-cache -j 1 --process-memory 3GiB src
 ```
 
-On 2026-12-27 it admitted 6,844 declarations in 60 modules, in 13 s. This also writes
+On 2026-12-28 it admitted 7,144 declarations in 75 modules. That
+run used the cache; one from nothing is still to come. This also writes
 `antt-project.json`, which other folders here need and git ignores.
 
 To run a few functions of your own and compare them with Julia, see
@@ -32,6 +33,56 @@ export and deprecation flags. These are inputs to the run. A directory
 does not supply the values of globals. Those still need ordinary bindings.
 The raw binding partition row still uses the older sparse export facts.
 It does not reconstruct every partition flag.
+
+## Files, and the lowerer
+
+A program that opens, reads, writes or examines a file asks the outside, and
+so does one that has the body of a generated method lowered. The task waits
+in a form of `Pending` (see [State](src/State.antt)), and the answer
+finishes that one operation. [Host](src/Host.antt) is a small outside for the
+comparisons: a clean folder in memory, and the answers of Julia's lowerer that
+the exporter recorded with the image. It isn't part of what Julia means. What
+it can't answer it refuses, and the run stops.
+
+A script can define a function with `@generated`. A call of it stops for now:
+the generator is JuliaLowering, and that needs a C function that isn't defined
+yet, `jl_compress_codelocs`. The generated functions of Base go through.
+
+Julia's `IOStream` has a buffer, and the definition doesn't have it yet. So
+the host gives a stream that writes the file for itself. Until it's closed,
+no other stream can open the file, nobody can remove it, and after the first
+write nobody can ask for its size: the run stops.
+
+A stream needs a number from 3 on. If a file doesn't open, the reason isn't
+defined. The time of a file has to be a whole number of seconds. The host's
+machine is its own: the user is root, the umask is 022, and the clock stands
+still. The comparisons give Julia the same umask. A program that prints a
+file's owner, inode, device or time says something else on each machine.
+
+## Regular expressions
+
+[PCRE](src/PCRE.antt) has the rows for PCRE2, and the modules `Regex…` the
+parser and the matcher. A pattern is a text with its options. It is parsed at
+each use, so an image needs no compiled code of PCRE2. The rest is Base's own
+code.
+
+Defined are literals, classes, `\d \w \s` and their negations, anchors,
+groups, names, alternatives, greedy, lazy and possessive repeats, lookahead,
+lookbehind of one fixed width, a condition on a named group, and the options
+`i m s x`, in a pattern too, and Julia's `a`. Everything else stops with its
+reason: backreferences, atomic groups, `\p`, `\Q`, octal numbers, POSIX
+classes, verbs, recursion, and the options with which `startswith` and an
+empty match in `eachmatch` search. So does a pattern that PCRE2 refuses, since
+its messages aren't defined, and a long search that PCRE2's stack of 1 MiB may
+not suffice for.
+
+One difference is on purpose, see [DECISIONS](DECISIONS.md):
+`occursin(r"a+(?:b)?+a", "aa")` is true here and false in Julia.
+
+The character tables are those of Unicode 17, as in Julia 1.14.0-rc1 and rc2.
+`bun tools/regex_tables.ts --check` compares them with their source, and
+`julia tools/regex_tables.jl` asks the running Julia about each character and
+each pair without case. Both release candidates give all the same answers.
 
 ## What an image leaves out
 
@@ -53,9 +104,11 @@ that a program asks for one of the other two.
   It cannot compute arbitrary overlaps or infer all bounds. It declines
   nontrivial lower bounds, including ones nested in parameters (F69).
 * [Matching](src/Matching.antt) handles the current world's query for all
-  calls of a fresh function with a single eligible method. A slice of an
-  older method table gives no guarantee that the next method is absent.
-  The row leaves ordering and ambiguity unanswered.
+  calls of a function that the program itself made. With one method the
+  signature can be any eligible one. With two to seven, all of them have to
+  be tuples of plain concrete types, and the newest comes first. A slice of
+  an older method table gives no guarantee that the next method is absent.
+  Any other order, and ambiguity, stop the run.
 
 * [Globals](src/Globals.antt) says what a name means, for everything that
   asks. [Loading](src/Loading.antt) loads files of parsed code, and has no
