@@ -24,9 +24,10 @@ inside itself, on the host's stack. Three things follow.
 ## The shapes
 
 ```
-Machine   = { frame, process, world }            the running activation; as before
+Machine   = { frame, process }                   the running activation; as before
+Frame     = { slots, values, statics, handlers, excs, at }   an activation's own; `at` its version handle (#2878)
 State     = { code, pc, fuel, m : Machine, callers }   it, its place in its code, its fuel, and who waits
-Suspended = { code, pc, fuel, frame, world, dest }     a caller: where it goes on, and with what
+Suspended = { code, pc, fuel, frame, dest }      a caller: where it goes on, and with what
 Dest      = to_ssa i | to_place target           where the callee's value goes in it
 Process   = { store, trace, current }         what the run has defined, its events, and the module it runs in (#2872)
 Store     = { globals, base_globals, modules, defs, version, bodies, heap, naming, space }   the binding store (#2868); version is world age (#2873)
@@ -35,6 +36,12 @@ Store     = { globals, base_globals, modules, defs, version, bodies, heap, namin
 `callers` is a list with the innermost caller last, as the code's `Vec` holds it. `code` is a number: 0
 is the run's own code, and `b + 1` is the program's method body `b`. The process isn't in a `Suspended`,
 because there is one process: a caller goes on with whatever its callee left in it.
+
+A frame holds only a version handle into the store (ADR 0010 case 0001, #2878): `at`, the store's
+version it runs in, a world in Julia's words. A run's first frame is at the store's newest version
+(`entry`), a callee's frame at its caller's (`entry_frame`), `latestworld` moves the running frame to the
+newest, and a catch moves it back to its handler's. Dispatch reads it (`frame_at`). A pop gives the caller
+its frame back, and so its version: a `Suspended` keeps no world of its own.
 
 ## A move
 
@@ -47,7 +54,7 @@ which sees only the running activation and answers with what to do next:
 | goes on, or jumps | the same callers, a new `pc`, one unit of fuel less |
 | calls a method | push: the caller is suspended at the statement after, with the fuel it has left, and the body starts in a new frame with that same fuel |
 | calls with `depth` callers waiting | the run ends with `StackOverflowError` |
-| returns, and a caller waits | pop: the caller's frame, world and fuel again, the value put at its `Dest` |
+| returns, and a caller waits | pop: the caller's frame (so its version) and fuel again, the value put at its `Dest` |
 | returns, and none waits | the run ends with the value |
 | throws | the run ends with the exception (M10 will look for a handler among the callers first) |
 
