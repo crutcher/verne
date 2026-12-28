@@ -2,8 +2,10 @@
 
 - **Status:** Decided by the maintainer on #2486 (2026-12-28, 15:20Z): option B of its survey
   (09:44Z) for what a `Ptr` is, and option C for how a ccall's pointer operands reach the
-  binding. Scope decided the same day: the state/effect/binding rework ends at `Ptr` as a value. Nothing
-  is built yet. Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a
+  binding. Scope decided the same day: the state/effect/binding rework ends at `Ptr` as a value. Built
+  so far: the request's buffers and the reply's writes (`specs/Foreign.antt`'s `Buffer`, `Write` and the
+  law `WritesNamed`; #3378's first layer), a reply that writes refused (R4812) until eval applies the writes.
+  Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a
   request, case 0004) and #3380 (`Ptr` as a value, with named refusals). `Ptr` over `Memory`
   (#2058, #2059) and Random's dSFMT entries (#3289) follow as feature work.
 - **Amends:** decision 2's "State on the C side", whose raw pointers were "unbound until the
