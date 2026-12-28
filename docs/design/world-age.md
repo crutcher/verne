@@ -190,13 +190,17 @@ outside top-level code. A call to `eval`, `Core.eval` or `include_string` gets n
 M7 follows 1.14: an explicit counter and ranges, not Juliette's snapshots. Deletion and binding
 partitions need the ranges, and the messages print world numbers.
 
-- **State:**
-  - the counter `W`;
-  - method entries `{signature, method, min, max = ∞}`;
+- **State:** the binding store, eval's `Store` (ADR 0010 case 0001, #2868), and each frame's handle into
+  it. Every law below is a law of the store, stated and proved there.
+  - the counter `W`: the store's version, read by `newest` and changed only by `append`, which is one
+    version on (`specs/Store.antt`, #2873);
+  - method entries `{signature, method, min, max = ∞}`, `min` the version the definition's `append`
+    made;
   - binding partitions per name, `[min, max] ↦ kind and restriction` (a constant's value, a global's
     declared type), and each global's one value cell, which has no range (the shape is in since
     #2875: `Process.antt`'s `Global`, one partition per binding until #2876);
-  - each frame's current world `cw`.
+  - each frame's current world `cw`: `Frame.at`, a version handle, at most `W` (#2878). The tree
+    evaluator's `State.at` and lowering's `reval`'s `RState.at` are the same handle.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
   lowered code, which defines nothing, needn't emit it. M7's lowering emits it where
   JuliaLowering does.
@@ -215,8 +219,15 @@ partitions need the ranges, and the messages print world numbers.
   so too (`read_base`, `read_user`, #3373). The tree evaluator `eval` holds only plain globals,
   one cell in every version.
 - **The laws, as laws of the store** (#2880): eval's `lemmas/WorldAge.antt` proves that versions only
-  grow, that a definition fixes the past (no dispatch and no binding read at the newest version or
-  before changes), and that a plain global's value has no version.
+  grow (`newest-grows`, `put_defined-made`), that a definition fixes the past (no dispatch and no
+  binding read at the newest version or before changes: `define-past`, `put_defined-reads`), that
+  dispatch reads a view (dispatch's `world-frame`), and that a plain global's value has no version
+  (`plain-cell`). Over every run of the machine (#3375), a run invariant (`lemmas/Aged.antt`, kept by
+  every step in `AgedRun.antt`) gives the rest at the run's end: no range is ahead of the store
+  (`run-ranges`, `run-globals`), a frame's handle is at most `W` (`run-handle`), and the later `min`
+  wins between type-equal signatures (`run-newest-wins`, `run-older-loses`). `reval` keeps the same
+  invariant (lower's `reval-aged`). Eval's ledger rows are `eval.world-age-laws` and
+  `eval.world-age-run`.
 - **A backdated const read from an older world:** verne refuses it (#5), not warns. It is the
   case upstream says will become an error, and a refusal is never a wrong answer.
 - **A dispatch cache** (#352) is keyed by world, or by a validity range, as `_gf_invoke_lookup`'s
