@@ -334,7 +334,7 @@ literal on the left, `(; 1)`).
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
 A call of a global of Main or of a local (`call_r`, #656, #745) is `eval_ir`'s with no method bodies: the
-callee's value first (`callee_r`: `read_global`, Base's if Main doesn't bind the name or imports it, or
+callee's value first (`callee_r`: `read_global` at the state's version, `RState.at`, through the partition that covers it, #2877; Base's if Main doesn't bind the name or imports it, or
 `local_r`; its exception, before any argument), then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
 function, or a type that converts, is that builtin called by its name, and any other value isn't
 called (`unsupported`). The refinement proves it by `mcall-sim`, for any callee whose statement simulates
