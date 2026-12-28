@@ -13,6 +13,7 @@ import {
   limits,
   parseArgs,
   pyInt,
+  namedLine,
   readRegressions,
   reuseKey,
   runDriver,
@@ -56,6 +57,15 @@ describe("regressions", () => {
   test("operands are written as the driver reads them, comments dropped", () => {
     const text = "fsqrt 0000000000000001 0\r\n# a comment\n\nhashint -8000000000000000 BDD8  # typemin\nnop\n";
     expect(readRegressions(text).map((c) => c.line)).toEqual(["fsqrt 1 0", "hashint -8000000000000000 bdd8", "nop"]);
+  });
+
+  test("an operation with names takes its first operand by name, and keeps it so (#3113)", () => {
+    const names = { call: () => ["+", "-", "BigFloat"] };
+    expect(readRegressions("call :BigFloat 1 0 46\ncall 1 2 0 1 0 2\n", names).map((c) => c.line)).toEqual(["call 2 1 0 46", "call 1 2 0 1 0 2"]);
+    expect(() => readRegressions("call :BigInt 1 0 46\n", names)).toThrow(/call has no :BigInt/);
+    expect(() => readRegressions("seq :length 1\n", names)).toThrow(/seq takes no names/);
+    expect(namedLine("call 2 1 0 46", names)).toBe("call :BigFloat 1 0 46");
+    expect(namedLine("seq 2 1 0 46", names)).toBe("seq 2 1 0 46");
   });
 });
 

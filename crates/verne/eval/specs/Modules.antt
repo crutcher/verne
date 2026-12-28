@@ -1,5 +1,5 @@
 -- Modules as values (#2352): the names a program reads through Main, Base and Core, and the builtins
--- that reflect on a module (`getproperty`, `getglobal`, `isdefined`, `isdefinedglobal`, `isconst`,
+-- that reflect on a module (`getglobal`, `isdefined`, `isdefinedglobal`, `isconst`,
 -- `parentmodule`, `nameof` and `fullname`), on Main's bindings as a process or the tree evaluator holds
 -- them, and on the modules the program made (#2353, `modules_of`; the tree evaluator makes none). Below `Reflect.antt`, whose `run_builtin_at` runs them; `Eval.antt` and `EvalIr.antt` pass on
 -- the readers they used to hold (`base_name`, `core_name`).
@@ -15,7 +15,7 @@ from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, refused, undef_var_error, main_scope, declared_scope, module_scope, implicit_scope, Exception, error_exception, typ, ty_a, float, nothing,
-    main_module, base_module, core_module, module_v, symbol, bool, tuple, of_list, type_error_in, function
+    main_module, base_module, core_module, module_v, symbol, bool, tuple, of_list, type_error_in, function, instance, Values, vcons, vnil
 from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.types.specs.Typeof use type_value
@@ -37,10 +37,17 @@ abbrev pub named_module : List ℕ → Option Value
 named_module n = cond (same (bytes "Core") n) (some core_module)
   (cond (same (bytes "Base") n) (some base_module) (cond (same (bytes "Main") n) (some main_module) none))
 
+-- Whether `n` names a builtin of Core's that Core doesn't export (#2975): `get_binding_type`, the one such
+-- row, which a program reaches by its path alone (`Core.get_binding_type`, `core_fn_of`), and Main doesn't
+-- see. (By the operation, not `is_core_export`, so a call's proof computes it on a literal name.)
+abbrev pub hidden_core : List ℕ → Bool
+hidden_core n = ops.is_get_binding_type (b.op_of n)
+
 -- A name that Main has no global for, as Base gives it, other than a module's (`base_name`): `nothing`, `Inf` and `NaN` (0x7ff0… and
 -- 0x7ff8…); a type the program can name, as a value (#655, `Typeof.type_value`); a builtin, as a
 -- value, isn't supported, nor any other name Base or Core exports (#513:
--- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`.
+-- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`, a
+-- builtin of Core's that Core doesn't export (`hidden_core`: `Core.get_binding_type`, #2975) included.
 abbrev pub base_value : List ℕ → Outcome
 base_value n =
   cond (same n (bytes "nothing")) (ok nothing)
@@ -48,7 +55,7 @@ base_value n =
     (cond (same n (bytes "NaN")) (ok (float (of_bits binary64 9221120237041090560)))
     (elim (pm.base_type n) [
       | some v ↦ ok v
-      | none ↦ cond (eqb (b.op_of n) 0) (cond (is_base_export n) (thrown (refused 2500)) (thrown (undef_var_error n main_scope)))
+      | none ↦ cond (eqb (b.op_of n) 0 || hidden_core n) (cond (is_base_export n) (thrown (refused 2500)) (thrown (undef_var_error n main_scope)))
           (elim (b.fn_of_op (b.op_of n)) [ | some f ↦ ok f | none ↦ thrown (refused 2501) ])
     ])))
 
@@ -58,9 +65,10 @@ base_name n = elim (named_module n) [ | some m ↦ ok m | none ↦ base_value n 
 
 -- A global of Core's value, if it has one here: a type it names (lowering's `Core.Any`, #655), a type only
 -- its path names (`Core.Builtin`, #1650), or an intrinsic's value (#1607, for `Core.Intrinsics.add_float`
--- and `Base.add_float`, which lowering reads as `add_float`, #1595).
+-- and `Base.add_float`, which lowering reads as `add_float`, #1595). A type only Base names (`AbstractRange`,
+-- #2355) isn't Core's (`pm.core_type`).
 abbrev pub core_value : List ℕ → Option Value
-core_value n = elim (pm.base_type n) [
+core_value n = elim (pm.core_type n) [
   | some v ↦ some v
   | none ↦ elim (b.core_type_of n) [ | some v ↦ some v | none ↦ elim (b.intrinsic_of n) [ | some v ↦ some v | none ↦ b.core_fn_of n ] ]
 ]
@@ -378,17 +386,13 @@ module_const k n gs us bg = cond (eqb k 0) (cond (via_using n 0 gs us) (thrown (
 -- Whether `k` is one of the operations on modules alone.
 abbrev pub module_op : ℕ → Bool
 module_op k = ops.is_getglobal k || ops.is_isdefined k || ops.is_isdefinedglobal k || ops.is_isconst k
-  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k
+  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k || ops.is_get_binding_type k
 
--- Whether the arguments start with a module.
-abbrev pub module_first : List Value → Bool
-module_first (module_v k n ∷ vs) = true
-module_first other = false
-
--- Whether a call of operation `k` on `vs` is a module's (`module_call`): one of `module_op`'s, or
--- `getproperty` or `setproperty!` of a module.
+-- Whether a call of operation `k` on `vs` is a module's (`module_call`): one of `module_op`'s.
+-- (`getproperty(M, :x)` and `setproperty!(M, :x, v)` are Base's source, over `getglobal` and
+-- `Core.get_binding_type` with `setglobal!`, #2748, #2975.)
 abbrev pub is_module_call : ℕ → List Value → Bool
-is_module_call k vs = module_op k || ((ops.is_getproperty k || ops.is_setproperty k) && module_first vs)
+is_module_call k vs = module_op k
 
 -- `TypeError: in NM, expected E, got a value of type T`, for `v` given to `nm`.
 abbrev pub type_error_out : List ℕ → List ℕ → Value → Outcome
@@ -406,12 +410,6 @@ global_at nm f v w = type_error_out nm (bytes "Module") v
 abbrev pub on_module : (ℕ → List ℕ → Outcome) → Value → Value → Outcome
 on_module f (module_v k n) (symbol x) = f k x
 on_module f v w = thrown (refused 4016)
-
--- `getproperty(M, :x)`, which `M.x` lowers to: module `M`'s global; anything else is refused (Julia's
--- `MethodError` for a name that isn't a `Symbol`, whose candidates name Base's methods).
-abbrev pub getproperty_m : List Value → List Global → List UserModule → List Global → Outcome
-getproperty_m (m ∷ x ∷ []) gs us bg = on_module (λ k n. module_get k n gs us bg) m x
-getproperty_m vs gs us bg = thrown (refused 4015)
 
 -- `getglobal(M, :x)`: module `M`'s global, with Julia's `TypeError`s (`global_at`) and its `ArgumentError`
 -- for fewer than two arguments or more than three. An order (a third) isn't supported.
@@ -568,53 +566,82 @@ user_store_blocks k n us = elim (user_at k us) [
 abbrev pub set_out : ℕ → List ℕ → Value → List Global → List UserModule → Outcome
 set_out k n v gs us = elim (module_blocks k n gs us) [ | some e ↦ thrown e | none ↦ ok v ]
 
+-- Whether a memory order is `:monotonic`, the one rc1's `setproperty!(x::Module, …)` gives `setglobal!`
+-- (#2975), which is `setglobal!` with no order.
+abbrev pub monotonic : Value → Bool
+monotonic (symbol o) = same o (bytes "monotonic")
+monotonic other = false
+
 -- `setglobal!(M, :x, v)`: `v`, module `M`'s global taking it (`module_store`), with Julia's `TypeError`s
 -- (`global_at`) and its `ArgumentError` for fewer than three arguments or more than four. An order (a
--- fourth) isn't supported.
+-- fourth) is supported only as `:monotonic` (`monotonic`).
 abbrev pub setglobal_m : List Value → List Global → List UserModule → Outcome
 setglobal_m [] gs us = b.arity_thrown (bytes "setglobal!") true 3
 setglobal_m (m ∷ []) gs us = b.arity_thrown (bytes "setglobal!") true 3
 setglobal_m (m ∷ x ∷ []) gs us = b.arity_thrown (bytes "setglobal!") true 3
 setglobal_m (m ∷ x ∷ v ∷ []) gs us = global_at (bytes "setglobal!") (λ k n. set_out k n v gs us) m x
-setglobal_m (m ∷ x ∷ v ∷ o ∷ []) gs us = thrown (refused 4026)
+setglobal_m (m ∷ x ∷ v ∷ o ∷ []) gs us = cond (monotonic o) (global_at (bytes "setglobal!") (λ k n. set_out k n v gs us) m x) (thrown (refused 4026))
 setglobal_m (m ∷ x ∷ v ∷ o ∷ y ∷ vs) gs us = b.arity_thrown (bytes "setglobal!") false 4
 
--- `setproperty!(M, :x, v)`, which `M.x = v` lowers to: as `setglobal!`, for a module and a `Symbol`; anything
--- else is refused (Julia's `MethodError`). A typed global, which it would convert to, is refused too.
-abbrev pub setproperty_m : List Value → List Global → List UserModule → Outcome
-setproperty_m (m ∷ x ∷ v ∷ []) gs us = on_module (λ k n. set_out k n v gs us) m x
-setproperty_m vs gs us = thrown (refused 4027)
+-- `Core.get_binding_type(M, :x)` (#2975), which rc1's `setproperty!(x::Module, …)` converts to: `Any` for a
+-- global of Main or of a user module that has no type (a user module holds no typed global yet), with
+-- Julia's `TypeError`s (`global_at`) and its `ArgumentError` for other than two arguments. A typed global of
+-- Main's needs the definitions to show its type, so `run_builtin_at` answers it (`typed_target`), and it is
+-- refused here; Base's and Core's globals are refused.
+abbrev pub any_or : ℕ → Outcome
+any_or c = elim (pm.base_type (bytes "Any")) [ | some a ↦ ok a | none ↦ thrown (refused c) ]
 
--- The name and value a call assigns, if it assigns any: a module, a `Symbol` and a value.
+abbrev pub binding_type_at : ℕ → List ℕ → List Global → List UserModule → Outcome
+binding_type_at k n gs us = cond (eqb k 0)
+  (elim (type_held (find n gs)) [ | some h ↦ thrown (refused 4031) | none ↦ any_or 4031 ])
+  (elim (user_at k us) [ | some m ↦ any_or 4031 | none ↦ thrown (refused 4030) ])
+
+abbrev pub get_binding_type_m : List Value → List Global → List UserModule → Outcome
+get_binding_type_m [] gs us = b.arity_thrown (bytes "get_binding_type") true 2
+get_binding_type_m (m ∷ []) gs us = b.arity_thrown (bytes "get_binding_type") true 2
+get_binding_type_m (m ∷ x ∷ []) gs us = global_at (bytes "get_binding_type") (λ k n. binding_type_at k n gs us) m x
+get_binding_type_m (m ∷ x ∷ y ∷ vs) gs us = b.arity_thrown (bytes "get_binding_type") false 2
+
+-- The name and value a call assigns, if it assigns any: a module, a `Symbol` and a value, and an order
+-- only if it is `:monotonic`.
 abbrev pub set_args : List Value → Option (ℕ × List ℕ × Value)
 set_args (module_v k m ∷ symbol n ∷ v ∷ []) = some (k, n, v)
+set_args (module_v k m ∷ symbol n ∷ v ∷ o ∷ []) = cond (monotonic o) (some (k, n, v)) none
 set_args vs = none
 
 -- The global a call of operation `k` on `vs` assigns: its module's index, its name and the value,
--- `setglobal!`'s or `setproperty!`'s, when it gives the value (`set_out`). The state's bindings take it
+-- `setglobal!`'s, when it gives the value (`set_out`). The state's bindings take it
 -- (`run_builtin_at`, `Process.module_assign`).
 abbrev pub module_store : ℕ → List Value → List Global → List UserModule → Option (ℕ × List ℕ × Value)
-module_store k vs gs us = cond (ops.is_setglobal k || ops.is_setproperty k) (elim (set_args vs) [
+module_store k vs gs us = cond (ops.is_setglobal k) (elim (set_args vs) [
     | some a ↦ elim (module_blocks a.0 a.1 gs us) [ | some e ↦ none | none ↦ some a ]
     | none ↦ none
   ]) none
 
--- The typed global of Main a call of operation `k` on `vs` assigns (#2352): whether it converts
--- (`setproperty!`, as 1.14's converts to the binding's type; `setglobal!` takes only a value of it), the
--- name, its type's handle, and the value. `run_builtin_at` stores it through the definitions, which the
--- conversion needs; `module_call` refuses it (`kind_blocks`). A user module holds no typed global yet.
+-- The module and name `Core.get_binding_type` reads, if its arguments are a module and a `Symbol`.
+abbrev pub binding_args : List Value → Option (ℕ × List ℕ)
+binding_args (module_v k m ∷ symbol n ∷ []) = some (k, n)
+binding_args vs = none
+
+-- The typed global of Main a call of operation `k` on `vs` reads or assigns (#2352): whether it reads
+-- (`Core.get_binding_type`, #2975: its type; `setglobal!` takes only a value of it), the name, its type's
+-- handle, and the value (`nothing` for a read). `run_builtin_at` answers it through the definitions,
+-- which showing its type and checking the value need; `module_call` refuses it (`kind_blocks`,
+-- `binding_type_at`). A user module holds no typed global yet.
 abbrev pub typed_target : ℕ → List Value → List Global → Option (Bool × List ℕ × ℕ × Value)
-typed_target k vs gs = cond (ops.is_setglobal k || ops.is_setproperty k) (elim (set_args vs) [
-    | some a ↦ cond (eqb a.0 0) (elim (type_held (find a.1 gs)) [ | some h ↦ some (ops.is_setproperty k, a.1, h, a.2) | none ↦ none ]) none
+typed_target k vs gs = cond (ops.is_setglobal k) (elim (set_args vs) [
+    | some a ↦ cond (eqb a.0 0) (elim (type_held (find a.1 gs)) [ | some h ↦ some (false, a.1, h, a.2) | none ↦ none ]) none
     | none ↦ none
-  ]) none
+  ]) (cond (ops.is_get_binding_type k) (elim (binding_args vs) [
+    | some a ↦ cond (eqb a.0 0) (elim (type_held (find a.1 gs)) [ | some h ↦ some (true, a.1, h, nothing) | none ↦ none ]) none
+    | none ↦ none
+  ]) none)
 
 -- A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs`, the user modules
 -- `us` and Base's own bindings `bg` (#2065).
 abbrev pub module_call : ℕ → List Value → List Global → List UserModule → List Global → Outcome
 module_call k vs gs us bg =
-  cond (ops.is_getproperty k) (getproperty_m vs gs us bg)
-    (cond (ops.is_getglobal k) (getglobal_m vs gs us bg)
+  cond (ops.is_getglobal k) (getglobal_m vs gs us bg)
     (cond (ops.is_isdefined k) (isdefined_m vs gs us bg)
     (cond (ops.is_isdefinedglobal k) (isdefinedglobal_m vs gs us bg)
     (cond (ops.is_isconst k) (isconst_m vs gs us bg)
@@ -622,7 +649,7 @@ module_call k vs gs us bg =
     (cond (ops.is_nameof k) (about 1 vs us)
     (cond (ops.is_fullname k) (about 2 vs us)
     (cond (ops.is_setglobal k) (setglobal_m vs gs us)
-    (cond (ops.is_setproperty k) (setproperty_m vs gs us) (thrown (refused 4029)))))))))))
+    (cond (ops.is_get_binding_type k) (get_binding_type_m vs gs us) (thrown (refused 4029))))))))))
 
 -- ---- A module's standard bindings (#2355)
 
@@ -638,6 +665,33 @@ include_into p = elim (find (bytes "IncludeInto") (Process.base_globals p)) [
     ]
   | none ↦ none
 ]
+
+-- A one-field tuple's field's module (`into_module`), or none.
+abbrev pub field_module : Value → Option ℕ
+field_module (module_v k m) = some k
+field_module other = none
+
+-- The module a struct's fields hold, when they are one field and it is a module.
+abbrev pub into_module : Values → Option ℕ
+into_module (vcons x vnil) = field_module x
+into_module other = none
+
+-- Whether module `k` is a `baremodule` the program made.
+abbrev pub user_bare : ℕ → List UserModule → Bool
+user_bare k us = elim (user_at k us) [ | some u ↦ UserModule.bare u | none ↦ false ]
+
+-- Whether a struct's fields `t` are one `baremodule` (`bare_into`).
+abbrev pub bare_fields : Process → Value → Bool
+bare_fields p (tuple xs) = elim (into_module xs) [ | some k ↦ user_bare k (Process.modules p) | none ↦ false ]
+bare_fields p other = false
+
+-- Whether `v` is `Base.IncludeInto(m)` of a `baremodule` `m`. rc1 shows one as a struct,
+-- `Base.IncludeInto(Main.B)`, since `m` binds no `include` of its own (`show.jl:3557`); `print` writes the
+-- others as `m.include` (`Builtins.into_name`), and can't tell a `baremodule` by its index, so `new` of
+-- one is refused (`EvalIr.new_m`, #2355).
+abbrev pub bare_into : Process → Value → Bool
+bare_into p (instance d n t) = same n (bytes "Base.IncludeInto") && bare_fields p t
+bare_into p other = false
 
 -- The current module's standard bindings: `include`, a constant of its `Base.IncludeInto`, as 1.14
 -- binds it in every module but a `baremodule`, and in Main (`sysimg.jl:61`). Nothing without the

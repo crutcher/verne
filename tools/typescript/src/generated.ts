@@ -33,6 +33,7 @@ import { cratePath } from "../lib/crate_dirs.ts";
 import { Key, juliaClosure, tsClosure } from "../lib/reuse.ts";
 import { AUDIT, SCRIPT as AUDIT_SCRIPT } from "./builtins_audit.ts";
 import { OUTPUTS as builtinsOutputs, TABLE as BUILTINS_TABLE } from "./builtins_table.ts";
+import { files as ruleFiles } from "./rules.ts";
 import { byCodePoint, findJulia, haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
 
 /**
@@ -100,6 +101,8 @@ export function generators(): Generator[] {
       outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
       needs: "julia",
       keyed: true,
+      // It reads each operator's code by its key from ops.rt, so a renumbering reruns it (#2730).
+      inputs: [`${cratePath("eval")}/src/ops.rt`],
     },
     {
       gen: "tools/julia/builtin_types.jl",
@@ -137,7 +140,13 @@ export function generators(): Generator[] {
     {
       gen: "tools/typescript/src/prelude.ts",
       command: ["bun", "tools/typescript/src/prelude.ts"],
-      outputs: ["crates/verne/lower/src/prelude_text.rt"],
+      outputs: ["crates/verne/lower/src/prelude_text.rt", "crates/verne/cli/src/prelude_pins.rt"],
+      needs: null,
+    },
+    {
+      gen: "tools/typescript/src/rules.ts",
+      command: ["bun", "tools/typescript/src/rules.ts"],
+      outputs: [...ruleFiles().keys()],
       needs: null,
     },
     {

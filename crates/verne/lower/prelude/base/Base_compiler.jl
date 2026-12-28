@@ -7,12 +7,29 @@ struct IncludeInto <: Function
     IncludeInto(m::Module) = new(m)
 end
 
-#@ base/Base_compiler.jl:52-53
+#@ base/Base_compiler.jl:52-54
 getproperty(x::Module, f::Symbol) = (@inline; getglobal(x, f))
 getproperty(x::Type, f::Symbol) = (@inline; getfield(x, f))
+setproperty!(x::Type, f::Symbol, v) = error("setfield! fields of Types should not be changed")
 
-#@ base/Base_compiler.jl:56-56
+#@ base/Base_compiler.jl:56-64
 getproperty(x::Tuple, f::Int) = (@inline; getfield(x, f))
+setproperty!(x::Tuple, f::Int, v) = setfield!(x, f, v) # to get a decent error
 
-#@ base/Base_compiler.jl:59-59
 getproperty(x, f::Symbol) = (@inline; getfield(x, f))
+function setproperty!(x, f::Symbol, v)
+    ty = fieldtype(typeof(x), f)
+    val = v isa ty ? v : convert(ty, v)
+    return setfield!(x, f, val)
+end
+
+#@ base/Base_compiler.jl:72-77
+function setproperty!(x::Module, f::Symbol, v, order::Symbol=:monotonic)
+    @inline
+    ty = Core.get_binding_type(x, f)
+    val = v isa ty ? v : convert(ty, v)
+    return setglobal!(x, f, val, order)
+end
+
+#@ base/Base_compiler.jl:321-321
+==(x, y) = x === y

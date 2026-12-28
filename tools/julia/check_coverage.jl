@@ -15,7 +15,8 @@ const NUM = (Int64, Bool, Float64)
 const ALL = (Int64, Bool, Float64, Nothing)
 tuples(ts, n) = n == 0 ? [()] : [(t, rest...) for t in ts for rest in tuples(ts, n - 1)]
 specs = Any[]
-const BIN = ("+", "-", "*", "/", "÷", "div", "%", "rem", "&", "|", "xor", "⊻", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥",
+# `!=`/`≠`, `>` and `>=`/`≥` are Base's source since #2730: no builtin, so no row (the tree evaluator refuses them).
+const BIN = ("+", "-", "*", "/", "÷", "div", "%", "rem", "&", "|", "xor", "⊻", "==", "<", "<=", "≤",
              "===", "!==", "mod", "fld", "cld", "<<", ">>", ">>>", "^")
 const UN = (BIN..., "!", "~", "Float64", "Int64", "Bool")
 for n in BIN

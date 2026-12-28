@@ -15,7 +15,8 @@ use crate::run::{run_program_by, Ended};
 fn run_closures(root: Root, src: &[u8]) -> Option<(Run, Process)> {
     match parse_top(src) {
         Some(top) => {
-            let (ended, p) = run_program_by(root, 1000000, top);
+            // From Base's process, as every run (#2748): `a.x` is Base's `getproperty`.
+            let (ended, p, _) = crate::run::run_program_from_by(root, 1000000, top, crate::base_source::base_process());
             match ended {
                 Ended::Ran(o) => Some((Run::Finished(o), p)),
                 Ended::RanOut => Some((Run::OutOfFuel, p)),
@@ -80,6 +81,43 @@ fn hinted(t: &[u8], vs: Vec<Value>, cs: Vec<(Vec<u8>, usize)>, f: &[u8], h: u8) 
 
 fn printed(t: &[u8]) -> Option<(Run, Vec<u8>)> {
     Some((Run::returned(Value::Nothing), t.to_vec()))
+}
+
+/// Keyword methods (#1851) called without keywords: the plain method calls the body method `#f#kw_body#N`
+/// with each default, a default seeing the positional parameters and the keywords before it; the body's
+/// name takes the counter before the statement's closures, as rc1's (`docs/design/keywords.md`).
+#[test]
+#[partial]
+fn runs_keyword_methods() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let dflt: &[u8] = b"scaled(x; by = 2) = x * by\nprintln(scaled(3))\nq(a, b = 2; c = a + b, d = c * 2) = (a, b, c, d)\nprintln(q(1), q(1, 5))\nt(x; k::Int = 7) = x + k\nprintln(t(1))\n";
+        expect_that_pure!(log, ended(dflt), eq(printed(b"6\n(1, 2, 3, 6)(1, 5, 6, 12)\n8\n")));
+        // The body is an ordinary function of Main; a default reads a global of its keyword's name.
+        let body: &[u8] = b"k = 100\nf(; k = k) = k\nprintln(f(), var\"#f#kw_body#1\"(5, f))\n";
+        expect_that_pure!(log, ended(body), eq(printed(b"1005\n")));
+        let names: &[u8] = b"f = x -> x\nh(; k = 1) = k\ng = y -> y\nk(a; b = 1) = (c -> c)\nprintln(h(), k(2)(5))\n";
+        expect_that_pure!(log, ended(names), eq(printed(b"15\n")));
+        expect_that_pure!(log, hashed(names), eq(text("#1#2 #h#kw_body#3 #4#5 #k#kw_body#6 #7#8")));
+        // The definition's value is the function, after its keyword sorters (layer c), whose copies of a
+        // default's closure don't move the names rc1 gives.
+        let value: &[u8] = b"v = (f(a, b = (z -> z); g = (x -> x)) = g)\nh = y -> y\nprintln(v === f, typeof(h), typeof(f(1)))\n";
+        expect_that_pure!(log, ended(value), eq(printed(b"truevar\"#2#3\"var\"#f##2#f##3\"\n")));
+        // Not yet: a local keyword method, a keyword with no default (`UndefKeywordError`), and `kws...`.
+        expect_that_pure!(log, ended(b"function outer()\n    inner(x; k = 1) = x + k\n    inner(1)\nend\nouter()\n"),
+            eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended(b"f(x; k) = x\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended(b"f(x; ks...) = x\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        let progs: [&[u8]; 4] = [dflt, body, names, value];
+        for p in progs {
+            expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));
+        }
+        Ok(())
+    }).finish()
 }
 
 /// Anonymous functions, `function (x) … end`, a closure passed to a function, a local function in a
@@ -406,7 +444,7 @@ fn runs_base_methods() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        let it: &[u8] = b"struct C\n  n::Int\nend\nBase.iterate(c::C, s = 1) = s > c.n ? nothing : (s * 10, s + 1)\nBase.length(c::C) = c.n\nfor x in C(3)\n  print(x)\nend\nprintln(length(C(4)), iterate(C(2), 3), iterate((7, 8)), length((C(5),)...))\n";
+        let it: &[u8] = b"struct C\n  n::Int\nend\nBase.iterate(c::C, s = 1) = c.n < s ? nothing : (s * 10, s + 1)\nBase.length(c::C) = c.n\nfor x in C(3)\n  print(x)\nend\nprintln(length(C(4)), iterate(C(2), 3), iterate((7, 8)), length((C(5),)...))\n";
         expect_that_pure!(log, ended(it), eq(printed(b"1020304nothing(7, 2)5\n")));
         let ix: &[u8] = b"struct D\n  k::Int\nend\nBase.getindex(d::D, i::Int) = d.k * i\nBase.lastindex(d::D) = 3\nBase.firstindex(d::D) = 1\nd = D(2)\nprintln(d[2], d[end], d[begin], (4, 5)[end])\n";
         expect_that_pure!(log, ended(ix), eq(printed(b"4625\n")));
@@ -415,9 +453,10 @@ fn runs_base_methods() -> u8
         expect_that_pure!(log, ended(st), eq(printed(b"439299\n")));
         expect_that_pure!(log, ended(b"Base.length(x::Int) = 5\n"), eq(refused()));
         expect_that_pure!(log, ended(b"struct P end\nBase.isempty(p::P) = true\n"), eq(refused()));
-        // Base's `first` calling the program's `iterate` defers to Base's source (R1507), which this run, from
-        // a new process with no prelude, doesn't have.
-        expect_that_pure!(log, ended(b"struct C end\nBase.iterate(c::C, s = 1) = nothing\nfirst(C())\n"), eq(Some((Run::threw(Exception::Refused(1507)), Vec::new()))));
+        // Base's `first` calling the program's `iterate` defers to Base's source's `first(itr)`, which this
+        // run, from Base's process (#2748), has: an empty one throws rc1's `ArgumentError` (#2732, layer 3).
+        let empty = Exception::ArgumentError(b"collection must be non-empty".to_vec());
+        expect_that_pure!(log, ended(b"struct C end\nBase.iterate(c::C, s = 1) = nothing\nfirst(C())\n"), eq(Some((Run::threw(empty), Vec::new()))));
         let progs: [&[u8]; 3] = [it, ix, st];
         for p in progs {
             expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));

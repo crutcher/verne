@@ -521,7 +521,10 @@ a sibling layer, so the rule is what to do before handing off.
   instead of throwing. Pass `mod=Main` (or `mod=Base`), or call
   `Core.set_edition(m, Base.LATEST_EDITION)` on a new module first, and after parsing files check that
   no `:error` came back. A search over Base parsed without `mod` missed two fifths of its statements
-  (#1043, #1093).
+  (#1043, #1093). The scope oracle's `scopes` (tools/julia/difftest/lower.jl) still parses without `mod`, so
+  it answers `error` for 1.14's syntax; `lower_probe.sh` once printed 1.13's `ParseError` for `try break
+  catch e end` too, and an issue was filed against a parser that was right (#2896). A `ParseError` from
+  an oracle is rc1's only if `julia_probe.sh FILE` gives it as well.
 
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an

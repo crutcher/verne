@@ -1,7 +1,7 @@
 //! The builtins that read the definitions, `typeof`, `isa` and `<:` (#740), and `run_builtin`, by which
 //! `eval_ir` and `reval` run every builtin (`specs/Reflect.antt`).
 
-use base::values::{Exception, Outcome, TyRef, Value};
+use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use core::marker::Model;
 use crate::builtins;
 use crate::ops;
@@ -201,14 +201,18 @@ fn sub_of(a: &Value, c: &Value, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.sub_of a.now c.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.sub_of a.now c.now ds.old).1 }
 {
+    // A variable, `TypeVar(:T)`, isn't a type to `<:` (#1236), as rc1's `jl_is_type` finds.
     match a {
         Value::Type(TyRef::TyA(x), _) => match c {
             Value::Type(TyRef::TyA(y), _) => Outcome::Ok(Value::Bool(is_subtype(&ds.store, &ds.decls, *x, *y))),
+            Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => not_type(b"<:", c),
             Value::Type(TyRef::TyG(y, _, _), _) => closed_sub(*x, *y, ds),
             _ => not_type(b"<:", c),
         },
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => not_type(b"<:", a),
         Value::Type(TyRef::TyG(x, _, _), _) => match c {
             Value::Type(TyRef::TyA(y), _) => open_sub_closed(*x, *y, ds),
+            Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => not_type(b"<:", c),
             Value::Type(TyRef::TyG(y, _, _), _) => open_sub(*x, *y, ds),
             _ => not_type(b"<:", c),
         },
@@ -637,13 +641,13 @@ fn convert_num(h: u32, v: &Value) -> Outcome
         _ => {
             if builtins::is_fixed(v) {
                 if makes_float(h) {
-                    return builtins::fixed_convert(28, b"Float64", v);
+                    return builtins::fixed_convert(crate::ops::OP_FLOAT64, b"Float64", v);
                 }
                 if h == BOOL {
-                    return builtins::fixed_convert(30, b"Bool", v);
+                    return builtins::fixed_convert(crate::ops::OP_BOOL, b"Bool", v);
                 }
                 if h == INT64 {
-                    return builtins::fixed_convert(29, b"Int64", v);
+                    return builtins::fixed_convert(crate::ops::OP_INT64, b"Int64", v);
                 }
                 return builtins::int_target(h, v);
             }
@@ -769,11 +773,11 @@ fn typed_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
     }
 }
 
-/// `v` as a value of the type with handle `h`, for `setglobal!` of Main's typed global `n` (`rf.isa_h`,
-/// #2352): `v` if it is one, else 1.14's `TypeError`.
-fn isa_h(n: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
-    ensures { result ≡ (rf.isa_h n.now h v.now ds.old).0 }
-    ensures defs { ds.new ≡ (rf.isa_h n.now h v.now ds.old).1 }
+/// `v` as a value of the type with handle `h`, for the builtin whose `TypeError` names `place`
+/// (`rf.isa_in`): `v` if it is one, else 1.14's `TypeError`.
+fn isa_in(place: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_in place.now h v.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_in place.now h v.now ds.old).1 }
 {
     let before = ds.store.len();
     let found = lookup_type(&mut ds.store, v);
@@ -788,17 +792,25 @@ fn isa_h(n: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
             if is_subtype(&ds.store, &ds.decls, k as u32, h) {
                 Outcome::Ok(v.clone())
             } else {
-                let mut place: Vec<u8> = Vec::new();
-                base::print::append(&mut place, b"setglobal! of global binding `Main.");
-                base::print::append(&mut place, n);
-                base::print::append(&mut place, b"`");
                 let mut shown: Vec<u8> = Vec::new();
                 show_type(&ds.store, &ds.decls, h, &mut shown);
-                Outcome::Thrown(Exception::TypeErrorIn(Box::new(place), Box::new(Vec::new()), Box::new(shown), Box::new(v.clone())))
+                Outcome::Thrown(Exception::TypeErrorIn(Box::new(place.to_vec()), Box::new(Vec::new()), Box::new(shown), Box::new(v.clone())))
             }
         }
         None => Outcome::Thrown(Exception::Refused(2001)),
     }
+}
+
+/// `isa_in` for `setglobal!` of Main's typed global `n` (`rf.isa_h`, #2352).
+fn isa_h(n: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_h n.now h v.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_h n.now h v.now ds.old).1 }
+{
+    let mut place: Vec<u8> = Vec::new();
+    base::print::append(&mut place, b"setglobal! of global binding `Main.");
+    base::print::append(&mut place, n);
+    base::print::append(&mut place, b"`");
+    isa_in(&place, h, v, ds)
 }
 
 /// `setglobal!` of Main's typed global (`rf.checked_set`, #2352): as `typed_set`, by `isa_h`.
@@ -815,14 +827,21 @@ fn checked_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
     }
 }
 
-/// A typed global of Main assigned through the module (`rf.typed_store_p`, #2352): `setproperty!`
-/// converts, `setglobal!` checks.
+/// `Core.get_binding_type` of Main's typed global (`rf.binding_type_p`, #2975): its type as a value.
+fn binding_type_p(h: u32, p: &Process) -> Outcome
+    ensures { result ≡ (rf.binding_type_p h p.now).0 }
+{
+    Outcome::Ok(type_at(&p.defs.store, &p.defs.decls, h))
+}
+
+/// A typed global of Main read or assigned through the module (`rf.typed_store_p`, #2352, #2975):
+/// `get_binding_type` gives its type, `setglobal!` checks.
 fn typed_store_p(a: (bool, Vec<u8>, u32, Value), p: &mut Process) -> Outcome
     ensures { result ≡ (rf.typed_store_p a p.old).0 }
     ensures { p.new ≡ (rf.typed_store_p a p.old).1 }
 {
-    let (cv, n, h, v) = a;
-    if cv { typed_set(&n, h, &v, p) } else { checked_set(&n, h, &v, p) }
+    let (read, n, h, v) = a;
+    if read { binding_type_p(h, p) } else { checked_set(&n, h, &v, p) }
 }
 
 /// An assignment to a global of Main that `assignable` refused (`rf.store_typed`, #2351): a typed one's,
@@ -1012,7 +1031,8 @@ fn immutable_error(ds: &[Decl], u: &Value) -> Outcome
 {
     match u {
         Value::Instance(d, n, _) => immutable_text(&crate::named_tuples::type_label(ds, *d, n)),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        Value::Tuple(_) => immutable_text(b"Tuple"),
+        _ => Outcome::Thrown(Exception::Refused(2047)),
     }
 }
 
@@ -1039,8 +1059,8 @@ fn ftype_handle(ds: &Defs, d: u32, k: usize) -> Option<u32>
     None
 }
 
-/// What field `k` of declaration `d` stores for `v` (`rf.field_value`, #740): `v` in an untyped field,
-/// `v` converted to a typed one's type.
+/// Whether field `k` of declaration `d` takes `v` (`rf.field_value`, #2975): any value in an untyped field,
+/// a value of a typed one's type, else `setfield!`'s `TypeError`; no conversion.
 fn field_value(ds: &mut Defs, d: u32, k: usize, v: &Value) -> Outcome
     ensures { result ≡ (rf.field_value ds.old d k v.now).0 }
     ensures defs { ds.new ≡ (rf.field_value ds.old d k v.now).1 }
@@ -1049,72 +1069,75 @@ fn field_value(ds: &mut Defs, d: u32, k: usize, v: &Value) -> Outcome
         return Outcome::Ok(v.clone());
     }
     match ftype_handle(ds, d, k) {
-        Some(f) => convert_h(f, v, ds),
-        None => Outcome::Thrown(Exception::Unsupported),
+        Some(f) => isa_in(b"setfield!", f, v, ds),
+        None => Outcome::Thrown(Exception::Refused(2046)),
     }
 }
 
-/// `setproperty!(u, :x, v)` (`rf.setprop`, #740): a mutable instance's field set in its cell to what it
-/// stores for `v` (`field_value`), its value.
-fn setprop(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
-    ensures { result ≡ (rf.setprop u.now w.now v.now ds.old h.old).0 }
-    ensures defs { ds.new ≡ (rf.setprop u.now w.now v.now ds.old h.old).1.0 }
-    ensures heap { h.new ≡ (rf.setprop u.now w.now v.now ds.old h.old).1.1 }
+/// Field `k` of the mutable instance in cell `c` set to `v` (`rf.store_field`, #2975): `v` if the field takes
+/// it, the cell unchanged otherwise.
+fn store_field(d: u32, c: u32, k: usize, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.store_field d c k v.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.store_field d c k v.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.store_field d c k v.now ds.old h.old).1.1 }
 {
-    if let (Value::Ref(d, c, n), Value::Symbol(x)) = (u, w) {
+    let stored = match field_value(ds, d, k, v) {
+        Outcome::Ok(y) => y,
+        Outcome::Thrown(e) => return Outcome::Thrown(e),
+    };
+    let i = c as usize;
+    if i >= h.len() {
+        return Outcome::Thrown(Exception::Refused(2048));
+    }
+    let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, &stored) };
+    h[i] = cell;
+    Outcome::Ok(stored)
+}
+
+/// `setfield!(u, x, v)` (`rf.setfield_at`, #2975): a mutable instance's field by name or position set to
+/// `v`; any other value is Julia's immutable error.
+fn setfield_at(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.setfield_at u.now w.now v.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.setfield_at u.now w.now v.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.setfield_at u.now w.now v.now ds.old h.old).1.1 }
+{
+    if let Value::Ref(d, c, n) = u {
         let fs = fields_of(&ds.decls, *d);
-        return match find_field(&fs, x) {
-            Some(k) => {
-                let stored = match field_value(ds, *d, k, v) {
-                    Outcome::Ok(y) => y,
-                    Outcome::Thrown(e) => return Outcome::Thrown(e),
-                };
-                let i = *c as usize;
-                if i >= h.len() {
-                    return Outcome::Thrown(Exception::Unsupported);
+        return match w {
+            Value::Symbol(x) => match find_field(&fs, x) {
+                Some(k) => store_field(*d, *c, k, v, ds, h),
+                None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)), Box::new(fs))),
+            },
+            Value::Int(i) => {
+                if (*i >= 1) & (*i <= fs.len() as u64) {
+                    store_field(*d, *c, (*i - 1) as usize, v, ds, h)
+                } else {
+                    Outcome::Thrown(Exception::Refused(2044))
                 }
-                let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, &stored) };
-                h[i] = cell;
-                Outcome::Ok(stored)
             }
-            None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)), Box::new(fs))),
+            _ => Outcome::Thrown(Exception::Refused(2044)),
         };
     }
-    match getproperty_of(u, w, ds) {
-        Outcome::Ok(_) => immutable_error(&ds.decls, u),
-        Outcome::Thrown(e) => Outcome::Thrown(e),
-    }
+    immutable_error(&ds.decls, u)
 }
 
-/// Whether Base's own source has run and been sealed (`rf.source_loaded`, #2065): the prelude's methods
-/// are in the table.
-fn source_loaded(ds: &Defs) -> bool
-    ensures { result ≡ rf.source_loaded ds.now }
+/// `setfield!` of its arguments (`rf.setfield_p`, #2975): three; an order refused; Julia's `ArgumentError`
+/// for another count.
+fn setfield_p(vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.setfield_p vs.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.setfield_p vs.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.setfield_p vs.now ds.old h.old).1.1 }
 {
-    1 < ds.base_world
-}
-
-/// Whether rc1 picks one of the prelude's `getproperty` methods for these arguments (`rf.rc1_getproperty`,
-/// #2731): a symbol after any value, or an `Int` after a tuple.
-fn rc1_getproperty(vs: &[Value]) -> bool
-    ensures { result ≡ rf.rc1_getproperty vs.now }
-{
-    if vs.len() != 2 {
-        return false;
+    if vs.len() < 3 {
+        return builtins::arity_thrown(b"setfield!", true, 3);
     }
-    match (&vs[0], &vs[1]) {
-        (_, Value::Symbol(_)) => true,
-        (Value::Tuple(_), Value::Int(_)) => true,
-        _ => false,
+    if vs.len() > 4 {
+        return builtins::arity_thrown(b"setfield!", false, 4);
     }
-}
-
-/// Whether the `getproperty` builtin defers its call to the prelude's methods (`rf.defers_getproperty`,
-/// #2731).
-fn defers_getproperty(ds: &Defs, vs: &[Value]) -> bool
-    ensures { result ≡ rf.defers_getproperty ds.now vs.now }
-{
-    source_loaded(ds) && rc1_getproperty(vs)
+    if vs.len() == 4 {
+        return Outcome::Thrown(Exception::Refused(2043));
+    }
+    setfield_at(&vs[0], &vs[1], &vs[2], ds, h)
 }
 
 /// Whether a `getfield` call names its field (`rf.by_field_name`): two arguments, the second a symbol.
@@ -1183,6 +1206,52 @@ fn throw_p(vs: &[Value], ds: &Defs) -> Outcome
     builtins::throw_of(vs)
 }
 
+/// The first of the declarations named `n` with no qualifier (`rf.decl_named`, from 0, #2898): one Core, Base
+/// or Main declares, not a user module's.
+fn decl_named(ds: &[Decl], n: &[u8]) -> Option<usize>
+    ensures { result ≡ rf.decl_named ds.now n.now 0 }
+{
+    let mut i = 0;
+    while i < ds.len() {
+        if same(&ds[i].name, n) & (ds[i].qual.len() == 0) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// An instance of Base's own exception type `n` with the message `m` (`rf.base_instance`, #2898), if Base's
+/// source declared that type.
+fn base_instance(ds: &Defs, n: &[u8], m: &[u8]) -> Option<Value>
+    ensures { result ≡ rf.base_instance ds.now n.now m.now }
+{
+    match decl_named(&ds.decls, n) {
+        Some(k) => {
+            if process::bases_decl(ds, k) & (k < 4294967296) {
+                let mut fs = Vec::new();
+                fs.push(Value::Str(Box::new(m.to_vec())));
+                Some(Value::Instance(k as u32, Box::new(n.to_vec()), Box::new(Value::Tuple(fs))))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// The value a catch block sees for the exception `e` (`rf.exception_value`, #2898): Base's instance for base's
+/// `ErrorException` and `ArgumentError`, else base's `exception_value` (a thrown value as thrown).
+pub fn exception_value(e: &Exception, ds: &Defs) -> Option<Value>
+    ensures { result ≡ rf.exception_value e.now ds.now }
+{
+    match e {
+        Exception::ErrorException(m) => base_instance(ds, b"ErrorException", m),
+        Exception::ArgumentError(m) => base_instance(ds, b"ArgumentError", m),
+        _ => base::values::exception_value(e),
+    }
+}
+
 /// `getfield(v, :x)` (`rf.getfield_p`, #2731): a field by its name, as `getprop` finds it; any other call is
 /// Core's on the values alone.
 fn getfield_p(n: &[u8], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
@@ -1204,23 +1273,11 @@ pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) ->
     ensures heap { h.new ≡ (rf.call_process n.now vs.now ds.old h.old).1.1 }
 {
     let o = builtins::op_of(n);
-    if ops::is_getproperty(o) {
-        if defers_getproperty(ds, vs) {
-            return Outcome::Thrown(Exception::Refused(1507));
-        }
-        if vs.len() == 2 {
-            return getprop(&vs[0], &vs[1], ds, h);
-        }
-        return Outcome::Thrown(Exception::Unsupported);
-    }
     if ops::is_getfield(o) {
         return getfield_p(n, vs, ds, h);
     }
-    if ops::is_setproperty(o) {
-        if vs.len() == 3 {
-            return setprop(&vs[0], &vs[1], &vs[2], ds, h);
-        }
-        return Outcome::Thrown(Exception::Unsupported);
+    if ops::is_setfield(o) {
+        return setfield_p(vs, ds, h);
     }
     if ops::is_throw(o) {
         return throw_p(vs, ds);

@@ -18,7 +18,7 @@ from Rattle.syntax.types use Comparison, Macrocall, StringLit
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use Dollar
+from Rattle.lexer.types use Dollar, KwIf, BarBar
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
 from Rattle.lexer.types use KwReturn, KwBreak, KwContinue, KwTry, KwCatch, KwFinally
 from Rattle.syntax.specs.Classes use same_head
@@ -71,6 +71,8 @@ pub data PType : Type 0 where
   -- The type of Base's function `f`, `typeof(Base.f)` (#2064): the callee's type in a method whose signature
   -- names `Base.f`.
   tfn : List ℕ → PType
+  -- The type of Core's function `f`, `typeof(Core.f)` (#1851): a keyword sorter's callee, `Core.kwcall`.
+  tcorefn : List ℕ → PType
 
 -- A foreign callee (#2083): a foreign call's static parts (`ccall`'s, lowered to `foreigncall`), or a foreign
 -- global's entry (`cglobal`'s, to `foreignglobal`; none: a computed pointer).
@@ -601,6 +603,16 @@ ptype_of other = elim (core_type_expr other) [
   | none ↦ elim (curly_nodes curly_depth other) [ | some ns ↦ cond (va_curly ns) none (some (tcurly ns)) | none ↦ none ]
 ]
 
+-- `Vararg{T}`'s `T`, a name (#2978): a parameter of that type takes the rest of a call's arguments, as
+-- `x::T...` does (Julia's lowering reads both forms as varargs).
+abbrev pub vararg_elem : Expr → Option (List ℕ)
+vararg_elem (e_app (e_app (e_head h sp) (e_sym v vs)) (e_sym t ts)) = cond (same_head h Curly && same v (bytes "Vararg")) (some t) none
+vararg_elem other = none
+
+-- A named or unnamed parameter's type: `Vararg{T}` (`vararg_elem`), or `ptype_of`'s.
+abbrev pub vtype_of : Expr → Option PType
+vtype_of t = elim (vararg_elem t) [ | some u ↦ some (tva u) | none ↦ ptype_of t ]
+
 -- A macro's name: `@m`, `Base.@m`, or Base's `@m` as `in_base` resolves it, a `GlobalRef` (#2077, #2449;
 -- the annotation macros are read below, with docstrings).
 abbrev pub macro_name_of : Expr → Option (List ℕ)
@@ -646,12 +658,12 @@ tuple_at other = none
 abbrev pub tuple_span : Expr → Option Span
 tuple_span e = tuple_at (spine e).0
 
--- A parameter: `x`, or `x::T` with `T` a name or a curly of names; `::T`, unnamed (#2078); `(a, b)::T`,
--- destructured (#2079). Anything else (a keyword, varargs, another computed type) isn't supported yet; a
+-- A parameter: `x`, or `x::T` with `T` a name or a curly of names, or `Vararg{T}` (#2978); `::T`, unnamed
+-- (#2078); `(a, b)::T`, destructured (#2079). Anything else (a keyword, varargs, another computed type) isn't supported yet; a
 -- default is the definition's (`def_args`, #739).
 abbrev pub param_typed : Span → List Expr → Core
-param_typed sp (e_sym x _ ∷ t ∷ []) = elim (ptype_of t) [ | some p ↦ param x (some p) | none ↦ bad ]
-param_typed sp (t ∷ []) = elim (ptype_of t) [ | some p ↦ param (unused_name sp) (some p) | none ↦ bad ]
+param_typed sp (e_sym x _ ∷ t ∷ []) = elim (vtype_of t) [ | some p ↦ param x (some p) | none ↦ bad ]
+param_typed sp (t ∷ []) = elim (vtype_of t) [ | some p ↦ param (unused_name sp) (some p) | none ↦ bad ]
 param_typed sp (x ∷ t ∷ []) = elim (tuple_span x) [
   | some tsp ↦ elim (ptype_of t) [ | some p ↦ param (destruct_name tsp) (some p) | none ↦ bad ]
   | none ↦ bad
@@ -782,6 +794,160 @@ defaults_with d f at req ps body =
 abbrev pub defaults_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
 defaults_def d f at ps body = defaults_with d f at [] ps body
 
+-- ---- Keyword methods (#1851, docs/design/keywords.md)
+--
+-- `f(x; k = 1) = body` is, as 1.14's `keywords_method_def_expr` makes it (desugaring.jl:2770):
+-- `function f end`; the body method, `#f#kw_body#N(k, #self#::typeof(f), x) = body`, its parameters the
+-- keywords, `#self#` (the function `f`) and every positional one; then the plain methods, as for positional
+-- defaults, the last calling the body with each keyword's default; then the keyword sorters, `Core.kwcall`'s
+-- methods for `f`, which take the keywords out of a `NamedTuple` (`kws_binds`).
+
+-- The name the body method has until closure naming names it `#f#kw_body#N` (`Closures.antt`'s `kw_named`):
+-- `@`, where the definition starts, `#`, then the function's name. No name a program binds both starts with
+-- `@` and has a `#` after it.
+abbrev pub kwd_mark : List ℕ → ℕ → List ℕ
+kwd_mark f at = bytes "@" ++ decimal at ++ bytes "#" ++ f
+
+-- Whether a name is a body method's mark: it starts with `@`.
+abbrev pub is_kwd_mark : List ℕ → Bool
+is_kwd_mark [] = false
+is_kwd_mark (c ∷ cs) = eqb c 64
+
+-- The type of the module's function `f`, `typeof(f)`: the body method's `#self#`.
+abbrev pub kwd_self : List ℕ → PType
+kwd_self f = tcurly (tn_name (bytes "typeof") ∷ tn_name f ∷ tn_call 1 ∷ [])
+
+-- The body method's parameters: the keywords, each with its type; `#self#`; then the positional ones,
+-- those with defaults included.
+abbrev pub kwd_sig : List ℕ → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core
+kwd_sig f ks req opt = capply (head Tuple)
+  (map opt_param ks ++ (param (bytes "#self#") (some (kwd_self f)) ∷ (map req_param req ++ map opt_param opt)))
+
+-- The body method `m` called with the keywords' values, the function `f` (the local `s`: `#self#` in a plain
+-- method, `#kwself#` in a sorter), then the positional parameters.
+abbrev pub kwd_call : List ℕ → List ℕ → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core
+kwd_call s m ks req opt = capply (head Call)
+  (ref m ∷ (map (λ x. ref x.0) ks ++ (ref s ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))))
+
+-- Each keyword bound to its default by a hard `let`, in order, around the call `c`: a default sees the
+-- positional parameters and the keywords before it, and its own name outside (`f(; k = k)` reads the global
+-- `k`). 1.14 writes the defaults into the call when none names a keyword, and binds them in nested scopes
+-- when one does; both give these values.
+abbrev pub kwd_lets : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → Core
+kwd_lets d c [] = c
+kwd_lets d c (x ∷ xs) = let_in hard x.0 (d x.2) (kwd_lets d c xs)
+
+-- ---- The keyword sorters (#1851, layer c)
+--
+-- `(::typeof(Core.kwcall))(kws::NamedTuple, #self#::typeof(f), x)`, as 1.14 makes it (desugaring.jl:2840):
+-- each keyword bound in turn to `getfield(kws, :k)` where `isdefined(kws, :k)`, checked against its declared
+-- type, else to its default; then `Base.kwerr` where `kws` names a keyword `f` doesn't take; then the body's
+-- call. One sorter for each method `methods_split` gives, each shorter one calling `Core.kwcall` with one more
+-- default. Their `NamedTuple` is `#kws#`, a name no program binds, where 1.14's is a hygienic `kws`.
+
+-- A keyword's declared type as written, `k::T = v`'s `T`; none for an untyped one.
+abbrev pub typed_shape : Expr → List Expr → Option Expr
+typed_shape (e_head h sp) (x ∷ t ∷ []) = cond (same_head h (HeadToken ColonColon)) (some t) none
+typed_shape other args = none
+
+abbrev pub kw_shape_type : Expr → List Expr → Option Expr
+kw_shape_type e_kw (p ∷ v ∷ []) = typed_shape (spine (unspec p)).0 (spine (unspec p)).1
+kw_shape_type h args = none
+
+abbrev pub kw_type : Expr → Option Expr
+kw_type p = kw_shape_type (spine (unspec p)).0 (spine (unspec p)).1
+
+-- A sorter's parameters before the positional ones: `Core.kwcall` itself, the keywords' `NamedTuple`, and
+-- `#kwself#`, the function `f` (rc1's `#self#`, which here would name the callee's slot). rc1 types the second `NamedTuple`; eval defines no method on a parametric type's
+-- wrapper yet, so it is untyped here, which only a hand-written `Core.kwcall` call of something else could see.
+abbrev pub kws_req : List ℕ → List (List ℕ × Option PType)
+kws_req f = (bytes "#kwcall_self#", some (tcorefn (bytes "kwcall"))) ∷ (bytes "#kws#", none)
+  ∷ (bytes "#kwself#", some (kwd_self f)) ∷ []
+
+-- `Core.f(#kws#, :k)`: `Core.isdefined(#kws#, :k)` and `Core.getfield(#kws#, :k)`.
+abbrev pub kws_field : List ℕ → List ℕ → Core
+kws_field f k = capply (head Call) (core_ref f ∷ ref (bytes "#kws#") ∷ quoted k ∷ [])
+
+abbrev pub kws_has : List ℕ → Core
+kws_has k = kws_field (bytes "isdefined") k
+
+abbrev pub kws_get : List ℕ → Core
+kws_get k = kws_field (bytes "getfield") k
+
+-- The keyword `k`'s value, checked against its declared type `t`: rc1's
+-- `TypeError(Symbol("keyword argument"), :k, t, v)` for one of another type.
+abbrev pub kws_checked : List ℕ → Core → Core
+kws_checked k t = ssa_let (bytes "#kwtmp#") (kws_get k)
+  (capply (head (HeadToken KwIf))
+    (capply (head Call) (core_ref (bytes "isa") ∷ ssa_ref (bytes "#kwtmp#") ∷ t ∷ [])
+    ∷ ssa_ref (bytes "#kwtmp#")
+    ∷ capply (head Call) (core_ref (bytes "throw") ∷ capply (head Call) (core_ref (bytes "TypeError")
+        ∷ quoted (bytes "keyword argument") ∷ quoted k ∷ t ∷ ssa_ref (bytes "#kwtmp#") ∷ []) ∷ []) ∷ []))
+
+-- The keyword's value as passed, checked where its type is declared.
+abbrev pub kws_got : (Expr → Core) → List ℕ → Option Expr → Core
+kws_got d k (some t) = kws_checked k (d t)
+kws_got d k none = kws_get k
+
+-- The keyword `k`'s value: as passed, or its default `v`.
+abbrev pub kws_value : (Expr → Core) → List ℕ → Expr → Option Expr → Core
+kws_value d k v t = capply (head (HeadToken KwIf)) (kws_has k ∷ kws_got d k t ∷ d v ∷ [])
+
+-- Each keyword bound to its value by a hard `let`, in order, around `c`, its declared type the next of `ts`.
+abbrev pub kws_binds : (Expr → Core) → Core → List (List ℕ × Option PType × Expr) → List (Option Expr) → Core
+kws_binds d c [] ts = c
+kws_binds d c (x ∷ xs) [] = let_in hard x.0 (kws_value d x.0 x.2 none) (kws_binds d c xs [])
+kws_binds d c (x ∷ xs) (t ∷ ts) = let_in hard x.0 (kws_value d x.0 x.2 t) (kws_binds d c xs ts)
+
+-- The sorter's end: `Base.kwerr(#kws#, #kwself#, x…)` unless every name `#kws#` has is a keyword's, as
+-- `isempty(Base.diff_names(Base.keys(#kws#), (:k, …)))` decides; then the body's call `c`.
+abbrev pub kws_names : List (List ℕ × Option PType × Expr) → Core
+kws_names ks = capply (head Tuple) (map (λ x. quoted x.0) ks)
+
+abbrev pub kws_err : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
+kws_err req opt = capply (head Call) (top_ref (bytes "kwerr") ∷ ref (bytes "#kws#") ∷ ref (bytes "#kwself#")
+  ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))
+
+abbrev pub kws_tail : List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core → Core
+kws_tail ks req opt c = seq
+  (capply (head (HeadToken BarBar))
+    (capply (head Call) (top_ref (bytes "isempty") ∷ capply (head Call) (top_ref (bytes "diff_names")
+        ∷ capply (head Call) (top_ref (bytes "keys") ∷ ref (bytes "#kws#") ∷ []) ∷ kws_names ks ∷ []) ∷ [])
+    ∷ kws_err req opt ∷ []))
+  c
+
+-- Whether a spine is rooted at head `h`: `h` applied to its arguments.
+abbrev pub doc_root : Head → Expr → Bool
+doc_root h (e_app f a) = doc_root h f
+doc_root h (e_head g sp) = same_head g h
+doc_root h other = false
+
+-- Whether a definition's parameters start with a `parameters` block: it has keywords. As in Julia's `Expr`,
+-- the block comes first, wherever the `;` is written (`ast`'s `reorder`).
+abbrev pub kwd_first : List Expr → Bool
+kwd_first [] = false
+kwd_first (p ∷ ps) = doc_root Parameters p
+
+-- A definition of `f` with keywords, its `parameters` block first among its parameters: `function f end`,
+-- the body method, then the plain methods. Refused (`bad`): a keyword with no default, whose default would
+-- throw `UndefKeywordError`, and `kws...` (each a keyword `scan` puts among the required); and what `scan`
+-- refuses of the positional parameters.
+abbrev pub kwd_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
+kwd_def d f at [] body = bad
+kwd_def d f at (kp ∷ pos) body =
+  let k = scan ([], [], true) (spine kp).1 in
+  let s = scan ([], [], true) pos in
+  cond (k.2 && eqb (length k.0) 0 && s.2)
+    (seq (fn_decl f) (seq (method (kwd_mark f at) at (kwd_sig f k.1 s.0 s.1) body)
+      (seq (methods_split d f at s.0 s.1 [] s.1 (kwd_lets d (kwd_call (bytes "#self#") (kwd_mark f at) k.1 s.0 s.1) k.1))
+        (seq (methods_split d [] at (kws_req f ++ s.0) s.1 [] s.1
+          (kws_binds d (kws_tail k.1 s.0 s.1 (kwd_call (bytes "#kwself#") (kwd_mark f at) k.1 s.0 s.1)) k.1 (map kw_type (spine kp).1)))
+          (ref f)))))
+    bad
+
 -- Whether a name is in a list.
 abbrev pub mem : List ℕ → List (List ℕ) → Bool
 mem x [] = false
@@ -880,11 +1046,11 @@ call_def d at c ps body = cond (has_default ps)
   (method [] at (capply (head Tuple) (self_param c ∷ map param_of ps)) body)
 
 -- A signature `f(params…)`, with `f` a name, and the body: the method, or with defaults its methods
--- (#739); with `(q::Q)` for `f`, a call method (`call_def`). Any other signature (`where`, a return
--- type, a qualified name) isn't supported yet.
+-- (#739), or with keywords its methods (`kwd_def`, #1851); with `(q::Q)` for `f`, a call method
+-- (`call_def`). Any other signature (`where`, a return type, a qualified name) isn't supported yet.
 abbrev pub def_args : (Expr → Core) → ℕ → List Expr → Core → Core
-def_args d at (e_sym f _ ∷ ps) body =
-  cond (has_default ps) (defaults_def d f at ps body) (method f at (capply (head Tuple) (map param_of ps)) body)
+def_args d at (e_sym f _ ∷ ps) body = cond (kwd_first ps) (kwd_def d f at ps body)
+  (cond (has_default ps) (defaults_def d f at ps body) (method f at (capply (head Tuple) (map param_of ps)) body))
 def_args d at (c ∷ ps) body = call_def d at c ps body
 def_args d at [] body = bad
 
@@ -1032,21 +1198,80 @@ wrap_static (x ∷ rest) m = where_m x.0 (capply (head Call) (core_ref (bytes "T
 -- A `where` signature's spine (#1519): `(where call b…)`, its call and its bounds (ast splices braces, so
 -- `where {T, S}` is two). A `where` around a `where` (`f(x) where T where S`) isn't supported yet, nor a
 -- bound that isn't a name or `T<:U`, `T>:L`, `L<:T<:U`.
-abbrev pub where_def : (Expr → Core) → ℕ → Expr → List Expr → Core → Core
-where_def d at h [] body = bad
-where_def d at h (c ∷ bs) body = cond (is_where_head h && not (is_where c))
-  (elim (tv_bounds d [] bs) [ | some xs ↦ wrap_static xs (def_of d at c body) | none ↦ bad ]) bad
+-- Whether the name `x` is anywhere in an expression (#2978): any `Sym` of it, a quoted one too, so that no
+-- use of it is missed.
+abbrev pub names_in : List ℕ → Expr → Bool
+names_in x (e_sym y sp) = same x y
+names_in x (e_app f a) = names_in x f || names_in x a
+names_in x (e_quoted e) = names_in x e
+names_in x other = false
+
+abbrev pub names_all : List ℕ → List Expr → Bool
+names_all x [] = false
+names_all x (e ∷ es) = names_in x e || names_all x es
+
+-- Whether a `where` bound is the bare name `x`, a static parameter with no bounds.
+abbrev pub is_name : List ℕ → Expr → Bool
+is_name x (e_sym y sp) = same x y
+is_name x other = false
+
+-- The bounds but the bare `x`s.
+abbrev pub drop_bare : List ℕ → List Expr → List Expr
+drop_bare x [] = []
+drop_bare x (e ∷ es) = cond (is_name x e) (drop_bare x es) (e ∷ drop_bare x es)
+
+-- `Vararg{T, N}` with `N` a name (#2978): `Vararg{T}`, and `N`.
+abbrev pub va_uncount : Expr → Option (Expr × List ℕ)
+va_uncount (e_app (e_app (e_app (e_head h sp) (e_sym v vs)) t) (e_sym n ns)) =
+  cond (same_head h Curly && same v (bytes "Vararg")) (some (e_app (e_app (e_head h sp) (e_sym v vs)) t, n)) none
+va_uncount other = none
+
+abbrev pub va_retype : Expr → Option (Expr × List ℕ) → Option (Expr × List ℕ)
+va_retype f (some p) = some (e_app f p.0, p.1)
+va_retype f none = none
+
+-- A parameter `x::Vararg{T, N}` or `::Vararg{T, N}`, as `x::Vararg{T}`, and `N`.
+abbrev pub va_param : Expr → Option (Expr × List ℕ)
+va_param (e_app f t) = cond (doc_root (HeadToken ColonColon) f) (va_retype f (va_uncount t)) none
+va_param other = none
+
+-- A call whose last parameter is `va_param`'s, that parameter's count dropped, and `N`.
+abbrev pub va_call : Expr → Option (Expr × List ℕ)
+va_call (e_app f p) = va_retype f (va_param p)
+va_call other = none
+
+-- A `where` signature's call and bounds, with a last parameter `x::Vararg{T, N}` read as `x::Vararg{T}`
+-- (#2978) where `N` is a static parameter with no bounds that nothing else names: not the call, another
+-- bound or the body `v`. Julia's `Tuple{…, Vararg{T, N}} where N` is `Tuple{…, Vararg{T}}` (`==` in rc1),
+-- and a body that never names `N` can't see its binding, the count, so the method is the same; Verne
+-- holds no counted `Vararg`. rc1's `error(s::Vararg{Any,N}) where {N}` is one (`base/error.jl`). Any
+-- other signature is as written.
+abbrev pub va_strip : Expr → Expr → List Expr → Expr × List Expr
+va_strip c v bs = elim (va_call c) [
+  | some p ↦ cond (eqb (length bs) (suc (length (drop_bare p.1 bs)))
+        && not (names_in p.1 p.0 || names_all p.1 (drop_bare p.1 bs) || names_in p.1 v))
+      (p.0, drop_bare p.1 bs) (c, bs)
+  | none ↦ (c, bs)
+]
+
+-- A `where` signature's head and arguments, the call and its bounds, and the body `v` (#1519; #2978's
+-- `va_strip`).
+abbrev pub where_def : (Expr → Core) → ℕ → Expr → List Expr → Expr → Core
+where_def d at h [] v = bad
+where_def d at h (c ∷ bs) v = cond (is_where_head h && not (is_where c))
+  (let (c2, bs2) = va_strip c v bs in
+    elim (tv_bounds d [] bs2) [ | some xs ↦ wrap_static xs (def_of d at c2 (d v)) | none ↦ bad ]) bad
 
 -- A method with static parameters (#1519): its definition with each `where` bound around it, as
 -- JuliaLowering evaluates them before `define_method`. (By clauses, so that it stays folded where `sig` is
 -- unknown, as in `eq_of`'s other branches.)
-abbrev pub def_where : (Expr → Core) → ℕ → Expr → Core → Core
-def_where d at (e_app f a) body = let (h, args) = spine (e_app f a) in where_def d at h args body
-def_where d at other body = bad
+abbrev pub def_where : (Expr → Core) → ℕ → Expr → Expr → Core
+def_where d at (e_app f a) v = let (h, args) = spine (e_app f a) in where_def d at h args v
+def_where d at other v = bad
 
--- A definition by its signature: with static parameters, or not.
-abbrev pub def_any : (Expr → Core) → ℕ → Expr → Core → Core
-def_any d at sig body = cond (is_where sig) (def_where d at sig body) (def_of d at sig body)
+-- A definition by its signature and its body: with static parameters, or not.
+abbrev pub def_any : (Expr → Core) → ℕ → Expr → Expr → Core
+def_any d at sig v = cond (is_where sig) (def_where d at sig v) (def_of d at sig (d v))
 
 -- Whether a tree defines a function or a method (#656): what gives a statement method bodies, and
 -- puts the program's run past its first definition.
@@ -1071,7 +1296,7 @@ has_def other = false
 -- `function f end`; `function f(x) … end`.
 abbrev pub function_of : (Expr → Core) → ℕ → List Expr → Core
 function_of d at (e_sym f _ ∷ []) = fn_decl f
-function_of d at (sig ∷ body ∷ []) = def_any d at sig (d body)
+function_of d at (sig ∷ body ∷ []) = def_any d at sig body
 function_of d at args = bad
 
 -- Whether a desugared tree is `getproperty(a, :x)`, as `a.x` desugars (`dot_of`, #740).
@@ -1377,12 +1602,6 @@ abbrev pub do_of : (Expr → Core) → List Expr → Core
 do_of d (c ∷ l ∷ []) = cond (is_call c) (do_spine d l (spine c).0 (spine c).1) bad
 do_of d other = bad
 
--- Whether a spine is rooted at head `h`: `h` applied to its arguments.
-abbrev pub doc_root : Head → Expr → Bool
-doc_root h (e_app f a) = doc_root h f
-doc_root h (e_head g sp) = same_head g h
-doc_root h other = false
-
 -- ---- Splatting (#2084)
 --
 -- A call or a tuple with a splatted argument, `f(a, xs...)` or `(a, xs...)`, is JuliaLowering's
@@ -1571,6 +1790,47 @@ tuple_of d h args = elim (lone_params args) [
   | none ↦ cond (any_params args) bad (cond (any_assign args) (nt_of d false args)
       (cond (any_splat args) (splat_call d Call (core_ref (bytes "tuple")) args) (generic d h args)))
 ]
+
+-- ---- Property destructuring (#3126)
+--
+-- `(; a, b::T, …) = v`, as rc1's JuliaLowering expands it (`expand_property_destruct`): `v` into a value of
+-- its own, then each entry in order assigned `Base.getproperty(v, :a)` (a typed one as `b::T = …`; a
+-- repeated name is assigned again, test/syntax.jl:3030), and the whole the value `v`'s. `(;) = v`, and an
+-- entry that is neither a name nor a typed name (JuliaLowering's `invalid assignment location`), are refused.
+
+-- Whether a left side is `(; …)`: a tuple of one `parameters` block.
+abbrev pub is_props : Expr → Bool
+is_props (e_app (e_head h sp) p) = same_head h Tuple && doc_root Parameters p
+is_props other = false
+
+-- The destructured value's name.
+abbrev pub props_name : List ℕ
+props_name = bytes "#props"
+
+-- `Base.getproperty(v, :x)`.
+abbrev pub prop_get : List ℕ → Core
+prop_get x = capply (head Call) (top_ref (bytes "getproperty") ∷ ssa_ref props_name ∷ quoted x ∷ [])
+
+-- An entry's assignment: `x = getproperty(v, :x)`, or typed, `x::T = getproperty(v, :x)`.
+abbrev pub prop_set : (Expr → Core) → Span → Expr → Core
+prop_set d sp e = cond (is_sym e) (assign (sym_name e) sp (prop_get (sym_name e)))
+  (typed_assign d sp e (prop_get (typed_var e)))
+
+-- Whether every entry is a name or a typed name.
+abbrev pub props_ok : List Expr → Bool
+props_ok [] = true
+props_ok (x ∷ xs) = (is_sym x || is_typed_name x) && props_ok xs
+
+-- The entries' assignments in order, then the value.
+abbrev pub prop_sets : (Expr → Core) → Span → List Expr → Core
+prop_sets d sp [] = ssa_ref props_name
+prop_sets d sp (x ∷ xs) = seq (prop_set d sp x) (prop_sets d sp xs)
+
+-- `(; …) = w`, `w` desugared: the entries of its `parameters` block assigned, or refused.
+abbrev pub props_of : (Expr → Core) → Span → Expr → Core → Core
+props_of d sp (e_app f p) w = cond (props_ok (spine p).1 && not (eqb (length (spine p).1) 0))
+  (ssa_let props_name w (prop_sets d sp (spine p).1)) bad
+props_of d sp other w = bad
 
 -- ---- Foreign calls (#2083)
 --
@@ -2703,15 +2963,17 @@ abbrev pub set_eq : Expr → Bool
 set_eq (e_app (e_app (e_head h sp) l) w) = same_head h (HeadToken Eq) && doc_root Ref l
 set_eq other = false
 
--- `x = v`, or a chain `x = a[…] = w` (`chain_of`); `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
+-- `x = v`, or a chain `x = a[…] = w` (`chain_of`); `(; a, b) = v`, property destructuring (`props_of`, #3126);
+-- `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
 -- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x xsp ∷ v ∷ []) = cond (set_eq v) (chain_of d sp (e_sym x xsp) v) (assign x sp (d v))
-eq_of d h sp (l ∷ v ∷ []) = cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
-  (cond (is_where l) (def_where d (Span.start sp) l (d v))
+eq_of d h sp (l ∷ v ∷ []) = cond (is_props l) (props_of d sp l (d v))
+  (cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
+  (cond (is_where l) (def_where d (Span.start sp) l v)
   (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) (chain_of d sp l v) (set_of d (spine l).1 (d v)))
   (cond (is_getter (d l)) (setter (d l) (d v))
-    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))))
+    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))))))))
 eq_of d h sp args = generic d h args
 
 -- A `global` statement (`decls`), or `global const` (`global_const`, #2373).

@@ -52,6 +52,10 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
 - **Exit code:** 0 when the program finishes; 1 on an exception, a syntax or lowering error, a file
   too large, a failed read or write, or no file named (`ERROR: usage: verne [--machine | --recursion] FILE`).
   Julia exits 1 on an error too.
+- **With the stdlib** (#2967): `//crates/verne/cli/verne:verne_lib` is this binary with Julia's
+  pinned stdlib (`//bazel/julia:stdlib`, fetched by Bazel: [bazel/julia](../../../../bazel/julia/README.md))
+  in its runfiles, for `bazel run` and checks that run the binary. The binary itself keeps the name
+  `verne`, since its crate's name is its target's.
 
 ## How it is checked
 

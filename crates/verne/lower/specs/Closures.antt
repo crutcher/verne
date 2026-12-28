@@ -10,13 +10,19 @@
 -- where it starts, which no two closures of a statement share.
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb
-from native.List use length
+from native.List use length, drop
+from std.Option use Option
+from Rattle.lower.specs.Desugar use PType, tcurly, tn_name
+from text.TextBytes use bytes
 from std.Bool use cond
-from std.List use List, [], ◌∷◌, ◌++◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.lower.specs.Scopes use
-    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more
-from Rattle.lower.specs.Mangle use Naming, closure, name_all
+    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
+    global, r_where
+from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all
+from Rattle.lexer.specs.Lex use same
+from Rattle.lower.specs.Desugar use is_kwd_mark
 from Rattle.eval.specs.Process use Gen
 
 -- A closure's outer name: the enclosing function's, or its own outside any.
@@ -42,11 +48,24 @@ site_ats o (r_destructure pt v) = site_ats o pt ++ site_ats o v
 site_ats o other = []
 
 -- What each closure's name derives from, in the same order.
+-- The function a parameter's type `typeof(g)` names (`Desugar.kwd_self`'s shape).
+abbrev pub self_fn : Option PType → Option (List ℕ)
+self_fn (some (tcurly (a ∷ tn_name g ∷ c ∷ []))) = some g
+self_fn other = none
+
+-- A call method's closures are named as outside any function (#1850), but a keyword sorter's (#1851), whose
+-- third parameter is `#kwself#::typeof(g)`, are named inside `g`, as 1.14 names those of the sorters it defines
+-- with `g`'s name; so a default's copy in the sorter doesn't move Main's counter.
+abbrev pub sorter_outer : Option (List ℕ) → List (List ℕ) → List (Option PType) → Option (List ℕ)
+sorter_outer o (a ∷ b ∷ s ∷ ns) (ta ∷ tb ∷ t ∷ ts) = cond (same s (bytes "#kwself#"))
+  (elim (self_fn t) [ | some g ↦ some g | none ↦ o ]) o
+sorter_outer o ns ts = o
+
 abbrev pub site_names : Option (List ℕ) → Res → List Naming
 site_names o (r_closure self at ns ts cs body) = closure (outer_of o self) self ∷ site_names (some (outer_of o self)) body
 site_names o (r_more self a at ns ts cs body) = site_names (some (outer_of o self)) body
 -- A call method (#1850) has no name: its closures are named as outside any function, from the counter.
-site_names o (r_method f at ns ts body) = site_names (cond (eqb (length f) 0) o (some f)) body
+site_names o (r_method f at ns ts body) = site_names (cond (eqb (length f) 0) (sorter_outer o ns ts) (some f)) body
 site_names o (r_app f a) = site_names o f ++ site_names o a
 site_names o (set_slot k v) = site_names o v
 site_names o (set_global x v) = site_names o v
@@ -81,6 +100,65 @@ renamed ps xs (r_seq x y) = r_seq (renamed ps xs x) (renamed ps xs y)
 renamed ps xs (r_ssa_let x v body) = r_ssa_let x (renamed ps xs v) (renamed ps xs body)
 renamed ps xs (r_destructure pt v) = r_destructure (renamed ps xs pt) (renamed ps xs v)
 renamed ps xs other = other
+
+-- ---- Keyword bodies' names (#1851, docs/design/keywords.md)
+--
+-- Desugaring names a keyword method's body method by a mark (`Desugar.antt`'s `kwd_mark`): `@`, where the
+-- definition starts, `#`, then the function's name. 1.14 names it `#f#kw_body#N` in desugaring
+-- (desugaring.jl:2799), so before any closure of the statement (`Mangle.antt`): each mark takes its name
+-- first, in the tree's order, and the body method and the global reads of it (the plain method's call)
+-- take that name. A closure in the body is named as one in any keyword body, from the counter, since the
+-- mark has a `#` as the name does.
+
+-- The function's name in a mark: what follows its first `#`.
+abbrev pub after_hash : List ℕ → List ℕ
+after_hash [] = []
+after_hash (c ∷ cs) = cond (eqb c 35) cs (after_hash cs)
+
+-- A tree's marks, in order.
+abbrev pub kw_sites : Res → List (List ℕ)
+kw_sites (r_method f at ns ts body) = cond (is_kwd_mark f) (f ∷ kw_sites body) (kw_sites body)
+kw_sites (r_closure self at ns ts cs body) = kw_sites body
+kw_sites (r_more self a at ns ts cs body) = kw_sites body
+kw_sites (r_where x tv m) = kw_sites m
+kw_sites (r_app f a) = kw_sites f ++ kw_sites a
+kw_sites (set_slot k v) = kw_sites v
+kw_sites (set_global x v) = kw_sites v
+kw_sites (block ids body) = kw_sites body
+kw_sites (init k v body) = kw_sites v ++ kw_sites body
+kw_sites (loop l it body) = kw_sites it ++ kw_sites body
+kw_sites (r_seq x y) = kw_sites x ++ kw_sites y
+kw_sites (r_ssa_let x v body) = kw_sites v ++ kw_sites body
+kw_sites (r_destructure pt v) = kw_sites pt ++ kw_sites v
+kw_sites other = []
+
+-- What a mark's name derives from: its function's keyword body.
+abbrev pub kw_naming : List ℕ → Naming
+kw_naming m = kw_body (after_hash m)
+
+-- The name a mark takes, given the marks and their names in order; any other name, itself.
+abbrev pub kw_name : List (List ℕ) → List (List ℕ) → List ℕ → List ℕ
+kw_name [] xs x = x
+kw_name (m ∷ ms) [] x = x
+kw_name (m ∷ ms) (y ∷ ys) x = cond (same m x) y (kw_name ms ys x)
+
+-- A tree with each mark named: the body methods, and the global reads of them.
+abbrev pub kw_renamed : List (List ℕ) → List (List ℕ) → Res → Res
+kw_renamed ms xs (r_method f at ns ts body) = r_method (kw_name ms xs f) at ns ts (kw_renamed ms xs body)
+kw_renamed ms xs (global x) = global (kw_name ms xs x)
+kw_renamed ms xs (r_closure self at ns ts cs body) = r_closure self at ns ts cs (kw_renamed ms xs body)
+kw_renamed ms xs (r_more self a at ns ts cs body) = r_more self a at ns ts cs (kw_renamed ms xs body)
+kw_renamed ms xs (r_where x tv m) = r_where x tv (kw_renamed ms xs m)
+kw_renamed ms xs (r_app f a) = r_app (kw_renamed ms xs f) (kw_renamed ms xs a)
+kw_renamed ms xs (set_slot k v) = set_slot k (kw_renamed ms xs v)
+kw_renamed ms xs (set_global x v) = set_global x (kw_renamed ms xs v)
+kw_renamed ms xs (block ids body) = block ids (kw_renamed ms xs body)
+kw_renamed ms xs (init k v body) = init k (kw_renamed ms xs v) (kw_renamed ms xs body)
+kw_renamed ms xs (loop l it body) = loop l (kw_renamed ms xs it) (kw_renamed ms xs body)
+kw_renamed ms xs (r_seq x y) = r_seq (kw_renamed ms xs x) (kw_renamed ms xs y)
+kw_renamed ms xs (r_ssa_let x v body) = r_ssa_let x (kw_renamed ms xs v) (kw_renamed ms xs body)
+kw_renamed ms xs (r_destructure pt v) = r_destructure (kw_renamed ms xs pt) (kw_renamed ms xs v)
+kw_renamed ms xs other = other
 
 -- ---- A local function's methods on one type (#1732)
 --
@@ -118,9 +196,11 @@ merged s (r_destructure pt v) = let x = merged s pt in let y = merged x.1 v in (
 merged s other = (other, s)
 
 -- A statement's closures named from the module's state `g`, `others` its bindings: the tree with each
--- local function's later methods marked (`merged`) and their names, and the state after.
+-- local function's later methods marked (`merged`), its keyword bodies named first (#1851), then its
+-- closures, and the state after.
 abbrev pub named : List (List ℕ) → Gen → Res → Res × Gen
 named others g r0 =
   let r = (merged [] r0).0 in
-  let nm = name_all others (site_names none r) g in
-  (renamed (site_ats none r) nm.0 r, nm.1)
+  let ms = kw_sites r in
+  let nm = name_all others (map kw_naming ms ++ site_names none r) g in
+  (renamed (site_ats none r) (drop (length ms) nm.0) (kw_renamed ms nm.0 r), nm.1)

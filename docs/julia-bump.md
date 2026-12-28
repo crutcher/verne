@@ -46,6 +46,8 @@ bump, most rows are already there.
    ledger rows it follows. Upstream changes to `<:` are part of the bump (RFC 05), in `types`' layer.
 7. **Flip the pin, in one layer at the top:**
    - `tools/reference_julia`;
+   - `@julia_src` and the external stdlib packages in `MODULE.bazel` (commit, `strip_prefix`, sha256;
+     bazel/julia/README.md);
    - the reference profile (`tests/conformance/profiles/rc1.toml`, once profiles land, #1536), which
      its check holds equal to the pin;
    - `tests/conformance/regenerate.sh`, run under the new reference, which rewrites the expectations;

@@ -12,7 +12,9 @@
  *                                                                  test/ and stdlib/NAME/test that holds a test
  *     bun tools/typescript/src/julia_tests.ts run [PATH...]        extract, run on Julia and on Verne, and tally
  *                                                                  agree / differ / refused; by default the
- *                                                                  files of tests/conformance/julia_tests/files.txt
+ *                                                                  files of tests/conformance/julia_tests/files.txt;
+ *                                                                  fails for a program that differs and isn't a
+ *                                                                  known difference (#3117)
  *     bun tools/typescript/src/julia_tests.ts run --update [PATH...]
  *                                                                  the same, then adds each program that agrees
  *                                                                  to the expected-pass set (passing.txt)
@@ -42,9 +44,10 @@
  *                                                                  order.tsv, functions.tsv)
  *
  * PATH is a file of the Julia tree, `test/int.jl`. The tree is the reference Julia's at the commit that
- * `tests/conformance/julia_tests/files.txt` pins, read from the clone at `JULIA_SRC` (default
- * `~/git/julia`) by `git archive` into `build/julia_tests/src/COMMIT`: the clone's checkout is never
- * touched. Programs are written to `build/julia_tests/programs/`, and the last run's report, a row a
+ * `tests/conformance/julia_tests/files.txt` pins, exported into `build/julia_tests/src/COMMIT`: from the
+ * clone at `JULIA_SRC` by `git archive` when it is set (the clone's checkout is never touched); else, at
+ * the commit `@julia_src` pins (MODULE.bazel, #2967), from that repository, which Bazel fetches, so no
+ * Julia clone is needed (#2970); else from the clone at `~/git/julia`. Programs are written to `build/julia_tests/programs/`, and the last run's report, a row a
  * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv` (`check`'s to `check.tsv`, so
  * that `rank` still reads the last `run`'s). Julia's runs are remembered
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
@@ -259,15 +262,54 @@ export const programHash = (program: string) => createHash("sha256").update(prog
  */
 const EXPORTED = ["test", "stdlib", "Compiler/test"];
 
-/** The Julia tree at `commit`, exported once; again when `EXPORTED` has changed since. */
+/** The commit `@julia_src` pins: the `julia-COMMIT` of its `strip_prefix` in `module` (MODULE.bazel's text), or undefined. */
+export function pinnedCommit(module: string): string | undefined {
+  const rule = /name = "julia_src",([^)]*)\)/.exec(module)?.[1] ?? "";
+  return /strip_prefix = "julia-([0-9a-f]{40})"/.exec(rule)?.[1];
+}
+
+/**
+ * Where the Julia tree at `commit` is read from (#2970): the clone at `JULIA_SRC` when it is set; else, for
+ * the commit `@julia_src` pins, that repository, which Bazel fetches (MODULE.bazel, #2967), so that a
+ * checkout with no Julia clone can run the tool; else the clone at `~/git/julia`.
+ */
+type Source = { kind: "clone"; dir: string } | { kind: "bazel"; dir: string };
+
+function sourceOf(commit: string): Source {
+  const clone = process.env.JULIA_SRC;
+  if (clone !== undefined && clone !== "") return { kind: "clone", dir: clone };
+  if (commit !== pinnedCommit(readFileSync(join(ROOT, "MODULE.bazel"), "utf8"))) return { kind: "clone", dir: join(homedir(), "git", "julia") };
+  return { kind: "bazel", dir: pinnedSource() };
+}
+
+let pinnedDir: string | undefined;
+
+/** `@julia_src`'s directory, fetched if it isn't yet: `bazel cquery` of its `:tests` names a file's path in it. */
+function pinnedSource(): string {
+  if (pinnedDir !== undefined) return pinnedDir;
+  const bazel = (...args: string[]) => {
+    const done = Bun.spawnSync(["bazel", ...args], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+    if (done.exitCode !== 0) throw new Exit(`error: \`bazel ${args.join(" ")}\` failed (set JULIA_SRC to read a Julia clone instead):\n${done.stderr}`, 2);
+    return done.stdout.toString();
+  };
+  const file = bazel("cquery", "@julia_src//:tests", "--output=files").split("\n").find((l) => l.startsWith("external/")) ?? "";
+  const repo = file.split("/").slice(0, 2).join("/");
+  if (repo.split("/").length !== 2) throw new Exit(`error: \`bazel cquery @julia_src//:tests\` named no file of the repository`, 2);
+  pinnedDir = join(bazel("info", "output_base").trim(), repo);
+  return pinnedDir;
+}
+
+/** The Julia tree at `commit`, exported once (`sourceOf`); again when `EXPORTED` has changed since. */
 function tree(commit: string): string {
   const at = join(BUILD, "src", commit);
   const done = join(at, ".done");
   if (existsSync(done) && readFileSync(done, "utf8") === EXPORTED.join(" ")) return at;
-  const clone = process.env.JULIA_SRC ?? join(homedir(), "git", "julia");
+  const src = sourceOf(commit);
   mkdirSync(at, { recursive: true });
-  const archive = Bun.spawnSync(["sh", "-c", 'c=$0 r=$1 a=$2; shift 2; git -C "$c" archive "$r" "$@" | tar -x -C "$a"', clone, commit, at, ...EXPORTED]);
-  if (archive.exitCode !== 0) throw new Exit(`error: can't export ${commit} from ${clone} (JULIA_SRC): ${archive.stderr}`, 2);
+  // From a clone by `git archive` (its checkout is never touched); from `@julia_src`, a copy of its files.
+  const command = src.kind === "clone" ? 'c=$0 r=$1 a=$2; shift 2; git -C "$c" archive "$r" "$@" | tar -x -C "$a"' : 'c=$0 r=$1 a=$2; shift 2; tar -C "$c" -c "$@" | tar -x -C "$a"';
+  const archive = Bun.spawnSync(["sh", "-c", command, src.dir, commit, at, ...EXPORTED]);
+  if (archive.exitCode !== 0) throw new Exit(`error: can't export ${commit} from ${src.dir} (${src.kind === "clone" ? "JULIA_SRC" : "@julia_src"}): ${archive.stderr}`, 2);
   writeFileSync(done, EXPORTED.join(" "));
   return at;
 }
@@ -673,21 +715,24 @@ export function tally(vs: Verdict[]): string {
 /**
  * What a run means for the expected-pass set and the known differences: the set's programs that fail
  * (no longer agree, or are written otherwise), the programs of either that the files no longer give,
- * those outside the set that agree, and the known differences that no longer differ.
+ * those outside the set that agree, the known differences that no longer differ, and the programs
+ * outside the set that differ and aren't known differences (#3117: a refusal lifted into a wrong answer,
+ * as `test/show.jl:3599` was after #2931, passed every gate).
  */
 export function ratchet(
   passing: Map<string, string>,
   files: string[],
   vs: Verdict[],
   known: Map<string, string> = new Map(),
-): { bad: Verdict[]; missing: string[]; fresh: Verdict[]; stale: Verdict[] } {
+): { bad: Verdict[]; missing: string[]; fresh: Verdict[]; stale: Verdict[]; untracked: Verdict[] } {
   const ran = new Set(vs.map((v) => v.id));
   const bad = vs.filter((v) => passing.has(v.id) && (v.verdict !== "agree" || passing.get(v.id) !== v.hash));
   const inFiles = (id: string) => files.includes(id.split(":")[0] ?? "");
   const missing = [...new Set([...passing.keys(), ...known.keys()])].filter((id) => inFiles(id) && !ran.has(id)).sort(byCodePoint);
   const fresh = vs.filter((v) => v.verdict === "agree" && !passing.has(v.id));
   const stale = vs.filter((v) => known.has(v.id) && v.verdict !== "known");
-  return { bad, missing, fresh, stale };
+  const untracked = vs.filter((v) => v.verdict === "differ" && !passing.has(v.id) && !known.has(v.id));
+  return { bad, missing, fresh, stale, untracked };
 }
 
 // ---- rank
@@ -1054,12 +1099,27 @@ function runMeta(commit: string): Measured {
   return { measured: new Date().toLocaleDateString("en-CA"), verne: `${verne}${dirty ? "+" : ""}`, julia: referenceJulia(), julia_commit: commit };
 }
 
-/** The paths of `base/` and `stdlib/` at `commit`, from the clone at `JULIA_SRC` (`git ls-tree`; nothing is exported). */
+/** The paths of `base/` and `stdlib/` at `commit` (`sourceOf`): a clone's by `git ls-tree`, nothing exported; `@julia_src`'s files. */
 function juliaPaths(commit: string): Set<string> {
-  const clone = process.env.JULIA_SRC ?? join(homedir(), "git", "julia");
-  const out = Bun.spawnSync(["git", "-C", clone, "ls-tree", "-r", "--name-only", commit, "base", "stdlib"]);
-  if (out.exitCode !== 0) throw new Exit(`error: can't list ${commit} in ${clone} (JULIA_SRC): ${out.stderr}`, 2);
+  const src = sourceOf(commit);
+  if (src.kind === "bazel") return new Set(filesUnder(src.dir, ["base", "stdlib"]));
+  const out = Bun.spawnSync(["git", "-C", src.dir, "ls-tree", "-r", "--name-only", commit, "base", "stdlib"]);
+  if (out.exitCode !== 0) throw new Exit(`error: can't list ${commit} in ${src.dir} (JULIA_SRC): ${out.stderr}`, 2);
   return new Set(out.stdout.toString().split("\n").filter((l) => l !== ""));
+}
+
+/** The files (not directories) under `dirs` of `root`, as paths relative to it: what `git ls-tree -r --name-only` lists. */
+export function filesUnder(root: string, dirs: string[]): string[] {
+  const out: string[] = [];
+  const walk = (rel: string) => {
+    for (const e of readdirSync(join(root, rel), { withFileTypes: true })) {
+      const p = `${rel}/${e.name}`;
+      if (e.isDirectory()) walk(p);
+      else out.push(p);
+    }
+  };
+  for (const d of dirs) if (existsSync(join(root, d))) walk(d);
+  return out.sort(byCodePoint);
 }
 
 /**
@@ -1333,7 +1393,7 @@ export async function main(argv: string[]): Promise<number> {
     // (`runMeta`), the date, and the reference Julia.
     if (command === "run") writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
     console.log(tally(vs).trimEnd());
-    const { bad, missing, fresh, stale } = ratchet(passing, chosen, vs, known);
+    const { bad, missing, fresh, stale, untracked } = ratchet(passing, chosen, vs, known);
     if (update) {
       for (const v of fresh) passing.set(v.id, v.hash);
       writeFileSync(passingPath, formatPassing(passing));
@@ -1351,13 +1411,14 @@ export async function main(argv: string[]): Promise<number> {
     }
     for (const v of bad) console.log(`FAIL ${v.id}: ${v.verdict === "agree" ? "extracted otherwise (its hash changed)" : `${v.verdict}: ${v.detail}`}`);
     for (const id of missing) console.log(`FAIL ${id}: no longer extracted`);
+    for (const v of untracked) console.log(`FAIL ${v.id}: differs, and isn't a known difference: fix it, or list it with its issue: ${v.detail}`);
     if (prune && stale.length > 0) {
       writeFileSync(knownPath, pruneKnown(readFileSync(knownPath, "utf8"), new Set(stale.map((v) => v.id))));
       for (const v of stale) console.log(`pruned ${v.id}: a known difference that is now ${v.verdict}`);
-      return bad.length + missing.length > 0 ? 1 : 0;
+      return bad.length + missing.length + untracked.length > 0 ? 1 : 0;
     }
     for (const v of stale) console.log(`FAIL ${v.id}: a known difference that is now ${v.verdict}: take it off known_differences.txt (\`check --prune\` does)`);
-    return bad.length + missing.length + stale.length > 0 ? 1 : 0;
+    return bad.length + missing.length + stale.length + untracked.length > 0 ? 1 : 0;
   } catch (e) {
     if (e instanceof Exit) {
       console.error(e.message);

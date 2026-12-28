@@ -3,9 +3,13 @@
 
 use crate::mangle::{name_all_in, Bindings, Gen, Naming};
 use crate::scopes::Res;
+use crate::{PType, TNode};
+use lexer::scan::same;
 
 ghost { use Rattle.lower.specs.Closures as cl };
 ghost { from std.Option use some, none };
+ghost { from std.List use map };
+ghost { from native.List use drop };
 
 fn copy(bytes: &[u8]) -> Vec<u8>
     ensures { result ≡ bytes.now }
@@ -70,6 +74,52 @@ fn site_ats(o: &Option<Vec<u8>>, r: &Res) -> Vec<usize>
     }
 }
 
+/// The function a parameter's type `typeof(g)` names (`cl.self_fn`).
+fn self_fn(t: &Option<PType>) -> Option<Vec<u8>>
+    ensures { result ≡ cl.self_fn t.now }
+{
+    match t {
+        Some(PType::Curly(ns)) => {
+            if ns.len() != 3 {
+                return None;
+            }
+            match &ns[1] {
+                TNode::Name(g) => Some(copy(g)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The function a call method's closures are named inside (`cl.sorter_outer`, #1851): a keyword sorter's,
+/// whose third parameter is `#kwself#::typeof(g)`, `g`; any other's, the enclosing one.
+fn sorter_outer(o: &Option<Vec<u8>>, ns: &[Vec<u8>], ts: &[Option<PType>]) -> Option<Vec<u8>>
+    ensures { result ≡ cl.sorter_outer o.now ns.now ts.now }
+{
+    if let Some((_, n1)) = ns.split_first() {
+        if let Some((_, n2)) = n1.split_first() {
+            if let Some((s, _)) = n2.split_first() {
+                if let Some((_, t1)) = ts.split_first() {
+                    if let Some((_, t2)) = t1.split_first() {
+                        if let Some((t, _)) = t2.split_first() {
+                            if same(s, b"#kwself#") {
+                                if let Some(g) = self_fn(t) {
+                                    return Some(g);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match o {
+        Some(x) => Some(copy(x)),
+        None => None,
+    }
+}
+
 /// What each closure's name derives from, in naming order (`cl.site_names`).
 fn site_names(o: &Option<Vec<u8>>, r: &Res) -> Vec<Naming>
     ensures { result ≡ cl.site_names o.now r.now }
@@ -85,8 +135,8 @@ fn site_names(o: &Option<Vec<u8>>, r: &Res) -> Vec<Naming>
         }
         Res::More(f, _, _, _, _, p) => site_names(&Some(outer_of(o, f)), &p.1),
         // A call method (#1850) has no name: its closures are named as outside any function.
-        Res::Method(f, _, _, _, body) => {
-            if f.len() == 0 { site_names(o, body) } else { site_names(&Some(copy(f)), body) }
+        Res::Method(f, _, ns, ts, body) => {
+            if f.len() == 0 { site_names(&sorter_outer(o, ns, ts), body) } else { site_names(&Some(copy(f)), body) }
         }
         Res::App(p) => both(site_names(o, &p.0), site_names(o, &p.1)),
         Res::SetSlot(_, v) => site_names(o, v),
@@ -157,6 +207,153 @@ fn renamed(ats: &[usize], xs: &[Vec<u8>], r: Res) -> Res
         Res::Destructure(p) => {
             let (a, b) = *p;
             Res::Destructure(Box::new((renamed(ats, xs, a), renamed(ats, xs, b))))
+        }
+        other => other,
+    }
+}
+
+// ---- Keyword bodies' names (#1851)
+
+/// The function's name in a mark (`cl.after_hash`): what follows its first `#`.
+fn after_hash(m: &[u8]) -> Vec<u8>
+    ensures { result ≡ cl.after_hash m.now }
+{
+    match m.split_first() {
+        None => Vec::new(),
+        Some((c, rest)) => {
+            if *c == 35 { copy(rest) } else { after_hash(rest) }
+        }
+    }
+}
+
+/// A tree's marks, in order (`cl.kw_sites`).
+fn kw_sites(r: &Res) -> Vec<Vec<u8>>
+    ensures { result ≡ cl.kw_sites r.now }
+{
+    match r {
+        Res::Method(f, _, _, _, body) => {
+            if crate::is_kwd_mark(f) {
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                out.push(copy(f));
+                let mut more = kw_sites(body);
+                out.append(&mut more);
+                out
+            } else {
+                kw_sites(body)
+            }
+        }
+        Res::Closure(_, _, _, _, _, body) => kw_sites(body),
+        Res::More(_, _, _, _, _, p) => kw_sites(&p.1),
+        Res::Where(_, p) => kw_sites(&p.1),
+        Res::App(p) => both(kw_sites(&p.0), kw_sites(&p.1)),
+        Res::SetSlot(_, v) => kw_sites(v),
+        Res::SetGlobal(_, v) => kw_sites(v),
+        Res::Block(_, body) => kw_sites(body),
+        Res::Init(_, p) => both(kw_sites(&p.0), kw_sites(&p.1)),
+        Res::Loop(_, p) => both(kw_sites(&p.0), kw_sites(&p.1)),
+        Res::Seq(p) => both(kw_sites(&p.0), kw_sites(&p.1)),
+        Res::SsaLet(_, p) => both(kw_sites(&p.0), kw_sites(&p.1)),
+        Res::Destructure(p) => both(kw_sites(&p.0), kw_sites(&p.1)),
+        _ => Vec::new(),
+    }
+}
+
+/// What each mark's name derives from (`map cl.kw_naming`): its function's keyword body.
+fn kw_namings(ms: &[Vec<u8>]) -> Vec<Naming>
+    ensures { result ≡ map cl.kw_naming ms.now }
+{
+    match ms.split_first() {
+        None => Vec::new(),
+        Some((m, rest)) => {
+            let mut out: Vec<Naming> = Vec::new();
+            out.push(Naming::KwBody(after_hash(m)));
+            let mut more = kw_namings(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// The names after the first `k` (`drop k`), copied.
+fn skip(xs: &[Vec<u8>], k: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ drop k xs.now }
+{
+    match xs.split_first() {
+        None => Vec::new(),
+        Some((x, rest)) => {
+            if k == 0 {
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                out.push(copy(x));
+                let mut more = skip(rest, 0);
+                out.append(&mut more);
+                out
+            } else {
+                skip(rest, k - 1)
+            }
+        }
+    }
+}
+
+/// The name a mark takes (`cl.kw_name`); any other name, itself.
+fn kw_name(ms: &[Vec<u8>], xs: &[Vec<u8>], x: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ cl.kw_name ms.now xs.now x }
+{
+    match ms.split_first() {
+        None => x,
+        Some((m, rm)) => match xs.split_first() {
+            None => x,
+            Some((y, ry)) => {
+                if same(m, &x) { copy(y) } else { kw_name(rm, ry, x) }
+            }
+        },
+    }
+}
+
+/// A tree with each mark named (`cl.kw_renamed`): the body methods, and the global reads of them.
+fn kw_renamed(ms: &[Vec<u8>], xs: &[Vec<u8>], r: Res) -> Res
+    ensures { result ≡ cl.kw_renamed ms.now xs.now r }
+{
+    match r {
+        Res::Method(f, at, ns, ts, body) => {
+            let g = kw_name(ms, xs, f);
+            Res::Method(g, at, ns, ts, Box::new(kw_renamed(ms, xs, *body)))
+        }
+        Res::Global(x) => Res::Global(kw_name(ms, xs, x)),
+        Res::Closure(f, at, ns, ts, cs, body) => Res::Closure(f, at, ns, ts, cs, Box::new(kw_renamed(ms, xs, *body))),
+        Res::More(f, at, ns, ts, cs, p) => {
+            let (a, body) = *p;
+            Res::More(f, at, ns, ts, cs, Box::new((a, kw_renamed(ms, xs, body))))
+        }
+        Res::Where(x, p) => {
+            let (tv, m) = *p;
+            Res::Where(x, Box::new((tv, kw_renamed(ms, xs, m))))
+        }
+        Res::App(p) => {
+            let (a, b) = *p;
+            Res::App(Box::new((kw_renamed(ms, xs, a), kw_renamed(ms, xs, b))))
+        }
+        Res::SetSlot(k, v) => Res::SetSlot(k, Box::new(kw_renamed(ms, xs, *v))),
+        Res::SetGlobal(x, v) => Res::SetGlobal(x, Box::new(kw_renamed(ms, xs, *v))),
+        Res::Block(ids, body) => Res::Block(ids, Box::new(kw_renamed(ms, xs, *body))),
+        Res::Init(k, p) => {
+            let (a, b) = *p;
+            Res::Init(k, Box::new((kw_renamed(ms, xs, a), kw_renamed(ms, xs, b))))
+        }
+        Res::Loop(l, p) => {
+            let (a, b) = *p;
+            Res::Loop(l, Box::new((kw_renamed(ms, xs, a), kw_renamed(ms, xs, b))))
+        }
+        Res::Seq(p) => {
+            let (a, b) = *p;
+            Res::Seq(Box::new((kw_renamed(ms, xs, a), kw_renamed(ms, xs, b))))
+        }
+        Res::SsaLet(x, p) => {
+            let (a, b) = *p;
+            Res::SsaLet(x, Box::new((kw_renamed(ms, xs, a), kw_renamed(ms, xs, b))))
+        }
+        Res::Destructure(p) => {
+            let (a, b) = *p;
+            Res::Destructure(Box::new((kw_renamed(ms, xs, a), kw_renamed(ms, xs, b))))
         }
         other => other,
     }
@@ -254,15 +451,17 @@ pub fn named(others: &[Vec<u8>], g: &mut Gen, r0: Res) -> Res
     named_in(&Bindings::Listed(others), g, r0)
 }
 
-/// Name the closures against the borrowed bindings (`cl.named`).
+/// Name the keyword bodies, then the closures, against the borrowed bindings (`cl.named`).
 pub(crate) fn named_in(others: &Bindings<'_>, g: &mut Gen, r0: Res) -> Res
     ensures { result ≡ (cl.named others.now g.old r0).0 }
     ensures { g.new ≡ (cl.named others.now g.old r0).1 }
 {
     let mut seen: Vec<(usize, usize)> = Vec::new();
     let r = merged(&mut seen, r0);
-    let ns = site_names(&None, &r);
+    let ms = kw_sites(&r);
+    let ns = both(kw_namings(&ms), site_names(&None, &r));
     let ats = site_ats(&None, &r);
     let xs = name_all_in(others, &ns, g);
-    renamed(&ats, &xs, r)
+    let rest = skip(&xs, ms.len());
+    renamed(&ats, &rest, kw_renamed(&ms, &xs, r))
 }

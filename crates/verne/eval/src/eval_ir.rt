@@ -43,17 +43,20 @@ ghost { use Rattle.eval.specs.Define as dd };
 ghost { use Rattle.eval.specs.Ambiguity as ams };
 ghost { from Rattle.types.specs.Sets use WellFormed };
 
-/// An open handler (`spec.Handler`, RFC 02): the statement its catch block starts at, and the world at its
-/// `enter`.
+/// An open handler (`spec.Handler`, RFC 02): the statement its catch block starts at, the world at its
+/// `enter`, whether the statements it covers may rebind a name, and how many bindings the current module had
+/// at its `enter` (#3140: a catch where either changed is refused).
 #[derive(Clone, Drop)]
 pub struct Handler {
     pub target: usize,
     pub world: u64,
+    pub rebinds: bool,
+    pub bindings: usize,
 }
 
 impl Model for Handler {
     ghost Value = { spec.Handler };
-    ghost Handler = { λ target world. record { target = target; world = world } };
+    ghost Handler = { λ target world rebinds bindings. record { target = target; world = world; rebinds = rebinds; bindings = bindings } };
 }
 
 /// A frame (`spec.Frame`): each slot's value, and each statement's once it has run.
@@ -143,6 +146,14 @@ pub fn catchable(y: &Exception) -> bool
     }
 }
 
+/// Whether a catch by `h` would read globals that its world doesn't hold (`spec.stale`, #3140): its `try` may
+/// have rebound a name, or the current module gained a binding since its `enter`.
+fn stale(h: &Handler, m: &Machine) -> bool
+    ensures { result ≡ spec.stale h.now m.now }
+{
+    h.rebinds | (h.bindings != crate::process::cur_count(&m.process))
+}
+
 /// What the running activation does with `y` (`spec.catch_in`, RFC 02): goes on at its innermost handler's
 /// catch block, that handler closed, `y` the newest exception being handled and the world the handler's; or
 /// leaves the activation with `y`, the machine as it was. Both evaluators ask it, and nothing else does.
@@ -152,6 +163,12 @@ pub fn catch_in(y: Exception, m: &mut Machine) -> Caught
 {
     if !catchable(&y) {
         return Caught::Fail(y);
+    }
+    let n = m.frame.handlers.len();
+    if n > 0 {
+        if stale(&m.frame.handlers[n - 1], m) {
+            return Caught::Fail(Exception::Refused(1565));
+        }
     }
     match m.frame.handlers.pop() {
         None => Caught::Fail(y),
@@ -295,7 +312,7 @@ pub fn read_user(k: u32, n: &[u8], p: &Process) -> Outcome
 pub fn core_value(n: &[u8]) -> Option<Value>
     ensures { result ≡ spec.core_value n.now }
 {
-    match crate::params::base_type(n) {
+    match crate::params::core_type(n) {
         Some(v) => Some(v),
         None => match builtins::core_type_of(n) {
             Some(v) => Some(v),
@@ -1012,10 +1029,12 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
                 return Stepped::Fail(Exception::Refused(1513));
             }
             let q = crate::process::cur_qual(&m.process);
-            if (q.len() != 0) & !valid_name(f) {
+            let dq = decl_qual(f, &m.process);
+            // An operator's name in a module prints with a colon (`Main.M.:⊕`) Verne's names don't hold; one of
+            // Base's exports from Base's source prints bare (`typeof(!=)`, #2730).
+            if (dq.len() != 0) & !valid_name(f) {
                 return Stepped::Fail(Exception::Refused(1510));
             }
-            let dq = decl_qual(f, &m.process);
             define::declare(&mut m.process.defs, f, &dq);
             let mut shown = copy_bytes(&q);
             print::append(&mut shown, f);
@@ -1132,15 +1151,16 @@ fn define_import(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m:
 }
 
 /// A method of the function whose type is `Nominal(dl)` on the argument types `vs` (`spec.define_fn`, #2064):
-/// a builtin's function, once Base is sealed, takes one only where `opens` names it and the first argument
-/// is the program's own type; else it stops with `e`.
+/// a builtin's function, once Base is sealed, takes one only where `may_extend` allows it (#2082); else it
+/// stops with `e`.
 fn define_fn(e: Exception, dl: u32, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.define_fn e dl vs.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_fn e dl vs.now b va m.old).1 }
 {
     // Base's own source (#2065) defines any method of a builtin's function while it runs.
     if crate::builtins::op_decl(dl) & crate::process::sealed(&m.process.defs) {
-        if !(opens_decl(dl) & owned_arg(&m.process.defs.store, &m.process.defs.decls, vs)) {
+        let base_fn = may_extend(&m.process.defs.store, &m.process.defs.decls, dl, vs, va);
+        if !(base_fn | (sorter_decl(dl) & sorts_own(&m.process.defs.store, vs))) {
             return Stepped::Fail(e);
         }
     }
@@ -1182,6 +1202,21 @@ fn opens(n: &[u8]) -> bool
         | same(n, b"setindex!")
 }
 
+/// Whether a program may add a method to Base's function `n` on its own types alone (`spec.fresh`, #2082).
+fn fresh(n: &[u8]) -> bool
+    ensures { result ≡ spec.fresh n.now }
+{
+    same(n, b"<") | same(n, b"<=") | same(n, b">") | same(n, b">=") | same(n, b"isless") | same(n, b"+")
+        | same(n, b"-") | same(n, b"*") | same(n, b"ncodeunits") | same(n, b"==") | same(n, b"isequal")
+}
+
+/// Whether rc1 has no method of Base's `n` for a program's types under `Any` alone (`spec.closed`, #2082).
+fn closed(n: &[u8]) -> bool
+    ensures { result ≡ spec.closed n.now }
+{
+    same(n, b"isless") | same(n, b"-") | same(n, b"ncodeunits")
+}
+
 /// Whether declaration `d` is one the program made (`spec.program_decl`, #2064): a test by name, as
 /// `is_intrinsic_decl` is, so that no goal holds a number that moves with `OPS`.
 fn program_decl(d: u64) -> bool
@@ -1206,7 +1241,7 @@ fn may_take(g: &[u8], xs: &[Value]) -> bool
     ensures { result ≡ spec.may_take g.now xs.now }
 {
     match xs.split_first() {
-        Some((x, _)) => program_value(x) && opens(g),
+        Some((x, _)) => program_value(x) && (opens(g) | fresh(g)),
         None => false,
     }
 }
@@ -1264,6 +1299,145 @@ fn opens_decl(dl: u32) -> bool
         Some(n) => opens(&n),
         None => false,
     }
+}
+
+/// Whether a builtin's function, by its declaration, is `Core.kwcall` (`spec.sorter_decl`, #1851).
+fn sorter_decl(dl: u32) -> bool
+    ensures { result ≡ spec.sorter_decl dl }
+{
+    match crate::builtins::builtin_of(&Value::Function(dl, Vec::new())) {
+        Some(n) => same(&n, b"kwcall"),
+        None => false,
+    }
+}
+
+/// Whether a keyword sorter's types, after its callee's, are the `NamedTuple`'s and then the type of a function
+/// the program declared (`spec.sorts_own`, #1851).
+fn sorts_own(store: &[Node], vs: &[Value]) -> bool
+    ensures { result ≡ spec.sorts_own store.now vs.now }
+{
+    if vs.len() < 2 {
+        return false;
+    }
+    let h = match &vs[1] {
+        Value::Type(TyRef::TyA(h), _) => *h as usize,
+        _ => return false,
+    };
+    if h >= store.len() {
+        return false;
+    }
+    match &store[h] {
+        Node::Nominal(t) => program_decl(*t as u64),
+        _ => false,
+    }
+}
+
+/// Whether a value is an instance of the program's type under its own abstract types (`spec.owned_value`, #2082).
+fn owned_value(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.owned_value ds.now v.now }
+{
+    match v {
+        Value::Instance(d, _, _) => owned_from(ds.len(), ds, *d as u64) && !crate::named_tuples::is_named(ds, *d),
+        Value::Ref(d, _, _) => owned_from(ds.len(), ds, *d as u64),
+        _ => false,
+    }
+}
+
+/// Whether each value is one (`spec.all_owned`, #2082).
+fn all_owned(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.all_owned ds.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if !owned_value(ds, &vs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A builtin's `MethodError` for `g` on `xs`, from its call of `n`, that no program's method matched
+/// (`spec.unmatched`, #2082): refused where rc1's generic methods may have met one.
+fn unmatched(n: &[u8], g: Vec<u8>, xs: Vec<Value>, ds: &[Decl]) -> Exception
+    ensures { result ≡ spec.unmatched n.now g xs ds.now }
+{
+    if fresh(&g) && !(same(n, &g) && closed(&g) && all_owned(ds, &xs)) {
+        Exception::Refused(1512)
+    } else {
+        Exception::MethodError(g, xs)
+    }
+}
+
+/// A builtin's inner call that met a program's method on `xs` (`spec.met`, #2082): deferred where the first
+/// is the program's under `Any`, else refused.
+fn met(ds: &[Decl], xs: &[Value]) -> Exception
+    ensures { result ≡ spec.met ds.now xs.now }
+{
+    match xs.split_first() {
+        Some((x, _)) => {
+            if owned_value(ds, x) { Exception::Refused(1507) } else { Exception::Refused(1512) }
+        }
+        None => Exception::Refused(1512),
+    }
+}
+
+/// Whether a value read as an argument type is the program's own type (`spec.program_type`, #2082).
+fn program_type(store: &[Node], ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.program_type store.now ds.now v.now }
+{
+    let h = match v {
+        Value::Type(TyRef::TyA(h), _) => *h as usize,
+        _ => return false,
+    };
+    if h >= store.len() {
+        return false;
+    }
+    match &store[h] {
+        Node::Nominal(t) => program_decl(*t as u64) & !crate::named_tuples::is_named(ds, *t),
+        _ => false,
+    }
+}
+
+/// Whether each value is one (`spec.all_typed`, #2082).
+fn all_typed(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.all_typed store.now ds.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if !program_type(store, ds, &vs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether a method's argument types are at least one, each the program's (`spec.owned_sig`, #2082).
+fn owned_sig(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.owned_sig store.now ds.now vs.now }
+{
+    match vs.split_first() {
+        Some((v, rest)) => program_type(store, ds, v) && all_typed(store, ds, rest),
+        None => false,
+    }
+}
+
+/// Whether a builtin's function, by its declaration, is one `fresh` names (`spec.fresh_decl`, #2082).
+fn fresh_decl(dl: u32) -> bool
+    ensures { result ≡ spec.fresh_decl dl }
+{
+    match crate::builtins::builtin_of(&Value::Function(dl, Vec::new())) {
+        Some(n) => fresh(&n),
+        None => false,
+    }
+}
+
+/// Whether a program may add this method to the builtin's function `dl` (`spec.may_extend`, #2082).
+fn may_extend(store: &[Node], ds: &[Decl], dl: u32, vs: &[Value], va: bool) -> bool
+    ensures { result ≡ spec.may_extend store.now ds.now dl vs.now va }
+{
+    (opens_decl(dl) && owned_arg(store, ds, vs)) || ((opens_decl(dl) || fresh_decl(dl)) && !va && owned_sig(store, ds, vs))
 }
 
 /// A method whose callee's type is the first value (`spec.define_typed`, #1578): a closure's.
@@ -1712,7 +1886,10 @@ pub fn run_from_to<O: Observer, F: Foreign>(ci: &CodeInfo, fuel: u64, start_at: 
             Stepped::Done(Control::Next) => i += 1,
             Stepped::Done(Control::Jump(l)) => i = l,
             Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
-            Stepped::Fail(e) => return Run::Finished(Outcome::Thrown(e)),
+            Stepped::Fail(e) => match catch_in(e, m) {
+                Caught::Done(l) => i = l,
+                Caught::Fail(e) => return Run::Finished(Outcome::Thrown(e)),
+            },
         }
         f -= 1;
     }
@@ -1952,7 +2129,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
         Dispatched::NoMethod => {
             // The candidates leave a method over open types out (#1236): refused, not a shorter list.
             if crate::params::has_open(&m.process.defs.table) {
-                return SValued::Fail(Exception::Unsupported);
+                return SValued::Fail(Exception::Refused(1582));
             }
             let none: Vec<CodeInfo> = Vec::new();
             let bs: &[CodeInfo] = match bodies {
@@ -1989,8 +2166,9 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             let (cs, tail) = ambiguity_d(&mut m.process.defs, bs, &fn_shown(fv), &app);
             SValued::Fail(Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail))))
         }
-        // A `where` signature's question that can't be decided (#1234): refused, never a wrong method.
-        Dispatched::GaveUp => SValued::Fail(Exception::Unsupported),
+        // A question about an open signature that can't be decided (#1234; #3006, #3007): refused, never
+        // a wrong method.
+        Dispatched::GaveUp => SValued::Fail(Exception::Refused(1580)),
     }
 }
 
@@ -2070,10 +2248,11 @@ fn probe(fv: &Value, xs: &[Value], m: &mut Machine) -> Option<Dispatched>
     dispatch_through(&mut m.process.defs, m.world, ct as u32)
 }
 
-/// A builtin's error, refused where it went past a method of the program's (`spec.hidden`, #2064).
-fn hidden(e: Exception, m: &mut Machine) -> SValued
-    ensures { result ≡ (spec.hidden e m.old).0 }
-    ensures { m.new ≡ (spec.hidden e m.old).1 }
+/// A builtin's error from its call of `n`, refused where it went past a method of the program's
+/// (`spec.hidden`, #2064).
+fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.hidden n.now e m.old).0 }
+    ensures { m.new ≡ (spec.hidden n.now e m.old).1 }
 {
     let (g, xs) = match e {
         Exception::MethodError(g, xs) => (g, xs),
@@ -2086,10 +2265,10 @@ fn hidden(e: Exception, m: &mut Machine) -> SValued
         return SValued::Fail(Exception::MethodError(g, xs))
     };
     match probe(&fv, &xs, m) {
-        Some(Dispatched::NoMethod) => SValued::Fail(Exception::MethodError(g, xs)),
+        Some(Dispatched::NoMethod) => SValued::Fail(unmatched(n, g, xs, &m.process.defs.decls)),
         // rc1's generic method calls the program's: deferred to Base's source (#2065, `defers`).
-        Some(_) => SValued::Fail(Exception::Refused(1507)),
-        None => SValued::Fail(Exception::MethodError(g, xs)),
+        Some(_) => SValued::Fail(met(&m.process.defs.decls, &xs)),
+        None => SValued::Fail(unmatched(n, g, xs, &m.process.defs.decls)),
     }
 }
 
@@ -2103,8 +2282,28 @@ fn defers(x: &Exception) -> bool
     }
 }
 
+/// Whether entry `k` of the table is one Base's own source made (`spec.base_entry`, #2065).
+fn base_entry(defs: &Defs, k: usize) -> bool
+    ensures { result ≡ spec.base_entry defs.now k }
+{
+    if !crate::process::sealed(defs) {
+        return false;
+    }
+    if k >= defs.table.len() {
+        return false;
+    }
+    defs.table[k].min <= defs.base_world
+}
+
+/// Whether the prelude's methods of Base's `n` are rc1's choice for `vs` (`spec.prelude_fits`, #2082).
+fn prelude_fits(n: &[u8], vs: &[Value], m: &Machine) -> bool
+    ensures { result ≡ spec.prelude_fits n.now vs.now m.now }
+{
+    !fresh(n) || all_owned(&m.process.defs.decls, vs)
+}
+
 /// Base's function `n` called on `vs` where its builtin deferred with `x` (`spec.deferred`, #2065): the
-/// method dispatch finds, else the refusal.
+/// method dispatch finds where the prelude's are rc1's choice, else the refusal.
 fn deferred(n: &[u8], vs: &[Value], x: Exception, m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
     ensures { result ≡ (spec.deferred bodies.now n.now vs.now x m.old).0 }
     ensures { m.new ≡ (spec.deferred bodies.now n.now vs.now x m.old).1 }
@@ -2112,6 +2311,9 @@ fn deferred(n: &[u8], vs: &[Value], x: Exception, m: &mut Machine, bodies: &Opti
     let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(n)) else {
         return SValued::Fail(x)
     };
+    if !prelude_fits(n, vs, m) {
+        return SValued::Fail(x);
+    }
     let dl = match &fv {
         Value::Function(d, _) => *d,
         _ => 0,
@@ -2123,20 +2325,79 @@ fn deferred(n: &[u8], vs: &[Value], x: Exception, m: &mut Machine, bodies: &Opti
     }
 }
 
+/// Whether a value is itself an instance of a type the program declared, not a named tuple's
+/// (`spec.prog_self`, #2992).
+fn prog_self(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ spec.prog_self ds.now v.now }
+{
+    match v {
+        Value::Instance(d, _, _) => program_decl(*d as u64) && !crate::named_tuples::is_named(ds, *d),
+        Value::Ref(d, _, _) => program_decl(*d as u64),
+        _ => false,
+    }
+}
+
+/// Whether an argument that isn't itself the program's value holds one (`spec.prog_inside`, #2992).
+fn prog_inside(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.prog_inside ds.now vs.now }
+{
+    match vs.split_first() {
+        Some((v, rest)) => (!prog_self(ds, v) && crate::named_tuples::has_prog(ds, v)) || prog_inside(ds, rest),
+        None => false,
+    }
+}
+
+/// `==` or `isequal` on such an argument (`spec.eq_inside`, #2992): rc1's methods of a tuple, a named tuple
+/// or a `Pair` compare the elements by the program's methods, which the builtin doesn't call. Refused.
+fn eq_inside(ds: &[Decl], n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ spec.eq_inside ds.now n.now vs.now }
+{
+    (same(n, b"==") | same(n, b"isequal")) && prog_inside(ds, vs)
+}
+
 /// A builtin's call with the program's methods in mind (`spec.guarded`, #2064), and Base's source's
 /// method where the builtin defers (#2065).
 fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
     ensures { result ≡ (spec.guarded bodies.now n.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.guarded bodies.now n.now vs.now m.old).1 }
 {
+    // A program's value inside a tuple or a named tuple, compared (#2992).
+    if eq_inside(&m.process.defs.decls, n, vs) {
+        return SValued::Fail(Exception::Refused(1517));
+    }
+    // No method of rc1's for a `closed` function on the program's own values (#2082).
+    if closed(n) && all_owned(&m.process.defs.decls, vs) {
+        return SValued::Fail(Exception::MethodError(n.to_vec(), vs.to_vec()));
+    }
     match invoke(n, vs, m) {
         Valued::Done(v) => SValued::Done(Called::Ready(v)),
-        Valued::Fail(e) => match hidden(e, m) {
+        Valued::Fail(e) => match hidden(n, e, m) {
             SValued::Fail(x) => {
                 if defers(&x) { deferred(n, vs, x, m, bodies) } else { SValued::Fail(x) }
             }
             other => other,
         },
+    }
+}
+
+/// Base's function by a name no builtin holds (`spec.s_base`, #2730): a stand-in retired to Base's source
+/// (`!=`, `>`), called by its name as a comparison chain's link calls it, is Base's binding, its methods by
+/// dispatch; a name Base doesn't bind is the builtin call's refusal.
+fn s_base(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_base bodies.now n.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.s_base bodies.now n.now vs.now m.old).1 }
+{
+    match read_base(n, &m.process) {
+        Outcome::Ok(fv) => {
+            let dl = match &fv {
+                Value::Function(d, _) => *d,
+                Value::Type(TyRef::TyA(h), _) => *h,
+                Value::Instance(d, _, _) => *d,
+                _ => 0,
+            };
+            s_apply(dl, &fv, vs, m, bodies)
+        }
+        Outcome::Thrown(_) => guarded(n, vs, m, bodies),
     }
 }
 
@@ -2146,6 +2407,9 @@ fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeIn
     ensures { result ≡ (spec.s_builtin bodies.now n.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.s_builtin bodies.now n.now vs.now m.old).1 }
 {
+    if crate::ops::op_of(n) == 0 {
+        return s_base(n, vs, m, bodies);
+    }
     if !may_take(n, vs) {
         return guarded(n, vs, m, bodies);
     }
@@ -2158,10 +2422,17 @@ fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeIn
     };
     match probe(&fv, vs, m) {
         Some(Dispatched::NoMethod) => guarded(n, vs, m, bodies),
-        Some(Dispatched::Runs(_)) => s_apply(dl, &fv, vs, m, bodies),
+        Some(Dispatched::Runs(k)) => {
+            // Base's own source's method only where it is rc1's choice (#2082).
+            if base_entry(&m.process.defs, k) && !prelude_fits(n, vs, m) {
+                guarded(n, vs, m, bodies)
+            } else {
+                s_apply(dl, &fv, vs, m, bodies)
+            }
+        }
         Some(Dispatched::Ambiguous(_)) => s_apply(dl, &fv, vs, m, bodies),
         // A `where` signature's question dispatch can't decide (#1234): refused, never the builtin.
-        Some(Dispatched::GaveUp) => SValued::Fail(Exception::Unsupported),
+        Some(Dispatched::GaveUp) => SValued::Fail(Exception::Refused(1581)),
         None => guarded(n, vs, m, bodies),
     }
 }
@@ -2358,6 +2629,28 @@ fn s_splat(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<C
     }
 }
 
+/// Whether a call is `Base.rethrow()`, with no arguments (`spec.is_rethrow`, #2091).
+fn is_rethrow(f: &Operand, xs: &[Operand]) -> bool
+    ensures { result ≡ spec.is_rethrow f.now xs.now }
+{
+    match f {
+        Operand::Global(Module::Base, n) => same(n, b"rethrow") & (xs.len() == 0),
+        _ => false,
+    }
+}
+
+/// `Base.rethrow()` (`spec.rethrow_m`, #2091): the newest exception being handled, thrown again; with none,
+/// refused (R1564), which lowering never makes. It changes nothing.
+fn rethrow(m: &Machine) -> SValued
+    ensures { result ≡ (spec.rethrow_m m.now).0 }
+{
+    let n = m.frame.excs.len();
+    if n == 0 {
+        return SValued::Fail(Exception::Refused(1564));
+    }
+    SValued::Fail(m.frame.excs[n - 1].clone())
+}
+
 /// A call, a body's run left to the machine (`spec.s_call_with`).
 fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
     ensures { result ≡ (spec.s_call_with bodies.now ci.now xs.now m.old).0 }
@@ -2369,6 +2662,9 @@ fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Co
     let (f, args) = xs.split_at(1);
     if is_kwcall(&f[0]) {
         return ready(kwcall(ci, args, m));
+    }
+    if is_rethrow(&f[0], args) {
+        return rethrow(m);
     }
     if is_apply_iterate(&f[0]) {
         return s_splat(ci, args, m, bodies);
@@ -2426,8 +2722,13 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
         Stmt::NewStruct(xs) => match reads(ci, xs, m) {
             Values::Done(vs) => match define::new_of(&m.process.defs.store, &m.process.defs.decls, &vs) {
                 Some(v) => {
-                    put_value(i, v, m);
-                    SStepped::Done(SControl::Plain(Control::Next))
+                    if crate::modules::bare_into(&m.process, &v) {
+                        // A `baremodule`'s `Base.IncludeInto`, which rc1 shows as a struct (#2355).
+                        SStepped::Fail(Exception::Refused(1520))
+                    } else {
+                        put_value(i, v, m);
+                        SStepped::Done(SControl::Plain(Control::Next))
+                    }
                 }
                 None => match define::new_ref(&m.process.defs.store, &m.process.defs.decls, &vs) {
                     Some((d, n)) => plain(new_cell(i, d, n, &vs, m)),
@@ -2478,11 +2779,14 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
             }
             None => SStepped::Fail(Exception::Refused(1506)),
         },
-        // A `try`'s statements (#2091) are refused until the evaluators run handlers (#1637).
-        Stmt::Enter(_) => SStepped::Fail(Exception::Refused(1560)),
-        Stmt::Leave(_) => SStepped::Fail(Exception::Refused(1560)),
-        Stmt::PopException(_) => SStepped::Fail(Exception::Refused(1560)),
-        Stmt::TheException => SStepped::Fail(Exception::Refused(1560)),
+        // A `try`'s statements (#2091, #1637).
+        Stmt::Enter(l) => plain(enter_stmt(ci, i, *l, m)),
+        Stmt::Leave(hs) => plain(leave_stmt(hs.len(), m)),
+        Stmt::PopException(h) => match read(ci, h, m) {
+            Outcome::Ok(v) => plain(pop_to(v, m)),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::TheException => plain(the_exception(i, m)),
         Stmt::DeclareConst(x, v) => match read(ci, v, m) {
             Outcome::Ok(w) => plain(declare_const_v(x, w, m)),
             Outcome::Thrown(e) => SStepped::Fail(e),
@@ -2529,6 +2833,107 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
     }
 }
 
+/// Whether a statement may change what a name is bound to, not only a global's value (`spec.rebinds`, #3140).
+fn rebinds(s: &Stmt) -> bool
+    ensures { result ≡ spec.rebinds s.now }
+{
+    match s {
+        Stmt::DeclareConst(_, _) => true,
+        Stmt::DeclareType(_, _) => true,
+        Stmt::DeclareStruct(_, _, _, _, _, _) => true,
+        Stmt::ReserveStruct(_, _, _, _) => true,
+        Stmt::FillStruct(_, _) => true,
+        Stmt::DeclareGlobal(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether any of the statements may rebind a name (`spec.rebinds_any`).
+fn rebinds_any(ss: &[Stmt]) -> bool
+    ensures { result ≡ spec.rebinds_any ss.now }
+{
+    for s in ss {
+        if rebinds(s) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the statements a `try` entered at statement `i` covers, its catch block at `l`, may rebind a name
+/// (`spec.covered`).
+fn covers_rebind(code: &[Stmt], i: usize, l: usize) -> bool
+    ensures { result ≡ spec.rebinds_any (spec.covered code.now i l) }
+{
+    let a = if i <= code.len() { i } else { code.len() };
+    let (_, after) = code.split_at(a);
+    let n = if l > i { l - i - 1 } else { 0 };
+    let k = if n <= after.len() { n } else { after.len() };
+    let (front, _) = after.split_at(k);
+    rebinds_any(front)
+}
+
+/// `enter l` at statement `i` (`spec.enter_m`): a handler opens, its catch block at `l`, in the running world,
+/// with what a catch needs to tell whether that world's globals are Verne's (#3140); its value is how many
+/// exceptions are being handled now.
+fn enter_stmt(ci: &CodeInfo, i: usize, l: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.enter_m ci.now i l m.old).0 }
+    ensures { m.new ≡ (spec.enter_m ci.now i l m.old).1 }
+{
+    let r = covers_rebind(&ci.code, i, l);
+    let b = crate::process::cur_count(&m.process);
+    let d = m.frame.excs.len();
+    put_value(i, Value::Int(d as u64), m);
+    let w = m.world;
+    m.frame.handlers.push(Handler { target: l, world: w, rebinds: r, bindings: b });
+    Stepped::Done(Control::Next)
+}
+
+/// `leave` of `n` handlers, the innermost first (`spec.leave_m`).
+fn leave_stmt(n: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.leave_m n m.old).0 }
+    ensures { m.new ≡ (spec.leave_m n m.old).1 }
+{
+    let k = m.frame.handlers.len();
+    let keep = if n <= k { k - n } else { 0 };
+    m.frame.handlers.truncate(keep);
+    Stepped::Done(Control::Next)
+}
+
+/// `pop_exception`, given its `enter`'s value (`spec.pop_to`): as many exceptions being handled as there were
+/// then.
+fn pop_to(v: Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.pop_to v m.old).0 }
+    ensures { m.new ≡ (spec.pop_to v m.old).1 }
+{
+    match v {
+        Value::Int(d) => {
+            m.frame.excs.truncate(d as usize);
+            Stepped::Done(Control::Next)
+        }
+        _ => Stepped::Fail(Exception::Refused(1561)),
+    }
+}
+
+/// `the_exception` at statement `i` (`spec.the_exception_m`): the newest exception being handled, as the value a
+/// catch block sees (`reflect::exception_value`, #2898).
+fn the_exception(i: usize, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.the_exception_m i m.old).0 }
+    ensures { m.new ≡ (spec.the_exception_m i m.old).1 }
+{
+    let n = m.frame.excs.len();
+    if n == 0 {
+        return Stepped::Fail(Exception::Refused(1561));
+    }
+    match crate::reflect::exception_value(&m.frame.excs[n - 1], &m.process.defs) {
+        Some(v) => {
+            put_value(i, v, m);
+            Stepped::Done(Control::Next)
+        }
+        None => Stepped::Fail(Exception::Refused(1563)),
+    }
+}
+
 /// A callee's value, delivered to its caller (`spec.deliver`).
 fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.deliver dest v m.old).0 }
@@ -2559,8 +2964,35 @@ fn answered<F: Foreign>(req: Request, dest: Dest, m: &mut Machine, env: &mut F) 
     }
 }
 
+/// A throw in the running activation (`spec.raise`, napes's `raised`): it catches it, or the callers are popped
+/// until one does (each asked by `catch_in`), or the run ends. Every exception goes this way, a limit's too.
+fn raised(e: Exception, s: &mut State) -> Option<Run>
+    requires { spec.State.pending s.old ≡ none }
+    ensures { spec.as_moved result s.new ≡ spec.raise (spec.State.code s.old) (spec.State.fuel s.old) (spec.State.callers s.old) e (spec.State.m s.old) }
+{
+    let mut thrown = e;
+    'unwind: loop {
+        match catch_in(thrown, &mut s.m) {
+            Caught::Done(l) => {
+                s.pc = l;
+                return None;
+            }
+            Caught::Fail(e) => thrown = e,
+        }
+        match s.callers.pop() {
+            None => return Some(Run::Finished(Outcome::Thrown(thrown))),
+            Some(Suspended { code, pc: _, fuel, frame, world, dest: _ }) => {
+                s.code = code;
+                s.fuel = fuel;
+                s.m.frame = frame;
+                s.m.world = world;
+            }
+        }
+    }
+}
+
 /// The serving of a request record on top (`spec.serve`): the binding's call, as the recursion makes it,
-/// and the record replaced by the reply: delivered, the run going on, or the run halted.
+/// and the record replaced by the reply: delivered, the run going on, or a throw, which goes to `raised`.
 fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
     requires { spec.State.pending s.old ≡ none }
     ensures { spec.as_moved result s.new ≡ (spec.serve F-Foreign.answer p s.old (F-Foreign.state env.old)).0 }
@@ -2569,7 +3001,7 @@ fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
     let Pending { request, dest } = p;
     match answered(request, dest, &mut s.m, env) {
         Stepped::Done(_) => None,
-        Stepped::Fail(e) => Some(Run::Finished(Outcome::Thrown(e))),
+        Stepped::Fail(e) => raised(e, s),
     }
 }
 
@@ -2593,20 +3025,20 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
         match bodies {
             Some(bs) => {
                 if s.code - 1 >= bs.len() {
-                    return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                    return raised(Exception::Unsupported, s);
                 }
                 &bs[s.code - 1]
             }
-            None => return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported))),
+            None => return raised(Exception::Unsupported, s),
         }
     };
     let i = s.pc;
     if (i == 0) | (i > c.code.len()) {
-        return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+        return raised(Exception::Unsupported, s);
     }
     let sc = match s_step(c, i, &c.code[i - 1], &mut s.m, bodies) {
         SStepped::Done(sc) => sc,
-        SStepped::Fail(e) => return Some(Run::Finished(Outcome::Thrown(e))),
+        SStepped::Fail(e) => return raised(e, s),
     };
     match sc {
         SControl::Plain(Control::Next) => {
@@ -2622,34 +3054,34 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
             Some(Suspended { code, pc, fuel, frame, world, dest }) => {
                 s.m.frame = frame;
                 s.m.world = world;
+                s.code = code;
+                s.fuel = fuel;
                 match deliver(dest, v, &mut s.m) {
                     Stepped::Done(_) => {
-                        s.code = code;
                         s.pc = pc;
-                        s.fuel = fuel;
                         None
                     }
-                    Stepped::Fail(e) => Some(Run::Finished(Outcome::Thrown(e))),
+                    Stepped::Fail(e) => raised(e, s),
                 }
             }
         },
         SControl::Call(k, fr, dest) => {
             // The callee's code is one of the program's (`spec.body_at`); it is read again when it runs.
             let _callee: &CodeInfo = if k == 0 {
-                return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                return raised(Exception::Unsupported, s);
             } else {
                 match bodies {
                     Some(bs) => {
                         if k - 1 >= bs.len() {
-                            return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported)));
+                            return raised(Exception::Unsupported, s);
                         }
                         &bs[k - 1]
                     }
-                    None => return Some(Run::Finished(Outcome::Thrown(Exception::Unsupported))),
+                    None => return raised(Exception::Unsupported, s),
                 }
             };
             if s.callers.len() >= lim {
-                return Some(Run::Finished(Outcome::Thrown(Exception::StackOverflowError)));
+                return raised(Exception::StackOverflowError, s);
             }
             let mut fr = fr;
             core::mem::swap(&mut fr, &mut s.m.frame);

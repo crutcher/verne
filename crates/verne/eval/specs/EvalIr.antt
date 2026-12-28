@@ -37,7 +37,7 @@ use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Keywords as kw
 -- Core's names (#2352), held below `Reflect.antt`.
 pub from Rattle.eval.specs.Modules use core_value, core_name
-from Rattle.eval.specs.Modules use main_read, seen_read
+from Rattle.eval.specs.Modules use main_read, seen_read, bare_into
 use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
@@ -51,6 +51,7 @@ use Rattle.types.specs.Atoms as sa
 use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
+use Rattle.eval.specs.NamedTuples as nt
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous, GaveUp, Dispatched
 from Rattle.types.types use Node, Any, TypeOf, Nominal, Tuple, Decl, gstore-GNode, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-NO_SUPER, builtins-ABSTRACTARRAY_INT64_1
 use Rattle.types.specs.Flags as fl
@@ -66,10 +67,14 @@ use Rattle.eval.specs.Construct as cs
 -- ---- The machine
 
 -- An open handler (RFC 02; napes's `Handler` on `rfc02/next`): the statement its catch block starts at, and the
--- world at its `enter`, which a catch goes back to.
+-- world at its `enter`, which a catch goes back to. Then what a catch needs to tell whether that world's
+-- globals are the ones Verne holds (#3140): whether the statements it covers may rebind a name (`rebinds_any`),
+-- and how many bindings the current module had at its `enter` (`pr.cur_count`).
 pub record Handler : Type 0 where
   pub target : ℕ
   pub world : ℕ
+  pub rebinds : Bool
+  pub bindings : ℕ
 
 -- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; the
 -- static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level; the
@@ -173,14 +178,22 @@ catchable y = catches_kind (exception_kind y)
 abbrev pub handling : Handler → Exception → Machine → Machine
 handling h y m = with_world (Handler.world h) (with_handling (rest (handlers m)) (excs m ++ (y ∷ [])) m)
 
+-- Whether a catch by `h` would read globals that its world doesn't hold (#3140). A catch block runs in its
+-- `try`'s world (rc1's `jl_eh_restore_state`), where a binding the `try` made or changed isn't seen yet:
+-- 1.14 gives each a new partition, in a new world. Verne's globals have one binding per name, the newest, so
+-- a catch after the `try` rebound a name, or after the current module gained one, is refused (R1565).
+-- Unfoldable, so that a proof about `catch_in` splits on it once, not on each of its parts.
+unfoldable pub stale : Handler → Machine → Bool
+stale h m = Handler.rebinds h || not (eqb (Handler.bindings h) (pr.cur_count (Machine.process m)))
+
 -- What the running activation does with `y`: goes on at its innermost handler's catch block (the statement
 -- given), or leaves the activation with `y`, the machine as it was: when `y` may not be caught, or no handler
--- is open.
+-- is open. A catch whose world's globals Verne doesn't hold (`stale`) is refused instead, the machine as it was.
 abbrev pub catch_in : Exception → MS Machine ℕ
 catch_in y m = cond (catchable y)
   (elim (top (handlers m)) [
     | none ↦ (stop y, m)
-    | some h ↦ (done (Handler.target h), handling h y m)
+    | some h ↦ cond (stale h m) (stop (refused 1565), m) (done (Handler.target h), handling h y m)
   ])
   (stop y, m)
 
@@ -258,7 +271,6 @@ abbrev pub kwcall_m : CodeInfo → List Operand → MS Machine Value
 kwcall_m ci (nt ∷ f ∷ args) =
   bind (read_m ci nt) (λ t. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args) (λ vs. kw_m fv t vs)))
 kwcall_m ci other = throw unsupported
-
 
 -- The declaration of a callee's type, as `s_apply` takes it: a function value's.
 abbrev pub decl_of : Value → ℕ
@@ -439,7 +451,7 @@ s_apply bs dl fv vs m =
                 ]
               | none ↦ (stop unsupported, m2)
             ]
-          | NoMethod ↦ cond (pm.has_open (pr.Defs.table defs)) (stop unsupported, m2) (cond (is_inst fv)
+          | NoMethod ↦ cond (pm.has_open (pr.Defs.table defs)) (stop (refused 1582), m2) (cond (is_inst fv)
               (stop (inst_error ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (Machine.world m) ct fv vs), m2)
               (let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_shown fv) (Machine.world m) ct in
                cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0))
@@ -449,7 +461,7 @@ s_apply bs dl fv vs m =
               (cond (is_typ fv && fn_qualified (fn_name fv)) (stop (refused 1511), m2)
               (let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_shown fv) a in
                (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)))
-          | GaveUp ↦ (stop unsupported, m2)
+          | GaveUp ↦ (stop (refused 1580), m2)
         ])
         (stop unsupported, m2)
   ]
@@ -551,6 +563,24 @@ abbrev pub opens : List ℕ → Bool
 opens n = same n (bytes "iterate") || same n (bytes "getindex") || same n (bytes "length")
   || same n (bytes "firstindex") || same n (bytes "lastindex") || same n (bytes "setindex!")
 
+-- Base's functions a program may add a method to when each of the method's arguments is of a type the
+-- program declared (#2082, `owned_sig`), under any supertype: `Base.:<(x::R, y::R)` for `R <: Real`,
+-- `Base.ncodeunits(s::S)` for `S <: AbstractString`. Such a method is more specific than each of Base's
+-- that applies where it does: Base's source names a program's type only through a supertype Base
+-- declares, and that is above every type the program declares, so the method's signature is a subtype of
+-- that one of Base's. Where none of the program's methods applies, the builtin answers; its errors on the
+-- program's values are `unmatched`'s.
+abbrev pub fresh : List ℕ → Bool
+fresh n = same n (bytes "<") || same n (bytes "<=") || same n (bytes ">") || same n (bytes ">=")
+  || same n (bytes "isless") || same n (bytes "+") || same n (bytes "-") || same n (bytes "*")
+  || same n (bytes "ncodeunits") || same n (bytes "==") || same n (bytes "isequal")
+
+-- Of `fresh`'s functions, those of which rc1 has no method that applies to values of types a program
+-- declares under its own abstract types up to `Any` (probed on rc1 with `methods(f, Tuple{P…})` for 1 to
+-- 3 arguments): `<` and its kin have `<(x, y)`, `+` and `*` have `+(a, b, c, xs…)`; these have none.
+abbrev pub closed : List ℕ → Bool
+closed n = same n (bytes "isless") || same n (bytes "-") || same n (bytes "ncodeunits")
+
 -- Whether a value is an instance of a type the program declared (past the operations' declarations and
 -- `Core.IntrinsicFunction`'s): only such a first argument can meet a program's method of `opens`' functions,
 -- as `define_typed` allows them only on the program's own types.
@@ -565,7 +595,7 @@ program_value other = false
 -- Whether a call of Base's `g` on `xs` may meet a program's method.
 abbrev pub may_take : List ℕ → List Value → Bool
 may_take g [] = false
-may_take g (x ∷ xs) = program_value x && opens g
+may_take g (x ∷ xs) = program_value x && (opens g || fresh g)
 
 -- What dispatch finds for a call of `fv` on `xs`, its type interned as `s_apply` interns it; none where
 -- the type can't be had (then the builtin answers).
@@ -580,80 +610,6 @@ probe fv xs m =
     | some ct ↦ (cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
         (some (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (Machine.world m) ct)) none, m2)
   ]
-
--- A builtin's `MethodError` for Base's `g` on `xs` (#2064): it stands where no method of the program's
--- applies; where one does, the builtin went past a method that Julia's own `first`, `last` or
--- destructuring would call, so the call is refused.
-abbrev pub hidden : Exception → MS Machine Called
-hidden (method_error g xs) m = cond (may_take g xs) (elim (b.fn_of_op (b.op_of g)) [
-    | some fv ↦ elim (probe fv xs m).0 [
-        | some NoMethod ↦ (stop (method_error g xs), (probe fv xs m).1)
-        | some other ↦ (stop (refused 1507), (probe fv xs m).1)
-        | none ↦ (stop (method_error g xs), (probe fv xs m).1)
-      ]
-    | none ↦ (stop (method_error g xs), m)
-  ]) (stop (method_error g xs), m)
-hidden other m = (stop other, m)
-
--- Whether a builtin's refusal defers its call to Base's own source (#2065): the builtin stands for rc1's
--- methods of its function, and where rc1's method for the arguments is one the prelude gives as Julia
--- source, the builtin says so by this refusal. 1507: its `MethodError` went past a method of the
--- program's (`hidden`), so rc1's generic method, which calls the program's, is the one that runs.
-abbrev pub defers : Exception → Bool
-defers (refused c) = eqb c 1507
-defers other = false
-
--- What dispatch found for a deferred call (#2065): a method runs (`s_apply`, `MethodError` if several
--- apply); with none, the builtin's refusal `x` stands.
-abbrev pub deferred_found : Option (List CodeInfo) → Value → List Value → Exception → Option Dispatched → MS Machine Called
-deferred_found bs fv vs x (some NoMethod) = throw x
-deferred_found bs fv vs x (some (Runs k)) = s_apply bs (decl_of fv) fv vs
-deferred_found bs fv vs x (some (Ambiguous a)) = s_apply bs (decl_of fv) fv vs
-deferred_found bs fv vs x (some GaveUp) = throw x
-deferred_found bs fv vs x none = throw x
-
--- Base's function `n` called on `vs` where its builtin deferred with `x` (#2065): the method dispatch
--- finds among Base's source's methods of `n` runs (`deferred_found`).
-abbrev pub deferred : Option (List CodeInfo) → List ℕ → List Value → Exception → MS Machine Called
-deferred bs n vs x m = elim (b.fn_of_op (b.op_of n)) [
-    | some fv ↦ deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1
-    | none ↦ (stop x, m)
-  ]
-
--- A builtin's error after `hidden`, or Base's source's method where the builtin deferred (#2065).
-abbrev pub settled : Option (List CodeInfo) → List ℕ → List Value → Step Called × Machine → Step Called × Machine
-settled bs n vs (done c, m) = (done c, m)
-settled bs n vs (stop x, m) = cond (defers x) (deferred bs n vs x m) (stop x, m)
-
--- A builtin's call on values with the program's methods in mind (#2064): its value, or its error unless
--- `hidden` refuses it, or, where it defers, Base's source's method (#2065).
-abbrev pub guarded : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
-guarded bs n vs m = elim (invoke n vs m).0 [
-    | done v ↦ (done (ready v), (invoke n vs m).1)
-    | stop e ↦ settled bs n vs (hidden e (invoke n vs m).1)
-  ]
-
--- A call of Base's function `n` on values in a run with the program's methods (#2064): the program's
--- method where one applies (or `MethodError` if several do, as `s_apply`), else the builtin (`guarded`).
--- Where dispatch gives up on a `where` signature (#1234), the call is refused, never the builtin's.
-abbrev pub s_found : Option (List CodeInfo) → List ℕ → Value → List Value → Option Dispatched → MS Machine Called
-s_found bs n fv vs (some NoMethod) = guarded bs n vs
-s_found bs n fv vs (some (Runs k)) = s_apply bs (decl_of fv) fv vs
-s_found bs n fv vs (some (Ambiguous a)) = s_apply bs (decl_of fv) fv vs
-s_found bs n fv vs (some GaveUp) = throw unsupported
-s_found bs n fv vs none = guarded bs n vs
-
-abbrev pub s_builtin : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
-s_builtin bs n vs m = cond (may_take n vs) (elim (b.fn_of_op (b.op_of n)) [
-    | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
-    | none ↦ guarded bs n vs m
-  ]) (guarded bs n vs m)
-
--- `builtin_call` in a run with the program's methods (#2064): Base's function by its name, as
--- `s_builtin` calls it.
-abbrev pub s_named : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
-s_named bs ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs.
-  cond (is_apply_type f) (ready_m (apply_type_m vs)) (cond (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (declare_global_m vs)) (s_builtin bs n vs)))))
 
 -- Whether declaration `t` is the program's, under the program's own abstract types up to `Any`, with
 -- `f` steps to go (#2064): no builtin type is above it, so none of Base's methods takes its instances.
@@ -673,9 +629,206 @@ owned_arg st ds (typ (ty_a h) n ∷ rest) = elim (get_elem? st h) [
   ]
 owned_arg st ds other = false
 
+-- Whether a value is an instance of a type the program declared under its own abstract types up to `Any`
+-- (#2082): `owned_from`'s.
+abbrev pub owned_value : List Decl → Value → Bool
+owned_value ds (instance d n x) = owned_from (length ds) ds d && not (nt.is_named ds d)
+owned_value ds (ref d c n) = owned_from (length ds) ds d
+owned_value ds other = false
+
+abbrev pub all_owned : List Decl → List Value → Bool
+all_owned ds [] = true
+all_owned ds (v ∷ vs) = owned_value ds v && all_owned ds vs
+
+-- A builtin's `MethodError` for Base's `g` on `xs`, from its call of `n`, where no method of the
+-- program's applies to `xs` (#2082). For a function `fresh` names it is refused (R1512) unless it is
+-- rc1's own: the builtin's inner calls stand for rc1's generic methods, which may meet a method of the
+-- program's on the way (rc1's `>` calls `<`, which calls `isless`; its `+(a, b, c)` calls `+(a, b)`).
+-- It is rc1's where the call was of `g` itself, `closed`, on values of the program's types under `Any`.
+abbrev pub unmatched : List ℕ → List ℕ → List Value → List Decl → Exception
+unmatched n g xs ds = cond (fresh g && not (same n g && closed g && all_owned ds xs)) (refused 1512) (method_error g xs)
+
+-- Where a builtin's inner call met a method of the program's (#2064): rc1's generic method, which calls
+-- it, runs from Base's source if the prelude has it (R1507, `deferred`). Only for a value of the
+-- program's type under `Any` first (#2082): for one under Base's abstract types (`Real`), rc1 may pick a
+-- method of that type (`first(x::Number)`) that the prelude doesn't hold, so the call is refused (R1512).
+abbrev pub met : List Decl → List Value → Exception
+met ds (x ∷ xs) = cond (owned_value ds x) (refused 1507) (refused 1512)
+met ds [] = refused 1512
+
+-- A builtin's `MethodError` for Base's `g` on `xs`, from its call of `n` (#2064): it stands where no
+-- method of the program's applies (but `unmatched`); where one does, the builtin went past a method that
+-- Julia's own `first`, `last` or destructuring would call (`met`).
+abbrev pub hidden : List ℕ → Exception → MS Machine Called
+hidden n (method_error g xs) m = cond (may_take g xs) (elim (b.fn_of_op (b.op_of g)) [
+    | some fv ↦ elim (probe fv xs m).0 [
+        | some NoMethod ↦ (stop (unmatched n g xs (pr.Defs.decls (Process.defs (Machine.process m)))), (probe fv xs m).1)
+        | some other ↦ (stop (met (pr.Defs.decls (Process.defs (Machine.process m))) xs), (probe fv xs m).1)
+        | none ↦ (stop (unmatched n g xs (pr.Defs.decls (Process.defs (Machine.process m)))), (probe fv xs m).1)
+      ]
+    | none ↦ (stop (method_error g xs), m)
+  ]) (stop (method_error g xs), m)
+hidden n other m = (stop other, m)
+
+-- Whether a builtin's refusal defers its call to Base's own source (#2065): the builtin stands for rc1's
+-- methods of its function, and where rc1's method for the arguments is one the prelude gives as Julia
+-- source, the builtin says so by this refusal. 1507: its `MethodError` went past a method of the
+-- program's (`hidden`), so rc1's generic method, which calls the program's, is the one that runs.
+abbrev pub defers : Exception → Bool
+defers (refused c) = eqb c 1507
+defers other = false
+
+-- What dispatch found for a deferred call (#2065): a method runs (`s_apply`, `MethodError` if several
+-- apply); with none, the builtin's refusal `x` stands.
+abbrev pub deferred_found : Option (List CodeInfo) → Value → List Value → Exception → Option Dispatched → MS Machine Called
+deferred_found bs fv vs x (some NoMethod) = throw x
+deferred_found bs fv vs x (some (Runs k)) = s_apply bs (decl_of fv) fv vs
+deferred_found bs fv vs x (some (Ambiguous a)) = s_apply bs (decl_of fv) fv vs
+deferred_found bs fv vs x (some GaveUp) = throw x
+deferred_found bs fv vs x none = throw x
+
+-- Whether entry `k` of the table is one Base's own source made (#2065): of a world no later than the one
+-- Base was sealed at.
+abbrev pub base_entry : pr.Defs → ℕ → Bool
+base_entry defs k = pr.sealed defs && elim (get_elem? (pr.Defs.table defs) k) [
+    | some e ↦ leb (Entry.min e) (pr.Defs.base_world defs)
+    | none ↦ false
+  ]
+
+-- Whether the prelude's methods of Base's `n` are rc1's choice for `vs` (#2082): always but for a
+-- function `fresh` names, whose prelude methods are rc1's generic ones (`<(x, y) = isless(x, y)`), which
+-- rc1 picks for values of the program's types under `Any` alone (`all_owned`); for others it has more
+-- specific methods the prelude doesn't hold (`<(x::Real, y::Real)`, `<(t1::Tuple, t2::Tuple)`).
+abbrev pub prelude_fits : List ℕ → List Value → Machine → Bool
+prelude_fits n vs m = not (fresh n) || all_owned (pr.Defs.decls (Process.defs (Machine.process m))) vs
+
+-- Base's function `n` called on `vs` where its builtin deferred with `x` (#2065): the method dispatch
+-- finds among Base's source's methods of `n` runs (`deferred_found`), where those are rc1's choice
+-- (`prelude_fits`); else the refusal stands.
+abbrev pub deferred : Option (List CodeInfo) → List ℕ → List Value → Exception → MS Machine Called
+deferred bs n vs x m = elim (b.fn_of_op (b.op_of n)) [
+    | some fv ↦ cond (prelude_fits n vs m) (deferred_found bs fv vs x (probe fv vs m).0 (probe fv vs m).1) (stop x, m)
+    | none ↦ (stop x, m)
+  ]
+
+-- A builtin's error after `hidden`, or Base's source's method where the builtin deferred (#2065).
+abbrev pub settled : Option (List CodeInfo) → List ℕ → List Value → Step Called × Machine → Step Called × Machine
+settled bs n vs (done c, m) = (done c, m)
+settled bs n vs (stop x, m) = cond (defers x) (deferred bs n vs x m) (stop x, m)
+
+-- Whether an argument that isn't itself the program's value holds one (#2992): inside a tuple, or a field
+-- of an instance (a named tuple's, a `Pair`'s).
+-- Whether a value is itself an instance of a type the program declared, not a named tuple's.
+abbrev pub prog_self : List Decl → Value → Bool
+prog_self ds (instance d n x) = program_decl d && not (nt.is_named ds d)
+prog_self ds (ref d c n) = program_decl d
+prog_self ds other = false
+
+abbrev pub prog_inside : List Decl → List Value → Bool
+prog_inside ds [] = false
+prog_inside ds (v ∷ vs) = (not (prog_self ds v) && nt.has_prog ds v) || prog_inside ds vs
+
+-- `==` or `isequal` on such an argument (#2992): rc1's methods of a tuple, a named tuple or a `Pair`
+-- compare their elements by `==` or `isequal` again, which may reach a method the program gave its type,
+-- but the builtin compares them by its own, so the call is refused (R1517). A program's value as the
+-- argument itself is dispatch's: its method, or rc1's generic `x === y` and `(x == y)::Bool` (the
+-- prelude's).
+abbrev pub eq_inside : List Decl → List ℕ → List Value → Bool
+eq_inside ds n vs = (same n (bytes "==") || same n (bytes "isequal")) && prog_inside ds vs
+
+-- A builtin's call on values with the program's methods in mind (#2064): its value, or its error unless
+-- `hidden` refuses it, or, where it defers, Base's source's method (#2065). A `closed` function on values
+-- of the program's types under `Any` alone has no method of rc1's (#2082): its `MethodError`, which the
+-- builtin may not give (it refuses `isless` of what isn't text or a number).
+abbrev pub guarded : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
+guarded bs n vs m = cond (eq_inside (pr.Defs.decls (Process.defs (Machine.process m))) n vs) (stop (refused 1517), m)
+  (cond (closed n && all_owned (pr.Defs.decls (Process.defs (Machine.process m))) vs) (stop (method_error n vs), m)
+  (elim (invoke n vs m).0 [
+    | done v ↦ (done (ready v), (invoke n vs m).1)
+    | stop e ↦ settled bs n vs (hidden n e (invoke n vs m).1)
+  ]))
+
+-- A call of Base's function `n` on values in a run with the program's methods (#2064): the program's
+-- method where one applies (or `MethodError` if several do, as `s_apply`), else the builtin (`guarded`).
+-- A method of Base's own source runs where it is rc1's choice (`prelude_fits`, #2082), else the builtin.
+-- Where dispatch gives up on a `where` signature (#1234), the call is refused, never the builtin's.
+abbrev pub s_found : Option (List CodeInfo) → List ℕ → Value → List Value → Option Dispatched → MS Machine Called
+s_found bs n fv vs (some NoMethod) m = guarded bs n vs m
+s_found bs n fv vs (some (Runs k)) m = cond (base_entry (Process.defs (Machine.process m)) k && not (prelude_fits n vs m))
+  (guarded bs n vs m) (s_apply bs (decl_of fv) fv vs m)
+s_found bs n fv vs (some (Ambiguous a)) m = s_apply bs (decl_of fv) fv vs m
+s_found bs n fv vs (some GaveUp) m = throw (refused 1581) m
+s_found bs n fv vs none m = guarded bs n vs m
+
+-- Base's function by a name no builtin holds (#2730): one whose stand-in retired to Base's source, `!=` or
+-- `>`, called by its name (a comparison chain's link) is Base's binding, its methods by dispatch; one Base
+-- doesn't bind is the builtin call's refusal.
+abbrev pub s_base : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
+s_base bs n vs m = elim (read_base n (Machine.process m)) [
+    | ok fv ↦ s_apply bs (decl_of fv) fv vs m
+    | thrown e ↦ guarded bs n vs m
+  ]
+
+abbrev pub s_builtin : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
+s_builtin bs n vs m = cond (eqb (b.op_of n) 0) (s_base bs n vs m) (cond (may_take n vs) (elim (b.fn_of_op (b.op_of n)) [
+    | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+    | none ↦ guarded bs n vs m
+  ]) (guarded bs n vs m))
+
+-- `builtin_call` in a run with the program's methods (#2064): Base's function by its name, as
+-- `s_builtin` calls it.
+abbrev pub s_named : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
+s_named bs ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs.
+  cond (is_apply_type f) (ready_m (apply_type_m vs)) (cond (is_where_op f) (ready_m (where_m n vs)) (cond (is_declare_op f) (ready_m (declare_global_m vs)) (s_builtin bs n vs)))))
+
 -- Whether a builtin's function, by its declaration, is one `opens` names (#2064).
 abbrev pub opens_decl : ℕ → Bool
 opens_decl dl = elim (b.builtin_of (function dl [])) [ | some n ↦ opens n | none ↦ false ]
+
+-- Whether a builtin's function, by its declaration, is `Core.kwcall` (#1851).
+abbrev pub sorter_decl : ℕ → Bool
+sorter_decl dl = elim (b.builtin_of (function dl [])) [ | some n ↦ same n (bytes "kwcall") | none ↦ false ]
+
+-- Whether a keyword sorter's types, after its callee's, sort for a function the program declared (#1851):
+-- the `NamedTuple`'s, then the program's function's type, as a keyword method's sorter takes them; so the
+-- sorter never replaces one of Base's.
+abbrev pub sorts_own : List Node → List Value → Bool
+sorts_own st (k ∷ typ (ty_a h) n ∷ rest) = elim (get_elem? st h) [
+    | some (Nominal t) ↦ program_decl t
+    | some other ↦ false
+    | none ↦ false
+  ]
+sorts_own st other = false
+
+-- Whether a value read as a method's argument type is a type the program declared, other than a
+-- NamedTuple's (#2082).
+abbrev pub program_type : List Node → List Decl → Value → Bool
+program_type st ds (typ (ty_a h) n) = elim (get_elem? st h) [
+    | some (Nominal t) ↦ program_decl t && not (nt.is_named ds t)
+    | some other ↦ false
+    | none ↦ false
+  ]
+program_type st ds other = false
+
+abbrev pub all_typed : List Node → List Decl → List Value → Bool
+all_typed st ds [] = true
+all_typed st ds (v ∷ vs) = program_type st ds v && all_typed st ds vs
+
+-- Whether a method's argument types, after its callee's, are at least one and each `program_type` (#2082).
+abbrev pub owned_sig : List Node → List Decl → List Value → Bool
+owned_sig st ds [] = false
+owned_sig st ds (v ∷ vs) = program_type st ds v && all_typed st ds vs
+
+-- Whether a builtin's function, by its declaration, is one `fresh` names (#2082).
+abbrev pub fresh_decl : ℕ → Bool
+fresh_decl dl = elim (b.builtin_of (function dl [])) [ | some n ↦ fresh n | none ↦ false ]
+
+-- Whether a program may add a method of these argument types, its last the rest's if `va`, to the
+-- builtin's function of declaration `dl` (#2064, #2082): one `opens` names on the program's own type
+-- first (`owned_arg`), or one `opens` or `fresh` names on the program's types alone (`owned_sig`), never
+-- as a rest.
+abbrev pub may_extend : List Node → List Decl → ℕ → List Value → Bool → Bool
+may_extend st ds dl vs va = (opens_decl dl && owned_arg st ds vs) || ((opens_decl dl || fresh_decl dl) && not va && owned_sig st ds vs)
 
 -- ---- Splatting (#2084)
 --
@@ -833,12 +986,13 @@ sees_type f p = pr.unbound (pr.cur_find f p) && md.sees_type f (Process.current 
 -- one already, or a type (#1056); Julia's error if `f` holds another value ("cannot define function f; it already has a
 -- value"); an explicit import's function as `declare_imported` allows; refused if it names a type it sees (`sees_type`, R1513),
 -- whose constructors a program can't add to yet (#2910). In a user module its value carries its qualified name (`Main.M.f`), and one whose
--- name isn't valid (an operator's) is refused (R1510): rc1 writes its type `typeof(Main.M.:⊕)`.
+-- name isn't valid (an operator's) is refused (R1510): rc1 writes its type `typeof(Main.M.:⊕)`. Not one of
+-- Base's exports that Base's source defines (`!=`, #2730): its type is written bare, `typeof(!=)` (`decl_qual`).
 abbrev pub declare_m : List ℕ → MS Machine Control
 declare_m f m = zoom machine_process (λ p.
   cond (ltb (length (pr.Defs.decls (Process.defs p))) (2 ^ 32) && ltb (suc (pr.Defs.world (Process.defs p))) (2 ^ 64))
     (elim (d.binding_case (pr.cur_find f p)) [
-      | zero ↦ cond (sees_type f p) (stop (refused 1513), p) (cond (not (eqb (length (pr.cur_qual p)) 0) && not (valid_name f)) (stop (refused 1510), p)
+      | zero ↦ cond (sees_type f p) (stop (refused 1513), p) (cond (not (eqb (length (decl_qual f p)) 0) && not (valid_name f)) (stop (refused 1510), p)
           (done next, pr.set_defs (d.declare_defs (Process.defs p) f (decl_qual f p))
             (pr.cur_define_const f (function (length (pr.Defs.decls (Process.defs p))) (pr.cur_qual p ++ f)) p)))
       | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (declare_imported f p))
@@ -872,12 +1026,13 @@ isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva
 -- `T`, a declared type; or `Type{P}` (#1700), a method of the type `P` as its constructors are (`P`'s
 -- `Core.TypeEgal`, `d.callee_node`'s), defined as `(::Type{P})(x) = …` or as an inner constructor. Any
 -- other first value isn't supported, nor `Type{Any}`, as `callee_node` refuses `Any`.
--- A method on a builtin's function (#2064, `Base.f(…) = …`) only of one `opens` names, and only on the
--- program's own type first (`owned_arg`), so that it never replaces one of Base's methods (`define_fn`, which
--- stops with `e` otherwise).
+-- A method on a builtin's function (#2064, `Base.f(…) = …`) only where `may_extend` allows it, so that it
+-- never replaces one of Base's methods (`define_fn`, which stops with `e` otherwise); and a keyword sorter, a method of
+-- `Core.kwcall`, for the program's own function (`sorts_own`, #1851).
 abbrev pub define_fn : Exception → ℕ → List Value → ℕ → Bool → MS Machine Control
 define_fn e dl vs k va m = cond (b.op_decl dl && pr.sealed (Process.defs (Machine.process m)))
-  (cond (opens_decl dl && owned_arg (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) vs)
+  (cond (may_extend (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) dl vs va
+      || sorter_decl dl && sorts_own (pr.Defs.store (Process.defs (Machine.process m))) vs)
     (define_vals (Nominal dl) vs k va m) (stop e, m))
   (define_vals (Nominal dl) vs k va m)
 
@@ -1121,17 +1276,70 @@ new_cell i dn fs m =
     (stop unsupported, m)
 
 -- `new(T, args…)`'s value (#740), kept as statement `i`'s: an immutable struct's instance, or a mutable
--- one's cell.
+-- one's cell. `Base.IncludeInto(m)` of a `baremodule` is refused (`bare_into`, #2355).
 abbrev pub new_m : ℕ → List Value → MS Machine Control
 new_m i vs m =
   let defs = Process.defs (Machine.process m) in
   elim (d.new_of (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
-    | some v ↦ stored i v m
+    | some v ↦ cond (bare_into (Machine.process m) v) (stop (refused 1520), m) (stored i v m)
     | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
         | some dn ↦ new_cell i dn (drop 1 vs) m
         | none ↦ (stop unsupported, m)
       ]
   ]
+
+-- ---- A `try`'s statements (RFC 02, #1637; napes's `enter_m`, `leave_m`, `pop_to` and `the_exception_m`)
+
+-- Whether a statement may change what a name is bound to, not only a global's value (#3140): a constant, an
+-- abstract type, a struct, or a global's declared type. In 1.14 each gives the binding a new partition.
+abbrev pub rebinds : Stmt → Bool
+rebinds (declare_const t x) = true
+rebinds (declare_type t x) = true
+rebinds (declare_struct t x mu fs ts ps) = true
+rebinds (reserve_struct t x mu fs) = true
+rebinds (fill_struct x ts) = true
+rebinds (declare_global t x) = true
+rebinds other = false
+
+abbrev pub rebinds_any : List Stmt → Bool
+rebinds_any [] = false
+rebinds_any (s ∷ ss) = rebinds s || rebinds_any ss
+
+-- The statements of `code` that a `try` entered at statement `i` covers, its catch block at `l`: those after
+-- the `enter` and before the catch block (statement `j` is element `j - 1`), as far as the code goes.
+abbrev pub covered : List Stmt → ℕ → ℕ → List Stmt
+covered code i l =
+  let after = drop (cond (leb i (length code)) i (length code)) code in
+  take (cond (leb (l - suc i) (length after)) (l - suc i) (length after)) after
+
+-- `enter l` at statement `i`: a handler opens, its catch block at `l`, in the running world, with what a catch
+-- needs to tell whether that world's globals are Verne's (`stale`). Its value, the token that `leave` and
+-- `pop_exception` name it by, is how many exceptions are being handled now.
+abbrev pub enter_m : CodeInfo → ℕ → ℕ → MS Machine Control
+enter_m ci i l m = (done next,
+  with_handling (handlers m ++ (record { target = l; world = Machine.world m;
+      rebinds = rebinds_any (covered (CodeInfo.code ci) i l); bindings = pr.cur_count (Machine.process m) } ∷ []))
+    (excs m) (put_value i (int (length (excs m))) m))
+
+-- `leave` of `n` handlers, the innermost first.
+abbrev pub leave_m : ℕ → MS Machine Control
+leave_m n m = (done next, with_handling (take (length (handlers m) - n) (handlers m)) (excs m) m)
+
+-- `pop_exception`, given its `enter`'s value: as many exceptions being handled as there were then. Any other
+-- value is code that lowering never makes (R1561).
+abbrev pub pop_to : Value → MS Machine Control
+pop_to (int d) m = (done next, with_handling (handlers m) (take d (excs m)) m)
+pop_to other m = (stop (refused 1561), m)
+
+-- `the_exception` at statement `i`: the newest exception being handled, as the value a catch block sees
+-- (`catch e`, #2898): `rf.exception_value` with the process's definitions, so Base's instance for base's
+-- `ErrorException` and `ArgumentError` and a thrown value as thrown. Verne's other exceptions have no value
+-- yet (R1563, #2953). With none being handled, it is code that lowering never makes (R1561).
+abbrev pub the_exception_m : ℕ → MS Machine Control
+the_exception_m i m = elim (top (excs m)) [
+  | some y ↦ elim (rf.exception_value y (Process.defs (Machine.process m))) [ | some v ↦ stored i v m | none ↦ (stop (refused 1563), m) ]
+  | none ↦ (stop (refused 1561), m)
+]
 
 -- Static parameter `k` (from 1) of a frame's values.
 abbrev pub static_at : List Value → ℕ → Option Value
@@ -1159,11 +1367,11 @@ local_step bs ci i (define_method f ts (v ∷ vs) b) = define_where ci f ts (v �
 local_step bs ci i (static_param k) = λ m. elim (static_at (Frame.statics (Machine.frame m)) k) [
   | some v ↦ (done next, put_value i v m)
   | none ↦ (stop (refused 1506), m) ]
--- A `try`'s statements (#2091) are refused until the evaluators run handlers (#1637).
-local_step bs ci i (enter l) = throw (refused 1560)
-local_step bs ci i (leave hs) = throw (refused 1560)
-local_step bs ci i (pop_exception h) = throw (refused 1560)
-local_step bs ci i the_exception = throw (refused 1560)
+-- A `try`'s statements (#2091, #1637).
+local_step bs ci i (enter l) = enter_m ci i l
+local_step bs ci i (leave hs) = leave_m (length hs)
+local_step bs ci i (pop_exception h) = bind (read_m ci h) pop_to
+local_step bs ci i the_exception = the_exception_m i
 local_step bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
 local_step bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
 local_step bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
@@ -1219,13 +1427,26 @@ s_splat_m bs ci (it ∷ f ∷ args) = bind (read_m ci it) (λ iv. bind (read_m c
   (λ cs. s_splat_then bs fv (splats cs))))
 s_splat_m bs ci other = throw unsupported
 
+-- `Base.rethrow()` (#2091), with no arguments, which lowering calls at the end of a `finally`'s handler
+-- (`linear_ir.jl:563`). With arguments it is a call like any other of Base's names.
+abbrev pub is_rethrow : Operand → List Operand → Bool
+is_rethrow (global base n) xs = same n (bytes "rethrow") && eqb (length xs) 0
+is_rethrow other xs = false
+
+-- `Base.rethrow()`: the newest exception being handled, thrown again, the machine as it was. With none
+-- being handled, refused (R1564): code that lowering never makes.
+abbrev pub rethrow_m : MS Machine Called
+rethrow_m m = elim (top (excs m)) [ | some y ↦ (stop y, m) | none ↦ (stop (refused 1564), m) ]
+
 -- A call: its callee, then its arguments in order, then the builtin or the method's body to enter; or
--- `Core.kwcall`, or `Core._apply_iterate`. By Base's name in a run with method bodies, `s_named` (#2064).
+-- `Core.kwcall`, `Base.rethrow()`, or `Core._apply_iterate`. By Base's name in a run with method bodies,
+-- `s_named` (#2064).
 abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
 s_call_with bs ci [] = throw unsupported
 s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (ready_m (kwcall_m ci args))
+  (cond (is_rethrow f args) rethrow_m
   (cond (is_apply_iterate f) (s_splat_m bs ci args)
-  (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (ready_m (builtin_call ci f args))) (s_user_call bs ci f args)))
+  (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (ready_m (builtin_call ci f args))) (s_user_call bs ci f args))))
 
 abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Called
 s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
@@ -1279,14 +1500,21 @@ abbrev pub step_result : Step Control → Control ⊎ Result
 step_result (done c) = inl c
 step_result (stop y) = inr (finished (thrown y))
 
+-- A step's end, a throw of it caught by the running activation if it may be (`catch_in`, RFC 02): then control
+-- jumps to the catch block. It is a step's own throw, a callee's that came back to it, the depth limit's or a
+-- foreign call's answer's, all alike. So a catch costs the step that threw, and no more (napes's `caught`).
+abbrev pub caught : {S : Type 0} → Step Control × (Machine × S) → Step Control × (Machine × S)
+caught (done c, ms) = (done c, ms)
+caught (stop y, ms) = (map_step jump (catch_in y ms.0).0, ((catch_in y ms.0).1, ms.1))
+
 -- From statement `i`, with `f` steps left, through the binding's model `fa`; a step's calls run their
--- methods with the steps left after it (`r f`, #664). Past the code (which well-formed code never reaches)
--- isn't supported.
+-- methods with the steps left after it (`r f`, #664), and a throw may be caught (`caught`). Past the code
+-- (which well-formed code never reaches) isn't supported.
 abbrev pub run_from_with : {S : Type 0} → Answer S → (ℕ → CodeInfo → Machine × S → Result × (Machine × S)) → Option (List CodeInfo) → CodeInfo → ℕ → ℕ → Machine × S → Result × (Machine × S)
 run_from_with fa r bs ci zero i ms = (out_of_fuel, ms)
 run_from_with fa r bs ci (suc f) i ms = elim (stmt_at ci i) [
   | none ↦ (finished (thrown unsupported), ms)
-  | some st ↦ bind_split step_result (step_with fa (r f) bs ci i st ms) (λ c ms1. elim c [
+  | some st ↦ bind_split step_result (caught (step_with fa (r f) bs ci i st ms)) (λ c ms1. elim c [
       | next ↦ run_from_with fa r bs ci f (suc i) ms1
       | jump l ↦ run_from_with fa r bs ci f l ms1
       | returned v ↦ (finished (ok v), ms1)
@@ -1408,12 +1636,37 @@ pub data Moved : Type 0 where
 abbrev pub resumed : Suspended → Machine → Machine
 resumed c m = record { frame = Suspended.frame c; process = Machine.process m; world = Suspended.world c }
 
+-- What becomes of caller `c` once the callers above it have been tried (napes's `under`): if one of those
+-- caught, `c` still waits below it; if the exception left them all, `c` is asked (`catch_in`), with the fuel it
+-- had left, and catches it or is left too.
+abbrev pub under : Suspended → Moved → Moved
+under c (going s) = going (record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = State.m s; callers = c ∷ State.callers s; pending = State.pending s })
+under c (stopped (finished (thrown y)) m) = elim (catch_in y (resumed c m)).0 [
+  | done l ↦ going (record { code = Suspended.code c; pc = l; fuel = Suspended.fuel c; m = (catch_in y (resumed c m)).1; callers = []; pending = none })
+  | stop z ↦ stopped (finished (thrown z)) (catch_in y (resumed c m)).1
+]
+under c (stopped r m) = stopped r m
+
+-- An exception that left the running activation goes to the callers, the last (the innermost) first: each is
+-- asked, and one that doesn't catch it is popped. If none does, it ends the run.
+abbrev pub unwind : Exception → List Suspended → Machine → Moved
+unwind y [] m = stopped (finished (thrown y)) m
+unwind y (c ∷ cs) m = under c (unwind y cs m)
+
+-- A throw in the running activation, code `k` with `f` fuel left and callers `cs`: it catches it, or its callers
+-- have it (napes's `raise`). Every exception goes this way, a limit's too, which `catch_in` never catches.
+abbrev pub raise : ℕ → ℕ → List Suspended → Exception → Machine → Moved
+raise k f cs y m = elim (catch_in y m).0 [
+  | done l ↦ going (record { code = k; pc = l; fuel = f; m = (catch_in y m).1; callers = cs; pending = none })
+  | stop z ↦ unwind z cs (catch_in y m).1
+]
+
 -- A callee returned `v` to caller `c`, with `cs` below it: the caller goes on with the fuel it had left.
 abbrev pub returned_to : Suspended → List Suspended → Value → Machine → Moved
 returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
   | done k ↦ going (record { code = Suspended.code c; pc = Suspended.pc c; fuel = Suspended.fuel c;
       m = (deliver (Suspended.dest c) v (resumed c m)).1; callers = cs; pending = none })
-  | stop y ↦ stopped (finished (thrown y)) (deliver (Suspended.dest c) v (resumed c m)).1
+  | stop y ↦ raise (Suspended.code c) (Suspended.fuel c) cs y (deliver (Suspended.dest c) v (resumed c m)).1
 ]
 
 -- The caller, suspended at statement `i` of code `k` with `f` fuel left: it goes on after the statement.
@@ -1434,28 +1687,28 @@ moved lim ci bs k i f cs (plain (returned v)) m = elim (get_elem? cs (length cs 
   | some c ↦ returned_to c (take (length cs - 1) cs) v m
 ]
 moved lim ci bs k i f cs (s_call b fr dst) m = elim (body_at bs b) [
-  | none ↦ stopped (finished (thrown unsupported)) m
+  | none ↦ raise k f cs unsupported m
   | some c2 ↦ cond (ltb (length cs) lim)
       (going (record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs ++ (suspend k i f m dst ∷ []); pending = none }))
-      (stopped (finished (thrown stack_overflow)) m)
+      (raise k f cs stack_overflow m)
 ]
 moved lim ci bs k i f cs (s_ask q dst) m =
   going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = some (record { request = q; dest = dst }) })
 
 -- One move of the running activation, which sees no binding: with no fuel left, the run ends out of fuel
--- (as `run_from_with` at zero); else a step, which spends one; a throw ends the run (no handlers yet). Code
--- that isn't there, or a statement past it, isn't supported. The drivers never move a state with a request
+-- (as `run_from_with` at zero); else a step, which spends one; a throw goes to the innermost open handler,
+-- here or in a caller (`raise`). Code that isn't there, or a statement past it, isn't supported. The drivers never move a state with a request
 -- record on top (`turn` serves it first).
 abbrev pub move : ℕ → CodeInfo → Option (List CodeInfo) → State → Moved
 move lim ci bs s = elim (State.fuel s) [
   | zero ↦ stopped out_of_fuel (State.m s)
   | suc f ↦ elim (code_at ci bs (State.code s)) [
-      | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+      | none ↦ raise (State.code s) f (State.callers s) unsupported (State.m s)
       | some c ↦ elim (stmt_at c (State.pc s)) [
-          | none ↦ stopped (finished (thrown unsupported)) (State.m s)
+          | none ↦ raise (State.code s) f (State.callers s) unsupported (State.m s)
           | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
               | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (s_step bs c (State.pc s) st (State.m s)).1
-              | stop y ↦ stopped (finished (thrown y)) (s_step bs c (State.pc s) st (State.m s)).1
+              | stop y ↦ raise (State.code s) f (State.callers s) y (s_step bs c (State.pc s) st (State.m s)).1
             ]
         ]
     ]
@@ -1463,14 +1716,14 @@ move lim ci bs s = elim (State.fuel s) [
 
 -- The drivers' serving of a request record on top, through the binding's model `fa` from its state `s`: the
 -- call made as the recursion makes it (`answered`), and the record replaced by the reply, delivered to the
--- activation below, which goes on; or the run halted. It spends no fuel: the foreign call's statement spent
--- its unit.
+-- activation below, which goes on; or a throw, which that activation may catch (`raise`, RFC 02). It spends no
+-- fuel: the foreign call's statement spent its unit.
 abbrev pub serve : {S : Type 0} → Answer S → Pending → State → S → Moved × S
 serve fa p st s = elim (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).0 [
   | done c ↦ (going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st;
       m = (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0; callers = State.callers st; pending = none }),
       (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
-  | stop y ↦ (stopped (finished (thrown y)) (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0,
+  | stop y ↦ (raise (State.code st) (State.fuel st) (State.callers st) y (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0,
       (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.1)
 ]
 

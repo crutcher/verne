@@ -413,14 +413,17 @@ from [crates/README.md](crates/README.md).
 | [docs/design/parametric.md](docs/design/parametric.md) | Parametric types and `where`: the survey and the plan for M9 |
 | [docs/design/collections.md](docs/design/collections.md) | `Pair`, `NamedTuple`, `Dict`, `Set`, `IdDict` and hashing: which output depends on hash values, and the layers for M9 |
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
+| [docs/design/keywords.md](docs/design/keywords.md) | Keyword methods: the body method, plain methods and keyword sorters rc1 lowers a definition to, and the layers for #1851 |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
 | [docs/design/modules.md](docs/design/modules.md) | Modules, bindings, `using`/`import`, `const` and `include`: Julia 1.14 surveyed, and the layers for M11 |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
+| [docs/design/exceptions.md](docs/design/exceptions.md) | `try`, `catch`, `else` and `finally`: what Julia lowers them to, what a throw does, and what is never caught |
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
 | [docs/design/speed.md](docs/design/speed.md) | How fast `verne` is, where its time goes, and how to measure both again |
 | [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
 | [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
 | [docs/design/fidelity.md](docs/design/fidelity.md) | What "the same as Julia" means: the reference profile, the classes of output, numerics and version as data |
+| [docs/rules/](docs/rules/README.md) | The rulebook of Julia: what 1.14 does where a reader of its manual could guess wrong, each rule with a program and how far you can rely on it |
 | [docs/design/text.md](docs/design/text.md) | Strings, `show` and `print` as generic functions, and IO values: the survey and the plan for M10's text |
 | [docs/design/proofs-about-programs.md](docs/design/proofs-about-programs.md) | A first claim from a program's bytes to the binary, proved; the Jules and Juliette calculi against Verne; first theorems for proofs about programs |
 | [docs/design/base-inventory.md](docs/design/base-inventory.md) | How far each file of Julia 1.14's `base/` gets through Verne, and the gaps that stop the most |
@@ -478,4 +481,6 @@ from [crates/README.md](crates/README.md).
 To build Verne you need the Rattle compiler, built from source: [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md).
 Then `bazel build //crates/verne/cli/verne` builds the binary,
 `bazel-bin/crates/verne/cli/verne/verne FILE.jl` runs a program, and `tools/shell/presubmit.sh` runs
-every check.
+every check. Julia's pinned source (`base/`, `stdlib/`) is fetched by Bazel as `@julia_src`, and
+`//crates/verne/cli/verne:verne_lib` is the binary with the stdlib in its runfiles
+([bazel/julia/README.md](bazel/julia/README.md)).
