@@ -76,7 +76,9 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
    table; logs under `build/layer_check/`; [AGENTS.md](../../../AGENTS.md#a-layers-checks-beyond-the-loop)
    says what each step guards). Any other check through `bun tools/typescript/src/judge.ts NAME`:
    silent when it holds, a next step per violation; a long one in the background, then `judge.ts wait
-   ID`, never `sleep`-and-`tail`. Fixtures, laws and mutation runs: [references/checks.md](references/checks.md).
+   ID`, never `sleep`-and-`tail`; `judge.ts bazel build ...` keeps going, so fix every failing target
+   at once. Rebase with `bun tools/typescript/src/restack.ts`, which prints only the conflicts left.
+   Fixtures, laws and mutation runs: [references/checks.md](references/checks.md).
 
 ## Rules that cost a cycle when missed
 

@@ -13,7 +13,9 @@ written is [STYLE.md](STYLE.md).
 
 **An agent arriving cold**, on another machine or as a contributor's agent, starts at
 [docs/AGENT_START.md](docs/AGENT_START.md): the doctor, picking a `claim:any` item, the claim
-comment, the checks, and the hand-off.
+comment, the checks, and the hand-off. **Claim in one call:** on your layer's branch,
+`tools/python/schedule.py claim N --layers ... --paths ...` (`--branch` defaults to the current branch,
+`--agent` to `$VERNE_AGENT`, else the branch's `<login>/<ref>`).
 
 ## Before writing code
 
@@ -95,7 +97,9 @@ rules are in `tools/typescript/src/judge_rules.json`, and `--list` names them). 
 check holds; each violation prints a line with its next step, and the whole output goes to
 `build/judge/`. A long check runs with run_in_background, then `judge.ts wait ID` gives its verdict in
 one call: never `sleep` and `tail` (#3448: agents read and interpreted about 57 tool outputs per
-layer by hand).
+layer by hand). `judge.ts bazel build|test ...` adds `--keep_going`, so every failing target's errors
+show at once: fix them all, then rebuild only those targets; `judge.ts layer_check --crates C` prints
+only the steps that failed.
 - **Changed an error enum, a value variant, or any type a driver matches on** (`IntError`, `Value`,
   `Exception`, ...): also build `//tests/drivers/...`. The difftest drivers match those types, and
   a missing arm otherwise fails the full presubmit late (B89, #2902's `NotBig`).
@@ -136,7 +140,15 @@ layer by hand).
   agent's PR body was overwritten by another's, and a PR briefly said it closed the wrong issue.
 - **Pace GitHub calls,** about 3 s apart. Every agent shares one account's rate limit; on a limit,
   wait (`handoff.sh` retries by itself).
-- **Don't poll with `sleep`.** Run long jobs in the background and wait for their notification.
+- **Don't poll with `sleep`, and wait on a job once.** Run long jobs in the background. A judged run:
+  `judge.ts wait ID`. Any other job: run it through `quiet.sh`, or end it with `; echo "# exit $?"`
+  into a log, then `judge.ts NAME --log FILE --wait` once (#3448: polls and output reads were about
+  25 lone turns per layer).
+- **Rebase in one call:** `bun tools/typescript/src/restack.ts [--onto BASE] [--check "RULESET
+  ARGS"]... [--push]` moves your branch, and the stack's lower branches with it (`--update-refs`), onto
+  `origin/main`. It skips lower layers that landed as squash merges, resolves row files, and prints
+  only the conflicts left, as three sides: edit those hunks, then `restack.ts --continue` (#3448: a
+  rebase took about 18 turns).
 - **Never `pkill`;** stop your own processes with `tools/shell/stop.sh`.
 
 ## Rules
