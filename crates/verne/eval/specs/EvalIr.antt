@@ -15,7 +15,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
 from std.Option use Option, some, none
 from Rattle.base.specs use fn_bare, fn_qualified
 from Rattle.eval.specs.BaseNames use is_base_export
-from Rattle.base.specs use Value, ref, bool, symbol, module_v, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, bigfloat, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
+from Rattle.base.specs use Value, Values, vnil, vcons, ref, bool, symbol, module_v, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, bigfloat, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
 from Rattle.base.specs use exception_kind
 from Rattle.base.types use values-ExceptionKind as ExceptionKind, Unsupported, Exhausted, StackOverflowError
 from text.TextBytes use bytes
@@ -598,6 +598,23 @@ abbrev pub may_take : List ℕ → List Value → Bool
 may_take g [] = false
 may_take g (x ∷ xs) = program_value x && (opens g || fresh g)
 
+-- Whether a value is an instance of a type Base's own source declared (#3194): `missing`, an exception
+-- of `boot.jl`'s. rc1's Base gives such types methods of its functions that the prelude may not hold
+-- (`missing.jl`'s `+(::Missing, ::Number)`, `!(::Missing)`, …).
+abbrev pub base_value : pr.Defs → Value → Bool
+base_value defs (instance d n x) = program_decl d && pr.bases_decl defs d
+base_value defs (ref d c n) = program_decl d && pr.bases_decl defs d
+base_value defs other = false
+
+abbrev pub any_base : pr.Defs → List Value → Bool
+any_base defs [] = false
+any_base defs (v ∷ vs) = base_value defs v || any_base defs vs
+
+-- Whether a call of Base's `g` on `xs` may meet a method of Base's own source on its own types (#3194):
+-- one `fresh` names, with such a value anywhere among the arguments (`==(::Any, ::Missing)`).
+abbrev pub meets_base : List ℕ → List Value → Machine → Bool
+meets_base g xs m = fresh g && any_base (Process.defs (Machine.process m)) xs
+
 -- What dispatch finds for a call of `fv` on `xs`, its type interned as `s_apply` interns it; none where
 -- the type can't be had (then the builtin answers).
 abbrev pub probe : Value → List Value → Machine → Option Dispatched × Machine
@@ -659,16 +676,18 @@ met ds [] = refused 1512
 
 -- A builtin's `MethodError` for Base's `g` on `xs`, from its call of `n` (#2064): it stands where no
 -- method of the program's applies (but `unmatched`); where one does, the builtin went past a method that
--- Julia's own `first`, `last` or destructuring would call (`met`).
+-- Julia's own `first`, `last` or destructuring would call (`met`). One with a value of a type Base's
+-- source declared among the arguments is refused (R1518, #3194): rc1 may have a method of that type the
+-- prelude doesn't hold (`-(::Missing) = missing`).
 abbrev pub hidden : List ℕ → Exception → MS Machine Called
-hidden n (method_error g xs) m = cond (may_take g xs) (elim (b.fn_of_op (b.op_of g)) [
+hidden n (method_error g xs) m = cond (any_base (Process.defs (Machine.process m)) xs) (stop (refused 1518), m) (cond (may_take g xs) (elim (b.fn_of_op (b.op_of g)) [
     | some fv ↦ elim (probe fv xs m).0 [
         | some NoMethod ↦ (stop (unmatched n g xs (pr.Defs.decls (Process.defs (Machine.process m)))), (probe fv xs m).1)
         | some other ↦ (stop (met (pr.Defs.decls (Process.defs (Machine.process m))) xs), (probe fv xs m).1)
         | none ↦ (stop (unmatched n g xs (pr.Defs.decls (Process.defs (Machine.process m)))), (probe fv xs m).1)
       ]
     | none ↦ (stop (method_error g xs), m)
-  ]) (stop (method_error g xs), m)
+  ]) (stop (method_error g xs), m))
 hidden n other m = (stop other, m)
 
 -- Whether a builtin's refusal defers its call to Base's own source (#2065): the builtin stands for rc1's
@@ -699,9 +718,13 @@ base_entry defs k = pr.sealed defs && elim (get_elem? (pr.Defs.table defs) k) [
 -- Whether the prelude's methods of Base's `n` are rc1's choice for `vs` (#2082): always but for a
 -- function `fresh` names, whose prelude methods are rc1's generic ones (`<(x, y) = isless(x, y)`), which
 -- rc1 picks for values of the program's types under `Any` alone (`all_owned`); for others it has more
--- specific methods the prelude doesn't hold (`<(x::Real, y::Real)`, `<(t1::Tuple, t2::Tuple)`).
+-- specific methods the prelude doesn't hold (`<(x::Real, y::Real)`, `<(t1::Tuple, t2::Tuple)`). With a
+-- value of a type Base's source declared among them (`any_base`, #3194), the prelude holds every method of
+-- rc1's on that type that is more specific than the one dispatch finds (`missing.jl`'s `==`, `isequal`,
+-- `<` and `isless`; rc1's `<=`, `>` and `>=` of `missing` are the generic ones), so that one is rc1's.
 abbrev pub prelude_fits : List ℕ → List Value → Machine → Bool
 prelude_fits n vs m = not (fresh n) || all_owned (pr.Defs.decls (Process.defs (Machine.process m))) vs
+  || any_base (Process.defs (Machine.process m)) vs
 
 -- Base's function `n` called on `vs` where its builtin deferred with `x` (#2065): the method dispatch
 -- finds among Base's source's methods of `n` runs (`deferred_found`), where those are rc1's choice
@@ -741,13 +764,33 @@ abbrev pub eq_reach : pr.Defs → List ℕ → Bool
 eq_reach d n = (same n (bytes "==") && own_fn d (b.fn_of_op (b.op_of (bytes "=="))))
   || (same n (bytes "isequal") && (own_fn d (b.fn_of_op (b.op_of (bytes "=="))) || own_fn d (b.fn_of_op (b.op_of (bytes "isequal")))))
 
+-- Whether a value holds an instance of a type Base's source declared (#3194): itself, inside a tuple, or
+-- in an instance's fields, as `nt.has_prog`.
+abbrev mutual
+  pub has_base : pr.Defs → Value → Bool
+  has_base d (tuple xs) = any_base_of d xs
+  has_base d (instance k n x) = (program_decl k && pr.bases_decl d k) || has_base d x
+  has_base d (ref k c n) = program_decl k && pr.bases_decl d k
+  has_base d other = false
+  pub any_base_of : pr.Defs → Values → Bool
+  any_base_of d vnil = false
+  any_base_of d (vcons x xs) = has_base d x || any_base_of d xs
+
+-- Whether any of the values holds one.
+abbrev pub bases_in : pr.Defs → List Value → Bool
+bases_in d [] = false
+bases_in d (v ∷ vs) = has_base d v || bases_in d vs
+
 -- `==` or `isequal` on such an argument where its element comparisons may reach a program's method
--- (#2992): the builtin compares the elements by its own, so the call is refused (R1517). With no such
+-- (#2992), or, for these and `<`, `<=` and `isless`, a method of Base's source on its own types
+-- (`bases_in`, #3194: rc1's `(1, missing) == (1, 2)` and `(1, missing) < (1, missing)` are `missing`): the
+-- builtin compares the elements by its own, so the call is refused (R1517). With no such
 -- method, the builtin's comparison of the program's values is rc1's generic `x === y` and
 -- `(x == y)::Bool` (the prelude's), and it answers. A program's value as the argument itself is
 -- dispatch's: its method, or those generic ones.
 abbrev pub eq_inside : pr.Defs → List ℕ → List Value → Bool
-eq_inside d n vs = (same n (bytes "==") || same n (bytes "isequal")) && prog_inside (pr.Defs.decls d) vs && eq_reach d n
+eq_inside d n vs = (same n (bytes "==") || same n (bytes "isequal") || same n (bytes "<") || same n (bytes "<=")
+  || same n (bytes "isless")) && prog_inside (pr.Defs.decls d) vs && (eq_reach d n || bases_in d vs)
 
 -- A builtin's call on values with the program's methods in mind (#2064): its value, or its error unless
 -- `hidden` refuses it, or, where it defers, Base's source's method (#2065). A `closed` function on values
@@ -755,7 +798,8 @@ eq_inside d n vs = (same n (bytes "==") || same n (bytes "isequal")) && prog_ins
 -- builtin may not give (it refuses `isless` of what isn't text or a number).
 abbrev pub guarded : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
 guarded bs n vs m = cond (eq_inside (Process.defs (Machine.process m)) n vs) (stop (refused 1517), m)
-  (cond (closed n && all_owned (pr.Defs.decls (Process.defs (Machine.process m))) vs) (stop (method_error n vs), m)
+  (cond (closed n && all_owned (pr.Defs.decls (Process.defs (Machine.process m))) vs
+      && not (any_base (Process.defs (Machine.process m)) vs)) (stop (method_error n vs), m)
   (elim (invoke n vs m).0 [
     | done v ↦ (done (ready v), (invoke n vs m).1)
     | stop e ↦ settled bs n vs (hidden n e (invoke n vs m).1)
@@ -806,7 +850,7 @@ s_kw bs vs m = elim (b.fn_of_op (b.op_of (bytes "kwcall"))) [
 -- (#1851; a shorter sorter's call of `#kwcall_self#`), one no builtin holds by `s_base`, any other's the
 -- program's method where one applies (`s_found`), else the builtin (`guarded`).
 abbrev pub s_builtin : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
-s_builtin bs n vs m = cond (same n (bytes "kwcall")) (s_kw bs vs m) (cond (eqb (b.op_of n) 0) (s_base bs n vs m) (cond (may_take n vs) (elim (b.fn_of_op (b.op_of n)) [
+s_builtin bs n vs m = cond (same n (bytes "kwcall")) (s_kw bs vs m) (cond (eqb (b.op_of n) 0) (s_base bs n vs m) (cond (may_take n vs || meets_base n vs m) (elim (b.fn_of_op (b.op_of n)) [
     | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
     | none ↦ guarded bs n vs m
   ]) (guarded bs n vs m)))
@@ -1312,13 +1356,22 @@ new_cell i dn fs m =
       (with_process (pr.alloc (record { decl = dn.0; name = dn.1; fields = fs }) (Machine.process m)) m))
     (stop unsupported, m)
 
+-- Whether `v` is an instance of a type the program declared that `print` would take for Base's `missing`
+-- (#3194): one named `Missing` that Base's source didn't declare. `print` writes `missing` by its type's
+-- name, as rc1's `show(io::IO, x::Missing)` does (`b.print_value`), and can't tell the two apart.
+abbrev pub own_missing : pr.Defs → Value → Bool
+own_missing d (instance k n x) = same n (bytes "Missing") && not (pr.bases_decl d k)
+own_missing d other = false
+
 -- `new(T, args…)`'s value (#740), kept as statement `i`'s: an immutable struct's instance, or a mutable
--- one's cell. `Base.IncludeInto(m)` of a `baremodule` is refused (`bare_into`, #2355).
+-- one's cell. `Base.IncludeInto(m)` of a `baremodule` is refused (`bare_into`, #2355), and an instance of
+-- a program's own type named `Missing` (`own_missing`, R1519, #3194).
 abbrev pub new_m : ℕ → List Value → MS Machine Control
 new_m i vs m =
   let defs = Process.defs (Machine.process m) in
   elim (d.new_of (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
-    | some v ↦ cond (bare_into (Machine.process m) v) (stop (refused 1520), m) (stored i v m)
+    | some v ↦ cond (bare_into (Machine.process m) v) (stop (refused 1520), m)
+        (cond (own_missing defs v) (stop (refused 1519), m) (stored i v m))
     | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
         | some dn ↦ new_cell i dn (drop 1 vs) m
         | none ↦ (stop unsupported, m)
