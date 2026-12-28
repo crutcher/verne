@@ -137,3 +137,9 @@ test("streams: a warning from Julia's C code is in the row of the program that c
   const wrote = { t001: ["", ""], t002: ["", warning("B")], t003: ["", "from Julia\n"], t004: ["before after\n", `left\n${warning("C")}right\n`], t005: ["", ""] };
   for (const [f, [one, two]] of Object.entries(wrote)) expect(row(image, f)).toContain(`struct Nothing empty, ${bytes(one!)}, ${bytes(two!)})`);
 });
+
+test("detours: the exporter's own function isn't in an image, and what it finds is", () => {
+  const { image } = batch(at("binders"));
+  expect(image).not.toMatch(/detours|Main\.Export/);
+  expect(image).toContain("table_find‹");
+});

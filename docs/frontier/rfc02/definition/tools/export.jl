@@ -642,10 +642,16 @@ function detours()
     nothing
 end
 function look_at_detours!(t::Trace)
+    # Keep the nested dispatch questions, but do not export our driver
+    # or the binding it uses to reach the prelude. Preserve prior uses.
+    entry = Tuple{typeof(detours)}
+    called, asked = entry in K.QUESTIONS, (K, :P) in K.ASKED
     lent = copy(K.LOANS)
     K.run(detours, Any[], WORLD[]) do st
         st.frames[end].code.method === only(methods(detours)) || look(st, t)
     end
+    called || delete!(K.QUESTIONS, entry)
+    asked || delete!(K.ASKED, (K, :P))
     empty!(K.LOANS); merge!(K.LOANS, lent)
 end
 
