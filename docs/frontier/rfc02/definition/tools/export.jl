@@ -20,7 +20,7 @@
 module Export
 
 const HERE = @__DIR__
-VERSION == v"1.14.0-rc1" || error("this is for Julia 1.14.0-rc1")
+VERSION in (v"1.14.0-rc1", v"1.14.0-rc2") || error("expected Julia 1.14.0-rc1 or rc2")
 include("toy.jl")
 const K = Toy
 
@@ -1380,7 +1380,7 @@ function one(program, call, name)
     g = gather([p], [callee, arguments])
     threw, answer = p.ended
     write_file(joinpath(HERE, "..", "src", name * ".antt"), g, function (io)
-            println(io, "-- What `", call, "` runs in Julia 1.14.0-rc1, as data: `callee` and `arguments` go in, and `image` is what the run needs.")
+            println(io, "-- What `", call, "` runs in Julia $(VERSION), as data: `callee` and `arguments` go in, and `image` is what the run needs.")
             println(io, "-- Written by tools/export.jl from the program ", basename(program), ":")
             foreach(l -> println(io, "--     ", l), eachline(program))
             println(io, "-- rc1 ", threw ? "throws " : "answers ", shown(answer), !threw && plain(answer) ? string(", here `", whole(val(answer)), "`") : "",
@@ -1506,7 +1506,7 @@ function batch(file, outdir, mode = "")
     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
     pairs(xs) = [(string("(", whole(a), ", ", whole(b), ", ", w, ")"), string(i - 1, " ", note)) for (i, (a, b, w, note)) in enumerate(xs)]
     write_file(joinpath(outdir, name * ".antt"), g, function (io)
-            println(io, "-- Small programs and how they end in Julia 1.14.0-rc1, as data: `image` is what all of them need. `calls` has each function with")
+            println(io, "-- Small programs and how they end in Julia $(VERSION), as data: `image` is what all of them need. `calls` has each function with")
             println(io, "-- its answer, `throws` each that throws, with the exception, where a gap is what can't be compared, and `leavers` each that leaves, with its status. Then what it writes to the")
             println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
