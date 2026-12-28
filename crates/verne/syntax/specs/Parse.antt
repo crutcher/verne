@@ -41,7 +41,7 @@ from native.List use get_or, length
 from text.TextBytes use bytes
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌, ◌∷◌, reverse
+from std.List use List, [], ◌++◌, ◌∷◌, reverse, map
 from std.Option use Option, none, some
 
 -- JuliaSyntax's `ParseState`, without its stream.
@@ -164,7 +164,7 @@ pub data Which : Type 0 where
   Paren : Bool → Bool → Which
   -- `parse_string`, with `raw`, and its loop
   StringOf : Bool → Which
-  StringLoop : StrState → List ℕ → Which
+  StringLoop : StrState → List Mark → Which
   -- `parse_cat`, with its closer and `end_is_symbol`
   CatOf : Kind → Bool → Which
   -- `parse_array`, with its mark, closer and `end_is_symbol`, and its loop with the order to restore,
@@ -1649,11 +1649,22 @@ steal at n s =
     let empty : Bool = elim (node_at (suc at) s) [ | none ↦ false | some m ↦ eqb m.span n ] in
     cond (stealable at n s) (give (cond empty 1 0) (narrow at n empty (widen at n s))) (give 0 s)
 
--- Each indentation node takes `n` bytes from the chunk after it, which goes if it empties. It gives 1
--- if a chunk is left.
-abbrev pub dedent : List ℕ → ℕ → Bool → Stream → Stream
-dedent [] n left s = give (cond left 1 0) s
-dedent (p ∷ rest) n left s = let s1 = steal p n s in dedent rest n (left || eqb s1.value 0) s1
+-- A mark remembers both the node to widen and where to compare the prefix (#3040).
+abbrev pub indent_nodes : List Mark → List ℕ
+indent_nodes = map Mark.count
+
+-- A blank line loses the whole prefix if it starts with it, and nothing otherwise.
+abbrev pub has_indent : List ℕ → ℕ → ℕ → ℕ → Bool
+has_indent src at ref_i n =
+    leb (at + n) (length src) && leb (ref_i + n) (length src) && eqb (common src at ref_i n) n
+
+-- Each matching indentation node takes the prefix from the chunk after it. The chunk goes
+-- if it empties. The result has value 1 if a chunk is left.
+abbrev pub dedent : List Mark → ℕ → ℕ → Bool → Stream → Stream
+dedent [] ref_i n left s = give (cond left 1 0) s
+dedent (p ∷ rest) ref_i n left s =
+    let s1 = cond (has_indent s.src p.byte ref_i n) (steal p.count n s) (give 0 s) in
+    dedent rest ref_i n (left || eqb s1.value 0) s1
 
 -- `parse_string`'s state at its start.
 abbrev pub string_start : Mark → Kind → Bool → StrState
@@ -1679,11 +1690,11 @@ string_close st had_end ctx s =
       (invisible_error trivia_flag (bytes "unterminated string literal") s)
 
 -- The end of `parse_string`: dedenting, the closing delimiter and the node.
-abbrev pub string_end : StrState → List ℕ → Ctx → Stream → Stream
+abbrev pub string_end : StrState → List Mark → Ctx → Stream → Stream
 string_end st indents ctx s =
     let had_end = same (peek_k ctx s) st.delim in
     let n = dedent_width st had_end in
-    let s1 = cond (st.triple && leb 1 n) (dedent indents n st.others s) (give (cond st.any 1 0) s) in
+    let s1 = cond (st.triple && leb 1 n) (dedent indents st.ref_i n st.others s) (give (cond st.any 1 0) s) in
     emit st.mark (cond (is_string_delim st.delim) StringLit Cmdstring) (cond st.triple 256 0 + cond st.raw 512 0)
       (string_close st had_end ctx s1)
 
@@ -1742,17 +1753,21 @@ only_newline t src =
 abbrev pub first_newline : StrState → Ahead → List ℕ → Bool
 first_newline st t src = st.triple && st.first && only_newline t src
 
--- A chunk at the start of a line in a triple-quoted string: its indentation counts.
+-- A chunk at the start of a line that may lose indentation.
 abbrev pub dedents : StrState → Ahead → List ℕ → Bool
 dedents st t src = st.triple && st.prev_newline && not (is_newline_byte (first_byte t src))
 
--- The indentation so far, with this chunk's.
+-- The manual excludes lines of just spaces or tabs when choosing the prefix (#3040, ADR 0001, case 0014).
+-- A line break ends a chunk. Spaces before an interpolation or the closing quotes
+-- have no line break in their chunk and still count.
 abbrev pub indent_state : StrState → Ahead → List ℕ → StrState
 indent_state st t src =
-    cond st.has_ref
-      (record st { has_len = true;
-                   ref_len = min_len st.has_len st.ref_len (common src t.first st.ref_i (min_len st.has_len st.ref_len t.length)) })
-      (record st { has_ref = true; ref_i = t.first; has_len = true; ref_len = indentation src t.first t.length })
+    let w = indentation src t.first t.length in
+    cond (ltb w t.length && is_newline_byte (get_or src (t.first + w) 0)) st
+      (cond st.has_ref
+         (record st { has_len = true;
+                      ref_len = min_len st.has_len st.ref_len (common src t.first st.ref_i (min_len st.has_len st.ref_len t.length)) })
+         (record st { has_ref = true; ref_i = t.first; has_len = true; ref_len = w }))
 
 -- The state after a chunk.
 abbrev pub chunk_state : StrState → Ahead → List ℕ → StrState
@@ -1763,10 +1778,11 @@ chunk_state st t src =
                  any = true; others = st1.others || not dedent }
 
 -- The indentation nodes after a chunk.
-abbrev pub chunk_indents : StrState → Ahead → List ℕ → Stream → List ℕ
-chunk_indents st t indents s = cond (dedents st t s.src) (indents ++ [ suc s.count ]) indents
+abbrev pub chunk_indents : StrState → Ahead → List Mark → Stream → List Mark
+chunk_indents st t indents s =
+    cond (dedents st t s.src) (indents ++ [ record { byte = t.first; count = suc s.count } ]) indents
 
--- A chunk, after an indentation node if its indentation counts.
+-- A chunk, after an indentation node if its prefix may be removed.
 abbrev pub chunk_stream : StrState → Ahead → Ctx → Stream → Stream
 chunk_stream st t ctx s = bump_c (cond st.raw 512 0) ctx (cond (dedents st t s.src) (put_tombstone s) s)
 
@@ -1775,7 +1791,7 @@ abbrev pub string_error : Kind → Bool
 string_error k = same k ErrorInvalidInterpolationTerminator || same k ErrorBidiFormatting || same k ErrorInvalidUTF8
 
 -- `parse_string`'s loop over chunks and interpolations, with the indentation nodes so far.
-abbrev pub parse_string_loop : Go → Go → StrState → List ℕ → Ctx → Stream → Stream
+abbrev pub parse_string_loop : Go → Go → StrState → List Mark → Ctx → Stream → Stream
 parse_string_loop go again st indents ctx s =
     let t = peek_t 1 ctx s in
     let k = t.kind in

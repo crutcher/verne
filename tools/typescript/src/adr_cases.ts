@@ -130,6 +130,13 @@ export function cases(): Case[] {
         "tests/conformance/run/known_differences.txt", "crates/verne/eval/specs/Text.antt", "tools/julia/difftest/eval.jl",
       ],
     },
+    {
+      n: "0014",
+      file: "0014-blank-indentation.md",
+      issue: 3040,
+      what: "Blank lines change the indentation of a triple-quoted string",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/syntax/specs/Parse.antt"],
+    },
   ];
 }
 

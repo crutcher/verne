@@ -4,7 +4,7 @@ What `syntax` claims, and how each claim stands (#369; the format is `tools/type
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
-| `syntax.parse_all` | `parse_all` is the spec's `parse_all`, JuliaSyntax's parser | proved: `parse_all` | `lexer.tokenize` |
+| `syntax.parse_all` | `parse_all` is the spec's `parse_all`, following JuliaSyntax with the manual's indentation rule (#3040) | proved: `parse_all` | `lexer.tokenize` |
 | `syntax.parse_validated` | `parse_validated` is the spec's parse and `validate`; a parse that reaches its end (`parse_ends`) is one tree over the whole source (`ends`, #702) | proved: `parse_validated` | `syntax.parse_all`, `syntax.tree-well_formed`, `lexer.no_end`, `lexer.lossless` |
 | `syntax.try_parse_validated` | `try_parse_validated` is `parse_validated` for a source of any length: none from 2^60 bytes on, and otherwise its result, leaves and `ends` (#1209) | proved: `try_parse_validated` | `syntax.parse_validated` |
 | `syntax.has_error` | `has_error` is `v.has_error`: whether a diagnostic is an error, not a warning (#1209) | proved: `has_error` | |
@@ -17,7 +17,8 @@ What `syntax` claims, and how each claim stands (#369; the format is `tools/type
 | `syntax.aligned-proved` | for tokens that each have bytes, `parse_all`'s leaves follow them (the spec's `aligned`): every token is a run of leaves, two glued tokens one leaf, and empty leaves anywhere (#634, #21's second claim) | proved: `parse_all` | `syntax.aligned` |
 | `syntax.aligned-lexed` | the lexer's tokens each have bytes, so `parse_all` of them has leaves that follow them (#931) | proved: `lex-positive` | `syntax.aligned-proved`, `lexer.tokenize` |
 | `syntax.tree-checked` | the parses of the difftest's texts are well formed | checked: `difftest syntax wellformed` | `syntax.well_formed` |
-| `syntax.julia` | the spec's parse is JuliaSyntax's green tree, and its diagnostics Julia's | checked: `parses_as_julia` on the conformance corpus, and `difftest syntax validate` | `lexer.julia` |
+| `syntax.julia` | the spec's parse is JuliaSyntax's green tree, except for indentation on blank lines (#3040), and its diagnostics Julia's | checked: `parses_as_julia` on the conformance corpus, and `difftest syntax validate` | `lexer.julia` |
+| `syntax.has-indent` | `has_indent` tests whether a chunk starts with the entire common prefix of spaces and tabs (#3040) | proved: `has_indent` | |
 | `syntax.depth-monotone` | a parse that never reaches its nesting limit (`settled`) is the same at every larger limit, so a larger profile only turns "nested too deeply" into a parse (RFC 12; `lemmas/Depth.antt`) | proved: `parse_all-monotone` | |
 | `syntax.unescape-raw` | `unescape_raw` is JuliaSyntax's `unescape_raw_string` (`v.unescape_raw_range`): only backslashes before the delimiter or the end are escapes, each pair one; `\r` and `\r\n` are `\n` | proved: `unescape_raw` | |
 | `syntax.string-value` | `string_value` is `parse_julia_literal`'s `String` and `CmdString` branch (`v.string_value`): a raw chunk by `unescape_raw` with its delimiter (a backtick for a command), another by `unescape`, none for a bad escape (#70) | proved: `string_value` | `syntax.unescape-raw` |
