@@ -9,7 +9,9 @@ use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use dispatch::{new_cache, Entry};
 use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_REF, TYPENAME_UNITRANGE, UNION};
 use types::gnodes::{closed_id, free_id, is_all, open_ref};
-use types::gsettle::{apply_g, apply_tuple_g, typeof_g, wrap_g, Settle};
+use types::gsettle::{apply_g, apply_tuple_g, subst_g, typeof_g, wrap_g, Settle};
+use types::nodes::{is_any, is_bottom};
+use types::subtype::is_subtype;
 use types::gshow::show_open;
 use types::gstore::{free_of, put_g, union_all, GArg, GNode};
 use types::instances::copy_syms;
@@ -997,6 +999,84 @@ fn ty_args(hs: &[u32]) -> Vec<GArg>
 /// Julia's `TypeError` for a parameter outside its bounds. A head that is no declared type name's wrapper,
 /// a parameter that isn't a Stage A type, and anything `instantiate_struct` doesn't make (another number of
 /// parameters, Julia's partial application) aren't supported yet.
+// ---- A `UnionAll` value applied (#2474): `A{Int}` of `const A{T} = Tuple{T, T}`
+
+/// The bounds and body of the `All` at `h` (`pm.all_parts`).
+fn all_parts(g: &[GNode], h: u32) -> Option<(u32, u32, u32)>
+    ensures { result ≡ pm.all_parts g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, b) => Some((*l, *u, *b)),
+        _ => None,
+    }
+}
+
+/// Whether bounds `l` and `u` are `Union{}` and `Any` (`pm.bounds_free`).
+fn bounds_free(store: &[Node], g: &[GNode], l: u32, u: u32) -> bool
+    ensures { result ≡ pm.bounds_free store.now g.now l u }
+{
+    let Some(a) = closed_id(g, l) else { return false };
+    let Some(b) = closed_id(g, u) else { return false };
+    is_bottom(store, a) & is_any(store, b)
+}
+
+/// Whether the binder's value `x` is within its bounds `l` and `u`, as decided (`pm.bound_ok`): free
+/// bounds, or `x` and both bounds closed and Stage A's `<:` both ways.
+fn bound_ok(store: &[Node], decls: &[Decl], g: &[GNode], l: u32, u: u32, x: u32) -> bool
+    ensures { result ≡ pm.bound_ok store.now decls.now g.now l u x }
+{
+    if bounds_free(store, g, l, u) {
+        return true;
+    }
+    let Some(c) = closed_id(g, x) else { return false };
+    let Some(a) = closed_id(g, l) else { return false };
+    let Some(b) = closed_id(g, u) else { return false };
+    is_subtype(store, decls, a, c) & is_subtype(store, decls, c, b)
+}
+
+/// Each handle of `xs` in turn the value of the outermost binder at `cur` (`pm.inst_each`), as
+/// `jl_instantiate_unionall` (`subst_g`): none where there is no binder left, a value isn't decided
+/// within its bounds, or the substitution declines.
+fn inst_each(tv: &[(Vec<u8>, u32, u32)], xs: &[u32], cur: u32, store: &mut Vec<Node>, decls: &mut Vec<Decl>, g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, decls.new, g.new)) ≡ pm.inst_each tv.now xs.now cur (store.old, decls.old, g.old) }
+{
+    let Some((x, rest)) = xs.split_first() else { return Some(cur) };
+    let Some((l, u, b)) = all_parts(g, cur) else { return None };
+    if !bound_ok(store, decls, g, l, u, *x) {
+        return None;
+    }
+    let supers = head_supers();
+    match subst_g(FUEL, store, decls, g, &supers, tv, *x, b) {
+        Ok(r) => inst_each(tv, rest, r, store, decls, g),
+        Err(_) => None,
+    }
+}
+
+/// `u{args…}` for an open `UnionAll` `u` at `h` that isn't a type name's wrapper (`pm.apply_all`, #2474):
+/// each argument in turn the outermost binder's value (`inst_each`); fewer arguments leave a `UnionAll`.
+/// Anything but a `UnionAll` isn't supported (rc2's error); nor are an argument that isn't a type, one
+/// that isn't decided within its bounds (rc2's `TypeError`), or more arguments than binders.
+fn apply_all(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.apply_all h args.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.apply_all h args.now ds.old).1 }
+{
+    if !is_all(&ds.g, h) {
+        return Outcome::Thrown(Exception::Refused(3020));
+    }
+    ds.cache = new_cache();
+    let Some(xs) = g_handles(args, &mut ds.g) else {
+        return Outcome::Thrown(Exception::Refused(3059));
+    };
+    match inst_each(&ds.tvars, &xs, h, &mut ds.store, &mut ds.decls, &mut ds.g) {
+        Some(r) => open_value(r, ds),
+        None => Outcome::Thrown(Exception::Refused(3059)),
+    }
+}
+
 pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (pm.apply_param h args.now ds.old).0 }
     ensures defs { ds.new ≡ (pm.apply_param h args.now ds.old).1 }
@@ -1016,7 +1096,7 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     let Some(k) = name_of(&ds.wrappers, h) else {
         return match partial_names(&ds.g, h) {
             Some(ns) => partial_apply(&ns, args, ds),
-            None => Outcome::Thrown(Exception::Refused(3020)),
+            None => apply_all(h, args, ds),
         };
     };
     let Some(ps) = stage_params(args) else {
