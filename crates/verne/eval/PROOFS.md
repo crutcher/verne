@@ -191,6 +191,8 @@ What `eval` claims, and how each claim stands (#369; the format is `tools/typesc
 | `eval.store-heap_of` | `store::heap_of` is `specs/Store.antt`'s (#2868, layer 1): the store's `heap` in a process | proved: `heap_of` | |
 | `eval.store-naming_of` | `store::naming_of` is `specs/Store.antt`'s (#2868, layer 1): the store's `naming` in a process | proved: `naming_of` | |
 | `eval.store-space_of` | `store::space_of` is `specs/Store.antt`'s (#2868, layer 1): the store's `space` in a process | proved: `space_of` | |
+| `eval.store-newest` | `store::newest` is `specs/Store.antt`'s (#2873): the store's version in a process, world age | proved: `newest` | |
+| `eval.store-append` | `store::append` is `specs/Store.antt`'s (#2873): the store's version one more, its only writer, below 2^64 | proved: `append` | |
 | `eval.store-with_globals` | `store::with_globals` is `specs/Store.antt`'s (#2868, layer 1): the process with its store's `globals` replaced, the trace and current module kept | proved: `with_globals` | |
 | `eval.store-with_base_globals` | `store::with_base_globals` is `specs/Store.antt`'s (#2868, layer 1): the process with its store's `base_globals` replaced, the trace and current module kept | proved: `with_base_globals` | |
 | `eval.store-with_modules` | `store::with_modules` is `specs/Store.antt`'s (#2868, layer 1): the process with its store's `modules` replaced, the trace and current module kept | proved: `with_modules` | |

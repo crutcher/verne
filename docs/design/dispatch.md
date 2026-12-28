@@ -349,7 +349,8 @@ Surveyed for #641 (Julia 1.14.0-rc1 source, every claim probed):
     body's `CodeInfo` has slot 1 `#self#`, then the arguments.
   - A `latestworld` follows each.
 - **Each definition advances the world counter by one:** a new function binding, each method, and
-  each new global.
+  each new global. In Verne the counter is the store's version (`Store.version`, #2873), and
+  `store::append` is the only code that advances it.
 - **The interpreter** gives a method call a fresh frame: slot 1 is the function, then the
   arguments, with a `Vararg`'s packed into a tuple. The callee runs in the caller's world, and
   `latestworld` acts only at top level.
