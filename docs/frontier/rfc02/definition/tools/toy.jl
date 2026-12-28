@@ -390,7 +390,7 @@ function foreign_call!(st, fr, s::Expr)
     if c === :jl_module_names && haskey(ENV, "UNTIL_UNWRITTEN") && length(args) == 5 && any(!iszero, args[2:4])
         throw(Unwritten("jl_module_names"))
     end
-    c in (:jl_module_names, :jl_module_exports_p) && push!(DIRECTORIES, args[1])
+    c in (:jl_module_names, :jl_module_exports_p, :jl_module_public_p) && push!(DIRECTORIES, args[1])
     # The row constructs this result type even when no Julia code looks up its name.
     c === :jl_matching_methods && push!(ASKED, (Core, :MethodMatch))
     names_asked(args)
