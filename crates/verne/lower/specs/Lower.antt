@@ -48,6 +48,7 @@ from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new, r_where, r_static
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_more, r_bad, r_const, r_top, r_gtype, r_foreign
+from Rattle.lower.specs.Scopes use r_closure_new, r_types, cap_names
 from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa, FCallee, f_call, f_global
 from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global
 from Rattle.types.specs.Typeof use type_value
@@ -1367,17 +1368,56 @@ struct_decl_node at t s m ns ts dc b =
 -- another closure, its type and method are defined before the enclosing method is (JuliaLowering moves
 -- them to `toplevel_stmts`), and the closure is only made where it stands.
 
--- Whether a closure is lowered yet: none of its captures used (#1578's captures come next), its
--- parameters' kinds allowed (`va_ok`).
-abbrev pub closure_ok : List (Option PType) → List (List ℕ × ℕ × ℕ) → Bool
-closure_ok ts [] = va_ok ts
-closure_ok ts (c ∷ cs) = false
+-- Whether a local function's later method is lowered yet: none of its captures used (#1578's captures come
+-- next), its parameters' kinds allowed (`va_ok`).
+abbrev pub more_ok : List (Option PType) → List (List ℕ × ℕ × ℕ) → Bool
+more_ok ts [] = va_ok ts
+more_ok ts (c ∷ cs) = false
+
+-- Whether a name begins with these bytes.
+abbrev pub begins : List ℕ → List ℕ → Bool
+begins [] x = true
+begins (p ∷ ps) [] = false
+begins (p ∷ ps) (c ∷ cs) = eqb p c && begins ps cs
+
+-- Whether a local is a keyword body's (#1851), `#g#kw_body#N`: `#kw_body#` in its name. Lowering assigns it
+-- once, to the body's closure, before any closure reads it, so a closure may hold its value in a field.
+-- (A program could name a local so, `var"#kw_body#"`; it would be held as if never assigned again.)
+abbrev pub kw_held : List ℕ → Bool
+kw_held [] = false
+kw_held (c ∷ cs) = begins (bytes "#kw_body#") (c ∷ cs) || kw_held cs
+
+abbrev pub caps_held : List (List ℕ × ℕ × ℕ) → Bool
+caps_held [] = true
+caps_held ((x, i, k) ∷ cs) = kw_held x && caps_held cs
+
+-- Whether each capture's own local is below `n`.
+abbrev pub caps_fit : ℕ → List (List ℕ × ℕ × ℕ) → Bool
+caps_fit n [] = true
+caps_fit n ((x, i, k) ∷ cs) = ltb i n && caps_fit n cs
+
+-- Whether each capture's enclosing local is below `n`.
+abbrev pub caps_out : ℕ → List (List ℕ × ℕ × ℕ) → Bool
+caps_out n [] = true
+caps_out n ((x, i, k) ∷ cs) = ltb k n && caps_out n cs
+
+-- The slot a closure's method reads its captures from: `#self#`, or a local keyword sorter's (no name, #1851)
+-- `#kwself#`, its third argument.
+abbrev pub self_slot : List ℕ → ℕ
+self_slot t = cond (eqb (length t) 0) 2 0
+
+-- Whether a closure is lowered yet: its parameters' kinds allowed (`va_ok`), and of its captures only
+-- keyword bodies (#1851; the others, and `Core.Box` for reassigned ones, are #1658's), each with its own local
+-- among its names, as the slot it reads them from.
+abbrev pub closure_ok : List ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Bool
+closure_ok t ns ts cs = va_ok ts && caps_held cs && caps_fit (length ns) cs && ltb (self_slot t) (length ns)
 
 -- A method's or closure's body, its closures made where they stand (their types and methods defined
 -- before, by `hoist`); one not lowered yet, unsupported there.
 abbrev pub strip : Res → Res
-strip (r_closure t at ns ts cs body) = cond (closure_ok ts cs) (r_new t [] []) r_bad
-strip (r_more t a at ns ts cs body) = cond (closure_ok ts cs) (r_new t [] []) r_bad
+-- A local keyword sorter (no name, #1851) is defined with the enclosing method, its value `nothing`.
+strip (r_closure t at ns ts cs body) = cond (closure_ok t ns ts cs) (cond (eqb (length t) 0) void (r_closure_new t cs)) r_bad
+strip (r_more t a at ns ts cs body) = cond (more_ok ts cs) (r_new t [] []) r_bad
 strip (r_app f a) = r_app (strip f) (strip a)
 strip (set_slot k v) = set_slot k (strip v)
 strip (set_global x v) = set_global x (strip v)
@@ -1389,26 +1429,73 @@ strip (r_ssa_let x v body) = r_ssa_let x (strip v) (strip body)
 strip (r_destructure pt v) = r_destructure (strip pt) (strip v)
 strip other = other
 
+-- A body after its captures are read from the closure in slot `s` (#1851): each a `getfield` of the field
+-- the capture names, into the capture's own local.
+abbrev pub held : ℕ → List (List ℕ × ℕ × ℕ) → Res → Res
+held s [] r = r
+held s ((x, i, k) ∷ cs) r = r_seq (set_slot i (r_app (r_app (r_app (r_head Call) (r_core (bytes "getfield"))) (slot s)) (r_quoted x))) (held s cs r)
+
 -- A closure's method: its types after the closure's own, its `define_method` with no name (its body the
--- next of the program's), the world advanced.
-abbrev pub closure_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → Build
-closure_method t at ns ts body b0 =
+-- next of the program's, its captures read from `#self#` first), the world advanced.
+abbrev pub closure_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → Build
+closure_method t at ns ts cs body b0 =
   let tr = main_read t b0 in
   let to = type_ops ts tr.1 in
   let b1 = to.1 in
   let b2 = emit_ (l_define_method [] (tr.0 ∷ to.0) [] (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
-  emit_ l_latestworld (add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = strip body; site = at }) b2)
+  emit_ l_latestworld (add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = held (self_slot t) cs (strip body); site = at }) b2)
 
--- A closure's type: a struct under `Core.Function`, immutable, with no fields yet; the world advanced.
-abbrev pub closure_type : List ℕ → Build → Build
-closure_type t b = emit_ l_latestworld (emit_ (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b)
+-- A local keyword sorter's method (#1851): a call method (its types the callee's first, `Core.kwcall`'s),
+-- its captures read from `#kwself#`, its third argument, first.
+abbrev pub sorter_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → Build
+sorter_method t at ns ts cs body b = method_def [] [] at ns ts (held (self_slot t) cs (strip body)) b
 
--- The types and methods of the closures in a tree, in the order lowering names them: each closure's
--- type, then those of the closures in its body, then its method.
+-- A field's type parameter for each capture (#1851), `Core.TypeVar(:x_type)` as JuliaLowering's
+-- `eval_closure_type` names it.
+abbrev pub cap_tvars : List (List ℕ × ℕ × ℕ) → Build → List LOperand × Build
+cap_tvars [] b = ([], b)
+cap_tvars ((x, i, k) ∷ cs) b =
+  let v = emit (l_call (l_global core (bytes "TypeVar") ∷ l_literal (symbol (x ++ bytes "_type")) ∷ [])) b in
+  let r = cap_tvars cs v.1 in
+  (v.0 ∷ r.0, r.1)
+
+-- A closure's type: a struct under `Core.Function`, immutable, a field for each capture, typed by a type
+-- parameter of its own (#1851); the world advanced.
+abbrev pub closure_type : List ℕ → List (List ℕ × ℕ × ℕ) → Build → Build
+closure_type t cs b =
+  let tv = cap_tvars cs b in
+  emit_ l_latestworld (emit_ (l_declare_struct t (l_global core (bytes "Function")) false (cap_names cs) tv.0 tv.0) tv.1)
+
+-- The types of the closures in a tree, in the order lowering names them, before the rest of the statement
+-- (`r_types`), as 1.14 makes them (#1851: a keyword body's method takes its function's closure type, named
+-- after it).
+-- A local sorter, or a local function's later method, has none of its own. A closure not lowered yet has a
+-- type too, with no fields, never made: a keyword body's method, or a sorter, names its function's type
+-- (`typeof(g)`), and is defined before the function's closure is reached and refused (#1851); without the
+-- type it would read an undefined global, an answer where rc1 has none.
+abbrev pub hoist_types : Res → Build → Build
+hoist_types (r_closure t at ns ts cs body) b = hoist_types body (cond (eqb (length t) 0) b (closure_type t (cond (closure_ok t ns ts cs) cs []) b))
+hoist_types (r_more t a at ns ts cs body) b = cond (more_ok ts cs) (hoist_types body b) b
+hoist_types (r_method f at ns ts body) b = hoist_types body b
+hoist_types (r_where x tv m) b = hoist_types m b
+hoist_types (r_app f a) b = hoist_types a (hoist_types f b)
+hoist_types (set_slot k v) b = hoist_types v b
+hoist_types (set_global x v) b = hoist_types v b
+hoist_types (block ids body) b = hoist_types body b
+hoist_types (init k v body) b = hoist_types body (hoist_types v b)
+hoist_types (loop l it body) b = hoist_types body (hoist_types it b)
+hoist_types (r_seq x y) b = hoist_types y (hoist_types x b)
+hoist_types (r_ssa_let x v body) b = hoist_types body (hoist_types v b)
+hoist_types (r_destructure pt v) b = hoist_types v (hoist_types pt b)
+hoist_types other b = b
+
+-- The methods of the closures in a tree, in the order lowering names them: those of the closures in each
+-- closure's body, then its own.
 abbrev pub hoist : Res → Build → Build
-hoist (r_closure t at ns ts cs body) b = cond (closure_ok ts cs) (closure_method t at ns ts body (hoist body (closure_type t b))) b
+hoist (r_closure t at ns ts cs body) b = cond (closure_ok t ns ts cs)
+  (cond (eqb (length t) 0) (sorter_method t at ns ts cs body (hoist body b)) (closure_method t at ns ts cs body (hoist body b))) b
 -- A local function's later method (#1732): its method alone, on the type its first definition declared.
-hoist (r_more t a at ns ts cs body) b = cond (closure_ok ts cs) (closure_method t at ns ts body (hoist body b)) b
+hoist (r_more t a at ns ts cs body) b = cond (more_ok ts cs) (closure_method t at ns ts cs body (hoist body b)) b
 hoist (r_app f a) b = hoist a (hoist f b)
 hoist (set_slot k v) b = hoist v b
 hoist (set_global x v) b = hoist v b
@@ -1420,17 +1507,38 @@ hoist (r_ssa_let x v body) b = hoist body (hoist v b)
 hoist (r_destructure pt v) b = hoist v (hoist pt b)
 hoist other b = b
 
--- A closure where it stands at top level: its type and method defined, then a new instance, the value.
+-- Each capture's value (#1851), the enclosing scope's local.
+abbrev pub cap_vals : List (List ℕ × ℕ × ℕ) → List LOperand
+cap_vals [] = []
+cap_vals ((x, i, k) ∷ cs) = l_slot (sat_add k 1) ∷ cap_vals cs
+
+-- Each value's type, a `Core.typeof` call of its own.
+abbrev pub cap_typeofs : List LOperand → Build → List LOperand × Build
+cap_typeofs [] b = ([], b)
+cap_typeofs (v ∷ vs) b = let t = emit (l_call (l_global core (bytes "typeof") ∷ v ∷ [])) b in let r = cap_typeofs vs t.1 in (t.0 ∷ r.0, r.1)
+
+-- A closure's instance: `new` of its type; with captures (#1851), of its type applied to their values' types
+-- (1.14's `Core._typeof_captured_variable`, the type of any value but a type), with the values.
+abbrev pub instance : List ℕ → List (List ℕ × ℕ × ℕ) → Build → LOperand × Build
+instance t [] b = let tr = main_read t b in emit (l_new_struct (tr.0 ∷ [])) tr.1
+instance t (c ∷ cs) b =
+  let tr = main_read t b in
+  let ty = cap_typeofs (cap_vals (c ∷ cs)) tr.1 in
+  let ap = emit (l_call (l_global core (bytes "apply_type") ∷ tr.0 ∷ ty.0)) ty.1 in
+  emit (l_new_struct (ap.0 ∷ cap_vals (c ∷ cs))) ap.1
+
+-- A closure where it stands at top level: its method defined (its type was, as the statement began), then a
+-- new instance, the value; a local sorter's (#1851) value is `nothing`.
 abbrev pub closure_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → LOperand × Build
-closure_node t at ns ts cs body b = cond (closure_ok ts cs)
-  (let tr = main_read t (hoist (r_closure t at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
+closure_node t at ns ts cs body b = cond (closure_ok t ns ts cs)
+  (cond (eqb (length t) 0) (nothing_op, hoist (r_closure t at ns ts cs body) b) (instance t cs (hoist (r_closure t at ns ts cs body) b)))
   (unsupported b)
 
 -- A local function's later method where it stands at top level (#1732): its method, then an instance of
 -- the type, the value (the closure its first definition made, as a type with no fields has one instance).
 -- The type is read into a statement of its own, as an argument must be (`main_read`, #1925).
 abbrev pub more_node : List ℕ → ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → LOperand × Build
-more_node t a at ns ts cs body b = cond (closure_ok ts cs)
+more_node t a at ns ts cs body b = cond (more_ok ts cs)
   (let tr = main_read t (hoist (r_more t a at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
   (unsupported b)
 
@@ -1532,8 +1640,11 @@ cmp (suc n) c (r_new t ns cs) b = let tr = main_read t b in let fs = new_fields 
 cmp (suc n) c (r_method f at ns ts body) b = method_node (cmp n) c [] f at ns ts body b
 cmp (suc n) c (r_where x tv m) b = where_method (cmp n) c ((x, tv) ∷ (where_parts m).0) (where_parts m).1 b
 cmp (suc n) c (r_static k) b = static_node c k b
-cmp (suc n) c (r_closure t at ns ts cs body) b = closure_node t at ns ts cs body b
+-- A closure's instance reads its captures from the enclosing scope's locals (#1851).
+cmp (suc n) c (r_closure t at ns ts cs body) b = cond (caps_out (Ctx.slots c) cs) (closure_node t at ns ts cs body b) (unsupported b)
 cmp (suc n) c (r_more t a at ns ts cs body) b = more_node t a at ns ts cs body b
+cmp (suc n) c (r_closure_new t cs) b = cond (caps_out (Ctx.slots c) cs) (instance t cs b) (unsupported b)
+cmp (suc n) c (r_types r) b = cmp n c r (hoist_types r b)
 cmp (suc n) c other b = unsupported b
 
 -- Enough fuel for any tree that fits in memory.
