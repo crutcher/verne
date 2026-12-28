@@ -30,6 +30,7 @@ from Rattle.types.specs use builtins
 from Rattle.types.specs.Typeof use seeded
 use Rattle.eval.specs.Builtins as b
 from Rattle.dispatch.types use Entry, Range
+from Rattle.dispatch.specs use covers, since
 
 -- ---- Events
 
@@ -68,9 +69,85 @@ pub data BindingKind : Type 0 where
   -- type's handle, and its value if it has one. An untyped one assigned is `assigned`, as before.
   typed : ℕ → Option Value → BindingKind
 
+-- ---- Binding partitions (#2875, #2868 layer 7; `docs/design/world-age.md`, "Binding partitions")
+--
+-- As 1.14 keeps a binding (`src/julia.h`): a chain of partitions, newest first, each a `Range` of the
+-- store's versions and a kind with its restriction (a constant's value, a global's declared type), and
+-- one value cell, which has no range: a global's value is the same in every world. A `BindingKind` is
+-- what a read gives, the newest partition's kind with the cell (`kind_of`); `split` takes one apart and
+-- `join` puts it back (`join-split`). For now every binding has exactly one partition, covering every
+-- version (`global_of`), so each read and write gives what it gave before (`kind_of-global_of`,
+-- `find-wholes`); more than one partition, and reads at an older version, are #2876 and #2877.
+
+-- A partition's kind (1.14's `PARTITION_KIND_*`) and its restriction: a global, whose value is the
+-- cell's; a name declared `global` with no value; a constant, its value; an explicit import, as
+-- `imported`; a global with a declared type, its handle.
+pub data PartKind : Type 0 where
+  var_p : PartKind
+  declared_p : PartKind
+  constant_p : Value → PartKind
+  imported_p : ℕ → List ℕ → Bool → PartKind
+  typed_p : ℕ → PartKind
+
+-- A partition: the versions it covers, and its kind there.
+pub record Partition : Type 0 where
+  pub live : Range
+  pub kind : PartKind
+
+-- A binding: its name, its newest partition and the older ones (newest first), and its value cell.
 pub record Global : Type 0 where
   pub name : List ℕ
-  pub kind : BindingKind
+  pub part : Partition
+  pub older : List Partition
+  pub cell : Option Value
+
+-- Every version.
+abbrev pub whole : Range
+whole = since 0
+
+-- A binding kind as a partition's kind and the cell's value.
+abbrev pub split : BindingKind → PartKind × Option Value
+split (assigned v) = (var_p, some v)
+split declared = (declared_p, none)
+split (constant v) = (constant_p v, none)
+split (imported j m x) = (imported_p j m x, none)
+split (typed h ov) = (typed_p h, ov)
+
+-- A partition's kind read with the cell. A global with an empty cell, which `split` never makes, reads as
+-- declared.
+abbrev pub join : PartKind → Option Value → BindingKind
+join var_p (some v) = assigned v
+join var_p none = declared
+join declared_p c = declared
+join (constant_p v) c = constant v
+join (imported_p j m x) c = imported j m x
+join (typed_p h) c = typed h c
+
+-- The binding named `n` that is `k` at every version: one partition.
+abbrev pub global_of : List ℕ → BindingKind → Global
+global_of n k = record { name = n; part = record { live = whole; kind = (split k).0 }; older = []; cell = (split k).1 }
+
+-- `g` made `k`, its name kept.
+abbrev pub rebind : BindingKind → Global → Global
+rebind k g = global_of (Global.name g) k
+
+-- What a read gives: the newest partition's kind, with the cell.
+abbrev pub kind_of : Global → BindingKind
+kind_of g = join (Partition.kind (Global.part g)) (Global.cell g)
+
+-- The chain, newest first.
+abbrev pub chain : Global → List Partition
+chain g = Global.part g ∷ Global.older g
+
+-- The kind of the first partition of a chain that covers version `v`, with cell `c` (a plain search,
+-- ADR 0011); `none` where none does.
+abbrev pub kind_in : ℕ → Option Value → List Partition → Option BindingKind
+kind_in v c [] = none
+kind_in v c (q ∷ qs) = cond (covers (Partition.live q) v) (some (join (Partition.kind q) c)) (kind_in v c qs)
+
+-- What a read at version `v` gives: the kind of the partition of its chain that covers `v`, with the cell.
+abbrev pub kind_at : ℕ → Global → Option BindingKind
+kind_at v g = kind_in v (Global.cell g) (chain g)
 
 -- A process: Main's globals, in the order they were first bound, and the events so far.
 -- What the program has defined (#654): the type store (`seeded` first, #655), the declarations (the
@@ -316,8 +393,8 @@ alloc c p = record { store = record (Process.store p) { heap = Store.heap (Proce
 -- (`toplevel.c:66-73`; `Base` by stage 2's `using .Base`, which makes it `CONST_IMPORT`, constant all the
 -- same). So `Core = 1` is the constant's error, `invalid assignment to constant Main.Core.` (#1608).
 abbrev pub module_globals : List Global
-module_globals = record { name = bytes "Core"; kind = constant core_module } ∷ record { name = bytes "Base"; kind = constant base_module }
-  ∷ record { name = bytes "Main"; kind = constant main_module } ∷ []
+module_globals = global_of (bytes "Core") (constant core_module) ∷ global_of (bytes "Base") (constant base_module)
+  ∷ global_of (bytes "Main") (constant main_module) ∷ []
 
 -- Whether Base is closed to definitions (#2065): any time but while its own source runs.
 abbrev pub sealed : Defs → Bool
@@ -400,7 +477,7 @@ start = record { store = record { globals = module_globals; base_globals = []; m
 
 abbrev pub find : List ℕ → List Global → Option BindingKind
 find n [] = none
-find n (g ∷ rest) = cond (same (Global.name g) n) (some (Global.kind g)) (find n rest)
+find n (g ∷ rest) = cond (same (Global.name g) n) (some (kind_of g)) (find n rest)
 
 -- The value a binding holds, if it holds one.
 abbrev pub held : BindingKind → Option Value
@@ -470,21 +547,21 @@ const_error_in m n other = const_error n other
 
 -- `n = v` at the top: its binding becomes assigned `v`, in place, or a new one at the end.
 abbrev pub assign : List ℕ → Value → List Global → List Global
-assign n v [] = record { name = n; kind = assigned v } ∷ []
+assign n v [] = global_of n (assigned v) ∷ []
 assign n v (g ∷ rest) =
-  cond (same (Global.name g) n) (record { name = Global.name g; kind = assigned v } ∷ rest) (g ∷ assign n v rest)
+  cond (same (Global.name g) n) (rebind (assigned v) g ∷ rest) (g ∷ assign n v rest)
 
 -- `n` bound as a constant to `v` (a function, #654; any value, #1867), in its place if it was bound.
 abbrev pub define_const : List ℕ → Value → List Global → List Global
-define_const n v [] = record { name = n; kind = constant v } ∷ []
+define_const n v [] = global_of n (constant v) ∷ []
 define_const n v (g ∷ rest) =
-  cond (same (Global.name g) n) (record { name = Global.name g; kind = constant v } ∷ rest) (g ∷ define_const n v rest)
+  cond (same (Global.name g) n) (rebind (constant v) g ∷ rest) (g ∷ define_const n v rest)
 
 -- `n`'s binding made `k` (#2351), in its place if it was bound.
 abbrev pub set_kind : List ℕ → BindingKind → List Global → List Global
-set_kind n k [] = record { name = n; kind = k } ∷ []
+set_kind n k [] = global_of n k ∷ []
 set_kind n k (g ∷ rest) =
-  cond (same (Global.name g) n) (record { name = Global.name g; kind = k } ∷ rest) (g ∷ set_kind n k rest)
+  cond (same (Global.name g) n) (rebind k g ∷ rest) (g ∷ set_kind n k rest)
 
 -- What `global n::T` does to `n`'s binding (#2351; 1.14's `jl_declare_global`), given whether `T` is
 -- the type the binding has: 0, it takes the type (unbound, or only declared); 1, nothing changes (the
@@ -626,7 +703,7 @@ child_shown ps n = (ps ++ (46 ∷ [])) ++ n
 -- `isconst(M, :M)`); `bare` for a `baremodule`.
 abbrev pub fresh_module : List ℕ → ℕ → List (List ℕ) × List ℕ → ℕ → Bool → UserModule
 fresh_module n par ps k bare = record { name = n; parent = par; full = ps.0 ++ (n ∷ []); shown = child_shown ps.1 n;
-  globals = record { name = n; kind = constant (module_v k (child_shown ps.1 n)) } ∷ []; bare = bare; space = space0 }
+  globals = global_of n (constant (module_v k (child_shown ps.1 n))) ∷ []; bare = bare; space = space0 }
 
 -- 1.14's `Base.__toplevel__` (#2355, layer 6b): the module `require` runs a package's file in, where a
 -- `module` makes a root module (`enter_root`). As the current module it is this index, which no module
@@ -777,7 +854,7 @@ add_using k p = cond (eqb k (Process.current p) || eqb k 0 || eqb k 2) p
 -- just `n`, and its name a constant of itself, as every module's is.
 abbrev pub root_fresh : List ℕ → ℕ → UserModule
 root_fresh n k = record { name = n; parent = k; full = n ∷ []; shown = n;
-  globals = record { name = n; kind = constant (module_v k n) } ∷ []; bare = false; space = space0 }
+  globals = global_of n (constant (module_v k n)) ∷ []; bare = false; space = space0 }
 
 -- A root module named `n` made at the table's end: its index, and the process holding it; none, and the
 -- process as it was, from `toplevel` on (a module value holds an index below 2^32).
