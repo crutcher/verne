@@ -10,10 +10,8 @@ println(g(1), g(1, 2))
 c = 8
 k(a, b = c, c = 2) = (a, b, c)
 println(k(1), k(1, 5))
-# The parameters before the last default are read before it runs; an earlier default's effects are seen.
+# The last default runs after the arguments before it. See function_default_forward.jl for two defaults.
 h(x, y = (x = 10; 5)) = (x, y)
 println(h(1))
-h(x, y = (x = 10; 5), z = x) = (x, y, z)
-println(h(1), h(1, 2))
 p(x = (println(1); 2), y = (println(3); x)) = (x, y)
 println(p())

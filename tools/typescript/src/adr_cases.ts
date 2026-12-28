@@ -114,6 +114,13 @@ export function cases(): Case[] {
         "tests/conformance/run/method_static_kind_bound.jl",
       ],
     },
+    {
+      n: "0012",
+      file: "0012-default-argument.md",
+      issue: 3034,
+      what: "A positional default changes an argument already given",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
+    },
   ];
 }
 
