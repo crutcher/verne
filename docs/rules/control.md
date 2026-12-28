@@ -59,7 +59,7 @@ There is one `x`, and its last value is 2: an assignment goes to the local that 
 each round ([loops](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/variables-and-scoping.md#L653)). New in 1.14: 1.13 prints 2.
 
 **A `return` in `finally` makes the error disappear.**
-*promised* · Exact · Verne refuses it so far ([#2091](https://github.com/crutcher/verne/issues/2091))
+*promised* · Exact · Verne agrees
 
 ```julia
 function f()
