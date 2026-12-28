@@ -1,0 +1,129 @@
+-- A generator gives word i on demand. Collecting a finite prefix
+-- before summing must not change the result, even for NaNs.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb, eqb
+from native.Nat use suc-mul
+from std.Bool use Bool, true, false, cond
+from std.Path use refl, ap, ap₂, sym, ◌≡◌, ◌∙◌
+from std.List use List, [], ◌∷◌
+from openbase.Vector use Data
+from openbase.Trace use Trace, load, pad, plus
+from openbase.Fixed use line, join, block, tree, bottom, expand
+from openbase.Plain use program, same
+from openbase.Kind use Precision, f32, f64, raw, add, run
+
+-- A stricter condition than in-bounds loads. There is no padding.
+abbrev pub Inside : ℕ → ℕ → Trace → Type 0
+Inside l e (load i) = (l ≤ i) × (i < e)
+Inside l e pad = ⊥
+Inside l e (plus x y) = Inside l e x × Inside l e y
+
+segment : (l e b s k : ℕ) → l ≤ b → b + k * s < e → Inside l e (line b s k)
+segment l e b s zero u v = (u,omega)
+segment l e b s (suc k) u v =
+  let h = rw (suc-mul k s) at v in
+  (segment l e b s k u omega,(omega,v))
+
+-- Relative offset of the last column reached from column zero.
+abbrev last : ℕ → ℕ → ℕ
+last zero s = 0
+last (suc d) s = s + last d (s + s)
+
+matrix : (l e d b s k : ℕ) → l ≤ b → b + last d s + k * 16 < e →
+  Inside l e (join d b s k)
+matrix l e zero b s k u v = segment l e b 16 k u omega
+matrix l e (suc d) b s k u v =
+  (matrix l e d b (s + s) k u omega,matrix l e d (b + s) (s + s) k omega omega)
+
+remaining : (l e b n : ℕ) → l ≤ b → 16 ≤ n → b + n ≤ e →
+  let x = join 4 b 1 (n / 16 - 1) in
+  Inside l e (cond (eqb (n % 16) 0) x (plus x (line (b + n / 16 * 16) 1 (n % 16 - 1))))
+remaining l e b n u m v = cases (eqb (n % 16) 0) refl
+  where
+    x : Trace
+    x = join 4 b 1 (n / 16 - 1)
+    cases : (p : Bool) → eqb (n % 16) 0 ≡ p →
+      Inside l e (cond p x (plus x (line (b + n / 16 * 16) 1 (n % 16 - 1))))
+    cases true h = matrix l e 4 b 1 (n / 16 - 1) u omega
+    cases false h =
+      (matrix l e 4 b 1 (n / 16 - 1) u omega,
+       segment l e (b + n / 16 * 16) 1 (n % 16 - 1) omega grind)
+
+bounded : (l e b n : ℕ) → l ≤ b → 0 < n → b + n ≤ e → Inside l e (block b n)
+bounded l e b n u m v = cases (ltb n 16) refl
+  where
+    cases : (p : Bool) → ltb n 16 ≡ p →
+      let x = join 4 b 1 (n / 16 - 1) in
+      Inside l e (cond p (line b 1 (n - 1))
+        (cond (eqb (n % 16) 0) x (plus x (line (b + n / 16 * 16) 1 (n % 16 - 1)))))
+    cases true h = segment l e b 1 (n - 1) u omega
+    cases false h = remaining l e b n u grind v
+
+pub inside : (l e d b n : ℕ) → l ≤ b → 0 < n → b + n ≤ e → Inside l e (tree d b n)
+inside l e zero b n u m v = rw (bottom b n) (bounded l e b n u m v)
+inside l e (suc d) b n u m v =
+  rw (expand d b n) (cases (leb n 1024) refl (inside l e d))
+  where
+    cases : (p : Bool) → leb n 1024 ≡ p →
+      ((i k : ℕ) → l ≤ i → 0 < k → i + k ≤ e → Inside l e (tree d i k)) →
+      let j = (n + 1) / 2 in
+      Inside l e (cond p (block b n) (plus (tree d b j) (tree d (b + j) (n - j))))
+    cases true h ih = bounded l e b n u m v
+    cases false h ih =
+      let j = (n + 1) / 2 in
+      (ih b j u omega omega,ih (b + j) (n - j) omega grind omega)
+
+-- Materializing stores exactly n words. The default word for indexing
+-- an empty list is immaterial because every used index is in bounds.
+pub collect : ℕ → Data → List ℕ
+collect zero a = []
+collect (suc n) a = a 0 ∷ collect n (λ j. a (suc j))
+
+abbrev pub get : List ℕ → Data
+get [] i = 0
+get (x ∷ xs) zero = x
+get (x ∷ xs) (suc i) = get xs i
+
+access : (n : ℕ) (a : Data) (i : ℕ) → i < n → a i ≡ get (collect n a) i
+unfolding collect
+access zero a i h = absurd omega
+access (suc n) a zero h = refl
+access (suc n) a (suc i) h = access n (λ j. a (suc j)) i omega
+
+copy : (p : Precision) (a : Data) (i : ℕ) → run p a (load i) ≡ raw p (a i)
+copy f32 a i = refl
+copy f64 a i = refl
+
+step : (p : Precision) (a : Data) (x y : Trace) →
+  run p a (plus x y) ≡ add p (run p a x) (run p a y)
+step f32 a x y = refl
+step f64 a x y = refl
+
+agree : (p : Precision) (n : ℕ) (a v : Data) → ((i : ℕ) → i < n → a i ≡ v i) →
+  (t : Trace) → Inside 0 n t → run p a t ≡ run p v t
+agree p n a v h (load i) b = copy p a i ∙ ap (raw p) (h i b.1) ∙ sym (copy p v i)
+agree p n a v h pad b = absurd b
+agree p n a v h (plus x y) b =
+  step p a x y ∙ ap₂ (add p) (agree p n a v h x b.0) (agree p n a v h y b.1) ∙ sym (step p v x y)
+
+-- Reference addition already canonicalizes arithmetic NaNs. For a
+-- singleton we must return the input word, signaling bit and all.
+abbrev pub output : Precision → ℕ → Data → Trace → ℕ
+output p zero a t = 0
+output p (suc zero) a t = raw p (a 0)
+output p (suc (suc n)) a t = run p a t
+
+pub collect_first : (p : Precision) (n : ℕ) (a : Data) →
+  output p n a (program 63 0 n) ≡ output p n (get (collect n a)) (tree 63 0 n)
+collect_first p zero a = refl
+collect_first p (suc zero) a = ap (raw p) (access 1 a 0 omega)
+collect_first p (suc (suc k)) a =
+  let n = suc (suc k) in
+  ap (run p a) (same 63 0 n) ∙
+    agree p n a (get (collect n a)) (access n a) (tree 63 0 n) (inside 0 n 63 0 n omega omega omega)
+
+-- The source can be an array or a generator. f returns one raw word.
+pub fusion : {A : Type 0} → (p : Precision) (n : ℕ) (f : A → ℕ) (a : ℕ → A) →
+  let g : Data = λ i. f (a i) in
+  output p n g (program 63 0 n) ≡ output p n (get (collect n g)) (tree 63 0 n)
+fusion p n f a = collect_first p n (λ i. f (a i))
