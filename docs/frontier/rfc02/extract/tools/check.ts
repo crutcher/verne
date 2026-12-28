@@ -71,14 +71,8 @@ function input(t:string,j:number,k:number,worker:Worker):Pair{
     case "Ty":return ["Ty::Named("+n+", Vec::new())","(jstate.named "+n+" jstate.empty)"]
     case "Ref":return ["Ref::Start("+n+")","(jstate.start "+n+")"]
     case "Option<Ref>":return k%2?["Some(Ref::Start("+n+"))","(Some (jstate.start "+n+"))"]:["None","None"]
-    case "Option<(Request, Datum)>":{
-      if(k===0)return ["None","None"]
-      const q=worker.row.rhs.match(/bytes "([a-z_]+)"/)?.[1]
-      const [r,s]=k===1?["Request::Event","jstate.event"]:q?
-        ['Request::System(b"'+q+'".to_vec(), Vec::new())','(jstate.system (bytes "'+q+'") [])']:["Request::Clock","jstate.clock"]
-      return k===3?["Some(("+r+", Datum::Bytes(Vec::new())))","(Some ("+s+", jstate.bytes []))"]:
-        ["Some(("+r+", Datum::Number("+n+")))","(Some ("+s+", jstate.number "+n+"))"]
-    }
+    case "Place":return k%2?["Place::Inside(Ref::Start("+n+"))","(jstate.inside (jstate.start "+n+"))"]:
+      ['Place::Letters(b"ab".to_vec())','(jstate.letters (bytes "ab"))']
     case "Vec<Cell>":return k%2?["cons(Some("+bits[0]+"), Vec::new())","(Some "+bits[1]+" ∷ [])"]:["Vec::new()","[]"]
     case "u64":if(worker.row.name==="have_fma"&&k===0)return ["24","24"]
       return [String(n),String(n)]
@@ -114,9 +108,13 @@ const trials=4
 for(const worker of workers){
   const {inputs,row,result}=worker
   for(let k=0;k<trials;k++){
-    const args=inputs.map(({type},i)=>input(type,i,k,worker))
+    // Two draws can agree by chance. Draw again, a few times.
+    let args:Pair[]=[],line=""
+    for(let again=0;again<9&&(!line||lines.some(l=>l.includes(line)));again++){
+      args=inputs.map(({type},i)=>input(type,i,k,worker))
+      line="show(run(Job::"+row.name+"("+args.map(x=>x[0]).join(", ")+"), heap));"
+    }
     const call=reference(row.name,inputs.map(p=>p.type),args.map(x=>x[1]))
-    const line="show(run(Job::"+row.name+"("+args.map(x=>x[0]).join(", ")+"), heap));"
     example(row.name+" "+k,results[result],call,line)
   }
 }
@@ -143,8 +141,8 @@ use extract::rows;
 use extract::rows::{run, Job, Size};
 use extract::lists::cons;
 use nat::Nat;
-use transcribe::data::{Ref, Ty, Val};
-use transcribe::state::{Datum, Request, State};
+use transcribe::data::{Place, Ref, Ty, Val};
+use transcribe::state::State;
 
 ${batches.join("\n\n")}
 
@@ -190,7 +188,7 @@ s = record { heap = (jstate.start 7, record { type = jstate.bottom; at = None; b
     defs = record { types = record { name = []; home = 0; params = []; super = None; fields = []; types = []; consts = []; atomics = [];
         kind = jstate.primitive 8; builtin = None } ∷ []; modules = (bytes "Core", 9) ∷ []; events = [] } }
 abbrev pub h : jcalls.Here
-h = record { judge = judge; me = me; thread = 0; world = w; answer = None; chosen = None;
+h = record { judge = judge; me = me; thread = 0; world = w; chosen = None;
     task = record { stack = []; doing = jstate.statement; caught = [] } }
 `
 writeFileSync(work+"/antt-project.json",project("oracle",{julia:definition}))

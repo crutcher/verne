@@ -1,0 +1,124 @@
+-- A driver with one move left may send a pending write even at the
+-- depth limit. Whatever the host answers, this thread has no question
+-- left and its stack has exactly its old depth. No scheduler premise.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, ◌≡◌
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Names as N
+use julia.State as S
+from julia.State use Datum, Doing, Frame, Receipt, State, Task, Text, Thread, Val, answers, sending, waiting
+from julia.Lists use at1, each, len, nth
+from julia.Maps use get, get-put
+from julia.Rows use Judge, unit
+from julia.Calls use as_declared
+from julia.Fields use VOID
+from julia.Outside use finish, outside, question, wonders
+from julia.Verbs use got, perform, with_defs
+from julia.Step use delivered, does, move, outcome, put_value, settled, with_record
+from julia.Meaning use heard, request_of, wants
+
+-- Locate this thread in the public view, including on machines with
+-- other threads waiting for identical writes.
+at_thread : (s : State) (l : List Thread) (i : ℕ) (th : Thread) → nth l i ≡ some th →
+    nth (each (wants s) l) i ≡ some (wants s th)
+at_thread s [] i th h = absurd cc
+at_thread s (a ∷ l) zero th h = let p : a ≡ th = cc in ap (λ t. some (wants s t)) p
+at_thread s (a ∷ l) (suc i) th h = at_thread s l i th h
+
+-- Only a send can appear as a write. In particular the rule needs
+-- no promise from the caller about which receipt is stored.
+receipt : (op : Doing) (fd : ℕ) (bs : Text) → request_of op ≡ some (S.write fd bs) →
+    (k : Receipt) × (op ≡ waiting (sending fd bs k))
+receipt (waiting (sending u xs k)) fd bs h = (k, cc)
+receipt (waiting p) fd bs h = absurd cc
+receipt op fd bs h = absurd cc
+
+-- Clearing the request alone would allow the old bug. Retrying the
+-- caller could queue the same call again without advancing its PC.
+abbrev pub Advanced : Task → Task → Type 0
+Advanced t u = (fr : Frame) × (fs : List Frame) × (v : Val) ×
+  (t.stack ≡ fr ∷ fs) ×
+  (u ≡ record t { doing = S.statement; stack = put_value v fr ∷ fs }) ×
+  ((s : S.Stmt) → at1 fr.body.code fr.pc ≡ some s → (put_value v fr).pc ≡ suc fr.pc)
+
+advances : (v : Val) (fr : Frame) (s : S.Stmt) → at1 fr.body.code fr.pc ≡ some s → (put_value v fr).pc ≡ suc fr.pc
+advances v fr (S.assign n r) p = rw p refl
+advances v fr (S.eval r) p = rw p refl
+advances v fr s p = rw p refl
+
+abbrev pub Cleared : ℕ → Thread → Task → State → Type 0
+Cleared i th t s =
+  (nth s.threads i ≡ some th) ×
+  ((u : Task) × (get th.runs s.tasks ≡ some u) × (len u.stack ≡ len t.stack) ×
+    (s.over ≡ none → Advanced t u)) ×
+  ((d : Datum) → heard s i (answers d) ≡ [])
+
+mod _ (i : ℕ) (th : Thread) (t : Task) where
+  ended : (s : State) (e : S.Ending) →
+      nth s.threads i ≡ some th → get th.runs s.tasks ≡ some t →
+      Cleared i th t (record s { over = some e })
+  ended s e a b = (a, (t, b, refl, λ h. absurd cc), λ _. refl)
+
+  back : (s : State) (v : Val) (l : List Frame) →
+      s.over ≡ none → nth s.threads i ≡ some th → get th.runs s.tasks ≡ some t → t.stack ≡ l →
+      Cleared i th t (settled i th (delivered th.runs v t l) s)
+  back s v [] live a b p = search ended
+  back s v (fr ∷ fs) live a b p =
+    let u = record t { stack = put_value v fr ∷ fs; doing = S.statement } in
+    let next = with_record th.runs u s in
+    let there = get-put th.runs u s.tasks in
+    (a, (u, there, rw p refl, λ _. (fr, fs, v, p, refl, advances v fr)),
+      λ d. rw (live, at_thread next s.threads i th a, there) refl)
+
+  mod _ (J : Judge) (s : State) (fd : ℕ) (bs : Text)
+        (live : s.over ≡ none) (a : nth s.threads i ≡ some th) (b : get th.runs s.tasks ≡ some t) where
+    abbrev result : Receipt → Datum → State
+    result k d =
+      let (r, u) = perform th.runs (does J th t (waiting (sending fd bs k)) (answers d)) s in
+      settled i th (outcome th.runs t r) u
+
+    done : (k : Receipt) (d : Datum) → Cleared i th t (result k d)
+    done S.no_result d = back s unit t.stack live a b refl
+    done (S.count_as ty) (S.number n) = back s (as_declared (S.bits ty n)) t.stack live a b refl
+    done (S.count_as ty) (S.bytes bs) = search ended
+    done (S.count_as ty) (S.file_result v) = search ended
+    done (S.count_as ty) (S.file_value v) = search ended
+    done (S.after_warning w es) d = split (eqb w (len s.defs.events)) refl
+      where
+        split : (yes : Bool) → eqb w (len s.defs.events) ≡ yes →
+            Cleared i th t (result (S.after_warning w es) d)
+        split true e = rw e (back (with_defs [] [] es s) unit t.stack live a b refl)
+        split false e = rw e (search ended)
+
+    answered : (k : Receipt) (d : Datum) → t.doing ≡ waiting (sending fd bs k) → move J i (answers d) s ≡ result k d
+    answered k d p = rw (live, a, b, p) refl
+
+    pub write_once : (d : Datum) → wants s th ≡ some (S.write fd bs) →
+        (heard s i (answers d) ≡ [ (S.write fd bs, d) ]) ×
+        Cleared i th t (move J i (answers d) s)
+    write_once d q =
+      let (k, p) = receipt t.doing fd bs (rw b at q) in
+      (rw (live, at_thread s s.threads i th a, q) refl, rw (answered k d p) (done k d))
+
+-- Both stdout rows below write A. Julia's write(IOStream, UInt8) needs
+-- the count from ios_putc. A call to jl_uv_putb returns nothing.
+mod _ (J : Judge) (me : S.Ref) (s : State) where
+  abbrev count : S.Pending
+  count = sending 1 [ 65 ] (S.count_as K.Int32)
+  abbrev ignore : S.Pending
+  ignore = sending 1 [ 65 ] S.no_result
+
+  pub same_write : (n : ℕ) →
+      (perform me (outside N.ios_putc J 0 K.Int32
+        [ S.bits K.Int32 65, S.ptr VOID (S.entry (N.other (bytes "ios_stdout"))) 0 ]) s ≡ (got (wonders count), s)) ×
+      (perform me (outside N.jl_uv_putb J 0 K.Nothing
+        [ S.ptr VOID (S.entry (N.other (bytes "*jl_uv_stdout"))) 0, S.bits K.UInt8 65 ]) s ≡ (got (wonders ignore), s)) ×
+      (question count ≡ question ignore) ×
+      (perform me (finish count (S.number n)) s ≡ (got (S.bits K.Int32 n), s)) ×
+      (perform me (finish ignore (S.number n)) s ≡ (got unit, s))
+  same_write n = (refl, refl, refl, refl, refl)

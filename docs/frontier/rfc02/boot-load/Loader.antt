@@ -1,6 +1,8 @@
 -- The parser and lowerer supply these forms. An export updates the module.
 -- A thunk begins a new top-level frame in the latest world.
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
+from native.Nat use suc-add, zero-add
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from text.TextBytes use bytes
 use julia.State as S
@@ -22,9 +24,10 @@ from julia.Maps use get, put
 from julia.Rows use unit
 from julia.Run use booted
 from julia.Step use move
+from julia.Meaning use request_of
 from julia.Verbs use with_defs
 from cold.Hooks use linked
-from cold.Lower use until_lower
+from cold.Lower use at_lower
 
 pub data Action : Type 0 where
   publish : ℕ → List Text → Action
@@ -54,17 +57,9 @@ enter_body b s =
   }
 
 abbrev pub pending : State → Option S.Request
-pending s = elim (get (start 0) s.tasks) [
-    some task ↦ elim task.doing [ S.waiting q ↦ some q | _ ↦ none ]
-  | none ↦ none
-  ]
-
--- Run to a return, a host question, an error or exhaustion.
-abbrev pub execute : ℕ → State → ℕ × State
-execute zero s = (0, s)
-execute (suc n) s = elim s.over [
-    some _ ↦ (suc n, s)
-  | none ↦ elim (pending s) [ some _ ↦ (suc n, s) | none ↦ execute n (move ours 0 quiet s) ]
+pending s = elim s.over [
+    some _ ↦ none
+  | none ↦ elim (get (start 0) s.tasks) [ some task ↦ request_of task.doing | none ↦ none ]
   ]
 
 -- Input object names lie between start 0 and all earlier inputs.
@@ -86,116 +81,169 @@ standard d zero i = []
 standard d (suc b) i = join (into d (suc b) (bytes "IncludeInto") i (bytes "include"))
                              (into d 0 (bytes "EvalInto") i (bytes "eval"))
 
-abbrev pub action : ℕ → Action → State → ℕ × State
-action fuel (publish m names) s =
+-- The part of an action before the first Julia move.
+abbrev launch : Action → State → State
+launch (publish m names) s =
   let t = with_defs [] [] (each (exports m) names) s in
-  (fuel, record t { over = some (returned unit) })
-action fuel (thunk data_in b) s = execute fuel (enter_body b (record s { heap = insert_input data_in s.heap }))
-action fuel (lower data_in b args result) s =
-  let u = enter_body b (record s { heap = insert_input data_in s.heap }) in
-  let (left, t) = until_lower fuel u args result in execute left t
+  record t { over = some (returned unit) }
+launch (thunk data_in b) s = enter_body b (record s { heap = insert_input data_in s.heap })
+launch (lower data_in b _ _) s = enter_body b (record s { heap = insert_input data_in s.heap })
 
 -- During boot Base does not yet exist. A new module uses Core, exports
 -- its own name and is bound in the parent (toplevel.c:134–179 and
 -- module.c:627–650). The module expression returns the module.
-action fuel (begin_module parent x base) s =
+launch (begin_module parent x base) s =
   let i = len s.defs.modules in
   let binding = constant (some (def K.Module i)) in
   let t = with_defs [] [ (x, parent) ] (join [ uses i base, means i x binding, exports i x ] (join (standard s.defs base i) [ means parent x binding ])) s in
-  (fuel, record t { over = some (returned unit) })
-action fuel (end_module i) s = (fuel, record s { over = some (returned (def K.Module i)) })
+  record t { over = some (returned unit) }
+launch (end_module i) s = record s { over = some (returned (def K.Module i)) }
 
 -- module.c:1720–1741. Public without export is a reflection flag.
 -- It changes no partition. Carry it in the observation below.
-action fuel (mark_public _ _) s = (fuel, record s { over = some (returned unit) })
+launch (mark_public _ _) s = record s { over = some (returned unit) }
 
 -- jlapi.c:68–89 installs the command-line vector before the driver.
-action fuel (post_boot data_in argv) s = elim (linked s.defs) [
+launch (post_boot data_in argv) s = elim (linked s.defs) [
     some types ↦
       let defs = record s.defs { types = types } in
       let t = with_defs [] [] [ means 0 (bytes "ARGS") (constant (some argv)) ] s in
-      (fuel, record t { heap = insert_input data_in s.heap; defs = record t.defs { types = defs.types }; over = some (returned unit) })
-  | none ↦ (fuel, record s { over = some (S.stops (S.impossible (bytes "missing boot types"))) })
+      record t { heap = insert_input data_in s.heap; defs = record t.defs { types = defs.types }; over = some (returned unit) }
+  | none ↦ record s { over = some (S.stops (S.impossible (bytes "missing boot types"))) }
   ]
 
 abbrev pub succeeded : Option Ending → Bool
 succeeded (some (returned _)) = true
 succeeded _ = false
 
-abbrev pub actions : ℕ → List Action → State → ℕ × State
-actions fuel [] s = (fuel, s)
-actions fuel (a ∷ rest) s =
-  let (left, t) = action fuel a s in
-  elim (succeeded t.over) [ true ↦ actions left rest t | false ↦ (left, t) ]
-
-abbrev pub answer : ℕ → State → S.Datum → ℕ × State
-answer zero s i = (0, s)
-answer (suc n) s i = execute n (move ours 0 (S.answers i) s)
-
--- Base.include obtains the working directory, writes the filename and
--- flushes its output. Reply only if each request matches, including bytes.
-abbrev pub exchange : List (S.Request × S.Datum) → ℕ → State → ℕ × State
-exchange [] n s = (n, s)
-exchange ((q, d) ∷ rest) n s = elim (pending s) [
-    some p ↦ cond (same_request p q)
-      (let (left, t) = answer n s d in exchange rest left t)
-      (n, record s { over = some (S.stops (S.impossible (bytes "unexpected host request"))) })
-  | none ↦ (n, s)
-  ]
-
--- Save the suspended task. The included module uses the same definitions,
--- objects and allocation counters. Its value goes back to the waiting call.
-abbrev pub included : ℕ → State → ℕ → Text → List Action → ℕ × State × ℕ
-included n s m path body = elim (pending s) [
-    some q ↦ cond (same_request q (S.system (bytes "jl_load_") [ S.number m, S.bytes path ]))
-      (let (left, t) = actions n body (record s { over = none }) in
-       elim t.over [
-           some (returned v) ↦
-             let (remaining, result) = answer left (record t { tasks = s.tasks; over = none }) (S.file_result v) in
-             (remaining, result, n - left)
-         | _ ↦ (left, t, n - left)
-         ]) (n, s, 0)
-  | none ↦ (n, s, 0)
-  ]
-
--- Record host effects separately. jl_set_istopmod affects subsequent
--- lowering, not the bindings of the module or its Julia world age.
+-- A form is straight-line work between Julia moves. For an include we
+-- suspend just the caller. The heap, definitions, other tasks and name
+-- counters remain live throughout the file.
 abbrev pub Saved : Type 0
-Saved = List (Map S.Task)
+Saved = List S.Task
 
-abbrev pub one : ℕ → Form → Saved → State → ℕ × State × Option S.Request × ℕ
-one fuel (line xs) stack s =
-  let (left, t) = actions fuel xs s in
-  let q : Option S.Request = elim t.over [ none ↦ pending t | _ ↦ none ] in
-  let (remaining, result) : ℕ × State = elim q [
-      some (S.system x (S.number m ∷ S.number b ∷ [])) ↦
-        cond (same x (bytes "jl_set_istopmod")) (answer left t (S.number 0)) (left, t)
-    | _ ↦ (left, t)
-    ] in
-  (remaining, result, q, 0)
--- The outer call stays suspended while the trace observes each form in
--- the file. Only closing supplies a reply to the waiting call.
-one fuel (opening a host m path) stack s =
-  let (budget, u) = action fuel a s in
-  let (left, t) = exchange host budget u in
-  let v : State = elim (pending t) [
-      some q ↦ cond (same_request q (S.system (bytes "jl_load_") [ S.number m, S.bytes path ]))
-        (record t { over = some (returned unit) }) t
-    | none ↦ t
-    ] in
-  (left, v, pending t, 0)
-one fuel closing (tasks ∷ stack) s = elim s.over [
-    some (returned v) ↦
-      let (left, t) = answer fuel (record s { tasks = tasks; over = none }) (S.file_result v) in
-      (left, t, none, 0)
-  | _ ↦ (fuel, s, none, 0)
+pub data Command : Type 0 where
+  begin : Action → Command
+  at_callback : List Val → Val → Command
+  execute : Command
+  on_success : Command
+  exchange : S.Request → S.Datum → Command
+  top_module : Command
+  enter_file : ℕ → Text → Bool → Command  -- count the inner moves in this form?
+  leave_file : Command
+
+abbrev action : Action → List Command → List Command
+action (thunk data_in b) rest = begin (thunk data_in b) ∷ execute ∷ rest
+action (lower data_in b vs v) rest = begin (lower data_in b vs v) ∷ at_callback vs v ∷ execute ∷ rest
+action a rest = begin a ∷ rest
+
+abbrev actions : List Action → List Command → List Command
+actions [] rest = rest
+actions (a ∷ xs) rest = action a (elim xs [ [] ↦ rest | _ ↦ on_success ∷ actions xs rest ])
+
+abbrev replies : List (S.Request × S.Datum) → List Command → List Command
+replies [] rest = rest
+replies ((q, d) ∷ xs) rest = exchange q d ∷ execute ∷ replies xs rest
+
+abbrev commands : Form → List Command
+commands (line xs) = actions xs [ top_module, execute ]
+commands (opening a host m path) = action a (replies host [ enter_file m path false ])
+commands closing = [ leave_file, execute ]
+commands (including a host m path body) =
+  action a (replies host (enter_file m path true ∷ actions body [ leave_file, execute ]))
+
+pub record Turn : Type 0 where
+  pub state : State
+  pub saved : Saved
+  pub moves : ℕ
+  pub request : Option S.Request
+  pub counting : Bool
+  pub inner : ℕ
+
+pub data Progress : Type 0 where
+  finished : Turn → Progress
+  ready : Turn → S.Input → List Command → Progress
+
+abbrev fail : Turn → Text → Progress
+fail x msg = finished (record x { state = record x.state { over = some (S.stops (S.impossible msg)) } })
+
+-- A normal return cannot stand in for a scripted request. Preserve an
+-- exception, exit or stop that prevented the caller from getting there.
+abbrev missing : Turn → Progress
+missing x = cond (succeeded x.state.over) (fail x (bytes "missing host request")) (finished x)
+
+-- Consume only work that costs no moves. The next input, including a
+-- file's returned value, stays in ready until a move can consume it.
+abbrev prepare : List Command → Turn → Progress
+prepare [] x = finished x
+prepare (begin a ∷ rest) x = prepare rest (record x { state = launch a x.state })
+prepare (on_success ∷ rest) x = cond (succeeded x.state.over) (prepare rest x) (finished x)
+prepare (at_callback vs v ∷ rest) x = elim (at_lower x.state vs v) [
+    some t ↦ prepare rest (record x { state = t })
+  | none ↦ ready x quiet (at_callback vs v ∷ rest)
   ]
-one fuel closing [] s = (fuel, record s { over = some (S.stops (S.impossible (bytes "no waiting include"))) }, none, 0)
-one fuel (including a host m path body) stack s =
-  let (budget, u) = action fuel a s in
-  let (left, t) = exchange host budget u in
-  let (remaining, result, inner) = included left t m path body in
-  (remaining, result, pending t, inner)
+prepare (execute ∷ rest) x = elim x.state.over [
+    some _ ↦ prepare rest x
+  | none ↦ elim (pending x.state) [ some _ ↦ prepare rest x | none ↦ ready x quiet (execute ∷ rest) ]
+  ]
+prepare (exchange q d ∷ rest) x = elim (pending x.state) [
+    some p ↦ cond (same_request p q) (ready x (S.answers d) rest) (fail x (bytes "unexpected host request"))
+  | none ↦ missing x
+  ]
+prepare (top_module ∷ rest) x =
+  let q = pending x.state in
+  let t = record x { request = q } in
+  elim q [
+      some (S.system name (S.number m ∷ S.number b ∷ [])) ↦
+        cond (same name (bytes "jl_set_istopmod")) (ready t (S.answers (S.number 0)) rest) (finished t)
+    | _ ↦ finished t
+    ]
+prepare (enter_file m path inside ∷ rest) x = elim (pending x.state) [
+    some q ↦
+      let t = record x { request = some q } in
+      cond (same_request q (S.system (bytes "jl_load_") [ S.number m, S.bytes path ]))
+        (elim (get (start 0) x.state.tasks) [
+            some caller ↦ prepare rest (record t { saved = caller ∷ x.saved; counting = inside;
+              state = record x.state { over = some (returned unit) } })
+          | none ↦ fail t (bytes "no caller for include")
+          ])
+        (fail t (bytes "unexpected file request"))
+  | none ↦ missing x
+  ]
+prepare (leave_file ∷ rest) x = elim x.saved [
+    [] ↦ fail x (bytes "no waiting include")
+  | caller ∷ outer ↦ elim x.state.over [
+        some (returned v) ↦
+          let s = record x.state { tasks = put (start 0) caller x.state.tasks; over = none } in
+          ready (record x { state = s; saved = outer; counting = false }) (S.answers (S.file_value v)) rest
+      | _ ↦ finished x
+      ]
+  ]
+
+abbrev pub first : Form → Saved → State → Progress
+first f stack s = prepare (commands f) (record {
+  state = s; saved = stack; moves = 0; request = none; counting = false; inner = 0
+})
+
+-- The only place the loader spends a move, advances the script and
+-- accounts for that move in the trace.
+abbrev pub advance : ℕ → Progress → Progress
+advance zero p = p
+advance (suc n) (finished x) = finished x
+advance (suc n) (ready x i rest) =
+  advance n (prepare rest (record x {
+    state = move ours 0 i x.state; moves = suc x.moves;
+    inner = cond x.counting (suc x.inner) x.inner
+  }))
+
+pub stays : (n : ℕ) (x : Turn) → advance n (finished x) ≡ finished x
+stays zero x = refl
+stays (suc n) x = refl
+
+pub advance_more : (n m : ℕ) (p : Progress) → advance (n + m) p ≡ advance m (advance n p)
+advance_more zero m p = rw zero-add refl
+advance_more (suc n) m (finished x) = rw suc-add (sym (stays m x))
+advance_more (suc n) m (ready x i rest) = rw suc-add (advance_more n m _)
 
 -- The top frame stays in the state when the task ends, even on a stop.
 abbrev pub pc_of : State → ℕ
@@ -359,40 +407,116 @@ delta d e = record {
   events = from (len d.events) e.events
 }
 
+-- On a cut we still owe the current form's entry. Keep its starting
+-- definitions for the delta, its next move, and what follows that move.
+pub record Cut : Type 0 where
+  pub fuel : ℕ
+  pub previous : ℕ
+  pub before : Defs
+  pub form : Form
+  pub rest : List Form
+  pub turn : Turn
+  pub input : S.Input
+  pub todo : List Command
+
 pub record Result : Type 0 where
   pub count : ℕ
   pub moves : ℕ
   pub state : State
+  pub cut : Option Cut
 
-abbrev pub walk : ℕ → List Form → ℕ → ℕ → Saved → State → Result × List Entry
-walk fuel [] k n stack s = (record { count = k; moves = n; state = s }, [])
-walk fuel (f ∷ fs) k n stack s =
-  let (left, t, q, inside) = one fuel f stack s in
-  let saved : Saved = elim f [
-      opening _ _ _ _ ↦ t.tasks ∷ stack
-    | closing ↦ elim stack [ _ ∷ rest ↦ rest | [] ↦ [] ]
-    | _ ↦ stack
-    ] in
-  let used = fuel - left in
-  let total = n + used in
-  let change = delta s.defs t.defs in
+abbrev pub Trace : Type 0
+Trace = Result × List Entry
+
+abbrev end_at : ℕ → ℕ → State → Trace
+end_at k n s = (record { count = k; moves = n; state = s; cut = none }, [])
+
+abbrev keep : Entry → Trace → Trace
+keep e t = (t.0, e ∷ t.1)
+
+abbrev entry : Form → ℕ → Defs → Turn → Entry
+entry f k before x =
+  let t = x.state in
+  let change = delta before t.defs in
   let diff : Change = elim f [ line (post_boot _ _ ∷ _) ↦ record change { types = new_types 0 [] t.defs.types } | _ ↦ change ] in
   let fresh = allocated t.heap in
-  let row : Entry = record {
-    index = suc k; moves = used; why = t.over;
+  record {
+    index = suc k; moves = x.moves; why = t.over;
     pc = elim f [ line (publish _ _ ∷ []) ↦ 0 | _ ↦ pc_of t ]; changes = diff;
     objects = join (objects_of t.heap diff.events) (join (globals_of fresh t.defs.events) (settings fresh (hints t.defs.events)));
-    request = q; included_moves = inside;
-    published = elim f [ line (mark_public m xs ∷ []) ↦ each (λ x. (m, x)) xs | _ ↦ [] ]
-  } in
-  elim (succeeded t.over) [
-      false ↦ (record { count = k; moves = total; state = t }, [ row ])
-    | true ↦ let rest = walk fuel fs (suc k) total saved t in (rest.0, row ∷ rest.1)
-  ]
+    request = x.request; included_moves = x.inner;
+    published = elim f [ line (mark_public m xs ∷ []) ↦ each (λ name. (m, name)) xs | _ ↦ [] ]
+  }
 
--- Fuel is a bound for each thunk. An unfinished thunk never enters the next one.
+-- Only a completed form can extend the trace. A cut records no partial
+-- entry, even if the next move has already been identified.
+abbrev finish : ℕ → Form → List Form → ℕ → ℕ → Defs → (Turn → Trace) → Progress → Trace
+finish fuel f fs k n d next (finished x) =
+  keep (entry f k d x) (cond (succeeded x.state.over) (next x) (end_at k (n + x.moves) x.state))
+finish fuel f fs k n d next (ready x i rest) =
+  let c : Cut = record { fuel = fuel; previous = n; before = d; form = f; rest = fs; turn = x; input = i; todo = rest } in
+  (record { count = k; moves = n + x.moves; state = x.state; cut = some c }, [])
+
+-- The budget applies separately to each form, including all its actions.
+abbrev pub walk : ℕ → List Form → ℕ → ℕ → Saved → State → Trace
+walk fuel [] k n stack s = end_at k n s
+walk fuel (f ∷ fs) k n stack s =
+  finish fuel f fs k n s.defs (λ x. walk fuel fs (suc k) (n + x.moves) x.saved x.state)
+    (advance fuel (first f stack s))
+
+abbrev proceed : ℕ → Trace → Option Cut → Trace
+proceed extra t none = t
+proceed extra t (some c) =
+  let fuel = c.fuel + extra in
+  let suffix = finish fuel c.form c.rest t.0.count c.previous c.before
+    (λ x. walk fuel c.rest (suc t.0.count) (c.previous + x.moves) x.saved x.state)
+    (advance extra (ready c.turn c.input c.todo)) in
+  (suffix.0, join t.1 suffix.1)
+
+abbrev pub resume : ℕ → Trace → Trace
+resume extra t = proceed extra t t.0.cut
+
 abbrev pub load : ℕ → List Form → State → Result
 load fuel fs s = (walk fuel fs 0 0 [] s).0
+
+-- Resume preserves the entire trace. A larger budget gives the unfinished
+-- form only the difference. Every later form gets the full new budget.
+resume_keep : (m : ℕ) (e : Entry) (t : Trace) → resume m (keep e t) ≡ keep e (resume m t)
+resume_keep m e t = go t.0.cut
+  where
+    go : (o : Option Cut) → proceed m (keep e t) o ≡ keep e (proceed m t o)
+    go none = refl
+    go (some c) = refl
+
+resume_if : (m : ℕ) (yes : Bool) (t u : Trace) (k n : ℕ) (s : State) → resume m t ≡ u →
+    resume m (cond yes t (end_at k n s)) ≡ cond yes u (end_at k n s)
+resume_if m true t u k n s h = h
+resume_if m false t u k n s h = refl
+
+pub paused : (a b : ℕ) (fs : List Form) (k n : ℕ) (stack : Saved) (s : State) →
+    resume b (walk a fs k n stack s) ≡ walk (a + b) fs k n stack s
+paused a b [] k n stack s = refl
+paused a b (f ∷ fs) k n stack s =
+  rw (advance_more a b (first f stack s)) (go (advance a (first f stack s)) (λ x. paused a b fs (suc k) (n + x.moves) x.saved x.state))
+  where
+    next : ℕ → Turn → Trace
+    next fuel x = walk fuel fs (suc k) (n + x.moves) x.saved x.state
+    go : (p : Progress) → ((x : Turn) → resume b (next a x) ≡ next (a + b) x) →
+      resume b (finish a f fs k n s.defs (next a) p) ≡ finish (a + b) f fs k n s.defs (next (a + b)) (advance b p)
+    go (ready x i rest) ih = refl
+    go (finished x) ih =
+      rw (stays b x) (resume_keep b (entry f k s.defs x)
+          (cond (succeeded x.state.over) (next a x) (end_at k (n + x.moves) x.state)) ∙
+        ap (keep (entry f k s.defs x))
+          (resume_if b (succeeded x.state.over) (next a x) (next (a + b) x) k (n + x.moves) x.state (ih x)))
+
+-- More moves preserve every non-cut outcome, even a failure, including
+-- the exact state, move counts and trace rows.
+pub stable : (a b : ℕ) (fs : List Form) (s : State) → a ≤ b → (load a fs s).cut ≡ none →
+    walk b fs 0 0 [] s ≡ walk a fs 0 0 [] s
+stable a b fs s le done =
+  let more : b ≡ a + (b - a) = omega le in
+  ap (λ n. walk n fs 0 0 [] s) more ∙ sym (paused a (b - a) fs 0 0 [] s) ∙ (rw done refl)
 
 -- After the first `k` forms, the names that a module finds through a `using`: rc1's kind of the partition (module.c), and the value.
 abbrev pub events_by : ℕ → List Entry → ℕ

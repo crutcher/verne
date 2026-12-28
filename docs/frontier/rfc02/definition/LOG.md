@@ -78,7 +78,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 9. **Defining clashes with every question about definitions.** Coarse on purpose.
 10. **A frame holds its body whole.** No store of code.
 11. **No continuation in the state.** A caller stands at its statement. Primitives that call back into Julia become a small prelude in Julia.
-12. **A request runs its statement again, with the answer in hand.** It works because only C functions ask, and a C call is always a statement of its own.
+12. **A request runs its statement again, with the answer in hand.** It works because only C functions ask, and a C call is always a statement of its own. *Replaced by 64:* an import asks too, when it warns, and it's an ordinary call.
 13. **A row is a program over few verbs** (`Do`), done whole. Commuting and collection are proved once, by induction over programs, and not for each of 390 rows. *Lost:* rows as functions on the state.
 14. **Limits stay outside the step.** One input, "throw this into that task", serves Ctrl-C and a host that wants to show a limit as an exception.
 15. **Collection: an engine that misses an object stops.** So nothing has to be proved about reachability for its answers to be right. That it never stops needlessly is the engine's own theorem.
@@ -101,7 +101,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 32. **A maker that runs out takes a new stretch** from a counter in the state (`room`); only two makers that both run out clash.
 33. **rc1's rule for overlapping signatures is copied case by case** (`Specific.antt`), with a third answer, "can't tell".
 
-34. **An answer belongs to what was asked.** The host's answer is kept with its request. If the statement, run again, asks something else, another thread has changed what it reads, and the run ends as undefined.
+34. **An answer belongs to what was asked.** The host's answer is kept with its request. If the statement, run again, asks something else, another thread has changed what it reads, and the run ends as undefined. *Replaced by 64:* no statement runs again.
 35. **Four reasons to stop:** unsupported, gave up, undefined (the program did what Julia leaves open), impossible (an image, the host or this definition is wrong). The last was apart from "undefined" only after the cold reader: the program was blamed for our mistakes.
 36. **What rc1 refuses is refused in its order:** counts and types first (`arity`, `wants`), then atomic orders (`Orders.antt`), then the deed. The first version checked none of it, and `add_int(1, Int32(1))` was 2.
 37. **A float that doesn't fit an integer gives what rc1's own C code gives,** the lowest bits of the number. Before it was the nearest end. *Why changed:* the C code is rc1's too, and written down; a compiled answer depends on the processor.
@@ -131,6 +131,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 61. **A tail with a count ends at its count when two signatures are compared:** `Tuple{Int, T, Vararg{T,2}}` has four members and no fifth. 11 of 2,000 pairs were in the wrong order.
 62. **Which places give a method's static parameter its value.** Not the upper bound of a `where` inside a parameter: `f(::Type{Vector{P} where P<:T}) where T` finds no T, as in rc1; its lower bound does unless that variable stands only in tuples. The members of a `Union` are tried in rc1's order, so `f(::Union{AbstractVector{T}, AbstractVector{Bool}}) where T` finds T for a `BitVector`. *Lost:* six of 4,000 random calls still find a static parameter otherwise, all through a bound inside a bound.
 63. **A type that is itself a member of a `Union` asks nothing of the others,** as in rc1: `f(::Union{Vector{T}, Vector{Any}}) where T` finds no T for a `Vector{Any}`. Found by the last quarter of a million random questions.
+64. **A waiting task keeps what is left to do.** *Why changed:* a circular import that warns asked, had its answer, ran again and asked again, without end, and called with `invokelatest` it forgot its own arguments (crutcher/verne#3153). Now the state holds the question with the rest of the operation (`Pending`), and the answer finishes it.
 
 ## What became of red team 1's findings
 

@@ -8,10 +8,11 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 use julia.Names as N
+use julia.State as S
 from julia.Names use Builtin, Foreign, Intrinsic, arity, builtin_name, operands
 from julia.State use
-    Body, Cell, Datum, Defs, Event, Frame, Ref, Request, Task, Text, Ty, Val, adds, bits, def, empty, every, file_result, gave_up, inside, item, letters, named,
-    nowhere, placed, ptr, ref, struct, sym, tvar, typ, union, var, write
+    Body, Cell, Datum, Defs, Event, Frame, Pending, Ref, Task, Text, Ty, Val, adds, bits, def, empty, every, file_result, gave_up, inside, item, letters, named,
+    nowhere, placed, ptr, ref, struct, sym, tvar, typ, union, var, sending, after_warning
 from julia.Lists use all_of, each, from, join, len, nth, or_else, same, set, upto
 from julia.Verbs use Do, cell, defines, definitions, give, is_vacant, new, stop, throw, ◌>>=◌, ◌>>◌
 from julia.Maps use same_ref
@@ -41,7 +42,7 @@ from julia.Swaps use
     setglobalonce_row, swapfield_row, swapglobal_row
 from julia.Tasks use bind_row, exceptions_row, finalizing, generating, note, started, task_row, thread_row, transfer
 from julia.Runtime use bytes_at, text_at
-from julia.Outside use asking, outside, says, wonders
+from julia.Outside use finish, outside, says, wonders
 from julia.Orders use both, one_order, order_of
 
 -- What the running task knows of itself.
@@ -51,7 +52,6 @@ pub record Here : Type 0 where
   pub me : Ref
   pub task : Task
   pub world : ℕ
-  pub answer : Option (Request × Datum)  -- the host's, if this statement asked for one, with what it asked
   pub chosen : Option Ref  -- the task that this thread was told to go on with
 
 -- What is next, when a statement's own move is done.
@@ -61,7 +61,7 @@ pub data Next : Type 0 where
   enters : Frame → Next  -- the same, for code
   returns : Val → Next  -- the frame is done
   becomes : Task → Next  -- only the task itself changes
-  asks : Request → Next
+  asks : Pending → Next
   rethrows : Option Val → Next  -- the exception that is being handled, with its old trace, or this one in its place
   chooses : Ref → Next  -- the task that this thread is to go on with
   switches : Ref → Next  -- the task claimed for this thread
@@ -116,10 +116,10 @@ abbrev pub as_declared : Val → Val
 as_declared (bits t n) = cond (is_pointer t) (ptr t nowhere n) (bits t n)
 as_declared v = v
 
-abbrev pub thunk_in : Here → ℕ → Ref → Do Next
-thunk_in h m r = do
+abbrev pub thunk_in : Judge → ℕ → Ref → Do Next
+thunk_in J m r = do
   D ← definitions
-  b ← body_of (c_call h.judge (len D.events) []) r (bytes "top-level scope") m [] (bytes "none")
+  b ← body_of (c_call J (len D.events) []) r (bytes "top-level scope") m [] (bytes "none")
   give (enters (frame_of none b [] [] (len D.events)))
 
 -- Before Core._toplevel_eval exists, rc1 falls back to its native evaluator
@@ -129,7 +129,7 @@ abbrev pub native_eval : Here → ℕ → Val → Do Next
 native_eval h m (ref t r) = cond (alike K.Expr t) (do
   e ← expression r
   elim e.args [
-      ref u code ∷ [] ↦ cond (same e.head (bytes "thunk") && alike K.CodeInfo u) (thunk_in h m code) unsupported
+      ref u code ∷ [] ↦ cond (same e.head (bytes "thunk") && alike K.CodeInfo u) (thunk_in h.judge m code) unsupported
     | _ ↦ unsupported
     ]) unsupported
   where
@@ -219,24 +219,22 @@ foreign (N.other x) h t (ref u r ∷ bits b n ∷ (v ∷ [])) = cond (same x (by
 foreign N.jl_gf_invoke_lookup h t (typ a ∷ table ∷ (bits u w ∷ [])) = do
   D ← definitions
   value (method_or_nothing D (h.judge.choose D (min w (len D.events)) (tys_of (params a))))
-foreign N.jl_eval_thunk h t (def a m ∷ ref u r ∷ _) = thunk_in h m r
+foreign N.jl_eval_thunk h t (def a m ∷ ref u r ∷ _) = thunk_in h.judge m r
 -- Julia's lowerer is Julia code too, but C has its own. It's asked here only for the constructors that `Base._defaultctors` writes.
 foreign N.jl_lower h t vs = give (calls K.lower vs h.world)
 foreign N.jl_method_def h t (about ∷ table ∷ (code ∷ (def a m ∷ []))) = value (method_row h.judge h.world m (own_table table) about code)
 foreign N.jl_resolve_typegroup h t (def a m ∷ vars ∷ (infos ∷ (olds ∷ []))) = value (typegroup_row h.judge m vars infos olds)
--- The host may answer with the code of the file. Then the file is a frame above the one that includes it, so a `try` around the call catches
--- its errors and has its own world again. Any other answer is the value of a file that the host has run; an error in it is an `interrupts`.
-foreign N.jl_load_ h t (def a m ∷ vs) = elim h.answer [
-    some asked ↦ elim asked.1 [
-        file_result (ref u code) ↦ cond (alike K.CodeInfo u) (thunk_in h m code) as_value
-      | _ ↦ as_value
-      ]
-  | none ↦ as_value
-  ]
-  where
-    as_value : Do Next
-    as_value = do a ← outside N.jl_load_ h.judge h.world h.answer t (def a m ∷ vs); give (elim a [ says v ↦ gives (as_declared v) | wonders q ↦ asks q ])
-foreign f h t vs = do a ← outside f h.judge h.world h.answer t vs; give (elim a [ says v ↦ gives (as_declared v) | wonders q ↦ asks q ])
+foreign f h t vs = do
+  a ← outside f h.judge h.world t vs
+  give (elim a [ says v ↦ gives (as_declared v) | wonders p ↦ asks p ])
+
+-- A file can supply code to enter under the caller's handlers. The cold
+-- loader instead sends the final value, which is never executed again.
+abbrev pub respond : Judge → Pending → Datum → Do Next
+respond J (S.loading m path) (file_result (ref u r)) =
+  cond (alike K.CodeInfo u) (thunk_in J m r) (give (gives (ref u r)))
+respond J (S.loading m path) (S.file_value v) = give (gives v)
+respond J p d = do v ← finish p d; give (gives (as_declared v))
 
 -- ---- Builtins
 
@@ -345,13 +343,15 @@ abbrev pub each_after : Val → List Val → List Val
 each_after v [] = []
 each_after v (w ∷ ws) = v ∷ (w ∷ ws)
 
--- A row that writes to the standard error stream before it defines anything.
-abbrev pub say_and_define : Here → Do (Text × List Event) → Do Next
-say_and_define h m = do
+-- A warning precedes the edit. The reply must finish this very import,
+-- including when a splat or an invocation in another world forwarded it.
+abbrev pub say_and_define : Do (Text × List Event) → Do Next
+say_and_define m = do
   (text, es) ← m
-  let act = do defines [] [] es; give (says unit)
-  a ← cond (eqb (len text) 0) act (asking h.answer (write 2 text) (λ _. act))
-  give (elim a [ says v ↦ gives v | wonders q ↦ asks q ])
+  cond (eqb (len text) 0) (do defines [] [] es; give (gives unit)) (do
+    D ← definitions
+    let k : S.Receipt = elim es [ [] ↦ S.no_result | edits ↦ after_warning (len D.events) edits ]
+    give (asks (sending 2 text k)))
 
 abbrev pub builtin : Builtin → Here → List Val → Do Next
 builtin N.egal h (a ∷ b ∷ []) = do same_one ← egal a b; give (gives (bool same_one))
@@ -419,9 +419,9 @@ builtin N._using h (m ∷ k ∷ (bits _ zero ∷ [])) = value (using_row m k)
 builtin N._using h vs = not_yet "_using with flags can change the exported names"
 builtin N._import h (m ∷ k ∷ (x ∷ [])) = value (import_module_row m k x)
 builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ []))) = complain K.ArgumentError (bytes "_import: too few arguments (expected 5)")
-builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ (bits t b ∷ [])))) = say_and_define h (import_row false m k x y (eqb b 1))
+builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ (bits t b ∷ [])))) = say_and_define (import_row false m k x y (eqb b 1))
 -- The sixth is 1 from edition 1.14 on (julia.h:1042).
-builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ (bits t b ∷ (bits u n ∷ []))))) = say_and_define h (import_row (eqb (n % 2) 1) m k x y (eqb b 1))
+builtin N._import h (m ∷ k ∷ (x ∷ (y ∷ (bits t b ∷ (bits u n ∷ []))))) = say_and_define (import_row (eqb (n % 2) 1) m k x y (eqb b 1))
 builtin N._expr h vs = value (expr_row vs)
 builtin N.define_method h (def t m ∷ sym x ∷ []) = value (generic_row m x)
 builtin N.define_method h (def t m ∷ x ∷ []) = type_error "define_method" "" K.Symbol x
