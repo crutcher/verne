@@ -58,7 +58,7 @@ image in the first folder, nothing is run. So the yardstick's count of today is 
 bun $E/count.ts images $Y/images --replace $Y/../corrected-x86-64/images --against docs/frontier/rfc02/yardstick/table-repaired.tsv
 ```
 
-On 2026-12-27 it said: 716 right, 442 stops, 5 differs, 1 skipped. It ends with 1, for `run/type_error`: the image expects the wrong exception there, and the table has it as right by hand
+On 2026-12-27 it said: 716 right (two of them [only with our script](../last-answer)), 442 stops, 5 differs, 1 skipped. It ends with 1, for `run/type_error`: the image expects the wrong exception there, and the table has it as right by hand
 ([the count](../yardstick/LOG.md#the-count-today)).
 
 ## What comes back

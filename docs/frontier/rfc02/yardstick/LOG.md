@@ -183,6 +183,8 @@ show an `UndefVarError`, throw anything, or have a statement that is only `nothi
 | documentation, after | 1008 | 492 | 444 | 6 | 0 | 1 | 1 | 1 | 63 | 52.6% |
 | **all, after** | 1241 | 699 | 451 | 9 | 0 | 7 | 5 | 1 | 69 | **60.8%** (699 of 1,150) |
 
+**Corrected 2026-12-28: two of these *right* don't count,** D0331 (`int-6`) and D0856 (`docs_basedocs-63`). Both ask for `ans`, which `show_inputs.jl` leaves at `nothing`, so the answer that was compared isn't what Julia shows ([last-answer](../last-answer)). Without them it's 679 of 1,149 before (59.1%), 697 of 1,148 after (60.7%) and 642 of 1,118 as first counted (57.4%). The tables above and the saved ones are as they were counted. No other example that uses `ans` was right.
+
 31 of the 214 changed, each touched by one of the three mistakes: 18 are right now (`run/blocks`, `run/struct_field_type_error`, 14 that end with an `UndefVarError`, and `docs_basedocs-51` and `logging_logging-0`), a warning about
 scope puts `run/undef_local` into *wrapping*, and 12 stop later, at `jl_module_exports_p`. Of the definition's own 220 programs in three files none changed, on the same images.
 
@@ -193,7 +195,7 @@ An error that nobody caught is now also refused if one of its fields hasn't the 
 ## The count today
 
 **On the definition of `b4167253b` (sha256 `1b266524c246`…), 2026-12-27: 716 right, 442 stop, 5 differ, of 1,163 that ran.** One more is skipped (`run/many_methods`), so 1,164 have an image, and 77 of the 1,241 have
-none. Counted by the evaluator, which isn't proved, in 7 min 30 s on 20 cores. The command is in [its README](../evaluator/README.md#the-commands).
+none. Without the two examples that are right only with our script ([above](#the-final-numbers)) it's **714 of 1,161.** Counted by the evaluator, which isn't proved, in 7 min 30 s on 20 cores. The command is in [its README](../evaluator/README.md#the-commands).
 
 - **The images come from two folders.** 42 programs were exported again for `-C x86-64` and replace the older images. Of these 42, 40 are right; with their older images 15 are. With the older images alone it's 691.
 - **None of the 5 is a mistake that we know of.** `run/intrinsics` and two of `unsupported` print a NaN, of which there is only one here (`../definition/DECISIONS.md`). `channels-11` prints an address,
