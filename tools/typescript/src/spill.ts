@@ -42,7 +42,8 @@ import { basename, join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
 
 /** The kinds META_CYCLE.md names, and `unsorted` for a spill whose kind nobody gave. */
-export const KINDS = ["missing-index", "missing-doc", "wrong-assumption", "name-collision", "tool-surprise", "tooling-repair", "feature-gap", "unsorted"] as const;
+export const KINDS = ["missing-index", "missing-doc", "wrong-assumption", "name-collision", "tool-surprise", "tooling-repair", "feature-gap",
+  "cross-conflict", "idle-slot", "stale-wake", "replan-churn", "costly-hold", "unsorted"] as const;
 export type Kind = (typeof KINDS)[number];
 
 export class SpillError extends Error {}
