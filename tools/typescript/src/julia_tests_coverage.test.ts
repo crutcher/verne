@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { areaOf, blockerOf, coverageOf, formatCoverage, parseAreas, type ReportRow } from "../lib/julia_tests_coverage.ts";
+import { areaOf, blockerOf, coverageOf, formatCoverage, parseAreas, reachOf, type ReportRow } from "../lib/julia_tests_coverage.ts";
 import { ROOT } from "../lib/toolkit.ts";
 
 const TABLE = readFileSync(join(ROOT, "tests", "conformance", "julia_tests", "areas.tsv"), "utf8");
@@ -120,4 +120,23 @@ test("the export is deterministic: the report's order doesn't change its bytes, 
 
 test("a verdict the tool doesn't give is an error, not a silent miscount", () => {
   expect(() => coverageOf([{ id: "test/int.jl:1", verdict: "maybe", detail: "" }], new Set(), parseAreas(TABLE), () => "", MEASURED)).toThrow("maybe");
+});
+
+test("stdlib_reach.ts's rows as the export keeps them, by package; the export writes them a row a line (#3236)", () => {
+  const rows = reachOf([
+    { pkg: "Test", ran: 7, total: 194, stopped: { index: 8 }, note: { refusal: "R2500 eval.x (y): z", at: "stdlib/Random/src/DSFMT.jl:3", statement: "  module DSFMT  " } },
+    { pkg: "Base64", ran: 9, total: 9 },
+    { pkg: "Printf", ran: 0, total: 64, stopped: { index: 1 }, error: "ERROR: timed out" },
+  ]);
+  expect(rows).toEqual([
+    { pkg: "Base64", ran: 9, total: 9 },
+    { pkg: "Printf", ran: 0, total: 64, stop: "ERROR: timed out" },
+    { pkg: "Test", ran: 7, total: 194, stop: "R2500", at: "stdlib/Random/src/DSFMT.jl:3", statement: "module DSFMT" },
+  ]);
+  const rules = parseAreas(TABLE);
+  const cov = coverageOf(REPORT, new Set(), rules, () => "", MEASURED);
+  expect(formatCoverage(cov)).not.toContain("stdlib_reach");
+  cov.stdlib_reach = rows;
+  expect(formatCoverage(cov)).toContain('"stdlib_reach": [\n    {"pkg":"Base64","ran":9,"total":9},\n    {"pkg":"Printf"');
+  expect(JSON.parse(formatCoverage(cov)).stdlib_reach).toEqual(rows);
 });
