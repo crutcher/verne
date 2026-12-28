@@ -683,6 +683,17 @@ export function closingCitations(closes: Map<number, number[]>, cites: [string, 
 
 
 /**
+ * The issues a text closes on GitHub: a closing keyword (close, closes, closed, fix, fixes, fixed, resolve,
+ * resolves, resolved), an optional colon, then `#N`. GitHub reads them in a PR's body, and in a commit
+ * message that reaches the default branch: a squash's body carries its commits' messages.
+ */
+export function messageCloses(text: string): number[] {
+  const ns = new Set<number>();
+  for (const x of text.matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)/gi)) ns.add(Number(x[1]));
+  return [...ns].sort((a, b) => a - b);
+}
+
+/**
  * Issues a batch's PR closes while a stack's later layer, still open, names them: the issue would close
  * before its work is done. B102 landed #3159 ("… (#1485, #1503, layer 1)"), whose body named #1503 in
  * a `Closes` line; GitHub closed #1503 at the merge, though the call side of #1503 was still open work, and
