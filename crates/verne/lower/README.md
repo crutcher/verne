@@ -312,7 +312,8 @@ their own slots after the method's. Refuse a signature, field or supertype that 
 If only a method body needs a local, refuse when called. This lets a caller supply all the
 arguments even if a default needs a local.
 
-An expression reads a path through a hidden `Core` or `Base` as an ordinary property. A shortened path needs its original binding.
+An expression reads a path through a hidden `Core` or `Base` as an ordinary property. A local
+signature can read `Core.Builtin` that way too. A shortened path needs its original binding.
 Local declarations remember which module a path starts at, so hiding `Base` leaves
 `Core.Builtin` alone.
 
@@ -747,11 +748,30 @@ them all from Main's `Gen` with every global's name as the module's bindings (`R
 and puts each name in its closure (`renamed`, found by where it starts); the process keeps the state
 after (`after_lower`'s `set_naming`).
 
+A typed rest parameter remembers
+whether it used the name Vararg. Only the explicit form `Vararg{T}` needs the usual
+binding. The dots in `T...` still work when Vararg is hidden. Scope resolution checks
+bindings in the statement.
+Before naming closures, `missing` checks the definition for an unavailable slot or a
+module binding of Vararg. That list includes constants and imports. A plain rest parameter
+and an ordinary type expression still work.
+
 A local function's first method assigns its slot. Later methods extend that first function
 and read the slot as it stands (#1732). Assigning an anonymous function always replaces the
 value. For a typed binding, `typed_target` finds the same slot inside the conversion.
 Only the first method assigns it and converts the value. An explicit `global` in a top-level
 block adds ordinary methods to the named global.
+
+A signature reads its types once per definition (#3351). In `let T=Bool; f(x::T)=1; end`,
+`sig_type` resolves `T` in the defining scope before lowering. The computed type stack reads
+its slot (`tn_slot`, `sig_read`) in order with the other reads and calls. The body needs no
+capture for this. Each later method does the same. A hoisted method cannot use an enclosing
+slot. Inside a for loop Julia can move the definition outside the iteration, so `sig_limit`
+permits no slot reads there either. For a while loop, `before_loop` puts the local methods
+of the condition and body before the loop. As in a function body, `strip` leaves the new
+instances and assignments in place. Global methods keep their position. Refuse a method
+on a function argument or a global also assigned in the loop. A signature that names a
+slot of an enclosing function fails at definition, including inside an untaken branch.
 
 A local function has one type across all its methods (#3385). Before lowering moves
 method definitions out of their enclosing function, collect the first site of every

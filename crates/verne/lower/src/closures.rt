@@ -3,8 +3,10 @@
 
 use crate::mangle::{name_all_in, Bindings, Gen, Naming};
 use crate::scopes::Res;
-use crate::PType;
+use crate::{PType, TNode};
 use lexer::scan::same;
+use syntax::parser::same_head;
+use syntax::tree::Head;
 
 ghost { use Rattle.lower.specs.Closures as cl };
 ghost { from std.Option use some, none };
@@ -254,6 +256,74 @@ fn copy_sites(ats: &[(usize, Vec<u8>)]) -> Vec<(usize, Vec<u8>)>
     out
 }
 
+/// Put a loop's local method definitions before the loop, in order (cl.before_loop).
+fn before_loop(assigned: &[Vec<u8>], r: Res, tail: Res) -> Res
+    ensures { result ≡ cl.before_loop assigned.now r tail }
+{
+    match r {
+        Res::Method(f, _, _, _, _) => if crate::mem(&f, assigned) { Res::Bad } else { tail },
+        Res::Closure(f, at, ns, ts, cs, body) => Res::Seq(Box::new((Res::Closure(f, at, ns, ts, cs, body), tail))),
+        Res::More(f, at, ns, ts, cs, p) => Res::Seq(Box::new((Res::More(f, at, ns, ts, cs, p), tail))),
+        Res::App(p) => {
+            let (a, b) = *p;
+            before_loop(assigned, a, before_loop(assigned, b, tail))
+        }
+        Res::SetSlot(_, v) => before_loop(assigned, *v, tail),
+        Res::SetGlobal(_, v) => before_loop(assigned, *v, tail),
+        Res::Block(_, body) => before_loop(assigned, *body, tail),
+        Res::Init(_, p) => {
+            let (a, b) = *p;
+            before_loop(assigned, a, before_loop(assigned, b, tail))
+        }
+        Res::Loop(_, p) => {
+            let (a, b) = *p;
+            before_loop(assigned, a, before_loop(assigned, b, tail))
+        }
+        Res::Seq(p) => {
+            let (a, b) = *p;
+            before_loop(assigned, a, before_loop(assigned, b, tail))
+        }
+        Res::SsaLet(_, p) => {
+            let (a, b) = *p;
+            before_loop(assigned, a, before_loop(assigned, b, tail))
+        }
+        Res::Destructure(p) => {
+            let (a, b) = *p;
+            before_loop(assigned, a, before_loop(assigned, b, tail))
+        }
+        _ => tail,
+    }
+}
+
+/// A while head applied to its condition (cl.while_head).
+fn while_head(f: &Res) -> bool
+    ensures { result ≡ cl.while_head f.now }
+{
+    match f {
+        Res::App(p) => match &p.0 {
+            Res::Head(h) => same_head(*h, Head::Token(lexer::token::Kind::KwWhile)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Install the local methods once, before even the first condition (cl.loop_app).
+fn loop_app(f: Res, a: Res) -> Res
+    ensures { result ≡ cl.loop_app f a }
+{
+    let lift = while_head(&f);
+    let r = Res::App(Box::new((f, a)));
+    if lift {
+        let tail = crate::linearize::strip(&r);
+        let mut assigned: Vec<Vec<u8>> = Vec::new();
+        crate::scopes::gsets(&r, &mut assigned);
+        before_loop(&assigned, r, tail)
+    } else {
+        r
+    }
+}
+
 /// Does this site need a capture that lowering cannot provide?
 fn captures_at(at: usize, sites: &[(usize, Vec<u8>)]) -> bool
     ensures { result ≡ cl.captures_at at sites.now }
@@ -284,7 +354,7 @@ fn renamed(blocked: &[(usize, Vec<u8>)], ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>
         Res::Method(f, at, ns, ts, body) => Res::Method(f, at, ns, ts, Box::new(renamed(blocked, ats, xs, *body))),
         Res::App(p) => {
             let (a, b) = *p;
-            Res::App(Box::new((renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))))
+            loop_app(renamed(blocked, ats, xs, a), renamed(blocked, ats, xs, b))
         }
         Res::SetSlot(k, v) => Res::SetSlot(k, Box::new(renamed(blocked, ats, xs, *v))),
         Res::SetGlobal(x, v) => Res::SetGlobal(x, Box::new(renamed(blocked, ats, xs, *v))),
@@ -608,6 +678,53 @@ fn merged(s: &mut Vec<(usize, usize)>, r: Res) -> Res
     }
 }
 
+/// Whether the computed type reads a local variable (cl.reads_slot).
+fn reads_slot(ns: &[TNode]) -> bool
+    ensures { result ≡ cl.reads_slot ns.now }
+{
+    match ns.split_first() {
+        None => false,
+        Some((TNode::Slot(_), _)) => true,
+        Some((_, rest)) => reads_slot(rest),
+    }
+}
+
+/// A binding that will be unavailable at definition time (cl.missing_type).
+fn missing_type(hidden: bool, lifted: bool, ts: &[Option<PType>]) -> bool
+    ensures { result ≡ cl.missing_type hidden lifted ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((Some(PType::Va(explicit, ns)), rest)) => {
+            (hidden & *explicit) | (lifted & reads_slot(ns)) | missing_type(hidden, lifted, rest)
+        }
+        Some((Some(PType::Curly(ns)), rest)) => (lifted & reads_slot(ns)) | missing_type(hidden, lifted, rest),
+        Some((_, rest)) => missing_type(hidden, lifted, rest),
+    }
+}
+
+/// Check signatures even where the body will never run (cl.missing).
+fn missing(hidden: bool, lifted: bool, r: &Res) -> bool
+    ensures { result ≡ cl.missing hidden lifted r.now }
+{
+    match r {
+        Res::Method(_, _, _, ts, body) => missing_type(hidden, lifted, ts) | missing(hidden, true, body),
+        Res::Closure(_, _, _, ts, _, body) => missing_type(hidden, lifted, ts) | missing(hidden, true, body),
+        Res::More(_, _, _, ts, _, p) => missing_type(hidden, lifted, ts) | missing(hidden, true, &p.1),
+        Res::Where(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::App(p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::SetSlot(_, v) => missing(hidden, lifted, v),
+        Res::SetGlobal(_, v) => missing(hidden, lifted, v),
+        Res::Block(_, body) => missing(hidden, lifted, body),
+        Res::Init(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::Loop(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::Seq(p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::SsaLet(_, p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        Res::Destructure(p) => missing(hidden, lifted, &p.0) | missing(hidden, lifted, &p.1),
+        _ => false,
+    }
+}
+
 /// A statement's closures named from Main's state `g`, `others` its bindings (`cl.named`): each local
 /// function's later methods marked first (#1732).
 pub fn named(others: &[Vec<u8>], g: &mut Gen, r0: Res) -> Res
@@ -622,6 +739,9 @@ pub(crate) fn named_in(others: &Bindings<'_>, g: &mut Gen, r0: Res) -> Res
     ensures { result ≡ (cl.named others.now g.old r0).0 }
     ensures { g.new ≡ (cl.named others.now g.old r0).1 }
 {
+    if missing(crate::mangle::bound(others, b"Vararg"), false, &r0) {
+        return Res::Bad;
+    }
     let mut seen: Vec<(usize, usize)> = Vec::new();
     let r = merged(&mut seen, r0);
     let ms = kw_sites(&r);

@@ -13,6 +13,7 @@ ghost { use Rattle.lower.specs.Scopes as sc };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.lower.specs.Run as rn };
 ghost { from native.List use length };
+ghost { from std.List use map };
 
 /// What a name is bound to in a frame (`sc.Bound`).
 #[derive(Clone, Copy)]
@@ -1243,7 +1244,7 @@ fn gdecls(c: &Core, out: &mut Vec<Vec<u8>>)
 }
 
 /// Every global a resolved tree assigns, closures in it too, after `out` (`sc.gsets`).
-fn gsets(r: &Res, out: &mut Vec<Vec<u8>>)
+pub(crate) fn gsets(r: &Res, out: &mut Vec<Vec<u8>>)
     ensures { out.new ≡ out.old ++ sc.gsets r.now }
 {
     match r {
@@ -1933,7 +1934,13 @@ fn captures_param(env: &[Frame], t: &Option<PType>) -> bool
     match t {
         Some(PType::Name(x)) => is_local(env, x),
         Some(PType::Curly(ns)) => captures_type(env, ns),
-        Some(PType::Va(ns)) => captures_type(env, ns),
+        Some(PType::Va(explicit, ns)) => {
+            let hidden = match lookup(env, b"Vararg") {
+                Some(_) => true,
+                None => false,
+            };
+            (*explicit & hidden) | captures_type(env, ns)
+        }
         Some(PType::CoreType(_)) => hides_global(env, b"Core"),
         Some(PType::Fn(_)) => hides_global(env, b"Base"),
         _ => false,
@@ -2003,6 +2010,71 @@ fn hidden_super(env: &[Frame], s: &Option<Vec<u8>>) -> bool
     }
 }
 
+/// A signature's name resolved in the defining frame (`sc.sig_node`).
+fn sig_node(env: &[Frame], n: &crate::TNode) -> crate::TNode
+    ensures { result ≡ sc.sig_node env.now n.now }
+{
+    match n {
+        crate::TNode::Name(x) => match read(env, copy(x)) {
+            Res::Slot(k) => crate::TNode::Slot(k),
+            _ => crate::TNode::Name(copy(x)),
+        },
+        _ => crate::copy_node(n),
+    }
+}
+
+/// Resolve the names in order, leaving each read at its place on the stack (`sc.sig_node`).
+fn sig_nodes(env: &[Frame], ns: &[crate::TNode]) -> Vec<crate::TNode>
+    ensures { result ≡ map (sc.sig_node env.now) ns.now }
+{
+    let mut out = Vec::new();
+    for n in ns {
+        out.push(sig_node(env, n));
+    }
+    out
+}
+
+/// A local by itself uses the same stack as a computed type (`sc.sig_type`).
+fn sig_type(env: &[Frame], t: &Option<PType>) -> Option<PType>
+    ensures { result ≡ sc.sig_type env.now t.now }
+{
+    match t {
+        Some(PType::Name(x)) => match read(env, copy(x)) {
+            Res::Slot(k) => {
+                let mut ns = Vec::new();
+                ns.push(crate::TNode::Slot(k));
+                Some(PType::Curly(ns))
+            }
+            _ => Some(PType::Name(copy(x))),
+        },
+        Some(PType::CoreType(x)) => match read(env, b"Core".to_vec()) {
+            Res::Slot(k) => {
+                let mut ns = Vec::new();
+                ns.push(crate::TNode::TopRef(b"getproperty".to_vec()));
+                ns.push(crate::TNode::Slot(k));
+                ns.push(crate::TNode::Sym(copy(x)));
+                ns.push(crate::TNode::Call(2));
+                Some(PType::Curly(ns))
+            }
+            _ => Some(PType::CoreType(copy(x))),
+        },
+        Some(PType::Curly(ns)) => Some(PType::Curly(sig_nodes(env, ns))),
+        Some(PType::Va(explicit, ns)) => Some(PType::Va(*explicit, sig_nodes(env, ns))),
+        _ => copy_ptype(t),
+    }
+}
+
+/// A closure's signature in the scope of the definition (`sc.sig_type`, #3351).
+fn sig_types(env: &[Frame], ts: &[Option<PType>]) -> Vec<Option<PType>>
+    ensures { result ≡ map (sc.sig_type env.now) ts.now }
+{
+    let mut out = Vec::new();
+    for t in ts {
+        out.push(sig_type(env, t));
+    }
+    out
+}
+
 /// A closure resolved (`sc.closure_case`, its body by `sc.res`): a local function's when `lf`.
 fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
     ensures { result ≡ sc.closure_case known.now env.old lf f at ps body st (λ e s. sc.res known.now e true body s) }
@@ -2015,6 +2087,7 @@ fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
     match params(&ps) {
         None => closure_fin(lf, env, f, Res::Bad, st),
         Some((ns, ts)) => {
+            let ts = if crate::is_kwd_mark(&f) | at_top(env) { ts } else { sig_types(env, &ts) };
             let unsupported = if crate::is_kwd_mark(&f) { kw_captures(env, &ns, &ts) } else { captures_signature(env, &ts) };
             if unsupported {
                 return closure_fin(lf, env, f, Res::Bad, st);

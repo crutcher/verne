@@ -19,7 +19,7 @@ from Rattle.syntax.specs.Classes use same_head
 from native.List use length
 from Rattle.lexer.specs.Lex use same
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌, ◌++◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.ast.specs use Lit, Span
 from Rattle.ast.specs use bool as l_bool
@@ -27,7 +27,7 @@ from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
 from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump, syntax_err, unexpanded, TNode, tn_name
-from Rattle.lower.specs.Desugar use tname, tcurly, tva, tcore, tfn
+from Rattle.lower.specs.Desugar use tname, tcurly, tva, tcore, tfn, tn_slot, tn_top, tn_sym, tn_call
 from Rattle.lexer.types use KwWhile
 from Rattle.syntax.types use Token as HeadToken
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa, placeholder
@@ -900,7 +900,8 @@ captures_type env (other ∷ rest) = captures_type env rest
 abbrev pub captures_param : List Frame → Option PType → Bool
 captures_param env (some (tname x)) = is_local env x
 captures_param env (some (tcurly ns)) = captures_type env ns
-captures_param env (some (tva ns)) = captures_type env ns
+captures_param env (some (tva explicit ns)) =
+  (explicit && elim (lookup env (bytes "Vararg")) [ | some b ↦ true | none ↦ false ]) || captures_type env ns
 captures_param env (some (tcore t)) = hides_global env (bytes "Core")
 captures_param env (some (tfn f)) = hides_global env (bytes "Base")
 captures_param env other = false
@@ -936,15 +937,47 @@ abbrev pub hidden_super : List Frame → Option (List ℕ) → Bool
 hidden_super env none = false
 hidden_super env (some x) = hides_global env x
 
+-- Resolve only the names in a signature. Leave every read where it occurs
+-- among the calls and other reads. A bare local is a one-node computation.
+abbrev pub sig_node : List Frame → TNode → TNode
+sig_node env (tn_name x) = elim (read env x) [ | slot k ↦ tn_slot k | other ↦ tn_name x ]
+sig_node env n = n
+
+abbrev pub sig_type : List Frame → Option PType → Option PType
+sig_type env (some (tname x)) = elim (read env x) [
+  | slot k ↦ some (tcurly (tn_slot k ∷ []))
+  | other ↦ some (tname x)
+]
+-- A local Core may be a module, a named tuple or another value. Read
+-- its property at the same point as any other computed parameter type.
+sig_type env (some (tcore t)) = elim (read env (bytes "Core")) [
+  | slot k ↦ some (tcurly (tn_top (bytes "getproperty") ∷ tn_slot k ∷ tn_sym t ∷ tn_call 2 ∷ []))
+  | other ↦ some (tcore t)
+]
+sig_type env (some (tcurly ns)) = some (tcurly (map (sig_node env) ns))
+sig_type env (some (tva explicit ns)) = some (tva explicit (map (sig_node env) ns))
+sig_type env t = t
+
+-- A signature keeps its slot even when its method will be lifted. The
+-- naming pass then refuses it at definition, even on an untaken path.
+abbrev pub closure_types : List Frame → List (Option PType) → List (Option PType)
+closure_types env ts = cond (at_top env) ts (map (sig_type env) ts)
+
+-- A closure resolved (none: a parameter isn't supported): a method's scope, inside the enclosing ones,
+-- with the captures' frame between them, which binds each local visible there to a new id of the
+-- closure's (after its parameters), which its body reads and assigns as its own. `go` resolves its body
+-- in the frames given (`res`, by the caller). Then the captures its body uses, and the enclosing scope's
+-- names again.
 abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ → ℕ → Core → Core → State
     → (List Frame → State → Res × State) → Res × State
 closure_case known env lf self at ps body st go = cond (has_static env) (closure_fin lf env self (r_bad, st)) (elim (params ps) [
-  | some pt ↦ cond (cond (is_kwd_mark self) (kw_captures env pt.0 pt.1) (captures_signature env pt.1)) (closure_fin lf env self (r_bad, st))
+  | some pt ↦ let ts = cond (is_kwd_mark self) pt.1 (closure_types env pt.1) in
+      cond (cond (is_kwd_mark self) (kw_captures env pt.0 ts) (captures_signature env ts)) (closure_fin lf env self (r_bad, st))
       (let cs = caps_of env (length pt.0) in
       let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (arg_check env pt.0 body (closure_st pt.0 cs st)) in
       let rb = go (o.0 ∷ cap_frame env cs ∷ env) o.2 in
       closure_fin lf env self
-        (r_closure self at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
+        (r_closure self at (State.names rb.1) ts (used_caps rb.0 cs) (block o.1 rb.0),
          record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 }))
   | none ↦ closure_fin lf env self (r_bad, st)
 ])

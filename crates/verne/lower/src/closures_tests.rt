@@ -154,7 +154,12 @@ fn refuses_hidden_type_names() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        let progs: [&[u8]; 12] = [
+        let progs: [&[u8]; 19] = [
+            b"const Vararg=Tuple\nf(x::Vararg{Bool})=1\nf(x)=2\nprintln(f(true))",
+            b"global Vararg\nf(x::Vararg{Bool})=1\nf(x)=2\nprintln(f(true))",
+            b"let; global Vararg=Tuple; f(x::Vararg{Bool})=1; f(x)=2; println(f(true)); end",
+            b"Vararg=Tuple\nlet T=Bool; f(x::Vararg{T})=1; f(x)=2; println(f(true)); end",
+            b"module A; const V=Tuple; end\nimport .A: V as Vararg\nf(x::Vararg{Bool})=1\nf(x)=2\nprintln(f(true))",
             b"function f(x::Core) where Core; local y::Core.Builtin=isa; 1; end; println(f(1))",
             b"if true; local a=2; f(x=a)=x; println(f()); end",
             b"if true; local a=2; f(x)=x+a; println(f(1)); end",
@@ -163,9 +168,11 @@ fn refuses_hidden_type_names() -> u8
             b"if true; local T=Int; f(x)=(local y::T=x; y); println(f(1)); end",
             b"T=Float64\nif true; local T=Int; f(x::T)=1; f(x)=2; println(f(1)); end",
             b"T=Float64\nif true; local T=Int; struct A; x::T; end; println(typeof(A(1).x)); end",
+            b"let Vararg=Tuple; f(x::Vararg{Bool})=1; f(x)=2; println(f(true)); end",
             b"f(x::Core) where Core=Core.Builtin\nprintln(f(1))",
             b"f(x::Base) where Base=Base.Int\nprintln(f(1))",
             b"f(x::Core,y::Core.Builtin) where Core=1\nf(x,y)=2\nprintln(f(true,true))",
+            b"f(x::Vararg,y::Vararg{Bool}) where Vararg=1\nf(x,y)=2\nprintln(f(true,true))",
             b"f(T::T) where T=T\nprintln(f(1))",
         ];
         for p in progs {
@@ -175,6 +182,12 @@ fn refuses_hidden_type_names() -> u8
         }
         let full: &[u8] = b"begin; local a=1; f(a::Int=a)::Int=a+1; println(f(3)); end";
         expect_that_pure!(log, ended(&base, full), eq(printed(b"4\n")));
+        let property: &[u8] = b"let Core=(Builtin=Int,); f(x::Core.Builtin)=1; f(x)=2; println(f(1)); end";
+        expect_that_pure!(log, ended(&base, property), eq(printed(b"1\n")));
+        let dots: &[u8] = b"const Vararg=Tuple; f(x::Bool...)=1; f(x)=2; println(f(true))";
+        for root in [Root::Recursion, Root::Machine] {
+            expect_that_pure!(log, ended_by(&base, root, dots), eq(printed(b"1\n")));
+        }
         Ok(())
     }).finish()
 }
@@ -201,6 +214,33 @@ fn runs_closures() -> u8
         expect_that_pure!(log, ended(&base, b"f = x -> (g = y -> y + 1; g(x) * 2)\nprintln(f(3))\n"), eq(printed(b"8\n")));
         // Typed parameters dispatch: a closure has one method, so a call of another type has none.
         expect_that_pure!(log, ended(&base, b"f = (x::Int) -> x + 1\nprintln(f(1))\n"), eq(printed(b"2\n")));
+        // A local read only by the signature is available at definition (#3351).
+        expect_that_pure!(log, ended(&base, b"T=Int; let T=Bool; f(x::Tuple{T})=1; f(x)=2; println(f((true,)),f((1,))); end"), eq(printed(b"12\n")));
+        expect_that_pure!(log, ended(&base, b"T = Int\nlet T = Bool\n  f = (x::T) -> 1\n  println(f(true))\nend\n"), eq(printed(b"1\n")));
+        expect_that_pure!(log, ended(&base, b"let T=Bool; f(x)=2; f(x::T)=1; T=Int; println(f(true)); end"), eq(printed(b"1\n")));
+        expect_that_pure!(log, ended(&base, b"let T=Bool; f=(x::T)->1; f=x->2; println(f(true)); end"), eq(printed(b"2\n")));
+        expect_that_pure!(log, ended(&base, b"let T=Bool; local f::Function; f(x::T)=1; f(x)=2; println(f(true)); end"), eq(printed(b"1\n")));
+        expect_that_pure!(log, ended(&base, b"let T=Bool; global f; f(x::T)=1; f(x)=2; println(f(true)); end"), eq(refused()));
+        // A while loop installs local methods before evaluating even its first condition.
+        expect_that_pure!(log, ended(&base, b"let T=Bool; while (T=Int; f(x::T)=1; f(x)=2; println(f(true)); false); end; end"), eq(printed(b"1\n")));
+        expect_that_pure!(log, ended(&base, b"let; while (f(x)=1; println(f(1,2)); f(x,y)=x; false); end; end"), eq(printed(b"1\n")));
+        let nested: &[u8] = b"function g(t); h(x::t)=t; end; println(7)";
+        let mixed: &[u8] = b"function g(t); h(x::t)=x; h(x)=t; end; println(7)";
+        let hidden: &[u8] = b"function main(T); while false; f(x::T)=1; f(x)=2; end; println(9); end; main(Bool)";
+        let conflict: &[u8] = b"while (f(x)=1; println(7); false); global f=Int; end";
+        let arg: &[u8] = b"function g(f); while (f(x)=11; false); end; println(f(1)); end; g(Int)";
+        let var: &[u8] = b"let f=Int; while (f(x)=11; false); end; println(f(1)); end";
+        for root in [Root::Recursion, Root::Machine] {
+            expect_that_pure!(log, ended_by(&base, root, nested), eq(refused()));
+            expect_that_pure!(log, ended_by(&base, root, mixed), eq(refused()));
+            expect_that_pure!(log, ended_by(&base, root, hidden), eq(refused()));
+            expect_that_pure!(log, ended_by(&base, root, conflict), eq(refused()));
+            expect_that_pure!(log, ended_by(&base, root, arg), eq(refused()));
+            expect_that_pure!(log, ended_by(&base, root, var), eq(printed(b"11\n")));
+        }
+        // No enclosing slot is available to a method lifted out of a function or a for loop.
+        expect_that_pure!(log, ended(&base, b"T=Float64\ng(T)=(h(x::T)=1; h(x)=2; h(true))\nprintln(g(Bool))"), eq(refused()));
+        expect_that_pure!(log, ended(&base, b"T=Float64\nfor T in (Bool,Int); f(x::T)=1; f(x)=2; println(f(true)); end"), eq(refused()));
         // A closure called with the wrong number of arguments: Julia's `MethodError` (#1661), its type
         // `var"#1#2"`, the closest candidate `(::var"#1#2")(::Any)` (defined at byte 4), and its name `#1`.
         expect_that_pure!(log, ended(&base, b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(not_callable_as(b"var\"#1#2\"",
@@ -436,9 +476,7 @@ fn local_functions_have_one_type() -> u8
         let global: &[u8] = b"let; global f; f(x::Bool)=1; f(x)=2; println(f(true)); end";
         expect_that_pure!(log, ended(&base, typed), eq(printed(b"1\n")));
         expect_that_pure!(log, ended(&base, global), eq(printed(b"1\n")));
-        let arg: &[u8] = b"function g(f); while (f(x)=11; false); end; println(f(1)); end; g(Int)";
-        expect_that_pure!(log, ended(&base, arg), eq(refused()));
-        let progs: [&[u8]; 7] = [src, src2, replace, more, typed, global, arg];
+        let progs: [&[u8]; 6] = [src, src2, replace, more, typed, global];
         for p in progs {
             expect_that_pure!(log, ended_by(&base, Root::Machine, p), eq(ended_by(&base, Root::Recursion, p)));
         }

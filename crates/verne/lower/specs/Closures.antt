@@ -12,15 +12,18 @@ from Prim.Native.Nat use ℕ
 from native.Bool use eqb, ltb
 from native.List use length
 from std.Option use Option
-from Rattle.lower.specs.Desugar use PType, tname
+from Rattle.lower.specs.Desugar use PType, tname, TNode, tcurly, tn_slot, tva, mem
 from text.TextBytes use bytes
 from std.Bool use cond, Bool, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.lower.specs.Scopes use
     Res, r_app, slot, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
-    global, r_where, self_fn, r_types, r_bad, val_ssa, type_ssa
-from Rattle.lower.specs.Lower use caps_held
+    global, r_where, self_fn, r_types, r_bad, val_ssa, type_ssa, r_head, gsets
+from Rattle.lower.specs.Lower use strip, caps_held
+from Rattle.lexer.types use KwWhile
+from Rattle.syntax.types use Token as HeadToken
+from Rattle.syntax.specs.Classes use same_head
 from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all, is_anon
 from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use is_kwd_mark
@@ -125,6 +128,33 @@ kw_typed ps xs at t = elim (self_fn t) [
   | none ↦ t
 ]
 
+-- In a while loop Julia installs the local methods once, before the first
+-- condition (#3351). Visit both condition and body, stopping at function
+-- boundaries. An ordinary global definition stays where it was. As in a
+-- method body, strip leaves the instances and assignments in place.
+abbrev pub before_loop : List (List ℕ) → Res → Res → Res
+-- A global assignment conflicts with a method even on an untaken path.
+before_loop assigned (r_method f at ns ts body) z = cond (mem f assigned) r_bad z
+before_loop assigned (r_closure f at ns ts cs body) z = r_seq (r_closure f at ns ts cs body) z
+before_loop assigned (r_more f a at ns ts cs body) z = r_seq (r_more f a at ns ts cs body) z
+before_loop assigned (r_app f a) z = before_loop assigned f (before_loop assigned a z)
+before_loop assigned (set_slot k v) z = before_loop assigned v z
+before_loop assigned (set_global x v) z = before_loop assigned v z
+before_loop assigned (block ids body) z = before_loop assigned body z
+before_loop assigned (init k v body) z = before_loop assigned v (before_loop assigned body z)
+before_loop assigned (loop l it body) z = before_loop assigned it (before_loop assigned body z)
+before_loop assigned (r_seq x y) z = before_loop assigned x (before_loop assigned y z)
+before_loop assigned (r_ssa_let x v body) z = before_loop assigned v (before_loop assigned body z)
+before_loop assigned (r_destructure pt v) z = before_loop assigned pt (before_loop assigned v z)
+before_loop assigned other z = z
+
+abbrev pub while_head : Res → Bool
+while_head (r_app (r_head h) k) = same_head h (HeadToken KwWhile)
+while_head other = false
+
+abbrev pub loop_app : Res → Res → Res
+loop_app f a = let r = r_app f a in cond (while_head f) (before_loop (gsets r) r (strip r)) r
+
 abbrev pub captures_at : ℕ → List (ℕ × List ℕ) → Bool
 captures_at at [] = false
 captures_at at (a ∷ rest) = eqb a.0 at || captures_at at rest
@@ -139,7 +169,7 @@ renamed blocked ps xs (r_closure self at ns ts cs body) =
 renamed blocked ps xs (r_more self a at ns ts cs body) =
   cond (captures_at a blocked) r_bad (r_more (name_at ps xs a self) a at ns ts cs (renamed blocked ps xs body))
 renamed blocked ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed blocked ps xs body)
-renamed blocked ps xs (r_app f a) = r_app (renamed blocked ps xs f) (renamed blocked ps xs a)
+renamed blocked ps xs (r_app f a) = loop_app (renamed blocked ps xs f) (renamed blocked ps xs a)
 renamed blocked ps xs (set_slot k v) = set_slot k (renamed blocked ps xs v)
 renamed blocked ps xs (set_global x v) = set_global x (renamed blocked ps xs v)
 renamed blocked ps xs (block ids body) = block ids (renamed blocked ps xs body)
@@ -283,11 +313,43 @@ merged s (r_ssa_let n v body) =
 merged s (r_destructure pt v) = let x = merged s pt in let y = merged x.1 v in (r_destructure x.0 y.0, y.1)
 merged s other = (other, s)
 
+-- Only a signature evaluated in its enclosing frame can read that frame's
+-- slots. Explicit Vararg{T} also needs the usual module binding, which a
+-- constant or an import can hide. Check before lifting, even for dead code.
+abbrev pub reads_slot : List TNode → Bool
+reads_slot [] = false
+reads_slot (tn_slot k ∷ rest) = true
+reads_slot (t ∷ rest) = reads_slot rest
+
+abbrev pub missing_type : Bool → Bool → List (Option PType) → Bool
+missing_type hidden lifted [] = false
+missing_type hidden lifted (some (tva explicit ns) ∷ ts) =
+  (hidden && explicit) || (lifted && reads_slot ns) || missing_type hidden lifted ts
+missing_type hidden lifted (some (tcurly ns) ∷ ts) = (lifted && reads_slot ns) || missing_type hidden lifted ts
+missing_type hidden lifted (t ∷ ts) = missing_type hidden lifted ts
+
+abbrev pub missing : Bool → Bool → Res → Bool
+missing hidden lifted (r_method f at ns ts body) = missing_type hidden lifted ts || missing hidden true body
+missing hidden lifted (r_closure f at ns ts cs body) = missing_type hidden lifted ts || missing hidden true body
+missing hidden lifted (r_more f a at ns ts cs body) = missing_type hidden lifted ts || missing hidden true body
+missing hidden lifted (r_where x tv m) = missing hidden lifted tv || missing hidden lifted m
+missing hidden lifted (r_app f a) = missing hidden lifted f || missing hidden lifted a
+missing hidden lifted (set_slot k v) = missing hidden lifted v
+missing hidden lifted (set_global x v) = missing hidden lifted v
+missing hidden lifted (block ids body) = missing hidden lifted body
+missing hidden lifted (init k v body) = missing hidden lifted v || missing hidden lifted body
+missing hidden lifted (loop l it body) = missing hidden lifted it || missing hidden lifted body
+missing hidden lifted (r_seq x y) = missing hidden lifted x || missing hidden lifted y
+missing hidden lifted (r_ssa_let x v body) = missing hidden lifted v || missing hidden lifted body
+missing hidden lifted (r_destructure p v) = missing hidden lifted p || missing hidden lifted v
+missing hidden lifted other = false
+
 -- A statement's closures named from the module's state `g`, `others` its bindings: the tree with each
 -- local function's later methods marked (`merged`), its keyword bodies named first (#1851), then its
 -- closures (a local body's after its name, `#g#kw_body#N`), and the state after.
 abbrev pub named : List (List ℕ) → Gen → Res → Res × Gen
 named others g r0 =
+  cond (missing (mem (bytes "Vararg") others) false r0) (r_bad, g) (
   let r = (merged [] r0).0 in
   let ms = kw_sites r in
   let km = name_all others (map kw_naming ms) g in
@@ -296,4 +358,4 @@ named others g r0 =
   let al = aliased (site_ats false r1) nm.0 (more_ats r1) in
   let r2 = renamed (site_ats true r1) al.0 al.1 r1 in
   -- With closures, their types declared first (`r_types`).
-  (cond (eqb (length (site_ats false r1)) 0) r2 (r_types r2), nm.1)
+  (cond (eqb (length (site_ats false r1)) 0) r2 (r_types r2), nm.1))
