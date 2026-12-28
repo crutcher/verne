@@ -2,15 +2,18 @@
 
 **What was found:** [the definition of Julia](../definition) can run a function of `Base` on an `Int64` that nobody knows, with its own step unchanged. What comes out is a small
 program of questions about the input, proved to end as the definition's run does, for all 2^64 inputs. The proof that this is right is one lemma and not one for each of the definition's 445 primitives.
+Two unknown inputs need nothing new, and a second lemma covers a question that a primitive answers inside of one move.
 
 | Function of `Base` | Moves | Questions, ends | Proved, for every `Int64` |
 |---|---|---|---|
 | `checked_abs` | 75 | 3, 4 | ends as the small program does. It differs from `abs` at exactly one input, −2^63: there `abs` gives the number back and `checked_abs` throws an `OverflowError` |
 | `sign` | 114 | 3, 4 | −1 below zero, 0 at zero, 1 above |
 | `checked_neg` | 97 | 1, 2 | an `OverflowError` at −2^63, −x everywhere else |
-| `div(1, x)` | 4 | none | **no:** the method finds no place to split, [see below](#where-it-stops) |
+| `div(1, x)` | 4 | 1, 2 | a `DivideError` at 0, the quotient everywhere else. Without the second lemma the method finds no place to split |
+| `div(x, y)`, `rem(x, y)` | 4 | 1, 2 | for every pair. A `DivideError` where `y` is 0. At (−2^63, −1) `div` throws, too, and `rem` gives 0 |
+| ten functions [drawn by lot](#ten-functions-drawn-by-lot) | up to 337 | | **nine of the ten.** The tenth, `digits`, has a loop and a new array |
 
-The moves are a budget: a run that has ended stands still.
+The moves are a budget: a run that has ended stands still. The ten were drawn from **small functions only**, and the expected answers in their proofs were **written by hand**.
 
 ## The idea
 
@@ -23,8 +26,17 @@ Why is that right? The real answer was one of the two, so one of the two runs ha
 Where to split is a guess: two known inputs, the probes, run side by side, and a place where they have different `Bool`s is one (`Discover.antt`). A wrong guess can make the result useless, but not wrong:
 where the place doesn't hold a `Bool`, the small program gives no answer instead of a false one (`Discover.learn_ok`).
 
+**The second lemma.** Some primitives decide without writing a `Bool`: a division gives a quotient or throws, within one move. For anything that comes after, `k`,
+
+```
+k (if q then a else b)  =  if q then k a else k b
+```
+
+(`Guard.pull`). `Table.table` applies this to the definition's table of binary intrinsics, once for all operations, types and operands: it exposes the test of the eight quotients and remainders and leaves the others alone.
+`Lookup.certify` reads the operands at one place in a run. That it read the right ones isn't assumed: AnTT computes the move and what was read, and compares them.
+
 [unknown-inputs](../unknown-inputs) has the same aim by another road: its script writes a program and a proof for each function, which replays the definition piece by piece, and it handles loops, vectors and new objects.
-Here there is no proof for each function to write, but so far only code without loops and one unknown integer.
+Here there is no proof for each function to write, but so far only code without loops, on numbers, characters and Booleans.
 
 ## What is proved
 
@@ -38,9 +50,12 @@ About the definition, for one call on one thread, starting from an image that Ju
   its host the same (`Engine.any_engine`, `by_75`). The host sees that the call returned, or the name of the exception's type; it doesn't see the number.
 - **`sign`** (`Sign.sign_is`) and **`checked_neg`** (`Negate.neg_is`): how they end, in plain words of arithmetic. Not their whole state, and no engine.
 
+- **A decision inside a primitive**: `Table.table` for any binary intrinsic and any rest of the run, and with it how `div(1, x)`, `div(x, y)` and `rem(x, y)` end (`Divide.div_is`, `Division.div_is`, `rem_is`).
+  `Template` has their whole final states, each from two runs on known inputs.
+
 No holes and no axioms. AnTT's own natural numbers, characters and strings are used.
 
-**Only compared:** Julia 1.14.0-rc1 and the definition on eight inputs for each of the four functions (`abs` is the fourth), 32 in all: the same bits, or the same type of exception. The message of the exception isn't compared.
+**Only compared:** Julia 1.14.0-rc1 and the definition on eight inputs for each of the four functions (`abs` is the fourth), 32 in all; and on 52 more for the ten drawn functions, `div` and `rem`: the same bits, or the same type of exception. The message of the exception isn't compared.
 
 ## How much was new for the second example
 
@@ -53,20 +68,36 @@ No holes and no axioms. AnTT's own natural numbers, characters and strings are u
 
 For these two the small program was read off and written down by hand, and AnTT compares it with the split run by computing both.
 
+## Ten functions drawn by lot
+
+[DRAW.md](draw/DRAW.md) has the rules, and was committed before any of the ten was looked at. The hat holds exported functions of seven source files of `Base`, with **at most 24 lowered statements**. So this says something about small scalar functions, and nothing about `Base` as a whole.
+A pass is a theorem that gives the ending for every input as an expression without the machine in it. **Those expressions were written by hand**, and AnTT compares them with the run.
+
+| Drawn | Unknown | Result |
+|---|---|---|
+| `isnegative`, `zero`, `\|`, `iterate` | one or two `Int64`, a `Bool` | no question: the run goes through ([Baseline.antt](draw/src/Baseline.antt)) |
+| `firstindex`, `<<`, `size`, `min` | two `Int64` or two `Bool`s | one question, found by the search with two probes (the same file) |
+| `fldmod1` | two `Int64` | **only with the second lemma.** Six places to split; the proof between them is 193 lines by hand ([Floor.antt](draw/src/Floor.antt)). Julia tests the divisor first and then changes the dividend, and both later divisions can still never fail ([Collapse.antt](draw/src/Collapse.antt)) |
+| `digits` | an `Int64` | **no.** It loops, and answers a new array. Its ending is the same reference for 7 and for 37, and only the memory differs ([Wall.antt](draw/src/Wall.antt)), so a theorem about the ending alone would say nothing |
+
+So 8 of 10 with the first lemma, and 9 of 10 with both.
+
 ## Where it stops
 
-- **A primitive that decides before it writes.** `div(1, x)` runs `checked_sdiv_int`, which gives a quotient or throws a `DivideError` within one move, the third. No `Bool` is ever written, so there's no place to split:
-  both searches find nothing (`Divide.missed`, `missed_deep`), and the run on an unknown input stays an unfinished expression from there on. A memory copy tests its length in the same way, by the code; that wasn't tried.
-- **Not tried:** loops, more than one unknown input, unknown floats, strings or arrays. Each question can double the number of ends.
+- **Loops** whose number of turns depends on the input. Each turn is a new question, and nothing here does induction. The scripts in unknown-inputs do.
+- **What's in an array**, as input or as result. An ending holds a reference, and the theorems don't follow it.
+- **Other primitives that decide inside.** The table covers the two families of division. A memory copy tests its length in the same way, by the code; that wasn't tried.
+- Each question can double the number of ends.
 - **What the theorems don't say.** They are about the definition, not about Julia. They are about one finite image, and that the exporter wrote what Julia has is trusted. They say nothing about speed.
   The exception holds a reference to its message; that the reference is the same is proved, what the message says isn't stated.
 - The exporter runs a function twice in one process, which can mislead it if the function changes something (crutcher/verne#3174). These functions change nothing.
 
-**Tried, to see it refused:** the exceptional input moved by one, `sign` with its zero at 1, a split one statement further, one move fewer for `checked_abs`, and a definition whose `<` on integers is `≤`. AnTT refused each.
+**Tried, to see it refused:** the exceptional input moved by one, `sign` with its zero at 1, a split one statement further, one move fewer for `checked_abs`, and a definition whose `<` on integers is `≤`;
+the two sides of `Guard.pull` exchanged, a table entry with its operands exchanged, `div(1, x)` with its error at 1, and `rem` with the error of `div`. AnTT refused each.
 
 ## Run it
 
-On x86-64 Linux with [the toolchain](../../../TOOLCHAIN.md); no Bazel and no download. It takes about a minute.
+On x86-64 Linux with [the toolchain](../../../TOOLCHAIN.md); no Bazel and no download. It takes about @@BASE@@.
 
 ```sh
 export RATTLE=$HOME/src/rattle                    # Rattle's checkout
@@ -75,7 +106,7 @@ export JULIA=$HOME/julia-1.14.0-rc1/bin/julia
 docs/frontier/rfc02/unknown-base/run.sh
 ```
 
-It writes the two images and the comparisons with Julia, has AnTT print the small program for `checked_abs`, compares it with the file that is kept here, and checks everything with an empty cache, the definition included. All of it goes into a new folder
+It writes the images and the comparisons with Julia, makes the draw again and compares it with the one kept here, has AnTT print the small program for `checked_abs`, compares it with the file that is kept here, and checks everything with an empty cache, the definition included. All of it goes into a new folder
 under `$WORK`, or where `mktemp` puts it; `--keep` leaves it there. `--warm` uses AnTT's cache. After a change of the definition the numbers of types in `Saved.antt` can be others: `--print` shows the new file and stops, and with `--keep` it is `printed.antt`.
 
 ## The files
@@ -87,14 +118,17 @@ under `$WORK`, or where `mktemp` puts it; `--keep` leaves it there. `--warm` use
 | [Code.antt](src/Code.antt), [Pack.antt](src/Pack.antt), [Export.antt](src/Export.antt) | the form of the small file, the guess that fills it, and the call on `checked_abs`. The guess tries every question and end at −37, also those that −37 can't reach |
 | [Saved.antt](src/Saved.antt), [Real.antt](src/Real.antt), [Impact.antt](src/Impact.antt) | the file, its proof, and the comparison with `abs` |
 | [Whole.antt](src/Whole.antt), [Shortcut.antt](src/Shortcut.antt), [Engine.antt](src/Engine.antt) | the whole state, and the shortcut in an engine |
-| [Sign.antt](src/Sign.antt), [Negate.antt](src/Negate.antt), [Divide.antt](src/Divide.antt) | the second and third example, and the one that doesn't work |
+| [Sign.antt](src/Sign.antt), [Negate.antt](src/Negate.antt) | the second and third example |
+| [Guard.antt](src/Guard.antt), [Table.antt](src/Table.antt), [Lookup.antt](src/Lookup.antt), [Divide.antt](src/Divide.antt) | the second lemma, the table of binary intrinsics, the operands at a place in a run, and `div(1, x)` without and with them |
+| [draw](draw) | the ten drawn functions, `div` and `rem`: the draw, their images, proofs and comparisons with Julia. [Scan.antt](draw/src/Scan.antt) finds the six places in `fldmod1` that were first chosen by hand |
 | [image.jl](image.jl), [trials.jl](trials.jl) | the images, and the comparisons with Julia |
 | [first](first) | the experiment before this one: the same idea on a small machine of its own, for 15 programs that define methods while they run, with [its report](first/REPORT.md). It asks on which inputs two rules of Julia differ |
 
 ## Next
 
-1. **Let a primitive show its decision before it writes a result.** Start with one split, at the test whether a division is allowed, and prove that taking the real arm gives the old operation back. Then try `div(1, x)`: a saved test for zero, the error, the quotient, and
-   the whole final state. Stop if each caller needs a new proof, or if the whole step has to change.
-2. **Can a debugger store a run as one example and a few changed cells?** `Whole.whole` gets a whole final state from two known ones and six changed places. Compare snapshots at the same stops of three runs, guess the edits, and check them on an open input. Start
+1. **What's in an array.** Read the memory behind a returned reference in the final state, as `Wall` does for two known calls, and prove it for an unknown input: first for a new array of known length, then for `digits` with a known number of turns.
+2. **Loops.** One turn of a loop is a run without a loop, so the search can find its splits. What is missing is the state that stays the same from turn to turn, and induction over it.
+3. **Can a debugger store a run as one example and a few changed cells?** `Whole.whole` gets a whole final state from two known ones and six changed places. Compare snapshots at the same stops of three runs, guess the edits, and check them on an open input. Start
    before the return, where the frame is still in use. Drop it if checking or storing the edits costs as much as running again from the last snapshot, or if the heap needs a new way to name objects for each program.
-3. **How far it gets alone:** the methods drawn by lot in [unknown-inputs/blind-20](../unknown-inputs/blind-20), where that folder's scripts got a theorem for 4 of 20.
+4. **A search that also writes the proof.** For the drawn functions the places to split are found by `Scan`, but the answers and the steps between are written by hand. Then count on calls from all of `Base`:
+   [unknown-inputs/blind-20](../unknown-inputs/blind-20) has a lot of 20, of which that folder's scripts prove 4.

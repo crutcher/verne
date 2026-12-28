@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Export the two images, let AnTT print the small program for `checked_abs`, and check every proof from an empty cache.
+# Export the images, let AnTT print the small program for `checked_abs`, and check every proof from an empty cache.
 # Everything is written in a new folder under $WORK, or where mktemp puts it.
 #
 #     ./run.sh [--warm] [--keep] [--print]
@@ -34,11 +34,17 @@ export DEFINITION=$dir/definition
 cp -R ../definition "$DEFINITION"
 mkdir "$dir/openbase"
 cp -R src "$dir/openbase/src"
+cp draw/src/*.antt "$dir/openbase/src/"
 project julia "$DEFINITION" ''
 project openbase "$dir/openbase" "\"julia\":\"$DEFINITION\","
 
 nice -n 19 "${julia[@]}" image.jl "$dir/openbase/src" first
 nice -n 19 "${julia[@]}" image.jl "$dir/openbase/src" second
+# The draw is made again, and has to be the one that was committed. Then its images, and its comparisons with Julia.
+nice -n 19 "${julia[@]}" draw/trials.jl "$dir/openbase/src/DrawTrials.antt" "$dir/draw.txt"
+cmp draw/draw.txt "$dir/draw.txt"
+nice -n 19 "${julia[@]}" draw/export.jl "$dir/openbase/src/Sample.antt"
+nice -n 19 "${julia[@]}" draw/digits.jl "$dir/openbase/src/Wrapper.antt"
 cd "$dir/openbase"
 # What AnTT prints has to be the file that is kept. The proofs are about the file, and check it again.
 nice -n 19 "$ANTT" nf -j 2 --shared --process-memory 4GiB src/Export.antt packed > "$dir/printed.antt"
