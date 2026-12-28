@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -154,6 +154,16 @@ function fixture(): { origin: string; work: string; commit: (file: string, text:
   return { origin, work, commit };
 }
 
+/** A commit of `file` in `work` with the given author and committer dates (git's environment). */
+function commitAt(work: string, file: string, text: string, msg: string, env: Record<string, string>): string {
+  mkdirSync(dirname(join(work, file)), { recursive: true });
+  writeFileSync(join(work, file), text);
+  git(run, work, "add", file);
+  const r = Bun.spawnSync(["git", "commit", "-q", "-m", msg], { cwd: work, env: { ...process.env, ...env } });
+  if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+  return git(run, work, "rev-parse", "HEAD");
+}
+
 test("picking resolves a row both layers edited apart, and stops on an overlap", () => {
   const { work, commit } = fixture();
   git(run, work, "checkout", "-q", "-b", "layer");
@@ -198,6 +208,27 @@ test("a PR's own commits skip what main has, by patch or by subject", () => {
   const known = new Set(["layer one"]);
   const cs = ownCommits(run, work, { base: "main", head: "pr" }, known);
   expect(cs.map(c => [c.sha, c.verdict])).toEqual([[landed, "in main? (subject)"], [mine, "pick"]]);
+});
+
+test("a PR's own commits skip an older version of a layer that main has, by its layer tag", () => {
+  const { work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "pr");
+  const at = (t: number) => ({ GIT_AUTHOR_DATE: `@${t} +0000`, GIT_COMMITTER_DATE: `@${t} +0000` });
+  const older = commitAt(work, "a.txt", "a\n", "eval: a first try (#40, layer 1)", at(1000));
+  const mine = commitAt(work, "b.txt", "b\n", "eval: the next step (#40, layer 2)", at(1100));
+  const untagged = commitAt(work, "c.txt", "c\n", "eval: a fix (#40)", at(1200));
+  const restarted = commitAt(work, "d.txt", "d\n", "eval: a new stack for the issue (#41, layer 1)", at(3000));
+  // main has #40's layer 1 as it landed by another PR (another patch, another subject, the same tag), and
+  // an earlier stack's #41 layer 1, which the new stack's layer 1 isn't
+  git(run, work, "checkout", "-q", "main");
+  commitAt(work, "a.txt", "a, reworked\n", "eval: the first step, reworked (#40, layer 1) (#50)", at(2000));
+  commitAt(work, "e.txt", "e\n", "types: an old stack (#41, layer 1) (#51)", at(2100));
+  git(run, work, "push", "-q", "origin", "main", "pr");
+  git(run, work, "fetch", "-q", "origin");
+  const cs = ownCommits(run, work, { base: "main", head: "pr" }, knownSubjects(run, work, null), new Set(), knownTags(run, work));
+  expect(cs.map(c => [c.sha, c.verdict])).toEqual([[older, "in main? (tag)"], [mine, "pick"], [untagged, "pick"], [restarted, "pick"]]);
+  expect(layerTag("x (#2353, layer 4b) (#2741)")).toBe("tag:#2353 layer 4b");
+  expect(layerTag("x (#3230)")).toBeNull();
 });
 
 test("a PR's own commits skip a stale copy of a lower layer of the batch, by its subject", () => {

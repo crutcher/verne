@@ -16,7 +16,9 @@
  * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
  *   `pick`, `merge` (skipped), `in main` (git cherry), `in a lower PR` (an earlier PR of the range picks a commit of
  *   that subject: a stale copy of a layer below), or `in main? (subject)` (main has a commit of that
- *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed). The
+ *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed), or
+ *   `in main? (tag)` (a commit of its layer tag, `(#ISSUE, layer L)`, landed in main after it was
+ *   written: an older version of a layer that landed by another PR, with another patch or subject). The
  *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check, and their SHAs by author time and subject for
  *   precheck's stale ports, and holds each PR in the
  *   batch (#2330): the `in-batch` label, and a comment naming the lane (`--lane L`, or `$MERGE_LANE`), so
@@ -78,7 +80,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -90,9 +92,9 @@ const FRESH = join(STATE, "fresh.tsv");  // each passing fresh presubmit: time, 
 const run = spawnRunner;
 const out = (s: string) => console.log(s);
 
-function picksFor(pr: number, known: Set<string>, hub = ghHub(run, ROOT, REPO), verbose = false, lower: Set<string> = new Set()): string[] {
+function picksFor(pr: number, known: Set<string>, tags: Map<string, number>, hub = ghHub(run, ROOT, REPO), verbose = false, lower: Set<string> = new Set()): string[] {
   const info = hub.pr(pr);
-  const cs = ownCommits(run, ROOT, info, known, lower);
+  const cs = ownCommits(run, ROOT, info, known, lower, tags);
   for (const c of cs) if (c.verdict === "pick") lower.add(c.subject);
   if (verbose) {
     out(`== #${pr} base=${info.base} head=${info.head} draft=${info.draft}`);
@@ -221,12 +223,12 @@ function main(argv: string[]): number {
   git(run, ROOT, "fetch", "-q", "origin");
   if (cmd === "range") {
     const { record, lane, prs } = rangeArgs(args, process.env.MERGE_LANE);
-    const known = knownSubjects(run, ROOT, LEDGER);
+    const known = knownSubjects(run, ROOT, LEDGER), tags = knownTags(run, ROOT);
     if (record) ensureBatchLabel(run, ROOT, REPO);
     let failed = false;
     const lower = new Set<string>();  // the subjects of the picks so far: a later PR's copy of one isn't its own
     for (const pr of prs) {
-      const picks = picksFor(pr, known, undefined, true, lower);
+      const picks = picksFor(pr, known, tags, undefined, true, lower);
       out(`PICK ${pr} ${picks.join(" ")}`);
       if (record) {
         mkdirSync(join(STATE, "picks"), { recursive: true });
@@ -387,12 +389,12 @@ function main(argv: string[]): number {
       git(run, worktree, "reset", "-q", "--hard");
     }
     const hub = ghHub(run, ROOT, REPO);
-    const known = knownSubjects(run, ROOT, LEDGER);
+    const known = knownSubjects(run, ROOT, LEDGER), tags = knownTags(run, ROOT);
     process.env.MERGE_QUEUE_PUSH = "1";  // its rebuilds force-push held branches, by design
     const ok = land({
       run, worktree, hub, log: out, sleep: ms => Bun.sleepSync(ms),
       recorded: pr => { const f = join(STATE, "picks", String(pr)); return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean) : null; },
-      currentPicks: pr => picksFor(pr, known, hub),
+      currentPicks: pr => picksFor(pr, known, tags, hub),
     }, git(run, ROOT, "rev-parse", tested!), plan);
     if (ok) for (const [, shas] of plan) for (const c of shas) appendFileSync(LEDGER, git(run, ROOT, "log", "-1", "--format=%s", c) + "\n");
     // Each merged PR's hold ends; one left open stays held until the lane says otherwise (`unhold`).
