@@ -35,6 +35,11 @@
  *                                                                  every known difference must still differ
  *     bun tools/typescript/src/julia_tests.ts check --prune        the same, but a known difference that now
  *                                                                  agrees or is refused leaves the list
+ *     bun tools/typescript/src/julia_tests.ts check --all          the same, and every other program of every
+ *                                                                  file too, as `run` does: one that now differs
+ *                                                                  and isn't a known difference fails (a refusal
+ *                                                                  lifted into a wrong answer, #3223); one that
+ *                                                                  now agrees is only named
  *
  *     bun tools/typescript/src/julia_tests.ts rank                 the call graph of the last run's programs, their
  *                                                                  dependency order, and the blockers of the
@@ -1202,11 +1207,11 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
 // ---- before and after (#2924)
 
 const USAGE =
-  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] | rank | coverage [--json OUT]\n" +
+  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] [--all] | rank | coverage [--json OUT]\n" +
   "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]";
 
 /** Flags that take no value, and options that take one. */
-const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common"]);
+const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common", "--all"]);
 const VALUED = new Set(["--json", "--report", "--out", "--at", "--top"]);
 
 /** The command line after the command: flags, options with their values, and the rest (paths). */
@@ -1406,9 +1411,17 @@ export async function main(argv: string[]): Promise<number> {
     if (command !== "run" && command !== "check") throw new Exit(USAGE, 2);
     const reportOut = values.get("--report");
     if (reportOut !== undefined && command !== "run") throw new Exit(USAGE, 2);
-    const checked = (id: string) => passing.has(id) || known.has(id);
+    // `check --all` (#3223) replays every program of every file, as `run` does, so that a program a change
+    // turned from refused into a wrong answer (B98's two) fails as an untracked difference.
+    const everything = flags.has("--all");
+    if (everything && command !== "check") throw new Exit(USAGE, 2);
+    const checked = (id: string) => everything || passing.has(id) || known.has(id);
     const chosen =
-      command === "check" ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;
+      command === "check" && !everything
+        ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint)
+        : paths.length > 0
+          ? paths
+          : files;
     const all = extractAll(commit, chosen);
     const vs = await runAll(command === "check" ? all.filter((x) => checked(x.id)) : all, known);
     mkdirSync(BUILD, { recursive: true });
