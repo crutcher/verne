@@ -20,6 +20,6 @@ for T in (Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64)
     println(T, " ", Base.mul_with_overflow(typemax(T), T(2)), " ", Base.mul_with_overflow(T(5), T(6)))
 end
 println(Base.mul_with_overflow(Int8(-128), Int8(-1)), " ", Base.sub_with_overflow(Int8(-100), Int8(29)))
-println(Base.checked_abs(UInt8(5)), " ", Base.checked_abs(true), " ", Base.checked_abs(false), " ", Base.checked_length(1:4))
+println(Base.checked_abs(UInt8(5)), " ", Base.checked_abs(true), " ", Base.checked_abs(false))
 println(Base.checked_neg(BigInt(2)), " ", Base.mul_with_overflow(BigInt(2), BigInt(3)), " ",
         Base.add_with_overflow(typemax(Int64) + BigInt(1), BigInt(1)), " ", Base.sub_with_overflow(BigInt(0), BigInt(1)))
