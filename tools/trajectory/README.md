@@ -134,7 +134,9 @@ when they are stale (the tab says how old each is), then rebuild:
     python3 tools/python/inventory.py all base
     python3 tools/python/inventory.py all stdlib
     python3 tools/python/inventory.py coverage base stdlib
-    # Julia's own tests: run the corpus (Julia's runs are remembered in the reuse store), then export.
+    # Julia's own tests: main's map is current, since each batch commits its presubmit's (#3236,
+    # `merge_queue.ts coverage`). By hand, run the corpus (Julia's runs are remembered in the reuse
+    # store), then export:
     bun tools/typescript/src/julia_tests.ts run
     bun tools/typescript/src/julia_tests.ts coverage --json docs/design/julia-tests-coverage.json
     # The console's data.

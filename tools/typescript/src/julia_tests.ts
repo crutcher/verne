@@ -108,10 +108,11 @@
  * lift them (the registry's, and `tests/conformance/julia_tests/blockers.tsv` for names), which the
  * feature-order review reads into the schedule's Rank. #2541's detectors are not counted yet.
  *
- *     bun tools/typescript/src/julia_tests.ts coverage [--json OUT]
+ *     bun tools/typescript/src/julia_tests.ts coverage [--report REPORT] [--json OUT]
  *                                                                  the last run's report per test file and per
  *                                                                  area of Julia's code it tests, for the
- *                                                                  coverage map (#2862)
+ *                                                                  coverage map (#2862); `--report`: another
+ *                                                                  report of every file, `check --all`'s
  *
  * `coverage` reads `build/julia_tests/report.tsv` and `report.meta.json` (the Verne commit, the date and
  * the Julia of the run, which `run` writes beside it), and places each test file on the coverage map
@@ -121,6 +122,9 @@
  * name Verne lacks, or what the development mode named: `at:STATEMENT`, a `using` or `import` as the module it
  * loads, `load:Dates`) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
  * `--json OUT` writes the export that `trajectory.py --tests` reads (`docs/design/julia-tests-coverage.json`).
+ * The full presubmit writes it from `check --all`'s report (`--report build/julia_tests/check.tsv`, whose
+ * `check.meta.json` `check --all` writes as `run` writes its own), and the merge queue commits it onto each
+ * batch it tests (`merge_queue.ts coverage`, #3236), so main's map is always main's own.
  *
  * Before and after (#2924): to measure an extractor change, `extract --out build/x/before --at HEAD`
  * (or any commit since this command came), make the change, `extract --out build/x/after`, then `diff
@@ -1157,11 +1161,10 @@ export function filesUnder(root: string, dirs: string[]): string[] {
  * (`areas.tsv`), for the coverage map (`lib/julia_tests_coverage.ts`). With `--json`, written to OUT;
  * either way the areas are printed as a table.
  */
-function coverage(commit: string, passing: Map<string, string>, out: string | undefined): number {
-  const reportPath = join(BUILD, "report.tsv");
-  const metaPath = join(BUILD, "report.meta.json");
-  if (!existsSync(reportPath)) throw new Exit("error: no build/julia_tests/report.tsv: `julia_tests.ts run` first", 2);
-  if (!existsSync(metaPath)) throw new Exit("error: no build/julia_tests/report.meta.json (a run before #2862 wrote none): `julia_tests.ts run` again", 2);
+function coverage(commit: string, passing: Map<string, string>, out: string | undefined, reportPath: string = join(BUILD, "report.tsv")): number {
+  const metaPath = metaBeside(reportPath);
+  if (!existsSync(reportPath)) throw new Exit(`error: no ${reportPath}: \`julia_tests.ts run\` (or \`check --all\`) first`, 2);
+  if (!existsSync(metaPath)) throw new Exit(`error: no ${metaPath} (a run before #2862, or a \`check\` without \`--all\`, wrote none): \`julia_tests.ts run\` again`, 2);
   const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Measured;
   if (meta.julia_commit !== commit) throw new Exit(`error: the report is of Julia ${meta.julia_commit.slice(0, 10)}, files.txt pins ${commit.slice(0, 10)}: \`julia_tests.ts run\` again`, 2);
   const report = readFileSync(reportPath, "utf8")
@@ -1207,7 +1210,7 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
 // ---- before and after (#2924)
 
 const USAGE =
-  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] [--all] | rank | coverage [--json OUT]\n" +
+  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] [--all] | rank | coverage [--report REPORT] [--json OUT]\n" +
   "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]";
 
 /** Flags that take no value, and options that take one. */
@@ -1398,7 +1401,10 @@ export async function main(argv: string[]): Promise<number> {
       console.log("the programs in dependency order: build/julia_tests/order.tsv; the functions by use: functions.tsv");
       return 0;
     }
-    if (command === "coverage") return coverage(commit, passing, jsonOut);
+    if (command === "coverage") {
+      const from = values.get("--report");
+      return coverage(commit, passing, jsonOut, from !== undefined ? resolve(from) : undefined);
+    }
     if (command === "extract") {
       const out = values.get("--out");
       if (out === undefined) throw new Exit(USAGE, 2);
@@ -1432,7 +1438,8 @@ export async function main(argv: string[]): Promise<number> {
     writeFileSync(reportPath, vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
     // What `coverage` says the report was measured at: the Verne the binary is taken to be built from
     // (`runMeta`), the date, and the reference Julia.
-    if (command === "run") writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
+    // `check --all` covers every file as `run` does, so its report is a coverage map's too (#3236).
+    if (command === "run" || everything) writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
     console.log(tally(vs).trimEnd());
     const { bad, missing, fresh, stale, untracked } = ratchet(passing, chosen, vs, known);
     if (update) {

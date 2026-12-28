@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { changedPackages, crateTargets, closingCitations, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -777,4 +777,26 @@ test("build-changed: the packages of the changed Rattle and AnTT files, and thei
     "_binary rule //crates/math/nat/fuzz:fuzz",
   ].join("\n");
   expect(crateTargets(query)).toEqual(["//crates/math/nat/fuzz:fuzz", "//crates/math/nat/laws:laws", "//crates/math/nat/laws:laws.tests"]);
+});
+
+test("a batch's coverage map lands as one commit on its tested head, or not at all when unchanged (#3236)", () => {
+  const { work, commit } = fixture();
+  const tested = commit("crates/a.rt", "fn a() {}\n", "the batch's last layer");
+  const map = join(tempDir("coverage-"), "coverage.json");
+  writeFileSync(map, '{"totals":{"agree":1}}\n');
+  const r = commitCoverage(run, work, tested, map, "l2b1");
+  if ("error" in r) throw new Error(r.error);
+  expect(r.changed).toBe(true);
+  // One commit on the tested head, changing the map alone.
+  expect(git(run, work, "rev-parse", `${r.head}~1`)).toBe(tested);
+  expect(git(run, work, "diff", "--name-only", tested, r.head)).toBe(COVERAGE_FILE);
+  expect(readFileSync(join(work, COVERAGE_FILE), "utf8")).toBe('{"totals":{"agree":1}}\n');
+  // The same map again: nothing to commit, the head lands as it is.
+  const again = commitCoverage(run, work, r.head, map, "l2b2");
+  expect(again).toEqual({ head: r.head, changed: false });
+  // Not on the tested head: refused, nothing written.
+  writeFileSync(map, '{"totals":{"agree":2}}\n');
+  const off = commitCoverage(run, work, tested, map, "l2b3");
+  expect("error" in off && off.error).toContain("not the tested");
+  expect(git(run, work, "status", "--porcelain")).toBe("");
 });

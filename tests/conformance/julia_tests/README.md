@@ -30,7 +30,9 @@ says how the setup is picked.
   longer extracted, or is extracted otherwise; `julia_tests.ts run --update` adds the programs that
   agree. A program leaves the set only by hand, with the reason in the commit. The full presubmit runs
   `check --all`, after the `verne` binary is built: the set and every other program too, so that one a
-  change turned from refused into a wrong answer fails as a difference that isn't known (#3223).
+  change turned from refused into a wrong answer fails as a difference that isn't known (#3223). From
+  that report it writes the tree's coverage map, which the merge queue commits onto each batch as
+  `docs/design/julia-tests-coverage.json` (`merge_queue.ts coverage`, #3236): main's map is main's own.
 - A name the program reads that neither the file, Base nor Core defines (a package's macro too,
   `@dateformat_str`; not a dotted operator, `.+`) keeps the file's `using` lines before the test, but of
   a whole package's `using` (`using Random, LinearAlgebra`) only the packages that export such a name,
