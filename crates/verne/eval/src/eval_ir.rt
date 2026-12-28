@@ -20,7 +20,7 @@ use crate::process::{assign, assign_error, assignable, constable, find, held, pr
 use dispatch::{dispatch_cached, new_cache, static_slots, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, typeof_value};
-use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, FUNCTION, NUMBER, TYPENAME_COUNT, TYPENAME_REF};
+use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, FUNCTION, NUMBER, TYPENAME_COUNT, TYPENAME_REF, TYPENAME_VAL};
 use types::flags::decl_abstract;
 use types::order::struct_flags;
 use types::{intern, nominal_le, Decl, Node, NO_WRAPPER};
@@ -652,7 +652,7 @@ fn lacks_ctors(store: &[Node], ds: &[Decl], h: u32, bare: bool) -> bool
         Node::Any => false,
         Node::Nominal(d) => {
             (((*d as usize) < COUNT) & (*d != FUNCTION)) | nominal_le(ds, *d, NUMBER) | (bare & !decl_abstract(ds, *d))
-                | crate::named_tuples::is_named(ds, *d) | is_ref(ds, *d)
+                | crate::named_tuples::is_named(ds, *d) | is_ref(ds, *d) | is_val(ds, *d)
         }
         _ => true,
     }
@@ -747,6 +747,56 @@ fn open_refusal(fv: &Value) -> Exception
     }
 }
 
+/// Whether declaration `d` is an instance of Base's `Val` (`cs.is_val`, #2607), `struct Val{x}` with no
+/// fields.
+fn is_val(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ cs.is_val ds.now d }
+{
+    let i = d as usize;
+    if i < ds.len() { ds[i].wrapper == TYPENAME_VAL } else { false }
+}
+
+/// Whether the type at `h` is a `Val`'s (`cs.val_at`).
+fn val_at(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ cs.val_at store.now ds.now h }
+{
+    let i = h as usize;
+    if i < store.len() {
+        if let Node::Nominal(d) = &store[i] {
+            return is_val(ds, *d);
+        }
+    }
+    false
+}
+
+/// The `Val` declaration a type value names, and the type as it shows (`cs.val_type`).
+fn val_type(store: &[Node], ds: &[Decl], fv: &Value) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ cs.val_type store.now ds.now fv.now }
+{
+    if let Value::Type(TyRef::TyA(h), n) = fv {
+        let i = *h as usize;
+        if i < store.len() {
+            if let Node::Nominal(d) = &store[i] {
+                if is_val(ds, *d) {
+                    return Some((*d, n.as_ref().clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `Val{x}()` of declaration `d`, shown `n` (`cs.val_new`): its instance, rc1's `new()`; with arguments,
+/// refused (rc1's `MethodError`).
+fn val_new(d: u32, n: Vec<u8>, vs: &[Value]) -> Outcome
+    ensures { result ≡ cs.val_new d n vs.now }
+{
+    if vs.len() != 0 {
+        return Outcome::Thrown(Exception::Refused(1548));
+    }
+    Outcome::Ok(Value::Instance(d, Box::new(n), Box::new(Value::Tuple(Vec::new()))))
+}
+
 /// Whether the type at `h` is under `Number` (#1104), or a tuple type (#2344) (`spec.num_ctor`).
 fn num_ctor(store: &[Node], ds: &[Decl], h: u32) -> bool
     ensures { result ≡ spec.num_ctor store.now ds.now h }
@@ -757,15 +807,18 @@ fn num_ctor(store: &[Node], ds: &[Decl], h: u32) -> bool
             tuple = true;
         }
     }
-    types::subtype::is_subtype(store, ds, h, NUMBER) | tuple | crate::named_tuples::named_at(store, ds, h)
+    types::subtype::is_subtype(store, ds, h, NUMBER) | tuple | crate::named_tuples::named_at(store, ds, h) | val_at(store, ds, h)
 }
 
-/// A type called as a constructor that `num_ctor` allows (`cs.convert_one`): a NamedTuple's (#2044,
-/// `named_tuples::named_new`), else `convert(T, x)` of the one argument.
+/// A type called as a constructor that `num_ctor` allows (`cs.convert_one`): a `Val`'s (#2607, `val_new`),
+/// a NamedTuple's (#2044, `named_tuples::named_new`), else `convert(T, x)` of the one argument.
 pub fn construct(fv: &Value, vs: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (cs.convert_one fv.now vs.now ds.old).0 }
     ensures defs { ds.new ≡ (cs.convert_one fv.now vs.now ds.old).1 }
 {
+    if let Some((d, n)) = val_type(&ds.store, &ds.decls, fv) {
+        return val_new(d, n, vs);
+    }
     if let Some((d, n)) = crate::named_tuples::named_type(&ds.store, &ds.decls, fv) {
         return crate::named_tuples::named_new(d, n, vs, ds);
     }
@@ -801,6 +854,46 @@ pub fn partial_new(ns: &[Vec<u8>], vs: &[Value], ds: &mut Defs) -> Outcome
     match crate::params::named_with(ns, None, &tv, ds) {
         Outcome::Ok(fv) => construct(&fv, vs, ds),
         Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// Whether a callee is Base's `Val` itself (`cs.val_callee`, #2607).
+fn val_callee(fv: &Value) -> bool
+    ensures { result ≡ cs.val_callee fv.now }
+{
+    match fv {
+        Value::Type(TyRef::TyG(h, _, _), _) => *h == crate::params::VAL_HEAD,
+        _ => false,
+    }
+}
+
+/// `Val(x)` (`cs.val_call`, #2607), rc1's `Val(x) = Val{x}()` (base/essentials.jl:1203): `Val{x}` applied
+/// (`params::apply_param`), then constructed (`construct`). Another number of arguments is refused (rc1's
+/// `MethodError`).
+pub fn val_call(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (cs.val_call vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (cs.val_call vs.now ds.old).1 }
+{
+    if vs.len() != 1 {
+        return Outcome::Thrown(Exception::Refused(1549));
+    }
+    match crate::params::apply_param(crate::params::VAL_HEAD, vs, ds) {
+        Outcome::Ok(fv) => {
+            let none: Vec<Value> = Vec::new();
+            construct(&fv, &none, ds)
+        }
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `Val(x)` called (`spec.val_m`, #2607): `val_call` in the machine's definitions.
+fn val_m(vs: &[Value], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.val_m vs.now m.old).0 }
+    ensures { m.new ≡ (spec.val_m vs.now m.old).1 }
+{
+    match val_call(vs, &mut m.process.defs) {
+        Outcome::Ok(v) => SValued::Done(Called::Ready(v)),
+        Outcome::Thrown(e) => SValued::Fail(e),
     }
 }
 
@@ -2663,7 +2756,13 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
         // every method's callee type is closed.
         return match partial_of(&m.process.defs.g, fv) {
             Some(ns) => partial_m(&ns, vs, m),
-            None => SValued::Fail(open_refusal(fv)),
+            None => {
+                if val_callee(fv) {
+                    val_m(vs, m)
+                } else {
+                    SValued::Fail(open_refusal(fv))
+                }
+            }
         };
     };
     if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
