@@ -95,13 +95,26 @@ blocked-by links.
      ([below](#lowering-leans-on-eval));
    - **meta payback**: an item that pays back within 4 days moves forward
      ([META_CYCLE.md](META_CYCLE.md), "Meta work is an investment in velocity");
-   - the **expected collision spillage** of items that edit the same hot files, as measured by the
-     spill log's `cross-conflict` entries.
+   - the **expected collision spillage** of items that edit the same hot files: groups entered by
+     hand, and the spill log's `cross-conflict` entries that name the colliding issues, each pushed by
+     the minutes it lost.
 3. **The chosen order** is feasible by pass 1 and ranked by pass 2's weights. Each plan step's #1340
    comment says which weak edges moved which items, so the reasons can be audited.
 
-`schedule.ts plan` is the tool for this (#3382). Until it lands, the plan step weighs the edges by
-hand.
+**The tool** (#3382; [tools/README.md](../tools/README.md)) is `bun tools/typescript/src/schedule.ts plan`.
+- **Its policy** is [`docs/weak_edges.json`](weak_edges.json): the radii (each with its barrier, the
+  change's issues and the `area:*` labels' shares of its migration hours), the lowering pulls by
+  `eval-impact:high` and `eval-impact:low` label (with neither, unknown), the payback horizon, and
+  collision groups entered by hand. With `--spills scratch/spill` it adds the `cross-conflict` spills
+  that carry an `issues:` line.
+- **Every edge is in agent-hours.** It moves an item along the queue's time axis, the summed estimates
+  of the items before it. The report gives each moved item's place by pass 1 alone and by both
+  passes, with the reasons.
+- **The plan step applies it.** `schedule.py sync --weak-edges` packs the iterations in the planned
+  order, while Rank keeps the dragged order, so the moves don't compound from step to step.
+  `trajectory.ts --edges docs/weak_edges.json` puts each item's weak edges on the console's Plan tab.
+- **The weights are first guesses**, set 2026-12-28. The planning economics review
+  ([META_CYCLE.md](META_CYCLE.md)) checks them against what happened.
 
 ### Blast radius and sequence points
 
@@ -452,8 +465,8 @@ A step:
    [directed foundational changes first](#directed-foundational-changes-first). It moves Backlog items
    that meet the bar to Ready, and sets the Claimable of each item it makes Ready (a `claim:*` label;
    `any` when its scope and checks are self-contained, [above](#claiming));
-3. runs `tools/python/schedule.py sync --apply`: the iterations, the claim comments mirrored into
-   Status and Agent with expired leases released, Status Handoff for `handoff`-labelled PRs, and the
+3. runs `tools/python/schedule.py sync --weak-edges --apply`: the iterations, packed in the two
+   passes' order, the claim comments mirrored into Status and Agent with expired leases released, Status Handoff for `handoff`-labelled PRs, and the
    `claim:*` labels and the Claimable field in step;
 4. posts one comment on #1340: the moves and the weak edges that made them, items added and dropped,
    and what is now first;
