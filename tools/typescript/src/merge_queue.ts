@@ -9,6 +9,7 @@
  *     bun tools/typescript/src/merge_queue.ts precheck [--quick] [--build-changed]  # before the full presubmit; stale ports too
  *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
  *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
+ *     bun tools/typescript/src/merge_queue.ts coverage NAME                # the pass's coverage map, onto the batch
  *     bun tools/typescript/src/merge_queue.ts land [--as-given] TESTED PR=SHA[,SHA]...  # in tested order; PR=TOP is enough
  *     bun tools/typescript/src/merge_queue.ts unhold PR...                 # out of the batch: the label off
  *
@@ -50,6 +51,12 @@
  *   a wait loop). `start` prints the lane's (`$MERGE_LANE`) last fresh pass, a run with `PRESUBMIT_FRESH=1`, and
  *   says to run one when there is none in 24 h (#2253); `wait` records a fresh run's pass in `fresh.tsv`. `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
  *   budget skipped, or a sample that built no mutant; #2366), for the lane to post with the batch.
+ * - **coverage** (#3236), after a pass, with the tested batch checked out: commits the pass's coverage map of
+ *   Julia's tests (`build/merge_queue/NAME.coverage.json`, which the full presubmit's `julia_tests.ts check
+ *   --all` and `coverage` wrote, kept by `presubmit_snapshot.sh` on a pass) to
+ *   `docs/design/julia-tests-coverage.json`, in a commit of its own on the top PR, and prints the head to
+ *   land, `land HEAD TOP=HEAD`. The commit changes that one generated file, so main's map is always main's
+ *   own. With the map unchanged it commits nothing, and the tested head lands as it is.
  * - **land** first fills in each PR's tested commits from the batch (#2427): those whose patch id or origin key
  *   its recording holds, and the fixups that sit on them, so `PR=TOP` is enough; it says what it filled in,
  *   and stops on a given list that differs otherwise (`--as-given` lands the lists as typed). It then checks that each PR's own commits are still those recorded at assembly (patch ids), so
@@ -71,7 +78,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -233,6 +240,15 @@ function main(argv: string[]): number {
     }
     return failed ? 1 : 0;
   }
+  if (cmd === "coverage" && args.length === 1) {
+    const name = args[0]!, shaFile = join(STATE, `${name}.sha`), map = join(STATE, `${name}.coverage.json`);
+    if (!existsSync(shaFile)) { out(`no presubmit named ${name} (${shaFile})`); return 1; }
+    if (!existsSync(map)) { out(`no coverage map for ${name} (${map}): a pass of the full presubmit writes it`); return 1; }
+    const r = commitCoverage(run, ROOT, readFileSync(shaFile, "utf8").trim(), map, name);
+    if ("error" in r) { out(`COVERAGE STOP: ${r.error}`); return 1; }
+    out(r.changed ? `COVERAGE ${r.head}: land ${r.head.slice(0, 10)} TOP=${r.head.slice(0, 10)} (TOP: the batch's last PR)` : `COVERAGE unchanged: land the tested head as it is`);
+    return 0;
+  }
   if (cmd === "unhold" && args.length > 0) {
     const errs = args.map(Number).map(pr => hold(run, ROOT, REPO, pr, false)).filter((e): e is string => e !== null);
     for (const e of errs) out(`  ${e}`);
@@ -310,7 +326,10 @@ function main(argv: string[]): number {
       else if (existsSync(freshFile)) rmSync(freshFile);
       out(freshNote(existsSync(FRESH) ? readFileSync(FRESH, "utf8") : "", lane, new Date(), fresh));
       const log = join(STATE, `${b}.log`);
-      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
+      // On a pass, the tree's coverage map (#3236) is kept beside the log, for `coverage NAME`.
+      const map = join(STATE, `${b}.coverage.json`);
+      if (existsSync(map)) rmSync(map);
+      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; if [ $s -eq 0 ] && [ -f build/presubmit.coverage.json ]; then cp build/presubmit.coverage.json '${map}'; fi; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
         { cwd: ROOT, env: withJulia(), detached: true, stdio: "ignore" });
       child.unref();
       out(`started ${b} on ${sha} (log ${log})`);
@@ -334,6 +353,7 @@ function main(argv: string[]): number {
               out(`  a fresh pass (PRESUBMIT_FRESH=1), recorded for lane ${lane}: say so in the batch's #39 post`);
             }
             for (const w of liftedWarnings(text)) out(`  ${w}`);
+            if (existsSync(join(STATE, `${a}.coverage.json`))) out(`  its coverage map: \`merge_queue.ts coverage ${a}\` commits it onto the batch before \`land\``);
             return 0;
           }
           out(`FAIL ${a} (${sha})`);
@@ -379,7 +399,7 @@ function main(argv: string[]): number {
     for (const [n] of plan) if (hub.pr(n).merged) { const e = hold(run, ROOT, REPO, n, false); if (e !== null) out(`  ${e}`); }
     return ok ? 0 : 1;
   }
-  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 13).join("\n"));
+  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 14).join("\n"));
   return 2;
 }
 

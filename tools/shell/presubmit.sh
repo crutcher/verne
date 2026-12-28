@@ -433,6 +433,11 @@ step "Julia's own tests in the expected-pass set still agree, by both evaluators
 # too (#3223): one that now differs and isn't a known difference fails, as a refusal a change lifted into a
 # wrong answer (B98's test/core.jl:8703 and test/show.jl:3603). About three minutes, against `check`'s 40 s.
 bun tools/typescript/src/julia_tests.ts check --all || fail "a program of Julia's own tests left the expected-pass set, or a refused one now differs (julia_tests.ts check --all)"
+# The coverage map of this tree (#3236), from that report: presubmit_snapshot.sh keeps it on a pass, and
+# the merge queue commits it onto the batch (`merge_queue.ts coverage`), so main's map is main's own.
+rm -f build/julia_tests/coverage.json
+bun tools/typescript/src/julia_tests.ts coverage --report build/julia_tests/check.tsv --json build/julia_tests/coverage.json > /dev/null \
+  || fail "julia_tests.ts coverage couldn't read check --all's report"
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && have_julia; then
