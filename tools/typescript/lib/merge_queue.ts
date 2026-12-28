@@ -9,9 +9,9 @@
  * a fake GitHub.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { hasMarkers, resolveText } from "./merge3.ts";
 import { ORDERED, ordered } from "../src/rowmerge.ts";
 
@@ -1242,4 +1242,27 @@ export function heldBranches(branches: string[], prsOf: (branch: string) => Open
   return branches.flatMap(b => prsOf(b).filter(p => p.labels.includes(IN_BATCH)).map(p =>
     `${b}: #${p.number} (${p.url}) is in a merge batch (label \`${IN_BATCH}\`): a lane has tested its commits and lands them as they are. ` +
     `Ask the lane its last **In batch** comment names, or wait until it lands or leaves the batch.`));
+}
+
+/** Where a batch's coverage map of Julia's tests goes in the tree (#3236). */
+export const COVERAGE_FILE = "docs/design/julia-tests-coverage.json";
+
+/**
+ * Commits a batch's coverage map (#3236), `map` (its presubmit's `build/julia_tests/coverage.json`), onto
+ * the tested head `tested`, which `cwd` must have checked out: the map at `COVERAGE_FILE`, in a commit of
+ * its own that changes nothing else, a fixup on the top PR that `land` fills in (`fillPlan`). It returns the
+ * head to land, `tested` itself when the map is unchanged, or the reason it can't.
+ */
+export function commitCoverage(run: Runner, cwd: string, tested: string, map: string, name: string): { head: string; changed: boolean } | { error: string } {
+  const head = git(run, cwd, "rev-parse", "HEAD");
+  if (head !== git(run, cwd, "rev-parse", tested)) return { error: `HEAD is ${head.slice(0, 10)}, not the tested ${tested.slice(0, 10)}: check out the batch` };
+  if (git(run, cwd, "status", "--porcelain", "--untracked-files=no") !== "") return { error: "the tree has uncommitted changes" };
+  const dest = join(cwd, COVERAGE_FILE);
+  mkdirSync(dirname(dest), { recursive: true });
+  writeFileSync(dest, readFileSync(map));
+  if (git(run, cwd, "status", "--porcelain", "--", COVERAGE_FILE) === "") return { head, changed: false };
+  git(run, cwd, "add", COVERAGE_FILE);
+  const msg = `docs: Julia's tests' coverage map, from batch ${name}'s presubmit (#3236)\n\nGenerated: the full presubmit's \`julia_tests.ts check --all\` on ${head.slice(0, 10)}, through\n\`julia_tests.ts coverage\`; committed by \`merge_queue.ts coverage ${name}\`.\n`;
+  git(run, cwd, "commit", "-q", "-m", msg);
+  return { head: git(run, cwd, "rev-parse", "HEAD"), changed: true };
 }
