@@ -121,6 +121,15 @@ export function cases(): Case[] {
       what: "A positional default changes an argument already given",
       places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
     },
+    {
+      n: "0013",
+      file: "0013-string-search.md",
+      issue: 2854,
+      what: "A string search matches only part of a character",
+      places: [
+        "tests/conformance/run/known_differences.txt", "crates/verne/eval/specs/Text.antt", "tools/julia/difftest/eval.jl",
+      ],
+    },
   ];
 }
 
