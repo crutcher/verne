@@ -10,7 +10,9 @@
  *
  *     bun tools/typescript/src/judge.ts NAME [ARGS...]            run ruleset NAME's command, judge its output
  *     bun tools/typescript/src/judge.ts NAME --log FILE [--wait]  judge an existing log instead (a background
- *                                                                 job's); --wait first waits for its `done` line
+ *                                                                 job's); --wait first waits for its end: the
+ *                                                                 ruleset's `done` line, quiet.sh's last line
+ *                                                                 (`quiet: exit N`) or `# exit N` (END)
  *     bun tools/typescript/src/judge.ts NAME -- CMD...            judge another command line by NAME's rules
  *     bun tools/typescript/src/judge.ts wait ID... [--timeout S]  block until judged runs finish, then print
  *                                                                 their verdicts: one call instead of polling
@@ -21,7 +23,12 @@
  * rules (`forbid`, `require`, `count`), each with what is wrong and the next step. Its header says how a
  * rule reads. The rulesets: `worktree` (on your own branch, nothing uncommitted or half done), `pr`
  * (merge state, `in-batch`, checks), `bazel`, `static` (presubmit --static and the ledger), `difftest`,
- * `julia_tests`, `binary_check`, `refusals`, `ledger`.
+ * `julia_tests`, `binary_check`, `refusals`, `ledger`, `layer_check` (its table's failed steps only).
+ *
+ * A background job's log ends where `--wait` can see it (#3448: 7.4 reads of job output and 14 polls
+ * per layer on 2026-12-27/28): a judged run's log ends with `# exit N`; any other job does when run
+ * through quiet.sh, or as `CMD; echo "# exit $?"`; and the rulesets whose tool prints a last line of its
+ * own name it as `done`.
  *
  * Output, only on a violation: a line per broken rule, `✗ NAME/RULE: what (count) → next: step`, its
  * evidence lines indented below it, then the log's path. The command's whole output goes to
@@ -48,6 +55,8 @@ const USAGE =
   "usage: judge.ts NAME [ARGS...] | NAME --log FILE [--wait] | NAME -- CMD... | wait ID... | --list  [--as ID] [--timeout S]";
 const DIR = join(ROOT, "build", "judge");
 const CUT = 200;
+/** The end of any job's log, whatever its ruleset: quiet.sh's last line, or the `# exit N` judge writes. */
+export const END = /^(quiet: exit \d+ |# exit \d+$)/;
 
 export function loadRules(path = join(import.meta.dir, "judge_rules.json")): Record<string, Ruleset> {
   const all = JSON.parse(readFileSync(path, "utf8")) as Record<string, Ruleset | string>;
@@ -125,7 +134,10 @@ function runTo(cmd: string, log: string): Promise<{ code: number; text: string }
     const take = (b: Buffer) => { chunks.push(b); file.write(b); };
     p.stdout.on("data", take);
     p.stderr.on("data", take);
-    p.on("close", (code, signal) => file.end(() => done({ code: code ?? (signal ? 128 : 1), text: Buffer.concat(chunks).toString("utf8") })));
+    p.on("close", (code, signal) => {
+      const status = code ?? (signal ? 128 : 1);
+      file.end(`# exit ${status}\n`, () => done({ code: status, text: Buffer.concat(chunks).toString("utf8") }));
+    });
   });
 }
 
@@ -194,8 +206,8 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
   if (!rs) { out(`judge: no ruleset ${name}; judge.ts --list\n`); return 2; }
   if (log) {
     if (waitLine) {
-      if (!rs.done) { out(`judge: ${name} has no \`done\` line to wait for\n`); return 2; }
-      if (!(await waitForLine(log, new RegExp(rs.done), timeout))) { out(`judge: ${log} has no ${name} verdict after ${timeout} s → next: judge.ts ${name} --log ${log} --wait again\n`); return 3; }
+      const end = rs.done ? new RegExp(`${rs.done}|${END.source}`) : END;
+      if (!(await waitForLine(log, end, timeout))) { out(`judge: ${log} has no ${name} verdict after ${timeout} s → next: judge.ts ${name} --log ${log} --wait again\n`); return 3; }
     }
     if (!existsSync(log)) { out(`judge: no ${log}\n`); return 2; }
     const s = render(judge(name, rs, readFileSync(log, "utf8"), null), log);
