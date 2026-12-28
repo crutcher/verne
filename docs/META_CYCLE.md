@@ -327,5 +327,8 @@ free for the maintainer's questions and the merges.
   other lane, or on a presubmit, arms a background waiter first: a loop that polls `origin/main` (or
   the awaited branch) every few minutes, for a bounded time, and wakes it. A lane that stopped to wait
   with nothing armed left its batch stranded until the coordinator noticed.
+- **Messages between agents use the trial dialect** ([AGENTS.md](../AGENTS.md#machine-only-text);
+  2026-12-28, #3412): one line per item, `PR #N head SHA | checks | next | blocked | spill`, with
+  details on the issue's state comment. Text a person reads keeps its prose standards.
 - **A held PR gets a comment naming what holds it** (2026-12-28): the barrier issue, the batch or the
   PR it waits for, so that its author and the next triage see why it isn't merging.

@@ -122,6 +122,30 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   instead, under [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md), which then gets a case file in
   [variants/](variants/README.md).
 
+## Machine-only text
+
+Text that no person reads is an optimization surface for tokens and tool calls (the maintainer,
+2026-12-28: "Internal reasoning, agent communications, and tool control dialect choices (text which
+doesn't appear in human messages or issues) is a valid surface for optimization"; #3412). This text
+includes agent-to-agent messages, reports to the coordinator, briefs, tool control and reasoning.
+Text a person reads keeps [STYLE.md](STYLE.md)'s prose standards: issues, PR bodies, commit
+messages, docs, #39 and #1340, and anything said to the maintainer.
+
+The trial dialect, for messages between agents and to the coordinator:
+- **one line per item:** `PR #N head SHA | checks | next | blocked | spill`, with `-` for an empty
+  field. For example: `PR #3421 head b56e8375c | static ok | L2-B62 after B106 | - | -`;
+- **details go on the issue's state comment** (`state.ts N --post FILE`), and the message points
+  there instead of repeating them;
+- **filtered tool output:** `tail`, `grep` and `--jq` select the lines needed, and `tools/shell/quiet.sh`
+  runs builds and checks, rather than printing whole logs;
+- **range reads:** read the lines of a file that matter (an offset and limit, `sed -n A,Bp`), not
+  the whole file;
+- **batched calls:** independent tool calls go out together, and one script does a sequence of
+  edits.
+
+The dialect is a trial. Its cost is measured with `pool_report.ts`'s cost per layer (#3412), and
+changes to it go in this section.
+
 ## Tracking work
 
 GitHub issues are the plan. Each milestone has an epic issue with a task list, and each task is an
