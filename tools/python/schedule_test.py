@@ -1312,7 +1312,7 @@ class WeakEdgesTest(unittest.TestCase):
             path = os.path.join(d, "edges.json")
             with open(path, "w") as f:
                 json.dump(edges, f)
-            return schedule.weak_edge_order({}, self.rows(), path)
+            return schedule.weak_edge_order({}, self.rows(), path, spills=None)
 
     def test_a_pulled_item_is_packed_early_but_never_before_its_blocker(self):
         order, planned = self.plan(self.EDGES)

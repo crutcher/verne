@@ -1,8 +1,10 @@
 // Tests of tools/typescript/lib/plan.ts (#3382): the weak edges' file, each kind of edge, and the
 // two-pass order (feasible by blocked-by, ranked by the edges' hours).
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { adjustments, evalImpact, isLowering, parseEdges, plan, type PlanRow, report, type WeakEdges } from "./plan.ts";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { adjustments, evalImpact, isLowering, loadEdges, parseEdges, plan, type PlanRow, report, spillCollisions, type WeakEdges } from "./plan.ts";
 
 const row = (number: number, title: string, more: Partial<PlanRow> = {}): PlanRow =>
   ({ number, title, labels: [], epic: false, blockers: [], estimate: 2, saves: null, subs: [], ...more });
@@ -98,4 +100,36 @@ test("the order is feasible by blocked-by and ranked by the hours", () => {
   // Unestimated tasks cost the default; a blocker cycle still places everything.
   const cyc = plan([row(1, "a", { blockers: [2], estimate: null }), row(2, "b", { blockers: [1] })], new Map(), 3);
   expect(cyc.map(x => [x.number, x.start])).toEqual([[1, 0], [2, 3]]);
+});
+
+test("the spill log's cross-conflict entries with an issues line are collisions (#3382)", () => {
+  const files = [
+    // spill.ts's form: front matter, the cost as `cost:`.
+    { name: "160-a-rebase.md", text: "---\nstatus: candidate\nkind: cross-conflict\ncost: 30 min\nwhen: 2026-12-28\nissues: #11 #12\n---\nfiles: lower.rt\n" },
+    // The hand-written form: `key: value` lines at the top, `minutes lost:` and `files:`, and a note's stray number.
+    { name: "161-x.md", text: "kind: cross-conflict\nissues: #12 and #13 (B107)\nfiles: eval.rt, Store.antt\nminutes lost: ~45 (survey, edits)\ncause: no claim\n" },
+    // Bare numbers when the line has no `#`; hours in the cost.
+    { name: "162-y.md", text: "kind: cross-conflict\nissues: 14, 15\ncost: 1.5 h\n" },
+    // No edge: no issues line (past entries name PRs in free text), one issue, no cost, another kind.
+    { name: "163.md", text: "kind: cross-conflict\ncolliding: #2829 vs #3014\nminutes lost: 20\n" },
+    { name: "164.md", text: "kind: cross-conflict\nissues: #16\nminutes lost: 20\n" },
+    { name: "165.md", text: "kind: cross-conflict\nissues: #17 #18\n" },
+    { name: "166.md", text: "---\nkind: tool-surprise\ncost: 10 min\nissues: #19 #20\n---\n" },
+  ];
+  expect(spillCollisions(files)).toEqual([
+    { issues: [11, 12], hours: 0.5, why: "spill 160" },
+    { issues: [12, 13], hours: 0.75, why: "spill 161: eval.rt, Store.antt" },
+    { issues: [14, 15], hours: 1.5, why: "spill 162" },
+  ]);
+  // loadEdges puts them after the file's own groups; a missing folder, or none, adds nothing.
+  const dir = mkdtempSync(join(tmpdir(), "plan-spills-"));
+  writeFileSync(join(dir, "edges.json"), JSON.stringify({ ...edges(), collisions: [{ issues: [1, 2], hours: 3, why: "by hand" }] }));
+  writeFileSync(join(dir, files[0]!.name), files[0]!.text);
+  writeFileSync(join(dir, "notes.txt"), "kind: cross-conflict\nissues: #8 #9\nminutes lost: 60\n");
+  expect(loadEdges(join(dir, "edges.json"), dir).collisions.map(c => c.issues)).toEqual([[1, 2], [11, 12]]);
+  expect(loadEdges(join(dir, "edges.json"), join(dir, "absent")).collisions).toHaveLength(1);
+  expect(loadEdges(join(dir, "edges.json"), null).collisions).toHaveLength(1);
+  // And they push the later item as a hand entry would.
+  const rows = [row(11, "eval: a"), row(12, "eval: b")];
+  expect(adjustments(rows, loadEdges(join(dir, "edges.json"), dir)).get(12)).toEqual([{ kind: "collision", hours: 0.5, why: "collides with #11 (spill 160)" }]);
 });

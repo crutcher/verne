@@ -20,7 +20,9 @@
  *     saves × horizon days − estimate.
  *   - `collision`: expected spillage between items that edit the same hot files (`scratch/spill/`'s
  *     cross-conflict entries measure it). In each group the file names, the first item in the queue
- *     keeps its place, and every later one is pushed back by the group's hours, out of its way.
+ *     keeps its place, and every later one is pushed back by the group's hours, out of its way. The
+ *     spill log's own groups join them (`loadEdges`, `spillCollisions`): each `cross-conflict` entry
+ *     with an `issues:` line, by the minutes it lost.
  * - **The order.** Each open task has a start on the queue's time axis: the summed hours of the tasks
  *   ranked before it, each costing its `Estimate (h)` or the default. Its key is that start plus its
  *   pushes minus its pulls. The order takes, again and again, the item with the least key among those
@@ -30,6 +32,8 @@
  * The weak edges' policy is the input file, `docs/weak_edges.json` (`parseEdges` checks it). The facts
  * are on the issues: labels, blocked-by links, the project's fields.
  */
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Row } from "./schedule.ts";
 
 export type Kind = "radius" | "lowering" | "payback" | "collision";
@@ -139,6 +143,62 @@ export function parseEdges(source: string): WeakEdges {
     return { issues: group, hours: hours(x.hours, `${p}.hours`), why: text(x.why, `${p}.why`) };
   });
   return { radii, lowering, payback, collisions };
+}
+
+/** A collision group, as `collisions` in the weak edges' file has them. */
+export type Collision = WeakEdges["collisions"][number];
+
+/**
+ * The collisions a spill log records (#3382): each `kind: cross-conflict` entry of `scratch/spill/`
+ * with an `issues:` line naming two issues or more (`#2874 #3403`; bare numbers when the line has no
+ * `#`) is a group, pushed
+ * by the time it cost: its `minutes lost:` line, or its `cost:` line (`25 min`, `1.5 h`), in hours to a
+ * hundredth. The fields may sit in `---` front matter (spill.ts's form) or as `key: value` lines at the top
+ * (the hand-written form). An entry without an `issues:` line, or with no cost, gives no edge: past
+ * entries name PRs, not issues, in free text. `files` are the entries' names and texts.
+ */
+export function spillCollisions(files: { name: string; text: string }[]): Collision[] {
+  const out: Collision[] = [];
+  for (const { name, text } of files) {
+    const fields = new Map<string, string>();
+    for (const line of text.replace(/^---\n/, "").split("\n")) {
+      if (line === "---" || line.trim() === "") { if (fields.size) break; continue; }
+      const m = /^([a-z][a-z ]*):\s*(.*)$/i.exec(line);
+      if (!m) break;
+      fields.set(m[1]!.trim().toLowerCase(), m[2]!.trim());
+    }
+    if (fields.get("kind") !== "cross-conflict") continue;
+    const said = fields.get("issues") ?? "";
+    // `#N` where the line has any, so a stray number in a note ("B107") isn't read as an issue.
+    const found = [...said.matchAll(said.includes("#") ? /#(\d+)\b/g : /\b(\d+)\b/g)].map(m => Number(m[1]));
+    const issues = [...new Set(found)].filter(n => n > 0);
+    if (issues.length < 2) continue;
+    const hours = spillHours(fields);
+    if (hours === null || hours <= 0) continue;
+    const where = fields.get("files") ?? fields.get("file") ?? fields.get("shared files");
+    const n = /^(\d+)/.exec(name)?.[1];
+    out.push({ issues, hours, why: `spill ${n ?? name}${where ? `: ${where.length > 80 ? where.slice(0, 79) + "…" : where}` : ""}` });
+  }
+  return out;
+}
+
+/** An entry's cost in hours, to a hundredth: `minutes lost: ~25 (…)`, or `cost: 25 min` / `1.5 h`; null if none. */
+function spillHours(fields: Map<string, string>): number | null {
+  const minutes = /(\d+(?:\.\d+)?)/.exec(fields.get("minutes lost") ?? "");
+  if (minutes) return round(Number(minutes[1]) / 60);
+  const cost = /(\d+(?:\.\d+)?)\s*(h|hours?|m|min|minutes?)\b/i.exec(fields.get("cost") ?? "");
+  if (cost) return round(Number(cost[1]) / (cost[2]!.toLowerCase().startsWith("h") ? 1 : 60));
+  return null;
+}
+
+/** The weak edges' file at `path`, with the collisions of the spill log in `spills` (a folder; null for
+ * none, and a folder that doesn't exist gives none) after the hand-entered ones. */
+export function loadEdges(path: string, spills: string | null): WeakEdges {
+  const edges = parseEdges(readFileSync(path, "utf8"));
+  if (spills === null || !existsSync(spills)) return edges;
+  const files = readdirSync(spills).filter(f => f.endsWith(".md")).sort()
+    .map(f => ({ name: f, text: readFileSync(join(spills, f), "utf8") }));
+  return { ...edges, collisions: [...edges.collisions, ...spillCollisions(files)] };
 }
 
 /** Whether an item is lowering work: a title prefix (before the first colon, split at commas) or a label. */

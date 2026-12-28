@@ -16,7 +16,7 @@
  *
  *     bun tools/typescript/src/trajectory.ts build/trajectory/trajectory.json \
  *         --coverage docs/design/inventory-coverage.json \
- *         --tests docs/design/julia-tests-coverage.json --edges docs/weak_edges.json
+ *         --tests docs/design/julia-tests-coverage.json --edges docs/weak_edges.json --spills scratch/spill
  *
  * `--coverage FILE` adds the coverage map (#2541): the inventory's per-file counts of the statements of
  * Julia's `base/` and `stdlib/` that lower (`tools/typescript/src/inventory.ts coverage` writes FILE),
@@ -25,6 +25,8 @@
  * `--edges FILE` (#3382, layer c) adds the two-pass planner's reasons: each queue item's `weak` (its place
  * by pass 1 and by both passes, the weak edges that moved it, in agent-hours with their reasons, and the
  * blockers holding it) and the summary `weak_edges` (`weakView`), from FILE (`docs/weak_edges.json`).
+ * `--spills DIR` (with `--edges`) adds the collisions the spill log in DIR records (`lib/plan.ts`'s
+ * `spillCollisions`: each `cross-conflict` entry with an `issues:` line).
  *
  * `--tests FILE` (with `--coverage`) sets Julia's own tests beside those counts (#2862): how the last
  * run of the julia_tests corpus (#2551) fared per area (`bun tools/typescript/src/julia_tests.ts coverage
@@ -48,7 +50,7 @@ import {
   type Row, SCALE, scheduled,
 } from "../lib/schedule.ts";
 import { BOL, byCodePoint, EOL, pyStrip, SPACE, splitLines, WORD } from "../lib/toolkit.ts";
-import { adjustments, parseEdges, plan, type WeakEdges } from "../lib/plan.ts";
+import { adjustments, loadEdges, plan, type WeakEdges } from "../lib/plan.ts";
 import { FAR } from "./schedule.ts";
 
 export const PLAN_LOG = 1340;
@@ -927,6 +929,7 @@ export function main(argv: string[], env: Env = realEnv): number {
   };
   const covPath = option("--coverage");
   const edgesPath = option("--edges");
+  const spillsPath = option("--spills");
   const testsPath = option("--tests");
   if (testsPath !== null && covPath === null) {
     writeErr("trajectory.ts: --tests sets the tests on the coverage map: give --coverage too\n");
@@ -940,7 +943,7 @@ export function main(argv: string[], env: Env = realEnv): number {
     if (testsPath !== null) testsView(cov, JSON.parse(readFileSync(testsPath, "utf8")), env.today());
   }
   // Read first too: a bad weak edges' file stops the build before its GitHub calls.
-  const edges = edgesPath === null ? null : parseEdges(readFileSync(edgesPath, "utf8"));
+  const edges = edgesPath === null ? null : loadEdges(edgesPath, spillsPath);
   const data = build(env, env.today(), edges);
   if (cov !== null) data.coverage = cov;
   writeFileSync(path, pyDumps(data, { separators: [",", ":"], ensureAscii: true }));
