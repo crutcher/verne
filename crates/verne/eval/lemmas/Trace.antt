@@ -35,7 +35,10 @@ from Rattle.eval.specs.EvalIr use
     Called, ready, enter, ready_m, s_apply, s_fn, made_found, builtin_run, made_reach, eq_inside, closed, all_owned, any_base, s_user_call, s_builtin, s_kw_found, s_kw, kw_values, s_kwcall_m, kw_m, s_base, read_base, s_named, s_found, guarded, hidden, settled, deferred, deferred_found, defers, probe, may_take, meets_base, s_call_with, is_rethrow, rethrow_m, excs, top, is_apply_iterate, splats, s_value_call, s_splat_then, s_splat_m, s_rhs_with, Dest, to_ssa, to_place, SControl, plain, s_call, plain_m,
     deliver, on_called, s_step, Suspended, State, Moved, going, stopped, returned_to, resumed, moved, move, s_go, s_run, weight, quiet,
     with_frame, suspend, body_at, run_called, run_control, returned_from, run_from_with, step_result, trace_m, quiet_m, caught,
-    s_ask, Pending, serve, answered, took, replied, on_m, turn, s_run_with, catch_in, under, unwind, raise, the_exception_m, pop_to
+    s_ask, Pending, serve, answered, took, replied, on_m, turn, s_run_with, catch_in, under, unwind, raise, the_exception_m, pop_to,
+    Answers, refusing, calls, told_m, failure, after, after_m, move_plain, move_trace, move_trace_plain
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Binding use wrote
 from Rattle.eval.specs.Foreign use Request, Reply, Answer, outcome_of, call_request, global_request, refuse
 from Rattle.base.specs use Outcome
 from Rattle.eval.specs.Monad use Step, MS, traverse, throw, bind
@@ -80,11 +83,7 @@ left_after g r = (r.0, g r.1)
 
 -- ---- Events before a process's own
 
-abbrev pub after : List Event → Process → Process
-after t p = record p { trace = t ++ Process.trace p }
-
-abbrev pub after_m : List Event → Machine → Machine
-after_m t m = with_process (after t (Machine.process m)) m
+-- `after` and `after_m` are `EvalIr`'s (#3370: `told_m` puts a step's events after the machine's own).
 
 -- An action on the process alone doesn't see it in the machine either.
 pub blind-zoom : {X : Type 0} (t : List Event) (f : Process → X × Process) → Blind (after t) f → Blind (after_m t) (zoom machine_process f)
@@ -452,15 +451,63 @@ after_ms t ms = (after_m t ms.0, ms.1)
 pub blind-on_m : {S X : Type 0} (t : List Event) (k : MS Machine X) → Blind (after_m t) k → Blind (after_ms {S = S} t) (on_m {S = S} k)
 blind-on_m t k h ms = ap (λ r. (r.0, (r.1, ms.1))) (h ms.0)
 
+-- Events before events before a machine's own: both lists, in order.
+pub after_m-after_m : (t u : List Event) (m : Machine) → after_m t (after_m u m) ≡ after_m (t ++ u) m
+after_m-after_m t u m =
+  let p = Machine.process m in
+  ap (λ tr. with_process (record p { trace = tr }) m)
+    (sym (append_assoc t u (Process.trace p)))
+
+-- A machine is its events before its quiet self.
+pub quiet_m-after : (m : Machine) → after_m (trace_m m) (quiet_m m) ≡ m
+quiet_m-after m =
+  let p = Machine.process m in
+  ap (λ tr. with_process (record p { trace = tr }) m)
+    (append-nil (Process.trace p))
+
+-- A machine quieted is the same with events before its own.
+pub quiet_m-after_m : (t : List Event) (m : Machine) → quiet_m (after_m t m) ≡ quiet_m m
+quiet_m-after_m t m = refl
+
+-- **A step's telling is blind to the trace,** whatever the action: it runs on the machine quieted, and
+-- puts its events after the machine's own (#3370).
+pub blind-told_m : {S A : Type 0} (t : List Event) (fa : Answers S) (k : MS Machine A) → Blind (after_ms {S = S} t) (told_m fa k)
+unfolding told_m
+blind-told_m t fa k ms =
+  ap (λ x. ((told_m fa k ms).0, (x, (told_m fa k ms).1.1))) (sym (after_m-after_m t (trace_m ms.0) (k (quiet_m ms.0)).1))
+
+-- A binding that writes every event fails none of them.
+pub failure-writes_all : {S : Type 0} (g : S → Event → S) (s : S) (es : List Event) → failure (bd.tell_all (bd.writes_all g) s es).0 ≡ none
+unfolding failure bd.tell_all
+failure-writes_all g s [] = refl
+failure-writes_all g s (e ∷ es) = failure-writes_all g (g s e) es
+
+-- A binding that writes every event and keeps none is left as it was.
+pub tell_all-keeps : {S : Type 0} (s : S) (es : List Event) → (bd.tell_all (bd.writes_all (λ (x : S) (e : Event). x)) s es).1 ≡ s
+unfolding bd.tell_all
+tell_all-keeps s [] = refl
+tell_all-keeps s (e ∷ es) = tell_all-keeps s es
+
+-- **Through a binding that writes every event and keeps none** (`calls`), telling an action's events is
+-- the action on the machine alone, if it is blind to the trace.
+pub told_m-calls : {S A : Type 0} (fa : Answer S) (k : MS Machine A) → ((t : List Event) → Blind (after_m t) k) → (ms : Machine × S)
+    → told_m (calls fa) k ms ≡ on_m k ms
+unfolding told_m
+told_m-calls {S = S} fa k h ms =
+  let m = ms.0 in
+  let Y = k (quiet_m m) in
+  let hk : k m ≡ (Y.0, after_m (trace_m m) Y.1) = ap k (sym (quiet_m-after m)) ∙ h (trace_m m) (quiet_m m) in
+  rw (failure-writes_all (λ (x : S) (e : Event). x) ms.1 (trace_m Y.1), tell_all-keeps ms.1 (trace_m Y.1)) (ap (λ r. (r.0, (r.1, ms.1))) (sym hk))
+
 -- The binding sees only the request and its own state, and the delivery is blind.
 -- Taking a reply reads the definitions and the heap and writes the heap (#3378): blind to the trace.
 pub blind-took : (t : List Event) (q : Request) (r : Reply) → Blind (after_m t) (took q r)
 blind-took t q r = blind-zoom t _ (λ p. refl)
 
-pub blind-answered : {S : Type 0} (t : List Event) (fa : Answer S) (q : Request) (d : Dest) → Blind (after_ms t) (answered fa q d)
+pub blind-answered : {S : Type 0} (t : List Event) (fa : Answers S) (q : Request) (d : Dest) → Blind (after_ms t) (answered fa q d)
 blind-answered t fa q d ms =
   ap (λ x. ((replied d x.0 x.1).0, ((replied d x.0 x.1).1, (fa ms.1 q).1))) (blind-took t q (fa ms.1 q).0 ms.0)
-  ∙ ap (λ r. (r.0, (r.1, (fa ms.1 q).1))) (blind-replied t d (took q (fa ms.1 q).0 ms.0).0 (took q (fa ms.1 q).0 ms.0).1)
+  ∙ ap (λ r. (r.0, (r.1, (fa.0 ms.1 q).1))) (blind-replied t d (took q (fa ms.1 q).0 ms.0).0 (took q (fa.0 ms.1 q).0 ms.0).1)
 
 pub blind-declare : (t : List Event) (f : List ℕ) → Blind (after_m t) (declare_m f)
 blind-declare t f m = grind
@@ -674,7 +721,7 @@ abbrev pub after_turned : {S : Type 0} → List Event → Moved × S → Moved �
 after_turned t ms = (after_moved t ms.0, ms.1)
 
 -- The serving of a request record, blind to the trace.
-pub serve-after : {S : Type 0} (t : List Event) (fa : Answer S) (p : Pending) (st : State) (s : S)
+pub serve-after : {S : Type 0} (t : List Event) (fa : Answers S) (p : Pending) (st : State) (s : S)
     → serve fa p (after_s t st) s ≡ after_turned t (serve fa p st s)
 serve-after t fa p st s =
   let h = blind-answered t fa (Pending.request p) (Pending.dest p) (State.m st, s) in
@@ -698,36 +745,45 @@ pub after-step : (t : List Event) (lim : ℕ) (ci : Code) (bs : Option (List Cod
 after-step t lim ci bs f s (done sc, m) = moved-after t lim ci bs (State.code s) (State.pc s) f (State.callers s) sc m
 after-step t lim ci bs f s (stop y, m) = raise-after t (State.code s) f (State.callers s) y m
 
--- A move's step and what follows it.
-pub step-after : (t : List Event) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (c : Code) (st : XStmt) (s : State)
-    → stepped lim ci bs f s (s_step bs c (State.pc s) st (after_m t (State.m s)))
-      ≡ after_moved t (stepped lim ci bs f s (s_step bs c (State.pc s) st (State.m s)))
-step-after t lim ci bs f c st s =
-  ap (stepped lim ci bs f s) (blind-s_step t bs c (State.pc s) st (State.m s)) ∙ after-step t lim ci bs f s (s_step bs c (State.pc s) st (State.m s))
+-- What `move` does with a step told to the binding: the turn, and the binding's state after.
+abbrev pub told_stepped : {S : Type 0} → ℕ → Code → Option (List Code) → ℕ → State → Step SControl × (Machine × S) → Moved × S
+told_stepped lim ci bs f s r = (stepped lim ci bs f s (r.0, r.1.0), r.1.1)
 
-pub move-after : (t : List Event) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s : State)
-    → move lim ci bs (after_s t s) ≡ after_moved t (move lim ci bs s)
-move-after t lim ci bs s =
-  elim (State.fuel s) as (λ x. State.fuel s ≡ x → move lim ci bs (after_s t s) ≡ after_moved t (move lim ci bs s)) [
+pub after-told : {S : Type 0} (t : List Event) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (s : State) (r : Step SControl × (Machine × S))
+    → told_stepped lim ci bs f s (r.0, after_ms t r.1) ≡ after_turned t (told_stepped lim ci bs f s r)
+after-told t lim ci bs f s r = ap (λ x. (x, r.1.1)) (after-step t lim ci bs f s (r.0, r.1.0))
+
+-- A move's step, told, and what follows it.
+pub step-after : {S : Type 0} (t : List Event) (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (c : Code) (st : XStmt) (s : State) (sv : S)
+    → told_stepped lim ci bs f s (told_m fa (s_step bs c (State.pc s) st) (after_m t (State.m s), sv))
+      ≡ after_turned t (told_stepped lim ci bs f s (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)))
+step-after t fa lim ci bs f c st s sv =
+  ap (told_stepped lim ci bs f s) (blind-told_m t fa (s_step bs c (State.pc s) st) (State.m s, sv))
+  ∙ after-told t lim ci bs f s (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv))
+
+pub move-after : {S : Type 0} (t : List Event) (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s : State) (sv : S)
+    → move fa lim ci bs (after_s t s) sv ≡ after_turned t (move fa lim ci bs s sv)
+move-after t fa lim ci bs s sv =
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → move fa lim ci bs (after_s t s) sv ≡ after_turned t (move fa lim ci bs s sv)) [
     | zero ↦ λ ef. rw (ef) refl
-    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → move lim ci bs (after_s t s) ≡ after_moved t (move lim ci bs s)) [
-        | none ↦ λ ec. rw (ef, ec) (raise-after t (State.code s) f (State.callers s) unsupported (State.m s))
-        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → move lim ci bs (after_s t s) ≡ after_moved t (move lim ci bs s)) [
-            | none ↦ λ e. rw (ef, ec, e) (raise-after t (State.code s) f (State.callers s) unsupported (State.m s))
-            | some st ↦ λ e. rw (ef, ec, e) (step-after t lim ci bs f c st s)
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → move fa lim ci bs (after_s t s) sv ≡ after_turned t (move fa lim ci bs s sv)) [
+        | none ↦ λ ec. rw (ef, ec) (ap (λ x. (x, sv)) (raise-after t (State.code s) f (State.callers s) unsupported (State.m s)))
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → move fa lim ci bs (after_s t s) sv ≡ after_turned t (move fa lim ci bs s sv)) [
+            | none ↦ λ e. rw (ef, ec, e) (ap (λ x. (x, sv)) (raise-after t (State.code s) f (State.callers s) unsupported (State.m s)))
+            | some st ↦ λ e. rw (ef, ec, e) (step-after t fa lim ci bs f c st s sv)
           ] refl
       ] refl
   ] refl
 
-pub turn-after : {S : Type 0} (t : List Event) (fa : Answer S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+pub turn-after : {S : Type 0} (t : List Event) (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
     → turn fa lim ci bs (after_s t st) s ≡ after_turned t (turn fa lim ci bs st s)
 turn-after t fa lim ci bs st s =
   elim (State.pending st) as (λ x. State.pending st ≡ x → turn fa lim ci bs (after_s t st) s ≡ after_turned t (turn fa lim ci bs st s)) [
     | some p ↦ λ ep. grind (ep, serve-after t fa p st s)
-    | none ↦ λ ep. grind (ep, move-after t lim ci bs st)
+    | none ↦ λ ep. grind (ep, move-after t fa lim ci bs st s)
   ] refl
 
-pub s_go-after : {S : Type 0} (t : List Event) (fa : Answer S) (n lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+pub s_go-after : {S : Type 0} (t : List Event) (fa : Answers S) (n lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
     → s_go fa n lim ci bs (after_s t st) s ≡ left_after (after_ms t) (s_go fa n lim ci bs st s)
 s_go-after t fa zero lim ci bs st s = refl
 s_go-after t fa (suc n) lim ci bs st s =
@@ -745,14 +801,14 @@ weight-after t lim s = refl
 
 -- **A run doesn't depend on its trace:** with `t` before its trace it ends the same, with `t` before what
 -- it leaves.
-pub s_run_with-after : {S : Type 0} (t : List Event) (fa : Answer S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+pub s_run_with-after : {S : Type 0} (t : List Event) (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
     → s_run_with fa lim ci bs (after_s t st) s ≡ left_after (after_ms t) (s_run_with fa lim ci bs st s)
 s_run_with-after t fa lim ci bs st s =
   ap (λ k. s_go fa k lim ci bs (after_s t st) s) (weight-after t lim st) ∙ s_go-after t fa (weight lim st) lim ci bs st s
 
 pub s_run-after : (t : List Event) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s : State)
     → s_run lim ci bs (after_s t s) ≡ left_after (after_m t) (s_run lim ci bs s)
-s_run-after t lim ci bs s = ap (λ r. (r.0, r.1.0)) (s_run_with-after t refuse lim ci bs s tt)
+s_run-after t lim ci bs s = ap (λ r. (r.0, r.1.0)) (s_run_with-after t refusing lim ci bs s tt)
 
 -- **A state is its events before its quiet self**, so the run from it is the run from the quiet state, with
 -- those events before what it leaves.
@@ -791,7 +847,7 @@ blind-run_called t r bs (enter k fr) h ms =
     | none ↦ λ e. grind (e)
   ] refl
 
-pub blind-run_control : {S : Type 0} (t : List Event) (fa : Answer S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : SControl)
+pub blind-run_control : {S : Type 0} (t : List Event) (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : SControl)
     → BlindRunner r → Blind (after_ms t) (run_control fa r bs c)
 blind-run_control t fa r bs (plain c) h ms = refl
 blind-run_control t fa r bs (s_call k fr dst) h ms =
@@ -800,11 +856,48 @@ blind-run_control t fa r bs (s_call k fr dst) h ms =
 blind-run_control t fa r bs (s_ask q dst) h ms = blind-answered t fa q dst ms
 
 -- **A statement run by the recursion,** with a blind runner: the machine's step, then the body.
-pub blind-step_with : {S : Type 0} (t : List Event) (fa : Answer S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt)
+pub blind-step_with : {S : Type 0} (t : List Event) (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt)
     → BlindRunner r → Blind (after_ms t) (step_with fa r bs ci i st)
 blind-step_with t fa r bs ci i st h ms =
-  blind-bind (after_ms t) (on_m (s_step bs ci i st)) (run_control fa r bs) (blind-on_m t (s_step bs ci i st) (blind-s_step t bs ci i st))
+  blind-bind (after_ms t) (told_m fa (s_step bs ci i st)) (run_control fa r bs) (blind-told_m t fa (s_step bs ci i st))
     (λ c. blind-run_control t fa r bs c h) ms
+
+-- Through a binding that writes every event and keeps none (`calls`), the step is the machine's alone.
+pub step-factor-calls : {S : Type 0} (fa : Answer S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code))
+    (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S)
+    → step_with (calls fa) r bs ci i st ms ≡ bind (on_m (s_step bs ci i st)) (run_control (calls fa) r bs) ms
+step-factor-calls fa r bs ci i st ms =
+  ap (λ x. bind (λ _. x) (run_control (calls fa) r bs) ms) (told_m-calls fa (s_step bs ci i st) (λ t. blind-s_step t bs ci i st) ms)
+
+-- **Through a binding that writes every event and keeps none** (`calls`), a move is the machine's alone
+-- (`move_plain`), the binding's state left as it was, and so is its trace.
+pub move-calls : {S : Type 0} (fa : Answer S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s : State) (sv : S)
+    → move (calls fa) lim ci bs s sv ≡ (move_plain lim ci bs s, sv)
+move-calls fa lim ci bs s sv =
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → move (calls fa) lim ci bs s sv ≡ (move_plain lim ci bs s, sv)) [
+    | zero ↦ λ ef. rw (ef) refl
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → move (calls fa) lim ci bs s sv ≡ (move_plain lim ci bs s, sv)) [
+        | none ↦ λ ec. rw (ef, ec) refl
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → move (calls fa) lim ci bs s sv ≡ (move_plain lim ci bs s, sv)) [
+            | none ↦ λ e. rw (ef, ec, e) refl
+            | some st ↦ λ e. rw (ef, ec, e, told_m-calls fa (s_step bs c (State.pc s) st) (λ t. blind-s_step t bs c (State.pc s) st) (State.m s, sv)) refl
+          ] refl
+      ] refl
+  ] refl
+
+pub move_trace-calls : {S : Type 0} (fa : Answer S) (ci : Code) (bs : Option (List Code)) (s : State) (sv : S)
+    → move_trace (calls fa) ci bs s sv ≡ move_trace_plain ci bs s
+move_trace-calls fa ci bs s sv =
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → move_trace (calls fa) ci bs s sv ≡ move_trace_plain ci bs s) [
+    | zero ↦ λ ef. rw (ef) refl
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → move_trace (calls fa) ci bs s sv ≡ move_trace_plain ci bs s) [
+        | none ↦ λ ec. rw (ef, ec) refl
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → move_trace (calls fa) ci bs s sv ≡ move_trace_plain ci bs s) [
+            | none ↦ λ e. rw (ef, ec, e) refl
+            | some st ↦ λ e. rw (ef, ec, e, told_m-calls fa (s_step bs c (State.pc s) st) (λ t. blind-s_step t bs c (State.pc s) st) (State.m s, sv)) refl
+          ] refl
+      ] refl
+  ] refl
 
 -- A step's throw, caught or not, blind as the catch is.
 pub blind-caught : {S : Type 0} (t : List Event) (x : Step Control × (Machine × S)) → caught (x.0, after_ms t x.1) ≡ left_after (after_ms t) (caught x)
@@ -812,7 +905,7 @@ blind-caught t (done c, ms) = refl
 blind-caught t (stop y, ms) = rw (blind-catch t y ms.0) refl
 
 -- From statement `i` with `f` steps, by runners that are all blind.
-pub blind-run_from_with : {S : Type 0} (t : List Event) (fa : Answer S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) → ((f : ℕ) → BlindRunner (r f))
+pub blind-run_from_with : {S : Type 0} (t : List Event) (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) → ((f : ℕ) → BlindRunner (r f))
     → (bs : Option (List Code)) (ci : Code) (f i : ℕ) → Blind (after_ms t) (run_from_with fa r bs ci f i)
 blind-run_from_with t fa r h bs ci zero i ms = refl
 blind-run_from_with t fa r h bs ci (suc f) i ms =
@@ -836,26 +929,12 @@ blind-run_from_with t fa r h bs ci (suc f) i ms =
   ] refl
 
 -- **The recursion's runner is blind,** at every depth and fuel, through any binding.
-pub blind-runner : {S : Type 0} (fa : Answer S) (bs : Option (List Code)) (k f : ℕ) → BlindRunner (runner fa bs k f)
+pub blind-runner : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (k f : ℕ) → BlindRunner (runner fa bs k f)
 unfolding runner
 blind-runner fa bs zero f t body ms = refl
 blind-runner fa bs (suc k) f t body ms = blind-run_from_with t fa (runner fa bs k) (blind-runner fa bs k) bs body f 1 ms
 
 -- ---- Events handed on
-
--- Events before events before a machine's own: both lists, in order.
-pub after_m-after_m : (t u : List Event) (m : Machine) → after_m t (after_m u m) ≡ after_m (t ++ u) m
-after_m-after_m t u m =
-  let p = Machine.process m in
-  ap (λ tr. with_process (record p { trace = tr }) m)
-    (sym (append_assoc t u (Process.trace p)))
-
--- A machine is its events before its quiet self.
-pub quiet_m-after : (m : Machine) → after_m (trace_m m) (quiet_m m) ≡ m
-quiet_m-after m =
-  let p = Machine.process m in
-  ap (λ tr. with_process (record p { trace = tr }) m)
-    (append-nil (Process.trace p))
 
 -- The drivers' state with its machine quiet.
 abbrev pub quiet_ms : {S : Type 0} → Machine × S → Machine × S
@@ -869,14 +948,14 @@ pub after_ms-after_ms : {S : Type 0} (t u : List Event) (ms : Machine × S) → 
 after_ms-after_ms t u ms = ap (λ m. (m, ms.1)) (after_m-after_m t u ms.0)
 
 -- **The recursion from a machine is the recursion from its quiet self,** its events before what it leaves.
-pub run_from_with-quiet : {S : Type 0} (fa : Answer S) (bs : Option (List Code)) (d : ℕ) (ci : Code) (f i : ℕ) (ms : Machine × S)
+pub run_from_with-quiet : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (d : ℕ) (ci : Code) (f i : ℕ) (ms : Machine × S)
     → run_from_with fa (runner fa bs d) bs ci f i ms
       ≡ left_after (after_ms (trace_m ms.0)) (run_from_with fa (runner fa bs d) bs ci f i (quiet_ms ms))
 run_from_with-quiet fa bs d ci f i ms =
   ap (run_from_with fa (runner fa bs d) bs ci f i) (sym (quiet_ms-after ms))
   ∙ blind-run_from_with (trace_m ms.0) fa (runner fa bs d) (blind-runner fa bs d) bs ci f i (quiet_ms ms)
 
-pub step_with-quiet : {S : Type 0} (fa : Answer S) (bs : Option (List Code)) (d f : ℕ) (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S)
+pub step_with-quiet : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (d f : ℕ) (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S)
     → step_with fa (runner fa bs d f) bs ci i st ms
       ≡ left_after (after_ms (trace_m ms.0)) (step_with fa (runner fa bs d f) bs ci i st (quiet_ms ms))
 step_with-quiet fa bs d f ci i st ms =
@@ -894,7 +973,7 @@ abbrev pub Told : {H S : Type 0} → (H → Event → H) → H → H → Result 
 Told f h0 h w x = (t : List Event) × (h ≡ hear_all f h0 t) × (w ≡ left_after (after_ms t) x)
 
 -- At the start: the machine's own events heard, the rest from its quiet self.
-pub told-start : {H S : Type 0} (f : H → Event → H) (h0 : H) (fa : Answer S) (bs : Option (List Code)) (d : ℕ) (ci : Code) (fl i : ℕ) (ms : Machine × S)
+pub told-start : {H S : Type 0} (f : H → Event → H) (h0 : H) (fa : Answers S) (bs : Option (List Code)) (d : ℕ) (ci : Code) (fl i : ℕ) (ms : Machine × S)
     → Told f h0 (hear_all f h0 (trace_m ms.0)) (run_from_with fa (runner fa bs d) bs ci fl i ms) (run_from_with fa (runner fa bs d) bs ci fl i (quiet_ms ms))
 told-start f h0 fa bs d ci fl i ms = (trace_m ms.0, refl, run_from_with-quiet fa bs d ci fl i ms)
 
@@ -907,7 +986,7 @@ told-on f h0 h w x y u k e =
 
 -- A step on to the run's rest from `y`, with its events `trace_m y.0` heard: the run goes on from the
 -- quiet machine `m2` and the binding's state `s2` the step left.
-pub told-next : {H S : Type 0} (f : H → Event → H) (h0 h : H) (fa : Answer S) (bs : Option (List Code)) (d : ℕ) (ci : Code)
+pub told-next : {H S : Type 0} (f : H → Event → H) (h0 h : H) (fa : Answers S) (bs : Option (List Code)) (d : ℕ) (ci : Code)
     (w x : Result × (Machine × S)) (fl i : ℕ) (y : Machine × S) (m2 : Machine) (s2 : S)
     → Told f h0 h w x → x ≡ run_from_with fa (runner fa bs d) bs ci fl i y → m2 ≡ quiet_m y.0 → s2 ≡ y.1
     → Told f h0 (hear_all f h (trace_m y.0)) w (run_from_with fa (runner fa bs d) bs ci fl i (m2, s2))
