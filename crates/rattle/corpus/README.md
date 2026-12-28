@@ -43,12 +43,13 @@ with known differences): the corpus crate is made by
 |---|---|
 | `Checker::agrees(path, source, expected, why)` | Your comparison; `path` is the source's, as `FILES` names it, for a checker whose rule depends on the file (`tests/conformance/run_check` reads its folder's comparison modes by it). |
 | `run(name, files, source_end, expected_end, known, checker, recorder)` | Checks the corpus. `#[partial]`, since it prints. |
+| `run_part(name, files, source_end, expected_end, known, checker, recorder, part, parts)` | `run` on one part (#3230): the sources whose order among the sources is `part` modulo `parts` (`in_part`), each still checked against its expected file and the whole known list; a stale listed path is part 0's alone. A corpus too slow for one test is checked by `parts` tests, one per part, each under the harness's limit. |
 | `listed(text)` | The paths a known-differences text lists. |
 | `ends_with(text, end)`, `with_end(path, from, to)` | The path helpers `run` uses. |
 
 ## How it is checked
 
-- **Tests** (`src/tests.rt`, #1189): `ends_with`, `with_end` and `listed`'s format; and `run` on small
+- **Tests** (`src/tests.rt`, #1189): `ends_with`, `with_end`, `in_part` and `listed`'s format; `run_part`'s parts (#3230); and `run` on small
   corpora in memory: agreeing pairs pass, an unlisted difference fails, a listed pair that agrees
   fails, a listed path that is no source fails, and a source with no expected file fails.
 - **Proofs:** the crate is `#![total]` and `#![never_panics]`, each loop with a measure; the runner is
