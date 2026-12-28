@@ -74,7 +74,9 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
    in `proofs/Lib.antt`.
 6. Then the layer's checks, in one command: `tools/shell/layer_check.sh --crates GROUP,...` (one
    table; logs under `build/layer_check/`; [AGENTS.md](../../../AGENTS.md#a-layers-checks-beyond-the-loop)
-   says what each step guards). Fixtures, laws and mutation runs: [references/checks.md](references/checks.md).
+   says what each step guards). Any other check through `bun tools/typescript/src/judge.ts NAME`:
+   silent when it holds, a next step per violation; a long one in the background, then `judge.ts wait
+   ID`, never `sleep`-and-`tail`. Fixtures, laws and mutation runs: [references/checks.md](references/checks.md).
 
 ## Rules that cost a cycle when missed
 
@@ -86,10 +88,11 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
   failed late on rules like these.
 - To stop a runaway process, `tools/shell/stop.sh NAME` (or `-f PATTERN`), never `pkill -f`, which
   kills the shell that runs it.
-- **Spend fewer tokens** (#2818): batch independent reads as parallel calls, read one item with
-  `bun tools/typescript/src/show.ts NAME [--in PATH]` or a file's shape with `show.ts --outline FILE`
-  before reading it whole (#3448), read line ranges, filter output, and hand off after two layers with a state comment: `bun tools/typescript/src/state.ts N
-  --post FILE`. Orient on an issue with `state.ts N` (its body and newest state comment), not the
+- **Spend fewer tokens** (#2818): put independent calls in one turn (one Bash command for several
+  reads, greps and git checks, or parallel calls in one message: each turn re-reads the whole
+  context), read one item with `bun tools/typescript/src/show.ts NAME [--in PATH]` or a file's shape
+  with `show.ts --outline FILE` before reading it whole (#3448), read line ranges, filter output, and
+  hand off after two layers with a state comment: `bun tools/typescript/src/state.ts N --post FILE`. Orient on an issue with `state.ts N` (its body and newest state comment), not the
   thread.
 - Commit messages and PR bodies say what changed and how it was checked. When a mistake costs you a
   cycle, add it to `docs/PITFALLS.md`.
