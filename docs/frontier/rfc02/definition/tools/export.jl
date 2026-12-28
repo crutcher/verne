@@ -871,14 +871,34 @@ same(@nospecialize(a), @nospecialize(b)) =
 include("setup.jl")
 const SETUP = Expr[]
 
+# Decode the statements only after loading setup in this process. Each
+# step carries an index in one stream, including any skipped setup steps.
+function captured_inputs(serialization, inputs, bytes)
+    io = IOBuffer(bytes)
+    reader = serialization.Serializer(io)
+    saved = Any[]
+    while !eof(io)
+        push!(saved, serialization.deserialize(reader))
+    end
+    for (_, steps) in inputs, i in eachindex(steps)
+        kind, n = steps[i]
+        kind in (:thunk, :value) || error("cannot replay a rejected statement")
+        steps[i] = (kind, saved[n])
+    end
+    inputs
+end
+
 "A lowered statement may already refer to a package or a helper's type. Load it before reading that statement."
 function script_inputs(serialization, path)
     open(path) do io
         record = serialization.deserialize(io)
-        record isa Tuple && first(record) === :setup || return record
-        append!(SETUP, last(record))
-        ScriptSetup.load(deepcopy(SETUP))
-        Base.invokelatest(serialization.deserialize, io)
+        if record isa Tuple && first(record) === :setup
+            append!(SETUP, last(record))
+            ScriptSetup.load(deepcopy(SETUP))
+            record = Base.invokelatest(serialization.deserialize, io)
+        end
+        record isa Tuple && first(record) === :captured || return record
+        Base.invokelatest(captured_inputs, serialization, record[2], record[3])
     end
 end
 

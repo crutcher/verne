@@ -9,6 +9,23 @@
 using Serialization
 include("../definition/tools/setup.jl")
 
+# Execution can change the code and its literals. Freeze each step
+# before it runs. Keep one serializer so separate steps can share
+# objects. The setup pass can discard steps, hence the indices.
+const YARDSTICK_STEPS = Serialization.Serializer(IOBuffer())
+const YARDSTICK_COUNT = Ref(0)
+
+function save_step!(steps, kind, @nospecialize(x))
+    try
+        serialize(YARDSTICK_STEPS, x)
+        YARDSTICK_COUNT[] += 1
+        push!(steps, (kind, YARDSTICK_COUNT[]))
+    catch
+        push!(steps, (:cant, "a lowered statement could not be saved"))
+        rethrow()
+    end
+end
+
 function statements!(steps, @nospecialize(x))
     x isa LineNumberNode && return
     x isa Expr && x.head === :toplevel && return foreach(y -> statements!(steps, y), x.args)
@@ -24,7 +41,7 @@ function statements!(steps, @nospecialize(x))
         y = Meta.lower(Main, :(Core.getglobal($(g.mod), $(QuoteNode(g.name)))))
     end
     if y isa Expr && y.head === :thunk
-        push!(steps, (:thunk, copy(y.args[1])))
+        save_step!(steps, :thunk, y.args[1])
     elseif y isa Expr && y.head === :module
         push!(steps, (:cant, "it has a `module`"))
     elseif y isa Expr && y.head === :error
@@ -32,9 +49,9 @@ function statements!(steps, @nospecialize(x))
     elseif y isa Expr
         push!(steps, (:cant, string("a statement lowers to `", y.head, "`")))
     else
-        push!(steps, (:value, y isa QuoteNode ? y.value : y))
+        save_step!(steps, :value, y isa QuoteNode ? y.value : y)
     end
-    Core.eval(Main, x)
+    Core.eval(Main, y)
 end
 
 # An import may fail. Keep its thunk as the last statement of the script so
@@ -91,6 +108,6 @@ inputs = map(yardstick_input, sources)
 foreach(((_, steps),) -> foreach(((kind, x),) -> kind === :cant && println(stderr, "\nCANT ", x), steps), inputs)
 open(ARGS[end], "w") do io
     isempty(prefix) || serialize(io, (:setup, prefix))
-    serialize(io, inputs)
+    serialize(io, (:captured, inputs, take!(YARDSTICK_STEPS.io)))
 end
 # a type of the program's own, written into its code, can't be read back by a process that doesn't have it yet

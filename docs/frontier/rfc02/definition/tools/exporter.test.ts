@@ -97,3 +97,9 @@ function same(name: string) {
 test("name: the first function without a name is #1", () => {
   expect(same("one").out).toBe("#1\n");
 });
+
+test("once: a statement is lowered once, and written down before it runs", () => {
+  expect(same("two").out).toBe("#1\n#3\n");
+  expect(same("sharing").out).toBe("true\n1\n");
+  expect(row(batch(lowered(at("two")).wrapped).image, "t001")).toContain(`${bytes("#1\n#3\n")}, [])`);
+});
