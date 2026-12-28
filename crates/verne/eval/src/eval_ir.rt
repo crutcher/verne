@@ -3102,12 +3102,32 @@ fn answered<F: Foreign>(req: Request, dest: Dest, m: &mut Machine, env: &mut F) 
     }
 }
 
+/// The callers `gone` popped, the last popped first, pushed back onto `cs` (#2899): the waiting calls as they
+/// were before a throw went up them.
+fn put_back(cs: &mut Vec<Suspended>, gone: Vec<Suspended>)
+    ensures { cs.new ≡ spec.put_back cs.old gone }
+{
+    let mut left = gone;
+    'back: loop {
+        match left.pop() {
+            None => return,
+            Some(c) => cs.push(c),
+        }
+    }
+}
+
 /// A throw in the running activation (`spec.raise`, napes's `raised`): it catches it, or the callers are popped
 /// until one does (each asked by `catch_in`), or the run ends. Every exception goes this way, a limit's too.
+/// When none catches it, the state is left where it was thrown (#2899): its code, statement and callers put
+/// back, so its backtrace is the uncaught exception's waiting calls, as rc1 shows them, not the unwound ones.
 fn raised(e: Exception, s: &mut State) -> Option<Run>
     requires { spec.State.pending s.old ≡ none }
     ensures { spec.as_moved result s.new ≡ spec.raise (spec.State.code s.old) (spec.State.fuel s.old) (spec.State.callers s.old) e (spec.State.m s.old) }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.backtrace s.old) }
 {
+    let code0 = s.code;
+    let pc0 = s.pc;
+    let mut gone: Vec<Suspended> = Vec::new();
     let mut thrown = e;
     'unwind: loop {
         match catch_in(thrown, &mut s.m) {
@@ -3118,11 +3138,19 @@ fn raised(e: Exception, s: &mut State) -> Option<Run>
             Caught::Fail(e) => thrown = e,
         }
         match s.callers.pop() {
-            None => return Some(Run::Finished(Outcome::Thrown(thrown))),
-            Some(Suspended { code, pc: _, fuel, frame, world, dest: _ }) => {
+            None => {
+                put_back(&mut s.callers, gone);
+                s.code = code0;
+                s.pc = pc0;
+                return Some(Run::Finished(Outcome::Thrown(thrown)));
+            }
+            Some(Suspended { code, pc, fuel, frame, world, dest }) => {
+                // The left activation's frame goes with its caller's call into `gone`; only the call is read back.
+                let mut fr = frame;
+                core::mem::swap(&mut fr, &mut s.m.frame);
+                gone.push(Suspended { code, pc, fuel, frame: fr, world, dest });
                 s.code = code;
                 s.fuel = fuel;
-                s.m.frame = frame;
                 s.m.world = world;
             }
         }
@@ -3135,11 +3163,16 @@ fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
     requires { spec.State.pending s.old ≡ none }
     ensures { spec.as_moved result s.new ≡ (spec.serve F-Foreign.answer p s.old (F-Foreign.state env.old)).0 }
     ensures state { F-Foreign.state env.new ≡ (spec.serve F-Foreign.answer p s.old (F-Foreign.state env.old)).1 }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.at_call s.old) }
 {
     let Pending { request, dest } = p;
     match answered(request, dest, &mut s.m, env) {
         Stepped::Done(_) => None,
-        Stepped::Fail(e) => raised(e, s),
+        Stepped::Fail(e) => {
+            // Thrown at the foreign call, the statement the activation went on past (#2899).
+            s.pc = if s.pc == 0 { 0 } else { s.pc - 1 };
+            raised(e, s)
+        }
     }
 }
 
@@ -3149,6 +3182,7 @@ fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
 /// goes on; else how it ends, the machine left in `s`.
 fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ spec.move lim ci.now bodies.now s.old }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.move_trace ci.now bodies.now s.old) }
 {
     let mut top: Option<Box<Pending>> = None;
     core::mem::swap(&mut top, &mut s.pending);
@@ -3199,7 +3233,11 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
                         s.pc = pc;
                         None
                     }
-                    Stepped::Fail(e) => raised(e, s),
+                    Stepped::Fail(e) => {
+                        // The caller's place refused the value: thrown in the caller, at its call (#2899).
+                        s.pc = if pc == 0 { 0 } else { pc - 1 };
+                        raised(e, s)
+                    }
                 }
             }
         },
@@ -3241,6 +3279,7 @@ fn move_one(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut S
 fn turn_one<F: Foreign>(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State, env: &mut F) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ (spec.turn F-Foreign.answer lim ci.now bodies.now s.old (F-Foreign.state env.old)).0 }
     ensures state { F-Foreign.state env.new ≡ (spec.turn F-Foreign.answer lim ci.now bodies.now s.old (F-Foreign.state env.old)).1 }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.turn_trace ci.now bodies.now s.old) }
 {
     let mut top: Option<Box<Pending>> = None;
     core::mem::swap(&mut top, &mut s.pending);
@@ -3258,6 +3297,7 @@ pub fn s_run_with<F: Foreign>(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<Cod
     ensures { result ≡ (spec.s_run_with F-Foreign.answer lim ci.now bodies.now s.old (F-Foreign.state env.old)).0 }
     ensures { spec.State.m s.new ≡ (spec.s_run_with F-Foreign.answer lim ci.now bodies.now s.old (F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.s_run_with F-Foreign.answer lim ci.now bodies.now s.old (F-Foreign.state env.old)).1.1 }
+    ensures trace { spec.backtrace s.new ≡ spec.s_trace_with F-Foreign.answer lim ci.now bodies.now s.old (F-Foreign.state env.old) }
 {
     'run: loop {
         if let Some(r) = turn_one(lim, ci, bodies, s, env) {
@@ -3270,6 +3310,7 @@ pub fn s_run_with<F: Foreign>(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<Cod
 pub fn s_run(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Run
     ensures { result ≡ (spec.s_run lim ci.now bodies.now s.old).0 }
     ensures { spec.State.m s.new ≡ (spec.s_run lim ci.now bodies.now s.old).1 }
+    ensures trace { spec.backtrace s.new ≡ spec.s_trace lim ci.now bodies.now s.old }
 {
     let mut env = Refusing {};
     s_run_with(lim, ci, bodies, s, &mut env)
@@ -3283,6 +3324,7 @@ pub fn s_run(lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut 
 pub fn s_listen_with<F: Foreign>(n: u64, lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State, env: &mut F) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ (spec.s_listen_with F-Foreign.answer n lim ci.now bodies.now s.old (F-Foreign.state env.old)).0 }
     ensures state { F-Foreign.state env.new ≡ (spec.s_listen_with F-Foreign.answer n lim ci.now bodies.now s.old (F-Foreign.state env.old)).1 }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.s_listen_trace_with F-Foreign.answer n lim ci.now bodies.now s.old (F-Foreign.state env.old)) }
 {
     let mut left = n;
     while left > 0 {
@@ -3300,6 +3342,7 @@ pub fn s_listen_with<F: Foreign>(n: u64, lim: usize, ci: &CodeInfo, bodies: &Opt
 /// Up to `n` turns with the refusing binding (`spec.s_listen`).
 pub fn s_listen(n: u64, lim: usize, ci: &CodeInfo, bodies: &Option<Vec<CodeInfo>>, s: &mut State) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ spec.s_listen n lim ci.now bodies.now s.old }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.s_listen_trace n lim ci.now bodies.now s.old) }
 {
     let mut env = Refusing {};
     s_listen_with(n, lim, ci, bodies, s, &mut env)

@@ -11,7 +11,7 @@ from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
-from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
 from std.Option use Option, some, none
 from Rattle.base.specs use fn_bare, fn_qualified
 from Rattle.eval.specs.BaseNames use is_base_export
@@ -1874,6 +1874,88 @@ caller_entry c = record { code = Suspended.code c; stmt = Suspended.pc c - 1 }
 -- ends it the same way, its last entry the call that found no room.
 abbrev pub backtrace : State → List TraceEntry
 backtrace s = map caller_entry (State.callers s) ++ (record { code = State.code s; stmt = State.pc s } ∷ [])
+
+-- The callers a throw popped while it asked each for a handler (`gs`, the last popped first), put back onto
+-- those below them (`cs`): where `raised` leaves the callers when none caught it (#2899).
+abbrev pub put_back : List Suspended → List Suspended → List Suspended
+put_back cs gs = cs ++ reverse gs
+
+-- ---- The backtrace at the stop (#2899): what the drivers leave in the state a run stops in
+
+-- The callers' entries, then the running activation's at the statement before the one it goes on at: a
+-- foreign call's, served after the activation has gone on past it.
+abbrev pub at_call : State → List TraceEntry
+at_call s = map caller_entry (State.callers s) ++ (record { code = State.code s; stmt = State.pc s - 1 } ∷ [])
+
+-- Where a step's control stops the run, as a trace: at the state it moved from (a call past the room for
+-- callers, its last entry that call), but a return whose value its caller's place refuses stops in the
+-- caller, at its call: the callers below, then the caller's entry.
+abbrev pub moved_trace : SControl → State → List TraceEntry
+moved_trace (plain (returned v)) s = elim (get_elem? (State.callers s) (length (State.callers s) - 1)) [
+  | none ↦ backtrace s
+  | some c ↦ map caller_entry (take (length (State.callers s) - 1) (State.callers s)) ++ (caller_entry c ∷ [])
+]
+moved_trace sc s = backtrace s
+
+-- A move's trace, read where the move stops the run (`move`): the state's backtrace, unless the step's
+-- control says otherwise (`moved_trace`).
+abbrev pub move_trace : CodeInfo → Option (List CodeInfo) → State → List TraceEntry
+move_trace ci bs s = elim (State.fuel s) [
+  | zero ↦ backtrace s
+  | suc f ↦ elim (code_at ci bs (State.code s)) [
+      | none ↦ backtrace s
+      | some c ↦ elim (stmt_at c (State.pc s)) [
+          | none ↦ backtrace s
+          | some st ↦ elim (s_step bs c (State.pc s) st (State.m s)).0 [
+              | done sc ↦ moved_trace sc s
+              | stop y ↦ backtrace s
+            ]
+        ]
+    ]
+]
+
+-- A turn's trace, read where it stops the run (`turn`): a request record's, at the foreign call; else the
+-- move's.
+abbrev pub turn_trace : CodeInfo → Option (List CodeInfo) → State → List TraceEntry
+turn_trace ci bs st = elim (State.pending st) [
+  | some p ↦ at_call st
+  | none ↦ move_trace ci bs st
+]
+
+-- The trace where `s_go` stops: the stopping turn's.
+abbrev pub s_go_trace : {S : Type 0} → Answer S → ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → S → List TraceEntry
+s_go_trace fa zero lim ci bs st s = backtrace st
+s_go_trace fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
+  | going st2 ↦ s_go_trace fa n lim ci bs st2 (turn fa lim ci bs st s).1
+  | stopped r m ↦ turn_trace ci bs st
+]
+
+-- The trace where the run stops (`s_run_with`): for a throw, the waiting calls of the uncaught exception,
+-- innermost last.
+abbrev pub s_trace_with : {S : Type 0} → Answer S → ℕ → CodeInfo → Option (List CodeInfo) → State → S → List TraceEntry
+s_trace_with fa lim ci bs st s = s_go_trace fa (weight lim st) lim ci bs st s
+
+-- The trace where the run stops with the refusing binding (`s_run`).
+abbrev pub s_trace : ℕ → CodeInfo → Option (List CodeInfo) → State → List TraceEntry
+s_trace lim ci bs st = s_trace_with refuse lim ci bs st tt
+
+-- The trace where `s_listen_with` stops the run (none of it is read while the run goes on).
+abbrev pub s_listen_trace_with : {S : Type 0} → Answer S → ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → S → List TraceEntry
+s_listen_trace_with fa zero lim ci bs st s = backtrace st
+s_listen_trace_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
+  | going st2 ↦ cond (heard st2) (backtrace st2) (s_listen_trace_with fa n lim ci bs st2 (turn fa lim ci bs st s).1)
+  | stopped r m ↦ turn_trace ci bs st
+]
+
+-- The trace where `s_listen` stops the run, with the refusing binding.
+abbrev pub s_listen_trace : ℕ → ℕ → CodeInfo → Option (List CodeInfo) → State → List TraceEntry
+s_listen_trace n lim ci bs st = s_listen_trace_with refuse n lim ci bs st tt
+
+-- A trace, kept only where a move's result says the run stopped: the drivers' clauses on the state they
+-- leave (none says anything while the run goes on).
+abbrev pub at_stop : {A : Type 0} → Option A → List TraceEntry → List TraceEntry
+at_stop none t = []
+at_stop (some r) t = t
 
 -- A run's first state: its own code from statement `i`, with `f` fuel, no caller waiting.
 abbrev pub start_at : ℕ → ℕ → Machine → State
