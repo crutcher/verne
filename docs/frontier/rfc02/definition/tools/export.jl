@@ -582,8 +582,26 @@ of_programs(m::Module) = m === Main || !(m in (Base, @__MODULE__(), K.P)) && par
 
 K.MAY_NOTE[] = asked -> !any(x -> is_new(x isa Type ? x : typeof(x)), asked)
 
+"""
+Which names each module says are public when the programs begin. The flag belongs to no world, so it can't be read later: a program may have
+set it by then.
+"""
+const PUBLIC = IdDict{Module,Set{Symbol}}()
+function note_public(m::Module)
+    haskey(PUBLIC, m) && return
+    all_names = Base.unsorted_names(m; all = true)
+    PUBLIC[m] = Set{Symbol}(n for n in all_names if Base.ispublic(m, n))
+    for n in all_names
+        (Base.isdeprecated(m, n) || !isdefinedglobal(m, n)) && continue
+        x = getglobal(m, n)
+        x isa Module && note_public(x)
+    end
+end
+was_public(m::Module, n::Symbol) = n in PUBLIC[m]
+
 function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
     WORLD[] = Base.get_world_counter()
+    m === Main && foreach(note_public, [Main; Base.loaded_modules_array()])
     push!(seen, m)
     m !== Main && of_programs(m) && push!(OWN_MODULES, m)
     for n in names(m; all = true)
@@ -1128,8 +1146,9 @@ function meanings(names)
     # all=true retains hidden and deprecated bindings. Only public and exported names can pass
     # the default filter outside Main. Their relative order is the runtime binding order.
     for m in sort!(collect(K.DIRECTORIES); by = home)
+        haskey(PUBLIC, m) || continue       # the program made it, and nothing says what it was at the beginning
         entries = [(text(n), string(at_first(Base.isexported, m, n)), string(at_first(Base.isdeprecated, m, n)))
-            for n in Base.unsorted_names(m; all = true, world = WORLD[]) if Base.ispublic(m, n) || at_first(Base.isexported, m, n)]
+            for n in Base.unsorted_names(m; all = true, world = WORLD[]) if was_public(m, n) || at_first(Base.isexported, m, n)]
         push!(known, (app("directory", home(m), string(m === Main), entries), string("public names of ", plainly(m))))
     end
     # `Base` has more names than are here. Who asks for one of them isn't told that it means nothing, but that the image doesn't have it
