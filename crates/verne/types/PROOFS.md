@@ -11,7 +11,9 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.intern` | `intern` is `specs.intern`, and keeps a distinct store distinct | proved: `intern` | `types.find`, `types.distinct-snoc` |
 | `types.distinct-snoc` | a node the store doesn't hold, added, leaves it distinct | proved: `distinct-snoc` | `types.same_node-eq` |
 | `types.builtins` | `builtins` is `specs.builtins`, the generated declarations | proved: `builtins` | |
-| `types.builtins-julia` | the builtin declarations are Julia 1.14's (names, supertypes, flags, sizes) | checked: `builtin_declarations`, and by `tools/julia/builtin_types.jl`, which reads them from Julia | |
+| `types.builtins-julia` | the builtin declarations are Julia 1.14's (names, supertypes, flags, sizes; the fields of the three that have them, #1446) | checked: `builtin_declarations`, and by `tools/julia/builtin_types.jl`, which reads them from Julia | |
+| `types.builtin_fields` | `builtin_fields` is `specs.builtin_fields`: the fields of `Expr`, `QuoteNode` and `LineNumberNode` (#1446) | proved: `builtin_fields` | |
+| `types.builtin_ftypes` | `builtin_ftypes` is `specs.builtin_ftypes`: those fields' types, up to the first Stage A can't name (`Expr.args`, `LineNumberNode.file`) | proved: `builtin_ftypes` | `types.builtin_fields` |
 | `types.nominal_le` | `nominal_le` is `specs.nominal_le`: `b` is `a` or among its supertypes | proved: `nominal_le` | |
 | `types.subtype-preorder` | `subtype`, set inclusion, is reflexive and transitive | proved: `subtype-trans` | |
 | `types.subtype-nominal` | a declared type that is a subtype of another reaches it through its supertypes | proved: `subtype-nominal` | `types.nominal_le` |

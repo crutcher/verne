@@ -31,7 +31,19 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #1450: the integers and floats of any size, `Base.GMP`'s and `Base.MPFR`'s.
     BigInt, BigFloat,
     # #2058: the type of `Core.CPU`, the address space in `Memory{T}`'s `GenericMemory{:not_atomic, T, Core.CPU}`.
-    Core.AddrSpace{Core}]
+    Core.AddrSpace{Core},
+    # #1446: quoted code as values, Core's `Expr` (mutable), `QuoteNode` and `LineNumberNode`. Their fields are
+    # listed by hand in types' `builtin_fields` (checked below against Julia's own).
+    Expr, QuoteNode, LineNumberNode]
+
+# #1446: the builtins with fields, as types' `builtin_fields` and `builtin_ftypes` list them. A field whose type
+# Stage A can't name yet (`Vector{Any}`, `Union{Nothing, Symbol}`) ends the listed types.
+const FIELDS = Dict(Expr => ((:head, :args), (Symbol,)), QuoteNode => ((:value,), (Any,)),
+    LineNumberNode => ((:line, :file), (Int64,)))
+for (T, (fs, ts)) in FIELDS
+    fieldnames(T) == fs || error("$T's fields are $(fieldnames(T)), not $fs: change types' builtin_fields")
+    collect(fieldtypes(T))[1:length(ts)] == collect(ts) || error("$T's field types are $(fieldtypes(T)): change builtin_ftypes")
+end
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
