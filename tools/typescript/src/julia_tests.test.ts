@@ -1024,3 +1024,37 @@ test("#2970: filesUnder lists files under the directories, sorted, as `git ls-tr
   for (const f of ["base/strings/io.jl", "base/Base.jl", "stdlib/Dates/src/Dates.jl", "README.md"]) writeFileSync(join(root, f), "");
   expect(filesUnder(root, ["base", "stdlib", "absent"])).toEqual(["base/Base.jl", "base/strings/io.jl", "stdlib/Dates/src/Dates.jl"]);
 });
+
+const effects = () =>
+  new Map(
+    extract(
+      JSON.parse(readFileSync(join(DATA, "effects.json"), "utf8")) as FileShape,
+      readFileSync(join(DATA, "test", "effects.jl")),
+      "Julia X",
+      "../src/C",
+    ).map((x) => [x.id.replace("test/effects.jl:", ""), x]),
+  );
+const lines = (x: { program?: string } | undefined) => (x?.program ?? "").split("\n").slice(1).join("\n");
+
+test.skipIf(juliaVersion() !== referenceJulia())("the effects fixture's shape is what the reader gives (needs the reference Julia)", () => {
+  const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/effects.jl");
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.exitCode).toBe(0);
+  expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "effects.json"), "utf8")));
+}, JULIA_MS);
+
+test("a test before a @test_throws that changes a name it reads is its setup, run for the change (#3135)", () => {
+  const x = effects();
+  expect(lines(x.get("6"))).toBe("let\n    s = Set([1, 2])\n    pop!(s, 1) == 1\n    pop!(s, 1)\nend\n");
+  // A stream's `read` changes it: the second read is at its end.
+  expect(lines(x.get("12"))).toBe('let\n    io = IOBuffer("a")\n    read(io, UInt8) == 0x61\n    read(io, UInt8)\nend\n');
+  // In a helper function, the test before is run too, not `nothing`.
+  expect(lines(x.get("17"))).toContain("    read(io, UInt8) == 0x61\n    read(io, UInt8)\nend");
+});
+
+test("a deletion of a method or binding the program reads is its setup, with the statement that found the method (#3135)", () => {
+  const x = effects();
+  // `m` is defined twice: only h's `m = which(…)` and its deletion are picked, not g's.
+  expect(lines(x.get("28"))).toBe("h(x) = 3\nm = which(h, (Any,))\nBase.delete_method(m)\nh(1)\n");
+  expect(lines(x.get("33"))).toContain("Base.delete_binding(@__MODULE__, :gone)\nread_gone()");
+});
