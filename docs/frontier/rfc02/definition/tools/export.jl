@@ -20,7 +20,7 @@
 module Export
 
 const HERE = @__DIR__
-VERSION == v"1.14.0-rc1" || error("this is for Julia 1.14.0-rc1")
+VERSION in (v"1.14.0-rc1", v"1.14.0-rc2") || error("expected Julia 1.14.0-rc1 or rc2")
 include("toy.jl")
 const K = Toy
 
@@ -261,6 +261,16 @@ end
 
 const HELD = Dict{Ptr{Cvoid},Tuple{Object,Any}}()       # by where they lie in this process, and kept, so that they stay there
 
+# A pointer that PCRE2 gave means nothing in an image. A compiled pattern becomes an object with its text and options, from which the
+# definition compiles it again (src/PCRE.antt). A match context becomes an object without cells.
+function pcre_handle(p, re = nothing)
+    p == C_NULL && return val(p)
+    h = object(Union{}, 0, re === nothing ? "a match context of PCRE2" : "a pattern of PCRE2")
+    re === nothing || push!(h.cells, app("some", app("sym", text(re.pattern))), app("some", val(re.compile_options)))
+    app("ptr", ty(typeof(p)), app("inside", app("start", h.start)), 0)
+end
+match_contexts(@nospecialize(x)) = x isa GenericMemory && x === Base.PCRE.THREAD_MATCH_CONTEXTS.ref.mem
+
 "The object for a String, a Memory, or another mutable thing. Each is made once. Two equal texts are two objects, if they are two in rc1."
 function held(@nospecialize(x))
     at = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
@@ -271,6 +281,11 @@ function held(@nospecialize(x))
     cell(there, i, f) = push!(o.cells, there(x, i) ? app("some", val(f(x, i))) : app("none"))
     if x isa String
         append!(o.cells, map(byte, codeunits(x)), [byte(0x00)])
+    elseif x isa Regex
+        foreach(i -> cell(isdefined, i, getfield), 1:3)
+        push!(o.cells, app("some", pcre_handle(x.regex, x)))
+    elseif match_contexts(x)
+        foreach(p -> push!(o.cells, app("some", pcre_handle(p))), x)
     elseif x isa GenericMemory
         foreach(i -> cell(isassigned, i, getindex), eachindex(x))
     else
@@ -322,6 +337,7 @@ function writable(@nospecialize(x), seen = Base.IdSet{Any}())
     if ismutabletype(T)
         x in seen && return true
         length(push!(seen, x)) > 10_000 && return false
+        (x isa Regex || match_contexts(x)) && return true
         x isa GenericMemory && return length(x) <= 10_000 && (numbers(eltype(x)) || all(i -> !isassigned(x, i) || writable(x[i], seen), eachindex(x)))
         T.name.module === Core && !(x isa Union{Array,Expr,Core.Box,Core.CodeInfo}) && return false
         x isa IdDict && !fits_any_hash(x.ht) && return false
@@ -451,8 +467,12 @@ function stmt(@nospecialize(s), used::Bool)
     app("eval", rhs(s))
 end
 
-"Every operand of a statement, wherever it stands in it."
+bundled(@nospecialize(x)) = x isa GlobalRef && x.name in (:PCRE_LIB, :libgmp, :libmpfr) && Base.moduleroot(x.mod) === Base
+in_bundled(@nospecialize(x)) = x isa Expr && x.head in (:foreigncall, :foreignglobal) && Meta.isexpr(x.args[1], :tuple, 2) && bundled(x.args[1].args[2])
+
+"Every operand of a statement, wherever it stands in it. The name of a library that comes with Julia is none: the image has only the function's name."
 function operands(f, @nospecialize(x))
+    in_bundled(x) && return foreach(y -> operands(f, y), [x.args[1].args[1]; x.args[2:end]])
     x isa Expr ? foreach(y -> operands(f, y), x.args) :
         x isa Core.ReturnNode ? isdefined(x, :val) && operands(f, x.val) :
         x isa Core.GotoIfNot ? operands(f, x.cond) :
@@ -524,6 +544,13 @@ function make_ran(m::Method, info::Union{Core.CodeInfo,Nothing}; generates = tru
     name = free_name(string(spelled(String(m.name)), "‹", spelled(basename(file)), ":", m.line, "›"))
     generator = generates && isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
     its_object = object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line))
+    # A method that only has a generator has no body in its event. `Core.GeneratedFunctionStub` reads where it was written, and its arguments.
+    if generates && isdefined(m, :generator)
+        for field in fieldnames(Method)
+            push!(its_object.cells, field in (:file, :line, :isva, :nargs) ?
+                app("some", val(getfield(m, field))) : app("none"))
+        end
+    end
     slots = Any[text(x) for x in (info === nothing ? Symbol[] : info.slotnames)]
     Ran(m, name, mentions, ty(m_sig), vars, code, slots, lines, text(file), generator, its_object.start)
 end
@@ -555,8 +582,26 @@ of_programs(m::Module) = m === Main || !(m in (Base, @__MODULE__(), K.P)) && par
 
 K.MAY_NOTE[] = asked -> !any(x -> is_new(x isa Type ? x : typeof(x)), asked)
 
+"""
+Which names each module says are public when the programs begin. The flag belongs to no world, so it can't be read later: a program may have
+set it by then.
+"""
+const PUBLIC = IdDict{Module,Set{Symbol}}()
+function note_public(m::Module)
+    haskey(PUBLIC, m) && return
+    all_names = Base.unsorted_names(m; all = true)
+    PUBLIC[m] = Set{Symbol}(n for n in all_names if Base.ispublic(m, n))
+    for n in all_names
+        (Base.isdeprecated(m, n) || !isdefinedglobal(m, n)) && continue
+        x = getglobal(m, n)
+        x isa Module && note_public(x)
+    end
+end
+was_public(m::Module, n::Symbol) = n in PUBLIC[m]
+
 function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
     WORLD[] = Base.get_world_counter()
+    m === Main && foreach(note_public, [Main; Base.loaded_modules_array()])
     push!(seen, m)
     m !== Main && of_programs(m) && push!(OWN_MODULES, m)
     for n in names(m; all = true)
@@ -656,9 +701,11 @@ function look_at_detours!(t::Trace)
     empty!(K.LOANS); merge!(K.LOANS, lent)
 end
 
+const LOWERINGS = IdDict{Any,Vector{Any}}()   # what the lowerer was asked in the last run of each program: module, edition, answer
+
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program; freeze = false)
-    empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+    empty!(K.LOWERED); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
     steps = 0
     (p.steps, threw, value), wrote = captured() do
         try
@@ -677,6 +724,7 @@ function toy!(p::Program; freeze = false)
             steps, false, e
         end
     end
+    LOWERINGS[p.f] = copy(K.LOWERED)
     look_at_detours!(p.trace)
     union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
     foreach(m -> note_method(p.trace, m), K.GENERATED)
@@ -1014,7 +1062,7 @@ function settle!(programs, start = starting_state())
             try_out!(p, start)
             now = snapshot(changing)
             if p.why == ""
-                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : !same(before, now) ? "it changes a global" : p.note != note ? "not judged: " * p.note : ""
+                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : !same(before, now) ? "it changes a global" : p.note != note ? string("not judged: ", p.note == "" ? "in its first run, " * note : p.note) : ""
             end
             steady &= p.why == "" && extent(p.trace) == extent_before
             before = now
@@ -1113,8 +1161,9 @@ function meanings(names)
     # all=true retains hidden and deprecated bindings. Only public and exported names can pass
     # the default filter outside Main. Their relative order is the runtime binding order.
     for m in sort!(collect(K.DIRECTORIES); by = home)
+        haskey(PUBLIC, m) || continue       # the program made it, and nothing says what it was at the beginning
         entries = [(text(n), string(at_first(Base.isexported, m, n)), string(at_first(Base.isdeprecated, m, n)))
-            for n in Base.unsorted_names(m; all = true, world = WORLD[]) if Base.ispublic(m, n) || at_first(Base.isexported, m, n)]
+            for n in Base.unsorted_names(m; all = true, world = WORLD[]) if was_public(m, n) || at_first(Base.isexported, m, n)]
         push!(known, (app("directory", home(m), string(m === Main), entries), string("public names of ", plainly(m))))
     end
     # `Base` has more names than are here. Who asks for one of them isn't told that it means nothing, but that the image doesn't have it
@@ -1395,7 +1444,7 @@ function one(program, call, name)
     g = gather([p], [callee, arguments])
     threw, answer = p.ended
     write_file(joinpath(HERE, "..", "src", name * ".antt"), g, function (io)
-            println(io, "-- What `", call, "` runs in Julia 1.14.0-rc1, as data: `callee` and `arguments` go in, and `image` is what the run needs.")
+            println(io, "-- What `", call, "` runs in Julia $(VERSION), as data: `callee` and `arguments` go in, and `image` is what the run needs.")
             println(io, "-- Written by tools/export.jl from the program ", basename(program), ":")
             foreach(l -> println(io, "--     ", l), eachline(program))
             println(io, "-- rc1 ", threw ? "throws " : "answers ", shown(answer), !threw && plain(answer) ? string(", here `", whole(val(answer)), "`") : "",
@@ -1482,6 +1531,7 @@ function batch(file, outdir, mode = "")
     elseif any(p -> p.defines || doubtful(p), programs)
         endings = alone(file)
         for p in programs
+            p.why == "" || continue         # it's left out already, and may have written nothing at all
             said, wrote = get(endings, string(nameof(p.f)), ("doesn't end", (UInt8[], UInt8[])))
             # Where the toy stopped early, there is no end to compare. But what it wrote until then has to be how rc1 begins
             agrees = p.stops_at == "" ? said == ending(p.ended, p.wrote) : all(map(startswith_bytes, wrote, p.wrote))
@@ -1514,14 +1564,16 @@ function batch(file, outdir, mode = "")
     exits = [(val(p.f), p.ended[2].status, wrote(p), said(p)) for p in kept if p.ended[2] isa K.Left]
     throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
     get(ENV, "EXPORT_PATHS", "") == "1" && follow_paths!(kept)
-    g = gather(kept, Any[x for c in [calls; throws; exits] for x in c[1:2]])
+    # These are input for the host, apart from what's expected. The trees and the lowered statements are objects of this image.
+    lowerings = [(val(p.f), home(m), edition, val(reply), nameof(p.f)) for p in kept for (m, edition, reply) in get(LOWERINGS, p.f, ())]
+    g = gather(kept, Any[x for c in [calls; throws; exits; [(l[1], l[4]) for l in lowerings]] for x in c[1:2]])
     isolated && check_start(start)
 
     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")
     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
     pairs(xs) = [(string("(", whole(a), ", ", whole(b), ", ", w, ")"), string(i - 1, " ", note)) for (i, (a, b, w, note)) in enumerate(xs)]
     write_file(joinpath(outdir, name * ".antt"), g, function (io)
-            println(io, "-- Small programs and how they end in Julia 1.14.0-rc1, as data: `image` is what all of them need. `calls` has each function with")
+            println(io, "-- Small programs and how they end in Julia $(VERSION), as data: `image` is what all of them need. `calls` has each function with")
             println(io, "-- its answer, `throws` each that throws, with the exception, where a gap is what can't be compared, and `leavers` each that leaves, with its status. Then what it writes to the")
             println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
@@ -1535,6 +1587,8 @@ function batch(file, outdir, mode = "")
             a_list(io, "pub calls", "(Val × Val × List ℕ × List ℕ)", pairs(calls))
             a_list(io, "pub throws", "(Val × Val × List ℕ × List ℕ)", pairs(throws))
             a_list(io, "pub leavers", "(Val × ℕ × List ℕ × List ℕ)", pairs(exits))
+            isempty(lowerings) || a_list(io, "pub lowerings", "(Val × ℕ × ℕ × Val)", [
+                ("($(whole(f)), $m, $edition, $(whole(v)))", string("for ", name)) for (f, m, edition, v, name) in lowerings])
         end)
     report(name, g, string(length(calls), " calls, ", length(throws), " throws, ", isempty(exits) ? "" : string(length(exits), " exits, "), length(skipped), " programs left out"))
     foreach(l -> println("  ", l), reasons)

@@ -1,0 +1,295 @@
+-- PCRE2-8 as used by Base. The code object holds a snapshot. Decoding it
+-- again at use also checks a pattern that arrived in a precompiled image.
+-- The vector holds zero-based raw spans. Only Julia's SubString constructor
+-- decides whether an endpoint needs rounding or raises StringIndexError.
+from Prim.Native.Nat use ℕ, suc, zero, max, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, bit_and
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, cond, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Names as N
+from julia.Names use Foreign, name_of
+from julia.State use Cell, Place, Ref, Text, Ty, Val, bits, bottom, inside, nowhere, ptr, sym
+from julia.Lists use all_of, each, join, len, same
+from julia.Verbs use Do, definitions, give, new, ◌>>=◌, ◌>>◌
+from julia.Fields use elements, memory_of
+from julia.Memory use poke, read_cells, write_cells, write_word
+from julia.Rows use letter_cells, no_row, not_yet, pointer_to, unit
+from julia.Characters use characters
+from julia.RegexClasses use between
+from julia.RegexFuel use Stable
+from julia.RegexGroups use Names
+from julia.RegexMachine use
+    Caps, Found, Move, Node, advance, continue_at, done, found, go, next, no_caps, no_match, out_of_steps, run, search_at, stop, string_index_error
+from julia.RegexParser use Pattern, parse_units
+from julia.RegexTokens use Flags, Result, got, refuse
+
+abbrev pub width : ℕ → ℕ
+width c = cond (ltb c 128) 1 (cond (ltb c 2048) 2 (cond (ltb c 65536) 3 4))
+
+-- characters groups a lead and its continuations. Reject an initial stray
+-- continuation, a non-shortest form, an out-of-range scalar or a surrogate.
+abbrev pub valid : List (ℕ × Text) → Bool
+valid [] = true
+valid ((c, []) ∷ cs) = false
+valid ((c, b ∷ bs) ∷ cs) =
+  let n = suc (len bs) in
+  eqb n (cond (ltb b 128) 1 (cond (between 194 b 223) 2 (cond (between 224 b 239) 3 (cond (between 240 b 244) 4 0)))) &&
+  eqb n (width c) &&
+  ltb c 1114112 && not (between 55296 c 57343) && valid cs
+
+abbrev pub decode : Bool → Text → Result Text
+decode byte [] = got []
+decode byte (b ∷ bs) =
+  let cs = characters (b ∷ bs) 0 [] in
+  cond (not (between 128 b 191) && valid cs)
+    (got (cond byte (b ∷ bs) (each (λ p. p.0) cs))) (refuse "invalid UTF-8")
+
+-- Julia's two base masks, plus i, m, s and x only. A caller that enables
+-- another PCRE feature does not get a match computed without that feature.
+abbrev pub has : ℕ → ℕ → Bool
+has opts mask = eqb (bit_and opts mask) mask
+
+abbrev pub compile : Text → ℕ → Result Pattern
+compile text opts =
+  let base = opts - bit_and opts 1192 in
+  let f : Flags = record { byte = eqb base 2; fold = has opts 8; multi = has opts 1024;
+                           dotall = has opts 32; extended = has opts 128 } in
+  elim (f.byte || eqb base 67764226) [
+      false ↦ refuse "compile options"
+    | true ↦ elim (ltb 2048 (len text)) [
+        true ↦ refuse "pattern or flags too long"
+      | false ↦ elim (decode f.byte text) [
+          refuse why ↦ refuse why
+        | got xs ↦ parse_units f xs
+        ]
+      ]
+    ]
+
+abbrev pub checked : {A : Type 0} → Result A → Do A
+checked (got x) = give x
+checked (refuse why) = no_row (join (bytes "Regex: ") (bytes why))
+
+abbrev pub snapshot : Text → ℕ → List Cell
+snapshot text opts = [ some (sym text), some (bits K.UInt32 opts) ]
+
+abbrev pub pattern : Ref → Do Pattern
+pattern r = do
+  cs ← read_cells r 0 2
+  elim cs [
+      some (sym text) ∷ some (bits t opts) ∷ [] ↦ checked (compile text opts)
+    | _ ↦ not_yet "Regex code pointer"
+    ]
+
+-- A Unicode search counts scalars. PCRE's caller counts bytes, even in
+-- Unicode mode. A start past the buffer or in a continuation is a stop.
+abbrev pub start_at : Text → ℕ → Option ℕ
+start_at xs zero = some 0
+start_at [] (suc n) = none
+start_at (c ∷ cs) (suc n) = elim (ltb (suc n) (width c)) [
+    true ↦ none
+  | false ↦ elim (start_at cs (suc n - width c)) [ none ↦ none | some i ↦ some (suc i) ]
+  ]
+
+abbrev pub byte_at : Text → ℕ → ℕ
+byte_at [] n = 0
+byte_at (c ∷ cs) zero = 0
+byte_at (c ∷ cs) (suc n) = width c + byte_at cs n
+
+abbrev pub unset : ℕ
+unset = 2 ^ 64 - 1
+
+abbrev pub spans : (ℕ → ℕ) → Caps → Text
+spans pos [] = []
+spans pos (none ∷ cs) = unset ∷ unset ∷ spans pos cs
+spans pos (some p ∷ cs) = pos p.0 ∷ pos p.1 ∷ spans pos cs
+
+-- One more than the last participating capture, counting group zero.
+abbrev pub count : Caps → ℕ → ℕ → ℕ
+count [] i last = last
+count (none ∷ cs) i last = count cs (suc i) last
+count (some p ∷ cs) i last = count cs (suc i) (suc i)
+
+abbrev pub vector : (ℕ → ℕ) → Found → Result (ℕ × Text)
+vector pos no_match = got (2 ^ 32 - 1, [])
+vector pos out_of_steps = refuse "search step limit"
+vector pos string_index_error = refuse "unexpected substring error in raw search"
+vector pos (found a b cs) = got (count cs 1 1, pos a ∷ pos b ∷ spans pos cs)
+
+-- Julia gives PCRE2 a stack of 1 MiB (Base.PCRE), and a search that needs more of it throws. What a search needs isn't defined. So one that may need
+-- as much stops here. A move saves some words, and at most three more for each group, as in a loop around a lookahead. The stack is empty again at
+-- each start. Measured with 34 patterns in rc2, the first search that throws makes at least STACK / a_move moves from one start.
+abbrev pub STACK : ℕ
+STACK = 2 ^ 20
+
+abbrev pub a_move : ℕ → ℕ  -- in bytes
+a_move groups = 64 + 32 * groups
+
+-- `search_at` with this limit: how many moves are left for the whole search, and for this start. The next move waits until it's needed.
+abbrev pub drive : ℕ → Bool → Text → Node → Caps → ℕ → ℕ → Move → Found
+drive most byte xs tree initial = elim [
+    zero ↦ λ left m. elim m [ done r ↦ r | continue_at b k ↦ out_of_steps ]
+  | suc (n → more) ↦ λ left m. elim m [
+      done r ↦ r
+    | continue_at b k ↦ elim left [
+        zero ↦ out_of_steps
+      | suc l ↦ let after = advance byte xs tree initial b k in
+          more (elim after [ done r ↦ l | continue_at c q ↦ cond (eqb b c) l most ]) after
+      ]
+    ]
+  ]
+
+unchanged : (r : Found) → Stable r r
+unchanged out_of_steps = tt
+unchanged r = refl
+
+drive_stable : (n most left : ℕ) (byte : Bool) (xs : Text) (tree : Node) (initial : Caps) (m : Move) →
+    Stable (drive most byte xs tree initial n left m) (go n byte xs tree initial m)
+drive_stable zero most left byte xs tree initial (done r) = unchanged r
+drive_stable zero most left byte xs tree initial (continue_at b k) = tt
+drive_stable (suc n) most left byte xs tree initial (done r) = unchanged r
+drive_stable (suc n) most zero byte xs tree initial (continue_at b k) = tt
+drive_stable (suc n) most (suc l) byte xs tree initial (continue_at b k) =
+    let after = advance byte xs tree initial b k in
+    drive_stable n most (elim after [ done r ↦ l | continue_at c q ↦ cond (eqb b c) l most ]) byte xs tree initial after
+
+abbrev pub raw : ℕ → Pattern → Text → ℕ → Found
+raw n p xs i = let caps = no_caps p.groups in let most = STACK / a_move p.groups in
+  drive most p.byte xs p.tree caps n most (continue_at i (run [ next p.tree ] i caps stop))
+
+-- An answer within the limit is that of the matcher alone.
+pub raw_stable : (n : ℕ) (p : Pattern) (xs : Text) (i : ℕ) →
+    Stable (raw n p xs i) (search_at n p.byte p.tree p.groups xs i)
+raw_stable n p xs i = let most = STACK / a_move p.groups in
+  drive_stable n most most p.byte xs p.tree (no_caps p.groups) (continue_at i (run [ next p.tree ] i (no_caps p.groups) stop))
+
+abbrev pub search : Pattern → Text → ℕ → ℕ → Result (ℕ × Text)
+search p text offset opts =
+  elim (eqb opts (cond p.byte 0 1073741824)) [
+      false ↦ refuse "match options"
+    | true ↦ elim (decode p.byte text) [
+        refuse why ↦ refuse why
+      | got xs ↦ elim (cond p.byte (cond (leb offset (len xs)) (some offset) none) (start_at xs offset)) [
+          none ↦ refuse "start outside subject or inside a UTF-8 character"
+        | some i ↦ vector (λ j. cond p.byte j (byte_at xs j))
+            (raw 1000000 p xs i)
+        ]
+      ]
+    ]
+
+-- Keep a match-data handle distinct from the address of its UInt64 vector.
+abbrev pub make_data : Ty → ℕ → Do Val
+make_data t n = do
+  r ← new (memory_of K.UInt64) (16 * n) (all_of (2 * n) (some (bits K.UInt64 unset)))
+  h ← new bottom 0 [ some (ptr (pointer_to K.UInt64) (inside r) 0) ]
+  give (ptr t (inside h) 0)
+
+abbrev pub output : Ref → Do Ref
+output h = do
+  cs ← read_cells h 0 1
+  elim cs [
+      some (ptr t (inside r) zero) ∷ [] ↦ give r
+    | _ ↦ not_yet "Regex match data"
+    ]
+
+-- pcre2_substring_number_from_name returns PCRE2_ERROR_NOSUBSTRING
+-- for an absent name. Names are ASCII and unique in this grammar.
+abbrev pub number : Names → Text → ℕ
+number [] name = 2 ^ 32 - 49
+number (p ∷ ps) name = cond (same name p.0) p.1 (number ps name)
+
+abbrev pub entry_size : Names → ℕ
+entry_size [] = 0
+entry_size (p ∷ ps) = max (len p.0 + 3) (entry_size ps)
+
+abbrev pub before : Text → Text → Bool
+before [] ys = true
+before (x ∷ xs) [] = false
+before (x ∷ xs) (y ∷ ys) = cond (eqb x y) (before xs ys) (ltb x y)
+
+abbrev pub insert : Text × ℕ → Names → Names
+insert p [] = p ∷ []
+insert p (q ∷ qs) = cond (before p.0 q.0) (p ∷ q ∷ qs) (q ∷ insert p qs)
+
+abbrev pub sorted : Names → Names
+sorted [] = []
+sorted (p ∷ ps) = insert p (sorted ps)
+
+-- The table is ordered by name. Each entry starts with a big-endian
+-- capture number and ends with at least one zero byte.
+abbrev pub entries : ℕ → Names → Text
+entries size [] = []
+entries size (p ∷ ps) = p.1 / 256 ∷ p.1 % 256 ∷
+  join p.0 (join (all_of (size - 2 - len p.0) 0) (entries size ps))
+
+abbrev pub info : Pattern → ℕ → Place → ℕ → Do Val
+info p what dest o =
+  let ns = p.names in
+  let size = entry_size ns in
+  elim (eqb what 19) [
+      true ↦ do
+        let table = entries size (sorted ns)
+        r ← new (memory_of K.UInt8) (len table) (letter_cells table)
+        D ← definitions
+        let u = pointer_to K.UInt8
+        write_word D u dest o (ptr u (inside r) 0) (not_yet "Regex name table destination")
+    | false ↦ elim (eqb what 4 || eqb what 17 || eqb what 18) [
+        true ↦ poke dest o 4 (cond (eqb what 4) p.groups (cond (eqb what 17) (len ns) size))
+      | false ↦ not_yet "Regex pattern info request"
+      ]
+    ]
+
+abbrev pub CText : Type 0
+CText = Place → ℕ → Do Text
+abbrev pub Buffer : Type 0
+Buffer = Place → ℕ → ℕ → Do Text
+
+-- The two accessors are Runtime.text_at and Runtime.bytes_at. Only names
+-- are C strings. A NUL in a pattern or subject is part of the data.
+abbrev pub pcre : CText → Buffer → Foreign → Ty → List Val → Do Val
+pcre z buf N.pcre2_compile_8 t (ptr u p o ∷ bits v n ∷ bits w opts ∷ _ ∷ _ ∷ ptr a nowhere zero ∷ []) = do
+  text ← buf p o n
+  parsed ← checked (compile text opts)
+  r ← new bottom 0 (snapshot text opts)
+  give (ptr t (inside r) 0)
+pcre z buf N.pcre2_jit_compile_8 t (ptr u (inside r) zero ∷ bits v mode ∷ []) =
+  cond (eqb mode 1) (give (bits t 0)) (not_yet "Regex JIT options")
+pcre z buf N.pcre2_match_data_create_from_pattern_8 t (ptr u (inside r) zero ∷ ptr v nowhere zero ∷ []) = do
+  p ← pattern r
+  make_data t (suc p.groups)
+pcre z buf N.pcre2_match_8 t (ptr u (inside r) zero ∷ ptr v s o ∷ bits w n ∷ bits a i ∷ bits b opts ∷ ptr c (inside h) zero ∷ _ ∷ []) = do
+  p ← pattern r
+  text ← buf s o n
+  result ← checked (search p text i opts)
+  q ← output h
+  size ← elements q
+  elim (eqb size (2 * suc p.groups)) [
+      false ↦ not_yet "Regex match data of another size"
+    | true ↦ do
+        write_cells q 0 (each (λ x. some (bits K.UInt64 x)) result.1)
+        give (bits t result.0)
+    ]
+pcre z buf N.pcre2_get_ovector_count_8 t (ptr u (inside h) zero ∷ []) = do
+  q ← output h
+  size ← elements q
+  give (bits t (size / 2))
+pcre z buf N.pcre2_get_ovector_pointer_8 t (ptr u (inside h) zero ∷ []) = do
+  q ← output h
+  give (ptr t (inside q) 0)
+pcre z buf N.pcre2_match_data_free_8 t (_ ∷ []) = give unit
+pcre z buf (N.other x) t (ptr u (inside r) zero ∷ ptr v s o ∷ []) =
+  cond (same x (bytes "pcre2_substring_number_from_name_8")) (do
+    p ← pattern r
+    name ← z s o
+    give (bits t (number p.names name))) (no_row x)
+pcre z buf (N.other x) t (ptr u (inside r) zero ∷ bits v what ∷ ptr w dest o ∷ []) =
+  cond (same x (bytes "pcre2_pattern_info_8")) (do
+    p ← pattern r
+    info p what dest o
+    give (bits t 0)) (no_row x)
+pcre z buf (N.other x) t (_ ∷ []) =
+  cond (same x (bytes "pcre2_code_free_8")) (give unit) (no_row x)
+pcre z buf f t vs = no_row (name_of f)

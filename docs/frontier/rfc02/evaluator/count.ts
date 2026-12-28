@@ -81,6 +81,7 @@ process.on("exit", () => {
 });
 for (const d of [project + "/src", cache, answers]) mkdirSync(d, { recursive: true });
 for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => process.exit(130));
+process.umask(0o022);  // new files are rw-r--r--, as julia.Host says
 const begin = performance.now(), seconds = () => Math.round((performance.now() - begin) / 1000);
 
 // ---- The definition: a copy, so that it may be edited meanwhile

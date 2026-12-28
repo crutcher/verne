@@ -75,7 +75,7 @@ export const bind=(t:T)=>Array.isArray(t)&&t[1]==":"
 export type Field = {key:string,ty:T}
 export type Ctor = {key:string,ty:T,fields:T[],owner:string}
 export const records=new Map<string,Field[]>(), data=new Map<string,Ctor[]>(), ctors=new Map<string,Ctor>()
-export const generic=new Set([list,option,j("Verbs.Do"),j("Verbs.Got")])
+export const generic=new Set([list,option,j("Verbs.Do"),j("Verbs.Got"),j("RegexTokens.Result")])
 export const sig=new Map<string,string>(),raw=new Map<string,string>()
 let recordKey=""
 for(const line of readFileSync(process.env.EVAL_WORK+"/roots","utf8").split("\n")){

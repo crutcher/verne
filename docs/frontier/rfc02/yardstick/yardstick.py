@@ -19,6 +19,7 @@ did, and `table`, which reads what the definition wrote off the checker's answer
 import json, math, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
+os.umask(0o022)     # new files are rw-r--r--, as julia.Host says
 HERE = pathlib.Path(__file__).resolve().parent
 D = pathlib.Path(os.environ.get("DEFINITION", HERE.parent / "definition"))
 sys.path.insert(0, str(HERE.parent / "definition" / "tools"))
@@ -110,10 +111,10 @@ def rc1(name="rc1"):
 # ---- Images
 
 def runner_of(i, s):         # the module that runs the program of this image, and which of the image's three lists it's in
-    from running import RUNNER, listed
+    from running import RUNNER, listed, lowerings
     as_term, terms = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])", []
     now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
-    runner = RUNNER % dict(name=i, moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
+    runner = RUNNER % dict(name=i, lowerings=lowerings(i + "Image", s), moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
     for part, f in (("calls", "right"), ("throws", "thrown"), ("leavers", "left")):
         if listed(s, part)[0]: terms.append(part); runner += f"\nabbrev pub answer : Report\nanswer = report {f} (nth {part} 0)\n"
     assert len(terms) == 1, (i, terms)
@@ -409,7 +410,7 @@ stands d (fr ∷ fs) = (d, fr.called, some (L.at1 fr.body.code fr.pc), frames 8 
 
 abbrev at_end : {{A : Type 0}} → Option (Val × A × List ℕ × List ℕ) → Place
 at_end none = (S.statement, [], none, [])
-at_end (some (f, v, out, err)) = let (n, o, e, s) = play {MOVES} 0 [] [] (booted image f []) in elim (L.nth s.threads 0) [
+at_end (some (f, v, out, err)) = let (n, o, e, s) = play {MOVES} 0 [] [] (booted image f []) (host_of f) in elim (L.nth s.threads 0) [
     none ↦ (S.statement, [], none, []) | some th ↦ elim (P.get th.runs s.tasks) [ none ↦ (S.statement, [], none, []) | some t ↦ stands t.doing t.stack ] ]
 
 abbrev pub place : Place

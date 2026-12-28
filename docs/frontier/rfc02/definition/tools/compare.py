@@ -17,8 +17,9 @@ takes 20 GB and 6 to 9 minutes on an idle machine. PATIENCE is how many steps a 
 import hashlib, json, os, pathlib, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from running import RUNNER, listed, readable
+from running import RUNNER, listed, lowerings, readable
 
+os.umask(0o022)     # new files are rw-r--r--, as julia.Host says
 HERE = pathlib.Path(__file__).resolve().parent
 D = HERE.parent
 SRC = pathlib.Path(os.environ.get("DEFINITION", D)) / "src"
@@ -91,7 +92,7 @@ def one_part(p):
     as_term = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])"
     now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
     s = image.read_text(); terms = []
-    runner = RUNNER % dict(name=name, moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
+    runner = RUNNER % dict(name=name, lowerings=lowerings(name + "Image", s), moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
     notes = {}
     for part, f in (("calls", "right"), ("throws", "thrown"), ("leavers", "left")):
         k, notes[part] = listed(s, part)

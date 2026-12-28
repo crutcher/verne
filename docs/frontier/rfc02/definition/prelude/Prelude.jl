@@ -498,7 +498,12 @@ function filled(T, n, x)
 end
 
 function lower(mod, lambda, world, warn, loc)
-    lambda isa Expr && lambda.head === :lambda && item(item(lambda.args, 1), 1) === SELF || ccall(:verne_no_lowerer, Union{}, ())
+    if !(lambda isa Expr && lambda.head === :lambda && item(item(lambda.args, 1), 1) === SELF)
+        edition = ccall(:jl_get_module_edition, UInt32, (Any,), mod)
+        reply = ccall(:verne_lower, Any, (Any, Any, UInt, Cint, Any, UInt32), mod, lambda, world, warn, loc, edition)
+        # The caller takes the first result only. It writes `isva` and `edges` into the code, so that has to be new.
+        return svec(code_info(reply[3], reply[4], reply[5], loc.file))
+    end
     args, body = item(lambda.args, 1), item(lambda.args, 2).args
     new = item(item(body, length(body)).args, 1).args       # of the last statement, `return new(T, ...)`
     self, code = SlotNumber(1), svec()

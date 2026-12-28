@@ -156,12 +156,12 @@ export function primitives():Primitive[] {
   const methods:Record<string,string[]> = {
     Bits:["two","test","one","convert","lossy","quotient","checked_quotient","shift"],
     Floats:["one_float","two_floats","test_floats","three_floats","convert_floats"],
-    Calls:["builtin","foreign","run_intrinsic"], Runtime:["runtime"],
+    Calls:["builtin","foreign","run_intrinsic"], Runtime:["runtime"], PCRE:["pcre"],
     Outside:["outside"], Intrinsics:["intrinsic"], Memory:["peek"],
   }
   const handlers=new Map<string,Row[]>()
   for(const [mod,fns] of Object.entries(methods)) for(const fn of fns) for(const r of rows(mod,fn)) {
-    const key=r.lhs.split(" ")[fn==="peek"?2:1]?.replace(/^N\./,"").replace(/\)$/,"")
+    const key=r.lhs.split(" ")[fn==="pcre"?3:fn==="peek"?2:1]?.replace(/^N\./,"").replace(/\)$/,"")
     if(!key || key==="_") continue
     if (!handlers.has(key)) handlers.set(key,[])
     handlers.get(key)!.push(r)

@@ -1,0 +1,188 @@
+-- Pattern and subject have the same units. Julia's flag a switches both
+-- from Unicode scalars to bytes. Only the source of the pattern is lexed.
+from Prim.Native.Char use code
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌
+from Prim.Native.String use String, [] as []ˢ, ◌∷◌ as ◌∷ˢ◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+from julia.RegexClasses use Piece, ascii_space, ascii_word, between, interval, shorthand
+from julia.RegexMachine use Node, any, bol, boundary, charset, eol, text_end, text_end_nl, text_start, unit
+
+abbrev pub Units : Type 0
+Units = List ℕ
+
+abbrev pub scalars : String → Units
+scalars []ˢ = []
+scalars (c ∷ˢ s) = code c ∷ scalars s
+
+abbrev pub units : Bool → String → Units
+units true s = bytes s
+units false s = scalars s
+
+pub data Result (A : Type 0) : Type 0 where
+  got : A → Result A
+  refuse : String → Result A
+
+infixl 20 ◌>>=◌
+abbrev pub ◌>>=◌ : {A B : Type 0} → Result A → (A → Result B) → Result B
+got a >>= k = k a
+refuse reason >>= k = refuse reason
+
+abbrev pub peek : Units → ℕ → Bool
+peek [] c = false
+peek (x ∷ xs) c = eqb x c
+
+abbrev pub tail : Units → Units
+tail [] = []
+tail (x ∷ xs) = xs
+
+pub record Flags : Type 0 where
+  pub byte : Bool
+  pub fold : Bool
+  pub multi : Bool
+  pub dotall : Bool
+  pub extended : Bool
+
+abbrev pub plain : Flags
+plain = record { byte = false; fold = false; multi = false; dotall = false; extended = false }
+
+abbrev pub option : Flags → ℕ → Bool → Result Flags
+option f c on =
+    cond (eqb c b'i') (got (record f { fold = on }))
+    (cond (eqb c b's') (got (record f { dotall = on }))
+    (cond (eqb c b'm') (got (record f { multi = on }))
+    (cond (eqb c b'x') (got (record f { extended = on })) (refuse "unsupported option"))))
+
+abbrev pub flags : Flags → Units → Result Flags
+flags f [] = got f
+flags f (c ∷ cs) =
+    elim (eqb c b'a')
+      [ true ↦ flags (record f { byte = true }) cs
+      | false ↦ option f c true >>= λ g. flags g cs ]
+
+-- In extended mode # comments run to LF. Skip only between tokens.
+abbrev pub layout : Bool → Bool → Units → Units
+layout byte comment [] = []
+layout byte comment (c ∷ cs) =
+    elim (comment || eqb c b'#')
+      [ true ↦ layout byte (not (eqb c 10)) cs
+      | false ↦ elim (ascii_space c || eqb c 133 || (not byte && (eqb c 0x200e ||
+                      eqb c 0x200f || eqb c 0x2028 || eqb c 0x2029)))
+          [ true ↦ layout byte false cs | false ↦ c ∷ cs ] ]
+
+abbrev pub skip : Flags → Units → Units
+skip f xs = elim (f.extended) [ true ↦ layout f.byte false xs | false ↦ xs ]
+
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit c = cond (between 48 c 57) (c - 48)
+    (cond (between 65 c 70) (c - 55) (cond (between 97 c 102) (c - 87) 16))
+
+abbrev pub hex : ℕ → Units → ℕ → Option (ℕ × Units)
+hex zero xs n = some (n, xs)
+hex (suc k) [] n = none
+hex (suc k) (c ∷ cs) n =
+    let d = hex_digit c in
+    elim (ltb d 16) [ true ↦ hex k cs (n * 16 + d) | false ↦ none ]
+
+abbrev pub one : ℕ → Units → Result (Piece × Units)
+one c xs = got (interval c c, xs)
+
+-- ALT_BSUX takes exactly two or four hex digits. Without them x or u
+-- is literal, and the following characters still have their usual syntax.
+abbrev pub hexadecimal : Flags → ℕ → Units → Result (Piece × Units)
+hexadecimal f c xs =
+    elim (hex (cond (eqb c b'x') 2 4) xs 0)
+      [ none ↦ one c xs
+      | some p ↦ elim ((f.byte && ltb 255 p.0) || between 0xd800 p.0 0xdfff)
+          [ true ↦ refuse "escape outside the character domain" | false ↦ one p.0 p.1 ] ]
+
+abbrev pub escape : Flags → ℕ → Units → Result (Piece × Units)
+escape f c xs =
+    elim (eqb c b'd' || eqb c b'D' || eqb c b's' || eqb c b'S' || eqb c b'w' || eqb c b'W')
+      [ true ↦ got (shorthand c, xs)
+      | false ↦ elim (eqb c b'x' || eqb c b'u')
+          [ true ↦ hexadecimal f c xs
+          | false ↦
+              cond (eqb c b'n') (one 10 xs)
+              (cond (eqb c b't') (one 9 xs)
+              (cond (eqb c b'r') (one 13 xs)
+              (cond (eqb c b'b') (one 8 xs)
+              (cond (eqb c b'f') (one 12 xs)
+              (cond (eqb c b'e') (one 27 xs)
+              (cond (eqb c b'a') (one 7 xs)
+              (cond (eqb c b'0') (elim xs
+                [ [] ↦ one 0 [] | h ∷ t ↦ cond (between 48 h 57) (refuse "octal escape") (one 0 (h ∷ t)) ])
+              (cond (ascii_word c && not (eqb c b'_')) (refuse "unsupported escape or backreference") (one c xs))))))))) ] ]
+
+abbrev pub first_piece : Flags → Units → Result (Piece × Units)
+first_piece f [] = refuse "missing class item"
+first_piece f (c ∷ cs) =
+    elim (eqb c b'\\')
+      [ true ↦ elim cs [ [] ↦ refuse "trailing escape" | h ∷ t ↦ escape f h t ]
+      | false ↦ elim (eqb c b'[' && (peek cs b':' || peek cs b'.' || peek cs b'='))
+          [ true ↦ refuse "POSIX class syntax" | false ↦ one c cs ] ]
+
+abbrev pub merge : Piece → Piece → Units → Result (Piece × Units)
+merge (interval a x) (interval b y) xs =
+    cond (leb a b) (got (interval a b, xs)) (refuse "reversed class range")
+merge p q xs = refuse "class escape as range endpoint"
+
+abbrev pub piece : Flags → Units → Result (Piece × Units)
+piece f xs =
+    first_piece f xs >>= λ p.
+    elim (peek p.1 b'-' && not (peek (tail p.1) b']'))
+      [ false ↦ got p
+      | true ↦ first_piece f (tail p.1) >>= λ q. merge p.0 q.0 q.1 ]
+
+-- A leading ] is literal. The order within a union is immaterial.
+abbrev pub bracket : ℕ → Flags → Bool → Bool → List Piece → Units → Result (Node × Units)
+bracket zero f neg initial acc xs = refuse "unclosed character class"
+bracket (suc k) f neg initial acc [] = refuse "unclosed character class"
+bracket (suc k) f neg initial acc (c ∷ cs) =
+    elim (not initial && eqb c b']')
+      [ true ↦ got (charset neg f.fold acc, cs)
+      | false ↦ piece f (c ∷ cs) >>= λ p. bracket k f neg false (p.0 ∷ acc) p.1 ]
+
+abbrev pub literal : Flags → ℕ → Node
+literal f c = cond f.fold (charset false true [ interval c c ]) (unit c)
+
+abbrev pub escaped : Flags → Units → Result (Node × Units)
+escaped f [] = refuse "trailing escape"
+escaped f (c ∷ cs) =
+    cond (eqb c b'b' || eqb c b'B') (got (boundary (eqb c b'B'), cs))
+    (cond (eqb c b'A') (got (text_start, cs))
+    (cond (eqb c b'Z') (got (text_end_nl, cs))
+    (cond (eqb c b'z') (got (text_end, cs))
+      (escape f c cs >>= λ p. got (charset false f.fold [ p.0 ], p.1)))))
+
+-- At the outer opening bracket PCRE also recognizes [:name:], [.x.]
+-- and [=x=]. Those are errors, even without a second opening bracket.
+abbrev pub paired : ℕ → Bool → Units → Bool
+paired marker escaped_char [] = false
+paired marker escaped_char (c ∷ cs) =
+    elim (eqb c marker && peek cs b']')
+      [ true ↦ true
+      | false ↦ elim (not escaped_char && eqb c b']')
+          [ true ↦ false | false ↦ paired marker (not escaped_char && eqb c b'\\') cs ] ]
+
+abbrev pub posix : Units → Bool
+posix [] = false
+posix (c ∷ cs) =
+    elim (eqb c b':' || eqb c b'.' || eqb c b'=')
+      [ true ↦ paired c false cs | false ↦ false ]
+
+-- A single item outside a group. Delimiters and repeats belong to the parser.
+abbrev pub atom : Flags → ℕ → Units → Result (Node × Units)
+atom f c cs =
+    elim (eqb c b'[')
+      [ true ↦ elim (posix cs)
+          [ true ↦ refuse "POSIX class syntax"
+          | false ↦ let neg = peek cs b'^' in bracket (length cs) f neg true [] (cond neg (tail cs) cs) ]
+      | false ↦ elim (eqb c b'\\')
+          [ true ↦ escaped f cs
+          | false ↦ got (cond (eqb c b'.') (any f.dotall)
+              (cond (eqb c b'^') (bol f.multi) (cond (eqb c b'$') (eol f.multi) (literal f c))), cs) ] ]
