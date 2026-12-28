@@ -4,7 +4,7 @@ What `dispatch` claims, and how each claim stands (#369; the format is `tools/ty
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
-| `dispatch.code` | `dispatch`, `live`, `verdict`, `applicable`, `static_params`, `static_slots`, `beats3` and `beats`, and the cache's `new_cache`, `probe`, `remember` and `dispatch_cached`, are their specs (`specs/Lib.antt`), in a well-formed store of at most `2^32` nodes | proved: `dispatch` | `types.fast-sub`, `types.specific` |
+| `dispatch.code` | `dispatch`, `covers`, `live`, `verdict`, `applicable`, `static_params`, `static_slots`, `beats3` and `beats`, and the cache's `new_cache`, `probe`, `remember` and `dispatch_cached`, are their specs (`specs/Lib.antt`), in a well-formed store of at most `2^32` nodes | proved: `dispatch` | `types.fast-sub`, `types.specific` |
 | `dispatch.runs` | the entry `dispatch` runs is applicable, and beats every other applicable entry | proved: `dispatch-runs` | `dispatch.code` |
 | `dispatch.none` | when `dispatch` finds no method, no entry is applicable | proved: `dispatch-none` | `dispatch.code` |
 | `dispatch.ambiguous` | when `dispatch` reports an ambiguity, the entries it gives are the applicable ones, there is one at least, and none of them beats every other | proved: `dispatch-ambiguous` | `dispatch.code` |

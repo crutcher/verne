@@ -182,7 +182,7 @@ each `latestworld`) is the whole of world age.
 ```antt
 -- An entry born after world `w` changes no dispatch in `w`.
 pub world-frame : (store : List Node) (ds : List Decl) (table : List Entry) (e : Entry) (w ct : ℕ)
-    → w < Entry.min e
+    → w < first_of e
     → dispatch store ds (table ++ e ∷ []) w ct ≡ dispatch store ds table w ct
 ```
 

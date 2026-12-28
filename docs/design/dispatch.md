@@ -265,7 +265,8 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 
 ### The method table and dispatch
 
-- **A table entry** is `{sig, method, min, max}`, as `world-age.md` describes.
+- **A table entry** is `{sig, method, live}`, `live` a `Range` `{first, last}` (#2874; `min` and `max` in
+  `world-age.md`).
 - **Between entries,** `beats e f` is `more_specific e.sig f.sig`, or type-equal signatures where
   `e.min > f.min` (the redefinition tie-break).
 - **`dispatch table w ct`** filters the entries live in `w` with `is_sub ct e.sig`. It returns the
