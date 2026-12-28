@@ -68,9 +68,10 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Both evaluators** (#921, #1566): every program runs by the recursion and by the machine
   (`cli::interpret_deep(root, …)`), which must give the same text, byte for byte, before it is held
-  against Julia's; a difference prints both. `both_evaluators_agree_on_every_program` (checker
-  `Roots`) holds the two to each other on every program of `run`, `syntax_errors`, `reports` and
-  `unsupported`, Julia aside, so a program known to differ from Julia isn't let off.
+  against Julia's; a difference prints both. `both_evaluators_agree_on_every_run_program`,
+  `_syntax_error`, `_report` and `_refusal` (checker `Roots`) hold the two to each other on every program
+  of `run`, `syntax_errors`, `reports` and `unsupported`, Julia aside, so a program known to differ from
+  Julia isn't let off; a test for each directory, each under the harness's 60 s for one test (#2988).
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
