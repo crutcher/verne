@@ -38,6 +38,12 @@ the evidence on #1340; a small, bounded experiment toward one needs only a state
 ([META_CYCLE.md](META_CYCLE.md), "Picking by kind"; the maintainer, 2026-12-25). A call that is the maintainer's
 goes to a `decision` issue, or is asked directly.
 
+**Milestones are the agents' to manage** (the maintainer, 2026-12-24: "Milestones are your artifacts
+to manage; you can close and re-shuffle them."). When a recheck finds a milestone or its epic with
+all its scope on `main`, close it with a comment naming the PRs. Split, merge or reorder milestones
+as the plan needs, and report the change in the plan step's #1340 comment rather than asking first.
+A change to what a milestone means, such as dropped scope or a new goal, is still a `decision`.
+
 ## What goes first
 
 The rules in this section order the queue. The maintainer gave each one on 2026-12-28, and the plan

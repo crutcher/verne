@@ -20,6 +20,11 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
 
 ## Corrections to the general skills
 
+- **Don't plant bugs** (the maintainer, 2026-12-24: "disable the 'plant an error' mechanic. Just,
+  remove that rule."). The general `rattle` skill says to break a body on purpose to see a proof
+  fail. In verne that rule is overridden: it cost a build per plant. The build, the tests, the
+  difftests and presubmit are the checks, so don't list plants under "Checked:". `plant.ts` stays as
+  an optional tool, and the READMEs' records of past plants stay.
 - **Enum variants are bare in clauses:** `types.Below`, even when the enum is inside a module (its
   type is then `compare-Side`, but the variant is still `types.Below`).
 - **`from` and `mod` lines go in a file's header**, above every declaration. In `proofs/Lib.antt` the

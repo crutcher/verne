@@ -17,8 +17,8 @@ The other process pages:
 |---|---|---|---|
 | **The maintainer** (crutcher) | Sets direction, answers `decision` issues, hands work off, and redirects agents at any time | Anything | Anything |
 | **Contributors** (other people, such as napes) | Open issues, RFCs and pull requests, and hand their own work off | Claimable binds agents, not people | Their own work, as the maintainer allows |
-| **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them, and runs `schedule.py sync --apply` at plan steps | Items for its pool | Its own and its agents' PRs, and PRs in Handoff |
-| **Agent sessions** (up to 12, one per pool worktree on the maintainer's machine) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
+| **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them, and runs `schedule.py sync --apply` at plan steps. It writes no feature or meta code itself: development runs in agents, so the maintainer's review and redirects don't stall it (the maintainer, 2026-12-24) | Items for its pool | Its own and its agents' PRs, and PRs in Handoff |
+| **Agent sessions** (one per pool worktree on the maintainer's machine; at most 4 feature agents at once since 2026-12-27, besides the two merge lanes) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
 | **Remote agents** (the maintainer's agents on other machines: cloud sessions, another workstation) | The same as agent sessions, started without the coordinator: they pick from the queue, claim, build under [TOOLCHAIN.md's portable profile](docs/TOOLCHAIN.md#portable-profile), hand off, and watch their issue for redirects | Ready items labelled `claim:any` or `claim:maintainer` (the default), never `claim:local`, and only those `tools/shell/doctor.sh` allows | Nothing |
 | **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, through claim comments alone: they have no access to the project's fields | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
 
@@ -26,8 +26,24 @@ Who may claim an item is its **Claimable** value, a `claim:*` label mirrored by 
 ([PLANNING.md](docs/PLANNING.md#claiming)). An agent off this machine starts at
 [docs/AGENT_START.md](docs/AGENT_START.md).
 
-The coordinator's agents work in a fixed pool of up to 12 worktrees under `.claude/worktrees/`,
-which are reused, not re-created, so their Bazel and kache state stays warm. A worktree that is
+The coordinator's agents work in a fixed pool of worktrees under `.claude/worktrees/`, which are
+reused, not re-created, so their Bazel and kache state stays warm (the maintainer, 2026-12-24:
+"recreating a worktree means recreating the bazel and kache links; it's better to reuse worktrees
+than make/drop/re-make them").
+- **At most 4 feature agents at once** (the maintainer, 2026-12-27: "incrementally (not refilling a
+  lane as they empty) pull the workers down to 4 work trees. We're seeing too much churn from the
+  rework impact and the parallelism is costing us too much at this point"). The two merge lanes
+  don't count. A slot isn't refilled while 4 feature agents run, and running agents aren't stopped
+  to get there. Why: with 12 in flight, stacks overlapped on shared files (README rows, generated
+  keys, eval_ir), so every batch forced rebases, ports and dropped PRs.
+- **Starting an agent:** it gets no isolated worktree of its own. Its brief names a free pool
+  worktree, and it checks there that `git status` is clean, then starts its branch with
+  `git switch -c crutcher/<ref>/<name> BASE`. The coordinator's live list records which worktree each
+  running agent holds ([META_CYCLE.md](docs/META_CYCLE.md#concurrency)).
+- **Before resuming a finished agent,** check that its old worktree hasn't been given to another
+  agent, and if it has, name a free one in the message. On 2026-12-25, an agent resumed in a
+  worktree that another agent then held mixed the two trees, and the builds in that window were
+  invalid. A worktree that is
 dropped is dropped with `tools/shell/drop_worktree.sh PATH`, which expunges its Bazel output base
 (14–40 GB) first; a bare `git worktree remove` leaves the base behind (#3245). The coordinator runs
 `tools/typescript/src/bazel_bases.ts` daily: orphan bases removed, bases idle for 3 days cleaned.
@@ -130,6 +146,22 @@ The coordinator then integrates them like any handed-off work: the full presubmi
 stack, `mergeable`, and the merge in order. A session that dies after step 3 loses nothing; one
 that dies before it leaves its branch, which the next triage finds by its claim comment.
 
+**The duty of care for external PRs** (the maintainer, 2026-12-24: "We have a higher duty of care
+when reading external PRs, and determining their impact on the system and our plans; don't assume
+that they fit well, or haven't been subsumed by later work"). A clean rebase and passing checks
+don't show that a PR still belongs: it was written against an older `main` and older plans (#1061
+was replaced by #764's design, and its refusal guard hid the live bug #1422). Before rebasing or
+merging another author's PR, read its whole diff and assess:
+- what it changes, and every claim it makes: contracts, axioms or `unproved`, gates, tools;
+- whether `main` or work in flight already does all or part of it, in another form;
+- whether it fits the current design: the ADRs, docs/design, the RFCs, and the TypeScript tooling
+  direction (#829);
+- libraries or lemmas it duplicates;
+- its effect on the queue and the ranks.
+
+Write the assessment in a comment on the PR. Ask the maintainer about anything risky, obsolete or
+partly subsumed before integrating it.
+
 **For agents: triage, at each plan step.** `tools/python/schedule.py handoff` lists Handoff items with
 their stack, base branch, age and mergeability. For each stack, bottom layer first:
 
@@ -153,7 +185,19 @@ Each outcome gets a comment on the PR saying what was found and why.
   changing, it waits until that item merges, then rebases onto it.
 
 **Merging handed-off work in batches.** The coordinator's merge agent lands Handoff PRs 6 to 10
-layers at a time, with `tools/typescript/src/merge_queue.ts` (#1741). One branch of one's own ships
+layers at a time, with `tools/typescript/src/merge_queue.ts` (#1741). The merge lanes own the
+queue (the maintainer, 2026-12-25: "the merge coordinator agent should assemble stacks, and verify
+them via local presubmit on the head. once it sends them up, it should investigate why they don't
+become ready, which might be merge errors as well as CI issues, and auto-repair them. the merge
+coordinator agent should work to be more robust against this form of slippage"):
+- nobody else hand-merges in parallel with them;
+- a lane chases each PR until GitHub shows it merged, and repairs what blocks it: conflicts, CI
+  failures, drafts, wrong bases, unlinked stacks, stale branches. It never weakens a check to get
+  green;
+- hardening its own tooling is part of the role: the merge queue, its resolvers, and cheap prechecks
+  before the long presubmit. Why: batches kept slipping after a green presubmit, from resolver
+  residue, stacks GitHub refused to merge, and table conflicts between parallel PRs.
+ One branch of one's own ships
 with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or many of one's own.
 1. **Assemble** on a local branch from `origin/main`: `merge_queue.ts range --record PR...` gives
    each PR's own commits and holds each PR in the batch (the `in-batch` label, and a comment naming
