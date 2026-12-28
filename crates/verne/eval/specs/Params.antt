@@ -25,6 +25,8 @@ from Rattle.types.specs.Show use show_type
 from Rattle.types.specs.GStore use put_g
 use Rattle.types.specs.GStore as sg
 use Rattle.types.specs.GNodes as gn
+use Rattle.types.specs.Nodes as nd
+use Rattle.types.specs.Atoms as sa
 use Rattle.types.specs.GShow as sh
 use Rattle.types.specs.GSettle as sgs
 use Rattle.types.specs.GUnion as gu
@@ -788,6 +790,64 @@ open_struct k args ds = elim (step_value (g_handles args [] (Defs.g ds)).0) [
       (Defs.store ds, Defs.decls ds, (g_handles args [] (Defs.g ds)).1)) (with_g (g_handles args [] (Defs.g ds)).1 ds)
   | none ↦ (thrown (refused 3021), with_g (g_handles args [] (Defs.g ds)).1 ds) ]
 
+-- ---- A `UnionAll` value applied (#2474): `A{Int}` of `const A{T} = Tuple{T, T}`
+
+abbrev pub all_node : gstore-GNode → Option (ℕ × ℕ × ℕ)
+all_node (All x l u b) = some (l, u, b)
+all_node n = none
+
+-- The bounds and body of the `All` at `h`.
+abbrev pub all_parts : List gstore-GNode → ℕ → Option (ℕ × ℕ × ℕ)
+all_parts g h = elim (get_elem? g h) [ | some n ↦ all_node n | none ↦ none ]
+
+-- Whether bounds `l` and `u` are `Union{}` and `Any`.
+abbrev pub bounds_free : List Node → List gstore-GNode → ℕ → ℕ → Bool
+bounds_free st g l u = elim (gn.closed_id g l) [
+  | some a ↦ elim (gn.closed_id g u) [ | some b ↦ nd.is_bottom st a && nd.is_any st b | none ↦ false ]
+  | none ↦ false ]
+
+-- Whether the binder's value `x` is within its bounds `l` and `u`, as decided: free bounds, or `x` and
+-- both bounds closed and Stage A's `<:` both ways.
+abbrev pub bound_ok : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ → Bool
+bound_ok st dls g l u x = cond (bounds_free st g l u) true (elim (gn.closed_id g x) [
+  | some c ↦ elim (gn.closed_id g l) [
+      | some a ↦ elim (gn.closed_id g u) [ | some b ↦ sa.is_sub st dls a c && sa.is_sub st dls c b | none ↦ false ]
+      | none ↦ false ]
+  | none ↦ false ])
+
+-- Each handle of `xs` in turn the value of the outermost binder at `cur`, as `jl_instantiate_unionall`
+-- (`subst_g`); stops where there is no binder left, a value isn't decided within its bounds, or the
+-- substitution declines.
+abbrev pub inst_each : List (List ℕ × ℕ × ℕ) → List ℕ → ℕ → List Node × List Decl × List gstore-GNode → Step ⊤ ℕ × (List Node × List Decl × List gstore-GNode)
+inst_each tv [] cur s = (done cur, s)
+inst_each tv (x ∷ xs) cur s = elim (all_parts s.2 cur) [
+  | some p ↦ cond (bound_ok s.0 s.1 s.2 p.0 p.1 x)
+      (elim (step_value (sgs.subst_g FUEL HEAD_SUPERS tv x p.2 s).0) [
+        | some r ↦ inst_each tv xs r (sgs.subst_g FUEL HEAD_SUPERS tv x p.2 s).1
+        | none ↦ (stop tt, (sgs.subst_g FUEL HEAD_SUPERS tv x p.2 s).1) ])
+      (stop tt, s)
+  | none ↦ (stop tt, s) ]
+
+-- What the substitutions made, and the stores after: the value, with the cache emptied.
+abbrev pub all_made : Step ⊤ ℕ × (List Node × List Decl × List gstore-GNode) → Defs → Outcome × Defs
+all_made (r, (s, dls, g)) ds =
+  let ds1 : Defs = record { store = s; decls = dls; table = Defs.table ds; world = Defs.world ds; g = g; tvars = Defs.tvars ds;
+    names = Defs.names ds; wrappers = Defs.wrappers ds; base_world = Defs.base_world ds; base_decls = Defs.base_decls ds } in
+  elim (step_value r) [ | some h ↦ (open_value h ds1, ds1) | none ↦ (thrown (refused 3059), ds1) ]
+
+abbrev pub apply_all_at : ℕ → Step ⊤ (List ℕ) × List gstore-GNode → Defs → Outcome × Defs
+apply_all_at h (r, g) ds = elim (step_value r) [
+  | some xs ↦ all_made (inst_each (Defs.tvars ds) xs h (Defs.store ds, Defs.decls ds, g)) (with_g g ds)
+  | none ↦ (thrown (refused 3059), with_g g ds) ]
+
+-- `u{args…}` for an open `UnionAll` `u` at `h` that isn't a type name's wrapper: each argument in turn
+-- the outermost binder's value (`inst_each`); fewer arguments leave a `UnionAll`. Anything but a
+-- `UnionAll` isn't supported (rc2's error); nor are an argument that isn't a type, one that isn't
+-- decided within its bounds (rc2's `TypeError`), or more arguments than binders (rc2's "too many
+-- parameters").
+abbrev pub apply_all : ℕ → List Value → Defs → Outcome × Defs
+apply_all h args ds = cond (gn.is_all (Defs.g ds) h) (apply_all_at h (g_handles args [] (Defs.g ds)) ds) (thrown (refused 3020), ds)
+
 abbrev pub apply_param : ℕ → List Value → Defs → Outcome × Defs
 apply_param h args ds = cond (eqb h NAMED_HEAD)
   (cond (eqb (length args) 2) (apply_named (get_or args 0 nothing) (get_or args 1 nothing) ds)
@@ -800,7 +860,7 @@ apply_param h args ds = cond (eqb h NAMED_HEAD)
         | none ↦ open_struct k args ds ]
     | none ↦ elim (partial_names (Defs.g ds) h) [
         | some ns ↦ partial_apply ns args ds
-        | none ↦ (thrown (refused 3020), ds) ] ] ])
+        | none ↦ apply_all h args ds ] ] ])
 
 -- ---- `typeof` of an open type
 
