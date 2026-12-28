@@ -449,7 +449,7 @@ export const pct = (n: number, d: number) => (d ? `${pyFixed((100 * n) / d)}%` :
 export interface Sources {
   julia_ref?: string;
   packages?: Record<string, string>;
-  external?: Record<string, { sha: string; url: string; branch?: string }>;
+  external?: Record<string, Pin>;
   not_measured?: Record<string, string>;
 }
 
@@ -458,7 +458,7 @@ export function sourceOf(p: string, sources: Sources): string {
   const kind = sources.packages?.[p] ?? "in-tree";
   if (kind !== "external") return kind;
   const pin = sources.external?.[p];
-  if (!pin) throw new Error(`${p}: external, with no pin`);
+  if (!pin?.sha || pin.url === undefined) throw new Error(`${p}: external, with no pin`);
   const url = pin.url.endsWith(".git") ? pin.url.slice(0, -4) : pin.url;
   return `[\`${pin.sha.slice(0, 10)}\`](${url}/tree/${pin.sha})`;
 }

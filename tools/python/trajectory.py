@@ -17,7 +17,7 @@ tomorrow's, and the rest (`bands_by_day`).
         --tests docs/design/julia-tests-coverage.json
 
 `--coverage FILE` adds the coverage map (#2541): the inventory's per-file counts of the statements of
-Julia's `base/` and `stdlib/` that lower (`tools/python/inventory.py coverage` writes FILE), grouped
+Julia's `base/` and `stdlib/` that lower (`tools/typescript/src/inventory.ts coverage` writes FILE), grouped
 for the console's treemap, with the measurement's commit, date and Julia version.
 
 `--tests FILE` (with `--coverage`) sets Julia's own tests beside those counts (#2862): how the last

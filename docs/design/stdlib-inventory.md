@@ -52,7 +52,7 @@ callee, which is lifted.
   refused. The other 19 are as before: forms Base's probes didn't test, a supertype that is a
   curly or a module path (`struct S <: Broadcast.AbstractArrayStyle{1} end`, 4), a struct whose
   inner constructor is refused in its body (5), a `let` block that defines a global method (3), and
-  bodies whose refused part no detector names (7). They are listed by `inventory.py analyze
+  bodies whose refused part no detector names (7). They are listed by `inventory.ts analyze
   stdlib`; #2560 gives them detectors.
 
 ### The ten gaps that stop the most files
@@ -590,9 +590,9 @@ bazel build //crates/verne/lower/driver:lower_driver_unproved \
 # stdlib/'s in-tree packages from the checkout, the external ones fetched at their pins, the split,
 # then each statement lowered as Main's code (half an hour on a quiet machine, two hours under load),
 # under the memory gate
-python3 tools/python/inventory.py all stdlib
+bun tools/typescript/src/inventory.ts all stdlib
 # every table on this page, and the diagnostics
-python3 tools/python/inventory.py analyze stdlib
+bun tools/typescript/src/inventory.ts analyze stdlib
 ```
 
 A package with no `src/` at its pin, or one whose fetch fails, is listed under "Not measured" above
