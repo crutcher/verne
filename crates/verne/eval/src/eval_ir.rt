@@ -18,7 +18,7 @@ use crate::define;
 use crate::store;
 use crate::foreign::{call_request, copy_buffers, entry_name, global_request, taken, Foreign, Refusing, Request};
 use crate::process::{assign, assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
-use crate::binding::{Binding, Env};
+use crate::binding::{Binding, Env, Wrote};
 use dispatch::{dispatch_cached, new_cache, static_slots, Dispatched};
 use semantics::profile::Semantics;
 use types::show::{push_decl_name, valid_name};
@@ -2436,22 +2436,23 @@ fn new_cell(i: usize, d: u32, n: Vec<u8>, fs: Vec<Value>, m: &mut Machine) -> St
 }
 
 /// From statement `start`, with `fuel` steps (`spec.run_from`): the recursion through the collecting
-/// binding (`run_from_to`), whose events, kept in order (`prs.hear_all-append`), go back into the
-/// process.
+/// binding (`run_from_to`), heard (`Lemmas.Hearing`), whose events, kept in order (`prs.hear_all-append`),
+/// go back into the process.
 pub fn run_from(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>) -> Run
     ensures { result ≡ (spec.run_alone bodies.now depth ci.now fuel start_at m.old).0 }
     ensures { m.new ≡ (spec.run_alone bodies.now depth ci.now fuel start_at m.old).1 }
 {
     let mut heard: Vec<Event> = Vec::new();
     let mut env = Refusing {};
-    let r = run_from_to(ci, fuel, start_at, m, depth, bodies, &mut heard, &mut env);
+    let r = run_from_to(ci, fuel, start_at, m, depth, bodies, &mut heard, &mut env, false);
     m.process.trace = heard;
     r
 }
 
-// ---- The recursion through a binding (#921): each step's events go to a `Binding` as the step ends
+// ---- The recursion through a binding (#921, #3370): each step's events are told to a `Binding` as the step ends
 
-/// A machine's events handed to the binding `obs`, leaving it quiet (`spec.quiet_m`).
+/// A machine's events handed to the binding `obs`, heard and never failed, leaving it quiet (`spec.quiet_m`):
+/// the events from before a run (`spec.heard_first`).
 fn hear_trace<O: Binding>(m: &mut Machine, obs: &mut O)
     ensures { m.new ≡ spec.quiet_m m.old }
     ensures heard { O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (spec.trace_m m.old) }
@@ -2461,42 +2462,98 @@ fn hear_trace<O: Binding>(m: &mut Machine, obs: &mut O)
     obs.hear(out);
 }
 
-/// `run_body` through a binding: the body entered and run by `run_from_to`, whose steps hand their events
-/// to `obs`; every event of the machine's, its own before the call's included, goes there. Its foreign
-/// calls go to `env`.
-fn run_body_to<O: Binding, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Valued
-    ensures { result ≡ (spec.run_called (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).0 }
-    ensures { m.new ≡ spec.quiet_m (spec.run_called (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.0 }
-    ensures state { F-Foreign.state env.new ≡ (spec.run_called (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.1 }
-    ensures heard {
-        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
-            (spec.trace_m (spec.run_called (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.0)
+/// libuv's text for a write's error (`spec.uv_text`, rc2's `struverror`), by the word of its code: the errors
+/// a write gives on Linux, and libuv's `UNKNOWN` for any other.
+fn uv_text(c: u32) -> Vec<u8>
+    ensures { result ≡ spec.uv_text c }
+{
+    if c == 4294967264 {
+        b"broken pipe (EPIPE)".to_vec()
+    } else if c == 4294967287 {
+        b"bad file descriptor (EBADF)".to_vec()
+    } else if c == 4294967268 {
+        b"no space left on device (ENOSPC)".to_vec()
+    } else if c == 4294967291 {
+        b"i/o error (EIO)".to_vec()
+    } else if c == 4294967285 {
+        b"resource temporarily unavailable (EAGAIN)".to_vec()
+    } else if c == 4294967292 {
+        b"interrupted system call (EINTR)".to_vec()
+    } else if c == 4294967269 {
+        b"file too large (EFBIG)".to_vec()
+    } else if c == 4294967274 {
+        b"invalid argument (EINVAL)".to_vec()
+    } else {
+        b"unknown error (UNKNOWN)".to_vec()
     }
-    ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.called_trace (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) (spec.trunner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now k fr (m.old, F-Foreign.state env.old)) }
+}
+
+/// What a failed write throws (`spec.write_failed`): Base's `IOError`, as rc2's `uv_write` raises it
+/// (`_UVError("write", c)`).
+fn write_failed(c: u32) -> Exception
+    ensures { result ≡ spec.write_failed c }
+{
+    let mut m: Vec<u8> = b"write: ".to_vec();
+    let t = uv_text(c);
+    print::append(&mut m, &t);
+    Exception::IOError(m, c)
+}
+
+/// A step's events told to the binding `obs`, in order, leaving the machine quiet (`spec.told_m`'s
+/// telling): each answered (`Binding::tell`) if `heed`, else heard and taken as written (`spec.heeded`).
+/// The first failed write, as the `IOError` it throws (`spec.failure`); every event is told either way.
+fn tell_trace<O: Binding>(m: &mut Machine, obs: &mut O, heed: bool) -> Option<Exception>
+    ensures { result ≡ spec.failure (bd.tell_all (spec.heeded heed O-Binding.answer) (O-Binding.state obs.old) (spec.trace_m m.old)).0 }
+    ensures quiet { m.new ≡ spec.quiet_m m.old }
+    ensures told { O-Binding.state obs.new ≡ (bd.tell_all (spec.heeded heed O-Binding.answer) (O-Binding.state obs.old) (spec.trace_m m.old)).1 }
+{
+    let mut out: Vec<Event> = Vec::new();
+    core::mem::swap(&mut out, &mut m.process.trace);
+    let mut failed: Option<Exception> = None;
+    for e in out {
+        let w = if heed {
+            obs.tell(e)
+        } else {
+            let mut one: Vec<Event> = Vec::new();
+            one.push(e);
+            obs.hear(one);
+            Wrote::Wrote
+        };
+        if let Wrote::Failed(_, c) = w {
+            if failed.is_none() {
+                failed = Some(write_failed(c));
+            }
+        }
+    }
+    failed
+}
+
+/// `run_body` through a binding: the body entered and run by `run_traced_to` in the callee's machine, from
+/// the caller's quiet process, its steps telling their events to `obs`. Its foreign calls go to `env`.
+fn run_body_to<O: Binding, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>, heed: bool) -> Valued
+    requires { spec.trace_m m.old ≡ [] }
+    ensures { result ≡ (spec.run_called (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))).0 }
+    ensures { m.new ≡ spec.quiet_m (spec.run_called (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))).1.0 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.run_called (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))).1.1 }
+    ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.called_trace (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) (spec.trunner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now k fr (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))) }
 {
     let bs = match bodies {
         Some(bs) => bs,
-        None => {
-            hear_trace(m, obs);
-            return Valued::Fail(Exception::Unsupported);
-        }
+        None => return Valued::Fail(Exception::Unsupported),
     };
     if k == 0 {
-        hear_trace(m, obs);
         return Valued::Fail(Exception::Unsupported);
     }
     if k - 1 >= bs.len() {
-        hear_trace(m, obs);
         return Valued::Fail(Exception::Unsupported);
     }
     let body = &bs[k - 1];
     let mut callee = Machine { frame: fr, process: empty_process() };
     core::mem::swap(&mut callee.process, &mut m.process);
     let r = if depth == 0 {
-        hear_trace(&mut callee, obs);
         Run::Finished(Outcome::Thrown(Exception::StackOverflowError))
     } else {
-        run_traced_to(body, k, fuel, 1, &mut callee, depth - 1, bodies, obs, env, tr)
+        run_traced_to(body, k, fuel, 1, &mut callee, depth - 1, bodies, obs, env, tr, heed)
     };
     core::mem::swap(&mut callee.process, &mut m.process);
     match r {
@@ -2506,74 +2563,55 @@ fn run_body_to<O: Binding, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, dep
     }
 }
 
-/// Statement `i` run by the recursion through a binding (`spec.step_with`): the machine's step, a body it
-/// enters run by `run_body_to`, and the value delivered, or a request answered by `env` in place; the
-/// step's events go to `obs` as it ends.
-fn step_to<O: Binding, F: Foreign>(ci: &Code, i: usize, st: &XStmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Stepped
-    ensures { result ≡ (spec.step_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).0 }
-    ensures { m.new ≡ spec.quiet_m (spec.step_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.0 }
-    ensures state { F-Foreign.state env.new ≡ (spec.step_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.1 }
-    ensures heard {
-        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
-            (spec.trace_m (spec.step_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.0)
-    }
-    ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.step_trace (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth fuel) (spec.trunner (spec.calls F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)) }
+/// Statement `i` run by the recursion through a binding (`spec.step_with`), from a quiet machine: the
+/// machine's step, its events told to `obs` (a failed write throws, `spec.told_m`), then a body it enters
+/// run by `run_body_to` and the value delivered, or a request answered by `env` in place. A delivery makes
+/// no events (`Lemmas.Hearing`'s `deliver-keeps`), so the machine is left quiet.
+fn step_to<O: Binding, F: Foreign>(ci: &Code, i: usize, st: &XStmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>, heed: bool) -> Stepped
+    requires { spec.trace_m m.old ≡ [] }
+    ensures { result ≡ (spec.step_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))).0 }
+    ensures { m.new ≡ spec.quiet_m (spec.step_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))).1.0 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.step_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))).1.1 }
+    ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.step_trace (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) (spec.trunner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth fuel) bodies.now ci.now i st.now (m.old, (O-Binding.state obs.old, F-Foreign.state env.old))) }
 {
-    match s_step(ci, i, st, m, bodies) {
-        SStepped::Done(SControl::Plain(c)) => {
-            hear_trace(m, obs);
-            Stepped::Done(c)
-        }
-        SStepped::Done(SControl::Call(k, fr, dest)) => match run_body_to(k, fr, m, depth, bodies, fuel, obs, env, tr) {
-            Valued::Done(v) => {
-                let r = deliver(dest, v, m);
-                hear_trace(m, obs);
-                r
-            }
+    let r = s_step(ci, i, st, m, bodies);
+    if let Some(y) = tell_trace(m, obs, heed) {
+        return Stepped::Fail(y);
+    }
+    match r {
+        SStepped::Done(SControl::Plain(c)) => Stepped::Done(c),
+        SStepped::Done(SControl::Call(k, fr, dest)) => match run_body_to(k, fr, m, depth, bodies, fuel, obs, env, tr, heed) {
+            Valued::Done(v) => deliver(dest, v, m),
             Valued::Fail(e) => Stepped::Fail(e),
         },
-        SStepped::Done(SControl::Ask(req, dest)) => {
-            let r = answered(*req, dest, m, env);
-            hear_trace(m, obs);
-            r
-        }
-        SStepped::Fail(e) => {
-            hear_trace(m, obs);
-            Stepped::Fail(e)
-        }
+        SStepped::Done(SControl::Ask(req, dest)) => answered(*req, dest, m, env),
+        SStepped::Fail(e) => Stepped::Fail(e),
     }
 }
 
 /// From statement `start` with `fuel` steps, by the recursion through a binding (`spec.run_from_with`): the
-/// machine's events so far go to `obs` first, then each step's as it ends, so none waits for the run's
-/// end, and the machine is left quiet; its foreign calls go to `env`, in place. Through the collecting and
-/// refusing bindings it is `run_from`.
-pub fn run_from_to<O: Binding, F: Foreign>(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F) -> Run
-    ensures { result ≡ (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).0 }
-    ensures { m.new ≡ spec.quiet_m (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0 }
-    ensures state { F-Foreign.state env.new ≡ (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.1 }
-    ensures heard {
-        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
-            (spec.trace_m (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0)
-    }
+/// machine's events so far are heard by `obs` first (`spec.heard_first`), then each step's are told to it as
+/// the step ends (answered if `heed`, `spec.heeded`), so none waits for the run's end, and the machine is
+/// left quiet; its foreign calls go to `env`, in place. Heard through the collecting and refusing bindings,
+/// it is `run_from`.
+pub fn run_from_to<O: Binding, F: Foreign>(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F, heed: bool) -> Run
+    ensures { result ≡ (spec.run_from_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (spec.heard_first O-Binding.answer m.old (O-Binding.state obs.old) (F-Foreign.state env.old))).0 }
+    ensures { m.new ≡ spec.quiet_m (spec.run_from_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (spec.heard_first O-Binding.answer m.old (O-Binding.state obs.old) (F-Foreign.state env.old))).1.0 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.run_from_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (spec.heard_first O-Binding.answer m.old (O-Binding.state obs.old) (F-Foreign.state env.old))).1.1 }
 {
     let mut tr: Vec<TraceEntry> = Vec::new();
-    run_traced_to(ci, 0, fuel, start_at, m, depth, bodies, obs, env, &mut tr)
+    run_traced_to(ci, 0, fuel, start_at, m, depth, bodies, obs, env, &mut tr, heed)
 }
 
 /// `run_from_to` of code `kc` (0 the run's own, `b + 1` the program's body `b`), its trace kept in `tr`
 /// (#2899): where a step throws, the entries its callee's run left, then the step's own, so a throw that
 /// leaves the run leaves its waiting calls innermost first (`spec.rtrace_from`). A run that returns or runs
 /// out of fuel keeps none.
-pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Run
-    ensures { result ≡ (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).0 }
-    ensures { m.new ≡ spec.quiet_m (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0 }
-    ensures state { F-Foreign.state env.new ≡ (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.1 }
-    ensures heard {
-        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
-            (spec.trace_m (spec.run_from_with (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0)
-    }
-    ensures trace { tr.new ≡ tr.old ++ spec.thrown_trace result (spec.rtrace_from (spec.calls F-Foreign.answer) (spec.runner (spec.calls F-Foreign.answer) bodies.now depth) (spec.trunner (spec.calls F-Foreign.answer) bodies.now depth) bodies.now ci.now kc fuel start_at (m.old, F-Foreign.state env.old)) }
+pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>, heed: bool) -> Run
+    ensures { result ≡ (spec.run_from_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (spec.heard_first O-Binding.answer m.old (O-Binding.state obs.old) (F-Foreign.state env.old))).0 }
+    ensures { m.new ≡ spec.quiet_m (spec.run_from_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (spec.heard_first O-Binding.answer m.old (O-Binding.state obs.old) (F-Foreign.state env.old))).1.0 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.run_from_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) bodies.now ci.now fuel start_at (spec.heard_first O-Binding.answer m.old (O-Binding.state obs.old) (F-Foreign.state env.old))).1.1 }
+    ensures trace { tr.new ≡ tr.old ++ spec.thrown_trace result (spec.rtrace_from (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) (spec.runner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) (spec.trunner (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) bodies.now depth) bodies.now ci.now kc fuel start_at (spec.heard_first O-Binding.answer m.old (O-Binding.state obs.old) (F-Foreign.state env.old))) }
 {
     hear_trace(m, obs);
     let mut f = fuel;
@@ -2585,7 +2623,7 @@ pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, st
             return Run::Finished(Outcome::Thrown(Exception::Unsupported));
         }
         let n0 = tr.len();
-        match step_to(ci, i, &stmts[i - 1], m, depth, bodies, f - 1, obs, env, tr) {
+        match step_to(ci, i, &stmts[i - 1], m, depth, bodies, f - 1, obs, env, tr, heed) {
             Stepped::Done(Control::Next) => i += 1,
             Stepped::Done(Control::Jump(l)) => i = l,
             Stepped::Done(Control::Returned(v)) => return Run::Finished(Outcome::Ok(v)),
@@ -4298,17 +4336,13 @@ pub fn eval_ir(fuel: u64, ci: &Code, p: Process) -> (Run, Process)
 
 /// `Code` run in a process through the bindings `obs` and `env`, with calls nesting `depth` deep at most
 /// (`spec.eval_ir_under`, #2415): `eval_ir_under` and `eval_ir_with`'s run.
-fn eval_ir_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (spec.eval_ir_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (spec.eval_ir_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).2 }
-    ensures heard {
-        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
-            (prs.Process.trace (spec.eval_ir_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1)
-    }
+fn eval_ir_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F, heed: bool) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).1 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.eval_ir_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).2 }
 {
     let mut m = entry(ci, p);
-    let r = run_from_to(ci, fuel, 1, &mut m, depth, &None, obs, env);
+    let r = run_from_to(ci, fuel, 1, &mut m, depth, &None, obs, env, heed);
     (r, m.process)
 }
 
@@ -4317,16 +4351,12 @@ fn eval_ir_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Proce
 /// ends, its foreign calls to `env.foreign` in place, and the process comes back quiet. A run this deep
 /// needs a stack the `Semantics` fits (`semantics`' `stack_bytes`).
 pub fn eval_ir_under<B: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut Env<B, F>) -> (Run, Process)
-    ensures { result.0 ≡ (spec.eval_ir_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).0 }
-    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).1 }
-    ensures state { F-Foreign.state env.new.foreign ≡ (spec.eval_ir_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).2 }
-    ensures heard {
-        B-Binding.state env.new.binding ≡ prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding)
-            (prs.Process.trace (spec.eval_ir_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).1)
-    }
+    ensures { result.0 ≡ (spec.eval_ir_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).1 }
+    ensures state { (B-Binding.state env.new.binding, F-Foreign.state env.new.foreign) ≡ (spec.eval_ir_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).2 }
     ensures semantics { env.new.semantics ≡ env.old.semantics }
 {
-    eval_ir_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign)
+    eval_ir_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign, true)
 }
 
 /// `Code` run in a process through the bindings `obs` and `env` (`spec.eval_ir_with`, #2479), at the `cli`
@@ -4340,7 +4370,7 @@ pub fn eval_ir_with<O: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, ob
             (prs.Process.trace (spec.eval_ir_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1)
     }
 {
-    eval_ir_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, obs, env)
+    eval_ir_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, obs, env, false)
 }
 
 /// `Code` run in a process (`spec.eval_ir`), by the recursion through the binding `obs` (#921), with the
@@ -4359,20 +4389,16 @@ pub fn eval_ir_to<O: Binding>(fuel: u64, ci: &Code, p: Process, obs: &mut O) -> 
 /// A statement's code run in a process with the program's bodies (#656) through the bindings `obs` and
 /// `env`, with calls nesting `depth` deep at most (`spec.eval_ir_in_under`, #2415): `eval_ir_in_under` and
 /// `eval_ir_in_with`'s run.
-fn eval_ir_in_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (spec.eval_ir_in_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (spec.eval_ir_in_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).2 }
-    ensures heard {
-        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
-            (prs.Process.trace (spec.eval_ir_in_under depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1)
-    }
+fn eval_ir_in_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F, heed: bool) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_in_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).1 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.eval_ir_in_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).2 }
 {
     let mut p = p;
     let mut bodies: Option<Vec<Code>> = None;
     core::mem::swap(&mut bodies, &mut p.store.bodies);
     let mut m = entry(ci, p);
-    let r = run_from_to(ci, fuel, 1, &mut m, depth, &bodies, obs, env);
+    let r = run_from_to(ci, fuel, 1, &mut m, depth, &bodies, obs, env, heed);
     let r = match r {
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
@@ -4387,16 +4413,12 @@ fn eval_ir_in_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Pr
 /// the run sees no bodies in its process, and they come back after; its events go to `env.binding` as
 /// each step ends, its foreign calls to `env.foreign` in place, and the process comes back quiet.
 pub fn eval_ir_in_under<B: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut Env<B, F>) -> (Run, Process)
-    ensures { result.0 ≡ (spec.eval_ir_in_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).0 }
-    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).1 }
-    ensures state { F-Foreign.state env.new.foreign ≡ (spec.eval_ir_in_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).2 }
-    ensures heard {
-        B-Binding.state env.new.binding ≡ prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding)
-            (prs.Process.trace (spec.eval_ir_in_under env.old.semantics.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old.foreign)).1)
-    }
+    ensures { result.0 ≡ (spec.eval_ir_in_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).1 }
+    ensures state { (B-Binding.state env.new.binding, F-Foreign.state env.new.foreign) ≡ (spec.eval_ir_in_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).2 }
     ensures semantics { env.new.semantics ≡ env.old.semantics }
 {
-    eval_ir_in_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign)
+    eval_ir_in_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign, true)
 }
 
 /// A statement's code run in a process with the program's bodies (#656) through the bindings `obs` and
@@ -4410,7 +4432,7 @@ pub fn eval_ir_in_with<O: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process,
             (prs.Process.trace (spec.eval_ir_in_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1)
     }
 {
-    eval_ir_in_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, obs, env)
+    eval_ir_in_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, obs, env, false)
 }
 
 /// A statement's code run in a process with the program's bodies (#656, `spec.eval_ir_in`), by the
