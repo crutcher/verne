@@ -654,7 +654,8 @@ is bound), is 1.14's `type declarations for global variables must be at top leve
 `r_gtype x`, which `cmp` lowers to `declare_global x o` and `latestworld`, its value `nothing`
 (`gtype_node`). A typed local is refused until #2080. Eval converts each later assignment to the global's
 type (`store_typed`), and `reval`'s `store_global` does the same, so the refinement theorem covers an
-assignment to a typed global; the declaration itself is outside it (`Supp … = ⊥`, #975).
+assignment to a typed global. Both check the binding's kind at their version (`find_at`, the frame's and
+`RState.at`, #3373), which Refine's `Agree` makes the same; the declaration itself is outside it (`Supp … = ⊥`, #975).
 
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
 without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
