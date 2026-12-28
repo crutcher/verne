@@ -15,7 +15,11 @@
 # to retry later, and exits 75. A second run repeats nothing and does the rest. What REST can't do: set
 # the project's Status, and say which issues a PR closes.
 #
-#   tools/shell/handoff.sh [--agent REF] [--yes] PR [PR...]
+#   tools/shell/handoff.sh [--agent REF] [--policy ID] [--yes] PR [PR...]
+#
+# ID is the context-spend policy the run worked under (#3448; `policy.ts pick`), default $VERNE_POLICY:
+# with one, each PR's body records `policy: ID` (`policy.ts record`), and so does the handoff comment,
+# on a second line (a claim is read from the first).
 #
 # REF is the agent, `<login>/<ref>` or a ref alone (the account's), as for `schedule.py claim`; default
 # $VERNE_AGENT. With neither, the comment names no agent, and it ends whichever claim holds the issue.
@@ -55,11 +59,14 @@ REPO=crutcher/verne OWNER=crutcher NUMBER=4
 SCHEDULE_DIR="$(cd "$(dirname "$0")/../python" && pwd)"
 PAUSE=${HANDOFF_PAUSE:-1}
 AGENT=${VERNE_AGENT:-}
+POLICY=${VERNE_POLICY:-}
 YES=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent) [ $# -ge 2 ] || usage; AGENT=$2; shift 2 ;;
     --agent=*) AGENT=${1#--agent=}; shift ;;
+    --policy) [ $# -ge 2 ] || usage; POLICY=$2; shift 2 ;;
+    --policy=*) POLICY=${1#--policy=}; shift ;;
     --yes) YES=yes; shift ;;
     -h|--help) usage ;;
     -*) echo "handoff.sh: unknown option $1" >&2; usage ;;
@@ -294,6 +301,11 @@ for K in "${!INFOS[@]}"; do
   echo "handoff: $URL: $CAN$([ $PROJECT_OK = yes ] || echo ' (label only)')"
 done
 
+# The policy the run worked under, in each PR's body (#3448).
+if [ -n "$POLICY" ]; then
+  bun "$SCHEDULE_DIR/../typescript/src/policy.ts" record --policy "$POLICY" $NUMS || echo "handoff: policy.ts record failed; the PR bodies may not record policy $POLICY" >&2
+fi
+
 # One `**Handed off**` comment per issue, naming its PRs, in layer 1's form (schedule.py's claim_line).
 if [ -n "$AGENT" ] && [[ "$AGENT" != */* ]]; then
   AGENT="$(rest user --jq .login)/$AGENT"
@@ -315,7 +327,9 @@ EOF
     echo "handoff: #$I already says $BODY"
     continue
   fi
-  rest -X POST "repos/$REPO/issues/$I/comments" -f body="$BODY" > /dev/null
+  POST=$BODY
+  [ -z "$POLICY" ] || POST="$BODY"$'\n'"policy: $POLICY"
+  rest -X POST "repos/$REPO/issues/$I/comments" -f body="$POST" > /dev/null
   sleep "$PAUSE"
   echo "handoff: #$I: $BODY"
 done
