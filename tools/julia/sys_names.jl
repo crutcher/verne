@@ -35,6 +35,7 @@ exports = Vector{UInt8}[]
 publics = Vector{UInt8}[]
 shared = Vector{UInt8}[]
 aliases = Vector{UInt8}[]
+held = Vector{UInt8}[]
 for (i, m) in enumerate(MODS)
     for n in sorted(names(m))
         push!(Base.isexported(m, Symbol(n)) ? exports : publics, vcat(UInt8(i), bytes(n)))
@@ -45,6 +46,9 @@ for (i, m) in enumerate(MODS)
         v = getglobal(m, s)
         # Its own name and its children are bound as they are made.
         (v === m || (v isa Module && v in MODS && parentmodule(v) === m)) && continue
+        # Every other name it binds, its own or imported, that an import of it finds (#3152); a
+        # compiler-made name (`#f#1`) is left out.
+        startswith(n, "#") || push!(held, vcat(UInt8(i), bytes(n)))
         if isdefined(Base, s) && getglobal(Base, s) === v
             push!(shared, vcat(UInt8(i), bytes(n)))
         elseif v isa Module && v in MODS
@@ -60,6 +64,26 @@ function flat(xs)
     bs = reduce(vcat, xs; init = UInt8[])
     length(bs) <= 10000 || error("$(length(bs)) bytes: split the table, since `types` holds arrays of up to 10000")
     lens, bs
+end
+
+# The held names in parts of at most 10000 bytes each, in order; `modules::sys_holds` reads `HELD_PARTS` of them.
+const HELD_PARTS = 3
+function parts(xs)
+    out = [Vector{UInt8}[]]
+    size = 0
+    for x in xs
+        if size + length(x) > 10000
+            push!(out, Vector{UInt8}[])
+            size = 0
+        end
+        push!(out[end], x)
+        size += length(x)
+    end
+    length(out) <= HELD_PARTS || error("$(length(out)) parts of held names: raise HELD_PARTS and read the new part in `modules::sys_holds`")
+    while length(out) < HELD_PARTS
+        push!(out, Vector{UInt8}[])
+    end
+    out
 end
 
 function numbers(io, xs)
@@ -83,9 +107,13 @@ println(code, """
 //! - `SHARED`: its names that are Base's own bindings (`Base.Iterators.zip === Base.zip`), its tag and a
 //!   name; its own name and its children aren't listed.
 //! - `ALIASES`: another module of the table bound under its name, its tag, that module's, and the name.
+//! - `HELD1`, `HELD2`, `HELD3`: every other name each binds, its own or imported (`Base.Libc.Libdl.dlopen`,
+//!   `Base.Filesystem.JL_O_CREAT`), its tag and a name, in parts. An import of one binds, and a read of
+//!   it is refused where Verne holds no value (#3152).
 """)
-for (nm, xs, what) in (("MODULES", modules, "modules"), ("EXPORTS", exports, "exports"), ("PUBLICS", publics, "public names"),
-                       ("SHARED", shared, "names shared with Base"), ("ALIASES", aliases, "aliases"))
+held_parts = [(string("HELD", k), xs, "held names") for (k, xs) in enumerate(parts(held))]
+for (nm, xs, what) in vcat([("MODULES", modules, "modules"), ("EXPORTS", exports, "exports"), ("PUBLICS", publics, "public names"),
+                            ("SHARED", shared, "names shared with Base"), ("ALIASES", aliases, "aliases")], held_parts)
     lens, bs = flat(xs)
     print(code, "/// The $what' lengths.\npub const $(nm)_LENS: [u8; $(length(lens))] = [")
     numbers(code, lens)
@@ -96,4 +124,4 @@ for (nm, xs, what) in (("MODULES", modules, "modules"), ("EXPORTS", exports, "ex
 end
 
 write(joinpath(ROOT, crate_path("eval"), "src", "sys_names.rt"), rstrip(String(take!(code))) * "\n")
-println("$(length(MODS)) modules, $(length(exports)) exports, $(length(publics)) public, $(length(shared)) shared, $(length(aliases)) aliases")
+println("$(length(MODS)) modules, $(length(exports)) exports, $(length(publics)) public, $(length(shared)) shared, $(length(aliases)) aliases, $(length(held)) held")
