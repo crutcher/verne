@@ -27,10 +27,37 @@ impl Model for Refusal {
     ghost Signature = { fx.signature };
 }
 
+/// A buffer a request carries (`fx.Buffer`, ADR 0010 case 0007): the heap cell a pointer operand points
+/// into, and the bytes there the entry's contract names.
+#[derive(Clone, Drop)]
+pub struct Buffer {
+    pub place: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl Model for Buffer {
+    ghost Value = { fx.Buffer };
+    ghost Buffer = { λ place bytes. record { place = place; bytes = bytes } };
+}
+
+/// What an entry wrote into one of its request's buffers (`fx.Write`): which, from which byte, the bytes.
+#[derive(Clone, Drop)]
+pub struct Write {
+    pub buffer: usize,
+    pub offset: usize,
+    pub bytes: Vec<u8>,
+}
+
+impl Model for Write {
+    ghost Value = { fx.Write };
+    ghost Write = { λ buffer offset bytes. record { buffer = buffer; offset = offset; bytes = bytes } };
+}
+
 /// A foreign call or global, as eval hands it to its binding (`fx.Request`): whether it is a global, the
 /// entry's name (`None`: a computed pointer), the convention, `nreq`, how many arguments it passes, and
 /// the operands' values as the statement has them (the library's, then for a call the return type's, each
-/// argument type's, each argument's and each GC root's).
+/// argument type's, each argument's and each GC root's), and the buffers its pointer operands name (none
+/// until a `Ptr` is a value, #3380).
 #[derive(Drop)]
 pub struct Request {
     pub global: bool,
@@ -39,17 +66,19 @@ pub struct Request {
     pub nreq: usize,
     pub nargs: usize,
     pub operands: Vec<Value>,
+    pub buffers: Vec<Buffer>,
 }
 
 impl Model for Request {
     ghost Value = { fx.Request };
-    ghost Request = { λ global entry conv nreq nargs operands. record { global = global; entry = entry; conv = conv; nreq = nreq; nargs = nargs; operands = operands } };
+    ghost Request = { λ global entry conv nreq nargs operands buffers. record { global = global; entry = entry; conv = conv; nreq = nreq; nargs = nargs; operands = operands; buffers = buffers } };
 }
 
-/// A binding's answer (`fx.Reply`): the statement's value, an exception to throw, or a refusal.
+/// A binding's answer (`fx.Reply`): the statement's value and what the entry wrote into the request's
+/// buffers, an exception to throw, or a refusal.
 #[derive(Drop)]
 pub enum Reply {
-    Returned(Value),
+    Returned(Value, Vec<Write>),
     Threw(Exception),
     Refused(Refusal),
 }
@@ -88,7 +117,7 @@ pub trait Foreign {
 pub fn call_request(f: &ir::Foreign, operands: Vec<Value>) -> Request
     ensures { result ≡ fx.call_request f.now operands }
 {
-    Request { global: false, entry: entry_of(&f.entry), conv: f.conv.clone(), nreq: f.nreq, nargs: f.nargs, operands }
+    Request { global: false, entry: entry_of(&f.entry), conv: f.conv.clone(), nreq: f.nreq, nargs: f.nargs, operands, buffers: Vec::new() }
 }
 
 /// A foreign global's request (`fx.global_request`): its entry, and its library's value.
@@ -97,7 +126,7 @@ pub fn global_request(e: &Option<Vec<u8>>, library: Value) -> Request
 {
     let mut operands: Vec<Value> = Vec::new();
     operands.push(library);
-    Request { global: true, entry: entry_of(e), conv: Vec::new(), nreq: 0, nargs: 0, operands }
+    Request { global: true, entry: entry_of(e), conv: Vec::new(), nreq: 0, nargs: 0, operands, buffers: Vec::new() }
 }
 
 /// A copy of an entry's name.
@@ -131,12 +160,19 @@ pub fn entry_name(e: &Option<Vec<u8>>) -> Vec<u8>
 }
 
 /// A reply as the statement's outcome (`fx.outcome_of`): a refusal ends the run as not supported, naming
-/// the entry (`Exception::ForeignUnbound`).
+/// the entry (`Exception::ForeignUnbound`); a reply that writes is refused (R4812) until eval applies the
+/// writes (#3378's second layer).
 pub fn outcome_of(req: &Request, r: Reply) -> Outcome
     ensures { result ≡ fx.outcome_of req.now r }
 {
     match r {
-        Reply::Returned(v) => Outcome::Ok(v),
+        Reply::Returned(v, ws) => {
+            if ws.is_empty() {
+                Outcome::Ok(v)
+            } else {
+                Outcome::Thrown(Exception::Refused(4812))
+            }
+        }
         Reply::Threw(e) => Outcome::Thrown(e),
         Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(req.global, entry_name(&req.entry))),
     }
