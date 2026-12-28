@@ -13,7 +13,7 @@ proofs, scripts, raw results, first attempts and proposals. The list of ideas, w
 | [exp-distance](exp-distance) | How far is Julia's `exp` from the true value? At most 0.54 of the last place wherever the result is a normal number, and 0.77 of the smallest step near zero, proved from the machine code that Julia loads. The same for `exp2`. | #3157 |
 | [check-one-call](check-one-call) | Can one check what Julia's optimizer did to one call? Of twenty callers drawn blind, none with the first checker and six after it was extended with them in view. | #3154 |
 | [lost-distinction](lost-distinction) | What did the others miss? A wrong optimization passes such a check if our export of the program lost the same detail. | #3172, #3173 |
-| [verne-and-definition](verne-and-definition) | Do `verne` and the definition agree on what a call returns and prints? Proved for a small file. And of ten calls that `verne` refuses, drawn blind, nine get a replacement that the definition writes, proved for all contents. | #3145 |
+| [verne-and-definition](verne-and-definition) | Do `verne` and the definition agree on what a call returns and prints? Proved for a small file. And of ten calls that `verne` refuses, drawn blind, nine get a replacement that the definition writes, proved for all contents. In the fourth round 20 of 20 whole sessions run by a proved replacement, but a person wrote these; the program that should write them managed 0 of 53 others. | #3145 |
 | [every-client](every-client) | The same for every program that is built from four kinds of statement, of any length: calls that pick a method, additions, prints, and `if`. One theorem, with at most one print on each way. A few inputs then decide whether two such programs always agree. | #3145 |
 | [may-i-add](may-i-add) | May I add this method without breaking anybody? Asked of 46 methods that Julia's standard libraries did add. | #3146 |
 | [upgrade](upgrade) | Which calls that work survive a new version of a library? | #3146, #2283 |
@@ -22,7 +22,7 @@ proofs, scripts, raw results, first attempts and proposals. The list of ideas, w
 | [tests-to-laws](tests-to-laws) | Julia's own tests as laws for all inputs. | #3171 |
 | [rounding-choices](rounding-choices) | Which results depend on where Julia rounds once in place of twice? | #3148 |
 | [change-a-rule](change-a-rule) | Change one rule of Julia: which programs notice, and at which step? | #3162 |
-| [check-an-image](check-an-image) | Every proof about Julia's own code starts at a file that our exporter writes. How can one check such a file without trusting the exporter? | #3143, #3172, #3174 |
+| [check-an-image](check-an-image) | Every proof about Julia's own code starts at a file that our exporter writes. How can one check such a file without trusting the exporter? In the third round 100 programs have a checked file, over one shared reading of `Base`; five of the old files were wrong, though what they print was right. | #3143, #3172, #3174 |
 | [julia-repairs](julia-repairs) | Three repairs for Julia 1.14.0-rc2, with their tests. The patches aren't here; nothing was sent to Julia's project. | #3130, #3142, #3151 |
 | [waiting-state](waiting-state) | What must a task that waits remember? With the repair of two faults of the definition. | #3153, #3144 |
 | [names](names) | Four tables are enough to look up names, and a search needs no limit. | #3158 |
@@ -62,7 +62,7 @@ definition: `boot-in-pieces`, `change-a-rule`, `check-an-image`, `check-one-call
 **These don't pass from here, or weren't tried:**
 - `names` was proved about the definition before #3087 changed how names are looked up. With the new one, three of its 251 declarations fail. It passes on `3933e3bbf`.
 - `verne-and-definition` compares a checksum of the exported program, and a comment in that file holds the path of the folder. `every-client` has the repaired comparison.
-- `count-on-rc2`, `regex`, `missing-rules` and `julia-repairs` weren't tried from here. The first two need the outside programs, the last its own build of Julia. So does the second round of `check-an-image`.
+- `count-on-rc2`, `regex`, `missing-rules` and `julia-repairs` weren't tried from here. The first two need the outside programs, the last its own build of Julia. The second and third round of `check-an-image` and the fourth of `verne-and-definition` need the outside programs, too; the last two were repeated where they were made, on 28 December.
 - `exp-distance` doesn't start from here. Its clean version is crutcher/verne#3182. That of `unknown-input` is crutcher/verne#3176, and that of `waiting-state` crutcher/verne#3185.
 
 The later rounds of a folder have checks of their own; not all of them were repeated from here.

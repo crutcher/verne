@@ -1,5 +1,54 @@
 # Issues worth filing
 
+## Validate a replacement before the original can print
+
+*Proved* in [round four](ROUND4.md). The same check covers twenty
+complete archived sessions. *Ran.* The normal binary can then run
+ordinary Julia. The frozen emitter proposed nothing on the next 53.
+There is no general path from a fresh file to its trusted image.
+The archived display variant of D0011 prints 5 before refusing on the
+next prompt. Retrying from the beginning could print that line twice.
+
+*Guess.* First accept a proposed file supplied by an external tool.
+Use the built CLI's own spec bundle to avoid standalone type staging.
+Bind source, mode, prompt boundaries, image, entry, compiler revision
+and proposed bytes in one receipt. Check before releasing any visible
+effects. Keep the original refusal on failure. Stop if a receipt works
+on a different input or any output prefix can escape twice.
+
+## Keep vectors intact when specializing their consumers
+
+*Proved.* [One Julia body](./round4/vectors.jl) consumes two
+tuple-backed vectors of arbitrary lengths. The [caller](./round4/Prompt.antt)
+starts with two independent allocations already present. The
+[primitive lemma](./round4/AnyLength.antt) even handles aliasing.
+There is no general link from a vector constructor to that input
+convention. A copied tuple alone would lose aliasing on updates.
+
+*Guess.* First prove that constructing two Int64 vectors supplies
+the segment facts required by the comparison, including spare capacity
+and empty inputs. Then add a second name for one vector and read
+through it after a write. Let both names select one slot table by
+identity. Reject this representation on an accepted client that
+distinguishes a stale alias or an escaped pointer. Require another
+comparison proof for floats. D0530 distinguishes signed zeros and NaNs.
+
+## Show both observations when grading documentation programs
+
+*Read.* `main-pace/README.md:4,8` warns that its test prints
+`repr` and stops at errors. *Ran.* [The comparison](./round4/observations.ts)
+in the round-four command finds 10 of 63 D rows marked right on both
+sides with different stdout or status. D0799 prints extra Unicode details
+in the session. D0844 starts with an undefined name. The session goes
+on to print 1 and returns normally. The file exits 1. None of the
+twenty drawn references differ. This is a reporting issue.
+
+*Guess.* Add a column comparing stdout, stderr and status, then
+group coverage by shared observation. Start with those two rows.
+Drop the extra column once both runners share one session observer.
+
+# Earlier proposals
+
 ## 1. Let a checked replacement rescue a refused Julia caller
 
 *Read.* `docs/frontier/rfc02/round-1227/verne-and-definition/given/aims.md:8` puts agreement on 40 primitives
