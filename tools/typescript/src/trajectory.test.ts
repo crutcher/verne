@@ -492,6 +492,32 @@ test("the whole file on a small GitHub: the estimate, the queue, the panels and 
     + "cone x0.83..x1.17, queue clears day 1; estimates on 2/2 tasks (hours), 1 (layers)\n");
 });
 
+test("--edges adds the two-pass planner's reasons to the queue, read before GitHub (#3382, layer c)", () => {
+  const edges = join(tmp, "edges.json"), out = join(tmp, "w.json");
+  const file = { radii: [], lowering: { prefixes: [], labels: [], pull_hours: { high: 4, low: 0, unknown: 4 } }, payback: { horizon_days: 4 },
+    collisions: [{ issues: [10, 13], hours: 3, why: "both edit the lexer" }] };
+  writeFileSync(edges, JSON.stringify(file));
+  const run = capturing(() => main([out, "--edges", edges], fakeEnv()));
+  expect(run.result).toBe(0);
+  const data = JSON.parse(readFileSync(out, "utf8"));
+  // #10 is first in the collision group and keeps its place; #13 is pushed back by it; the epic takes no place.
+  expect(data.queue.map((q: any) => [q.number, q.weak?.adjustments.map((a: any) => [a.kind, a.hours]) ?? null])).toEqual([
+    [10, null], [13, [["collision", 3]]], [17, null]]);
+  expect(data.queue[1].weak).toMatchObject({ first: 2, place: 2, held_by: [] });
+  expect(data.queue[1].weak.adjustments[0].why).toBe("collides with #10 (both edit the lexer)");
+  expect(data.weak_edges).toEqual({ tasks: 2, carried: 1, far: 5, moved_far: 0, radii: [] });
+  expect(run.out.toString()).toContain("weak edges: 1 of 2 tasks carry one, 0 moved 5 places or more; radii in force: none\n");
+  // Without --edges the file has neither key.
+  capturing(() => main([out], fakeEnv()));
+  const plain = JSON.parse(readFileSync(out, "utf8"));
+  expect("weak_edges" in plain || "weak" in plain.queue[0]).toBe(false);
+  // A bad file stops the build before any GitHub call.
+  writeFileSync(edges, JSON.stringify({ ...file, lowering: {} }));
+  const env = fakeEnv();
+  env.schedule = { graphql: () => { throw new Error("asked GitHub"); } } as any;
+  expect(() => main([out, "--edges", edges], env)).toThrow("pull_hours");
+});
+
 test("--coverage and --tests add the map, read before GitHub; --tests alone is refused", () => {
   const cov = join(tmp, "cov.json"), tests = join(tmp, "tests.json"), out = join(tmp, "t.json");
   writeFileSync(cov, JSON.stringify(covFile()));

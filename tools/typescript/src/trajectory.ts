@@ -16,11 +16,15 @@
  *
  *     bun tools/typescript/src/trajectory.ts build/trajectory/trajectory.json \
  *         --coverage docs/design/inventory-coverage.json \
- *         --tests docs/design/julia-tests-coverage.json
+ *         --tests docs/design/julia-tests-coverage.json --edges docs/weak_edges.json
  *
  * `--coverage FILE` adds the coverage map (#2541): the inventory's per-file counts of the statements of
  * Julia's `base/` and `stdlib/` that lower (`tools/typescript/src/inventory.ts coverage` writes FILE),
  * grouped for the console's treemap, with the measurement's commit, date and Julia version.
+ *
+ * `--edges FILE` (#3382, layer c) adds the two-pass planner's reasons: each queue item's `weak` (its place
+ * by pass 1 and by both passes, the weak edges that moved it, in agent-hours with their reasons, and the
+ * blockers holding it) and the summary `weak_edges` (`weakView`), from FILE (`docs/weak_edges.json`).
  *
  * `--tests FILE` (with `--coverage`) sets Julia's own tests beside those counts (#2862): how the last
  * run of the julia_tests corpus (#2551) fared per area (`bun tools/typescript/src/julia_tests.ts coverage
@@ -44,6 +48,8 @@ import {
   type Row, SCALE, scheduled,
 } from "../lib/schedule.ts";
 import { BOL, byCodePoint, EOL, pyStrip, SPACE, splitLines, WORD } from "../lib/toolkit.ts";
+import { adjustments, parseEdges, plan, type WeakEdges } from "../lib/plan.ts";
+import { FAR } from "./schedule.ts";
 
 export const PLAN_LOG = 1340;
 /** Issue types (#1327 layer 3c): standing issues that are never work are type Log, and reports against
@@ -675,7 +681,27 @@ function medianNumbers(rows: Row[], medians: (number | null)[]): (number | PyFlo
 }
 
 /** The console's data, from GitHub and the clock (`env`); `today` is the maintainer's day. */
-export function build(env: Env, today: string = env.today()): Record<string, any> {
+/**
+ * The two-pass planner's reasons (#3382, layer c), for the console: `lib/plan.ts`'s plan of the open
+ * tasks under `edges`. Each queue item that carries a weak edge, waits on a blocker or moved gets
+ * `weak`: its place in pass 1's order (`first`) and in both passes' (`place`), its adjustments (kind,
+ * agent-hours, why) and the blockers holding it; the rest get null. The summary counts the tasks that
+ * carry one and those moved `FAR` places or more, and names the radii in force.
+ */
+export function weakView(rows: Row[], edges: WeakEdges, defaultHours: number) {
+  const adjusted = adjustments(rows, edges, new Set(rows.map(r => r.number)));
+  const planned = plan(rows, adjusted, defaultHours);
+  const byNumber = new Map(planned.filter(p => p.adjustments.length || p.held_by.length || p.place !== p.first)
+    .map(p => [p.number, { first: p.first, place: p.place, adjustments: p.adjustments, held_by: p.held_by }]));
+  const summary = {
+    tasks: planned.length, carried: adjusted.size, far: FAR,
+    moved_far: planned.filter(p => Math.abs(p.place - p.first) >= FAR).length,
+    radii: edges.radii.filter(r => rows.some(x => x.number === r.barrier)).map(r => ({ name: r.name, barrier: r.barrier })),
+  };
+  return { byNumber, summary };
+}
+
+export function build(env: Env, today: string = env.today(), edges: WeakEdges | null = null): Record<string, any> {
   const gh = env.schedule, now = env.now();
   const proj = readProject(gh);
   const every = projectItems(gh, proj);
@@ -709,7 +735,8 @@ export function build(env: Env, today: string = env.today()): Record<string, any
   const milestones: Milestone[] = (env.gh("api", `repos/${OWNER}/${REPO}/milestones?state=all&per_page=100`) as any[])
     .map(m => ({ title: m.title, open: m.open_issues, closed: m.closed_issues, due: m.due_on ?? null, description: head(m.description || "", 300) }));
   const row = (n: number) => byRow.get(n);
-  return {
+  const weak = edges === null ? null : weakView(srows, edges, proj.actuals?.median[0] || 1);
+  const out: Record<string, any> = {
     generated: `${new Date(now).toISOString().slice(0, 16)}+00:00`,
     today,
     estimate: {
@@ -732,6 +759,7 @@ export function build(env: Env, today: string = env.today()): Record<string, any
       date: row(i.number)?.iteration_start ?? null,
       hours: pyNumber(row(i.number)?.estimate),
       est_layers: pyNumber(row(i.number)?.est_layers),
+      ...(weak === null ? {} : { weak: weak.byNumber.get(i.number) ?? null }),
     })),
     upstream,
     handoff: handoffView(parkedIssues, waiting.stacks, today),
@@ -739,6 +767,8 @@ export function build(env: Env, today: string = env.today()): Record<string, any
     milestones: milestoneEtas([...milestones].sort(milestoneOrder), queue, hist, ends, planned),
     decisions: decisionsOf(asked),
   };
+  if (weak !== null) out.weak_edges = weak.summary;
+  return out;
 }
 
 // ---- The coverage map
@@ -896,6 +926,7 @@ export function main(argv: string[], env: Env = realEnv): number {
     return value;
   };
   const covPath = option("--coverage");
+  const edgesPath = option("--edges");
   const testsPath = option("--tests");
   if (testsPath !== null && covPath === null) {
     writeErr("trajectory.ts: --tests sets the tests on the coverage map: give --coverage too\n");
@@ -908,7 +939,9 @@ export function main(argv: string[], env: Env = realEnv): number {
     cov = coverageView(JSON.parse(readFileSync(covPath, "utf8")), env.today());
     if (testsPath !== null) testsView(cov, JSON.parse(readFileSync(testsPath, "utf8")), env.today());
   }
-  const data = build(env);
+  // Read first too: a bad weak edges' file stops the build before its GitHub calls.
+  const edges = edgesPath === null ? null : parseEdges(readFileSync(edgesPath, "utf8"));
+  const data = build(env, env.today(), edges);
   if (cov !== null) data.coverage = cov;
   writeFileSync(path, pyDumps(data, { separators: [",", ":"], ensureAscii: true }));
   const e = data.estimate;
@@ -919,6 +952,11 @@ export function main(argv: string[], env: Env = realEnv): number {
     + `room ${room}, cone x${pyFloatRepr(e.factors[1].value)}..x${pyFloatRepr(e.factors[0].value)}, `
     + `queue clears day ${e.clears ? e.clears.days_mid : "None"}; estimates on `
     + `${e.coverage.hours}/${e.coverage.tasks} tasks (hours), ${e.coverage.layers} (layers)\n`;
+  if (data.weak_edges) {
+    const w = data.weak_edges;
+    out += `weak edges: ${w.carried} of ${w.tasks} tasks carry one, ${w.moved_far} moved ${w.far} places or more; radii in force: `
+      + `${w.radii.length ? w.radii.map((r: any) => `#${r.barrier}`).join(", ") : "none"}\n`;
+  }
   if (cov !== null) {
     out += `coverage: ${cov.roots.map((r: any) => `${r.name} ${r.lower}/${r.statements} statements lower`).join("; ")}`
       + `, measured ${cov.measured} at ${cov.verne}\n`;
