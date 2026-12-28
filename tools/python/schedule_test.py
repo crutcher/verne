@@ -1294,6 +1294,50 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class WeakEdgesTest(unittest.TestCase):
+    """`sync --weak-edges` (#3382, layer b): the iterations packed in `schedule.ts plan`'s order."""
+
+    EDGES = {"radii": [], "lowering": {"prefixes": ["lower"], "labels": [], "pull_hours": {"high": 10, "low": 0, "unknown": 10}},
+             "payback": {"horizon_days": 4}, "collisions": []}
+
+    def rows(self):
+        row = lambda n, title, **more: {"number": n, "title": title, "labels": [], "epic": False, "blockers": [],
+                                        "estimate": 4, "saves": None, "subs": [], "milestone": None, **more}
+        return [row(1, "eval: a"), row(2, "eval: b"), row(3, "lower: c"), row(4, "lower: d", blockers=[2]),
+                row(9, "an epic", epic=True)]
+
+    def plan(self, edges):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "edges.json")
+            with open(path, "w") as f:
+                json.dump(edges, f)
+            return schedule.weak_edge_order({}, self.rows(), path)
+
+    def test_a_pulled_item_is_packed_early_but_never_before_its_blocker(self):
+        order, planned = self.plan(self.EDGES)
+        # Each lowering task is pulled 10 h, two and a half tasks' worth: #3 goes first, and #4 waits on #2.
+        self.assertEqual([r["number"] for r in order], [3, 1, 2, 4, 9])
+        by = {p["number"]: p for p in planned}
+        self.assertEqual((by[3]["first"], by[3]["place"]), (3, 1))
+        self.assertEqual((by[4]["first"], by[4]["place"]), (4, 4))
+        self.assertEqual(by[3]["adjustments"][0]["kind"], "lowering")
+        lines = schedule.describe_weak_edges(planned, far=1)
+        self.assertIn("#3: packed at 1, up 2 from pass 1 (lowering -10 h)", lines)
+        self.assertIn("#1: packed at 2, down 1 from pass 1 (others moved)", lines)
+        self.assertIn("2 tasks carry one", lines[-1])
+
+    def test_derive_packs_in_the_given_order(self):
+        order, _ = self.plan(self.EDGES)
+        place = schedule.derive(order, 1)
+        self.assertEqual([place[n] for n in (3, 1, 2, 4)], [0, 1, 2, 3])
+
+    def test_a_bad_edges_file_stops_the_sync(self):
+        with self.assertRaises(SystemExit) as e:
+            self.plan({**self.EDGES, "lowering": {}})
+        self.assertIn("pull_hours", str(e.exception))
+
+
 class CheckTest(unittest.TestCase):
     """`check` resolves the names schedule.py looks up (spill 041)."""
 
