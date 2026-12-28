@@ -145,13 +145,26 @@ scanner uses it before moving past a call.
   an index. Only the table can rule a rival out.
 * The judge follows the actual callee, argument count and outer type
   names through that index. A key distinguishes an instance, a type
-  object and a family with binders. An unknown name excludes nothing.
-  A leaf with no rivals can cover arguments never seen during export.
+  object and a family with binders. For a new declaration, follow its
+  parents to the first declaration in the original image. An old
+  signature can name that ancestor. It cannot name the new child.
+  Keep the child's kind and the full call for the actual comparison.
+  A broken chain or a search exceeding 32 levels gives the unknown
+  key, which excludes nothing. A separate test can require the exact
+  constructor, even when its arguments include a new closure.
 * Each remaining signature must fail to match or lose strictly to the
   selected method. A miss or ambiguity beats nothing. For simple concrete
-  signatures and Any the judge can check new tuples. For harder leaves
-  it needs an exact tuple and Julia's list of omitted matches for that
-  tuple. Every such match must lose even if our subtype test says no.
+  signatures and Any the judge can check new tuples. An empty list
+  can cover arguments never seen during export.
+* For harder leaves, a recorded tuple also carries Julia's list of
+  omitted matches. Each must lose even if our subtype test says no.
+  A trace may need a tuple the image cannot name. A `reserve` leaf
+  then charges every surviving signature as a match. The checker
+  itself can exclude two kinds of conflict in the callee. Two type
+  objects with different nominal declarations cannot be identical.
+  Two instances of the same family with different leading Int64
+  parameters cannot agree either (`Fix{1}` and `Fix{2}`, for example).
+  A bounded variable alone proves neither conflict.
 * A missing branch supplies no evidence. A [complete inventory](tools/README.md#method-inventories)
   or a new ordinary callee without inherited methods can still suffice.
   An exact negative lookup justifies a miss only. The world must lie
@@ -161,7 +174,9 @@ scanner uses it before moving past a call.
 a reached list, or one recorded match without a strict defeat, blocks
 the answer. They assume no particular list contents. They cannot tell
 whether a list is complete. We trust the live table walk, translation,
-head and arity filters, recorded matches and the history of the image.
+ancestry, head and arity filters, recorded matches and the history of
+the image. An exact constructor branch also trusts Julia to test its
+identity against each candidate's first slot with its binders restored.
 An invented empty leaf could pass. Search among held methods and the
 specificity test still depend on [Choice](src/Choice.antt). Compiler
 answers remain borrowed. This check covers ordinary dispatch. It does
@@ -170,6 +185,9 @@ not certify arbitrary reflection, explicit invocation or the evaluator.
 The earlier measurement on 100 short scripts in one shared image grew
 from 5,362,873 to 5,842,857 bytes, 8.95%. The 6,160,713 Julia steps
 stayed the same. Index lookup and comparison still cost host time.
+The extra cost for a new type is a parent walk per slot. Without a
+recorded tuple the judge may have to compare every remaining signature
+for specificity, including ones that would have failed to match.
 A shared image may already contain a method that a separate one lacks.
 [Run the reuse and theorem checks](tools/rivals/README.md) on fresh images.
 Export old inputs again. A saved runner alone cannot acquire an index.

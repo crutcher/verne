@@ -19,6 +19,20 @@ It checks later removals, additions, an unsupported world and
 a call that really has no method. The scanner and the theorem template
 are the ones in this checkout.
 
+For one family the test checks completeness against a separate, tiny
+specification. Read the two declarations of `f` in `reuse.jl`.
+`fallback_present` checks the signature of the method in the initial
+events. `entire_family` checks the full list returned by the real index
+for any fixed argument list in any current definition. It must contain
+the omitted Int signature. The checker reduces one path through the
+tree, with the arguments still unknown.
+
+The specification still assumes those two declarations describe all
+old methods of `f`. For a larger family we would need an independent
+list from the initial world. One could partition it inside the checker,
+proving that each entry occurs in the events or in every leaf where it
+could match. Two lists made by the same filter could share an omission.
+
 The longer test rebuilds the 15 batches behind the scalar and array
 examples in [unknown-base](../../../unknown-base). A scratch copy adds
 observers at ordinary lookup and explicit invocation. They record the

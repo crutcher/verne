@@ -75,16 +75,18 @@ function divide(xs)
 end
 
 # Only use unrestricted residuals for simple, fixed signatures.
+# This includes Tuple{} with no elements or length variables.
 # All other nonempty leaves need a second test against the old table.
 flat(m) = m.sig isa DataType && all(p -> p === Any ||
     (p isa DataType && isempty(p.parameters) && isconcretetype(p) &&
-     !(p <: Core.AnyType || p <: Tuple)), m.sig.parameters)
+     !(p <: Core.AnyType)), m.sig.parameters)
 
 function leaf(ms, ts)
     try
         sigs = Any[ty(m.sig) for m in ms]
         all(flat, ms) && return app("Rv.check", sigs)
         pts = Any[(ty(t), Any[ty(m.sig) for m in ms if t <: m.sig]) for t in ts if !is_new(t) && !Base.has_free_typevars(t)]
+        any(is_new, ts) && return app("Rv.reserve", sigs, pts)
         isempty(pts) ? app("Rv.absent") : app("Rv.points", sigs, pts)
     catch e
         e isa NoPlace || rethrow()
