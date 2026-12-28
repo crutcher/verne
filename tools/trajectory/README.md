@@ -1,7 +1,7 @@
 # The trajectory console
 
 The page of the trajectory console (#1327): https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA. It has
-three tabs, the one shown named in the URL's hash (`#timeline`, `#coverage`, `#decisions`), so a link
+four tabs, the one shown named in the URL's hash (`#timeline`, `#plan`, `#coverage`, `#decisions`), so a link
 or a reload keeps it; the tab bar stays at the top and is sized for a phone. It has no prose beyond one
 folded note on the forecast: other explanations are in hover titles. Time is in days: every ETA is days
 from the build, with its date in the hover title.
@@ -10,6 +10,7 @@ from the build, with its date in the hover title.
   tiles (when the queue clears, ranked items, estimate coverage, in progress, waiting on you, blocked,
   parked upstream reports, and Handoff and Float, counted apart: Handoff is mergeable by the agent
   once triaged, Float is never merged; [FLOW.md](../../FLOW.md#handoff)), and the domain bars.
+- **Plan**: the two passes' reasons for each ranked item, from `--edges` (below).
 - **Coverage**: the Base and stdlib coverage map (below).
 - **Decisions**, its tab showing how many wait: the open `decision` issues (below).
 
@@ -64,6 +65,23 @@ its merged pull requests.
 | Scheduled | Open chunks in Now, Next or Soon: today's, tomorrow's and the next day's iterations (and claimed work), from `trajectory.ts`'s `bandsByDay()`: Now is today's day iteration (and earlier ones), with everything claimed, in review or waiting on a decision; Next is tomorrow's; Soon the day after |
 | Pending | Every other open chunk |
 | Unplanned | What the expected size leaves; a volt mark shows the expected size where the plan runs past it |
+
+## The two passes
+
+The **Plan** tab draws the two-pass planner's reasons (#3382; [docs/PLANNING.md](../../docs/PLANNING.md),
+"Two passes"), from `trajectory.json`'s `weak` on each queue item and its summary `weak_edges`, which
+`trajectory.ts --edges` writes. Without them the tab says the build had no `--edges`.
+
+- **Tiles**: the open tasks that carry a weak edge; the ranked items pulled earlier and pushed later;
+  the tasks moved 5 places or more (`FAR`); the ranked items a blocker holds. Under them, the blast
+  radii in force, each with its barrier issue.
+- **One row per item**, in the order both passes give: its place by blockers alone (pass 1, struck
+  grey) and by both passes, the move (volt when pulled earlier, red when pushed later), and a track of
+  the move over every open task. Then each weak edge of its own: its kind (blast radius, collision,
+  lowering, payback), its signed agent-hours and why, with the net when there are several. Last, the
+  blockers that hold it: its edges would put it before them, so it waits.
+- **Filters**: *Edges* (the default: items with edges of their own), *Moved* (also those displaced by
+  others' moves), *Held*, and *All*; and a search over titles, numbers and reasons.
 
 ## Base and stdlib coverage
 
