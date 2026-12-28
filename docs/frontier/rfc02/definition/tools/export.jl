@@ -894,13 +894,14 @@ const SETUP = Expr[]
 
 # Decode the statements only after loading setup in this process. Each
 # step carries an index in one stream, including any skipped setup steps.
-function captured_inputs(serialization, inputs, bytes)
+function captured_inputs(serialization, inputs, bytes, written)
     io = IOBuffer(bytes)
     reader = serialization.Serializer(io)
     saved = Any[]
     while !eof(io)
         push!(saved, serialization.deserialize(reader))
     end
+    length(saved) == written || error("the lowerer saved ", written, " objects, and here are ", length(saved))
     for (_, steps) in inputs, i in eachindex(steps)
         kind, n = steps[i]
         kind in (:thunk, :value, :stdout, :stderr) || error("cannot replay a rejected statement")
@@ -909,8 +910,20 @@ function captured_inputs(serialization, inputs, bytes)
     inputs
 end
 
+"""
+The program is alone in `Main`, as in a plain Julia: the names of this module and of the prelude go before it runs, and what is here finds both without
+them. A file that brings this one in for its own use keeps them.
+"""
+function leave_main()
+    abspath(PROGRAM_FILE) == @__FILE__() || return
+    for (n, m) in (:Export => @__MODULE__, :Prelude => K.P)
+        isdefinedglobal(Main, n) && getglobal(Main, n) === m && Base.delete_binding(Main, n)
+    end
+end
+
 "A lowered statement may already refer to a package or a helper's type. Load it before reading that statement."
 function script_inputs(serialization, path)
+    leave_main()
     open(path) do io
         record = serialization.deserialize(io)
         if record isa Tuple && first(record) === :setup
@@ -919,7 +932,7 @@ function script_inputs(serialization, path)
             record = Base.invokelatest(serialization.deserialize, io)
         end
         record isa Tuple && first(record) === :captured || return record
-        Base.invokelatest(captured_inputs, serialization, record[2], record[3])
+        Base.invokelatest(captured_inputs, serialization, record[2:end]...)
     end
 end
 
@@ -1012,8 +1025,10 @@ end
 # ---- What goes into an image
 
 function begin_with_the_known()
+    plain = Module()        # where a program has given none of these names another meaning
+    Core.eval(plain, :(const Prelude = $(K.P)))
     for (i, line) in enumerate(KNOWN)
-        number(Base.unwrap_unionall(Core.eval(Main, Meta.parse(line))).name) == i - 1 || error("known.txt names one type twice: ", line)
+        number(Base.unwrap_unionall(Core.eval(plain, Meta.parse(line))).name) == i - 1 || error("known.txt names one type twice: ", line)
     end
 end
 
@@ -1529,6 +1544,7 @@ function main(args...)
     program = args[startswith(args[1], "--") ? 2 : 1]
     # a program's own name is all that the image says of where it lies
     Base.include_string(Main, read(program, String), basename(program))
+    leave_main()
     args[1] == "--isolated-native" && return Base.invokelatest(isolated_native, args[3], args[4])
     args[1] == "--alone" && return Base.invokelatest(run_alone)
     args[1] == "--leave" && return Base.invokelatest(run_leaving, args[3])

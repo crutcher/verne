@@ -1,12 +1,17 @@
 # The reference for an example: what rc1 shows for its inputs, each evaluated at top level as the REPL's driver would.
-# The names here are ones that no example has: a `try` that assigns a plain `x` warns, once an example has made a global `x`.
-for s in split(read(ARGS[1], String), "\n\x01\n"; keepempty = false)
-    Core.eval(Main, :(try
-        yardstick_value = include_string(Main, $(String(s)), "REPL")
-        (yardstick_value === nothing || endswith(rstrip($s), ';')) || Base.invokelatest(show, IOContext(stdout, :limit => true, :module => Main), MIME("text/plain"), yardstick_value)
-        (yardstick_value === nothing || endswith(rstrip($s), ';')) || println()
-    catch yardstick_error
-        while yardstick_error isa LoadError; yardstick_error = yardstick_error.error; end
-        print("ERROR: "); Base.invokelatest(showerror, stdout, yardstick_error); println()
-    end))
-end
+# The example is alone in `Main`: this function stands in a module that has no name there, and an example's own `show` or `println` isn't its own.
+Base.invokelatest(Base.Core.eval(Base.Module(:Shown), quote
+    function show_inputs(path)
+        for s in split(read(path, String), "\n\x01\n"; keepempty = false)
+            try
+                value = include_string(Main, String(s), "REPL")
+                (value === nothing || endswith(rstrip(s), ';')) && continue
+                Base.invokelatest(show, IOContext(stdout, :limit => true, :module => Main), MIME("text/plain"), value)
+                Base.invokelatest(println)
+            catch e
+                while e isa LoadError; e = e.error; end
+                Base.invokelatest(print, "ERROR: "); Base.invokelatest(showerror, stdout, e); Base.invokelatest(println)
+            end
+        end
+    end
+end), Base.ARGS[1])

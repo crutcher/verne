@@ -56,6 +56,12 @@ Run the script tests from this folder with
 julia -O1 --startup-file=no --threads=1 -C x86-64 test_setup.jl
 ```
 
+The program is alone in `Main`, as in a plain Julia. The lowerer, the
+exporter and the prelude work in modules without a name there, and the
+exporter takes its own two names away before the program runs. So a program
+can define a `+`, a `show` or an `Export` of its own. Only the entry `t001`
+is there too. `ARGS` and `PROGRAM_FILE` are still those of the tools.
+
 ## When there is no image, or no row
 
 The exporter runs a program several times in one process. Three things can

@@ -86,8 +86,8 @@ function lowered(file: string, docs = false) {
 }
 /** Julia on the script itself. The name is the one that lower.jl gives it, since a warning says where it comes from. */
 const direct = (file: string) => ["-e", 'include_string(Main, read(ARGS[1], String), "program.jl")', file];
-function same(name: string) {
-  const { first, second } = lowered(at(name)), plain = julia(...direct(at(name)));
+function same(name: string, file = at(name)) {
+  const { first, second } = lowered(file), plain = julia(...direct(file));
   expect(plain.code).toBe(0);
   expect(first.err).not.toContain("CANT ");
   expect(julia(...second)).toEqual(plain);
@@ -136,6 +136,39 @@ test("streams: a warning from Julia's C code is in the row of the program that c
   expect(err).toBe("");
   const wrote = { t001: ["", ""], t002: ["", warning("B")], t003: ["", "from Julia\n"], t004: ["before after\n", `left\n${warning("C")}right\n`], t005: ["", ""] };
   for (const [f, [one, two]] of Object.entries(wrote)) expect(row(image, f)).toContain(`struct Nothing empty, ${bytes(one!)}, ${bytes(two!)})`);
+});
+
+test("alone: a script may give its own meaning to every name that the tools use", () => {
+  for (const f of ["+", "push!", "serialize", "open", "write", "println", "Ref", "length", "getindex"]) {
+    const file = join(work, "shadow.jl");
+    writeFileSync(file, `${f}(x, y) = nothing\nBase.println(2)\nBase.println(3)\n`);
+    expect([f, same(f, file).out]).toEqual([f, "2\n3\n"]);
+  }
+});
+
+test("alone: a script finds nothing in Main that a plain Julia doesn't have", () => {
+  const plain = julia(...direct(at("alone"))), { first, wrapped } = lowered(at("alone")), { image } = batch(wrapped);
+  expect(plain.code).toBe(0);
+  expect(plain.out).toBe("Symbol[]\n21ScriptSetup()\n[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n");
+  expect(first).toEqual(plain);
+  expect(row(image, "t001")).toContain(`${bytes(plain.out)}, ${bytes(plain.err)})`);
+});
+
+test("alone: an example may define a show and a println", () => {
+  const file = join(work, "shows.in");
+  writeFileSync(file, ["show(x) = 1", "println(x) = 2;", "print(x) = 3;", "showerror(x, y) = 4;", "[1, 2]", "error(5)", "x = 6"].join("\n\x01\n"));
+  const shown = julia(join(work, "yardstick/show_inputs.jl"), file);
+  expect(shown).toEqual({ code: 0, out: "show (generic function with 1 method)\n2-element Vector{Int64}:\n 1\n 2\nERROR: 5\n6\n", err: "" });
+  expect(julia(...lowered(file, true).second)).toEqual(shown);
+});
+
+test("alone: a statement that got lost is noticed", () => {
+  const { wrapped } = lowered(at("two")), data = wrapped.replace(/\.jl$/, ".jls");
+  const cut = `using Serialization; (tag, inputs, bytes, n) = deserialize(ARGS[1]); serialize(ARGS[1], (tag, inputs, bytes, n + 1))`;
+  expect(julia("-e", cut, data).code).toBe(0);
+  const { code, err, image } = batch(wrapped);
+  expect([code, image]).toEqual([1, undefined]);
+  expect(err).toMatch(/the lowerer saved \d+ objects, and here are \d+/);
 });
 
 test("detours: the exporter's own function isn't in an image, and what it finds is", () => {
