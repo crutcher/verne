@@ -7,7 +7,7 @@
 
 use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
-use crate::process::Event;
+use crate::process::{Cell, Defs, Event};
 
 ghost { use Rattle.eval.specs.Foreign as fx };
 
@@ -160,22 +160,126 @@ pub fn entry_name(e: &Option<Vec<u8>>) -> Vec<u8>
 }
 
 /// A reply as the statement's outcome (`fx.outcome_of`): a refusal ends the run as not supported, naming
-/// the entry (`Exception::ForeignUnbound`); a reply that writes is refused (R4812) until eval applies the
-/// writes (#3378's second layer).
+/// the entry (`Exception::ForeignUnbound`). What a reply writes is `taken`'s.
 pub fn outcome_of(req: &Request, r: Reply) -> Outcome
     ensures { result ≡ fx.outcome_of req.now r }
+{
+    match r {
+        Reply::Returned(v, _) => Outcome::Ok(v),
+        Reply::Threw(e) => Outcome::Thrown(e),
+        Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(req.global, entry_name(&req.entry))),
+    }
+}
+
+/// A copy of a request's buffers, kept to write back after its binding has answered.
+pub fn copy_buffers(bs: &[Buffer]) -> Vec<Buffer>
+    ensures { result ≡ bs.now }
+{
+    let mut out: Vec<Buffer> = Vec::new();
+    for b in bs {
+        out.push(Buffer { place: b.place, bytes: b.bytes.to_vec() });
+    }
+    out
+}
+
+/// Bytes `bs` with `ws` written over them from byte `o`, as far as their end (`fx.patch`).
+fn patch(bs: &mut Vec<u8>, o: usize, ws: &[u8])
+    ensures { bs.new ≡ fx.patch bs.old o ws.now }
+{
+    let mut k = o;
+    for w in ws {
+        if k < bs.len() {
+            bs[k] = *w;
+            k += 1;
+        } else {
+            return;
+        }
+    }
+}
+
+/// Buffer `i`'s bytes with the writes among `ws` into buffer `i` made, in order (`fx.patch_writes`).
+fn patch_writes(i: usize, bs: &mut Vec<u8>, ws: &[Write])
+    ensures { bs.new ≡ fx.patch_writes i bs.old ws.now }
+{
+    for w in ws {
+        if w.buffer == i {
+            patch(bs, w.offset, &w.bytes);
+        }
+    }
+}
+
+/// Cell `c` with its contents read back from a buffer's bytes (`fx.decode`): none yet, so every write is
+/// refused (R4813).
+fn decode(ds: &Defs, c: &Cell, bs: &[u8]) -> Option<Cell>
+    ensures { result ≡ fx.decode ds.now c.now bs.now }
+{
+    None
+}
+
+/// The buffers `bufs` written back into the heap `h`, each with the writes `ws` into it made
+/// (`fx.write_back`): whether every cell took its bytes. It stops at the first that doesn't.
+fn write_back(ds: &Defs, bufs: Vec<Buffer>, ws: &[Write], h: &mut Vec<Cell>) -> bool
+    ensures { result ≡ (fx.write_back (fx.decode ds.now) 0 bufs ws.now h.old).0 }
+    ensures heap { h.new ≡ (fx.write_back (fx.decode ds.now) 0 bufs ws.now h.old).1 }
+{
+    let mut i: usize = 0;
+    for b in bufs {
+        let Buffer { place, bytes } = b;
+        let mut bs = bytes;
+        patch_writes(i, &mut bs, ws);
+        if place >= h.len() {
+            return false;
+        }
+        match decode(ds, &h[place], &bs) {
+            Some(c) => {
+                h[place] = c;
+            }
+            None => {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A reply taken against the heap `h` (`fx.taken`), given its request's buffers `bufs`, kind `global` and
+/// entry name `name`: its outcome, with its writes made in `h`. A reply that writes outside `bufs` is refused
+/// (R4814) before anything is written; one whose cell can't take its bytes, at that cell (R4813).
+pub fn taken(bufs: Vec<Buffer>, global: bool, name: Vec<u8>, r: Reply, ds: &Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).0 }
+    ensures heap { h.new ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).1 }
 {
     match r {
         Reply::Returned(v, ws) => {
             if ws.is_empty() {
                 Outcome::Ok(v)
+            } else if !writes_named(&bufs, &ws) {
+                Outcome::Thrown(Exception::Refused(4814))
+            } else if write_back(ds, bufs, &ws, h) {
+                Outcome::Ok(v)
             } else {
-                Outcome::Thrown(Exception::Refused(4812))
+                Outcome::Thrown(Exception::Refused(4813))
             }
         }
         Reply::Threw(e) => Outcome::Thrown(e),
-        Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(req.global, entry_name(&req.entry))),
+        Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(global, name)),
     }
+}
+
+/// Whether every write in `ws` lies in one of the buffers `bufs` (`fx.writes_named`).
+fn writes_named(bufs: &[Buffer], ws: &[Write]) -> bool
+    ensures { result ≡ fx.writes_named bufs.now ws.now }
+{
+    for w in ws {
+        if w.buffer >= bufs.len() {
+            return false;
+        }
+        if w.offset > bufs[w.buffer].bytes.len() || w.bytes.len() > bufs[w.buffer].bytes.len() - w.offset {
+            return false;
+        }
+    }
+    true
 }
 
 /// The refusing binding (`fx.refuse`): it keeps no state and binds no name, so it refuses every request
@@ -209,5 +313,34 @@ impl Foreign for Vec<Event> {
 
     fn call(&mut self, req: Request) -> Reply {
         Reply::Refused(refusal(&req))
+    }
+}
+
+/// The filling binding (`fx.fill`, #3378): the tests' writer until a `Ptr` is a value (#3380). It binds
+/// every name, answering `nothing` after writing byte 1 at the start of the request's first buffer; a
+/// computed pointer it refuses.
+#[derive(Drop)]
+pub struct Filling {}
+
+impl Foreign for Filling {
+    ghost S = { ⊤ };
+
+    ghost state = { λ _. tt };
+
+    ghost answer = { fx.fill };
+
+    ghost binds = { fx.binds_all };
+
+    fn call(&mut self, req: Request) -> Reply {
+        match &req.entry {
+            Some(_) => {
+                let mut bytes: Vec<u8> = Vec::new();
+                bytes.push(1);
+                let mut ws: Vec<Write> = Vec::new();
+                ws.push(Write { buffer: 0, offset: 0, bytes });
+                Reply::Returned(Value::Nothing, ws)
+            }
+            None => Reply::Refused(Refusal::Pointer),
+        }
     }
 }
