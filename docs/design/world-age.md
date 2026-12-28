@@ -194,7 +194,8 @@ partitions need the ranges, and the messages print world numbers.
   - the counter `W`;
   - method entries `{signature, method, min, max = ∞}`;
   - binding partitions per name, `[min, max] ↦ kind and restriction` (a constant's value, a global's
-    declared type), and each global's one value cell, which has no range;
+    declared type), and each global's one value cell, which has no range (the shape is in since
+    #2875: `Process.antt`'s `Global`, one partition per binding until #2876);
   - each frame's current world `cw`.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
   lowered code, which defines nothing, needn't emit it. M7's lowering emits it where

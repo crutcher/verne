@@ -10,7 +10,7 @@ use types::{builtins, Decl, Node};
 use types::gstore::{GArg, GNode};
 use types::gmatch::peel;
 use types::structs::TypeName;
-use dispatch::{new_cache, Cache, Entry};
+use dispatch::{covers, new_cache, Cache, Entry, Range};
 use crate::code::Code;
 use show::{push_quoted, Show, Text};
 
@@ -82,16 +82,132 @@ impl Model for BindingKind {
     ghost Typed = { pr.typed };
 }
 
-/// A global of Main: its name and its binding.
+/// A partition's kind and restriction (`pr.PartKind`, #2875; 1.14's `PARTITION_KIND_*`): a global, whose
+/// value is the cell's; declared with no value; a constant, its value; an explicit import; a global with
+/// a declared type, its handle.
+#[derive(Clone, Drop)]
+pub enum PartKind {
+    Var,
+    Declared,
+    Constant(Value),
+    Imported(u32, Vec<u8>, bool),
+    Typed(u32),
+}
+
+impl Model for PartKind {
+    ghost Value = { pr.PartKind };
+    ghost Var = { pr.var_p };
+    ghost Declared = { pr.declared_p };
+    ghost Constant = { pr.constant_p };
+    ghost Imported = { pr.imported_p };
+    ghost Typed = { pr.typed_p };
+}
+
+/// A partition of a binding (`pr.Partition`): the store's versions it covers, and its kind there.
+#[derive(Drop)]
+pub struct Partition {
+    pub live: Range,
+    pub kind: PartKind,
+}
+
+/// A copy, proved equal to the original.
+impl Clone for Partition {
+    ghost is_clone = { λ original copy. copy ≡ original };
+
+    fn clone(&self) -> Partition {
+        Partition { live: Range { first: self.live.first, last: self.live.last }, kind: self.kind.clone() }
+    }
+}
+
+impl Model for Partition {
+    ghost Value = { pr.Partition };
+    ghost Partition = { λ live kind. record { live = live; kind = kind } };
+}
+
+/// A global (`pr.Global`, #2875): its name, a chain of partitions (the newest, then the older ones,
+/// newest first) and one value cell, which has no range. Every binding has one partition for now,
+/// covering every version (`global_of`); a read is `kind_of`.
 #[derive(Clone, Drop)]
 pub struct Global {
     pub name: Vec<u8>,
-    pub kind: BindingKind,
+    pub part: Partition,
+    pub older: Vec<Partition>,
+    pub cell: Option<Value>,
 }
 
 impl Model for Global {
     ghost Value = { pr.Global };
-    ghost Global = { λ name kind. record { name = name; kind = kind } };
+    ghost Global = { λ name part older cell. record { name = name; part = part; older = older; cell = cell } };
+}
+
+/// A binding kind as a partition's kind and the cell's value (`pr.split`).
+pub fn split(k: BindingKind) -> (PartKind, Option<Value>)
+    ensures { result ≡ pr.split k }
+{
+    match k {
+        BindingKind::Assigned(v) => (PartKind::Var, Some(v)),
+        BindingKind::Declared => (PartKind::Declared, None),
+        BindingKind::Constant(v) => (PartKind::Constant(v), None),
+        BindingKind::Imported(j, m, x) => (PartKind::Imported(j, m, x), None),
+        BindingKind::Typed(h, ov) => (PartKind::Typed(h), ov),
+    }
+}
+
+/// A partition's kind read with the cell (`pr.join`).
+pub fn join(q: PartKind, c: Option<Value>) -> BindingKind
+    ensures { result ≡ pr.join q c }
+{
+    match q {
+        PartKind::Var => match c {
+            Some(v) => BindingKind::Assigned(v),
+            None => BindingKind::Declared,
+        },
+        PartKind::Declared => BindingKind::Declared,
+        PartKind::Constant(v) => BindingKind::Constant(v),
+        PartKind::Imported(j, m, x) => BindingKind::Imported(j, m, x),
+        PartKind::Typed(h) => BindingKind::Typed(h, c),
+    }
+}
+
+/// The binding named `n` that is `k` at every version (`pr.global_of`): one partition.
+pub fn global_of(n: Vec<u8>, k: BindingKind) -> Global
+    ensures { result ≡ pr.global_of n k }
+{
+    let (q, c) = split(k);
+    Global { name: n, part: Partition { live: Range { first: 0, last: None }, kind: q }, older: Vec::new(), cell: c }
+}
+
+/// `g` made `k`, its name kept (`pr.rebind`).
+pub fn rebind(g: &mut Global, k: BindingKind)
+    ensures { g.new ≡ pr.rebind k g.old }
+{
+    let (q, c) = split(k);
+    g.part = Partition { live: Range { first: 0, last: None }, kind: q };
+    g.older = Vec::new();
+    g.cell = c;
+}
+
+/// What a read of `g` gives (`pr.kind_of`): its newest partition's kind, with the cell.
+pub fn kind_of(g: &Global) -> BindingKind
+    ensures { result ≡ pr.kind_of g.now }
+{
+    join(g.part.kind.clone(), g.cell.clone())
+}
+
+/// What a read of `g` at version `v` gives (`pr.kind_at`): the kind of the first partition of its chain
+/// that covers `v`, with the cell; `None` where none does. A plain search (ADR 0011).
+pub fn kind_at(v: u64, g: &Global) -> Option<BindingKind>
+    ensures { result ≡ pr.kind_at v g.now }
+{
+    if covers(&g.part.live, v) {
+        return Some(join(g.part.kind.clone(), g.cell.clone()));
+    }
+    for q in &g.older {
+        if covers(&q.live, v) {
+            return Some(join(q.kind.clone(), g.cell.clone()));
+        }
+    }
+    None
 }
 
 /// What the program has defined (#654, `pr.Defs`): the type store, the declarations (the builtins,
@@ -668,9 +784,9 @@ pub fn module_globals() -> Vec<Global>
     ensures { result ≡ pr.module_globals }
 {
     let mut gs: Vec<Global> = Vec::new();
-    gs.push(Global { name: b"Core".to_vec(), kind: BindingKind::Constant(base::values::core_module()) });
-    gs.push(Global { name: b"Base".to_vec(), kind: BindingKind::Constant(base::values::base_module()) });
-    gs.push(Global { name: b"Main".to_vec(), kind: BindingKind::Constant(base::values::main_module()) });
+    gs.push(global_of(b"Core".to_vec(), BindingKind::Constant(base::values::core_module())));
+    gs.push(global_of(b"Base".to_vec(), BindingKind::Constant(base::values::base_module())));
+    gs.push(global_of(b"Main".to_vec(), BindingKind::Constant(base::values::main_module())));
     gs
 }
 
@@ -692,7 +808,7 @@ pub fn find(globals: &[Global], n: &[u8]) -> Option<BindingKind>
 {
     for g in globals {
         if same(&g.name, n) {
-            return Some(g.kind.clone());
+            return Some(kind_of(g));
         }
     }
     None
@@ -824,12 +940,12 @@ pub fn assign(globals: &mut Vec<Global>, n: &[u8], v: Value)
     let mut k: usize = 0;
     while k < globals.len() {
         if same(&globals[k].name, n) {
-            globals[k].kind = BindingKind::Assigned(v);
+            rebind(&mut globals[k], BindingKind::Assigned(v));
             return;
         }
         k += 1;
     }
-    globals.push(Global { name: copy(n), kind: BindingKind::Assigned(v) });
+    globals.push(global_of(copy(n), BindingKind::Assigned(v)));
 }
 
 /// `n` bound as a constant to `v`, a function or any value (`pr.define_const`, #654, #1867).
@@ -839,12 +955,12 @@ pub fn define_const(globals: &mut Vec<Global>, n: &[u8], v: Value)
     let mut k: usize = 0;
     while k < globals.len() {
         if same(&globals[k].name, n) {
-            globals[k].kind = BindingKind::Constant(v);
+            rebind(&mut globals[k], BindingKind::Constant(v));
             return;
         }
         k += 1;
     }
-    globals.push(Global { name: copy(n), kind: BindingKind::Constant(v) });
+    globals.push(global_of(copy(n), BindingKind::Constant(v)));
 }
 
 /// `n`'s binding made `k` (`pr.set_kind`, #2351), in its place if it was bound.
@@ -854,12 +970,12 @@ pub fn set_kind(globals: &mut Vec<Global>, n: &[u8], k: BindingKind)
     let mut i: usize = 0;
     while i < globals.len() {
         if same(&globals[i].name, n) {
-            globals[i].kind = k;
+            rebind(&mut globals[i], k);
             return;
         }
         i += 1;
     }
-    globals.push(Global { name: copy(n), kind: k });
+    globals.push(global_of(copy(n), k));
 }
 
 /// What `Core.declare_global(Main, :n, s)` makes of `n`'s binding, if it changes it (`pr.declared_kind`,
@@ -1045,7 +1161,7 @@ pub fn new_module(p: &mut Process, n: &[u8], par: u32, bare: bool) -> Option<u32
                 sh.push(46);
                 print::append(&mut sh, n);
                 let mut gs: Vec<Global> = Vec::new();
-                gs.push(Global { name: copy(n), kind: BindingKind::Constant(Value::Module(k, Box::new(copy(&sh)))) });
+                gs.push(global_of(copy(n), BindingKind::Constant(Value::Module(k, Box::new(copy(&sh))))));
                 p.store.modules.push(UserModule { name: copy(n), parent: par, full: f, shown: sh, globals: gs, bare, space: space0() });
                 Some(k)
             } else {
@@ -1371,7 +1487,7 @@ pub fn new_root(p: &mut Process, n: &[u8]) -> Option<u32>
         let mut f: Vec<Vec<u8>> = Vec::new();
         f.push(copy(n));
         let mut gs: Vec<Global> = Vec::new();
-        gs.push(Global { name: copy(n), kind: BindingKind::Constant(Value::Module(k, Box::new(copy(n)))) });
+        gs.push(global_of(copy(n), BindingKind::Constant(Value::Module(k, Box::new(copy(n))))));
         p.store.modules.push(UserModule { name: copy(n), parent: k, full: f, shown: copy(n), globals: gs, bare: false, space: space0() });
         Some(k)
     } else {
