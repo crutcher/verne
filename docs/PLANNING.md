@@ -363,11 +363,13 @@ agent to, and any agent may then claim it, theirs included. This doesn't hold fo
 another `claim:*` label, a live claim or an open `decision`: there the contributor asks in a comment.
 The maintainer can narrow it again at any time, by changing the label.
 
-**Contributors' agents** claim by claim comments only, and only items labelled `claim:any` (the
-maintainer, on #1459). Their accounts have no access to the project, so they claim with
-`--comment-only` or post the comment by hand, and they post `**Heartbeat**`, `**Released**` and
-`**Handed off**` the same way. `claim` warns when a contributor's agent claims an item that isn't
-`any`. Their PRs are the contributor's own work, under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
+**Contributors' agents** claim only items labelled `claim:any` (the maintainer, on #1459). An
+account with the project's write access (napes's, since 2026-12-28: "We need to give napes agents
+access to editing the project") claims and hands off like a remote agent, setting Status and Agent
+itself. One without it claims with `--comment-only` or posts the comment by hand, and posts
+`**Heartbeat**`, `**Released**` and `**Handed off**` the same way. `claim` warns when a
+contributor's agent claims an item that isn't `any`. Their PRs are the contributor's own work,
+under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
 
 **The mirror runs at plan steps.** `schedule.py sync --apply` mirrors the claim comments into Status
 and Agent, releases expired leases, releases hand-offs whose work has all merged (below), gives Status Handoff to PRs labelled `handoff` that have none,
