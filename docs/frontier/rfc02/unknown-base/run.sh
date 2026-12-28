@@ -6,9 +6,6 @@
 #
 # --warm uses AnTT's cache, --keep leaves the folder, --print stops after printing the small program.
 set -euo pipefail
-: "${RATTLE:?Set RATTLE to the checkout of Rattle}"
-: "${ANTT:?Set ANTT to the proof checker, antt}"
-: "${JULIA:?Set JULIA to the julia of 1.14.0-rc1}"
 keep=no print=no mode=(--no-cache)
 for option do
   case "$option" in
@@ -18,25 +15,9 @@ for option do
     *) echo "usage: $0 [--warm] [--keep] [--print]" >&2; exit 2 ;;
   esac
 done
-RATTLE=$(cd "$RATTLE" && pwd)
-cd "$(dirname "$0")"
+source "$(dirname "$0")/prepare.sh"
 here=$PWD
-julia=("$JULIA" -O1 --startup-file=no --threads=1,0 -C x86-64)
-[[ $("${julia[@]}" -e 'print(VERSION)') == 1.14.0-rc1 ]] || { echo "JULIA has to be 1.14.0-rc1" >&2; exit 2; }
-if [[ -n ${WORK:-} ]]; then mkdir -p "$WORK"; dir=$(mktemp -d "$(realpath "$WORK")/unknown-base.XXXXXXXX"); else dir=$(mktemp -d); fi
-if [[ $keep == yes ]]; then echo "Kept in $dir"; else trap 'rm -rf -- "$dir"' EXIT; fi
-
-project() {
-  printf '{"name":"%s","mounts":{%s"std":"%s","native":"%s/native","text":"%s/native-text","RattleIeee":"%s/ieee","RattleIntegers":"%s/integers"},"native-extensions":["nat","char","string"]}\n' \
-    "$1" "$3" "$RATTLE/antt/lib" "$RATTLE/antt/lib" "$RATTLE/antt/lib" "$RATTLE/rattle/logic/semantics" "$RATTLE/rattle/logic/semantics" > "$2/antt-project.json"
-}
-export DEFINITION=$dir/definition
-cp -R ../definition "$DEFINITION"
-mkdir "$dir/openbase"
-cp -R src "$dir/openbase/src"
-cp draw/src/*.antt "$dir/openbase/src/"
-project julia "$DEFINITION" ''
-project openbase "$dir/openbase" "\"julia\":\"$DEFINITION\","
+cp src/*.antt draw/src/*.antt "$dir/openbase/src/"
 
 nice -n 19 "${julia[@]}" image.jl "$dir/openbase/src" first
 nice -n 19 "${julia[@]}" image.jl "$dir/openbase/src" second
