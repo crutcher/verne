@@ -418,6 +418,37 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
 }
 
 /**
+ * A name that two layers each define in one file, or that a layer defines where the file already does,
+ * merges cleanly and doesn't build (B97: #3170 and #3165 each added `va_call` to lower's `lib.rt`; Rattle
+ * said "the name `va_call` is already taken" after a four-minute build, spill 116). For each name the
+ * batch adds a top-level definition of (`definedName` on an unindented added line of a `.rt` or `.antt`
+ * file), the file's top-level definitions of it at HEAD: two or more is a finding. Indented definitions
+ * (a method in an `impl`, a constructor) are left out, as a name may repeat there.
+ */
+export function definedTwice(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.rt", "*.antt"], cwd).stdout;
+  const added = new Map<string, Set<string>>();
+  let file = "";
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { file = line === "+++ /dev/null" ? "" : line.slice(6); continue; }
+    if (line.startsWith("--- ") || !line.startsWith("+") || file === "" || /^\s/.test(line.slice(1))) continue;
+    const n = definedName(line.slice(1), file);
+    if (n) added.set(file, (added.get(file) ?? new Set()).add(n));
+  }
+  const out: Finding[] = [];
+  for (const [f, names] of [...added].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const path = join(cwd, f);
+    if (!existsSync(path)) continue;
+    const lines = readFileSync(path, "utf8").split("\n");
+    for (const n of [...names].sort()) {
+      const at = lines.flatMap((l, i) => (!/^\s/.test(l) && definedName(l, f) === n ? [i + 1] : []));
+      if (at.length > 1) out.push({ check: "defined twice", detail: `\`${n}\`: ${f}:${at.join(",")}` });
+    }
+  }
+  return out;
+}
+
+/**
  * The `from Rattle.C.M use a, b` imports in some AnTT lines, with their indented continuation lines: each
  * name with its module and the line it is on. Modules outside `Rattle.` (Rattle's own `core`, `std`) are
  * left out.

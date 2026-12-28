@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { changedPackages, crateTargets, closingCitations, rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, crateTargets, closingCitations, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -51,6 +51,24 @@ test("definitions in Rattle and AnTT, and the ones a diff removes for good", () 
   expect(definedName("  let x : ℕ = 1", "a.antt")).toBeNull();
   const diff = "+++ b/a.rt\n-pub fn gone(x: u64) -> u64\n-fn moved() {}\n+++ b/b.rt\n+fn moved() {}\n";
   expect(removedDefinitions(diff)).toEqual(["gone"]);
+});
+
+test("a name two layers each define in one file (B97's va_call, spill 116)", () => {
+  const { work, commit } = fixture();
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\n", "main");
+  commit("Spec.antt", "abbrev pub old : ℕ\nold = 1\n", "main's spec");
+  commit("m.rt", "impl A {\n    fn new() -> A { A }\n}\nimpl B {\n    fn new() -> B { B }\n}\nfn twice() {}\nfn twice() {}\n", "main's own repeats");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\npub fn va_call(n: u64) -> u64 { n }\n", "a layer adds va_call");
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\npub fn va_call(n: u64) -> u64 { n }\nfn va_call(m: u64) -> u64 { m }\n", "another adds it too");
+  commit("Spec.antt", "abbrev pub old : ℕ\nold = 1\nabbrev pub old : ℕ\nold = 2\n", "a layer defines main's name again");
+  expect(definedTwice(run, work, "origin/main").map(f => f.detail)).toEqual(["`old`: Spec.antt:1,3", "`va_call`: lib.rt:2,3"]);
+  // Main's own repeats, and names in `impl` blocks, are no layer's doing.
+  commit("m.rt", "impl A {\n    fn new() -> A { A }\n}\nimpl B {\n    fn new() -> B { B }\n}\nfn twice() {}\nfn twice() {}\nfn fresh() {}\n", "a new name beside them");
+  commit("lib.rt", "pub fn base() -> u64 { 1 }\npub fn va_call(n: u64) -> u64 { n }\nfn va_splat(m: u64) -> u64 { m }\n", "renamed");
+  commit("Spec.antt", "abbrev pub old : ℕ\nold = 1\n", "dropped");
+  expect(definedTwice(run, work, "origin/main")).toEqual([]);
 });
 
 test("a name one layer removes and another still uses (B31's closed_of)", () => {
