@@ -261,6 +261,16 @@ end
 
 const HELD = Dict{Ptr{Cvoid},Tuple{Object,Any}}()       # by where they lie in this process, and kept, so that they stay there
 
+# A pointer that PCRE2 gave means nothing in an image. A compiled pattern becomes an object with its text and options, from which the
+# definition compiles it again (src/PCRE.antt). A match context becomes an object without cells.
+function pcre_handle(p, re = nothing)
+    p == C_NULL && return val(p)
+    h = object(Union{}, 0, re === nothing ? "a match context of PCRE2" : "a pattern of PCRE2")
+    re === nothing || push!(h.cells, app("some", app("sym", text(re.pattern))), app("some", val(re.compile_options)))
+    app("ptr", ty(typeof(p)), app("inside", app("start", h.start)), 0)
+end
+match_contexts(@nospecialize(x)) = x isa GenericMemory && x === Base.PCRE.THREAD_MATCH_CONTEXTS.ref.mem
+
 "The object for a String, a Memory, or another mutable thing. Each is made once. Two equal texts are two objects, if they are two in rc1."
 function held(@nospecialize(x))
     at = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x)
@@ -271,6 +281,11 @@ function held(@nospecialize(x))
     cell(there, i, f) = push!(o.cells, there(x, i) ? app("some", val(f(x, i))) : app("none"))
     if x isa String
         append!(o.cells, map(byte, codeunits(x)), [byte(0x00)])
+    elseif x isa Regex
+        foreach(i -> cell(isdefined, i, getfield), 1:3)
+        push!(o.cells, app("some", pcre_handle(x.regex, x)))
+    elseif match_contexts(x)
+        foreach(p -> push!(o.cells, app("some", pcre_handle(p))), x)
     elseif x isa GenericMemory
         foreach(i -> cell(isassigned, i, getindex), eachindex(x))
     else
@@ -322,6 +337,7 @@ function writable(@nospecialize(x), seen = Base.IdSet{Any}())
     if ismutabletype(T)
         x in seen && return true
         length(push!(seen, x)) > 10_000 && return false
+        (x isa Regex || match_contexts(x)) && return true
         x isa GenericMemory && return length(x) <= 10_000 && (numbers(eltype(x)) || all(i -> !isassigned(x, i) || writable(x[i], seen), eachindex(x)))
         T.name.module === Core && !(x isa Union{Array,Expr,Core.Box,Core.CodeInfo}) && return false
         x isa IdDict && !fits_any_hash(x.ht) && return false
@@ -451,8 +467,12 @@ function stmt(@nospecialize(s), used::Bool)
     app("eval", rhs(s))
 end
 
-"Every operand of a statement, wherever it stands in it."
+bundled(@nospecialize(x)) = x isa GlobalRef && x.name in (:PCRE_LIB, :libgmp, :libmpfr) && Base.moduleroot(x.mod) === Base
+in_bundled(@nospecialize(x)) = x isa Expr && x.head in (:foreigncall, :foreignglobal) && Meta.isexpr(x.args[1], :tuple, 2) && bundled(x.args[1].args[2])
+
+"Every operand of a statement, wherever it stands in it. The name of a library that comes with Julia is none: the image has only the function's name."
 function operands(f, @nospecialize(x))
+    in_bundled(x) && return foreach(y -> operands(f, y), [x.args[1].args[1]; x.args[2:end]])
     x isa Expr ? foreach(y -> operands(f, y), x.args) :
         x isa Core.ReturnNode ? isdefined(x, :val) && operands(f, x.val) :
         x isa Core.GotoIfNot ? operands(f, x.cond) :
