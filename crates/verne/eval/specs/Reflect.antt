@@ -9,13 +9,13 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, refused, fixed, typ, ty_a, ty_g, function, bool, type_error_in, field_error, instance, tuple, symbol, int, float, nothing, to_list, ref, error_exception, of_list, inexact_error, bounds_error, Exception, identical
-from Rattle.base.specs use argument_error, str, var_k, undef_ref_error
+from Rattle.base.specs use argument_error, str, var_k, undef_ref_error, thrown_value
 from Rattle.base.specs use overflow_error, divide_error, domain_error
 use Rattle.base.specs.Float64 as f64
 from RattleIeee.Float use Float
 from RattleOwnership.References use RefValue
 from native.Bool use leb
-from std.Bool use true
+from std.Bool use true, not
 from Rattle.types.types use Nominal, Union, builtins-INT64, builtins-FLOAT64, builtins-BOOL, builtins-INTEGER, builtins-SIGNED, builtins-ABSTRACTFLOAT, builtins-NOTHING,
     Any, Bottom, Tuple, Vararg, TypeEgal, builtins-DATATYPE, builtins-UNIONALL, builtins-TYPEEQ, builtins-TYPEEGAL, builtins-UNITRANGE_INT64
 use Rattle.base.specs.Print as pt
@@ -35,7 +35,7 @@ from Rattle.types.specs.GStore use put_g
 use Rattle.types.specs.GRefute as sr
 use Rattle.types.specs.GSets as sgs
 from Rattle.facts.specs.Lemmas.State use Step, step_value
-from RattleGenerated.Prelude use ⊤
+from RattleGenerated.Prelude use ⊤, Result, Ok, Err
 from Rattle.types.specs use intern
 from std.List use ◌++◌, map
 use Rattle.types.specs.Normal as nm
@@ -641,6 +641,26 @@ call_defs n vs ds =
               (cond (ops.is_typevar (b.op_of n) || ops.is_unionall (b.op_of n)) (pm.where_op n vs ds)
                 (cond (ops.is_sizeof (b.op_of n)) (on1 sizeof_of (bytes "sizeof") vs ds) (thrown unsupported, ds))))))))
 
+-- The first of the declarations `ds`, counting from `i`, that is named `n` with no qualifier (#2898): one
+-- Core, Base or Main declares, not a user module's (`Main.M.`). None if none is.
+abbrev pub decl_named : List Decl → List ℕ → ℕ → Option ℕ
+decl_named [] n i = none
+decl_named (dc ∷ ds) n i = cond (same (Decl.name dc) n && eqb (length (Decl.qual dc)) 0) (some i) (decl_named ds n (suc i))
+
+-- An instance of Base's own exception type `n` with the message `m` (#2898): `n("m")`, of the first
+-- declaration of that name, if Base's source made it (`bases_decl`), as `throw` of one gave base's exception
+-- (`base_exception`). Base declares its types before any program's, so a program's own type of that name is
+-- never taken for it. None if Base's source didn't declare it, and for a declaration past 32 bits (no run has
+-- that many).
+abbrev pub base_of : Defs → List ℕ → List Value → Option Value
+base_of ds n fs = elim (decl_named (Defs.decls ds) n 0) [
+  | some k ↦ cond (bases_decl ds k && ltb k 4294967296) (some (instance k n (tuple (of_list fs)))) none
+  | none ↦ none
+]
+
+abbrev pub base_instance : Defs → List ℕ → List ℕ → Option Value
+base_instance ds n m = base_of ds n (str m ∷ [])
+
 -- ---- Mutable instances' fields (#740, mutable structs layer 2b)
 
 -- Cell `c`'s field `k`, in heap `h`.
@@ -658,6 +678,57 @@ getprop (ref d c n) (symbol x) ds h = elim (find_field (fields_of (Defs.decls ds
   | none ↦ thrown (field_error n x (fields_of (Defs.decls ds) d))
 ]
 getprop v w ds h = (getproperty_of v w ds).0
+
+-- ---- Atomic fields and memory orders (#3307)
+
+-- rc2's `jl_get_atomic_order` (src/builtins.c): the memory order a symbol names for an access that loads
+-- (`l`), stores (`s`) or both, numbered as rc2's `jl_memory_order`: 0 `:not_atomic`, 1 `:unordered` (a
+-- load or a store, not both), 2 `:monotonic`, 4 `:acquire` (a load), 5 `:release` (a store), 6
+-- `:acquire_release` (both), 7 `:sequentially_consistent`. None for any other symbol, or for one the
+-- access can't take: rc2's invalid ordering. Verne runs one task, so an access in any order reads and
+-- writes as a plain one does; only the errors depend on the order.
+abbrev pub atomic_order : List ℕ → Bool → Bool → Option ℕ
+atomic_order o l s = cond (same o (bytes "not_atomic")) (some 0)
+  (cond (same o (bytes "unordered") && ((l && not s) || (s && not l))) (some 1)
+    (cond (same o (bytes "monotonic") && (l || s)) (some 2)
+      (cond (same o (bytes "acquire") && l) (some 4)
+        (cond (same o (bytes "release") && s) (some 5)
+          (cond (same o (bytes "acquire_release") && (l && s)) (some 6)
+            (cond (same o (bytes "sequentially_consistent")) (some 7) none))))))
+
+-- rc2's `ConcurrencyViolationError(m)` (its `jl_atomic_error`), thrown as a program's `throw` of the
+-- instance throws it: of the type Base's source declared (`boot.jl`, `base_instance`); refused (R2053) if
+-- it didn't.
+abbrev pub cve : Defs → List ℕ → Exception
+cve ds m = elim (base_instance ds (bytes "ConcurrencyViolationError") m) [ | some v ↦ thrown_value v | none ↦ refused 2053 ]
+
+-- An access's order argument `v`, for the builtin `f`: the order it names (`atomic_order`), or rc2's error,
+-- `invalid atomic ordering` for a symbol that names none the access can take, and its `TypeError` for any
+-- other value.
+abbrev pub order_arg : List ℕ → Value → Bool → Bool → Defs → Result ℕ Exception
+order_arg f (symbol o) l s ds = elim (atomic_order o l s) [ | some k ↦ Ok k | none ↦ Err (cve ds (bytes "invalid atomic ordering")) ]
+order_arg f v l s ds = Err (type_error_in f [] (bytes "Symbol") v)
+
+-- Whether declaration `d`'s field `k` is atomic (`@atomic`): none is yet, as lowering marks none.
+abbrev pub atomic_field : Defs → ℕ → ℕ → Bool
+atomic_field ds d k = false
+
+-- rc2's text for `f`'s access in an order that doesn't fit the field: an atomic field (`a`) or not, written
+-- (`w`) or read.
+abbrev pub misfit_text : List ℕ → Bool → Bool → List ℕ
+misfit_text f a w = f ++ cond a (bytes ": atomic field cannot be ") (bytes ": non-atomic field cannot be ")
+  ++ cond w (bytes "written") (bytes "accessed") ++ cond a (bytes " non-atomically") (bytes " atomically")
+
+-- Whether an access in the order `o` misfits a field that is atomic (`a`) or not: an atomic one's in
+-- `:not_atomic` (0), or another's in any other order.
+abbrev pub misfits : Bool → ℕ → Bool
+misfits a o = cond a (eqb o 0) (not (eqb o 0))
+
+-- The error, if any, for `f`'s access of declaration `d`'s field `k` in the order `o`, written (`w`) or
+-- read: rc2's `ConcurrencyViolationError` when the order misfits the field. A write with no order is
+-- `:not_atomic`; a read with none never comes here, as rc2 lets it read either.
+abbrev pub order_misfit : Defs → List ℕ → ℕ → ℕ → ℕ → Bool → Option Exception
+order_misfit ds f d k o w = cond (misfits (atomic_field ds d k) o) (some (cve ds (misfit_text f (atomic_field ds d k) w))) none
 
 -- Whether declaration `d`'s field `k` is untyped (`Any`): it takes any value.
 abbrev pub untyped_field : Defs → ℕ → ℕ → Bool
@@ -698,45 +769,99 @@ store_field d c k v ds h = elim (field_value ds d k v).0 [
   | thrown e ↦ (thrown e, ((field_value ds d k v).1, h))
 ]
 
--- `setfield!(u, x, v)` (#2975), Core's builtin under rc1's `setproperty!`: a mutable instance's field, by
--- name or by position from 1, set to `v` (`store_field`); a name it hasn't is Julia's `FieldError`. Any other
--- value is Julia's error for an immutable one (`immutable_error`), field or not, as Core checks that first.
--- A position past the fields (Julia's `BoundsError`) or any other `x` (its `TypeError`) is refused.
-abbrev pub setfield_at : Value → Value → Value → Defs → List Cell → Outcome × (Defs × List Cell)
-setfield_at (ref d c n) (symbol x) v ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
-  | some k ↦ store_field d c k v ds h
+-- Field `k` of the mutable instance in cell `c` (of declaration `d`) set to `v` by a write in the order `o`
+-- (#3307): rc2's error if the order misfits the field (`order_misfit`), else as `store_field` sets it.
+abbrev pub set_ordered : ℕ → ℕ → ℕ → ℕ → Value → Defs → List Cell → Outcome × (Defs × List Cell)
+set_ordered d c k o v ds h = elim (order_misfit ds (bytes "setfield!") d k o true) [
+  | some e ↦ (thrown e, (ds, h))
+  | none ↦ store_field d c k v ds h
+]
+
+-- `setfield!(u, x, v)` (#2975), Core's builtin under rc1's `setproperty!`, in the order `o` (#3307,
+-- `:not_atomic` when none is given): a mutable instance's field, by name or by position from 1, set to `v`
+-- (`set_ordered`); a name it hasn't is Julia's `FieldError`. Any other value is Julia's error for an
+-- immutable one (`immutable_error`), field or not, as Core checks that first; with an order, refused
+-- (R2056), as rc2's compiled code and its builtin give different errors there. A position past the fields
+-- (Julia's `BoundsError`) or any other `x` (its `TypeError`) is refused.
+abbrev pub setfield_at : Value → Value → Value → ℕ → Defs → List Cell → Outcome × (Defs × List Cell)
+setfield_at (ref d c n) (symbol x) v o ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
+  | some k ↦ set_ordered d c k o v ds h
   | none ↦ (thrown (field_error n x (fields_of (Defs.decls ds) d)), (ds, h))
 ]
-setfield_at (ref d c n) (int w) v ds h = cond (leb 1 w && leb w (length (fields_of (Defs.decls ds) d))) (store_field d c (w - 1) v ds h)
+setfield_at (ref d c n) (int w) v o ds h = cond (leb 1 w && leb w (length (fields_of (Defs.decls ds) d))) (set_ordered d c (w - 1) o v ds h)
   (thrown (refused 2044), (ds, h))
-setfield_at (ref d c n) x v ds h = (thrown (refused 2044), (ds, h))
-setfield_at u x v ds h = (immutable_error (Defs.decls ds) u, (ds, h))
+setfield_at (ref d c n) x v o ds h = (thrown (refused 2044), (ds, h))
+setfield_at u x v o ds h = (cond (eqb o 0) (immutable_error (Defs.decls ds) u) (thrown (refused 2056)), (ds, h))
 
--- `setfield!` of its arguments: three; an order (a fourth) is refused; Julia's `ArgumentError` for fewer
--- than three or more than four.
+-- `setfield!` of its arguments: three, written `:not_atomic`; or a fourth, the order (`order_arg`, #3307);
+-- Julia's `ArgumentError` for fewer than three or more than four.
 abbrev pub setfield_p : List Value → Defs → List Cell → Outcome × (Defs × List Cell)
 setfield_p [] ds h = (b.arity_thrown (bytes "setfield!") true 3, (ds, h))
 setfield_p (u ∷ []) ds h = (b.arity_thrown (bytes "setfield!") true 3, (ds, h))
 setfield_p (u ∷ x ∷ []) ds h = (b.arity_thrown (bytes "setfield!") true 3, (ds, h))
-setfield_p (u ∷ x ∷ v ∷ []) ds h = setfield_at u x v ds h
-setfield_p (u ∷ x ∷ v ∷ o ∷ []) ds h = (thrown (refused 2043), (ds, h))
+setfield_p (u ∷ x ∷ v ∷ []) ds h = setfield_at u x v 0 ds h
+setfield_p (u ∷ x ∷ v ∷ o ∷ []) ds h = elim (order_arg (bytes "setfield!") o false true ds) [
+  | Ok k ↦ setfield_at u x v k ds h
+  | Err e ↦ (thrown e, (ds, h))
+]
 setfield_p (u ∷ x ∷ v ∷ o ∷ y ∷ vs) ds h = (b.arity_thrown (bytes "setfield!") false 4, (ds, h))
-
-abbrev pub on2h : (Value → Value → Defs → List Cell → Outcome) → List Value → Defs → List Cell → Outcome
-on2h f (v ∷ w ∷ []) ds h = f v w ds h
-on2h f vs ds h = thrown unsupported
 
 -- ---- `getproperty`, a stand-in that defers to Base's source (#2731, #2065)
 
--- Whether a `getfield` call names its field: two arguments, the second a symbol.
-abbrev pub by_field_name : List Value → Bool
-by_field_name (v ∷ symbol x ∷ []) = true
-by_field_name vs = false
+-- `getfield(v, w)` (#2731): a field by its name, as `getprop` finds it, a mutable instance's from its cell;
+-- any other call is Core's on the values alone (`b.call_full`), as before it read the process.
+abbrev pub getfield2 : List ℕ → Value → Value → Defs → List Cell → Outcome
+getfield2 n v (symbol x) ds h = getprop v (symbol x) ds h
+getfield2 n v w ds h = b.call_full n (v ∷ w ∷ [])
 
--- `getfield(v, :x)` (#2731): a field by its name, as `getprop` finds it, a mutable instance's from its
--- cell; any other call is Core's on the values alone (`b.call_full`), as before it read the process.
+-- `getfield(v, w, o)` in the order `o` (#3307): a mutable instance's field by name, once the order fits it
+-- (`order_misfit`); a name it hasn't is Julia's `FieldError`, and a position is refused (R2054), as it is
+-- with no order. Any other value's field as `getfield2` reads it, then rc2's error for any order but
+-- `:not_atomic`, as no field of an immutable value is atomic.
+abbrev pub getfield_at : List ℕ → Value → Value → ℕ → Defs → List Cell → Outcome
+getfield_at n (ref d c m) (symbol x) o ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
+  | some k ↦ elim (order_misfit ds (bytes "getfield") d k o false) [ | some e ↦ thrown e | none ↦ cell_field h c k ]
+  | none ↦ thrown (field_error m x (fields_of (Defs.decls ds) d))
+]
+getfield_at n (ref d c m) w o ds h = thrown (refused 2054)
+getfield_at n v w o ds h = elim (getfield2 n v w ds h) [
+  | ok y ↦ cond (eqb o 0) (ok y) (thrown (cve ds (bytes "getfield: non-atomic field cannot be accessed atomically")))
+  | thrown e ↦ thrown e
+]
+
+-- `getfield(v, w, o)` with an order argument `o` (`order_arg`, `getfield_at`).
+abbrev pub getfield_ordered : List ℕ → Value → Value → Value → Defs → List Cell → Outcome
+getfield_ordered n v w o ds h = elim (order_arg (bytes "getfield") o true false ds) [
+  | Ok k ↦ getfield_at n v w k ds h
+  | Err e ↦ thrown e
+]
+
+-- `getfield(v, w, x)` (#3307): `x` a `Bool`, a bounds check, which changes nothing here (`getfield2`); else an
+-- order (`getfield_ordered`).
+abbrev pub getfield3 : List ℕ → Value → Value → Value → Defs → List Cell → Outcome
+getfield3 n v w (bool b) ds h = getfield2 n v w ds h
+getfield3 n v w x ds h = getfield_ordered n v w x ds h
+
+-- `getfield(v, w, o, c)` (#3307): an order, then a bounds check. A check that isn't a `Bool` after a symbol
+-- is refused (R2055), as rc2's interpreter and its compiled code give different errors; after any other
+-- value, rc2's `TypeError` for the order.
+abbrev pub getfield4 : List ℕ → Value → Value → Value → Value → Defs → List Cell → Outcome
+getfield4 n v w o (bool b) ds h = getfield_ordered n v w o ds h
+getfield4 n v w (symbol x) c ds h = thrown (refused 2055)
+getfield4 n v w o c ds h = thrown (type_error_in (bytes "getfield") [] (bytes "Symbol") o)
+
+-- `getfield` of its arguments (#2731, #3307): two (`getfield2`), three (`getfield3`) or four (`getfield4`);
+-- any other count is Core's on the values alone.
+abbrev pub getfield_upto4 : List ℕ → List Value → Defs → List Cell → Outcome
+getfield_upto4 n [] ds h = b.call_full n []
+getfield_upto4 n (v ∷ []) ds h = b.call_full n (v ∷ [])
+getfield_upto4 n (v ∷ w ∷ []) ds h = getfield2 n v w ds h
+getfield_upto4 n (v ∷ w ∷ x ∷ []) ds h = getfield3 n v w x ds h
+getfield_upto4 n (v ∷ w ∷ o ∷ c ∷ []) ds h = getfield4 n v w o c ds h
+getfield_upto4 n (v ∷ w ∷ o ∷ c ∷ x ∷ vs) ds h = b.call_full n (v ∷ w ∷ o ∷ c ∷ x ∷ vs)
+
 abbrev pub getfield_p : List ℕ → List Value → Defs → List Cell → Outcome
-getfield_p n vs ds h = cond (by_field_name vs) (on2h getprop vs ds h) (b.call_full n vs)
+getfield_p n vs ds h = cond (ltb 4 (length vs)) (b.call_full n vs) (getfield_upto4 n vs ds h)
 
 -- The message of an `ErrorException` or `ArgumentError`, its one field (#2732): a `String`'s text; none for
 -- anything else (a `SubString`).
@@ -775,26 +900,6 @@ abbrev pub throw_p : List Value → Defs → Outcome
 throw_p (v ∷ []) ds = elim (base_exception ds v) [ | some o ↦ o | none ↦ b.throw_of (v ∷ []) ]
 throw_p vs ds = b.throw_of vs
 
--- The first of the declarations `ds`, counting from `i`, that is named `n` with no qualifier (#2898): one
--- Core, Base or Main declares, not a user module's (`Main.M.`). None if none is.
-abbrev pub decl_named : List Decl → List ℕ → ℕ → Option ℕ
-decl_named [] n i = none
-decl_named (dc ∷ ds) n i = cond (same (Decl.name dc) n && eqb (length (Decl.qual dc)) 0) (some i) (decl_named ds n (suc i))
-
--- An instance of Base's own exception type `n` with the message `m` (#2898): `n("m")`, of the first
--- declaration of that name, if Base's source made it (`bases_decl`), as `throw` of one gave base's exception
--- (`base_exception`). Base declares its types before any program's, so a program's own type of that name is
--- never taken for it. None if Base's source didn't declare it, and for a declaration past 32 bits (no run has
--- that many).
-abbrev pub base_of : Defs → List ℕ → List Value → Option Value
-base_of ds n fs = elim (decl_named (Defs.decls ds) n 0) [
-  | some k ↦ cond (bases_decl ds k && ltb k 4294967296) (some (instance k n (tuple (of_list fs)))) none
-  | none ↦ none
-]
-
-abbrev pub base_instance : Defs → List ℕ → List ℕ → Option Value
-base_instance ds n m = base_of ds n (str m ∷ [])
-
 -- The value a catch block sees for the exception `e` (`catch e`, #2898): for base's `ErrorException` and
 -- `ArgumentError`, which `error(m)`, Verne's own errors and `throw` of Base's instance all give, Base's
 -- instance (`base_instance`); for any other, base's `exception_value` (a thrown value as thrown, none for
@@ -811,9 +916,29 @@ exception_value e ds = bs.exception_value e
 abbrev pub cell_set : List Cell → ℕ → ℕ → Bool
 cell_set h c k = elim (get_elem? h c) [ | some cl ↦ slot_set (Cell.fields cl) k | none ↦ false ]
 
+-- Whether cell `c`'s field `k` (of declaration `d`) is set, read in the order `o` (#3307), once the order
+-- fits the field (`order_misfit`).
+abbrev pub isdefined_k : ℕ → ℕ → ℕ → ℕ → Defs → List Cell → Outcome
+isdefined_k d c k o ds h = elim (order_misfit ds (bytes "isdefined") d k o false) [ | some e ↦ thrown e | none ↦ ok (bool (cell_set h c k)) ]
+
+-- rc2's error for an order given with a field that doesn't exist.
+abbrev pub no_field_order : Defs → Exception
+no_field_order ds = cve ds (bytes "isdefined: atomic ordering cannot be specified for nonexistent field")
+
+-- `isdefined(x, f, o)` in the order `o` (#3307): a mutable instance's field, by name or by position from 1
+-- (`isdefined_k`); rc2's error (`no_field_order`) for a field it hasn't. Any other value refused (R2057).
+abbrev pub isdefined_at : Value → Value → ℕ → Defs → List Cell → Outcome
+isdefined_at (ref d c n) (symbol x) o ds h = elim (find_field (fields_of (Defs.decls ds) d) x 0) [
+  | some k ↦ isdefined_k d c k o ds h
+  | none ↦ thrown (no_field_order ds)
+]
+isdefined_at (ref d c n) (int w) o ds h = cond (leb 1 w && leb w (length (fields_of (Defs.decls ds) d))) (isdefined_k d c (w - 1) o ds h)
+  (thrown (no_field_order ds))
+isdefined_at v w o ds h = thrown (refused 2057)
+
 -- `isdefined(x, f)` of a struct's instance (#3214), by field name or by position from 1: whether the field
 -- is set; `false` for a name or a position it hasn't, as rc1 answers. A NamedTuple's and any other
--- arguments' as `nt.isdefined_of` gives them.
+-- arguments' as `nt.isdefined_of` gives them. With a third, the order (`order_arg`, `isdefined_at`, #3307).
 abbrev pub isdefined_p : List Value → Defs → List Cell → Outcome
 isdefined_p (instance d n t ∷ symbol x ∷ []) ds h = cond (nt.is_named (Defs.decls ds) d)
   (nt.isdefined_of (Defs.decls ds) (instance d n t ∷ symbol x ∷ []))
@@ -825,6 +950,10 @@ isdefined_p (ref d c n ∷ symbol x ∷ []) ds h =
   ok (bool (elim (find_field (fields_of (Defs.decls ds) d) x 0) [ | some k ↦ cell_set h c k | none ↦ false ]))
 isdefined_p (ref d c n ∷ int w ∷ []) ds h =
   ok (bool (leb 1 w && cell_set h c (w - 1)))
+isdefined_p (v ∷ w ∷ o ∷ []) ds h = elim (order_arg (bytes "isdefined") o true false ds) [
+  | Ok k ↦ isdefined_at v w k ds h
+  | Err e ↦ thrown e
+]
 isdefined_p vs ds h = nt.isdefined_of (Defs.decls ds) vs
 
 -- A process operation `n` on `vs`, with the definitions `ds` and the heap `h`: its outcome, and the
