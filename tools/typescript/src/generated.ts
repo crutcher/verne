@@ -4,22 +4,32 @@
  * `tools/python/generated.py`, #829).
  *
  *     bun tools/typescript/src/generated.ts           list each generator, its outputs, and what it needs
- *     bun tools/typescript/src/generated.ts --check   rerun each generator that can run here, and report any
- *                                                     output that differs from the checked-in file
- *     bun tools/typescript/src/generated.ts --keys    rerun the keyed generators and record the key of each
- *                                                     whose output is current, in tools/generated_keys.tsv
+ *     bun tools/typescript/src/generated.ts --check   rerun each unkeyed generator that can run here and report
+ *                                                     any output that differs from the checked-in file; compare
+ *                                                     each keyed one's key, running nothing
+ *     bun tools/typescript/src/generated.ts --check --rerun-keyed
+ *                                                     the same, and rerun the keyed generators too (presubmit's
+ *                                                     full run with PRESUBMIT_FRESH=1 asks for it)
+ *     bun tools/typescript/src/generated.ts --regen GEN...
+ *                                                     run those keyed generators (`gen` paths), keep what they
+ *                                                     write, and record their keys in tools/generated_keys.tsv
  *     bun tools/typescript/src/generated.ts --keys GEN...
- *                                                     the same for those generators alone (`gen` paths), so
- *                                                     that a new one's key costs no rerun of the slow ones
+ *                                                     rerun those keyed generators and record the key of each
+ *                                                     whose output is current, leaving the files as they were
  *
- * A keyed generator (`keyed`: the slow Julia ones, base_methods.jl's about 13 CPU-minutes, #2330) isn't
- * rerun by `--check` while its key matches the one recorded in tools/generated_keys.tsv. The key
- * (`keyOf`) hashes everything its output is a function of: the scripts it loads (`juliaClosure`) and
- * `crate_dirs.ts`, its command's words, the reference Julia's version and commit, the whole of Base's
- * source under that install, and the checked-in outputs' own bytes. So an edit to any of them, a
- * hand-edited output included, reruns it and a stale output still fails; a current output under a
- * changed key fails too, until `--keys` records the new one, so the saving isn't lost silently.
- * `PRESUBMIT_FRESH=1` reruns every generator, keys or not (as `lib/reuse.ts`).
+ * A keyed generator (`keyed`: the slow Julia ones, base_methods.jl's about 11 minutes, #2330) is never
+ * rerun by `--check` (#2774): its key must match the one recorded in tools/generated_keys.tsv, and a
+ * stale one fails with the `--regen` command that fixes it. The key (`keyOf`) hashes everything its
+ * output is a function of: the scripts it loads (`juliaClosure`) and `crate_dirs.ts`, its command's
+ * words, its `inputs`, the reference Julia's version and commit, the whole of Base's source under that
+ * install, and the checked-in outputs' own bytes. So an edit to any of them, a hand-edited output or a
+ * new row of eval's builtins.tsv (ops.rt is base_methods.jl's input) included, fails the check until the
+ * generator is rerun and its key recorded. (Before #2774 a fresh presubmit reran the keyed generators
+ * instead of comparing their keys, so a stale key passed it and then failed every later branch's check.)
+ * `--keys` with no generator named is refused: naming them is what keeps the slow ones from running.
+ *
+ * Every Julia process runs under the machine's memory cap, `tools/shell/probe.sh --mem 1G` (#2774): a
+ * generator that needs Julia, and a TypeScript one that starts Julia, runs inside it whole.
  *
  * Every generator writes its files in place, so the check saves each output's bytes, reruns the
  * generator, compares, and always writes the saved bytes back: the working tree is left as it was,
@@ -238,40 +248,64 @@ export function checkOne(command: string[], outputs: string[], root: string = RO
   }
 }
 
+/** The memory cap every Julia process runs under on this machine (#2774; tools/shell/probe.sh). */
+export const JULIA_MEM = "1G";
+
+/** `command` under the cap when its generator needs Julia (a TypeScript one's Julia child is inside it too). */
+export function capped(g: Pick<Generator, "needs">, command: string[]): string[] {
+  return g.needs === "julia" ? ["tools/shell/probe.sh", "--mem", JULIA_MEM, ...command] : command;
+}
+
+/** The command that reruns stale keyed generators and records their keys, as `--check` prints it. */
+export const regenCommand = (gens: string[]) => `bun tools/typescript/src/generated.ts --regen ${gens.join(" ")}`;
+
+const USAGE = "usage: generated.ts [--check [--rerun-keyed] | --regen GEN... | --keys GEN...]";
+
 export function main(argv: string[]): number {
-  let check = false;
-  let record = false;
+  let mode: "list" | "check" | "keys" | "regen" = "list";
+  let rerunKeyed = false;
   const only: string[] = [];
   for (const a of argv) {
-    if (a === "--check") check = true;
-    else if (a === "--keys") record = true;
+    if (a === "--check") mode = "check";
+    else if (a === "--keys") mode = "keys";
+    else if (a === "--regen") mode = "regen";
+    else if (a === "--rerun-keyed") rerunKeyed = true;
     else if (a === "-h" || a === "--help") {
-      console.log("usage: generated.ts [--check | --keys [GEN...]]");
+      console.log(USAGE);
       return 0;
-    } else if (record && !a.startsWith("-")) only.push(a);
+    } else if ((mode === "keys" || mode === "regen") && !a.startsWith("-")) only.push(a);
     else {
-      console.error(`usage: generated.ts [--check | --keys [GEN...]]\ngenerated.ts: error: unrecognized arguments: ${a}`);
+      console.error(`${USAGE}\ngenerated.ts: error: unrecognized arguments: ${a}`);
       return 2;
     }
   }
-  if (record) {
-    const known = new Set(generators().filter((g) => g.keyed).map((g) => g.gen));
-    const unknown = only.filter((g) => !known.has(g));
+  if (rerunKeyed && mode !== "check") {
+    console.error(`${USAGE}\ngenerated.ts: error: --rerun-keyed goes with --check`);
+    return 2;
+  }
+  const keyed = generators().filter((g) => g.keyed).map((g) => g.gen);
+  if (mode === "keys" || mode === "regen") {
+    if (only.length === 0) {
+      // Naming them is what keeps the slow ones from running by accident (#2774).
+      console.error(`generated.ts --${mode}: name the generators, from: ${keyed.join(" ")}`);
+      return 2;
+    }
+    const unknown = only.filter((g) => !keyed.includes(g));
     if (unknown.length > 0) {
-      console.error(`generated.ts --keys: not a keyed generator: ${unknown.join(", ")}`);
+      console.error(`generated.ts --${mode}: not a keyed generator: ${unknown.join(", ")}`);
       return 2;
     }
-    return recordKeys(only);
+    return mode === "keys" ? recordKeys(only) : regen(only);
   }
-  if (!check) {
+  if (mode === "list") {
     for (const { gen, outputs, needs } of generators()) console.log(`${gen}: ${outputs.join(", ")}` + (needs ? ` (needs ${needs})` : ""));
     return 0;
   }
   const haveJulia = haveReferenceJulia();
-  const fresh = process.env.PRESUBMIT_FRESH === "1";
-  const julia = haveJulia && !fresh ? juliaBase() : null;
+  const julia = haveJulia ? juliaBase() : null;
   const keys = readKeys();
   let bad = 0;
+  const stale: string[] = [];
   for (const g of generators()) {
     const { gen, command, outputs, needs } = g;
     if ((needs !== null && needs !== "julia") || command === null) {
@@ -282,28 +316,41 @@ export function main(argv: string[]): number {
       console.log(`${gen}: skipped, since julia ${referenceJulia()} isn't on the path`);
       continue;
     }
-    const key = g.keyed && julia ? keyOf(g, julia) : null;
-    if (key !== null && keys.get(gen) === key) {
-      console.log(`${gen}: current (its inputs and outputs match its recorded key: not rerun)`);
-      continue;
+    if (g.keyed) {
+      if (julia === null) {
+        console.log(`${gen}: its key can't be computed, since the reference Julia doesn't say its version and Base's directory`);
+        bad += 1;
+        continue;
+      }
+      if (keys.get(gen) !== keyOf(g, julia)) {
+        console.log(`${gen}: its key in ${KEYS} is stale: its scripts, inputs or outputs, or the reference Julia, changed`);
+        stale.push(gen);
+        bad += 1;
+        continue;
+      }
+      if (!rerunKeyed) {
+        console.log(`${gen}: current (its inputs and outputs match its recorded key: not rerun)`);
+        continue;
+      }
     }
-    const { differ, err } = checkOne(command, outputs);
+    const { differ, err } = checkOne(capped(g, command), outputs);
     if (err) {
       console.log(`${gen}: the generator failed: ${err.join(" ")}`);
       bad += 1;
     } else if (differ?.length) {
       console.log(`${gen}: differs from its generator: ${differ.join(", ")}`);
       bad += 1;
-    } else if (key !== null) {
-      console.log(`${gen}: current, but its key in ${KEYS} is out of date: run \`bun tools/typescript/src/generated.ts --keys\` and commit it`);
-      bad += 1;
     } else console.log(`${gen}: current`);
+  }
+  if (stale.length > 0) {
+    console.log(`\nNo generator was run for a stale key. Rerun ${stale.length === 1 ? "it" : "them"} (each under probe.sh --mem ${JULIA_MEM}), keep the output and record the key${stale.length === 1 ? "" : "s"}:`);
+    console.log(`  ${regenCommand(stale)}`);
   }
   return bad ? 1 : 0;
 }
 
-/** `--keys`: reruns each keyed generator (those of `only`, if any) and records the key of each whose output is current. */
-function recordKeys(only: string[] = []): number {
+/** `--keys`: reruns each keyed generator of `only` and records the key of each whose output is current. */
+function recordKeys(only: string[]): number {
   const julia = haveReferenceJulia() ? juliaBase() : null;
   if (!julia) {
     console.error(`generated.ts --keys: needs julia ${referenceJulia()}`);
@@ -312,16 +359,44 @@ function recordKeys(only: string[] = []): number {
   const keys = readKeys();
   let bad = 0;
   for (const g of generators()) {
-    if (!g.keyed || g.command === null || (only.length > 0 && !only.includes(g.gen))) continue;
+    if (!g.keyed || g.command === null || !only.includes(g.gen)) continue;
     const key = keyOf(g, julia);
-    const { differ, err } = checkOne(g.command, g.outputs);
+    const { differ, err } = checkOne(capped(g, g.command), g.outputs);
     if (err || differ?.length) {
-      console.log(`${g.gen}: not current (${err ? err.join(" ") : differ?.join(", ")}): its key is left as it was`);
+      console.log(`${g.gen}: not current (${err ? err.join(" ") : differ?.join(", ")}): its key is left as it was; \`--regen\` writes its output`);
       bad += 1;
     } else {
       console.log(`${g.gen}: ${keys.get(g.gen) === key ? "key unchanged" : "key recorded"}`);
       keys.set(g.gen, key);
     }
+  }
+  writeKeys(keys);
+  return bad ? 1 : 0;
+}
+
+/** `--regen`: runs each keyed generator of `only` under the cap, keeps what it writes, and records its key. */
+function regen(only: string[]): number {
+  const julia = haveReferenceJulia() ? juliaBase() : null;
+  if (!julia) {
+    console.error(`generated.ts --regen: needs julia ${referenceJulia()}`);
+    return 1;
+  }
+  const keys = readKeys();
+  let bad = 0;
+  for (const g of generators()) {
+    if (!g.keyed || g.command === null || !only.includes(g.gen)) continue;
+    const before = keys.get(g.gen);
+    console.log(`${g.gen}: running ${capped(g, g.command).join(" ")}`);
+    const [cmd = "", ...args] = capped(g, g.command);
+    const run = spawnSync(cmd, args, { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] });
+    if (run.error !== undefined || run.status !== 0) {
+      console.log(`${g.gen}: the generator failed (status ${run.status ?? run.error}): its key is left as it was`);
+      bad += 1;
+      continue;
+    }
+    const key = keyOf(g, julia);
+    keys.set(g.gen, key);
+    console.log(`${g.gen}: ${before === key ? "key unchanged" : "key recorded"}`);
   }
   writeKeys(keys);
   return bad ? 1 : 0;

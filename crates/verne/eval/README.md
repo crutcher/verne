@@ -406,8 +406,10 @@ one table since #1766):
   driver's `driver/src/names.rt`; `generated.ts --check` holds them. Its operation's number is its
   place among its section's rows, never written by hand, and the file merges by rows.
 - **Its class** (above): `bun tools/typescript/src/builtins_audit.ts` adds its row to
-  `builtins_audit.tsv`, and `bun tools/typescript/src/generated.ts --keys tools/typescript/src/builtins_audit.ts`
-  records the new key. A primitive needs nothing more; a stand-in needs its reason written.
+  `builtins_audit.tsv`. The new row also changes `src/ops.rt`, which `tools/julia/base_methods.jl` reads, so
+  both keyed generators' keys go stale: `bun tools/typescript/src/generated.ts --regen tools/typescript/src/builtins_audit.ts tools/julia/base_methods.jl`
+  reruns them under the 1 GB cap (about 11 minutes) and records their keys (`generated.ts --check` names
+  the stale ones, #2774). A primitive needs nothing more; a stand-in needs its reason written.
 - **Testing for it:** the generator gives each operation `is_KEY` (code `ops::is_KEY(o)`, spec
   `ops.is_KEY o`) and `OP_KEY`. Write those, never its number: a number in a test, even a named
   constant, becomes part of a proof goal's name (`if-o-eq36`), which moves when the numbers do; the

@@ -298,7 +298,11 @@ else
 fi
 
 step "Each generated file matches its generator (#141)"
-bun tools/typescript/src/generated.ts --check || fail "a generated file differs from what its generator writes: rerun it (tools/typescript/src/generated.ts lists them)"
+# A keyed (slow Julia) generator is never rerun here, only its key compared (#2774); a full run with
+# PRESUBMIT_FRESH=1 reruns those too, under probe.sh's memory cap like every Julia generator.
+rerun_keyed=()
+[ $static = no ] && [ $smoke = no ] && [ "${PRESUBMIT_FRESH:-}" = 1 ] && rerun_keyed=(--rerun-keyed)
+bun tools/typescript/src/generated.ts --check "${rerun_keyed[@]}" || fail "a generated file differs from what its generator writes, or a keyed generator's key is stale: do what the lines above say (tools/typescript/src/generated.ts)"
 
 if [ $static = yes ]; then
   echo
