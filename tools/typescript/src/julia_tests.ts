@@ -121,7 +121,7 @@
  * each verdict, and those in the expected-pass set, with the top refusal blockers (a refusal code, or a
  * name Verne lacks, or what the development mode named: `at:STATEMENT`, a `using` or `import` as the module it
  * loads, `load:Dates`) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
- * `--json OUT` writes the export that `trajectory.py --tests` reads (`docs/design/julia-tests-coverage.json`).
+ * `--json OUT` writes the export that `trajectory.ts --tests` reads (`docs/design/julia-tests-coverage.json`).
  * The full presubmit writes it from `check --all`'s report (`--report build/julia_tests/check.tsv`, whose
  * `check.meta.json` `check --all` writes as `run` writes its own), and the merge queue commits it onto each
  * batch it tests (`merge_queue.ts coverage`, #3236), so main's map is always main's own.
