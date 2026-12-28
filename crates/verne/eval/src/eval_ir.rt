@@ -1295,6 +1295,35 @@ fn may_take(g: &[u8], xs: &[Value]) -> bool
     }
 }
 
+/// Whether a value is an instance of a type Base's own source declared (`spec.base_value`, #3194).
+fn base_value(d: &Defs, v: &Value) -> bool
+    ensures { result ≡ spec.base_value d.now v.now }
+{
+    match v {
+        Value::Instance(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize),
+        Value::Ref(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize),
+        _ => false,
+    }
+}
+
+/// Whether any of the values is one (`spec.any_base`, #3194).
+fn any_base(d: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.any_base d.now vs.now }
+{
+    match vs.split_first() {
+        Some((v, rest)) => base_value(d, v) || any_base(d, rest),
+        None => false,
+    }
+}
+
+/// Whether a call of Base's `g` on `xs` may meet a method of Base's source on its own types
+/// (`spec.meets_base`, #3194).
+fn meets_base(g: &[u8], xs: &[Value], m: &Machine) -> bool
+    ensures { result ≡ spec.meets_base g.now xs.now m.now }
+{
+    fresh(g) && any_base(&m.process.defs, xs)
+}
+
 /// Whether declaration `t` is the program's under its own abstract types, `f` steps to go
 /// (`spec.owned_from`, #2064).
 fn owned_from(f: usize, ds: &[Decl], t: u64) -> bool
@@ -2336,6 +2365,10 @@ fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
         Exception::MethodError(g, xs) => (g, xs),
         other => return SValued::Fail(other),
     };
+    // rc1 may have a method of Base's own type that the prelude doesn't hold (#3194).
+    if any_base(&m.process.defs, &xs) {
+        return SValued::Fail(Exception::Refused(1518));
+    }
     if !may_take(&g, &xs) {
         return SValued::Fail(Exception::MethodError(g, xs));
     }
@@ -2347,6 +2380,16 @@ fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
         // rc1's generic method calls the program's: deferred to Base's source (#2065, `defers`).
         Some(_) => SValued::Fail(met(&m.process.defs.decls, &xs)),
         None => SValued::Fail(unmatched(n, g, xs, &m.process.defs.decls)),
+    }
+}
+
+/// Whether `v` is an instance of a program's own type named `Missing` (`spec.own_missing`, #3194).
+fn own_missing(d: &Defs, v: &Value) -> bool
+    ensures { result ≡ spec.own_missing d.now v.now }
+{
+    match v {
+        Value::Instance(k, n, _) => same(n, b"Missing") && !crate::process::bases_decl(d, *k as usize),
+        _ => false,
     }
 }
 
@@ -2377,7 +2420,7 @@ fn base_entry(defs: &Defs, k: usize) -> bool
 fn prelude_fits(n: &[u8], vs: &[Value], m: &Machine) -> bool
     ensures { result ≡ spec.prelude_fits n.now vs.now m.now }
 {
-    !fresh(n) || all_owned(&m.process.defs.decls, vs)
+    !fresh(n) || all_owned(&m.process.defs.decls, vs) || any_base(&m.process.defs, vs)
 }
 
 /// Base's function `n` called on `vs` where its builtin deferred with `x` (`spec.deferred`, #2065): the
@@ -2444,15 +2487,42 @@ fn eq_reach(d: &Defs, n: &[u8]) -> bool
     (same(n, b"==") & eq) | (same(n, b"isequal") & (eq | own_fn(d, crate::builtins::fn_of_op(crate::ops::op_of(b"isequal")))))
 }
 
+/// Whether a value holds an instance of a type Base's source declared (`spec.has_base`, #3194).
+fn has_base(d: &Defs, v: &Value) -> bool
+    ensures { result ≡ spec.has_base d.now v.now }
+{
+    match v {
+        Value::Tuple(xs) => bases_in(d, xs),
+        Value::Instance(k, _, x) => (program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize)) | has_base(d, x),
+        Value::Ref(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize),
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`spec.bases_in`, #3194).
+fn bases_in(d: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.bases_in d.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if has_base(d, &vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// `==` or `isequal` on such an argument where its element comparisons may reach a program's method
-/// (`spec.eq_inside`, #2992): the builtin compares the elements by its own. Refused.
+/// (`spec.eq_inside`, #2992), or Base's source's on its own types (#3194): the builtin compares the
+/// elements by its own. Refused.
 fn eq_inside(d: &Defs, n: &[u8], vs: &[Value]) -> bool
     ensures { result ≡ spec.eq_inside d.now n.now vs.now }
 {
-    if !(same(n, b"==") | same(n, b"isequal")) {
+    if !(same(n, b"==") | same(n, b"isequal") | same(n, b"<") | same(n, b"<=") | same(n, b"isless")) {
         return false;
     }
-    prog_inside(&d.decls, vs) && eq_reach(d, n)
+    prog_inside(&d.decls, vs) && (eq_reach(d, n) || bases_in(d, vs))
 }
 
 /// A builtin's call with the program's methods in mind (`spec.guarded`, #2064), and Base's source's
@@ -2466,7 +2536,7 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeInfo
         return SValued::Fail(Exception::Refused(1517));
     }
     // No method of rc1's for a `closed` function on the program's own values (#2082).
-    if closed(n) && all_owned(&m.process.defs.decls, vs) {
+    if closed(n) && all_owned(&m.process.defs.decls, vs) && !any_base(&m.process.defs, vs) {
         return SValued::Fail(Exception::MethodError(n.to_vec(), vs.to_vec()));
     }
     match invoke(n, vs, m) {
@@ -2562,7 +2632,7 @@ fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeIn
     if crate::ops::op_of(n) == 0 {
         return s_base(n, vs, m, bodies);
     }
-    if !may_take(n, vs) {
+    if !(may_take(n, vs) || meets_base(n, vs, m)) {
         return guarded(n, vs, m, bodies);
     }
     let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(n)) else {
@@ -2892,6 +2962,9 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
                     if crate::modules::bare_into(&m.process, &v) {
                         // A `baremodule`'s `Base.IncludeInto`, which rc1 shows as a struct (#2355).
                         SStepped::Fail(Exception::Refused(1520))
+                    } else if own_missing(&m.process.defs, &v) {
+                        // A program's own `Missing`, which `print` would take for Base's (#3194).
+                        SStepped::Fail(Exception::Refused(1519))
                     } else {
                         put_value(i, v, m);
                         SStepped::Done(SControl::Plain(Control::Next))

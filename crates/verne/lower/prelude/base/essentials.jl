@@ -7,3 +7,12 @@ argtail(_, rest...) = rest
 #@ base/essentials.jl:541-542
 tail(x::Tuple) = argtail(x...)
 tail(::Tuple{}) = throw(ArgumentError("Cannot call tail on an empty tuple."))
+
+#@ base/essentials.jl:1531-1531
+struct Missing end
+
+#@ base/essentials.jl:1540-1540
+const missing = Missing()
+
+#@ base/essentials.jl:1549-1549
+ismissing(x) = x === missing
