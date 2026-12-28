@@ -93,6 +93,10 @@ That took 40 s. Julia ran both functions, the script made an image of them, and 
 | [choosing](choosing) | When the choice of a method may be remembered | proved for the definition's own choice |
 | [index](index) | Names, types and methods found in an index instead of a walk through the definition's lists, and the last choice of a method remembered | proved equal to the definition's own answers; no engine uses it yet |
 | [tasks](tasks) | Julia's tasks, threads and waiting: what to settle before proving an engine, and what may follow a pause | an exact replay and the facts about switching are proved, and three mistakes found here are repaired in the definition; the recommendations are not |
+| [returning-call](returning-call) | What a call that returns normally can change for its caller: the exception that is being handled | proved for a small model, which gives Julia's logs on 32 programs (C96) |
+| [append-alias](append-alias) | `append!(a, b)` when `b` shares the storage of `a` | ran in Julia for 1 to 32 slots; proved for eight, in a model (C97) |
+| [interrupts](interrupts) | Whether a recording can leave out when an interrupt came | proved for one program that it can't; Julia wasn't run (C98) |
+| [table-return](table-return) | `Base.Math.table_unpack(::Int32)` never throws, as Julia's mark promises | proved, for this one function (C99) |
 | [waiting](waiting) | What a task keeps while it waits for an answer from outside: an import that prints a warning, and a prompt that reads a line | proved from images that Julia made; rc1 and rc2 do the same |
 | [own-lowering](own-lowering) | `Base`'s methods as Verne's own parser and lowerer make them, run in place of Julia's | counted: 47.6% of the statements taken; 1,877 of 1,897 methods that ran agree |
 | [from-source](from-source) | Which functions of `Base` run on `main` today from Julia's own source, and what stops the others | ran at 814fab0cf: 42 of 243 agree with Julia, 201 are refused |

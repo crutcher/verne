@@ -1,0 +1,140 @@
+-- Successful structural edits. Numbers are mathematical naturals.
+-- The caller has checked indices, machine size and allocation. The
+-- bank supplies the initial contents of fresh key z. The old offset
+-- counts slots to the left. Offsets start at zero.
+from Prim.Native.Nat use ℕ, zero, suc, log2, max, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from native.Nat use le-max_right
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
+from std.Logic use ◌≢◌
+from own.Spans use Bank, Edit, run, move, put, clear, Separate, independent, hits, snapshot
+from own.Memory use Slot
+from own.Effects use Header
+
+abbrev pub width : ℕ → ℕ
+width zero = 0
+width (suc k) = suc (log2 (suc k))
+
+abbrev pub over : ℕ → ℕ
+over c = c + 3 * 2 ^ (7 * width c / 8) + c / 8
+
+-- Actions are relative to one destination key, even on overlap.
+pub data Action : Type 0 where
+  copy : ℕ → ℕ → ℕ → ℕ → Action
+  unset : Bool → ℕ → ℕ → Action
+  store : ℕ → ℕ → Action
+
+abbrev pub resolve : ℕ → List Action → List Edit
+resolve k [] = []
+resolve k (copy d u s n ∷ xs) = move k d u s n ∷ resolve k xs
+resolve k (unset refs d n ∷ xs) = clear refs k d n ∷ resolve k xs
+resolve k (store d v ∷ xs) = put k d v ∷ resolve k xs
+
+pub record Plan : Type 0 where
+  pub head : Header
+  pub cap : ℕ
+  pub actions : List Action
+
+abbrev pub edits : Plan → List Edit
+edits p = resolve p.head.key p.actions
+
+abbrev pub execute : Bank → Plan → Bank
+execute h p = run h (edits p)
+
+abbrev pub finish : Header → ℕ → ℕ → ℕ → ℕ → List Action → Plan
+finish a k b l c xs = record { head = record a { key = k; base = b; size = l }; cap = c; actions = xs }
+
+pub local : (k u : ℕ) (xs : List Action) → k ≢ u → Separate (resolve k xs) u
+local k u [] ne = refl
+local k u (copy d t s n ∷ xs) ne = (ne, local k u xs ne)
+local k u (store d x ∷ xs) ne = (ne, local k u xs ne)
+local k u (unset refs d n ∷ xs) ne = (ne, local k u xs ne)
+
+-- A second header whose storage differs from the destination sees
+-- the very same slot. Includes the abandoned source after detaching.
+pub isolated : (h : Bank) (p : Plan) (r : Header) (i : ℕ) → p.head.key ≢ r.key →
+    execute h p r.key (r.base + i) ≡ h r.key (r.base + i)
+isolated h p r i ne = independent h (edits p) r.key (local p.head.key r.key p.actions ne) r.base i
+
+-- Preallocation is a parameter only at the new-memory branch.
+abbrev pub allocate : Header → ℕ → ℕ → ℕ → Plan
+allocate a z l capacity =
+  finish a z a.base l capacity [ copy a.base a.key a.base a.size ]
+
+abbrev pub slide : Bool → Header → ℕ → ℕ → Plan
+slide refs a c l =
+  let t = l / 8 in
+  let q = max a.base (t + a.size) in
+  finish a a.key t l c
+    [ copy t a.key a.base a.size, unset refs q (a.base + a.size - q) ]
+
+abbrev pub tail : Bool → Header → ℕ → ℕ → ℕ → Plan
+tail refs a c d z =
+  let l = a.size + d in
+  cond (leb (a.base + l) c) (finish a a.key a.base l c [])
+    (cond (ltb (l + l / 4) a.base) (slide refs a c l)
+      (allocate a z l (max (over c) (a.base + l))))
+
+abbrev pub push : Plan → ℕ → Plan
+push p x = record p { actions = p.actions ++ [ store (p.head.base + (p.head.size - 1)) x ] }
+
+abbrev pub append : Plan → Header → ℕ → Plan
+append p r n =
+  let a = p.head in
+  let s = cond (eqb a.id r.id) a r in
+  record p { actions = p.actions ++ [ copy (a.base + n) s.key s.base r.size ] }
+
+-- Header identity survives every branch of vector growth.
+pub tail-shape : (refs : Bool) (a : Header) (c d z : ℕ) →
+    let q = (tail refs a c d z).head in (q.id ≡ a.id) × (q.size ≡ a.size + d)
+tail-shape refs a c d z = (grind_qf, grind_qf)
+
+abbrev pub Fits : Plan → Type 0
+Fits p = p.head.base + p.head.size ≤ p.cap
+
+pub tail-fits : (refs : Bool) (a : Header) (c d z : ℕ) →
+    a.base + a.size ≤ c → Fits (tail refs a c d z)
+tail-fits refs a c d z bounds =
+  grind_qf (le-max_right (over c) (a.base + (a.size + d)))
+
+abbrev pub peek : Bank → Plan → ℕ → Slot
+peek h p i = execute h p p.head.key (p.head.base + i)
+
+-- An arbitrary legal fresh capacity has the very same copied prefix.
+pub flexible : (h : Bank) (a : Header) (z l c i : ℕ) →
+    a.base + l ≤ c → i < a.size → a.size ≤ l →
+    Fits (allocate a z l c) × (peek h (allocate a z l c) i ≡ h a.key (a.base + i))
+flexible h a z l c i large inside-old grows =
+  (large, snapshot h z a.base a.key a.base a.size i inside-old)
+
+pub slide-keeps : (h : Bank) (refs : Bool) (a : Header) (c l i : ℕ) → i < a.size →
+    peek h (slide refs a c l) i ≡ h a.key (a.base + i)
+slide-keeps h refs a c l i ok =
+  let t = l / 8 in
+  let q = max a.base (t + a.size) in
+  let outside : hits (clear refs a.key q (a.base + a.size - q)) a.key (t + i) ≡ false =
+    grind_qf (le-max_right a.base (t + a.size)) in
+  rw outside (snapshot h a.key t a.key a.base a.size i ok)
+
+pub tail-keeps : (h : Bank) (refs : Bool) (a : Header) (c d z i : ℕ) → i < a.size →
+    peek h (tail refs a c d z) i ≡ h a.key (a.base + i)
+tail-keeps h refs a c d z i ok =
+  let l = a.size + d in
+  let keep = slide-keeps h refs a c l i ok in
+  let fresh = (flexible h a z l (max (over c) (a.base + l)) i
+     (le-max_right (over c) (a.base + l)) ok omega).1 in
+  go (leb (a.base + l) c) (ltb (l + l / 4) a.base) keep fresh
+  where
+    go : (room reuse : Bool) →
+      let l = a.size + d in
+      let kept = finish a a.key a.base l c [] in
+      let moved = slide refs a c l in
+      let new = allocate a z l (max (over c) (a.base + l)) in
+      let x = h a.key (a.base + i) in
+      peek h moved i ≡ x → peek h new i ≡ x →
+      peek h (cond room kept (cond reuse moved new)) i ≡ x
+    go true reuse m f = refl
+    go false true m f = m
+    go false false m f = f

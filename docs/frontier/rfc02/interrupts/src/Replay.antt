@@ -1,0 +1,156 @@
+-- rescue(price, fallback) waits in a try loop. The catch block
+-- assigns fallback to price. After the try the function returns price.
+-- The caller wanted 42 and saw 7. Count moves from one, states from zero.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use
+    Frame, Input, State, arg, assign, bits, empty, enter, goto, interrupts,
+    pop_exception, quiet, return, returned, slot, start, struct
+from julia.Choice use ours
+from julia.Run use quietly
+from julia.Step use move, with_record
+from julia.Maps use get
+from julia.Lists use all_of, at1, join, len, set1
+from julia.Meaning use Log, run, talk
+use julia.Known as K
+from own.Entry use entry
+
+abbrev pub initial : State
+initial = entry [ enter 3 none, goto 2, assign 2 (arg (slot 3)), pop_exception 1, return (slot 2) ]
+                [ bits K.Int64 42, bits K.Int64 7 ]
+
+abbrev pub tick : State → State
+tick = move ours 0 quiet
+
+abbrev pub ctrl : Input
+ctrl = interrupts (struct K.InterruptException empty)
+
+abbrev pub inject : State → State
+inject = move ours 0 ctrl
+
+-- Keep the large count opaque to computation. One enter, then n back edges.
+unfoldable pub checkpoint : ℕ → State
+checkpoint n = quietly ours n (tick initial)
+
+stationary : (s : State) → tick s ≡ s → (n : ℕ) → quietly ours n s ≡ s
+stationary s eq zero = refl
+stationary s eq (suc n) = ap (quietly ours n) eq ∙ stationary s eq n
+
+pub exact : (n : ℕ) → checkpoint n ≡ tick initial
+unfolding checkpoint
+exact n = stationary (tick initial) refl n
+
+abbrev top : State → Option Frame
+top s = elim (get (start 0) s.tasks) [
+    none ↦ none
+  | some t ↦ elim t.stack [ [] ↦ none | f ∷ fs ↦ some f ]
+  ]
+
+abbrev at : State → ℕ → ℕ → Type 0
+at s pc v = (s.over ≡ none) × ((f : Frame) × (top s ≡ some f)
+              × (f.pc ≡ pc) × (at1 f.slots 2 ≡ some (some (bits K.Int64 v))))
+
+-- Restore just the old slot immediately after the store, holding the rest
+-- of the continuation fixed. A value difference alone would not show use.
+abbrev restore : State → State
+restore s = elim (get (start 0) s.tasks) [
+    none ↦ s
+  | some t ↦ elim t.stack [
+      [] ↦ s
+    | f ∷ fs ↦ with_record (start 0) (record t {
+        stack = record f { slots = set1 f.slots 2 (some (bits K.Int64 42)) } ∷ fs
+      }) s
+    ]
+  ]
+
+abbrev result : State → ℕ → Type 0
+result s v = s.over ≡ some (returned (bits K.Int64 v))
+
+abbrev pub Trace : State → Type 0
+Trace s =
+  let before = inject s in
+  let after = tick before in
+  at s 2 42 × at (tick s) 2 42 × at before 3 42 × at after 4 7 × at (tick after) 5 7
+  × result (tick (tick after)) 7 × result (tick (tick (restore after))) 42
+
+pub trace : (n : ℕ) → Trace (checkpoint n)
+trace n = rw (exact n)
+  ((refl, (_, refl, refl, refl)), (refl, (_, refl, refl, refl)),
+   (refl, (_, refl, refl, refl)), (refl, (_, refl, refl, refl)),
+   (refl, (_, refl, refl, refl)), refl, refl)
+
+-- A sparse recording has a quiet count and a single exceptional input.
+-- Its expansion is a Meaning.Log. The same conversation without the event
+-- does not even finish. The count names logical moves, including the loop.
+abbrev pad : ℕ → Log → Log
+pad n rest = join (all_of n (0, quiet)) rest
+
+-- Substitute quiet at the exceptional position to compare conversations.
+abbrev pub tail : Input → Log
+tail u = [ (0, u), (0, quiet), (0, quiet), (0, quiet) ]
+
+abbrev pub recording : ℕ → Input → Log
+recording n u = (0, quiet) ∷ pad n (tail u)
+
+count : (n : ℕ) (l : Log) → len (pad n l) ≡ n + len l
+count zero l = omega
+count (suc n) l = omega (count n l)
+
+resume : (n : ℕ) (l : Log) (s : State) →
+  run ours (pad n l) s ≡ run ours l (quietly ours n s)
+resume zero l s = refl
+resume (suc n) l s = resume n l (tick s)
+
+silent : (n : ℕ) (u : Input) → ((s : State) → talk ours (tail u) s ≡ []) →
+  (s : State) → talk ours (pad n (tail u)) s ≡ []
+silent zero u h s = h s
+silent (suc n) u h s = silent n u h (tick s)
+
+unfoldable pub Recorded : ℕ → Type 0
+Recorded n =
+  let actual = recording n ctrl in
+  let missing = recording n quiet in
+  (len actual ≡ n + 5)
+  × (run ours actual initial ≡ run ours (tail ctrl) (checkpoint n))
+  × (talk ours actual initial ≡ []) × (talk ours missing initial ≡ [])
+  × result (run ours actual initial) 7 × (run ours missing initial ≡ tick initial)
+
+pub recorded : (n : ℕ) → Recorded n
+unfolding Recorded checkpoint
+recorded n =
+  let s = tick initial in
+  let actual = resume n (tail ctrl) s in
+  let missing = resume n (tail quiet) s in
+  let p = stationary s refl n in
+  (omega (count n (tail ctrl)), actual,
+   silent n ctrl (λ t. refl) s, silent n quiet (λ t. refl) s,
+   ap (λ t. t.over) (actual ∙ ap (run ours (tail ctrl)) p),
+   missing ∙ ap (run ours (tail quiet)) p)
+
+-- Step back from the answer using a cut every 4096 moves. This query
+-- starts at the last regular cut. Its distance to the store is bounded
+-- even though the run starts almost a billion moves earlier.
+pub seek : (k skip : ℕ) →
+  inject (quietly ours skip (checkpoint k)) ≡ inject (checkpoint (k + skip))
+seek k skip = ap inject
+  (ap (quietly ours skip) (exact k) ∙ stationary (tick initial) refl skip ∙ sym (exact (k + skip)))
+
+abbrev pub Writer : State → Type 0
+Writer s = (f : Frame) × (top s ≡ some f) × (f.pc ≡ 3)
+  × (at1 f.body.code f.pc ≡ some (assign 2 (arg (slot 3))))
+  × (at1 f.slots 3 ≡ some (some (bits K.Int64 7)))
+
+pub writer : (n : ℕ) → Writer (inject (checkpoint n))
+writer n = rw (exact n) (_, refl, refl, refl, refl)
+
+-- The interrupt is move 999999997. The next move writes slot 2.
+abbrev pub Billion : Type 0
+Billion = (999999995 + 5 ≡ 1000000000) × Recorded 999999995 × Trace (checkpoint 999999995)
+  × (244140 * 4096 ≡ 1 + 999997439)
+  × (inject (quietly ours 2556 (checkpoint 999997439)) ≡ inject (checkpoint 999999995))
+  × Writer (inject (checkpoint 999999995))
+
+pub billion : Billion
+billion = (refl, recorded 999999995, trace 999999995, refl, seek 999997439 2556, writer 999999995)

@@ -1,0 +1,107 @@
+-- Which parts of a caller's stack can a callee change?
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+from native.List use length, drop, drop_left, length-append
+from std.List use [], ◌∷◌, ◌++◌, append_assoc
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from own.Catch use Stack, State, Result, normal, raised, limit, Code, op, call, seq, protect,
+  Op, skip, watch, fresh, again, replace, stop, act, latest, follow, handle, finish, run
+
+-- An edit can change only the top payload. Its backtrace stays.
+abbrev pub edit : ℕ → Stack → Stack
+edit v [] = []
+edit v (x ∷ xs) = (v, x.1) ∷ xs
+
+same : (xs : Stack) → xs ≡ edit (latest xs) xs
+same [] = refl
+same (x ∷ xs) = refl
+
+size : (v : ℕ) (xs : Stack) → length (edit v xs) ≡ length xs
+size v [] = refl
+size v (x ∷ xs) = refl
+
+twice : (v w : ℕ) (xs : Stack) → edit w (edit v xs) ≡ edit w xs
+twice v w [] = refl
+twice v w (x ∷ xs) = refl
+
+-- Even an escaping throw can at most edit that payload and add records.
+abbrev pub Ext : Stack → Stack → Type 0
+Ext xs ys = (added : Stack) × (v : ℕ) × (ys ≡ added ++ edit v xs)
+
+edit-more : (xs a : Stack) (v w : ℕ) → Ext xs (edit w (a ++ edit v xs))
+edit-more xs [] v w = ([], w, twice v w xs)
+edit-more xs (x ∷ a) v w = ((w, x.1) ∷ a, v, refl)
+
+compose : (xs ys zs : Stack) → Ext xs ys → Ext ys zs → Ext xs zs
+compose xs ys zs p q =
+  let r = edit-more xs p.0 p.1 q.1 in
+  let e = ap (edit q.1) p.2 ∙ r.2 in
+  (q.0 ++ r.0, r.1, q.2 ∙ ap (λ z. q.0 ++ z) e ∙ sym (append_assoc q.0 r.0 (edit r.1 xs)))
+
+-- This is what pop_exception can recover from a saved mark.
+cut : (xs ys : Stack) (p : Ext xs ys) →
+  drop (length ys - length xs) ys ≡ edit p.1 xs
+cut xs ys p =
+  let n : length ys - length xs ≡ length p.0 =
+    omega (ap length p.2, length-append p.0 (edit p.1 xs), size p.1 xs) in
+  ap (λ i. drop i ys) n ∙ ap (drop (length p.0)) p.2 ∙ drop_left p.0 (edit p.1 xs)
+
+abbrev pub Safe : Stack → Result → Type 0
+Safe xs r = Ext xs r.1.stack
+  × (r.0 ≡ normal → length r.1.stack ≡ length xs)
+  × (r.0 ≡ raised → 1 ≤ length r.1.stack)
+
+retry-safe : (xs : Stack) → Safe xs (act again 0 (record { stack = xs; log = [] }))
+retry-safe [] = (([ (90, 0) ], 0, refl), λ e. absurd cc, λ _. omega)
+retry-safe (x ∷ xs) = (([], x.0, refl), λ e. absurd cc, λ _. omega)
+
+replace-safe : (v : ℕ) (xs : Stack) → Safe xs (act (replace v) 0 (record { stack = xs; log = [] }))
+replace-safe v [] = (([ (91, 0) ], 0, refl), λ e. absurd cc, λ _. omega)
+replace-safe v (x ∷ xs) = (([], v, refl), λ e. absurd cc, λ _. omega)
+
+op-safe : (a : Op) (b : ℕ) (s : State) → Safe s.stack (act a b s)
+op-safe skip b s = (([], latest s.stack, same s.stack), λ _. refl, λ e. absurd cc)
+op-safe watch b s = (([], latest s.stack, same s.stack), λ _. refl, λ e. absurd cc)
+op-safe (fresh v t) b s =
+  (([ (v, t) ], latest s.stack, ap (λ xs. (v, t) ∷ xs) (same s.stack)), λ e. absurd cc, λ _. omega)
+op-safe again b s = retry-safe s.stack
+op-safe (replace v) b s = replace-safe v s.stack
+op-safe stop b s = (([], latest s.stack, same s.stack), λ e. absurd cc, λ e. absurd cc)
+
+seq-safe : (xs : Stack) (r : Result) (k : State → Result) → Safe xs r →
+  ((s : State) → Safe s.stack (k s)) → Safe xs (follow k r)
+seq-safe xs (normal, s) k p ih =
+  let q = ih s in
+  (compose xs s.stack (k s).1.stack p.0 q.0, λ e. q.1 e ∙ p.1 refl, q.2)
+seq-safe xs (raised, s) k p ih = p
+seq-safe xs (limit, s) k p ih = p
+
+pop-safe : (xs : Stack) (r : Result) → Ext xs r.1.stack →
+  (r.0 ≡ raised → 1 ≤ length r.1.stack) → Safe xs (finish (length xs) r)
+pop-safe xs (normal, s) p h =
+  (([], p.1, cut xs s.stack p), λ _. ap length (cut xs s.stack p) ∙ size p.1 xs, λ e. absurd cc)
+pop-safe xs (raised, s) p h = (p, λ e. absurd cc, h)
+pop-safe xs (limit, s) p h = (p, λ e. absurd cc, h)
+
+try-safe : (xs : Stack) (r : Result) (h : ℕ → State → Result) → Safe xs r →
+  ((b : ℕ) (s : State) → Safe s.stack (h b s)) → Safe xs (handle (length xs) h r)
+try-safe xs (normal, s) h p ih = p
+try-safe xs (limit, s) h p ih = p
+try-safe xs (raised, s) h p ih =
+  let b = latest s.stack in
+  let q = ih b s in
+  pop-safe xs (h b s) (compose xs s.stack (h b s).1.stack p.0 q.0) q.2
+
+pub safe : (p : Code) (b : ℕ) (s : State) → Safe s.stack (run p b s)
+safe (op a) b s = op-safe a b s
+safe (call p) b s = safe p 0 s
+safe (seq p q) b s = seq-safe s.stack (run p b s) (run q b) (safe p b s) (safe q b)
+safe (protect p h) b s = try-safe s.stack (run p b s) (run h) (safe p b s) (safe h)
+
+-- On a normal return the additional records must be gone.
+pub normal-return : (p : Code) (b : ℕ) (s : State) → (run p b s).0 ≡ normal →
+  (v : ℕ) × ((run p b s).1.stack ≡ edit v s.stack)
+normal-return p b s ok =
+  let ys = (run p b s).1.stack in
+  let pr = safe p b s in
+  let n : length ys - length s.stack ≡ 0 = omega (pr.1 ok) in
+  (pr.0.1, sym (ap (λ k. drop k ys) n) ∙ cut s.stack ys pr.0)
