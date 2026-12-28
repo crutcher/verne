@@ -114,7 +114,9 @@ sort!(unique!(partial); by = codeunits)
 # and its supertypes' names (#3031). `nothing` for `Any`, which takes every argument; none for `Union{}`,
 # which takes none. A type variable stands for its upper bound and a union for its members, and a type's
 # parameters are dropped, so the names may take more arguments than the signature does, never fewer.
-# `Type{T}` is `Type`, which Verne gives every type object.
+# `Type{X}` is `Type{?}` and `Type{H}` for each of `X`'s names `H` (#3455): Verne gives a type object `Y` the
+# names `Type{H}` of `Y`'s own names and its supertypes', and `Type{?}` where it can't tell what `Y` is under (a
+# kind's value, a union, an open type). `Type{T}` with `T` free is `Type`, which Verne gives every type object.
 function heads(@nospecialize(t))
     t isa TypeVar && return heads(t.ub)
     t isa UnionAll && return heads(Base.unwrap_unionall(t))
@@ -130,10 +132,17 @@ function heads(@nospecialize(t))
         return unique(hs)
     end
     # `Type{T}` is a `TypeEq` in 1.14.
-    nameof(typeof(t)) === :TypeEq && return ["Type"]
+    nameof(typeof(t)) === :TypeEq && return type_heads(t.T)
     t isa DataType || error("$t ($(typeof(t))): no type name")
-    t.name === Type.body.name && return ["Type"]
+    t.name === Type.body.name && return type_heads(t.parameters[1])
     return [string(t.name.name)]
+end
+
+# A `Type{X}` position's names (`heads`).
+function type_heads(@nospecialize(x))
+    h = heads(x)
+    h === nothing && return ["Type"]
+    return unique(["Type{?}"; ["Type{$n}" for n in h]])
 end
 
 # Whether a position's type is exactly what its cell names (#3031): `Any`; a type written bare, with every
