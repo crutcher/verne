@@ -47,5 +47,5 @@ test("plan --rows reads the rows from a file, with no GitHub call, and --json wr
   const pushed = capture();
   expect(main(["plan", "--rows", join(dir, "rows.json"), "--edges", join(dir, "edges.json"), "--spills", spills, "--json", join(dir, "plan2.json")], noGitHub, pushed)).toBe(0);
   expect(JSON.parse(readFileSync(join(dir, "plan2.json"), "utf8")).plan.map((p: { number: number }) => p.number)).toEqual([1, 2]);
-  expect(pushed.o).toContain("collision: collides with #1 (spill 170)");
+  expect(pushed.o).toContain("collision: collides with #1 (spill 170 (900 min, undated))");
 });

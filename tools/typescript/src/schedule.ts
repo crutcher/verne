@@ -7,9 +7,10 @@
  *
  * `plan` reads the project's open issues in rank order. Pass 1 takes their blocked-by links. Pass 2
  * takes the weak edges in `docs/weak_edges.json` (`--edges` for another file): blast radius, the soft
- * lowering → eval edge, meta payback and collisions, all in agent-hours (`lib/plan.ts`). `--spills DIR`
- * adds the collisions the spill log records (the main checkout's `scratch/spill`): each `cross-conflict`
- * entry with an `issues:` line. It prints the
+ * lowering → eval edge, meta payback and collisions, all in agent-hours (`lib/plan.ts`), and a blocker
+ * inherits its dependents' largest pull. `--spills DIR` adds the collisions the spill log records (the
+ * main checkout's `scratch/spill`): each `cross-conflict` entry with an `issues:` line, its minutes
+ * decayed by age to the run's time (`spill_half_life_days`). It prints the
  * planned order of the items that carry a weak edge or wait on a blocker: each one's place, its place in
  * the rank order, and the reasons, so that every move can be audited. `--all` lists every task, and
  * `--json` writes the whole plan. It writes nothing to GitHub. `--rows FILE` takes the rows from a file

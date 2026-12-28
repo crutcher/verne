@@ -1316,21 +1316,24 @@ class WeakEdgesTest(unittest.TestCase):
 
     def test_a_pulled_item_is_packed_early_but_never_before_its_blocker(self):
         order, planned = self.plan(self.EDGES)
-        # Each lowering task is pulled 10 h, two and a half tasks' worth: #3 goes first, and #4 waits on #2.
-        self.assertEqual([r["number"] for r in order], [3, 1, 2, 4, 9])
+        # Each lowering task is pulled 10 h, two and a half tasks' worth. #4 waits on #2, which inherits
+        # #4's pull (#3412) and goes first; then #3, and #4 still after #1.
+        self.assertEqual([r["number"] for r in order], [2, 3, 1, 4, 9])
         by = {p["number"]: p for p in planned}
-        self.assertEqual((by[3]["first"], by[3]["place"]), (3, 1))
+        self.assertEqual((by[3]["first"], by[3]["place"]), (3, 2))
         self.assertEqual((by[4]["first"], by[4]["place"]), (4, 4))
         self.assertEqual(by[3]["adjustments"][0]["kind"], "lowering")
+        self.assertEqual(by[2]["adjustments"][0]["why"].split(":")[0], "inherited from #4")
         lines = schedule.describe_weak_edges(planned, far=1)
-        self.assertIn("#3: packed at 1, up 2 from pass 1 (lowering -10 h)", lines)
-        self.assertIn("#1: packed at 2, down 1 from pass 1 (others moved)", lines)
-        self.assertIn("2 tasks carry one", lines[-1])
+        self.assertIn("#2: packed at 1, up 1 from pass 1 (inherited -10 h)", lines)
+        self.assertIn("#3: packed at 2, up 1 from pass 1 (lowering -10 h)", lines)
+        self.assertIn("#1: packed at 3, down 2 from pass 1 (others moved)", lines)
+        self.assertIn("3 tasks carry one", lines[-1])
 
     def test_derive_packs_in_the_given_order(self):
         order, _ = self.plan(self.EDGES)
         place = schedule.derive(order, 1)
-        self.assertEqual([place[n] for n in (3, 1, 2, 4)], [0, 1, 2, 3])
+        self.assertEqual([place[n] for n in (2, 3, 1, 4)], [0, 1, 2, 3])
 
     def test_a_bad_edges_file_stops_the_sync(self):
         with self.assertRaises(SystemExit) as e:
