@@ -158,17 +158,18 @@ function tyvar(v::TypeVar)
     VARS[v] = Named(free_name(string(spelled(String(v.name)), "#", n)), "Var", app("tvar", app("start", n), text(v.name), ty(v.lb), ty(v.ub)), true)
 end
 
-"The variables that no `where` in `x` binds."
-function open_vars(@nospecialize(x), bound = (), found = TypeVar[])
+"The variables that no `where` in `x` binds. Optionally collect all binders in order too."
+function open_vars(@nospecialize(x), bound = (), found = TypeVar[], binders = nothing)
     if x isa TypeVar
         x in bound || x in found || push!(found, x)
     elseif x isa UnionAll
-        foreach(y -> open_vars(y, bound, found), (x.var.lb, x.var.ub))
-        open_vars(x.body, (bound..., x.var), found)
+        binders === nothing || push!(binders, x.var)
+        foreach(y -> open_vars(y, bound, found, binders), (x.var.lb, x.var.ub))
+        open_vars(x.body, (bound..., x.var), found, binders)
     elseif x isa DataType
-        foreach(y -> open_vars(y, bound, found), x.parameters)
+        foreach(y -> open_vars(y, bound, found, binders), x.parameters)
     elseif x isa Union{Union,Core.TypeEq,Core.TypeEgal,Core.TypeofVararg}
-        foreach(i -> isdefined(x, i) && open_vars(getfield(x, i), bound, found), 1:nfields(x))
+        foreach(i -> isdefined(x, i) && open_vars(getfield(x, i), bound, found, binders), 1:nfields(x))
     end
     found
 end
@@ -186,8 +187,17 @@ const TYPES = IdDict{Any,Named}()
 function ty(@nospecialize(T))
     T === Union{} && return app("bottom")
     T isa TypeVar && return app("var", tyvar(T))
-    haskey(TYPES, T) && return TYPES[T]
     simple = T isa DataType && isempty(T.parameters) && T !== Tuple{}
+    # Equal types under === may expose different variables through .var.
+    # An IdDict compares the TypeVars in this tuple by object identity.
+    if simple
+        key, free = T, ()
+    else
+        binders = TypeVar[]
+        free = open_vars(T, (), TypeVar[], binders)
+        key = isempty(binders) ? T : (T, Tuple(binders))
+    end
+    haskey(TYPES, key) && return TYPES[key]
     term = if simple
         app("named", number(T.name), app("empty"))
     elseif T isa DataType
@@ -208,11 +218,11 @@ function ty(@nospecialize(T))
         no_place("the type ", T)
     end
     said = T === Type ? "Type{_}" : plainly(T)
-    marks = [string("#", tyvar(v).term.args[1].args[1]) for v in open_vars(T)]
+    marks = [string("#", tyvar(v).term.args[1].args[1]) for v in free]
     name, whole_name = map(s -> string(spelled(replace(s, ", " => ",")), marks...), (said, string(T)))
     name in TAKEN && (name = whole_name)
     short = haskey(UNIONS, T) ? UNIONS[T] : length(name) > 60 ? string(first(name, 50), "…") : name
-    TYPES[T] = Named(free_name(short), "Ty", term, simple, short == name ? "" : said)
+    TYPES[key] = Named(free_name(short), "Ty", term, simple, short == name ? "" : said)
 end
 
 # ---- Values
