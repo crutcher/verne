@@ -74,7 +74,7 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   Julia isn't let off; a test for each directory, and `run` in parts (`corpus::run_part`, #3230), each
   under the limit for one test. That limit is Rattle's runner's, not Bazel's: `run_tests.sh` stops a test
   after its SECONDS argument, 60 unless the target's `args` give it (this one's: 120). `runs_as_julia`
-  is in two parts too.
+  is in two parts too: `runs_as_julia_part_1` and `_part_2`.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
