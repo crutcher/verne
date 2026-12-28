@@ -511,3 +511,18 @@ test("--coverage and --tests add the map, read before GitHub; --tests alone is r
   const env = { ...fakeEnv(), gh: () => { throw new Error("GitHub was asked"); } };
   expect(() => main([out, "--coverage", cov], env)).toThrow("coverage: no 'verne'");
 });
+
+test("stdlib reach: each stdlib package gets how far `using PKG` gets; the tests' totals count those that load (#3236)", () => {
+  const tests = { ...testsFile(), stdlib_reach: [
+    { pkg: "Dates", ran: 3, total: 40, stop: "R2500", at: "stdlib/Dates/src/types.jl:12", statement: "using Base.Ryu" },
+    { pkg: "Base64", ran: 9, total: 9 },
+    { pkg: "Zzz", ran: 0, total: 0, stop: "no module in its file" },
+  ] };
+  const v = view(tests);
+  const dates = v.roots[1].groups.find((g: any) => g.name === "Dates");
+  expect(dates.reach).toEqual({ ran: 3, total: 40, stop: "R2500", at: "stdlib/Dates/src/types.jl:12", statement: "using Base.Ryu" });
+  expect(v.tests.reach).toEqual({ packages: 3, loads: 1, missing: ["Base64", "Zzz"] });
+  expect(() => view({ ...testsFile(), stdlib_reach: [{ pkg: "Dates", ran: 5, total: 4 }] })).toThrow("isn't {pkg, ran, total}");
+  expect(() => view({ ...testsFile(), stdlib_reach: {} })).toThrow("stdlib_reach isn't a list");
+  expect(view().tests.reach).toBeUndefined();
+});

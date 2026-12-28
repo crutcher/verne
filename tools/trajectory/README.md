@@ -92,6 +92,11 @@ stop the most of its tests, each linked to its issues. Which area a test file te
 `base/strings/basic.jl`; `stdlib/X/test/…` is the package X). Areas the map has no group for, and test
 files no row of the table holds, are named under the table.
 
+When the tests' export has `stdlib_reach` (the full presubmit measures it with
+`tools/typescript/src/stdlib_reach.ts`, #3210, #3236), each stdlib package's detail also says how far
+`using PKG` gets: the statements of its module body that run, of all of them, and where it stops (the
+refusal code or exception, the place and its statement). A tile counts the packages that load in full.
+
 The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/design/base-inventory.md),
 [docs/design/stdlib-inventory.md](../../docs/design/stdlib-inventory.md)), exported per file by
 `bun tools/typescript/src/inventory.ts coverage base stdlib` into `docs/design/inventory-coverage.json`, which

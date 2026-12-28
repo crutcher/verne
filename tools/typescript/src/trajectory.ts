@@ -854,7 +854,33 @@ export function testsView(cov: any, tests: any, today: string): any {
   for (const r of cov.roots) if (r.id in tests.roots) r.tests = counts(tests.roots[r.id], r.id);
   cov.tests = { measured: tests.measured, age_days: daysBetween(today, tests.measured), verne: tests.verne,
     julia: tests.julia, totals: counts(tests.totals, "the totals"), orphans: orphans.sort(byCodePoint), unmapped: [...tests.unmapped] };
+  if (tests.stdlib_reach !== undefined) reachView(cov, tests.stdlib_reach);
   return cov;
+}
+
+/**
+ * How far `using PKG` gets through each stdlib package (#3236 layer 3), from the tests' export's
+ * `stdlib_reach` (`stdlib_reach.ts`, #3210): each stdlib group of the map gets its package's `reach`
+ * ({ran, total} and, where it stops, {stop, at, statement}), and `cov.tests.reach` sums them: the packages
+ * measured, those that load in full, and those the map has no group for.
+ */
+export function reachView(cov: any, rows: any): void {
+  if (!Array.isArray(rows)) throw new Error("tests: stdlib_reach isn't a list");
+  const groups = new Map<string, any>();
+  for (const r of cov.roots) if (r.id === "stdlib") for (const g of r.groups) groups.set(g.name, g);
+  const missing: string[] = [];
+  let loads = 0;
+  for (const row of rows) {
+    const ok = typeof row?.pkg === "string" && Number.isInteger(row.ran) && Number.isInteger(row.total) && row.ran >= 0 && row.ran <= row.total;
+    if (!ok) throw new Error(`tests: a stdlib_reach row isn't {pkg, ran, total}: ${JSON.stringify(row)}`);
+    const reach: any = { ran: row.ran, total: row.total };
+    for (const k of ["stop", "at", "statement"]) if (typeof row[k] === "string") reach[k] = row[k];
+    if (reach.stop === undefined) loads++;
+    const g = groups.get(row.pkg);
+    if (g === undefined) missing.push(row.pkg);
+    else g.reach = reach;
+  }
+  cov.tests.reach = { packages: rows.length, loads, missing: missing.sort(byCodePoint) };
 }
 
 // ---- The command
