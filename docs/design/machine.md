@@ -28,6 +28,8 @@ Machine   = { frame, process, world }            the running activation; as befo
 State     = { code, pc, fuel, m : Machine, callers }   it, its place in its code, its fuel, and who waits
 Suspended = { code, pc, fuel, frame, world, dest }     a caller: where it goes on, and with what
 Dest      = to_ssa i | to_place target           where the callee's value goes in it
+Process   = { store, trace, current }         what the run has defined, its events, and the module it runs in (#2872)
+Store     = { globals, base_globals, modules, defs, bodies, heap, naming, space }   the binding store (#2868)
 ```
 
 `callers` is a list with the innermost caller last, as the code's `Vec` holds it. `code` is a number: 0
