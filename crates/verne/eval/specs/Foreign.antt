@@ -1,12 +1,15 @@
 -- The foreign-call binding (ADR 0010, #2479): what eval hands its environment for a `foreigncall` or a
 -- `foreignglobal` (`Request`), what the environment answers (`Reply`), the laws every binding keeps, and
 -- the refusing binding's model (`refuse`). Eval names no entry: what an entry means is its binding's.
-from Prim.Native.Nat use ℕ
-from std.Bool use Bool, true, false
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from native.List use length, get_elem?
+from std.Bool use Bool, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use refl, ap, ◌≡◌
 from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, foreign_unbound
+use Rattle.base.specs as bs
 from Rattle.ir.specs use Foreign
 
 -- Why a binding refused a request: it binds no entry of that name; the call goes through a computed
@@ -17,10 +20,25 @@ pub data Refusal : Type 0 where
   pointer : Refusal
   signature : Refusal
 
+-- A buffer a request carries (ADR 0010, case 0007, option C; #3378): the store cell a pointer operand
+-- points into (`place`, its heap handle), and the bytes there that the entry's contract names. The binding
+-- sees the bytes, never an address.
+pub record Buffer : Type 0 where
+  pub place : ℕ
+  pub bytes : List ℕ
+
+-- What an entry wrote into one of its request's buffers: which (`buffer`, its place in the request's
+-- list), from which byte (`offset`), and the bytes written.
+pub record Write : Type 0 where
+  pub buffer : ℕ
+  pub offset : ℕ
+  pub bytes : List ℕ
+
 -- A foreign call or global, as eval hands it to its binding: whether it is a global (`cglobal`), the
 -- entry's name (none: a computed pointer), the calling convention, `nreq` and how many arguments it
--- passes, and the operands' values as the statement has them: the library's (or the pointer's, or
--- `nothing`), and for a call the return type's, each argument type's, each argument's and each GC root's.
+-- passes, the operands' values as the statement has them: the library's (or the pointer's, or
+-- `nothing`), and for a call the return type's, each argument type's, each argument's and each GC root's;
+-- and the buffers its pointer operands name (case 0007), none until a `Ptr` is a value (#3380).
 pub record Request : Type 0 where
   pub global : Bool
   pub entry : Option (List ℕ)
@@ -28,11 +46,13 @@ pub record Request : Type 0 where
   pub nreq : ℕ
   pub nargs : ℕ
   pub operands : List Value
+  pub buffers : List Buffer
 
--- A binding's answer: the statement's value; an exception, which eval throws as Julia's; or a refusal,
--- which ends the run as not supported, naming the entry.
+-- A binding's answer: the statement's value and what the entry wrote into its request's buffers; an
+-- exception, which eval throws as Julia's; or a refusal, which ends the run as not supported, naming the
+-- entry.
 pub data Reply : Type 0 where
-  returned : Value → Reply
+  returned : Value → List Write → Reply
   threw : Exception → Reply
   refused : Refusal → Reply
 
@@ -45,11 +65,11 @@ Answer S = S → Request → Reply × S
 -- A foreign call's request: its static parts and its operands' values.
 abbrev pub call_request : Foreign → List Value → Request
 call_request f vs = record { global = false; entry = Foreign.entry f; conv = Foreign.conv f;
-  nreq = Foreign.nreq f; nargs = Foreign.nargs f; operands = vs }
+  nreq = Foreign.nreq f; nargs = Foreign.nargs f; operands = vs; buffers = [] }
 
 -- A foreign global's request: its entry and its library's value.
 abbrev pub global_request : Option (List ℕ) → Value → Request
-global_request e lib = record { global = true; entry = e; conv = []; nreq = 0; nargs = 0; operands = lib ∷ [] }
+global_request e lib = record { global = true; entry = e; conv = []; nreq = 0; nargs = 0; operands = lib ∷ []; buffers = [] }
 
 -- ---- The laws every binding keeps (ADR 0010, decision 2 and case 0003), stated on the trait over its
 -- ghost members
@@ -67,6 +87,25 @@ RefusesUnbound {S} binds a =
 -- A refusal changes nothing.
 abbrev pub RefusalKeeps : {S : Type 0} → Answer S → Type 0
 RefusalKeeps {S} a = (s : S) (q : Request) (r : Refusal) → (a s q).0 ≡ refused r → (a s q).1 ≡ s
+
+-- Whether write `w` lies inside one of the buffers `bs`: its buffer is one of them, and its bytes end
+-- within that buffer's.
+abbrev pub write_named : List Buffer → Write → Bool
+write_named bs w = elim (get_elem? bs (Write.buffer w)) [
+  | some b ↦ leb (Write.offset w + length (Write.bytes w)) (length (Buffer.bytes b))
+  | none ↦ false
+]
+
+abbrev pub writes_named : List Buffer → List Write → Bool
+writes_named bs [] = true
+writes_named bs (w ∷ ws) = write_named bs w && writes_named bs ws
+
+-- Every write a reply carries lies in a buffer its request named: case 0004's frame rule, stated on a
+-- binding's model (case 0007). Eval doesn't rely on it: it checks the writes itself (`outcome_of`), so a
+-- reply changes no cell its request didn't name under every binding.
+abbrev pub WritesNamed : {S : Type 0} → Answer S → Type 0
+WritesNamed {S} a = (s : S) (q : Request) (v : Value) (ws : List Write) → (a s q).0 ≡ returned v ws →
+  writes_named (Request.buffers q) ws ≡ true
 
 -- ---- The refusing binding
 
@@ -91,9 +130,16 @@ abbrev pub entry_name : Option (List ℕ) → List ℕ
 entry_name (some n) = n
 entry_name none = []
 
+-- Refused (#3378): a reply that writes into its request's buffers, until eval applies the writes to the
+-- store (#3378's second layer). No request carries a buffer yet, so a lawful binding's reply (`WritesNamed`)
+-- never writes.
+abbrev pub WRITES_REFUSED : ℕ
+WRITES_REFUSED = 4812
+
 -- A reply as the statement's outcome: a value, or an exception thrown; a refusal is `foreign_unbound`,
 -- which names the entry (#2083).
 abbrev pub outcome_of : Request → Reply → Outcome
-outcome_of q (returned v) = ok v
+outcome_of q (returned v []) = ok v
+outcome_of q (returned v (w ∷ ws)) = thrown (bs.refused WRITES_REFUSED)
 outcome_of q (threw e) = thrown e
 outcome_of q (refused r) = thrown (foreign_unbound (Request.global q) (entry_name (Request.entry q)))
