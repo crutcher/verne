@@ -67,6 +67,9 @@ from Rattle.types.specs use intern, nominal_le
 from Rattle.types.specs.Order use struct_flags
 from Rattle.ir.specs use declare_global, foreign_call, foreign_global
 from Rattle.eval.specs.Foreign use Request, Reply, Answer, call_request, global_request, refuse, outcome_of, taken, decode, entry_name
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Binding use wrote, failed
+from Rattle.base.specs use io_error
 -- A type's constructor outside dispatch, shared with the tree evaluator and `reval` (#2435).
 pub from Rattle.eval.specs.Construct use lacks_node, lacks_ctors, ctor_refusal, open_refusal, tuple_node, num_ctor, call_type, dispatch_type, open_call, open_v, any_open, is_typ, convert_one
 use Rattle.eval.specs.Construct as cs
@@ -1206,9 +1209,10 @@ deliver (to_place t) v = store t v
 -- (`run_control`'s `s_ask`), and the machine pushes a request record that its drivers serve (`serve`).
 -- Both answer by `answered`, so they agree by definition.
 --
--- The binding's model `fa` (`fx.Answer S`) and its own state `S` ride on the drivers alone (case 0003): the
--- drivers' state is the machine and `S`, and a statement's step sees only the machine (`on_m`). The
--- collecting roots run with the refusing binding, whose state is `tt` (`alone`).
+-- The bindings' models `fa` (`Answers S`: the foreign binding's and the environment binding's) and their own
+-- state `S` ride on the drivers alone (case 0003): the drivers' state is the machine and `S`, and a
+-- statement's step sees only the machine; its events are told as it ends (`told_m`, #3370). The collecting
+-- roots run with the refusing binding, which writes every event, its state `tt` (`alone`).
 
 -- An outcome delivered where it goes: a value stored, or an exception thrown.
 abbrev pub replied : Dest → Outcome → MS Machine Control
@@ -1224,6 +1228,26 @@ on_machine = record { get = λ ms. ms.0; set = λ m ms. (m, ms.1); get-set = λ 
 abbrev pub on_m : {S A : Type 0} → MS Machine A → MS (Machine × S) A
 on_m k = zoom on_machine k
 
+-- The drivers' bindings (ADR 0010, case 0001; the maintainer's decision A on #3370): the foreign binding's
+-- model, which replies to a request (`fx.Answer`), and the environment binding's, which answers an event a
+-- run tells it (`bd.Answer`), over the drivers' one state `S`. A host gives each its own state, side by
+-- side (`both`).
+abbrev pub Answers : Type 0 → Type 0
+Answers S = Answer S × bd.Answer S
+
+-- A host's two bindings, each on its own part of the state: the environment binding's first.
+abbrev pub both : {B F : Type 0} → bd.Answer B → Answer F → Answers (B × F)
+both ba fa = (λ s q. ((fa s.1 q).0, (s.0, (fa s.1 q).1)), λ s e. ((ba s.0 e).0, ((ba s.0 e).1, s.1)))
+
+-- A foreign binding's model, beside an environment binding that writes every event and keeps none: the
+-- drivers of a host that takes a run's events from its trace instead.
+abbrev pub calls : {S : Type 0} → Answer S → Answers S
+calls fa = (fa, bd.writes_all (λ s e. s))
+
+-- The refusing binding, beside one that writes every event: what the collecting roots run.
+abbrev pub refusing : {S : Type 0} → Answers S
+refusing = calls refuse
+
 -- Request `q`'s reply `r` taken by the machine (`fx.taken`, #3378): its outcome, and the heap with what it
 -- wrote into `q`'s buffers written back; nothing else in the process changes.
 abbrev pub took : Request → Reply → Machine → Outcome × Machine
@@ -1231,17 +1255,69 @@ took q r = zoom machine_process (λ p.
   ((taken (decode (defs_of p)) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) r (heap_of p)).0,
    with_heap (taken (decode (defs_of p)) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) r (heap_of p)).1 p))
 
--- A request answered by the binding's model `fa`, from its state, its reply taken (`took`), and the reply's
+-- A request answered by the foreign binding's model `fa.0`, from its state, its reply taken (`took`), and the reply's
 -- value delivered to `dst`; a refusal halts, naming the entry. The answer is a `State S` action on the pair's
 -- second part, and the taking and the delivery actions on its first.
-abbrev pub answered : {S : Type 0} → Answer S → Request → Dest → MS (Machine × S) Control
+abbrev pub answered : {S : Type 0} → Answers S → Request → Dest → MS (Machine × S) Control
 answered fa q dst ms =
   ((replied dst (took q (fa ms.1 q).0 ms.0).0 (took q (fa ms.1 q).0 ms.0).1).0,
-   ((replied dst (took q (fa ms.1 q).0 ms.0).0 (took q (fa ms.1 q).0 ms.0).1).1, (fa ms.1 q).1))
+   ((replied dst (took q (fa.0 ms.1 q).0 ms.0).0 (took q (fa.0 ms.1 q).0 ms.0).1).1, (fa.0 ms.1 q).1))
 
 -- An action on the drivers' state, run with the refusing binding, whose state is `tt`: on the machine alone.
 abbrev pub alone : {X : Type 0} → (Machine × Unit {0} → X × (Machine × Unit {0})) → Machine → X × Machine
 alone k m = ((k (m, tt)).0, (k (m, tt)).1.0)
+
+-- ---- A step's events, told to the environment binding as the step ends (#3370)
+
+-- A machine's events.
+abbrev pub trace_m : Machine → List Event
+trace_m m = Process.trace (Machine.process m)
+
+-- A machine with its events taken out, to a binding: the rest as it was.
+abbrev pub quiet_m : Machine → Machine
+quiet_m m = with_process (quiet_p (Machine.process m)) m
+
+-- Events `t` before a process's own.
+abbrev pub after : List Event → Process → Process
+after t p = record p { trace = t ++ Process.trace p }
+
+-- Events `t` before a machine's own.
+abbrev pub after_m : List Event → Machine → Machine
+after_m t m = with_process (after t (Machine.process m)) m
+
+-- libuv's text for an error, and its name (rc2's `base/libuv.jl`, `struverror` and `uverrorname`), by the
+-- word of its code: the errors a write gives on Linux, and libuv's `UNKNOWN` for any other.
+unfoldable pub uv_text : ℕ → List ℕ
+uv_text c = cond (eqb c 4294967264) (bytes "broken pipe (EPIPE)")
+  (cond (eqb c 4294967287) (bytes "bad file descriptor (EBADF)")
+  (cond (eqb c 4294967268) (bytes "no space left on device (ENOSPC)")
+  (cond (eqb c 4294967291) (bytes "i/o error (EIO)")
+  (cond (eqb c 4294967285) (bytes "resource temporarily unavailable (EAGAIN)")
+  (cond (eqb c 4294967292) (bytes "interrupted system call (EINTR)")
+  (cond (eqb c 4294967269) (bytes "file too large (EFBIG)")
+  (cond (eqb c 4294967274) (bytes "invalid argument (EINVAL)")
+  (bytes "unknown error (UNKNOWN)"))))))))
+
+-- What a failed write throws: Base's `IOError`, as rc2's `uv_write` raises it (`_UVError("write", c)`).
+abbrev pub write_failed : ℕ → Exception
+write_failed c = io_error (bytes "write: " ++ uv_text c) c
+
+-- The first failed write in what a binding said, as the exception it throws.
+unfoldable pub failure : List bd.Said → Option Exception
+failure [] = none
+failure (x ∷ h) = elim x.1 [ | wrote ↦ failure h | failed acc c ↦ some (write_failed c) ]
+
+-- An action on the machine alone, its events told to the environment binding `fa.1` as it ends: each in
+-- turn, from the binding's state in `S` (`bd.tell_all`). The action runs on the machine quieted, so what is
+-- told is its own events alone, and the trace keeps them after the machine's. A write the binding failed
+-- throws Base's `IOError` (`write_failed`) from the action, whatever else it did.
+unfoldable pub told_m : {S A : Type 0} → Answers S → MS Machine A → MS (Machine × S) A
+told_m fa k ms =
+  (elim (failure (bd.tell_all fa.1 ms.1 (trace_m (k (quiet_m ms.0)).1)).0) [
+     | none ↦ (k (quiet_m ms.0)).0
+     | some y ↦ stop y
+   ],
+   (after_m (trace_m ms.0) (k (quiet_m ms.0)).1, (bd.tell_all fa.1 ms.1 (trace_m (k (quiet_m ms.0)).1)).1))
 
 -- Whether slot `s` holds a value.
 abbrev pub defined : ℕ → Machine → Bool
@@ -1854,7 +1930,7 @@ on_called dst (enter k fr) = pure (s_call k fr dst)
 -- A step's control, run by `r` (the recursion) through the binding's model `fa`: control as it is; a body
 -- entered, run to its end, and its value delivered where it goes; a request answered in place. The
 -- recursion's step is the machine's, then this (`step_with`).
-abbrev pub run_control : {S : Type 0} → Answer S → (Code → Machine × S → Result × (Machine × S)) → Option (List Code) → SControl → MS (Machine × S) Control
+abbrev pub run_control : {S : Type 0} → Answers S → (Code → Machine × S → Result × (Machine × S)) → Option (List Code) → SControl → MS (Machine × S) Control
 run_control fa r bs (plain c) = pure c
 run_control fa r bs (s_call k fr dst) = bind (run_called r bs (enter k fr)) (λ v. on_m (deliver dst v))
 run_control fa r bs (s_ask q dst) = answered fa q dst
@@ -1874,8 +1950,8 @@ s_step bs ci i (julia st) = s_step_julia bs ci i st
 
 -- Statement `i`, run by `r` (the recursion) through `fa`: the machine's step, on the machine alone, then its
 -- control run in place. One definition of a step serves both evaluators (#2479, layer 3b).
-abbrev pub step_with : {S : Type 0} → Answer S → (Code → Machine × S → Result × (Machine × S)) → Option (List Code) → Code → ℕ → XStmt → MS (Machine × S) Control
-step_with fa r bs ci i st = bind (on_m (s_step bs ci i st)) (run_control fa r bs)
+abbrev pub step_with : {S : Type 0} → Answers S → (Code → Machine × S → Result × (Machine × S)) → Option (List Code) → Code → ℕ → XStmt → MS (Machine × S) Control
+step_with fa r bs ci i st = bind (told_m fa (s_step bs ci i st)) (run_control fa r bs)
 
 -- ---- Running
 
@@ -1898,7 +1974,7 @@ caught (stop y, ms) = (map_step jump (catch_in y ms.0).0, ((catch_in y ms.0).1, 
 -- From statement `i`, with `f` steps left, through the binding's model `fa`; a step's calls run their
 -- methods with the steps left after it (`r f`, #664), and a throw may be caught (`caught`). Past the code
 -- (which well-formed code never reaches) isn't supported.
-abbrev pub run_from_with : {S : Type 0} → Answer S → (ℕ → Code → Machine × S → Result × (Machine × S)) → Option (List Code) → Code → ℕ → ℕ → Machine × S → Result × (Machine × S)
+abbrev pub run_from_with : {S : Type 0} → Answers S → (ℕ → Code → Machine × S → Result × (Machine × S)) → Option (List Code) → Code → ℕ → ℕ → Machine × S → Result × (Machine × S)
 run_from_with fa r bs ci zero i ms = (out_of_fuel, ms)
 run_from_with fa r bs ci (suc f) i ms = elim (stmt_at ci i) [
   | none ↦ (finished (thrown unsupported), ms)
@@ -1920,18 +1996,19 @@ depth = Limits.call_depth lim.cli
 -- A method's body (one of the program's, `bs`) run in the callee's machine, `k` calls deep at most, with
 -- `f` steps: the caller's left (#664), so a method that doesn't end ends the run out of fuel; at no
 -- depth left, `StackOverflowError`. Opaque to the tactic, which would otherwise unfold every level.
-unfoldable pub runner : {S : Type 0} → Answer S → Option (List Code) → ℕ → ℕ → Code → Machine × S → Result × (Machine × S)
+unfoldable pub runner : {S : Type 0} → Answers S → Option (List Code) → ℕ → ℕ → Code → Machine × S → Result × (Machine × S)
 runner fa bs zero f body ms = (finished (thrown stack_overflow), ms)
 runner fa bs (suc k) f body ms = run_from_with fa (runner fa bs k) bs body f 1 ms
 
 -- The recursion with the refusing binding, on the machine alone: what the collecting roots run.
 abbrev pub run_alone : Option (List Code) → ℕ → Code → ℕ → ℕ → Machine → Result × Machine
-run_alone bs d ci f i = alone (run_from_with refuse (runner refuse bs d) bs ci f i)
+run_alone bs d ci f i = alone (run_from_with refusing (runner refusing bs d) bs ci f i)
 
 -- A program that has defined nothing (#656): no call of a function, so a step's runner (here with no fuel)
--- is never run.
+-- is never run. Through the refusing binding a step tells nothing that can fail, so it is written without
+-- telling (`step-factor-calls` is the bridge).
 abbrev pub step : Code → ℕ → XStmt → MS Machine Control
-step ci i st = alone (step_with refuse (runner refuse none depth 0) none ci i st)
+step ci i st = alone (bind (on_m (s_step none ci i st)) (run_control refusing (runner refusing none depth 0) none))
 
 abbrev pub run_from : Code → ℕ → ℕ → Machine → Result × Machine
 run_from ci f i m = run_alone none depth ci f i m
@@ -1972,22 +2049,22 @@ run_program fuel ci bs =
 
 -- `eval_ir` through the binding, with calls nesting `d` deep at most (the host's `Semantics`' call depth,
 -- #2415): how the run ends, the process after, and the binding's state after.
-abbrev pub eval_ir_under : {S : Type 0} → ℕ → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub eval_ir_under : {S : Type 0} → ℕ → Answers S → ℕ → Code → Process → S → Result × Process × S
 eval_ir_under d fa fuel ci p s =
   let r = run_from_with fa (runner fa none d) none ci fuel 1 (entry ci p, s) in (r.0, Machine.process r.1.0, r.1.1)
 
 -- `eval_ir_in` through the binding, with calls nesting `d` deep at most.
-abbrev pub eval_ir_in_under : {S : Type 0} → ℕ → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub eval_ir_in_under : {S : Type 0} → ℕ → Answers S → ℕ → Code → Process → S → Result × Process × S
 eval_ir_in_under d fa fuel ci p s =
   let r = run_from_with fa (runner fa (bodies_of p) d) (bodies_of p) ci fuel 1 (entry ci (with_bodies none p), s) in
   (out_of_calls r.0, with_bodies (bodies_of p) (Machine.process r.1.0), r.1.1)
 
 -- `eval_ir` through the binding, at the `cli` profile's depth.
-abbrev pub eval_ir_with : {S : Type 0} → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub eval_ir_with : {S : Type 0} → Answers S → ℕ → Code → Process → S → Result × Process × S
 eval_ir_with fa fuel ci p s = eval_ir_under depth fa fuel ci p s
 
 -- `eval_ir_in` through the binding, at the `cli` profile's depth.
-abbrev pub eval_ir_in_with : {S : Type 0} → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub eval_ir_in_with : {S : Type 0} → Answers S → ℕ → Code → Process → S → Result × Process × S
 eval_ir_in_with fa fuel ci p s = eval_ir_in_under depth fa fuel ci p s
 
 -- ---- The machine (docs/design/machine.md, #921): the callers as data
@@ -2092,12 +2169,10 @@ moved lim ci bs k i f cs (s_call b fr dst) m = elim (body_at bs b) [
 moved lim ci bs k i f cs (s_ask q dst) m =
   going (record { code = k; pc = suc i; fuel = f; m = m; callers = cs; pending = some (record { request = q; dest = dst }) })
 
--- One move of the running activation, which sees no binding: with no fuel left, the run ends out of fuel
--- (as `run_from_with` at zero); else a step, which spends one; a throw goes to the innermost open handler,
--- here or in a caller (`raise`). Code that isn't there, or a statement past it, isn't supported. The drivers never move a state with a request
--- record on top (`turn` serves it first).
-abbrev pub move : ℕ → Code → Option (List Code) → State → Moved
-move lim ci bs s = elim (State.fuel s) [
+-- One move with the machine's step alone, which tells no binding: `move` through a binding that writes
+-- every event and keeps none (`Lemmas.Trace`'s `move-calls`), what the code's binding-free move does.
+abbrev pub move_plain : ℕ → Code → Option (List Code) → State → Moved
+move_plain lim ci bs s = elim (State.fuel s) [
   | zero ↦ stopped out_of_fuel (State.m s)
   | suc f ↦ elim (code_at ci bs (State.code s)) [
       | none ↦ raise (State.code s) f (State.callers s) unsupported (State.m s)
@@ -2111,11 +2186,30 @@ move lim ci bs s = elim (State.fuel s) [
     ]
 ]
 
+-- One move of the running activation, which sees no binding: with no fuel left, the run ends out of fuel
+-- (as `run_from_with` at zero); else a step, which spends one; a throw goes to the innermost open handler,
+-- here or in a caller (`raise`). Code that isn't there, or a statement past it, isn't supported. The drivers never move a state with a request
+-- record on top (`turn` serves it first).
+abbrev pub move : {S : Type 0} → Answers S → ℕ → Code → Option (List Code) → State → S → Moved × S
+move fa lim ci bs s sv = elim (State.fuel s) [
+  | zero ↦ (stopped out_of_fuel (State.m s), sv)
+  | suc f ↦ elim (code_at ci bs (State.code s)) [
+      | none ↦ (raise (State.code s) f (State.callers s) unsupported (State.m s), sv)
+      | some c ↦ elim (stmt_at c (State.pc s)) [
+          | none ↦ (raise (State.code s) f (State.callers s) unsupported (State.m s), sv)
+          | some st ↦ (elim (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0 [
+              | done sc ↦ moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0
+              | stop y ↦ raise (State.code s) f (State.callers s) y (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0
+            ], (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.1)
+        ]
+    ]
+]
+
 -- The drivers' serving of a request record on top, through the binding's model `fa` from its state `s`: the
 -- call made as the recursion makes it (`answered`), and the record replaced by the reply, delivered to the
 -- activation below, which goes on; or a throw, which that activation may catch (`raise`, RFC 02). It spends no
 -- fuel: the foreign call's statement spent its unit.
-abbrev pub serve : {S : Type 0} → Answer S → Pending → State → S → Moved × S
+abbrev pub serve : {S : Type 0} → Answers S → Pending → State → S → Moved × S
 serve fa p st s = elim (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).0 [
   | done c ↦ (going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st;
       m = (answered fa (Pending.request p) (Pending.dest p) (State.m st, s)).1.0; callers = State.callers st; pending = none }),
@@ -2125,10 +2219,10 @@ serve fa p st s = elim (answered fa (Pending.request p) (Pending.dest p) (State.
 ]
 
 -- One turn of the drivers: a request record on top served through the binding; else a move.
-abbrev pub turn : {S : Type 0} → Answer S → ℕ → Code → Option (List Code) → State → S → Moved × S
+abbrev pub turn : {S : Type 0} → Answers S → ℕ → Code → Option (List Code) → State → S → Moved × S
 turn fa lim ci bs st s = elim (State.pending st) [
   | some p ↦ serve fa p st s
-  | none ↦ (move lim ci bs st, s)
+  | none ↦ move fa lim ci bs st s
 ]
 
 -- ---- The machine's run: total by a measure, its limits the recursion's
@@ -2157,7 +2251,7 @@ weight lim s = cost (State.fuel s) (lim - length (State.callers s)) + waiting li
 
 -- `n` turns at most, with room for `lim` callers, through the binding's model `fa` from its state `s`: how
 -- the run ends, the machine, and the binding's state.
-abbrev pub s_go : {S : Type 0} → Answer S → ℕ → ℕ → Code → Option (List Code) → State → S → Result × (Machine × S)
+abbrev pub s_go : {S : Type 0} → Answers S → ℕ → ℕ → Code → Option (List Code) → State → S → Result × (Machine × S)
 s_go fa zero lim ci bs st s = (out_of_fuel, (State.m st, s))
 s_go fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
   | going st2 ↦ s_go fa n lim ci bs st2 (turn fa lim ci bs st s).1
@@ -2166,12 +2260,12 @@ s_go fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
 
 -- The run to its end, through the binding. `weight` turns always suffice, so the bound is never what stops
 -- it: its limits are the recursion's, `lim` callers deep and each activation's fuel.
-abbrev pub s_run_with : {S : Type 0} → Answer S → ℕ → Code → Option (List Code) → State → S → Result × (Machine × S)
+abbrev pub s_run_with : {S : Type 0} → Answers S → ℕ → Code → Option (List Code) → State → S → Result × (Machine × S)
 s_run_with fa lim ci bs st s = s_go fa (weight lim st) lim ci bs st s
 
 -- The run to its end with the refusing binding.
 abbrev pub s_run : ℕ → Code → Option (List Code) → State → Result × Machine
-s_run lim ci bs st = ((s_run_with refuse lim ci bs st tt).0, (s_run_with refuse lim ci bs st tt).1.0)
+s_run lim ci bs st = ((s_run_with refusing lim ci bs st tt).0, (s_run_with refusing lim ci bs st tt).1.0)
 
 -- ---- A run part-way, its events taken as they happen (#921)
 
@@ -2183,7 +2277,7 @@ heard s = elim (Process.trace (Machine.process (State.m s))) [ | [] ↦ false | 
 -- Up to `n` turns through the binding, stopping where the run stops, or after the first turn that leaves an
 -- event in the trace: a run that is still going keeps its `State`, to go on from, and the binding its state.
 -- An eager host (the default binding, #367) performs that event before the run turns again.
-abbrev pub s_listen_with : {S : Type 0} → Answer S → ℕ → ℕ → Code → Option (List Code) → State → S → Moved × S
+abbrev pub s_listen_with : {S : Type 0} → Answers S → ℕ → ℕ → Code → Option (List Code) → State → S → Moved × S
 s_listen_with fa zero lim ci bs st s = (going st, s)
 s_listen_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
   | going st2 ↦ cond (heard st2) (going st2, (turn fa lim ci bs st s).1) (s_listen_with fa n lim ci bs st2 (turn fa lim ci bs st s).1)
@@ -2192,17 +2286,9 @@ s_listen_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
 
 -- Up to `n` turns with the refusing binding.
 abbrev pub s_listen : ℕ → ℕ → Code → Option (List Code) → State → Moved
-s_listen n lim ci bs st = (s_listen_with refuse n lim ci bs st tt).0
+s_listen n lim ci bs st = (s_listen_with refusing n lim ci bs st tt).0
 
 -- ---- Through a binding (#921)
-
--- A machine's events.
-abbrev pub trace_m : Machine → List Event
-trace_m m = Process.trace (Machine.process m)
-
--- A machine with its events taken out, to a binding: the rest as it was.
-abbrev pub quiet_m : Machine → Machine
-quiet_m m = with_process (quiet_p (Machine.process m)) m
 
 -- A state with its events taken out: the rest as it was.
 abbrev pub quiet : State → State
@@ -2250,10 +2336,9 @@ moved_trace (plain (returned v)) s = elim (get_elem? (State.callers s) (length (
 ]
 moved_trace sc s = backtrace s
 
--- A move's trace, read where the move stops the run (`move`): the state's backtrace, unless the step's
--- control says otherwise (`moved_trace`).
-abbrev pub move_trace : Code → Option (List Code) → State → List TraceEntry
-move_trace ci bs s = elim (State.fuel s) [
+-- `move_plain`'s trace.
+abbrev pub move_trace_plain : Code → Option (List Code) → State → List TraceEntry
+move_trace_plain ci bs s = elim (State.fuel s) [
   | zero ↦ backtrace s
   | suc f ↦ elim (code_at ci bs (State.code s)) [
       | none ↦ backtrace s
@@ -2267,42 +2352,59 @@ move_trace ci bs s = elim (State.fuel s) [
     ]
 ]
 
+-- A move's trace, read where the move stops the run (`move`): the state's backtrace, unless the step's
+-- control says otherwise (`moved_trace`).
+abbrev pub move_trace : {S : Type 0} → Answers S → Code → Option (List Code) → State → S → List TraceEntry
+move_trace fa ci bs s sv = elim (State.fuel s) [
+  | zero ↦ backtrace s
+  | suc f ↦ elim (code_at ci bs (State.code s)) [
+      | none ↦ backtrace s
+      | some c ↦ elim (stmt_at c (State.pc s)) [
+          | none ↦ backtrace s
+          | some st ↦ elim (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0 [
+              | done sc ↦ moved_trace sc s
+              | stop y ↦ backtrace s
+            ]
+        ]
+    ]
+]
+
 -- A turn's trace, read where it stops the run (`turn`): a request record's, at the foreign call; else the
 -- move's.
-abbrev pub turn_trace : Code → Option (List Code) → State → List TraceEntry
-turn_trace ci bs st = elim (State.pending st) [
+abbrev pub turn_trace : {S : Type 0} → Answers S → Code → Option (List Code) → State → S → List TraceEntry
+turn_trace fa ci bs st s = elim (State.pending st) [
   | some p ↦ at_call st
-  | none ↦ move_trace ci bs st
+  | none ↦ move_trace fa ci bs st s
 ]
 
 -- The trace where `s_go` stops: the stopping turn's.
-abbrev pub s_go_trace : {S : Type 0} → Answer S → ℕ → ℕ → Code → Option (List Code) → State → S → List TraceEntry
+abbrev pub s_go_trace : {S : Type 0} → Answers S → ℕ → ℕ → Code → Option (List Code) → State → S → List TraceEntry
 s_go_trace fa zero lim ci bs st s = backtrace st
 s_go_trace fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
   | going st2 ↦ s_go_trace fa n lim ci bs st2 (turn fa lim ci bs st s).1
-  | stopped r m ↦ turn_trace ci bs st
+  | stopped r m ↦ turn_trace fa ci bs st s
 ]
 
 -- The trace where the run stops (`s_run_with`): for a throw, the waiting calls of the uncaught exception,
 -- innermost last.
-abbrev pub s_trace_with : {S : Type 0} → Answer S → ℕ → Code → Option (List Code) → State → S → List TraceEntry
+abbrev pub s_trace_with : {S : Type 0} → Answers S → ℕ → Code → Option (List Code) → State → S → List TraceEntry
 s_trace_with fa lim ci bs st s = s_go_trace fa (weight lim st) lim ci bs st s
 
 -- The trace where the run stops with the refusing binding (`s_run`).
 abbrev pub s_trace : ℕ → Code → Option (List Code) → State → List TraceEntry
-s_trace lim ci bs st = s_trace_with refuse lim ci bs st tt
+s_trace lim ci bs st = s_trace_with refusing lim ci bs st tt
 
 -- The trace where `s_listen_with` stops the run (none of it is read while the run goes on).
-abbrev pub s_listen_trace_with : {S : Type 0} → Answer S → ℕ → ℕ → Code → Option (List Code) → State → S → List TraceEntry
+abbrev pub s_listen_trace_with : {S : Type 0} → Answers S → ℕ → ℕ → Code → Option (List Code) → State → S → List TraceEntry
 s_listen_trace_with fa zero lim ci bs st s = backtrace st
 s_listen_trace_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
   | going st2 ↦ cond (heard st2) (backtrace st2) (s_listen_trace_with fa n lim ci bs st2 (turn fa lim ci bs st s).1)
-  | stopped r m ↦ turn_trace ci bs st
+  | stopped r m ↦ turn_trace fa ci bs st s
 ]
 
 -- The trace where `s_listen` stops the run, with the refusing binding.
 abbrev pub s_listen_trace : ℕ → ℕ → Code → Option (List Code) → State → List TraceEntry
-s_listen_trace n lim ci bs st = s_listen_trace_with refuse n lim ci bs st tt
+s_listen_trace n lim ci bs st = s_listen_trace_with refusing n lim ci bs st tt
 
 -- A trace, kept only where a move's result says the run stopped: the drivers' clauses on the state they
 -- leave (none says anything while the run goes on).
@@ -2333,13 +2435,13 @@ called_trace r t bs k fr ms = elim (body_at bs k) [
 
 -- A step's trace, below its own statement's entry: a call's (`called_trace`); a step that stops on its own
 -- passes no callee.
-abbrev pub step_trace : {S : Type 0} → (Code → Machine × S → Result × (Machine × S)) → (ℕ → Code → Machine × S → List TraceEntry)
+abbrev pub step_trace : {S : Type 0} → Answers S → (Code → Machine × S → Result × (Machine × S)) → (ℕ → Code → Machine × S → List TraceEntry)
     → Option (List Code) → Code → ℕ → XStmt → Machine × S → List TraceEntry
-step_trace r t bs ci i st ms = elim (s_step bs ci i st ms.0).0 [
+step_trace fa r t bs ci i st ms = elim (told_m fa (s_step bs ci i st) ms).0 [
   | stop y ↦ []
   | done sc ↦ elim sc [
       | plain c ↦ []
-      | s_call k fr dst ↦ called_trace r t bs k fr ((s_step bs ci i st ms.0).1, ms.1)
+      | s_call k fr dst ↦ called_trace r t bs k fr (told_m fa (s_step bs ci i st) ms).1
       | s_ask q dst ↦ []
     ]
 ]
@@ -2348,7 +2450,7 @@ step_trace r t bs ci i st ms = elim (s_step bs ci i st ms.0).0 [
 -- quieted as the recursion's code leaves it (the trace doesn't read the events): a step that throws what its
 -- activation doesn't catch gives its callee's trace, then its own entry; one past the code, its entry. A throw
 -- the activation catches (`catch_in`, RFC 02) leaves no trace: the run goes on at the catch block.
-abbrev pub rtrace_go : {S : Type 0} → Answer S → (ℕ → Code → Machine × S → Result × (Machine × S)) → (ℕ → ℕ → Code → Machine × S → List TraceEntry)
+abbrev pub rtrace_go : {S : Type 0} → Answers S → (ℕ → Code → Machine × S → Result × (Machine × S)) → (ℕ → ℕ → Code → Machine × S → List TraceEntry)
     → Option (List Code) → Code → ℕ → ℕ → ℕ → Machine × S → List TraceEntry
 rtrace_go fa r t bs ci kc zero i ms = []
 rtrace_go fa r t bs ci kc (suc f) i ms = elim (stmt_at ci i) [
@@ -2356,7 +2458,7 @@ rtrace_go fa r t bs ci kc (suc f) i ms = elim (stmt_at ci i) [
   | some st ↦ elim (step_with fa (r f) bs ci i st ms).0 [
       | stop y ↦ elim (catch_in y (step_with fa (r f) bs ci i st ms).1.0).0 [
           | done l ↦ rtrace_go fa r t bs ci kc f l (quiet_m (catch_in y (step_with fa (r f) bs ci i st ms).1.0).1, (step_with fa (r f) bs ci i st ms).1.1)
-          | stop z ↦ step_trace (r f) (t f) bs ci i st ms ++ (record { code = kc; stmt = i } ∷ [])
+          | stop z ↦ step_trace fa (r f) (t f) bs ci i st ms ++ (record { code = kc; stmt = i } ∷ [])
         ]
       | done c ↦ elim c [
           | next ↦ rtrace_go fa r t bs ci kc f (suc i) (quiet_m (step_with fa (r f) bs ci i st ms).1.0, (step_with fa (r f) bs ci i st ms).1.1)
@@ -2367,13 +2469,13 @@ rtrace_go fa r t bs ci kc (suc f) i ms = elim (stmt_at ci i) [
 ]
 
 -- The trace of `run_from_with`'s run of code `kc`, its machine quieted first.
-abbrev pub rtrace_from : {S : Type 0} → Answer S → (ℕ → Code → Machine × S → Result × (Machine × S)) → (ℕ → ℕ → Code → Machine × S → List TraceEntry)
+abbrev pub rtrace_from : {S : Type 0} → Answers S → (ℕ → Code → Machine × S → Result × (Machine × S)) → (ℕ → ℕ → Code → Machine × S → List TraceEntry)
     → Option (List Code) → Code → ℕ → ℕ → ℕ → Machine × S → List TraceEntry
 rtrace_from fa r t bs ci kc f i ms = rtrace_go fa r t bs ci kc f i (quiet_m ms.0, ms.1)
 
 -- `runner`'s trace: a body's, as code `k`, `d` calls deep at most, with `f` steps. At no depth left the
 -- callee never starts: the caller's call is the innermost entry, as the machine's.
-unfoldable pub trunner : {S : Type 0} → Answer S → Option (List Code) → ℕ → ℕ → ℕ → Code → Machine × S → List TraceEntry
+unfoldable pub trunner : {S : Type 0} → Answers S → Option (List Code) → ℕ → ℕ → ℕ → Code → Machine × S → List TraceEntry
 trunner fa bs zero f k body ms = []
 trunner fa bs (suc d) f k body ms = rtrace_from fa (runner fa bs d) (trunner fa bs d) bs body k f 1 ms
 
@@ -2407,19 +2509,19 @@ s_run_program fuel ci bs =
   (out_of_calls r.0, ending (out_of_calls r.0) (Machine.process r.1))
 
 -- `s_eval_ir` through any binding, with room for `d` callers: `eval_ir_under`'s shape.
-abbrev pub s_eval_ir_under : {S : Type 0} → ℕ → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub s_eval_ir_under : {S : Type 0} → ℕ → Answers S → ℕ → Code → Process → S → Result × Process × S
 s_eval_ir_under d fa fuel ci p s = let r = s_run_with fa d ci none (start_at 1 fuel (entry ci p)) s in (r.0, Machine.process r.1.0, r.1.1)
 
 -- `s_eval_ir_in` through any binding, with room for `d` callers: `eval_ir_in_under`'s shape.
-abbrev pub s_eval_ir_in_under : {S : Type 0} → ℕ → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub s_eval_ir_in_under : {S : Type 0} → ℕ → Answers S → ℕ → Code → Process → S → Result × Process × S
 s_eval_ir_in_under d fa fuel ci p s =
   let r = s_run_with fa d ci (bodies_of p) (start_at 1 fuel (entry ci (with_bodies none p))) s in
   (out_of_calls r.0, with_bodies (bodies_of p) (Machine.process r.1.0), r.1.1)
 
 -- `s_eval_ir` through any binding, at the `cli` profile's depth: `eval_ir_with`'s shape.
-abbrev pub s_eval_ir_with : {S : Type 0} → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub s_eval_ir_with : {S : Type 0} → Answers S → ℕ → Code → Process → S → Result × Process × S
 s_eval_ir_with fa fuel ci p s = s_eval_ir_under depth fa fuel ci p s
 
 -- `s_eval_ir_in` through any binding, at the `cli` profile's depth: `eval_ir_in_with`'s shape.
-abbrev pub s_eval_ir_in_with : {S : Type 0} → Answer S → ℕ → Code → Process → S → Result × Process × S
+abbrev pub s_eval_ir_in_with : {S : Type 0} → Answers S → ℕ → Code → Process → S → Result × Process × S
 s_eval_ir_in_with fa fuel ci p s = s_eval_ir_in_under depth fa fuel ci p s
