@@ -603,7 +603,7 @@ as Base's, from a new process: the small prelude's methods, which a program then
 `function first(itr)` lowers as `function Base.first(itr)` does, a method on `typeof(Base.first)`. The
 statements run with Base open to them (eval's `pr.open_base`), so they may add a method of any of Base's
 functions, where a program may add only #2064's. They run in Base (module 1, `Process.current`): a name a
-statement binds (a helper such as `_findfirst_rec`) is Base's own (`Process.base_globals`), and each
+statement binds (a helper such as `_findfirst_rec`) is Base's own (`st.base_globals_of`, read through `Store`), and each
 statement's code and bodies are made Base's as they lower (`rn.home`, by `homes::home_ci`, as a user
 module's are: `Main.iterate` becomes `Base.iterate`, so a program's own `iterate` in Main never stands
 for Base's), and their sites are moved past every program's (`homes::BASE_TEXT`, #2911), so that a report
@@ -715,7 +715,7 @@ binding, even one without a value. Callers with an explicit list of names use th
 search. Both have the list as their model.
 
 `name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). `Gen` is `eval`'s: the process keeps
-Main's (`Process.naming`) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
+Main's (`st.naming_of`, in its store) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
 programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
 counter is the process's (`src/symbol.c:129`), compared up to renaming (M12, #1448).
 
