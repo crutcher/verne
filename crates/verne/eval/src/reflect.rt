@@ -1486,6 +1486,48 @@ fn getfield_p(n: &[u8], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
     builtins::call(n, vs, &mut out)
 }
 
+/// Each element converted to the type at handle `t` as a typed global's value is, `x isa T ? x :
+/// convert(T, x)` (`rf.stored_all`, #2061, by `convert_h`), in order: the first that throws, throws.
+fn stored_all(t: u32, xs: &[Value], ds: &mut Defs) -> Result<Vec<Value>, Exception>
+    ensures { (result, ds.new) ≡ rf.stored_all t xs.now ds.old }
+{
+    if xs.len() == 0 {
+        return Ok(Vec::new());
+    }
+    let (first, rest) = xs.split_at(1);
+    match convert_h(t, &first[0], ds) {
+        Outcome::Ok(y) => match stored_all(t, rest, ds) {
+            Ok(ys) => {
+                let mut out: Vec<Value> = Vec::new();
+                out.push(y);
+                out.extend_from_slice(&ys);
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        },
+        Outcome::Thrown(e) => Err(e),
+    }
+}
+
+/// `T[xs...]` (`rf.literal_p`, #2061), rc2's `getindex(::Type{T}, vals...)`: `Vector{T}` and `Memory{T}`
+/// (`arrays::literal_types`), each element stored as `setindex!` stores it (`stored_all`), then the new
+/// vector (`arrays::push_vector`).
+fn literal_p(t: &Value, xs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.literal_p t.now xs.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.literal_p t.now xs.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.literal_p t.now xs.now ds.old h.old).1.1 }
+{
+    let ty = match crate::arrays::literal_types(t, ds) {
+        Ok(ty) => ty,
+        Err(e) => return Outcome::Thrown(e),
+    };
+    let es = match stored_all(ty.0, xs, ds) {
+        Ok(es) => es,
+        Err(e) => return Outcome::Thrown(e),
+    };
+    crate::arrays::push_vector(ty, es, h)
+}
+
 /// A process operation on the definitions `ds` and the heap `h` (`rf.call_process`).
 pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
     ensures { result ≡ (rf.call_process n.now vs.now ds.old h.old).0 }
@@ -1493,6 +1535,14 @@ pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) ->
     ensures heap { h.new ≡ (rf.call_process n.now vs.now ds.old h.old).1.1 }
 {
     let o = builtins::op_of(n);
+    // A typed literal, a vector's operations, and any other on a value holding one (#2061).
+    if crate::arrays::array_call(&ds.decls, o, vs) {
+        if crate::arrays::typed_literal(o, vs) {
+            let (first, rest) = vs.split_at(1);
+            return literal_p(&first[0], rest, ds, h);
+        }
+        return crate::arrays::call(n, vs, &ds.decls, h);
+    }
     if ops::is_getfield(o) {
         return getfield_p(n, vs, ds, h);
     }
@@ -1619,7 +1669,19 @@ pub fn print_args(ds: &[Decl], h: &[Cell], vs: &[Value]) -> Option<Vec<Value>>
     } else {
         vs.to_vec()
     };
+    // A vector or a memory read from a cell would print as a struct (#2061): not supported yet.
+    if crate::arrays::containers_in(ds, &ws) {
+        return None;
+    }
     fn_views(ds, ws)
+}
+
+/// Whether the builtin named `n` on `vs` runs on the definitions and the heap (`rf.proc_call`): a process
+/// operation, or a vector's (#2061, `arrays::array_call`).
+pub fn proc_call(ds: &[Decl], n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ rf.proc_call ds.now n.now vs.now }
+{
+    builtins::proc_op(builtins::op_of(n)) || crate::arrays::array_call(ds, builtins::op_of(n), vs)
 }
 
 /// The builtin named `n` on `vs`, in process `p` (`rf.run_builtin`): a process operation on its
@@ -1629,7 +1691,7 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
     ensures { result ≡ (rf.run_builtin n.now vs.now p.old).0 }
     ensures process { p.new ≡ (rf.run_builtin n.now vs.now p.old).1 }
 {
-    if builtins::proc_op(builtins::op_of(n)) {
+    if proc_call(&store::defs_of(p).decls, n, vs) {
         // A call on a module (#2352), on Main's bindings and the user modules (#2353).
         if crate::modules::is_module_call(builtins::op_of(n), vs) {
             // A typed global, stored through the definitions (`rf.typed_store_p`).

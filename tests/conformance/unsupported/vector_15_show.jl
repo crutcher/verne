@@ -1,5 +1,5 @@
 # Printing a Bool vector uses the Bool prefix and digits.
-# Also needs typed literals (#2061).
+# Typed literals make it (#2061); printing one waits for #2062.
 # Lifted by: #2062
 v = Bool[true, false]
 println(v)
