@@ -38,7 +38,7 @@ Julia 1.14 has no interchange format for its AST or IR:
 
 ## The layers (T1, #240)
 
-1. **`tools/python/jtree.py` (#747):** `Node` and `Leaf`, and the one-node-per-line text form, read
+1. **`tools/python/jtree.py` (#747; now `tools/typescript/lib/jtree.ts`, #829):** `Node` and `Leaf`, and the one-node-per-line text form, read
    and written.
    - Indentation gives the structure, so the reader takes off exactly as many `)` as close after each
      line. That makes leaves with spaces or parentheses (`var"a b"`) unambiguous, which the one-line

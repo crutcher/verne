@@ -106,6 +106,36 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
 
 // ---- A PR's own commits
 
+/**
+ * A subject's layer tag, `(#ISSUE, layer L)` as `tag:#ISSUE layer L`, or null when it has none (B99):
+ * the key a layer keeps when a rebase or a port changes its subject's other words or its patch.
+ */
+export function layerTag(subject: string): string | null {
+  const m = /\(#(\d+),? layer ([^)\s,]+)\)/.exec(subject);
+  return m === null ? null : `tag:#${m[1]} layer ${m[2]}`;
+}
+
+/**
+ * Main's layer tags (`layerTag`), from its squash titles and their bodies' `* subject` lines, each with
+ * the last time (commit time, seconds) a commit of that tag landed. A tag isn't unique: a later stack
+ * for the same issue may number its layers from 1 again (#1236's and #2479's layer 1 each landed
+ * twice), so a tag marks a commit as landed only if it was written before the landing.
+ */
+export function knownTags(run: Runner, cwd: string): Map<string, number> {
+  const m = new Map<string, number>();
+  const log = git(run, cwd, "log", "--format=%x00%ct%x01%s%n%b", "-3000", "origin/main");
+  for (const entry of log.split("\0")) {
+    if (!entry) continue;
+    const [time, text] = entry.split("\x01");
+    const t = Number(time);
+    for (const line of (text ?? "").split("\n")) {
+      const tag = layerTag(line.startsWith("* ") ? line.slice(2) : line);
+      if (tag !== null && !((m.get(tag) ?? -1) >= t)) m.set(tag, t);
+    }
+  }
+  return m;
+}
+
 /** The subjects that mark a commit as already in main: main's squash titles with and without their
  * trailing ` (#PR)`, the `* subject` lines a squash body lists, and the queue's ledger of landed commits
  * (a PR's title may differ from its commit's subject). */
@@ -119,7 +149,7 @@ export function knownSubjects(run: Runner, cwd: string, ledger: string | null): 
   return s;
 }
 
-export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" | "in a lower PR" }
+export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "merge" | "in main" | "in main? (subject)" | "in main? (tag)" | "in a lower PR" }
 
 /**
  * A PR's commits from its base to its head, each with whether to pick it: merge commits never; a commit
@@ -127,9 +157,13 @@ export interface OwnCommit { sha: string; subject: string; verdict: "pick" | "me
  * is the merge base with main for a PR on main, else its base branch. A commit with the subject of one
  * that `lower` holds, a lower layer's pick in the same batch, is that layer's: a branch that still carries
  * the old copy of a layer its owner rebased below it (L2-B31: #2679 held #2672's layer 16 as it was
- * before #2672's rebase) would otherwise pick it twice, and `land` would then stop on it.
+ * before #2672's rebase) would otherwise pick it twice, and `land` would then stop on it. A commit whose
+ * layer tag (`layerTag`) landed in main after the commit was written (`tags`, `knownTags`) is
+ * `in main? (tag)`: a branch that still carries an older version of a layer that landed through another
+ * PR (B99: #3213 held #2992's layer 1 as it was before #3175 landed it, with another patch and subject)
+ * would otherwise pick it as a change.
  */
-export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>, lower: Set<string> = new Set()): OwnCommit[] {
+export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" | "head">, known: Set<string>, lower: Set<string> = new Set(), tags: Map<string, number> = new Map()): OwnCommit[] {
   const head = git(run, cwd, "rev-parse", `origin/${info.head}`);
   const base = info.base === "main" ? git(run, cwd, "merge-base", "origin/main", head) : git(run, cwd, "rev-parse", `origin/${info.base}`);
   const shas = git(run, cwd, "rev-list", "--reverse", `${base}..${head}`).split("\n").filter(Boolean);
@@ -139,6 +173,9 @@ export function ownCommits(run: Runner, cwd: string, info: Pick<PrInfo, "base" |
     if (parents > 1) return { sha, subject, verdict: "merge" as const };
     if (git(run, cwd, "cherry", "origin/main", sha, `${sha}~1`).startsWith("-")) return { sha, subject, verdict: "in main" as const };
     if (known.has(subject)) return { sha, subject, verdict: "in main? (subject)" as const };
+    const tag = layerTag(subject);
+    const landed = tag === null ? undefined : tags.get(tag);
+    if (landed !== undefined && Number(git(run, cwd, "log", "-1", "--format=%at", sha)) <= landed) return { sha, subject, verdict: "in main? (tag)" as const };
     if (lower.has(subject)) return { sha, subject, verdict: "in a lower PR" as const };
     return { sha, subject, verdict: "pick" as const };
   });

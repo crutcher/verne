@@ -20,12 +20,14 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   machine against Julia.
 - `run::run_program(fuel, top)` runs a whole program through lowering, as Julia's `include` runs a
   file: each top-level statement in turn desugared, resolved with the globals that exist when it is
-  reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
+  reached, lowered, numbered, embedded as `XCode` and run by `eval_ir` (`run_one`), in the process the statements before
   it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`, its types
   written as Main sees them then, eval's `seen::report_view`, #2844), at a
   lowering error (`LoweringError(e)`, with scope resolution's `Error`, for its text, #418; `lower_stmt`
   gives the `CodeInfo` or the error), or out of fuel. A statement's lowering warnings are `log` events
   in the trace, before it runs (`stmt_warns`, `logs_of`, #367), as Julia logs them when it lowers it.
+
+Method bodies enter the process as `XCode`. A paused run keeps the embedded code for resumption.
 
 **Use it when** you need a program's meaning past its syntax: what declares and assigns which
 names, where scope blocks are, and the code that runs it.
@@ -369,7 +371,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 ### The refinement theorem (`proofs/Refine.antt`, #336)
 
 **The theorem, `lower-refines`.**
-- **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, and run by `eval_ir` from a fresh frame in process `p`.
+- **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, embedded as `XCode`, and run by `eval_ir` from a fresh frame in process `p`.
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
 
@@ -953,8 +955,8 @@ decision, if it is kept, or else to the gaps, with its issue.
 - **Lowering end to end** (`src/lower_tests.rt`, with `expect` and `check`): programs lowered,
   well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
   `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
-  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ lower` gives the tree
-  evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
+  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ embed ∘ lower` gives the
+  tree evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
 - **Definitions' operands are arguments** (#1925): a `Main` global that a definition passes to
   `define_method`, `declare_type`, `declare_struct` or `new` (a parameter's or field's type, a curly's
