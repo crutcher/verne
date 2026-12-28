@@ -38,7 +38,9 @@
  *   origins, and a file a batch commit's message names in a line `Repaired: PATH` left out, once the
  *   repair is made), and no refusal code or unsupported program left citing only closed issues by the
  *   issues the batch's PRs close (`closingCitations`: GitHub closes them at the merge, and the next main's
- *   static check fails; R1503 in B78). It notes, without failing, a refusal code that main,
+ *   static check fails; R1503 in B78). It notes, without failing, an issue a layer closes before its stack's
+ *   work is done (`earlyCloses`: a later open PR cites it, or the layer's title names it; #3159 closed #1503
+ *   in B102), and a refusal code that main,
  *   the batch and the open PRs in Handoff name differently (`refusals.ts --check-open`: #2623 and #2669 both
  *   took 1504), for the lane to tell the later PR's owner; then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
@@ -82,7 +84,7 @@ import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSyn
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, changesReference, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, earlyCloses, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, changesReference, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -138,23 +140,37 @@ function batchPrs(base: string): number[] {
  * `Resolves`) lines of its body, since GitHub links them only for a PR on the default branch, not for a
  * layer stacked on another. Null when GitHub can't be asked.
  */
-function closedBy(prs: number[]): Map<number, number[]> | null {
+function closedBy(prs: number[], titles?: Map<number, string>): Map<number, number[]> | null {
   const m = new Map<number, number[]>();
   for (const pr of prs) {
-    const r = run(["gh", "pr", "view", String(pr), "-R", REPO, "--json", "body,closingIssuesReferences"], ROOT);
+    const r = run(["gh", "pr", "view", String(pr), "-R", REPO, "--json", "title,body,closingIssuesReferences"], ROOT);
     if (r.status !== 0) return null;
-    const j = JSON.parse(r.stdout) as { body: string; closingIssuesReferences: { number: number }[] };
+    const j = JSON.parse(r.stdout) as { title: string; body: string; closingIssuesReferences: { number: number }[] };
     const ns = new Set(j.closingIssuesReferences.map(x => x.number));
     for (const x of (j.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)/gi)) ns.add(Number(x[1]));
     m.set(pr, [...ns].sort((a, b) => a - b));
+    titles?.set(pr, j.title);
   }
   return m;
 }
 
+/** The open PRs' numbers and titles, for `earlyCloses`; null if GitHub can't be asked. */
+function openTitles(): { pr: number; title: string }[] | null {
+  const r = run(["gh", "pr", "list", "-R", REPO, "--state", "open", "--limit", "500", "--json", "number,title"], ROOT);
+  if (r.status !== 0) return null;
+  return (JSON.parse(r.stdout) as { number: number; title: string }[]).map(p => ({ pr: p.number, title: p.title }));
+}
+
 /** What the batch's landing would leave citing only closed issues (`closingCitations`), on HEAD's tree. */
 function closingFindings(base: string): Finding[] {
-  const closes = closedBy(batchPrs(base));
+  const titles = new Map<number, string>();
+  const closes = closedBy(batchPrs(base), titles);
   if (closes === null) { out("  (citations the batch closes: unchecked, since GitHub can't be asked)"); return []; }
+  // An issue a layer closes before its stack's work is done (#3159 closed #1503 in B102): noted, for the lane to ask.
+  const open = openTitles();
+  if (open === null) out("  note: issues closed early unchecked, since GitHub can't list the open PRs");
+  const batch = [...closes].map(([pr, ns]) => ({ pr, title: titles.get(pr) ?? "", closes: ns }));
+  for (const n of earlyCloses(batch, (open ?? []).filter(o => !closes.has(o.pr)))) out(`  note: closed early? ${n}`);
   const cites: [string, number[]][] = [
     ...parseRegistry(readFileSync(join(ROOT, REGISTRY), "utf8")).codes.map(c => [`${REGISTRY}: R${c.code} (${c.name})`, c.issues] as [string, number[]]),
     ...[...programs()].map(([f, ns]) => [`${UNSUPPORTED_DIR}/${f}`, ns ?? []] as [string, number[]]),

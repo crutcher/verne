@@ -682,6 +682,31 @@ export function closingCitations(closes: Map<number, number[]>, cites: [string, 
 }
 
 
+/**
+ * Issues a batch's PR closes while a stack's later layer, still open, names them: the issue would close
+ * before its work is done. B102 landed #3159 ("… (#1485, #1503, layer 1)"), whose body named #1503 in
+ * a `Closes` line; GitHub closed #1503 at the merge, though the call side of #1503 was still open work, and
+ * `unsupported/param_type_arg.jl`, still refused, cited it. The issue had to be reopened by hand.
+ *
+ * `batch` gives each of the batch's PRs its title and the issues it closes; `open`, the titles of the open
+ * PRs outside the batch. A closed issue is noted when an open PR's title cites it, or when the closing PR's
+ * title says it is a layer (`layer N`) and names that issue: a layer should close only the issues it
+ * finishes. Notes, not failures: the last layer of a stack closes its issue rightly.
+ */
+export function earlyCloses(batch: { pr: number; title: string; closes: number[] }[], open: { pr: number; title: string }[]): string[] {
+  const cites = (title: string, n: number) => new RegExp(`#${n}(?!\\d)`).test(title);
+  const notes: string[] = [];
+  for (const b of batch) {
+    const layer = /\blayer (\d+)/i.exec(b.title);
+    for (const n of b.closes) {
+      const later = open.filter(o => o.pr !== b.pr && cites(o.title, n)).map(o => `#${o.pr}`);
+      if (later.length > 0) notes.push(`#${b.pr} closes #${n}, which open ${later.join(", ")} also cite${later.length === 1 ? "s" : ""}: does it finish #${n}, or should its body not close it?`);
+      else if (layer && cites(b.title, n)) notes.push(`#${b.pr} closes #${n} as layer ${layer[1]} of its stack: is it the last layer of #${n}'s work?`);
+    }
+  }
+  return notes;
+}
+
 // ---- Stale ports (#2015)
 
 /**

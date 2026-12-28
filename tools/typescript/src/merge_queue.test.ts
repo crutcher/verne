@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, earlyCloses, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -769,6 +769,22 @@ test("closingCitations: a citation the batch leaves on closed issues only, named
   expect(found[1]!.detail).toContain("#2585 (closed by #2621)");
   // GitHub unasked: the other issues count as open, so only a citation the batch closes entirely is reported.
   expect(closingCitations(closes, cites, null).map(f => f.detail.split(" ")[0])).toEqual(["R1503"]);
+});
+
+test("earlyCloses: an issue a layer closes while a later open PR names it, or a layer that names what it closes (B102's #1503)", () => {
+  const batch = [
+    { pr: 3159, title: "types, dispatch, eval: static parameters come from the checked choice (#1485, #1503, layer 1)", closes: [1503] },
+    { pr: 3278, title: "types: a struct from source is isbits as rc1 computes it (#3260)", closes: [3260] },
+    { pr: 3281, title: "eval: Union order by declaring module (#3270)", closes: [3270] },
+    { pr: 3290, title: "eval: the last layer (#4100, layer 3)", closes: [41000] },
+  ];
+  const open = [{ pr: 3160, title: "dispatch: static parameters at the call (#1503, layer 2)" }, { pr: 3999, title: "eval: #32700 elsewhere" }];
+  const notes = earlyCloses(batch, open);
+  // #3290 closes an issue its title doesn't name: not noted. #3281's #3270 isn't #32700.
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toContain("#3159 closes #1503, which open #3160 also cites");
+  expect(earlyCloses([{ pr: 1, title: "x (#7, layer 2)", closes: [7] }], [])).toEqual(["#1 closes #7 as layer 2 of its stack: is it the last layer of #7's work?"]);
+  expect(earlyCloses([{ pr: 1, title: "x (#7)", closes: [7] }], [{ pr: 1, title: "x (#7)" }])).toEqual([]);
 });
 
 test("picking puts the refusal registry's rows back in code order, a clean pick or a resolved one (B79)", () => {
