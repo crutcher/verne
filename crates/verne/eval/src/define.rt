@@ -3,7 +3,7 @@
 
 use base::values::{Exception, TyRef, Value};
 use lexer::scan::same;
-use types::builtins::{ANYTYPE, NO_SUPER, TYPEOFBOTTOM};
+use types::builtins::{ANYTYPE, NO_SUPER, STRING, SYMBOL, TYPEOFBOTTOM};
 use types::normal::tuple_of;
 use types::instances::type_eq;
 use types::meet::copy_node;
@@ -394,7 +394,130 @@ pub fn bad_super(t: &[u8]) -> Exception
 
 // ---- Instances (#740)
 
-/// `new(T, args…)`'s instance (`d.new_of`): `T` a struct with as many fields as arguments.
+/// Whether declaration `d`'s type is stored by reference in a field (`d.boxed_decl`, #3214): abstract, a
+/// mutable struct, `String` or `Symbol`.
+fn boxed_decl(ds: &[Decl], dl: u32) -> bool
+    ensures { result ≡ d.boxed_decl ds.now dl }
+{
+    let i = dl as usize;
+    if i < ds.len() {
+        (ds[i].flags % 2 == 1) | (ds[i].flags % 8 == 4) | (dl == STRING) | (dl == SYMBOL)
+    } else {
+        false
+    }
+}
+
+/// Whether the type at `h` is stored by reference in a field (`d.boxed_node`, #3214): `Any`, or a boxed
+/// declaration's.
+fn boxed_at(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ d.boxed_at store.now ds.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Any => true,
+        Node::Nominal(dl) => boxed_decl(ds, *dl),
+        _ => false,
+    }
+}
+
+/// Whether each field type's handle is a boxed type's (`d.all_boxed`, #3214).
+fn all_boxed(store: &[Node], ds: &[Decl], hs: &[u32]) -> bool
+    ensures { result ≡ d.all_boxed store.now ds.now hs.now }
+{
+    if let Some((h, rest)) = hs.split_first() {
+        boxed_at(store, ds, *h) & all_boxed(store, ds, rest)
+    } else {
+        true
+    }
+}
+
+/// Whether `new` of declaration `x` may take `k` values, fewer than its fields: each field left unset is
+/// boxed (`d.partial_ok`, #3214).
+fn partial_ok(store: &[Node], ds: &[Decl], x: &Decl, k: usize) -> bool
+    ensures { result ≡ d.partial_ok store.now ds.now x.now k }
+{
+    if k >= x.fields.len() {
+        return false;
+    }
+    if k > x.ftypes.len() {
+        return true;
+    }
+    let (_, rest) = x.ftypes.split_at(k);
+    all_boxed(store, ds, rest)
+}
+
+/// `k` unset slots after `out`'s values (#3214).
+fn unset_into(k: usize, out: &mut Vec<Value>)
+    ensures { out.new ≡ out.old ++ d.unset k }
+{
+    if k > 0 {
+        out.push(Value::Undef);
+        unset_into(k - 1, out);
+    }
+}
+
+/// The values `vs` of a struct with `n` fields, the rest unset (`d.padded`, #3214).
+fn padded(n: usize, vs: &[Value]) -> Vec<Value>
+    ensures { result ≡ d.padded n vs.now }
+{
+    let mut out = vs.to_vec();
+    let k = if n > vs.len() { n - vs.len() } else { 0 };
+    unset_into(k, &mut out);
+    out
+}
+
+/// A mutable instance's cell's fields, of declaration `d`, from `new`'s values `fs` (`d.cell_fields`,
+/// #3214): as given when there are as many as fields, else `padded`.
+pub fn cell_fields(ds: &[Decl], dl: u32, fs: &[Value]) -> Vec<Value>
+    ensures { result ≡ d.cell_fields ds.now dl fs.now }
+{
+    let i = dl as usize;
+    if i < ds.len() {
+        if ds[i].fields.len() == fs.len() {
+            fs.to_vec()
+        } else {
+            padded(ds[i].fields.len(), fs)
+        }
+    } else {
+        fs.to_vec()
+    }
+}
+
+/// Whether `new(T, args…)` names a struct with more fields than values that `new_of` and `new_ref` don't
+/// make (`d.short_new`, #3214): a field left unset that isn't boxed.
+pub fn short_new(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ d.short_new store.now ds.now vs.now }
+{
+    if vs.len() == 0 {
+        return false;
+    }
+    let (first, rest) = vs.split_at(1);
+    match &first[0] {
+        Value::Type(TyRef::TyA(h), _) => {
+            let i = *h as usize;
+            if i >= store.len() {
+                return false;
+            }
+            match &store[i] {
+                Node::Nominal(dl) => {
+                    let j = *dl as usize;
+                    if j >= ds.len() {
+                        return false;
+                    }
+                    ((ds[j].flags % 8 == 0) | (ds[j].flags % 8 == 4)) & (rest.len() < ds[j].fields.len())
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `new(T, args…)`'s instance (`d.new_of`): `T` a struct with as many fields as arguments, or fewer where
+/// `partial_ok`, the rest unset (#3214).
 pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
     ensures { result ≡ d.new_of store.now ds.now vs.now }
 {
@@ -416,6 +539,8 @@ pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
                     }
                     if (ds[j].flags % 8 == 0) & (ds[j].fields.len() == rest.len()) {
                         Some(Value::Instance(*dl, Box::new(n.as_ref().clone()), Box::new(Value::Tuple(rest.to_vec()))))
+                    } else if (ds[j].flags % 8 == 0) & partial_ok(store, ds, &ds[j], rest.len()) {
+                        Some(Value::Instance(*dl, Box::new(n.as_ref().clone()), Box::new(Value::Tuple(padded(ds[j].fields.len(), rest)))))
                     } else {
                         None
                     }
@@ -447,7 +572,7 @@ pub fn new_ref(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<(u32, Vec<u8
                     if j >= ds.len() {
                         return None;
                     }
-                    if (ds[j].flags % 8 == 4) & (ds[j].fields.len() == rest.len()) {
+                    if (ds[j].flags % 8 == 4) & ((ds[j].fields.len() == rest.len()) | partial_ok(store, ds, &ds[j], rest.len())) {
                         Some((*dl, n.as_ref().clone()))
                     } else {
                         None
