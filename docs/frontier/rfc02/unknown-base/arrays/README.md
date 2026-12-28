@@ -12,6 +12,7 @@ A theorem here gives, for every length and all contents, how the call ends and t
 | [the 5 loops that were left](#loops-that-the-script-had-never-seen) | 2 of 5 | after an extension for two of the misses, and frozen again. 12 were planned |
 
 **[`sum(A)` is right at every length](#suma-at-every-length):** it's the ordinary sum from the left, modulo 2^64, though Julia adds up in blocks from length 16 on. Under it is a theorem for any `f` and `op`, which says in which order `op` is applied, and doesn't assume that `op` is associative.
+**[`sum(A)` of floats has an error bound](float-sum)** for every order inside a block, so also for those that a compiler picks.
 **[`any(p, A)` has one theorem for all predicates](#anyp-a-for-every-predicate)** that answer with a `Bool` and leave nothing behind, and it's true exactly if `count(p, A)` is positive. What has to be shown of `p` is about one call on one word, and says nothing of the vector or the loop.
 **[Fifteen folds come from six small laws](#one-proof-for-several-folds)**, each about one call of `+`, `*`, `-`, `-x`, `x + k` or `x * k`.
 Outside the draws, seven more calls have a theorem, and `fill!(A, x)`.
@@ -72,7 +73,7 @@ The function `x -> x + k` is `Base.Fix2(+, k)`. The four are in [Reductions.antt
 **What isn't covered:**
 
 - **Another size of the blocks.** `mapreduce(abs2, +, A)` has blocks of 4,096 in Julia 1.14.0-rc1, so `Routes` doesn't hold for it.
-- **Floats,** where the order matters most. The theorem says the order only for words of 64 bits.
+- **Floats,** where the order matters most. For `sum(A)` of a `Vector{Float64}` [float-sum](float-sum) has the same order, and a bound for the error in every order that the compiler may choose inside a block.
 - **An `f` or `op` that throws for some word, allocates, or gives something else than an `Int64`.** `maximum(A)`, `prod(A)` and others have no `Routes` here. Each call takes its own lines, and its code has to be in the image.
 - **In which order `f` and `op` run.** The theorem is about the answer and the heap, and with an `f` that leaves nothing behind nobody can see it.
 
@@ -301,6 +302,7 @@ docs/frontier/rfc02/unknown-base/arrays/frozen-loops/run.sh    # the two blind d
 docs/frontier/rfc02/unknown-base/arrays/switch/run.sh          # the switch at length 16
 docs/frontier/rfc02/unknown-base/arrays/blocks/run.sh --mistakes       # sum(A)
 docs/frontier/rfc02/unknown-base/arrays/one-fold/run.sh --mistakes     # the folds, any and count
+docs/frontier/rfc02/unknown-base/arrays/float-sum/run.sh --mistakes    # the error of a sum of floats
 ```
 
 It makes both draws again and compares them with those kept here, writes four images and the comparisons with Julia side by side, lets the scripts write their proofs, and checks all with an empty cache, the definition included: 6,566 declarations in 59 modules.
@@ -322,6 +324,7 @@ All of it goes into a new folder under `$WORK`, or where `mktemp` puts it. `--ke
 | [switch](switch) | the switch at length 16 |
 | [blocks](blocks) | `sum(A)` at every length, and the theorem under it. Start with [Whole.antt](blocks/Whole.antt), then [Reductions.antt](blocks/Reductions.antt) and [Add.antt](blocks/Add.antt) |
 | [one-fold](one-fold) | one proof for several folds; `any` with a cost that depends on the word, and against `count` |
+| [float-sum](float-sum) | `sum(A)` of a `Vector{Float64}`: how far it can be from the exact sum, whatever the order inside a block |
 | [calls](calls) | what the last two share: the law of one call, runs put together without a known number of moves, and the induction |
 | [Roots.antt](src/Roots.antt), [Observe.antt](src/Observe.antt), [Digits.antt](src/Digits.antt) | what a program can see of a heap |
 | [Trace.antt](src/Trace.antt), [seek.ts](seek.ts) | runs on known vectors, and the script that reads a proof off them. It knows the names of no function, but some of its cases were chosen for these twenty |
@@ -334,7 +337,7 @@ Nothing that a script writes is trusted: a wrong guess is refused by AnTT. The l
 ## Next
 
 1. **A script that finds the state of a new loop.** That's where all three held-out loops stop. `issorted` is the next one to try: a pair that was read ahead, first its position against the last word read, then the rest.
-2. **More reductions in blocks:** `prod`, `reduce(+, A)`, `maximum`, and floats, where the order that `Whole` states is what decides the answer.
+2. **More reductions in blocks:** `prod`, `reduce(+, A)`, and `maximum`, and `sum(abs2, A)` of floats, where a product and a sum can be rounded together.
 3. **What the blind test missed for little:** an answer that is the vector itself (`values`, `real`), and a script that takes the ending on an empty vector from a run instead of guessing it. The script for loops does that already. Then freeze the scripts again, draw again, and count.
 4. **A loop that writes a new vector,** such as `A * i` and `copy(A)`. `zero` has the new storage, and `Fold.walk` the induction.
 5. **A vector that starts inside its storage**, or has spare room. `popat!` and `sizehint!` need it.

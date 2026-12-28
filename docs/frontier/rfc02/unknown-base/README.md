@@ -122,7 +122,7 @@ under `$WORK`, or where `mktemp` puts it; `--keep` leaves it there. `--warm` use
 | [Sign.antt](src/Sign.antt), [Negate.antt](src/Negate.antt) | the second and third example |
 | [Guard.antt](src/Guard.antt), [Table.antt](src/Table.antt), [Lookup.antt](src/Lookup.antt), [Divide.antt](src/Divide.antt) | the second lemma, the table of binary intrinsics, the operands at a place in a run, and `div(1, x)` without and with them |
 | [draw](draw) | the ten drawn functions, `div` and `rem`: the draw, their images, proofs and comparisons with Julia. [Scan.antt](draw/src/Scan.antt) finds the six places in `fldmod1` that were first chosen by hand |
-| [arrays](arrays) | vectors of unknown length, in three draws by lot: 3 of 20 functions that the scripts had never seen, 10 of 20 that they were developed on, and 8 of 12 loops; `sum(A)` at every length, with the order in which a reduction in blocks applies any `op`; and `any(p, A)` for every predicate that leaves nothing behind |
+| [arrays](arrays) | vectors of unknown length, in three draws by lot: 3 of 20 functions that the scripts had never seen, 10 of 20 that they were developed on, and 8 of 12 loops; `sum(A)` at every length, with the order in which a reduction in blocks applies any `op`; an error bound for `sum(A)` of floats; and `any(p, A)` for every predicate that leaves nothing behind |
 | [image.jl](image.jl), [trials.jl](trials.jl), [prepare.sh](prepare.sh) | the images, the comparisons with Julia, and the start of both `run.sh` |
 | [first](first) | the experiment before this one: the same idea on a small machine of its own, for 15 programs that define methods while they run, with [its report](first/REPORT.md). It asks on which inputs two rules of Julia differ |
 
