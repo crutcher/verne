@@ -6,7 +6,9 @@
   so far: the request's buffers and the reply's writes (`specs/Foreign.antt`'s `Buffer`, `Write` and the
   law `WritesNamed`; #3378's first layer); the write-back (#3378's second layer: `taken` patches the writes into
   the buffers and reads each back into its cell through a codec, a write outside the buffers refused, R4814 (R4812 lifted),
-  and the frame rule, `lemmas/WriteBack.antt`: only named cells change). The codec reads no cell yet (R4813).
+  and the frame rule, `lemmas/WriteBack.antt`: only named cells change); the codec (#3378's third layer:
+  a cell's primitive bits fields read back by their declared types, the round trip with `types`' ValueHash
+  image proved, `lemmas/Codec.antt`; any other cell refused, R4813).
   Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a
   request, case 0004) and #3380 (`Ptr` as a value, with named refusals). `Ptr` over `Memory`
   (#2058, #2059) and Random's dSFMT entries (#3289) follow as feature work.

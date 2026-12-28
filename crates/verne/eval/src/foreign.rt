@@ -5,11 +5,14 @@
 //! 0003), which eval never sees, and the laws every binding keeps are ghost members of the
 //! trait, proved for each impl. The refusing binding (`Refusing`) is the default: it binds no name.
 
-use base::values::{Exception, Outcome, Value};
+use base::values::{of_typed, Exception, Outcome, Value};
+use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use types::Node;
 use core::marker::Model;
 use crate::process::{Cell, Defs, Event};
 
 ghost { use Rattle.eval.specs.Foreign as fx };
+ghost { use Rattle.base.specs.Hashing as hsh };
 
 /// Why a binding refused a request (`fx.Refusal`): no entry of that name, a computed pointer, or a bound
 /// entry called with another signature than its own.
@@ -208,12 +211,152 @@ fn patch_writes(i: usize, bs: &mut Vec<u8>, ws: &[Write])
     }
 }
 
-/// Cell `c` with its contents read back from a buffer's bytes (`fx.decode`): none yet, so every write is
-/// refused (R4813).
-fn decode(ds: &Defs, c: &Cell, bs: &[u8]) -> Option<Cell>
+/// The declaration a field's type names, when it is a `Nominal` (`fx.field_decl`).
+fn field_decl(st: &[Node], h: u32) -> Option<u32>
+    ensures { result ≡ fx.field_decl st.now h }
+{
+    let i = h as usize;
+    if i >= st.len() {
+        return None;
+    }
+    match &st[i] {
+        Node::Nominal(d) => Some(*d),
+        _ => None,
+    }
+}
+
+/// A fixed-width integer declaration's width in bits, 0 for any other (`fx.int_width`).
+fn int_width(d: u32) -> u32
+    ensures { result ≡ fx.int_width d }
+{
+    if d == INT64 || d == UINT64 {
+        64
+    } else if d == INT8 || d == UINT8 {
+        8
+    } else if d == INT16 || d == UINT16 {
+        16
+    } else if d == INT32 || d == UINT32 {
+        32
+    } else if d == INT128 || d == UINT128 {
+        128
+    } else {
+        0
+    }
+}
+
+/// Whether a fixed-width integer declaration is signed (`fx.int_signed`).
+fn int_signed(d: u32) -> bool
+    ensures { result ≡ fx.int_signed d }
+{
+    d == INT64 || d == INT8 || d == INT16 || d == INT32 || d == INT128
+}
+
+/// A bits declaration's size in bytes, which is its alignment; 0 for one the codec doesn't read
+/// (`fx.bits_size`).
+fn bits_size(d: u32) -> usize
+    ensures { result ≡ fx.bits_size d }
+{
+    if d == FLOAT64 {
+        8
+    } else if d == BOOL {
+        1
+    } else if d == CHAR {
+        4
+    } else {
+        (int_width(d) / 8) as usize
+    }
+}
+
+/// The value of declaration `d` whose bytes read as the word `w` (`fx.bits_value`): none for a `Bool`
+/// other than 0 or 1, and for a declaration the codec doesn't read.
+fn bits_value(d: u32, w: u128) -> Option<Value>
+    ensures { result ≡ fx.bits_value d w }
+{
+    if d == FLOAT64 {
+        Some(Value::Float(f64::from_bits((w % (1 << 64)) as u64)))
+    } else if d == BOOL {
+        if w == 0 {
+            Some(Value::Bool(false))
+        } else if w == 1 {
+            Some(Value::Bool(true))
+        } else {
+            None
+        }
+    } else if d == CHAR {
+        Some(Value::Char((w % (1 << 32)) as u32))
+    } else {
+        let n = int_width(d);
+        if n > 0 {
+            Some(of_typed(n, int_signed(d), w))
+        } else {
+            None
+        }
+    }
+}
+
+/// `k` bytes from place `o`, the first the lowest (`hs.le`), at most 16 of them, into a `u128`.
+fn le_word(bs: &[u8], o: usize, k: usize) -> u128
+    requires { k ≤ 16 }
+    requires { o + k ≤ length bs.now }
+    ensures { result ≡ hsh.le bs.now o k }
+{
+    let mut r: u128 = 0;
+    let mut j = k;
+    while j > 0 {
+        j -= 1;
+        r = r * 256 + bs[o + j] as u128;
+    }
+    r
+}
+
+/// The fields of types `ts` read from the bytes `bs` (`fx.read_fields`): each at its offset, a multiple
+/// of its size, with no byte left over.
+fn read_fields(st: &[Node], ts: &[u32], bs: &[u8]) -> Option<Vec<Value>>
+    ensures { result ≡ fx.read_fields st.now ts.now bs.now 0 [] }
+{
+    let mut o: usize = 0;
+    let mut vs: Vec<Value> = Vec::new();
+    for h in ts {
+        let d = match field_decl(st, *h) {
+            Some(d) => d,
+            None => {
+                return None;
+            }
+        };
+        let k = bits_size(d);
+        if k == 0 || o % k != 0 || k > bs.len() - o {
+            return None;
+        }
+        match bits_value(d, le_word(bs, o, k)) {
+            Some(v) => {
+                vs.push(v);
+            }
+            None => {
+                return None;
+            }
+        }
+        o += k;
+    }
+    if o == bs.len() {
+        Some(vs)
+    } else {
+        None
+    }
+}
+
+/// Cell `c` with its fields read back from a buffer's bytes `bs` by its declaration's field types
+/// (`fx.decode`): none for a field the codec doesn't read, which is refused (R4813).
+pub fn decode(ds: &Defs, c: &Cell, bs: &[u8]) -> Option<Cell>
     ensures { result ≡ fx.decode ds.now c.now bs.now }
 {
-    None
+    let d = c.decl as usize;
+    if d >= ds.decls.len() {
+        return None;
+    }
+    match read_fields(&ds.store, &ds.decls[d].ftypes, bs) {
+        Some(vs) => Some(Cell { decl: c.decl, name: c.name.clone(), fields: vs }),
+        None => None,
+    }
 }
 
 /// The buffers `bufs` written back into the heap `h`, each with the writes `ws` into it made
