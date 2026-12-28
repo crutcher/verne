@@ -70,6 +70,12 @@ Where Julia itself is proven wrong, Verne may do the correct thing instead, as
 [ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is a case in
 [variants/](../variants/README.md).
 
+Where a library implements an external standard (IEEE 754, Unicode, PCRE2, ISO 8601, MPFR and the
+others #3493 lists), the spec is a model of the standard, built from its text and cited by section,
+not induced from what Julia does. Julia's library and its bindings are implementations of that model,
+and each of their divergences is recorded and classed; Verne still reproduces them unless ADR 0001
+applies ([ADR 0012](../adr/0012-external-specs-modeled-directly/README.md)).
+
 Every Rattle proof also rests on Rattle's own trusted base, which its
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.
 Rattle is a research preview and is not security audited. A verified program can still abort when it
