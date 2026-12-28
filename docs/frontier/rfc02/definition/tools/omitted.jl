@@ -81,12 +81,56 @@ flat(m) = m.sig isa DataType && all(p -> p === Any ||
     (p isa DataType && isempty(p.parameters) && isconcretetype(p) &&
      !(p <: Core.AnyType)), m.sig.parameters)
 
+# A matching invariant parameter must have the same nominal head.
+# A closed upper bound must admit it. For Type{<:B}, look inside B.
+function admits_part(m, i, object, a, j, p)
+    s = Base.unwrap_unionall(slot(m, i))
+    if object
+        s isa Core.TypeEq && s.T isa TypeVar && s.T.lb === Union{} || return true
+        s = Base.unwrap_unionall(s.T.ub)
+    end
+    s isa DataType && s.name === a.name && j <= length(s.parameters) || return true
+    b = s.parameters[j]
+    b isa TypeVar && return b.lb !== Union{} || Base.has_free_typevars(b.ub) || p <: b.ub
+    !(b isa DataType) || p.name === b.name
+end
+
+# One unnamed closure need not hide a known argument elsewhere.
+# The full list is always checked. Only reduce the extra obligations
+# when the checker sees the same part, including its declaration.
+function focus(ms, ts, sigs, pts)
+    ps = first(ts).parameters
+    function smaller(i, k, j, part, rest)
+        narrow = Any[ty(m.sig) for m in rest]
+        app("Rv.focus", i-1, k, j, ty(part), sigs, pts, narrow)
+    end
+    for i in 2:length(ps)
+        x = ps[i]
+        object = x isa Core.TypeEgal
+        if object && !is_new(x) && !Base.has_free_typevars(x)
+            rest = filter(ms) do m
+                s = slot(m, i)
+                s isa Core.TypeofVararg || x <: Base.rewrap_unionall(s, m.sig)
+            end
+            length(rest) < length(ms) && return smaller(i, 0, 0, x, rest)
+        end
+        a = object ? x.T : x
+        a isa DataType && a.name !== Tuple.name && first_old(a) === a && is_new(a) || continue
+        for (j, p) in enumerate(a.parameters)
+            p isa DataType && isconcretetype(p) && !is_new(p) || continue
+            rest = filter(m -> admits_part(m, i, object, a, j, p), ms)
+            length(rest) < length(ms) && return smaller(i, slotkey(x), j, p, rest)
+        end
+    end
+    app("Rv.reserve", sigs, pts)
+end
+
 function leaf(ms, ts)
     try
         sigs = Any[ty(m.sig) for m in ms]
         all(flat, ms) && return app("Rv.check", sigs)
         pts = Any[(ty(t), Any[ty(m.sig) for m in ms if t <: m.sig]) for t in ts if !is_new(t) && !Base.has_free_typevars(t)]
-        any(is_new, ts) && return app("Rv.reserve", sigs, pts)
+        any(is_new, ts) && return focus(ms, ts, sigs, pts)
         isempty(pts) ? app("Rv.absent") : app("Rv.points", sigs, pts)
     catch e
         e isa NoPlace || rethrow()

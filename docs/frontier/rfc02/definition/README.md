@@ -165,6 +165,12 @@ scanner uses it before moving past a call.
   Two instances of the same family with different leading Int64
   parameters cannot agree either (`Fix{1}` and `Fix{2}`, for example).
   A bounded variable alone proves neither conflict.
+* One unnamed closure need not hide another argument. A `focus` leaf
+  tests a known type object or a single invariant parameter with its
+  declaration and kind. For example, the axes of a broadcast can
+  rule out a method that needs just one axis. A match reduces only
+  the extra list of presumed matches. The ordinary test still sees
+  every rival. A failed comparison restores the full reserve.
 * A missing branch supplies no evidence. A [complete inventory](tools/README.md#method-inventories)
   or a new ordinary callee without inherited methods can still suffice.
   An exact negative lookup justifies a miss only. The world must lie
@@ -177,6 +183,8 @@ whether a list is complete. We trust the live table walk, translation,
 ancestry, head and arity filters, recorded matches and the history of
 the image. An exact constructor branch also trusts Julia to test its
 identity against each candidate's first slot with its binders restored.
+For a focused argument we also trust Julia to compare a closed slot
+or to check the bound and nominal head of an invariant parameter.
 An invented empty leaf could pass. Search among held methods and the
 specificity test still depend on [Choice](src/Choice.antt). Compiler
 answers remain borrowed. This check covers ordinary dispatch. It does
