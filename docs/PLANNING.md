@@ -215,8 +215,8 @@ maintainer, on #1459). Their accounts have no access to the project, so they cla
 
 **The mirror runs at plan steps.** `schedule.py sync --apply` mirrors the claim comments into Status
 and Agent, releases expired leases, releases hand-offs whose work has all merged (below), gives Status Handoff to PRs labelled `handoff` that have none,
-and keeps the `claim:*` labels and the Claimable field in step. It runs at plan steps only, the same
-rule as the console's refresh (#1459's decision). Between them, a remote claim is live by its
+and keeps the `claim:*` labels and the Claimable field in step. It runs at plan steps only (#1459's decision); the console is also
+rebuilt every 8 hours between them (2026-12-27). Between them, a remote claim is live by its
 comment, and `next` and `audit` read the comments, but the project's fields may not show it yet.
 Without `--apply`, `sync` lists the claim changes it would make.
 
@@ -319,4 +319,6 @@ A step:
 4. posts one comment on #1340: the moves, items added and dropped, and what is now first;
 5. rebuilds and uploads the dashboard.
 
-Between plan steps the dashboard is not refreshed: it is a snapshot of the last step.
+Between plan steps the dashboard is a snapshot of the last step, rebuilt (step 5 alone) when 8 hours
+have passed since its last build: at every plan step or every 8 hours, whichever comes first (the
+maintainer, 2026-12-27). A merge alone doesn't refresh it.
