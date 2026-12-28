@@ -27,7 +27,7 @@ import { chmodSync, cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
-import { DEV_ENV, type DevNote, devNote } from "../lib/verne_dev.ts";
+import { DEV_ENV, type DevNote, devNote, stopNameOf } from "../lib/verne_dev.ts";
 import { Exit, ROOT } from "../lib/toolkit.ts";
 import { capped } from "./julia_tests.ts";
 
@@ -172,10 +172,7 @@ const cell = (s: string, width = 80) => (s.length > width ? `${s.slice(0, width 
 
 /** The refusal's code (`R4102`), else the exception, else the error line. */
 export function stopName(row: Row): string {
-  const code = /^(R\d+)/.exec(row.note?.refusal ?? "")?.[1];
-  if (code !== undefined) return code;
-  if (row.note?.exception !== undefined) return row.note.exception;
-  return row.error ?? "";
+  return stopNameOf(row.note, row.error);
 }
 
 /** The rows as a Markdown table, in the order given. */
