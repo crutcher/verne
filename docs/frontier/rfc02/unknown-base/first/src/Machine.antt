@@ -1,0 +1,455 @@
+-- A call frame owns a view of the methods. The task owns the live table.
+-- The only way control can demand an integer is to ask a zero question.
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true, cond, ◌&&◌
+from std.Path use ap, refl, ◌≡◌
+
+pub data Mode : Type 0 where
+  ordinary latest : Mode
+
+pub data Policy : Type 0 where
+  pinned eager : Policy
+
+pub data Exit : Type 0 where
+  returned raised : Exit
+
+-- Any, Integer, Int, Bool, Type, Type{Int}, Type{Bool}, MethodError.
+pub data Kind : Type 0 where
+  anyK integral intK boolK types intT boolT failure : Kind
+
+pub data Key : Type 0 where
+  key : ℕ → Kind → Kind → Key
+
+-- x and y are parameters. The new method closes over the installer's x.
+-- A handler or a binding gives the local slot a new value.
+pub data Atom : Type 0 where
+  x y captured localV tInt tBool : Atom
+  lit : ℕ → Atom
+  truth : Bool → Atom
+  plus : Atom → Atom → Atom
+
+pub data Code : Type 0 where
+  leave : Exit → Atom → Code
+  send : Mode → ℕ → Atom → Atom → Code
+  install : Key → Code → Code → Code
+  on : Exit → Code → Code → Code
+  ifZero : Atom → Code → Code → Code
+
+pub record Ops (A : Type 0) : Type 0 where
+  pub literal : ℕ → A
+  pub add : A → A → A
+
+pub data Val (A : Type 0) : Type 0 where
+  word : A → Val A
+  flag : Bool → Val A
+  intType boolType methodError invalid : Val A
+
+pub record Env (A : Type 0) : Type 0 where
+  pub left : Val A
+  pub right : Val A
+  pub cap : Val A
+  pub slot : Val A
+
+pub data World (A : Type 0) : Type 0 where
+  empty : World A
+  put : Key → Code → Val A → World A → World A
+
+pub data Stack (A : Type 0) : Type 0 where
+  bottom : Stack A
+  wait : Exit → Code → Env A → World A → Stack A → Stack A
+
+pub data State (A : Type 0) : Type 0 where
+  enter : Code → Env A → World A → Stack A → World A → State A
+  back : Exit → Val A → Stack A → World A → State A
+
+pub data Result (A : Type 0) : Type 0 where
+  finish : Exit → Val A → World A → Result A
+  pause : State A → Result A
+  outside : World A → Result A
+
+pub data Move (A : Type 0) : Type 0 where
+  halt : Exit → Val A → World A → Move A
+  refuse : World A → Move A
+  more : State A → Move A
+  ask : A → State A → State A → Move A
+
+-- The applicable kinds at one coordinate form a chain for these tags.
+-- Rank zero misses. A best method must hit both column maxima at once.
+rank : Kind → Kind → ℕ
+rank anyK t = 1
+rank integral intK = 2
+rank integral boolK = 2
+rank types intT = 2
+rank types boolT = 2
+rank intK intK = 3
+rank boolK boolK = 3
+rank intT intT = 3
+rank boolT boolT = 3
+rank failure failure = 3
+rank _ _ = 0
+
+score : Key → Key → ℕ × ℕ
+unfolding rank
+score (key f a b) (key g u v) =
+  let l = rank a u in let r = rank b v in
+  cond (eqb f g && leb 1 l && leb 1 r) (l, r) (0, 0)
+
+hits : ℕ × ℕ → ℕ × ℕ → Bool
+hits a best = leb 1 a.0 && eqb a.0 best.0 && eqb a.1 best.1
+
+same : Exit → Exit → Bool
+same returned returned = true
+same raised raised = true
+same _ _ = false
+
+usesHead : Policy → Mode → Bool
+usesHead pinned ordinary = false
+usesHead _ _ = true
+
+mod _ {A : Type 0} where
+  tag : Val A → Kind
+  tag (word n) = intK
+  tag (flag b) = boolK
+  tag intType = intT
+  tag boolType = boolT
+  tag methodError = failure
+  tag invalid = anyK
+
+  valid : Val A → Bool
+  valid invalid = false
+  valid _ = true
+
+  sumV : Ops A → Val A → Val A → Val A
+  sumV op (word a) (word b) = word (op.add a b)
+  sumV op _ _ = invalid
+
+  eval : Ops A → Env A → Atom → Val A
+  unfolding sumV
+  eval op e x = e.left
+  eval op e y = e.right
+  eval op e captured = e.cap
+  eval op e localV = e.slot
+  eval op e tInt = intType
+  eval op e tBool = boolType
+  eval op e (lit n) = word (op.literal n)
+  eval op e (truth b) = flag b
+  eval op e (plus a b) = sumV op (eval op e a) (eval op e b)
+
+  -- Compute the target once. The maxima may come from different rows.
+  target : Key → World A → ℕ × ℕ
+  unfolding score
+  target q empty = (0, 0)
+  target q (put k b c w) =
+    let a = score k q in let b' = target q w in
+    (max a.0 b'.0, max a.1 b'.1)
+
+  -- Search newest first, so a repeated signature replaces its old body.
+  -- No hit covers both missing and ambiguous calls.
+  find : ℕ × ℕ → Key → Env A → World A → Stack A → World A → World A → State A
+  unfolding score hits
+  find best q e v s h empty = back raised methodError s h
+  find best q e v s h (put k b c w) =
+    cond (hits (score k q) best)
+      (enter b (record e { cap = c }) v s h)
+      (find best q e v s h w)
+
+  dispatch : ℕ → Val A → Val A → World A → Stack A → World A → Move A
+  unfolding valid tag find target
+  dispatch f a b v s h =
+    let q = key f (tag a) (tag b) in
+    cond (valid a && valid b)
+      (more (find (target q v) q
+        (record { left = a; right = b; cap = invalid; slot = invalid }) v s h v))
+      (refuse h)
+
+  branch : Val A → State A → State A → World A → Move A
+  branch (word n) l r h = ask n l r
+  branch _ l r h = refuse h
+
+  unfoldable pub step : Ops A → Policy → State A → Move A
+  unfolding eval dispatch usesHead valid same branch
+  step op p (enter (leave t a) e v s h) =
+    let z = eval op e a in cond (valid z) (more (back t z s h)) (refuse h)
+  step op p (enter (send m f a b) e v s h) =
+    dispatch f (eval op e a) (eval op e b) (cond (usesHead p m) h v) s h
+  step op p (enter (install k b next) e v s h) =
+    more (enter next e v s (put k b e.left h))
+  step op p (enter (on t b next) e v s h) =
+    more (enter b e v (wait t next e v s) h)
+  step op p (enter (ifZero a l r) e v s h) =
+    branch (eval op e a) (enter l e v s h) (enter r e v s h) h
+  step op p (back t z bottom h) = halt t z h
+  step op p (back t z (wait u b e v s) h) =
+    more (cond (same t u) (enter b (record e { slot = z }) v s h) (back t z s h))
+
+-- Two integer algebras. The concrete one stores Int64 bits as naturals.
+pub data Expr : Type 0 where
+  input : Expr
+  constant : ℕ → Expr
+  addE : Expr → Expr → Expr
+
+abbrev pub symbolic : Ops Expr
+symbolic = record { literal = constant; add = addE }
+
+abbrev pub bits : ℕ → ℕ
+bits a = a % 18446744073709551616
+
+abbrev pub concrete : Ops ℕ
+concrete = record { literal = bits; add = λ a b. bits (a + b) }
+
+unfoldable pub value : ℕ → Expr → ℕ
+value i input = bits i
+value i (constant n) = bits n
+value i (addE a b) = bits (value i a + value i b)
+
+-- Run now. An unchosen branch costs no fuel.
+now : (State ℕ → Result ℕ) → Move ℕ → Result ℕ
+now k (halt t z h) = finish t z h
+now k (refuse h) = outside h
+now k (more u) = k u
+now k (ask z l r) = k (cond (eqb z 0) l r)
+
+unfoldable pub run : ℕ → Policy → State ℕ → Result ℕ
+unfolding step now
+run zero p s = pause s
+run (suc n) p s = now (run n p) (step concrete p s)
+
+-- Run ahead. Below a question, both continuations get the same budget.
+pub data Tree : Type 0 where
+  leaf : Result Expr → Tree
+  fork : Expr → Tree → Tree → Tree
+
+unfoldable pub later : (State Expr → Tree) → Move Expr → Tree
+later k (halt t z h) = leaf (finish t z h)
+later k (refuse h) = leaf (outside h)
+later k (more u) = k u
+later k (ask z l r) = fork z (k l) (k r)
+
+unfoldable pub compile : ℕ → Policy → State Expr → Tree
+unfolding step later
+compile zero p s = leaf (pause s)
+compile (suc n) p s = later (compile n p) (step symbolic p s)
+
+unfoldable pub resume : ℕ → Policy → Result ℕ → Result ℕ
+unfolding run
+resume extra p (pause s) = run extra p s
+resume extra p (finish t a h) = finish t a h
+resume extra p (outside h) = outside h
+
+-- Add budgets by recursion on the first one.
+unfoldable pub budget : ℕ → ℕ → ℕ
+budget zero m = m
+budget (suc n) m = suc (budget n m)
+
+
+-- Substitution reaches closures, the two views, and suspended handlers.
+mod _ (i : ℕ) where
+  unfoldable pub val : Val Expr → Val ℕ
+  unfolding value
+  val (word n) = word (value i n)
+  val (flag b) = flag b
+  val intType = intType
+  val boolType = boolType
+  val methodError = methodError
+  val invalid = invalid
+
+  unfoldable pub world : World Expr → World ℕ
+  unfolding val
+  world empty = empty
+  world (put k b c w) = put k b (val c) (world w)
+
+  env : Env Expr → Env ℕ
+  unfolding val
+  env e = record { left = val e.left; right = val e.right; cap = val e.cap; slot = val e.slot }
+
+  stack : Stack Expr → Stack ℕ
+  unfolding env world
+  stack bottom = bottom
+  stack (wait t b e v s) = wait t b (env e) (world v) (stack s)
+
+  unfoldable pub state : State Expr → State ℕ
+  unfolding env world stack
+  state (enter b e v s h) = enter b (env e) (world v) (stack s) (world h)
+  state (back t z s h) = back t (val z) (stack s) (world h)
+
+  unfoldable pub result : Result Expr → Result ℕ
+  unfolding state
+  result (finish t z h) = finish t (val z) (world h)
+  result (pause s) = pause (state s)
+  result (outside h) = outside (world h)
+
+  move : Move Expr → Move ℕ
+  unfolding result
+  move (halt t z h) = halt t (val z) (world h)
+  move (refuse h) = refuse (world h)
+  move (more u) = more (state u)
+  move (ask z l r) = ask (value i z) (state l) (state r)
+
+  unfoldable pub replay : Tree → Result ℕ
+  unfolding result
+  replay (leaf a) = result a
+  replay (fork z l r) = cond (eqb (value i z) 0) (replay l) (replay r)
+
+  -- Instantiation does not change the questions dispatch asks.
+  tag_ok : (a : Val Expr) → tag (val a) ≡ tag a
+  unfolding val tag
+  tag_ok (word n) = refl
+  tag_ok (flag b) = refl
+  tag_ok intType = refl
+  tag_ok boolType = refl
+  tag_ok methodError = refl
+  tag_ok invalid = refl
+
+  valid_ok : (a : Val Expr) → valid (val a) ≡ valid a
+  unfolding val valid
+  valid_ok (word n) = refl
+  valid_ok (flag b) = refl
+  valid_ok intType = refl
+  valid_ok boolType = refl
+  valid_ok methodError = refl
+  valid_ok invalid = refl
+
+  sum_ok : (a b : Val Expr) → val (sumV symbolic a b) ≡ sumV concrete (val a) (val b)
+  unfolding val sumV
+  sum_ok (word n) (word m) = refl
+  sum_ok _ _ = refl
+
+  eval_ok : (e : Env Expr) (a : Atom) → val (eval symbolic e a) ≡ eval concrete (env e) a
+  unfolding env eval
+  eval_ok e x = refl
+  eval_ok e y = refl
+  eval_ok e captured = refl
+  eval_ok e localV = refl
+  eval_ok e tInt = refl
+  eval_ok e tBool = refl
+  eval_ok e (lit n) = refl
+  eval_ok e (truth b) = refl
+  eval_ok e (plus a b) =
+    rw (sum_ok (eval symbolic e a) (eval symbolic e b), eval_ok e a, eval_ok e b) refl
+
+  target_ok : (q : Key) (w : World Expr) → target q (world w) ≡ target q w
+  unfolding target world
+  target_ok q empty = refl
+  target_ok q (put k b c w) = rw (target_ok q w) refl
+
+  find_ok : (best : ℕ × ℕ) (q : Key) (e : Env Expr) (v : World Expr)
+    (s : Stack Expr) (h w : World Expr) →
+    state (find best q e v s h w) ≡ find best q (env e) (world v) (stack s) (world h) (world w)
+  unfolding state find
+  find_ok best q e v s h empty = refl
+  find_ok best q e v s h (put k b c w) =
+    rw (← find_ok best q e v s h w) (choose (hits (score k q) best))
+    where
+      choose : (ok : Bool) →
+        state (cond ok (enter b (record e { cap = c }) v s h) (find best q e v s h w)) ≡
+          cond ok (enter b (record (env e) { cap = val c }) (world v) (stack s) (world h))
+            (state (find best q e v s h w))
+      choose true = refl
+      choose false = refl
+
+  dispatch_ok : (f : ℕ) (a b : Val Expr) (v : World Expr) (s : Stack Expr) (h : World Expr) →
+    move (dispatch f a b v s h) ≡ dispatch f (val a) (val b) (world v) (stack s) (world h)
+  unfolding move dispatch
+  dispatch_ok f a b v s h =
+    rw (valid_ok a, valid_ok b, tag_ok a, tag_ok b) (choose (valid a && valid b))
+    where
+      scope : Env Expr
+      scope = record { left = a; right = b; cap = invalid; slot = invalid }
+      q : Key
+      q = key f (tag a) (tag b)
+      choose : (ok : Bool) →
+        move (cond ok (more (find (target q v) q scope v s h v)) (refuse h)) ≡
+          cond ok (more (find (target q (world v)) q (env scope) (world v) (stack s) (world h) (world v)))
+            (refuse (world h))
+      choose true = rw (target_ok q v) (ap more (find_ok (target q v) q scope v s h v))
+      choose false = refl
+
+  view_ok : (d : Bool) (h v : World Expr) →
+    world (cond d h v) ≡ cond d (world h) (world v)
+  view_ok true h v = refl
+  view_ok false h v = refl
+
+  leave_ok : (t : Exit) (a : Val Expr) (s : Stack Expr) (h : World Expr) →
+    move (cond (valid a) (more (back t a s h)) (refuse h)) ≡
+      cond (valid (val a)) (more (back t (val a) (stack s) (world h))) (refuse (world h))
+  unfolding move
+  leave_ok t a s h = rw (valid_ok a) (choose (valid a))
+    where
+      choose : (ok : Bool) →
+        move (cond ok (more (back t a s h)) (refuse h)) ≡
+          cond ok (more (back t (val a) (stack s) (world h))) (refuse (world h))
+      choose true = refl
+      choose false = refl
+
+  branch_ok : (a : Val Expr) (l r : State Expr) (h : World Expr) →
+    move (branch a l r h) ≡ branch (val a) (state l) (state r) (world h)
+  unfolding move branch
+  branch_ok (word n) l r h = refl
+  branch_ok (flag b) l r h = refl
+  branch_ok intType l r h = refl
+  branch_ok boolType l r h = refl
+  branch_ok methodError l r h = refl
+  branch_ok invalid l r h = refl
+
+  unwind_ok : (d : Bool) (l r : State Expr) →
+    state (cond d l r) ≡ cond d (state l) (state r)
+  unwind_ok true l r = refl
+  unwind_ok false l r = refl
+
+  step_ok : (p : Policy) (u : State Expr) →
+    move (step symbolic p u) ≡ step concrete p (state u)
+  unfolding move step
+  step_ok p (enter (leave t a) e v s h) =
+    rw (leave_ok t (eval symbolic e a) s h, eval_ok e a) refl
+  step_ok p (enter (send m f a b) e v s h) =
+    rw (dispatch_ok f (eval symbolic e a) (eval symbolic e b) (cond (usesHead p m) h v) s h,
+        eval_ok e a, eval_ok e b, view_ok (usesHead p m) h v) refl
+  step_ok p (enter (install k b next) e v s h) = refl
+  step_ok p (enter (on t b next) e v s h) = refl
+  step_ok p (enter (ifZero a l r) e v s h) =
+    rw (branch_ok (eval symbolic e a) (enter l e v s h) (enter r e v s h) h, eval_ok e a) refl
+  step_ok p (back t z bottom h) = refl
+  step_ok p (back t z (wait u b e v s) h) =
+    ap more (unwind_ok (same t u) (enter b (record e { slot = z }) v s h) (back t z s h))
+
+  extend : (n m : ℕ) (p : Policy) →
+    ((s : State Expr) → resume m p (replay (compile n p s)) ≡ run (budget n m) p (state s)) →
+    (d : Move Expr) →
+    resume m p (replay (later (compile n p) d)) ≡ now (run (budget n m) p) (move d)
+  unfolding resume replay move now later
+  extend n m p ih (halt t z h) = refl
+  extend n m p ih (refuse h) = refl
+  extend n m p ih (more u) = ih u
+  extend n m p ih (ask z l r) = pick (eqb (value i z) 0)
+    where
+      pick : (d : Bool) →
+        resume m p (cond d (replay (compile n p l)) (replay (compile n p r))) ≡
+        run (budget n m) p (cond d (state l) (state r))
+      pick true = ih l
+      pick false = ih r
+
+  -- Compile any prefix. Replay, then continue concretely for m more
+  -- transitions. Even the suspended continuations must match exactly.
+  pub specialize : (n m : ℕ) (p : Policy) (u : State Expr) →
+    resume m p (replay (compile n p u)) ≡ run (budget n m) p (state u)
+  unfolding resume replay compile budget
+  specialize zero m p u = refl
+  specialize (suc n) m p u =
+    rw (← step_ok p u) (extend n m p (specialize n m p) (step symbolic p u))
+
+budget_zero : (n : ℕ) → budget n zero ≡ n
+unfolding budget
+budget_zero zero = refl
+budget_zero (suc n) = ap suc (budget_zero n)
+
+resume_zero : (p : Policy) (a : Result ℕ) → resume zero p a ≡ a
+unfolding resume
+resume_zero p (pause s) = refl
+resume_zero p (finish t z h) = refl
+resume_zero p (outside h) = refl
+
+pub exact : (i n : ℕ) (p : Policy) (u : State Expr) →
+  replay i (compile n p u) ≡ run n p (state i u)
+exact i n p u =
+  rw (← resume_zero p (replay i (compile n p u)), specialize i n zero p u, budget_zero n) refl
