@@ -8,6 +8,25 @@ struct ErrorException <: Exception
     ErrorException(msg::AbstractString) = new(msg)
 end
 
+#@ base/boot.jl:477-479
+struct DivideError         <: Exception
+    DivideError() = new()
+end
+
+#@ base/boot.jl:513-518
+struct DomainError <: Exception
+    val
+    msg::AbstractString
+    DomainError(@nospecialize(val)) = (@noinline; new(val, ""))
+    DomainError(@nospecialize(val), @nospecialize(msg)) = (@noinline; new(val, msg))
+end
+
+#@ base/boot.jl:539-542
+struct OverflowError <: Exception
+    msg::AbstractString
+    OverflowError(msg::AbstractString) = new(msg)
+end
+
 #@ base/boot.jl:544-547
 struct ArgumentError <: Exception
     msg::AbstractString
