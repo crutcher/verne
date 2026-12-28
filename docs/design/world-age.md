@@ -195,7 +195,13 @@ partitions need the ranges, and the messages print world numbers.
   - method entries `{signature, method, min, max = ∞}`;
   - binding partitions per name, `[min, max] ↦ kind and restriction` (a constant's value, a global's
     declared type), and each global's one value cell, which has no range (the shape is in since
-    #2875: `Process.antt`'s `Global`, one partition per binding until #2876);
+    #2875: `Process.antt`'s `Global`). Since #2876 a change of the newest partition (a new binding,
+    another kind, a constant's value that isn't `egal`, another declared type) closes it at the
+    stamp `w` and opens a new one at `w+1` (`rebind_at`), and the process's writers advance `W`
+    by exactly that (`Process.bump`); a write to the cell alone advances nothing. A typed `Any`
+    global and a plain assigned one are the same kind, as in 1.14. `Base.get_world_counter()`
+    reads `W` (`Reflect.world_call`). `tests/conformance/run/world_count_*.jl` hold the table's
+    binding and function rows to rc2;
   - each frame's current world `cw`.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
   lowered code, which defines nothing, needn't emit it. M7's lowering emits it where

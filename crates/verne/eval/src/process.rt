@@ -12,6 +12,7 @@ use types::gmatch::peel;
 use types::structs::TypeName;
 use dispatch::{covers, new_cache, Cache, Entry, Range};
 use crate::code::Code;
+use crate::store;
 use show::{push_quoted, Show, Text};
 
 ghost { use Rattle.eval.specs.Process as pr };
@@ -177,14 +178,52 @@ pub fn global_of(n: Vec<u8>, k: BindingKind) -> Global
     Global { name: n, part: Partition { live: Range { first: 0, last: None }, kind: q }, older: Vec::new(), cell: c }
 }
 
-/// `g` made `k`, its name kept (`pr.rebind`).
-pub fn rebind(g: &mut Global, k: BindingKind)
-    ensures { g.new ≡ pr.rebind k g.old }
+/// Whether two partition kinds are one partition (`pr.same_part`, #2876): the same kind and restriction, a
+/// constant's value `===` the other; a global of type `Any` and an untyped one are one kind, as in 1.14.
+pub fn same_part(a: &PartKind, b: &PartKind) -> bool
+    ensures { result ≡ pr.same_part a.now b.now }
+{
+    match (a, b) {
+        (PartKind::Var, PartKind::Var) => true,
+        (PartKind::Var, PartKind::Typed(h)) => *h == ANY_HANDLE,
+        (PartKind::Declared, PartKind::Declared) => true,
+        (PartKind::Constant(x), PartKind::Constant(y)) => base::values::same(x, y),
+        (PartKind::Imported(j, m, x), PartKind::Imported(k, n, y)) => (*j == *k) & same(m, n) & ((*x & *y) | (!*x & !*y)),
+        (PartKind::Typed(h), PartKind::Var) => *h == ANY_HANDLE,
+        (PartKind::Typed(h), PartKind::Typed(k)) => *h == *k,
+        _ => false,
+    }
+}
+
+/// `g` made `k` by a change closing at version `w` (`pr.rebind_at`, #2876): with the same partition kind,
+/// its newest partition takes `k`'s kind and the cell `k`'s value; else that partition closes at `w` and a
+/// new one opens at `w + 1`. Whether it opened one (`pr.kind_moves`).
+pub fn rebind_at(g: &mut Global, w: u64, k: BindingKind) -> bool
+    requires { w + 1 < 2 ^ 64 }
+    ensures { g.new ≡ pr.rebind_at w k g.old }
+    ensures { result ≡ pr.kind_moves k g.old }
 {
     let (q, c) = split(k);
-    g.part = Partition { live: Range { first: 0, last: None }, kind: q };
-    g.older = Vec::new();
+    let moved = !same_part(&g.part.kind, &q);
+    if moved {
+        let closed = Partition { live: Range { first: g.part.live.first, last: Some(w) }, kind: g.part.kind.clone() };
+        g.older.insert(0, closed);
+        g.part = Partition { live: Range { first: w + 1, last: None }, kind: q };
+    } else {
+        g.part.kind = q;
+    }
     g.cell = c;
+    moved
+}
+
+/// The binding named `n` made `k` by a change closing at version `w` (`pr.global_at`): one partition, from
+/// `w + 1` on.
+pub fn global_at(w: u64, n: Vec<u8>, k: BindingKind) -> Global
+    requires { w + 1 < 2 ^ 64 }
+    ensures { result ≡ pr.global_at w n k }
+{
+    let (q, c) = split(k);
+    Global { name: n, part: Partition { live: Range { first: w + 1, last: None }, kind: q }, older: Vec::new(), cell: c }
 }
 
 /// What a read of `g` gives (`pr.kind_of`): its newest partition's kind, with the cell.
@@ -380,7 +419,7 @@ pub struct Store {
     pub modules: Vec<UserModule>,
     /// The type store, the declarations and the method table (#654).
     pub defs: Defs,
-    /// The store's version (#2873): world age, one more for each definition, by `store::append` alone.
+    /// The store's version (#2873): world age, one more for each definition, by `store::append` and `store::bump`.
     pub version: u64,
     /// The images sealed so far (#3426), in the order they were sealed: Base's first, but while Base's own
     /// source runs, when there are none.
@@ -1008,49 +1047,41 @@ pub fn copy(bytes: &[u8]) -> Vec<u8>
     out
 }
 
-/// `n = v` at the top (`pr.assign`).
-pub fn assign(globals: &mut Vec<Global>, n: &[u8], v: Value)
-    ensures { globals.new ≡ pr.assign n.now v globals.old }
-{
-    let mut k: usize = 0;
-    while k < globals.len() {
-        if same(&globals[k].name, n) {
-            rebind(&mut globals[k], BindingKind::Assigned(v));
-            return;
-        }
-        k += 1;
-    }
-    globals.push(global_of(copy(n), BindingKind::Assigned(v)));
-}
-
-/// `n` bound as a constant to `v`, a function or any value (`pr.define_const`, #654, #1867).
-pub fn define_const(globals: &mut Vec<Global>, n: &[u8], v: Value)
-    ensures { globals.new ≡ pr.define_const n.now v globals.old }
-{
-    let mut k: usize = 0;
-    while k < globals.len() {
-        if same(&globals[k].name, n) {
-            rebind(&mut globals[k], BindingKind::Constant(v));
-            return;
-        }
-        k += 1;
-    }
-    globals.push(global_of(copy(n), BindingKind::Constant(v)));
-}
-
-/// `n`'s binding made `k` (`pr.set_kind`, #2351), in its place if it was bound.
-pub fn set_kind(globals: &mut Vec<Global>, n: &[u8], k: BindingKind)
-    ensures { globals.new ≡ pr.set_kind n.now k globals.old }
+/// `n`'s binding made `k` by a change closing at version `w` (`pr.set_kind`, #2351, #2876), in its place if
+/// it was bound. Whether its newest partition changed (`pr.moves`): the caller advances the version then.
+pub fn set_kind(globals: &mut Vec<Global>, w: u64, n: &[u8], k: BindingKind) -> bool
+    requires { w + 1 < 2 ^ 64 }
+    ensures { globals.new ≡ pr.set_kind w n.now k globals.old }
+    ensures { result ≡ pr.moves n.now k globals.old }
 {
     let mut i: usize = 0;
     while i < globals.len() {
         if same(&globals[i].name, n) {
-            rebind(&mut globals[i], k);
-            return;
+            return rebind_at(&mut globals[i], w, k);
         }
         i += 1;
     }
-    globals.push(global_of(copy(n), k));
+    globals.push(global_at(w, copy(n), k));
+    true
+}
+
+/// `n = v` at the top (`pr.assign`): `set_kind` of an assigned global.
+pub fn assign(globals: &mut Vec<Global>, w: u64, n: &[u8], v: Value) -> bool
+    requires { w + 1 < 2 ^ 64 }
+    ensures { globals.new ≡ pr.assign w n.now v globals.old }
+    ensures { result ≡ pr.moves n.now (pr.assigned v) globals.old }
+{
+    set_kind(globals, w, n, BindingKind::Assigned(v))
+}
+
+/// `n` bound as a constant to `v`, a function or any value (`pr.define_const`, #654, #1867): `set_kind` of a
+/// constant.
+pub fn define_const(globals: &mut Vec<Global>, w: u64, n: &[u8], v: Value) -> bool
+    requires { w + 1 < 2 ^ 64 }
+    ensures { globals.new ≡ pr.define_const w n.now v globals.old }
+    ensures { result ≡ pr.moves n.now (pr.constant v) globals.old }
+{
+    set_kind(globals, w, n, BindingKind::Constant(v))
 }
 
 /// What `Core.declare_global(Main, :n, s)` makes of `n`'s binding, if it changes it (`pr.declared_kind`,
@@ -1070,12 +1101,16 @@ pub fn declared_kind(s: bool, k: &Option<BindingKind>) -> Option<BindingKind>
     }
 }
 
-/// `Core.declare_global(Main, :n, s)` on Main's globals (`pr.declare`, #2525).
-pub fn declare(globals: &mut Vec<Global>, n: &[u8], s: bool)
-    ensures { globals.new ≡ pr.declare n.now s globals.old }
+/// `Core.declare_global(Main, :n, s)` on Main's globals (`pr.declare`, #2525), by a change closing at
+/// version `w`. Whether a newest partition changed (`pr.declare_moves`).
+pub fn declare(globals: &mut Vec<Global>, w: u64, n: &[u8], s: bool) -> bool
+    requires { w + 1 < 2 ^ 64 }
+    ensures { globals.new ≡ pr.declare w n.now s globals.old }
+    ensures { result ≡ pr.declare_moves n.now s globals.old }
 {
-    if let Some(k) = declared_kind(s, &find(globals, n)) {
-        set_kind(globals, n, k);
+    match declared_kind(s, &find(globals, n)) {
+        Some(k) => set_kind(globals, w, n, k),
+        None => false,
     }
 }
 
@@ -1221,8 +1256,10 @@ pub fn new_module(p: &mut Process, n: &[u8], par: u32, bare: bool) -> Option<u32
 pub fn module_assign(p: &mut Process, k: u32, n: &[u8], v: Value)
     ensures { p.new ≡ pr.module_assign k n.now v p.old }
 {
+    let w = store::stamp(p);
     if k == 0 {
-        assign(&mut p.store.globals, n, v);
+        let moved = assign(&mut p.store.globals, w, n, v);
+        store::bump(p, moved);
         return;
     }
     if k < 3 {
@@ -1230,7 +1267,8 @@ pub fn module_assign(p: &mut Process, k: u32, n: &[u8], v: Value)
     }
     let j = (k - 3) as usize;
     if j < p.store.modules.len() {
-        assign(&mut p.store.modules[j].globals, n, v);
+        let moved = assign(&mut p.store.modules[j].globals, w, n, v);
+        store::bump(p, moved);
     }
 }
 
@@ -1239,8 +1277,10 @@ pub fn module_assign(p: &mut Process, k: u32, n: &[u8], v: Value)
 pub fn module_declare(p: &mut Process, k: u32, n: &[u8], s: bool)
     ensures { p.new ≡ pr.module_declare k n.now s p.old }
 {
+    let w = store::stamp(p);
     if k == 0 {
-        declare(&mut p.store.globals, n, s);
+        let moved = declare(&mut p.store.globals, w, n, s);
+        store::bump(p, moved);
         return;
     }
     if k < 3 {
@@ -1248,7 +1288,8 @@ pub fn module_declare(p: &mut Process, k: u32, n: &[u8], s: bool)
     }
     let j = (k - 3) as usize;
     if j < p.store.modules.len() {
-        declare(&mut p.store.modules[j].globals, n, s);
+        let moved = declare(&mut p.store.modules[j].globals, w, n, s);
+        store::bump(p, moved);
     }
 }
 
@@ -1298,18 +1339,22 @@ pub fn cur_count(p: &Process) -> usize
 pub fn module_define_const(p: &mut Process, k: u32, n: &[u8], v: Value)
     ensures { p.new ≡ pr.module_define_const k n.now v p.old }
 {
+    let w = store::stamp(p);
     if k == 1 {
-        define_const(&mut p.store.base_globals, n, v);
+        let moved = define_const(&mut p.store.base_globals, w, n, v);
+        store::bump(p, moved);
         return;
     }
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < p.store.modules.len() {
-            define_const(&mut p.store.modules[j].globals, n, v);
+            let moved = define_const(&mut p.store.modules[j].globals, w, n, v);
+            store::bump(p, moved);
             return;
         }
     }
-    define_const(&mut p.store.globals, n, v);
+    let moved = define_const(&mut p.store.globals, w, n, v);
+    store::bump(p, moved);
 }
 
 /// `n` bound as a constant to `v` in the current module (`pr.cur_define_const`, #2353).
@@ -1325,18 +1370,22 @@ pub fn cur_define_const(p: &mut Process, n: &[u8], v: Value)
 pub fn module_set_kind(p: &mut Process, i: u32, n: &[u8], k: BindingKind)
     ensures { p.new ≡ pr.module_set_kind i n.now k p.old }
 {
+    let w = store::stamp(p);
     if i == 1 {
-        set_kind(&mut p.store.base_globals, n, k);
+        let moved = set_kind(&mut p.store.base_globals, w, n, k);
+        store::bump(p, moved);
         return;
     }
     if i >= 3 {
         let j = (i - 3) as usize;
         if j < p.store.modules.len() {
-            set_kind(&mut p.store.modules[j].globals, n, k);
+            let moved = set_kind(&mut p.store.modules[j].globals, w, n, k);
+            store::bump(p, moved);
             return;
         }
     }
-    set_kind(&mut p.store.globals, n, k);
+    let moved = set_kind(&mut p.store.globals, w, n, k);
+    store::bump(p, moved);
 }
 
 /// The current module's binding of `n` made `k` (`pr.cur_set_kind`, #2354).
