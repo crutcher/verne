@@ -178,7 +178,9 @@ with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or
    On a pass, `merge_queue.ts coverage NAME` commits the pass's coverage map of Julia's tests
    (`docs/design/julia-tests-coverage.json`, from the presubmit's `julia_tests.ts check --all`) onto
    the batch, a commit that changes that file alone, and prints the head to land (#3236).
-4. **Land**: `merge_queue.ts land HEAD PR=SHA,...`, in tested order. A PR's top commit alone is enough: `land` fills in its lower commits and the batch's fixups on them, says so, and stops when a list given in full differs (#2427). Each PR's branch is rebuilt from
+4. **Land**: `merge_queue.ts land HEAD PR=SHA,...`, in tested order, from the worktree where
+   `range --record` assembled the batch (2026-12-28): the recorded picks live in that worktree's
+   `build/merge_queue/`, and `land` fills in and checks each PR's commits from them. A PR's top commit alone is enough: `land` fills in its lower commits and the batch's fixups on them, says so, and stops when a list given in full differs (#2427). Each PR's branch is rebuilt from
    exactly the tested commits, and it ends only when `main`'s tree equals the tested head.
 5. **Chase** each PR until GitHub shows it merged, and comment on #39 with the batch.
 
