@@ -124,6 +124,13 @@ only the steps that failed.
 
 ## Sharing the machine and the repository
 
+- **Address other agents by role, never by id.** The live agents are in one map,
+  `scratch/agents.tsv` in the main checkout (`role<TAB>id`; roles `coordinator`, `lane-1`, `lane-2`,
+  `T1`–`T4`, `tool-1`). Resolve the role in the same turn as each message
+  (`awk -F'\t' '$1=="ROLE"{print $2}' scratch/agents.tsv`); a role marked `-` has no live agent, so
+  message the coordinator. Don't keep ids in briefs, messages or memory: a message to a finished
+  agent wakes it into a worktree that may now be someone else's ([META_CYCLE.md](docs/META_CYCLE.md),
+  "Concurrency").
 - **Stay in your worktree.** Never build in, edit or check out another one. Before switching branches,
   run `git status` and `git reflog -3` to check the worktree is still yours.
 - **Never `git stash`:** the stash is shared by every worktree, so a `pop` can apply another agent's
