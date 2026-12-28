@@ -21,7 +21,7 @@ Outside the draws, seven more calls have a theorem, and `fill!(A, x)`.
 
 - **Only the first, the fourth and the fifth line are blind tests.** For the other two the rule was committed before the draw was made, but the scripts that write proofs were then developed on what had been drawn.
 - **Loops go through one induction**, [Fold.antt](src/Fold.antt), and a script finds what is alive at the start of a turn. It proves `findmin`, too, for which an earlier version needed 241 lines by hand. What it knows is a small grammar: a sum, a winner with its index, and a search that stops early.
-- **0 of 3: no loop body that was held out has a proof.** Of the ten loop bodies in the three draws of loops, the ones in `issorted`, `gcd` and `isascii` were held out when the new proofs were written. The script that looks for what stays the same from turn to turn doesn't understand them, and it didn't before, either. [Below](#three-loop-bodies-that-are-left) is why.
+- **0 of 3: no loop body that was held out here has a proof by these scripts.** Of the ten loop bodies in the three draws of loops, the ones in `issorted`, `gcd` and `isascii` were held out when the new proofs were written. The script that looks for what stays the same from turn to turn doesn't understand them, and it didn't before, either. [Below](#three-loop-bodies-that-are-left) is why. Later scripts, in [learned-loops](../learned-loops), prove `issorted`.
 - **`prod`, `reduce(+, A)` and `mapreduce(identity, +, A)` have their answer [below length 16](#the-switch-at-length-16) only,** and `extrema` and `lcm` have none. The theorem behind `sum` may serve some of them, but nobody has written that down.
 - **`zero(A)` has two limits:** its theorem is for length at least one, and for at most 2^63 / 9 words, about 10^18. In both other cases the definition does something that Julia doesn't. [Below](#two-limits-of-zero) is what.
 - **Empty vectors:** the definition gives each empty array a storage of its own, where Julia has one for each element type (crutcher/verne#3238). [Below](#empty-vectors) is what it means for each statement.
@@ -220,6 +220,8 @@ The 29 calls in the three draws of loops have ten loop bodies between them, coun
 
 **It isn't a blind test, and it couldn't have come out otherwise.** The three had failed in the blind draws above, and the part of the script that looks for what stays the same, [synth.jl](folds/synth.jl), hasn't changed since. It stops at all three before a proof is tried. So the number says that the new theorems need somebody, or something, that finds the state of a new loop. `frozen-loops/run.sh` prints for which loops it isn't found.
 
+**`issorted(A)` has a proof since then,** by the scripts of [learned-loops](../learned-loops), which were trained on it. Of 31 other loop bodies that those had never seen, they prove 2. `gcd` and `isascii` still have none.
+
 ### The switch at length 16
 
 `_mapreduce` in `base/reduce.jl` uses one loop below length 16, and another algorithm from 16 on. Eight of the functions in the three draws of loops go through it.
@@ -336,8 +338,8 @@ Nothing that a script writes is trusted: a wrong guess is refused by AnTT. The l
 
 ## Next
 
-1. **A script that finds the state of a new loop.** That's where all three held-out loops stop. `issorted` is the next one to try: a pair that was read ahead, first its position against the last word read, then the rest.
+1. **A script that finds the state of a new loop.** [learned-loops](../learned-loops) does it for loops that only read or write into the caller's vector, and knows few layouts: 2 of 31. `gcd` needs a loop that can throw, and `isascii` one in overlapping parts.
 2. **More reductions in blocks:** `prod`, `reduce(+, A)`, and `maximum`, and `sum(abs2, A)` of floats, where a product and a sum can be rounded together.
 3. **What the blind test missed for little:** an answer that is the vector itself (`values`, `real`), and a script that takes the ending on an empty vector from a run instead of guessing it. The script for loops does that already. Then freeze the scripts again, draw again, and count.
-4. **A loop that writes a new vector,** such as `A * i` and `copy(A)`. `zero` has the new storage, and `Fold.walk` the induction.
+4. **A script for loops that write a new vector,** such as `A * i`. [new-arrays](../new-arrays) has the induction, with proofs by hand for six calls, among them `copy(A)` and `reverse(A)`.
 5. **A vector that starts inside its storage**, or has spare room. `popat!` and `sizehint!` need it.
