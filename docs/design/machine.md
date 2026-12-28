@@ -42,6 +42,9 @@ version it runs in, a world in Julia's words. A run's first frame is at the stor
 (`entry`), a callee's frame at its caller's (`entry_frame`), `latestworld` moves the running frame to the
 newest, and a catch moves it back to its handler's. Dispatch reads it (`frame_at`). A pop gives the caller
 its frame back, and so its version: a `Suspended` keeps no world of its own.
+The tree evaluator's `State` holds the same handle, `at`, which a call reads as the machine's frame's
+(#2878, layer b); it defines nothing, so it stays at the start's version. Lowering's `reval` takes its
+own in #2878's layer c.
 
 ## A move
 
