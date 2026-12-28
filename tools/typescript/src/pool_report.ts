@@ -28,7 +28,7 @@
  * **Spend by source** (#3412 (d), #3448) splits each agent run's context by where it came from: the
  * brief, later messages (the coordinator's, task notifications), each class of tool result (a Bash
  * call by its class, `layer_check` and `quiet` among them; other tools by name), compaction summaries,
- * and the model's own output (its text, its tool calls' inputs, and its thinking where the transcript
+ * and the model's own output (its text, its tool calls' inputs by `inputClassOf`, and its thinking where the transcript
  * keeps the text). A piece's weight is its estimated tokens (4 characters a token) times the model
  * calls that read it: every call after it until the next compaction, as each call re-reads its whole
  * context, and the model's output also by the call that wrote it. Thinking may be dropped from later
@@ -144,6 +144,25 @@ export function classOf(command: string): string {
   return "other";
 }
 
+/**
+ * What a tool call's input carries (#3448): for Bash, an edit (a python, perl or bun script, or `sed -i`),
+ * a file written by heredoc, a commit message, issue or PR text sent with `gh`, or a plain command; for
+ * Write, Edit and SendMessage, the tool; for MCP tools, `mcp`; else `other`. Edits made by script carry
+ * both the old text and the new, so they weigh with the edits.
+ */
+export function inputClassOf(tool: string, input: Record<string, unknown>): string {
+  if (["Write", "Edit", "SendMessage", "Agent"].includes(tool)) return tool;
+  if (tool.startsWith("mcp__")) return "mcp";
+  if (tool !== "Bash") return "other";
+  const c = String(input.command ?? "");
+  if (/git commit\b/.test(c) && /<<|-m |-F /.test(c)) return "commit message";
+  if (/\bgh (issue|pr|api)\b/.test(c) && /<<|--body|-f body|-F /.test(c)) return "gh text";
+  if (/python3?\s+(-I\s+)?-\s*<<|python3? (-I )?-c |bun -e |node -e |perl -0?p?i/.test(c)) return "edit script";
+  if (/(^|[\s;&|])(cat|tee)\b[^\n]*<<|>\s*\S+\s*<<\s*['"]?\w+/.test(c)) return "heredoc write";
+  if (/\bsed -i\b/.test(c)) return "sed -i";
+  return "command";
+}
+
 /** A command's program, for the sources of class `other`: its first word after any `cd DIR &&` and
  *  variable assignments; a script run by bun, python or bash by its file's name. */
 export function programOf(command: string): string {
@@ -254,7 +273,7 @@ export class Reader {
     if (o.type === "assistant" && Array.isArray(content)) {
       for (const x of content) {
         if (x?.type === "text" && x.text) this.pieces.push({ t, source: "output: text", size: estimate(x.text) });
-        else if (x?.type === "tool_use" && !this.toolIds.has(x.id)) this.pieces.push({ t, source: "output: tool input", size: estimate(JSON.stringify(x.input ?? {})) });
+        else if (x?.type === "tool_use" && !this.toolIds.has(x.id)) this.pieces.push({ t, source: `output: tool input (${inputClassOf(x.name ?? "", x.input ?? {})})`, size: estimate(JSON.stringify(x.input ?? {})) });
         else if (x?.type === "thinking" && x.thinking) this.pieces.push({ t, source: "output: thinking", size: estimate(x.thinking) });
       }
     }
