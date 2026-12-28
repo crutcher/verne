@@ -113,7 +113,7 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
 - **Unit tests:** in [`syntax_matchers`](matchers) (`src/tests.rt`, `parses_*`). This crate has no
   `rattle_test` of its own.
 - **Mutants** (#1710): recorded a file at a time in `tests/mutants/syntax/FILE.txt`
-  (`tools/python/mutants.py syntax --coverage`), the build's proofs and every test under this directory
+  (`bun tools/typescript/src/mutants.ts syntax --coverage`), the build's proofs and every test under this directory
   (`syntax_matchers`' included) against each. Recorded so far: `lib.rt` and `tree.rt` (no mutants),
   `messages.rt`, `shape.rt`, `align.rt`, `stream.rt` and `escapes.rt` (all killed), `literal.rt` (160 of
   163; the 3 are equivalent: two hex bounds that let in only `g` or `G`, whose value there is the 16 of

@@ -146,7 +146,7 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 ## How it is checked
 
-- **Mutants:** `tools/python/mutants.py ast --all` (#1484): 396 of 401 killed, by the proofs (each
+- **Mutants:** `bun tools/typescript/src/mutants.ts ast --all` (#1484): 396 of 401 killed, by the proofs (each
   function is proved equal to its spec) and the tests. The 5 that survive still prove `result ≡ spec`, so
   each computes the same function; `tests/mutants/ast.txt` gives the reasons (a `% 257` of a value
   below 256, bounds whose arms agree at equality, and `/ 513` for `/ 512` where the two differ only on

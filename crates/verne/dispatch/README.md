@@ -84,7 +84,7 @@ dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` surv
   `q(1.0)` none); `r(x::Int64)` beside `r(x::T) where T<:Integer`, in both orders of definition;
   `v(x::T, y::T) where T` beside `v(x::Int64, y)`; and a give-up where Julia finds no method. Each case
   is as Julia 1.14.0-rc1 answers it, or a give-up, which the test names.
-- **Mutants:** `tools/python/mutants.py dispatch --all` (#1484): 50 of 50 killed. Each function is
+- **Mutants:** `bun tools/typescript/src/mutants.ts dispatch --all` (#1484): 50 of 50 killed. Each function is
   proved equal to its spec, so a mutant that changes what it returns fails its proof; the rest fail
   the tests. `tests/mutants/dispatch.txt` is empty of survivors and puts the crate in presubmit's
   sample.

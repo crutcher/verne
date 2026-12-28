@@ -104,7 +104,7 @@ the machine in it (#121). Anything else that isn't a report is refused, never re
   that it can't read, and with output that it can't write. It checks only bounds on times that hold on a busy machine
   too.
 - **Mutation runs:** the tests or the proofs refuse every one of the 240 mutants of `stats`, `session`, `report` and
-  `program` that `tools/python/mutants.py` makes and that compile. Of the 22 of `host`, they refuse
+  `program` that `bun tools/typescript/src/mutants.ts` makes and that compile. Of the 22 of `host`, they refuse
   20. The other two are about a `write` that takes nothing or one byte, which the test can't bring about.
 - **Not proved:** `report` and `program` are proved only to end and never panic; what they write is tested. `host` is tested, and read by eye
   ([ADR 0002](../../../adr/0002-prove-to-a-proxy-at-the-boundary/0003-bench-clock.md)). Nothing shows that the

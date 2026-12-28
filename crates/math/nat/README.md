@@ -119,7 +119,7 @@ one: `bun tools/typescript/src/lemmas.ts`.
 ## How it is checked
 
 - **Proofs:** every contract is proved, and the build checks each one.
-- **Mutation testing:** `tools/python/mutants.py nat --all`; the survivors that mean the same as the original
+- **Mutation testing:** `bun tools/typescript/src/mutants.ts nat --all`; the survivors that mean the same as the original
   are listed, with why, in `tests/mutants/nat.txt`.
 - **Against a reference:** the differential test's driver, [`tests/drivers/nat`](../../../tests/drivers/nat),
   compares each operation with a reference implementation on naturals biased to limb edges.
