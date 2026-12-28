@@ -76,3 +76,24 @@ test("start: where the exporter's interpreter and Julia differ, a second Julia d
   expect(call.err).toContain("not judged: the toy answers 1, and rc1 answers 2");
   expect(existsSync(join(work, "definition/src/HiddenImage.antt"))).toBe(false);
 });
+
+/** A script as the yardstick sees it: lowered statement by statement in one process, and run from there in another. */
+function lowered(file: string, docs = false) {
+  const stem = join(mkdtempSync(join(work, "lowered-")), file.split("/").pop()!.replace(/\.\w+$/, "")), wrapped = stem + ".jl";
+  const first = julia(join(work, "yardstick/lower.jl"), ...(docs ? ["--docs"] : []), file, stem + ".jls");
+  writeFileSync(wrapped, readFileSync(join(work, "yardstick/wrapped.jl"), "utf8").replaceAll("@DOCS@", String(docs)).replaceAll("@PATH@", JSON.stringify(stem + ".jls")));
+  return { first, wrapped, second: ["-e", "include(ARGS[1]); include(ARGS[2]); t001()", exporter, wrapped] };
+}
+/** Julia on the script itself. The name is the one that lower.jl gives it, since a warning says where it comes from. */
+const direct = (file: string) => ["-e", 'include_string(Main, read(ARGS[1], String), "program.jl")', file];
+function same(name: string) {
+  const { first, second } = lowered(at(name)), plain = julia(...direct(at(name)));
+  expect(plain.code).toBe(0);
+  expect(first.err).not.toContain("CANT ");
+  expect(julia(...second)).toEqual(plain);
+  return plain;
+}
+
+test("name: the first function without a name is #1", () => {
+  expect(same("one").out).toBe("#1\n");
+});

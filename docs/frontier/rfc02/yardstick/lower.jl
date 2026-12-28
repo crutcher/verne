@@ -64,7 +64,7 @@ docs = ARGS[1] == "--docs"
 text = read(ARGS[end-1], String)
 sources = docs ? split(text, "\n\x01\n"; keepempty = false) : [text]
 prefix = Expr[]
-inputs = map(sources) do s
+function yardstick_input(s)
     steps = Any[]
     xs = Meta.parseall(s; filename = docs ? "REPL" : "program.jl").args
     docs || append!(prefix, ScriptSetup.take!(xs, dirname(abspath(ARGS[end-1]))))
@@ -87,6 +87,7 @@ inputs = map(sources) do s
     end
     (endswith(rstrip(s), ';'), steps)
 end
+inputs = map(yardstick_input, sources)
 foreach(((_, steps),) -> foreach(((kind, x),) -> kind === :cant && println(stderr, "\nCANT ", x), steps), inputs)
 open(ARGS[end], "w") do io
     isempty(prefix) || serialize(io, (:setup, prefix))
