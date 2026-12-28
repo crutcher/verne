@@ -304,6 +304,7 @@ export function regenerateBuiltins(run: Runner, cwd: string, c: string, committe
 
 const GENERATED_GEN = "tools/typescript/src/generated.ts";
 const MARK = ": merge: generated";
+const GENERATED_KEYS = "tools/generated_keys.tsv";
 
 /** Of `files`, those the checkout's `.gitattributes` gives `merge=generated` (#3390): never merged by lines. */
 export function generatedOf(run: Runner, cwd: string, files: string[]): string[] {
@@ -331,6 +332,13 @@ export function regenerateGenerated(run: Runner, cwd: string, c: string, committ
   // A file still unmerged in the middle of a pick is listed once for each stage.
   const changed = [...new Set(git(run, cwd, "diff", "--name-only").split("\n").filter(Boolean))];
   if (changed.length === 0) return { ok: true, notes: [] };
+  // Only the generated outputs and the keys file go into the picked commit: any other change in the batch
+  // worktree (a stray edit, a generator writing outside its outputs) would land inside a PR's commit.
+  const outputs = new Set([...generatedOf(run, cwd, changed), GENERATED_KEYS]);
+  const stray = changed.filter(f => !outputs.has(f));
+  if (stray.length > 0) {
+    return { ok: false, notes: [`generated files: other files changed in the worktree, not staged: ${stray.join(", ")}; clean them and rerun the pick`] };
+  }
   git(run, cwd, "add", "--", ...changed);
   if (committed) git(run, cwd, "-c", "core.editor=true", "commit", "-q", "--amend", "--no-edit");
   return { ok: true, notes: [`generated files: regenerated ${changed.length} from the merged inputs (${changed.join(", ")})`] };

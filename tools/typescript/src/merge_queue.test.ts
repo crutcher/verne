@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, earlyCloses, messageCloses, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, generatedOf, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, earlyCloses, messageCloses, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, generatedOf, regenerateGenerated, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -492,6 +492,38 @@ test("a generated file both layers changed keeps one side, and its generator rer
   expect(readFileSync(join(work, "gen.out"), "utf8")).toBe("a\nb\nc\ncount 3\n");
   expect(r.notes.join("\n")).toContain("generated files: regenerated 1");
   expect(git(run, work, "status", "--porcelain")).toBe("");
+});
+
+test("a pick's regeneration stages only generated outputs, and stops on any other change (#3417)", () => {
+  const { work, commit } = fixture();
+  const put = (f: string, t: string) => { mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), t); };
+  put("tools/typescript/src/generated.ts", [
+    'import { readFileSync, writeFileSync } from "node:fs";',
+    'writeFileSync("gen.out", readFileSync("in.jl", "utf8") + "gen\\n");',
+  ].join("\n") + "\n");
+  put(".gitattributes", "gen.out merge=generated\n");
+  put("in.jl", "a\n");
+  put("gen.out", "a\ngen\n");
+  put("other.txt", "x\n");
+  git(run, work, "add", ".");
+  git(run, work, "commit", "-q", "-m", "prelude");
+  put("in.jl", "a\nb\n");
+  git(run, work, "add", "in.jl");
+  const c = commit("gen.out", "stale\n", "adds b, with a stale output");
+  // The generator's output alone: staged and amended into the commit.
+  expect(regenerateGenerated(run, work, c, true).ok).toBe(true);
+  expect(git(run, work, "show", "HEAD:gen.out")).toBe("a\nb\ngen");
+  expect(git(run, work, "status", "--porcelain")).toBe("");
+  // A stray edit beside it: nothing is staged, and the pick stops with the file named.
+  put("in.jl", "a\nb\nc\n");
+  git(run, work, "add", "in.jl");
+  const d = commit("gen.out", "stale\n", "adds c");
+  put("other.txt", "stray\n");
+  const r = regenerateGenerated(run, work, d, true);
+  expect(r.ok).toBe(false);
+  expect(r.notes.join("\n")).toContain("other.txt");
+  expect(git(run, work, "show", "HEAD:gen.out")).toBe("stale");
+  expect(git(run, work, "show", "HEAD:other.txt")).toBe("x");
 });
 
 test("the tool refuses a shell in another checkout than its own (B58)", () => {
