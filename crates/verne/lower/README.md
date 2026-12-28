@@ -196,9 +196,12 @@ name typed twice in one block, even with the same type, is 1.14's ``multiple typ
 `x` `` (`multi_type`). Each assignment to a typed local is `typed_set`: the value, then the type,
 read again, then `Core.typeassert(Base.convert(T, v), T)` into the slot, and the assignment's value is
 the value assigned, unconverted. (1.14 skips `convert` when `v isa T`, which changes nothing.) The
-declaration itself is `void`: a type no assignment reaches isn't read. What isn't supported yet
-(`r_bad`): a type other than names, Core's names and curlies over them (`texpr_of`); a type that reads a
-local where it is assigned (`reads_globals`), as each assignment would read the local; and a typed
+declaration itself is `void`. A type no assignment reaches isn't read. At a write, `write` stops at
+the frame that declared the variable. From there `texpr_res` reads each name as an expression
+(#3350). In `local y::T`, a static parameter keeps its index. A type that reads an
+ordinary local is still unsupported. Hiding `T` in a nested block leaves the conversion alone.
+Unsupported forms (`r_bad`) include a type other than names, Core's names and curlies over them
+(`texpr_of`), a shortened Core path whose root might be hidden, and a typed
 local that takes a value other than by `=`: a `for`'s element, a `let`'s own variable, a
 destructuring, `for outer`.
 
@@ -739,7 +742,7 @@ Lowering (`Lower.antt`'s closures section): a closure that uses no capture is a 
 `Core.Function` (`closure_type`), a method on it defined with no name, its signature's first type the
 struct (`closure_method`), and a new instance where it stands (`closure_node`). Inside a method or
 another closure, its type and method are defined first (`hoist`, before the enclosing method's
-`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures, or
+`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures an ordinary variable, or
 whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
 `user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `src/closures_tests.rt` run closures and
 compare their types' names with rc1's; `tools/typescript/lib/difftest_gens/lower.ts`'s `genClosureRunProgram` makes

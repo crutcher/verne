@@ -32,20 +32,20 @@ impl Model for Bound {
     ghost Static = { sc.static };
 }
 
-/// A typed local's type (`sc.TExpr`, #2080): a global, a global of Core, a curly's head, and
+/// A typed local's type (`sc.TExpr`, #2080): a name, a global of Core, a curly's head, and
 /// applications of them.
 #[derive(Drop)]
 #[total]
 pub enum TExpr {
-    Global(Vec<u8>),
-    Core(Vec<u8>),
+    Name(Vec<u8>),
+    Core(Vec<u8>, Vec<u8>),
     Curly,
     App(Box<(TExpr, TExpr)>),
 }
 
 impl Model for TExpr {
     ghost Value = { sc.TExpr };
-    ghost Global = { sc.ty_global };
+    ghost Name = { sc.ty_name };
     ghost Core = { sc.ty_core };
     ghost Curly = { sc.ty_curly };
     ghost App = { λ pair. sc.ty_app pair.0 pair.1 };
@@ -323,24 +323,38 @@ fn copy_texpr(t: &TExpr) -> TExpr
     ensures { result ≡ t.now }
 {
     match t {
-        TExpr::Global(x) => TExpr::Global(copy(x)),
-        TExpr::Core(k) => TExpr::Core(copy(k)),
+        TExpr::Name(x) => TExpr::Name(copy(x)),
+        TExpr::Core(m, k) => TExpr::Core(copy(m), copy(k)),
         TExpr::Curly => TExpr::Curly,
         TExpr::App(p) => TExpr::App(Box::new((copy_texpr(&p.0), copy_texpr(&p.1)))),
     }
 }
 
-/// A type as the resolved tree reads it (`sc.texpr_res`).
-fn texpr_res(t: TExpr) -> Res
-    ensures { result ≡ sc.texpr_res t }
+/// A type read in the declaring scope (`sc.texpr_res`, #3350).
+fn texpr_res(env: &[Frame], t: TExpr) -> Option<Res>
+    ensures { result ≡ sc.texpr_res env.now t }
 {
     match t {
-        TExpr::Global(x) => Res::Global(x),
-        TExpr::Core(k) => Res::CoreRef(k),
-        TExpr::Curly => Res::Head(Head::Curly),
+        TExpr::Name(x) => {
+            if is_local(env, &x) { None } else { Some(read(env, x)) }
+        }
+        TExpr::Core(m, k) => {
+            if hides_global(env, &m) | is_local(env, b"Core") | is_local(env, b"Base") {
+                None
+            } else {
+                Some(Res::CoreRef(k))
+            }
+        }
+        TExpr::Curly => Some(Res::Head(Head::Curly)),
         TExpr::App(p) => {
             let (f, a) = *p;
-            Res::App(Box::new((texpr_res(f), texpr_res(a))))
+            match texpr_res(env, f) {
+                Some(g) => match texpr_res(env, a) {
+                    Some(v) => Some(Res::App(Box::new((g, v)))),
+                    None => None,
+                },
+                None => None,
+            }
         }
     }
 }
@@ -356,6 +370,19 @@ fn type_of(env: &[Frame], x: &[u8]) -> Option<Option<TExpr>>
         }
     }
     None
+}
+
+/// Whether the current frame itself holds a supported type for `x` (`sc.typed_here`).
+fn typed_here(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.typed_here env.now x.now }
+{
+    match env.split_first() {
+        Some((f, _)) => match in_types(&f.types, x) {
+            Some(Some(_)) => true,
+            _ => false,
+        },
+        None => false,
+    }
 }
 
 /// The innermost binding (`sc.lookup`); `env` innermost first.
@@ -885,9 +912,12 @@ fn texpr_of(c: &Core) -> Option<TExpr>
     ensures { result ≡ sc.texpr_of c.now }
 {
     match c {
-        Core::Ref(x) => Some(TExpr::Global(copy(x))),
-        Core::CoreRef(k) => Some(TExpr::Core(copy(k))),
-        Core::PathRef(_, p) => texpr_of(&p.0),
+        Core::Ref(x) => Some(TExpr::Name(copy(x))),
+        Core::CoreRef(k) => Some(TExpr::Core(copy(b"Core"), copy(k))),
+        Core::PathRef(m, p) => match &p.0 {
+            Core::CoreRef(k) => Some(TExpr::Core(copy(m), copy(k))),
+            other => texpr_of(other),
+        },
         Core::Head(g) => {
             if same_head(*g, Head::Curly) { Some(TExpr::Curly) } else { None }
         }
@@ -902,16 +932,11 @@ fn texpr_of(c: &Core) -> Option<TExpr>
     }
 }
 
-/// Whether a type reads only globals in frames `env` (`sc.reads_globals`).
-fn reads_globals(env: &[Frame], t: &TExpr) -> bool
-    ensures { result ≡ sc.reads_globals env.now t.now }
+/// Whether a local or static parameter hides the global (`sc.hides_global`).
+fn hides_global(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.hides_global env.now x.now }
 {
-    match t {
-        TExpr::Global(x) => !is_local(env, x),
-        TExpr::Core(_) => !(is_local(env, b"Core") | is_local(env, b"Base")),
-        TExpr::Curly => true,
-        TExpr::App(p) => reads_globals(env, &p.0) & reads_globals(env, &p.1),
-    }
+    is_local(env, x) | is_static(env, x)
 }
 
 /// A typed declaration's entry, if it is of one of the block's own locals (`sc.own_type`).
@@ -997,13 +1022,13 @@ fn with_types(bs: &[(Vec<u8>, Bound)], body: &Core, st: State) -> (Vec<(Vec<u8>,
 
 /// An assignment to typed local `k` (`sc.typed_set`): the value and the type bound, `convert`ed and
 /// `typeassert`ed into the slot; its value the value assigned.
-fn typed_set(k: usize, t: TExpr, v: Res) -> Res
+fn typed_set(k: usize, t: Res, v: Res) -> Res
     ensures { result ≡ sc.typed_set k t v }
 {
     let conv = call2(Res::Top(b"convert".to_vec()), Res::SsaRef(b"#type".to_vec()), Res::SsaRef(b"#val".to_vec()));
     let asserted = call2(Res::CoreRef(b"typeassert".to_vec()), conv, Res::SsaRef(b"#type".to_vec()));
     let body = Res::Seq(Box::new((Res::SetSlot(k, Box::new(asserted)), Res::SsaRef(b"#val".to_vec()))));
-    let inner = Res::SsaLet(b"#type".to_vec(), Box::new((texpr_res(t), body)));
+    let inner = Res::SsaLet(b"#type".to_vec(), Box::new((t, body)));
     Res::SsaLet(b"#val".to_vec(), Box::new((v, inner)))
 }
 
@@ -1022,21 +1047,26 @@ fn typed_slot(env: &[Frame], ty: Option<Option<TExpr>>, k: usize, v: Res) -> Res
 {
     match ty {
         None => Res::SetSlot(k, Box::new(v)),
-        Some(Some(t)) => {
-            if reads_globals(env, &t) { typed_set(k, t, v) } else { Res::Bad }
-        }
+        Some(Some(t)) => match texpr_res(env, t) {
+            Some(r) => typed_set(k, r, v),
+            None => Res::Bad,
+        },
         Some(None) => Res::Bad,
     }
 }
 
-/// A name assigned (`sc.write`): a typed local's value converted (#2080).
+/// A name assigned (`sc.write`). Only the declaring frame and its parents can bind names in the type.
 fn write(env: &[Frame], x: Vec<u8>, v: Res) -> Res
     ensures { result ≡ sc.write env.now x v }
 {
-    match lookup(env, &x) {
-        Some(Bound::Local(k)) => typed_slot(env, type_of(env, &x), k, v),
-        Some(Bound::Static(_)) => Res::Bad,
-        _ => Res::SetGlobal(x, Box::new(v)),
+    match env.split_first() {
+        None => Res::SetGlobal(x, Box::new(v)),
+        Some((f, rest)) => match in_frame(&f.binds, &x) {
+            Some(Bound::Local(k)) => typed_slot(env, in_types(&f.types, &x), k, v),
+            Some(Bound::Static(_)) => Res::Bad,
+            Some(_) => Res::SetGlobal(x, Box::new(v)),
+            None => write(rest, x, v),
+        },
     }
 }
 
@@ -1598,10 +1628,7 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         // refused; a global's, in a method, is 1.14's error; else `T`'s value bound to `#gtype`.
         Core::TypedDecl(x, t) => {
             if is_local(env, &x) {
-                match type_of(env, &x) {
-                    Some(Some(_)) => (Res::Void, st),
-                    _ => (Res::Bad, st),
-                }
+                if typed_here(env, &x) { (Res::Void, st) } else { (Res::Bad, st) }
             } else if in_method(env) {
                 let mut st1 = st;
                 fail(&mut st1, Error::GlobalTypeFn);
@@ -1638,7 +1665,6 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 }
                 // A local function (#1578), or a keyword method's body (#1851), named by its mark: its closure,
                 // which `f` takes.
-                // A local function (#1578): its closure, which `f` takes.
                 let (ps, body) = *p;
                 let mut ds: Vec<Vec<u8>> = Vec::new();
                 gdecls(&body, &mut ds);

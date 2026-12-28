@@ -196,12 +196,13 @@ rsize other = 1
 
 -- ---- Frames
 
--- A typed local's type (#2080), as it is read at each assignment: a global, a global of Core, a curly's
+-- A typed local's type (#2080), as it is read at each assignment: a name, a global of Core, a curly's
 -- head, and applications of them (`Union{Nothing, Int}` is the curly head applied to `Union`, `Nothing`
 -- and `Int`).
 pub data TExpr : Type 0 where
-  ty_global : List ℕ → TExpr
-  ty_core : List ℕ → TExpr
+  ty_name : List ℕ → TExpr
+  -- A shortened path keeps its original module name until the binding is known.
+  ty_core : List ℕ → List ℕ → TExpr
   ty_curly : TExpr
   ty_app : TExpr → TExpr → TExpr
 
@@ -209,13 +210,6 @@ pub data TExpr : Type 0 where
 abbrev pub tsize : TExpr → ℕ
 tsize (ty_app f a) = tsize f + tsize a + 1
 tsize other = 1
-
--- A type as the resolved tree reads it.
-abbrev pub texpr_res : TExpr → Res
-texpr_res (ty_global x) = global x
-texpr_res (ty_core k) = r_core k
-texpr_res ty_curly = r_head Curly
-texpr_res (ty_app f a) = r_app (texpr_res f) (texpr_res a)
 
 -- A block's frame: whether it is the top scope, its bindings, and its typed locals (#2080), each a name and
 -- its type as it is declared (`texpr_of`; none: a type that isn't supported, so neither is an
@@ -423,8 +417,9 @@ is_static env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ fals
 -- A local's type as it is declared (none: not supported): names, Core's, and curlies over them (`TExpr`).
 -- Any other form isn't supported.
 abbrev pub texpr_of : Core → Option TExpr
-texpr_of (ref x) = some (ty_global x)
-texpr_of (c_core_ref k) = some (ty_core k)
+texpr_of (ref x) = some (ty_name x)
+texpr_of (c_core_ref k) = some (ty_core (bytes "Core") k)
+texpr_of (c_path_ref m (c_core_ref k) d) = some (ty_core m k)
 texpr_of (c_path_ref m s d) = texpr_of s
 texpr_of (c_head g) = cond (same_head g Curly) (some ty_curly) none
 texpr_of (c_app f a) = elim (texpr_of f) [
@@ -433,15 +428,21 @@ texpr_of (c_app f a) = elim (texpr_of f) [
 ]
 texpr_of other = none
 
--- Whether a type reads only globals where it is assigned (`env`): none of its names is a local there,
--- nor `Core` or `Base` (which would hide Core's). Its value can then change only as a global's does, and
--- each assignment reads it again, as 1.14's does, a closure's too. A type that reads a local isn't
--- supported.
-abbrev pub reads_globals : List Frame → TExpr → Bool
-reads_globals env (ty_global x) = not (is_local env x)
-reads_globals env (ty_core k) = not (is_local env (bytes "Core") || is_local env (bytes "Base"))
-reads_globals env ty_curly = true
-reads_globals env (ty_app f a) = reads_globals env f && reads_globals env a
+-- A local or static parameter hides a global of the same name.
+abbrev pub hides_global : List Frame → List ℕ → Bool
+hides_global env x = is_local env x || is_static env x
+
+-- Read each name as an expression in the scope that declared the variable (#3350).
+-- A shortened path still needs the binding of the module it was written with.
+abbrev pub texpr_res : List Frame → TExpr → Option Res
+texpr_res env (ty_name x) = cond (is_local env x) none (some (read env x))
+texpr_res env (ty_core m k) =
+  cond (hides_global env m || is_local env (bytes "Core") || is_local env (bytes "Base")) none (some (r_core k))
+texpr_res env ty_curly = some (r_head Curly)
+texpr_res env (ty_app f a) = elim (texpr_res env f) [
+  | some g ↦ elim (texpr_res env a) [ | some v ↦ some (r_app g v) | none ↦ none ]
+  | none ↦ none
+]
 
 -- The typed declarations a block makes directly, in tree order (where `direct` finds its declarations), of
 -- its own locals (`bs`). One of another name is left out: `typed_decl` refuses it where it stands.
@@ -479,6 +480,15 @@ abbrev pub type_of : List Frame → List ℕ → Option (Option TExpr)
 type_of [] x = none
 type_of (f ∷ fs) x = elim (in_frame f.binds x) [ | some b ↦ in_types f.types x | none ↦ type_of fs x ]
 
+-- A declaration needs its own entry. Finding a type further out would silently
+-- accept a second declaration of the same variable in a nested block.
+abbrev pub typed_here : List Frame → List ℕ → Bool
+typed_here [] x = false
+typed_here (f ∷ fs) x = elim (in_types f.types x) [
+  | some t ↦ elim t [ | some r ↦ true | none ↦ false ]
+  | none ↦ false
+]
+
 -- The names an assignment to a typed local binds its value and its type to, with no scope and no local:
 -- no program can write them.
 abbrev pub val_ssa : List ℕ
@@ -495,8 +505,8 @@ call2 f a b = r_app (r_app (r_app (r_head Call) f) a) b
 -- again at each assignment), then `Base.convert(T, v)`, asserted a `T` by `Core.typeassert`, into the
 -- slot. Its value is the value assigned, unconverted. 1.14 tests `v isa T` first and converts only if
 -- not; that changes nothing `convert` gives, since Base's `convert(T, x::T)` is `x`.
-abbrev pub typed_set : ℕ → TExpr → Res → Res
-typed_set k t v = r_ssa_let val_ssa v (r_ssa_let type_ssa (texpr_res t)
+abbrev pub typed_set : ℕ → Res → Res → Res
+typed_set k t v = r_ssa_let val_ssa v (r_ssa_let type_ssa t
   (r_seq (set_slot k (call2 (r_core (bytes "typeassert")) (call2 (r_top (bytes "convert")) (r_ssa_ref type_ssa) (r_ssa_ref val_ssa)) (r_ssa_ref type_ssa)))
     (r_ssa_ref val_ssa)))
 
@@ -504,12 +514,22 @@ typed_set k t v = r_ssa_let val_ssa v (r_ssa_let type_ssa (texpr_res t)
 -- (`typed_set`); one whose type isn't supported isn't either.
 abbrev pub typed_slot : List Frame → Option (Option TExpr) → ℕ → Res → Res
 typed_slot env none k v = set_slot k v
-typed_slot env (some (some t)) k v = cond (reads_globals env t) (typed_set k t v) r_bad
+typed_slot env (some (some t)) k v = elim (texpr_res env t) [ | some r ↦ typed_set k r v | none ↦ r_bad ]
 typed_slot env (some none) k v = r_bad
 
--- A name assigned: a typed local's value converted (#2080).
+-- Stop at the frame that binds x. A nested scope can hide a name in x's type at a write
+-- without changing which binding the declaration meant (#3350).
 abbrev pub write : List Frame → List ℕ → Res → Res
-write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ typed_slot env (type_of env x) k v | declared ↦ set_global x v | implicit ↦ set_global x v | static k ↦ r_bad ] | none ↦ set_global x v ]
+write [] x v = set_global x v
+write (f ∷ fs) x v = elim (in_frame f.binds x) [
+  | some b ↦ elim b [
+      | local k ↦ typed_slot (f ∷ fs) (in_types f.types x) k v
+      | declared ↦ set_global x v
+      | implicit ↦ set_global x v
+      | static k ↦ r_bad
+    ]
+  | none ↦ write fs x v
+]
 
 -- A local that takes a value by other means than an assignment (a `for`'s element, a `let`'s value, a
 -- destructuring): a typed one isn't supported yet (1.14 converts there too).
@@ -1071,7 +1091,7 @@ res known env h (const_decl x) st = cond (is_local env x) (r_bad, fail st const_
 -- assignment, and a type that isn't supported, or a local an enclosing block declares, is refused; a
 -- global's, in a method, is 1.14's error; else `T`'s value bound to `gtype_ssa`, and `x` given that type.
 res known env h (typed_decl x t) st = cond (is_local env x)
-  (elim (type_of env x) [ | some ty ↦ elim ty [ | some r ↦ (void, st) | none ↦ (r_bad, st) ] | none ↦ (r_bad, st) ])
+  (cond (typed_here env x) (void, st) (r_bad, st))
   (cond (in_method env) (r_bad, fail st global_type_fn)
     (let rt = res known env h t st in (r_ssa_let gtype_ssa rt.0 (r_gtype x), rt.1)))
 res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env) (r_struct_decl at t s m ns ts dc, st) (r_bad, st)
