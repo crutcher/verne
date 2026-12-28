@@ -679,13 +679,18 @@ def tests_view(cov, tests, today):
     `tests`, its counts with its top blockers (`[blocker, programs, issues]`) and how many test files;
     each file of Julia's code that test files are of, their counts summed; each root, its totals. The
     measurement goes in `cov["tests"]`, with the areas that name no group of the map (`orphans`) and the
-    test files no area holds (`unmapped`)."""
+    test files no area holds (`unmapped`).
+
+    The tests' map is presubmit's, so it is on the reference Julia; the inventory's export is measured
+    by hand and can lag a change of reference (#3292). Measured on another Julia, the map is kept and
+    marked stale, `cov["stale"]`: the map's Julia and the tests' (the reference), which the console
+    shows beside the map's date. Its files are matched by path, which a new Julia rarely moves."""
     for k in TEST_KEYS:
         if k not in tests:
             raise ValueError(f"tests: no {k!r}")
     if cov.get("julia_commit") and tests["julia_commit"] != cov["julia_commit"]:
-        raise ValueError(f"tests: measured on Julia {tests['julia_commit'][:10]}, the coverage map on "
-                         f"{cov['julia_commit'][:10]}")
+        cov["stale"] = {"julia": cov["julia"], "julia_commit": cov["julia_commit"], "reference": tests["julia"],
+                        "reference_commit": tests["julia_commit"]}
     keys = list(tests["counts"])
 
     def counts(c, what):
@@ -766,6 +771,10 @@ def main(argv=None):
         print("coverage: " + "; ".join(f"{r['name']} {r['lower']}/{r['statements']} statements lower"
                                        for r in data["coverage"]["roots"])
               + f", measured {data['coverage']['measured']} at {data['coverage']['verne']}")
+        if "stale" in cov:
+            st = cov["stale"]
+            print(f"coverage: stale, measured on Julia {st['julia']} ({st['julia_commit'][:10]}); the reference is "
+                  f"{st['reference']} ({st['reference_commit'][:10]}): regenerate it with tools/typescript/src/inventory.ts (#3292)")
     if cov is not None and "tests" in cov:
         t = cov["tests"]["totals"]
         print(f"julia tests: {t['agree']} of {t['extracted']} programs agree ({t['passing']} in the expected-pass set), "
