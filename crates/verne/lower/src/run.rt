@@ -1149,22 +1149,36 @@ impl Model for Running {
     ghost Running = { λ root fuel last k kids rest now loads. rn.running_l fuel last k kids rest now loads };
 }
 
+/// What a loading program's host loads before a statement (`rn.Load`, #2355): the file `include(path)`
+/// names, or a package a `using` names that isn't loaded yet.
+#[derive(Clone, Drop, PartialEq)]
+pub enum Load {
+    File(Vec<u8>),
+    Package(Vec<u8>),
+}
+
+impl Model for Load {
+    ghost Value = { rn.Load };
+    ghost File = { rn.load_file };
+    ghost Package = { rn.load_package };
+}
+
 /// A program after `advance` (`rn.Going`): paused again; or over, with how it ended, its process, and the
-/// number of the top-level child that stopped it, or 0; or, for a program that loads, before
-/// `include(path)` (#2355): the path, the statement, the program after it, and the process, for its host
-/// to load the file in and then go on (`resume`, with the process the file leaves).
+/// number of the top-level child that stopped it, or 0; or, for a program that loads, before a statement
+/// that needs a load (#2355): what to load, the statement, the program after it, and the process, for its
+/// host to load in and then go on (`after_load`, then `resume`, with the process the load leaves).
 #[derive(Drop)]
 pub enum Going {
     More(Running),
     Over(Ended, Process, u64),
-    Includes(Vec<u8>, Expr, Running, Process),
+    Needs(Load, Expr, Running, Process),
 }
 
 impl Model for Going {
     ghost Value = { rn.Going };
     ghost More = { rn.more };
     ghost Over = { rn.over };
-    ghost Includes = { rn.includes };
+    ghost Needs = { rn.needs };
 }
 
 /// A program about to run from a new process by evaluator `root`, each statement with `fuel` steps: all of
@@ -1184,8 +1198,9 @@ pub fn begin_program_from(root: Root, fuel: u64, top: Expr, p: Process) -> Runni
     Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(p), loads: false }
 }
 
-/// `begin_program_from`, for a host that loads each `include` (#2355): the program stops before each
-/// top-level `include("path")` (`Going::Includes`), and goes on once the host has run the file (`resume`).
+/// `begin_program_from`, for a host that loads each `include` and package (#2355): the program stops before
+/// each top-level `include("path")`, and each `using` of a package not loaded (`Going::Needs`), and goes on
+/// once the host has loaded it (`after_load`, `resume`).
 pub fn begin_program_loading(root: Root, fuel: u64, top: Expr, p: Process) -> Running
     ensures { rn.whole_of result ≡ rn.run_program_at_from fuel top p }
     ensures within { rn.whole_in result ≡ rn.go_rest true fuel nothing 0 (a.spine top).1 p }
@@ -1195,7 +1210,7 @@ pub fn begin_program_loading(root: Root, fuel: u64, top: Expr, p: Process) -> Ru
     Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(p), loads: true }
 }
 
-/// A loading program after its host ran the file of `Going::Includes`, which gave `r` (`rn.resumed`): the
+/// A loading program after its host ran the file of `Going::Needs`, which gave `r` (`rn.resumed`): the
 /// file's last value `w`, and the process `q` it left.
 pub fn resume(r: Running, w: Value, q: Process) -> Running
     ensures { result ≡ rn.resumed r w q }
@@ -1221,7 +1236,23 @@ pub fn child(r: &Running) -> u64
     r.k
 }
 
-/// `Going::Includes`'s program with the `include` put back, to run as any other statement (`rn.left`): for a
+/// What follows load `l` of statement `e` in `Going::Needs`'s program `r` (`rn.again_kids`): after an
+/// `include`, `r`; after a package, `r` with the `using` put back, to run again and find it.
+pub fn after_load(l: &Load, e: Expr, r: Running) -> Running
+    ensures { result ≡ rn.running_l (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (rn.again_kids l.now e (rn.Running.kids r)) (rn.Running.rest r) (rn.Running.now r) (rn.Running.loads r) }
+{
+    match l {
+        Load::File(_) => r,
+        Load::Package(_) => {
+            let Running { root, fuel, last, k, kids, rest, now, loads } = r;
+            let mut kids = kids;
+            kids.push(e);
+            Running { root, fuel, last, k, kids, rest, now, loads }
+        }
+    }
+}
+
+/// `Going::Needs`'s program with the statement put back, to run as any other statement (`rn.left`): for a
 /// host that doesn't load.
 pub fn put_back(e: Expr, r: Running, p: Process) -> Running
     ensures { rn.whole_of result ≡ rn.whole_of (rn.running_l (rn.Running.fuel r) (rn.Running.last r) (rn.Running.k r) (rn.Running.kids r ++ (e ∷ [])) (rn.Running.rest r) (rn.between p) (rn.Running.loads r)) }
@@ -1230,6 +1261,59 @@ pub fn put_back(e: Expr, r: Running, p: Process) -> Running
     let mut kids = kids;
     kids.push(e);
     Running { root, fuel, last, k, kids, rest, now: Now::Between(p), loads: false }
+}
+
+/// Whether a path's first name is a module every process has (`rn.fixed_root`): `Core`, `Base` or `Main`.
+fn fixed_root(n: &[u8]) -> bool
+    ensures { result ≡ rn.fixed_root n.now }
+{
+    same(n, b"Core") | same(n, b"Base") | same(n, b"Main")
+}
+
+/// The package a path of `d` dots and names `ns` starts at, if it isn't loaded (`rn.unloaded_at`).
+fn unloaded_at(d: usize, ns: &[Vec<u8>], p: &Process) -> Option<Vec<u8>>
+    ensures { result ≡ rn.unloaded_at d ns.now p.now }
+{
+    let Some((n, _)) = ns.split_first() else { return None };
+    match eval::process::package_module(p, n) {
+        Some(_) => None,
+        None => {
+            if (d == 0) & !fixed_root(n) { Some(n.clone()) } else { None }
+        }
+    }
+}
+
+/// The first package not loaded that a `using`'s paths `ps` start at (`rn.unloaded`).
+fn unloaded(ps: &[(usize, Vec<Vec<u8>>)], p: &Process) -> Option<Vec<u8>>
+    ensures { result ≡ rn.unloaded ps.now p.now }
+{
+    match ps.split_first() {
+        None => None,
+        Some((q, qs)) => match unloaded_at(q.0, &q.1, p) {
+            Some(n) => Some(n),
+            None => unloaded(qs, p),
+        },
+    }
+}
+
+/// What statement `e` needs loaded first (`rn.load_here`), when the program loads: the file of
+/// `include("path")`, or the first package its `using` names that isn't loaded.
+fn load_here(loads: bool, e: &Expr, p: &Process) -> Option<Load>
+    ensures { result ≡ rn.load_here loads e.now p.now }
+{
+    if let Some(s) = include_here(loads, e, p) {
+        return Some(Load::File(s));
+    }
+    if !loads {
+        return None;
+    }
+    match using_of(e) {
+        Some(ps) => match unloaded(&ps, p) {
+            Some(n) => Some(Load::Package(n)),
+            None => None,
+        },
+        None => None,
+    }
 }
 
 /// The path of a statement `include("path")` the program stops before (`rn.include_here`): when it loads,
@@ -1287,8 +1371,8 @@ fn next_statement<F: Foreign>(root: Root, fuel: u64, last: Value, k: u64, kids: 
     let mut kids = kids;
     let mut rest = rest;
     if let Some(e) = kids.pop() {
-        if let Some(s) = include_here(loads, &e, &p) {
-            return Going::Includes(s, e, Running { root, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
+        if let Some(l) = load_here(loads, &e, &p) {
+            return Going::Needs(l, e, Running { root, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
         }
         return match root {
             Root::Machine => match begin_one(e, p, env) {
@@ -1573,8 +1657,8 @@ fn next_heard<O: Observer, F: Foreign>(fuel: u64, last: Value, k: u64, kids: Vec
 {
     let mut kids = kids;
     if let Some(e) = kids.pop() {
-        if let Some(s) = include_here(loads, &e, &p) {
-            return Going::Includes(s, e, Running { root: Root::Recursion, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
+        if let Some(l) = load_here(loads, &e, &p) {
+            return Going::Needs(l, e, Running { root: Root::Recursion, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
         }
         return match run_one_to(fuel, e, p, obs, env) {
             Step::GoOn(w, q) => Going::More(Running { root: Root::Recursion, fuel, last: w, k, kids, rest, now: Now::Between(q), loads }),
@@ -1608,7 +1692,7 @@ fn hear_going<O: Observer, F: Foreign>(g: Going, obs: &mut O, env: &F) -> Going
             hush(&mut p, obs);
             Going::Over(x, p, k)
         }
-        Going::Includes(s, e, r, p) => Going::Includes(s, e, r, p),
+        Going::Needs(l, e, r, p) => Going::Needs(l, e, r, p),
     }
 }
 

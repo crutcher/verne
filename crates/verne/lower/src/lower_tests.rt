@@ -2152,7 +2152,7 @@ fn same_in_pieces(root: eval::eval_ir::Root, fuel: u64, n: u64, src: &[u8]) -> b
         events.append(&mut taken);
         match advance(n, now) {
             Going::More(r) => now = r,
-            Going::Includes(_, _, _, _) => return false,
+            Going::Needs(_, _, _, _) => return false,
             Going::Over(x, q, j) => {
                 let mut last = q.trace;
                 if machine & (last.len() > 1) {
@@ -2238,7 +2238,7 @@ fn same_through_binding(root: eval::eval_ir::Root, fuel: u64, n: u64, src: &[u8]
     loop {
         match advance_to(n, now, &mut obs) {
             Going::More(r) => now = r,
-            Going::Includes(_, _, _, _) => return false,
+            Going::Needs(_, _, _, _) => return false,
             Going::Over(x, q, j) => {
                 let mut one_at_a_time = true;
                 for s in &obs.sizes {
@@ -2310,7 +2310,8 @@ fn run_loading(root: eval::eval_ir::Root, fuel: u64, n: u64, main: &[u8], files:
         events.append(&mut taken);
         match advance(n, now) {
             Going::More(r) => now = r,
-            Going::Includes(path, _, r, p) => {
+            Going::Needs(crate::run::Load::Package(_), _, _, _) => return None,
+            Going::Needs(crate::run::Load::File(path), _, r, p) => {
                 let top = parse_top(file_named(files, &path)?)?;
                 outer.push(r);
                 now = begin_program_loading(root, fuel, top, p);
@@ -2380,6 +2381,78 @@ fn includes_run_as_inlined() -> u8
                 }
             }
         }
+        Ok(())
+    }).finish()
+}
+
+/// The first load a program begun to load stops before (#2355, layer 6b), run by evaluator `root`: `None`
+/// when it ends first, or doesn't parse.
+#[partial]
+fn first_load(root: eval::eval_ir::Root, main: &[u8]) -> Option<crate::run::Load> {
+    use crate::run::{advance, begin_program_loading, Going};
+    let mut now = begin_program_loading(root, 500, parse_top(main)?, eval::process::start());
+    loop {
+        match advance(7, now) {
+            Going::More(r) => now = r,
+            Going::Needs(l, _, _, _) => return Some(l),
+            Going::Over(_, _, _) => return None,
+        }
+    }
+}
+
+/// A program begun to load stops before a `using` of a package that isn't loaded (#2355, layer 6b): the
+/// first such package a `using` names, in Main or a module, and none for `Core`, `Base`, `Main`, a
+/// relative path or `using A: x`. Once the host has made the package's root module, the `using` runs again
+/// (`after_load`) and binds it.
+#[test]
+#[partial]
+fn stops_before_using_a_package() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    use crate::run::Load;
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let roots = [eval::eval_ir::Root::Machine, eval::eval_ir::Root::Recursion];
+        for root in &roots {
+            let root = *root;
+            expect_that_pure!(log, first_load(root, b"using Unicode\n") == Some(Load::Package(b"Unicode".to_vec())), eq(true));
+            expect_that_pure!(log, first_load(root, b"x = 1\nusing Base, Main, Dates.Thing\n") == Some(Load::Package(b"Dates".to_vec())), eq(true));
+            expect_that_pure!(log, first_load(root, b"module M\nusing Printf\nend\n") == Some(Load::Package(b"Printf".to_vec())), eq(true));
+            expect_that_pure!(log, first_load(root, b"include(\"a.jl\")\n") == Some(Load::File(b"a.jl".to_vec())), eq(true));
+            expect_that_pure!(log, first_load(root, b"using Core, Base\nmodule M\nend\nusing .M\n") == None, eq(true));
+            expect_that_pure!(log, first_load(root, b"using Unicode: normalize\n") == None, eq(true));
+        }
+        // The host loads it: a root module `Unicode` exporting `u = 7`, then the `using` again.
+        use crate::run::{advance, after_load, begin_program_loading, resume, Ended, Going};
+        let Some(top) = parse_top(b"using Unicode\nprintln(u)\n") else {
+            expect_that_pure!(log, false, eq(true));
+            return Ok(())
+        };
+        let mut now = begin_program_loading(eval::eval_ir::Root::Recursion, 500, top, eval::process::start());
+        let ended = loop {
+            match advance(7, now) {
+                Going::More(r) => now = r,
+                Going::Needs(l, e, r, p) => {
+                    let mut q = p;
+                    let Some(k) = eval::process::new_root(&mut q, b"Unicode") else {
+                        expect_that_pure!(log, false, eq(true));
+                        return Ok(())
+                    };
+                    let mut ns: Vec<Vec<u8>> = Vec::new();
+                    ns.push(b"u".to_vec());
+                    q.current = k;
+                    let _ = eval::process::declare_public(&mut q, true, &ns);
+                    eval::process::module_assign(&mut q, k, b"u", Value::Int(7));
+                    q.current = 0;
+                    now = resume(after_load(&l, e, r), Value::Nothing, q);
+                }
+                Going::Over(x, q, _) => break (x, q),
+            }
+        };
+        expect_that_pure!(log, ended.0 == Ended::Ran(Outcome::Ok(Value::Nothing)), eq(true));
+        let mut wrote: Vec<Event> = Vec::new();
+        wrote.push(Event::Write(Stream::Stdout, b"7\n".to_vec()));
+        expect_that_pure!(log, ended.1.trace, eq(wrote));
         Ok(())
     }).finish()
 }
