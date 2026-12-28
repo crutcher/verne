@@ -41,10 +41,17 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.sub_env-complete-checked` | SPEC claim 4 with type names, with every premise about the store and the declarations from one load check, `premises::premises_ok` (#1313) | proved: `sub_env-complete-checked` | `types.sub_env-complete-app`, `types.premises-checks` |
 | `types.values` | `gmatch::values` is `GMatch.values`: each binder's value from its pin, or its lower bound joined with its covariant parts (#1230; public since #1231) | proved: `values` | |
 | `types.fresh` | `gmatch::fresh` gives empty constraints for `n` binders (#1230; public since #1231) | proved: `fresh` | |
+| `types.gmatch-ordinary` | `gmatch::ordinary` is `GMatch.ordinary`: an argument that can't be a `Type{T}`, a kind and `Any` excepted (#1485; public since #3159) | proved: `ordinary` | |
 | `types.copy_node` | `gstore::copy_node` and `meet::copy_node` give the node itself | proved: `copy_node` | |
 | `types.copy_store` | `gstore::copy_store` gives the open store itself, node by node (#1231) | proved: `copy_store` | `types.copy_node` |
 | `types.search` | `gsearch::search` is `GSearch.search` at a budget of 256 tries, over the right side's union choices (#1231 layer 1), each matching up to 256 of the left side's (layer 2) | proved: `search` | `types.copy_store`, `types.values`, `types.fresh` |
-| `types.search-ok` | `search`'s verdict keeps its promise in the store it leaves: each `Yes` is `try_env`'s, against the original `b` in the original open store (#1231 layer 1) | proved: `search-ok` | `types.search` |
+| `types.search-certified` | `search` gives up or returns the exact values that passed `check` against the original signature and produced the final store (#1485) | proved: `search-certified` | `types.search` |
+| `types.static-slots` | `gsearch::static_slots` implements `GSearch.static_slots`. Every present slot is the checked witness at its index with a pin or covariant evidence (#1485) | proved: `static_slots-source` | `types.search-certified` |
+| `types.search-trace` | A successful search follows the recorded misses to a checked candidate (#1485) | proved: `search-trace` | `types.search` |
+| `types.retry-preserves` | A definite miss preserves every slot (case 0011, #3053) | proved: `retry-preserves` | `types.search-trace` |
+| `types.uncertain-hides` | An inconclusive miss exposes no slot (case 0011, #3053) | proved: `uncertain-hides` | `types.search-trace` |
+| `types.resolve-members` | For nonempty covariant contributions without a kind conversion or pin, the solution has exactly their values in a well-formed declared store | proved: `resolve-members` | `types.union_of-members` |
+| `types.search-ok` | `search`'s verdict keeps its promise in the store it leaves (#1231 layer 1) | proved: `search-ok` | `types.search-certified` |
 | `types.upper_at` | `gsearch::upper_at` is `GSearch.upper_at`: an open type's run of binders closed by their upper bounds, a binder only where it occurs covariantly in what follows it or its bounds close to one type, and only where the closings' meaning is proved (`tfree`, `tcov`, #1305) (#1385); what follows the run closed by `eclose_at` (#1518) | proved: `upper_at` | `types.eclose_at` |
 | `types.gsets-param_at` | `gsets::param_at` is `GSets.param_at`: a closed handle as an instance's parameter, a declared type by its declaration; public for `eclose_at` (#1518) | proved: `param_at` | |
 | `types.gsets-instance_at` | `gsets::instance_at` is `GSets.instance_at`: a type name's instance with the parameters given, as a `Nominal` put by the mode; public for `eclose_at` (#1518) | proved: `instance_at` | |
@@ -66,7 +73,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gsets-found_at` | `gsets::found_at` is `GSets.found_at`; public for `grefute` (#1233) | proved: `found_at` | |
 | `types.gsets-lb_ok` | `gsets::lb_ok` is `GSets.lb_ok`; public for `grefute` (#1233) | proved: `lb_ok` | |
 | `types.gsets-ub_ok` | `gsets::ub_ok` is `GSets.ub_ok`; public for `grefute` (#1233) | proved: `ub_ok` | |
-| `types.gsets-intern_pass` | `gsets::intern_pass` is `GSets.intern_pass`; public for `grefute` (#1233) | proved: `intern_pass` | |
+| `types.gsets-intern_pass` | `gsets::intern_pass` gives both the store and the success flag of `GSets.intern_pass` (#1233, #1485) | proved: `intern_pass` | |
 | `types.upper_env` | `grefute::upper_env` is `GRefute.upper_env`: the values of a run of binders, each its upper bound closed under the values before it, interned (#1233) | proved: `upper_env` | |
 | `types.refute_find` | `grefute::refute_find` is `GRefute.refute_find`: a run of binders with given values, checked as `check_find` checks them, then the body closed by `Find` with a value the right side lacks (`out_run`) (#1233, #2259) | proved: `refute_find` | `types.out_run` |
 | `types.cov_ok` | `grefute::cov_ok` is `GRefute.cov_ok`: a term of closed types, binders, free variables, unions, tuples and `Vararg`s (#2227) | proved: `cov_ok` | |
@@ -323,6 +330,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.egal_of` | `type_of::egal_of` is `egal_of`: `Core.TypeEgal{T}` of `T`'s kind, or `TypeofBottom` for `Union{}`, interned; and `lookup_type` of a type value is it (#655) | proved: `egal_of` | `types.intern` |
 | `types.probe` | `is_subtype` (by `is_subtype_bd`) and `specific::sub_one` answer no when the right side doesn't cover the left's first atom (`first`): `lemmas/Probe.antt`'s `refuted-is_sub` and `first-refutes` (#644) | proved: `is_subtype_bd` | `types.is_subtype` |
 | `types.meet` | `meet::intersect` is `specs/Meet.antt`'s `intersect`: Julia's `typeintersect` by `fast_sub`, unions distributed, tuples element by element, `Type{T}` against a kind (#691) | proved: `intersect` | `types.union_of`, `types.tuple_of`, `types.fast-code` |
+| `types.meet-pad` | `meet::pad` is `Meet.pad`: a `Vararg`'s elements to a length, its fixed ones then its rest (public since #3159) | proved: `pad` | |
 | `types.meet-julia` | `intersect` prints as Julia 1.14's `typeintersect` | checked: `intersects_as_julia`, and `difftest types` op `meet` | `types.meet`, `types.show_type` |
 | `types.typeof-member` | a value, read as a value of `specs/Sets.antt` (`Typeof.as_set`: an instance of its declaration, a type object of its kind or `Union{}`'s `vbot`, an instance of its kind for an open type (#2585), a tuple of its elements'), is a member of its `typeof_v` in the store that gives, which grows the one it starts from and is well formed, when its type values' handles are in that store and the equality of types is reflexive on them (#658) | proved: `typeof-member` | `types.typeof`, `types.intern`, `types.egal_of` |
 | `types.lookup-member` | and of its `lookup_v`, on the same terms (#1004) | proved: `lookup-member` | `types.typeof-member`, `types.lookup` |
@@ -345,6 +353,7 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.gunion-order-julia` | `member_cmp` and `sort_g` order open members as Julia 1.14's `Base.uniontypes` does | checked: `orders_as_julia` | `types.gunion-sort_g` |
 | `types.normal-all_eq` | `normal::all_eq` is `Normal.all_eq`: every handle is the one given | proved: `all_eq` | |
 | `types.normal-rep` | `normal::rep` is `replicate` | proved: `rep` | |
+| `types.normal-any_sub` | `normal::any_sub` is `Normal.any_of` of `fast_sub`: `t <: u` for some `u` given (public since #3159) | proved: `any_sub` | |
 | `types.gunion-merge_g` | `gunion::merge_g` is `GUnion.merge_g`, Julia's `merge_vararg_unions` over open members: elements compared by key (a Stage A handle, or an open one that isn't `Closed`), the merged tuple Stage A's when its element is closed | proved: `merge_g` | `types.normal-all_eq`, `types.normal-rep` |
 | `types.gunion-union_g` | `gunion::union_g` is `GUnion.union_g`, Julia's `jl_type_union` over open members: members all closed are `Normal.union_of`'s; else flattened, dropped, sorted, merged and assembled; it gives up where `drop_g` does | proved: `union_g` | `types.union_of`, `types.gunion-flatten_g`, `types.gunion-drop_g`, `types.gunion-sort_g`, `types.gunion-merge_g` |
 | `types.gunion-union-julia` | `union_g` gives Julia 1.14's members of `Union{…}` over `TypeVar`s (`Base.uniontypes`), or gives up | checked: `unions_as_julia` | `types.gunion-union_g` |

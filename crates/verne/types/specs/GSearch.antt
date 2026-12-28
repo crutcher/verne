@@ -5,42 +5,49 @@
 -- Layer 1 (#1383), the right side's choices. One try picks one member of each union met in a covariant
 -- position of `b`'s body (a tuple's or a `Vararg`'s elements, a `Vararg`'s tail, a union's members), by
 -- a choice vector read by position (0 past its end), and records each union's arity (the trail). The
--- chosen body is interned into a scratch copy of the open store and guessed as `sub_env` guesses
--- (`match_at`, then `values`), and the guess is checked by `try_env` against the original `b` in the
--- original store. So a `Yes` keeps its promise by `try_env-ok` alone (`lemmas/GSearch.antt`). The next
--- vector is Julia's: the deepest choice that has a member left is bumped, and what follows is dropped,
--- to be read afresh. A union inside a type name's parameters is left as it is (the match gives up
--- there).
+-- chosen body, with its binders, is interned into a scratch copy of the open store and guessed as
+-- `sub_env` guesses (`match_at`, then `values`). The choice is checked under that guess, and one that
+-- holds is checked again by `try_env` against the original `b` in the original store (#1485). One that
+-- fails goes on to the next. An inconclusive match stops the search for readable slots, unless the
+-- choice's shape alone rules `a` out (`clash`). The next vector is Julia's: the deepest choice that has
+-- a member left is bumped, and what follows is dropped, to be read afresh. A union inside a type name's
+-- parameters is left as it is (the match gives up there).
 --
 -- Layer 2 (#1384), the left side's choices: Julia's `forall_exists_subtype` (S:3602), which carries the
 -- environment from one left choice to the next. Within one try, each choice of the unions in a
 -- covariant position of the closed `a` is interned (`lchoose`) and matched against the chosen body on
 -- the constraints so far; a match that is done keeps its constraints, one that gives up adds none
 -- (`keep`, `left_at`). Then one `values` and one `try_env` against the whole `a`, so this is still
--- sound by `try_env-ok`. At most `lb` left choices per try.
+-- sound by `try_env-ok`. At most `lb` left choices per try. If both sides split, each left choice may
+-- need its own right one. An incomplete match cannot supply evidence for a read.
 --
 -- The classes (strategies/reach-for-the-class-hierarchy.md): the choice vector is a context read
 -- only (a Reader, passed down); a try's state is `CSt`, the trail and the scratch store, a facts `St`
 -- whose lists go by `each`; a new node is put into the store part alone (`zoom` through `store_lens`).
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌+◌
-from RattleGenerated.Prelude use ⊤
+from RattleGenerated.Prelude use ⊤, ◌⊎◌
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, replicate
 from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use refl, ◌≡◌
-from Rattle.types.types use Node, Decl, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, Ty, Tuple, Vararg, Union, Intern,
+from Rattle.types.types use Node, Decl, Param, Declared, TypeEgal, gstore-GNode, GUnion, GTuple, GVararg, gsets-Verdict, GaveUp, gsearch-Trial, Candidate, Miss, Blocked, Ty, Tuple, Vararg, Union, Intern,
     All, gsets-Put, Find, Yes, No, Closed, BVar, App, GTypeOf, gstore-GArg, GTy, GInt
+from Rattle.types.specs.Meet use pad
+from Rattle.types.specs.Normal use union_of, any_of, all_eq
+from Rattle.types.specs.Fast use fast_sub
 from Rattle.types.specs.GStore use put_g
 from Rattle.types.specs.GNodes use is_all, closed_id
-from Rattle.types.specs.GSets use try_env, put_a, close_at, close_node, fail_a, step_opt, found, occurs, memOpen, diagonal, leaf_lb, tfree, tcov, diag_ok
+from Rattle.types.specs.Nodes use is_bottom
+from Rattle.types.specs.GSets use lb_ok, ub_ok, check, try_env, intern_pass, reads_ok, check_find, is_leaf, put_a, close_at, close_node, fail_a, step_opt, found, occurs, memOpen, diagonal, leaf_lb, tfree, tcov, diag_ok
+from Rattle.types.specs.GShow use g_bottom
 from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Sets use Value, valid, has
 from Rattle.types.specs.Kinds use every_kind
 from Rattle.types.specs.Flags use isconcretetype, decl_abstract
 from Rattle.types.specs.Premises use sup_abstract_from
-from Rattle.types.types use Nominal, Any, builtins-TYPEOFBOTTOM
+from Rattle.types.types use Nominal, Any, TypeOf, builtins-TYPEOFBOTTOM, builtins-ANYTYPE
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, each
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 use Rattle.types.specs.GMatch as sm
@@ -78,19 +85,29 @@ pick_member cs xs s = elim (get_elem? xs (choice_at cs (length s.0))) [
   | some m ↦ (done m, (s.0 ++ (length xs ∷ []), s.1))
   | none ↦ (stop tt, s)
 ]
+-- Only a concrete argument list tells how many times its tail is used.
+-- Pass that width through the outer binders. Nested tuples have their
+-- own arities. Do not expand a tail past the search budget.
+abbrev pub width : List Node → ℕ → Option ℕ
+width st a = elim (get_elem? st a) [
+  | some n ↦ elim n [ | Tuple xs ↦ cond (ltb (length xs) 257) (some (length xs)) none | other ↦ none ]
+  | none ↦ none ]
 
--- Node `n` at handle `h` with its unions chosen, its parts by `R`: a tuple's and a `Vararg`'s parts, and a
--- union's chosen member. Anything else stays as it is.
-abbrev pub choose_node : (ℕ → St CSt ⊤ ℕ) → List ℕ → ℕ → gstore-GNode → St CSt ⊤ ℕ
-choose_node R cs h (GTuple xs) = bind (each R xs) (λ ys. put_c (GTuple ys))
-choose_node R cs h (GVararg xs t) = bind (each R xs) (λ ys. bind (R t) (λ t2. put_c (GVararg ys t2)))
-choose_node R cs h (GUnion xs) = bind (pick_member cs xs) (λ m. R m)
-choose_node R cs h n = ret h
+-- At a known width each copy gets its own position in the choice vector.
+-- A tail of unknown width can only be used when it needs no choice.
+abbrev pub choose_node : (Option ℕ → ℕ → St CSt ⊤ ℕ) → Option ℕ → List ℕ → ℕ → gstore-GNode → St CSt ⊤ ℕ
+choose_node R w cs h (All x l u b) = bind (R w b) (λ b2. put_c (All x l u b2))
+choose_node R w cs h (GTuple xs) = bind (each (R none) xs) (λ ys. put_c (GTuple ys))
+choose_node R w cs h (GVararg xs t) = elim w [
+  | some n ↦ bind (each (R none) (pad xs t n)) (λ ys. put_c (GTuple ys))
+  | none ↦ bind (each (R none) xs) (λ ys. bind (R none t) (λ t2. cond (eqb t t2) (put_c (GVararg ys t2)) (λ s. (stop tt, s)))) ]
+choose_node R w cs h (GUnion xs) = bind (pick_member cs xs) (λ m. R w m)
+choose_node R w cs h n = ret h
 
--- Handle `h` with its unions chosen by `cs`, with fuel `f`; running out, or a handle past the store, stops.
-abbrev pub choose : ℕ → List ℕ → ℕ → St CSt ⊤ ℕ
-choose zero cs h s = (stop tt, s)
-choose (suc f) cs h s = elim (get_elem? s.1 h) [ | some n ↦ choose_node (λ k. choose f cs k) cs h n s | none ↦ (stop tt, s) ]
+abbrev pub choose : ℕ → List ℕ → Option ℕ → ℕ → St CSt ⊤ ℕ
+choose zero cs w h s = (stop tt, s)
+choose (suc f) cs w h s = elim (get_elem? s.1 h) [ | some n ↦ choose_node (choose f cs) w cs h n s | none ↦ (stop tt, s) ]
+
 
 -- ---- The next choices
 
@@ -143,6 +160,10 @@ abbrev pub lchoose : ℕ → List ℕ → ℕ → St LSt ⊤ ℕ
 lchoose zero cs h s = (stop tt, s)
 lchoose (suc f) cs h s = elim (get_elem? s.1 h) [ | some n ↦ lchoose_node (λ k. lchoose f cs k) cs h n s | none ↦ (stop tt, s) ]
 
+abbrev pub failed : Step ⊤ ⊤ → Bool
+failed (done x) = false
+failed (stop e) = true
+
 -- A match's constraints when it is done; those before it when it gives up.
 abbrev pub keep : Step ⊤ ⊤ × sm.Cons → sm.Cons → sm.Cons
 keep (done u, c) c0 = c
@@ -151,37 +172,256 @@ keep (stop e, c) c0 = c0
 -- The left side's choices from `lcs`, at most `k` of them: each chosen left side, interned, matched
 -- against `body`. The constraints of every match that is done accumulate, as Julia's
 -- `forall_exists_subtype` (S:3602) carries the environment from one left choice to the next.
-abbrev pub left_at : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → sm.Cons → sm.Cons × List Node
-left_at zero st ds g body a lcs c = (c, st)
+abbrev pub left_at : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → sm.Cons → (sm.Cons × List Node) × Bool
+left_at zero st ds g body a lcs c = ((c, st), true)
 left_at (suc k) st ds g body a lcs c =
   let l = lchoose (length st) lcs a ([], st) in
-  let c2 : sm.Cons = elim l.0 [ | done a2 ↦ keep (sm.match_at (length g) l.1.1 ds g false (Ty a2) body c) c | stop e ↦ c ] in
-  elim (next_at lcs l.1.0) [ | some l2 ↦ left_at k l.1.1 ds g body a l2 c2 | none ↦ (c2, l.1.1) ]
+  let r = elim l.0 as (λ u. Step ⊤ ⊤ × sm.Cons) [ | done a2 ↦ sm.match_at (length g) l.1.1 ds g false (Ty a2) body c | stop e ↦ (stop tt, c) ] in
+  let c2 = keep r c in
+  elim (next_at lcs l.1.0) [ | some l2 ↦ ((left_at k l.1.1 ds g body a l2 c2).0, true) | none ↦ ((c2, l.1.1), failed r.0) ]
 
 -- ---- One try, and the search
 
 -- The guess for closed `a` against `body`, under a run with lower bounds `ls`, in open store `g`: the
 -- left side's choices matched (`left_at`, at most `lb` of them, from no constraints), then the values.
-abbrev pub guess_in : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Step ⊤ (List ℕ) × List Node
+abbrev pub guess_in : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → (Step ⊤ (List ℕ) × List Node) × Bool × sm.Cons
 guess_in lb st ds g ls body a =
   let n = length ls in
   let m = left_at lb st ds g body a [] (replicate n none, replicate n []) in
-  sm.values (length g) ds g m.0 ls [] [] m.1
+  (sm.values (length g) ds g m.0.0 ls [] [] m.0.1, m.1, m.0.0)
 
--- A guess checked against `b` in `g`; one that stopped gives up.
-abbrev pub check_guess : List Decl → List gstore-GNode → ℕ → ℕ → Step ⊤ (List ℕ) × List Node → gsets-Verdict × List Node
-check_guess ds g a b (done env, st) = try_env st ds g env a b
-check_guess ds g a b (stop e, st) = (GaveUp, st)
+-- The body of the binder at `h`, or `h`.
+abbrev pub under : List gstore-GNode → ℕ → ℕ
+under g h = elim (get_elem? g h) [ | some n ↦ elim n [ | All x l u b ↦ b | other ↦ h ] | none ↦ h ]
 
--- One try with the choices `cs`: its verdict, the store it leaves, and the arities it met.
-abbrev pub try_choice : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → gsets-Verdict × List Node × List ℕ
+-- A variable named by a bare bound, in the scope outside its binder.
+abbrev pub bound_index : List gstore-GNode → ℕ → Option ℕ
+bound_index g h = elim (get_elem? g h) [
+  | some n ↦ elim n [ | BVar k ↦ some k | other ↦ none ]
+  | none ↦ none ]
+
+-- Collect the solved values below the current binder through S<:T.
+-- Its index in a later upper bound is the number of intervening binders.
+abbrev pub below : List Node → List gstore-GNode → ℕ → ℕ → List ℕ → List ℕ
+below st g b k [] = []
+below st g b k (v ∷ vs) = elim (get_elem? g b) [
+  | some n ↦ elim n [
+    | All x l u h ↦ let rest = below st g h (suc k) vs in
+        elim (bound_index g u) [ | some j ↦ cond (eqb j k && not (is_bottom st v)) (v ∷ rest) rest | none ↦ rest ]
+    | other ↦ [] ]
+  | none ↦ [] ]
+
+-- The outer binder j in the scope of binder i has body index i+1+j.
+-- An explicit pin distinguishes bottom from an unsupported guess.
+abbrev pub outer_pin : List (Option Param) → ℕ → ℕ → Bool
+outer_pin pins i j = ltb i (length pins) && ltb j (length pins - suc i) &&
+  elim (sm.pin_of pins (suc i + j)) [ | some p ↦ true | none ↦ false ]
+
+-- The same inequality written T>:S. A missing S cannot supply evidence
+-- for T. Do not mistake a bottom placeholder for a type pinned by a call.
+-- A fixed leaf lower bound works when every contribution is that leaf.
+-- A wider join against a literal bound remains unexposed.
+abbrev pub contributions : List Node → List Decl → List gstore-GNode → ℕ → List (Option Param) → ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+contributions st ds g b pins i σ vs xs = elim (get_elem? g b) [
+  | some n ↦ elim n [
+    | All x l u h ↦ let parts = xs ++ below st g h 0 vs in
+        elim (bound_index g l) [
+          | some k ↦ elim (get_elem? σ k) [ | some v ↦ cond (is_bottom st v) (cond (outer_pin pins i k) parts []) (v ∷ parts) | none ↦ [] ]
+          | none ↦ elim (closed_id g l) [
+              | some t ↦ cond (is_bottom st t || (is_leaf st ds t && all_eq parts t)) parts []
+              | none ↦ [] ] ]
+    | other ↦ [] ]
+  | none ↦ [] ]
+
+-- A lookup singleton records its own kind. At an ordinary occurrence
+-- or a diagonal, widen exactly when every contribution has that kind.
+-- Keep the singleton tags in mixed joins (subtype.c:1514–1565,2009–2016).
+abbrev pub lookup_kind : List Node → ℕ → Option ℕ
+lookup_kind st x = elim (get_elem? st x) [
+  | some n ↦ elim n [ | TypeEgal k t ↦ some k | other ↦ none ]
+  | none ↦ none ]
+
+abbrev pub same_kind : List Node → ℕ → List ℕ → Bool
+same_kind st d [] = true
+same_kind st d (x ∷ xs) = elim (lookup_kind st x) [
+  | some k ↦ eqb d k && same_kind st d xs
+  | none ↦ false ]
+
+abbrev pub common_kind : List Node → List gstore-GNode → ℕ → List ℕ → Option ℕ
+common_kind st g b [] = none
+common_kind st g b (x ∷ xs) = elim (lookup_kind st x) [
+  | some d ↦ cond ((eqb (length xs) 0 || diagonal g (under g b)) && same_kind st d xs) (some d) none
+  | none ↦ none ]
+
+-- Pins win. Empty evidence retains the membership guess only. Otherwise
+-- use the unique least type containing all contributions. Build the union
+-- in the same normal form as an explicit Union in a program.
+abbrev pub resolve_one : List Decl → List gstore-GNode → ℕ → ℕ → Option Param → List ℕ → St (List Node) ⊤ ℕ
+resolve_one ds g b v (some p) xs st = (done v, st)
+resolve_one ds g b v none [] st = (done v, st)
+resolve_one ds g b v none (x ∷ xs) st =
+  elim (common_kind st g b (x ∷ xs)) [
+    | some d ↦ put_a Intern (Nominal d) st
+    | none ↦ let r = union_of st ds (x ∷ xs) in
+        elim r.1 [ | some t ↦ (cond (ltb t 4294967296) (done t) (stop tt), r.0) | none ↦ (stop tt, r.0) ] ]
+
+-- Add the binder outside a solved suffix. Record the evidence at the
+-- same de Bruijn index it had when matching the body.
+abbrev pub resolve_more : List Decl → List gstore-GNode → ℕ → sm.Cons → List ℕ → ℕ → ℕ
+    → List ℕ → List (List ℕ) → St (List Node) ⊤ (List ℕ × List (List ℕ))
+resolve_more ds g b c σ v k rest parts st =
+  let xs = contributions st ds g b c.0 k σ rest (sm.covs_of c.1 k) in
+  bind (resolve_one ds g b v (sm.pin_of c.0 k) xs) (λ t. ret (t ∷ rest, parts ++ (xs ∷ []))) st
+
+-- Resolve from inside out for upper bounds. The initial values supplied
+-- the outer-to-inner pass for lower bounds. A mixed chain still has to
+-- pass both checks. Values are outermost first, evidence innermost first.
+abbrev pub resolve : List Decl → List gstore-GNode → ℕ → sm.Cons → List ℕ → List ℕ
+    → St (List Node) ⊤ (List ℕ × List (List ℕ))
+resolve ds g b c σ [] = ret ([], [])
+resolve ds g b c σ (v ∷ vs) =
+  bind (resolve ds g (under g b) c (v ∷ σ) vs) (λ p. resolve_more ds g b c σ v (length vs) p.0 p.1)
+
+-- A split left side may justify inclusion but has no per-call evidence.
+abbrev pub refine : List Decl → List gstore-GNode → ℕ →
+    (Step ⊤ (List ℕ) × List Node) × Bool × sm.Cons →
+    (Step ⊤ (List ℕ) × List Node) × Bool × sm.Cons
+refine ds g b ((done env, st), false, c) =
+  let r = resolve ds g b c [] env st in
+  elim r.0 [
+    | done p ↦ ((done p.0, r.1), false, (c.0, p.1))
+    | stop e ↦ ((stop tt, r.1), false, c) ]
+refine ds g b guess = guess
+
+abbrev pub settled : List Node → List Decl → List gstore-GNode → ℕ → List ℕ → Bool → Bool
+settled st ds g b [] ok = true
+settled st ds g b (v ∷ vs) ok = elim (get_elem? g b) [
+  | some n ↦ elim n [
+    | All x l u h ↦ g_bottom st g l && (is_leaf st ds v || not ok)
+        && (ok || elim (closed_id g u) [ | some c ↦ true | none ↦ false ])
+        && settled st ds g h vs ok
+    | other ↦ false ]
+  | none ↦ false
+]
+
+
+-- Check the selected body, but decide diagonality on the declaration.
+-- Dropping an unused Type{T} arm cannot turn two covariant occurrences
+-- into a diagonal (subtype.c:2004–2016). The original bounds are retained.
+abbrev pub fits_choice : List Node → List Decl → List gstore-GNode → List ℕ → List ℕ → ℕ → ℕ → ℕ → Bool
+fits_choice st ds g σ [] a o b = check_find (length g) st ds g σ [] a b
+fits_choice st ds g σ (v ∷ vs) a o b = elim (get_elem? g b) [
+  | some n ↦ elim n [
+    | All x l u h ↦ lb_ok (length g) st ds g σ l v && ub_ok (length g) st ds g σ u v
+        && diag_ok st ds g (under g o) l v && fits_choice st ds g (v ∷ σ) vs a (under g o) h
+    | other ↦ false ]
+  | none ↦ false ]
+
+-- What the choice `b` of `o` comes to under the guess `env` (#1485). One that fails on closed types goes on to
+-- the next. One that can't be judged stops the search, since it might be the first that Julia accepts.
+abbrev pub test_choice : List Node → List Decl → List gstore-GNode → ℕ → ℕ → ℕ → List ℕ → sm.Cons → gsearch-Trial × List Node
+test_choice st ds g a o b env c =
+  let f = length g in
+  let p = intern_pass f ds g [] env b st in
+  let ok = fits_choice p.1 ds g [] env a o b in
+  let safe = reads_ok f g env b && (ok || settled p.1 ds g b env ok) in
+  let failed = elim p.0 as (λ u. gsearch-Trial) [
+    | done u ↦ Miss true
+    | stop e ↦ Blocked ] in
+  (cond safe (cond ok (Candidate env c.0 c.1) failed) Blocked, p.1)
+
+-- Whether `b` has at most one binder, with one occurrence, a covariant one: then one binding serves
+-- every left choice.
+abbrev pub single_use : List gstore-GNode → ℕ → Bool
+single_use g b = elim (get_elem? g b) [
+  | some n ↦ elim n [
+    | All x l u h ↦ let o = occurs (length g) g h 0 false in eqb o.0 1 && eqb o.1 0
+    | other ↦ true ]
+  | none ↦ false
+]
+
+-- A bare occurrence in a later bound does not count as a pin in rc1
+-- (julia_internal.h:1454–1466). The membership check counts bounds as
+-- invariant. Decline a non-leaf if that could hide a body diagonal.
+abbrev pub body_ok : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → Bool
+body_ok st ds g b body [] = true
+body_ok st ds g b body (v ∷ vs) =
+  let h = under g b in
+  let o = occurs (length g - length vs) g body (length vs) false in
+  (is_leaf st ds v || diagonal g h || not (ltb 1 o.0 && eqb o.1 0)) && body_ok st ds g h body vs
+
+-- What a guess comes to. Where `b` had no union to choose, the only guess is `sub_env`'s, so it goes to
+-- the check as it is. A split or incomplete match can still give a witness for inclusion.
+-- Its evidence cannot reach a method, even if a later choice succeeds.
+abbrev pub check_guess : List Decl → List gstore-GNode → ℕ → ℕ → ℕ → ℕ → List ℕ
+    → (Step ⊤ (List ℕ) × List Node) × Bool × sm.Cons → gsearch-Trial × List Node
+check_guess ds g a orig b body ar ((stop e, st), split, c) = (Blocked, st)
+check_guess ds g a orig b body ar ((done env, st), split, c) =
+  cond (not (body_ok st ds g b body env)) (Blocked, st)
+    (cond (eqb (length ar) 0) (Candidate env (cond split [] c.0) (cond split [] c.1), st)
+    (cond split (cond (ltb (length env) 2 && single_use g orig && settled st ds g b env true) (Candidate env [] [], st) (Miss false, st))
+      (test_choice st ds g a orig b env c)))
+
+-- ---- A choice that no values can save (#1485)
+
+-- Some element pair clashes by `R`, the open elements `xs` and the closed `ys` in step.
+abbrev pub some_clash : (ℕ → ℕ → Bool) → List ℕ → List ℕ → Bool
+some_clash R [] ys = false
+some_clash R (x ∷ xs) [] = false
+some_clash R (x ∷ xs) (y ∷ ys) = R y x || some_clash R xs ys
+
+-- A type with no tuple among its values: a declared type but `Any`, and a type object.
+abbrev pub no_tuple : Node → Bool
+no_tuple (Nominal d) = not (eqb d builtins-ANYTYPE)
+no_tuple (TypeOf t) = true
+no_tuple (TypeEgal k t) = true
+no_tuple n = false
+
+-- A tuple of another length than `xs`, or one that clashes with it.
+abbrev pub clash_tuple : (ℕ → ℕ → Bool) → List ℕ → Node → Bool
+clash_tuple R xs (Tuple ys) = not (eqb (length ys) (length xs)) || some_clash R xs ys
+clash_tuple R xs n = no_tuple n
+
+-- The same for a `Vararg` tuple's fixed elements `xs`. Its tail isn't looked at.
+abbrev pub clash_vararg : (ℕ → ℕ → Bool) → List ℕ → Node → Bool
+clash_vararg R xs (Tuple ys) = ltb (length ys) (length xs) || some_clash R xs ys
+clash_vararg R xs n = no_tuple n
+
+-- No supertype is an instance of type name `w`.
+abbrev pub clash_app : List Decl → ℕ → Node → Bool
+clash_app ds w (Nominal d) = not (eqb d builtins-ANYTYPE) && elim (sm.ancestor_of (length ds) ds w d) [ | some e ↦ false | none ↦ true ]
+clash_app ds w (Tuple ys) = true
+clash_app ds w n = false
+
+abbrev pub clash_node : (ℕ → ℕ → Bool) → List Node → List Decl → ℕ → Node → gstore-GNode → Bool
+clash_node R st ds c m (Closed d) = not (is_sub st ds c d)
+clash_node R st ds c m (GTuple xs) = clash_tuple R xs m
+clash_node R st ds c m (GVararg xs t) = clash_vararg R xs m
+clash_node R st ds c m (App w xs) = clash_app ds w m
+clash_node R st ds c m (GTypeOf a) = sm.ordinary m
+clash_node R st ds c m n = false
+
+-- Whether the closed `c` misses the chosen body at `h` by its shape alone, so that no values of the
+-- binders make the choice hold. The guess isn't needed to tell, and neither are the bounds.
+abbrev pub clash : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → Bool
+clash zero st ds g c h = false
+clash (suc f) st ds g c h = elim (get_elem? g h) [
+  | some n ↦ elim (get_elem? st c) [ | some m ↦ clash_node (λ y x. clash f st ds g y x) st ds c m n | none ↦ false ]
+  | none ↦ false ]
+
+-- One try with the choices `cs`: what it comes to, the store it leaves, and the arities it met. The
+-- binders stay around the chosen body, for its own check. One of several choices whose shape rules `a`
+-- out is a definite miss, whatever the bounds are and however little the match tells.
+abbrev pub try_choice : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → gsearch-Trial × List Node × List ℕ
 try_choice lb st ds g a b cs =
-  let pb = sm.peel (length g) g b in
-  let c = choose (length g) cs pb.1 ([], g) in
+  let c = choose (length g) cs (width st a) b ([], g) in
   elim c.0 [
-    | done body ↦
-      let r = check_guess ds g a b (guess_in lb st ds c.1.1 pb.0 body a) in (r.0, r.1, c.1.0)
-    | stop e ↦ (GaveUp, st, c.1.0)
+    | done chosen ↦
+      let g2 = c.1.1 in
+      let pb = sm.peel (length g2) g2 chosen in
+      let r = cond (not (eqb (length c.1.0) 0) && clash (length g2) st ds g2 a pb.1) (Miss true, st)
+        (check_guess ds g2 a b chosen pb.1 c.1.0 (refine ds g2 b (guess_in lb st ds g2 pb.0 pb.1 a))) in (r.0, r.1, c.1.0)
+    | stop e ↦ (Blocked, st, c.1.0)
   ]
 
 -- A verdict, and the search's rest when it gave up.
@@ -189,18 +429,86 @@ abbrev pub go_on : gsets-Verdict → List Node → (List Node → gsets-Verdict 
 go_on GaveUp st k = k st
 go_on v st k = (v, st)
 
--- Tries from the choices `cs`, at most `k` of them, each with at most `lb` left choices: the first verdict
--- that isn't `GaveUp`, or `GaveUp` when the choices or the tries are spent.
-abbrev pub search_at : ℕ → ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → gsets-Verdict × List Node
-search_at lb zero st ds g a b cs = (GaveUp, st)
+-- Keep the evidence for a call apart from the witness used for inclusion.
+-- Splitting an abstract left side supplies no evidence for a single read.
+abbrev pub Answer : Type 0
+Answer = (gsets-Verdict × List Node) × sm.Cons
+
+abbrev pub blocked : List Node → Answer
+blocked st = ((GaveUp, st), ([], []))
+
+-- ADR 0001 case 0011 (#3053). A failed alternative cannot constrain a
+-- successful one. Only an inconclusive attempt (for example a split
+-- left side) can hide the source of a later membership witness.
+abbrev pub retry : Bool → Answer → Answer
+retry true r = r
+retry false r = (r.0, ([], []))
+
+abbrev pub finish_choice : List Decl → List gstore-GNode → ℕ → ℕ → gsearch-Trial → List Node → (List Node → Answer) → Answer
+finish_choice ds g a b (Candidate env ps cs) st k = (try_env st ds g env a b, (ps, cs))
+finish_choice ds g a b (Miss certain) st k = retry certain (k st)
+finish_choice ds g a b Blocked st k = blocked st
+
+abbrev pub search_at : ℕ → ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → Answer
+search_at lb zero st ds g a b cs = blocked st
 search_at lb (suc k) st ds g a b cs =
   let t = try_choice lb st ds g a b cs in
-  go_on t.0 t.1 (λ s2. elim (next_at cs t.2) [ | some cs2 ↦ search_at lb k s2 ds g a b cs2 | none ↦ (GaveUp, s2) ])
+  finish_choice ds g a b t.0 t.1 (λ s2. elim (next_at cs t.2) [ | some cs2 ↦ search_at lb k s2 ds g a b cs2 | none ↦ blocked s2 ])
 
--- `a <: b` by the search, from the first choices, with `budget` right choices and as many left choices
--- in each.
+-- The witness is used by subtyping. Only the slots below can reach a method.
 abbrev pub search : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
-search budget st ds g a b = search_at budget budget st ds g a b []
+search budget st ds g a b = (search_at budget budget st ds g a b []).0
+
+-- If a pin competes with another occurrence, type equality alone may
+-- not determine the spelling (including Type{Union{}} versus TypeofBottom).
+abbrev pub identity_ok : List Node → List gstore-GNode → ℕ → ℕ → Bool
+identity_ok st g b v =
+  let o = occurs (length g) g (under g b) 0 false in
+  (eqb o.0 0 && eqb o.1 1) || is_bottom st v || elim (get_elem? st v) [
+    | some n ↦ elim n [ | Nominal d ↦ not (eqb d builtins-TYPEOFBOTTOM) | Any ↦ true | Tuple xs ↦ true | Union xs ↦ true | other ↦ false ] | none ↦ false ]
+
+-- Each contributor must fit the result. Each member of the result
+-- must in turn come from a contributor. This finite check rules out
+-- choosing a wider supertype in place of the least join.
+abbrev pub covered : List Node → List Decl → List ℕ → List ℕ → Bool
+covered st ds xs ys = every (λ x. any_of (λ y. fast_sub (length st) st ds x y) ys) xs
+
+abbrev pub joined : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List ℕ → Bool
+joined st ds g b v xs = elim (get_elem? st v) [
+  | some n ↦ elim (common_kind st g b xs) [
+    | some d ↦ elim n [ | Nominal k ↦ eqb k d | other ↦ false ]
+    | none ↦ let ys = elim n as (λ u. List ℕ) [ | Union zs ↦ zs | other ↦ v ∷ [] ] in
+        covered st ds xs (v ∷ []) && covered st ds ys xs ]
+  | none ↦ false ]
+
+abbrev pub supplied : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Option Param → List ℕ → Bool
+supplied st ds g b v (some (Ty t)) xs = eqb t v && identity_ok st g b v
+supplied st ds g b v (some (Declared d)) xs = elim (get_elem? st v) [
+  | some n ↦ elim n [ | Nominal e ↦ eqb d e && identity_ok st g b v | other ↦ false ] | none ↦ false ]
+supplied st ds g b v (some p) xs = false
+supplied st ds g b v none [] = false
+supplied st ds g b v none (x ∷ xs) = not (is_bottom st v) && joined st ds g b v (x ∷ xs)
+
+abbrev pub slots : List Node → List Decl → List gstore-GNode → ℕ → sm.Cons → List ℕ → List (Option ℕ)
+slots st ds g b c [] = []
+slots st ds g b c (v ∷ vs) =
+  let k = length vs in
+  let ok = supplied st ds g b v (sm.pin_of c.0 k) (sm.covs_of c.1 k) in
+  cond ok (some v) none ∷ slots st ds g (under g b) c vs
+
+abbrev pub expose : List Decl → List gstore-GNode → ℕ → Answer → List Node × List (Option ℕ)
+expose ds g b ((Yes env, st), c) = (st, slots st ds g b c env)
+expose ds g b ((v, st), c) = (st, [])
+
+abbrev pub static_slots : ℕ → List Node → List Decl → List gstore-GNode → ℕ → ℕ → List Node × List (Option ℕ)
+static_slots budget st ds g a b = expose ds g b (search_at budget budget st ds g a b [])
+
+-- What a verdict and its store promise: it gave up, or its values passed `check` against the original `b`
+-- and left this store. Stronger than `verdict_ok`, which ignores the values. It doesn't say that they are
+-- the ones Julia picks where more than one environment passes.
+abbrev pub Certified : List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node → Type 0
+Certified ds g a b r = (r.0 ≡ GaveUp) ⊎ ((st : List Node) × (env : List ℕ) ×
+  (r.0 ≡ Yes env) × (check (length g) st ds g env a b ≡ (true, r.1)))
 
 -- ---- ∀ variables on the left (layer 3, #1385)
 
