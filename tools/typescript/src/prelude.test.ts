@@ -1,9 +1,10 @@
 // Tests of tools/typescript/src/prelude.ts (#2065).
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { blocks, differs, pinsFile, pinsOf, preludeBytes, rattleFile, sourceFiles } from "./prelude.ts";
+import { blocks, constantOf, differs, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sourceFiles, specFile } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -29,27 +30,57 @@ test("a block is rc1's text byte for byte, or the first difference is named", ()
   expect(differs(e!, RC1)).toBe("p.jl:1: base/x.jl has no lines 5-9");
 });
 
-test("the generated file holds the bytes as one constant, and names its sources", () => {
-  const out = rattleFile(new Uint8Array([97, 10]), ["a.jl"]);
-  expect(out).toContain("//! - `a.jl`");
-  expect(out.endsWith("pub const PRELUDE: [u8; 2] = [97, 10];\n")).toBe(true);
-  expect(pinsFile(new Uint8Array([97, 10])).endsWith("pub const PINS: [u64; 0] = [];\n")).toBe(true);
+const enc = (t: string) => new TextEncoder().encode(t);
+const part = (path: string, rc1: string, text: string) => ({ path, constant: constantOf(path), rc1, bytes: enc(text) });
+
+test("the generated files hold a constant for each file, their concatenation and their rc1 names (#2988)", () => {
+  const parts = [part("p/a.jl", "a.jl", "a\n"), part("p/b_2.jl", "b.jl", "b")];
+  const out = rattleFile(parts);
+  expect(out).toContain("//! - `p/a.jl` (`A_JL`)");
+  expect(out).toContain("pub const A_JL: [u8; 2] = [97, 10];\n");
+  expect(out).toContain("pub const B_2_JL: [u8; 1] = [98];\n");
+  expect(out).toContain('    } else if i == 1 {\n        b"b.jl"\n    } else {\n        b""\n    }');
+  expect(out).toContain("    base::print::append(&mut out, &A_JL);\n    base::print::append(&mut out, &B_2_JL);\n    out\n}");
+  const spec = specFile(parts);
+  expect(spec).toContain("prelude = (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL)");
+  expect(spec).toContain('file_name i = cond (eqb i 0) (bytes "a.jl") (cond (eqb i 1) (bytes "b.jl") ([]))');
+  const proof = proofFile(parts);
+  expect(proof).toContain("  let s0 : known.borrow-append.new ≡ ([] ++ prelude_text-A_JL) = grind only (known.new-out.ensures.value, known.append.ensures.value) in");
+  expect(proof).toContain("  let s1 : known.borrow-append-2.new ≡ (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL) = grind only (s0, known.append-2.ensures.value) in");
+  expect(proof).toContain("  unfold prelude in grind only (s1)");
+  expect(pinsFile([]).endsWith("pub const PINS: [u64; 0] = [];\n")).toBe(true);
 });
 
-test("a pin's places are those of its bytes (#2911)", () => {
-  const text = "# é\n#@ base/x.jl:2-4\nf\n#@ base/sub/y.jl:10-10\na\n";
-  const bytes = new TextEncoder().encode(text);
-  const at = (from: number, len: number) => new TextDecoder().decode(bytes.slice(from, from + len));
-  const pins = pinsOf(bytes);
-  expect(pins.map((p) => [at(p.file, p.len), at(p.start, 1), p.line])).toEqual([["x.jl", "f", 2], ["sub/y.jl", "a", 10]]);
-  expect(pinsFile(bytes)).toContain(`pub const PINS: [u64; 2] = [${22n * 2n ** 44n + 13n * 2n ** 24n + 4n * 65536n + 2n}, ${47n * 2n ** 44n + 32n * 2n ** 24n + 8n * 65536n + 10n}];`);
+test("a pin's places are those of its bytes, its file named by index (#2911, #2988)", () => {
+  const a = enc("# é\n#@ base/x.jl:2-4\nf\n");
+  const b = enc("#@ base/sub/y.jl:10-10\na\n");
+  const all = Buffer.concat([a, b]);
+  const pins = pinsOf([{ bytes: a }, { bytes: b }]);
+  expect(pins.map((p) => [String.fromCharCode(all[p.start]!), p.file, p.line])).toEqual([["f", 0, 2], ["a", 1, 10]]);
+  expect(pinsFile([{ bytes: a }, { bytes: b }])).toContain(`pub const PINS: [u64; 2] = [${22n * 2n ** 24n + 2n}, ${(24n + 23n) * 2n ** 24n + 65536n + 10n}];`);
 });
 
-test("the prelude's own pins are its blocks'", () => {
+test("a file over the limit, or whose pins name two rc1 files, is refused", () => {
+  const dir = mkdtempSync(join(tmpdir(), "prelude-"));
+  const src = join(dir, SOURCE_DIR);
+  mkdirSync(src, { recursive: true });
+  writeFileSync(join(src, "a.jl"), "#@ base/a.jl:1-1\nx\n#@ base/b.jl:1-1\ny\n");
+  writeFileSync(join(src, "big.jl"), "#".repeat(MAX_FILE_BYTES + 1));
+  writeFileSync(join(src, "c.jl"), "# no pin\n");
+  const got = partsOf(dir);
+  expect(got.parts.map((p) => [p.constant, p.rc1])).toEqual([["A_JL", "a.jl"], ["BIG_JL", "big.jl"], ["C_JL", "c.jl"]]);
+  expect(got.problems.length).toBe(2);
+  expect(got.problems[0]).toContain("more than one rc1 file");
+  expect(got.problems[1]).toContain(`${MAX_FILE_BYTES + 1} bytes`);
+});
+
+test("the prelude's own pins are its blocks', and each file is under the limit", () => {
   const all = sourceFiles().flatMap((f) => blocks(f, readFileSync(join(ROOT, f), "utf8")).blocks);
+  const { parts, problems } = partsOf();
+  expect(problems).toEqual([]);
   const bytes = Buffer.from(preludeBytes());
-  const got = pinsOf(bytes).map((p) => [
-    `base/${bytes.subarray(p.file, p.file + p.len).toString()}`,
+  const got = pinsOf(parts).map((p) => [
+    `base/${parts[p.file]!.rc1}`,
     p.line,
     bytes.subarray(p.start, bytes.indexOf(10, p.start)).toString(),
   ]);

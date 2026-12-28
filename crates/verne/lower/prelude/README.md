@@ -17,8 +17,12 @@ function indexed_iterate(I, i)
 **Checks.**
 - `bun tools/typescript/src/prelude.ts --check` compares each block with the reference Julia's own
   `share/julia/base/` (a static presubmit step, where the reference Julia is installed).
-- `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, the files' bytes as one constant
-  and the pins as a table;
+- `bun tools/typescript/src/prelude.ts` writes `../src/prelude_text.rt`, a constant for each file and
+  `prelude()`, their concatenation; its spec `../specs/PreludeText.antt`; and the pins as a table in
+  `cli/src/prelude_pins.rt`, each naming its file by its index (`file_name`, the rc1 file its pins name).
+  A constant that a spec names may not exceed 10,000 bytes (#2988), so the generator refuses a file past
+  that: split it into pieces (`boot_2.jl` beside `boot.jl`) whose pins name the same rc1 file. All of one
+  file's pins must name one rc1 file;
   `generated.ts --check` fails while it is stale.
 
 **How it runs.** `lower::base_source::base_process` (#2748; the command line's `cli::base_process` is it) parses the text and runs it with `lower::base_source::run_base`: each
