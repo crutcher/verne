@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from running import RUNNER, listed, lowerings, readable
 
+os.umask(0o022)     # new files are rw-r--r--, as julia.Host says
 HERE = pathlib.Path(__file__).resolve().parent
 D = HERE.parent
 SRC = pathlib.Path(os.environ.get("DEFINITION", D)) / "src"

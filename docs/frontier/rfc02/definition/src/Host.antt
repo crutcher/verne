@@ -1,6 +1,9 @@
 -- A small outside for running examples: a clean folder in memory. It is no part of what Julia means. The runners of `compare.py` and of the
--- yardstick play a program with it. It knows flat names of ordinary files, no folders, links, permissions or other processes. A write can be
--- seen at once. Each open gets a number of its own, also after a close, and a file lives on without its name. All times are zero.
+-- yardstick play a program with it. It knows flat names of ordinary files, no folders, links, permissions or other processes. Each open
+-- gets a number of its own, also after a close, and a file lives on without its name.
+-- Julia keeps what a stream writes, and what it has read ahead, in a buffer that isn't defined. So a stream that writes has its file for itself:
+-- until it's closed, no other stream can open the file, nobody can remove it, and after the first write nobody can examine it.
+-- Its machine is of its own too: the user is root, the umask 022, the files are the numbers 1, 2 and so on of device 1, and the clock stands still.
 -- What Julia's lowerer said is recorded with the image, for one program after another in the order of its calls. That is no part of the expected answer.
 -- What it can't answer, it refuses, and then the run stops.
 from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌
@@ -13,6 +16,7 @@ from julia.State use Datum, Request, Text, Val, number, system, write
 use julia.State as S
 from julia.Lists use all_of, find, from, join, len, nth, same, set, upto
 from julia.Outside use is
+from julia.Floats use double, float, whole
 from julia.Bytes use byte_list
 
 pub record Handle : Type 0 where
@@ -21,6 +25,7 @@ pub record Handle : Type 0 where
   pub is_open : Bool
   pub reads : Bool
   pub writes : Bool
+  pub wrote : Bool
 
 pub record Host : Type 0 where
   pub names : List (Text × ℕ)
@@ -48,28 +53,34 @@ abbrev named : Host → Text → Option (ℕ × ℕ)  -- where in the list, and 
 named h p = elim (find (λ kv. same kv.0 p) h.names 0) [ some (i, (_, k)) ↦ some (i, k) | none ↦ none ]
 
 abbrev opened : Host → ℕ → ℕ → ℕ → Reply
-opened h k rd wr = answer (record h { streams = join h.streams [ record { file = k; pos = 0; is_open = true; reads = eqb rd 1; writes = eqb wr 1 } ] }) (3 + len h.streams)
+opened h k rd wr = answer (record h { streams = join h.streams [ record { file = k; pos = 0; is_open = true; reads = eqb rd 1; writes = eqb wr 1; wrote = false } ] }) (3 + len h.streams)
+
+-- Is there an open stream of file k for which this is true?
+abbrev held : (Handle → Bool) → Host → ℕ → Bool
+held p h k = elim (find (λ s. s.is_open && eqb s.file k && p s) h.streams 0) [ some _ ↦ true | none ↦ false ]
 
 abbrev open_file : Host → Text → ℕ → ℕ → ℕ → ℕ → Reply
 open_file h p rd wr create trunc = cond (valid p)
   (elim (named h p) [
-      some (_, k) ↦ opened (record h { contents = cond (eqb trunc 1) (set h.contents k []) h.contents }) k rd wr
+      some (_, k) ↦ cond (held (λ s. s.writes || eqb wr 1) h k) none (opened (record h { contents = cond (eqb trunc 1) (set h.contents k []) h.contents }) k rd wr)
     | none ↦ cond (eqb create 1) (opened (record h { names = (p, len h.contents) ∷ h.names; contents = join h.contents [ [] ] }) (len h.contents) rd wr) none
     ]) none
 
--- An ordinary file, rw-r--r--, with one name, of user and group 0, in blocks of 4096.
-abbrev record_of : ℕ → ℕ → Text
-record_of k n = join (byte_list 8 1) (join (byte_list 8 33188) (join (byte_list 8 1) (join (all_of 24 0) (join (byte_list 8 (suc k)) (join (byte_list 8 n)
-  (join (byte_list 8 4096) (join (byte_list 8 (8 * ((n + 4095) / 4096))) (all_of 80 0))))))))
+-- An ordinary file, rw-r--r--, with one name, of user and group 0, in blocks of 4096. All its times are the clock's, in whole seconds.
+abbrev record_of : ℕ → ℕ → ℕ → Text
+record_of now k n = let time = join (byte_list 8 now) (all_of 8 0) in join (byte_list 8 1) (join (byte_list 8 33188) (join (byte_list 8 1) (join (all_of 24 0) (join (byte_list 8 (suc k)) (join (byte_list 8 n)
+  (join (byte_list 8 4096) (join (byte_list 8 (8 * ((n + 4095) / 4096))) (join (all_of 16 0)
+  (join time (join time (join time time)))))))))))
 
 abbrev NO_FILE : ℕ  -- libuv's -2
 NO_FILE = 4294967294
 
-abbrev by_name : Host → Text → Text → Reply
-by_name h op p = cond (valid p) (elim (named h p) [
+abbrev by_name : ℕ → Host → Text → Text → Reply
+by_name now h op p = cond (valid p) (elim (named h p) [
       none ↦ answer h NO_FILE
-    | some (i, k) ↦ cond (is op "unlink") (answer (record h { names = join (upto i h.names) (from (suc i) h.names) }) 0)
-        (elim (nth h.contents k) [ some bs ↦ some (S.bytes (record_of k (len bs)), h) | none ↦ none ])
+    | some (i, k) ↦ cond (held (λ s. cond (is op "unlink") s.writes s.wrote) h k) none
+        (cond (is op "unlink") (answer (record h { names = join (upto i h.names) (from (suc i) h.names) }) 0)
+        (elim (nth h.contents k) [ some bs ↦ some (S.bytes (record_of now k (len bs)), h) | none ↦ none ]))
     ]) none
 
 -- how many bytes up to this one, or to the end
@@ -100,7 +111,7 @@ on_stream h i s body op ds = cond (is op "isopen") (test h s.is_open) (cond (is 
     | S.bytes bs ∷ [] ↦
         let last = s.pos + len bs in
         cond (is op "write" && s.writes && leb s.pos (len body))
-          (answer (record h { contents = set h.contents s.file (join (upto s.pos body) (join bs (from last body))); streams = set h.streams i (record s { pos = last }) })
+          (answer (record h { contents = set h.contents s.file (join (upto s.pos body) (join bs (from last body))); streams = set h.streams i (record s { pos = last; wrote = true }) })
             (len bs)) none
     | number n ∷ [] ↦ cond (is op "ios_readall") (take h i s (from s.pos body) n (λ xs. xs)) none
     | number delim ∷ number n ∷ [] ↦
@@ -131,18 +142,25 @@ lowered h m ed = elim h.lowerings [
   | [] ↦ none
   ]
 
+-- What `time()` gives is a Float64.
+abbrev seconds : Datum → ℕ
+seconds (number a) = whole (float double a)
+seconds d = 0
+
 -- The answer, and the outside after it; none if it has none. All that isn't about files goes to the plain host of the runner.
 abbrev pub serve : (Request → Datum) → Host → Request → Reply
 serve plain h (write fd bs) = cond (leb fd 2) (some (plain (write fd bs), h)) (by_number h fd (bytes "write") [ S.bytes bs ])
 serve plain h (system op ds) =
   cond (is op "ios_file") (elim ds [ S.bytes p ∷ number rd ∷ number wr ∷ number create ∷ number trunc ∷ [] ↦ open_file h p rd wr create trunc | _ ↦ none ])
-  (cond (is op "jl_stat" || is op "jl_lstat" || is op "unlink") (elim ds [ S.bytes p ∷ [] ↦ by_name h op p | _ ↦ none ])
+  (cond (is op "jl_stat" || is op "jl_lstat" || is op "unlink") (elim ds [ S.bytes p ∷ [] ↦ by_name (seconds (plain (system (bytes "time") []))) h op p | _ ↦ none ])
   (cond (is op "jl_get_module_edition") (elim ds [ number m ∷ [] ↦ edition_of h m | _ ↦ none ])
   (cond (is op "jl_lower") (elim ds [ number m ∷ number ed ∷ _ ↦ lowered h m ed | _ ↦ none ])
   (cond (for_streams op) (elim ds [ number fd ∷ rest ↦ by_number h fd op rest | _ ↦ none ])
     (some (plain (system op ds), h))))))
 serve plain h q = some (plain q, h)
 
-abbrev pub refused : Request → Text
-refused (system op ds) = join (bytes "the host of this runner has no answer to ") op
-refused q = bytes "the host of this runner has no such stream"
+abbrev pub refused : Host → Request → Text
+refused h (system op ds) = cond (elim ds [ S.bytes p ∷ _ ↦ elim (named h p) [ some (_, k) ↦ held (λ s. true) h k | none ↦ false ] | _ ↦ false ])
+  (join op (bytes " of a file that another stream has open"))
+  (join (bytes "the host of this runner has no answer to ") op)
+refused h q = bytes "the host of this runner has no such stream"

@@ -79,7 +79,7 @@ play (suc n) k out err s h = elim s.over [
     some e ↦ (suc n, out, err, s)
   | none ↦ elim (asked (view s)) [
       some q ↦ elim (serve (host k) h q) [
-        none ↦ (suc n, out, err, record s { over = some (stops (unsupported (refused q))) })
+        none ↦ (suc n, out, err, record s { over = some (stops (unsupported (refused h q))) })
       | some (a, h) ↦ let after = move careful 0 (answers a) s in elim q [
           write fd bs ↦ cond (leb fd 1) (play n (suc k) (bs ∷ out) err after h)
             (cond (eqb fd 2) (play n (suc k) out (bs ∷ err) after h) (play n (suc k) out err after h))

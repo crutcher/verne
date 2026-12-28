@@ -19,6 +19,7 @@ did, and `table`, which reads what the definition wrote off the checker's answer
 import json, math, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
+os.umask(0o022)     # new files are rw-r--r--, as julia.Host says
 HERE = pathlib.Path(__file__).resolve().parent
 D = pathlib.Path(os.environ.get("DEFINITION", HERE.parent / "definition"))
 sys.path.insert(0, str(HERE.parent / "definition" / "tools"))
