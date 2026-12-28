@@ -13,7 +13,7 @@ directory, check the definition with the following command.
 nice -n 19 ./check.sh check --no-cache -j 1 --process-memory 3GiB src
 ```
 
-On 2026-12-28 it admitted 8,276 declarations in 79 modules. This also writes
+On 2026-12-28 it admitted 8,294 declarations in 79 modules. This also writes
 `antt-project.json`, which other folders here need and git ignores.
 
 To run a few functions of your own and compare them with Julia, see
