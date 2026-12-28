@@ -317,13 +317,17 @@ free for the maintainer's questions and the merges.
   is deleted only once nothing references it.
 - **Stacks are built bottom-up on one line of branches**, and merged bottom-up while the upper layers
   are still being built. Unrelated parallel PRs on the same files conflict.
-- **Message only live agents** (2026-12-28). The coordinator keeps the list of live agents in its
-  session scratchpad (`live_agents.txt`), and every agent reads it before each message it sends. A
-  message to an agent that has finished wakes it, possibly into a worktree that is now someone
-  else's. On 2026-12-28 stray messages woke six finished agents, twice into a worktree another agent
-  then held.
-- **Stop an agent before reusing its worktree:** stop it, update the live list, and only then brief
-  the next agent there.
+- **Address agents by role, resolved from the map at send time** (the maintainer, 2026-12-28: "Local
+  agent ids should live in a local map file, not memory"). The coordinator keeps the one map of live
+  agents, `scratch/agents.tsv` in the main checkout (git-ignored; a line per role, `role<TAB>id`):
+  `coordinator`, `lane-1`, `lane-2`, `T1`–`T4`, `tool-1`. Briefs, messages, issues and memory name
+  roles, never ids. In the same turn as each message, resolve the role
+  (`awk -F'\t' '$1=="lane-1"{print $2}' scratch/agents.tsv`) and send to what it prints; a role
+  marked `-` has no live agent, so message the coordinator instead. A message to an agent that has
+  finished wakes it, possibly into a worktree that is now someone else's: on 2026-12-28 stray messages
+  to stale ids woke seven finished agents, twice into a worktree another agent then held.
+- **Stop an agent before reusing its worktree:** stop it, update the map (`scratch/agents.tsv`), and
+  only then brief the next agent there.
 - **A merge lane never ends its run while a batch is in flight** (2026-12-28). A lane waiting on the
   other lane, or on a presubmit, arms a background waiter first: a loop that polls `origin/main` (or
   the awaited branch) every few minutes, for a bounded time, and wakes it. A lane that stopped to wait

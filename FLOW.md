@@ -38,7 +38,7 @@ than make/drop/re-make them").
   keys, eval_ir), so every batch forced rebases, ports and dropped PRs.
 - **Starting an agent:** it gets no isolated worktree of its own. Its brief names a free pool
   worktree, and it checks there that `git status` is clean, then starts its branch with
-  `git switch -c crutcher/<ref>/<name> BASE`. The coordinator's live list records which worktree each
+  `git switch -c crutcher/<ref>/<name> BASE`. The coordinator records which worktree each
   running agent holds ([META_CYCLE.md](docs/META_CYCLE.md#concurrency)).
 - **Before resuming a finished agent,** check that its old worktree hasn't been given to another
   agent, and if it has, name a free one in the message. On 2026-12-25, an agent resumed in a
