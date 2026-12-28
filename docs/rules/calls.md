@@ -15,7 +15,7 @@ println(f())
 ```
 
 The manual describes `f()` as a call with all the defaults
-([methods](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/methods.md#L883)). It doesn't say whether that call goes through `f(1)` when
+([methods](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/methods.md#L883)). It doesn't say whether that call goes through `f(1)` when
 a default uses an earlier argument. 1.14 fills in both at once. 1.13 called `f(1)`, found the new method, and
 printed 2.
 
@@ -30,8 +30,8 @@ println(f((1, 2)))
 ```
 
 The default `z=x` reads the global `x`. The manual says that a default sees the arguments before it
-([scope](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/functions.md#L889)), and that `(x, y)` is unpacked by an assignment
-([unpacking](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/functions.md#L586)). It doesn't say whether the unpacked names count as
+([scope](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/functions.md#L889)), and that `(x, y)` is unpacked by an assignment
+([unpacking](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/functions.md#L586)). It doesn't say whether the unpacked names count as
 arguments. Every version since 1.10 prints this.
 
 **`Type{Int}` matches `Int`, but `Tuple{Type{Int}}` doesn't match the type of `(Int,)`.**
@@ -44,7 +44,7 @@ println((f(Int), typeof((Int,)) <: Tuple{Type{Int}}))
 ```
 
 A tuple's type holds the type of each element
-([tuple types](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/types.md#L986)), and the type of `Int` is `DataType`. So
+([tuple types](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/types.md#L986)), and the type of `Int` is `DataType`. So
 `typeof((Int,))` is `Tuple{DataType}`, which also holds `(String,)`. A call looks at the argument itself,
 and finds the method.
 
@@ -61,7 +61,7 @@ println((before, now()))
 # (2, 3); 1.14.0-rc1: (2, 2)
 ```
 
-`a...` passes the values that the array contains ([splatting](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/functions.md#L667)). The
+`a...` passes the values that the array contains ([splatting](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/functions.md#L667)). The
 name `v` is constant, but its elements aren't. 1.13 and 1.14.0-rc1 keep the elements from when `now` was
 compiled. 1.14.0-rc2 is right again (`JuliaLang/julia#65826`).
 
@@ -78,5 +78,5 @@ println((P()^n, P()^2))
 ```
 
 An exponent written as an integer goes to `Base.literal_pow`, which can be specialized for that exponent
-([docstring of `^`](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/base/promotion.jl#L472)). Without a method there, it calls `^`, so most types never
+([docstring of `^`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/promotion.jl#L472)). Without a method there, it calls `^`, so most types never
 show the difference.

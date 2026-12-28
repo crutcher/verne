@@ -33,5 +33,5 @@ the Rattle stream is notes only: no Rattle edits, forks, builds or bootstraps he
 
 | Source | What to look for | Issue |
 |---|---|---|
-| https://github.com/JuliaLang/julia (release branches, NEWS.md) | The reference version's progress (1.14 rc1, then final), and changes to lowering or Base that our ports follow | #366 |
+| https://github.com/JuliaLang/julia (release branches, NEWS.md) | The reference version's progress (1.14.0-rc2, then 1.14.0), and changes to lowering or Base that our ports follow | #366, #3099 |
 | JuliaSyntax and JuliaLowering (as packages, and as vendored in the julia repository) | Lowering's contract, which our IR follows (IR parity) | #368 |

@@ -206,7 +206,7 @@ program that shows it; most say which Julia versions have it. Where Verne behave
 purpose, rather than copying the bug, [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md) allows it
 and a case in [variants/](variants/README.md) says why; the same index lists the fixes in the
 maintainer's fork of Julia. Reporting them upstream is
-[#245](https://github.com/crutcher/verne/issues/245). Open now, 60:
+[#245](https://github.com/crutcher/verne/issues/245). Open now, 58:
 
 - **Subtyping (`<:`)**
   - [#540](https://github.com/crutcher/verne/issues/540): unsound on tuples of unions, accepting a
@@ -233,8 +233,6 @@ maintainer's fork of Julia. Reporting them upstream is
     a `where` clause declares its variables.
   - [#1147](https://github.com/crutcher/verne/issues/1147): `Type{Int}` stops being under a union
     with `DataType` and `UnionAll` once the union has more than 32 members (1.14).
-  - [#1148](https://github.com/crutcher/verne/issues/1148): throws a `TypeError` instead of
-    answering, when a variable's only value makes an impossible type (1.14).
   - [#1149](https://github.com/crutcher/verne/issues/1149): writes outside its stack, and crashes,
     for a tuple of 32,768 unions.
   - [#1188](https://github.com/crutcher/verne/issues/1188): a type that appears in its own supertype
@@ -272,8 +270,8 @@ maintainer's fork of Julia. Reporting them upstream is
     declared again with another type.
   - [#974](https://github.com/crutcher/verne/issues/974): declaring the same `typegroup` again makes
     new types when they refer to each other (1.14).
-  - [#1042](https://github.com/crutcher/verne/issues/1042): `fieldtype` cuts its index to 32 bits,
-    so `fieldtype(P, 2^32 + 1)` is the first field's type.
+  - [#3098](https://github.com/crutcher/verne/issues/3098): a name that a module imports and gets
+    back from its submodule is lost without a warning (new in 1.14.0-rc2). Verne refuses such imports.
 - **Lowering: loops, closures and scope**
   - [#936](https://github.com/crutcher/verne/issues/936): closures made in a loop no longer share a
     variable from outside it, and return old values (1.14).
@@ -324,8 +322,6 @@ maintainer's fork of Julia. Reporting them upstream is
     `Symbol` of an `AbstractString` are inferred as `Any` (1.14).
   - [#1476](https://github.com/crutcher/verne/issues/1476): `last` of `Iterators.filter` over a
     `BitSet` throws, and `last` of an empty `product` or `enumerate` returns a tuple.
-  - [#1488](https://github.com/crutcher/verne/issues/1488): type inference throws a `BoundsError`
-    on a `try` nested in a `try` after a `return`; the call still answers, without inferred code.
   - [#1584](https://github.com/crutcher/verne/issues/1584): a design gap, not a bug: code can't ask
     whether a collection can be iterated backwards, which is behind #1011 and #1476.
   - [#1655](https://github.com/crutcher/verne/issues/1655): a compiled `try` doesn't catch a

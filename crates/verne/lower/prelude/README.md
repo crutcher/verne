@@ -5,8 +5,9 @@ These are the methods that must call code a program can change (docs/design/arra
 maintainer's answer on #1996, A+C): a host builtin never calls back into the program, so a method that
 must, such as the generic `first(itr)` that calls the program's `iterate`, is Julia's own text here.
 
-**What is here.** `base/*.jl`, one file for each of rc1's files it draws on, run in path order. Every block
-of text is rc1's (Julia 1.14.0-rc1, commit `31c5bbd047`), byte for byte, under a pin that names its lines:
+**What is here.** `base/*.jl`, one file for each of the reference Julia's files it draws on, run in path order.
+Every block of text is the reference's (Julia 1.14.0-rc2, commit `ca0c5c992f`), byte for byte, under a
+pin that names its lines:
 
 ```julia
 #@ base/tuple.jl:163-172

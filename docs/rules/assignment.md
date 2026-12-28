@@ -14,7 +14,7 @@ println(z)
 # (1, 2); 1.14.0-rc1 and rc2: 1
 ```
 
-The manual says so of every assignment ([value](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/variables.md#L169)). Julia unpacks into
+The manual says so of every assignment ([value](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/variables.md#L169)). Julia unpacks into
 `x` first, and then reads `x` again to set `z`. Every version since 1.10 does that. A repair is open
 (`JuliaLang/julia#66178`).
 
@@ -30,7 +30,7 @@ println(a)
 
 The right-hand side is the array itself, not a copy, but both elements are read before one is stored. Storing
 `a[2]` first and then reading it would give `[1, 1]`. Julia's tests hold this case
-([no mutation](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/test/syntax.jl#L3173)).
+([no mutation](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/test/syntax.jl#L3173)).
 
 **`y = (b.n = 1.0)` sets `y` to 1.0, although the field stores the integer 1.**
 *promised* · Exact · Verne agrees
@@ -46,7 +46,7 @@ println((y, b.n))
 ```
 
 The field converts what it's given. The assignment still has the value of its right-hand side
-([value](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/variables.md#L169)), not the value that was stored. So `y = b.n = 1.0` can leave
+([value](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/variables.md#L169)), not the value that was stored. So `y = b.n = 1.0` can leave
 `y` and `b.n` with different types.
 
 **A typed variable doesn't call your `convert` for a value that already has the type.**
@@ -61,8 +61,8 @@ println(f(D()))
 ```
 
 The manual says that every assigned value is converted with `convert`
-([declarations](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/types.md#L85)), and that `convert` is expected to return such a value as it
-is ([conversion](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/doc/src/manual/conversion-and-promotion.md#L133)). Only a `convert` that breaks the second
+([declarations](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/types.md#L85)), and that `convert` is expected to return such a value as it
+is ([conversion](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/doc/src/manual/conversion-and-promotion.md#L133)). Only a `convert` that breaks the second
 rule shows whether it's called. Every version since 1.10 skips it.
 
 **`x[[1, 1]] .+= 1` adds one; through a view, it adds two.**
@@ -79,6 +79,6 @@ println((x, y))
 ```
 
 The docstring describes an update as `A[:] = broadcast(f, A, B)`
-([`broadcast!`](https://github.com/JuliaLang/julia/blob/31c5bbd047612f15edd28bc59753774b3a217f99/base/broadcast.jl#L872)), which gives 2 in both cases. Through the view, the second addition
+([`broadcast!`](https://github.com/JuliaLang/julia/blob/ca0c5c992f978e223b91217c95ee1c758f5b1eba/base/broadcast.jl#L872)), which gives 2 in both cases. Through the view, the second addition
 reads what the first one stored. Julia's authors have left this open since 2019 (`JuliaLang/julia#31392`). Every
 version since 1.10 prints this.

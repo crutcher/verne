@@ -1,4 +1,4 @@
-# The small prelude (#2065): Julia 1.14.0-rc1's own text, each block pinned to its lines by the `#@` line
+# The small prelude (#2065): the reference Julia's own text, each block pinned to its lines by the `#@` line
 # above it. Checked by tools/typescript/src/prelude.ts --check; see ../README.md.
 
 #@ base/operators.jl:181-181
@@ -25,11 +25,11 @@ const ≠ = !=
 #@ base/operators.jl:486-486
 const ≥ = >=
 
-#@ base/operators.jl:1268-1268
+#@ base/operators.jl:1269-1269
 !=(x) = Fix2(!=, x)
 
-#@ base/operators.jl:1281-1281
+#@ base/operators.jl:1282-1282
 >=(x) = Fix2(>=, x)
 
-#@ base/operators.jl:1307-1307
+#@ base/operators.jl:1308-1308
 >(x) = Fix2(>, x)
