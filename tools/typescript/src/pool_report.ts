@@ -83,7 +83,7 @@ const CLASSES: [string, RegExp][] = [
   ["difftest", /difftest\.py|mutants\.py|compare_julia|conformance/],
   ["rebase", /git (rebase|merge|cherry-pick)/],
   ["merge", /gh pr merge|gh stack merge|ship\.sh/],
-  ["schedule", /schedule\.py|trajectory\.py|handoff\.sh/],
+  ["schedule", /schedule\.py|trajectory\.(py|ts)|handoff\.sh/],
   ["gh", /\bgh /],
   ["sleep", /^\s*sleep \d+\s*$|\bsleep \d{2,}/m],
   ["git", /\bgit /],
