@@ -3,6 +3,7 @@
 **What was found:** [the definition of Julia](../definition) can run a function of `Base` on an `Int64` that nobody knows, with its own step unchanged. What comes out is a small
 program of questions about the input, proved to end as the definition's run does, for all 2^64 inputs. The proof that this is right is one lemma and not one for each of the definition's 445 primitives.
 Two unknown inputs need nothing new, and a second lemma covers a question that a primitive answers inside of one move.
+**Vectors of unknown length, and loops over them, are in [arrays](arrays).** The rest of this page is about numbers, characters and Booleans.
 
 | Function of `Base` | Moves | Questions, ends | Proved, for every `Int64` |
 |---|---|---|---|
@@ -36,7 +37,7 @@ k (if q then a else b)  =  if q then k a else k b
 `Lookup.certify` reads the operands at one place in a run. That it read the right ones isn't assumed: AnTT computes the move and what was read, and compares them.
 
 [unknown-inputs](../unknown-inputs) has the same aim by another road: its script writes a program and a proof for each function, which replays the definition piece by piece, and it handles loops, vectors and new objects.
-Here there is no proof for each function to write, but so far only code without loops, on numbers, characters and Booleans.
+Here there is no proof for each function to write as long as the code has no loop; in [arrays](arrays) three loops are proved by hand.
 
 ## What is proved
 
@@ -84,8 +85,8 @@ So 8 of 10 with the first lemma, and 9 of 10 with both.
 
 ## Where it stops
 
-- **Loops** whose number of turns depends on the input. Each turn is a new question, and nothing here does induction. The scripts in unknown-inputs do.
-- **What's in an array**, as input or as result. An ending holds a reference, and the theorems don't follow it.
+- **Loops** whose number of turns depends on the input. Each turn is a new question. [arrays](arrays) does the induction for three loops, by hand. The scripts in unknown-inputs write it.
+- **What's in an array**, as input or as result. An ending holds a reference, and the theorems of this page don't follow it. Those in [arrays](arrays) do.
 - **Other primitives that decide inside.** The table covers the two families of division. A memory copy tests its length in the same way, by the code; that wasn't tried.
 - Each question can double the number of ends.
 - **What the theorems don't say.** They are about the definition, not about Julia. They are about one finite image, and that the exporter wrote what Julia has is trusted. They say nothing about speed.
@@ -121,13 +122,14 @@ under `$WORK`, or where `mktemp` puts it; `--keep` leaves it there. `--warm` use
 | [Sign.antt](src/Sign.antt), [Negate.antt](src/Negate.antt) | the second and third example |
 | [Guard.antt](src/Guard.antt), [Table.antt](src/Table.antt), [Lookup.antt](src/Lookup.antt), [Divide.antt](src/Divide.antt) | the second lemma, the table of binary intrinsics, the operands at a place in a run, and `div(1, x)` without and with them |
 | [draw](draw) | the ten drawn functions, `div` and `rem`: the draw, their images, proofs and comparisons with Julia. [Scan.antt](draw/src/Scan.antt) finds the six places in `fldmod1` that were first chosen by hand |
-| [image.jl](image.jl), [trials.jl](trials.jl) | the images, and the comparisons with Julia |
+| [arrays](arrays) | vectors of unknown length: 20 array functions of `Base` drawn by lot, ten of them proved |
+| [image.jl](image.jl), [trials.jl](trials.jl), [prepare.sh](prepare.sh) | the images, the comparisons with Julia, and the start of both `run.sh` |
 | [first](first) | the experiment before this one: the same idea on a small machine of its own, for 15 programs that define methods while they run, with [its report](first/REPORT.md). It asks on which inputs two rules of Julia differ |
 
 ## Next
 
-1. **What's in an array.** Read the memory behind a returned reference in the final state, as `Wall` does for two known calls, and prove it for an unknown input: first for a new array of known length, then for `digits` with a known number of turns.
-2. **Loops.** One turn of a loop is a run without a loop, so the search can find its splits. What is missing is the state that stays the same from turn to turn, and induction over it.
+1. **`digits`**, the one of the ten that is left: a loop and a new array of a length that depends on the input. [arrays](arrays) has both, but not yet together.
+2. **Loops without a hand.** What is missing is a script that finds the state that stays the same from turn to turn.
 3. **Can a debugger store a run as one example and a few changed cells?** `Whole.whole` gets a whole final state from two known ones and six changed places. Compare snapshots at the same stops of three runs, guess the edits, and check them on an open input. Start
    before the return, where the frame is still in use. Drop it if checking or storing the edits costs as much as running again from the last snapshot, or if the heap needs a new way to name objects for each program.
 4. **A search that also writes the proof.** For the drawn functions the places to split are found by `Scan`, but the answers and the steps between are written by hand. Then count on calls from all of `Base`:

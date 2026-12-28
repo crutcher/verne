@@ -1,0 +1,216 @@
+-- Observe results through finite paths. Each step selects a zero-based
+-- field of a struct or cell of an object. A MemoryRef shows its offset
+-- and gives access to its whole backing store, by absolute cell number.
+-- Two paths can ask whether they name the same object, even at different
+-- offsets. Unreachable objects and published addresses never enter a query.
+--
+-- Scope: words, structs, ref and item, with fixed reference-free type
+-- labels. Other leaves compare literally. This is no model of pointers.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Cell, Map, Obj, Ref, State, Ty, Val, Vals, bits, empty, gap, item, more, ref, returned, struct
+from julia.Lists use if_some, join, nth
+from julia.Maps use get, same_ref, side_is, side_self
+
+-- Keep a missing field distinct from a field without a value.
+abbrev pub Node : Type 0
+Node = Option Cell
+
+pub record Graph : Type 0 where
+  pub heap : Map Obj
+  pub roots : List Cell
+
+pub data Face : Type 0 where
+  missing : Face
+  unset : Face
+  word : Ty → ℕ → Face
+  inline : Ty → Face
+  object : Ty → Option (Ty × ℕ) → Face
+  backing : Ty → ℕ → Option (Ty × ℕ) → Face
+  literal : Val → Face
+
+abbrev pub head : Graph → Ref → Option (Ty × ℕ)
+head g r = if_some (get r g.heap) (λ o. (o.type, o.bytes))
+
+abbrev pub face : Graph → Node → Face
+face g none = missing
+face g (some none) = unset
+face g (some (some (bits t n))) = word t n
+face g (some (some (struct t vs))) = inline t
+face g (some (some (ref t r))) = object t (head g r)
+face g (some (some (item t r i))) = backing t i (head g r)
+face g (some (some v)) = literal v
+
+abbrev pub name : Node → Option Ref
+name (some (some (ref t r))) = some r
+name (some (some (item t r i))) = some r
+name _ = none
+
+abbrev pub shares : Option Ref → Option Ref → Bool
+shares (some r) (some s) = same_ref r s
+shares _ _ = false
+
+abbrev pub field : Vals → ℕ → Node
+field empty i = none
+field (more v vs) zero = some (some v)
+field (gap vs) zero = some none
+field (more v vs) (suc n) = field vs n
+field (gap vs) (suc n) = field vs n
+
+abbrev pub cell : Graph → Ref → ℕ → Node
+cell g r i = elim (get r g.heap) [ none ↦ none | some o ↦ nth o.cells i ]
+
+abbrev pub child : Graph → Node → ℕ → Node
+child g (some (some (struct t vs))) i = field vs i
+child g (some (some (ref t r))) i = cell g r i
+child g (some (some (item t r j))) i = cell g r i
+child g _ _ = none
+
+abbrev pub walk : Graph → List ℕ → Node → Node
+walk g [] x = x
+walk g (i ∷ p) x = walk g p (child g x i)
+
+-- A route starts with a root number. Callers can retain input roots too.
+abbrev pub Route : Type 0
+Route = ℕ × List ℕ
+
+abbrev pub end_of : Graph → Route → Node
+end_of g p = walk g p.1 (nth g.roots p.0)
+
+abbrev pub look : Graph → Route → Face
+look g p = face g (end_of g p)
+
+abbrev pub alias : Graph → Route → Route → Bool
+alias g p q = shares (name (end_of g p)) (name (end_of g q))
+
+-- Convenience for a returned value. Check the ending separately.
+abbrev pub result : State → Graph
+result s = record {
+  heap = s.heap;
+  roots = elim s.over [ some (returned v) ↦ [ some v ] | _ ↦ [] ];
+}
+
+abbrev pub peek : State → List ℕ → Face
+peek s p = look (result s) (0, p)
+
+-- All query answers agree iff there is a local correspondence.
+-- A correspondence need only cover the roots and their successors.
+-- The sharing law rules out both splitting one object and merging two.
+pub record Agree (g h : Graph) : Type 0 where
+  pub labels : (p : Route) → look g p ≡ look h p
+  pub sharing : (p q : Route) → alias g p q ≡ alias h p q
+
+pub record Match (g h : Graph) : Type 1 where
+  pub relates : Node → Node → Type 0
+  pub starts : (i : ℕ) → relates (nth g.roots i) (nth h.roots i)
+  pub next : (x y : Node) → relates x y → (i : ℕ) → relates (child g x i) (child h y i)
+  pub label : (x y : Node) → relates x y → face g x ≡ face h y
+  pub shared : (x y u v : Node) → relates x y → relates u v → shares (name x) (name u) ≡ shares (name y) (name v)
+
+mod _ (g h : Graph) (m : Match g h) where
+  along : (p : List ℕ) (x y : Node) → m.relates x y → m.relates (walk g p x) (walk h p y)
+  along [] x y e = e
+  along (i ∷ p) x y e = along p (child g x i) (child h y i) (m.next x y e i)
+
+  both : (p : Route) → m.relates (end_of g p) (end_of h p)
+  both p = along p.1 (nth g.roots p.0) (nth h.roots p.0) (m.starts p.0)
+
+  pub sound : Agree g h
+  sound = record {
+    labels = λ p. m.label (end_of g p) (end_of h p) (both p);
+    sharing = λ p q. m.shared (end_of g p) (end_of h p) (end_of g q) (end_of h q) (both p) (both q);
+  }
+
+snoc : (g : Graph) (p : List ℕ) (x : Node) (i : ℕ) →
+  walk g (join p [ i ]) x ≡ child g (walk g p x) i
+snoc g [] x i = refl
+snoc g (j ∷ p) x i = snoc g p (child g x j) i
+
+-- Match exactly the pairs that share a route.
+mod _ (g h : Graph) (a : Agree g h) where
+  abbrev paired : Node → Node → Type 0
+  paired x y = (p : Route) × (end_of g p ≡ x) × (end_of h p ≡ y)
+
+  extend : (x y : Node) → paired x y → (i : ℕ) → paired (child g x i) (child h y i)
+  extend x y (p, e, f) i =
+    ((p.0, join p.1 [ i ]),
+     snoc g p.1 (nth g.roots p.0) i ∙ ap (λ n. child g n i) e,
+     snoc h p.1 (nth h.roots p.0) i ∙ ap (λ n. child h n i) f)
+
+  marked : (x y : Node) → paired x y → face g x ≡ face h y
+  marked x y (p, e, f) = ap (face g) (sym e) ∙ a.labels p ∙ ap (face h) f
+
+  joined : (x y u v : Node) → paired x y → paired u v → shares (name x) (name u) ≡ shares (name y) (name v)
+  joined x y u v (p, e, f) (q, k, l) = rw (← e, ← f, ← k, ← l) (a.sharing p q)
+
+  pub complete : Match g h
+  complete = record {
+    relates = paired;
+    starts = λ i. ((i, []), refl, refl);
+    next = extend;
+    label = marked;
+    shared = joined;
+  }
+
+-- A sufficient condition that only mentions individual roots and objects.
+-- Keep can exclude arbitrary garbage. Its closure under all reached names
+-- is part of the Copy evidence on roots, inline fields and stored cells.
+pub data Copy (f : Ref → Ref) (Keep : Ref → Type 0) : Node → Node → Type 0 where
+  absent : Copy f Keep none none
+  vacant : Copy f Keep (some none) (some none)
+  atom : (t : Ty) (n : ℕ) → Copy f Keep (some (some (bits t n))) (some (some (bits t n)))
+  boxed : (t : Ty) (r : Ref) → Keep r →
+    Copy f Keep (some (some (ref t r))) (some (some (ref t (f r))))
+  indexed : (t : Ty) (r : Ref) (n : ℕ) → Keep r →
+    Copy f Keep (some (some (item t r n))) (some (some (item t (f r) n)))
+  pack : (t : Ty) (us vs : Vals) → ((i : ℕ) → Copy f Keep (field us i) (field vs i)) →
+    Copy f Keep (some (some (struct t us))) (some (some (struct t vs)))
+
+mod _ (g h : Graph) (f : Ref → Ref) (Keep : Ref → Type 0)
+      (inj : (r s : Ref) → f r ≡ f s → r ≡ s)
+      (roots : (i : ℕ) → Copy f Keep (nth g.roots i) (nth h.roots i))
+      (heads : (r : Ref) → Keep r → head g r ≡ head h (f r))
+      (cells : (r : Ref) → Keep r → (i : ℕ) → Copy f Keep (cell g r i) (cell h (f r) i)) where
+  names : (x y : Node) → Copy f Keep x y → name y ≡ if_some (name x) f
+  names _ _ absent = refl
+  names _ _ vacant = refl
+  names _ _ (atom t n) = refl
+  names _ _ (boxed t r k) = refl
+  names _ _ (indexed t r n k) = refl
+  names _ _ (pack t us vs d) = refl
+
+  labels : (x y : Node) → Copy f Keep x y → face g x ≡ face h y
+  labels _ _ absent = refl
+  labels _ _ vacant = refl
+  labels _ _ (atom t n) = refl
+  labels _ _ (boxed t r k) = ap (object t) (heads r k)
+  labels _ _ (indexed t r n k) = ap (backing t n) (heads r k)
+  labels _ _ (pack t us vs d) = refl
+
+  down : (x y : Node) → Copy f Keep x y → (i : ℕ) → Copy f Keep (child g x i) (child h y i)
+  down _ _ absent i = absent
+  down _ _ vacant i = absent
+  down _ _ (atom t n) i = absent
+  down _ _ (boxed t r k) i = cells r k i
+  down _ _ (indexed t r n k) i = cells r k i
+  down _ _ (pack t us vs d) i = d i
+
+  unchanged : (a b : Option Ref) → shares a b ≡ shares (if_some a f) (if_some b f)
+  unchanged none b = refl
+  unchanged (some r) none = refl
+  unchanged (some r) (some s) = grind (side_is r s, side_is (f r) (f s), side_self, inj r s)
+
+  link : (x y u v : Node) → Copy f Keep x y → Copy f Keep u v → shares (name x) (name u) ≡ shares (name y) (name v)
+  link x y u v a b = rw (names x y a, names u v b) (unchanged (name x) (name u))
+
+  pub renamed : Agree g h
+  renamed = sound g h (record {
+    relates = Copy f Keep;
+    starts = roots;
+    next = down;
+    label = labels;
+    shared = link;
+  })
