@@ -30,7 +30,7 @@ from Rattle.ir.specs use user,
     Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, static_param, enter, leave, pop_exception, the_exception, latestworld, declare_type, declare_struct, new_struct, reserve_struct, fill_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Store use base_globals_of, bodies_of, defs_of, globals_of, heap_of, modules_of, with_bodies, with_defs, with_globals,
-    newest, append
+    newest, append, Version
 from Rattle.eval.specs.Process use Process, Event, quiet_p, find, held, is_imported, assignable, declare, emit, printed, start, uncaught, BindingKind, Global, kind_of, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
@@ -88,43 +88,53 @@ pub record Handler : Type 0 where
 -- static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level; the
 -- handlers open in it, the innermost last (RFC 02); and the exceptions its catch blocks are handling, the
 -- newest last (#1637). A callee starts with neither: a handler is its activation's own, and what a catch
--- block handles is only the frame's that caught it (`the_exception` reads the newest).
+-- block handles is only the frame's that caught it (`the_exception` reads the newest). Last, the frame's
+-- version handle (ADR 0010 case 0001, #2878): the version of the store it runs in, a world in Julia's words
+-- (#654). A run's first frame starts at the newest, a callee's at its caller's, and `latestworld` moves it
+-- to the newest again; a frame holds no other part of the store.
 pub record Frame : Type 0 where
   pub slots : List (Option Value)
   pub values : List (Option Value)
   pub statics : List (Option Value)
   pub handlers : List Handler
   pub excs : List Exception
+  pub at : Version
 
+-- The running frame and the process. The version the machine runs in is its frame's (`frame_at`).
 pub record Machine : Type 0 where
   pub frame : Frame
   pub process : Process
-  -- The world the frame runs in (#654): the newest when it starts, and again after each `latestworld`.
-  pub world : ℕ
+
+-- The version the running frame is at: what dispatch reads.
+abbrev pub frame_at : Machine → Version
+frame_at m = Frame.at (Machine.frame m)
 
 -- The frame of a new run: every slot undefined, and no statement run.
 abbrev pub entry : Code → Process → Machine
 entry ci p =
   record { frame = record { slots = replicate (length (co.slotnames ci)) none;
-                            values = replicate (length (co.statements ci)) none; statics = []; handlers = []; excs = [] };
-           process = p; world = newest p }
+                            values = replicate (length (co.statements ci)) none; statics = []; handlers = []; excs = [];
+                            at = newest p };
+           process = p }
 
 -- Slot `s` (from 1) set to `x` (none makes it undefined).
 abbrev pub put_slot : ℕ → Option Value → Machine → Machine
 put_slot s x m =
   record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m);
-             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m) };
-           process = Machine.process m; world = Machine.world m }
+             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m);
+             at = frame_at m };
+           process = Machine.process m }
 
 -- Statement `i`'s value (from 1).
 abbrev pub put_value : ℕ → Value → Machine → Machine
 put_value i v m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v);
-             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m) };
-           process = Machine.process m; world = Machine.world m }
+             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m);
+             at = frame_at m };
+           process = Machine.process m }
 
 abbrev pub with_process : Process → Machine → Machine
-with_process p m = record { frame = Machine.frame m; process = p; world = Machine.world m }
+with_process p m = record { frame = Machine.frame m; process = p }
 
 -- The process, as a part of the machine (#838): builtins and `apply_type` act on it alone (`zoom`).
 abbrev pub machine_process : Lens Machine Process
@@ -136,9 +146,13 @@ machine_process = record {
   set-set = λ p q m. refl;
 }
 
--- The frame moved to world `w` (`latestworld`, #654).
-abbrev pub with_world : ℕ → Machine → Machine
-with_world w m = record { frame = Machine.frame m; process = Machine.process m; world = w }
+-- The frame moved to version `w` (`latestworld`, #654; a catch).
+abbrev pub with_world : Version → Machine → Machine
+with_world w m =
+  record { frame = record { slots = Frame.slots (Machine.frame m); values = Frame.values (Machine.frame m);
+             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m);
+             at = w };
+           process = Machine.process m }
 
 -- ---- Catching (RFC 02, #1637): the one place that decides whether an activation catches, for both evaluators
 --
@@ -164,8 +178,8 @@ rest l = take (length l - 1) l
 abbrev pub with_handling : List Handler → List Exception → Machine → Machine
 with_handling hs ys m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = Frame.values (Machine.frame m);
-             statics = Frame.statics (Machine.frame m); handlers = hs; excs = ys };
-           process = Machine.process m; world = Machine.world m }
+             statics = Frame.statics (Machine.frame m); handlers = hs; excs = ys; at = frame_at m };
+           process = Machine.process m }
 
 -- Whether a program may catch an exception of kind `k`: never a refusal (a construct or foreign call Verne
 -- doesn't support, `Unsupported`), running out of fuel (`Exhausted`), or the call-depth limit
@@ -366,12 +380,13 @@ inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? st
   | none ↦ unsupported
 ]
 
--- The callee's frame: slot 1 the function, then the arguments, the rest undefined; in the caller's world.
+-- The callee's frame: slot 1 the function, then the arguments, the rest undefined; at the caller's version.
 abbrev pub call_entry : Code → List Value → Machine → Machine
 call_entry body vals m = record {
   frame = record { slots = map some vals ++ replicate (length (co.slotnames body) - length vals) none;
-                   values = replicate (length (co.statements body)) none; statics = []; handlers = []; excs = [] };
-  process = Machine.process m; world = Machine.world m }
+                   values = replicate (length (co.statements body)) none; statics = []; handlers = []; excs = [];
+                   at = frame_at m };
+  process = Machine.process m }
 
 -- What the callee's run gives the caller: its value or exception, its process, and the binding's state.
 -- Running out of fuel inside a call is `exhausted`, which `eval_ir` makes the run's end.
@@ -406,16 +421,17 @@ abbrev pub ready_m : MS Machine Value → MS Machine Called
 ready_m k m = (map_step ready (k m).0, (k m).1)
 
 -- The callee's first frame: slot 1 the function, then the arguments, the rest undefined; no statement
--- run.
-abbrev pub entry_frame : Code → List Value → Frame
-entry_frame body vals = record {
+-- run; at version `w`, its caller's.
+abbrev pub entry_frame : Code → List Value → Version → Frame
+entry_frame body vals w = record {
   slots = map some vals ++ replicate (length (co.slotnames body) - length vals) none;
   values = replicate (length (co.statements body)) none;
-  statics = []; handlers = []; excs = [] }
+  statics = []; handlers = []; excs = []; at = w }
 
 -- A frame with the static parameters' values `vs` (#1236, layer 4b).
 abbrev pub with_statics : List (Option Value) → Frame → Frame
-with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs; handlers = Frame.handlers fr; excs = Frame.excs fr }
+with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs; handlers = Frame.handlers fr; excs = Frame.excs fr;
+  at = Frame.at fr }
 
 -- Dispatch exposes a pin or the least supported type on the successful
 -- choice (GSearch.supplied, case 0011). Preserve every position. In
@@ -485,16 +501,16 @@ s_apply bs dl fv vs m =
         | none ↦ cond (cs.val_callee fv) (val_m vs m2) (stop (open_refusal fv), m2) ]
     | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
         (cond (uh.unheld ty.0 (pr.Defs.decls defs) (fn_name fv) ct (uh.win_ids ty.0 (pr.Defs.decls defs) (pr.Defs.table defs)
-            (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (Machine.world m) ct))
-            (uh.win_own (d.with_store ty.0 defs) (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (Machine.world m) ct)))
+            (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct))
+            (uh.win_own (d.with_store ty.0 defs) (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct)))
           (stop (refused 1584), m2)
-        (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (Machine.world m) ct) [
+        (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct) [
           | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
               | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
                   | some body ↦ elim (args_for body vs) [
                       | some xs ↦
-                          let sp = statics_at (d.with_store ty.0 defs) (Machine.world m) ct k in
-                          (done (enter (suc (Entry.method e)) (with_statics sp.1 (entry_frame body (fv ∷ xs)))),
+                          let sp = statics_at (d.with_store ty.0 defs) (frame_at m) ct k in
+                          (done (enter (suc (Entry.method e)) (with_statics sp.1 (entry_frame body (fv ∷ xs) (frame_at m)))),
                             with_process (with_defs (d.with_store sp.0 defs) p) m)
                       | none ↦ (stop unsupported, m2)
                     ]
@@ -503,8 +519,8 @@ s_apply bs dl fv vs m =
               | none ↦ (stop unsupported, m2)
             ]
           | NoMethod ↦ cond (cl.open_reached ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) ct) (stop (refused 1582), m2) (cond (sys_own fv) (stop (refused 1583), m2) (cond (is_inst fv)
-              (stop (inst_error ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (Machine.world m) ct fv vs), m2)
-              (let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_shown fv) (Machine.world m) ct in
+              (stop (inst_error ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (frame_at m) ct fv vs), m2)
+              (let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_shown fv) (frame_at m) ct in
                cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0))
                  (cond (num_ctor ty.0 (pr.Defs.decls defs) dl) (ctor_convert fv vs m2) (stop (ctor_refusal ty.0 (pr.Defs.decls defs) dl), m2))
                  (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2))))
@@ -517,9 +533,10 @@ s_apply bs dl fv vs m =
         (stop unsupported, m2)
   ]
 
--- The machine with frame `fr`: a callee's first, in its caller's world and process.
+-- The machine with frame `fr`: a callee's first, in its caller's process (its version is its own, which
+-- `entry_frame` took from its caller).
 abbrev pub with_frame : Frame → Machine → Machine
-with_frame fr m = record { frame = fr; process = Machine.process m; world = Machine.world m }
+with_frame fr m = record { frame = fr; process = Machine.process m }
 
 -- Method body `b + 1`'s code (`code_at`'s numbering): a callee's code is always one of the program's.
 abbrev pub body_at : Option (List Code) → ℕ → Option Code
@@ -699,7 +716,7 @@ probe fv xs m =
   elim ty.1 [
     | none ↦ (none, m2)
     | some ct ↦ (cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
-        (some (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (Machine.world m) ct)) none, m2)
+        (some (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (frame_at m) ct)) none, m2)
   ]
 
 -- Whether declaration `t` is the program's, under the program's own abstract types up to `Any`, with
@@ -1668,7 +1685,7 @@ covered code i l =
 -- `pop_exception` name it by, is how many exceptions are being handled now.
 abbrev pub enter_m : Code → ℕ → ℕ → MS Machine Control
 enter_m ci i l m = (done next,
-  with_handling (handlers m ++ (record { target = l; world = Machine.world m;
+  with_handling (handlers m ++ (record { target = l; world = frame_at m;
       rebinds = rebinds_any (covered (co.statements ci) i l); bindings = pr.cur_count (Machine.process m) } ∷ []))
     (excs m) (put_value i (int (length (excs m))) m))
 
@@ -1969,13 +1986,12 @@ code_at ci bs zero = some ci
 code_at ci bs (suc b) = get_elem? (prog_bodies bs) b
 
 -- A caller waiting for its callee: its code, the statement it goes on at, the fuel it has left (#664: a
--- callee spends its own, as `runner` gives it), its frame and world, and where the value goes.
+-- callee spends its own, as `runner` gives it), its frame (with its version), and where the value goes.
 pub record Suspended : Type 0 where
   pub code : ℕ
   pub pc : ℕ
   pub fuel : ℕ
   pub frame : Frame
-  pub world : ℕ
   pub dest : Dest
 
 -- A request record (ADR 0010, case 0006): a foreign call's request, waiting on top of the stack for the
@@ -2001,9 +2017,9 @@ pub data Moved : Type 0 where
   going : State → Moved
   stopped : Result → Machine → Moved
 
--- The caller's frame and world again, with the process its callee left.
+-- The caller's frame again, so its version, with the process its callee left.
 abbrev pub resumed : Suspended → Machine → Machine
-resumed c m = record { frame = Suspended.frame c; process = Machine.process m; world = Suspended.world c }
+resumed c m = record { frame = Suspended.frame c; process = Machine.process m }
 
 -- What becomes of caller `c` once the callers above it have been tried (napes's `under`): if one of those
 -- caught, `c` still waits below it; if the exception left them all, `c` is asked (`catch_in`), with the fuel it
@@ -2040,7 +2056,7 @@ returned_to c cs v m = elim (deliver (Suspended.dest c) v (resumed c m)).0 [
 
 -- The caller, suspended at statement `i` of code `k` with `f` fuel left: it goes on after the statement.
 abbrev pub suspend : ℕ → ℕ → ℕ → Machine → Dest → Suspended
-suspend k i f m dst = record { code = k; pc = suc i; fuel = f; frame = Machine.frame m; world = Machine.world m; dest = dst }
+suspend k i f m dst = record { code = k; pc = suc i; fuel = f; frame = Machine.frame m; dest = dst }
 
 -- A step's control, in the machine, with `f` fuel left after the step. A call pushes the running
 -- activation, with room for `lim` callers (StackOverflowError past it, as `runner` at no depth left), and

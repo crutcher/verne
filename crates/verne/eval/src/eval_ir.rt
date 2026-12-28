@@ -75,25 +75,26 @@ pub struct Frame {
     pub handlers: Vec<Handler>,
     /// The exceptions the frame's catch blocks are handling, the newest last (#1637).
     pub excs: Vec<Exception>,
+    /// The frame's version handle (ADR 0010 case 0001, #2878): the store's version it runs in, a world in
+    /// Julia's words (#654).
+    pub at: u64,
 }
 
 impl Model for Frame {
     ghost Value = { spec.Frame };
-    ghost Frame = { λ slots values statics handlers excs. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs } };
+    ghost Frame = { λ slots values statics handlers excs at. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs; at = at } };
 }
 
-/// The frame and the process (`spec.Machine`).
+/// The frame and the process (`spec.Machine`); the version it runs in is the frame's.
 #[derive(Drop)]
 pub struct Machine {
     pub frame: Frame,
     pub process: Process,
-    /// The world the frame runs in (#654).
-    pub world: u64,
 }
 
 impl Model for Machine {
     ghost Value = { spec.Machine };
-    ghost Machine = { λ frame process world. record { frame = frame; process = process; world = world } };
+    ghost Machine = { λ frame process. record { frame = frame; process = process } };
 }
 
 /// Where control goes after a statement (`spec.Control`).
@@ -178,7 +179,7 @@ pub fn catch_in(y: Exception, m: &mut Machine) -> Caught
     match m.frame.handlers.pop() {
         None => Caught::Fail(y),
         Some(h) => {
-            m.world = h.world;
+            m.frame.at = h.world;
             m.frame.excs.push(y);
             Caught::Done(h.target)
         }
@@ -266,9 +267,8 @@ pub fn entry(ci: &Code, p: Process) -> Machine
 {
     let w = store::newest(&p);
     Machine {
-        frame: Frame { slots: undefined(code::slotnames(ci).len()), values: undefined(code::statements(ci).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() },
+        frame: Frame { slots: undefined(code::slotnames(ci).len()), values: undefined(code::statements(ci).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at: w },
         process: p,
-        world: w,
     }
 }
 
@@ -2488,7 +2488,7 @@ fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, de
         return Valued::Fail(Exception::Unsupported);
     }
     let body = &bs[k - 1];
-    let mut callee = Machine { frame: fr, process: empty_process(), world: m.world };
+    let mut callee = Machine { frame: fr, process: empty_process() };
     core::mem::swap(&mut callee.process, &mut m.process);
     let r = if depth == 0 {
         hear_trace(&mut callee, obs);
@@ -2682,13 +2682,12 @@ pub struct Suspended {
     pub pc: usize,
     pub fuel: u64,
     pub frame: Frame,
-    pub world: u64,
     pub dest: Dest,
 }
 
 impl Model for Suspended {
     ghost Value = { spec.Suspended };
-    ghost Suspended = { λ code pc fuel frame world dest. record { code = code; pc = pc; fuel = fuel; frame = frame; world = world; dest = dest } };
+    ghost Suspended = { λ code pc fuel frame dest. record { code = code; pc = pc; fuel = fuel; frame = frame; dest = dest } };
 }
 
 /// A request record (`spec.Pending`, ADR 0010 case 0006): a foreign call's request waiting on top of the
@@ -2742,9 +2741,9 @@ fn plain(r: Stepped) -> SStepped
 }
 
 /// The callee's first frame (`spec.entry_frame`): slot 1 the function, then the arguments, the rest
-/// undefined.
-fn entry_frame(body: &Code, fv: &Value, vs: &[Value]) -> Frame
-    ensures { result ≡ spec.entry_frame body.now (fv.now ∷ vs.now) }
+/// undefined; at version `at`, its caller's.
+fn entry_frame(body: &Code, fv: &Value, vs: &[Value], at: u64) -> Frame
+    ensures { result ≡ spec.entry_frame body.now (fv.now ∷ vs.now) at }
 {
     let mut slots: Vec<Option<Value>> = Vec::new();
     slots.push(Some(fv.clone()));
@@ -2755,7 +2754,7 @@ fn entry_frame(body: &Code, fv: &Value, vs: &[Value]) -> Frame
     while slots.len() < nslots {
         slots.push(None);
     }
-    Frame { slots, values: undefined(code::statements(body).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() }
+    Frame { slots, values: undefined(code::statements(body).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at }
 }
 
 /// Type handles as values (`map (rf.type_at st ds) hs`): a signature's argument types, for `owned_ref`.
@@ -2827,7 +2826,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
     if (ct >= 4294967296) | (store::defs_of(&m.process).store.len() > 4294967296) {
         return SValued::Fail(Exception::Unsupported);
     }
-    let found = dispatch_through(&mut m.process.store.defs, m.world, ct as u32);
+    let found = dispatch_through(&mut m.process.store.defs, m.frame.at, ct as u32);
     let Some(d) = found else {
         return SValued::Fail(Exception::Unsupported)
     };
@@ -2856,8 +2855,8 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             match args_for(body, vs) {
                 Some(xs) => {
                     // Its static parameters (#1236, layer 4b), in the frame its body runs in.
-                    let svs = statics_d(&mut m.process.store.defs, m.world, ct as u32, k);
-                    let mut fr = entry_frame(body, fv, &xs);
+                    let svs = statics_d(&mut m.process.store.defs, m.frame.at, ct as u32, k);
+                    let mut fr = entry_frame(body, fv, &xs, m.frame.at);
                     fr.statics = svs;
                     SValued::Done(Called::Enter(b + 1, fr))
                 }
@@ -2883,10 +2882,10 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             };
             // An instance's (#1661): `(::T)(…)`, or not callable.
             if is_inst(fv) {
-                return SValued::Fail(inst_error(&dfs.store, &dfs.decls, &dfs.table, bs, m.world, ct as u32, fv, vs));
+                return SValued::Fail(inst_error(&dfs.store, &dfs.decls, &dfs.table, bs, m.frame.at, ct as u32, fv, vs));
             }
             let name = fn_name(fv);
-            let cs = closest(&dfs.store, &dfs.decls, &dfs.table, bs, &fn_shown(fv), m.world, ct as u32);
+            let cs = closest(&dfs.store, &dfs.decls, &dfs.table, bs, &fn_shown(fv), m.frame.at, ct as u32);
             if is_typ(fv) & lacks_ctors(&dfs.store, &dfs.decls, dl, cs.len() == 0) {
                 if num_ctor(&dfs.store, &dfs.decls, dl) {
                     return ctor_convert(fv, vs, m);
@@ -2992,7 +2991,7 @@ fn probe(fv: &Value, xs: &[Value], m: &mut Machine) -> Option<Dispatched>
     if (ct >= 4294967296) | (store::defs_of(&m.process).store.len() > 4294967296) {
         return None;
     }
-    dispatch_through(&mut m.process.store.defs, m.world, ct as u32)
+    dispatch_through(&mut m.process.store.defs, m.frame.at, ct as u32)
 }
 
 /// A builtin's error from its call of `n`, refused where it went past a method of the program's
@@ -3732,7 +3731,7 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
             Outcome::Thrown(e) => SStepped::Fail(e),
         },
         Stmt::LatestWorld => {
-            m.world = store::newest(&m.process);
+            m.frame.at = store::newest(&m.process);
             SStepped::Done(SControl::Plain(Control::Next))
         }
     }
@@ -3798,7 +3797,7 @@ fn enter_stmt(ci: &Code, i: usize, l: usize, m: &mut Machine) -> Stepped
     let b = crate::process::cur_count(&m.process);
     let d = m.frame.excs.len();
     put_value(i, Value::Int(d as u64), m);
-    let w = m.world;
+    let w = m.frame.at;
     m.frame.handlers.push(Handler { target: l, world: w, rebinds: r, bindings: b });
     Stepped::Done(Control::Next)
 }
@@ -3920,14 +3919,13 @@ fn raised(e: Exception, s: &mut State) -> Option<Run>
                 s.pc = pc0;
                 return Some(Run::Finished(Outcome::Thrown(thrown)));
             }
-            Some(Suspended { code, pc, fuel, frame, world, dest }) => {
+            Some(Suspended { code, pc, fuel, frame, dest }) => {
                 // The left activation's frame goes with its caller's call into `gone`; only the call is read back.
                 let mut fr = frame;
                 core::mem::swap(&mut fr, &mut s.m.frame);
-                gone.push(Suspended { code, pc, fuel, frame: fr, world, dest });
+                gone.push(Suspended { code, pc, fuel, frame: fr, dest });
                 s.code = code;
                 s.fuel = fuel;
-                s.m.world = world;
             }
         }
     }
@@ -4000,9 +3998,8 @@ fn move_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) ->
         }
         SControl::Plain(Control::Returned(v)) => match s.callers.pop() {
             None => Some(Run::Finished(Outcome::Ok(v))),
-            Some(Suspended { code, pc, fuel, frame, world, dest }) => {
+            Some(Suspended { code, pc, fuel, frame, dest }) => {
                 s.m.frame = frame;
-                s.m.world = world;
                 s.code = code;
                 s.fuel = fuel;
                 match deliver(dest, v, &mut s.m) {
@@ -4038,7 +4035,7 @@ fn move_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) ->
             }
             let mut fr = fr;
             core::mem::swap(&mut fr, &mut s.m.frame);
-            s.callers.push(Suspended { code: s.code, pc: i + 1, fuel: f, frame: fr, world: s.m.world, dest: dest });
+            s.callers.push(Suspended { code: s.code, pc: i + 1, fuel: f, frame: fr, dest: dest });
             s.code = k;
             s.pc = 1;
             None
