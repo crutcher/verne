@@ -4,7 +4,7 @@ This package checks [`xir`](../README.md)'s `embed` and `erase` on the code that
 [`lower`](../../lower/README.md) makes: `erase(embed(c))` gives `c` back, field by field, and
 `ir::well_formed` gives the same verdict on both. `xir`'s `lemmas/Embed.antt` proves both for every
 `CodeInfo`; these laws check the code against the specs, on real code. A package of its own, since it
-needs `lower`, which will stand above `xir` once eval runs `XCode` (#1693), so as a test dependency of
+needs `lower`, which depends on `xir`, so as a test dependency of
 `xir` it would be a build cycle ([PITFALLS](../../../../docs/PITFALLS.md)).
 
 ## What it checks
@@ -18,9 +18,9 @@ needs `lower`, which will stand above `xir` once eval runs `XCode` (#1693), so a
   some code.
 
 - **Eval's `XCode` roots** (#1692, `RunsAlike`, `GeneratedRunsAlike`): the same codes, from the run
-  corpus and from 500 generated programs, each run in a new process by `eval_ir_by` and, embedded, by
+  corpus and from 500 generated programs, each run after a round trip by `eval_ir_by` and directly by
   `eval_ir_x_by`, on both evaluators (`Root::Recursion`, `Root::Machine`): the same ending and the same
-  output. `eval/lemmas/AgreeX.antt` proves it for every code; this checks the code.
+  output. `eval/lemmas/AgreeX.antt` covers the compatibility names and `Embed.antt` the round trip.
 
 ## Running it
 

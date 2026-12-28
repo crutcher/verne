@@ -1,6 +1,7 @@
 # ir: Verne's IR, Julia's untyped lowered CodeInfo
 
-The form that M5's lowering produces and its interpreter runs (#333, under #24). As #102's spike
+The form that M5's lowering produces (#333, under #24). Its interpreter runs it embedded as [`xir`](../xir)'s
+`XCode`. As #102's spike
 chose, it is a model of Julia's untyped lowered `CodeInfo`: a flat list of statements, 1-based,
 where statement *i* defines `SSAValue(i)`; jumps to statement indices; slots for arguments and
 locals; and atomic operands only. `IRCode` (Phi nodes, basic blocks, types) is a later form.
