@@ -8,19 +8,20 @@
 use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use dispatch::{new_cache, Entry};
 use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_REF, TYPENAME_UNITRANGE, UNION};
-use types::gnodes::{closed_id, free_id, open_ref};
-use types::gsettle::{apply_g, apply_tuple_g, typeof_g};
+use types::gnodes::{closed_id, free_id, is_all, open_ref};
+use types::gsettle::{apply_g, apply_tuple_g, typeof_g, wrap_g, Settle};
 use types::gshow::show_open;
 use types::gstore::{free_of, put_g, union_all, GArg, GNode};
 use types::instances::copy_syms;
 use types::gunion::union_g;
 use types::show::show_type;
 use types::named::{instantiate_named, Named};
-use types::structs::{declare_name, g_handle, instantiate_struct, name_of};
+use types::structs::{apply_struct_g, declare_name, g_handle, instantiate_struct, name_of};
 use types::templates::{instantiate, Instance};
 use types::builtins::{ADDRSPACE_CORE, TYPENAME_GENERICMEMORY, TYPENAME_GENERICMEMORYREF};
 use types::type_of::type_value;
-use types::{intern, Node, Param};
+use types::{intern, Decl, Node, Param};
+use types::builtins::TYPENAME_COUNT;
 use crate::define;
 use lexer::scan::same;
 use crate::process::{head_supers, BindingKind, Defs, BOTTOM_TYPE, NAMED_HEAD};
@@ -28,6 +29,9 @@ use crate::process::{head_supers, BindingKind, Defs, BOTTOM_TYPE, NAMED_HEAD};
 ghost { use Rattle.eval.specs.Params as pm };
 ghost { use Rattle.types.specs.GStore as sg };
 ghost { from std.List use map };
+ghost { use Rattle.eval.specs.Process as pr };
+ghost { from Rattle.facts.specs.Lemmas.Lists use every };
+ghost { from Rattle.types.types use GTy };
 
 /// `instantiate_struct`'s fuel for its substitutions (`pm.FUEL`).
 pub const FUEL: usize = 64;
@@ -95,9 +99,196 @@ pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
     }
 }
 
+/// Whether every type name in the open type at `h` is a builtin one, with fuel `f` (`pm.builtin_at`): a free
+/// variable's bounds are read too, since `show_open` writes them. `show_open` names a type name from the
+/// builtin tables alone, so it writes only such a type as Julia shows it (#1236).
+fn builtin_at(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], h: u32) -> bool
+    ensures { result ≡ pm.builtin_at f g.now tv.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    let e = f - 1;
+    match &g[i] {
+        GNode::Closed(_) => true,
+        GNode::App(w, xs) => ((*w as usize) < TYPENAME_COUNT) && builtin_args(e, g, tv, xs),
+        GNode::BVar(_) => true,
+        GNode::Free(v) => {
+            let j = *v as usize;
+            if j < tv.len() {
+                builtin_at(e, g, tv, tv[j].1) && builtin_at(e, g, tv, tv[j].2)
+            } else {
+                false
+            }
+        }
+        GNode::All(_, l, u, b) => builtin_at(e, g, tv, *l) && (builtin_at(e, g, tv, *u) && builtin_at(e, g, tv, *b)),
+        GNode::GUnion(xs) => builtin_list(e, g, tv, xs),
+        GNode::GTuple(xs) => builtin_list(e, g, tv, xs),
+        GNode::GVararg(xs, t) => builtin_list(e, g, tv, xs) && builtin_at(e, g, tv, *t),
+        GNode::GTypeOf(a) => builtin_at(e, g, tv, *a),
+    }
+}
+
+/// Whether each handle's type names are builtin ones (`every` of `pm.builtin_at`).
+fn builtin_list(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], xs: &[u32]) -> bool
+    ensures { result ≡ every (λ k. pm.builtin_at f g.now tv.now k) xs.now }
+{
+    for x in xs {
+        if !builtin_at(f, g, tv, *x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each type argument's type names are builtin ones (`every` of `pm.arg_builtin`).
+fn builtin_args(f: usize, g: &[GNode], tv: &[(Vec<u8>, u32, u32)], xs: &[GArg]) -> bool
+    ensures { result ≡ every (pm.arg_builtin (λ k. pm.builtin_at f g.now tv.now k)) xs.now }
+{
+    for x in xs {
+        if let GArg::GTy(t) = x {
+            if !builtin_at(f, g, tv, *t) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether `show_open` writes the open type at `h` as Julia shows it (`pm.builtin_names`): every type
+/// name in it is a builtin one.
+fn builtin_names(ds: &Defs, h: u32) -> bool
+    ensures { result ≡ pm.builtin_names ds.now h }
+{
+    builtin_at(ds.g.len(), &ds.g, &ds.tvars, h)
+}
+
+/// Whether an argument of a declared type name's instance is one `args_shown` writes (`pm.plain_arg`): a
+/// closed type, or a variable whose bounds' type names are builtin ones. A type with an alias in it may
+/// print otherwise inside braces (rc1 writes `Vector{S}` as `Vector` for a free `S`), so it isn't yet.
+fn plain_arg(ds: &Defs, x: u32) -> bool
+    ensures { result ≡ pm.plain_arg ds.now x }
+{
+    match closed_id(&ds.g, x) {
+        Some(_) => true,
+        None => match free_id(&ds.g, x) {
+            Some(_) => builtin_names(ds, x),
+            None => false,
+        },
+    }
+}
+
+/// The arguments of a declared type name's instance as Julia shows them between its braces
+/// (`pm.args_shown`): each a `plain_arg`, as `show_open` writes it, joined by `, `; none if one isn't.
+fn args_shown(ds: &Defs, xs: &[GArg]) -> Option<Vec<u8>>
+    requires { length (pr.Defs.g ds.now) < 2 ^ 32 }
+    ensures { result ≡ pm.args_shown ds.now xs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut first = true;
+    for x in xs {
+        let GArg::GTy(t) = x else {
+            return None
+        };
+        if !plain_arg(ds, *t) {
+            return None;
+        }
+        if !first {
+            out.extend_from_slice(b", ");
+        }
+        show_open(&ds.store, &ds.decls, &ds.g, &ds.tvars, *t, &mut out);
+        first = false;
+    }
+    Some(out)
+}
+
+/// Declared type name `k`'s name, as its wrapper's value is shown (`pm.name_shown`).
+fn name_shown(ds: &Defs, k: usize) -> Option<Vec<u8>>
+    ensures { result ≡ pm.name_shown ds.now k }
+{
+    if k < ds.names.len() {
+        Some(ds.names[k].name.clone())
+    } else {
+        None
+    }
+}
+
+/// A declared type name's wrapper, or its instance `P{X…}` over arguments whose type names are builtin
+/// ones, as Julia shows it (`pm.inner_shown`): `P`, `P{T}`.
+fn inner_shown(ds: &Defs, h: u32) -> Option<Vec<u8>>
+    requires { length (pr.Defs.g ds.now) < 2 ^ 32 }
+    ensures { result ≡ pm.inner_shown ds.now h }
+{
+    if let Some(k) = name_of(&ds.wrappers, h) {
+        return name_shown(ds, k);
+    }
+    let i = h as usize;
+    if i >= ds.g.len() {
+        return None;
+    }
+    let GNode::App(w, xs) = &ds.g[i] else {
+        return None
+    };
+    if (*w as usize) < TYPENAME_COUNT {
+        return None;
+    }
+    let Some(mut out) = name_shown(ds, *w as usize - TYPENAME_COUNT) else {
+        return None
+    };
+    let Some(b) = args_shown(ds, xs) else {
+        return None
+    };
+    out.push(123);
+    out.extend_from_slice(&b);
+    out.push(125);
+    Some(out)
+}
+
+/// An open type that names a declared type name, as Julia shows it (`pm.declared_shown`, #1236): the
+/// type name's wrapper or instance (`inner_shown`), or `Type{…}` of one; none for any other, which
+/// `show_open` can't write yet.
+fn declared_shown(ds: &Defs, h: u32) -> Option<Vec<u8>>
+    requires { length (pr.Defs.g ds.now) < 2 ^ 32 }
+    ensures { result ≡ pm.declared_shown ds.now h }
+{
+    let i = h as usize;
+    if i < ds.g.len() {
+        if let GNode::GTypeOf(a) = &ds.g[i] {
+            let Some(b) = inner_shown(ds, *a) else {
+                return None
+            };
+            let mut out: Vec<u8> = b"Type{".to_vec();
+            out.extend_from_slice(&b);
+            out.push(125);
+            return Some(out);
+        }
+    }
+    inner_shown(ds, h)
+}
+
+/// An open type as Julia 1.14 prints it (`pm.open_shown`): by `show_open` when its type names are builtin
+/// ones, else by `declared_shown`; none for what neither writes.
+fn open_shown(ds: &Defs, h: u32) -> Option<Vec<u8>>
+    requires { length (pr.Defs.g ds.now) < 2 ^ 32 }
+    ensures { result ≡ pm.open_shown ds.now h }
+{
+    if builtin_names(ds, h) {
+        let mut shown: Vec<u8> = Vec::new();
+        show_open(&ds.store, &ds.decls, &ds.g, &ds.tvars, h, &mut shown);
+        return Some(shown);
+    }
+    declared_shown(ds, h)
+}
+
 /// The type value at open store handle `h` (`pm.open_value`): a `Closed` node's Stage A type, printed as
 /// Julia shows it, so that a type has one value whichever store made it; else the open type, printed as
-/// Julia 1.14 prints it (`show_open`).
+/// Julia 1.14 prints it: by `show_open` when its type names are builtin ones, else by `declared_shown`
+/// (#1236). Another open type that names a declared type name isn't supported yet (R3055): `show_open`
+/// would write it without the name.
 pub fn open_value(h: u32, ds: &Defs) -> Outcome
     ensures { result ≡ pm.open_value h ds.now }
 {
@@ -110,10 +301,10 @@ pub fn open_value(h: u32, ds: &Defs) -> Outcome
             show_type(&ds.store, &ds.decls, a, &mut shown);
             Outcome::Ok(Value::Type(TyRef::TyA(a), Box::new(shown)))
         }
-        None => {
-            show_open(&ds.store, &ds.decls, &ds.g, &ds.tvars, h, &mut shown);
-            Outcome::Ok(Value::Type(open_ref(&ds.g, h), Box::new(shown)))
-        }
+        None => match open_shown(ds, h) {
+            Some(d) => Outcome::Ok(Value::Type(open_ref(&ds.g, h), Box::new(d))),
+            None => Outcome::Thrown(Exception::Refused(3055)),
+        },
     }
 }
 
@@ -196,17 +387,24 @@ fn g_handles(vs: &[Value], g: &mut Vec<GNode>) -> Option<Vec<u32>>
     Some(out)
 }
 
-/// `Type{x}` of an open type (`pm.type_open`): a variable's, `GTypeOf`; any other open parameter, which
-/// Julia may normalize, isn't supported yet.
-fn type_open(store: &mut Vec<Node>, g: &mut Vec<GNode>, x: u32) -> Option<u32>
-    ensures { (sg.as_step result, (store.new, g.new)) ≡ pm.type_open x (store.old, g.old) }
+/// `Type{x}` of an open type (`pm.type_open`), as Julia's `jl_wrap_Type` makes it: no parameter is
+/// normalized, and a `UnionAll` that is another spelling of its type name's wrapper is that wrapper (the
+/// wrapper rule, `gsettle::wrap_g`), which a declared type name's own wrapper (one of `ws`) is already.
+/// None where the wrapper rule can't decide (#1236).
+fn type_open(store: &mut Vec<Node>, decls: &[Decl], g: &mut Vec<GNode>, ws: &[u32], x: u32) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ pm.type_open decls.now ws.now x (store.old, g.old) }
 {
-    match free_id(g, x) {
-        Some(_) => match typeof_g(store, g, x) {
-            Ok(h) => Some(h),
-            Err(_) => None,
-        },
-        None => None,
+    let y = if is_all(g, x) & name_of(ws, x).is_none() {
+        match wrap_g(store, decls, g, x) {
+            Ok(y) => y,
+            Err(_) => return None,
+        }
+    } else {
+        x
+    };
+    match typeof_g(store, g, y) {
+        Ok(h) => Some(h),
+        Err(_) => None,
     }
 }
 
@@ -229,7 +427,7 @@ pub fn apply_open(t: u32, args: &[Value], ds: &mut Defs) -> Outcome
     let r = if t == UNION {
         union_g(&mut ds.store, &ds.decls, &mut ds.g, &ds.tvars, &xs)
     } else if t == ANYTYPE {
-        if xs.len() == 1 { type_open(&mut ds.store, &mut ds.g, xs[0]) } else { None }
+        if xs.len() == 1 { type_open(&mut ds.store, &ds.decls, &mut ds.g, &ds.wrappers, xs[0]) } else { None }
     } else {
         let supers: Vec<Option<u32>> = Vec::new();
         match apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &xs, None) {
@@ -757,6 +955,41 @@ fn apply_builtin(w: u32, pre: Vec<Param>, post: Vec<Param>, args: &[Value], ds: 
     Outcome::Thrown(Exception::Refused(3052))
 }
 
+/// `Core.apply_type(P, X…)` of declared type name `k` over a parameter that isn't a Stage A type
+/// (`pm.open_struct`, #1236): `P{T}` of a `TypeVar`, the open type `types::structs::apply_struct_g` makes
+/// as Julia's `jl_apply_type` does, printed as Julia shows it (`open_value`). A parameter that isn't a type
+/// (R3021: `P{1}`), what `apply_struct_g` declines (R3056: a variable whose bounds aren't checked yet) or
+/// throws for (R3057: a closed parameter outside its bound, rc1's `TypeError`) aren't supported yet.
+fn open_struct(k: usize, args: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.open_struct k args.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.open_struct k args.now ds.old).1 }
+{
+    ds.cache = new_cache();
+    let Some(hs) = g_handles(args, &mut ds.g) else {
+        return Outcome::Thrown(Exception::Refused(3021));
+    };
+    let xs = ty_args(&hs);
+    let supers: Vec<Option<u32>> = Vec::new();
+    let r = apply_struct_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &ds.names, k, &xs);
+    ds.cache = new_cache();
+    match r {
+        Ok(h) => open_value(h, ds),
+        Err(Settle::Declined) => Outcome::Thrown(Exception::Refused(3056)),
+        Err(Settle::Throws) => Outcome::Thrown(Exception::Refused(3057)),
+    }
+}
+
+/// Each handle as a type argument (`map GTy`).
+fn ty_args(hs: &[u32]) -> Vec<GArg>
+    ensures { result ≡ map GTy hs.now }
+{
+    let mut out: Vec<GArg> = Vec::new();
+    for h in hs {
+        out.push(GArg::GTy(*h));
+    }
+    out
+}
+
 /// `Core.apply_type(P, X…)` of the wrapper at open store handle `h` (`pm.apply_param`, #1236), or of
 /// `NamedTuple` (`apply_named`, #2044), with one parameter its partial type (`partial_named`), or of that
 /// partial type (`NamedTuple{names}{T}`, `partial_apply`): the
@@ -787,7 +1020,7 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
         };
     };
     let Some(ps) = stage_params(args) else {
-        return Outcome::Thrown(Exception::Refused(3021));
+        return open_struct(k, args, ds);
     };
     let supers: Vec<Option<u32>> = Vec::new();
     let r = instantiate_struct(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.names, k, &ps);
