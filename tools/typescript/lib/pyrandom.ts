@@ -154,4 +154,42 @@ export class PyRandom {
     if (seq.length === 0) throw new RangeError("Cannot choose from an empty sequence");
     return seq[this.randbelow(seq.length)] as T;
   }
+
+  /** `shuffle(x)`, in place: from the end down, each item swapped with one at or before it. */
+  shuffle<T>(x: T[]): void {
+    for (let i = x.length - 1; i >= 1; i--) {
+      const j = this.randbelow(i + 1);
+      [x[i], x[j]] = [x[j] as T, x[i] as T];
+    }
+  }
+
+  /**
+   * `sample(population, k)`: k distinct places of `population`, in the order drawn. CPython draws from
+   * a shrinking pool when the population is small next to the set it would keep (`setsize`), and
+   * otherwise redraws a place already taken; the draws, and so the sample, follow the same branch.
+   */
+  sample<T>(population: readonly T[], k: number): T[] {
+    const n = population.length;
+    if (!(0 <= k && k <= n)) throw new RangeError("Sample larger than population or is negative");
+    const result: T[] = [];
+    let setsize = 21;
+    if (k > 5) setsize += 4 ** Math.ceil(Math.log(k * 3) / Math.log(4));
+    if (n <= setsize) {
+      const pool = [...population];
+      for (let i = 0; i < k; i++) {
+        const j = this.randbelow(n - i);
+        result.push(pool[j] as T);
+        pool[j] = pool[n - i - 1] as T;
+      }
+    } else {
+      const selected = new Set<number>();
+      for (let i = 0; i < k; i++) {
+        let j = this.randbelow(n);
+        while (selected.has(j)) j = this.randbelow(n);
+        selected.add(j);
+        result.push(population[j] as T);
+      }
+    }
+    return result;
+  }
 }
