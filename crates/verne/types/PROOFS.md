@@ -214,6 +214,8 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.union_cmp` | `order::union_cmp` is `specs/Order.antt`'s `union_cmp`: `order_by` over Stage A's view (`ParamView`) | proved: `union_cmp` | `types.typename_module`, `types.decl_module`, `types.order-name_by`, `types.order-closed_rank`, `types.order-key_at` |
 | `types.union_cmp-julia` | `union_cmp` orders as Julia 1.14's `union_sort_cmp` | checked: `orders_as_julia` | `types.union_cmp` |
 | `types.union_cmp-instances` | `union_cmp` orders instances of applied types as Julia 1.14's `union_sort_cmp`: by the type name's module and name, then the parameters (#1377) | checked: `instances_order_as_julia` | `types.union_cmp` |
+| `types.order-struct_flags` | `order::struct_flags` is `specs/Order.antt`'s `struct_flags` (#3260): a struct's flags and size from its mutability and field types, as rc1's `jl_compute_field_offsets` sets `isbitstype` (mutable 4; isbits 8 when every field type is `isbits`, size 0 when every one is a `singleton`, else `UNMODELLED_SIZE`); eval's declared structs, `structs::struct_decl`'s instances and `named::named_decl`'s `NamedTuple`s take theirs from it | proved: `struct_flags` | `types.union_cmp` |
+| `types.order-struct_flags-julia` | `struct_flags` gives the isbits flag rc1's `isbitstype` gives a struct, and a union keeps such a struct where rc1 does (#3260) | checked: `struct_flags_as_julia` | `types.order-struct_flags` |
 | `types.order-num_cmp` | `order::num_cmp` is `Order.num_cmp` | proved: `num_cmp` | |
 | `types.nodes-is_dt` | `nodes::is_dt` is `Nodes.is_dt`, `jl_is_datatype` | proved: `is_dt` | |
 | `types.nodes-is_typeof` | `nodes::is_typeof` is `Nodes.is_typeof` | proved: `is_typeof` | |
