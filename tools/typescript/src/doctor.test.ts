@@ -101,6 +101,9 @@ test("everything present", () => {
   // The row files' merge driver is the real clone's git config, set or not (#1742).
   expect(["ok", "absent"]).toContain(all["row merge"] as string);
   delete all["row merge"];
+  // So is the generated files' driver, which the same `--install` sets (#3390).
+  expect(["ok", "absent"]).toContain(all["generated merge"] as string);
+  delete all["generated merge"];
   expect(Object.fromEntries(Object.entries(all).filter(([, s]) => s !== "ok"))).toEqual({ "bazel slots": "absent" });
 });
 

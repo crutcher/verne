@@ -197,6 +197,12 @@ if [[ "$(git -C "$root" config --get merge.rows.driver 2> /dev/null)" == *rowmer
 else
     add "row merge" optional absent "merge.rows.driver isn't set (speed only: bun tools/typescript/src/rowmerge.ts --install), so two layers' added rows conflict as plain text"
 fi
+# The generated files' driver (#3390), set by the same --install.
+if [[ "$(git -C "$root" config --get merge.generated.driver 2> /dev/null)" == *generated.ts* ]]; then
+    add "generated merge" optional ok "merge.generated.driver is set: a generated file keeps one side, and generated.ts --fix reruns its generator"
+else
+    add "generated merge" optional absent "merge.generated.driver isn't set (speed only: bun tools/typescript/src/rowmerge.ts --install), so generated files conflict as plain text"
+fi
 
 # --- Report -----------------------------------------------------------------------------------------
 
