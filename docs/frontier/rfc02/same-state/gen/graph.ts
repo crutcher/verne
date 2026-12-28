@@ -20,6 +20,7 @@ function real(k:string){
   const s=signature(k),last=Math.max(-1,...s.params.keys())
   const vs=ids(last+1-s.params.size)
   let rhs=name(k)
+  if(k==j("RegexTokens.◌>>=◌"))return "λ f g. "+name(k)+" f g"  // the open one is of Verbs
   if(k.includes("◌"))return "λ f g. f "+tail(k).replaceAll("◌","")+" g"
   let n=0
   for(let i=0;i<=last;i++){
