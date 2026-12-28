@@ -47,7 +47,11 @@ The tree evaluator's `State` holds the same handle, `at`, which a call reads as 
 too, `RState.at` (#2878, layer c): it starts at the newest version, as a run's first frame does, and keeps
 it, since `reval` defines nothing. A type called with no method bodies (`bare_m`, `bare_r`) reads the
 handle, as dispatch does. Refine's `Agree` relates the machine's frame's handle to `reval`'s, and Front's
-`Matches` `reval`'s to the tree evaluator's.
+`Matches` `reval`'s to the tree evaluator's. A read of Main's global reads the handle too (#2877,
+`EvalIr.read_global`): the binding's partition that covers it (`find_at`), the machine's at the frame's
+version and `reval`'s at the state's. While each binding is one whole partition that is the newest
+(`find_at-whole`), which is how Front's `read-agrees` meets the tree evaluator, whose globals are plain
+cells, one in every version.
 
 ## A move
 
