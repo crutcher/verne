@@ -72,7 +72,9 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
 4. `tools/shell/quiet.sh bazel build //crates/GROUP/NAME` is the verdict: it shows any `did NOT complete`.
 5. **A file left out of the build passes silently:** a new `proofs/NAME.antt` needs its `pub mod NAME`
    in `proofs/Lib.antt`.
-6. Then the checks the layer needs: [references/checks.md](references/checks.md).
+6. Then the layer's checks, in one command: `tools/shell/layer_check.sh --crates GROUP,...` (one
+   table; logs under `build/layer_check/`; [AGENTS.md](../../../AGENTS.md#a-layers-checks-beyond-the-loop)
+   says what each step guards). Fixtures, laws and mutation runs: [references/checks.md](references/checks.md).
 
 ## Rules that cost a cycle when missed
 

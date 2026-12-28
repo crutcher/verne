@@ -81,6 +81,13 @@ push a binary to its full stack. Both came after the OOM killer ended a session 
 The coordinator's brief to agents used to carry these. They are here so that every agent, session
 and contributor reads the same list (the maintainer, 2026-12-28, #3448: "Solutions should be baked
 into the repo, not local memory").
+
+**Run them with one command:** `tools/shell/layer_check.sh --crates GROUP,...` builds and tests the
+crates touched (with the conformance tests, the drivers and the cli), then runs the static presubmit,
+difftest, binary_check and `julia_tests.ts check`, and prints one compact table; the whole logs go
+under `build/layer_check/` (#3448; `--plan` lists the steps, `--skip`/`--only` pick them, and
+`tools/typescript/src/layer_check.ts`'s header lists the options). Read a log only for a step that
+failed. The bullets below say why each step is there, and what the command doesn't cover.
 - **Changed an error enum, a value variant, or any type a driver matches on** (`IntError`, `Value`,
   `Exception`, ...): also build `//tests/drivers/...`. The difftest drivers match those types, and
   a missing arm otherwise fails the full presubmit late (B89, #2902's `NotBig`).
