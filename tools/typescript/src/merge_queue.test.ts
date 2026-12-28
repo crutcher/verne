@@ -4,7 +4,7 @@ import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, earlyCloses, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { changedPackages, COVERAGE_FILE, commitCoverage, crateTargets, closingCitations, earlyCloses, messageCloses, rangeArgs, commitKey, definedName, definedTwice, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, knownSubjects, knownTags, layerTag, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -769,6 +769,13 @@ test("closingCitations: a citation the batch leaves on closed issues only, named
   expect(found[1]!.detail).toContain("#2585 (closed by #2621)");
   // GitHub unasked: the other issues count as open, so only a citation the batch closes entirely is reported.
   expect(closingCitations(closes, cites, null).map(f => f.detail.split(" ")[0])).toEqual(["R1503"]);
+});
+
+test("messageCloses: GitHub's closing keywords before #N, in a PR body or a commit message (B104's #3328)", () => {
+  expect(messageCloses("whose body closed #1503; GitHub closed it")).toEqual([1503]);
+  expect(messageCloses("Closes: #12\nfixes #7, Resolved #9 and fix #7")).toEqual([7, 9, 12]);
+  // A word between the keyword and the number, or no `#`, closes nothing.
+  expect(messageCloses("fixed by #3278; closes issue 1503; enclosed #4")).toEqual([]);
 });
 
 test("earlyCloses: an issue a layer closes while a later open PR names it, or a layer that names what it closes (B102's #1503)", () => {

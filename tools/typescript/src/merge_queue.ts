@@ -84,7 +84,7 @@ import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSyn
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, earlyCloses, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, changesReference, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, earlyCloses, messageCloses, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, changesReference, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -146,10 +146,32 @@ function closedBy(prs: number[], titles?: Map<number, string>): Map<number, numb
     const r = run(["gh", "pr", "view", String(pr), "-R", REPO, "--json", "title,body,closingIssuesReferences"], ROOT);
     if (r.status !== 0) return null;
     const j = JSON.parse(r.stdout) as { title: string; body: string; closingIssuesReferences: { number: number }[] };
-    const ns = new Set(j.closingIssuesReferences.map(x => x.number));
-    for (const x of (j.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)/gi)) ns.add(Number(x[1]));
+    const ns = new Set([...j.closingIssuesReferences.map(x => x.number), ...messageCloses(j.body ?? "")]);
     m.set(pr, [...ns].sort((a, b) => a - b));
     titles?.set(pr, j.title);
+  }
+  return m;
+}
+
+/**
+ * The issues the batch's commit messages close (`messageCloses`), by PR: a commit's PR is the one its
+ * recorded pick (`range --record`'s origins) names, and a fixup, which none names, is the PR's below it.
+ * GitHub closes them when the squash reaches main, as it does a PR body's: B104's own #3328 said "closed
+ * #1503" in its message, which precheck read only from the PR body. PR 0: a commit below every matched pick.
+ */
+function commitCloses(base: string): Map<number, number[]> {
+  const dir = join(STATE, "origins");
+  const byKey = new Map<string, number>();
+  if (existsSync(dir)) for (const f of readdirSync(dir)) {
+    if (!/^\d+$/.test(f)) continue;
+    for (const l of readFileSync(join(dir, f), "utf8").split("\n")) { const at = l.lastIndexOf("\t"); if (at > 0) byKey.set(l.slice(0, at), Number(f)); }
+  }
+  const m = new Map<number, number[]>();
+  let pr = 0;
+  for (const c of git(run, ROOT, "rev-list", "--reverse", "--no-merges", `${base}..HEAD`).split("\n").filter(Boolean)) {
+    pr = byKey.get(commitKey(run, ROOT, c)) ?? pr;
+    const ns = messageCloses(git(run, ROOT, "log", "-1", "--format=%B", c));
+    if (ns.length > 0) m.set(pr, [...new Set([...(m.get(pr) ?? []), ...ns])].sort((a, b) => a - b));
   }
   return m;
 }
@@ -166,6 +188,7 @@ function closingFindings(base: string): Finding[] {
   const titles = new Map<number, string>();
   const closes = closedBy(batchPrs(base), titles);
   if (closes === null) { out("  (citations the batch closes: unchecked, since GitHub can't be asked)"); return []; }
+  for (const [pr, ns] of commitCloses(base)) closes.set(pr, [...new Set([...(closes.get(pr) ?? []), ...ns])].sort((a, b) => a - b));
   // An issue a layer closes before its stack's work is done (#3159 closed #1503 in B102): noted, for the lane to ask.
   const open = openTitles();
   if (open === null) out("  note: issues closed early unchecked, since GitHub can't list the open PRs");
