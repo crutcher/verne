@@ -896,8 +896,8 @@ decision, if it is kept, or else to the gaps, with its issue.
 - **Named jumps** (#962): desugaring makes `break name` or `continue name` (a name other than `_`)
   `label_jump`, and `label_first` reports it after validation's and desugaring's errors as 1.14's lowering
   error `bad_label`: inside a loop, lexically (through a function's or a closure's body, and a `while`'s
-  condition), that no `@label name` encloses it; outside any, the loop's lack. Verne has no `@label`
-  yet, so every named jump is that error, as it is in 1.14 without one. The conformance programs
+  condition), that no `@label name` encloses it; outside any, the absence of a loop. A `@label` block with a named jump stays
+  unopened (`unexpanded`, #3068). The command line refuses it with R102. The conformance programs
   `labelled_break_name.jl`, `labelled_continue_name.jl` and `labelled_break_outside.jl` agree with Julia
   1.14, and the scope oracle reads by 1.14's grammar (`set_syntax_version`), as `julia FILE` does.
 - **Jumps to `_`** (#962): `break _ v` desugars to a `break` with its value, and `break _` and `continue _`
