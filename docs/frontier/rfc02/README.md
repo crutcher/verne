@@ -99,6 +99,11 @@ That took 40 s. Julia ran both functions, the script made an image of them, and 
 | [table-return](table-return) | `Base.Math.table_unpack(::Int32)` never throws, as Julia's mark promises | proved, for this one function (C99) |
 | [type-witnesses](type-witnesses) | Who is wrong where rc1 and the definition differ about `A <: B`: a value or a type in between for each of 30 pairs | ran: in 28 rc1 contradicts itself, in 2 it's right. The definition follows rc1's wrong yes in 4 of them today (F98, F113) |
 | [last-answer](last-answer) | Two examples of the documentation that were counted as right because our script leaves `ans` at `nothing` | ran, on rc1 and rc2; C20 is corrected |
+| [collection-laws](collection-laws) | When one sorted vector can stand for an unsorted one in both binary searches, and four limits of rules about collections that look right | proved: exactly at lengths 0, 1, 3, 7, …, for the two halvings; that Julia's searches are these is tested (C101) |
+| [observable-exits](observable-exits) | What a faster program must keep besides the answer | proved of the definition for one pair of programs: no further input makes up for an interrupt that only one of them saw (C102). Five examples run on rc1 |
+| [binding-time](binding-time) | When a name gets its value in rc2, through imports, old worlds and deletions | ran, on rc2 only (C103) |
+| [method-order](method-order), [raw-characters](raw-characters) | Two methods whose choice depends on their order and on a deleted third; `ispunct` and `isletter` on malformed characters | ran, on rc1 (C32, F114) |
+| [test-evidence](test-evidence) | Three ways in which a test that passes says less than it seems to | ran |
 | [waiting](waiting) | What a task keeps while it waits for an answer from outside: an import that prints a warning, and a prompt that reads a line | proved from images that Julia made; rc1 and rc2 do the same |
 | [own-lowering](own-lowering) | `Base`'s methods as Verne's own parser and lowerer make them, run in place of Julia's | counted: 47.6% of the statements taken; 1,877 of 1,897 methods that ran agree |
 | [from-source](from-source) | Which functions of `Base` run on `main` today from Julia's own source, and what stops the others | ran at 814fab0cf: 42 of 243 agree with Julia, 201 are refused |

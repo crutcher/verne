@@ -19,7 +19,7 @@ Only the value is compared there: the two runs can take different numbers of mov
 ## What the theorems don't say
 
 - **They are about this version of a method.** Julia asks for a sorted vector and promises nothing for others. So these are facts about Julia 1.14.0-rc1, and another version may do something else.
-- Only the default order, `Int64` words, and a fresh vector without spare room. `searchsortedlast` and `searchsorted` aren't covered.
+- Only the default order, `Int64` words, and a fresh vector without spare room. `searchsortedlast` and `searchsorted` aren't covered. One sorted vector for both searches exists for every vector only at lengths 0, 1, 3, 7 and so on ([collection-laws](../../collection-laws)).
 - **They are about the definition, not about Julia.** What you have to trust: AnTT; that the definition does what Julia does; and that the exported world holds what Julia has. The comparison tests the last two on samples.
 - `n + 1` is given as an `Int64`. For a vector of 2^63 − 1 words that would be −2^63. No machine has such a vector.
 
