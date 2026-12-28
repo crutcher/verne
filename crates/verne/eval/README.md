@@ -234,6 +234,18 @@ Binding partitions (`Process.antt`'s `Global`: a chain of partitions, each a `Ra
 | `kind_at-whole`, `find_at-whole`, `wholes-whole`, `find_at-wholes` | A read at a version (`find_at`, #2877) over bindings that are each one whole partition is the read of the newest (`find`), and over `wholes` the old lookup (`old_find`). |
 | `AllWhole-append`, `module_globals-whole` | Lists of whole bindings joined are whole; so are Main's module constants. |
 
+## Exported lemmas (`lemmas/WorldAge.antt`, #2880)
+
+World age's laws, as laws of the store (ADR 0010 case 0001): `Rattle.eval.specs.Lemmas.WorldAge`. The store's
+version (`Store.newest`) is world age, and `append` advances it.
+
+| Name | Says |
+|---|---|
+| `newest-grows`, `put_defined-newest`, `put_defined-made` | Versions only grow: `append` is one version on, and a definition's update of the process advances it only when it defined. |
+| `define-past`, `def_put-past`, `SameAt` | The past is fixed: a method defined at the newest version is live from the next, so no dispatch at the newest or before changes (dispatch's `world-frame`; dispatch reads a view, `world-frame-all`). |
+| `append-reads`, `put_defined-reads` | Nor does any binding's read at any version (`find_at`). |
+| `plain-cell`, `kind_in-assigned`, `join-assigned` | A plain global's value has no version: read as assigned at two versions, it is the one cell's value at both. |
+
 ## How it is checked
 
 - **Proofs:** every function is proved equal to its spec.
