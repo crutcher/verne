@@ -21,6 +21,7 @@ const METHODS = Set{Method}()       # the methods that it asked for
 # What a run asked: which method runs for these types, and what these names mean; and the methods whose code came from a generator. An image has to know.
 const QUESTIONS, ASKED, GENERATED = Base.IdSet{Any}(), Set{Tuple{Module,Symbol}}(), Base.IdSet{Method}()
 const DIRECTORIES = Base.IdSet{Module}()   # modules whose public names an image must carry in binding order
+const LOWERED = Any[]   # what this run asked the lowerer: module, edition, and the answer
 # A type that still has a variable in it, as while `Vector{T} where T` is put together, is new each time. The question is then noted with its kind.
 closed(@nospecialize(p)) = p isa Type && Base.has_free_typevars(p) ? (Base.isType(p) ? typeof(p.parameters[1]) : Any) : p
 function question(@nospecialize(tt))
@@ -429,8 +430,18 @@ function foreign_call!(st, fr, s::Expr)
         info, sparams, all, _ = args
         return (push!(st.frames, frame(Code(info, Int(info.nargs), info.isva, sparams, nothing), all[1], collect(Any, all)[2:end], fr.world)); nothing)
     end
-    c === :verne_no_lowerer && throw(Stop("rc1's lowerer, for more than the constructors of a struct"))
     c === :jl_eval_thunk && return enter_thunk!(st, args[2])
+    if c === :verne_lower
+        m, ex, w, warn, loc, edition = args
+        ex isa Expr && ex.head === :toplevel_pure && iszero(warn) &&
+            loc isa LineNumberNode || throw(Stop("rc1's lowerer, for more than the constructors of a struct or the body from a generator"))
+        ccall(:jl_get_module_edition, UInt32, (Any,), m) == edition || throw(Stop("another edition than the module's"))
+        ci = ccall(:jl_lower, Any, (Any, Any, UInt, Cint, Any), m, ex, w, warn, loc)[1]
+        ci isa Core.CodeInfo || throw(Stop("the lowerer returned no code"))
+        reply = Core.svec(ex, loc, getfield(ci, :code), getfield(ci, :slotnames), Int(getfield(ci, :nargs)))
+        push!(LOWERED, (m, edition, reply))
+        return store!(fr, reply)
+    end
     c === :jl_get_tls_world_age && return store!(fr, fr.world)
     c === :verne_event && throw(Stop("no task can go on before something happens outside"))
     if c in (:jl_exit, :verne_exit)

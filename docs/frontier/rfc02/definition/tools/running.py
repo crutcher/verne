@@ -19,9 +19,9 @@ from julia.Run use booted
 from julia.Step use move
 from julia.Meaning use view
 from julia.Driven use asked
-from julia.Host use Host, blank, refused, serve
+from julia.Host use Host, clean, refused, serve
 from many.%(name)sImage use calls, image, leavers, throws, without_method
-
+%(lowerings)s
 -- ---- The judge: ours. But where it finds no method, the image may only lack it. There is none if rc1 has said so, or if the image has one that is
 -- younger than the world that was asked about, for it has all that match.
 
@@ -73,25 +73,30 @@ host k event = number 0
 host k (system x ds) = number (cond (same x %(time)s) %(now)d 0)
 
 -- Moves of the one thread, till it's over: how many were left, how often it asked, what it wrote to the streams 1 and 2, the last word first, and the state
-abbrev play_with : ℕ → ℕ → List Text → List Text → State → Host → ℕ × List Text × List Text × State
-play_with zero k out err s h = (0, out, err, s)
-play_with (suc n) k out err s h = elim s.over [
+abbrev play : ℕ → ℕ → List Text → List Text → State → Host → ℕ × List Text × List Text × State
+play zero k out err s h = (0, out, err, s)
+play (suc n) k out err s h = elim s.over [
     some e ↦ (suc n, out, err, s)
   | none ↦ elim (asked (view s)) [
       some q ↦ elim (serve (host k) h q) [
         none ↦ (suc n, out, err, record s { over = some (stops (unsupported (refused q))) })
       | some (a, h) ↦ let after = move careful 0 (answers a) s in elim q [
-          write fd bs ↦ cond (leb fd 1) (play_with n (suc k) (bs ∷ out) err after h)
-            (cond (eqb fd 2) (play_with n (suc k) out (bs ∷ err) after h) (play_with n (suc k) out err after h))
-        | _ ↦ play_with n (suc k) out err after h
+          write fd bs ↦ cond (leb fd 1) (play n (suc k) (bs ∷ out) err after h)
+            (cond (eqb fd 2) (play n (suc k) out (bs ∷ err) after h) (play n (suc k) out err after h))
+        | _ ↦ play n (suc k) out err after h
         ]
       ]
-    | none ↦ play_with n k out err (move careful 0 quiet s) h
+    | none ↦ play n k out err (move careful 0 quiet s) h
     ]
   ]
 
-abbrev play : ℕ → ℕ → List Text → List Text → State → ℕ × List Text × List Text × State
-play n k out err s = play_with n k out err s blank
+-- the outside of one program, with what the lowerer said when it ran
+abbrev host_of : Val → Host
+host_of f = clean (of_program lowerings)
+  where
+    of_program : List (Val × ℕ × ℕ × Val) → List (ℕ × ℕ × Val)
+    of_program [] = []
+    of_program ((g, m, ed, v) ∷ ls) = cond (same_val f g) ((m, ed, v) ∷ of_program ls) (of_program ls)
 
 abbrev all_said : List Text → Text → Text
 all_said [] x = x
@@ -181,7 +186,7 @@ left s _ m = false
 
 abbrev report : {A : Type 0} → (State → Ending → A → Bool) → Option (Val × A × List ℕ × List ℕ) → Report
 report is none = (0, 0, none, [], [])
-report is (some (f, v, out, err)) = told (play %(moves)d 0 [] [] (booted image f []))
+report is (some (f, v, out, err)) = told (play %(moves)d 0 [] [] (booted image f []) (host_of f))
   where
     told : ℕ × List Text × List Text × State → Report
     told (n, o, e, s) = elim s.over [
@@ -191,6 +196,9 @@ report is (some (f, v, out, err)) = told (play %(moves)d 0 [] [] (booted image f
           (2, n, some x, all_said o [], all_said e [])
       ]
 '''
+
+def lowerings(name, s):    # An image has these only if a program of it asks the lowerer. `name` is the module of the image, and `s` its text.
+    return f"from many.{name} use lowerings\n" if "\nabbrev pub lowerings :" in s else "\nabbrev lowerings : List (Val × ℕ × ℕ × Val)\nlowerings = []\n"
 
 def readable(t):         # lists of byte numbers as text, the rest on one line
     t = re.sub(r"\s+", " ", t)

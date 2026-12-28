@@ -1,21 +1,24 @@
 -- Issue an operation once. Project its public question and finish it from the saved operands.
-from Prim.Native.Nat use ℕ, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 use julia.Names as N
 from julia.Names use Foreign
 from julia.State use
-    Datum, Pending, Place, Receipt, Request, Text, Ty, Val, bits, clock, entropy, entry, event, letters, nowhere, number, ptr, read, system, write
+    Datum, Pending, Place, Receipt, Request, Ref, Text, Ty, Val, bits, clock, empty, entropy, entry, event, letters, made, more, nowhere, number, ptr, read, ref, start, struct,
+    sym, system, write
 use julia.State as S
 from julia.Lists use join, len, same
 from julia.Verbs use Do, defines, definitions, give, ◌>>=◌, ◌>>◌
 from julia.Bytes use byte_list, of_byte_list
 from julia.Memory use peek, poke, read_text
-from julia.Types use alike, same_val
+from julia.Code use array_values, expression
+from julia.Types use alike, is_named, same_ty, same_val
 from julia.Rows use Judge, complain, new_text, can't_happen, no_row, not_yet, undefined_behavior, unit
 from julia.Runtime use c_string, runtime, text_at
 
@@ -45,6 +48,26 @@ same_request event event = true
 same_request (system f l) (system g m) = same f g && same_data l m
 same_request p q = false
 
+-- What the host gives for a lowering names the tree that it belongs to. That tree has to be the one of the call: the same syntax, where no order of
+-- allocation counts. Only expressions, vectors, strings and quotes are looked into. A deeper tree, or another mutable part in it, isn't compared.
+abbrev pub same_nodes : (Val → Val → Do Bool) → List Val → List Val → Do Bool
+same_nodes f [] [] = give true
+same_nodes f (x ∷ xs) (y ∷ ys) = do b ← f x y; cond b (same_nodes f xs ys) (give false)
+same_nodes f l m = give false
+
+abbrev pub same_syntax : ℕ → Val → Val → Do Bool
+same_syntax zero v w = not_yet "to compare syntax as deep as this"
+same_syntax (suc n) (ref t r) (ref u s) = cond (not (same_ty t u)) (give false)
+  (cond (alike K.Expr t) (do a ← expression r; b ← expression s; cond (same a.head b.head) (same_nodes (same_syntax n) a.args b.args) (give false))
+  (cond (is_named K.Array′ t) (do xs ← array_values (ref t r); ys ← array_values (ref u s); same_nodes (same_syntax n) xs ys)
+  (cond (alike K.String t) (do x ← read_text r; y ← read_text s; give (same x y)) (not_yet "to compare this mutable object in a syntax tree"))))
+same_syntax (suc n) (struct t (more a empty)) (struct u (more b empty)) = cond (alike K.QuoteNode t && alike K.QuoteNode u) (same_syntax n a b)
+  (give (same_val (struct t (more a empty)) (struct u (more b empty))))
+same_syntax (suc n) v w = give (same_val v w)
+
+abbrev pub DEEPEST : ℕ
+DEEPEST = 128
+
 -- The destination, result type and any pending edits are private.
 abbrev pub question : Pending → Request
 question (S.sending fd bs k) = write fd bs
@@ -61,6 +84,9 @@ question (S.loading m path) = system (bytes "jl_load_") [ number m, S.bytes path
 question (S.opening path rd wr create trunc t p o) = system (bytes "ios_file") [ S.bytes path, number rd, number wr, number create, number trunc ]
 question (S.filling op args n t p o) = system op args
 question (S.reading_line fd delim chomp) = system (bytes "jl_readuntil") [ number fd, number delim, number chomp ]
+question (S.edition m t) = system (bytes "jl_get_module_edition") [ number m ]
+question (S.lowering m ed w warn line file i tree loc) =
+  system (bytes "jl_lower") [ number m, number ed, number w, number warn, number i, number line, S.bytes file ]
 question (S.examining op path t p o) = system op [ S.bytes path ]
 
 abbrev pub answer_number : Ty → Datum → Do Val
@@ -136,6 +162,13 @@ finish (S.examining op path t p o) (S.bytes bs) = cond (eqb (len bs) STAT_BYTES)
   (do poke p o STAT_BYTES (of_byte_list bs); give (bits t 0)) (can't_happen "the size of a uv_stat_t")
 finish (S.examining op path t p o) (number n) = cond (leb (2 ^ 31) n && ltb n (2 ^ 32)) (give (bits t n)) (not_yet "a file that the host can't examine")
 finish (S.examining op path t p o) d = can't_happen "a Julia result in place of what a file is"
+finish (S.edition m t) (number ed) = cond (ltb 0 ed && ltb ed (2 ^ 32)) (give (bits t ed)) (not_yet "the edition of this module")
+finish (S.edition m t) d = not_yet "the edition of this module"
+-- The tree, its location, the statements, the names of the slots, and how many arguments
+finish (S.lowering m ed w warn line file i tree loc) (S.file_result (struct t (more ex (more at (more code (more slots (more nargs empty))))))) = do
+  b ← same_syntax DEEPEST tree ex
+  cond (b && alike K.SimpleVector t && same_val loc at) (give (struct t (more ex (more at (more code (more slots (more nargs empty))))))) (not_yet "to lower this tree")
+finish (S.lowering m ed w warn line file i tree loc) d = not_yet "to lower this tree"
 
 -- The streams that C itself opens: input, output, errors. Any other `ios_t` is memory whose first 8 bytes hold the host's number for it.
 abbrev pub is : Text → String → Bool
@@ -169,7 +202,11 @@ stat_field t p o n = do x ← peek p o n; give (says (bits t x))
 abbrev pub stat_time : Ty → Place → ℕ → Do Asked
 stat_time t p o = do x ← peek p o 16; cond (eqb x 0) (give (says (bits t 0))) (not_yet "the time of a file as a Float64")
 
-abbrev is_bit : ℕ → Bool
+-- Where the object stands among those that the first task made. All of an image are its.
+abbrev pub first_made : Ref → Option ℕ
+first_made r = elim r [ made q i ↦ elim q [ start n ↦ cond (eqb n 0) (some i) none | made _ _ ↦ none ] | start _ ↦ none ]
+
+abbrev pub is_bit : ℕ → Bool
 is_bit n = leb n 1
 
 abbrev pub outside : Foreign → Judge → ℕ → Ty → List Val → Do Asked
@@ -267,5 +304,14 @@ outside (N.other x) J w t (ptr a p o ∷ bits b delim ∷ ptr c q i ∷ bits d n
   (do fd ← stream p o
       cond (leb 3 fd) (ask (S.filling x [ number fd, number delim, number n ] n t q i)) (not_yet "this operation on a standard stream"))
   (do v ← runtime (N.other x) J w t [ ptr a p o, bits b delim, ptr c q i, bits d n ]; give (says v))
+outside N.jl_get_module_edition J w t (S.def a m ∷ []) = cond (alike a K.Module) (ask (S.edition m t)) (not_yet "the edition of something that is no module")
+-- Of the body that a generator gave (Prelude.lower), made by the first task. The caller says the edition, and the world has to be the newest one.
+outside (N.other x) J w t (S.def a m ∷ ref b r ∷ bits c world ∷ bits d warn ∷ struct u (more (bits e line) (more (sym file) empty)) ∷ bits f ed ∷ []) =
+  elim (cond (is x "verne_lower") (first_made r) none) [ none ↦ no_row x | some i ↦ do
+    D ← definitions
+    ex ← expression r
+    cond (alike a K.Module && alike b K.Expr && same ex.head (bytes "toplevel_pure") && alike u K.LineNumberNode && eqb warn 0 && eqb world (len D.events))
+      (ask (S.lowering m ed world warn line file i (ref b r) (struct u (more (bits e line) (more (sym file) empty)))))
+      (not_yet "to lower in another world, with warnings, or something else than a generated body") ]
 outside (N.other x) J w t [] = cond (is x "verne_event") (ask (S.polling t)) (no_row x)
 outside f J w t vs = do v ← runtime f J w t vs; give (says v)
