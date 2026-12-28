@@ -211,7 +211,8 @@ partitions need the ranges, and the messages print world numbers.
   - no candidate, or no unique best, raises `MethodError` with `w`.
 - **A global read in `w`** uses the partition that covers `w`. A guard raises `UndefVarError` with
   `w`. Verne reads Main's globals so (`find_at`, #2877): the machine at its frame's version, `reval`
-  at its state's, through `EvalIr.read_global`. The tree evaluator `eval` holds only plain globals,
+  at its state's, through `EvalIr.read_global`; the machine reads Base's own bindings and a module's
+  so too (`read_base`, `read_user`, #3373). The tree evaluator `eval` holds only plain globals,
   one cell in every version.
 - **The laws, as laws of the store** (#2880): eval's `lemmas/WorldAge.antt` proves that versions only
   grow, that a definition fixes the past (no dispatch and no binding read at the newest version or

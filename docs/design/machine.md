@@ -49,7 +49,8 @@ it, since `reval` defines nothing. A type called with no method bodies (`bare_m`
 handle, as dispatch does. Refine's `Agree` relates the machine's frame's handle to `reval`'s, and Front's
 `Matches` `reval`'s to the tree evaluator's. A read of Main's global reads the handle too (#2877,
 `EvalIr.read_global`): the binding's partition that covers it (`find_at`), the machine's at the frame's
-version and `reval`'s at the state's. While each binding is one whole partition that is the newest
+version and `reval`'s at the state's; so do the machine's reads of Base's own bindings (`read_base`) and of a
+module's (`read_user`, `Modules.module_get_at`, #3373). While each binding is one whole partition that is the newest
 (`find_at-whole`), which is how Front's `read-agrees` meets the tree evaluator, whose globals are plain
 cells, one in every version.
 
