@@ -4,7 +4,7 @@
 
 **For every length below 2^63, and every order in which a block of at most 1,024 numbers is added up: a finite answer is within `h · M / (2^53 − 1076)` of the exact sum.** `M` is the sum of the absolute values. `h` is how many additions stand one after the other, at most 1,023 and one more for each time that Julia cuts the vector in halves. For a million numbers that's 1,033, not 999,999.
 
-**What isn't proved: that the compiler stays within these orders.** The theorem is about every order that `Allowed` describes: each number once, and no number in another block. LLVM's flag `reassoc`, which Julia sets here, permits more on paper. [What native Julia does](#what-native-julia-does) is measured, on one machine.
+**Does the compiler stay within these orders? That's proved for two pieces of machine code only,** in [native-sum](../native-sum): what Julia 1.14.0-rc1 makes at `-O2` for `-C x86-64` and for one processor. The theorem here is about every order that `Allowed` describes: each number once, and no number in another block. LLVM's flag `reassoc`, which Julia sets here, permits more on paper. For all other code there are only [measurements](#what-native-julia-does), on one machine.
 
 ## Why the order matters
 
@@ -13,6 +13,8 @@ a = zeros(66)
 a[3], a[4], a[35] = 0x1p54, 1.0, -0x1p54
 sum(a)          # 0.0 with -O1, 1.0 with -O2
 ```
+
+With `-O2` it can also be 0.0: [the first caller decides](../native-sum).
 
 From the left to the right, the 1 is lost in 2^54 + 1. With `-O2` the two large numbers meet first, so elements have changed places. That Julia does this is known (`59657` in Julia's tracker), and `reduce(+, a)` does it too, though its help says that it doesn't (crutcher/verne#3393).
 Both answers are allowed ones here (`first` and `second` in [Choice.antt](Choice.antt)).
@@ -57,7 +59,7 @@ The definition keeps [its decision](../../../definition/DECISIONS.md) to add in 
 
 ## What native Julia does
 
-**This is measured, not proved,** with Julia 1.14.0-rc1 on one x86-64 machine with AVX2, for its own CPU and for plain `x86-64`.
+**This is measured, not proved.** For the two rows with `-O2`, [native-sum](../native-sum) has a proof about the machine code. The measurements are with Julia 1.14.0-rc1 on one x86-64 machine with AVX2, for its own CPU and for plain `x86-64`.
 
 If two large numbers cancel and a 1 survives, the two have met first. So three numbers and zeros tell which of three positions meet first, and enough such questions give the whole tree, provided that there's one tree for each length. [recover.jl](native/recover.jl) works it out for 1,028 lengths, 1 to 1,024 among them, in six settings. For 1,024 numbers:
 
@@ -76,7 +78,7 @@ This is no proof for other numbers, lengths, CPUs or versions: code that chooses
 ## What the theorem doesn't say
 
 - **Anything about `sum(f, A)`, other types, or `reduce(+, A)`.** For the last one only the comparisons speak. With `-O2 -C native`, `sum(abs2, A)` puts a product and a sum into one rounding, which isn't an addition of rounded numbers.
-- **Zeros that the compiler adds.** The vector code starts its partial sums with `-0.0`, which changes no sum. A tree here has no such leaves.
+- **Zeros that the compiler adds.** The vector code starts its partial sums with `-0.0`, which changes no finite sum. A tree here has no such leaves. [native-sum](../native-sum) shows that the bits stay the same.
 - **Another rounding mode, or subnormals set to zero.**
 - **The sign of zero:** an error of 0 doesn't tell `0.0` from `-0.0`.
 - **What you have to trust:** AnTT; that the definition does what Julia does; and that the image holds Julia's code. The vector is a fresh one, on one thread.
