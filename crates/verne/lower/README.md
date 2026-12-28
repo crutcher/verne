@@ -828,9 +828,10 @@ decision, if it is kept, or else to the gaps, with its issue.
   `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives
   `Going::Needs(Load::File(path), statement, r, p)`, and the host runs the file in process `p`, then goes on
   with `resume(r, w, q)`, `w` the file's last value and `q` the process it left. It also stops before each
-  top-level `using` that names a package not loaded (layer 6b; `rn.load_here`: no dots, not `Core`, `Base` or
-  `Main`, and no root module of that name, `pr.package_module`), with `Load::Package(name)`: the host loads
-  the package, and `after_load(&l, statement, r)` puts the `using` back to run again and find it (`rn.again`;
+  top-level `using` or `import` that names a package not loaded (layer 6b; #3208 for `using P: x`, `import P`,
+  `import P.x`, `import P as Q` and `import P: x`, `rn.needs_package`; `rn.load_here`: no dots, not `Core`,
+  `Base` or `Main`, and no root module of that name, `pr.package_module`), with `Load::Package(name)`: the host
+  loads the package, and `after_load(&l, statement, r)` puts the statement back to run again and find it (`rn.again`;
   `lemmas/Pause.antt`'s `reverse-again_kids` relates the code's order to the spec's). Each step keeps what
   `whole_in` (`specs/Run.antt`) says is left, an `Until`: the program's end, or the next `include` and what
   follows it (`proofs/Loading.antt`), and `whole_of`, with the `include` run as any other statement, as
