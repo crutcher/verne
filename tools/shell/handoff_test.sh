@@ -72,6 +72,7 @@ case "$1 $2" in
       case "$3" in
         */labels) ;;
         */comments) n=$(cut -d/ -f5 <<< "$3"); body=${5#body=}; printf '%s\n' "$body" >> "$FAKE_GH/comments/$n" ;;
+        */pulls/*) cat > "$FAKE_GH/pr_body_${3##*/}" ;;  # policy.ts record's PATCH, its JSON on stdin
         *) echo "fake gh: unexpected write: $*" >&2; exit 3 ;;
       esac
     elif [ "$1" = user ]; then echo napes
@@ -202,7 +203,7 @@ grep -q "can't write the schedule project" "$WORK/err" && fail "a REST rate limi
 # 7. No PR: the usage, exit 2.
 code=0; run || code=$?
 expect_eq "usage exit" "$code" 2
-grep -q 'handoff.sh \[--agent REF\] \[--yes\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
+grep -q 'handoff.sh \[--agent REF\] \[--policy ID\] \[--yes\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
 
 # 8. A PR that closes issues its title doesn't name, nor a parent of (#2340): every PR is read first, the
 #    issues are listed, and nothing is written, for any PR of the run; --yes goes on. A closed issue that
@@ -243,6 +244,23 @@ expect_eq "clash line" "$(grep '^  - ' "$WORK/err")" "  - R1504 has 2 names: a.b
 grep -q 'the PR handed off later takes another code' "$WORK/err" || fail "the stop doesn't say what to do: $(cat "$WORK/err")"
 grep -q -- '-X POST' "$WORK/log" && fail "the clash stop wrote: $(grep -- '-X POST' "$WORK/log")"
 expect_eq "clash output" "$(cat "$WORK/out")" ""
+
+# 11. A policy (#3448): each PR's body records it (policy.ts record's PATCH), and the comment gives it on
+#     a second line, which schedule.py's claim parser leaves alone; VERNE_POLICY is the default.
+rm -f "$WORK/comments/"*
+VERNE_POLICY=c1 run --agent 7f3a21 1470 || fail "the policy run exits $?: $(cat "$WORK/err")"
+grep -q '"body":"pr\\n\\npolicy: c1\\n"' "$WORK/pr_body_1470" 2> /dev/null || fail "the PR body doesn't record the policy: $(cat "$WORK/pr_body_1470" 2>&1)"
+expect_eq "policy comment" "$(comments 1460)" $'**Handed off** #1470 by `napes/7f3a21`\npolicy: c1'
+python3 - "$ROOT/tools/python" "$(comments 1460)" <<'PY' || fail "schedule.py doesn't parse the comment with a policy line as a hand-off"
+import sys
+sys.path.insert(0, sys.argv[1])
+import schedule
+r = schedule.parse_comment(sys.argv[2], "napes", 1, None)
+assert (r["kind"], r["agent"], r["prs"]) == ("handed off", "napes/7f3a21", [1470]), r
+PY
+# Run again: nothing new is posted.
+VERNE_POLICY=c1 run --agent 7f3a21 1470 || fail "the second policy run exits $?"
+expect_eq "policy comment once" "$(comments 1460 | grep -c '^policy: c1$')" 1
 
 [ $FAILED = 0 ] || exit 1
 echo "handoff_test.sh: ok"
