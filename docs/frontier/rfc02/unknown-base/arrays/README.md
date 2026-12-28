@@ -11,14 +11,17 @@ A theorem here gives, for every length and all contents, how the call ends and t
 | [**12 more loops that it had never seen**](#loops-that-the-script-had-never-seen) | **3 of 12** | the script was frozen first. The three have loop bodies that it knew |
 | [the 5 loops that were left](#loops-that-the-script-had-never-seen) | 2 of 5 | after an extension for two of the misses, and frozen again. 12 were planned |
 
-**[`any(p, A)` has one theorem for all predicates](#anyp-a-for-every-predicate)** that answer in a fixed number of moves and leave nothing behind. What has to be shown of `p` is about one call on one word, and says nothing of the vector or the loop.
+**[`sum(A)` is right at every length](#suma-at-every-length):** it's the ordinary sum from the left, modulo 2^64, though Julia adds up in blocks from length 16 on. Under it is a theorem for any `f` and `op`, which says in which order `op` is applied, and doesn't assume that `op` is associative.
+**[`any(p, A)` has one theorem for all predicates](#anyp-a-for-every-predicate)** that answer with a `Bool` and leave nothing behind, and it's true exactly if `count(p, A)` is positive. What has to be shown of `p` is about one call on one word, and says nothing of the vector or the loop.
+**[Fifteen folds come from six small laws](#one-proof-for-several-folds)**, each about one call of `+`, `*`, `-`, `-x`, `x + k` or `x * k`.
 Outside the draws, seven more calls have a theorem, and `fill!(A, x)`.
 
 **Read this first:**
 
 - **Only the first, the fourth and the fifth line are blind tests.** For the other two the rule was committed before the draw was made, but the scripts that write proofs were then developed on what had been drawn.
 - **Loops go through one induction**, [Fold.antt](src/Fold.antt), and a script finds what is alive at the start of a turn. It proves `findmin`, too, for which an earlier version needed 241 lines by hand. What it knows is a small grammar: a sum, a winner with its index, and a search that stops early.
-- **`sum`, `extrema` and `mapreduce` have no theorem for all lengths**, because Julia changes the algorithm from length 16 on. [Below 16](#the-switch-at-length-16), `sum` and three others have one.
+- **0 of 3: no loop body that was held out has a proof.** Of the ten loop bodies in the three draws of loops, the ones in `issorted`, `gcd` and `isascii` were held out when the new proofs were written. The script that looks for what stays the same from turn to turn doesn't understand them, and it didn't before, either. [Below](#three-loop-bodies-that-are-left) is why.
+- **`prod`, `reduce(+, A)` and `mapreduce(identity, +, A)` have their answer [below length 16](#the-switch-at-length-16) only,** and `extrema` and `lcm` have none. The theorem behind `sum` may serve some of them, but nobody has written that down.
 - **`zero(A)` has two limits:** its theorem is for length at least one, and for at most 2^63 / 9 words, about 10^18. In both other cases the definition does something that Julia doesn't. [Below](#two-limits-of-zero) is what.
 - **Empty vectors:** the definition gives each empty array a storage of its own, where Julia has one for each element type (crutcher/verne#3238). [Below](#empty-vectors) is what it means for each statement.
 
@@ -31,6 +34,56 @@ the address is in range, the storage isn't empty, and the cell holds the word `a
 
 For a loop, the state at its start is described by what is still alive there, for example the array and the current pair. Everything else in the frame is left open, whatever the last turn wrote there. One turn has to lead back to such a state, and then induction does the rest.
 For a loop that writes, the state also names the heap: after `k` turns the first `k` words are the new ones, and the others are as they were ([Paint.antt](src/Paint.antt)).
+
+## `sum(A)` at every length
+
+From length 16 on, `sum(A)` doesn't go from the left to the right. Julia cuts the vector in the middle until a part has at most 1,024 words, adds up each part from the left, and then the two results of each cut. Does that matter? One call shows it, on a vector of ones:
+
+| | 1,024 ones | 1,025 ones |
+|---|---:|---:|
+| `mapreduce(identity, -, A)` | −1,022 | **−1** |
+| `foldl(-, A)` | −1,022 | **−1,023** |
+
+With 1,025 ones the parts have 513 and 512 words. They give −511 and −510, and the difference is −1. Both columns are what Julia gives and what the theorems give.
+
+**The theorem for any `f` and `op`** is `Whole.correct` in [Whole.antt](blocks/Whole.antt). For every length below 2^63 and all words, `mapreduce(f, op, A)` ends with this answer, and with the heap as before:
+
+- from length 2 to 15, `op` from the left to the right, on `f` of each word;
+- from 16 on, the same within a part of at most 1,024 words. A longer part is cut in the middle, and the answer is `op` of the left half's and the right half's. When the number of words is odd, the left half has one more.
+
+**What it asks for**, and all of it is proved in this folder for the four calls below:
+
+1. A law for one call of `f`: `f(x)` answers with an `Int64` for every word `x`, after some number of moves, and leaves nothing behind. The answer depends on the word alone.
+2. The same for one call of `op` on any two words. **Nothing else is assumed about `op`**, not that it's associative.
+3. `Routes`: that this call of Julia comes to the common method with blocks of 1,024, calls itself as said, and hands the answer back. AnTT checks it by running the call on open words.
+4. How the call ends at the lengths 0 and 1.
+
+| Call | On an empty vector |
+|---|---|
+| `sum(A)` | 0 |
+| `mapreduce(identity, -, A)` | an `ArgumentError` |
+| `sum(x -> x + k, A)`, for every `k` | an `ArgumentError` |
+| `maximum(x -> x + k, A)`, for every `k` | an `ArgumentError` |
+
+The function `x -> x + k` is `Base.Fix2(+, k)`. The four are in [Reductions.antt](blocks/Reductions.antt).
+
+**`sum(A)` is the ordinary sum** (`Add.sum` in [Add.antt](blocks/Add.antt)): the answer is `total A n`, which is 0 for no words, and otherwise the sum so far plus the next word, modulo 2^64. Only here it's used that addition is associative.
+
+**What isn't covered:**
+
+- **Another size of the blocks.** `mapreduce(abs2, +, A)` has blocks of 4,096 in Julia 1.14.0-rc1, so `Routes` doesn't hold for it.
+- **Floats,** where the order matters most. The theorem says the order only for words of 64 bits.
+- **An `f` or `op` that throws for some word, allocates, or gives something else than an `Int64`.** `maximum(A)`, `prod(A)` and others have no `Routes` here. Each call takes its own lines, and its code has to be in the image.
+- **In which order `f` and `op` run.** The theorem is about the answer and the heap, and with an `f` that leaves nothing behind nobody can see it.
+
+## One proof for several folds
+
+`foldl(op, A)`, `mapfoldl(f, op, A)`, and a reduction with `init` go through two other methods of `Base`: `_foldl_impl` and `_mapreduce_dim`. `Kernel.correct` in [Kernel.antt](one-fold/Kernel.antt) is one proof for both: from the left to the right, for every length and all words. It asks for a law about one call, and the frames of the two are checked separately.
+
+- **Fifteen folds from six laws.** `Compose.public_fold` in [Compose.antt](one-fold/Compose.antt) takes a law for `f` and a law for `op`, and gives the theorem for `mapfoldl(f, op, A)`. The laws are for `+`, `*`, `-`, and for `-x`, `x + k` and `x * k` with every `k` ([Laws.antt](one-fold/Laws.antt)). With `f` left out, with `identity`, and with these three, that's 5 times 3.
+  Three of the fifteen are `foldl` once more under the name `mapfoldl(identity, op, A)`.
+- **Seven of the twelve pairs `(f, op)` for `mapfoldl` weren't exported.** The image has runs of five. For the others their two functions are there, and AnTT checks how Julia puts them together.
+- **With `init`:** `mapreduce(x -> x + k, -, A; init = z)`, `sum(x -> x + k, A; init = z)` and `maximum(x -> x + k, A; init = z)`, for every `k` and `z` ([Keyword.antt](one-fold/Keyword.antt)). The functions around the loop allocate when a keyword is given. The theorem gives the whole heap with these objects, and says that without them it's the heap from before.
 
 ## Twenty that the scripts had never seen
 
@@ -96,11 +149,20 @@ An empty vector takes at most 145 moves. Otherwise it's 265 + `d` for the first 
 
 **What isn't covered:**
 
-- **A predicate whose cost depends on its input:** one with a loop, or with a branch whose sides take different numbers of moves.
 - **One that leaves a trace.** `Pure` compares the whole state. So a `p` that writes, or allocates, isn't covered, not even if what it allocates is garbage. And its answer depends on the word alone, so it can't look into a vector that it has captured, or a global that changes.
 - **One that doesn't always answer with a `Bool`:** `missing`, or an exception for some words.
 - **A method that is added later.** The image holds the methods of its world, and a new one, for example of `any` for a certain type of `p`, can change which one is called. The code of `p` has to be in the image, too. For another `p` it takes a new image, and all is checked again.
 - **The storage of an empty vector:** the definition gives it one of its own, where Julia shares it (crutcher/verne#3238). The answer is `false` in both.
+
+### A cost that depends on the word, and `count(p, A)`
+
+`Callback.correct` wants one number of moves for all words. `Vary.correct` in [Vary.antt](one-fold/Vary.antt) doesn't: `p` may take another number on every call. The answer is the same, and so is the heap. What's lost is the bound: it only says that the run ends. [Short.antt](one-fold/Short.antt) has an example, `x -> x < 0 || isone(x)`, with 8 moves for a negative word and 28 for every other.
+
+**`any(p, A)` is true exactly if `count(p, A)` is positive** (`Transfer.equivalent` in [Transfer.antt](one-fold/Transfer.antt)). The two are run apart, each on the same vector, and they read different words, because `any` stops at the first one that passes. For every length and all words there's a number `m`, at most the length: `count` answers `m`, and `any` whether `m` is positive.
+
+- It's proved from the same law about one call of `p`, and from `Routes`, that the type of `p` leads `count` where it should. Both are proved for three kinds: `==(k)` with every `k`, `x -> x < 0 || isone(x)`, and `iszero`.
+- `any` leaves the heap as it was. `count` leaves what its wrapper allocates, and the rest as it was.
+- For a `p` that can throw it would be wrong: `any` may stop before the word that throws, and `count` doesn't. The law excludes that.
 
 ## Loops
 
@@ -145,13 +207,25 @@ Then [scan.jl](frozen-loops/scan.jl) and [scan.ts](frozen-loops/scan.ts) were wr
 **All five hits have a loop that the scripts knew from the draw before,** in the same method of `Base`: `in` that of `∉`, `mapfoldl` and `argmin` that of `foldl` and `argmax`, `findnext` that of `findfirst`, and `findlast` that of `findprev`. So the scripts carry over to other functions with a loop they know, and no new loop body was proved blind. `in(iszero, A)` asks whether the function is an element, and is always `false`.
 **What the draws share with older ones:** the same calls `prod(A)` in the first draw here, `argmin(A)` and `allequal(A)` in [blind-20](../../unknown-inputs/blind-20), and `gcd(A)` in [next-method](../../unknown-inputs/next-method). Without them it's 2 of 9 and 2 of 4.
 
+### Three loop bodies that are left
+
+The 29 calls in the three draws of loops have ten loop bodies between them, counted by the method of `Base` that holds the loop. Seven have a proof here for at least one call. The other three were held out while the proofs of `sum` and of the folds were written, and then the script ran on them again. **0 of 3:**
+
+| Held out | What it keeps from turn to turn |
+|---|---|
+| `issorted(A)` | the word before, and the next word with its position, already read. At the end that pair becomes `nothing` |
+| `gcd(A)` | the greatest common divisor so far. It stops at 1, and it can throw: `gcd([1, typemin(Int)])` is 1, and `gcd([typemin(Int), 1])` is an `OverflowError` |
+| `isascii(A)` | the words so far, put together with a bitwise "or", and the place in a range of positions. From 1,536 words on it goes over the vector in overlapping parts, so one loop isn't enough |
+
+**It isn't a blind test, and it couldn't have come out otherwise.** The three had failed in the blind draws above, and the part of the script that looks for what stays the same, [synth.jl](folds/synth.jl), hasn't changed since. It stops at all three before a proof is tried. So the number says that the new theorems need somebody, or something, that finds the state of a new loop. `frozen-loops/run.sh` prints for which loops it isn't found.
+
 ### The switch at length 16
 
 `_mapreduce` in `base/reduce.jl` uses one loop below length 16, and another algorithm from 16 on. Eight of the functions in the three draws of loops go through it.
 
 - **Which way it goes, for all eight:** `minimum`, `maximum`, `reduce(+, A)`, `prod`, `lcm`, `extrema`, `sum` and `mapreduce(identity, +, A)`. For every length from 2 to 2^63 − 1 and all words, the run comes to the question after a fixed number of moves, takes the one side below 16 and the other from 16 on, and the whole state there is known.
 - **The whole answer, for four, at the lengths 0 to 15:** `reduce(+, A)`, `sum` and `mapreduce` end with the sum modulo 2^64, and `prod` with the product, for all words and with the heap as before. There is no induction in it: a script lists the 16 lengths, and AnTT runs each on open words.
-- **From 16 on nothing is proved about the answer.** For `minimum`, `maximum`, `lcm` and `extrema` nothing is proved below 16 either.
+- **From 16 on `sum(A)` has [its answer](#suma-at-every-length), and the other seven have none.** For `minimum`, `maximum`, `lcm` and `extrema` nothing is proved below 16 either.
 
 [write.ts](switch/write.ts) writes the proofs, on top of [Split.antt](switch/Split.antt), and [switch/run.sh](switch/run.sh) does it all.
 
@@ -182,6 +256,7 @@ No holes and no axioms. AnTT's own natural numbers, characters and strings are u
 
 **Only compared:** what 30 theorems answer, the ten of the first draw, the eight of the second and the twelve outside, `any` with its four predicates among them, with Julia 1.14.0-rc1, at lengths 0, 1, 2, 8 and 17: 1,262 calls. That is one vector of length 0 and three of each other length, with equal words and the least and greatest `Int64` among them, and up to eight indices. For `==(k)` there are seven `k`.
 The scripts for the blind loops and for the switch do the same: 20 calls for each proof, and 192 calls at the lengths 0 to 15.
+For the four reductions in blocks it's 396 calls at 15 lengths from 0 to 2,049, 1,023 to 1,026 among them, and there only the ending is compared. For the folds, the reductions with `init`, `any` and `count` it's 1,633 calls, nearly all at lengths up to 17.
 Compared are the value, or the type of the exception with its index or value; whether a returned vector is the caller's and shares its storage; and the caller's vector afterwards. The message of an exception isn't compared.
 
 ## Empty vectors
@@ -201,7 +276,8 @@ In Julia `Int64[].ref.mem === Int64[].ref.mem` is true, and in the definition it
 
 ## What the theorems don't say
 
-- They are about the definition, not about Julia. That the images hold what Julia has is trusted. An image is fixed: nothing is said about methods that are added later.
+- **They are about the definition, not about Julia.** What you have to trust: AnTT; that the definition does what Julia does; and that the images hold what Julia has. The comparisons test the last two on samples. The numbers of moves and all that the scripts write aren't trusted, because AnTT checks them.
+- An image is fixed: nothing is said about methods that are added later.
 - **The input is a plain, fresh vector.** Not one with spare room, not one that starts inside a larger storage, as after `popfirst!`, and not one whose storage something else refers to. For two vectors, the storages are apart.
 - Only `Int64` as element type, and one thread.
 - They hold for every length below 2^63, but a real vector is much shorter.
@@ -209,6 +285,7 @@ In Julia `Int64[].ref.mem === Int64[].ref.mem` is true, and in the definition it
 
 **Tried, to see it refused** (`--mistakes`): a test `i < n` in place of `i - 1 < n` in `get`; the later one of two equal words in `findmin`, and in `argmax`; a loop that leaves out the last word; an `any(==(k), A)` that looks for the 3 of the image instead of `k`; and for `any` an invariant that leaves the words of `A` open. There AnTT still accepts the ending, and refuses the heap.
 By hand, three wrong answers in the comparison with Julia: another index from `findmin`, a shared storage from `zero`, and another index in a `BoundsError`. For the switch: 17 in place of 16 in both theorems, its two sides exchanged, and a sum that isn't reduced modulo 2^64.
+`blocks/run.sh --mistakes` has five: a cut one word behind the middle; blocks of 1,025; the right half before the left one; the proof for `sum` with `-` in place of `+`; and −1,023 for `mapreduce(identity, -, A)` on 1,025 ones. `one-fold/run.sh --mistakes` has four: a fold that starts with the second word; `x - u` for `u - x`; one number of moves for the predicate whose cost depends on the word; and an `any` that needs two words that pass.
 
 ## Run it
 
@@ -222,6 +299,8 @@ docs/frontier/rfc02/unknown-base/arrays/run.sh --mistakes
 docs/frontier/rfc02/unknown-base/arrays/frozen/run.sh          # the blind test
 docs/frontier/rfc02/unknown-base/arrays/frozen-loops/run.sh    # the two blind draws of loops
 docs/frontier/rfc02/unknown-base/arrays/switch/run.sh          # the switch at length 16
+docs/frontier/rfc02/unknown-base/arrays/blocks/run.sh --mistakes       # sum(A)
+docs/frontier/rfc02/unknown-base/arrays/one-fold/run.sh --mistakes     # the folds, any and count
 ```
 
 It makes both draws again and compares them with those kept here, writes four images and the comparisons with Julia side by side, lets the scripts write their proofs, and checks all with an empty cache, the definition included: 6,566 declarations in 59 modules.
@@ -241,6 +320,9 @@ All of it goes into a new folder under `$WORK`, or where `mktemp` puts it. `--ke
 | [Callback.antt](src/Callback.antt), [Predicates.antt](src/Predicates.antt) | the theorem for every predicate, and the four that were tried |
 | [frozen-loops](frozen-loops) | the two blind draws of loops: the rule, the tables, and the script for searches |
 | [switch](switch) | the switch at length 16 |
+| [blocks](blocks) | `sum(A)` at every length, and the theorem under it. Start with [Whole.antt](blocks/Whole.antt), then [Reductions.antt](blocks/Reductions.antt) and [Add.antt](blocks/Add.antt) |
+| [one-fold](one-fold) | one proof for several folds; `any` with a cost that depends on the word, and against `count` |
+| [calls](calls) | what the last two share: the law of one call, runs put together without a known number of moves, and the induction |
 | [Roots.antt](src/Roots.antt), [Observe.antt](src/Observe.antt), [Digits.antt](src/Digits.antt) | what a program can see of a heap |
 | [Trace.antt](src/Trace.antt), [seek.ts](seek.ts) | runs on known vectors, and the script that reads a proof off them. It knows the names of no function, but some of its cases were chosen for these twenty |
 | [Never.antt](src/Never.antt) | the side of `findfirst` that no input takes |
@@ -251,8 +333,8 @@ Nothing that a script writes is trusted: a wrong guess is refused by AnTT. The l
 
 ## Next
 
-1. **The other side of the switch.** From length 16 on, `_mapreduce` splits the vector into blocks. The state at its start is known now; the answer needs an induction over the blocks.
-2. **Predicates whose cost depends on the word.** `Pure` has one number of moves for all words. A function from words to moves would do, and the bound for the loop becomes a sum.
+1. **A script that finds the state of a new loop.** That's where all three held-out loops stop. `issorted` is the next one to try: a pair that was read ahead, first its position against the last word read, then the rest.
+2. **More reductions in blocks:** `prod`, `reduce(+, A)`, `maximum`, and floats, where the order that `Whole` states is what decides the answer.
 3. **What the blind test missed for little:** an answer that is the vector itself (`values`, `real`), and a script that takes the ending on an empty vector from a run instead of guessing it. The script for loops does that already. Then freeze the scripts again, draw again, and count.
 4. **A loop that writes a new vector,** such as `A * i` and `copy(A)`. `zero` has the new storage, and `Fold.walk` the induction.
 5. **A vector that starts inside its storage**, or has spare room. `popat!` and `sizehint!` need it.
