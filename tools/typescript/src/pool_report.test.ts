@@ -3,7 +3,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { batchOutcome, classOf, clip, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readRuns, render, report, sharesOf, union, wholeKind } from "./pool_report.ts";
+import { batchOutcome, classOf, clip, costOf, handedOff, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readLedger, readRuns, render, renderCost, report, roleOf, sharesOf, union, wholeKind } from "./pool_report.ts";
 
 const T0 = Date.parse("2026-12-24T19:00:00Z") / 1000;
 const at = (minutes: number) => new Date((T0 + minutes * 60) * 1000).toISOString();
@@ -218,4 +218,58 @@ test("the report: the split, the pool, tool time, integration, hand-offs and bat
   const half = report(runs, T0, T0 + 1800, kinds, [], null, 4, 2, logs);
   expect([half.agentRuns, half.prs, half.pool.capacity, half.batches.length]).toEqual([1, null, 2, 0]);
   expect(half.time.Feature).toBeCloseTo(0.25);
+});
+
+test("cost (#3412): usage once per API message, tool calls, layers handed off and landed, by role and by task", () => {
+  // One API message written as two records (text, then a tool call), each repeating its usage.
+  const msg = (minutes: number, id: string, content: any[], usage: any) => JSON.stringify({ type: "assistant", timestamp: at(minutes), message: { id, usage, content } });
+  const u = (out: number) => ({ input_tokens: 1, output_tokens: out, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100 });
+  const r = new Reader("c", false, "#100 a feature");
+  for (const line of [
+    asks(0, "Follow the brief. Do #100."),
+    msg(1, "m1", [{ type: "text", text: "." }], u(5)),
+    msg(1, "m1", [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "tools/shell/handoff.sh --agent a469d9 3001 3002" } }], u(9)),
+    gives(2, "t1", "handed off"),
+    asks(10, "Coordinator here. Next, #200."),
+    msg(11, "m2", [{ type: "tool_use", id: "t2", name: "Bash", input: { command: "tools/shell/handoff.sh --agent a469d9 3003" } }], u(20)),
+    gives(12, "t2", "Exit code 1\nrefused"),
+  ]) r.line(line);
+  const run = r.finish(3600);
+  // m1 counts once, with its last record's usage: 1 + 9 + 1000 + 100; m2 1 + 20 + 1000 + 100.
+  expect(run.tokens).toEqual({ input: 2, output: 29, cacheRead: 2000, cacheWrite: 200 });
+  expect(run.final).toBe(1121);
+  expect(run.tools).toBe(2);
+  // The refused hand-off hands nothing off.
+  expect(run.handoffs.map((h) => h.pr)).toEqual([3001, 3002]);
+  const prs = [{ number: 3001, title: "x", mergedAt: at(30), lines: 1, issues: [], handoffAt: null }];
+  const cost = costOf([run], [run], T0, T0 + 3600, prs, [], readLedger("# a comment\n2026-12-28\tfeature(pool-01)\t#100\t1121\t2\t600\t2\tnotes\n"));
+  expect(cost.roles).toEqual([{ role: "feature", runs: 1, hours: hours(run.spans), spend: 2231, output: 29, tools: 2, handedOff: 2, landed: 1,
+    spendPerLanded: 2231, toolsPerLanded: 2, spendPerHandedOff: 1115.5, spendPerMerged: 2231 }]);
+  expect(cost.merged).toBe(1);
+  expect(cost.ledger![0]).toMatchObject({ run: "c", roleByTool: "feature", spend: 2231, toolsSeen: 2, handedOff: 2 });
+  expect(costOf([run], [run], T0, T0 + 3600, null, [], null).roles[0]!.landed).toBeNull();
+  // A run resumed since its notification: matched by its tool calls instead.
+  expect(costOf([run], [run], T0, T0 + 3600, prs, [], readLedger("2026-12-28\tfeature\t#100\t999\t1\t600\t2\n")).ledger![0]!.run).toBe("c");
+  expect(costOf([run], [run], T0, T0 + 3600, prs, [], readLedger("2026-12-28\tfeature\t#100\t999\t9\t600\t2\n")).ledger![0]!.run).toBeNull();
+  const lines = renderCost(cost).join("\n");
+  expect(lines).toContain("| feature | 1 |");
+  expect(lines).toContain("| #100 | feature(pool-01) | feature | 1121 |");
+});
+
+test("a hand-off's PRs, and a run's role", () => {
+  expect(handedOff("tools/shell/handoff.sh --agent a469d9 3420 #3422 && echo", "")).toEqual([3420, 3422]);
+  expect(handedOff("tools/shell/handoff.sh --agent a469d9 3420", "Exit code 75\nrate limit")).toEqual([3420]);
+  expect(handedOff("git status", "")).toEqual([]);
+  const run = (description: string, brief = "", main = false) => {
+    const r = new Reader("x", main, description);
+    r.line(asks(0, brief || "Do the work."));
+    return r.finish(1);
+  };
+  expect(roleOf(run("", "", true))).toBe("coordinator");
+  expect(roleOf(run("merge lane 2"))).toBe("lane");
+  expect(roleOf(run("Merge coordinator"))).toBe("lane");
+  expect(roleOf(run("#2872 world age", "REWORK T2 critical path: #2872"))).toBe("rework");
+  expect(roleOf(run("Tooling: planner"))).toBe("meta");
+  expect(roleOf(run("#100 unions of tuples"))).toBe("feature");
+  expect(roleOf(run("#100 unions of tuples"), [[/unions/, "meta"]])).toBe("meta");
 });
