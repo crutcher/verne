@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
+import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, retirements, uses } from "../lib/julia_calls.ts";
 import {
   comparisonLines,
   extract,
@@ -55,6 +55,7 @@ import {
   type Verdict,
   withDownstream,
   withKnown,
+  formatStandins,
 } from "./julia_tests.ts";
 
 const DATA = join(ROOT, "tools", "typescript", "src", "julia_tests_testdata");
@@ -1057,4 +1058,35 @@ test("a deletion of a method or binding the program reads is its setup, with the
   // `m` is defined twice: only h's `m = which(…)` and its deletion are picked, not g's.
   expect(lines(x.get("28"))).toBe("h(x) = 3\nm = which(h, (Any,))\nBase.delete_method(m)\nh(1)\n");
   expect(lines(x.get("33"))).toContain("Base.delete_binding(@__MODULE__, :gone)\nread_gone()");
+});
+
+test("a stand-in's retirement follows its whole chain through what would run from Base's source, to what Verne lacks (#3001)", () => {
+  // s (a stand-in) calls t (another stand-in) and h (Verne has it); t calls a (lacking), which calls b (lacking);
+  // h calls c (lacking), behind a function Verne has, so not needed.
+  const g = graphOf([], [
+    ["s", ["t", "h"]],
+    ["t", ["a"]],
+    ["a", ["b"]],
+    ["b", []],
+    ["h", ["c"]],
+    ["c", []],
+  ]);
+  const lacks = (f: string) => ["a", "b", "c"].includes(f);
+  const r = retirements(g, lacks, new Set(["s", "t"]));
+  expect(r.get("s")).toEqual({ methods: 1, blockers: ["a", "b"] });
+  expect(r.get("t")).toEqual({ methods: 1, blockers: ["a", "b"] });
+  // A stand-in whose chain meets only what Verne has is ready.
+  expect(retirements(g, () => false, new Set(["s"])).get("s")).toEqual({ methods: 1, blockers: [] });
+  // No program reaches it: no methods.
+  expect(retirements(g, lacks, new Set(["z"])).get("z")).toEqual({ methods: 0, blockers: [] });
+});
+
+test("standins.tsv names each stand-in by the graph's function, `-` where no program reaches it", () => {
+  const g = graphOf([], [["Base.thisind", ["Base.Fix2"]], ["Base.Fix2", []]]);
+  const text = formatStandins(g, (f) => f === "Base.Fix2", [
+    { key: "thisind", name: "thisind", cls: "stand-in", rc1: "Base" },
+    { key: "zz", name: "zz", cls: "stand-in", rc1: "Base" },
+    { key: "add", name: "add_int", cls: "primitive", rc1: "Core.Intrinsics" },
+  ]);
+  expect(text.split("\n")).toEqual(["key\tname\tfunction\tmethods\tblockers\tchain", "thisind\tthisind\tBase.thisind\t1\t1\tBase.Fix2", "zz\tzz\t-\t0\t-\t-", ""]);
 });
