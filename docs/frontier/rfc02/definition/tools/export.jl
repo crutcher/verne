@@ -10,6 +10,7 @@
 # Many small programs at once, to compare a checker's answers with rc1's: PROGRAMS.jl defines functions of no argument, called t and a number.
 #
 #     $JULIA tools/export.jl --batch PROGRAMS.jl OUTDIR      # writes OUTDIR/ProgramsImage.antt
+#     $JULIA tools/export.jl --batch PROGRAM.jl OUTDIR --isolated    # one test, one discovery, a fresh Julia for its answer
 #
 # It has one `image` for all of them. `calls` lists each function with rc1's answer, and `throws` each function that throws, with the exception's
 # type. What can't be written is left out, and named in a comment and on standard output.
@@ -158,17 +159,18 @@ function tyvar(v::TypeVar)
     VARS[v] = Named(free_name(string(spelled(String(v.name)), "#", n)), "Var", app("tvar", app("start", n), text(v.name), ty(v.lb), ty(v.ub)), true)
 end
 
-"The variables that no `where` in `x` binds."
-function open_vars(@nospecialize(x), bound = (), found = TypeVar[])
+"The variables that no `where` in `x` binds. Optionally collect all binders in order too."
+function open_vars(@nospecialize(x), bound = (), found = TypeVar[], binders = nothing)
     if x isa TypeVar
         x in bound || x in found || push!(found, x)
     elseif x isa UnionAll
-        foreach(y -> open_vars(y, bound, found), (x.var.lb, x.var.ub))
-        open_vars(x.body, (bound..., x.var), found)
+        binders === nothing || push!(binders, x.var)
+        foreach(y -> open_vars(y, bound, found, binders), (x.var.lb, x.var.ub))
+        open_vars(x.body, (bound..., x.var), found, binders)
     elseif x isa DataType
-        foreach(y -> open_vars(y, bound, found), x.parameters)
+        foreach(y -> open_vars(y, bound, found, binders), x.parameters)
     elseif x isa Union{Union,Core.TypeEq,Core.TypeEgal,Core.TypeofVararg}
-        foreach(i -> isdefined(x, i) && open_vars(getfield(x, i), bound, found), 1:nfields(x))
+        foreach(i -> isdefined(x, i) && open_vars(getfield(x, i), bound, found, binders), 1:nfields(x))
     end
     found
 end
@@ -186,8 +188,17 @@ const TYPES = IdDict{Any,Named}()
 function ty(@nospecialize(T))
     T === Union{} && return app("bottom")
     T isa TypeVar && return app("var", tyvar(T))
-    haskey(TYPES, T) && return TYPES[T]
     simple = T isa DataType && isempty(T.parameters) && T !== Tuple{}
+    # Equal types under === may expose different variables through .var.
+    # An IdDict compares the TypeVars in this tuple by object identity.
+    if simple
+        key, free = T, ()
+    else
+        binders = TypeVar[]
+        free = open_vars(T, (), TypeVar[], binders)
+        key = isempty(binders) ? T : (T, Tuple(binders))
+    end
+    haskey(TYPES, key) && return TYPES[key]
     term = if simple
         app("named", number(T.name), app("empty"))
     elseif T isa DataType
@@ -208,11 +219,11 @@ function ty(@nospecialize(T))
         no_place("the type ", T)
     end
     said = T === Type ? "Type{_}" : plainly(T)
-    marks = [string("#", tyvar(v).term.args[1].args[1]) for v in open_vars(T)]
+    marks = [string("#", tyvar(v).term.args[1].args[1]) for v in free]
     name, whole_name = map(s -> string(spelled(replace(s, ", " => ",")), marks...), (said, string(T)))
     name in TAKEN && (name = whole_name)
     short = haskey(UNIONS, T) ? UNIONS[T] : length(name) > 60 ? string(first(name, 50), "…") : name
-    TYPES[T] = Named(free_name(short), "Ty", term, simple, short == name ? "" : said)
+    TYPES[key] = Named(free_name(short), "Ty", term, simple, short == name ? "" : said)
 end
 
 # ---- Values
@@ -632,21 +643,33 @@ function detours()
     nothing
 end
 function look_at_detours!(t::Trace)
+    # Keep the nested dispatch questions, but do not export our driver
+    # or the binding it uses to reach the prelude. Preserve prior uses.
+    entry = Tuple{typeof(detours)}
+    called, asked = entry in K.QUESTIONS, (K, :P) in K.ASKED
     lent = copy(K.LOANS)
     K.run(detours, Any[], WORLD[]) do st
         st.frames[end].code.method === only(methods(detours)) || look(st, t)
     end
+    called || delete!(K.QUESTIONS, entry)
+    asked || delete!(K.ASKED, (K, :P))
     empty!(K.LOANS); merge!(K.LOANS, lent)
 end
 
 "Runs a program on the toy. Gives how it ended."
-function toy!(p::Program)
+function toy!(p::Program; freeze = false)
     empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
     steps = 0
     (p.steps, threw, value), wrote = captured() do
         try
             K.run(p.f, p.given(), WORLD[]) do st
                 (steps = st.run.steps) < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
+                # The watch runs before the statement. A helper's first
+                # statement can already change a literal in its own code.
+                if freeze && st.frames[end].pc == 1
+                    m = st.frames[end].code.method
+                    m === nothing || !is_old(m) || ran(m)
+                end
                 look(st, p.trace)
             end
         catch e
@@ -724,19 +747,21 @@ shown(@nospecialize(x)) = replace(repr(x), '\n' => ' ')
 const DEFINERS = (:jl_eval_thunk, :jl_method_def, :define_method, :declare_const, :declare_global)
 
 "Runs a program on the toy and in rc1, and looks whether all that it needs can be written."
-function try_out!(p::Program)
+function try_out!(p::Program, start = starting_state(); isolated = false)
     says((threw, x)) = string(threw ? "throws " : "answers ", shown(x))
     p.why = try
         ran(which(p.f, Tuple{map(Core.Typeof, p.given())...}))      # first, since a run may change the literals in its code
-        ended, wrote = toy!(p)
+        check_start(start)
+        discover = isolated ? (q -> toy!(q; freeze = true)) : toy!
+        ended, wrote = checked_run(discover, p, start)
         p.defines = any(((_, w),) -> (w isa Symbol ? w : nameof(w)) in DEFINERS, p.trace.lent)
         ended[2] isa K.Unwritten && ((p.stops_at, p.defines, ended) = (ended[2].name, true, (false, nothing)))     # `defines`: it runs once
-        p.ended, p.wrote = p.defines ? (ended, wrote) : natively(p)       # `alone` asks rc1 about the others
+        p.ended, p.wrote = p.defines || isolated ? (ended, wrote) : checked_run(natively, p, start)
         foreach(ran, p.trace.methods)
         for (m, n) in union(p.trace.read, p.trace.asked)
             has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
         end
-        # The toy only finds out what a program needs. If it ends otherwise than rc1, rc1's end still counts, and the program stays
+        # If the toy ends otherwise than rc1, one of them may have seen what the other left behind: `batch` asks another rc1
         p.note = p.stops_at != "" ? string("the toy stopped at ", p.stops_at) : !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
         ""
     catch e
@@ -746,8 +771,8 @@ function try_out!(p::Program)
 end
 
 """
-How each program that defines something ends in an rc1 of its own, where nobody has defined it yet: by its name, what `ending` says, and what it
-wrote to the two streams.
+How each program ends in another rc1, where the toy hasn't run: by its name, what `ending` says, and what it wrote to the two streams. Asked for those
+that define something, since nobody has defined it there yet, and for those that the toy and rc1 end differently here.
 """
 function alone(file)
     # run_alone uses plain file descriptors. Its report can exceed the space
@@ -801,14 +826,14 @@ function leaves!(p::Program)
     end
 end
 
-function try_leaving!(p::Program, file)
+function try_leaving!(p::Program, file, start)
     p.why = try
         ran(which(p.f, Tuple{}))
-        leaves!(p)       # to see what it needs
+        checked_run(leaves!, p, start)       # to see what it needs
         # only the program's own: `Base`'s hooks count in a table each time how often it was changed
         looked_at = [(m, n) for (m, n) in names_in([p]) if of_programs(m) && has_value(m, n) && writable(at_first(getglobal, m, n))]
         before = snapshot(looked_at)
-        ended, wrote = leaves!(p)
+        ended, wrote = checked_run(leaves!, p, start)
         status, p.wrote = leaves_natively(p, file)
         p.ended = false, K.Left(status)
         foreach(ran, p.trace.methods)
@@ -821,7 +846,14 @@ function try_leaving!(p::Program, file)
     end
 end
 "The three streams as plain files. rc1 makes others, by what the shell gives it, which hold pointers. What a program writes is the same."
-plain_streams() = foreach((name, n) -> setglobal!(Base, name, Base.Filesystem.File(RawFD(n))), (:stdin, :stdout, :stderr), 0:2)
+function plain_streams()
+    foreach((name, n) -> setglobal!(Base, name, Base.Filesystem.File(RawFD(n))), (:stdin, :stdout, :stderr), 0:2)
+    # The runtime keeps separate handles for JL_STDOUT and JL_STDERR.
+    # Make jl_printf use descriptors 1 and 2 too, so captured redirects
+    # warnings along with the program's writes (rc1 src/jl_uv.c:753–757).
+    Base._redirect_io_cglobal(nothing, 1)
+    Base._redirect_io_cglobal(nothing, 2)
+end
 
 function run_alone()
     plain_streams()
@@ -837,10 +869,12 @@ function snapshot(names)
     places, todo = IdDict{Any,Int}(), Any[]
     function noted(@nospecialize(x))
         (x isa Union{Type,TypeVar,Symbol,Module,GlobalRef,Core.TypeName,Core.TypeofVararg,String} || isprimitivetype(typeof(x))) && return x
-        x isa Core.SimpleVector && return Any[noted(y) for y in x]
-        x isa GenericMemoryRef && return Any[noted(x.mem), Core.memoryrefoffset(x)]
-        ismutable(x) && return get!(() -> (push!(todo, x); length(todo)), places, x)
-        Any[isdefined(x, i) ? noted(getfield(x, i)) : K.UNSET for i in 1:nfields(x)]
+        x isa Core.SimpleVector && return Any[typeof(x), Any[noted(y) for y in x]]
+        x isa GenericMemoryRef && return Any[typeof(x), noted(x.mem), Core.memoryrefoffset(x)]
+        # A link is distinct from an integer. Keep the object for identity
+        # comparison by === and freeze its cells once in the traversal below.
+        ismutable(x) && return (get!(() -> (push!(todo, x); length(todo)), places, x), x)
+        Any[typeof(x), Any[isdefined(x, i) ? noted(getfield(x, i)) : K.UNSET for i in 1:nfields(x)]]
     end
     all = Any[noted(at_first(getglobal, m, n)) for (m, n) in names]
     n = 0
@@ -858,22 +892,56 @@ same(@nospecialize(a), @nospecialize(b)) =
 include("setup.jl")
 const SETUP = Expr[]
 
-"A lowered statement may already refer to a package or a helper's type. Load it before reading that statement."
-function script_inputs(serialization, path)
-    open(path) do io
-        record = serialization.deserialize(io)
-        record isa Tuple && first(record) === :setup || return record
-        append!(SETUP, last(record))
-        ScriptSetup.load(deepcopy(SETUP))
-        Base.invokelatest(serialization.deserialize, io)
+# Decode the statements only after loading setup in this process. Each
+# step carries an index in one stream, including any skipped setup steps.
+function captured_inputs(serialization, inputs, bytes, written)
+    io = IOBuffer(bytes)
+    reader = serialization.Serializer(io)
+    saved = Any[]
+    while !eof(io)
+        push!(saved, serialization.deserialize(reader))
+    end
+    length(saved) == written || error("the lowerer saved ", written, " objects, and here are ", length(saved))
+    for (_, steps) in inputs, i in eachindex(steps)
+        kind, n = steps[i]
+        kind in (:thunk, :value, :stdout, :stderr) || error("cannot replay a rejected statement")
+        steps[i] = (kind, saved[n])
+    end
+    inputs
+end
+
+"""
+The program is alone in `Main`, as in a plain Julia: the names of this module and of the prelude go before it runs, and what is here finds both without
+them. A file that brings this one in for its own use keeps them.
+"""
+function leave_main()
+    abspath(PROGRAM_FILE) == @__FILE__() || return
+    for (n, m) in (:Export => @__MODULE__, :Prelude => K.P)
+        isdefinedglobal(Main, n) && getglobal(Main, n) === m && Base.delete_binding(Main, n)
     end
 end
 
-# A script runs just once. The image is written afterwards, so a mutable object
-# the script changed would otherwise be written with its final contents.
+"A lowered statement may already refer to a package or a helper's type. Load it before reading that statement."
+function script_inputs(serialization, path)
+    leave_main()
+    open(path) do io
+        record = serialization.deserialize(io)
+        if record isa Tuple && first(record) === :setup
+            append!(SETUP, last(record))
+            ScriptSetup.load(deepcopy(SETUP))
+            record = Base.invokelatest(serialization.deserialize, io)
+        end
+        record isa Tuple && first(record) === :captured || return record
+        Base.invokelatest(captured_inputs, serialization, record[2:end]...)
+    end
+end
+
+# The image is written after discovery. Watch the program's writable
+# globals from the start. A script with setup also brings in packages.
 function setup_roots()
     roots = NAMES()
-    todo = Module[Main; OWN_MODULES; Base.loaded_modules_array()]
+    todo = Module[Main; OWN_MODULES]
+    isempty(SETUP) || append!(todo, Base.loaded_modules_array())
     seen = Base.IdSet{Module}((Core, Base, @__MODULE__(), K.P))
     while !isempty(todo)
         m = pop!(todo)
@@ -883,10 +951,31 @@ function setup_roots()
             isdefinedglobal(m, n) || continue
             x = getglobal(m, n)
             x isa Module && parentmodule(x) === m && push!(todo, x)
-            x isa Union{Module,Symbol,Type,String} || isbits(x) || !writable(x) || push!(roots, (m, n))
+            isconst(m, n) && (x isa Union{Module,Symbol,Type,String} || isbits(x)) && continue
+            writable(x) && push!(roots, (m, n))
         end
     end
     collect(roots)
+end
+
+# Check before replay, even if discovery stopped. Skipping just the
+# offender in a batch could leave its neighbours with a different start.
+function starting_state()
+    roots = setup_roots()
+    (roots, snapshot(roots))
+end
+function check_start((roots, before), during = "")
+    same(before, snapshot(roots)) && return
+    # A setup script has only one entry and already reports exclusions.
+    isempty(SETUP) || no_place("a script if it changes a global from setup")
+    error("a program global changed during export", during, ", refusing the entire image")
+end
+function checked_run(run, p, start)
+    try
+        run(p)
+    finally
+        check_start(start, p.f isa Function ? string(", when ", nameof(p.f), " ran") : "")
+    end
 end
 
 "The names the code mentions or asks for. A script with setup brings just its entry point and what it reaches."
@@ -912,7 +1001,7 @@ end
 Runs the programs until a whole round brings up nothing new and leaves every global as it was. Then each run finds the globals as the image will say,
 whatever ran before it. The first rounds may differ, since `Base` makes some things only when they are first asked for.
 """
-function settle!(programs)
+function settle!(programs, start = starting_state())
     steady = false
     while !steady
         steady = true
@@ -921,11 +1010,11 @@ function settle!(programs)
             !(at_first(isconst, m, n) && (x isa Union{Type,Module,Symbol,String} || isbits(x)))]
         before = snapshot(changing)
         for p in kept
-            extent_before, ended, wrote = extent(p.trace), p.ended, p.wrote
-            try_out!(p)
+            extent_before, ended, wrote, note = extent(p.trace), p.ended, p.wrote, p.note
+            try_out!(p, start)
             now = snapshot(changing)
             if p.why == ""
-                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : same(before, now) ? "" : "it changes a global"
+                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : !same(before, now) ? "it changes a global" : p.note != note ? "not judged: " * p.note : ""
             end
             steady &= p.why == "" && extent(p.trace) == extent_before
             before = now
@@ -936,8 +1025,10 @@ end
 # ---- What goes into an image
 
 function begin_with_the_known()
+    plain = Module()        # where a program has given none of these names another meaning
+    Core.eval(plain, :(const Prelude = $(K.P)))
     for (i, line) in enumerate(KNOWN)
-        number(Base.unwrap_unionall(Core.eval(Main, Meta.parse(line))).name) == i - 1 || error("known.txt names one type twice: ", line)
+        number(Base.unwrap_unionall(Core.eval(plain, Meta.parse(line))).name) == i - 1 || error("known.txt names one type twice: ", line)
     end
 end
 
@@ -1293,11 +1384,14 @@ function one(program, call, name)
     p = Program(Core.eval(Main, x.args[1]), () -> Any[Core.eval(Main, a) for a in x.args[2:end]])
     begin_the_world()
     begin_with_the_known()
-    try_out!(p)
-    settle!([p])
+    start = starting_state()
+    try_out!(p, start)
+    p.note == "" || p.stops_at != "" || error("not judged: ", p.note)
+    settle!([p], start)
     p.why == "" || error(p.why)
 
     callee, arguments = val(p.f), Any[val(a) for a in p.given()]
+    check_start(start)
     g = gather([p], [callee, arguments])
     threw, answer = p.ended
     write_file(joinpath(HERE, "..", "src", name * ".antt"), g, function (io)
@@ -1317,38 +1411,94 @@ end
 
 include("paths.jl")
 
-function batch(file, outdir)
-    programs = [Program(f) for f in tests()]
+function isolated_entry()
+    fs = tests()
+    length(fs) == 1 && isempty(tests(r"^x\d+$")) || error("isolation requires exactly one test")
+    f = only(fs)
+    f isa Function && Base.issingletontype(typeof(f)) && which(f, Tuple{}).module === Main &&
+        occursin(r"^t\d+$", String(nameof(f))) && getglobal(Main, nameof(f)) === f ||
+        error("isolation needs a named test in Main")
+    f
+end
+
+# Compare exact scalar values, including the type, and both byte streams.
+# Do not compare display strings or silently discard exception fields.
+function isolated_record((threw, x), wrote)
+    threw && error("isolation cannot certify an exception")
+    value = if x === nothing
+        "nothing"
+    elseif x isa Union{Bool,Base.BitInteger,Char,Float16,Float32,Float64}
+        string(nameof(typeof(x)), "=", reinterpret(UNSIGNED[sizeof(x)], x))
+    else
+        error("unsupported result for isolation")
+    end
+    join((value, bytes2hex(wrote[1]), bytes2hex(wrote[2])), '\t')
+end
+
+function isolated_native(name, path)
+    f = isolated_entry()
+    String(nameof(f)) == name || error("different test in fresh Julia")
+    plain_streams()
+    yield()
+    begin_the_world()
+    ended, wrote = checked_run(natively, Program(f), starting_state())
+    write(path, isolated_record(ended, wrote))
+end
+
+function compare_once(file, p)
+    isempty(p.why) || error(p.why)
+    isempty(p.stops_at) || error("isolation needs a complete run")
+    expected = isolated_record(p.ended, p.wrote)
+    mktempdir() do dir
+        path, out, err = joinpath.(dir, ("answer", "out", "err"))
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1 $(@__FILE__) --isolated-native $file $(nameof(p.f)) $path`
+        run(pipeline(cmd; stdout = out, stderr = err))
+        filesize(out) == filesize(err) == 0 || error("fresh Julia wrote outside the captured call")
+        isfile(path) && read(path, String) == expected || error("discovery disagrees with fresh Julia")
+    end
+end
+
+function batch(file, outdir, mode = "")
+    mode in ("", "--isolated") || error("unknown batch mode")
+    isolated = mode == "--isolated"
+    isolated && (haskey(ENV, "JUDGE_ANYWAY") || haskey(ENV, "UNTIL_UNWRITTEN") || get(ENV, "EXPORT_PATHS", "") == "1") &&
+        error("isolation requires a complete run without additional probes")
+    programs = isolated ? [Program(isolated_entry())] : [Program(f) for f in tests()]
     isempty(programs) && isempty(tests(r"^x\d+$")) && error(file, " defines no function of no argument that's called t and a number")
     source = readlines(file)
     plain_streams()
     filter!(writable, Base.atexit_hooks)       # without the one that ends the profiler's own task
     begin_the_world()
     begin_with_the_known()
-    roots = isempty(SETUP) ? Tuple{Module,Symbol}[] : setup_roots()
-    before = snapshot(roots)
+    start = starting_state()
     foreach(programs) do p
-        try_out!(p)
-        p.why == "" && !same(before, snapshot(roots)) && (p.why = "it changes a global from setup")
+        try_out!(p, start; isolated)
         p.why == "" && !p.ended[1] && !comparable(p.ended[2]) && (p.why = string("it answers an object, ", shown(p.ended[2])))
         p.why == "" && is_new(p.ended[1] || !(p.ended[2] isa Type) ? typeof(p.ended[2]) : p.ended[2]) && (p.why = "it ends with something of a type that it made")
     end
-    if any(p -> p.defines, programs)
+    doubtful(p) = !p.defines && p.why == "" && p.note != ""
+    if isolated
+        compare_once(file, only(programs))
+    elseif any(p -> p.defines || doubtful(p), programs)
         endings = alone(file)
         for p in programs
             said, wrote = get(endings, string(nameof(p.f)), ("doesn't end", (UInt8[], UInt8[])))
             # Where the toy stopped early, there is no end to compare. But what it wrote until then has to be how rc1 begins
             agrees = p.stops_at == "" ? said == ending(p.ended, p.wrote) : all(map(startswith_bytes, wrote, p.wrote))
+            # the toy may be the one that's wrong. Then rc1's end counts, and the row keeps the note
+            doubtful(p) && !agrees && (p.why = string("not judged: ", p.note, ", and another rc1 ", said))
             p.defines && p.why == "" && !agrees && begin
                 note = string("the toy ", p.stops_at == "" ? ending(p.ended, p.wrote) : string("writes ", map(String ∘ copy, p.wrote), " and stops at ", p.stops_at), ", and rc1 ", said)
                 haskey(ENV, "JUDGE_ANYWAY") ? (p.note = note) : (p.why = "not judged: " * note)      # for a caller that has rc1's own answer
             end
         end
     end
-    settle!(programs)
-    leaving = [Program(f) for f in tests(r"^x\d+$")]
-    foreach(p -> try_leaving!(p, file), leaving)
-    append!(programs, leaving)
+    if !isolated
+        settle!(programs, start)
+        leaving = [Program(f) for f in tests(r"^x\d+$")]
+        foreach(p -> try_leaving!(p, file, start), leaving)
+        append!(programs, leaving)
+    end
 
     kept, skipped = filter(p -> p.why == "", programs), filter(p -> p.why != "", programs)
     function said(p)
@@ -1365,6 +1515,7 @@ function batch(file, outdir)
     throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
     get(ENV, "EXPORT_PATHS", "") == "1" && follow_paths!(kept)
     g = gather(kept, Any[x for c in [calls; throws; exits] for x in c[1:2]])
+    isolated && check_start(start)
 
     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")
     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
@@ -1374,6 +1525,7 @@ function batch(file, outdir)
             println(io, "-- its answer, `throws` each that throws, with the exception, where a gap is what can't be compared, and `leavers` each that leaves, with its status. Then what it writes to the")
             println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
+            isolated && println(io, "-- One discovery. A fresh Julia matched the scalar result and both captured streams.")
             for x in SETUP
                 println(io, "-- Loaded by Julia before the run: ", escape_string(ScriptSetup.summary_of(x)))
             end
@@ -1392,6 +1544,8 @@ function main(args...)
     program = args[startswith(args[1], "--") ? 2 : 1]
     # a program's own name is all that the image says of where it lies
     Base.include_string(Main, read(program, String), basename(program))
+    leave_main()
+    args[1] == "--isolated-native" && return Base.invokelatest(isolated_native, args[3], args[4])
     args[1] == "--alone" && return Base.invokelatest(run_alone)
     args[1] == "--leave" && return Base.invokelatest(run_leaving, args[3])
     args[1] == "--batch" ? Base.invokelatest(batch, args[2:end]...) : Base.invokelatest(one, args...)

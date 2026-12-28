@@ -56,6 +56,39 @@ Run the script tests from this folder with
 julia -O1 --startup-file=no --threads=1 -C x86-64 test_setup.jl
 ```
 
+The program is alone in `Main`, as in a plain Julia. The lowerer, the
+exporter and the prelude work in modules without a name there, and the
+exporter takes its own two names away before the program runs. So a program
+can define a `+`, a `show` or an `Export` of its own. Only the entry `t001`
+is there too. `ARGS` and `PROGRAM_FILE` are still those of the tools.
+
+## When there is no image, or no row
+
+The exporter runs a program several times in one process. Three things can
+then make an image wrong, and each has its own answer.
+
+- A program changes a global. The export ends with a message that names the
+  program, and no image is written, since its neighbours start from the
+  changed world too. Keep the state inside the function.
+- The toy and Julia end differently. Another Julia runs the program afresh.
+  If it agrees with the first Julia, its answer counts and the row notes what
+  the toy said. If not, the row is left out, with all the answers. An export
+  of a single call, without `--batch`, ends with an error instead.
+- A run changes a literal inside a function's code. Only a different answer
+  shows this. If the answers agree, the image can hold the changed literal.
+
+`--batch PROGRAM.jl OUTDIR --isolated` closes the last gap for one program
+that returns a number, a character or `nothing`. It discovers once here,
+gets the answer from a fresh Julia, and ends with an error if they differ.
+It isn't the default: it refuses programs that throw or exit, and batches.
+
+```sh
+JULIA=/path/to/julia-1.14.0-rc1/bin/julia bun test ./exporter.test.ts
+```
+
+runs one small program for each fault that the exporter and
+[lower.jl](../../yardstick/lower.jl) once had.
+
 ## Calls outside a trace
 
 For symbolic inputs use `EXPORT_PATHS=1` with `export.jl --batch`.

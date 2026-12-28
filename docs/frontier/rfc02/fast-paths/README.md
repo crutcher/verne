@@ -58,7 +58,7 @@ It printed `0.125`. `Powers.minus_three` proves that Verne yields `thrown unsupp
 
 ## Reproduce from an empty work folder
 
-The image hashes below match the exporter at `273dba3b1`. **With today's exporter both fail, and `check.sh` stops there, before it checks a proof.** Its function `detours` has moved from line 624 to 625, and that number is part of a name and a comment in the images. Nothing else in them differs: with 624 put back, both hashes match. To repeat the check, take `definition/tools` from `273dba3b1`. On a fresh checkout, [check the definition](../definition/README.md) first to write its project file for `moves.ts`.
+The image hashes below match the exporter at `273dba3b1`. **With today's exporter both fail, and `check.sh` stops there, before it checks a proof.** The images name its own function `detours`. Today's exporter leaves that function out, so the entries after it have other numbers. To repeat the check, take `definition/tools` from `273dba3b1`. On a fresh checkout, [check the definition](../definition/README.md) first to write its project file for `moves.ts`.
 
 Use an absolute `EVAL_WORK` directory outside the checkout. Set `JULIA`, `ANTT` or `RATTLE` to override the shell scripts' defaults. Run `./image.sh` again if you have older exports, which contain checkout paths.
 
