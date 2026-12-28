@@ -110,7 +110,10 @@ and `Actual layers`, recorded at hand-off (`actuals`, which `tools/shell/handoff
 agent-hours from each claim's start to its last `**Handed off**`, summed over claims, and the PRs
 handed off, all of them. A claim starts at the earlier of its comment and its first commit (the
 earliest authored commit of the PRs it handed off, which a rebase keeps, else of the branch it
-names), never before the issue was filed (#2262's calibration: claims were often posted late). An epic carries none: it sums its sub-issues. A task with no estimate counts as the median
+names), never before the issue was filed (#2262's calibration: claims were often posted late). Where the
+agents' own `Actual: N h` lines on the issue (`STATED_HOURS`, one a comment, each the work since the last)
+add up to more, that is the actual: a claim posted after the work, and a rebase after the last hand-off,
+which no span holds (#3129). An epic carries none: it sums its sub-issues. A task with no estimate counts as the median
 actuals until it has one. `calibration` tables the actuals, to estimate from. An optional fifth,
 `Saves (h/day)`, is the agent-hours a day a meta item would save once done, recorded (`saves N HOURS`)
 by the planning pass or the agent that claims a payback: its payback is `Estimate (h)` over it, and one within
@@ -1192,6 +1195,22 @@ def actuals(records, first_commit=None, created=None):
     return {"hours": round(hours, 1) if spans else None, "layers": len(prs) or None}
 
 
+# An agent's own account of its hours, a line of a comment on the issue (#3129): `Actual: about 1 h against
+# the 2 h estimate`, `**Actual hours (a469d9):** about 0.6 h more on #2913's rebase`. Each such line counts
+# the work since the agent's last one: what the claim spans miss, a claim posted after the work (one
+# squashed commit reads as minutes) and a rebase after the last hand-off.
+# `Actual (h): 1.5` and `Actual hours: 1.5` need no unit; `Actual layers: 2` isn't hours.
+STATED_HOURS = re.compile(r"^[\W_]*actual(?![^:\n]*layer)(?:(?P<unit> hours\b| \(h\))|\b)[^:\n]{0,40}:[\W_]*(?:about|roughly|~|≈)?\s*"
+                          r"(?P<n>\d+(?:\.\d+)?)(?:\s*(?:h|hours?)\b|(?(unit)|(?!)))", re.I | re.M)
+
+
+def stated_hours(thread):
+    """The hours a thread's comments state (`STATED_HOURS`), the first such line of each comment, summed;
+    None if none states any."""
+    found = [float(m.group("n")) for c in (thread.get("comments") or ()) for m in [STATED_HOURS.search(c.get("body") or "")] if m]
+    return round(sum(found), 1) if found else None
+
+
 def pr_first_commits(numbers, batch=20):
     """Each pull request's earliest authored commit (a datetime), by number: its own commits, those
     not in its base, so a rebase or a merge of main brings in none of main's; the authored date
@@ -1252,6 +1271,11 @@ def plan_actuals(rows, thread_of, first_commit=None):
     for r in rows:
         thread = thread_of.get(r["number"]) or {}
         got = actuals(claim_records(thread), first_commit, parse_time(thread.get("created")))
+        # The larger of the claims' spans and what the agents say they spent, so that rework after a
+        # hand-off doesn't read as an over-estimate (#3129).
+        said = stated_hours(thread)
+        if said is not None and (got["hours"] is None or said > got["hours"]):
+            got["hours"] = said
         for name, key, value in ((ACTUAL, "actual_h", got["hours"]), (ACTUAL_LAYERS, "actual_layers", got["layers"])):
             if value is not None and r.get(key) != value:
                 out.append((r, name, value))
