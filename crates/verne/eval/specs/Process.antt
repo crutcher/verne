@@ -12,7 +12,7 @@ from Rattle.facts.specs.Lemmas.Writer use tell_at, tell_at-list
 from Rattle.facts.specs.Lemmas.Zoo use list-semigroup
 from Rattle.eval.specs.Code use Code
 from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌^◌
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?, set
 from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc, foldl, foldl-append
@@ -163,12 +163,6 @@ pub record Defs : Type 0 where
   pub tvars : List (List ℕ × ℕ × ℕ)
   pub names : List structs-TypeName
   pub wrappers : List ℕ
-  -- Where Base's own definitions end (#2065): the world at which Base's source (the prelude) finished,
-  -- so a method entry of an earlier world is Base's. 0 while that source runs, when Base is open to it.
-  pub base_world : ℕ
-  -- How many declarations are Core's and Base's (#2732): the builtins', then those Base's source made, as
-  -- many as there were when Base was last sealed. `bases_decl` reads it.
-  pub base_decls : ℕ
   -- The mutable structs' `const` fields (#3211): each declaration lowering has marked
   -- (`Define.const_fields`), with a mark for each of its fields, 1 for a `const` one.
   pub consts : List (ℕ × List ℕ)
@@ -277,8 +271,7 @@ HEAD_SUPERS = none ∷ some 11 ∷ some 25 ∷ some 26 ∷ some 20 ∷ none ∷ 
 -- (`BOTTOM_TYPE`, #2044), which the open store's first node names. The open store starts as `start_g`.
 abbrev pub start_defs : Defs
 start_defs = record { store = seeded ++ (Nominal b.INTRINSIC_DECL ∷ Bottom ∷ []); decls = builtins ++ b.fn_decls; table = [];
-    g = start_g; tvars = []; names = []; wrappers = []; base_world = 1;
-    base_decls = length (builtins ++ b.fn_decls); consts = [] }
+    g = start_g; tvars = []; names = []; wrappers = []; consts = [] }
 
 -- A mutable struct's instance on the heap (#740): its type's declaration, its type's name as Julia
 -- prints it, and its fields' values in order.
@@ -328,6 +321,21 @@ pub record UserModule : Type 0 where
   -- Its names as `export` and `public` declared them (#2354).
   pub space : Space
 
+-- ---- Seals (#3426)
+
+-- A sealed image of the store: Base's, the first. Julia's later ones (the system image, the standard
+-- libraries' and each package's) will be more, each a name here.
+pub data Image : Type 0 where
+  base_image : Image
+
+-- A seal (#3426): a point on the store's clock where an image closed. The definitions made by then are the
+-- image's: its method entries are live from no later than `version`, and its declarations are the first
+-- `decls`.
+pub record Seal : Type 0 where
+  pub name : Image
+  pub version : ℕ
+  pub decls : ℕ
+
 -- The binding store (#2868; ADR 0010 case 0001's layer 2): what a run has defined, apart from where
 -- evaluation is and what it has done. Modules, globals, the method table and buffer contents are the case's
 -- layer 2; the methods' code and each module's naming state go in with them, unversioned, because they are
@@ -348,6 +356,9 @@ pub record Store : Type 0 where
   -- The store's version (#2873; world age, Julia's `jl_world_counter`): one more for each definition, by
   -- `Store.append` alone. A method table entry is live from the version its definition made.
   pub version : ℕ
+  -- The images sealed so far (#3426), in the order they were sealed, each at a version no later than
+  -- `version`: Base's first, but while Base's own source runs, when there are none.
+  pub seals : List Seal
   -- The program's method bodies (#656), which a `define_method` names by index: lowering adds each
   -- statement's before it runs; none before the program defines anything.
   pub bodies : Option (List Code)
@@ -396,20 +407,48 @@ abbrev pub module_globals : List Global
 module_globals = global_of (bytes "Core") (constant core_module) ∷ global_of (bytes "Base") (constant base_module)
   ∷ global_of (bytes "Main") (constant main_module) ∷ []
 
--- Whether Base is closed to definitions (#2065): any time but while its own source runs.
-abbrev pub sealed : Defs → Bool
-sealed d = ltb 0 (Defs.base_world d)
+-- Base's seal (#3426): the first of the seals, if it is Base's.
+abbrev pub base_seal : List Seal → Option Seal
+base_seal [] = none
+base_seal (s ∷ ss) = elim (Seal.name s) [ | base_image ↦ some s ]
 
--- Base opened to its own source (#2065): its definitions go in as Base's.
-abbrev pub open_base : Defs → Defs
-open_base d = record d { base_world = 0 }
+-- Base's seal's version and declarations, if it has one.
+abbrev pub base_mark : List Seal → Option (ℕ × ℕ)
+base_mark ss = elim (base_seal ss) [ | some s ↦ some (Seal.version s, Seal.decls s) | none ↦ none ]
 
--- Base closed again at the store's version (#2065, #2873): what was defined so far is Base's, its methods by
--- their world and its declarations by their count (#2732).
-abbrev pub seal_base : Process → Process
-seal_base p = record { store = record (Process.store p) { defs = record (Store.defs (Process.store p)) {
-    base_world = Store.version (Process.store p); base_decls = length (Defs.decls (Store.defs (Process.store p))) } };
+-- Whether Base is closed to definitions (#2065): any time but while its own source runs, when it has no seal.
+abbrev pub sealed : List Seal → Bool
+sealed ss = elim (base_mark ss) [ | some m ↦ true | none ↦ false ]
+
+-- The seals a process starts with: Base's, at the version it starts with, its declarations the builtins'.
+abbrev pub start_seals : List Seal
+start_seals = record { name = base_image; version = START_VERSION; decls = length (Defs.decls start_defs) } ∷ []
+
+-- Base opened to its own source (#2065): its definitions go in as Base's. Base is the first image, so no
+-- other is sealed before it closes again.
+abbrev pub open_base : Process → Process
+open_base p = record { store = record (Process.store p) { seals = [] }; trace = Process.trace p; current = Process.current p }
+
+-- A seal pushed (#3426): image `i` closed at the store's version, its declarations by their count (#2732).
+abbrev pub push_seal : Image → Process → Process
+push_seal i p = record { store = record (Process.store p) { seals = Store.seals (Process.store p) ++
+    (record { name = i; version = Store.version (Process.store p); decls = length (Defs.decls (Store.defs (Process.store p))) } ∷ []) };
   trace = Process.trace p; current = Process.current p }
+
+-- Base closed again at the store's version (#2065, #2873, #3426): what was defined so far is Base's, its
+-- methods by their version and its declarations by their count.
+abbrev pub seal_base : Process → Process
+seal_base p = push_seal base_image p
+
+-- The seals' order (#3426): each image sealed no later than the next, the last no later than `v`, the store's
+-- version. A process starts with it, and `append`, `push_seal` and `open_base` keep it (`lemmas/Store.antt`).
+abbrev pub next_seal : ℕ → List Seal → ℕ
+next_seal v [] = v
+next_seal v (s ∷ ss) = Seal.version s
+
+abbrev pub seals_ok : ℕ → List Seal → Bool
+seals_ok v [] = true
+seals_ok v (s ∷ ss) = leb (Seal.version s) (next_seal v ss) && seals_ok v ss
 
 -- A declaration added after the others (#2898): the dispatch cache, which the model doesn't hold, emptied.
 abbrev pub add_decl : Defs → Decl → Defs
@@ -417,8 +456,8 @@ add_decl d dc = record d { decls = Defs.decls d ++ (dc ∷ []) }
 
 -- Whether declaration `k` is Core's or Base's (#2732): one Base's source made, or a builtin's; while Base's
 -- source runs, every declaration is. A program's own type of the same name as one of Base's is not.
-abbrev pub bases_decl : Defs → ℕ → Bool
-bases_decl d k = not (sealed d) || ltb k (Defs.base_decls d)
+abbrev pub bases_decl : List Seal → ℕ → Bool
+bases_decl ss k = elim (base_mark ss) [ | some m ↦ ltb k m.1 | none ↦ true ]
 
 -- ---- A program's own methods of a function (#2992)
 
@@ -469,11 +508,11 @@ own_in bw st g dl (e ∷ es) = own_entry bw st g dl e || own_in bw st g dl es
 
 -- Whether the program has defined a method of the function of declaration `dl` (#2992): an entry past
 -- Base's source (`base_entry`'s converse), in any world. None while Base's source runs.
-abbrev pub own_method : Defs → ℕ → Bool
-own_method d dl = sealed d && own_in (Defs.base_world d) (Defs.store d) (Defs.g d) dl (Defs.table d)
+abbrev pub own_method : List Seal → Defs → ℕ → Bool
+own_method ss d dl = elim (base_mark ss) [ | some m ↦ own_in m.0 (Defs.store d) (Defs.g d) dl (Defs.table d) | none ↦ false ]
 
 abbrev pub start : Process
-start = record { store = record { globals = module_globals; base_globals = []; modules = []; defs = start_defs; version = START_VERSION; bodies = none; heap = []; naming = gen0; space = space0 }; trace = []; current = 0 }
+start = record { store = record { globals = module_globals; base_globals = []; modules = []; defs = start_defs; version = START_VERSION; seals = start_seals; bodies = none; heap = []; naming = gen0; space = space0 }; trace = []; current = 0 }
 
 abbrev pub find : List ℕ → List Global → Option BindingKind
 find n [] = none
