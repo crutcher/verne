@@ -18,7 +18,7 @@ use lexer::scan::same;
 use crate::define;
 use types::subtype::is_subtype;
 use types::grefute::{sub_closed, sub_open};
-use types::gsets::Verdict;
+use types::gsets::{fixed_bounds, Verdict};
 use types::gstore::{put_g, GNode};
 use types::type_of::{lookup_type, type_kind, typeof_value};
 
@@ -85,6 +85,17 @@ fn isa_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
         Value::Type(TyRef::TyG(g, _, _), _) => return isa_open(v, *g, ds),
         _ => return not_type(b"isa", t),
     };
+    match open_handle(v) {
+        Some(a) => isa_open_v(v, a, h, ds),
+        None => isa_closed(v, h, ds),
+    }
+}
+
+/// `isa(v, T)` for a Stage A `T` at handle `h` (`rf.isa_closed`): `v`'s type as a call looks it up, below `T`.
+fn isa_closed(v: &Value, h: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_closed v.now h ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_closed v.now h ds.old).1 }
+{
     let before = ds.store.len();
     let found = lookup_type(&mut ds.store, v);
     if ds.store.len() != before {
@@ -99,6 +110,111 @@ fn isa_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
         }
         None => Outcome::Thrown(Exception::Unsupported),
     }
+}
+
+/// An open type's handle, where it isn't a variable and no free variable occurs in it (`rf.open_handle`):
+/// one that does equals no closed type unless its variable's bounds pin it, so `isa` asks its kind.
+fn open_handle(v: &Value) -> Option<u32>
+    ensures { result ≡ rf.open_handle v.now }
+{
+    match v {
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => None,
+        Value::Type(TyRef::TyG(_, _, true), _) => None,
+        Value::Type(TyRef::TyG(h, _, _), _) => Some(*h),
+        _ => None,
+    }
+}
+
+/// `x`, where the type at `h` is `Type{x}` (`rf.typeof_at`).
+fn typeof_at(store: &[Node], h: u32) -> Option<u32>
+    ensures { result ≡ rf.typeof_at store.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::TypeOf(x) => Some(*x),
+        _ => None,
+    }
+}
+
+/// Whether the type at `h` may hold a `Type{x}` other than as itself (`rf.risky_at`): a union, or
+/// `Core.TypeEgal`.
+fn risky_at(store: &[Node], h: u32) -> bool
+    ensures { result ≡ rf.risky_at store.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Union(_) => true,
+        Node::TypeEgal(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether an outcome is `true` (`rf.is_true`).
+fn is_true(o: &Outcome) -> bool
+    ensures { result ≡ rf.is_true o.now }
+{
+    match o {
+        Outcome::Ok(Value::Bool(x)) => *x,
+        _ => false,
+    }
+}
+
+/// `isa(v, Type{x})` for an open type `v` at handle `a` (`rf.isa_type_eq`, #3301): `v == x`, rc2's
+/// `jl_types_equal`, mutual subtyping, each a verdict of the open store.
+fn isa_type_eq(a: u32, x: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_type_eq a x ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_type_eq a x ds.old).1 }
+{
+    let r = open_sub_closed(a, x, ds);
+    if !is_true(&r) {
+        return r;
+    }
+    closed_sub(x, a, ds)
+}
+
+/// `isa(v, T)` for an open type `v` at handle `a` and a Stage A `T` at `h` (`rf.isa_open_v`, #3301):
+/// `Type{x}` by `isa_type_eq`; else by `v`'s kind, refused where that says `false` and `T` may hold a
+/// `Type{x}`.
+fn isa_open_v(v: &Value, a: u32, h: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_open_v v.now a h ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_open_v v.now a h ds.old).1 }
+{
+    if let Some(x) = typeof_at(&ds.store, h) {
+        return isa_type_eq(a, x, ds);
+    }
+    let risky = risky_at(&ds.store, h);
+    let r = isa_closed(v, h, ds);
+    if risky & is_false(&r) {
+        return Outcome::Thrown(Exception::Refused(2051));
+    }
+    r
+}
+
+/// Whether an outcome is `false` (`rf.is_false`).
+fn is_false(o: &Outcome) -> bool
+    ensures { result ≡ rf.is_false o.now }
+{
+    match o {
+        Outcome::Ok(Value::Bool(x)) => !*x,
+        _ => false,
+    }
+}
+
+/// `isa`'s answer, refused (`rf.isa_answer`, #3301) where `v` is an open type and the answer `false`: rc2
+/// finds `v` a `Type{X}` where `v` is `X` as types are equal, which `v`'s kind doesn't see.
+fn isa_answer(v: &Value, r: Outcome) -> Outcome
+    ensures { result ≡ rf.isa_answer v.now r }
+{
+    if builtins::open_type(v) & is_false(&r) {
+        return Outcome::Thrown(Exception::Refused(2052));
+    }
+    r
 }
 
 /// `typeassert(v, T)` (`rf.typeassert_of`, #2080): `v` if it is a `T`, else Julia's `TypeError`.
@@ -143,12 +259,23 @@ fn verdict_out(v: &Verdict) -> Outcome
     }
 }
 
+/// Whether every binder at `h` has closed bounds (`rf.bounds_fixed`, #3301): a bound that names a binder is
+/// its own frame for rc2's diagonal rule, which the open store's decisions don't model.
+fn bounds_fixed(ds: &Defs, h: u32) -> bool
+    ensures { result ≡ rf.bounds_fixed ds.now h }
+{
+    fixed_bounds(ds.g.len(), &ds.g, h)
+}
+
 /// `c <: b`, `c` a Stage A type and `b` an open one (`rf.closed_sub`, #2044): `grefute::sub_closed`'s verdict,
 /// as dispatch asks it of a call's type and a `where` signature, which keeps its promise.
 fn closed_sub(c: u32, b: u32, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.closed_sub c b ds.old).0 }
     ensures defs { ds.new ≡ (rf.closed_sub c b ds.old).1 }
 {
+    if !bounds_fixed(ds, b) {
+        return Outcome::Thrown(Exception::Refused(2050));
+    }
     let v = sub_closed(&mut ds.store, &ds.decls, &ds.g, c, b);
     ds.cache = new_cache();
     verdict_out(&v)
@@ -159,6 +286,9 @@ fn open_sub(a: u32, b: u32, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.open_sub a b ds.old).0 }
     ensures defs { ds.new ≡ (rf.open_sub a b ds.old).1 }
 {
+    if !(bounds_fixed(ds, a) & bounds_fixed(ds, b)) {
+        return Outcome::Thrown(Exception::Refused(2050));
+    }
     let v = sub_open(&mut ds.store, &ds.decls, &ds.g, a, b);
     ds.cache = new_cache();
     verdict_out(&v)
@@ -192,7 +322,8 @@ fn isa_open(v: &Value, b: u32, ds: &mut Defs) -> Outcome
     if k >= 4294967296 {
         return Outcome::Thrown(Exception::Refused(2042));
     }
-    closed_sub(k as u32, b, ds)
+    let r = closed_sub(k as u32, b, ds);
+    isa_answer(v, r)
 }
 
 /// `S <: T` (`rf.sub_of`): of two Stage A types, `is_subtype`; with an open one (#2044), the open store's
