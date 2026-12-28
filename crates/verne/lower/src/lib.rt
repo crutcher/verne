@@ -5717,12 +5717,86 @@ fn field_shape(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<PType>)>
     }
 }
 
-/// A struct's field (`ds.field_of`, #740).
-fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
-    ensures { result ≡ ds.field_of e }
+/// A struct's field, not inside `const` (`ds.plain_field`, #740).
+fn plain_field(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.plain_field e }
 {
     let (h, rev) = spine(e);
     field_shape(h, rev)
+}
+
+/// The field inside `const a` or `const a::T` (`ds.unconst`, #3211).
+fn unconst(e: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.unconst e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::Head(g, _) = &p.0 {
+            if same_head(*g, Head::Token(TokenKind::KwConst)) {
+                return Some(ast::copy_expr(&p.1));
+            }
+        }
+    }
+    None
+}
+
+/// A struct's field, plain or inside `const` (`ds.field_of`, #740, #3211).
+fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.field_of e }
+{
+    match unconst(&e) {
+        Some(x) => plain_field(x),
+        None => plain_field(e),
+    }
+}
+
+/// Whether a struct's item is written `const` (`ds.is_const`, #3211).
+fn is_const(e: &Expr) -> bool
+    ensures { result ≡ ds.is_const e.now }
+{
+    match unconst(e) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Each field's mark, whether it is `const`, among a struct's items given the latest first
+/// (`ds.marks_acc []`, #3211).
+fn marks_of_items(rev: Vec<Expr>) -> Vec<bool>
+    ensures { result ≡ ds.marks_acc [] (reverse rev) }
+{
+    let mut acc: Vec<bool> = Vec::new();
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(e) => {
+                if field_of(ast::copy_expr(&e)).is_some() {
+                    acc.push(is_const(&e));
+                }
+            }
+            None => {}
+        }
+    }
+    acc
+}
+
+/// A struct body's marks, by its spine (`ds.body_marks`, #3211).
+fn body_marks(h: Expr, rev: Vec<Expr>) -> Vec<bool>
+    ensures { result ≡ ds.body_marks h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, _) => {
+            if same_head(g, Head::Block) { marks_of_items(rev) } else { Vec::new() }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A struct body's marks (`ds.struct_marks`, #3211).
+fn struct_marks(body: Expr) -> Vec<bool>
+    ensures { result ≡ ds.struct_marks body }
+{
+    let (h, rev) = spine(body);
+    body_marks(h, rev)
 }
 
 /// `(#ctor-self#::Type{t})` at `sp` (`ds.ctor_self`, #1700).
@@ -6069,11 +6143,57 @@ fn struct_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
             Some(body) => {
                 let p = struct_sig(n, sig);
                 let t = sig_name(&p);
-                struct_parts(n, at, m, p, struct_fields(&t, body))
+                let ks = struct_marks(ast::copy_expr(&body));
+                let c = struct_parts(n, at, m, p, struct_fields(&t, body));
+                marked(m, t, ks, c)
             }
             None => Core::Bad,
         },
         None => Core::Bad,
+    }
+}
+
+/// `Core.#constfields(…)` of `c`'s arguments, then a literal for each mark (`ds.marks_call`, #3211).
+fn marks_call(c: Core, ks: &[bool]) -> Core
+    ensures { result ≡ ds.marks_call c ks.now }
+{
+    let mut out = c;
+    for k in ks {
+        out = app(out, Core::Lit(Lit::Bool(*k)));
+    }
+    out
+}
+
+/// Whether any field is `const` (`ds.any_const`, #3211).
+fn any_const(ks: &[bool]) -> bool
+    ensures { result ≡ ds.any_const ks.now }
+{
+    for k in ks {
+        if *k {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Core.#constfields(x, k…)` (`ds.marks_of`, #3211).
+fn marks_of(x: Core, ks: &[bool]) -> Core
+    ensures { result ≡ ds.marks_of x ks.now }
+{
+    marks_call(app(app(Core::Head(Head::Call), Core::CoreRef(b"#constfields".to_vec())), x), ks)
+}
+
+/// A struct `t` with its fields' marks `ks` (`ds.marked`, #3211): a mutable one's after it, an immutable
+/// one's before it when a field is `const`.
+fn marked(m: bool, t: Vec<u8>, ks: Vec<bool>, c: Core) -> Core
+    ensures { result ≡ ds.marked m t ks c }
+{
+    if m {
+        Core::Seq(Box::new((c, marks_of(Core::Ref(t), &ks))))
+    } else if any_const(&ks) {
+        Core::Seq(Box::new((marks_of(Core::Lit(Lit::Nothing), &ks), c)))
+    } else {
+        c
     }
 }
 
