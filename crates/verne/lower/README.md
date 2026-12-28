@@ -819,7 +819,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   at a time, and checks that the machine paused at each event.
 - **A program through a binding** (#921, the maintainer's decision: keep the recursion, give it the
   environment binding): `run::advance_to(n, r, obs)` is `advance` with its events handed to `obs`, an
-  eval `Observer`, as they happen: on the machine at each pause, on the recursion as each step ends,
+  eval `Binding`, as they happen: on the machine at each pause, on the recursion as each step ends,
   inside calls and loops too (`run_one_to`, `run_code_to`, by eval's `eval_ir_to`/`eval_ir_in_to`). Its
   contract is `Taken` (`lemmas/Pause.antt`): the binding heard some events, and what the program had
   left to do is those events before what it has left, so both evaluators hand on the same events, in
