@@ -46,6 +46,12 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A spec that looks a literal up in a generated table runs the tactic out of steps when the table
+  grows.** `uh.ids_of` called `index_flat` over `prelude_methods`' heads, and `arg_ids`'s `bytes "Tuple"`
+  made the tactic walk the table: at 158 heads it fit, at 177 (#3398, two prelude methods added) `arg_ids`
+  and `sure_ids` failed with "goals that its tactic doesn't prove" and no false goal. Put the lookup
+  behind a plain `pub` (opaque outside its file, `uh.head_at`) with a `refl` lemma under `unfolding`, and
+  give the code a wrapper whose one goal cites it.
 - **A fact every function must carry: an opaque conjunct of `fits`, kept by an implication on the
   primitives.** syntax's `follows` (the leaves follow the tokens, #634) as a transparent conjunct left 133
   goals; as an `unfoldable` atom, with `ensures follows { follows old → follows new }` on the 24
