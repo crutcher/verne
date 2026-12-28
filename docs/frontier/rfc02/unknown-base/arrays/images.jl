@@ -12,7 +12,7 @@ end
 for (i,(name,key)) in enumerate([("first","V"), ("last","V"), ("isempty","V"), ("getindex","VI"), ("setindex!","VII"), ("same_length","VV"), ("digits","I"), ("any","V"), ("any","FV")])
     cases[20+i] = (name,key)
 end
-const predicates = (iszero, isone, isnegative)
+const predicates = (iszero, isone, isnegative, ==(3))
 function inputs(key,n,i,pred)
     key=="FV" && return Any[pred,Int64[k == i ? 0 : k for k in 1:n]]
     a = 0
@@ -48,7 +48,10 @@ function emit(ids)
     end
     isempty(calls) && return
     filters = 29 in ids ? [Export.val(p) for p in predicates] : []
-    g = Export.gather(programs,Any[[c[2] for c in calls]...,filters...])
+    # any(p, A) calls the body that has the keyword `dims`, with a colon, and that calls _any.
+    body = Base.bodyfunction(which(any,Tuple{Function,Vector{Int64}}))
+    parts = 29 in ids ? [("any_body",Export.val(body)),("colon",Export.val(:)),("any_inner",Export.val(Base._any))] : []
+    g = Export.gather(programs,Any[[c[2] for c in calls]...,filters...,last.(parts)...])
     all(0 < o.start < 1_000_000 for o in Export.OBJECTS) || error("input name collision")
     name = "Batch"*string(first(ids))
     Export.report(name,g,"array calls")
@@ -57,6 +60,9 @@ function emit(ids)
     Export.write_file(joinpath(ARGS[1],name*".antt"),g,io->println(io,"-- Calls ",ids), function(io)
         for (i,p) in enumerate(filters)
             println(io,"\nabbrev pub pred$i : Val\npred$i = ",Export.whole(p))
+        end
+        for (part,v) in parts
+            println(io,"\nabbrev pub $part : Val\n$part = ",Export.whole(v))
         end
         for (id,v,m) in calls
             println(io,"\nabbrev pub call$id : Val\ncall$id = ", Export.whole(v))

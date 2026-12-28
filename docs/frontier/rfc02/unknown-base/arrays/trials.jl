@@ -10,10 +10,21 @@ const WORDS = Dict(
 const SIZES = [0, 1, 2, 8, 17]
 places(n) = unique(Int64[0, 1, 2, n, n + 1, -1, typemin(Int64), typemax(Int64)])
 rests(key, n) = key == "V" ? [()] : key == "VI" ? [(i,) for i in places(n)] : key == "VX" ? [(x,) for x in (0, -5, typemax(Int64))] :
+    key == "VK" ? [(k,) for k in (3, 0, 6, -4, 1, typemin(Int64), typemax(Int64))] :
     key == "VXI" ? [(x, i) for i in places(n) for x in (99, -5)] : key == "VV" ? [(zeros(Int64, m),) for m in unique((0, 1, n))] :
     [(i, d) for i in places(n) for d in (99, -5)]
 same_length(a, b) = length(a) == length(b)
+contains_word(a, k) = any(==(k), a)
 
+const TOLD = """
+    -- What Julia $VERSION answered, written by trials.jl.
+    from std.Bool use true, false
+    from std.List use [], ◌∷◌
+    from std.Path use refl, ◌≡◌
+    from julia.State use typ
+    from julia.Rows use int, bool, unit, tuple_of
+    use julia.Known as K
+    from openbase.Told use after, given, shown, value, vector, no_words, bounds, type_error, argument_error"""
 digits_of(x::Int64) = string(reinterpret(UInt64, x))
 argument(x::Int64) = digits_of(x)
 argument(b::Vector{Int64}) = "$(length(b)) (given $(list(b)))"
@@ -46,7 +57,8 @@ function main(out, draw, folds)
     append!(calls, [(named(looped[id]), ((), (iszero,), (+,))[parse(Int, looped[id][3])], "V", "Fold$id.predicted") for id in (1, 3, 5, 7, 9, 10, 11, 12)])
     append!(calls, [(findmin, (), "V", "Fold13.predicted"), (fill!, (), "VX", "Sweep1.answer")])
     append!(calls, [(f, (), key, "Case$id.answer") for (f, key, id) in ((first, "V", 21), (last, "V", 22), (isempty, "V", 23), (getindex, "VI", 24), (setindex!, "VXI", 25), (same_length, "VV", 26), (any, "V", 28))])
-    append!(calls, [(any, (p,), "V", "Any$i.predicted") for (i, p) in enumerate((iszero, isone, isnegative))])
+    append!(calls, [(any, (p,), "V", "Predicates.$name") for (p, name) in ((iszero, "some_zero"), (isone, "some_one"), (isnegative, "some_negative"))])
+    push!(calls, (contains_word, (), "VK", "Predicates.some_equal"))
     # The two known differences at length zero, so that a change is noticed.
     empty = Int64[]
     @assert zero(empty) !== empty && zero(empty).ref.mem === empty.ref.mem
@@ -59,19 +71,16 @@ function main(out, draw, folds)
             push!(right, row(f, copy(words), rest, before))
         end
         total += length(left)
-        lower = "$(lowercase(chopsuffix(chopsuffix(name, ".answer"), ".predicted")))_$n"
+        lower = "$(replace(lowercase(chopsuffix(chopsuffix(name, ".answer"), ".predicted")), "." => "_"))_$n"
         println(text, "\npub $lower : [ ", join(left, ",\n    "), " ] ≡ [\n    ", join(right, ",\n    "), " ]\n$lower = refl")
     end
     open(out, "w") do io
-        println(io, "-- What Julia $VERSION answered, written by trials.jl.\nfrom std.Bool use true, false\nfrom std.List use [], ◌∷◌\nfrom std.Path use refl, ◌≡◌")
-        println(io, "from julia.State use typ\nfrom julia.Rows use int, bool, unit, tuple_of\nuse julia.Known as K")
-        println(io, "from openbase.Told use after, given, shown, value, vector, no_words, bounds, type_error, argument_error")
-        for call in calls
-            part = split(call[4], '.')[1]
+        println(io, TOLD)
+        for part in unique(split(call[4], '.')[1] for call in calls)
             println(io, "use openbase.$part as $part")
         end
         write(io, take!(text))
     end
     println("$total calls in Julia, for ", length(calls), " theorems at lengths ", join(SIZES, ", "))
 end
-main(ARGS...)
+abspath(PROGRAM_FILE) == (@__FILE__) && main(ARGS...)

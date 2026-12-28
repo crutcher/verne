@@ -161,4 +161,4 @@ function prepare()
     push!(rows,(;id=length(rows)+1,name="findmin",f=findmin,k=1,r,loop=Symbol(m),line,pc=dest,skip=c))
     emit(rows)
 end
-prepare()
+abspath(PROGRAM_FILE) == (@__FILE__) && prepare()
