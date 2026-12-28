@@ -437,7 +437,7 @@ one table since #1766):
 - **What it reaches for free:** Base's names (`base_name` reads `op_of`), the function value and how it
   prints (`fn_of_op`, `shown`), and calls through values (`value_op`).
 - **Checks:** a conformance program for the value and its calls, and the difftest operation that
-  generates its calls (`difftest.py eval call` for a pure builtin, `lower types` for a process one).
+  generates its calls (`difftest.ts eval call` for a pure builtin, `lower types` for a process one).
 
 ## Pitfalls
 
