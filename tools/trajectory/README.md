@@ -126,7 +126,13 @@ At a plan step, or when 8 hours have passed since the last build, whichever come
 
     bun tools/typescript/src/trajectory.ts build/trajectory/trajectory.json \
         --coverage docs/design/inventory-coverage.json \
-        --tests docs/design/julia-tests-coverage.json
+        --tests docs/design/julia-tests-coverage.json \
+        --edges docs/weak_edges.json
+
+`--edges` (#3382) adds the two-pass planner's reasons ([docs/PLANNING.md](../../docs/PLANNING.md), "Two
+passes"): each queue item's `weak`, with its place in pass 1's order and in both passes', the weak edges
+that moved it (kind, agent-hours, why) and the blockers that hold it, and the summary `weak_edges`. A
+plan step's #1340 comment cites them for the items that moved.
 
 Then republish the console with two files: this `index.html`, and that `trajectory.json`.
 
