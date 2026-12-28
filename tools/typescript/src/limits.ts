@@ -17,7 +17,7 @@ export const HOSTS: Record<string, Record<string, string>> = {
   "crates/rattle/bench": { host: "reads the clock, the arguments and a file, and writes the report" },
   "crates/rattle/bench/tests/host": { "impl-Suite-for-Sleeps::run": "its benchmarks sleep" },
   "crates/rattle/fuzz": { host: "reads the clock, the arguments and files, and writes" },
-  "crates/verne/cli": { interpret_deep: "starts a thread for its 1 GiB stack" },
+  "crates/verne/cli": { interpret_deep: "starts a thread for its 1 GiB stack", interpret_deep_with: "starts a thread for its 1 GiB stack, as interpret_deep does (#3230)" },
   "crates/verne/cli/verne": {
     dev_mode: "reads VERNE_DEV, the development mode's switch (#2879)",
     dev_note: "writes the development mode's lines (#2879), by the functions below",
