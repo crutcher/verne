@@ -199,8 +199,11 @@ The trial dialect, for messages between agents and to the coordinator:
   there instead of repeating them;
 - **filtered tool output:** `tail`, `grep` and `--jq` select the lines needed, and `tools/shell/quiet.sh`
   runs builds and checks, rather than printing whole logs;
-- **range reads:** read the lines of a file that matter (an offset and limit, `sed -n A,Bp`), not
-  the whole file;
+- **range reads:** read the lines of a file that matter, not the whole file. To find one item, use
+  `bun tools/typescript/src/show.ts NAME... [--in PATH]` (the item and its `file:first-last` range;
+  Rattle, AnTT, TypeScript, Python and Markdown headings), and `show.ts --outline FILE` for a long
+  file's items without their bodies, before any `cat` or wide `sed -n` (#3448: reading files whole was
+  about 29% of agents' context spend). Otherwise an offset and limit, or `sed -n A,Bp`;
 - **batched calls:** independent tool calls go out together, and one script does a sequence of
   edits.
 
