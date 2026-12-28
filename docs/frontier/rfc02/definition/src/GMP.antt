@@ -1,0 +1,197 @@
+-- The part of GMP used by Base's integer arithmetic. There is only one
+-- copy of a value. Read the sign and live limbs at each call, since Julia
+-- itself uses unsafe_load and unsafe_store! through the same pointer.
+from Prim.Native.Nat use ℕ, zero, suc, log2, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from RattleIntegers.Integer use ℤ, pos, negsuc, negative, magnitude, neg_ℤ, eqb_ℤ, ltb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌
+from RattleIeee.Float use down, fin, up
+from julia.Floats use double, float
+use julia.Bits as B
+use julia.Known as K
+use julia.Names as N
+from julia.State use Cell, Place, Ref, Text, Ty, Val, bits, entry, inside, ptr, ref
+from julia.Lists use all_of, len
+from julia.Verbs use Do, definitions, give, head, new, ◌>>=◌, ◌>>◌
+from julia.Types use alike, same_ty
+from julia.Fields use big_integer, memory_of
+from julia.Memory use gather, poke, read_cells, scatter, write_cells
+from julia.Rows use not_yet, pointer_to, unit
+from julia.Bytes use of_byte_list
+
+abbrev pub signed : Bool → ℕ → ℤ
+signed s n = cond s (negative n) (pos n)
+
+abbrev pub word : ℕ → ℤ
+word n = signed (B.negative 64 n) (B.size_of 64 n)
+
+abbrev pub minus : ℤ → Bool
+minus (pos _) = false
+minus (negsuc _) = true
+
+abbrev pub width : ℕ → ℕ
+width zero = 0
+width (suc n) = suc (log2 (suc n))
+
+abbrev pub limbs : ℕ → ℕ
+limbs n = (n + 63) / 64
+
+-- Bound the work before allocating or raising a number to a power.
+abbrev pub limit : ℕ
+limit = 4096
+
+abbrev pub target : Val → Do Ref
+target (ptr t (inside r) zero) = do
+  D ← definitions
+  h ← head r
+  cond (elim h [ some o ↦ big_integer D o.type && eqb o.size 3 | none ↦ false ])
+    (give r) (not_yet "GMP on storage other than a BigInt")
+target _ = not_yet "a GMP argument without a BigInt pointer"
+
+-- Capacity, signed size as a C word, pointer. Zero has no live limbs.
+abbrev pub header : Ref → ℕ → ℤ → Ref → Do Val
+header r cap z a = write_cells r 0 [
+  some (bits K.Int32 cap),
+  some (bits K.Int32 (B.with_sign 32 (minus z) (limbs (width (magnitude z))))),
+  some (ptr (pointer_to K.UInt64) (inside a) 0) ]
+
+abbrev pub allocate : ℕ → Do Ref
+allocate n = new (memory_of K.UInt64) (8 * n) (all_of n (some (bits K.UInt64 0)))
+
+abbrev pub init : Val → ℕ → Do Val
+init x n = do
+  r ← target x
+  let cap = limbs (cond (eqb n 0) 1 n)
+  cond (leb n limit) (do a ← allocate cap; header r cap (pos 0) a) (not_yet "large GMP allocation")
+
+abbrev pub Buffer : Type 0
+Buffer = ℕ × ℕ × Ref
+
+abbrev pub checked : List Cell → Do Buffer
+checked (some (bits t cap) ∷ some (bits u s) ∷ some (ptr v (inside a) zero) ∷ []) = do
+  h ← head a
+  let ok : Bool = elim h [ some o ↦ same_ty o.type (memory_of K.UInt64) && eqb o.size cap | none ↦ false ]
+  cond (ok && alike K.Int32 t && alike K.Int32 u && same_ty v (pointer_to K.UInt64) &&
+    leb (B.size_of 32 s) cap && leb (64 * cap) limit)
+    (give (cap, s, a)) (not_yet "inconsistent GMP storage")
+checked _ = not_yet "GMP without a limb buffer"
+
+abbrev pub read : Val → Do ℤ
+read x = do
+  r ← target x
+  cs ← read_cells r 0 3
+  b ← checked cs
+  D ← definitions
+  n ← gather D b.2 8 0 (B.size_of 32 b.1)
+  cond (eqb (limbs (width n)) (B.size_of 32 b.1)) (give (signed (B.negative 32 b.1) n)) (not_yet "unnormalized GMP limbs")
+
+-- Read all sources before changing the destination, including for r == a.
+abbrev pub put : Val → ℤ → Do Val
+put x z = do
+  r ← target x
+  cs ← read_cells r 0 3
+  b ← checked cs
+  D ← definitions
+  let used = limbs (width (magnitude z))
+  cond (leb (64 * used) limit) (do
+    let fits = leb used b.0
+    a ← cond fits (give b.2) (allocate used)
+    scatter D K.UInt64 a 8 0 used (magnitude z)
+    header r (cond fits b.0 used) z a) (not_yet "large GMP result")
+
+abbrev pub binary : (ℤ → ℤ → ℤ) → Val → Val → Val → Do Val
+binary f r a b = do x ← read a; y ← read b; put r (f x y)
+
+abbrev pub by_word : (ℤ → ℤ → ℤ) → Val → Val → ℤ → Do Val
+by_word f r a y = do x ← read a; put r (f x y)
+
+abbrev pub compare : Ty → ℤ → ℤ → Do Val
+compare t x y = give (bits t (cond (eqb_ℤ x y) 0 (B.with_sign 32 (ltb_ℤ x y) 1)))
+
+-- Julia's public cmp needs just the sign. The MPZ wrappers also expose
+-- the actual Cint. For cmp_si, different signed limb counts give their
+-- difference. cmp_d against either signed zero returns the signed size.
+abbrev pub size : ℤ → ℤ
+size x = signed (minus x) (limbs (width (magnitude x)))
+
+abbrev pub as_int : Ty → ℤ → Do Val
+as_int t x = give (bits t (B.with_sign 32 (minus x) (magnitude x)))
+
+abbrev pub compare_si : Ty → ℤ → ℤ → Do Val
+compare_si t x y = cond (eqb_ℤ (size x) (size y)) (compare t x y) (as_int t (size x -ℤ size y))
+
+abbrev pub power : Val → Val → ℕ → Do Val
+power r a k = do
+  z ← read a
+  let n = magnitude z
+  cond (leb k limit && leb (width n * k) limit)
+    (put r (signed (minus z && eqb (k % 2) 1) (n ^ k))) (not_yet "large GMP power")
+
+abbrev pub factorial : ℕ → ℕ
+factorial zero = 1
+factorial (suc n) = suc n * factorial n
+
+-- Bases 2 through 36 use lowercase. Above 36 the capitals come first.
+abbrev pub digit : ℕ → ℕ → ℕ
+digit b n = cond (ltb n 10) (48 + n) (cond (leb b 36) (87 + n) (cond (ltb n 36) (55 + n) (61 + n)))
+
+abbrev pub spelling : ℕ → ℕ → ℕ → Text → Text
+spelling zero b n tail = tail
+spelling (suc fuel) b n tail =
+  let next = digit b (n % b) ∷ tail in
+  cond (ltb n b) next (spelling fuel b (n / b) next)
+
+abbrev pub emit : Ty → Place → ℕ → ℕ → Val → Do Val
+emit t p o b x = do
+  z ← read x
+  let n = magnitude z
+  cond (leb 2 b && leb b 62) (do
+    let ds = spelling (suc (width n)) b n [ 0 ]
+    let bs = cond (minus z) (45 ∷ ds) ds
+    poke p o (len bs) (of_byte_list bs)
+    give (ptr t p o)) (not_yet "GMP output base")
+
+-- A power-of-two digit count is exact. For other bases GMP can return
+-- one more. Base asks for the binary count and corrects the estimate.
+abbrev pub count : Ty → Val → ℕ → Do Val
+count t x b = do
+  z ← read x
+  let n = width (magnitude z)
+  let k = log2 b
+  cond (leb 2 b && leb b 32 && eqb (2 ^ k) b)
+    (give (bits t (cond (eqb n 0) 1 ((n + k - 1) / k)))) (not_yet "inexact GMP digit count")
+
+-- Registration of __gmpz_clear only frees storage. As with free, the
+-- machine keeps it. Calls refuses explicit finalize on a BigInt.
+abbrev pub gmp : N.Foreign → Ty → List Val → Do Val → Do Val
+gmp N.__gmpz_init2 t (x ∷ bits u n ∷ []) _ = init x n
+gmp N.jl_gc_add_ptr_finalizer t (ptr u (entry N.jl_get_ptls_states) zero ∷ ref v r ∷ ptr w (entry N.__gmpz_clear) zero ∷ []) _ = do
+  D ← definitions
+  cond (big_integer D v) (give unit) (not_yet "a GMP finalizer on another type")
+gmp N.__gmpz_set_si t (x ∷ bits u n ∷ []) _ = put x (word n)
+gmp N.__gmpz_set_ui t (x ∷ bits u n ∷ []) _ = put x (pos n)
+gmp N.__gmpz_set_d t (x ∷ bits u n ∷ []) _ = elim (float double n) [
+  fin s m e ↦ put x (signed s (m * up e / down e)) | _ ↦ not_yet "nonfinite GMP input" ]
+gmp N.__gmpz_set t (r ∷ a ∷ []) _ = do z ← read a; put r z
+gmp N.__gmpz_neg t (r ∷ a ∷ []) _ = do z ← read a; put r (neg_ℤ z)
+gmp N.__gmpz_add t (r ∷ a ∷ b ∷ []) _ = binary (λ x y. x +ℤ y) r a b
+gmp N.__gmpz_sub t (r ∷ a ∷ b ∷ []) _ = binary (λ x y. x -ℤ y) r a b
+gmp N.__gmpz_mul t (r ∷ a ∷ b ∷ []) _ = binary (λ x y. x *ℤ y) r a b
+gmp N.__gmpz_add_ui t (r ∷ a ∷ bits u n ∷ []) _ = by_word (λ x y. x +ℤ y) r a (pos n)
+gmp N.__gmpz_sub_ui t (r ∷ a ∷ bits u n ∷ []) _ = by_word (λ x y. x -ℤ y) r a (pos n)
+gmp N.__gmpz_mul_ui t (r ∷ a ∷ bits u n ∷ []) _ = by_word (λ x y. x *ℤ y) r a (pos n)
+gmp N.__gmpz_mul_si t (r ∷ a ∷ bits u n ∷ []) _ = by_word (λ x y. x *ℤ y) r a (word n)
+gmp N.__gmpz_pow_ui t (r ∷ a ∷ bits u k ∷ []) _ = power r a k
+gmp N.__gmpz_fac_ui t (r ∷ bits u n ∷ []) _ = cond (leb n 250) (put r (pos (factorial n))) (not_yet "large GMP factorial")
+gmp N.__gmpz_cmp t (a ∷ b ∷ []) _ = do x ← read a; y ← read b; compare t x y
+gmp N.__gmpz_cmp_si t (a ∷ bits u n ∷ []) _ = do x ← read a; compare_si t x (word n)
+gmp N.__gmpz_cmp_ui t (a ∷ bits u n ∷ []) _ = do x ← read a; compare t x (pos n)
+gmp N.__gmpz_cmp_d t (a ∷ bits u n ∷ []) _ = do
+  x ← read a
+  elim (float double n) [
+    fin s m e ↦ cond (eqb m 0) (as_int t (size x)) (compare t (x *ℤ pos (down e)) (signed s (m * up e))) | _ ↦ not_yet "nonfinite GMP comparison" ]
+gmp N.__gmpz_get_str t (ptr u p o ∷ bits v b ∷ x ∷ []) _ = emit t p o b x
+gmp N.__gmpz_sizeinbase t (x ∷ bits u b ∷ []) _ = count t x b
+gmp f t vs other = other

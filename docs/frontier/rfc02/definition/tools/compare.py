@@ -73,7 +73,7 @@ config["name"] = "many"; config["mounts"]["julia"] = str(copy.parent)
 ENV = dict(os.environ, ANTT_CACHE_DIR=str(work / "cache"))
 ANTT = os.environ.get("ANTT", os.path.expanduser("~/.local/share/rattle-toolchains/3237c149/antt"))
 
-EXPORTER = "".join((D / f).read_text() for f in ("tools/export.jl", "tools/toy.jl", "tools/known.txt", "prelude/Prelude.jl"))
+EXPORTER = "".join((D / f).read_text() for f in ("tools/export.jl", "tools/toy.jl", "tools/coverage.jl", "tools/live.jl", "tools/omitted.jl", "tools/paths.jl", "tools/setup.jl", "tools/known.txt", "prelude/Prelude.jl"))
 def one_part(p):
     n, progs = p
     name = f"{stem}{n}"
@@ -83,7 +83,7 @@ def one_part(p):
     kept, log = work / f"{name}.key", work / f"{name}.log"
     if kept.exists() and kept.read_text() == key:
         code, out, err = 0, log.read_text(), ""
-    else: code, out, err = run([JULIA, "-O1", "--startup-file=no", "--threads=1,0", "-C", "x86-64", str(HERE / "export.jl"), "--batch", str(work / f"{name}.jl"), str(project / "src")], work, 400)
+    else: code, out, err = run([JULIA, "-O1", "--startup-file=no", "--threads=1", "-C", "x86-64", str(HERE / "export.jl"), "--batch", str(work / f"{name}.jl"), str(project / "src")], work, 400)
     (work / f"{name}.log").write_text(out + err)
     image = project / "src" / f"{name}Image.antt"
     if code == 0 and image.exists(): kept.write_text(key)
@@ -92,7 +92,7 @@ def one_part(p):
     as_term = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])"
     now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
     s = image.read_text(); terms = []
-    runner = RUNNER % dict(name=name, lowerings=lowerings(name + "Image", s), moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
+    runner = RUNNER % dict(name=name, lowerings=lowerings(name + "Image", s), moves=MOVES, now=now, time=as_term("time"))
     notes = {}
     for part, f in (("calls", "right"), ("throws", "thrown"), ("leavers", "left")):
         k, notes[part] = listed(s, part)

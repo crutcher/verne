@@ -4,6 +4,7 @@
     bun count.ts programs PATH [...]     Julia programs: a file with t001(), t002(), ... as definition/tools/compare.py takes it,
                                          a whole script, or a folder of them. Needs Julia 1.14.0-rc1 and Python
 
+    --rc1 DIR          direct runs (ID.json) for images, overriding the rc1/ beside the images or project
     --definition SRC   the definition: a folder with State.antt and so on, or one with src/. If nothing is said, the one beside this folder
     --replace DIR      with images: a second folder of images. Each of its programs runs in place of the one with the same id in the first,
                        and it stops if that id has another name there
@@ -24,6 +25,7 @@ import { parseArgs } from "node:util";
 import { read, wanted } from "./answer";
 import type { Job, Row } from "./batch";
 import { refusal, type Program } from "./core";
+import { collection, compareDirect, reference } from "./direct";
 import { commit, copy } from "./definition";
 import * as find from "./find";
 import { cpus, gigabytes } from "./limits";
@@ -41,12 +43,13 @@ const clean = (s: string) => s.replace(/[\t\n\r]+/g, " ");
 const { positionals: [mode, ...paths], values: opt } = (() => {
   try {
     const text = { type: "string" } as const, flag = { type: "boolean" } as const;
-    return parseArgs({ allowPositionals: true, options: { definition: text, against: text, replace: text, only: text, cores: text, limit: text, out: text, keep: flag, help: flag } });
+    return parseArgs({ allowPositionals: true, options: { rc1: text, definition: text, against: text, replace: text, only: text, cores: text, limit: text, out: text, keep: flag, help: flag } });
   } catch (e) { return fail((e as Error).message); }
 })();
 const usage = readFileSync(import.meta.path, "utf8").match(/^\/\*\*([\s\S]*?)\*\//)![1]!.trim();
 if (opt.help) { console.log(usage); process.exit(0); }
 if (!["images", "programs"].includes(mode!) || !paths.length || (mode === "images" && paths.length > 1)) fail(usage);
+if (opt.rc1 && (mode !== "images" || !existsSync(opt.rc1) || !statSync(opt.rc1).isDirectory())) fail("--rc1 requires images and a directory");
 if (opt.replace !== undefined && mode !== "images") fail("--replace goes with images only");
 for (const path of [...paths, ...(opt.replace === undefined ? [] : [opt.replace])]) if (!existsSync(path)) fail("There is no " + path);
 const limit = Number(opt.limit ?? 300), [first, last] = (opt.cores ?? "").split("-").map(Number);
@@ -96,7 +99,7 @@ const none = (id: string, verdict: string, reason: string) => lines.set(id, { id
 
 /** What each id is, from the names.json in a folder or beside it. The numbers are given in the order of collection, so only the name says which program it is. */
 function namesOf(folder: string) {
-  const known = [folder, dirname(folder)].map(d => d + "/names.json").find(f => existsSync(f));
+  const known = collection(folder).map(d => d + "/names.json").find(f => existsSync(f));
   return new Map(known ? Object.entries(JSON.parse(readFileSync(known, "utf8")) as Record<string, string>) : []);
 }
 const imagesIn = (folder: string) => readdirSync(folder).sort().flatMap(file => {
@@ -108,6 +111,11 @@ let made: Images[];
 const replaced = new Map<string, string>();       // an image, and the folder that it comes from instead
 if (mode === "images") {
   const folder = resolve(paths[0]!), known = namesOf(folder);
+  if (opt.rc1) {
+    for (const [id, name] of namesOf(resolve(opt.rc1))) {
+      if (known.has(id) && name !== known.get(id)) fail(id + " has another name in the rc1 collection");
+    }
+  }
   made = [{ folder, names: known, left: [] }];
   if (opt.replace !== undefined) {
     const second = resolve(opt.replace), theirs = namesOf(second), here = new Set(imagesIn(folder)), all = imagesIn(second);
@@ -118,6 +126,11 @@ if (mode === "images") {
       if (a !== undefined && b !== undefined && a !== b) fail(image + " is " + a + " in " + folder + ", but " + b + " in " + second + ": the numbers have shifted, so nothing was run");
       replaced.set(image, second);
     }
+    // A collection may have refreshed more direct runs than images.
+    for (const [id, name] of theirs) {
+      if (!opt.rc1 && known.has(id) && name !== known.get(id) && reference(collection(second).map(d => d + "/rc1"), id))
+        fail(id + " has another name in the replacement reference collection");
+    }
     say(all.length + " images of " + folder + " replaced by those of " + second + (all.every(i => known.has(i) && theirs.has(i)) ? "" : ", by number alone: there are no names to compare"));
   }
 } else try {
@@ -127,6 +140,8 @@ if (mode === "images") {
 
 const modules = ["Batch"];
 for (const set of made) {
+  const dirs = set.rc1 ? [set.rc1] : opt.rc1 ? [resolve(opt.rc1)] :
+    [...(opt.replace ? [resolve(opt.replace)] : []), set.folder].flatMap(d => collection(d).map(root => root + "/rc1"));
   for (const [id, name] of set.names) names.set(id, name);
   for (const [id, why] of set.left) if (wants(id)) none(id, "not wrapped", why);
   for (const image of imagesIn(set.folder)) {
@@ -136,6 +151,9 @@ for (const set of made) {
     const text = terms[0] === "answer" ? "" : readFileSync(from, "utf8"), called = (term: string) => wanted(run, text, term).note.match(/^[tx]\d+/)?.[0];
     const mine: Program[] = terms.map(term => ({ id: term === "answer" ? image : image.replace(/\d+$/, "") + "." + (called(term) ?? image + "." + term), image, term })).filter(p => wants(p.id));
     const chosen = mine.filter(p => {
+      // A historical runner may ask the old judge even when compiled against the new definition.
+      if (existsSync(definition + "/Rivals.antt") && !run.includes("checked image.defs without_method exclusions"))
+        none(p.id, "not wrapped", "this runner predates the method guard, export the image again");
       const why = SKIPPED.get(names.get(p.id) ?? "");
       if (why && !opt.only?.split(",").includes(p.id)) none(p.id, "skipped", why);
       return !lines.has(p.id);
@@ -149,11 +167,21 @@ for (const set of made) {
       if (sizes.has(p.id)) fail("Two programs are called " + p.id);
       programs.push(p);
       sizes.set(p.id, statSync(from).size);
-      if (set.rc1) rc1.set(p.id, set.rc1 + "/" + p.id + ".json");
+      const direct = reference(dirs, p.id);
+      if (direct) rc1.set(p.id, direct);
     }
   }
 }
-if (!programs.length) fail("Nothing to run in " + paths.join(" "));
+function writeTable(sorted: Line[]) {
+  writeFileSync(out + "/table.tsv", sorted.map(l => [l.id, clean(l.name), l.verdict, l.moves, clean(l.reason)].join("\t") + "\n").join(""));
+}
+if (!programs.length) {
+  if (!lines.size) fail("Nothing to run in " + paths.join(" "));
+  writeTable([...lines.values()]);
+  for (const l of lines.values()) say(l.id + " " + l.name + " " + l.verdict + " " + l.reason);
+  writeFileSync(out + "/summary.txt", summary);
+  process.exit(2);
+}
 
 // ---- What it's compared with
 const table = new Map<string, Line>(), stored = against && statSync(against).isDirectory()
@@ -239,18 +267,13 @@ clearInterval(progress);
 for (const { id, note, now, failed } of rows.values()) {
   if (!names.has(id)) names.set(id, table.get(id)?.name || note);
   if (!now) { none(id, "no answer", failed!); continue; }
-  let { verdict, reason }: { verdict: string; reason: string } = now;
-  const { out, err } = read(now.said);
-  if (rc1.has(id) && verdict === "right") {       // the image says what the lowered program does in rc1. The file itself has to write the same
-    const [a, b] = (JSON.parse(readFileSync(rc1.get(id)!, "utf8")) as { out: number[] }[]).map(r => Buffer.from(r.out));
-    if (!a!.equals(b!)) [verdict, reason] = ["chance", "rc1 itself prints something else each time"];
-    else if (!a!.equals(out)) [verdict, reason] = ["wrapping", "as the wrapped program in rc1, but the untouched one writes " + JSON.stringify(a!.toString().slice(-80))];
-  }
+  const s = read(now.said), { out, err } = s;
+  const { verdict, reason } = compareDirect(now, s, rc1.get(id));
   lines.set(id, { id, name: names.get(id)!, verdict, moves: String(now.moves), reason });
   writeFileSync(answers + "/" + id + ".json", JSON.stringify({ out: now.said + "\n", stdout: out.toString(), stderr: err.toString() }));
 }
 const sorted = [...lines.values()].sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
-writeFileSync(out + "/table.tsv", sorted.map(l => [l.id, clean(l.name), l.verdict, l.moves, clean(l.reason)].join("\t") + "\n").join(""));
+writeTable(sorted);
 
 const tally = new Map<string, number>();
 for (const l of sorted) tally.set(l.verdict, (tally.get(l.verdict) ?? 0) + 1);
@@ -266,13 +289,11 @@ show("skipped", sorted.filter(l => l.verdict === "skipped").map(l => label(l) + 
 show("without an image", sorted.filter(l => l.verdict === "not wrapped").map(l => label(l) + ": " + l.reason), 10);
 
 // ---- What changed. The yardstick's table has verdicts that only its own comparison with rc1 and reading by hand can give.
-// `on purpose` goes with any answer, and so does a `right` with a remark if the moves are the same
-const RANK: Record<string, number> = { "no answer": -1, differs: 0, missing: 0, "too long": 1, stops: 2, right: 3 };
-function meant(l: Line, mine: string, moves: string) {
-  if (l.verdict === "wrapping") return "right";
-  if (l.verdict === "chance") return mine;
+// `on purpose` goes with any answer, and a wrapping difference counts as a difference
+const RANK: Record<string, number> = { "not compared": 1, chance: 1, "no answer": -1, differs: 0, missing: 0, "too long": 1, stops: 2, right: 3 };
+function meant(l: Line, mine: string) {
+  if (l.verdict === "wrapping") return "differs";
   if (l.verdict === "on purpose") return mine === "no answer" ? "differs" : mine;
-  if (l.verdict === "right" && l.reason && l.moves === moves) return mine;
   if (l.verdict === "too long" && !l.moves) return "no answer";
   return l.verdict;
 }
@@ -280,14 +301,15 @@ let worse = 0;
 if (against) {
   const kinds = { same: [] as string[], better: [] as string[], worse: [] as string[], moves: [] as string[], otherwise: [] as string[], fresh: [] as string[] };
   for (const { id, now, there: before } of rows.values()) {
-    const l = lines.get(id)!, mine = now?.verdict ?? "no answer";
+    const l = lines.get(id)!, mine = l.verdict;
     let old: string, moves: string, reason: string, equal: boolean;
     if (stored) {
       if (!before) { kinds.fresh.push(label(l) + ": " + l.verdict); continue; }
-      [old, moves, reason, equal] = [before.verdict, String(before.moves), before.reason, before.said === now?.said];
+      const prior = compareDirect(before, read(before.said), rc1.get(id));
+      [old, moves, reason, equal] = [prior.verdict, String(before.moves), prior.reason, before.said === now?.said];
     } else {
       const row = table.get(there.get(id) ?? "");
-      const was = row && meant(row, mine, l.moves);
+      const was = row && meant(row, mine);
       if (!was || !(was in RANK) || was === "no answer") { kinds.fresh.push(label(l) + ": " + l.verdict); continue; }
       [old, moves, reason, equal] = [was, row.moves, row.reason, true];
     }

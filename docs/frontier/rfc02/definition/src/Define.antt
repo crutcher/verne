@@ -1,6 +1,6 @@
 -- Definitions while the program runs: functions, methods, and struct types. Each only adds: declarations, which belong to no world, and
 -- events, which begin a new one. So code that is running already goes on in the world that it knows.
-from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -13,10 +13,10 @@ from julia.State use
     Decl, Defs, Event, Kind, Map, Ref, Text, Ty, Val, Vals, Var, abstract, adds, bits, bottom, boxed, constant, declared, def, empty, every,
     gap, imported, means, more, mutable, name_hint, named, only, plain, primitive, ref, removes, sets_super, sets_types, struct, sym, tvar, typ, type, union,
     uses, var, vararg, varargs, variable
-from julia.Lists use all_of, each, join, len, nth, or_else, same
+from julia.Lists use each, join, len, nth, or_else, same
 from julia.Verbs use Do, defines, definitions, give, new, number_of_new, numbers_of_new, with_types, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, same_val, typeof, types_given, tys_of,
+    alike, as_params, copies, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, same_val, typeof, types_given, tys_of,
     under, upper, var_name, var_ref
 from julia.Rows use
     Judge, bool, can't_happen, complain, decimal, equal_types, in_table, not_yet, settle, svec, tuple_of, type_error, undefined_behavior, unit
@@ -103,7 +103,7 @@ ends_open (v ∷ vs) = ends_open vs
 
 abbrev pub file_of : Val → Text
 file_of (struct t (more n (more (sym x) vs))) = x
-file_of v = bytes "none"
+file_of v = []
 
 abbrev pub is_bottom_type : Val → Bool
 is_bottom_type (typ bottom) = true
@@ -210,7 +210,7 @@ meets_builtin J D bottom = give false
 meets_builtin J D t = do x ← settle (J.sub D t K.Builtin); y ← settle (J.sub D K.Builtin t); give (x || y)
 
 -- `@generated`: among the statements stands `Expr(:meta, :generated, g)`, and what g means in the module, now that the method is defined, is its
--- generator. Then a body that stands beside it is never run.
+-- generator. The optional generated_only marker controls the ordinary body.
 abbrev pub meant : Judge → ℕ → Val → Do Val
 meant J m (sym x) = do D ← definitions; read_global (len D.events) m x
 meant J m (struct t vs) = cond (alike K.GlobalRef t)
@@ -276,12 +276,46 @@ generator_in J m (ref t r ∷ vs) = cond (not (alike K.Expr t)) (generator_in J 
     generates vs = none
 generator_in J m (v ∷ vs) = generator_in J m vs
 
+-- method.c:1062–1073,1099–1106. A generator and an ordinary body
+-- can coexist. Only the separate generated_only marker discards it.
+abbrev pub generated_only : List Val → Do Bool
+generated_only [] = give false
+generated_only (ref t r ∷ vs) = cond (alike K.Expr t) (do
+  e ← expression r
+  let exclusive : Bool = elim e.args [ sym x ∷ [] ↦ same x (bytes "generated_only") | _ ↦ false ]
+  cond (exclusive && same e.head (bytes "meta")) (give true) (generated_only vs))
+  (generated_only vs)
+generated_only (v ∷ vs) = generated_only vs
+
+-- The same four cells the exporter keeps for a method without code.
+-- method.c:1335–1337,1355–1359,1431–1435. Count the function and
+-- the final Vararg once each, before expanding that argument.
+abbrev pub method_cell : Val → List Val → Text → Option Val
+method_cell line ts x =
+  cond (same x (bytes "file")) (some (sym (file_of line)))
+  (cond (same x (bytes "line")) (elim line [
+      struct t (more (bits u i) vs) ↦ some (bits K.Int32 (i % (2 ^ 32)))
+    | _ ↦ none
+    ])
+  (cond (same x (bytes "nargs")) (some (bits K.Int32 (len ts)))
+  (cond (same x (bytes "isva")) (some (bool (ends_open ts))) none)))
+
+
+-- jltypes.c:2515–2544. A count can disappear from the signature even
+-- when the method still takes the trailing arguments as a tuple. A
+-- nonempty tail with a free element type keeps its count.
+abbrev pub signature_slots : Vals → Vals
+signature_slots (more (typ (varargs t (bits u n))) empty) =
+  cond (eqb n 0 || not (open_ty [] t)) (copies n (typ t)) (more (typ (varargs t (bits u n))) empty)
+signature_slots (more v vs) = more v (signature_slots vs)
+signature_slots vs = vs
+
 abbrev pub method_row : Judge → ℕ → ℕ → Option Ref → Val → Val → Do Val
 method_row J w m table (struct a (more (struct b types) (more (struct c vars) (more line rest)))) (ref t code) = do
   D ← definitions
   let ts = given types
   let statics = vars_of (given vars)
-  let sig = under statics (named K.Tuple′ types)
+  let sig = under statics (named K.Tuple′ (signature_slots types))
   let name = called_name D (tys_of ts)
   cond (not (alike K.CodeInfo t || alike K.Expr t)) (not_yet "a method whose code isn't lowered yet")
     (cond (function_is_open ts) (complain K.ErrorException (bytes "function type in method definition is not a type"))
@@ -303,10 +337,11 @@ method_row J w m table (struct a (more (struct b types) (more (struct c vars) (m
         give (body, vs))
       let b = pair.0
       g ← generator_in J m pair.1
+      exclusive ← cond (elim g [ none ↦ false | some _ ↦ true ]) (generated_only pair.1) (give false)
       old ← replaced J D table sig D.events 0
-      r ← new K.Method 208 (all_of (len (field_names D K.Method)) none)
+      r ← new K.Method 208 (each (method_cell line ts) (field_names D K.Method))
       defines [] [] (join (each removes old) (adds (record {
-          sig = sig; name = name; home = m; body = elim g [ some x ↦ none | none ↦ some (record b { nargs = len ts; isva = ends_open ts }) ];
+          sig = sig; name = name; home = m; body = cond exclusive none (some (record b { nargs = len ts; isva = ends_open ts }));
           generator = g; object = r; table = table;
         }) ∷ []))
       give (ref K.Method r)

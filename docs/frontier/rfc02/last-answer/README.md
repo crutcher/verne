@@ -10,7 +10,7 @@ julia> typeof(ans)
 UInt8
 ```
 
-[The script](../yardstick/show_inputs.jl) that takes down what Julia 1.14.0-rc1 shows for the examples in `Base`'s documentation doesn't set `ans`. There it stays `nothing`, and the second answer is `Nothing`. [Our definition](../definition) ran the same script, said `Nothing` as well, and was counted as right.
+[The script](../yardstick/show_inputs.jl) that takes down what Julia 1.14.0-rc1 shows for the examples in `Base`'s documentation didn't set `ans` until 28 December 2026. There it stayed `nothing`, and the second answer was `Nothing`. [Our definition](../definition) ran the same script, said `Nothing` as well, and was counted as right. **The script sets `ans` now.** This page keeps what the old counts missed.
 
 **It changes two verdicts.** 14 of the 1,008 examples use `ans`. For 11 the definition stops, for one it has no answer, and these two were counted as right:
 
@@ -19,7 +19,7 @@ UInt8
 | D0331, `int-6` | `base/int.jl`, line 247 | `Nothing` | `UInt8` |
 | D0856, `docs_basedocs-63` | `base/docs/basedocs.jl`, line 2598 | `false` | `true` |
 
-[check.ts](check.ts) runs both on rc1 and rc2, in three ways: with the script, with a copy of it that sets `ans` after each input, and in interactive Julia. The last two agree with each other and with the documentation.
+[check.ts](check.ts) runs both on rc1 and rc2, in three ways: with a copy of the script as it was, with the script of today, and in interactive Julia. The last two agree with each other and with the documentation.
 
 **The counts without them:**
 

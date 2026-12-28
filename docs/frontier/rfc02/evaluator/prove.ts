@@ -119,10 +119,10 @@ from julia.Run use booted
 from julia.Lists use nth
 from julia.Driven use drive
 from many.Claim use judge, host, shows, quick_is, ${fn}
-from many.${image}Image use image, ${list}, without_method
+from many.${image}Image use image, ${list}, without_method, exclusions
 
 abbrev ours : Judge
-ours = judge image without_method
+ours = judge image without_method exclusions
 
 -- the program's first state
 abbrev first : State

@@ -11,8 +11,10 @@
 module Toy
 
 # Its methods say where they are from, so it's loaded under a name without folders
-isdefined(Main, :Prelude) || Base.include_string(Main, read(joinpath(@__DIR__, "..", "prelude", "Prelude.jl"), String), "Prelude.jl")
-const P = Main.Prelude
+# Use the same tool module as the exporter, including for a private driver.
+const TOOLS = parentmodule(parentmodule(@__MODULE__))
+isdefined(TOOLS, :Prelude) || Base.include_string(TOOLS, read(joinpath(@__DIR__, "..", "prelude", "Prelude.jl"), String), "Prelude.jl")
+const P = TOOLS.Prelude
 
 const LOANS = Dict{Tuple{Symbol,Any},Int}()
 const SOURCES = IdDict{Method,Core.CodeInfo}()      # what each method runs. The toy asks rc1 for what isn't here
@@ -21,10 +23,15 @@ const METHODS = Set{Method}()       # the methods that it asked for
 # What a run asked: which method runs for these types, and what these names mean; and the methods whose code came from a generator. An image has to know.
 const QUESTIONS, ASKED, GENERATED = Base.IdSet{Any}(), Set{Tuple{Module,Symbol}}(), Base.IdSet{Method}()
 const DIRECTORIES = Base.IdSet{Module}()   # modules whose public names an image must carry in binding order
+# Dynamic modules belong to one script. Their numbers follow the image.
+const SCRIPT = Ref(false)
+const BARE = Module[]
 const LOWERED = Any[]   # what this run asked the lowerer: module, edition, and the answer
 # A type that still has a variable in it, as while `Vector{T} where T` is put together, is new each time. The question is then noted with its kind.
 closed(@nospecialize(p)) = p isa Type && Base.has_free_typevars(p) ? (Base.isType(p) ? typeof(p.parameters[1]) : Any) : p
+const OPEN_QUESTIONS = Base.IdSet{Any}()
 function question(@nospecialize(tt))
+    haskey(ENV, "AUDIT") && tt isa Type && (!(tt isa DataType) || Base.has_free_typevars(tt)) && push!(OPEN_QUESTIONS,tt)
     tt isa Type && push!(QUESTIONS, tt isa DataType && Base.has_free_typevars(tt) ? Tuple{map(closed, collect(Any, tt.parameters))...} : tt)
     nothing
 end
@@ -70,6 +77,10 @@ Base.showerror(io::IO, e::Stop) = print(io, e.why)
 struct Unwritten <: Exception
     name::String
 end
+
+# Partial images are a yardstick option. Normal export must refuse the
+# program instead of treating a prefix as a successful observation.
+unsupported_case(why) = throw(haskey(ENV, "UNTIL_UNWRITTEN") ? Unwritten(why) : Stop(why))
 
 "A program has left, with this status. It may only do so if `MAY_LEAVE`, since its last hooks are those of this very process."
 struct Left <: Exception
@@ -312,9 +323,9 @@ function intrinsic(f::Core.IntrinsicFunction, args::Vector{Any})
     if f === Core.Intrinsics.llvmcall
         names = [Symbol(:a, i) for i in 1:length(args)-3]
         call = Expr(:call, GlobalRef(Core.Intrinsics, :llvmcall), args[1:3]..., names...)
-        return Base.invokelatest(Core.eval(@__MODULE__, Expr(:function, Expr(:tuple, names...), call)), args[4:end]...)
+        return Base.invokelatest(tool_eval(@__MODULE__, Expr(:function, Expr(:tuple, names...), call)), args[4:end]...)
     elseif f === Core.Intrinsics.cglobal
-        return Core.eval(@__MODULE__,
+        return tool_eval(@__MODULE__,
             Expr(:call, GlobalRef(Core.Intrinsics, :cglobal), quoted_name(args[1]), args[2:end]...))
     end
     f(args...)
@@ -370,6 +381,101 @@ function c_type(fr, @nospecialize(t))
     ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), t, fr.code.method.sig, fr.code.sparams)
 end
 
+# Only this hook can use our recorded lowerings. A program may install its own.
+const FRONTEND = Core._toplevel_eval
+const LOWER_HOOK = Core._lower
+
+# Lowering arbitrary macros may itself execute program code. Do not lose
+# those effects. Also decline embedded mutable literals, whose identity a
+# copy of the syntax in the image could not recover.
+internal_node(x) = x isa Union{Core.SSAValue,Core.SlotNumber,Core.Argument,Core.GotoNode,Core.GotoIfNot,Core.ReturnNode,Core.EnterNode,Core.NewvarNode}
+
+function plain_syntax(@nospecialize(x), depth = 128)
+    depth == 0 && return false
+    internal_node(x) && return false
+    if x isa Expr
+        x.head in (:macrocall, :module, :toplevel, :thunk, :generated, :meta) && return false
+        return all(y -> plain_syntax(y, depth - 1), x.args)
+    end
+    x isa QuoteNode && return !(x.value isa Expr) && plain_syntax(x.value, depth - 1)
+    x isa Union{Symbol,String,GlobalRef,Module,LineNumberNode,Type} || isbits(x)
+end
+
+# Only calls made by the program use its current eval hook. A replacement
+# must not intercept the toy compiling its own foreign-call wrappers.
+function tool_eval(m, @nospecialize(x))
+    Core._toplevel_eval === FRONTEND && return Core.eval(m, x)
+    Base.invokelatest(FRONTEND, m, x)
+end
+
+"Two files that Julia's own exit hook doesn't remove, for a program that leaves runs that hook here."
+outputs() = (tempname(; cleanup = false), tempname(; cleanup = false))
+
+"Runs `f()`, and gives its answer and what went to the streams 1 and 2 meanwhile, whoever wrote it."
+function captured(f)
+    paths = outputs()
+    files = map(path -> open(path, "w"), paths)
+    kept = map(n -> ccall(:dup, Cint, (Cint,), n), (1, 2))
+    foreach((n, file) -> ccall(:dup2, Cint, (Cint, Cint), fd(file), n), (1, 2), files)
+    answer = try
+        f()
+    finally
+        foreach((1, 2), kept, files) do n, k, file
+            ccall(:dup2, Cint, (Cint, Cint), k, n); ccall(:close, Cint, (Cint,), k); close(file)
+        end
+    end
+    wrote = map(read, paths)
+    foreach(rm, paths)
+    answer, wrote
+end
+
+# Core.eval asks for warnings. Meta.lower would silently switch them
+# off. This reply format has no place for writes made during lowering.
+# If there are any, stop before giving the definition a reply.
+function quiet_lowering(m, x)
+    flush(stdout)
+    flush(stderr)
+    Base.Libc.flush_cstdio()
+    y, wrote = captured() do
+        code = Base.invokelatest(LOWER_HOOK, m, x, typemax(Csize_t), true, LineNumberNode(0, :none))[1]
+        flush(stdout)
+        flush(stderr)
+        Base.Libc.flush_cstdio()
+        code
+    end
+    all(isempty, wrote) || unsupported_case("output while lowering eval")
+    y
+end
+
+# The toy and the definition both enter the thunk. Save only the input and
+# the code, before execution can change either. Edition zero distinguishes
+# this operation from the generator's request, which has a real edition.
+function eval_in!(st, fr, m::Module, @nospecialize(x))
+    push!(ASKED, (Core, :_toplevel_eval))
+    f = Core._toplevel_eval
+    f === FRONTEND || return call!(st, fr, f, Any[m, x], Base.get_world_counter())
+    internal_node(x) && unsupported_case("eval of an internal node")
+    x isa Symbol && occursin(r"^_+$", String(x)) && unsupported_case("eval of a write-only name")
+    if x isa Expr
+        if Meta.isexpr(x, :thunk, 1) && x.args[1] isa Core.CodeInfo
+            return enter_thunk!(st, x.args[1])
+        end
+        plain_syntax(x) || unsupported_case("eval with expansion effects or mutable literals")
+        y = quiet_lowering(m, x)
+        Meta.isexpr(y, :thunk, 1) && y.args[1] isa Core.CodeInfo || unsupported_case("eval without a single thunk")
+        code = y.args[1]
+        types_asked(code)
+        push!(LOWERED, (m, 0, Core.svec(copy(x), copy(code))))
+        return enter_thunk!(st, code)
+    end
+    if x isa Symbol || x isa GlobalRef
+        mod, name = x isa Symbol ? (m, x) : (x.mod, x.name)
+        push!(ASKED, (mod, name))
+        return store!(fr, Base.invokelatest(getglobal, mod, name))
+    end
+    store!(fr, x isa QuoteNode ? x.value : x)
+end
+
 # C functions that are functions of the prelude's here, with the same arguments
 const CALLED_BACK = Dict{Symbol,Any}(:jl_eqtable_put => P.eqtable_put, :jl_eqtable_get => P.eqtable_get, :jl_eqtable_pop => P.eqtable_pop,
     :jl_eqtable_nextind => P.eqtable_next, :jl_idset_peek_bp => P.idset_find, :jl_idset_put_key => P.idset_add, :jl_idset_put_idx => P.idset_note,
@@ -391,13 +497,16 @@ function foreign_call!(st, fr, s::Expr)
     if c === :jl_module_names && haskey(ENV, "UNTIL_UNWRITTEN") && length(args) == 5 && any(!iszero, args[2:4])
         throw(Unwritten("jl_module_names"))
     end
-    c in (:jl_module_names, :jl_module_exports_p, :jl_module_public_p) && push!(DIRECTORIES, args[1])
+    c in (:jl_module_names, :jl_module_exports_p, :jl_module_public_p, :jl_module_public) && push!(DIRECTORIES, args[1])
     # The row constructs this result type even when no Julia code looks up its name.
     c === :jl_matching_methods && push!(ASKED, (Core, :MethodMatch))
     names_asked(args)
     c in (:jl_gf_invoke_lookup, :jl_gf_invoke_lookup_worlds, :jl_method_lookup_by_tt, :jl_matching_methods) && question(args[1])
     c === :jl_finalize_th && return call!(st, fr, P.finalize_object, args[2:2], fr.world)
     c === :jl_task_get_next && return call!(st, fr, P.next_task, args, fr.world)
+    # The process counter also advances during lowering, including in
+    # trusted macros. The script image has no history of those advances.
+    SCRIPT[] && c in (:jl_gensym, :jl_tagged_gensym) && throw(Stop("a script observes the process gensym counter"))
     c === :jl_gensym && return call!(st, fr, P.gensym, Any[], fr.world)
     if c === :jl_tagged_gensym
         said = GC.@preserve roots args args[2] == typemax(Csize_t) ? unsafe_string(args[1]) : unsafe_string(args...)
@@ -430,7 +539,17 @@ function foreign_call!(st, fr, s::Expr)
         info, sparams, all, _ = args
         return (push!(st.frames, frame(Code(info, Int(info.nargs), info.isva, sparams, nothing), all[1], collect(Any, all)[2:end], fr.world)); nothing)
     end
+    if c === :jl_f_new_module && SCRIPT[]
+        name, std, defaults = args
+        iszero(std) && iszero(defaults) || unsupported_case("module with default names or imports")
+        m = Module(name, false, false)
+        push!(BARE, m)
+        return store!(fr, m)
+    end
     c === :jl_eval_thunk && return enter_thunk!(st, args[2])
+    c === :jl_macroexpand && return call!(st, fr, P.expand_macro, args, Base.get_world_counter())
+    c === :verne_macro_scope && unsupported_case("macro expansion needing scope or another pass")
+    c === :jl_toplevel_eval_in && return eval_in!(st, fr, args...)
     if c === :verne_lower
         m, ex, w, warn, loc, edition = args
         ex isa Expr && ex.head === :toplevel_pure && iszero(warn) &&
@@ -453,7 +572,7 @@ function foreign_call!(st, fr, s::Expr)
         names = [Symbol(:a, i) for i in 1:n]
         target = name isa Ptr ? :pointer : quoted_name(name)
         call = Expr(:foreigncall, target, ret, types, s.args[4], s.args[5], names...)
-        Core.eval(@__MODULE__, Expr(:function, Expr(:tuple, :pointer, names...), Expr(:block, call)))
+        tool_eval(@__MODULE__, Expr(:function, Expr(:tuple, :pointer, names...), Expr(:block, call)))
     end
     GC.@preserve roots args store!(fr, Base.invokelatest(wrapper, name isa Ptr ? name : nothing, args...))
 end
@@ -463,7 +582,7 @@ function foreign_global!(fr, s::Expr)
     loan(:c_global, c_symbol(name))
     wrapper = get!(WRAPPERS, (:global, name)) do
         read = Expr(:foreignglobal, quoted_name(name), s.args[2:end]...)
-        Core.eval(@__MODULE__, Expr(:function, Expr(:tuple), Expr(:block, read)))
+        tool_eval(@__MODULE__, Expr(:function, Expr(:tuple), Expr(:block, read)))
     end
     store!(fr, Base.invokelatest(wrapper))
 end
@@ -551,7 +670,8 @@ function run_statement!(st, fr, @nospecialize(s))
     elseif s isa Core.GotoNode
         fr.pc = s.label
     elseif s isa Core.GotoIfNot
-        fr.pc = value(fr, s.cond)::Bool ? fr.pc + 1 : s.dest
+        # A branch raises TypeError(:if, ...). A type assertion would report :typeassert.
+        fr.pc = value(fr, s.cond) ? fr.pc + 1 : s.dest
     elseif s isa Core.EnterNode
         push!(fr.handlers, Handler(s.catch_dest, st.scope))
         isdefined(s, :scope) && (st.scope = value(fr, s.scope))
@@ -592,7 +712,7 @@ function run_statement!(st, fr, @nospecialize(s))
     elseif s.head in (:cfunction, :new_opaque_closure)
         loan(:handed_over, s.head)
         fr.code.method === nothing && throw(Stop(string("the toy has no ", s.head, " at top level")))
-        store!(fr, Core.eval(fr.code.method.module, s))
+        store!(fr, tool_eval(fr.code.method.module, s))
     else
         store!(fr, value(fr, s))
     end

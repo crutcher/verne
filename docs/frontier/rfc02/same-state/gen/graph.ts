@@ -14,7 +14,7 @@ import {rawIn,tableUses} from "./matrices"
 import {save,modules} from "./build"
 import {clean} from "./modules"
 
-const key=(k:string)=>un(k).replace(/^julia\./,"").replaceAll(".","_").replaceAll("@","").replaceAll("◌>>=◌","bind").replaceAll("◌>>◌","seq").replaceAll("◌&&◌","and").replaceAll("◌||◌","or").replaceAll("◌++◌","append")
+const key=(k:string)=>un(k).replace(/^julia\./,"").replaceAll(".","_").replaceAll("@","").replaceAll("◌+ℤ◌","plusZ").replaceAll("◌-ℤ◌","minusZ").replaceAll("◌*ℤ◌","timesZ").replaceAll("◌>>=◌","bind").replaceAll("◌>>◌","seq").replaceAll("◌&&◌","and").replaceAll("◌||◌","or").replaceAll("◌++◌","append")
 const named=(k:string)=>!k.includes("@")&&!(k.startsWith('"text.')&&k.includes("_bytes"))
 function real(k:string){
   const s=signature(k),last=Math.max(-1,...s.params.keys())
@@ -37,7 +37,7 @@ const law=(k:string)=>"safe"+key(k)
 const typeArgs=(ts:T[],proof:boolean,b:boolean)=>ts.flatMap(t=>proof?[type(t),pred(t,b)]:[type(t)])
 
 const owners=new Map<string,string>()
-const extra="from Prim.Native.Nat use suc, zero\nfrom std.Path use ◌≡◌, refl, subst\nfrom std.Bool use false, true, ◌&&◌, ◌||◌\nfrom std.List use ◌++◌\nfrom julia.Verbs use ◌>>=◌, ◌>>◌"
+const extra="from Prim.Native.Nat use suc, zero\nfrom std.Path use ◌≡◌, refl, subst\nfrom std.Bool use false, true, ◌&&◌, ◌||◌\nfrom std.List use ◌++◌\nfrom RattleIntegers.Integer use ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌\nfrom julia.Verbs use ◌>>=◌, ◌>>◌"
 function generate(k:string,x:Node,need:(file:string,n:string)=>void){
   const b=rawIn(k)
   const ps=helper(k)?[]:signature(k).tvars

@@ -2,6 +2,10 @@
 # run this prefix in Main, before either touches the rest of the script.
 module ScriptSetup
 
+"The same functions, in the same order, even when the program defines its own equality."
+same_hooks(before) = length(before) == length(Base.atexit_hooks) &&
+    all(i -> before[i] === Base.atexit_hooks[i], eachindex(before))
+
 function builtin_path(x)
     Meta.isexpr(x, (:(:), :as)) && return builtin_path(first(x.args))
     Meta.isexpr(x, :.) && first(x.args) in (:Base, :Core)
@@ -45,6 +49,7 @@ end
 # The image starts after setup. It cannot account for earlier output or an
 # exception, even if the script's last statement would have succeeded.
 function quiet(f)
+    hooks = copy(Base.atexit_hooks)
     mktemp() do _, io
         redirect_stdio(stdout = io, stderr = io) do
             f()
@@ -53,6 +58,9 @@ function quiet(f)
         end
         position(io) == 0 || error("the script's setup writes to a stream")
     end
+    # Setup runs before discovery. A hook installed here would also run
+    # when the exporter itself leaves, outside the script's output.
+    same_hooks(hooks) || error("the script's setup changes exit hooks")
     any(n -> occursin(r"^[tx]\d+$", string(n)), names(Main; all = true)) &&
         error("the script's setup defines a test entry point")
 end

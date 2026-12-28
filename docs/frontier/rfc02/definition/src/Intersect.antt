@@ -1,6 +1,8 @@
 -- The subtype case of jl_type_intersection_with_env (rc1, subtype.c:6753–6773, 6875–6883).
 -- When a <: b the intersection is a itself. The environment comes from that same subtype test.
 from native.Bool use eqb
+from Prim.Native.Nat use ℕ, suc, zero
+from julia.Lists use len
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -8,7 +10,7 @@ from text.TextBytes use bytes
 from julia.Known use AnyType, Tuple′
 from julia.State use Defs, Ref, Ty, Val, Vals, Var, bottom, empty, every, gap, gave_up, more, named, only, tvar, typ, type, union, var, vararg, varargs
 from julia.Maps use same_ref
-from julia.Types use alike, any_free_val, lower, open_ty, same_ty, upper, var_ref
+from julia.Types use alike, copies, given, any_free_val, lower, open_ty, same_ty, upper, var_ref
 from julia.Choice use PATIENCE, ask, fit, fits, is_any, is_below, is_bottom, is_kind, is_nominal, is_type_type, is_wrapper, leaf, misses
 from julia.Verbs use Do, definitions, give, stop, ◌>>=◌
 from julia.Rows use bool, fails, holds, svec
@@ -155,4 +157,108 @@ intersection_row a b = do
   elim (intersection D a b) [
       some (t, xs) ↦ give (svec (typ t ∷ svec xs ∷ []))
     | none ↦ stop (gave_up (bytes "jl_type_intersection_with_env: unknown overlap or parameters"))
+  ]
+
+-- subtype.c:6752–6790. For two closed tuples try containment in order.
+-- A concrete dispatch tuple is a leaf, so if neither contains the other
+-- and one is such a leaf, there is no intersection. A kind like DataType
+-- may still contain Type{Int}. Exclude kinds even inside nested tuples.
+abbrev mutual
+  pub dispatch_part : Defs → Ty → Bool
+  dispatch_part D (named n ps) = cond (eqb n Tuple′) (dispatch_args D ps)
+    (not (is_kind (named n ps)) && leaf D (named n ps))
+  dispatch_part D _ = false
+
+  pub dispatch_args : Defs → Vals → Bool
+  dispatch_args D empty = true
+  dispatch_args D (more (typ t) vs) = dispatch_part D t && dispatch_args D vs
+  dispatch_args D _ = false
+
+abbrev pub fixed_length : Vals → Bool
+fixed_length empty = true
+fixed_length (more (typ (vararg t)) vs) = false
+fixed_length (more (typ (varargs t n)) vs) = false
+fixed_length (more (typ t) vs) = fixed_length vs
+fixed_length _ = false
+
+-- Counted Varargs must first be expanded by apply_type.
+abbrev pub regular : Vals → Bool
+regular empty = true
+regular (more (typ (vararg t)) empty) = true
+regular (more (typ (vararg t)) vs) = false
+regular (more (typ (varargs t n)) vs) = false
+regular (more (typ t) vs) = regular vs
+regular _ = false
+-- F101–F107 in the findings include both false positives and false
+-- negatives for nested binders, dependent bounds and unions involving
+-- a variable. Do not expose those decisions through the new queries.
+abbrev mutual
+  pub simple_part : Ty → Bool
+  simple_part (named n ps) = simple_values ps
+  simple_part (union a b) = not (open_ty [] (union a b)) && simple_part a && simple_part b
+  simple_part (type x) = simple_value x
+  simple_part (only x) = simple_value x
+  simple_part (vararg t) = simple_part t
+  simple_part (varargs t x) = simple_part t && simple_value x
+  simple_part (every v t) = false
+  simple_part _ = true
+
+  pub simple_value : Val → Bool
+  simple_value (typ t) = simple_part t
+  simple_value _ = true
+
+  pub simple_values : Vals → Bool
+  simple_values empty = true
+  simple_values (more x xs) = simple_value x && simple_values xs
+  simple_values _ = false
+
+abbrev pub simple_signature : Ty → Bool
+simple_signature (every (tvar r x lo hi) t) = is_bottom lo && not (open_ty [] hi) && simple_part hi && simple_part t
+simple_signature t = simple_part t
+
+
+abbrev pub closed_tuple : Ty → Bool
+closed_tuple (named k vs) = eqb k Tuple′ && regular vs && simple_values vs && not (open_ty [] (named k vs)) && safe_parameters vs
+closed_tuple _ = false
+
+-- At a known arity, the last Vararg can only have the remaining
+-- length. Expand it before asking for containment. No choice of a
+-- length variable is needed because the input tuples are closed.
+abbrev pub at_length : ℕ → Vals → Ty
+at_length n (more (typ (vararg t)) empty) = cond (is_bottom t && not (eqb n 0)) bottom (named Tuple′ (copies n (typ t)))
+at_length zero empty = named Tuple′ empty
+at_length (suc n) (more x vs) = elim (at_length n vs) [
+    named k ps ↦ named k (more x ps)
+  | _ ↦ bottom
+  ]
+at_length _ _ = bottom
+
+abbrev pub contained : Defs → Ty → Ty → Option Ty
+contained D bottom b = some bottom
+contained D a bottom = some bottom
+contained D a b = elim (is_below D a b) [
+    holds ↦ some a
+  | fails ↦ elim (is_below D b a) [
+      holds ↦ some b
+    | fails ↦ cond (dispatch_part D a || dispatch_part D b) (some bottom) none
+    | _ ↦ none
+    ]
+  | _ ↦ none
+  ]
+
+abbrev pub tuple_meet : Defs → Ty → Ty → Option Ty
+tuple_meet D (named k ps) (named n qs) =
+  let a = named k ps in let b = named n qs in
+  cond (closed_tuple a && closed_tuple b)
+    (cond (fixed_length ps) (contained D a (at_length (len (given ps)) qs))
+      (cond (fixed_length qs) (contained D (at_length (len (given qs)) ps) b)
+        (contained D a b))) none
+tuple_meet D _ _ = none
+
+abbrev pub meet_row : Ty → Ty → Do Val
+meet_row a b = do
+  D ← definitions
+  elim (tuple_meet D a b) [
+      some t ↦ give (typ t)
+    | none ↦ stop (gave_up (bytes "jl_type_intersection: unknown tuple overlap"))
   ]

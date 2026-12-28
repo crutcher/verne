@@ -107,4 +107,8 @@ end
 for x in (:(a + b * f(1, :c)), quote let y = 2; y end end)
     y = Prelude.copy_ast(x); x == y && x !== y || error("copy_ast"); global n += 1
 end
+for x in (:(@__MODULE__), :(Base.Cartesian.@nref 3 A i), :(Base.Cartesian.@nexprs 4 i -> y[i] = A[i+j]))
+    Prelude.expand_macro(x, Main, 1, 0, 1) == macroexpand(Main, x) || error("macro expansion")
+    global n += 1
+end
 println(n, " comparisons, all equal")

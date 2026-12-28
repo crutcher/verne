@@ -7,59 +7,25 @@ from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
-    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, every, exits, gap, more, named, number, only, quiet, read,
-    ref, returned, stops, struct, system, type, typ, uncaught, union, unsupported, write
+    Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, exits, gap, more, named, number, quiet, read,
+    ref, returned, stops, struct, system, typ, uncaught, union, unsupported, write
 from julia.Known use String
-from julia.Types use alike, field_types, given, isa_type, same_ty, same_val
+from julia.Types use alike, field_types, isa_type, same_ty, same_val
 from julia.Lists use all_of, join, len, nth, same
 from julia.Maps use get, same_ref
 from julia.Choice use ours
-from julia.Rows use Choice, Judge, Verdict, holds, nobody, unsettled
+from julia.Rivals use checked
+from julia.Rows use Judge, Verdict, holds
 from julia.Run use booted
 from julia.Step use move
 from julia.Meaning use view
 from julia.Driven use asked
 from julia.Host use Host, clean, refused, serve
-from many.%(name)sImage use calls, image, leavers, throws, without_method
+from many.%(name)sImage use calls, image, leavers, throws, without_method, exclusions
 %(lowerings)s
--- ---- The judge: ours. But where it finds no method, the image may only lack it. There is none if rc1 has said so, or if the image has one that is
--- younger than the world that was asked about, for it has all that match.
-
-abbrev same_all : List Ty → List Val → Bool
-same_all [] [] = true
-same_all (t ∷ ts) (typ u ∷ us) = same_ty t u && same_all ts us
-same_all _ _ = false
-
-abbrev among : List Ty → List Ty → Bool
-among ts [] = false
-among ts (named n us ∷ l) = same_all ts (given us) || among ts l
-among ts (_ ∷ l) = among ts l
-
--- something of a type that the program has made while it ran, or that type itself: all its methods are here
-abbrev is_made : Ty → Bool
-is_made (every v t) = is_made t
-is_made (named n ps) = leb (len image.defs.types) n
-is_made t = false
-
-abbrev made_here : List Ty → Bool
-made_here (type (typ t) ∷ ts) = is_made t
-made_here (only (typ t) ∷ ts) = is_made t
-made_here (t ∷ ts) = is_made t
-made_here [] = false
-
-abbrev found : Choice → Bool
-found nobody = false
-found (unsettled why) = false
-found c = true
 
 abbrev careful : Judge
-careful = record ours { choose = λ D w ts. elim (ours.choose D w ts) [
-    nobody ↦ cond (among ts without_method || made_here ts || leb (suc w) (len D.events) && found (ours.choose D (len D.events) ts)) nobody (unsettled MISSING)
-  | c ↦ c
-  ] }
-  where
-    MISSING : Text
-    MISSING = %(missing)s
+careful = checked image.defs without_method exclusions
 
 -- ---- The host: it takes what is written, has nothing to read, a clock that goes on by a second each time, and no other news. Files are in
 -- julia.Host: a clean folder in memory for each program.

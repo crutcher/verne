@@ -62,7 +62,7 @@ from the original table. Discard its cache when leaving that snapshot.
 | Calls 109–112 `method_or_nothing`, 248–260 `entered` | Absolute event number | Exact event. Only `adds` carries a method. Use its optional body, otherwise consult its generator. No separate body list. | Slots.lookup, Methods.method_eq, body_eq |
 | Fields 322–336 `method_at`, `method_field` | Method object reference, full events | First equal reference, even if removed. Return its original event number and method. Primary world is one plus that number. | Methods.method_at_eq |
 | Define 169–180, 269–274 `replaced`, `method_row` | Table, signature, judge and definitions, full events | Compute the suffix first. Keep all same-table equal signatures in order, testing `same_ty` then `equal_types`. A removal drops only the first matching number from the suffix result. | Methods.replaced_eq |
-| Matching 58–63, 71–109 `possible`, `all_calls` | Fresh function number, full events | All runtime additions in the default table still present and not ruled unrelated. Positions become worlds by adding one. The row requires the latest world and handles only a restricted query. | Methods.matches_eq |
+| Matching 58–63, 71–109 `possible`, `all_calls` | Callee type and declarations, full events | All additions in the default table still present and not ruled unrelated. Positions become worlds by adding one. The row requires the latest world and handles only a restricted query. | Methods.matches_eq |
 | Step 39–42, 197, 250, 285 `slot_name`, `static_name`, `does_statement`, `put_value`, `spot_of` | Slot, static or program counter within a body | Exact one-based position in slots, statics, code or lines. Zero and out-of-range give `none`. | Local.body_eq |
 
 ## Where the index stops

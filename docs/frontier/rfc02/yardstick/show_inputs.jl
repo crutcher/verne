@@ -3,8 +3,12 @@
 Base.invokelatest(Base.Core.eval(Base.Module(:Shown), quote
     function show_inputs(path)
         for s in split(read(path, String), "\n\x01\n"; keepempty = false)
+            # At a terminal the previous display is visible before the next
+            # prompt. A redirected file can otherwise let a child write first.
+            Base.flush(Base.stdout)
             try
                 value = include_string(Main, String(s), "REPL")
+                setglobal!(Base.MainInclude, :ans, value)
                 (value === nothing || endswith(rstrip(s), ';')) && continue
                 Base.invokelatest(show, IOContext(stdout, :limit => true, :module => Main), MIME("text/plain"), value)
                 Base.invokelatest(println)

@@ -203,3 +203,132 @@ none. Without the two examples that are right only with our script ([above](#the
 - **347 of the 442 stop at the names of a module,** which `Base` looks through to print a type. The older images were made before the exporter wrote these names down in order. How many of the 347 would be right with
   images made anew hasn't been measured.
 - These verdicts are the evaluator's. The tables above also have verdicts given by hand (`on purpose`, `wrapping`, `chance`), so 716 goes with the 705 of C24 and not with the 699 above.
+
+## Checking the original scripts
+
+The 716 above are **image matches**. Applying the direct comparison to
+that same definition and its archived rc1 results gives **707 right,
+441 stops, 14 differences and one unstable reference** out of 1,163.
+The evaluator reports for the first collection use definition digest
+`1b266524c246`. Repeating the 42 replacement runs on that definition
+gives 40 matches and two stops. Use all 53 refreshed reference pairs
+in `corrected-x86-64/rc1`, even for IDs without a replacement image.
+
+Nine agreements with the wrapper fail on the original file. C018, D0814
+and D0815 print different closure numbers. C142, C144 and C188 lose
+soft-scope warnings. D0308 retains a weak reference, U005 executes a
+bounds check, and D0109 prints an empty vector with element type Any.
+One stop, D0207, writes the prompt value before the child writes 1.
+The archived reference shows the opposite order. The current prompt
+driver flushes the display before each input.
+
+Of the previous five differences, D0203 prints a changing address.
+C095, U021 and U023 expose NaN bits. C177 agrees on the direct streams
+and status but fails the wrapped exception check. No comparison of the
+script's exception message is implied.
+
+The older hand-reviewed tables are historical records. The 705
+theorems in C24 concern runs from images. The reviewed table calls
+698 of these right, five wrapping differences and two deliberate
+differences. C177 was accepted by hand, giving 699. The change to
+the comparator does not change what the theorems state.
+
+## The joined rules on the same 1,163 inputs
+
+With Julia 1.14.0-rc1, use `-O1 --startup-file=no --threads=1 -C x86-64`.
+The definition digest is `394acadbd0ff`. Keep the original IDs and
+the one-million-move budget. C105 remains outside the 1,163. Rebuild
+the runners from the current `running.py`, including the new guard
+on missing methods. Run every input twice with the current prompt
+driver, each time in a clean directory.
+
+| Inputs | Right | Stopped during evaluation | Refused at export | Different | Unstable |
+|---|---:|---:|---:|---:|---:|
+| Saved images with new runners | 719 | 426 | 0 | 17 | 1 |
+| After 28 new export attempts | 731 | 416 | 13 | 3 | 0 |
+
+The first row uses 1,121 images from `corrected` and 42 replacements
+from `corrected-x86-64`. The second keeps 1,135 of those images and
+refreshes two groups. They are the 14 previous discrepancies, counting
+the changing address in D0203 and leaving out the old display-order
+problem D0207, and all 14 prompts reading `ans`, including `2ans`.
+Keep refusals even if the older image could run. Use
+`UNTIL_UNWRITTEN=1` on the prompt refresh. Four scripts with warnings
+or an exception were exported and run again without that cutoff.
+The direct and wrapped executions use the same input path.
+
+* C018, D0814 and D0815 regain their original closure numbers. C142,
+  C144 and C188 regain their warnings with the correct source path.
+  C177 now gets the same TypeError in both runs. The exporter's own
+  condition used to assert Bool before branching, which changed the
+  operation named in the exception.
+* D0331 and D0856 had stale prompt values. D0465 and D0833 even emitted
+  an error before stopping, violating the prefix check. These four and
+  D0765 now agree. Nine other prompts reading `ans` reach the export
+  step limit.
+* The exporter refuses C095 (NaN bits), D0109 (inference), D0203 (task
+  address) and U005 (bounds check) because discovery and native Julia
+  disagree. The changing address is counted only once.
+* The three differences remain visible. In D0308 the model retains
+  `WeakRef("another string")`. Julia has cleared it to `WeakRef(nothing)`.
+  This host supplies no collection event. In U021 and U023 Julia's
+  top-level `ceil_llvm` preserves the signalling NaN bits
+  `9218868437227405313`. The definition uses `9221120237041090560`.
+  See [decisions 3 and 6](../definition/DECISIONS.md).
+
+Of the 416 evaluation stops, 344 lack binding order, 21 lack evidence
+for a missing method, 12 ask for `jl_module_exports_p`, six need a
+complete inventory for reflection and 33 have other reasons.
+An old image can stop for missing data a new export would supply.
+This is a count with reuse, not a full re-export.
+
+## Checking omitted methods on the same 1,163 inputs
+
+Use Julia 1.14.0-rc1 with `-C x86-64`. Give each input its own fresh
+image and a million moves. Use `UNTIL_UNWRITTEN=1` during export.
+Compare each evaluation with both the wrapper and the two direct
+runs of the original input. The evaluator is unproved.
+
+| Images | Right | Stopped during evaluation | Refused at export | Different |
+|---|---:|---:|---:|---:|
+| Previous count with reuse | 731 | 416 | 13 | 3 |
+| New exports with the guard | 660 | 223 | 277 | 3 |
+
+The first export pass precompiled the exporter in a private Julia
+module. Reference processes never load it. The ordinary script driver
+then repeated every loss, every discrepancy and every export refusal
+below the step cap. These later results take precedence. Two scripts
+share a filename during export. Run D0383 and D0384 in series.
+The script driver must visit the prelude explicitly. Its parent has
+no binding in Main. Missing the existing constructor of `Prelude.Entry`
+can hide even the difference in D0308.
+
+Of the 731 previously right, 631 remain right. Every other one stops.
+
+* 89 calls involve a declaration added after export. The index lacks
+  a branch for the new callee or argument. 57 stop at `getproperty`
+  on a new type. Defining a type can reach this call before running
+  the method the example set out to test.
+* Seven more lack a branch. C076, D0558, D0844 and D0893 ask for
+  `cconvert(Int32, ::Bool)` where the index covers Int64. D0691 and
+  D0692 ask `isabstracttype` about the body of Rational. U012 uses a
+  union as a constructor. Its callee has no nominal key.
+* Three reach a leaf requiring exact arguments. A repeat with a
+  diagnostic at the refusal found no exact tuple for Generator
+  in D0626 or for NamedTuple in D0748 and D0981.
+* D0607 runs `mapreduce(x -> x^2, +, [1:3;])`. Its stop is the new
+  refusal to judge an unbounded tuple using two representatives.
+  See [the four counterexamples](../choosing/README.md).
+
+Of 416 previous stops, 29 finish correctly, 123 stop again and
+264 now fail at export. The new images also replace stale ones.
+For example, 15 of the 29 had lacked the order of bindings.
+All 13 previous export refusals remain refusals. The 277 refusals
+include 266 over the discovery limit, eight disagreements with
+native Julia, two changes to a program global and one unsupported
+JuliaSyntax object. No previous match was lost to the export limit.
+
+Of the 223 stops, 204 lack method evidence, two hit the tuple rule
+and 17 reach unsupported operations. The same three outputs differ
+as before. D0308 retains the string after collection. U021 and U023
+change the signalling NaN bits. No other completed program differs.

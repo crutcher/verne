@@ -17,6 +17,12 @@ last byte and move, for all 1,163 programs of the yardstick that have one, on th
 
 ## The commands
 
+The current definition needs [method evidence](../definition/README.md#checking-a-method-choice)
+in each image and a runner that checks it. Re-export old scripts with
+`programs` and `--keep`. With this definition `images` reports a runner
+that predates the guard as `not wrapped`. To repeat a historical run,
+pass its own definition and images together.
+
 From the root of the repository. `Y` is a folder with images and the checker's answers, such as the yardstick's `corrected/`. **These files aren't in the checkout,** so on a fresh one only the `programs` commands below work. They run your program in Julia too, so give them only what you trust.
 
 ```sh
@@ -52,14 +58,37 @@ the folder of images or beside it, and from the table, or from the `names.json` 
 number there, and those that aren't there. If one side has no names, it compares by number and says so.
 
 `--replace DIR` takes a second folder of images, whose programs replace those of the same number in the first. If a number has another name there, or no
-image in the first folder, nothing is run. So the yardstick's count of today is one command:
+image in the first folder, nothing is run. To compare the archived images with the earlier table, use
 
 ```sh
 bun $E/count.ts images $Y/images --replace $Y/../corrected-x86-64/images --against docs/frontier/rfc02/yardstick/table-repaired.tsv
 ```
 
-On 2026-12-27 it said: 716 right (two of them [only with our script](../last-answer)), 442 stops, 5 differs, 1 skipped. It ends with 1, for `run/type_error`: the image expects the wrong exception there, and the table has it as right by hand
-([the count](../yardstick/LOG.md#the-count-today)).
+On 2026-12-27 the image check alone gave 716 matches. Of these, 707 also pass the [direct comparison](../yardstick/LOG.md#checking-the-original-scripts).
+
+## Direct runs
+
+For whole scripts, `programs` runs the original twice. For `images`,
+put the two records in `rc1/ID.json` beside `images/` or `project/`,
+or give `--rc1 DIR`. An explicit directory replaces automatic lookup.
+Otherwise `--replace` also gives priority to that collection's direct
+records, even if only the reference was refreshed. Keep IDs aligned
+with the image collection. The driver checks names where available.
+
+Each direct file is a JSON array of two records from `yardstick.py rc1`.
+The process status and both byte streams must agree. For an uncaught
+exception the image checks the exception and the direct run must exit
+with status one. The comparison skips Julia's own LoadError diagnostic
+and stack trace. It retains warnings and output from hooks. For a stop
+both stream prefixes must fit the same run. A missing reference, a
+timeout or lossy old stderr cannot establish agreement. A stop or a
+failed image check still carries its reason in that case.
+
+A successful image check alone is useful for regression testing, including
+files of individual functions that have no standalone script reference.
+The image result is in the first field of the report in `answers/ID.json`.
+The count does not certify file contents, stream interleaving, or any
+other effect invisible to the two streams and the ending.
 
 ## What comes back
 
@@ -90,13 +119,14 @@ and the commit if it is in a checkout. Each count copies the definition and prin
 | `differs` | It ends or writes otherwise: a mistake of the definition, or something that is so on purpose (`../definition/DECISIONS.md`) |
 | `no answer` | The evaluator gave none: over `--limit`, or AnTT refuses the image. It says nothing about Julia |
 | `not wrapped` | `programs` only: the exporter made no image, and says why |
-| `wrapping`, `chance` | Whole scripts only: right as the exporter wrapped it, but the file itself writes something else in rc1, or something else each time |
+| `chance` | The direct runs disagree |
+| `not compared` | The image agrees but there are no usable independent runs |
 | `skipped` | Known to have no answer. Only `run/many_methods` (`C105` in the saved yardstick), where the checker gave up after 41 minutes with 34 GB. `--only C105` runs it all the same. It's known by its name, so without a `names.json` it isn't skipped |
 
 *Better* and *worse* go by this order: `right`, `stops`, `too long`, `differs`, `no answer`. Stopping honestly is better than a wrong answer.
 So a program that was wrong at its end and now stops at its start counts as better, and that's what the 12 above are. Look at the moves too.
 
-A table of the yardstick also has verdicts that somebody gave by hand: `on purpose`, and a `right` with a remark. The first goes with any answer, and the second with any as long as the moves are the same.
+The older yardstick tables group deliberate differences as `on purpose`. The driver treats them as unchanged when it gets an answer.
 
 The exit status is 0 if all is well, 1 if something is worse or has no answer, and 2 if nothing could be run, such as when the definition doesn't check.
 **Only what a program uses is checked,** not the proofs. For these there is `../definition/check.sh`.
@@ -165,7 +195,7 @@ bytes to streams 1 and 2. **It does not say** that Julia does the same. The imag
 It is one run, with fixed inputs. The judge of types stops where the image lacks a method. Of the end it says what a host sees, not the exception's
 fields; nor how the two streams interleave. It trusts AnTT, with its native numbers and strings.
 
-**Cost,** for all 705 programs that were `right` on that definition (40.6 million moves): all are theorems, 86 minutes of CPU, 18 minutes on 16 cores. The median
+**Cost,** for all 705 programs that matched their images on that definition (40.6 million moves): all are theorems, 86 minutes of CPU, 18 minutes on 16 cores. The median
 takes 3.3 s and 0.5 GB, the largest (D0441, 598 thousand moves) 99 s and 16 GB. A check is not cut in pieces, so memory grows with the moves.
 
 # Working on the evaluator itself

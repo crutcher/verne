@@ -92,7 +92,7 @@ docs/frontier/rfc02/unknown-base/arrays/float-sum/run.sh --mistakes
 docs/frontier/rfc02/unknown-base/arrays/float-sum/run.sh --native      # measures this machine, too
 ```
 
-3,635 declarations are admitted, without holes. `--mistakes` has AnTT refuse five: 1,022 in place of 1,023 for a full block; 2^54 in place of 2^53; an order that takes one number twice; that the two answers above are equal; and blocks of 1,025.
+3,641 declarations are admitted, without holes. `--mistakes` has AnTT refuse five: 1,022 in place of 1,023 for a full block; 2^54 in place of 2^53; an order that takes one number twice; that the two answers above are equal; and blocks of 1,025.
 
 | File | What it has |
 |---|---|

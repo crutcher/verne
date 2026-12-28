@@ -98,3 +98,25 @@ t087() = Base.Threads.threadid(), Base.Threads.nthreads()
 t088() = (v = Threads.Atomic{Int}(1); Threads.atomic_add!(v, 2); v[])
 t089() = task_local_storage(() -> task_local_storage(:k), :k, 5)
 t090() = (sv = Base.ScopedValues.ScopedValue(1); (sv[], Base.ScopedValues.with(() -> sv[], sv => 2), sv[]))
+
+# A swap stores before reporting an undefined old reference. Neither
+# exception may undo a store or lose the value that preceded the throw.
+mutable struct AtomicSlot
+    @atomic x::Any
+    AtomicSlot() = new()
+end
+function t091()
+    slot = AtomicSlot()
+    old = :untouched
+    failed = try
+        old = @atomicswap slot.x = :first
+        false
+    catch e
+        e isa UndefRefError
+    end
+    try
+        throw(@atomicswap slot.x = :second)
+    catch previous
+        (failed, old, previous, @atomic(slot.x))
+    end
+end
