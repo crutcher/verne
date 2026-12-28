@@ -1,6 +1,9 @@
 # The small prelude (#2065): Julia 1.14.0-rc1's own text, each block pinned to its lines by the `#@` line
 # above it. Checked by tools/typescript/src/prelude.ts --check; see ../README.md.
 
+#@ base/operators.jl:181-181
+isequal(x, y) = (x == y)::Bool # all `missing` cases are handled in missing.jl
+
 #@ base/operators.jl:323-323
 !=(x, y) = !(x == y)
 
