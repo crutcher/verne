@@ -37,7 +37,7 @@ k (if q then a else b)  =  if q then k a else k b
 `Lookup.certify` reads the operands at one place in a run. That it read the right ones isn't assumed: AnTT computes the move and what was read, and compares them.
 
 [unknown-inputs](../unknown-inputs) has the same aim by another road: its script writes a program and a proof for each function, which replays the definition piece by piece, and it handles loops, vectors and new objects.
-Here there is no proof for each function to write as long as the code has no loop; in [arrays](arrays) three loops are proved by hand.
+Here there is no proof for each function to write as long as the code has no loop; in [arrays](arrays) one induction serves the loops, and scripts write the rest.
 
 ## What is proved
 
@@ -85,7 +85,7 @@ So 8 of 10 with the first lemma, and 9 of 10 with both.
 
 ## Where it stops
 
-- **Loops** whose number of turns depends on the input. Each turn is a new question. [arrays](arrays) does the induction for three loops, by hand. The scripts in unknown-inputs write it.
+- **Loops** whose number of turns depends on the input. Each turn is a new question. [arrays](arrays) does the induction once, for loops of a few known kinds, and a script finds what is alive at the start of a turn. The scripts in unknown-inputs write it.
 - **What's in an array**, as input or as result. An ending holds a reference, and the theorems of this page don't follow it. Those in [arrays](arrays) do.
 - **Other primitives that decide inside.** The table covers the two families of division. A memory copy tests its length in the same way, by the code; that wasn't tried.
 - Each question can double the number of ends.
@@ -122,14 +122,14 @@ under `$WORK`, or where `mktemp` puts it; `--keep` leaves it there. `--warm` use
 | [Sign.antt](src/Sign.antt), [Negate.antt](src/Negate.antt) | the second and third example |
 | [Guard.antt](src/Guard.antt), [Table.antt](src/Table.antt), [Lookup.antt](src/Lookup.antt), [Divide.antt](src/Divide.antt) | the second lemma, the table of binary intrinsics, the operands at a place in a run, and `div(1, x)` without and with them |
 | [draw](draw) | the ten drawn functions, `div` and `rem`: the draw, their images, proofs and comparisons with Julia. [Scan.antt](draw/src/Scan.antt) finds the six places in `fldmod1` that were first chosen by hand |
-| [arrays](arrays) | vectors of unknown length: 20 array functions of `Base` drawn by lot, ten of them proved |
+| [arrays](arrays) | vectors of unknown length, in three draws by lot: 3 of 20 functions that the scripts had never seen, 10 of 20 that they were developed on, and 8 of 12 loops |
 | [image.jl](image.jl), [trials.jl](trials.jl), [prepare.sh](prepare.sh) | the images, the comparisons with Julia, and the start of both `run.sh` |
 | [first](first) | the experiment before this one: the same idea on a small machine of its own, for 15 programs that define methods while they run, with [its report](first/REPORT.md). It asks on which inputs two rules of Julia differ |
 
 ## Next
 
 1. **`digits`**, the one of the ten that is left: a loop and a new array of a length that depends on the input. [arrays](arrays) has both, but not yet together.
-2. **Loops without a hand.** What is missing is a script that finds the state that stays the same from turn to turn.
+2. **More loops.** [arrays](arrays) has a script that finds the state that stays the same from turn to turn, for loops that read one vector forwards. Its page says what comes next.
 3. **Can a debugger store a run as one example and a few changed cells?** `Whole.whole` gets a whole final state from two known ones and six changed places. Compare snapshots at the same stops of three runs, guess the edits, and check them on an open input. Start
    before the return, where the frame is still in use. Drop it if checking or storing the edits costs as much as running again from the last snapshot, or if the heap needs a new way to name objects for each program.
 4. **A search that also writes the proof.** For the drawn functions the places to split are found by `Scan`, but the answers and the steps between are written by hand. Then count on calls from all of `Base`:
