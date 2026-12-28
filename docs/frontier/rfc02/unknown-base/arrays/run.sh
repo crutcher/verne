@@ -4,7 +4,7 @@
 #
 #     arrays/run.sh [--warm] [--keep] [--mistakes]
 #
-# --warm uses AnTT's cache, --keep leaves the folder, --mistakes then makes five mistakes and has AnTT refuse each.
+# --warm uses AnTT's cache, --keep leaves the folder, --mistakes then makes six mistakes and has AnTT refuse each.
 set -euo pipefail
 keep=no mistakes=no mode=(--no-cache)
 for option do
@@ -63,8 +63,6 @@ for i in "${ids[@]}"; do
   if ! grep -q address "pr$i"; then normal src/Probes.antt "straight$i" > "st$i"; fi
 done
 bun "$arrays/seek.ts" "$dir/draw.tsv" build "${ids[@]}"
-normal src/ProbeLoop.antt all > loop.txt
-bun "$arrays/loops.ts"
 # The loops of the second draw, findmin, and the two that write. The file "meta" has a line for each loop that synth.jl could describe.
 steps() { nice -n 19 "$ANTT" nf -j 2 --step-limit 230000000 --memory-limit 3GiB --process-memory 4GiB "$@" 2>> "$dir/nf.log"; }
 mapfile -t folded < <(cut -f 1 meta)
@@ -84,10 +82,11 @@ for i in "${ids[@]}"; do
   grep -q 'pub correct :' "src/Case$i.antt"
   echo "Case$i  $(grep '^  answer =' "src/Case$i.antt")"
 done
-for f in "${folded[@]/#/Fold}" Sweep1 Sweep2 Zero Any1 Any2 Any3; do grep -q '^pub correct :' "src/$f.antt"; done
+for f in "${folded[@]/#/Fold}" Sweep1 Sweep2 Zero Callback; do grep -q '^pub correct :' "src/$f.antt"; done
+grep -q '^pub contains :' src/Predicates.antt
 echo "First draw: $(( ${#drawn[@]} + 2 )) of 20 proved: ${drawn[*]}, and with a loop 6 (zero) and 11 (findmin)."
 echo "Second draw, of loops: $(( ${#folded[@]} - 1 )) of 12 proved: ${folded[*]::${#folded[@]}-1}."
-echo "Outside the draws: seven more calls, fill!(A, x), and any(p, A) for three predicates."
+echo "Outside the draws: seven more calls, fill!(A, x), and any(p, A) for every p that answers in a fixed number of moves."
 if [[ $mistakes == no ]]; then exit; fi
 
 # mistake NAME FILE OLD NEW MODULE LEMMA: with NEW for OLD in FILE, AnTT has to refuse LEMMA of MODULE, because its two sides differ.
@@ -109,6 +108,9 @@ mistake 'argmax(A) takes the later one of two equal elements' Fold1 \
   'test a i u = ltb (lifted 64 (raw (a (u - 1)))) (lifted 64 (raw (a (i - 1))))' \
   'test a i u = cond (ltb (lifted 64 (raw (a (i - 1)))) (lifted 64 (raw (a (u - 1))))) false true' Fold1 finish
 mistake 'a loop leaves out its last element' Fold 'reduce update stop zero i u = update i u' 'reduce update stop zero i u = u' Fold walk
+mistake 'any(==(k), A) looks for the 3 that the image has' Predicates \
+  'contains k = correct (equals k) refl 85 (λ x. equal x (raw k)) (pure k)' \
+  'contains k = correct (equals k) refl 85 (λ x. equal x (raw k)) (pure 3)' Predicates contains
 # Here the ending alone still has a proof, so that it's the heap that AnTT refuses.
 cp "$arrays/Forget.antt" src/
 library
