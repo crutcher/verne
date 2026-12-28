@@ -207,6 +207,10 @@ belongs to.
   later call that `requires` the state's length (`union_all`, `scoped`, with `length g < 2 ^ 32`)
   is a goal the tactic can't close once `g` came back from such a call. Make the checks that need it
   first, or use a fresh store for each case that needs one.
+- **A `rattle_test`'s `size` doesn't lengthen one test's limit** (B98, B100): Rattle's runner
+  (`@rattle//bazel:run_tests.sh`) runs each `#[test]` in its own process and stops it after its
+  SECONDS argument, 60 by default, whatever Bazel's `size`. Give the target `args = ["120"]`, or split
+  a slow test: a corpus by `corpus::run_part` (#3230). `--test_arg=600` raises it for one run.
 - **A test compares a generated table's length with its `COUNT`, never a literal** (spills 023
   and 052): `assert!(ds.len() == 35)` broke when a builtin was added, first in eval's tests and then,
   after eval's fix, in types' (`types/src/tests.rt`). Read `types::builtins::COUNT` or `OPS`; eval's

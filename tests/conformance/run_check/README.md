@@ -68,10 +68,13 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Both evaluators** (#921, #1566): every program runs by the recursion and by the machine
   (`cli::interpret_deep(root, …)`), which must give the same text, byte for byte, before it is held
-  against Julia's; a difference prints both. `both_evaluators_agree_on_every_run_program`,
-  `_syntax_error`, `_report` and `_refusal` (checker `Roots`) hold the two to each other on every program
+  against Julia's; a difference prints both. `both_evaluators_agree_on_every_run_program_part_1`
+  to `_4`, `_syntax_error`, `_report` and `_refusal` (checker `Roots`) hold the two to each other on every program
   of `run`, `syntax_errors`, `reports` and `unsupported`, Julia aside, so a program known to differ from
-  Julia isn't let off; a test for each directory, each under the harness's 60 s for one test (#2988).
+  Julia isn't let off; a test for each directory, and `run` in parts (`corpus::run_part`, #3230), each
+  under the limit for one test. That limit is Rattle's runner's, not Bazel's: `run_tests.sh` stops a test
+  after its SECONDS argument, 60 unless the target's `args` give it (this one's: 120). `runs_as_julia`
+  is in two parts too.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
