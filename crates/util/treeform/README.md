@@ -41,11 +41,11 @@ The reader counts a line's `)`s from the next line's indentation and takes exact
 
 A head may hold spaces: nothing in this form needs it not to. JuliaSyntax writes a childless node and a leaf in parentheses alike (`(error)`), and both read as a `Node` with no children.
 
-**Where it differs from [`jtree.py`](../../../tools/python/jtree.py)**, which reads and writes the same form:
+**Where it differs from [`jtree.ts`](../../../tools/typescript/lib/jtree.ts)**, which reads and writes the same form:
 
-- The last line must end in a line break. `jtree.py` also takes a text without one, which would then write back other bytes.
-- A lone leaf reads as a tree, since `write` takes any tree. `jtree.py` asks for a `(`.
-- Whether leaves have kinds is the caller's to say. `jtree.py` can also require a kind on each leaf.
+- The last line must end in a line break. `jtree.ts` also takes a text without one, which would then write back other bytes.
+- A lone leaf reads as a tree, since `write` takes any tree. `jtree.ts` asks for a `(`.
+- Whether leaves have kinds is the caller's to say. `jtree.ts` can also require a kind on each leaf.
 
 ## Proofs
 
