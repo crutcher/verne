@@ -36,6 +36,8 @@ from Rattle.eval.specs.EvalIr use with_process
 from Rattle.eval.specs.Process use printed
 use Rattle.eval.specs.Builtins as bt
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Params as pm
+from Rattle.facts.specs.Lemmas.Bytes use same_bytes-same
 use Rattle.eval.specs.Construct as ctor
 from Rattle.ir.specs.Linear use l_unreachable, l_literal
 from Rattle.base.specs use unsupported
@@ -968,6 +970,50 @@ pub vapply-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res)
     → Each (NodeSim n f c rc) args
     → Simulates c rc (vcall (lw.cmp n) c core (bytes "apply_type") args) (λ s. rv.apply_vals (rv.values_r (rv.reval f) rc args s))
 vapply-sim n f c rc args each = vcall-by n f c rc core (bytes "apply_type") args rv.apply_vals (λ x s nv. RM.then-vals-stop x s _ nv) apply-step each
+
+-- `Core.TypeVar` or `Core.UnionAll` named `n` on `vs`, run on a process (#3012): `Params.where_op` on its
+-- definitions, as `eval_ir`'s `where_m`.
+abbrev pub where_p : List ℕ → List Value → Process → Outcome × Process
+where_p n vs p = ((pm.where_op n vs (Process.defs p)).0, pr.set_defs (pm.where_op n vs (Process.defs p)).1 p)
+
+-- A call of `Core.TypeVar` or `Core.UnionAll` on operands that read their values, walked to `called_by`.
+pub where-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (g : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine)
+    → lw.core_callable g ≡ true → lw.where_name g ≡ true
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core g ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs m (where_p g vs (Machine.process m))
+where-walks lin xs ys t g ops vs i m e ew is st =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (global core g ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global core g ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let cc : (callee_m (embed (renumber lin)) (global core g) ≡ pure g)
+      × (is_kwcall (global core g) ≡ false) × (is_apply_type (global core g) ≡ false) × (is_where_op (global core g) ≡ true) =
+    (refl, grind (e), grind (e), grind (ew)) in
+  elim (where_p g vs (Machine.process m)).0 as (λ o. (where_p g vs (Machine.process m)).0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m
+      ≡ elim o [
+          | ok v ↦ at (count xs + 2) (put_value (count xs + 1) v (with_process (where_p g vs (Machine.process m)).1 m))
+          | thrown y ↦ ended (finished (thrown y)) (with_process (where_p g vs (Machine.process m)).1 m)
+        ]) [
+    | ok v ↦ λ o. grind (found, args, o, cc.0, cc.1, cc.2, cc.3)
+    | thrown y ↦ λ o. grind (found, args, o, cc.0, cc.1, cc.2, cc.3)
+  ] refl
+
+-- That call, simulated: `where_vals`' flow and state.
+pub where-step : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (g : List ℕ) (ops : List LOperand) (vs : List Value)
+    (m : Machine) (s : rv.RState) → lw.core_callable g ≡ true → lw.where_name g ≡ true
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global core g ∷ ops)) ∷ ys) → ordered lin ≡ true
+    → AllStable lin ops vs (count xs + 1 - 1) m → Agree m s → count xs < length (Frame.values (Machine.frame m))
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.where_vals g (rv.value vs, s)).0 (rv.where_vals g (rv.value vs, s)).1
+where-step lin lp xs ys t g ops vs m s e ew is h st agree room =
+  proc-sim lin lp xs ys t (l_call (l_global core g ∷ ops)) (where_p g vs) m s is h agree room
+    (where-walks lin xs ys t g ops vs (count xs + 1 - 1) m e ew is st)
+
+-- A call of `Core.TypeVar` or `Core.UnionAll` on the arguments (#3012): its code does what `where_vals` of
+-- `values_r` does.
+pub vwhere-sim : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (g : List ℕ) (args : List Res)
+    → lw.core_callable g ≡ true → lw.where_name g ≡ true → Each (NodeSim n f c rc) args
+    → Simulates c rc (vcall (lw.cmp n) c core g args) (λ s. rv.where_vals g (rv.values_r (rv.reval f) rc args s))
+vwhere-sim n f c rc g args e ew each = vcall-by n f c rc core g args (rv.where_vals g) (λ x s nv. RM.then-vals-stop x s _ nv)
+  (λ lin lp xs ys t ops vs m s is h st agree room. where-step lin lp xs ys t g ops vs m s e ew is h st agree room) each
 
 -- ---- Calls of a value: a global of Main's (#656), or a local's (#745)
 
@@ -5484,13 +5530,21 @@ read-any n c rc o callee args reads il ih sup =
   ] refl
 
 -- A callable global of Core's name at top level, its intrinsic's path or itself (#1648), is callable: the path
--- starts `C`, neither `kwcall` nor `apply_type`.
-pub core-callee-callable : (g : List ℕ) → lw.core_callable g ≡ true → same g (bytes "_apply_iterate") ≡ false
+-- starts `C`, neither `kwcall` nor `apply_type`, and the name is neither `TypeVar` nor `UnionAll`.
+pub core-callee-callable : (g : List ℕ) → lw.core_callable g ≡ true → lw.where_name g ≡ false → same g (bytes "_apply_iterate") ≡ false
     → same g (bytes "declare_global") ≡ false → Callable core (lw.core_callee true g)
-core-callee-callable g e ea ed =
+core-callee-callable g e ew ea ed =
   elim (is_intrinsic g) as (λ q. is_intrinsic g ≡ q → Callable core (lw.core_callee true g)) [
     | true ↦ λ i. grind (i)
-    | false ↦ λ i. grind (i, e, ea, ed)
+    | false ↦ λ i. grind (i, e, ew, ea, ed)
+  ] refl
+
+-- `TypeVar` and `UnionAll` (#3012) are no intrinsic's, so at top level their callee is the name itself.
+pub where-callee : (g : List ℕ) → lw.where_name g ≡ true → lw.core_callee true g ≡ g
+where-callee g ew =
+  elim (same g (bytes "TypeVar")) as (λ q. same g (bytes "TypeVar") ≡ q → lw.core_callee true g ≡ g) [
+    | true ↦ λ et. grind (same_bytes-same g (bytes "TypeVar") et)
+    | false ↦ λ et. grind (same_bytes-same g (bytes "UnionAll") (grind (ew, et)))
   ] refl
 
 -- `Core.g(args…)` (#1235): a builtin's call on the values, when `g` is callable, at top level an intrinsic by
@@ -5514,11 +5568,19 @@ core-call-any n c rc g args il ih sup0 =
       elim (lw.core_callable g) as (λ q. lw.core_callable g ≡ q → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r (rv.reval n) rc g args)) [
         | false ↦ λ e. unsup-eq c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r (rv.reval n) rc g args) (λ b. grind (en0, ea, e)) (λ s. grind (e))
         | true ↦ λ e.
-            sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core (lw.core_callee true g) args)
-              (rv.core_call_r (rv.reval n) rc g args) (λ s. rv.call_vals (lw.core_callee true g) (rv.values_r (rv.reval n) rc args s))
-              (λ b. grind (en0, ea, e, il.1)) (λ s. grind (e))
-              (vcall-sim n n c rc core (lw.core_callee true g) args (core-callee-callable g e ea ed) (λ os. refl)
-                (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
+          elim (lw.where_name g) as (λ q. lw.where_name g ≡ q → Simulates c rc (lw.core_call (lw.cmp n) c g args) (rv.core_call_r (rv.reval n) rc g args)) [
+            | true ↦ λ ew.
+              sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core g args)
+                (rv.core_call_r (rv.reval n) rc g args) (λ s. rv.where_vals g (rv.values_r (rv.reval n) rc args s))
+                (λ b. grind (en0, ea, e, il.1, where-callee g ew)) (λ s. grind (e, ew))
+                (vwhere-sim n n c rc g args e ew (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
+            | false ↦ λ ew.
+              sim-eq c rc (lw.core_call (lw.cmp n) c g args) (vcall (lw.cmp n) c core (lw.core_callee true g) args)
+                (rv.core_call_r (rv.reval n) rc g args) (λ s. rv.call_vals (lw.core_callee true g) (rv.values_r (rv.reval n) rc args s))
+                (λ b. grind (en0, ea, e, il.1)) (λ s. grind (e, ew))
+                (vcall-sim n n c rc core (lw.core_callee true g) args (core-callee-callable g e ew ea ed) (λ os. refl)
+                  (each-map (Supp n c) (NodeSim n n c rc) (λ r p. ih c rc r il p) args sup))
+          ] refl
       ] refl
     ] refl
     ] refl
