@@ -20,6 +20,7 @@ from std.Option use Option, some, none
 from Rattle.lower.specs.Scopes use
     Res, r_app, slot, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
     global, r_where, self_fn, r_types, r_bad, val_ssa, type_ssa
+from Rattle.lower.specs.Lower use caps_held
 from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all, is_anon
 from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use is_kwd_mark
@@ -30,25 +31,28 @@ abbrev pub outer_of : Option (List ℕ) → List ℕ → List ℕ
 outer_of (some x) self = x
 outer_of none self = self
 
--- Where each closure of a tree starts and its own name, in naming order, `o` the enclosing function's name if
--- any. A keyword body's closure starts where its function's does (#1851), so the name tells them apart. A
--- local keyword sorter, a closure with no name (`Scopes.antt`'s `sorter_case`), takes none.
-abbrev pub site_ats : Option (List ℕ) → Res → List (ℕ × List ℕ)
-site_ats o (r_closure self at ns ts cs body) = cond (eqb (length self) 0) (site_ats o body)
-  ((at, self) ∷ site_ats (some (outer_of o self)) body)
--- A local function's later method (#1732) takes no name of its own; its body's closures do.
-site_ats o (r_more self a at ns ts cs body) = site_ats (some (outer_of o self)) body
-site_ats o (r_method f at ns ts body) = site_ats (some f) body
-site_ats o (r_app f a) = site_ats o f ++ site_ats o a
-site_ats o (set_slot k v) = site_ats o v
-site_ats o (set_global x v) = site_ats o v
-site_ats o (block ids body) = site_ats o body
-site_ats o (init k v body) = site_ats o v ++ site_ats o body
-site_ats o (loop l it body) = site_ats o it ++ site_ats o body
-site_ats o (r_seq x y) = site_ats o x ++ site_ats o y
-site_ats o (r_ssa_let x v body) = site_ats o v ++ site_ats o body
-site_ats o (r_destructure pt v) = site_ats o pt ++ site_ats o v
-site_ats o other = []
+-- The sites in naming order. Sorters take no name. With captures_only,
+-- collect sites that need unsupported fields. A first method can hold
+-- its keyword body (#1851). A later one cannot add fields, so block both
+-- the first site and the later site's keyword body and sorter (#3347).
+abbrev pub site_ats : Bool → Res → List (ℕ × List ℕ)
+site_ats captures_only (r_closure self at ns ts cs body) =
+  let rest = site_ats captures_only body in
+  cond (cond captures_only (caps_held cs) (eqb (length self) 0)) rest ((at, self) ∷ rest)
+site_ats captures_only (r_more self a at ns ts cs body) =
+  let rest = site_ats captures_only body in
+  cond (captures_only && not (eqb (length cs) 0)) ((a, self) ∷ (at, self) ∷ rest) rest
+site_ats captures_only (r_method f at ns ts body) = site_ats captures_only body
+site_ats captures_only (r_app f a) = site_ats captures_only f ++ site_ats captures_only a
+site_ats captures_only (set_slot k v) = site_ats captures_only v
+site_ats captures_only (set_global x v) = site_ats captures_only v
+site_ats captures_only (block ids body) = site_ats captures_only body
+site_ats captures_only (init k v body) = site_ats captures_only v ++ site_ats captures_only body
+site_ats captures_only (loop l it body) = site_ats captures_only it ++ site_ats captures_only body
+site_ats captures_only (r_seq x y) = site_ats captures_only x ++ site_ats captures_only y
+site_ats captures_only (r_ssa_let x v body) = site_ats captures_only v ++ site_ats captures_only body
+site_ats captures_only (r_destructure pt v) = site_ats captures_only pt ++ site_ats captures_only v
+site_ats captures_only other = []
 
 -- Each local function's later method (#1732, #3347): its own start, its name and its first definition's start.
 abbrev pub more_ats : Res → List (ℕ × List ℕ × ℕ)
@@ -121,22 +125,30 @@ kw_typed ps xs at t = elim (self_fn t) [
   | none ↦ t
 ]
 
--- A tree with each closure's type name.
-abbrev pub renamed : List (ℕ × List ℕ) → List (List ℕ) → Res → Res
-renamed ps xs (r_closure self at ns ts cs body) = r_closure (name_at ps xs at self) at ns (map (kw_typed ps xs at) ts) cs (renamed ps xs body)
+abbrev pub captures_at : ℕ → List (ℕ × List ℕ) → Bool
+captures_at at [] = false
+captures_at at (a ∷ rest) = eqb a.0 at || captures_at at rest
+
+-- All methods share one layout (#3385). If a method needs unsupported
+-- fields, refuse the group at the definition sites. An uncalled enclosing
+-- function can still be defined.
+abbrev pub renamed : List (ℕ × List ℕ) → List (ℕ × List ℕ) → List (List ℕ) → Res → Res
+renamed blocked ps xs (r_closure self at ns ts cs body) =
+  cond (captures_at at blocked) r_bad (r_closure (name_at ps xs at self) at ns (map (kw_typed ps xs at) ts) cs (renamed blocked ps xs body))
 -- A local function's later method: the name of its first definition's closure, which starts at `a`.
-renamed ps xs (r_more self a at ns ts cs body) = r_more (name_at ps xs a self) a at ns ts cs (renamed ps xs body)
-renamed ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed ps xs body)
-renamed ps xs (r_app f a) = r_app (renamed ps xs f) (renamed ps xs a)
-renamed ps xs (set_slot k v) = set_slot k (renamed ps xs v)
-renamed ps xs (set_global x v) = set_global x (renamed ps xs v)
-renamed ps xs (block ids body) = block ids (renamed ps xs body)
-renamed ps xs (init k v body) = init k (renamed ps xs v) (renamed ps xs body)
-renamed ps xs (loop l it body) = loop l (renamed ps xs it) (renamed ps xs body)
-renamed ps xs (r_seq x y) = r_seq (renamed ps xs x) (renamed ps xs y)
-renamed ps xs (r_ssa_let x v body) = r_ssa_let x (renamed ps xs v) (renamed ps xs body)
-renamed ps xs (r_destructure pt v) = r_destructure (renamed ps xs pt) (renamed ps xs v)
-renamed ps xs other = other
+renamed blocked ps xs (r_more self a at ns ts cs body) =
+  cond (captures_at a blocked) r_bad (r_more (name_at ps xs a self) a at ns ts cs (renamed blocked ps xs body))
+renamed blocked ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed blocked ps xs body)
+renamed blocked ps xs (r_app f a) = r_app (renamed blocked ps xs f) (renamed blocked ps xs a)
+renamed blocked ps xs (set_slot k v) = set_slot k (renamed blocked ps xs v)
+renamed blocked ps xs (set_global x v) = set_global x (renamed blocked ps xs v)
+renamed blocked ps xs (block ids body) = block ids (renamed blocked ps xs body)
+renamed blocked ps xs (init k v body) = init k (renamed blocked ps xs v) (renamed blocked ps xs body)
+renamed blocked ps xs (loop l it body) = loop l (renamed blocked ps xs it) (renamed blocked ps xs body)
+renamed blocked ps xs (r_seq x y) = r_seq (renamed blocked ps xs x) (renamed blocked ps xs y)
+renamed blocked ps xs (r_ssa_let x v body) = r_ssa_let x (renamed blocked ps xs v) (renamed blocked ps xs body)
+renamed blocked ps xs (r_destructure pt v) = r_destructure (renamed blocked ps xs pt) (renamed blocked ps xs v)
+renamed blocked ps xs other = other
 
 -- ---- Keyword bodies' names (#1851, docs/design/keywords.md)
 --
@@ -281,7 +293,7 @@ named others g r0 =
   let km = name_all others (map kw_naming ms) g in
   let r1 = kw_renamed ms km.0 r in
   let nm = name_all others (site_names none r1) km.1 in
-  let al = aliased (site_ats none r1) nm.0 (more_ats r1) in
-  let r2 = renamed al.0 al.1 r1 in
+  let al = aliased (site_ats false r1) nm.0 (more_ats r1) in
+  let r2 = renamed (site_ats true r1) al.0 al.1 r1 in
   -- With closures, their types declared first (`r_types`).
-  (cond (eqb (length (site_ats none r1)) 0) r2 (r_types r2), nm.1)
+  (cond (eqb (length (site_ats false r1)) 0) r2 (r_types r2), nm.1)

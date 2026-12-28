@@ -744,6 +744,13 @@ value. For a typed binding, `typed_target` finds the same slot inside the conver
 Only the first method assigns it and converts the value. A method on a function argument
 or a named definition on an explicit global inside a local block is refused.
 
+A local function has one type across all its methods (#3385). Before lowering moves
+method definitions out of their enclosing function, collect the first site of every
+function with an unsupported capture in any method. The first method may hold its keyword
+body (#1851). Later methods cannot add fields. Refuse the affected definitions even when
+the method with a capture is on an untaken path. This leaves unrelated functions
+and the definition of the enclosing function usable.
+
 Lowering (`Lower.antt`'s closures section): a closure that uses no capture is a struct of its own under
 `Core.Function` (`closure_type`), a method on it defined with no name, its signature's first type the
 struct (`closure_method`), and a new instance where it stands (`closure_node`). Inside a method or
