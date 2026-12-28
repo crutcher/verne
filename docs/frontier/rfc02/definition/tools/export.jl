@@ -734,19 +734,20 @@ shown(@nospecialize(x)) = replace(repr(x), '\n' => ' ')
 const DEFINERS = (:jl_eval_thunk, :jl_method_def, :define_method, :declare_const, :declare_global)
 
 "Runs a program on the toy and in rc1, and looks whether all that it needs can be written."
-function try_out!(p::Program)
+function try_out!(p::Program, start = starting_state())
     says((threw, x)) = string(threw ? "throws " : "answers ", shown(x))
     p.why = try
         ran(which(p.f, Tuple{map(Core.Typeof, p.given())...}))      # first, since a run may change the literals in its code
-        ended, wrote = toy!(p)
+        check_start(start)
+        ended, wrote = checked_run(toy!, p, start)
         p.defines = any(((_, w),) -> (w isa Symbol ? w : nameof(w)) in DEFINERS, p.trace.lent)
         ended[2] isa K.Unwritten && ((p.stops_at, p.defines, ended) = (ended[2].name, true, (false, nothing)))     # `defines`: it runs once
-        p.ended, p.wrote = p.defines ? (ended, wrote) : natively(p)       # `alone` asks rc1 about the others
+        p.ended, p.wrote = p.defines ? (ended, wrote) : checked_run(natively, p, start)
         foreach(ran, p.trace.methods)
         for (m, n) in union(p.trace.read, p.trace.asked)
             has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
         end
-        # The toy only finds out what a program needs. If it ends otherwise than rc1, rc1's end still counts, and the program stays
+        # If the toy ends otherwise than rc1, one of them may have seen what the other left behind: `batch` asks another rc1
         p.note = p.stops_at != "" ? string("the toy stopped at ", p.stops_at) : !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
         ""
     catch e
@@ -756,8 +757,8 @@ function try_out!(p::Program)
 end
 
 """
-How each program that defines something ends in an rc1 of its own, where nobody has defined it yet: by its name, what `ending` says, and what it
-wrote to the two streams.
+How each program ends in another rc1, where the toy hasn't run: by its name, what `ending` says, and what it wrote to the two streams. Asked for those
+that define something, since nobody has defined it there yet, and for those that the toy and rc1 end differently here.
 """
 function alone(file)
     # run_alone uses plain file descriptors. Its report can exceed the space
@@ -811,14 +812,14 @@ function leaves!(p::Program)
     end
 end
 
-function try_leaving!(p::Program, file)
+function try_leaving!(p::Program, file, start)
     p.why = try
         ran(which(p.f, Tuple{}))
-        leaves!(p)       # to see what it needs
+        checked_run(leaves!, p, start)       # to see what it needs
         # only the program's own: `Base`'s hooks count in a table each time how often it was changed
         looked_at = [(m, n) for (m, n) in names_in([p]) if of_programs(m) && has_value(m, n) && writable(at_first(getglobal, m, n))]
         before = snapshot(looked_at)
-        ended, wrote = leaves!(p)
+        ended, wrote = checked_run(leaves!, p, start)
         status, p.wrote = leaves_natively(p, file)
         p.ended = false, K.Left(status)
         foreach(ran, p.trace.methods)
@@ -847,10 +848,12 @@ function snapshot(names)
     places, todo = IdDict{Any,Int}(), Any[]
     function noted(@nospecialize(x))
         (x isa Union{Type,TypeVar,Symbol,Module,GlobalRef,Core.TypeName,Core.TypeofVararg,String} || isprimitivetype(typeof(x))) && return x
-        x isa Core.SimpleVector && return Any[noted(y) for y in x]
-        x isa GenericMemoryRef && return Any[noted(x.mem), Core.memoryrefoffset(x)]
-        ismutable(x) && return get!(() -> (push!(todo, x); length(todo)), places, x)
-        Any[isdefined(x, i) ? noted(getfield(x, i)) : K.UNSET for i in 1:nfields(x)]
+        x isa Core.SimpleVector && return Any[typeof(x), Any[noted(y) for y in x]]
+        x isa GenericMemoryRef && return Any[typeof(x), noted(x.mem), Core.memoryrefoffset(x)]
+        # A link is distinct from an integer. Keep the object for identity
+        # comparison by === and freeze its cells once in the traversal below.
+        ismutable(x) && return (get!(() -> (push!(todo, x); length(todo)), places, x), x)
+        Any[typeof(x), Any[isdefined(x, i) ? noted(getfield(x, i)) : K.UNSET for i in 1:nfields(x)]]
     end
     all = Any[noted(at_first(getglobal, m, n)) for (m, n) in names]
     n = 0
@@ -879,11 +882,12 @@ function script_inputs(serialization, path)
     end
 end
 
-# A script runs just once. The image is written afterwards, so a mutable object
-# the script changed would otherwise be written with its final contents.
+# The image is written after discovery. Watch the program's writable
+# globals from the start. A script with setup also brings in packages.
 function setup_roots()
     roots = NAMES()
-    todo = Module[Main; OWN_MODULES; Base.loaded_modules_array()]
+    todo = Module[Main; OWN_MODULES]
+    isempty(SETUP) || append!(todo, Base.loaded_modules_array())
     seen = Base.IdSet{Module}((Core, Base, @__MODULE__(), K.P))
     while !isempty(todo)
         m = pop!(todo)
@@ -893,10 +897,31 @@ function setup_roots()
             isdefinedglobal(m, n) || continue
             x = getglobal(m, n)
             x isa Module && parentmodule(x) === m && push!(todo, x)
-            x isa Union{Module,Symbol,Type,String} || isbits(x) || !writable(x) || push!(roots, (m, n))
+            isconst(m, n) && (x isa Union{Module,Symbol,Type,String} || isbits(x)) && continue
+            writable(x) && push!(roots, (m, n))
         end
     end
     collect(roots)
+end
+
+# Check before replay, even if discovery stopped. Skipping just the
+# offender in a batch could leave its neighbours with a different start.
+function starting_state()
+    roots = setup_roots()
+    (roots, snapshot(roots))
+end
+function check_start((roots, before), during = "")
+    same(before, snapshot(roots)) && return
+    # A setup script has only one entry and already reports exclusions.
+    isempty(SETUP) || no_place("a script if it changes a global from setup")
+    error("a program global changed during export", during, ", refusing the entire image")
+end
+function checked_run(run, p, start)
+    try
+        run(p)
+    finally
+        check_start(start, p.f isa Function ? string(", when ", nameof(p.f), " ran") : "")
+    end
 end
 
 "The names the code mentions or asks for. A script with setup brings just its entry point and what it reaches."
@@ -922,7 +947,7 @@ end
 Runs the programs until a whole round brings up nothing new and leaves every global as it was. Then each run finds the globals as the image will say,
 whatever ran before it. The first rounds may differ, since `Base` makes some things only when they are first asked for.
 """
-function settle!(programs)
+function settle!(programs, start = starting_state())
     steady = false
     while !steady
         steady = true
@@ -931,11 +956,11 @@ function settle!(programs)
             !(at_first(isconst, m, n) && (x isa Union{Type,Module,Symbol,String} || isbits(x)))]
         before = snapshot(changing)
         for p in kept
-            extent_before, ended, wrote = extent(p.trace), p.ended, p.wrote
-            try_out!(p)
+            extent_before, ended, wrote, note = extent(p.trace), p.ended, p.wrote, p.note
+            try_out!(p, start)
             now = snapshot(changing)
             if p.why == ""
-                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : same(before, now) ? "" : "it changes a global"
+                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : !same(before, now) ? "it changes a global" : p.note != note ? "not judged: " * p.note : ""
             end
             steady &= p.why == "" && extent(p.trace) == extent_before
             before = now
@@ -1303,11 +1328,14 @@ function one(program, call, name)
     p = Program(Core.eval(Main, x.args[1]), () -> Any[Core.eval(Main, a) for a in x.args[2:end]])
     begin_the_world()
     begin_with_the_known()
-    try_out!(p)
-    settle!([p])
+    start = starting_state()
+    try_out!(p, start)
+    p.note == "" || p.stops_at != "" || error("not judged: ", p.note)
+    settle!([p], start)
     p.why == "" || error(p.why)
 
     callee, arguments = val(p.f), Any[val(a) for a in p.given()]
+    check_start(start)
     g = gather([p], [callee, arguments])
     threw, answer = p.ended
     write_file(joinpath(HERE, "..", "src", name * ".antt"), g, function (io)
@@ -1335,29 +1363,30 @@ function batch(file, outdir)
     filter!(writable, Base.atexit_hooks)       # without the one that ends the profiler's own task
     begin_the_world()
     begin_with_the_known()
-    roots = isempty(SETUP) ? Tuple{Module,Symbol}[] : setup_roots()
-    before = snapshot(roots)
+    start = starting_state()
     foreach(programs) do p
-        try_out!(p)
-        p.why == "" && !same(before, snapshot(roots)) && (p.why = "it changes a global from setup")
+        try_out!(p, start)
         p.why == "" && !p.ended[1] && !comparable(p.ended[2]) && (p.why = string("it answers an object, ", shown(p.ended[2])))
         p.why == "" && is_new(p.ended[1] || !(p.ended[2] isa Type) ? typeof(p.ended[2]) : p.ended[2]) && (p.why = "it ends with something of a type that it made")
     end
-    if any(p -> p.defines, programs)
+    doubtful(p) = !p.defines && p.why == "" && p.note != ""
+    if any(p -> p.defines || doubtful(p), programs)
         endings = alone(file)
         for p in programs
             said, wrote = get(endings, string(nameof(p.f)), ("doesn't end", (UInt8[], UInt8[])))
             # Where the toy stopped early, there is no end to compare. But what it wrote until then has to be how rc1 begins
             agrees = p.stops_at == "" ? said == ending(p.ended, p.wrote) : all(map(startswith_bytes, wrote, p.wrote))
+            # the toy may be the one that's wrong. Then rc1's end counts, and the row keeps the note
+            doubtful(p) && !agrees && (p.why = string("not judged: ", p.note, ", and another rc1 ", said))
             p.defines && p.why == "" && !agrees && begin
                 note = string("the toy ", p.stops_at == "" ? ending(p.ended, p.wrote) : string("writes ", map(String ∘ copy, p.wrote), " and stops at ", p.stops_at), ", and rc1 ", said)
                 haskey(ENV, "JUDGE_ANYWAY") ? (p.note = note) : (p.why = "not judged: " * note)      # for a caller that has rc1's own answer
             end
         end
     end
-    settle!(programs)
+    settle!(programs, start)
     leaving = [Program(f) for f in tests(r"^x\d+$")]
-    foreach(p -> try_leaving!(p, file), leaving)
+    foreach(p -> try_leaving!(p, file, start), leaving)
     append!(programs, leaving)
 
     kept, skipped = filter(p -> p.why == "", programs), filter(p -> p.why != "", programs)

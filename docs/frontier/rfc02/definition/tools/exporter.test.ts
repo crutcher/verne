@@ -49,3 +49,30 @@ test("binders: types that are alike keep the variables that they bind", () => {
   expect(means("C")).toBe(`(union Nothing ${a})`);
   expect(means("D")).toBe(`(union Nothing ${b})`);
 });
+
+test("start: a program that changes a global ends the export", () => {
+  for (const name of ["state", "edge", "lamp"]) {
+    const { code, err, image } = batch(at(name));
+    expect([name, code, image]).toEqual([name, 1, undefined]);
+    expect(err).toContain(`a program global changed during export, when ${name === "lamp" ? "t002" : "t001"} ran`);
+  }
+  const call = julia(exporter, join(programs, "lamp.jl"), "t002()", "LampImage");
+  expect(call.err).toContain("a program global changed during export");
+  expect(existsSync(join(work, "definition/src/LampImage.antt"))).toBe(false);
+  expect(row(batch(at("cycle")).image, "t001")).toContain("bits Bool 1, [], [])");
+  expect(julia(at("snapshot"), exporter)).toEqual({ code: 0, out: "", err: "" });
+});
+
+test("start: where the exporter's interpreter and Julia differ, a second Julia decides", () => {
+  // Julia's compiled code is wrong, here and there alike. Its answer counts, and the row says both
+  const branch = row(batch(at("branch")).image, "t001");
+  expect(branch).toContain("bits Bool 1, [], [])");
+  expect(branch).toContain("; the toy answers false, and rc1 answers true");
+  // The second run saw what the first one left inside a function's code
+  const hidden = batch(at("hidden")).image;
+  expect(row(hidden, "t001")).toBeUndefined();
+  expect(hidden).toContain("--     t001: not judged: the toy answers 1, and rc1 answers 2, and another rc1 answers 1");
+  const call = julia(exporter, at("hidden"), "t001()", "HiddenImage");
+  expect(call.err).toContain("not judged: the toy answers 1, and rc1 answers 2");
+  expect(existsSync(join(work, "definition/src/HiddenImage.antt"))).toBe(false);
+});

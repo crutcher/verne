@@ -33,9 +33,8 @@ same(x, y) = false
 t002() = same(Vector{Tuple{T} where T<:Real}(undef, 0), Vector{Tuple{Real}}(undef, 0))
 t003() = (Vector{Array{T,N} where {N,T}} === Vector{Array}, Tuple{Vararg{Array{T,N} where {N,T}}} === Tuple{Vararg{Array}}, Vector{Array{T,N} where {T,N}} === Vector{Array})
 mutable struct Hold{T}; n::Int; end
-seen(::Type{T}) where T = get!(() -> Ref(0), TAB, T)
-const TAB = IdDict{Any,Any}()
-t004() = (a = seen(Vector{Tuple{T} where T<:Real}); b = seen(Vector{Tuple{Real}}); a === b)
+seen(tab, ::Type{T}) where T = get!(() -> Ref(0), tab, T)
+t004() = (tab = IdDict{Any,Any}(); a = seen(tab, Vector{Tuple{T} where T<:Real}); b = seen(tab, Vector{Tuple{Real}}); a === b)
 # a tuple with a field that has no value
 own(::Type{T}) where T = NTuple{2,T}
 t005() = err(() -> own(Union{}))
