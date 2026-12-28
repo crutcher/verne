@@ -1031,7 +1031,7 @@ function settle!(programs, start = starting_state())
             try_out!(p, start)
             now = snapshot(changing)
             if p.why == ""
-                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : !same(before, now) ? "it changes a global" : p.note != note ? "not judged: " * p.note : ""
+                p.why = !same_end(ended, p.ended) || wrote != p.wrote ? "it ends otherwise after the other programs" : !same(before, now) ? "it changes a global" : p.note != note ? string("not judged: ", p.note == "" ? "in its first run, " * note : p.note) : ""
             end
             steady &= p.why == "" && extent(p.trace) == extent_before
             before = now
@@ -1497,6 +1497,7 @@ function batch(file, outdir, mode = "")
     elseif any(p -> p.defines || doubtful(p), programs)
         endings = alone(file)
         for p in programs
+            p.why == "" || continue         # it's left out already, and may have written nothing at all
             said, wrote = get(endings, string(nameof(p.f)), ("doesn't end", (UInt8[], UInt8[])))
             # Where the toy stopped early, there is no end to compare. But what it wrote until then has to be how rc1 begins
             agrees = p.stops_at == "" ? said == ending(p.ended, p.wrote) : all(map(startswith_bytes, wrote, p.wrote))
