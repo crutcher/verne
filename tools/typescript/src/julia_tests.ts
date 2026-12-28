@@ -41,7 +41,7 @@
  *                                                                  refused ones, ranked by how many programs they
  *                                                                  free and how much of the graph is downstream
  *                                                                  (build/julia_tests/rank.tsv, rank_issues.tsv,
- *                                                                  order.tsv, functions.tsv)
+ *                                                                  order.tsv, functions.tsv, standins.tsv)
  *
  * PATH is a file of the Julia tree, `test/int.jl`. The tree is the reference Julia's at the commit that
  * `tests/conformance/julia_tests/files.txt` pins, exported into `build/julia_tests/src/COMMIT`: from the
@@ -87,7 +87,10 @@
  * - `order.tsv`: the programs in dependency order, a program before every program whose reach holds
  *   its own. `check` reports failures in this order, so a cause comes before what it breaks;
  * - `functions.tsv`: each function, whether Verne has it, and how many programs, and refused programs,
- *   call it and reach it: which functions most programs need next.
+ *   call it and reach it: which functions most programs need next;
+ * - `standins.tsv`: each of eval's stand-ins (builtins_audit.tsv), with the functions Verne lacks that its
+ *   whole call chain meets once it runs from Base's source, nearest first (`retirements`, #3001), which
+ *   `builtins_rank.ts` reads for its `ready` tier.
  * Then each refused program gets its blockers: the refusal code Verne printed (`not supported by verne
  * yet [R3001]`, named by #2544's `tests/refusals/registry.tsv`), and, standing in until every refusal
  * has a code, the names Verne lacks (`x = (NAME)` doesn't run on the built binary) among the Base and
@@ -131,7 +134,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, sym
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
-import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
+import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, retirements, uses } from "../lib/julia_calls.ts";
 import { type Exports, extract, type Extracted, type FileShape, helperDefines, helperFiles, type Helpers, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
 import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
 import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReportDiff, type IndexRow, onCommonFiles, parseIndex, parseReport } from "../lib/julia_tests_diff.ts";
@@ -139,6 +142,7 @@ import { type CutRun, narrow } from "../lib/julia_tests_narrow.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
 import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
+import { AUDIT, parseAudit } from "./builtins_audit.ts";
 import { agree, normalize } from "./compare.ts";
 
 export { loadBlocker, loads };
@@ -883,6 +887,27 @@ export function asIssues(blocked: Map<string, Set<string>>, issues: (b: string) 
  * a name is lacking when `x = (NAME)` doesn't run. Remembered per binary, in
  * `build/julia_tests/names/HASH.tsv` (`NAME<TAB>ok` or the status).
  */
+/**
+ * `standins.tsv` (#3001): each stand-in of eval's builtins_audit.tsv, the function the call graph names it by
+ * (`-` if no program reaches it), its methods there, and the functions Verne lacks that its full call chain
+ * meets once it and the other stand-ins run from Base's source (`retirements`), nearest first.
+ */
+export function formatStandins(g: Graph, lacks: (f: string) => boolean, audit: { key: string; name: string; cls: string; rc1: string }[]): string {
+  const known = new Set([...g.calls.keys()].map((m) => fnOf(g, m)));
+  const fnFor = (a: { name: string; rc1: string }) => [`${a.rc1}.${a.name}`, `Base.${a.name}`, `Core.${a.name}`, a.name].find((n) => known.has(n));
+  const rows = audit.filter((a) => a.cls === "stand-in").map((a) => ({ a, f: fnFor(a) }));
+  const got = retirements(g, lacks, new Set(rows.flatMap((r) => (r.f === undefined ? [] : [r.f]))));
+  return (
+    "key\tname\tfunction\tmethods\tblockers\tchain\n" +
+    rows
+      .map(({ a, f }) => {
+        const r = f === undefined ? undefined : got.get(f);
+        return `${a.key}\t${a.name}\t${f ?? "-"}\t${r?.methods ?? 0}\t${r?.blockers.length ?? "-"}\t${r?.blockers.join(",") || "-"}\n`;
+      })
+      .join("")
+  );
+}
+
 async function lacking(names: string[]): Promise<Set<string>> {
   const binary = createHash("sha256").update(readFileSync(verneBinary())).digest("hex").slice(0, 16);
   const dir = join(BUILD, "names");
@@ -1352,6 +1377,9 @@ export async function main(argv: string[]): Promise<number> {
             })
             .join(""),
       );
+      // eval's stand-ins, each with what its full call chain needs if it is retired to Base's source (#3001),
+      // for builtins_rank.ts's `ready`.
+      writeFileSync(join(BUILD, "standins.tsv"), formatStandins(graph, (f) => lacks.has(f), parseAudit(readFileSync(join(ROOT, AUDIT), "utf8"))));
       const coded = [...blocked.values()].filter((bs) => [...bs].some((b) => b.startsWith("R"))).length;
       console.log(
         `call graph: ${graph.direct.size} programs, ${graph.calls.size} specialisations of ${methods.size} functions; ${graph.errors.size} read in part, ${failed.size} not read`,

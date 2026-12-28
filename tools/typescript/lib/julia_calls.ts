@@ -347,3 +347,49 @@ export function uses(g: Graph, among: (id: string) => boolean = () => true): Map
   }
   return out;
 }
+
+/** What retiring a stand-in needs (#3001): its methods in the graph, and the blockers its full call chain meets. */
+export interface Retirement {
+  methods: number;
+  /** The functions Verne lacks that the chain reaches, nearest first (a breadth-first walk's order). */
+  blockers: string[];
+}
+
+/**
+ * What retiring each of `targets` needs, functions Verne now has as builtins (eval's stand-ins, #2725):
+ * once retired, each of its methods runs from Base's source, so it needs everything that source calls.
+ * The walk starts at the target's methods and follows the callees of every method whose function would
+ * run from Base's source then, one Verne lacks or another target (retired with it), and stops at a
+ * method of a function Verne has, a leaf as in `downstream`. Each function it meets that Verne lacks and
+ * isn't a target is a blocker: Base's code for it must load first. A target ready for retirement has
+ * none. Unlike `builtins_rank.ts`'s own count, one level of lowered code, this follows the whole chain.
+ */
+export function retirements(g: Graph, lacks: (f: string) => boolean, targets: Set<string>): Map<string, Retirement> {
+  const { names, succ } = indexed(g);
+  const fns = names.map((m) => fnOf(g, m));
+  const runsFromSource = fns.map((f) => targets.has(f) || lacks(f));
+  const out = new Map<string, Retirement>();
+  for (const t of targets) {
+    const starts = names.flatMap((_, i) => (fns[i] === t ? [i] : []));
+    const seen = new Set<number>(starts);
+    const queue = [...starts];
+    const blockers: string[] = [];
+    const found = new Set<string>();
+    for (let k = 0; k < queue.length; k++) {
+      const i = queue[k] as number;
+      for (const j of succ[i] ?? []) {
+        if (j === undefined || seen.has(j)) continue;
+        seen.add(j);
+        const f = fns[j] as string;
+        if (!runsFromSource[j]) continue;
+        if (!targets.has(f) && !found.has(f)) {
+          found.add(f);
+          blockers.push(f);
+        }
+        queue.push(j);
+      }
+    }
+    out.set(t, { methods: starts.length, blockers });
+  }
+  return out;
+}
