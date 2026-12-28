@@ -1187,6 +1187,12 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
   return false;
 }
 
+/** Whether a batch (BASE..TESTED) changes the reference Julia, `tools/reference_julia`: then the
+ * inventory's export, which isn't a presubmit artifact, has to be measured again (#3292). */
+export function changesReference(run: Runner, cwd: string, base: string, tested: string): boolean {
+  return git(run, cwd, "diff", "--name-only", base, tested, "--", "tools/reference_julia") !== "";
+}
+
 // ---- Batch holds (#2330)
 
 /**
