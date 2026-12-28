@@ -113,7 +113,8 @@ the Timeline's *Waiting on you* tile.
 It reads a `trajectory.json` beside it. `tools/python/trajectory.py` builds that file from the issues
 and the schedule project. Nothing in it is stored in the repository ([docs/PLANNING.md](../../docs/PLANNING.md)).
 
-At a plan step, and only then:
+At a plan step, or when 8 hours have passed since the last build, whichever comes first (the maintainer,
+2026-12-27; the coordinator runs it):
 
     python3 tools/python/trajectory.py build/trajectory/trajectory.json \
         --coverage docs/design/inventory-coverage.json \
