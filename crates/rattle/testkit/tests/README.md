@@ -26,5 +26,5 @@ failing `assert_that_panics!`, which prints the line, what was expected and the 
 ## How it is checked
 
 - **Tests only.** The tests are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/python/mutants.py testkit` runs every test under `crates/rattle/testkit`, these
+- **Mutation testing:** `bun tools/typescript/src/mutants.ts testkit` runs every test under `crates/rattle/testkit`, these
   included, against each mutant of `testkit`.

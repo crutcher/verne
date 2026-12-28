@@ -64,7 +64,7 @@ or `neg_ℤ (pos magnitude)`.
 ## How it is checked
 
 - **Proofs:** every contract is proved, and the build checks each one.
-- **Mutation testing:** `tools/python/mutants.py bigint --all` kills every mutant.
+- **Mutation testing:** `bun tools/typescript/src/mutants.ts bigint --all` kills every mutant.
 - **Against a reference:** the differential test's driver, [`tests/drivers/bigint`](../../../tests/drivers/bigint), with signed operands biased to limb edges, compares each operation with a reference implementation.
 - **Laws:** `bigint_testing` (`crates/math/bigint/testing`) states them as `check` properties, which `crates/math/bigint/laws` tests and `bigint_fuzz` (`crates/math/bigint/fuzz`) fuzzes, with `expect` matchers on the integers themselves. `BigInt` has `PartialEq` and `Show`, in decimal, so a failure shows both values.
 

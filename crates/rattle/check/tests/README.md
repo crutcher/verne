@@ -36,5 +36,5 @@ it expects (exactly one, for kept cases) isn't recorded.
 ## How it is checked
 
 - **Tests only.** The tests are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/python/mutants.py check` runs every test under `crates/rattle/check`, these
+- **Mutation testing:** `bun tools/typescript/src/mutants.ts check` runs every test under `crates/rattle/check`, these
   included, against each mutant of `check`.

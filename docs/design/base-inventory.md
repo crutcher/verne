@@ -300,12 +300,12 @@ Lowering doesn't say why it refuses. It replaces each form it doesn't support wi
    nor any method body it defines holds an `unreachable`. No statement gave a lowering error, an
    empty result or a timeout.
 2. **Why the rest stop.** Each statement's syntax is scanned for forms that probes of the driver
-   showed are refused. `inventory_split.jl` lists the forms in reading order, and `inventory.py` maps each to
+   showed are refused. `inventory_split.jl` lists the forms in reading order, and `lib/inventory.ts`'s `gapOf` maps each to
    its gap. A stopped statement's gaps are the gaps of its forms; its *first* gap is the first one
    met. The detectors were refined until every refused statement but 10 has one. As a check from
    the other side, no detector fired on a statement that lowered, except `ccall` (counted on
    purpose, above) and three statements. A gap lowering has since lifted fires on many that lower:
-   the lifted check (`inventory.py analyze`) prints, for each gap, the stopped statements that hold it, those
+   the lifted check (`inventory.ts analyze`) prints, for each gap, the stopped statements that hold it, those
    that hold it alone, and the statements that lower holding it, and a gap is lifted (`LIFTED`) when
    the second is near none and the third is large.
 
@@ -569,8 +569,9 @@ doesn't, and "its gap" is that statement's first gap.
 
 The scripts are tools now (#2541): [`tools/julia/inventory_split.jl`](../../tools/julia/inventory_split.jl)
 (the statements and their forms), [`tools/julia/inventory_split_test.jl`](../../tools/julia/inventory_split_test.jl)
-(the detectors' cases) and [`tools/python/inventory.py`](../../tools/python/inventory.py) (the measurement,
-the gaps with their issues, the lifted gaps and the tables), tested by `inventory_test.py`. From the
+(the detectors' cases) and [`tools/typescript/src/inventory.ts`](../../tools/typescript/src/inventory.ts) (the measurement;
+ported from `tools/python/inventory.py`, #829) with [`tools/typescript/lib/inventory.ts`](../../tools/typescript/lib/inventory.ts) (the gaps with their issues, the lifted gaps
+and the tables), tested by `inventory.test.ts` and `inventory_cli.test.ts`. From the
 repository's root, with the reference Julia's source in a checkout of JuliaLang/julia at `~/git/julia`:
 
 ```sh
@@ -579,18 +580,18 @@ bazel build //crates/verne/lower/driver:lower_driver_unproved \
 # base/ at the reference Julia's commit, the detectors' cases (`ok N`), the split, then each
 # statement lowered as Base's code (10 minutes on a quiet machine, an hour under load), all under
 # the memory gate
-python3 tools/python/inventory.py all base
+bun tools/typescript/src/inventory.ts all base
 # every table on this page, and the diagnostics: unclassified statements, the detector check, the lifted check
-python3 tools/python/inventory.py analyze base
+bun tools/typescript/src/inventory.ts analyze base
 ```
 
-After both roots are measured, `python3 tools/python/inventory.py coverage base stdlib` writes
+After both roots are measured, `bun tools/typescript/src/inventory.ts coverage base stdlib` writes
 `docs/design/inventory-coverage.json`, the per-file export the trajectory console's coverage map
 reads (`trajectory.py --coverage`). After a change to the detectors alone, `measure ROOT --reuse`
 keeps the outcomes and reads the forms again.
 
 `ir T base` needs #2519's lower driver; before it, the driver ignores the word and lowers as
-`Main`. `inventory.py all stdlib` measures [the stdlib packages](stdlib-inventory.md) the same way.
-The gap table's issue column is `inventory.py`'s `ISSUES`, and `LIFTED` holds the gaps whose forms
+`Main`. `inventory.ts all stdlib` measures [the stdlib packages](stdlib-inventory.md) the same way.
+The gap table's issue column is `lib/inventory.ts`'s `ISSUES`, and `LIFTED` holds the gaps whose forms
 lower now. `inventory_split.jl`'s list of module names is the module tree of Julia 1.14's Base,
 `Core` included. A call through any other dotted name counts as a call of a computed callee.

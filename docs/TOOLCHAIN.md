@@ -171,7 +171,7 @@ squash merges leave that base behind: every layer `main` had landed since counte
 31 crates where B31 changed 5. The merge queue's workaround was to refuse a batch not rebased onto
 today's `main`. Since #2014:
 - the sample, and `--smoke`'s list of what changed, take the head's own files: those that differ
-  from `main`'s tree and also changed since the merge base (`mutants.py`'s `changed_paths`). A replay
+  from `main`'s tree and also changed since the merge base (`lib/mutants.ts`'s `changedPaths`). A replay
   of B31's head against its base picks no `bigint`. B30 did change `bigint`'s directory (#1715 moved
   its laws into `bigint_testing`, a nested library with no record yet, so it counts as `bigint`);
 - a survivor that `main` has too, in a file the batch leaves as it is, with no spec, record, BUILD
