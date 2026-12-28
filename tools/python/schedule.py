@@ -15,7 +15,7 @@
   schedule.py move N [N...] --after M
                                  moves issue N to just after issue M (--first: to the top); several
                                  issues go there in the order given, with one renumbering at the end
-  schedule.py sync [--claims] [--fix-order] [--apply]
+  schedule.py sync [--claims] [--fix-order] [--weak-edges [FILE]] [--apply]
                                  renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order (not with
                                  --claims); then mirrors the claim comments into Status and Agent,
@@ -28,7 +28,11 @@
                                  and it prints what --apply would change (#1943). The field gains
                                  the iterations the issues need, after its last, keeping the others'
                                  ids. --fix-order first moves each issue ranked ahead of a blocker
-                                 to just after its latest one, chains keeping their order
+                                 to just after its latest one, chains keeping their order.
+                                 --weak-edges [FILE] packs the iterations in the two-pass planner's
+                                 order (#3382, `schedule.ts plan`): feasible by the blocked-by links,
+                                 ranked by the weak edges of FILE (docs/weak_edges.json); Rank keeps
+                                 the dragged order, so a second sync gives the same plan
   schedule.py sync --reset-iterations [--apply]
                                  rewrites the Iteration field to one-day iterations from today and
                                  places every open issue in them; without --apply it prints the
@@ -167,7 +171,7 @@ field and the labels; `next --claimable` picks by it; `audit` lists the Ready it
 
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
-import argparse, datetime, functools, json, os, re, statistics, subprocess, sys, time
+import argparse, datetime, functools, json, os, re, statistics, subprocess, sys, tempfile, time
 
 OWNER = "crutcher"
 REPO = "verne"
@@ -1055,13 +1059,56 @@ def sync_iterations(proj, rows, per=None, apply=True):
     return changed, conflicts(rows, place), overflow
 
 
-def sync(proj, unset=(), per=None, apply=True, rows=None):
+def sync(proj, unset=(), per=None, apply=True, rows=None, order=None):
     """Brings Rank into step with the dragged order (`sync_ranks`), then derives the iterations from
     it (`sync_iterations`). Returns the ranks changed, as {number: rank}, then what
     `sync_iterations` returns. Without `apply` it writes nothing, and the result is the plan. `rows`
-    are the open issues in schedule order, if the caller has read them; they are brought up to date."""
+    are the open issues in schedule order, if the caller has read them; they are brought up to date.
+    `order` (`weak_edge_order`'s), the same rows in the two-pass planner's order: the iterations are
+    packed in it, and Rank still follows the dragged order."""
     rows = scheduled(proj) if rows is None else rows
-    return (sync_ranks(proj, rows, unset, apply), *sync_iterations(proj, rows, per, apply))
+    return (sync_ranks(proj, rows, unset, apply), *sync_iterations(proj, rows if order is None else order, per, apply))
+
+
+WEAK_EDGES = "docs/weak_edges.json"
+PLAN_TS = "tools/typescript/src/schedule.ts"
+PLAN_KEYS = ("number", "title", "labels", "epic", "blockers", "estimate", "saves", "subs")
+
+
+def weak_edge_order(proj, rows, edges=WEAK_EDGES, run=subprocess.run):
+    """The two-pass planner's order of `rows` (#3382; docs/PLANNING.md, "Two passes"): `schedule.ts
+    plan --rows` on the rows read already, with `edges` the weak edges' file. Returns (the rows,
+    tasks by planned place and then the epics, which `derive` places by their milestone; the plan,
+    `lib/plan.ts`'s `Planned` records by place). The order is idempotent: each item's key starts from
+    its place in the dragged order, so a second sync gives the same order. Exits if the planner fails."""
+    median = ((proj.get("actuals") or {}).get("median") or [None])[0]
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "rows.json"), os.path.join(d, "plan.json")
+        with open(src, "w") as f:
+            json.dump({"default_hours": median or 1, "rows": [{k: r.get(k) for k in PLAN_KEYS} for r in rows]}, f)
+        done = run(["bun", os.path.join(root, PLAN_TS), "plan", "--rows", src, "--edges", os.path.join(root, edges),
+                    "--json", out], capture_output=True, text=True)
+        if done.returncode != 0:
+            sys.exit(f"schedule.py: {PLAN_TS} plan failed: {(done.stderr or done.stdout).strip()}")
+        with open(out) as f:
+            planned = json.load(f)["plan"]
+    place = {p["number"]: p["place"] for p in planned}
+    order = sorted((r for r in rows if not r["epic"]), key=lambda r: place.get(r["number"], len(rows) + 1))
+    return order + [r for r in rows if r["epic"]], planned
+
+
+def describe_weak_edges(planned, far=5):
+    """The lines `sync --weak-edges` prints: each task pass 2 moved `far` places or more from pass 1's
+    order, with its reasons, then a count."""
+    lines, moved = [], [p for p in planned if abs(p["place"] - p["first"]) >= far]
+    for p in moved:
+        arrow = f"up {p['first'] - p['place']}" if p["place"] < p["first"] else f"down {p['place'] - p['first']}"
+        why = "; ".join(f"{a['kind']} {'+' if a['hours'] > 0 else ''}{a['hours']} h" for a in p["adjustments"])
+        lines.append(f"#{p['number']}: packed at {p['place']}, {arrow} from pass 1 ({why or 'others moved'})")
+    lines.append(f"weak edges: {sum(1 for p in planned if p['adjustments'])} tasks carry one; {len(moved)} moved "
+                 f"{far} places or more; the iterations are packed in this order, Rank keeps the dragged one")
+    return lines
 
 
 def reset_plan(proj, rows, per=None, today=None):
@@ -3151,6 +3198,9 @@ def main(argv=None):
     s.add_argument("--apply", action="store_true", help="make the changes: the ranks and iterations, then the "
                                                         "claim mirror")
     s.add_argument("--claims", action="store_true", help="only the claim mirror: leave Rank and Iteration alone")
+    s.add_argument("--weak-edges", nargs="?", const=WEAK_EDGES, default=None, metavar="FILE",
+                   help="pack the iterations in the two-pass planner's order (#3382): feasible by the blocked-by "
+                        f"links, ranked by the weak edges of FILE ({WEAK_EDGES}); Rank keeps the dragged order")
     a = sub.add_parser("add")
     a.add_argument("number", type=int)
     a.add_argument("--kind", choices=KINDS, help="the share of the budget its work counts in")
@@ -3360,7 +3410,11 @@ def main(argv=None):
                           f"#{n}: moved to just after #{after}, behind its blockers")
                 print(f"{len(moved)} issues moved behind their blockers"
                       + ("" if args.apply else " (a dry run: --apply moves them)"))
-            report(proj, sync(proj, unset, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
+            order = None
+            if args.weak_edges:
+                order, planned = weak_edge_order(proj, rows, args.weak_edges)
+                print("\n".join(describe_weak_edges(planned)))
+            report(proj, sync(proj, unset, per=args.per_iteration, apply=args.apply, rows=rows, order=order), True, rows)
             for n, prs in waiting(rows).items():
                 print(f"#{n} waits on {' '.join(f'#{m}' for m in prs)}, still open: next passes it over")
             if not args.apply:
