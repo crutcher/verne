@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { checkOne, generators, keyOf, readKeys, writeKeys } from "./generated.ts";
+import { capped, checkOne, generators, keyOf, main, readKeys, regenCommand, writeKeys } from "./generated.ts";
 
 let root = "";
 const gen = [process.execPath, "gen.ts"];
@@ -94,4 +94,28 @@ test("the slow Julia generators are keyed, and only Julia ones", () => {
   const keyed = generators().filter((g) => g.keyed).map((g) => g.gen);
   expect(keyed).toContain("tools/julia/base_methods.jl");
   for (const g of generators().filter((g) => g.keyed)) expect(g.needs).toBe("julia");
+});
+
+test("a generator that needs Julia runs under the 1 GB cap, and no other (#2774)", () => {
+  expect(capped({ needs: "julia" }, ["julia", "-O1", "x.jl"])).toEqual(["tools/shell/probe.sh", "--mem", "1G", "julia", "-O1", "x.jl"]);
+  expect(capped({ needs: null }, ["bun", "x.ts"])).toEqual(["bun", "x.ts"]);
+  // The cap is outside the command, so a key (the command's words after the binary) is as it was.
+  for (const g of generators()) if (g.command) expect(g.command[0]).not.toContain("probe.sh");
+});
+
+test("--keys and --regen name their generators: with none they refuse and run nothing (#2774)", () => {
+  const err = console.error;
+  const said: string[] = [];
+  console.error = (m: string) => said.push(m);
+  try {
+    expect(main(["--keys"])).toBe(2);
+    expect(main(["--regen"])).toBe(2);
+    expect(main(["--regen", "tools/julia/build_ids.jl"])).toBe(2);
+    expect(main(["--rerun-keyed"])).toBe(2);
+  } finally {
+    console.error = err;
+  }
+  expect(said[0]).toContain("tools/julia/base_methods.jl");
+  expect(said[2]).toContain("not a keyed generator");
+  expect(regenCommand(["a.jl", "b.ts"])).toBe("bun tools/typescript/src/generated.ts --regen a.jl b.ts");
 });

@@ -28,9 +28,10 @@ bump, most rows are already there.
    again, since a broken tool hides what is behind it. An **upstream bug** gets its issue, labelled
    `upstream-julia`, and a row on #245.
 4. **Regenerate the generated tables:** `bun tools/typescript/src/generated.ts` lists them, and those
-   that need Julia run under the new one once step 7 flips the pin; then `generated.ts --keys`
-   records the keyed ones' new keys in `tools/generated_keys.tsv` (a new Julia changes every key, and
-   `--check` fails until they are recorded, #2325). Among them:
+   that need Julia run under the new one once step 7 flips the pin; then `generated.ts --regen GEN...`,
+   naming each keyed one (`--check` lists them as stale), reruns them one at a time under the 1 GB cap
+   and records their new keys in `tools/generated_keys.tsv` (a new Julia changes every key, and
+   `--check` fails until they are recorded, #2325, #2774). Among them:
    - the builtins table (`tools/julia/builtin_types.jl`);
    - the build-id table (`tools/julia/build_ids.jl`; it retires at 1.15, whose type hashes no longer
      read it, JuliaLang/julia#65077);
