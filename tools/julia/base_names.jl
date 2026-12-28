@@ -19,6 +19,14 @@ core = sort!(String[string(n) for n in names(Core)]; by = codeunits)
 # exported name is one, where `names` also gives those that are public (`Base.Event`).
 is_type(m, n) = Base.isexported(m, n) && isdefined(m, n) && getglobal(m, n) isa Type
 types = sort!(unique!(String[string(n) for m in (Base, Core) for n in names(m) if is_type(m, n)]); by = codeunits)
+# The names of Base's own generic functions that Base exports (#3247): a program may add a method to one Verne
+# holds no value for, which makes Base's function. Not a builtin (`Core.Builtin`), not a type, not Core's.
+function is_func(n)
+    Base.isexported(Base, n) && isdefined(Base, n) || return false
+    v = getglobal(Base, n)
+    v isa Function && !(v isa Core.Builtin) && !(v isa Type) && parentmodule(v) === Base
+end
+funcs = sort!(String[string(n) for n in names(Base) if is_func(n)]; by = codeunits)
 
 # The table as two arrays of integers, which specs can name (`types` holds arrays of up to 10000 known
 # integers): each name's length, and the names' bytes run together.
@@ -29,6 +37,9 @@ const CORE_LENS = [ncodeunits(n) for n in core]
 const CORE_BYTES = reduce(vcat, [collect(codeunits(n)) for n in core])
 const TYPE_LENS = [ncodeunits(n) for n in types]
 const TYPE_BYTES = reduce(vcat, [collect(codeunits(n)) for n in types])
+const FUNC_LENS = [ncodeunits(n) for n in funcs]
+const FUNC_BYTES = reduce(vcat, [collect(codeunits(n)) for n in funcs])
+length(FUNC_BYTES) <= 10000 || error("$(length(FUNC_BYTES)) bytes: split FUNC_BYTES")
 
 function numbers(io, xs)
     for (i, v) in enumerate(xs)
@@ -89,6 +100,13 @@ pub fn is_type_export(n: &[u8]) -> bool
 {
     in_flat(n, &TYPE_LENS, &TYPE_BYTES)
 }
+
+/// Whether Base exports `n` as one of its own generic functions (#3247).
+pub fn is_func_export(n: &[u8]) -> bool
+    ensures { result ≡ spec.is_func_export n.now }
+{
+    in_flat(n, &FUNC_LENS, &FUNC_BYTES)
+}
 """)
 print(code, "/// Each name's length.\npub const LENS: [u8; $(length(LENS))] = [")
 numbers(code, LENS)
@@ -107,6 +125,12 @@ numbers(code, TYPE_LENS)
 println(code, "];\n")
 print(code, "/// The exported types' names' bytes, run together.\npub const TYPE_BYTES: [u8; $(length(TYPE_BYTES))] = [")
 numbers(code, TYPE_BYTES)
+println(code, "];\n")
+print(code, "/// Base's exported generic functions' names' lengths.\npub const FUNC_LENS: [u8; $(length(FUNC_LENS))] = [")
+numbers(code, FUNC_LENS)
+println(code, "];\n")
+print(code, "/// Base's exported generic functions' names' bytes, run together.\npub const FUNC_BYTES: [u8; $(length(FUNC_BYTES))] = [")
+numbers(code, FUNC_BYTES)
 println(code, "];")
 
 spec = """
@@ -121,7 +145,7 @@ from RattleGenerated.Prelude use take, drop, length, leb
 from Prim.Native.Nat use ℕ
 from Rattle.lexer.specs.Lex use same
 from Rattle.eval.types use base_names-LENS, base_names-BYTES, base_names-CORE_LENS, base_names-CORE_BYTES,
-    base_names-TYPE_LENS, base_names-TYPE_BYTES
+    base_names-TYPE_LENS, base_names-TYPE_BYTES, base_names-FUNC_LENS, base_names-FUNC_BYTES
 
 -- Whether a name is one of those whose lengths are `ks`, run together in `bs`; a length past the bytes
 -- ends the search.
@@ -140,8 +164,12 @@ is_core_export n = in_flat n base_names-CORE_LENS base_names-CORE_BYTES
 -- Whether Base or Core exports a name as a type's (#2910).
 unfoldable pub is_type_export : List ℕ → Bool
 is_type_export n = in_flat n base_names-TYPE_LENS base_names-TYPE_BYTES
+
+-- Whether Base exports a name as one of its own generic functions (#3247).
+unfoldable pub is_func_export : List ℕ → Bool
+is_func_export n = in_flat n base_names-FUNC_LENS base_names-FUNC_BYTES
 """
 
 write(joinpath(ROOT, crate_path("eval"), "src", "base_names.rt"), take!(code))
 write(joinpath(ROOT, crate_path("eval"), "specs", "BaseNames.antt"), spec)
-println("$(length(exported)) names, $(length(BYTES)) bytes")
+println("$(length(exported)) names, $(length(BYTES)) bytes; $(length(funcs)) functions, $(length(FUNC_BYTES)) bytes")

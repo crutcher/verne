@@ -16,7 +16,7 @@ use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
 use crate::foreign::{call_request, entry_name, global_request, Foreign, Refusing, Reply, Request};
-use crate::process::{assign, assign_error, assignable, constable, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
+use crate::process::{assign, assign_error, assignable, constable, find, held, printed, start, BindingKind, Cell, Defs, Event, Global, Observer, Process};
 use dispatch::{dispatch_cached, new_cache, static_params, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, typeof_value};
@@ -1115,24 +1115,240 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
         }
         1 => Stepped::Done(Control::Next),
         2 => Stepped::Fail(define::cannot_define(f)),
-        _ => declare_imported(f, &m.process),
+        _ => declare_imported(f, &mut m.process),
     }
 }
 
 /// `declare_function f` where `f` is an explicit import (`spec.declare_imported`, #2354): nothing where its
-/// function may take the program's methods (`modules::extend_error`).
-fn declare_imported(f: &[u8], p: &Process) -> Stepped
-    ensures { result ≡ (spec.declare_imported f.now p.now).0 }
+/// function may take the program's methods (`modules::extend_error`); Base's function made where `import Base: f`
+/// reads one of rc1's that Verne holds no value for (`lacking`, #3247).
+fn declare_imported(f: &[u8], p: &mut Process) -> Stepped
+    requires { length (prs.Defs.decls (prs.Process.defs p.old)) < 2 ^ 32 }
+    requires { prs.Defs.world (prs.Process.defs p.old) + 1 < 2 ^ 64 }
+    ensures { result ≡ (spec.declare_imported f.now p.old).0 }
+    ensures { p.new ≡ (spec.declare_imported f.now p.old).1 }
 {
     match crate::process::cur_find(p, f) {
         Some(k) => {
             let cur = crate::process::module_shown(p, p.current);
             match crate::modules::extend_error(&k, &cur, &p.modules, &p.base_globals) {
-                Some(e) => Stepped::Fail(e),
+                Some(e) => match lacking(&k, &e) {
+                    Some(g) => {
+                        make_base_fn(&g, p);
+                        Stepped::Done(Control::Next)
+                    }
+                    None => Stepped::Fail(e),
+                },
                 None => Stepped::Done(Control::Next),
             }
         }
         None => Stepped::Fail(Exception::Refused(1571)),
+    }
+}
+
+// ---- A program's methods of Base's functions that Verne holds no value for (#3247)
+
+/// The name an explicit import `k` reads from Base, which `extend_error` refuses with `e`, where Verne holds no
+/// value for one of rc1's Base's own generic functions (`spec.lacking`).
+fn lacking(k: &BindingKind, e: &Exception) -> Option<Vec<u8>>
+    ensures { result ≡ spec.lacking k.now e.now }
+{
+    match k {
+        BindingKind::Imported(j, f, x) => match e {
+            Exception::Refused(c) => {
+                if (*j == 1) & *x & (*c == 2500) & crate::base_names::is_func_export(f) {
+                    Some(f.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Base's function `f`, made for a program's first method of it (`spec.make_base_fn`): a new declaration, its type
+/// written bare (`typeof(copy!)`), bound as a constant of Base's own.
+fn make_base_fn(f: &[u8], p: &mut Process)
+    requires { length (prs.Defs.decls (prs.Process.defs p.old)) < 2 ^ 32 }
+    requires { prs.Defs.world (prs.Process.defs p.old) + 1 < 2 ^ 64 }
+    ensures { p.new ≡ spec.make_base_fn f.now p.old }
+{
+    let n = p.defs.decls.len();
+    let q: Vec<u8> = Vec::new();
+    define::declare(&mut p.defs, f, &q);
+    let mut shown: Vec<u8> = Vec::new();
+    print::append(&mut shown, b"Base.");
+    print::append(&mut shown, f);
+    crate::process::module_define_const(p, 1, f, Value::Function(n as u32, shown));
+}
+
+/// Whether `fv` is a function `make_base_fn` made (`spec.made_value`): Base's by its printed name, declared
+/// after Base's source.
+fn made_value(defs: &Defs, fv: &Value) -> bool
+    ensures { result ≡ spec.made_value defs.now fv.now }
+{
+    match fv {
+        Value::Function(dl, n) => !crate::process::bases_decl(defs, *dl as usize) && base::values::fn_in_base(n),
+        _ => false,
+    }
+}
+
+/// Whether binding `g` holds one (`spec.made_global`).
+fn made_global(defs: &Defs, g: &Global) -> bool
+    ensures { result ≡ spec.made_global defs.now g.now }
+{
+    match &g.kind {
+        BindingKind::Assigned(v) => made_value(defs, v),
+        BindingKind::Constant(v) => made_value(defs, v),
+        BindingKind::Typed(_, Some(v)) => made_value(defs, v),
+        _ => false,
+    }
+}
+
+/// Whether any of the bindings `gs` holds one (`spec.made_any`).
+fn made_any(defs: &Defs, gs: &[Global]) -> bool
+    ensures { result ≡ spec.made_any defs.now gs.now }
+{
+    let mut i = 0;
+    while i < gs.len() {
+        if made_global(defs, &gs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether binding `g` holds one whose type is declaration `t` (`spec.made_holds`).
+fn made_holds(defs: &Defs, t: u32, g: &Global) -> bool
+    ensures { result ≡ spec.made_holds defs.now t g.now }
+{
+    match &g.kind {
+        BindingKind::Assigned(v) => made_is(defs, t, v),
+        BindingKind::Constant(v) => made_is(defs, t, v),
+        BindingKind::Typed(_, Some(v)) => made_is(defs, t, v),
+        _ => false,
+    }
+}
+
+/// Whether `v` is a function `make_base_fn` made whose type is declaration `t` (`spec.made_is`).
+fn made_is(defs: &Defs, t: u32, v: &Value) -> bool
+    ensures { result ≡ spec.made_is defs.now t v.now }
+{
+    match v {
+        Value::Function(d, _) => (*d == t) && made_value(defs, v),
+        _ => false,
+    }
+}
+
+/// Whether any of the bindings `gs` does (`spec.made_decl`).
+fn made_decl(defs: &Defs, t: u32, gs: &[Global]) -> bool
+    ensures { result ≡ spec.made_decl defs.now t gs.now }
+{
+    let mut i = 0;
+    while i < gs.len() {
+        if made_holds(defs, t, &gs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a keyword sorter's types sort for a function `make_base_fn` made, held in `gs` (`spec.sorts_made`).
+fn sorts_made(defs: &Defs, gs: &[Global], vs: &[Value]) -> bool
+    ensures { result ≡ spec.sorts_made defs.now gs.now vs.now }
+{
+    if vs.len() < 2 {
+        return false;
+    }
+    let h = match &vs[1] {
+        Value::Type(TyRef::TyA(h), _) => *h as usize,
+        _ => return false,
+    };
+    if h >= defs.store.len() {
+        return false;
+    }
+    match &defs.store[h] {
+        Node::Nominal(t) => made_decl(defs, *t, gs),
+        _ => false,
+    }
+}
+
+/// Whether a signature is `Tuple{typeof(f), ts…}` with `ts` the program's own types alone (`spec.owned_ref`).
+fn owned_ref(st: &[Node], ds: &[Decl], r: &TyRef) -> bool
+    ensures { result ≡ spec.owned_ref st.now ds.now r.now }
+{
+    match r {
+        TyRef::TyA(h) => {
+            let i = *h as usize;
+            if i >= st.len() {
+                return false;
+            }
+            match &st[i] {
+                Node::Tuple(xs) => match xs.split_first() {
+                    Some((_, ts)) => owned_sig(st, ds, &type_values(st, ds, ts)),
+                    None => false,
+                },
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether the method at entry `k` takes the program's own types alone (`spec.owned_entry`).
+fn owned_entry(defs: &Defs, k: usize) -> bool
+    ensures { result ≡ spec.owned_entry defs.now k }
+{
+    if k >= defs.table.len() {
+        return false;
+    }
+    owned_ref(&defs.store, &defs.decls, &defs.table[k].sig)
+}
+
+/// A callee's method (`spec.s_fn`): `s_apply`'s, but a function `make_base_fn` made runs only a program's method
+/// that dispatch picks and that takes the program's own types alone; any other call of it is refused (R1573).
+fn s_fn(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
+    ensures { result ≡ (spec.s_fn bodies.now dl fv.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.s_fn bodies.now dl fv.now vs.now m.old).1 }
+{
+    if !made_value(&m.process.defs, fv) {
+        return s_apply(dl, fv, vs, m, bodies);
+    }
+    match probe(fv, vs, m) {
+        Some(Dispatched::Runs(k)) => {
+            if owned_entry(&m.process.defs, k) {
+                s_apply(dl, fv, vs, m, bodies)
+            } else {
+                SValued::Fail(Exception::Refused(1573))
+            }
+        }
+        _ => SValued::Fail(Exception::Refused(1573)),
+    }
+}
+
+/// Whether builtin `n` is one of Core's builtins, which call no generic function (`spec.core_prim`).
+fn core_prim(n: &[u8]) -> bool
+    ensures { result ≡ spec.core_prim n.now }
+{
+    same(n, b"getfield") | same(n, b"setfield!") | same(n, b"isa") | same(n, b"typeof") | same(n, b"===")
+        | same(n, b"tuple") | same(n, b"nfields") | same(n, b"fieldtype") | same(n, b"typeassert") | same(n, b"throw")
+        | same(n, b"<:") | same(n, b"isdefined")
+}
+
+/// Whether builtin `n`'s call may differ from rc1's for a program's method of a function `make_base_fn` made
+/// (`spec.made_reach`): one is held, `n` isn't Core's, and an argument holds a program's instance or a mutable one.
+fn made_reach(defs: &Defs, gs: &[Global], n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ spec.made_reach defs.now gs.now n.now vs.now }
+{
+    // The arguments first: most calls hold no program's value, and then no binding is looked at.
+    if (crate::named_tuples::progs_in(&defs.decls, vs) || crate::builtins::refs_in(vs)) && !core_prim(n) {
+        made_any(defs, gs)
+    } else {
+        false
     }
 }
 
@@ -1189,7 +1405,7 @@ fn define_vals(e: Exception, c: Node, vs: &[Value], b: usize, va: bool, m: &mut 
     ensures { result ≡ (spec.define_vals e c vs.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_vals e c vs.now b va m.old).1 }
 {
-    if !reached(&c, vs, va, &m.process.defs) {
+    if !reached(&c, vs, va, &m.process.defs, &m.process.base_globals) {
         return Stepped::Fail(e);
     }
     let Some(hs) = define::type_handles(vs) else {
@@ -1266,7 +1482,7 @@ fn define_wvals(c: Node, xs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut
     ensures { result ≡ (spec.define_wvals c xs.now ws.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_wvals c xs.now ws.now b va m.old).1 }
 {
-    if !reached(&c, xs, va, &m.process.defs) {
+    if !reached(&c, xs, va, &m.process.defs, &m.process.base_globals) {
         return Stepped::Fail(Exception::Refused(1514));
     }
     if crate::params::define_open(&mut m.process.defs, c, xs, ws, b, va) {
@@ -1579,12 +1795,20 @@ fn owned_first(vs: &[Value], va: bool, defs: &Defs) -> bool
     owned_arg(&defs.store, &defs.decls, vs)
 }
 
+/// Whether a method of `dl` on `vs` is one a function `make_base_fn` made, held in `gs`, may take
+/// (`spec.made_ok`, #3247): only on the program's own types alone, no rest.
+fn made_ok(dl: u32, vs: &[Value], va: bool, defs: &Defs, gs: &[Global]) -> bool
+    ensures { result ≡ spec.made_ok dl vs.now va defs.now gs.now }
+{
+    !made_decl(defs, dl, gs) || (!va && owned_sig(&defs.store, &defs.decls, vs))
+}
+
 /// Whether calls would find a program's method of the callee `c` (`spec.reached`, #2915): a builtin answers
 /// its own without a look at it, but a builtin's function takes one where `may_extend` allows it (#2082), and
 /// `Core.kwcall` a keyword sorter for the program's own function (#1851). Base's own source (#2065) may
 /// define any method, while it runs.
-fn reached(c: &Node, vs: &[Value], va: bool, defs: &Defs) -> bool
-    ensures { result ≡ spec.reached c.now vs.now va defs.now }
+fn reached(c: &Node, vs: &[Value], va: bool, defs: &Defs, gs: &[Global]) -> bool
+    ensures { result ≡ spec.reached c.now vs.now va defs.now gs.now }
 {
     if !crate::process::sealed(defs) {
         return true;
@@ -1592,12 +1816,12 @@ fn reached(c: &Node, vs: &[Value], va: bool, defs: &Defs) -> bool
     match c {
         Node::Nominal(dl) => {
             if !shut_decl(*dl) {
-                return true;
+                return made_ok(*dl, vs, va, defs, gs);
             }
             if may_extend(&defs.store, &defs.decls, *dl, vs, va) {
                 return true;
             }
-            if sorter_decl(*dl) && sorts_own(&defs.store, vs) {
+            if sorter_decl(*dl) && sorts_own(&defs.store, vs) && !sorts_made(defs, gs, vs) {
                 return true;
             }
             meta_decl(*dl) && owned_first(vs, va, defs)
@@ -2658,6 +2882,10 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) 
     if closed(n) && all_owned(&m.process.defs.decls, vs) && !any_base(&m.process.defs, vs) {
         return SValued::Fail(Exception::MethodError(n.to_vec(), vs.to_vec()));
     }
+    // A program's method of a function Base's Verne didn't hold, which rc1's code may call (#3247).
+    if made_reach(&m.process.defs, &m.process.base_globals, n, vs) {
+        return SValued::Fail(Exception::Refused(1574));
+    }
     match invoke(n, vs, m) {
         Valued::Done(v) => SValued::Done(Called::Ready(v)),
         Valued::Fail(e) => match hidden(n, e, m) {
@@ -2684,7 +2912,7 @@ fn s_base(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -
                 Value::Instance(d, _, _) => *d,
                 _ => 0,
             };
-            s_apply(dl, &fv, vs, m, bodies)
+            s_fn(dl, &fv, vs, m, bodies)
         }
         Outcome::Thrown(_) => guarded(n, vs, m, bodies),
     }
@@ -2840,7 +3068,7 @@ fn s_user_call(ci: &Code, g: &Operand, args: &[Operand], m: &mut Machine, bodies
         // Any other value (#1801): dispatched as any callee; its declaration isn't asked for.
         _ => 0,
     };
-    s_apply(dl, &fv, &vs, m, bodies)
+    s_fn(dl, &fv, &vs, m, bodies)
 }
 
 /// Whether a callee is `Core._apply_iterate` (`spec.is_apply_iterate`, #2084).
@@ -2941,7 +3169,7 @@ fn s_value_call(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec
         Value::Instance(d, _, _) => *d,
         _ => 0,
     };
-    s_apply(dl, fv, &vs, m, bodies)
+    s_fn(dl, fv, &vs, m, bodies)
 }
 
 /// `Core._apply_iterate(iterate, f, a…)`, a body's run left to the machine (`spec.s_splat_m`, #2084).
