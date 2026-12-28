@@ -11,7 +11,6 @@ import {
   libraryOf,
   pick,
   prepare,
-  pyFixed,
   RATES,
   ratesSummary,
   realEnv,
@@ -22,6 +21,7 @@ import {
   sampleChanged,
 } from "../lib/mutants.ts";
 import { writeErr, writeOut } from "../lib/output.ts";
+import { pyFixed } from "../lib/pyrepr.ts";
 import { Exit, pyStrip } from "../lib/toolkit.ts";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";

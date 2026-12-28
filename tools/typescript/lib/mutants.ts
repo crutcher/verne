@@ -29,6 +29,7 @@ import { writeErr, writeOut } from "./output.ts";
 import { Planting, PlantError } from "./plant.ts";
 import { byCodePoint, comparePaths, Exit, isDir, pyStrip, ROOT, SPACE, splitLines, walk, WORD } from "./toolkit.ts";
 import { PyRandom } from "./pyrandom.ts";
+import { pyFixed, pyRound } from "./pyrepr.ts";
 
 const S = SPACE;
 const W = WORD;
@@ -662,18 +663,6 @@ export function realEnv(root: string = ROOT): Env {
     out: (line) => writeOut(`${line}\n`),
   };
 }
-
-/** Python's `format(x, ".Nf")`: the nearest, and a tie (exact in binary) to the even digit. */
-export function pyFixed(x: number, digits = 0): string {
-  const scale = 10 ** digits;
-  const scaled = x * scale;
-  const floor = Math.floor(scaled);
-  const rounded = scaled - floor === 0.5 ? (floor % 2 === 0 ? floor : floor + 1) : Math.round(scaled);
-  return (rounded / scale).toFixed(digits);
-}
-
-/** Python's `round(x)`, to an integer: a tie to the even one. */
-export const pyRound = (x: number) => Number(pyFixed(x, 0));
 
 /** One crate's mutants, built one at a time: the verdicts, the survivors its records don't list, and the listed ones that are killed now. */
 export class Run {
