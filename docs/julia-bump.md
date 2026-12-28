@@ -63,7 +63,11 @@ bump, most rows are already there.
    - SPEC.md, fidelity.md and the READMEs that name the version (`git grep` the old one);
    - `juliaup override set VERSION` in each checkout.
 
-   Then run the full presubmit.
+   Then run the full presubmit. The inventory's export (`docs/design/inventory-coverage.json`) isn't a
+   presubmit artifact: when the batch lands, `merge_queue.ts land` sees the pin changed and starts
+   `tools/typescript/src/inventory_refresh.ts`, which measures it again and opens a PR (#3292). Its pages'
+   prose (`docs/design/base-inventory.md`, `stdlib-inventory.md`) is then redone from the tables it
+   writes; until that lands the console shows the old export as stale.
 8. **Update the version tags.** A spec definition whose behaviour is specific to a version says so in
    its comment, `julia>=1.14`, with the reason (`bun tools/typescript/src/version_tags.ts` lists them,
    and fails on a malformed tag or one newer than the reference). Each definition the bump changed

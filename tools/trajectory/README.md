@@ -93,10 +93,12 @@ files no row of the table holds, are named under the table.
 
 The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/design/base-inventory.md),
 [docs/design/stdlib-inventory.md](../../docs/design/stdlib-inventory.md)), exported per file by
-`tools/python/inventory.py coverage base stdlib` into `docs/design/inventory-coverage.json`, which
+`bun tools/typescript/src/inventory.ts coverage base stdlib` into `docs/design/inventory-coverage.json`, which
 `trajectory.py --coverage` reads into `trajectory.json`'s `coverage`. Without `--coverage` the section
 is hidden. Measuring again takes an hour or more and is done when the inventory pages are
-regenerated, not at every plan step.
+regenerated, not at every plan step. So the export can lag a change of the reference Julia, which
+Julia's tests' map (a presubmit artifact) follows at once: then the map is kept, and marked stale
+(`coverage.stale`, with both Julias), and the section says so under its heading (#3292).
 
 ## Decisions
 
@@ -130,10 +132,10 @@ when they are stale (the tab says how old each is), then rebuild:
     # The verne binary and the drivers the measurements run.
     bazel build //crates/verne/cli/verne //crates/verne/lower/driver:lower_driver_unproved \
         //crates/verne/syntax/driver:syntax_driver_unproved
-    # The coverage map: an hour or more (inventory.py's docstring has the steps and their options).
-    python3 tools/python/inventory.py all base
-    python3 tools/python/inventory.py all stdlib
-    python3 tools/python/inventory.py coverage base stdlib
+    # The coverage map: an hour or more (inventory.ts's DOC, or its `--help`, has the steps and their options).
+    bun tools/typescript/src/inventory.ts all base
+    bun tools/typescript/src/inventory.ts all stdlib
+    bun tools/typescript/src/inventory.ts coverage base stdlib
     # Julia's own tests: main's map is current, since each batch commits its presubmit's (#3236,
     # `merge_queue.ts coverage`). By hand, run the corpus (Julia's runs are remembered in the reuse
     # store), then export:

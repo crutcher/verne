@@ -11,7 +11,7 @@ use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
 use crate::eval_ir::{eval_ir, read_global, Run};
 use crate::modules::{import_names, import_paths, sys_modules, use_paths};
-use crate::process::{declare_public, enter_module, find, public_flag, leave_module, module_assign, new_module, new_root, package_module, start, BindingKind, Global, Process};
+use crate::process::{declare_public, enter_module, find, public_flag, leave_module, module_assign, new_module, new_root, package_module, start, BindingKind, Global, Process, TOPLEVEL};
 use crate::reflect::run_builtin;
 use crate::store;
 use crate::builtins;
@@ -65,8 +65,8 @@ fn error(m: &[u8]) -> Outcome {
 }
 
 /// `module M; module N; end; end` as a table: each made under its parent, its index 3 more than its place,
-/// its own name a constant of itself; one under Base, as its submodules are (#2845); none under Core, nor
-/// under an index with none.
+/// its own name a constant of itself; one under Base, as its submodules are (#2845), and one under Core, as
+/// `Core.IR` is (#3183); none under an index with none.
 #[test]
 #[partial]
 fn makes_modules() -> u8
@@ -79,7 +79,6 @@ fn makes_modules() -> u8
         let mut p = start();
         expect_that_pure!(log, new_module(&mut p, b"M", 0, false), eq(Some(3)));
         expect_that_pure!(log, new_module(&mut p, b"N", 3, false), eq(Some(4)));
-        expect_that_pure!(log, new_module(&mut p, b"C", 2, false), eq(None));
         expect_that_pure!(log, new_module(&mut p, b"Z", 9, false), eq(None));
         expect_that_pure!(log, store::modules_of(&p).len(), eq(2));
         let n = module(4, b"Main.M.N");
@@ -88,6 +87,10 @@ fn makes_modules() -> u8
         // One of Base's submodules (#2845).
         expect_that_pure!(log, new_module(&mut p, b"B", 1, false), eq(Some(5)));
         expect_that_pure!(log, store::modules_of(&p)[2].shown.clone(), eq(b"Base.B".to_vec()));
+        // Core's, as `Core.IR` (#3183).
+        expect_that_pure!(log, new_module(&mut p, b"C", 2, false), eq(Some(6)));
+        expect_that_pure!(log, store::modules_of(&p)[3].shown.clone(), eq(b"Core.C".to_vec()));
+        expect_that_pure!(log, store::modules_of(&p)[3].full.len(), eq(2));
         // Main's bindings stay as they were.
         expect_that_pure!(log, find(store::globals_of(&p), b"M"), eq(None));
         Ok(())
@@ -627,7 +630,7 @@ fn imports_names_from_modules() -> u8
 
 /// A package's root module (#2355, layer 6a), as rc1's `require` makes `Unicode`: its own parent, its full
 /// and printed name `Unicode`; `package_module` finds it by name (a module `Main.Unicode` isn't one), and
-/// `using Unicode` then binds it in Main and gives what it exports.
+/// `using Unicode` then binds it in Main and gives what it exports; `import Unicode as U` binds it (#3208).
 #[test]
 #[partial]
 fn finds_packages_root_modules() -> u8
@@ -661,6 +664,17 @@ fn finds_packages_root_modules() -> u8
         expect_that_pure!(log, use_paths(&mut p, &path(0, &[b"Unicode"])), eq(None));
         expect_that_pure!(log, read_global(b"normalize", &p), eq(Outcome::Ok(Value::Int(1))));
         expect_that_pure!(log, read_global(b"Unicode", &p), eq(Outcome::Ok(u.clone())));
+        // import Unicode as U; import Unicode (#3208): bound as the package's module, the second seen already.
+        let mut is: Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)> = Vec::new();
+        is.push((0, Vec::new(), b"Unicode".to_vec(), b"U".to_vec()));
+        is.push((0, Vec::new(), b"Unicode".to_vec(), b"Unicode".to_vec()));
+        expect_that_pure!(log, import_paths(&is, &mut p), eq(None));
+        expect_that_pure!(log, read_global(b"U", &p), eq(Outcome::Ok(u.clone())));
+        // q = 2; import Unicode as q: a name bound otherwise is refused, as any import's.
+        module_assign(&mut p, 0, b"q", Value::Int(2));
+        let mut clash: Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)> = Vec::new();
+        clash.push((0, Vec::new(), b"Unicode".to_vec(), b"q".to_vec()));
+        expect_that_pure!(log, import_paths(&clash, &mut p), eq(Some(Exception::Refused(4111))));
         Ok(())
     }).finish()
 }
@@ -694,8 +708,16 @@ fn makes_base_submodules() -> u8
         expect_that_pure!(log, on(&mut p, b"getglobal", &it, b"Base", None), eq(Outcome::Ok(base.clone())));
         expect_that_pure!(log, on(&mut p, b"getglobal", &it, b"take", None), eq(Outcome::Thrown(Exception::Refused(4119))));
         expect_that_pure!(log, on(&mut p, b"isdefined", &it, b"take", None), eq(Outcome::Thrown(Exception::Refused(4119))));
+        // A name every such submodule shares with Base, by its `using Base` (#3152): Base's own.
+        expect_that_pure!(log, on(&mut p, b"isdefined", &it, b"*", None), eq(Outcome::Ok(Value::Bool(true))));
         expect_that_pure!(log, on(&mut p, b"isconst", &it, b"Base", None), eq(Outcome::Ok(Value::Bool(true))));
         expect_that_pure!(log, on(&mut p, b"setglobal!", &it, b"x", Some(Value::Int(1))), eq(Outcome::Thrown(Exception::Refused(4120))));
+        // Core.IR (#3183), the table's last: made under Core, read from it, refusing a name it lacks.
+        let core = base::values::core_module();
+        let ir = module(29, b"Core.IR");
+        expect_that_pure!(log, on(&mut p, b"getglobal", &core, b"IR", None), eq(Outcome::Ok(ir.clone())));
+        expect_that_pure!(log, of(&mut p, b"parentmodule", &ir), eq(Outcome::Ok(core.clone())));
+        expect_that_pure!(log, on(&mut p, b"getglobal", &ir, b"CodeInfo", None), eq(Outcome::Thrown(Exception::Refused(4119))));
         // Base.Libc.Libdl, and Base.BinaryPlatforms' name for it.
         let libc = module(14, b"Base.Libc");
         let libdl = module(15, b"Base.Libc.Libdl");
@@ -712,15 +734,69 @@ fn makes_base_submodules() -> u8
         let mut ns: Vec<Vec<u8>> = Vec::new();
         ns.push(b"Base".to_vec());
         ns.push(b"Iterators".to_vec());
-        expect_that_pure!(log, import_names(false, 0, &ns, &named(b"take", b"take"), &mut p), eq(Some(Exception::Refused(4119))));
+        // A name rc1's module binds and Verne holds no value for (#3152) is imported, as rc1 imports it, and a
+        // read of it is refused; a name rc1's doesn't bind either is still refused at the import.
+        expect_that_pure!(log, import_names(false, 0, &ns, &named(b"take", b"take"), &mut p), eq(None));
+        expect_that_pure!(log, read_global(b"take", &p), eq(Outcome::Thrown(Exception::Refused(4119))));
+        expect_that_pure!(log, import_names(false, 0, &ns, &named(b"no_such_name", b"no_such_name"), &mut p), eq(Some(Exception::Refused(4119))));
         expect_that_pure!(log, import_names(true, 0, &ns, &named(b"length", b"len"), &mut p), eq(None));
         let len = on(&mut p, b"getglobal", &base, b"length", None);
         expect_that_pure!(log, read_global(b"len", &p), eq(len));
+        // The Libdl stdlib's `import Base.Libc.Libdl: dlopen, RTLD_LAZY` and Mmap's `import Base.Filesystem:
+        // JL_O_CREAT` (#3152): each binds, Libdl's own name, its constant, and one Filesystem has from a
+        // generated file; each read is refused.
+        let mut dl: Vec<Vec<u8>> = Vec::new();
+        dl.push(b"Base".to_vec());
+        dl.push(b"Libc".to_vec());
+        dl.push(b"Libdl".to_vec());
+        expect_that_pure!(log, import_names(true, 0, &dl, &named(b"dlopen", b"dlopen"), &mut p), eq(None));
+        expect_that_pure!(log, import_names(true, 0, &dl, &named(b"RTLD_LAZY", b"RTLD_LAZY"), &mut p), eq(None));
+        expect_that_pure!(log, read_global(b"dlopen", &p), eq(Outcome::Thrown(Exception::Refused(4119))));
+        expect_that_pure!(log, read_global(b"RTLD_LAZY", &p), eq(Outcome::Thrown(Exception::Refused(4119))));
+        let mut fs: Vec<Vec<u8>> = Vec::new();
+        fs.push(b"Base".to_vec());
+        fs.push(b"Filesystem".to_vec());
+        expect_that_pure!(log, import_names(true, 0, &fs, &named(b"JL_O_CREAT", b"JL_O_CREAT"), &mut p), eq(None));
+        expect_that_pure!(log, import_names(true, 0, &fs, &named(b"dlopen", b"dlopen"), &mut p), eq(Some(Exception::Refused(4119))));
         // `using Base: Order` then `using .Order`: the name reads that module already.
         let mut bs: Vec<Vec<u8>> = Vec::new();
         bs.push(b"Base".to_vec());
         expect_that_pure!(log, import_names(false, 0, &bs, &named(b"Order", b"Order"), &mut p), eq(None));
         expect_that_pure!(log, use_paths(&mut p, &path(1, &[b"Order"])), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// `module Unicode … end` run in `Base.__toplevel__` (#2355, layer 6b), as `require` runs a package's file:
+/// a root module, bound nowhere, the current module until its `end`, which leaves to `Base.__toplevel__`;
+/// a `module` inside it is its child, as anywhere else.
+#[test]
+#[partial]
+fn a_module_in_toplevel_is_a_root() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } {
+        let mut p = start();
+        p.current = TOPLEVEL;
+        expect_that_pure!(log, enter_module(&mut p, b"Unicode", false), eq(None));
+        expect_that_pure!(log, p.current, eq(3));
+        expect_that_pure!(log, package_module(&p, b"Unicode"), eq(Some(3)));
+        let u = module(3, b"Unicode");
+        expect_that_pure!(log, on(&mut p, b"getglobal", &u, b"Unicode", None), eq(Outcome::Ok(u.clone())));
+        expect_that_pure!(log, enter_module(&mut p, b"Inner", false), eq(None));
+        expect_that_pure!(log, p.current, eq(4));
+        expect_that_pure!(log, package_module(&p, b"Inner"), eq(None));
+        let mut full: Vec<Value> = Vec::new();
+        full.push(sym(b"Unicode"));
+        full.push(sym(b"Inner"));
+        expect_that_pure!(log, of(&mut p, b"fullname", &module(4, b"Unicode.Inner")), eq(Outcome::Ok(Value::Tuple(full))));
+        leave_module(&mut p);
+        expect_that_pure!(log, p.current, eq(3));
+        leave_module(&mut p);
+        expect_that_pure!(log, p.current, eq(TOPLEVEL));
+        p.current = 0;
+        expect_that_pure!(log, find(&p.globals, b"Unicode"), eq(None));
         Ok(())
     }).finish()
 }

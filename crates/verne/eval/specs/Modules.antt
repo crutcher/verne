@@ -7,7 +7,8 @@ from Prim.Native.Nat use ℕ
 from native.Bool use eqb, ltb
 from RattleGenerated.Prelude use Result, Ok, Err, length, take, drop, leb
 from Rattle.eval.types use sys_names-MODULES_LENS, sys_names-MODULES_BYTES, sys_names-EXPORTS_LENS, sys_names-EXPORTS_BYTES,
-    sys_names-SHARED_LENS, sys_names-SHARED_BYTES, sys_names-PUBLICS_LENS, sys_names-PUBLICS_BYTES, sys_names-ALIASES_LENS, sys_names-ALIASES_BYTES
+    sys_names-SHARED_LENS, sys_names-SHARED_BYTES, sys_names-PUBLICS_LENS, sys_names-PUBLICS_BYTES, sys_names-ALIASES_LENS, sys_names-ALIASES_BYTES,
+    sys_names-HELD1_LENS, sys_names-HELD1_BYTES, sys_names-HELD2_LENS, sys_names-HELD2_BYTES, sys_names-HELD3_LENS, sys_names-HELD3_BYTES
 use Rattle.eval.specs.Process as pr
 from native.List use get_elem?
 from Prim.Native.Nat use suc, zero, ◌^◌, ◌-◌, ◌+◌
@@ -16,12 +17,12 @@ from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, refused, undef_var_error, main_scope, declared_scope, module_scope, implicit_scope, Exception, error_exception, typ, ty_a, float, nothing,
+from Rattle.base.specs use Value, ref, Outcome, ok, thrown, unsupported, refused, undef_var_error, main_scope, declared_scope, module_scope, implicit_scope, Exception, error_exception, typ, ty_a, float, nothing,
     main_module, base_module, core_module, module_v, symbol, bool, tuple, of_list, type_error_in, function, instance, Values, vcons, vnil, identical
 from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.types.specs.Typeof use type_value
-from Rattle.eval.specs.BaseNames use is_base_export, is_core_export, is_type_export
+from Rattle.eval.specs.BaseNames use is_base_export, is_base_public, is_core_export, is_type_export, in_flat, is_sub_shared
 from Rattle.eval.specs.Store use globals_of, modules_of, base_globals_of
 from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, assigned, declared, typed, find, held, is_imported, unbound_error, type_held,
     UserModule, user_at, Process, Defs, cur_define_const, module_shown, enter_module, Space, public_flag, has_index
@@ -43,12 +44,14 @@ named_module n = cond (same (bytes "Core") n) (some core_module)
 -- row, which a program reaches by its path alone (`Core.get_binding_type`, `core_fn_of`), and Main doesn't
 -- see. (By the operation, not `is_core_export`, so a call's proof computes it on a literal name.)
 abbrev pub hidden_core : List ℕ → Bool
-hidden_core n = ops.is_get_binding_type (b.op_of n)
+hidden_core n = ops.is_get_binding_type (b.op_of n) || ops.is_sizeof (b.op_of n)
 
 -- A name that Main has no global for, as Base gives it, other than a module's (`base_name`): `nothing`, `Inf` and `NaN` (0x7ff0… and
 -- 0x7ff8…); a type the program can name, as a value (#655, `Typeof.type_value`); a builtin, as a
 -- value, isn't supported, nor any other name Base or Core exports (#513:
--- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`, a
+-- Julia finds it, so calling it undefined would be a wrong answer); a name Base makes public without
+-- exporting it (`tail`, #3302) is rc2's `UndefVarError` with "Hint: a global variable of this name also exists
+-- in Base.", which Verne doesn't print yet (#2589), so it is refused; any other is `UndefVarError`, a
 -- builtin of Core's that Core doesn't export (`hidden_core`: `Core.get_binding_type`, #2975) included.
 abbrev pub base_value : List ℕ → Outcome
 base_value n =
@@ -57,7 +60,7 @@ base_value n =
     (cond (same n (bytes "NaN")) (ok (float (of_bits binary64 9221120237041090560)))
     (elim (pm.base_type n) [
       | some v ↦ ok v
-      | none ↦ cond (eqb (b.op_of n) 0 || hidden_core n) (cond (is_base_export n) (thrown (refused 2500)) (thrown (undef_var_error n main_scope)))
+      | none ↦ cond (eqb (b.op_of n) 0 || hidden_core n) (cond (is_base_export n) (thrown (refused 2500)) (cond (is_base_public n) (thrown (refused 2518)) (thrown (undef_var_error n main_scope))))
           (elim (b.fn_of_op (b.op_of n)) [ | some f ↦ ok f | none ↦ thrown (refused 2501) ])
     ])))
 
@@ -122,16 +125,35 @@ held_there (thrown e) = thrown (cond (is_undef e) (refused 4112) e)
 abbrev pub core_get : List ℕ → Outcome
 core_get n = cond (same n (bytes "Base")) (thrown (refused 4012)) (elim (named_module n) [ | some m ↦ ok m | none ↦ core_name n ])
 
+-- Whether a module is one of Base's submodules (`Base.Iterators`), which Verne makes after Base's source
+-- (`sys_modules`): its full name starts at Base. A program's modules start at Main or a package's root.
+abbrev pub is_sys : UserModule → Bool
+is_sys m = elim (UserModule.full m) [ | [] ↦ false | (r ∷ rs) ↦ same r (bytes "Base") || same r (bytes "Core") ]
+
+-- Core's submodule named `n` among the modules from index `i + 3` on, as a value (#3183: `Core.IR`, made
+-- with Base's submodules); none for none.
+abbrev pub core_sub_from : ℕ → List ℕ → List UserModule → Option Value
+core_sub_from i n [] = none
+core_sub_from i n (m ∷ ms) = cond (eqb (UserModule.parent m) 2 && same (UserModule.name m) n && ltb i 4294967293)
+  (some (module_v (i + 3) (UserModule.shown m))) (core_sub_from (suc i) n ms)
+
+-- Core's global `n`, the user modules being `us`: one of its submodules Verne makes (`Core.IR`), else
+-- `core_get`'s.
+abbrev pub core_read : List ℕ → List UserModule → Outcome
+core_read n us = elim (core_sub_from 0 n us) [ | some v ↦ ok v | none ↦ core_get n ]
+
 -- The value of an import of `m` from module `j` (1.14 reads the imported binding on each read): Base's own
 -- binding or static name (`base_read`, its own bindings being `bg`), Core's (`core_get`), or a user module's
 -- own binding's, of the user modules `us`. Refused for a binding that holds no value (rc1's `UndefVarError`
--- says where it was defined), and for an import from Main, which `import_source` doesn't make.
+-- says where it was defined), for a name of one of Base's submodules that rc1's binds and Verne holds no
+-- value for (R4119: the import bound it, #3152), and for an import from Main, which `import_source` doesn't
+-- make.
 abbrev pub import_read : ℕ → List ℕ → List UserModule → List Global → Outcome
-import_read j m us bg = cond (eqb j 1) (held_there (base_read bg m)) (cond (eqb j 2) (held_there (core_get m))
+import_read j m us bg = cond (eqb j 1) (held_there (base_read bg m)) (cond (eqb j 2) (held_there (core_read m us))
   (elim (user_at j us) [
     | some u ↦ elim (find m (UserModule.globals u)) [
         | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown (refused 4113) ]
-        | none ↦ thrown (refused 4113)
+        | none ↦ cond (is_sys u) (thrown (refused 4119)) (thrown (refused 4113))
       ]
     | none ↦ thrown (refused 4109)
   ]))
@@ -320,21 +342,42 @@ sees_type n c bare us bg = cond (passes_any n c us) (is_type_export n || types_a
 
 -- ---- Base's submodules (#2845)
 
--- Whether a module is one of Base's submodules (`Base.Iterators`), which Verne makes after Base's source
--- (`sys_modules`): its full name starts at Base. A program's modules start at Main or a package's root.
-abbrev pub is_sys : UserModule → Bool
-is_sys m = elim (UserModule.full m) [ | [] ↦ false | (r ∷ rs) ↦ same r (bytes "Base") ]
-
 -- Whether a module of `us` is one the program made, not one of Base's submodules.
 abbrev pub any_made : List UserModule → Bool
 any_made [] = false
 any_made (m ∷ ms) = not (is_sys m) || any_made ms
 
 -- Whether `m` is one of Base's submodules and binds nothing for `n`: Verne binds only the names rc1's
--- shares with Base (`Base.Iterators.zip === Base.zip`), so any other is one it holds no value for, or one
--- rc1's reaches through its own usings: refused, never undefined.
+-- shares with Base (`Base.Iterators.zip === Base.zip`) and those its source defines (`Base.Sys`'s, #3152), so
+-- any other is one it holds no value for, or one rc1's reaches through its own usings: refused, never
+-- undefined. But a name Core exports is Core's (`Symbol`, which `Base.Sys`'s source reads, #3152): in rc1,
+-- none of the 26 submodules binds one of Core's 121 exports to anything else (checked against rc1 by
+-- `getglobal(M, n) === getglobal(Core, n)` for each), so it reads as Main reads it. So is a name Base exports
+-- that every one of rc1's submodules made by `module` binds to Base's own value, in such a module (`*`,
+-- which `Base.Sys`'s `WORD_SIZE` reads; `is_sub_shared`, generated from rc1, #3152).
 abbrev pub sys_lacks : UserModule → List ℕ → Bool
-sys_lacks m n = cond (is_sys m) (elim (find n (UserModule.globals m)) [ | some b ↦ false | none ↦ true ]) false
+sys_lacks m n = cond (is_sys m) (elim (find n (UserModule.globals m)) [
+  | some b ↦ false
+  | none ↦ not (is_core_export n || (not (UserModule.bare m) && is_sub_shared n)) ]) false
+
+-- Where Base's submodules start among the modules `us`, looking from index `i`: the index of the first of
+-- them, or past the end if there is none. `sys_modules` makes `sys_names`' modules one after another, in
+-- its order, so its module `t` is module `3 + sys_from us 0 + t - 1`.
+abbrev pub sys_from : List UserModule → ℕ → ℕ
+sys_from [] i = i
+sys_from (m ∷ ms) i = cond (is_sys m) i (sys_from ms (suc i))
+
+-- Whether an entry, a module's tag then a name, is one of `sys_names`' held names: a name rc1's module binds,
+-- its own or imported. (`unfoldable`: the tables are large constants.)
+unfoldable pub sys_held : List ℕ → Bool
+sys_held e = in_flat e sys_names-HELD1_LENS sys_names-HELD1_BYTES || in_flat e sys_names-HELD2_LENS sys_names-HELD2_BYTES
+  || in_flat e sys_names-HELD3_LENS sys_names-HELD3_BYTES
+
+-- Whether rc1's module `j`, one of Base's submodules among `us`, binds `m` (#3152): a held name of the
+-- module's tag, its place after the first of them, from 1.
+abbrev pub sys_holds : ℕ → List ℕ → List UserModule → Bool
+sys_holds j m us = cond (leb 4294967000 (sys_from us 0)) false (cond (ltb j (sys_from us 0 + 3)) false
+  (cond (leb 255 (j - (sys_from us 0 + 3))) false (sys_held (((j - (sys_from us 0 + 3)) + 1) ∷ m))))
 
 -- User module `k`'s global `n`, read as Main's are (`seen_read`): a module made by `module` sees Base's
 -- names, by its implicit `using Base`, as Main does; a `baremodule`, Core's (`bare_seen_read`, #2353); and
@@ -349,7 +392,7 @@ user_read k m n us bg = cond (sys_lacks m n) (thrown (refused 4119)) (in_module 
 -- `us` and Base's own bindings `bg` (#2065): Main's by `seen_read`, Base's by `base_read` (`known`),
 -- Core's by `core_get`, a user module's by `user_read`; an index that names none is refused.
 abbrev pub module_get : ℕ → List ℕ → List Global → List UserModule → List Global → Outcome
-module_get k n gs us bg = cond (eqb k 0) (seen_read n 0 gs us bg (bytes "Main")) (cond (eqb k 1) (known (base_read bg n)) (cond (eqb k 2) (core_get n)
+module_get k n gs us bg = cond (eqb k 0) (seen_read n 0 gs us bg (bytes "Main")) (cond (eqb k 1) (known (base_read bg n)) (cond (eqb k 2) (core_read n us)
   (elim (user_at k us) [ | some m ↦ user_read k m n us bg | none ↦ thrown (refused 4004) ])))
 
 -- Whether a read of Main's name found a value: an `UndefVarError` is none; a refusal stays one.
@@ -427,6 +470,8 @@ module_op k = ops.is_getglobal k || ops.is_isdefined k || ops.is_isdefinedglobal
 -- (`Reflect.call_process`, a NamedTuple's by `NamedTuples.isdefined_of`).
 abbrev pub instance_first : List Value → Bool
 instance_first (instance d n t ∷ vs) = true
+-- A mutable struct's instance too (#3214): `isdefined(x, :f)` of its fields.
+instance_first (ref d c n ∷ vs) = true
 instance_first other = false
 
 -- Whether a call of operation `k` on `vs` is a module's (`module_call`): one of `module_op`'s.
@@ -499,10 +544,11 @@ abbrev pub about_m : ℕ → ℕ → List ℕ → Outcome
 about_m w k n = cond (eqb w 0) (ok (cond (eqb k 2) core_module main_module))
   (cond (eqb w 1) (ok (symbol n)) (ok (tuple (of_list (symbol n ∷ [])))))
 
--- A user module's parent as a value (#2353): Main, Base (its submodules, #2845), or the user module of index `p`.
+-- A user module's parent as a value (#2353): Main, Base (its submodules, #2845), Core (`Core.IR`, #3183), or
+-- the user module of index `p`.
 abbrev pub parent_value : ℕ → List UserModule → Outcome
-parent_value p us = cond (eqb p 0) (ok main_module) (cond (eqb p 1) (ok base_module)
-  (elim (user_at p us) [ | some m ↦ ok (module_v p (UserModule.shown m)) | none ↦ thrown (refused 4005) ]))
+parent_value p us = cond (eqb p 0) (ok main_module) (cond (eqb p 1) (ok base_module) (cond (eqb p 2) (ok core_module)
+  (elim (user_at p us) [ | some m ↦ ok (module_v p (UserModule.shown m)) | none ↦ thrown (refused 4005) ])))
 
 -- What `which` asks of a user module (#2353), as `about_m` asks: its parent; its name; its full name,
 -- `(:Main, :M)`.
@@ -857,13 +903,15 @@ import_flag other = false
 -- Where an import of `m` from module `j` reads (1.14 imports the binding the name resolves to there): Base's
 -- and Core's names are theirs; a user module's own binding, or the binding its own import reads. Refused:
 -- a name a user module binds nothing for (rc1 resolves it through that module's usings, or warns that it was
--- undeclared at import time), one of Base's submodules' that Verne holds no value for (`sys_lacks`, #2845),
--- and an import from Main.
+-- undeclared at import time), one of Base's submodules' that rc1's doesn't bind either (it resolves it
+-- through that module's usings, or warns), and an import from Main. A name rc1's submodule binds and Verne
+-- holds no value for (`sys_holds`, #3152) is imported, as rc1 imports it: a read of it is refused instead
+-- (`import_read`), so `import Base.Libc.Libdl: dlopen` lets the rest of a module's body run.
 abbrev pub import_source : ℕ → List ℕ → List UserModule → Result (ℕ × List ℕ) Exception
 import_source j m us = cond (eqb j 1 || eqb j 2) (Ok (j, m)) (elim (user_at j us) [
   | some u ↦ elim (find m (UserModule.globals u)) [
       | some k ↦ elim (import_target k) [ | some t ↦ Ok t | none ↦ Ok (j, m) ]
-      | none ↦ Err (cond (is_sys u) (refused 4119) (refused 4110))
+      | none ↦ cond (is_sys u) (cond (sys_holds j m us) (Ok (j, m)) (Err (refused 4119))) (Err (refused 4110))
     ]
   | none ↦ Err (refused 4109)
 ])
@@ -888,12 +936,17 @@ import_from x j m a p = elim (import_source j m (modules_of p)) [
   | Err e ↦ (some e, p)
 ]
 
--- `import A as a` of a top module `A` (`root_of`): nothing where the current module sees it as `a` already
--- (`import Base` in Main); else `a` bound to it as a constant where `a` is unbound. Another binding of `a`
--- is refused, as `bind_import`'s.
+-- Top module `k`, named `n`, as a value: Core's, Base's and Main's own (`named_module`), else a package's
+-- root module, as `bind_used` binds one (#3208).
+abbrev pub top_module_value : ℕ → List ℕ → Process → Option Value
+top_module_value k n p = cond (ltb k 3) (named_module n) (some (module_v k (pr.module_shown k p)))
+
+-- `import A as a` of a top module `A` (`root_of`, a loaded package's too, #3208): nothing where the current
+-- module sees it as `a` already (`import Base` in Main); else `a` bound to it as a constant where `a` is
+-- unbound. Another binding of `a` is refused, as `bind_import`'s.
 abbrev pub import_root : List ℕ → List ℕ → Process → Option Exception × Process
 import_root n a p = elim (root_of n p) [
-  | Ok k ↦ elim (named_module n) [
+  | Ok k ↦ elim (top_module_value k n p) [
       | some v ↦ cond (sees_module k a p) (none, p) (elim (pr.cur_find a p) [
           | none ↦ (none, pr.cur_define_const a v p)
           | some b ↦ (some (refused 4111), p)
@@ -974,9 +1027,11 @@ split_flat (k ∷ ks) bs = cond (leb k (length bs)) (take k bs ∷ split_flat ks
 abbrev pub tag_module : ℕ → ℕ → ℕ
 tag_module first t = cond (eqb t 0) 1 (cond (ltb ((first + t) - 1) (2 ^ 32)) ((first + t) - 1) 1)
 
--- The table's module named `n` made under the module tag `t` names, as `module n … end` makes it there.
+-- The table's module named `n` made under the module tag `t` names, as `module n … end` makes it there;
+-- under Core (tag 255, #3183) made with no binding, since Core holds none: `core_read` finds it.
 abbrev pub make_sys : ℕ → ℕ → List ℕ → Process → Process
-make_sys first t n p = pr.set_current (Process.current p) (pr.enter_module n false (pr.set_current (tag_module first t) p)).1
+make_sys first t n p = cond (eqb t 255) (pr.new_module n 2 false p).1
+  (pr.set_current (Process.current p) (pr.enter_module n false (pr.set_current (tag_module first t) p)).1)
 
 -- Name `n` of the module tag `t` names declared exported (`x`) or public.
 abbrev pub declare_sys : Bool → ℕ → ℕ → List ℕ → Process → Process

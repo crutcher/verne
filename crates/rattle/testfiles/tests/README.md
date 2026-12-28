@@ -28,5 +28,5 @@ the spans or bytes found.
 ## How it is checked
 
 - **Tests only.** The tests are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/python/mutants.py testfiles` runs every test under `crates/rattle/testfiles`, these
+- **Mutation testing:** `bun tools/typescript/src/mutants.ts testfiles` runs every test under `crates/rattle/testfiles`, these
   included, against each mutant of `testfiles`.

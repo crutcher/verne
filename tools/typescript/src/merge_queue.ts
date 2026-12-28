@@ -69,6 +69,8 @@
  *   `MERGE OK` when `origin/main`'s tree equals TESTED, and appends the landed commits' subjects to the
  *   ledger. It takes the `in-batch` label off each PR it merged; its own force-pushes set
  *   `MERGE_QUEUE_PUSH=1`, which the pre-push hook's check (`push.ts --hook`) lets through.
+ *   A batch that changes `tools/reference_julia` also starts `inventory_refresh.ts` in the background
+ *   once it has landed, to measure the inventory's export again and open it as a PR (#3292).
  * - **unhold** takes the `in-batch` label off PRs that leave a batch unmerged (a bounce, a split).
  *   Another author's branch (outside `crutcher/a469d9/`) is never rewritten: its PR lands alone, as it
  *   stands, its batch fixups pushed onto its head as a fast-forward, the squash pinned to that head, and
@@ -76,11 +78,11 @@
  *
  * State lives in `build/merge_queue/` (git-ignored): the ledger, the recorded picks, the presubmit logs.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, appendFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, changesReference, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -391,12 +393,22 @@ function main(argv: string[]): number {
     const hub = ghHub(run, ROOT, REPO);
     const known = knownSubjects(run, ROOT, LEDGER), tags = knownTags(run, ROOT);
     process.env.MERGE_QUEUE_PUSH = "1";  // its rebuilds force-push held branches, by design
+    // A batch that changes the reference Julia leaves the inventory's export behind (#3292): noted now,
+    // while origin/main is the batch's base, and acted on once it has landed.
+    const newReference = changesReference(run, ROOT, "origin/main", tested!);
     const ok = land({
       run, worktree, hub, log: out, sleep: ms => Bun.sleepSync(ms),
       recorded: pr => { const f = join(STATE, "picks", String(pr)); return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean) : null; },
       currentPicks: pr => picksFor(pr, known, tags, hub),
     }, git(run, ROOT, "rev-parse", tested!), plan);
     if (ok) for (const [, shas] of plan) for (const c of shas) appendFileSync(LEDGER, git(run, ROOT, "log", "-1", "--format=%s", c) + "\n");
+    if (ok && newReference) {
+      const log = join(ROOT, "build/inventory-refresh.out");
+      mkdirSync(dirname(log), { recursive: true });
+      const fd = openSync(log, "a");
+      spawn("bun", [join(ROOT, "tools/typescript/src/inventory_refresh.ts")], { cwd: ROOT, detached: true, stdio: ["ignore", fd, fd] }).unref();
+      out(`the reference Julia changed: the inventory's export is measured again in the background, and opened as a PR (#3292; log ${log})`);
+    }
     // Each merged PR's hold ends; one left open stays held until the lane says otherwise (`unhold`).
     for (const [n] of plan) if (hub.pr(n).merged) { const e = hold(run, ROOT, REPO, n, false); if (e !== null) out(`  ${e}`); }
     return ok ? 0 : 1;

@@ -604,10 +604,18 @@ it are Base's, and what follows runs in Main. A run that binds a name in Main, c
 state, writes anything, or leaves a body that assigns a global or declares anything ends refused,
 `R10000`.
 
+Before the seal, Base's submodules are made (`in_sys`, eval's `md.sys_modules`, #2845) and the statements of
+`Base.Sys`'s source run in `Base.Sys` (`sys_run`, #3152), as rc1's `Base.jl:149` runs `osinfo.jl` there:
+`run_prelude` parts the text at a byte (`split_sys`, by each statement's start, `start_of`), the statements
+from it on `Sys`'s, which aren't renamed. Their code is `Sys`'s (`rn.home`), its sites Base's source's while
+Base is open (`homes::base_sited`), and their foreign calls go to the reference platform's binding
+(`platform::Reference` through `run_program_from_with`, ADR 0010), so `KERNEL`'s `ccall(:jl_get_UNAME, …)`
+is `:Linux`. `run_base` is `run_prelude` with no statements of `Sys`'s.
+
 `base_source::base_process` (`BaseSource.base_process`, #2748) is the process every run of a program
 starts from: the small prelude (`prelude/`, its README; `prelude_text::prelude()`, the concatenation of a
 constant for each of its files, generated with its spec `specs/PreludeText.antt` by
-`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_base` with the `cli` profile's depth and fuel. It
+`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel. It
 lives here, below the command line, the drivers and the tests, so that each of them can start from it:
 the lower driver's `run` does (#2748), and `runs_from_the_prelude` checks that a program run from it
 reaches rc1's methods where a builtin defers.
@@ -826,8 +834,13 @@ decision, if it is kept, or else to the gaps, with its issue.
 - **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
   top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
   `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives
-  `Going::Includes(path, statement, r, p)`, and the host runs the file in process `p`, then goes on with
-  `resume(r, w, q)`, `w` the file's last value and `q` the process it left. Each step keeps what
+  `Going::Needs(Load::File(path), statement, r, p)`, and the host runs the file in process `p`, then goes on
+  with `resume(r, w, q)`, `w` the file's last value and `q` the process it left. It also stops before each
+  top-level `using` or `import` that names a package not loaded (layer 6b; #3208 for `using P: x`, `import P`,
+  `import P.x`, `import P as Q` and `import P: x`, `rn.needs_package`; `rn.load_here`: no dots, not `Core`,
+  `Base` or `Main`, and no root module of that name, `pr.package_module`), with `Load::Package(name)`: the host
+  loads the package, and `after_load(&l, statement, r)` puts the statement back to run again and find it (`rn.again`;
+  `lemmas/Pause.antt`'s `reverse-again_kids` relates the code's order to the spec's). Each step keeps what
   `whole_in` (`specs/Run.antt`) says is left, an `Until`: the program's end, or the next `include` and what
   follows it (`proofs/Loading.antt`), and `whole_of`, with the `include` run as any other statement, as
   before. `put_back` hands a host that doesn't load the statement back. The test `includes_run_as_inlined`

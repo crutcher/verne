@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { blocks, constantOf, differs, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sourceFiles, specFile } from "./prelude.ts";
+import { blocks, constantOf, differs, expansions, expansionScript, MAX_FILE_BYTES, partsOf, pinsFile, pinsOf, preludeBytes, proofFile, rattleFile, SOURCE_DIR, sourceFiles, specFile, SYS_DIR, sysFrom } from "./prelude.ts";
 
 const RC1 = "a\nfunction f(x)\n    x\nend\nb\n";
 
@@ -15,7 +15,7 @@ test("a pin claims the lines below it, to the next pin or the end, its trailing 
     ["base/x.jl", 2, 4, 2, ["function f(x)", "    x", "end"]],
     ["base/y.jl", 1, 1, 7, ["a"]],
   ]);
-  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B`, not `#@ base/x.jl:4`"]);
+  expect(blocks("p.jl", "#@ base/x.jl:4\n").problems).toEqual(["p.jl:1: a pin is `#@ base/FILE.jl:A-B` or `#@ base/FILE.jl:A-B expanded`, not `#@ base/x.jl:4`"]);
   expect(blocks("p.jl", "#@ base/x.jl:4-2\n").problems).toEqual(["p.jl:1: the lines 4-2 are no range"]);
 });
 
@@ -45,9 +45,9 @@ test("the generated files hold a constant for each file, their concatenation and
   expect(spec).toContain("prelude = (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL)");
   expect(spec).toContain('file_name i = cond (eqb i 0) (bytes "a.jl") (cond (eqb i 1) (bytes "b.jl") ([]))');
   const proof = proofFile(parts);
-  expect(proof).toContain("  let s0 : known.borrow-append.new ≡ ([] ++ prelude_text-A_JL) = grind only (known.new-out.ensures.value, known.append.ensures.value) in");
-  expect(proof).toContain("  let s1 : known.borrow-append-2.new ≡ (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL) = grind only (s0, known.append-2.ensures.value) in");
-  expect(proof).toContain("  unfold prelude in grind only (s1)");
+  expect(proof).toContain("  let s0 : known.borrow-append.new ≡ ([] ++ prelude_text-A_JL) = known.append.ensures.value ∙ ap (λ o. o ++ prelude_text-A_JL) known.new-out.ensures.value in");
+  expect(proof).toContain("  let s1 : known.borrow-append-2.new ≡ (([] ++ prelude_text-A_JL) ++ prelude_text-B_2_JL) = known.append-2.ensures.value ∙ ap (λ o. o ++ prelude_text-B_2_JL) s0 in");
+  expect(proof).toContain("  unfold prelude in s1");
   expect(pinsFile([]).endsWith("pub const PINS: [u64; 0] = [];\n")).toBe(true);
 });
 
@@ -85,4 +85,28 @@ test("the prelude's own pins are its blocks', and each file is under the limit",
     bytes.subarray(p.start, bytes.indexOf(10, p.start)).toString(),
   ]);
   expect(got).toEqual(all.map((b) => [b.rc1, b.from, b.lines[0]!]));
+});
+
+test("Base.Sys's files run after Base's, from SYS_FROM on, their constants SYS_'s (#3152)", () => {
+  const all = sourceFiles();
+  const sys = all.filter((f) => f.startsWith(`${SYS_DIR}/`));
+  expect(sys.length).toBeGreaterThan(0);
+  expect(all.slice(all.length - sys.length)).toEqual(sys);
+  expect(constantOf(`${SYS_DIR}/osinfo.jl`)).toBe("SYS_OSINFO_JL");
+  const parts = [part(`${SOURCE_DIR}/a.jl`, "a.jl", "abc\n"), part(`${SYS_DIR}/b.jl`, "b.jl", "de\n")];
+  expect(sysFrom(parts)).toBe(4);
+  expect(rattleFile(parts)).toContain("pub const SYS_FROM: usize = 4;");
+});
+
+test("an expanded block is lines NAME() = VALUE, each checked by the reference Julia in its module (#3152)", () => {
+  const [b] = blocks(`${SYS_DIR}/o.jl`, "#@ base/osinfo.jl:171-171 expanded\nisunix() = true\n").blocks;
+  expect(b!.expanded).toBe(true);
+  const got = expansions(b!);
+  expect(got.problems).toEqual([]);
+  expect(got.lines.map((e) => [e.module, e.name, e.value, e.file, e.from, e.to])).toEqual([["Base.Sys", "isunix", "true", "osinfo.jl", 171, 171]]);
+  expect(expansionScript(got.lines)).toContain('(Base.Sys, :isunix, "true", "osinfo.jl", 171, 171,');
+  const [c] = blocks("p.jl", "#@ base/x.jl:1-1 expanded\nf(x) = 1\n").blocks;
+  expect(expansions(c!).problems).toEqual(["p.jl:2: a line of an expanded block is `NAME() = VALUE`, not `f(x) = 1`"]);
+  const [d] = blocks("p.jl", "#@ base/x.jl:1-1\nf() = 1\n").blocks;
+  expect(d!.expanded).toBe(false);
 });

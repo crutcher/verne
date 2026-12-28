@@ -1,0 +1,162 @@
+-- dSFMT, the double-precision SIMD-oriented Fast Mersenne Twister (Saito and Matsumoto, 2009), at the
+-- Mersenne exponent 19937, as libdSFMT 2.2.x computes it and Julia 1.14's Random calls it (#2720):
+-- its seedings (`dsfmt_init_gen_rand`) and its fill of an array with floats in [1, 2)
+-- (`dsfmt_fill_array_close1_open2`). A state is 384 64-bit lanes, the 191 128-bit words of `status`
+-- and then the `lung`, each word's low lane first, as the C struct lays them out little-endian. Each
+-- definition follows the code's steps, so that the code's clauses meet it step for step; the output is
+-- the published algorithm's, checked bit for bit against the reference Julia's libdSFMT (`src/dsfmt_tests.rt`).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, bit_xor, cond, eqb, false, true, ℕ, ◌%◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌^◌, ◌∷◌, ◌≡◌
+from native.List use get_or, length, set, take, drop
+
+-- ---- The parameters of dSFMT-19937 (dSFMT-params19937.h)
+
+-- `DSFMT_N`: the 128-bit words of `status`.
+abbrev pub n : ℕ
+n = 191
+
+-- `DSFMT_POS1`: how far ahead the recursion's second word is.
+abbrev pub pos1 : ℕ
+pos1 = 117
+
+-- `DSFMT_MSK1` and `DSFMT_MSK2` (0x000ffafffffffb3f, 0x000ffdfffc90fffd).
+abbrev pub msk1 : ℕ
+msk1 = 4498102069230399
+
+abbrev pub msk2 : ℕ
+msk2 = 4501400546508797
+
+-- `DSFMT_FIX1` and `DSFMT_FIX2` (0x90014964b32f4329, 0x3b8d12ac548a7c7a).
+abbrev pub fix1 : ℕ
+fix1 = 10376655713290109737
+
+abbrev pub fix2 : ℕ
+fix2 = 4291106551315987578
+
+-- `DSFMT_PCV1` (0x3d84e1ac0dc82880); `DSFMT_PCV2` is 1.
+abbrev pub pcv1 : ℕ
+pcv1 = 4432916062321256576
+
+-- `DSFMT_LOW_MASK` (0x000fffffffffffff) and `DSFMT_HIGH_CONST` (0x3ff0000000000000): a lane masked so
+-- is a double in [1, 2).
+abbrev pub low_mask : ℕ
+low_mask = 4503599627370495
+
+abbrev pub high_const : ℕ
+high_const = 4607182418800017408
+
+-- ---- Words
+
+-- A 32-bit word shifted left by `k` and a 64-bit one, as the code's `<<` gives them.
+abbrev pub shl32 : ℕ → ℕ → ℕ
+shl32 x k = x * 2 ^ k % 2 ^ 32
+
+abbrev pub shl64 : ℕ → ℕ → ℕ
+shl64 x k = x * 2 ^ k % 2 ^ 64
+
+-- ---- Seeding by one word (`dsfmt_chk_init_gen_rand`)
+
+-- Word `i` of the seeding from word `i - 1`: `1812433253 * (p ^ (p >> 30)) + i`, in 32 bits.
+abbrev pub next_word : ℕ → ℕ → ℕ
+next_word p i = (1812433253 * bit_xor p (p / 2 ^ 30) % 2 ^ 32 + i) % 2 ^ 32
+
+-- The seeding's loop: `k` words left to make, the next one `i`, the last one made `p`, and the words so far.
+unfoldable pub seed_loop : ℕ → ℕ → ℕ → List ℕ → List ℕ
+seed_loop zero i p w = w
+seed_loop (suc k) i p w = seed_loop k (suc i) (next_word p i) (w ++ (next_word p i ∷ []))
+
+-- The 768 32-bit words a seed makes, before they are masked: the seed, then each from the one before.
+abbrev pub seeded : ℕ → List ℕ
+seeded seed = seed_loop 767 1 seed (seed ∷ [])
+
+-- ---- 32-bit words as lanes
+
+-- Lane `j` of 32-bit words: words `2j` (its low half) and `2j + 1`.
+abbrev pub lane_of : List ℕ → ℕ → ℕ
+lane_of w j = bit_or (get_or w (2 * j) 0) (shl64 (get_or w (2 * j + 1) 0) 32)
+
+-- The packing's loop: `k` lanes left, the next one `j`, and the lanes so far.
+unfoldable pub pack_loop : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+pack_loop zero j w out = out
+pack_loop (suc k) j w out = pack_loop k (suc j) w (out ++ (lane_of w j ∷ []))
+
+-- 768 32-bit words as the state's 384 lanes.
+abbrev pub pack : List ℕ → List ℕ
+pack w = pack_loop 384 0 w []
+
+-- ---- The mask (`initial_mask`) and the period certification (`period_certification`)
+
+-- A lane made a double in [1, 2): its exponent's bits set to 1.0's.
+abbrev pub masked_lane : ℕ → ℕ
+masked_lane x = bit_or (bit_and x low_mask) high_const
+
+-- The mask's loop over `status`'s lanes: `k` left, the next one `j`, and the lanes so far.
+unfoldable pub mask_loop : ℕ → ℕ → List ℕ → List ℕ → List ℕ
+mask_loop zero j v out = out
+mask_loop (suc k) j v out = mask_loop k (suc j) v (out ++ (masked_lane (get_or v j 0) ∷ []))
+
+-- A state with each of `status`'s 382 lanes masked, and the `lung` as it was.
+abbrev pub mask : List ℕ → List ℕ
+mask v = mask_loop 382 0 v [] ++ (get_or v 382 0 ∷ get_or v 383 0 ∷ [])
+
+-- The parity fold of the certification: `x ^= x >> 32`, then by 16, 8, 4, 2 and 1.
+abbrev pub fold : ℕ → ℕ → ℕ
+fold x k = bit_xor x (x / 2 ^ k)
+
+-- The certification's inner product of the `lung` with the period vector, its low bit.
+abbrev pub inner : ℕ → ℕ → ℕ
+inner l0 l1 =
+  bit_and (fold (fold (fold (fold (fold (fold
+    (bit_xor (bit_and (bit_xor l0 fix1) pcv1) (bit_and (bit_xor l1 fix2) 1)) 32) 16) 8) 4) 2) 1) 1
+
+-- The certification: a state whose inner product is 1 is kept; else the `lung`'s high lane has its low
+-- bit flipped (`DSFMT_PCV2` is odd).
+abbrev pub certify : List ℕ → List ℕ
+certify v = cond (eqb (inner (get_or v 382 0) (get_or v 383 0)) 1) v (set v 383 (bit_xor (get_or v 383 0) 1))
+
+-- `dsfmt_init_gen_rand(seed)`: the state a 32-bit seed makes (its `idx` is then 382, `DSFMT_N64`).
+abbrev pub init_gen_rand : ℕ → List ℕ
+init_gen_rand seed = certify (mask (pack (seeded seed)))
+
+-- ---- The recursion (`do_recursion`) and the fill (`gen_rand_array_c1o2`)
+
+-- The `lung`'s new low lane from `a`'s low lane, `b`'s, and the old `lung`'s high lane; its high lane
+-- likewise with the old low lane.
+abbrev pub lung_next : ℕ → ℕ → ℕ → ℕ
+lung_next a b l = bit_xor (bit_xor (bit_xor (shl64 a 19) (l / 2 ^ 32)) (shl64 l 32)) b
+
+-- An output lane from the new `lung`'s lane, its mask and `a`'s lane.
+abbrev pub out_lane : ℕ → ℕ → ℕ → ℕ
+out_lane l m a = bit_xor (bit_xor (l / 2 ^ 12) (bit_and l m)) a
+
+-- One step of the fill, at word `i` of the words so far `w` with the `lung` `l0`, `l1`: the `lung`'s new
+-- lanes, made from words `i` and `i + 117`, and `w` with the new word, the step's output, after it.
+abbrev pub n0_of : List ℕ → ℕ → ℕ → ℕ
+n0_of w i l1 = lung_next (get_or w (2 * i) 0) (get_or w (2 * (i + pos1)) 0) l1
+
+abbrev pub n1_of : List ℕ → ℕ → ℕ → ℕ
+n1_of w i l0 = lung_next (get_or w (2 * i + 1) 0) (get_or w (2 * (i + pos1) + 1) 0) l0
+
+abbrev pub fill_out : List ℕ → ℕ → ℕ → ℕ → List ℕ
+fill_out w i l0 l1 =
+  (w ++ (out_lane (n0_of w i l1) msk1 (get_or w (2 * i) 0) ∷ [])) ++ (out_lane (n1_of w i l0) msk2 (get_or w (2 * i + 1) 0) ∷ [])
+
+-- The fill's loop: `k` 128-bit words left, the next one `i`, the words so far (`status`, then the
+-- outputs), and the `lung`. Word `191 + i` is made from words `i` and `i + 117`.
+unfoldable pub fill_loop : ℕ → ℕ → List ℕ → ℕ → ℕ → List ℕ × ℕ × ℕ
+fill_loop zero i w l0 l1 = (w, l0, l1)
+fill_loop (suc k) i w l0 l1 = fill_loop k (suc i) (fill_out w i l0 l1) (n0_of w i l1) (n1_of w i l0)
+
+-- The fill's words from a state: `status`'s and the `lung` after `size` 128-bit words are made.
+abbrev pub filled : List ℕ → ℕ → List ℕ × ℕ × ℕ
+filled v size = fill_loop size 0 (take 382 v) (get_or v 382 0) (get_or v 383 0)
+
+-- `dsfmt_fill_array_close1_open2(state, array, 2 size)`, for `size` at least 191: the array's
+-- 2 size lanes (each the bits of a double in [1, 2)), and the state after: the last 191 words made,
+-- and the `lung`.
+abbrev pub fill_close1_open2 : List ℕ → ℕ → List ℕ × List ℕ
+fill_close1_open2 v size =
+  (drop 382 (filled v size).0,
+   (drop (2 * size) (take (2 * size + 382) (filled v size).0) ++ ((filled v size).1 ∷ [])) ++ ((filled v size).2 ∷ []))

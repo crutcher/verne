@@ -10,7 +10,7 @@
  * What it reads, all measurements, none checked in:
  * - rc1, through `tools/julia/builtins_audit.jl` (inside a 1 GB cap): the methods each stand-in covers and
  *   the functions their lowered code names;
- * - the Base inventory's last measurement, `build/inventory/base/results.tsv` (`tools/python/inventory.py
+ * - the Base inventory's last measurement, `build/inventory/base/results.tsv` (`tools/typescript/src/inventory.ts
  *   all base`): whether the top-level statement holding each covered method lowers through Verne;
  * - the small prelude's pins (`cli`'s `prelude/base/`): the covered methods it already holds;
  * - `julia_tests.ts rank`'s `build/julia_tests/functions.tsv`: the programs of Julia's tests that call
@@ -293,7 +293,7 @@ function main(args: string[]): number {
   }
   const inv = join(ROOT, INVENTORY, "results.tsv");
   const fns = join(ROOT, FUNCTIONS);
-  if (!existsSync(inv)) console.error(`note: no ${INVENTORY}/results.tsv: run tools/python/inventory.py all base for the lowering columns`);
+  if (!existsSync(inv)) console.error(`note: no ${INVENTORY}/results.tsv: run bun tools/typescript/src/inventory.ts all base for the lowering columns`);
   if (!existsSync(fns)) console.error(`note: no ${FUNCTIONS}: run julia_tests.ts run, then rank, for the program columns`);
   const sts = join(ROOT, STANDINS);
   if (!existsSync(sts)) console.error(`note: no ${STANDINS}: \`ready\` is measured one level deep; julia_tests.ts rank writes the whole chains (#3001)`);

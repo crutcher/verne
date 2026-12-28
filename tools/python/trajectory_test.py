@@ -439,12 +439,21 @@ class Tests(unittest.TestCase):
         array = next(f for f in group["files"] if f["path"] == "base/array.jl")
         self.assertEqual((array["tests"]["agree"], array["tests"]["of"]), (4, ["test/arrayops.jl", "test/core.jl"]))
 
+    def test_a_map_on_another_julia_is_kept_and_marked_stale(self):
+        # The inventory's export lags a change of reference (#3292): the map stays, marked with both Julias.
+        t = tests_file()
+        t.update(julia="1.14.0-rc2", julia_commit="ca0c5c992f")
+        cov = self.view(t)
+        self.assertEqual(cov["stale"], {"julia": "1.14.0-rc1", "julia_commit": "31c5bbd047", "reference": "1.14.0-rc2",
+                                        "reference_commit": "ca0c5c992f"})
+        self.assertIn("tests", cov)
+        self.assertNotIn("stale", self.view(tests_file()))
+
     def test_bad_exports_are_refused(self):
         def bump(c):
             c["areas"][0]["counts"]["agree"] += 1
 
         for broken in (lambda c: c.pop("verne"),
-                       lambda c: c.update(julia_commit="0000000000"),
                        bump,
                        lambda c: c["totals"].pop("refused"),
                        lambda c: c["files"][0]["counts"].update(passing=99)):

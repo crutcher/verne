@@ -25,6 +25,8 @@ entries that need a model eval doesn't have yet: a raw pointer (survey #2486), a
 |---|---|
 | `Reference` | `Foreign` with the model `specs.answer`: each request's reply is `specs.reply`'s, over the binding's own state `specs.Kept` (empty so far), which a reply keeps. It keeps the trait's laws (`lemmas/Laws.antt`, cited by `proofs/Impls.antt` and by cli's `hosted`). |
 | `reply(req)` | `specs.reply`: the entry's reply by its name; `Refused(Unbound)` for a name it doesn't bind, `Refused(Pointer)` for a computed pointer, `Refused(Signature)` for a bound name called with another signature. |
+| `dsfmt::init_gen_rand(seed)` | `specs.Dsfmt.init_gen_rand`: the state libdSFMT's `dsfmt_init_gen_rand` makes from a 32-bit seed, as 384 64-bit lanes (`status`'s 191 128-bit words, then the `lung`, each word's low lane first; its `idx` is then 382). dSFMT-19937 as libdSFMT 2.2.x computes it, the far side of Random's libdSFMT calls (#3289). Not bound yet: the calls pass the state's buffer as a raw pointer (#2486), and Verne has no array values (#2059, #2060). |
+| `dsfmt::fill_close1_open2(state, size)` | `specs.Dsfmt.fill_close1_open2`: `dsfmt_fill_array_close1_open2`'s `2 size` lanes, each the bits of a double in [1, 2), and the state after; `size` from 191 (`DSFMT_N64 / 2`, which Random asserts) and below 2^32. |
 
 The entries bound:
 
@@ -34,6 +36,7 @@ The entries bound:
 | `jl_get_ARCH` | `ccall(:jl_get_ARCH, Any, ())` | `:x86_64` | `Sys.ARCH` (`sysinfo.jl:92`) |
 | `jl_getpagesize` | `ccall(:jl_getpagesize, Clong, ())` | `4096` | `Sys.PAGESIZE` (`sysinfo.jl:176`); `Clong` is `Int64` on the reference platform |
 | `jl_SC_CLK_TCK` | `ccall(:jl_SC_CLK_TCK, Clong, ())` | `100` | `Sys.SC_CLK_TCK` (`sysinfo.jl:173`) |
+| `dsfmt_get_min_array_size` | `ccall((:dsfmt_get_min_array_size, :libdSFMT), Int32, ())` | `Int32(382)` | Random's first foreign call (`DSFMT.jl:59`); `DSFMT_N64` for the Mersenne exponent 19937. dSFMT's other entries take the state's buffer, a raw pointer, and stay refused until the pointer model (#2486) |
 
 ## Adding an entry
 
@@ -61,7 +64,9 @@ The entries bound:
 - **Proofs:** the crate is `#![total]` and `#![never_panics]`, limited to `allocations` (`specs/Allows.antt`);
   `reply` is `specs.reply`, and `Reference` keeps `Foreign`'s laws (`lemmas/Laws.antt`).
 - **Tests** (`src/tests.rt`): each entry's reply as rc1 gives it, its refusal for another signature, and
-  the refusals of an unbound name and a computed pointer.
+  the refusals of an unbound name and a computed pointer. `src/dsfmt_tests.rt`: dSFMT's states and fills bit for
+  bit as the reference Julia's libdSFMT gives them (rc2; rc1 the same), on 69 seeds and fills of 382 to 1264 doubles (each arm of libdSFMT's
+  buffer loops).
 
 ## Pitfalls
 
