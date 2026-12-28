@@ -13,7 +13,7 @@ from Rattle.base.specs use Exception, Value, typ, ty_a, ty_g, of_list, to_list, 
 from text.TextBytes use bytes
 from Rattle.eval.specs.Process use Defs
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous, GaveUp
-from Rattle.types.types use Node, Any, Nominal, Tuple, Decl, Param, Ty, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-TYPENAME_REF, builtins-TYPENAME_COUNT, gstore-GNode
+from Rattle.types.types use Node, Any, Nominal, Tuple, Decl, Param, Ty, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-TYPENAME_REF, builtins-TYPENAME_COUNT, builtins-TYPENAME_VAL, gstore-GNode
 from Rattle.types.specs use nominal_le
 use Rattle.eval.specs.Reflect as rf
 use Rattle.eval.specs.Define as d
@@ -31,6 +31,33 @@ from Rattle.eval.specs.NamedTuples use named_t
 abbrev pub is_ref : List Decl → ℕ → Bool
 is_ref ds d = elim (get_elem? ds d) [ | some dc ↦ eqb (Decl.wrapper dc) builtins-TYPENAME_REF | none ↦ false ]
 
+-- Whether declaration `d` is an instance of Base's `Val` (#2607), `struct Val{x}` with no fields, whose
+-- one constructor is `Val{x}() where {x} = new()` (rc1's base/essentials.jl:1199-1201).
+abbrev pub is_val : List Decl → ℕ → Bool
+is_val ds d = elim (get_elem? ds d) [ | some dc ↦ eqb (Decl.wrapper dc) builtins-TYPENAME_VAL | none ↦ false ]
+
+abbrev pub val_node : List Decl → Option Node → Bool
+val_node ds (some (Nominal d)) = is_val ds d
+val_node ds other = false
+
+-- Whether the type at `h` is a `Val`'s.
+abbrev pub val_at : List Node → List Decl → ℕ → Bool
+val_at store ds h = val_node ds (get_elem? store h)
+
+-- The `Val` declaration a type value names, and the type as it shows; none for any other value.
+abbrev pub val_type : List Node → List Decl → Value → Option (ℕ × List ℕ)
+val_type st ds (typ (ty_a h) n) = elim (get_elem? st h) [
+  | some m ↦ elim m [ | Nominal d ↦ cond (is_val ds d) (some (d, n)) none | other ↦ none ]
+  | none ↦ none
+]
+val_type st ds other = none
+
+-- `Val{x}()` of declaration `d`, shown `n`: its instance, which has no fields. With arguments, rc1's
+-- `MethodError`, which needs `Val{x}`'s inner constructor as a method to list, isn't supported yet.
+abbrev pub val_new : ℕ → List ℕ → List Value → Outcome
+val_new d n [] = ok (instance d n (tuple (of_list [])))
+val_new d n vs = thrown (refused 1548)
+
 -- Whether Julia may have constructors that Verne lacks for a type with this node (#1052), so that finding
 -- none here says nothing of Julia's: a builtin's own (`Integer(1)`), but for `Any` and `Function`, which have
 -- none; a union's, a tuple's and a `Type{T}`'s; and `T(x::T) where T<:Number`, for a program's type under
@@ -39,7 +66,7 @@ is_ref ds d = elim (get_elem? ds d) [ | some dc ↦ eqb (Decl.wrapper dc) builti
 abbrev pub lacks_node : List Decl → Bool → Node → Bool
 lacks_node ds bare Any = false
 lacks_node ds bare (Nominal d) = (ltb d builtins-COUNT && not (eqb d builtins-FUNCTION)) || nominal_le ds d builtins-NUMBER
-  || (bare && not (fl.decl_abstract ds d)) || nt.is_named ds d || is_ref ds d
+  || (bare && not (fl.decl_abstract ds d)) || nt.is_named ds d || is_ref ds d || is_val ds d
 lacks_node ds bare other = true
 
 abbrev pub lacks_ctors : List Node → List Decl → ℕ → Bool → Bool
@@ -98,9 +125,11 @@ tuple_node other = false
 -- Whether the type at `h` is under `Number` (`Integer`, `Real`, a program's own number, `Union{Int, Bool}`…),
 -- so that Base's `(::Type{T})(x::T) where T<:Number` and Julia's `convert(T, x::Number) = T(x)::T` make
 -- its constructor with one argument, where no method of Verne's takes it, `convert(T, x)` (`ctor_convert`,
--- #1104); or a tuple type, whose constructor of a tuple Base defines as `convert` (`tuple_node`, #2344).
+-- #1104); or a tuple type, whose constructor of a tuple Base defines as `convert` (`tuple_node`, #2344); a
+-- NamedTuple's; or a `Val`'s (`val_at`, #2607).
 abbrev pub num_ctor : List Node → List Decl → ℕ → Bool
 num_ctor store ds h = sa.is_sub store ds h builtins-NUMBER || tuple_node (get_elem? store h) || nt.named_at ds (get_elem? store h)
+  || val_at store ds h
 
 -- The type a call is dispatched on, `Tuple{typeof(f), typeof(x)…}`, a type argument's `Core.TypeEgal{T}`, interned into the store: opaque to the
 -- tactic, which would otherwise take it apart.
@@ -163,12 +192,15 @@ named_new d n (tuple xs ∷ []) ds = cond (eqb (length (to_list xs)) (length (nt
 named_new d n (v ∷ []) ds = (thrown (refused 4604), ds)
 named_new d n vs ds = (thrown (refused 4603), ds)
 
--- A type called as a constructor that `num_ctor` allows: a NamedTuple's (`named_new`), else `convert(T, x)`
--- of the one argument (`convert_only`).
+-- A type called as a constructor that `num_ctor` allows: a `Val`'s (`val_new`, #2607), a NamedTuple's
+-- (`named_new`), else `convert(T, x)` of the one argument (`convert_only`).
 abbrev pub convert_one : Value → List Value → Defs → Outcome × Defs
-convert_one fv vs ds = elim (nt.named_type (Defs.store ds) (Defs.decls ds) fv) [
-  | some dn ↦ named_new dn.0 dn.1 vs ds
-  | none ↦ convert_only fv vs ds
+convert_one fv vs ds = elim (val_type (Defs.store ds) (Defs.decls ds) fv) [
+  | some dv ↦ (val_new dv.0 dv.1 vs, ds)
+  | none ↦ elim (nt.named_type (Defs.store ds) (Defs.decls ds) fv) [
+    | some dn ↦ named_new dn.0 dn.1 vs ds
+    | none ↦ convert_only fv vs ds
+  ]
 ]
 
 -- What `NamedTuple{names}`'s application gave, then its call on `vs` (#2044): the type made, constructed
@@ -191,6 +223,23 @@ partial_typed ns vs (s, none) ds = (thrown (refused 1541), d.with_store s ds)
 abbrev pub partial_new : List (List ℕ) → List Value → Defs → Outcome × Defs
 partial_new ns (tuple xs ∷ []) ds = partial_typed ns (tuple xs ∷ []) (t.typeof_v (Defs.store ds) (tuple xs)) ds
 partial_new ns vs ds = (thrown (refused 1540), ds)
+
+-- Whether a callee is Base's `Val` itself (#2607), the open wrapper `params` makes for it.
+abbrev pub val_callee : Value → Bool
+val_callee (typ (ty_g h k f) n) = eqb h pm.VAL_HEAD
+val_callee v = false
+
+-- What `Val{x}`'s application gave, then its call with no arguments (`convert_one`, so `val_new`).
+abbrev pub val_then : Outcome × Defs → Outcome × Defs
+val_then (ok fv, ds) = convert_one fv [] ds
+val_then (thrown e, ds) = (thrown e, ds)
+
+-- `Val(x)` (#2607), rc1's `Val(x) = Val{x}()` (base/essentials.jl:1203): `Val{x}` applied
+-- (`pm.apply_param`), then constructed. Another number of arguments (rc1's `MethodError`) isn't
+-- supported yet.
+abbrev pub val_call : List Value → Defs → Outcome × Defs
+val_call (v ∷ []) ds = val_then (pm.apply_param pm.VAL_HEAD (v ∷ []) ds)
+val_call vs ds = (thrown (refused 1549), ds)
 
 -- The names of a callee that is `NamedTuple{names}`, in open store `g`.
 abbrev pub partial_of : List gstore-GNode → Value → Option (List (List ℕ))

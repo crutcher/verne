@@ -63,11 +63,12 @@ const NO_WRAPPER = 65535
 # `NamedTuple`, whose instances are made at run time, Core's `DenseArray` and `Array` (#2058), which
 # only aliases instantiate, Core's abstract `Ref`, and Core's `GenericMemory` and `GenericMemoryRef`
 # (#2058, `Memory{T}`'s and `MemoryRef{T}`'s type names). Then type names placed
-# last (#2058: `AddrSpace`, which `Core.AddrSpace{Core}` instantiates), so that adding one leaves the
-# others' indices as they are.
+# last (#2058: `AddrSpace`, which `Core.AddrSpace{Core}` instantiates; #2607: Base's `Val`, whose
+# instances are made here with no fields, as rc1 declares it), so that adding one leaves the others' indices
+# as they are.
 const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name, DenseArray.body.body.name, Array.body.body.name, Ref.body.name,
     GenericMemory.body.body.body.name, GenericMemoryRef.body.body.body.name]
-const LATE_TYPENAMES = [Base.unwrap_unionall(Core.AddrSpace).name]
+const LATE_TYPENAMES = [Base.unwrap_unionall(Core.AddrSpace).name, Val.body.name]
 const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters) && !(T.name in LATE_TYPENAMES)];
     EXTRA_TYPENAMES; LATE_TYPENAMES])
 wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER
