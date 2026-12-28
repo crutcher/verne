@@ -71,7 +71,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -253,6 +253,7 @@ function main(argv: string[]): number {
     const found = [
       ...quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null)),
       ...removedButUsed(run, ROOT, "origin/main"),
+      ...definedTwice(run, ROOT, "origin/main"),
       ...importedButUndefined(run, ROOT, "origin/main"),
       ...deletedButImported(run, ROOT, "origin/main"),
       ...strayFiles(run, ROOT, "origin/main"),
