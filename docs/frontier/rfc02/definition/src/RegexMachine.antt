@@ -1,0 +1,236 @@
+-- How a pattern of PCRE2 is matched: a tree, and moves that try it at one start after the other.
+-- The pending alternatives are data here. A failed branch, a probe and
+-- the next starting position all draw from the same step budget.
+from julia.RegexClasses use Piece, ascii_space, member, word
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- What a quantifier's suffix makes it: nothing, `?` or `+`.
+pub data Mode : Type 0 where
+  greedy : Mode
+  lazy : Mode
+  possessive : Mode
+
+pub data Node : Type 0 where
+  unit : ℕ → Node                            -- one literal unit
+  charset : Bool → Bool → List Piece → Node  -- negation, caselessness, union
+  any : Bool → Node                          -- `.`, which takes a line feed only under `s` (true)
+  ranges : Bool → List ℕ → Node              -- a class: negated, and its ranges as `lo hi` pairs
+  blank : Node
+  cat : Node → Node → Node
+  alt : Node → Node → Node                   -- the left one first
+  group : ℕ → Node → Node                    -- capture group `g`, from 1
+  nest : Node → Node                         -- noncapturing group
+  rep : ℕ → Option ℕ → Mode → Node → Node    -- `{lo,hi}`, `hi` none for no bound
+  bol : Bool → Node                          -- `^`, true under `m`
+  eol : Bool → Node                          -- `$`, true under `m`
+  text_start : Node                          -- `\A`
+  text_end : Node                            -- `\z`
+  text_end_nl : Node                         -- `\Z`
+  boundary : Bool → Node                     -- `\b`, or `\B` (true)
+  look : Bool → Bool → ℕ → Node → Node       -- behind (else ahead), negated, a lookbehind's width
+  test_group : ℕ → Node → Node → Node       -- choose by participation of an earlier capture
+
+-- Each group's capture: where it starts and ends, if it took part.
+abbrev pub Caps : Type 0
+Caps = List (Option (ℕ × ℕ))
+
+-- No group has taken part yet.
+abbrev pub no_caps : ℕ → Caps
+no_caps zero = []
+no_caps (suc n) = none ∷ no_caps n
+
+-- Group `g`'s capture set to `c` (groups count from 0 here).
+abbrev pub set_cap : Caps → ℕ → Option (ℕ × ℕ) → Caps
+set_cap [] g c = []
+set_cap (x ∷ xs) zero c = c ∷ xs
+set_cap (x ∷ xs) (suc g) c = x ∷ set_cap xs g c
+
+pub data Frame : Type 0 where
+  next : Node → Frame
+  close : ℕ → ℕ → Frame
+  again : Bool → ℕ → Option ℕ → Node → ℕ → Frame  -- greedy, bounds, body, copies done
+  loop_end : Bool → ℕ → Node → ℕ → ℕ → Frame       -- after an unbounded copy
+  behind_done : ℕ → Frame
+  commit : Frame
+
+-- A retry restores all captures. A barrier isolates a lookaround or a
+-- possessive repeat. Success discards retries only up to that barrier.
+pub data Choices : Type 0 where
+  stop : Choices
+  retry : List Frame → ℕ → Caps → Choices → Choices
+  barrier : Bool → Bool → List Frame → ℕ → Caps → Choices → Choices  -- zero width, negative
+
+pub data Control : Type 0 where
+  run : List Frame → ℕ → Caps → Choices → Control
+  back : Choices → Control
+  cut : ℕ → Caps → Choices → Control
+
+pub data Found : Type 0 where
+  found : ℕ → ℕ → Caps → Found
+  no_match : Found
+  out_of_steps : Found
+  string_index_error : Found  -- only in RegexMatch, where Julia makes a SubString
+
+-- A unit at `i` that passes `p`.
+abbrev pub unit_is : List ℕ → ℕ → (ℕ → Bool) → Bool
+unit_is s i p = ltb i (length s) && p (get_or s i 0)
+
+abbrev pub in_ranges : ℕ → List ℕ → Bool
+in_ranges c [] = false
+in_ranges c (lo ∷ []) = false
+in_ranges c (lo ∷ hi ∷ rest) = (leb lo c && leb c hi) || in_ranges c rest
+
+-- The anchors' tests at `i`.
+abbrev pub at_bol : Bool → List ℕ → ℕ → Bool
+at_bol m s i = eqb i 0 || (m && ltb i (length s) && eqb (get_or s (i - 1) 0) 10)
+
+abbrev pub at_eol : Bool → List ℕ → ℕ → Bool
+at_eol m s i = eqb i (length s) || (eqb (get_or s i 0) 10 && ltb i (length s) && (m || eqb (suc i) (length s)))
+
+abbrev pub same : Bool → Bool → Bool
+same a b = cond a b (not b)
+
+abbrev pub at_boundary : Bool → List ℕ → ℕ → Bool
+at_boundary byte s i =
+    not (same (ltb 0 i && word byte (get_or s (i - 1) 0)) (unit_is s i (word byte)))
+
+abbrev pub present : Option (ℕ × ℕ) → Bool
+present none = false
+present (some span) = true
+
+abbrev pub pass : Bool → List Frame → ℕ → Caps → Choices → Control
+pass true rest j caps q = run rest j caps q
+pass false rest j caps q = back q
+
+abbrev pub reached : Option ℕ → ℕ → Bool
+reached none k = false
+reached (some h) k = leb h k
+-- Rule 2. A bounded repeat nests optional copies even for a nullable
+-- body. In an unbounded repeat the last required copy is already part
+-- of the loop. If it consumes nothing we must try the continuation.
+abbrev pub repeat_step : Bool → ℕ → Option ℕ → Node → ℕ → List Frame → ℕ → Caps → Choices → Control
+repeat_step g lo hi a k rest i caps q =
+    let tail : Frame = elim hi
+          [ some h ↦ again g lo (some h) a (suc k) | none ↦ loop_end g lo a (suc k) i ] in
+    let more = next a ∷ tail ∷ rest in
+    elim (ltb k lo)
+      [ true ↦ run more i caps q
+      | false ↦ elim (reached hi k)
+          [ true ↦ run rest i caps q
+          | false ↦ elim g
+              [ true ↦ run more i caps (retry rest i caps q)
+              | false ↦ run rest i caps (retry more i caps q) ] ] ]
+
+
+abbrev pub enter : Bool → List ℕ → Node → List Frame → ℕ → Caps → Choices → Control
+enter byte s (unit u) rest i caps q =
+    pass (unit_is s i (λ c. eqb c u)) rest (suc i) caps q
+enter byte s (any dotall) rest i caps q =
+    pass (unit_is s i (λ c. dotall || not (eqb c 10))) rest (suc i) caps q
+enter byte s (ranges neg rs) rest i caps q =
+    pass (unit_is s i (λ c. not (same neg (in_ranges c rs)))) rest (suc i) caps q
+enter byte s (charset neg fold items) rest i caps q =
+    pass (unit_is s i (λ c. not (same neg (member byte fold c items)))) rest (suc i) caps q
+enter byte s blank rest i caps q = run rest i caps q
+enter byte s (cat a b) rest i caps q = run (next a ∷ next b ∷ rest) i caps q
+enter byte s (alt a b) rest i caps q = run (next a ∷ rest) i caps (retry (next b ∷ rest) i caps q)
+enter byte s (group g a) rest i caps q = run (next a ∷ close g i ∷ rest) i caps q
+enter byte s (nest a) rest i caps q = run (next a ∷ rest) i caps q
+enter byte s (test_group g a b) rest i caps q =
+    run (next (cond (present (get_or caps (g - 1) none)) a b) ∷ rest) i caps q
+enter byte s (rep lo hi greedy a) rest i caps q = run (again true lo hi a 0 ∷ rest) i caps q
+enter byte s (rep lo hi lazy a) rest i caps q = run (again false lo hi a 0 ∷ rest) i caps q
+enter byte s (rep lo hi possessive a) rest i caps q =
+    run [ again true lo hi a 0, commit ] i caps (barrier false false rest i caps q)
+enter byte s (bol m) rest i caps q = pass (at_bol m s i) rest i caps q
+enter byte s (eol m) rest i caps q = pass (at_eol m s i) rest i caps q
+enter byte s text_start rest i caps q = pass (eqb i 0) rest i caps q
+enter byte s text_end rest i caps q = pass (eqb i (length s)) rest i caps q
+enter byte s text_end_nl rest i caps q = pass (at_eol false s i) rest i caps q
+enter byte s (boundary neg) rest i caps q = pass (not (same neg (at_boundary byte s i))) rest i caps q
+enter byte s (look behind neg w a) rest i caps q =
+    let below = barrier true neg rest i caps q in
+    elim behind
+      [ false ↦ run [ next a, commit ] i caps below
+      | true ↦ pass (leb w i) [ next a, behind_done i ] (i - w) caps below ]
+
+-- One move. Rule 1 follows from saving caps at a choice and updating just
+-- the group that closes. A later copy need not touch an earlier capture.
+abbrev pub step : Bool → List ℕ → Frame → List Frame → ℕ → Caps → Choices → Control
+step byte s (next a) rest i caps q = enter byte s a rest i caps q
+step byte s (close g o) rest i caps q = run rest i (set_cap caps (g - 1) (some (o, i))) q
+step byte s (again g lo hi a k) rest i caps q = repeat_step g lo hi a k rest i caps q
+step byte s (loop_end g lo a k b) rest i caps q =
+    run (cond (leb lo k && eqb i b) rest (again g lo none a k ∷ rest)) i caps q
+step byte s commit rest i caps q = cut i caps q
+step byte s (behind_done target) rest i caps q = cond (eqb i target) (cut i caps q) (back q)
+
+pub data Move : Type 0 where
+  done : Found → Move
+  continue_at : ℕ → Control → Move
+
+abbrev pub advance : Bool → List ℕ → Node → Caps → ℕ → Control → Move
+advance byte s root initial b (run [] i caps q) = done (found b i caps)
+advance byte s root initial b (run (a ∷ rest) i caps q) =
+    continue_at b (step byte s a rest i caps q)
+advance byte s root initial b (back stop) =
+    elim (ltb b (length s))
+      [ true ↦ continue_at (suc b) (run [ next root ] (suc b) initial stop)
+      | false ↦ done no_match ]
+advance byte s root initial b (back (retry rest i caps q)) =
+    continue_at b (run rest i caps q)
+advance byte s root initial b (back (barrier zero_width neg rest i caps q)) =
+    continue_at b (pass neg rest i caps q)
+advance byte s root initial b (cut j caps stop) = done out_of_steps  -- unreachable without a barrier
+advance byte s root initial b (cut j caps (retry rest i old q)) =
+    continue_at b (cut j caps q)
+advance byte s root initial b (cut j caps (barrier zero_width neg rest i old q)) =
+    continue_at b (pass (not neg) rest (cond zero_width i j) caps q)
+
+abbrev pub go : ℕ → Bool → List ℕ → Node → Caps → Move → Found
+go f byte s root initial (done result) = result
+go zero byte s root initial (continue_at b state) = out_of_steps
+go (suc f) byte s root initial (continue_at b state) =
+    go f byte s root initial (advance byte s root initial b state)
+
+abbrev pub search_at : ℕ → Bool → Node → ℕ → List ℕ → ℕ → Found
+search_at f byte root groups s b =
+    let caps = no_caps groups in go f byte s root caps (continue_at b (run [ next root ] b caps stop))
+
+-- From the start of an ASCII text, as `RegexReview` uses it.
+abbrev pub search : ℕ → Node → ℕ → List ℕ → Found
+search f root groups s = search_at f true root groups s 0
+
+-- Rule 3 is the parser's: under `x`, white space may sit between a quantifier and its `?` or `+`. What
+-- the parser does after a quantifier: the mode, and the pattern text left.
+
+abbrev pub mode_after : Bool → List ℕ → Mode × List ℕ
+mode_after x [] = (greedy, [])
+mode_after x (c ∷ rest) =
+    elim (x && ascii_space c) [ true ↦ mode_after x rest
+      | false ↦ cond (eqb c 63) (lazy, rest) (cond (eqb c 43) (possessive, rest) (greedy, c ∷ rest)) ]
+
+-- Rules 4 and 5 are the parser's too. A quantifier with nothing before it (rule 5) or after an
+-- assertion (rule 4) is PCRE2's compile error "quantifier does not follow a repeatable item".
+pub data Compiled : Type 0 where
+  ok : Node → Compiled
+  not_repeatable : Compiled
+
+abbrev pub is_assertion : Node → Bool
+is_assertion (bol m) = true
+is_assertion (eol m) = true
+is_assertion text_start = true
+is_assertion text_end = true
+is_assertion text_end_nl = true
+is_assertion (boundary negated) = true
+is_assertion other = false
+
+-- What the parser makes of a quantifier `{lo,hi}` in mode `m`, given the item before it, if any.
+abbrev pub quantify : Option Node → ℕ → Option ℕ → Mode → Compiled
+quantify none lo hi m = not_repeatable
+quantify (some a) lo hi m = cond (is_assertion a) not_repeatable (ok (rep lo hi m a))

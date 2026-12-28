@@ -1,0 +1,138 @@
+-- One pass with an explicit stack. A branch saves the expression to
+-- its left. A group saves the whole enclosing expression and its flags.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌
+from Prim.Native.String use String, len
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, true, false, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from julia.RegexTokens use Flags, Result, Units, atom, flags, got, plain, refuse, scalars, skip, units, ◌>>=◌
+from julia.RegexRepeat use repeat_token, suffix
+from julia.RegexGroups use Kind, Names, begin_group, change, conditional, finish_group, normal
+from julia.RegexMachine use Node, alt, cat, charset, blank, group, look, nest, rep, test_group
+
+pub record Pattern : Type 0 where
+  pub byte : Bool
+  pub tree : Node
+  pub groups : ℕ
+  pub names : Names
+
+pub record Scope : Type 0 where
+  pub kind : Kind
+  pub opts : Flags
+  pub left : Option Node
+  pub branch : Option Node
+
+abbrev pub fresh : Kind → Flags → Scope
+fresh k f = record { kind = k; opts = f; left = none; branch = none }
+
+pub record Reading : Type 0 where
+  pub scope : Scope
+  pub outer : List Scope
+  pub count : ℕ
+  pub labels : Names
+  pub text : Units
+
+abbrev pub branch_tree : Option Node → Node
+branch_tree none = blank
+branch_tree (some a) = a
+
+abbrev pub add : Option Node → Node → Node
+add none b = b
+add (some a) b = cat a b
+
+abbrev pub put : Reading → Node → Units → Result Reading
+put st a xs =
+    let f = st.scope.opts in
+    suffix f a (skip f xs) >>= λ p.
+    let scope = record st.scope { branch = some (add st.scope.branch p.0) } in
+    got (record st { scope = scope; text = p.1 })
+
+abbrev pub changed : Kind → Bool
+changed change = true
+changed k = false
+
+abbrev pub push : Reading → Units → Result Reading
+push st xs =
+    begin_group st.scope.opts st.count st.labels xs >>= λ h.
+    elim (changed h.kind)
+      [ true ↦ got (record st { scope = record st.scope { opts = h.opts }; text = h.rest })
+      | false ↦ cond (leb 200 (length st.outer)) (refuse "group nesting exceeds 200")
+          (got (record { scope = fresh h.kind h.opts; outer = st.scope ∷ st.outer;
+                         count = h.count; labels = h.labels; text = h.rest })) ]
+
+abbrev pub close : Reading → Units → Result Reading
+close st xs =
+    elim (st.outer)
+      [ [] ↦ refuse "unmatched closing parenthesis"
+      | parent ∷ tail ↦
+          finish_group st.scope.kind st.scope.left (branch_tree st.scope.branch) >>= λ a.
+          put (record st { scope = parent; outer = tail }) a xs ]
+
+abbrev pub combine : Kind → Option Node → Node → Result Node
+combine k none b = got b
+combine (conditional g) (some a) b = refuse "third conditional arm"
+combine k (some a) b = got (alt a b)
+
+abbrev pub divide : Reading → Units → Result Reading
+divide st xs =
+    combine st.scope.kind st.scope.left (branch_tree st.scope.branch) >>= λ a.
+    got (record st { scope = record st.scope { left = some a; branch = none }; text = xs })
+
+abbrev pub read_item : Reading → ℕ → Units → Result Reading
+read_item st c cs =
+    elim (eqb c b'(')
+      [ true ↦ push st cs
+      | false ↦ elim (eqb c b')')
+          [ true ↦ close st cs
+          | false ↦ elim (eqb c b'|')
+              [ true ↦ divide st cs
+              | false ↦ elim (repeat_token c)
+                  [ true ↦ refuse "quantifier without a repeatable item"
+                  | false ↦ atom st.scope.opts c cs >>= λ p. put st p.0 p.1 ] ] ] ]
+
+-- A limit on expansion keeps large nested counts outside this subset.
+-- This is a syntactic bound of our own, independent of PCRE's bytecode.
+abbrev pub copies : ℕ → Option ℕ → ℕ
+copies lo none = suc lo
+copies lo (some hi) = suc hi
+
+abbrev pub size : Node → ℕ
+size (cat a b) = suc (size a + size b)
+size (alt a b) = suc (size a + size b)
+size (test_group n a b) = suc (size a + size b)
+size (group g a) = suc (size a)
+size (nest a) = suc (size a)
+size (charset neg fold ps) = 4 + length ps
+size (look behind neg w a) = suc (size a)
+size (rep lo hi m a) = suc (copies lo hi * size a)
+size other = 1
+
+abbrev pub end_pattern : Reading → Result Pattern
+end_pattern st =
+    elim (st.outer)
+      [ parent ∷ tail ↦ refuse "missing closing parenthesis"
+      | [] ↦ combine normal st.scope.left (branch_tree st.scope.branch) >>= λ a.
+          cond (ltb 2000 (size a)) (refuse "repeat expansion exceeds 2000")
+            (got (record { byte = st.scope.opts.byte; tree = a; groups = st.count; names = st.labels })) ]
+
+-- Each move consumes at least one unit. One last move checks the stack.
+abbrev pub loop : ℕ → Reading → Result Pattern
+loop zero st = refuse "parser step limit"
+loop (suc k) st =
+    elim (skip st.scope.opts st.text)
+      [ [] ↦ end_pattern st
+      | c ∷ cs ↦ read_item st c cs >>= λ next. loop k next ]
+
+abbrev pub parse_units : Flags → Units → Result Pattern
+parse_units f xs =
+    loop (suc (length xs)) (record { scope = fresh normal f; outer = [];
+                                     count = 0; labels = []; text = xs })
+
+abbrev pub parse : String → String → Result Pattern
+parse pattern options =
+    elim (ltb 2048 (len pattern) || ltb 64 (len options))
+      [ true ↦ refuse "pattern or flags too long"
+      | false ↦ flags plain (scalars options) >>= λ f.
+          parse_units f (units f.byte pattern) ]
