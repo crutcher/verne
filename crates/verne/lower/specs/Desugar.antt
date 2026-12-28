@@ -1008,20 +1008,78 @@ abbrev pub kwd_first : List Expr → Bool
 kwd_first [] = false
 kwd_first (p ∷ ps) = doc_root Parameters p
 
+-- ---- `kws...` (#1851, layer d)
+--
+-- A rest keyword, `kws...`, last among the keyword parameters: the body method takes it after the named
+-- keywords, as `Base.pairs` of the keywords no name takes (desugaring.jl:2770). The plain methods pass
+-- `Base.pairs(Core.NamedTuple())`; a sorter passes `Base.pairs(Base.structdiff(#kws#, NamedTuple{(:k, …)}))`,
+-- or `Base.pairs(#kws#)` with no named keyword, and makes no `Base.kwerr` check. Each is bound to the rest's
+-- name by a hard `let` around the body's call, as rc1's sorter binds its `kws...`. rc1 types the body's
+-- parameter `Base.pairs(Core.NamedTuple)`; it is untyped here, as `#kws#` is (eval has no `Base.Pairs` yet,
+-- #2041, #2045).
+
+-- A rest keyword's name, by its parameter's spine: `kws...`.
+abbrev pub rest_shape : Expr → List Expr → Option (List ℕ)
+rest_shape (e_head h sp) (e_sym x _ ∷ []) = cond (same_head h Splat) (some x) none
+rest_shape h args = none
+
+abbrev pub rest_name : Expr → Option (List ℕ)
+rest_name p = rest_shape (spine (unspec p)).0 (spine (unspec p)).1
+
+-- The keyword parameters, given the latest first, without the rest keyword, and its name.
+abbrev pub kwd_rest : List Expr → List Expr × Option (List ℕ)
+kwd_rest [] = ([], none)
+kwd_rest (p ∷ ps) = elim (rest_name p) [ | some x ↦ (ps, some x) | none ↦ (p ∷ ps, none) ]
+
+-- The named keywords, then the rest keyword as one more, which the body method takes after them; its
+-- default, `e_kw`, is never read (`rest_let` binds it).
+abbrev pub with_rest : List (List ℕ × Option PType × Expr) → Option (List ℕ) → List (List ℕ × Option PType × Expr)
+with_rest ks none = ks
+with_rest ks (some x) = ks ++ ((x, none, e_kw) ∷ [])
+
+-- `Base.pairs(c)`.
+abbrev pub pairs_of : Core → Core
+pairs_of c = capply (head Call) (top_ref (bytes "pairs") ∷ c ∷ [])
+
+-- The rest keyword bound to `v` by a hard `let` around the body's call `c`.
+abbrev pub rest_let : Option (List ℕ) → Core → Core → Core
+rest_let none v c = c
+rest_let (some x) v c = let_in hard x v c
+
+-- A plain method's rest: `Base.pairs(Core.NamedTuple())`.
+abbrev pub rest_plain : Core
+rest_plain = pairs_of (capply (head Call) (core_ref (bytes "NamedTuple") ∷ []))
+
+-- A sorter's rest: the keywords no name takes, `Base.structdiff(#kws#, NamedTuple{(:k, …)})`'s pairs.
+abbrev pub rest_sorted : List (List ℕ × Option PType × Expr) → Core
+rest_sorted [] = pairs_of (ref (bytes "#kws#"))
+rest_sorted (k ∷ ks) = pairs_of (capply (head Call) (top_ref (bytes "structdiff") ∷ ref (bytes "#kws#")
+  ∷ capply (head Call) (core_ref (bytes "apply_type") ∷ core_ref (bytes "NamedTuple") ∷ kws_names (k ∷ ks) ∷ []) ∷ []))
+
+-- The sorter's end: `kws_tail`'s check, then the body's call `c`; with a rest keyword, its binding around `c`.
+abbrev pub kws_end : List (List ℕ × Option PType × Expr) → Option (List ℕ) → List (List ℕ × Option PType)
+  → List (List ℕ × Option PType × Expr) → Core → Core
+kws_end ks none req opt c = kws_tail ks req opt c
+kws_end ks (some x) req opt c = let_in hard x (rest_sorted ks) c
+
 -- A definition of `f` with keywords, its `parameters` block first among its parameters: `function f end`,
 -- the body method, then the plain methods. Refused (`bad`): a keyword with no default, whose default would
--- throw `UndefKeywordError`, and `kws...` (each a keyword `scan` puts among the required); and what `scan`
--- refuses of the positional parameters.
+-- throw `UndefKeywordError` (each a keyword `scan` puts among the required), a rest keyword anywhere but
+-- last; and what `scan` refuses of the positional parameters.
 abbrev pub kwd_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
 kwd_def d f at [] body = bad
 kwd_def d f at (kp ∷ pos) body =
-  let k = scan ([], [], true) (spine kp).1 in
+  let r = kwd_rest (reverse (spine kp).1) in
+  let k = scan ([], [], true) (reverse r.0) in
   let s = scan ([], [], true) pos in
+  let ks = with_rest k.1 r.1 in
   cond (k.2 && eqb (length k.0) 0 && s.2)
-    (seq (fn_decl f) (seq (method (kwd_mark f at) at (kwd_sig f k.1 s.0 s.1) body)
-      (seq (methods_split d f at s.0 s.1 [] s.1 (kwd_lets d (kwd_call (bytes "#self#") (kwd_mark f at) k.1 s.0 s.1) k.1))
+    (seq (fn_decl f) (seq (method (kwd_mark f at) at (kwd_sig f ks s.0 s.1) body)
+      (seq (methods_split d f at s.0 s.1 [] s.1
+          (kwd_lets d (rest_let r.1 rest_plain (kwd_call (bytes "#self#") (kwd_mark f at) ks s.0 s.1)) k.1))
         (seq (methods_split d [] at (kws_req f ++ s.0) s.1 [] s.1
-          (kws_binds d (kws_tail k.1 s.0 s.1 (kwd_call (bytes "#kwself#") (kwd_mark f at) k.1 s.0 s.1)) k.1 (map kw_type (spine kp).1)))
+          (kws_binds d (kws_end k.1 r.1 s.0 s.1 (kwd_call (bytes "#kwself#") (kwd_mark f at) ks s.0 s.1)) k.1
+            (map kw_type (reverse r.0))))
           (ref f)))))
     bad
 
