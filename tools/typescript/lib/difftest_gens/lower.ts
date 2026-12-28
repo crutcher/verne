@@ -422,11 +422,64 @@ export function genScopeTle(c: Choices): bigint {
   return textInt(stmt(1n + c.draw(2)));
 }
 
+/**
+ * Structs with parameters (#1702): up to two abstract types, then one or two structs, each with one or two
+ * parameters, plain or bounded by a name (a builtin abstract type or one defined before), under `Any` or one
+ * of those types, mutable or not, its fields typed by a parameter, a name, a union or nothing. Then printed:
+ * a struct's name, its type (`UnionAll`), its instance at arguments in or out of the bounds (declared
+ * builtin types, another struct's instance), that instance's type, and whether two instances are the same
+ * (`===`). An argument outside its bound ends the run with Julia's `TypeError`. Default constructors are
+ * #1703's, so no value is built.
+ */
+function genParamRunProgram(c: Choices): bigint {
+  const abstract = ["Real", "Number", "Integer", "Signed", "AbstractFloat", "Any"];
+  // Declared types only: `instantiate_struct` doesn't take `Any`, a union, a tuple or `Type{…}` yet.
+  const args = ["Int", "Int64", "Float64", "Bool", "String", "Nothing", "Real", "Integer", "Symbol", "Number", "Signed", "AbstractFloat"];
+  const stmts: string[] = [];
+  const supers: string[] = [];
+  for (let k = 0n, n = c.draw(2); k < n; k++) {
+    const name = `A${k}`;
+    stmts.push(`abstract type ${name} <: ${ix(abstract, c.draw(abstract.length - 1))} end`);
+    abstract.push(name);
+    supers.push(name);
+  }
+  const structs: [string, number][] = [];
+  for (let k = 0n, n = 1n + c.draw(1); k < n; k++) {
+    const name = `P${k}`;
+    const ps = ["T", "U"].slice(0, 1 + Number(c.draw(1)));
+    const bounded = ps.map((p) => (c.draw(1) !== 0n ? p : `${p}<:${ix(abstract, c.draw(abstract.length - 1))}`));
+    const sup = supers.length && c.draw(1) !== 0n ? ` <: ${ix(supers, c.draw(supers.length - 1))}` : "";
+    const word = ix(["struct ", "mutable struct "], c.draw(1));
+    const field = (i: bigint) => ix([`x${i}`, `x${i}::${ix(ps, c.draw(ps.length - 1))}`, `x${i}::Int`, `x${i}::Union{Int, Nothing}`], c.draw(3));
+    let fields = "";
+    for (let i = 0n, m = c.draw(2); i < m; i++) fields += `\n    ${field(i)}`;
+    stmts.push(`${word}${name}{${bounded.join(", ")}}${sup}${fields}\nend`);
+    structs.push([name, ps.length]);
+    args.push(`${name}{Int${ps.length === 2 ? ", Bool}" : "}"}`);
+  }
+  const inst = (s: [string, number]) => {
+    const xs: string[] = [];
+    for (let i = 0; i < s[1]; i++) xs.push(ix(args, c.draw(args.length - 1)));
+    return `${s[0]}{${xs.join(", ")}}`;
+  };
+  for (let j = 0n, n = 1n + c.draw(5); j < n; j++) {
+    const s = structs[Number(c.draw(structs.length - 1))] as [string, number];
+    const k = c.draw(4);
+    if (k === 0n) stmts.push(`println(${s[0]})`);
+    else if (k === 1n) stmts.push(`println(typeof(${s[0]}))`);
+    else if (k === 2n) stmts.push(`println(typeof(${inst(s)}))`);
+    else if (k === 3n) stmts.push(`println(${inst(s)} === ${inst(s)})`);
+    else stmts.push(`println(${inst(s)})`);
+  }
+  return textInt(stmts.join("\n"));
+}
+
 export const GENERATORS: Record<string, Generator> = {
   scopeknown: genScopeKnown,
   scopetle: genScopeTle,
   typerun: genTypeRunProgram,
   lowerrun: genLowerRunProgram,
+  paramrun: genParamRunProgram,
   indexrun: genIndexRunProgram,
 };
 
@@ -440,6 +493,8 @@ export const CRATE: Crate = {
     run: ["lowerrun"],
     // The same programs run by the machine (#921): the other evaluator, which agrees.
     mrun: ["lowerrun"],
+    // Structs with parameters (#1702), run as `run` runs them.
+    params: ["paramrun"],
     types: ["typerun"],
   },
 };
