@@ -19,23 +19,25 @@ use syntax::tree::Head;
 
 use crate::builtins;
 use crate::ops;
-use crate::process::{self, BindingKind, Cell, Defs, Event, Global, Stream};
+use crate::process::{self, BindingKind, Cell, Defs, Event, Global, PartKind, Partition, Stream};
+use dispatch::Range;
 
 ghost { use Rattle.eval.specs.Eval as e };
 
 ghost { use Rattle.facts.specs.Lemmas.State as st };
 
 ghost { use Rattle.base.specs as bs };
-/// A global: its name and value.
+/// A global: its name and value, and the version its partition opens at (#2876).
 #[derive(Drop)]
 pub struct Binding {
     pub name: Vec<u8>,
     pub value: Value,
+    pub opened: u64,
 }
 
 impl Model for Binding {
     ghost Value = { e.Binding };
-    ghost Binding = { λ name value. record { name = name; value = value } };
+    ghost Binding = { λ name value opened. record { name = name; value = value; opened = opened } };
 }
 
 /// The globals, in the order they were first set, and the events so far: writes to stdout (#367).
@@ -49,13 +51,15 @@ pub struct State {
     pub heap: Vec<Cell>,
     /// And the store's version it runs at (#2878): what a call reads, as the machine's frame's.
     pub at: u64,
+    /// And the store's newest version (#2876): one more for each new global.
+    pub version: u64,
     /// And the seals (#3426): Base's, as a process starts with it, since the tree evaluator runs no Base source.
     pub seals: Vec<crate::process::Seal>,
 }
 
 impl Model for State {
     ghost Value = { e.State };
-    ghost State = { λ globals trace defs heap at seals. record { globals = globals; trace = trace; defs = defs; heap = heap; at = at; seals = seals } };
+    ghost State = { λ globals trace defs heap at version seals. record { globals = globals; trace = trace; defs = defs; heap = heap; at = at; version = version; seals = seals } };
 }
 
 /// What a builtin printed, as a write to stdout; nothing printed is no event (`e.emit`).
@@ -116,19 +120,34 @@ fn lookup(globals: &[Binding], n: &[u8]) -> Option<Value>
     None
 }
 
-/// A global set (`e.bind`).
-fn bind(globals: &mut Vec<Binding>, n: &[u8], v: Value)
-    ensures { globals.new ≡ e.bind n.now v globals.old }
+/// A global set by a change closing at version `w` (`e.bind`): whether it was new (`e.fresh`).
+fn bind(globals: &mut Vec<Binding>, w: u64, n: &[u8], v: Value) -> bool
+    requires { w + 1 < 2 ^ 64 }
+    ensures { globals.new ≡ e.bind w n.now v globals.old }
+    ensures { result ≡ e.fresh n.now globals.old }
 {
     let mut k: usize = 0;
     while k < globals.len() {
         if same(&globals[k].name, n) {
             globals[k].value = v;
-            return;
+            return false;
         }
         k += 1;
     }
-    globals.push(Binding { name: copy(n), value: v });
+    globals.push(Binding { name: copy(n), value: v, opened: w + 1 });
+    true
+}
+
+/// A global set (`e.set_global`, #2876): a new one advances the version.
+fn set_global(n: &[u8], v: Value, st: &mut State)
+    ensures { st.new ≡ e.set_global n.now v st.old }
+{
+    let room = st.version < 18446744073709551615;
+    let w = if room { st.version } else { st.version - 1 };
+    let fresh = bind(&mut st.globals, w, n, v);
+    if fresh & room {
+        st.version = st.version + 1;
+    }
 }
 
 /// A name's value (`e.read_var`).
@@ -355,14 +374,19 @@ fn callee(x: &Expr) -> Option<Vec<u8>>
     }
 }
 
-/// Statements in order (`e.seq`).
-fn seq(f: u64, x: &Expr, st: &mut State) -> Outcome
-    ensures { result ≡ (e.seq (e.eval f) x.now st.old).0 }
-    ensures state { st.new ≡ (e.seq (e.eval f) x.now st.old).1 }
+/// Statements in order (`e.seq`): a top-level one after another from the newest version (#2876).
+fn seq(f: u64, top: bool, x: &Expr, st: &mut State) -> Outcome
+    ensures { result ≡ (e.seq top (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.seq top (e.eval f) x.now st.old).1 }
 {
     match x {
-        Expr::App(pair) => match seq(f, &pair.0, st) {
-            Outcome::Ok(_) => eval(f, &pair.1, st),
+        Expr::App(pair) => match seq(f, top, &pair.0, st) {
+            Outcome::Ok(_) => {
+                if top {
+                    st.at = st.version;
+                }
+                eval(f, &pair.1, st)
+            }
             Outcome::Thrown(err) => Outcome::Thrown(err),
         },
         _ => Outcome::Ok(Value::Nothing),
@@ -507,6 +531,10 @@ fn named_call(n: &[u8], vs: Vec<Value>, st: &mut State) -> Outcome
     ensures state { st.new ≡ (e.named_call n.now vs st.old).1 }
 {
     if builtins::proc_op(builtins::op_of(n)) {
+        // The world counter, the evaluator's newest version (#2876).
+        if ops::is_get_world_counter(builtins::op_of(n)) {
+            return crate::reflect::world_call(&vs, st.version);
+        }
         // A call on a module (#2352), on Main's bindings as a process holds them.
         if crate::modules::is_module_call(builtins::op_of(n), &vs) {
             let gs = state_globals(st);
@@ -517,7 +545,7 @@ fn named_call(n: &[u8], vs: Vec<Value>, st: &mut State) -> Outcome
             let r = crate::modules::module_call(builtins::op_of(n), &vs, &gs, &[], &[]);
             // The global it assigns, if any (`e.set_global`): Main's, as the tree evaluator makes no module.
             if let Some((_, x, v)) = crate::modules::module_store(builtins::op_of(n), &vs, &gs, &[]) {
-                bind(&mut st.globals, &x, v);
+                set_global(&x, v, st);
             }
             return r;
         }
@@ -550,7 +578,7 @@ fn state_globals(st: &State) -> Vec<Global>
 {
     let mut gs = crate::process::module_globals();
     for b in st.globals.iter() {
-        gs.push(process::global_of(b.name.clone(), BindingKind::Assigned(b.value.clone())));
+        gs.push(Global { name: b.name.clone(), part: Partition { live: Range { first: b.opened, last: None }, kind: PartKind::Var }, older: Vec::new(), cell: Some(b.value.clone()) });
     }
     gs
 }
@@ -966,7 +994,7 @@ fn store_var(n: &[u8], v: Value, st: &mut State) -> Outcome
     match named_module(n) {
         Some(m) => Outcome::Thrown(crate::process::assign_error(n, &Some(crate::process::BindingKind::Constant(m)))),
         None => {
-            bind(&mut st.globals, n, v.clone());
+            set_global(n, v.clone(), st);
             Outcome::Ok(v)
         }
     }
@@ -1029,7 +1057,7 @@ fn node(f: u64, h: Head, x: &Expr, st: &mut State) -> Outcome
     ensures state { st.new ≡ (e.node (e.eval f) h x.now st.old).1 }
 {
     if same_head(h, Head::Toplevel) | same_head(h, Head::Block) {
-        seq(f, x, st)
+        seq(f, same_head(h, Head::Toplevel), x, st)
     } else if same_head(h, Head::Call) {
         // `x^-1` is `Base.literal_pow`'s in Julia (#940).
         if ast::literal_power(x) {
@@ -1081,7 +1109,7 @@ pub fn run(fuel: u64, x: &Expr, out: &mut Vec<u8>) -> Outcome
 {
     let defs = crate::process::start_defs();
     let seals = crate::process::start_seals(defs.decls.len());
-    let mut st = State { globals: Vec::new(), trace: Vec::new(), defs, heap: Vec::new(), at: crate::process::START_VERSION, seals };
+    let mut st = State { globals: Vec::new(), trace: Vec::new(), defs, heap: Vec::new(), at: crate::process::START_VERSION, version: crate::process::START_VERSION, seals };
     let o = eval(fuel, x, &mut st);
     process::stdout_of(&st.trace, out);
     o
