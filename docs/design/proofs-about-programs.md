@@ -155,7 +155,7 @@ already sets Juliette beside Julia 1.14; this table sets it beside Verne.
 |---|---|---|
 | `M • md` (E-MD) | `define_method`, which adds an entry with a first world | JuliaLowering puts a `latestworld` after it; so does Verne's lowering |
 | `⦇X[m(v)]⦈ → ⦇X[⦇m(v)⦈_M]⦈` (E-CallGlobal: a top-level call takes a snapshot) | a run's frame starts in the newest world (`entry`, `EvalIr.antt:62-67`) and moves on at each `latestworld` | 1.14, and Verne, take the snapshot per top-level statement, not per global call (`world-age.md`) |
-| `⦇X[m(v)]⦈_M′ → …` (E-CallLocal: dispatch in the frame's table) | `dispatch` in `Machine.world`; a callee's frame keeps its caller's world (`call_entry`, `:214-219`) | |
+| `⦇X[m(v)]⦈_M′ → …` (E-CallLocal: dispatch in the frame's table) | `dispatch` at `frame_at` (the frame's version handle, #2878); a callee's frame starts at its caller's (`entry_frame`, `call_entry`) | |
 | `getmd = min ∘ applicable ∘ latest` | `live w e`, then `applicable` and `decide` (`dispatch/specs/Lib.antt:24-69`) | `latest` drops an older method with an equivalent signature; Verne keeps both, and the newer one wins |
 | `⦇e⦈` anywhere: `eval`, `invokelatest` | none: no `eval` or `invokelatest` builtin | |
 | no globals | world-aged bindings (`world-age.md`, binding partitions) | |
@@ -168,7 +168,7 @@ already sets Juliette beside Julia 1.14; this table sets it beside Verne.
 | Thm 4.2: progress | As "no run ends in `unsupported`" for a named fragment | the fragment's predicate, and the aborts kept apart (R1) | that fragment |
 | Thm 4.3: determinism | **Free:** `eval_ir` and `run_program` are functions | – | all |
 | Lemma 4.4–4.5: context irrelevance | The useful analogue is a **world frame**: dispatch in world `w` is unchanged by entries whose first world is after `w` | proved: `world-frame` (`dispatch/lemmas/Frame.antt`, #2111) | every contract about a function, in a world |
-| E-CallLocal as an invariant: a running call doesn't see later definitions | Statable: with no `latestworld` in the code, every step keeps `Machine.world` | an induction over `run_from_with`, callee frames included | programs that define methods between calls |
+| E-CallLocal as an invariant: a running call doesn't see later definitions | Statable: with no `latestworld` in the code, every step keeps `frame_at` | an induction over `run_from_with`, callee frames included | programs that define methods between calls |
 | Lemma 4.6–4.9, Thm 4.10: table optimization (inlining, direct calls, specialization) is correct | No | `invoke`, the compile crate, an optimization relation. Juliette's inlining applies only to value arguments, so that effects aren't repeated (Fig. 16). That is the same condition as rewriting code that can't throw and can't observe reflection | – |
 
 **Covered fragment:** top-level definitions, calls and redefinition between statements, without
@@ -221,7 +221,7 @@ pub and-unstable : (Stable Int64 P and_stmt is_int → ⊥) × (Stable Int64 P a
 ```antt
 -- Code with no `latestworld` runs every step, its calls' bodies included, in the world it started in.
 pub world-kept : (ci : CodeInfo) → NoLatest ci → (bs : Option (List CodeInfo)) → AllNoLatest bs
-    → (d f i : ℕ) (m : Machine) → Machine.world (run_from_with (runner bs d) bs ci f i m).1 ≡ Machine.world m
+    → (d f i : ℕ) (m : Machine) → frame_at (run_from_with (runner bs d) bs ci f i m).1 ≡ frame_at m
 ```
 
 - **Cost:** the most of the three. It is an induction over `run_from_with`, with the callee's frame
