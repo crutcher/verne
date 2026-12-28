@@ -83,7 +83,7 @@ class FakeProject:
 
     def pr_node(self, p):
         """A pull request's project item, with its content, as the queries ask for it."""
-        return {"id": p["id"], "status": {"name": p["status"]} if p["status"] else None,
+        return {"id": p["id"], "status": {"name": p["status"], "updatedAt": p.get("status_at")} if p["status"] else None,
                 "agent": {"text": p["agent"]} if p["agent"] else None,
                 "content": {"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
                             "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
@@ -144,6 +144,10 @@ class FakeProject:
         return {"duration": self.duration, "iterations": self.iterations, "completedIterations": []}
 
     def __call__(self, query, **v):
+        if "LabeledEvent" in query:  # handoff_labelled_at: self.labelled is {number: [(label, at)]}
+            return {"repository": {f"p{n}": {"timelineItems": {"nodes": [
+                {"createdAt": at, "label": {"name": name}} for name, at in getattr(self, "labelled", {}).get(int(n), [])]}}
+                for n in re.findall(r"\bp(\d+): pullRequest", query)}}
         if "projectsV2" in query:
             return {"user": {"projectsV2": {"nodes": [
                 {"id": "P", "title": "Another project", "fields": {"nodes": []}},
@@ -1742,6 +1746,37 @@ class HandoffTest(unittest.TestCase):
             schedule.sync_handoff(proj, apply=True, repo_prs=repo)
         self.assertEqual(fake.writes, 0)
         self.assertIn("no Handoff option", out.getvalue())
+
+    def test_sync_gives_handoff_to_a_label_newer_than_the_status(self):
+        # #3182: Auto-add put a contributor's PR in Backlog when `float` went on; `handoff` came later,
+        # so the label is newer than the Status and wins. A Status set after the label (triage) stays.
+        t0, t1, t2 = "2026-12-27T23:39:29Z", "2026-12-28T02:19:02Z", "2026-12-28T05:00:00Z"
+        prs = [(70, "napes", "Backlog", ["handoff"], "main", "a"),   # Auto-add's Backlog, then the label
+               (71, "napes", "Backlog", ["handoff"], "main", "b"),   # labelled, then triaged to Backlog
+               (72, "napes", "Float", ["handoff"], "main", "c"),     # float swapped for handoff
+               (73, "napes", "Backlog", ["handoff"], "main", "d"),   # no label event read: left alone
+               (74, "napes", "Handoff", ["handoff"], "main", "e")]   # in step: not asked about
+        fake, proj = self.use([(1, 10, "OPEN")], prs=prs)
+        for p, at in zip(fake.prs, (t0, t2, t0, t0, t0)):
+            p["status_at"] = at
+        fake.labelled = {70: [("float", t0), ("handoff", t1)], 71: [("handoff", t1)],
+                         72: [("handoff", t0), ("float", t0), ("handoff", t1)]}
+        asked = []
+        real = schedule.handoff_labelled_at
+        def spy(numbers):
+            asked.append(list(numbers))
+            return real(numbers)
+        repo = [self.pr(n, "main", h, labels=["handoff"], issue=f"C{n}") for n, h in
+                ((70, "a"), (71, "b"), (72, "c"), (73, "d"), (74, "e"))]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            plan = schedule.sync_handoff(proj, repo_prs=repo, labelled_at=spy)
+        self.assertEqual([(c["number"], c["item"], c.get("was")) for c in plan],
+                         [(70, "I70", "Backlog"), (72, "I72", "Float")])
+        self.assertEqual(asked, [[70, 71, 72, 73]])  # one query, and not for #74
+        self.assertIn("#70: Status Backlog -> Handoff  (labelled handoff after it)", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.sync_handoff(proj, apply=True, repo_prs=repo)
+        self.assertEqual([p["status"] for p in fake.prs], ["Handoff", "Backlog", "Handoff", "Backlog", "Handoff"])
 
     def test_audit_flags_float_and_unhanded_prs(self):
         now = schedule.datetime.datetime(2027, 1, 20, tzinfo=schedule.datetime.timezone.utc)
