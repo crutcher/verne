@@ -13,6 +13,12 @@ struct DivideError         <: Exception
     DivideError() = new()
 end
 
+#@ base/boot.jl:502-505
+struct ConcurrencyViolationError <: Exception
+    msg::AbstractString
+    ConcurrencyViolationError(msg::AbstractString) = new(msg)
+end
+
 #@ base/boot.jl:513-518
 struct DomainError <: Exception
     val
