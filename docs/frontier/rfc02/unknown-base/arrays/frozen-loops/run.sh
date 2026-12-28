@@ -36,6 +36,9 @@ normal() { nice -n 19 "$ANTT" nf -j 2 --step-limit 230000000 --memory-limit 3GiB
 # With folds/, each call apart, so that one that fails doesn't stop the others. findmin comes along there, and doesn't count.
 folds() {
   "${julia[@]}" "$arrays/folds/synth.jl" "$1" > synth.log 2>&1 || { tail synth.log; return 1; }
+  awk -F'\t' -v lot="$2" 'NR == FNR { name[$1] = $2; next }
+    sub(/^Skip /, "") && sub(/ unmodelled slot$/, "") { list = list " " name[$0] }
+    END { print lot " draw, what they keep from turn to turn is not in the grammar of folds/:" list }' "$1" synth.log
   bun "$arrays/folds/probe.ts"
   library
   mv meta all
@@ -62,7 +65,7 @@ lot() {
   mkdir "$dir/$1"
   cp -R "$dir/openbase" "$dir/$1/"
   cd "$dir/$1/openbase"
-  folds "$table"
+  folds "$table" "$1"
   for f in src/Fold[0-9]*.antt; do if [[ -e $f ]]; then echo "$(basename "$f" .antt)"; fi; done > by-folds
   scans "$table"
   "${julia[@]}" "$here/trials.jl" "$table"
