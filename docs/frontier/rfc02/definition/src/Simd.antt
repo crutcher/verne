@@ -1,0 +1,126 @@
+-- The four pieces of LLVM code that Random.XoshiroSimd runs, each recognized by its whole text, and the funnel shift that it calls. LLVM itself isn't
+-- defined. The only vectors are those of eight UInt64.
+from Prim.Native.Nat use ℕ, bit_xor, log2, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some, none
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use
+    Arg, Frame, Text, Ty, Val, Vals, arg, bits, call, constant, empty, eval, global, lit, more, named, ref, ssa, struct, typ
+from julia.Lists use all_of, at1, len, same
+from julia.Types use decl, given, pack, same_ty
+from julia.Verbs use Do, definitions, give, ◌>>=◌
+from julia.Globals use meaning, it_is
+from julia.Memory use read_text
+from julia.Rows use not_yet
+
+-- The compiler has to know the types when it compiles the call: literals, constants, and what Core.apply_type makes of them. Any other call stops here.
+abbrev pub fixed_args : (Arg → Do Bool) → List Arg → Do Bool
+fixed_args check [] = give true
+fixed_args check (x ∷ xs) = do
+  ok ← check x
+  cond ok (fixed_args check xs) (give false)
+
+abbrev pub fixed : ℕ → Frame → Arg → Do Bool
+fixed zero f a = give false
+fixed (suc n) f (lit _) = give true
+fixed (suc n) f (global m x) = do
+  v ← meaning f.world m x
+  give (elim v [ it_is (constant (some _)) ↦ true | _ ↦ false ])
+fixed (suc n) f (ssa k) = elim (at1 f.body.code k) [
+    some (eval (arg a)) ↦ fixed n f a
+  | some (eval (call (global zero x ∷ args))) ↦
+      cond (same x (bytes "apply_type")) (fixed_args (fixed n f) args) (give false)
+  | _ ↦ give false
+  ]
+fixed _ _ _ = give false
+
+-- The statement that runs has the text itself in it.
+abbrev pub direct : List Frame → Do Bool
+direct [] = give false
+direct (f ∷ _) = elim (at1 f.body.code f.pc) [
+    some (eval (call (fn ∷ lit (ref _ _) ∷ rt ∷ ats ∷ _))) ↦ fixed_args (fixed 12 f) [ fn, rt, ats ]
+  | _ ↦ give false
+  ]
+
+abbrev pub modulus : ℕ
+modulus = 2 ^ 64
+
+-- The bits of the Float64 x / 2^53, where x is the high 53 bits. It's exact: the division changes only the exponent.
+abbrev pub fraction : ℕ → ℕ
+fraction a =
+  let x = a / (2 ^ 11) in
+  let e = log2 x in
+  cond (eqb x 0) 0 ((969 + e) * (2 ^ 52) + x * (2 ^ (52 - e)))
+
+abbrev pub funnel : ℕ → ℕ → ℕ → ℕ
+funnel a b k =
+  let shift = k % 64 in
+  (a * (2 ^ shift)) % modulus + b / (2 ^ (64 - shift))
+
+abbrev pub element : Ty → Val → Do ℕ
+element e (struct u (more (bits v x) empty)) = cond (same_ty e u && same_ty K.UInt64 v)
+  (give x) (not_yet "llvmcall: element type")
+element e _ = not_yet "llvmcall: element"
+
+abbrev pub combine : Ty → (ℕ → ℕ → ℕ → ℕ) → Vals → Vals → Vals → Do Vals
+combine e op empty empty empty = give empty
+combine e op (more x xs) (more y ys) (more z zs) = do
+  a ← element e x
+  b ← element e y
+  c ← element e z
+  rest ← combine e op xs ys zs
+  give (more (struct e (more (bits K.UInt64 (op a b c)) empty)) rest)
+combine _ _ _ _ _ = not_yet "llvmcall: vector lengths"
+
+abbrev pub is_vector : Ty → Do Bool
+is_vector (named k (more (typ (named id (more (typ u) empty))) ps)) = do
+  D ← definitions
+  let e = named id (more (typ u) empty)
+  give (eqb k K.Tuple′ && same_ty K.UInt64 u && same_ty (named k ps) (named k (pack (all_of 7 (typ e)))) &&
+    elim (decl D e) [ some d ↦ eqb d.home 0 && same d.name (bytes "VecElement") | none ↦ false ])
+is_vector _ = give false
+
+abbrev pub vector_op : (ℕ → ℕ → ℕ → ℕ) → Ty → Val → Val → Val → Do Val
+vector_op op t (struct a xs) (struct b ys) (struct c zs) = do
+  ok ← is_vector t
+  cond (ok && same_ty a t && same_ty b t && same_ty c t && eqb (len (given xs)) 8)
+    (elim t [
+        named _ (more (typ e) _) ↦ do vs ← combine e op xs ys zs; give (struct a vs)
+      | _ ↦ not_yet "llvmcall: vector type"
+      ]) (not_yet "llvmcall: vector signature")
+vector_op _ _ _ _ _ = not_yet "llvmcall: vector argument"
+
+abbrev pub ir_add : Text
+ir_add = bytes "%res = add <8 x i64> %1, %0\nret <8 x i64> %res\n"
+
+abbrev pub ir_shl17 : Text
+ir_shl17 = bytes "%lshiftOp = shufflevector <1 x i64> <i64 17>, <1 x i64> undef, <8 x i32> zeroinitializer\n%res = shl <8 x i64> %0, %lshiftOp\nret <8 x i64> %res\n"
+
+abbrev pub ir_xor : Text
+ir_xor = bytes "%res = xor <8 x i64> %1, %0\nret <8 x i64> %res\n"
+
+abbrev pub ir_double : Text
+ir_double = bytes "%shiftamt = shufflevector <1 x i64> <i64 11>, <1 x i64> undef, <8 x i32> zeroinitializer\n%sh = lshr <8 x i64> %0, %shiftamt\n%f = uitofp <8 x i64> %sh to <8 x double>\n%scale = shufflevector <1 x double> <double 0x3ca0000000000000>, <1 x double> undef, <8 x i32> zeroinitializer\n%m = fmul <8 x double> %f, %scale\n%i = bitcast <8 x double> %m to <8 x i64>\nret <8 x i64> %i\n"
+
+abbrev pub execute : Text → Ty → Ty → List Val → Do Val
+execute body t args (x ∷ y ∷ []) =
+  cond (same_ty args (named K.Tuple′ (pack [ typ t, typ t ])))
+    (cond (same body ir_add) (vector_op (λ a b _. (a + b) % modulus) t x y y)
+      (cond (same body ir_xor) (vector_op (λ a b _. bit_xor a b) t x y y) (not_yet "llvmcall: another body with two arguments")))
+    (not_yet "llvmcall: binary signature")
+execute body t args (x ∷ []) =
+  cond (same_ty args (named K.Tuple′ (pack [ typ t ])))
+    (cond (same body ir_shl17) (vector_op (λ a _ _. (a * (2 ^ 17)) % modulus) t x x x)
+      (cond (same body ir_double) (vector_op (λ a _ _. fraction a) t x x x) (not_yet "llvmcall: another body with one argument")))
+    (not_yet "llvmcall: unary signature")
+execute _ _ _ _ = not_yet "llvmcall: arity"
+
+abbrev pub llvm : List Frame → List Val → Do Val
+llvm fs (ref u r ∷ typ t ∷ typ args ∷ vs) = do
+  ok ← direct fs
+  cond (ok && same_ty u K.String) (do body ← read_text r; execute body t args vs)
+    (not_yet "llvmcall: it needs a literal body and static types")
+llvm _ _ = not_yet "llvmcall: body or signature"
