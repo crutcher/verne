@@ -11,6 +11,15 @@ argtail(_, rest...) = rest
 tail(x::Tuple) = argtail(x...)
 tail(::Tuple{}) = throw(ArgumentError("Cannot call tail on an empty tuple."))
 
+#@ base/essentials.jl:737-740
+function cconvert end
+
+cconvert(::Type{T}, x) where {T} = x isa T ? x : convert(T, x) # do the conversion eagerly in most cases
+cconvert(::Type{Union{}}, x...) = convert(Union{}, x...)
+
+#@ base/essentials.jl:742-742
+unsafe_convert(::Type{T}, x::T) where {T} = x # unsafe_convert (like convert) defaults to assuming the convert occurred
+
 #@ base/essentials.jl:1531-1531
 struct Missing end
 
