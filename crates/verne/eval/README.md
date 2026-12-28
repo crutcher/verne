@@ -256,6 +256,23 @@ version (`Store.newest`) is world age, and `append` advances it.
 | `define-past`, `def_put-past`, `SameAt` | The past is fixed: a method defined at the newest version is live from the next, so no dispatch at the newest or before changes (dispatch's `world-frame`; dispatch reads a view, `world-frame-all`). |
 | `append-reads`, `put_defined-reads` | Nor does any binding's read at any version (`find_at`). |
 | `plain-cell`, `kind_in-assigned`, `join-assigned` | A plain global's value has no version: read as assigned at two versions, it is the one cell's value at both. |
+| `run-ranges`, `run-globals`, `run-asc` | Over every run (#3375), at its end: every range's first version is at most `newest` (the table's entries, in order of their first versions, and every binding's partitions). |
+| `run-handle`, `run-mok`, `start-sok` | A frame's handle is at most `newest` at a run's end; a run from `start` begins in a state that holds the invariant. |
+| `run-newest-wins`, `run-older-loses` | The newest wins among equal signatures in the run's table (`Aged`'s `newest-wins`, `older-loses`). |
+
+## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
+
+World age's run invariant: `Rattle.eval.specs.Lemmas.Aged` and `.AgedRun`. `aged` of a store: every range
+starts at or before its version and the table is in order of first versions; `mok` of a machine adds its
+frame's handle (and open handlers' worlds) at most `newest`; `sok` of a state adds each suspended caller's.
+
+| Name | Says |
+|---|---|
+| `Ok`, `Kept`, `Grow`, `keeps-bind`, `keeps-zoom`, `PKeeps` | A machine action keeps the invariant at a version no older; the rules that compose it. |
+| `run_builtin-keeps`, `store_typed-up`, `assign-ok`, `set_kind-ok`, `aged-defs` | Every builtin's process action, and every binding write, keeps the store aged (each writes whole partitions; the table changes only by a definition). |
+| `ok-s_step`, `ok-local_step`, `ok-s_call` | Every statement of eval's machine keeps it. |
+| `move-ok`, `serve-ok`, `turn-ok`, `moved_ok` | So does every move, served request and turn: the next state (`sok`), or the stopped machine (`mok`), at a version no older. |
+| `s_go-ok`, `s_run_with-ok`, `start-ok`, `start-aged` | So the run: from a state that holds it, the last machine does; a run's first state does, and `start`'s store is aged. |
 
 ## Exported lemmas (`lemmas/WriteBack.antt`, #3378)
 
