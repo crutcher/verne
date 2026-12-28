@@ -38,3 +38,6 @@ struct ArgumentError <: Exception
     msg::AbstractString
     ArgumentError(msg::AbstractString) = new(msg)
 end
+
+#@ base/boot.jl:608-608
+const Cvoid = Nothing
