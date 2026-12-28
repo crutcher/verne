@@ -1524,26 +1524,40 @@ abbrev pub unconst : Expr → Option Expr
 unconst (e_app (e_head h sp) x) = cond (same_head h (HeadToken KwConst)) (some x) none
 unconst other = none
 
--- A struct's field: plain, or inside `const` (#3211).
+-- Whether a macro's name is `@atomic` (`Base.@atomic` too).
+abbrev pub is_atomic_name : Expr → Bool
+is_atomic_name m = elim (macro_name_of m) [ | some t ↦ same t (bytes "@atomic") | none ↦ false ]
+
+-- The field inside `@atomic a` or `@atomic a::T` (#3307): rc2's macro gives a symbol or a declaration back
+-- as `Expr(:atomic, ex)` (expr.jl:1456-1461), which lowering takes for an atomic field.
+abbrev pub unatomic : Expr → Option Expr
+unatomic (e_app (e_app (e_head h sp) m) x) = cond (same_head h Macrocall && is_atomic_name m) (some x) none
+unatomic other = none
+
+-- A struct item's mark and the field inside it (#3211, #3307): a sum of flags, 1 for `const` and 2 for
+-- `@atomic`, so 3 for `const @atomic a` (rc2's parser takes no `@atomic const a`).
+abbrev pub field_mark : Expr → ℕ × Expr
+field_mark e = elim (unconst e) [
+  | some x ↦ elim (unatomic x) [ | some y ↦ (3, y) | none ↦ (1, x) ]
+  | none ↦ elim (unatomic e) [ | some y ↦ (2, y) | none ↦ (0, e) ]
+]
+
+-- A struct's field: plain, or inside `const` or `@atomic` (#3211, #3307).
 abbrev pub field_of : Expr → Option (List ℕ × Option PType)
-field_of e = elim (unconst e) [ | some x ↦ plain_field x | none ↦ plain_field e ]
+field_of e = plain_field (field_mark e).1
 
--- Whether a struct's item is written `const` (#3211).
-abbrev pub is_const : Expr → Bool
-is_const e = elim (unconst e) [ | some x ↦ true | none ↦ false ]
-
--- Each field's mark, in order, after the marks `acc` (#3211): whether it is `const`. The constructors
--- among the items have none.
-abbrev pub marks_acc : List Bool → List Expr → List Bool
+-- Each field's mark, in order, after the marks `acc` (#3211, #3307). The constructors among the items have
+-- none.
+abbrev pub marks_acc : List ℕ → List Expr → List ℕ
 marks_acc acc [] = acc
-marks_acc acc (e ∷ es) = elim (field_of e) [ | some f ↦ marks_acc (acc ++ (is_const e ∷ [])) es | none ↦ marks_acc acc es ]
+marks_acc acc (e ∷ es) = elim (field_of e) [ | some f ↦ marks_acc (acc ++ ((field_mark e).0 ∷ [])) es | none ↦ marks_acc acc es ]
 
 -- A struct body's marks, by its spine (#3211): none for a body that isn't a block (`struct_body` refuses it).
-abbrev pub body_marks : Expr → List Expr → List Bool
+abbrev pub body_marks : Expr → List Expr → List ℕ
 body_marks (e_head h sp) items = cond (same_head h Block) (marks_acc [] items) []
 body_marks other items = []
 
-abbrev pub struct_marks : Expr → List Bool
+abbrev pub struct_marks : Expr → List ℕ
 struct_marks body = let (h, items) = spine body in body_marks h items
 
 -- ---- Inner constructors (#1700)
@@ -1697,25 +1711,30 @@ abbrev pub mutable_of : Expr → Option Bool
 mutable_of (e_lit l _) = elim l [ | lit_bool m ↦ some m | other ↦ none ]
 mutable_of other = none
 
--- `Core.#constfields(x, k…)` (#3211), a literal mark for each field after `x`: lowering's call that marks a
--- mutable struct's `const` fields, `x` its type (eval's `const_fields`), or with `nothing` for `x`, Julia's
--- error for a `const` field of an immutable struct. Julia's lowering gives the marks to the type's
--- definition itself, as its field attributes (`Core.svec(1, :const)`).
-abbrev pub marks_call : Core → List Bool → Core
-marks_call c [] = c
-marks_call c (k ∷ ks) = marks_call (app c (lit (lit_bool k))) ks
+-- `Core.#constfields(x, k…)` (#3211, #3307), an `Int` literal mark for each field after `x`
+-- (`field_mark`): lowering's call that marks a mutable struct's `const` and `@atomic` fields, `x` its type
+-- (eval's `const_fields`), or with `nothing` for `x`, Julia's error for a marked field of an immutable
+-- struct. Julia's lowering gives the marks to the type's definition itself, as its field attributes
+-- (`Core.svec(1, :atomic, 1, :const)`).
+abbrev pub mark_lit : ℕ → Core
+mark_lit k = lit (l_int false (record { value = k; base = 10; digits = 1 }))
 
-abbrev pub marks_of : Core → List Bool → Core
+abbrev pub marks_call : Core → List ℕ → Core
+marks_call c [] = c
+marks_call c (k ∷ ks) = marks_call (app c (mark_lit k)) ks
+
+abbrev pub marks_of : Core → List ℕ → Core
 marks_of x ks = marks_call (app (app (head Call) (core_ref (bytes "#constfields"))) x) ks
 
-abbrev pub any_const : List Bool → Bool
+-- Whether any field is marked.
+abbrev pub any_const : List ℕ → Bool
 any_const [] = false
-any_const (k ∷ ks) = k || any_const ks
+any_const (k ∷ ks) = not (eqb k 0) || any_const ks
 
 -- A struct `t` with its fields' marks `ks` (#3211). A mutable one's, after it is declared, every time: a
 -- redefinition must be told from a new type, which eval does by the type's marks so far. An immutable
--- one's only when a field is `const`, before it is declared, as Julia errs before it defines the type.
-abbrev pub marked : Bool → List ℕ → List Bool → Core → Core
+-- one's only when a field is marked, before it is declared, as Julia errs before it defines the type.
+abbrev pub marked : Bool → List ℕ → List ℕ → Core → Core
 marked m t ks c = cond m (seq c (marks_of (ref t) ks)) (cond (any_const ks) (seq (marks_of (lit l_nothing) ks) c) c)
 
 -- `struct t <: s … end` and `mutable struct …` (#740): the mutable flag, the declared part, the body.
