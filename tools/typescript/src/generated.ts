@@ -106,6 +106,13 @@ export function generators(): Generator[] {
       keyed: true,
     },
     {
+      gen: "tools/julia/sys_names.jl",
+      command: julia("tools/julia/sys_names.jl"),
+      outputs: [`${cratePath("eval")}/src/sys_names.rt`],
+      needs: "julia",
+      keyed: true,
+    },
+    {
       gen: "tools/julia/base_methods.jl",
       command: julia("tools/julia/base_methods.jl"),
       outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
