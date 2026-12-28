@@ -173,10 +173,10 @@ export function generators(): Generator[] {
       needs: "answers the goals `lexer.dev` reports open, so a rerun needs the three files emptied and a Bazel run",
     },
     {
-      gen: "tools/python/inventory.py",
+      gen: "tools/typescript/src/inventory.ts",
       command: null,
       outputs: ["docs/design/inventory-coverage.json"],
-      needs: "a measurement: the Julia checkout, the built drivers and an hour or more of lowering (`inventory.py all base stdlib`, then `coverage base stdlib`)",
+      needs: "a measurement: the Julia checkout, the built drivers and an hour or more of lowering (`inventory.ts all base stdlib`, then `coverage base stdlib`)",
     },
   ];
 }
