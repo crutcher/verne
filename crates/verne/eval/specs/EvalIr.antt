@@ -225,6 +225,13 @@ read_base n p = elim (b.intrinsic_of n) [ | some v ↦ ok v | none ↦ base_know
 abbrev pub read_user : ℕ → List ℕ → Process → Outcome
 read_user k n p = md.module_get k n (Process.globals p) (Process.modules p) (Process.base_globals p)
 
+-- A read of Base's global that failed (#3259): its refusal as it is; `UndefVarError`, of a name Verne's
+-- Base binds nothing for, refused (R1586), since rc1's Base has each name lowering reads of it, and a
+-- program's `Base.f(…) = …` reads `f` when it defines the method.
+abbrev pub unheld_base : Exception → Exception
+unheld_base (undef_var_error n s) = refused 1586
+unheld_base e = e
+
 -- An operand's value. An undefined slot is `UndefVarError` with its name; an `SSAValue` of a statement
 -- that hasn't run can't be in well-formed code, and isn't supported.
 abbrev pub read : Code → Operand → Machine → Outcome
@@ -234,7 +241,7 @@ read ci (slot s) m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) 
 ]
 read ci (ssa j) m = elim (get_or (Frame.values (Machine.frame m)) (j - 1) none) [ | some v ↦ ok v | none ↦ thrown unsupported ]
 read ci (global main n) m = read_global n (Machine.process m)
-read ci (global base n) m = read_base n (Machine.process m)
+read ci (global base n) m = elim (read_base n (Machine.process m)) [ | ok v ↦ ok v | thrown e ↦ thrown (unheld_base e) ]
 read ci (global core n) m = core_name n
 read ci (global (user k) n) m = read_user k n (Machine.process m)
 read ci (literal v) m = ok v
@@ -877,28 +884,68 @@ abbrev pub made_decl : pr.Defs → ℕ → List Global → Bool
 made_decl defs t [] = false
 made_decl defs t (g ∷ gs) = made_holds defs t g || made_decl defs t gs
 
--- Whether a signature's node is `Tuple{typeof(f), ts…}` with `ts` the program's own types alone, at least one
--- (`owned_sig`); not a rest's (`Vararg`) nor an open signature's.
-abbrev pub owned_node : List Node → List Decl → Option Node → Bool
-owned_node st ds (some (Tuple (c ∷ ts))) = owned_sig st ds (map (rf.type_at st ds) ts)
-owned_node st ds other = false
+-- Whether declaration `t` is a concrete leaf (#3247, layer 2): it has no parameters and is neither abstract nor a
+-- kind (`DataType`, `UnionAll`, …, whose instances `Type{T}` are below it), so no type but itself is below it.
+abbrev pub leaf_decl : List Decl → ℕ → Bool
+leaf_decl ds t = elim (get_elem? ds t) [
+    | some dc ↦ not (fl.decl_abstract ds t) && not (fl.is_kind t) && eqb (length (Decl.params dc)) 0
+    | none ↦ false
+  ]
 
-abbrev pub owned_ref : List Node → List Decl → TyRef → Bool
-owned_ref st ds (ty_a h) = owned_node st ds (get_elem? st h)
-owned_ref st ds other = false
+-- A value read as an argument type of a method of a function `make_base_fn` made, by its kind (#3247, layer 2):
+-- 2, the program's own type (`program_type`, but not one Base's source declared, `pr.bases_decl`: rc1 has methods
+-- of those); 1, any other declaration's type that is a concrete leaf (`leaf_decl`: `UInt`, `Int`, `String`,
+-- Base's source's `Missing`); 0, any other (an abstract type, a union, a parametric or open type, `Type{T}`).
+abbrev pub made_arg : pr.Defs → Value → ℕ
+made_arg defs (typ (ty_a h) n) = elim (get_elem? (pr.Defs.store defs) h) [
+    | some (Nominal t) ↦ cond (program_decl t && not (pr.bases_decl defs t) && not (nt.is_named (pr.Defs.decls defs) t)) 2
+        (cond (leaf_decl (pr.Defs.decls defs) t) 1 0)
+    | some other ↦ 0
+    | none ↦ 0
+  ]
+made_arg defs other = 0
 
--- Whether the method at entry `k` of the table takes the program's own types alone (`owned_node`).
+-- Whether each is the program's own type or a concrete leaf.
+abbrev pub made_all : pr.Defs → List Value → Bool
+made_all defs [] = true
+made_all defs (v ∷ vs) = not (eqb (made_arg defs v) 0) && made_all defs vs
+
+-- Whether one is the program's own type.
+abbrev pub made_own : pr.Defs → List Value → Bool
+made_own defs [] = false
+made_own defs (v ∷ vs) = eqb (made_arg defs v) 2 || made_own defs vs
+
+-- Whether a method's argument types (after its callee's) are ones a function `make_base_fn` made takes (#3247): at
+-- least one the program's own type, each other the program's own or a concrete leaf (`hash(s::S, h::UInt)`).
+-- Such a method is more specific than each of rc1's methods that applies to a call it applies to. At a leaf's
+-- position the call's argument is of that very type, so the method and rc1's agree there or rc1's is wider; at a
+-- program's type's position, rc1's source names the program's type only through a supertype Base declares, which is
+-- above it (#2082's argument). So the signature is below rc1's, and not equal to it, at a position of the
+-- program's own type: rc1's dispatch picks it over each of rc1's own, as Verne's does.
+abbrev pub made_sig : pr.Defs → List Value → Bool
+made_sig defs vs = made_own defs vs && made_all defs vs
+
+-- Whether a signature's node is `Tuple{typeof(f), ts…}` with `ts` the types a made function takes (`made_sig`);
+-- not a rest's (`Vararg`) nor an open signature's.
+abbrev pub owned_node : pr.Defs → Option Node → Bool
+owned_node defs (some (Tuple (c ∷ ts))) = made_sig defs (map (rf.type_at (pr.Defs.store defs) (pr.Defs.decls defs)) ts)
+owned_node defs other = false
+
+abbrev pub owned_ref : pr.Defs → TyRef → Bool
+owned_ref defs (ty_a h) = owned_node defs (get_elem? (pr.Defs.store defs) h)
+owned_ref defs other = false
+
+-- Whether the method at entry `k` of the table takes the types a made function takes (`owned_node`).
 abbrev pub owned_entry : pr.Defs → ℕ → Bool
 owned_entry defs k = elim (get_elem? (pr.Defs.table defs) k) [
-    | some e ↦ owned_ref (pr.Defs.store defs) (pr.Defs.decls defs) (Entry.sig e)
+    | some e ↦ owned_ref defs (Entry.sig e)
     | none ↦ false
   ]
 
 -- A call of a function `make_base_fn` made, by what dispatch finds: rc1's Base has methods of it that Verne
--- doesn't hold, so only a program's method that dispatch picks and that takes the program's own types alone
--- (`owned_entry`) runs, being more specific than each of rc1's that applies (#2082's argument: rc1's source
--- names a program's type only through a supertype Base declares). Any other call is refused (R1573): a miss,
--- an ambiguity, or a method with one of Base's types, which one of rc1's may beat.
+-- doesn't hold, so only a program's method that dispatch picks and that takes the types a made function takes
+-- (`owned_entry`, `made_sig`) runs, being more specific than each of rc1's that applies. Any other call is
+-- refused (R1573): a miss or an ambiguity, which one of rc1's may answer.
 abbrev pub made_found : Option (List Code) → ℕ → Value → List Value → Option Dispatched → MS Machine Called
 made_found bs dl fv vs (some (Runs k)) m = cond (owned_entry (Process.defs (Machine.process m)) k) (s_apply bs dl fv vs m) (stop (refused 1573), m)
 made_found bs dl fv vs other m = (stop (refused 1573), m)
@@ -1234,10 +1281,11 @@ owned_first vs va defs = owned_arg (pr.Defs.store defs) (pr.Defs.decls defs) vs 
 -- #2082), and `Core.kwcall` a keyword sorter for the program's own function (`sorts_own`, #1851), not one
 -- `make_base_fn` made (`sorts_made`, #3247). Base's own source (#2065) may define any method, while it runs.
 -- A function `make_base_fn` made, held in Base's bindings `gs`, takes only a method on the program's own
--- types alone, no rest (`made_ok`, #3247): rc1's Base code may call one with one of Base's types, such as
--- `show(io::IO, x::P)`, where Verne's builtins and reports don't.
+-- types, each other argument's a concrete leaf, no rest (`made_ok`, `made_sig`, #3247): rc1's Base code may
+-- call one with one of Base's abstract types, such as `show(io::IO, x::P)`, where Verne's builtins and reports
+-- don't.
 abbrev pub made_ok : ℕ → List Value → Bool → pr.Defs → List Global → Bool
-made_ok dl vs va defs gs = not (made_decl defs dl gs) || (not va && owned_sig (pr.Defs.store defs) (pr.Defs.decls defs) vs)
+made_ok dl vs va defs gs = not (made_decl defs dl gs) || (not va && made_sig defs vs)
 
 abbrev pub reached : Node → List Value → Bool → pr.Defs → List Global → Bool
 reached (Nominal dl) vs va defs gs = not (pr.sealed defs) || cond (shut_decl dl)
@@ -1709,15 +1757,44 @@ rethrow_m m = elim (top (excs m)) [ | some y ↦ (stop y, m) | none ↦ (stop (r
 abbrev pub s_kwcall_m : Option (List Code) → Code → List Operand → MS Machine Called
 s_kwcall_m bs ci xs = bind (traverse (read_m ci) xs) (λ vs. s_kw bs vs)
 
+-- `Core.typeof(Base.f)`, as lowering reads the callee of a method written `Base.f(…) = …` (`lower.base-methods`,
+-- #3259), where `f` is a function Base exports that rc1's Base binds to one of its own generic functions
+-- (`is_func_export`): the name `f`.
+abbrev pub typeof_base : List Operand → Option (List ℕ)
+typeof_base (global core t ∷ global base f ∷ []) = cond (same t (bytes "typeof") && is_func_export f) (some f) none
+typeof_base other = none
+
+-- Whether a read of Base's global is the refusal of an export Verne holds no value for (R2500).
+abbrev pub unheld_export : Outcome → Bool
+unheld_export (thrown (refused c)) = eqb c 2500
+unheld_export other = false
+
+-- Base's function `f`, made as `import Base: f` makes it at a program's first method of it (`declare_imported`,
+-- `make_base_fn`, #3247, layer 2): once Base's source is done, where Verne holds no value for `f` yet, with room
+-- for a declaration and a world; else the process as it was.
+abbrev pub made_at : List ℕ → Process → Process
+made_at f p = cond (pr.sealed (Process.defs p) && unheld_export (read_base f p)
+    && ltb (length (pr.Defs.decls (Process.defs p))) (2 ^ 32) && ltb (suc (pr.Defs.world (Process.defs p))) (2 ^ 64))
+  (make_base_fn f p) p
+
+-- The machine a call's operands `xs` are read in: for `Core.typeof(Base.f)` of such an `f`, Base's function made
+-- first (`made_at`), so that `Base.f(x::P) = …` defines a method of it as `import Base: f; f(x::P) = …` does. Making
+-- it is seen only through calls of it, which `s_fn` and `guarded` refuse wherever rc1's methods might answer.
+abbrev pub make_typeof : List Operand → Machine → Machine
+make_typeof xs m = elim (typeof_base xs) [ | some f ↦ with_process (made_at f (Machine.process m)) m | none ↦ m ]
+
 -- A call: its callee, then its arguments in order, then the builtin or the method's body to enter; or
 -- `Core.kwcall`, `Base.rethrow()`, or `Core._apply_iterate`. By Base's name in a run with method bodies,
--- `s_named` (#2064).
-abbrev pub s_call_with : Option (List Code) → Code → List Operand → MS Machine Called
-s_call_with bs ci [] = throw unsupported
-s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)))
+-- `s_named` (#2064). In the machine `make_typeof` leaves.
+abbrev pub s_call_go : Option (List Code) → Code → List Operand → MS Machine Called
+s_call_go bs ci [] = throw unsupported
+s_call_go bs ci (f ∷ args) = cond (is_kwcall f) (cond (has_bodies bs) (s_kwcall_m bs ci args) (ready_m (kwcall_m ci args)))
   (cond (is_rethrow f args) rethrow_m
   (cond (is_apply_iterate f) (s_splat_m bs ci args)
   (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (ready_m (builtin_call ci f args))) (s_user_call bs ci f args))))
+
+abbrev pub s_call_with : Option (List Code) → Code → List Operand → MS Machine Called
+s_call_with bs ci xs m = s_call_go bs ci xs (make_typeof xs m)
 
 abbrev pub s_rhs_with : Option (List Code) → Code → Rhs → MS Machine Called
 s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs

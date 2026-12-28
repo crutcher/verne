@@ -352,6 +352,18 @@ pub fn core_name(n: &[u8]) -> Outcome
     }
 }
 
+/// A read of Base's global that failed (`spec.unheld_base`, #3259): its refusal as it is; `UndefVarError`,
+/// of a name Verne's Base binds nothing for, refused (R1586): rc1's Base has each name lowering reads of
+/// it, and a program's `Base.f(…) = …` reads `f` when it defines the method.
+fn unheld_base(e: Exception) -> Exception
+    ensures { result ≡ spec.unheld_base e }
+{
+    match e {
+        Exception::UndefVarError(_, _) => Exception::Refused(1586),
+        other => other,
+    }
+}
+
 /// An operand's value (`spec.read`).
 pub fn read(ci: &Code, x: &Operand, m: &Machine) -> Outcome
     ensures { result ≡ spec.read ci.now x.now m.now }
@@ -366,7 +378,10 @@ pub fn read(ci: &Code, x: &Operand, m: &Machine) -> Outcome
             None => Outcome::Thrown(Exception::Unsupported),
         },
         Operand::Global(Module::Main, n) => read_global(n, &m.process),
-        Operand::Global(Module::Base, n) => read_base(n, &m.process),
+        Operand::Global(Module::Base, n) => match read_base(n, &m.process) {
+            Outcome::Ok(v) => Outcome::Ok(v),
+            Outcome::Thrown(e) => Outcome::Thrown(unheld_base(e)),
+        },
         Operand::Global(Module::Core, n) => core_name(n),
         Operand::Global(Module::User(k), n) => read_user(*k, n, &m.process),
         Operand::Literal(v) => Outcome::Ok(v.clone()),
@@ -1277,19 +1292,93 @@ fn sorts_made(defs: &Defs, gs: &[Global], vs: &[Value]) -> bool
     }
 }
 
-/// Whether a signature is `Tuple{typeof(f), ts…}` with `ts` the program's own types alone (`spec.owned_ref`).
-fn owned_ref(st: &[Node], ds: &[Decl], r: &TyRef) -> bool
-    ensures { result ≡ spec.owned_ref st.now ds.now r.now }
+/// Whether declaration `t` is a concrete leaf (`spec.leaf_decl`, #3247, layer 2): no parameters, neither
+/// abstract nor a kind.
+fn leaf_decl(ds: &[Decl], t: u32) -> bool
+    ensures { result ≡ spec.leaf_decl ds.now t }
+{
+    let k = t as usize;
+    if k >= ds.len() {
+        return false;
+    }
+    !types::flags::decl_abstract(ds, t) && !types::flags::is_kind(t) && (ds[k].params.len() == 0)
+}
+
+/// A made function's argument type by its kind (`spec.made_arg`): 2 for the program's own type, 1 for a
+/// concrete leaf of another's, 0 for any other.
+fn made_arg(defs: &Defs, v: &Value) -> u32
+    ensures { result ≡ spec.made_arg defs.now v.now }
+{
+    let h = match v {
+        Value::Type(TyRef::TyA(h), _) => *h as usize,
+        _ => return 0,
+    };
+    if h >= defs.store.len() {
+        return 0;
+    }
+    match &defs.store[h] {
+        Node::Nominal(t) => {
+            if program_decl(*t as u64) && !crate::process::bases_decl(defs, *t as usize) && !crate::named_tuples::is_named(&defs.decls, *t) {
+                2
+            } else if leaf_decl(&defs.decls, *t) {
+                1
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Whether each is the program's own type or a concrete leaf (`spec.made_all`).
+fn made_all(defs: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.made_all defs.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if made_arg(defs, &vs[i]) == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether one is the program's own type (`spec.made_own`).
+fn made_own(defs: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.made_own defs.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if made_arg(defs, &vs[i]) == 2 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether a method's argument types are ones a made function takes (`spec.made_sig`): one the program's own,
+/// each other the program's own or a concrete leaf.
+fn made_sig(defs: &Defs, vs: &[Value]) -> bool
+    ensures { result ≡ spec.made_sig defs.now vs.now }
+{
+    made_own(defs, vs) && made_all(defs, vs)
+}
+
+/// Whether a signature is `Tuple{typeof(f), ts…}` with `ts` the types a made function takes (`spec.owned_ref`).
+fn owned_ref(defs: &Defs, r: &TyRef) -> bool
+    ensures { result ≡ spec.owned_ref defs.now r.now }
 {
     match r {
         TyRef::TyA(h) => {
             let i = *h as usize;
-            if i >= st.len() {
+            if i >= defs.store.len() {
                 return false;
             }
-            match &st[i] {
+            match &defs.store[i] {
                 Node::Tuple(xs) => match xs.split_first() {
-                    Some((_, ts)) => owned_sig(st, ds, &type_values(st, ds, ts)),
+                    Some((_, ts)) => made_sig(defs, &type_values(&defs.store, &defs.decls, ts)),
                     None => false,
                 },
                 _ => false,
@@ -1299,18 +1388,19 @@ fn owned_ref(st: &[Node], ds: &[Decl], r: &TyRef) -> bool
     }
 }
 
-/// Whether the method at entry `k` takes the program's own types alone (`spec.owned_entry`).
+/// Whether the method at entry `k` takes the types a made function takes (`spec.owned_entry`).
 fn owned_entry(defs: &Defs, k: usize) -> bool
     ensures { result ≡ spec.owned_entry defs.now k }
 {
     if k >= defs.table.len() {
         return false;
     }
-    owned_ref(&defs.store, &defs.decls, &defs.table[k].sig)
+    owned_ref(defs, &defs.table[k].sig)
 }
 
 /// A callee's method (`spec.s_fn`): `s_apply`'s, but a function `make_base_fn` made runs only a program's method
-/// that dispatch picks and that takes the program's own types alone; any other call of it is refused (R1573).
+/// that dispatch picks and that takes the types a made function takes (`made_sig`); any other call of it is
+/// refused (R1573).
 fn s_fn(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     ensures { result ≡ (spec.s_fn bodies.now dl fv.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.s_fn bodies.now dl fv.now vs.now m.old).1 }
@@ -1796,11 +1886,11 @@ fn owned_first(vs: &[Value], va: bool, defs: &Defs) -> bool
 }
 
 /// Whether a method of `dl` on `vs` is one a function `make_base_fn` made, held in `gs`, may take
-/// (`spec.made_ok`, #3247): only on the program's own types alone, no rest.
+/// (`spec.made_ok`, #3247): on the program's own types, each other a concrete leaf (`made_sig`), no rest.
 fn made_ok(dl: u32, vs: &[Value], va: bool, defs: &Defs, gs: &[Global]) -> bool
     ensures { result ≡ spec.made_ok dl vs.now va defs.now gs.now }
 {
-    !made_decl(defs, dl, gs) || (!va && owned_sig(&defs.store, &defs.decls, vs))
+    !made_decl(defs, dl, gs) || (!va && made_sig(defs, vs))
 }
 
 /// Whether calls would find a program's method of the callee `c` (`spec.reached`, #2915): a builtin answers
@@ -3232,11 +3322,73 @@ fn s_kwcall(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code
     }
 }
 
-/// A call, a body's run left to the machine (`spec.s_call_with`).
+/// `Core.typeof(Base.f)`'s `f`, a function Base exports that rc1's Base binds to one of its own generic
+/// functions (`spec.typeof_base`, #3247, layer 2): lowering reads a method's callee `Base.f(…) = …` so.
+fn typeof_base(xs: &[Operand]) -> Option<Vec<u8>>
+    ensures { result ≡ spec.typeof_base xs.now }
+{
+    let Some((c, rest)) = xs.split_first() else {
+        return None
+    };
+    let Some((g, tail)) = rest.split_first() else {
+        return None
+    };
+    if tail.len() != 0 {
+        return None;
+    }
+    match c {
+        Operand::Global(Module::Core, t) => match g {
+            Operand::Global(Module::Base, f) => {
+                if same(t, b"typeof") && crate::base_names::is_func_export(f) {
+                    Some(f.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a read of Base's global is the refusal of an export Verne holds no value for (`spec.unheld_export`).
+fn unheld_export(o: &Outcome) -> bool
+    ensures { result ≡ spec.unheld_export o.now }
+{
+    match o {
+        Outcome::Thrown(Exception::Refused(c)) => *c == 2500,
+        _ => false,
+    }
+}
+
+/// Base's function `f` made as `import Base: f` makes it (`spec.made_at`), once Base's source is done, where
+/// Verne holds no value for `f` yet.
+fn made_at(f: &[u8], p: &mut Process)
+    ensures { p.new ≡ spec.made_at f.now p.old }
+{
+    if crate::process::sealed(&p.defs) && unheld_export(&read_base(f, p)) && (p.defs.decls.len() < 4294967296)
+        && (p.defs.world < 18446744073709551615)
+    {
+        make_base_fn(f, p);
+    }
+}
+
+/// The machine a call is read in (`spec.make_typeof`): for `Core.typeof(Base.f)` of such an `f`, Base's
+/// function made first.
+fn make_typeof(xs: &[Operand], m: &mut Machine)
+    ensures { m.new ≡ spec.make_typeof xs.now m.old }
+{
+    if let Some(f) = typeof_base(xs) {
+        made_at(&f, &mut m.process);
+    }
+}
+
+/// A call, a body's run left to the machine (`spec.s_call_with`): in the machine `make_typeof` leaves.
 fn s_call(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>) -> SValued
     ensures { result ≡ (spec.s_call_with bodies.now ci.now xs.now m.old).0 }
     ensures { m.new ≡ (spec.s_call_with bodies.now ci.now xs.now m.old).1 }
 {
+    make_typeof(xs, m);
     if xs.len() == 0 {
         return SValued::Fail(Exception::Unsupported);
     }
