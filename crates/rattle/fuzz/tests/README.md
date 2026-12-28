@@ -38,4 +38,4 @@ reports of `RarelyFails` that it prints in a passing run are expected.
 ## How it is checked
 
 - **Tests only.** The tests are `#[cfg(test)]` code; the crate has no specs of its own.
-- **Mutation testing:** `tools/python/mutants.py fuzz` runs these tests against each mutant of `fuzz`.
+- **Mutation testing:** `bun tools/typescript/src/mutants.ts fuzz` runs these tests against each mutant of `fuzz`.

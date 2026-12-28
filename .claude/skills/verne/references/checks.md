@@ -15,7 +15,7 @@ comparison with Julia, a law, or a mutation run. The build loop itself is in the
   the oracle's included, goes under `tools/shell/probe.sh --mem 1G`.
 - **A law** goes in the crate's `laws` package: `check` and `expect`, with `note!` and
   `verify_that_why!`. Break it once to see it fail readably.
-- **Mutation runs:** `tools/python/mutants.py CRATE --all`; list equivalent survivors, with why, in
+- **Mutation runs:** `bun tools/typescript/src/mutants.ts CRATE --all`; list equivalent survivors, with why, in
   `tests/mutants/CRATE.txt`. A big crate (syntax, types, lower, lexer, eval) is recorded a file at a
-  time: `mutants.py CRATE --file F.rt --all --record` writes `tests/mutants/CRATE/F.txt`, stamped with
+  time: `mutants.ts CRATE --file F.rt --all --record` writes `tests/mutants/CRATE/F.txt`, stamped with
   the commit, and each new survivor with the why `UNREAD` to replace; `--coverage` shows what's left.

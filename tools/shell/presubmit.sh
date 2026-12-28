@@ -211,7 +211,7 @@ rm -f $TMP/guard_restore_test.$$
 for known in tests/mutants/*.txt tests/mutants/*/; do
   [ -e "$known" ] || continue
   name=$(basename "$known" .txt)
-  out=$(tools/python/mutants.py "$name" --check-known 2>&1) || { echo "$out"; fail "$known lists a mutant that the source no longer makes, has an unread survivor, or a record with no stamp or no file"; }
+  out=$(bun tools/typescript/src/mutants.ts "$name" --check-known 2>&1) || { echo "$out"; fail "$known lists a mutant that the source no longer makes, has an unread survivor, or a record with no stamp or no file"; }
 done
 
 if [ -f tools/typescript/package.json ]; then
@@ -312,7 +312,7 @@ fi
 
 if [ $smoke = yes ]; then
   step "What changed against $base"
-  # The head's own changes, as mutants.py's changed_paths takes them (#2014): files that differ from
+  # The head's own changes, as lib/mutants.ts's changedPaths takes them (#2014): files that differ from
   # $base's tree and also changed since the merge base, so that neither layers $base has squash-merged
   # since nor files it gained since count as this head's.
   changed=$(comm -12 <(git diff --no-renames --name-only "$(git merge-base "$base" HEAD)" HEAD | sort) \
@@ -376,15 +376,15 @@ if [ $build = yes ]; then
   # sooner). Each mutant rebuilds its crate's outputs in bazel-bin and puts its file back after;
   # `bazel build //...` below then rebuilds that crate from the restored source, so the steps after it
   # run on the real outputs.
-  # A few mutants of each crate the head itself changes against origin/main (mutants.py's
-  # changed_paths: not a layer main has squash-merged since; PRESUBMIT_MUTANTS, default 4; 0 skips the
+  # A few mutants of each crate the head itself changes against origin/main (lib/mutants.ts's
+  # changedPaths: not a layer main has squash-merged since; PRESUBMIT_MUTANTS, default 4; 0 skips the
   # step), seeded from the commit, built one at a time, and none started past PRESUBMIT_MUTANTS_BUDGET
   # seconds (default 900); only a survivor that its tests/mutants/NAME.txt doesn't list fails, and not
   # one that main has too, which is reported for the merge coordinator to file or record. A changed
   # crate with no such file (a big one recorded a file at a time, or none yet, #1710) gets a kill rate:
   # PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, failing only on a survivor in a file
   # whose current record doesn't list it. The rates go to build/mutants/rates.tsv, with the seconds the
-  # mutants took; `mutants.py --rates` sums them. The crates take turns (#2502: B67 to B69 skipped lower,
+  # mutants took; `mutants.ts --rates` sums them. The crates take turns (#2502: B67 to B69 skipped lower,
   # eval, syntax and cli, whose mutants take 35 to 115 s each): every crate's first mutant, bound only
   # by PRESUBMIT_MUTANTS_BUDGET, then every crate's second, a kill-rate crate's only within
   # PRESUBMIT_MUTANTS_RATE_BUDGET seconds of the sample (default 180).
@@ -393,7 +393,7 @@ if [ $build = yes ]; then
   # A changed crate the budget leaves with no mutant built prints `warning: mutant sample: …`, which
   # `merge_queue.ts presubmit wait` repeats under a PASS.
   if [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
-    tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \
+    bun tools/typescript/src/mutants.ts --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \
       --rate-count "${PRESUBMIT_MUTANTS_RATE:-2}" --rate-budget "${PRESUBMIT_MUTANTS_RATE_BUDGET:-180}" ||
       fail "a mutant of a changed crate survived, and tests/mutants/ doesn't list it, or the crate doesn't build or pass its tests as it is: see above"
     [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: bun tools/typescript/src/plant.ts --restore puts it back"

@@ -1,8 +1,9 @@
 /**
  * Mutation testing for proofs (#117; ported from `tools/python/mutants.py`, #829): is each contract
- * strong enough to refuse a wrong body? This module makes the mutants and reads the records of the
- * ones known to survive; `tools/python/mutants.py` still builds them and is the command line until
- * the port's next layer moves both here.
+ * strong enough to refuse a wrong body? This module makes the mutants, builds each one (`runJobs`, one
+ * at a time, through `lib/plant.ts`'s lock and backups), and reads and writes the records of the ones
+ * known to survive. The command line is `src/mutants.ts`; `tools/shell/presubmit.sh` runs its
+ * `--check-known` on every record and its `--changed` sample in the full run.
  *
  * - **A mutant** is one small change to one line of a function's body (`OPERATORS`, and a deleted
  *   statement). Contracts, ghost code, comments and tests are left alone (`codeLines`); so is a test
@@ -18,12 +19,14 @@
  * Output and order match the Python tool's: Python's `\s`, `\w`, `\d` and `\b` know Unicode, so the
  * patterns spell them out (`SPACE`, `WORD`, `\p{Nd}`), paths sort part by part, and strings by code point.
  */
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { crateDirs } from "./crate_dirs.ts";
 import { crates } from "./crate_size.ts";
+import { writeErr, writeOut } from "./output.ts";
+import { Planting, PlantError } from "./plant.ts";
 import { byCodePoint, comparePaths, Exit, isDir, pyStrip, ROOT, SPACE, splitLines, walk, WORD } from "./toolkit.ts";
 import { PyRandom } from "./pyrandom.ts";
 
@@ -518,4 +521,657 @@ export function roundRobin<K, M>(draws: [K, M[]][]): [K, number, M][] {
   const out: [K, number, M][] = [];
   for (let k = 0; k < rounds; k++) for (const [key, ms] of draws) if (k < ms.length) out.push([key, k, ms[k] as M]);
   return out;
+}
+
+// --- building mutants: what the command line runs (src/mutants.ts)
+
+/**
+ * What a run reaches outside this module: the repository, Bazel, git, the clock and standard output.
+ * `realEnv` is the real one; tests replace parts of it (`mutants.test.ts`).
+ */
+export type Env = {
+  root: string;
+  /** Every library this tool can run: name → directory relative to the root. */
+  libraryDirs: () => Map<string, string>;
+  /** The top-level crates: name → directory. */
+  crateDirs: () => Map<string, string>;
+  /** A library's target: `//crates/math/nat:nat`, `//crates/verne/syntax/matchers:syntax_matchers`. */
+  label: (name: string) => string;
+  /** Every test target under the library's directory. */
+  crateTests: (name: string) => string[];
+  /** A mutant's build and tests, or the crate's as it is. */
+  build: (target: string, timeout: number, tests: string[]) => Promise<Verdict>;
+  /** The sample's baseline: builds and tests as they are, output shown. Returns the command that failed, or null. */
+  warm: (targets: string[], tests: string[]) => Promise<string[] | null>;
+  /** The signal that stopped a build, if one did (`interrupted`). */
+  interrupted: () => string | null;
+  changedPaths: (base: string) => string[];
+  /** A file's text at a git revision, or null if it has none there. */
+  textAt: (rev: string, path: string) => string | null;
+  headCommit: () => string;
+  /** Seconds, monotonic. */
+  clock: () => number;
+  now: () => Date;
+  /** Writes a line of output (the newline is added). */
+  out: (line: string) => void;
+};
+
+function git(root: string, ...args: string[]): string {
+  const done = spawnSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 });
+  if (done.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${done.stderr}`);
+  return done.stdout;
+}
+
+/** The signal that interrupted a build of this run, if one did: the run then stops, exiting 130. */
+let signalled: string | null = null;
+
+/** Whether a SIGINT or SIGTERM came while a build ran (`runChild`). */
+export const interrupted = () => signalled;
+
+/**
+ * Runs `command` in `root`: its exit status, or "timeout" after `timeout` seconds (it is then killed).
+ * A SIGINT or SIGTERM while it runs kills it and its children (SIGKILL to its process group) and is
+ * kept for `interrupted`, so that a signal sent to this process alone leaves no build running on.
+ */
+function runChild(command: string[], root: string, timeout: number | null, stdio: "ignore" | "inherit"): Promise<number | "timeout"> {
+  return new Promise((done, fail) => {
+    // A process group of its own, killed whole: `bazel` is tools/bazel, a script that runs Bazel's client
+    // under `flock`, and killing the script alone left the client building.
+    const child = spawn(command[0] ?? "", command.slice(1), { cwd: root, stdio, detached: true });
+    const killAll = () => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
+    };
+    let timedOut = false;
+    const timer = timeout === null ? null : setTimeout(() => {
+      timedOut = true;
+      killAll();
+    }, timeout * 1000);
+    const onSignal = (signal: NodeJS.Signals) => {
+      signalled = signal;
+      killAll();
+    };
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+    const end = () => {
+      if (timer !== null) clearTimeout(timer);
+      process.off("SIGINT", onSignal);
+      process.off("SIGTERM", onSignal);
+    };
+    child.on("error", (e) => {
+      end();
+      fail(e);
+    });
+    child.on("close", (status) => {
+      end();
+      done(timedOut ? "timeout" : (status ?? 1));
+    });
+  });
+}
+
+/**
+ * `killed` if the build fails or a test fails, `survived` if both pass, `timeout` if either takes too
+ * long. Only the exit status counts, so the output is dropped (a test may print bytes that aren't UTF-8,
+ * as syntax_matchers' do).
+ */
+export async function bazelBuild(root: string, target: string, timeout: number, tests: string[]): Promise<Verdict> {
+  for (const command of [["bazel", "build", target], ...(tests.length > 0 ? [["bazel", "test", ...tests]] : [])]) {
+    const status = await runChild(command, root, timeout, "ignore");
+    if (signalled !== null) return "killed";
+    if (status === "timeout") return "timeout";
+    if (status !== 0) return "killed";
+  }
+  return "survived";
+}
+
+/** The real `Env`, in the repository at `root`. */
+export function realEnv(root: string = ROOT): Env {
+  const dirOf = (name: string) => libraryDirs(root).get(name) ?? "";
+  return {
+    root,
+    libraryDirs: () => libraryDirs(root),
+    crateDirs: () => crateDirs(root),
+    label: (name) => `//${dirOf(name)}:${name}`,
+    crateTests: (name) => {
+      const done = spawnSync("bazel", ["query", `tests(//${dirOf(name)}/...)`], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 });
+      return (done.stdout ?? "").split(/\s+/).filter((t) => t.startsWith("//"));
+    },
+    build: (target, timeout, tests) => bazelBuild(root, target, timeout, tests),
+    // Build `targets` and run `tests` as they are, in one `bazel build` and one `bazel test`, with Bazel's
+    // output shown (#2366): a crate that is broken as it is fails here with the compiler's error, in
+    // place of a bare "doesn't build" from `build`, which keeps only the exit status.
+    warm: async (targets, tests) => {
+      for (const command of [["bazel", "build", ...targets], ...(tests.length > 0 ? [["bazel", "test", ...tests]] : [])]) {
+        writeOut(`$ ${command.join(" ")}\n`);
+        if ((await runChild(command, root, null, "inherit")) !== 0 || signalled !== null) return command;
+      }
+      return null;
+    },
+    interrupted,
+    changedPaths: (base) => changedPaths(root, base),
+    textAt: (rev, path) => {
+      const done = spawnSync("git", ["show", `${rev}:${path}`], { cwd: root, maxBuffer: 1 << 28 });
+      return done.status === 0 ? done.stdout.toString("utf8") : null;
+    },
+    headCommit: () => git(root, "rev-parse", "HEAD").trim(),
+    clock: () => performance.now() / 1000,
+    now: () => new Date(),
+    out: (line) => writeOut(`${line}\n`),
+  };
+}
+
+/** Python's `format(x, ".Nf")`: the nearest, and a tie (exact in binary) to the even digit. */
+export function pyFixed(x: number, digits = 0): string {
+  const scale = 10 ** digits;
+  const scaled = x * scale;
+  const floor = Math.floor(scaled);
+  const rounded = scaled - floor === 0.5 ? (floor % 2 === 0 ? floor : floor + 1) : Math.round(scaled);
+  return (rounded / scale).toFixed(digits);
+}
+
+/** Python's `round(x)`, to an integer: a tie to the even one. */
+export const pyRound = (x: number) => Number(pyFixed(x, 0));
+
+/** One crate's mutants, built one at a time: the verdicts, the survivors its records don't list, and the listed ones that are killed now. */
+export class Run {
+  counts = { killed: 0, survived: 0, equivalent: 0, timeout: 0 };
+  survivors: Mutant[] = [];
+  stale: Mutant[] = [];
+  timeouts: Mutant[] = [];
+  notRun = 0;
+  /** Seconds spent building and testing its mutants. */
+  seconds = 0;
+  /** Each mutant built, with its verdict. */
+  verdicts: (Mutant & { verdict: Verdict | "equivalent" })[] = [];
+
+  constructor(
+    readonly name: string,
+    readonly known: Known,
+  ) {}
+}
+
+/** A crate's sources, as `prepare` reads them: each file's lines, and its path relative to the root. */
+export type Sources = { linesOf: Map<string, string[]>; rel: Map<string, string> };
+
+/**
+ * One mutant to build, for `runJobs`: the crate's `Run`, target and tests, its sources, the mutant, the
+ * clock's value past which it isn't started (null: no limit), and the tag its line is printed with.
+ */
+export type Job = { run: Run; target: string; tests: string[]; sources: Sources; mutant: Mutant; limit: number | null; tag: string };
+
+/**
+ * Builds and tests each job's mutant, in order, restoring the files after each. A job past its `limit`
+ * isn't started; it is counted in its run's `notRun`, and the first such of a crate is printed. Returns
+ * false when the run was interrupted.
+ *
+ * `lib/plant.ts`'s lock and backups (#713): one run at a time, the files backed up by full path and
+ * compared with their backups byte for byte after each mutant, and restored on a signal, or by
+ * `bun tools/typescript/src/plant.ts --restore` after `kill -9`.
+ */
+export async function runJobs(env: Env, jobs: Job[], timeout: number): Promise<boolean> {
+  const paths = [...new Set(jobs.map((j) => j.mutant.path))].sort(comparePaths);
+  let planting: Planting;
+  try {
+    planting = new Planting(
+      env.root,
+      paths.map((p) => relative(env.root, p)),
+    ).enter();
+  } catch (e) {
+    if (e instanceof PlantError) throw new Exit(`error: ${e.message}`);
+    throw e;
+  }
+  try {
+    for (const job of jobs) {
+      const { run, mutant } = job;
+      const { path, i, op, line } = mutant;
+      if (job.limit !== null && env.clock() > job.limit) {
+        if (!run.notRun) env.out(`  the budget is spent: ${run.name}'s mutants from here on not built`);
+        run.notRun += 1;
+        continue;
+      }
+      const lines = job.sources.linesOf.get(path) ?? [];
+      writeFileSync(path, [...lines.slice(0, i), line, ...lines.slice(i + 1)].join("\n"));
+      const began = env.clock();
+      let built: Verdict;
+      try {
+        built = await env.build(job.target, timeout, job.tests);
+      } finally {
+        planting.restore();
+      }
+      run.seconds += env.clock() - began;
+      if (planting.interrupted !== null || env.interrupted() !== null) {
+        writeErr("interrupted: the files are restored\n");
+        return false;
+      }
+      const [verdict, stale] = classify(built, run.known.lists(path, op, pyStrip(line)));
+      run.verdicts.push({ ...mutant, verdict });
+      if (stale) run.stale.push(mutant);
+      run.counts[verdict] += 1;
+      env.out(`${job.tag} ${verdict.padEnd(8)} ${job.sources.rel.get(path)}:${i + 1}: ${op}: ${pyStrip(line)}`);
+      if (verdict === "survived") run.survivors.push(mutant);
+      else if (verdict === "timeout") run.timeouts.push(mutant);
+    }
+  } finally {
+    planting.exit();
+  }
+  return true;
+}
+
+/** A path relative to the root, as text. */
+const relTo = (root: string, path: string) => relative(root, path);
+
+export function report(env: Env, run: Run, sources: Sources, who = ""): void {
+  const c = run.counts;
+  env.out(`\n${who}${c.killed} killed, ${c.survived} survived, ${c.equivalent} known to be equivalent, ${c.timeout} timed out`);
+  for (const { path, i, op, line } of run.survivors) {
+    env.out(`  survived ${sources.rel.get(path)}:${i + 1}: ${op}\n    was: ${pyStrip(sources.linesOf.get(path)?.[i] ?? "")}\n    now: ${pyStrip(line)}`);
+  }
+  for (const { path, op, line } of run.stale) {
+    env.out(`  listed in ${relTo(env.root, run.known.pathFor(path) ?? "")} but killed now: ${op} | ${pyStrip(line)}`);
+  }
+}
+
+/** A crate's directory, sources (their lines and relative names) and every mutant of them. */
+export function prepare(env: Env, name: string, onlyFiles: string[] = [], onlyFn: string | null = null) {
+  const cratePath = env.libraryDirs().get(name) ?? "";
+  const crateDir = join(env.root, cratePath);
+  if (!isDir(join(crateDir, "src"))) throw new Exit(`error: ${cratePath}/src isn't a directory`);
+  const paths = crateSources(crateDir, onlyFiles);
+  const sources: Sources = { linesOf: new Map(paths.map((p) => [p, fileLines(p)])), rel: new Map(paths.map((p) => [p, relTo(env.root, p)])) };
+  const mutants: Mutant[] = paths.flatMap((path) => allMutants(sources.linesOf.get(path) ?? [], onlyFn).map(([i, op, line]) => ({ path, i, op, line })));
+  return { crateDir, paths, sources, mutants };
+}
+
+export const RATES = "build/mutants/rates.tsv";
+// `seconds` (#2502), the time its mutants took to build and test, is missing from rows written before it.
+export const RATE_FIELDS = ["date", "commit", "crate", "kind", "seed", "sampled", "killed", "survived", "uncovered", "timeout", "seconds"] as const;
+export type RateRow = Record<(typeof RATE_FIELDS)[number], string | number>;
+
+/** Whether `source` has a per-file record stamped with the file as it is. */
+export function currentRecord(known: Known, source: string): boolean {
+  const path = known.records.get(source)?.[0];
+  const stamp = path ? readStamp(path) : null;
+  return stamp !== null && stamp.blob === blobOf(source);
+}
+
+/** Appends one crate's sample to build/mutants/rates.tsv (git-ignored), the kill rates' history. */
+export function logRate(root: string, row: RateRow): void {
+  const path = join(root, RATES);
+  mkdirSync(dirname(path), { recursive: true });
+  const header = existsSync(path) ? "" : `${RATE_FIELDS.join("\t")}\n`;
+  appendFileSync(path, `${header}${RATE_FIELDS.map((k) => String(row[k])).join("\t")}\n`);
+}
+
+/** Each crate's kill rate over every sample in the log: [crate, samples, sampled, killed, last date, seconds a mutant]. The last is the mean over the rows that time their mutants (#2502), or null. */
+export function ratesSummary(path: string): [string, number, number, number, string, number | null][] {
+  const totals = new Map<string, [number, number, number, string, number, number]>();
+  if (existsSync(path)) {
+    for (const line of splitLines(readText(path)).slice(1)) {
+      const cells = line.split("\t");
+      const row = Object.fromEntries(RATE_FIELDS.map((k, n) => [k, cells[n]])) as Record<string, string | undefined>;
+      const crate = row.crate ?? "";
+      const t = totals.get(crate) ?? [0, 0, 0, "", 0, 0];
+      totals.set(crate, t);
+      t[0] += 1;
+      t[1] += Number.parseInt(row.sampled ?? "", 10);
+      t[2] += Number.parseInt(row.killed ?? "", 10);
+      const date = row.date ?? "";
+      if (byCodePoint(date, t[3]) > 0) t[3] = date;
+      if (row.seconds) {
+        t[4] += Number.parseInt(row.sampled ?? "", 10);
+        t[5] += Number.parseInt(row.seconds, 10);
+      }
+    }
+  }
+  return [...totals]
+    .sort((a, b) => byCodePoint(a[0], b[0]))
+    .map(([crate, t]) => [crate, t[0], t[1], t[2], t[3], t[4] ? t[5] / t[4] : null]);
+}
+
+/** Each line of the sample that this starts, `merge_queue.ts presubmit wait` repeats under a PASS (#2366). */
+export const WARNING = "warning: mutant sample: ";
+
+/** The options presubmit's sample takes. */
+export type SampleArgs = {
+  changed: string;
+  seed: number | null;
+  count: number | null;
+  budget: number;
+  rateCount: number;
+  rateBudget: number;
+  timeout: number;
+  noTests: boolean;
+  test: string[];
+  noLog: boolean;
+};
+
+/** Python's `time.strftime("%Y-%m-%dT%H:%M:%S")`: the local time. */
+function localStamp(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/** The command that reruns one crate's draw, or builds one mutant set. */
+export const COMMAND = "bun tools/typescript/src/mutants.ts";
+
+/**
+ * Presubmit's sample (#117, #1710). Each changed crate with one record for every file (NAME.txt):
+ * `count` mutants, and a survivor its record doesn't list fails. Then each changed crate without one
+ * (records per file, or none yet), in an order drawn with the seed: `rateCount` mutants drawn from the
+ * whole crate, reported as a kill rate. There, only a survivor in a file whose current record doesn't
+ * list it fails; one in a file with no current record is counted, and noted. Every crate's sample is
+ * appended to build/mutants/rates.tsv.
+ */
+export async function sampleChanged(env: Env, args: SampleArgs): Promise<number> {
+  const commit = env.headCommit();
+  const seed = args.seed ?? commitSeed(commit);
+  const count = args.count ?? 4;
+  const dirs = sampledDirs(env.root, env.libraryDirs(), env.crateDirs());
+  const paths = env.changedPaths(args.changed);
+  const names = changedCrates(paths, dirs);
+  const crateChanged = new Map(names.map((name) => [name, new Set(paths.filter((f) => changedCrates([f], dirs).join() === name))]));
+  const sideCache = new Map<string, [string | null, string | null]>();
+  const sides = (path: string): [string | null, string | null] => {
+    let s = sideCache.get(path);
+    if (s === undefined) {
+      s = [env.textAt(args.changed, path), env.textAt("HEAD", path)];
+      sideCache.set(path, s);
+    }
+    return s;
+  };
+  if (names.length === 0) {
+    env.out(`no crate changed since ${args.changed}`);
+    return 0;
+  }
+  const gated = names.filter((n) => existsSync(knownPathOf(env.root, n)));
+  const rated = names.filter((n) => !gated.includes(n));
+  new PyRandom(seed).shuffle(rated);
+  const fresh: [Run, Mutant][] = [];
+  const mains: [Run, Mutant][] = [];
+  const notes: string[] = [];
+  const rates: RateRow[] = [];
+  let sampled = 0;
+  // Loud, not a failure (#2366): a crate the budget skips, or a sample that built none, is a line that
+  // `merge_queue.ts presubmit wait` repeats under PASS, so the lane posts it with the batch. Failing would
+  // bounce a batch for its size, not its code, and a rerun meets the same budget.
+  const warnings: string[] = [];
+  type Planned = { name: string; whole: boolean; nDraw: number; drawn: Mutant[]; crateDir: string; sources: Sources };
+  const plan: Planned[] = []; // in the order they are sampled
+  for (const name of [...gated, ...rated]) {
+    const whole = gated.includes(name);
+    if (!whole && args.rateCount <= 0) {
+      notes.push(`${name}: skipped, since it has no record for every file and --rate-count is 0`);
+      continue;
+    }
+    const nDraw = whole ? count : args.rateCount;
+    const { crateDir, sources, mutants } = prepare(env, name);
+    plan.push({ name, whole, nDraw, drawn: pick(mutants, nDraw, seed, compareMutants), crateDir, sources });
+  }
+  // The baseline, warm and before the budget starts (#2366): every crate to be sampled, built and tested
+  // as it is, in one Bazel command each, its output shown. Charged to the budget one crate at a time,
+  // cold since the sample runs first (#2014), it spent the whole of B60's: of 6 changed crates, 3 were
+  // sampled, and those built 0 mutants.
+  const testsOf = new Map(plan.filter((p) => p.drawn.length > 0).map((p) => [p.name, [...(args.noTests ? [] : env.crateTests(p.name)), ...args.test]]));
+  if (testsOf.size > 0) {
+    env.out(`\nThe ${testsOf.size} crate(s) to sample, built and tested as they are, before the budget starts:`);
+    const failed = await env.warm(
+      [...testsOf.keys()].map(env.label),
+      [...new Set([...testsOf.values()].flat())].sort(byCodePoint),
+    );
+    if (env.interrupted() !== null) {
+      writeErr("interrupted\n");
+      return 130;
+    }
+    if (failed) {
+      throw new Exit(
+        `error: \`${failed.join(" ")}\` fails before any mutant is made: a crate to sample doesn't build, or its tests don't pass, as it is (Bazel's output is above)`,
+      );
+    }
+  }
+  // One queue for every crate, in turns (#2502): each crate's first mutant, then each one's second, and so
+  // on. Run a crate at a time, the first crates drawn spent the budget, and lower, eval, syntax and cli,
+  // whose mutants take a minute or two each, were skipped in B67, B68 and B69. A crate's first mutant is
+  // bound only by --budget, so every changed crate is sampled unless that is spent; a kill-rate crate's
+  // later ones, also by --rate-budget, both from the start of the sample.
+  const started = env.clock();
+  const deadline = started + args.budget;
+  const rateDeadline = Math.min(deadline, started + args.rateBudget);
+  const runs = new Map<string, Run>();
+  const draws: [string, Mutant[]][] = [];
+  env.out(`\nThe sample, a mutant of each crate in turn, seed ${seed}:`);
+  for (const p of plan) {
+    env.out(
+      `  ${p.name}: ${p.drawn.length} mutant(s)${p.whole ? "" : " of the whole crate, for a kill rate"} (rerun: ${COMMAND} ${p.name} --count ${p.nDraw} --seed ${seed})`,
+    );
+    if (p.drawn.length > 0) {
+      runs.set(p.name, new Run(p.name, Known.load(env.root, p.name, p.crateDir)));
+      draws.push([p.name, p.drawn]);
+    }
+  }
+  const byName = new Map(plan.map((p) => [p.name, p]));
+  const turns = roundRobin(draws);
+  const jobs: Job[] = turns.map(([name, k, mutant], n) => {
+    const p = byName.get(name) as Planned;
+    return {
+      run: runs.get(name) as Run,
+      target: env.label(name),
+      tests: testsOf.get(name) ?? [],
+      sources: p.sources,
+      mutant,
+      limit: p.whole || k === 0 ? deadline : rateDeadline,
+      tag: `[${n + 1}/${turns.length}] ${name}:`,
+    };
+  });
+  if (!(await runJobs(env, jobs, args.timeout))) return 130;
+  for (const p of plan) {
+    const run = runs.get(p.name);
+    if (run === undefined) continue;
+    const { name, whole, sources } = p;
+    const known = run.known;
+    const kind = whole ? "whole" : isDir(recordsDirOf(env.root, name)) ? "files" : "none";
+    if (run.verdicts.length === 0) {
+      warnings.push(`${name}: none of its ${run.notRun} mutant(s) built, since the budget is spent`);
+      continue;
+    }
+    sampled += 1;
+    report(env, run, sources, `${name}: `);
+    if (run.notRun) notes.push(`${name}: ${run.notRun} of its mutants not built, since the budget is spent`);
+    // A crate with one record fails on every unlisted survivor; another, only on one in a file whose
+    // record is current.
+    const failing = run.survivors.filter((m) => whole || currentRecord(known, m.path));
+    const uncovered = run.survivors.filter((m) => !failing.includes(m));
+    // A survivor `main` has too isn't this head's to fix: it is reported, for the merge coordinator to
+    // file or record, and doesn't fail the run (#2014).
+    const theirs = failing.filter((m) => mainsSurvivor(relTo(env.root, m.path), crateChanged.get(name) ?? new Set(), sides));
+    for (const m of failing) (theirs.includes(m) ? mains : fresh).push([run, m]);
+    const c = run.counts;
+    const row: RateRow = {
+      date: localStamp(env.now()),
+      commit: commit.slice(0, 12),
+      crate: name,
+      kind,
+      seed,
+      sampled: run.verdicts.length,
+      killed: c.killed,
+      survived: c.survived + c.equivalent,
+      uncovered: uncovered.length,
+      timeout: c.timeout,
+      seconds: pyRound(run.seconds),
+    };
+    rates.push(row);
+    if (!args.noLog) logRate(env.root, row);
+    for (const { path, i, op, line } of uncovered) {
+      notes.push(`${name}: survived in a file with no current record, so counted in the rate and not failed: ${sources.rel.get(path)}:${i + 1}: ${op}: ${pyStrip(line)}`);
+    }
+    for (const { path, op, line } of run.stale) {
+      notes.push(`${name}: listed in ${relTo(env.root, known.pathFor(path) ?? "")} but killed now, so its line can go: ${op} | ${pyStrip(line)}`);
+    }
+    for (const { path, i, op } of run.timeouts) {
+      notes.push(`${name}: timed out after ${args.timeout} s, so neither killed nor survived: ${sources.rel.get(path)}:${i + 1}: ${op}`);
+    }
+  }
+  env.out(`\n${names.length} crate(s) changed since ${args.changed}, ${sampled} sampled, in ${pyFixed(env.clock() - started)} s`);
+  for (const row of rates) {
+    const n = Number(row.sampled);
+    const rate = n ? `${pyFixed((100 * Number(row.killed)) / n)}%` : "none built";
+    const from = row.kind === "whole" ? "" : `, from the whole crate (${row.kind === "files" ? "per-file records" : "no record yet"})`;
+    env.out(`  kill rate: ${row.crate}: ${row.killed} of ${row.sampled} killed (${rate})${from}`);
+  }
+  for (const note of notes) env.out(`  note: ${note}`);
+  for (const warning of warnings) env.out(`${WARNING}${warning}`);
+  const where = (run: Run, m: Mutant) => {
+    const record = run.known.pathFor(m.path) ?? recordPathOf(env.root, run.name, join(env.root, env.libraryDirs().get(run.name) ?? ""), m.path);
+    return `  ${run.name}: ${relTo(env.root, m.path)}:${m.i + 1}: ${m.op}: ${pyStrip(m.line)}\n    would be listed in ${relTo(env.root, record)} as: ${m.op} | ${pyStrip(m.line)} | WHY`;
+  };
+  if (mains.length > 0) {
+    env.out(`\n${mains.length} survivor(s) that ${args.changed} has too, in a file this head doesn't change, so not failed; file each, or record it:`);
+    for (const [run, m] of mains) env.out(where(run, m));
+  }
+  if (fresh.length > 0) {
+    env.out(`\n${fresh.length} new survivor(s), not listed as equivalent:`);
+    for (const [run, m] of fresh) env.out(where(run, m));
+    env.out(
+      "A survivor means the contract or the tests don't refuse that change. Either strengthen the contract, or add a test that kills it; or, if it means the same as the original, add a line `operator | the changed line | why` to the crate's record.",
+    );
+    return 1;
+  }
+  return 0;
+}
+
+/** A record's entry line's [operator, changed line], or null for a comment or a blank. */
+export function entryKey(line: string): [string, string] | null {
+  if (!pyStrip(line) || pyStrip(line).startsWith("#")) return null;
+  const [head, rest] = partition(line);
+  return [pyStrip(head), pyStrip(rsplitOnce(rest ?? "")[0] ?? "")];
+}
+
+/**
+ * Writes each file's record from a whole run of it: the stamp (commit, the file's blob, the counts), the
+ * entries it had that are still survivors, and each new survivor with the why UNREAD. Returns 1 if any
+ * survivor is unread, so that the run isn't taken as done.
+ */
+export function record(env: Env, name: string, crateDir: string, run: Run, paths: string[]): number {
+  const commit = git(env.root, "rev-parse", "HEAD").trim();
+  let unread = 0;
+  for (const p of paths) {
+    const verdicts = run.verdicts.filter((v) => v.path === p).map((v) => [v.op, pyStrip(v.line), v.verdict] as const);
+    const isSurvivor = (v: string) => v === "survived" || v === "equivalent";
+    const counts: Counts = {
+      mutants: verdicts.length,
+      killed: verdicts.filter(([, , v]) => v === "killed").length,
+      survived: verdicts.filter(([, , v]) => isSurvivor(v)).length,
+      timeout: verdicts.filter(([, , v]) => v === "timeout").length,
+    };
+    const survivors = new Set(verdicts.filter(([, , v]) => isSurvivor(v)).map(([op, line]) => entry(op, line)));
+    const path = recordPathOf(env.root, name, crateDir, p);
+    const old = existsSync(path)
+      ? splitLines(readText(path))
+      : [
+          `# Mutants of ${relTo(env.root, p)} that survive because they mean the same as the original (tools/typescript/src/mutants.ts, #1710).`,
+          "# Each line: operator | the changed line, as the mutant has it | why it is the same.",
+        ];
+    const keyOf = (line: string) => {
+      const k = entryKey(line);
+      return k === null ? null : entry(...k);
+    };
+    const comments = old.filter((line) => keyOf(line) === null && pyStrip(line) && !STAMP.test(line));
+    const kept = old.filter((line) => {
+      const k = keyOf(line);
+      return k !== null && survivors.has(k);
+    });
+    const listed = new Set(kept.map(keyOf));
+    const added = [...survivors].filter((k) => !listed.has(k)).map((k) => `${unentry(k).join(" | ")} | ${UNREAD}`);
+    unread += added.length;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${[...comments, stampLine(commit, blobOf(p), counts), ...kept, ...added].join("\n")}\n`);
+    env.out(`recorded ${relTo(env.root, path)}: ${counts.killed} of ${counts.mutants} killed${added.length ? `, ${added.length} survivor(s) to read` : ""}`);
+  }
+  if (unread) {
+    env.out(
+      `${unread} survivor(s) are written with the why ${UNREAD}: read each, then kill it (a stronger contract, or a test) or say why it means the same as the original. Until then the record doesn't pass --check-known, which presubmit runs.`,
+    );
+  }
+  return unread ? 1 : 0;
+}
+
+/**
+ * Each listed survivor is still a mutant of its file (of any file, for a crate's one record); each
+ * per-file record is stamped, names a file the crate mutates, and has no why still UNREAD. Builds nothing.
+ */
+export function checkKnown(env: Env, name: string, crateDir: string, known: Known): number {
+  const sources = crateSources(crateDir);
+  const cratePath = env.libraryDirs().get(name) ?? "";
+  let problems = 0;
+  if (known.whole !== null) {
+    for (const [op, line] of staleKnown(known.whole, sources.map(fileLines))) {
+      env.out(`  ${known.wholePath}: no longer a mutant of ${cratePath}: ${op} | ${line}`);
+      problems += 1;
+    }
+  }
+  for (const [source, [path, entries]] of known.records) {
+    const relPath = relTo(env.root, path);
+    if (!sources.includes(source)) {
+      env.out(`  ${relPath}: ${relTo(env.root, source)} isn't one of ${name}'s files to mutate (moved, or deleted?)`);
+      problems += 1;
+      continue;
+    }
+    if (readStamp(path) === null) {
+      env.out(`  ${relPath}: no stamp: write it with \`${COMMAND} ${name} --file ${relative(join(crateDir, "src"), source)} --all --record\``);
+      problems += 1;
+    }
+    for (const [key, why] of entries) {
+      if (why === UNREAD) {
+        const [op, line] = unentry(key);
+        env.out(`  ${relPath}: a survivor still ${UNREAD}: read it, then kill it (a stronger contract, or a test) or say why it means the same as the original: ${op} | ${line}`);
+        problems += 1;
+      }
+    }
+    for (const [op, line] of staleKnown(entries, [fileLines(source)])) {
+      env.out(`  ${relPath}: no longer a mutant of ${relTo(env.root, source)}: ${op} | ${line}`);
+      problems += 1;
+    }
+  }
+  env.out(`${known.size} listed, ${problems} stale`);
+  return problems ? 1 : 0;
+}
+
+/** Each source file's record: current (stamped with the file as it is), stale (the file has changed since), or none; and what the current ones' runs found. Builds nothing. */
+export function coverage(env: Env, name: string, crateDir: string, known: Known): number {
+  const rows: string[] = [];
+  let total = 0;
+  let covered = 0;
+  const found: Counts = { mutants: 0, killed: 0, survived: 0, timeout: 0 };
+  for (const source of crateSources(crateDir)) {
+    const n = allMutants(fileLines(source)).length;
+    total += n;
+    const relSrc = relTo(env.root, source);
+    if (known.whole !== null) {
+      rows.push(`  ${relSrc}: ${n} mutants, in the crate's one record`);
+      continue;
+    }
+    const path = known.records.get(source)?.[0];
+    const stamp = path ? readStamp(path) : null;
+    if (stamp === null) rows.push(`  ${relSrc}: ${n} mutants, no record`);
+    else if (stamp.blob !== blobOf(source)) rows.push(`  ${relSrc}: ${n} mutants, stale: ran at ${stamp.commit.slice(0, 10)}, and the file has changed since`);
+    else {
+      covered += n;
+      for (const k of ["mutants", "killed", "survived", "timeout"] as const) found[k] += stamp[k];
+      rows.push(
+        `  ${relSrc}: ${n} mutants, current: ran at ${stamp.commit.slice(0, 10)}, ${stamp.killed} killed, ${stamp.survived} survived, ${stamp.timeout} timed out`,
+      );
+    }
+  }
+  env.out(rows.join("\n"));
+  if (known.whole !== null) {
+    env.out(`${name}: one record for every file (${relTo(env.root, known.wholePath ?? "")}), ${total} mutants`);
+    return 0;
+  }
+  const rate = found.mutants ? `, ${pyFixed((100 * found.killed) / found.mutants, 1)}% killed` : "";
+  env.out(
+    `${name}: current records cover ${covered} of ${total} mutants; their runs: ${found.killed} killed, ${found.survived} survived, ${found.timeout} timed out${rate}`,
+  );
+  return 0;
 }

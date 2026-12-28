@@ -60,6 +60,6 @@ failed with both sides.
 ## How it is checked
 
 - **Tests only.** The properties live in `bigint_testing`; this crate has one test, which runs them all, and no specs of its own.
-- **Mutation testing:** `tools/python/mutants.py bigint` runs every test under `crates/math/bigint`, these laws
+- **Mutation testing:** `bun tools/typescript/src/mutants.ts bigint` runs every test under `crates/math/bigint`, these laws
   included, against each mutant of `bigint`.
 - **Against a reference:** the differential test's driver ([`tests/drivers/bigint`](../../../../tests/drivers/bigint)) compares the same operations with a reference implementation.
