@@ -27,7 +27,10 @@ Who may claim an item is its **Claimable** value, a `claim:*` label mirrored by 
 [docs/AGENT_START.md](docs/AGENT_START.md).
 
 The coordinator's agents work in a fixed pool of up to 12 worktrees under `.claude/worktrees/`,
-which are reused, not re-created, so their Bazel and kache state stays warm.
+which are reused, not re-created, so their Bazel and kache state stays warm. A worktree that is
+dropped is dropped with `tools/shell/drop_worktree.sh PATH`, which expunges its Bazel output base
+(14–40 GB) first; a bare `git worktree remove` leaves the base behind (#3245). The coordinator runs
+`tools/typescript/src/bazel_bases.ts` daily: orphan bases removed, bases idle for 3 days cleaned.
 
 **Branches.** `<login>/<session ref>/<name>` is the preferred style: `crutcher/a469d9/agent-start`
 for the maintainer's agents, `napes/7f3a21/union-vararg` for a contributor's. A ref that might
