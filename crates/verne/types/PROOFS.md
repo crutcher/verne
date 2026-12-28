@@ -224,7 +224,11 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.nodes-is_nominal_node` | `nodes::is_nominal_node` is `Nodes.is_nominal_node` (#1079) | proved: `is_nominal_node` | |
 | `types.nodes-is_union_node` | `nodes::is_union_node` is `Nodes.is_union_node` (#1079) | proved: `is_union_node` | |
 | `types.nodes-is_tuple_node` | `nodes::is_tuple_node` is `Nodes.is_tuple_node` (#1763: the one copy, for `normal` and `specific`) | proved: `is_tuple_node` | |
+| `types.order-sys_module_name` | `order::sys_module_name` is `Order.sys_module_name`: the build-id table's module `m`'s full name (#3265) | proved: `sys_module_name` | |
+| `types.order-bare` | `order::bare` is `Order.bare`: what follows a name's last `.` (#3265) | proved: `bare` | |
+| `types.order-decl_home` | `order::decl_home` is `Order.decl_home`: a program's declaration's module's own name, from its type name's module or what it prints after (#3265) | proved: `decl_home` | |
 | `types.order-dt_module` | `order::dt_module` is `Order.dt_module` | proved: `dt_module` | |
+| `types.order-name_head` | `order::name_head` is `Order.name_head`: a name up to its first `{` (#3265) | proved: `name_head` | |
 | `types.order-dt_name` | `order::dt_name` is `Order.dt_name` | proved: `dt_name` | |
 | `types.order-dt_nparams` | `order::dt_nparams` is `Order.dt_nparams` | proved: `dt_nparams` | |
 | `types.order-dt_param` | `order::dt_param` is `Order.dt_param` | proved: `dt_param` | |
