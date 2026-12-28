@@ -83,7 +83,7 @@ sources = docs ? split(text, "\n\x01\n"; keepempty = false) : [text]
 prefix = Expr[]
 function yardstick_input(s)
     steps = Any[]
-    xs = Meta.parseall(s; filename = docs ? "REPL" : "program.jl").args
+    xs = Meta.parseall(s; mod = Main, filename = docs ? "REPL" : "program.jl").args
     docs || append!(prefix, ScriptSetup.take!(xs, dirname(abspath(ARGS[end-1]))))
     if !isempty(prefix)
         try

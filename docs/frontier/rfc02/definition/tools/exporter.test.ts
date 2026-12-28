@@ -103,3 +103,7 @@ test("once: a statement is lowered once, and written down before it runs", () =>
   expect(same("sharing").out).toBe("true\n1\n");
   expect(row(batch(lowered(at("two")).wrapped).image, "t001")).toContain(`${bytes("#1\n#3\n")}, [])`);
 });
+
+test("edition: a script is parsed with the syntax of Main", () => {
+  expect(same("typegroup").out).toBe("true\n");
+});
