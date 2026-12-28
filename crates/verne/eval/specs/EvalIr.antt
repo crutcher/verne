@@ -29,7 +29,8 @@ use Rattle.eval.specs.Code as co
 from Rattle.ir.specs use user,
     Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, static_param, enter, leave, pop_exception, the_exception, latestworld, declare_type, declare_struct, new_struct, reserve_struct, fill_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
-from Rattle.eval.specs.Store use base_globals_of, bodies_of, defs_of, globals_of, heap_of, modules_of, with_bodies, with_defs, with_globals
+from Rattle.eval.specs.Store use base_globals_of, bodies_of, defs_of, globals_of, heap_of, modules_of, with_bodies, with_defs, with_globals,
+    newest, append
 from Rattle.eval.specs.Process use Process, Event, quiet_p, find, held, is_imported, assignable, declare, emit, printed, start, uncaught, BindingKind, Global, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
@@ -106,7 +107,7 @@ abbrev pub entry : Code → Process → Machine
 entry ci p =
   record { frame = record { slots = replicate (length (co.slotnames ci)) none;
                             values = replicate (length (co.statements ci)) none; statics = []; handlers = []; excs = [] };
-           process = p; world = pr.Defs.world (defs_of p) }
+           process = p; world = newest p }
 
 -- Slot `s` (from 1) set to `x` (none makes it undefined).
 abbrev pub put_slot : ℕ → Option Value → Machine → Machine
@@ -618,10 +619,10 @@ has_bodies none = false
 has_bodies (some bs) = true
 
 -- A value called in a run with no method bodies (#1801, #2435): a type constructed as `cs.bare_ctor`
--- says, on the process's definitions; any other value isn't callable (`not_callable`).
+-- says, on the process's definitions in its newest version; any other value isn't callable (`not_callable`).
 abbrev pub bare_m : Value → List Value → MS Machine Value
 bare_m fv vs m = cond (is_typ fv)
-  (zoom machine_process (λ p. ((cs.bare_ctor fv vs (defs_of p)).0, with_defs (cs.bare_ctor fv vs (defs_of p)).1 p)) m)
+  (zoom machine_process (λ p. ((cs.bare_ctor fv vs (newest p) (defs_of p)).0, with_defs (cs.bare_ctor fv vs (newest p) (defs_of p)).1 p)) m)
   (throw (not_callable fv vs) m)
 
 -- ---- The program's methods of Base's functions (#2064, docs/design/arrays.md §8)
@@ -897,7 +898,7 @@ lacking k e = none
 -- printed `copy!` (`b.show_pick`). It holds none of rc1's methods: `made_found` keeps that from showing.
 abbrev pub make_base_fn : List ℕ → Process → Process
 make_base_fn f p = pr.module_define_const 1 f (function (length (pr.Defs.decls (defs_of p))) (bytes "Base." ++ f))
-  (with_defs (d.declare_defs (defs_of p) f []) p)
+  (append (with_defs (d.declare_defs (defs_of p) f []) p))
 
 -- Whether `fv` is a function `make_base_fn` made: Base's by its printed name, declared after Base's source.
 abbrev pub made_value : pr.Defs → Value → Bool
@@ -1253,11 +1254,11 @@ sees_type f p = pr.unbound (pr.cur_find f p) && md.sees_type f (Process.current 
 -- A name lowering makes, which starts with `#` (a keyword method's body, `#f#kw_body#N`, #1851), is declared as in Main.
 abbrev pub declare_m : List ℕ → MS Machine Control
 declare_m f m = zoom machine_process (λ p.
-  cond (ltb (length (pr.Defs.decls (defs_of p))) (2 ^ 32) && ltb (suc (pr.Defs.world (defs_of p))) (2 ^ 64))
+  cond (ltb (length (pr.Defs.decls (defs_of p))) (2 ^ 32) && ltb (suc (newest p)) (2 ^ 64))
     (elim (d.binding_case (pr.cur_find f p)) [
       | zero ↦ cond (sees_type f p) (stop (refused 1513), p) (cond (not (eqb (length (decl_qual f p)) 0) && not (valid_name f || eqb (get_or f 0 0) 35)) (stop (refused 1510), p)
-          (done next, with_defs (d.declare_defs (defs_of p) f (decl_qual f p))
-            (pr.cur_define_const f (function (length (pr.Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p)))
+          (done next, append (with_defs (d.declare_defs (defs_of p) f (decl_qual f p))
+            (pr.cur_define_const f (function (length (pr.Defs.decls (defs_of p))) (pr.cur_qual p ++ f)) p))))
       | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (declare_imported f p))
     ])
     (stop unsupported, p)) m
@@ -1299,6 +1300,11 @@ reached (Nominal dl) vs va defs gs = not (pr.sealed defs) || cond (shut_decl dl)
 reached (TypeEgal k t) vs va defs gs = not (pr.sealed defs) || eqb (b.value_op (typ (ty_a t) [])) 0 || owned_first vs va defs
 reached other vs va defs gs = true
 
+-- The definitions `r.0` a method's definition left, and the store's version advanced if it defined one (`r.1`,
+-- #2873): a definition's entry is live from the version it makes.
+abbrev pub put_defined : pr.Defs × Bool → Process → Process
+put_defined r p = cond r.1 (append (with_defs r.0 p)) (with_defs r.0 p)
+
 -- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655): with a variable
 -- in one (#1236), its signature made in the open store (`define_open`); refused where that declines (R1516: a
 -- type naming a parametric struct's wrapper, `(p::P)(…)`, as a local keyword method's plain method's
@@ -1306,10 +1312,10 @@ reached other vs va defs gs = true
 abbrev pub define_vals : Exception → Node → List Value → ℕ → Bool → MS Machine Control
 define_vals e dl vs b va m = cond (reached dl vs va (defs_of (Machine.process m)) (base_globals_of (Machine.process m))) (zoom machine_process (λ p.
   elim (d.type_handles vs []) [
-    | some hs ↦ (cond (d.define_defs (defs_of p) dl hs b va).1 (done next) (stop unsupported),
-        with_defs (d.define_defs (defs_of p) dl hs b va).0 p)
-    | none ↦ (cond (pm.define_open (defs_of p) dl vs [] b va).1 (done next) (stop (refused 1516)),
-        with_defs (pm.define_open (defs_of p) dl vs [] b va).0 p)
+    | some hs ↦ (cond (d.define_defs (defs_of p) dl hs b va (newest p)).1 (done next) (stop unsupported),
+        put_defined (d.define_defs (defs_of p) dl hs b va (newest p)) p)
+    | none ↦ (cond (pm.define_open (defs_of p) dl vs [] b va (newest p)).1 (done next) (stop (refused 1516)),
+        put_defined (pm.define_open (defs_of p) dl vs [] b va (newest p)) p)
   ]) m) (stop e, m)
 
 -- A method of the function whose type is `dl`, its arguments' types the values `vs`, its static
@@ -1317,8 +1323,8 @@ define_vals e dl vs b va m = cond (reached dl vs va (defs_of (Machine.process m)
 -- `UnionAll` for each (`define_open`). Refused if no call would find it (`reached`).
 abbrev pub define_wvals : Node → List Value → List Value → ℕ → Bool → MS Machine Control
 define_wvals dl vs ws b va m = cond (reached dl vs va (defs_of (Machine.process m)) (base_globals_of (Machine.process m))) (zoom machine_process (λ p.
-  (cond (pm.define_open (defs_of p) dl vs ws b va).1 (done next) (stop (refused 1505)),
-    with_defs (pm.define_open (defs_of p) dl vs ws b va).0 p)) m) (stop (refused 1514), m)
+  (cond (pm.define_open (defs_of p) dl vs ws b va (newest p)).1 (done next) (stop (refused 1505)),
+    put_defined (pm.define_open (defs_of p) dl vs ws b va (newest p)) p)) m) (stop (refused 1514), m)
 
 -- Whether body `b` of a program's takes the rest of a call's arguments as a tuple (#739).
 abbrev pub isva_at : Option (List Code) → ℕ → Bool
@@ -1348,8 +1354,8 @@ open_callee other defs = none
 abbrev pub define_gvals : Exception → ℕ → List Value → List Value → ℕ → Bool → MS Machine Control
 define_gvals e h [] ws b va m = (stop e, m)
 define_gvals e h (v ∷ vs) ws b va m = zoom machine_process (λ p.
-  (cond (pm.define_gopen (defs_of p) h vs ws b va).1 (done next) (stop e),
-    with_defs (pm.define_gopen (defs_of p) h vs ws b va).0 p)) m
+  (cond (pm.define_gopen (defs_of p) h vs ws b va (newest p)).1 (done next) (stop e),
+    put_defined (pm.define_gopen (defs_of p) h vs ws b va (newest p)) p)) m
 
 -- A method whose callee's type is the first of the values (`typed_callee`), the rest its arguments' types;
 -- or a program's own open type (`open_callee`).
@@ -1414,7 +1420,7 @@ new_type t dc m = cond (valid_name t || eqb (get_or t 0 0) 35) (zoom machine_pro
   cond (ltb dn (2 ^ 32))
     (let st = intern (pr.Defs.store defs) (Nominal dn) in
      let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (dc ∷ []);
-       table = pr.Defs.table defs; world = pr.Defs.world defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
+       table = pr.Defs.table defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
        names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; base_world = pr.Defs.base_world defs; base_decls = pr.Defs.base_decls defs; consts = pr.Defs.consts defs } in
      cond (ltb st.1 (2 ^ 32))
        (done next, pr.cur_define_const t (typ (ty_a st.1) (Decl.qual dc ++ decl_name_shown t)) (with_defs defs2 p))
@@ -1498,7 +1504,7 @@ declare_struct_v t mu fs v vs m =
 
 -- The definitions with these declarations.
 abbrev pub with_decls : List Node → List Decl → pr.Defs → pr.Defs
-with_decls st ds defs = record { store = st; decls = ds; table = pr.Defs.table defs; world = pr.Defs.world defs;
+with_decls st ds defs = record { store = st; decls = ds; table = pr.Defs.table defs;
   g = pr.Defs.g defs; tvars = pr.Defs.tvars defs; names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; base_world = pr.Defs.base_world defs; base_decls = pr.Defs.base_decls defs; consts = pr.Defs.consts defs }
 
 -- The struct `t` declared by `dc`, its field types not set, its type name's module the declaring module's
@@ -1727,7 +1733,7 @@ local_step bs ci i (declare_struct t s mu fs ts ps) =
     cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs) (declare_param_v t mu fs v vs pvs))))
 local_step bs ci i (reserve_struct t s mu fs) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v)
 local_step bs ci i (fill_struct x ts) = bind (read_m ci x) (λ v. bind (traverse (read_m ci) ts) (λ vs. fill_struct_v v vs))
-local_step bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (defs_of (Machine.process m))) m)
+local_step bs ci i latestworld = λ m. (done next, with_world (newest (Machine.process m)) m)
 
 -- ---- Calls (#654, #921)
 --
