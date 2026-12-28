@@ -524,6 +524,13 @@ function make_ran(m::Method, info::Union{Core.CodeInfo,Nothing}; generates = tru
     name = free_name(string(spelled(String(m.name)), "‹", spelled(basename(file)), ":", m.line, "›"))
     generator = generates && isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
     its_object = object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line))
+    # A method that only has a generator has no body in its event. `Core.GeneratedFunctionStub` reads where it was written, and its arguments.
+    if generates && isdefined(m, :generator)
+        for field in fieldnames(Method)
+            push!(its_object.cells, field in (:file, :line, :isva, :nargs) ?
+                app("some", val(getfield(m, field))) : app("none"))
+        end
+    end
     slots = Any[text(x) for x in (info === nothing ? Symbol[] : info.slotnames)]
     Ran(m, name, mentions, ty(m_sig), vars, code, slots, lines, text(file), generator, its_object.start)
 end
@@ -656,9 +663,11 @@ function look_at_detours!(t::Trace)
     empty!(K.LOANS); merge!(K.LOANS, lent)
 end
 
+const LOWERINGS = IdDict{Any,Vector{Any}}()   # what the lowerer was asked in the last run of each program: module, edition, answer
+
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program; freeze = false)
-    empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+    empty!(K.LOWERED); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
     steps = 0
     (p.steps, threw, value), wrote = captured() do
         try
@@ -677,6 +686,7 @@ function toy!(p::Program; freeze = false)
             steps, false, e
         end
     end
+    LOWERINGS[p.f] = copy(K.LOWERED)
     look_at_detours!(p.trace)
     union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
     foreach(m -> note_method(p.trace, m), K.GENERATED)
@@ -1499,7 +1509,9 @@ function batch(file, outdir, mode = "")
     exits = [(val(p.f), p.ended[2].status, wrote(p), said(p)) for p in kept if p.ended[2] isa K.Left]
     throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
     get(ENV, "EXPORT_PATHS", "") == "1" && follow_paths!(kept)
-    g = gather(kept, Any[x for c in [calls; throws; exits] for x in c[1:2]])
+    # These are input for the host, apart from what's expected. The trees and the lowered statements are objects of this image.
+    lowerings = [(val(p.f), home(m), edition, val(reply), nameof(p.f)) for p in kept for (m, edition, reply) in get(LOWERINGS, p.f, ())]
+    g = gather(kept, Any[x for c in [calls; throws; exits; [(l[1], l[4]) for l in lowerings]] for x in c[1:2]])
     isolated && check_start(start)
 
     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")
@@ -1520,6 +1532,8 @@ function batch(file, outdir, mode = "")
             a_list(io, "pub calls", "(Val × Val × List ℕ × List ℕ)", pairs(calls))
             a_list(io, "pub throws", "(Val × Val × List ℕ × List ℕ)", pairs(throws))
             a_list(io, "pub leavers", "(Val × ℕ × List ℕ × List ℕ)", pairs(exits))
+            isempty(lowerings) || a_list(io, "pub lowerings", "(Val × ℕ × ℕ × Val)", [
+                ("($(whole(f)), $m, $edition, $(whole(v)))", string("for ", name)) for (f, m, edition, v, name) in lowerings])
         end)
     report(name, g, string(length(calls), " calls, ", length(throws), " throws, ", isempty(exits) ? "" : string(length(exits), " exits, "), length(skipped), " programs left out"))
     foreach(l -> println("  ", l), reasons)
