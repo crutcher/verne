@@ -868,6 +868,33 @@ class ScheduleTest(unittest.TestCase):
         # The cap is per span: each of two long spans counts it.
         self.assertEqual(schedule.actuals(recs, lambda prs, b: at(-30))["hours"], schedule.ACTUAL_SPAN_CAP + 3.0)
 
+    def test_stated_hours_add_the_agents_own_lines_one_a_comment(self):
+        t = {"comments": [{"body": "Actual: about 1 h against the 2 h estimate (PR #2913)."},
+                          {"body": "**Actual hours (a469d9):** about 0.6 h more on #2913's rebase onto B87"},
+                          {"body": "<!-- verne-state -->\nState\n- Actual (h): 1.5\n- Actual (h): 9"},
+                          {"body": "Actual layers: 2"}, {"body": "Actually: 5 h"}, {"body": "Estimate: 2 h"}]}
+        # One a comment (the first), and never layers or other words.
+        self.assertEqual(schedule.stated_hours(t), 3.1)
+        self.assertIsNone(schedule.stated_hours({"comments": [{"body": "Handed off #1"}]}))
+
+    def test_actuals_take_the_stated_hours_when_they_are_more(self):
+        start = schedule.datetime.datetime(2026, 12, 27, 10, tzinfo=schedule.datetime.timezone.utc)
+        hand = schedule.claim_line("handed off", "crutcher/aaaaaa", prs=[7])
+        comments = [{"id": 1, "at": start.strftime("%Y-%m-%dT%H:%M:%SZ"), "author": "crutcher", "body": self.claimed("aaaaaa")},
+                    {"id": 2, "at": (start + schedule.datetime.timedelta(hours=0.2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "author": "crutcher", "body": hand}]
+        row = {"number": 5, "actual_h": None, "actual_layers": None}
+        # A late claim: the span reads 0.2 h.
+        plan = schedule.plan_actuals([row], {5: {"comments": comments}})
+        self.assertIn((row, schedule.ACTUAL, 0.2), plan)
+        # The agent said 1 h, and 0.6 h more for a rebase after the hand-off (#3129).
+        said = comments + [{"id": 3, "at": comments[1]["at"], "author": "crutcher", "body": "Actual: about 1 h"},
+                           {"id": 4, "at": comments[1]["at"], "author": "crutcher", "body": "**Actual hours:** 0.6 h more"}]
+        self.assertIn((row, schedule.ACTUAL, 1.6), schedule.plan_actuals([row], {5: {"comments": said}}))
+        # A span longer than what is said stays.
+        self.assertIn((row, schedule.ACTUAL, 0.2), schedule.plan_actuals([row], {5: {"comments": comments + [
+            {"id": 3, "at": comments[1]["at"], "author": "crutcher", "body": "Actual: 0.1 h"}]}}))
+
     def test_actuals_backfill_the_closed_issues_and_write_only_what_changes(self):
         recent = self.closed_ago(24)
         rows = [(1, None, "CLOSED", {"closed": recent}), (2, None, "CLOSED", {"closed": self.closed_ago(24 * 9)}),
