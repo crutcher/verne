@@ -1,8 +1,13 @@
 // Tests of tools/typescript/lib/schedule.ts (#829): the schedule project's reads, ported from
-// tools/python/schedule.py, on made-up GraphQL answers. The port's PR compares them with schedule.py's on
-// the live project's recorded answers.
+// tools/python/schedule.py, on made-up GraphQL answers: the rows and rates (#2118), and the room, the
+// packing, the queue states and the parked work (#2117, from schedule_test.py's cases). The ports' PRs
+// compare them with schedule.py's on the live project's recorded answers.
 import { expect, test } from "bun:test";
-import { actualDays, actualRates, closedRate, type Gh, isEpic, issueRow, items, iterationsOf, median, project, queueOptions, queueState, type Row, scheduled } from "../lib/schedule.ts";
+import {
+  actualDays, actualRates, capacity, claimState, closedRate, derive, type DeriveRow, floating, type Gh, isEpic, issueRow, items, iterationsOf,
+  localToday, median, mergedSince, milestoneEnds, openPrs, PER_ITERATION, parked, parkedWork, prRow, project, projectPrs, queueOptions,
+  queueState, RATE_MAX, RATE_MIN, type Row, scheduled, stacksOf,
+} from "../lib/schedule.ts";
 
 const it = (id: string, title: string, startDate: string, duration = 1) => ({ id, title, startDate, duration });
 
@@ -120,4 +125,151 @@ test("scheduled: the open rows in order, with their places; the rates kept in th
   expect(open.map(r => [r.number, r.place])).toEqual([[5, 1], [7, 2]]);
   expect(p.closed).toEqual([1, 1 / 3]);
   expect(p.actuals).toEqual({ hours: 1, median: [1, null] });
+});
+
+// ---- The room and the packing (schedule_test.py's derive and capacity cases)
+
+const task = (number: number, more: Partial<DeriveRow> = {}): DeriveRow => ({ number, milestone: null, epic: false, blockers: [], estimate: null, est_layers: null, ...more });
+const places = (m: Map<number, number>) => Object.fromEntries(m);
+
+test("derive: tasks fill each iteration up to its room, in order, after their blockers", () => {
+  expect(places(derive([1, 2, 3, 4, 5, 6, 7].map(n => task(n)), 3))).toEqual({ 1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 2 });
+  expect(places(derive([task(1), task(2, { blockers: [1] }), task(3, { blockers: [2] }), task(4)], 8))).toEqual({ 1: 0, 2: 1, 3: 2, 4: 0 });
+  // A full iteration pushes it further.
+  const full = derive([task(1), task(5), task(6), task(2, { blockers: [1] })], 2);
+  expect([full.get(2), full.get(6)]).toEqual([1, 1]);
+  // A blocker outside the rows is ignored; one later in the order isn't placed yet, so the issue lands first.
+  expect(places(derive([task(2, { blockers: [1, 99] })], 8))).toEqual({ 2: 0 });
+  expect(places(derive([task(2, { blockers: [1] }), task(3), task(1)], 2))).toEqual({ 2: 0, 3: 0, 1: 1 });
+});
+
+test("derive: an epic follows its milestone's last task, or a later blocker outside it, and takes no room", () => {
+  const m = { milestone: "M1" }, n = { milestone: "M2" };
+  const rows = [task(10, { milestone: "M1", epic: true, blockers: [1, 2, 3] }), task(1, m), task(2, m), task(4, n), task(3, m),
+    task(20, { milestone: "M2", epic: true, blockers: [10] }), task(30, { milestone: "M3", epic: true, blockers: [3] }),
+    task(40, { epic: true, blockers: [30] }), task(50, { milestone: "M5", epic: true })];
+  expect(places(derive(rows, 2))).toEqual({ 1: 0, 2: 0, 4: 1, 3: 1, 10: 1, 20: 1, 30: 2, 40: 3, 50: 0 });
+  expect(places(derive([task(1, m), task(10, { ...m, epic: true }), task(2, { milestone: "M2", blockers: [10] })], 8))).toEqual({ 1: 0, 10: 0, 2: 1 });
+  // #1341: M1's last task is in iteration 0, but the epic's blocker #5, of M2, is in iteration 1.
+  expect(places(derive([task(1, m), task(4, n), task(5, n), task(10, { ...m, epic: true, blockers: [1, 5] })], 2))).toEqual({ 1: 0, 4: 0, 5: 1, 10: 1 });
+});
+
+test("derive with two budgets packs by estimate, an unestimated task at the medians", () => {
+  const cap = { budget: [20, 10], default: [10, 2] };
+  const t = (n: number, h: number | null = null, l: number | null = null) => task(n, { estimate: h, est_layers: l });
+  const rows = [t(1, 8, 1), t(2, 8, 1), t(3, 4, 1), t(4, 2, 1), t(5, 1, 1), t(6, 1, 1), t(7, 1, 1), t(8, 1, 1), t(9, 1, 6), t(10)];
+  expect(places(derive(rows, cap))).toEqual({ 1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 2, 10: 1 });
+  // A task over both budgets still lands, alone, in the first empty iteration.
+  expect(places(derive([t(1, 32, 1), t(2, 32, 20)], cap))).toEqual({ 1: 0, 2: 1 });
+});
+
+const ago = (hours: number) => new Date(NOW - hours * 3_600_000).toISOString().replace(/\.\d+Z$/, "Z");
+
+test("capacity is the closing rate, rounded and clamped, times the iteration's days", () => {
+  const rows = [
+    ...Array.from({ length: 60 }, (_, k) => closedRow(ago(k + 1), null, { number: k + 1 })),
+    closedRow(ago(1), null, { number: 100, epic: true }), closedRow(ago(24 * 4), null, { number: 101 }), closedRow(null, null, { number: 102 }),
+  ];
+  const p = { id: "P", iterations: { duration: 14, active: [], completed: [] } } as any;
+  scheduled(replay([]), p, rows, NOW);
+  expect(p.closed).toEqual([60, 20]);
+  const gh = replay([]);
+  expect(capacity(gh, p, null, 1, NOW)).toBe(20);
+  expect(capacity(gh, p, null, null, NOW)).toBe(20 * 14);
+  expect(capacity(gh, p, 3)).toBe(3);
+  const days1 = { iterations: { duration: 1 } };
+  expect(capacity(gh, { ...days1, closed: [0, 0] } as any)).toBe(RATE_MIN);
+  expect(capacity(gh, { ...days1, closed: [9000, 3000] } as any)).toBe(RATE_MAX);
+  expect(capacity(gh, { iterations: { duration: 14 } } as any)).toBe(PER_ITERATION);
+});
+
+test("with actuals the room is two budgets, hours closed and layers merged a day, and the medians", () => {
+  const recent = ago(5);
+  const rows = Array.from({ length: 6 }, (_, k) => closedRow(recent, 10, { number: 100 + k, actual_layers: 2 }));
+  rows[0]!.actual_h = 0;  // a recorded zero stays zero
+  rows[1]!.actual_h = 20;
+  rows.push(closedRow(recent, null, { number: 106 }), closedRow(recent, null, { number: 107 }), closedRow(null, null, { number: 1 }));
+  const asked: string[][] = [];
+  const merged = Array.from({ length: 30 }, (_, k) => ({ mergedAt: ago(k + 1) })).concat([{ mergedAt: ago(24 * 5) }]);
+  const gh: Gh = { graphql: () => { throw new Error("no GraphQL"); }, read: (...args) => { asked.push(args); return JSON.stringify(merged); } };
+  const p = { id: "P", iterations: { duration: 1 } } as any;
+  scheduled(gh, p, rows, NOW);
+  // 0 + 20 + 4 * 10 + 2 * 10 = 80 hours, rounded to 27 a day; 30 layers in 3 days, 10 a day.
+  expect(capacity(gh, p, null, 1, NOW)).toEqual({ budget: [27, 10], default: [10, 2] });
+  expect(p.merged).toBe(30);
+  capacity(gh, p, null, 1, NOW);
+  expect(asked).toEqual([["pr", "list", "-R", "crutcher/verne", "--state", "merged", "--search", "merged:>=2026-12-25", "--limit", "3000", "--json", "mergedAt"]]);
+  expect(mergedSince({ graphql: () => null, read: () => "" }, NOW)).toBe(0);
+  expect(() => mergedSince(replay([]), NOW)).toThrow("can't run gh pr list");
+});
+
+test("each milestone's last iteration, as Python orders (start, title) pairs", () => {
+  const rows = [{ milestone: "M1", at: ["2026-12-28", "Day 9"] }, { milestone: "M1", at: ["2026-12-30", "Day 2"] }, { milestone: "M1", at: ["2026-12-29", "Day 3"] },
+    { milestone: "M2", at: null }, { milestone: null, at: ["2027-01-01", "Day 5"] }] as { milestone: string | null; at: [string, string] | null }[];
+  expect([...milestoneEnds(rows, r => r.at)]).toEqual([["M1", ["2026-12-30", "Day 2"]]]);
+});
+
+// ---- Queue states and the parked work
+
+test("claimed by Status or the older labels; parked and floating", () => {
+  expect(claimState({ queue: "review", labels: [] })).toBe("review");
+  expect(claimState({ queue: "progress", labels: ["status:ready-for-review"] })).toBe("review");
+  expect(claimState({ queue: null, labels: ["status:in-progress"] })).toBe("progress");
+  expect(claimState({ queue: "ready" })).toBeNull();
+  expect(parked({ queue: "handoff", labels: [] })).toBe("handoff");
+  expect(parked({ queue: "float", labels: [] })).toBe("float");
+  expect(parked({ queue: null, labels: ["float", "handoff"] })).toBe("handoff");
+  expect(parked({ queue: null, labels: ["float"] })).toBe("float");
+  expect(parked({ queue: "backlog", labels: ["handoff"] })).toBeNull();  // triaged to Backlog
+  expect(parked({ queue: "ready", labels: ["handoff"] })).toBeNull();  // triaged
+  expect(floating({ queue: "progress", labels: ["float"] })).toBe(true);  // claimed, still Float
+  expect(floating({ queue: "progress", labels: ["float", "handoff"] })).toBe(false);
+});
+
+const pr = (number: number, base: string, head: string, more: Record<string, unknown> = {}) =>
+  ({ number, title: `PR ${number}`, url: `p/${number}`, state: "OPEN", base, head, author: "napes", labels: [] as string[], queue: null as string | null, ...more });
+
+test("stacks follow base branches to main, in the order of their bottom PRs; a cycle doesn't loop", () => {
+  const prs = [pr(3, "b", "c"), pr(1, "main", "a"), pr(2, "a", "b"), pr(9, "rfc/base", "rfc/9"), pr(7, "main", "z")];
+  expect(stacksOf(prs, new Set([2, 9])).map(s => [s.base, s.main, s.prs.map(p => p.number)])).toEqual([["main", true, [1, 2, 3]], ["rfc/base", false, [9]]]);
+  expect(stacksOf([pr(4, "q", "p"), pr(5, "p", "q")], new Set([4])).length).toBe(1);
+});
+
+test("pull requests as rows: from GraphQL, from gh pr list, and the project's pages", () => {
+  const graph = { id: "PR_1", number: 5, title: "t", state: "OPEN", url: "u", createdAt: "c", updatedAt: "d", mergeable: "MERGEABLE",
+    baseRefName: "main", headRefName: "h", author: { login: "napes" }, labels: { nodes: [{ name: "float" }] } };
+  expect(prRow(graph, "I5", "Float", "a1", "t0")).toEqual({
+    item: "I5", issue: "PR_1", number: 5, title: "t", state: "OPEN", url: "u", pr: true, status: "Float", queue: "float", agent: "a1",
+    labels: ["float"], author: "napes", base: "main", head: "h", mergeable: "MERGEABLE", created: "c", updated: "d", head_at: "t0",
+    blockers: [], type: null, epic: false, kind: null, milestone: null, rank: null, prs: [],
+  });
+  expect(prRow({ ...graph, labels: [{ name: "handoff" }], author: null }).labels).toEqual(["handoff"]);
+  const gh = replay([
+    { node: { items: { pageInfo: { hasNextPage: true, endCursor: "c1" }, nodes: [{ id: "a", content: issue(1) },
+      { id: "b", status: { name: "Handoff" }, agent: { text: "" }, content: { ...graph, commits: { nodes: [{ commit: { committedDate: "t1" } }] } } }] } } },
+    { node: { items: { pageInfo: { hasNextPage: false }, nodes: [{ id: "c", content: { ...graph, number: 6, commits: null } }] } } },
+  ]);
+  const rows = projectPrs(gh, { id: "P_1" });
+  expect(rows.map(r => [r.item, r.number, r.queue, r.agent, r.head_at])).toEqual([["b", 5, "handoff", null, "t1"], ["c", 6, null, null, null]]);
+  expect(gh.asked).toEqual([{ id: "P_1" }, { id: "P_1", after: "c1" }]);
+  const listed = openPrs({ graphql: () => null, read: () => JSON.stringify([{ ...graph, labels: [{ name: "x" }] }]) });
+  expect(listed.map(r => [r.item, r.status, r.labels])).toEqual([[null, null, ["x"]]]);
+});
+
+test("parked work merges the project's pull requests with the repository's", () => {
+  const project = [prRow({ number: 2, title: "PR 2", state: "OPEN", url: "p/2", baseRefName: "a", headRefName: "b" }, "I2", "Float")];
+  const every = [prRow({ number: 1, title: "PR 1", state: "OPEN", url: "p/1", baseRefName: "main", headRefName: "a", labels: [{ name: "handoff" }], author: { login: "napes" } }),
+    prRow({ number: 2, title: "PR 2", state: "OPEN", url: "p/2", baseRefName: "a", headRefName: "b", author: { login: "napes" } }),
+    prRow({ number: 8, title: "PR 8", state: "OPEN", url: "p/8", baseRefName: "main", headRefName: "k" })];
+  const issues = [{ number: 5, state: "OPEN", queue: "handoff", labels: [] }, { number: 6, state: "OPEN", queue: "ready", labels: [] }];
+  const work = parkedWork(issues, project, every);
+  expect(work.prs.map(p => [p.number, p.parked, !!p.item, p.author])).toEqual([[1, "handoff", false, "napes"], [2, "float", true, "napes"]]);
+  expect(work.issues.map(r => r.number)).toEqual([5]);
+  expect(issues[0]).not.toHaveProperty("parked");  // the rows given are copied, not marked
+  expect(work.stacks.map(s => s.prs.map(p => p.number))).toEqual([[1, 2]]);
+});
+
+test("today's local date", () => {
+  const d = new Date(2026, 11, 28, 23, 30);
+  expect(localToday(d.getTime())).toBe("2026-12-28");
 });
