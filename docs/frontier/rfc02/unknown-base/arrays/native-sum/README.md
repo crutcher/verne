@@ -16,6 +16,8 @@ f(a), sum(a)          # (0.0, 0.0) with -O2, and (1.0, 1.0) without the call of 
 
 The first caller is compiled together with the kernel, the function that adds up a block. If the caller also uses code from a module at level 1, the kernel is a plain loop of 240 bytes, and it stays. The proofs are about the other one, with 368 bytes for `x86-64` and 464 for `znver3`. This is what we measured. Julia promises nothing about it.
 
+**What it's good for:** [fast-comparison](../fast-comparison) answers `sum(a) > t` with this code, and falls back on the other kernel where the bound doesn't settle it. That one is proved for all numbers, not only those that meet `Guard`.
+
 ## What you have to trust
 
 **AnTT checks the proofs. It can't check these four things:**

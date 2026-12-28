@@ -12,7 +12,7 @@ A theorem here gives, for every length and all contents, how the call ends and t
 | [the 5 loops that were left](#loops-that-the-script-had-never-seen) | 2 of 5 | after an extension for two of the misses, and frozen again. 12 were planned |
 
 **[`sum(A)` is right at every length](#suma-at-every-length):** it's the ordinary sum from the left, modulo 2^64, though Julia adds up in blocks from length 16 on. Under it is a theorem for any `f` and `op`, which says in which order `op` is applied, and doesn't assume that `op` is associative.
-**[`sum(A)` of floats has an error bound](float-sum)** for every order inside a block, so also for those that a compiler picks. **[Two pieces of Julia's machine code](native-sum) are proved to keep to it,** for `-O2` on x86-64.
+**[`sum(A)` of floats has an error bound](float-sum)** for every order inside a block, so also for those that a compiler picks. **[Two pieces of Julia's machine code](native-sum) are proved to keep to it,** for `-O2` on x86-64. **[A faster way to ask `sum(a) > t`](fast-comparison)** adds in another order, and is proved to give the definition's answer every time.
 **[`any(p, A)` has one theorem for all predicates](#anyp-a-for-every-predicate)** that answer with a `Bool` and leave nothing behind, and it's true exactly if `count(p, A)` is positive. What has to be shown of `p` is about one call on one word, and says nothing of the vector or the loop.
 **[Fifteen folds come from six small laws](#one-proof-for-several-folds)**, each about one call of `+`, `*`, `-`, `-x`, `x + k` or `x * k`.
 Outside the draws, seven more calls have a theorem, and `fill!(A, x)`.
@@ -305,6 +305,7 @@ docs/frontier/rfc02/unknown-base/arrays/switch/run.sh          # the switch at l
 docs/frontier/rfc02/unknown-base/arrays/blocks/run.sh --mistakes       # sum(A)
 docs/frontier/rfc02/unknown-base/arrays/one-fold/run.sh --mistakes     # the folds, any and count
 docs/frontier/rfc02/unknown-base/arrays/float-sum/run.sh --mistakes    # the error of a sum of floats
+docs/frontier/rfc02/unknown-base/arrays/fast-comparison/run.sh --mistakes    # sum(a) > t, with native-sum before it
 ```
 
 It makes both draws again and compares them with those kept here, writes four images and the comparisons with Julia side by side, lets the scripts write their proofs, and checks all with an empty cache, the definition included: 6,566 declarations in 59 modules.
@@ -328,7 +329,8 @@ All of it goes into a new folder under `$WORK`, or where `mktemp` puts it. `--ke
 | [one-fold](one-fold) | one proof for several folds; `any` with a cost that depends on the word, and against `count` |
 | [float-sum](float-sum) | `sum(A)` of a `Vector{Float64}`: how far it can be from the exact sum, whatever the order inside a block |
 | [native-sum](native-sum) | the machine code of Julia 1.14.0-rc1 at `-O2` for the same call keeps to such an order, for two CPU targets |
-| [calls](calls) | what the last two share: the law of one call, runs put together without a known number of moves, and the induction |
+| [fast-comparison](fast-comparison) | `sum(a) > t` in machine code that adds fast, and in order only if it's close: the definition's answer for all inputs |
+| [calls](calls) | what blocks and one-fold share: the law of one call, runs put together without a known number of moves, and the induction |
 | [Roots.antt](src/Roots.antt), [Observe.antt](src/Observe.antt), [Digits.antt](src/Digits.antt) | what a program can see of a heap |
 | [Trace.antt](src/Trace.antt), [seek.ts](seek.ts) | runs on known vectors, and the script that reads a proof off them. It knows the names of no function, but some of its cases were chosen for these twenty |
 | [Never.antt](src/Never.antt) | the side of `findfirst` that no input takes |
