@@ -864,7 +864,7 @@ def derive(rows, per=PER_ITERATION):
     (`conflicts` lists those). An epic takes no room: it goes in the iteration of its milestone's last
     task, or a blocker's outside the milestone if that is later, or, with no task there, the first one
     after its blockers. An epic's tasks are the issues of
-    its milestone that aren't epics, as in `dashboard_data.py`'s progress of an epic.
+    its milestone that aren't epics, as in `tools/typescript/src/dashboard_data.ts`'s progress of an epic.
     """
     inside = {r["number"]: r for r in rows}
     tasks = {}

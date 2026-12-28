@@ -84,8 +84,18 @@ export const pyThousands = (n: number) => String(n).replace(/\B(?=(\d{3})+(?!\d)
  * character past ASCII as `\uXXXX`, else as itself (`ensure_ascii=False`).
  */
 export function pyDumps(value: unknown, opts: { indent?: number; ensureAscii?: boolean } = {}): string {
-  const text = opts.indent === undefined ? flat(value) : JSON.stringify(value, null, opts.indent);
+  // `indent=0` puts each item on its own line, unindented; JSON.stringify takes 0 as no indent at all.
+  const text = opts.indent === undefined ? flat(value) : opts.indent === 0 ? lines(value) : JSON.stringify(value, null, opts.indent);
   return opts.ensureAscii ? text.replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`) : text;
+}
+
+function lines(v: unknown): string {
+  if (Array.isArray(v)) return v.length ? `[\n${v.map(lines).join(",\n")}\n]` : "[]";
+  if (v !== null && typeof v === "object") {
+    const e = Object.entries(v);
+    return e.length ? `{\n${e.map(([k, x]) => `${JSON.stringify(k)}: ${lines(x)}`).join(",\n")}\n}` : "{}";
+  }
+  return JSON.stringify(v);
 }
 
 function flat(v: unknown): string {
