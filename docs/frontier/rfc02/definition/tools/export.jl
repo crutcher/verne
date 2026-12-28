@@ -10,6 +10,7 @@
 # Many small programs at once, to compare a checker's answers with rc1's: PROGRAMS.jl defines functions of no argument, called t and a number.
 #
 #     $JULIA tools/export.jl --batch PROGRAMS.jl OUTDIR      # writes OUTDIR/ProgramsImage.antt
+#     $JULIA tools/export.jl --batch PROGRAM.jl OUTDIR --isolated    # one test, one discovery, a fresh Julia for its answer
 #
 # It has one `image` for all of them. `calls` lists each function with rc1's answer, and `throws` each function that throws, with the exception's
 # type. What can't be written is left out, and named in a comment and on standard output.
@@ -656,13 +657,19 @@ function look_at_detours!(t::Trace)
 end
 
 "Runs a program on the toy. Gives how it ended."
-function toy!(p::Program)
+function toy!(p::Program; freeze = false)
     empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
     steps = 0
     (p.steps, threw, value), wrote = captured() do
         try
             K.run(p.f, p.given(), WORLD[]) do st
                 (steps = st.run.steps) < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
+                # The watch runs before the statement. A helper's first
+                # statement can already change a literal in its own code.
+                if freeze && st.frames[end].pc == 1
+                    m = st.frames[end].code.method
+                    m === nothing || !is_old(m) || ran(m)
+                end
                 look(st, p.trace)
             end
         catch e
@@ -740,15 +747,16 @@ shown(@nospecialize(x)) = replace(repr(x), '\n' => ' ')
 const DEFINERS = (:jl_eval_thunk, :jl_method_def, :define_method, :declare_const, :declare_global)
 
 "Runs a program on the toy and in rc1, and looks whether all that it needs can be written."
-function try_out!(p::Program, start = starting_state())
+function try_out!(p::Program, start = starting_state(); isolated = false)
     says((threw, x)) = string(threw ? "throws " : "answers ", shown(x))
     p.why = try
         ran(which(p.f, Tuple{map(Core.Typeof, p.given())...}))      # first, since a run may change the literals in its code
         check_start(start)
-        ended, wrote = checked_run(toy!, p, start)
+        discover = isolated ? (q -> toy!(q; freeze = true)) : toy!
+        ended, wrote = checked_run(discover, p, start)
         p.defines = any(((_, w),) -> (w isa Symbol ? w : nameof(w)) in DEFINERS, p.trace.lent)
         ended[2] isa K.Unwritten && ((p.stops_at, p.defines, ended) = (ended[2].name, true, (false, nothing)))     # `defines`: it runs once
-        p.ended, p.wrote = p.defines ? (ended, wrote) : checked_run(natively, p, start)
+        p.ended, p.wrote = p.defines || isolated ? (ended, wrote) : checked_run(natively, p, start)
         foreach(ran, p.trace.methods)
         for (m, n) in union(p.trace.read, p.trace.asked)
             has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
@@ -1388,8 +1396,59 @@ end
 
 include("paths.jl")
 
-function batch(file, outdir)
-    programs = [Program(f) for f in tests()]
+function isolated_entry()
+    fs = tests()
+    length(fs) == 1 && isempty(tests(r"^x\d+$")) || error("isolation requires exactly one test")
+    f = only(fs)
+    f isa Function && Base.issingletontype(typeof(f)) && which(f, Tuple{}).module === Main &&
+        occursin(r"^t\d+$", String(nameof(f))) && getglobal(Main, nameof(f)) === f ||
+        error("isolation needs a named test in Main")
+    f
+end
+
+# Compare exact scalar values, including the type, and both byte streams.
+# Do not compare display strings or silently discard exception fields.
+function isolated_record((threw, x), wrote)
+    threw && error("isolation cannot certify an exception")
+    value = if x === nothing
+        "nothing"
+    elseif x isa Union{Bool,Base.BitInteger,Char,Float16,Float32,Float64}
+        string(nameof(typeof(x)), "=", reinterpret(UNSIGNED[sizeof(x)], x))
+    else
+        error("unsupported result for isolation")
+    end
+    join((value, bytes2hex(wrote[1]), bytes2hex(wrote[2])), '\t')
+end
+
+function isolated_native(name, path)
+    f = isolated_entry()
+    String(nameof(f)) == name || error("different test in fresh Julia")
+    plain_streams()
+    yield()
+    begin_the_world()
+    ended, wrote = checked_run(natively, Program(f), starting_state())
+    write(path, isolated_record(ended, wrote))
+end
+
+function compare_once(file, p)
+    isempty(p.why) || error(p.why)
+    isempty(p.stops_at) || error("isolation needs a complete run")
+    expected = isolated_record(p.ended, p.wrote)
+    mktempdir() do dir
+        path, out, err = joinpath.(dir, ("answer", "out", "err"))
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1 $(@__FILE__) --isolated-native $file $(nameof(p.f)) $path`
+        run(pipeline(cmd; stdout = out, stderr = err))
+        filesize(out) == filesize(err) == 0 || error("fresh Julia wrote outside the captured call")
+        isfile(path) && read(path, String) == expected || error("discovery disagrees with fresh Julia")
+    end
+end
+
+function batch(file, outdir, mode = "")
+    mode in ("", "--isolated") || error("unknown batch mode")
+    isolated = mode == "--isolated"
+    isolated && (haskey(ENV, "JUDGE_ANYWAY") || haskey(ENV, "UNTIL_UNWRITTEN") || get(ENV, "EXPORT_PATHS", "") == "1") &&
+        error("isolation requires a complete run without additional probes")
+    programs = isolated ? [Program(isolated_entry())] : [Program(f) for f in tests()]
     isempty(programs) && isempty(tests(r"^x\d+$")) && error(file, " defines no function of no argument that's called t and a number")
     source = readlines(file)
     plain_streams()
@@ -1398,12 +1457,14 @@ function batch(file, outdir)
     begin_with_the_known()
     start = starting_state()
     foreach(programs) do p
-        try_out!(p, start)
+        try_out!(p, start; isolated)
         p.why == "" && !p.ended[1] && !comparable(p.ended[2]) && (p.why = string("it answers an object, ", shown(p.ended[2])))
         p.why == "" && is_new(p.ended[1] || !(p.ended[2] isa Type) ? typeof(p.ended[2]) : p.ended[2]) && (p.why = "it ends with something of a type that it made")
     end
     doubtful(p) = !p.defines && p.why == "" && p.note != ""
-    if any(p -> p.defines || doubtful(p), programs)
+    if isolated
+        compare_once(file, only(programs))
+    elseif any(p -> p.defines || doubtful(p), programs)
         endings = alone(file)
         for p in programs
             said, wrote = get(endings, string(nameof(p.f)), ("doesn't end", (UInt8[], UInt8[])))
@@ -1417,10 +1478,12 @@ function batch(file, outdir)
             end
         end
     end
-    settle!(programs, start)
-    leaving = [Program(f) for f in tests(r"^x\d+$")]
-    foreach(p -> try_leaving!(p, file, start), leaving)
-    append!(programs, leaving)
+    if !isolated
+        settle!(programs, start)
+        leaving = [Program(f) for f in tests(r"^x\d+$")]
+        foreach(p -> try_leaving!(p, file, start), leaving)
+        append!(programs, leaving)
+    end
 
     kept, skipped = filter(p -> p.why == "", programs), filter(p -> p.why != "", programs)
     function said(p)
@@ -1437,6 +1500,7 @@ function batch(file, outdir)
     throws = [(val(p.f), what_threw(p.ended[2]), wrote(p), string(said(p), ", threw ", plainly(typeof(p.ended[2])))) for p in kept if p.ended[1]]
     get(ENV, "EXPORT_PATHS", "") == "1" && follow_paths!(kept)
     g = gather(kept, Any[x for c in [calls; throws; exits] for x in c[1:2]])
+    isolated && check_start(start)
 
     name = string(join(uppercasefirst.(split(first(splitext(basename(file))), r"[^A-Za-z0-9]+"))), "Image")
     reasons = [string(nameof(p.f), ": ", p.why) for p in skipped]
@@ -1446,6 +1510,7 @@ function batch(file, outdir)
             println(io, "-- its answer, `throws` each that throws, with the exception, where a gap is what can't be compared, and `leavers` each that leaves, with its status. Then what it writes to the")
             println(io, "-- streams 1 and 2. None takes an argument. The steps are the toy's. `without_method` are the calls for which rc1 has no method.")
             println(io, "-- Written by tools/export.jl --batch from ", basename(file), ": ", length(calls), " calls and ", length(throws), " throws.")
+            isolated && println(io, "-- One discovery. A fresh Julia matched the scalar result and both captured streams.")
             for x in SETUP
                 println(io, "-- Loaded by Julia before the run: ", escape_string(ScriptSetup.summary_of(x)))
             end
@@ -1464,6 +1529,7 @@ function main(args...)
     program = args[startswith(args[1], "--") ? 2 : 1]
     # a program's own name is all that the image says of where it lies
     Base.include_string(Main, read(program, String), basename(program))
+    args[1] == "--isolated-native" && return Base.invokelatest(isolated_native, args[3], args[4])
     args[1] == "--alone" && return Base.invokelatest(run_alone)
     args[1] == "--leave" && return Base.invokelatest(run_leaving, args[3])
     args[1] == "--batch" ? Base.invokelatest(batch, args[2:end]...) : Base.invokelatest(one, args...)

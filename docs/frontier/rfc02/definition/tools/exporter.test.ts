@@ -143,3 +143,19 @@ test("detours: the exporter's own function isn't in an image, and what it finds 
   expect(image).not.toMatch(/detours|Main\.Export/);
   expect(image).toContain("table_find‹");
 });
+
+test("isolated: a number inside a function's code starts as the program finds it", () => {
+  const { image } = batch(at("hidden"), "--isolated");
+  expect(row(image, "t001")).toContain("bits Int64 1, [], [])");
+  const counter = image!.match(/lit \(ref RefValue⟨Int64⟩ \(start (\d+)\)\)/)![1]!;
+  expect(image!.split("\n").find(l => l.includes(`(start ${counter}, record {`))).toContain("cells = [ some (bits Int64 0) ]");
+});
+
+test("isolated: what it can't compare exactly is refused", () => {
+  for (const [name, why] of [["state", "a program global changed during export"], ["lamp", "isolation requires exactly one test"],
+      ["throws", "isolation cannot certify an exception"], ["pid", "discovery disagrees with fresh Julia"]] as const) {
+    const { code, err, image } = batch(at(name), "--isolated");
+    expect([name, code, image]).toEqual([name, 1, undefined]);
+    expect(err).toContain(why);
+  }
+});
