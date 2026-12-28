@@ -99,6 +99,14 @@ Some cases stay the macro call and are refused:
 - in `Main`, a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which
   `Main` doesn't see.
 
+`@atomic` on a field (#3307, `atomic_of`) is rc2's `make_atomic(order, ex)` (expr.jl:1456-1490):
+`@atomic a.x` is `getproperty(a, :x, :sequentially_consistent)`, `@atomic a.x = v` is
+`setproperty!(a, :x, v, :sequentially_consistent)`, and `@atomic order a.x` and `@atomic order a.x = v` take the
+order as written. A quoted symbol stays a symbol, and any other expression is evaluated after the instance
+and the value, as the call's last argument. The getter and setter are Base's (`TopRef`). Other forms
+stay the macro call and are refused: an index, a modify (`@atomic a.x += 1`, `@atomic a.x max v`), and a
+field declaration (`@atomic x::T`), outside a struct or in one.
+
 Lowering is told the module a statement is in by `in_module` (#2449), which runs before `desugar`, as
 Julia expands a statement's macros in its module. In `Base`, whose own files write its annotation
 macros bare, `in_base` resolves each annotation macro's name, bare or `Base.@m`, to `GlobalRef(Base,
