@@ -63,7 +63,7 @@ condition beside it.
   `embed_all` keeps the bodies' order and fields.
 - **Laws:** [`laws`](laws) checks the round trip on lowering's output: every top-level statement of
   the run corpus with its method bodies, and 2000 generated programs.
-- **Laws of eval's `XCode` roots** (#1692), in the same package: on each evaluator, lowering's code
+- **Runs alike after a round trip** (#1692), in the same package: on each evaluator, lowering's code
   runs alike before and after a round trip through `erase`, on the run corpus and 500 generated programs.
 - **In lowering's proofs:** `Refine.antt` uses `stmt_at-embed` and `length-embed` for the run of embedded code.
 
