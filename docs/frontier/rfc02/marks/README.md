@@ -27,7 +27,9 @@ or a `Type`, how much of the body is C, the state, and what the state rests on.
 | `open` | none of these |
 
 The verdicts are in `VERDICTS.tsv`. Each holds only for the text of the definition that it was found
-for: when the text changes, the row says so and is open again.
+for: when the text changes, the row says so and is open again. The proof cited for
+`table_unpack` is in [table-return](../table-return). The other files with `.antt` in the evidence aren't in
+this repository.
 
 ## Is it complete?
 
