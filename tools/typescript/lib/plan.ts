@@ -22,7 +22,14 @@
  *     cross-conflict entries measure it). In each group the file names, the first item in the queue
  *     keeps its place, and every later one is pushed back by the group's hours, out of its way. The
  *     spill log's own groups join them (`loadEdges`, `spillCollisions`): each `cross-conflict` entry
- *     with an `issues:` line, by the minutes it lost.
+ *     with an `issues:` line, by the minutes it lost decayed by its age, as a proxy for the expected
+ *     cost (#3412): minutes × 0.5^(age in days / `spill_half_life_days`), summed over the entries that
+ *     name the same issues. A collision that stops recurring fades within about a week.
+ *   - `inherited`: a blocker takes its dependents' pull (#3412). Pulling an item forward is worthless
+ *     while its blockers stay put, so a blocker's pull is at least the largest pull among its
+ *     transitive dependents in the queue: the max, not the sum, so a hub doesn't run away. The edge is
+ *     the difference, named after the dependent it comes from. Pushes don't propagate; holding a
+ *     dependent back is pass 1's job.
  * - **The order.** Each open task has a start on the queue's time axis: the summed hours of the tasks
  *   ranked before it, each costing its `Estimate (h)` or the default. Its key is that start plus its
  *   pushes minus its pulls. The order takes, again and again, the item with the least key among those
@@ -36,7 +43,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Row } from "./schedule.ts";
 
-export type Kind = "radius" | "lowering" | "payback" | "collision";
+export type Kind = "radius" | "lowering" | "payback" | "collision" | "inherited";
 
 export interface Radius {
   /** What the change is, for the report. */
@@ -63,7 +70,12 @@ export interface WeakEdges {
   };
   payback: { horizon_days: number };
   collisions: { issues: number[]; hours: number; why: string }[];
+  /** The half-life, in days, of a spill-log collision's push (`spill_half_life_days`, 3 by default). */
+  spill_half_life_days: number;
 }
+
+/** `spill_half_life_days` when the file doesn't give it (#3412). */
+export const SPILL_HALF_LIFE_DAYS = 3;
 
 /** The fields the planner reads of an open issue (a `Row`'s). */
 export type PlanRow = Pick<Row, "number" | "title" | "labels" | "epic" | "blockers" | "estimate" | "saves" | "subs">;
@@ -104,7 +116,7 @@ export function parseEdges(source: string): WeakEdges {
   try { raw = JSON.parse(source); } catch (e) { return fail("(file)", `not JSON: ${(e as Error).message}`); }
   if (!isObject(raw)) fail("(file)", "must be an object");
   const o = raw as Record<string, unknown>;
-  known(o, ["radii", "lowering", "payback", "collisions"], "");
+  known(o, ["radii", "lowering", "payback", "collisions", "spill_half_life_days"], "");
   const radii = (Array.isArray(o.radii) ? o.radii : fail(".radii", "must be a list")).map((r, i): Radius => {
     const p = `.radii[${i}]`;
     if (!isObject(r)) fail(p, "must be an object");
@@ -142,7 +154,9 @@ export function parseEdges(source: string): WeakEdges {
     if (group.length < 2) fail(`${p}.issues`, "must name two issues or more");
     return { issues: group, hours: hours(x.hours, `${p}.hours`), why: text(x.why, `${p}.why`) };
   });
-  return { radii, lowering, payback, collisions };
+  const halfLife = o.spill_half_life_days === undefined ? SPILL_HALF_LIFE_DAYS : hours(o.spill_half_life_days, ".spill_half_life_days");
+  if (!(halfLife > 0)) fail(".spill_half_life_days", "must be more than 0 days");
+  return { radii, lowering, payback, collisions, spill_half_life_days: halfLife };
 }
 
 /** A collision group, as `collisions` in the weak edges' file has them. */
@@ -151,14 +165,16 @@ export type Collision = WeakEdges["collisions"][number];
 /**
  * The collisions a spill log records (#3382): each `kind: cross-conflict` entry of `scratch/spill/`
  * with an `issues:` line naming two issues or more (`#2874 #3403`; bare numbers when the line has no
- * `#`) is a group, pushed
- * by the time it cost: its `minutes lost:` line, or its `cost:` line (`25 min`, `1.5 h`), in hours to a
- * hundredth. The fields may sit in `---` front matter (spill.ts's form) or as `key: value` lines at the top
+ * `#`) is pushed by the time it cost: its `minutes lost:` line, or its `cost:` line (`25 min`, `1.5 h`),
+ * decayed by its age (#3412): × 0.5^(age in days / `halfLifeDays`), the age running from its `when:`
+ * or `date:` (a day, read as midnight UTC) to `now`. An undated entry, or one dated after `now`, is not
+ * decayed. Entries naming the same issues are one group, their hours summed, to a hundredth.
+ * The fields may sit in `---` front matter (spill.ts's form) or as `key: value` lines at the top
  * (the hand-written form). An entry without an `issues:` line, or with no cost, gives no edge: past
  * entries name PRs, not issues, in free text. `files` are the entries' names and texts.
  */
-export function spillCollisions(files: { name: string; text: string }[]): Collision[] {
-  const out: Collision[] = [];
+export function spillCollisions(files: { name: string; text: string }[], now: Date, halfLifeDays = SPILL_HALF_LIFE_DAYS): Collision[] {
+  const groups = new Map<string, { issues: number[]; hours: number; whys: string[] }>();
   for (const { name, text } of files) {
     const fields = new Map<string, string>();
     for (const line of text.replace(/^---\n/, "").split("\n")) {
@@ -173,32 +189,40 @@ export function spillCollisions(files: { name: string; text: string }[]): Collis
     const found = [...said.matchAll(said.includes("#") ? /#(\d+)\b/g : /\b(\d+)\b/g)].map(m => Number(m[1]));
     const issues = [...new Set(found)].filter(n => n > 0);
     if (issues.length < 2) continue;
-    const hours = spillHours(fields);
-    if (hours === null || hours <= 0) continue;
+    const minutes = spillMinutes(fields);
+    if (minutes === null || minutes <= 0) continue;
+    const day = /(\d{4})-(\d{2})-(\d{2})/.exec(fields.get("when") ?? fields.get("date") ?? "");
+    const age = day ? Math.max(0, (now.getTime() - Date.UTC(Number(day[1]), Number(day[2]) - 1, Number(day[3]))) / 86_400_000) : 0;
     const where = fields.get("files") ?? fields.get("file") ?? fields.get("shared files");
     const n = /^(\d+)/.exec(name)?.[1];
-    out.push({ issues, hours, why: `spill ${n ?? name}${where ? `: ${where.length > 80 ? where.slice(0, 79) + "…" : where}` : ""}` });
+    const key = [...issues].sort((a, b) => a - b).join(" ");
+    const g = groups.get(key) ?? { issues, hours: 0, whys: [] };
+    g.hours += minutes * 0.5 ** (age / halfLifeDays) / 60;
+    g.whys.push(`spill ${n ?? name} (${round(minutes)} min, ${day ? `${round(age)} d old` : "undated"})`
+      + (where ? `: ${where.length > 80 ? where.slice(0, 79) + "…" : where}` : ""));
+    groups.set(key, g);
   }
-  return out;
+  return [...groups.values()].map(g => ({ issues: g.issues, hours: round(g.hours), why: g.whys.join("; ") })).filter(c => c.hours > 0);
 }
 
-/** An entry's cost in hours, to a hundredth: `minutes lost: ~25 (…)`, or `cost: 25 min` / `1.5 h`; null if none. */
-function spillHours(fields: Map<string, string>): number | null {
+/** An entry's cost in minutes: `minutes lost: ~25 (…)`, or `cost: 25 min` / `1.5 h`; null if none. */
+function spillMinutes(fields: Map<string, string>): number | null {
   const minutes = /(\d+(?:\.\d+)?)/.exec(fields.get("minutes lost") ?? "");
-  if (minutes) return round(Number(minutes[1]) / 60);
+  if (minutes) return Number(minutes[1]);
   const cost = /(\d+(?:\.\d+)?)\s*(h|hours?|m|min|minutes?)\b/i.exec(fields.get("cost") ?? "");
-  if (cost) return round(Number(cost[1]) / (cost[2]!.toLowerCase().startsWith("h") ? 1 : 60));
+  if (cost) return Number(cost[1]) * (cost[2]!.toLowerCase().startsWith("h") ? 60 : 1);
   return null;
 }
 
 /** The weak edges' file at `path`, with the collisions of the spill log in `spills` (a folder; null for
- * none, and a folder that doesn't exist gives none) after the hand-entered ones. */
-export function loadEdges(path: string, spills: string | null): WeakEdges {
+ * none, and a folder that doesn't exist gives none) after the hand-entered ones, decayed to `now` (the
+ * build time). */
+export function loadEdges(path: string, spills: string | null, now: Date = new Date()): WeakEdges {
   const edges = parseEdges(readFileSync(path, "utf8"));
   if (spills === null || !existsSync(spills)) return edges;
   const files = readdirSync(spills).filter(f => f.endsWith(".md")).sort()
     .map(f => ({ name: f, text: readFileSync(join(spills, f), "utf8") }));
-  return { ...edges, collisions: [...edges.collisions, ...spillCollisions(files)] };
+  return { ...edges, collisions: [...edges.collisions, ...spillCollisions(files, now, edges.spill_half_life_days)] };
 }
 
 /** Whether an item is lowering work: a title prefix (before the first colon, split at commas) or a label. */
@@ -273,6 +297,35 @@ export function adjustments(rows: PlanRow[], edges: WeakEdges, open?: Set<number
   for (const c of edges.collisions) {
     const here = c.issues.filter(n => rank.has(n) && !byNumber.get(n)!.epic).sort((a, b) => rank.get(a)! - rank.get(b)!);
     for (const n of here.slice(1)) add(n, { kind: "collision", hours: c.hours, why: `collides with #${here[0]} (${c.why})` });
+  }
+
+  // Inherited pull, last, from the other kinds' pulls only (so it never feeds itself).
+  const pull = (n: number) => round((out.get(n) ?? []).reduce((s, a) => s + (a.hours < 0 ? -a.hours : 0), 0));
+  const own = new Map(rows.map(r => [r.number, pull(r.number)]));
+  const dependents = new Map<number, number[]>();
+  for (const r of rows) {
+    if (r.epic) continue;
+    for (const b of new Set(r.blockers)) {
+      if (b === r.number || !byNumber.has(b) || byNumber.get(b)!.epic) continue;
+      if (!dependents.has(b)) dependents.set(b, []);
+      dependents.get(b)!.push(r.number);
+    }
+  }
+  for (const r of rows) {
+    if (r.epic || !dependents.has(r.number)) continue;
+    let best = 0, from = 0;
+    const seen = new Set<number>([r.number]);
+    const stack = [...dependents.get(r.number)!];
+    while (stack.length) {
+      const d = stack.pop()!;
+      if (seen.has(d)) continue;
+      seen.add(d);
+      const p = own.get(d)!;
+      if (p > best || (p === best && p > 0 && rank.get(d)! < rank.get(from)!)) { best = p; from = d; }
+      stack.push(...(dependents.get(d) ?? []));
+    }
+    const mine = own.get(r.number)!;
+    if (best > mine) add(r.number, { kind: "inherited", hours: -round(best - mine), why: `inherited from #${from}: its pull of ${best} h (a blocker's pull is at least its dependents')` });
   }
   return out;
 }

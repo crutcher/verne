@@ -97,7 +97,11 @@ blocked-by links.
      ([META_CYCLE.md](META_CYCLE.md), "Meta work is an investment in velocity");
    - the **expected collision spillage** of items that edit the same hot files: groups entered by
      hand, and the spill log's `cross-conflict` entries that name the colliding issues, each pushed by
-     the minutes it lost.
+     the minutes it lost, halved every 3 days of its age (`spill_half_life_days` in
+     `docs/weak_edges.json`), so a collision that stops recurring fades;
+   - a blocker **inherits its dependents' pull**: pulling an item forward is worthless while its
+     blockers stay put, so a blocker is pulled at least as far as the furthest-pulled of its transitive
+     dependents (the max, not the sum). Pushes don't propagate.
 3. **The chosen order** is feasible by pass 1 and ranked by pass 2's weights. Each plan step's #1340
    comment says which weak edges moved which items, so the reasons can be audited.
 
