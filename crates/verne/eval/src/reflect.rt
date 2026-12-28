@@ -21,6 +21,9 @@ use types::grefute::{sub_closed, sub_open};
 use types::gsets::Verdict;
 use types::gstore::{put_g, GNode};
 use types::type_of::{lookup_type, type_kind, typeof_value};
+use types::layout::layout_of;
+use types::flags::decl_abstract;
+use types::NO_WRAPPER;
 
 ghost { use Rattle.eval.specs.Reflect as rf };
 ghost { use Rattle.types.specs.Nodes as nd };
@@ -72,6 +75,95 @@ fn typeof_of(v: &Value, ds: &mut Defs) -> Outcome
             Outcome::Ok(base::values::stage_type(k as u32, shown))
         }
         None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+// ---- `Core.sizeof` (#3152 layer 3), rc1's `jl_f_sizeof` (src/builtins.c:627)
+
+/// rc1's error for a type with no definite size named `n` (`rf.abstract_size`).
+fn abstract_size(n: &[u8]) -> Outcome
+    ensures { result ≡ rf.abstract_size n.now }
+{
+    let mut m: Vec<u8> = b"Abstract type ".to_vec();
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b" does not have a definite size.");
+    Outcome::Thrown(Exception::ErrorException(m))
+}
+
+/// A declaration with no layout (`rf.nominal_size`): `Type`'s and an abstract declaration's error, else
+/// refused (R2049).
+fn nominal_size(ds: &[Decl], d: u32) -> Outcome
+    ensures { result ≡ rf.nominal_size ds.now d }
+{
+    if d == ANYTYPE {
+        return abstract_size(b"Type");
+    }
+    let k = d as usize;
+    if k >= ds.len() {
+        return Outcome::Thrown(Exception::Refused(2049));
+    }
+    if decl_abstract(ds, d) & (ds[k].wrapper == NO_WRAPPER) {
+        return abstract_size(&ds[k].name);
+    }
+    Outcome::Thrown(Exception::Refused(2049))
+}
+
+/// The size of the type at handle `h` (`rf.type_size`): a declaration's layout, or rc1's errors for `Any`,
+/// `Union{}`, `Type{T}` and an abstract declaration; any other refused (R2049).
+fn type_size(store: &[Node], ds: &[Decl], h: u32) -> Outcome
+    ensures { result ≡ rf.type_size store.now ds.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return Outcome::Thrown(Exception::Refused(2049));
+    }
+    match &store[i] {
+        Node::Nominal(d) => match layout_of(store, ds, h) {
+            Some(l) => Outcome::Ok(Value::Int(l.size)),
+            None => nominal_size(ds, *d),
+        },
+        Node::Any => abstract_size(b"Any"),
+        Node::Bottom => {
+            Outcome::Thrown(Exception::ErrorException(b"The empty type does not have a definite size since it does not have instances.".to_vec()))
+        }
+        Node::TypeOf(_) => abstract_size(b"Type"),
+        _ => Outcome::Thrown(Exception::Refused(2049)),
+    }
+}
+
+/// The size of a value's type at handle `k` (`rf.value_size`): a declaration's layout, else refused (R2049).
+fn value_size(store: &[Node], ds: &[Decl], k: u32) -> Outcome
+    ensures { result ≡ rf.value_size store.now ds.now k }
+{
+    let i = k as usize;
+    if i >= store.len() {
+        return Outcome::Thrown(Exception::Refused(2049));
+    }
+    match &store[i] {
+        Node::Nominal(_) => match layout_of(store, ds, k) {
+            Some(l) => Outcome::Ok(Value::Int(l.size)),
+            None => Outcome::Thrown(Exception::Refused(2049)),
+        },
+        _ => Outcome::Thrown(Exception::Refused(2049)),
+    }
+}
+
+/// `Core.sizeof(x)` (`rf.sizeof_of`): a type's size, a `String`'s or `Symbol`'s bytes, or another value's
+/// type's size, its type interned as `typeof` interns it.
+fn sizeof_of(v: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.sizeof_of v.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.sizeof_of v.now ds.old).1 }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => return type_size(&ds.store, &ds.decls, *h),
+        Value::Type(_, _) => return Outcome::Thrown(Exception::Refused(2049)),
+        Value::Str(s) => return Outcome::Ok(Value::Int(s.len() as u64)),
+        Value::Symbol(s) => return Outcome::Ok(Value::Int(s.len() as u64)),
+        _ => {}
+    }
+    match typeof_of(v, ds) {
+        Outcome::Ok(Value::Type(TyRef::TyA(k), _)) => value_size(&ds.store, &ds.decls, k),
+        _ => Outcome::Thrown(Exception::Refused(2049)),
     }
 }
 
@@ -984,6 +1076,12 @@ fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
         // `TypeVar(:T)` and `UnionAll(T, body)` called by the type's value (#2585), as lowering's own
         // `Core.TypeVar` callee runs them.
         return crate::params::where_op(n, vs, ds);
+    }
+    if ops::is_sizeof(o) {
+        if vs.len() == 1 {
+            return sizeof_of(&vs[0], ds);
+        }
+        return builtins::arity_thrown(b"sizeof", vs.len() == 0, 1);
     }
     Outcome::Thrown(Exception::Unsupported)
 }
