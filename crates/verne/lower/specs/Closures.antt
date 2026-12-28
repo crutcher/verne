@@ -7,20 +7,20 @@
 -- What a closure's name derives from (`closure_type_name`'s `name_stack`): the outermost named function
 -- it is nested in (`outer`), or, outside any, the outermost closure's own name; and its own name (`#->#`
 -- for `x -> …`, `#anon#` for `function (x) … end`, `g` for a local `function g`). A closure is found by
--- where it starts, which no two closures of a statement share.
+-- where it starts and its own name, since a keyword body and its function share a start.
 from Prim.Native.Nat use ℕ
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use length
 from std.Option use Option
 from Rattle.lower.specs.Desugar use PType, tname
 from text.TextBytes use bytes
-from std.Bool use cond, ◌&&◌
+from std.Bool use cond, Bool, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.lower.specs.Scopes use
-    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
-    global, r_where, self_fn, r_types
-from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all
+    Res, r_app, slot, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
+    global, r_where, self_fn, r_types, r_bad, val_ssa, type_ssa
+from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all, is_anon
 from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use is_kwd_mark
 from Rattle.eval.specs.Process use Gen
@@ -208,33 +208,66 @@ kw_renamed ms xs other = other
 -- Each definition of a local function `f` resolves to a closure assigned to `f`'s slot. JuliaLowering
 -- keys a local function's closure by its binding: the first definition (in conversion order, the tree's)
 -- declares and names the type and assigns the instance; each later one adds a method to that type
--- (`convert_local_function_decl` returns nothing when the binding's closure is known). So a closure
--- assigned to a slot that a closure was assigned to before, in the same body, is a later method
--- (`r_more`), of the type of the closure that starts where the first did. Slots are numbered per body,
--- so a method's or closure's body starts with none seen.
+-- (`convert_local_function_decl` returns nothing when the binding's closure is known). A later
+-- definition reads the binding as it stands, even if reassigned. Assigning an anonymous function
+-- never adds a method. Slots are numbered per body, so each body starts with none seen.
 
--- Where the first closure assigned to slot `k` starts, if one was.
+-- Where the first named function assigned to slot `k` starts, if one was.
 abbrev pub first_at : ℕ → List (ℕ × ℕ) → Option ℕ
 first_at k [] = none
 first_at k (p ∷ ps) = cond (eqb p.0 k) (some p.1) (first_at k ps)
 
--- A tree with each local function's later methods marked, given the slots assigned a closure so far
+-- Julia disallows adding a method to an argument. A definition in a
+-- loop condition can have the argument's slot. A call method counts
+-- the callee in its signature, other methods start after self at slot 0.
+abbrev pub on_argument : Bool → ℕ → List (ℕ × ℕ) → Bool
+on_argument call n [] = false
+on_argument call n ((k, at) ∷ rest) =
+  ltb k n || (not call && eqb k n) || on_argument call n rest
+
+-- The destination of a typed assignment (Scopes.typed_set). Only the
+-- first method assigns and converts the value. Later methods leave it alone.
+abbrev pub typed_target : List ℕ → Res → Option ℕ
+typed_target n (r_ssa_let m t (r_seq (set_slot k v) b)) =
+  cond (same n val_ssa && same m type_ssa) (some k) none
+typed_target n other = none
+
+-- A plain slot write or the typed conversion around it. Either gives
+-- the first method its value. Only a named definition can extend it.
+abbrev pub assign_value : ℕ → Option (List ℕ × Res) → Res → Res
+assign_value k none v = set_slot k v
+assign_value k (some p) v = r_ssa_let p.0 v p.1
+
+abbrev pub method_set : List (ℕ × ℕ) → ℕ → Option (List ℕ × Res) → Res → Res × List (ℕ × ℕ)
+method_set s k wrap (r_closure self at ns ts cs body) =
+  let assign = assign_value k wrap (r_closure self at ns ts cs body) in
+  cond (is_anon self) (assign, s) (elim (first_at k s) [
+    | some a ↦ (r_seq (r_more self a at ns ts cs body) (slot k), s)
+    | none ↦ (assign, (k, at) ∷ s)
+  ])
+method_set s k wrap other = (assign_value k wrap other, s)
+
+-- A tree with each local function's later methods marked, given the slots assigned a named function so far
 -- (each with where its closure starts); and those after it.
 abbrev pub merged : List (ℕ × ℕ) → Res → Res × List (ℕ × ℕ)
-merged s (set_slot k (r_closure self at ns ts cs body)) = elim (first_at k s) [
-  | some a ↦ (set_slot k (r_more self a at ns ts cs (merged [] body).0), s)
-  | none ↦ (set_slot k (r_closure self at ns ts cs (merged [] body).0), (k, at) ∷ s)
-]
-merged s (r_closure self at ns ts cs body) = (r_closure self at ns ts cs (merged [] body).0, s)
-merged s (r_method f at ns ts body) = (r_method f at ns ts (merged [] body).0, s)
+merged s (r_closure self at ns ts cs body) =
+  let b = merged [] body in
+  (cond (on_argument (eqb (length self) 0) (length ts) b.1) r_bad (r_closure self at ns ts cs b.0), s)
+merged s (r_method f at ns ts body) =
+  let b = merged [] body in
+  (cond (on_argument (eqb (length f) 0) (length ts) b.1) r_bad (r_method f at ns ts b.0), s)
 merged s (r_app f a) = let x = merged s f in let y = merged x.1 a in (r_app x.0 y.0, y.1)
-merged s (set_slot k v) = let x = merged s v in (set_slot k x.0, x.1)
+merged s (set_slot k v) = let x = merged s v in method_set x.1 k none x.0
 merged s (set_global g v) = let x = merged s v in (set_global g x.0, x.1)
 merged s (block ids body) = let x = merged s body in (block ids x.0, x.1)
 merged s (init k v body) = let x = merged s v in let y = merged x.1 body in (init k x.0 y.0, y.1)
 merged s (loop l it body) = let x = merged s it in let y = merged x.1 body in (loop l x.0 y.0, y.1)
 merged s (r_seq a b) = let x = merged s a in let y = merged x.1 b in (r_seq x.0 y.0, y.1)
-merged s (r_ssa_let n v body) = let x = merged s v in let y = merged x.1 body in (r_ssa_let n x.0 y.0, y.1)
+merged s (r_ssa_let n v body) =
+  let x = merged s v in let y = merged x.1 body in elim (typed_target n y.0) [
+    | some k ↦ method_set y.1 k (some (n, y.0)) x.0
+    | none ↦ (r_ssa_let n x.0 y.0, y.1)
+  ]
 merged s (r_destructure pt v) = let x = merged s pt in let y = merged x.1 v in (r_destructure x.0 y.0, y.1)
 merged s other = (other, s)
 

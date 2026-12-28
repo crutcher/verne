@@ -738,6 +738,12 @@ them all from Main's `Gen` with every global's name as the module's bindings (`R
 and puts each name in its closure (`renamed`, found by where it starts); the process keeps the state
 after (`after_lower`'s `set_naming`).
 
+A local function's first method assigns its slot. Later methods extend that first function
+and read the slot as it stands (#1732). Assigning an anonymous function always replaces the
+value. For a typed binding, `typed_target` finds the same slot inside the conversion.
+Only the first method assigns it and converts the value. A method on a function argument
+or a named definition on an explicit global inside a local block is refused.
+
 Lowering (`Lower.antt`'s closures section): a closure that uses no capture is a struct of its own under
 `Core.Function` (`closure_type`), a method on it defined with no name, its signature's first type the
 struct (`closure_method`), and a new instance where it stands (`closure_node`). Inside a method or

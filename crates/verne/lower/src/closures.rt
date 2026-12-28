@@ -467,34 +467,86 @@ fn first_at(k: usize, s: &[(usize, usize)]) -> Option<usize>
     }
 }
 
+/// A local function must not extend one of the enclosing method's arguments.
+fn on_argument(call: bool, n: usize, sites: &[(usize, usize)]) -> bool
+    ensures { result ≡ cl.on_argument call n sites.now }
+{
+    match sites.split_first() {
+        None => false,
+        Some((p, rest)) => (p.0 < n) | (!call & (p.0 == n)) | on_argument(call, n, rest),
+    }
+}
+
+/// The slot behind the conversion in a typed assignment (cl.typed_target).
+fn typed_target(n: &[u8], tail: &Res) -> Option<usize>
+    ensures { result ≡ cl.typed_target n.now tail.now }
+{
+    if let Res::SsaLet(m, p) = tail {
+        if let Res::Seq(q) = &p.1 {
+            if let Res::SetSlot(k, _) = &q.0 {
+                if same(n, b"#val") & same(m, b"#type") {
+                    return Some(*k);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A plain slot write or its typed conversion (cl.assign_value).
+fn assign_value(k: usize, wrap: Option<(Vec<u8>, Res)>, v: Res) -> Res
+    ensures { result ≡ cl.assign_value k wrap v }
+{
+    match wrap {
+        None => Res::SetSlot(k, Box::new(v)),
+        Some((n, tail)) => Res::SsaLet(n, Box::new((v, tail))),
+    }
+}
+
+/// Only named definitions extend a function, whether its slot is typed or plain.
+fn method_set(s: &mut Vec<(usize, usize)>, k: usize, wrap: Option<(Vec<u8>, Res)>, v: Res) -> Res
+    ensures { result ≡ (cl.method_set s.old k wrap v).0 }
+    ensures { s.new ≡ (cl.method_set s.old k wrap v).1 }
+{
+    match v {
+        Res::Closure(f, at, ns, ts, cs, body) => {
+            if !crate::mangle::is_anon(&f) {
+                match first_at(k, s) {
+                    Some(a) => {
+                        let more = Res::More(f, at, ns, ts, cs, Box::new((a, *body)));
+                        return Res::Seq(Box::new((more, Res::Slot(k))));
+                    }
+                    None => s.insert(0, (k, at)),
+                }
+            }
+            assign_value(k, wrap, Res::Closure(f, at, ns, ts, cs, body))
+        }
+        other => assign_value(k, wrap, other),
+    }
+}
+
 /// A tree with each local function's later methods marked (`cl.merged`, #1732): `s` holds the slots
-/// assigned a closure so far, each with where its closure starts, and is left holding those after it.
+/// assigned a named function so far, each with where its closure starts, and is left holding those after it.
 fn merged(s: &mut Vec<(usize, usize)>, r: Res) -> Res
     ensures { result ≡ (cl.merged s.old r).0 }
     ensures { s.new ≡ (cl.merged s.old r).1 }
 {
     match r {
-        Res::SetSlot(k, v) => match *v {
-            Res::Closure(f, at, ns, ts, cs, body) => {
-                let mut fresh: Vec<(usize, usize)> = Vec::new();
-                let inner = merged(&mut fresh, *body);
-                match first_at(k, s) {
-                    Some(a) => Res::SetSlot(k, Box::new(Res::More(f, at, ns, ts, cs, Box::new((a, inner))))),
-                    None => {
-                        s.insert(0, (k, at));
-                        Res::SetSlot(k, Box::new(Res::Closure(f, at, ns, ts, cs, Box::new(inner))))
-                    }
-                }
-            }
-            other => Res::SetSlot(k, Box::new(merged(s, other))),
-        },
+        Res::SetSlot(k, v) => {
+            let x = merged(s, *v);
+            method_set(s, k, None, x)
+        }
         Res::Closure(f, at, ns, ts, cs, body) => {
             let mut fresh: Vec<(usize, usize)> = Vec::new();
-            Res::Closure(f, at, ns, ts, cs, Box::new(merged(&mut fresh, *body)))
+            let inner = merged(&mut fresh, *body);
+            if on_argument(f.len() == 0, ts.len(), &fresh) { return Res::Bad; }
+            Res::Closure(f, at, ns, ts, cs, Box::new(inner))
         }
         Res::Method(f, at, ns, ts, body) => {
             let mut fresh: Vec<(usize, usize)> = Vec::new();
-            Res::Method(f, at, ns, ts, Box::new(merged(&mut fresh, *body)))
+            let inner = merged(&mut fresh, *body);
+            if on_argument(f.len() == 0, ts.len(), &fresh) { return Res::Bad; }
+            Res::Method(f, at, ns, ts, Box::new(inner))
         }
         Res::App(p) => {
             let (a, b) = *p;
@@ -526,7 +578,10 @@ fn merged(s: &mut Vec<(usize, usize)>, r: Res) -> Res
             let (a, b) = *p;
             let x = merged(s, a);
             let y = merged(s, b);
-            Res::SsaLet(n, Box::new((x, y)))
+            match typed_target(&n, &y) {
+                Some(k) => method_set(s, k, Some((n, y)), x),
+                None => Res::SsaLet(n, Box::new((x, y))),
+            }
         }
         Res::Destructure(p) => {
             let (a, b) = *p;
