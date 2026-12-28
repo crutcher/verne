@@ -29,7 +29,8 @@ says how the setup is picked.
   grows: `julia_tests.ts check` fails for a program in it that no longer agrees with Julia, is no
   longer extracted, or is extracted otherwise; `julia_tests.ts run --update` adds the programs that
   agree. A program leaves the set only by hand, with the reason in the commit. The full presubmit runs
-  `check`, after the `verne` binary is built.
+  `check --all`, after the `verne` binary is built: the set and every other program too, so that one a
+  change turned from refused into a wrong answer fails as a difference that isn't known (#3223).
 - A name the program reads that neither the file, Base nor Core defines (a package's macro too,
   `@dateformat_str`; not a dotted operator, `.+`) keeps the file's `using` lines before the test, but of
   a whole package's `using` (`using Random, LinearAlgebra`) only the packages that export such a name,
@@ -79,6 +80,7 @@ each program's id, verdict, hash and detail). Julia's runs are remembered in the
     bun tools/typescript/src/julia_tests.ts run             the files' programs, tallied
     bun tools/typescript/src/julia_tests.ts run --update    the same, and what agrees joins the set
     bun tools/typescript/src/julia_tests.ts check           the set, which must still agree
+    bun tools/typescript/src/julia_tests.ts check --all     the same, and no other program may newly differ
     bun tools/typescript/src/julia_tests.ts survey          what every test of test/ and stdlib/ needs
     bun tools/typescript/src/julia_tests.ts survey --files  the same, per file: which to add next
     bun tools/typescript/src/julia_tests.ts rank            the call graph, the dependency order, and the blockers ranked
