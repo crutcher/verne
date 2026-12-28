@@ -101,6 +101,19 @@ export function cases(): Case[] {
       what: "An assignment that unpacks into its own right-hand side has the wrong value",
       places: ["tests/conformance/run/known_differences.txt", "docs/rules/assignment.md"],
     },
+    {
+      n: "0011",
+      file: "0011-static-parameter-order.md",
+      issue: 3053,
+      what: "Whether a static parameter has a value can depend on how the `where` is written",
+      places: [
+        `${types}/specs/GSearch.antt`, `${types}/src/gsearch/tests.rt`,
+        `${cratePath("eval")}/specs/EvalIr.antt`, "tests/conformance/run_check/src/lib.rt",
+        "tests/conformance/run/method_static_order.jl", "tests/conformance/run/method_static_relation.jl",
+        "tests/conformance/run/method_static_bound_pin.jl", "tests/conformance/run/method_static_bound_outer.jl",
+        "tests/conformance/run/method_static_kind_bound.jl",
+      ],
+    },
   ];
 }
 

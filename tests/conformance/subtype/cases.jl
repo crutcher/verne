@@ -68,7 +68,7 @@ add("survey: an invariant occurrence, UnitRange", "parametric.md §1, with Abstr
 add("survey: diagonal, a lower bound that isn't a leaf", "parametric.md §1", Tuple{Int,String}, Tuple{T,T} where T>:Integer, true;
     verne = :unposed, why = "$NO_DECL `String`; posed with `Float64` below")
 add("survey: lower bound not a leaf, Float64", "parametric.md §1, with Float64 for String", Tuple{Int,F}, Tuple{T,T} where T>:Integer, true;
-    verne = :agree, driver = "subenv 0102000222ff505022")
+    verne = :gave_up, driver = "subenv 0102000222ff505022", why = "the driver needs a determined read and this lower bound can widen a covariant contribution")
 add("survey: ∀ side split by a union bound", "parametric.md §1",
     Tuple{T,T} where T<:Union{Int,String}, Union{Tuple{Int,Int},Tuple{String,String}}, true;
     verne = :unposed, why = LEFT_WHERE)
@@ -95,11 +95,11 @@ add("rfc: intransitive, a<:c", "RFC 05, evidence (the intransitive triple), and 
 add("rfc: diagonal depends on bounds", "RFC 05, evidence", Tuple{Number,Number}, Tuple{T,T} where T>:Number, true;
     verne = :unposed, why = "the driver's bounds are `<:Integer` and `>:Integer`; posed with `Integer` below")
 add("rfc: diagonal depends on bounds, Integer", "RFC 05, evidence, with Integer for Number", Tuple{Integer,Integer}, Tuple{T,T} where T>:Integer, true;
-    verne = :agree, driver = "subenv 0102060622ff505022")
+    verne = :gave_up, driver = "subenv 0102060622ff505022", why = "the driver needs a determined read and this lower bound can widen a covariant contribution")
 add("rfc: diagonal without the bound", "RFC 05, evidence", Tuple{Number,Number}, Tuple{T,T} where T, false;
     verne = :gave_up, driver = "subenv 01000a0a22ff505022", why = "`sub_env` never says no yet")
 add("rfc: static parameter left unbound", "RFC 05, evidence, `g(x::Union{Int,T}) where T` at 1", Int, Union{Int,T} where T, true;
-    verne = :agree, driver = "subenv 010000ff005012", why = "the search's first choice, `Int`, leaves `T` at `Union{}`; Julia leaves it unbound (#1231)")
+    verne = :gave_up, driver = "subenv 010000ff005012", why = "the Int arm leaves T undefined (#1485)")
 add("rfc: identity, the same object", "RFC 05, evidence (#1141; two objects are held out below)", Ref{Ref{Ref{W}} where IS<:W<:IS}, Ref{Ref{S}} where S, true;
     verne = :unposed, why = "$NO_DECL `Ref`; a `where` inside a parameter")
 

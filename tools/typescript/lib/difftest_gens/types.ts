@@ -92,9 +92,10 @@ export function genTypeProgram(c: Choices, ranges = false): Program {
  * `>:Integer`), a closed left side (mostly a tuple of concrete leaves, `UnitRange{Int64}` among them, now
  * and then `Type{}` of one), and an open body shaped like it: each element a binder, `Type{binder}`,
  * `Union{binder, leaf}` (#1240), `AbstractVector{binder}`, the left side's own leaf or another, any of
- * them sometimes in a union with a leaf either way round (#1231), sometimes with a `Vararg` binder tail or
- * an element more or fewer; the left side is sometimes a union of two tuples (#1231 layer 2). Each binder
- * appears in the body, though in a union Julia may leave it undetermined (`open`).
+ * them sometimes in a union with a leaf or, of two binders, with one of them (#1485), either way round
+ * (#1231), sometimes with a `Vararg` binder tail or an element more or fewer; the left side is sometimes a
+ * union of two tuples (#1231 layer 2). Each binder appears in the body, though in a union Julia
+ * may leave it undetermined (`open`).
  */
 export function genSubenvProgram(c: Choices): Program {
   const n = 1 + d(c, 1);
@@ -142,9 +143,10 @@ export function genSubenvProgram(c: Choices): Program {
     else if (k === 3 && i < m) el = [ix(xs, i)];
     else el = [leftLeaf()];
     // Sometimes any element is in a union with a leaf, either way round (#1231): the search chooses a
-    // member. The leaf draws before the side.
+    // member. The leaf draws before the side. With two binders it is as often one of them (#1485), which
+    // may name both in one union.
     if (d(c, 7) === 0) {
-      const other = [leftLeaf()];
+      const other = [n === 2 && d(c, 1) ? binder() : leftLeaf()];
       el = [...(d(c, 1) ? [...el, ...other] : [...other, ...el]), UNION_OF + 2];
     }
     body.push(...el);
