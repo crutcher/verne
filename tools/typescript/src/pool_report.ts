@@ -25,6 +25,20 @@
  *     --role 'REGEX=ROLE'     runs whose description matches are of ROLE (feature, rework, lane, meta,
  *                             coordinator) in the cost table; may repeat
  *
+ * **Spend by source** (#3412 (d), #3448) splits each agent run's context by where it came from: the
+ * brief, later messages (the coordinator's, task notifications), each class of tool result (a Bash
+ * call by its class, `layer_check` and `quiet` among them; other tools by name), compaction summaries,
+ * and the model's own output (its text, its tool calls' inputs, and its thinking where the transcript
+ * keeps the text). A piece's weight is its estimated tokens (4 characters a token) times the model
+ * calls that read it: every call after it until the next compaction, as each call re-reads its whole
+ * context, and the model's output also by the call that wrote it. Thinking may be dropped from later
+ * calls' context, so its row is an upper bound. Estimates, for comparing sources and policies.
+ *
+ * **By policy** (#3448): a run's context-spend policy is the `policy: ID` line of its brief
+ * (`policy.ts pick`'s), else its `handoff.sh --policy ID` or `VERNE_POLICY=ID`. Each policy's runs,
+ * layers landed (handed off, offline), and tokens and tool calls per landed layer, with the spread of
+ * the runs' own figures, so introspection can move each role's best.
+ *
  * **Cost** (#3412) is by role: the tokens spent (each model call's input, cache reads and writes and
  * output, counted once per API message, though the transcript repeats its usage on a record per content
  * block) and the tool calls, in the window, against the layers handed off there (`handoff.sh`'s PR
@@ -94,12 +108,18 @@ export type Run = {
   final: number;
   /** The PRs the run handed off (`handoff.sh`'s arguments), each with when. */
   handoffs: { t: number; pr: number }[];
+  /** Its context-spend policy (#3448), or null. */
+  policy: string | null;
+  /** Its context by source: estimated tokens times the calls that read them (#3412 (d)). */
+  sources: Record<string, number>;
   conflicts: string[];
   batchLogs: { t: number; path: string }[];
 };
 
 /** The classes of a Bash command, the first that matches. */
 const CLASSES: [string, RegExp][] = [
+  ["layer_check", /layer_check\.(sh|ts)/],
+  ["quiet", /quiet\.(sh|ts)/],
   ["presubmit", /presubmit(_snapshot)?\.sh/],
   ["bazel", /\bbazel (build|test|run)/],
   ["difftest", /difftest\.py|mutants\.py|compare_julia|conformance/],
@@ -124,6 +144,15 @@ export function classOf(command: string): string {
   return "other";
 }
 
+/** A command's program, for the sources of class `other`: its first word after any `cd DIR &&` and
+ *  variable assignments; a script run by bun, python or bash by its file's name. */
+export function programOf(command: string): string {
+  const words = command.replace(/^\s*(cd\s+\S+\s*(&&|;)\s*)+/, "").split(/\s+/).filter((w) => w && !/^\w+=/.test(w));
+  const first = words[0] ?? "";
+  const script = /^(bun|python3?|bash|sh|node)$/.test(first) ? words.find((w, i) => i > 0 && !w.startsWith("-")) ?? first : first;
+  return script.split("/").at(-1)!.slice(0, 40) || "?";
+}
+
 /** The part of a task's message that assigns work: from its "Next", past the reply to the last report,
  *  when that comes early; else its start. */
 export function assigningPart(text: string): string {
@@ -139,7 +168,7 @@ export function handedOff(command: string, result: string): number[] {
   const args = m[1]!.trim().split(/\s+/);
   const out: number[] = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--agent") i++;
+    if (args[i] === "--agent" || args[i] === "--policy") i++;
     else if (/^#?\d+$/.test(args[i]!)) out.push(Number(args[i]!.replace("#", "")));
   }
   return out;
@@ -181,11 +210,14 @@ export class Reader {
   private calls = new Map<string, Usage>();
   private toolIds = new Set<string>();
   private records = 0;
+  /** The context's pieces by source (estimated tokens), and when the context was compacted. */
+  private pieces: { t: number; source: string; size: number }[] = [];
+  private compactions: number[] = [];
   run: Run;
 
   constructor(id: string, main: boolean, description: string) {
     const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    this.run = { id, main, description, issues: [], tasks: [], worktree: "", spans: [], calls: [], tools: 0, tokens, usage: [], toolTimes: [], final: 0, handoffs: [], conflicts: [], batchLogs: [] };
+    this.run = { id, main, description, issues: [], tasks: [], worktree: "", spans: [], calls: [], tools: 0, tokens, usage: [], toolTimes: [], final: 0, handoffs: [], policy: null, sources: {}, conflicts: [], batchLogs: [] };
   }
 
   line(text: string): void {
@@ -206,6 +238,11 @@ export class Reader {
       const text = (typeof content === "string" ? content : (content ?? []).map((x: any) => x?.text ?? "").join(" ")).trim();
       const first = this.prompt === null;
       if (first) this.prompt = text;
+      if (text !== "") {
+        const summary = text.startsWith("This session is being continued");
+        if (summary) this.compactions.push(t);
+        this.pieces.push({ t, source: first ? "brief" : summary ? "compaction summary" : "messages", size: estimate(text) });
+      }
       // A new task: the brief, and each later message from the coordinator. A summary of the
       // conversation so far, which quotes those messages, is not one.
       if (text !== "" && (first || /coordinator/i.test(text.slice(0, 120))) && !text.startsWith("This session is being continued")) {
@@ -214,6 +251,13 @@ export class Reader {
       }
     }
     this.records += 1;
+    if (o.type === "assistant" && Array.isArray(content)) {
+      for (const x of content) {
+        if (x?.type === "text" && x.text) this.pieces.push({ t, source: "output: text", size: estimate(x.text) });
+        else if (x?.type === "tool_use" && !this.toolIds.has(x.id)) this.pieces.push({ t, source: "output: tool input", size: estimate(JSON.stringify(x.input ?? {})) });
+        else if (x?.type === "thinking" && x.thinking) this.pieces.push({ t, source: "output: thinking", size: estimate(x.thinking) });
+      }
+    }
     if (o.type === "assistant" && o.message?.usage) {
       // One API message is written as a record per content block, each repeating the message's usage:
       // the last record's is the message's, counted once (summing every record overcounted ~1.6x).
@@ -232,7 +276,12 @@ export class Reader {
       } else if (x?.type === "tool_result" && this.pending.has(x.tool_use_id)) {
         const use = this.pending.get(x.tool_use_id)!;
         this.pending.delete(x.tool_use_id);
-        if (use.name === "Bash") this.bash(use.t, t, use.input, typeof x.content === "string" ? x.content : JSON.stringify(x.content));
+        const result = typeof x.content === "string" ? x.content : JSON.stringify(x.content);
+        const command = String(use.input.command ?? "");
+        const cls = classOf(command);
+        const source = use.name === "Bash" ? `bash:${cls}${cls === "other" ? ` (${programOf(command)})` : ""}` : use.name.startsWith("mcp__") ? "mcp" : use.name;
+        this.pieces.push({ t, source, size: estimate(result) });
+        if (use.name === "Bash") this.bash(use.t, t, use.input, result);
       }
     }
   }
@@ -246,7 +295,11 @@ export class Reader {
     const dir = /cd (\S*worktrees\/[\w-]+)/.exec(command);
     if (dir) this.dirs.set(basename(dir[1]!), (this.dirs.get(basename(dir[1]!)) ?? 0) + 1);
     for (const m of result.matchAll(/CONFLICT \([^)]*\): Merge conflict in (\S+)/g)) this.run.conflicts.push(m[1]!);
-    for (const pr of handedOff(command, result)) if (!this.run.handoffs.some((h) => h.pr === pr)) this.run.handoffs.push({ t: t0, pr });
+    const handed = handedOff(command, result);
+    for (const pr of handed) if (!this.run.handoffs.some((h) => h.pr === pr)) this.run.handoffs.push({ t: t0, pr });
+    // The policy of a hand-off that ran (one that only names handoff.sh, in a heredoc or a usage line, has no PRs).
+    const policy = handed.length ? /handoff\.sh[^;&|\n]*--policy[ =]([\w.-]+)|(?:^|[;&]\s*)VERNE_POLICY=([\w.-]+)\s+(?:\S*\/)?handoff\.sh/m.exec(command) : null;
+    if (policy && this.run.policy === null) this.run.policy = policy[1] ?? policy[2]!;
     if (/(^|[;&(|]\s*|\s)(\S*\/)?presubmit_snapshot\.sh /.test(command)) {
       const log = /\bL=(\S+\.log)\b/.exec(command) ?? /presubmit_snapshot\.sh[^;&|]*>\s*(\S+\.log)\b/.exec(command);
       if (log) this.run.batchLogs.push({ t: t0, path: log[1]! });
@@ -274,8 +327,57 @@ export class Reader {
     const last = this.run.usage[this.run.usage.length - 1];
     this.run.final = last ? last.input + last.output + last.cacheRead + last.cacheWrite : 0;
     this.run.worktree = [...this.dirs.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "";
+    const briefed = /^policy: ([\w.-]+)/m.exec(this.prompt ?? "");
+    if (briefed) this.run.policy = briefed[1]!;
+    this.run.sources = sourcesOf(this.pieces, this.run.usage, this.compactions);
     return this.run;
   }
+}
+
+/** A text's tokens, estimated: 4 characters a token. */
+export const estimate = (text: string) => Math.ceil(text.length / 4);
+
+/** A run's context by source: each piece's tokens times the model calls that read it (those after it,
+ *  up to the next compaction); the model's output (a source starting `output`) by the call that wrote it too. */
+export function sourcesOf(pieces: { t: number; source: string; size: number }[], usage: Usage[], compactions: number[]): Record<string, number> {
+  const calls = usage.map((u) => u.t).sort((a, b) => a - b);
+  const cuts = [...compactions].sort((a, b) => a - b);
+  // The calls in (t, the next compaction after t), and in [t, ...) for a call's own output.
+  const readers = (t: number, inclusive: boolean) => {
+    const end = cuts.find((c) => c > t) ?? Infinity;
+    return calls.filter((c) => (inclusive ? c >= t : c > t) && c < end).length;
+  };
+  const out: Record<string, number> = {};
+  for (const p of pieces) out[p.source] = (out[p.source] ?? 0) + p.size * readers(p.t, p.source.startsWith("output"));
+  return out;
+}
+
+/** Spend by policy (#3448): each policy's runs, layers landed (or handed off, offline), and tokens and
+ *  tool calls per landed layer, overall and as the spread of the runs' own (those that landed one). */
+export function byPolicy(runs: Run[], since: number, until: number, prs: Pr[] | null) {
+  const merged = prs === null ? null : new Set(prs.map((p) => p.number));
+  const groups = new Map<string, Run[]>();
+  for (const r of runs) if (!r.main) groups.set(r.policy ?? "(none)", [...(groups.get(r.policy ?? "(none)") ?? []), r]);
+  return [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : 1)).map(([policy, rs]) => {
+    const each = rs.map((r) => {
+      const layers = r.handoffs.filter((h) => h.t >= since && h.t < until && (merged === null || merged.has(h.pr))).length;
+      return { spend: r.usage.filter((u) => u.t >= since && u.t < until).reduce((a, u) => a + spend(u), 0), tools: r.toolTimes.filter((t) => t >= since && t < until).length, layers };
+    });
+    const layers = each.reduce((a, x) => a + x.layers, 0);
+    const total = each.reduce((a, x) => a + x.spend, 0), tools = each.reduce((a, x) => a + x.tools, 0);
+    const perRun = each.filter((x) => x.layers > 0).map((x) => x.spend / x.layers).sort((a, b) => a - b);
+    return { policy, runs: rs.length, landing: perRun.length, layers, landedBy: merged === null ? "handed off" : "merged",
+      spend: total, perLayer: layers ? total / layers : null, toolsPerLayer: layers ? tools / layers : null,
+      min: perRun[0] ?? null, median: perRun.length ? perRun[Math.floor((perRun.length - 1) / 2)]! : null, max: perRun.at(-1) ?? null };
+  });
+}
+
+/** The agents' context by source, summed over the runs, largest first. */
+export function sourceTotals(runs: Run[]): { source: string; weight: number; share: number }[] {
+  const sum = new Map<string, number>();
+  for (const r of runs) if (!r.main) for (const [k, v] of Object.entries(r.sources)) sum.set(k, (sum.get(k) ?? 0) + v);
+  const all = [...sum.values()].reduce((a, v) => a + v, 0);
+  return [...sum.entries()].map(([source, weight]) => ({ source, weight, share: all ? weight / all : 0 })).sort((a, b) => b.weight - a.weight || (a.source < b.source ? -1 : 1));
 }
 
 /** The part of each span inside the window. */
@@ -497,9 +599,11 @@ export function report(all: Run[], since: number, until: number, kinds: Map<numb
   const at = (q: number) => (waits.length ? waits[Math.min(waits.length - 1, Math.floor(q * waits.length))]! : 0);
 
   const cost = costOf(runs, all, since, until, prs, costs.roles ?? [], costs.ledger ?? null);
+  const policies = byPolicy(runs, since, until, prs);
+  const sources = sourceTotals(runs);
 
   return {
-    since, until, wall, cost,
+    since, until, wall, cost, policies, sources,
     agentRuns: agents.length,
     agentHours: agents.reduce((s, x) => s + x.hours, 0),
     coordinator, integration, time,
@@ -543,6 +647,25 @@ export function renderCost(c: Report["cost"]): string[] {
     }
     out.push("");
   }
+  return out;
+}
+
+/** The policy and source sections (#3448, #3412 (d)). */
+export function renderPolicies(r: Pick<Report, "policies" | "sources">): string[] {
+  const out = ["## Spend by policy (#3448)", "",
+    "A run's policy is its brief's `policy:` line, else its handoff's `--policy`. Per layer divides the policy's tokens by its layers "
+    + `(${r.policies[0]?.landedBy ?? "merged"}); the spread is of the runs' own tokens per layer, over the runs that have one.`, "",
+    "| Policy | Runs | Runs with a layer | Layers | Tokens (M) | Tokens (M) per layer | Tool calls per layer | Spread per run (M): min / median / max |",
+    "|---|---|---|---|---|---|---|---|"];
+  for (const p of r.policies) {
+    out.push(`| ${p.policy} | ${p.runs} | ${p.landing} | ${p.layers} | ${mtok(p.spend)} | ${maybe(p.perLayer, mtok)} | ${maybe(p.toolsPerLayer, (v) => v.toFixed(0))} | ${maybe(p.min, mtok)} / ${maybe(p.median, mtok)} / ${maybe(p.max, mtok)} |`);
+  }
+  out.push("", "## Agents' context by source (#3412 (d))", "",
+    "Estimated tokens (4 characters a token) times the model calls that read them, until a compaction; the model's output by the call that wrote it too. "
+    + "Thinking may be dropped from later calls, so its row is an upper bound. For comparing sources, not a bill.", "",
+    "| Source | Token-reads (M) | Share |", "|---|---|---|");
+  for (const s of r.sources.slice(0, 20)) out.push(`| ${s.source} | ${mtok(s.weight)} | ${pct(s.share, 1)} |`);
+  out.push("");
   return out;
 }
 
@@ -594,6 +717,7 @@ export function render(r: Report, withRuns: boolean): string {
     out.push("");
   }
   out.push(...renderCost(r.cost));
+  out.push(...renderPolicies(r));
   if (withRuns) {
     out.push("## Runs", "", "| Run | Tasks | Hours by Kind | Worktree | Hours | Tool calls | Tokens out | Tokens read from cache (M) |", "|---|---|---|---|---|---|---|---|");
     const split = (s: Shares) => ([...KINDS, "none"] as const).filter((k) => s[k] >= 0.05).map((k) => `${k === "none" ? "?" : k} ${h(s[k])}`).join(", ");
