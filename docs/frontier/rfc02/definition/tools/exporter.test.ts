@@ -107,3 +107,25 @@ test("once: a statement is lowered once, and written down before it runs", () =>
 test("edition: a script is parsed with the syntax of Main", () => {
   expect(same("typegroup").out).toBe("true\n");
 });
+
+test("warnings: what Julia writes while it lowers a statement comes before that statement", () => {
+  for (const name of ["warning", "expansion"]) {
+    const plain = same(name), { wrapped, second } = lowered(at(name));
+    expect(joined(...second)).toBe(joined(...direct(at(name))));
+    expect(row(batch(wrapped).image, "t001")).toContain(`${bytes(plain.out)}, ${bytes(plain.err)})`);
+    if (name === "warning") expect(plain.err).toMatch(/^before\n┌ Warning: Assignment to `s` in soft scope/);
+    else expect(plain.out).toBe("A1B");
+  }
+  // an example of the documentation: the prompt shows nothing more
+  const example = join(work, "example.in");
+  writeFileSync(example, "macro m() print(1) end;\n\x01\n@m\n\x01\n");
+  expect(julia(...lowered(example, true).second).out).toBe("1");
+});
+
+test("warnings: an expansion that writes to both streams is refused", () => {
+  const { first, wrapped } = lowered(at("both"));
+  expect(first.err).toContain("CANT one expansion writes to both streams in unknown order");
+  const { code, err, image } = batch(wrapped);
+  expect([code, image]).toEqual([1, undefined]);
+  expect(err).toContain("cannot replay a rejected statement");
+});

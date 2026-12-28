@@ -26,16 +26,55 @@ function save_step!(steps, kind, @nospecialize(x))
     end
 end
 
-function statements!(steps, @nospecialize(x))
+# File evaluation asks for warnings. Meta.lower turns them off. Capture
+# output from this expansion only, before executing its statement. An
+# import in the setup prefix stays under ScriptSetup.quiet's own check.
+function expand_step!(steps, @nospecialize(x), loc)
+    loc === nothing && return Core._lower(Main, x, typemax(Csize_t), true, LineNumberNode(0, :none))[1]
+    flush(stdout)
+    flush(stderr)
+    Base.Libc.flush_cstdio()
+    mktemp() do _, out
+        mktemp() do _, err
+            y = redirect_stdio(stdout = out, stderr = err) do
+                lowered = Core._lower(Main, x, typemax(Csize_t), true, loc)[1]
+                flush(stdout)
+                flush(stderr)
+                Base.Libc.flush_cstdio()
+                lowered
+            end
+            if position(out) > 0 && position(err) > 0
+                push!(steps, (:cant, "one expansion writes to both streams in unknown order"))
+            elseif position(out) > 0
+                save_step!(steps, :stdout, read(seekstart(out), String))
+            elseif position(err) > 0
+                save_step!(steps, :stderr, read(seekstart(err), String))
+            end
+            y
+        end
+    end
+end
+
+function statement_list!(steps, xs, loc)
+    for x in xs
+        if x isa LineNumberNode
+            loc = x
+        else
+            invokelatest(statements!, steps, x, loc)
+        end
+    end
+end
+
+function statements!(steps, @nospecialize(x), loc = nothing)
     x isa LineNumberNode && return
-    x isa Expr && x.head === :toplevel && return foreach(y -> statements!(steps, y), x.args)
+    x isa Expr && x.head === :toplevel && return statement_list!(steps, x.args, loc)
     x isa Expr && x.head in (:error, :incomplete) && (push!(steps, (:cant, "it has a syntax error")); throw(x))
     y = try
-        Meta.lower(Main, x)
+        expand_step!(steps, x, loc)
     catch
         push!(steps, (:cant, "a macro throws")); rethrow()
     end
-    y isa Expr && y.head === :toplevel && return foreach(z -> statements!(steps, z), y.args)
+    y isa Expr && y.head === :toplevel && return statement_list!(steps, y.args, loc)
     if y isa Symbol || y isa GlobalRef
         g = y isa Symbol ? GlobalRef(Main, y) : y
         y = Meta.lower(Main, :(Core.getglobal($(g.mod), $(QuoteNode(g.name)))))
@@ -95,9 +134,7 @@ function yardstick_input(s)
         end
     end
     try
-        for x in xs
-            invokelatest(statements!, steps, x)
-        end
+        statement_list!(steps, xs, LineNumberNode(0, :none))
     catch e
         # rc1 throws here too, when it runs the last step
         e isa InterruptException && rethrow()

@@ -882,7 +882,7 @@ function captured_inputs(serialization, inputs, bytes)
     end
     for (_, steps) in inputs, i in eachindex(steps)
         kind, n = steps[i]
-        kind in (:thunk, :value) || error("cannot replay a rejected statement")
+        kind in (:thunk, :value, :stdout, :stderr) || error("cannot replay a rejected statement")
         steps[i] = (kind, saved[n])
     end
     inputs
