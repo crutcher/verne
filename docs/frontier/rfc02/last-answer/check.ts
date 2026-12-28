@@ -1,4 +1,4 @@
-// Compare three fresh processes. Only the scratch copy gets an assignment.
+// Compare three fresh processes. The driver sets `ans` since 2026-12-28; the scratch copy is the driver as it was, without the assignment.
 import {strict as assert} from "node:assert";
 import {readFileSync,writeFileSync} from "node:fs";
 import {resolve,join} from "node:path";
@@ -6,10 +6,10 @@ import {scratch,execute,rc1,rc2,flags} from "../check-alone";
 
 const driver = resolve("docs/frontier/rfc02/yardstick/show_inputs.jl");
 const source = readFileSync(driver,"utf8");
-const call = 'value = include_string(Main, String(s), "REPL")';
-assert.equal(source.split(call).length,2,"Check the current driver");
-const changed = join(scratch,"save.jl");
-writeFileSync(changed,source.replace(call,call+"\n                setglobal!(Base.MainInclude, :ans, value)"));
+const assignment = "\n                setglobal!(Base.MainInclude, :ans, value)";
+assert.equal(source.split(assignment).length,2,"Check the current driver");
+const before = join(scratch,"before.jl");
+writeFileSync(before,source.replace(assignment,""));
 const file = join(scratch,"session.in");
 // Read the complete examples from the installed Julia. Each prompt in
 // these two examples and each of its displayed answers occupies one line.
@@ -40,7 +40,7 @@ for (const [bin, release] of [[rc1,"rc1"],[rc2,"rc2"]]) {
         }
         writeFileSync(file,prompts.join("\n\x01\n")+"\n");
         const show = (path:string) => execute([...cmd,"-e","include(popfirst!(ARGS))",path,file]);
-        const old = show(driver), repaired = show(changed);
+        const old = show(before), repaired = show(driver);
         const interactive = execute([bin,...flags,"-i","--banner=no","--history-file=no","--color=no"],
             scratch,prompts.join("\n")+"\n");
         const previous = wanted.with(e.target,e.old);
