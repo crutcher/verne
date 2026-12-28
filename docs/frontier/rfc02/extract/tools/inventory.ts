@@ -44,7 +44,7 @@ export function inventory(all:Primitive[],ok:Map<string,string>,miss:Map<string,
     const calls=[...new Set(arms.map(w=>w.row.mod+"."+w.row.fn))]
     if(yes!==Boolean(jobs.length))throw Error("missing worker or contract for "+r.name)
     const hint=typed?"width":
-      r.mod==="Outside"?"request_number":ok.get(r.name)?.includes("hidden(")?"hidden, cell":
+      ok.get(r.name)?.includes("hidden(")?"hidden, cell":
       ok.get(r.name)?.includes("globals_module_name(")?"module_name parameter types":""
     const numeric=r.mod==="Bits"||r.mod==="Floats"
     const contract=jobs.length>1?"selector and perform":numeric?"selector":"perform"

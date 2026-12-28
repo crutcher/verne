@@ -60,7 +60,7 @@ export function reference(job:string,types:string[],args:string[]):string{
   }
   let call:string
   if(row.group==="Outside"){
-    call="joutside.outside "+key+" judge w "+take("Option<(Request, Datum)>")+" "+take("Ty")
+    call="joutside.outside "+key+" judge w "+take("Ty")
   }else if(row.group==="Runtime"){
     call="jruntime.runtime "+key+" judge w "+take("Ty")
   }else if(row.kind==="intrinsic"){
@@ -83,6 +83,7 @@ export function reference(job:string,types:string[],args:string[]):string{
     else{
       const t=take("Ty")
       if(types[i]==="Nat")values.push(bits(t,take("Nat")))
+      else if(types[i]==="Place")values.push("(jstate.ptr "+t+" "+take("Place")+" "+take("u64")+")")
       else if(types[i]==="Ref")values.push("(jstate.ref "+t+" "+take("Ref")+")")
       else values.push("(jstate.def "+t+" "+take("u64")+")")
     }

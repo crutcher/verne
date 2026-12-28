@@ -1,0 +1,167 @@
+-- A caller writes A and B and loads the file f. Check the cuts where
+-- the driver owes an acknowledgement and where it owes the file result.
+from Prim.Native.Nat use ℕ
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+use cold.Loader as B
+use julia.Known as K
+use julia.Names as N
+use julia.State as S
+from julia.Fields use VOID
+from julia.Outside use same_request
+from julia.Lists use each
+from julia.State use Body, State, Stmt, Val, bits, ccall, def, entry, eval, lit, ptr, ref, return, ssa, start
+
+abbrev body : List Stmt → Body
+body code = record {
+  name = []; home = 0; file = []; lines = []; slots = []; statics = [];
+  nargs = 0; isva = false; code = code
+}
+
+abbrev path_heap : S.Map S.Obj
+path_heap = [ (start 1, record {
+  type = K.String; at = none; bytes = 10;
+  cells = [ some (bits K.UInt8 102), some (bits K.UInt8 0) ]
+}) ]
+
+abbrev initial : State
+initial = B.start_at (record {
+  defs = record { events = []; modules = [ ([], 0) ]; types = [] };
+  heap = path_heap
+})
+
+abbrev emit : ℕ → Stmt
+emit c = eval (ccall (lit (ptr VOID (entry N.jl_uv_putb) 0)) K.Nothing [ VOID, K.UInt8 ]
+  [ lit (ptr VOID (entry (N.other (bytes "*jl_uv_stdout"))) 0), lit (bits K.UInt8 c) ])
+
+abbrev include_f : Stmt
+include_f = eval (ccall (lit (ptr VOID (entry N.jl_load_) 0)) K.Any [ K.Any, K.Any ]
+  [ lit (def K.Module 0), lit (ref K.String (start 1)) ])
+
+abbrev caller : Body
+caller = body [ emit 65, emit 66, include_f, return (ssa 3) ]
+
+abbrev script : List (S.Request × S.Datum)
+script = [ (S.write 1 [ 65 ], S.number 0), (S.write 1 [ 66 ], S.number 0) ]
+
+abbrev form : Val → B.Form
+form v = B.including (B.thunk [] caller) script 0 [ 102 ] [ B.thunk [] (body [ return (lit v) ]) ]
+
+abbrev trial : ℕ → ℕ → B.Result
+trial fuel n = B.load fuel [ form (bits K.Int64 n) ] initial
+
+abbrev due : B.Result → Option S.Input
+due r = elim r.cut [ some c ↦ some c.input | none ↦ none ]
+
+-- One move asks to write A. We must still owe the first acknowledgement.
+pub at_first : ((trial 1 37).state.over ≡ none) × ((trial 1 37).moves ≡ 1) ×
+    (B.pending (trial 1 37).state ≡ some (S.write 1 [ 65 ])) ×
+    (due (trial 1 37) ≡ some (S.answers (S.number 0)))
+at_first = (refl, refl, refl, refl)
+
+-- The sixth move returns from the file. The driver still owes this
+-- exact answer to the outer call. Even CodeInfo comes back as a value.
+pub file_waits : (v : Val) → let r = B.load 6 [ form v ] initial in
+    (r.state.over ≡ none) × (r.moves ≡ 6) × (due r ≡ some (S.answers (S.file_value v)))
+file_waits v = (refl, refl, refl)
+
+pub file_returns : (v : Val) → let r = B.load 8 [ form v ] initial in
+    (r.state.over ≡ some (S.returned v)) × (r.cut ≡ none) × (r.count ≡ 1) × (r.moves ≡ 8)
+file_returns v = (refl, refl, refl, refl)
+
+-- The generator splits a Base include into opening, body and closing.
+-- Use that four-reply pattern too, with short paths and hand-written code.
+abbrev opening : B.Form
+opening =
+  let cwd = eval (ccall (lit (ptr VOID (entry N.jl_prepend_cwd) 0)) K.String [ K.Any ] [ lit (ref K.String (start 1)) ]) in
+  let flush = eval (ccall (lit (ptr VOID (entry N.jl_uv_flush) 0)) K.Nothing [ VOID ]
+    [ lit (ptr VOID (entry (N.other (bytes "*jl_uv_stdout"))) 0) ]) in
+  let code = body [ cwd, emit 102, emit 10, flush, include_f, return (ssa 5) ] in
+  B.opening (B.thunk [] code) [
+    (S.system (bytes "cwd") [], S.bytes (bytes "/tmp")),
+    (S.write 1 [ 102 ], S.number 1),
+    (S.write 1 [ 10 ], S.number 1),
+    (S.system (bytes "flush") [ S.number 1 ], S.number 0)
+  ] 0 [ 102 ]
+
+abbrev split_file : ℕ → B.Result
+split_file fuel = B.load fuel [
+  opening, B.line [ B.thunk [] (body [ return (lit (bits K.Int64 37)) ]) ], B.closing
+  ] initial
+
+pub split_short : ((split_file 3).state.over ≡ none) × (due (split_file 3) ≡ some (S.answers (S.number 1))) ×
+    (B.pending (split_file 3).state ≡ some (S.write 1 [ 102 ]))
+split_short = (refl, refl, refl)
+
+pub split_long : ((split_file 9).state.over ≡ some (S.returned (bits K.Int64 37))) ×
+    ((split_file 9).count ≡ 3) × ((split_file 9).moves ≡ 12)
+split_long = (refl, refl, refl)
+
+-- The separate lowerer used by the constructor in essentials.jl:1430.
+-- The rc1 call on a literal is
+-- ccall(:jl_lower, Any, (Any, Any, UInt, Int32, Any),
+--       Core, 37, typemax(UInt), Int32(0), LineNumberNode(1,:none))
+-- and returns svec(37). The callback itself takes no Julia move.
+abbrev args : List Val
+args = [ def K.Module 0, bits K.Int64 37, bits K.UInt64 18446744073709551615, bits K.Int32 0,
+  S.struct K.LineNumberNode (S.more (bits K.Int64 1) (S.more (S.sym (bytes "none")) S.empty)) ]
+
+abbrev vector : Val
+vector = S.struct K.SimpleVector (S.more (bits K.Int64 37) S.empty)
+
+abbrev constructor : ℕ → B.Result
+constructor n =
+  let call = eval (ccall (lit (ptr VOID (entry N.jl_lower) 0)) K.Any
+    [ K.Any, K.Any, K.UInt64, K.Int32, K.Any ] (each lit args)) in
+  B.load n [ B.line [ B.lower [] (body [ call, return (ssa 1) ]) args vector ] ] initial
+
+pub callback : (due (constructor 0) ≡ some S.quiet) × (due (constructor 1) ≡ some S.quiet) ×
+    ((constructor 2).state.over ≡ some (S.returned vector))
+callback = (refl, refl, refl)
+
+-- A real disagreement with a caller's script is still reported. Once
+-- stopped, the suspended task does not make the driver ask again.
+abbrev replay : S.Request → B.Result
+replay q = B.load 8 [ B.opening (B.thunk [] caller) [ (q, S.number 0) ] 0 [ 102 ] ] initial
+
+pub unexpected : (q : S.Request) → same_request (S.write 1 [ 65 ]) q ≡ false →
+    ((replay q).state.over ≡ some (S.stops (S.impossible (bytes "unexpected host request")))) ×
+    (B.pending (replay q).state ≡ none) × ((replay q).cut ≡ none)
+unexpected q mismatch = rw mismatch (refl, refl, refl)
+
+-- A scripted file cannot succeed just because the caller returned
+-- before asking. Conversely a genuine Julia exception keeps its ending.
+abbrev early : B.Action
+early = B.thunk [] (body [ return (lit (bits K.Int64 37)) ])
+
+pub skipped : ((B.load 1 [ B.opening early script 0 [ 102 ] ] initial).state.over ≡
+      some (S.stops (S.impossible (bytes "missing host request")))) ×
+    ((B.load 1 [ B.including early [] 0 [ 102 ] [ early ] ] initial).state.over ≡
+      some (S.stops (S.impossible (bytes "missing host request"))))
+skipped = (refl, refl)
+
+pub wrong_path : (B.load 5 [ B.opening (B.thunk [] caller) script 0 [ 103 ] ] initial).state.over ≡
+    some (S.stops (S.impossible (bytes "unexpected file request")))
+wrong_path = refl
+
+pub raised : let fail = eval (ccall (lit (ptr VOID (entry N.jl_rethrow) 0)) K.Nothing [] []) in
+    let r = B.load 1 [ B.opening (B.thunk [] (body [ fail ])) script 0 [ 102 ] ] initial in
+    (r.cut ≡ none) ×
+    (r.state.over ≡ some (S.uncaught (S.struct K.ErrorException (S.more (ref K.String (S.made (start 0) 0)) S.empty))))
+raised = (refl, refl)
+
+-- The top-module flag in rc1 base/boot.jl:1343 goes to the host. A cut
+-- at that question owes the answer and has not emitted a trace row.
+abbrev mark : ℕ → B.Trace
+mark fuel =
+  let set = eval (ccall (lit (ptr VOID (entry N.jl_set_istopmod) 0)) K.Nothing
+    [ K.Any, K.Bool ] [ lit (def K.Module 0), lit (bits K.Bool 1) ]) in
+  B.walk fuel [ B.line [ B.thunk [] (body [ set, return (ssa 1) ]) ] ] 0 0 [] initial
+
+pub flagged : (due (mark 1).0 ≡ some (S.answers (S.number 0))) × ((mark 1).1 ≡ []) ×
+    (B.resume 2 (mark 1) ≡ mark 3) × ((mark 3).0.count ≡ 1) ×
+    (each (λ e. e.request) (mark 3).1 ≡ [ some (S.system (bytes "jl_set_istopmod") [ S.number 0, S.number 1 ]) ])
+flagged = (refl, refl, refl, refl, refl)

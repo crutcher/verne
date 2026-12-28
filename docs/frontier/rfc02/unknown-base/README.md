@@ -97,7 +97,7 @@ the two sides of `Guard.pull` exchanged, a table entry with its operands exchang
 
 ## Run it
 
-On x86-64 Linux with [the toolchain](../../../TOOLCHAIN.md); no Bazel and no download. It takes about @@BASE@@.
+On x86-64 Linux with [the toolchain](../../../TOOLCHAIN.md); no Bazel and no download. It takes about a minute on 4 cores.
 
 ```sh
 export RATTLE=$HOME/src/rattle                    # Rattle's checkout

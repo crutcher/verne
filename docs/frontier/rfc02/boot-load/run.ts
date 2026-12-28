@@ -36,8 +36,9 @@ const g=new Generate();
 await g.initial(initial);
 mkdirSync(dir+"/src",{recursive:true});
 writeFileSync(dir+"/antt-project.json",find.project("cold",{julia:resolve(import.meta.dir,"../definition")}));
-for(const name of ["Data","Hooks","Lower","Loader"]) copyFileSync(import.meta.dir+"/"+name+".antt",dir+"/src/"+name+".antt");
-const mods=["Data","Hooks","Lower","Loader","Seed","Run"];
+const loader=["Data","Hooks","Lower","Loader","Cuts"];
+for(const name of loader) copyFileSync(import.meta.dir+"/"+name+".antt",dir+"/src/"+name+".antt");
+const mods=[...loader,"Seed","Run"];
 emit("Seed",g.source());
 g.chunks=[];
 const terms=forms.slice(0,count).map((f,i)=>g.form(f,i+1));
@@ -65,7 +66,8 @@ emit("Run",g.source().replace("use cold.Data","use cold.Seed as Seed\nuse cold.D
     "\nabbrev pub report : S.Defs × List B.Entry × List (List (ℕ × Option S.Val))\nreport = let loaded = B.walk 5000 forms 0 0 [] (B.start_at Seed.initial) in\n  (Seed.initial.defs, loaded.1, "+
     (asked.length ? "[ "+asked.join(",\n    ")+" ]" : "[]")+")\n");
 emit("Lib",mods.map(m=>"pub mod "+m+"\n").join(""));
-command(["check","-j","1","--process-memory","4GiB","src/Run.antt"]);
+// A reused project can also contain the previous run's generated proof.
+for(const name of ["Cuts","Run"]) command(["check","-j","1","--process-memory","4GiB","src/"+name+".antt"]);
 const [defs,rows,answers]=execute();
 await native(defs);
 const {lines,diffs,unexplained,boot,end}=compare(initial,forms,defs,rows,scopes,answers.slice());
