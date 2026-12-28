@@ -88,6 +88,14 @@ difftest, binary_check and `julia_tests.ts check`, and prints one compact table;
 under `build/layer_check/` (#3448; `--plan` lists the steps, `--skip`/`--only` pick them, and
 `tools/typescript/src/layer_check.ts`'s header lists the options). Read a log only for a step that
 failed. The bullets below say why each step is there, and what the command doesn't cover.
+
+**Run any other check through a judge:** `bun tools/typescript/src/judge.ts NAME` (`worktree`, `pr
+N...`, `bazel ARGS`, `static`, `difftest`, `julia_tests`, `binary_check`, `refusals`, `ledger`; the
+rules are in `tools/typescript/src/judge_rules.json`, and `--list` names them). Silence means the
+check holds; each violation prints a line with its next step, and the whole output goes to
+`build/judge/`. A long check runs with run_in_background, then `judge.ts wait ID` gives its verdict in
+one call: never `sleep` and `tail` (#3448: agents read and interpreted about 57 tool outputs per
+layer by hand).
 - **Changed an error enum, a value variant, or any type a driver matches on** (`IntError`, `Value`,
   `Exception`, ...): also build `//tests/drivers/...`. The difftest drivers match those types, and
   a missing arm otherwise fails the full presubmit late (B89, #2902's `NotBig`).
@@ -204,8 +212,10 @@ The trial dialect, for messages between agents and to the coordinator:
   Rattle, AnTT, TypeScript, Python and Markdown headings), and `show.ts --outline FILE` for a long
   file's items without their bodies, before any `cat` or wide `sed -n` (#3448: reading files whole was
   about 29% of agents' context spend). Otherwise an offset and limit, or `sed -n A,Bp`;
-- **batched calls:** independent tool calls go out together, and one script does a sequence of
-  edits.
+- **batched calls:** put independent calls in one turn: several reads, greps and git checks as one
+  Bash command, or parallel tool calls in one message, and one script for a sequence of edits. Each
+  turn re-reads the whole context (about 190k tokens), and on 2026-12-27/28, 95% of calls were alone
+  in their turn (#3448).
 
 The dialect is a trial. Its cost is measured with `pool_report.ts`'s cost per layer (#3412), and
 changes to it go in this section.
