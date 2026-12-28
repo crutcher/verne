@@ -315,9 +315,9 @@ by `NamedTuple{names}`'s method (`partial_m`). A tuple is one when an element is
 method (`is_assign_e`), or when its only element is a `parameters` block. A name `x` is `x = x`, and a property
 `a.x` is `x = a.x` (`nt_kind`, `nt_name`, `nt_value`); the names never reach scopes. JuliaLowering's errors in its
 loop over the elements are rc1's, each a node of its own (`syntax_err k`) that `jl_first` finds while desugaring
-(scopes' `syntax_code k`; cli's `syntax_text`): a repeated name (0), an element that is none of these (1), a
-field whose left side is a property, an index, a tuple or a typed name (2), the first in the elements' order
-(`nt_err`). Refused (`bad`): a splat or a pair among the elements (rc1's `Base.merge`, #1239 C6), `(;)`
+(scopes' `syntax_code k`, whose code 3 is validation's, #2266; cli's `syntax_text`): a repeated name (0), an
+element that is none of these (1), a field whose left side is a property, an index, a tuple or a typed name
+(2), the first in the elements' order (`nt_err`). Refused (`bad`): a splat or a pair among the elements (rc1's `Base.merge`, #1239 C6), `(;)`
 (`Core.NamedTuple()`), a block beside other elements and what validation refuses before desugaring (a
 literal on the left, `(; 1)`).
 
@@ -882,6 +882,15 @@ decision, if it is kept, or else to the gaps, with its issue.
   two agree. `labelled_break_value.jl` agrees with Julia 1.14, and the random statements
   (`testing::statement`) that `reval_agrees_with_lowered_code` and `LowersWellFormed` check draw all five
   jumps.
+- **Names of only underscores read** (#2266): `_`, `__` and the like are write-only. Validation
+  (`valid_first`, in tree order with `&x`, before desugaring's errors) reports any `ref` of one, and `break
+  __`'s label, as rc1's "all-underscore identifiers are write-only and their values cannot be used in
+  expressions" (`under_read`, scopes' `syntax_code 3`). Assigning one reads nothing: `_ = v`, `for _ in xs`, a
+  `let` or `catch` variable, and a destructuring's pattern, which `valid_first` doesn't look in. So that
+  desugaring reads none itself, a `for`'s later specs don't copy one (`copies`), a keyword `_`'s value goes
+  to the body through the local `#_` (`kw_local`; the sorter still finds it by `:_`), and `(; _)` is an
+  invalid element. M4 (`proofs/Front.antt`) leaves such reads out, as `eval` reads one as a global. The
+  conformance programs `underscore_read.jl` and `underscore_read_top.jl` agree with Julia 1.14.
 - **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every syntax error
   of its statement but validation's earlier ones (a `const` or a top-level-only form in a function before
   it, #2353), as JuliaLowering does; a call whose keyword names repeat is marked
