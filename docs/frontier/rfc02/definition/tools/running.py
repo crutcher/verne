@@ -8,7 +8,7 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use
     Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, every, exits, gap, more, named, number, only, quiet, read,
-    ref, returned, struct, system, type, typ, uncaught, union, write
+    ref, returned, stops, struct, system, type, typ, uncaught, union, unsupported, write
 from julia.Known use String
 from julia.Types use alike, field_types, given, isa_type, same_ty, same_val
 from julia.Lists use all_of, join, len, nth, same
@@ -19,6 +19,7 @@ from julia.Run use booted
 from julia.Step use move
 from julia.Meaning use view
 from julia.Driven use asked
+from julia.Host use Host, blank, refused, serve
 from many.%(name)sImage use calls, image, leavers, throws, without_method
 
 -- ---- The judge: ours. But where it finds no method, the image may only lack it. There is none if rc1 has said so, or if the image has one that is
@@ -60,7 +61,8 @@ careful = record ours { choose = λ D w ts. elim (ours.choose D w ts) [
     MISSING : Text
     MISSING = %(missing)s
 
--- ---- The host: it takes what is written, has nothing to read, a clock that goes on by a second each time, and no other news.
+-- ---- The host: it takes what is written, has nothing to read, a clock that goes on by a second each time, and no other news. Files are in
+-- julia.Host: a clean folder in memory for each program.
 
 abbrev host : ℕ → Request → Datum
 host k (write fd bs) = number (len bs)
@@ -71,18 +73,25 @@ host k event = number 0
 host k (system x ds) = number (cond (same x %(time)s) %(now)d 0)
 
 -- Moves of the one thread, till it's over: how many were left, how often it asked, what it wrote to the streams 1 and 2, the last word first, and the state
-abbrev play : ℕ → ℕ → List Text → List Text → State → ℕ × List Text × List Text × State
-play zero k out err s = (0, out, err, s)
-play (suc n) k out err s = elim s.over [
+abbrev play_with : ℕ → ℕ → List Text → List Text → State → Host → ℕ × List Text × List Text × State
+play_with zero k out err s h = (0, out, err, s)
+play_with (suc n) k out err s h = elim s.over [
     some e ↦ (suc n, out, err, s)
   | none ↦ elim (asked (view s)) [
-      some q ↦ let after = move careful 0 (answers (host k q)) s in elim q [
-        write fd bs ↦ cond (leb fd 1) (play n (suc k) (bs ∷ out) err after) (play n (suc k) out (bs ∷ err) after)
-      | _ ↦ play n (suc k) out err after
+      some q ↦ elim (serve (host k) h q) [
+        none ↦ (suc n, out, err, record s { over = some (stops (unsupported (refused q))) })
+      | some (a, h) ↦ let after = move careful 0 (answers a) s in elim q [
+          write fd bs ↦ cond (leb fd 1) (play_with n (suc k) (bs ∷ out) err after h)
+            (cond (eqb fd 2) (play_with n (suc k) out (bs ∷ err) after h) (play_with n (suc k) out err after h))
+        | _ ↦ play_with n (suc k) out err after h
+        ]
       ]
-    | none ↦ play n k out err (move careful 0 quiet s)
+    | none ↦ play_with n k out err (move careful 0 quiet s) h
     ]
   ]
+
+abbrev play : ℕ → ℕ → List Text → List Text → State → ℕ × List Text × List Text × State
+play n k out err s = play_with n k out err s blank
 
 abbrev all_said : List Text → Text → Text
 all_said [] x = x

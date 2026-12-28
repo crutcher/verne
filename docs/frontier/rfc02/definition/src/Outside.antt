@@ -2,7 +2,7 @@
 from Prim.Native.Nat use ℕ, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from text.TextBytes use bytes
 use julia.Known as K
@@ -58,11 +58,19 @@ question (S.time_of_day t p o) = system (bytes "gettimeofday") []
 question (S.total_bytes p o) = system (bytes "gc_total_bytes") []
 question (S.prepend_cwd path) = system (bytes "cwd") []
 question (S.loading m path) = system (bytes "jl_load_") [ number m, S.bytes path ]
+question (S.opening path rd wr create trunc t p o) = system (bytes "ios_file") [ S.bytes path, number rd, number wr, number create, number trunc ]
+question (S.filling op args n t p o) = system op args
+question (S.reading_line fd delim chomp) = system (bytes "jl_readuntil") [ number fd, number delim, number chomp ]
+question (S.examining op path t p o) = system op [ S.bytes path ]
 
 abbrev pub answer_number : Ty → Datum → Do Val
 answer_number t (number n) = give (bits t n)
 answer_number t (S.bytes bs) = can't_happen "the host answered with a text where a number was asked for"
 answer_number t d = can't_happen "a Julia result in place of a number"
+
+-- uv_stat_t on 64-bit Linux (uv.h): twelve numbers of 8 bytes, then four times, each as seconds and nanoseconds.
+abbrev pub STAT_BYTES : ℕ
+STAT_BYTES = 160
 
 -- rc1 holds the world lock while it warns and installs a binding
 -- (module.c:1511–1552). Do not overwrite an intervening definition.
@@ -111,6 +119,23 @@ finish (S.prepend_cwd path) d = can't_happen "a Julia result in place of the dir
 finish (S.loading m path) (S.file_result v) = give v
 finish (S.loading m path) (S.file_value v) = give v
 finish (S.loading m path) d = can't_happen "the loader omitted the value of the file"
+-- C gives back the stream that it got, or a null pointer. Why a file doesn't open is another question, which isn't defined.
+finish (S.opening path rd wr create trunc t p o) (number n) = cond (leb 3 n && ltb n (2 ^ 64))
+  (do poke p o 8 n; give (ptr t p o)) (not_yet "a file that the host doesn't open")
+finish (S.opening path rd wr create trunc t p o) d = can't_happen "the host opened a file without a number"
+finish (S.filling op args n t p o) (S.bytes []) = give (bits t 0)
+finish (S.filling op args n t p o) (S.bytes (b ∷ bs)) =
+  let size = len (b ∷ bs) in
+  cond (ltb n size) (can't_happen "the host gave more than it was asked for")
+    (do poke p o size (of_byte_list (b ∷ bs)); give (bits t size))
+finish (S.filling op args n t p o) d = not_yet "a stream that the host can't read"
+finish (S.reading_line fd delim chomp) (S.bytes bs) = new_text bs
+finish (S.reading_line fd delim chomp) d = not_yet "a stream that the host can't read"
+-- The buffer gets the whole record or nothing. A libuv error is a negative Int32.
+finish (S.examining op path t p o) (S.bytes bs) = cond (eqb (len bs) STAT_BYTES)
+  (do poke p o STAT_BYTES (of_byte_list bs); give (bits t 0)) (can't_happen "the size of a uv_stat_t")
+finish (S.examining op path t p o) (number n) = cond (leb (2 ^ 31) n && ltb n (2 ^ 32)) (give (bits t n)) (not_yet "a file that the host can't examine")
+finish (S.examining op path t p o) d = can't_happen "a Julia result in place of what a file is"
 
 -- The streams that C itself opens: input, output, errors. Any other `ios_t` is memory whose first 8 bytes hold the host's number for it.
 abbrev pub is : Text → String → Bool
@@ -127,6 +152,25 @@ uv_stream p = not_yet "this stream"
 
 abbrev pub ask : Pending → Do Asked
 ask p = give (wonders p)
+
+-- An operation on a stream that `ios_file` opened: the host answers with what C returns. The host never gives a number twice, also not after a close.
+abbrev pub on_file : Text → Ty → Place → ℕ → Do Asked
+on_file op t p o = do
+  fd ← stream p o
+  cond (leb 3 fd) (ask (S.querying op [ number fd ] (S.count_as t))) (not_yet "this operation on a standard stream")
+
+abbrev pub examine : String → Ty → Place → ℕ → Place → ℕ → Do Asked
+examine op t p o q i = do path ← text_at p o; ask (S.examining (bytes op) path t q i)
+
+-- A number in the record. C cuts most of them to 4 bytes. A time would be a Float64 made of its seconds and nanoseconds: only zero is defined.
+abbrev pub stat_field : Ty → Place → ℕ → ℕ → Do Asked
+stat_field t p o n = do x ← peek p o n; give (says (bits t x))
+
+abbrev pub stat_time : Ty → Place → ℕ → Do Asked
+stat_time t p o = do x ← peek p o 16; cond (eqb x 0) (give (says (bits t 0))) (not_yet "the time of a file as a Float64")
+
+abbrev is_bit : ℕ → Bool
+is_bit n = leb n 1
 
 abbrev pub outside : Foreign → Judge → ℕ → Ty → List Val → Do Asked
 outside N.jl_hrtime J w t [] = ask (S.timing t)
@@ -186,5 +230,42 @@ outside N.jl_set_istopmod J w t (S.def a m ∷ bits b primary ∷ []) =
   cond (alike K.Module a && alike K.Bool b)
     (ask (S.querying (bytes "jl_set_istopmod") [ number m, number primary ] S.no_result))
     (undefined_behavior "bad arguments to jl_set_istopmod")
+-- support/ios.c:969–1015. C takes any other number for a flag too, and the system decides what emptying a file means that isn't written.
+outside N.ios_file J w t (ptr a p o ∷ ptr b q i ∷ bits c rd ∷ bits d wr ∷ bits e create ∷ bits f trunc ∷ []) =
+  cond (is_bit rd && is_bit wr && is_bit create && leb trunc wr && leb 1 (rd + wr))
+    (do path ← text_at q i; ask (S.opening path rd wr create trunc t p o))
+    (not_yet "these flags for ios_file")
+outside N.ios_close J w t (ptr a p o ∷ []) = on_file (bytes "ios_close") t p o
+outside N.ios_eof_blocking J w t (ptr a p o ∷ []) = on_file (bytes "ios_eof_blocking") t p o
+outside N.ios_fillbuf J w t (ptr a p o ∷ []) = on_file (bytes "ios_fillbuf") t p o
+outside N.ios_readall J w t (ptr a p o ∷ ptr b q i ∷ bits u n ∷ []) = do
+  fd ← stream p o
+  cond (leb 3 fd) (ask (S.filling (bytes "ios_readall") [ number fd, number n ] n t q i)) (not_yet "this operation on a standard stream")
+outside N.jl_sizeof_stat J w t [] = give (says (bits t STAT_BYTES))
+outside N.jl_stat J w t (ptr a p o ∷ ptr b q i ∷ []) = examine "jl_stat" t p o q i
+outside N.jl_lstat J w t (ptr a p o ∷ ptr b q i ∷ []) = examine "jl_lstat" t p o q i
+outside N.jl_stat_dev J w t (ptr a p o ∷ []) = stat_field t p o 4
+outside N.jl_stat_mode J w t (ptr a p o ∷ []) = stat_field t p (o + 8) 4
+outside N.jl_stat_nlink J w t (ptr a p o ∷ []) = stat_field t p (o + 16) 4
+outside N.jl_stat_uid J w t (ptr a p o ∷ []) = stat_field t p (o + 24) 4
+outside N.jl_stat_gid J w t (ptr a p o ∷ []) = stat_field t p (o + 32) 4
+outside N.jl_stat_rdev J w t (ptr a p o ∷ []) = stat_field t p (o + 40) 4
+outside N.jl_stat_ino J w t (ptr a p o ∷ []) = stat_field t p (o + 48) 4
+outside N.jl_stat_size J w t (ptr a p o ∷ []) = stat_field t p (o + 56) 8
+outside N.jl_stat_blksize J w t (ptr a p o ∷ []) = stat_field t p (o + 64) 8
+outside N.jl_stat_blocks J w t (ptr a p o ∷ []) = stat_field t p (o + 72) 8
+outside N.jl_stat_mtime J w t (ptr a p o ∷ []) = stat_time t p (o + 112)
+outside N.jl_stat_ctime J w t (ptr a p o ∷ []) = stat_time t p (o + 128)
+outside (N.other x) J w t (ptr a p o ∷ []) = cond (is x "ios_get_readable" || is x "ios_seek_end") (on_file x t p o)
+  (do v ← runtime (N.other x) J w t [ ptr a p o ]; give (says v))
+-- sys.c:352–432. Asked for a String only (`str` is 1), and for bytes put into a buffer.
+outside (N.other x) J w t (ptr a p o ∷ bits b delim ∷ bits c str ∷ bits d chomp ∷ []) = cond (is x "jl_readuntil" && eqb str 1 && leb chomp 2)
+  (do fd ← stream p o
+      cond (leb 3 fd) (ask (S.reading_line fd delim chomp)) (not_yet "this operation on a standard stream"))
+  (do v ← runtime (N.other x) J w t [ ptr a p o, bits b delim, bits c str, bits d chomp ]; give (says v))
+outside (N.other x) J w t (ptr a p o ∷ bits b delim ∷ ptr c q i ∷ bits d n ∷ []) = cond (is x "jl_readuntil_buf")
+  (do fd ← stream p o
+      cond (leb 3 fd) (ask (S.filling x [ number fd, number delim, number n ] n t q i)) (not_yet "this operation on a standard stream"))
+  (do v ← runtime (N.other x) J w t [ ptr a p o, bits b delim, ptr c q i, bits d n ]; give (says v))
 outside (N.other x) J w t [] = cond (is x "verne_event") (ask (S.polling t)) (no_row x)
 outside f J w t vs = do v ← runtime f J w t vs; give (says v)

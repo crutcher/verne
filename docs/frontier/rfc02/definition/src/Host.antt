@@ -1,0 +1,134 @@
+-- A small outside for running examples: a clean folder in memory. It is no part of what Julia means. The runners of `compare.py` and of the
+-- yardstick play a program with it. It knows flat names of ordinary files, no folders, links, permissions or other processes. A write can be
+-- seen at once. Each open gets a number of its own, also after a close, and a file lives on without its name. All times are zero.
+-- What it can't answer, it refuses, and then the run stops.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌*◌, ◌-◌, ◌/◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+from julia.State use Datum, Request, Text, number, system, write
+use julia.State as S
+from julia.Lists use all_of, find, from, join, len, nth, same, set, upto
+from julia.Outside use is
+from julia.Bytes use byte_list
+
+pub record Handle : Type 0 where
+  pub file : ℕ
+  pub pos : ℕ
+  pub is_open : Bool
+  pub reads : Bool
+  pub writes : Bool
+
+pub record Host : Type 0 where
+  pub names : List (Text × ℕ)
+  pub contents : List Text
+  pub streams : List Handle  -- the first has the number 3
+
+abbrev pub blank : Host
+blank = record { names = []; contents = []; streams = [] }
+
+abbrev pub Reply : Type 0
+Reply = Option (Datum × Host)
+
+abbrev answer : Host → ℕ → Reply
+answer h n = some (number n, h)
+
+abbrev test : Host → Bool → Reply
+test h b = answer h (cond b 1 0)
+
+-- a name in this folder
+abbrev valid : Text → Bool
+valid p = not (same p [] || is p "." || is p "..") && leb (len p) 255 && elim (find (eqb 47) p 0) [ none ↦ true | _ ↦ false ]
+
+abbrev named : Host → Text → Option (ℕ × ℕ)  -- where in the list, and which file
+named h p = elim (find (λ kv. same kv.0 p) h.names 0) [ some (i, (_, k)) ↦ some (i, k) | none ↦ none ]
+
+abbrev opened : Host → ℕ → ℕ → ℕ → Reply
+opened h k rd wr = answer (record h { streams = join h.streams [ record { file = k; pos = 0; is_open = true; reads = eqb rd 1; writes = eqb wr 1 } ] }) (3 + len h.streams)
+
+abbrev open_file : Host → Text → ℕ → ℕ → ℕ → ℕ → Reply
+open_file h p rd wr create trunc = cond (valid p)
+  (elim (named h p) [
+      some (_, k) ↦ opened (record h { contents = cond (eqb trunc 1) (set h.contents k []) h.contents }) k rd wr
+    | none ↦ cond (eqb create 1) (opened (record h { names = (p, len h.contents) ∷ h.names; contents = join h.contents [ [] ] }) (len h.contents) rd wr) none
+    ]) none
+
+-- An ordinary file, rw-r--r--, with one name, of user and group 0, in blocks of 4096.
+abbrev record_of : ℕ → ℕ → Text
+record_of k n = join (byte_list 8 1) (join (byte_list 8 33188) (join (byte_list 8 1) (join (all_of 24 0) (join (byte_list 8 (suc k)) (join (byte_list 8 n)
+  (join (byte_list 8 4096) (join (byte_list 8 (8 * ((n + 4095) / 4096))) (all_of 80 0))))))))
+
+abbrev NO_FILE : ℕ  -- libuv's -2
+NO_FILE = 4294967294
+
+abbrev by_name : Host → Text → Text → Reply
+by_name h op p = cond (valid p) (elim (named h p) [
+      none ↦ answer h NO_FILE
+    | some (i, k) ↦ cond (is op "unlink") (answer (record h { names = join (upto i h.names) (from (suc i) h.names) }) 0)
+        (elim (nth h.contents k) [ some bs ↦ some (S.bytes (record_of k (len bs)), h) | none ↦ none ])
+    ]) none
+
+-- how many bytes up to this one, or to the end
+abbrev through : ℕ → Text → ℕ
+through delim bs = elim (find (eqb delim) bs 0) [ some (i, _) ↦ suc i | none ↦ len bs ]
+
+-- 1 leaves the delimiter out, and 2 also a carriage return before it
+abbrev chomped : ℕ → ℕ → Text → Text
+chomped delim how xs =
+  let n = len xs in
+  let is_at : ℕ → ℕ → Bool = λ i c. elim (nth xs i) [ some b ↦ eqb b c | none ↦ false ] in
+  cond (eqb how 0 || eqb n 0 || not (is_at (n - 1) delim)) xs (upto (n - cond (eqb how 2 && leb 2 n && is_at (n - 2) 13) 2 1) xs)
+
+abbrev take : Host → ℕ → Handle → Text → ℕ → (Text → Text) → Reply
+take h i s left n f = cond s.reads
+  (let xs = upto n left in some (S.bytes (f xs), record h { streams = set h.streams i (record s { pos = s.pos + len xs }) })) none
+
+abbrev on_stream : Host → ℕ → Handle → Text → Text → List Datum → Reply
+on_stream h i s body op ds = cond (is op "isopen") (test h s.is_open) (cond (is op "ios_close")
+  (answer (record h { streams = set h.streams i (record s { is_open = false }) }) 0)
+  (cond (not s.is_open) none (elim ds [
+      [] ↦ cond (is op "writable") (test h s.writes)
+        (cond (is op "ios_get_readable") (test h s.reads)
+        (cond (is op "ios_seek_end") (answer (record h { streams = set h.streams i (record s { pos = len body }) }) 0)
+        (cond (is op "ios_eof_blocking" && s.reads) (test h (eqb (len body - s.pos) 0))
+        -- all of a short file is read ahead at once
+        (cond (is op "ios_fillbuf" && s.reads && eqb s.pos 0 && ltb (len body) 32768) (answer h (len body)) none))))
+    | S.bytes bs ∷ [] ↦
+        let last = s.pos + len bs in
+        cond (is op "write" && s.writes && leb s.pos (len body))
+          (answer (record h { contents = set h.contents s.file (join (upto s.pos body) (join bs (from last body))); streams = set h.streams i (record s { pos = last }) })
+            (len bs)) none
+    | number n ∷ [] ↦ cond (is op "ios_readall") (take h i s (from s.pos body) n (λ xs. xs)) none
+    | number delim ∷ number n ∷ [] ↦
+        let left = from s.pos body in
+        cond (is op "jl_readuntil") (take h i s left (through delim left) (chomped delim n))
+          (cond (is op "jl_readuntil_buf") (take h i s left (through delim (upto n left)) (λ xs. xs)) none)
+    | _ ↦ none
+    ])))
+
+abbrev by_number : Host → ℕ → Text → List Datum → Reply
+by_number h fd op ds = elim (nth h.streams (fd - 3)) [
+    some s ↦ elim (nth h.contents s.file) [ some body ↦ on_stream h (fd - 3) s body op ds | none ↦ none ]
+  | none ↦ none
+  ]
+
+-- the questions about a stream by its number
+abbrev for_streams : Text → Bool
+for_streams op = is op "isopen" || is op "writable" || is op "ios_close" || is op "ios_get_readable" || is op "ios_seek_end" || is op "ios_eof_blocking" ||
+  is op "ios_fillbuf" || is op "ios_readall" || is op "jl_readuntil" || is op "jl_readuntil_buf"
+
+-- The answer, and the outside after it; none if it has none. All that isn't about files goes to the plain host of the runner.
+abbrev pub serve : (Request → Datum) → Host → Request → Reply
+serve plain h (write fd bs) = cond (leb fd 2) (some (plain (write fd bs), h)) (by_number h fd (bytes "write") [ S.bytes bs ])
+serve plain h (system op ds) =
+  cond (is op "ios_file") (elim ds [ S.bytes p ∷ number rd ∷ number wr ∷ number create ∷ number trunc ∷ [] ↦ open_file h p rd wr create trunc | _ ↦ none ])
+  (cond (is op "jl_stat" || is op "jl_lstat" || is op "unlink") (elim ds [ S.bytes p ∷ [] ↦ by_name h op p | _ ↦ none ])
+  (cond (for_streams op) (elim ds [ number fd ∷ rest ↦ by_number h fd op rest | _ ↦ none ])
+    (some (plain (system op ds), h))))
+serve plain h q = some (plain q, h)
+
+abbrev pub refused : Request → Text
+refused (system op ds) = join (bytes "the host of this runner has no answer to ") op
+refused q = bytes "the host of this runner has no such stream"
