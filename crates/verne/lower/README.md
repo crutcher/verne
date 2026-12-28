@@ -604,10 +604,18 @@ it are Base's, and what follows runs in Main. A run that binds a name in Main, c
 state, writes anything, or leaves a body that assigns a global or declares anything ends refused,
 `R10000`.
 
+Before the seal, Base's submodules are made (`in_sys`, eval's `md.sys_modules`, #2845) and the statements of
+`Base.Sys`'s source run in `Base.Sys` (`sys_run`, #3152), as rc1's `Base.jl:149` runs `osinfo.jl` there:
+`run_prelude` parts the text at a byte (`split_sys`, by each statement's start, `start_of`), the statements
+from it on `Sys`'s, which aren't renamed. Their code is `Sys`'s (`rn.home`), its sites Base's source's while
+Base is open (`homes::base_sited`), and their foreign calls go to the reference platform's binding
+(`platform::Reference` through `run_program_from_with`, ADR 0010), so `KERNEL`'s `ccall(:jl_get_UNAME, …)`
+is `:Linux`. `run_base` is `run_prelude` with no statements of `Sys`'s.
+
 `base_source::base_process` (`BaseSource.base_process`, #2748) is the process every run of a program
 starts from: the small prelude (`prelude/`, its README; `prelude_text::prelude()`, the concatenation of a
 constant for each of its files, generated with its spec `specs/PreludeText.antt` by
-`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_base` with the `cli` profile's depth and fuel. It
+`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel. It
 lives here, below the command line, the drivers and the tests, so that each of them can start from it:
 the lower driver's `run` does (#2748), and `runs_from_the_prelude` checks that a program run from it
 reaches rc1's methods where a builtin defers.
