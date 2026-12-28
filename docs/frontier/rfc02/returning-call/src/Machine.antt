@@ -1,0 +1,107 @@
+-- The second reading uses a list of pending actions. Only the active task
+-- has the exception stack. Each continuation holds just its own local data.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from native.List use length, drop
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from own.Catch use State, Result, normal, raised, limit, Code, op, seq, call, protect,
+  latest, act, finish, follow, handle, run
+
+pub data Frame : Type 0 where
+  caller : Frame
+  more : Code → ℕ → Frame
+  trap : Code → ℕ → Frame
+  pop : ℕ → Frame
+
+pub data Config : Type 0 where
+  go : Code → ℕ → State → List Frame → Config
+  back : Result → List Frame → Config
+
+-- Even a stop can shed administrative frames. It runs no more code.
+abbrev pub tick : Config → Config
+tick (go (op a) b s k) = back (act a b s) k
+tick (go (call p) b s k) = go p 0 s (caller ∷ k)
+tick (go (seq p q) b s k) = go p b s (more q b ∷ k)
+tick (go (protect p h) b s k) = go p b s (trap h (length s.stack) ∷ k)
+tick (back r []) = back r []
+tick (back r (caller ∷ k)) = back r k
+tick (back (normal, s) (more q b ∷ k)) = go q b s k
+tick (back (raised, s) (more q b ∷ k)) = back (raised, s) k
+tick (back (limit, s) (more q b ∷ k)) = back (limit, s) k
+tick (back (normal, s) (trap h n ∷ k)) = back (normal, s) k
+tick (back (raised, s) (trap h n ∷ k)) = go h (latest s.stack) s (pop n ∷ k)
+tick (back (limit, s) (trap h n ∷ k)) = back (limit, s) k
+tick (back (normal, s) (pop n ∷ k)) =
+  back (normal, record s { stack = drop (length s.stack - n) s.stack }) k
+tick (back (raised, s) (pop n ∷ k)) = back (raised, s) k
+tick (back (limit, s) (pop n ∷ k)) = back (limit, s) k
+
+abbrev pub walk : ℕ → Config → Config
+walk zero c = c
+walk (suc n) c = walk n (tick c)
+
+pub split : (m n : ℕ) (c : Config) → walk (m + n) c ≡ walk n (walk m c)
+split zero n c = let e : zero + n ≡ n = omega in ap (λ t. walk t c) e
+split (suc m) n c =
+  let e : suc m + n ≡ suc (m + n) = omega in
+  ap (λ t. walk t c) e ∙ split m n (tick c)
+
+pub stays : (n : ℕ) (r : Result) → walk n (back r []) ≡ back r []
+stays zero r = refl
+stays (suc n) r = stays n r
+
+-- At any extra allowance the same completed answer and log stand.
+pub stable : (m n : ℕ) (c : Config) (r : Result) → walk m c ≡ back r [] → walk (m + n) c ≡ back r []
+stable m n c r e = split m n c ∙ ap (walk n) e ∙ stays n r
+
+abbrev pub Reaches : Config → Config → Type 0
+Reaches c d = (n : ℕ) × (walk n c ≡ d)
+
+first : (c d : Config) → Reaches (tick c) d → Reaches c d
+first c d p = (suc p.0, p.1)
+
+join : (c d e : Config) → Reaches c d → Reaches d e → Reaches c e
+join c d e p q = (p.0 + q.0, split p.0 q.0 c ∙ ap (walk q.0) p.1 ∙ q.1)
+
+-- The two readings meet at the same result, even under further callers.
+abbrev pub Agrees : Code → Type 0
+Agrees p = (b : ℕ) (s : State) (k : List Frame) → Reaches (go p b s k) (back (run p b s) k)
+
+resume : (q : Code) → Agrees q → (r : Result) (b : ℕ) (k : List Frame) →
+  Reaches (back r (more q b ∷ k)) (back (follow (run q b) r) k)
+resume q ih (normal, s) b k = first (back (normal, s) (more q b ∷ k)) _ (ih b s k)
+resume q ih (raised, s) b k = (1, refl)
+resume q ih (limit, s) b k = (1, refl)
+
+trim : (n : ℕ) (r : Result) (k : List Frame) → Reaches (back r (pop n ∷ k)) (back (finish n r) k)
+trim n (normal, s) k = (1, refl)
+trim n (raised, s) k = (1, refl)
+trim n (limit, s) k = (1, refl)
+
+dispatch : (h : Code) → Agrees h → (n : ℕ) (r : Result) (k : List Frame) →
+  Reaches (back r (trap h n ∷ k)) (back (handle n (run h) r) k)
+dispatch h ih n (normal, s) k = (1, refl)
+dispatch h ih n (limit, s) k = (1, refl)
+dispatch h ih n (raised, s) k =
+  let b = latest s.stack in
+  first (back (raised, s) (trap h n ∷ k)) _
+    (join (go h b s (pop n ∷ k)) (back (run h b s) (pop n ∷ k)) _
+       (ih b s (pop n ∷ k)) (trim n (run h b s) k))
+
+pub simulate : (p : Code) → Agrees p
+simulate (op a) b s k = (1, refl)
+simulate (call p) b s k =
+  first (go (call p) b s k) _
+    (join (go p 0 s (caller ∷ k)) (back (run p 0 s) (caller ∷ k)) _
+      (simulate p 0 s (caller ∷ k)) (1, refl))
+simulate (seq p q) b s k =
+  let ks = more q b ∷ k in
+  first (go (seq p q) b s k) _
+    (join (go p b s ks) (back (run p b s) ks) _
+      (simulate p b s ks) (resume q (simulate q) (run p b s) b k))
+simulate (protect p h) b s k =
+  let n = length s.stack in
+  let ks = trap h n ∷ k in
+  first (go (protect p h) b s k) _
+    (join (go p b s ks) (back (run p b s) ks) _
+      (simulate p b s ks) (dispatch h (simulate h) n (run p b s) k))
