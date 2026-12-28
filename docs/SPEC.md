@@ -185,7 +185,7 @@ against semantics of their own; the rest of its claims are structural, or checke
   runs out of nesting.
 - **What neither covers:** a program from its first definition on (methods, closures, types and
   structs, and calls of a program's own functions), and desugaring and scope resolution as
-  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.py lower`)
+  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.ts lower`)
   and the conformance programs. #975 tracks the theorems that would cover definitions.
 - **Parity with Julia's lowering** (#368; the maintainer, 2026-12-20): behaviour is the requirement,
   and statement-level parity with Julia 1.14's lowered code is the direction. `ir_parity.ts` measures
