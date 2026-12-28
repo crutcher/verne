@@ -497,12 +497,13 @@ short_new store ds (typ (ty_a h) n ∷ vs) = elim (get_elem? store h) [
 ]
 short_new store ds other = false
 
--- ---- `const` fields (#3211)
+-- ---- `const` and `@atomic` fields (#3211, #3307)
 --
 -- Lowering marks a mutable struct's fields after it declares the struct (`Core.#constfields`, desugar's
--- `marks_of`): a mark for each, 1 for a `const` one. Julia's lowering gives the marks to the definition
--- itself (field attributes, `Core.svec(1, :const)`), so they are part of the type: a struct that differs
--- by them alone is a new type. Here a redefinition is first told by `bound_to`, without the marks, so the
+-- `marks_of`): a mark for each, a sum of flags, 1 for a `const` one and 2 for an `@atomic` one, as rc2's
+-- `jl_datatype_t` keeps its `constfields` and `atomicfields` bitmaps. Julia's lowering gives the marks to
+-- the definition itself (field attributes, `Core.svec(1, :atomic, 1, :const)`), so they are part of the
+-- type: a struct that differs by them alone is a new type. Here a redefinition is first told by `bound_to`, without the marks, so the
 -- marks a declaration got first are kept, the same again are its redefinition, and others are refused.
 
 -- The marks given declaration `dl`'s fields, if it has any.
@@ -510,16 +511,29 @@ abbrev pub marks_at : List (ℕ × List ℕ) → ℕ → Option (List ℕ)
 marks_at [] dl = none
 marks_at (e ∷ es) dl = cond (eqb e.0 dl) (some e.1) (marks_at es dl)
 
--- The marks of lowering's literals after `acc`, 1 for `true`; none if one isn't a `Bool`.
+-- The marks of lowering's literals after `acc`; none if one isn't an `Int` of the flags, 0 to 3.
 abbrev pub marks_acc : List ℕ → List Value → Option (List ℕ)
 marks_acc acc [] = some acc
-marks_acc acc (bool b ∷ vs) = marks_acc (acc ++ (cond b 1 0 ∷ [])) vs
+marks_acc acc (int w ∷ vs) = cond (ltb w 4) (marks_acc (acc ++ (w ∷ [])) vs) none
 marks_acc acc (v ∷ vs) = none
 
--- rc1's error for a `const` field of an immutable struct, which `resolve_typegroup` throws before the type
--- is defined.
+-- rc2's errors for a `const` or an `@atomic` field of an immutable struct, which `jl_new_datatype` throws
+-- before the type is defined.
 abbrev pub IMMUTABLE_CONST : List ℕ
 IMMUTABLE_CONST = bytes "invalid field attribute const for immutable struct"
+
+abbrev pub IMMUTABLE_ATOMIC : List ℕ
+IMMUTABLE_ATOMIC = bytes "invalid field attribute atomic for immutable struct"
+
+-- An immutable struct's error, by its marks: rc2 checks the field attributes in the order lowering writes
+-- them, field by field and a field's `:atomic` before its `:const` (`Core.svec(1, :atomic, 1, :const)`),
+-- so the first marked field decides, and one marked both is `atomic`'s. None for marks lowering doesn't
+-- give (none marked, or one not a mark).
+abbrev pub immutable_attr : List Value → Option (List ℕ)
+immutable_attr [] = none
+immutable_attr (int w ∷ vs) = cond (eqb w 0) (immutable_attr vs)
+  (cond (eqb w 1) (some IMMUTABLE_CONST) (cond (ltb w 4) (some IMMUTABLE_ATOMIC) none))
+immutable_attr (v ∷ vs) = none
 
 -- The definitions with declaration `dl`'s marks `ks`: kept if it has none yet, else the same marks, or a
 -- refusal (a type Julia would make anew).
@@ -529,10 +543,10 @@ keep_marks dl ks ds = elim (marks_at (Defs.consts ds) dl) [
   | some ks0 ↦ cond (same ks0 ks) (ok nothing, ds) (thrown (refused 4800), ds)
 ]
 
--- Whether any mark is a `const` field's.
+-- Whether any field is marked, `const` or `@atomic`.
 abbrev pub has_const : List ℕ → Bool
 has_const [] = false
-has_const (k ∷ ks) = eqb k 1 || has_const ks
+has_const (k ∷ ks) = not (eqb k 0) || has_const ks
 
 -- The declaration of a struct's type value: none for a parametric struct's (its wrapper, `P{T} where T`).
 abbrev pub nominal_of : List Node → Value → Option ℕ
@@ -543,13 +557,16 @@ nominal_of store (typ (ty_a h) n) = elim (get_elem? store h) [
 ]
 nominal_of store v = none
 
--- `Core.#constfields(x, k…)` (#3211): with the struct's type for `x`, `nothing`, its marks kept
--- (`keep_marks`); with `nothing`, the immutable struct's error. A parametric struct's `const` field isn't
--- supported yet (its type name would keep the marks); with none, there are no marks to keep. Anything else,
--- which lowering doesn't give, is refused.
+-- `Core.#constfields(x, k…)` (#3211, #3307): with the struct's type for `x`, `nothing`, its marks kept
+-- (`keep_marks`); with `nothing`, the immutable struct's error (`immutable_attr`). A parametric struct's
+-- marked field isn't supported yet (its type name would keep the marks); with none, there are no marks to
+-- keep. Anything else, which lowering doesn't give, is refused.
 abbrev pub const_fields : List Value → Defs → Outcome × Defs
 const_fields [] ds = (thrown (refused 4801), ds)
-const_fields (nothing ∷ vs) ds = (thrown (error_exception IMMUTABLE_CONST), ds)
+const_fields (nothing ∷ vs) ds = elim (immutable_attr vs) [
+  | some m ↦ (thrown (error_exception m), ds)
+  | none ↦ (thrown (refused 4801), ds)
+]
 const_fields (x ∷ vs) ds = elim (marks_acc [] vs) [
   | some ks ↦ elim (nominal_of (Defs.store ds) x) [
       | some dl ↦ keep_marks dl ks ds
@@ -558,6 +575,14 @@ const_fields (x ∷ vs) ds = elim (marks_acc [] vs) [
   | none ↦ (thrown (refused 4801), ds)
 ]
 
--- Whether field `k` of declaration `dl` is `const`.
+-- Field `k`'s mark in declaration `dl`, 0 for none.
+abbrev pub mark_of : List (ℕ × List ℕ) → ℕ → ℕ → ℕ
+mark_of cs dl k = elim (marks_at cs dl) [ | some ks ↦ get_or ks k 0 | none ↦ 0 ]
+
+-- Whether field `k` of declaration `dl` is `const`: marked 1, or 3 (`const @atomic`).
 abbrev pub is_const_field : List (ℕ × List ℕ) → ℕ → ℕ → Bool
-is_const_field cs dl k = elim (marks_at cs dl) [ | some ks ↦ eqb (get_or ks k 0) 1 | none ↦ false ]
+is_const_field cs dl k = eqb (mark_of cs dl k) 1 || eqb (mark_of cs dl k) 3
+
+-- Whether field `k` of declaration `dl` is `@atomic` (#3307): marked 2, or 3.
+abbrev pub is_atomic_field : List (ℕ × List ℕ) → ℕ → ℕ → Bool
+is_atomic_field cs dl k = ltb 1 (mark_of cs dl k)
