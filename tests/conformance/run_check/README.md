@@ -76,6 +76,10 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   under the limit for one test. That limit is Rattle's runner's, not Bazel's: `run_tests.sh` stops a test
   after its SECONDS argument, 60 unless the target's `args` give it (this one's: 120). `runs_as_julia`
   is in two parts too: `runs_as_julia_part_1` and `_part_2`.
+- **The copied prelude** (#3230): `the_copied_prelude_runs_as_a_fresh_one_part_1` and `_2` (checker
+  `Copies`) run each run/ program from the copy and from the prelude run for it (`cli::interpret_deep`,
+  the proved path), by the recursion, and hold the two texts equal. `interpret_deep_with` has no
+  contract yet, so this checks every run/ program at each build; the two parts take about 6 s and 11 s.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
