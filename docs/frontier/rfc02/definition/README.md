@@ -165,6 +165,12 @@ scanner uses it before moving past a call.
   Two instances of the same family with different leading Int64
   parameters cannot agree either (`Fix{1}` and `Fix{2}`, for example).
   A bounded variable alone proves neither conflict.
+  For arguments the checker can also follow a parent chain to a
+  required declaration. It can inspect the fixed prefix of a tuple
+  and an invariant tuple parameter against its upper bound. A
+  reference to a closure cannot be a reference to a type object.
+  A `Vararg`, an unknown parent or exhausted fuel supplies no such
+  evidence. [The tests](tools/rivals/Smoke.antt) keep real matches.
 * One unnamed closure need not hide another argument. A `focus` leaf
   tests a known type object or a single invariant parameter with its
   declaration and kind. For example, the axes of a broadcast can
