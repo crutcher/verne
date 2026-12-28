@@ -1,25 +1,27 @@
--- The query behind methods(f), for a function that the program itself made.
--- An image can omit methods of an existing function, even all but one. Never
--- count the methods in the image as if that settled the question.
-from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌^◌
+-- Reflection and calls share Choice.lookup for dispatch tuples. A wider
+-- query can also intersect just part of a method. In either case the
+-- method list needs evidence about what the image may have left out.
+from Prim.Native.Nat use ℕ, max, suc, zero, ◌-◌, ◌^◌
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Defs, Event, Method, Ref, Ty, Val, Vals, every, adds, bits, constant, empty, inside, made, more, named, nowhere, only, ptr, ref, struct, typ, type, union, vararg
+    Defs, Event, Method, Ref, Ty, Val, Vals, bottom, var, every, adds, bits, constant, empty, inside, more, named, start, nowhere, only, ptr, ref, struct, typ, type, union, vararg
 from julia.Layout use concrete, is_kind
-from julia.Lists use len, nth
+from julia.Lists use len, nth, each
 from julia.Maps use same_ref
 from julia.Verbs use Do, definitions, give, ◌>>=◌, ◌>>◌
-from julia.Types use alike, late_super, pack, same_ty, spread
+from julia.Types use alike, late_super, pack, same_ty, spread, super_of, var_ref, given, tys_of, lower, upper
 from julia.Globals use is_nowhere, own
-from julia.Rows use bool, in_table, not_yet, svec, unit
+from julia.Rows use bool, holds, fails, runs, nobody, several, in_table, not_yet, svec, unit
 from julia.Fields use vector_of_any
 from julia.Memory use peek, poke
-from julia.Choice use among, first_in, not_abstract, removed
+from julia.Choice use Candidate, PATIENCE, among, ask, first_in, is_any, is_bottom, is_below, lookup, not_abstract, removed, selection, fit, fits, misses
+from julia.Coverage use covered
+from julia.Intersect use closed_tuple, dispatch_args, simple_signature, simple_values, tuple_meet, in_slot
 
 -- A closure gets its supertype during the run. For a generic function,
 -- require the image to say that the original name had no binding.
@@ -40,119 +42,293 @@ fresh_function D n = elim (late_super D.events n) [
     ]
   ]
 
--- f is a direct subtype of Function. A new method on a union or a
--- variable may include f even when the method does not name f alone.
--- TypeEgal can only pin type values (jltypes.c:3211). Here f is a function.
-abbrev pub unrelated : ℕ → Ty → Bool
-unrelated n (named k ps) = not (eqb n k || alike K.Any (named k ps) || alike K.Function (named k ps))
-unrelated n (type v) = true
-unrelated n (only v) = true
-unrelated n (union a b) = unrelated n a && unrelated n b
-unrelated n (every _ t) = unrelated n t
-unrelated n t = false
+-- The callee is an ordinary concrete value. Its methods can name
+-- any ancestor, or include it through a union or a variable. Failure
+-- to follow the whole chain must retain the candidate.
+abbrev pub ancestor : ℕ → Defs → Ty → ℕ → Bool
+ancestor zero D f k = true
+ancestor (suc fuel) D (named n ps) k =
+  let f = named n ps in eqb n k || (not (alike f K.Any || not_abstract D k) &&
+    elim (super_of D f) [ some t ↦ ancestor fuel D t k | none ↦ true ])
+ancestor (suc fuel) D _ k = true
 
-abbrev pub by_a_run : Ref → Bool
-by_a_run (made _ _) = true
-by_a_run _ = false
+abbrev pub unrelated : Defs → Ty → Ty → Bool
+unrelated D f (named k ps) = not (ancestor PATIENCE D f k)
+unrelated D f (type v) = true
+unrelated D f (only v) = true
+unrelated D f (union a b) = unrelated D f a && unrelated D f b
+unrelated D f (every _ t) = unrelated D f t
+unrelated D f t = false
 
--- No old method can mention this fresh type. Methods on Function or Any
--- itself are forbidden in the ordinary table (src/method.c:1424).
-abbrev pub possible : ℕ → List ℕ → List Event → ℕ → List (ℕ × Method)
-possible n gone [] i = []
-possible n gone (adds m ∷ es) i =
-  let rest = possible n gone es (suc i) in
-  cond (by_a_run m.object && in_table none m.table && not (among i gone) && not (unrelated n (first_in m.sig))) ((suc i, m) ∷ rest) rest
-possible n gone (_ ∷ es) i = possible n gone es (suc i)
+abbrev pub possible : Defs → Ty → List ℕ → List Event → ℕ → List (ℕ × Method)
+possible D f gone [] i = []
+possible D f gone (adds m ∷ es) i =
+  let rest = possible D f gone es (suc i) in
+  cond (in_table none m.table && not (among i gone) && not (unrelated D f (first_in m.sig))) ((suc i, m) ∷ rest) rest
+possible D f gone (_ ∷ es) i = possible D f gone es (suc i)
 
--- With no outer where, the intersection with Tuple{F,Vararg{Any}}
--- is this method's signature. Only the same signature covers all calls.
--- The minimum valid world rises to the method's first world. The maximum
--- stays put. These are the two different Ref cells of _methods_by_ftype.
--- An older version was removed only by replacement (Define.method_row),
--- before the surviving method was added. It cannot raise this lower bound.
-abbrev pub one_match : Defs → Ty → ℕ → Ref → Ref → (ℕ × Method) → Do Val
-one_match D q limit lo hi (w, m) = elim m.sig [
-    named k (more (typ f) ps) ↦ cond (eqb k K.Tuple′ && same_ty f (first_in q))
-      (do
-        l ← peek (inside lo) 0 8
-        h ← peek (inside hi) 0 8
-        cond (eqb l 0 && eqb h (2 ^ 64 - 1)) (do
-          poke (inside lo) 0 8 w
-          cond (eqb limit 0) (give unit) (elim (own 0 (bytes "MethodMatch") D.events) [
-              some (constant (some (typ t))) ↦
-                -- method.c:1347 constructs the tuple first. Expand a counted Vararg as apply_type does.
-                let sig = named k (more (typ f) (spread ps)) in
-                let fields = typ sig ∷ svec [] ∷ ref K.Method m.object ∷ bool (same_ty q sig) ∷ [] in
-                vector_of_any (struct t (pack fields) ∷ [])
-            | _ ↦ not_yet "jl_matching_methods without Core.MethodMatch in the image"
-            ]))
-          (not_yet "jl_matching_methods with a narrower range of worlds"))
-      (not_yet "jl_matching_methods for a method shared by functions")
-  | _ ↦ not_yet "jl_matching_methods for a method with static parameters"
+-- Only the old methods in this family need overlap and parameter
+-- checks. Every method created by the program still participates.
+abbrev pub relevant : Ref → List Ref → Bool
+relevant (start i) [] = false
+relevant (start i) (r ∷ rs) = same_ref (start i) r || relevant (start i) rs
+relevant _ _ = true
+
+abbrev pub restrict_to : List Ref → List (ℕ × Method) → List (ℕ × Method)
+restrict_to old [] = []
+restrict_to old ((i, m) ∷ ms) = let rest = restrict_to old ms in
+  cond (relevant m.object old) ((i, m) ∷ rest) rest
+
+-- The independent call search still sees every event. Refuse a
+-- disagreement between its candidates and the claimed inventory.
+abbrev pub included : List Candidate → List ℕ → Bool
+included [] places = true
+included (c ∷ cs) places = among (suc c.place) places && included cs places
+
+
+-- A match is both the region of the query covered and the way the
+-- method applies there. Keep the original signature for comparing
+-- specificity. An event index is zero based, a first world is one more.
+pub record Match : Type 0 where
+  pub first : ℕ
+  pub method : Method
+  pub region : Ty
+  pub parameters : List Val
+  pub full : Bool
+
+abbrev pub materialize : Ty → Match → Val
+materialize t m = struct t (pack [ typ m.region, svec m.parameters, ref K.Method m.method.object, bool m.full ])
+
+abbrev pub answer : Defs → ℕ → Ref → Ref → ℕ → List Match → Do Val
+answer D limit lo hi first ms = do
+  l ← peek (inside lo) 0 8
+  h ← peek (inside hi) 0 8
+  cond (eqb l 0 && eqb h (2 ^ 64 - 1)) (do
+    poke (inside lo) 0 8 first
+    cond (eqb (len ms) 0) (vector_of_any [])
+      (cond (eqb limit 0) (give unit) (elim (own 0 (bytes "MethodMatch") D.events) [
+          some (constant (some (typ t))) ↦ vector_of_any (each (materialize t) ms)
+        | _ ↦ not_yet "jl_matching_methods without Core.MethodMatch in the image"
+        ]))) (not_yet "jl_matching_methods with a narrower range of worlds")
+
+-- A full traversal in the current world uses the latest addition for
+-- its lower bound. A leaf cache hit can stop at the winner instead.
+-- Require the same bound on either path (gf.c:5767–5779,6315–6370).
+abbrev pub latest : List Candidate → ℕ
+latest [] = 0
+latest (c ∷ cs) = max (suc c.place) (latest cs)
+
+-- The call selector only needs one working substitution. The observable
+-- static parameters need a unique closed substitution as well.
+abbrev pub resolved : List Val → Bool
+resolved [] = true
+resolved (typ (var v) ∷ vs) = false
+resolved (v ∷ vs) = resolved vs
+
+abbrev pub concrete_matches : Defs → Ty → List ℕ → Bool → Ref → Ref → Do Val
+concrete_matches D q places ambig lo hi =
+  let result = lookup D (len D.events) q in
+  let send = answer D (2 ^ 32 - 1) lo hi (latest result.0) in
+  cond (included result.0 places) (elim (selection D result) [
+      nobody ↦ send []
+    | runs i vs ↦ elim (nth D.events i) [
+        some (adds m) ↦ elim (fit (ask PATIENCE D) D [] q m.sig) [
+            fits xs [] misses ↦ cond (eqb (suc i) (latest result.0) && resolved xs && simple_signature m.sig)
+              (send [ record { first = suc i; method = m; region = q; parameters = xs; full = true } ])
+              (not_yet "jl_matching_methods with uncertain world bounds or static parameters")
+          | _ ↦ not_yet "jl_matching_methods with several substitutions"
+          ]
+      | _ ↦ not_yet "jl_matching_methods without a method event"
+      ]
+    -- Two incomparable methods covering the same leaf block each other.
+    -- Three can contain a blocker that is itself dominated (gf.c:6141).
+    | several ↦ cond (not ambig && eqb (len result.0) 2) (send [])
+        (not_yet "jl_matching_methods needs the order of ambiguous matches")
+    | _ ↦ not_yet "jl_matching_methods cannot decide the call"
+    ]) (not_yet "jl_matching_methods outside the inventory")
+
+-- For a broad query enclosing the entire signature, Julia returns
+-- variables marked as constrained when a required slot pins them.
+-- Accept direct tuple slots and direct invariant parameters only
+-- (subtype.c:1668–1731,6843–6848). A Vararg can be empty.
+abbrev pub pins : Ref → Vals → Bool
+pins r (more (typ (var v)) vs) = same_ref r (var_ref v) || pins r vs
+pins r (more (typ (named n ps)) vs) = in_slot r ps || pins r vs
+pins r (more x vs) = pins r vs
+pins r _ = false
+
+abbrev pub pinned : Ref → Ty → Bool
+pinned r (every v t) = not (same_ref r (var_ref v)) && pinned r t
+pinned r (named n ps) = eqb n K.Tuple′ && pins r ps
+pinned _ _ = false
+
+abbrev pub markers : Ty → Option (List Val)
+markers (every v t) = cond (pinned (var_ref v) t) (elim (markers t) [
+    some vs ↦ some (svec [ typ (var v), bool true ] ∷ vs)
+  | none ↦ none
+  ]) none
+markers _ = some []
+
+-- Distinguish an empty intersection from one we could not compute.
+abbrev pub region_of : Defs → Ty → Ty → Option (Ty × List Val × Bool)
+region_of D q (every v t) =
+  let s = every v t in
+  elim (is_below D q s) [
+      fails ↦ elim (is_below D s q) [
+        holds ↦ elim (markers s) [ some vs ↦ some (s, vs, false) | _ ↦ none ]
+      | _ ↦ none
+      ]
+    | _ ↦ none
+    ]
+region_of D q (named k ps) = elim (tuple_meet D q (named k (spread ps))) [
+    some a ↦ some (a, [], same_ty q a)
+  | _ ↦ none
+  ]
+region_of D q _ = none
+
+-- A concrete callable can be an instance of a parametric type. Its
+-- signature may leave some invariant parameters open. Admit a nominal
+-- head under independent, unbounded variables, and no nested binders
+-- in the remaining slots.
+abbrev pub family_head : Ty → Bool
+family_head (every v t) = is_bottom (lower v) && is_any (upper v) && family_head t
+family_head (named n ps) = simple_values ps
+family_head _ = false
+
+abbrev pub family_signature : Ty → Bool
+family_signature (every v t) = is_bottom (lower v) && is_any (upper v) && family_signature t
+family_signature (named k (more (typ a) ps)) = eqb k K.Tuple′ && family_head a && simple_values ps
+family_signature _ = false
+
+-- A wholly covered query supplies its own region and the substitution
+-- found by the same fit as a call. ANY_LENGTH is private to Choice.
+-- The image represents Julia's Vararg marker as Vararg{Any}.
+abbrev pub parameter_value : Val → Val
+parameter_value (struct bottom empty) = typ (vararg K.Any)
+parameter_value x = x
+
+abbrev pub specialized : Defs → Ty → Ty → Option (Ty × List Val × Bool)
+specialized D q (named k (more (typ a) ps)) = elim (is_below D (first_in q) a) [
+    holds ↦ region_of D q (named k (more (typ (first_in q)) ps))
+  | _ ↦ none
+  ]
+specialized D q sig = elim (fit (ask PATIENCE D) D [] q sig) [
+    fits xs [] misses ↦ cond (resolved xs) (some (q, each parameter_value xs, true)) none
+  | _ ↦ none
   ]
 
--- With more methods the order of the answer matters. It's known if each signature is a tuple of plain concrete types, and no two are the same: a new
--- one goes to the front of the list, that has no splits until there are eight, and sorting changes nothing, as none is more specific than another
--- (typemap.c:12, 1616–1628, 1649–1662, 1762–1779, and gf.c:6013–6025, 6218–6238).
-abbrev pub plain_args : Defs → Vals → Bool
-plain_args D empty = true
-plain_args D (more (typ (named k ps)) vs) =
-  let t = named k ps in
-  concrete D t && not (is_kind t || eqb k K.Tuple′) && plain_args D vs
-plain_args D _ = false
+abbrev pub overlap : Defs → Ty → Ty → Option (Ty × List Val × Bool)
+overlap D q sig = cond (same_ty (first_in q) (first_in sig) && simple_signature sig)
+  (region_of D q sig)
+  (cond (family_signature sig) (specialized D q sig) none)
 
-abbrev pub distinct : Ty → List (ℕ × Method) → Bool
-distinct sig [] = true
-distinct sig ((_, m) ∷ xs) = not (same_ty sig m.sig) && distinct sig xs
+abbrev pub overlaps : Defs → Ty → List (ℕ × Method) → Option (List Match)
+overlaps D q [] = some []
+overlaps D q ((i, m) ∷ ms) =
+  elim (overlap D q m.sig) [
+        some (bottom, _, _) ↦ overlaps D q ms
+      | some (a, vs, full) ↦ elim (overlaps D q ms) [
+          some xs ↦ some (record { first = i; method = m; region = a; parameters = vs; full = full } ∷ xs)
+        | none ↦ none
+        ]
+      | none ↦ none
+      ]
 
-abbrev pub leaf_methods : Defs → Ty → List (ℕ × Method) → Bool
-leaf_methods D f [] = true
-leaf_methods D f ((_, m) ∷ xs) = elim m.sig [
-    named k (more (typ a) ps) ↦ eqb k K.Tuple′ && same_ty f a && plain_args D ps &&
-      distinct m.sig xs && leaf_methods D f xs
-  | _ ↦ false
+-- Two comparable matches. The less specific method disappears if
+-- every call in the query already goes to the first.
+abbrev pub ordered_pair : Defs → Match → Match → Option (List Match)
+ordered_pair D x y = cond x.full (some [ x ]) (elim (is_below D y.region x.method.sig) [
+    fails ↦ some [ x, y ]
+  | _ ↦ none
+  ])
+
+-- The original leaf case. Up to seven methods there is no typemap
+-- split. Disjoint concrete leaves retain newest-first traversal.
+abbrev pub leaves : Defs → List Match → List Match → Option (List Match)
+leaves D [] acc = some acc
+leaves D (m ∷ ms) acc = elim m.method.sig [
+    named k (more _ ps) ↦ cond (plain D ps && distinct m.method.sig ms) (leaves D ms (m ∷ acc)) none
+  | _ ↦ none
   ]
+  where
+    plain : Defs → Vals → Bool
+    plain D empty = true
+    plain D (more (typ (named k ps)) vs) =
+      concrete D (named k ps) && not (is_kind (named k ps) || eqb k K.Tuple′) && plain D vs
+    plain D _ = false
+    distinct : Ty → List Match → Bool
+    distinct sig [] = true
+    distinct sig (a ∷ xs) = not (same_ty sig a.method.sig) && distinct sig xs
 
-abbrev pub newest_first : Ty → List (ℕ × Method) → ℕ → List Val → ℕ × List Val
-newest_first t [] w matches = (w, matches)
-newest_first t ((w, m) ∷ xs) _ matches =
-  let fields = [ typ m.sig, svec [], ref K.Method m.object, bool false ] in
-  newest_first t xs w (struct t (pack fields) ∷ matches)
+abbrev pub ordered : Defs → Bool → List Match → Option (List Match)
+ordered D small [] = some []
+ordered D small (x ∷ []) = some [ x ]
+ordered D small (x ∷ y ∷ []) =
+  -- The tiebreak in Choice.beats assumes an overlap. Disjoint methods
+  -- (including different fixed arities) must never use it.
+  elim (is_below D x.method.sig y.method.sig) [
+      holds ↦ elim (is_below D y.method.sig x.method.sig) [ fails ↦ ordered_pair D x y | _ ↦ none ]
+    | fails ↦ elim (is_below D y.method.sig x.method.sig) [
+        holds ↦ ordered_pair D y x
+      | fails ↦ cond small (leaves D [ x, y ] []) none
+      | _ ↦ none
+      ]
+    | _ ↦ none
+    ]
+ordered D small ms = cond small (leaves D ms []) none
 
--- The caller has to want all of them. Nor may a method have been replaced: the old one still counts for the split.
-abbrev pub many_matches : Defs → ℕ → Ty → ℕ → Ref → Ref → List (ℕ × Method) → Do Val
-many_matches D n f limit lo hi ms =
-  cond (eqb limit (2 ^ 32 - 1) && leb 2 (len ms) && leb (len ms) 7 &&
-    eqb (len ms) (len (possible n [] D.events 0)) && leaf_methods D f ms) (do
-    l ← peek (inside lo) 0 8
-    h ← peek (inside hi) 0 8
-    cond (eqb l 0 && eqb h (2 ^ 64 - 1)) (elim (own 0 (bytes "MethodMatch") D.events) [
-        some (constant (some (typ t))) ↦ do
-          let ordered = newest_first t ms 0 []
-          poke (inside lo) 0 8 ordered.0
-          vector_of_any ordered.1
-      | _ ↦ not_yet "jl_matching_methods without Core.MethodMatch in the image"
-      ]) (not_yet "jl_matching_methods with a narrower range of worlds"))
-    (not_yet "jl_matching_methods for methods whose order isn't defined")
+abbrev pub most_recent : List Match → ℕ
+most_recent [] = 0
+most_recent (m ∷ ms) = max m.first (most_recent ms)
 
-abbrev pub list_matches : Defs → ℕ → Ty → ℕ → Ref → Ref → List (ℕ × Method) → Do Val
-list_matches D n q limit lo hi (m ∷ []) = one_match D q limit lo hi m
-list_matches D n q limit lo hi ms = many_matches D n (first_in q) limit lo hi ms
+abbrev pub whole : Ty → Bool
+whole (named k (more _ (more (typ (vararg a)) empty))) = alike a K.Any
+whole _ = false
 
-abbrev pub all_calls : Defs → Ty → ℕ → Ref → Ref → Do Val
-all_calls D (named k (more (typ (named n empty)) (more (typ (vararg a)) empty))) limit lo hi =
-  cond (eqb k K.Tuple′ && alike a K.Any && fresh_function D n)
-    (list_matches D n (named k (more (typ (named n empty)) (more (typ (vararg a)) empty))) limit lo hi (possible n (removed D.events) D.events 0))
-    (not_yet "jl_matching_methods needs all calls of a fresh function")
-all_calls D t limit lo hi = not_yet "jl_matching_methods for a narrower query"
+-- Preserve the one-method, all-calls case for finite limits. A limited
+-- search in a larger table can stop before the full traversal.
+abbrev pub wide : Defs → Ty → Ty → List (ℕ × Method) → Bool → ℕ → Ref → Ref → Do Val
+wide D f q ms fresh limit lo hi =
+  let small = fresh && leb (len (possible D f [] D.events 0)) 7 in
+  cond (eqb limit (2 ^ 32 - 1) || (fresh && whole q && eqb (len ms) 1)) (elim (overlaps D q ms) [
+      some xs ↦ elim (ordered D small xs) [
+        some ys ↦ cond (eqb (most_recent xs) (most_recent ys)) (answer D limit lo hi (most_recent xs) ys)
+          (not_yet "jl_matching_methods with uncertain world bounds")
+      | none ↦ not_yet "jl_matching_methods for methods whose order isn't defined"
+      ]
+    | none ↦ not_yet "jl_matching_methods with unknown overlap or parameters"
+    ]) (not_yet "jl_matching_methods with a finite limit")
 
--- rc2 src/gf.c:5752–5785,6405–6428. Refuse old worlds, other
--- tables, and ambiguity output.
+-- Check even signatures which fit rejected. A false negative would
+-- otherwise change a winner, an ambiguity or the empty answer.
+abbrev pub reliable : List (ℕ × Method) → Bool
+reliable [] = true
+reliable ((i, m) ∷ ms) = simple_signature m.sig && reliable ms
+
+abbrev pub query : Defs → Ty → ℕ → Bool → Ref → Ref → Do Val
+query D (named k (more (typ (named n params_)) ps)) limit ambig lo hi =
+  let f = named n params_ in
+  let q = named k (more (typ f) ps) in
+  let fresh : Bool = elim params_ [ empty ↦ fresh_function D n | _ ↦ false ] in
+  let evidence = cond fresh (some []) (covered D f (tys_of (given ps)) [] (len D.events) D.events) in
+  elim (cond (closed_tuple q) evidence none) [
+    some old ↦
+      let ms = restrict_to old (possible D f (removed D.events) D.events 0) in
+      cond (dispatch_args D ps)
+        (cond (eqb limit (2 ^ 32 - 1) && reliable ms) (concrete_matches D q (each (λ x. x.0) ms) ambig lo hi)
+          (not_yet "jl_matching_methods with a finite limit or complex signature"))
+        (wide D f q ms fresh limit lo hi)
+  | none ↦ not_yet "jl_matching_methods needs a complete method inventory"
+  ]
+query D q limit ambig lo hi = not_yet "jl_matching_methods with a non-singleton callee"
+
+-- gf.c:5728–5785,6405–6428. Refuse old worlds,
+-- other tables and a writable ambiguity output.
 abbrev pub matching_methods : List Val → Do Val
-matching_methods (typ q ∷ struct t empty ∷ bits _ limit ∷ bits _ _ ∷ bits _ w ∷
+matching_methods (typ q ∷ struct t empty ∷ bits _ limit ∷ bits _ ambig ∷ bits _ w ∷
     ptr _ (inside lo) zero ∷ ptr _ (inside hi) zero ∷ ptr _ nowhere zero ∷ []) = do
   D ← definitions
   cond (alike K.Nothing t && eqb w (len D.events) && not (same_ref lo hi))
-    (all_calls D q limit lo hi)
+    (query D q limit (not (eqb ambig 0)) lo hi)
     (not_yet "jl_matching_methods needs the current world, default table and distinct bounds")
 matching_methods _ = not_yet "jl_matching_methods with other arguments"

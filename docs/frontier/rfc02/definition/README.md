@@ -13,7 +13,7 @@ directory, check the definition with the following command.
 nice -n 19 ./check.sh check --no-cache -j 1 --process-memory 3GiB src
 ```
 
-On 2026-12-28 it admitted 7,144 declarations in 75 modules, in 9 s. This also writes
+On 2026-12-28 it admitted 8,276 declarations in 79 modules. This also writes
 `antt-project.json`, which other folders here need and git ignores.
 
 To run a few functions of your own and compare them with Julia, see
@@ -92,9 +92,14 @@ program's. A run that asks for such a name stops and says so. Nothing notices
 that a program asks for one of the other two.
 
 * [Directory](src/Directory.antt) answers export queries and the default
-  name query outside Main. A missing directory, a request for private names
-  or a different combination of flags stops the run. Order belongs to this
-  image. Nonzero `_using` flags stop because a reexport can change it.
+  name query. In Main, the clean lowerer supplies the binding order. The
+  image marks the names visible before the script. A reserved slot by
+  itself never makes a new binding visible. Public declarations in Main
+  set mutable flags without advancing the world. Older worlds observe the
+  flag too. Declaring an export still stops the run.
+  A missing directory, uncertain imports or other combinations of flags can
+  stop the run. Nonzero `_using` flags stop because a reexport can change
+  the order.
 * [FreeVars](src/FreeVars.antt) lists occurrences with their bounds.
   An unresolved TypeApp contributes one item.
   [Fields](src/Fields.antt) builds fresh vectors, including spare storage.
@@ -102,12 +107,19 @@ that a program asks for one of the other two.
   the parameters. It also handles several small cases for union aliases.
   It cannot compute arbitrary overlaps or infer all bounds. It declines
   nontrivial lower bounds, including ones nested in parameters (F69).
-* [Matching](src/Matching.antt) handles the current world's query for all
-  calls of a function that the program itself made. With one method the
-  signature can be any eligible one. With two to seven, all of them have to
-  be tuples of plain concrete types, and the newest comes first. A slice of
-  an older method table gives no guarantee that the next method is absent.
-  Any other order, and ambiguity, stop the run.
+  For `jl_type_intersection` it specializes an open tuple tail to a
+  known arity, then tries containment or disjointness from a leaf.
+* [Matching](src/Matching.antt) answers ordinary current-world queries.
+  Concrete arguments use [the call search](src/Choice.antt). For a wider
+  query the answer can include a partial overlap and constrained variables.
+  Two comparable signatures can be ordered, as can up to seven disjoint
+  concrete methods of a fresh function. Unknown overlap, order, static
+  parameters or cache-dependent world bounds stop the run.
+* [Coverage](src/Coverage.antt) checks when the visible methods suffice
+  for an empty answer. The exporter can certify a family even before
+  the program makes an argument type. See [the inventory](tools/README.md#method-inventories)
+  for what the image must guarantee. A new constructor can still inherit
+  an old method.
 
 * [Globals](src/Globals.antt) says what a name means, for everything that
   asks. [Loading](src/Loading.antt) loads files of parsed code, and has no
@@ -116,3 +128,83 @@ that a program asks for one of the other two.
 The dispatcher is [Runtime](src/Runtime.antt). The table and the generated
 names must agree. The headers of `tools/names.py` and `tools/table.py` give
 the commands to regenerate their AnTT files.
+
+## Checking a method choice
+
+A script image contains only part of Julia's method table. The danger
+is a plausible answer. If the image has only `f(x) = 1`, a call of
+`f(3)` could return 1 even though Julia has `f(::Int) = 2`.
+[The judge](src/Rivals.antt) first searches the methods visible at
+the requested world. It then asks what the image left out. The runner
+and theorem template use this judge for ordinary lookup. The symbolic
+scanner uses it before moving past a call.
+
+* [The exporter](tools/omitted.jl) walks the ordinary method table at
+  the initial world. It removes methods already represented, including
+  signatures whose bodies are absent. The trace tells it where to build
+  an index. Only the table can rule a rival out.
+* The judge follows the actual callee, argument count and outer type
+  names through that index. A key distinguishes an instance, a type
+  object and a family with binders. An unknown name excludes nothing.
+  A leaf with no rivals can cover arguments never seen during export.
+* Each remaining signature must fail to match or lose strictly to the
+  selected method. A miss or ambiguity beats nothing. For simple concrete
+  signatures and Any the judge can check new tuples. For harder leaves
+  it needs an exact tuple and Julia's list of omitted matches for that
+  tuple. Every such match must lose even if our subtype test says no.
+* A missing branch supplies no evidence. A [complete inventory](tools/README.md#method-inventories)
+  or a new ordinary callee without inherited methods can still suffice.
+  An exact negative lookup justifies a miss only. The world must lie
+  between the initial and current event counts. Otherwise the call stops.
+
+[The laws](src/RivalLaws.antt) show that one unsafe rival anywhere in
+a reached list, or one recorded match without a strict defeat, blocks
+the answer. They assume no particular list contents. They cannot tell
+whether a list is complete. We trust the live table walk, translation,
+head and arity filters, recorded matches and the history of the image.
+An invented empty leaf could pass. Search among held methods and the
+specificity test still depend on [Choice](src/Choice.antt). Compiler
+answers remain borrowed. This check covers ordinary dispatch. It does
+not certify arbitrary reflection, explicit invocation or the evaluator.
+
+The earlier measurement on 100 short scripts in one shared image grew
+from 5,362,873 to 5,842,857 bytes, 8.95%. The 6,160,713 Julia steps
+stayed the same. Index lookup and comparison still cost host time.
+A shared image may already contain a method that a separate one lacks.
+[Run the reuse and theorem checks](tools/rivals/README.md) on fresh images.
+Export old inputs again. A saved runner alone cannot acquire an index.
+
+## Running more code
+
+A file statement, a lowered `eval` and a prompt thunk enter through
+[thunk_in](src/Calls.antt). Each new statement starts in the latest world.
+An exception can leave effects behind and unwind to the caller. See
+[the yardstick](../yardstick/README.md) for a runnable example. The
+exporter can supply one macro-free lowering at a time, with no embedded
+mutable literals. Edition zero in the host queue denotes this request.
+The input tree and the world at the request must still match on return.
+A program's own evaluation hook is an ordinary call. Blank modules use fresh
+numbers after the initial image. Their imports and defaults are unsupported.
+
+[The prelude](prelude/Prelude.jl) handles a single outer `macroexpand`
+by invoking its method. It accepts a few literal results and fully escaped
+trees made of calls, indexing, assignments, blocks and tuples. It declines
+in-place expansion, hygiene and nested macros. Run the prelude comparisons
+with `julia -O1 --startup-file=no --threads=1 -C x86-64 prelude/test.jl`.
+
+## Big integers and files
+
+[GMP](src/GMP.antt) uses the signed size and little-endian 64-bit limbs
+of a `Base.GMP.BigInt`. Operations read their sources before writing the
+destination, even for an alias. The model retains storage, including after
+a clear-only finalizer. It declines explicit finalization and reading
+`alloc`. It does not predict allocation size, address stability, collection
+or the contents of spare limbs. Stay within live, normalized limbs. The
+storage limit is 4096 bits. Power also bounds its estimated result, factorial
+its argument at 250. Several GMP calls and MPFR remain outside this model.
+
+[The flat host](src/Host.antt) handles the synchronous open used by
+`touch`, without truncation. The libuv request layout follows the 64-bit
+Linux build. Only the result slot is modelled. The host uses a fixed clock
+and a fixed umask of 022. It cannot reproduce wall time, directories,
+temporary paths or an event loop.

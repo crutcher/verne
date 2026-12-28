@@ -2,14 +2,18 @@
 -- module's table in binding order only where reflection needs it. The order is not lexical.
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from julia.State use Event, Text, Ty, Val, bits, directory, sym
+from text.TextBytes use bytes
+from julia.State use Cell, Event, Meaning, Ref, public_flags, Text, Ty, Val, bits, constant, declared, def, directory, main_order, means, sym, variable
+from julia.Globals use own
+from julia.Types use alike
+use julia.Known as K
 from julia.Known use Symbol
-from julia.Lists use same, upto
-from julia.Verbs use Do, definitions, give, ◌>>=◌
-from julia.Rows use not_yet
+from julia.Lists use find, same, upto
+from julia.Verbs use Do, cell, definitions, give, write, ◌>>=◌, ◌>>◌
+from julia.Rows use not_yet, unit
 from julia.Fields use pushed_vector
 
 abbrev pub Entries : Type 0
@@ -24,9 +28,8 @@ abbrev pub is_exported : Text → Entries → Bool
 is_exported x [] = false
 is_exported x ((y, exported, deprecated) ∷ ys) = cond (same x y) exported (is_exported x ys)
 
--- module.c:1833–1837 reads the flag of the binding itself, in no world. A directory has every public or exported name of its module, so a name that
+-- module.c:1794 reads the flag of the binding itself, in no world. A directory has every public or exported name of its module, so a name that
 -- isn't there is private, and one that isn't exported is public. An exported name can lack the flag, if `using` with flags exported it again.
--- Nothing in a run can set the flag: `public` has no row.
 abbrev pub public_in : Ty → Text → Entries → Do Val
 public_in t x [] = give (bits t 0)
 public_in t x ((y, exported, deprecated) ∷ ys) =
@@ -34,12 +37,48 @@ public_in t x ((y, exported, deprecated) ∷ ys) =
     (cond exported (not_yet "an export may be implicit") (give (bits t 1)))
     (public_in t x ys)
 
+-- A plain public declaration sets a bit on a binding, even if it
+-- precedes its value. It does not add a partition or advance the world
+-- (module.c:1721–1765). Export declarations can do both and stop here.
+abbrev pub Flags : Type 0
+Flags = List (Text × Ref)
+
+abbrev pub flags_of : List Event → Flags
+flags_of [] = []
+flags_of (public_flags fs ∷ es) = fs
+flags_of (_ ∷ es) = flags_of es
+
+abbrev pub changed : Flags → Text → Do Bool
+changed fs x = elim (find (λ p. same x p.0) fs 0) [
+    none ↦ give false
+  | some (_, (_, r)) ↦ do
+      c ← cell r 0
+      elim c [ some (some (bits t b)) ↦ give (eqb b 1) | _ ↦ not_yet "missing public flag" ]
+  ]
+
+abbrev pub mark : Flags → Entries → List Cell → Do Val
+mark fs xs [] = give unit
+mark fs xs (some (sym x) ∷ cs) = elim (find (λ p. same x p.0) fs 0) [
+    some (_, (_, r)) ↦ cond (is_exported x xs) (not_yet "public after export")
+      (do write r 0 (some (bits K.Bool 1)); mark fs xs cs)
+  | none ↦ not_yet "no public flag for this binding"
+  ]
+mark fs xs _ = not_yet "a public declaration without symbols"
+
+abbrev pub declare_public : List Cell → Do Val
+declare_public cs = do
+  D ← definitions
+  elim (lookup_directory 2 D.events) [
+      some (true, xs) ↦ mark (flags_of D.events) xs cs
+    | _ ↦ not_yet "no binding directory for Main"
+    ]
+
 abbrev pub public_row : ℕ → Text → Ty → Do Val
 public_row m x t = do
   D ← definitions
   elim (lookup_directory m D.events) [
-      some (false, xs) ↦ public_in t x xs
-    | some (true, _) ↦ not_yet "Main also lists private globals"
+      some (true, xs) ↦ do b ← changed (flags_of D.events) x; cond b (give (bits t 1)) (public_in t x xs)
+    | some (false, xs) ↦ public_in t x xs
     | none ↦ not_yet "no public names for this module"
     ]
 
@@ -61,11 +100,55 @@ visible [] = []
 visible ((x, exported, deprecated) ∷ xs) =
   let rest = visible xs in cond (hidden x || deprecated) rest (sym x ∷ rest)
 
+-- Binding allocation order and definition order differ, for example when
+-- a function mentions a global before its first assignment. The slots
+-- come from the clean lowerer. Only definitions in this world count.
+abbrev pub Slots : Type 0
+Slots = List (Text × Bool)
+
+abbrev pub private_name : Text → Bool
+private_name x = not (hidden x || same x (bytes "eval") || same x (bytes "include"))
+
+abbrev pub listed : Option Meaning → Bool
+listed (some (constant (some v))) = true
+listed (some (declared r)) = true
+listed (some (variable r t)) = true
+listed _ = false
+
+abbrev pub mentioned : Text → Slots → Bool
+mentioned x [] = false
+mentioned x ((y, _) ∷ rest) = same x y || mentioned x rest
+
+-- A module imported by name is represented like a module constant.
+-- Decline the ambiguous case. Never silently drop a missing slot.
+abbrev pub clear : Meaning → Bool
+clear (constant (some (def t k))) = not (alike K.Module t)
+clear _ = true
+
+abbrev pub covered : ℕ → Slots → List Event → Bool
+covered m slots [] = true
+covered m slots (means k x a ∷ es) =
+  (not (eqb m k && private_name x && listed (some a)) || clear a && mentioned x slots) && covered m slots es
+covered m slots (_ ∷ es) = covered m slots es
+
+abbrev pub names_in : ℕ → Flags → List Event → Slots → Do (List Val)
+names_in m fs es [] = give []
+names_in m fs es ((x, initial) ∷ xs) = do
+  now ← changed fs x
+  rest ← names_in m fs es xs
+  give (cond (initial || now && not (hidden x) || private_name x && listed (own m x es)) (sym x ∷ rest) rest)
+
+abbrev pub main_names : ℕ → Flags → List Event → Do Val
+main_names m fs [] = not_yet "no binding order for Main"
+main_names m fs (main_order slots ∷ es) =
+  cond (covered m slots es) (do xs ← names_in m fs es slots; pushed_vector Symbol xs) (not_yet "incomplete or ambiguous binding order for Main")
+main_names m fs (_ ∷ es) = main_names m fs es
+
 abbrev pub names_row : ℕ → ℕ → Do Val
 names_row w m = do
   D ← definitions
   elim (lookup_directory m (upto w D.events)) [
       some (false, xs) ↦ pushed_vector Symbol (visible xs)
-    | some (true, xs) ↦ not_yet "Main also lists private globals"
+    | some (true, xs) ↦ main_names m (flags_of D.events) (upto w D.events)
     | none ↦ not_yet "no binding order for this module in this world"
     ]

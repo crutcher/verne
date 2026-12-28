@@ -168,14 +168,24 @@ abbrev pub open_lengths : List Binder → ℕ
 open_lengths [] = 0
 open_lengths (b ∷ e) = elim b.pin [ some x ↦ cond (same_val x ANY_LENGTH) (suc (open_lengths e)) (open_lengths e) | none ↦ open_lengths e ]
 
--- one type that stands for many members: asked twice, so that the diagonal rule sees that they are many. **Two of them, one after the other,** are what
--- a `Vararg` with a union is taken apart into: some of one member, and some of the other. No program has such a type.
+-- Two samples do not suffice for an open union in another unbounded
+-- tail. In Vararg{Union{A,B}}, A and B can each absorb one sample. A
+-- third one may force a repeated variable to be one concrete type. This
+-- applies also to the two representatives produced by two_of_them.
+abbrev pub competing_arms : List Binder → Ty → Bool
+competing_arms e (union a b) = mentions e a && mentions e b || competing_arms e a || competing_arms e b
+competing_arms e t = false
+
+abbrev pub repeated_below : Ask → List Binder → Ty → Ty → Ty → Answer
+repeated_below J e s u t = cond (competing_arms e t) (can't_tell "an unbounded tuple against a union of open alternatives")
+  (and_then (J.below e s t) (λ e'. J.below e' u t))
+
 abbrev pub many_below : Ask → List Binder → Ty → Ty → Answer
-many_below J e s t = and_then (J.below e s t) (λ e'. J.below e' s t)
+many_below J e s t = repeated_below J e s s t
 
 abbrev pub all_below : Ask → List Binder → List Val → Ty → Answer
 all_below J e [] t = yes e
-all_below J e (typ (vararg s) ∷ (typ (vararg u) ∷ xs)) t = and_then (J.below e s t) (λ e'. J.below e' u t)
+all_below J e (typ (vararg s) ∷ (typ (vararg u) ∷ xs)) t = repeated_below J e s u t
 all_below J e (typ (vararg s) ∷ xs) t = many_below J e s t
 all_below J e (typ (varargs s n) ∷ xs) t = many_below J e s t
 all_below J e (typ s ∷ xs) t = and_then (J.below e s t) (λ e'. all_below J e' xs t)
@@ -632,10 +642,25 @@ both_ways J D e p q = and_then (each_way (met e) (from_outside e p (J.below e p 
 abbrev pub up_to_bounds : Ask → List Binder → Ty → Var → Answer
 up_to_bounds J e t v = cond (same_ty t (lower v)) (yes e) (below_bound J e t (upper v))
 
--- What is no type, like the N of an `Array`, lies below `Any`, and below one of ours that may be anything
-abbrev pub number_fits : List Binder → Ty → Bool
-number_fits e (var w) = elim (found (var_ref w) e) [ some b ↦ is_any (upper w) && elim b.pin [ none ↦ true | some x ↦ false ] | none ↦ false ]
-number_fits e t = is_any t
+-- An array rank N is a value. In N <: B <: A, if B has no other constraint,
+-- B takes that same value. Closing B will pass it to A in turn. A variable
+-- pinned to Any can already hold it. Joining conflicting demands on a
+-- variable here would also have to give the method its static parameter.
+abbrev pub number_fits : List Binder → Val → Ty → Answer
+number_fits e x (var w) = elim (found (var_ref w) e) [
+    none ↦ no
+  | some b ↦ elim b.pin [
+      some y ↦ cond (same_val x y || same_val y (typ K.Any)) (yes e) (cond b.inv no uncertain)
+    | none ↦ cond (is_bottom (lower w) && not (b.one || b.inv || b.sure) && empty_constraints b)
+        (yes (changed (var_ref w) (λ c. record c { pin = some x; sure = true }) e)) uncertain
+    ]
+  ]
+  where
+    uncertain : Answer
+    uncertain = can't_tell "a value and another constraint on its upper bound"
+    empty_constraints : Binder → Bool
+    empty_constraints b = eqb 0 (len b.contains + len b.above + len b.within + len b.maybe)
+number_fits e x t = cond (is_any t) (yes e) no
 
 abbrev pub in_bounds : Ask → Defs → List Binder → Binder → Val → Answer
 in_bounds J D e b (typ t) = let v = b.name in each_way (sure_if (is_sure J (b ∷ e) b) e) (elim b.pin [
@@ -647,7 +672,7 @@ in_bounds J D e b (typ t) = let v = b.name in each_way (sure_if (is_sure J (b �
     all_up_to : List Binder → List Ty → Answer
     all_up_to e [] = yes e
     all_up_to e (u ∷ us) = and_then (up_to_bounds J e u b.name) (λ e'. all_up_to e' us)
-in_bounds J D e b x = cond (is_bottom (lower b.name) && number_fits e (upper b.name)) (yes e) no
+in_bounds J D e b x = cond (is_bottom (lower b.name)) (number_fits e x (upper b.name)) no
 
 -- Is what it turned out to be, or could least be, below all that it has to lie below?
 abbrev pub stays_within : Ask → Defs → Binder → List Ty → List Binder → Answer
@@ -1176,10 +1201,30 @@ candidates J D a gone (adds m ∷ es) i = let (rest, doubt) = candidates J D a g
     ])
 candidates J D a gone (_ ∷ es) i = candidates J D a gone es (suc i)
 
+-- Two matching signatures need not have been recorded as interfering.
+-- In particular, the call can omit a tail whose element depends on a
+-- variable fixed in the prefix. Julia can report an empty intersection
+-- for two such signatures (F108). In that case even a strict tiebreak
+-- can disagree with dispatch. Without evidence of interference, stop.
+abbrev pub tied : Ref → Bool → Vals → Bool
+tied r pinned (more (typ (vararg t)) empty) = pinned && any_free (same_ref r) [] t
+tied r pinned (more (typ t) ps) = tied r (pinned || tight r t) ps
+tied r pinned ps = false
+
+abbrev pub tied_tail : Ty → Bool
+tied_tail (every v t) = under (var_ref v) t || tied_tail t
+  where
+    under : Ref → Ty → Bool
+    under r (every u t) = under r t
+    under r (named n ps) = eqb n K.Tuple′ && tied r false ps
+    under r t = false
+tied_tail _ = false
+
 -- One signature is more specific than another if it's a subtype and the other isn't. If they overlap, a rule of rc1's decides.
 abbrev pub beats : Ask → Defs → Ty → Ty → Verdict
 beats J D a b = decide (verdict (J.below [] b a)) fails (decide (verdict (J.below [] a b)) holds
-  (more_specific D (λ s t. verdict (J.below [] s t)) PATIENCE false [] (typ a) (typ b)))
+  (cond (tied_tail a && tied_tail b) (unsure (bytes "unknown interference between dependent Varargs"))
+    (more_specific D (λ s t. verdict (J.below [] s t)) PATIENCE false [] (typ a) (typ b))))
 
 abbrev pub beats_others : Ask → Defs → Candidate → List Candidate → Verdict
 beats_others J D c [] = holds
@@ -1200,11 +1245,16 @@ picked J D [] none = nobody
 picked J D (c ∷ []) none = runs c.place c.statics
 picked J D cs none = winner J D cs cs
 
+-- The complete search within these events. The image boundary separately
+-- decides whether these events are enough evidence for a particular use.
+abbrev pub lookup : Defs → ℕ → Ty → List Candidate × Option Text
+lookup D w q = let es = upto w D.events in candidates (ask PATIENCE D) D q (removed es) es 0
+
+abbrev pub selection : Defs → List Candidate × Option Text → Choice
+selection D (cs, doubt) = picked (ask PATIENCE D) D cs doubt
+
 abbrev pub choose : Defs → ℕ → List Ty → Choice
-choose D w ts =
-  let es = upto w D.events in
-  let (cs, doubt) = candidates (ask PATIENCE D) D (named K.Tuple′ (pack (each typ ts))) (removed es) es 0 in
-  picked (ask PATIENCE D) D cs doubt
+choose D w ts = selection D (lookup D w (named K.Tuple′ (pack (each typ ts))))
 
 -- one method, by the place of its event
 abbrev pub fit_one : Defs → ℕ → List Ty → Choice

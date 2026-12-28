@@ -20,6 +20,8 @@
 module Export
 
 const HERE = @__DIR__
+const DRIVER_HOST = parentmodule(@__MODULE__)
+const ENTRY = DRIVER_HOST === Main ? (@__FILE__) : joinpath(HERE, "script.jl")
 VERSION in (v"1.14.0-rc1", v"1.14.0-rc2") || error("expected Julia 1.14.0-rc1 or rc2")
 include("toy.jl")
 const K = Toy
@@ -122,7 +124,16 @@ const NUMBER = IdDict{Core.TypeName,Int}()
 number(tn::Core.TypeName) = get!(() -> (push!(DECLARED, tn); length(DECLARED) - 1), NUMBER, tn)
 
 const MODULES = Module[Core, Base, Main]
+# A reference in a later lowering can name a module created at run time.
+# Delay its number until the last pass, when all initial modules are known.
+struct LaterModule
+    index::Int
+end
+whole(m::LaterModule) = string(length(MODULES) + m.index)
+Base.print(io::IO, m::LaterModule) = print(io, whole(m))
 function home(m::Module)
+    i = findfirst(==(m), K.BARE)
+    i === nothing || return LaterModule(i - 1)
     n = findfirst(==(m), MODULES)
     n === nothing || return n - 1
     push!(MODULES, m)
@@ -526,7 +537,7 @@ end
 
 "In terms: with its code, or without it. Without code it may still have a generator, which makes the code."
 function make_ran(m::Method, info::Union{Core.CodeInfo,Nothing}; generates = true)
-    m_sig = m.module === K.Recorded && m.name === :return_type ? Tuple{typeof(Core.Compiler.return_type),Vararg{Any}} : m.sig
+    m_sig = m.module === K.Recorded && m.name === :return_type ? BRIDGE : m.sig
     vars, sig = Any[], m_sig
     while sig isa UnionAll
         push!(vars, tyvar(sig.var))
@@ -545,7 +556,7 @@ function make_ran(m::Method, info::Union{Core.CodeInfo,Nothing}; generates = tru
     generator = generates && isdefined(m, :generator) ? app("some", val(m.generator)) : app("none")
     its_object = object(Method, 0, string("the method ", m.name, ", ", file, ":", m.line))
     # A method that only has a generator has no body in its event. `Core.GeneratedFunctionStub` reads where it was written, and its arguments.
-    if generates && isdefined(m, :generator)
+    if info === nothing
         for field in fieldnames(Method)
             push!(its_object.cells, field in (:file, :line, :isva, :nargs) ?
                 app("some", val(getfield(m, field))) : app("none"))
@@ -571,9 +582,20 @@ value_of(m::Module, n::Symbol) = haskey(VARIABLES, (m, n)) ? VARIABLES[(m, n)] :
 is_declared(m::Module, n::Symbol) = binding_kind(m, n) in (Base.PARTITION_KIND_DECLARED, Base.PARTITION_KIND_GLOBAL)
 
 const OLD_TYPES = Base.IdSet{Core.TypeName}()       # of the programs' own modules, those that were there then
-type_names(f, @nospecialize(T)) = T isa DataType ? (f(T.name); foreach(P -> type_names(f, P), T.parameters)) :
-    T isa Union ? (type_names(f, T.a); type_names(f, T.b)) : T isa UnionAll ? type_names(f, T.body) :
-    T isa Core.TypeofVararg && isdefined(T, :T) ? type_names(f, T.T) : T isa Core.TypeEq ? type_names(f, T.T) : nothing
+function type_names(f, @nospecialize(T))
+    if T isa DataType
+        f(T.name)
+        foreach(P -> type_names(f, P), T.parameters)
+    elseif T isa UnionAll
+        type_names(f, T.var)
+        type_names(f, T.body)
+    elseif T isa TypeVar
+        type_names(f, T.lb)
+        type_names(f, T.ub)
+    elseif T isa Union{Union,Core.TypeofVararg,Core.TypeEq,Core.TypeEgal}
+        foreach(i -> isdefined(T, i) && type_names(f, getfield(T, i)), 1:nfields(T))
+    end
+end
 const OWN_MODULES = Module[]     # those that the programs' file has made, without `Main`
 const VARIABLES = Dict{Tuple{Module,Symbol},Any}()       # their global variables with the values they had then, or UNSET
 is_ours(m::Module) = m === Main || parentmodule(m) !== m && is_ours(parentmodule(m))
@@ -602,6 +624,10 @@ was_public(m::Module, n::Symbol) = n in PUBLIC[m]
 function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
     WORLD[] = Base.get_world_counter()
     m === Main && foreach(note_public, [Main; Base.loaded_modules_array()])
+    m === Main && union!(INITIAL_NAMES, Base.unsorted_names(Main; world = WORLD[]))
+    # The prompt mutates this variable. The image must start with its old value.
+    m === Main && (VARIABLES[(Base.MainInclude, :ans)] = Base.MainInclude.ans)
+    m === Main && (VARIABLES[(Core, :_toplevel_eval)] = Core._toplevel_eval)
     push!(seen, m)
     m !== Main && of_programs(m) && push!(OWN_MODULES, m)
     for n in names(m; all = true)
@@ -612,6 +638,9 @@ function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
         x isa Module && parentmodule(x) === m && !(x in seen) && begin_the_world(x, seen)
         type_names(tn -> push!(OLD_TYPES, tn), x isa Type ? x : typeof(x))
     end
+    # The script driver has no binding in Main. Its prelude is already
+    # loaded, including constructors the program may call indirectly.
+    m === Main && !(K.P in seen) && begin_the_world(K.P, seen)
 end
 
 "Does this type mention one that a program made?"
@@ -705,7 +734,7 @@ const LOWERINGS = IdDict{Any,Vector{Any}}()   # what the lowerer was asked in th
 
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program; freeze = false)
-    empty!(K.LOWERED); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
+    empty!(K.OPEN_QUESTIONS); empty!(K.LOWERED); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
     steps = 0
     (p.steps, threw, value), wrote = captured() do
         try
@@ -725,6 +754,8 @@ function toy!(p::Program; freeze = false)
         end
     end
     LOWERINGS[p.f] = copy(K.LOWERED)
+    union!(get!(() -> Base.IdSet{Any}(), asked_calls, p), K.QUESTIONS)
+    union!(get!(() -> Base.IdSet{Any}(), open_calls, p), K.OPEN_QUESTIONS)
     look_at_detours!(p.trace)
     union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
     foreach(m -> note_method(p.trace, m), K.GENERATED)
@@ -742,26 +773,8 @@ function natively(p::Program)
     end
 end
 
-"Two files that Julia's own exit hook doesn't remove, for a program that leaves runs that hook here."
-outputs() = (tempname(; cleanup = false), tempname(; cleanup = false))
-
-"Runs `f()`, and gives its answer and what went to the streams 1 and 2 meanwhile, whoever wrote it."
-function captured(f)
-    paths = outputs()
-    files = map(path -> open(path, "w"), paths)
-    kept = map(n -> ccall(:dup, Cint, (Cint,), n), (1, 2))
-    foreach((n, file) -> ccall(:dup2, Cint, (Cint, Cint), fd(file), n), (1, 2), files)
-    answer = try
-        f()
-    finally
-        foreach((1, 2), kept, files) do n, k, file
-            ccall(:dup2, Cint, (Cint, Cint), k, n); ccall(:close, Cint, (Cint,), k); close(file)
-        end
-    end
-    wrote = map(read, paths)
-    foreach(rm, paths)
-    answer, wrote
-end
+const captured = K.captured
+const outputs = K.outputs
 
 "rc1 lets `Core._abstracttype(Main, :T, Core.svec(1))` through, and then even `isa` on the answer reads a wild address."
 broken(@nospecialize(x)) = typeof(x) === UnionAll && typeof(getfield(x, :var)) !== TypeVar
@@ -826,7 +839,7 @@ function alone(file)
     # run_alone uses plain file descriptors. Its report can exceed the space
     # in a nonblocking pipe, even when the toy only needs a short prefix.
     out = mktemp() do _, io
-        run(pipeline(`$(Base.julia_cmd()) --startup-file=no --threads=1 $(@__FILE__) --alone $file`, stdout = io))
+        run(pipeline(`$(Base.julia_cmd()) --startup-file=no --threads=1 $ENTRY --alone $file`, stdout = io))
         seekstart(io)
         read(io, String)
     end
@@ -835,8 +848,13 @@ function alone(file)
 end
 ending((threw, x), wrote) = string(threw ? string("throws ", typeof(x)) : string("answers ", shown(x)), all(isempty, wrote) ? "" : string(", writes ", map(String ∘ copy, wrote)))
 startswith_bytes(all, start) = length(all) >= length(start) && view(all, eachindex(start)) == start
-tests(called = r"^t\d+$") = sort!([getglobal(Main, n) for n in names(Main; all = true) if occursin(called, String(n)) && hasmethod(getglobal(Main, n), Tuple{})];
-    by = f -> which(f, Tuple{}).line)
+# Keep the script entry out of Main, including in the separate native run.
+const DRIVER = DRIVER_HOST === Main ? Module(:Driver) : DRIVER_HOST
+function tests(called = r"^t\d+$")
+    m = isdefinedglobal(DRIVER, :t001) ? DRIVER : Main
+    sort!([getglobal(m, n) for n in names(m; all = true) if occursin(called, String(n)) && hasmethod(getglobal(m, n), Tuple{})];
+        by = f -> which(f, Tuple{}).line)
+end
 
 # ---- Programs that leave: `x001()` and so on, which end with `exit(n)`. rc1 runs each in a process of its own.
 
@@ -849,28 +867,38 @@ function run_leaving(name)
 end
 function leaves_natively(p::Program, file)
     paths = outputs()
-    done = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 $(@__FILE__) --leave $file $(nameof(p.f))`), stdout = paths[1], stderr = paths[2]))
+    done = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --threads=1,0 $ENTRY --leave $file $(nameof(p.f))`), stdout = paths[1], stderr = paths[2]))
     wrote = map(read, paths)
     foreach(rm, paths)
     done.exitcode, wrote
 end
 
-"The same with the toy, which runs the hooks of this process, and then puts them back."
-function leaves!(p::Program)
+"Discovery runs the hooks of this process. Restore them before writing the initial state or trying another run."
+function preserving_hooks(f)
     hooks = Base.atexit_hooks
     start, size = hooks.ref, hooks.size
     kept = copy(start.mem)
-    K.MAY_LEAVE[] = true
+    finished = Base._atexit_hooks_finished
     try
-        return toy!(p)
+        return f()
     finally
-        K.MAY_LEAVE[] = false
         for i in eachindex(kept)
             isassigned(kept, i) ? (start.mem[i] = kept[i]) : isassigned(start.mem, i) && Base._unsetindex!(start.mem, i)
         end
         setfield!(hooks, :ref, start)
         setfield!(hooks, :size, size)
-        setglobal!(Base, :_atexit_hooks_finished, false)
+        setglobal!(Base, :_atexit_hooks_finished, finished)
+    end
+end
+
+function leaves!(p::Program)
+    preserving_hooks() do
+        K.MAY_LEAVE[] = true
+        try
+            toy!(p)
+        finally
+            K.MAY_LEAVE[] = false
+        end
     end
 end
 
@@ -939,10 +967,18 @@ same(@nospecialize(a), @nospecialize(b)) =
 
 include("setup.jl")
 const SETUP = Expr[]
+const SCRIPT_HOOKS = Ref(false)
+const MAIN_ORDER = Symbol[]
+const INITIAL_NAMES = Set{Symbol}()
 
 # Decode the statements only after loading setup in this process. Each
 # step carries an index in one stream, including any skipped setup steps.
-function captured_inputs(serialization, inputs, bytes, written)
+function captured_inputs(serialization, inputs, bytes, written, order = Symbol[], hooks = false)
+    SCRIPT_HOOKS[] = hooks
+    append!(MAIN_ORDER, order)
+    # Deserializing a GlobalRef may allocate a slot. Reserve the clean
+    # order first. These references do not assign a value or a flag.
+    foreach(n -> GlobalRef(Main, n), order)
     io = IOBuffer(bytes)
     reader = serialization.Serializer(io)
     saved = Any[]
@@ -971,7 +1007,8 @@ end
 
 "A lowered statement may already refer to a package or a helper's type. Load it before reading that statement."
 function script_inputs(serialization, path)
-    leave_main()
+    K.SCRIPT[] = true
+    DRIVER_HOST === Main && leave_main()
     open(path) do io
         record = serialization.deserialize(io)
         if record isa Tuple && first(record) === :setup
@@ -1020,7 +1057,17 @@ function check_start((roots, before), during = "")
 end
 function checked_run(run, p, start)
     try
-        run(p)
+        K.SCRIPT[] || return run(p)
+        preserving_hooks() do
+            before = copy(Base.atexit_hooks)
+            answer = run(p)
+            # The lowerer's run only tells us whether to include the
+            # shutdown code. Never silently leave new hooks behind.
+            if !(answer[1][2] isa K.Unwritten) && !isempty(Base.atexit_hooks) && !ScriptSetup.same_hooks(before)
+                no_place("a script with pending exit hooks")
+            end
+            answer
+        end
     finally
         check_start(start, p.f isa Function ? string(", when ", nameof(p.f), " ran") : "")
     end
@@ -1036,7 +1083,7 @@ function names_in(programs)
             (has_value(m, n) || is_declared(m, n)) && n !== nameof(m) && !(n in (:eval, :include)) && (!has_value(m, n) || writable(value_of(m, n))) && push!(names, (m, n))
         end
     else
-        push!(names, (Main, :t001))
+        push!(names, (DRIVER, :t001))
     end
     for p in programs
         foreach(m -> union!(names, ran(m).mentions), p.trace.methods)
@@ -1112,7 +1159,15 @@ end
 
 "What the names mean, and which have no place."
 function meanings(names)
+    # A fresh module has no names at the start of the image.
+    filter!(pair -> !(first(pair) in K.BARE), names)
     known, left_out = Tuple{App,String}[], String[]
+    if any(m -> m.module === K.P && m.name === :expand_macro, K.METHODS)
+        push!(known, (app("expander", val(K.P.expand_macro)), "macro expansion callback"))
+    end
+    if (Core, :_toplevel_eval) in names && K.FRONTEND isa Function && nameof(K.FRONTEND) === :__script_exit_eval
+        push!(known, (app("frontend", val(K.FRONTEND)), "installed top-level lowerer"))
+    end
     usings = all_usings()
     # what the program's own modules get by a `using` that they ran themselves: only now is it known which modules they use
     late = unique((k, n) for (m, n) in names if of_programs(m) && giver(m, n) === nothing && !has_value(m, n)
@@ -1160,8 +1215,7 @@ function meanings(names)
     end
     # all=true retains hidden and deprecated bindings. Only public and exported names can pass
     # the default filter outside Main. Their relative order is the runtime binding order.
-    for m in sort!(collect(K.DIRECTORIES); by = home)
-        haskey(PUBLIC, m) || continue       # the program made it, and nothing says what it was at the beginning
+    for m in sort!([m for m in K.DIRECTORIES if haskey(PUBLIC, m)]; by = home)
         entries = [(text(n), string(at_first(Base.isexported, m, n)), string(at_first(Base.isdeprecated, m, n)))
             for n in Base.unsorted_names(m; all = true, world = WORLD[]) if was_public(m, n) || at_first(Base.isexported, m, n)]
         push!(known, (app("directory", home(m), string(m === Main), entries), string("public names of ", plainly(m))))
@@ -1182,7 +1236,7 @@ function starts(xs)
         x = pop!(todo)
         if x isa Named
             x in seen || (push!(seen, x); push!(todo, x.term))
-        elseif x isa Vector
+        elseif x isa Vector || x isa Tuple
             append!(todo, x)
         elseif x isa App
             append!(todo, x.args)
@@ -1249,18 +1303,39 @@ function named_functions(known)
     found
 end
 
+include("coverage.jl")
+include("omitted.jl")
+
 "All that an image of these programs says. `others` are the terms that will stand beside it."
 function gather(programs, others)
     all(what) = foldl(union!, (getfield(p.trace, what) for p in programs); init = Base.IdSet{Any}())
     methods = Ran[ran(m) for m in unique(m for p in programs for m in p.trace.methods)]
     named, without = matching(all(:calls), Base.IdSet{Any}(r.method for r in methods))
+    tree = exclusions(programs, all(:calls), [named; methods], without)
+    inventory = inventories(all(:calls), [named; methods])
     known, left_out = meanings(names_in(programs))
+    # A public declaration sets a bit on a binding without changing the
+    # world. Give those bits individual cells only in scripts that set one.
+    if K.SCRIPT[] && haskey(K.LOANS, (:c_function, :jl_module_public)) && Main in K.DIRECTORIES
+        flags = map(MAIN_ORDER) do name
+            o = object(Bool, 1, "the public flag of a Main binding")
+            push!(o.cells, app("some", val(false)))
+            (text(name), app("start", o.start))
+        end
+        push!(known, (app("public_flags", flags), "public declarations in Main"))
+    end
     # programs that were tried and left out may have brought up objects
-    needed = starts([others..., (first(k) for k in known)..., (x for r in [named; methods] for x in (r.code, r.generator, app("start", r.object)))...])
+    needed = starts([tree, others..., (first(k) for k in known)..., (x for r in [named; methods] for x in (r.code, r.generator, app("start", r.object)))...])
     filter!(o -> o.start in needed, OBJECTS)
     declared = declarations(all(:seen))
     append!(known, named_functions(known))
-    (; methods = [named; methods], without, meanings = known, left_out, declarations = declared, lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
+    # Everything after this marker is a new definition. An ordered slot
+    # alone gives no evidence that the name has a meaning yet.
+    if Main in K.DIRECTORIES && !isempty(MAIN_ORDER) && issubset(INITIAL_NAMES, MAIN_ORDER)
+        slots = [(text(n), string(n in INITIAL_NAMES)) for n in MAIN_ORDER]
+        push!(known, (app("main_order", slots), "slots of Main and initial visibility"))
+    end
+    (; methods = [named; methods], tree, inventory, without, meanings = known, left_out, declarations = declared, lent = foldl(union, (p.trace.lent for p in programs); init = Set{Tuple{Symbol,Any}}()))
 end
 
 function meaning(m::Module, n::Symbol)
@@ -1344,7 +1419,9 @@ function write_image(io, g)
     foreach(r -> write_method(io, r), g.methods)
     a_list(io, "events", "S.Event", [
         [(whole(t), string(i - 1, " ", note)) for (i, (t, note)) in enumerate(g.meanings)];
-        [("adds " * r.name, string(length(g.meanings) + i - 1)) for (i, r) in enumerate(g.methods)]])
+        [("adds " * r.name, string(length(g.meanings) + i - 1)) for (i, r) in enumerate(g.methods)];
+        inventory_event(g.inventory, length(g.declarations))])
+    write_index(io, g.tree)
     a_list(io, "pub without_method", "Ty", [(whole(ty(tt)), string(i)) for (i, tt) in enumerate(g.without)])
     println(io, "\nabbrev pub image : S.Image")
     println(io, "image = record { heap = objects; defs = record { types = declarations; modules = modules; events = events } }")
@@ -1363,6 +1440,7 @@ function write_uses(io, written)
     words = Set(split(replace(written, r"(^|\s)--\s.*$"m => "", r"\S+ = " => ""), r"[\s(){};,]+"))
     foreach(T -> any(startswith(T * "."), words) && push!(words, T), ("Builtin", "Foreign"))
     println(io, "from Prim.Native.Nat use ℕ")
+    println(io, "use julia.Rivals as Rv")
     for from in sort!(unique(["std.List"; collect(values(MODULE_OF))]); by = m -> (startswith(m, "julia"), m))
         from == "julia.State" && println(io, "use julia.State as S")
         brought = from == "std.List" ? ["List", "[]", "◌∷◌"] : sort!([n for (n, place) in MODULE_OF if place == from && n in words])
@@ -1500,7 +1578,7 @@ function compare_once(file, p)
     expected = isolated_record(p.ended, p.wrote)
     mktempdir() do dir
         path, out, err = joinpath.(dir, ("answer", "out", "err"))
-        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1 $(@__FILE__) --isolated-native $file $(nameof(p.f)) $path`
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1 $ENTRY --isolated-native $file $(nameof(p.f)) $path`
         run(pipeline(cmd; stdout = out, stderr = err))
         filesize(out) == filesize(err) == 0 || error("fresh Julia wrote outside the captured call")
         isfile(path) && read(path, String) == expected || error("discovery disagrees with fresh Julia")
@@ -1597,8 +1675,8 @@ end
 function main(args...)
     program = args[startswith(args[1], "--") ? 2 : 1]
     # a program's own name is all that the image says of where it lies
-    Base.include_string(Main, read(program, String), basename(program))
-    leave_main()
+    Base.include_string(DRIVER_HOST, read(program, String), basename(program))
+    DRIVER_HOST === Main && leave_main()
     args[1] == "--isolated-native" && return Base.invokelatest(isolated_native, args[3], args[4])
     args[1] == "--alone" && return Base.invokelatest(run_alone)
     args[1] == "--leave" && return Base.invokelatest(run_leaving, args[3])

@@ -38,10 +38,11 @@ head w g u p n k d c =
     (set (cells ${n} c) ${keep[0]!-1} (some (range n)))`;
   const [distance, event] = query(`${imports}
 from unknown.Scan use Mark, scan
+from julia.Choice use ours
 ${head}
 
 abbrev question : (w : Rest) (g : Frame) (u : Rest) (p : Ref) (n k : ℕ) (d : Cell) (c : Cells ${n}) → ℕ × ℕ × Mark
-question w g u p n k d c = scan 650 false 0 1 1 [ ${pc} ] [] [ ${id("push!")} ] (head w g u p n k d c)
+question w g u p n k d c = scan ours 650 false 0 1 1 [ ${pc} ] [] [ ${id("push!")} ] (head w g u p n k d c)
 `, true);
   if (event.op !== "invoke") fail("the loop did not reach push!: " + shape(event).slice(0,120));
   const arg = items(event.args[0]!)[2]?.args[0];

@@ -17,6 +17,12 @@ against the original script see `../../evaluator/README.md`.
 
 ## Where the image starts
 
+The script driver keeps its helper module out of Main. Its types still
+exist in the initial world. The exporter visits the prelude explicitly
+so the index can record methods of an existing constructor such as
+`Prelude.Entry`. It takes this snapshot before the first script step.
+It cannot assume the same about a type created by that step.
+
 A script can start with imports, literal `include("file.jl")` calls and module
 definitions. Julia loads this contiguous prefix before lowering the remaining
 statements. The prefix travels as a separate record ahead of the lowered code.
@@ -106,8 +112,46 @@ These less precise paths run last and can add at most 16 of the 64 bodies.
 The `Paths` line gives the counts. Unresolved dynamic targets, bindings,
 unsupported bodies and calls beyond these bounds can still be missing.
 
-Only traced questions go into `without_method`. The [symbolic
-scanner](../../unknown-inputs/src/Scan.antt) checks a dispatch failure
-against this list before treating it as a Julia exception. This protects
-against an absent method. It cannot detect every wrong choice between
-a present method and a more specific one that was left out.
+Only traced questions for which the old table has no match go into
+`without_method`. Ordinary calls use the [same judge](../src/Rivals.antt)
+in the runner, the theorem template and the [scanner](../../unknown-inputs/src/Scan.antt).
+An explicit throw of MethodError is still a throw. A failed coverage
+check stops at lookup, including inside `applicable`, before a throw.
+See [the index](../README.md#checking-a-method-choice) for its limits.
+
+## Method inventories
+
+Use the usual export command above. When a trace suggests a family of
+calls, [coverage.jl](coverage.jl) walks the ordinary method table. The
+trace chooses where to look. Only the table can rule out old methods.
+
+An optional last initial event `inventory` records the number of initial
+type declarations. Each entry gives a callee type, arity, parent and list
+of method objects. Arity zero with Bottom covers every call to that exact
+callee. Otherwise the arity excludes the callee. The first argument must
+be a new concrete type without parameters, with this exact parent (Any or
+Function). For example, `length` of a new function can be covered before
+that function has a name. Its only old ancestors are Function and Any.
+
+The scan keeps possible matches through supertypes, variables, unions
+and trailing varargs. It ignores correlations between slots. It omits the
+whole entry if a possible old method is missing from the image. The
+inventory therefore need not mention every family. Its completeness
+within each listed family is an assumption about the input.
+
+[The runner](running.py) uses [Coverage](../src/Coverage.antt) to check
+the method references and domain. It searches additions and removals in
+the requested world before accepting a miss. Reflection tests only the
+listed old methods and relevant new additions. On a dispatch tuple it
+also refuses any candidate found by the call search outside that set.
+An unbounded final Vararg does not fix an arity. A later method alone cannot justify an earlier
+miss. On an image without an inventory, a recorded exact miss or a new
+ordinary callee with no possible inherited methods can still suffice.
+An ordinary winner needs evidence too. The exact miss list cannot supply it.
+
+To check the two inventory examples from this directory with JULIA
+set to the executable, run
+
+```sh
+nice -n 19 bun test ./exporter.test.ts -t '^inventory:'
+```

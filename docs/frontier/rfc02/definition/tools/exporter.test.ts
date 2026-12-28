@@ -6,7 +6,7 @@
 import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const { JULIA } = process.env;
 if (!JULIA) throw Error("Set JULIA to the julia of 1.14.0-rc1");
@@ -19,8 +19,8 @@ for (const x of ["definition/tools", "definition/src", "definition/prelude", "de
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 
 type Said = { code: number; out: string; err: string };
-function run(command: string[]): Said {
-  const p = Bun.spawnSync(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+function run(command: string[], cwd?: string): Said {
+  const p = Bun.spawnSync(command, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
 }
 const flags = ["-O1", "--startup-file=no", "--threads=1", "-C", "x86-64"];
@@ -80,12 +80,12 @@ test("start: where the exporter's interpreter and Julia differ, a second Julia d
 /** A script as the yardstick sees it: lowered statement by statement in one process, and run from there in another. */
 function lowered(file: string, docs = false) {
   const stem = join(mkdtempSync(join(work, "lowered-")), file.split("/").pop()!.replace(/\.\w+$/, "")), wrapped = stem + ".jl";
-  const first = julia(join(work, "yardstick/lower.jl"), ...(docs ? ["--docs"] : []), file, stem + ".jls");
+  const first = run([JULIA!, ...flags, join(work, "yardstick/lower.jl"), ...(docs ? ["--docs"] : []), file, stem + ".jls"], dirname(stem));
   writeFileSync(wrapped, readFileSync(join(work, "yardstick/wrapped.jl"), "utf8").replaceAll("@DOCS@", String(docs)).replaceAll("@PATH@", JSON.stringify(stem + ".jls")));
-  return { first, wrapped, second: ["-e", "include(ARGS[1]); include(ARGS[2]); t001()", exporter, wrapped] };
+  return { first, wrapped, second: ["-e", "include(ARGS[1]); include(ARGS[2]); Export.DRIVER.t001()", exporter, wrapped] };
 }
 /** Julia on the script itself. The name is the one that lower.jl gives it, since a warning says where it comes from. */
-const direct = (file: string) => ["-e", 'include_string(Main, read(ARGS[1], String), "program.jl")', file];
+const direct = (file: string) => ["-e", 'include_string(Main, read(ARGS[1], String), abspath(ARGS[1]))', file];
 function same(name: string, file = at(name)) {
   const { first, second } = lowered(file), plain = julia(...direct(file));
   expect(plain.code).toBe(0);
@@ -101,7 +101,7 @@ test("name: the first function without a name is #1", () => {
 test("once: a statement is lowered once, and written down before it runs", () => {
   expect(same("two").out).toBe("#1\n#3\n");
   expect(same("sharing").out).toBe("true\n1\n");
-  expect(row(batch(lowered(at("two")).wrapped).image, "t001")).toContain(`${bytes("#1\n#3\n")}, [])`);
+  expect(row(batch(lowered(at("two")).wrapped).image, "Main·Driver·t001")).toContain(`${bytes("#1\n#3\n")}, [])`);
 });
 
 test("edition: a script is parsed with the syntax of Main", () => {
@@ -112,7 +112,7 @@ test("warnings: what Julia writes while it lowers a statement comes before that 
   for (const name of ["warning", "expansion"]) {
     const plain = same(name), { wrapped, second } = lowered(at(name));
     expect(joined(...second)).toBe(joined(...direct(at(name))));
-    expect(row(batch(wrapped).image, "t001")).toContain(`${bytes(plain.out)}, ${bytes(plain.err)})`);
+    expect(row(batch(wrapped).image, "Main·Driver·t001")).toContain(`${bytes(plain.out)}, ${bytes(plain.err)})`);
     if (name === "warning") expect(plain.err).toMatch(/^before\n┌ Warning: Assignment to `s` in soft scope/);
     else expect(plain.out).toBe("A1B");
   }
@@ -151,7 +151,35 @@ test("alone: a script finds nothing in Main that a plain Julia doesn't have", ()
   expect(plain.code).toBe(0);
   expect(plain.out).toBe("Symbol[]\n21ScriptSetup()\n[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n");
   expect(first).toEqual(plain);
-  expect(row(image, "t001")).toContain(`${bytes(plain.out)}, ${bytes(plain.err)})`);
+  expect(row(image, "Main·Driver·t001")).toContain(`${bytes(plain.out)}, ${bytes(plain.err)})`);
+});
+
+test("alone: the hidden driver's prelude predates types created by the script", () => {
+  const result = julia("-e", `
+    let driver = Module(:Driver)
+        Base.include(driver, ARGS[1])
+        Base.invokelatest() do
+            x = driver.Export
+            x.begin_the_world()
+            @assert !x.is_new(Core.Typeof(driver.Prelude.Entry))
+            Core.eval(Main, :(struct Later end))
+            later = Base.invokelatest(getglobal, Main, :Later)
+            @assert x.is_new(Core.Typeof(later))
+        end
+    end`, exporter);
+  expect([result.code, result.err]).toEqual([0, ""]);
+});
+
+test("alone: a program can reuse the tool names in its own order", () => {
+  const file = join(work, "slots.jl");
+  writeFileSync(file, "a = 1; Prelude = 2; Export = 3; println(Base.unsorted_names(Main))\n");
+  const plain = julia(...direct(file)), { wrapped } = lowered(file);
+  const out = mkdtempSync(join(work, "out-"));
+  const result = julia(join(tools, "script.jl"), "--batch", wrapped, out);
+  expect(plain.code).toBe(0);
+  expect(result.code).toBe(0);
+  const image = readFileSync(join(out, imageOf(wrapped)), "utf8");
+  expect(row(image, "Main·Driver·t001")).toContain(`${bytes(plain.out)}, ${bytes(plain.err)})`);
 });
 
 test("alone: an example may define a show and a println", () => {
@@ -191,4 +219,150 @@ test("isolated: what it can't compare exactly is refused", () => {
     expect([name, code, image]).toEqual([name, 1, undefined]);
     expect(err).toContain(why);
   }
+});
+
+test("inventory: a new argument can have both an inherited fallback and a missing method", () => {
+  const file = join(work, "families.in");
+  writeFileSync(file, [
+    "struct Probe end",
+    "Base.lastindex(::Probe) = 1",
+    "Base.getindex(::Probe, i) = 42",
+    "println(last(Probe()))",
+    "f() = 1",
+    "println(length(f))",
+  ].join("\n") + "\n");
+  const { image } = batch(lowered(file).wrapped);
+  expect(image).toContain("(typeof⟨length⟩, 1, Function, [])");
+  expect(image).toMatch(/\(typeof⟨last⟩, 1, Any, \[ start \d+ \]\)/);
+  expect(row(image, "Main·Driver·t001")).toContain("struct MethodError");
+});
+
+test("inventory: an unseen fallback prevents an empty certificate", () => {
+  const file = join(work, "unseen.in");
+  writeFileSync(file, "struct Probe end\nprintln(hasmethod(last, Tuple{Probe}))\n");
+  const { image } = batch(lowered(file).wrapped);
+  expect(row(image, "Main·Driver·t001")).toContain(bytes("true\n"));
+  expect(image).not.toContain("(typeof⟨last⟩, 1, Any, [])");
+});
+
+test("inventory: what a macro does while it is expanded is no part of the image, so the lowerer refuses it", () => {
+  const file = join(work, "effects.in"), refusal = "CANT a macro changes the program while it is expanded";
+  const err = (...lines: string[]) => { writeFileSync(file, lines.join("\n") + "\n"); return lowered(file).first.err; };
+  // Without the refusal the inventory of `length` would say for certain that there is no such method.
+  expect(err("struct Probe end", "macro add() Core.eval(Main, :(Base.length(::Probe) = 5)); nothing end", "@add", "println(length(Probe()))")).toContain(refusal);
+  expect(err("const seen = Int[]", "macro note(x) push!(seen, x); x end", "println(@note(4), seen)")).toContain(refusal);
+  expect(err("struct Probe end", "macro add(n) :(Base.length(::Probe) = $n) end", "@add 5", "@show length(Probe())")).toBe("");
+});
+
+test("inventory: a method that eval adds is still missing in the older world", () => {
+  const file = join(work, "older.in");
+  writeFileSync(file, [
+    "struct Probe end",
+    "w = Base.get_world_counter()",
+    "eval(:(Base.length(::Probe) = 7))",
+    "println(length(Probe()), hasmethod(length, Tuple{Probe}), hasmethod(length, Tuple{Probe}; world = w))",
+  ].join("\n") + "\n");
+  const { image } = batch(lowered(file).wrapped);
+  expect(image).toContain("(typeof⟨length⟩, 1, Any, [])");
+  expect(row(image, "Main·Driver·t001")).toContain(bytes("7truefalse\n"));
+});
+
+test("prompt: save even a silent result and preserve it across an error", () => {
+  const file = join(work, "answer.in");
+  writeFileSync(file, ["unsigned(Int8(2))", "typeof(ans)", "17;", 'error("bad")', "ans", "nothing", "typeof(ans)"].join("\n\x01\n"));
+  const shown = julia(join(work, "yardstick/show_inputs.jl"), file);
+  expect(shown).toEqual({ code: 0, out: "0x02\nUInt8\nERROR: bad\n17\nNothing\n", err: "" });
+  expect(julia(...lowered(file, true).second)).toEqual(shown);
+});
+
+test("prompt: the display precedes a child process in the next input", () => {
+  const file = join(work, "display.in");
+  writeFileSync(file, ['cm = @cmd " echo 1 "', "run(cm)"].join("\n\x01\n"));
+  const shown = julia(join(work, "yardstick/show_inputs.jl"), file);
+  expect(shown.code).toBe(0);
+  expect(shown.out.startsWith("`echo 1`\n1\n")).toBe(true);
+});
+
+const attack = (id: string) => join(programs, "../attack", id + ".in");
+for (const [id, description, text] of [
+  ["P01", "normal return runs the hook after the script", "hi\nbye\n"],
+  ["H1", "the newest hook runs first even if another hook added it", "start\nfirst\nadded\nlast 0\n"],
+  ["H2", "an uncaught error runs hooks with status one and stays uncaught", "caught 1\n"],
+] as const) test("shutdown: " + description, () => {
+  const direct = julia(attack(id));
+  expect(direct.code).toBe(id === "H2" ? 1 : 0);
+  expect(direct.out).toBe(text);
+  const { first, wrapped } = lowered(attack(id));
+  expect(first.err).not.toContain("CANT");
+  const result = row(batch(wrapped).image, "Main·Driver·t001");
+  expect(result).toContain(id === "H2" ? "struct ErrorException" : "struct Nothing");
+  expect(result).toContain(bytes(text) + ", [])");
+});
+
+test("shutdown: a hook error leaves older hooks runnable but its missing backtrace prevents export", () => {
+  const file = attack("H3");
+  expect(julia(file).out).toBe("start\nafter\n");
+  const { image, out } = batch(lowered(file).wrapped);
+  expect(row(image, "Main·Driver·t001")).toBeUndefined();
+  expect(out).toContain("not judged");
+  expect(out).toContain("Stacktrace");
+});
+
+for (const [id, effect] of Object.entries({
+  S01: "an environment entry becomes visible",
+  S03: "the module search path grows",
+  S04: "a macro pushes to another module's array",
+  S05: "the quoted and stored array must remain shared",
+  S06: "an imported counter updates its module's Ref",
+  S07: "a closure and a macro share a boxed integer",
+  S08: "a task-local key survives expansion",
+  S10: "a hook registered in expansion must run at shutdown",
+  S19: "a generated name advances the process counter",
+  S21: "a qualified macro fills a dictionary",
+  S22: "a macro assigns its module's global",
+  S23: "two expansions advance a typed global before the statement runs",
+  S24: "appending to an existing file changes its later contents",
+  S26: "a getter and a setter share a captured mutable object",
+  S32: "two expansions share task-local mutable state",
+  P03: "a module lookup sees the imported macro's registration",
+  P04: "a method and a macro share a captured array",
+  P07: "two calls to an imported macro update the same global",
+})) test("expansion: " + effect, () => {
+  const { first } = lowered(attack(id));
+  expect(first.code).toBe(0);
+  expect(first.err).toContain("CANT a macro changes the program while it is expanded or its effects are unknown");
+});
+
+test("expansion: inspect the called method even if another macro supplies its name", () => {
+  const file = join(work, "nested.in");
+  writeFileSync(file, [
+    "macro inner() ENV[\"HIDDEN\"] = \"yes\"; nothing end",
+    "macro outer() :(@inner) end",
+    "@outer",
+    "println(haskey(ENV, \"HIDDEN\"))",
+  ].join("\n"));
+  expect(lowered(file).first.err).toContain("CANT a macro changes");
+});
+
+test("expansion: a library macro can advance the counter observed by a script", () => {
+  const file = join(work, "counter.in");
+  writeFileSync(file, [
+    's1 = string(gensym("k"))',
+    "v = [1]",
+    "@view v[:]",
+    's2 = string(gensym("k"))',
+    'n(s) = parse(Int, split(s, "#")[end])',
+    "println(n(s2) - n(s1))",
+  ].join("\n"));
+  expect(julia(file).out).toBe("2\n");
+  const { out } = batch(lowered(file).wrapped);
+  expect(out).toContain("a script observes the process gensym counter");
+});
+
+test("a non-boolean branch reports the same operation as Julia", () => {
+  const file = join(work, "condition.in");
+  writeFileSync(file, "println(1 && true)\n");
+  expect(julia(file).err).toContain("non-boolean");
+  const { image } = batch(lowered(file).wrapped);
+  expect(row(image, "Main·Driver·t001")).toContain("struct TypeError (more (sym 'if')");
 });

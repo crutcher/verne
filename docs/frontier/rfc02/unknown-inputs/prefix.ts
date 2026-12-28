@@ -36,7 +36,7 @@ function routes() {
       if (questions > 240 || steps.length > 120) fail("too many paths or pauses before the selected cuts");
       const fs = ids.length ? `[ ${ids.join(", ")} ]` : "[]";
       const [n, hit, d] = query(`abbrev question : (p : Site) (${numbers} ${xs} : ℕ) → ℕ × ℕ × Mark
-question p ${numbers} ${xs} = scan 650 true ${skip} ${depth} 1 ${cut} [] ${fs} (moved ${skip} (${state}))
+question p ${numbers} ${xs} = scan (checked image.defs without_method exclusions) 650 true ${skip} ${depth} 1 ${cut} [] ${fs} (moved ${skip} (${state}))
 `);
       const [x] = hit.args;
       const t = `(moved ${n} (${state}))`;

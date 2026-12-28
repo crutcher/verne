@@ -23,7 +23,7 @@ os.umask(0o022)     # new files are rw-r--r--, as julia.Host says
 HERE = pathlib.Path(__file__).resolve().parent
 D = pathlib.Path(os.environ.get("DEFINITION", HERE.parent / "definition"))
 sys.path.insert(0, str(HERE.parent / "definition" / "tools"))
-JULIA = [os.environ.get("JULIA", os.path.expanduser("~/.local/opt/julia-1.14.0-rc1/bin/julia")), "-O1", "--startup-file=no", "--threads=1,0", "-C", "x86-64"]
+JULIA = [os.environ.get("JULIA", os.path.expanduser("~/.local/opt/julia-1.14.0-rc1/bin/julia")), "-O1", "--startup-file=no", "--threads=1", "-C", "x86-64"]
 QUICKLY = [JULIA[0], "-O0", *JULIA[2:]]       # the exporter spends its time compiling itself
 NPROC, MOVES = int(os.environ.get("NPROC", 6)), int(os.environ.get("MOVES", 1000000))
 stage, W = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
@@ -105,7 +105,7 @@ def rc1(name="rc1"):
             shutil.rmtree(room); room.mkdir()
             return run(cmd, room, 60)
         a, b = in_a_clean_folder(), in_a_clean_folder()
-        (out / f"{i}.json").write_text(json.dumps([dict(status=r[0], out=list(r[1]), err=r[2].decode(errors="replace")) for r in (a, b)]))
+        (out / f"{i}.json").write_text(json.dumps([dict(status=r[0], out=list(r[1]), err=r[2].decode(errors="replace"), err_bytes=list(r[2])) for r in (a, b)]))
     each(one, ids("in", ".in"))
 
 # ---- Images
@@ -114,7 +114,7 @@ def runner_of(i, s):         # the module that runs the program of this image, a
     from running import RUNNER, listed, lowerings
     as_term, terms = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])", []
     now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
-    runner = RUNNER % dict(name=i, lowerings=lowerings(i + "Image", s), moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
+    runner = RUNNER % dict(name=i, lowerings=lowerings(i + "Image", s), moves=MOVES, now=now, time=as_term("time"))
     for part, f in (("calls", "right"), ("throws", "thrown"), ("leavers", "left")):
         if listed(s, part)[0]: terms.append(part); runner += f"\nabbrev pub answer : Report\nanswer = report {f} (nth {part} 0)\n"
     assert len(terms) == 1, (i, terms)
@@ -148,7 +148,7 @@ def export():
             log.write_text("CANT " + ("; ".join(cant) or f"lowering ended with {code}: {err.decode(errors='replace')[:300]}")); return
         text = (HERE / "wrapped.jl").read_text().replace("@DOCS@", str(docs).lower()).replace("@PATH@", json.dumps(str(W / "lowered" / f"{i}.jls")))
         (W / "lowered" / f"{i}.jl").write_text(text)
-        code, out, err, took = run(QUICKLY + [str(D / "tools/export.jl"), "--batch", str(W / "lowered" / f"{i}.jl"), str(src)], W / "lowered", 1000)
+        code, out, err, took = run(QUICKLY + [str(D / "tools/script.jl"), "--batch", str(W / "lowered" / f"{i}.jl"), str(src)], W / "lowered", 1000)
         out, err, image = out.decode(errors="replace"), err.decode(errors="replace"), src / f"{i}Image.antt"
         left = re.findall(r"^\s+t001: (.*)", out, re.M)
         if code != 0 or left or not image.exists():

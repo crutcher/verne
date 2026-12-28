@@ -308,7 +308,7 @@ docs/frontier/rfc02/unknown-base/arrays/float-sum/run.sh --mistakes    # the err
 docs/frontier/rfc02/unknown-base/arrays/fast-comparison/run.sh --mistakes    # sum(a) > t, with native-sum before it
 ```
 
-It makes both draws again and compares them with those kept here, writes four images and the comparisons with Julia side by side, lets the scripts write their proofs, and checks all with an empty cache, the definition included: 6,566 declarations in 59 modules.
+It makes both draws again and compares them with those kept here, writes four images and the comparisons with Julia side by side, lets the scripts write their proofs, and checks all with an empty cache, the definition included: 6,582 declarations in 59 modules.
 All of it goes into a new folder under `$WORK`, or where `mktemp` puts it. `--keep` leaves it there; then `openbase/src/Case8.antt` is a good one to read, and for a loop `Fold3.antt`. `--warm` uses AnTT's cache.
 
 ## The files

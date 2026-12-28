@@ -14,7 +14,7 @@ remember the answer. This folder proves when that is safe, for the definition's 
 Run here. On a fresh checkout set `EVAL_WORK` to an existing scratch directory.
 
 ```sh
-./antt.sh check --no-cache src     # 146 declarations, 4 s
+./antt.sh check --no-cache src     # 171 declarations, 4 s
 nice -n 19 bun bench.ts            # a model of the table, unproved: 27 to 50 ns for an answer found again, its key included
 ```
 
@@ -22,3 +22,45 @@ nice -n 19 bun bench.ts            # a model of the table, unproved: 27 to 50 ns
 
 **What isn't here:** a program that keeps such a table. With 27,500 functions in the table a hit took 76 to 460 ns, by the state of the machine's caches. The first search for a new
 question wasn't timed. That the signatures of rc1 are carried over rightly into the definition's form isn't proved.
+
+## When can two samples settle a question about a tuple?
+
+`Cases.deep_wins` asks which method runs on `[1]` if a fallback competes
+with `deep(::Array{Int,C}) where {A,B<:A,C<:B}`. The answer includes the
+three static parameters. The rank 1 fixes C, then B, then A. The old
+rule saw only one bound and skipped this method (F102). The new rule
+passes the rank out one binder at a time. A competing constraint on
+a bound can still stop the search.
+
+Rows 273, 275, 277 and 278 of
+[the pairs](../definition/tools/flood-pairs.tsv) ask about a different
+kind of repetition. For example, can every tuple of `Union{Real,Nothing}`
+fit `Tuple{Vararg{Union{A,B}}} where {A,B}`? Julia 1.14.0-rc1 says yes.
+But `(1, true, nothing)` belongs to the first type only. Two elements can
+use A and B once each. A third one forces a repeat, which requires one
+concrete type in both places.
+
+Commit `e1afb6687` started splitting a union under `Vararg` into pairs
+of representatives (`Choice.two_of_them`). In `all_below`, testing each
+representative once can miss the third element. All four rows changed
+from no at `09f991a52` to yes at `e1afb6687`. They already gave yes when
+the table was committed at `311490ff2`. The table preserves older answers.
+
+The definition now declines to compare an unbounded tail with a union
+whose two arms both mention open variables of the signature. The rule
+includes the same variable in different positions in both arms. So
+rows 107 and 108 (`Union{Tuple{A},A}`) also stop, where the previous no
+agreed with Julia. A fixed tuple still gets a decision in
+`Cases.two_fit` and `Cases.three_miss`. Across the 402 pairs, definite
+differences from rc1 go from 84 to 83 (row 392 now agrees). Unanswered
+questions go from 38 to 44. No other row changes.
+
+From `definition/tools`, use Julia 1.14.0-rc1 and set ANTT to the checker.
+The first command checks the static parameters and concrete witnesses
+in Julia. The second compares the whole table. The AnTT command above
+checks the definition's answers, including the four reasons to stop.
+
+```sh
+julia -O1 --startup-file=no --threads=1 -C x86-64 test_bounds.jl
+julia -O1 --startup-file=no --threads=1 -C x86-64 questions.jl --pairs flood-pairs.tsv
+```

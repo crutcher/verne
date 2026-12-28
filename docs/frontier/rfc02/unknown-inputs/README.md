@@ -104,8 +104,12 @@ experiment](next-method). The standalone command accepts these flags.
 
 For branches the probes did not enter, [extend the batch
 export](../definition/tools/README.md#calls-outside-a-trace). A missing
-method stops discovery. The batch scan accepts a `MethodError` only
-when the image records the same dispatch tuple in `without_method`.
+method can change a successful call too. The scanner asks the
+[ordinary call guard](../definition/README.md#checking-a-method-choice)
+before advancing. A coverage refusal stops discovery. Throwing a
+`MethodError` explicitly still takes the normal exception path. Re-export
+old inputs before scanning. Existing closed-image proofs retain their own
+judge and do not establish the completeness of a partial method table.
 
 For a catalogue entry, use the following procedure.
 

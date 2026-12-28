@@ -259,6 +259,57 @@ function copy_ast(x)
     return e
 end
 
+# One outer macro. Evaluate its name and run its method in the newest
+# world, as ast.c:999-1010 does. Keep the caller's handlers. This part
+# can have effects, so an image must not supply the result of expansion.
+# Decline hygiene, further expansion and syntax that would need a walk
+# by the scope expander. A wholly escaped expression needs no renaming.
+macro_scope() = ccall(:verne_macro_scope, Any, ())
+function escaped_tree(x, depth)
+    x isa Expr || return true
+    depth > 0 || return false
+    h = x.head
+    (h === :call || h === :ref || h === :block || h === :(=) || h === :tuple) || return false
+    for a in x.args
+        escaped_tree(a, depth - 1) || return false
+    end
+    true
+end
+
+# ast.c:1004 uses the native evaluator for a macro's name, bypassing
+# Core._toplevel_eval. Resolve only simple names and paths of modules.
+function macro_binding(m, x, depth)
+    depth > 0 || return macro_scope()
+    x isa Symbol && return Core.getglobal(m, x)
+    x isa GlobalRef && return Core.getglobal(x.mod, x.name)
+    x isa Module && return x
+    if x isa Expr && x.head === :. && length(x.args) == 2
+        name = x.args[2]
+        name isa QuoteNode && name.value isa Symbol || return macro_scope()
+        parent = macro_binding(m, x.args[1], depth - 1)
+        parent isa Module || return macro_scope()
+        return Core.getglobal(parent, name.value)
+    end
+    macro_scope()
+end
+
+function expand_macro(x, m, recursive, inplace, scope)
+    inplace == 0 && x isa Expr && x.head === :macrocall && length(x.args) >= 2 || return macro_scope()
+    a = copy_ast(x).args
+    loc = a[2] isa LineNumberNode ? a[2] : LineNumberNode(0)
+    f = macro_binding(m, a[1], 128)
+    result = f(loc, m, a[3:end]...)
+    if result isa Expr && result.head === :escape && length(result.args) == 1
+        tree = result.args[1]
+        escaped_tree(tree, 128) || return macro_scope()
+        return copy_ast(tree)
+    end
+    if result isa Module || result isa Number || result isa String || result isa QuoteNode || result === nothing
+        return result
+    end
+    macro_scope()
+end
+
 # gensym(): "##" and a count, and gensym(tag) with the tag in between
 mutable struct Counter
     n::Int

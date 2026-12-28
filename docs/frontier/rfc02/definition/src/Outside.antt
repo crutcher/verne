@@ -82,7 +82,9 @@ question (S.time_of_day t p o) = system (bytes "gettimeofday") []
 question (S.total_bytes p o) = system (bytes "gc_total_bytes") []
 question (S.prepend_cwd path) = system (bytes "cwd") []
 question (S.loading m path) = system (bytes "jl_load_") [ number m, S.bytes path ]
+question (S.evaluating m w x) = system (bytes "jl_toplevel_eval_in") [ number m, number w, S.file_value x ]
 question (S.opening path rd wr create trunc t p o) = system (bytes "ios_file") [ S.bytes path, number rd, number wr, number create, number trunc ]
+question (S.touching path t p o) = system (bytes "uv_fs_open") [ S.bytes path, number 65, number 438 ]
 question (S.filling op args n t p o) = system op args
 question (S.reading_line fd delim chomp) = system (bytes "jl_readuntil") [ number fd, number delim, number chomp ]
 question (S.edition m t) = system (bytes "jl_get_module_edition") [ number m ]
@@ -146,10 +148,16 @@ finish (S.prepend_cwd path) d = can't_happen "a Julia result in place of the dir
 finish (S.loading m path) (S.file_result v) = give v
 finish (S.loading m path) (S.file_value v) = give v
 finish (S.loading m path) d = can't_happen "the loader omitted the value of the file"
+finish (S.evaluating m w x) d = can't_happen "a top-level answer needs a call frame"
 -- C gives back the stream that it got, or a null pointer. Why a file doesn't open is another question, which isn't defined.
 finish (S.opening path rd wr create trunc t p o) (number n) = cond (leb 3 n && ltb n (2 ^ 64))
   (do poke p o 8 n; give (ptr t p o)) (not_yet "a file that the host doesn't open")
 finish (S.opening path rd wr create trunc t p o) d = can't_happen "the host opened a file without a number"
+-- In the bundled libuv the synchronous call returns zero on success.
+-- Only req.result holds the descriptor (ssize_t at byte 88 on x86-64).
+finish (S.touching path t p o) (number fd) = cond (leb 3 fd && ltb fd (2 ^ 31))
+  (do poke p (o + 88) 8 fd; give (bits t 0)) (not_yet "opening a file without a descriptor")
+finish (S.touching path t p o) d = not_yet "no file descriptor for touch"
 finish (S.filling op args n t p o) (S.bytes []) = give (bits t 0)
 finish (S.filling op args n t p o) (S.bytes (b ∷ bs)) =
   let size = len (b ∷ bs) in
@@ -253,6 +261,19 @@ outside N.ios_isopen J w t (ptr a p o ∷ []) = do
 outside N.ios_get_writable J w t (ptr a p o ∷ []) = do
   fd ← stream p o
   cond (leb fd 2) (give (says (bits t (cond (eqb fd 0) 0 1)))) (ask (S.querying (bytes "writable") [ number fd ] (S.count_as t)))
+-- Base.Filesystem.open uses a synchronous request with a null loop.
+-- The flat host supports O_WRONLY | O_CREAT and mode 0666 under umask 022.
+outside N.uv_fs_open J w t
+    (ptr a nowhere zero ∷ ptr b p o ∷ ptr c q i ∷ bits d flags ∷ bits e mode ∷ ptr f nowhere zero ∷ []) =
+  cond (eqb flags 65 && eqb mode 438)
+    (do path ← text_at q i; ask (S.touching path t p o))
+    (not_yet "these flags or mode for uv_fs_open")
+outside N.uv_fs_get_result J w t (ptr a p o ∷ []) = do
+  fd ← peek p (o + 88) 8
+  cond (leb 3 fd && ltb fd (2 ^ 31)) (give (says (bits t fd))) (not_yet "a libuv result other than a file descriptor")
+outside N.uv_fs_req_cleanup J w t (ptr a p o ∷ []) = give (says unit)
+outside N.futimes J w t (bits u fd ∷ ptr a nowhere zero ∷ []) =
+  ask (S.querying (bytes "futimes") [ number fd ] (S.count_as t))
 outside N.jl_fs_close J w t (bits u n ∷ []) = ask (S.querying (bytes "close") [ number n ] (S.count_as t))
 outside N.jl_fs_unlink J w t (ptr a p o ∷ []) = do
   x ← text_at p o

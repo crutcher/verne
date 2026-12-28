@@ -190,7 +190,7 @@ function scan(c: Context, first: boolean): [number, T, number, T?] {
   if (batchTests) {
     const batch = () => unpack(ask(`${h?.def ?? ""}
 abbrev question : ${params} → Batch
-question ${vars} = branches_with ${floatTerms} without_method ${batchSize} ${!first} ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
+question ${vars} = branches_with ${floatTerms} (checked image.defs without_method exclusions) ${batchSize} ${!first} ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
 `));
     // A single path can fit where the tree of its continuations cannot.
     // Retry only a resource refusal. Keep the smaller queries from here on.
@@ -202,7 +202,7 @@ question ${vars} = branches_with ${floatTerms} without_method ${batchSize} ${!fi
   }
   return query(`${h?.def ?? ""}
 abbrev question : ${params} → ℕ × ℕ × Mark
-question ${vars} = scan 650 ${!first} 0 ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
+question ${vars} = scan (checked image.defs without_method exclusions) 650 ${!first} 0 ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
 `);
 }
 
@@ -292,11 +292,11 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       if (c.root || !heads.length || xs.length !== 1) {
         history = true;
         const next = allocate(m, show(x, true), show(y), xs);
-        return advance(`assume_name ${here} ${next.objects.length === 1 ? "localA" : "localB"}`, { ...m, ...next });
+        return advance(`assume_name (checked image.defs without_method exclusions) ${here} ${next.objects.length === 1 ? "localA" : "localB"}`, { ...m, ...next });
       }
       const init = xs[0]!;
       box = { ty: show(x, true), size: show(y) };
-      return advance(`assume_name ${here} addr`, {
+      return advance(`assume_name (checked image.defs without_method exclusions) ${here} addr`, {
         value: init, heap: `(allocated w ${box.size} ${box.ty} ${init})`,
         has: `(initial w ${box.size} ${box.ty} ${init})`,
       });
@@ -663,7 +663,7 @@ ${indent(indent(trackWord(entry, false)))}
 function build() {
   const signature = terms(locations(), paramsOf);
   const vars = terms(...names.slice(0, vectors.length), ...words);
-  const choice = `elim (choose image.defs (now_in image) (each looked_up (fn ${number} ∷ ${argList(false)}))) [ runs j _ ↦ some j | _ ↦ none ]`;
+  const choice = `elim ((checked image.defs without_method exclusions).choose image.defs (now_in image) (each looked_up (fn ${number} ∷ ${argList(false)}))) [ runs j _ ↦ some j | _ ↦ none ]`;
   if (dispatch) {
     const selected = ask(`abbrev question : ${signature} → Option ℕ
 question ${vars} = ${choice}

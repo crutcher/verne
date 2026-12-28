@@ -38,6 +38,58 @@ function save_step!(steps, kind, @nospecialize(x))
     end
 end
 
+Base.include(@__MODULE__, "macros.jl")
+
+# Retain the snapshot checks for trusted library macros.
+function calls_macro(@nospecialize(x), which = name -> true)
+    x isa Expr || return false
+    x.head === :macrocall && which(x.args[1]) && return true
+    any(y -> calls_macro(y, which), x.args)
+end
+
+"Whether a macro isn't one of `Base`'s, as far as its name tells."
+function not_of_base(@nospecialize(name))
+    name isa GlobalRef && return name.mod !== Base && name.mod !== Core
+    name isa Symbol && invokelatest(isdefinedglobal, Base, name) || return true
+    invokelatest(isdefinedglobal, Main, name) && invokelatest(getglobal, Main, name) !== invokelatest(getglobal, Base, name)
+end
+
+"What the program's variables hold, as bytes, or `nothing` if something in them can't be written."
+function held()
+    io = IOBuffer()
+    writer = Serialization.Serializer(io)
+    try
+        for n in sort!(invokelatest(Base.unsorted_names, Main; all = true); by = String)
+            invokelatest(isdefinedglobal, Main, n) || continue
+            v = invokelatest(getglobal, Main, n)
+            (v isa Union{Module,Type} || v isa Function && fieldcount(typeof(v)) == 0) && continue
+            invokelatest(serialize, writer, n)
+            invokelatest(serialize, writer, v)
+        end
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
+    end
+    take!(io)
+end
+
+random_state() = (t = current_task(); (t.rngState0, t.rngState1, t.rngState2, t.rngState3, t.rngState4))
+
+function has_effects(f, @nospecialize(x))
+    REFUSED[] = false
+    calls_macro(x) || return f(), false
+    before, state, world = held(), random_state(), Base.get_world_counter()
+    CHECKING[] = true
+    y = try
+        f()
+    finally
+        CHECKING[] = false
+    end
+    changed = world != Base.get_world_counter() || state != random_state()
+    after = held()
+    y, REFUSED[] || changed || before != after || before === nothing && calls_macro(x, not_of_base)
+end
+
 # File evaluation asks for warnings. Meta.lower turns them off.
 lower(@nospecialize(x), loc) = invokelatest(Core._lower, Main, x, typemax(Csize_t), true, loc)[1]
 
@@ -70,23 +122,31 @@ function expand_step!(steps, @nospecialize(x), loc)
 end
 
 function statement_list!(steps, xs, loc)
+    value = nothing
     for x in xs
         if x isa LineNumberNode
             loc = x
         else
-            statements!(steps, x, loc)
+            value = statements!(steps, x, loc)
         end
     end
+    value
 end
+
+const EFFECTS = "a macro changes the program while it is expanded or its effects are unknown"
 
 function statements!(steps, @nospecialize(x), loc = nothing)
     x isa LineNumberNode && return
     x isa Expr && x.head === :toplevel && return statement_list!(steps, x.args, loc)
     x isa Expr && x.head in (:error, :incomplete) && (push!(steps, (:cant, "it has a syntax error")); throw(x))
-    y = try
-        expand_step!(steps, x, loc)
+    y, effects = try
+        has_effects(() -> expand_step!(steps, x, loc), x)
     catch
-        push!(steps, (:cant, "a macro throws")); rethrow()
+        push!(steps, (:cant, REFUSED[] ? EFFECTS : "a macro throws")); rethrow()
+    end
+    if effects
+        push!(steps, (:cant, EFFECTS))
+        throw(:rejected)
     end
     y isa Expr && y.head === :toplevel && return statement_list!(steps, y.args, loc)
     GIVEN[] += 1
@@ -134,7 +194,7 @@ end
 
 function lower_input(s, docs, from, prefix)
     steps = Any[]
-    xs = Meta.parseall(s; mod = Main, filename = docs ? "REPL" : "program.jl").args
+    xs = Meta.parseall(s; mod = Main, filename = docs ? "REPL" : abspath(from)).args
     docs || append!(prefix, ScriptSetup.take!(xs, dirname(abspath(from))))
     if !isempty(prefix)
         try
@@ -146,7 +206,8 @@ function lower_input(s, docs, from, prefix)
         end
     end
     try
-        statement_list!(steps, xs, LineNumberNode(0, :none))
+        value = statement_list!(steps, xs, LineNumberNode(0, :none))
+        docs && setglobal!(Base.MainInclude, :ans, value)
     catch e
         # rc1 throws here too, when it runs the last step
         e isa InterruptException && rethrow()
@@ -158,6 +219,7 @@ function main(args)
     docs, from, to = args[1] == "--docs", args[end-1], args[end]
     text = read(from, String)
     prefix = Expr[]
+    hooks = copy(Base.atexit_hooks)
     inputs = Any[lower_input(s, docs, from, prefix) for s in (docs ? split(text, "\n\x01\n"; keepempty = false) : [text])]
     why = [x for (_, steps) in inputs for (kind, x) in steps if kind === :cant]
     # Every statement that the lowerer gave is saved. If one is missing, the rest would run without it, and nobody would notice
@@ -166,7 +228,11 @@ function main(args)
     foreach(x -> println(stderr, "\nCANT ", x), why)
     open(to, "w") do io
         isempty(prefix) || serialize(io, (:setup, prefix))
-        serialize(io, (:captured, inputs, take!(SAVED.io), COUNT[]))
+        # The clean process owns binding order. Reading a GlobalRef in
+        # another process may already have reserved its slot.
+        order = Base.unsorted_names(Main; all = true, imported = true, world = Base.get_world_counter())
+        record = (:captured, inputs, take!(SAVED.io), COUNT[], order)
+        serialize(io, ScriptSetup.same_hooks(hooks) ? record : (record..., true))
     end
     # a type of the program's own, written into its code, can't be read back by a process that doesn't have it yet
 end
