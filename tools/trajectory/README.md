@@ -22,11 +22,12 @@ audit` show the queue and the checks.
 The top graph has one row per open milestone with a forecast, in order of its day: a dot at the day
 it finishes at the measured room, inside a band over the interquartile range of the last week's days,
 cyan for feature milestones (M) and pink for tooling ones (T). Each row is
-labelled at its band with the milestone's short name (`short_name`: the title after its code, as
+labelled at its band with the milestone's short name (`shortName`: the title after its code, as
 "Parametric types" for "M9 Parametric types"; cut at a dash, colon or comma past five words; else the
 description's first clause; else the code), as is every list of milestones on the page; the code,
-the days and the dates are in the hover, read against the time axis. `trajectory.py` recomputes it
-on every build, from `schedule.py`'s own code, so the console and the project's Day iterations agree:
+the days and the dates are in the hover, read against the time axis. `trajectory.ts` recomputes it
+on every build, from `lib/schedule.ts`, the port of `schedule.py`'s own code (checked equal to it), so
+the console and the project's Day iterations agree:
 
 - **The room** is `schedule.capacity`'s: two budgets a day, measured over the last 3 days, the
   agent-hours closed (each closed task's `Actual (h)`, or the median actuals where it has none) and
@@ -34,9 +35,9 @@ on every build, from `schedule.py`'s own code, so the console and the project's 
 - **The packing** is `schedule.derive`'s: tasks in rank order, after their blockers, each into the
   first day with room in both budgets, costing its `Estimate (h)` and `Layers`, or the median actuals
   while it has none. Epics take no room. A milestone finishes on its last open issue's day.
-- **The cone** (`budget_forecast`) runs that packing three times: at the measured room (the dot), and
+- **The cone** (`budgetForecast`) runs that packing three times: at the measured room (the dot), and
   at the room times the third and the first quartile of the last 7 days' agent-hours over their
-  median (`spread_of`; the band's ends): the interquartile range, the likely range rather than the
+  median (`spreadOf`; the band's ends): the interquartile range, the likely range rather than the
   worst day, while the actuals fill in.
 - **Planned**: each milestone also shows the last Day iteration the project gives it, as the last
   `schedule.py sync --apply` placed it.
@@ -60,7 +61,7 @@ its merged pull requests.
 | Chunk | An issue that is work: not a log, an upstream report or an epic, not closed as not planned, and not a layer (a sub-issue of a non-epic issue) |
 | Done layers | Merged PRs whose title names the chunk or one of its layers as `#N`, or, with none in the title, whose body closes it or names it as "part of", "for" or "of"; at least the closed layers, and at least one for a closed chunk |
 | Layers left | Its open layer sub-issues; with none, an estimate (striped): the domain's mean layers per closed chunk, less those done, at least one |
-| Scheduled | Open chunks in Now, Next or Soon: today's, tomorrow's and the next day's iterations (and claimed work), from `trajectory.py`'s `bands_by_day()`: Now is today's day iteration (and earlier ones), with everything claimed, in review or waiting on a decision; Next is tomorrow's; Soon the day after |
+| Scheduled | Open chunks in Now, Next or Soon: today's, tomorrow's and the next day's iterations (and claimed work), from `trajectory.ts`'s `bandsByDay()`: Now is today's day iteration (and earlier ones), with everything claimed, in review or waiting on a decision; Next is tomorrow's; Soon the day after |
 | Pending | Every other open chunk |
 | Unplanned | What the expected size leaves; a volt mark shows the expected size where the plan runs past it |
 
@@ -94,7 +95,7 @@ files no row of the table holds, are named under the table.
 The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/design/base-inventory.md),
 [docs/design/stdlib-inventory.md](../../docs/design/stdlib-inventory.md)), exported per file by
 `bun tools/typescript/src/inventory.ts coverage base stdlib` into `docs/design/inventory-coverage.json`, which
-`trajectory.py --coverage` reads into `trajectory.json`'s `coverage`. Without `--coverage` the section
+`trajectory.ts --coverage` reads into `trajectory.json`'s `coverage`. Without `--coverage` the section
 is hidden. Measuring again takes an hour or more and is done when the inventory pages are
 regenerated, not at every plan step. So the export can lag a change of the reference Julia, which
 Julia's tests' map (a presubmit artifact) follows at once: then the map is kept, and marked stale
@@ -102,7 +103,7 @@ Julia's tests' map (a presubmit artifact) follows at once: then the map is kept,
 
 ## Decisions
 
-The **Decisions** tab lists the open issues labelled `decision` (`trajectory.py`'s `decisions_of`):
+The **Decisions** tab lists the open issues labelled `decision` (`trajectory.ts`'s `decisionsOf`):
 first those *waiting on you*, whose latest question has no answer after it, then those *answered, label
 still on*. Each links to its issue, to its latest question and to its latest answer, and shows the
 first line of the question (of the answer, once answered). A question is a comment (or the issue's
@@ -112,13 +113,13 @@ first line is "**Decision (maintainer, DATE): â€¦**" or "**Maintainer's answer â
 question found still counts as waiting, as its label says. The tab's count is the waiting ones, as is
 the Timeline's *Waiting on you* tile.
 
-It reads a `trajectory.json` beside it. `tools/python/trajectory.py` builds that file from the issues
+It reads a `trajectory.json` beside it. `tools/typescript/src/trajectory.ts` builds that file from the issues
 and the schedule project. Nothing in it is stored in the repository ([docs/PLANNING.md](../../docs/PLANNING.md)).
 
 At a plan step, or when 8 hours have passed since the last build, whichever comes first (the maintainer,
 2026-12-27; the coordinator runs it):
 
-    python3 tools/python/trajectory.py build/trajectory/trajectory.json \
+    bun tools/typescript/src/trajectory.ts build/trajectory/trajectory.json \
         --coverage docs/design/inventory-coverage.json \
         --tests docs/design/julia-tests-coverage.json
 
@@ -142,8 +143,9 @@ when they are stale (the tab says how old each is), then rebuild:
     bun tools/typescript/src/julia_tests.ts run
     bun tools/typescript/src/julia_tests.ts coverage --json docs/design/julia-tests-coverage.json
     # The console's data.
-    python3 tools/python/trajectory.py build/trajectory/trajectory.json \
+    bun tools/typescript/src/trajectory.ts build/trajectory/trajectory.json \
         --coverage docs/design/inventory-coverage.json \
         --tests docs/design/julia-tests-coverage.json
 
-Both exports must be of the same reference Julia commit (`trajectory.py` refuses otherwise).
+Both exports should be of the same reference Julia commit; when the coverage map's lags, `trajectory.ts` keeps
+the map and marks it stale (#3292).

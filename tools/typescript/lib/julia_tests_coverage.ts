@@ -1,6 +1,6 @@
 /**
  * Julia's own tests on the coverage map (#2862): how a run of the julia_tests corpus (#2551) fared, per
- * test file and per area of Julia's code it tests, for `trajectory.py --tests` to set beside the
+ * test file and per area of Julia's code it tests, for `src/trajectory.ts --tests` to set beside the
  * statements of that area that lower (#2541).
  *
  * The area a test file tests comes from a table, `tests/conformance/julia_tests/areas.tsv` (`parseAreas`):

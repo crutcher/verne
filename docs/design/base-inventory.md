@@ -609,7 +609,7 @@ bun tools/typescript/src/inventory.ts analyze base
 
 After both roots are measured, `bun tools/typescript/src/inventory.ts coverage base stdlib` writes
 `docs/design/inventory-coverage.json`, the per-file export the trajectory console's coverage map
-reads (`trajectory.py --coverage`). After a change to the detectors alone, `measure ROOT --reuse`
+reads (`trajectory.ts --coverage`). After a change to the detectors alone, `measure ROOT --reuse`
 keeps the outcomes and reads the forms again.
 
 `ir T base` needs #2519's lower driver; before it, the driver ignores the word and lowers as
