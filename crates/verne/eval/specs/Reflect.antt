@@ -35,10 +35,12 @@ from Rattle.types.specs.GStore use put_g
 use Rattle.types.specs.GRefute as sr
 from Rattle.facts.specs.Lemmas.State use Step, step_value
 from RattleGenerated.Prelude use ⊤
+from RattleGenerated.Prelude use Result, Ok, Err
 from Rattle.types.specs use intern
 from std.List use ◌++◌, map
 use Rattle.types.specs.Normal as nm
 use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Arrays as ar
 use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.Ops as ops
 use Rattle.eval.specs.Define as d
@@ -762,15 +764,44 @@ isdefined_p (ref d c n ∷ int w ∷ []) ds h =
   ok (bool (leb 1 w && cell_set h c (w - 1)))
 isdefined_p vs ds h = nt.isdefined_of (Defs.decls ds) vs
 
+-- Each element converted to the type at handle `t` as a typed global's value is, `x isa T ? x : convert(T, x)`
+-- (#2061, `convert_h`), in order: the first that throws, throws.
+abbrev pub stored_all : ℕ → List Value → Defs → Result (List Value) Exception × Defs
+stored_all t [] ds = (Ok [], ds)
+stored_all t (x ∷ xs) ds = elim (convert_h t x ds).0 [
+  | ok y ↦ elim (stored_all t xs (convert_h t x ds).1).0 [
+      | Ok ys ↦ (Ok (y ∷ ys), (stored_all t xs (convert_h t x ds).1).1)
+      | Err e ↦ (Err e, (stored_all t xs (convert_h t x ds).1).1)
+    ]
+  | thrown e ↦ (Err e, (convert_h t x ds).1)
+]
+
+-- `T[xs...]` (#2061), rc2's `getindex(::Type{T}, vals...)`: `Vector{T}` and `Memory{T}` (`Arrays.literal_types`),
+-- each element stored as `setindex!` stores it (`stored_all`), then the new vector (`Arrays.push_vector`).
+abbrev pub literal_p : Value → List Value → Defs → List Cell → Outcome × (Defs × List Cell)
+literal_p x xs ds h = elim (ar.literal_types x ds).0 [
+  | Ok ty ↦ elim (stored_all ty.0 xs (ar.literal_types x ds).1).0 [
+      | Ok es ↦ ((ar.push_vector ty es h).0, ((stored_all ty.0 xs (ar.literal_types x ds).1).1, (ar.push_vector ty es h).1))
+      | Err e ↦ (thrown e, ((stored_all ty.0 xs (ar.literal_types x ds).1).1, h))
+    ]
+  | Err e ↦ (thrown e, ((ar.literal_types x ds).1, h))
+]
+
+-- A typed literal's arguments: the type, then the elements.
+abbrev pub literal_vs : List Value → Defs → List Cell → Outcome × (Defs × List Cell)
+literal_vs [] ds h = (thrown unsupported, (ds, h))
+literal_vs (x ∷ xs) ds h = literal_p x xs ds h
+
 -- A process operation `n` on `vs`, with the definitions `ds` and the heap `h`: its outcome, and the
 -- definitions and the heap after.
 abbrev pub call_process : List ℕ → List Value → Defs → List Cell → Outcome × (Defs × List Cell)
-call_process n vs ds h =
+call_process n vs ds h = cond (ar.array_call (Defs.decls ds) (b.op_of n) vs)
+  (cond (ar.typed_literal (b.op_of n) vs) (literal_vs vs ds h) (ar.call n vs (Defs.decls ds) h, (ds, h))) (
   cond (ops.is_getfield (b.op_of n)) (getfield_p n vs ds h, (ds, h))
     (cond (ops.is_setfield (b.op_of n)) (setfield_p vs ds h)
       (cond (ops.is_throw (b.op_of n)) (throw_p vs ds, (ds, h))
         (cond (ops.is_isdefined (b.op_of n)) (isdefined_p vs ds h, (ds, h))
-          ((call_defs n vs ds).0, ((call_defs n vs ds).1, h)))))
+          ((call_defs n vs ds).0, ((call_defs n vs ds).1, h))))))
 
 -- ---- Printing mutable instances (#740, mutable structs layer 2c)
 
@@ -894,10 +925,11 @@ fn_views ds (v ∷ vs) = elim (fn_view ds v) [
 ]
 
 -- `print`'s and `println`'s arguments as they print them: when one holds a mutable instance,
--- materialized from the heap (none: not supported), then each by `fn_view`.
+-- materialized from the heap (none: not supported), then each by `fn_view`; none when they hold a vector
+-- or a memory (#2061), which would print as a struct.
 abbrev pub print_args : List Decl → List Cell → List Value → Option (List Value)
 print_args ds h vs = elim (cond (b.refs_in vs) (materialize_all print_fuel h [] vs) (some vs)) [
-  | some ws ↦ fn_views ds ws
+  | some ws ↦ cond (ar.containers_in ds ws) none (fn_views ds ws)
   | none ↦ none
 ]
 
@@ -923,8 +955,14 @@ print_view (q ∷ qs) o ws = cond (nt.printing o ws) (map (sn.seen (q ∷ qs)) w
 -- operation, or the guard's refusal, before the builtin, #2044), with what it prints (`NamedTuples.printed`) written by `pr`. A print's
 -- arguments are first as Main sees them, by the pairs `sw` reads (`print_view`, #2844). `run_builtin` (a process, `Process.module_assign` setting the global) and `eval`'s
 -- `named_call` (the tree evaluator's state, where Main sees nothing by name) are its instances.
+-- Whether the builtin named `n` on `vs` runs on the definitions and the heap: a process operation, or a
+-- vector's (#2061, `Arrays.array_call`): a typed literal, or a call on a value holding a vector that
+-- would read it.
+abbrev pub proc_call : List Decl → List ℕ → List Value → Bool
+proc_call ds n vs = b.proc_op (b.op_of n) || ar.array_call ds (b.op_of n) vs
+
 abbrev pub run_builtin_at : {S : Type 0} → Lens S (Defs × List Cell) → (S → List Global) → (S → List UserModule) → (S → List Global) → (S → sn.Pairs) → (ℕ → List ℕ → Value → S → S) → (Bool × List ℕ × ℕ × Value → S → Outcome × S) → (List ℕ → S → S) → List ℕ → List Value → S → Outcome × S
-run_builtin_at dh gl gu gb sw wr ts pr n vs s = cond (b.proc_op (b.op_of n))
+run_builtin_at dh gl gu gb sw wr ts pr n vs s = cond (proc_call (magnify dh (λ q. Defs.decls q.0) s) n vs)
   (cond (md.is_module_call (b.op_of n) vs)
     (elim (md.typed_target (b.op_of n) vs (gl s)) [
       | some a ↦ ts a s

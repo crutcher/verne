@@ -1,4 +1,4 @@
-# `Any[]`, an empty `Vector{Any}`: no arrays yet (#2057). It was the type itself.
-# Lifted by: #2061
+# `Any[]`, an empty `Vector{Any}`: `Vector{Any}` isn't a declared instance yet (#2060).
+# Lifted by: #2060
 x = Any[]
 println(length(x))
