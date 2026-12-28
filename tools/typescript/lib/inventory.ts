@@ -577,7 +577,7 @@ const pyStr = (x: unknown) => (x === undefined || x === null ? "None" : String(x
 const uniqueSorted = (xs: string[]) => [...new Set(xs)].sort(byCodePoint);
 
 /**
- * The per-file export the trajectory console's coverage map reads (`trajectory.py --coverage`, #2541):
+ * The per-file export the trajectory console's coverage map reads (`src/trajectory.ts --coverage`, #2541):
  * each file's root, group (`packageOf`), statements and statements that lower, and every gap that stops
  * its statements, as an index into `gaps` and the statements it stops there, most first; with what was
  * measured, by which Verne and Julia, and when. A gap is [name, issue], or [name, issue, refusal code]
