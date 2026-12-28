@@ -1,6 +1,5 @@
 # An explicit parameter converts the constructor argument to the field type.
-# Also needs parametric struct lowering (#1702) and constructors.
-# Lifted by: #1236
+# The inner default constructor (#1703) converts it.
 struct Box{T}
     value::T
 end

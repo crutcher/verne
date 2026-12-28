@@ -1,6 +1,5 @@
 # The default constructor infers the parameter from the field.
-# Also needs parametric struct lowering (#1702) and constructors.
-# Lifted by: #1236
+# The outer default constructor (#1703) gives it.
 struct Box{T}
     value::T
 end
