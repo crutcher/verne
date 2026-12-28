@@ -6,6 +6,8 @@ What `lower` claims, and how each claim stands (#369; the format is `tools/types
 |---|---|---|---|
 | `lower.resolve` | `resolve` is `specs.resolve`, Julia's scope rules | proved: `resolve` | |
 | `lower.label-block` | `label_args` identifies a block containing a named jump under `@label` by its bare or Base-qualified name. Desugaring leaves the call unopened (#3068). | proved: `macrocall_of` | |
+| `lower.generated-parameter` | `unused_name` tags the position of an unnamed argument with byte 255 (#3357). | proved: `unused_name` | |
+| `lower.generated-pattern` | `destruct_name` uses the same tag for a destructured argument (#3357). | proved: `destruct_name` | |
 | `lower.lower` | `lower` is `specs.lower` | proved: `lower` | `lower.resolve` |
 | `lower.args-renumber` | an operand that is an argument before renumbering (`l_arg`: not a global of `Main`) is one after it (`ir`'s `is_arg`), a list of them likewise (#1925) | proved: `all_args-is_arg` | |
 | `lower.definition-args` | `define_method`'s types and `declare_struct`'s field types are arguments (#1925): a `Main` name, a curly's head and parameters included, read by a statement of its own first, as 1.14 reads it (`type_ops`, `main_read`) | proved: `type_ops-args` | `lower.lower`, `lower.args-renumber` |
