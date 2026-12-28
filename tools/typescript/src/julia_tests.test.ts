@@ -38,6 +38,7 @@ import {
   parseFiles,
   parseKnown,
   pruneKnown,
+  parseArgs,
   parsePassing,
   programHash,
   ratchet,
@@ -1089,4 +1090,11 @@ test("standins.tsv names each stand-in by the graph's function, `-` where no pro
     { key: "add", name: "add_int", cls: "primitive", rc1: "Core.Intrinsics" },
   ]);
   expect(text.split("\n")).toEqual(["key\tname\tfunction\tmethods\tblockers\tchain", "thisind\tthisind\tBase.thisind\t1\t1\tBase.Fix2", "zz\tzz\t-\t0\t-\t-", ""]);
+});
+
+test("check --all is a flag, so presubmit's replay of every program takes no value (#3223)", () => {
+  const { flags, values, paths } = parseArgs(["--all", "test/int.jl"]);
+  expect(flags.has("--all")).toBe(true);
+  expect(values.size).toBe(0);
+  expect(paths).toEqual(["test/int.jl"]);
 });
