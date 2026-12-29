@@ -1,14 +1,15 @@
 # semantics: one structure specifying a run's semantics, with Verne's own resource limits, set per target
 
 Verne is total, so wherever Julia nests or recurses until its native stack runs out, or loops without
-end, Verne needs a bound. `Limits` holds every such bound (RFC 12, #1248): the parser's depth, a type's
+end, Verne needs a bound. `Limits` holds the main ones ([RFC 12](../../../docs/frontier/rfcs/12-limits-and-profiles.md), #1248; it lists the others): the parser's depth, a type's
 nesting, the call depth, a run's fuel, and the stack the host gives the program. A profile gives their
 values for one target: `cli()` for the `verne` binary, `difftest()` for the differential drivers, and
-`testing()` for the test runners. Its consumers take their bounds from a profile (#1251, #1252).
+`testing()` for the test runners. Its consumers take their bounds from a profile (#1251, #1252), with two exceptions
+(see Pitfalls).
 
 `Semantics` (#1688, in module `profile` and at the crate's root) is one structure specifying runtime semantics: `Limits` as its resource part,
 and the switches a host chooses before a run: the evaluator root (`Root`, recursion or machine, #921),
-RFC 13's tail calls (`Tail`: on or off, and how many dropped calls a frame records), and the platform a run answers as (`Platform`,
+RFC 13's tail calls (`Tail`: on or off, and how many dropped calls a frame records; nothing reads it yet, #1697), and the platform a run answers as (`Platform`,
 ADR 0010: whose binding answers a program's foreign calls; only the reference platform for now). Each profile is a `Semantics` too, with ADR 0008's
 reference profile, `profile::reference()`, pinning the values that must match Julia.
 
@@ -46,4 +47,9 @@ range on its target.
 
 ## Pitfalls
 
-None recorded yet.
+- **Two bounds are `cli`'s, whatever profile the host runs** (#1727): the nesting of types in `lower`, and the call
+  depth of the evaluator's entries without `_under`.
+- **Changing `stack_bytes` doesn't change the stack.** Its size is written out as `1 << 30` where the threads start: in
+  the `verne` binary, twice in `cli`, and in `lower`'s driver. `fits` speaks about the field.
+- **`fits` rests on two measured sizes,** 512 bytes for a parser level and 4,096 for a call, not on a proof about native
+  frames (#1254).
