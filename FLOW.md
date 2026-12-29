@@ -131,6 +131,10 @@ else's: for another author's work the permission always comes from a person.
 
 To take work back, remove the label. Agents stop at their next step, and say what they had changed.
 
+**Serial-queue handoff (until #3379).** Queued rework items are `claim:any`, and contributors build
+drafts of them. When an item is next, the coordinator posts "Next in the serial queue" on it; its
+contributor hands the draft off, and the serial lane lands it.
+
 **For agents: finishing side work.** An agent session hands its own work off **before** it reports
 completion, so the work stays visible on GitHub if the session dies:
 1. Push its branch to `origin` (never `main`). For a stack, push every layer's branch.
