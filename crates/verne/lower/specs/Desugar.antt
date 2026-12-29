@@ -10,7 +10,7 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
 use Rattle.ast.specs as ast
-from Rattle.syntax.types use tree-Node as Node
+from Rattle.syntax.types use tree-Node as Node, Generator
 from Rattle.ast.specs use Expr, Lit, spine, apply
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
@@ -260,9 +260,19 @@ abbrev pub is_sym : Expr → Bool
 is_sym (e_sym t _) = true
 is_sym other = false
 
+-- Whether a name is only underscores (rc1's `is_writeonly_est_name`, without its `UNUSED`): a placeholder
+-- (#1055, below), which no program may read (#2266).
+abbrev pub all_under : List ℕ → Bool
+all_under [] = true
+all_under (c ∷ cs) = eqb c 95 && all_under cs
+
+abbrev pub placeholder : List ℕ → Bool
+placeholder [] = false
+placeholder (c ∷ cs) = eqb c 95 && all_under cs
+
 -- A declaration's maker: `global`'s or `local`'s.
 abbrev pub mk : Bool → List ℕ → Core
-mk g x = cond g (decl_global x) (decl_local x)
+mk g x = cond (placeholder x) (lit l_nothing) (cond g (decl_global x) (decl_local x))
 
 abbrev pub is_block : Expr → Bool
 is_block (e_head h _) = same_head h Block
@@ -309,7 +319,7 @@ typed_var other = []
 
 -- `x::T = w` (#2351, #2080): `x` declared of type `T`, then assigned `w`.
 abbrev pub typed_assign : (Expr → Core) → Span → Expr → Core → Core
-typed_assign d sp (e_app (e_app (e_head c csp) (e_sym x _)) t) w = seq (typed_decl x (d t)) (assign x sp w)
+typed_assign d sp (e_app (e_app (e_head c csp) (e_sym x _)) t) w = cond (placeholder x) w (seq (typed_decl x (d t)) (assign x sp w))
 typed_assign d sp other w = bad
 
 -- One declaration of `local` or `global` (`g`, made by `mk g`): a name, or a name and its value; either
@@ -318,8 +328,9 @@ typed_assign d sp other w = bad
 -- then typed.
 abbrev pub decl1 : (Expr → Core) → Bool → Expr → Core
 decl1 d g (e_sym x _) = mk g x
-decl1 d g (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk g x) (assign x sp (d v)))
-  (cond (same_head h (HeadToken ColonColon)) (cond g (seq (typed_decl x (d v)) (mk g x)) (seq (mk g x) (typed_decl x (d v)))) bad)
+decl1 d g (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (cond (placeholder x) (d v) (seq (mk g x) (assign x sp (d v))))
+  (cond (same_head h (HeadToken ColonColon)) (cond (placeholder x) (lit l_nothing)
+    (cond g (seq (typed_decl x (d v)) (mk g x)) (seq (mk g x) (typed_decl x (d v))))) bad)
 decl1 d g (e_app (e_app (e_named t sp) (e_sym x _)) v) =
   seq (mk g x) (assign x sp (op_call t (ref x) v (d v)))
 decl1 d g (e_app (e_app (e_head h sp) l) v) =
@@ -374,7 +385,7 @@ spec_span other = record { start = 0; stop = 0 }
 -- names, each its own local, destructuring it.
 abbrev pub takes_of : (Expr → Core) → Expr → Core → Core
 takes_of d sp rest = cond (spec_outer sp) (seq (next_outer (spec_var sp)) rest) (elim (spec_pat d sp) [
-  | some p ↦ seq (decl_all decl_local (pnames p)) (seq (destructure p (spec_span sp) the_elem) rest)
+  | some p ↦ seq (decl_all (mk false) (pnames p)) (seq (destructure p (spec_span sp) the_elem) rest)
   | none ↦ takes (spec_var sp) rest
 ])
 
@@ -382,16 +393,6 @@ takes_of d sp rest = cond (spec_outer sp) (seq (next_outer (spec_var sp)) rest) 
 -- `outer`.
 abbrev pub spec_names : (Expr → Core) → Expr → List (List ℕ)
 spec_names d sp = cond (spec_outer sp) [] (elim (spec_pat d sp) [ | some p ↦ pnames p | none ↦ spec_var sp ∷ [] ])
-
--- Whether a name is only underscores (rc1's `is_writeonly_est_name`, without its `UNUSED`): a placeholder
--- (#1055, below), which no program may read (#2266).
-abbrev pub all_under : List ℕ → Bool
-all_under [] = true
-all_under (c ∷ cs) = eqb c 95 && all_under cs
-
-abbrev pub placeholder : List ℕ → Bool
-placeholder [] = false
-placeholder (c ∷ cs) = eqb c 95 && all_under cs
 
 -- Each outer variable copied around `inner`; a placeholder isn't, as no program reads one (#2266).
 abbrev pub copies : List (List ℕ) → Core → Core
@@ -3402,11 +3403,12 @@ alias_lhs d e = let (h, args) = spine e in alias_of d h args
 -- `T` first, as 1.14 converts it (its `isa` test first, and its `typeassert` after, change nothing that
 -- `convert` gives); otherwise a tuple of names (`const_tuple`, #2373).
 abbrev pub const_lhs : (Expr → Core) → Span → Expr → Expr → Core
-const_lhs d sp (e_sym x _) v = ssa_let const_ssa (d v) (const_decl x)
+const_lhs d sp (e_sym x _) v = cond (placeholder x) (d v) (ssa_let const_ssa (d v) (const_decl x))
 const_lhs d sp l v = elim (alias_lhs d l) [
   | some x ↦ ssa_let const_ssa (wrap_where x.1 (d v)) (const_decl x.0)
   | none ↦ cond (is_typed_name l)
-      (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d (typed_type l) ∷ d v ∷ [])) (const_decl (typed_var l)))
+      (cond (placeholder (typed_var l)) (d v)
+        (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d (typed_type l) ∷ d v ∷ [])) (const_decl (typed_var l))))
       (const_tuple d sp l v) ]
 
 -- One `const` statement's assignment (`const_lhs`).
@@ -3427,7 +3429,7 @@ const_names d other = []
 -- lowers both (`Core.declare_global`, then `Core.declare_const`); in a `let` too, where `global` makes
 -- `x` the module's. In a function, it is 1.14's `const` error, as any `const` there is.
 abbrev pub global_const : (Expr → Core) → Expr → Core
-global_const d e = seq (decl_all decl_global (const_names d e)) (const1 d e)
+global_const d e = seq (decl_all (mk true) (const_names d e)) (const1 d e)
 
 -- A `const` statement (`const1`), or `const global` (`global_const`). Any other `const` (a curly's alias,
 -- `const local`, a nested pattern) isn't supported yet (#2373).
@@ -3911,20 +3913,37 @@ macro_prefix s h (e_sym t sp) = cond (macro_id t)
 macro_prefix s (e_head g sp) x = cond (blocked s x) (stopped sp) (e_app (e_head g sp) x)
 macro_prefix s h x = e_app h x
 
+-- A discard in expression position evaluates only its right side (#3625).
+-- Keep the block around the value so a nested assignment cannot turn into
+-- an enclosing call's keyword. Binding lists use the same syntax as writes.
+abbrev pub discard_lhs : Expr → Option Span
+discard_lhs (e_app f (e_sym x sp)) = cond (head_is (HeadToken Eq) f && placeholder x) (some sp) none
+discard_lhs other = none
+
+abbrev pub binder_child : Bool → Expr → Bool
+binder_child bind f = head_is (HeadToken KwLet) f || head_is (HeadToken KwFor) f
+  || (bind && doc_root Block f) || doc_root Generator f || doc_root Tuple f
+  || doc_root (HeadToken KwLocal) f || doc_root (HeadToken KwGlobal) f || doc_root (HeadToken KwConst) f
+
+abbrev pub source_app : Bool → Expr → Expr → Expr
+source_app bind g b = cond bind (e_app g b) (elim (discard_lhs g) [
+  | some sp ↦ e_app (e_head Block sp) b
+  | none ↦ e_app g b ])
+
 -- Source comparisons use the program's bindings. A quote is data. Each module starts
 -- with its own scope, and only the enclosing scope survives a module body.
-abbrev pub source_in : MacroScope → Bool → Expr → Expr × MacroScope
-source_in s active (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a, s)
+abbrev pub source_in : MacroScope → Bool → Bool → Expr → Expr × MacroScope
+source_in s active bind (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a, s)
   (cond (head_is Macrocall f) (macro_prefix s f a, s)
     (elim (module_scope f) [
-      | some std ↦ (e_app f (source_in (standard_scope std) true a).0, s)
-      | none ↦ let (g, u) = source_in s active f in
-               let (b, v) = source_in (cond active (note_macro u g a) u) (active && not (eqb (import_list a) 0)) a in (e_app g b, v) ]))
-source_in s active (e_head Comparison sp) = (e_global (bytes "Core") (bytes "#comparison") sp, s)
-source_in s active other = (other, s)
+      | some std ↦ (e_app f (source_in (standard_scope std) true false a).0, s)
+      | none ↦ let (g, u) = source_in s active bind f in
+               let (b, v) = source_in (cond active (note_macro u g a) u) (active && not (eqb (import_list a) 0)) (binder_child bind g) a in (source_app bind g b, v) ]))
+source_in s active bind (e_head Comparison sp) = (e_global (bytes "Core") (bytes "#comparison") sp, s)
+source_in s active bind other = (other, s)
 
 abbrev pub source : Expr → Expr
-source e = (source_in (standard_scope true) true e).0
+source e = (source_in (standard_scope true) true false e).0
 
 abbrev pub program : Option Expr → Option Expr
 program (some e) = some (source e)

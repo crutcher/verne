@@ -986,6 +986,11 @@ decision, if it is kept, or else to the gaps, with its issue.
   two agree. `labelled_break_value.jl` agrees with Julia 1.14, and the random statements
   (`testing::statement`) that `reval_agrees_with_lowered_code` and `LowersWellFormed` check draw all five
   jumps.
+- **Writes to names of only underscores** (#3625). A source assignment to `_` or `__`
+  keeps the right side as a single expression. This preserves its value and effects
+  without creating a global binding or advancing the world. A discarded field of
+  a destructuring assignment is an empty pattern, so iteration still consumes the
+  field. Imports and loop headers keep their names.
 - **Names of only underscores read** (#2266): `_`, `__` and the like are write-only. Validation
   (`valid_first`, in tree order with `&x`, before desugaring's errors) reports any `ref` of one, and `break
   __`'s label, as rc1's "all-underscore identifiers are write-only and their values cannot be used in
