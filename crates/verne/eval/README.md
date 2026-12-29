@@ -211,7 +211,7 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 
 ## Exported lemmas (`lemmas/Telling.antt`, `lemmas/Hearing.antt`, #3370)
 
-The recursion tells each step's events to the environment binding (`told_m`): `Rattle.eval.specs.Lemmas.Telling` and `Rattle.eval.specs.Lemmas.Hearing`.
+Both drivers tell each step's events to the environment binding (`told_m`; the machine's, `move_told`): `Rattle.eval.specs.Lemmas.Telling` and `Rattle.eval.specs.Lemmas.Hearing`.
 
 | Name | Says |
 |---|---|
@@ -219,6 +219,10 @@ The recursion tells each step's events to the environment binding (`told_m`): `R
 | `Went`, `went-start`, `went-next`, `went-on`, `went-end` | A run part-way through: the whole run is the events told so far before what the rest gives (`run_traced_to`'s loop invariant), from the start, through each step, to the end. |
 | `tell-on` | One event told in `tell_trace`'s loop: the first failed write is kept, and the rest told ends as all of them would. |
 | `Hears`, `run-hears`, `RootHears`, `under-hears`, `in_under-hears` | A binding that writes every event (`writes_all g`) only hears the run: the run through it and `fa` is the run through `calls fa`, and the binding heard the whole trace. Why the roots that hear keep their contracts. |
+| `move-hushed`, `turn-hushed`, `turn_told`, `serve-told` | The machine's drivers (#3370): from a quiet state, a move through the pair of bindings with its end `hushed` (its events taken out) is the drivers' `move_told`, its step's events told as the step ends; a turn is that or a request record served, the environment binding's state kept. |
+| `turned-going`, `turned-stopped`, `s_run_with-start`, `s_trace_with-start` | `s_run_to`'s loop: the whole run is the events told so far (`Went`) before the run from the hushed state, from the start to the stop; the trace at the stop doesn't see them. |
+| `THears`, `turn-hears`, `s_run_with-hears`, `s_trace_with-hears`, `s_under-hears`, `s_in_under-hears` | The machine's `Hears`: through a binding that writes every event, a turn and a run are the ones through `calls fa`, the binding having heard their events. Why `s_run` and the machine's `_with` roots keep their contracts. |
+| `turn-heard`, `s_listen_with-heard`, `s_listen_with-heard-stopped`, `heard-some`, `heard-none` | `s_listen_with`'s loop through the collecting binding: a turn from the events collected before a quiet state is the turn through `calls fa` with them in front, so the walk pauses where the old one did. |
 
 ## Exported lemmas (`lemmas/Store.antt`, #2868)
 
