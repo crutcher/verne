@@ -76,6 +76,12 @@ module, as every stdlib package's `src/PKG.jl` starts, is opened by `run` as the
 call that evaluates them. Not yet: what Julia can't document (`"…" 1`, its error); it stays the macro
 call, which no evaluator runs.
 
+Before a file macro becomes a literal or an annotation gets stripped, `macros::prepare`
+checks the top-level imports in that source tree (#3030). Each module starts afresh. A bare module can
+name `Base` after `import Base`, but needs `using Base` or an explicit import for a bare macro.
+An alias for another known shortcut uses that shortcut. An unknown origin stops expansion
+with R102. Only imports that the statement runner can install count. This pass skips quotes. It does not follow includes or expand user macros.
+
 Base's annotation macros (#2077, `annot_of`) add no form either. They only hint to the compiler, so
 desugaring drops them:
 - `@inline` and `@noinline` keep the expression they annotate (a definition, any other expression, or

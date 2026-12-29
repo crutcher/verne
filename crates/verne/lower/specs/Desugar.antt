@@ -15,13 +15,13 @@ from Rattle.ast.specs use Expr, Lit, spine, apply
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
-from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Toplevel, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
 from Rattle.syntax.types use Comparison, Macrocall, StringLit
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use Dollar, KwIf, BarBar, AmpAmp
+from Rattle.lexer.types use Dollar, KwIf, BarBar, AmpAmp, Colon, KwAs, KwImport, KwUsing
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
 from Rattle.lexer.types use KwReturn, KwBreak, KwContinue, KwTry, KwCatch, KwFinally
 from Rattle.syntax.specs.Classes use same_head
@@ -3523,13 +3523,81 @@ abbrev pub field_update : List ℕ → List ℕ → List ℕ → Expr → Core �
 field_update t a x r v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
   ∷ op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v ∷ [])
 
--- The M4 tree evaluator takes a Comparison to mean calls of fixed builtins. Source code instead
--- looks up every operator. Distinguish these at entry, before lowering, with a private head that
--- no spelling of a Julia variable can produce. A quoted tree is data.
+-- The bindings needed by source shortcuts, in statement order (#3030). An explicit binding
+-- records the original Base name, or an empty name when that origin is unknown.
+pub record MacroScope : Type 0 where
+  pub has_base : Bool
+  pub uses_base : Bool
+  pub renamed : List (List ℕ × List ℕ)
+
+abbrev pub standard_scope : Bool → MacroScope
+standard_scope std = record { has_base = std; uses_base = std; renamed = [] }
+
+abbrev pub module_scope : Expr → Option Bool
+module_scope (e_app (e_app h (e_lit (lit_bool b) sp)) nm) = cond (head_is (HeadToken KwModule) h) (some b) none
+module_scope other = none
+
+abbrev pub base_import : Expr → Bool
+base_import (e_app h (e_sym x sp)) = head_is (HeadToken Dot) h && same x (bytes "Base")
+base_import other = false
+
+-- Which list this item belongs to. The path before a colon is not itself an import.
+abbrev pub import_list : Expr → ℕ
+import_list (e_app f a) = cond (head_is (HeadToken Colon) f) (cond (base_import a) 3 4) (import_list f)
+import_list f = cond (head_is Toplevel f) 5 (cond (head_is (HeadToken KwUsing) f) 1 (cond (head_is (HeadToken KwImport) f) 2 0))
+
+abbrev pub macro_item : Expr → Option (Bool × List ℕ × List ℕ)
+macro_item (e_app (e_app h (e_app p (e_sym t ts))) (e_sym x xs)) =
+  cond (head_is (HeadToken KwAs) h) (some (base_import p, t, x)) none
+macro_item (e_app f (e_sym x sp)) = cond (head_is (HeadToken Dot) f || base_import f) (some (base_import f, x, x)) none
+macro_item other = none
+
+abbrev pub shortcut : List ℕ → Bool
+shortcut x = exported_name x || same x (bytes "@ccall") || not (eqb (atomic_kind x) 0)
+  || same x (bytes "@__FILE__") || same x (bytes "@__DIR__") || same x (bytes "@__LINE__")
+
+abbrev pub bind_macro : MacroScope → ℕ → Bool → List ℕ → List ℕ → MacroScope
+bind_macro s k direct t x = cond (eqb k 0 || eqb k 5) s
+  (cond (same x (bytes "Base"))
+    (record { has_base = same t x; uses_base = s.uses_base || (eqb k 1 && same t x); renamed = s.renamed })
+    (cond (shortcut x)
+      (let origin = cond ((direct || eqb k 3) && shortcut t) t [] in
+       record { has_base = s.has_base; uses_base = s.uses_base; renamed = s.renamed ++ ((x, origin) ∷ []) }) s))
+
+abbrev pub note_macro : MacroScope → Expr → Expr → MacroScope
+note_macro s f a = elim (macro_item a) [ | none ↦ s | some item ↦ bind_macro s (import_list f) item.0 item.1 item.2 ]
+
+abbrev pub macro_binding : List (List ℕ × List ℕ) → List ℕ → Bool → List ℕ
+macro_binding [] x std = cond std x []
+macro_binding ((y, t) ∷ rest) x std = cond (same x y) t (macro_binding rest x std)
+
+-- Stop before the file macros are substituted. Keep the whole call opaque when desugaring.
+abbrev pub stopped : Span → Expr
+stopped sp = e_global (bytes "Core") (bytes "#unexpanded") sp
+
+abbrev pub macro_prefix : MacroScope → Expr → Expr → Expr
+macro_prefix s h (e_sym t sp) = cond (shortcut t)
+  (let m = macro_binding (reverse s.renamed) t s.uses_base in
+   cond (eqb (length m) 0) (stopped sp) (e_app h (e_sym m sp))) (e_app h (e_sym t sp))
+macro_prefix s (e_head g sp) x = elim (macro_name_of x) [
+  | some t ↦ cond (not s.has_base && shortcut t) (stopped sp) (e_app (e_head g sp) x)
+  | none ↦ e_app (e_head g sp) x ]
+macro_prefix s h x = e_app h x
+
+-- Source comparisons use the program's bindings. A quote is data. Each module starts
+-- with its own scope, and only the enclosing scope survives a module body.
+abbrev pub source_in : MacroScope → Bool → Expr → Expr × MacroScope
+source_in s active (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a, s)
+  (cond (head_is Macrocall f) (macro_prefix s f a, s)
+    (elim (module_scope f) [
+      | some std ↦ (e_app f (source_in (standard_scope std) true a).0, s)
+      | none ↦ let (g, u) = source_in s active f in
+               let (b, v) = source_in (cond active (note_macro u g a) u) (active && not (eqb (import_list a) 0)) a in (e_app g b, v) ]))
+source_in s active (e_head Comparison sp) = (e_global (bytes "Core") (bytes "#comparison") sp, s)
+source_in s active other = (other, s)
+
 abbrev pub source : Expr → Expr
-source (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a) (e_app (source f) (source a))
-source (e_head Comparison sp) = e_global (bytes "Core") (bytes "#comparison") sp
-source other = other
+source e = (source_in (standard_scope true) true e).0
 
 abbrev pub program : Option Expr → Option Expr
 program (some e) = some (source e)
@@ -3637,7 +3705,8 @@ shape d e_kw (e_sym k _ ∷ rest) = capply kw (quoted k ∷ map d rest)
 shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (op_call t (ref x) r (d r))
 shape d (e_named t sp) (l ∷ r ∷ []) = cond (doc_root Ref l) (upd_of d t (spine l).1 r)
   (elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ])
-shape d (e_global m t _) args = cond (same m (bytes "Core") && same t (bytes "#comparison")) (comparison d args) bad
+shape d (e_global m t _) args = cond (same m (bytes "Core") && same t (bytes "#comparison")) (comparison d args)
+  (cond (same m (bytes "Core") && same t (bytes "#unexpanded")) unexpanded bad)
 shape d other args = bad
 
 -- A power by a negative literal, `x^-1` (also `^(x, -1)` and `x^(-1)`), as Julia expands it here (#940):
