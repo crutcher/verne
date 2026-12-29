@@ -44,7 +44,8 @@ So a unit, a block and a file differ:
 
 - **A unit of work,** once handed back, ends the saved world. The next starts in the newest.
 - **A block** is one unit. All its macros run before its first line does, so even a macro at its end acts before the
-  first `println`.
+  first `println`. The exception is a `toplevel` that one of them returns: its parts are expanded one by one, when the
+  block reaches them.
 - **A file** is parsed whole, and then each of its top-level expressions is an evaluation of its own.
 
 The code that comes out runs in the newest world. That is why the second number is always `2`.
@@ -118,7 +119,8 @@ and how `Base` itself starts.
    says. It is simpler too. The case goes into `variants/` with #1448. If Julia declares its behaviour intended, we
    follow it.
 2. **Within one statement all macros share one world,** as in 1.14, also those in the code that a macro returns, because
-   the lowerer is written so and nothing speaks against it. We'd change it if Julia went back to the rule of 1.13.
+   the lowerer is written so and nothing speaks against it. Only the parts of a returned `toplevel` are statements of
+   their own, by decision 1. We'd change it if Julia went back to the rule of 1.13.
 3. **The step after `include` belongs to the spelling,** as in Julia. Three releases and both lowerers do it, and the
    source calls it a special case, so it isn't a proven bug. If Julia changes it, so do we.
 4. **What is read belongs to the value that is called.** The shortcut for `include("path")` is right only while the
