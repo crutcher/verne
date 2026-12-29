@@ -28,7 +28,7 @@ function direct(r:Row, name:string):Finding {
   if (!gap) gap = "define "+read(r.file).split("\n")[Number(line)-1]?.split(" = ")[0];
   return {out:p.out,stop:(code?code+" ":"")+"L"+line+" "+gap};
 }
-function bytes(s:string) {
+export function bytes(s:string) {
   if (!/^(?:\d+ ∷ )*\[\]$/.test(s)) throw Error("Unknown AnTT list "+s.slice(0,90));
   const ns = (s.match(/\d+/g)??[]).map(Number);
   if (ns.some(x=>x>255)) throw Error("Expected bytes");
@@ -87,7 +87,7 @@ for (let n=2;n<=31;n++) {
   for (let k=1;k<n;k++) for (const a of sums[k]) for (const b of sums[n-k]) s.add(a+b);
 }
 const totals = [...sums[31]].sort((a,b)=>a-b).map(String);
-function grade(r:Row,p:Finding):string {
+export function grade(r:Row,p:Finding):string {
   if (p.stop) return p.unknown?"?":"stop";
   if (r.verdict!=="free") return p.out===r.answer+"\n"?"":"!";
   const output = p.out.slice(0,-1);
@@ -105,6 +105,7 @@ function cell(r:Row,p:Finding) {
   if (p.stop) return (g==="?"?"? ":"stop ")+p.stop+(p.out?", stdout "+JSON.stringify(p.out):"");
   return (g?g+" ":"")+print(p.out.endsWith("\n")?p.out.slice(0,-1):p.out+" [no LF]");
 }
+if (import.meta.main) {
 const names = ["rc2","rc1","recursion","machine","image","text"];
 const data = (await rows()).map(r=>{
   const results = [...names.slice(0,4).map(n=>direct(r,n)),image(r),source(r)];
@@ -143,3 +144,4 @@ for (const [i,n] of names.entries()) {
 }
 console.log(lines.join("\n"));
 if (data.some(x=>x.grades.includes("?"))) process.exitCode=1;
+}

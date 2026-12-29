@@ -10,7 +10,7 @@ const mounts = {std:lib,native:join(lib,"native"),text:join(lib,"native-text"),
   RattleIeee:join(logic,"ieee"),RattleIntegers:join(logic,"integers")};
 const julia = join(work,"julia");
 mkdirSync(julia,{recursive:true});
-if (!existsSync(join(julia,"src"))) cpSync(join(definition,"src"),join(julia,"src"),{recursive:true});
+cpSync(join(definition,"src"),join(julia,"src"),{recursive:true});
 const extensions = {"native-extensions":["nat","char","string"]};
 save(join(julia,"antt-project.json"),{name:"julia",mounts,...extensions});
 const host = read(join(definition,"tools/running.py")).match(/RUNNER = '''([\s\S]+?)-- ---- Is it what/)?.[1];

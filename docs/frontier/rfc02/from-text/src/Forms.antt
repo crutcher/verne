@@ -1,0 +1,408 @@
+-- Surface forms on the source route. Keep Desugar.shape for all existing
+-- cases. Recursive calls pass through this module even inside a method.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, none, some
+from std.Bool use Bool, cond, false, true, not, ◌||◌, ◌&&◌
+from text.TextBytes use bytes
+from own.Handlers use method_body, attempt
+from own.Captures use Lambda, convert
+use Rattle.ast.specs as A
+from Rattle.syntax.types use Call, Ref, Tuple, Curly, Macrocall, Vect, Splat, Parameters, Token as TokenHead, Block
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.types use Eq, KwFunction, ColonColon, KwGlobal, KwWhile, KwBreak, KwWhere, Subtype, Dot, KwTry
+from julia.Lists use same, join
+use Rattle.lower.specs.Desugar as D
+from Rattle.lower.specs.Scopes use resolve, State
+from Rattle.lower.specs.Closures use named
+from Rattle.lower.specs.Lower use lower_at, defs_at
+from Rattle.lower.specs.Run use bodies_code
+from Rattle.ir.specs.Linear use renumber
+from Rattle.ir.specs use CodeInfo
+from Rattle.eval.specs.Process use Gen
+from julia.State use Text
+
+-- JuliaLowering desugaring.jl 75–80, 1100–1111, 4528–4530.
+-- A plain vector is a call to Base.vect with the elements in source order.
+-- A splat needs a different call. Reject misplaced assignment and parameters.
+abbrev barred : A.Expr → Bool
+barred A.kw = true
+barred (A.head h _) = same_head h Parameters || same_head h Splat || same_head h (TokenHead Eq)
+barred _ = false
+
+abbrev special : List A.Expr → Bool
+special [] = false
+special (e ∷ es) = barred (A.spine e).0 || special es
+-- A tuple pattern is an assignment at entry to the full method. In
+-- particular its names do not bind in a wrapper's default expressions.
+-- The position gives each private slot a distinct name.
+abbrev parameter : (A.Expr → D.Core) → A.Expr → D.Core → A.Expr × D.Core
+parameter d e body = elim (A.spine e).0 [
+    A.head Tuple sp ↦
+      let p = d e in
+      let x = 0 ∷ D.unused_name sp in
+      (A.sym x sp, cond (D.pat p)
+        (D.seq (D.decl_all D.decl_local (D.pnames p)) (D.seq (D.destructure p sp (D.ref x)) body)) D.bad)
+  | _ ↦ (e, body) ]
+
+-- An explicit Vararg{T} and a trailing ::T... have the same meaning.
+-- Leave counted or open forms to the unsupported path.
+abbrev rest_arg : Bool → A.Expr → A.Expr
+rest_arg va (A.app (A.app (A.head (TokenHead ColonColon) sp) x)
+    (A.app (A.app (A.head Curly c) (A.sym v s)) (A.sym t q))) =
+  let typed = A.app (A.head (TokenHead ColonColon) sp) x in
+  cond (cond va false (same v (bytes "Vararg")))
+    (A.app (A.head Splat sp) (A.app typed (A.sym t q)))
+    (A.app typed (A.app (A.app (A.head Curly c) (A.sym v s)) (A.sym t q)))
+rest_arg va e = e
+
+abbrev formal : Bool → (A.Expr → D.Core) → A.Expr → D.Core → A.Expr × D.Core
+formal va d (A.app (A.app A.kw e) v) body =
+  let r = parameter d e body in (A.app (A.app A.kw r.0) v, r.1)
+formal va d e body = parameter d (rest_arg va e) body
+
+abbrev parameters : Bool → (A.Expr → D.Core) → List A.Expr → D.Core → List A.Expr × D.Core
+parameters va d [] body = ([], body)
+parameters va d (p ∷ ps) body =
+  let tail = parameters va d ps body in
+  let r = formal va d p tail.1 in
+  (r.0 ∷ tail.0, r.1)
+
+-- Reject colliding bindings before replacing a pattern by a private slot.
+abbrev bindings : (A.Expr → D.Core) → A.Expr → List Text
+bindings d (A.app (A.app A.kw e) v) = bindings d e
+bindings d (A.app (A.app (A.head (TokenHead ColonColon) _) e) t) = bindings d e
+bindings d (A.app (A.head Splat _) e) = bindings d e
+bindings d e = cond (D.pat (d e)) (D.pnames (d e)) []
+
+abbrev all_bindings : (A.Expr → D.Core) → List A.Expr → List Text
+all_bindings d [] = []
+all_bindings d (e ∷ es) = join (bindings d e) (all_bindings d es)
+
+-- JuliaLowering validation 565–578 and 740–744. An all-underscore
+-- symbol is write-only. Decline dot-prefixed method names here until
+-- the validator distinguishes the operator alphabet from quoted names.
+abbrev underscores : Text → Bool
+underscores [] = true
+underscores (c ∷ cs) = eqb c 95 && underscores cs
+
+abbrev dotted_name : A.Expr → Bool
+dotted_name (A.sym (c ∷ cs) _) = eqb c 46
+dotted_name other = false
+
+abbrev definition : Bool → (A.Expr → D.Core) → A.Expr → A.Span → A.Expr → A.Expr → D.Core
+definition va d h sp sig b = let (g, args) = A.spine sig in elim g [
+    A.head Call _ ↦ elim args [
+      f ∷ ps ↦ let r = parameters va d ps (method_body d b) in
+        cond (dotted_name f || D.has_dup (all_bindings d ps)) D.bad (D.def_args d (A.Span.start sp) (f ∷ r.0) r.1)
+    | [] ↦ D.bad ]
+  | _ ↦ D.shape d h [ sig, b ] ]
+-- A store evaluates its right side once. Keep it in an SSA temporary,
+-- outside the user's scope. A begin/end index needs the array earlier
+-- and a different translation. Decline those indices for now.
+abbrev special_index : A.Expr → Bool
+special_index (A.sym x _) = same x (bytes "begin") || same x (bytes "end")
+special_index (A.app f x) = special_index f || special_index x
+special_index e = false
+
+abbrev store : (A.Expr → D.Core) → List A.Expr → D.Core → D.Core
+store d (a ∷ i ∷ []) v =
+  cond (special_index i || special [ i ]) D.bad
+    (D.capply (D.head Call) [ D.top_ref (bytes "setindex!"), d a, v, d i ])
+store d other v = D.bad
+
+abbrev integer : ℕ → D.Core
+integer i = D.lit (A.int false (record { value = i; base = 10; digits = 1 }))
+
+abbrev field : D.Core → ℕ → D.Core
+field v i = D.capply (D.head Call) [ D.core_ref (bytes "getfield"), v, integer i ]
+
+abbrev rhs : Text
+rhs = bytes "#store-rhs"
+
+-- Collect all the elements before evaluating the first target. Each
+-- element has its own temporary. Thread the iterator state between reads.
+abbrev unpack_stores : (A.Expr → D.Core) → List A.Expr → ℕ → List D.Core → (D.Core → D.Core) → D.Core
+unpack_stores d [] i state writes = writes (D.ssa_ref rhs)
+unpack_stores d (e ∷ es) i state writes = let (h, args) = A.spine e in elim h [
+    A.head Ref sp ↦
+      let pair = bytes "#pair" in
+      let val = i ∷ bytes "#val" in
+      let step = D.capply (D.head Call)
+        (D.top_ref (bytes "indexed_iterate") ∷ D.ssa_ref rhs ∷ integer i ∷ state) in
+      D.ssa_let pair step
+        (D.ssa_let val (field (D.ssa_ref pair) 1)
+          (unpack_stores d es (suc i) [ field (D.ssa_ref pair) 2 ]
+            (λ rest. writes (D.seq (store d args (D.ssa_ref val)) rest))))
+  | _ ↦ D.bad ]
+
+-- Expand a global type alias into nested UnionAll constructors. Each
+-- TypeVar is local to the rest of the bounds and the right hand side.
+-- Use the Base bindings of the two Core constructors. The IR lowerer
+-- reserves Core.TypeVar calls for type declarations.
+abbrev binders : List (Text × List D.Core) → D.Core → D.Core
+binders [] value = value
+binders ((x, args) ∷ tail) value =
+  D.let_in D.hard x (D.capply (D.head Call) (D.top_ref (bytes "TypeVar") ∷ D.quoted x ∷ args))
+    (D.capply (D.head Call) [ D.top_ref (bytes "UnionAll"), D.ref x, binders tail value ])
+
+abbrev alias_type : (A.Expr → D.Core) → List A.Expr → A.Expr → D.Core
+alias_type d (A.sym name _ ∷ b ∷ bs) v = elim (D.tv_bounds d [] (b ∷ bs)) [
+    some xs ↦ cond (D.has_dup (map (λ x. x.0) xs)) D.bad
+      (D.ssa_let D.const_ssa (binders xs (d v)) (D.const_decl name))
+  | none ↦ D.bad ]
+alias_type d other v = D.bad
+
+abbrev assignment : Bool → (A.Expr → D.Core) → A.Span → A.Expr → A.Expr → D.Core
+assignment va d sp l v =
+  let (g, args) = A.spine l in
+  let h = A.head (TokenHead Eq) sp in
+  elim g [
+    A.head Curly _ ↦ alias_type d args v
+  | A.head Ref _ ↦ D.ssa_let rhs (d v) (D.seq (store d args (D.ssa_ref rhs)) (D.ssa_ref rhs))
+  | A.head Tuple _ ↦ cond (D.pat (d l)) (D.shape d h [ l, v ])
+      (D.ssa_let rhs (d v) (unpack_stores d args 1 [] (λ x. x)))
+  | _ ↦ definition va d h sp l v ]
+
+
+
+-- An indexed update saves both the array and its index. Read the
+-- previous value before the right side. Return the new value even if
+-- setindex! returns something else. Dot updates have different rules.
+abbrev update : (A.Expr → D.Core) → Text → List A.Expr → A.Expr → D.Core
+update d t (a ∷ i ∷ []) v =
+  let arr = bytes "#array" in
+  let idx = bytes "#index" in
+  let old = D.capply (D.head Call) [ D.top_ref (bytes "getindex"), D.ssa_ref arr, D.ssa_ref idx ] in
+  let write = D.capply (D.head Call) [ D.top_ref (bytes "setindex!"), D.ssa_ref arr, D.ssa_ref rhs, D.ssa_ref idx ] in
+  cond (special_index i || special [ i ]) D.bad
+    (D.ssa_let arr (d a) (D.ssa_let idx (d i) (D.ssa_let rhs (D.op_call t old v (d v))
+      (D.seq write (D.ssa_ref rhs)))))
+update d t other v = D.bad
+
+-- A comma tuple of assignments gives a type parameter of quoted names
+-- and a tuple of values. Do not treat bare identifiers as field names.
+abbrev entry : A.Expr → Option (Text × A.Expr)
+entry (A.app (A.app (A.head (TokenHead Eq) _) (A.sym x _)) v) = some (x, v)
+entry (A.app (A.app A.kw (A.sym x _)) v) = some (x, v)
+entry e = none
+
+abbrev pairs : List A.Expr → Option (List Text × List A.Expr)
+pairs [] = some ([], [])
+pairs (e ∷ es) = elim (entry e) [
+    none ↦ none
+  | some (x, v) ↦ elim (pairs es) [
+      some (ns, vs) ↦ some (x ∷ ns, v ∷ vs)
+    | none ↦ none ] ]
+
+abbrev tuple_form : (A.Expr → D.Core) → A.Span → List A.Expr → D.Core
+tuple_form d sp [] = D.shape d (A.head Tuple sp) []
+tuple_form d sp (a ∷ tail) = elim (pairs (a ∷ tail)) [
+    none ↦ cond (special (a ∷ tail)) D.bad (D.shape d (A.head Tuple sp) (a ∷ tail))
+  | some (ns, vs) ↦
+      let names = D.capply (D.head Tuple) (map D.quoted ns) in
+      let ctor = D.capply (D.head Curly) [ D.top_ref (bytes "NamedTuple"), names ] in
+      let f = bytes "#named-tuple" in
+      cond (D.has_dup ns) D.bad (D.ssa_let f ctor
+        (D.capply (D.head Call) [ D.ssa_ref f, D.capply (D.head Tuple) (map d vs) ])) ]
+
+-- The first pass saves a computed callee before the keyword expressions.
+-- Handle a parameters block with explicit names and literal positional
+-- arguments. Other positional arguments would need the full first pass.
+abbrev literals : List A.Expr → Bool
+literals [] = true
+literals (A.lit _ _ ∷ rest) = literals rest
+literals _ = false
+
+abbrev call_form : (A.Expr → D.Core) → A.Span → A.Expr → A.Expr → List A.Expr → D.Core
+call_form d sp f a tail = let (h, args) = A.spine a in elim h [
+    A.head Parameters p ↦
+      let fn = 0 ∷ bytes "callee" in
+      let call = D.top_ref (0 ∷ bytes "keyword") in
+      elim (pairs args) [
+        some (_ ∷ _, vs) ↦ cond (literals tail) (D.ssa_let fn (d f)
+          (D.capply (D.head Call) (call ∷ tuple_form d p args ∷ D.ssa_ref fn ∷ map d tail))) D.bad
+      | _ ↦ D.bad ]
+  | _ ↦ D.shape d (A.head Call sp) (f ∷ a ∷ tail) ]
+
+abbrev form : Bool → (A.Expr → D.Core) → A.Expr → List A.Expr → D.Core
+form va d (A.head Call sp) (A.sym (zero ∷ cs) p ∷ []) = cond (same cs (bytes "is_static"))
+  (D.app (D.head Call) (D.top_ref (zero ∷ cs))) D.bad
+form va d (A.sym (c ∷ cs) sp) [] = cond (underscores (c ∷ cs)) D.bad (D.shape d (A.sym (c ∷ cs) sp) [])
+form va d (A.head (TokenHead KwTry) sp) args = attempt d args
+form va d (A.head Tuple sp) args = tuple_form d sp args
+form va d (A.head Call sp) (f ∷ A.app (A.head Splat _) a ∷ []) =
+  D.capply (D.head Call) [ D.core_ref (bytes "_apply_iterate"), D.top_ref (bytes "iterate"), d f, d a ]
+form va d (A.head Call sp) (f ∷ a ∷ tail) = call_form d sp f a tail
+form va d (A.named t sp) (l ∷ v ∷ []) = let (h, args) = A.spine l in elim h [
+    A.head Ref _ ↦ update d t args v
+  | _ ↦ D.shape d (A.named t sp) [ l, v ] ]
+form va d (A.head Vect sp) args = cond (special args) D.bad
+  (D.capply (D.head Call) (D.top_ref (bytes "vect") ∷ map d args))
+form va d (A.head (TokenHead Eq) sp) (sig ∷ b ∷ []) = assignment va d sp sig b
+form va d (A.head (TokenHead KwFunction) sp) (sig ∷ b ∷ []) = definition va d (A.head (TokenHead KwFunction) sp) sp sig b
+form va d h args = D.shape d h args
+-- JuliaLowering compat.jl 51–59 and 452–461. A dotted operator in
+-- callee position is a dot call even when written as a quoted identifier.
+-- A read of the same identifier outside that position is ordinary.
+-- Prefix f.(xs) keeps a tuple under Dot. Nested calls share materialize.
+abbrev dotted : A.Expr → List A.Expr → Option (A.Expr × List A.Expr)
+dotted (A.head (TokenHead Dot) _) (f ∷ pack ∷ []) = let (h, args) = A.spine pack in
+  elim h [ A.head Tuple _ ↦ some (f, args) | _ ↦ none ]
+dotted (A.head Call _) (A.sym (dot ∷ op) p ∷ rest) =
+  cond (eqb dot 46 &&
+    (same op (bytes "+") || same op (bytes "*") || same op (bytes "-") || same op (bytes "/")))
+    (some (A.sym op p, rest)) none
+dotted h args = none
+
+-- A dotted update writes through the destination. For a subscript the
+-- destination uses dotview but the operand uses getindex. A saved view
+-- used by name is itself both the destination and the operand.
+abbrev dot_write : D.Core → D.Core → D.Core → D.Core → D.Core
+dot_write target old op v =
+  let dest = bytes "#destination" in
+  let bc = D.capply (D.head Call) [ D.top_ref (bytes "broadcasted"), op, old, v ] in
+  D.ssa_let dest target (D.seq
+    (D.capply (D.head Call) [ D.top_ref (bytes "materialize!"), D.ssa_ref dest, bc ])
+    (D.ssa_ref dest))
+
+abbrev dot_target : (A.Expr → D.Core) → D.Core → A.Expr → D.Core → D.Core
+dot_target d op (A.sym name sp) v =
+  let x = bytes "#operand" in
+  D.ssa_let x (d (A.sym name sp)) (dot_write (D.ssa_ref x) (D.ssa_ref x) op v)
+dot_target d op (A.app (A.app (A.head Ref sp) a) i) v =
+  let arr = bytes "#array" in
+  let idx = bytes "#index" in
+  let part : Text → D.Core = λ f. D.capply (D.head Call) [ D.top_ref f, D.ssa_ref arr, D.ssa_ref idx ] in
+  cond (special_index i || special [ i ]) D.bad
+    (D.ssa_let arr (d a) (D.ssa_let idx (d i)
+      (dot_write (part (bytes "dotview")) (part (bytes "getindex")) op v)))
+dot_target d op other v = D.bad
+
+abbrev dot_update : (A.Expr → D.Core) → Text → A.Span → A.Expr → D.Core → D.Core
+dot_update d (c ∷ eq ∷ []) p l v = cond (eqb eq 61 && (eqb c 43 || eqb c 42 || eqb c 45))
+  (dot_target d (d (A.sym [ c ] p)) l v) D.bad
+dot_update d t p l v = D.bad
+
+abbrev expand : Bool → Bool → ℕ → A.Expr → D.Core
+expand va outer zero e = D.bad
+expand va outer (suc n) (A.app (A.app (A.named (dot ∷ t) p) l) v) =
+  let d = expand va true n in
+  cond (eqb dot 46) (dot_update d t p l (expand va false n v))
+    (form va d (A.named (dot ∷ t) p) [ l, v ])
+expand va outer (suc n) e =
+  let d = expand va true n in
+  let (h, args) = A.spine e in
+  elim (dotted h args) [
+    some (f, xs) ↦
+      let bc = D.capply (D.head Call) (D.top_ref (bytes "broadcasted") ∷ d f ∷ map (expand va false n) xs) in
+      cond (special xs) D.bad (cond outer (D.capply (D.head Call) [ D.top_ref (bytes "materialize"), bc ]) bc)
+  | none ↦ cond (A.literal_power e) (D.power_of d e) (form va d h args) ]
+
+
+-- Run.stmt_tree, lower_stmt and stmt_bodies for a fresh body table.
+-- Resolve once so warnings, code and closures see exactly the same tree.
+pub data Lowered : Type 0 where
+  failed : Lowered
+  lowered : Gen → List Lambda → List CodeInfo → CodeInfo → Bool → Lowered
+
+abbrev pub lower : List Text → List Text → Gen → A.Expr → Lowered
+lower known names g e =
+  let tree = expand (D.mem (bytes "Vararg") names) true D.fuel e in
+  let q = resolve known tree in
+  elim (State.err q.1) [
+    some _ ↦ failed
+  | none ↦
+    let defs = D.has_def tree in
+    let r = cond defs (named names g q.0) (q.0, g) in
+    let slots = State.names q.1 in
+    let a = convert r.0 in
+    let bs = cond defs (bodies_code (defs_at slots 0 a.1)) [] in
+    lowered r.1 a.0 bs (renumber (lower_at slots 0 a.1))
+      (elim (State.warns q.1) [ [] ↦ false | _ ∷ _ ↦ true ]) ]
+-- A global method in a while belongs to the taken edge. Only handle
+-- the single-declaration body, optionally ending in break. The caller
+-- declines the back edge. The condition must have no local bindings.
+abbrev simple : A.Expr → Bool
+simple (A.sym _ _) = true
+simple (A.lit _ _) = true
+simple (A.head Call _) = true
+simple (A.app f x) = cond (simple f) (simple x) false
+simple _ = false
+
+abbrev lone : A.Expr → Option A.Expr
+lone (A.app (A.head (TokenHead KwGlobal) _)
+    (A.app (A.app (A.head (TokenHead Eq) sp) sig) body)) =
+  let (h, args) = A.spine sig in elim h [
+      A.head Call _ ↦ elim args [
+          A.sym _ _ ∷ _ ↦ some (A.app (A.app (A.head (TokenHead Eq) sp) sig) body)
+        | _ ↦ none ]
+    | _ ↦ none ]
+lone _ = none
+
+abbrev loop_body : A.Expr → Option (A.Expr × Bool)
+loop_body (A.app (A.head Block _) d) = elim (lone d) [ some m ↦ some (m, false) | none ↦ none ]
+loop_body (A.app (A.app (A.head Block _) d) (A.head (TokenHead KwBreak) _)) =
+  elim (lone d) [ some m ↦ some (m, true) | none ↦ none ]
+loop_body _ = none
+
+abbrev pub method_loop : A.Expr → Option (A.Expr × A.Expr × Bool)
+method_loop (A.app (A.app (A.head (TokenHead KwWhile) _) c) b) =
+  cond (simple c) (elim (loop_body b) [ some (d, once) ↦ some (c, d, once) | none ↦ none ]) none
+method_loop _ = none
+
+-- One anonymous argument under one where. Resolve its bound like a
+-- closed argument type and use it when installing the signature.
+abbrev mentions : Text → A.Expr → Bool
+mentions x (A.sym y _) = same x y
+mentions x (A.app f a) = mentions x f || mentions x a
+mentions x e = false
+
+abbrev bound : Text → A.Expr → Option A.Expr
+bound x (A.sym y sp) = cond (same x y) (some (A.sym (0 ∷ bytes "arg") sp)) none
+bound x (A.app (A.app (A.head (TokenHead Subtype) _) (A.sym y _)) (A.sym upper sp)) =
+  cond (same x y) (some (A.app (A.head (TokenHead ColonColon) sp) (A.sym upper sp))) none
+bound x e = none
+
+pub data Static : Type 0 where
+  singleton : Text → Static
+  homogeneous : Text → Static
+
+-- The macro in base/essentials.jl asks about the binding itself. Keep
+-- the question separate from a read, which can throw on an empty tuple.
+abbrev ask_static : Text → A.Expr → A.Expr
+ask_static x (A.app (A.head Block sp) b) = A.app (A.head Block sp) (ask_static x b)
+ask_static x (A.app (A.app (A.head Macrocall sp) (A.sym m s)) (A.sym y p)) =
+  cond (same m (bytes "@isdefined") && same x y)
+    (A.app (A.head Call sp) (A.sym (0 ∷ bytes "is_static") s))
+    (A.app (A.app (A.head Macrocall sp) (A.sym m s)) (A.sym y p))
+ask_static x b = b
+
+abbrev shape_of : A.Expr → Option (Text × Static)
+shape_of (A.app (A.app (A.head Curly _) (A.sym ty _)) (A.sym x _)) =
+  cond (same ty (bytes "Type") && not (same x ty)) (some (x, singleton x)) none
+shape_of (A.app (A.app (A.head Curly _) (A.sym ty _))
+  (A.app (A.app (A.head Curly _) (A.sym va _)) (A.sym x _))) =
+  cond (same ty (bytes "Tuple") && same va (bytes "Vararg") && not (same x va || same x ty))
+    (some (x, homogeneous x)) none
+shape_of _ = none
+
+abbrev static_form : A.Expr → A.Expr → A.Expr → Option (A.Expr × A.Expr × Static)
+static_form (A.app (A.app (A.head Call sp) (A.sym f s))
+    (A.app (A.head (TokenHead ColonColon) _) t)) w b = elim (shape_of t) [
+    some (x, k) ↦ let body = ask_static x b in
+      cond (same x f || mentions x body) none
+        (elim (bound x w) [
+          some a ↦ some (A.app (A.app (A.head Call sp) (A.sym f s)) a, body, k)
+        | none ↦ none ])
+  | none ↦ none ]
+static_form sig w b = none
+
+abbrev pub split_static : A.Expr → A.Expr × Option Static
+split_static (A.app (A.app (A.head (TokenHead Eq) sp) (A.app (A.app (A.head (TokenHead KwWhere) ws) sig) w)) b) =
+  let def = A.app (A.head (TokenHead Eq) sp) in
+  elim (static_form sig w b) [
+    some (a, body, k) ↦ (A.app (def a) body, some k)
+  | none ↦ (A.app (def (A.app (A.app (A.head (TokenHead KwWhere) ws) sig) w)) b, none) ]
+split_static e = (e, none)
