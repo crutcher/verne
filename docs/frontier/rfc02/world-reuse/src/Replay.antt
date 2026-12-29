@@ -1,0 +1,247 @@
+-- A proof-producing traversal of the OLD run. Join puts two lists of
+-- obligations together without looking at the result of the new run.
+-- Only leaf calls to ask demand any evidence from the client.
+from Prim.Native.Nat use ℕ, zero, suc
+from std.List use List
+from std.Option use Option, some, none
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ap, ◌∙◌, ◌≡◌
+from Rattle.base.specs use Value, unsupported, ok, thrown
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use with_bodies, bodies_of
+from Rattle.eval.specs.Monad use Step, MS, throw
+from Rattle.eval.specs.EvalIr use Frame, Machine, Result, finished, out_of_fuel, Control, next, jump, returned,
+  SControl, plain, s_call, s_ask, Answers, Dest, enter
+use Rattle.eval.specs.EvalIr as ir
+from Rattle.facts.specs.Lemmas.State use done, stop, map_step, bind_step, split_step
+
+-- Equality is oriented from the fresh computation to the old answer.
+pub record Ticket {A : Type 0} (fresh old : A) : Type 1 where
+  pub Needs : Type 0
+  pub accept : Needs → fresh ≡ old
+
+abbrev pub ask : {A : Type 0} (x y : A) → Ticket x y
+ask x y = record { Needs = x ≡ y; accept = λ proof. proof }
+
+abbrev pub free : {A : Type 0} (x : A) → Ticket x x
+free x = record { Needs = Unit {0}; accept = λ h. refl }
+
+abbrev pub join : {A B : Type 0} {x y : A} {z : B} (f : A → B) →
+  Ticket x y → Ticket (f y) z → Ticket (f x) z
+join f u v = record {
+  Needs = Ticket.Needs u × Ticket.Needs v;
+  accept = λ h. ap f (Ticket.accept u h.0) ∙ Ticket.accept v h.1 }
+
+abbrev pub lift : {A B : Type 0} {x y : A} (f : A → B) → Ticket x y → Ticket (f x) (f y)
+lift f u = record { Needs = Ticket.Needs u; accept = λ h. ap f (Ticket.accept u h) }
+
+-- The SAME change acts on the residual state. It may fill a missing
+-- prefix of interned types, change the table, append a heap suffix, etc.
+-- The frame's slots, SSA values, statics, exception stack and handlers stay.
+pub record Change : Type 0 where
+  pub edit : Process → Process
+  pub age : ℕ → ℕ
+
+abbrev pub Bodies : Type 0
+Bodies = Option (List Code)
+
+abbrev pub frame : Change → Frame → Frame
+frame d fr = record fr { at = Change.age d (Frame.at fr) }
+
+abbrev pub machine : Change → Machine → Machine
+machine d m = record { frame = frame d (Machine.frame m); process = Change.edit d (Machine.process m) }
+
+abbrev pub control : Change → SControl → SControl
+control d (s_call k fr dst) = s_call k (frame d fr) dst
+control d (plain c) = plain c
+control d (s_ask q dst) = s_ask q dst
+
+abbrev pub State : Type 0 → Type 0
+State S = Machine × S
+
+abbrev pub move : {S : Type 0} → Change → State S → State S
+move d ms = (machine d ms.0, ms.1)
+
+abbrev pub carry : {S X : Type 0} → Change → X × State S → X × State S
+carry d r = (r.0, move d r.1)
+
+abbrev pub local : {S : Type 0} → Change → Step SControl × State S → Step SControl × State S
+local d r = (map_step (control d) r.0, move d r.1)
+
+abbrev pub Run : Type 0 → Type 0
+Run S = ℕ → Code → State S → Result × State S
+
+abbrev pub Inside : {S : Type 0} → Change → Run S → Run S → Type 1
+Inside {S} d r t = (fuel : ℕ) (ci : Code) (ms : State S) →
+    Ticket (t fuel ci (move d ms)) (carry d (r fuel ci ms))
+
+-- Returning from a body restores the caller's frame, even on a throw
+-- or exhaustion. The callee's process and host state travel back.
+abbrev pub restore : {S : Type 0} (d : Change) (ms : State S) (r : Result × State S) →
+    Ticket (ir.returned_from (carry d r) (move d ms)) (carry d (ir.returned_from r ms))
+restore d ms (finished o, u) = free _
+restore d ms (out_of_fuel, u) = free _
+
+abbrev pub invoke : {S : Type 0} → Run S → ℕ → Frame → Option Code → MS (State S) Value
+invoke r fuel fr opt = elim opt [
+  | some body ↦ λ ms. ir.returned_from (r fuel body (ir.with_frame fr ms.0, ms.1)) ms
+  | none ↦ throw unsupported ]
+
+-- No assumption about the body result. Run its own proof at the smaller
+-- depth and with the caller's remaining fuel.
+abbrev pub inside : {S : Type 0} (d : Change) (r t : Run S) → Inside d r t →
+  (fuel : ℕ) (fr : Frame) (ms : State S) (opt : Option Code) →
+  Ticket (invoke t fuel (frame d fr) opt (move d ms)) (carry d (invoke r fuel fr opt ms))
+inside d r t rec fuel fr ms none = free _
+inside {S} d r t rec fuel fr ms (some body) =
+  let u : State S = (ir.with_frame fr ms.0, ms.1) in
+  join (λ z. ir.returned_from z (move d ms)) (rec fuel body u) (restore d ms (r fuel body u))
+
+abbrev pub child : {S : Type 0} (d : Change) (r t : Run S) → Inside d r t →
+  (bs cs : Bodies) (fuel k : ℕ) (fr : Frame) (ms : State S) →
+  Ticket (ir.run_called (t fuel) cs (enter k (frame d fr)) (move d ms))
+    (carry d (ir.run_called (r fuel) bs (enter k fr) ms))
+child d r t rec bs cs fuel k fr ms =
+  join (λ opt. invoke t fuel (frame d fr) opt (move d ms))
+    (ask (ir.body_at cs k) (ir.body_at bs k))
+    (inside d r t rec fuel fr ms (ir.body_at bs k))
+
+abbrev pub send : {S : Type 0} → Dest → Step Value × State S → Step Control × State S
+send dst u = bind_step u (λ v. ir.on_m (ir.deliver dst v))
+
+-- Storing into a global can have effects. Check the destination on success.
+abbrev pub delivery : {S : Type 0} (d : Change) (dst : Dest) (u : Step Value × State S) →
+  Ticket (send dst (carry d u)) (carry d (send dst u))
+delivery d dst (done v, ms) = ask _ _
+delivery d dst (stop err, ms) = free _
+
+abbrev pub resume : {S : Type 0} → Answers S → Run S → Bodies → ℕ →
+  Step SControl × State S → Step Control × State S
+resume fa r bs fuel u = bind_step u (ir.run_control fa (r fuel) bs)
+
+abbrev pub continuation : {S : Type 0} (d : Change) (fa : Answers S) (r t : Run S) → Inside d r t →
+  (bs cs : Bodies) (fuel : ℕ) (u : Step SControl × State S) →
+  Ticket (resume fa t cs fuel (local d u)) (carry d (resume fa r bs fuel u))
+continuation d fa r t rec bs cs fuel (stop err, ms) = free _
+continuation d fa r t rec bs cs fuel (done (plain c), ms) = free _
+continuation d fa r t rec bs cs fuel (done (s_ask q dst), ms) = ask _ _
+continuation d fa r t rec bs cs fuel (done (s_call k fr dst), ms) =
+  join (send dst) (child d r t rec bs cs fuel k fr ms)
+    (delivery d dst (ir.run_called (r fuel) bs (enter k fr) ms))
+
+-- The local frontier includes evaluation of the statement's operands,
+-- dispatch, builtin effects and telling the host. Never run a child here.
+abbrev pub single : {S : Type 0} (d : Change) (fa : Answers S) (r t : Run S) → Inside d r t →
+  (bs cs : Bodies) (fuel : ℕ) (ci : Code) (i : ℕ) (st : XStmt) (ms : State S) →
+  Ticket (ir.step_with fa (t fuel) cs ci i st (move d ms))
+    (carry d (ir.step_with fa (r fuel) bs ci i st ms))
+single d fa r t rec bs cs fuel ci i st ms =
+  let u = ir.told_m fa (ir.s_step bs ci i st) ms in
+  join (resume fa t cs fuel)
+    (ask (ir.told_m fa (ir.s_step cs ci i st) (move d ms)) (local d u))
+    (continuation d fa r t rec bs cs fuel u)
+
+abbrev pub catch : {S : Type 0} (d : Change) (u : Step Control × State S) →
+    Ticket (ir.caught (carry d u)) (carry d (ir.caught u))
+catch d (done c, ms) = free _
+catch d (stop err, ms) = ask _ _
+
+abbrev pub Tail : Type 0 → Type 0
+Tail S = ℕ → State S → Result × State S
+
+abbrev pub Rest : {S : Type 0} → Change → Tail S → Tail S → Type 1
+Rest {S} d k l = (i : ℕ) (ms : State S) → Ticket (l i (move d ms)) (carry d (k i ms))
+
+abbrev pub follow : {S : Type 0} → Tail S → ℕ → Control → State S → Result × State S
+follow k i c ms = elim c [
+  | next ↦ k (suc i) ms
+  | jump j ↦ k j ms
+  | returned v ↦ (finished (ok v), ms) ]
+
+abbrev pub branch : {S : Type 0} (d : Change) (k l : Tail S) → Rest d k l →
+  (i : ℕ) (ms : State S) (q : Control ⊎ Result) →
+  Ticket (split_step q (move d ms) (follow l i)) (carry d (split_step q ms (follow k i)))
+branch d k l ih i ms (inl next) = ih (suc i) ms
+branch d k l ih i ms (inl (jump j)) = ih j ms
+branch d k l ih i ms (inl (returned v)) = free _
+branch d k l ih i ms (inr result) = free _
+
+abbrev pub after : {S : Type 0} → Tail S → ℕ → Step Control × State S → Result × State S
+after k i u = split_step (ir.step_result u.0) u.1 (follow k i)
+
+abbrev pub line : {S : Type 0} → Answers S → Run S → Bodies → ℕ → Code →
+  Tail S → ℕ → State S → Option XStmt → Result × State S
+line fa r bs fuel ci k i ms opt = elim opt [
+  | none ↦ (finished (thrown unsupported), ms)
+  | some st ↦ after k i (ir.caught (ir.step_with fa (r fuel) bs ci i st ms)) ]
+
+abbrev pub statement : {S : Type 0} (d : Change) (fa : Answers S) (r t : Run S) → Inside d r t →
+  (bs cs : Bodies) (fuel : ℕ) (ci : Code) (k l : Tail S) → Rest d k l →
+  (i : ℕ) (ms : State S) (opt : Option XStmt) →
+  Ticket (line fa t cs fuel ci l i (move d ms) opt) (carry d (line fa r bs fuel ci k i ms opt))
+statement d fa r t rec bs cs fuel ci k l ih i ms none = free _
+statement d fa r t rec bs cs fuel ci k l ih i ms (some st) =
+  let u = ir.step_with fa (r fuel) bs ci i st ms in
+  let v = ir.caught u in
+  join (λ z. after l i (ir.caught z)) (single d fa r t rec bs cs fuel ci i st ms)
+    (join (after l i) (catch d u) (branch d k l ih i v.1 (ir.step_result v.0)))
+
+-- Recurse on fuel for jumps and fall-through. The old path determines
+-- which leaves are required, including in a handler.
+abbrev pub walk : {S : Type 0} (d : Change) (fa : Answers S) (r t : Run S) → Inside d r t →
+  (bs cs : Bodies) (ci : Code) (fuel : ℕ) →
+  Rest d (ir.run_from_with fa r bs ci fuel) (ir.run_from_with fa t cs ci fuel)
+walk d fa r t rec bs cs ci zero i ms = free _
+walk d fa r t rec bs cs ci (suc fuel) i ms =
+  statement d fa r t rec bs cs fuel ci
+    (ir.run_from_with fa r bs ci fuel) (ir.run_from_with fa t cs ci fuel)
+    (walk d fa r t rec bs cs ci fuel) i ms (ir.stmt_at ci i)
+
+-- Recurse on the depth for nested calls. At depth zero both sides throw.
+unfoldable pub nested : {S : Type 0} (d : Change) (fa : Answers S) (bs cs : Bodies) (depth : ℕ) →
+  Inside d (ir.runner fa bs depth) (ir.runner fa cs depth)
+unfolding ir.runner
+nested d fa bs cs zero fuel ci ms = free _
+nested d fa bs cs (suc depth) fuel ci ms =
+  walk d fa (ir.runner fa bs depth) (ir.runner fa cs depth) (nested d fa bs cs depth)
+    bs cs ci fuel 1 ms
+
+abbrev pub recordRun : {S : Type 0} (d : Change) (fa : Answers S) (bs cs : Bodies) (depth : ℕ)
+  (ci : Code) (fuel : ℕ) → Rest d
+    (ir.run_from_with fa (ir.runner fa bs depth) bs ci fuel)
+    (ir.run_from_with fa (ir.runner fa cs depth) cs ci fuel)
+recordRun d fa bs cs depth ci fuel =
+  walk d fa (ir.runner fa bs depth) (ir.runner fa cs depth) (nested d fa bs cs depth) bs cs ci fuel
+
+pub replay : {S : Type 0} (d : Change) (fa : Answers S) (bs cs : Bodies) (depth : ℕ)
+  (ci : Code) (fuel i : ℕ) (ms : State S) →
+  Ticket.Needs (recordRun d fa bs cs depth ci fuel i ms) →
+  ir.run_from_with fa (ir.runner fa cs depth) cs ci fuel i (move d ms) ≡
+  carry d (ir.run_from_with fa (ir.runner fa bs depth) bs ci fuel i ms)
+replay d fa bs cs depth ci fuel i ms = Ticket.accept (recordRun d fa bs cs depth ci fuel i ms)
+
+-- The public evaluator peels off the bodies before entry, restores them
+-- after the run and translates nested exhaustion.
+abbrev pub initial : Process → Code → State (Unit {0})
+initial p ci = (ir.entry ci (with_bodies none p), tt)
+
+abbrev pub project : Bodies → Result × State (Unit {0}) → Result × Process
+project bs r = (ir.out_of_calls r.0, with_bodies bs (Machine.process r.1.0))
+
+pub replayIn : (d : Change) (p q : Process) (ci : Code) (fuel : ℕ) →
+    ((r : Process) → with_bodies (bodies_of q) (Change.edit d r) ≡
+      with_bodies (bodies_of q) (Change.edit d (with_bodies (bodies_of p) r))) →
+    initial q ci ≡ move d (initial p ci) →
+    Ticket.Needs (recordRun d ir.refusing (bodies_of p) (bodies_of q) ir.depth ci fuel 1 (initial p ci)) →
+    ir.eval_ir_in fuel ci q ≡
+      ((ir.eval_ir_in fuel ci p).0,
+        with_bodies (bodies_of q) (Change.edit d (ir.eval_ir_in fuel ci p).1))
+replayIn d p q ci fuel respects start proof =
+  let bs = bodies_of p in
+  let cs = bodies_of q in
+  let run = ir.run_from_with ir.refusing (ir.runner ir.refusing cs ir.depth) cs ci fuel 1 in
+  let u = ir.run_from_with ir.refusing (ir.runner ir.refusing bs ir.depth) bs ci fuel 1 (initial p ci) in
+  ap (project cs) (ap run start ∙ replay d ir.refusing bs cs ir.depth ci fuel 1 (initial p ci) proof) ∙
+    ap (λ z. (ir.out_of_calls u.0, z)) (respects (Machine.process u.1.0))

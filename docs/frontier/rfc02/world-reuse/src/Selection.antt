@@ -1,0 +1,112 @@
+-- The successful dispatch leaf. Share a site answer between worlds, but
+-- type the tuple and compute the residual store separately on each side.
+from Prim.Native.Nat use ℕ, suc, ◌^◌
+from native.List use length, get_elem?
+from native.Bool use eqb, ltb, leb
+from std.List use List, ◌∷◌
+from std.Bool use true, false, ◌&&◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+from Rattle.base.specs use Value
+from Rattle.types.types use Node
+from Rattle.dispatch.types use Entry, Runs
+use Rattle.dispatch.specs as dp
+from Rattle.dispatch.specs.Lemmas.Dispatch use dispatch-runs
+use Rattle.types.specs.Sets as ss
+from Rattle.eval.specs.Process use Defs
+from Rattle.eval.specs.Store use defs_of, seals_of, with_defs
+from Rattle.eval.specs.Define use with_store
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Frame, Machine, frame_at, enter
+use Rattle.eval.specs.EvalIr as ir
+use Rattle.eval.specs.Unheld as uh
+from Rattle.facts.specs.Lemmas.State use done
+from Rattle.Replay use Bodies, Change, machine, State, move, carry, Ticket, nested, child
+from Rattle.eval.specs.Monad use MS, bind
+from Rattle.eval.specs.EvalIr use Answers, runner, run_called, s_apply, on_m
+
+pub record Edge : Type 0 where
+  pub index : ℕ
+  pub address : ℕ
+  pub code : Code
+  pub args : List Value
+  pub slots : List (Option Value)
+
+abbrev pub db : Machine → Defs
+db m = defs_of (Machine.process m)
+
+abbrev pub tuple : Machine → Value → List Value → List Node × Option ℕ
+tuple m f vs =
+  let ds = db m in
+  ir.dispatch_type (Defs.decls ds) (Defs.g ds) (Defs.table ds) (Defs.store ds) f vs
+
+abbrev pub entered : Machine → Value → Edge → Frame
+entered m f a = ir.with_statics a.slots (ir.entry_frame a.code (f ∷ a.args) (frame_at m))
+
+abbrev pub updated : Machine → Value → List Value → ℕ → Edge → Machine
+updated m f vs ct a =
+  let ds = db m in
+  let sp = ir.statics_at (with_store (tuple m f vs).0 ds) (frame_at m) ct a.index in
+  ir.with_process (with_defs (with_store sp.0 ds) (Machine.process m)) m
+
+pub record Selected (bs : Bodies) (m : Machine) (f : Value) (vs : List Value) (a : Edge) : Type 0 where
+  pub ct : ℕ
+  pub row : Entry
+  pub typed : (tuple m f vs).1 ≡ some ct
+  pub valid : (ltb ct (2 ^ 32) && leb (length (tuple m f vs).0) (2 ^ 32) && ss.wf_from (tuple m f vs).0 0) ≡ true
+  pub wins : dp.dispatch (tuple m f vs).0 (Defs.decls (db m)) (Defs.g (db m)) (Defs.table (db m)) (frame_at m) ct ≡ Runs a.index
+  pub complete : let ns = (tuple m f vs).0 in
+    let ds = db m in
+    uh.unheld ns (Defs.decls ds) (ir.fn_name f) ct
+      (uh.win_ids ns (Defs.decls ds) (Defs.table ds) (Runs a.index))
+      (uh.win_own (seals_of (Machine.process m)) (with_store ns ds) (Runs a.index)) ≡ false
+  pub found : get_elem? (Defs.table (db m)) a.index ≡ some row
+  pub address : Entry.method row ≡ a.address
+  pub body : get_elem? (ir.prog_bodies bs) a.address ≡ some a.code
+  pub packed : ir.args_for a.code vs ≡ some a.args
+  pub statics : (ir.statics_at (with_store (tuple m f vs).0 (db m)) (frame_at m) ct a.index).1 ≡ a.slots
+
+pub openEdge : (bs : Bodies) (m : Machine) (f : Value) (vs : List Value) (a : Edge)
+    (h : Selected bs m f vs a) (dl : ℕ) →
+  ir.s_apply bs dl f vs m ≡
+    (done (enter (suc a.address) (entered m f a)), updated m f vs h.ct a)
+openEdge bs m f vs a h dl =
+  rw (← h.statics, h.typed, h.valid, h.wins, h.complete, h.found, h.address, h.body, h.packed) refl
+
+-- If a distinct applicable row is not beaten, this cannot be the answer.
+-- This also excludes a tie that would make the call ambiguous.
+pub necessary : (bs : Bodies) (m : Machine) (f : Value) (vs : List Value) (a : Edge)
+    (h : Selected bs m f vs a) (j : ℕ) →
+  let ns = (tuple m f vs).0 in
+  let ds = db m in
+  dp.applicable_at ns (Defs.decls ds) (Defs.g ds) (frame_at m) h.ct (Defs.table ds) j ≡ true →
+  eqb a.index j ≡ false →
+  dp.beats_at ns (Defs.decls ds) (Defs.g ds) (Defs.table ds) a.index j ≡ true
+necessary bs m f vs a h j =
+  let ds = db m in
+  (dispatch-runs (tuple m f vs).0 (Defs.decls ds) (Defs.g ds) (Defs.table ds)
+    (frame_at m) h.ct a.index h.wins).1 j
+
+-- A call from resolved values through dispatch and the recursive runner.
+-- This is the method branch, before delivery to a particular destination.
+
+abbrev pub call : {S : Type 0} → Answers S → Bodies → ℕ → ℕ → ℕ → Value → List Value → MS (State S) Value
+call fa bs depth fuel dl f vs =
+  bind (on_m (s_apply bs dl f vs)) (run_called (runner fa bs depth fuel) bs)
+
+abbrev pub below : {S : Type 0} (d : Change) (fa : Answers S) (bs cs : Bodies) (depth fuel : ℕ)
+    (ms : State S) (f : Value) (vs : List Value) (a : Edge) (h : Selected bs ms.0 f vs a) → Type 0
+below d fa bs cs depth fuel ms f vs a h =
+  Ticket.Needs (child d (runner fa bs depth) (runner fa cs depth) (nested d fa bs cs depth)
+    bs cs fuel (suc a.address) (entered ms.0 f a) (updated ms.0 f vs h.ct a, ms.1))
+
+pub calls : {S : Type 0} (d : Change) (fa : Answers S) (bs cs : Bodies) (depth fuel dl : ℕ)
+    (ms : State S) (f : Value) (vs : List Value) (a : Edge) (h : Selected bs ms.0 f vs a)
+    (k : Selected cs (machine d ms.0) f vs a) →
+  updated (machine d ms.0) f vs k.ct a ≡ machine d (updated ms.0 f vs h.ct a) →
+  below d fa bs cs depth fuel ms f vs a h →
+  call fa cs depth fuel dl f vs (move d ms) ≡ carry d (call fa bs depth fuel dl f vs ms)
+calls d fa bs cs depth fuel dl ms f vs a h k post ok =
+  rw (openEdge cs (machine d ms.0) f vs a k dl, openEdge bs ms.0 f vs a h dl, post)
+    (Ticket.accept (child d (runner fa bs depth) (runner fa cs depth) (nested d fa bs cs depth)
+      bs cs fuel (suc a.address) (entered ms.0 f a) (updated ms.0 f vs h.ct a, ms.1)) ok)
