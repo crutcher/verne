@@ -97,8 +97,11 @@ export function hunks(text: string, cap: number): string[] {
   return out;
 }
 
+/** A path in the checkout's git dir. Absolute, as git gives it: in a linked worktree (every pool
+ * worktree) a relative `--git-path` is absolute already, and joining it to the cwd made a path that
+ * doesn't exist (ENOENT, 2026-12-29). */
 function gitDir(e: Env, name: string): string {
-  return join(e.cwd, must(e, "rev-parse", "--git-path", name));
+  return must(e, "rev-parse", "--path-format=absolute", "--git-path", name);
 }
 
 function rebasing(e: Env): boolean {

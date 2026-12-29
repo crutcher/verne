@@ -1,7 +1,7 @@
 // Tests of layer_check.ts (#3448): the steps for the crates touched, the choice of steps, the counts read
 // from each step's output, the table, and the order the steps run in, with a fake runner.
 import { expect, test } from "bun:test";
-import { chosen, counts, main, type Result, runAll, type Step, steps, table } from "./layer_check.ts";
+import { BINARY, chosen, counts, main, type Result, runAll, type Step, steps, table, withBinary } from "./layer_check.ts";
 
 const dirs = new Map([["eval", "crates/verne/eval"], ["nat", "crates/math/nat"], ["ir", "crates/verne/ir"]]);
 const all = steps(["eval", "ir"], dirs, ["eval", "nat"], 200);
@@ -23,6 +23,18 @@ test("--only and --skip by name, or by a step's family", () => {
   expect(pick([], ["difftest", "julia_tests"])).toEqual(["bazel", "static", "binary_check"]);
   expect(pick(["bazel", "difftest:eval"], [])).toEqual(["bazel", "difftest:eval"]);
   expect(pick(["difftest"], ["difftest:eval"])).toEqual([]);
+});
+
+test("the binary is built whenever a step runs it: in the bazel call, or alone, never with --skip bazel", () => {
+  const pick = (only: string[], skip: string[]) => withBinary(all.filter((s) => chosen(s, only, skip)), skip);
+  const bazel = (only: string[], skip: string[]) => pick(only, skip).find((s) => s.name === "bazel")?.argv;
+  expect(bazel([], [])).toEqual(["bazel", "test", "--keep_going", "//crates/verne/eval/...", "//crates/verne/ir/...",
+    "//tests/conformance/...", "//tests/drivers/...", "//crates/verne/cli", BINARY]);
+  expect(bazel([], ["binary_check", "julia_tests"])).toEqual(named("bazel").argv);
+  expect(bazel(["julia_tests"], [])).toEqual(["bazel", "build", "--keep_going", BINARY]);
+  expect(pick(["binary_check"], []).map((s) => [s.name, s.after])).toEqual([["bazel", null], ["binary_check", "bazel"]]);
+  expect(pick(["static"], []).map((s) => s.name)).toEqual(["static"]);
+  expect(pick([], ["bazel"]).find((s) => s.name === "bazel")).toBeUndefined();
 });
 
 test("each step's key counts, read from its output", () => {

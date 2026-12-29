@@ -12,9 +12,13 @@
  *
  * The steps, by name (for `--skip` and `--only`):
  * - `bazel`: one `bazel test` (bazelisk, which runs `tools/bazel`, the gate) of each crate's `//DIR/...`, `//tests/conformance/...`,
- *   `//tests/drivers/...` and `//crates/verne/cli` (a test builds every target named, so the drivers and
- *   the binary are built by the same call). One call holds one of the Bazel gate's slots (`tools/bazel`,
- *   at most two builds on the machine), never two.
+ *   `//tests/drivers/...` and `//crates/verne/cli` (a test builds every target named, so the drivers are
+ *   built by the same call). When `binary_check` or `julia_tests` is chosen, the binary they run,
+ *   `//crates/verne/cli/verne` (not inside `//crates/verne/cli`, the library), is named too, with
+ *   `--keep_going`: before, they ran whatever binary was last built (stale R2500 failures, 2026-12-29).
+ *   With `--only` leaving `bazel` out, a `bazel build --keep_going` of the binary alone stands in for it;
+ *   `--skip bazel` builds nothing. One call holds one of the Bazel gate's slots (`tools/bazel`, at most
+ *   two builds on the machine), never two.
  * - `static`: `presubmit.sh --static`, which also runs `refusals.ts --check`, `builtins_audit.ts --check`
  *   and the proof ledgers, with `proof_ledger.ts --missing --since origin/main`'s warnings counted here.
  *   It runs beside `bazel`: it takes no Bazel slot.
@@ -56,6 +60,20 @@ export function steps(crates: string[], dirs: Map<string, string>, diffable: str
     { name: "binary_check", argv: ["bun", "tools/typescript/src/binary_check.ts"], after: "bazel", group: "serial" },
     { name: "julia_tests", argv: ["bun", "tools/typescript/src/julia_tests.ts", "check"], after: "bazel", group: "serial" },
   ];
+}
+
+/** The binary that `binary_check` and `julia_tests` run. */
+export const BINARY = "//crates/verne/cli/verne";
+
+/** `picked` with the binary built when a step runs it: named in the `bazel` step, or, when `--only` left
+ * that out (and `--skip bazel` didn't), built by a `bazel` step of its own. */
+export function withBinary(picked: Step[], skip: string[]): Step[] {
+  if (!picked.some((s) => s.name === "binary_check" || s.name === "julia_tests")) return picked;
+  if (picked.some((s) => s.name === "bazel")) {
+    return picked.map((s) => s.name === "bazel" ? { ...s, argv: [...s.argv.slice(0, 2), "--keep_going", ...s.argv.slice(2), BINARY] } : s);
+  }
+  if (skip.includes("bazel")) return picked;
+  return [{ name: "bazel", argv: ["bazel", "build", "--keep_going", BINARY], after: null, group: "bazel" }, ...picked];
 }
 
 /** Whether a step is chosen by `--only` and `--skip` (a name, or a prefix ending `:` or the bare
@@ -184,7 +202,7 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
   if (unknown.length) { process.stderr.write(`layer_check: no crate ${unknown.join(", ")} (crate_dirs.ts --all lists them)\n`); return 2; }
   const memoryCap = spawnSync("sh", ["-c", "command -v systemd-run"]).status === 0;
   const all = steps(crates, dirs, lines(["bun", "tools/typescript/src/difftest.ts", "--crates"]), fuzz, memoryCap);
-  const picked = all.filter((s) => chosen(s, only, skip));
+  const picked = withBinary(all.filter((s) => chosen(s, only, skip)), skip);
   if (plan) {
     out(`${picked.map((s) => `${s.name}${s.after ? ` (after ${s.after})` : ""}: ${s.argv.join(" ")}`).join("\n")}\n`);
     return 0;
