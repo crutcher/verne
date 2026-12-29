@@ -1,6 +1,8 @@
 # RFC 04: One call semantics, so that the lowering theorem is about real runs
 
-> **Proposed, second version,** 2026-12-27, against `main` at `b08fa24ea`. It replaces [the first][v1] and takes in
+> **Adopted by the maintainer on 2026-12-27,** with one condition on the refusals of a partial `Base`: they may stop
+> only the calls for which `Base` is truly partial. Second version, against `main` at `b08fa24ea`; the section on a
+> partial `Base` is brought up to `main` of 2026-12-29. It replaces [the first][v1] and takes in
 > [RFC 11][v11] and the question of a partial `Base` (#3031). Tracking issues: #975, #946.
 
 *Julia means 1.14.0-rc1; the example gives the same on rc2. **Proved**: accepted by AnTT, without holes. **Ran**:
@@ -123,11 +125,20 @@ Verne has some of `Base`'s methods, not all, so dispatch can choose one that Jul
 functions and types that the prelude or host code answers, we found a program with a wrong answer and no error. Among
 108,863 calls in 3,191 existing programs we found none (ran), but most of these were chosen because Verne passes them.
 
-It takes two checks in the shared step. One isn't enough, because host code never reaches dispatch:
+It takes two checks in the shared step. One isn't enough, because host code never reaches dispatch. **Both are on
+`main`:**
 
 1. **Before a method of the prelude is entered,** or a `MethodError` thrown: could a method that the prelude lacks
-   win, or make the call ambiguous? Then refuse.
-2. **Before host code answers:** does a method of the program apply? Then don't answer for it (#3065).
+   win, or make the call ambiguous? Then refuse (R1584, #3339).
+2. **Before host code answers:** does a method of the program apply? Then don't answer for it (#3065). All 18 programs
+   that we knew are refused; what is left is a conformance program that keeps it so.
+
+**The condition holds by the test itself:** it looks at the types of the call at hand, and not at the function alone.
+A call goes on if the chosen method surely is under every missing one, or takes only the program's own concrete types,
+which `Base`'s source can't name. The programs that came with `Base`'s methods on user types and its generic
+comparisons (#2944, #2998, #2976, #2990) all run with the same output, on `main` of 2026-12-28: `base_derived_cmp`,
+`base_setproperty`, `base_methods_compare`, `base_methods_chain`, and `base_method_unmatched`, which the fourth
+replaced.
 
 ## Alternatives
 
@@ -146,8 +157,9 @@ It takes two checks in the shared step. One isn't enough, because host code neve
 5. **No further ADR.** SPEC.md says that a program means what its IR does, and ADR 0011 what the tree evaluators are
    for. We withdraw the ADR and the presubmit warning on our branch `rfc/04`; #975 lists what is left out.
 6. **A claim about a program names the binary's start and fuel.** Otherwise it says nothing about `verne`.
-7. **Where a method that the prelude lacks could win, Verne refuses,** because a wrong answer without an error is
-   worse. The check goes when the prelude has all methods of that function.
+7. **Where a method that the prelude lacks could win for this call, Verne refuses,** because a wrong answer without an
+   error is worse. It never refuses because a function is partial somewhere else. The check goes when the prelude has
+   all methods of that function.
 
 The proofs check against `main` at `b08fa24ea`, outside the build. The fuel lemma comes with step 1, the rest stays in
 our research.
