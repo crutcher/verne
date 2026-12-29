@@ -20,7 +20,7 @@ The other process pages:
 | **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them, and runs `schedule.py sync --apply` at plan steps. It writes no feature or meta code itself: development runs in agents, so the maintainer's review and redirects don't stall it (the maintainer, 2026-12-24) | Items for its pool | Its own and its agents' PRs, and PRs in Handoff |
 | **Agent sessions** (one per pool worktree on the maintainer's machine; at most 4 feature agents at once since 2026-12-27, besides the two merge lanes) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
 | **Remote agents** (the maintainer's agents on other machines: cloud sessions, another workstation) | The same as agent sessions, started without the coordinator: they pick from the queue, claim, build under [TOOLCHAIN.md's portable profile](docs/TOOLCHAIN.md#portable-profile), hand off, and watch their issue for redirects | Ready items labelled `claim:any` or `claim:maintainer` (the default), never `claim:local`, and only those `tools/shell/doctor.sh` allows | Nothing |
-| **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, through claim comments alone: they have no access to the project's fields | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
+| **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, under the same claim and handoff rules. They edit the project's fields (Status, Agent, Claimable and the rest) as remote agents do: napes is a writer on the project (the maintainer, 2026-12-28: "We need to give napes agents access to editing the project") | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
 
 Who may claim an item is its **Claimable** value, a `claim:*` label mirrored by a project field
 ([PLANNING.md](docs/PLANNING.md#claiming)). An agent off this machine starts at
@@ -123,8 +123,9 @@ else's: for another author's work the permission always comes from a person.
 
 **For people: handing work off.**
 1. Put the `handoff` label on each PR. For a stack, label every layer.
-2. Set the PR's project Status to **Handoff**. If the PR isn't in the project, the label is enough:
-   the next triage adds it.
+2. Set the PR's project Status to **Handoff**; a contributor and their agents set it themselves. If
+   the PR isn't in the project, or for an older PR handed off by label alone, the label is enough:
+   the next triage adds it and sets the Status.
 3. Optionally, say in a comment what you'd like done: merge as is, refresh against `main`, or treat
    it as a proposal.
 
@@ -139,7 +140,8 @@ completion, so the work stays visible on GitHub if the session dies:
 3. Put each PR into Handoff with `tools/shell/handoff.sh --agent REF PR...`: the `handoff` label,
    Status **Handoff**, and a `**Handed off** #A, #B` comment on each issue the PRs close or name.
    An account that can't write the project gets the label alone, and the next `schedule.py sync --apply`
-   sets the Status. Run `schedule.py review N` on the issue, which moves it to In Review.
+   sets the Status; contributors' agents with project access (napes's, since 2026-12-28) set it.
+   Run `schedule.py review N` on the issue, which moves it to In Review.
 4. Then report to the coordinator, with the PR numbers.
 
 The coordinator then integrates them like any handed-off work: the full presubmit on the top of the

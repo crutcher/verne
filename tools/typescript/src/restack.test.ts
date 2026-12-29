@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawnRunner, type Runner } from "../lib/merge_queue.ts";
 import { ScratchTree } from "../lib/script_test.ts";
@@ -8,8 +8,9 @@ import { hunks, main, type Env } from "./restack.ts";
 const trees: ScratchTree[] = [];
 afterAll(() => { for (const t of trees) t.remove(); });
 
-/** A bare origin with main, and a clone `work` with identity set; `held` PR branches carry in-batch. */
-function fixture(held: string[] = []) {
+/** A bare origin with main, and a clone `work` with identity set; `held` PR branches carry in-batch.
+ * `linked`: work in a linked worktree of the clone instead, as every pool worktree is. */
+function fixture(held: string[] = [], linked = false) {
   const tree = new ScratchTree("restack-");
   trees.push(tree);
   const sh = (cwd: string, ...cmd: string[]) => {
@@ -17,7 +18,8 @@ function fixture(held: string[] = []) {
     if (r.status !== 0) throw new Error(`${cmd.join(" ")}: ${r.stderr}`);
     return r.stdout.trim();
   };
-  const origin = tree.mkdir("origin.git"), work = tree.path("work");
+  const origin = tree.mkdir("origin.git");
+  let work = tree.path("work");
   sh(origin, "git", "init", "-q", "--bare", "-b", "main");
   sh(tree.dir, "git", "clone", "-q", origin, work);
   const g = (...a: string[]) => sh(work, "git", ...a);
@@ -25,6 +27,7 @@ function fixture(held: string[] = []) {
   const put = (f: string, text: string, msg: string) => { writeFileSync(join(work, f), text); g("add", f); g("commit", "-q", "-m", msg); };
   put("a.txt", "one\ntwo\nthree\n", "start");
   g("push", "-q", "origin", "HEAD:main");
+  if (linked) { const wt = tree.path("linked"); g("worktree", "add", "-q", "--detach", wt); work = wt; }
   const run: Runner = (cmd, cwd, input) => {
     if (cmd[0] !== "gh") return spawnRunner(cmd, cwd, input);
     const b = cmd[cmd.indexOf("--head") + 1]!;
@@ -87,6 +90,21 @@ test("a conflict prints its three sides and the upstream PR; --continue refuses 
   expect(f.judged).toEqual([["static"]]);
   expect(done.out).toMatch(/checks: pass \| pushed: l1/);
   expect(f.g("rev-parse", "origin/l1")).toBe(f.g("rev-parse", "l1"));
+});
+
+test("in a linked worktree, a conflict's state is kept in its git dir and --continue finishes", async () => {
+  const f = fixture([], true);
+  f.g("switch", "-q", "-c", "l1"); f.put("a.txt", "one\nmine\nthree\n", "my change");
+  f.upstream("a.txt", "one\ntheirs\nthree\n", "their change (#7)");
+  const r = await f.go();
+  expect(r.code).toBe(1);
+  expect(r.out).toContain("restack: conflict applying");
+  expect(existsSync(f.g("rev-parse", "--path-format=absolute", "--git-path", "restack.json"))).toBe(true);
+  writeFileSync(join(f.work, "a.txt"), "one\ntheirs and mine\nthree\n");
+  const done = await f.go("--continue");
+  expect(done.code).toBe(0);
+  expect(done.out).toMatch(/restack: l1 onto origin\/main@\w+ \| moved: l1/);
+  expect(f.g("log", "--format=%s", "l1")).toBe("my change\ntheir change (#7)\nstart");
 });
 
 test("a failing check holds the push back; a held branch is refused", async () => {
