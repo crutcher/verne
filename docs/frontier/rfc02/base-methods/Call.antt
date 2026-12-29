@@ -1,0 +1,119 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Call ⦃this_target : ThisTarget⦄ where
+
+-- Call an exported name or a global of Base, with IR operands.
+from Prim.Native.Nat use ℕ, suc, ◌-◌
+from native.Bool use eqb
+from native.List use get_elem?
+use Rattle.eval.specs.Process as pr
+from std.Bool use false, cond
+from std.List use List, [], ◌∷◌
+from std.Option use some, none, Option
+from Rattle.base.specs use Value, ok, thrown
+from Rattle.ir.specs use Module, Operand, atom, call, global, ret, ssa
+from Rattle.xir.specs use XStmt, XCode, julia
+from Rattle.dispatch.types use Runs, Entry
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Monad use traverse
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.lower.specs.BaseSource use prelude_fuel
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Store as st
+use Rattle.eval.specs.EvalIr as e
+
+abbrev pub fetch : Module → List ℕ → XStmt
+fetch md n = julia (atom (global md n))
+
+abbrev pub apply : List Operand → XStmt
+apply xs = julia (call (ssa 1 ∷ xs))
+
+abbrev pub caller : Module → List ℕ → List Operand → XCode
+caller md n xs = record { code = [ fetch md n, apply xs, julia (ret (ssa 2)) ];
+  slotnames = []; nargs = 0; isva = false; site = none }
+
+-- A hit in the method table need not mean a method ran. Require the
+-- call instruction to enter a body. Record both the dispatch winner
+-- and the body address, with its source position from the actual code.
+pub data Route : Type 0 where
+  unbound : Route
+  rejected : ℕ → Route
+  direct : ℕ → Route
+  source : ℕ → ℕ → ℕ → Route
+  other_route : Route
+
+abbrev pub entered : Process → Value → List Value → e.Machine → ℕ → Route
+entered p f xs m k =
+  elim (e.probe f xs m).0 [
+    | some (Runs i) ↦ elim (get_elem? (pr.Defs.table (st.defs_of p)) i) [
+      | some row ↦ cond (eqb k (suc (Entry.method row)))
+          (elim (e.body_at (st.bodies_of p) k) [
+            | some ci ↦ elim (XCode.site ci) [ | some j ↦ source i k j | none ↦ other_route ]
+            | none ↦ other_route ]) other_route
+      | none ↦ other_route ]
+    | other ↦ other_route ]
+
+abbrev pub route : Process → Module → List ℕ → List Operand → Route
+route p md n xs =
+  let ci = caller md n xs in
+  let bs = st.bodies_of p in
+  let m = e.entry ci (st.with_bodies none p) in
+  let r = e.s_step bs ci 1 (fetch md n) m in
+  elim r.0 [
+    | stop err ↦ unbound
+    | done (e.plain e.next) ↦ elim (e.read ci (ssa 1) r.1) [
+      | ok f ↦ elim (e.s_step bs ci 2 (apply xs) r.1).0 [
+        | done (e.s_call k fr dst) ↦ elim (traverse (e.read_m ci) xs r.1).0 [
+          | done vs ↦ entered p f vs r.1 k
+          | stop err ↦ other_route ]
+        | done (e.plain e.next) ↦ direct (b.value_op f)
+        | stop err ↦ rejected (b.value_op f)
+        | other ↦ other_route ]
+      | thrown err ↦ other_route ]
+    | other ↦ other_route ]
+
+-- Read a global named by the failing instruction, or by the instruction
+-- that supplied its callee. Unknown or computed names give an empty list.
+abbrev pub stmt : XCode → ℕ → Option XStmt
+stmt ci i = get_elem? (XCode.code ci) (i - 1)
+
+abbrev pub callee : XCode → Operand → List ℕ
+callee ci (global md n) = n
+callee ci (ssa i) = elim (stmt ci i) [
+  | some (julia (atom (global md n))) ↦ n
+  | other ↦ [] ]
+callee ci other = []
+
+abbrev pub stopped : XCode → ℕ → List ℕ
+stopped ci i = elim (stmt ci i) [
+  | some (julia (atom (global md n))) ↦ n
+  | some (julia (call (f ∷ args))) ↦ callee ci f
+  | other ↦ [] ]
+
+-- Preserve the innermost uncaught throw, including calls made within a
+-- body. Address zero is the caller. Statement zero means no such throw.
+abbrev pub Place : Type 0
+Place = ℕ × ℕ × List ℕ
+
+abbrev pub location : Process → XCode → e.Result → Place
+location p ci (e.finished (thrown err)) =
+  let bs = st.bodies_of p in
+  let m = e.entry ci (st.with_bodies none p) in
+  elim (e.rtrace_from e.refusing (e.runner e.refusing bs e.depth)
+    (e.trunner e.refusing bs e.depth) bs ci 0 prelude_fuel 1 (m, tt)) [
+    | h ∷ t ↦
+      let k = e.TraceEntry.code h in
+      let i = e.TraceEntry.stmt h in
+      (k, i, elim (e.body_at bs k) [
+        | some body ↦ stopped body i
+        | none ↦ cond (eqb k 0) (stopped ci i) [] ])
+    | [] ↦ (0, 0, []) ]
+location p ci other = (0, 0, [])
+
+abbrev pub Observation : Type 0
+Observation = Route × Place × e.Result
+
+abbrev pub observe : Process → Module → List ℕ → List Operand → Observation
+observe p md n xs =
+  let ci = caller md n xs in
+  let r = (e.eval_ir_in prelude_fuel ci p).0 in
+  (route p md n xs, location p ci r, r)
