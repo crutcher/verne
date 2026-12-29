@@ -1369,6 +1369,47 @@ pub fn cur_define_const(p: &mut Process, n: &[u8], v: Value)
     module_define_const(p, k, n, v);
 }
 
+/// `global n`, then `n` bound as a constant to `v`, in the current module (`pr.cur_declare_const`, #2876), as
+/// 1.14 lowers a type's declaration: a new name is declared first, at a version of its own.
+pub fn cur_declare_const(p: &mut Process, n: &[u8], v: Value)
+    ensures { p.new ≡ pr.cur_declare_const n.now v p.old }
+{
+    let k = p.current;
+    module_declare(p, k, n, false);
+    cur_define_const(p, n, v);
+}
+
+/// `n` bound to the constant `v` from version 0 on, at the list's end, if the list doesn't bind it
+/// (`pr.put_initial`, #2876).
+fn put_initial(gs: &mut Vec<Global>, n: &[u8], v: Value)
+    ensures { gs.new ≡ pr.put_initial n.now v gs.old }
+{
+    match find(gs, n) {
+        None => gs.push(global_of(copy(n), BindingKind::Constant(v))),
+        Some(_) => {}
+    }
+}
+
+/// `n` bound to the constant `v` from version 0 on in module `k` (`pr.module_put_initial`, #2876), as 1.14's
+/// `jl_set_initial_const` binds a new module's standard names: Base's own for 1, a user module's for its
+/// index, Main's for any other. No version advances; a name bound already is left as it is.
+pub fn module_put_initial(p: &mut Process, k: u32, n: &[u8], v: Value)
+    ensures { p.new ≡ pr.module_put_initial k n.now v p.old }
+{
+    if k == 1 {
+        put_initial(&mut p.store.base_globals, n, v);
+        return;
+    }
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.store.modules.len() {
+            put_initial(&mut p.store.modules[j].globals, n, v);
+            return;
+        }
+    }
+    put_initial(&mut p.store.globals, n, v);
+}
+
 /// Module `i`'s binding of `n` made `k` (`pr.module_set_kind`, #2354): Base's own for 1, a user module's for
 /// its index, Main's for any other.
 pub fn module_set_kind(p: &mut Process, i: u32, n: &[u8], k: BindingKind)
@@ -1513,11 +1554,11 @@ fn declare_all(nm: &[u8], ns: &[Vec<u8>], x: bool, ps: &mut Vec<(Vec<u8>, bool)>
     None
 }
 
-/// `export ns` (`x`) or `public ns` run in the current module (`pr.declare_public`, #2354): the error, if
-/// any, with the names before it declared.
-pub fn declare_public(p: &mut Process, x: bool, ns: &[Vec<u8>]) -> Option<Exception>
-    ensures { result ≡ (pr.declare_public x ns.now p.old).0 }
-    ensures process { p.new ≡ (pr.declare_public x ns.now p.old).1 }
+/// `export ns` (`x`) or `public ns` run in the current module, the names alone (`pr.declare_names`, #2354):
+/// the error, if any, with the names before it declared.
+fn declare_names(p: &mut Process, x: bool, ns: &[Vec<u8>]) -> Option<Exception>
+    ensures { result ≡ (pr.declare_names x ns.now p.old).0 }
+    ensures process { p.new ≡ (pr.declare_names x ns.now p.old).1 }
 {
     let c = p.current;
     if c >= 3 {
@@ -1528,6 +1569,34 @@ pub fn declare_public(p: &mut Process, x: bool, ns: &[Vec<u8>]) -> Option<Except
         }
     }
     declare_all(b"Main", ns, x, &mut p.store.space.publics)
+}
+
+/// How many names module `k` has declared public or exported (`length` of `pr.module_publics`, #2876).
+fn publics_len(p: &Process, k: u32) -> usize
+    ensures { result ≡ length (pr.module_publics k p.now) }
+{
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < p.store.modules.len() {
+            return p.store.modules[j].space.publics.len();
+        }
+    }
+    p.store.space.publics.len()
+}
+
+/// `export ns` (`x`) or `public ns` run in the current module (`pr.declare_public`, #2354): the error, if
+/// any, with the names before it declared. An `export` that declares a name advances the version once
+/// (#2876), as 1.14's `jl_module_public` does; `public` advances nothing.
+pub fn declare_public(p: &mut Process, x: bool, ns: &[Vec<u8>]) -> Option<Exception>
+    ensures { result ≡ (pr.declare_public x ns.now p.old).0 }
+    ensures process { p.new ≡ (pr.declare_public x ns.now p.old).1 }
+{
+    let c = p.current;
+    let before = publics_len(p, c);
+    let e = declare_names(p, x, ns);
+    let grew = before < publics_len(p, c);
+    store::bump(p, x & grew);
+    e
 }
 
 /// Whether `k` is among `xs` (`pr.has_index`).
@@ -1544,27 +1613,30 @@ pub fn has_index(k: u32, xs: &[u32]) -> bool
 
 /// `using` of module `k` in the current module (`pr.add_using`, #2354; 1.14's `jl_module_using`): nothing
 /// for the module itself, Main or Core; Base makes a `baremodule` see its exports; a user module takes the
-/// current one among its users, once.
-pub fn add_using(k: u32, p: &mut Process)
-    ensures { p.new ≡ pr.add_using k p.old }
+/// current one among its users, once. A new entry advances the version if `v` (#2876).
+pub fn add_using(v: bool, k: u32, p: &mut Process)
+    ensures { p.new ≡ pr.add_using v k p.old }
 {
     let c = p.current;
     if k == c || k == 0 || k == 2 {
         return;
     }
     if k == 1 {
+        let b = cur_bare(p);
         if c >= 3 {
             let j = (c - 3) as usize;
             if j < p.store.modules.len() {
                 p.store.modules[j].bare = false;
             }
         }
+        store::bump(p, v & b);
         return;
     }
     let i = (k - 3) as usize;
     if i < p.store.modules.len() {
         if !has_index(c, &p.store.modules[i].space.users) {
             p.store.modules[i].space.users.push(c);
+            store::bump(p, v);
         }
     }
 }

@@ -203,8 +203,13 @@ partitions need the ranges, and the messages print world numbers.
     stamp `w` and opens a new one at `w+1` (`rebind_at`), and the process's writers advance `W`
     by exactly that (`Process.bump`); a write to the cell alone advances nothing. A typed `Any`
     global and a plain assigned one are the same kind, as in 1.14. `Base.get_world_counter()`
-    reads `W` (`Reflect.world_call`). `tests/conformance/run/world_count_*.jl` hold the table's
-    binding and function rows to rc2. An assignment that makes a new binding also moves the frame's
+    reads `W` (`Reflect.world_call`). A type's declaration declares a new name weakly first, as 1.14
+    lowers it (`Process.cur_declare_const`, but a closure's type); a module's standard names are bound
+    from world 0 on (`Process.module_put_initial`, as `jl_set_initial_const`); an `export` that declares
+    a name advances `W` once for the statement, `public` not at all; a new `using` entry advances it,
+    one world for the statement with the name it binds. `tests/conformance/run/world_count_*.jl` hold
+    the table's rows to rc2, but a parametric struct's (its constructors aren't methods in Verne's
+    table, so it counts 2, not 4) and `primitive type`'s (not supported yet). An assignment that makes a new binding also moves the frame's
     `cw` to the new `W` (`EvalIr.after_bind`, `Reval.bind_moved`, the tree's `set_global`): 1.14's
     lowering declares the global and emits `latestworld` before such an assignment, so the code after
     it reads the binding. A declaration (`declare_global`, `const`, a type) moves nothing: lowered code
