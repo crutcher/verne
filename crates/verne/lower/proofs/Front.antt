@@ -18,7 +18,7 @@ from Rattle.ast.specs.Lemmas.Spine use spine-apply, spine-of-apply
 from Rattle.lower.crate.proofs.Refine use Supp, SuppNode, SuppCall, Each, Links, EachArg
 from Rattle.lower.crate.proofs.Refine use lower-refines, Refines, rctx0, state0, ctx0
 from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
-from Rattle.eval.specs.Lemmas.Partitions use AllOpenBy, AllOpenBy-append, find_at-open, module_globals-open, opened_at-open, leb-trans
+from Rattle.eval.specs.Lemmas.Partitions use AllOpenBy, AllOpenBy-append, find_at-open, module_globals-open, opened_at-open, leb-trans, join-split
 from Rattle.ir.specs.Linear use Linear, renumber
 from Rattle.ir.specs.Lemmas.Renumber use count
 from Rattle.ir.specs use CodeInfo
@@ -102,6 +102,22 @@ abbrev pub opened_by : ℕ → List Binding → Bool
 opened_by v [] = true
 opened_by v (g ∷ gs) = leb (Binding.opened g) v && opened_by v gs
 
+-- Whether every binding holds a value (#3538). A binding with none is, to a process, a global of type `Any`
+-- (`e.held_kind`), which `setglobal!` and `Core.get_binding_type` reach through the definitions
+-- (`md.typed_target`), and the tree evaluator refuses (R2515): the states agree on those only while every
+-- binding holds a value. Every other lemma below holds for any bindings.
+abbrev pub has_value : Option Value → Bool
+has_value (some v) = true
+has_value none = false
+
+abbrev pub all_held : List Binding → Bool
+all_held [] = true
+all_held (g ∷ gs) = has_value (Binding.value g) && all_held gs
+
+-- Both: every binding opened by `v`, and holding a value.
+abbrev pub settled_by : ℕ → List Binding → Bool
+settled_by v gs = opened_by v gs && all_held gs
+
 abbrev pub Matches : State → rv.RState → Type 0
 Matches s rs = (st.globals_of (rv.RState.process rs) ≡ module_globals ++ globals_of (State.globals s))
   × (Process.trace (rv.RState.process rs) ≡ State.trace s)
@@ -116,15 +132,41 @@ Matches s rs = (st.globals_of (rv.RState.process rs) ≡ module_globals ++ globa
   × (st.seals_of (rv.RState.process rs) ≡ State.seals s)
   -- Every binding opened by the state's version, which is at most the newest (#2876): `reval` reads each
   -- at its version as the tree evaluator reads it.
-  × ((opened_by (State.at s) (State.globals s) && leb (State.at s) (State.version s)) ≡ true)
+  × ((settled_by (State.at s) (State.globals s) && leb (State.at s) (State.version s)) ≡ true)
 
 -- ---- Reading and writing globals
 
--- A name's binding among the globals is its value, assigned, if `eval` has one.
+-- A name's binding's cell, if `eval` has a binding for it (#3538: none in the cell, declared with no value).
+abbrev pub entry : List ℕ → List Binding → Option (Option Value)
+entry n [] = none
+entry n (g ∷ gs) = cond (same (Binding.name g) n) (some (Binding.value g)) (entry n gs)
+
+-- A name's binding among the globals is its cell's kind (`e.held_kind`), if `eval` has one.
 pub find-globals_of : (n : List ℕ) (gs : List Binding)
-    → find n (globals_of gs) ≡ elim (lookup n gs) [ | some v ↦ some (assigned v) | none ↦ none ]
+    → find n (globals_of gs) ≡ elim (entry n gs) [ | some c ↦ some (e.held_kind c) | none ↦ none ]
 find-globals_of n [] = refl
-find-globals_of n (g ∷ gs) = grind (find-globals_of n gs)
+find-globals_of n (g ∷ gs) = grind (find-globals_of n gs, join-split (e.held_kind (Binding.value g)))
+
+-- `lookup` and `fresh` read the same cell.
+pub lookup-entry : (n : List ℕ) (gs : List Binding) → lookup n gs ≡ elim (entry n gs) [ | some c ↦ c | none ↦ none ]
+lookup-entry n [] = refl
+lookup-entry n (g ∷ gs) = grind (lookup-entry n gs)
+
+pub fresh-entry : (n : List ℕ) (gs : List Binding) → fresh n gs ≡ elim (entry n gs) [ | some c ↦ false | none ↦ true ]
+fresh-entry n [] = refl
+fresh-entry n (g ∷ gs) = grind (fresh-entry n gs)
+
+-- With every binding holding a value, no cell is empty.
+pub entry-held : (n : List ℕ) (gs : List Binding) → all_held gs ≡ true → entry n gs ≡ some none → ⊥
+entry-held n [] h q0 = absurd (grind (q0))
+entry-held n (g ∷ gs) h q0 =
+  elim (dec (same (Binding.name g) n)) [
+    | inl t ↦ elim (Binding.value g) as (λ o. Binding.value g ≡ o → ⊥) [
+        | some v ↦ λ q. absurd (grind (t, q0, q))
+        | none ↦ λ q. absurd (grind (h, q))
+      ] refl
+    | inr f ↦ entry-held n gs (and-r _ _ h) (grind (f, q0))
+  ]
 
 -- Main's module constants come first (#2352): a module's name finds its constant, any other name what
 -- follows them. `named_module` tests the names in `module_globals`' order.
@@ -148,14 +190,14 @@ base_seen-nil n = grind (base_read-nil n)
 pub globals_of-open : (v : ℕ) (gs : List Binding) → opened_by v gs ≡ true → AllOpenBy v (globals_of gs)
 globals_of-open v [] h = tt
 globals_of-open v (g ∷ gs) h =
-  (opened_at-open v (Binding.opened g) (Binding.name g) (assigned (Binding.value g)) (and-l _ _ h), globals_of-open v gs (and-r _ _ h))
+  (opened_at-open v (Binding.opened g) (Binding.name g) (e.held_kind (Binding.value g)) (and-l _ _ h), globals_of-open v gs (and-r _ _ h))
 
 -- So `reval`'s process holds Main's bindings each opened by its version.
 pub matches-open : (s : State) (rs : rv.RState) → Matches s rs → AllOpenBy (rv.RState.at rs) (st.globals_of (rv.RState.process rs))
 matches-open s rs m = subst (λ gl. AllOpenBy (rv.RState.at rs) gl) (sym m.0)
   (subst (λ v. AllOpenBy v (module_globals ++ globals_of (State.globals s))) (sym m.8)
     (AllOpenBy-append (State.at s) module_globals (globals_of (State.globals s)) (module_globals-open (State.at s))
-      (globals_of-open (State.at s) (State.globals s) (and-l _ _ m.10))))
+      (globals_of-open (State.at s) (State.globals s) (and-l _ _ (and-l _ _ m.10)))))
 
 -- A later version: every binding still opened by it.
 pub opened_by-mono : (v u : ℕ) (gs : List Binding) → opened_by v gs ≡ true → leb v u ≡ true → opened_by u gs ≡ true
@@ -164,6 +206,21 @@ opened_by-mono v u (g ∷ gs) h le =
   let a = leb-trans (Binding.opened g) v u (and-l _ _ h) le in
   let r = opened_by-mono v u gs (and-r _ _ h) le in
   grind (a, r)
+
+-- Both, at a later version.
+pub settled_by-mono : (v u : ℕ) (gs : List Binding) → settled_by v gs ≡ true → leb v u ≡ true → settled_by u gs ≡ true
+settled_by-mono v u gs h le =
+  let o = opened_by-mono v u gs (and-l _ _ h) le in
+  grind (o, and-r (opened_by v gs) (all_held gs) h)
+
+-- A global bound holds a value, as every other binding still does.
+pub bind-held : (w : ℕ) (n : List ℕ) (v : Value) (gs : List Binding) → all_held gs ≡ true → all_held (bind w n v gs) ≡ true
+bind-held w n v [] h = refl
+bind-held w n v (g ∷ gs) h =
+  elim (dec (same (Binding.name g) n)) [
+    | inl t ↦ grind (t, and-r (has_value (Binding.value g)) (all_held gs) h)
+    | inr f ↦ grind (f, h, bind-held w n v gs (and-r _ _ h))
+  ]
 
 -- A global bound at stamp `w`: its bindings opened by `u` if they were, and `u` is past `w` for a new one.
 pub bind-opened : (w u : ℕ) (n : List ℕ) (v : Value) (gs : List Binding) → opened_by u gs ≡ true
@@ -179,10 +236,10 @@ bind-opened w u n v (g ∷ gs) h c =
 
 -- `set_global` keeps every binding opened by the state's version, at most the newest (#2876): a new one
 -- opens at the version it advances to, which the state moves to.
-pub set_global-opened : (n : List ℕ) (v : Value) (s : State)
+pub set_global-opened0 : (n : List ℕ) (v : Value) (s : State)
     → (opened_by (State.at s) (State.globals s) && leb (State.at s) (State.version s)) ≡ true
     → (opened_by (State.at (set_global n v s)) (State.globals (set_global n v s)) && leb (State.at (set_global n v s)) (State.version (set_global n v s))) ≡ true
-set_global-opened n v s h =
+set_global-opened0 n v s h =
   let o = and-l _ _ h in
   let le = and-r _ _ h in
   elim (dec (fresh n (State.globals s))) [
@@ -201,43 +258,73 @@ set_global-opened n v s h =
         grind (f, b, le)
   ]
 
--- So a name reads alike: a module's name as the module, any other as before. `reval` reads at its version
--- (#2877), through the partition that covers it, which is the binding's one whole partition.
+-- And every binding still holds a value (#3538).
+pub set_global-opened : (n : List ℕ) (v : Value) (s : State)
+    → (settled_by (State.at s) (State.globals s) && leb (State.at s) (State.version s)) ≡ true
+    → (settled_by (State.at (set_global n v s)) (State.globals (set_global n v s)) && leb (State.at (set_global n v s)) (State.version (set_global n v s))) ≡ true
+set_global-opened n v s h0 =
+  let hb = bind-held (e.t_stamp s) n v (State.globals s) (and-r _ _ (and-l _ _ h0)) in
+  let h : (opened_by (State.at s) (State.globals s) && leb (State.at s) (State.version s)) ≡ true = grind (h0) in
+  let r = set_global-opened0 n v s h in
+  grind (r, hb)
+
+-- So a name reads alike: a module's name as the module, any other as before; a global with no value
+-- (#3538) as the process's of type `Any` with none. `reval` reads at its version (#2877), through the
+-- partition that covers it, which is the binding's one whole partition.
 pub read-agrees : (n : List ℕ) (s : State) (rs : rv.RState) → Matches s rs
     → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s
 read-agrees n s rs m =
   let fm = find-modules n (globals_of (State.globals s)) in
   let f = find-globals_of n (State.globals s) in
+  let le = lookup-entry n (State.globals s) in
+  let fe = fresh-entry n (State.globals s) in
   let rn = read_global-open (rv.RState.at rs) n (rv.RState.process rs) m.4 (matches-open s rs m) in
   elim (named_module n) as (λ o. named_module n ≡ o → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s) [
     | some md ↦ λ nm. grind (rn, m.0, m.6, fm, nm)
     | none ↦ λ nm.
-        elim (lookup n (State.globals s)) as (λ o. lookup n (State.globals s) ≡ o → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s) [
-          | some v ↦ λ eq. grind (rn, m.0, m.6, fm, nm, f, eq)
-          | none ↦ λ eq. grind (rn, m.0, m.6, fm, nm, f, eq, base_seen-nil n)
+        elim (entry n (State.globals s)) as (λ o. entry n (State.globals s) ≡ o → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s) [
+          | some c ↦ λ eq. elim c as (λ c2. entry n (State.globals s) ≡ some c2 → read_global (rv.RState.at rs) n (rv.RState.process rs) ≡ read_var n s) [
+              | some v ↦ λ eq2. grind (rn, m.0, m.6, fm, nm, f, le, fe, eq2)
+              | none ↦ λ eq2. grind (rn, m.0, m.6, fm, nm, f, le, fe, eq2)
+            ] eq
+          | none ↦ λ eq. grind (rn, m.0, m.6, fm, nm, f, le, fe, eq, base_seen-nil n)
         ] refl
   ] refl
 
--- Every global that isn't a module's is assignable: each is assigned, or there is none.
+-- Every global that isn't a module's is assignable: each is assigned, of type `Any` with no value (#3538),
+-- or there is none.
 pub assignable-globals_of : (n : List ℕ) (gs : List Binding) → named_module n ≡ none
     → assignable (find n (module_globals ++ globals_of gs)) ≡ true
 assignable-globals_of n gs nm =
   let fm = find-modules n (globals_of gs) in
   let f = find-globals_of n gs in
-  elim (lookup n gs) as (λ o. lookup n gs ≡ o → assignable (find n (module_globals ++ globals_of gs)) ≡ true) [
-    | some v ↦ λ eq. grind (fm, nm, f, eq)
+  elim (entry n gs) as (λ o. entry n gs ≡ o → assignable (find n (module_globals ++ globals_of gs)) ≡ true) [
+    | some c ↦ λ eq. elim c as (λ c2. entry n gs ≡ some c2 → assignable (find n (module_globals ++ globals_of gs)) ≡ true) [
+        | some v ↦ λ eq2. grind (fm, nm, f, eq2)
+        | none ↦ λ eq2. grind (fm, nm, f, eq2)
+      ] eq
     | none ↦ λ eq. grind (fm, nm, f, eq)
   ] refl
 
 -- Assigning a global is `eval`'s `bind`, from the same version (#2876).
 pub assign-globals_of : (w : ℕ) (n : List ℕ) (v : Value) (gs : List Binding) → assign w n v (globals_of gs) ≡ globals_of (bind w n v gs)
 assign-globals_of w n v [] = refl
-assign-globals_of w n v (g ∷ gs) = grind (assign-globals_of w n v gs)
+assign-globals_of w n v (g ∷ gs) =
+  let r = assign-globals_of w n v gs in
+  elim (Binding.value g) as (λ o. Binding.value g ≡ o → assign w n v (globals_of (g ∷ gs)) ≡ globals_of (bind w n v (g ∷ gs))) [
+    | some u ↦ λ q. grind (r, q)
+    | none ↦ λ q. grind (r, q)
+  ] refl
 
 -- And it moves a partition exactly when `eval`'s binding is new (#2876).
 pub moves-globals_of : (n : List ℕ) (v : Value) (gs : List Binding) → pr.moves n (assigned v) (globals_of gs) ≡ fresh n gs
 moves-globals_of n v [] = refl
-moves-globals_of n v (g ∷ gs) = grind (moves-globals_of n v gs)
+moves-globals_of n v (g ∷ gs) =
+  let r = moves-globals_of n v gs in
+  elim (Binding.value g) as (λ o. Binding.value g ≡ o → pr.moves n (assigned v) (globals_of (g ∷ gs)) ≡ fresh n (g ∷ gs)) [
+    | some u ↦ λ q. grind (r, q)
+    | none ↦ λ q. grind (r, q)
+  ] refl
 
 -- An outcome and a flow correspond: the same value, the same exception, or `eval`'s fuel running out
 -- (`StackOverflowError`) as `reval`'s `starved`.
@@ -321,37 +408,42 @@ store-found k vs gs a h =
   let nm = store-not-module k vs (globals_of gs) a h in
   let fm = find-modules a.1 (globals_of gs) in
   let f = find-globals_of a.1 gs in
-  elim (lookup a.1 gs) as (λ o. lookup a.1 gs ≡ o → fresh a.1 gs ≡ false) [
-    | some v ↦ λ eq. grind (eq)
+  let fe = fresh-entry a.1 gs in
+  elim (entry a.1 gs) as (λ o. entry a.1 gs ≡ o → fresh a.1 gs ≡ false) [
+    | some c ↦ λ eq. grind (fe, eq)
     | none ↦ λ eq. absurd (grind (nb, nm, fm, f, eq))
   ] refl
 
--- No global the tree evaluator holds has a type (#2352): each is a module's constant or assigned, so a
--- call on a module stores no typed global there (`typed_target`).
-pub held-none : (x : List ℕ) (gs : List Binding) → type_held (find x (module_globals ++ globals_of gs)) ≡ none
-held-none x gs =
+-- No global the tree evaluator holds while each holds a value has a type (#2352): each is a module's
+-- constant or assigned, so a call on a module stores no typed global there (`typed_target`). (One with no
+-- value is of type `Any`, #3538: `all_held`.)
+pub held-none : (x : List ℕ) (gs : List Binding) → all_held gs ≡ true → type_held (find x (module_globals ++ globals_of gs)) ≡ none
+held-none x gs ah =
   let fm = find-modules x (globals_of gs) in
   let f = find-globals_of x gs in
   elim (named_module x) as (λ o. named_module x ≡ o → type_held (find x (module_globals ++ globals_of gs)) ≡ none) [
     | some mo ↦ λ nm. grind (fm, nm)
     | none ↦ λ nm.
-        elim (lookup x gs) as (λ o. lookup x gs ≡ o → type_held (find x (module_globals ++ globals_of gs)) ≡ none) [
-          | some v ↦ λ eq. grind (fm, nm, f, eq)
+        elim (entry x gs) as (λ o. entry x gs ≡ o → type_held (find x (module_globals ++ globals_of gs)) ≡ none) [
+          | some c ↦ λ eq. elim c as (λ c2. entry x gs ≡ some c2 → type_held (find x (module_globals ++ globals_of gs)) ≡ none) [
+              | some v ↦ λ eq2. grind (fm, nm, f, eq2)
+              | none ↦ λ eq2. absurd (entry-held x gs ah eq2)
+            ] eq
           | none ↦ λ eq. grind (fm, nm, f, eq)
         ] refl
   ] refl
 
-pub typed-none : (k : ℕ) (vs : List Value) (gs : List Binding) → md.typed_target k vs (module_globals ++ globals_of gs) ≡ none
-typed-none k vs gs =
+pub typed-none : (k : ℕ) (vs : List Value) (gs : List Binding) → all_held gs ≡ true → md.typed_target k vs (module_globals ++ globals_of gs) ≡ none
+typed-none k vs gs ah =
   elim (md.set_args vs) as (λ o. md.set_args vs ≡ o → md.typed_target k vs (module_globals ++ globals_of gs) ≡ none) [
     | some t ↦ λ sa.
         elim (md.binding_args vs) as (λ o. md.binding_args vs ≡ o → md.typed_target k vs (module_globals ++ globals_of gs) ≡ none) [
-          | some u ↦ λ ba. grind (sa, ba, held-none t.1 gs, held-none u.1 gs)
-          | none ↦ λ ba. grind (sa, ba, held-none t.1 gs)
+          | some u ↦ λ ba. grind (sa, ba, held-none t.1 gs ah, held-none u.1 gs ah)
+          | none ↦ λ ba. grind (sa, ba, held-none t.1 gs ah)
         ] refl
     | none ↦ λ sa.
         elim (md.binding_args vs) as (λ o. md.binding_args vs ≡ o → md.typed_target k vs (module_globals ++ globals_of gs) ≡ none) [
-          | some u ↦ λ ba. grind (sa, ba, held-none u.1 gs)
+          | some u ↦ λ ba. grind (sa, ba, held-none u.1 gs ah)
           | none ↦ λ ba. grind (sa, ba)
         ] refl
   ] refl
@@ -1228,7 +1320,7 @@ named-flow n vs ws s1 rs1 eq m =
             → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1) [
           | true ↦ λ mc.
               let G = state_globals s1 in
-              let tn : md.typed_target (b.op_of n) vs G ≡ none = typed-none (b.op_of n) vs (State.globals s1) in
+              let tn : md.typed_target (b.op_of n) vs G ≡ none = typed-none (b.op_of n) vs (State.globals s1) (and-r _ _ (and-l _ _ m.10)) in
               let tw : md.typed_target (b.op_of n) ws (st.globals_of (rv.RState.process rs1)) ≡ none = grind (tn, eq, m.0) in
               elim (md.module_store (b.op_of n) vs G []) as (λ o. md.module_store (b.op_of n) vs G [] ≡ o
                   → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1) [
@@ -2616,7 +2708,7 @@ abbrev pub MatchesGT : State → Process → Type 0
 MatchesGT s q = (st.globals_of q ≡ module_globals ++ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
   × (st.defs_of q ≡ State.defs s) × (st.heap_of q ≡ State.heap s) × (st.modules_of q ≡ [])
   × (Process.current q ≡ 0) × (st.base_globals_of q ≡ []) × (st.newest q ≡ State.version s) × (st.seals_of q ≡ State.seals s)
-  × (opened_by (State.version s) (State.globals s) ≡ true)
+  × (settled_by (State.version s) (State.globals s) ≡ true)
 
 -- The same, in a run of statements: the program has defined nothing (no bodies), as M4's statements
 -- define nothing.
@@ -2634,10 +2726,10 @@ pub runs-of : (ci : XCode) (p : Process) (o : Outcome) (fl : rv.Flow) (s1 : Stat
     → OutRel o fl → Matches s1 rs1 → Refines ci p fl rs1 → RunsAs ci p o s1
 runs-of ci p (ok v) (rv.value w) s1 rs1 eq m rf =
   (rf.0, rv.RState.process rs1,
-   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (ok z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1) (State.version s1) (State.globals s1) (and-l _ _ m.10) (and-r _ _ m.10)))
+   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (ok z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, settled_by-mono (State.at s1) (State.version s1) (State.globals s1) (and-l _ _ m.10) (and-r _ _ m.10)))
 runs-of ci p (thrown x) (rv.threw y) s1 rs1 eq m rf =
   inr (rf.0, rv.RState.process rs1,
-   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (thrown z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, opened_by-mono (State.at s1) (State.version s1) (State.globals s1) (and-l _ _ m.10) (and-r _ _ m.10)))
+   (λ f. subst (λ z. eval_ir (rf.0 + f) ci p ≡ (finished (thrown z), rv.RState.process rs1)) (sym eq) (sym (s_eval_ir-flat (rf.0 + f) ci p) ∙ rf.1 f)), (m.0, m.1, m.2, m.3, m.4, m.5, m.6, m.7, m.9, settled_by-mono (State.at s1) (State.version s1) (State.globals s1) (and-l _ _ m.10) (and-r _ _ m.10)))
 runs-of ci p (thrown x) rv.starved s1 rs1 eq m rf = inl eq
 runs-of ci p o fl s1 rs1 eq m rf = absurd eq
 
