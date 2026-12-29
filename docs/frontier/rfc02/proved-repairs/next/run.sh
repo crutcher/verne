@@ -51,8 +51,8 @@ export_method Rc2 ca0c5c992f978e223b91217c95ee1c758f5b1eba
 cd "$work"
 printf 'pub mod %s\n' Code Save Replay History Select Rc2 First Latest Route Runs Least Repair Guides > src/Lib.antt
 sha256sum --check <<'HASHES'
-6d534f2571addaa26eb74773ed3ff2365735db4dee742f681cb25f5053726581  src/Latest.antt
-ffcb57acef95eb270e1930ad5bd46307e193494276a96cdea10b6fb3c51ad3d3  src/First.antt
-0c00315e0d260723b7efe85d3690079f8141237c53b6e6edecbce490c2a5d85f  src/Rc2.antt
+83473e9d4c3fd709dc44502c06d91fb5f16f91fecfd84d97369206ba39e0a4bf  src/Latest.antt
+760c7af60a0da67ae651aa0b073621db61c76a29c4bd02c31b1d4d37416bdb6d  src/First.antt
+cb853d922cd0b6e96a3abd72a3c11d11d965e2829b7a7b56f38d061f18b41ccb  src/Rc2.antt
 HASHES
 "$antt" check ${CHECK_CACHE---no-cache} -j 1 --process-memory 4GiB src
