@@ -3,7 +3,10 @@
 - **Status:** Decided by the maintainer on #2479 (2026-12-26), after a design discussion with the
   coordinator. Recorded here. Layer 2 is in the code since #2872: eval's `Store` (`specs/Process.antt`,
   read and replaced through `specs/Store.antt`), which `Process` holds beside the trace and the current
-  module; the other layers are what cases 0002 to 0005 build.
+  module. Its version is world age (#2873), bindings carry partitions with version ranges (#2875,
+  #2877), and layer 3's frame holds only a version handle (#2878). World age's laws are built as laws
+  of the store (#2880: eval's `lemmas/WorldAge.antt`, with the run invariant in `Aged.antt` and
+  `AgedRun.antt`). The other layers are what cases 0002 to 0005 build.
 - **Amends:** decision 1's "the binding may read and change the process" and decision 2's "State on the C
   side". The layers below say where each kind of state lives instead.
 

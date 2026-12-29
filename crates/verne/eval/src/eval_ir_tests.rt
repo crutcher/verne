@@ -11,7 +11,7 @@ use crate::foreign::Refusing;
 use crate::process::start;
 use crate::store;
 use crate::process::{find, BindingKind, Event, Stream};
-use crate::binding::{Binding, Env as Host, Wrote};
+use crate::binding::{Binding, Env as Host, Failing, Wrote};
 
 ghost { use Rattle.eval.specs.Binding as bd };
 
@@ -289,6 +289,7 @@ fn declares(n: &[u8], owned: bool) -> xir::XCode {
         s.push(Stmt::Call(xs));
     }
     s.push(Stmt::DeclareFunction(n.to_vec()));
+    s.push(Stmt::LatestWorld);
     let k = s.len() + 1;
     s.push(Stmt::Atom(Operand::Global(Module::Main, n.to_vec())));
     s.push(Stmt::Ret(Operand::Ssa(k)));
@@ -650,7 +651,7 @@ fn the_machine_runs_as_the_recursion() -> u8
 
 /// A host's `Semantics` sets the call depth on both roots (#2415): `fact(3)` nests three calls, so it returns
 /// 6 with a call depth of 3 and overflows with 2, by the recursion (`eval_ir_in_under`, given an `Env`) and
-/// the machine (`s_eval_ir_in_under`, given its `Semantics` and foreign binding) alike. Shallow enough for the test's own stack.
+/// the machine (`s_eval_ir_in_under`, given the same `Env`) alike. Shallow enough for the test's own stack.
 #[test]
 #[partial]
 fn a_semantics_sets_the_call_depth() -> u8
@@ -674,7 +675,7 @@ fn a_semantics_sets_the_call_depth() -> u8
             let heard: Vec<Event> = Vec::new();
             let mut host = Host { semantics: sem, binding: heard, foreign: Refusing {} };
             let (run, _) = eval_ir_in_under(1000, &ci, p.clone(), &mut host);
-            let (srun, _) = s_eval_ir_in_under(host.semantics, 1000, &ci, p, &mut host.foreign);
+            let (srun, _) = s_eval_ir_in_under(1000, &ci, p, &mut host);
             if depth == 3 {
                 expect_that_pure!(log, run, eq(Run::returned(Value::Int(6))));
             } else {
@@ -809,6 +810,112 @@ fn the_recursion_hands_each_event_on() -> u8
                 expect_that_pure!(log, *k, eq(1usize));
             }
         }
+        Ok(())
+    }).finish()
+}
+
+/// The machine through a binding (#3370), as the recursion: each `println` of a loop is handed on by
+/// itself as its step ends, the binding hears the trace in order, and the process comes back quiet; the run
+/// is `eval_ir_in`'s.
+#[test]
+#[partial]
+fn the_machine_hands_each_event_on() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // i = 1; while i <= 3; println(i); i = i + 1; end; return i
+        let mut s = Vec::new();
+        s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(int(1))));
+        s.push(call(base(b"<="), vec![Operand::Slot(1), int(3)]));
+        s.push(Stmt::GotoIfNot(Operand::Ssa(2), 8));
+        s.push(call(base(b"println"), vec![Operand::Slot(1)]));
+        s.push(call(base(b"+"), vec![Operand::Slot(1), int(1)]));
+        s.push(Stmt::Assign(Target::ToSlot(1), Rhs::Atom(Operand::Ssa(5))));
+        s.push(Stmt::Goto(2));
+        s.push(Stmt::Ret(Operand::Slot(1)));
+        let ci = code(s, &[b"i"]);
+        for fuel in &[1000u64, 9] {
+            let (whole, p) = eval_ir_in(*fuel, &ci, start());
+            let seen = Batches { events: Vec::new(), sizes: Vec::new() };
+            let mut host = Host { semantics: semantics::profile::testing(), binding: seen, foreign: Refusing {} };
+            let (r, q) = s_eval_ir_in_under(*fuel, &ci, start(), &mut host);
+            expect_that_pure!(log, r, eq(whole));
+            expect_that_pure!(log, q.trace, is_empty());
+            expect_that_pure!(log, host.binding.events, eq(p.trace));
+            for k in &host.binding.sizes {
+                expect_that_pure!(log, *k, eq(1usize));
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
+/// The word of libuv's `EPIPE` (-32), a write's code when the pipe's reader has closed.
+const EPIPE: u32 = 4294967264;
+
+/// rc2's exception for a write to a pipe whose reader has closed: `IOError("write: broken pipe (EPIPE)", -32)`.
+fn broken_pipe() -> Exception {
+    Exception::IOError(b"write: broken pipe (EPIPE)".to_vec(), EPIPE)
+}
+
+/// A run through the failing binding (#3371) by the recursion (`eval_ir_in_under`) and by the machine
+/// (`s_eval_ir_in_under`): how each ended, and the events each binding was told, in order.
+#[partial]
+fn through_failing(fuel: u64, ci: &xir::XCode, on: Stream) -> (Run, Vec<Event>, Run, Vec<Event>) {
+    let mut rec = Host { semantics: semantics::profile::testing(), binding: Failing::new(on, EPIPE), foreign: Refusing {} };
+    let (r, _) = eval_ir_in_under(fuel, ci, start(), &mut rec);
+    let mut mach = Host { semantics: semantics::profile::testing(), binding: Failing::new(on, EPIPE), foreign: Refusing {} };
+    let (s, _) = s_eval_ir_in_under(fuel, ci, start(), &mut mach);
+    (r, rec.binding.events, s, mach.binding.events)
+}
+
+/// A write the binding fails (#3371, #2416) throws rc2's `IOError("write: broken pipe (EPIPE)", -32)` from
+/// the `println`, on both roots: uncaught, it ends the run, after the binding was told the write; inside a
+/// `try`, the catch block runs. Writes to the other stream are written, and the hearing roots
+/// (`eval_ir_in_to`) take every event as written.
+#[test]
+#[partial]
+fn a_failed_write_throws_io_error() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // println(1); return 2
+        let mut s = Vec::new();
+        s.push(call(base(b"println"), vec![int(1)]));
+        s.push(Stmt::Ret(int(2)));
+        let ci = code(s, &[]);
+        let (r, revents, m, mevents) = through_failing(1000, &ci, Stream::Stdout);
+        expect_that_pure!(log, r, eq(Run::threw(broken_pipe())));
+        expect_that_pure!(log, m, eq(Run::threw(broken_pipe())));
+        expect_that_pure!(log, revents.len() > 0 && revents[0] == wrote(b"1\n"), eq(true));
+        expect_that_pure!(log, mevents, eq(revents));
+        // The other stream fails: the write is written, and the run is `eval_ir_in`'s.
+        let (r2, revents2, m2, mevents2) = through_failing(1000, &ci, Stream::Stderr);
+        expect_that_pure!(log, r2, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, m2, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, revents2, eq(vec![wrote(b"1\n")]));
+        expect_that_pure!(log, mevents2, eq(vec![wrote(b"1\n")]));
+        // Heard, not heeded: the failure isn't seen.
+        let mut heard = Failing::new(Stream::Stdout, EPIPE);
+        let (r3, _) = eval_ir_in_to(1000, &ci, start(), &mut heard);
+        expect_that_pure!(log, r3, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, heard.events, eq(vec![wrote(b"1\n")]));
+        // try; println(1); return 2; catch; return 7; end
+        let mut t = Vec::new();
+        t.push(Stmt::Enter(5));
+        t.push(call(base(b"println"), vec![int(1)]));
+        t.push(Stmt::Leave(vec![Operand::Ssa(1)]));
+        t.push(Stmt::Ret(int(2)));
+        t.push(Stmt::PopException(Operand::Ssa(1)));
+        t.push(Stmt::Ret(int(7)));
+        let ct = code(t, &[]);
+        let (r4, revents4, m4, mevents4) = through_failing(1000, &ct, Stream::Stdout);
+        expect_that_pure!(log, r4, eq(Run::returned(Value::Int(7))));
+        expect_that_pure!(log, m4, eq(Run::returned(Value::Int(7))));
+        expect_that_pure!(log, revents4, eq(vec![wrote(b"1\n")]));
+        expect_that_pure!(log, mevents4, eq(revents4));
         Ok(())
     }).finish()
 }
@@ -966,9 +1073,11 @@ fn declares_abstract_types() -> u8
         let next = (types::builtins::COUNT + 4) as u32;
         let mut s = Vec::new();
         s.push(Stmt::DeclareType(b"Shape".to_vec(), any()));
+        s.push(Stmt::LatestWorld);
         s.push(Stmt::DeclareType(b"Shape".to_vec(), any()));
+        s.push(Stmt::LatestWorld);
         s.push(Stmt::Atom(Operand::Global(Module::Main, b"Shape".to_vec())));
-        s.push(Stmt::Ret(Operand::Ssa(3)));
+        s.push(Stmt::Ret(Operand::Ssa(5)));
         let (run, p) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(next, b"Shape".to_vec()))));
         // Declared once: the same declaration again kept it.
@@ -976,15 +1085,19 @@ fn declares_abstract_types() -> u8
         // A subtype of it, and of an abstract builtin.
         let mut t = Vec::new();
         t.push(Stmt::DeclareType(b"Shape".to_vec(), any()));
+        t.push(Stmt::LatestWorld);
         t.push(Stmt::DeclareType(b"Round".to_vec(), Operand::Global(Module::Main, b"Shape".to_vec())));
+        t.push(Stmt::LatestWorld);
         t.push(Stmt::DeclareType(b"Count".to_vec(), Operand::Global(Module::Main, b"Integer".to_vec())));
+        t.push(Stmt::LatestWorld);
         t.push(Stmt::Atom(Operand::Global(Module::Main, b"Round".to_vec())));
-        t.push(Stmt::Ret(Operand::Ssa(4)));
+        t.push(Stmt::Ret(Operand::Ssa(7)));
         let (run2, _) = run_ir(1000, &code(t, &[]));
         expect_that_pure!(log, run2, eq(Run::returned(base::values::stage_type(next + 1, b"Round".to_vec()))));
         // Under a concrete type: Julia's error.
         let mut u = Vec::new();
         u.push(Stmt::DeclareType(b"B".to_vec(), Operand::Global(Module::Main, b"Int".to_vec())));
+        u.push(Stmt::LatestWorld);
         u.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run3, _) = run_ir(1000, &code(u, &[]));
         expect_that_pure!(log, run3, eq(Run::threw(Exception::ErrorException(b"invalid subtyping in definition of B: can only subtype abstract types.".to_vec()))));
@@ -1006,21 +1119,25 @@ fn declares_constants() -> u8
         let k = || -> Operand total_if { ⊤ } { Operand::Global(Module::Main, b"k".to_vec()) };
         let mut s = Vec::new();
         s.push(Stmt::DeclareConst(b"k".to_vec(), Operand::Literal(Value::Int(3))));
+        s.push(Stmt::LatestWorld);
         s.push(Stmt::DeclareConst(b"k".to_vec(), Operand::Literal(Value::Bool(true))));
+        s.push(Stmt::LatestWorld);
         s.push(Stmt::Atom(k()));
-        s.push(Stmt::Ret(Operand::Ssa(3)));
+        s.push(Stmt::Ret(Operand::Ssa(5)));
         let (run, _) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(Value::Bool(true))));
         // A global assigned before: Julia's error.
         let mut t = Vec::new();
         t.push(Stmt::Assign(Target::ToGlobal(Module::Main, b"k".to_vec()), Rhs::Atom(Operand::Literal(Value::Int(1)))));
         t.push(Stmt::DeclareConst(b"k".to_vec(), Operand::Literal(Value::Int(3))));
+        t.push(Stmt::LatestWorld);
         t.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run2, _) = run_ir(1000, &code(t, &[]));
         expect_that_pure!(log, run2, eq(Run::threw(Exception::ErrorException(b"cannot declare Main.k constant; it was already declared global".to_vec()))));
         // A constant assigned: Julia's error.
         let mut u = Vec::new();
         u.push(Stmt::DeclareConst(b"k".to_vec(), Operand::Literal(Value::Int(3))));
+        u.push(Stmt::LatestWorld);
         u.push(Stmt::Assign(Target::ToGlobal(Module::Main, b"k".to_vec()), Rhs::Atom(Operand::Literal(Value::Int(1)))));
         u.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run3, _) = run_ir(1000, &code(u, &[]));
@@ -1076,64 +1193,88 @@ fn declares_untyped_globals() -> u8
         // Weak, strong, and strong over weak, and weak over strong.
         let mut a = Vec::new();
         a.push(declare(b"x", false));
+        a.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(a), eq((Run::returned(Value::Nothing), weak())));
         let mut b = Vec::new();
         b.push(declare(b"x", true));
+        b.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(b), eq((Run::returned(Value::Nothing), strong())));
         let mut c = Vec::new();
         c.push(declare(b"x", false));
+        c.push(Stmt::LatestWorld);
         c.push(declare(b"x", true));
+        c.push(Stmt::LatestWorld);
         c.push(declare(b"x", false));
+        c.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(c), eq((Run::returned(Value::Nothing), strong())));
         // A global with a value, a constant and a typed global stay.
         let mut d = Vec::new();
         d.push(Stmt::Assign(to_x(), one()));
         d.push(declare(b"x", true));
+        d.push(Stmt::LatestWorld);
         d.push(declare(b"x", false));
+        d.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(d), eq((Run::returned(Value::Nothing), Some(BindingKind::Assigned(Value::Int(1))))));
         let mut e = Vec::new();
         e.push(Stmt::DeclareConst(b"x".to_vec(), Operand::Literal(Value::Int(2))));
+        e.push(Stmt::LatestWorld);
         e.push(declare(b"x", true));
+        e.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(e), eq((Run::returned(Value::Nothing), Some(BindingKind::Constant(Value::Int(2))))));
         let mut f = Vec::new();
         f.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        f.push(Stmt::LatestWorld);
         f.push(declare(b"x", true));
+        f.push(Stmt::LatestWorld);
         f.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        f.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(f).0, eq(Run::returned(Value::Nothing)));
         // Assigned after either: a global with the value.
         let mut g = Vec::new();
         g.push(declare(b"x", true));
+        g.push(Stmt::LatestWorld);
         g.push(Stmt::Assign(to_x(), one()));
         expect_that_pure!(log, declared(g), eq((Run::returned(Value::Nothing), Some(BindingKind::Assigned(Value::Int(1))))));
         let mut h = Vec::new();
         h.push(declare(b"x", false));
+        h.push(Stmt::LatestWorld);
         h.push(Stmt::Assign(to_x(), one()));
         expect_that_pure!(log, declared(h), eq((Run::returned(Value::Nothing), Some(BindingKind::Assigned(Value::Int(1))))));
         // A typed declaration and `const`: bound over a weak one, Julia's errors over a strong one.
         let mut i = Vec::new();
         i.push(declare(b"x", false));
+        i.push(Stmt::LatestWorld);
         i.push(Stmt::DeclareConst(b"x".to_vec(), Operand::Literal(Value::Int(2))));
+        i.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(i), eq((Run::returned(Value::Nothing), Some(BindingKind::Constant(Value::Int(2))))));
         let mut j = Vec::new();
         j.push(declare(b"x", true));
+        j.push(Stmt::LatestWorld);
         j.push(Stmt::DeclareConst(b"x".to_vec(), Operand::Literal(Value::Int(2))));
+        j.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(j).0, eq(Run::threw(Exception::ErrorException(b"cannot declare Main.x constant; it was already declared global".to_vec()))));
         let mut k = Vec::new();
         k.push(declare(b"x", false));
+        k.push(Stmt::LatestWorld);
         k.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        k.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(k).0, eq(Run::returned(Value::Nothing)));
         let mut l = Vec::new();
         l.push(declare(b"x", true));
+        l.push(Stmt::LatestWorld);
         l.push(Stmt::DeclareGlobal(b"x".to_vec(), int()));
+        l.push(Stmt::LatestWorld);
         expect_that_pure!(log, declared(l).0, eq(Run::threw(Exception::ErrorException(b"cannot set type for global Main.x. It already has a value or is already set to a different type.".to_vec()))));
         // A read of a declared global with no value, weak or strong: rc1's `UndefVarError` that says so.
         // Other arguments are refused.
         let mut r = Vec::new();
         r.push(declare(b"x", false));
+        r.push(Stmt::LatestWorld);
         r.push(Stmt::Atom(Operand::Global(Module::Main, b"x".to_vec())));
         expect_that_pure!(log, declared(r).0, eq(Run::threw(Exception::UndefVarError(b"x".to_vec(), VarScope::Declared))));
         let mut rs = Vec::new();
         rs.push(declare(b"x", true));
+        rs.push(Stmt::LatestWorld);
         rs.push(Stmt::Atom(Operand::Global(Module::Main, b"x".to_vec())));
         expect_that_pure!(log, declared(rs).0, eq(Run::threw(Exception::UndefVarError(b"x".to_vec(), VarScope::Declared))));
         let mut w = Vec::new();
@@ -1186,9 +1327,11 @@ fn declares_structs() -> u8
         let next = (types::builtins::COUNT + 4) as u32;
         let mut s = Vec::new();
         s.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int()), Vec::new()));
+        s.push(Stmt::LatestWorld);
         s.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int()), Vec::new()));
+        s.push(Stmt::LatestWorld);
         s.push(Stmt::Atom(Operand::Global(Module::Main, b"Point".to_vec())));
-        s.push(Stmt::Ret(Operand::Ssa(3)));
+        s.push(Stmt::Ret(Operand::Ssa(5)));
         let (run, p) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(next, b"Point".to_vec()))));
         // Declared once, concrete, its fields' names kept.
@@ -1197,15 +1340,18 @@ fn declares_structs() -> u8
         // A field's type changed: a new type, mutable.
         let mut t = Vec::new();
         t.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int()), Vec::new()));
+        t.push(Stmt::LatestWorld);
         t.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), true, fields(), types(any()), Vec::new()));
+        t.push(Stmt::LatestWorld);
         t.push(Stmt::Atom(Operand::Global(Module::Main, b"Point".to_vec())));
-        t.push(Stmt::Ret(Operand::Ssa(3)));
+        t.push(Stmt::Ret(Operand::Ssa(5)));
         let (run2, p2) = run_ir(1000, &code(t, &[]));
         expect_that_pure!(log, run2, eq(Run::returned(base::values::stage_type(next + 1, b"Point".to_vec()))));
         expect_that_pure!(log, last_decl(&store::defs_of(&p2).decls), eq((4, 2, 2)));
         // Under a concrete type: Julia's error.
         let mut u = Vec::new();
         u.push(Stmt::DeclareStruct(b"B".to_vec(), int(), false, fields(), types(int()), Vec::new()));
+        u.push(Stmt::LatestWorld);
         u.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run3, _) = run_ir(1000, &code(u, &[]));
         expect_that_pure!(log, run3, eq(Run::threw(Exception::ErrorException(b"invalid subtyping in definition of B: can only subtype abstract types.".to_vec()))));
@@ -1216,6 +1362,7 @@ fn declares_structs() -> u8
         let mut one: Vec<Vec<u8>> = Vec::new();
         one.push(b"a".to_vec());
         w.push(Stmt::DeclareStruct(b"Q".to_vec(), any(), false, one, odd, Vec::new()));
+        w.push(Stmt::LatestWorld);
         w.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run4, _) = run_ir(1000, &code(w, &[]));
         expect_that_pure!(log, run4, eq(Run::threw(Exception::TypeErrorIn(Box::new(b"Q".to_vec()), Box::new(b"type definition".to_vec()), Box::new(b"Type".to_vec()), Box::new(Value::Int(3))))));
@@ -1572,6 +1719,7 @@ fn declares_parametric_structs() -> u8
             let mut ps = Vec::new();
             ps.push(Operand::Ssa(1));
             s.push(Stmt::DeclareStruct(b"P".to_vec(), core(b"Any"), false, fs, ts, ps));
+            s.push(Stmt::LatestWorld);
             for x in rest {
                 s.push(x);
             }
@@ -1590,7 +1738,7 @@ fn declares_parametric_structs() -> u8
         let mut r = Vec::new();
         r.push(apply(&[b"Int"]));
         r.push(apply(&[b"Int"]));
-        r.push(Stmt::Ret(Operand::Ssa(4)));
+        r.push(Stmt::Ret(Operand::Ssa(5)));
         let (run, p) = run_ir(1000, &code(program(r), &[]));
         let n = store::defs_of(&p).decls.len();
         expect_that_pure!(log, n, eq(crate::process::start_defs().decls.len() + 1));
@@ -1612,13 +1760,13 @@ fn declares_parametric_structs() -> u8
         call.push(core(b"typeof"));
         call.push(main(b"P"));
         t.push(Stmt::Call(call));
-        t.push(Stmt::Ret(Operand::Ssa(3)));
+        t.push(Stmt::Ret(Operand::Ssa(4)));
         let (run2, _) = run_ir(1000, &code(program(t), &[]));
         expect_that_pure!(log, run2, eq(Run::returned(base::values::stage_type(types::builtins::UNIONALL, b"UnionAll".to_vec()))));
         // `P{String}`: the bound's `TypeError`.
         let mut u = Vec::new();
         u.push(apply(&[b"String"]));
-        u.push(Stmt::Ret(Operand::Ssa(3)));
+        u.push(Stmt::Ret(Operand::Ssa(4)));
         let (run3, _) = run_ir(1000, &code(program(u), &[]));
         let string = match types::type_of::type_value(b"String") {
             Some((h, n)) => base::values::stage_type(h, n),
@@ -1635,9 +1783,9 @@ fn declares_parametric_structs() -> u8
         let mut ap = Vec::new();
         ap.push(core(b"apply_type"));
         ap.push(main(b"P"));
-        ap.push(Operand::Ssa(3));
+        ap.push(Operand::Ssa(4));
         v.push(Stmt::Call(ap));
-        v.push(Stmt::Ret(Operand::Ssa(4)));
+        v.push(Stmt::Ret(Operand::Ssa(5)));
         let (run5, _) = run_ir(1000, &code(program(v), &[]));
         expect_that_pure!(log, type_shown(&run5), eq(b"GP{S}".to_vec()));
         let mut y = Vec::new();
@@ -1646,13 +1794,13 @@ fn declares_parametric_structs() -> u8
         ty.push(main(b"Type"));
         ty.push(main(b"P"));
         y.push(Stmt::Call(ty));
-        y.push(Stmt::Ret(Operand::Ssa(3)));
+        y.push(Stmt::Ret(Operand::Ssa(4)));
         let (run6, _) = run_ir(1000, &code(program(y), &[]));
         expect_that_pure!(log, type_shown(&run6), eq(b"GType{P}".to_vec()));
         // `P{Int, Int}`: not yet.
         let mut w = Vec::new();
         w.push(apply(&[b"Int", b"Int"]));
-        w.push(Stmt::Ret(Operand::Ssa(3)));
+        w.push(Stmt::Ret(Operand::Ssa(4)));
         let (run4, _) = run_ir(1000, &code(program(w), &[]));
         expect_that_pure!(log, run4, eq(Run::threw(Exception::Refused(3022))));
         Ok(())
@@ -1685,13 +1833,14 @@ fn makes_instances() -> u8
         let made = |n: usize, m: bool| -> Run total_if { ⊤ } {
             let mut s = Vec::new();
             s.push(declared(m));
+            s.push(Stmt::LatestWorld);
             let mut xs = Vec::new();
             xs.push(point());
             for k in 0..n {
                 xs.push(Operand::Literal(Value::Int(k as u64)));
             }
             s.push(Stmt::NewStruct(xs));
-            s.push(Stmt::Ret(Operand::Ssa(2)));
+            s.push(Stmt::Ret(Operand::Ssa(3)));
             run_ir(1000, &code(s, &[])).0
         };
         let mut fields = Vec::new();
@@ -1699,6 +1848,7 @@ fn makes_instances() -> u8
         fields.push(Value::Int(1));
         let mut s = Vec::new();
         s.push(Stmt::DeclareType(b"Shape".to_vec(), any()));
+        s.push(Stmt::LatestWorld);
         let mut xs = Vec::new();
         xs.push(Operand::Global(Module::Main, b"Shape".to_vec()));
         s.push(Stmt::NewStruct(xs));
@@ -1724,13 +1874,14 @@ fn makes_instances() -> u8
         let made = |n: usize, m: bool| -> Run total_if { ⊤ } {
             let mut s = Vec::new();
             s.push(declared(m));
+            s.push(Stmt::LatestWorld);
             let mut xs = Vec::new();
             xs.push(point());
             for k in 0..n {
                 xs.push(Operand::Literal(Value::Int(k as u64)));
             }
             s.push(Stmt::NewStruct(xs));
-            s.push(Stmt::Ret(Operand::Ssa(2)));
+            s.push(Stmt::Ret(Operand::Ssa(3)));
             run_ir(1000, &code(s, &[])).0
         };
         let mut fields = Vec::new();
@@ -1748,6 +1899,7 @@ fn makes_instances() -> u8
         expect_that_pure!(log, made(2, true), eq(Run::returned(Value::Ref(decl, 0, Box::new(b"Point".to_vec())))));
         let mut s = Vec::new();
         s.push(Stmt::DeclareType(b"Shape".to_vec(), any()));
+        s.push(Stmt::LatestWorld);
         let mut xs = Vec::new();
         xs.push(Operand::Global(Module::Main, b"Shape".to_vec()));
         s.push(Stmt::NewStruct(xs));
@@ -2503,7 +2655,7 @@ fn rtraced(ci: &xir::XCode, bodies: &[xir::XCode], depth: u32) -> (Run, Vec<usiz
     let mut heard: Vec<Event> = Vec::new();
     let mut env = Refusing {};
     let mut tr: Vec<TraceEntry> = Vec::new();
-    let r = run_traced_to(ci, 0, 1000, 1, &mut m, depth, &prog, &mut heard, &mut env, &mut tr);
+    let r = run_traced_to(ci, 0, 1000, 1, &mut m, depth, &prog, &mut heard, &mut env, &mut tr, true);
     (r, flat(&tr))
 }
 

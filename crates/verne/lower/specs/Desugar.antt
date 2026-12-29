@@ -95,7 +95,7 @@ pub data Core : Type 0 where
   -- A global of Core, which no program can rebind (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll` and
   -- `Core.Any`, as JuliaLowering's `core` names them. Also the static side of a module's path (`path_ref`):
   -- an intrinsic, by its name (#1595), for `Core.Intrinsics.x` and `Base.x` (`intrinsic_path`); and
-  -- `Core.IntrinsicFunction` and `Core.Builtin`, which Core doesn't export (#1650, `core_type_path`).
+  -- `Core.IntrinsicFunction` and `Core.Builtin`, which Core doesn't export (#1650, `core_path`).
   core_ref : List ℕ → Core
   -- A global of Base that no program can rebind (#2351): JuliaLowering's `top`, as `Base.convert` in a typed
   -- `const`.
@@ -309,22 +309,25 @@ abbrev pub typed_assign : (Expr → Core) → Span → Expr → Core → Core
 typed_assign d sp (e_app (e_app (e_head c csp) (e_sym x _)) t) w = seq (typed_decl x (d t)) (assign x sp w)
 typed_assign d sp other w = bad
 
--- One declaration of `local` or `global` (`mk`): a name, or a name and its value; either typed (#2351).
-abbrev pub decl1 : (Expr → Core) → (List ℕ → Core) → Expr → Core
-decl1 d mk (e_sym x _) = mk x
-decl1 d mk (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x sp (d v)))
-  (cond (same_head h (HeadToken ColonColon)) (seq (mk x) (typed_decl x (d v))) bad)
-decl1 d mk (e_app (e_app (e_named t sp) (e_sym x _)) v) =
-  seq (mk x) (assign x sp (op_call t (ref x) v (d v)))
-decl1 d mk (e_app (e_app (e_head h sp) l) v) =
-  cond (same_head h (HeadToken Eq) && is_typed_name l) (seq (mk (typed_var l)) (typed_assign d sp l (d v)))
-  (cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) sp (d v))) bad)
-decl1 d mk other = bad
+-- One declaration of `local` or `global` (`g`, made by `mk g`): a name, or a name and its value; either
+-- typed (#2351). `global x::T` is typed first, then declared, as 1.14 lowers it (`declare_global(x, true,
+-- T)`, then the weak declaration): the binding's partition changes once (#2876). `local x::T` is declared,
+-- then typed.
+abbrev pub decl1 : (Expr → Core) → Bool → Expr → Core
+decl1 d g (e_sym x _) = mk g x
+decl1 d g (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk g x) (assign x sp (d v)))
+  (cond (same_head h (HeadToken ColonColon)) (cond g (seq (typed_decl x (d v)) (mk g x)) (seq (mk g x) (typed_decl x (d v)))) bad)
+decl1 d g (e_app (e_app (e_named t sp) (e_sym x _)) v) =
+  seq (mk g x) (assign x sp (op_call t (ref x) v (d v)))
+decl1 d g (e_app (e_app (e_head h sp) l) v) =
+  cond (same_head h (HeadToken Eq) && is_typed_name l) (seq (mk g (typed_var l)) (typed_assign d sp l (d v)))
+  (cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all (mk g) (pnames (d l))) (destructure (d l) sp (d v))) bad)
+decl1 d g other = bad
 
-abbrev pub decls : (Expr → Core) → (List ℕ → Core) → List Expr → Core
-decls d mk [] = bad
-decls d mk (x ∷ []) = decl1 d mk x
-decls d mk (x ∷ rest) = seq (decl1 d mk x) (decls d mk rest)
+abbrev pub decls : (Expr → Core) → Bool → List Expr → Core
+decls d g [] = bad
+decls d g (x ∷ []) = decl1 d g x
+decls d g (x ∷ rest) = seq (decl1 d g x) (decls d g rest)
 
 -- `let`'s bindings, around its body: one hard block each, the first outermost; none, one block.
 abbrev pub let1 : (Expr → Core) → Expr → Core → Core
@@ -603,6 +606,11 @@ curly_nodes (suc d) other = let (h, args) = spine other in curly_shape (curly_no
 -- `Core.IntrinsicFunction`, an intrinsic's type (#1607), and `Core.Builtin`, its supertype.
 abbrev pub core_type_name : List ℕ → Bool
 core_type_name x = same x (bytes "IntrinsicFunction") || same x (bytes "Builtin")
+
+-- The names a program reaches by a `Core.` path alone that Verne reads as Core's globals: such a type, or
+-- `declare_const` (#2877), which the machine runs as a declaration (`EvalIr.is_decl_name`).
+abbrev pub core_path_name : List ℕ → Bool
+core_path_name x = core_type_name x || same x (bytes "declare_const")
 
 -- `Core.X`, as ast gives it, for such a type (#1650): its name.
 abbrev pub core_type_expr : Expr → Option (List ℕ)
@@ -1858,11 +1866,12 @@ intrinsic_path (app (app (head h) (ref m)) (quoted k)) x =
 intrinsic_path (ref m) x = same m (bytes "Base") && is_intrinsic x
 intrinsic_path other x = false
 
--- Whether `m.x`, with `m` desugared, is `Core.X` for such a type (#1650). Julia lowers it to `getproperty`
--- of the module; Verne reads the type as a global of Core, as an intrinsic's path (`path_ref`).
-abbrev pub core_type_path : Core → List ℕ → Bool
-core_type_path (ref m) x = same m (bytes "Core") && core_type_name x
-core_type_path other x = false
+-- Whether `m.x`, with `m` desugared, is `Core.X` for such a name (`core_path_name`, #1650, #2877). Julia
+-- lowers it to `getproperty` of the module; Verne reads it as a global of Core, as an intrinsic's path
+-- (`path_ref`).
+abbrev pub core_path : Core → List ℕ → Bool
+core_path (ref m) x = same m (bytes "Core") && core_path_name x
+core_path other x = false
 
 -- Whether `m.x`, with `m` desugared, is `Base.x` for such a name (#2064). Julia lowers it to `getproperty`
 -- of the module; Verne reads Base's binding, as JuliaLowering's `top` does (`path_ref`).
@@ -1870,7 +1879,7 @@ abbrev pub base_path : Core → List ℕ → Bool
 base_path (ref m) x = same m (bytes "Base") && is_base_value x
 base_path other x = false
 
--- The module a path that `intrinsic_path`, `core_type_path` or `base_path` accepts starts at (#1859): the
+-- The module a path that `intrinsic_path`, `core_path` or `base_path` accepts starts at (#1859): the
 -- name `m` in `m.x` or `m.k.x`.
 abbrev pub path_root : Core → List ℕ
 path_root (app (app (head h) (ref m)) (quoted k)) = m
@@ -1883,7 +1892,7 @@ path_root other = []
 abbrev pub dot_name : Core → List ℕ → Core
 dot_name m x =
   let dot = capply (head (HeadToken Dot)) (m ∷ quoted x ∷ []) in
-  cond (intrinsic_path m x || core_type_path m x) (path_ref (path_root m) (core_ref x) dot)
+  cond (intrinsic_path m x || core_path m x) (path_ref (path_root m) (core_ref x) dot)
     (cond (base_path m x) (path_ref (path_root m) (top_ref x) dot) dot)
 
 -- `x -> body` (#1578), as ast gives it (Julia's `Expr`): one parameter alone (`x`, `x::Int`), more in
@@ -3469,7 +3478,7 @@ eq_of d h sp args = generic d h args
 -- A `global` statement (`decls`), or `global const` (`global_const`, #2373).
 abbrev pub global_of : (Expr → Core) → List Expr → Core
 global_of d (e_app (e_head g sp) e ∷ []) = cond (same_head g (HeadToken KwConst)) (global_const d e) bad
-global_of d args = decls d decl_global args
+global_of d args = decls d true args
 
 -- `x::T` in an expression (#2080): `Core.typeassert(x, T)`, `x` evaluated first, as 1.14 lowers it, also as a
 -- statement of its own (JuliaLowering makes no declaration of it). Its other uses, a parameter's type, a
@@ -3481,7 +3490,7 @@ typeassert_of d h args = cond (eqb (length args) 2) (capply (app (head Call) (co
 abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
 by_head d h sp args =
     cond (same_head h (HeadToken Eq)) (eq_of d h sp args)
-     (cond (same_head h (HeadToken KwLocal)) (decls d decl_local args)
+     (cond (same_head h (HeadToken KwLocal)) (decls d false args)
       (cond (same_head h (HeadToken KwGlobal)) (global_of d args)
         (cond (same_head h (HeadToken KwWhile)) (while_of d args)
           (cond (same_head h (HeadToken KwFor)) (for_of d args)

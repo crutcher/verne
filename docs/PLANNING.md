@@ -75,6 +75,16 @@ The current one is the state/effect/binding rework ([ADR 0010](../adr/0010-forei
 and the pointer model #2486 (B+C). It overrides the earlier "stdlib and Base loading first" for the
 feature slots.
 
+**Serial, on one agent** (the maintainer, 2026-12-29; #3379
+[issuecomment-8170891849](https://github.com/crutcher/verne/issues/3379#issuecomment-8170891849)):
+- Since 2026-12-29 the state/effect/binding rework runs serially, on one agent (role `rework`). It
+  builds a layer, lands it on `main`, then builds the next.
+- **Why:** the parallel rework tracks cross-conflicted in shared core files, and the rebase bounces
+  cost more than the parallelism gained.
+- Until barrier #3379 closes, the other feature slots stay shut down, and there is one merge lane:
+  one agent (role `rework`) rebases, repairs and lands all work, tools and docs included, until
+  #3379 closes. Lane 2 retired on 2026-12-29 (the maintainer's correction).
+
 ### Two passes
 
 > "Planning should be done in two passes; the know deps graph, and then a risk/uncertainty weak edge
@@ -363,11 +373,13 @@ agent to, and any agent may then claim it, theirs included. This doesn't hold fo
 another `claim:*` label, a live claim or an open `decision`: there the contributor asks in a comment.
 The maintainer can narrow it again at any time, by changing the label.
 
-**Contributors' agents** claim by claim comments only, and only items labelled `claim:any` (the
-maintainer, on #1459). Their accounts have no access to the project, so they claim with
-`--comment-only` or post the comment by hand, and they post `**Heartbeat**`, `**Released**` and
-`**Handed off**` the same way. `claim` warns when a contributor's agent claims an item that isn't
-`any`. Their PRs are the contributor's own work, under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
+**Contributors' agents** claim only items labelled `claim:any` (the maintainer, on #1459). An
+account with the project's write access (napes's, since 2026-12-28: "We need to give napes agents
+access to editing the project") claims and hands off like a remote agent, setting Status and Agent
+itself. One without it claims with `--comment-only` or posts the comment by hand, and posts
+`**Heartbeat**`, `**Released**` and `**Handed off**` the same way. `claim` warns when a
+contributor's agent claims an item that isn't `any`. Their PRs are the contributor's own work,
+under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
 
 **The mirror runs at plan steps.** `schedule.py sync --apply` mirrors the claim comments into Status
 and Agent, releases expired leases, releases hand-offs whose work has all merged (below), gives Status Handoff to PRs labelled `handoff` that have none,

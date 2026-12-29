@@ -85,7 +85,7 @@ and contributor reads the same list (the maintainer, 2026-12-28, #3448: "Solutio
 into the repo, not local memory").
 
 **Run them with one command:** `tools/shell/layer_check.sh --crates GROUP,...` builds and tests the
-crates touched (with the conformance tests, the drivers and the cli), then runs the static presubmit,
+crates touched (with the conformance tests, the drivers, the cli and the `verne` binary), then runs the static presubmit,
 difftest, binary_check and `julia_tests.ts check`, and prints one compact table; the whole logs go
 under `build/layer_check/` (#3448; `--plan` lists the steps, `--skip`/`--only` pick them, and
 `tools/typescript/src/layer_check.ts`'s header lists the options). Read a log only for a step that

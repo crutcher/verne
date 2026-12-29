@@ -8,7 +8,8 @@
 #   tools/shell/unicode_check.sh              build the driver, then compare
 #   tools/shell/unicode_check.sh --no-build   compare with the driver already built
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/unicode_check.sh)
 cd "$root"
 # Every function both sides answer. A table that joins the crate joins this list.
 # The case mappings by what they add to each code point (`uppershift`), whose runs are few (#2000).
