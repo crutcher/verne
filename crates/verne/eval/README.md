@@ -217,6 +217,20 @@ Apply `out_of_calls` to the premise because a callee's fuel failure comes back
 as `exhausted`. The equality keeps the raw result and the entire final frame,
 even when a call failed. `loaded_more` specializes this to `run_alone`.
 
+## Exported lemmas (`lemmas/Shortcut.antt`, #2917)
+
+`Rattle.eval.specs.Lemmas.Shortcut` lets a listener skip a positive number of
+silent moves if they fit in its remaining turns. Prove `Sound` with `move_plain`.
+Each move must continue with an empty event trace, with no request pending on
+either side. The shortcut must reach exactly the same state, including fuel,
+handlers and the exception stack.
+
+`move-silent` lifts such a move to every binding. `listen_by-agrees` preserves
+the pause or stop and binding state. `trace_by-agrees` preserves the diagnostic
+backtrace. `lap-sound` skips two jumps. `catch-silent` shows a catch that can be
+skipped. A caught write failure still leaves an event. These laws say nothing
+about speed or host interrupts inside a shortcut.
+
 ## Exported lemmas (`lemmas/Output.antt`, #3370)
 
 For a binding that can fail, use `Rattle.eval.specs.Lemmas.Output`.
