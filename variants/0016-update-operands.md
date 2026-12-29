@@ -29,3 +29,9 @@ In `tests/conformance/run/mixed_assignment_order.jl`, the right operand
 of `a.data += (a = Cell(20); 3)` rebinds `a`. The old cell gets 13 and
 the new one keeps 20. Stock rc2 leaves 10 in the old cell and writes 13
 to the new one. Patched Julia and Verne both print `13 20`.
+
+A splat can expose the same error even with a call for the receiver.
+For `p(g)[p(s)...] += 1`, rc2 calls `p(s)` before `p(g)`. The lowering
+difftest sends the original program to Verne. Its Julia oracle writes
+out the indexed update, saving the receiver before the indices and
+returning the updated value even when the setter returns the receiver.

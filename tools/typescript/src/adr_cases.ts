@@ -149,7 +149,10 @@ export function cases(): Case[] {
       file: "0016-update-operands.md",
       issue: 3668,
       what: "An update reads its receiver too late",
-      places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
+      places: [
+        "tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt",
+        "tools/julia/difftest/lower.jl", "tests/difftest/lower/regressions.txt",
+      ],
     },
   ];
 }
