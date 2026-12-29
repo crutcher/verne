@@ -1,11 +1,19 @@
-//! Core's `Ptr{T}` as a value (#3380, layer 2; ADR 0010 case 0007; `specs/Pointers.antt`): a pointer's
-//! integer, which `builtins::intrinsic_two` gives for `bitcast(Int, p)` and `bitcast(UInt, p)`. No program
-//! makes a pointer yet: an integer cast to one is an exchange with the binding, beside #2881's `Ask`.
+//! Core's `Ptr{T}` as a value (#3380; ADR 0010 case 0007; `specs/Pointers.antt`): a pointer's integer,
+//! which `builtins::intrinsic_two` gives for `bitcast(Int, p)` and `bitcast(UInt, p)` (layer 2); and a
+//! pointer into a heap cell (layer 3): `jl_value_ptr`, which `pointer_from_objref` calls and eval answers
+//! itself (`own_entry`), and `pointerref` and `pointerset` through the cell (`load`, `store`). An integer
+//! cast to a pointer is an exchange with the binding, beside #2881's `Ask`.
 
 ghost { use Rattle.eval.specs.Pointers as spec };
+ghost { use Rattle.eval.specs.PointerCells as pc };
 
 use base::values::{Exception, Outcome, TyRef, Value};
-use types::builtins::{INT64, UINT64};
+use lexer::scan::same;
+use types::builtins::{INT64, TYPENAME_PTR, UINT64};
+use types::valuehash::img;
+use types::{Node, Param};
+use crate::foreign::{bits_size, bits_value, cell_bytes, codec_cell, decode, field_decl, le_word, patch};
+use crate::process::{Cell, Defs};
 
 /// A pointer's integer as an `Int64` (`signed`) or a `UInt64` (`spec.ptr_int`): its offset where it points
 /// into no cell; else refused (R4822), its address being the far side's to give (layer 4).
@@ -34,4 +42,298 @@ pub fn cast_from(t: &Value, p: &Value) -> Outcome
         }
     }
     Outcome::Thrown(Exception::Refused(4823))
+}
+
+/// Whether declaration `d` is a `Ptr{T}`'s (`pc.ptr_decl`).
+fn ptr_decl(ds: &Defs, d: u32) -> bool
+    ensures { result ≡ pc.ptr_decl ds.now d }
+{
+    let i = d as usize;
+    if i >= ds.decls.len() {
+        return false;
+    }
+    ds.decls[i].wrapper == TYPENAME_PTR
+}
+
+/// The declaration of a `Ptr{T}` declaration `d`'s element `T`, when `T` is declared (`pc.elem_decl`).
+fn elem_decl(ds: &Defs, d: u32) -> Option<u32>
+    ensures { result ≡ pc.elem_decl ds.now d }
+{
+    let i = d as usize;
+    if i >= ds.decls.len() {
+        return None;
+    }
+    if ds.decls[i].wrapper != TYPENAME_PTR {
+        return None;
+    }
+    if ds.decls[i].params.is_empty() {
+        return None;
+    }
+    match &ds.decls[i].params[0] {
+        Param::Declared(t) => Some(*t),
+        _ => None,
+    }
+}
+
+/// A ccall's return type `rt`, when it is a `Ptr`'s: its declaration and name (`pc.ptr_type`).
+fn ptr_type(ds: &Defs, rt: &Value) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ pc.ptr_type ds.now rt.now }
+{
+    if let Value::Type(TyRef::TyA(k), n) = rt {
+        let i = *k as usize;
+        if i < ds.store.len() {
+            if let Node::Nominal(d) = &ds.store[i] {
+                if ptr_decl(ds, *d) {
+                    return Some((*d, n.to_vec()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `pointer_from_objref`'s object `x` as a pointer of declaration `d`, named `n` (`pc.objref`; the
+/// maintainer's answer to #3380's first question): a mutable instance's cell at offset 0, when the codec
+/// reads and writes it; any other object refused (R4825).
+pub(crate) fn objref(ds: &Defs, h: &[Cell], d: u32, n: Vec<u8>, x: &Value) -> Outcome
+    ensures { result ≡ pc.objref ds.now h.now d n x.now }
+{
+    if let Value::Ref(_, c, _) = x {
+        let i = *c as usize;
+        if i < h.len() {
+            if codec_cell(ds, &h[i]) {
+                return Outcome::Ok(Value::Ptr(d, 0, Box::new((Some(*c), n))));
+            }
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4825))
+}
+
+/// `jl_value_ptr` of `k` arguments and the operands `vs` (`pc.value_ptr`): `objref` of the argument as a
+/// pointer of the return type; a return type that isn't a `Ptr`'s, or another count, refused (R4826).
+fn value_ptr(k: usize, vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ pc.value_ptr ds.now h.now k vs.now }
+{
+    if vs.len() < 4 || k != 1 {
+        return Outcome::Thrown(Exception::Refused(4826));
+    }
+    match ptr_type(ds, &vs[1]) {
+        Some((d, n)) => objref(ds, h, d, n, &vs[3]),
+        None => Outcome::Thrown(Exception::Refused(4826)),
+    }
+}
+
+/// The foreign entries eval answers itself, as Julia's codegen does (`pc.own_entry`; ADR 0010's README):
+/// `jl_value_ptr`, which `pointer_from_objref` calls. None for any other, which goes to the binding.
+pub fn own_entry(f: &ir::Foreign, vs: &[Value], ds: &Defs, h: &[Cell]) -> Option<Outcome>
+    ensures { result ≡ pc.own_entry ds.now h.now f.now vs.now }
+{
+    match &f.entry {
+        Some(e) => {
+            if same(e, b"jl_value_ptr") {
+                Some(value_ptr(f.nargs, vs, ds, h))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// Where the `i`th element of `k` bytes from offset `o` begins (`pc.elem_offset`): `o + (i - 1) * k`, mod
+/// 2^64, as `pointerref` and `pointerset` compute it from an `Int`'s word `i`.
+fn elem_offset(o: u64, i: u64, k: usize) -> u128
+    requires { k ≤ 16 }
+    ensures { result ≡ pc.elem_offset o i k }
+    ensures bound { result < 18446744073709551616 }
+{
+    let m: u128 = 18446744073709551616;
+    let j = (i as u128 + (m - 1)) % m;
+    ((o as u128) + j * (k as u128)) % m
+}
+
+/// Whether one of the fields of types `ts`, laid out as the codec lays them, is `k` bytes at byte `x`
+/// (`pc.field_at`).
+fn field_at(st: &[Node], ts: &[u32], x: usize, k: usize) -> bool
+    ensures { result ≡ pc.field_at st.now ts.now 0 x k }
+{
+    let mut o: u128 = 0;
+    for t in ts {
+        if (x as u128) < o {
+            return false;
+        }
+        match field_decl(st, *t) {
+            Some(d) => {
+                let n = bits_size(d);
+                if o == x as u128 && n == k {
+                    return true;
+                }
+                o += n as u128;
+            }
+            None => {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether cell `c`'s fields have one of `k` bytes at byte `x` (`pc.cell_field_at`).
+fn cell_field_at(ds: &Defs, c: &Cell, x: usize, k: usize) -> bool
+    ensures { result ≡ pc.cell_field_at ds.now c.now x k }
+{
+    let d = c.decl as usize;
+    if d >= ds.decls.len() {
+        return false;
+    }
+    field_at(&ds.store, &ds.decls[d].ftypes, x, k)
+}
+
+/// A load of element type `t`, `k` bytes, at byte `x` of cell `c` (`pc.load_at`): refused outside its
+/// bytes (R4828), or where no field of that width begins (R4829).
+fn load_at(ds: &Defs, c: &Cell, t: u32, x: u128, k: usize) -> Outcome
+    requires { k ≤ 16 }
+    requires { x < 18446744073709551616 }
+    ensures { result ≡ pc.load_at ds.now c.now t x k }
+{
+    let ys = match cell_bytes(ds, c) {
+        Some(ys) => ys,
+        None => {
+            return Outcome::Thrown(Exception::Refused(4829));
+        }
+    };
+    if x + (k as u128) > ys.len() as u128 {
+        return Outcome::Thrown(Exception::Refused(4828));
+    }
+    let xu = x as usize;
+    if !cell_field_at(ds, c, xu, k) {
+        return Outcome::Thrown(Exception::Refused(4829));
+    }
+    match bits_value(t, le_word(&ys, xu, k)) {
+        Some(v) => Outcome::Ok(v),
+        None => Outcome::Thrown(Exception::Refused(4829)),
+    }
+}
+
+/// `pointerref(p, i, align)` (`pc.load`; ADR 0010 case 0007): the `i`th element of `p`'s type, read at its
+/// own width from the cell `p` points into. A pointer into no cell is refused (R4827), as is an element type
+/// the codec doesn't read (R4829), and other arguments (R4830).
+pub fn load(vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ pc.load ds.now h.now vs.now }
+{
+    if vs.len() != 3 {
+        return Outcome::Thrown(Exception::Refused(4830));
+    }
+    match (&vs[0], &vs[1]) {
+        (Value::Ptr(d, o, p), Value::Int(i)) => match p.0 {
+            Some(c) => match elem_decl(ds, *d) {
+                Some(t) => {
+                    let k = bits_size(t);
+                    if k == 0 || k > 16 {
+                        return Outcome::Thrown(Exception::Refused(4829));
+                    }
+                    let ci = c as usize;
+                    if ci >= h.len() {
+                        return Outcome::Thrown(Exception::Refused(4827));
+                    }
+                    load_at(ds, &h[ci], t, elem_offset(*o, *i, k), k)
+                }
+                None => Outcome::Thrown(Exception::Refused(4829)),
+            },
+            None => Outcome::Thrown(Exception::Refused(4827)),
+        },
+        _ => Outcome::Thrown(Exception::Refused(4830)),
+    }
+}
+
+/// Cell `c` with the value `v`, of element type `t` and `k` bytes, written at byte `x` of its bytes `ys`
+/// (`pc.written`): none for a value that isn't of type `t` (its bytes don't read back as itself), or a
+/// cell that can't take them.
+fn written(ds: &Defs, c: &Cell, t: u32, ys: Vec<u8>, x: usize, k: usize, v: &Value) -> Option<Cell>
+    requires { k ≤ 16 }
+    ensures { result ≡ pc.written ds.now c.now t ys x k v.now }
+{
+    let ws = match img(65, &ds.store, &ds.decls, v) {
+        Some((ws, _)) => ws,
+        None => {
+            return None;
+        }
+    };
+    if ws.len() != k {
+        return None;
+    }
+    match bits_value(t, le_word(&ws, 0, k)) {
+        Some(w) => {
+            if !base::values::same(&w, v) {
+                return None;
+            }
+        }
+        None => {
+            return None;
+        }
+    }
+    let mut bs = ys;
+    patch(&mut bs, x, &ws);
+    decode(ds, c, &bs)
+}
+
+/// A store of `v` through the pointer `p`, of element type `t` and `k` bytes, at byte `x` of cell `c`
+/// (`pc.store_at`): `p`, with the cell read back with `v`'s bytes there. Refused as `load_at` refuses, and
+/// for a value that isn't of type `t` (R4829).
+fn store_at(ds: &Defs, h: &mut Vec<Cell>, c: usize, t: u32, x: u128, k: usize, p: &Value, v: &Value) -> Outcome
+    requires { k ≤ 16 }
+    requires { x < 18446744073709551616 }
+    ensures { result ≡ (pc.store_at ds.now h.old c t x k p.now v.now).0 }
+    ensures heap { h.new ≡ (pc.store_at ds.now h.old c t x k p.now v.now).1 }
+{
+    if c >= h.len() {
+        return Outcome::Thrown(Exception::Refused(4827));
+    }
+    let ys = match cell_bytes(ds, &h[c]) {
+        Some(ys) => ys,
+        None => {
+            return Outcome::Thrown(Exception::Refused(4829));
+        }
+    };
+    if x + (k as u128) > ys.len() as u128 {
+        return Outcome::Thrown(Exception::Refused(4828));
+    }
+    let xu = x as usize;
+    if !cell_field_at(ds, &h[c], xu, k) {
+        return Outcome::Thrown(Exception::Refused(4829));
+    }
+    match written(ds, &h[c], t, ys, xu, k, v) {
+        Some(c2) => {
+            h[c] = c2;
+            Outcome::Ok(p.clone())
+        }
+        None => Outcome::Thrown(Exception::Refused(4829)),
+    }
+}
+
+/// `pointerset(p, v, i, align)` (`pc.store`; ADR 0010 case 0007): `v` written as the `i`th element of
+/// `p`'s type, at its own width, into the cell `p` points into; `p` returned. Refused as `load` refuses.
+pub fn store(vs: &[Value], ds: &Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (pc.store ds.now h.old vs.now).0 }
+    ensures heap { h.new ≡ (pc.store ds.now h.old vs.now).1 }
+{
+    if vs.len() != 4 {
+        return Outcome::Thrown(Exception::Refused(4830));
+    }
+    match (&vs[0], &vs[2]) {
+        (Value::Ptr(d, o, p), Value::Int(i)) => match p.0 {
+            Some(c) => match elem_decl(ds, *d) {
+                Some(t) => {
+                    let k = bits_size(t);
+                    if k == 0 || k > 16 {
+                        return Outcome::Thrown(Exception::Refused(4829));
+                    }
+                    store_at(ds, h, c as usize, t, elem_offset(*o, *i, k), k, &vs[0], &vs[1])
+                }
+                None => Outcome::Thrown(Exception::Refused(4829)),
+            },
+            None => Outcome::Thrown(Exception::Refused(4827)),
+        },
+        _ => Outcome::Thrown(Exception::Refused(4830)),
+    }
 }
