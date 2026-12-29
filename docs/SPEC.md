@@ -16,7 +16,7 @@ Verne is, how it is put together, and what is proved about each part.
   width it was compiled for, a `muladd` is fused or not as the optimiser chooses, and some names and
   hashes depend on the process. So the claim is a refinement, checked against one reference profile:
   the official Julia 1.14 build for 64-bit Linux on x86-64 with FMA (`tools/reference_julia`:
-  1.14.0-rc1 until 1.14.0 is out, #366), run as `julia -O1 --startup-file=no`. Each observable is
+  1.14.0-rc2 until 1.14.0 is out, #366, #3099), run as `julia -O1 --startup-file=no`. Each observable is
   compared by its class: exactly, exactly given that profile, up to a named normalisation (such as
   world numbers or file paths), not at all where Julia allows many outputs, or refused as not
   supported. [ADR 0008](../adr/0008-fidelity-contract/README.md) decides it, and
@@ -69,6 +69,12 @@ the conformance tests tie the specs to Julia. A wrong spec is a bug that the pro
 Where Julia itself is proven wrong, Verne may do the correct thing instead, as
 [ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is a case in
 [variants/](../variants/README.md).
+
+Where a library implements an external standard (IEEE 754, Unicode, PCRE2, ISO 8601, MPFR and the
+others #3493 lists), the spec is a model of the standard, built from its text and cited by section,
+not induced from what Julia does. Julia's library and its bindings are implementations of that model,
+and each of their divergences is recorded and classed; Verne still reproduces them unless ADR 0001
+applies ([ADR 0012](../adr/0012-external-specs-modeled-directly/README.md)).
 
 Every Rattle proof also rests on Rattle's own trusted base, which its
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.
@@ -172,8 +178,8 @@ against semantics of their own; the rest of its claims are structural, or checke
 - `lower(tree)` returns exactly `specs.lower tree`, and scope resolution exactly `specs.resolve`, a
   statement of Julia's scope rules. Total.
 - **`lower-refines`** (`lower/proofs/Refine.antt`): a top-level statement, after desugaring and scope
-  resolution, lowered, renumbered and run by `eval_ir` from a fresh frame, does what `reval`, an
-  evaluator of the resolved tree, does from the state with every local undefined (`Refines`). Its
+  resolution, lowered, renumbered, embedded as `XCode` and run by `eval_ir` from a fresh frame, does what
+  `reval`, an evaluator of the resolved tree, does from the state with every local undefined (`Refines`). Its
   premises: the resolved tree is in `Supp`, and the code's statements, labels and slots are fewer
   than `lw.top`. So it proves the linearizing step, not desugaring or scope resolution. `Supp` leaves
   out the six definition forms (`function f end`, a type, a struct, `new`, a method, a closure), since
@@ -185,7 +191,7 @@ against semantics of their own; the rest of its claims are structural, or checke
   runs out of nesting.
 - **What neither covers:** a program from its first definition on (methods, closures, types and
   structs, and calls of a program's own functions), and desugaring and scope resolution as
-  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.py lower`)
+  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.ts lower`)
   and the conformance programs. #975 tracks the theorems that would cover definitions.
 - **Parity with Julia's lowering** (#368; the maintainer, 2026-12-20): behaviour is the requirement,
   and statement-level parity with Julia 1.14's lowered code is the direction. `ir_parity.ts` measures
@@ -224,7 +230,7 @@ Subtyping of Existential Types for Julia* (PLDI 2024).
   - It is complete on the dispatch fragment (a concrete left side): there it ends with yes or no, and
     a yes carries the least static parameters. Completeness on a wider fragment, PLDI 2024's
     stratified one, comes later, and is stated when it is proved.
-  - Where 1.14.0-rc1 is wrong, Verne copies, fixes or refuses its answer, by the cause, with an ADR
+  - Where the reference is wrong, Verne copies, fixes or refuses its answer, by the cause, with an ADR
     0001 case for each fix.
   - Reflexivity and transitivity are tested, not promised: 1.14's `<:` has neither in general.
 - Total.

@@ -17,6 +17,7 @@ use crate::kinds::kinds_of;
 use crate::premises::kinds_ok;
 
 ghost { use Rattle.types.specs.GSets as sg };
+ghost { use Rattle.types.specs.GMatch as sm };
 ghost { use Rattle.types.specs.GStore as sgst };
 ghost { from Rattle.facts.specs.Lemmas.State use each };
 ghost { use Rattle.types.specs.Lemmas.GSets as lgs };
@@ -274,6 +275,8 @@ fn close_args(m: &Put, f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode]
             GArg::GBool(b) => out.push(Param::BoolValue(*b)),
             GArg::GSym(x) => out.push(Param::SymValue(x.to_vec())),
             GArg::GSyms(x) => out.push(Param::Syms(copy_syms(x))),
+            GArg::GBits(d, x) => out.push(Param::Bits(*d, x.to_vec())),
+            GArg::GModule(d, x) => out.push(Param::ModuleValue(*d, x.to_vec())),
         }
         i += 1;
     }
@@ -478,36 +481,40 @@ pub fn check_find(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sig
     }
 }
 
-/// What `check_find` looks up, interned (`sg.intern_pass`): the same closings, by `Intern`.
-pub fn intern_pass(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], env: &[u32], h: u32)
+/// Intern what `check_find` looks up (`sg.intern_pass`). A failed closing is distinct from
+/// a closed type that doesn't match (#1485).
+pub fn intern_pass(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], env: &[u32], h: u32) -> bool
     ensures { store.new ≡ (sg.intern_pass f ds.now g.now sigma.now env.now h store.old).1 }
+    ensures { sm.step_of result ≡ (sg.intern_pass f ds.now g.now sigma.now env.now h store.old).0 }
 {
     if f == 0 {
-        return;
+        return true;
     }
     let i = h as usize;
     if i >= g.len() {
-        return;
+        return true;
     }
     let k = f - 1;
+    let node = &g[i];
     match env.split_first() {
-        None => {
-            let _ = close_at(&Put::Intern, f, store, ds, g, sigma, h);
-        }
-        Some((t, rest)) => match &g[i] {
+        None => match close_at(&Put::Intern, f, store, ds, g, sigma, h) {
+            Some(_) => return true,
+            None => return false,
+        },
+        Some((t, rest)) => match node {
             GNode::All(_, l, u, b) => {
                 if close_at(&Put::Intern, k, store, ds, g, sigma, *l).is_none() {
-                    return;
+                    return false;
                 }
                 if close_at(&Put::Intern, k, store, ds, g, sigma, *u).is_none() {
-                    return;
+                    return false;
                 }
                 let mut inner: Vec<u32> = Vec::new();
                 inner.push(*t);
                 inner.extend_from_slice(sigma);
                 intern_pass(k, store, ds, g, &inner, rest, *b)
             }
-            _ => {}
+            _ => true,
         },
     }
 }
@@ -562,6 +569,78 @@ pub fn tfree(f: usize, g: &[GNode], h: u32) -> bool
         GNode::GTuple(xs) => tfree_list(k, g, xs),
         GNode::GVararg(xs, t) => tfree_list(k, g, xs) & tfree(k, g, *t),
         GNode::GTypeOf(_) => false,
+        _ => true,
+    }
+}
+
+// ---- Bounds that name no binder (#3301)
+
+/// Whether the node at `h` is a closed type (`sg.closed_at`).
+fn closed_at(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sg.closed_at g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return false;
+    }
+    match &g[i] {
+        GNode::Closed(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether every binder in each handle of `xs` has closed bounds, in `f` steps down (`every` of
+/// `sg.fixed_bounds`).
+fn fixed_list(f: usize, g: &[GNode], xs: &[u32]) -> bool
+    ensures { result ≡ every (λ k. sg.fixed_bounds f g.now k) xs.now }
+{
+    let mut acc = true;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        acc = fixed_bounds(f, g, xs[i]) & acc;
+    }
+    acc
+}
+
+/// The same, over a type name's arguments (`every (sg.arg_by (sg.fixed_bounds …))`).
+fn fixed_args(f: usize, g: &[GNode], xs: &[GArg]) -> bool
+    ensures { result ≡ every (sg.arg_by (λ k. sg.fixed_bounds f g.now k)) xs.now }
+{
+    let mut acc = true;
+    let mut i = xs.len();
+    while i > 0 {
+        i -= 1;
+        let here = match &xs[i] {
+            GArg::GTy(k) => fixed_bounds(f, g, *k),
+            _ => true,
+        };
+        acc = here & acc;
+    }
+    acc
+}
+
+/// Whether every binder in the open term at `h`, in `f` steps down, has closed bounds
+/// (`sg.fixed_bounds`): a bound that names a binder is its own frame for rc2's diagonal rule
+/// (test/subtype.jl:182), which `diagonal` doesn't model. Out of fuel, false.
+pub fn fixed_bounds(f: usize, g: &[GNode], h: u32) -> bool
+    ensures { result ≡ sg.fixed_bounds f g.now h }
+{
+    if f == 0 {
+        return false;
+    }
+    let i = h as usize;
+    if i >= g.len() {
+        return true;
+    }
+    let k = f - 1;
+    match &g[i] {
+        GNode::App(_, xs) => fixed_args(k, g, xs),
+        GNode::All(_, l, u, b) => closed_at(g, *l) & closed_at(g, *u) & fixed_bounds(k, g, *b),
+        GNode::GUnion(xs) => fixed_list(k, g, xs),
+        GNode::GTuple(xs) => fixed_list(k, g, xs),
+        GNode::GVararg(xs, t) => fixed_list(k, g, xs) & fixed_bounds(k, g, *t),
+        GNode::GTypeOf(a) => fixed_bounds(k, g, *a),
         _ => true,
     }
 }

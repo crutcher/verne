@@ -2,14 +2,17 @@
 -- code of a statement in `module M … end`, and its method bodies, has each `Main` global made module `m`'s
 -- (`Module::User(k)`). `Core.declare_global(Main.Main, :x, s)`, lowering's untyped `global x`, then declares
 -- in the module itself (`v`, its value). Lowering's other module operands (`Base.f`, `Core.f`) stay.
-from Prim.Native.Nat use ℕ
-from std.Bool use Bool, cond, ◌&&◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Option use Option, some, none
+from std.Bool use Bool, cond, false, ◌&&◌
 from std.List use List, [], ◌∷◌, map
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.base.specs use Value
-from Rattle.ir.specs use CodeInfo, Operand, Stmt, Target, Rhs, Module, main as m_main, core as m_core
-from Rattle.ir.specs use global, literal, to_global, rhs_call, rhs_atom
+from Rattle.ir.specs use CodeInfo, Operand, Stmt, Target, Rhs, Module, main as m_main, core as m_core, base as m_base
+from Rattle.ir.specs use global, literal, ssa, to_global, rhs_call, rhs_atom
 from Rattle.ir.specs use call, atom, assign, goto, gotoifnot, ret, unreachable, newvar, isdefined, declare_function,
     define_method, latestworld, declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct,
     declare_global, foreign_call, foreign_global, static_param, enter, leave, pop_exception, the_exception
@@ -19,14 +22,32 @@ abbrev pub home_op : Module → Operand → Operand
 home_op m (global m_main x) = global m x
 home_op m other = other
 
--- A call's operands with Main's globals made `m`'s; `Core.declare_global`'s module, `Main.Main`, is the
--- module itself (`v`).
-abbrev pub home_call : Module → Value → List Operand → List Operand
-home_call m v (global m_core f ∷ global m_main x ∷ rest) =
+-- Whether an operand is `Main.Main`.
+abbrev pub is_main : Operand → Bool
+is_main (global m_main x) = same x (bytes "Main")
+is_main other = false
+
+-- Whether a statement reads it, as lowering reads the module of a declaration before the call (#1925).
+abbrev pub main_atom : Stmt → Bool
+main_atom (atom x) = is_main x
+main_atom other = false
+
+-- Whether statement `k` (from 1) of `cs` does.
+abbrev pub reads_main : List Stmt → ℕ → Bool
+reads_main cs k = elim (get_elem? cs (k - 1)) [ | some s ↦ main_atom s | none ↦ false ]
+
+-- The operands of a call in the code `cs`, with Main's globals made `m`'s; `Core.declare_global`'s module,
+-- `Main.Main`, there or read by a statement before the call, is the module itself (`v`).
+abbrev pub home_call : List Stmt → Module → Value → List Operand → List Operand
+home_call cs m v (global m_core f ∷ global m_main x ∷ rest) =
   cond (same f (bytes "declare_global") && same x (bytes "Main"))
     (global m_core f ∷ literal v ∷ map (home_op m) rest)
     (global m_core f ∷ global m x ∷ map (home_op m) rest)
-home_call m v xs = map (home_op m) xs
+home_call cs m v (global m_core f ∷ ssa k ∷ rest) =
+  cond (same f (bytes "declare_global") && reads_main cs k)
+    (global m_core f ∷ literal v ∷ map (home_op m) rest)
+    (global m_core f ∷ ssa k ∷ map (home_op m) rest)
+home_call cs m v xs = map (home_op m) xs
 
 -- An assignment's target with Main's global made `m`'s.
 abbrev pub home_target : Module → Target → Target
@@ -34,40 +55,57 @@ home_target m (to_global m_main x) = to_global m x
 home_target m other = other
 
 -- An assignment's value.
-abbrev pub home_rhs : Module → Value → Rhs → Rhs
-home_rhs m v (rhs_call xs) = rhs_call (home_call m v xs)
-home_rhs m v (rhs_atom x) = rhs_atom (home_op m x)
+abbrev pub home_rhs : List Stmt → Module → Value → Rhs → Rhs
+home_rhs cs m v (rhs_call xs) = rhs_call (home_call cs m v xs)
+home_rhs cs m v (rhs_atom x) = rhs_atom (home_op m x)
 
 -- A statement, its operands and target with Main's globals made `m`'s.
-abbrev pub home_stmt : Module → Value → Stmt → Stmt
-home_stmt m v (call xs) = call (home_call m v xs)
-home_stmt m v (atom x) = atom (home_op m x)
-home_stmt m v (assign t r) = assign (home_target m t) (home_rhs m v r)
-home_stmt m v (goto l) = goto l
-home_stmt m v (gotoifnot c l) = gotoifnot (home_op m c) l
-home_stmt m v (ret x) = ret (home_op m x)
-home_stmt m v unreachable = unreachable
-home_stmt m v (newvar s) = newvar s
-home_stmt m v (isdefined s) = isdefined s
-home_stmt m v (declare_function f) = declare_function f
-home_stmt m v (define_method f ts vs b) = define_method f (map (home_op m) ts) (map (home_op m) vs) b
-home_stmt m v latestworld = latestworld
-home_stmt m v (declare_type t s) = declare_type t (home_op m s)
-home_stmt m v (declare_struct t s mu fs ts ps) = declare_struct t (home_op m s) mu fs (map (home_op m) ts) (map (home_op m) ps)
-home_stmt m v (new_struct xs) = new_struct (map (home_op m) xs)
-home_stmt m v (declare_const x y) = declare_const x (home_op m y)
-home_stmt m v (reserve_struct t s mu fs) = reserve_struct t (home_op m s) mu fs
-home_stmt m v (fill_struct x ts) = fill_struct (home_op m x) (map (home_op m) ts)
-home_stmt m v (declare_global x t) = declare_global x (home_op m t)
-home_stmt m v (foreign_call f xs) = foreign_call f (map (home_op m) xs)
-home_stmt m v (foreign_global e x) = foreign_global e (home_op m x)
-home_stmt m v (static_param k) = static_param k
-home_stmt m v (enter l) = enter l
-home_stmt m v (leave hs) = leave (map (home_op m) hs)
-home_stmt m v (pop_exception h) = pop_exception (home_op m h)
-home_stmt m v the_exception = the_exception
+abbrev pub home_stmt : List Stmt → Module → Value → Stmt → Stmt
+home_stmt cs m v (call xs) = call (home_call cs m v xs)
+home_stmt cs m v (atom x) = atom (home_op m x)
+home_stmt cs m v (assign t r) = assign (home_target m t) (home_rhs cs m v r)
+home_stmt cs m v (goto l) = goto l
+home_stmt cs m v (gotoifnot c l) = gotoifnot (home_op m c) l
+home_stmt cs m v (ret x) = ret (home_op m x)
+home_stmt cs m v unreachable = unreachable
+home_stmt cs m v (newvar s) = newvar s
+home_stmt cs m v (isdefined s) = isdefined s
+home_stmt cs m v (declare_function f) = declare_function f
+home_stmt cs m v (define_method f ts vs b) = define_method f (map (home_op m) ts) (map (home_op m) vs) b
+home_stmt cs m v latestworld = latestworld
+home_stmt cs m v (declare_type t s) = declare_type t (home_op m s)
+home_stmt cs m v (declare_struct t s mu fs ts ps) = declare_struct t (home_op m s) mu fs (map (home_op m) ts) (map (home_op m) ps)
+home_stmt cs m v (new_struct xs) = new_struct (map (home_op m) xs)
+home_stmt cs m v (declare_const x y) = declare_const x (home_op m y)
+home_stmt cs m v (reserve_struct t s mu fs) = reserve_struct t (home_op m s) mu fs
+home_stmt cs m v (fill_struct x ts) = fill_struct (home_op m x) (map (home_op m) ts)
+home_stmt cs m v (declare_global x t) = declare_global x (home_op m t)
+home_stmt cs m v (foreign_call f xs) = foreign_call f (map (home_op m) xs)
+home_stmt cs m v (foreign_global e x) = foreign_global e (home_op m x)
+home_stmt cs m v (static_param k) = static_param k
+home_stmt cs m v (enter l) = enter l
+home_stmt cs m v (leave hs) = leave (map (home_op m) hs)
+home_stmt cs m v (pop_exception h) = pop_exception (home_op m h)
+home_stmt cs m v the_exception = the_exception
 
--- Code with Main's globals made `m`'s.
+-- Where Base's source is among sites (#2911): a body's site is a byte in the text that it comes from, a
+-- program's or Base's source (`prelude_text::prelude()`). A program's are below this, and Base's source's are
+-- from it on. No text is as long.
+abbrev pub base_text : ℕ
+base_text = 1152921504606846976
+
+-- A body's site, one of Base's source's made so.
+abbrev pub home_site : Module → Option ℕ → Option ℕ
+home_site m_base (some s) = some (cond (ltb s base_text) (base_text + s) s)
+home_site other s = s
+
+-- Code with Main's globals made `m`'s, and Base's source's site from `base_text` on.
 abbrev pub home_ci : Module → Value → CodeInfo → CodeInfo
-home_ci m v c = record { code = map (home_stmt m v) (CodeInfo.code c); slotnames = CodeInfo.slotnames c; nargs = CodeInfo.nargs c;
-  isva = CodeInfo.isva c; site = CodeInfo.site c }
+home_ci m v c = record { code = map (home_stmt (CodeInfo.code c) m v) (CodeInfo.code c); slotnames = CodeInfo.slotnames c; nargs = CodeInfo.nargs c;
+  isva = CodeInfo.isva c; site = home_site m (CodeInfo.site c) }
+
+-- Code of Base's source that runs in one of Base's submodules (#3152, `Base.Sys`'s `osinfo.jl`): its site
+-- made one of Base's source's, as Base's own code's is.
+abbrev pub base_sited : CodeInfo → CodeInfo
+base_sited c = record { code = CodeInfo.code c; slotnames = CodeInfo.slotnames c; nargs = CodeInfo.nargs c;
+  isva = CodeInfo.isva c; site = home_site m_base (CodeInfo.site c) }

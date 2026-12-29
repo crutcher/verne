@@ -46,6 +46,12 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A spec that looks a literal up in a generated table runs the tactic out of steps when the table
+  grows.** `uh.ids_of` called `index_flat` over `prelude_methods`' heads, and `arg_ids`'s `bytes "Tuple"`
+  made the tactic walk the table: at 158 heads it fit, at 177 (#3398, two prelude methods added) `arg_ids`
+  and `sure_ids` failed with "goals that its tactic doesn't prove" and no false goal. Put the lookup
+  behind a plain `pub` (opaque outside its file, `uh.head_at`) with a `refl` lemma under `unfolding`, and
+  give the code a wrapper whose one goal cites it.
 - **A fact every function must carry: an opaque conjunct of `fits`, kept by an implication on the
   primitives.** syntax's `follows` (the leaves follow the tokens, #634) as a transparent conjunct left 133
   goals; as an `unfoldable` atom, with `ensures follows { follows old → follows new }` on the 24
@@ -200,6 +206,10 @@ belongs to.
   just its own, so the goal `eq-…-ends` is false (#755). Compare such values another way.
 - **A linear value must be passed on:** a `Recorder` is `finish`ed, not dropped.
 - **`gen` is a keyword** (reserved, as in Rust 2024), so a module can't be named `gen`.
+- **A new IO helper in a crate with `specs/Allows.antt` needs its own row,** even when it is
+  `#[unconfined]` and its only caller has one: `goal metadata-effects: DoesNoOther (… (is_dir-allows …))`
+  is the sign (#2967, the verne binary's `is_dir`). Add `("NAME", unrestricted)` in the list's order,
+  and name it in `limits.ts`' `HOSTS` too.
 
 ## Macros and tests
 
@@ -207,6 +217,10 @@ belongs to.
   later call that `requires` the state's length (`union_all`, `scoped`, with `length g < 2 ^ 32`)
   is a goal the tactic can't close once `g` came back from such a call. Make the checks that need it
   first, or use a fresh store for each case that needs one.
+- **A `rattle_test`'s `size` doesn't lengthen one test's limit** (B98, B100): Rattle's runner
+  (`@rattle//bazel:run_tests.sh`) runs each `#[test]` in its own process and stops it after its
+  SECONDS argument, 60 by default, whatever Bazel's `size`. Give the target `args = ["120"]`, or split
+  a slow test: a corpus by `corpus::run_part` (#3230). `--test_arg=600` raises it for one run.
 - **A test compares a generated table's length with its `COUNT`, never a literal** (spills 023
   and 052): `assert!(ds.len() == 35)` broke when a builtin was added, first in eval's tests and then,
   after eval's fix, in types' (`types/src/tests.rt`). Read `types::builtins::COUNT` or `OPS`; eval's
@@ -382,7 +396,9 @@ repair, on the first day run with a pool of agents (#1720, #1717). An agent's ow
 a sibling layer, so the rule is what to do before handing off.
 
 - **Rerun the generators after every rebase onto `main`** (`bun tools/typescript/src/generated.ts
-  --check`). A generated table is stale as soon as a sibling layer adds a row to its source:
+  --fix`, or `git rebase origin/main --exec 'bun tools/typescript/src/generated.ts --fix --amend'` for a
+  stack; since #3390 a generated file keeps one side of a merge, never conflicting, so it is stale until
+  then). A generated table is stale as soon as a sibling layer adds a row to its source:
   `NAME_MODULES` and `NAME_INITS` were generated over 36 declarations, #744 had added four, and the
   batch failed on the generated-file check (#1636).
 - **A name imported twice merges cleanly and doesn't build.** One layer imported `builtin_supers` on
@@ -504,7 +520,7 @@ a sibling layer, so the rule is what to do before handing off.
 ## Julia oracles
 
 - **`julia` outside the repository isn't the reference.** juliaup's directory override makes the
-  repo's `julia` the reference 1.14.0-rc1; anywhere else (`/tmp`, the scratchpad) it is the default,
+  repo's `julia` the reference 1.14.0-rc2; anywhere else (`/tmp`, the scratchpad) it is the default,
   1.13. Probes run there gave 1.13's answers: `a, b = (1,)` a `BoundsError` where 1.14 has a `syntax`
   error (#340), and `function argument name not unique: "x" around FILE:1` where 1.14 has no location
   (#656); both entries were written, and the second miss came anyway (spill 009). A third: rc1 seemed
@@ -521,7 +537,10 @@ a sibling layer, so the rule is what to do before handing off.
   instead of throwing. Pass `mod=Main` (or `mod=Base`), or call
   `Core.set_edition(m, Base.LATEST_EDITION)` on a new module first, and after parsing files check that
   no `:error` came back. A search over Base parsed without `mod` missed two fifths of its statements
-  (#1043, #1093).
+  (#1043, #1093). The scope oracle's `scopes` (tools/julia/difftest/lower.jl) still parses without `mod`, so
+  it answers `error` for 1.14's syntax; `lower_probe.sh` once printed 1.13's `ParseError` for `try break
+  catch e end` too, and an issue was filed against a parser that was right (#2896). A `ParseError` from
+  an oracle is the reference's only if `julia_probe.sh FILE` gives it as well.
 
 - **Pass mixed arguments to a Julia function as a tuple, not an array.** `[-70, false]` promotes
   the `Bool` to an `Int64`, so `println(args...)` prints `-700`. The difference looked like an

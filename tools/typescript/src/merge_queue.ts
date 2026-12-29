@@ -9,13 +9,16 @@
  *     bun tools/typescript/src/merge_queue.ts precheck [--quick] [--build-changed]  # before the full presubmit; stale ports too
  *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
  *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
+ *     bun tools/typescript/src/merge_queue.ts coverage NAME                # the pass's coverage map, onto the batch
  *     bun tools/typescript/src/merge_queue.ts land [--as-given] TESTED PR=SHA[,SHA]...  # in tested order; PR=TOP is enough
  *     bun tools/typescript/src/merge_queue.ts unhold PR...                 # out of the batch: the label off
  *
  * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
  *   `pick`, `merge` (skipped), `in main` (git cherry), `in a lower PR` (an earlier PR of the range picks a commit of
  *   that subject: a stale copy of a layer below), or `in main? (subject)` (main has a commit of that
- *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed). The
+ *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed), or
+ *   `in main? (tag)` (a commit of its layer tag, `(#ISSUE, layer L)`, landed in main after it was
+ *   written: an older version of a layer that landed by another PR, with another patch or subject). The
  *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check, and their SHAs by author time and subject for
  *   precheck's stale ports, and holds each PR in the
  *   batch (#2330): the `in-batch` label, and a comment naming the lane (`--lane L`, or `$MERGE_LANE`), so
@@ -35,7 +38,9 @@
  *   origins, and a file a batch commit's message names in a line `Repaired: PATH` left out, once the
  *   repair is made), and no refusal code or unsupported program left citing only closed issues by the
  *   issues the batch's PRs close (`closingCitations`: GitHub closes them at the merge, and the next main's
- *   static check fails; R1503 in B78). It notes, without failing, a refusal code that main,
+ *   static check fails; R1503 in B78). It notes, without failing, an issue a layer closes before its stack's
+ *   work is done (`earlyCloses`: a later open PR cites it, or the layer's title names it; #3159 closed #1503
+ *   in B102), and a refusal code that main,
  *   the batch and the open PRs in Handoff name differently (`refusals.ts --check-open`: #2623 and #2669 both
  *   took 1504), for the lane to tell the later PR's owner; then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
@@ -50,6 +55,12 @@
  *   a wait loop). `start` prints the lane's (`$MERGE_LANE`) last fresh pass, a run with `PRESUBMIT_FRESH=1`, and
  *   says to run one when there is none in 24 h (#2253); `wait` records a fresh run's pass in `fresh.tsv`. `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
  *   budget skipped, or a sample that built no mutant; #2366), for the lane to post with the batch.
+ * - **coverage** (#3236), after a pass, with the tested batch checked out: commits the pass's coverage map of
+ *   Julia's tests (`build/merge_queue/NAME.coverage.json`, which the full presubmit's `julia_tests.ts check
+ *   --all` and `coverage` wrote, kept by `presubmit_snapshot.sh` on a pass) to
+ *   `docs/design/julia-tests-coverage.json`, in a commit of its own on the top PR, and prints the head to
+ *   land, `land HEAD TOP=HEAD`. The commit changes that one generated file, so main's map is always main's
+ *   own. With the map unchanged it commits nothing, and the tested head lands as it is.
  * - **land** first fills in each PR's tested commits from the batch (#2427): those whose patch id or origin key
  *   its recording holds, and the fixups that sit on them, so `PR=TOP` is enough; it says what it filled in,
  *   and stops on a given list that differs otherwise (`--as-given` lands the lists as typed). It then checks that each PR's own commits are still those recorded at assembly (patch ids), so
@@ -60,6 +71,8 @@
  *   `MERGE OK` when `origin/main`'s tree equals TESTED, and appends the landed commits' subjects to the
  *   ledger. It takes the `in-batch` label off each PR it merged; its own force-pushes set
  *   `MERGE_QUEUE_PUSH=1`, which the pre-push hook's check (`push.ts --hook`) lets through.
+ *   A batch that changes `tools/reference_julia` also starts `inventory_refresh.ts` in the background
+ *   once it has landed, to measure the inventory's export again and open it as a PR (#3292).
  * - **unhold** takes the `in-batch` label off PRs that leave a batch unmerged (a bounce, a split).
  *   Another author's branch (outside `crutcher/a469d9/`) is never rewritten: its PR lands alone, as it
  *   stands, its batch fixups pushed onto its head as a fast-forward, the squash pinned to that head, and
@@ -67,11 +80,11 @@
  *
  * State lives in `build/merge_queue/` (git-ignored): the ledger, the recorded picks, the presubmit logs.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, appendFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { closingCitations, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, crateTargets } from "../lib/merge_queue.ts";
+import { closingCitations, earlyCloses, messageCloses, commitCoverage, definedTwice, type Finding, rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, knownTags, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner, changedPackages, changesReference, crateTargets } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 import { codeClashes, openHeld, parseRegistry, REGISTRY } from "./refusals.ts";
 import { DIR as UNSUPPORTED_DIR, programs, states as issueStates } from "./unsupported.ts";
@@ -83,9 +96,9 @@ const FRESH = join(STATE, "fresh.tsv");  // each passing fresh presubmit: time, 
 const run = spawnRunner;
 const out = (s: string) => console.log(s);
 
-function picksFor(pr: number, known: Set<string>, hub = ghHub(run, ROOT, REPO), verbose = false, lower: Set<string> = new Set()): string[] {
+function picksFor(pr: number, known: Set<string>, tags: Map<string, number>, hub = ghHub(run, ROOT, REPO), verbose = false, lower: Set<string> = new Set()): string[] {
   const info = hub.pr(pr);
-  const cs = ownCommits(run, ROOT, info, known, lower);
+  const cs = ownCommits(run, ROOT, info, known, lower, tags);
   for (const c of cs) if (c.verdict === "pick") lower.add(c.subject);
   if (verbose) {
     out(`== #${pr} base=${info.base} head=${info.head} draft=${info.draft}`);
@@ -127,23 +140,60 @@ function batchPrs(base: string): number[] {
  * `Resolves`) lines of its body, since GitHub links them only for a PR on the default branch, not for a
  * layer stacked on another. Null when GitHub can't be asked.
  */
-function closedBy(prs: number[]): Map<number, number[]> | null {
+function closedBy(prs: number[], titles?: Map<number, string>): Map<number, number[]> | null {
   const m = new Map<number, number[]>();
   for (const pr of prs) {
-    const r = run(["gh", "pr", "view", String(pr), "-R", REPO, "--json", "body,closingIssuesReferences"], ROOT);
+    const r = run(["gh", "pr", "view", String(pr), "-R", REPO, "--json", "title,body,closingIssuesReferences"], ROOT);
     if (r.status !== 0) return null;
-    const j = JSON.parse(r.stdout) as { body: string; closingIssuesReferences: { number: number }[] };
-    const ns = new Set(j.closingIssuesReferences.map(x => x.number));
-    for (const x of (j.body ?? "").matchAll(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#(\d+)/gi)) ns.add(Number(x[1]));
+    const j = JSON.parse(r.stdout) as { title: string; body: string; closingIssuesReferences: { number: number }[] };
+    const ns = new Set([...j.closingIssuesReferences.map(x => x.number), ...messageCloses(j.body ?? "")]);
     m.set(pr, [...ns].sort((a, b) => a - b));
+    titles?.set(pr, j.title);
   }
   return m;
 }
 
+/**
+ * The issues the batch's commit messages close (`messageCloses`), by PR: a commit's PR is the one its
+ * recorded pick (`range --record`'s origins) names, and a fixup, which none names, is the PR's below it.
+ * GitHub closes them when the squash reaches main, as it does a PR body's: B104's own #3328 said "closed
+ * #1503" in its message, which precheck read only from the PR body. PR 0: a commit below every matched pick.
+ */
+function commitCloses(base: string): Map<number, number[]> {
+  const dir = join(STATE, "origins");
+  const byKey = new Map<string, number>();
+  if (existsSync(dir)) for (const f of readdirSync(dir)) {
+    if (!/^\d+$/.test(f)) continue;
+    for (const l of readFileSync(join(dir, f), "utf8").split("\n")) { const at = l.lastIndexOf("\t"); if (at > 0) byKey.set(l.slice(0, at), Number(f)); }
+  }
+  const m = new Map<number, number[]>();
+  let pr = 0;
+  for (const c of git(run, ROOT, "rev-list", "--reverse", "--no-merges", `${base}..HEAD`).split("\n").filter(Boolean)) {
+    pr = byKey.get(commitKey(run, ROOT, c)) ?? pr;
+    const ns = messageCloses(git(run, ROOT, "log", "-1", "--format=%B", c));
+    if (ns.length > 0) m.set(pr, [...new Set([...(m.get(pr) ?? []), ...ns])].sort((a, b) => a - b));
+  }
+  return m;
+}
+
+/** The open PRs' numbers and titles, for `earlyCloses`; null if GitHub can't be asked. */
+function openTitles(): { pr: number; title: string }[] | null {
+  const r = run(["gh", "pr", "list", "-R", REPO, "--state", "open", "--limit", "500", "--json", "number,title"], ROOT);
+  if (r.status !== 0) return null;
+  return (JSON.parse(r.stdout) as { number: number; title: string }[]).map(p => ({ pr: p.number, title: p.title }));
+}
+
 /** What the batch's landing would leave citing only closed issues (`closingCitations`), on HEAD's tree. */
 function closingFindings(base: string): Finding[] {
-  const closes = closedBy(batchPrs(base));
+  const titles = new Map<number, string>();
+  const closes = closedBy(batchPrs(base), titles);
   if (closes === null) { out("  (citations the batch closes: unchecked, since GitHub can't be asked)"); return []; }
+  for (const [pr, ns] of commitCloses(base)) closes.set(pr, [...new Set([...(closes.get(pr) ?? []), ...ns])].sort((a, b) => a - b));
+  // An issue a layer closes before its stack's work is done (#3159 closed #1503 in B102): noted, for the lane to ask.
+  const open = openTitles();
+  if (open === null) out("  note: issues closed early unchecked, since GitHub can't list the open PRs");
+  const batch = [...closes].map(([pr, ns]) => ({ pr, title: titles.get(pr) ?? "", closes: ns }));
+  for (const n of earlyCloses(batch, (open ?? []).filter(o => !closes.has(o.pr)))) out(`  note: closed early? ${n}`);
   const cites: [string, number[]][] = [
     ...parseRegistry(readFileSync(join(ROOT, REGISTRY), "utf8")).codes.map(c => [`${REGISTRY}: R${c.code} (${c.name})`, c.issues] as [string, number[]]),
     ...[...programs()].map(([f, ns]) => [`${UNSUPPORTED_DIR}/${f}`, ns ?? []] as [string, number[]]),
@@ -214,12 +264,12 @@ function main(argv: string[]): number {
   git(run, ROOT, "fetch", "-q", "origin");
   if (cmd === "range") {
     const { record, lane, prs } = rangeArgs(args, process.env.MERGE_LANE);
-    const known = knownSubjects(run, ROOT, LEDGER);
+    const known = knownSubjects(run, ROOT, LEDGER), tags = knownTags(run, ROOT);
     if (record) ensureBatchLabel(run, ROOT, REPO);
     let failed = false;
     const lower = new Set<string>();  // the subjects of the picks so far: a later PR's copy of one isn't its own
     for (const pr of prs) {
-      const picks = picksFor(pr, known, undefined, true, lower);
+      const picks = picksFor(pr, known, tags, undefined, true, lower);
       out(`PICK ${pr} ${picks.join(" ")}`);
       if (record) {
         mkdirSync(join(STATE, "picks"), { recursive: true });
@@ -232,6 +282,15 @@ function main(argv: string[]): number {
       }
     }
     return failed ? 1 : 0;
+  }
+  if (cmd === "coverage" && args.length === 1) {
+    const name = args[0]!, shaFile = join(STATE, `${name}.sha`), map = join(STATE, `${name}.coverage.json`);
+    if (!existsSync(shaFile)) { out(`no presubmit named ${name} (${shaFile})`); return 1; }
+    if (!existsSync(map)) { out(`no coverage map for ${name} (${map}): a pass of the full presubmit writes it`); return 1; }
+    const r = commitCoverage(run, ROOT, readFileSync(shaFile, "utf8").trim(), map, name);
+    if ("error" in r) { out(`COVERAGE STOP: ${r.error}`); return 1; }
+    out(r.changed ? `COVERAGE ${r.head}: land ${r.head.slice(0, 10)} TOP=${r.head.slice(0, 10)} (TOP: the batch's last PR)` : `COVERAGE unchanged: land the tested head as it is`);
+    return 0;
   }
   if (cmd === "unhold" && args.length > 0) {
     const errs = args.map(Number).map(pr => hold(run, ROOT, REPO, pr, false)).filter((e): e is string => e !== null);
@@ -253,6 +312,7 @@ function main(argv: string[]): number {
     const found = [
       ...quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null)),
       ...removedButUsed(run, ROOT, "origin/main"),
+      ...definedTwice(run, ROOT, "origin/main"),
       ...importedButUndefined(run, ROOT, "origin/main"),
       ...deletedButImported(run, ROOT, "origin/main"),
       ...strayFiles(run, ROOT, "origin/main"),
@@ -309,7 +369,10 @@ function main(argv: string[]): number {
       else if (existsSync(freshFile)) rmSync(freshFile);
       out(freshNote(existsSync(FRESH) ? readFileSync(FRESH, "utf8") : "", lane, new Date(), fresh));
       const log = join(STATE, `${b}.log`);
-      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
+      // On a pass, the tree's coverage map (#3236) is kept beside the log, for `coverage NAME`.
+      const map = join(STATE, `${b}.coverage.json`);
+      if (existsSync(map)) rmSync(map);
+      const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; if [ $s -eq 0 ] && [ -f build/presubmit.coverage.json ]; then cp build/presubmit.coverage.json '${map}'; fi; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
         { cwd: ROOT, env: withJulia(), detached: true, stdio: "ignore" });
       child.unref();
       out(`started ${b} on ${sha} (log ${log})`);
@@ -333,6 +396,7 @@ function main(argv: string[]): number {
               out(`  a fresh pass (PRESUBMIT_FRESH=1), recorded for lane ${lane}: say so in the batch's #39 post`);
             }
             for (const w of liftedWarnings(text)) out(`  ${w}`);
+            if (existsSync(join(STATE, `${a}.coverage.json`))) out(`  its coverage map: \`merge_queue.ts coverage ${a}\` commits it onto the batch before \`land\``);
             return 0;
           }
           out(`FAIL ${a} (${sha})`);
@@ -366,19 +430,29 @@ function main(argv: string[]): number {
       git(run, worktree, "reset", "-q", "--hard");
     }
     const hub = ghHub(run, ROOT, REPO);
-    const known = knownSubjects(run, ROOT, LEDGER);
+    const known = knownSubjects(run, ROOT, LEDGER), tags = knownTags(run, ROOT);
     process.env.MERGE_QUEUE_PUSH = "1";  // its rebuilds force-push held branches, by design
+    // A batch that changes the reference Julia leaves the inventory's export behind (#3292): noted now,
+    // while origin/main is the batch's base, and acted on once it has landed.
+    const newReference = changesReference(run, ROOT, "origin/main", tested!);
     const ok = land({
       run, worktree, hub, log: out, sleep: ms => Bun.sleepSync(ms),
       recorded: pr => { const f = join(STATE, "picks", String(pr)); return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean) : null; },
-      currentPicks: pr => picksFor(pr, known, hub),
+      currentPicks: pr => picksFor(pr, known, tags, hub),
     }, git(run, ROOT, "rev-parse", tested!), plan);
     if (ok) for (const [, shas] of plan) for (const c of shas) appendFileSync(LEDGER, git(run, ROOT, "log", "-1", "--format=%s", c) + "\n");
+    if (ok && newReference) {
+      const log = join(ROOT, "build/inventory-refresh.out");
+      mkdirSync(dirname(log), { recursive: true });
+      const fd = openSync(log, "a");
+      spawn("bun", [join(ROOT, "tools/typescript/src/inventory_refresh.ts")], { cwd: ROOT, detached: true, stdio: ["ignore", fd, fd] }).unref();
+      out(`the reference Julia changed: the inventory's export is measured again in the background, and opened as a PR (#3292; log ${log})`);
+    }
     // Each merged PR's hold ends; one left open stays held until the lane says otherwise (`unhold`).
     for (const [n] of plan) if (hub.pr(n).merged) { const e = hold(run, ROOT, REPO, n, false); if (e !== null) out(`  ${e}`); }
     return ok ? 0 : 1;
   }
-  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 13).join("\n"));
+  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 14).join("\n"));
   return 2;
 }
 

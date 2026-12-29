@@ -1,4 +1,4 @@
-# The oracle of tools/python/difftest.py: reads `op a b ...` lines with operands in hex, and writes each
+# The oracle of tools/typescript/src/difftest.ts: reads `op a b ...` lines with operands in hex, and writes each
 # result as Julia gives it, in the drivers' format. The operations come from the crate's file:
 #
 #   julia oracle.jl nat.jl < cases
@@ -6,7 +6,7 @@
 # A crate's file defines `OPS`, a Dict from each operation's name to a function of its operands, as
 # `BigInt`s. A function may return `:error` where the driver reports an error.
 
-# A case's text, or its bytes, from the integer difftest.py encodes them in (big-endian, as each table
+# A case's text, or its bytes, from the integer difftest.ts encodes them in (big-endian, as each table
 # reads its operands). Every table may use these: they come before its `include`.
 bytes_of(t) = iszero(t) ? UInt8[] : UInt8.(reverse(digits(t, base = 256)))
 text_of(t) = String(bytes_of(t))

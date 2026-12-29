@@ -1,5 +1,5 @@
 # An upper bound on a method parameter sends floats to the fallback.
-# Also needs parametric struct lowering (#1702) and constructors.
+# Also needs parametric structs' default constructors (#1703).
 # Lifted by: #1236
 struct Box{T}
     value::T

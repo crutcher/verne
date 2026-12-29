@@ -14,7 +14,10 @@
  *                                                       (offline); every cited issue is open (on GitHub)
  *
  * `--check` exits 1 for a missing citation, a missing `.refused`, or a program all of whose issues closed;
- * 2 if the offline checks pass but GitHub can't be asked, as `schedule.py check` does (presubmit warns).
+ * 2 if the offline checks pass but GitHub can't be asked, as `schedule.py check` does (presubmit warns);
+ * 3 if the only closed citations are ones the branch's base had and origin/main has since changed: the
+ * branch is behind a PR that lifted or re-cited them, and a rebase clears it (presubmit warns; #2844 and
+ * #2481 closed under every branch cut before their last layers).
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -76,6 +79,36 @@ export function states(issues: number[]): Map<number, string> | null {
   return out;
 }
 
+/**
+ * Splits closed-citation findings by whose they are. Each finding is a key and its signature (the
+ * issues it cites, as text); `atBase` and `atMain` give the signature at the branch's base and on
+ * origin/main (null: not there). A finding is `rebase` when the branch has it as its base did and main
+ * has changed it since: main lifted or re-cited it, and the branch only lags. Else it is `mine`: the
+ * branch added it, or main has it too (main is broken, and someone must fix it).
+ */
+export function splitByMain<K>(found: [K, string][], atBase: (k: K) => string | null, atMain: (k: K) => string | null): { mine: K[]; rebase: K[] } {
+  const mine: K[] = [];
+  const rebase: K[] = [];
+  for (const [k, sig] of found) {
+    if (atBase(k) === sig && atMain(k) !== sig) rebase.push(k); else mine.push(k);
+  }
+  return { mine, rebase };
+}
+
+/** The commit HEAD forked from origin/main, when HEAD lacks origin/main (a branch behind it); else null. */
+export function behindBase(): string | null {
+  const has = spawnSync("git", ["merge-base", "--is-ancestor", "origin/main", "HEAD"], { cwd: ROOT });
+  if (has.status !== 1) return null;
+  const b = spawnSync("git", ["merge-base", "origin/main", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+  return b.status === 0 ? b.stdout.trim() : null;
+}
+
+/** A file's text at a revision; null if it isn't there. */
+export function gitShow(rev: string, path: string): string | null {
+  const r = spawnSync("git", ["show", `${rev}:${path}`], { cwd: ROOT, encoding: "utf8", maxBuffer: 64 << 20 });
+  return r.status === 0 ? r.stdout : null;
+}
+
 export function main(args: string[]): number {
   const ps = programs();
   const t = tally(ps);
@@ -96,10 +129,20 @@ export function main(args: string[]): number {
   const st = states([...t.keys()]);
   if (st === null) { console.log("unsupported/: every program cites an issue; their states unchecked, since GitHub can't be asked"); return 2; }
   const gone = stale(ps, st);
-  for (const [f, ns] of gone) {
-    console.log(`${DIR}/${f}: ${ns.map((n) => `#${n}`).join(", ")} closed: if it runs, move it to run/ with Julia's output; else cite the open issue that would lift it`);
+  const base = behindBase();
+  const sig = (rev: string) => (f: string) => { const t = gitShow(rev, `${DIR}/${f}`); return t === null ? null : (liftedBy(t) ?? []).join(","); };
+  const { mine, rebase } = base === null
+    ? { mine: gone.map(([f]) => f), rebase: [] as string[] }
+    : splitByMain(gone.map(([f, ns]) => [f, ns.join(",")]), sig(base), sig("origin/main"));
+  const cited = new Map(gone);
+  for (const f of mine) {
+    console.log(`${DIR}/${f}: ${(cited.get(f) ?? []).map((n) => `#${n}`).join(", ")} closed: if it runs, move it to run/ with Julia's output; else cite the open issue that would lift it`);
   }
-  if (gone.length > 0) return 1;
+  for (const f of rebase) {
+    console.log(`${DIR}/${f}: ${(cited.get(f) ?? []).map((n) => `#${n}`).join(", ")} closed, and origin/main has moved or re-cited it since this branch's base: rebase onto origin/main`);
+  }
+  if (mine.length > 0) return 1;
+  if (rebase.length > 0) return 3;
   console.log(`${ps.size} unsupported programs, each lifted by an open issue (${t.size} issues)`);
   return 0;
 }

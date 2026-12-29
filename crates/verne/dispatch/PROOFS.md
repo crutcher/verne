@@ -4,12 +4,12 @@ What `dispatch` claims, and how each claim stands (#369; the format is `tools/ty
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
-| `dispatch.code` | `dispatch`, `live`, `verdict`, `applicable`, `static_params`, `beats3` and `beats`, and the cache's `new_cache`, `probe`, `remember` and `dispatch_cached`, are their specs (`specs/Lib.antt`), in a well-formed store of at most `2^32` nodes | proved: `dispatch` | `types.fast-sub`, `types.specific` |
+| `dispatch.code` | `dispatch`, `covers`, `live`, `verdict`, `applicable`, `static_params`, `static_slots`, `beats3` and `beats`, and the cache's `new_cache`, `probe`, `remember` and `dispatch_cached`, are their specs (`specs/Lib.antt`), in a well-formed store of at most `2^32` nodes | proved: `dispatch` | `types.fast-sub`, `types.specific` |
 | `dispatch.runs` | the entry `dispatch` runs is applicable, and beats every other applicable entry | proved: `dispatch-runs` | `dispatch.code` |
 | `dispatch.none` | when `dispatch` finds no method, no entry is applicable | proved: `dispatch-none` | `dispatch.code` |
 | `dispatch.ambiguous` | when `dispatch` reports an ambiguity, the entries it gives are the applicable ones, there is one at least, and none of them beats every other | proved: `dispatch-ambiguous` | `dispatch.code` |
 | `dispatch.gave-up` | when `dispatch` gives up, an entry's verdict gave up, or the comparison of two applicable entries did (#1234) | proved: `dispatch-gave-up` | `dispatch.code`, `types.sub_closed-ok` |
-| `dispatch.static-params` | the values `static_params` gives are its entry's verdict's (#1234) | proved: `static_params-env` | `dispatch.code` |
+| `dispatch.static-params` | the membership witnesses `static_params` gives are its entry's verdict's (#1234) | proved: `static_params-env` | `dispatch.code` |
 | `dispatch.closed-decided` | a table of Stage A signatures never gives up: `dispatch` decides it as before `where` signatures (#1234) | proved: `closed-decided` | `dispatch.code` |
 | `dispatch.cache` | a call through the leaf cache (`dispatch_cached`, `specs.through`) gets `dispatch`'s answer after the store's check, while the cache holds for the store, declarations and table (`specs.CacheOk`); and the cache holds after (`keeps-through`); an empty cache holds for anything (`empty-ok`) | proved: `through-ok` | `dispatch.code` |
 | `dispatch.world-frame` | entries whose first world is after `w`, appended to the table, change no dispatch in `w` (#2111; Juliette's context irrelevance, *World Age in Julia* Lemma 4.4): a claim about a call in world `w` survives later definitions | proved: `world-frame-all` | `dispatch.code` |

@@ -41,6 +41,16 @@ pub fn type_label(ds: &[Decl], d: u32, n: &[u8]) -> Vec<u8>
     if i < ds.len() { label_of(&ds[i], n) } else { n.to_vec() }
 }
 
+/// The name `setfield!`'s error for an immutable instance gives declaration `d`'s type (`nt.bare_label`,
+/// #3252): its name as its definition writes it, with no module or parameters, as rc1's
+/// `jl_symbol_name(st->name->name)`; `NamedTuple` for one.
+pub fn bare_label(ds: &[Decl], d: u32, n: &[u8]) -> Vec<u8>
+    ensures { result ≡ nt.bare_label ds.now d n.now }
+{
+    let i = d as usize;
+    if i < ds.len() { label_of(&ds[i], &ds[i].name) } else { n.to_vec() }
+}
+
 /// Whether a value holds a NamedTuple, itself or inside a tuple or an instance (`nt.has_named`).
 fn has_named(ds: &[Decl], v: &Value) -> bool
     ensures { result ≡ nt.has_named ds.now v.now }
@@ -75,7 +85,7 @@ pub(crate) fn names_of(ds: &[Decl], d: u32) -> &[Vec<u8>]
 }
 
 /// `BoundsError` at `k` for the NamedTuple `v`.
-fn out_of_bounds(v: &Value, k: u64) -> Outcome
+pub(crate) fn out_of_bounds(v: &Value, k: u64) -> Outcome
     ensures { result ≡ nt.bounds_at v.now k }
 {
     let mut ks: Vec<Value> = Vec::new();
@@ -236,7 +246,31 @@ fn named_op(o: u64, v: &Value, xs: &[Value], ns: &[Vec<u8>], ws: &[Value]) -> Ou
     if ops::is_indexed_iterate(o) {
         return indexed_by(v, xs, ws);
     }
+    // rc1's `isempty(::NamedTuple{()}) = true` and `isempty(::NamedTuple) = false` (namedtuple.jl:171-172, #1851).
+    if ops::is_isempty(o) {
+        return if alone { Outcome::Ok(Value::Bool(xs.len() == 0)) } else { Outcome::Thrown(Exception::Refused(4602)) };
+    }
     Outcome::Thrown(Exception::Refused(4601))
+}
+
+/// `isdefined(v, x)` of an instance (`nt.isdefined_of`, #1851): a NamedTuple's, whether `x` names one of its
+/// fields; of any other instance or arguments, refused (R4610).
+pub(crate) fn isdefined_of(ds: &[Decl], vs: &[Value]) -> Outcome
+    ensures { result ≡ nt.isdefined_of ds.now vs.now }
+{
+    if vs.len() == 2 {
+        if let Value::Instance(d, _, _) = &vs[0] {
+            if let Value::Symbol(x) = &vs[1] {
+                if is_named(ds, *d) {
+                    return match find_field(names_of(ds, *d), x) {
+                        Some(_) => Outcome::Ok(Value::Bool(true)),
+                        None => Outcome::Ok(Value::Bool(false)),
+                    };
+                }
+            }
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4610))
 }
 
 /// Whether operation `o` takes a NamedTuple as it takes any value (`nt.keeps`): `===`, `!==`, `tuple`.
@@ -338,31 +372,17 @@ fn named_eq(ds: &[Decl], x: &Value, y: &Value) -> Option<Outcome>
     }
 }
 
-/// `!` of what `==` gave (`nt.not_outcome`).
-fn not_outcome(r: Outcome) -> Outcome
-    ensures { result ≡ nt.not_outcome r }
-{
-    match r {
-        Outcome::Ok(Value::Bool(c)) => Outcome::Ok(Value::Bool(!c)),
-        Outcome::Thrown(e) => Outcome::Thrown(e),
-        Outcome::Ok(_) => Outcome::Thrown(Exception::Refused(4608)),
-    }
-}
-
-/// `==`, `!=` or `≠` of two values one of which is a NamedTuple (`nt.compared`).
+/// `==` of two values one of which is a NamedTuple (`nt.compared`); `!=` is Base's `!(x == y)` (#2730).
 fn compared(ds: &[Decl], o: u64, vs: &[Value]) -> Option<Outcome>
     ensures { result ≡ nt.compared ds.now o vs.now }
 {
     if vs.len() != 2 {
         return None;
     }
-    if !(ops::is_eq(o) | ops::is_ne(o)) {
+    if !ops::is_eq(o) {
         return None;
     }
-    match named_eq(ds, &vs[0], &vs[1]) {
-        Some(r) => Some(if ops::is_eq(o) { r } else { not_outcome(r) }),
-        None => None,
-    }
+    named_eq(ds, &vs[0], &vs[1])
 }
 
 /// What runs builtin operation `o` on `vs` (`nt.named_call`): none (the builtin itself) for an operation
@@ -561,7 +581,61 @@ fn own_in(ds: &[Decl], t: u32, vs: &[Value]) -> bool
     false
 }
 
-/// `==` or `!=` of two instances of one declaration (`nt.same_kind`): rc1's `x === y`.
+/// Whether `v` holds an instance of a program's own struct under declaration `t`, itself or inside a
+/// tuple or an immutable instance (`nt.own_held`, #2082).
+fn own_held(ds: &[Decl], t: u32, v: &Value) -> bool
+    ensures { result ≡ nt.own_held ds.now t v.now }
+{
+    match v {
+        Value::Tuple(xs) => held_in(ds, t, xs),
+        Value::Instance(_, _, x) => own_under(ds, t, v) | own_held(ds, t, x),
+        Value::Ref(_, _, _) => own_under(ds, t, v),
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`nt.held_in`).
+fn held_in(ds: &[Decl], t: u32, vs: &[Value]) -> bool
+    ensures { result ≡ nt.held_in ds.now t vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if own_held(ds, t, &vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `v` holds an instance of a type the program declared, not a named tuple's (`nt.has_prog`,
+/// #2992): itself, inside a tuple, or in an instance's fields.
+pub fn has_prog(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ nt.has_prog ds.now v.now }
+{
+    match v {
+        Value::Tuple(xs) => progs_in(ds, xs),
+        Value::Instance(d, _, x) => ((crate::builtins::INTRINSIC_DECL < *d as u64) & !is_named(ds, *d)) | has_prog(ds, x),
+        Value::Ref(d, _, _) => crate::builtins::INTRINSIC_DECL < *d as u64,
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`nt.progs_in`).
+pub fn progs_in(ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ nt.progs_in ds.now vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if has_prog(ds, &vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `==` of two instances of one declaration (`nt.same_kind`): rc1's `x === y` (`!=` is Base's source, #2730).
 fn same_kind(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ nt.same_kind o vs.now }
 {
@@ -569,18 +643,19 @@ fn same_kind(o: u64, vs: &[Value]) -> bool
         return false;
     }
     match (&vs[0], &vs[1]) {
-        (Value::Instance(d, _, _), Value::Instance(e, _, _)) => (ops::is_eq(o) | ops::is_ne(o)) & (*d == *e),
+        (Value::Instance(d, _, _), Value::Instance(e, _, _)) => ops::is_eq(o) & (*d == *e),
         _ => false,
     }
 }
 
-/// Whether builtin operation `o` on `ws` meets a program's own number where rc1 runs Base's generic
-/// methods (`nt.promoting`, #1070): refused, R4609.
+/// Whether builtin operation `o` on `ws` meets a program's own number (#1070) or string (#2082) where rc1
+/// runs Base's generic methods (`nt.promoting`): refused, R4609.
 fn promoting(ds: &[Decl], o: u64, ws: &[Value]) -> bool
     ensures { result ≡ nt.promoting ds.now o ws.now }
 {
     (ops::num_op(o) & own_in(ds, types::builtins::NUMBER, ws) & !same_kind(o, ws))
         | (ops::is_string(o) & own_in(ds, types::builtins::INTEGER, ws))
+        | (!ops::core_op(o) & held_in(ds, types::builtins::ABSTRACTSTRING, ws))
 }
 
 /// Builtin `n` called on `ws` in store `store` and declarations `ds` (`nt.call_full`), appending what it

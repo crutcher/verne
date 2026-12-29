@@ -2,13 +2,17 @@
 -- control is, so a proof about a segment of code can run just that segment, and `run_from` is `walk`
 -- followed by the rest. Exported for lowering's proofs; see ../README.md.
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
-from std.Path use ap, refl, ◌≡◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from std.Logic use ◌≢◌
-from Rattle.ir.specs use CodeInfo
-from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, run_from, eval_ir, entry, stmt_at, step, Control, next, jump, returned
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, run_from, eval_ir, entry, stmt_at, step, Control, next, jump, returned, catch_in,
+    step_with, runner, depth, s_step, plain, s_call, s_ask
+from Rattle.eval.specs.Foreign use refuse
+from Rattle.xir.specs use XStmt
 from Rattle.eval.specs.Process use Process
 from Rattle.facts.specs.Lemmas.State use done, stop
-from Rattle.base.specs use ok, thrown, unsupported
+from Rattle.eval.specs.Monad use Step
+from Rattle.base.specs use ok, thrown, unsupported, Exception
 from std.Option use some, none
 
 -- Where `k` statements leave a run: at statement `i`, or ended.
@@ -16,8 +20,9 @@ pub data Walked : Type 0 where
   at : ℕ → Machine → Walked
   ended : Result → Machine → Walked
 
--- `k` statements from statement `i`, each going where it sends control.
-abbrev pub walk : CodeInfo → ℕ → ℕ → Machine → Walked
+-- `k` statements from statement `i`, each going where it sends control, or to the catch block of what it
+-- throws (napes's, RFC 02).
+abbrev pub walk : Code → ℕ → ℕ → Machine → Walked
 walk ci zero i m = at i m
 walk ci (suc k) i m = elim (stmt_at ci i) [
   | none ↦ ended (finished (thrown unsupported)) m
@@ -27,17 +32,46 @@ walk ci (suc k) i m = elim (stmt_at ci i) [
           | jump l ↦ walk ci k l (step ci i st m).1
           | returned v ↦ ended (finished (ok v)) (step ci i st m).1
         ]
-      | stop y ↦ ended (finished (thrown y)) (step ci i st m).1
+      | stop y ↦ elim (catch_in y (step ci i st m).1).0 [
+          | done l ↦ walk ci k l (catch_in y (step ci i st m).1).1
+          | stop z ↦ ended (finished (thrown z)) (catch_in y (step ci i st m).1).1
+        ]
     ]
 ]
 
+-- With no bodies, a step's calls run no runner, so the fuel it would give them doesn't matter.
+step-fuel : (ci : Code) (g i : ℕ) (st : XStmt) (m : Machine)
+    → step_with refuse (runner refuse none depth g) none ci i st (m, tt) ≡ step_with refuse (runner refuse none depth 0) none ci i st (m, tt)
+step-fuel ci g i st m =
+  elim (s_step none ci i st m).0 as (λ x. (s_step none ci i st m).0 ≡ x
+      → step_with refuse (runner refuse none depth g) none ci i st (m, tt) ≡ step_with refuse (runner refuse none depth 0) none ci i st (m, tt)) [
+    | done sc ↦ λ d. elim sc as (λ y. sc ≡ y
+          → step_with refuse (runner refuse none depth g) none ci i st (m, tt) ≡ step_with refuse (runner refuse none depth 0) none ci i st (m, tt)) [
+        | plain c ↦ λ q. grind (d, q)
+        | s_call b fr dst ↦ λ q. grind (d, q)
+        | s_ask r dst ↦ λ q. grind (d, q)
+      ] refl
+    | stop y ↦ λ d. grind (d)
+  ] refl
+
+-- A statement that throws what its activation catches, at `l`: the run goes on from `l` with the machine the
+-- catch left. Over the step's result `x`, so that `grind` doesn't open the step.
+run_from-caught : (ci : Code) (g i l : ℕ) (m : Machine) (st : XStmt) (x : Step Control × Machine) (y : Exception)
+    → stmt_at ci i ≡ some st → step ci i st m ≡ x → x.0 ≡ stop y → (catch_in y x.1).0 ≡ done l
+    → run_from ci (suc g) i m ≡ run_from ci g l (catch_in y x.1).1
+run_from-caught ci g i l m st x y e1 ex e2 e3 =
+  -- By hand (#3140): with `catch_in`'s `stale`, one `grind` over the run and the catch runs out of case splits.
+  let sx : step_with refuse (runner refuse none depth g) none ci i st (m, tt) ≡ (stop y, (x.1, tt)) =
+    grind only (ex, e2, step-fuel ci g i st m) in
+  rw (e1, sx, e3) refl
+
 -- After a walk: the run goes on from where it is, or has ended.
-abbrev pub resume : CodeInfo → ℕ → Walked → Result × Machine
+abbrev pub resume : Code → ℕ → Walked → Result × Machine
 resume ci f (at i m) = run_from ci f i m
 resume ci f (ended r m) = (r, m)
 
 -- A run with `k + f` fuel is `k` statements, then the rest with `f`.
-pub run_from-walk : (ci : CodeInfo) (k f i : ℕ) (m : Machine) → run_from ci (k + f) i m ≡ resume ci f (walk ci k i m)
+pub run_from-walk : (ci : Code) (k f i : ℕ) (m : Machine) → run_from ci (k + f) i m ≡ resume ci f (walk ci k i m)
 run_from-walk ci zero f i m = grind
 run_from-walk ci (suc k) f i m =
   let n : suc k + f ≡ suc (k + f) = omega in
@@ -50,16 +84,24 @@ run_from-walk ci (suc k) f i m =
               | jump l ↦ λ q. grind (e, n, d, q, run_from-walk ci k f l (step ci i st m).1)
               | returned v ↦ λ q. grind (e, n, d, q)
             ] refl
-          | stop y ↦ λ d. grind (e, n, d)
+          | stop y ↦ λ d.
+              let m1 = (step ci i st m).1 in
+              elim (catch_in y m1).0 as (λ x. (catch_in y m1).0 ≡ x → run_from ci (suc k + f) i m ≡ resume ci f (walk ci (suc k) i m)) [
+                | done l ↦ λ c.
+                    let w : walk ci (suc k) i m ≡ walk ci k l (catch_in y m1).1 = grind only (e, d, c) in
+                    ap (λ q. run_from ci q i m) n ∙ run_from-caught ci (k + f) i l m st (step ci i st m) y e refl d c
+                      ∙ run_from-walk ci k f l (catch_in y m1).1 ∙ ap (resume ci f) (sym w)
+                | stop z ↦ λ c. grind only (e, n, d, c, step-fuel ci (k + f) i st m)
+              ] refl
         ] refl
   ] refl
 
 -- Walks compose: `j` statements, then `k` more.
-abbrev pub then_walk : CodeInfo → ℕ → Walked → Walked
+abbrev pub then_walk : Code → ℕ → Walked → Walked
 then_walk ci k (at i m) = walk ci k i m
 then_walk ci k (ended r m) = ended r m
 
-pub walk-append : (ci : CodeInfo) (j k i : ℕ) (m : Machine) → walk ci (j + k) i m ≡ then_walk ci k (walk ci j i m)
+pub walk-append : (ci : Code) (j k i : ℕ) (m : Machine) → walk ci (j + k) i m ≡ then_walk ci k (walk ci j i m)
 walk-append ci zero k i m = grind
 walk-append ci (suc j) k i m =
   let n : suc j + k ≡ suc (j + k) = omega in
@@ -72,7 +114,12 @@ walk-append ci (suc j) k i m =
               | jump l ↦ λ q. grind (e, n, d, q, walk-append ci j k l (step ci i st m).1)
               | returned v ↦ λ q. grind (e, n, d, q)
             ] refl
-          | stop y ↦ λ d. grind (e, n, d)
+          | stop y ↦ λ d.
+              let m1 = (step ci i st m).1 in
+              elim (catch_in y m1).0 as (λ x. (catch_in y m1).0 ≡ x → walk ci (suc j + k) i m ≡ then_walk ci k (walk ci (suc j) i m)) [
+                | done l ↦ λ c. grind (e, n, d, c, walk-append ci j k l (catch_in y m1).1)
+                | stop z ↦ λ c. grind (e, n, d, c)
+              ] refl
         ] refl
   ] refl
 
@@ -80,7 +127,7 @@ walk-append ci (suc j) k i m =
 
 -- A run that ended, its result not `out_of_fuel`, ends the same with more fuel, in the same machine:
 -- both runs walk the first's `f` statements, and that walk ended, or the first would be out of fuel.
-pub run_from-mono : (f g : ℕ) → f ≤ g → (ci : CodeInfo) (i : ℕ) (m : Machine)
+pub run_from-mono : (f g : ℕ) → f ≤ g → (ci : Code) (i : ℕ) (m : Machine)
     → (run_from ci f i m).0 ≢ out_of_fuel → run_from ci g i m ≡ run_from ci f i m
 run_from-mono f g le ci i m h =
   let short : run_from ci f i m ≡ resume ci 0 (walk ci f i m) = rw (← run_from-walk ci f 0 i m) (ap (λ n. run_from ci n i m) omega) in
@@ -92,6 +139,6 @@ run_from-mono f g le ci i m h =
 
 -- `eval_ir`, which has no method bodies, once it ends gives the same result and process with any more
 -- fuel. With bodies (`eval_ir_in`, `run_program`) this isn't shown: a call's body shares its caller's fuel.
-pub eval_ir-mono : (f g : ℕ) → f ≤ g → (ci : CodeInfo) (p : Process)
+pub eval_ir-mono : (f g : ℕ) → f ≤ g → (ci : Code) (p : Process)
     → (eval_ir f ci p).0 ≢ out_of_fuel → eval_ir g ci p ≡ eval_ir f ci p
 eval_ir-mono f g le ci p h = ap (λ r. (r.0, Machine.process r.1)) (run_from-mono f g le ci 1 (entry ci p) h)

@@ -55,7 +55,7 @@ export function cases(): Case[] {
       file: "0004-unsound-tuples-of-unions.md",
       issue: 540,
       what: "`<:` is unsound on tuples of unions",
-      places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`],
+      places: [`${types}/src/subtype/tests.rt`, `${types}/PROOFS.md`, "tests/conformance/run/known_differences.txt", "docs/rules/types.md"],
     },
     {
       n: "0005",
@@ -93,6 +93,49 @@ export function cases(): Case[] {
       issue: 2393,
       what: "Two types can each be more specific than the other, through a variable bounded by `Union{}`",
       places: [`${types}/src/gspecific/tests.rt`, `${types}/specs/GSpecific.antt`, "README.md"],
+    },
+    {
+      n: "0010",
+      file: "0010-unpacking-value.md",
+      issue: 3035,
+      what: "An assignment that unpacks into its own right-hand side has the wrong value",
+      places: ["tests/conformance/run/known_differences.txt", "docs/rules/assignment.md"],
+    },
+    {
+      n: "0011",
+      file: "0011-static-parameter-order.md",
+      issue: 3053,
+      what: "Whether a static parameter has a value can depend on how the `where` is written",
+      places: [
+        `${types}/specs/GSearch.antt`, `${types}/src/gsearch/tests.rt`,
+        `${cratePath("eval")}/specs/EvalIr.antt`, "tests/conformance/run_check/src/lib.rt",
+        "tests/conformance/run/method_static_order.jl", "tests/conformance/run/method_static_relation.jl",
+        "tests/conformance/run/method_static_bound_pin.jl", "tests/conformance/run/method_static_bound_outer.jl",
+        "tests/conformance/run/method_static_kind_bound.jl",
+      ],
+    },
+    {
+      n: "0012",
+      file: "0012-default-argument.md",
+      issue: 3034,
+      what: "A positional default changes an argument already given",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
+    },
+    {
+      n: "0013",
+      file: "0013-string-search.md",
+      issue: 2854,
+      what: "A string search matches only part of a character",
+      places: [
+        "tests/conformance/run/known_differences.txt", "crates/verne/eval/specs/Text.antt", "tools/julia/difftest/eval.jl",
+      ],
+    },
+    {
+      n: "0014",
+      file: "0014-blank-indentation.md",
+      issue: 3040,
+      what: "Blank lines change the indentation of a triple-quoted string",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/syntax/specs/Parse.antt"],
     },
   ];
 }

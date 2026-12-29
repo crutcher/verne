@@ -1,7 +1,7 @@
 -- A program run through lowering (#335, layer 3), as Julia's `include` runs a file: each top-level
 -- statement in turn is desugared, resolved with the globals that exist when it is reached, lowered,
--- numbered, and run by `eval_ir` in the process the statements before it left, with the method bodies
--- the statements so far defined (#656). A run stops at:
+-- numbered, embedded as `XCode`, and run by `eval_ir` in the process the statements before it left, with
+-- the method bodies the statements so far defined (#656). A run stops at:
 -- - an exception, recorded as the process's `uncaught` event;
 -- - a lowering error (a `local` and a `global` of one name in one scope), which Julia reports as a
 --   syntax error once the statements before it have run;
@@ -17,17 +17,20 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from Rattle.syntax.types use tree-Head as Head, Toplevel, Token as HeadToken, Call, Macrocall
 from Rattle.lexer.types use KwModule, KwExport, KwPublic, KwUsing, Dot, KwImport, Colon, KwAs
 from Rattle.lexer.specs.Lex use same
+from text.TextBytes use bytes
 from native.Bool use eqb, ltb
 from Rattle.ir.specs use user, base as m_base
-from Rattle.lower.specs.Homes use home_ci
+from Rattle.lower.specs.Homes use home_ci, base_sited
 from Rattle.base.specs use Exception, module_v, base_module
 from Rattle.syntax.specs.Classes use same_head
 from std.Option use Option, some, none
 from Rattle.base.specs use Value, Outcome, ok, thrown, nothing
 from Rattle.ir.specs use CodeInfo
+from Rattle.xir.specs use XCode, embed, embed_all
 from Rattle.ir.specs.Linear use renumber
-from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assigned, constant, declared, imported, typed, Event, emit_all, log, soft_scope, with_bodies
-from Rattle.eval.specs.Process use Gen, set_naming
+from Rattle.eval.specs.Process use Process, Global, kind_of, emit, uncaught, start, assigned, constant, declared, imported, typed, Event, emit_all, log, soft_scope
+from Rattle.eval.specs.Process use Gen
+from Rattle.eval.specs.Store use modules_of, defs_of, seals_of, bodies_of, naming_of, with_bodies, with_naming
 use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.Seen as sn
@@ -61,7 +64,7 @@ pub data Ended : Type 0 where
 -- warning. A typed global counts, declared or assigned (#2351): 1.14 makes it `PARTITION_KIND_GLOBAL`.
 abbrev pub names : List Global → List (List ℕ)
 names [] = []
-names (g ∷ gs) = elim (Global.kind g) [ | assigned v ↦ Global.name g ∷ names gs | constant v ↦ names gs | declared ↦ names gs | imported j m x ↦ names gs
+names (g ∷ gs) = elim (kind_of g) [ | assigned v ↦ Global.name g ∷ names gs | constant v ↦ names gs | declared ↦ names gs | imported j m x ↦ names gs
   | typed h ov ↦ Global.name g ∷ names gs ]
 
 -- The base a statement's methods are numbered from: the program's bodies so far, `k`, if it defines
@@ -129,16 +132,16 @@ stop x q = (halt x, q)
 -- A statement's code run with the program's bodies `bs` (#656): before the program defines anything,
 -- by `eval_ir`, as before; after, by `eval_ir_in`, which dispatches calls even with no bodies. The
 -- process after holds `bs`.
-abbrev pub run_code : ℕ → CodeInfo → Option (List CodeInfo) → Process → RunResult × Process
-run_code fuel ci none p = let r = eval_ir fuel ci p in (r.0, with_bodies none r.1)
-run_code fuel ci (some bs) p = eval_ir_in fuel ci (with_bodies (some bs) p)
+abbrev pub run_code : ℕ → CodeInfo → Option (List XCode) → Process → RunResult × Process
+run_code fuel ci none p = let r = eval_ir fuel (embed ci) p in (r.0, with_bodies none r.1)
+run_code fuel ci (some bs) p = eval_ir_in fuel (embed ci) (with_bodies (some bs) p)
 
 -- The program's bodies after a statement: none until its first definition (`d`), then each statement's
 -- after the ones before.
-abbrev pub next_bodies : Option (List CodeInfo) → Bool → List CodeInfo → Option (List CodeInfo)
+abbrev pub next_bodies : Option (List XCode) → Bool → List CodeInfo → Option (List XCode)
 next_bodies none false xs = none
-next_bodies none true xs = some xs
-next_bodies (some bs) d xs = some (bs ++ xs)
+next_bodies none true xs = some (embed_all xs)
+next_bodies (some bs) d xs = some (bs ++ embed_all xs)
 
 -- How a statement's run ends: out of fuel, an exception (recorded as uncaught), or a value. The exception is
 -- as Main sees it then (#2844, `Seen.report_view`): its report writes a type Main sees by name bare.
@@ -157,11 +160,13 @@ abbrev pub here : Process → List Global
 here p = pr.module_bindings (Process.current p) p
 
 -- Code in the module the statements run in (#2353): in Base, while its own source runs (#2065), with
--- Main's globals made Base's; in user module `k`, made `k`'s (`Homes.home_ci`); in Main, as lowered.
+-- Main's globals made Base's; in user module `k`, made `k`'s (`Homes.home_ci`), and its site one of Base's
+-- source's while Base is open to its source (`base_sited`, a submodule's, #3152); in Main, as lowered.
 abbrev pub home : Process → CodeInfo → CodeInfo
 home p ci = cond (eqb (Process.current p) 1) (home_ci m_base base_module ci)
-  (elim (pr.user_at (Process.current p) (Process.modules p)) [
-    | some m ↦ home_ci (user (Process.current p)) (module_v (Process.current p) (pr.UserModule.shown m)) ci
+  (elim (pr.user_at (Process.current p) (modules_of p)) [
+    | some m ↦ cond (pr.sealed (seals_of p)) (home_ci (user (Process.current p)) (module_v (Process.current p) (pr.UserModule.shown m)) ci)
+        (base_sited (home_ci (user (Process.current p)) (module_v (Process.current p) (pr.UserModule.shown m)) ci))
     | none ↦ ci
   ])
 
@@ -171,16 +176,16 @@ abbrev pub after_lower : ℕ → a.Expr → Process → Result CodeInfo Error �
 after_lower fuel e p lo = elim lo [
   | Err x ↦ stop (lowering_error x) p
   | Ok ci ↦ ended_of (run_code fuel (home p ci)
-      (next_bodies (Process.bodies p) (has_def (desugar e))
-        (map (home p) (stmt_bodies (names (here p)) (all_names (here p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)))
+      (next_bodies (bodies_of p) (has_def (desugar e))
+        (map (home p) (stmt_bodies (names (here p)) (all_names (here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)))
       (emit_all (logs_of (stmt_warns (names (here p)) e))
-        (set_naming (stmt_gen (names (here p)) (all_names (here p)) (Process.naming p) e) p)))
+        (with_naming (stmt_gen (names (here p)) (all_names (here p)) (naming_of p) e) p)))
 ]
 
 -- A statement lowered with the globals of the module it runs in, and run.
 abbrev pub run_plain : ℕ → a.Expr → Process → Step
 run_plain fuel e p = after_lower fuel e p
-  (lower_stmt (names (here p)) (all_names (here p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)
+  (lower_stmt (names (here p)) (all_names (here p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)
 
 -- ---- `module n … end` (#2353)
 
@@ -505,7 +510,7 @@ run_program_at_from fuel top p = run_at fuel nothing 1 (a.spine top).1 p
 -- A statement lowered, its warnings logged, and the program's bodies taken out of its process: its code,
 -- ready to run with the bodies `bs` in process `q`; or stopped before it runs, by lowering.
 pub data Begun : Type 0 where
-  runs : CodeInfo → Option (List CodeInfo) → Process → Begun
+  runs : CodeInfo → Option (List XCode) → Process → Begun
   stops : Ended → Process → Begun
 
 -- A statement begun, run to its end with `fuel` steps.
@@ -515,22 +520,22 @@ begun_end fuel (stops x q) = stop x q
 
 -- A begun statement's process holds no bodies: they are in `runs`' own.
 abbrev pub Bare : Begun → Type 0
-Bare (runs ci bs q) = Process.bodies q ≡ none
+Bare (runs ci bs q) = bodies_of q ≡ none
 Bare (stops x q) = Unit {0}
 
 -- A statement's run in the machine: its code, the program's bodies, and the machine's state.
 pub record Inside : Type 0 where
-  pub ci : CodeInfo
-  pub bodies : Option (List CodeInfo)
+  pub ci : XCode
+  pub bodies : Option (List XCode)
   pub state : MState
 
 -- How a statement's run ended, as `run_code` gives it: with the program's bodies, a callee's `exhausted`
 -- is out of fuel (`out_of_calls`, as `eval_ir_in`), and the bodies go back into the process.
-abbrev pub settled : Option (List CodeInfo) → RunResult → RunResult
+abbrev pub settled : Option (List XCode) → RunResult → RunResult
 settled none r = r
 settled (some bs) r = out_of_calls r
 
-abbrev pub ended_in : Option (List CodeInfo) → RunResult → Process → Step
+abbrev pub ended_in : Option (List XCode) → RunResult → Process → Step
 ended_in bs r q = ended_of (settled bs r, with_bodies bs q)
 
 -- The statement run to its end by the machine.
@@ -572,19 +577,25 @@ whole_of r = cont (Running.fuel r) (Running.k r) (reverse (Running.rest r)) (eli
   | inside i ↦ bind_step (inside_end i) (λ w q. steps (Running.fuel r) w (reverse (Running.kids r)) q)
 ])
 
+-- What a loading program's host loads before a statement (#2355): the file `include(s)` names, or the
+-- package `n` a `using` names that isn't loaded yet.
+pub data Load : Type 0 where
+  load_file : List ℕ → Load
+  load_package : List ℕ → Load
+
 -- Paused again, or over.
--- `includes s e r p` (#2355): the next statement was `e`, `include(s)`, for the host to load in process
--- `p`; `r` holds the statements after it (its `now` is no matter: `resume` gives it the process the file
--- leaves).
+-- `needs l e r p` (#2355): the next statement was `e`, which needs `l` loaded first (`include(s)`, or a
+-- `using` of a package not loaded), for the host to load in process `p`; `r` holds the statements after it
+-- (its `now` is no matter: `resume` gives it the process the file leaves).
 pub data Going : Type 0 where
   more : Running → Going
   over : Ended → Process → ℕ → Going
-  includes : List ℕ → a.Expr → Running → Process → Going
+  needs : Load → a.Expr → Running → Process → Going
 
 abbrev pub left : Going → Ended × Process × ℕ
 left (more r) = whole_of r
 left (over x p k) = (x, p, k)
-left (includes s e r p) = whole_of (running_l (Running.fuel r) (Running.last r) (Running.k r) (Running.kids r ++ (e ∷ [])) (Running.rest r) (between p) (Running.loads r))
+left (needs s e r p) = whole_of (running_l (Running.fuel r) (Running.last r) (Running.k r) (Running.kids r ++ (e ∷ [])) (Running.rest r) (between p) (Running.loads r))
 
 -- How far a paused program is from its end, within its statement: the machine's measure (eval's `weight`,
 -- which every move that goes on lowers), and none between statements.
@@ -596,7 +607,7 @@ moves_left (inside i) = suc (weight depth (Inside.state i))
 -- one, or as many and fewer moves left in the statement it is in. So a loop over `advance` ends.
 abbrev pub Nearer : Going → Running → Type 0
 Nearer (over x p k) r = Unit {0}
-Nearer (includes s e q p) r = Unit {0}
+Nearer (needs s e q p) r = Unit {0}
 Nearer (more s) r =
   (length (Running.rest s) < length (Running.rest r))
   ⊎ ((length (Running.rest s) ≡ length (Running.rest r)) × ((length (Running.kids s) < length (Running.kids r))
@@ -606,13 +617,15 @@ Nearer (more s) r =
 abbrev pub whole_after : List Event → Ended × Process × ℕ → Ended × Process × ℕ
 whole_after t r = (r.0, after t r.1, r.2)
 
--- ---- A program whose `include`s its host loads (#2355)
+-- ---- A program whose `include`s and packages its host loads (#2355)
 --
 -- 1.14's `include(path)` reads a file and runs its top-level statements in the module that calls it. A
 -- program begun to load (`Running.loads`) stops before each top-level statement `include("path")` in a
 -- module that has `include` (any but a `baremodule`), and its host reads, parses and runs the file
--- between statements, then goes on with the statements after it. `whole_in` is what such a program has
--- left to do: its end, or the next `include` with what follows it.
+-- between statements, then goes on with the statements after it. It also stops before each top-level
+-- `using` that names a package not loaded (1.14's `require`, layer 6b): its host loads the package, and
+-- the `using` runs again, which then finds it. `whole_in` is what such a program has left to do: its end,
+-- or the next load with what follows it.
 
 -- `include`.
 abbrev pub include_name : List ℕ
@@ -626,25 +639,81 @@ include_of other = none
 
 -- Whether the module the statements run in is a `baremodule`, which has no `include`.
 abbrev pub bare_here : Process → Bool
-bare_here p = elim (pr.user_at (Process.current p) (Process.modules p)) [ | some m ↦ pr.UserModule.bare m | none ↦ false ]
+bare_here p = elim (pr.user_at (Process.current p) (modules_of p)) [ | some m ↦ pr.UserModule.bare m | none ↦ false ]
 
 -- The path statement `e` includes, when the program loads (`ld`) and the module has `include`.
 abbrev pub include_here : Bool → a.Expr → Process → Option (List ℕ)
 include_here ld e p = cond (ld && not (bare_here p)) (include_of e) none
 
+-- Whether a path's first name is a module every process has: `Core`, `Base` or `Main`.
+abbrev pub fixed_root : List ℕ → Bool
+fixed_root n = same n (bytes "Core") || same n (bytes "Base") || same n (bytes "Main")
+
+-- The package a path of `d` dots and names `ns` starts at, if it isn't loaded: a path with no dots whose
+-- first name isn't a fixed module and names no loaded package (`pr.package_module`), where a `using` of it
+-- would be refused (`md.root_of`).
+abbrev pub unloaded_at : ℕ → List (List ℕ) → Process → Option (List ℕ)
+unloaded_at d [] p = none
+unloaded_at d (n ∷ ns) p = elim (pr.package_module p n) [
+  | some j ↦ none
+  | none ↦ cond (eqb d 0 && not (fixed_root n)) (some n) none
+]
+
+-- The first package not loaded that a `using`'s paths `ps` start at.
+abbrev pub unloaded : List (ℕ × List (List ℕ)) → Process → Option (List ℕ)
+unloaded [] p = none
+unloaded (q ∷ qs) p = elim (unloaded_at q.0 q.1 p) [ | some n ↦ some n | none ↦ unloaded qs p ]
+
+-- The first package not loaded that an `import`'s paths start at (#3208): a path's module path with its
+-- last name, so `import A` starts at `A` as `import A.b` does.
+abbrev pub import_unloaded : List (ℕ × List (List ℕ) × List ℕ × List ℕ) → Process → Option (List ℕ)
+import_unloaded [] p = none
+import_unloaded (i ∷ is) p = elim (unloaded_at i.0 (i.1 ++ (i.2 ∷ [])) p) [ | some n ↦ some n | none ↦ import_unloaded is p ]
+
+-- The first package not loaded that statement `e` names, as rc1's `require` loads one for each form
+-- (#3208): `using`'s paths (`using_of`), the module of `using P: …` or `import P: …` (`names_of`), and
+-- `import`'s paths (`import_of`), in `bring_of`'s order.
+abbrev pub needs_package : a.Expr → Process → Option (List ℕ)
+needs_package e p = elim (using_of e) [
+  | some ps ↦ unloaded ps p
+  | none ↦ elim (names_of e) [
+      | some r ↦ unloaded_at r.1 r.2 p
+      | none ↦ elim (import_of e) [ | some is ↦ import_unloaded is p | none ↦ none ]
+    ]
+]
+
+-- What statement `e` needs loaded first, when the program loads (`ld`): the file of `include(s)`
+-- (`include_here`), or the first package it names that isn't loaded (`needs_package`).
+abbrev pub load_here : Bool → a.Expr → Process → Option Load
+load_here ld e p = elim (include_here ld e p) [
+  | some s ↦ some (load_file s)
+  | none ↦ cond ld (elim (needs_package e p) [ | some n ↦ some (load_package n) | none ↦ none ]) none
+]
+
+-- What follows a load `l` of statement `e`, before statements `es`: after an `include`, `es`; after a
+-- package, the `using` again, which now finds it, then `es`.
+abbrev pub again : Load → a.Expr → List a.Expr → List a.Expr
+again (load_file s) e es = es
+again (load_package n) e es = e ∷ es
+
+-- `again` in the order the code holds a child's statements, the latest first.
+abbrev pub again_kids : Load → a.Expr → List a.Expr → List a.Expr
+again_kids (load_file s) e ks = ks
+again_kids (load_package n) e ks = ks ++ (e ∷ [])
+
 -- What a loading program has left: its end (the ending, the process, and the child that stopped it), or
--- `include(s)` in child `k`, with the last value, that child's statements after it, the children after
--- it, and the process.
+-- load `l` in child `k`, with the last value, that child's statements after it (`again`), the children
+-- after it, and the process.
 pub data Until : Type 0 where
   ran_to : Ended → Process → ℕ → Until
-  asks : List ℕ → Value → ℕ → List a.Expr → List a.Expr → Process → Until
+  asks : Load → Value → ℕ → List a.Expr → List a.Expr → Process → Until
 
--- Child `k`'s statements `es` run in turn from value `v`, stopping before an `include`; at their end,
--- `kont`; `rest` the children after them.
+-- Child `k`'s statements `es` run in turn from value `v`, stopping before a load; at their end, `kont`;
+-- `rest` the children after them.
 abbrev pub kids_then : Bool → ℕ → ℕ → List a.Expr → (Value → Process → Until) → Value → List a.Expr → Process → Until
 kids_then ld fuel k rest kont v [] p = kont v p
-kids_then ld fuel k rest kont v (e ∷ es) p = elim (include_here ld e p) [
-  | some s ↦ asks s v k es rest p
+kids_then ld fuel k rest kont v (e ∷ es) p = elim (load_here ld e p) [
+  | some l ↦ asks l v k (again l e es) rest p
   | none ↦ elim (run_one fuel e p).0 [
       | done w ↦ kids_then ld fuel k rest kont w es (run_one fuel e p).1
       | halt x ↦ ran_to x (run_one fuel e p).1 k
@@ -660,7 +729,7 @@ go_rest ld fuel v k (c ∷ cs) p = kids_then ld fuel (k + 1) cs (λ w q. go_rest
 abbrev pub go : Bool → ℕ → Value → ℕ → List a.Expr → List a.Expr → Process → Until
 go ld fuel v k es rest p = kids_then ld fuel k rest (λ w q. go_rest ld fuel w k rest q) v es p
 
--- What a paused program has left, stopping before an `include` if it loads.
+-- What a paused program has left, stopping before a load if it loads.
 abbrev pub whole_in : Running → Until
 whole_in r = elim (Running.now r) [
   | between p ↦ go (Running.loads r) (Running.fuel r) (Running.last r) (Running.k r) (reverse (Running.kids r)) (reverse (Running.rest r)) p
@@ -670,12 +739,12 @@ whole_in r = elim (Running.now r) [
     ]
 ]
 
--- What a program after `advance` has left, as `whole_in` says it: at `includes s e r`, the include, then
--- what `r` has left.
+-- What a program after `advance` has left, as `whole_in` says it: at `needs l e r`, the load, then what
+-- follows it (`again`), then what `r` has left.
 abbrev pub left_in : Going → Until
 left_in (more r) = whole_in r
 left_in (over x p k) = ran_to x p k
-left_in (includes s e r p) = asks s (Running.last r) (Running.k r) (reverse (Running.kids r)) (reverse (Running.rest r)) p
+left_in (needs l e r p) = asks l (Running.last r) (Running.k r) (again l e (reverse (Running.kids r))) (reverse (Running.rest r)) p
 
 -- A loading program after its host ran `include(s)`: from value `w` in process `q`, child `k`'s statements
 -- after the include, then the children after it.

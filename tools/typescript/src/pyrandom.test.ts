@@ -31,3 +31,19 @@ test("randintBig draws as Python's randint does at any size", () => {
     399006819711802072375996511403812424709698380176738991273945n, 1n,
   ]);
 });
+
+test("sample and shuffle draw as Python's do, both of sample's branches", () => {
+  // Python: random.Random(S).sample(range(N), K) and Random(7).shuffle(list(range(10))). N = 100 and 5000 take
+  // the redraw branch; N = 30 with K = 25, the pool's.
+  const range = (n: number) => Array.from({ length: n }, (_, i) => i);
+  expect(new PyRandom(0xcba0d8e8).sample(range(100), 4)).toEqual([69, 36, 23, 13]);
+  expect(new PyRandom(5).sample(range(30), 25)).toEqual([19, 8, 23, 11, 25, 22, 27, 20, 16, 0, 14, 7, 1, 5, 3, 21, 18, 15, 6, 28, 17, 12, 24, 29, 9]);
+  expect(new PyRandom(123).sample(range(5000), 30)).toEqual([
+    428, 2192, 714, 3336, 2183, 882, 312, 3105, 4392, 4606, 2721, 2791, 425, 1307, 1106, 2762, 4595, 2734, 2008, 1341, 13, 3573, 717, 4895, 3093, 572, 54,
+    2584, 3672, 835,
+  ]);
+  const x = range(10);
+  new PyRandom(7).shuffle(x);
+  expect(x).toEqual([8, 3, 1, 4, 7, 0, 9, 6, 2, 5]);
+  expect(() => new PyRandom(1).sample(range(3), 4)).toThrow(RangeError);
+});

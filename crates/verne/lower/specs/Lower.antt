@@ -27,15 +27,15 @@ from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from RattleGenerated.Prelude use min
 from Rattle.base.specs use Value, bool, int, nothing, ok, thrown, symbol
-from native.Bool use eqb, ltb
+from native.Bool use eqb, ltb, leb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit, int as lit_int
 from Rattle.syntax.specs.Literal use IntLiteral
-from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, is_intrinsic
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, tcorefn, is_intrinsic
 from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
-from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit, Vect
 from text.TextBytes use bytes
-from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, Dot
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, KwFinally, Dot, KwUsing, KwImport
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use main, base, core
@@ -48,6 +48,7 @@ from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new, r_where, r_static
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_more, r_bad, r_const, r_top, r_gtype, r_foreign
+from Rattle.lower.specs.Scopes use r_closure_new, r_types, cap_names
 from Rattle.lower.specs.Desugar use const_ssa, gtype_ssa, FCallee, f_call, f_global
 from Rattle.ir.specs.Linear use l_foreign_call, l_foreign_global
 from Rattle.types.specs.Typeof use type_value
@@ -86,19 +87,23 @@ pub record Build : Type 0 where
   -- `define_method`'s body is number `base + length defs` as it is emitted.
   pub base : ℕ
   pub defs : List Def
+  -- The `finally` blocks being lowered (#2091), the innermost first, as `linear_ir.jl`'s `FinallyHandler`s:
+  -- the slot of the tag that says which exit entered the block, the slot of a `return`'s value, and the
+  -- exits through it so far, the last first: `none` a `return`, `some q` a `continue` (`q`) or `break`.
+  pub fins : List (ℕ × ℕ × List (Option Bool))
 
 abbrev pub empty : Build
-empty = record { items = []; temps = 0; labels = 0; extra = 0; base = 0; defs = [] }
+empty = record { items = []; temps = 0; labels = 0; extra = 0; base = 0; defs = []; fins = [] }
 
 -- The builder of a statement after `k` method bodies (#656).
 abbrev pub empty_at : ℕ → Build
-empty_at k = record { items = []; temps = 0; labels = 0; extra = 0; base = k; defs = [] }
+empty_at k = record { items = []; temps = 0; labels = 0; extra = 0; base = k; defs = []; fins = [] }
 
 -- A statement, named by the next temporary.
 abbrev pub emit : LStmt → Build → LOperand × Build
 emit s b = (l_temp (Build.temps b),
   record { items = Build.items b ++ (item (Build.temps b) s ∷ []); temps = sat_add (Build.temps b) 1;
-           labels = Build.labels b; extra = Build.extra b; base = Build.base b; defs = Build.defs b })
+           labels = Build.labels b; extra = Build.extra b; base = Build.base b; defs = Build.defs b; fins = Build.fins b })
 
 -- A statement whose value isn't used.
 abbrev pub emit_ : LStmt → Build → Build
@@ -107,11 +112,11 @@ emit_ s b = (emit s b).1
 abbrev pub new_label : Build → ℕ × Build
 new_label b = (Build.labels b,
   record { items = Build.items b; temps = Build.temps b; labels = sat_add (Build.labels b) 1; extra = Build.extra b;
-           base = Build.base b; defs = Build.defs b })
+           base = Build.base b; defs = Build.defs b; fins = Build.fins b })
 
 abbrev pub place : ℕ → Build → Build
 place l b = record { items = Build.items b ++ (label l ∷ []); temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
-  base = Build.base b; defs = Build.defs b }
+  base = Build.base b; defs = Build.defs b; fins = Build.fins b }
 
 -- The bindings' slots, and for each enclosing loop, the innermost first, the labels that continue and
 -- break it and the slot its value is left in (#962: a `break` sets it, as the loop's normal exit does).
@@ -139,6 +144,10 @@ pub record Ctx : Type 0 where
   pub tries : List (Bool × LOperand)
   -- How many of `tries` the innermost loop is in: a `break` or `continue` leaves the others.
   pub mark : ℕ
+  -- The `finally` blocks whose `try` the code is in (#2091), the innermost first: the label of the block's
+  -- normal copy, and how many of `tries` are outside the block's handler. A `return`, and a jump out of a
+  -- loop outside the handler, go through the innermost (`enter_finally`); the build holds the rest of it.
+  pub finals : List (ℕ × ℕ)
 
 -- The operand bound to a name, the innermost binding's (#1235).
 abbrev pub ssa_op : List ℕ → List (List ℕ × LOperand) → Option LOperand
@@ -148,26 +157,27 @@ ssa_op x (p ∷ ps) = cond (same p.0 x) (some p.1) (ssa_op x ps)
 -- The context with `x` bound to the operand `o` too.
 abbrev pub with_ssa : Ctx → List ℕ → LOperand → Ctx
 with_ssa c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
-  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c }
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- The context with a method's static parameter `x` bound to its `TypeVar`'s operand `o` (#1519), after the
 -- earlier ones.
 abbrev pub with_static : Ctx → List ℕ → LOperand → Ctx
 with_static c x o = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c; pos = Ctx.pos c;
-  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c ++ (x ∷ []); tries = Ctx.tries c; mark = Ctx.mark c }
+  count = Ctx.count c; ssa = (x, o) ∷ Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c ++ (x ∷ []); tries = Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- A slot where branches meet, past the bindings' slots.
 abbrev pub merge_slot : Ctx → Build → ℕ × Build
 merge_slot c b = (sat_add (sat_add (Ctx.slots c) (Build.extra b)) 1,
   record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = sat_add (Build.extra b) 1;
-           base = Build.base b; defs = Build.defs b })
+           base = Build.base b; defs = Build.defs b; fins = Build.fins b })
 
 -- The frame holds slot `s`: `extra` at least `s`'s place past the bindings' slots (#962). A `break` writes
 -- its loop's result slot, which `merge_slot` made before the loop's body, so there this changes nothing;
 -- it makes the slot's range a fact of the `break` itself, rather than one carried down from its loop.
 abbrev pub hold_slot : Ctx → ℕ → Build → Build
 hold_slot c s b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;
-  extra = cond (ltb (Build.extra b) (s - Ctx.slots c)) (s - Ctx.slots c) (Build.extra b); base = Build.base b; defs = Build.defs b }
+  extra = cond (ltb (Build.extra b) (s - Ctx.slots c)) (s - Ctx.slots c) (Build.extra b); base = Build.base b; defs = Build.defs b;
+  fins = Build.fins b }
 
 abbrev pub nothing_op : LOperand
 nothing_op = l_literal nothing
@@ -379,13 +389,19 @@ call_read go c f args b = cond (has_kw (classify args)) (kw_node go c f (classif
   (let g = emit (l_atom f) b in
    let r = values go c (pos_of (classify args)) g.1 in emit (l_call (g.0 ∷ r.0)) r.1)
 
--- Whether a call of a global of Core runs as a builtin's (#1235): any but `Core.kwcall`,
--- `Core.apply_type`, `Core.TypeVar` and `Core.UnionAll` (#1236), whose calls `eval_ir` reads otherwise. A
--- signature type's `where` doesn't come here (`TNode`); an expression's is #2450's. `Core.declare_global`
--- (#2525), which `scopes` makes for a global's declaration, is called as a builtin is; `eval_ir` runs it
--- by its callee, and `reval` has none (`Refine.SuppCall`).
+-- Whether a call of a global of Core is lowered as a call by its name (#1235): any but `Core.kwcall` and
+-- `Core.apply_type`, whose calls `eval_ir` reads otherwise. `Core.TypeVar` and `Core.UnionAll`
+-- (`where_name`), which an expression's `where` and a curly's bound call (#3012, #2450), are called so too,
+-- and `eval_ir` runs them by their callee (`is_where_op`), as `reval` does (`where_vals`). A signature
+-- type's `where` doesn't come here (`TNode`). `Core.declare_global` (#2525), which `scopes` makes for a
+-- global's declaration, is called as a builtin is; `eval_ir` runs it by its callee, and `reval` has none
+-- (`Refine.SuppCall`).
 abbrev pub core_callable : List ℕ → Bool
-core_callable f = not (same f (bytes "kwcall") || same f (bytes "apply_type") || same f (bytes "TypeVar") || same f (bytes "UnionAll"))
+core_callable f = not (same f (bytes "kwcall") || same f (bytes "apply_type"))
+
+-- Whether a global of Core is `TypeVar` or `UnionAll` (#3012), which make a variable and bind one.
+abbrev pub where_name : List ℕ → Bool
+where_name f = same f (bytes "TypeVar") || same f (bytes "UnionAll")
 
 -- The name a call of Core's global `f` runs by (#1648): at top level (`t`), an intrinsic's by its path,
 -- `Core.Intrinsics.f`, the name a call through its value runs by (#1607). Julia's interpreter runs a
@@ -400,8 +416,8 @@ core_callee t f = cond (t && is_intrinsic f) (bytes "Core.Intrinsics." ++ f) f
 -- Desugar gives `new(a…)` in a constructor of a struct of `k` fields as `Core.#new(k, #ctor-self#, a…)`.
 -- With `k` values, each is converted to its field's type, `Base.convert(Core.fieldtype(T, i), a)` with `T`
 -- the constructor's own type, then `new_struct` of `T` and them, as JuliaLowering's `new` (which converts
--- only a typed field's value; `convert(Any, x)` is `x`). Any other count isn't supported: fewer is a
--- partial instance, more Julia's `ArgumentError`.
+-- only a typed field's value; `convert(Any, x)` is `x`). Fewer values than fields leave the rest unset,
+-- which eval's `new` decides (#3214); more, Julia's `ArgumentError`, isn't supported.
 
 -- The values from field `i` on, each converted to its field's type.
 abbrev pub conv_ops : LOperand → ℕ → List LOperand → Build → List LOperand × Build
@@ -417,7 +433,7 @@ new_ops (t ∷ xs) b = let r = conv_ops t 1 xs b in emit (l_new_struct (t ∷ r.
 new_ops [] b = unsupported b
 
 abbrev pub new_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
-new_node go c (r_lit (lit_int neg l) ∷ args) b = cond (not neg && eqb (length args) (suc (IntLiteral.value l)))
+new_node go c (r_lit (lit_int neg l) ∷ args) b = cond (not neg && ltb (IntLiteral.value l) 18446744073709551615 && leb (length args) (suc (IntLiteral.value l)))
   (let r = values go c args b in new_ops r.0 r.1) (unsupported b)
 new_node go c other b = unsupported b
 
@@ -475,6 +491,12 @@ abbrev pub tuple_node : (Ctx → Res → Build → LOperand × Build) → Ctx �
 tuple_node go c args b = cond (has_assign args) (unsupported b)
   (let r = values go c args b in emit (l_call (l_global core (bytes "tuple") ∷ r.0)) r.1)
 
+-- `[a, b, ...]` and `[]` (#2060): `Base.vect` of the values, as Julia 1.14 lowers them. With an assignment
+-- among them, Julia's lowering error ("assignment is not allowed in array expression"): unsupported.
+abbrev pub vect_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+vect_node go c args b = cond (has_assign args) (unsupported b)
+  (let r = values go c args b in emit (l_call (l_global base (bytes "vect") ∷ r.0)) r.1)
+
 -- The third operand, if there is one.
 abbrev pub third : List LOperand → LOperand
 third ops = get_or ops 2 nothing_op
@@ -502,7 +524,7 @@ curly_node go c args b = cond (has_assign args) (unsupported b)
 -- The context of index `k` of `m` into the value `t` (#417).
 abbrev pub at_index : Ctx → LOperand → ℕ → ℕ → Ctx
 at_index c t k m = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = some t; pos = k; count = m; ssa = Ctx.ssa c;
-  toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c }
+  toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- The indices' values, index `k` on of `m`, into the value `t`.
 abbrev pub indices : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → ℕ → ℕ → List Res → Build → List LOperand × Build
@@ -620,7 +642,7 @@ while_node go c (k ∷ body ∷ []) b =
   let r = merge_slot c ex.1 in
   let rk = go c k (place top.0 r.1) in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0, r.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
-    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
+    pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c); finals = Ctx.finals c } in
   let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) (set_to r.0 nothing_op rk.1)) in
   meet r.0 ex.0 (emit_ (l_goto top.0) rb.1)
 while_node go c other b = unsupported b
@@ -655,19 +677,70 @@ loop_tries c = take (length (Ctx.tries c) - Ctx.mark c) (Ctx.tries c)
 abbrev pub exit_blocks : List (Bool × LOperand) → Build → Build
 exit_blocks ts b = leave_all (handlers_of ts) (pop_to (outer_catch ts) b)
 
--- A `break`'s end, given its value `v` (the value's operand and the build after its code): the loop `l`'s
--- result slot set to it (`hold_slot` keeps the slot among the frame's), then out of the `try` blocks inside
--- the loop and the jump to its exit.
-abbrev pub break_to : Ctx → ℕ × ℕ × ℕ → LOperand × Build → LOperand × Build
-break_to c l v = (nothing_op, emit_ (l_goto l.1) (exit_blocks (loop_tries c) (set_to l.2 v.0 (hold_slot c l.2 v.1))))
+-- ---- Exits through a `finally` (#2091), as `linear_ir.jl:226` enters one
 
--- `break` and `continue` (`true`), outside a loop unsupported: out of the `try` blocks inside the loop, a
--- jump to the innermost loop's exit or top. A `break` first evaluates its value (`break _ v`, #962; `nothing` with none, as `else_part`
--- gives), which the loop's result slot then holds (`break_to`).
+-- The `try` blocks inside a `finally`'s handler, its own included, which `k` of `tries` are outside.
+abbrev pub fin_tries : ℕ → Ctx → List (Bool × LOperand)
+fin_tries k c = take (length (Ctx.tries c) - k) (Ctx.tries c)
+
+-- The build with these `finally` blocks being lowered.
+abbrev pub with_fins : List (ℕ × ℕ × List (Option Bool)) → Build → Build
+with_fins fs b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
+  base = Build.base b; defs = Build.defs b; fins = fs }
+
+-- A `return`'s value `v` into the slot `r`; a jump has none.
+abbrev pub ret_value : Option Bool → ℕ → LOperand → Build → Build
+ret_value none r v b = set_to r v b
+ret_value (some q) r v b = b
+
+-- Into the innermost `finally`, whose normal copy is at `f.0`, by the exit `x`: a `return`'s value into its
+-- slot, the exit's number (from 1, in the order taken) into the tag, `pop_exception` and `leave` out of the `try` blocks inside the
+-- handler, its own included, and a jump to the copy, which goes on by the tag (`fin_dispatch`).
+abbrev pub enter_with : Ctx → ℕ × ℕ → Option Bool → LOperand → List (ℕ × ℕ × List (Option Bool)) → Build → Build
+enter_with c f x v [] b = emit_ l_unreachable b
+enter_with c f x v (g ∷ gs) b =
+  emit_ (l_goto f.0) (exit_blocks (fin_tries f.1 c)
+    (set_to g.0 (l_literal (int (length (x ∷ g.2)))) (ret_value x g.1 v (with_fins ((g.0, g.1, x ∷ g.2) ∷ gs) b))))
+
+abbrev pub enter_finally : Ctx → ℕ × ℕ → Option Bool → LOperand → Build → Build
+enter_finally c f x v b = enter_with c f x v (Build.fins b) b
+
+-- The innermost `finally` a jump out of the innermost loop goes through: one whose handler the loop is
+-- outside of (`linear_ir.jl:334`).
+abbrev pub via_in : ℕ → List (ℕ × ℕ) → Option (ℕ × ℕ)
+via_in m [] = none
+via_in m (f ∷ fs) = cond (leb m f.1) (some f) none
+
+abbrev pub via_finally : Ctx → Option (ℕ × ℕ)
+via_finally c = via_in (Ctx.mark c) (Ctx.finals c)
+
+-- Out of the loop `l` (`true` to its top, `false` past it): out of the `try` blocks inside the loop and the
+-- jump, or through a `finally`, which takes the jump after its block (`linear_ir.jl:343`).
+abbrev pub jump_to : Bool → Ctx → ℕ × ℕ × ℕ → Option (ℕ × ℕ) → Build → Build
+jump_to q c l (some f) b = enter_finally c f (some q) nothing_op b
+jump_to q c l none b = emit_ (l_goto (cond q l.0 l.1)) (exit_blocks (loop_tries c) b)
+
+-- A `break`'s end, given its value `v` (the value's operand and the build after its code): the loop `l`'s
+-- result slot set to it (`hold_slot` keeps the slot among the frame's), then out of the loop (`jump_to`),
+-- as `linear_ir.jl:341` assigns the value before the jump.
+abbrev pub break_to : Ctx → ℕ × ℕ × ℕ → LOperand × Build → LOperand × Build
+break_to c l v = (nothing_op, jump_to false c l (via_finally c) (set_to l.2 v.0 (hold_slot c l.2 v.1)))
+
+-- `break` and `continue` (`true`), outside a loop unsupported: out of the innermost loop (`jump_to`). A
+-- `break` first evaluates its value (`break _ v`, #962; `nothing` with none, as `else_part` gives), which
+-- the loop's result slot then holds (`break_to`).
 abbrev pub jump_node : (Ctx → Res → Build → LOperand × Build) → Bool → Ctx → List Res → Build → LOperand × Build
 jump_node go is_continue c args b = elim (Ctx.loops c) [
   | [] ↦ unsupported b
-  | l ∷ ls ↦ cond is_continue (nothing_op, emit_ (l_goto l.0) (exit_blocks (loop_tries c) b)) (break_to c l (else_part go c args b))
+  | l ∷ ls ↦ cond is_continue (nothing_op, jump_to true c l (via_finally c) b) (break_to c l (else_part go c args b))
+]
+
+-- A jump taken again after a `finally`'s block (`linear_ir.jl:345` replays `break` without its value, which
+-- the result slot already holds): out of the innermost loop (`jump_to`); outside a loop unsupported.
+abbrev pub leave_loop : Bool → Ctx → Build → LOperand × Build
+leave_loop q c b = elim (Ctx.loops c) [
+  | [] ↦ unsupported b
+  | l ∷ ls ↦ (nothing_op, jump_to q c l (via_finally c) b)
 ]
 
 -- Out of every `try` block by a `return`: one `leave` of every handler, then `pop_exception` to the
@@ -675,10 +748,19 @@ jump_node go is_continue c args b = elim (Ctx.loops c) [
 abbrev pub exit_all : Ctx → Build → Build
 exit_all c b = pop_to (outer_catch (Ctx.tries c)) (leave_all (handlers_of (Ctx.tries c)) b)
 
+-- A `return` of `v` (`linear_ir.jl:257`): through the innermost `finally`, if any; else out of every `try`
+-- block, and the return.
+abbrev pub ret_in : Ctx → List (ℕ × ℕ) → LOperand → Build → Build
+ret_in c [] v b = emit_ (l_ret v) (exit_all c b)
+ret_in c (f ∷ fs) v b = enter_finally c f none v b
+
+abbrev pub ret_via : Ctx → LOperand → Build → Build
+ret_via c v b = ret_in c (Ctx.finals c) v b
+
 -- `return x`: the thunk's value, after leaving the `try` blocks.
 abbrev pub return_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
-return_node go c [] b = (nothing_op, emit_ (l_ret nothing_op) (exit_all c b))
-return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, emit_ (l_ret r.0) (exit_all c r.1))
+return_node go c [] b = (nothing_op, ret_via c nothing_op b)
+return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, ret_via c r.0 r.1)
 
 -- ---- `try`/`catch` (#2091), as `linear_ir.jl:571` lowers one for its value
 
@@ -687,7 +769,7 @@ return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, emit_ (l_ret r.
 abbrev pub in_try : Ctx → Bool → LOperand → Ctx
 in_try c k h = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
   pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c;
-  tries = (k, h) ∷ Ctx.tries c; mark = Ctx.mark c }
+  tries = (k, h) ∷ Ctx.tries c; mark = Ctx.mark c; finals = Ctx.finals c }
 
 -- After the body `rb`: with no `else`, its value into `s`, then the handler `h` left; with one, `h` left
 -- first, then the `else`'s value into `s`, outside the `try` block.
@@ -710,7 +792,89 @@ try_node go c (body ∷ ca ∷ rest) b =
   meet s.0 le.0 (emit_ (l_pop_exception h.0) (set_to s.0 rc.0 rc.1))
 try_node go c other b = unsupported b
 
+-- ---- `finally` (#2091), as `linear_ir.jl:563` lowers one for its value
+
+-- The context inside a `finally`'s `try` block, whose handler's `enter` is `h` and whose normal copy is at `l`.
+abbrev pub in_finally : Ctx → LOperand → ℕ → Ctx
+in_finally c h l = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
+  pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c;
+  tries = (false, h) ∷ Ctx.tries c; mark = Ctx.mark c; finals = (l, length (Ctx.tries c)) ∷ Ctx.finals c }
+
+-- `-1`, the tag of the way in that isn't an exit.
+abbrev pub no_tag : LOperand
+no_tag = l_literal (int 18446744073709551615)
+
+-- A `finally` being lowered, its tag in slot `t` and a `return`'s value in slot `r`, with no exits yet.
+abbrev pub push_fin : ℕ → ℕ → Build → Build
+push_fin t r b = with_fins ((t, r, []) ∷ Build.fins b) b
+
+-- The exits through the innermost `finally` being lowered, and the build without it.
+abbrev pub pop_with : List (ℕ × ℕ × List (Option Bool)) → Build → List (Option Bool) × Build
+pop_with [] b = ([], b)
+pop_with (g ∷ gs) b = (g.2, with_fins gs b)
+
+abbrev pub pop_fin : Build → List (Option Bool) × Build
+pop_fin b = pop_with (Build.fins b) b
+
+-- An exit taken after a `finally`'s normal copy, in the context outside its `try`: a `return` of the value
+-- in slot `r`, or the jump.
+abbrev pub fin_exit : Ctx → ℕ → Option Bool → Build → Build
+fin_exit c r none b = let v = emit (l_atom (l_slot r)) b in ret_via c v.0 v.1
+fin_exit c r (some q) b = (leave_loop q c b).1
+
+-- After a `finally`'s normal copy, each exit through it, the last first: where the tag in slot `t` is its
+-- number, which is how many are left, the exit (`linear_ir.jl:652`).
+abbrev pub fin_dispatch : Ctx → ℕ → ℕ → List (Option Bool) → Build → Build
+fin_dispatch c t r [] b = b
+fin_dispatch c t r (x ∷ xs) b =
+  let ln = new_label b in
+  let q = call_of (l_global core (bytes "===")) (l_slot t ∷ l_literal (int (length (x ∷ xs))) ∷ []) ln.1 in
+  fin_dispatch c t r xs (place ln.0 (fin_exit c r x (emit_ (l_gotoifnot q.0 ln.0) q.1)))
+
+-- `try` with a `finally` (the head `KwFinally`, whose `try` part may be a `KwCatch`): `enter` the handler,
+-- the tag `-1`, the `try` part, its value into a slot, `leave`, and a jump to the normal copy. On a throw,
+-- the handler runs a copy of the block, then `Base.rethrow()`; the normal copy is entered by the jump or
+-- an exit, and then takes the exit the tag names, if any. Its value is the `try` part's.
+-- After a `finally`'s `try` part, whose value is `v`, in the build `b`: the value into the slot `s`, `leave h`, a
+-- jump to the normal copy at `le`; the catch copy at `lc`, `Base.rethrow()`; the normal copy, and the exits
+-- by the tag in slot `t`, a `return`'s value in slot `r`.
+abbrev pub finally_tail : (Ctx → Res → Build → LOperand × Build) → Ctx → ℕ → LOperand → ℕ → ℕ → ℕ → ℕ → Res → LOperand → Build
+    → Build
+finally_tail go c s h t r lc le blk v b =
+  let p = pop_fin (place lc (emit_ (l_goto le) (emit_ (l_leave (h ∷ [])) (set_to s v b)))) in
+  let ch = in_try c true h in
+  let rf = go ch blk p.1 in
+  let rt = call_of (l_global base (bytes "rethrow")) [] rf.1 in
+  let rn = go c blk (place le (ret_via ch nothing_op rt.1)) in
+  fin_dispatch c t r p.0 rn.1
+
+abbrev pub finally_of : (Ctx → Res → Build → LOperand × Build) → Ctx → Res → Res → Build → LOperand × Build
+finally_of go c inner blk b =
+  let lc = new_label b in
+  let le = new_label lc.1 in
+  let s = merge_slot c le.1 in
+  let h = emit (l_enter lc.0) s.1 in
+  let t = merge_slot c h.1 in
+  let r = merge_slot c t.1 in
+  let rb = go (in_finally c h.0 le.0) inner (push_fin t.0 r.0 (set_to t.0 no_tag r.1)) in
+  emit (l_atom (l_slot s.0)) (finally_tail go c s.0 h.0 t.0 r.0 lc.0 le.0 blk rb.0 rb.1)
+
+abbrev pub finally_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+finally_node go c (inner ∷ blk ∷ []) b = finally_of go c inner blk b
+finally_node go c other b = unsupported b
+
 -- An inner node, by its head.
+-- A `using` or an `import` inside a top-level statement (#3255), which the runner's markers don't take: the
+-- head of one (`if c; using X; end`, as in the jll packages).
+abbrev pub bring_head : Head → Bool
+bring_head h = same_head h (HeadToken KwUsing) || same_head h (HeadToken KwImport)
+
+-- The Core function such a statement calls (#3255): `Core._eval_using` or `Core._eval_import`, where rc1's
+-- lowering calls JuliaLowering's `eval_using` and `eval_import`. Eval refuses each (R4121) until it runs
+-- them, so the paths aren't passed yet.
+abbrev pub bring_callee : Head → List ℕ
+bring_callee h = cond (same_head h (HeadToken KwUsing)) (bytes "_eval_using") (bytes "_eval_import")
+
 abbrev pub node : (Ctx → Res → Build → LOperand × Build) → Ctx → Head → List Res → Build → LOperand × Build
 node go c h args b =
   cond (same_head h Call) (call_node go c args b) (
@@ -729,7 +893,10 @@ node go c h args b =
   cond (same_head h (HeadToken Dot)) (dot_node go c args b) (
   cond (same_head h StringLit) (string_node go c args b) (
   cond (same_head h (HeadToken KwCatch)) (try_node go c args b) (
-  cond (same_head h (HeadToken KwTry)) (emit l_the_exception b) (unsupported b)))))))))))))))))
+  cond (same_head h (HeadToken KwTry)) (emit l_the_exception b) (
+  cond (same_head h (HeadToken KwFinally)) (finally_node go c args b) (
+  cond (same_head h Vect) (vect_node go c args b) (
+  cond (bring_head h) (call_of (l_global core (bring_callee h)) [] b) (unsupported b))))))))))))))))))))
 
 -- An application by its spine: a node if its bottom is a head.
 abbrev pub app_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Res × List Res → Build → LOperand × Build
@@ -841,7 +1008,7 @@ for_node go c later it body b =
   let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) (set_to r.0 nothing_op going.1)) in
   let st = field_op n.0 2 e.1 in
   let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0, result_of later c r.0) ∷ Ctx.loops c; elem = e.0;
-    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
+    target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c); finals = Ctx.finals c } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
   meet r.0 ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1))
@@ -909,9 +1076,10 @@ abbrev pub type_op : Option PType → Build → LOperand × Build
 type_op (some (tname t)) b = main_read t b
 type_op (some (tcurly ns)) b = let r = curly_ops ns [] b in (top_op r.0, r.1)
 type_op (some tva_any) b = (l_global core (bytes "Any"), b)
-type_op (some (tva t)) b = main_read t b
+type_op (some (tva ns)) b = let r = curly_ops ns [] b in (top_op r.0, r.1)
 type_op (some (tcore t)) b = (l_global core t, b)
 type_op (some (tfn f)) b = emit (l_call (l_global core (bytes "typeof") ∷ l_global base f ∷ [])) b
+type_op (some (tcorefn f)) b = emit (l_call (l_global core (bytes "typeof") ∷ l_global core f ∷ [])) b
 type_op none b = (l_global core (bytes "Any"), b)
 
 -- Whether a parameter takes the rest of a call's arguments (#739).
@@ -978,11 +1146,12 @@ picks xs k (tn_unionall ∷ rest) = tn_unionall ∷ picks xs (k - 1) rest
 -- stack that starts with them; any other, as `type_op` has it.
 abbrev pub sig_op : List (List ℕ × LOperand) → Option PType → Build → LOperand × Build
 sig_op env (some (tname t)) b = elim (ssa_op t env) [ | some o ↦ (o, b) | none ↦ main_read t b ]
-sig_op env (some (tva t)) b = elim (ssa_op t env) [ | some o ↦ (o, b) | none ↦ main_read t b ]
+sig_op env (some (tva ns)) b = let r = curly_ops (picks (env_names env) (length env) ns) (env_ops env) b in (top_op r.0, r.1)
 sig_op env (some (tcurly ns)) b = let r = curly_ops (picks (env_names env) (length env) ns) (env_ops env) b in (top_op r.0, r.1)
 sig_op env (some tva_any) b = type_op (some tva_any) b
 sig_op env (some (tcore t)) b = type_op (some (tcore t)) b
 sig_op env (some (tfn f)) b = type_op (some (tfn f)) b
+sig_op env (some (tcorefn f)) b = type_op (some (tcorefn f)) b
 sig_op env none b = type_op none b
 
 abbrev pub sig_ops : List (List ℕ × LOperand) → List (Option PType) → Build → List LOperand × Build
@@ -995,8 +1164,9 @@ is_call (r_head h) = same_head h Call
 is_call other = false
 
 -- A static parameter's bound (#1519), the spine of `desugar`'s `Core.TypeVar(:T, …)`: the values of its
--- arguments, then the call, its callee in the call itself, as 1.14's `%3 = Core.TypeVar(:T)`. A call of
--- Core's `TypeVar` isn't a builtin's elsewhere (`core_callable`); any other callee isn't supported.
+-- arguments, then the call, its callee in the call itself, as 1.14's `%3 = Core.TypeVar(:T)`. Elsewhere a
+-- call of Core's `TypeVar` is lowered as any of Core's (`core_callable`, #3012); here any other callee isn't
+-- supported.
 abbrev pub tv_call : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
 tv_call go c (r_core f ∷ args) b = cond (same f (bytes "TypeVar"))
   (let r = values go c args b in emit (l_call (l_global core f ∷ r.0)) r.1) (unsupported b)
@@ -1030,7 +1200,7 @@ static_node c k b = cond (Ctx.toplevel c)
 -- A body kept for the statement's bodies.
 abbrev pub add_def : Def → Build → Build
 add_def d b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
-  base = Build.base b; defs = Build.defs b ++ (d ∷ []) }
+  base = Build.base b; defs = Build.defs b ++ (d ∷ []); fins = Build.fins b }
 
 -- The function declared, the world advanced, as 1.14 begins a definition.
 abbrev pub declared : List ℕ → Build → Build
@@ -1142,7 +1312,7 @@ ren_curly t (n ∷ r) = ren_node t n ∷ ren_curly t r
 abbrev pub ren_type : List ℕ → Option PType → Option PType
 ren_type t (some (tname x)) = some (tname (ren t x))
 ren_type t (some (tcurly ns)) = some (tcurly (ren_curly t ns))
-ren_type t (some (tva x)) = some (tva (ren t x))
+ren_type t (some (tva ns)) = some (tva (ren_curly t ns))
 ren_type t other = other
 
 abbrev pub ren_types : List ℕ → List (Option PType) → List (Option PType)
@@ -1161,7 +1331,7 @@ in_curly t (n ∷ r) = in_node t n || in_curly t r
 abbrev pub names_it : List ℕ → Option PType → Bool
 names_it t (some (tname x)) = same x t
 names_it t (some (tcurly ns)) = in_curly t ns
-names_it t (some (tva x)) = same x t
+names_it t (some (tva ns)) = in_curly t ns
 names_it t other = false
 
 abbrev pub any_names : List ℕ → List (Option PType) → Bool
@@ -1183,9 +1353,9 @@ struct_def t s m ns ts b = cond (any_names t ts)
 -- has a constructor (`dc` false, #1700), its default constructors (`default_ctors`), each typed field of
 -- the converting one `convert`ed to its `fieldtype` (Julia's tests `isa` first, but `convert` gives a value
 -- of its type unchanged); the value `nothing`.
-abbrev pub struct_decl_node : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Bool → Build → LOperand × Build
+abbrev pub struct_decl_node : ℕ → List ℕ → Option PType → Bool → List (List ℕ) → List (Option PType) → Bool → Build → LOperand × Build
 struct_decl_node at t s m ns ts dc b =
-  let so = sup_operand s b in
+  let so = type_op s b in
   let b1 = emit_ l_latestworld (struct_def t so.0 m ns ts so.1) in
   (nothing_op, cond dc (default_ctors at t ns ts b1) b1)
 
@@ -1198,17 +1368,56 @@ struct_decl_node at t s m ns ts dc b =
 -- another closure, its type and method are defined before the enclosing method is (JuliaLowering moves
 -- them to `toplevel_stmts`), and the closure is only made where it stands.
 
--- Whether a closure is lowered yet: none of its captures used (#1578's captures come next), its
--- parameters' kinds allowed (`va_ok`).
-abbrev pub closure_ok : List (Option PType) → List (List ℕ × ℕ × ℕ) → Bool
-closure_ok ts [] = va_ok ts
-closure_ok ts (c ∷ cs) = false
+-- Whether a local function's later method is lowered yet: none of its captures used (#1578's captures come
+-- next), its parameters' kinds allowed (`va_ok`).
+abbrev pub more_ok : List (Option PType) → List (List ℕ × ℕ × ℕ) → Bool
+more_ok ts [] = va_ok ts
+more_ok ts (c ∷ cs) = false
+
+-- Whether a name begins with these bytes.
+abbrev pub begins : List ℕ → List ℕ → Bool
+begins [] x = true
+begins (p ∷ ps) [] = false
+begins (p ∷ ps) (c ∷ cs) = eqb p c && begins ps cs
+
+-- Whether a local is a keyword body's (#1851), `#g#kw_body#N`: `#kw_body#` in its name. Lowering assigns it
+-- once, to the body's closure, before any closure reads it, so a closure may hold its value in a field.
+-- (A program could name a local so, `var"#kw_body#"`; it would be held as if never assigned again.)
+abbrev pub kw_held : List ℕ → Bool
+kw_held [] = false
+kw_held (c ∷ cs) = begins (bytes "#kw_body#") (c ∷ cs) || kw_held cs
+
+abbrev pub caps_held : List (List ℕ × ℕ × ℕ) → Bool
+caps_held [] = true
+caps_held ((x, i, k) ∷ cs) = kw_held x && caps_held cs
+
+-- Whether each capture's own local is below `n`.
+abbrev pub caps_fit : ℕ → List (List ℕ × ℕ × ℕ) → Bool
+caps_fit n [] = true
+caps_fit n ((x, i, k) ∷ cs) = ltb i n && caps_fit n cs
+
+-- Whether each capture's enclosing local is below `n`.
+abbrev pub caps_out : ℕ → List (List ℕ × ℕ × ℕ) → Bool
+caps_out n [] = true
+caps_out n ((x, i, k) ∷ cs) = ltb k n && caps_out n cs
+
+-- The slot a closure's method reads its captures from: `#self#`, or a local keyword sorter's (no name, #1851)
+-- `#kwself#`, its third argument.
+abbrev pub self_slot : List ℕ → ℕ
+self_slot t = cond (eqb (length t) 0) 2 0
+
+-- Whether a closure is lowered yet: its parameters' kinds allowed (`va_ok`), and of its captures only
+-- keyword bodies (#1851; the others, and `Core.Box` for reassigned ones, are #1658's), each with its own local
+-- among its names, as the slot it reads them from.
+abbrev pub closure_ok : List ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Bool
+closure_ok t ns ts cs = va_ok ts && caps_held cs && caps_fit (length ns) cs && ltb (self_slot t) (length ns)
 
 -- A method's or closure's body, its closures made where they stand (their types and methods defined
 -- before, by `hoist`); one not lowered yet, unsupported there.
 abbrev pub strip : Res → Res
-strip (r_closure t at ns ts cs body) = cond (closure_ok ts cs) (r_new t [] []) r_bad
-strip (r_more t a at ns ts cs body) = cond (closure_ok ts cs) (r_new t [] []) r_bad
+-- A local keyword sorter (no name, #1851) is defined with the enclosing method, its value `nothing`.
+strip (r_closure t at ns ts cs body) = cond (closure_ok t ns ts cs) (cond (eqb (length t) 0) void (r_closure_new t cs)) r_bad
+strip (r_more t a at ns ts cs body) = cond (more_ok ts cs) (r_new t [] []) r_bad
 strip (r_app f a) = r_app (strip f) (strip a)
 strip (set_slot k v) = set_slot k (strip v)
 strip (set_global x v) = set_global x (strip v)
@@ -1220,26 +1429,73 @@ strip (r_ssa_let x v body) = r_ssa_let x (strip v) (strip body)
 strip (r_destructure pt v) = r_destructure (strip pt) (strip v)
 strip other = other
 
+-- A body after its captures are read from the closure in slot `s` (#1851): each a `getfield` of the field
+-- the capture names, into the capture's own local.
+abbrev pub held : ℕ → List (List ℕ × ℕ × ℕ) → Res → Res
+held s [] r = r
+held s ((x, i, k) ∷ cs) r = r_seq (set_slot i (r_app (r_app (r_app (r_head Call) (r_core (bytes "getfield"))) (slot s)) (r_quoted x))) (held s cs r)
+
 -- A closure's method: its types after the closure's own, its `define_method` with no name (its body the
--- next of the program's), the world advanced.
-abbrev pub closure_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → Res → Build → Build
-closure_method t at ns ts body b0 =
+-- next of the program's, its captures read from `#self#` first), the world advanced.
+abbrev pub closure_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → Build
+closure_method t at ns ts cs body b0 =
   let tr = main_read t b0 in
   let to = type_ops ts tr.1 in
   let b1 = to.1 in
   let b2 = emit_ (l_define_method [] (tr.0 ∷ to.0) [] (sat_add (Build.base b1) (length (Build.defs b1)))) b1 in
-  emit_ l_latestworld (add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = strip body; site = at }) b2)
+  emit_ l_latestworld (add_def (record { names = ns; nargs = sat_add (length ts) 1; isva = last_va ts; body = held (self_slot t) cs (strip body); site = at }) b2)
 
--- A closure's type: a struct under `Core.Function`, immutable, with no fields yet; the world advanced.
-abbrev pub closure_type : List ℕ → Build → Build
-closure_type t b = emit_ l_latestworld (emit_ (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b)
+-- A local keyword sorter's method (#1851): a call method (its types the callee's first, `Core.kwcall`'s),
+-- its captures read from `#kwself#`, its third argument, first.
+abbrev pub sorter_method : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → Build
+sorter_method t at ns ts cs body b = method_def [] [] at ns ts (held (self_slot t) cs (strip body)) b
 
--- The types and methods of the closures in a tree, in the order lowering names them: each closure's
--- type, then those of the closures in its body, then its method.
+-- A field's type parameter for each capture (#1851), `Core.TypeVar(:x_type)` as JuliaLowering's
+-- `eval_closure_type` names it.
+abbrev pub cap_tvars : List (List ℕ × ℕ × ℕ) → Build → List LOperand × Build
+cap_tvars [] b = ([], b)
+cap_tvars ((x, i, k) ∷ cs) b =
+  let v = emit (l_call (l_global core (bytes "TypeVar") ∷ l_literal (symbol (x ++ bytes "_type")) ∷ [])) b in
+  let r = cap_tvars cs v.1 in
+  (v.0 ∷ r.0, r.1)
+
+-- A closure's type: a struct under `Core.Function`, immutable, a field for each capture, typed by a type
+-- parameter of its own (#1851); the world advanced.
+abbrev pub closure_type : List ℕ → List (List ℕ × ℕ × ℕ) → Build → Build
+closure_type t cs b =
+  let tv = cap_tvars cs b in
+  emit_ l_latestworld (emit_ (l_declare_struct t (l_global core (bytes "Function")) false (cap_names cs) tv.0 tv.0) tv.1)
+
+-- The types of the closures in a tree, in the order lowering names them, before the rest of the statement
+-- (`r_types`), as 1.14 makes them (#1851: a keyword body's method takes its function's closure type, named
+-- after it).
+-- A local sorter, or a local function's later method, has none of its own. A closure not lowered yet has a
+-- type too, with no fields, never made: a keyword body's method, or a sorter, names its function's type
+-- (`typeof(g)`), and is defined before the function's closure is reached and refused (#1851); without the
+-- type it would read an undefined global, an answer where rc1 has none.
+abbrev pub hoist_types : Res → Build → Build
+hoist_types (r_closure t at ns ts cs body) b = hoist_types body (cond (eqb (length t) 0) b (closure_type t (cond (closure_ok t ns ts cs) cs []) b))
+hoist_types (r_more t a at ns ts cs body) b = cond (more_ok ts cs) (hoist_types body b) b
+hoist_types (r_method f at ns ts body) b = hoist_types body b
+hoist_types (r_where x tv m) b = hoist_types m b
+hoist_types (r_app f a) b = hoist_types a (hoist_types f b)
+hoist_types (set_slot k v) b = hoist_types v b
+hoist_types (set_global x v) b = hoist_types v b
+hoist_types (block ids body) b = hoist_types body b
+hoist_types (init k v body) b = hoist_types body (hoist_types v b)
+hoist_types (loop l it body) b = hoist_types body (hoist_types it b)
+hoist_types (r_seq x y) b = hoist_types y (hoist_types x b)
+hoist_types (r_ssa_let x v body) b = hoist_types body (hoist_types v b)
+hoist_types (r_destructure pt v) b = hoist_types v (hoist_types pt b)
+hoist_types other b = b
+
+-- The methods of the closures in a tree, in the order lowering names them: those of the closures in each
+-- closure's body, then its own.
 abbrev pub hoist : Res → Build → Build
-hoist (r_closure t at ns ts cs body) b = cond (closure_ok ts cs) (closure_method t at ns ts body (hoist body (closure_type t b))) b
+hoist (r_closure t at ns ts cs body) b = cond (closure_ok t ns ts cs)
+  (cond (eqb (length t) 0) (sorter_method t at ns ts cs body (hoist body b)) (closure_method t at ns ts cs body (hoist body b))) b
 -- A local function's later method (#1732): its method alone, on the type its first definition declared.
-hoist (r_more t a at ns ts cs body) b = cond (closure_ok ts cs) (closure_method t at ns ts body (hoist body b)) b
+hoist (r_more t a at ns ts cs body) b = cond (more_ok ts cs) (closure_method t at ns ts cs body (hoist body b)) b
 hoist (r_app f a) b = hoist a (hoist f b)
 hoist (set_slot k v) b = hoist v b
 hoist (set_global x v) b = hoist v b
@@ -1251,17 +1507,38 @@ hoist (r_ssa_let x v body) b = hoist body (hoist v b)
 hoist (r_destructure pt v) b = hoist v (hoist pt b)
 hoist other b = b
 
--- A closure where it stands at top level: its type and method defined, then a new instance, the value.
+-- Each capture's value (#1851), the enclosing scope's local.
+abbrev pub cap_vals : List (List ℕ × ℕ × ℕ) → List LOperand
+cap_vals [] = []
+cap_vals ((x, i, k) ∷ cs) = l_slot (sat_add k 1) ∷ cap_vals cs
+
+-- Each value's type, a `Core.typeof` call of its own.
+abbrev pub cap_typeofs : List LOperand → Build → List LOperand × Build
+cap_typeofs [] b = ([], b)
+cap_typeofs (v ∷ vs) b = let t = emit (l_call (l_global core (bytes "typeof") ∷ v ∷ [])) b in let r = cap_typeofs vs t.1 in (t.0 ∷ r.0, r.1)
+
+-- A closure's instance: `new` of its type; with captures (#1851), of its type applied to their values' types
+-- (1.14's `Core._typeof_captured_variable`, the type of any value but a type), with the values.
+abbrev pub instance : List ℕ → List (List ℕ × ℕ × ℕ) → Build → LOperand × Build
+instance t [] b = let tr = main_read t b in emit (l_new_struct (tr.0 ∷ [])) tr.1
+instance t (c ∷ cs) b =
+  let tr = main_read t b in
+  let ty = cap_typeofs (cap_vals (c ∷ cs)) tr.1 in
+  let ap = emit (l_call (l_global core (bytes "apply_type") ∷ tr.0 ∷ ty.0)) ty.1 in
+  emit (l_new_struct (ap.0 ∷ cap_vals (c ∷ cs))) ap.1
+
+-- A closure where it stands at top level: its method defined (its type was, as the statement began), then a
+-- new instance, the value; a local sorter's (#1851) value is `nothing`.
 abbrev pub closure_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → LOperand × Build
-closure_node t at ns ts cs body b = cond (closure_ok ts cs)
-  (let tr = main_read t (hoist (r_closure t at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
+closure_node t at ns ts cs body b = cond (closure_ok t ns ts cs)
+  (cond (eqb (length t) 0) (nothing_op, hoist (r_closure t at ns ts cs body) b) (instance t cs (hoist (r_closure t at ns ts cs body) b)))
   (unsupported b)
 
 -- A local function's later method where it stands at top level (#1732): its method, then an instance of
 -- the type, the value (the closure its first definition made, as a type with no fields has one instance).
 -- The type is read into a statement of its own, as an argument must be (`main_read`, #1925).
 abbrev pub more_node : List ℕ → ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → LOperand × Build
-more_node t a at ns ts cs body b = cond (closure_ok ts cs)
+more_node t a at ns ts cs body b = cond (more_ok ts cs)
   (let tr = main_read t (hoist (r_more t a at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
   (unsupported b)
 
@@ -1300,10 +1577,25 @@ abbrev pub part_names : List (List ℕ × Res) → List (List ℕ)
 part_names [] = []
 part_names (p ∷ ps) = p.0 ∷ part_names ps
 
--- A method with static parameters: a method's; around anything else, or with a name twice (1.14's
--- `function static parameter name not unique`), not supported yet.
+-- A parametric struct (#1702), `struct t{ps…} <: s`, as 1.14 lowers one: its parameters' `TypeVar`s in
+-- order, each bound seeing the ones before (`tvars`), then the supertype, then the fields' types with each
+-- parameter's name its `TypeVar` (`sig_ops`, as a method's signature reads them), and the struct declared
+-- with the `TypeVar`s as its parameters (`declare_struct`, as `_structtype` and `_typebody!` make it), the
+-- world advanced; the value `nothing`. A field type that names the struct itself isn't supported yet, nor
+-- its default constructors (#1703): they are left to the next layer.
+abbrev pub param_struct_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × Res) → List ℕ → Option PType → Bool
+  → List (List ℕ) → List (Option PType) → Build → LOperand × Build
+param_struct_node go c ps t s m ns ts b = cond (any_names t (s ∷ ts)) (unsupported b)
+  (let e = tvars go c [] ps b in
+   let so = sig_op e.0 s e.1 in
+   let to = sig_ops e.0 ts so.1 in
+   (nothing_op, emit_ l_latestworld (emit_ (l_declare_struct t so.0 m ns to.0 (env_ops e.0)) to.1)))
+
+-- A method with static parameters, or a parametric struct (#1702); around anything else, or with a name
+-- twice (1.14's `function static parameter name not unique`), not supported yet.
 abbrev pub where_method : (Ctx → Res → Build → LOperand × Build) → Ctx → List (List ℕ × Res) → Res → Build → LOperand × Build
 where_method go c ps (r_method f at ns ts body) b = cond (distinct (part_names ps)) (method_node go c ps f at ns ts body b) (unsupported b)
+where_method go c ps (r_struct_decl at t s m ns ts dc) b = cond (distinct (part_names ps)) (param_struct_node go c ps t s m ns ts b) (unsupported b)
 where_method go c ps other b = unsupported b
 
 -- A global of Core as a value (#1235): one that has a value here (eval's `core_value`: a type it names, a
@@ -1348,8 +1640,11 @@ cmp (suc n) c (r_new t ns cs) b = let tr = main_read t b in let fs = new_fields 
 cmp (suc n) c (r_method f at ns ts body) b = method_node (cmp n) c [] f at ns ts body b
 cmp (suc n) c (r_where x tv m) b = where_method (cmp n) c ((x, tv) ∷ (where_parts m).0) (where_parts m).1 b
 cmp (suc n) c (r_static k) b = static_node c k b
-cmp (suc n) c (r_closure t at ns ts cs body) b = closure_node t at ns ts cs body b
+-- A closure's instance reads its captures from the enclosing scope's locals (#1851).
+cmp (suc n) c (r_closure t at ns ts cs body) b = cond (caps_out (Ctx.slots c) cs) (closure_node t at ns ts cs body b) (unsupported b)
 cmp (suc n) c (r_more t a at ns ts cs body) b = more_node t a at ns ts cs body b
+cmp (suc n) c (r_closure_new t cs) b = cond (caps_out (Ctx.slots c) cs) (instance t cs b) (unsupported b)
+cmp (suc n) c (r_types r) b = cmp n c r (hoist_types r b)
 cmp (suc n) c other b = unsupported b
 
 -- Enough fuel for any tree that fits in memory.
@@ -1361,7 +1656,7 @@ fuel = 1152921504606846976
 -- (#656).
 abbrev pub lower_build : List (List ℕ) → ℕ → Bool → Res → Build
 lower_build names k t r =
-  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = []; tries = []; mark = 0 } in
+  let c0 : Ctx = record { slots = length names; loops = []; elem = nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t; statics = []; tries = []; mark = 0; finals = [] } in
   let res = cmp fuel c0 r (empty_at k) in
   emit_ (l_ret res.0) res.1
 

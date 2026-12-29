@@ -26,6 +26,15 @@ export interface DevNote {
   statement?: string;
 }
 
+/** A stop's short name: the refusal's code (`R2500`), else the exception, else `error` (the first `ERROR:`
+ * line, for a stop the development mode doesn't describe), else "". */
+export function stopNameOf(note: DevNote | undefined, error?: string): string {
+  const code = /^(R\d+)/.exec(note?.refusal ?? "")?.[1];
+  if (code !== undefined) return code;
+  if (note?.exception !== undefined) return note.exception;
+  return error ?? "";
+}
+
 const PREFIX = "verne dev: ";
 
 /** The development mode's lines in a run's stderr, or `undefined` when it wrote none. */

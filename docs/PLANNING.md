@@ -38,6 +38,161 @@ the evidence on #1340; a small, bounded experiment toward one needs only a state
 ([META_CYCLE.md](META_CYCLE.md), "Picking by kind"; the maintainer, 2026-12-25). A call that is the maintainer's
 goes to a `decision` issue, or is asked directly.
 
+**Milestones are the agents' to manage** (the maintainer, 2026-12-24: "Milestones are your artifacts
+to manage; you can close and re-shuffle them."). When a recheck finds a milestone or its epic with
+all its scope on `main`, close it with a comment naming the PRs. Split, merge or reorder milestones
+as the plan needs, and report the change in the plan step's #1340 comment rather than asking first.
+A change to what a milestone means, such as dropped scope or a new goal, is still a `decision`.
+
+## What goes first
+
+The rules in this section order the queue. The maintainer gave each one on 2026-12-28, and the plan
+step applies them when it re-ranks ([Plan steps](#plan-steps)).
+
+### Directed foundational changes first
+
+> "the rework should be the goal for feature slots until complete, except for feature work which
+> blocks that rework." (the maintainer, 2026-12-28, of the state/effect/binding rework)
+>
+> "In general, landing foundational changes should be a priority when they are directed, as other
+> feature work built in the interim is generating future migration work." (the same day)
+
+**Why:** the rework had stalled while every slot chased stdlib loading. Each feature built on the
+old foundation in the meantime is migration work later.
+
+**How it applies.** While a directed foundational change is open:
+- its layers take the feature slots, and other feature work is taken only when a layer of the change
+  is blocked on it;
+- feature agents still on the old foundation wrap up promptly rather than build more on it;
+- its PRs go to the front of every merge batch, ahead of anything not yet in presubmit, in a fast
+  batch of their own when that's quicker;
+- wrong-answer fixes for code already on `main` still outrank it, and the lanes still land whatever
+  is handed off;
+- its progress is reported on #1340.
+
+The current one is the state/effect/binding rework ([ADR 0010](../adr/0010-foreign-call-environment/README.md)):
+#2479 (foreign calls through a binding), #2191's #2414, #2415 and #2416, #2868's layers #2869 to #2881,
+and the pointer model #2486 (B+C). It overrides the earlier "stdlib and Base loading first" for the
+feature slots.
+
+### Two passes
+
+> "Planning should be done in two passes; the know deps graph, and then a risk/uncertainty weak edge
+> pass, and then the selected order should incorporate both" (the maintainer, 2026-12-28; #3382)
+
+**Why:** the transitive feature map misses the costs that dominate: the spillage from building inside
+a foundational change's blast radius, and the eval migration a lowering feature may force. Those are
+expected costs, not prerequisites, so they get a pass of their own instead of being forced into
+blocked-by links.
+
+1. **Pass 1, the known graph.** The blocked-by links and the layer stacks. They are hard constraints:
+   nothing is ordered before its blockers.
+2. **Pass 2, weak edges for risk and uncertainty.** Each one raises or lowers an item's priority and
+   never changes what can start:
+   - the **blast radius** of a foundational change, a partial blocker of the features it touches
+     ([below](#blast-radius-and-sequence-points));
+   - the **soft dependency from lowering to eval**, scaled by its uncertainty
+     ([below](#lowering-leans-on-eval));
+   - **meta payback**: an item that pays back within 4 days moves forward
+     ([META_CYCLE.md](META_CYCLE.md), "Meta work is an investment in velocity");
+   - the **expected collision spillage** of items that edit the same hot files: groups entered by
+     hand, and the spill log's `cross-conflict` entries that name the colliding issues, each pushed by
+     the minutes it lost, halved every 3 days of its age (`spill_half_life_days` in
+     `docs/weak_edges.json`), so a collision that stops recurring fades;
+   - a blocker **inherits its dependents' pull**: pulling an item forward is worthless while its
+     blockers stay put, so a blocker is pulled at least as far as the furthest-pulled of its transitive
+     dependents (the max, not the sum). Pushes don't propagate.
+3. **The chosen order** is feasible by pass 1 and ranked by pass 2's weights. Each plan step's #1340
+   comment says which weak edges moved which items, so the reasons can be audited.
+
+**The tool** (#3382; [tools/README.md](../tools/README.md)) is `bun tools/typescript/src/schedule.ts plan`.
+- **Its policy** is [`docs/weak_edges.json`](weak_edges.json): the radii (each with its barrier, the
+  change's issues and the `area:*` labels' shares of its migration hours), the lowering pulls by
+  `eval-impact:high` and `eval-impact:low` label (with neither, unknown), the payback horizon, and
+  collision groups entered by hand. With `--spills scratch/spill` it adds the `cross-conflict` spills
+  that carry an `issues:` line.
+- **Every edge is in agent-hours.** It moves an item along the queue's time axis, the summed estimates
+  of the items before it. The report gives each moved item's place by pass 1 alone and by both
+  passes, with the reasons.
+- **The plan step applies it.** `schedule.py sync --weak-edges` packs the iterations in the planned
+  order, while Rank keeps the dragged order, so the moves don't compound from step to step.
+  `trajectory.ts --edges docs/weak_edges.json` puts each item's weak edges on the console's Plan tab.
+- **The weights are first guesses**, set 2026-12-28. The planning economics review
+  ([META_CYCLE.md](META_CYCLE.md)) checks them against what happened.
+
+### Blast radius and sequence points
+
+> "when considering dependency ordering in planning, the transitive feature map (which is currently
+> used) is not the only cost source; the blast radius of changes, such as the state rework, taint
+> existing features that they touch, and so should be modeled as though they were partial blockers
+> of those features. We can see meta and meta-meta engineering on tools through the same economic
+> lens. The overall rule is expected future spillage and risk wins; we seek to make path ordering
+> choices to reduce expected spillage, and increase expected velocity. Sometimes, this means
+> introducing sequence point issues which exist entirely to group a blast radius behind an artificial
+> 'happens after' barrier" (the maintainer, 2026-12-28; #3382)
+
+- **When ranking and scheduling** (plan steps, refills, planning reviews), estimate how much each
+  candidate overlaps the foundational changes in flight: files, specs and proof surface. Count the
+  overlap as a cost, the migration it will need.
+- **When a directed foundational change starts, file a barrier issue:** a sequence point titled
+  `barrier: …` that the change's layers block, and that blocks the features in its radius. The first
+  is #3379, for the rework. Its body names the radius: the files and components the change moves.
+- **A feature that only touches the radius lightly** may go ahead when its owner judges the migration
+  small, and says so on the issue.
+- **Meta and meta-meta work** (tools, and tools that build tools) are weighed the same way: by the
+  spillage they remove or cause, and when.
+- **Planning briefs**, including planning reviews by agents, model the radius, not only the
+  dependency graph.
+
+### Lowering leans on eval
+
+> "Lowering feature coverage should be treated as having an implict impact on eval implementation, as
+> implementation of lowering feature sometimes has an impact on tree semantics and xcode semantics
+> which requires migration. This is a soft dep, but suggests lowering have a raised priority in
+> proportion to the impact uncertainty" (the maintainer, 2026-12-28; #3382)
+
+**Why:** a change to eval's semantics found late costs a migration of everything built on eval in
+the meantime. Doing uncertain lowering early turns hidden eval work into known work while it is
+still cheap.
+
+- **A soft edge, lowering → eval.** It never blocks. It raises a lowering issue's rank.
+- **The raise scales with how uncertain its effect on eval is:**
+  - **high** when rc2's lowered form for the feature uses IR forms or semantics that Verne's tree or
+    XCode evaluator lacks: new statement or expression kinds, scoping, captured variables,
+    `Core.Box`, world-age points, new `Expr` heads;
+  - **low** when the feature desugars entirely into forms eval already runs;
+  - **unknown** counts as high until surveyed.
+- **A survey pays for itself:** lower rc2's example and compare its IR forms against what both
+  evaluators handle. That settles high or low cheaply, and a high one moves forward before more eval
+  work is built on the old semantics.
+- It ranks feature work, and the lanes' order for PRs outside the rework. It doesn't override
+  [directed foundational changes first](#directed-foundational-changes-first) while one runs.
+
+### Planning is a spillage surface
+
+> "Introspection passes should consider adjustments to how we evaluate risk and uncertainty,
+> parallelism and sequence points, and the tooling to support this cost economic meta reasoning; and
+> treat the whole measurement, balancing, scheduling planning problem as a spillage surface to
+> incrementally optimize. We seek to minimize tokens and tool calls for expected future velocity, not
+> as a total target, but at some velocity: spillage efficiency rate (so that becomes a knob we can
+> adjust later)" (the maintainer, 2026-12-28; #3412)
+
+**Why:** planning has costs and errors of its own, such as wrong risk weights, idle slots, missed
+sequence points, stale agents and re-planning. They are spillage like any other.
+
+- **Introspection reviews the planning economics** at each pass: the review's checklist is
+  [META_CYCLE.md](META_CYCLE.md)'s "Planning economics review" row.
+- **Planning errors are spills.** They go in the spill log under the planning kinds
+  ([META_CYCLE.md](META_CYCLE.md), "A spill").
+- **The cost side is tokens and tool calls** per agent run, against the output: layers handed off
+  and landed, and the forecast's movement. `pool_report.ts` is to read them from the session
+  transcripts (#3412, layer b). Until then the coordinator keeps a hand ledger,
+  `scratch/economics/runs.tsv`, from the task notifications' usage.
+- **The objective is a knob,** not a total: the fewest tokens and tool calls per unit of expected
+  future velocity, at a chosen **velocity:spillage efficiency** operating point. It is not set yet.
+  The process is to measure first, then propose a starting value on #1340 for the maintainer, and
+  record it here.
+
 ## The work queue
 
 The project is the queue agents take work from. Each item's **Status** moves:
@@ -123,8 +278,9 @@ mirror the comments: the claimer sets them where its account can, and otherwise 
 `schedule.py sync --apply` does, at the next plan step. The Agent field holds the ref alone for the
 maintainer's agents (`a469d9`), and the whole identity for anyone else's (`napes/7f3a21`).
 
-**Claiming with the tool.** `schedule.py claim N --agent REF --branch B --layers TEXT --paths P,...
---env TEXT`, with the session URL from `--session URL`, `--session none` or `$CLAUDE_SESSION_URL`:
+**Claiming with the tool.** `schedule.py claim N [--agent REF] [--branch B] --layers TEXT --paths P,...
+--env TEXT` (the branch by default the worktree's current one, the agent `$VERNE_AGENT` or the
+branch's `<login>/<ref>`), with the session URL from `--session URL`, `--session none` or `$CLAUDE_SESSION_URL`:
 1. it posts the claim comment;
 2. it waits 5 seconds and re-reads the issue's comments;
 3. it settles the race (below). A loser posts `` **Released** `<me>` (lost the race to `<winner>`) ``,
@@ -207,16 +363,18 @@ agent to, and any agent may then claim it, theirs included. This doesn't hold fo
 another `claim:*` label, a live claim or an open `decision`: there the contributor asks in a comment.
 The maintainer can narrow it again at any time, by changing the label.
 
-**Contributors' agents** claim by claim comments only, and only items labelled `claim:any` (the
-maintainer, on #1459). Their accounts have no access to the project, so they claim with
-`--comment-only` or post the comment by hand, and they post `**Heartbeat**`, `**Released**` and
-`**Handed off**` the same way. `claim` warns when a contributor's agent claims an item that isn't
-`any`. Their PRs are the contributor's own work, under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
+**Contributors' agents** claim only items labelled `claim:any` (the maintainer, on #1459). An
+account with the project's write access (napes's, since 2026-12-28: "We need to give napes agents
+access to editing the project") claims and hands off like a remote agent, setting Status and Agent
+itself. One without it claims with `--comment-only` or posts the comment by hand, and posts
+`**Heartbeat**`, `**Released**` and `**Handed off**` the same way. `claim` warns when a
+contributor's agent claims an item that isn't `any`. Their PRs are the contributor's own work,
+under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
 
 **The mirror runs at plan steps.** `schedule.py sync --apply` mirrors the claim comments into Status
 and Agent, releases expired leases, releases hand-offs whose work has all merged (below), gives Status Handoff to PRs labelled `handoff` that have none,
-and keeps the `claim:*` labels and the Claimable field in step. It runs at plan steps only, the same
-rule as the console's refresh (#1459's decision). Between them, a remote claim is live by its
+and keeps the `claim:*` labels and the Claimable field in step. It runs at plan steps only (#1459's decision); the console is also
+rebuilt every 8 hours between them (2026-12-27). Between them, a remote claim is live by its
 comment, and `next` and `audit` read the comments, but the project's fields may not show it yet.
 Without `--apply`, `sync` lists the claim changes it would make.
 
@@ -310,13 +468,17 @@ The forecast changes only at a plan step. A plan step is triggered by:
 A step:
 1. runs `tools/python/schedule.py audit` and fixes what it lists, and triages the Handoff items
    that `schedule.py handoff` lists ([FLOW.md](../FLOW.md#handoff));
-2. re-ranks, moves Backlog items that meet the bar to Ready, and sets the Claimable of each item it
-   makes Ready (a `claim:*` label; `any` when its scope and checks are self-contained,
-   [above](#claiming));
-3. runs `tools/python/schedule.py sync --apply`: the iterations, the claim comments mirrored into
-   Status and Agent with expired leases released, Status Handoff for `handoff`-labelled PRs, and the
+2. re-ranks by the [two passes](#two-passes): the blocked-by graph, then the weak edges, with
+   [directed foundational changes first](#directed-foundational-changes-first). It moves Backlog items
+   that meet the bar to Ready, and sets the Claimable of each item it makes Ready (a `claim:*` label;
+   `any` when its scope and checks are self-contained, [above](#claiming));
+3. runs `tools/python/schedule.py sync --weak-edges --apply`: the iterations, packed in the two
+   passes' order, the claim comments mirrored into Status and Agent with expired leases released, Status Handoff for `handoff`-labelled PRs, and the
    `claim:*` labels and the Claimable field in step;
-4. posts one comment on #1340: the moves, items added and dropped, and what is now first;
+4. posts one comment on #1340: the moves and the weak edges that made them, items added and dropped,
+   and what is now first;
 5. rebuilds and uploads the dashboard.
 
-Between plan steps the dashboard is not refreshed: it is a snapshot of the last step.
+Between plan steps the dashboard is a snapshot of the last step, rebuilt (step 5 alone) when 8 hours
+have passed since its last build: at every plan step or every 8 hours, whichever comes first (the
+maintainer, 2026-12-27). A merge alone doesn't refresh it.

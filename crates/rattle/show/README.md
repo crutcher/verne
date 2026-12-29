@@ -52,7 +52,7 @@ them directly.
 ## How it is checked
 
 - **Proofs:** totality, for all but the two printing functions; what `report` and `Text::report` write; what `Text`'s `push`, `push_text` and `push_byte` add; and the digit alphabet's contracts and round trip.
-- **Tests:** `crates/rattle/show/src/tests.rt` prints through `report`. [`tests`](tests/README.md), a package of its own so that it can use `expect` (which depends on `show`), checks with `expect_that_io!` the exact text that every `Show` implementation, `push_decimal`, `push_hex` and `push_quoted` write, each kind of escape included, and the whole digit alphabet in bases 36 and 62. A mutation run over the crate runs both packages' tests (`tools/python/mutants.py` takes every test target under `crates/rattle/show`), so together they have to cover it.
+- **Tests:** `crates/rattle/show/src/tests.rt` prints through `report`. [`tests`](tests/README.md), a package of its own so that it can use `expect` (which depends on `show`), checks with `expect_that_io!` the exact text that every `Show` implementation, `push_decimal`, `push_hex` and `push_quoted` write, each kind of escape included, and the whole digit alphabet in bases 36 and 62. A mutation run over the crate runs both packages' tests (`bun tools/typescript/src/mutants.ts` takes every test target under `crates/rattle/show`), so together they have to cover it.
 
 ## Pitfalls
 

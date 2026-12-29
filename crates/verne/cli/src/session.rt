@@ -12,10 +12,11 @@ use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, starting
 use base::values::{string, str_bytes, Exception, Outcome, Value};
 use core::marker::Model;
 use eval::foreign::{outcome_of, Foreign, Refusal, Reply, Request};
-use eval::process::{Event, Observer, Process, Stream};
+use eval::process::{package_module, Event, Process, Stream, TOPLEVEL};
+use eval::binding::{Binding, Wrote};
 use lexer::scan::same;
 use platform::Reference;
-use lower::run::{advance_with, begin_program_loading, child, resume_at, Going, Running};
+use lower::run::{advance_with, after_load, begin_program_loading, child, resume_at, Going, Load, Running};
 use syntax::tree::{Head, Node};
 use syntax::parser::same_head;
 use lexer::token::Kind;
@@ -25,6 +26,7 @@ use syntax::literal::IntLiteral;
 use utf8::valid_text;
 
 ghost { use Rattle.cli.specs.Session as ss };
+ghost { use Rattle.eval.specs.Binding as bd };
 ghost { from native.List use length };
 ghost { use Rattle.syntax.specs.Validate as v };
 ghost { from Rattle.cli.types use Write, Exit, session-Effect as session_Effect };
@@ -33,6 +35,8 @@ ghost { from std.List use List, foldl, reverse, [], ◌∷◌, ◌++◌ };
 ghost { use Rattle.eval.specs.Foreign as fx };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { use Rattle.lower.specs.Run as rn };
+ghost { use Rattle.lower.specs.RunWith as rnw };
+ghost { from Rattle.cli.specs use fuel };
 
 /// An effect at the OS boundary: bytes written to a file descriptor, or the exit status.
 #[derive(Drop)]
@@ -51,7 +55,7 @@ fn copied(bytes: &[u8]) -> Vec<u8>
 }
 
 /// A file the session runs or waits in (`ss.File`): its whole path, the path its location lines show, its
-/// source, and what the report of its end needs.
+/// source, what the report of its end needs, and the stdlib directory its `using`s load packages from.
 #[derive(Drop)]
 pub struct File {
     full: Vec<u8>,
@@ -60,26 +64,33 @@ pub struct File {
     nodes: Vec<Node>,
     broken: bool,
     error: Option<usize>,
+    lib: Vec<u8>,
     /// The nodes' leaves fit the source, as `line_from` needs.
     ghost fits: { v.leaf_span nodes < 2 ^ 60 },
 }
 
 impl Model for File {
     ghost Value = { ss.File };
-    ghost File = { λ full sh src nodes broken error. record { full = full; sh = sh; src = src; nodes = nodes; broken = broken; error = error } };
+    ghost File = { λ full sh src nodes broken error lib. record { full = full; sh = sh; src = src; nodes = nodes; broken = broken; error = error; lib = lib } };
 }
 
-/// A file waiting for the one it includes (`ss.Waiting`, #2355): the file, and its program after the
-/// include, which lower's `Going::Includes` gave.
+/// A file waiting for the one it loads (`ss.Waiting`, #2355): the file, its program after the load (lower's
+/// `after_load` of what `Going::Needs` gave), the module its statements ran in, and the package it loads,
+/// if it loads one.
 #[derive(Drop)]
 pub struct Waiting {
     file: File,
     running: Running,
+    cur: u32,
+    pkg: Option<Vec<u8>>,
 }
 
 impl Model for Waiting {
     ghost Value = { ss.Waiting };
-    ghost Waiting = { λ file running. record { file = file; k = rn.Running.k running; es = reverse (rn.Running.kids running); rest = reverse (rn.Running.rest running) } };
+    ghost Waiting = {
+        λ file running cur pkg. record { file = file; k = rn.Running.k running; es = reverse (rn.Running.kids running); rest = reverse (rn.Running.rest running);
+          cur = cur; pkg = pkg }
+    };
 }
 
 /// A program that is running (`ss.Live`): its file, the program where it is paused, the files waiting on
@@ -243,7 +254,80 @@ fn read_request(full: &[u8]) -> Request
 {
     let mut operands: Vec<Value> = Vec::new();
     operands.push(string(copied(full)));
-    Request { global: false, entry: Some(b"verne_read_file".to_vec()), conv: b"verne".to_vec(), nreq: 0, nargs: 1, operands }
+    Request { global: false, entry: Some(b"verne_read_file".to_vec()), conv: b"verne".to_vec(), nreq: 0, nargs: 1, operands, buffers: Vec::new() }
+}
+
+/// The file of package `n` in the stdlib directory `lib` (`ss.package_path`, #2355): `lib/n/src/n.jl`.
+fn package_path(lib: &[u8], n: &[u8]) -> Vec<u8>
+    ensures { result ≡ ss.package_path lib.now n.now }
+{
+    let mut out = copied(lib);
+    out.push(47);
+    out.extend_from_slice(n);
+    out.extend_from_slice(b"/src/");
+    out.extend_from_slice(n);
+    out.extend_from_slice(b".jl");
+    out
+}
+
+/// The file a load in file `file` reads (`ss.load_path`): an `include`'s, relative to the file's directory;
+/// a package's, in the stdlib directory.
+fn load_path(file: &File, l: &Load) -> Vec<u8>
+    ensures { result ≡ ss.load_path file.now l.now }
+{
+    match l {
+        Load::File(path) => in_dir(&file.full, path),
+        Load::Package(n) => package_path(&file.lib, n),
+    }
+}
+
+/// The process a load's file runs in (`ss.load_process`): an `include`'s, the includer's; a package's,
+/// `Base.__toplevel__`.
+fn load_process(l: &Load, q: Process) -> Process
+    ensures { result ≡ ss.load_process l.now q }
+{
+    match l {
+        Load::File(_) => q,
+        Load::Package(_) => {
+            let mut q = q;
+            q.current = TOPLEVEL;
+            q
+        }
+    }
+}
+
+/// The package a load loads, if it is one (`ss.pkg_of`).
+fn pkg_of(l: &Load) -> Option<Vec<u8>>
+    ensures { result ≡ ss.pkg_of l.now }
+{
+    match l {
+        Load::File(_) => None,
+        Load::Package(n) => Some(copied(n)),
+    }
+}
+
+/// The exception a load's file that couldn't be read gives (`ss.unread`): an `include`'s, the read's; a
+/// package's, refused (R4101).
+fn unread(pkg: &Option<Vec<u8>>, x: Exception) -> Exception
+    ensures { result ≡ ss.unread pkg.now x }
+{
+    match pkg {
+        None => x,
+        Some(_) => Exception::Refused(4101),
+    }
+}
+
+/// rc1's error for a package whose file made no module of its name (`ss.not_defined`).
+fn not_defined(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ ss.not_defined n.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    base::print::append(&mut m, b"package `");
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b"` did not define the expected module `");
+    base::print::append(&mut m, n);
+    base::print::append(&mut m, b"`, check for typos in package module name");
+    m
 }
 
 /// The request a stage waits on, if it waits on one: for a host that serves it itself (`Supplied`).
@@ -268,7 +352,7 @@ pub fn asked_file(stage: &Stage) -> Option<Vec<u8>> {
 /// `opening file "FULL"`, the path quoted as `repr` writes `"`, `\` and `$`.
 pub fn file_reply(full: &[u8], read: Option<Vec<u8>>, errno: u32) -> Reply {
     match read {
-        Some(bytes) => Reply::Returned(string(bytes)),
+        Some(bytes) => Reply::Returned(string(bytes), Vec::new()),
         None => {
             let mut m: Vec<u8> = Vec::new();
             m.extend_from_slice(b"opening file \"");
@@ -284,9 +368,52 @@ pub fn file_reply(full: &[u8], read: Option<Vec<u8>>, errno: u32) -> Reply {
     }
 }
 
+/// A loaded file's value `v`, in process `q`, going on in file `file`, whose program after the load is
+/// `running`: with `budget` files left to enter or leave, what `ss.next` says (none left: too many).
+fn go_on<F: Foreign>(root: Root, budget: u64, file: File, running: Running, outer: Vec<Waiting>, v: Value, q: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+    ensures {
+        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
+          ≡ out.old ++ ss.on_w (ss.next F-Foreign.answer budget) file (reverse outer)
+              (rnw.go_w F-Foreign.answer true fuel v (rn.Running.k running) (reverse (rn.Running.kids running)) (reverse (rn.Running.rest running)) q (F-Foreign.state env.now))
+    }
+{
+    if budget == 0 {
+        too_many(out);
+        return None;
+    }
+    Some(Stage::Live(Live { file, running: resume_at(fuel(), running, v, q), outer, budget: budget - 1, root }))
+}
+
+/// What follows a loaded file's value `v`, in process `q`, in the file `w` waiting on it (`ss.back_in`):
+/// after an `include`, the statements after it; after a package, once its root module is there, the
+/// `using` again, back in the module it ran in (else rc1's error, reported at the `using`).
+fn back_in<F: Foreign>(root: Root, budget: u64, w: Waiting, outer: Vec<Waiting>, v: Value, q: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+    ensures {
+        out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
+          ≡ out.old ++ ss.back_in F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) w (reverse outer) v q
+    }
+{
+    let Waiting { file, running, cur, pkg } = w;
+    match pkg {
+        None => go_on(root, budget, file, running, outer, v, q, env, out),
+        Some(n) => match package_module(&q, &n) {
+            Some(_) => {
+                let mut q = q;
+                q.current = cur;
+                go_on(root, budget, file, running, outer, v, q, env, out)
+            }
+            None => {
+                let x = Exception::ErrorException(not_defined(&n));
+                report_in(&file, &outer, &Ending::Ran(Outcome::Thrown(x)), child(&running), out);
+                None
+            }
+        },
+    }
+}
+
 /// File `file`, at child `k`, ended with `ending` in process `q` (`ss.ended`): with no file waiting, its
-/// report; else a value goes on in the file that included it, after the include, and any other ending is
-/// reported, chained. `env` names the binding the rest is served through.
+/// report; else a value goes on in the file that loaded it (`back_in`), and any other ending is reported,
+/// chained. `env` names the binding the rest is served through.
 fn ended<F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, ending: Ending, q: Process, k: u64, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
     ensures {
         out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
@@ -299,14 +426,7 @@ fn ended<F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, e
         return None
     };
     match ending {
-        Ending::Ran(Outcome::Ok(v)) => {
-            if budget == 0 {
-                too_many(out);
-                return None;
-            }
-            let Waiting { file: wf, running } = w;
-            Some(Stage::Live(Live { file: wf, running: resume_at(fuel(), running, v, q), outer, budget: budget - 1, root }))
-        }
+        Ending::Ran(Outcome::Ok(v)) => back_in(root, budget, w, outer, v, q, env, out),
         other => {
             outer.push(w);
             report_in(&file, &outer, &other, k, out);
@@ -414,10 +534,10 @@ fn with_file(full: &[u8], src: &[u8], x: Expr) -> Expr
 
 /// A file entered, its bytes `src`, from process `p` (`ss.entered`): too large, a syntax error before any
 /// statement, or its program begun, to stop before each `include` too.
-fn entered<F: Foreign>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
+fn entered<F: Foreign>(root: Root, budget: u64, lib: Vec<u8>, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
     ensures {
         out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.entered F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) full src.now (reverse outer) p
+          ≡ out.old ++ ss.entered F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) lib full src.now (reverse outer) p
     }
 {
     if src.len() >= 0x1000000000000000 {
@@ -436,47 +556,56 @@ fn entered<F: Foreign>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer
                 return None;
             }
             let y = with_file(&full, src, x);
-            let file = File { full: copied(&full), sh: full, src: copied(src), nodes, broken, error };
+            let file = File { full: copied(&full), sh: full, src: copied(src), nodes, broken, error, lib };
             Some(Stage::Live(Live { file, running: begin_program_loading(root, fuel(), y, p), outer, budget: budget - 1, root }))
         }
     }
 }
 
 /// A request served through the host's binding `env` (`ss.served`): the file's text entered, or the
-/// exception reported at the include. A value that isn't a `String` is refused (R100).
-fn serve<F: Foreign>(a: Asking, env: &mut F, out: &mut Vec<Effect>) -> Option<Stage>
+/// exception reported at the include. A value that isn't a `String` is refused (R100). A session that ends
+/// here tells `teller` how it ended first (`Teller::ended`), as `live_on` does, so the binary's development
+/// mode names the exception (R4101 for a package's file it couldn't read).
+fn serve<T: Teller, F: Foreign>(a: Asking, env: &mut F, teller: &mut T, out: &mut Vec<Effect>) -> Option<Stage>
     ensures {
         out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.new) result ≡ out.old ++ ss.left_of F-Foreign.answer (F-Foreign.state env.old) (ss.asking a)
     }
+    ensures { T-Teller.told teller.new ≡ T-Teller.told teller.old }
 {
     let Asking { here, outer, budget, full, process, root } = a;
     let reply = env.call(read_request(&full));
     match outcome_of(&read_request(&full), reply) {
         Outcome::Thrown(x) => {
-            report_in(&here.file, &outer, &Ending::Ran(Outcome::Thrown(x)), child(&here.running), out);
+            let y = unread(&here.pkg, x);
+            let ending = Ending::Ran(Outcome::Thrown(y));
+            teller.ended(&ending);
+            report_in(&here.file, &outer, &ending, child(&here.running), out);
             None
         }
         Outcome::Ok(v) => match str_bytes(&v) {
             None => {
-                report_in(&here.file, &outer, &Ending::Ran(Outcome::Thrown(Exception::Refused(100))), child(&here.running), out);
+                let ending = Ending::Ran(Outcome::Thrown(Exception::Refused(100)));
+                teller.ended(&ending);
+                report_in(&here.file, &outer, &ending, child(&here.running), out);
                 None
             }
             Some(src) => {
+                let lib = copied(&here.file.lib);
                 let mut outer = outer;
                 outer.push(here);
-                entered(root, budget, full, src, outer, process, env, out)
+                entered(root, budget, lib, full, src, outer, process, env, out)
             }
         },
     }
 }
 
-/// A file about to run by evaluator `root`, all of `ss.ran` left to do (whichever runs): its program, or
-/// the report of why there is none.
-fn ran<level l>(root: Root, full: Vec<u8>, sh: Vec<u8>, src: &[u8]) -> Stage
+/// A file about to run by evaluator `root`, its `using`s loading packages from `lib`, all of `ss.ran` left
+/// to do (whichever runs): its program, or the report of why there is none.
+fn ran<level l>(root: Root, lib: &[u8], full: Vec<u8>, sh: Vec<u8>, src: &[u8]) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.ran fa s full sh src.now }
+    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.ran fa s lib.now full sh src.now }
 {
     let mut out: Vec<Effect> = Vec::new();
     let none: Vec<Waiting> = Vec::new();
@@ -492,7 +621,7 @@ where
         }
         Some(x) => {
             let y = with_file(&full, src, x);
-            let file = File { full, sh, src: copied(src), nodes, broken, error };
+            let file = File { full, sh, src: copied(src), nodes, broken, error, lib: copied(lib) };
             Stage::Live(Live { file, running: begin_program_loading(root, fuel(), y, crate::base_process()), outer: none, budget: BUDGET, root })
         }
     }
@@ -534,24 +663,37 @@ impl Teller for Vec<Effect> {
     fn ended(&mut self, _ending: &Ending) {}
 }
 
-/// A session's binding as eval's (`Observer`): a run's events told to the host's `Teller` as the session's
+/// A session's binding as eval's (`Binding`): a run's events told to the host's `Teller` as the session's
 /// effects (`ss.effect_of`), rendered against the file's names.
 struct Telling<T> {
     file: File,
     teller: T,
 }
 
-impl<T: Teller> Observer for Telling<T> {
-    ghost Heard = { ss.File × T-Teller.Told };
+impl<T: Teller> Binding for Telling<T> {
+    ghost S = { ss.File × T-Teller.Told };
 
-    ghost heard = { λ it. (it.file, T-Teller.told it.teller) };
+    ghost state = { λ it. (it.file, T-Teller.told it.teller) };
 
-    ghost hear_one = { λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e)) };
+    ghost answer = { bd.writes_all (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
+
+    ghost others_wrote = { bd.writes_all-others (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
+
+    ghost failed_prefix = { bd.writes_all-prefix (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
 
     fn hear(&mut self, events: Vec<Event>) {
         let mut out: Vec<Effect> = Vec::new();
         effects_of(&self.file.sh, &self.file.src, &events, &mut out);
         self.teller.tell(out);
+    }
+
+    fn tell(&mut self, e: Event) -> Wrote {
+        let mut events: Vec<Event> = Vec::new();
+        events.push(e);
+        let mut out: Vec<Effect> = Vec::new();
+        effects_of(&self.file.sh, &self.file.src, &events, &mut out);
+        self.teller.tell(out);
+        Wrote::Wrote
     }
 }
 
@@ -570,11 +712,14 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T
     let Telling { file, teller } = by;
     match g {
         Going::More(running) => (teller, Some(Stage::Live(Live { file, running, outer, budget, root }))),
-        Going::Includes(path, _, r, p) => {
+        Going::Needs(l, e, r, p) => {
             let mut out: Vec<Effect> = Vec::new();
             effects_of(&file.sh, &file.src, &p.trace, &mut out);
-            let full = in_dir(&file.full, &path);
-            let a = Asking { here: Waiting { file, running: r }, outer, budget, full, process: quiet(p), root };
+            let full = load_path(&file, &l);
+            let cur = p.current;
+            let pkg = pkg_of(&l);
+            let process = load_process(&l, quiet(p));
+            let a = Asking { here: Waiting { file, running: after_load(&l, e, r), cur, pkg }, outer, budget, full, process, root };
             let mut teller = teller;
             teller.tell(out);
             (teller, Some(Stage::Asking(a)))
@@ -615,8 +760,8 @@ pub fn step_to<T: Teller, F: Foreign>(n: u64, stage: Stage, teller: T, env: &mut
         Stage::Live(l) => live_on(n, l, teller, env),
         Stage::Asking(a) => {
             let mut out: Vec<Effect> = Vec::new();
-            let st = serve(a, env, &mut out);
             let mut teller = teller;
+            let st = serve(a, env, &mut teller, &mut out);
             teller.tell(out);
             (teller, st)
         }
@@ -810,24 +955,24 @@ pub fn wanted_file(args: &[Vec<u8>], cwd: &Option<Vec<u8>>) -> Option<Vec<u8>>
 }
 
 /// A run of the resolved file by evaluator `root`, all of `ss.ran_read` left to do.
-fn ran_read<level l>(root: Root, full: Vec<u8>, sh: Vec<u8>, read: &Option<Vec<u8>>) -> Stage
+fn ran_read<level l>(root: Root, lib: &[u8], full: Vec<u8>, sh: Vec<u8>, read: &Option<Vec<u8>>) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.ran_read fa s full sh read.now }
+    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.ran_read fa s lib.now full sh read.now }
 {
     match read {
         None => fail(b"can't read the file"),
-        Some(src) => ran(root, full, sh, src),
+        Some(src) => ran(root, lib, full, sh, src),
     }
 }
 
 /// The run of the file argument `k` names, by evaluator `root`, all of `ss.session_at` left to do.
-fn session_at<level l>(root: Root, k: usize, args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
+fn session_at<level l>(root: Root, lib: &[u8], k: usize, args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.session_at fa s k args.now cwd.now tags.now read.now }
+    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.session_at fa s lib.now k args.now cwd.now tags.now read.now }
 {
     if k >= args.len() {
         return fail(&usage());
@@ -840,7 +985,7 @@ where
         None => fail(b"can't find the working directory"),
         Some(full) => {
             let sh = shown(tags, &full);
-            ran_read(root, full, sh, read)
+            ran_read(root, lib, full, sh, read)
         }
     }
 }
@@ -848,12 +993,13 @@ where
 /// The start of `verne [OPTION] FILE`, from its arguments, the working directory, and what reading the
 /// file gave: all of `ss.session` is left to do, and `step` gives it. The program's name is `args[0]`; an
 /// option may come before the file (`--machine`, `--recursion`, `--help`).
-/// `tags` is what the binary found walking the resolved path's prefixes (`paths::shown`, #487).
-pub fn open<level l>(args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
+/// `tags` is what the binary found walking the resolved path's prefixes (`paths::shown`, #487). `lib` is the
+/// stdlib directory the program's `using`s load packages from (#2355, layer 6b): the host's, as it finds it.
+pub fn open<level l>(lib: &[u8], args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>) -> Stage
 where
     l >= 1,
     logic l
-    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.session fa s args.now cwd.now tags.now read.now }
+    ensures { (S : Type 0) (fa : fx.Answer S) (s : S) → ss.left_of fa s result ≡ ss.session fa s lib.now args.now cwd.now tags.now read.now }
 {
     if args.len() < 1 {
         let mut out: Vec<Effect> = Vec::new();
@@ -866,5 +1012,5 @@ where
         out.push(Effect::Exit(0));
         return Stage::Last(out);
     }
-    session_at(root_of(args), file_at(args), args, cwd, tags, read)
+    session_at(root_of(args), lib, file_at(args), args, cwd, tags, read)
 }

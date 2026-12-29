@@ -59,7 +59,7 @@ test("byte strings and runs", () => {
 test("the real table: today's numbers, and its outputs are current", () => {
   const rows = parse(readFileSync(join(ROOT, TABLE), "utf8"));
   const op = (k: string) => rows.find((r) => r.key === k)?.op;
-  expect([op("plus"), op("println"), op("tuple"), op("colon"), op("char"), op("add_float")]).toEqual([1, 25, 31, 36, 57, 1000]);
+  expect([op("plus"), op("println"), op("tuple"), op("colon"), op("char"), op("add_float")]).toEqual([1, 22, 28, 33, 53, 1000]);
   expect(opRows(rows).length).toBeGreaterThanOrEqual(57);
   expect(main(["--check"])).toBe(0);
 });

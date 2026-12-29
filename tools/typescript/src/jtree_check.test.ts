@@ -1,6 +1,6 @@
 // Tests of tools/typescript/src/jtree_check.ts and lib/jtree.ts (ported from tools/python/jtree_check.py
 // and jtree.py, #829, #1818). The round trip against Julia is compared with the Python tool's in the
-// port's commit; these need no Julia. The printer's cases are jtree_test.py's.
+// port's commit; these need no Julia. The printer's cases are jtree_test.py's (the rest of them, and the forms, are jtree.test.ts's).
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
