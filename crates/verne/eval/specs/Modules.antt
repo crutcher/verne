@@ -25,6 +25,7 @@ from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.BaseNames use is_base_export, is_base_public, is_core_export, is_type_export, in_flat, is_sub_shared
 from Rattle.eval.specs.Store use globals_of, modules_of, base_globals_of, defs_of, newest
 from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, assigned, declared, typed, find, find_at, held, is_imported, unbound_error, type_held,
+    constable, const_error, const_error_in,
     UserModule, user_at, Process, Defs, module_shown, enter_module, Space, public_flag, has_index
 from Rattle.eval.specs.Define use new_of
 use Rattle.eval.specs.Builtins as b
@@ -509,6 +510,7 @@ module_const k n gs us bg = cond (eqb k 0) (cond (via_using n 0 gs us) (thrown (
 abbrev pub module_op : ℕ → Bool
 module_op k = ops.is_getglobal k || ops.is_isdefined k || ops.is_isdefinedglobal k || ops.is_isconst k
   || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k || ops.is_get_binding_type k || bring_op k
+  || ops.is_declare_const k
 
 -- Whether the arguments start with an instance (#1851): `isdefined` of one reads the definitions
 -- (`Reflect.call_process`, a NamedTuple's by `NamedTuples.isdefined_of`).
@@ -704,6 +706,36 @@ abbrev pub monotonic : Value → Bool
 monotonic (symbol o) = same o (bytes "monotonic")
 monotonic other = false
 
+-- Why module `k`'s `n` can't be declared constant through `Core.declare_const` (#2877): Main's and a user
+-- module's by `constable`, with `const`'s errors (`const_error`, `const_error_in`); a name read through
+-- `using`, one of Base's submodules, and Base, Core or a module Verne doesn't hold are refused.
+abbrev pub const_blocks : ℕ → List ℕ → List Global → List UserModule → Option Exception
+const_blocks k n gs us = cond (eqb k 0) (cond (via_using n 0 gs us) (some (refused 4107))
+    (cond (constable (find n gs)) none (some (const_error n (find n gs)))))
+  (elim (user_at k us) [
+    | some m ↦ cond (is_sys m) (some (refused 4120))
+        (cond (via_using n k (UserModule.globals m) us) (some (refused 4107))
+          (cond (constable (find n (UserModule.globals m))) none (some (const_error_in (UserModule.shown m) n (find n (UserModule.globals m))))))
+    | none ↦ some (refused 4123)
+  ])
+
+-- Declaring module `k`'s `n` constant through the builtin (#2877): why it can't be, else refused, as only
+-- the machine declares (`EvalIr.declare_const_call`).
+abbrev pub const_out : ℕ → List ℕ → List Global → List UserModule → Outcome
+const_out k n gs us = elim (const_blocks k n gs us) [ | some e ↦ thrown e | none ↦ thrown (refused 4124) ]
+
+-- `Core.declare_const(M, :x, v)` as a builtin (#2877): rc2's `TypeError`s (`global_at`), its
+-- `ArgumentError` for fewer than two arguments or more than three, and `const`'s errors (`const_out`). The
+-- machine declares the constant itself (`EvalIr.declare_const_call`, by `const_target`), so the builtin
+-- refuses a declaration it would make, as the tree evaluators hold only plain globals.
+-- `Core.declare_const(M, :x)`, an undefined constant, is refused.
+abbrev pub declare_const_m : List Value → List Global → List UserModule → Outcome
+declare_const_m [] gs us = b.arity_thrown (bytes "declare_const") true 2
+declare_const_m (m ∷ []) gs us = b.arity_thrown (bytes "declare_const") true 2
+declare_const_m (m ∷ x ∷ []) gs us = global_at (bytes "declare_const") (λ k n. thrown (refused 4125)) m x
+declare_const_m (m ∷ x ∷ v ∷ []) gs us = global_at (bytes "declare_const") (λ k n. const_out k n gs us) m x
+declare_const_m (m ∷ x ∷ v ∷ y ∷ vs) gs us = b.arity_thrown (bytes "declare_const") false 3
+
 -- `setglobal!(M, :x, v)`: `v`, module `M`'s global taking it (`module_store`), with Julia's `TypeError`s
 -- (`global_at`) and its `ArgumentError` for fewer than three arguments or more than four. An order (a
 -- fourth) is supported only as `:monotonic` (`monotonic`).
@@ -740,6 +772,20 @@ abbrev pub set_args : List Value → Option (ℕ × List ℕ × Value)
 set_args (module_v k m ∷ symbol n ∷ v ∷ []) = some (k, n, v)
 set_args (module_v k m ∷ symbol n ∷ v ∷ o ∷ []) = cond (monotonic o) (some (k, n, v)) none
 set_args vs = none
+
+-- The module, name and value a call of `Core.declare_const` binds: a module, a `Symbol` and a value.
+abbrev pub const_args : List Value → Option (ℕ × List ℕ × Value)
+const_args (module_v k m ∷ symbol n ∷ v ∷ []) = some (k, n, v)
+const_args vs = none
+
+-- The constant `Core.declare_const` declares on `vs` (#2877): its module's index, its name and the value,
+-- when nothing blocks it (`const_blocks`). The machine's process takes it (`EvalIr.declare_const_call`,
+-- `Process.module_define_const`).
+abbrev pub const_target : List Value → List Global → List UserModule → Option (ℕ × List ℕ × Value)
+const_target vs gs us = elim (const_args vs) [
+    | some a ↦ elim (const_blocks a.0 a.1 gs us) [ | some e ↦ none | none ↦ some a ]
+    | none ↦ none
+  ]
 
 -- The global a call of operation `k` on `vs` assigns: its module's index, its name and the value,
 -- `setglobal!`'s, when it gives the value (`set_out`). The state's bindings take it
@@ -781,7 +827,8 @@ module_call k vs gs us bg =
     (cond (ops.is_nameof k) (about 1 vs us)
     (cond (ops.is_fullname k) (about 2 vs us)
     (cond (ops.is_setglobal k) (setglobal_m vs gs us)
-    (cond (ops.is_get_binding_type k) (get_binding_type_m vs gs us) (cond (bring_op k) (thrown (refused 4121)) (thrown (refused 4029)))))))))))
+    (cond (ops.is_get_binding_type k) (get_binding_type_m vs gs us)
+    (cond (ops.is_declare_const k) (declare_const_m vs gs us) (cond (bring_op k) (thrown (refused 4121)) (thrown (refused 4029))))))))))))
 
 -- ---- A module's standard bindings (#2355)
 
