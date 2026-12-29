@@ -2,14 +2,14 @@
 -- `foreignglobal` (`Request`) or an allocation (`Alloc`, case 0004, #2881), what the environment answers
 -- (`Reply`), the laws every binding keeps, allocation by counting, and the refusing binding's model
 -- (`refuse`). Eval names no entry: what an entry means is its binding's.
-from Prim.Native.Nat use ℕ, ◌+◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from native.Bool use leb, ltb, eqb
-from native.List use length, get_elem?, set
+from native.List use length, get_elem?, replicate, set
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, true≢false
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use refl, ap, sym, ◌∙◌, ◌≡◌
-from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, foreign_unbound, ptr, instance, tuple, of_list
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, foreign_unbound, ptr
 use Rattle.base.specs as bs
 from Rattle.ir.specs use Foreign
 from Rattle.eval.specs.Process use Cell, Defs
@@ -19,6 +19,7 @@ from Rattle.core.specs.Numbers.F64 use from_bits
 from Rattle.types.types use Node, Nominal, Decl, builtins-INT8, builtins-INT16, builtins-INT32, builtins-INT64, builtins-INT128,
     builtins-UINT8, builtins-UINT16, builtins-UINT32, builtins-UINT64, builtins-UINT128, builtins-FLOAT64, builtins-BOOL, builtins-CHAR
 use Rattle.base.specs.Hashing as hsh
+use Rattle.types.specs.Layout as sl
 use Rattle.types.specs.ValueHash as vh
 
 -- Why a binding refused a request: it binds no entry of that name; the call goes through a computed
@@ -375,12 +376,13 @@ Codec = Cell → List ℕ → Option Cell
 
 -- ---- The codec (#3378, layer b2)
 --
--- A cell is read back from a buffer field by field, by its declaration's field types: each field's
--- bytes little-endian at its offset, the offsets as Julia lays the fields out when there is no padding
--- (each field at a multiple of its size, which is its alignment, and no byte left over). A field the codec
+-- A cell is read back from a buffer field by field, by its declaration's field types and its layout
+-- (`types`' `fields_layout`, #3517): each field's bytes little-endian at its offset, in a buffer of the
+-- layout's size.
+-- The bytes between the fields and after the last are padding, which is never read. A field the codec
 -- reads is a primitive bits type's: `Int64`, `Float64`, `Bool`, `Char`, and the other fixed-width integers.
--- Any other field, a padded layout, or a `Bool` byte other than 0 or 1 gives none (`UNDECODED`). The
--- bytes a request's buffer holds are `types`' ValueHash image of the cell (`encode`), and reading them
+-- Any other field, or a `Bool` byte other than 0 or 1, gives none (`UNDECODED`). A request's buffer holds
+-- the bytes `encode` writes at the same layout, the padding 0 (Julia leaves it undefined), and reading them
 -- back gives the cell (`lemmas/Codec.antt`, `decode-encode`).
 
 -- The declaration a field's type names, when it is a `Nominal`.
@@ -414,13 +416,15 @@ bits_value d w = cond (eqb d builtins-FLOAT64) (some (bs.float (from_bits (w % 2
   (cond (eqb d builtins-CHAR) (some (bs.chr (w % 2 ^ 32)))
   (cond (ltb 0 (int_width d)) (some (bs.of_typed (int_width d) (int_signed d) w)) none)))
 
--- The fields of types `ts` read from the bytes `ys` from offset `o`, after the values `vs` read so far.
-abbrev pub read_fields : List Node → List ℕ → List ℕ → ℕ → List Value → Option (List Value)
-read_fields st [] ys o vs = cond (eqb o (length ys)) (some vs) none
-read_fields st (h ∷ ts) ys o vs = elim (field_decl st h) [
-  | some d ↦ cond (ltb 0 (bits_size d) && eqb (o % bits_size d) 0 && leb (o + bits_size d) (length ys))
+-- The fields of types `ts` read from the bytes `ys` at the offsets `os`, after the values `vs` read so far.
+abbrev pub read_fields : List Node → List ℕ → List ℕ → List ℕ → List Value → Option (List Value)
+read_fields st [] [] ys vs = some vs
+read_fields st [] (o ∷ os) ys vs = none
+read_fields st (h ∷ ts) [] ys vs = none
+read_fields st (h ∷ ts) (o ∷ os) ys vs = elim (field_decl st h) [
+  | some d ↦ cond (ltb 0 (bits_size d) && leb (o + bits_size d) (length ys))
       (elim (bits_value d (hsh.le ys o (bits_size d))) [
-        | some v ↦ read_fields st ts ys (o + bits_size d) (vs ++ v ∷ [])
+        | some v ↦ read_fields st ts os ys (vs ++ v ∷ [])
         | none ↦ none ])
       none
   | none ↦ none
@@ -432,31 +436,61 @@ with_fields c (some vs) = some (record { decl = Cell.decl c; name = Cell.name c;
 with_fields c none = none
 
 -- The codec eval writes back with.
+abbrev pub decode_at : Defs → Cell → List ℕ → List ℕ → Option sl.Lay → Option Cell
+decode_at ds c ts ys (some l) = cond (eqb (length ys) (sl.Lay.size l)) (with_fields c (read_fields (Defs.store ds) ts (sl.Lay.offs l) ys [])) none
+decode_at ds c ts ys none = none
+
 abbrev pub decode : Defs → Codec
 decode ds c ys = elim (get_elem? (Defs.decls ds) (Cell.decl c)) [
-  | some x ↦ with_fields c (read_fields (Defs.store ds) (Decl.ftypes x) ys 0 [])
+  | some x ↦ decode_at ds c (Decl.ftypes x) ys (sl.fields_layout (Defs.store ds) (Defs.decls ds) (Decl.ftypes x))
   | none ↦ none
 ]
 
--- The encoding side: the bytes and alignment of a cell's fields as `types`' ValueHash images them (`img` of
--- the cell's fields as an instance's, with fuel `f`; `lemmas/Codec.antt`, `encode-img`), or none for a
--- layout with a pointer or padding. #3380 reads a request's buffer by it.
-abbrev pub encode : ℕ → Defs → Cell → Option (List ℕ × ℕ)
-encode f ds c = vh.place (vh.field_imgs (vh.img f (Defs.store ds) (Defs.decls ds)) (Defs.store ds)
-  (vh.kinds_of (Defs.store ds) (Defs.decls ds) (Cell.decl c)) (Cell.fields c)) [] 1
+-- The encoding side. A field's bytes: its value's image (`types`' ValueHash `img`), when its type is one the
+-- codec reads and the image has that type's size.
+abbrev pub sized : ℕ → Option (List ℕ × ℕ) → Option (List ℕ)
+sized k (some p) = cond (ltb 0 k && eqb (length p.0) k) (some p.0) none
+sized k none = none
+
+abbrev pub field_bytes : List Node → List Decl → ℕ → Value → Option (List ℕ)
+field_bytes st ds h x = elim (field_decl st h) [ | some d ↦ sized (bits_size d) (vh.img 1 st ds x) | none ↦ none ]
+
+-- Bytes with zeros after them, up to `n` bytes.
+abbrev pub padded : List ℕ → ℕ → List ℕ
+padded acc n = acc ++ replicate (n - length acc) 0
+
+-- The fields `xs` of types `ts` written at the offsets `os` after the bytes `acc`, the padding 0, `n` bytes in
+-- all: none for a field the codec doesn't write, or one that would begin before the last has ended.
+abbrev pub write_fields : List Node → List Decl → List ℕ → List Value → List ℕ → ℕ → List ℕ → Option (List ℕ)
+write_fields st ds [] [] [] n acc = cond (leb (length acc) n) (some (padded acc n)) none
+write_fields st ds [] [] (o ∷ os) n acc = none
+write_fields st ds [] (x ∷ xs) os n acc = none
+write_fields st ds (h ∷ ts) [] os n acc = none
+write_fields st ds (h ∷ ts) (x ∷ xs) [] n acc = none
+write_fields st ds (h ∷ ts) (x ∷ xs) (o ∷ os) n acc = cond (leb (length acc) o) (elim (field_bytes st ds h x) [
+    | some b ↦ write_fields st ds ts xs os n (padded acc o ++ b)
+    | none ↦ none ])
+  none
+
+-- A cell's bytes at its layout, or none for one with a field the codec doesn't write.
+abbrev pub encode_at : Defs → Cell → List ℕ → Option sl.Lay → Option (List ℕ)
+encode_at ds c ts (some l) = write_fields (Defs.store ds) (Defs.decls ds) ts (Cell.fields c) (sl.Lay.offs l) (sl.Lay.size l) []
+encode_at ds c ts none = none
+
+abbrev pub encode : Defs → Cell → Option (List ℕ)
+encode ds c = elim (get_elem? (Defs.decls ds) (Cell.decl c)) [
+  | some x ↦ encode_at ds c (Decl.ftypes x) (sl.fields_layout (Defs.store ds) (Defs.decls ds) (Decl.ftypes x))
+  | none ↦ none
+]
 
 -- Whether one of the buffers `bs` was read from cell `c`: the cells a write-back may change.
 abbrev pub named : List Buffer → ℕ → Bool
 named [] c = false
 named (b ∷ bs) c = eqb (Buffer.place b) c || named bs c
 
--- A cell's bytes, as a request's buffer holds them (#3380): its image (`encode`, with fuel 64; that is
--- `img` at 65 of the cell as an immutable instance, `lemmas/Codec.antt`'s `encode-img`), or none.
+-- A cell's bytes, as a request's buffer holds them (#3380), or none.
 abbrev pub cell_bytes : Defs → Cell → Option (List ℕ)
-cell_bytes ds c = elim (vh.img 65 (Defs.store ds) (Defs.decls ds) (instance (Cell.decl c) (Cell.name c) (tuple (of_list (Cell.fields c))))) [
-  | some p ↦ some p.0
-  | none ↦ none
-]
+cell_bytes ds c = encode ds c
 
 -- Whether the codec reads and writes cell `c` (the maintainer's answer to #3380's first question): it has
 -- bytes, and they read back.
