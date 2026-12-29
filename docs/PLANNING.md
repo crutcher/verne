@@ -81,8 +81,9 @@ feature slots.
   builds a layer, lands it on `main`, then builds the next.
 - **Why:** the parallel rework tracks cross-conflicted in shared core files, and the rebase bounces
   cost more than the parallelism gained.
-- Until barrier #3379 closes, the other feature slots stay shut down. Only `rework` and lane 2
-  (tools and docs) run.
+- Until barrier #3379 closes, the other feature slots stay shut down, and there is one merge lane:
+  one agent (role `rework`) rebases, repairs and lands all work, tools and docs included, until
+  #3379 closes. Lane 2 retired on 2026-12-29 (the maintainer's correction).
 
 ### Two passes
 
