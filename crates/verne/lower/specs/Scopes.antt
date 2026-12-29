@@ -26,9 +26,9 @@ from Rattle.ast.specs use bool as l_bool
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head
 from Rattle.lower.specs.Desugar use Core, Kind, hard, neutral, PType, FCallee
-from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump, syntax_err, unexpanded, TNode, tn_name
+from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, module_block, label_jump, jump, header_jump, label_body, syntax_err, unexpanded, TNode, tn_name
 from Rattle.lower.specs.Desugar use tname, tcurly, tva, tcore, tfn, tn_slot, tn_top, tn_sym, tn_call
-from Rattle.lexer.types use KwWhile
+from Rattle.lexer.types use KwWhile, KwContinue
 from Rattle.syntax.types use Token as HeadToken
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa, placeholder
 from Rattle.lower.specs.Desugar use tuple_count, short, is_kwd_mark, tcurly, tn_name
@@ -658,24 +658,53 @@ abbrev pub heads_while : Core → Bool
 heads_while (c_app (c_head h) k) = same_head h (HeadToken KwWhile)
 heads_while other = false
 
--- The first named jump in a tree (#962), as `bad_label` with whether a loop encloses it (`in_loop`): a
--- `while`'s body or a `for`'s iterations, and through a method's or a closure's body, as 1.14 finds them.
--- (A jump in a loop's condition or iterator is refused before this, #962.)
+-- A lexical loop determines the diagnostic for a named jump (#962). An unnamed jump also needs
+-- a target in this function (#1057). A while condition has an exit but no continue target. In a
+-- nested loop header the anonymous block intercepts continue.
+pub data JumpSite : Type 0 where
+  ordinary : JumpSite
+  across_fn : JumpSite
+  while_test : JumpSite
+  inner_header : JumpSite
+  anon_block : JumpSite
+  named_block : JumpSite
+
+abbrev pub body_site : JumpSite → Bool → JumpSite
+body_site ordinary body = ordinary
+body_site s body = cond body ordinary s
+
+abbrev pub header_site : Bool → Bool → JumpSite
+header_site outer w = cond outer inner_header (cond w while_test ordinary)
+
+abbrev pub jump_error : Bool → JumpSite → Bool → Bool → Option Error
+jump_error inside ordinary q u = cond inside none (some (syntax_code (cond q 5 (cond u 8 4))))
+jump_error inside across_fn q u = some (syntax_code (cond q 7 6))
+jump_error inside while_test q u = cond q (some (syntax_code 7)) none
+jump_error inside inner_header q u = cond q (some (syntax_code 9)) none
+jump_error inside anon_block q u = cond q (some (syntax_code (cond inside 9 5))) none
+jump_error inside named_block q u = cond inside (some expansion_gap) (some (syntax_code (cond q 5 6)))
+
+abbrev pub check_jumps : Bool → JumpSite → Core → Option Error
+check_jumps l s (c_app f a) = or_else (check_jumps l s f) (check_jumps (l || heads_while f) (body_site s (heads_while f)) a)
+check_jumps l s (assign x sp v) = check_jumps l s v
+check_jumps l s (typed_decl x t) = check_jumps l s t
+check_jumps l s (scope k b) = check_jumps l s b
+check_jumps l s (let_in k x v b) = or_else (check_jumps l s v) (check_jumps l s b)
+check_jumps l s (loop_for later it b) = or_else (check_jumps l s it) (check_jumps true ordinary b)
+check_jumps l s (header_jump w a b) = or_else (check_jumps (l || w) (header_site l w) a) (check_jumps true ordinary b)
+check_jumps l s (label_body is_named b) = check_jumps l (cond is_named named_block anon_block) b
+check_jumps l s (c_seq a b) = or_else (check_jumps l s a) (check_jumps l s b)
+check_jumps l s (c_ssa_let x a b) = or_else (check_jumps l s a) (check_jumps l s b)
+check_jumps l s (c_where x a b) = or_else (check_jumps l s a) (check_jumps l s b)
+check_jumps l s (destructure p sp v) = or_else (check_jumps l s p) (check_jumps l s v)
+check_jumps l s (method f at ps b) = check_jumps l (cond l across_fn ordinary) b
+check_jumps l s (lambda self at ps b) = check_jumps l (cond l across_fn ordinary) b
+check_jumps l s (label_jump q x) = some (bad_label q l x)
+check_jumps l s (jump g u) = jump_error l s (same_head g (HeadToken KwContinue)) u
+check_jumps l s other = none
+
 abbrev pub label_first : Bool → Core → Option Error
-label_first in_loop (c_app f a) = or_else (label_first in_loop f) (label_first (in_loop || heads_while f) a)
-label_first in_loop (assign x sp v) = label_first in_loop v
-label_first in_loop (typed_decl x t) = label_first in_loop t
-label_first in_loop (scope k b) = label_first in_loop b
-label_first in_loop (let_in k x v b) = or_else (label_first in_loop v) (label_first in_loop b)
-label_first in_loop (loop_for l it b) = or_else (label_first in_loop it) (label_first true b)
-label_first in_loop (c_seq a b) = or_else (label_first in_loop a) (label_first in_loop b)
-label_first in_loop (c_ssa_let x a b) = or_else (label_first in_loop a) (label_first in_loop b)
-label_first in_loop (c_where x a b) = or_else (label_first in_loop a) (label_first in_loop b)
-label_first in_loop (destructure p sp v) = or_else (label_first in_loop p) (label_first in_loop v)
-label_first in_loop (method f at ps b) = label_first in_loop b
-label_first in_loop (lambda self at ps b) = label_first in_loop b
-label_first in_loop (label_jump q x) = some (bad_label q in_loop x)
-label_first in_loop other = none
+label_first l c = check_jumps l ordinary c
 
 -- Whether a statement is a `module` block itself (#2353): at top level, so no error; `run` opens a `module`'s
 -- and a `baremodule`'s, and lowering refuses one it hasn't opened.
@@ -1157,6 +1186,9 @@ res known env h (next_outer x) st = elim (lookup (outside env) x) [
 res known env h the_elem st = (r_elem, st)
 res known env h kw_repeat st = (r_bad, st)
 res known env h (ffi_err k) st = (r_bad, st)
+res known env h (jump g u) st = (r_head g, st)
+res known env h (header_jump w a b) st = (r_bad, st)
+res known env h (label_body is_named b) st = (r_bad, st)
 res known env h (label_jump q x) st = (r_bad, st)
 res known env h module_block st = (r_bad, st)
 res known env h (syntax_err k) st = (r_bad, st)

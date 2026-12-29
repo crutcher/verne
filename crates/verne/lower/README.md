@@ -939,6 +939,10 @@ decision, if it is kept, or else to the gaps, with its issue.
   false`, `jl_first`). Validation's errors (`valid_first`: an `&` anywhere, a `const` or such a form in a
   function) come first, in tree order, then desugaring's. The conformance programs `module_in_function.jl`,
   `module_in_block.jl`, `struct_in_function.jl` and `module_in_function_order.jl` agree with Julia 1.14.
+- **Plain jumps** (#1057) keep their target syntax until `check_jumps` has checked the whole statement,
+  including untaken branches and uncalled functions. A function cannot jump to an outer loop. A
+  `while` condition can break, but a loop header has no continue target. A jump in a header can still
+  prevent execution (#962). Quotes and unopened macros hide their arguments.
 - **Named jumps** (#962): desugaring makes `break name` or `continue name` (a name other than `_`)
   `label_jump`, and `label_first` reports it after validation's and desugaring's errors as 1.14's lowering
   error `bad_label`: inside a loop, lexically (through a function's or a closure's body, and a `while`'s

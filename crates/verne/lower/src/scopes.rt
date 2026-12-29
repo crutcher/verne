@@ -1403,7 +1403,7 @@ fn first_err(c: &Core) -> Option<Error>
         Some(e) => Some(e),
         None => match jl_first(c) {
             Some(e) => Some(e),
-            None => label_first(false, c),
+            None => label_first(false, JumpSite::Ordinary, c),
         },
     }
 }
@@ -1421,35 +1421,97 @@ fn heads_while(f: &Core) -> bool
     }
 }
 
-/// The first named jump in a tree, and whether a loop encloses it (`sc.label_first`, #962).
-fn label_first(in_loop: bool, c: &Core) -> Option<Error>
-    ensures { result ≡ sc.label_first in_loop c.now }
+/// Whether a function boundary or loop header intervenes before a jump target (#1057).
+#[derive(Clone, Copy)]
+enum JumpSite {
+    Ordinary,
+    AcrossFn,
+    WhileTest,
+    InnerHeader,
+    AnonBlock,
+    NamedBlock,
+}
+
+impl Model for JumpSite {
+    ghost Value = { sc.JumpSite };
+    ghost Ordinary = { sc.ordinary };
+    ghost AcrossFn = { sc.across_fn };
+    ghost WhileTest = { sc.while_test };
+    ghost InnerHeader = { sc.inner_header };
+    ghost AnonBlock = { sc.anon_block };
+    ghost NamedBlock = { sc.named_block };
+}
+
+fn body_site(site: JumpSite, body: bool) -> JumpSite
+    ensures { result ≡ sc.body_site site body }
+{
+    match site {
+        JumpSite::Ordinary => JumpSite::Ordinary,
+        _ => if body { JumpSite::Ordinary } else { site },
+    }
+}
+
+/// A while condition has an exit. A nested header intercepts continue.
+fn header_site(outer: bool, w: bool) -> JumpSite
+    ensures { result ≡ sc.header_site outer w }
+{
+    if outer { JumpSite::InnerHeader } else if w { JumpSite::WhileTest } else { JumpSite::Ordinary }
+}
+
+fn jump_error(inside: bool, site: JumpSite, q: bool, u: bool) -> Option<Error>
+    ensures { result ≡ sc.jump_error inside site q u }
+{
+    match site {
+        JumpSite::Ordinary => {
+            if inside { None } else { Some(Error::Syntax(if q { 5 } else if u { 8 } else { 4 })) }
+        }
+        JumpSite::AcrossFn => Some(Error::Syntax(if q { 7 } else { 6 })),
+        JumpSite::WhileTest => if q { Some(Error::Syntax(7)) } else { None },
+        JumpSite::InnerHeader => if q { Some(Error::Syntax(9)) } else { None },
+        JumpSite::AnonBlock => if q { Some(Error::Syntax(if inside { 9 } else { 5 })) } else { None },
+        JumpSite::NamedBlock => if inside { Some(Error::ExpansionGap) } else { Some(Error::Syntax(if q { 5 } else { 6 })) },
+    }
+}
+
+/// Check the statement before execution. A named jump sees the lexical loop (#962), while a
+/// plain jump cannot cross a function boundary (#1057).
+fn label_first(in_loop: bool, site: JumpSite, c: &Core) -> Option<Error>
+    ensures { result ≡ sc.check_jumps in_loop site c.now }
 {
     match c {
-        Core::App(p) => label_or_else(label_first(in_loop, &p.0), in_loop | heads_while(&p.0), &p.1),
-        Core::Assign(_, _, v) => label_first(in_loop, v),
-        Core::TypedDecl(_, t) => label_first(in_loop, t),
-        Core::Scope(_, b) => label_first(in_loop, b),
-        Core::LetIn(_, _, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::LoopFor(_, p) => label_or_else(label_first(in_loop, &p.0), true, &p.1),
-        Core::Seq(p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::SsaLet(_, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::Where(_, p) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::Destructure(p, _) => label_or_else(label_first(in_loop, &p.0), in_loop, &p.1),
-        Core::Method(_, _, p) => label_first(in_loop, &p.1),
-        Core::Lambda(_, _, p) => label_first(in_loop, &p.1),
+        Core::App(p) => {
+            let body = heads_while(&p.0);
+            label_or_else(label_first(in_loop, site, &p.0), in_loop | body, body_site(site, body), &p.1)
+        }
+        Core::Assign(_, _, v) => label_first(in_loop, site, v),
+        Core::TypedDecl(_, t) => label_first(in_loop, site, t),
+        Core::Scope(_, b) => label_first(in_loop, site, b),
+        Core::LetIn(_, _, p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::LoopFor(_, p) => label_or_else(label_first(in_loop, site, &p.0), true, JumpSite::Ordinary, &p.1),
+        Core::LabelBody(is_named, b) => label_first(in_loop, if *is_named { JumpSite::NamedBlock } else { JumpSite::AnonBlock }, b),
+        Core::HeaderJump(w, p) => {
+            let err = label_first(in_loop | *w, header_site(in_loop, *w), &p.0);
+            label_or_else(err, true, JumpSite::Ordinary, &p.1)
+        }
+        Core::Seq(p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::SsaLet(_, p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::Where(_, p) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::Destructure(p, _) => label_or_else(label_first(in_loop, site, &p.0), in_loop, site, &p.1),
+        Core::Method(_, _, p) => label_first(in_loop, if in_loop { JumpSite::AcrossFn } else { JumpSite::Ordinary }, &p.1),
+        Core::Lambda(_, _, p) => label_first(in_loop, if in_loop { JumpSite::AcrossFn } else { JumpSite::Ordinary }, &p.1),
         Core::LabelJump(q, x) => Some(Error::BadLabel(*q, in_loop, x.clone())),
+        Core::Jump(g, u) => jump_error(in_loop, site, same_head(*g, Head::Token(lexer::token::Kind::KwContinue)), *u),
         _ => None,
     }
 }
 
-/// A first error found, or the next part's (`sc.or_else` of `sc.label_first`).
-fn label_or_else(a: Option<Error>, in_loop: bool, b: &Core) -> Option<Error>
-    ensures { result ≡ sc.or_else a (sc.label_first in_loop b.now) }
+/// A first error found, or the next part's.
+fn label_or_else(a: Option<Error>, in_loop: bool, site: JumpSite, b: &Core) -> Option<Error>
+    ensures { result ≡ sc.or_else a (sc.check_jumps in_loop site b.now) }
 {
     match a {
         Some(e) => Some(e),
-        None => label_first(in_loop, b),
+        None => label_first(in_loop, site, b),
     }
 }
 
@@ -1597,6 +1659,9 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         Core::TheElem => (Res::Elem, st),
         Core::KwRepeat => (Res::Bad, st),
         Core::FfiErr(_) => (Res::Bad, st),
+        Core::Jump(g, _) => (Res::Head(g), st),
+        Core::HeaderJump(_, _) => (Res::Bad, st),
+        Core::LabelBody(_, _) => (Res::Bad, st),
         Core::LabelJump(_, _) => (Res::Bad, st),
         Core::ModuleBlock => (Res::Bad, st),
         Core::SyntaxErr(_) => (Res::Bad, st),

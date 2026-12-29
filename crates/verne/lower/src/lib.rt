@@ -286,6 +286,11 @@ pub enum Core {
     ModuleBlock,
     /// `break name` or `continue name` (`true`), the name not `_` (#962, `ds.label_jump`): 1.14's syntax error.
     LabelJump(bool, Vec<u8>),
+    /// An unnamed jump. An explicit underscore changes the diagnostic outside a loop (#1057).
+    Jump(Head, bool),
+    /// A loop with a jump somewhere in its header. Check both parts before refusing execution.
+    HeaderJump(bool, Box<(Core, Core)>),
+    LabelBody(bool, Box<Core>),
     /// A syntax error JuliaLowering's desugaring finds, by its code (#2044, `ds.syntax_err`): a named tuple's
     /// repeated field name (0), invalid element (1) or invalid field name (2).
     SyntaxErr(u8),
@@ -335,6 +340,9 @@ impl Model for Core {
     ghost DeclArg = { ds.decl_arg };
     ghost ModuleBlock = { ds.module_block };
     ghost LabelJump = { ds.label_jump };
+    ghost Jump = { ds.jump };
+    ghost HeaderJump = { λ w pair. ds.header_jump w pair.0 pair.1 };
+    ghost LabelBody = { ds.label_body };
     ghost SyntaxErr = { ds.syntax_err };
     ghost Unexpanded = { ds.unexpanded };
     ghost Bad = { ds.bad };
@@ -1775,9 +1783,8 @@ fn while_of(n: u64, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(c) => match rest.pop() {
             Some(body) => {
-                // A jump in the condition belongs to this loop in Julia (#962): not yet.
                 if has_jump(&c) {
-                    return Core::Bad;
+                    return Core::HeaderJump(true, Box::new((dsg(n, c), dsg(n, body))));
                 }
                 let cond = dsg(n, c);
                 let block = Core::Scope(Kind::Neutral, Box::new(dsg(n, body)));
@@ -1819,9 +1826,9 @@ fn jump_rest(n: u64, h: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.jump_rest (ds.dsg n) h (reverse rev) }
 {
     if rev.len() == 0 {
-        generic_from(n, Core::Head(h), rev)
+        generic_from(n, Core::Jump(h, true), rev)
     } else if (rev.len() == 1) & same_head(h, Head::Token(TokenKind::KwBreak)) {
-        generic_from(n, Core::Head(h), rev)
+        generic_from(n, Core::Jump(h, true), rev)
     } else {
         Core::Bad
     }
@@ -1953,9 +1960,8 @@ fn for_of(n: u64, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(sps) => match rest.pop() {
             Some(body) => {
-                // A jump in an iterator belongs to this loop in Julia (#962): not yet.
                 if has_jump(&sps) {
-                    return Core::Bad;
+                    return Core::HeaderJump(false, Box::new((dsg(n, sps), dsg(n, body))));
                 }
                 let b = dsg(n, body);
                 fors(n, false, parts(sps), Vec::new(), b)
@@ -7341,6 +7347,48 @@ fn label_args(rev: &[Expr]) -> bool
         None => false,
     }
 }
+/// Syntax that stays quoted (1), an anonymous label (2) or a named label (3).
+fn jump_context(rev: &[Expr]) -> u8
+    ensures { result ≡ ds.jump_context (reverse rev.now) }
+{
+    let Some((m, rest)) = rev.split_last() else { return 0 };
+    let Some((x, bs)) = rest.split_last() else { return 0 };
+    if bs.len() == 0 {
+        if has_jump(x) {
+            if let Some(t) = macro_name_of(m) {
+                if same(&t, b"@label") { return 2; }
+                if same(&t, b"@macroexpand") | same(&t, b"@macroexpand1") | same(&t, b"@eval") { return 1; }
+            }
+        }
+    } else if let Some((b, empty)) = bs.split_last() {
+        if empty.len() == 0 && has_jump(b) {
+            if let Some(t) = macro_name_of(m) {
+                if same(&t, b"@label") { return 3; }
+            }
+        }
+    }
+    0
+}
+
+fn last_body(n: u64, is_named: bool, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.last_body (ds.dsg n) is_named (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(_) = rest.pop() else { return Core::Bad };
+    label_tail(n, is_named, rest)
+}
+
+fn label_tail(n: u64, is_named: bool, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.label_tail (ds.dsg n) is_named (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(x) = rest.pop() else { return Core::Bad };
+    if let Some(y) = rest.pop() {
+        return Core::LabelBody(is_named, Box::new(dsg(n, y)));
+    }
+    Core::LabelBody(is_named, Box::new(dsg(n, x)))
+}
+
 
 /// A macro call (`ds.macrocall_of`, #2076): a docstring that lowering supports is its expression, kept
 /// (a definition) or `nothing` (a name or a signature), its text dropped and its interpolated parts run
@@ -7472,14 +7520,17 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         return try_of(n, rev);
     }
     if same_head(hd, Head::Macrocall) {
-        return macrocall_of(n, hd, rev);
+        return checked_macro(n, hd, rev);
     }
     // A tuple, splatted when an element is (#2084).
     if same_head(hd, Head::Tuple) {
         return tuple_of(n, hd, rev);
     }
-    // A labelled jump, or one with a value (#962, `ds.other_of`).
-    if jump_head(hd) & (rev.len() > 0) {
+    // Keep plain jumps distinct until the scope check (#1057, `ds.other_of`).
+    if jump_head(hd) {
+        if rev.len() == 0 {
+            return Core::Jump(hd, false);
+        }
         return jump_of(n, hd, rev);
     }
     generic_from(n, Core::Head(hd), rev)
@@ -8159,3 +8210,14 @@ mod mangle_tests;
 
 #[cfg(test)]
 mod closures_tests;
+
+/// Keep a labelled jump unopened. For a plain jump, check the body with its own target.
+fn checked_macro(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.checked_macro (ds.dsg n) hd (reverse rev) }
+{
+    if label_args(&rev) { return Core::Unexpanded; }
+    let k = jump_context(&rev);
+    if k == 0 { return macrocall_of(n, hd, rev); }
+    if k == 1 { return Core::Bad; }
+    last_body(n, k == 3, rev)
+}
