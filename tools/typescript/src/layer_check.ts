@@ -17,8 +17,10 @@
  *   `//crates/verne/cli/verne` (not inside `//crates/verne/cli`, the library), is named too, with
  *   `--keep_going`: before, they ran whatever binary was last built (stale R2500 failures, 2026-12-29).
  *   With `--only` leaving `bazel` out, a `bazel build --keep_going` of the binary alone stands in for it;
- *   `--skip bazel` builds nothing. One call holds one of the Bazel gate's slots (`tools/bazel`, at most
- *   two builds on the machine), never two.
+ *   `--skip bazel` builds nothing. The call names tests in place of libraries, since building a library
+ *   proves its tests a second time, and loses no proof by it (#3266, `lib/proved_once.ts`; `--plan` shows
+ *   it). One call holds one of the Bazel gate's slots (`tools/bazel`, at most two builds on the machine),
+ *   never two.
  * - `static`: `presubmit.sh --static`, which also runs `refusals.ts --check`, `builtins_audit.ts --check`
  *   and the proof ledgers, with `proof_ledger.ts --missing --since origin/main`'s warnings counted here.
  *   It runs beside `bazel`: it takes no Bazel slot.
@@ -40,6 +42,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { hasTest, proveOnce } from "../lib/proved_once.ts";
 import { ROOT } from "../lib/toolkit.ts";
 import { filter, strip } from "./quiet.ts";
 
@@ -186,7 +189,18 @@ export async function runAll(chosenSteps: Step[], dir: string, keep: number, run
 
 const lines = (argv: string[]) => (spawnSync(argv[0]!, argv.slice(1), { cwd: ROOT, encoding: "utf8" }).stdout ?? "").split("\n").filter(Boolean);
 
-export async function main(argv: string[], out: (s: string) => void = (s) => process.stdout.write(s)): Promise<number> {
+/** Bazel's answer to a query, which takes no slot; null if it fails. */
+function query(expression: string, output: string): string | null {
+  const r = spawnSync("bazel", ["query", expression, `--output=${output}`], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
+  return r.status === 0 ? r.stdout : null;
+}
+
+/** Whether one of a crate's sources, by label, has a test. */
+const hasTests = (srcs: string[]) => srcs.some((l) => {
+  try { return hasTest(readFileSync(join(ROOT, l.replace(/^\/\//, "").replace(":", "/")), "utf8")); } catch { return hasTest(null); }
+});
+
+export async function main(argv: string[], out: (s: string) => void = (s) => process.stdout.write(s), ask = query): Promise<number> {
   let crates: string[] = [], only: string[] = [], skip: string[] = [], fuzz = 500, keep = 8, plan = false;
   const list = (s: string | undefined) => (s ?? "").split(",").map((x) => x.trim()).filter(Boolean);
   for (let i = 0; i < argv.length; i++) {
@@ -205,7 +219,8 @@ export async function main(argv: string[], out: (s: string) => void = (s) => pro
   if (unknown.length) { process.stderr.write(`layer_check: no crate ${unknown.join(", ")} (crate_dirs.ts --all lists them)\n`); return 2; }
   const memoryCap = spawnSync("sh", ["-c", "command -v systemd-run"]).status === 0;
   const all = steps(crates, dirs, lines(["bun", "tools/typescript/src/difftest.ts", "--crates"]), fuzz, memoryCap);
-  const picked = withBinary(all.filter((s) => chosen(s, only, skip)), skip);
+  const picked = withBinary(all.filter((s) => chosen(s, only, skip)), skip)
+    .map((s) => s.group === "bazel" ? { ...s, argv: proveOnce(s.argv, ask, hasTests) } : s);
   if (plan) {
     out(`${picked.map((s) => `${s.name}${s.after ? ` (after ${s.after})` : ""}: ${s.argv.join(" ")}`).join("\n")}\n`);
     return 0;
