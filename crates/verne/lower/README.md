@@ -965,7 +965,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   call can wait. For example, a method can run past an untaken `@warn` branch. Reaching the
   call still stops it. A missing name or a form that needs expansion to check it stops the
   definition with R102. Quotes are data. The check handles ordinary regex groups, escapes,
-  character classes and quantifiers. It leaves extended mode, counted repetitions and other
+  character classes and short counts on single atoms. It leaves extended mode, counted groups and other
   PCRE features to the compiler (#924). Byte strings use `unescape_string`. Command literals
   check quotes and leave redirects and pipelines to the shell parser. These checks cannot
   predict every expansion error, including errors in interpolated Julia expressions.
