@@ -227,5 +227,6 @@ The four options of #2473:
 | [0005](0005-equivalence.md) | Equivalence of runs: the same interaction under every binding, up to handles | 2 |
 | [0006](0006-halt-or-run.md) | A foreign call halts or runs; the recursion calls the binding in place, the machine through a request record | 1; case 0002 |
 | [0007](0007-pointer-model.md) | A `Ptr` is a store handle, a byte offset and its type, given an address only on an integer cast; a ccall's pointer operand is a buffer in the request | 2; cases 0004, 0005 |
+| [0008](0008-world-age-renaming.md) | World ages are kept up to a strictly increasing renaming: where the version advances and in what order, not by how much | cases 0001, 0005 |
 
 Still to come, each a case here: the I/O treatment, and the form of `Reenter`.
