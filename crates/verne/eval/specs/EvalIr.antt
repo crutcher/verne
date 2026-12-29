@@ -1245,7 +1245,7 @@ deliver (to_place t) v = store t v
 -- The bindings' models `fa` (`Answers S`: the foreign binding's and the environment binding's) and their own
 -- state `S` ride on the drivers alone (case 0003): the drivers' state is the machine and `S`, and a
 -- statement's step sees only the machine; its events are told as it ends (`told_m`, #3370). The collecting
--- roots run with the refusing binding, which writes every event, its counter from 0 (`alone`).
+-- roots run with the refusing binding, which writes every event, its counter from the heap's length (`alone`).
 
 -- An outcome delivered where it goes: a value stored, or an exception thrown.
 abbrev pub replied : Dest → Outcome → MS Machine Control
@@ -1288,18 +1288,53 @@ took q r = zoom machine_process (λ p.
   ((taken (decode (defs_of p)) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) r (heap_of p)).0,
    with_heap (taken (decode (defs_of p)) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) r (heap_of p)).1 p))
 
--- A request answered by the foreign binding's model `fa.0`, from its state, its reply taken (`took`), and the reply's
--- value delivered to `dst`; a refusal halts, naming the entry. The answer is a `State S` action on the pair's
--- second part, and the taking and the delivery actions on its first.
-abbrev pub answered : {S : Type 0} → Answers S → Request → Dest → MS (Machine × S) Control
-answered fa q dst ms =
+-- What a step asks the foreign binding (#2881): a foreign call's request, or a new cell, whose handle the
+-- binding picks (ADR 0010, case 0004). It is what the recursion answers in place and what the machine's
+-- request record holds; it is not `fx.Ask`, which carries what the binding sees (the cell's declaration and
+-- size, not its fields).
+pub data Asked : Type 0 where
+  ask_call : Request → Asked
+  ask_new : pr.Cell → Asked
+
+-- An allocation as the binding sees it: the cell's declaration, and its size, 0 since `types`' layout gives a
+-- mutable declaration none.
+abbrev pub alloc_of : pr.Cell → fx.Alloc
+alloc_of c = record { decl = pr.Cell.decl c; size = 0 }
+
+-- The heap's end: the handle a counting binding grants next, as `grant` checks (#2881).
+abbrev pub heap_end : Machine → ℕ
+heap_end m = length (heap_of (Machine.process m))
+
+-- A new cell's reply taken (#2881): the handle at the heap's end granted, the cell pushed there and a `Ref` to
+-- it delivered to `dst`; any other handle, until handles map to slots, and a call's reply refused (R4831); out
+-- of memory refused for now (R4832; Julia's `OutOfMemoryError` is a follow-up). So eval checks the handle
+-- rather than relies on the binding's laws.
+abbrev pub grant : pr.Cell → Dest → Reply → MS Machine Control
+grant c dst (fx.granted h) m = cond (eqb h (heap_end m))
+  (deliver dst (ref (pr.Cell.decl c) h (pr.Cell.name c)) (with_process (pr.alloc c (Machine.process m)) m))
+  (stop (refused 4831), m)
+grant c dst fx.out_of_memory m = (stop (refused 4832), m)
+grant c dst other m = (stop (refused 4831), m)
+
+-- What a step asked, answered by the foreign binding's model `fa.0` from its state: a call's reply taken
+-- (`took`) and its value delivered to `dst`, a refusal halting, naming the entry; a new cell's reply taken by
+-- `grant`. A heap past 32-bit handles holds no more cells, which isn't supported: then the binding isn't
+-- asked. The answer is a `State S` action on the pair's second part, and the taking and the delivery actions
+-- on its first.
+abbrev pub answered : {S : Type 0} → Answers S → Asked → Dest → MS (Machine × S) Control
+answered fa (ask_new c) dst ms = cond (ltb (heap_end ms.0) (2 ^ 32))
+  ((grant c dst (fa.0 ms.1 (fx.alloc (alloc_of c))).0 ms.0).0,
+   ((grant c dst (fa.0 ms.1 (fx.alloc (alloc_of c))).0 ms.0).1, (fa.0 ms.1 (fx.alloc (alloc_of c))).1))
+  (stop unsupported, ms)
+answered fa (ask_call q) dst ms =
   ((replied dst (took q (fa.0 ms.1 (fx.call q)).0 ms.0).0 (took q (fa.0 ms.1 (fx.call q)).0 ms.0).1).0,
    ((replied dst (took q (fa.0 ms.1 (fx.call q)).0 ms.0).0 (took q (fa.0 ms.1 (fx.call q)).0 ms.0).1).1, (fa.0 ms.1 (fx.call q)).1))
 
--- An action on the drivers' state, run with the refusing binding, its counter from 0 (#2881: the refusing
--- binding allocates by counting, so its state is the next handle): on the machine alone.
+-- An action on the drivers' state, run with the refusing binding, its counter from the heap's length (#2881:
+-- the refusing binding allocates by counting, so its state is the next handle, which `grant` checks is the
+-- heap's end): on the machine alone.
 abbrev pub alone : {X : Type 0} → (Machine × ℕ → X × (Machine × ℕ)) → Machine → X × Machine
-alone k m = ((k (m, 0)).0, (k (m, 0)).1.0)
+alone k m = ((k (m, heap_end m)).0, (k (m, heap_end m)).1.0)
 
 -- ---- A step's events, told to the environment binding as the step ends (#3370)
 
@@ -1758,15 +1793,18 @@ fill_struct_v x vs m =
     | none ↦ (stop unsupported, m)
   ]
 
--- A mutable instance (#740): a new cell at the heap's end holding the fields `fs`, its value a `ref` to
--- it, kept as statement `i`'s; past 32-bit cells, not supported.
-abbrev pub new_cell : ℕ → ℕ × List ℕ → List Value → MS Machine Control
-new_cell i dn fs m =
-  let h = length (heap_of (Machine.process m)) in
-  cond (ltb h (2 ^ 32))
-    (stored i (ref dn.0 h dn.1)
-      (with_process (pr.alloc (record { decl = dn.0; name = dn.1; fields = fs }) (Machine.process m)) m))
-    (stop unsupported, m)
+-- Where control goes after a statement: today's `Control`; into a method's body (its code and first
+-- frame), the value to go to `Dest`; or to the binding, with a request whose reply's value goes to `Dest`
+-- (a foreign call's run, ADR 0010 case 0006).
+pub data SControl : Type 0 where
+  plain : Control → SControl
+  s_call : ℕ → Frame → Dest → SControl
+  s_ask : Asked → Dest → SControl
+
+-- A mutable instance (#740): a new cell holding the fields `fs`, asked of the binding (#2881, ADR 0010 case
+-- 0004), its `ref` statement `i`'s (`grant`).
+abbrev pub new_cell : ℕ → ℕ × List ℕ → List Value → MS Machine SControl
+new_cell i dn fs = pure (s_ask (ask_new (record { decl = dn.0; name = dn.1; fields = fs })) (to_ssa i))
 
 -- Whether `v` is an instance of a type the program declared that `print` would take for Base's `missing`
 -- (#3194): one named `Missing` that Base's source didn't declare. `print` writes `missing` by its type's
@@ -1775,16 +1813,19 @@ abbrev pub own_missing : List pr.Seal → Value → Bool
 own_missing ss (instance k n x) = same n (bytes "Missing") && not (pr.bases_decl ss k)
 own_missing ss other = false
 
+abbrev pub plain_m : MS Machine Control → MS Machine SControl
+plain_m k m = (map_step plain (k m).0, (k m).1)
+
 -- `new(T, args…)`'s value (#740), kept as statement `i`'s: an immutable struct's instance, or a mutable
 -- one's cell, with fewer values than fields the rest unset (#3214), refused where one left unset isn't
 -- boxed (`d.short_new`, R1595). `Base.IncludeInto(m)` of a `baremodule` is refused (`bare_into`, #2355), and an instance of
 -- a program's own type named `Missing` (`own_missing`, R1519, #3194).
-abbrev pub new_m : ℕ → List Value → MS Machine Control
+abbrev pub new_m : ℕ → List Value → MS Machine SControl
 new_m i vs m =
   let defs = defs_of (Machine.process m) in
   elim (d.new_of (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
     | some v ↦ cond (bare_into (Machine.process m) v) (stop (refused 1520), m)
-        (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (stored i v m))
+        (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored i v) m))
     | none ↦ elim (d.new_ref (pr.Defs.store defs) (pr.Defs.decls defs) vs) [
         | some dn ↦ new_cell i dn (d.cell_fields (pr.Defs.decls defs) dn.0 (drop 1 vs)) m
         | none ↦ (stop (cond (d.short_new (pr.Defs.store defs) (pr.Defs.decls defs) vs) (refused 1595) unsupported), m)
@@ -1879,7 +1920,7 @@ local_step bs ci i (leave hs) = leave_m (length hs)
 local_step bs ci i (pop_exception h) = bind (read_m ci h) pop_to
 local_step bs ci i the_exception = the_exception_m i
 local_step bs ci i (declare_type t s) = bind (read_m ci s) (λ v. declare_type_v t v)
-local_step bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (λ vs. new_m i vs)
+local_step bs ci i (new_struct xs) = throw unsupported
 local_step bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_const_v x w)
 local_step bs ci i (declare_global x v) = bind (read_m ci v) (λ w. declare_global_v x w)
 local_step bs ci i (foreign_call f xs) = throw unsupported
@@ -1963,17 +2004,6 @@ abbrev pub s_rhs_with : Option (List Code) → Code → Rhs → MS Machine Calle
 s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
 s_rhs_with bs ci (rhs_atom x) = ready_m (read_m ci x)
 
--- Where control goes after a statement: today's `Control`; into a method's body (its code and first
--- frame), the value to go to `Dest`; or to the binding, with a request whose reply's value goes to `Dest`
--- (a foreign call's run, ADR 0010 case 0006).
-pub data SControl : Type 0 where
-  plain : Control → SControl
-  s_call : ℕ → Frame → Dest → SControl
-  s_ask : Request → Dest → SControl
-
-abbrev pub plain_m : MS Machine Control → MS Machine SControl
-plain_m k m = (map_step plain (k m).0, (k m).1)
-
 abbrev pub on_called : Dest → Called → MS Machine SControl
 on_called dst (ready v) = plain_m (deliver dst v)
 on_called dst (enter k fr) = pure (s_call k fr dst)
@@ -1991,7 +2021,7 @@ run_control fa r bs (s_ask q dst) = answered fa q dst
 -- any other a request to the binding, with its pointers' buffers read from the heap.
 abbrev pub own_or_ask : Dest → Option Outcome → Request → MS Machine SControl
 own_or_ask dst (some o) q = plain_m (replied dst o)
-own_or_ask dst none q = pure (s_ask q dst)
+own_or_ask dst none q = pure (s_ask (ask_call q) dst)
 
 abbrev pub s_foreign : Foreign → Dest → List Value → MS Machine SControl
 s_foreign f dst vs m = own_or_ask dst (ptrs.own_entry (defs_of (Machine.process m)) (heap_of (Machine.process m)) f vs)
@@ -2003,7 +2033,8 @@ abbrev pub s_step_julia : Option (List Code) → Code → ℕ → Stmt → MS Ma
 s_step_julia bs ci i (call xs) = bind (s_call_with bs ci xs) (on_called (to_ssa i))
 s_step_julia bs ci i (assign t x) = bind (s_rhs_with bs ci x) (on_called (to_place t))
 s_step_julia bs ci i (foreign_call f xs) = bind (traverse (read_m ci) xs) (s_foreign f (to_ssa i))
-s_step_julia bs ci i (foreign_global e x) = bind (read_m ci x) (λ v. pure (s_ask (global_request e v) (to_ssa i)))
+s_step_julia bs ci i (foreign_global e x) = bind (read_m ci x) (λ v. pure (s_ask (ask_call (global_request e v)) (to_ssa i)))
+s_step_julia bs ci i (new_struct xs) = bind (traverse (read_m ci) xs) (new_m i)
 s_step_julia bs ci i st = plain_m (local_step bs ci i st)
 
 -- Statement `i` of the evaluator's code. Each is one of Julia's so far.
@@ -2145,11 +2176,11 @@ pub record Suspended : Type 0 where
   pub frame : Frame
   pub dest : Dest
 
--- A request record (ADR 0010, case 0006): a foreign call's request, waiting on top of the stack for the
--- binding, and where its reply's value goes in the activation below. It holds all a server needs, so a
+-- A request record (ADR 0010, case 0006): what a step asked (`Asked`: a foreign call's request or a new cell,
+-- #2881), waiting on top of the stack for the binding, and where its reply's value goes in the activation below. It holds all a server needs, so a
 -- scheduler can serve the records of many threads' states (none is built yet).
 pub record Pending : Type 0 where
-  pub request : Request
+  pub request : Asked
   pub dest : Dest
 
 -- The running activation (its code, its statement, its fuel left, and the machine), the callers waiting for
@@ -2325,9 +2356,9 @@ s_go fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
 abbrev pub s_run_with : {S : Type 0} → Answers S → ℕ → Code → Option (List Code) → State → S → Result × (Machine × S)
 s_run_with fa lim ci bs st s = s_go fa (weight lim st) lim ci bs st s
 
--- The run to its end with the refusing binding.
+-- The run to its end with the refusing binding, its counter from the heap's length.
 abbrev pub s_run : ℕ → Code → Option (List Code) → State → Result × Machine
-s_run lim ci bs st = ((s_run_with refusing lim ci bs st 0).0, (s_run_with refusing lim ci bs st 0).1.0)
+s_run lim ci bs st = ((s_run_with refusing lim ci bs st (heap_end (State.m st))).0, (s_run_with refusing lim ci bs st (heap_end (State.m st))).1.0)
 
 -- ---- A run part-way, its events taken as they happen (#921)
 
@@ -2348,7 +2379,7 @@ s_listen_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 [
 
 -- Up to `n` turns with the refusing binding.
 abbrev pub s_listen : ℕ → ℕ → Code → Option (List Code) → State → Moved
-s_listen n lim ci bs st = (s_listen_with refusing n lim ci bs st 0).0
+s_listen n lim ci bs st = (s_listen_with refusing n lim ci bs st (heap_end (State.m st))).0
 
 -- ---- Through a binding (#921)
 
@@ -2500,7 +2531,7 @@ s_trace_with fa lim ci bs st s = s_go_trace fa (weight lim st) lim ci bs st s
 
 -- The trace where the run stops with the refusing binding (`s_run`).
 abbrev pub s_trace : ℕ → Code → Option (List Code) → State → List TraceEntry
-s_trace lim ci bs st = s_trace_with refusing lim ci bs st 0
+s_trace lim ci bs st = s_trace_with refusing lim ci bs st (heap_end (State.m st))
 
 -- The trace where `s_listen_with` stops the run (none of it is read while the run goes on).
 abbrev pub s_listen_trace_with : {S : Type 0} → Answers S → ℕ → ℕ → Code → Option (List Code) → State → S → List TraceEntry
@@ -2512,7 +2543,7 @@ s_listen_trace_with fa (suc n) lim ci bs st s = elim (turn fa lim ci bs st s).0 
 
 -- The trace where `s_listen` stops the run, with the refusing binding.
 abbrev pub s_listen_trace : ℕ → ℕ → Code → Option (List Code) → State → List TraceEntry
-s_listen_trace n lim ci bs st = s_listen_trace_with refusing n lim ci bs st 0
+s_listen_trace n lim ci bs st = s_listen_trace_with refusing n lim ci bs st (heap_end (State.m st))
 
 -- A trace, kept only where a move's result says the run stopped: the drivers' clauses on the state they
 -- leave (none says anything while the run goes on).
