@@ -24,7 +24,10 @@
 # A smoke pass is never a pass for the hook.
 
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/presubmit.sh)
+echo "presubmit.sh: checking $root" >&2
+cd "$root"
 # Scratch files go under $TMPDIR when it is set, as mktemp's do (/tmp ran out of inodes, B57).
 TMP="${TMPDIR:-/tmp}"
 
@@ -207,6 +210,8 @@ tools/shell/handoff_test.sh > $TMP/handoff_test.$$ 2>&1 || { cat $TMP/handoff_te
 rm -f $TMP/handoff_test.$$
 tools/shell/guard_restore_test.sh > $TMP/guard_restore_test.$$ 2>&1 || { cat $TMP/guard_restore_test.$$; rm -f $TMP/guard_restore_test.$$; fail "tools/shell/guard_restore_test.sh fails"; }
 rm -f $TMP/guard_restore_test.$$
+tools/shell/caller_root_test.sh > $TMP/caller_root_test.$$ 2>&1 || { cat $TMP/caller_root_test.$$; rm -f $TMP/caller_root_test.$$; fail "tools/shell/caller_root_test.sh fails"; }
+rm -f $TMP/caller_root_test.$$
 # A crate's one record (NAME.txt) or its records one per file (NAME/, #1710).
 for known in tests/mutants/*.txt tests/mutants/*/; do
   [ -e "$known" ] || continue
