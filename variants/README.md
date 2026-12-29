@@ -28,6 +28,9 @@ Add a case there first, then its write-up here.
 | [0009](0009-bottom-bound-specificity.md) | Two types can each be more specific than the other, through a variable bounded by `Union{}` | #2393 |
 | [0010](0010-unpacking-value.md) | An assignment that unpacks into its own right-hand side has the wrong value | #3035 |
 | [0011](0011-static-parameter-order.md) | Whether a static parameter has a value can depend on how the `where` is written | #3053 |
+| [0012](0012-default-argument.md) | A positional default changes an argument already given | #3034 |
+| [0013](0013-string-search.md) | A string search matches only part of a character | #2854 |
+| [0014](0014-blank-indentation.md) | Blank lines change the indentation of a triple-quoted string | #3040 |
 
 ## Fixes in the fork's Julia
 

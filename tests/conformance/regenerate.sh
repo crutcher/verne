@@ -115,39 +115,42 @@ write() {
   fi
 }
 
-# `written TARGET COMMAND...`: COMMAND's output, written as TARGET's expectation once COMMAND has
-# succeeded. What a failed run printed is never recorded.
-written() {
-  local target=$1
-  shift
-  "$@" > "$work/written"
-  write "$target" < "$work/written"
-}
-
 # The reduction proviso (docs/design/fidelity.md): under `-O1`, float reductions add in source order only
 # while the system image compiles none of them. Every expectation below rests on it.
 proviso=$("${julia[@]}" ../../tools/julia/reduction_proviso.jl) || { echo "$proviso" >&2; echo "error: the reduction proviso fails" >&2; exit 1; }
 
-for source in lex/*.jl; do
-  written "${source%.jl}.tokens" jl split tools/tokens.jl "$source"
-done
+# These tools read data. Run each once, outside jl (its key covers only the last source).
+# Check success explicitly since drift.sh runs a copy without errexit.
+batch() {
+  local tool=$1 source target i=1
+  shift
+  [ "$#" -gt 0 ] || return 0
+  "${julia[@]}" "tools/$tool.jl" --batch "$work/$tool" "$@" || return
+  for source in "$@"; do
+    target=${source%.jl}.$tool
+    if [[ $source == fixed/* ]]; then
+      # Hand-written answers for Julia bugs (ADR 0001). Only report agreement.
+      if cmp -s "$work/$tool/$i" "$target"; then
+        echo "note: Julia $reference now agrees on $source: close its ADR 0001 case" >&2
+      fi
+    else
+      write "$target" < "$work/$tool/$i"
+    fi
+    ((i += 1))
+  done
+}
 
-# The expected tokens in fixed/ are written by hand: Julia gets them wrong (ADR 0001). Once Julia gives
-# them too, the bug is fixed upstream, and its case can be closed.
-for source in fixed/*.jl; do
-  if jl split tools/tokens.jl "$source" | cmp -s - "${source%.jl}.tokens"; then
-    echo "note: Julia $reference now agrees on $source: close its ADR 0001 case" >&2
-  fi
-done
+batch tokens lex/*.jl fixed/*.jl
 
-# A parse test is a source and its `.tree` (#755, parser/check/README.md). The lossless `.green` is
-# optional: rewritten where a test has one, and never added, so a test written as a pair stays one.
-find parse -name '*.jl' | LC_ALL=C sort | while read -r source; do
-  written "${source%.jl}.tree" jl split tools/tree.jl "$source"
-  if [ -f "${source%.jl}.green" ]; then
-    written "${source%.jl}.green" jl split tools/green.jl "$source"
-  fi
+# Each parse test has a tree. Only rewrite greens that already exist (#755).
+find parse -name '*.jl' -print0 | LC_ALL=C sort -z > "$work/parse"
+mapfile -d '' -t trees < "$work/parse"
+greens=()
+for source in "${trees[@]}"; do
+  if [ -f "${source%.jl}.green" ]; then greens+=("$source"); fi
 done
+batch tree "${trees[@]}"
+batch green "${greens[@]}"
 
 # How each program is compared (#1535; docs/design/fidelity.md, "Comparing output"): its `# compare:`
 # header, or its folder's default in compare_defaults.txt, names its modes, and

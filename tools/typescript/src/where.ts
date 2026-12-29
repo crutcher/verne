@@ -55,7 +55,7 @@ export function mentions(line: string, name: string): boolean {
   return false;
 }
 
-/** Every line of `crates/`' `.antt` and `.rt` files that has `text`, as `[file, line, text]`. */
+/** Every line of `crates/`' `.antt` and `.rt` files that has `text`, as `[file, line, text]`, by file and line: grep goes in the disk's order. */
 function search(w: World, text: string): [string, number, string][] {
   const r = spawnSync("grep", ["-rnF", "--include=*.antt", "--include=*.rt", "-e", text, "crates"], {
     cwd: w.root,
@@ -67,7 +67,7 @@ function search(w: World, text: string): [string, number, string][] {
     const m = /^([^:]+):(\d+):(.*)$/.exec(l);
     if (m) out.push([m[1] ?? "", Number(m[2]), m[3] ?? ""]);
   }
-  return out;
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1]));
 }
 
 /** The goal-name prefix Rattle gives fn `n` (`m-f`, `impl-T-f`, `m-impl-T-f`), from its file's place under `src/`. */

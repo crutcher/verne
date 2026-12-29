@@ -114,6 +114,29 @@ export function cases(): Case[] {
         "tests/conformance/run/method_static_kind_bound.jl",
       ],
     },
+    {
+      n: "0012",
+      file: "0012-default-argument.md",
+      issue: 3034,
+      what: "A positional default changes an argument already given",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
+    },
+    {
+      n: "0013",
+      file: "0013-string-search.md",
+      issue: 2854,
+      what: "A string search matches only part of a character",
+      places: [
+        "tests/conformance/run/known_differences.txt", "crates/verne/eval/specs/Text.antt", "tools/julia/difftest/eval.jl",
+      ],
+    },
+    {
+      n: "0014",
+      file: "0014-blank-indentation.md",
+      issue: 3040,
+      what: "Blank lines change the indentation of a triple-quoted string",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/syntax/specs/Parse.antt"],
+    },
   ];
 }
 
