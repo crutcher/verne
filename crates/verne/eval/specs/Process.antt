@@ -941,11 +941,19 @@ cur_set_publics ps p = elim (user_at (Process.current p) (Store.modules (Process
   | none ↦ set_space (record { publics = ps; users = Space.users (Store.space (Process.store p)) }) p
 ]
 
--- `export ns` (`x`) or `public ns` run in the current module (#2354): the error, if any, and the process
--- with the names declared up to it.
-abbrev pub declare_public : Bool → List (List ℕ) → Process → Option Exception × Process
-declare_public x ns p = let r = declare_all (cur_name p) ns x (module_publics (Process.current p) p) in
+-- `export ns` (`x`) or `public ns`, the names alone: the error, if any, and the process with the names
+-- declared up to it.
+abbrev pub declare_names : Bool → List (List ℕ) → Process → Option Exception × Process
+declare_names x ns p = let r = declare_all (cur_name p) ns x (module_publics (Process.current p) p) in
   (r.0, cur_set_publics r.1 p)
+
+-- `export ns` (`x`) or `public ns` run in the current module (#2354): the error, if any, and the process
+-- with the names declared up to it. An `export` that declares a name advances the version once (#2876):
+-- 1.14 keeps the exported flag in the binding's partition, and `jl_module_public` installs every name it
+-- changes at one new world; `public` is kept on the binding, in no world, and advances nothing.
+abbrev pub declare_public : Bool → List (List ℕ) → Process → Option Exception × Process
+declare_public x ns p = let r = declare_names x ns p in
+  (r.0, bump (x && ltb (length (module_publics (Process.current p) p)) (length (module_publics (Process.current p) r.1))) r.1)
 
 -- ---- `using` (#2354, layer 2)
 
@@ -969,15 +977,21 @@ cur_unbare p = elim (user_at (Process.current p) (Store.modules (Process.store p
   | none ↦ p
 ]
 
+-- Whether the current module is a `baremodule`, which sees Core's exports and not Base's.
+abbrev pub cur_bare : Process → Bool
+cur_bare p = elim (user_at (Process.current p) (Store.modules (Process.store p))) [ | some m ↦ UserModule.bare m | none ↦ false ]
+
 -- `using` of module `k` in the current module `c` (1.14's `jl_module_using`): nothing for the module itself,
 -- Main or Core, which it sees already or can't use (`Modules.use_module` refuses Main); Base makes a
--- `baremodule` see its exports, as a `module` does; a user module takes `c` among its users, once.
-abbrev pub add_using : ℕ → Process → Process
-add_using k p = cond (eqb k (Process.current p) || eqb k 0 || eqb k 2) p
-  (cond (eqb k 1) (cur_unbare p)
+-- `baremodule` see its exports, as a `module` does; a user module takes `c` among its users, once. A new
+-- entry advances the version if `v` (#2876): 1.14 installs it at a new world; `Modules.use_module` passes
+-- false when the statement's binding has advanced it already, so the statement takes one world.
+abbrev pub add_using : Bool → ℕ → Process → Process
+add_using v k p = cond (eqb k (Process.current p) || eqb k 0 || eqb k 2) p
+  (cond (eqb k 1) (bump (v && cur_bare p) (cur_unbare p))
     (elim (user_at k (Store.modules (Process.store p))) [
       | some m ↦ cond (has_index (Process.current p) (Space.users (UserModule.space m))) p
-          (set_modules (set (Store.modules (Process.store p)) (k - 3) (add_user (Process.current p) m)) p)
+          (bump v (set_modules (set (Store.modules (Process.store p)) (k - 3) (add_user (Process.current p) m)) p))
       | none ↦ p
     ]))
 
@@ -1070,6 +1084,27 @@ unbound (some k) = false
 abbrev pub cur_define_const : List ℕ → Value → Process → Process
 cur_define_const n v p = module_define_const (Process.current p) n v p
 
+-- `global n`, then `n` bound as a constant to `v`, in the current module (#2876), as 1.14 lowers a
+-- type's declaration (`Core.declare_global(M, :n, false)`, then `declare_const`): a new name is declared
+-- first, at a version of its own, and then made the constant at the next.
+abbrev pub cur_declare_const : List ℕ → Value → Process → Process
+cur_declare_const n v p = cur_define_const n v (module_declare (Process.current p) n false p)
+
+-- `n` bound to the constant `v` from version 0 on, at the list's end, if the list doesn't bind it (#2876).
+abbrev pub put_initial : List ℕ → Value → List Global → List Global
+put_initial n v gs = elim (find n gs) [ | none ↦ gs ++ (global_of n (constant v) ∷ []) | some k ↦ gs ]
+
+-- `n` bound to the constant `v` from version 0 on in module `k`, as 1.14's `jl_set_initial_const` binds a
+-- new module's standard names (#2876): Base's own for 1, a user module's for its index, Main's for any
+-- other. No version advances; a name bound already is left as it is.
+abbrev pub module_put_initial : ℕ → List ℕ → Value → Process → Process
+module_put_initial k n v p = cond (eqb k 1)
+  (set_base_globals (put_initial n v (Store.base_globals (Process.store p))) p)
+  (elim (user_at k (Store.modules (Process.store p))) [
+    | some m ↦ set_modules (set (Store.modules (Process.store p)) (k - 3) (with_user_globals (put_initial n v (UserModule.globals m)) m)) p
+    | none ↦ set_globals (put_initial n v (Store.globals (Process.store p))) p
+  ])
+
 -- `n`'s binding made `k` in the user module at place `j` (`set_kind`), or nothing for a place with none.
 abbrev pub user_set_kind : ℕ → ℕ → List ℕ → BindingKind → List UserModule → List UserModule
 user_set_kind w j n k ms = elim (get_elem? ms j) [
@@ -1099,10 +1134,6 @@ cur_qual p = cond (eqb (Process.current p) 1) (bytes "Base.") (elim (user_at (Pr
   | some m ↦ UserModule.shown m ++ (46 ∷ [])
   | none ↦ []
 ])
-
--- Whether the current module is a `baremodule`, which sees Core's exports and not Base's.
-abbrev pub cur_bare : Process → Bool
-cur_bare p = elim (user_at (Process.current p) (Store.modules (Process.store p))) [ | some m ↦ UserModule.bare m | none ↦ false ]
 
 -- Why `n` can't be declared constant in the current module (`const_error`): in Base (#2065) or a user
 -- module, the error names it (`cannot declare Main.M.x constant; …`).
