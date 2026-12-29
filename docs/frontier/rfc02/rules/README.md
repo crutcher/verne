@@ -1,5 +1,8 @@
 # Put the Julia rulebook to both descriptions
 
+[The third round](third/README.md) checks all thirty programs from source and
+tests a seeded draw from two proposed sets of additions.
+
 See also [the second round](source/README.md) for the expanded source
 definition, new proofs, differences and a short repeat command.
 

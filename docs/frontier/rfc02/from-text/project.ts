@@ -14,20 +14,20 @@ const lower = join(root, "crates/verne/lower");
 const prefix = "Rattle.lower.specs.";
 export const open = "unfolding "+prefix+"Open.FRONT";
 
-export function prepare(prompts=false, rules=false, compact=false, views=false) {
+export function prepare(prompts=false, rules=false, compact=false, views=false, extra:string[]=[]) {
   const dir = mkdtempSync(join(process.env.EVAL_WORK ?? tmpdir(), "from-text-"));
   const build = Bun.spawnSync(["nice","-n","19","bazel","build","--jobs=1","//crates/verne/lower:lower.dev"],
     {cwd:root, stdout:"pipe", stderr:"inherit"});
   if (build.stdout.length) process.stderr.write(build.stdout);
   if (build.exitCode!==0) throw Error("Could not build the lowerer's dependencies");
   const seed = Bun.spawnSync(["nice","-n","19", ...flags, join(here,"library.jl"), resolve(here,"../definition/tools/export.jl"),
-    join(dir,"Library.antt"), ...(rules?["rules"]:[]), ...(prompts?["prompts"]:[]), ...(compact?["compact"]:[]), ...(views?["views"]:[])], {cwd:dir, stdout:"pipe",stderr:"inherit"});
+    join(dir,"Library.antt"), ...(rules?["rules"]:[]), ...(prompts?["prompts"]:[]), ...(compact?["compact"]:[]), ...(views?["views"]:[]), ...extra], {cwd:dir, stdout:"pipe",stderr:"inherit"});
   writeFileSync(join(dir,"export.log"),seed.stdout);
   if (seed.exitCode!==0) throw Error("Could not export the library");
   return dir;
 }
 
-export function check(dir:string, extra:Record<string,string>={}, gcd=false, threads=2) {
+export function check(dir:string, extra:Record<string,string>={}, gcd=false, threads=2, arithmetic=true) {
   const files = realpathSync(dev+".runfiles"), output = join(dir,"lower.contracts");
   // As in the meaning experiment, read the paths that Bazel gave its .dev target.
   const args = ["nice","-n","19",join(files,"rattle+/rattle"),"contracts","--threads",String(threads),
@@ -57,7 +57,7 @@ export function check(dir:string, extra:Record<string,string>={}, gcd=false, thr
     put(f==="Lib.antt"?"Julia":"Julia/"+f.slice(0,-5),read(join(definition,f)));
   put("Library",read(join(dir,"Library.antt")));
   put("Claim",read(resolve(here,"../evaluator/theorem/Claim.antt")));
-  for (const name of ["Open","Captures","Handlers","Forms","Translate","Front","Stage","Three"]) put(name,read(join(here,"src",name+".antt")));
+  for (const name of ["Open","Captures","Handlers","Forms","Translate","Front","Stage",...(arithmetic?["Three"]:[])]) put(name,read(join(here,"src",name+".antt")));
   if (gcd) {
     // Gcds and what it imports, however unknown-inputs arranges its modules
     const deps:string[] = [];

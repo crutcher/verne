@@ -14,7 +14,7 @@ function exportOne(r:Row) {
   if (/^CANT /m.test(l.err) || l.code!==0) return;
   writeFileSync(wrapper, read(join(root,"yardstick/wrapped.jl"))
     .replace("@DOCS@","false").replace("@PATH@",JSON.stringify(path)));
-  run(dir,"export",[...j,join(root,"definition/tools/script.jl"),"--batch",wrapper,src]);
+  run(dir,"export",[...j,join(root,"definition/tools/script.jl"),"--batch",wrapper,src],Number(process.env.EXPORT_SECONDS ?? 120));
 }
 const list = await rows();
 const [lane,total] = (process.argv[3] || "0/1").split("/").map(Number);
