@@ -55,7 +55,7 @@ export function stage() {
     mount("Rattle")
     const src = mounts.Rattle + "/src/"
     const crates = ["rattle/facts","rattle/show","math/nat","math/bigint","math/bigfloat","util/numtext","util/utf8","util/unicode","util/normalize",
-        ...["semantics","base","lexer","syntax","ast","types","ir","dispatch","xir","eval","lower","platform"].map(x => "verne/" + x)]
+        ...["semantics","base","lexer","syntax","ast","types","ir","dispatch","xir","eval","lower","platform","cli"].map(x => "verne/" + x)]
     mods(src + "Lib", ["core","std", ...crates.map(x => x.split("/")[1])])
     for (const [name, children] of [["core",["Numbers","Lemmas","Sequences","Unsafe"]], ["std",["System"]]] as const) {
         mods(src + name, ["specs"])
@@ -73,6 +73,7 @@ export function stage() {
         types: {...types.types, build_ids: "*", gsearch: "Trial",
             genv: "Opened", gspecific: "Side PSide PList Shape TupView", named: "Named",
             gstore: "GArg GNode Check Rewrite", templates: "Instance", structs: "Var", gsets: "Put Verdict", gunion: "Up Key", gsettle: "Settle"},
+        cli: {prelude_pins:"*", session:"Effect"},
         lower: {prelude_text:"*"}, eval: {...types.eval, sys_names:"*", prelude_methods:"*", base_names: "*"},
     }
     for (const path of crates) {

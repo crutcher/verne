@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Leave the staged project and any program logs in a fresh directory.
 set -euo pipefail
+# Large parsed fixtures need more native stack during normalization.
+ulimit -S -s 524288
 here=$(cd "$(dirname "$0")" && pwd)
 flags=()
 programs=false
+sample=false
 for arg in "$@"; do
     case "$arg" in
         --no-cache) flags+=(--no-cache) ;;
         --programs) programs=true ;;
-        *) echo "usage: run.sh [--no-cache] [--programs]" >&2; exit 2 ;;
+        --sample) sample=true ;;
+        *) echo "usage: run.sh [--no-cache] [--programs] [--sample]" >&2; exit 2 ;;
     esac
 done
 export GIT_NO_LAZY_FETCH=1
@@ -38,7 +42,8 @@ if "$programs"; then
     bash "$here/examples/programs.sh"
 fi
 cd "$(git -C "$here" rev-parse --show-toplevel)"
-git archive "$rev" crates/{rattle/{facts,show},math/{nat,bigint,bigfloat},util/{numtext,utf8,unicode,normalize},verne/{semantics,base,lexer,syntax,ast,types,ir,dispatch,xir,eval,lower,platform}} |
+if "$sample"; then bash "$here/census/run.sh" "$EVAL_WORK/census"; fi
+git archive "$rev" crates/{rattle/{facts,show},math/{nat,bigint,bigfloat},util/{numtext,utf8,unicode,normalize},verne/{semantics,base,lexer,syntax,ast,types,ir,dispatch,xir,eval,lower,platform,cli}} |
     tar -x -C "$EVAL_WORK"
 cd "$EVAL_WORK"
 # These three proofs postdate the archive. They use its evaluator unchanged.
@@ -55,6 +60,7 @@ for file in "$here"/{walk,joining,calls,control,placement,methods,files,examples
     cp "$file" "$project/src/"
     echo "pub mod $name" >> "$project/src/Lib.antt"
 done
+if "$sample"; then bun "$here/census/draw.ts" "$EVAL_WORK/census" "$project"; fi
 cd "$project"
 # Computing Base from its text exceeds the default step budget.
 "$checker" check -j 1 --process-memory 9GiB --step-limit 180000000 "${flags[@]}" src

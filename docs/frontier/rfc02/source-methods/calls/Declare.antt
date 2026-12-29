@@ -1,63 +1,128 @@
--- A global declaration reaches the same evaluator operation with and
--- without a method table. Keep its process change and either outcome.
+-- Core instructions share the evaluator’s choice between a type operation,
+-- a declaration, a keyword call, a splat and ordinary dispatch.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
 from native.List use length
-from std.List use List, ◌∷◌, ◌++◌
-from std.Bool use true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, cond
 from std.Option use some
 from std.Path use refl, sym, ◌≡◌, ◌∙◌
 from text.TextBytes use bytes
-from Rattle.base.specs use Value
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, unsupported
 from Rattle.eval.specs.Code use Code
 from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, stmt_at, read_m, quiet_m,
-  s_call_with, ready_m, declare_global_m
+  s_call_with, s_splat_m, s_splat_then, splats, ready_m, kwcall_m, s_kw, kw_values, has_bodies, apply_type_m, where_m, decl_op_m, is_apply_type, is_where_op, is_declare_op
 from Rattle.eval.specs.Lemmas.Fuel use Bodies
-from Rattle.eval.specs.Monad use traverse
+from Rattle.eval.specs.Monad use traverse, throw, MS
 from Rattle.facts.specs.Lemmas.State use done
 from Rattle.ir.specs.Linear use Linear, Item, item, LOperand, l_global, l_call, l_temp,
-  tables, renumber, ordered, operands
+  tables, renumber, ordered, operands, operand
 from Rattle.ir.specs.Lemmas.Renumber use count, stmts-at
 from Rattle.ir.specs use Operand, global, call, core
 from Rattle.xir.specs use embed, julia
 from Rattle.xir.specs.Lemmas.Embed use stmt_at-embed
 use Rattle.lower.specs.Reval as rv
 from sample.Context use Agree, AllStable, reads-all
-from sample.Dispatch use Local
+from sample.Dispatch use Local, local-builtin, local-kw, local-splat
 from sample.Call use Pick, perform
-from sample.Deliver use simulate-pick, quiet-reads
+from sample.Deliver use simulate-pick, quiet-reads, quiet-read
 from sample.Splice use Sim, fit
 use sample.Named as by
 
-abbrev pub declare : List Value → Pick
-declare vs = ready_m (declare_global_m vs)
+-- Without a body table the evaluator reads the named tuple and
+-- callee separately. It refuses short operand lists before any read.
+abbrev direct : List Value → MS Machine Value
+direct (v ∷ f ∷ vs) = kw_values (v ∷ f ∷ vs)
+direct vs = throw unsupported
 
-local-declare : (vs : List Value) → Local (declare vs)
-local-declare vs m = grind
+direct-local : (vs : List Value) → Local (ready_m (direct vs))
+direct-local (v ∷ f ∷ vs) m = refl
+direct-local vs m = refl
 
-reads-declare : (bs : Bodies) (ci : Code) (xs : List Operand) (vs : List Value) (u : Machine) →
+-- The iterator operand must be read. The evaluator flattens the
+-- supplied arguments itself and uses the value in the second slot.
+abbrev splat : Bodies → List Value → Pick
+splat bs (it ∷ f ∷ cs) = s_splat_then bs f (splats cs)
+splat bs xs = throw unsupported
+
+splat-local : (bs : Bodies) (vs : List Value) → Local (splat bs vs)
+splat-local bs (it ∷ f ∷ cs) m = local-splat bs f (splats cs) m
+splat-local bs vs m = refl
+
+-- Both operations read their first two operands separately and
+-- traverse the rest only after those two have succeeded.
+direct-reads : (bs : Bodies) (lin : Linear) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine) →
+  AllStable lin ops vs i m →
+  let ci = embed (renumber lin) in
+  let args = operands (tables lin).0 ops in
+  let u = quiet_m m in
+  (kwcall_m ci args u ≡ direct vs u) × (s_splat_m bs ci args u ≡ splat bs vs u)
+direct-reads bs lin [] [] i m st = (refl, refl)
+direct-reads bs lin (x ∷ []) (v ∷ []) i m st = (refl, refl)
+direct-reads bs lin (x ∷ y ∷ os) (v ∷ f ∷ vs) i m st =
+  let ci = embed (renumber lin) in
+  let args = operands (tables lin).0 os in
+  let nt = quiet-read ci (operand (tables lin).0 x) m ∙ st.0 m (λ t lt. refl) in
+  let callee = quiet-read ci (operand (tables lin).0 y) m ∙ st.1.0 m (λ t lt. refl) in
+  let rest : traverse (read_m ci) args (quiet_m m) ≡ (done vs, quiet_m m) =
+    quiet-reads ci args m ∙ rw (reads-all lin os vs i m st.1.1) refl in
+  (grind (nt, callee, rest), grind (nt, callee, rest))
+direct-reads bs lin (x ∷ []) (v ∷ f ∷ vs) i m st = absurd st.1
+direct-reads bs lin (x ∷ y ∷ os) (v ∷ []) i m st = absurd st.1
+direct-reads bs lin xs vs i m st = absurd st
+
+abbrev ordinary : Bodies → List ℕ → List Value → Pick
+ordinary bs n vs =
+  let x = global core n in
+  cond (is_apply_type x) (ready_m (apply_type_m vs))
+    (cond (is_where_op x) (ready_m (where_m n vs))
+      (cond (is_declare_op x) (ready_m (decl_op_m n vs)) (by.named bs n vs)))
+
+abbrev pub primitive-call : Bodies → List ℕ → List Value → Pick
+primitive-call bs n vs = cond (same n (bytes "kwcall"))
+  (cond (has_bodies bs) (s_kw bs vs) (ready_m (direct vs)))
+  (cond (same n (bytes "_apply_iterate")) (splat bs vs) (ordinary bs n vs))
+
+either : (b : Bool) (p q : Pick) → Local p → Local q → Local (cond b p q)
+either true p q left right = left
+either false p q left right = right
+
+local-core : (bs : Bodies) (n : List ℕ) (vs : List Value) → Local (primitive-call bs n vs)
+local-core bs n vs =
+  let p = cond (has_bodies bs) (s_kw bs vs) (ready_m (direct vs)) in
+  let q = cond (same n (bytes "_apply_iterate")) (splat bs vs) (ordinary bs n vs) in
+  either (same n (bytes "kwcall")) p q
+    (either (has_bodies bs) (s_kw bs vs) (ready_m (direct vs)) (local-kw bs vs) (direct-local vs))
+    (either (same n (bytes "_apply_iterate")) (splat bs vs) (ordinary bs n vs)
+      (splat-local bs vs) (λ m. grind (local-builtin bs n vs m)))
+
+reads-core : (bs : Bodies) (ci : Code) (n : List ℕ) (xs : List Operand) (vs : List Value) (u : Machine) →
   traverse (read_m ci) xs u ≡ (done vs, u) →
-  s_call_with bs ci (global core (bytes "declare_global") ∷ xs) u ≡ declare vs u
-reads-declare bs ci xs vs u args = grind (args)
+  (kwcall_m ci xs u ≡ direct vs u) × (s_splat_m bs ci xs u ≡ splat bs vs u) →
+  s_call_with bs ci (global core n ∷ xs) u ≡ primitive-call bs n vs u
+reads-core bs ci n xs vs u args pair = grind (args, pair.0, pair.1)
 
-pub declare-step : {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (lin : Linear)
-    (xs ys : List Item) (k : ℕ) (ops : List LOperand) (vs : List Value)
+pub core-step : {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (lin : Linear)
+    (xs ys : List Item) (k : ℕ) (n : List ℕ) (ops : List LOperand) (vs : List Value)
     (m : Machine) (u : rv.RState) (s : S) →
-  Linear.items lin ≡ xs ++ (item k (l_call (l_global core (bytes "declare_global") ∷ ops)) ∷ ys) →
-  ordered lin ≡ true → AllStable lin ops vs (count xs + 1 - 1) m → Agree m u →
+  Linear.items lin ≡ xs ++ (item k (l_call (l_global core n ∷ ops)) ∷ ys) →
+  ordered lin ≡ true →
+  AllStable lin ops vs (count xs + 1 - 1) m → Agree m u →
   count xs < length (Frame.values (Machine.frame m)) →
-  let a = by.apply fa bs d f (declare vs) u s in
+  let a = by.apply fa bs d f (primitive-call bs n vs) u s in
   Sim fa bs d f lin (count xs + 1) (count xs + 2) (l_temp k) m s a.0 a.1 a.2
-declare-step fa bs d f lin xs ys k ops vs m u s is h stable agree room =
+core-step fa bs d f lin xs ys k n ops vs m u s is h stable agree room =
   let ci = embed (renumber lin) in
   let os = operands (tables lin).0 ops in
-  let cs = l_call (l_global core (bytes "declare_global") ∷ ops) in
-  let args = global core (bytes "declare_global") ∷ os in
+  let cs = l_call (l_global core n ∷ ops) in
+  let args = global core n ∷ os in
   let st = julia (call args) in
   let found : stmt_at ci (count xs + 1) ≡ some st =
     grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys k cs) in
   let vals = reads-all lin ops vs (count xs + 1 - 1) m stable in
-  let reads = reads-declare bs ci os vs (quiet_m m) (quiet-reads ci os m ∙ rw vals refl) in
-  let r = perform fa bs d f (declare vs) (rv.RState.at u) (rv.RState.process u) s in
+  let reads = reads-core bs ci n os vs (quiet_m m) (quiet-reads ci os m ∙ rw vals refl)
+    (direct-reads bs lin ops vs (count xs + 1 - 1) m stable) in
+  let r = perform fa bs d f (primitive-call bs n vs) (rv.RState.at u) (rv.RState.process u) s in
   fit fa bs d f lin xs ys k cs st m u s r is h agree room found refl
-    (λ o. simulate-pick fa bs d f f omega ci (count xs + 1) args (declare vs) m u s o
-      (sym agree.3) (sym agree.0) (local-declare vs) reads)
+    (λ o. simulate-pick fa bs d f f omega ci (count xs + 1) args (primitive-call bs n vs) m u s o
+      (sym agree.3) (sym agree.0) (local-core bs n vs) reads)

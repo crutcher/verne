@@ -1,0 +1,225 @@
+-- Count closure bodies from the source tree at an arbitrary archive
+-- offset. The type pass, local slots and directives consume no entries.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, ◌∙◌, ap, refl
+from native.List use length
+from native.Bool use eqb
+from Rattle.ir.specs use main
+from Rattle.ir.specs.Linear use LOperand, l_atom, l_global, l_slot
+from Rattle.syntax.types use Block, Call, Tuple, Ref
+from Rattle.lexer.specs.Lex use same
+from Rattle.lower.specs.Scopes use Res, r_head, r_closure, r_more, r_method,
+  r_app, block, set_slot, set_global, r_seq, r_ssa_let, r_ssa_ref, r_const, slot, r_types, global,
+  r_lit, r_quoted, has
+from Rattle.lower.specs.Desugar use PType, const_ssa
+from Rattle.lower.specs.Lower use Build, Ctx, Def, rspine, va_ok, strip, cmp, hoist, declared,
+  seq_node, app_node, sat_add, method_def, newvars, with_ssa, const_node, ssa_op,
+  defs_at, empty_at, hoist_types, fuel, nothing_op, emit, call_read, values, classify, has_kw, has_assign,
+  env_names, indices, at_index
+from sample.Evaluate use Names
+from sample.OperandsPlaced use Each
+from sample.Check use Check, Holds
+from sample.Placement use pair
+from sample.Directives use directive, empty-at
+from sample.LocalList use entry, inside, sequence, group, inventory, positions
+from sample.LocalShape use shell, every, application, ordinary, literals
+from sample.Signatures use sig, read, Env
+from sample.Ledger use Good, present
+from sample.Harvest use Inner, Adds, Ready, then, none-added, harvest
+from sample.LocalTypes use keep
+
+abbrev pub Arguments : (Res → Type 0) → List Res → Type 0
+Arguments test xs = (has_kw (classify xs) ≡ false) × Each test (positions xs)
+
+abbrev pub App : Names → (Res → Type 0) → Res × List Res → Type 0
+App ks test (r_head Block, xs) = Each test xs
+App ks test (r_head Tuple, xs) = (has_assign xs ≡ false) × Each test xs
+App ks test (r_head Call, global f ∷ xs) = Arguments test xs
+App ks test (r_head Call, slot k ∷ xs) = Arguments test xs
+App ks test (r_head Call, r_ssa_ref k ∷ xs) = (has ks k ≡ true) × Arguments test xs
+App ks test (r_head Ref, x ∷ is) = test x × (literals is ≡ true)
+App ks test p = directive p ≡ true
+
+-- An expression in callee position is bound before the call. Record
+-- only names here, so the test needs no operand or compilation state.
+abbrev pub At : Names → ℕ → Res → Type 0
+At ks zero r = ⊥
+At ks (suc n) (r_method f at ns ts x) = (va_ok ts ≡ true) × Ready f at ns ts x × Inner x
+At ks (suc n) (r_closure t at ns ts cs x) = Inner (r_closure t at ns ts cs x)
+At ks (suc n) (r_more t a at ns ts cs x) = Inner (r_more t a at ns ts cs x)
+At ks (suc n) (r_app f a) = App ks (At ks n) (rspine (r_app f a))
+At ks (suc n) (block ids x) = At ks n x
+At ks (suc n) (set_slot k x) = At ks n x
+At ks (suc n) (set_global k x) = At ks n x
+At ks (suc n) (r_seq x y) = At ks n x × At ks n y
+At ks (suc n) (r_ssa_let k x y) = At ks n x × At (k ∷ ks) n y
+At ks (suc n) (r_const k) = Unit {0}
+At ks (suc n) (slot k) = Unit {0}
+At ks (suc n) (global f) = Unit {0}
+At ks (suc n) (r_lit l) = Unit {0}
+At ks (suc n) (r_quoted k) = Unit {0}
+At ks (suc n) other = ⊥
+
+abbrev pub Local : ℕ → Res → Type 0
+Local = At []
+
+abbrev In : Ctx → ℕ → Res → Type 0
+In c = At (env_names (Ctx.ssa c))
+
+-- If a callee name were missing, call_node would skip its arguments.
+-- Membership proves that the lowerer really visits them.
+found : (k : List ℕ) (ps : Env) → has (env_names ps) k ≡ true →
+  (o : LOperand) × (ssa_op k ps ≡ some o)
+found k [] h = absurd cc
+found k (p ∷ ps) h =
+  let cases : (same p.0 k ≡ true) ⊎ (same p.0 k ≡ false) = grind in
+  elim cases [
+    | inl e ↦ (p.1, rw e refl)
+    | inr e ↦ let v = found k ps (rw e at h) in (v.0, rw e v.1)
+  ]
+
+-- Subscripts use a fresh target context, which cannot affect a literal.
+indexes : (n : ℕ) (c : Ctx) (t : LOperand) (i m : ℕ) (is : List Res) (b : Build) →
+  literals is ≡ true → Build.defs (indices (cmp n) c t i m is b).1 ≡ Build.defs b
+indexes n c t i m [] b h = refl
+indexes zero c t i m (r_lit l ∷ is) b h =
+  indexes 0 c t (sat_add i 1) m is (cmp 0 (at_index c t i m) (r_lit l) b).1 h
+indexes (suc n) c t i m (r_lit l ∷ is) b h =
+  indexes (suc n) c t (sat_add i 1) m is (cmp (suc n) (at_index c t i m) (r_lit l) b).1 h ∙ read l b
+indexes n c t i m other b h = absurd cc
+
+slots : (ids : List ℕ) (b : Build) → Build.defs (newvars ids b) ≡ Build.defs b
+slots [] b = refl
+slots (k ∷ ks) b = slots ks (newvars [ k ] b)
+
+constant : (c : Ctx) (k : List ℕ) (b : Build) (o : Option LOperand) →
+  ssa_op const_ssa (Ctx.ssa c) ≡ o → Build.defs (const_node c k b).1 ≡ Build.defs b
+constant c k b none e = rw e refl
+constant c k b (some _) e = rw e refl
+
+add : (f : List ℕ) (at : ℕ) (ns : Names) (ts : List (Option PType)) (x : Res) (b : Build) →
+  Ready f at ns ts x → Adds b (method_def [] f at ns ts (strip x) b) [ entry f at ns ts (strip x) ]
+add [] at ns ts x b h = absurd (grind (h.0))
+add (u ∷ us) at ns ts x b h =
+  let f = u ∷ us in
+  let nz : eqb (length f) 0 ≡ false = grind in
+  let arity : sat_add (length ts) 1 ≡ suc (length ts) = grind (h.1) in
+  (rw (nz, sig [] ts b, arity) refl, present (entry f at ns ts (strip x)) h.3)
+
+abbrev Result : Build → Build → List Def → Check → Type 0
+Result b q xs audit = Adds b q xs × Holds audit
+
+mod _ (n : ℕ) (c : Ctx) (plain : Ctx.target c ≡ none)
+    (go : (x : Res) (b : Build) → In c n x →
+      Result b (cmp n c x b).1 (inventory n x) (shell n x)) where
+  series : (xs : List Res) (b : Build) → Each (In c n) xs →
+    Result b (seq_node (cmp n) c xs b).1 (sequence (inventory n) xs) (every (shell n) xs)
+  series [] b h = (none-added b b refl, refl)
+  series (x ∷ []) b h =
+    let left = go x b h.0 in
+    (rw (append-nil (inventory n x)) left.0, pair left.1 refl)
+  series (x ∷ y ∷ ys) b h =
+    let p = (cmp n c x b).1 in
+    let q = (seq_node (cmp n) c (y ∷ ys) p).1 in
+    let left = go x b h.0 in
+    let right = series (y ∷ ys) p h.1 in
+    (then b p q (inventory n x) (sequence (inventory n) (y ∷ ys)) left.0 right.0, pair left.1 right.1)
+
+  -- Lower.values threads the build through every argument. This counts
+  -- both an argument's own closure and any methods nested inside it.
+  arguments : (xs : List Res) (b : Build) → Each (In c n) xs →
+    Result b (values (cmp n) c xs b).1 (sequence (inventory n) xs) (every (shell n) xs)
+  arguments [] b h = (none-added b b refl, refl)
+  arguments (x ∷ xs) b h =
+    let p = (cmp n c x b).1 in
+    let q = (values (cmp n) c xs p).1 in
+    let left = go x b h.0 in
+    let right = arguments xs p h.1 in
+    (then b p q (inventory n x) (sequence (inventory n) xs) left.0 right.0, pair left.1 right.1)
+
+  call : (f : LOperand) (xs : List Res) (b : Build) → Arguments (In c n) xs →
+    Result b (call_read (cmp n) c f xs b).1 (sequence (inventory n) (positions xs)) (ordinary (shell n) xs)
+  call f xs b h =
+    let v = arguments (positions xs) (emit (l_atom f) b).1 h.1 in
+    (rw h.0 v.0, pair h.0 v.1)
+
+  app : (p : Res × List Res) (b : Build) → App (env_names (Ctx.ssa c)) (In c n) p →
+    Result b (app_node (cmp n) c p b).1 (group (inventory n) p) (application (shell n) p)
+  app (r_head Block, xs) b h = series xs b h
+  app (r_head Tuple, xs) b h =
+    let v = arguments xs b h.1 in
+    (rw h.0 v.0, pair h.0 v.1)
+  app (r_head Call, global f ∷ xs) b h = call (l_global main f) xs b h
+  app (r_head Call, slot k ∷ xs) b h = call (l_slot (sat_add k 1)) xs b h
+  app (r_head Call, r_ssa_ref k ∷ xs) b h =
+    let f = found k (Ctx.ssa c) h.0 in
+    rw f.1 (call f.0 xs b h.1)
+  app (r_head Ref, x ∷ is) b h =
+    let p = cmp n c x b in
+    let v = go x b h.0 in
+    ((indexes n c p.0 1 (length is) is p.1 h.1 ∙ v.0.0, v.0.1), pair v.1 h.1)
+  app other b h = (none-added b (app_node (cmp n) c other b).1 (empty-at c plain n other b h), h)
+
+proof : (n : ℕ) (c : Ctx) → Ctx.target c ≡ none → (x : Res) (b : Build) → In c n x →
+  Result b (cmp n c x b).1 (inventory n x) (shell n x)
+proof zero c plain x b h = absurd h
+proof (suc n) c plain (r_method f at ns ts x) b h =
+  let a = declared f b in
+  let p = hoist x a in
+  let q = method_def [] f at ns ts (strip x) p in
+  let nz : eqb (length f) 0 ≡ false = grind (h.1.0) in
+  let e : Build.defs (cmp (suc n) c (r_method f at ns ts x) b).1 ≡ Build.defs q = rw (h.0, nz) refl in
+  let v = then a p q (inside x) [ entry f at ns ts (strip x) ]
+    (harvest x a h.2) (add f at ns ts x p h.1) in
+  ((e ∙ v.0, v.1), h.1.2)
+proof (suc n) c plain (r_closure t at ns ts [] x) b h =
+  let r = r_closure t at ns ts [] x in
+  let nz : eqb (length t) 0 ≡ false = grind (h.1.0) in
+  let e : Build.defs (cmp (suc n) c r b).1 ≡ Build.defs (hoist r b) = rw (h.0, nz) refl in
+  let v = harvest r b h in
+  ((e ∙ v.0, v.1), h.1.2)
+proof (suc n) c plain (r_closure t at ns ts (_ ∷ _) x) b h = absurd h
+proof (suc n) c plain (r_more t a at ns ts [] x) b h =
+  let r = r_more t a at ns ts [] x in
+  let e : Build.defs (cmp (suc n) c r b).1 ≡ Build.defs (hoist r b) = rw h.0 refl in
+  let v = harvest r b h in
+  ((e ∙ v.0, v.1), h.1.2)
+proof (suc n) c plain (r_more t a at ns ts (_ ∷ _) x) b h = absurd h
+proof (suc n) c plain (r_app f a) b h = app n c plain (proof n c plain) (rspine (r_app f a)) b h
+proof (suc n) c plain (block ids x) b h =
+  let v = proof n c plain x (newvars ids b) h in
+  ((v.0.0 ∙ ap (λ ds. ds ++ inventory n x) (slots ids b), v.0.1), v.1)
+proof (suc n) c plain (set_slot k x) b h = proof n c plain x b h
+proof (suc n) c plain (set_global k x) b h = proof n c plain x b h
+proof (suc n) c plain (r_seq x y) b h =
+  let p = (cmp n c x b).1 in
+  let left = proof n c plain x b h.0 in
+  let right = proof n c plain y p h.1 in
+  (then b p (cmp n c y p).1 (inventory n x) (inventory n y) left.0 right.0, pair left.1 right.1)
+proof (suc n) c plain (r_ssa_let k x y) b h =
+  let p = cmp n c x b in
+  let d = with_ssa c k p.0 in
+  let left = proof n c plain x b h.0 in
+  let right = proof n d plain y p.1 h.1 in
+  (then b p.1 (cmp n d y p.1).1 (inventory n x) (inventory n y) left.0 right.0, pair left.1 right.1)
+proof (suc n) c plain (r_const k) b h =
+  (none-added b (const_node c k b).1 (constant c k b (ssa_op const_ssa (Ctx.ssa c)) refl), refl)
+proof (suc n) c plain (slot k) b h = (none-added b b refl, refl)
+proof (suc n) c plain (global f) b h = (none-added b (cmp (suc n) c (global f) b).1 (rw plain refl), refl)
+proof (suc n) c plain (r_lit l) b h = (none-added b (cmp (suc n) c (r_lit l) b).1 (read l b), refl)
+proof (suc n) c plain (r_quoted k) b h = (none-added b b refl, refl)
+proof (suc n) c plain other b h = absurd h
+
+pub install : (k : ℕ) (ns : Names) (x : Res) → Local (fuel - 1) x →
+  let ds = inventory (fuel - 1) x in
+  (defs_at ns k (r_types x) ≡ ds) × Good ds × Holds (shell (fuel - 1) x)
+install k ns x h =
+  let c : Ctx = record { slots = length ns; loops = []; elem = nothing_op; target = none; pos = 0;
+    count = 0; ssa = []; toplevel = true; statics = []; tries = []; mark = 0; finals = [] } in
+  let b = empty_at k in
+  let v = proof (fuel - 1) c refl x (hoist_types x b) h in
+  (v.0.0 ∙ ap (λ ds. ds ++ inventory (fuel - 1) x) (keep x b), v.0.1, v.1)
