@@ -423,10 +423,10 @@ same_given (typ t) (typ u) = same_ty t u || eqb (len (members t [])) (len (membe
     all_in (x ∷ xs) = has_ty x (members u []) && all_in xs
 same_given a b = same_val a b
 
-abbrev all_given : List Val → List (Option Val) → Bool
+abbrev all_given : List (Option Val) → List (Option Val) → Bool
 all_given [] [] = true
-all_given (typ (var v) ∷ l) (none ∷ m) = all_given l m
-all_given (a ∷ l) (some b ∷ m) = same_given a b && all_given l m
+all_given (none ∷ l) (none ∷ m) = all_given l m
+all_given (some a ∷ l) (some b ∷ m) = same_given a b && all_given l m
 all_given _ _ = false
 
 -- 1 it fits as in rc1, 0 it doesn't, 3 it fits with other static parameters
@@ -512,7 +512,7 @@ end
 function fit_question(types, @nospecialize(sig))
     tt = Tuple{types...}
     env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), tt, sig)[2]
-    (types, sig, tt <: sig ? Any[unset(p) isa TypeVar ? app("none") : app("some", val(unset(p))) for p in env] : nothing, env)
+    (types, sig, tt <: sig ? Any[binding_of(p) for p in env] : nothing, env)
 end
 "The rows of one batch: `fits` for a call against a signature, and `beats` for two signatures."
 ask_methods(n, seen) = method_answers(method_batch(n, seen)...)
