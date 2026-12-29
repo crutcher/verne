@@ -1,0 +1,241 @@
+//! Compare two listeners on the same installation. All arms in the
+//! compiled module see a single immutable method history per call.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod bound;
+mod generated;
+mod load;
+
+use base::values::{Exception, Value};
+use core::hint::black_box;
+use eval::eval_ir::{entry, room, s_listen, start_state, Frame, Run, State};
+use eval::process::Process;
+use std::time::Instant;
+use xir::XCode;
+
+struct Call {
+    id: usize,
+    src: Vec<u8>,
+    c: XCode,
+    bs: Option<Vec<XCode>>,
+    p: Process,
+}
+
+impl Call {
+    fn fresh(&self, fuel: u64) -> State {
+        start_state(fuel, entry(&self.c, self.p.clone()))
+    }
+
+    fn matches(&self) -> bool {
+        let code = &self.bs.as_ref().unwrap()[166];
+        bound::matches(self.id, &self.src, load::listing(code).bytes())
+    }
+
+    fn plain(&self, s: &mut State, n: u64) -> Option<Run> {
+        s_listen(n, room(), &self.c, &self.bs, s)
+    }
+}
+
+// Value::same compares function identities by declaration alone. Also
+// check the name bytes in every active and suspended frame.
+fn names(a: &[Option<Value>], b: &[Option<Value>]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        if let Some(Value::Function(_, x)) = &a[i] {
+            match &b[i] {
+                Some(Value::Function(_, y)) => {
+                    if x != y { return false; }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn frame_names(a: &Frame, b: &Frame) -> bool {
+    names(&a.slots, &b.slots) && names(&a.values, &b.values) && names(&a.statics, &b.statics)
+}
+
+fn agree(a: &State, b: &State) -> bool {
+    if a != b || !frame_names(&a.m.frame, &b.m.frame) { return false; }
+    for i in 0..a.callers.len() {
+        if !frame_names(&a.callers[i].frame, &b.callers[i].frame) { return false; }
+    }
+    true
+}
+
+struct Count {
+    edges: u64,
+    jumps: u64,
+    skipped: u64,
+    replay: u64,
+    plain: u64,
+}
+
+fn zero() -> Count {
+    Count { edges: 0, jumps: 0, skipped: 0, replay: 0, plain: 0 }
+}
+
+// A declined jump leaves the ordinary listener in charge for one turn.
+// Replayed statements consume listener turns too. Count every backedge,
+// including a backedge reached by the ordinary listener.
+fn listen(a: &Call, s: &mut State, n: u64, count: &mut Count) -> Option<Run> {
+    if !a.matches() { return a.plain(s, n); }
+    let head = generated::head(a.id);
+    let mut left = n;
+    while left > 0 {
+        let (edges, skipped, replay) = generated::jump(a.id, &a.c, &a.bs, s, left);
+        if edges > 0 {
+            assert!(skipped + replay > 0 && skipped + replay <= left);
+            left -= skipped + replay;
+            count.edges += edges;
+            count.jumps += 1;
+            count.skipped += skipped;
+            count.replay += replay;
+        } else {
+            let in_loop = s.code == 167 && s.pc >= head;
+            count.plain += 1;
+            let r = a.plain(s, 1);
+            if r.is_some() || !s.m.process.trace.is_empty() { return r; }
+            if in_loop && s.code == 167 && s.pc == head { count.edges += 1; }
+            left -= 1;
+        }
+    }
+    None
+}
+
+// Start from equal fresh states. Resume from each listener's own state,
+// comparing both the run and every field at each stop.
+fn windows(a: &Call, fuel: u64, first: u64, count: &mut Count) -> u64 {
+    let mut slow = a.fresh(fuel);
+    let mut fast = a.fresh(fuel);
+    let mut budget = first;
+    let mut comparisons = 0;
+    loop {
+        let r = a.plain(&mut slow, budget);
+        let t = listen(a, &mut fast, budget, count);
+        if r != t || !agree(&slow, &fast) {
+            eprintln!("case {} fuel {} first {} window {} ordinary {}:{} fast {}:{}",
+                a.id, fuel, first, comparisons, slow.code, slow.pc, fast.code, fast.pc);
+            panic!("Different stops");
+        }
+        comparisons += 1;
+        assert!(slow.m.process.trace.is_empty() && slow.pending.is_none());
+        if r.is_some() { return comparisons; }
+        budget = 67;
+    }
+}
+
+// Count the ordinary listener turns, including the query that finds
+// zero fuel. Use the resulting length to bound both budget sweeps.
+fn check(a: &Call, cap: u64, expected: Run, edges: u64) {
+    let fuel = if cap == 0 { semantics::profile::cli().limits.fuel } else { cap };
+    let mut slow = a.fresh(fuel);
+    let mut turns = 0u64;
+    let mut taken = 0u64;
+    let head = generated::head(a.id);
+    loop {
+        let in_loop = slow.code == 167 && slow.pc >= head;
+        turns += 1;
+        assert!(turns < 4096);
+        if let Some(r) = a.plain(&mut slow, 1) {
+            if cap == 0 {
+                assert!(r == expected && taken == edges);
+            } else {
+                assert!(r == Run::OutOfFuel);
+            }
+            break;
+        }
+        if in_loop && slow.code == 167 && slow.pc == head { taken += 1; }
+    }
+    let mut count = zero();
+    let mut comparisons = 0u64;
+    let fuels = if cap == 0 { turns + 2 } else { cap + 1 };
+    let budgets = turns + 2;
+    for f in 0..fuels {
+        for b in 0..budgets {
+            comparisons += windows(a, f, b, &mut count);
+        }
+    }
+    if taken > 1 { assert!(count.jumps > 0); }
+    println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        turns, taken, fuels, budgets, fuels * budgets, comparisons, count.jumps, count.skipped);
+}
+
+// Ordinary returns discard the working frame. Compare it while it is
+// still live at the last head, on a separate untimed pair of runs.
+fn compare_head(a: &Call, edges: u64) {
+    let fuel = semantics::profile::cli().limits.fuel;
+    let mut slow = a.fresh(fuel);
+    let mut fast = a.fresh(fuel);
+    while slow.code != 167 || slow.pc != generated::head(a.id) {
+        assert!(a.plain(&mut slow, 1).is_none());
+        assert!(a.plain(&mut fast, 1).is_none());
+    }
+    assert!(agree(&slow, &fast));
+    let (taken, skipped, replay) = generated::jump(a.id, &a.c, &a.bs, &mut fast, u64::MAX);
+    assert!(taken == edges);
+    assert!(a.plain(&mut slow, skipped + replay).is_none());
+    assert!(agree(&slow, &fast));
+}
+
+// In sum, two complete laps on typemax(Int64) put -3 in slot 3.
+// The unboxed addition crosses the signed boundary on the second lap.
+fn wrap(a: &Call) {
+    let mut slow = a.fresh(99);
+    let mut fast = a.fresh(99);
+    let mut count = zero();
+    assert!(a.plain(&mut slow, 34).is_none());
+    assert!(listen(a, &mut fast, 34, &mut count).is_none());
+    assert!(count.skipped == 15 && count.replay == 15);
+    assert!(agree(&fast, &slow) && slow.m.frame.slots[2] == Some(Value::Int(u64::MAX - 2)));
+}
+
+fn timing(a: &Call, expected: u64, edges: u64, reps: u64) {
+    let fuel = semantics::profile::cli().limits.fuel;
+    for i in 0..reps + 1 {
+        let mut slow = a.fresh(fuel);
+        let mut fast = a.fresh(fuel);
+        let mut count = zero();
+        let begin = Instant::now();
+        let r = black_box(a).plain(&mut slow, u64::MAX);
+        let ns = begin.elapsed().as_nanos();
+        let begin = Instant::now();
+        let t = listen(black_box(a), &mut fast, u64::MAX, &mut count);
+        let compiled = begin.elapsed().as_nanos();
+        assert!(r == Some(Run::returned(Value::Int(expected))));
+        assert!(r == t && agree(&slow, &fast) && count.edges == edges);
+        if edges > 1 { assert!(count.jumps > 0 && count.skipped > 0); }
+        if i > 0 {
+            println!("{}\t{}\t{}\t{}\t{}\t{}",
+                ns, compiled, count.jumps, count.skipped, count.replay, count.plain);
+        }
+    }
+}
+
+fn main() {
+    let (mut p, src) = load::install();
+    let bs = p.store.bodies.take();
+    let n = load::number(3);
+    let mut a = Call { id: load::number(2) as usize, c: load::caller(n), src, bs, p };
+    assert!(a.matches() && generated::head(a.id) > 0);
+    let edges = load::number(5);
+    let cap = load::number(6);
+    if std::env::args().nth(7).is_some() {
+        a.c = load::caller(load::number(8));
+        timing(&a, load::number(9), load::number(10), 0);
+        a.c = load::caller(n);
+        timing(&a, load::number(4), edges, load::number(7));
+        compare_head(&a, edges);
+    } else {
+        if n == (1u64 << 63) - 1 { wrap(&a); }
+        let expected = if std::env::args().nth(4).unwrap().as_bytes() == &b"DivideError"[..] {
+            Run::threw(Exception::DivideError)
+        } else {
+            Run::returned(Value::Int(load::number(4)))
+        };
+        check(&a, cap, expected, edges);
+    }
+}

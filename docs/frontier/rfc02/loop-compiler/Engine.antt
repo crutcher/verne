@@ -1,0 +1,230 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Engine ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.Option use Option, some, none
+from native.Bool use leb
+from std.Path use ◌≡◌, refl, sym
+from Rattle.eval.specs.EvalIr use State, Suspended, Answers, Moved, stopped, finished
+from Rattle.base.specs use ok, thrown, divide_error
+from Rattle.eval.specs.Lemmas.Machine use above
+from Rattle.Replay use replay, drop, Covers, Independent, overwrite, Distinct, replace
+from Rattle.Rule use Context, Segment, tick, clean, compose, push, lift, Safe, Jump
+
+-- Only completed back edges are charged. Leave the first non-fitting
+-- or exiting iteration to the ordinary machine, starting at its head.
+pub record Row (P X : Type 0) : Type 0 where
+  pub tag : P
+  pub next : X
+  pub fuel : ℕ
+  pub steps : ℕ
+
+-- A forecast concerns this activation in isolation. With a caller,
+-- the ordinary machine handles returning and unwinding as usual.
+pub record Exit : Type 0 where
+  pub pc : ℕ
+  pub error : Bool
+
+abbrev pub ended : Bool → Moved → Bool
+ended false (stopped (finished (ok v)) m) = true
+ended true (stopped (finished (thrown divide_error)) m) = true
+ended b other = false
+
+abbrev pub Ends : Context → Bool → State → Type 1
+Ends c err u = (k : ℕ) × (v : State) × Segment c k u v ×
+  ((S : Type 0) (fa : Answers S) (s : S) → ended err (tick c fa v s).0 ≡ true)
+
+pub data Decision (P X : Type 0) : Type 0 where
+  leave : Exit → Decision P X
+  take : Row P X → Decision P X
+
+pub record Result (P X : Type 0) : Type 0 where
+  pub locals : X
+  pub saved : List (P × X)
+  pub remaining : ℕ
+  pub turns : ℕ
+  pub moves : ℕ
+  pub exit : Option Exit
+
+mod _ {P X : Type 0} where
+  abbrev halt : X → List (P × X) → ℕ → Option Exit → Result P X
+  halt x l f z = record { locals = x; saved = l; remaining = f; turns = 0; moves = 0; exit = z }
+
+  abbrev charge : ℕ → Result P X → Result P X
+  charge n r = record r { moves = n + r.moves; turns = suc r.turns }
+
+  abbrev fits : Row P X → ℕ → ℕ → Bool
+  fits r f b = leb r.fuel f && leb r.steps b
+
+mod _ {P X : Type 0} (same : P → P → Bool) (step : X → Decision P X) where
+  abbrev save : Row P X → X → List (P × X) → List (P × X)
+  save r x l = (r.tag, x) ∷ drop same r.tag l
+
+  abbrev pub run : ℕ → X → List (P × X) → ℕ → ℕ → Result P X
+  run zero x l f b = halt x l f none
+  run (suc k) x l f b = elim (step x) [
+    | leave pc ↦ halt x l f (some pc)
+    | take r ↦ cond (fits r f b)
+        (charge r.steps (run k r.next (save r x l) (f - r.fuel) (b - r.steps)))
+        (halt x l f none) ]
+
+  -- The first uncharged iteration either exits or would cross a
+  -- budget, unless the client got all k iterations it asked for.
+  abbrev pub Why : ℕ → Decision P X → ℕ → ℕ → Option Exit → Type 0
+  Why zero d f b z = z ≡ none
+  Why (suc k) (leave pc) f b z = z ≡ some pc
+  Why (suc k) (take r) f b z = (fits r f b ≡ false) × (z ≡ none)
+
+  abbrev pub Maximal : ℕ → ℕ → Result P X → Type 0
+  Maximal k b z = Why (k - z.turns) (step z.locals) z.remaining (b - z.moves) z.exit
+
+  more : (k b n : ℕ) (z : Result P X) →
+    Maximal k (b - n) z → Maximal (suc k) b (charge n z)
+  more k b n z h =
+    let a : suc k - suc z.turns ≡ k - z.turns = omega in
+    let t : b - (n + z.moves) ≡ b - n - z.moves = omega in
+    rw (a, t) h
+
+  short : (k : ℕ) (x : X) (l : List (P × X)) (f b : ℕ) (z : Option Exit) →
+    Why k (step x) f b z → Maximal k b (halt x l f z)
+  short k x l f b z h =
+    let a : k - 0 ≡ k = omega in
+    let t : b - 0 ≡ b = omega in
+    rw (a, t) h
+
+  pub maximal : (k : ℕ) (x : X) (l : List (P × X)) (f b : ℕ) →
+    Maximal k b (run k x l f b)
+  maximal zero x l f b = short 0 x l f b none refl
+  maximal (suc k) x l f b =
+    elim (step x) as (λ d. step x ≡ d →
+      Maximal (suc k) b (elim d [
+        | leave pc ↦ halt x l f (some pc)
+        | take r ↦ cond (fits r f b)
+            (charge r.steps (run k r.next (save r x l) (f - r.fuel) (b - r.steps)))
+            (halt x l f none) ])) [
+      | leave pc ↦ λ e. short (suc k) x l f b (some pc) (rw e refl)
+      | take r ↦ λ e.
+        let z = run k r.next (save r x l) (f - r.fuel) (b - r.steps) in
+        elim (fits r f b) as (λ v. fits r f b ≡ v →
+          Maximal (suc k) b (cond v (charge r.steps z) (halt x l f none))) [
+          | true ↦ λ h. more k b r.steps z (maximal k r.next (save r x l) (f - r.fuel) (b - r.steps))
+          | false ↦ λ h. short (suc k) x l f b none (rw e (h, refl)) ] refl
+    ] refl
+
+mod _ {P X O : Type 0} (c : Context) (head : X → O → ℕ → State) (paint : P → X → O → O) where
+  abbrev pub Certified : X → Decision P X → Type 1
+  -- Reach the forecast PC and certify the rest of this activation
+  -- with sufficient fuel. We never charge an exit prefix.
+  Certified x (leave e) = (d : ℕ) × (m : ℕ) ×
+    ((o : O) (g : ℕ) → (u : State) × (u.pc ≡ e.pc) ×
+       Segment c m (head x o (d + g)) u × Ends c e.error u)
+  Certified x (take r) = (0 < r.fuel) × (0 < r.steps) ×
+    ((o : O) (g : ℕ) → Segment c r.steps (head x o (r.fuel + g)) (head r.next (paint r.tag x o) g))
+
+  abbrev pub Forecast : X → Option Exit → Type 1
+  Forecast x none = Unit {1}
+  Forecast x (some e) = Certified x (leave e)
+
+  pub forecast : (same : P → P → Bool) (step : X → Decision P X) (x : X) (k : ℕ) (d : Decision P X) (f b : ℕ) (a : Option Exit) →
+    Why same step k d f b a → Certified x d → Forecast x a
+  forecast same step x zero d f b a h t = rw h tt
+  forecast same step x (suc k) (leave e) f b a h t = rw h t
+  forecast same step x (suc k) (take r) f b a h t = rw h.1 tt
+
+  abbrev pub target : O → Result P X → State
+  target o z = head z.locals (replay paint z.saved o) z.remaining
+
+  -- For each retained snapshot, restore its own live input and fuel.
+  -- Its ordinary turns work on *any* stale cells, in particular what
+  -- replaying the older snapshots left. The newest ends in z itself.
+  abbrev pub Buffered : X → List (P × X) → Type 1
+  Buffered z [] = Unit {1}
+  Buffered z (a ∷ l) =
+    ((f : ℕ) × (b : ℕ) × (0 < f) × (0 < b) ×
+      ((o : O) (g : ℕ) → Segment c b (head a.1 o (f + g)) (head z (paint a.0 a.1 o) g))) ×
+    ((w : X) × Buffered w l)
+
+  compact : (same : P → P → Bool) (p : P) (l : List (P × X)) (x : X) →
+    Buffered x l → (w : X) × Buffered w (drop same p l)
+  compact same p [] x h = (x, tt)
+  compact same p (a ∷ l) x h =
+    let ih = compact same p l h.1.0 h.1.1 in
+    elim (same p a.0) as (λ v. (w : X) × Buffered w
+      (elim v [ | true ↦ drop same p l | false ↦ a ∷ drop same p l ])) [
+      | true ↦ ih
+      | false ↦ (x, (h.0, ih)) ]
+
+  abbrev pub Correct : O → X → List (P × X) → ℕ → ℕ → ℕ → Result P X → Type 1
+  Correct o x l f b k z = (z.moves ≤ b) × (z.remaining ≤ f) × (z.turns ≤ k) ×
+    Segment c z.moves (head x (replay paint l o) f) (target o z) ×
+    (Buffered x l → Buffered z.locals z.saved) ×
+    (Distinct l → Distinct z.saved) × (z.turns ≤ z.moves) × (z.turns + z.remaining ≤ f)
+
+  mod _ (same : P → P → Bool) (step : X → Decision P X)
+        (sound : (p q : P) → same p q ≡ true → p ≡ q)
+        (self : (p : P) → same p p ≡ true)
+        (covers : Covers paint) (indep : Independent paint)
+        (ready : (x : X) (o : O) (f : ℕ) → clean (head x o f) ≡ true)
+        (one : (x : X) → Certified x (step x)) where
+
+    rest : (o : O) (x : X) (l : List (P × X)) (f b k : ℕ) (z : Option Exit) →
+      Correct o x l f b k (halt x l f z)
+    rest o x l f b k z = (omega, omega, omega, (λ S fa s. (refl, refl, ready x (replay paint l o) f)), λ h. h, λ h. h, omega, omega)
+
+    prepend : (o : O) (x : X) (l : List (P × X)) (f b k : ℕ) (r : Row P X) →
+      Certified x (take r) → fits r f b ≡ true → (z : Result P X) →
+      Correct o r.next (save same step r x l) (f - r.fuel) (b - r.steps) k z →
+      Correct o x l f b (suc k) (charge r.steps z)
+    prepend o x l f b k r h fit z ih =
+      let lo : r.fuel ≤ f = grind (fit) in
+      let hi : r.steps ≤ b = grind (fit) in
+      let eq : f ≡ r.fuel + (f - r.fuel) = omega (lo) in
+      let w = overwrite paint same sound covers indep r.tag x l o in
+      let t = head r.next (replay paint (save same step r x l) o) (f - r.fuel) in
+      let a : Segment c r.steps (head x (replay paint l o) f) t =
+        rw w (rw (sym eq) at (h.2 (replay paint l o) (f - r.fuel))) in
+      (omega (hi, ih.0), omega (ih.1), omega (ih.2),
+       compose c r.steps z.moves (head x (replay paint l o) f) t (target o z) a ih.3,
+       λ old. ih.4 ((r.fuel, r.steps, h.0, h.1, h.2), compact same r.tag l x old),
+       λ unique. ih.5 (replace same self r.tag x l unique), omega (h.1, ih.6), omega (h.0, ih.7, lo))
+
+    pub correct : (o : O) (x : X) (l : List (P × X)) (f b k : ℕ) →
+      Correct o x l f b k (run same step k x l f b)
+    correct o x l f b zero = rest o x l f b 0 none
+    correct o x l f b (suc k) =
+      elim (step x) as (λ d. Certified x d →
+        Correct o x l f b (suc k) (elim d [
+          | leave pc ↦ halt x l f (some pc)
+          | take r ↦ cond (fits r f b)
+              (charge r.steps (run same step k r.next (save same step r x l) (f - r.fuel) (b - r.steps)))
+              (halt x l f none) ])) [
+        | leave pc ↦ λ h. rest o x l f b (suc k) (some pc)
+        | take r ↦ λ h.
+          let z = run same step k r.next (save same step r x l) (f - r.fuel) (b - r.steps) in
+          elim (fits r f b) as (λ v. fits r f b ≡ v →
+            Correct o x l f b (suc k) (cond v (charge r.steps z) (halt x l f none))) [
+            | true ↦ λ fit. prepend o x l f b k r h fit z
+                (correct o r.next (save same step r x l) (f - r.fuel) (b - r.steps) k)
+            | false ↦ λ fit. rest o x l f b (suc k) none ] refl
+      ] (one x)
+
+  abbrev pub offer : List Suspended → O → Result P X → Jump
+  offer cs o z = elim z.moves [ | zero ↦ none | suc n ↦ some (suc n, above cs (target o z)) ]
+
+  pub safe : (cs : List Suspended) (o : O) (x : X) (f b k : ℕ) (z : Result P X) →
+    Correct o x [] f b k z → Safe (push c cs) (above cs (head x o f)) (offer cs o z)
+  safe cs o x f b k z h =
+    elim z.moves as (λ m. Segment c m (head x o f) (target o z) →
+      Safe (push c cs) (above cs (head x o f))
+        (elim m [ | zero ↦ none | suc n ↦ some (suc n, above cs (target o z)) ])) [
+      | zero ↦ λ p. tt
+      | suc n ↦ λ p. (omega, lift c cs (suc n) (head x o f) (target o z) p)
+    ] h.3
+
+-- Transport only the explicit branch result, even if the same input
+-- occurs inside the symbolic frame.
+pub decide : (c : Context) (k : ℕ) (st : State) (end : Bool → State) (a b : Bool) →
+  a ≡ b → Segment c k st (end a) → Segment c k st (end b)
+decide c k st end a b h p = rw (sym h) p
