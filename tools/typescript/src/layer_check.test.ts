@@ -1,7 +1,7 @@
 // Tests of layer_check.ts (#3448): the steps for the crates touched, the choice of steps, the counts read
 // from each step's output, the table, and the order the steps run in, with a fake runner.
 import { expect, test } from "bun:test";
-import { chosen, counts, main, type Result, runAll, type Step, steps, table } from "./layer_check.ts";
+import { BINARY, chosen, counts, main, type Result, runAll, type Step, steps, table, withBinary } from "./layer_check.ts";
 
 const dirs = new Map([["eval", "crates/verne/eval"], ["nat", "crates/math/nat"], ["ir", "crates/verne/ir"]]);
 const all = steps(["eval", "ir"], dirs, ["eval", "nat"], 200);
@@ -23,6 +23,18 @@ test("--only and --skip by name, or by a step's family", () => {
   expect(pick([], ["difftest", "julia_tests"])).toEqual(["bazel", "static", "binary_check"]);
   expect(pick(["bazel", "difftest:eval"], [])).toEqual(["bazel", "difftest:eval"]);
   expect(pick(["difftest"], ["difftest:eval"])).toEqual([]);
+});
+
+test("the binary is built whenever a step runs it: in the bazel call, or alone, never with --skip bazel", () => {
+  const pick = (only: string[], skip: string[]) => withBinary(all.filter((s) => chosen(s, only, skip)), skip);
+  const bazel = (only: string[], skip: string[]) => pick(only, skip).find((s) => s.name === "bazel")?.argv;
+  expect(bazel([], [])).toEqual(["bazel", "test", "--keep_going", "//crates/verne/eval/...", "//crates/verne/ir/...",
+    "//tests/conformance/...", "//tests/drivers/...", "//crates/verne/cli", BINARY]);
+  expect(bazel([], ["binary_check", "julia_tests"])).toEqual(named("bazel").argv);
+  expect(bazel(["julia_tests"], [])).toEqual(["bazel", "build", "--keep_going", BINARY]);
+  expect(pick(["binary_check"], []).map((s) => [s.name, s.after])).toEqual([["bazel", null], ["binary_check", "bazel"]]);
+  expect(pick(["static"], []).map((s) => s.name)).toEqual(["static"]);
+  expect(pick([], ["bazel"]).find((s) => s.name === "bazel")).toBeUndefined();
 });
 
 test("each step's key counts, read from its output", () => {
@@ -58,6 +70,22 @@ test("bazel and static first; the rest after the build, skipped when it fails", 
   expect(broken[3]!.counts).toBe("bazel failed");
   // Without a bazel step, the rest run.
   expect((await runAll(all.slice(1), "/d", 8, fake([], []))).every((r) => r.status === "pass")).toBe(true);
+});
+
+test("after the build, the difftests two at a time and the other steps all run at once (#3565)", async () => {
+  const many = steps(["eval", "ir", "nat"], dirs, ["eval", "ir", "nat"], 200);
+  let running = 0, most = 0;
+  const slow = async (s: Step, log: string): Promise<Result> => {
+    running++;
+    most = Math.max(most, running);
+    await Bun.sleep(s.name === "bazel" ? 1 : 20);
+    running--;
+    return { step: s, status: "pass", seconds: 1, counts: "", first: [], log };
+  };
+  const done = await runAll(many.filter((s) => s.name !== "static"), "/d", 8, slow);
+  expect(done.map((r) => r.status).every((x) => x === "pass")).toBe(true);
+  // Three difftests, two at a time, beside binary_check and julia_tests: four at once, never five.
+  expect(most).toBe(4);
 });
 
 test("the table: a line per step, then each failure's first lines", () => {

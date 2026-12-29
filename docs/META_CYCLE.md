@@ -97,6 +97,15 @@ old, or there is none, run a pass (below) before picking feature work.
   migration work later ([PLANNING.md](PLANNING.md#directed-foundational-changes-first)). The rank
   itself comes from the [two passes](PLANNING.md#two-passes): the blocked-by graph, then the weak
   edges of risk and uncertainty.
+- **The rework is serial** (the maintainer, 2026-12-29; #3379
+  [issuecomment-8170891849](https://github.com/crutcher/verne/issues/3379#issuecomment-8170891849)):
+  - Since 2026-12-29 the state/effect/binding rework runs serially, on one agent (role `rework`). It
+    builds a layer, lands it on `main`, then builds the next.
+  - The parallel rework tracks cross-conflicted in shared core files, and the rebase bounces cost
+    more than the parallelism gained.
+  - Until barrier #3379 closes, the other feature slots stay shut down, and there is one merge lane:
+    one agent (role `rework`) rebases, repairs and lands all work, tools and docs included, until
+    #3379 closes ([PLANNING.md](PLANNING.md#directed-foundational-changes-first)).
 - Take the highest-ranked open item that can start (its blockers closed), whatever its Day, under the
   work in progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
   with its iteration. The order is the "Verne schedule" project
