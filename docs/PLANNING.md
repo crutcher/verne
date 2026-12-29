@@ -75,6 +75,15 @@ The current one is the state/effect/binding rework ([ADR 0010](../adr/0010-forei
 and the pointer model #2486 (B+C). It overrides the earlier "stdlib and Base loading first" for the
 feature slots.
 
+**Serial, on one agent** (the maintainer, 2026-12-29; #3379
+[issuecomment-8170891849](https://github.com/crutcher/verne/issues/3379#issuecomment-8170891849)):
+- Since 2026-12-29 the state/effect/binding rework runs serially, on one agent (role `rework`). It
+  builds a layer, lands it on `main`, then builds the next.
+- **Why:** the parallel rework tracks cross-conflicted in shared core files, and the rebase bounces
+  cost more than the parallelism gained.
+- Until barrier #3379 closes, the other feature slots stay shut down. Only `rework` and lane 2
+  (tools and docs) run.
+
 ### Two passes
 
 > "Planning should be done in two passes; the know deps graph, and then a risk/uncertainty weak edge
