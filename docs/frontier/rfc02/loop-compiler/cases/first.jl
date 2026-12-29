@@ -1,0 +1,1 @@
+function f(n); i = 0; while i < n; i = i + 1; if i == 1; return i; end; end; 0; end
