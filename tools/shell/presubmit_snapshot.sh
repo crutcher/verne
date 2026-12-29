@@ -49,6 +49,8 @@ status=0
 tools/shell/presubmit.sh "$@" 9>&- || status=$?
 # Where the run's time went, pass or fail (presubmit.sh's table).
 [ -f build/presubmit.times ] && cp build/presubmit.times "$root/build/presubmit.times"
+# An early run leaves any old stamp in the snapshot untouched. Never copy it back.
+if [ "${1:-}" = --early ]; then return "$status"; fi
 # The tree's coverage map (#3236), kept only from a pass: `merge_queue.ts coverage` commits it.
 rm -f "$root/build/presubmit.coverage.json"
 if [ "$status" -eq 0 ] && [ -f build/presubmit.ok ]; then

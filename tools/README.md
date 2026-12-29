@@ -149,6 +149,9 @@ tests among its static checks (`--static`, about ten seconds).
 
 ## Pitfalls
 
+- **`tools/shell/presubmit.sh --early` checks a clean commit** (#3452). It runs the static checks,
+  builds and tests everything, then runs `julia_tests.ts check --all`. It lists the steps it omits.
+  It leaves any stamp alone. A snapshot copies back only the times. Run the full check for a merge.
 - **`presubmit.sh` refuses a dirty tree** and any target that skips proofs unless its name ends in
   `_unproved`.
 - **`mutants.ts` edits the source in place** and restores it after each build, and on SIGINT or SIGTERM

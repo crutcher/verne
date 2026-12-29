@@ -4,6 +4,7 @@
 #
 #   tools/shell/presubmit.sh                 check the commit that is checked out
 #   tools/shell/presubmit.sh --smoke [BASE]  a quick check of what changed since BASE (default origin/main)
+#   tools/shell/presubmit.sh --early         static checks, build, tests and Julia check --all. No stamp.
 #   tools/shell/presubmit.sh --no-build      skip Bazel, to try the other steps. This is never a pass.
 #   tools/shell/presubmit.sh --static        only the static checks, in about ten seconds and with no Bazel,
 #                                      before committing as well: READMEs, ledgers, tools' tests,
@@ -65,6 +66,15 @@ fi
 
 build=yes
 [ "${1:-}" = --no-build ] && build=no
+early=no
+if [ "${1:-}" = --early ]; then
+  early=yes
+  head=$(git rev-parse HEAD)
+  echo "Early checks for $head include static checks, the Bazel build and tests, and julia_tests.ts check --all."
+  echo "Omitted are mutants, the long file, binary conformance, coverage and stdlib reach, differential tests,"
+  echo "Unicode, structure and printer checks, and regeneration of conformance expectations."
+  echo "This is not a presubmit pass. Only the complete run writes a stamp."
+fi
 static=no
 if [ "${1:-}" = --static ]; then
   static=yes
@@ -75,10 +85,10 @@ if [ "${1:-}" = --smoke ]; then
   smoke=yes
   base=${2:-origin/main}
 fi
-# A full run clears the last pass's stamp first, so that a failed run leaves none. A static or smoke
+# A full run clears the last pass's stamp first, so that a failed run leaves none. A static, early or smoke
 # check passes nothing, and leaves it be: a static check before committing deleted the stamp that
 # presubmit_snapshot.sh had copied back, and ship.sh then refused the commit that had passed (#794).
-[ $static = no ] && [ $smoke = no ] && rm -f "$stamp"
+[ $static = no ] && [ $smoke = no ] && [ $early = no ] && rm -f "$stamp"
 
 # Each step is timed (#2253): when the next begins, or the script ends, the one before is closed, and at
 # the end, pass or fail, a table says where the time went, longest first. It is also written to
@@ -367,7 +377,7 @@ PY
   exit 0
 fi
 
-if [ $build = yes ]; then
+if [ $build = yes ] && [ $early = no ]; then
   step "A sample of the changed crates' mutants: no new survivor (#117)"
   # First of the Bazel stages, so that a survivor fails a batch in minutes, not after them (#2014: B30
   # and B31 each failed here when it ran last, 20 and 27 minutes in; run first, about 8 and 11 minutes
@@ -398,7 +408,9 @@ if [ $build = yes ]; then
   else
     echo "warning: skipped, since PRESUBMIT_MUTANTS is 0, or there is no origin/main" >&2
   fi
+fi
 
+if [ $build = yes ]; then
   step "Everything builds, and every proof checks"
   bazel build //...
 
@@ -411,16 +423,18 @@ fi
 reuse=(--reuse)
 if [ "${PRESUBMIT_FRESH:-0}" = 1 ]; then reuse=(); fi
 
-step "verne runs a long file (#310)"
-# A file's top level is one node, and the interpreter recurses along its arguments: 300,000 statements
-# need verne's own deep stack.
-long=$(mktemp --suffix=.jl)
-python3 -c 'import sys; open(sys.argv[1], "w").write("x = 1\n" * 300000 + "println(x + 1)\n")' "$long"
-[ "$(bazel-bin/$(bun tools/typescript/src/crate_dirs.ts cli)/verne/verne "$long")" = "2" ] || fail "verne doesn't run 300,000 statements"
-rm -f "$long"
+if [ $early = no ]; then
+  step "verne runs a long file (#310)"
+  # A file's top level is one node, and the interpreter recurses along its arguments: 300,000 statements
+  # need verne's own deep stack.
+  long=$(mktemp --suffix=.jl)
+  python3 -c 'import sys; open(sys.argv[1], "w").write("x = 1\n" * 300000 + "println(x + 1)\n")' "$long"
+  [ "$(bazel-bin/$(bun tools/typescript/src/crate_dirs.ts cli)/verne/verne "$long")" = "2" ] || fail "verne doesn't run 300,000 statements"
+  rm -f "$long"
 
-step "The binary writes what Julia does, on the conformance programs (#313)"
-bun tools/typescript/src/binary_check.ts || fail "verne's binary differs from Julia on a conformance program"
+  step "The binary writes what Julia does, on the conformance programs (#313)"
+  bun tools/typescript/src/binary_check.ts || fail "verne's binary differs from Julia on a conformance program"
+fi
 
 step "Julia's own tests in the expected-pass set still agree, by both evaluators (#2551)"
 # The ratchet: each program of tests/conformance/julia_tests/passing.txt, extracted from the pinned
@@ -431,6 +445,10 @@ step "Julia's own tests in the expected-pass set still agree, by both evaluators
 # too (#3223): one that now differs and isn't a known difference fails, as a refusal a change lifted into a
 # wrong answer (B98's test/core.jl:8703 and test/show.jl:3603). About three minutes, against `check`'s 40 s.
 bun tools/typescript/src/julia_tests.ts check --all || fail "a program of Julia's own tests left the expected-pass set, or a refused one now differs (julia_tests.ts check --all)"
+if [ $early = yes ]; then
+  echo "Early checks passed for $head. Run the full presubmit before merging."
+  exit 0
+fi
 # The coverage map of this tree (#3236), from that report: presubmit_snapshot.sh keeps it on a pass, and
 # the merge queue commits it onto the batch (`merge_queue.ts coverage`), so main's map is main's own.
 # With it, how far `using PKG` gets through each stdlib package (#3236 layer 3, #3210), as the map's
