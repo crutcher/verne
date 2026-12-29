@@ -99,6 +99,18 @@ test("a removed Rattle name that a Rattle file imports from AnTT for its contrac
   expect(removedButUsed(run, work, "origin/main").map(f => f.detail)).toEqual(["`same_by`: h.rt:1:fn h() -> bool { same_by(1, 1) }"]);
 });
 
+test("a removed Rattle name that a contract names as spec.NAME is not used (B112's s_run_with)", () => {
+  const { work, commit } = fixture();
+  commit("r.rt", "pub fn s_run_with(n: u64) -> u64 { n }\nfn run(n: u64) -> u64\n    ensures { result ≡ spec.s_run_with n }\n{ s_run_with(n) }\n", "define");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("r.rt", "fn run(n: u64) -> u64\n    ensures { result ≡ spec.s_run_with n }\n{ n }\n", "a layer removes the Rattle one");
+  expect(removedButUsed(run, work, "origin/main")).toEqual([]);
+  // a bare call still counts
+  commit("t.rt", "fn t() -> u64 { s_run_with(1) }\n", "a real use");
+  expect(removedButUsed(run, work, "origin/main").map(f => f.detail)).toEqual(["`s_run_with`: t.rt:1:fn t() -> u64 { s_run_with(1) }"]);
+});
+
 test("a removed name that is another module's constructor is not used (B57's foreign)", () => {
   const { work, commit } = fixture();
   commit("e.antt", "pub foreign : ℕ → Bool\nforeign n = true\n", "define");

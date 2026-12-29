@@ -496,8 +496,12 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
       return false;
     };
     const bound = new Map<string, boolean>();
+    // In Rattle, `spec.NAME` in a contract is the AnTT spec's name, not the removed Rattle one (B112: #3535
+    // removed eval's Rattle `s_run_with`; eval_ir.rt's contracts still name `spec.s_run_with`).
+    const specPath = new RegExp(`\\bspec\\.${esc}(?![\\w'\\-])`, "g");
     const uses = parsed.filter(p => {
-      if (!word.test(codeOf(p.text, p.f))) return false;
+      const code = p.f.endsWith(".rt") ? codeOf(p.text, p.f).replace(specPath, "") : codeOf(p.text, p.f);
+      if (!word.test(code)) return false;
       if (!bound.has(p.f)) bound.set(p.f, binds(p.f));
       return !bound.get(p.f);
     });
