@@ -343,7 +343,7 @@ here: each gap is written up as an issue labelled
 [`upstream-rattle`](https://github.com/crutcher/verne/issues?q=label%3Aupstream-rattle), ready to
 send to Rattle's authors, under [ADR 0006](adr/0006-rattle-policy/README.md). These are reports and
 requests from one project's use, not confirmed bugs; Rattle's authors may well see some of them
-differently. Open now, 17:
+differently. Some still need a small program that shows them. Open now, 48:
 
 - **Limiting what code may do**
   - [#556](https://github.com/crutcher/verne/issues/556): no stderr counterpart to the stdout
@@ -355,6 +355,10 @@ differently. Open now, 17:
   - [#1041](https://github.com/crutcher/verne/issues/1041): the clock's `Instant::try_now` has no
     contract, so a program can't claim its times are the clock's.
   - [#1207](https://github.com/crutcher/verne/issues/1207): no way to limit what a test body may do.
+  - [#3745](https://github.com/crutcher/verne/issues/3745): a closure can't call a function that has
+    `io` clauses.
+  - [#3758](https://github.com/crutcher/verne/issues/3758): no way to run machine code that a
+    program generates.
 - **Contracts and macros**
   - [#716](https://github.com/crutcher/verne/issues/716): asks for one answer to a function's
     returns goal and its returns-clause state goal.
@@ -363,6 +367,14 @@ differently. Open now, 17:
     specs written as state monads.
   - [#942](https://github.com/crutcher/verne/issues/942): a macro can't put a contract on a function
     around its caller's code.
+  - [#3755](https://github.com/crutcher/verne/issues/3755): a constant that a spec names can hold at
+    most 10,000 elements.
+  - [#3739](https://github.com/crutcher/verne/issues/3739): a generic impl's trait laws can't be
+    proved in `proofs/`.
+  - [#3737](https://github.com/crutcher/verne/issues/3737): the derived `PartialEq` of a type that
+    holds a `Vec` of itself can't be total.
+  - [#3761](https://github.com/crutcher/verne/issues/3761): a test function's goals can't be
+    answered in `proofs/`.
 - **The prover's facts and tactics**
   - [#573](https://github.com/crutcher/verne/issues/573): a candidate, unconfirmed: a match arm that
     falls through may record no fact.
@@ -376,11 +388,59 @@ differently. Open now, 17:
     remaining variant, so its answer repeats.
   - [#914](https://github.com/crutcher/verne/issues/914): generated fact names shift when an unrelated
     pattern changes.
+  - [#2400](https://github.com/crutcher/verne/issues/2400): the default tactic spends its whole
+    `grind_qf` budget before `grind` proves the goal.
+  - [#3751](https://github.com/crutcher/verne/issues/3751): a data type can't hold a `List` of
+    itself.
+  - [#3748](https://github.com/crutcher/verne/issues/3748): a mutual pair is refused when the fuel
+    falls in only one of the two.
+  - [#3741](https://github.com/crutcher/verne/issues/3741): `grind` runs out of case splits or terms
+    as a definition or a state grows.
+  - [#3742](https://github.com/crutcher/verne/issues/3742): `grind` evaluates a recursion on a large
+    numeral until it runs out.
+  - [#3740](https://github.com/crutcher/verne/issues/3740): `grind_qf` meets its step limit on a bit
+    pattern with large constants.
+  - [#3743](https://github.com/crutcher/verne/issues/3743): `grind` can't conclude that a product is
+    zero only when a factor is.
+  - [#3752](https://github.com/crutcher/verne/issues/3752): `omega` doesn't know that `2 ^ 0 = 1`.
+  - [#3757](https://github.com/crutcher/verne/issues/3757): the default tactic doesn't discharge the
+    side conditions of a rule.
+  - [#3746](https://github.com/crutcher/verne/issues/3746): the default tactic compares only short
+    byte lists, and doesn't evaluate a spec over a table.
+  - [#3747](https://github.com/crutcher/verne/issues/3747): slices of a `&mut [u64]` leave goals
+    that the default tactic doesn't close.
 - **Tools and libraries**
   - [#136](https://github.com/crutcher/verne/issues/136): asks Rattle to export its lemmas about
     number limbs.
   - [#552](https://github.com/crutcher/verne/issues/552): an `--only PREFIX` that matches nothing
     checks nothing, and doesn't say so.
+  - [#2972](https://github.com/crutcher/verne/issues/2972): `rattle_binary` and `rattle_test` take
+    no data files.
+  - [#3763](https://github.com/crutcher/verne/issues/3763): a library that builds can still have a
+    false contract, since some checks run only on a whole program.
+  - [#3753](https://github.com/crutcher/verne/issues/3753): a run with `--only` doesn't check the
+    crate's lemma modules.
+  - [#3760](https://github.com/crutcher/verne/issues/3760): no target that checks only a crate's
+    specs.
+  - [#3754](https://github.com/crutcher/verne/issues/3754): the compiler has no parse-only mode.
+  - [#3744](https://github.com/crutcher/verne/issues/3744): no `include_bytes!`, so files are
+    written out as constant arrays.
+  - [#3762](https://github.com/crutcher/verne/issues/3762): a `rattle_test`'s `size` doesn't
+    lengthen the time limit of one test.
+  - [#3736](https://github.com/crutcher/verne/issues/3736): two crates with the same name can't be
+    linked into one program.
+  - [#3735](https://github.com/crutcher/verne/issues/3735): `antt` alone can't check a module that
+    imports Rattle's core library.
+  - [#3756](https://github.com/crutcher/verne/issues/3756): no safe unwrap whose precondition the
+    caller always has to prove.
+  - [#3749](https://github.com/crutcher/verne/issues/3749): the model doesn't say which NaN an
+    arithmetic operation gives.
+  - [#3759](https://github.com/crutcher/verne/issues/3759): the proved casts between vectors of
+    words and of floats aren't public.
+  - [#3738](https://github.com/crutcher/verne/issues/3738): no lemma turns `extend_from_slice`'s
+    contract into `++` for a `Vec` of tuples.
+  - [#3750](https://github.com/crutcher/verne/issues/3750): asks AnTT to take the general lemmas
+    about ℕ, gcd and bits that Verne proves.
 
 ### Where to start reading
 
