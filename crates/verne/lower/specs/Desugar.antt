@@ -16,7 +16,7 @@ from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, 
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Toplevel, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
-from Rattle.syntax.types use Comparison, Macrocall, StringLit
+from Rattle.syntax.types use Comparison, Macrocall, StringLit, Comprehension, TypedComprehension
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
@@ -30,6 +30,7 @@ from Rattle.ir.specs use Foreign
 from RattleGenerated.Prelude use min
 use Rattle.eval.specs.Ops as eops
 use Rattle.eval.specs.Eval as ev
+from Rattle.eval.specs.BaseNames use is_base_export, is_base_public, is_core_export
 from Rattle.base.specs use ok, thrown, Value, function
 from Rattle.ir.specs use Module, base as m_base
 
@@ -2768,11 +2769,272 @@ doc_of d [] x = cond (doc_only x) (lit l_nothing) (d x)
 doc_of d (p ∷ ps) x = cond (doc_module x) bad (cond (doc_only x) (doc_seq (p ∷ ps) (lit l_nothing))
   (ssa_let doc_ssa (d x) (doc_seq (p ∷ ps) (ssa_ref doc_ssa))))
 
+-- Only a binding visible at the call site can survive until execution. Keep an
+-- opaque head (bad) with its arguments, so validation still visits nested calls.
+abbrev pub known_macro : Expr → List ℕ → Bool
+known_macro (e_sym s sp) t = is_base_export t
+known_macro other t = is_base_export t || is_base_public t
+  || same t (bytes "@as_foreground_task") || same t (bytes "@_lock_ios") || same t (bytes "@handle_as")
+
+-- Whether an expression is the head `h` itself.
+abbrev pub head_is : Head → Expr → Bool
+head_is h (e_head g sp) = same_head g h
+head_is h other = false
+
+abbrev pub qualified : Expr → List ℕ → List ℕ → Bool
+qualified (e_app (e_app (e_head h _) (e_sym m _)) (e_quoted (e_sym x _))) owner name =
+  same_head h (HeadToken Dot) && same m owner && same x name
+qualified other owner name = false
+
+-- A decimal integer literal of at most 18 digits: an `Int` whatever its value.
+abbrev pub small_int : Expr → Bool
+small_int (e_lit (l_int s v) sp) = eqb (IntLiteral.base v) 10 && leb (IntLiteral.digits v) 18
+small_int other = false
+
+-- @static evaluates the condition now. Recognise boolean combinations
+-- of operating system tests and comparisons of platform constants.
+abbrev pub platform_eq : Expr → Expr → Expr → Bool
+platform_eq (e_app (e_head h _) (e_sym t _)) x y = same_head h Call && (same t (bytes "===") || same t (bytes "=="))
+  && ((qualified x (bytes "Sys") (bytes "WORD_SIZE") && small_int y)
+    || ((qualified x (bytes "Sys") (bytes "ARCH") || qualified x (bytes "Sys") (bytes "KERNEL")) && is_qsym y))
+platform_eq other x y = false
+
+abbrev pub platform_atom : Expr → Bool
+platform_atom (e_app (e_head h _) (e_app (e_app (e_head g _) (e_sym m _)) (e_quoted (e_sym x _)))) =
+  same_head h Call && same_head g (HeadToken Dot) && same m (bytes "Sys")
+  && (same x (bytes "iswindows") || same x (bytes "isunix") || same x (bytes "islinux") || same x (bytes "isapple")
+      || same x (bytes "isfreebsd"))
+platform_atom (e_app (e_app (e_head h _) (e_sym t _)) x) = same_head h Macrocall && same t (bytes "@isdefined") && is_sym x
+platform_atom (e_lit (lit_bool b) _) = true
+platform_atom other = false
+
+abbrev pub negation : Expr → Expr → Bool
+negation (e_head h _) (e_sym t _) = same_head h Call && same t (bytes "!")
+negation f x = false
+
+abbrev pub platform_test : Expr → Bool
+platform_test (e_app (e_app f x) y) =
+  cond (head_is (HeadToken AmpAmp) f || head_is (HeadToken BarBar) f) (platform_test x && platform_test y)
+  (cond (negation f x) (platform_test y)
+    (platform_eq f x y || platform_atom (e_app (e_app f x) y)))
+platform_test other = platform_atom other
+
+abbrev pub static_test : Expr → Bool
+static_test (e_app (e_app (e_app (e_head h _) c) a) b) = same_head h (HeadToken KwIf) && platform_test c
+static_test (e_app (e_app (e_head h _) c) a) =
+  (same_head h (HeadToken KwIf) || same_head h (HeadToken AmpAmp) || same_head h (HeadToken BarBar)) && platform_test c
+static_test other = false
+
+
+abbrev pub preserve_args : List Expr → Bool
+preserve_args [] = false
+preserve_args (x ∷ []) = true
+preserve_args (x ∷ y ∷ rest) = is_sym x && preserve_args (y ∷ rest)
+
+-- A positive grammar for a fraction of PCRE. Ordinary atoms, anchors,
+-- escaped characters, alternation, repetition, groups and character classes.
+-- Reject other syntax, including extended mode, rather than ignore it.
+abbrev pub regex_flags : List ℕ → Bool
+regex_flags [] = true
+regex_flags (b ∷ bs) = (eqb b 97 || eqb b 105 || eqb b 109 || eqb b 115) && regex_flags bs
+
+abbrev pub escape : ℕ → Bool
+escape b = (ltb b 48 || (ltb 57 b && ltb b 65) || (ltb 90 b && ltb b 97) || (ltb 122 b && ltb b 128))
+  || eqb b 100 || eqb b 68 || eqb b 115 || eqb b 83 || eqb b 119 || eqb b 87
+  || eqb b 110 || eqb b 114 || eqb b 116 || eqb b 101 || eqb b 48
+
+-- 0, 1, 2 are before an atom, after an atom and after a quantifier.
+-- 3, 4 open a group. 5..8 and 12 scan a class, retaining the start
+-- byte for a range. 9 introduces an escape, 10 and 11 quote, 255 fails.
+abbrev pub regex_step : ℕ → ℕ → ℕ → ℕ
+regex_step k prev b =
+  cond (eqb k 4) (cond (eqb b 58) 0 255)
+  (cond (eqb k 8) (cond (escape b) 12 255)
+  (cond (eqb k 9) (cond (eqb b 81) 10 (cond (escape b) 1 255))
+  (cond (eqb k 10) (cond (eqb b 92) 11 10)
+  (cond (eqb k 11) (cond (eqb b 69) 0 (cond (eqb b 92) 11 10))
+  (cond (leb 32 k) (cond (eqb b 93) 1 (cond (leb k b && ltb b 127 && not (eqb b 92) && not (eqb b 91)) 12 255))
+  (cond (leb 5 k)
+    (cond (eqb b 93) (cond (eqb k 7 || eqb k 12) 1 255)
+    (cond (eqb k 5 && eqb b 94) 6
+    (cond (eqb b 92) 8
+    (cond (ltb b 32 || leb 127 b || eqb b 91) 255
+    (cond (eqb b 45) (cond (eqb k 7) prev (cond (eqb k 12) 255 7)) 7)))))
+  (cond (eqb k 3 && eqb b 63) 4
+  (cond (eqb k 2 && (eqb b 63 || eqb b 43)) 0
+  (cond (eqb b 42 || eqb b 43 || eqb b 63) (cond (eqb k 1) 2 255)
+  (cond (eqb b 123) 255
+  (cond (eqb b 40) 3
+  (cond (eqb b 91) 5
+  (cond (eqb b 92) 9
+  (cond (eqb b 94 || eqb b 36 || eqb b 124) 0 1))))))))))))))
+
+abbrev pub regex_text : ℕ → ℕ → ℕ → List ℕ → Bool
+regex_text k prev depth [] = eqb depth 0 && (ltb k 3 || eqb k 10 || eqb k 11)
+regex_text k prev depth (b ∷ bs) =
+  let next = regex_step k prev b in
+  not (eqb next 255) && cond (eqb next 3)
+    (ltb depth 100 && regex_text next b (min (depth + 1) 18446744073709551615) bs)
+    (cond (ltb k 4 && eqb b 41) (not (eqb depth 0) && regex_text next b (depth - 1) bs)
+      (regex_text next b depth bs))
+
+abbrev pub regex_args : List Expr → Bool
+regex_args (e_lit (l_str s) sp ∷ []) = leb (length s) 1024 && regex_text 0 0 0 s
+regex_args (e_lit (l_str s) sp ∷ e_lit (l_str f) fp ∷ []) =
+  leb (length s) 1024 && leb (length f) 1024 && regex_flags f && regex_text 0 0 0 s
+regex_args other = false
+abbrev pub submodule : Expr → List ℕ → List ℕ → Bool
+submodule (e_app (e_app (e_head h _) m) (e_quoted (e_sym x _))) owner name =
+  same_head h (HeadToken Dot) && qualified m (bytes "Base") owner && same x name
+submodule other owner name = false
+
+abbrev pub loop_body : Expr → Bool
+loop_body body = doc_root (HeadToken KwFor) body || doc_root Comprehension body || doc_root TypedComprehension body
+
+abbrev pub schedule : Expr → Bool
+schedule (e_quoted (e_sym t _)) = same t (bytes "static") || same t (bytes "dynamic") || same t (bytes "greedy")
+schedule other = false
+
+abbrev pub threaded : List Expr → Bool
+threaded [] = false
+threaded (x ∷ []) = loop_body x
+threaded (x ∷ body ∷ xs) = loop_body body && eqb (length xs) 0 && schedule x
+
+abbrev pub callback : Expr → Bool
+callback (e_sym t _) = is_base_export t
+callback x = doc_root (HeadToken Dollar) x || doc_root (HeadToken Arrow) x || doc_root (HeadToken KwFunction) x
+
+abbrev pub cpu_args : List Expr → Bool
+cpu_args [] = true
+cpu_args (e_lit (l_str _) _ ∷ rest) = cpu_args rest
+cpu_args (x ∷ rest) = is_sym x && cpu_args rest
+
+abbrev pub simd_args : Expr → List Expr → Bool
+simd_args x [] = doc_root (HeadToken KwFor) x && not (has_jump x)
+simd_args (e_sym name _) (body ∷ rest) = same name (bytes "ivdep") && eqb (length rest) 0 && doc_root (HeadToken KwFor) body && not (has_jump body)
+simd_args x other = false
+
+-- A decimal version with one to three components that fit in UInt32.
+abbrev pub version_digits : ℕ → ℕ → List ℕ → Bool
+version_digits dots n [] = not (eqb n 0)
+version_digits dots n (b ∷ bs) = cond (eqb b 46)
+  (not (eqb n 0) && ltb dots 2 && version_digits (min (dots + 1) 18446744073709551615) 0 bs)
+  (leb 48 b && leb b 57 && ltb n 9 && version_digits dots (min (n + 1) 18446744073709551615) bs)
+
+abbrev pub version_arg : Expr → Bool
+version_arg (e_lit (l_str s) _) = version_digits 0 0 s
+version_arg other = false
+
+-- A byte literal runs Base.unescape_string during expansion.
+abbrev pub byte_arg : Expr → Bool
+byte_arg (e_lit (l_str s) _) = elim (Rattle.eval.specs.Text.unescape s) [ | ok v ↦ true | thrown e ↦ false ]
+byte_arg other = false
+
+-- A plain command can contain quoted words and interpolations. Leave shell
+-- operators (including redirects and pipelines) to the command parser.
+abbrev pub command_meta : ℕ → Bool
+command_meta b = eqb b 35 || eqb b 123 || eqb b 125 || eqb b 91 || eqb b 93 || eqb b 60 || eqb b 62
+  || eqb b 124 || eqb b 38 || eqb b 42 || eqb b 63 || eqb b 59
+
+abbrev pub command_text : ℕ → ℕ → Bool → Bool → List ℕ → Bool
+command_text q d esc dollar [] = eqb q 0 && eqb d 0 && not esc && not dollar
+command_text q d esc dollar (b ∷ bs) =
+  cond esc (command_text q d false false bs)
+  (cond (eqb q 39) (command_text (cond (eqb b 39) 0 q) d false false bs)
+  (cond (eqb b 92) (command_text q d true false bs)
+  (cond (eqb b 34 || (eqb q 0 && eqb b 39)) (command_text (cond (eqb b q) 0 b) d false false bs)
+  (cond (eqb b 40 && (dollar || ltb 0 d)) (command_text q (min (d + 1) 18446744073709551615) false false bs)
+  (cond (eqb b 41 && ltb 0 d) (command_text q (d - 1) false false bs)
+    ((not (eqb q 0) || not (eqb d 0) || not (command_meta b || eqb b 40 || eqb b 41))
+      && not (dollar && leb b 32) && command_text q d false (eqb b 36) bs))))))
+
+abbrev pub command_args : List Expr → Bool
+command_args (e_lit (l_str s) _ ∷ []) = leb (length s) 1024 && command_text 0 0 false false s
+command_args other = false
+
+-- Base.destructure_callex accepts calls, reads and writes of properties or indices.
+abbrev pub location : Expr → Bool
+location e = doc_root Ref e || doc_root (HeadToken Dot) e
+
+abbrev pub invoke_write : Expr → Bool
+invoke_write (e_app (e_app (e_head h _) l) r) = same_head h (HeadToken Eq) && location l
+invoke_write other = false
+
+abbrev pub callback_type : Expr → Bool
+callback_type (e_sym t _) = is_base_export t
+callback_type (e_app (e_head h _) (e_sym t _)) = same_head h Curly && is_base_export t
+callback_type (e_app f a) = callback_type f
+callback_type other = false
+
+abbrev pub callback_tuple : Expr → Bool
+callback_tuple (e_app f a) = callback_type a && callback_tuple f
+callback_tuple other = head_is Tuple other
+
+abbrev pub callback_types : List Expr → Bool
+callback_types (rt ∷ args ∷ []) = callback_type rt && callback_tuple args
+callback_types other = false
+
+abbrev pub ordinary_args : List ℕ → List Expr → Bool
+ordinary_args t xs =
+  cond (same t (bytes "@lock") || same t (bytes "@acquire") || same t (bytes "@_lock_ios") || same t (bytes "@handle_as")) (eqb (length xs) 1)
+  (cond (same t (bytes "@time") || same t (bytes "@timev") || same t (bytes "@eval")) (leb (length xs) 1)
+  (cond (same t (bytes "@show") || same t (bytes "@assert") || same t (bytes "@warn") || same t (bytes "@debug")
+      || same t (bytes "@error") || same t (bytes "@info") || same t (bytes "@something") || same t (bytes "@coalesce")) true
+    (eqb (length xs) 0 && not (same t (bytes "@goto") || same t (bytes "@label")
+      || same t (bytes "@int128_str") || same t (bytes "@uint128_str") || same t (bytes "@generated")
+      || same t (bytes "@enum") || same t (bytes "@deprecate") || same t (bytes "@__FUNCTION__")
+      || same t (bytes "@inbounds") || same t (bytes "@boundscheck") || same t (bytes "@__MODULE__") || same t (bytes "@locals")))))
+
+abbrev pub delayed_args : List ℕ → List Expr → Bool
+delayed_args t [] = same t (bytes "@show") || same t (bytes "@__MODULE__")
+  || same t (bytes "@__FUNCTION__") || same t (bytes "@locals")
+delayed_args t (x ∷ xs) =
+  cond (same t (bytes "@b_str")) (eqb (length xs) 0 && byte_arg x)
+  (cond (same t (bytes "@v_str")) (eqb (length xs) 0 && version_arg x)
+  (cond (same t (bytes "@isdefined")) (is_sym x && eqb (length xs) 0)
+  (cond (same t (bytes "@static")) (static_test x && eqb (length xs) 0)
+  (cond (same t (bytes "@view")) (doc_root Ref x && eqb (length xs) 0)
+  (cond (same t (bytes "@cpu_supports")) (is_sym x && not (eqb (length xs) 0) && cpu_args xs)
+  (cond (same t (bytes "@cfunction")) (callback x && callback_types xs)
+  (cond (same t (bytes "@invoke") || same t (bytes "@invokelatest"))
+    (eqb (length xs) 0 && (doc_root Call x || location x || invoke_write x))
+  (cond (same t (bytes "@threadcall")) (leb 2 (length xs))
+  (cond (same t (bytes "@simd")) (simd_args x xs) (ordinary_args t xs))))))))))
+abbrev pub qualified_delay : Expr → List Expr → Bool
+qualified_delay (e_global owner name _) xs = same owner (bytes "Core") && same name (bytes "@cmd") && command_args xs
+qualified_delay m xs = (qualified m (bytes "GC") (bytes "@preserve") && preserve_args xs)
+  || (qualified m (bytes "Threads") (bytes "@spawn") && (eqb (length xs) 1 || eqb (length xs) 2))
+  || (qualified m (bytes "Threads") (bytes "@threads") && threaded xs)
+  || (submodule m (bytes "ScopedValues") (bytes "@with") && leb 2 (length xs))
+
+-- Some arguments have no core representation yet. Check the names before
+-- those subtrees are lost. A quote is data, as in source_in.
+abbrev pub nested_names : Expr → Bool
+nested_names (e_app (e_head h _) a) = same_head h (HeadToken KwQuote) ||
+  cond (same_head h Macrocall)
+    (elim (macro_name_of a) [ | some t ↦ known_macro a t | none ↦ true ])
+    (nested_names a)
+nested_names (e_app f a) = nested_names f && nested_names a
+nested_names other = true
+
+abbrev pub argument_names : List Expr → Bool
+argument_names [] = true
+argument_names (x ∷ xs) = nested_names x && argument_names xs
+
+abbrev pub deferrable : Expr → List Expr → Bool
+deferrable m xs = argument_names xs && elim (macro_name_of m) [
+  | some t ↦ known_macro m t && cond (same t (bytes "@r_str")) (regex_args xs) (delayed_args t xs)
+  | none ↦ qualified_delay m xs ]
+
+abbrev pub residual : Head → List Expr → Core
+residual h (m ∷ xs) = cond (deferrable m xs) bad (head h)
+residual h [] = head h
+
 -- An annotation macro's call, by `annot_kind` (#2077): kept, `nothing`, its last argument, `false` or `true`.
 abbrev pub by_annot : (Expr → Core) → Head → List Expr → List Expr → ℕ → Core
 by_annot d h args xs k = cond (eqb k 1) (lit l_nothing)
   (cond (eqb k 2) (elim (last_of xs) [ | some x ↦ d x | none ↦ bad ])
-  (cond (eqb k 3) (lit (lit_bool false)) (cond (eqb k 4) (lit (lit_bool true)) (generic d h args))))
+  (cond (eqb k 3) (lit (lit_bool false)) (cond (eqb k 4) (lit (lit_bool true)) (capply (residual h args) (map d args)))))
 
 -- The annotation macros that `Base` exports, which a program's `Main` sees by their bare names; the others
 -- (`@propagate_inbounds`, `@constprop`, `@assume_effects`, `@nospecializeinfer`, `@_boundscheck`, the
@@ -2873,16 +3135,31 @@ replace_of d h args other = generic d h args
 abbrev pub atomic_kind : List ℕ → ℕ
 atomic_kind t = cond (same t (bytes "@atomic")) 6 (cond (same t (bytes "@atomicswap")) 7 (cond (same t (bytes "@atomicreplace")) 8 0))
 
+-- The remaining atomic operations expand on a field or indexed location.
+-- An assignment to a local, for example, fails during expansion.
+abbrev pub atomic_write : Expr → Bool
+atomic_write (e_app (e_app (e_named _ _) l) r) = location l
+atomic_write (e_app (e_app (e_head h _) l) r) = same_head h (HeadToken Eq) && doc_root Ref l
+atomic_write other = false
+
+abbrev pub atomic_later : List Expr → Bool
+atomic_later (e ∷ []) = atomic_write e
+atomic_later (order ∷ e ∷ []) = atomic_write e
+atomic_later (l ∷ op ∷ r ∷ []) = location l && is_sym op
+atomic_later other = false
+
 -- An atomic macro's call by its kind `k` (`atomic_kind`).
 abbrev pub atomics_of : (Expr → Core) → Head → ℕ → List Expr → List Expr → Core
-atomics_of d h k args xs = cond (eqb k 6) (atomic_of d h args xs) (cond (eqb k 7) (swap_of d h args xs) (replace_of d h args xs))
+atomics_of d h k args xs = cond (eqb k 6)
+  (cond (atomic_later xs) (capply bad (map d args)) (atomic_of d h args xs))
+  (cond (eqb k 7) (swap_of d h args xs) (replace_of d h args xs))
 
 abbrev pub annot_of : (Expr → Core) → Head → List Expr → Core
 annot_of d h (m ∷ xs) = elim (macro_name_of m) [
   | some t ↦ cond (eqb (atomic_kind t) 0)
       (cond (same t (bytes "@ccall")) (ccall_macro_of d xs) (by_annot d h (m ∷ xs) xs (own_kind m (cond (macro_seen m t) (annot_kind t xs) 0))))
       (atomics_of d h (atomic_kind t) (m ∷ xs) xs)
-  | none ↦ generic d h (m ∷ xs)
+  | none ↦ capply (residual h (m ∷ xs)) (map d (m ∷ xs))
 ]
 annot_of d h [] = generic d h []
 
@@ -2912,11 +3189,6 @@ base_macro (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts))) =
   cond (same_head h (HeadToken Dot) && same b (bytes "Base") && annot_name t) (e_global (bytes "Base") t ts)
     (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts)))
 base_macro other = other
-
--- Whether an expression is the head `h` itself.
-abbrev pub head_is : Head → Expr → Bool
-head_is h (e_head g sp) = same_head g h
-head_is h other = false
 
 -- A statement of `Base`, each macro call's name resolved there (`base_macro`), and nothing below a `quote`.
 abbrev pub in_base : Expr → Expr
@@ -2955,11 +3227,6 @@ abbrev pub experimental_macro : List ℕ → Expr → Bool
 experimental_macro x (e_app (e_app (e_head h sp) p) (e_quoted (e_sym t ts))) =
   same_head h (HeadToken Dot) && same t x && experimental_path p
 experimental_macro x other = false
-
--- A decimal integer literal of at most 18 digits: an `Int` whatever its value.
-abbrev pub small_int : Expr → Bool
-small_int (e_lit (l_int s v) sp) = eqb (IntLiteral.base v) 10 && leb (IntLiteral.digits v) 18
-small_int other = false
 
 -- A decimal integer literal from 1 to 4, unsigned: the `n` rc1's `@max_methods n` takes.
 abbrev pub method_level : Expr → Bool
@@ -3016,11 +3283,11 @@ check_macro_body d args fallback =
 -- `@max_methods n`, `nothing` (`inert_meta_of`, #3251, #3267); an annotation macro (`annot_of`, #2077) or `@ccall` (`ccall_macro_of`, #2083); any
 -- other, the head over its arguments, which no evaluator runs.
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
-macrocall_of d h args = cond (label_args args) unexpanded (cond (inert_meta_of args) (lit l_nothing)
-  (elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ]))
+macrocall_of d h args = elim (doc_target args) [ | some px ↦ doc_of d (map d px.0) px.1 | none ↦ annot_of d h args ]
 
 abbrev pub checked_macro : (Expr → Core) → Head → List Expr → Core
-checked_macro d h args = cond (label_args args) unexpanded (check_macro_body d args (macrocall_of d h args))
+checked_macro d h args = cond (label_args args) unexpanded
+  (check_macro_body d args (cond (inert_meta_of args) (lit l_nothing) (macrocall_of d h args)))
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, `const x = v` (#1867), implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
@@ -3565,16 +3832,34 @@ abbrev pub shortcut : List ℕ → Bool
 shortcut x = exported_name x || same x (bytes "@ccall") || not (eqb (atomic_kind x) 0)
   || same x (bytes "@__FILE__") || same x (bytes "@__DIR__") || same x (bytes "@__LINE__")
 
+abbrev pub macro_id : List ℕ → Bool
+macro_id [] = false
+macro_id (b ∷ bs) = eqb b 64
+
+abbrev pub shadow : Expr → Option (List ℕ)
+shadow (e_app (e_head h _) a) = cond (same_head h (HeadToken KwConst)) (shadow a) none
+shadow (e_app (e_app (e_head h _) (e_sym x _)) a) = cond (same_head h (HeadToken Eq)) (some x) none
+shadow other = none
+
+abbrev pub watched : List ℕ → Bool
+watched x = macro_id x || same x (bytes "Sys") || same x (bytes "GC") || same x (bytes "Threads")
+
 abbrev pub bind_macro : MacroScope → ℕ → Bool → List ℕ → List ℕ → MacroScope
 bind_macro s k direct t x = cond (eqb k 0 || eqb k 5) s
   (cond (same x (bytes "Base"))
     (record { has_base = same t x; uses_base = s.uses_base || (eqb k 1 && same t x); renamed = s.renamed })
-    (cond (shortcut x)
-      (let origin = cond ((direct || eqb k 3) && shortcut t) t [] in
+    (cond (watched x)
+      (let origin = cond ((direct || eqb k 3) && (not (shortcut x) || shortcut t)) t [] in
        record { has_base = s.has_base; uses_base = s.uses_base; renamed = s.renamed ++ ((x, origin) ∷ []) }) s))
 
 abbrev pub note_macro : MacroScope → Expr → Expr → MacroScope
-note_macro s f a = elim (macro_item a) [ | none ↦ s | some item ↦ bind_macro s (import_list f) item.0 item.1 item.2 ]
+note_macro s f a = cond (eqb (import_list f) 5)
+  (elim (shadow a) [
+    | some x ↦ cond (same x (bytes "Base"))
+        (record { has_base = false; uses_base = s.uses_base; renamed = s.renamed }) (cond (watched x)
+        (record { has_base = s.has_base; uses_base = s.uses_base; renamed = s.renamed ++ ((x, []) ∷ []) }) s)
+    | none ↦ s ])
+  (elim (macro_item a) [ | none ↦ s | some item ↦ bind_macro s (import_list f) item.0 item.1 item.2 ])
 
 abbrev pub macro_binding : List (List ℕ × List ℕ) → List ℕ → Bool → List ℕ
 macro_binding [] x std = cond std x []
@@ -3584,13 +3869,25 @@ macro_binding ((y, t) ∷ rest) x std = cond (same x y) t (macro_binding rest x 
 abbrev pub stopped : Span → Expr
 stopped sp = e_global (bytes "Core") (bytes "#unexpanded") sp
 
+abbrev pub original : MacroScope → List ℕ → Bool
+original s x = same (macro_binding (reverse s.renamed) x s.uses_base) x
+
+abbrev pub blocked : MacroScope → Expr → Bool
+blocked s x =
+  ((qualified x (bytes "Threads") (bytes "@spawn") || qualified x (bytes "Threads") (bytes "@threads"))
+    && not (original s (bytes "Threads")))
+  || (submodule x (bytes "ScopedValues") (bytes "@with") && not s.has_base)
+  || (qualified x (bytes "GC") (bytes "@preserve") && not (original s (bytes "GC")))
+  || elim (macro_name_of x) [
+    | some t ↦ (not s.has_base && macro_id t) || (same t (bytes "@static") && not (original s (bytes "Sys")))
+    | none ↦ false ]
+
 abbrev pub macro_prefix : MacroScope → Expr → Expr → Expr
-macro_prefix s h (e_sym t sp) = cond (shortcut t)
-  (let m = macro_binding (reverse s.renamed) t s.uses_base in
-   cond (eqb (length m) 0) (stopped sp) (e_app h (e_sym m sp))) (e_app h (e_sym t sp))
-macro_prefix s (e_head g sp) x = elim (macro_name_of x) [
-  | some t ↦ cond (not s.has_base && shortcut t) (stopped sp) (e_app (e_head g sp) x)
-  | none ↦ e_app (e_head g sp) x ]
+macro_prefix s h (e_sym t sp) = cond (macro_id t)
+  (let m = macro_binding (reverse s.renamed) t (s.uses_base || is_core_export t) in
+   cond (eqb (length m) 0 || (same m (bytes "@static") && not (original s (bytes "Sys"))))
+     (stopped sp) (e_app h (e_sym m sp))) (e_app h (e_sym t sp))
+macro_prefix s (e_head g sp) x = cond (blocked s x) (stopped sp) (e_app (e_head g sp) x)
 macro_prefix s h x = e_app h x
 
 -- Source comparisons use the program's bindings. A quote is data. Each module starts

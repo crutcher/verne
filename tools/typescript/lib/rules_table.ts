@@ -557,7 +557,7 @@ println((f(()), f((1,))))`,
 \`()\` matches the signature, but has no element that says what \`T\` is. The method runs all the same, and reading
 \`T\` throws an \`UndefVarError\`. Base has a method that counts on it, and a comment that says so
 ([\`reduce_empty_iter\`](julia:base/reduce.jl#L385)).`,
-        refused: { code: "R102", liftedBy: [2611] },
+        refused: { code: "R2500", liftedBy: [2611] },
       },
       {
         slug: "datatype_method",
