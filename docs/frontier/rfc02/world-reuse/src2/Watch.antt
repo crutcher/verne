@@ -1,0 +1,165 @@
+-- One concrete Main call. A registration holds the question, the
+-- original answer and the (immutable) body vector it was compiled with.
+-- New rows and new code are welcome. The caller supplies the current
+-- frame. No frame identity follows from the method world.
+from Prim.Native.Nat use ℕ, ◌^◌
+from native.List use get_elem?, get_or, length
+from native.Bool use eqb, leb, ltb
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Bool use Bool, true, false, not, ◌&&◌
+from Rattle.ir.specs use Operand, global, main
+from Rattle.base.specs use Value, Outcome, ok, nothing
+from Rattle.dispatch.types use Entry, Dispatched, Runs
+from Rattle.types.specs.Sets use wf_from
+from Rattle.eval.specs.Store use seals_of
+from Rattle.eval.specs.Define use with_store
+from Rattle.eval.specs.Builtins use builtin_of
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Unheld as uh
+use Rattle.eval.specs.EvalIr as e
+from Rattle.Window use Stamp, recordLookup
+from Rattle.Selection use db, tuple, Edge
+use Rattle.Values as v
+
+pub record Query : Type 0 where
+  pub ci : Code
+  pub name : List ℕ
+  pub args : List Operand
+  pub prefix : List Code
+
+pub record Env : Type 0 where
+  pub m : e.Machine
+  pub extra : List Code
+
+abbrev pub books : Query → Env → Option (List Code)
+books q w = some (q.prefix ++ w.extra)
+
+abbrev pub age : Env → ℕ
+age w = e.frame_at w.m
+
+abbrev pub reads : Code → e.Machine → List Operand → List Outcome
+reads ci m [] = []
+reads ci m (x ∷ xs) = e.read ci x m ∷ reads ci m xs
+
+abbrev pub matches : List Outcome → List Value → Bool
+matches [] [] = true
+matches (x ∷ xs) (y ∷ ys) = v.holds x y && matches xs ys
+matches xs ys = false
+
+-- Defaults make capture total. The writer must check every answer,
+-- including the first one, before it will issue a positive verdict.
+abbrev pub unbox : Outcome → Value
+unbox (ok v) = v
+unbox _ = nothing
+
+abbrev pub unpack : List Outcome → List Value
+unpack [] = []
+unpack (x ∷ xs) = unbox x ∷ unpack xs
+
+abbrev pub index : Dispatched → ℕ
+index (Runs i) = i
+index _ = 0
+
+abbrev pub handle : Option ℕ → ℕ
+handle (some i) = i
+handle none = 0
+
+abbrev pub lookup : Env → Value → List Value → Stamp
+lookup w f vs =
+  let t = tuple w.m f vs in
+  let ds = db w.m in
+  recordLookup t.0 ds.decls ds.g ds.table (age w) (handle t.1)
+
+pub record Plan : Type 0 where
+  pub f : Value
+  pub vs : List Value
+  pub stamp : Stamp
+  pub address : ℕ
+  pub packed : List Value
+  pub statics : List (Option Value)
+
+abbrev pub edge : Query → Plan → Edge
+edge q p = record {
+  index = index p.stamp.answer; address = p.address;
+  code = get_or q.prefix p.address q.ci; args = p.packed; slots = p.statics }
+
+abbrev pub statics : Env → Value → List Value → ℕ → ℕ → List (Option Value)
+statics w f vs ct k =
+  (e.statics_at (with_store (tuple w.m f vs).0 (db w.m)) (age w) ct k).1
+
+abbrev pub capture : Query → Env → Plan
+capture q w =
+  let f = unbox (e.read q.ci (global main q.name) w.m) in
+  let vs = unpack (reads q.ci w.m q.args) in
+  let s = lookup w f vs in
+  let k = index s.answer in
+  let a : ℕ = elim (get_elem? (db w.m).table k) [ | some r ↦ r.method | none ↦ 0 ] in
+  let args = e.args_for (get_or q.prefix a q.ci) vs in
+  record { f = f; vs = vs; stamp = s; address = a;
+    packed = elim args [ | some xs ↦ xs | none ↦ [] ]; statics = statics w f vs s.ct k }
+
+-- The writer tests the saved prediction. A different input, a miss,
+-- ambiguity or a refusal always fails. The fresh type handle can differ.
+abbrev pub present : {A : Type 0} → Option A → Bool
+present none = false
+present (some _) = true
+
+abbrev pub wins : Dispatched → ℕ → Bool
+wins (Runs i) k = eqb i k
+wins x k = false
+
+abbrev pub points : Option Entry → ℕ → Bool
+points (some r) a = eqb r.method a
+points none a = false
+
+abbrev pub packed : Option (List Value) → List Value → Bool
+packed (some xs) ys = v.all v.same xs ys
+packed none ys = false
+
+pub record Evidence : Type 0 where
+  pub inputs : List Outcome
+  pub builtin : Option (List ℕ)
+  pub sealed : Bool
+  pub ct : Option ℕ
+  pub valid : Bool
+  pub fresh : Stamp
+  pub unheld : Bool
+  pub row : Option Entry
+  pub exists : Bool
+  pub pack : Option (List Value)
+  pub slots : List (Option Value)
+
+abbrev pub observe : Query → Plan → Env → Stamp → Evidence
+observe q p w fresh =
+  let a = edge q p in
+  let ds = db w.m in
+  let seals = seals_of w.m.process in
+  let t = tuple w.m p.f p.vs in
+  let ct = handle t.1 in
+  let win = Runs a.index in
+  record {
+    inputs = reads q.ci w.m (global main q.name ∷ q.args);
+    builtin = builtin_of p.f; sealed = e.made_value seals p.f;
+    ct = t.1;
+    valid = ltb ct (2 ^ 32) && leb (length t.0) (2 ^ 32) && wf_from t.0 0;
+    fresh = fresh;
+    unheld = uh.unheld t.0 ds.decls (e.fn_name p.f) ct
+      (uh.win_ids t.0 ds.decls ds.table win)
+      (uh.win_own seals (with_store t.0 ds) win);
+    row = get_elem? ds.table a.index;
+    exists = present (get_elem? q.prefix a.address);
+    pack = e.args_for a.code p.vs;
+    slots = statics w p.f p.vs ct a.index }
+
+abbrev pub ask : Query → Plan → Env → Evidence
+ask q p w = observe q p w (lookup w p.f p.vs)
+
+abbrev pub fits : Plan → Evidence → Bool
+fits p h =
+  ((matches h.inputs (p.f ∷ p.vs) && not (present h.builtin)) && not h.sealed) &&
+  ((present h.ct && h.valid) && (wins h.fresh.answer (index p.stamp.answer) && not h.unheld)) &&
+  ((points h.row p.address && h.exists) && (packed h.pack p.packed && v.all v.cell h.slots p.statics))
+
+abbrev pub post : Query → Plan → Env → Bool
+post q p w = fits p (ask q p w)

@@ -1,0 +1,131 @@
+-- The writer can maintain the blocker count from touched slots. A
+-- patch records both versions, even for a retirement. Untouched rows
+-- must keep visibility over this age step (see Window.stable).
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from native.List use length, get_elem?
+from native.Bool use eqb
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true
+from std.Option use some
+from std.Path use refl, ◌≡◌, ◌∙◌
+from Rattle.dispatch.types use Entry, Runs
+from Rattle.dispatch.specs use dispatch
+from Rattle.Blockers use Key, count, cost, recover
+from Rattle.Delta use Same
+
+pub data Patch : Type 0 where
+  birth : ℕ → Entry → Patch
+  rewrite : ℕ → Entry → Entry → Patch
+  tick : Patch
+
+pub record Edit : Type 0 where
+  pub age : ℕ
+  pub patch : Patch
+
+abbrev pub update : Key → ℕ → ℕ → ℕ → Patch → ℕ
+update p w u n (birth j r) = n + cost p u j r
+update p w u n (rewrite j r s) = n - cost p w j r + cost p u j s
+update p w u n tick = n
+
+abbrev pub advance : Key → ℕ → ℕ → List Edit → ℕ
+advance p w n [] = n
+advance p w n (e ∷ es) = advance p e.age (update p w e.age n e.patch) es
+
+abbrev pub final : ℕ → List Edit → ℕ
+final w [] = w
+final w (e ∷ es) = final e.age es
+
+-- These are conditions on the writer. Neither the reader nor update
+-- receives the untouched prefix or suffix.
+abbrev pub Aligned : ℕ → List Entry → ℕ → Patch → List Entry → Type 0
+Aligned w t u (birth j r) v = (j ≡ length t) × (v ≡ t ++ [ r ]) × Same w u t
+Aligned w t u (rewrite j r s) v =
+  (xs ys : List Entry) × (j ≡ length xs) × (t ≡ xs ++ (r ∷ ys)) ×
+    (v ≡ xs ++ (s ∷ ys)) × Same w u xs × Same w u ys
+Aligned w t u tick v = (v ≡ t) × Same w u t
+
+abbrev pub History : ℕ → List Entry → List Edit → List Entry → Type 0
+History w t [] v = t ≡ v
+History w t (e ∷ es) v = (m : List Entry) × Aligned w t e.age e.patch m × History e.age m es v
+
+stable : (p : Key) (w u i : ℕ) (xs : List Entry) → Same w u xs →
+  count p u i xs ≡ count p w i xs
+stable p w u i [] h = refl
+stable p w u i (x ∷ xs) h =
+  let a : cost p u i x ≡ cost p w i x = rw h.0 refl in
+  rw (a, stable p w u (suc i) xs h.1) refl
+
+split : (p : Key) (w i : ℕ) (xs ys : List Entry) →
+  count p w i (xs ++ ys) ≡ count p w i xs + count p w (i + length xs) ys
+split p w i [] ys =
+  let z : i + zero ≡ i = omega in rw z (omega)
+split p w i (x ∷ xs) ys =
+  let a = split p w (suc i) xs ys in
+  let b : i + length (x ∷ xs) ≡ suc i + length xs = omega in
+  rw (a, b) (omega)
+
+cut : (p : Key) (w : ℕ) (xs ys : List Entry) (x : Entry) →
+  count p w 0 (xs ++ (x ∷ ys)) ≡
+    count p w 0 xs + (cost p w (length xs) x + count p w (suc (length xs)) ys)
+cut p w xs ys x =
+  let z : 0 + length xs ≡ length xs = omega in
+  split p w 0 xs (x ∷ ys) ∙ rw z refl
+
+pub one : (p : Key) (w : ℕ) (t : List Entry) (u : ℕ) (e : Patch) (v : List Entry) →
+  Aligned w t u e v → update p w u (count p w 0 t) e ≡ count p u 0 v
+one p w t u tick v h = rw (h.0, stable p w u 0 t h.1) refl
+one p w t u (birth j r) v h =
+  rw (h.0, h.1, cut p u t [] r, stable p w u 0 t h.2) (omega)
+one p w t u (rewrite j r s) v h =
+  let xs = h.0 in
+  let ys = h.1 in
+  rw (h.2, h.3, h.4, cut p w xs ys r, cut p u xs ys s,
+    stable p w u 0 xs h.5, stable p w u (suc (length xs)) ys h.6) (omega)
+
+pub exact : (p : Key) (w : ℕ) (t : List Entry) (es : List Edit) (v : List Entry) →
+  History w t es v → advance p w (count p w 0 t) es ≡ count p (final w es) 0 v
+exact p w t [] v h = rw h refl
+exact p w t (e ∷ es) v h =
+  rw (one p w t e.age e.patch h.0 h.1) (exact p e.age h.0 es v h.2)
+
+abbrev Slot : List Entry → ℕ → Type 0
+Slot t k = (r : Entry) × (get_elem? t k ≡ some r)
+
+grow : (xs ys : List Entry) (k : ℕ) → Slot xs k → Slot (xs ++ ys) k
+grow [] ys k h = absurd (cc (h.1))
+grow (x ∷ xs) ys zero h = (x, refl)
+grow (x ∷ xs) ys (suc k) h = grow xs ys k h
+
+change : (xs ys : List Entry) (a b : Entry) (k : ℕ) →
+  Slot (xs ++ (a ∷ ys)) k → Slot (xs ++ (b ∷ ys)) k
+change [] ys a b zero h = (b, refl)
+change [] ys a b (suc k) h = h
+change (x ∷ xs) ys a b zero h = (x, refl)
+change (x ∷ xs) ys a b (suc k) h = change xs ys a b k h
+
+persists : (k w : ℕ) (t : List Entry) (u : ℕ) (e : Patch) (v : List Entry) →
+  Aligned w t u e v → Slot t k → Slot v k
+persists k w t u tick v h s = rw h.0 s
+persists k w t u (birth j r) v h s = rw h.1 (grow t [ r ] k s)
+persists k w t u (rewrite j r a) v h s =
+  rw h.4 (change h.0 h.1 r a k (rw (← h.3) s))
+
+slot : (k w : ℕ) (t : List Entry) (es : List Edit) (v : List Entry) →
+  History w t es v → Slot t k → Slot v k
+slot k w t [] v h s = rw (← h) s
+slot k w t (e ∷ es) v h s =
+  slot k e.age h.0 es v h.2 (persists k w t e.age e.patch h.0 h.1 s)
+
+abbrev pub valid : ℕ → Bool
+valid n = eqb n 0
+
+-- Only the original table is read at registration. A zero count now
+-- supplies both the identity of the final row and the dispatch verdict.
+pub keep : (p : Key) (w : ℕ) (t : List Entry) (es : List Edit) (v : List Entry) →
+  History w t es v → get_elem? t p.k ≡ some p.winner →
+  valid (advance p w (count p w 0 t) es) ≡ true →
+  (get_elem? v p.k ≡ some p.winner) ×
+  (dispatch p.st p.ds p.g v (final w es) p.ct ≡ Runs p.k)
+keep p w t es v h pivot bit =
+  let z = exact p w t es v h in
+  recover p (final w es) v (grind (bit, z)) (slot p.k w t es v h (p.winner, pivot))
