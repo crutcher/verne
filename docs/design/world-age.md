@@ -222,6 +222,12 @@ partitions need the ranges, and the messages print world numbers.
   grow (`newest-grows`, `put_defined-made`), that a definition fixes the past (no dispatch and no
   binding read at the newest version or before changes: `define-past`, `put_defined-reads`), that
   dispatch reads a view (dispatch's `world-frame`), and that a plain global's value has no version
+- **World numbers are kept up to a strictly increasing renaming** (ADR 0010
+  [case 0008](../../adr/0010-foreign-call-environment/0008-world-age-renaming.md)): Verne keeps where
+  the counter advances and in what order, not by how much per construct. Dispatch and reads depend
+  only on the order. The raw number is the environment binding's answer to `get_world_counter` and
+  `tls_world_age` (both `ccall`s), so #2876's counts are one valid numbering, conformance compares
+  world numbers only by their order, and a new definition form needs no count audit against rc2.
   (`plain-cell`). Over every run of the machine (#3375), a run invariant (`lemmas/Aged.antt`, kept by
   every step in `AgedRun.antt`) gives the rest at the run's end: no range is ahead of the store
   (`run-ranges`, `run-globals`), a frame's handle is at most `W` (`run-handle`), and the later `min`
