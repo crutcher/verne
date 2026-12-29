@@ -28,6 +28,7 @@ use syntax::tree::Head;
 ghost { from std.List use reverse, map };
 ghost { from native.List use length };
 ghost { use Rattle.ast.specs as a };
+ghost { use Rattle.syntax.specs.Validate as vd };
 ghost { use Rattle.lower.specs.Desugar as ds };
 
 /// A scope block's kind (`specs.Kind`).
@@ -433,6 +434,218 @@ fn generic_from(n: u64, f: Core, rev: Vec<Expr>) -> Core
     g
 }
 
+/// Source comparisons use the program's operators (#2265). Give them a private head before
+/// lowering. The tree evaluator's Comparison still denotes fixed builtins. Leave quotes alone.
+pub fn source(e: Expr) -> Expr
+    ensures { result ≡ ds.source e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            if head_is(Head::Token(TokenKind::KwQuote), &f) {
+                return Expr::App(Box::new((f, a)));
+            }
+            Expr::App(Box::new((source(f), source(a))))
+        }
+        Expr::Head(Head::Comparison, sp) => Expr::GlobalRef(b"Core".to_vec(), b"#comparison".to_vec(), sp),
+        other => other,
+    }
+}
+
+/// The parser's tree prepared for source lowering, also for a prefix before a parse error.
+pub fn to_expr(src: &[u8], nodes: &[syntax::tree::Node]) -> Option<Expr>
+    requires { (length src.now < 2 ^ 60) × (vd.leaf_span nodes.now ≤ length src.now) }
+    ensures { result ≡ ds.to_expr src.now nodes.now }
+{
+    match ast::to_expr(src, nodes) {
+        Some(e) => Some(source(e)),
+        None => None,
+    }
+}
+
+/// A scalar run and the links after it. A compound operand shared with the next
+/// broadcast must run before the scalar run, even if that run short-circuits.
+#[derive(Drop)]
+enum Links {
+    Scalar(u64, Core, Option<(Vec<u8>, Core)>, Box<Links>),
+    Dot(u64, Vec<u8>, Core, Core, Box<Links>),
+    Done,
+    Bad,
+}
+
+impl Model for Links {
+    ghost Value = { ds.Links };
+    ghost Scalar = { ds.scalar_run };
+    ghost Dot = { ds.dot_link };
+    ghost Done = { ds.no_links };
+    ghost Bad = { ds.bad_links };
+}
+
+fn link_call(f: Core, l: Core, r: Core) -> Core
+    ensures { result ≡ ds.link_call f l r }
+{
+    app(app(app(Core::Head(Head::Call), f), l), r)
+}
+
+fn both(a: Core, b: Core) -> Core
+    ensures { result ≡ ds.both a b }
+{
+    app(app(Core::Head(Head::Token(TokenKind::AmpAmp)), a), b)
+}
+
+/// A dotted chain can have several operands live at once. Use each operator's source position.
+fn link_name(x: &[u8], k: u64) -> Vec<u8>
+    ensures { result ≡ ds.link_name x.now k }
+{
+    let mut out = x.to_vec();
+    push_decimal(&mut out, k);
+    out
+}
+
+fn right_name(k: u64) -> Vec<u8>
+    ensures { result ≡ ds.right_name k }
+{
+    link_name(b"#right", k)
+}
+
+/// Read a variable again in the next link. Save a compound value once. Within a scalar
+/// run, save the callee and left operand first, in that order.
+fn join_link(k: u64, op: Core, l: Core, r: Core, simple: bool, tail: Links) -> Links
+    ensures { result ≡ ds.join_link k op l r simple tail }
+{
+    match tail {
+        Links::Scalar(_, t, early, rest) => {
+            if simple {
+                return Links::Scalar(k, both(link_call(op, l, r), t), early, rest);
+            }
+            let call = link_call(Core::SsaRef(b"#op".to_vec()), Core::SsaRef(b"#left".to_vec()), Core::SsaRef(right_name(k)));
+            let mid = Core::SsaLet(right_name(k), Box::new((r, both(call, t))));
+            let left = Core::SsaLet(b"#left".to_vec(), Box::new((l, mid)));
+            Links::Scalar(k, Core::SsaLet(b"#op".to_vec(), Box::new((op, left))), early, rest)
+        }
+        Links::Done => Links::Scalar(k, link_call(op, l, r), None, Box::new(Links::Done)),
+        rest => {
+            if simple {
+                return Links::Scalar(k, link_call(op, l, r), None, Box::new(rest));
+            }
+            let call = link_call(op, l, Core::SsaRef(right_name(k)));
+            Links::Scalar(k, call, Some((right_name(k), r)), Box::new(rest))
+        }
+    }
+}
+
+fn dot_op(op: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ ds.dot_op op.now }
+{
+    if let Some((c, f)) = op.split_first() {
+        if *c == 46 { return Some(f.to_vec()); }
+    }
+    None
+}
+
+/// Desugar the links following l, given last first.
+fn links(n: u64, l: Core, rev: Vec<Expr>) -> Links
+    ensures { result ≡ ds.links (ds.dsg n) l (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(o) = rest.pop() else { return Links::Done };
+    let Expr::Sym(op, sp) = o else { return Links::Bad };
+    let Some(y) = rest.pop() else { return Links::Bad };
+    let k = sp.start as u64;
+    let simple = atom_arg(&y);
+    let next = if simple { dsg(n, ast::copy_expr(&y)) } else { Core::SsaRef(right_name(k)) };
+    let tail = links(n, next, rest);
+    match dot_op(&op) {
+        Some(f) => Links::Dot(k, f, l, dsg(n, y), Box::new(tail)),
+        None => join_link(k, Core::Ref(op), l, dsg(n, y), simple, tail),
+    }
+}
+
+fn either_test(a: Core, b: Core) -> Core
+    ensures { result ≡ ds.either_test a b }
+{
+    app(app(Core::Head(Head::Token(TokenKind::BarBar)), a), b)
+}
+
+fn scalar_is(x: &[u8], t: &[u8]) -> Core
+    ensures { result ≡ ds.scalar_is x.now t.now }
+{
+    link_call(Core::CoreRef(b"isa".to_vec()), Core::SsaRef(x.to_vec()), Core::TopRef(t.to_vec()))
+}
+
+/// Only values known to broadcast as scalars. Arrays need Base's broadcast machinery.
+fn scalar_test(x: &[u8]) -> Core
+    ensures { result ≡ ds.scalar_test x.now }
+{
+    either_test(scalar_is(x, b"Number"), either_test(scalar_is(x, b"String"),
+        either_test(scalar_is(x, b"Symbol"), either_test(scalar_is(x, b"Nothing"), scalar_is(x, b"Char")))))
+}
+
+fn when_scalar(p: Core, c: Core) -> Core
+    ensures { result ≡ ds.when_scalar p c }
+{
+    app(app(app(Core::Head(Head::Token(TokenKind::KwIf)), p), c), Core::Bad)
+}
+
+fn combine_link(acc: Option<Core>, c: Core) -> Option<Core>
+    ensures { result ≡ ds.combine_link acc c }
+{
+    match acc {
+        None => Some(c),
+        Some(p) => Some(link_call(Core::TopRef(b"&".to_vec()), p, c)),
+    }
+}
+
+/// Prepare the arguments and scalar runs in source order. Only then call the dotted
+/// operators and combine all the results with Base.&.
+fn finish_links(acc: Option<Core>, parts: Links) -> Core
+    ensures { result ≡ ds.finish_links acc parts }
+{
+    match parts {
+        Links::Scalar(k, c, early, rest) => {
+            let v = link_name(b"#run", k);
+            let read = when_scalar(scalar_test(&v), Core::SsaRef(v.clone()));
+            let b = Core::SsaLet(v, Box::new((c, finish_links(combine_link(acc, read), *rest))));
+            match early {
+                None => b,
+                Some((x, e)) => Core::SsaLet(x, Box::new((e, b))),
+            }
+        }
+        Links::Dot(k, op, l, r, rest) => {
+            let f = link_name(b"#dot", k);
+            let x = link_name(b"#x", k);
+            let y = right_name(k);
+            let call = link_call(Core::SsaRef(f.clone()), Core::SsaRef(x.clone()), Core::SsaRef(y.clone()));
+            let c = when_scalar(both(scalar_test(&x), scalar_test(&y)), call);
+            let b = Core::SsaLet(y, Box::new((r, finish_links(combine_link(acc, c), *rest))));
+            let a = Core::SsaLet(x, Box::new((l, b)));
+            Core::SsaLet(f, Box::new((Core::Ref(op), a)))
+        }
+        Links::Done => match acc { Some(c) => c, None => Core::Bad },
+        Links::Bad => Core::Bad,
+    }
+}
+
+fn materialize_links(parts: Links) -> Core
+    ensures { result ≡ ds.materialize_links parts }
+{
+    match parts {
+        Links::Scalar(k, c, None, rest) => match *rest {
+            Links::Done => c,
+            t => finish_links(None, Links::Scalar(k, c, None, Box::new(t))),
+        }
+        other => finish_links(None, other),
+    }
+}
+
+fn comparison(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.comparison (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(x) = rest.pop() else { return Core::Bad };
+    materialize_links(links(n, dsg(n, x), rest))
+}
+
 /// A node from its spine (`ds.shape`).
 fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.shape (ds.dsg n) h (reverse rev) }
@@ -453,7 +666,9 @@ fn shape(n: u64, h: Expr, rev: Vec<Expr>) -> Core
             }
             _ => Core::Bad,
         },
-        Expr::GlobalRef(_, _, _) => Core::Bad,
+        Expr::GlobalRef(m, t, _) => {
+            if same(&m, b"Core") & same(&t, b"#comparison") { comparison(n, rev) } else { Core::Bad }
+        }
         Expr::App(_) => Core::Bad,
     }
 }
@@ -5278,12 +5493,24 @@ fn tv_shape(n: u64, h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Vec<Core>)>
     }
 }
 
+/// In a type variable bound, `L <: T <: U` names the bounds, not calls.
+fn bound_head(h: Expr) -> Expr
+    ensures { result ≡ ds.bound_head h }
+{
+    if let Expr::GlobalRef(m, t, sp) = &h {
+        if same(m, b"Core") & same(t, b"#comparison") {
+            return Expr::Head(Head::Comparison, *sp);
+        }
+    }
+    h
+}
+
 /// A `where` bound (`ds.tv_of`, #1235).
 fn tv_of(n: u64, e: Expr) -> Option<(Vec<u8>, Vec<Core>)>
     ensures { result ≡ ds.tv_of (ds.dsg n) e }
 {
     let (h, rev) = spine(e);
-    tv_shape(n, h, rev)
+    tv_shape(n, bound_head(h), rev)
 }
 
 /// A `where`'s bounds, given the latest first (`ds.tv_bounds`, #1235): ast splices braces.
@@ -8117,7 +8344,7 @@ fn has_dup(xs: &[Vec<u8>]) -> bool
 /// The first statement of a program, desugared: for tests and the drivers. `bad` if the source
 /// doesn't parse to a statement (as from 2^60 bytes on, #1209).
 pub fn desugar_first(src: &[u8]) -> Core {
-    match ast::from_source(src) {
+    match parse_top(src) {
         Some(top) => {
             let (_, mut rev) = spine(top);
             match rev.pop() {
@@ -8131,7 +8358,10 @@ pub fn desugar_first(src: &[u8]) -> Core {
 
 /// A program's top-level expression, parsed: for tests and drivers. None if it doesn't parse to one.
 pub fn parse_top(src: &[u8]) -> Option<Expr> {
-    ast::from_source(src)
+    match ast::from_source(src) {
+        Some(e) => Some(source(e)),
+        None => None,
+    }
 }
 
 /// A program's first statement, desugared, resolved with no globals known, lowered and numbered:

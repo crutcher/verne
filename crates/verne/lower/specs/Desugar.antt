@@ -9,6 +9,8 @@ from native.Bool use eqb, ltb, leb
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
+use Rattle.ast.specs as ast
+from Rattle.syntax.types use tree-Node as Node
 from Rattle.ast.specs use Expr, Lit, spine, apply
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
@@ -19,7 +21,7 @@ from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use Dollar, KwIf, BarBar
+from Rattle.lexer.types use Dollar, KwIf, BarBar, AmpAmp
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
 from Rattle.lexer.types use KwReturn, KwBreak, KwContinue, KwTry, KwCatch, KwFinally
 from Rattle.syntax.specs.Classes use same_head
@@ -1345,8 +1347,12 @@ tv_shape d (e_head h _) (e_sym t _ ∷ u ∷ []) = tv_pair d h t u
 tv_shape d (e_head h _) (l ∷ e_sym o _ ∷ e_sym t _ ∷ e_sym o2 _ ∷ u ∷ []) = cond (same_head h Comparison) (tv_chain d o o2 t l u) none
 tv_shape d other args = none
 
+abbrev pub bound_head : Expr → Expr
+bound_head (e_global m t sp) = cond (same m (bytes "Core") && same t (bytes "#comparison")) (e_head Comparison sp) (e_global m t sp)
+bound_head other = other
+
 abbrev pub tv_of : (Expr → Core) → Expr → Option (List ℕ × List Core)
-tv_of d e = let (h, args) = spine e in tv_shape d h args
+tv_of d e = let (h, args) = spine e in tv_shape d (bound_head h) args
 
 -- A `where`'s bounds, each by `tv_of`, after `acc`: ast splices braces, so `A where {T, S<:T}` is
 -- `(where A T (<: S T))` and `A where {}` is `(where A)` (#296 layer 4).
@@ -3517,6 +3523,109 @@ abbrev pub field_update : List ℕ → List ℕ → List ℕ → Expr → Core �
 field_update t a x r v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
   ∷ op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v ∷ [])
 
+-- The M4 tree evaluator takes a Comparison to mean calls of fixed builtins. Source code instead
+-- looks up every operator. Distinguish these at entry, before lowering, with a private head that
+-- no spelling of a Julia variable can produce. A quoted tree is data.
+abbrev pub source : Expr → Expr
+source (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a) (e_app (source f) (source a))
+source (e_head Comparison sp) = e_global (bytes "Core") (bytes "#comparison") sp
+source other = other
+
+abbrev pub program : Option Expr → Option Expr
+program (some e) = some (source e)
+program none = none
+
+abbrev pub to_expr : List ℕ → List Node → Option Expr
+to_expr src ns = program (ast.to_expr src ns)
+
+-- A scalar run short-circuits internally. Across dots, evaluate the runs and broadcast
+-- arguments in order, then call the dotted operators and combine the results with Base.&.
+pub data Links : Type 0 where
+  scalar_run : ℕ → Core → Option (List ℕ × Core) → Links → Links
+  dot_link : ℕ → List ℕ → Core → Core → Links → Links
+  no_links : Links
+  bad_links : Links
+
+abbrev pub link_size : Links → ℕ
+link_size (scalar_run k c m t) = suc (link_size t)
+link_size (dot_link k op x y t) = suc (link_size t)
+link_size other = 0
+
+abbrev pub link_call : Core → Core → Core → Core
+link_call f l r = app (app (app (head Call) f) l) r
+
+abbrev pub both : Core → Core → Core
+both a b = app (app (head (HeadToken AmpAmp)) a) b
+
+abbrev pub link_name : List ℕ → ℕ → List ℕ
+link_name x k = x ++ decimal k
+
+abbrev pub right_name : ℕ → List ℕ
+right_name k = link_name (bytes "#right") k
+
+abbrev pub join_link : ℕ → Core → Core → Core → Bool → Links → Links
+join_link k op l r simple (scalar_run i t early rest) = scalar_run k
+  (cond simple (both (link_call op l r) t)
+    (ssa_let (bytes "#op") op (ssa_let (bytes "#left") l (ssa_let (right_name k) r
+      (both (link_call (ssa_ref (bytes "#op")) (ssa_ref (bytes "#left")) (ssa_ref (right_name k))) t))))) early rest
+join_link k op l r simple no_links = scalar_run k (link_call op l r) none no_links
+join_link k op l r simple rest = cond simple (scalar_run k (link_call op l r) none rest)
+  (scalar_run k (link_call op l (ssa_ref (right_name k))) (some (right_name k, r)) rest)
+
+abbrev pub dot_op : List ℕ → Option (List ℕ)
+dot_op [] = none
+dot_op (c ∷ cs) = cond (eqb c 46) (some cs) none
+
+abbrev pub links : (Expr → Core) → Core → List Expr → Links
+links d l (e_sym op sp ∷ y ∷ rest) =
+  let k = Span.start sp in
+  let tail = links d (cond (atom_arg y) (d y) (ssa_ref (right_name k))) rest in
+  elim (dot_op op) [
+    | some f ↦ dot_link k f l (d y) tail
+    | none ↦ join_link k (ref op) l (d y) (atom_arg y) tail ]
+links d l [] = no_links
+links d l other = bad_links
+
+abbrev pub either_test : Core → Core → Core
+either_test a b = app (app (head (HeadToken BarBar)) a) b
+
+abbrev pub scalar_is : List ℕ → List ℕ → Core
+scalar_is x t = link_call (core_ref (bytes "isa")) (ssa_ref x) (top_ref t)
+
+abbrev pub scalar_test : List ℕ → Core
+scalar_test x = either_test (scalar_is x (bytes "Number")) (either_test (scalar_is x (bytes "String"))
+  (either_test (scalar_is x (bytes "Symbol")) (either_test (scalar_is x (bytes "Nothing")) (scalar_is x (bytes "Char")))))
+
+abbrev pub when_scalar : Core → Core → Core
+when_scalar p c = app (app (app (head (HeadToken KwIf)) p) c) bad
+
+abbrev pub combine_link : Option Core → Core → Option Core
+combine_link none c = some c
+combine_link (some p) c = some (link_call (top_ref (bytes "&")) p c)
+
+abbrev pub finish_links : Option Core → Links → Core
+finish_links acc (scalar_run k c early rest) =
+  let v = link_name (bytes "#run") k in
+  let b = ssa_let v c (finish_links (combine_link acc (when_scalar (scalar_test v) (ssa_ref v))) rest) in
+  elim early [ | none ↦ b | some pair ↦ ssa_let pair.0 pair.1 b ]
+finish_links acc (dot_link k op l r rest) =
+  let f = link_name (bytes "#dot") k in
+  let x = link_name (bytes "#x") k in
+  let y = right_name k in
+  let c = when_scalar (both (scalar_test x) (scalar_test y)) (link_call (ssa_ref f) (ssa_ref x) (ssa_ref y)) in
+  ssa_let f (ref op) (ssa_let x l (ssa_let y r (finish_links (combine_link acc c) rest)))
+finish_links acc no_links = elim acc [ | none ↦ bad | some c ↦ c ]
+finish_links acc bad_links = bad
+
+abbrev pub materialize_links : Links → Core
+materialize_links (scalar_run k c none no_links) = c
+materialize_links other = finish_links none other
+
+abbrev pub comparison : (Expr → Core) → List Expr → Core
+comparison d (x ∷ rest) = materialize_links (links d (d x) rest)
+comparison d [] = bad
+
+
 -- A node from its spine: a literal, a name, a quoted name (`:x`), a head over its arguments, a keyword
 -- argument (its name quoted), `x op= v`, or `a.x op= v` for a name `a`.
 abbrev pub shape : (Expr → Core) → Expr → List Expr → Core
@@ -3528,6 +3637,7 @@ shape d e_kw (e_sym k _ ∷ rest) = capply kw (quoted k ∷ map d rest)
 shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (op_call t (ref x) r (d r))
 shape d (e_named t sp) (l ∷ r ∷ []) = cond (doc_root Ref l) (upd_of d t (spine l).1 r)
   (elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ])
+shape d (e_global m t _) args = cond (same m (bytes "Core") && same t (bytes "#comparison")) (comparison d args) bad
 shape d other args = bad
 
 -- A power by a negative literal, `x^-1` (also `^(x, -1)` and `x^(-1)`), as Julia expands it here (#940):
