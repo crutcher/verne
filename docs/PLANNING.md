@@ -84,6 +84,11 @@ feature slots.
 - Until barrier #3379 closes, the other feature slots stay shut down, and there is one merge lane:
   one agent (role `rework`) rebases, repairs and lands all work, tools and docs included, until
   #3379 closes. Lane 2 retired on 2026-12-29 (the maintainer's correction).
+- Until #3379 closes, presubmits skip the mutant sample (`PRESUBMIT_MUTANTS=0`; the maintainer,
+  2026-12-29). A catch-up sample over the crates changed since runs when it closes.
+- The lane builds each issue group as one stack: it checks every layer (`layer_check` for its crates,
+  with `presubmit --static`), runs one full presubmit on the stack's top, and lands the whole stack in
+  one `land`.
 
 ### Two passes
 
