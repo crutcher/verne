@@ -1,0 +1,424 @@
+-- What every run keeps of world age (#3375, #2880; ADR 0010 case 0001): the store's ranges start no later
+-- than its newest version, method entries in the order of their first versions, and every frame's version
+-- handle no later than the newest. `WorldAge.antt` states the laws; this file holds the invariant and the
+-- rules that carry it through the machine.
+--
+-- - `aged s`: the store `s` holds it. Every method entry's first version is at most `Store.version s`,
+--   strictly rising along the table (`asc`); every binding partition's first version is at most it
+--   (`globals_ok`, in Main's, Base's and each module's bindings).
+-- - `mok m`: the machine holds it: its store is `aged`, and its frame's handle and its open handlers' worlds
+--   are at most the newest version (`frame_ok`).
+-- - `Ok P k`: the action `k` keeps it: from a machine that holds it, it leaves one that holds it, at a version
+--   no older (`Grow`), and a result that `P` accepts there. `keeps-bind`, `keeps-each`, `keeps-pure`,
+--   `keeps-throw`, `keeps-zoom` build it from its parts, as facts' `Keeps` rules do for a relation.
+-- - `DefOk`: a definition's update of the table adds one entry, first live at the version after the newest,
+--   or none. `put_defined-aged`: the machine's update after it keeps the invariant.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌^◌, ◌-◌
+from native.Bool use leb, ltb, eqb
+from native.List use get_elem?, take, length
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from Rattle.ir.specs use latestworld
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.State use Step as SStep, done, stop, bind_step, each, step_value
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.base.specs use Exception, Value, ty_a
+from RattleGenerated.Prelude use ⊤
+from Rattle.types.types use Node, Decl, gstore-GNode, gsettle-Settle
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.types.specs use intern
+from Rattle.dispatch.types use Entry, Range
+from Rattle.dispatch.specs use first_of, beats3, beats_at, wins
+from Rattle.dispatch.specs.Lemmas.Dispatch use every-at
+from Rattle.eval.specs.Process use Process, Store, Defs, Global, UserModule, Partition, chain
+from Rattle.eval.specs.Store use store_of, defs_of, newest, append, with_defs
+from Rattle.eval.specs.Define use define_defs, sig_of
+from Rattle.eval.specs.Params use with_g, sig_ref, def_put, def_entry, def_args, def_fh, define_open, define_gopen
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.EvalIr use Machine, Frame, Handler, machine_process, with_process, put_defined, entry, frame_at, local_step,
+    enter_m, leave_m, catch_in, handlers, top, rest, catchable, stale, handling, entry_frame, rebinds_any, covered, Suspended, State
+
+-- ---- Booleans
+
+pub and-l : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-l true b h = refl
+and-l false b h = h
+
+pub and-r : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-r true b h = h
+and-r false b h = grind (h)
+
+-- ---- The invariant of the store
+
+-- Entries whose first versions rise strictly from `lo`, each at most `v` (and `lo` at most `v + 1`).
+abbrev pub asc : ℕ → List Entry → ℕ → Bool
+asc lo [] v = leb lo (suc v)
+asc lo (e ∷ es) v = leb lo (first_of e) && leb (first_of e) v && asc (suc (first_of e)) es v
+
+-- Every partition's first version is at most `v`.
+abbrev pub parts_ok : List Partition → ℕ → Bool
+parts_ok [] v = true
+parts_ok (q ∷ qs) v = leb (Range.first (Partition.live q)) v && parts_ok qs v
+
+abbrev pub globals_ok : List Global → ℕ → Bool
+globals_ok [] v = true
+globals_ok (g ∷ gs) v = parts_ok (chain g) v && globals_ok gs v
+
+abbrev pub mods_ok : List UserModule → ℕ → Bool
+mods_ok [] v = true
+mods_ok (u ∷ us) v = globals_ok (UserModule.globals u) v && mods_ok us v
+
+-- Every range of store `s` starts at or before version `v`, and the table's entries are in the order of
+-- their first versions.
+abbrev pub aged_at : Store → ℕ → Bool
+aged_at s v = asc 0 (Defs.table (Store.defs s)) v && globals_ok (Store.globals s) v && globals_ok (Store.base_globals s) v
+  && mods_ok (Store.modules s) v
+
+-- The store holds it at its own version, the newest.
+abbrev pub aged : Store → Bool
+aged s = aged_at s (Store.version s)
+
+-- ---- A later version keeps it
+
+pub asc-tail : (lo : ℕ) (e : Entry) (es : List Entry) (v : ℕ) → asc lo (e ∷ es) v ≡ true → asc (suc (first_of e)) es v ≡ true
+asc-tail lo e es v h = and-r (leb lo (first_of e) && leb (first_of e) v) (asc (suc (first_of e)) es v) h
+
+pub asc-up : (lo : ℕ) (t : List Entry) (v w : ℕ) → asc lo t v ≡ true → leb v w ≡ true → asc lo t w ≡ true
+asc-up lo [] v w h le = grind (h, le)
+asc-up lo (e ∷ es) v w h le =
+  let t = asc-up (suc (first_of e)) es v w (asc-tail lo e es v h) le in
+  grind (h, le, t)
+
+pub parts-up : (qs : List Partition) (v w : ℕ) → parts_ok qs v ≡ true → leb v w ≡ true → parts_ok qs w ≡ true
+parts-up [] v w h le = refl
+parts-up (q ∷ qs) v w h le = grind (h, le, parts-up qs v w (and-r _ _ h) le)
+
+pub globals-up : (gs : List Global) (v w : ℕ) → globals_ok gs v ≡ true → leb v w ≡ true → globals_ok gs w ≡ true
+globals-up [] v w h le = refl
+globals-up (g ∷ gs) v w h le = grind (h, parts-up (chain g) v w (and-l _ _ h) le, globals-up gs v w (and-r _ _ h) le)
+
+pub mods-up : (us : List UserModule) (v w : ℕ) → mods_ok us v ≡ true → leb v w ≡ true → mods_ok us w ≡ true
+mods-up [] v w h le = refl
+mods-up (u ∷ us) v w h le = grind (h, globals-up (UserModule.globals u) v w (and-l _ _ h) le, mods-up us v w (and-r _ _ h) le)
+
+-- ---- An entry at the end, first live at the version after `v`
+
+pub asc-snoc : (lo : ℕ) (t : List Entry) (v : ℕ) (e : Entry) → first_of e ≡ suc v → asc lo t v ≡ true
+    → asc lo (t ++ (e ∷ [])) (suc v) ≡ true
+asc-snoc lo [] v e ef h = grind (ef, h)
+asc-snoc lo (x ∷ xs) v e ef h =
+  let t = asc-snoc (suc (first_of x)) xs v e ef (asc-tail lo x xs v h) in
+  grind (h, t)
+
+-- What a definition did to the table, by whether it defined (`r.1`): one entry more, live from the version
+-- after `v`, keeps the table `asc` one version on; no entry, at `v`.
+abbrev pub step_ok : ℕ → Defs × Bool → Bool
+step_ok v r = cond r.1 (asc 0 (Defs.table r.0) (suc v)) (asc 0 (Defs.table r.0) v)
+
+-- A definition's update `r` of a table `t` that was `asc` at `v`.
+abbrev pub DefOk : List Entry → ℕ → Defs × Bool → Type 0
+DefOk t v r = asc 0 t v ≡ true → step_ok v r ≡ true
+
+-- `def_put`, given the definitions' table `t`. Each lemma below names the table apart from the definitions,
+-- so that a caller's `_` is found from the call alone.
+pub def_put-ok : (o : Option ℕ) (b v : ℕ) (ds : Defs) (t : List Entry) → Defs.table ds ≡ t → DefOk t v (def_put o b v ds)
+def_put-ok none b v ds t e a = grind (e, a)
+def_put-ok (some h) b v ds t e a =
+  elim (ltb b (2 ^ 32) && ltb (suc v) (2 ^ 64)) as (λ c. (ltb b (2 ^ 32) && ltb (suc v) (2 ^ 64)) ≡ c → step_ok v (def_put (some h) b v ds) ≡ true) [
+    | true ↦ λ ec. grind (ec, e, asc-snoc 0 (Defs.table ds) v (record { sig = sig_ref (Defs.g ds) h; method = b; live = record { first = suc v; last = none } }) refl (grind (e, a)))
+    | false ↦ λ ec. grind (ec, e, a)
+  ] refl
+
+pub def_entry-ok : (tvs : List Value) (r : SStep gsettle-Settle ℕ) (rest : List Node × List Decl × List gstore-GNode) (b v : ℕ) (ds : Defs)
+    (t : List Entry) → Defs.table ds ≡ t → DefOk t v (def_entry tvs (r, rest) b v ds)
+def_entry-ok tvs (done h) rest b v ds t e a = def_put-ok _ b v _ t e a
+def_entry-ok tvs (stop x) rest b v ds t e a = grind (e, a)
+
+pub def_entry-pair : (tvs : List Value) (x : SStep gsettle-Settle ℕ × (List Node × List Decl × List gstore-GNode)) (b v : ℕ) (ds : Defs)
+    (t : List Entry) → Defs.table ds ≡ t → DefOk t v (def_entry tvs x b v ds)
+def_entry-pair tvs x b v ds t e = def_entry-ok tvs x.0 x.1 b v ds t e
+
+pub def_args-ok : (tvs : List Value) (r : SStep ⊤ (List ℕ)) (g : List gstore-GNode) (fh b : ℕ) (va : Bool) (v : ℕ) (ds : Defs)
+    (t : List Entry) → Defs.table ds ≡ t → DefOk t v (def_args tvs (r, g) fh b va v ds)
+def_args-ok tvs (done xs) g fh b va v ds t e a = def_entry-pair tvs _ b v (with_g g ds) t e a
+def_args-ok tvs (stop x) g fh b va v ds t e a = grind (e, a)
+
+pub def_fh-ok : (r : SStep ⊤ ℕ) (g : List gstore-GNode) (vs tvs : List Value) (b : ℕ) (va : Bool) (v : ℕ) (ds : Defs)
+    (t : List Entry) → Defs.table ds ≡ t → DefOk t v (def_fh (r, g) vs tvs b va v ds)
+def_fh-ok (done fh) g vs tvs b va v ds t e a = def_args-ok tvs _ _ fh b va v (with_g g ds) t e a
+def_fh-ok (stop x) g vs tvs b va v ds t e a = grind (e, a)
+
+pub define_open-ok : (ds : Defs) (c : Node) (vs tvs : List Value) (b : ℕ) (va : Bool) (v : ℕ) → DefOk (Defs.table ds) v (define_open ds c vs tvs b va v)
+define_open-ok ds c vs tvs b va v a =
+  elim (ltb (intern (Defs.store ds) c).1 (2 ^ 32)) as (λ k. ltb (intern (Defs.store ds) c).1 (2 ^ 32) ≡ k → step_ok v (define_open ds c vs tvs b va v) ≡ true) [
+    | true ↦ λ ek. grind (ek, def_fh-ok _ _ vs tvs b va v _ (Defs.table ds) refl a)
+    | false ↦ λ ek. grind (ek, a)
+  ] refl
+
+pub define_gopen-ok : (ds : Defs) (fh : ℕ) (vs tvs : List Value) (b : ℕ) (va : Bool) (v : ℕ) → DefOk (Defs.table ds) v (define_gopen ds fh vs tvs b va v)
+define_gopen-ok ds fh vs tvs b va v = def_args-ok tvs _ _ fh b va v ds (Defs.table ds) refl
+
+pub define_defs-ok : (defs : Defs) (d : Node) (ts : List ℕ) (b : ℕ) (va : Bool) (v : ℕ) → DefOk (Defs.table defs) v (define_defs defs d ts b va v)
+define_defs-ok defs d ts b va v a =
+  elim (sig_of (Defs.store defs) d ts va).1 as (λ o. (sig_of (Defs.store defs) d ts va).1 ≡ o → step_ok v (define_defs defs d ts b va v) ≡ true) [
+    | some h ↦ λ eh.
+        elim (ltb h (2 ^ 32) && ltb b (2 ^ 32) && ltb (suc v) (2 ^ 64)) as (λ c. (ltb h (2 ^ 32) && ltb b (2 ^ 32) && ltb (suc v) (2 ^ 64)) ≡ c
+            → step_ok v (define_defs defs d ts b va v) ≡ true) [
+          | true ↦ λ ec. grind (eh, ec, asc-snoc 0 (Defs.table defs) v (record { sig = ty_a h; method = b; live = record { first = suc v; last = none } }) refl a)
+          | false ↦ λ ec. grind (eh, ec, a)
+        ] refl
+    | none ↦ λ eh. grind (eh, a)
+  ] refl
+
+-- ---- The machine
+
+-- Every open handler's world is at most `v`.
+abbrev pub worlds_ok : List Handler → ℕ → Bool
+worlds_ok [] v = true
+worlds_ok (h ∷ hs) v = leb (Handler.world h) v && worlds_ok hs v
+
+-- A frame's version handle, and its open handlers' worlds, are at most `v`.
+abbrev pub frame_ok : Frame → ℕ → Bool
+frame_ok fr v = leb (Frame.at fr) v && worlds_ok (Frame.handlers fr) v
+
+pub worlds-up : (hs : List Handler) (v w : ℕ) → worlds_ok hs v ≡ true → leb v w ≡ true → worlds_ok hs w ≡ true
+worlds-up [] v w h le = refl
+worlds-up (x ∷ xs) v w h le = grind (h, le, worlds-up xs v w (and-r _ _ h) le)
+
+pub frame-up : (fr : Frame) (v w : ℕ) → frame_ok fr v ≡ true → leb v w ≡ true → frame_ok fr w ≡ true
+frame-up fr v w h le = grind (h, le, worlds-up (Frame.handlers fr) v w (and-r _ _ h) le)
+
+-- The machine holds the invariant: its store, and its frame at the newest version.
+abbrev pub mok : Machine → Bool
+mok m = aged (store_of (Machine.process m)) && frame_ok (Machine.frame m) (newest (Machine.process m))
+
+-- From `m` to `m2`: the invariant holds after, at a version no older.
+abbrev pub Grow : Machine → Machine → Bool
+Grow m m2 = mok m2 && leb (newest (Machine.process m)) (newest (Machine.process m2))
+
+-- An outcome kept: `Grow`, and a result that `P` accepts in the machine after.
+abbrev pub kept : {X : Type 0} → (X → Machine → Bool) → Machine → Step X → Machine → Bool
+kept P m (done x) m2 = Grow m m2 && P x m2
+kept P m (stop e) m2 = Grow m m2
+
+abbrev pub Kept : {X : Type 0} → (X → Machine → Bool) → Machine → Step X × Machine → Type 0
+Kept P m r = kept P m r.0 r.1 ≡ true
+
+-- Action `k` keeps the invariant, its results accepted by `P`.
+abbrev pub Ok : {X : Type 0} → (X → Machine → Bool) → MS Machine X → Type 0
+Ok {X} P k = (m : Machine) → mok m ≡ true → Kept P m (k m)
+
+-- Any result.
+abbrev pub any : {X : Type 0} → X → Machine → Bool
+any x m = true
+
+-- ---- Its rules
+
+pub kept-trans : {X : Type 0} (P : X → Machine → Bool) (m m1 : Machine) (r : Step X × Machine)
+    → leb (newest (Machine.process m)) (newest (Machine.process m1)) ≡ true → Kept P m1 r → Kept P m r
+kept-trans P m m1 (done x, m2) le h = grind (le, h)
+kept-trans P m m1 (stop e, m2) le h = grind (le, h)
+
+pub kept-grow : {X : Type 0} (P : X → Machine → Bool) (m m2 : Machine) (s : Step X) → Grow m m2 ≡ true
+    → ((x : X) → P x m2 ≡ true) → kept P m s m2 ≡ true
+kept-grow P m m2 (done x) g hp = grind (g, hp x)
+kept-grow P m m2 (stop e) g hp = g
+
+pub grow-refl : (m : Machine) → mok m ≡ true → Grow m m ≡ true
+grow-refl m ok = grind (ok)
+
+pub keeps-pure : {X : Type 0} (P : X → Machine → Bool) (x : X) → ((m : Machine) → P x m ≡ true) → Ok P (λ m. (done x, m))
+keeps-pure P x hp m ok = grind (ok, hp m)
+
+pub keeps-throw : {X : Type 0} (P : X → Machine → Bool) (e : Exception) → Ok P (λ m. (stop e, m))
+keeps-throw P e m ok = grind (ok)
+
+pub kept-bind-step : {A B : Type 0} (P : A → Machine → Bool) (Q : B → Machine → Bool) (m : Machine) (r : Step A × Machine)
+    (k : A → MS Machine B) → Kept P m r → ((a : A) (m1 : Machine) → mok m1 ≡ true → P a m1 ≡ true → Kept Q m1 (k a m1))
+    → Kept Q m (bind_step r k)
+kept-bind-step P Q m (done a, m1) k h hk =
+  kept-trans Q m m1 (k a m1) (and-r _ _ (and-l _ _ h)) (hk a m1 (and-l _ _ (and-l _ _ h)) (and-r _ _ h))
+kept-bind-step P Q m (stop e, m1) k h hk = h
+
+pub keeps-bind : {A B : Type 0} (P : A → Machine → Bool) (Q : B → Machine → Bool) (mm : MS Machine A) (k : A → MS Machine B)
+    → Ok P mm → ((a : A) (m1 : Machine) → mok m1 ≡ true → P a m1 ≡ true → Kept Q m1 (k a m1)) → Ok Q (λ m. bind_step (mm m) k)
+keeps-bind P Q mm k hm hk m ok = kept-bind-step P Q m (mm m) k (hm m ok) hk
+
+-- The rest after a part whose results need nothing.
+pub keeps-then : {A B : Type 0} (Q : B → Machine → Bool) (mm : MS Machine A) (k : A → MS Machine B)
+    → Ok any mm → ((a : A) → Ok Q (k a)) → Ok Q (λ m. bind_step (mm m) k)
+keeps-then Q mm k hm hk = keeps-bind any Q mm k hm (λ a m1 ok u. hk a m1 ok)
+
+pub keeps-each : {A B : Type 0} (f : A → MS Machine B) → ((a : A) → Ok any (f a)) → (xs : List A) → Ok any (each f xs)
+keeps-each f hf [] m ok = grind (ok)
+keeps-each f hf (x ∷ xs) m ok =
+  keeps-then any (f x) _ (hf x) (λ b. keeps-then any (each f xs) _ (keeps-each f hf xs) (λ bs. keeps-pure any (b ∷ bs) (λ u. refl))) m ok
+
+pub keeps-cond : {X : Type 0} (P : X → Machine → Bool) (c : Bool) (k h : MS Machine X) → Ok P k → Ok P h → Ok P (cond c k h)
+keeps-cond P true k h hk hh = hk
+keeps-cond P false k h hk hh = hh
+
+-- What a process action must do: keep the store's invariant, at a version no older. The frame then keeps it
+-- too (`frame-up`), so the action on the machine does (`keeps-zoom`).
+abbrev pub PKeeps : {X : Type 0} → (Process → Step X × Process) → Type 0
+PKeeps {X} f = (p : Process) → aged (store_of p) ≡ true
+  → (aged (store_of (f p).1) && leb (newest p) (newest (f p).1)) ≡ true
+
+pub keeps-zoom : {X : Type 0} (f : Process → Step X × Process) → PKeeps f → Ok any (zoom machine_process f)
+keeps-zoom f hf m ok =
+  let h = hf (Machine.process m) (and-l _ _ ok) in
+  let fr = frame-up (Machine.frame m) (newest (Machine.process m)) (newest (f (Machine.process m)).1) (and-r _ _ ok) (and-r _ _ h) in
+  kept-grow any m (with_process (f (Machine.process m)).1 m) (f (Machine.process m)).0 (grind (h, fr)) (λ x. refl)
+
+-- ---- Definitions
+
+pub aged_at-up : (s : Store) (v w : ℕ) → aged_at s v ≡ true → leb v w ≡ true → aged_at s w ≡ true
+aged_at-up s v w h le =
+  let a = asc-up 0 (Defs.table (Store.defs s)) v w (and-l _ _ (and-l _ _ (and-l _ _ h))) le in
+  let g = globals-up (Store.globals s) v w (and-r _ _ (and-l _ _ (and-l _ _ h))) le in
+  let bg = globals-up (Store.base_globals s) v w (and-r _ _ (and-l _ _ h)) le in
+  let ms = mods-up (Store.modules s) v w (and-r _ _ h) le in
+  grind (a, g, bg, ms)
+
+pub append-aged : (p : Process) → aged (store_of p) ≡ true → aged (store_of (append p)) ≡ true
+append-aged p h = aged_at-up (store_of p) (newest p) (suc (newest p)) h (grind)
+
+-- A definition's update of the process (`put_defined`) keeps the invariant: an entry it adds is live from the
+-- version it appends.
+pub put_defined-aged : (r : Defs × Bool) (p : Process) → aged (store_of p) ≡ true → DefOk (Defs.table (defs_of p)) (newest p) r
+    → (aged (store_of (put_defined r p)) && leb (newest p) (newest (put_defined r p))) ≡ true
+put_defined-aged r p h ok =
+  let s = store_of p in
+  let g = globals-up (Store.globals s) (newest p) (suc (newest p)) (and-r _ _ (and-l _ _ (and-l _ _ h))) (grind) in
+  let bg = globals-up (Store.base_globals s) (newest p) (suc (newest p)) (and-r _ _ (and-l _ _ h)) (grind) in
+  let ms = mods-up (Store.modules s) (newest p) (suc (newest p)) (and-r _ _ h) (grind) in
+  elim r.1 as (λ c. r.1 ≡ c → (aged (store_of (put_defined r p)) && leb (newest p) (newest (put_defined r p))) ≡ true) [
+    | true ↦ λ t. grind (t, h, g, bg, ms, ok (and-l _ _ (and-l _ _ (and-l _ _ h))))
+    | false ↦ λ f. grind (f, h, ok (and-l _ _ (and-l _ _ (and-l _ _ h))))
+  ] refl
+
+-- ---- The newest wins among equal signatures
+
+pub asc-ge : (lo : ℕ) (t : List Entry) (v j : ℕ) (f : Entry) → asc lo t v ≡ true → get_elem? t j ≡ some f → lo ≤ first_of f
+asc-ge lo [] v j f h gj = grind (gj)
+asc-ge lo (x ∷ xs) v zero f h gj = grind (h, gj)
+asc-ge lo (x ∷ xs) v (suc j) f h gj =
+  let t = asc-ge (suc (first_of x)) xs v j f (asc-tail lo x xs v h) gj in
+  grind (h, t)
+
+-- Along an `asc` table, a later entry was first live at a later version.
+pub asc-lt : (lo : ℕ) (t : List Entry) (v i j : ℕ) (e f : Entry) → asc lo t v ≡ true → get_elem? t i ≡ some e
+    → get_elem? t j ≡ some f → i < j → first_of e < first_of f
+asc-lt lo [] v i j e f h gi gj lt = grind (gi)
+asc-lt lo (x ∷ xs) v i zero e f h gi gj lt = grind (lt)
+asc-lt lo (x ∷ xs) v zero (suc j) e f h gi gj lt =
+  let t = asc-ge (suc (first_of x)) xs v j f (asc-tail lo x xs v h) gj in
+  grind (gi, t)
+asc-lt lo (x ∷ xs) v (suc i) (suc j) e f h gi gj lt =
+  asc-lt (suc (first_of x)) xs v i j e f (asc-tail lo x xs v h) gi gj (grind (lt))
+
+-- The newest of two entries with type-equal signatures beats the older, and the older doesn't beat it.
+pub newest-wins : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (v i j : ℕ) (e f : Entry) (x y : ℕ)
+    → asc 0 t v ≡ true → get_elem? t i ≡ some e → get_elem? t j ≡ some f → i < j
+    → Entry.sig e ≡ ty_a x → Entry.sig f ≡ ty_a y → (is_sub store ds x y && is_sub store ds y x) ≡ true
+    → (beats3 store ds g f e ≡ some true) × (beats3 store ds g e f ≡ some false)
+newest-wins store ds g t v i j e f x y a gi gj ij se sf eq =
+  let lt = asc-lt 0 t v i j e f a gi gj ij in
+  (grind (lt, se, sf, eq), grind (lt, se, sf, eq))
+
+-- So dispatch never picks the older: where both are applicable, it doesn't beat every other.
+pub older-loses : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (v i j : ℕ) (e f : Entry) (x y : ℕ)
+    (app : List ℕ) (k : ℕ) → asc 0 t v ≡ true → get_elem? t i ≡ some e → get_elem? t j ≡ some f → i < j
+    → Entry.sig e ≡ ty_a x → Entry.sig f ≡ ty_a y → (is_sub store ds x y && is_sub store ds y x) ≡ true
+    → get_elem? app k ≡ some j → wins store ds g t app i ≡ false
+older-loses store ds g t v i j e f x y app k a gi gj ij se sf eq gk =
+  let nw = newest-wins store ds g t v i j e f x y a gi gj ij se sf eq in
+  elim (wins store ds g t app i) as (λ w. wins store ds g t app i ≡ w → wins store ds g t app i ≡ false) [
+    | true ↦ λ ew.
+        let p = every-at (λ l. eqb i l || beats_at store ds g t i l) app k j ew gk in
+        grind (p, gi, gj, ij, nw.1)
+    | false ↦ λ ew. ew
+  ] refl
+
+-- ---- The frame's writers
+
+pub worlds-snoc : (hs : List Handler) (h : Handler) (v : ℕ) → worlds_ok hs v ≡ true → leb (Handler.world h) v ≡ true
+    → worlds_ok (hs ++ (h ∷ [])) v ≡ true
+worlds-snoc [] h v a b = grind (b)
+worlds-snoc (x ∷ xs) h v a b = grind (a, worlds-snoc xs h v (and-r _ _ a) b)
+
+pub worlds-take : (n : ℕ) (hs : List Handler) (v : ℕ) → worlds_ok hs v ≡ true → worlds_ok (take n hs) v ≡ true
+worlds-take zero hs v a = grind
+worlds-take (suc n) [] v a = grind
+worlds-take (suc n) (x ∷ xs) v a = grind (a, worlds-take n xs v (and-r _ _ a))
+
+pub worlds-get : (hs : List Handler) (v k : ℕ) (h : Handler) → worlds_ok hs v ≡ true → get_elem? hs k ≡ some h → leb (Handler.world h) v ≡ true
+worlds-get [] v k h a e = grind (e)
+worlds-get (x ∷ xs) v zero h a e = grind (a, e)
+worlds-get (x ∷ xs) v (suc k) h a e = worlds-get xs v k h (and-r _ _ a) e
+
+-- A new run's machine holds it, at the newest version.
+pub entry-ok : (ci : Code) (p : Process) → aged (store_of p) ≡ true → mok (entry ci p) ≡ true
+entry-ok ci p h = grind (h)
+
+-- `Core.@latestworld`: the frame at the newest version.
+pub latestworld-ok : (bs : Option (List Code)) (ci : Code) (i : ℕ) → Ok any (local_step bs ci i latestworld)
+latestworld-ok bs ci i m ok = grind (ok)
+
+-- `enter`: a handler in the running world.
+pub enter-ok : (ci : Code) (i l : ℕ) → Ok any (enter_m ci i l)
+enter-ok ci i l m ok =
+  let w = worlds-snoc (handlers m) (record { target = l; world = frame_at m; rebinds = rebinds_any (covered (co.statements ci) i l);
+      bindings = pr.cur_count (Machine.process m) }) (newest (Machine.process m)) (and-r _ _ (and-r _ _ ok)) (and-l _ _ (and-r _ _ ok)) in
+  grind (ok, w)
+
+pub leave-ok : (n : ℕ) → Ok any (leave_m n)
+leave-ok n m ok = grind (ok, worlds-take (length (handlers m) - n) (handlers m) (newest (Machine.process m)) (and-r _ _ (and-r _ _ ok)))
+
+-- A catch: the frame at its handler's world, which was the frame's when it opened.
+pub catch-ok : (y : Exception) → Ok any (catch_in y)
+catch-ok y m ok =
+  let v = newest (Machine.process m) in
+  let ws = and-r _ _ (and-r _ _ ok) in
+  elim (catchable y) as (λ c. catchable y ≡ c → Kept any m (catch_in y m)) [
+    | false ↦ λ ec. grind (ec, ok)
+    | true ↦ λ ec. elim (top (handlers m)) as (λ o. top (handlers m) ≡ o → Kept any m (catch_in y m)) [
+        | none ↦ λ eo. grind (ec, eo, ok)
+        | some h ↦ λ eo.
+            let hw = worlds-get (handlers m) v (length (handlers m) - 1) h ws eo in
+            let rw = worlds-take (length (handlers m) - 1) (handlers m) v ws in
+            elim (stale h m) as (λ s. stale h m ≡ s → Kept any m (catch_in y m)) [
+              | true ↦ λ es. grind (ec, eo, es, ok)
+              | false ↦ λ es. grind (ec, eo, es, ok, hw, rw)
+            ] refl
+      ] refl
+  ] refl
+
+-- A callee's first frame: its caller's version, no handler.
+pub entry_frame-ok : (body : Code) (vals : List Value) (m : Machine) (v : ℕ) → mok m ≡ true → leb (newest (Machine.process m)) v ≡ true
+    → frame_ok (entry_frame body vals (frame_at m)) v ≡ true
+entry_frame-ok body vals m v ok le = grind (ok, le)
+
+-- ---- The running state: the machine, and each caller's frame
+
+abbrev pub callers_ok : List Suspended → ℕ → Bool
+callers_ok [] v = true
+callers_ok (c ∷ cs) v = frame_ok (Suspended.frame c) v && callers_ok cs v
+
+abbrev pub sok : State → Bool
+sok s = mok (State.m s) && callers_ok (State.callers s) (newest (Machine.process (State.m s)))
+
+-- ---- Process actions
+
+-- An action on the definitions that leaves their table as it was keeps the invariant.
+pub pkeeps-defs : {X : Type 0} (F : Defs → Step X × Defs) → ((d : Defs) → Defs.table (F d).1 ≡ Defs.table d)
+    → PKeeps (λ p. ((F (defs_of p)).0, with_defs (F (defs_of p)).1 p))
+pkeeps-defs F e p h = grind (h, e (defs_of p))
+
+-- An action that leaves the store as it was keeps it.
+pub pkeeps-store : {X : Type 0} (f : Process → Step X × Process) → ((p : Process) → store_of (f p).1 ≡ store_of p) → PKeeps f
+pkeeps-store f e p h = grind (h, e p)

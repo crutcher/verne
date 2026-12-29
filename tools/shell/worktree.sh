@@ -10,7 +10,8 @@
 # already a worktree, this only refreshes those two; run from inside a worktree, it copies the main
 # checkout's user.bazelrc (`tools/shell/doctor.sh` names this when a worktree lacks it, #2818).
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/worktree.sh)
 [ $# -ge 1 ] || { echo "usage: tools/shell/worktree.sh PATH [REV]" >&2; exit 2; }
 wt=$1
 rev=${2:-HEAD}
