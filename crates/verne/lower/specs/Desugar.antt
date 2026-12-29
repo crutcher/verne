@@ -326,38 +326,6 @@ abbrev pub typed_assign : (Expr → Core) → Span → Expr → Core → Core
 typed_assign d sp (e_app (e_app (e_head c csp) (e_sym x _)) t) w = cond (placeholder x) w (seq (typed_decl x (d t)) (assign x sp w))
 typed_assign d sp other w = bad
 
--- One declaration of `local` or `global` (`g`, made by `mk g`): a name, or a name and its value; either
--- typed (#2351). `global x::T` is typed first, then declared, as 1.14 lowers it (`declare_global(x, true,
--- T)`, then the weak declaration): the binding's partition changes once (#2876). `local x::T` is declared,
--- then typed.
-abbrev pub decl1 : (Expr → Core) → Bool → Expr → Core
-decl1 d g (e_sym x _) = mk g x
-decl1 d g (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (cond (placeholder x) (d v) (seq (mk g x) (assign x sp (d v))))
-  (cond (same_head h (HeadToken ColonColon)) (cond (placeholder x) (lit l_nothing)
-    (cond g (seq (typed_decl x (d v)) (mk g x)) (seq (mk g x) (typed_decl x (d v))))) bad)
-decl1 d g (e_app (e_app (e_named t sp) (e_sym x _)) v) =
-  seq (mk g x) (assign x sp (op_call t (ref x) v (d v)))
-decl1 d g (e_app (e_app (e_head h sp) l) v) =
-  cond (same_head h (HeadToken Eq) && is_typed_name l) (seq (mk g (typed_var l)) (typed_assign d sp l (d v)))
-  (cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all (mk g) (pnames (d l))) (destructure (d l) sp (d v))) bad)
-decl1 d g other = bad
-
-abbrev pub decls : (Expr → Core) → Bool → List Expr → Core
-decls d g [] = bad
-decls d g (x ∷ []) = decl1 d g x
-decls d g (x ∷ rest) = seq (decl1 d g x) (decls d g rest)
-
--- `let`'s bindings, around its body: one hard block each, the first outermost; none, one block.
-abbrev pub let1 : (Expr → Core) → Expr → Core → Core
-let1 d (e_sym x _) inner = scope hard (seq (decl_local x) inner)
-let1 d (e_app (e_app (e_head h _) (e_sym x _)) v) inner = cond (same_head h (HeadToken Eq)) (let_in hard x (d v) inner) bad
-let1 d other inner = bad
-
-abbrev pub lets : (Expr → Core) → List Expr → Core → Core
-lets d [] body = scope hard body
-lets d (b ∷ []) body = let1 d b body
-lets d (b ∷ rest) body = let1 d b (lets d rest body)
-
 -- `for`'s specs, around its body, as flisp's `expand-for` nests them: one loop each, the first
 -- outermost. Each iteration of an outer loop is a neutral block holding its variable (`local x`, then
 -- the element) and the next loop. The innermost one copies each outer variable first, a neutral block
@@ -520,10 +488,6 @@ jump_of d h args = elim (label_of args) [ | some x ↦ label_jump (same_head h (
 -- tested first, so that for any other head this is `generic` whatever the arguments.)
 abbrev pub other_of : (Expr → Core) → Head → List Expr → Core
 other_of d h args = cond (jump_head h) (cond (has_args args) (jump_of d h args) (jump h false)) (generic d h args)
-
-abbrev pub let_of : (Expr → Core) → List Expr → Core
-let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
-let_of d args = bad
 
 -- ---- Definitions (#656)
 
@@ -3444,72 +3408,6 @@ abbrev pub const_decls : List (List ℕ) → Core → Core
 const_decls [] fin = fin
 const_decls (x ∷ xs) fin = seq (ssa_let const_ssa (ssa_ref (const_name x)) (const_decl x)) (const_decls xs fin)
 
--- `const a, b = v` (#2373), as 1.14 lowers it: `v` evaluated once, its elements taken, all of them, and
--- then each name declared constant in turn; the statement's value is `v`'s. (So `const a, b = 1, a`
--- reads `a` before it is declared.) From a tuple literal short of the names it is Julia's syntax error,
--- as a destructuring's (`short`); a nested pattern isn't supported yet.
-abbrev pub const_tuple : (Expr → Core) → Span → Expr → Expr → Core
-const_tuple d sp l v =
-  cond (flat_tup (d l))
-    (cond (short (d l) (d v)) (destructure (d l) sp (d v))
-      (ssa_let const_whole (d v) (const_iter (pnames (d l)) 1 false (const_decls (pnames (d l)) (ssa_ref const_whole)))))
-    bad
-
--- `x::T` of a typed name: `T`.
-abbrev pub typed_type : Expr → Expr
-typed_type (e_app (e_app (e_head c csp) (e_sym x _)) t) = t
-typed_type other = other
-
--- A parametric alias's left side, `A{P…}`, by its spine (#2474): `A`'s name and its parameters' bounds,
--- each by `tv_of`, as a `where`'s.
-abbrev pub alias_of : (Expr → Core) → Expr → List Expr → Option (List ℕ × List (List ℕ × List Core))
-alias_of d (e_head h _) (e_sym a _ ∷ p ∷ ps) = cond (same_head h Curly) (elim (tv_bounds d [] (p ∷ ps)) [ | some bs ↦ some (a, bs) | none ↦ none ]) none
-alias_of d other args = none
-
-abbrev pub alias_lhs : (Expr → Core) → Expr → Option (List ℕ × List (List ℕ × List Core))
-alias_lhs d e = let (h, args) = spine e in alias_of d h args
-
--- A `const`'s left side and value: `const x = v` (#1867), `v` bound to `const_ssa`, then `x` declared
--- constant to it, as 1.14's `Core.declare_const` takes the value; `const A{T} = v` (#2474), `A` declared
--- constant to `v where T`, as 1.14 lowers it; `const x::T = v` (#2351), the value `Base.convert(T, v)`,
--- `T` first, as 1.14 converts it (its `isa` test first, and its `typeassert` after, change nothing that
--- `convert` gives); otherwise a tuple of names (`const_tuple`, #2373).
-abbrev pub const_lhs : (Expr → Core) → Span → Expr → Expr → Core
-const_lhs d sp (e_sym x _) v = cond (placeholder x) (d v) (ssa_let const_ssa (d v) (const_decl x))
-const_lhs d sp l v = elim (alias_lhs d l) [
-  | some x ↦ ssa_let const_ssa (wrap_where x.1 (d v)) (const_decl x.0)
-  | none ↦ cond (is_typed_name l)
-      (cond (placeholder (typed_var l)) (d v)
-        (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d (typed_type l) ∷ d v ∷ [])) (const_decl (typed_var l))))
-      (const_tuple d sp l v) ]
-
--- One `const` statement's assignment (`const_lhs`).
-abbrev pub const1 : (Expr → Core) → Expr → Core
-const1 d (e_app (e_app (e_head g sp) l) v) = cond (same_head g (HeadToken Eq)) (const_lhs d sp l v) bad
-const1 d other = bad
-
--- The names a `const` declares: `x` of `x = v`, of `x::T = v` or of `A{T} = v`, the names of `a, b = v`;
--- none for any other.
-abbrev pub const_names : (Expr → Core) → Expr → List (List ℕ)
-const_names d (e_app (e_app (e_head g sp) (e_sym x _)) v) = x ∷ []
-const_names d (e_app (e_app (e_head g sp) l) v) = elim (alias_lhs d l) [
-  | some x ↦ x.0 ∷ []
-  | none ↦ cond (is_typed_name l) (typed_var l ∷ []) (cond (flat_tup (d l)) (pnames (d l)) []) ]
-const_names d other = []
-
--- `global const x = v` and `const global x = v` (#2373): `x` declared global, then constant, as 1.14
--- lowers both (`Core.declare_global`, then `Core.declare_const`); in a `let` too, where `global` makes
--- `x` the module's. In a function, it is 1.14's `const` error, as any `const` there is.
-abbrev pub global_const : (Expr → Core) → Expr → Core
-global_const d e = seq (decl_all (mk true) (const_names d e)) (const1 d e)
-
--- A `const` statement (`const1`), or `const global` (`global_const`). Any other `const` (a curly's alias,
--- `const local`, a nested pattern) isn't supported yet (#2373).
-abbrev pub const_of : (Expr → Core) → List Expr → Core
-const_of d (e_app (e_head g sp) e ∷ []) = cond (same_head g (HeadToken KwGlobal)) (global_const d e) bad
-const_of d (e ∷ []) = const1 d e
-const_of d other = bad
-
 -- ---- Indexed assignment (#2090, #2457)
 --
 -- `a[i, …] = v` is JuliaLowering's `expand_setindex`: `Base.setindex!(a, v, i…)` (a `top_ref`, which no
@@ -3632,9 +3530,8 @@ kw_index (x ∷ xs) = kw_arg x || kw_index xs
 --
 -- `a[i, …] op= r` is JuliaLowering's `expand_update_operator` over an indexed left side: with `end` or
 -- `begin` in an index, `a` first of all, bound to `#arr`, and those names replaced, as an assignment's;
--- then each part, `a` and the indices in order, bound to `upd_name k` unless it is read again as it is
--- (`stays`: a name, a literal, `remove_argument_side_effects`); then `a[i…] op r`, its `Base.getindex`,
--- bound to `#rhs`, and `Base.setindex!` of it, whose value it is. A name is read again for the call.
+-- save the receiver and indices from left to right, including names (case 0016, #3668).
+-- The getter and setter share these operands even if the update rebinds one of them.
 
 -- Whether a part is read again as it is (`is_effect_free`): a name, a literal, a quoted name, a name of
 -- Core's or Base's that no program rebinds, an SSA name.
@@ -3656,23 +3553,24 @@ setter (app (app (head h) a) (quoted x)) v = cond (stays a && not (stays v))
   (capply (head h) (a ∷ quoted x ∷ v ∷ []))
 setter other v = bad
 
--- The name the `k`-th part is bound to: `#u0` for the indexed value, then `#u1`, … for the indices.
-abbrev pub upd_name : ℕ → List ℕ
-upd_name k = bytes "#u" ++ decimal k
+-- Under #arr keep splats separate from inner #i temporaries. An outer end can refer to
+-- the lengths of earlier splats from inside an update (case 0016).
+abbrev pub upd_name : Bool → ℕ → List ℕ
+upd_name scoped k = (cond scoped (bytes "#u") (bytes "#i")) ++ decimal k
 
--- What the `k`-th part reads as.
-abbrev pub upd_read : ℕ → Core → Core
-upd_read k c = cond (stays c) c (ssa_ref (upd_name k))
+-- Only literals, quoted names and saved operands are safe to reuse.
+abbrev pub upd_read : Bool → ℕ → Core → Core
+upd_read scoped k c = cond (atom c) c (ssa_ref (upd_name scoped k))
 
 -- What the parts from the `k`-th on read as.
 abbrev pub upd_reads : ℕ → List Core → List Core
 upd_reads k [] = []
-upd_reads k (c ∷ cs) = upd_read k c ∷ upd_reads (k + 1) cs
+upd_reads k (c ∷ cs) = upd_read false k c ∷ upd_reads (k + 1) cs
 
 -- Those parts bound, the first outermost, around `body`.
 abbrev pub upd_binds : ℕ → List Core → Core → Core
 upd_binds k [] body = body
-upd_binds k (c ∷ cs) body = cond (stays c) (upd_binds (k + 1) cs body) (ssa_let (upd_name k) c (upd_binds (k + 1) cs body))
+upd_binds k (c ∷ cs) body = cond (atom c) (upd_binds (k + 1) cs body) (ssa_let (upd_name false k) c (upd_binds (k + 1) cs body))
 
 -- The indices from the `k`-th on, of `m`, desugared, with `end` and `begin` replaced when `e`.
 abbrev pub upd_idx : (Expr → Core) → Bool → ℕ → ℕ → List Expr → List Core
@@ -3699,10 +3597,10 @@ index_update d t a is r = cond (any_end is)
 -- ---- Splatted indices (#2090)
 --
 -- With a splatted index, `a[i, s…] = v`, JuliaLowering's `process_indices` binds each index that isn't an
--- `atom` (a name is none) to `upd_name k` in order: after `a` when an index names `end` or `begin`, before
+-- `atom` (a name is none) to `upd_name e k` in order: after `a` when an index names `end` or `begin`, before
 -- `v`. `end` and `begin` past splats count their lengths (`end_call`). The call is `Core._apply_iterate`
 -- of `Base.setindex!`, as a splatted call's (`splat_cores`), `a` read after `v` when it isn't bound. In an
--- update, `a[s…] op= r`, the indices are bound so, then `a` unless it `stays` (`#u0`), and its
+-- update, `a[s…] op= r`, the receiver comes first, followed by the indices. Its
 -- `Base.getindex` is the same splatted call (`splat_update`).
 
 -- What a splatted index splats; any other index, itself.
@@ -3713,28 +3611,24 @@ unsplat x = cond (is_splat x) (splatted x) x
 abbrev pub idx_tree : (Expr → Core) → Bool → ℕ → ℕ → List Core → Expr → Core
 idx_tree d e k m ss x = cond e (at_end k m ss (d x)) (d x)
 
--- What the `k`-th index reads as: itself if an atom, else its name.
-abbrev pub atom_read : ℕ → Core → Core
-atom_read k c = cond (atom c) c (ssa_ref (upd_name k))
-
 -- The indices from the `k`-th on, of `m`, each whether it is splatted and its tree, the splatted ones
 -- before read as `ss`.
 abbrev pub splat_idx : (Expr → Core) → Bool → ℕ → ℕ → List Core → List Expr → List (Bool × Core)
 splat_idx d e k m ss [] = []
 splat_idx d e k m ss (i ∷ is) = (is_splat i, idx_tree d e k m ss (unsplat i))
   ∷ splat_idx d e (min (k + 1) 18446744073709551615) m
-      (cond (is_splat i) (ss ++ (atom_read k (idx_tree d e k m ss (unsplat i)) ∷ [])) ss) is
+      (cond (is_splat i) (ss ++ (upd_read e k (idx_tree d e k m ss (unsplat i)) ∷ [])) ss) is
 
 -- Those indices, from the `k`-th on, bound around `body`, the first outermost, but the atoms.
-abbrev pub atom_binds : ℕ → List (Bool × Core) → Core → Core
-atom_binds k [] body = body
-atom_binds k (p ∷ ps) body = cond (atom p.1) (atom_binds (min (k + 1) 18446744073709551615) ps body)
-  (ssa_let (upd_name k) p.1 (atom_binds (min (k + 1) 18446744073709551615) ps body))
+abbrev pub atom_binds : Bool → ℕ → List (Bool × Core) → Core → Core
+atom_binds e k [] body = body
+atom_binds e k (p ∷ ps) body = cond (atom p.1) (atom_binds e (min (k + 1) 18446744073709551615) ps body)
+  (ssa_let (upd_name e k) p.1 (atom_binds e (min (k + 1) 18446744073709551615) ps body))
 
 -- What they read as.
-abbrev pub atom_reads : ℕ → List (Bool × Core) → List (Bool × Core)
-atom_reads k [] = []
-atom_reads k (p ∷ ps) = (p.0, atom_read k p.1) ∷ atom_reads (min (k + 1) 18446744073709551615) ps
+abbrev pub atom_reads : Bool → ℕ → List (Bool × Core) → List (Bool × Core)
+atom_reads e k [] = []
+atom_reads e k (p ∷ ps) = (p.0, upd_read e k p.1) ∷ atom_reads e (min (k + 1) 18446744073709551615) ps
 
 -- The call so far `acc`, the run `run`, then the arguments, each whether it is splatted (`splat_from`'s,
 -- over trees).
@@ -3747,15 +3641,15 @@ abbrev pub apply_iter : Core → Core
 apply_iter f = app (app (head Call) (core_ref (bytes "_apply_iterate"))) f
 
 -- The indices bound, then `v` to `#rhs`, then `Base.setindex!(a, #rhs, i…)` splatted; `#rhs` its value.
-abbrev pub splat_set : Core → List (Bool × Core) → Core → Core
-splat_set a ps w = atom_binds 1 ps (ssa_let set_rhs w
-  (seq (splat_cores (apply_iter (top_ref (bytes "setindex!"))) (grow (grow none a) (ssa_ref set_rhs)) (atom_reads 1 ps)) (ssa_ref set_rhs)))
+abbrev pub splat_set : Bool → Core → List (Bool × Core) → Core → Core
+splat_set e a ps w = atom_binds e 1 ps (ssa_let set_rhs w
+  (seq (splat_cores (apply_iter (top_ref (bytes "setindex!"))) (grow (grow none a) (ssa_ref set_rhs)) (atom_reads e 1 ps)) (ssa_ref set_rhs)))
 
 -- `a[is…] = w` with a splatted index.
 abbrev pub set_splat : (Expr → Core) → Expr → List Expr → Core → Core
 set_splat d a is w = cond (any_end is)
-  (ssa_let set_arr (d a) (splat_set (ssa_ref set_arr) (splat_idx d true 1 (length is) [] is) w))
-  (splat_set (d a) (splat_idx d false 1 (length is) [] is) w)
+  (ssa_let set_arr (d a) (splat_set true (ssa_ref set_arr) (splat_idx d true 1 (length is) [] is) w))
+  (splat_set false (d a) (splat_idx d false 1 (length is) [] is) w)
 
 -- An indexed left side's spine (the indexed value, then the indices), and the value's tree.
 abbrev pub set_of : (Expr → Core) → List Expr → Core → Core
@@ -3764,32 +3658,28 @@ set_of d (a ∷ is) w = cond (kw_index is) bad (cond (any_splat is) (set_splat d
 
 -- With a splatted index: `a[i…] op r`, its `Base.getindex` splatted, bound to `#rhs`; then `Base.setindex!`
 -- of it, splatted, its value. `a` is read as it is.
-abbrev pub upd_splat : List ℕ → Core → List (Bool × Core) → Expr → Core → Core
-upd_splat t a ps r dr = ssa_let set_rhs
-  (op_call t (splat_cores (apply_iter (top_ref (bytes "getindex"))) (grow none (upd_read 0 a)) (atom_reads 1 ps)) r dr)
-  (seq (splat_cores (apply_iter (top_ref (bytes "setindex!"))) (grow (grow none (upd_read 0 a)) (ssa_ref set_rhs)) (atom_reads 1 ps))
+abbrev pub upd_splat : Bool → List ℕ → Core → List (Bool × Core) → Expr → Core → Core
+upd_splat e t a ps r dr = ssa_let set_rhs
+  (op_call t (splat_cores (apply_iter (top_ref (bytes "getindex"))) (grow none (upd_read false 0 a)) (atom_reads e 1 ps)) r dr)
+  (seq (splat_cores (apply_iter (top_ref (bytes "setindex!"))) (grow (grow none (upd_read false 0 a)) (ssa_ref set_rhs)) (atom_reads e 1 ps))
     (ssa_ref set_rhs))
 
 -- `a[is…] op= r` with a splatted index: the indices bound, then `a` unless it stays.
 abbrev pub splat_update : (Expr → Core) → List ℕ → Expr → List Expr → Expr → Core
 splat_update d t a is r = cond (any_end is)
-  (ssa_let set_arr (d a) (atom_binds 1 (splat_idx d true 1 (length is) [] is)
-    (upd_splat t (ssa_ref set_arr) (splat_idx d true 1 (length is) [] is) r (d r))))
-  (atom_binds 1 (splat_idx d false 1 (length is) [] is)
-    (upd_binds 0 (d a ∷ []) (upd_splat t (upd_read 0 (d a)) (splat_idx d false 1 (length is) [] is) r (d r))))
+  (ssa_let set_arr (d a) (atom_binds true 1 (splat_idx d true 1 (length is) [] is)
+    (upd_splat true t (ssa_ref set_arr) (splat_idx d true 1 (length is) [] is) r (d r))))
+  (upd_binds 0 (d a ∷ []) (atom_binds false 1 (splat_idx d false 1 (length is) [] is)
+    (upd_splat false t (upd_read false 0 (d a)) (splat_idx d false 1 (length is) [] is) r (d r))))
 
 -- An indexed left side's spine (the indexed value, then the indices), updated by `t` with `r`.
-abbrev pub upd_of : (Expr → Core) → List ℕ → List Expr → Expr → Core
+unfoldable pub upd_of : (Expr → Core) → List ℕ → List Expr → Expr → Core
 upd_of d t [] r = bad
 upd_of d t (a ∷ is) r = cond (kw_index is) bad (cond (any_splat is) (splat_update d t a is r) (index_update d t a is r))
 
 -- ---- Chains with an indexed left side (#2090)
 --
--- `l₁ = l₂ = … = r` with `l₁` an index is JuliaLowering's `expand_assignment` of a chain: `r` first, bound to
--- `#chain` unless it is a name, which each left side then reads again; then each left side assigned it,
--- the innermost first (`set_of` for an index, `assign` for a name; any other left side `bad`); then its
--- value, read again. A chain whose first left side is a name and whose next is an index, `x = a[i] = v`,
--- is the same chain (`eq_of`'s name clause, #2603); one of names only, `x = y = v`, nests.
+-- Save even a name. Any store can change its binding (case 0010, #3668).
 
 abbrev pub chain_name : List ℕ
 chain_name = bytes "#chain"
@@ -3800,11 +3690,6 @@ chain_rest (e_app (e_app (e_head h sp) l) v) = cond (same_head h (HeadToken Eq))
   ((chain_rest v).0 ++ ((l, sp) ∷ []), (chain_rest v).1) ([], e_app (e_app (e_head h sp) l) v)
 chain_rest other = ([], other)
 
--- What each left side is assigned: the name `r`, read again, or `#chain`.
-abbrev pub chain_read : Expr → Core
-chain_read (e_sym x sp) = ref x
-chain_read other = ssa_ref chain_name
-
 -- One left side assigned `c`.
 abbrev pub chain_one : (Expr → Core) → Expr → Span → Core → Core
 chain_one d (e_sym x xsp) sp c = assign x sp c
@@ -3814,33 +3699,137 @@ chain_one d l sp c = cond (doc_root Ref l) (set_of d (spine l).1 c)
     (cond (pat (d l)) (destructure (d l) sp c) bad)))
 
 -- The left sides, the innermost first, each assigned the read of `r`; then that read, the value.
-abbrev pub chain_sets : (Expr → Core) → List (Expr × Span) → Expr → Core
-chain_sets d [] r = chain_read r
-chain_sets d (p ∷ ps) r = seq (chain_one d p.0 p.1 (chain_read r)) (chain_sets d ps r)
+abbrev pub chain_sets : (Expr → Core) → List (Expr × Span) → Core
+chain_sets d [] = ssa_ref chain_name
+chain_sets d (p ∷ ps) = seq (chain_one d p.0 p.1 (ssa_ref chain_name)) (chain_sets d ps)
 
--- `l = v`, `l` an index and `v` an assignment, or `l` a name and `v` one to an index, at `sp`.
 abbrev pub chain_of : (Expr → Core) → Span → Expr → Expr → Core
-chain_of d sp l v = cond (is_sym (chain_rest v).1)
-  (chain_sets d ((chain_rest v).0 ++ ((l, sp) ∷ [])) (chain_rest v).1)
-  (ssa_let chain_name (d (chain_rest v).1) (chain_sets d ((chain_rest v).0 ++ ((l, sp) ∷ [])) (chain_rest v).1))
+chain_of d sp l v = ssa_let chain_name (d (chain_rest v).1) (chain_sets d ((chain_rest v).0 ++ ((l, sp) ∷ [])))
 
--- Whether `v` assigns to an index, `a[…] = w` (#2603).
 abbrev pub set_eq : Expr → Bool
 set_eq (e_app (e_app (e_head h sp) l) w) = same_head h (HeadToken Eq) && (doc_root Ref l || doc_root (HeadToken Dot) l)
 set_eq other = false
 
--- `x = v`, or a chain `x = a[…] = w` (`chain_of`); `(; a, b) = v`, property destructuring (`props_of`, #3126);
+-- A declaration, let binding or pattern can also begin a chain. Save the
+-- entire inner assignment's right side before computing its first target.
+unfoldable pub chain_rhs : (Expr → Core) → Expr → Core
+chain_rhs d v = cond (set_eq v)
+  (ssa_let chain_name (d (chain_rest v).1) (chain_sets d (chain_rest v).0)) (d v)
+
+-- One declaration of `local` or `global` (`g`, made by `mk g`): a name, or a name and its value; either
+-- typed (#2351). `global x::T` is typed first, then declared, as 1.14 lowers it (`declare_global(x, true,
+-- T)`, then the weak declaration): the binding's partition changes once (#2876). `local x::T` is declared,
+-- then typed.
+abbrev pub decl1 : (Expr → Core) → Bool → Expr → Core
+decl1 d g (e_sym x _) = mk g x
+decl1 d g (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (cond (placeholder x) (chain_rhs d v) (seq (mk g x) (assign x sp (chain_rhs d v))))
+  (cond (same_head h (HeadToken ColonColon)) (cond (placeholder x) (lit l_nothing)
+    (cond g (seq (typed_decl x (d v)) (mk g x)) (seq (mk g x) (typed_decl x (d v))))) bad)
+decl1 d g (e_app (e_app (e_named t sp) (e_sym x _)) v) =
+  seq (mk g x) (assign x sp (op_call t (ref x) v (d v)))
+decl1 d g (e_app (e_app (e_head h sp) l) v) =
+  cond (same_head h (HeadToken Eq) && is_typed_name l) (seq (mk g (typed_var l)) (typed_assign d sp l (chain_rhs d v)))
+  (cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all (mk g) (pnames (d l))) (destructure (d l) sp (chain_rhs d v))) bad)
+decl1 d g other = bad
+
+abbrev pub decls : (Expr → Core) → Bool → List Expr → Core
+decls d g [] = bad
+decls d g (x ∷ []) = decl1 d g x
+decls d g (x ∷ rest) = seq (decl1 d g x) (decls d g rest)
+
+-- `let`'s bindings, around its body: one hard block each, the first outermost; none, one block.
+abbrev pub let1 : (Expr → Core) → Expr → Core → Core
+let1 d (e_sym x _) inner = scope hard (seq (decl_local x) inner)
+let1 d (e_app (e_app (e_head h _) (e_sym x _)) v) inner = cond (same_head h (HeadToken Eq)) (let_in hard x (chain_rhs d v) inner) bad
+let1 d other inner = bad
+
+abbrev pub lets : (Expr → Core) → List Expr → Core → Core
+lets d [] body = scope hard body
+lets d (b ∷ []) body = let1 d b body
+lets d (b ∷ rest) body = let1 d b (lets d rest body)
+
+abbrev pub let_of : (Expr → Core) → List Expr → Core
+let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
+let_of d args = bad
+
+-- `const a, b = v` (#2373), as 1.14 lowers it: `v` evaluated once, its elements taken, all of them, and
+-- then each name declared constant in turn; the statement's value is `v`'s. (So `const a, b = 1, a`
+-- reads `a` before it is declared.) From a tuple literal short of the names it is Julia's syntax error,
+-- as a destructuring's (`short`); a nested pattern isn't supported yet.
+abbrev pub const_tuple : (Expr → Core) → Span → Expr → Expr → Core
+const_tuple d sp l v =
+  cond (flat_tup (d l))
+    (cond (short (d l) (chain_rhs d v)) (destructure (d l) sp (chain_rhs d v))
+      (ssa_let const_whole (chain_rhs d v) (const_iter (pnames (d l)) 1 false (const_decls (pnames (d l)) (ssa_ref const_whole)))))
+    bad
+
+-- `x::T` of a typed name: `T`.
+abbrev pub typed_type : Expr → Expr
+typed_type (e_app (e_app (e_head c csp) (e_sym x _)) t) = t
+typed_type other = other
+
+-- A parametric alias's left side, `A{P…}`, by its spine (#2474): `A`'s name and its parameters' bounds,
+-- each by `tv_of`, as a `where`'s.
+abbrev pub alias_of : (Expr → Core) → Expr → List Expr → Option (List ℕ × List (List ℕ × List Core))
+alias_of d (e_head h _) (e_sym a _ ∷ p ∷ ps) = cond (same_head h Curly) (elim (tv_bounds d [] (p ∷ ps)) [ | some bs ↦ some (a, bs) | none ↦ none ]) none
+alias_of d other args = none
+
+abbrev pub alias_lhs : (Expr → Core) → Expr → Option (List ℕ × List (List ℕ × List Core))
+alias_lhs d e = let (h, args) = spine e in alias_of d h args
+
+-- A `const`'s left side and value: `const x = v` (#1867), `v` bound to `const_ssa`, then `x` declared
+-- constant to it, as 1.14's `Core.declare_const` takes the value; `const A{T} = v` (#2474), `A` declared
+-- constant to `v where T`, as 1.14 lowers it; `const x::T = v` (#2351), the value `Base.convert(T, v)`,
+-- `T` first, as 1.14 converts it (its `isa` test first, and its `typeassert` after, change nothing that
+-- `convert` gives); otherwise a tuple of names (`const_tuple`, #2373).
+abbrev pub const_lhs : (Expr → Core) → Span → Expr → Expr → Core
+const_lhs d sp (e_sym x _) v = cond (placeholder x) (chain_rhs d v) (ssa_let const_ssa (chain_rhs d v) (const_decl x))
+const_lhs d sp l v = elim (alias_lhs d l) [
+  | some x ↦ ssa_let const_ssa (wrap_where x.1 (d v)) (const_decl x.0)
+  | none ↦ cond (is_typed_name l)
+      (cond (placeholder (typed_var l)) (chain_rhs d v)
+        (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d (typed_type l) ∷ chain_rhs d v ∷ [])) (const_decl (typed_var l))))
+      (const_tuple d sp l v) ]
+
+-- One `const` statement's assignment (`const_lhs`).
+abbrev pub const1 : (Expr → Core) → Expr → Core
+const1 d (e_app (e_app (e_head g sp) l) v) = cond (same_head g (HeadToken Eq)) (const_lhs d sp l v) bad
+const1 d other = bad
+
+-- The names a `const` declares: `x` of `x = v`, of `x::T = v` or of `A{T} = v`, the names of `a, b = v`;
+-- none for any other.
+abbrev pub const_names : (Expr → Core) → Expr → List (List ℕ)
+const_names d (e_app (e_app (e_head g sp) (e_sym x _)) v) = x ∷ []
+const_names d (e_app (e_app (e_head g sp) l) v) = elim (alias_lhs d l) [
+  | some x ↦ x.0 ∷ []
+  | none ↦ cond (is_typed_name l) (typed_var l ∷ []) (cond (flat_tup (d l)) (pnames (d l)) []) ]
+const_names d other = []
+
+-- `global const x = v` and `const global x = v` (#2373): `x` declared global, then constant, as 1.14
+-- lowers both (`Core.declare_global`, then `Core.declare_const`); in a `let` too, where `global` makes
+-- `x` the module's. In a function, it is 1.14's `const` error, as any `const` there is.
+abbrev pub global_const : (Expr → Core) → Expr → Core
+global_const d e = seq (decl_all (mk true) (const_names d e)) (const1 d e)
+
+-- A `const` statement (`const1`), or `const global` (`global_const`). Any other `const` (a curly's alias,
+-- `const local`, a nested pattern) isn't supported yet (#2373).
+abbrev pub const_of : (Expr → Core) → List Expr → Core
+const_of d (e_app (e_head g sp) e ∷ []) = cond (same_head g (HeadToken KwGlobal)) (global_const d e) bad
+const_of d (e ∷ []) = const1 d e
+const_of d other = bad
+
+
 -- `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
 -- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x xsp ∷ v ∷ []) = cond (set_eq v) (chain_of d sp (e_sym x xsp) v) (assign x sp (d v))
-eq_of d h sp (l ∷ v ∷ []) = cond (is_props l) (props_of d sp l (d v))
-  (cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
+eq_of d h sp (l ∷ v ∷ []) = cond (is_props l) (props_of d sp l (chain_rhs d v))
+  (cond (is_typed_name l) (typed_assign d sp l (chain_rhs d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
   (cond (is_where l) (def_where d (Span.start sp) l v)
   (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) (chain_of d sp l v) (set_of d (spine l).1 (d v)))
   (cond (doc_root (HeadToken Dot) l && doc_root (HeadToken Eq) v) (chain_of d sp l v)
-  (cond (is_getter (d l)) (setter (d l) (d v))
-    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))))))
+  (cond (is_getter (d l)) (setter (d l) (chain_rhs d v))
+    (cond (pat (d l)) (destructure (d l) sp (chain_rhs d v)) (capply (head h) (d l ∷ chain_rhs d v ∷ [])))))))))
 eq_of d h sp args = generic d h args
 
 -- A `global` statement (`decls`), or `global const` (`global_const`, #2373).
@@ -3884,16 +3873,19 @@ by_head d h sp args =
                             (cond (same_head h Macrocall) (checked_macro d h args)
                             (cond (same_head h Tuple) (tuple_of d h args) (other_of d h args)))))))))))))))))))))))))
 
--- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
-abbrev pub name_getter : Core → Option (List ℕ × List ℕ)
-name_getter (app (app (head h) (ref a)) (quoted x)) = cond (same_head h (HeadToken Dot)) (some (a, x)) none
-name_getter other = none
+-- A field update saves the object before reading the field (case 0016).
+abbrev pub field_getter : Core → Option (Core × List ℕ)
+field_getter (app (app (head h) a) (quoted x)) = cond (same_head h (HeadToken Dot)) (some (a, x)) none
+field_getter other = none
 
--- `a.x op= v` (#740): `a.x = a.x op v`, the `.` nodes over the name `a`, which Julia reads twice. The
--- first read gets the old field. The second selects the receiver after the update call.
-abbrev pub field_update : List ℕ → List ℕ → List ℕ → Expr → Core → Core
-field_update t a x r v = setter (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ []))
-  (op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v)
+unfoldable pub field_access : List ℕ → Core
+field_access x = app (app (head (HeadToken Dot)) (ssa_ref (bytes "#i0"))) (quoted x)
+
+unfoldable pub field_update : List ℕ → Core → Expr → Core → Core
+field_update t c r v = elim (field_getter c) [
+  | some ax ↦ let get = field_access ax.1 in
+    ssa_let (bytes "#i0") ax.0 (ssa_let set_rhs (op_call t get r v) (app get (ssa_ref set_rhs)))
+  | none ↦ bad ]
 
 -- The bindings needed by source shortcuts, in statement order (#3030). An explicit binding
 -- records the original Base name, or an empty name when that origin is unknown.
@@ -4167,7 +4159,7 @@ shape d (e_head h sp) args = by_head d h sp args
 shape d e_kw (e_sym k _ ∷ rest) = capply kw (quoted k ∷ map d rest)
 shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (op_call t (ref x) r (d r))
 shape d (e_named t sp) (l ∷ r ∷ []) = cond (doc_root Ref l) (upd_of d t (spine l).1 r)
-  (elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ])
+  (field_update t (d l) r (d r))
 shape d (e_global m t _) args = cond (same m (bytes "Core") && same t (bytes "#comparison")) (comparison d args)
   (cond (same m (bytes "Core") && same t (bytes "#unexpanded")) unexpanded bad)
 shape d other args = bad

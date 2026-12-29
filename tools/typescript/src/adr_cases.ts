@@ -144,6 +144,13 @@ export function cases(): Case[] {
       what: "A keyword call reads earlier names too late",
       places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
     },
+    {
+      n: "0016",
+      file: "0016-update-operands.md",
+      issue: 3668,
+      what: "An update reads its receiver too late",
+      places: ["tests/conformance/run/known_differences.txt", "crates/verne/lower/specs/Desugar.antt"],
+    },
   ];
 }
 
