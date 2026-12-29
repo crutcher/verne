@@ -1,16 +1,17 @@
 //! The foreign-call binding (ADR 0010, #2479; `specs/Foreign.antt`): the environment binding's operation
-//! for `foreigncall` and `foreignglobal`, beside `Binding`'s for effects. Eval hands its binding a
-//! `Request`, and acts on the `Reply`; it names no entry, so what an entry means is the binding's, under its
-//! contract. A binding's model is `answer : S → Request → Reply × S`, over its own state `S` (ADR 0010, case
-//! 0003), which eval never sees, and the laws every binding keeps are ghost members of the
-//! trait, proved for each impl. The refusing binding (`Refusing`) is the default: it binds no name.
+//! for `foreigncall` and `foreignglobal`, and for allocation (case 0004, #2881), beside `Binding`'s for
+//! effects. Eval hands its binding a `Request` or an `Alloc`, and acts on the `Reply`; it names no entry, so
+//! what an entry means is the binding's, under its contract, and it picks no handle. A binding's model is
+//! `answer : S → Ask → Reply × S`, over its own state `S` (ADR 0010, case 0003), which eval never sees, and
+//! the laws every binding keeps are ghost members of the trait, proved for each impl. The refusing binding
+//! (`Refusing`) is the default: it binds no name, and allocates by counting.
 
 use base::values::{of_typed, Exception, Outcome, Value};
 use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
 use types::valuehash::img;
 use types::Node;
 use core::marker::Model;
-use crate::process::{Cell, Defs, Event};
+use crate::process::{Cell, Defs};
 
 ghost { use Rattle.eval.specs.Foreign as fx };
 ghost { use Rattle.base.specs.Hashing as hsh };
@@ -57,6 +58,19 @@ impl Model for Write {
     ghost Write = { λ buffer offset bytes. record { buffer = buffer; offset = offset; bytes = bytes } };
 }
 
+/// An allocation, as eval asks its binding for one (`fx.Alloc`, ADR 0010 case 0004): the cell's
+/// declaration, and its size in bytes (0 when it has no layout).
+#[derive(Clone, Copy, Drop)]
+pub struct Alloc {
+    pub decl: u32,
+    pub size: usize,
+}
+
+impl Model for Alloc {
+    ghost Value = { fx.Alloc };
+    ghost Alloc = { λ decl size. record { decl = decl; size = size } };
+}
+
 /// A foreign call or global, as eval hands it to its binding (`fx.Request`): whether it is a global, the
 /// entry's name (`None`: a computed pointer), the convention, `nreq`, how many arguments it passes, and
 /// the operands' values as the statement has them (the library's, then for a call the return type's, each
@@ -78,13 +92,16 @@ impl Model for Request {
     ghost Request = { λ global entry conv nreq nargs operands buffers. record { global = global; entry = entry; conv = conv; nreq = nreq; nargs = nargs; operands = operands; buffers = buffers } };
 }
 
-/// A binding's answer (`fx.Reply`): the statement's value and what the entry wrote into the request's
-/// buffers, an exception to throw, or a refusal.
+/// A binding's answer (`fx.Reply`). To a call: the statement's value and what the entry wrote into the
+/// request's buffers, an exception to throw, or a refusal. To an allocation: the handle the binding picked,
+/// or out of memory.
 #[derive(Drop)]
 pub enum Reply {
     Returned(Value, Vec<Write>),
     Threw(Exception),
     Refused(Refusal),
+    Granted(usize),
+    OutOfMemory,
 }
 
 impl Model for Reply {
@@ -92,12 +109,15 @@ impl Model for Reply {
     ghost Returned = { fx.returned };
     ghost Threw = { fx.threw };
     ghost Refused = { fx.refused };
+    ghost Granted = { fx.granted };
+    ghost OutOfMemory = { fx.out_of_memory };
 }
 
-/// Where a run's foreign calls go (ADR 0010): the environment binding's operation for them. Its own state
-/// is `S`, read off the binding by `state` (case 0003: private, never in eval's), and `call` answers as the
-/// model `answer` says, from that state to the next. It sees no process. What it binds is `binds`. Every
-/// binding refuses a computed pointer and a name it doesn't bind, and a refusal changes nothing.
+/// Where a run's foreign calls and allocations go (ADR 0010): the environment binding's operation for them.
+/// Its own state is `S`, read off the binding by `state` (case 0003: private, never in eval's), and `call`
+/// and `alloc` answer as the model `answer` says, from that state to the next. It sees no process. What it
+/// binds is `binds`. Every binding refuses a computed pointer and a name it doesn't bind, a refusal changes
+/// nothing, and an allocation is answered with a handle or out of memory (#2881).
 pub trait Foreign {
     ghost S: { Type 0 };
 
@@ -113,8 +133,13 @@ pub trait Foreign {
 
     ghost refusal_keeps: { fx.RefusalKeeps answer };
 
+    ghost alloc_answers: { fx.AllocAnswers answer };
+
     fn call(&mut self, req: Request) -> Reply
-        ensures { (result, state self.new) ≡ answer (state self.old) req };
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.call req) };
+
+    fn alloc(&mut self, a: Alloc) -> Reply
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.alloc a) };
 }
 
 /// A foreign call's request (`fx.call_request`): the statement's static parts, its operands' values, and
@@ -243,6 +268,8 @@ pub fn outcome_of(req: &Request, r: Reply) -> Outcome
         Reply::Returned(v, _) => Outcome::Ok(v),
         Reply::Threw(e) => Outcome::Thrown(e),
         Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(req.global, entry_name(&req.entry))),
+        Reply::Granted(_) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::OutOfMemory => Outcome::Thrown(Exception::Refused(4815)),
     }
 }
 
@@ -460,7 +487,8 @@ fn write_back(ds: &Defs, bufs: Vec<Buffer>, ws: &[Write], h: &mut Vec<Cell>) -> 
 
 /// A reply taken against the heap `h` (`fx.taken`), given its request's buffers `bufs`, kind `global` and
 /// entry name `name`: its outcome, with its writes made in `h`. A reply that writes outside `bufs` is refused
-/// (R4814) before anything is written; one whose cell can't take its bytes, at that cell (R4813).
+/// (R4814) before anything is written; one whose cell can't take its bytes, at that cell (R4813); an
+/// allocation's reply, a handle or out of memory, isn't a call's (R4815).
 pub fn taken(bufs: Vec<Buffer>, global: bool, name: Vec<u8>, r: Reply, ds: &Defs, h: &mut Vec<Cell>) -> Outcome
     ensures { result ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).0 }
     ensures heap { h.new ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).1 }
@@ -479,6 +507,8 @@ pub fn taken(bufs: Vec<Buffer>, global: bool, name: Vec<u8>, r: Reply, ds: &Defs
         }
         Reply::Threw(e) => Outcome::Thrown(e),
         Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(global, name)),
+        Reply::Granted(_) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::OutOfMemory => Outcome::Thrown(Exception::Refused(4815)),
     }
 }
 
@@ -497,15 +527,32 @@ fn writes_named(bufs: &[Buffer], ws: &[Write]) -> bool
     true
 }
 
-/// The refusing binding (`fx.refuse`): it keeps no state and binds no name, so it refuses every request
-/// and changes nothing. A root given no foreign binding runs with it.
+/// An allocation answered by counting from `next` (`fx.count`, #2881): the handle `next`, and the next one
+/// after; at the last machine word, out of memory.
+pub fn count(next: &mut usize) -> Reply
+    ensures { (result, next.new) ≡ fx.count next.old }
+{
+    if *next < usize::MAX {
+        let h = *next;
+        *next = h + 1;
+        Reply::Granted(h)
+    } else {
+        Reply::OutOfMemory
+    }
+}
+
+/// The refusing binding (`fx.refuse`): it binds no name, so it refuses every call and changes nothing; it
+/// allocates by counting from `next` (#2881: the maintainer, issuecomment-8167023179), so a program with a
+/// mutable struct runs under it. A root given no foreign binding runs with it, from 0.
 #[derive(Drop)]
-pub struct Refusing {}
+pub struct Refusing {
+    pub next: usize,
+}
 
 impl Foreign for Refusing {
-    ghost S = { ⊤ };
+    ghost S = { ℕ };
 
-    ghost state = { λ _. tt };
+    ghost state = { λ it. it.next };
 
     ghost answer = { fx.refuse };
 
@@ -514,33 +561,24 @@ impl Foreign for Refusing {
     fn call(&mut self, req: Request) -> Reply {
         Reply::Refused(refusal(&req))
     }
-}
 
-/// The collecting binding (a `Vec<Event>`, eval's tests' and the drivers') refuses as `Refusing` does.
-impl Foreign for Vec<Event> {
-    ghost S = { ⊤ };
-
-    ghost state = { λ _. tt };
-
-    ghost answer = { fx.refuse };
-
-    ghost binds = { fx.binds_none };
-
-    fn call(&mut self, req: Request) -> Reply {
-        Reply::Refused(refusal(&req))
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
     }
 }
 
 /// The poking binding (`fx.poke`, #3380): the tests' writer through a real `Ptr`. It binds every name,
 /// answering `nothing` after writing byte 1 where the request's first pointer into a cell points, in that
-/// cell's buffer; a computed pointer it refuses.
+/// cell's buffer; a computed pointer it refuses. It allocates by counting from `next`.
 #[derive(Drop)]
-pub struct Poking {}
+pub struct Poking {
+    pub next: usize,
+}
 
 impl Foreign for Poking {
-    ghost S = { ⊤ };
+    ghost S = { ℕ };
 
-    ghost state = { λ _. tt };
+    ghost state = { λ it. it.next };
 
     ghost answer = { fx.poke };
 
@@ -551,6 +589,10 @@ impl Foreign for Poking {
             Some(_) => Reply::Returned(Value::Nothing, poke_writes(&req.buffers, &req.operands)),
             None => Reply::Refused(Refusal::Pointer),
         }
+    }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
     }
 }
 

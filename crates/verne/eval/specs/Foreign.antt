@@ -1,6 +1,7 @@
 -- The foreign-call binding (ADR 0010, #2479): what eval hands its environment for a `foreigncall` or a
--- `foreignglobal` (`Request`), what the environment answers (`Reply`), the laws every binding keeps, and
--- the refusing binding's model (`refuse`). Eval names no entry: what an entry means is its binding's.
+-- `foreignglobal` (`Request`) or an allocation (`Alloc`, case 0004, #2881), what the environment answers
+-- (`Reply`), the laws every binding keeps, allocation by counting, and the refusing binding's model
+-- (`refuse`). Eval names no entry: what an entry means is its binding's.
 from Prim.Native.Nat use ℕ, ◌+◌
 from native.Bool use leb, ltb, eqb
 from native.List use length, get_elem?, set
@@ -42,6 +43,12 @@ pub record Write : Type 0 where
   pub offset : ℕ
   pub bytes : List ℕ
 
+-- An allocation, as eval asks its binding for one (ADR 0010, case 0004; #2881): the cell's declaration,
+-- and its size in bytes (0 when it has no layout). The binding picks the handle; eval never invents one.
+pub record Alloc : Type 0 where
+  pub decl : ℕ
+  pub size : ℕ
+
 -- A foreign call or global, as eval hands it to its binding: whether it is a global (`cglobal`), the
 -- entry's name (none: a computed pointer), the calling convention, `nreq` and how many arguments it
 -- passes, the operands' values as the statement has them: the library's (or the pointer's, or
@@ -57,19 +64,28 @@ pub record Request : Type 0 where
   pub operands : List Value
   pub buffers : List Buffer
 
--- A binding's answer: the statement's value and what the entry wrote into its request's buffers; an
--- exception, which eval throws as Julia's; or a refusal, which ends the run as not supported, naming the
--- entry.
+-- What eval asks its binding (#2881): a foreign call or global, or an allocation (case 0004). Allocation
+-- isn't a foreign entry: every binding answers it, by its laws (`AllocAnswers`).
+pub data Ask : Type 0 where
+  call : Request → Ask
+  alloc : Alloc → Ask
+
+-- A binding's answer. To a call: the statement's value and what the entry wrote into its request's
+-- buffers; an exception, which eval throws as Julia's; or a refusal, which ends the run as not supported,
+-- naming the entry. To an allocation (#2881): the fresh handle the binding picked, or out of memory, which
+-- eval throws as Julia's `OutOfMemoryError()`.
 pub data Reply : Type 0 where
   returned : Value → List Write → Reply
   threw : Exception → Reply
   refused : Refusal → Reply
+  granted : ℕ → Reply
+  out_of_memory : Reply
 
--- A binding's model (ADR 0010, case 0003): its reply to a request from its own state `S`, and its state
--- after. For each request it is a `State S` action of `crates/rattle/facts`. The binding sees neither the
+-- A binding's model (ADR 0010, case 0003): its reply to an ask from its own state `S`, and its state
+-- after. For each ask it is a `State S` action of `crates/rattle/facts`. The binding sees neither the
 -- process nor any of eval's state, and eval never looks inside `S`.
 abbrev pub Answer : Type 0 → Type 0
-Answer S = S → Request → Reply × S
+Answer S = S → Ask → Reply × S
 
 -- A foreign global's request: its entry and its library's value.
 abbrev pub global_request : Option (List ℕ) → Value → Request
@@ -80,17 +96,17 @@ global_request e lib = record { global = true; entry = e; conv = []; nreq = 0; n
 
 -- A computed pointer is refused, and the binding's state is left as it was.
 abbrev pub RefusesPointer : {S : Type 0} → Answer S → Type 0
-RefusesPointer {S} a = (s : S) (q : Request) → Request.entry q ≡ none → a s q ≡ (refused pointer, s)
+RefusesPointer {S} a = (s : S) (q : Request) → Request.entry q ≡ none → a s (call q) ≡ (refused pointer, s)
 
 -- An entry the binding doesn't bind (`binds`, its table's names) is refused, and the binding's state is
 -- left as it was.
 abbrev pub RefusesUnbound : {S : Type 0} → (List ℕ → Bool) → Answer S → Type 0
 RefusesUnbound {S} binds a =
-  (s : S) (q : Request) (n : List ℕ) → Request.entry q ≡ some n → binds n ≡ false → a s q ≡ (refused unbound, s)
+  (s : S) (q : Request) (n : List ℕ) → Request.entry q ≡ some n → binds n ≡ false → a s (call q) ≡ (refused unbound, s)
 
 -- A refusal changes nothing.
 abbrev pub RefusalKeeps : {S : Type 0} → Answer S → Type 0
-RefusalKeeps {S} a = (s : S) (q : Request) (r : Refusal) → (a s q).0 ≡ refused r → (a s q).1 ≡ s
+RefusalKeeps {S} a = (s : S) (q : Ask) (r : Refusal) → (a s q).0 ≡ refused r → (a s q).1 ≡ s
 
 -- Whether write `w` lies inside one of the buffers `bs`: its buffer is one of them, and its bytes end
 -- within that buffer's.
@@ -108,8 +124,37 @@ writes_named bs (w ∷ ws) = write_named bs w && writes_named bs ws
 -- binding's model (case 0007). Eval doesn't rely on it: it checks the writes itself (`taken`), so a
 -- reply changes no cell its request didn't name under every binding.
 abbrev pub WritesNamed : {S : Type 0} → Answer S → Type 0
-WritesNamed {S} a = (s : S) (q : Request) (v : Value) (ws : List Write) → (a s q).0 ≡ returned v ws →
+WritesNamed {S} a = (s : S) (q : Request) (v : Value) (ws : List Write) → (a s (call q)).0 ≡ returned v ws →
   writes_named (Request.buffers q) ws ≡ true
+
+-- Whether a reply answers an allocation: a handle, or out of memory.
+abbrev pub for_alloc : Reply → Bool
+for_alloc (granted h) = true
+for_alloc out_of_memory = true
+for_alloc other = false
+
+-- An allocation is answered with a handle or out of memory, never as a call (#2881). Eval doesn't rely on
+-- it either: it checks the reply it takes.
+abbrev pub AllocAnswers : {S : Type 0} → Answer S → Type 0
+AllocAnswers {S} a = (s : S) (x : Alloc) → for_alloc (a s (alloc x)).0 ≡ true
+
+-- ---- Allocating by counting (#2881; the maintainer, issuecomment-8167023179)
+--
+-- A counting binding keeps the next handle, and grants 0, 1, 2…, so a run from 0 is given its cells' handles
+-- in order, handle = slot. Its counter is a machine word: at the last one it answers out of memory.
+
+-- The largest counter.
+abbrev pub LAST_HANDLE : ℕ
+LAST_HANDLE = 18446744073709551615
+
+-- An allocation answered by counting from `n`.
+abbrev pub count : ℕ → Reply × ℕ
+count n = cond (ltb n LAST_HANDLE) (granted n, n + 1) (out_of_memory, n)
+
+-- A model that answers calls by `c` and allocates by counting, its counter beside its own state.
+abbrev pub counted : {S : Type 0} → (S → Request → Reply × S) → Answer (S × ℕ)
+counted {S} c s (call q) = ((c s.0 q).0, ((c s.0 q).1, s.1))
+counted {S} c s (alloc x) = ((count s.1).0, (s.0, (count s.1).1))
 
 -- ---- The refusing binding
 
@@ -118,10 +163,12 @@ abbrev pub refusal_for : Option (List ℕ) → Refusal
 refusal_for none = pointer
 refusal_for (some n) = unbound
 
--- The refusing binding's model, over any state: every request refused, nothing changed. The default (ADR
--- 0010, decision 3).
-abbrev pub refuse : {S : Type 0} → Answer S
-refuse {S} s q = (refused (refusal_for (Request.entry q)), s)
+-- The refusing binding's model: every call refused, nothing changed; an allocation granted by counting
+-- (#2881: the maintainer, issuecomment-8167023179). Its state is the counter. The default (ADR 0010,
+-- decision 3).
+abbrev pub refuse : Answer ℕ
+refuse n (call q) = (refused (refusal_for (Request.entry q)), n)
+refuse n (alloc x) = count n
 
 -- The refusing binding binds no name.
 abbrev pub binds_none : List ℕ → Bool
@@ -154,9 +201,11 @@ abbrev pub poke_reply : Option (List ℕ) → List Buffer → List Value → Rep
 poke_reply none qs vs = refused pointer
 poke_reply (some n) qs vs = returned bs.nothing (poke_writes qs vs)
 
--- The poking binding's model, over any state, which it leaves.
-abbrev pub poke : {S : Type 0} → Answer S
-poke {S} s q = (poke_reply (Request.entry q) (Request.buffers q) (Request.operands q), s)
+-- The poking binding's model: a call answered by `poke_reply`, the counter left; an allocation granted by
+-- counting.
+abbrev pub poke : Answer ℕ
+poke n (call q) = (poke_reply (Request.entry q) (Request.buffers q) (Request.operands q), n)
+poke n (alloc x) = count n
 
 -- ---- What eval makes of a reply
 
@@ -174,6 +223,11 @@ WRITES_REFUSED = 4814
 abbrev pub UNDECODED : ℕ
 UNDECODED = 4813
 
+-- Refused (#2881): a call answered as an allocation is, with a handle or out of memory. A lawful binding
+-- never answers so (`AllocAnswers` is the other side); eval checks rather than relies on it.
+abbrev pub NOT_A_CALL : ℕ
+NOT_A_CALL = 4815
+
 -- A reply as the statement's outcome, given the request's kind (`g`, whether a global) and its entry's
 -- name (`n`): a value, or an exception thrown; a refusal is `foreign_unbound`, which names the entry
 -- (#2083). What a reply writes is `taken`'s.
@@ -181,6 +235,8 @@ abbrev pub outcome_named : Bool → List ℕ → Reply → Outcome
 outcome_named g n (returned v ws) = ok v
 outcome_named g n (threw e) = thrown e
 outcome_named g n (refused r) = thrown (foreign_unbound g n)
+outcome_named g n (granted h) = thrown (bs.refused NOT_A_CALL)
+outcome_named g n out_of_memory = thrown (bs.refused NOT_A_CALL)
 
 abbrev pub outcome_of : Request → Reply → Outcome
 outcome_of q r = outcome_named (Request.global q) (entry_name (Request.entry q)) r
@@ -352,3 +408,5 @@ taken dc qs g n (returned v (w ∷ ws)) h =
   cond (writes_named qs (w ∷ ws)) (wrote v (write_back dc 0 qs (w ∷ ws) h)) (thrown (bs.refused WRITES_REFUSED), h)
 taken dc qs g n (threw e) h = (thrown e, h)
 taken dc qs g n (refused r) h = (thrown (foreign_unbound g n), h)
+taken dc qs g n (granted x) h = (thrown (bs.refused NOT_A_CALL), h)
+taken dc qs g n out_of_memory h = (thrown (bs.refused NOT_A_CALL), h)
