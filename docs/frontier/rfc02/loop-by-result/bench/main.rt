@@ -1,0 +1,256 @@
+//! Call the installed method through base-methods/Call.antt's caller.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use base::values::{Outcome, Value};
+use eval::eval_ir::{entry, eval_ir_in, room, s_listen, start_state, Root, Run, State};
+use eval::process::Process;
+use ir::{Module, Operand, Stmt};
+use lower::run::{run_one, Step};
+use xir::{XCode, XStmt};
+
+fn install() -> Process {
+    let src = std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
+    let limits = semantics::profile::cli().limits;
+    let (nodes, found) = syntax::validate::try_parse_validated(limits.parse_depth, &src).unwrap();
+    assert!(!syntax::validate::has_error(&found));
+    let (_, mut statements) = ast::spine(ast::to_expr(&src, &nodes).unwrap());
+    assert!(statements.len() == 1);
+    let base = lower::base_source::base_process();
+    match run_one(Root::Machine, limits.fuel, statements.pop().unwrap(), base) {
+        Step::GoOn(_, p) => {
+            assert!(p.store.defs.store.len() == 280);
+            p
+        }
+        _ => panic!("Could not install s"),
+    }
+}
+
+fn caller(n: u64) -> XCode {
+    XCode {
+        code: vec![
+            XStmt::Julia(Stmt::Atom(Operand::Global(Module::Main, b"s".to_vec()))),
+            XStmt::Julia(Stmt::Call(vec![Operand::Ssa(1), Operand::Literal(Value::Int(n))])),
+            XStmt::Julia(Stmt::Ret(Operand::Ssa(2))),
+        ],
+        slotnames: Vec::new(), nargs: 0, isva: false, site: None,
+    }
+}
+
+// A step is one statement, including when the current body is the
+// comparison. A query at zero fuel only observes the stop.
+struct Count {
+    caller: u64,
+    body: u64,
+    tests: u64,
+}
+
+impl Count {
+    fn total(&self) -> u64 {
+        self.caller + self.body + self.tests
+    }
+}
+
+fn step(c: &XCode, bs: &Option<Vec<XCode>>, s: &mut State, count: &mut Count) -> Option<Run> {
+    assert!(s.pending.is_none() && s.m.process.trace.is_empty());
+    if s.fuel > 0 {
+        match s.code {
+            0 => count.caller += 1,
+            167 => count.body += 1,
+            128 => count.tests += 1,
+            _ => panic!("Unexpected method"),
+        }
+    }
+    let result = s_listen(1, room(), c, bs, s);
+    assert!(s.pending.is_none() && s.m.process.trace.is_empty());
+    result
+}
+
+fn until_head(c: &XCode, bs: &Option<Vec<XCode>>, s: &mut State, count: &mut Count) {
+    loop {
+        assert!(step(c, bs, s, count).is_none());
+        if s.code == 167 && s.pc == 3 {
+            return;
+        }
+    }
+}
+
+// This harness owns one installation and never changes its definitions.
+// Only its caller and its two known method bodies can run. Test both
+// budgets again each time we return to the head, including after a pause.
+fn shortcut(c: &XCode, bs: &Option<Vec<XCode>>, s: &mut State, count: &mut Count, budget: u64) -> u64 {
+    if s.code != 167 || s.pc != 3 || s.callers.len() >= room() ||
+        s.pending.is_some() || !s.m.process.trace.is_empty() {
+        return 0;
+    }
+    assert!(s.m.frame.at == 217 && s.m.frame.handlers.is_empty() && s.m.frame.excs.is_empty());
+    let n = match &s.m.frame.slots[1] {
+        Some(Value::Int(x)) => *x,
+        _ => return 0,
+    };
+    let t = match &s.m.frame.slots[2] {
+        Some(Value::Int(x)) => *x,
+        _ => return 0,
+    };
+    if n >= (1u64 << 63) { return 0; }
+    let mut k = n;
+    if s.fuel / 15 < k { k = s.fuel / 15; }
+    if budget / 20 < k { k = budget / 20; }
+    if k < 2 { return 0; }
+
+    // The arithmetic is private until the last full iteration has
+    // established the instruction values and the comparison's type.
+    let j = (k - 1) as u128;
+    let acc = t as u128 + j * (2 * n as u128 + 1 - j) / 2;
+    s.m.frame.slots[1] = Some(Value::Int(n - (k - 1)));
+    s.m.frame.slots[2] = Some(Value::Int((acc % (1u128 << 64)) as u64));
+    s.fuel -= 15 * (k - 1);
+    let before = count.total();
+    until_head(c, bs, s, count);
+    assert!(count.total() == before + 20);
+    k
+}
+
+// Compare each requested pause with a single call to the ordinary
+// listener of the same size. Continue from both paused states.
+fn windows(p: &Process, n: u64, fuel: u64, first: u64, later: u64) -> u64 {
+    let c = caller(n);
+    let mut q = p.clone();
+    let bs = q.store.bodies.take();
+    let mut slow = start_state(fuel, entry(&c, q.clone()));
+    let mut fast = start_state(fuel, entry(&c, q));
+    let mut count = Count { caller: 0, body: 0, tests: 0 };
+    let mut hits = 0;
+    let mut budget = first;
+    loop {
+        let r = s_listen(budget, room(), &c, &bs, &mut slow);
+        let mut remaining = budget;
+        let mut t = None;
+        while remaining > 0 {
+            let k = shortcut(&c, &bs, &mut fast, &mut count, remaining);
+            if k > 0 {
+                hits += 1;
+                remaining -= 20 * k;
+            } else {
+                t = step(&c, &bs, &mut fast, &mut count);
+                remaining -= 1;
+                if t.is_some() { break; }
+            }
+        }
+        assert!(t == r && fast == slow);
+        if r.is_some() { return hits; }
+        budget = later;
+    }
+}
+
+fn finish(c: &XCode, bs: &Option<Vec<XCode>>, s: &mut State, count: &mut Count) -> Run {
+    loop {
+        if let Some(r) = step(c, bs, s, count) {
+            return r;
+        }
+    }
+}
+
+fn measure(p: &Process, n: u64, fuel: u64, report: bool) {
+    let k = if n < (1u64 << 63) { n } else { 0 };
+    let turns = 15 * (k as u128);
+    let c = caller(n);
+    let mut q = p.clone();
+    let bs = q.store.bodies.take();
+    let mut slow = start_state(fuel, entry(&c, q.clone()));
+    let mut fast = start_state(fuel, entry(&c, q));
+    let mut slow_steps = Count { caller: 0, body: 0, tests: 0 };
+    let mut fast_steps = Count { caller: 0, body: 0, tests: 0 };
+    let mut skipped = 0;
+    if fuel >= 4 {
+        until_head(&c, &bs, &mut slow, &mut slow_steps);
+        until_head(&c, &bs, &mut fast, &mut fast_steps);
+        assert!(slow == fast && slow_steps.total() == 4 && slow.fuel == fuel - 4);
+        assert!(slow.m.process.store.defs.store.len() == 281);
+        let taken = shortcut(&c, &bs, &mut fast, &mut fast_steps, u64::MAX);
+        if taken > 0 {
+            skipped = taken - 1;
+            while slow.m.frame.slots[1] != Some(Value::Int(k - taken)) {
+                until_head(&c, &bs, &mut slow, &mut slow_steps);
+            }
+            assert!(slow == fast && slow.fuel == fuel - 4 - 15 * taken);
+            assert!(slow.m.process.store.defs.store.len() == 282);
+            assert!(slow_steps.total() == 4 + 20 * taken && fast_steps.total() == 24);
+        }
+    }
+    let r = finish(&c, &bs, &mut slow, &mut slow_steps);
+    let t = finish(&c, &bs, &mut fast, &mut fast_steps);
+    assert!(slow == fast && r == t);
+    assert!(slow_steps.total() == fast_steps.total() + 20 * skipped);
+    // Cross-check the recursion that the theorem refers to. It sees
+    // the bodies restored in the returned process.
+    let (result, after) = eval_ir_in(fuel, &c, p.clone());
+    let mut final_process = slow.m.process;
+    final_process.store.bodies = bs;
+    assert!(result == r && after == final_process);
+    let types = after.store.defs.store.len();
+    assert!(types == if fuel < 2 { 280 } else if fuel < 7 { 281 } else { 282 });
+    if (fuel as u128) < 12 + turns {
+        assert!(r == Run::OutOfFuel);
+        if (fuel as u128) == 11 + turns {
+            assert!(slow.code == 128 && slow.fuel == 0);
+            assert!(slow_steps.tests == 5 * k + 4);
+        }
+        if report {
+            println!("{}\t{}\tout_of_fuel\t{}\t{}\t{}\t{}\t{}", n, fuel, slow_steps.caller, slow_steps.body,
+                     slow_steps.tests, slow_steps.total(), fast_steps.total());
+        }
+    } else {
+        let expected = ((k as u128) * ((k + 1) as u128) / 2) as u64;
+        assert!(r == Run::returned(Value::Int(expected)));
+        assert!(slow_steps.caller == 3 && slow_steps.body == 10 + 15 * k && slow_steps.tests == 5 * (k + 1));
+        assert!(fast_steps.total() == if k == 0 { 18 } else { 38 });
+        if report {
+            println!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", n, fuel, expected, slow_steps.caller, slow_steps.body,
+                     slow_steps.tests, slow_steps.total(), fast_steps.total());
+        }
+    }
+}
+
+// At the CLI fuel boundary, run only the shortcut. The driver checks
+// the result and step count independently. Dashes mark unmeasured cells.
+fn at_limit(p: &Process, n: u64, fuel: u64) {
+    let c = caller(n);
+    let mut q = p.clone();
+    let bs = q.store.bodies.take();
+    let mut fast = start_state(fuel, entry(&c, q));
+    let mut count = Count { caller: 0, body: 0, tests: 0 };
+    until_head(&c, &bs, &mut fast, &mut count);
+    let taken = shortcut(&c, &bs, &mut fast, &mut count, u64::MAX);
+    assert!(taken == n && fast.fuel == fuel - 4 - 15 * n);
+    match finish(&c, &bs, &mut fast, &mut count) {
+        Run::Finished(Outcome::Ok(Value::Int(word))) =>
+            println!("{}\t{}\t{}\t-\t-\t-\t-\t{}", n, fuel, word, count.total()),
+        Run::OutOfFuel =>
+            println!("{}\t{}\tout_of_fuel\t-\t-\t-\t-\t{}", n, fuel, count.total()),
+        _ => panic!("Unexpected outcome"),
+    }
+}
+
+fn main() {
+    let p = install();
+    let cli = semantics::profile::cli().limits.fuel;
+    for b in 0..220 {
+        for f in [153u64, 161, 162] { windows(&p, 10, f, b, 67); }
+    }
+    assert!(windows(&p, 100, 1512, 44, 67) > 20);
+    assert!(windows(&p, (1u64 << 63) - 1, 160, 67, 67) > 1);
+    for n in [0u64, 1, 2, 3, (1u64 << 63) - 1, 1u64 << 63, u64::MAX] {
+        for f in 0..60 { measure(&p, n, f, false); }
+    }
+    println!("n\tfuel\tresult\tcaller\ts\t>\tloop_steps\tformula_steps");
+    for n in [10u64, 100, 1000, 10000] {
+        let cost = 12 + 15 * n;
+        measure(&p, n, cost - 1, true);
+        measure(&p, n, cost, true);
+        measure(&p, n, cli, false);
+    }
+    let last = (cli - 12) / 15;
+    at_limit(&p, last, cli);
+    at_limit(&p, last + 1, cli);
+}
