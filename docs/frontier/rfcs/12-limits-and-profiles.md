@@ -29,7 +29,7 @@ A host passes one value, [`Semantics`][sem]. A **profile** is a named one.
 | [`cli`][cli] | the `verne` binary | 400,000 | 200,000 | 2^62 a statement |
 | [`difftest`][prof] | the drivers that compare with Julia | 2,000 | 100,000 | 100,000 |
 | [`testing`][prof] | the test runners | 2,000 | 100,000 | 1,000,000 |
-| [`reference`][ref] | conformance (ADR 0008) | as `difftest` | as `difftest` | as `difftest` |
+| [`reference`][ref] | conformance target (ADR 0008) | as `difftest` | as `difftest` | as `difftest` |
 
 All have a stack of 1 GiB. `cli` covers what Julia itself can run (#1254), and nobody spends its fuel: a program that
 never ends runs until it is stopped, as in Julia. Each profile proves two inequalities. The first says that its parser
@@ -53,9 +53,10 @@ rounded up, not proved.
 ## What still goes around it
 
 1. **`cli`'s values, whatever the host chose** (#1727). [Lowering's nesting of types][typedepth] and
-   [the usual entry of the evaluator][calldepth] read them. The drivers' `reference` therefore holds for parsing and
-   fuel, and not for these two.
-2. **The size of the stack** is written out as `1 << 30` in four places ([the binary's][stack] is one). Changing
+   [the usual entry of the evaluator][calldepth] read them. The conformance runner `run_check` also goes through
+   `cli` for parsing and fuel in `interpret_deep_with`. Decision 3 is still a target for these runs.
+2. **The size of the stack** is written out as `1 << 30` in four places outside tests ([the binary's][stack] is one), and in four
+   tests. Changing
    `stack_bytes` alone changes nothing, and the inequality would then be about a stack that nobody has.
 3. **A budget for a whole run** (#664). Fuel starts afresh with each statement, and a caller goes on with what it had
    before its call. RFC 01 decides that the host counts the machine's turns.
