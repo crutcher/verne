@@ -241,6 +241,7 @@ export const marks = new Map([
   ["julia.Lists.upto", "III"],
   ["julia.Globals.resolve", "IIIT"],
   ["julia.Types.same_ty", "TT"],
+  ["julia.Rivals.guarded_choice", "IIIIIT"],
 ]);
 
 // The lookup does what these equations of `nth` say, without looking at them. So it stands in for this text only, and a definition with another `nth` runs its own.

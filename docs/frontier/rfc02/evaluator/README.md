@@ -307,7 +307,7 @@ Writing and interpreting the traversal happen afterwards.
 `src/heap.rt:106–154`. **Guess** for equivalence. The direct lookup follows
 the three equations of `nth` in `../definition/src/Lists.antt`. `pack.ts` compares their
 printed text, and packs a changed `nth` like everything else, without the lookup. The other
-six hints memoize saturated pure applications. They force the arguments
+seven hints memoize saturated pure applications. They force the arguments
 for the key, which can do extra work. Each key uses the packed body
 position and **all** arguments. I compares identity or an immediate value.
 T compares the exact preorder encoding of a small constructor tree.
@@ -325,6 +325,7 @@ to ordinary evaluation.
 | `julia.Lists.upto` | I I I |
 | `julia.Globals.resolve` | I I I T |
 | `julia.Types.same_ty` | T T |
+| `julia.Rivals.guarded_choice` | I I I I I T |
 
 **Read** `src/numbers.rt:7–113`, `src/heap.rt:142–155`. Limits include
 finite vectors, an explicit heap growth ceiling and a bound on powers.
