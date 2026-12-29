@@ -41,7 +41,7 @@ from Rattle.eval.specs.EvalIr use Machine, Frame, machine_process, took, with_pr
     Called, ready, enter, ready_m, partial_m, val_m, ctor_convert, s_apply, probe, made_found, s_fn, has_bodies, bare_m, decl_of, frame_at,
     hidden, any_base, may_take, base_entry, prelude_fits, meets_base, eq_inside, closed, all_owned, made_reach, unmatched, met, deferred_found, deferred, defers, settled, builtin_run, guarded, s_found, kw_values, s_kw_found, s_kw, s_base, read_base,
     s_builtin, s_named, fn_name, s_user_call, s_value_call, s_splat_then, s_splat_m, splats, rethrow_m, s_kwcall_m, s_call_with, s_rhs_with,
-    is_kwcall, is_rethrow, is_apply_iterate, by_name, store, go_on, own_or_ask, s_foreign, Dest, to_ssa, to_place, deliver, SControl, plain, s_call, s_ask,
+    is_kwcall, is_rethrow, is_apply_iterate, by_name, store, go_on, own_or_ask, s_foreign, after_bind, fresh_main, Dest, to_ssa, to_place, deliver, SControl, plain, s_call, s_ask,
     plain_m, on_called, replied, Control, next, jump, returned, branch, put_defined, define_vals, define_wvals, define_gvals, define_typed,
     define_wtyped, define_import, define_m, define_where, declare_m, decl_qual, declare_imported, make_base_fn, new_type, declared_type,
     declare_const_v, declare_global_v, declare_type_v, declare_param_v, declare_struct_v, reserved_type, reserve_struct_v, filled, fill_at,
@@ -74,30 +74,29 @@ use Rattle.types.specs.Sets as ss
 use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Unheld as uh
 
--- ---- Bindings: every writer puts one whole partition
+-- ---- Bindings: a writer keeps the ranges, at a version past its stamp when it moved (#2876)
 
-pub whole-ok : (n : List ℕ) (k : BindingKind) (v : ℕ) → globals_ok (global_of n k ∷ []) v ≡ true
-whole-ok n k v = grind
-
-pub set_kind-ok : (n : List ℕ) (k : BindingKind) (gs : List Global) (v : ℕ) → globals_ok gs v ≡ true → globals_ok (set_kind n k gs) v ≡ true
-set_kind-ok n k [] v h = grind
-set_kind-ok n k (g ∷ gs) v h =
-  let r = set_kind-ok n k gs v (and-r _ _ h) in
+-- A binding written at stamp `w`, read at `u`: every range still starts by `u` if the binding's newest
+-- partition stayed, or `u` is past `w` (the new one starts at `w + 1`).
+pub set_kind-ok : (w : ℕ) (n : List ℕ) (k : BindingKind) (gs : List Global) (u : ℕ) → globals_ok gs u ≡ true
+    → (pr.moves n k gs ≡ true → leb (suc w) u ≡ true) → globals_ok (set_kind w n k gs) u ≡ true
+set_kind-ok w n k [] u h c = grind (c refl)
+set_kind-ok w n k (g ∷ gs) u h c =
   elim (dec (same (Global.name g) n)) [
-    | inl t ↦ grind (t, h)
-    | inr f ↦ grind (f, h, r)
+    | inl t ↦ elim (dec (pr.kind_moves k g)) [
+        | inl m ↦ let q = c (grind (t, m)) in grind (t, m, h, q)
+        | inr m ↦ grind (t, m, h)
+      ]
+    | inr f ↦
+        let r = set_kind-ok w n k gs u (and-r _ _ h) (λ e. c (grind (f, e))) in
+        grind (f, h, r)
   ]
 
-pub assign-ok : (n : List ℕ) (x : Value) (gs : List Global) (v : ℕ) → globals_ok gs v ≡ true → globals_ok (assign n x gs) v ≡ true
-assign-ok n x gs v h = grind (assign-set_kind n x gs, set_kind-ok n _ gs v h)
-
-pub define_const-ok : (n : List ℕ) (x : Value) (gs : List Global) (v : ℕ) → globals_ok gs v ≡ true → globals_ok (define_const n x gs) v ≡ true
-define_const-ok n x gs v h = grind (define_const-set_kind n x gs, set_kind-ok n _ gs v h)
-
-pub declare-ok : (n : List ℕ) (s : Bool) (gs : List Global) (v : ℕ) → globals_ok gs v ≡ true → globals_ok (declare n s gs) v ≡ true
-declare-ok n s gs v h =
-  elim (pr.declared_kind s (pr.find n gs)) as (λ o. pr.declared_kind s (pr.find n gs) ≡ o → globals_ok (declare n s gs) v ≡ true) [
-    | some k ↦ λ e. grind (e, set_kind-ok n k gs v h)
+pub declare-ok : (w : ℕ) (n : List ℕ) (s : Bool) (gs : List Global) (u : ℕ) → globals_ok gs u ≡ true
+    → (pr.declare_moves n s gs ≡ true → leb (suc w) u ≡ true) → globals_ok (declare w n s gs) u ≡ true
+declare-ok w n s gs u h c =
+  elim (pr.declared_kind s (pr.find n gs)) as (λ o. pr.declared_kind s (pr.find n gs) ≡ o → globals_ok (declare w n s gs) u ≡ true) [
+    | some k ↦ λ e. grind (e, set_kind-ok w n k gs u h (λ q. c (grind (e, q))))
     | none ↦ λ e. grind (e, h)
   ] refl
 
@@ -120,30 +119,37 @@ pub mods-snoc : (ms : List UserModule) (u : UserModule) (v : ℕ) → mods_ok ms
 mods-snoc [] u v h g = grind (g)
 mods-snoc (x ∷ xs) u v h g = grind (h, mods-snoc xs u v (and-r _ _ h) g)
 
--- A user module's bindings rewritten by `F`, which keeps them: every module's still are.
-pub mods-upd : (F : List Global → List Global) (v : ℕ) → ((gs : List Global) → globals_ok gs v ≡ true → globals_ok (F gs) v ≡ true)
-    → (j : ℕ) (ms : List UserModule) → mods_ok ms v ≡ true
+-- The user module at place `j` with its bindings rewritten by `F`, which keeps that module's: every module's
+-- still are.
+pub mods-upd : (F : List Global → List Global) (v : ℕ) (j : ℕ) (ms : List UserModule) → mods_ok ms v ≡ true
+    → ((m : UserModule) → get_elem? ms j ≡ some m → globals_ok (F (UserModule.globals m)) v ≡ true)
     → mods_ok (elim (get_elem? ms j) as (λ o. List UserModule) [ | some m ↦ set ms j (with_user_globals (F (UserModule.globals m)) m) | none ↦ ms ]) v ≡ true
-mods-upd F v hf j ms h =
+mods-upd F v j ms h hf =
   elim (get_elem? ms j) as (λ o. get_elem? ms j ≡ o
       → mods_ok (elim o as (λ o. List UserModule) [ | some m ↦ set ms j (with_user_globals (F (UserModule.globals m)) m) | none ↦ ms ]) v ≡ true) [
-    | some m ↦ λ e. mods-set ms j (with_user_globals (F (UserModule.globals m)) m) v h (hf (UserModule.globals m) (mods-get ms j m v h e))
+    | some m ↦ λ e. mods-set ms j (with_user_globals (F (UserModule.globals m)) m) v h (hf m e)
     | none ↦ λ e. h
   ] refl
 
-pub user_assign-ok : (j : ℕ) (n : List ℕ) (x : Value) (ms : List UserModule) (v : ℕ) → mods_ok ms v ≡ true → mods_ok (user_assign j n x ms) v ≡ true
-user_assign-ok j n x ms v h = mods-upd (assign n x) v (λ gs. assign-ok n x gs v) j ms h
+pub user_set_kind-ok : (w j : ℕ) (n : List ℕ) (k : BindingKind) (ms : List UserModule) (u : ℕ) → mods_ok ms u ≡ true
+    → (pr.user_moves j n k ms ≡ true → leb (suc w) u ≡ true) → mods_ok (user_set_kind w j n k ms) u ≡ true
+user_set_kind-ok w j n k ms u h c =
+  mods-upd (set_kind w n k) u j ms h (λ m e. set_kind-ok w n k (UserModule.globals m) u (mods-get ms j m u h e) (λ q. c (grind (e, q))))
 
-pub user_declare-ok : (j : ℕ) (n : List ℕ) (s : Bool) (ms : List UserModule) (v : ℕ) → mods_ok ms v ≡ true → mods_ok (user_declare j n s ms) v ≡ true
-user_declare-ok j n s ms v h = mods-upd (declare n s) v (λ gs. declare-ok n s gs v) j ms h
+pub user_assign-ok : (w j : ℕ) (n : List ℕ) (x : Value) (ms : List UserModule) (u : ℕ) → mods_ok ms u ≡ true
+    → (pr.user_moves j n (pr.assigned x) ms ≡ true → leb (suc w) u ≡ true) → mods_ok (user_assign w j n x ms) u ≡ true
+user_assign-ok w j n x ms u h c =
+  mods-upd (assign w n x) u j ms h (λ m e. set_kind-ok w n (pr.assigned x) (UserModule.globals m) u (mods-get ms j m u h e) (λ q. c (grind (e, q))))
 
-pub user_define_const-ok : (j : ℕ) (n : List ℕ) (x : Value) (ms : List UserModule) (v : ℕ) → mods_ok ms v ≡ true
-    → mods_ok (user_define_const j n x ms) v ≡ true
-user_define_const-ok j n x ms v h = mods-upd (define_const n x) v (λ gs. define_const-ok n x gs v) j ms h
+pub user_declare-ok : (w j : ℕ) (n : List ℕ) (s : Bool) (ms : List UserModule) (u : ℕ) → mods_ok ms u ≡ true
+    → (pr.user_declare_moves j n s ms ≡ true → leb (suc w) u ≡ true) → mods_ok (user_declare w j n s ms) u ≡ true
+user_declare-ok w j n s ms u h c =
+  mods-upd (declare w n s) u j ms h (λ m e. declare-ok w n s (UserModule.globals m) u (mods-get ms j m u h e) (λ q. c (grind (e, q))))
 
-pub user_set_kind-ok : (j : ℕ) (n : List ℕ) (k : BindingKind) (ms : List UserModule) (v : ℕ) → mods_ok ms v ≡ true
-    → mods_ok (user_set_kind j n k ms) v ≡ true
-user_set_kind-ok j n k ms v h = mods-upd (set_kind n k) v (λ gs. set_kind-ok n k gs v) j ms h
+pub user_define_const-ok : (w j : ℕ) (n : List ℕ) (x : Value) (ms : List UserModule) (u : ℕ) → mods_ok ms u ≡ true
+    → (pr.user_moves j n (pr.constant x) ms ≡ true → leb (suc w) u ≡ true) → mods_ok (user_define_const w j n x ms) u ≡ true
+user_define_const-ok w j n x ms u h c =
+  mods-upd (define_const w n x) u j ms h (λ m e. set_kind-ok w n (pr.constant x) (UserModule.globals m) u (mods-get ms j m u h e) (λ q. c (grind (e, q))))
 
 -- ---- The process: what a writer must keep
 
@@ -308,77 +314,125 @@ call_process-table ss n vs ds h =
   cond-eq T (ops.is_pointerref o) _ _ (Defs.table ds) refl (
   cond-eq T (ops.is_pointerset o) _ _ (Defs.table ds) refl (call_defs-table n vs ds))))))))
 
--- ---- Process writers
+-- `bump`'s version: one more when it moved and one is left, so past the stamp whenever it moved.
+pub bump-mono : (c : Bool) (q : Process) → leb (newest q) (newest (pr.bump c q)) ≡ true
+bump-mono c q = elim (dec (c && pr.room q)) [ | inl t ↦ grind (t) | inr f ↦ grind (f) ]
+
+pub bump-past : (c : Bool) (p q : Process) → newest q ≡ newest p → c ≡ true → leb (suc (pr.stamp p)) (newest (pr.bump c q)) ≡ true
+bump-past c p q e t = elim (dec (pr.room p)) [
+    | inl r ↦ grind (e, t, r)
+    | inr r ↦ grind (e, t, r)
+  ]
+
+-- A binding writer (#2876): `p`'s store with its bindings rewritten at `p`'s stamp (`q`, no other change of
+-- the version), the version then advanced if the newest partition moved (`c`). It keeps the invariant when
+-- the rewrite keeps the store's ranges at any version `u` no older, past the stamp if it moved.
+pub write-up : (c : Bool) (p q : Process) → aged (store_of p) ≡ true → newest q ≡ newest p
+    → ((u : ℕ) → leb (newest p) u ≡ true → (c ≡ true → leb (suc (pr.stamp p)) u ≡ true) → aged_at (store_of q) u ≡ true)
+    → (aged (store_of (pr.bump c q)) && leb (newest p) (newest (pr.bump c q))) ≡ true
+write-up c p q h e k =
+  let m = bump-mono c q in
+  let le : leb (newest p) (newest (pr.bump c q)) ≡ true = grind (e, m) in
+  let a = k (newest (pr.bump c q)) le (λ t. bump-past c p q e t) in
+  elim (dec (c && pr.room q)) [ | inl t ↦ grind (t, a, le) | inr f ↦ grind (f, a, le) ]
+
+-- The store's other parts at a later version, its Main bindings rewritten.
+pub at-globals : (p : Process) (gs : List Global) (u : ℕ) → aged (store_of p) ≡ true → leb (newest p) u ≡ true
+    → globals_ok gs u ≡ true → aged_at (store_of (set_globals gs p)) u ≡ true
+at-globals p gs u h le g = let a = aged_at-up (store_of p) (newest p) u h le in grind (a, g)
+
+pub at-base_globals : (p : Process) (gs : List Global) (u : ℕ) → aged (store_of p) ≡ true → leb (newest p) u ≡ true
+    → globals_ok gs u ≡ true → aged_at (store_of (set_base_globals gs p)) u ≡ true
+at-base_globals p gs u h le g = let a = aged_at-up (store_of p) (newest p) u h le in grind (a, g)
+
+pub at-modules : (p : Process) (ms : List UserModule) (u : ℕ) → aged (store_of p) ≡ true → leb (newest p) u ≡ true
+    → mods_ok ms u ≡ true → aged_at (store_of (set_modules ms p)) u ≡ true
+at-modules p ms u h le g = let a = aged_at-up (store_of p) (newest p) u h le in grind (a, g)
+
+-- The parts of `p`'s store at a later version.
+pub g-up : (p : Process) (u : ℕ) → aged (store_of p) ≡ true → leb (newest p) u ≡ true → globals_ok (Store.globals (Process.store p)) u ≡ true
+g-up p u h le = and-r _ _ (and-l _ _ (and-l _ _ (aged_at-up (store_of p) (newest p) u h le)))
+
+pub bg-up : (p : Process) (u : ℕ) → aged (store_of p) ≡ true → leb (newest p) u ≡ true → globals_ok (Store.base_globals (Process.store p)) u ≡ true
+bg-up p u h le = and-r _ _ (and-l _ _ (aged_at-up (store_of p) (newest p) u h le))
+
+pub ms-up : (p : Process) (u : ℕ) → aged (store_of p) ≡ true → leb (newest p) u ≡ true → mods_ok (Store.modules (Process.store p)) u ≡ true
+ms-up p u h le = and-r _ _ (aged_at-up (store_of p) (newest p) u h le)
 
 pub append-up : PUp append
 append-up p h = grind (h, aged_at-up (store_of p) (newest p) (suc (newest p)) h (grind))
 
 pub module_assign-up : (k : ℕ) (n : List ℕ) (x : Value) → PUp (module_assign k n x)
 module_assign-up k n x p h =
-  let g = and-r _ _ (and-l _ _ (and-l _ _ h)) in
-  let ms = and-r _ _ h in
+  let gs = Store.globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
   elim (eqb k 0) as (λ c. eqb k 0 ≡ c → (aged (store_of (module_assign k n x p)) && leb (newest p) (newest (module_assign k n x p))) ≡ true) [
-    | true ↦ λ e. grind (e, aged-globals p (assign n x (Store.globals (Process.store p))) h (assign-ok n x _ (newest p) g))
+    | true ↦ λ e. rw (e) (write-up (pr.moves n (pr.assigned x) gs) p (set_globals (assign (pr.stamp p) n x gs) p) h refl
+        (λ u le c. at-globals p (assign (pr.stamp p) n x gs) u h le (set_kind-ok (pr.stamp p) n (pr.assigned x) gs u (g-up p u h le) c)))
     | false ↦ λ e. elim (ltb k 3) as (λ c. ltb k 3 ≡ c → (aged (store_of (module_assign k n x p)) && leb (newest p) (newest (module_assign k n x p))) ≡ true) [
         | true ↦ λ e3. grind (e, e3, h)
-        | false ↦ λ e3. grind (e, e3, aged-modules p (user_assign (k - 3) n x (Store.modules (Process.store p))) h
-            (user_assign-ok (k - 3) n x _ (newest p) ms))
+        | false ↦ λ e3. rw (e, e3) (write-up (pr.user_moves (k - 3) n (pr.assigned x) us) p (set_modules (user_assign (pr.stamp p) (k - 3) n x us) p) h refl
+            (λ u le c. at-modules p (user_assign (pr.stamp p) (k - 3) n x us) u h le (user_assign-ok (pr.stamp p) (k - 3) n x us u (ms-up p u h le) c)))
       ] refl
   ] refl
 
 pub module_declare-up : (k : ℕ) (n : List ℕ) (s : Bool) → PUp (module_declare k n s)
 module_declare-up k n s p h =
-  let g = and-r _ _ (and-l _ _ (and-l _ _ h)) in
-  let ms = and-r _ _ h in
+  let gs = Store.globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
   elim (eqb k 0) as (λ c. eqb k 0 ≡ c → (aged (store_of (module_declare k n s p)) && leb (newest p) (newest (module_declare k n s p))) ≡ true) [
-    | true ↦ λ e. grind (e, aged-globals p (declare n s (Store.globals (Process.store p))) h (declare-ok n s _ (newest p) g))
+    | true ↦ λ e. rw (e) (write-up (pr.declare_moves n s gs) p (set_globals (declare (pr.stamp p) n s gs) p) h refl
+        (λ u le c. at-globals p (declare (pr.stamp p) n s gs) u h le (declare-ok (pr.stamp p) n s gs u (g-up p u h le) c)))
     | false ↦ λ e. elim (ltb k 3) as (λ c. ltb k 3 ≡ c → (aged (store_of (module_declare k n s p)) && leb (newest p) (newest (module_declare k n s p))) ≡ true) [
         | true ↦ λ e3. grind (e, e3, h)
-        | false ↦ λ e3. grind (e, e3, aged-modules p (user_declare (k - 3) n s (Store.modules (Process.store p))) h
-            (user_declare-ok (k - 3) n s _ (newest p) ms))
+        | false ↦ λ e3. rw (e, e3) (write-up (pr.user_declare_moves (k - 3) n s us) p (set_modules (user_declare (pr.stamp p) (k - 3) n s us) p) h refl
+            (λ u le c. at-modules p (user_declare (pr.stamp p) (k - 3) n s us) u h le (user_declare-ok (pr.stamp p) (k - 3) n s us u (ms-up p u h le) c)))
       ] refl
   ] refl
 
 pub module_define_const-up : (k : ℕ) (n : List ℕ) (x : Value) → PUp (module_define_const k n x)
 module_define_const-up k n x p h =
-  let g = and-r _ _ (and-l _ _ (and-l _ _ h)) in
-  let bg = and-r _ _ (and-l _ _ h) in
-  let ms = and-r _ _ h in
+  let gs = Store.globals (Process.store p) in
+  let bs = Store.base_globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
   elim (eqb k 1) as (λ c. eqb k 1 ≡ c → (aged (store_of (module_define_const k n x p)) && leb (newest p) (newest (module_define_const k n x p))) ≡ true) [
-    | true ↦ λ e. grind (e, aged-base_globals p (define_const n x (Store.base_globals (Process.store p))) h (define_const-ok n x _ (newest p) bg))
-    | false ↦ λ e. elim (pr.user_at k (Store.modules (Process.store p))) as (λ o. pr.user_at k (Store.modules (Process.store p)) ≡ o
+    | true ↦ λ e. rw (e) (write-up (pr.moves n (pr.constant x) bs) p (set_base_globals (define_const (pr.stamp p) n x bs) p) h refl
+        (λ u le c. at-base_globals p (define_const (pr.stamp p) n x bs) u h le (set_kind-ok (pr.stamp p) n (pr.constant x) bs u (bg-up p u h le) c)))
+    | false ↦ λ e. elim (pr.user_at k us) as (λ o. pr.user_at k us ≡ o
           → (aged (store_of (module_define_const k n x p)) && leb (newest p) (newest (module_define_const k n x p))) ≡ true) [
-        | some u ↦ λ eu. grind (e, eu, aged-modules p (user_define_const (k - 3) n x (Store.modules (Process.store p))) h
-            (user_define_const-ok (k - 3) n x _ (newest p) ms))
-        | none ↦ λ eu. grind (e, eu, aged-globals p (define_const n x (Store.globals (Process.store p))) h (define_const-ok n x _ (newest p) g))
+        | some m ↦ λ eu. rw (e, eu) (write-up (pr.moves n (pr.constant x) (UserModule.globals m)) p (set_modules (user_define_const (pr.stamp p) (k - 3) n x us) p) h refl
+            (λ u le c. at-modules p (user_define_const (pr.stamp p) (k - 3) n x us) u h le (user_define_const-ok (pr.stamp p) (k - 3) n x us u (ms-up p u h le) (λ q. c (grind (eu, q))))))
+        | none ↦ λ eu. rw (e, eu) (write-up (pr.moves n (pr.constant x) gs) p (set_globals (define_const (pr.stamp p) n x gs) p) h refl
+            (λ u le c. at-globals p (define_const (pr.stamp p) n x gs) u h le (set_kind-ok (pr.stamp p) n (pr.constant x) gs u (g-up p u h le) c)))
       ] refl
   ] refl
 
 pub module_set_kind-up : (k : ℕ) (n : List ℕ) (b : BindingKind) → PUp (module_set_kind k n b)
 module_set_kind-up k n b p h =
-  let g = and-r _ _ (and-l _ _ (and-l _ _ h)) in
-  let bg = and-r _ _ (and-l _ _ h) in
-  let ms = and-r _ _ h in
+  let gs = Store.globals (Process.store p) in
+  let bs = Store.base_globals (Process.store p) in
+  let us = Store.modules (Process.store p) in
   elim (eqb k 1) as (λ c. eqb k 1 ≡ c → (aged (store_of (module_set_kind k n b p)) && leb (newest p) (newest (module_set_kind k n b p))) ≡ true) [
-    | true ↦ λ e. grind (e, aged-base_globals p (set_kind n b (Store.base_globals (Process.store p))) h (set_kind-ok n b _ (newest p) bg))
-    | false ↦ λ e. elim (pr.user_at k (Store.modules (Process.store p))) as (λ o. pr.user_at k (Store.modules (Process.store p)) ≡ o
+    | true ↦ λ e. rw (e) (write-up (pr.moves n b bs) p (set_base_globals (set_kind (pr.stamp p) n b bs) p) h refl
+        (λ u le c. at-base_globals p (set_kind (pr.stamp p) n b bs) u h le (set_kind-ok (pr.stamp p) n b bs u (bg-up p u h le) c)))
+    | false ↦ λ e. elim (pr.user_at k us) as (λ o. pr.user_at k us ≡ o
           → (aged (store_of (module_set_kind k n b p)) && leb (newest p) (newest (module_set_kind k n b p))) ≡ true) [
-        | some u ↦ λ eu. grind (e, eu, aged-modules p (user_set_kind (k - 3) n b (Store.modules (Process.store p))) h
-            (user_set_kind-ok (k - 3) n b _ (newest p) ms))
-        | none ↦ λ eu. grind (e, eu, aged-globals p (set_kind n b (Store.globals (Process.store p))) h (set_kind-ok n b _ (newest p) g))
+        | some m ↦ λ eu. rw (e, eu) (write-up (pr.moves n b (UserModule.globals m)) p (set_modules (user_set_kind (pr.stamp p) (k - 3) n b us) p) h refl
+            (λ u le c. at-modules p (user_set_kind (pr.stamp p) (k - 3) n b us) u h le (user_set_kind-ok (pr.stamp p) (k - 3) n b us u (ms-up p u h le) (λ q. c (grind (eu, q))))))
+        | none ↦ λ eu. rw (e, eu) (write-up (pr.moves n b gs) p (set_globals (set_kind (pr.stamp p) n b gs) p) h refl
+            (λ u le c. at-globals p (set_kind (pr.stamp p) n b gs) u h le (set_kind-ok (pr.stamp p) n b gs u (g-up p u h le) c)))
       ] refl
   ] refl
 
 -- The binding writers leave the definitions and the version as they were.
-pub module_define_const-defs : (k : ℕ) (n : List ℕ) (x : Value) (p : Process)
-    → (defs_of (module_define_const k n x p) ≡ defs_of p) × (newest (module_define_const k n x p) ≡ newest p)
+pub module_define_const-defs : (k : ℕ) (n : List ℕ) (x : Value) (p : Process) → defs_of (module_define_const k n x p) ≡ defs_of p
 module_define_const-defs k n x p =
-  elim (eqb k 1) as (λ c. eqb k 1 ≡ c → (defs_of (module_define_const k n x p) ≡ defs_of p) × (newest (module_define_const k n x p) ≡ newest p)) [
-    | true ↦ λ e. (grind (e), grind (e))
+  elim (eqb k 1) as (λ c. eqb k 1 ≡ c → defs_of (module_define_const k n x p) ≡ defs_of p) [
+    | true ↦ λ e. grind (e)
     | false ↦ λ e. elim (pr.user_at k (Store.modules (Process.store p))) as (λ o. pr.user_at k (Store.modules (Process.store p)) ≡ o
-          → (defs_of (module_define_const k n x p) ≡ defs_of p) × (newest (module_define_const k n x p) ≡ newest p)) [
-        | some u ↦ λ eu. (grind (e, eu), grind (e, eu))
-        | none ↦ λ eu. (grind (e, eu), grind (e, eu))
+          → defs_of (module_define_const k n x p) ≡ defs_of p) [
+        | some u ↦ λ eu. grind (e, eu)
+        | none ↦ λ eu. grind (e, eu)
       ] refl
   ] refl
 
@@ -403,11 +457,11 @@ dh-up p dh h e = grind (h, e)
 
 pub typed_store_p-up : (a : Bool × List ℕ × ℕ × Value) (p : Process) → aged (store_of p) ≡ true
     → (aged (store_of (rf.typed_store_p a p).1) && leb (newest p) (newest (rf.typed_store_p a p).1)) ≡ true
-typed_store_p-up a p h = grind (h, λ (k : BindingKind). set_kind-ok a.1 k (globals_of p) (newest p) (and-r _ _ (and-l _ _ (and-l _ _ h))))
+typed_store_p-up a p h = grind (h, λ (k : BindingKind) (q : Process) (hq : aged (store_of q) ≡ true). module_set_kind-up 0 a.1 k q hq)
 
 pub store_typed-up : (n : List ℕ) (v : Value) (p : Process) → aged (store_of p) ≡ true
     → (aged (store_of (rf.store_typed n v p).1) && leb (newest p) (newest (rf.store_typed n v p).1)) ≡ true
-store_typed-up n v p h = grind (h, λ (k : BindingKind). set_kind-ok n k (globals_of p) (newest p) (and-r _ _ (and-l _ _ (and-l _ _ h))))
+store_typed-up n v p h = grind (h, λ (k : BindingKind) (q : Process) (hq : aged (store_of q) ≡ true). module_set_kind-up 0 n k q hq)
 
 -- ---- A builtin
 
@@ -415,17 +469,20 @@ pub run_builtin-keeps : (n : List ℕ) (vs : List Value) → PKeeps (λ p. ((rf.
 run_builtin-keeps n vs p h =
   let G = (aged (store_of (rf.run_builtin n vs p).1) && leb (newest p) (newest (rf.run_builtin n vs p).1)) ≡ true in
   elim (b.proc_op (b.op_of n)) as (λ c. b.proc_op (b.op_of n) ≡ c → G) [
-    | true ↦ λ e. elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c → G) [
+    | true ↦ λ e. elim (ops.is_get_world_counter (b.op_of n)) as (λ c. ops.is_get_world_counter (b.op_of n) ≡ c → G) [
+     | true ↦ λ wc. rw (e, wc) (grind (h))
+     | false ↦ λ wc. elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c → G) [
         | true ↦ λ mc. elim (md.typed_target (b.op_of n) vs (globals_of p)) as (λ o. md.typed_target (b.op_of n) vs (globals_of p) ≡ o → G) [
-            | some a ↦ λ et. rw (e, mc, et) (typed_store_p-up a p h)
+            | some a ↦ λ et. rw (e, wc, mc, et) (typed_store_p-up a p h)
             | none ↦ λ et. elim (md.module_store (b.op_of n) vs (globals_of p) (modules_of p))
                 as (λ o. md.module_store (b.op_of n) vs (globals_of p) (modules_of p) ≡ o → G) [
-                | some a ↦ λ ms. rw (e, mc, et, ms) (module_assign-up a.0 a.1 a.2 p h)
-                | none ↦ λ ms. rw (e, mc, et, ms) (grind (h))
+                | some a ↦ λ ms. rw (e, wc, mc, et, ms) (module_assign-up a.0 a.1 a.2 p h)
+                | none ↦ λ ms. rw (e, wc, mc, et, ms) (grind (h))
               ] refl
           ] refl
-        | false ↦ λ mc. rw (e, mc) (dh-up p (rf.call_process (seals_of p) n vs (defs_of p) (heap_of p)).1 h (call_process-table (seals_of p) n vs (defs_of p) (heap_of p)))
+        | false ↦ λ mc. rw (e, wc, mc) (dh-up p (rf.call_process (seals_of p) n vs (defs_of p) (heap_of p)).1 h (call_process-table (seals_of p) n vs (defs_of p) (heap_of p)))
       ] refl
+     ] refl
     | false ↦ λ e. elim (rf.heap_args (Defs.decls (defs_of p)) (heap_of p) n vs)
         as (λ o. rf.heap_args (Defs.decls (defs_of p)) (heap_of p) n vs ≡ o → G) [
           | some ws ↦ λ hh. rw (e, hh) (printed-up _ p h)
@@ -837,17 +894,23 @@ ok-s_rhs bs ci (i.rhs_atom x) = ok-ready (read_m ci x) (ok-read ci x)
 
 -- ---- Statements
 
+-- A step's result with the frame moved to the newest version (`after_bind`, #2876): still kept.
+pub after_bind-kept : (c : Bool) (m : Machine) (r : Step Control × Machine) → Kept any m r → Kept any m (after_bind c r)
+after_bind-kept false m (s0, m2) h = h
+after_bind-kept true m (done x, m2) h = grind (h)
+after_bind-kept true m (stop e, m2) h = grind (h)
+
 pub ok-store : (x : Target) (v : Value) → Ok any (store x v)
 ok-store (i.to_slot s) v m mk = grind (mk)
 ok-store (i.to_global i.main n) v m mk =
-  keeps-zoom (λ p. cond (pr.assignable (pr.find n (globals_of p))) (done next, with_globals (pr.assign n v (globals_of p)) p)
+  after_bind-kept (fresh_main n v (Machine.process m)) m _ (keeps-zoom (λ p. cond (pr.assignable (pr.find n (globals_of p))) (done next, pr.module_assign 0 n v p)
       (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)) (λ p h.
     elim (pr.assignable (pr.find n (globals_of p))) as (λ c. pr.assignable (pr.find n (globals_of p)) ≡ c
-        → (aged (store_of (cond {A = Step Control × Process} c (done next, with_globals (pr.assign n v (globals_of p)) p) (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)).1)
-          && leb (newest p) (newest (cond {A = Step Control × Process} c (done next, with_globals (pr.assign n v (globals_of p)) p) (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)).1)) ≡ true) [
-      | true ↦ λ e. aged-globals p (pr.assign n v (globals_of p)) h (assign-ok n v _ (newest p) (and-r _ _ (and-l _ _ (and-l _ _ h))))
+        → (aged (store_of (cond {A = Step Control × Process} c (done next, pr.module_assign 0 n v p) (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)).1)
+          && leb (newest p) (newest (cond {A = Step Control × Process} c (done next, pr.module_assign 0 n v p) (go_on (rf.store_typed n v p).0, (rf.store_typed n v p).1)).1)) ≡ true) [
+      | true ↦ λ e. module_assign-up 0 n v p h
       | false ↦ λ e. store_typed-up n v p h
-    ] refl) m mk
+    ] refl) m mk)
 ok-store (i.to_global (i.user k) n) v m mk =
   keeps-zoom (λ p. elim (md.user_store_blocks k n (modules_of p)) [ | some e ↦ (stop e, p) | none ↦ (done next, pr.module_assign k n v p) ]) (λ p h.
     elim (md.user_store_blocks k n (modules_of p)) as (λ o. md.user_store_blocks k n (modules_of p) ≡ o
@@ -887,24 +950,20 @@ pub const_defs-up : (D : Defs) (t : List ℕ) (x : Value) (p : Process) → aged
 const_defs-up D t x p h e =
   let a = module_define_const-up (Process.current p) t x p h in
   let e2 = module_define_const-defs (Process.current p) t x p in
-  let b = aged-defs (cur_define_const t x p) D (and-l _ _ a) (e ∙ ap (λ z. Defs.table z) (sym e2.0)) in
+  let b = aged-defs (cur_define_const t x p) D (and-l _ _ a) (e ∙ ap (λ z. Defs.table z) (sym e2)) in
   grind (a, b)
 
 pub declared-up : (f q : List ℕ) (x : Value) (p : Process) → aged (store_of p) ≡ true
-    → (aged (store_of (append (with_defs (d.declare_defs (defs_of p) f q) (cur_define_const f x p))))
-      && leb (newest p) (newest (append (with_defs (d.declare_defs (defs_of p) f q) (cur_define_const f x p))))) ≡ true
-declared-up f q x p h =
-  let b = const_defs-up (d.declare_defs (defs_of p) f q) f x p h refl in
-  let c = append-up (with_defs (d.declare_defs (defs_of p) f q) (cur_define_const f x p)) (and-l _ _ b) in
-  grind (b, c)
+    → (aged (store_of (with_defs (d.declare_defs (defs_of p) f q) (cur_define_const f x p)))
+      && leb (newest p) (newest (with_defs (d.declare_defs (defs_of p) f q) (cur_define_const f x p)))) ≡ true
+declared-up f q x p h = const_defs-up (d.declare_defs (defs_of p) f q) f x p h refl
 
 pub make_base_fn-up : (g : List ℕ) → PUp (make_base_fn g)
 make_base_fn-up g p h =
   let q1 = with_defs (d.declare_defs (defs_of p) g []) p in
   let a = aged-defs p (d.declare_defs (defs_of p) g []) h refl in
-  let b = append-up q1 (and-l _ _ a) in
-  let c = module_define_const-up 1 g (function (length (pr.Defs.decls (defs_of p))) (bytes "Base." ++ g)) (append q1) (and-l _ _ b) in
-  grind (a, b, c)
+  let c = module_define_const-up 1 g (function (length (pr.Defs.decls (defs_of p))) (bytes "Base." ++ g)) q1 (and-l _ _ a) in
+  grind (a, c)
 
 pub declare_imported-up : (f : List ℕ) (p : Process) → aged (store_of p) ≡ true
     → (aged (store_of (declare_imported f p).1) && leb (newest p) (newest (declare_imported f p).1)) ≡ true
@@ -917,7 +976,7 @@ ok-declare_m f m mk =
   let x = function (length (pr.Defs.decls (defs_of p))) (pr.cur_qual p ++ f) in
   let A = declared-up f (decl_qual f p) x p h in
   let I = declare_imported-up f p h in
-  grind (mk, grow-process m (append (with_defs (d.declare_defs (defs_of p) f (decl_qual f p)) (cur_define_const f x p))) mk A,
+  grind (mk, grow-process m (with_defs (d.declare_defs (defs_of p) f (decl_qual f p)) (cur_define_const f x p)) mk A,
     grow-process m (declare_imported f p).1 mk I, grow-process m p mk (grind (h)))
 
 pub ok-define_vals : (e : Exception) (dl : Node) (vs : List Value) (bb : ℕ) (va : Bool) → Ok any (define_vals e dl vs bb va)
@@ -999,7 +1058,7 @@ ok-declare_const x v m mk =
 
 pub declare_global_t-up : (n : List ℕ) (v : Value) (p : Process) → aged (store_of p) ≡ true
     → (aged (store_of (rf.declare_global_t n v p).1) && leb (newest p) (newest (rf.declare_global_t n v p).1)) ≡ true
-declare_global_t-up n v p h = grind (h, λ (k : BindingKind). set_kind-ok n k (globals_of p) (newest p) (and-r _ _ (and-l _ _ (and-l _ _ h))))
+declare_global_t-up n v p h = grind (h, λ (k : BindingKind). module_set_kind-up 0 n k p h)
 
 pub ok-declare_global : (x : List ℕ) (v : Value) → Ok any (declare_global_v x v)
 ok-declare_global x v m mk =

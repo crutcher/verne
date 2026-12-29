@@ -204,7 +204,12 @@ partitions need the ranges, and the messages print world numbers.
     by exactly that (`Process.bump`); a write to the cell alone advances nothing. A typed `Any`
     global and a plain assigned one are the same kind, as in 1.14. `Base.get_world_counter()`
     reads `W` (`Reflect.world_call`). `tests/conformance/run/world_count_*.jl` hold the table's
-    binding and function rows to rc2;
+    binding and function rows to rc2. An assignment that makes a new binding also moves the frame's
+    `cw` to the new `W` (`EvalIr.after_bind`, `Reval.bind_moved`, the tree's `set_global`): 1.14's
+    lowering declares the global and emits `latestworld` before such an assignment, so the code after
+    it reads the binding. A declaration (`declare_global`, `const`, a type) moves nothing: lowered code
+    reads what it made only after `latestworld`, as 1.14's does. Known difference: 1.14 declares the
+    global before it evaluates the right-hand side, Verne after;
   - each frame's current world `cw`: `Frame.at`, a version handle, at most `W` (#2878). The tree
     evaluator's `State.at` and lowering's `reval`'s `RState.at` are the same handle.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
