@@ -72,6 +72,22 @@ test("bazel and static first; the rest after the build, skipped when it fails", 
   expect((await runAll(all.slice(1), "/d", 8, fake([], []))).every((r) => r.status === "pass")).toBe(true);
 });
 
+test("after the build, the difftests two at a time and the other steps all run at once (#3565)", async () => {
+  const many = steps(["eval", "ir", "nat"], dirs, ["eval", "ir", "nat"], 200);
+  let running = 0, most = 0;
+  const slow = async (s: Step, log: string): Promise<Result> => {
+    running++;
+    most = Math.max(most, running);
+    await Bun.sleep(s.name === "bazel" ? 1 : 20);
+    running--;
+    return { step: s, status: "pass", seconds: 1, counts: "", first: [], log };
+  };
+  const done = await runAll(many.filter((s) => s.name !== "static"), "/d", 8, slow);
+  expect(done.map((r) => r.status).every((x) => x === "pass")).toBe(true);
+  // Three difftests, two at a time, beside binary_check and julia_tests: four at once, never five.
+  expect(most).toBe(4);
+});
+
 test("the table: a line per step, then each failure's first lines", () => {
   const r = (name: string, status: Result["status"], c: string, first: string[] = []): Result =>
     ({ step: named(name), status, seconds: 12.4, counts: c, first, log: `/d/${name}.log` });

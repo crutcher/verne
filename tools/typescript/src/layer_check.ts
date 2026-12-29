@@ -28,7 +28,8 @@
  * - `binary_check`: `binary_check.ts`, the built `verne` on the conformance programs.
  * - `julia_tests`: `julia_tests.ts check`, the expected-pass set of Julia's own tests.
  * The steps after `bazel` need its build, so they wait for it, and are skipped (`skip`, with the
- * reason) when it fails.
+ * reason) when it fails. Once it has passed they run at the same time (#3565): the difftests two at a
+ * time, beside `binary_check` and `julia_tests`, none of which builds or writes what another reads.
  *
  * The output (the quiet mode, lever 2): a line per step with its status, time and key counts (bazel's
  * tests, difftest's agree and differ, the binary's runs, the ledger's warnings), then, for each step that
@@ -42,7 +43,7 @@ import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
 import { filter, strip } from "./quiet.ts";
 
-export type Step = { name: string; argv: string[]; after: "bazel" | null; group: "bazel" | "static" | "difftest" | "serial" };
+export type Step = { name: string; argv: string[]; after: "bazel" | null; group: "bazel" | "static" | "difftest" | "beside" };
 export type Result = { step: Step; status: "pass" | "fail" | "skip" | "warn"; seconds: number; counts: string; first: string[]; log: string };
 
 const USAGE = "usage: tools/shell/layer_check.sh --crates A,B [--skip S,...] [--only S,...] [--fuzz N] [--keep N] [--plan]";
@@ -57,8 +58,8 @@ export function steps(crates: string[], dirs: Map<string, string>, diffable: str
     ...crates.filter((c) => diffable.includes(c)).map((c): Step => ({
       name: `difftest:${c}`, argv: [...cap, "bun", "tools/typescript/src/difftest.ts", c, "--no-build", "--reuse", "--fuzz", String(fuzz), "--seed", "1"],
       after: "bazel", group: "difftest" })),
-    { name: "binary_check", argv: ["bun", "tools/typescript/src/binary_check.ts"], after: "bazel", group: "serial" },
-    { name: "julia_tests", argv: ["bun", "tools/typescript/src/julia_tests.ts", "check"], after: "bazel", group: "serial" },
+    { name: "binary_check", argv: ["bun", "tools/typescript/src/binary_check.ts"], after: "bazel", group: "beside" },
+    { name: "julia_tests", argv: ["bun", "tools/typescript/src/julia_tests.ts", "check"], after: "bazel", group: "beside" },
   ];
 }
 
@@ -162,7 +163,8 @@ function run(step: Step, log: string, keep: number): Promise<Result> {
 
 const skipped = (step: Step, why: string): Result => ({ step, status: "skip", seconds: 0, counts: why, first: [], log: "" });
 
-/** Runs `chosen` steps: bazel beside static, then the difftests two at a time, then the rest in order. */
+/** Runs `chosen` steps: bazel beside static, then, at the same time, the difftests two at a time and
+ * each other step (#3565). */
 export async function runAll(chosenSteps: Step[], dir: string, keep: number, runner = run): Promise<Result[]> {
   const logOf = (s: Step) => join(dir, `${s.name.replace(/[^\w.-]+/g, "_")}.log`);
   const by = new Map<string, Result>();
@@ -176,8 +178,9 @@ export async function runAll(chosenSteps: Step[], dir: string, keep: number, run
   const lane = async () => {
     for (let s = queue.shift(); s; s = queue.shift()) by.set(s.name, blocked ? skipped(s, "bazel failed") : await runner(s, logOf(s), keep));
   };
-  await Promise.all([lane(), lane()]);
-  for (const s of later.filter((x) => x.group !== "difftest")) by.set(s.name, blocked ? skipped(s, "bazel failed") : await runner(s, logOf(s), keep));
+  const lanes = [lane(), lane()];
+  const beside = later.filter((x) => x.group !== "difftest").map(async (s) => by.set(s.name, blocked ? skipped(s, "bazel failed") : await runner(s, logOf(s), keep)));
+  await Promise.all([...lanes, ...beside]);
   return chosenSteps.map((s) => by.get(s.name)!);
 }
 
