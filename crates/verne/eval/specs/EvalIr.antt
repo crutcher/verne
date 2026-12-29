@@ -15,7 +15,9 @@ from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.base.specs use fn_bare, fn_qualified
 from Rattle.eval.specs.BaseNames use is_base_export
-from Rattle.base.specs use Value, ref, bool, symbol, module_v, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
+from Rattle.base.specs use Value, ref, bool, symbol, module_v, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, bigint, bigfloat, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, refused, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable, foreign_unbound
+from Rattle.base.specs use exception_kind
+from Rattle.base.types use values-ExceptionKind as ExceptionKind, Unsupported, Exhausted, StackOverflowError
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 use Rattle.semantics.specs as lim
@@ -32,6 +34,7 @@ from std.Logic use ◌⊎◌, inl, inr
 from std.Path use refl
 use Rattle.ir.specs as ir
 use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Keywords as kw
 -- Core's names (#2352), held below `Reflect.antt`.
 pub from Rattle.eval.specs.Modules use core_value, core_name
 from Rattle.eval.specs.Modules use main_read, seen_read
@@ -62,12 +65,23 @@ use Rattle.eval.specs.Construct as cs
 
 -- ---- The machine
 
--- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; and
--- the static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level.
+-- An open handler (RFC 02; napes's `Handler` on `rfc02/next`): the statement its catch block starts at, and the
+-- world at its `enter`, which a catch goes back to.
+pub record Handler : Type 0 where
+  pub target : ℕ
+  pub world : ℕ
+
+-- A frame: each slot's value, none where it is undefined; each statement's value, once it has run; the
+-- static parameters' values its call pinned (#1236, layer 4b), outermost first, none at top level; the
+-- handlers open in it, the innermost last (RFC 02); and the exceptions its catch blocks are handling, the
+-- newest last (#1637). A callee starts with neither: a handler is its activation's own, and what a catch
+-- block handles is only the frame's that caught it (`the_exception` reads the newest).
 pub record Frame : Type 0 where
   pub slots : List (Option Value)
   pub values : List (Option Value)
   pub statics : List Value
+  pub handlers : List Handler
+  pub excs : List Exception
 
 pub record Machine : Type 0 where
   pub frame : Frame
@@ -79,21 +93,21 @@ pub record Machine : Type 0 where
 abbrev pub entry : CodeInfo → Process → Machine
 entry ci p =
   record { frame = record { slots = replicate (length (CodeInfo.slotnames ci)) none;
-                            values = replicate (length (CodeInfo.code ci)) none; statics = [] };
+                            values = replicate (length (CodeInfo.code ci)) none; statics = []; handlers = []; excs = [] };
            process = p; world = pr.Defs.world (Process.defs p) }
 
 -- Slot `s` (from 1) set to `x` (none makes it undefined).
 abbrev pub put_slot : ℕ → Option Value → Machine → Machine
 put_slot s x m =
   record { frame = record { slots = set (Frame.slots (Machine.frame m)) (s - 1) x; values = Frame.values (Machine.frame m);
-             statics = Frame.statics (Machine.frame m) };
+             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m) };
            process = Machine.process m; world = Machine.world m }
 
 -- Statement `i`'s value (from 1).
 abbrev pub put_value : ℕ → Value → Machine → Machine
 put_value i v m =
   record { frame = record { slots = Frame.slots (Machine.frame m); values = set (Frame.values (Machine.frame m)) (i - 1) (some v);
-             statics = Frame.statics (Machine.frame m) };
+             statics = Frame.statics (Machine.frame m); handlers = Frame.handlers (Machine.frame m); excs = Frame.excs (Machine.frame m) };
            process = Machine.process m; world = Machine.world m }
 
 abbrev pub with_process : Process → Machine → Machine
@@ -112,6 +126,63 @@ machine_process = record {
 -- The frame moved to world `w` (`latestworld`, #654).
 abbrev pub with_world : ℕ → Machine → Machine
 with_world w m = record { frame = Machine.frame m; process = Machine.process m; world = w }
+
+-- ---- Catching (RFC 02, #1637): the one place that decides whether an activation catches, for both evaluators
+--
+-- Every source of an exception goes through `catch_in`: a step's own, a callee's that comes back to its caller,
+-- the depth limit and a foreign call's answer. It goes by the exception's kind (`exception_kind`), so a new
+-- exception of a kind a program may catch is caught with no change here. The laws are `lemmas/Laws.antt`.
+
+-- The open handlers, and the exceptions being handled, of the running activation.
+abbrev pub handlers : Machine → List Handler
+handlers m = Frame.handlers (Machine.frame m)
+
+abbrev pub excs : Machine → List Exception
+excs m = Frame.excs (Machine.frame m)
+
+-- A list's last element, and the rest (napes's `top` and `rest`).
+abbrev pub top : {A : Type 0} → List A → Option A
+top l = get_elem? l (length l - 1)
+
+abbrev pub rest : {A : Type 0} → List A → List A
+rest l = take (length l - 1) l
+
+-- The frame with its handlers `hs` and the exceptions being handled `ys`.
+abbrev pub with_handling : List Handler → List Exception → Machine → Machine
+with_handling hs ys m =
+  record { frame = record { slots = Frame.slots (Machine.frame m); values = Frame.values (Machine.frame m);
+             statics = Frame.statics (Machine.frame m); handlers = hs; excs = ys };
+           process = Machine.process m; world = Machine.world m }
+
+-- Whether a program may catch an exception of kind `k`: never a refusal (a construct or foreign call Verne
+-- doesn't support, `Unsupported`), running out of fuel (`Exhausted`), or the call-depth limit
+-- (`StackOverflowError`, #2240: the maintainer's answer). Those are limits of the evaluator, not of the
+-- program, so a finished program's answer never depends on where they fall; the run ends with them, as it
+-- did before handlers.
+abbrev pub catches_kind : ExceptionKind → Bool
+catches_kind Unsupported = false
+catches_kind Exhausted = false
+catches_kind StackOverflowError = false
+catches_kind other = true
+
+abbrev pub catchable : Exception → Bool
+catchable y = catches_kind (exception_kind y)
+
+-- The machine at the catch block of handler `h`, the innermost, which is closed: `y` is the newest exception
+-- being handled, and the world is the handler's.
+abbrev pub handling : Handler → Exception → Machine → Machine
+handling h y m = with_world (Handler.world h) (with_handling (rest (handlers m)) (excs m ++ (y ∷ [])) m)
+
+-- What the running activation does with `y`: goes on at its innermost handler's catch block (the statement
+-- given), or leaves the activation with `y`, the machine as it was: when `y` may not be caught, or no handler
+-- is open.
+abbrev pub catch_in : Exception → MS Machine ℕ
+catch_in y m = cond (catchable y)
+  (elim (top (handlers m)) [
+    | none ↦ (stop y, m)
+    | some h ↦ (done (Handler.target h), handling h y m)
+  ])
+  (stop y, m)
 
 -- ---- Operands
 
@@ -177,11 +248,15 @@ abbrev pub is_kwcall : Operand → Bool
 is_kwcall (global core n) = same n (bytes "kwcall")
 is_kwcall other = false
 
--- `Core.kwcall(nt, f, args...)`: the keyword values' tuple, then the callee's value, then the arguments
--- in order, then the error.
+-- `Core.kwcall`'s call (#2046): `Keywords.kw_call` on the machine's declarations, the machine unchanged.
+abbrev pub kw_m : Value → Value → List Value → MS Machine Value
+kw_m fv t vs m = (kw.kw_call (pr.Defs.decls (Process.defs (Machine.process m))) fv t vs, m)
+
+-- `Core.kwcall(nt, f, args...)`: the keywords' NamedTuple, then the callee's value, then the arguments
+-- in order, then the call (`kw_m`).
 abbrev pub kwcall_m : CodeInfo → List Operand → MS Machine Value
 kwcall_m ci (nt ∷ f ∷ args) =
-  bind (read_m ci nt) (λ t. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args) (λ vs. throw (e.kw_error fv))))
+  bind (read_m ci nt) (λ t. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args) (λ vs. kw_m fv t vs)))
 kwcall_m ci other = throw unsupported
 
 
@@ -231,7 +306,7 @@ hint_of ds d = cond (nominal_le ds d builtins-NUMBER) 2 (cond (nominal_le ds d b
 -- `T` as `show` writes it, the closest candidates, each after `(::T)` (Julia's `show_signature_function`),
 -- the object as `print` writes it when it is a closure (`#1`, `sq`, `rf.demangle` of its type's name; a
 -- local function's methods are all on one type, #1732), and the hint for its type (`hint_of`; none for a
--- tuple's). Not supported: a type under `Function` that isn't a closure's (which prints as `P()`).
+-- tuple's). A type under `Function` that isn't a closure's is refused by `not_callable` (R3; R5 for a module's `include`, #2355).
 abbrev pub inst_error : List Node → List Decl → List Entry → List CodeInfo → ℕ → ℕ → Value → List Value → Exception
 inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? store ct)) [
   | some cp ↦
@@ -239,7 +314,7 @@ inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? st
       let cs = cl.closest store ds table bodies (bytes "(::" ++ ty ++ bytes ")") w ct in
       elim (nominal_at store cp.0) [
         | some d ↦ cond (nominal_le ds d builtins-FUNCTION) (elim (get_elem? ds d) [
-              | some x ↦ cond (same (rf.demangle (Decl.name x)) (Decl.name x)) unsupported
+              | some x ↦ cond (same (rf.demangle (Decl.name x)) (Decl.name x)) (not_callable fv vs)
                   (method_instance ty vs cs (rf.demangle (Decl.name x)) 0)
               | none ↦ unsupported
             ])
@@ -253,7 +328,7 @@ inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? st
 abbrev pub call_entry : CodeInfo → List Value → Machine → Machine
 call_entry body vals m = record {
   frame = record { slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
-                   values = replicate (length (CodeInfo.code body)) none; statics = [] };
+                   values = replicate (length (CodeInfo.code body)) none; statics = []; handlers = []; excs = [] };
   process = Machine.process m; world = Machine.world m }
 
 -- What the callee's run gives the caller: its value or exception, its process, and the binding's state.
@@ -294,11 +369,11 @@ abbrev pub entry_frame : CodeInfo → List Value → Frame
 entry_frame body vals = record {
   slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
   values = replicate (length (CodeInfo.code body)) none;
-  statics = [] }
+  statics = []; handlers = []; excs = [] }
 
 -- A frame with the static parameters' values `vs` (#1236, layer 4b).
 abbrev pub with_statics : List Value → Frame → Frame
-with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs }
+with_statics vs fr = record { slots = Frame.slots fr; values = Frame.values fr; statics = vs; handlers = Frame.handlers fr; excs = Frame.excs fr }
 
 -- The static parameters entry `e` runs with, for a call of type `ct` in world `w` (#1236, layer 4b):
 -- dispatch's values (`static_params`, outermost first, as the signature's `UnionAll`s bind them), each
@@ -622,6 +697,7 @@ once (bool c) = true
 once (chr c) = true
 once (fixed k x) = true
 once (bigint x) = true
+once (bigfloat x) = true
 once other = false
 
 abbrev pub splat_v : Value → Step (List Value)
@@ -736,9 +812,20 @@ defined s m = elim (get_or (Frame.slots (Machine.frame m)) (s - 1) none) [ | som
 abbrev pub decl_qual : List ℕ → Process → List ℕ
 decl_qual f p = cond (eqb (Process.current p) 1 && is_base_export f) [] (pr.cur_qual p)
 
+-- `declare_function f` where `f` is an explicit import (#2354): nothing where its function may take the
+-- program's methods (`md.extend_error`).
+abbrev pub declare_imported : List ℕ → Process → Step Control × Process
+declare_imported f p = elim (pr.cur_find f p) [
+  | some k ↦ elim (md.extend_error k (pr.module_shown (Process.current p) p) (Process.modules p) (Process.base_globals p)) [
+      | some e ↦ (stop e, p)
+      | none ↦ (done next, p)
+    ]
+  | none ↦ (stop (refused 1571), p)
+]
+
 -- `declare_function f`: a new function, bound as a constant to `f` in the current module (#2353), in a new world; nothing if `f` is
--- one already, or a type (#1056); refused if `f` holds another value (Julia: "cannot define function f; it already has a
--- value") or is imported. In a user module its value carries its qualified name (`Main.M.f`), and one whose
+-- one already, or a type (#1056); Julia's error if `f` holds another value ("cannot define function f; it already has a
+-- value"); an explicit import's function as `declare_imported` allows. In a user module its value carries its qualified name (`Main.M.f`), and one whose
 -- name isn't valid (an operator's) is refused (R1510): rc1 writes its type `typeof(Main.M.:⊕)`.
 abbrev pub declare_m : List ℕ → MS Machine Control
 declare_m f m = zoom machine_process (λ p.
@@ -747,7 +834,7 @@ declare_m f m = zoom machine_process (λ p.
       | zero ↦ cond (not (eqb (length (pr.cur_qual p)) 0) && not (valid_name f)) (stop (refused 1510), p)
           (done next, pr.set_defs (d.declare_defs (Process.defs p) f (decl_qual f p))
             (pr.cur_define_const f (function (length (pr.Defs.decls (Process.defs p))) (pr.cur_qual p ++ f)) p))
-      | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (stop unsupported, p))
+      | suc k ↦ cond (eqb k 0) (done next, p) (cond (eqb k 1) (stop (d.cannot_define f), p) (declare_imported f p))
     ])
     (stop unsupported, p)) m
 
@@ -779,13 +866,17 @@ isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva
 -- `Core.TypeEgal`, `d.callee_node`'s), defined as `(::Type{P})(x) = …` or as an inner constructor. Any
 -- other first value isn't supported, nor `Type{Any}`, as `callee_node` refuses `Any`.
 -- A method on a builtin's function (#2064, `Base.f(…) = …`) only of one `opens` names, and only on the
--- program's own type first (`owned_arg`), so that it never replaces one of Base's methods.
+-- program's own type first (`owned_arg`), so that it never replaces one of Base's methods (`define_fn`, which
+-- stops with `e` otherwise).
+abbrev pub define_fn : Exception → ℕ → List Value → ℕ → Bool → MS Machine Control
+define_fn e dl vs k va m = cond (b.op_decl dl && pr.sealed (Process.defs (Machine.process m)))
+  (cond (opens_decl dl && owned_arg (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) vs)
+    (define_vals (Nominal dl) vs k va m) (stop e, m))
+  (define_vals (Nominal dl) vs k va m)
+
 abbrev pub define_typed : List Value → ℕ → Bool → MS Machine Control
 define_typed (typ (ty_a h) n ∷ vs) k va m = elim (get_elem? (pr.Defs.store (Process.defs (Machine.process m))) h) [
-  | some (Nominal dl) ↦ cond (b.op_decl dl && pr.sealed (Process.defs (Machine.process m)))
-      (cond (opens_decl dl && owned_arg (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) vs)
-        (define_vals (Nominal dl) vs k va m) (stop unsupported, m))
-      (define_vals (Nominal dl) vs k va m)
+  | some (Nominal dl) ↦ define_fn unsupported dl vs k va m
   | some (TypeOf t) ↦ elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (some (constant (typ (ty_a t) [])))) [
       | some c ↦ define_vals c vs k va m
       | none ↦ (stop unsupported, m)
@@ -795,14 +886,26 @@ define_typed (typ (ty_a h) n ∷ vs) k va m = elim (get_elem? (pr.Defs.store (Pr
 ]
 define_typed other k va m = (stop unsupported, m)
 
+-- A method of the function an explicit import of `f` gives (`import Base: f; f(x) = …`, #2354): as
+-- `Base.f(x) = …` defines it (`define_fn`), and refused (#2082) where that refuses.
+abbrev pub define_import : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
+define_import ci f ts b va m = elim (pr.cur_find f (Machine.process m)) [
+  | some k ↦ elim (md.fn_of (md.imp_value k (Process.modules (Machine.process m)) (Process.base_globals (Machine.process m)))) [
+      | some dl ↦ bind (traverse (read_m ci) ts) (λ vs. define_fn (refused 1570) dl vs b va) m
+      | none ↦ (stop (refused 1572), m)
+    ]
+  | none ↦ (stop (refused 1571), m)
+]
+
 -- `define_method f ts b`: a method of the function `f`, its arguments' types read from `ts`, the last
 -- the rest's if the body is `isva`, `va`. With no name (Julia's `nothing`, #1578), the first of `ts` is the
--- callee's type, as JuliaLowering defines a closure's method.
+-- callee's type, as JuliaLowering defines a closure's method. An explicit import's function takes it as
+-- `define_import` allows.
 abbrev pub define_m : CodeInfo → List ℕ → List Operand → ℕ → Bool → MS Machine Control
 define_m ci f ts b va m = cond (eqb (length f) 0) (bind (traverse (read_m ci) ts) (λ vs. define_typed vs b va) m)
   (elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (pr.cur_find f (Machine.process m))) [
     | some c ↦ bind (traverse (read_m ci) ts) (λ vs. define_vals c vs b va) m
-    | none ↦ (stop unsupported, m)
+    | none ↦ define_import ci f ts b va m
   ])
 
 -- `define_method f ts vs b` with static parameters, the `TypeVar`s `vs` (#1236, layer 4): the types read,
@@ -827,7 +930,7 @@ new_type t dc m = cond (valid_name t || eqb (get_or t 0 0) 35) (zoom machine_pro
     (let st = intern (pr.Defs.store defs) (Nominal dn) in
      let defs2 : pr.Defs = record { store = st.0; decls = pr.Defs.decls defs ++ (dc ∷ []);
        table = pr.Defs.table defs; world = pr.Defs.world defs; g = pr.Defs.g defs; tvars = pr.Defs.tvars defs;
-       names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; base_world = pr.Defs.base_world defs } in
+       names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; base_world = pr.Defs.base_world defs; base_decls = pr.Defs.base_decls defs } in
      cond (ltb st.1 (2 ^ 32))
        (done next, pr.cur_define_const t (typ (ty_a st.1) (Decl.qual dc ++ decl_name_shown t)) (pr.set_defs defs2 p))
        (stop unsupported, pr.set_defs defs2 p))
@@ -845,15 +948,13 @@ declared_type t dc m =
 
 -- `declare_const x v` (#1867), given the value of `v`: `x` bound in the current module (#2353) as a
 -- constant to it, in place if it was bound, as 1.14's `declare_const` binds it; a global assigned before is
--- Julia's error (`pr.cur_const_error`), and an import isn't supported yet. In Main, a constant that makes a
--- user module's type or function visible by its own name is refused (R1509), as its name prints bare then.
+-- Julia's error (`pr.cur_const_error`), and an import isn't supported yet. A constant in Main that names a
+-- user module's type or function by its own name makes it print bare (`Seen.main_pairs`, #2844).
 abbrev pub declare_const_v : List ℕ → Value → MS Machine Control
 declare_const_v x v m = zoom machine_process (λ p.
-  cond (eqb (Process.current p) 0 && d.aliases_home (pr.Defs.store (Process.defs p)) (pr.Defs.decls (Process.defs p)) x v)
-    (stop (refused 1509), p)
-    (cond (pr.constable (pr.cur_find x p))
-      (done next, pr.cur_define_const x v p)
-      (stop (pr.cur_const_error x (pr.cur_find x p) p), p))) m
+  cond (pr.constable (pr.cur_find x p))
+    (done next, pr.cur_define_const x v p)
+    (stop (pr.cur_const_error x (pr.cur_find x p) p), p)) m
 
 -- `declare_global x t` (#2351), given the value of `t`: `rf.declare_global_t`. In a user module (#2353),
 -- refused: its typed globals aren't stored yet (R4009).
@@ -909,7 +1010,7 @@ declare_struct_v t mu fs v vs m =
 -- The definitions with these declarations.
 abbrev pub with_decls : List Node → List Decl → pr.Defs → pr.Defs
 with_decls st ds defs = record { store = st; decls = ds; table = pr.Defs.table defs; world = pr.Defs.world defs;
-  g = pr.Defs.g defs; tvars = pr.Defs.tvars defs; names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; base_world = pr.Defs.base_world defs }
+  g = pr.Defs.g defs; tvars = pr.Defs.tvars defs; names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs; base_world = pr.Defs.base_world defs; base_decls = pr.Defs.base_decls defs }
 
 -- The struct `t` declared by `dc`, its field types not set: the declaration added, its node interned and
 -- its type kept as statement `i`'s value; `t` isn't bound. Past a 32-bit declaration index nothing
@@ -945,14 +1046,14 @@ unfilled dc = eqb (length (Decl.ftypes dc)) 0 && not (eqb (length (Decl.fields d
 
 -- The index of the struct the value `v` is, if it is reserved and not filled.
 abbrev pub reserved_of : List Node → List Decl → Value → Option ℕ
-reserved_of store ds (typ (ty_a h) n) = elim (get_elem? store h) [
+reserved_of nodes ds (typ (ty_a h) n) = elim (get_elem? nodes h) [
   | some (Nominal k) ↦ elim (get_elem? ds k) [
       | some dc ↦ cond (unfilled dc) (some k) none
       | none ↦ none ]
   | some other ↦ none
   | none ↦ none
 ]
-reserved_of store ds v = none
+reserved_of nodes ds v = none
 
 -- The declaration `dc` with the field types `hs`.
 abbrev pub with_ftypes : Decl → List ℕ → Decl

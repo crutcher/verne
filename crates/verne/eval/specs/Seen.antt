@@ -1,0 +1,160 @@
+-- What Main sees by name (#2844), as `print` writes a type: rc1's `show_type_name` writes a type's module
+-- before its name unless Main sees the type by that name (`isvisible(sym, parent, Main)`, base/show.jl),
+-- and `typeof(f)` the same for a function. Verne's values hold the qualified text (`Main.M.S`,
+-- `typeof(Main.M.f)`, `types::decl_shown`); a print reads Main's bindings at that moment and writes each
+-- name Main sees by its bare name (`main_pairs`), as rc1 decides at the print, so that a later `using`
+-- that makes the name ambiguous, or a binding of Main's own, makes it qualified again.
+--
+-- A pair `(q, x)` says that Main sees the qualified name `q` as `x`: Main's own constant `x`, an explicit
+-- import of it, or the one binding of `x` the modules Main uses export, holds a type or a function whose
+-- qualified name is `q` and whose own name is `x` (a user module's, `Main.…`). `rewrite` replaces each
+-- whole dotted name of a text that some pair names. A function's own value keeps its text: `show(M.f)` is
+-- `Main.M.f` whatever Main sees, and `print` writes its bare name already.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map, foldl
+from std.Option use Option, some, none
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Values, vnil, vcons, tuple, typ, instance, ref, function, fn_qualified, fn_in_base, fn_bare
+from Rattle.base.specs use Exception, inexact_error, method_error, type_error, bounds_error, method_ambiguity, method_candidates,
+    type_error_in, field_error, domain_error, string_index_error, inexact_to, construct_error, method_instance, thrown_value
+from Rattle.eval.specs.Process use Process, Global, UserModule, Space, BindingKind, constant, imported, find, has_index, user_at
+from Rattle.eval.specs.Store use globals_of, modules_of
+use Rattle.eval.specs.Modules as md
+
+-- Qualified names and what Main sees each as.
+abbrev pub Pairs : Type 0
+Pairs = List (List ℕ × List ℕ)
+
+-- ---- Which names Main sees bare
+
+-- Whether `n`, a type's or a function's text, is a user module's name whose own part is `x`: `Main.M.x`.
+abbrev pub user_named : List ℕ → List ℕ → Bool
+user_named x n = fn_qualified n && not (fn_in_base n) && same (fn_bare n) x
+
+-- The pair a value Main sees as `x` gives: a user module's type or function named `x`.
+abbrev pub pair_of : List ℕ → Value → Pairs
+pair_of x (typ t n) = cond (user_named x n) ((n, x) ∷ []) []
+pair_of x (function d n) = cond (user_named x n) ((n, x) ∷ []) []
+pair_of x other = []
+
+-- A constant binding's pair: rc1's `isvisible` asks both bindings to be constants holding the same value.
+abbrev pub const_pair : List ℕ → BindingKind → Pairs
+const_pair x (constant v) = pair_of x v
+const_pair x other = []
+
+-- The pair Main's binding of `x` gives, the user modules being `us`: a constant's; an explicit import's,
+-- by the user module's constant it reads (`isvisible` follows an explicit import to its binding).
+abbrev pub held_pair : List UserModule → List ℕ → BindingKind → Pairs
+held_pair us x (imported j m b) = elim (user_at j us) [
+  | some u ↦ elim (find m (UserModule.globals u)) [ | some k ↦ const_pair x k | none ↦ [] ]
+  | none ↦ []
+]
+held_pair us x other = const_pair x other
+
+-- Main's own bindings' pairs.
+abbrev pub own_pairs : List UserModule → List Global → Pairs
+own_pairs us [] = []
+own_pairs us (g ∷ gs) = held_pair us (Global.name g) (Global.kind g) ++ own_pairs us gs
+
+-- Whether the modules Main uses resolve a name to one binding: one module offers its own, none exports
+-- it binding nothing, and Base doesn't export it too (`Modules.used_read`'s single case).
+abbrev pub one_offer : ℕ × ℕ × Bool → List ℕ → Bool
+one_offer o x = eqb o.1 1 && not o.2 && not (md.sees_too false x)
+
+-- The pair a name `x` Main binds nothing for gives, through the modules Main uses (1.14's implicit
+-- resolution): the one binding they resolve it to, as Main's own would.
+abbrev pub implicit_pair : List Global → List UserModule → List ℕ → Pairs
+implicit_pair gs us x = elim (find x gs) [
+  | some k ↦ []
+  | none ↦ cond (one_offer (md.offers x 0 us) x) (elim (get_elem? us (md.offers x 0 us).0) [
+      | some m ↦ elim (find x (UserModule.globals m)) [ | some k ↦ held_pair us x k | none ↦ [] ]
+      | none ↦ []
+    ]) []
+]
+
+-- The pairs of a module's public names.
+abbrev pub export_pairs : List Global → List UserModule → List (List ℕ × Bool) → Pairs
+export_pairs gs us [] = []
+export_pairs gs us (e ∷ es) = implicit_pair gs us e.0 ++ export_pairs gs us es
+
+-- The pairs of the public names of each module Main uses.
+abbrev pub used_pairs : List Global → List UserModule → List UserModule → Pairs
+used_pairs gs us [] = []
+used_pairs gs us (m ∷ ms) = cond (has_index 0 (Space.users (UserModule.space m)))
+  (export_pairs gs us (Space.publics (UserModule.space m))) [] ++ used_pairs gs us ms
+
+-- What Main sees by name in process `p`: nothing while the program has made no module, as no value then
+-- holds a user module's name; else its own bindings' pairs, then those through its usings.
+abbrev pub main_pairs : Process → Pairs
+main_pairs p = cond (eqb (length (modules_of p)) 0) []
+  (own_pairs (modules_of p) (globals_of p) ++ used_pairs (globals_of p) (modules_of p) (modules_of p))
+
+-- ---- Rewriting a text
+
+-- Whether byte `c` belongs to a dotted name: a letter, a digit, `_`, `!`, `#`, `.`, or a byte of a
+-- multibyte character.
+abbrev pub word_byte : ℕ → Bool
+word_byte c = (leb 48 c && leb c 57) || (leb 65 c && leb c 90) || (leb 97 c && leb c 122) || eqb c 95 || eqb c 33
+  || eqb c 35 || eqb c 46 || leb 128 c
+
+-- A whole name `w` as Main sees it: the first pair's bare name for `w`, else `w`.
+abbrev pub subst : Pairs → List ℕ → List ℕ
+subst [] w = w
+subst (q ∷ qs) w = cond (same q.0 w) q.1 (subst qs w)
+
+-- A step of the rewrite over byte `c`, from what is written and the name being read.
+abbrev pub step : Pairs → List ℕ × List ℕ → ℕ → List ℕ × List ℕ
+step ps s c = cond (word_byte c) (s.0, s.1 ++ (c ∷ [])) (s.0 ++ subst ps s.1 ++ (c ∷ []), [])
+
+-- Text `xs` with each whole name a pair names written as Main sees it.
+abbrev pub rewrite : Pairs → List ℕ → List ℕ
+rewrite ps xs = (foldl (step ps) ([], []) xs).0 ++ subst ps (foldl (step ps) ([], []) xs).1
+
+-- ---- Rewriting a value
+
+-- A value as Main sees it: each type's and instance's text rewritten, inside tuples and fields.
+abbrev mutual
+  pub seen : Pairs → Value → Value
+  seen ps (tuple xs) = tuple (seens ps xs)
+  seen ps (typ t n) = typ t (rewrite ps n)
+  seen ps (instance d n t) = instance d (rewrite ps n) (seen ps t)
+  seen ps (ref d c n) = ref d c (rewrite ps n)
+  seen ps other = other
+  pub seens : Pairs → Values → Values
+  seens ps vnil = vnil
+  seens ps (vcons x xs) = vcons (seen ps x) (seens ps xs)
+
+-- ---- Rewriting an exception
+
+-- Candidate lines, each signature's text rewritten.
+abbrev pub seen_cands : Pairs → List (List ℕ × ℕ) → List (List ℕ × ℕ)
+seen_cands ps [] = []
+seen_cands ps (c ∷ cs) = (rewrite ps c.0, c.1) ∷ seen_cands ps cs
+
+-- An exception as Main sees it when its report is written (#2844): its values and type texts rewritten, as
+-- rc1's `showerror` writes each type (`MethodError: no method matching g(::S)`). A function's name, a
+-- message and a field's name stay as they are.
+abbrev pub seen_exc : Pairs → Exception → Exception
+seen_exc ps (inexact_error f v) = inexact_error f (seen ps v)
+seen_exc ps (method_error n vs) = method_error n (map (seen ps) vs)
+seen_exc ps (type_error v) = type_error (seen ps v)
+seen_exc ps (bounds_error v ks) = bounds_error (seen ps v) (map (seen ps) ks)
+seen_exc ps (method_ambiguity n vs cs t) = method_ambiguity n (map (seen ps) vs) (seen_cands ps cs) (rewrite ps t)
+seen_exc ps (method_candidates n vs cs b) = method_candidates n (map (seen ps) vs) (seen_cands ps cs) b
+seen_exc ps (type_error_in f c t v) = type_error_in f c (rewrite ps t) (seen ps v)
+seen_exc ps (field_error t x fs) = field_error (rewrite ps t) x fs
+seen_exc ps (domain_error v m) = domain_error (seen ps v) m
+seen_exc ps (string_index_error v k) = string_index_error (seen ps v) k
+seen_exc ps (inexact_to f t v) = inexact_to f (rewrite ps t) (seen ps v)
+seen_exc ps (construct_error t vs) = construct_error (rewrite ps t) (map (seen ps) vs)
+seen_exc ps (method_instance t vs cs i h) = method_instance (rewrite ps t) (map (seen ps) vs) (seen_cands ps cs) (rewrite ps i) h
+seen_exc ps (thrown_value v) = thrown_value (seen ps v)
+seen_exc ps other = other
+
+-- An uncaught exception as Main sees it: itself when Main sees nothing by name.
+abbrev pub report_view : Pairs → Exception → Exception
+report_view [] e = e
+report_view (q ∷ qs) e = seen_exc (q ∷ qs) e

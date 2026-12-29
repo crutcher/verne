@@ -6,6 +6,7 @@ use core::marker::Model;
 use crate::builtins;
 use crate::ops;
 use crate::process::{self, Cell, Defs, Process};
+use crate::store;
 use dispatch::new_cache;
 use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
 use base::float64::{feq, to_float, to_int};
@@ -830,7 +831,7 @@ pub fn store_typed(n: &[u8], v: &Value, p: &mut Process) -> Outcome
     ensures { result ≡ (rf.store_typed n.now v.now p.old).0 }
     ensures { p.new ≡ (rf.store_typed n.now v.now p.old).1 }
 {
-    let k = process::find(&p.globals, n);
+    let k = process::find(store::globals_of(p), n);
     match process::type_held(&k) {
         Some(h) => typed_set(n, h, v, p),
         None => Outcome::Thrown(process::assign_error(n, &k)),
@@ -861,8 +862,8 @@ pub fn declare_global_t(n: &[u8], t: &Value, p: &mut Process) -> Outcome
 {
     match t {
         Value::Type(TyRef::TyA(h), _) => {
-            let k = process::find(&p.globals, n);
-            let c = process::type_case(has_type(&p.defs, *h, process::type_held(&k)), is_any(&p.defs.store, *h), &k);
+            let k = process::find(store::globals_of(p), n);
+            let c = process::type_case(has_type(store::defs_of(p), *h, process::type_held(&k)), is_any(&store::defs_of(p).store, *h), &k);
             if c == 0 {
                 process::set_kind(&mut p.globals, n, process::BindingKind::Typed(*h, None));
                 Outcome::Ok(Value::Nothing)
@@ -1129,6 +1130,59 @@ fn by_field_name(vs: &[Value]) -> bool
     }
 }
 
+/// The message of an `ErrorException` or `ArgumentError`, its one field (`rf.message_of`, #2732): a `String`'s
+/// text; none for anything else.
+fn message_of(fs: &[Value]) -> Option<Vec<u8>>
+    ensures { result ≡ rf.message_of fs.now }
+{
+    if fs.len() == 1 {
+        if let Value::Str(m) = &fs[0] {
+            return Some(m.as_ref().clone());
+        }
+    }
+    None
+}
+
+/// What `throw` throws for an instance of Base's own `ErrorException` or `ArgumentError` (`rf.base_exception`,
+/// #2732): base's own exception, which `error(m)` also throws; a message that isn't a `String` is refused
+/// (R2002). None for any other value, a program's own type of the same name too.
+fn base_exception(ds: &Defs, v: &Value) -> Option<Outcome>
+    ensures { result ≡ rf.base_exception ds.now v.now }
+{
+    match v {
+        Value::Instance(d, n, t) => {
+            let ours = process::bases_decl(ds, *d as usize);
+            if ours & same(n, b"ErrorException") {
+                return Some(match message_of(fields_in(t)) {
+                    Some(m) => Outcome::Thrown(Exception::ErrorException(m)),
+                    None => Outcome::Thrown(Exception::Refused(2002)),
+                });
+            }
+            if ours & same(n, b"ArgumentError") {
+                return Some(match message_of(fields_in(t)) {
+                    Some(m) => Outcome::Thrown(Exception::ArgumentError(m)),
+                    None => Outcome::Thrown(Exception::Refused(2002)),
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// `throw(v)` in a process (`rf.throw_p`, #2732): Base's own exception for an instance of one of Base's
+/// exception types, else Core's builtin on the value alone.
+fn throw_p(vs: &[Value], ds: &Defs) -> Outcome
+    ensures { result ≡ rf.throw_p vs.now ds.now }
+{
+    if vs.len() == 1 {
+        if let Some(o) = base_exception(ds, &vs[0]) {
+            return o;
+        }
+    }
+    builtins::throw_of(vs)
+}
+
 /// `getfield(v, :x)` (`rf.getfield_p`, #2731): a field by its name, as `getprop` finds it; any other call is
 /// Core's on the values alone.
 fn getfield_p(n: &[u8], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
@@ -1167,6 +1221,9 @@ pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) ->
             return setprop(&vs[0], &vs[1], &vs[2], ds, h);
         }
         return Outcome::Thrown(Exception::Unsupported);
+    }
+    if ops::is_throw(o) {
+        return throw_p(vs, ds);
     }
     call_defs(n, vs, ds)
 }
@@ -1295,12 +1352,12 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
         // A call on a module (#2352), on Main's bindings and the user modules (#2353).
         if crate::modules::is_module_call(builtins::op_of(n), vs) {
             // A typed global, stored through the definitions (`rf.typed_store_p`).
-            if let Some(a) = crate::modules::typed_target(builtins::op_of(n), vs, &p.globals) {
+            if let Some(a) = crate::modules::typed_target(builtins::op_of(n), vs, store::globals_of(p)) {
                 return typed_store_p(a, p);
             }
-            let r = crate::modules::module_call(builtins::op_of(n), vs, &p.globals, &p.modules, &p.base_globals);
+            let r = crate::modules::module_call(builtins::op_of(n), vs, store::globals_of(p), store::modules_of(p), store::base_globals_of(p));
             // The global it assigns, if any, in Main or a user module (`pr.module_assign`, #2353).
-            if let Some((k, x, v)) = crate::modules::module_store(builtins::op_of(n), vs, &p.globals, &p.modules) {
+            if let Some((k, x, v)) = crate::modules::module_store(builtins::op_of(n), vs, store::globals_of(p), store::modules_of(p)) {
                 process::module_assign(p, k, &x, v);
             }
             return r;
@@ -1309,18 +1366,28 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
     }
     let o = builtins::op_of(n);
     if ops::is_println(o) | ops::is_print(o) {
-        return match print_args(&p.defs.decls, &p.heap, vs) {
-            Some(ws) => {
-                let mut out: Vec<u8> = Vec::new();
-                let r = crate::named_tuples::call(&p.defs.store, &p.defs.decls, n, &ws, &mut out);
-                process::printed(p, out);
-                r
-            }
+        return match print_args(&store::defs_of(p).decls, store::heap_of(p), vs) {
+            Some(ws) => run_viewed(n, &ws, p),
             None => Outcome::Thrown(Exception::Unsupported),
         };
     }
+    run_viewed(n, vs, p)
+}
+
+/// The builtin named `n`, no process operation, on its arguments `ws` as Main sees them
+/// (`rf.print_view`, #2844), in process `p`, with what it prints written.
+fn run_viewed(n: &[u8], ws: &[Value], p: &mut Process) -> Outcome
+    ensures { result ≡ (rf.run_viewed n.now ws.now p.old).0 }
+    ensures process { p.new ≡ (rf.run_viewed n.now ws.now p.old).1 }
+{
+    let ps = crate::seen::main_pairs(p);
     let mut out: Vec<u8> = Vec::new();
-    let r = crate::named_tuples::call(&p.defs.store, &p.defs.decls, n, vs, &mut out);
+    let r = if (ps.len() > 0) & crate::named_tuples::printing(builtins::op_of(n), ws) {
+        let ys = crate::seen::seen_l(&ps, ws);
+        crate::named_tuples::call(&store::defs_of(p).store, &store::defs_of(p).decls, n, &ys, &mut out)
+    } else {
+        crate::named_tuples::call(&store::defs_of(p).store, &store::defs_of(p).decls, n, ws, &mut out)
+    };
     process::printed(p, out);
     r
 }

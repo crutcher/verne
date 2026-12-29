@@ -127,8 +127,8 @@ fn exit_ctx(mark: usize) -> crate::linearize::Ctx {
     tries.push((true, ir::linear::LOperand::Temp(3)));
     tries.push((false, ir::linear::LOperand::Temp(2)));
     tries.push((true, ir::linear::LOperand::Temp(1)));
-    let mut loops: Vec<(usize, usize)> = Vec::new();
-    loops.push((7, 8));
+    let mut loops: Vec<(usize, usize, usize)> = Vec::new();
+    loops.push((7, 8, 1));
     crate::linearize::Ctx {
         slots: 0,
         loops,
@@ -162,10 +162,11 @@ fn exits_leave_try_blocks() -> u8
         total_if { ⊤ }
     {
         let mut b = exit_build();
-        let _ = crate::linearize::jump_node(false, &exit_ctx(1), &mut b);
-        expect_that_pure!(log, exits_text(&b), eq(b"pop %3; leave %5 %2; goto #8; ".to_vec()));
+        let _ = crate::linearize::jump_node(1, false, &exit_ctx(1), Vec::new(), &mut b);
+        // The loop's result slot set to `nothing` first (`?`, #962).
+        expect_that_pure!(log, exits_text(&b), eq(b"?; pop %3; leave %5 %2; goto #8; ".to_vec()));
         let mut b = exit_build();
-        let _ = crate::linearize::jump_node(true, &exit_ctx(4), &mut b);
+        let _ = crate::linearize::jump_node(1, true, &exit_ctx(4), Vec::new(), &mut b);
         expect_that_pure!(log, exits_text(&b), eq(b"goto #7; ".to_vec()));
         let mut b = exit_build();
         crate::linearize::exit_all(&exit_ctx(0), &mut b);
@@ -415,6 +416,9 @@ fn lowers_keyword_calls() -> u8
         runs_as(log, b"print(1; x = 2)", no_kw(), b"");
         runs_as(log, b"print((x = 1))", no_kw(), b"");
         runs_as(log, b"y = 3; print(; y)", no_kw(), b"");
+        // A property after the `;` is a keyword named for the property (#2046), read before the call.
+        runs_as(log, b"t = (c = 1,); print(1; t.c)", no_kw(), b"");
+        runs_as(log, b"print(1; q.c)", Run::threw(Exception::UndefVarError(b"q".to_vec(), VarScope::Main)), b"");
         runs_as(log, b"+(1, 2; x = 3)", Run::threw(Exception::MethodError(b"+".to_vec(), Vec::new())), b"");
         // Julia's order: arguments that aren't names or literals first, in order; then the keyword values,
         // inline then after the `;`; then the names and literals among the positional ones.
@@ -656,10 +660,16 @@ fn lowers_paths_through_locals() -> u8
 /// builtin of eval's table with no function value, however eval numbers them. Names that aren't: an
 /// intrinsic eval doesn't run, a builtin with a function value (`indexed_iterate` too, #2065), and the types
 /// (no function value either).
-const INTRINSIC_NAMES: [&[u8]; 22] = [
+const INTRINSIC_NAMES: [&[u8]; 53] = [
     b"add_float", b"sub_float", b"mul_float", b"div_float", b"neg_float", b"abs_float", b"copysign_float",
     b"sqrt_llvm", b"ceil_llvm", b"floor_llvm", b"trunc_llvm", b"rint_llvm", b"fma_float", b"muladd_float",
     b"fptosi", b"sitofp", b"bitcast", b"have_fma", b"eq_float", b"ne_float", b"lt_float", b"le_float",
+    // The integer intrinsics (#2733).
+    b"add_int", b"sub_int", b"mul_int", b"and_int", b"or_int", b"xor_int", b"sdiv_int", b"udiv_int",
+    b"srem_int", b"urem_int", b"eq_int", b"ne_int", b"slt_int", b"ult_int", b"sle_int", b"ule_int",
+    b"neg_int", b"not_int", b"shl_int", b"lshr_int", b"ashr_int", b"checked_sadd_int", b"checked_uadd_int",
+    b"checked_ssub_int", b"checked_usub_int", b"checked_smul_int", b"checked_umul_int", b"checked_sdiv_int",
+    b"checked_udiv_int", b"checked_srem_int", b"checked_urem_int",
 ];
 
 #[test]
@@ -678,7 +688,7 @@ fn intrinsic_names_are_evals() -> u8
                 log.note(b"name", &quoted(n));
             }
         }
-        let others: [&[u8]; 6] = [b"add_int", b"+", b"sqrt", b"Float64", b"indexed_iterate", b"Intrinsics"];
+        let others: [&[u8]; 6] = [b"pointerref", b"+", b"sqrt", b"Float64", b"indexed_iterate", b"Intrinsics"];
         for n in others {
             if !expect_that_pure!(log, crate::is_intrinsic(n), eq(false)) {
                 log.note(b"name", &quoted(n));
@@ -718,12 +728,26 @@ fn only_assigned_globals_are_known() -> u8
         globals.push(Global { name: b"a".to_vec(), kind: BindingKind::Assigned(Value::Int(1)) });
         globals.push(Global { name: b"d".to_vec(), kind: BindingKind::Declared });
         globals.push(Global { name: b"c".to_vec(), kind: BindingKind::Constant(Value::Int(1)) });
-        globals.push(Global { name: b"p".to_vec(), kind: BindingKind::Imported });
+        globals.push(Global { name: b"p".to_vec(), kind: BindingKind::Imported(1, b"p".to_vec(), true) });
         globals.push(Global { name: b"b".to_vec(), kind: BindingKind::Assigned(Value::Nothing) });
         let mut want: Vec<Vec<u8>> = Vec::new();
         want.push(b"a".to_vec());
         want.push(b"b".to_vec());
         expect_that_pure!(log, crate::run::names(&globals), eq(want));
+        // The view filters by kind before comparing names, even if a name
+        // occurs twice. A typed declaration without a value already counts.
+        globals.push(Global { name: b"t".to_vec(), kind: BindingKind::Declared });
+        globals.push(Global { name: b"t".to_vec(), kind: BindingKind::Typed(1, None) });
+        let src = b"for i in 1:2\n a = 0\n d = 0\n c = 0\n p = 0\n t = 0\n z = 0\nend";
+        let view = crate::scopes::Known::Globals(&globals);
+        let (_, st) = crate::scopes::resolve_in(&view, crate::desugar_first(src));
+        let mut warned = Vec::new();
+        for (name, _) in st.warns {
+            warned.push(name);
+        }
+        expect_that_pure!(log, warned, eq(vec![b"a".to_vec(), b"t".to_vec()]));
+        let (_, hard) = crate::scopes::resolve_in(&view, crate::desugar_first(b"function f()\n a = 0\n t = 0\nend"));
+        expect_that_pure!(log, hard.warns.len(), eq(0));
         Ok(())
     }).finish()
 }
@@ -1657,6 +1681,45 @@ fn lowers_static_parameters() -> u8
     }).finish()
 }
 
+/// Whether every code a program lowers to is well formed, the methods' bodies too.
+fn codes_well_formed(src: &[u8]) -> bool {
+    let Some(codes) = lower_first_all(src) else { return false };
+    let mut ok = true;
+    for ci in &codes {
+        ok = ok & well_formed(ci);
+    }
+    ok
+}
+
+/// `try`/`catch` lowers as `linear_ir.jl:571` lowers one for its value (#2091): `enter` the handler, the
+/// body, its value into the merge slot, `leave`; the catch block, which assigns `e` from `the_exception`
+/// and ends in `pop_exception`; with an `else`, `leave` before it, and its value into the slot. As rc1's
+/// IR for the same programs (`tools/shell/lower_probe.sh`), but for the numbers, the catch variable's `newvar`,
+/// and the merge slot that rc1 leaves out in tail position.
+#[test]
+#[partial]
+fn lowers_try_catch() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, quoted(&codes_text(b"try sin(1) catch; 2 end")), eq(quoted(
+            b"\n1 enter #7\n2 Main.sin\n3 %2(Int64(0x1))\n4 _1 = %3\n5 leave %1\n6 goto #9\n7 _1 = Int64(0x2)\n8 pop_exception %1\n9 _1\n10 return %9\n")));
+        expect_that_pure!(log, quoted(&codes_text(b"try sin(1) catch e; cos(e) else 3 end")), eq(quoted(
+            b"\n1 enter #7\n2 Main.sin\n3 %2(Int64(0x1))\n4 leave %1\n5 _2 = Int64(0x3)\n6 goto #15\n7 newvar _1\n8 the_exception\n9 _1 = %8\n10 Main.cos\n11 _1\n12 %10(%11)\n13 _2 = %12\n14 pop_exception %1\n15 _2\n16 return %15\n")));
+        // `break` leaves the body's handler; `return` in the catch block pops to it.
+        expect_that_pure!(log, quoted(&codes_text(b"while true; try; break; catch e; return e; end; end")), eq(quoted(
+            b"\n1 _2 = nothing\n2 goto #20 if not true\n3 enter #10\n4 _2 = nothing\n5 leave %3\n6 goto #20\n7 _3 = nothing\n8 leave %3\n9 goto #18\n10 newvar _1\n11 the_exception\n12 _1 = %11\n13 _1\n14 pop_exception %3\n15 return %13\n16 _3 = nothing\n17 pop_exception %3\n18 _3\n19 goto #1\n20 _2\n21 return %20\n")));
+        // ir's checker accepts the code: each `leave` and `pop_exception` names an `enter` that dominates it.
+        expect_that_pure!(log, codes_well_formed(b"x = try sin(1) catch e; cos(e) else 3 end"), eq(true));
+        expect_that_pure!(log, codes_well_formed(b"try; try; sin(1); catch; cos(2); end; catch e; try; e; catch; 3; end; end"), eq(true));
+        expect_that_pure!(log, codes_well_formed(b"function f(x); while x > 0; try; x = x - 1; x == 2 && continue; catch; break; end; end; try; return x; catch; return 0; end; end"), eq(true));
+        Ok(())
+    }).finish()
+}
+
 /// The static parameters a resolved tree reads, in tree order, through `where`s and methods' bodies (#1519);
 /// 0 for a refusal (`Bad`).
 fn statics_read(r: &crate::scopes::Res) -> Vec<usize> {
@@ -2091,8 +2154,8 @@ fn runs_definitions() -> u8
 
 /// Docstrings (#2076): the documented definition runs and gives its value, the text dropped; a name, a
 /// signature or a tuple of them documents nothing and gives `nothing`, evaluating none of it. An
-/// interpolated docstring's parts run in order after the definition (#2133). An interpolated docstring on a
-/// module, and an expression Julia can't document, stay refused.
+/// interpolated docstring's parts run in order after the definition (#2133); on a module, in the module
+/// after its body (#2828). An expression Julia can't document stays refused.
 #[test]
 #[partial]
 fn runs_docstrings() -> u8
@@ -2138,16 +2201,16 @@ fn runs_docstrings() -> u8
         // A part that throws: the definition is made first, and the later parts don't run.
         expect_that_pure!(log, run_defs(b"\"$(print(k(1)))$(1 \xc3\xb7 0)$(print(2))\"\nk(x) = 9\n"),
             eq(Some((Run::threw(Exception::DivideError), b"9".to_vec()))));
-        // Not yet: an interpolated docstring on a module; and what Julia can't document (a literal, a call
-        // with a literal argument).
-        expect_that_pure!(log, run_defs(b"\"a$(1)b\"\nmodule M end\n"), eq(refused()));
+        // On a module, the parts run in it after its body (#2828).
+        expect_that_pure!(log, run_defs(b"\"a$(print(x))b\"\nmodule M\nx = 2\nprint(1)\nend\n"), eq(out(Value::Nothing, b"12")));
+        // Not yet: what Julia can't document (a literal, a call with a literal argument).
         expect_that_pure!(log, run_defs(b"\"doc\"\n1\n"), eq(refused()));
         expect_that_pure!(log, run_defs(b"\"doc\"\nf(1)\n"), eq(refused()));
         Ok(())
     }).finish()
 }
 
-/// Jumps that lowering doesn't model yet (#962): a labelled `break` or `continue`, or one with a value, and
+/// Jumps that lowering doesn't model yet (#962): a named `break` or `continue` (1.14's lowering error), and
 /// a jump in a `while`'s condition or a `for`'s iterator (which belongs to that loop in Julia), are refused
 /// rather than run as plain jumps of the enclosing loop. Plain jumps in a body still run.
 #[test]
@@ -2160,10 +2223,6 @@ fn refuses_unmodelled_jumps() -> u8
         total_if { ⊤ }
     {
         let refused = |s: &[u8]| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::threw(Exception::Unsupported), s.to_vec())) };
-        // rc1 prints 42; the value isn't modelled.
-        expect_that_pure!(log, run_defs(b"r = while true\n  break _ 42\nend\nprintln(r)\n"), eq(refused(b"")));
-        expect_that_pure!(log, run_defs(b"for i in 1:2\n  break _\nend\n"), eq(refused(b"")));
-        expect_that_pure!(log, run_defs(b"for i in 1:2\n  continue _\nend\n"), eq(refused(b"")));
         // A named jump is rc1's lowering error (no `@label blk` encloses it), not a run: `scopes`' `BadLabel`,
         // which `resolves_definitions` checks by kind.
         expect_that_pure!(log, run_defs(b"print(1)\nwhile true\n  break blk 42\nend\n"), eq(None));
@@ -2175,6 +2234,30 @@ fn refuses_unmodelled_jumps() -> u8
         // Plain jumps in a body still run.
         expect_that_pure!(log, run_defs(b"for i in 1:3\n  i == 2 && continue\n  print(i)\n  i == 3 && break\nend\n"),
             eq(Some((Run::returned(Value::Nothing), b"13".to_vec()))));
+        Ok(())
+    }).finish()
+}
+
+/// `break _ v` (#962): the innermost loop leaves with `v`, which is the loop's value; `break _` and
+/// `continue _` are its plain jumps, and a loop left otherwise is `nothing`. In a `for` of several specs, a
+/// later spec's `break` leaves them all. As rc1 prints.
+#[test]
+#[partial]
+fn runs_break_values() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let printed = |s: &[u8]| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Nothing), s.to_vec())) };
+        expect_that_pure!(log, run_defs(b"r = while true\n  break _ 42\nend\nprintln(r)\n"), eq(printed(b"42\n")));
+        expect_that_pure!(log, run_defs(b"r = for i in 1:5\n  i > 2 && break _ i * 10\nend\nprintln(r)\n"), eq(printed(b"30\n")));
+        expect_that_pure!(log, run_defs(b"r = for i in 1:3, j in 1:3\n  j == 2 && break _ i + j\nend\nprintln(r)\n"), eq(printed(b"3\n")));
+        expect_that_pure!(log, run_defs(b"r = for i in 1:3\n  i == 1 && continue _\n  print(i)\n  i == 2 && break _\nend\nprintln(r)\n"), eq(printed(b"2nothing\n")));
+        expect_that_pure!(log, run_defs(b"r = while true\n  break _ (while true\n    break _ 7\n  end) + 1\nend\nprintln(r)\n"), eq(printed(b"8\n")));
+        // The value's own `break` leaves the loop with its value instead.
+        expect_that_pure!(log, run_defs(b"r = while true\n  break _ (break _ 5) + 1\nend\nprintln(r)\n"), eq(printed(b"5\n")));
         Ok(())
     }).finish()
 }
@@ -2688,6 +2771,45 @@ fn after_base(b: &[u8], src: &[u8]) -> Option<(Option<Run>, Vec<u8>)> {
     let (_, p) = crate::base_source::run_base(1000000, parse_top(b)?);
     let (pe, q, _) = crate::run::run_program_from_by(eval::eval_ir::Root::Recursion, 1000000, parse_top(src)?, p);
     Some((ended_run(pe), stdout(&q)))
+}
+
+/// How the small prelude (`prelude_text::PRELUDE`) ends when it runs as Base's, with the `cli` profile's
+/// fuel, as `base_source::base_process` runs it: `ran to its end`, or what stopped it (#2832).
+fn prelude_ending() -> Vec<u8> {
+    let top = match parse_top(&crate::prelude_text::PRELUDE) {
+        Some(t) => t,
+        None => return b"doesn't parse".to_vec(),
+    };
+    let (ended, _) = crate::base_source::run_base(semantics::profile::cli().limits.fuel, top);
+    let mut why = Text::new();
+    match ended {
+        crate::run::Ended::Ran(Outcome::Ok(_)) => why.push(b"ran to its end"),
+        crate::run::Ended::Ran(Outcome::Thrown(e)) => {
+            why.push(b"threw ");
+            e.show(&mut why);
+        }
+        crate::run::Ended::RanOut => why.push(b"ran out of fuel"),
+        crate::run::Ended::LoweringError(_) => why.push(b"a statement doesn't lower"),
+    }
+    why.bytes().to_vec()
+}
+
+/// The small prelude runs to its end (#2832): `base_process` keeps the process it leaves whatever the
+/// ending, so a block that Verne refuses or that throws would silently lose every block after it, and a
+/// program would then see fewer of Base's methods than rc1 has. This fails instead, naming what stopped it
+/// (`threw Refused(1232)`).
+#[test]
+#[partial]
+fn the_prelude_runs_to_its_end() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, quoted(&prelude_ending()), eq(quoted(b"ran to its end")));
+        Ok(())
+    }).finish()
 }
 
 /// Base's source (#2065, the small prelude): rc1's `first(itr)`, written as in `base/abstractarray.jl`,

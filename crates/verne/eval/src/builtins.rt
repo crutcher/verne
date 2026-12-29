@@ -6,12 +6,14 @@ use base::int64;
 use base::int_power;
 use base::ints;
 use base::print;
+use bigfloat::{BigFloat, Mode};
 use bigint::{BigInt, Division};
 use nat::Nat;
 use base::values::{self, same as identical, string, Exception, Outcome, TyRef, Value};
 use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
 use lexer::widths::{char_count, text_width};
+use crate::int_intrinsics;
 use crate::text;
 use crate::chars;
 use crate::classes;
@@ -201,8 +203,8 @@ pub fn core_type_of(x: &[u8]) -> Option<Value>
     }
 }
 
-/// The operation that `TypeVar`'s and `UnionAll`'s values run (`b.where_type_op`, #2585); `BigInt`'s (#1450);
-/// else `kind_op`'s.
+/// The operation that `TypeVar`'s and `UnionAll`'s values run (`b.where_type_op`, #2585); `BigInt`'s and
+/// `BigFloat`'s (#1450); else `kind_op`'s.
 fn where_type_op(h: u32) -> u64
     ensures { result ≡ b.where_type_op h }
 {
@@ -212,6 +214,8 @@ fn where_type_op(h: u32) -> u64
         ops::OP_UNIONALL
     } else if h == BIGINT {
         ops::OP_BIGINT
+    } else if h == BIGFLOAT {
+        ops::OP_BIGFLOAT
     } else {
         kind_op(h)
     }
@@ -697,6 +701,187 @@ fn big_equal(a: &Value, c: &Value) -> bool
     }
 }
 
+// ---- `BigFloat` (#1450, layer 5b): made by `big` of a float, printed, compared by `==` and `===`
+
+/// Whether a value is a `BigFloat` (`b.is_bigf`).
+fn is_bigf(v: &Value) -> bool
+    ensures { result ≡ b.is_bigf v.now }
+{
+    match v {
+        Value::BigFloat(_) => true,
+        _ => false,
+    }
+}
+
+/// A `BigFloat` result (`b.bigf_value`): refused (1457, #2716) past numtext's limits, where it wouldn't print.
+fn bigf_value(x: BigFloat) -> Outcome
+    ensures { result ≡ b.bigf_value x }
+{
+    if numtext::within_limits(&x) {
+        Outcome::Ok(Value::BigFloat(Box::new(x)))
+    } else {
+        Outcome::Thrown(Exception::Refused(1457))
+    }
+}
+
+/// `big(x)` of a `Float64` (`b.big_of_float`): exactly, at rc1's default 256 bits.
+fn big_of_float(y: f64) -> Outcome
+    ensures { result ≡ b.big_of_float y }
+{
+    bigf_value(BigFloat::from_f64(y, 256, Mode::Nearest))
+}
+
+/// `==` of a `BigFloat` and a value (`b.bigf_eq_with`): each side exact, by IEEE's `==`.
+fn bigf_eq_with(x: &BigFloat, v: &Value) -> bool
+    ensures { result ≡ b.bigf_eq_with x.now v.now }
+{
+    match v {
+        Value::BigFloat(y) => x.eq(y.as_ref()),
+        Value::Float(y) => x.eq(&BigFloat::from_f64(*y, 53, Mode::Nearest)),
+        other => match as_big(other) {
+            Some(n) => {
+                let w = n.magnitude().bit_length();
+                let bits = if w == 0 { 1 } else { w };
+                if bits < (1 << 62) {
+                    x.eq(&BigFloat::from_bigint(&n, bits as u64, Mode::Nearest))
+                } else {
+                    false
+                }
+            }
+            None => false,
+        },
+    }
+}
+
+/// `==` where one side is a `BigFloat` (`b.bigf_equal`).
+fn bigf_equal(a: &Value, c: &Value) -> bool
+    ensures { result ≡ b.bigf_equal a.now c.now }
+{
+    match a {
+        Value::BigFloat(x) => bigf_eq_with(x, c),
+        _ => match c {
+            Value::BigFloat(y) => bigf_eq_with(y, a),
+            _ => false,
+        },
+    }
+}
+
+/// Whether any of the values is a `BigFloat` itself (`b.bigf_in`).
+fn bigf_in(vs: &[Value]) -> bool
+    ensures { result ≡ b.bigf_in vs.now }
+{
+    for v in vs {
+        if is_bigf(v) {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- `BigFloat` arithmetic (#1450, layer 6): at rc1's default 256 bits, rounded to nearest
+
+/// An integer as `BigFloat(x)` makes it, rounded to 256 bits (`b.int_mp`).
+fn int_mp(n: &BigInt) -> BigFloat
+    ensures { result ≡ b.int_mp n.now }
+{
+    BigFloat::from_bigint(n, 256, Mode::Nearest)
+}
+
+/// A float as `BigFloat(x)` makes it, exactly (`b.float_mp`).
+fn float_mp(y: f64) -> BigFloat
+    ensures { result ≡ b.float_mp y }
+{
+    BigFloat::from_f64(y, 256, Mode::Nearest)
+}
+
+/// A number exactly, as mpfr.jl's mixed methods read it (`b.exact_mp`); none for what is no number.
+fn exact_mp(v: &Value) -> Option<BigFloat>
+    ensures { result ≡ b.exact_mp v.now }
+{
+    match v {
+        Value::BigFloat(x) => Some(x.as_ref().clone()),
+        Value::Float(y) => Some(BigFloat::from_f64(*y, 53, Mode::Nearest)),
+        other => match as_big(other) {
+            Some(n) => {
+                let w = n.magnitude().bit_length();
+                let bits = if w == 0 { 1 } else { w };
+                if bits < (1 << 62) {
+                    Some(BigFloat::from_bigint(&n, bits as u64, Mode::Nearest))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+    }
+}
+
+/// Whether an operation takes a `BigFloat` (`b.bigf_arith_op`): `+ - * /` and `< <= > >=`.
+fn bigf_arith_op(o: u64) -> bool
+    ensures { result ≡ b.bigf_arith_op o }
+{
+    ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o) | ops::is_divide(o) | ops::is_lt(o) | ops::is_le(o)
+        | ops::is_gt(o) | ops::is_ge(o)
+}
+
+/// An operation on two `BigFloat`s (`b.bigf_arith`): arithmetic at 256 bits, comparisons exactly.
+fn bigf_arith(o: u64, x: &BigFloat, y: &BigFloat) -> Outcome
+    ensures { result ≡ b.bigf_arith o x.now y.now }
+{
+    if ops::is_plus(o) {
+        bigf_value(x.add(y, 256, Mode::Nearest))
+    } else if ops::is_minus(o) {
+        bigf_value(x.sub(y, 256, Mode::Nearest))
+    } else if ops::is_times(o) {
+        bigf_value(x.mul(y, 256, Mode::Nearest))
+    } else if ops::is_divide(o) {
+        bigf_value(x.div(y, 256, Mode::Nearest))
+    } else if ops::is_lt(o) {
+        Outcome::Ok(Value::Bool(x.lt(y)))
+    } else if ops::is_le(o) {
+        Outcome::Ok(Value::Bool(x.le(y)))
+    } else if ops::is_gt(o) {
+        Outcome::Ok(Value::Bool(y.lt(x)))
+    } else if ops::is_ge(o) {
+        Outcome::Ok(Value::Bool(y.le(x)))
+    } else {
+        Outcome::Thrown(Exception::Refused(1456))
+    }
+}
+
+/// Two values, one a `BigFloat` (`b.bigfs`): the other exactly, but a `BigInt` divided by one is
+/// rounded to 256 bits first.
+fn bigfs(o: u64, a: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.bigfs o a.now c.now }
+{
+    let y = match exact_mp(c) {
+        Some(y) => y,
+        None => return Outcome::Thrown(Exception::Refused(1456)),
+    };
+    if let Value::BigInt(n) = a {
+        if ops::is_divide(o) {
+            return bigf_arith(o, &int_mp(n), &y);
+        }
+    }
+    match exact_mp(a) {
+        Some(x) => bigf_arith(o, &x, &y),
+        None => Outcome::Thrown(Exception::Refused(1456)),
+    }
+}
+
+/// One `BigFloat` (`b.bigf_unary`): `+x` itself, `-x` negated, anything else refused.
+fn bigf_unary(o: u64, x: &BigFloat) -> Outcome
+    ensures { result ≡ b.bigf_unary o x.now }
+{
+    if ops::is_plus(o) {
+        Outcome::Ok(Value::BigFloat(Box::new(x.clone())))
+    } else if ops::is_minus(o) {
+        Outcome::Ok(Value::BigFloat(Box::new(x.negate())))
+    } else {
+        Outcome::Thrown(Exception::Refused(1456))
+    }
+}
+
 // ---- `BigInt` arithmetic (#1450, layer 3): bigint's operations, called by their contracts
 
 /// A `BigInt` result (`b.big_value`).
@@ -789,7 +974,7 @@ fn big_ints(o: u64, name: &[u8], x: &BigInt, y: &BigInt) -> Outcome
     } else if ops::is_ge(o) {
         Outcome::Ok(Value::Bool(!x.less(y)))
     } else if ops::is_divide(o) {
-        Outcome::Thrown(Exception::Refused(1452))
+        bigf_arith(o, &int_mp(x), &int_mp(y))
     } else {
         method_error(name)
     }
@@ -824,7 +1009,7 @@ fn flip_cmp(o: u64) -> u64
 }
 
 /// A `BigInt` and a float, the float on the left if `swapped` (`b.big_float_op`): compared exactly, never
-/// true of a NaN; arithmetic refused until `BigFloat`.
+/// true of a NaN; `+ - * /` of both as `BigFloat`s; the divisions refused (layer 8).
 fn big_float_op(o: u64, x: &BigInt, y: f64, swapped: bool) -> Outcome
     ensures { result ≡ b.big_float_op o x.now y swapped }
 {
@@ -832,6 +1017,12 @@ fn big_float_op(o: u64, x: &BigInt, y: f64, swapped: bool) -> Outcome
         let e = if swapped { flip_cmp(o) } else { o };
         let s = x.cmp_f64(y);
         Outcome::Ok(Value::Bool(float64::feq(y, y) & big_float_cmp(e, s)))
+    } else if ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o) | ops::is_divide(o) {
+        if swapped {
+            bigf_arith(o, &float_mp(y), &int_mp(x))
+        } else {
+            bigf_arith(o, &int_mp(x), &float_mp(y))
+        }
     } else {
         Outcome::Thrown(Exception::Refused(1452))
     }
@@ -882,21 +1073,52 @@ fn big_unary(o: u64, name: &[u8], x: &BigInt) -> Outcome
     }
 }
 
-/// `big(x)` or `BigInt(x)` (`b.big_of`).
+/// `BigFloat(x)` (`b.bigfloat_of`): at rc1's default 256 bits, rounded to nearest.
+fn bigfloat_of(a: &Value) -> Outcome
+    ensures { result ≡ b.bigfloat_of a.now }
+{
+    match as_big(a) {
+        Some(x) => bigf_value(BigFloat::from_bigint(&x, 256, Mode::Nearest)),
+        None => match a {
+            Value::Float(y) => big_of_float(*y),
+            Value::BigFloat(x) => Outcome::Ok(Value::BigFloat(Box::new(x.as_ref().clone()))),
+            _ => Outcome::Thrown(Exception::Refused(1454)),
+        },
+    }
+}
+
+/// Whether operation `o` is `big`, `BigInt` or `BigFloat` (`b.big_ctor`).
+fn big_ctor(o: u64) -> bool
+    ensures { result ≡ b.big_ctor o }
+{
+    ops::is_big(o) | ops::is_bigint(o) | ops::is_bigfloat(o)
+}
+
+/// `big(x)`, `BigInt(x)` or `BigFloat(x)` (`b.big_of`).
 fn big_of(o: u64, a: &Value) -> Outcome
     ensures { result ≡ b.big_of o a.now }
 {
+    if ops::is_bigfloat(o) {
+        return bigfloat_of(a);
+    }
     match as_big(a) {
         Some(x) => big_value(x),
         None => match a {
             Value::Float(y) => {
                 if ops::is_big(o) {
-                    Outcome::Thrown(Exception::Refused(1452))
+                    big_of_float(*y)
                 } else {
                     match BigInt::from_f64(*y) {
                         Some(x) => big_value(x),
                         None => Outcome::Thrown(Exception::InexactError(b"BigInt".to_vec(), Value::Float(*y))),
                     }
+                }
+            }
+            Value::BigFloat(x) => {
+                if ops::is_big(o) {
+                    Outcome::Ok(Value::BigFloat(Box::new(x.as_ref().clone())))
+                } else {
+                    Outcome::Thrown(Exception::Refused(1456))
                 }
             }
             _ => Outcome::Thrown(Exception::Refused(1454)),
@@ -908,6 +1130,9 @@ fn big_of(o: u64, a: &Value) -> Outcome
 fn number_equal(a: &Value, c: &Value) -> bool
     ensures { result ≡ b.number_equal a.now c.now }
 {
+    if is_bigf(a) | is_bigf(c) {
+        return bigf_equal(a, c);
+    }
     if is_big(a) | is_big(c) {
         return big_equal(a, c);
     }
@@ -2488,6 +2713,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if ops::is_not_egal(o) {
         Outcome::Ok(Value::Bool(!identical(a, c)))
+    } else if is_bigf(a) | is_bigf(c) {
+        bigfs(o, a, c)
     } else if is_big(a) | is_big(c) {
         bigs(o, name, a, c)
     } else if (ops::is_plus(o) | ops::is_minus(o) | ops::is_times(o)) & (is_range(a) | is_range(c)) {
@@ -2632,11 +2859,14 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
     if ops::is_egal(o) {
         return egal_arity(true);
     }
-    if ops::is_big(o) | ops::is_bigint(o) {
+    if big_ctor(o) {
         return big_of(o, a);
     }
     if let Value::BigInt(x) = a {
         return big_unary(o, name, x);
+    }
+    if let Value::BigFloat(x) = a {
+        return bigf_unary(o, x);
     }
     if is_fixed(a) {
         return fixed_unary(o, name, a);
@@ -2760,6 +2990,19 @@ fn print_all(out: &mut Vec<u8>, vs: &[Value])
     }
 }
 
+/// The module's printed name, when a one-field instance named `n` whose field is `x` is a module's
+/// `Base.IncludeInto` (`b.into_or`, #2355).
+fn into_name(n: &[u8], x: &Value) -> Option<Vec<u8>>
+    ensures { result ≡ b.into_name n.now x.now }
+{
+    match x {
+        Value::Module(_, m) => {
+            if same(n, b"Base.IncludeInto") { Some(m.as_ref().clone()) } else { None }
+        }
+        _ => None,
+    }
+}
+
 /// What `print` writes of a value (`b.print_value`): a tuple as `()`, `(1,)` or `(1, 2.0)`; a function as
 /// its name; a type as Julia shows it (`Int64`).
 pub fn print_value(out: &mut Vec<u8>, v: &Value)
@@ -2786,6 +3029,10 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
                 if xs.len() == 1 {
                     if is_intrinsic_decl(*d) {
                         print_value(out, &xs[0]);
+                    } else if let Some(m) = into_name(n, &xs[0]) {
+                        // A module's `include` (#2355): `Main.include`, as rc1's `show` writes it.
+                        out.extend_from_slice(&m);
+                        out.extend_from_slice(b".include");
                     } else {
                         out.extend_from_slice(n);
                         out.push(40);
@@ -2841,6 +3088,8 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::Module(_, n) => out.extend_from_slice(n),
         // A `BigInt` (#1450): its value in decimal.
         Value::BigInt(x) => print::print_bigint(out, x.as_ref()),
+        // A `BigFloat` (#1450): Julia's `string(x)`, numtext's.
+        Value::BigFloat(x) => print::print_bigfloat(out, x.as_ref()),
     }
 }
 
@@ -4089,6 +4338,9 @@ fn call_plain(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if k == 1454 {
         return Outcome::Thrown(Exception::Refused(1454));
     }
+    if k == 1456 {
+        return Outcome::Thrown(Exception::Refused(1456));
+    }
     let r = if no_scalar(o, vs) { method_error(name) } else { call_inner(name, vs, out) };
     match r {
         Outcome::Ok(v) => Outcome::Ok(v),
@@ -4145,6 +4397,7 @@ fn kind_of(v: &Value) -> u64
         Value::Type(_, _) => 3,
         Value::Symbol(_) => 4,
         Value::BigInt(_) => 6,
+        Value::BigFloat(_) => 7,
         other => {
             if is_fixed(other) {
                 5
@@ -4247,6 +4500,7 @@ fn big_hold(v: &Value) -> u64
 {
     match v {
         Value::BigInt(_) => 1,
+        Value::BigFloat(_) => 1,
         Value::Tuple(xs) => holds_in(xs),
         Value::Instance(_, _, t) => {
             if big_hold(t) == 0 {
@@ -4286,6 +4540,7 @@ fn nested_hold(v: &Value) -> bool
 {
     match v {
         Value::BigInt(_) => false,
+        Value::BigFloat(_) => false,
         other => 0 < big_hold(other),
     }
 }
@@ -4308,12 +4563,16 @@ fn nested_in(vs: &[Value]) -> bool
 fn big_refusal(o: u64, vs: &[Value]) -> u64
     ensures { result ≡ b.big_refusal o vs.now }
 {
-    if ops::is_big(o) | ops::is_bigint(o) {
+    if big_ctor(o) {
         return if vs.len() == 1 { 0 } else { 1454 };
     }
     let reads = ops::is_eq(o) | ops::is_ne(o) | ops::is_egal(o) | ops::is_not_egal(o) | ops::is_println(o) | ops::is_print(o) | ops::is_tuple(o) | ops::is_getfield(o) | ops::is_typeof(o)
         | ops::is_isa(o) | ops::is_string(o) | ops::is_repr(o) | ops::is_throw(o);
     if reads {
+        // `getfield` of a `BigFloat` reads its MPFR fields, which Verne doesn't have (#1450).
+        if ops::is_getfield(o) & (kind0(vs) == 7) {
+            return 1456;
+        }
         return 0;
     }
     let moves = ops::is_length(o) | ops::is_getindex(o) | ops::is_indexed_iterate(o) | ((ops::OP_FIRST <= o) & (o <= ops::OP_FIRSTINDEX));
@@ -4321,9 +4580,18 @@ fn big_refusal(o: u64, vs: &[Value]) -> u64
         if (kind0(vs) == 6) | (kind1(vs) == 6) | (kind2(vs) == 6) {
             return 1450;
         }
+        if (kind0(vs) == 7) | (kind1(vs) == 7) | (kind2(vs) == 7) {
+            return 1456;
+        }
         return 0;
     }
     if 0 < holds_in(vs) {
+        if bigf_in(vs) {
+            if bigf_arith_op(o) & !nested_in(vs) {
+                return 0;
+            }
+            return 1456;
+        }
         if big_arith(o) & !nested_in(vs) {
             return 0;
         }
@@ -4509,29 +4777,15 @@ fn sole_tuple(vs: &[Value]) -> bool
     }
 }
 
-/// Whether a value is an instance of a type named as one of Core's exception types the prelude declares
-/// (`b.core_exception`, #2732).
-fn core_exception(v: &Value) -> bool
-    ensures { result ≡ b.core_exception v.now }
-{
-    match v {
-        Value::Instance(_, n, _) => same(n, b"ErrorException") | same(n, b"ArgumentError"),
-        _ => false,
-    }
-}
-
 /// `throw(v)`, Core's builtin (`b.throw_of`, #2732): `v` thrown as it is; another number of arguments is rc1's
 /// `ArgumentError`. A value holding a mutable instance is refused (R1015): its report's `show` would need the
-/// heap. One of Core's exception types is refused (R1016) until its report is its own `showerror`.
-fn throw_of(vs: &[Value]) -> Outcome
+/// heap. In a process, Base's own exception types are base's exceptions (`reflect::throw_p`).
+pub(crate) fn throw_of(vs: &[Value]) -> Outcome
     ensures { result ≡ b.throw_of vs.now }
 {
     if vs.len() == 1 {
         if has_ref(&vs[0]) {
             return Outcome::Thrown(Exception::Refused(1015));
-        }
-        if core_exception(&vs[0]) {
-            return Outcome::Thrown(Exception::Refused(1016));
         }
         return Outcome::Thrown(Exception::Thrown(Box::new(vs[0].clone())));
     }
@@ -5102,7 +5356,7 @@ fn literal_pow_of(name: &[u8], vs: &[Value]) -> Outcome
 fn intrinsic_arity(o: u64) -> u64
     ensures { result ≡ b.intrinsic_arity o }
 {
-    if (o == 4) | (o == 5) | ((7 <= o) & (o <= 11)) | (o == 17) {
+    if (o == 4) | (o == 5) | ((7 <= o) & (o <= 11)) | (o == 17) | (o == 38) | (o == 39) {
         1
     } else if (o == 12) | (o == 13) {
         3
@@ -5316,6 +5570,9 @@ fn intrinsic(o: u64, vs: &[Value]) -> Outcome
     let n = vs.len() as u64;
     if n != intrinsic_arity(o) {
         return Outcome::Thrown(Exception::Unsupported);
+    }
+    if o >= 22 {
+        return int_intrinsics::call(o - 22, vs);
     }
     if n == 1 {
         return intrinsic_one(o, &vs[0]);

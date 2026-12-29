@@ -7,15 +7,21 @@
 //! the machine pauses after each event, and the recursion hands each step's on as the step ends. `step`
 //! is `step_to` through the collecting binding, `Vec<Effect>`.
 
-use crate::paths::{resolve, shown};
+use crate::paths::{normal, resolve, shown};
 use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, starting_at, stderr_report, Ending, Prepared, Root};
 use base::values::{string, str_bytes, Exception, Outcome, Value};
 use core::marker::Model;
 use eval::foreign::{outcome_of, Foreign, Refusal, Reply, Request};
 use eval::process::{Event, Observer, Process, Stream};
 use lexer::scan::same;
-use lower::run::{advance_to, begin_program_loading, child, resume_at, Going, Running};
-use syntax::tree::Node;
+use platform::Reference;
+use lower::run::{advance_with, begin_program_loading, child, resume_at, Going, Running};
+use syntax::tree::{Head, Node};
+use syntax::parser::same_head;
+use lexer::token::Kind;
+use ast::{Expr, Lit, Span};
+use nat::Nat;
+use syntax::literal::IntLiteral;
 use utf8::valid_text;
 
 ghost { use Rattle.cli.specs.Session as ss };
@@ -284,7 +290,7 @@ pub fn file_reply(full: &[u8], read: Option<Vec<u8>>, errno: u32) -> Reply {
 fn ended<F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, ending: Ending, q: Process, k: u64, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
     ensures {
         out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.ended (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) file (reverse outer) ending q k
+          ≡ out.old ++ ss.ended F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) file (reverse outer) ending q k
     }
 {
     let mut outer = outer;
@@ -309,12 +315,109 @@ fn ended<F: Foreign>(root: Root, budget: u64, file: File, outer: Vec<Waiting>, e
     }
 }
 
+/// The line of span `sp`'s first byte in a file's text `src`, as an `Int` literal there (`ss.line_lit`).
+fn line_lit(src: &[u8], sp: &Span) -> Expr
+    ensures { result ≡ ss.line_lit src.now sp.now }
+{
+    let n = crate::lines::line_at(src, sp.start);
+    Expr::Lit(Lit::Int(false, IntLiteral { value: Nat::from_u64(n as u64), base: 10, digits: 1 }), Span { start: sp.start, stop: sp.stop })
+}
+
+/// What a file macro's name gives in file `full`, whose directory is `dir` and text `src`
+/// (`ss.file_macro`, #2355): `@__FILE__` the file's path, `@__DIR__` its directory, each a `String`
+/// literal where the name is; `@__LINE__` the line it starts on, an `Int` literal.
+fn file_macro(full: &[u8], dir: &[u8], src: &[u8], e: &Expr) -> Option<Expr>
+    ensures { result ≡ ss.file_macro full.now dir.now src.now e.now }
+{
+    match e {
+        Expr::Sym(t, sp) => {
+            if same(t, b"@__FILE__") {
+                Some(Expr::Lit(Lit::Str(copied(full)), Span { start: sp.start, stop: sp.stop }))
+            } else if same(t, b"@__DIR__") {
+                Some(Expr::Lit(Lit::Str(copied(dir)), Span { start: sp.start, stop: sp.stop }))
+            } else if same(t, b"@__LINE__") {
+                Some(line_lit(src, sp))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether an expression is head `h` (`ss.is_head`).
+fn is_head(h: Head, e: &Expr) -> bool
+    ensures { result ≡ ss.is_head h e.now }
+{
+    match e {
+        Expr::Head(g, _) => same_head(*g, h),
+        _ => false,
+    }
+}
+
+/// A macro call `f x` with no arguments, as a file macro gives it (`ss.file_call`).
+fn file_call(full: &[u8], dir: &[u8], src: &[u8], f: &Expr, x: &Expr) -> Option<Expr>
+    ensures { result ≡ ss.file_call full.now dir.now src.now f.now x.now }
+{
+    if is_head(Head::Macrocall, f) {
+        file_macro(full, dir, src, x)
+    } else {
+        None
+    }
+}
+
+/// An expression with each `@__FILE__`, `@__DIR__` and `@__LINE__` its value (`ss.at_go`): nothing below a
+/// `quote`; `top` whether `e` stands alone rather than as an application's function.
+fn at_go(top: bool, full: &[u8], dir: &[u8], src: &[u8], e: Expr) -> Expr
+    ensures { result ≡ ss.at_go top full.now dir.now src.now e }
+{
+    match e {
+        Expr::App(p) => {
+            if top {
+                if let Some(l) = file_call(full, dir, src, &p.0, &p.1) {
+                    return l;
+                }
+            }
+            let (f, x) = *p;
+            if is_head(Head::Token(Kind::KwQuote), &f) {
+                return Expr::App(Box::new((f, x)));
+            }
+            Expr::App(Box::new((at_go(false, full, dir, src, f), at_go(true, full, dir, src, x))))
+        }
+        other => other,
+    }
+}
+
+/// The directory of file `full` (`ss.dir_of`): the path up to its last `/`, or the root.
+fn dir_of(full: &[u8]) -> Vec<u8>
+    ensures { result ≡ ss.dir_of full.now }
+{
+    let mut up = copied(full);
+    up.extend_from_slice(b"/..");
+    let mut d = normal(&up);
+    let k = d.len();
+    if k > 1 {
+        if d[k - 1] == 47 {
+            d.pop();
+        }
+    }
+    d
+}
+
+/// File `full`'s program, its text `src`, its file macros expanded (`ss.with_file`).
+fn with_file(full: &[u8], src: &[u8], x: Expr) -> Expr
+    ensures { result ≡ ss.with_file full.now src.now x }
+{
+    let dir = dir_of(full);
+    at_go(true, full, &dir, src, x)
+}
+
 /// A file entered, its bytes `src`, from process `p` (`ss.entered`): too large, a syntax error before any
 /// statement, or its program begun, to stop before each `include` too.
 fn entered<F: Foreign>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer: Vec<Waiting>, p: Process, env: &F, out: &mut Vec<Effect>) -> Option<Stage>
     ensures {
         out.new ++ ss.left F-Foreign.answer (F-Foreign.state env.now) result
-          ≡ out.old ++ ss.entered (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) full src.now (reverse outer) p
+          ≡ out.old ++ ss.entered F-Foreign.answer (ss.next F-Foreign.answer budget) (F-Foreign.state env.now) full src.now (reverse outer) p
     }
 {
     if src.len() >= 0x1000000000000000 {
@@ -332,8 +435,9 @@ fn entered<F: Foreign>(root: Root, budget: u64, full: Vec<u8>, src: &[u8], outer
                 too_many(out);
                 return None;
             }
+            let y = with_file(&full, src, x);
             let file = File { full: copied(&full), sh: full, src: copied(src), nodes, broken, error };
-            Some(Stage::Live(Live { file, running: begin_program_loading(root, fuel(), x, p), outer, budget: budget - 1, root }))
+            Some(Stage::Live(Live { file, running: begin_program_loading(root, fuel(), y, p), outer, budget: budget - 1, root }))
         }
     }
 }
@@ -387,8 +491,9 @@ where
             Stage::Last(out)
         }
         Some(x) => {
+            let y = with_file(&full, src, x);
             let file = File { full, sh, src: copied(src), nodes, broken, error };
-            Stage::Live(Live { file, running: begin_program_loading(root, fuel(), x, crate::base_process()), outer: none, budget: BUDGET, root })
+            Stage::Live(Live { file, running: begin_program_loading(root, fuel(), y, crate::base_process()), outer: none, budget: BUDGET, root })
         }
     }
 }
@@ -405,6 +510,12 @@ pub trait Teller {
 
     fn tell(&mut self, effects: Vec<Effect>)
         ensures { told self.new ≡ foldl tell_one (told self.old) effects };
+
+    /// Hears how a file's run ended, before the effects of its end are told (#2879): for a host that shows
+    /// more than the effects, such as the binary's development mode, which names an uncaught exception. It
+    /// changes nothing the binding is told.
+    fn ended(&mut self, ending: &Ending)
+        ensures { told self.new ≡ told self.old };
 }
 
 /// The collecting binding: the effects kept, in order.
@@ -419,6 +530,8 @@ impl Teller for Vec<Effect> {
         let mut effects = effects;
         self.append(&mut effects);
     }
+
+    fn ended(&mut self, _ending: &Ending) {}
 }
 
 /// A session's binding as eval's (`Observer`): a run's events told to the host's `Teller` as the session's
@@ -443,16 +556,17 @@ impl<T: Teller> Observer for Telling<T> {
 }
 
 /// A running program taken further through the host's binding `teller` (`step_to`'s live case): its events
-/// told as they happen, then its end, or the request of its next include, made.
-fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &F) -> (T, Option<Stage>)
+/// told as they happen and its foreign calls answered by `env` (#2481), then its end, or the request of its
+/// next include, made.
+fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T, Option<Stage>)
     ensures {
         ss.Gave T-Teller.tell_one (T-Teller.told teller) (T-Teller.told result.0)
-          (ss.left_of F-Foreign.answer (F-Foreign.state env.now) (ss.live l)) (ss.left F-Foreign.answer (F-Foreign.state env.now) result.1)
+          (ss.left_of F-Foreign.answer (F-Foreign.state env.old) (ss.live l)) (ss.left F-Foreign.answer (F-Foreign.state env.new) result.1)
     }
 {
     let Live { file, running, outer, budget, root } = l;
     let mut by = Telling { file, teller };
-    let g = advance_to(n, running, &mut by);
+    let g = advance_with(n, running, &mut by, env);
     let Telling { file, teller } = by;
     match g {
         Going::More(running) => (teller, Some(Stage::Live(Live { file, running, outer, budget, root }))),
@@ -469,8 +583,9 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &F) -> (T, Op
             let mut out: Vec<Effect> = Vec::new();
             effects_of(&file.sh, &file.src, &p.trace, &mut out);
             let ending = ending_at(file.broken, x);
-            let st = ended(root, budget, file, outer, ending, quiet(p), k, env, &mut out);
             let mut teller = teller;
+            teller.ended(&ending);
+            let st = ended(root, budget, file, outer, ending, quiet(p), k, env, &mut out);
             teller.tell(out);
             (teller, st)
         }
@@ -479,8 +594,9 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &F) -> (T, Op
 
 /// A session taken a little further through the host's bindings (#921, #2355): its effects told to `teller`
 /// as they happen, and the stage with the rest, or none after the end. A running program goes on by lower's
-/// `advance_to(n, …)`: on the machine, up to `n` moves, to the first that makes an event (give `n` at least
-/// 1); on the recursion, one top-level statement, each step's effects told as the step ends. A program that
+/// `advance_with(n, …)`, its foreign calls answered by `env` (#2481): on the machine, up to `n` moves, to
+/// the first that makes an event (give `n` at least 1); on the recursion, one top-level statement, each
+/// step's effects told as the step ends. A program that
 /// stops before an `include` makes the request for the file's bytes, which the next step serves through
 /// `env` (the request record of #2479's decision, served by a step). What a stage has left to do, through
 /// `env`'s model from its state, is what the binding was told, then what the next has left (`ss.Gave`).
@@ -556,6 +672,34 @@ impl Foreign for Supplied {
     }
 }
 
+/// The binary's binding (#2481, ADR 0010; `ss.hosted`): a call of conv `verne` it answers itself, as
+/// `Supplied` (the host's file reads, ADR 0002), and every other foreign call goes to the reference
+/// platform's binding (`platform::Reference`), so a program's `ccall`s are answered as rc1 answers them on
+/// the reference platform.
+#[derive(Drop)]
+pub struct Hosted {
+    pub files: Supplied,
+    pub platform: Reference,
+}
+
+impl Foreign for Hosted {
+    ghost S = { Option fx.Reply };
+
+    ghost state = { λ it. it.files.reply };
+
+    ghost answer = { ss.hosted };
+
+    ghost binds = { ss.hosted_binds };
+
+    fn call(&mut self, req: Request) -> Reply {
+        if same(&req.conv, b"verne") {
+            self.files.call(req)
+        } else {
+            self.platform.call(req)
+        }
+    }
+}
+
 /// Whether an argument chooses the evaluator (`ss.is_root_option`): `--machine` or `--recursion`.
 fn is_root_option(a: &[u8]) -> bool
     ensures { result ≡ ss.is_root_option a.now }
@@ -584,8 +728,9 @@ fn file_at(args: &[Vec<u8>]) -> usize
 
 /// The evaluator the arguments choose (#1566): the machine for `--machine` before the file, the recursion for
 /// `--recursion`, else the `cli` `Semantics` profile's root (#1688), the recursion. No contract says more: the
-/// session's effects are the same whichever runs.
-fn root_of(args: &[Vec<u8>]) -> Root {
+/// session's effects are the same whichever runs. Public for the binary's development mode (#2879), which
+/// names the evaluator after a failed run's report.
+pub fn root_of(args: &[Vec<u8>]) -> Root {
     if args.len() >= 2 && same(&args[1], b"--machine") {
         Root::Machine
     } else if args.len() >= 2 && same(&args[1], b"--recursion") {

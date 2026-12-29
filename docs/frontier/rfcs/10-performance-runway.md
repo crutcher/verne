@@ -1,7 +1,8 @@
 # RFC 10: When fast code may replace a stretch of a run
 
-> **Proposed, third version,** 2026-12-27, against `main` at `b08fa24ea`. It replaces
-> [the second][v2] and [the first][v1]. Tracking issue: #2907.
+> **Adopted by the maintainer on 2026-12-27.** From now on fast code may replace a stretch of a run only by its proved
+> result, and host code comes back only as a proved row behind `Base`'s source. Third version, against `main` at
+> `b08fa24ea`. It replaces [the second][v2] and [the first][v1]. Tracking issue: #2907.
 
 *Julia means 1.14.0-rc1. **Proved**: accepted by AnTT or Rattle, without holes. **Ran**: compared or measured, not
 proved.*
@@ -54,8 +55,9 @@ What a row leaves to the interpreter:
 - **Output, foreign calls, errors, the end of the program.** The row stops before them.
 - **New definitions.** At first, any new method or type switches off a row that skips an inner call. Keeping it needs a
   proof that old answers still hold (#1553). For one call we have [such a proof][redefine], in our research definition.
-- **`try`** (#2091). Its statements are [refused][try] today. If it, or one fuel budget for all calls (#664), changes
-  `State` or `move`, the rows are proved again.
+- **`try`** (#2091). It was [refused][try] when this was written and has landed since (#2946 to #3026). Now an exception
+  can be caught and the run goes on, so the lemma is looked at again before it merges (#2917). If `try`, or one fuel
+  budget for all calls (#664), changes `State` or `move`, the rows are proved again.
 
 ## What is proved, tried and planned
 
@@ -85,7 +87,7 @@ delete the lemma's file or the hook, or empty the table.
 
 | Step | What you'd read | Merge it if |
 |---|---|---|
-| **1. The lemma,** #2917 | 139 lines of AnTT; nothing runs | it states the contract above |
+| **1. The lemma,** #2917 | 139 lines of AnTT; nothing runs | it states the contract above, also for a run that catches |
 | **2. The hook, with an empty table** | [some 20 lines][hookrt] in `eval_ir.rt`, and their proof | `s_listen_with`'s contract stays word for word, and the cost of asking is shown |
 | **3. Two rows by hand,** with the guard on the value | in the trial [211 lines of Rattle][rows], 97 of specs, 296 of proof | they decline after a `using` that changes `+`, and each has a test that fails when the table is empty |
 | **4. The table filled at run time** | in [the trial][table] some 1,450 lines | a second person has read it, and it passes step 3's tests |

@@ -23,6 +23,8 @@ show_value(x::Union{Int8, UInt8, Int16, UInt16, Int32, UInt32, UInt64, Int128, U
     "x" * bytes2hex(codeunits(string(typeof(x), "(", x, ")")))
 # A `BigInt` (#1450): as an integer of another width is, `x` and its type and printed value.
 show_value(x::BigInt) = "x" * bytes2hex(codeunits(string("BigInt(", x, ")")))
+# A `BigFloat` (#1450, layer 5b): the same, `BigFloat(1.5)`.
+show_value(x::BigFloat) = "x" * bytes2hex(codeunits(string("BigFloat(", x, ")")))
 show_value(x) = "Unsupported"
 
 
@@ -44,6 +46,8 @@ refused_conversion(e, m) = e isa MethodError && any(t -> e.f === t, (Float64, In
 # another type) are `Unsupported`.
 function run(t)
     m = Module()
+    # A new module reads 1.13's grammar; `julia FILE`'s `Main` reads its own version's (#962: `break _ v`).
+    isdefined(Base, :set_syntax_version) && Base.set_syntax_version(m, VersionNumber(VERSION.major, VERSION.minor))
     io = IOBuffer()
     out = IOContext(io, :module => m)
     Core.eval(m, :(println(xs...) = Base.println($out, xs...)))

@@ -375,13 +375,14 @@ fors d later (sp ∷ rest) cs body =
 abbrev pub generic : (Expr → Core) → Head → List Expr → Core
 generic d h args = capply (head h) (map d args)
 
--- ---- Jumps that lowering doesn't model yet (#962)
+-- ---- Labelled jumps (#962)
 --
--- Julia 1.14's labelled jumps (`break _ v`, `break name`, `continue name`) carry a label and, for `break`,
--- a value, which the evaluators would drop, running them as plain jumps. And a jump in a `while`'s
--- condition or a `for`'s iterator belongs to that loop in Julia (its `loop-exit`, the enclosing loop's
--- `loop-cont`), where both evaluators give it the enclosing loop. Until they model both (#962), each is
--- refused here (`bad`): a jump with arguments, and a loop whose condition or iterator holds a jump.
+-- Julia 1.14's labelled jumps: `break _ v` leaves the innermost loop with the value `v`, and `break _`
+-- and `continue _` are its plain jumps; these desugar to a `break` with its value or a plain jump. A
+-- named label (`break name`, `continue name`) has no `@label` to enclose it before macros, so it is
+-- 1.14's syntax error (`label_jump`). And a jump in a `while`'s condition or a `for`'s iterator belongs to
+-- that loop in Julia (its `loop-exit`, the enclosing loop's `loop-cont`), where both evaluators give it
+-- the enclosing loop; until they model it (#962), such a loop is refused here (`bad`).
 
 -- Whether a head is `break`'s or `continue`'s.
 abbrev pub jump_head : Head → Bool
@@ -461,14 +462,27 @@ abbrev pub label_of : List Expr → Option (List ℕ)
 label_of (e_sym x _ ∷ rest) = cond (same x (bytes "_")) none (some x)
 label_of other = none
 
--- A jump with arguments: a named label's error (`label_jump`); `_`, with or without a value, refused.
-abbrev pub jump_of : Head → List Expr → Core
-jump_of h args = elim (label_of args) [ | some x ↦ label_jump (same_head h (HeadToken KwContinue)) x | none ↦ bad ]
+-- What follows a jump's `_`: nothing, the innermost loop's plain jump; for `break`, a value, which the
+-- loop leaves with (`break _ v`). Anything else (which 1.14's parser rejects) is refused.
+abbrev pub jump_rest : (Expr → Core) → Head → List Expr → Core
+jump_rest d h [] = generic d h []
+jump_rest d h (v ∷ []) = cond (same_head h (HeadToken KwBreak)) (generic d h (v ∷ [])) bad
+jump_rest d h other = bad
+
+-- A jump whose label isn't a name (`label_of` is `none`): `_` and what follows it (`jump_rest`); any
+-- other first argument refused.
+abbrev pub under_jump : (Expr → Core) → Head → List Expr → Core
+under_jump d h (e_sym x sp ∷ rest) = jump_rest d h rest
+under_jump d h other = bad
+
+-- A jump with arguments: a named label's error (`label_jump`); `_`, the innermost loop's (`under_jump`).
+abbrev pub jump_of : (Expr → Core) → Head → List Expr → Core
+jump_of d h args = elim (label_of args) [ | some x ↦ label_jump (same_head h (HeadToken KwContinue)) x | none ↦ under_jump d h args ]
 
 -- Any other head over its arguments (`generic`); a jump with a label or a value, `jump_of`. (The head is
 -- tested first, so that for any other head this is `generic` whatever the arguments.)
 abbrev pub other_of : (Expr → Core) → Head → List Expr → Core
-other_of d h args = cond (jump_head h && has_args args) (jump_of h args) (generic d h args)
+other_of d h args = cond (jump_head h && has_args args) (jump_of d h args) (generic d h args)
 
 abbrev pub let_of : (Expr → Core) → List Expr → Core
 let_of d (binds ∷ body ∷ []) = lets d (parts binds) (d body)
@@ -1874,6 +1888,19 @@ abbrev pub standing_callee : Core → Core
 standing_callee (path_ref m s d) = path_ref m s bad
 standing_callee other = other
 
+-- ---- Keyword calls (#2046)
+--
+-- A call's `parameters` entry, as a keyword with its name, as 1.14 names one: `f(; y)` is `f(; y = y)`,
+-- `f(; a.x)` is `f(; x = a.x)`, and `k = v` stays as it is. Lowering then reads every keyword's name from
+-- its `kw` node, for the call's `NamedTuple`. A pair or a splat among the entries (`Base.merge`'s, #2045)
+-- is refused (`bad`), as validation's `f(; a.b = 1)` is (`nt_kind`'s 3).
+abbrev pub call_entry : (Expr → Core) → Expr → Core
+call_entry d x = cond (eqb (nt_kind true x) 0) (capply kw (quoted (nt_name x) ∷ d (nt_value x) ∷ [])) bad
+
+-- A call's argument: a `parameters` block, its entries named (`call_entry`); any other, desugared.
+abbrev pub call_arg : (Expr → Core) → Expr → Core
+call_arg d x = cond (doc_root Parameters x) (capply (head Parameters) (map (call_entry d) (spine x).1)) (d x)
+
 -- A call (#1659): a callee that `stands_as_callee`, its spine as it is; any other (`(x -> x)(1)`,
 -- `k(1)(5)`, `pair[2](1)`) evaluated first and bound to `callee_name`, which the call reads, as
 -- JuliaLowering calls the statement's value (`%3 = (%2)(1)`, `(%3)(5)`).
@@ -1882,8 +1909,8 @@ call_of d h [] = head h
 call_of d h (g ∷ rest) = cond (named_form (bytes "ccall") g) (ccall_of d rest)
   (cond (named_form (bytes "cglobal") g) (cglobal_of d rest)
   (cond (any_splat rest) (splat_call d h (d g) rest)
-  (cond (stands_as_callee (d g)) (capply (app (head h) (standing_callee (d g))) (map d rest))
-    (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map d rest))))))
+  (cond (stands_as_callee (d g)) (capply (app (head h) (standing_callee (d g))) (map (call_arg d) rest))
+    (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map (call_arg d) rest))))))
 
 -- `a.x`, a name after a dot, which ast quotes (#740, #296 layer 6): `getproperty(a, :x)`, as Julia
 -- lowers it; an intrinsic's path, its name (`dot_name`, #1595). Any other dot isn't supported.

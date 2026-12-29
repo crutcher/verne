@@ -16,6 +16,18 @@
  *     bun tools/typescript/src/julia_tests.ts run --update [PATH...]
  *                                                                  the same, then adds each program that agrees
  *                                                                  to the expected-pass set (passing.txt)
+ *     bun tools/typescript/src/julia_tests.ts run --report OUT [PATH...]
+ *                                                                  the same, with the report (and its
+ *                                                                  .meta.json) written to OUT, not report.tsv
+ *     bun tools/typescript/src/julia_tests.ts extract --out DIR [--at REV] [PATH...]
+ *                                                                  the programs only, written to DIR with an
+ *                                                                  index.tsv, nothing run; --at REV: by the
+ *                                                                  tool as it was at REV
+ *     bun tools/typescript/src/julia_tests.ts diff BEFORE AFTER [--ids] [--common] [--top N]
+ *                                                                  two extracts (directories) by program, or
+ *                                                                  two reports (files) by verdict, per test
+ *                                                                  file; --ids lists each change's ids,
+ *                                                                  --common compares only the files both hold
  *     bun tools/typescript/src/julia_tests.ts check                every program of the expected-pass set must
  *                                                                  still be extracted the same and agree, and
  *                                                                  every known difference must still differ
@@ -38,12 +50,20 @@
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
  * bytes and which Julia ran it. Which names each package of the files' `using` lines exports comes from
  * `tools/julia/julia_tests_exports.jl` (remembered under `julia-tests-exports/`), so that a program keeps
- * only the `using` lines of packages that export a name it reads. Every Julia this tool starts runs inside a 1 GB cap (`capped`:
+ * only the `using` lines of packages that export a name it reads; what each helper file the test files
+ * `include` defines comes from the reader too, so that a program loads only the helpers whose names it
+ * reads (#2924). Every Julia this tool starts runs inside a 1 GB cap (`capped`:
  * `tools/shell/probe.sh --mem 1G`), the reader 20 files at a time. Verne is the built binary: `bazel build
  * //crates/verne/cli/verne` first.
  * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
  * default evaluator (the recursion) and with `--machine`; it agrees only if both agree with Julia, and a
- * verdict that only the machine gives says `[--machine]`.
+ * verdict that only the machine gives says `[--machine]`. Verne runs in its development mode (`VERNE_DEV=1`,
+ * #2879; `lib/verne_dev.ts`), whose lines after a failed run's report name a refusal that has no code yet
+ * (#2544): the report keeps `(unnamed) | at:STATEMENT` (or `exception:SHOW`), and the tally, `rank` and
+ * `coverage` count it as that blocker. Where the development mode places such a refusal only in the
+ * test's `let` block, the tool narrows it to the statement inside that refused, by running the program cut
+ * short before each of the block's statements (`lib/julia_tests_narrow.ts`), until Verne keeps a
+ * refusal's lines itself (#2899).
  *
  * The expected-pass set, `tests/conformance/julia_tests/passing.txt`, only grows: `check` fails for a
  * program in it that no longer agrees, that is no longer extracted, or that the extractor now writes
@@ -87,22 +107,38 @@
  * (#2541) by `tests/conformance/julia_tests/areas.tsv`: `test/strings/basic.jl` tests `base/strings/`,
  * `stdlib/X/test/…` the package X. Per file and per area it counts the tests, the programs extracted,
  * each verdict, and those in the expected-pass set, with the top refusal blockers (a refusal code, or a
- * name Verne lacks) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
+ * name Verne lacks, or what the development mode named: `at:STATEMENT`, a `using` or `import` as the module it
+ * loads, `load:Dates`) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
  * `--json OUT` writes the export that `trajectory.py --tests` reads (`docs/design/julia-tests-coverage.json`).
+ *
+ * Before and after (#2924): to measure an extractor change, `extract --out build/x/before --at HEAD`
+ * (or any commit since this command came), make the change, `extract --out build/x/after`, then `diff
+ * build/x/before build/x/after`: the programs added, removed and written otherwise, per file. To measure
+ * the verdicts, `run --report build/x/before.tsv` and `run --report build/x/after.tsv` around a change and
+ * `diff` the two: each verdict's count before and after, the moves between verdicts, and the refusal
+ * blockers whose counts changed. `extract --at REV` exports the tool's directories at REV
+ * (`EXPORTED_AT`) under `build/julia_tests/at/SHA/` and runs it there, sharing this tree's export of
+ * Julia's and the reuse store. `lib/julia_tests_diff.ts` is the comparing.
  *
  * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, uses } from "../lib/julia_calls.ts";
-import { type Exports, extract, type Extracted, type FileShape, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
-import { type AreaRule, COUNTS, type Counts, coverageOf, formatCoverage, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
+import { type Exports, extract, type Extracted, type FileShape, helperDefines, helperFiles, type Helpers, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
+import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
+import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReportDiff, type IndexRow, onCommonFiles, parseIndex, parseReport } from "../lib/julia_tests_diff.ts";
+import { type CutRun, narrow } from "../lib/julia_tests_narrow.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
+import { DEV_ENV, type DevNote, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
 import { byCodePoint, Exit, juliaCommand, referenceJulia, requireReferenceJulia, ROOT } from "../lib/toolkit.ts";
 import { agree, normalize } from "./compare.ts";
+
+export { loadBlocker, loads };
 
 export const DIR = join(ROOT, "tests", "conformance", "julia_tests");
 const BUILD = join(ROOT, "build", "julia_tests");
@@ -111,7 +147,12 @@ const CALLS = join(ROOT, "tools", "julia", "julia_tests_calls.jl");
 const EXPORTS = join(ROOT, "tools", "julia", "julia_tests_exports.jl");
 /** Programs a Julia reads for the call graph at once: a file's 800 took 0.8 GB. */
 const BATCH = 250;
-const BINARY = join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne");
+/**
+ * The built Verne. Found when first asked for, not when the tool loads: `extract --at REV` runs a copy of
+ * the tool exported from git, where there are no crates to find.
+ */
+let built: string | undefined;
+const verneBinary = (): string => (built ??= join(ROOT, "bazel-bin", cratePath("cli"), "verne", "verne"));
 /** Programs run at once: four Julias are about 1 GB. */
 const JOBS = 4;
 
@@ -301,7 +342,21 @@ function extractAll(commit: string, files: string[]): Extracted[] {
   const read = shapes(root, files);
   const exports = exportsOf(packagesOf(read));
   // Programs are written to `build/julia_tests/programs/`, beside the tree's `src/COMMIT`.
-  return read.flatMap((s) => (s.error !== undefined ? [] : extract(s, readFileSync(join(root, s.path)), source, `../src/${commit}`, exports)));
+  // Whether a helper file a test file includes uses Test without loading it, read once a file.
+  const needsTest = new Map<string, boolean>();
+  const helperTest = (file: string) => {
+    if (!needsTest.has(file)) needsTest.set(file, existsSync(join(root, file)) ? helperNeedsTest(readFileSync(join(root, file), "utf8")) : true);
+    return needsTest.get(file) ?? true;
+  };
+  // What each helper file defines, by the reader, all read at once; one that doesn't read is loaded by
+  // every program that may need it.
+  const srcs = new Map(read.map((s) => [s.path, readFileSync(join(root, s.path))]));
+  const helperPaths = [...new Set(read.flatMap((s) => (s.error !== undefined ? [] : helperFiles(s, srcs.get(s.path) ?? Buffer.alloc(0)))))].filter((f) =>
+    existsSync(join(root, f)),
+  );
+  const defined = new Map(shapes(root, helperPaths).flatMap((h) => (h.error !== undefined ? [] : [[h.path, helperDefines(h)] as const])));
+  const helpers: Helpers = { needsTest: helperTest, defines: (file) => defined.get(file) };
+  return read.flatMap((s) => (s.error !== undefined ? [] : extract(s, srcs.get(s.path) ?? Buffer.alloc(0), source, `../src/${commit}`, exports, helpers)));
 }
 
 // ---- survey
@@ -348,6 +403,8 @@ export interface Outcome {
    */
   bytes?: number;
   digest?: string;
+  /** For a run of Verne that failed, what its development mode (`VERNE_DEV=1`, #2879) said about it. */
+  dev?: DevNote;
 }
 
 /** The lines of `file` (a program's path) that an error's stack trace in `stderr` names, in order, once each. */
@@ -390,8 +447,14 @@ export async function readBounded(stream: ReadableStream<Uint8Array>, max: numbe
   return { text: Buffer.concat(chunks).toString("utf8"), bytes, digest: hash.digest("hex") };
 }
 
-async function runOne(cmd: string[], file: string, seconds: number): Promise<Outcome> {
-  const p = Bun.spawn([...cmd, file], { cwd: BUILD, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+/**
+ * A run of `cmd` on `file`, killed after `seconds`. A run of Verne (`dev`) is in its development mode
+ * (#2879), whose lines after a failed run's report go to `Outcome.dev`; the status line and the trace's
+ * lines are read from the report, before them.
+ */
+async function runOne(cmd: string[], file: string, seconds: number, dev = false): Promise<Outcome> {
+  const env = dev ? { ...process.env, ...DEV_ENV } : process.env;
+  const p = Bun.spawn([...cmd, file], { cwd: BUILD, env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
@@ -405,7 +468,9 @@ async function runOne(cmd: string[], file: string, seconds: number): Promise<Out
   // A `capped` run killed by its own `timeout` (exit 137, not at the cap) ran out of time too.
   if (exit === 137 && !stderr.includes("memory cap") && cmd[0]?.endsWith("probe.sh")) timedOut = true;
   const status = timedOut ? "timeout" : statusOf(exit, stderr);
-  return status === "ok" || timedOut ? { status, stdout, timedOut, ...over } : { status, stdout, timedOut, ...over, lines: traceLines(stderr, file) };
+  if (status === "ok" || timedOut) return { status, stdout, timedOut, ...over };
+  const note = dev ? devNote(stderr) : undefined;
+  return { status, stdout, timedOut, ...over, lines: traceLines(stderr, file), ...(note === undefined ? {} : { dev: note }) };
 }
 
 /** `f` over `items`, at most `jobs` at once, the results in `items`' order. */
@@ -460,7 +525,8 @@ export function judge(
   if (kind === "throws" && inSetup(julia, test)) return { verdict: "julia_error", detail: `in setup: ${julia.status}` };
   if (verne.timedOut) return { verdict: "timeout", detail: "" };
   const refusal = /not supported by verne yet:? ?(.*)$/.exec(verne.status);
-  if (refusal) return { verdict: "refused", detail: refusal[1] || "(unnamed)" };
+  // A refusal with no code is named by what the development mode says of it (#2879): its exception or its statement.
+  if (refusal) return { verdict: "refused", detail: refusalDetail(refusal[1] || UNNAMED, verne.dev) };
   const undefined_ = /^UndefVarError: `([^`]+)` not defined/.exec(verne.status);
   if (undefined_ && lacks(undefined_[1] ?? "") && julia.status !== verne.status) return { verdict: "refused", detail: `lacks ${undefined_[1]}` };
   const why = agree(shown(julia, path), shown(verne, path), ["float"], path, []);
@@ -503,7 +569,7 @@ export function withKnown(v: Judged, why: string | undefined): Judged {
 
 async function runAll(all: Extracted[], known: Map<string, string>): Promise<Verdict[]> {
   requireReferenceJulia();
-  if (!existsSync(BINARY)) throw new Exit(`error: no ${BINARY}: bazel build //crates/verne/cli/verne`, 2);
+  if (!existsSync(verneBinary())) throw new Exit(`error: no ${verneBinary()}: bazel build //crates/verne/cli/verne`, 2);
   const programs = join(BUILD, "programs");
   mkdirSync(programs, { recursive: true });
   const julia = juliaCommand();
@@ -533,7 +599,7 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
       if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
     }
     const lacks = (n: string) => n.startsWith("@") || (x.globals ?? []).includes(n);
-    const verne = await runOne([BINARY], path, 60);
+    const verne = await runOne([verneBinary()], path, 60, true);
     let recursion = judge(x.kind, expected, verne, path, lacks, x.test);
     // An error Julia's run was kept with before its stack trace's lines were (2026-12-26): when it would
     // agree, Julia runs it again for them, so that an error from setup is told from the test's.
@@ -542,12 +608,51 @@ async function runAll(all: Extracted[], known: Map<string, string>): Promise<Ver
       if (!expected.timedOut && expected.status !== "exit 137") writeFileSync(kept, JSON.stringify(expected));
       recursion = judge(x.kind, expected, verne, path, lacks, x.test);
     }
-    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path, lacks, x.test) : recursion;
+    // A refusal with no code that the development mode places only in the test's `let` block: the tool
+    // narrows it to the statement inside that refused (`lib/julia_tests_narrow.ts`).
+    if (recursion.verdict === "refused" && recursion.detail === UNNAMED) {
+      const top = Number(/:(\d+)$/.exec(verne.dev?.at ?? "")?.[1] ?? 0);
+      const statement = top > 0 ? await narrowed(x.program, top, path) : null;
+      if (statement !== null) recursion = { verdict: "refused", detail: refusalDetail(UNNAMED, { statement }) };
+    }
+    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([verneBinary(), "--machine"], path, 60, true), path, lacks, x.test) : recursion;
     return { id: x.id, hash, ...withKnown(bothPasses(recursion, machine), known.get(x.id)) };
   });
 }
 
-/** The tally: each verdict's count, then the refusals and the skips by reason, most first. */
+/**
+ * Whether a run refused as a program narrowed at top-level line `top` did: with no code, a bare
+ * `Unsupported`, in the statement at that line.
+ */
+export const refusedAsBlock = (o: Outcome, top: number): boolean =>
+  o.status.trim() === "not supported by verne yet" && o.dev?.exception === "Unsupported" && (o.dev.at ?? "").endsWith(`:${top}`);
+
+/**
+ * The statement inside the block at line `top` of `program` that Verne refused at, by running the program
+ * cut short before each of its statements (`narrow`), each from a file beside `path`; null when no cut
+ * refuses as the whole did.
+ */
+async function narrowed(program: string, top: number, path: string): Promise<string | null> {
+  const cut = path.replace(/\.jl$/, ".cut.jl");
+  try {
+    return await narrow(program, top, async (text): Promise<CutRun> => {
+      writeFileSync(cut, text);
+      const o = await runOne([verneBinary()], cut, 30, true);
+      return refusedAsBlock(o, top) ? "same" : o.status.startsWith("ParseError") ? "parse" : "other";
+    });
+  } finally {
+    rmSync(cut, { force: true });
+  }
+}
+
+/** The most refusal blockers the tally lists. */
+export const TALLY_BLOCKERS = 40;
+
+/**
+ * The tally: each verdict's count, then the refusals by blocker (`blockerOf`: a refusal code, a name
+ * Verne lacks, or what the development mode names; the first `TALLY_BLOCKERS`) and the skips by reason,
+ * most first.
+ */
 export function tally(vs: Verdict[]): string {
   const count = (xs: string[]) => {
     const m = new Map<string, number>();
@@ -555,8 +660,11 @@ export function tally(vs: Verdict[]): string {
     return [...m].sort((a, b) => b[1] - a[1] || byCodePoint(a[0], b[0]));
   };
   const lines = count(vs.map((v) => v.verdict)).map(([v, n]) => `${v}\t${n}`);
-  const refusals = count(vs.filter((v) => v.verdict === "refused").map((v) => v.detail));
-  if (refusals.length > 0) lines.push("", "refused, by what Verne names:", ...refusals.map(([r, n]) => `  ${n}\t${r}`));
+  const refusals = count(vs.filter((v) => v.verdict === "refused").map((v) => blockerOf(v.detail)));
+  const shown = refusals.slice(0, TALLY_BLOCKERS).map(([r, n]) => `  ${n}\t${r}`);
+  const rest = refusals.slice(TALLY_BLOCKERS);
+  if (rest.length > 0) shown.push(`  ${rest.reduce((a, [, n]) => a + n, 0)}\t(${rest.length} more blockers: julia_tests.ts coverage, rank)`);
+  if (refusals.length > 0) lines.push("", "refused, by blocker:", ...shown);
   const skips = count(vs.filter((v) => v.verdict === "skipped").map((v) => v.detail));
   if (skips.length > 0) lines.push("", "not extracted, by why:", ...skips.map(([r, n]) => `  ${n}\t${r}`));
   return `${lines.join("\n")}\n`;
@@ -698,7 +806,8 @@ export function formatRank(rows: RankRow[]): string {
 
 /**
  * `blockers.tsv`: the issue whose work lifts a blocker that has no refusal code yet (a name Verne
- * lacks), `BLOCKER<TAB>#N[,#M]<TAB>why`; `#` lines are comments. The feature-order review keeps it.
+ * lacks), `BLOCKER<TAB>#N[,#M]<TAB>why`, or a pattern of the statements a feature's refusals stop at,
+ * `at~REGEX` (`filedIssues`); `#` lines are comments. The feature-order review keeps it.
  */
 export function parseBlockers(text: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -706,6 +815,12 @@ export function parseBlockers(text: string): Map<string, string> {
     if (line.trim() === "" || line.startsWith("#")) continue;
     const [b = "", issues = ""] = line.split("\t");
     if (!/^#\d+(,\s*#\d+)*$/.test(issues.trim())) throw new Exit(`error: blockers.tsv: ${b}: \`${issues}\` is not \`#N[,#M]\``, 2);
+    if (b.startsWith("at~"))
+      try {
+        new RegExp(b.slice(3));
+      } catch (e) {
+        throw new Exit(`error: blockers.tsv: ${b}: not a pattern: ${(e as Error).message}`, 2);
+      }
     out.set(b, issues.trim());
   }
   return out;
@@ -724,7 +839,7 @@ export function asIssues(blocked: Map<string, Set<string>>, issues: (b: string) 
  * `build/julia_tests/names/HASH.tsv` (`NAME<TAB>ok` or the status).
  */
 async function lacking(names: string[]): Promise<Set<string>> {
-  const binary = createHash("sha256").update(readFileSync(BINARY)).digest("hex").slice(0, 16);
+  const binary = createHash("sha256").update(readFileSync(verneBinary())).digest("hex").slice(0, 16);
   const dir = join(BUILD, "names");
   mkdirSync(dir, { recursive: true });
   const kept = join(dir, `${binary}.tsv`);
@@ -736,47 +851,25 @@ async function lacking(names: string[]): Promise<Set<string>> {
   const got = await pool(todo, JOBS, async (n) => {
     const file = join(probes, `${createHash("sha256").update(n).digest("hex").slice(0, 16)}.jl`);
     writeFileSync(file, `x = (${n})\n`);
-    return (await runOne([BINARY], file, 30)).status;
+    return (await runOne([verneBinary()], file, 30)).status;
   });
   todo.forEach((n, i) => known.set(n, got[i] ?? ""));
   writeFileSync(kept, [...known].sort(([a], [b]) => byCodePoint(a, b)).map(([n, st]) => `${n}\t${st}\n`).join(""));
   return new Set(names.filter((n) => known.get(n) !== "ok"));
 }
 
-/**
- * The modules a program's `using` and `import` statements load, each `KEYWORD PATH` (`using Random`,
- * `import Base.Ryu`, `using .Mod`), a statement continued over lines (`import Base: a,` and its next
- * line) read whole: `import Base: a, b` loads `Base`, `using A, B as C` loads `A` and `B`.
- */
-export function loads(program: string): string[] {
-  const out = new Set<string>();
-  const lines = program.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const m = /^\s*(using|import)\s+(.*)$/.exec(lines[i] ?? "");
-    if (m === null) continue;
-    let rest = (m[2] ?? "").replace(/#.*$/, "");
-    while (/[,:]\s*$/.test(rest) && i + 1 < lines.length) rest += ` ${(lines[++i] ?? "").replace(/#.*$/, "").trim()}`;
-    const colon = /(?<!\.):/.exec(rest);
-    const paths = colon !== null ? [rest.slice(0, colon.index)] : rest.split(",");
-    for (const p of paths) {
-      const path = (p.trim().split(/\s+as\s+/)[0] ?? "").trim().replace(/\.:.*$/, "");
-      if (/^\.*\w+(\.\w+)*$/.test(path)) out.add(`${m[1]} ${path}`);
-    }
-  }
-  return [...out];
-}
-
-/** A load's blocker: `load:` and the module's path (`load:Random`, `load:Base.Ryu`), or `load:.` for any of the program's own modules. */
-export const loadBlocker = (load: string) => {
-  const path = load.split(" ")[1] ?? "";
-  return `load:${path.startsWith(".") ? "." : path}`;
-};
 
 /**
  * A blocker's issues, as `blockers.tsv` files them: a load's by its module's path or the nearest
- * module above it that has a line (`load:Base.Ryu` by `load:Base`).
+ * module above it that has a line (`load:Base.Ryu` by `load:Base`); a statement the development mode or
+ * the tool's narrowing names (`at:A = [1]`) by the first line `at~REGEX` whose pattern finds it in the
+ * statement, as statements that need one feature are written many ways.
  */
 export function filedIssues(filed: Map<string, string>, b: string): string {
+  if (b.startsWith("at:") && !filed.has(b)) {
+    for (const [key, issues] of filed) if (key.startsWith("at~") && new RegExp(key.slice(3)).test(b.slice(3))) return issues;
+    return "";
+  }
   if (filed.has(b) || !b.startsWith("load:")) return filed.get(b) ?? "";
   for (let at = b; at.includes("."); ) {
     at = at.slice(0, at.lastIndexOf("."));
@@ -791,7 +884,7 @@ export function filedIssues(filed: Map<string, string>, b: string): string {
  * binary, in `build/julia_tests/names/HASH.loads.tsv`.
  */
 async function lackingLoads(all: string[]): Promise<Set<string>> {
-  const binary = createHash("sha256").update(readFileSync(BINARY)).digest("hex").slice(0, 16);
+  const binary = createHash("sha256").update(readFileSync(verneBinary())).digest("hex").slice(0, 16);
   const dir = join(BUILD, "names");
   mkdirSync(join(dir, "probes"), { recursive: true });
   const kept = join(dir, `${binary}.loads.tsv`);
@@ -804,7 +897,7 @@ async function lackingLoads(all: string[]): Promise<Set<string>> {
     const text = own !== undefined ? `module ${own} end\n${kw} .${own}\n` : `${l}\n`;
     const file = join(dir, "probes", `${createHash("sha256").update(text).digest("hex").slice(0, 16)}.jl`);
     writeFileSync(file, text);
-    return (await runOne([BINARY], file, 30)).status;
+    return (await runOne([verneBinary()], file, 30)).status;
   });
   todo.forEach((l, i) => known.set(l, got[i] ?? ""));
   writeFileSync(kept, [...known].sort(([a], [b]) => byCodePoint(a, b)).map(([l, st]) => `${l}\t${st}\n`).join(""));
@@ -849,6 +942,9 @@ export function blockers(
       if (bare(f) && lacks.has(f)) bs.add(`name:${f}`);
     }
     for (const l of loads(byId.get(v.id)?.program ?? "")) if (loadLacks.has(l)) bs.add(loadBlocker(l));
+    // Failing all else, what the development mode named (#2879): the exception or the statement it stopped at.
+    const dev = devBlockerOf(v.detail);
+    if (bs.size === 0 && dev !== null) bs.add(dev);
     if (bs.size === 0) unexplained.push(v.id);
     else blocked.set(v.id, bs);
   }
@@ -1018,16 +1114,122 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
   return 0;
 }
 
+// ---- before and after (#2924)
+
+const USAGE =
+  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] | rank | coverage [--json OUT]\n" +
+  "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]";
+
+/** Flags that take no value, and options that take one. */
+const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common"]);
+const VALUED = new Set(["--json", "--report", "--out", "--at", "--top"]);
+
+/** The command line after the command: flags, options with their values, and the rest (paths). */
+export function parseArgs(rest: string[]): { flags: Set<string>; values: Map<string, string>; paths: string[] } {
+  const flags = new Set<string>();
+  const values = new Map<string, string>();
+  const paths: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i] ?? "";
+    if (FLAGS.has(a)) flags.add(a);
+    else if (VALUED.has(a)) {
+      const v = rest[i + 1];
+      if (v === undefined || v.startsWith("--")) throw new Exit(`${a} needs a value\n${USAGE}`, 2);
+      values.set(a, v);
+      i++;
+    } else if (a.startsWith("--")) throw new Exit(`unknown option ${a}\n${USAGE}`, 2);
+    else paths.push(a);
+  }
+  return { flags, values, paths };
+}
+
+/** Where a report's `.meta.json` goes: beside it, `report.tsv` → `report.meta.json`. */
+export const metaBeside = (report: string): string => `${report.replace(/\.tsv$/, "")}.meta.json`;
+
+/**
+ * Writes an extract to `out`: each program as `build/julia_tests/programs/` names it, and `index.tsv`
+ * (`lib/julia_tests_diff.ts`). A directory that holds an extract already is replaced; any other that
+ * isn't empty is refused, so that nothing else is deleted.
+ */
+function writeExtract(out: string, all: Extracted[]): IndexRow[] {
+  if (existsSync(out) && readdirSync(out).length > 0) {
+    if (!existsSync(join(out, "index.tsv"))) throw new Exit(`error: ${out} isn't empty and holds no extract (index.tsv)`, 2);
+    rmSync(out, { recursive: true });
+  }
+  mkdirSync(out, { recursive: true });
+  const rows = all.map((x): IndexRow => {
+    if (x.program === undefined) return { id: x.id, hash: "-", skip: x.skip ?? "" };
+    writeFileSync(join(out, fileName(x.id)), x.program);
+    return { id: x.id, hash: programHash(x.program), skip: "" };
+  });
+  writeFileSync(join(out, "index.tsv"), formatIndex(rows));
+  return rows;
+}
+
+/** What `extract --at REV` exports of the repository: the tools, the root's marker and the corpus's lists. */
+export const EXPORTED_AT = ["MODULE.bazel", "tools", "tests/conformance/julia_tests"];
+
+/**
+ * The extract of the tool as it was at `rev`: the tool is exported from git into
+ * `build/julia_tests/at/SHA/` (once a commit), shares this tree's export of Julia's, and runs there
+ * with this checkout's reuse store. Only a revision whose tool has `extract` can be measured so.
+ */
+function extractAt(rev: string, out: string, paths: string[]): number {
+  const parsed = spawnSync("git", ["rev-parse", "--verify", `${rev}^{commit}`], { cwd: ROOT, encoding: "utf8" });
+  if (parsed.status !== 0) throw new Exit(`error: ${rev} names no commit`, 2);
+  const sha = parsed.stdout.trim();
+  const at = join(BUILD, "at", sha);
+  if (!existsSync(join(at, ".done"))) {
+    mkdirSync(at, { recursive: true });
+    const archive = spawnSync("sh", ["-c", 'r=$0 a=$1; shift; git archive "$r" "$@" | tar -x -C "$a"', sha, at, ...EXPORTED_AT], { cwd: ROOT, encoding: "utf8" });
+    if (archive.status !== 0) throw new Exit(`error: can't export ${sha}: ${archive.stderr}`, 2);
+    writeFileSync(join(at, ".done"), EXPORTED_AT.join(" "));
+  }
+  const src = join(BUILD, "src");
+  mkdirSync(src, { recursive: true });
+  mkdirSync(join(at, "build", "julia_tests"), { recursive: true });
+  if (!existsSync(join(at, "build", "julia_tests", "src"))) symlinkSync(src, join(at, "build", "julia_tests", "src"));
+  const tool = join(at, "tools", "typescript", "src", "julia_tests.ts");
+  if (!existsSync(tool) || !readFileSync(tool, "utf8").includes('command === "extract"'))
+    throw new Exit(`error: the julia_tests.ts of ${rev} has no \`extract\` (it came with #2924's layer 5): name a later revision`, 2);
+  const done = spawnSync("bun", [tool, "extract", "--out", out, ...paths], { cwd: at, stdio: "inherit", env: { ...process.env, VERNE_REUSE_DIR: storeDir() } });
+  return done.status ?? 2;
+}
+
+/**
+ * `diff BEFORE AFTER`: two extracts (directories, compared by program) or two reports (files, compared by
+ * verdict), by test file (`lib/julia_tests_diff.ts`); with `common`, only on the files both hold.
+ */
+function diffCommand(a: string, b: string, withIds: boolean, top: number, common = false): string {
+  const kind = (p: string) => {
+    if (!existsSync(p)) throw new Exit(`error: no ${p}`, 2);
+    return statSync(p).isDirectory() ? "extract" : "report";
+  };
+  const [ka, kb] = [kind(a), kind(b)];
+  if (ka !== kb) throw new Exit(`error: ${a} is ${ka === "extract" ? "an extract" : "a report"} and ${b} is not`, 2);
+  const both = <R extends { id: string }>(x: R[], y: R[]): [R[], R[]] => (common ? onCommonFiles(x, y) : [x, y]);
+  if (ka === "report") return formatReportDiff(diffReports(...both(parseReport(readFileSync(a, "utf8")), parseReport(readFileSync(b, "utf8")))), top, withIds);
+  const index = (d: string) => {
+    if (!existsSync(join(d, "index.tsv"))) throw new Exit(`error: ${d} holds no extract (index.tsv): \`julia_tests.ts extract --out ${d}\``, 2);
+    return parseIndex(readFileSync(join(d, "index.tsv"), "utf8"));
+  };
+  return formatExtractDiff(diffExtracts(...both(index(a), index(b))), withIds);
+}
+
 export async function main(argv: string[]): Promise<number> {
   try {
     const [command = "", ...rest] = argv;
-    const update = rest.includes("--update");
-    const byFile = rest.includes("--files");
-    const prune = rest.includes("--prune");
-    const jsonAt = rest.indexOf("--json");
-    const jsonOut = jsonAt < 0 ? undefined : rest[jsonAt + 1];
-    if (jsonAt >= 0 && (jsonOut === undefined || jsonOut.startsWith("--"))) throw new Exit("usage: julia_tests.ts coverage [--json OUT]", 2);
-    const paths = rest.filter((a, i) => a !== "--update" && a !== "--files" && a !== "--prune" && (jsonAt < 0 || (i !== jsonAt && i !== jsonAt + 1)));
+    const { flags, values, paths } = parseArgs(rest);
+    const update = flags.has("--update");
+    const byFile = flags.has("--files");
+    const prune = flags.has("--prune");
+    const jsonOut = values.get("--json");
+    if (command === "diff") {
+      const [a, b, ...more] = paths;
+      if (a === undefined || b === undefined || more.length > 0) throw new Exit(USAGE, 2);
+      console.log(diffCommand(a, b, flags.has("--ids"), Number(values.get("--top") ?? 40), flags.has("--common")).trimEnd());
+      return 0;
+    }
     const { commit, files } = parseFiles(readFileSync(join(DIR, "files.txt"), "utf8"));
     const passingPath = join(DIR, "passing.txt");
     const passing = parsePassing(existsSync(passingPath) ? readFileSync(passingPath, "utf8") : "");
@@ -1041,7 +1243,7 @@ export async function main(argv: string[]): Promise<number> {
     if (command === "rank") {
       const reportPath = join(BUILD, "report.tsv");
       if (!existsSync(reportPath)) throw new Exit("error: no build/julia_tests/report.tsv: `julia_tests.ts run` first", 2);
-      if (!existsSync(BINARY)) throw new Exit(`error: no ${BINARY}: bazel build //crates/verne/cli/verne`, 2);
+      if (!existsSync(verneBinary())) throw new Exit(`error: no ${verneBinary()}: bazel build //crates/verne/cli/verne`, 2);
       const report = readFileSync(reportPath, "utf8")
         .split("\n")
         .filter((l) => l !== "")
@@ -1094,14 +1296,28 @@ export async function main(argv: string[]): Promise<number> {
       console.log(
         `call graph: ${graph.direct.size} programs, ${graph.calls.size} specialisations of ${methods.size} functions; ${graph.errors.size} read in part, ${failed.size} not read`,
       );
-      console.log(`${blocked.size + unexplained.length} refused programs: ${coded} with a refusal code, ${unexplained.length} with no blocker found`);
+      const devNamed = [...blocked.values()].filter((bs) => [...bs].some((b) => b.startsWith("at:") || b.startsWith("exception:"))).length;
+      console.log(
+        `${blocked.size + unexplained.length} refused programs: ${coded} with a refusal code, ${devNamed} named only by the development mode (#2879), ${unexplained.length} with no blocker found`,
+      );
       console.log(formatRank(rows.slice(0, 30)).trimEnd());
       console.log(`\nall ${rows.length} blockers: build/julia_tests/rank.tsv; by issue: rank_issues.tsv`);
       console.log("the programs in dependency order: build/julia_tests/order.tsv; the functions by use: functions.tsv");
       return 0;
     }
     if (command === "coverage") return coverage(commit, passing, jsonOut);
-    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check [--prune] | rank | coverage [--json OUT]", 2);
+    if (command === "extract") {
+      const out = values.get("--out");
+      if (out === undefined) throw new Exit(USAGE, 2);
+      const at = values.get("--at");
+      if (at !== undefined) return extractAt(at, resolve(out), paths.length > 0 ? paths : files);
+      const rows = writeExtract(resolve(out), extractAll(commit, paths.length > 0 ? paths : files));
+      console.log(`${rows.filter((r) => r.hash !== "-").length} programs of ${rows.length} tests: ${join(resolve(out), "index.tsv")}`);
+      return 0;
+    }
+    if (command !== "run" && command !== "check") throw new Exit(USAGE, 2);
+    const reportOut = values.get("--report");
+    if (reportOut !== undefined && command !== "run") throw new Exit(USAGE, 2);
     const checked = (id: string) => passing.has(id) || known.has(id);
     const chosen =
       command === "check" ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;
@@ -1109,10 +1325,13 @@ export async function main(argv: string[]): Promise<number> {
     const vs = await runAll(command === "check" ? all.filter((x) => checked(x.id)) : all, known);
     mkdirSync(BUILD, { recursive: true });
     // `check`'s report is its own: `rank` reads the last `run`'s, which covers the files.
-    writeFileSync(join(BUILD, command === "check" ? "check.tsv" : "report.tsv"), vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
+    // `run --report OUT` writes it elsewhere (a before/after, #2924), and leaves the last report alone.
+    const reportPath = reportOut !== undefined ? resolve(reportOut) : join(BUILD, command === "check" ? "check.tsv" : "report.tsv");
+    mkdirSync(dirname(reportPath), { recursive: true });
+    writeFileSync(reportPath, vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
     // What `coverage` says the report was measured at: the Verne the binary is taken to be built from
     // (`runMeta`), the date, and the reference Julia.
-    if (command === "run") writeFileSync(join(BUILD, "report.meta.json"), `${JSON.stringify(runMeta(commit))}\n`);
+    if (command === "run") writeFileSync(metaBeside(reportPath), `${JSON.stringify(runMeta(commit))}\n`);
     console.log(tally(vs).trimEnd());
     const { bad, missing, fresh, stale } = ratchet(passing, chosen, vs, known);
     if (update) {

@@ -6,6 +6,7 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use crate::{copy_ptype, PType};
 use core::marker::Model;
 use eval::process::{self, BindingKind, Process};
+use eval::store::globals_of;
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
@@ -342,9 +343,12 @@ fn read_call_r(f: u64, c: &RCtx, g: &Res, rest: Vec<Res>, s: &mut RState) -> Flo
     ensures state { s.new ≡ (rv.read_call_r (rv.reval f) c.now g.now (reverse rest) s.old).1 }
 {
     let mut items: Vec<CallArg> = Vec::new();
-    classify(rest, &mut items);
+    let mut ik: Vec<Vec<u8>> = Vec::new();
+    let mut bk: Vec<Vec<u8>> = Vec::new();
+    classify(rest, &mut items, &mut ik, &mut bk);
     if any_kw(&items) {
-        return kw_r(f, c, g, items, s);
+        ik.append(&mut bk);
+        return kw_r(f, c, g, items, ik, s);
     }
     let mut ps: Vec<Res> = Vec::new();
     pos_of(items, &mut ps);
@@ -557,25 +561,93 @@ fn append_vals(a: Vec<Value>, b: Vec<Value>) -> Vec<Value>
     out
 }
 
-/// A call with keyword values (`rv.kw_r`): the first pass, the keyword values and their tuple, the
-/// positional arguments, then `Core.kwcall`'s error.
-fn kw_r(f: u64, c: &RCtx, g: &Res, rev: Vec<CallArg>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) s.old).1 }
+/// `Core.NamedTuple`'s value (`rv.nt_core`).
+fn nt_core() -> Value
+    ensures { result ≡ rv.nt_core }
+{
+    match eval::eval_ir::core_value(b"NamedTuple") {
+        Some(v) => v,
+        None => Value::Nothing,
+    }
+}
+
+/// The keywords' names as symbols (`rv.syms`).
+fn symbols(ns: Vec<Vec<u8>>) -> Vec<Value>
+    ensures { result ≡ rv.syms ns }
+{
+    let mut out: Vec<Value> = Vec::new();
+    for x in ns {
+        out.push(Value::Symbol(Box::new(x)));
+    }
+    out
+}
+
+/// The keywords' `NamedTuple` type (`rv.kw_type_r`, #2046): their names' tuple, then
+/// `Core.apply_type(Core.NamedTuple, names)`.
+fn kw_type_r(ns: Vec<Vec<u8>>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.kw_type_r ns s.old).0 }
+    ensures state { s.new ≡ (rv.kw_type_r ns s.old).1 }
+{
+    match invoke_r(b"tuple", symbols(ns), s) {
+        Flow::Val(t) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.push(nt_core());
+            vs.push(t);
+            apply_vals(Flow::Val(vs), s)
+        }
+        Flow::Stop(sx) => Flow::Stop(sx),
+    }
+}
+
+/// `Core.kwcall`'s call after the callee's read `o` (`rv.kw_res`, #2046): `keywords::kw_call` on the
+/// process's declarations, with the NamedTuple `nv` and the positional values `pv`; or the read's exception.
+fn kw_res(o: Outcome, nv: &Value, pv: &[Value], s: &RState) -> Flow<Value>
+    ensures { result ≡ (rv.kw_res o nv.now pv.now s.now).0 }
+{
+    match o {
+        Outcome::Ok(fv) => flow_of(eval::keywords::kw_call(&s.process.defs.decls, &fv, nv, pv)),
+        Outcome::Thrown(y) => Flow::Stop(Stop::Threw(y)),
+    }
+}
+
+/// A keyword call after its first pass and its `NamedTuple` type `ty` (`rv.kw_typed`): the keyword values
+/// and their tuple, the type called on it, the positional arguments, then `Core.kwcall`'s call (`kw_res`).
+fn kw_rest(f: u64, c: &RCtx, g: &Res, ty: Value, ks: Vec<RArg>, ps: Vec<RArg>, blks: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.kw_typed (rv.reval f) c.now g.now (reverse blks) (reverse ks, reverse ps) (rv.value ty) s.old).0 }
+    ensures state { s.new ≡ (rv.kw_typed (rv.reval f) c.now g.now (reverse blks) (reverse ks, reverse ps) (rv.value ty) s.old).1 }
+{
+    match args_r(f, c, ks, s) {
+        Flow::Val(kv) => match values_r(f, c, blks, s) {
+            Flow::Val(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
+                Flow::Val(t) => {
+                    let mut one: Vec<Value> = Vec::new();
+                    one.push(t);
+                    match value_call_r(ty, one, s) {
+                        Flow::Val(nv) => match args_r(f, c, ps, s) {
+                            Flow::Val(pv) => kw_res(callee_r(c, g, s), &nv, &pv, s),
+                            Flow::Stop(sx) => Flow::Stop(sx),
+                        },
+                        other => other,
+                    }
+                }
+                other => other,
+            },
+            Flow::Stop(sx) => Flow::Stop(sx),
+        },
+        Flow::Stop(sx) => Flow::Stop(sx),
+    }
+}
+
+/// A call with keyword values named `ns` (`rv.kw_r`): the first pass, the `NamedTuple` type, then the rest
+/// (`kw_rest`).
+fn kw_r(f: u64, c: &RCtx, g: &Res, rev: Vec<CallArg>, ns: Vec<Vec<u8>>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) ns s.old).0 }
+    ensures state { s.new ≡ (rv.kw_r (rv.reval f) c.now g.now (reverse rev) ns s.old).1 }
 {
     let mut blks: Vec<Res> = Vec::new();
     match prep_r(f, c, rev, s, &mut blks) {
-        Prep::Prepped(ks, ps) => match args_r(f, c, ks, s) {
-            Flow::Val(kv) => match values_r(f, c, blks, s) {
-                Flow::Val(bv) => match invoke_r(b"tuple", append_vals(kv, bv), s) {
-                    Flow::Val(_) => match args_r(f, c, ps, s) {
-                        Flow::Val(_) => Flow::Stop(Stop::Threw(eval::eval_ir::kw_read_error(&callee_r(c, g, s)))),
-                        Flow::Stop(sx) => Flow::Stop(sx),
-                    },
-                    other => other,
-                },
-                Flow::Stop(sx) => Flow::Stop(sx),
-            },
+        Prep::Prepped(ks, ps) => match kw_type_r(ns, s) {
+            Flow::Val(ty) => kw_rest(f, c, g, ty, ks, ps, blks, s),
             Flow::Stop(sx) => Flow::Stop(sx),
         },
         Prep::Stop(sx) => Flow::Stop(sx),
@@ -772,7 +844,7 @@ fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.store_global x.now v s.old).0 }
     ensures state { s.new ≡ (rv.store_global x.now v s.old).1 }
 {
-    if process::assignable(process::find(&s.process.globals, x)) {
+    if process::assignable(process::find(globals_of(&s.process), x)) {
         process::assign(&mut s.process.globals, x, v.clone());
         Flow::Val(v)
     } else {
@@ -919,6 +991,27 @@ fn jump_r(j: Flow<Value>, c: &RCtx, s: &RState) -> Flow<Value>
     ensures { result ≡ (rv.jump_r j c.now s.now).0 }
 {
     if c.in_loop { j } else { Flow::Stop(Stop::Threw(Exception::Unsupported)) }
+}
+
+/// `break` (`rv.break_r`, #962): in a loop, its value, then the loop's exit with it.
+fn break_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.break_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.break_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => jump_r(Flow::Stop(Stop::Broke(Value::Nothing)), c, s),
+        Some(x) => {
+            // Outside a loop, `jump_r`'s refusal, the value not run.
+            if !c.in_loop {
+                return jump_r(Flow::Stop(Stop::Broke(Value::Nothing)), c, s);
+            }
+            match reval(f, c, x, s) {
+                Flow::Val(v) => Flow::Stop(Stop::Broke(v)),
+                other => other,
+            }
+        }
+    }
 }
 
 /// `return x` (`rv.return_r`).
@@ -1245,7 +1338,7 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Valu
         let Some(body) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
         while_r(f, f, c, &k, &body, s)
     } else if same_head(h, Head::Token(TokenKind::KwBreak)) {
-        jump_r(Flow::Stop(Stop::Broke(Value::Nothing)), c, s)
+        break_r(f, c, rev, s)
     } else if same_head(h, Head::Token(TokenKind::KwContinue)) {
         jump_r(Flow::Stop(Stop::Continued), c, s)
     } else if same_head(h, Head::Token(TokenKind::KwReturn)) {

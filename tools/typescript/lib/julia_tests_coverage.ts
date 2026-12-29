@@ -13,6 +13,7 @@
  * to name a refusal's issues in, the export out, sorted, so that the same run gives the same bytes.
  */
 import { byCodePoint } from "./toolkit.ts";
+import { devBlockerOf } from "./verne_dev.ts";
 
 /** A row of `areas.tsv`. */
 export interface AreaRule {
@@ -104,19 +105,56 @@ export interface Blocker {
   issues: string;
 }
 
+/**
+ * The modules a program's `using` and `import` statements load, each `KEYWORD PATH` (`using Random`,
+ * `import Base.Ryu`, `using .Mod`), a statement continued over lines (`import Base: a,` and its next
+ * line) read whole: `import Base: a, b` loads `Base`, `using A, B as C` loads `A` and `B`.
+ */
+export function loads(program: string): string[] {
+  const out = new Set<string>();
+  const lines = program.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^\s*(using|import)\s+(.*)$/.exec(lines[i] ?? "");
+    if (m === null) continue;
+    let rest = (m[2] ?? "").replace(/#.*$/, "");
+    while (/[,:]\s*$/.test(rest) && i + 1 < lines.length) rest += ` ${(lines[++i] ?? "").replace(/#.*$/, "").trim()}`;
+    const colon = /(?<!\.):/.exec(rest);
+    const paths = colon !== null ? [rest.slice(0, colon.index)] : rest.split(",");
+    for (const p of paths) {
+      const path = (p.trim().split(/\s+as\s+/)[0] ?? "").trim().replace(/\.:.*$/, "");
+      if (/^\.*\w+(\.\w+)*$/.test(path)) out.add(`${m[1]} ${path}`);
+    }
+  }
+  return [...out];
+}
+
+/** A load's blocker: `load:` and the module's path (`load:Random`, `load:Base.Ryu`), or `load:.` for any of the program's own modules. */
+export const loadBlocker = (load: string) => {
+  const path = load.split(" ")[1] ?? "";
+  return `load:${path.startsWith(".") ? "." : path}`;
+};
+
 /** The most blockers kept for a file or an area. */
 export const TOP_BLOCKERS = 3;
 
 /**
  * A refused program's blocker, from its detail: its refusal code (`R3001`, #2544), or what Verne named
- * without a code (`lacks include` is `name:include`, as `blockers.tsv` and `rank` name it; any other text
- * as written, cut at 80 characters).
+ * without a code (`lacks include` is `name:include`, as `blockers.tsv` and `rank` name it), or for a
+ * refusal with neither, what Verne's development mode named (`at:STATEMENT` or `exception:SHOW`, #2879;
+ * `lib/verne_dev.ts`), a `using` or `import` statement as the first module it loads (`load:Dates`,
+ * `load:Base.Ryu`; `loadBlocker`); any other text as written, cut at 80 characters.
  */
 export function blockerOf(detail: string): string {
   const code = /\[R(\d+)\]/.exec(detail);
   if (code) return `R${code[1]}`;
   const lack = /^lacks (\S+)$/.exec(detail);
   if (lack) return `name:${lack[1]}`;
+  const dev = devBlockerOf(detail);
+  // A `using` or `import` refused is the module it loads, as `rank` and `blockers.tsv` name it (`at:using
+  // Dates` is `load:Dates`), so that its row's issues come with it.
+  const load = dev !== null && /^at:(?:using|import)\s/.test(dev) ? loads(dev.slice(3))[0] : undefined;
+  if (load !== undefined) return loadBlocker(load);
+  if (dev !== null) return dev;
   const text = detail.trim() === "" || detail.trim() === "(unnamed)" ? "(no refusal code)" : detail.trim();
   return text.length > 80 ? `${text.slice(0, 79)}…` : text;
 }

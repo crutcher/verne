@@ -101,12 +101,8 @@ function chk(x, g)
         f isa Symbol || return refuse("a call of a non-name")
         haskey(g, f) && return refuse("a call of a declared name")
         any(a -> a isa Expr && a.head === :parameters, x.args[2:end]) && return refuse("arguments after `;`")
-        if any(a -> a isa Expr && a.head === :kw, x.args[2:end])
-            for a in x.args[2:end]
-                t = chk(a isa Expr && a.head === :kw ? a.args[2] : a, g); t === nothing && return nothing
-            end
-            return :None
-        end
+        # A keyword call may return a value (`string(n; base)`, #2046), and the kernel doesn't type it yet.
+        any(a -> a isa Expr && a.head === :kw, x.args[2:end]) && return refuse("a keyword call")
         ts = Symbol[]
         for a in x.args[2:end]
             t = chk(a, g); t === nothing && return nothing

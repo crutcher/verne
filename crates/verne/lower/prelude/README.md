@@ -26,7 +26,9 @@ globals are Base's and a name it binds is Base's own, Base sealed after it (lowe
 source"). It is program code that eval runs: no
 axiom and no trusted table, and the pin is about fidelity to rc1, not soundness. Its statements may add
 methods to functions Base already binds, and bind Base's own helpers (`_findfirst_rec`), which Main sees
-only where Base exports the name.
+only where Base exports the name. Every block must run: `base_process` keeps whatever process the run
+leaves, so a statement Verne refuses or that throws would silently lose every block after it. lower's test
+`the_prelude_runs_to_its_end` fails instead, naming what stopped it (#2832).
 
 **When it is reached.** The host's builtins answer first. A builtin of Base's whose inner call meets a
 method of the program's (`first` of a program's iterator calls the program's `iterate`) refuses with
@@ -45,10 +47,11 @@ until Verne runs that text.
 | Block | rc1 | Reached by |
 |---|---|---|
 | `getproperty(x::Module, f::Symbol)`, `getproperty(x::Type, f::Symbol)`, `getproperty(x::Tuple, f::Int)`, `getproperty(x, f::Symbol)` | `base/Base_compiler.jl:52-53`, `:56`, `:59` | every `a.x` and `getproperty(a, k)`: the builtin, a stand-in that still answers runs with no prelude, defers once Base's source is loaded (R1507, `reflect::defers_getproperty`, #2731). The methods call the primitive `getfield`, which reads a field by its name (`reflect::getfield_p`). A module's call is still the builtin's module path. Conformance `run/base_getproperty.jl`. Removing the row waits on #2748 |
+| `struct IncludeInto <: Function` | `base/Base_compiler.jl:32-35` | each module's `include`: `new` of it, given the module, bound as a constant of Main once Base's source has run and of every `module` but a `baremodule` (`eval::modules::standard_imports`, as 1.14's `jl_add_standard_imports`, #2355). It prints `Main.include` (`builtins::into_name`, rc1's `show(io, ::IncludeInto)`); a call through it is refused (R5), and a top-level `include(path)` is the session's. Conformance `run/main_include.jl` |
 | `first(itr)` | `base/abstractarray.jl:474-478` | `first` of a program's iterator: conformance `run/base_method_first.jl`, `run/base_method_first_more.jl` (the builtin defers, R1507) |
 | `indexed_iterate(I, i)`, `indexed_iterate(I, i, state)` | `base/tuple.jl:163-172` | destructuring a program's iterator, and `Base.indexed_iterate` called on one: conformance `run/base_method_destructure.jl`, `run/base_method_destructure_more.jl` (the builtin's `iterate` meets the program's method and defers, R1507) |
 | `findfirst(f::Function, t::Tuple)`, `findlast(f::Function, t::Tuple)`, with Base's helpers `_findfirst_rec`, `_findfirst_loop`, `_findlast_rec`, `_findlast_loop` | `base/tuple.jl:527-547` | `findfirst`/`findlast` of a predicate over a tuple: the builtin, a stand-in for strings' methods, defers (R1507, `builtins::prelude_call`). Conformance `run/base_find_tuple.jl`. A tuple of 32 or more needs `eachindex`, refused (R2500) |
 | `revargs`, `reverse(t::Tuple)` | `base/tuple.jl:673-676` | `reverse` of a tuple: the builtin defers (R1507). Conformance `run/base_find_tuple.jl` |
 | `argtail`, `tail(x::Tuple)`, `tail(::Tuple{})` | `base/essentials.jl:523`, `:541-542` | Base's own helper, which `_findfirst_rec` calls, and `Base.tail` |
-| `Exception`, `ErrorException(msg)`, `ArgumentError(msg)` (types, with their inner constructors) | `base/boot.jl:464-468`, `:544-547` | Core's exception types as values (#2732): conformance `run/exception_values.jl`. `throw` of one is refused (R1016) until its report is its own `showerror`. `error(msg...)` (`base/error.jl:47-57`) can't come yet: its `Vararg{Any,N} where {N}` signature is refused, and a refused prelude statement would stop the prelude |
+| `Exception`, `ErrorException(msg)`, `ArgumentError(msg)` (types, with their inner constructors) | `base/boot.jl:464-468`, `:544-547` | Core's exception types as values (#2732): conformance `run/exception_values.jl`. `throw` of Base's own `ErrorException` or `ArgumentError` is base's exception, reported by its own `showerror` (`reflect::throw_p`; conformance `reports/throw_error_exception.jl`, `throw_argument_error.jl`); a program's own type of that name is thrown as it is (`throw_own_error_exception.jl`). `error(msg...)` (`base/error.jl:47-57`) can't come yet: its `Vararg{Any,N} where {N}` signature is refused, and a refused prelude statement fails `the_prelude_runs_to_its_end` (#2832) |
 | `isnothing(x)` | `base/some.jl:67` | an export Verne didn't hold (R2500), now Base's own binding, which Main sees: rc1's only method |

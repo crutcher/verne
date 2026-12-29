@@ -27,7 +27,7 @@ from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from RattleGenerated.Prelude use min
 from Rattle.base.specs use Value, bool, int, nothing, ok, thrown, symbol
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit, int as lit_int
 from Rattle.syntax.specs.Literal use IntLiteral
@@ -35,7 +35,7 @@ from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, t
 from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit
 from text.TextBytes use bytes
-from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, KwTry, KwCatch, Dot
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use main, base, core
@@ -43,7 +43,7 @@ from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear, l_declare_function,
     l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct, l_declare_const, l_reserve_struct, l_fill_struct, l_declare_global, l_static_param,
-    l_leave, l_pop_exception
+    l_leave, l_pop_exception, l_enter, l_the_exception
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new, r_where, r_static
@@ -113,10 +113,11 @@ abbrev pub place : ℕ → Build → Build
 place l b = record { items = Build.items b ++ (label l ∷ []); temps = Build.temps b; labels = Build.labels b; extra = Build.extra b;
   base = Build.base b; defs = Build.defs b }
 
--- The bindings' slots, and the labels that continue and break each enclosing loop, the innermost first.
+-- The bindings' slots, and for each enclosing loop, the innermost first, the labels that continue and
+-- break it and the slot its value is left in (#962: a `break` sets it, as the loop's normal exit does).
 pub record Ctx : Type 0 where
   pub slots : ℕ
-  pub loops : List (ℕ × ℕ)
+  pub loops : List (ℕ × ℕ × ℕ)
   -- The innermost `for`'s element, which its variable takes (`nothing` outside one).
   pub elem : LOperand
   -- Inside an index of `x[i, ...]` (#417): `x`'s value, which `end` and `begin` there are the
@@ -160,6 +161,13 @@ abbrev pub merge_slot : Ctx → Build → ℕ × Build
 merge_slot c b = (sat_add (sat_add (Ctx.slots c) (Build.extra b)) 1,
   record { items = Build.items b; temps = Build.temps b; labels = Build.labels b; extra = sat_add (Build.extra b) 1;
            base = Build.base b; defs = Build.defs b })
+
+-- The frame holds slot `s`: `extra` at least `s`'s place past the bindings' slots (#962). A `break` writes
+-- its loop's result slot, which `merge_slot` made before the loop's body, so there this changes nothing;
+-- it makes the slot's range a fact of the `break` itself, rather than one carried down from its loop.
+abbrev pub hold_slot : Ctx → ℕ → Build → Build
+hold_slot c s b = record { items = Build.items b; temps = Build.temps b; labels = Build.labels b;
+  extra = cond (ltb (Build.extra b) (s - Ctx.slots c)) (s - Ctx.slots c) (Build.extra b); base = Build.base b; defs = Build.defs b }
 
 abbrev pub nothing_op : LOperand
 nothing_op = l_literal nothing
@@ -227,6 +235,39 @@ is_block other = false
 -- A `parameters` entry's value: a keyword's, or a bare name's own (`f(; y)` is `f(; y = y)`).
 abbrev pub entry_val : Res → Res
 entry_val e = elim (kw_of (rspine e)) [ | some v ↦ v | none ↦ e ]
+
+-- A keyword's name, as desugaring quotes it (`kw`'s first part, #2046).
+abbrev pub key_name : Res → List ℕ
+key_name (r_quoted x) = x
+key_name other = []
+
+-- A keyword argument's name, by its spine, `(kw :k v)`: `k`; any other spine's, none (`[]`).
+abbrev pub kw_name : Res × List Res → List ℕ
+kw_name (r_kw, (k ∷ v ∷ [])) = key_name k
+kw_name other = []
+
+-- A `parameters` entry's name: its keyword's (desugaring names each entry, #2046).
+abbrev pub entry_name : Res → List ℕ
+entry_name e = kw_name (rspine e)
+
+-- An argument's keyword names: an inline keyword's (`arg_ikeys`); a block's entries' (`arg_bkeys`).
+abbrev pub arg_ikeys : Res → List (List ℕ)
+arg_ikeys a = elim (kw_of (rspine a)) [ | some v ↦ entry_name a ∷ [] | none ↦ [] ]
+
+abbrev pub arg_bkeys : Res → List (List ℕ)
+arg_bkeys a = elim (kw_of (rspine a)) [ | some v ↦ [] | none ↦ cond (is_block (rspine a).0) (map entry_name (rspine a).1) [] ]
+
+abbrev pub ikeys : List Res → List (List ℕ)
+ikeys [] = []
+ikeys (a ∷ rest) = arg_ikeys a ++ ikeys rest
+
+abbrev pub bkeys : List Res → List (List ℕ)
+bkeys [] = []
+bkeys (a ∷ rest) = arg_bkeys a ++ bkeys rest
+
+-- A call's keyword names, in the order of its keyword values: the inline keywords', then the blocks'.
+abbrev pub kw_names : List Res → List (List ℕ)
+kw_names args = ikeys args ++ bkeys args
 
 -- A call's argument, sorted: an inline keyword's value, a positional argument, or a block's values.
 pub data CallArg : Type 0 where
@@ -303,15 +344,29 @@ arg_op go c (arg_later v) b = go c v b
 abbrev pub arg_ops : (Ctx → Res → Build → LOperand × Build) → Ctx → List Arg → Build → List LOperand × Build
 arg_ops go c xs b = mapM pst-core (arg_op go c) xs b
 
--- `f(args...; kws...)`, as Julia 1.14 lowers it: the first pass; the keyword values, the inline
--- keywords' then the blocks', and their tuple (Julia's `NamedTuple`); then `f`, the callee's operand, read
--- into a statement of its own (#700, 1.14's `%9 = Main.f`); then `Core.kwcall(nt, f, args...)`.
-abbrev pub kw_node : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → List CallArg → Build → LOperand × Build
-kw_node go c f items b =
+-- The keywords' names, each a symbol's literal.
+abbrev pub sym_ops : List (List ℕ) → List LOperand
+sym_ops [] = []
+sym_ops (x ∷ xs) = l_literal (symbol x) ∷ sym_ops xs
+
+-- The keywords' `NamedTuple` type, as 1.14 lowers it (#2046): `Core.tuple(:a, …)` of their names, then
+-- `Core.apply_type(Core.NamedTuple, %t)`.
+abbrev pub kw_type : List (List ℕ) → Build → LOperand × Build
+kw_type ns b = let t = call_of (l_global core (bytes "tuple")) (sym_ops ns) b in
+  call_of (l_global core (bytes "apply_type")) (l_global core (bytes "NamedTuple") ∷ t.0 ∷ []) t.1
+
+-- `f(args...; kws...)`, as Julia 1.14 lowers it: the first pass; the keywords' `NamedTuple` type, named
+-- `ns` (`kw_type`, #2046); the keyword values, the inline keywords' then the blocks', and their tuple;
+-- the type called on it, the named tuple; then `f`, the callee's operand, read into a statement of its
+-- own (#700, 1.14's `%12 = Main.f`); then `Core.kwcall(nt, f, args...)`.
+abbrev pub kw_node : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → List CallArg → List (List ℕ) → Build → LOperand × Build
+kw_node go c f items ns b =
   let p = prep go c items b in
-  let ki = arg_ops go c p.0.0 p.1 in
+  let ty = kw_type ns p.1 in
+  let ki = arg_ops go c p.0.0 ty.1 in
   let kb = values go c (blocks_of items) ki.1 in
-  let nt = call_of (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 in
+  let vt = call_of (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 in
+  let nt = call_of ty.0 (vt.0 ∷ []) vt.1 in
   let rp = arg_ops go c p.0.1 nt.1 in
   let g = emit (l_atom f) rp.1 in
   emit (l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ g.0 ∷ rp.0)) g.1
@@ -320,7 +375,7 @@ kw_node go c f items b =
 -- the call of the value read (#667, 667c-2, as 1.14's `%1 = Main.f`); with keyword values, `kw_node`. An
 -- empty block (`f(;)`) is no argument.
 abbrev pub call_read : (Ctx → Res → Build → LOperand × Build) → Ctx → LOperand → List Res → Build → LOperand × Build
-call_read go c f args b = cond (has_kw (classify args)) (kw_node go c f (classify args) b)
+call_read go c f args b = cond (has_kw (classify args)) (kw_node go c f (classify args) (kw_names args) b)
   (let g = emit (l_atom f) b in
    let r = values go c (pos_of (classify args)) g.1 in emit (l_call (g.0 ∷ r.0)) r.1)
 
@@ -555,16 +610,19 @@ if_node go c (k ∷ t ∷ rest) b =
   meet s.0 le.0 (set_to s.0 rx.0 rx.1)
 if_node go c other b = unsupported b
 
--- `while`: the condition at the top; `continue` goes there, and `break` past the loop.
+-- `while`: the condition at the top; `continue` goes there, and `break` past the loop. The loop's value
+-- is its result slot's, read past the loop: `nothing`, set before the condition's branch out, or a
+-- `break`'s value (#962).
 abbrev pub while_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
 while_node go c (k ∷ body ∷ []) b =
   let top = new_label b in
   let ex = new_label top.1 in
-  let rk = go c k (place top.0 ex.1) in
-  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
+  let r = merge_slot c ex.1 in
+  let rk = go c k (place top.0 r.1) in
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (top.0, ex.0, r.0) ∷ Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
     pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
-  let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) rk.1) in
-  (nothing_op, place ex.0 (emit_ (l_goto top.0) rb.1))
+  let rb = go inner body (emit_ (l_gotoifnot rk.0 ex.0) (set_to r.0 nothing_op rk.1)) in
+  meet r.0 ex.0 (emit_ (l_goto top.0) rb.1)
 while_node go c other b = unsupported b
 
 -- ---- Leaving `try` blocks (#2091), as `linear_ir.jl:192` and `:248` do
@@ -597,11 +655,19 @@ loop_tries c = take (length (Ctx.tries c) - Ctx.mark c) (Ctx.tries c)
 abbrev pub exit_blocks : List (Bool × LOperand) → Build → Build
 exit_blocks ts b = leave_all (handlers_of ts) (pop_to (outer_catch ts) b)
 
--- `break` and `continue` (`true`), out of the `try` blocks inside the loop; outside a loop unsupported.
-abbrev pub jump_node : Bool → Ctx → Build → LOperand × Build
-jump_node is_continue c b = elim (Ctx.loops c) [
+-- A `break`'s end, given its value `v` (the value's operand and the build after its code): the loop `l`'s
+-- result slot set to it (`hold_slot` keeps the slot among the frame's), then out of the `try` blocks inside
+-- the loop and the jump to its exit.
+abbrev pub break_to : Ctx → ℕ × ℕ × ℕ → LOperand × Build → LOperand × Build
+break_to c l v = (nothing_op, emit_ (l_goto l.1) (exit_blocks (loop_tries c) (set_to l.2 v.0 (hold_slot c l.2 v.1))))
+
+-- `break` and `continue` (`true`), outside a loop unsupported: out of the `try` blocks inside the loop, a
+-- jump to the innermost loop's exit or top. A `break` first evaluates its value (`break _ v`, #962; `nothing` with none, as `else_part`
+-- gives), which the loop's result slot then holds (`break_to`).
+abbrev pub jump_node : (Ctx → Res → Build → LOperand × Build) → Bool → Ctx → List Res → Build → LOperand × Build
+jump_node go is_continue c args b = elim (Ctx.loops c) [
   | [] ↦ unsupported b
-  | l ∷ ls ↦ (nothing_op, emit_ (l_goto (cond is_continue l.0 l.1)) (exit_blocks (loop_tries c) b))
+  | l ∷ ls ↦ cond is_continue (nothing_op, emit_ (l_goto l.0) (exit_blocks (loop_tries c) b)) (break_to c l (else_part go c args b))
 ]
 
 -- Out of every `try` block by a `return`: one `leave` of every handler, then `pop_exception` to the
@@ -614,6 +680,36 @@ abbrev pub return_node : (Ctx → Res → Build → LOperand × Build) → Ctx �
 return_node go c [] b = (nothing_op, emit_ (l_ret nothing_op) (exit_all c b))
 return_node go c (x ∷ xs) b = let r = go c x b in (nothing_op, emit_ (l_ret r.0) (exit_all c r.1))
 
+-- ---- `try`/`catch` (#2091), as `linear_ir.jl:571` lowers one for its value
+
+-- The context inside a `try` block whose handler's `enter` is `h`: its body (`false`) or its `catch`
+-- block (`true`).
+abbrev pub in_try : Ctx → Bool → LOperand → Ctx
+in_try c k h = record { slots = Ctx.slots c; loops = Ctx.loops c; elem = Ctx.elem c; target = Ctx.target c;
+  pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c;
+  tries = (k, h) ∷ Ctx.tries c; mark = Ctx.mark c }
+
+-- After the body `rb`: with no `else`, its value into `s`, then the handler `h` left; with one, `h` left
+-- first, then the `else`'s value into `s`, outside the `try` block.
+abbrev pub try_else : (Ctx → Res → Build → LOperand × Build) → Ctx → ℕ → LOperand → List Res → LOperand × Build → Build
+try_else go c s h [] rb = emit_ (l_leave (h ∷ [])) (set_to s rb.0 rb.1)
+try_else go c s h (x ∷ xs) rb = let rx = go c x (emit_ (l_leave (h ∷ [])) rb.1) in set_to s rx.0 rx.1
+
+-- `try`'s body, `catch` block and `else`, if any (the head `KwCatch`): `enter` the handler, whose catch
+-- block starts at `lc`; the body; `leave`; then the catch block, which ends in `pop_exception`. Both
+-- branches meet at `le` with the value in a slot.
+abbrev pub try_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+try_node go c (body ∷ ca ∷ rest) b =
+  let lc = new_label b in
+  let le = new_label lc.1 in
+  let s = merge_slot c le.1 in
+  let h = emit (l_enter lc.0) s.1 in
+  let rb = go (in_try c false h.0) body h.1 in
+  let b1 = place lc.0 (emit_ (l_goto le.0) (try_else go c s.0 h.0 rest rb)) in
+  let rc = go (in_try c true h.0) ca b1 in
+  meet s.0 le.0 (emit_ (l_pop_exception h.0) (set_to s.0 rc.0 rc.1))
+try_node go c other b = unsupported b
+
 -- An inner node, by its head.
 abbrev pub node : (Ctx → Res → Build → LOperand × Build) → Ctx → Head → List Res → Build → LOperand × Build
 node go c h args b =
@@ -624,14 +720,16 @@ node go c h args b =
   cond (same_head h Comparison) (chain_node go c args b) (
   cond (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) (if_node go c args b) (
   cond (same_head h (HeadToken KwWhile)) (while_node go c args b) (
-  cond (same_head h (HeadToken KwBreak)) (jump_node false c b) (
-  cond (same_head h (HeadToken KwContinue)) (jump_node true c b) (
+  cond (same_head h (HeadToken KwBreak)) (jump_node go false c args b) (
+  cond (same_head h (HeadToken KwContinue)) (jump_node go true c args b) (
   cond (same_head h (HeadToken KwReturn)) (return_node go c args b) (
   cond (same_head h Tuple) (tuple_node go c args b) (
   cond (same_head h Ref) (ref_node go c args b) (
   cond (same_head h Curly) (curly_node go c args b) (
   cond (same_head h (HeadToken Dot)) (dot_node go c args b) (
-  cond (same_head h StringLit) (string_node go c args b) (unsupported b)))))))))))))))
+  cond (same_head h StringLit) (string_node go c args b) (
+  cond (same_head h (HeadToken KwCatch)) (try_node go c args b) (
+  cond (same_head h (HeadToken KwTry)) (emit l_the_exception b) (unsupported b)))))))))))))))))
 
 -- An application by its spine: a node if its bottom is a head.
 abbrev pub app_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Res × List Res → Build → LOperand × Build
@@ -720,9 +818,13 @@ destructure_node go unp c p v b =
 -- `getfield(next, 1)` and `getfield(next, 2)`, and the variable takes the element in the body
 -- (`take_slot`, `take_global`); `continue` goes on to `next = iterate(it, state)`, then the top, and
 -- `break` past the loop, or for a later spec of the same `for` (`later`), past the whole of it (the
--- enclosing loop's). Its value is `nothing`.
+-- enclosing loop's). Its value is its result slot's, as `while_node`'s is; a `break` in a later spec
+-- sets the whole `for`'s (`result_of`).
 abbrev pub break_of : Bool → Ctx → ℕ → ℕ
 break_of later c ex = cond later (elim (Ctx.loops c) [ | [] ↦ ex | l ∷ ls ↦ l.1 ]) ex
+
+abbrev pub result_of : Bool → Ctx → ℕ → ℕ
+result_of later c r = cond later (elim (Ctx.loops c) [ | [] ↦ r | l ∷ ls ↦ l.2 ]) r
 
 abbrev pub for_node : (Ctx → Res → Build → LOperand × Build) → Ctx → Bool → Res → Res → Build → LOperand × Build
 for_node go c later it body b =
@@ -732,16 +834,17 @@ for_node go c later it body b =
   let top = new_label (set_to m.0 s0.0 s0.1) in
   let cont = new_label top.1 in
   let ex = new_label cont.1 in
-  let n = emit (l_atom (l_slot m.0)) (place top.0 ex.1) in
+  let r = merge_slot c ex.1 in
+  let n = emit (l_atom (l_slot m.0)) (place top.0 r.1) in
   let done = call_of (l_global base (bytes "===")) (n.0 ∷ nothing_op ∷ []) n.1 in
   let going = call_of (l_global base (bytes "!")) (done.0 ∷ []) done.1 in
-  let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) going.1) in
+  let e = field_op n.0 1 (emit_ (l_gotoifnot going.0 ex.0) (set_to r.0 nothing_op going.1)) in
   let st = field_op n.0 2 e.1 in
-  let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0) ∷ Ctx.loops c; elem = e.0;
+  let inner : Ctx = record { slots = Ctx.slots c; loops = (cont.0, break_of later c ex.0, result_of later c r.0) ∷ Ctx.loops c; elem = e.0;
     target = Ctx.target c; pos = Ctx.pos c; count = Ctx.count c; ssa = Ctx.ssa c; toplevel = Ctx.toplevel c; statics = Ctx.statics c; tries = Ctx.tries c; mark = length (Ctx.tries c) } in
   let rb = go inner body st.1 in
   let s1 = call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (place cont.0 rb.1) in
-  (nothing_op, place ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1)))
+  meet r.0 ex.0 (emit_ (l_goto top.0) (set_to m.0 s1.0 s1.1))
 
 -- ---- Lowering
 

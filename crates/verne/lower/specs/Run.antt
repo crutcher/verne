@@ -13,9 +13,9 @@
 from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌
 from std.Logic use ◌⊎◌
 from std.List use List, [], ◌∷◌, ◌++◌, reverse, map
-from std.Bool use Bool, cond, true, false, ◌&&◌, not
-from Rattle.syntax.types use tree-Head as Head, Toplevel, Token as HeadToken, Call
-from Rattle.lexer.types use KwModule, KwExport, KwPublic, KwUsing, Dot
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
+from Rattle.syntax.types use tree-Head as Head, Toplevel, Token as HeadToken, Call, Macrocall
+from Rattle.lexer.types use KwModule, KwExport, KwPublic, KwUsing, Dot, KwImport, Colon, KwAs
 from Rattle.lexer.specs.Lex use same
 from native.Bool use eqb, ltb
 from Rattle.ir.specs use user, base as m_base
@@ -30,11 +30,12 @@ from Rattle.eval.specs.Process use Process, Global, emit, uncaught, start, assig
 from Rattle.eval.specs.Process use Gen, set_naming
 use Rattle.eval.specs.Process as pr
 use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Seen as sn
 from Rattle.lower.specs.Closures use named
 from Rattle.eval.specs.EvalIr use eval_ir, eval_ir_in, finished, out_of_fuel, Result as RunResult, prog_bodies,
     Machine, State as MState, s_run, depth, weight, out_of_calls
 from Rattle.eval.specs.Lemmas.Trace use after
-from Rattle.lower.specs.Desugar use desugar, has_def
+from Rattle.lower.specs.Desugar use desugar, has_def, doc_macro, doc_parts
 from Rattle.lower.specs.Scopes use resolve, State, Error, Res
 from RattleGenerated.Prelude use Result, Ok, Err
 from Rattle.lower.specs.Lower use lower, lower_at, defs_at, body_of, Def
@@ -60,7 +61,7 @@ pub data Ended : Type 0 where
 -- warning. A typed global counts, declared or assigned (#2351): 1.14 makes it `PARTITION_KIND_GLOBAL`.
 abbrev pub names : List Global → List (List ℕ)
 names [] = []
-names (g ∷ gs) = elim (Global.kind g) [ | assigned v ↦ Global.name g ∷ names gs | constant v ↦ names gs | declared ↦ names gs | imported ↦ names gs
+names (g ∷ gs) = elim (Global.kind g) [ | assigned v ↦ Global.name g ∷ names gs | constant v ↦ names gs | declared ↦ names gs | imported j m x ↦ names gs
   | typed h ov ↦ Global.name g ∷ names gs ]
 
 -- The base a statement's methods are numbered from: the program's bodies so far, `k`, if it defines
@@ -139,11 +140,15 @@ next_bodies none false xs = none
 next_bodies none true xs = some xs
 next_bodies (some bs) d xs = some (bs ++ xs)
 
--- How a statement's run ends: out of fuel, an exception (recorded as uncaught), or a value.
+-- How a statement's run ends: out of fuel, an exception (recorded as uncaught), or a value. The exception is
+-- as Main sees it then (#2844, `Seen.report_view`): its report writes a type Main sees by name bare.
 abbrev pub ended_of : RunResult × Process → Step
 ended_of r = elim r.0 [
   | out_of_fuel ↦ stop ran_out r.1
-  | finished o ↦ elim o [ | thrown y ↦ stop (ran (thrown y)) (emit (uncaught y) r.1) | ok w ↦ go_on w r.1 ]
+  | finished o ↦ elim o [
+      | thrown y ↦ stop (ran (thrown (sn.report_view (sn.main_pairs r.1) y))) (emit (uncaught (sn.report_view (sn.main_pairs r.1) y)) r.1)
+      | ok w ↦ go_on w r.1
+    ]
 ]
 
 -- The bindings of the module the statements run in (#2353): Main's, a user module's inside it, or Base's own while
@@ -187,6 +192,11 @@ pub data Marker : Type 0 where
   publish : Bool → List (List ℕ) → Marker
   -- `using` of its paths, each its leading dots and its names (#2354): `using ..A.B` is `(2, [A, B])`.
   using_m : List (ℕ × List (List ℕ)) → Marker
+  -- `import` of its paths, each its module's dots and names, its last name and the name it binds (#2354,
+  -- layer 3): `import ..A.b as c` is `(2, [A], b, c)`.
+  import_m : List (ℕ × List (List ℕ) × List ℕ × List ℕ) → Marker
+  -- `import P: …` (`true`) or `using P: …`, with `P`'s dots and names, and each name and the name it binds.
+  names_m : Bool → ℕ → List (List ℕ) → List (List ℕ × List ℕ) → Marker
 
 -- Whether an expression is `module`'s head.
 abbrev pub module_head : a.Expr → Bool
@@ -266,21 +276,85 @@ abbrev pub using_of : a.Expr → Option (List (ℕ × List (List ℕ)))
 using_of (a.app f x) = elim (using_of f) [ | some ps ↦ elim (path_of x) [ | some q ↦ some (ps ++ (q ∷ [])) | none ↦ none ] | none ↦ none ]
 using_of other = cond (using_head other) (some []) none
 
+-- Whether an expression is `import`'s head (#2354, layer 3).
+abbrev pub import_head : a.Expr → Bool
+import_head (a.head h sp) = same_head h (HeadToken KwImport)
+import_head other = false
+
+-- Whether an expression is the head of an import's names from a module, `:`.
+abbrev pub colon_head : a.Expr → Bool
+colon_head (a.head h sp) = same_head h (HeadToken Colon)
+colon_head other = false
+
+-- Whether an expression is `as`'s head.
+abbrev pub as_head : a.Expr → Bool
+as_head (a.head h sp) = same_head h (HeadToken KwAs)
+as_head other = false
+
+-- An import path split at its last name: its module's dots and names, and that name (`import A.b.c` is
+-- `(0, [A, b], c)`, `import .A` is `(1, [], A)`). A path that ends in dots is none.
+abbrev pub item_path : a.Expr → Option (ℕ × List (List ℕ) × List ℕ)
+item_path (a.app f (a.sym n sp)) = cond (eqb (dots_of n) 0) (elim (path_of f) [ | some r ↦ some (r.0, r.1, n) | none ↦ none ]) none
+item_path other = none
+
+-- `P as a`'s path split (`item_path`) and `a`, if it is one.
+abbrev pub as_of : a.Expr → Option (ℕ × List (List ℕ) × List ℕ × List ℕ)
+as_of (a.app (a.app h x) (a.sym n sp)) = cond (as_head h) (elim (item_path x) [ | some r ↦ some (r.0, r.1, r.2, n) | none ↦ none ]) none
+as_of other = none
+
+-- An import's path split (`item_path`), and the name it binds: its last, or `as`'s.
+abbrev pub item_of : a.Expr → Option (ℕ × List (List ℕ) × List ℕ × List ℕ)
+item_of e = elim (as_of e) [ | some r ↦ some r | none ↦ elim (item_path e) [ | some r ↦ some (r.0, r.1, r.2, r.2) | none ↦ none ] ]
+
+-- An `import` statement's paths in order (`import A.b as c, .D`), if all its arguments are paths.
+abbrev pub import_of : a.Expr → Option (List (ℕ × List (List ℕ) × List ℕ × List ℕ))
+import_of (a.app f x) = elim (import_of f) [ | some is ↦ elim (item_of x) [ | some i ↦ some (is ++ (i ∷ [])) | none ↦ none ] | none ↦ none ]
+import_of other = cond (import_head other) (some []) none
+
+-- A name brought in from a module (`x`, `y as z` in `import A: x, y as z`): a path of one name and no dots,
+-- and the name it binds.
+abbrev pub name_item : a.Expr → Option (List ℕ × List ℕ)
+name_item x = elim (item_of x) [ | some i ↦ cond (eqb i.0 0 && eqb (length i.1) 0) (some (i.2, i.3)) none | none ↦ none ]
+
+-- `:`'s module path and names, in order (`A: x, y as z`), if each is one.
+abbrev pub from_of : a.Expr → Option (ℕ × List (List ℕ) × List (List ℕ × List ℕ))
+from_of (a.app f x) = cond (colon_head f) (elim (path_of x) [ | some q ↦ some (q.0, q.1, []) | none ↦ none ])
+  (elim (from_of f) [ | some r ↦ elim (name_item x) [ | some i ↦ some (r.0, r.1, r.2 ++ (i ∷ [])) | none ↦ none ] | none ↦ none ])
+from_of other = none
+
+-- An `import P: …` (`true`) or `using P: …` statement's module path and names (#2354, layer 3).
+abbrev pub names_of : a.Expr → Option (Bool × ℕ × List (List ℕ) × List (List ℕ × List ℕ))
+names_of (a.app h x) = cond (import_head h || using_head h) (elim (from_of x) [ | some r ↦ some (import_head h, r.0, r.1, r.2) | none ↦ none ]) none
+names_of other = none
+
+-- A statement that brings names into the module the statements run in, if it is one: `using` of modules
+-- (`using_of`), `import` of paths (`import_of`), or names from a module (`names_of`).
+abbrev pub bring_of : a.Expr → Option Marker
+bring_of e = elim (using_of e) [
+  | some ps ↦ some (using_m ps)
+  | none ↦ elim (names_of e) [
+      | some r ↦ some (names_m r.0 r.1 r.2 r.3)
+      | none ↦ elim (import_of e) [ | some is ↦ some (import_m is) | none ↦ none ]
+    ]
+]
+
 -- What a statement does to the module the statements run in: `export` and `public` declare names in it,
--- `using` makes it see what modules export (#2354); else `module_marker`'s.
+-- `using` and `import` bring names into it (#2354, `bring_of`); else `module_marker`'s.
 abbrev pub marker_of : a.Expr → Option Marker
 marker_of e = elim (public_of e) [
   | some r ↦ some (publish r.0 r.1)
-  | none ↦ elim (using_of e) [ | some ps ↦ some (using_m ps) | none ↦ module_marker e ]
+  | none ↦ elim (bring_of e) [ | some mk ↦ some mk | none ↦ module_marker e ]
 ]
 
--- A marker done: `enter n bare` makes module `n` under the current one and runs in it (`pr.enter_module`, which
+-- A marker done: `enter n bare` makes module `n` under the current one, with its standard bindings, and runs in it (`md.enter_standard`, which
 -- may throw); `leave` runs in its parent again.
 abbrev pub marked : Marker → Process → Option Exception × Process
-marked (enter n bare) p = pr.enter_module n bare p
+marked (enter n bare) p = md.enter_standard n bare p
 marked leave p = (none, pr.leave_module p)
 marked (publish x ns) p = pr.declare_public x ns p
 marked (using_m ps) p = md.use_paths ps p
+marked (import_m is) p = md.import_paths is p
+marked (names_m x d ns ms) p = md.import_names x d ns ms p
 
 -- The statement a marker runs as, once done: `nothing`.
 abbrev pub nothing_stmt : a.Expr
@@ -311,15 +385,46 @@ abbrev pub top_head : a.Expr → Bool
 top_head (a.head h sp) = same_head h Toplevel
 top_head other = false
 
+-- Whether a macro call's head `hd` and name `m` are a docstring's, `Core.@doc` or `@doc` (#2828).
+abbrev pub doc_head : a.Expr → a.Expr → Bool
+doc_head (a.head h sp) m = same_head h Macrocall && doc_macro m
+doc_head other m = false
+
+-- Whether a statement is `module n … end` with `n` a symbol, which `open_go` opens.
+abbrev pub opens_module : a.Expr → Bool
+opens_module (a.app (a.app (a.app hd bl) nm) body) = elim (enters hd bl nm) [ | some n ↦ true | none ↦ false ]
+opens_module other = false
+
+-- A docstring on a module (#2828), `@doc`'s macro call (head `hd`, name `bl`) over the text `nm` and the
+-- module `body`: the text's parts (`doc_parts`: none for a plain string, an interpolated string's
+-- arguments), if `body` is a module that opens and the text is one lowering supports.
+abbrev pub doc_mod : a.Expr → a.Expr → a.Expr → a.Expr → Option (List a.Expr)
+doc_mod hd bl nm body = cond (opens_module body && doc_head hd bl) (doc_parts nm) none
+
+-- `ps` put before a list's last element.
+abbrev pub before_last : List a.Expr → List a.Expr → List a.Expr
+before_last ps [] = ps
+before_last ps (x ∷ []) = ps ++ (x ∷ [])
+before_last ps (x ∷ (y ∷ r)) = x ∷ before_last ps (y ∷ r)
+
+-- A statement `whole` that isn't a module, given `doc_mod` of it and its last argument opened (`xs`): a
+-- docstring on a module is the module opened, with the docstring's parts run in it after its body,
+-- before leaving it, as rc1's `Docs.moduledoc` pushes the `doc!` call that evaluates them to the end of
+-- the body. The text is dropped, as #2076's bootstrap rule drops a definition's: Verne keeps no docs
+-- yet. Any other statement is itself.
+abbrev pub doc_go : Option (List a.Expr) → a.Expr → List a.Expr → List a.Expr
+doc_go (some ps) whole xs = before_last ps xs
+doc_go none whole xs = whole ∷ []
+
 -- A top-level statement's statements (`true`), or a module body's (`false`), as they run (#2353):
 -- `module n … end` (a symbol `n`) is entering `n` (its head over its first two arguments), its body's
 -- statements, then leaving it (its head alone); any other statement is itself. A body is its block's
 -- arguments, each opened the same way, as 1.14 runs a module's body statement by statement
--- (`toplevel.c:596-616`).
+-- (`toplevel.c:596-616`). A docstring on such a module opens as the module does (`doc_go`, #2828).
 abbrev pub open_go : Bool → a.Expr → List a.Expr
 open_go true (a.app (a.app (a.app hd bl) nm) body) = elim (enters hd bl nm) [
   | some n ↦ a.app (a.app hd bl) nm ∷ (open_go false body ++ (hd ∷ []))
-  | none ↦ a.app (a.app (a.app hd bl) nm) body ∷ []
+  | none ↦ doc_go (doc_mod hd bl nm body) (a.app (a.app (a.app hd bl) nm) body) (open_go true body)
 ]
 open_go true other = other ∷ []
 open_go false (a.app f x) = open_go false f ++ open_go true x
@@ -377,7 +482,7 @@ pub run_at-cont : (fuel : ℕ) (v : Value) (k : ℕ) (e : a.Expr) (es : List a.E
     → run_at fuel v k (e ∷ es) p ≡ cont fuel k es (steps fuel v (parts e) p)
 run_at-cont fuel v k e es p = refl
 
--- `run_program`, and the number of the top-level child that stopped it (`proofs/Lines.antt` proves its
+-- `run_program`, and the number of the top-level child that stopped it (`lemmas/RunAt.antt`'s `run_program_at-run` proves its
 -- ending and process `run_program`'s).
 abbrev pub run_program_at : ℕ → a.Expr → Ended × Process × ℕ
 run_program_at fuel top = run_at fuel nothing 1 (a.spine top).1 start

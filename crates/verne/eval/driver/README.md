@@ -46,6 +46,16 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
     takes), after the type that `fptosi`, `sitofp`, `bitcast` and `have_fma` take first (`sitofp`'s and
     `bitcast`'s to `Float64` operand is the `Int64` `a`). Its outcome alone, one word; the oracle calls each
     intrinsic compiled, from a closure, since Julia's interpreter calls C for one, with other NaNs.
+  - `iintr k t a u b`, each word in hex (#2733): integer intrinsic `k`, its index in `eval.jl`'s
+    `INT_INTRINSICS` (the driver's `int_intrinsic_name`: `add_int` 0 to `not_int` 17, then the shifts and
+    `checked_*`, to `checked_urem_int` 30), called by its name
+    through the builtins' table on the values `value` makes of tag `t` and word `a` and, for all but
+    `neg_int` and `not_int`, of `u` and `b`. The generator draws integer tags (`Int64`, `Bool`, the other
+    widths), the second the same as the first seven times in eight. Its outcome alone, one word
+    (`ErrorException` for operands of two types, `DivideError` from a `checked_*` division, a tuple from
+    `checked_sadd_int` to `checked_umul_int`); the oracle calls each intrinsic compiled, from a closure,
+    and answers `Unsupported` itself where eval's `int_intrinsics` refuses, so that no division by zero
+    reaches it.
 - **Output:** two words a line.
   - The outcome: `i` and an `Int64`'s word in hex, `f` and a `Float64`'s bits (`fnan` for a NaN
     from a call of three or more, whose payload Julia doesn't fix), `true`, `false`, `nothing`, or the exception's

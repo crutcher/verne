@@ -5,9 +5,20 @@
 //! `cli::session::wanted_file` names, which of that path's prefixes is the home directory (`home_tags`),
 //! and each file the program `include`s, when the session asks for it (`serving`), and performs the
 //! effects in order. It is proved never to panic.
+//!
+//! **Development mode** (#2879): with `VERNE_DEV=1` in the environment, a run that fails is followed, on
+//! stderr and after rc1's report, by lines that start `verne dev:`: the evaluator, the refusal's code with
+//! its row of `tests/refusals/registry.tsv` (embedded), and the statement the report's `in expression
+//! starting at` names, read from its file. They are read from the report this host has just written, so
+//! nothing proved changes; without the variable the output is the proxy's, byte for byte.
 
-use cli::session::{asked_file, file_reply, open, step, step_to, wanted_file, Effect, Stage, Supplied, Teller};
-use semantics::profile::Effects;
+use base::values::{Exception, Outcome};
+use cli::Ending;
+use cli::session::{asked_file, file_reply, open, root_of, step, step_to, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
+use platform::Reference;
+use refusal_registry::REGISTRY_TSV;
+use semantics::profile::{Effects, Platform, Root};
+use show::{Show, Text};
 use std::env;
 use std::ffi::RefOsStr;
 use std::fs;
@@ -61,10 +72,16 @@ const MOVES: u64 = 65536;
 
 /// The binding that performs a session's effects (#921): each write as soon as the session tells it, and
 /// the exit status kept for `main`. A write that fails ends the process at once with status 1, as no later
-/// output can follow it, even inside a statement that never ends.
+/// output can follow it, even inside a statement that never ends. In development mode (`dev`, #2879) it
+/// also keeps the last write to stderr, which at a failure is the report: the session writes a report
+/// whole, just before the exit status; and the exception a run ended in, as the session tells its binding
+/// (`ended`), shown as Verne holds it.
 #[derive(Drop)]
 struct Writes {
     code: u8,
+    dev: bool,
+    report: Vec<u8>,
+    thrown: Option<Vec<u8>>,
 }
 
 impl Teller for Writes {
@@ -84,8 +101,21 @@ impl Teller for Writes {
                     if io::write_all(file, &bytes).is_err() {
                         exit_group(1);
                     }
+                    if self.dev && file == 2 {
+                        self.report = bytes;
+                    }
                 }
                 Effect::Exit(code) => self.code = code,
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn ended(&mut self, ending: &Ending) {
+        if self.dev {
+            if let Ending::Ran(Outcome::Thrown(x)) = ending {
+                self.thrown = Some(shown(x));
             }
         }
     }
@@ -93,7 +123,8 @@ impl Teller for Writes {
 
 /// The binding that serves the file a stage asks for (#2355, ADR 0002; `asked_file`): the file's bytes,
 /// read here, or the error number the read failed with; none when it asks for none. The session's proofs
-/// hold for any reply; that this one is the file's is accepted by inspection.
+/// hold for any reply; that this one is the file's is accepted by inspection. `perform` wraps it in
+/// `Hosted` (#2481), which sends every other foreign call to the profile's platform's binding (`binding`).
 #[partial]
 #[never_panics]
 #[unconfined]
@@ -113,6 +144,15 @@ fn serving(asked: Option<Vec<u8>>) -> Supplied {
     }
 }
 
+/// The binding of the platform a run answers as (ADR 0010, #2481): the `cli` profile's `platform`, whose
+/// foreign calls are answered with the OS host part (no capability entry is bound yet, so it is empty).
+#[never_panics]
+fn binding(p: Platform) -> Reference {
+    match p {
+        Platform::Reference => Reference {},
+    }
+}
+
 /// Performs a session's effects to its exit status, as the `cli` `Semantics` profile's effect mode says
 /// (#1688): `Eager`, the binary's, performs each as soon as `step_to` tells it; `Collect` keeps them all
 /// (`step`, the collecting binding) and performs them at the end. The effects are the same either way.
@@ -121,13 +161,13 @@ fn serving(asked: Option<Vec<u8>>) -> Supplied {
 #[partial]
 #[never_panics]
 #[unconfined]
-fn perform(first: Stage) -> u8 {
-    let mut writes = Writes { code: 0 };
+fn perform(first: Stage, dev: bool) -> Writes {
+    let mut writes = Writes { code: 0, dev, report: Vec::new(), thrown: None };
     let mut next = Some(first);
     match semantics::profile::cli().effects {
         Effects::Eager => {
             while let Some(stage) = next {
-                let mut host = serving(asked_file(&stage));
+                let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
                 let (w, rest) = step_to(MOVES, stage, writes, &mut host);
                 writes = w;
                 next = rest;
@@ -136,7 +176,7 @@ fn perform(first: Stage) -> u8 {
         Effects::Collect => {
             let mut all: Vec<Effect> = Vec::new();
             while let Some(stage) = next {
-                let mut host = serving(asked_file(&stage));
+                let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
                 let (mut some, rest) = step(MOVES, stage, &mut host);
                 all.append(&mut some);
                 next = rest;
@@ -144,7 +184,226 @@ fn perform(first: Stage) -> u8 {
             writes.tell(all);
         }
     }
-    writes.code
+    writes
+}
+
+/// An exception as Verne holds it (`Exception`'s `Show`): its variant, with its payload, on one line (a
+/// newline in a message is written `\n`).
+#[partial]
+#[never_panics]
+fn shown(x: &Exception) -> Vec<u8> {
+    let mut t = Text::new();
+    x.show(&mut t);
+    let mut out: Vec<u8> = Vec::new();
+    for &b in t.bytes() {
+        if b == 10 {
+            out.extend_from_slice(b"\\n");
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Whether the development mode is on (#2879): `VERNE_DEV` is `1`.
+#[never_panics]
+#[unconfined]
+fn dev_mode() -> bool {
+    let Some(v) = env::var_os("VERNE_DEV") else {
+        return false
+    };
+    let b = v.as_os_str().as_bytes();
+    b.len() == 1 && b.starts_with(b"1")
+}
+
+/// What follows the first occurrence of `needle` in `hay`, if it occurs.
+#[never_panics]
+fn after(hay: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
+    let mut i: usize = 0;
+    while i < hay.len() {
+        if let Some((_, rest)) = hay.split_at_checked(i) {
+            if rest.starts_with(needle) {
+                if let Some((_, tail)) = rest.split_at_checked(needle.len()) {
+                    return Some(tail.to_vec());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The number that `bytes` starts with, in decimal, if it starts with a digit and it fits.
+#[never_panics]
+fn decimal(bytes: &[u8]) -> Option<u64> {
+    let mut n: u64 = 0;
+    let mut seen = false;
+    for &b in bytes {
+        if b < 48 || b > 57 {
+            break;
+        }
+        let Some(m) = n.checked_mul(10) else {
+            return None
+        };
+        let Some(a) = m.checked_add((b - 48) as u64) else {
+            return None
+        };
+        n = a;
+        seen = true;
+    }
+    if seen {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// A row of `tests/refusals/registry.tsv` (#2544): a refusal code's name, the crate and function that
+/// throw it, the issues whose work lifts it, and what it refuses.
+#[derive(Drop)]
+struct Row {
+    name: Vec<u8>,
+    krate: Vec<u8>,
+    function: Vec<u8>,
+    issues: Vec<u8>,
+    what: Vec<u8>,
+}
+
+/// The registry's row for refusal code `code`, if it has one.
+#[never_panics]
+#[unconfined]
+fn registry_row(code: u64) -> Option<Row> {
+    for line in REGISTRY_TSV.split(|b: &u8| *b == 10) {
+        let mut f = line.split(|b: &u8| *b == 9);
+        let (Some(c), Some(name), Some(krate), Some(function), Some(issues), Some(what)) = (f.next(), f.next(), f.next(), f.next(), f.next(), f.next()) else {
+            continue
+        };
+        if decimal(c) == Some(code) {
+            return Some(Row { name: name.to_vec(), krate: krate.to_vec(), function: function.to_vec(), issues: issues.to_vec(), what: what.to_vec() });
+        }
+    }
+    None
+}
+
+/// The bytes of `text` before its first `stop`, or all of it.
+#[never_panics]
+fn until(text: &[u8], stop: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &b in text {
+        if b == stop {
+            break;
+        }
+        out.push(b);
+    }
+    out
+}
+
+/// Line `n` (from 1) of `src`, if it has one.
+#[never_panics]
+fn line_of(src: &[u8], n: u64) -> Option<Vec<u8>> {
+    let mut left = n;
+    for line in src.split(|b: &u8| *b == 10) {
+        if left == 0 {
+            return None;
+        }
+        if left == 1 {
+            return Some(line.to_vec());
+        }
+        left -= 1;
+    }
+    None
+}
+
+/// The first line of the statement at `FILE:LINE` (an `in expression starting at`'s), read from its file:
+/// `~` is the home directory, as the report writes it (#487).
+#[partial]
+#[never_panics]
+#[unconfined]
+fn statement_at(place: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = place.rsplitn(2, |b: &u8| *b == 58);
+    let Some(line) = parts.next() else {
+        return None
+    };
+    let Some(file) = parts.next() else {
+        return None
+    };
+    let Some(n) = decimal(line) else {
+        return None
+    };
+    let mut path: Vec<u8> = Vec::new();
+    match file.split_at_checked(2) {
+        Some((tilde, rest)) if tilde.starts_with(b"~/") => {
+            let Some(home) = env::var_os("HOME") else {
+                return None
+            };
+            path.extend_from_slice(home.as_os_str().as_bytes());
+            path.push(47);
+            path.extend_from_slice(rest);
+        }
+        _ => path.extend_from_slice(file),
+    }
+    let Ok(src) = fs::read(RefPath::new(RefOsStr::from_bytes(&path))) else {
+        return None
+    };
+    line_of(&src, n)
+}
+
+/// The development mode's lines (#2879), after a failed run's `report`, run by `evaluator`: the evaluator,
+/// the exception it ended in as Verne holds it (`thrown`, if it ended in one), a refusal's code with its
+/// registry row, and where the report says the run stopped, with that statement's first line.
+#[partial]
+#[never_panics]
+#[unconfined]
+fn dev_note(report: &[u8], evaluator: &[u8], thrown: &Option<Vec<u8>>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"verne dev: evaluator: ");
+    out.extend_from_slice(evaluator);
+    out.push(10);
+    if let Some(x) = thrown {
+        out.extend_from_slice(b"verne dev: exception: ");
+        out.extend_from_slice(x);
+        out.push(10);
+    }
+    if let Some(rest) = after(report, b"not supported by verne yet [R") {
+        if let Some(code) = decimal(&rest) {
+            out.extend_from_slice(b"verne dev: refusal R");
+            out.extend_from_slice(&until(&rest, 93));
+            match registry_row(code) {
+                Some(row) => {
+                    out.push(32);
+                    out.extend_from_slice(&row.name);
+                    out.extend_from_slice(b" (");
+                    out.extend_from_slice(&row.function);
+                    out.extend_from_slice(b" in ");
+                    out.extend_from_slice(&row.krate);
+                    out.extend_from_slice(b"; lifted by ");
+                    out.extend_from_slice(&row.issues);
+                    out.extend_from_slice(b"): ");
+                    out.extend_from_slice(&row.what);
+                }
+                None => out.extend_from_slice(b", not in tests/refusals/registry.tsv"),
+            }
+            out.push(10);
+        }
+    } else if let Some(rest) = after(report, b"not supported by verne yet") {
+        if rest.starts_with(b":") {
+            out.extend_from_slice(b"verne dev: refusal with no code: a foreign call or global that Verne's environment doesn't bind (#2473)");
+        } else {
+            out.extend_from_slice(b"verne dev: refusal with no code: a bare `Unsupported` (#2544)");
+        }
+        out.push(10);
+    }
+    if let Some(rest) = after(report, b"in expression starting at ") {
+        let place = until(&rest, 10);
+        out.extend_from_slice(b"verne dev: at ");
+        out.extend_from_slice(&place);
+        if let Some(text) = statement_at(&place) {
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(&text);
+        }
+        out.push(10);
+    }
+    out
 }
 
 #[never_panics]
@@ -170,13 +429,29 @@ fn main() -> u8 {
     };
     // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
     // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
-    let (status, _) = thread::join_with_stack(1 << 30, || perform(open(&args, &cwd, &tags, &read)), || ());
+    // Development mode (#2879): after a failed run's report, what this host can tell of it.
+    let dev = dev_mode();
+    let evaluator: &[u8] = match root_of(&args) {
+        Root::Machine => b"machine",
+        Root::Recursion => b"recursion",
+    };
+    let (status, _) = thread::join_with_stack(
+        1 << 30,
+        || {
+            let writes = perform(open(&args, &cwd, &tags, &read), dev);
+            if dev && writes.code != 0 {
+                let _ = io::write_all(2, &dev_note(&writes.report, evaluator, &writes.thrown));
+            }
+            writes.code
+        },
+        || (),
+    );
     status
 }
 
 #[cfg(test)]
 mod tests {
-    use super::home_tags;
+    use super::{dev_note, home_tags};
 
     /// A path under a directory that doesn't exist has no tags, whatever `HOME` is: the search stops
     /// at the first prefix that isn't there (#1189). An unconfined test can't use a `Recorder` (its
@@ -188,6 +463,27 @@ mod tests {
         let absent = home_tags(b"/nonexistent-verne-test/x.jl").len();
         let relative = home_tags(b"x.jl").len();
         if absent == 0 && relative == 0 {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// The development mode's lines (#2879) for a report of refusal R4: the evaluator, the exception, the
+    /// code's registry row, and the place, whose file doesn't exist; for a bare refusal, its line; for
+    /// another exception, the evaluator and the exception alone. 0 when they hold.
+    #[test]
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn the_development_lines_name_the_code_and_the_place() -> u8 {
+        let coded = dev_note(b"ERROR: LoadError: not supported by verne yet [R4]\nin expression starting at /nonexistent-verne-test/x.jl:3\n", b"machine", &Some(b"Unsupported(4)".to_vec()));
+        let bare = dev_note(b"ERROR: LoadError: not supported by verne yet\nin expression starting at /nonexistent-verne-test/x.jl:3\n", b"recursion", &None);
+        let other = dev_note(b"ERROR: LoadError: DivideError: integer division error\n", b"recursion", &Some(b"DivideError".to_vec()));
+        let coded_want: &[u8] = b"verne dev: evaluator: machine\nverne dev: exception: Unsupported(4)\nverne dev: refusal R4 base.not_callable.ref (values::not_callable in base; lifted by #2086): a call of a `Ref` (rc1: \"objects of type Base.RefValue{T} are not callable\")\nverne dev: at /nonexistent-verne-test/x.jl:3\n";
+        let bare_want: &[u8] = b"verne dev: evaluator: recursion\nverne dev: refusal with no code: a bare `Unsupported` (#2544)\nverne dev: at /nonexistent-verne-test/x.jl:3\n";
+        let other_want: &[u8] = b"verne dev: evaluator: recursion\nverne dev: exception: DivideError\n";
+        if coded.as_slice() == coded_want && bare.as_slice() == bare_want && other.as_slice() == other_want {
             0
         } else {
             1

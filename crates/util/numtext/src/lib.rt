@@ -33,8 +33,9 @@ pub enum ParseError {
 /// prefix with nothing after it; `Overflow`: `OverflowError`'s `overflow parsing`; `Extra`: `extra
 /// characters after whitespace`; `Digit(base, i)`: `invalid base B digit C`, where `C` is the character
 /// that starts at byte `i`. And `Bool`'s: `BoolEmpty`, `input string is empty`; `BoolBlank`, `input
-/// string only contains whitespace`; `NotBool`, `invalid Bool representation`. The messages end with the
-/// text's `repr` (all but `Empty`, `BoolEmpty` and `BoolBlank`).
+/// string only contains whitespace`; `NotBool`, `invalid Bool representation`. And `BigInt`'s (#1450,
+/// `ints::read_big`): `NotBig`, `invalid BigInt`, where GMP's `mpz_set_str` fails. The messages end with
+/// the text's `repr` (all but `Empty`, `BoolEmpty` and `BoolBlank`).
 #[derive(Clone, Copy)]
 pub enum IntError {
     Empty,
@@ -45,6 +46,7 @@ pub enum IntError {
     BoolEmpty,
     BoolBlank,
     NotBool,
+    NotBig,
 }
 
 /// Why text isn't a `Float64` (`floats::read_f64`, #2002), as Julia 1.14's `Base.Parsers` names it:
@@ -374,6 +376,98 @@ pub fn parse(text: &[u8], precision: u64, mode: Mode) -> Result<BigFloat, ParseE
         return number(s, v + 2, negative, 2, precision, mode);
     }
     number(s, v, negative, 10, precision, mode)
+}
+
+/// Whether the decimal from position `i` of `s`, of sign `negative`, is one where `parse` may stop
+/// (`specs.may_stop` of `specs.number`): digits not all zero, read with an exponent past 30,000 and
+/// inside 2^62, as `number` reads it.
+fn decimal_stops(s: &[u8], i: usize, negative: bool) -> bool
+    requires short { (length s.now < 2 ^ 60) × (i ≤ length s.now + 2) }
+    ensures { result ≡ specs.may_stop (specs.number negative 10 s.now i) }
+{
+    let (whole, nw, j) = run(s, i, 10, Nat::zero());
+    let point = at(s, j) == 46;
+    let j2 = if point { j + 1 } else { j };
+    let (d, nf, r) = run(s, j2, 10, whole);
+    let m = marker(10, at(s, r));
+    let b1 = at(s, r + 1);
+    let after = if (b1 == 43) | (b1 == 45) { r + 2 } else { r + 1 };
+    let (ex, ne, r2) = run(s, after, 10, Nat::zero());
+    let ending = if m > 0 { r2 } else { r };
+    if (nw + nf == 0) | ((m > 0) & (ne == 0)) | (ending < s.len()) {
+        return false;
+    }
+    if d.is_zero() {
+        return false;
+    }
+    if !ex.less(&Nat::from_u128(1u128 << 66)) {
+        return false;
+    }
+    let e = match ex.to_u128() {
+        Some(e) => e as i128,
+        None => 0,
+    };
+    let scaled = if m > 0 { e * (m as i128) } else { 0 };
+    let signed = if b1 == 45 { -scaled } else { scaled };
+    let k = signed - (nf as i128);
+    ((k < -30000) | (30000 < k)) & !((k < -(1i128 << 62)) | ((1i128 << 62) < k))
+}
+
+/// Whether `parse` may stop on `text` (`specs.stops`): a decimal past the exponents computed exactly
+/// and inside 2^62, with no 0 byte. Read as `parse` reads it.
+fn stops(text: &[u8]) -> bool
+    requires short { length text.now < 2 ^ 60 }
+    ensures { result ≡ specs.stops text.now }
+{
+    let end = stripped_end(text);
+    let s = &text[..end];
+    if has_nul(s) {
+        return false;
+    }
+    let u = skip_spaces(s, 0);
+    let first = at(s, u);
+    let negative = first == 45;
+    let v = if (first == 43) | (first == 45) { u + 1 } else { u };
+    let left = s.len() - v;
+    if matches(s, b"@inf@", v) & (left == 5) {
+        return false;
+    }
+    if matches(s, b"@nan@", v) & (left == 5) {
+        return false;
+    }
+    if matches(s, b"infinity", v) & (left == 8) {
+        return false;
+    }
+    if matches(s, b"inf", v) & (left == 3) {
+        return false;
+    }
+    if matches(s, b"nan", v) {
+        if nan_tail(s, v + 3) {
+            return false;
+        }
+    }
+    if (at(s, v) == 48) & (lower(at(s, v + 1)) == 120) {
+        return false;
+    }
+    if (at(s, v) == 48) & (lower(at(s, v + 1)) == 98) {
+        return false;
+    }
+    decimal_stops(s, v, negative)
+}
+
+/// `text` as a BigFloat of `precision` bits, rounded by `mode`, with one answer for each text
+/// (`specs.parse_stopped`): `parse`'s, but `TooLarge` wherever `parse` may stop (`stops`), whether or
+/// not Ziv's strategy would have decided it. For a caller whose own contract is a function of the text
+/// (#1450: eval's `parse(BigFloat, s)`).
+pub fn parse_exact(text: &[u8], precision: u64, mode: Mode) -> Result<BigFloat, ParseError>
+    requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+    requires short { length text.now < 2 ^ 60 }
+    ensures { result ≡ specs.parse_stopped mode precision text.now }
+{
+    if stops(text) {
+        return Err(ParseError::TooLarge);
+    }
+    parse(text, precision, mode)
 }
 
 // ---- BigFloat to text: MPFR's digits

@@ -30,6 +30,11 @@
  * Programs that never end (`ENDLESS`, #921) must write what they print while they run, and one that prints
  * for ever must keep its memory: by both evaluators, as the recursion tells each step's output as it ends.
  *
+ * Every run gets the caller's environment less `VERNE_DEV`, so that what is checked is the default output.
+ * The development mode (`VERNE_DEV=1`, #2879) is checked on its own, on the programs of `reports` and
+ * `unsupported`: the same stdout and status, and stderr the default's followed only by `verne dev: ` lines
+ * (`devProblems`), a refusal's code with its registry row.
+ *
  * Output is handled as bytes in `latin1` strings (one character a byte), as compare.ts does, and
  * compare.ts's functions are called directly, not through its command line.
  */
@@ -47,6 +52,7 @@ const RUN = join(ROOT, "tests", "conformance", "run");
 const SYNTAX = join(ROOT, "tests", "conformance", "syntax_errors");
 const REPORTS = join(ROOT, "tests", "conformance", "reports");
 const MULTI = join(ROOT, "tests", "conformance", "multi");
+const UNSUPPORTED = join(ROOT, "tests", "conformance", "unsupported");
 
 /** The passes: the options before FILE, and the name a failure is reported under (#1566). */
 export const PASSES: [string[], string][] = [
@@ -65,6 +71,18 @@ function status(run: { status: number | null; signal: NodeJS.Signals | null }): 
   return -((run.signal && constants.signals[run.signal]) || 0);
 }
 
+/**
+ * The environment of a run: the caller's with `HOME` as given (unchanged when it is `undefined`), less
+ * `VERNE_DEV`, or with `VERNE_DEV=1` when `dev` (#2879).
+ */
+function envFor(home: string | undefined, dev = false): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (home !== undefined) env.HOME = home;
+  delete env.VERNE_DEV;
+  if (dev) env.VERNE_DEV = "1";
+  return env;
+}
+
 /** A run of the binary: its stdout, stderr (as `latin1` strings) and status. */
 type Ran = { out: string; err: string; code: number };
 
@@ -72,9 +90,9 @@ type Ran = { out: string; err: string; code: number };
  * `verne FLAGS FILE` on a copy of `source` named FILE, with the path given as `given` and `HOME` as
  * `home`. An empty `HOME` is no home directory, for Julia too.
  */
-function run(source: string, work: string, given = "FILE", home = "", flags: string[] = []): Ran {
+function run(source: string, work: string, given = "FILE", home = "", flags: string[] = [], dev = false): Ran {
   writeFileSync(join(work, "FILE"), readFileSync(source));
-  const done = spawnSync(BINARY, [...flags, given], { cwd: work, env: { ...process.env, HOME: home }, stdio: ["inherit", "pipe", "pipe"], maxBuffer: 1 << 30 });
+  const done = spawnSync(BINARY, [...flags, given], { cwd: work, env: envFor(home, dev), stdio: ["inherit", "pipe", "pipe"], maxBuffer: 1 << 30 });
   if (done.error !== undefined) throw done.error;
   return { out: latin1(done.stdout), err: latin1(done.stderr), code: status(done) };
 }
@@ -85,7 +103,7 @@ function runMerged(source: string, work: string, flags: string[] = []): string {
   // Both streams into one pipe, as Python's stderr=STDOUT gives them.
   const done = spawnSync("sh", ["-c", 'exec "$@" 2>&1', "sh", BINARY, ...flags, "FILE"], {
     cwd: work,
-    env: { ...process.env, HOME: "" },
+    env: envFor(""),
     stdio: ["inherit", "pipe", "inherit"],
     maxBuffer: 1 << 30,
   });
@@ -181,7 +199,7 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
  * if it is. A run is killed after 60 s, and when this is done.
  */
 async function firstLines(work: string, flags: string[], lines: number): Promise<[string[], boolean, number | null]> {
-  const child = spawn(BINARY, [...flags, "FILE"], { cwd: work, stdio: ["inherit", "pipe", "ignore"] });
+  const child = spawn(BINARY, [...flags, "FILE"], { cwd: work, env: envFor(undefined), stdio: ["inherit", "pipe", "ignore"] });
   const stop = setTimeout(() => child.kill("SIGKILL"), 60_000);
   try {
     const got: string[] = [];
@@ -402,6 +420,46 @@ function checkPass(work: string, flags: string[], tag: string, bad: string[]): n
   return checked;
 }
 
+/**
+ * What is wrong with a development-mode run's stderr `dev` (#2879), given the default run's `plain` and
+ * whether the run failed: it must be `plain`, then nothing for a run that didn't fail, else whole lines
+ * that each start `verne dev: `, the first naming the evaluator; a report with a refusal code `[RN]` must
+ * gain the exception as Verne holds it, `Unsupported(N)`, and the line for `RN` with its registry row.
+ */
+export function devProblems(plain: string, dev: string, failed: boolean): string[] {
+  if (!dev.startsWith(plain)) return ["stderr doesn't start with the default's"];
+  const tail = dev.slice(plain.length);
+  if (!failed) return tail ? ["a run that didn't fail wrote more"] : [];
+  if (!tail.endsWith("\n")) return ["the development lines don't end in a newline"];
+  const lines = tail.slice(0, -1).split("\n");
+  const problems: string[] = [];
+  if (lines.some((l) => !l.startsWith("verne dev: "))) problems.push("a line after the report doesn't start `verne dev: `");
+  if (!/^verne dev: evaluator: (recursion|machine)$/.test(lines[0] ?? "")) problems.push("the first line doesn't name the evaluator");
+  const code = /not supported by verne yet \[R(\d+)\]/.exec(plain)?.[1];
+  if (code !== undefined) {
+    if (!lines.includes(`verne dev: exception: Unsupported(${code})`)) problems.push(`no exception line for R${code}`);
+    const line = lines.find((l) => l.startsWith(`verne dev: refusal R${code}`));
+    if (line === undefined) problems.push(`no line for R${code}`);
+    else if (!line.startsWith(`verne dev: refusal R${code} `) || line.includes("not in tests/refusals/registry.tsv")) problems.push(`R${code} has no registry row`);
+  }
+  return problems;
+}
+
+/** The development mode (#2879) on the programs of `reports` and `unsupported`, by the default evaluator; each difference goes in `bad`. How many programs it checked. */
+function checkDev(work: string, bad: string[]): number {
+  let checked = 0;
+  for (const source of [...programs(REPORTS), ...programs(UNSUPPORTED)]) {
+    const plain = run(source, work);
+    const dev = run(source, work, "FILE", "", [], true);
+    checked += 1;
+    const problems = devProblems(plain.err, dev.err, plain.code !== 0);
+    if (dev.out !== plain.out) problems.push("stdout differs");
+    if (dev.code !== plain.code) problems.push(`status ${dev.code}, not ${plain.code}`);
+    if (problems.length) bad.push(`${rel(source)} [VERNE_DEV=1]: ${problems.join("; ")}`);
+  }
+  return checked;
+}
+
 export async function main(): Promise<number> {
   try {
     if (!existsSync(BINARY)) throw new Exit(`error: no ${rel(BINARY)}: build //${cratePath("cli")}/verne first`);
@@ -412,6 +470,7 @@ export async function main(): Promise<number> {
     try {
       mkdirSync(join(work, "sub"));
       for (const [flags, tag] of PASSES) checked += checkPass(work, flags, tag, bad) + checkMulti(work, flags, tag, bad);
+      checked += checkDev(work, bad);
       // `--help`: the usage on stdout, nothing on stderr, status 0 (#1566).
       const done = spawnSync(BINARY, ["--help"], { cwd: work, stdio: ["inherit", "pipe", "pipe"], maxBuffer: 1 << 30 });
       if (done.error !== undefined) throw done.error;

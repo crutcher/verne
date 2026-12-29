@@ -4,12 +4,14 @@
 use crate::{copy_ptype, short, Core, Kind, PType};
 use ast::{Lit, Span};
 use core::marker::Model;
+use eval::process::Global;
 use lexer::scan::same;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
 ghost { use Rattle.lower.specs.Scopes as sc };
 ghost { use Rattle.lower.specs.Desugar as ds };
+ghost { use Rattle.lower.specs.Run as rn };
 ghost { from native.List use length };
 
 /// What a name is bound to in a frame (`sc.Bound`).
@@ -385,6 +387,48 @@ fn has(list: &[Vec<u8>], x: &[u8]) -> bool
     false
 }
 
+/// The globals that can make an assignment ambiguous. In a running program
+/// the list in the contract is a view of the bindings at this statement.
+#[derive(Drop)]
+pub(crate) enum Known<'a> {
+    Listed(&'a [Vec<u8>]),
+    Globals(&'a [Global]),
+}
+
+impl<'a> Model for Known<'a> {
+    ghost Value = { List (List ℕ) };
+    ghost Listed = { λ xs. xs.now };
+    ghost Globals = { λ gs. rn.names gs.now };
+}
+
+/// Whether an assigned or typed binding has this name (`sc.has` over `rn.names`).
+fn has_global(globals: &[Global], x: &[u8]) -> bool
+    ensures { result ≡ sc.has (rn.names globals.now) x.now }
+{
+    for g in globals {
+        if crate::run::counts(&g.kind) {
+            if same(&g.name, x) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a new local needs the soft-scope warning (`sc.open_assigned`).
+/// A hard scope never needs a global lookup.
+fn ambiguous(known: &Known<'_>, permeable: bool, x: &[u8]) -> bool
+    ensures { result ≡ (permeable && sc.has known.now x.now) }
+{
+    if !permeable {
+        return false;
+    }
+    match known {
+        Known::Listed(xs) => has(xs, x),
+        Known::Globals(gs) => has_global(gs, x),
+    }
+}
+
 // ---- What a block declares and assigns
 
 fn none_direct() -> Direct
@@ -562,7 +606,7 @@ fn new_local(ambiguous: bool, a: &[u8], at: Option<Span>, o: &mut Opening)
 }
 
 /// Each name the block only assigns (`sc.open_assigned`).
-fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, permeable: bool, body: &Core, xs: &[Vec<u8>], o: &mut Opening)
+fn open_assigned(known: &Known<'_>, env: &[Frame], top: bool, permeable: bool, body: &Core, xs: &[Vec<u8>], o: &mut Opening)
     ensures { o.new ≡ sc.open_assigned known.now env.now top permeable body.now xs.now o.old }
 {
     for a in xs {
@@ -573,7 +617,7 @@ fn open_assigned(known: &[Vec<u8>], env: &[Frame], top: bool, permeable: bool, b
                     o.binds.push((copy(a), Bound::Implicit));
                 } else {
                     match lookup(env, a) {
-                        None => new_local(permeable & has(known, a), a, first_assign(a, body), o),
+                        None => new_local(ambiguous(known, permeable, a), a, first_assign(a, body), o),
                         Some(Bound::Local(_)) => {}
                         Some(Bound::Static(_)) => {}
                         Some(_) => {
@@ -602,7 +646,7 @@ fn def_decl(def: Option<Vec<u8>>) -> Vec<(Vec<u8>, bool)>
 /// A block's frame and its new locals' ids (`sc.open_block`): its own variable (`def`) is its first
 /// `local`.
 fn open_block(
-    known: &[Vec<u8>],
+    known: &Known<'_>,
     env: &[Frame],
     top: bool,
     permeable: bool,
@@ -763,7 +807,7 @@ fn first_dup(xs: &[Vec<u8>]) -> Option<Vec<u8>>
 
 /// A method body's scope (`sc.open_method`): its parameters' locals, then its own declarations and
 /// what it assigns, as a hard block's.
-fn open_method(known: &[Vec<u8>], env: &[Frame], ns: &[Vec<u8>], d: &Direct, body: &Core, st: State) -> (Frame, Vec<usize>, State)
+fn open_method(known: &Known<'_>, env: &[Frame], ns: &[Vec<u8>], d: &Direct, body: &Core, st: State) -> (Frame, Vec<usize>, State)
     ensures { result ≡ sc.open_method known.now env.now ns.now d.now body.now st }
 {
     let mut binds: Vec<(Vec<u8>, Bound)> = Vec::new();
@@ -1337,7 +1381,7 @@ fn label_or_else(a: Option<Error>, in_loop: bool, b: &Core) -> Option<Error>
 }
 
 /// A core tree resolved in the frames `env`, innermost first (`sc.res`). `env` is as it was after.
-fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> (Res, State)
+fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> (Res, State)
     ensures { result ≡ sc.res known.now env.old h c st }
     ensures same { env.new ≡ env.old }
 {
@@ -1758,7 +1802,7 @@ fn has_static(env: &[Frame]) -> bool
 }
 
 /// A closure resolved (`sc.closure_case`, its body by `sc.res`): a local function's when `lf`.
-fn closure_res(known: &[Vec<u8>], env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
+fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
     ensures { result ≡ sc.closure_case known.now env.old lf f at ps body st (λ e s. sc.res known.now e true body s) }
     ensures same { env.new ≡ env.old }
 {
@@ -1792,7 +1836,7 @@ fn closure_res(known: &[Vec<u8>], env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
 
 /// A method's scope opened (`sc.method_open`): its frame, its new locals' ids, the state with the body's
 /// own names, and its parameters' types; none if a parameter isn't supported.
-fn method_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: State) -> Option<(Frame, Vec<usize>, State, Vec<Option<PType>>)>
+fn method_open(known: &Known<'_>, env: &[Frame], ps: &Core, body: &Core, st: State) -> Option<(Frame, Vec<usize>, State, Vec<Option<PType>>)>
     ensures { result ≡ sc.method_open known.now env.now ps.now body.now st }
 {
     match params(ps) {
@@ -1817,7 +1861,7 @@ fn method_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: Sta
 
 /// A call method's scope opened (`sc.call_open`, #1850): its first parameter the callee, slot 0, under its
 /// own name.
-fn call_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: State) -> Option<(Frame, Vec<usize>, State, Vec<Option<PType>>)>
+fn call_open(known: &Known<'_>, env: &[Frame], ps: &Core, body: &Core, st: State) -> Option<(Frame, Vec<usize>, State, Vec<Option<PType>>)>
     ensures { result ≡ sc.call_open known.now env.now ps.now body.now st }
 {
     match params(ps) {
@@ -1853,6 +1897,13 @@ fn call_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: State
 /// A top-level expression resolved (`sc.resolve`), given the globals that exist when it is lowered:
 /// its tree, each binding id's name, the warnings, and the first error.
 pub fn resolve(known: &[Vec<u8>], c: Core) -> (Res, State)
+    ensures { result ≡ sc.resolve known.now c }
+{
+    resolve_in(&Known::Listed(known), c)
+}
+
+/// Resolve a statement with the current globals or an explicit list (`sc.resolve`).
+pub(crate) fn resolve_in(known: &Known<'_>, c: Core) -> (Res, State)
     ensures { result ≡ sc.resolve known.now c }
 {
     let mut st = State { names: Vec::new(), warns: Vec::new(), err: None };

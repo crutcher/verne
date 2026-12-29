@@ -4,7 +4,19 @@ import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
-import { comparisonLines, extract, type Extracted, type FileShape, keptPackages, testLines } from "../lib/julia_tests.ts";
+import {
+  comparisonLines,
+  extract,
+  type Extracted,
+  type FileShape,
+  helperDefines,
+  helperFiles,
+  type Helpers,
+  helperNeedsTest,
+  keptPackages,
+  testLines,
+  usesTest,
+} from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
 import {
   asIssues,
@@ -36,6 +48,7 @@ import {
   readBounded,
   traceLines,
   survey,
+  TALLY_BLOCKERS,
   tally,
   type Verdict,
   withDownstream,
@@ -172,7 +185,8 @@ test("a whole package's `using` keeps the packages that export a wanted name, or
   expect(keptPackages("using LinearAlgebra", ["LinearAlgebra"], wanted, exports)).toEqual(["LinearAlgebra"]);
   expect(keptPackages("using Random, LinearAlgebra", ["Random", "LinearAlgebra"], wanted, exports)).toEqual(["LinearAlgebra"]);
   expect(keptPackages("using .Main.OffsetArrays, Dates", [".Main.OffsetArrays", "Dates"], wanted, exports)).toEqual([".Main.OffsetArrays", "Dates"]);
-  expect(keptPackages("using Test, Random", ["Test", "Random"], wanted, exports)).toEqual(["Test"]);
+  expect(keptPackages("using Test, Random", ["Test", "Random"], wanted, exports)).toEqual([]);
+  expect(keptPackages("using Test", ["Test"], wanted, exports)).toEqual([]);
   expect(keptPackages("using Random: shuffle", ["Random"], wanted, exports)).toBeNull();
   expect(keptPackages("import Random", ["Random"], wanted, exports)).toBeNull();
 });
@@ -399,7 +413,24 @@ test("the tally counts verdicts, then refusals and skips by reason", () => {
     { id: "c", verdict: "agree", detail: "", hash: "" },
     { id: "d", verdict: "skipped", detail: "else", hash: "" },
   ];
-  expect(tally(vs)).toBe("refused\t2\nagree\t1\nskipped\t1\n\nrefused, by what Verne names:\n  2\t(unnamed)\n\nnot extracted, by why:\n  1\telse\n");
+  expect(tally(vs)).toBe("refused\t2\nagree\t1\nskipped\t1\n\nrefused, by blocker:\n  2\t(no refusal code)\n\nnot extracted, by why:\n  1\telse\n");
+});
+
+test("the tally names refusals by blocker, the development mode's too, and folds the long tail", () => {
+  const refused = (id: string, detail: string): Verdict => ({ id, verdict: "refused", detail, hash: "" });
+  const vs = [refused("a", "[R3001]"), refused("b", "(unnamed) | at:x = Ref(1)"), refused("c", "(unnamed) | at:x = Ref(1)")];
+  expect(tally(vs)).toContain("refused, by blocker:\n  2\tat:x = Ref(1)\n  1\tR3001\n");
+  const many = Array.from({ length: TALLY_BLOCKERS + 3 }, (_, i) => refused(`p${i}`, `[R${1000 + i}]`));
+  expect(tally(many)).toContain(`  3\t(3 more blockers: julia_tests.ts coverage, rank)\n`);
+});
+
+test("a refusal with no code is named by the development mode's statement (#2879)", () => {
+  const ok: Outcome = { status: "ok", stdout: "true\n", timedOut: false };
+  const refused = (dev?: Outcome["dev"]): Outcome => ({ status: "not supported by verne yet", stdout: "", timedOut: false, ...(dev ? { dev } : {}) });
+  expect(judge("test", ok, refused({ exception: "Unsupported", at: "p.jl:3", statement: "f(x)" }), "p.jl")).toEqual({ verdict: "refused", detail: "(unnamed) | at:f(x)" });
+  expect(judge("test", ok, refused(), "p.jl")).toEqual({ verdict: "refused", detail: "(unnamed)" });
+  const coded: Outcome = { status: "not supported by verne yet [R3001]", stdout: "", timedOut: false, dev: { statement: "f(x)" } };
+  expect(judge("test", ok, coded, "p.jl").detail).toBe("[R3001]");
 });
 
 test("the survey counts each group's tests by kind, need and skip", () => {
@@ -575,6 +606,12 @@ test("a load blocker's issues are its module's line in blockers.tsv, or the near
   expect(["load:Base.Ryu", "load:Base.Ryu.Deep.More", "load:Random", "name:x", "name:x.y"].map((b) => filedIssues(filed, b))).toEqual(["#2354", "#9", "", "#1", ""]);
 });
 
+test("a statement blocker's issues are its own line, else the first `at~` pattern that finds it", () => {
+  const filed = parseBlockers("# a comment\nat:x = 1\t#5\twhy\nat~^primitive type \t#1445\twhy\nat~\\[\t#2060\twhy\nat~=\\s*\\[\t#9\twhy\n");
+  expect(["at:x = 1", "at:primitive type P 8 end", "at:A = [1]", "at:x = 2", "name:[", "load:Base"].map((b) => filedIssues(filed, b))).toEqual(["#5", "#1445", "#2060", "", "", ""]);
+  expect(() => parseBlockers("at~([\t#1\twhy\n")).toThrow("not a pattern");
+});
+
 test("a refused program is blocked by each module it loads that Verne can't", () => {
   const all: Extracted[] = [
     { id: "t.jl:1", path: "t.jl", line: 1, kind: "test", program: "using Random\nusing Base.Ryu\nx", globals: [] },
@@ -620,15 +657,46 @@ test("a function's methods count once downstream, their needs joined; a program 
   expect(uses(g).get("b")).toEqual({ direct: 0, reach: 0 });
 });
 
+test("a program starts with `using Test` only when it uses Test: a macro of Test's, Test named, or an export read", () => {
+  const none = new Set<string>();
+  expect(usesTest(none, "x = 1\nprintln(repr(x + 1))")).toBe(false);
+  expect(usesTest(none, "macro testintersect(a, b)\n    :(@test $a <: $b)\nend")).toBe(true);
+  expect(usesTest(none, "@testset \"t\" begin end")).toBe(true);
+  expect(usesTest(none, "s = Test.GenericString(\"a\")")).toBe(true);
+  expect(usesTest(none, "module Inner\n    using ..Test\nend")).toBe(true);
+  expect(usesTest(new Set(["GenericString"]), "GenericString(\"a\")")).toBe(true);
+  // A name that only starts like Test's, or a field so called, is not Test.
+  expect(usesTest(none, "struct TestNumber end\n@testintersect2 x\ny = a.Test")).toBe(false);
+});
+
+test("a helper file that uses Test without loading it brings `using Test`; one that loads it doesn't", () => {
+  expect(helperNeedsTest("function generic_map_tests(m)\n    @test m(+, [1]) == [1]\nend")).toBe(true);
+  expect(helperNeedsTest("module StridedArrays\nusing Test: @test_throws\nf(a) = @test_throws ErrorException a()\nend")).toBe(false);
+  expect(helperNeedsTest("module OffsetArrays\nstruct OffsetArray end\nend")).toBe(false);
+});
+
 // ---- scale (layer 5)
 
-const helped = (tree?: string) =>
+const helped = (tree?: string, helpers?: Helpers) =>
   extract(
     JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")) as FileShape,
     readFileSync(join(DATA, "test", "helped.jl")),
     "Julia X",
     tree,
+    undefined,
+    helpers,
   );
+
+/** The helper files' shapes, as the reader gives them (`helpers.jsonl`), and what each defines. */
+const helperShapes = () =>
+  readFileSync(join(DATA, "helpers.jsonl"), "utf8")
+    .split("\n")
+    .filter((l) => l !== "")
+    .map((l) => JSON.parse(l) as FileShape);
+const known = (): Helpers => {
+  const defined = new Map(helperShapes().map((h) => [h.path, helperDefines(h)]));
+  return { needsTest: () => false, defines: (file) => defined.get(file) };
+};
 
 test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is what the reader gives (needs the reference Julia)", () => {
   const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/helped.jl");
@@ -638,12 +706,49 @@ test.skipIf(juliaVersion() !== referenceJulia())("the include fixture's shape is
 }, JULIA_MS);
 
 test("a test whose names come from an included helper file loads it from the tree; without the tree it is skipped", () => {
-  const [needs, plain] = helped("../src/C");
+  const [needs, plain] = helped("../src/C", known());
   expect(needs?.need).toBe("included");
-  expect(needs?.program?.split("\n").slice(1, 4)).toEqual(["using Test", 'include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
+  expect(needs?.program?.split("\n").slice(1, 3)).toEqual(['include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
   expect(plain?.need).toBe("literal");
   expect(plain?.program).not.toContain("include");
   expect(helped()[0]?.skip).toBe("include");
+});
+
+test.skipIf(juliaVersion() !== referenceJulia())("the helper files' shapes are what the reader gives, a module's exports with them (needs the reference Julia)", () => {
+  const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/testhelpers/Helper.jl", "test/testhelpers/Env.jl");
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.exitCode).toBe(0);
+  expect(done.stdout.toString()).toBe(readFileSync(join(DATA, "helpers.jsonl"), "utf8"));
+}, JULIA_MS);
+
+test("what a helper file defines: its statements' names at any depth, and its modules' exports", () => {
+  const [helper, env] = helperShapes();
+  expect([...helperDefines(helper ?? { path: "" })].sort()).toEqual(["Helper", "twice"]);
+  expect([...helperDefines(env ?? { path: "" })].sort()).toEqual(["env_defined", "env_flag"]);
+  const shape = JSON.parse(readFileSync(join(DATA, "helped.json"), "utf8")) as FileShape;
+  expect(helperFiles(shape, readFileSync(join(DATA, "test", "helped.jl")))).toEqual(["test/testhelpers/Env.jl", "test/testhelpers/Helper.jl"]);
+});
+
+test("a `using` or `import` that binds names of its own comes only as setup, when the program reads one", () => {
+  const xs = helped("../src/C", known());
+  for (const x of xs) expect(x.program ?? "").not.toContain("LibGit2");
+  const meta = xs.at(-1)?.program ?? "";
+  expect(meta).toContain("\nimport Base.Meta\n");
+});
+
+test("a program loads only the helper files that define a name it reads (#2924); unknown ones, all", () => {
+  const [needs, , where, env] = helped("../src/C", known());
+  expect(needs?.program).not.toContain("Env.jl");
+  // A name no helper file defines is the reader's mistake: the program runs without them, as Julia says.
+  expect(where?.need).toBe("literal");
+  expect(where?.program).not.toContain("include");
+  expect(where?.program).not.toContain("Main.Helper");
+  expect(env?.need).toBe("included");
+  expect(env?.program?.split("\n").slice(1, 3)).toEqual(['include("../src/C/test/testhelpers/Env.jl")', "println(repr(env_flag))"]);
+  // What the helper files define unknown, every one before the test is loaded.
+  const guessed = helped("../src/C")[0]?.program?.split("\n").slice(1, 4);
+  expect(guessed).toEqual(['include("../src/C/test/testhelpers/Env.jl")', 'include("../src/C/test/testhelpers/Helper.jl")', "using .Main.Helper"]);
+  expect(helped("../src/C")[0]?.program).toContain("\nusing Main.Helper\n");
 });
 
 const included = () =>
@@ -665,9 +770,9 @@ test("an include by joinpath(@__DIR__, …) loads its joined path; one inside an
   const [joined, own, pkg] = included();
   const load = 'include("../src/C/test/testhelpers/Helper.jl")';
   expect(joined?.need).toBe("included");
-  expect(joined?.program?.split("\n").slice(1, 3)).toEqual(["using Test", load]);
+  expect(joined?.program?.split("\n")[1]).toBe(load);
   expect(own?.need).toBe("included");
-  expect(own?.program?.split("\n").slice(1, 3)).toEqual(["using Test", load]);
+  expect(own?.program?.split("\n")[1]).toBe(load);
   expect(pkg?.need).toBe("package");
   expect(pkg?.program?.split("\n")[1]).toBe("using Base.MathConstants");
   expect(pkg?.program?.split("\n").slice(1).join("\n")).not.toContain("include(");
@@ -681,7 +786,7 @@ test("a method whose argument is only `::Type{T}` needs T: the struct comes with
 test("an include under `if !isdefined(@__MODULE__, :X)` loads its file as a plain one does", () => {
   const guarded = included()[4];
   expect(guarded?.need).toBe("included");
-  expect(guarded?.program?.split("\n")[2]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
+  expect(guarded?.program?.split("\n")[1]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
 });
 
 test("a module read only as `M.@m` or `@M.m` inside a quote comes as setup", () => {
@@ -723,8 +828,7 @@ test("a `using .Main: X` picked as setup reads what a helper file defines in Mai
 test("a `using .X` of an included helper's module is kept, after the load", () => {
   const used = included()[5];
   expect(used?.need).toBe("included");
-  expect(used?.program?.split("\n").slice(1, 5)).toEqual([
-    "using Test",
+  expect(used?.program?.split("\n").slice(1, 4)).toEqual([
     'include("../src/C/test/testhelpers/Helper.jl")',
     "using Base.MathConstants",
     "using .Helper",
@@ -810,7 +914,7 @@ test("`@__DIR__` in a program is the test file's directory in the exported tree"
 test("a helper module read by its name (`Helper = Main.Helper`) loads its include", () => {
   const x = imports().get("39");
   expect(x?.need).toBe("included");
-  expect(x?.program?.split("\n").slice(1, 3)).toEqual(["using Test", 'include("../src/C/test/testhelpers/Helper.jl")']);
+  expect(x?.program?.split("\n")[1]).toBe('include("../src/C/test/testhelpers/Helper.jl")');
 });
 
 test.skipIf(juliaVersion() !== referenceJulia())("every program of the imports fixture runs in Julia (needs the reference Julia)", () => {

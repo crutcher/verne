@@ -36,6 +36,9 @@ const SCALAR = (length, getindex, first, last, iterate, lastindex, firstindex)
 # `typemax` and its kin, and `round` and its kin, of two arguments have no method, whatever their types (#2605, #2609).
 const NOT_ARITH = (===, !==, println, print, throw, Char, Float64, Int64, Bool, ^, typemax, typemin, floatmax, floatmin, round, trunc, floor, ceil, SCALAR...)
 function refused_pair(f, x, y)
+    # A `BigInt` with any number is `unsupported_big`'s to refuse: its `/` and its step with a float give a
+    # `BigFloat`, by promotion, whatever the other's width (#1450's layer 6).
+    (x isa BigInt || y isa BigInt) && return false
     any(g -> f === g, NOT_ARITH) && return f === (^) && x isa Number && y isa Number && (x isa OTHER_WIDTH || y isa OTHER_WIDTH)
     (x isa Float64 || y isa Float64) && (nofit(x) || nofit(y)) && return true
     # `/` converts each integer to a float at its own type (#2166): Verne has it where an `Int64` holds each.
@@ -53,10 +56,10 @@ function unsupported_width(f, args)
     false
 end
 
-# What Verne refuses of a call with a `BigInt` (#1450, eval's `big_refusal` and `bigs`): `big` or `BigInt` of
-# other than one integer or float (`big` of a float is a `BigFloat`, not a value yet); `===` of two; a
+# What Verne refuses of a call with a `BigInt` (#1450, eval's `big_refusal` and `bigs`): `big`, `BigInt` or
+# `BigFloat` of other than one integer or float (`big` of a float is a `BigFloat`, #1450's layer 5b); a
 # collection's operation on one; any operation but the arithmetic, the comparisons and those that only read
-# one; a comparison of one argument (a function, as of other numbers); and of the arithmetic, a step with a float that isn't a comparison, `/`, a shift of a machine integer
+# one; a comparison of one argument (a function, as of other numbers); and of the arithmetic, a step with a float that isn't `+ - * /` or a comparison (#1450's layer 6), a shift of a machine integer
 # by a `BigInt`, a left shift by 2^24 bits or more (rc1 runs out of memory), and a step with no number.
 const BIG_READS = (==, !=, ===, !==, println, print, tuple, typeof, isa, string, repr, getfield, throw)
 const BIG_ARITH = (+, -, *, div, rem, mod, fld, cld, &, |, xor, <<, >>, >>>, <, <=, >, >=, ~, /)
@@ -64,7 +67,6 @@ const SHIFTS = (<<, >>, >>>)
 function big_step_refused(f, x, y)
     x isa BigInt || y isa BigInt || return false
     if x isa Integer && y isa Integer
-        f === (/) && return true
         f === (~) && return false
         if any(g -> f === g, SHIFTS)
             x isa BigInt || return true
@@ -73,14 +75,14 @@ function big_step_refused(f, x, y)
         end
         return false
     end
-    (x isa Float64 || y isa Float64) && return !any(g -> f === g, (<, <=, >, >=))
+    (x isa Float64 || y isa Float64) && return !any(g -> f === g, (<, <=, >, >=, +, -, *, /))
     true
 end
 function unsupported_big(f, args)
-    if f === big || f === BigInt
+    if f === big || f === BigInt || f === BigFloat
         length(args) == 1 || return true
         a = args[1]
-        return a isa Float64 ? f === big : !(a isa Integer)
+        return !(a isa Integer || a isa Float64)
     end
     any(a -> a isa BigInt, args) || return false
     any(g -> f === g, BIG_READS) && return false
@@ -253,6 +255,58 @@ const INTRINSICS = [
 ]
 intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 
+# The integer intrinsics (#2733), in the order of the driver's `int_intrinsic_name`, each called compiled from
+# a closure. Verne refuses what `int_refused` says, as eval's `int_intrinsics` does: an operand that is no
+# integer or `Bool`; on `Bool`s, the divisions, `slt_int`, `sle_int`, the shifts and `checked_*`, where C's eight bits and compiled
+# code's one bit answer differently; and a division by zero or of signed `typemin` by -1. Operands of two
+# types are rc1's `ErrorException`, compiled as at top level.
+const INT_INTRINSICS = [
+    (a, b) -> Core.Intrinsics.add_int(a, b), (a, b) -> Core.Intrinsics.sub_int(a, b),
+    (a, b) -> Core.Intrinsics.mul_int(a, b), (a, b) -> Core.Intrinsics.and_int(a, b),
+    (a, b) -> Core.Intrinsics.or_int(a, b), (a, b) -> Core.Intrinsics.xor_int(a, b),
+    (a, b) -> Core.Intrinsics.sdiv_int(a, b), (a, b) -> Core.Intrinsics.udiv_int(a, b),
+    (a, b) -> Core.Intrinsics.srem_int(a, b), (a, b) -> Core.Intrinsics.urem_int(a, b),
+    (a, b) -> Core.Intrinsics.eq_int(a, b), (a, b) -> Core.Intrinsics.ne_int(a, b),
+    (a, b) -> Core.Intrinsics.slt_int(a, b), (a, b) -> Core.Intrinsics.ult_int(a, b),
+    (a, b) -> Core.Intrinsics.sle_int(a, b), (a, b) -> Core.Intrinsics.ule_int(a, b),
+    (a, b) -> Core.Intrinsics.neg_int(a), (a, b) -> Core.Intrinsics.not_int(a),
+    (a, b) -> Core.Intrinsics.shl_int(a, b),
+    (a, b) -> Core.Intrinsics.lshr_int(a, b),
+    (a, b) -> Core.Intrinsics.ashr_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_sadd_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_uadd_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_ssub_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_usub_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_smul_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_umul_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_sdiv_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_udiv_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_srem_int(a, b),
+    (a, b) -> Core.Intrinsics.checked_urem_int(a, b),
+]
+const INT_OPERAND = Union{Bool, Int64, OTHER_WIDTH}
+function int_refused(k, a, b)
+    a isa INT_OPERAND || return true
+    16 <= k <= 17 && return false
+    b isa INT_OPERAND || return true
+    # The shifts take a count of any integer type; a `Bool` to shift is refused.
+    18 <= k <= 20 && return a isa Bool
+    typeof(a) === typeof(b) || return false
+    a isa Bool && return (6 <= k <= 9) || k == 12 || k == 14 || k >= 18
+    6 <= k <= 9 || return false
+    # `sdiv_int` and `srem_int` read any type's bits as signed.
+    iszero(b) || ((k == 6 || k == 8) && signed(a) == typemin(signed(typeof(a))) && signed(b) == -1)
+end
+function iintr(k, t, a, u, b)
+    x, y = value(t, a), value(u, b)
+    int_refused(k, x, y) && return "Unsupported"
+    try
+        show_value(Base.inferencebarrier(INT_INTRINSICS[k + 1])(Base.inferencebarrier(x), Base.inferencebarrier(y)))
+    catch e
+        e isa ErrorException ? "ErrorException" : e isa DivideError ? "DivideError" : rethrow()
+    end
+end
+
 # String builtins (#2120), called on `String`, `Char` and `Int64` values, in the order of the driver's
 # `str_name`. Append only, so that two layers' additions merge.
 const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
@@ -328,6 +382,7 @@ end
 
 const OPS = Dict(
     "intr" => intr,
+    "iintr" => iintr,
     "parse" => parse_line,
     "call" => call,
     "seq" => seq,

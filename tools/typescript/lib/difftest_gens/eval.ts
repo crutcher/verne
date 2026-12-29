@@ -31,6 +31,31 @@ export const genBuiltin: Generator = (c) => c.draw(countEvalNames() - 1);
 /** A float intrinsic of eval's driver, by its index in tools/julia/difftest/eval.jl's INTRINSICS. */
 export const genIntrinsic: Generator = (c) => c.draw(22);
 
+/** An integer intrinsic of eval's driver (#2733), by its index in tools/julia/difftest/eval.jl's INT_INTRINSICS. */
+export const genIntIntrinsic: Generator = (c) => c.draw(30);
+
+/** The integer types an integer intrinsic is called on: `Int64` (0), `Bool` (1) and the others (4 to 12). */
+const INT_TAGS = [0n, 1n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n];
+
+/**
+ * An integer intrinsic's operand's type (#2733): the first any of `INT_TAGS`, the second the same seven
+ * times in eight (operands of two types are rc1's `ErrorException`).
+ */
+export function genIntTag(c: Choices): bigint {
+  const tags = c.tags ?? [];
+  const last = tags[tags.length - 1];
+  const t = last !== undefined && tags.length % 2 === 1 && c.draw(7) !== 0n ? last : at(INT_TAGS, c.draw(INT_TAGS.length - 1));
+  tags.push(t);
+  c.tags = tags;
+  return t;
+}
+
+/** An integer intrinsic's first operand's type, which starts a case's tags afresh. */
+export function genIntTagFirst(c: Choices): bigint {
+  c.tags = [];
+  return genIntTag(c);
+}
+
 /** How many arguments a call has: two most often. */
 export const genArity: Generator = (c) => at([0n, 1n, 1n, 2n, 2n, 2n, 3n, 3n], c.draw(7));
 
@@ -284,6 +309,9 @@ export const genSeqName: Generator = (c) => c.draw(6);
 
 export const GENERATORS: Record<string, Generator> = {
   intrinsic: genIntrinsic,
+  iintrinsic: genIntIntrinsic,
+  itag1: genIntTagFirst,
+  itag: genIntTag,
   callbuiltin: genCallBuiltin,
   callarity: genCallArity,
   calltag: genCallVtag,
@@ -310,6 +338,7 @@ export const CRATE: Crate = {
     run: ["m4prog"],
     floatlit: ["floatlit"],
     intr: ["intrinsic", "f64any", "f64any", "f64any"],
+    iintr: ["iintrinsic", "itag1", "vword", "itag", "vword"],
     str: ["sname", "sarity", "sarg", "sarg", "sarg"],
     parse: ["ptried", "ptype", "ptext"],
   },

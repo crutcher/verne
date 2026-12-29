@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ENDLESS, expectedRun, inDir, knownDifferences, multiPrograms, named, PASSES } from "./binary_check.ts";
+import { devProblems, ENDLESS, expectedRun, inDir, knownDifferences, multiPrograms, named, PASSES } from "./binary_check.ts";
 
 const latin1 = (s: string) => Buffer.from(s, "utf8").toString("latin1");
 
@@ -74,4 +74,16 @@ test("programs that never end are checked by both evaluators, each for the lines
     ["a loop that prints", 40000, [[], ["--machine"]]],
   ]);
   for (const [, text] of ENDLESS) expect(text).toContain("while true");
+});
+
+test("the development mode's stderr: the default's, then `verne dev: ` lines, a refusal with its row (#2879)", () => {
+  const plain = "ERROR: LoadError: not supported by verne yet [R4]\nin expression starting at /x/FILE:3\n";
+  const good = `${plain}verne dev: evaluator: machine\nverne dev: exception: Unsupported(4)\nverne dev: refusal R4 base.not_callable.ref (values::not_callable in base; lifted by #2086): a call\nverne dev: at /x/FILE:3: r(1)\n`;
+  expect(devProblems(plain, good, true)).toEqual([]);
+  expect(devProblems(plain, `${plain}verne dev: evaluator: machine\nverne dev: exception: Unsupported(4)\n`, true)).toEqual(["no line for R4"]);
+  expect(devProblems(plain, `${plain}verne dev: evaluator: machine\nverne dev: refusal R4, not in tests/refusals/registry.tsv\n`, true)).toEqual(["no exception line for R4", "R4 has no registry row"]);
+  expect(devProblems(plain, `${plain}evaluator: machine\n`, true)).toEqual(["a line after the report doesn't start `verne dev: `", "the first line doesn't name the evaluator", "no exception line for R4", "no line for R4"]);
+  expect(devProblems(plain, `x${plain}`, true)).toEqual(["stderr doesn't start with the default's"]);
+  expect(devProblems("", "", false)).toEqual([]);
+  expect(devProblems("", "verne dev: evaluator: machine\n", false)).toEqual(["a run that didn't fail wrote more"]);
 });

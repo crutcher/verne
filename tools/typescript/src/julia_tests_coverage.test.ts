@@ -53,6 +53,13 @@ test("a refused program's blocker is its refusal code, or the name it lacks, or 
   expect(blockerOf("foreign call `jl_getuid`")).toBe("foreign call `jl_getuid`");
   expect(blockerOf("")).toBe("(no refusal code)");
   expect(blockerOf("(unnamed)")).toBe("(no refusal code)");
+  expect(blockerOf("(unnamed) | at:r = Ref(1)")).toBe("at:r = Ref(1)");
+  // A `using` or `import` refused is the module it loads, as `blockers.tsv` files it.
+  expect(blockerOf("(unnamed) | at:using Test")).toBe("load:Test");
+  expect(blockerOf("(unnamed) | at:using Base.Ryu")).toBe("load:Base.Ryu");
+  expect(blockerOf("(unnamed) | at:import Base: zero, big")).toBe("load:Base");
+  expect(blockerOf("(unnamed) | at:using .Main.OffsetArrays")).toBe("load:.");
+  expect(blockerOf("(unnamed) | at:usingfoo = 1")).toBe("at:usingfoo = 1");
   expect(blockerOf("x".repeat(100))).toHaveLength(80);
 });
 

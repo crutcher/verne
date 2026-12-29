@@ -5,6 +5,8 @@
 //! A program can also run part-way (`begin_program`, `advance`, `take_trace`, #921): for a host that
 //! writes what it does as it runs. `advance_to` does so through a binding (an `Observer`): its events go
 //! there as they happen, on the machine at each pause and on the recursion as each step ends.
+//! `advance_with` also answers its foreign calls through a `Foreign` binding (#2481, `specs/RunWith.antt`);
+//! `advance_to` and `advance` are it at `Refusing`.
 //! A `module n … end` runs as its statements (#2353): entering `n`, its body's, each lowered with `n`'s
 //! globals and its code made `n`'s (`homes`), then leaving it.
 
@@ -12,7 +14,9 @@ use ast::{fold, spine, Expr, Lit, Span};
 use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
 use crate::mangle::Bindings;
-use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, eval_ir_in_to, eval_ir_to, room, s_listen, start_state, take_events, Root, Run, State};
+use crate::scopes::Known;
+use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, eval_ir_in_with, eval_ir_with, room, s_eval_ir_in_with, s_eval_ir_with, s_listen_with, start_state, take_events, Root, Run, State};
+use eval::foreign::{Foreign, Refusing};
 use eval::process::{start, BindingKind, Event, Gen, Global, Log, Observer, Process};
 use ir::CodeInfo;
 use syntax::parser::same_head;
@@ -29,7 +33,9 @@ ghost { use Rattle.ast.specs as a };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.base.specs use nothing };
-ghost { from Rattle.lower.specs.Lemmas.Pause use Taken, TakenIn, until_after };
+ghost { from Rattle.lower.specs.Lemmas.Pause use Taken, TakenIn };
+ghost { from Rattle.lower.specs.Lemmas.PauseWith use TakenW, TakenInW };
+ghost { use Rattle.lower.specs.RunWith as rnw };
 
 /// How a lowered run ends (`rn.Ended`).
 #[derive(Drop, PartialEq)]
@@ -50,18 +56,30 @@ impl Model for Ended {
     ghost RanOut = { rn.ran_out };
 }
 
+/// Whether scope resolution counts this binding as a global (`rn.names`).
+/// A typed declaration counts even before the first assignment.
+pub(crate) fn counts(kind: &BindingKind) -> bool
+    ensures {
+        result ≡ elim kind.now [
+          | pr.assigned v ↦ true | pr.typed h ov ↦ true
+          | pr.constant v ↦ false | pr.declared ↦ false | pr.imported j m x ↦ false
+        ]
+    }
+{
+    match kind {
+        BindingKind::Assigned(_) => true,
+        BindingKind::Typed(_, _) => true,
+        _ => false,
+    }
+}
+
 /// The assigned globals' names, in order (`rn.names`): the globals lowering counts as existing.
 pub fn names(globals: &[Global]) -> Vec<Vec<u8>>
     ensures { result ≡ rn.names globals.now }
 {
     let mut out: Vec<Vec<u8>> = Vec::new();
     for g in globals {
-        let counts = match &g.kind {
-            BindingKind::Assigned(_) => true,
-            BindingKind::Typed(_, _) => true,
-            _ => false,
-        };
-        if counts {
+        if counts(&g.kind) {
             let mut n: Vec<u8> = Vec::new();
             base::print::append(&mut n, &g.name);
             out.push(n);
@@ -109,11 +127,24 @@ pub fn lower_stmt_warns(known: &[Vec<u8>], others: &[Vec<u8>], g: &Gen, k: usize
     ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
     ensures naming { result.4 ≡ rn.stmt_gen known.now others.now g.now e }
 {
-    lower_with(known, &Bindings::Listed(others), g, k, e)
+    lower_with(&Known::Listed(known), &Bindings::Listed(others), g, k, e)
+}
+
+/// Lower a statement using the current bindings for both scope and closure names
+/// (`rn.lower_stmt`, `rn.stmt_bodies`, `rn.stmt_warns`, `rn.stmt_gen`).
+pub fn lower_in(globals: &[Global], g: &Gen, k: usize, e: Expr)
+    -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
+    ensures { result.0 ≡ rn.lower_stmt (rn.names globals.now) (rn.all_names globals.now) g.now k e }
+    ensures bodies { result.1 ≡ rn.stmt_bodies (rn.names globals.now) (rn.all_names globals.now) g.now k e }
+    ensures warns { result.2 ≡ rn.stmt_warns (rn.names globals.now) e }
+    ensures defines { result.3 ≡ ds.has_def (ds.desugar e) }
+    ensures naming { result.4 ≡ rn.stmt_gen (rn.names globals.now) (rn.all_names globals.now) g.now e }
+{
+    lower_with(&Known::Globals(globals), &Bindings::Globals(globals), g, k, e)
 }
 
 /// The same five results with the module bindings borrowed (`rn.lower_stmt`).
-fn lower_with(known: &[Vec<u8>], others: &Bindings<'_>, g: &Gen, k: usize, e: Expr)
+fn lower_with(known: &Known<'_>, others: &Bindings<'_>, g: &Gen, k: usize, e: Expr)
     -> (Result<CodeInfo, crate::scopes::Error>, Vec<CodeInfo>, Vec<(Vec<u8>, Option<Span>)>, bool, Gen)
     ensures { result.0 ≡ rn.lower_stmt known.now others.now g.now k e }
     ensures bodies { result.1 ≡ rn.stmt_bodies known.now others.now g.now k e }
@@ -123,7 +154,7 @@ fn lower_with(known: &[Vec<u8>], others: &Bindings<'_>, g: &Gen, k: usize, e: Ex
 {
     let c = crate::desugar(e);
     let defines = crate::has_def(&c);
-    let (r, st) = crate::scopes::resolve(known, c);
+    let (r, st) = crate::scopes::resolve_in(known, c);
     let crate::scopes::State { names, warns, err } = st;
     let base = if defines { k } else { 0 };
     let mut g1 = copy_gen(g);
@@ -278,20 +309,20 @@ fn home_all(p: &Process, cs: Vec<CodeInfo>) -> Vec<CodeInfo>
 }
 
 /// Statement `e` lowered in process `p` with the globals of the module it runs in, its warnings logged, and
-/// the bodies it runs with made: run to its end with any fuel, it does what `rn.run_plain` does with that
-/// fuel.
-fn begin_plain(e: Expr, p: Process) -> Begun
-    ensures { (fuel : ℕ) → rn.begun_end fuel result ≡ rn.run_plain fuel e p }
+/// the bodies it runs with made: run to its end with any fuel through the foreign binding `env`'s model from
+/// its state, it does what `rnw.run_plain_w` does.
+fn begin_plain<F: Foreign>(e: Expr, p: Process, env: &F) -> Begun
+    ensures with {
+        (fuel : ℕ) → rnw.begun_end_w F-Foreign.answer fuel result (F-Foreign.state env.now) ≡ rnw.run_plain_w F-Foreign.answer fuel e p (F-Foreign.state env.now)
+    }
     ensures bare { rn.Bare result }
 {
     let globals = here(&p);
-    let known = names(globals);
-    let others = Bindings::Globals(globals);
     let k = match &p.bodies {
         Some(b) => b.len(),
         None => 0,
     };
-    let (res, fresh0, warns, defines, g1) = lower_with(&known, &others, &p.naming, k, e);
+    let (res, fresh0, warns, defines, g1) = lower_in(globals, &p.naming, k, e);
     let ci = match res {
         Ok(ci) => home(&p, ci),
         Err(x) => return Begun::Stops(Ended::LoweringError(x), p),
@@ -317,6 +348,10 @@ enum Marker {
     Publish(bool, Vec<Vec<u8>>),
     /// `using` of its paths, each its leading dots and its names (#2354).
     Using(Vec<(usize, Vec<Vec<u8>>)>),
+    /// `import` of its paths, each its module's dots and names, its last name and the name it binds (#2354).
+    Import(Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>),
+    /// `import P: …` (`true`) or `using P: …`: `P`'s dots and names, and each name and the name it binds.
+    Names(bool, usize, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>),
 }
 
 impl Model for Marker {
@@ -325,6 +360,8 @@ impl Model for Marker {
     ghost Leave = { rn.leave };
     ghost Publish = { rn.publish };
     ghost Using = { rn.using_m };
+    ghost Import = { rn.import_m };
+    ghost Names = { rn.names_m };
 }
 
 /// Whether an expression is `module`'s head (`rn.module_head`).
@@ -497,15 +534,203 @@ fn using_of(e: &Expr) -> Option<Vec<(usize, Vec<Vec<u8>>)>>
     }
 }
 
-/// A statement's marker, if it is one (`rn.marker_of`): `export`, `public` and `using` (#2354), else
-/// `module_marker`'s.
+/// Whether an expression is `import`'s head (`rn.import_head`, #2354).
+fn import_head(e: &Expr) -> bool
+    ensures { result ≡ rn.import_head e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Token(Kind::KwImport)),
+        _ => false,
+    }
+}
+
+/// Whether an expression is `:`'s head (`rn.colon_head`).
+fn colon_head(e: &Expr) -> bool
+    ensures { result ≡ rn.colon_head e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Token(Kind::Colon)),
+        _ => false,
+    }
+}
+
+/// Whether an expression is `as`'s head (`rn.as_head`).
+fn as_head(e: &Expr) -> bool
+    ensures { result ≡ rn.as_head e.now }
+{
+    match e {
+        Expr::Head(h, _) => same_head(*h, Head::Token(Kind::KwAs)),
+        _ => false,
+    }
+}
+
+/// An import path split at its last name (`rn.item_path`): its module's dots and names, and that name.
+fn item_path(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<u8>)>
+    ensures { result ≡ rn.item_path e.now }
+{
+    match e {
+        Expr::App(p) => match &p.1 {
+            Expr::Sym(n, _) => {
+                if dots_of(n) != 0 {
+                    return None;
+                }
+                match path_of(&p.0) {
+                    Some((d, ns)) => Some((d, ns, n.clone())),
+                    None => None,
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `P as a`'s path split and `a`, if it is one (`rn.as_of`).
+fn as_of(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>
+    ensures { result ≡ rn.as_of e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &p.1 {
+                Expr::Sym(n, _) => {
+                    if !as_head(&q.0) {
+                        return None;
+                    }
+                    match item_path(&q.1) {
+                        Some((d, ns, m)) => Some((d, ns, m, n.clone())),
+                        None => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An import's path split, and the name it binds (`rn.item_of`).
+fn item_of(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>
+    ensures { result ≡ rn.item_of e.now }
+{
+    if let Some(r) = as_of(e) {
+        return Some(r);
+    }
+    match item_path(e) {
+        Some((d, ns, m)) => {
+            let a = m.clone();
+            Some((d, ns, m, a))
+        }
+        None => None,
+    }
+}
+
+/// An `import` statement's paths in order, if all its arguments are paths (`rn.import_of`, #2354).
+fn import_of(e: &Expr) -> Option<Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)>>
+    ensures { result ≡ rn.import_of e.now }
+{
+    match e {
+        Expr::App(p) => match import_of(&p.0) {
+            Some(is) => match item_of(&p.1) {
+                Some(i) => {
+                    let mut v = is;
+                    v.push(i);
+                    Some(v)
+                }
+                None => None,
+            },
+            None => None,
+        },
+        _ => {
+            if import_head(e) { Some(Vec::new()) } else { None }
+        }
+    }
+}
+
+/// A name brought in from a module, and the name it binds (`rn.name_item`).
+fn name_item(e: &Expr) -> Option<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ rn.name_item e.now }
+{
+    match item_of(e) {
+        Some((d, ns, m, a)) => {
+            if d == 0 && ns.len() == 0 { Some((m, a)) } else { None }
+        }
+        None => None,
+    }
+}
+
+/// `:`'s module path and names in order, if each is one (`rn.from_of`).
+fn from_of(e: &Expr) -> Option<(usize, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>)>
+    ensures { result ≡ rn.from_of e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if colon_head(&p.0) {
+                return match path_of(&p.1) {
+                    Some((d, ns)) => Some((d, ns, Vec::new())),
+                    None => None,
+                };
+            }
+            match from_of(&p.0) {
+                Some((d, ns, ms)) => match name_item(&p.1) {
+                    Some(i) => {
+                        let mut v = ms;
+                        v.push(i);
+                        Some((d, ns, v))
+                    }
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// An `import P: …` or `using P: …` statement's module path and names (`rn.names_of`, #2354).
+fn names_of(e: &Expr) -> Option<(bool, usize, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>)>
+    ensures { result ≡ rn.names_of e.now }
+{
+    match e {
+        Expr::App(p) => {
+            let x = import_head(&p.0);
+            if !(x || using_head(&p.0)) {
+                return None;
+            }
+            match from_of(&p.1) {
+                Some((d, ns, ms)) => Some((x, d, ns, ms)),
+                None => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A statement that brings names into the module the statements run in, if it is one (`rn.bring_of`).
+fn bring_of(e: &Expr) -> Option<Marker>
+    ensures { result ≡ rn.bring_of e.now }
+{
+    if let Some(ps) = using_of(e) {
+        return Some(Marker::Using(ps));
+    }
+    if let Some((x, d, ns, ms)) = names_of(e) {
+        return Some(Marker::Names(x, d, ns, ms));
+    }
+    match import_of(e) {
+        Some(is) => Some(Marker::Import(is)),
+        None => None,
+    }
+}
+
+/// A statement's marker, if it is one (`rn.marker_of`): `export`, `public`, `using` and `import` (#2354),
+/// else `module_marker`'s.
 fn marker_of(e: &Expr) -> Option<Marker>
     ensures { result ≡ rn.marker_of e.now }
 {
     match public_of(e) {
         Some((x, ns)) => Some(Marker::Publish(x, ns)),
-        None => match using_of(e) {
-            Some(ps) => Some(Marker::Using(ps)),
+        None => match bring_of(e) {
+            Some(mk) => Some(mk),
             None => module_marker(e),
         },
     }
@@ -535,13 +760,15 @@ fn marked(mk: Marker, p: &mut Process) -> Option<Exception>
     ensures process { p.new ≡ (rn.marked mk p.old).1 }
 {
     match mk {
-        Marker::Enter(n, bare) => eval::process::enter_module(p, &n, bare),
+        Marker::Enter(n, bare) => eval::modules::enter_standard(p, &n, bare),
         Marker::Leave => {
             eval::process::leave_module(p);
             None
         }
         Marker::Publish(x, ns) => eval::process::declare_public(p, x, &ns),
         Marker::Using(ps) => eval::modules::use_paths(p, &ps),
+        Marker::Import(is) => eval::modules::import_paths(&is, p),
+        Marker::Names(x, d, ns, ms) => eval::modules::import_names(x, d, &ns, &ms, p),
     }
 }
 
@@ -553,18 +780,20 @@ fn nothing_stmt() -> Expr
 }
 
 /// Statement `e` begun in process `p`: a marker done, then `nothing` begun; any other statement lowered,
-/// its warnings logged, and the bodies it runs with made. Run to its end with any fuel, it does what
-/// `rn.run_one` does with that fuel.
-pub fn begin_one(e: Expr, p: Process) -> Begun
-    ensures { (fuel : ℕ) → rn.begun_end fuel result ≡ rn.run_one fuel e p }
+/// its warnings logged, and the bodies it runs with made. Run to its end with any fuel through the foreign
+/// binding `env`'s model from its state, it does what `rnw.run_one_w` does (`rn.run_one` at `Refusing`).
+fn begin_one<F: Foreign>(e: Expr, p: Process, env: &F) -> Begun
+    ensures with {
+        (fuel : ℕ) → rnw.begun_end_w F-Foreign.answer fuel result (F-Foreign.state env.now) ≡ rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.now)
+    }
     ensures bare { rn.Bare result }
 {
     let Some(mk) = marker_of(&e) else {
-        return begin_plain(e, p)
+        return begin_plain(e, p, env)
     };
     let mut q = p;
     match marked(mk, &mut q) {
-        None => begin_plain(nothing_stmt(), q),
+        None => begin_plain(nothing_stmt(), q, env),
         Some(y) => {
             q.trace.push(Event::Uncaught(y.clone()));
             Begun::Stops(Ended::Ran(Outcome::Thrown(y)), q)
@@ -580,6 +809,63 @@ fn head_copy(e: &Expr) -> Expr
     match e {
         Expr::Head(h, sp) => Expr::Head(*h, Span { start: sp.start, stop: sp.stop }),
         _ => Expr::Kw,
+    }
+}
+
+/// Whether a macro call's head and name are a docstring's (`rn.doc_head`, #2828).
+fn doc_head(hd: &Expr, m: &Expr) -> bool
+    ensures { result ≡ rn.doc_head hd.now m.now }
+{
+    match hd {
+        Expr::Head(h, _) => same_head(*h, Head::Macrocall) & crate::doc_macro(m),
+        _ => false,
+    }
+}
+
+/// Whether a statement is a module that opens (`rn.opens_module`).
+fn opens_module(e: &Expr) -> bool
+    ensures { result ≡ rn.opens_module e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::App(r) => enters(&r.0, &r.1, &q.1).is_some(),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A docstring on a module's parts, the latest first (`rn.doc_mod`, reversed).
+fn doc_mod(hd: &Expr, bl: &Expr, nm: &Expr, body: &Expr) -> Option<Vec<Expr>>
+    ensures { rn.doc_mod hd.now bl.now nm.now body.now ≡ ds.rev_parts result }
+{
+    if !(opens_module(body) & doc_head(hd, bl)) {
+        return None;
+    }
+    crate::doc_parts(ast::copy_expr(nm))
+}
+
+/// A statement `module`'s head doesn't enter, its spine `hd`, `bl`, `nm` and `body`, appended to `out`
+/// (`rn.doc_go`, #2828): a docstring on a module is the module opened, the docstring's parts run in it
+/// before leaving it; any other statement is itself.
+fn open_doc(hd: Expr, bl: Expr, nm: Expr, body: Expr, out: &mut Vec<Expr>)
+    ensures { out.new ≡ out.old ++ rn.doc_go (rn.doc_mod hd bl nm body) (a.app (a.app (a.app hd bl) nm) body) (rn.open_go true body) }
+{
+    let Some(rev) = doc_mod(&hd, &bl, &nm, &body) else {
+        out.push(Expr::App(Box::new((Expr::App(Box::new((Expr::App(Box::new((hd, bl))), nm))), body))));
+        return;
+    };
+    let mut mid: Vec<Expr> = Vec::new();
+    open_into(true, body, &mut mid);
+    let last = mid.pop();
+    out.append(&mut mid);
+    let mut ps = reversed(rev);
+    out.append(&mut ps);
+    if let Some(leave) = last {
+        out.push(leave);
     }
 }
 
@@ -612,7 +898,7 @@ fn open_into(stmt: bool, e: Expr, out: &mut Vec<Expr>)
                                     open_into(false, body, out);
                                     out.push(leave);
                                 }
-                                None => out.push(Expr::App(Box::new((Expr::App(Box::new((Expr::App(Box::new((hd, bl))), nm))), body)))),
+                                None => open_doc(hd, bl, nm, body, out),
                             }
                         }
                         other => out.push(Expr::App(Box::new((Expr::App(Box::new((other, nm))), body)))),
@@ -668,7 +954,9 @@ fn end_run(r: Run, after: Process) -> Step
 {
     match r {
         Run::OutOfFuel => Step::Stop(Ended::RanOut, after),
-        Run::Finished(Outcome::Thrown(y)) => {
+        Run::Finished(Outcome::Thrown(x)) => {
+            // As Main sees it when its report is written (#2844).
+            let y = eval::seen::report_view(&eval::seen::main_pairs(&after), x);
             let mut ended = after;
             ended.trace.push(Event::Uncaught(y.clone()));
             Step::Stop(Ended::Ran(Outcome::Thrown(y)), ended)
@@ -681,7 +969,8 @@ fn end_run(r: Run, after: Process) -> Step
 pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
     ensures { result ≡ rn.run_one fuel e p }
 {
-    match begin_one(e, p) {
+    let refusing = Refusing {};
+    match begin_one(e, p, &refusing) {
         Begun::Stops(x, q) => Step::Stop(x, q),
         Begun::Runs(ci, bs, p1) => {
             let (r, after) = run_code(root, fuel, &ci, bs, p1);
@@ -730,38 +1019,18 @@ pub fn run_stmts(root: Root, fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, P
 }
 
 /// The top-level children, the latest first, run in turn from process `p` (`rn.run_at` from child
-/// 1): the ending, the process, and the number of the child whose statement stopped the run, or 0.
+/// 1): the ending, the process, and the number of the child whose statement stopped the run, or 0. It is
+/// `run_top_with` at the refusing binding (`lemmas/RunWith.antt`'s `run_at-refuse`).
 pub fn run_top(root: Root, fuel: u64, rev: Vec<Expr>, p: Process) -> (Ended, Process, u64)
     ensures { result ≡ rn.run_at fuel nothing 1 (reverse rev) p }
 {
-    let mut rest = rev;
-    let mut now = p;
-    let mut last = Value::Nothing;
-    let mut k: u64 = 1;
-    while rest.len() > 0 {
-        let Some(e) = rest.pop() else {
-            return (Ended::Ran(Outcome::Ok(last)), now, 0)
-        };
-        let mut kk = opened(e);
-        while kk.len() > 0 {
-            let Some(c) = kk.pop() else {
-                return (Ended::Ran(Outcome::Ok(last)), now, 0)
-            };
-            match run_one(root, fuel, c, now) {
-                Step::GoOn(w, q) => {
-                    last = w;
-                    now = q;
-                }
-                Step::Stop(x, q) => return (x, q, k),
-            }
-        }
-        k += 1;
-    }
-    (Ended::Ran(Outcome::Ok(last)), now, 0)
+    let mut env = Refusing {};
+    run_top_with(root, fuel, rev, p, &mut env)
 }
 
 /// A program run from a new process, and the number of the top-level child that stopped it
-/// (`rn.run_program_at`; its ending and process are `run_program`'s, by `proofs/Lines.antt`).
+/// (`rn.run_program_at`; its ending and process are `run_program`'s, by `lemmas/RunAt.antt`'s
+/// `run_program_at-run`).
 pub fn run_program_at(fuel: u64, top: Expr) -> (Ended, Process, u64)
     ensures { result ≡ rn.run_program_at fuel top }
 {
@@ -815,11 +1084,11 @@ impl Model for Inside {
     ghost Inside = { λ ci bodies state. record { ci = ci; bodies = bodies; state = state } };
 }
 
-/// A begun statement's code in the machine, from its first statement with `fuel`: run to its end, it is
-/// `run_code`'s run (by `Agree.antt`, whichever evaluator `run_code` stands for).
+/// A begun statement's code in the machine, from its first statement with `fuel` (`rnw.inside_at`): run to its
+/// end through any foreign binding, it is `run_code`'s run through it (`lemmas/PauseWith.antt`'s
+/// `inside_at-end`, by `Agree.antt`, whichever evaluator `run_code` stands for).
 fn inside_of(fuel: u64, ci: CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process) -> Inside
-    requires { pr.Process.bodies p ≡ none }
-    ensures { rn.inside_end result ≡ rn.ended_of (rn.run_code fuel ci bs p) }
+    ensures { result ≡ rnw.inside_at fuel ci bs p }
 {
     let state = start_state(fuel, entry(&ci, p));
     Inside { ci, bodies: bs, state }
@@ -917,6 +1186,7 @@ pub fn begin_program_from(root: Root, fuel: u64, top: Expr, p: Process) -> Runni
 pub fn begin_program_loading(root: Root, fuel: u64, top: Expr, p: Process) -> Running
     ensures { rn.whole_of result ≡ rn.run_program_at_from fuel top p }
     ensures within { rn.whole_in result ≡ rn.go_rest true fuel nothing 0 (a.spine top).1 p }
+    ensures shape { result ≡ rn.running_l fuel nothing 0 [] (reverse (a.spine top).1) (rn.between p) true }
 {
     let (_, rest) = spine(top);
     Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(p), loads: true }
@@ -997,12 +1267,19 @@ fn include_of(e: &Expr) -> Option<Vec<u8>>
 }
 
 /// The next thing between two statements: the child's next statement begun (in the machine) or run (by the
-/// recursion), the next child opened, or the program over.
-fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, loads: bool) -> Going
+/// recursion, its foreign calls through `env` and its events kept in the process), the next child opened, or
+/// the program over. What the program has left through `env` is what it had.
+fn next_statement<F: Foreign>(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, loads: bool, env: &mut F) -> Going
     requires { k + length rest < 2 ^ 64 }
-    ensures { rn.left result ≡ rn.whole_of (rn.running_l fuel last k kids rest (rn.between p) loads) }
+    ensures {
+        rnw.left_w F-Foreign.answer result (F-Foreign.state env.new)
+          ≡ rnw.whole_of_w F-Foreign.answer (rn.running_l fuel last k kids rest (rn.between p) loads) (F-Foreign.state env.old)
+    }
     ensures nearer { rn.Nearer result (rn.running_l fuel last k kids rest (rn.between p) loads) }
-    ensures within { rn.left_in result ≡ rn.whole_in (rn.running_l fuel last k kids rest (rn.between p) loads) }
+    ensures within {
+        rnw.left_in_w F-Foreign.answer result (F-Foreign.state env.new)
+          ≡ rnw.whole_in_w F-Foreign.answer (rn.running_l fuel last k kids rest (rn.between p) loads) (F-Foreign.state env.old)
+    }
 {
     let mut kids = kids;
     let mut rest = rest;
@@ -1011,14 +1288,14 @@ fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, r
             return Going::Includes(s, e, Running { root, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
         }
         return match root {
-            Root::Machine => match begin_one(e, p) {
+            Root::Machine => match begin_one(e, p, env) {
                 Begun::Runs(ci, bs, p1) => {
                     let i = inside_of(fuel, ci, bs, p1);
                     Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(i), loads })
                 }
                 Begun::Stops(x, q) => Going::Over(x, q, k),
             },
-            Root::Recursion => match run_one(root, fuel, e, p) {
+            Root::Recursion => match run_one_kept(fuel, e, p, env) {
                 Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q), loads }),
                 Step::Stop(x, q) => Going::Over(x, q, k),
             },
@@ -1030,17 +1307,23 @@ fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, r
     Going::More(Running { root, fuel, last, k: k + 1, kids: opened(e), rest, now: Now::Between(p), loads })
 }
 
-/// Up to `n` moves inside a statement, stopping after the first that makes an event (`s_listen`), and past
-/// its end if it ends.
-fn move_on(n: u64, root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, i: Inside, loads: bool) -> Going
+/// Up to `n` moves inside a statement, its foreign calls through `env`, stopping after the first that makes an
+/// event (`s_listen_with`), and past its end if it ends.
+fn move_on<F: Foreign>(n: u64, root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, i: Inside, loads: bool, env: &mut F) -> Going
     requires { k + length rest < 2 ^ 64 }
-    ensures { rn.left result ≡ rn.whole_of (rn.running_l fuel last k kids rest (rn.inside i) loads) }
+    ensures {
+        rnw.left_w F-Foreign.answer result (F-Foreign.state env.new)
+          ≡ rnw.whole_of_w F-Foreign.answer (rn.running_l fuel last k kids rest (rn.inside i) loads) (F-Foreign.state env.old)
+    }
     ensures nearer { 0 < n → rn.Nearer result (rn.running_l fuel last k kids rest (rn.inside i) loads) }
-    ensures within { rn.left_in result ≡ rn.whole_in (rn.running_l fuel last k kids rest (rn.inside i) loads) }
+    ensures within {
+        rnw.left_in_w F-Foreign.answer result (F-Foreign.state env.new)
+          ≡ rnw.whole_in_w F-Foreign.answer (rn.running_l fuel last k kids rest (rn.inside i) loads) (F-Foreign.state env.old)
+    }
 {
     let Inside { ci, bodies, state } = i;
     let mut s = state;
-    match s_listen(n, room(), &ci, &bodies, &mut s) {
+    match s_listen_with(n, room(), &ci, &bodies, &mut s, env) {
         None => Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(Inside { ci, bodies, state: s }), loads }),
         Some(r) => match end_one(r, bodies, s.m.process) {
             Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q), loads }),
@@ -1050,27 +1333,29 @@ fn move_on(n: u64, root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, 
 }
 
 /// A program taken a little further: a top-level child opened, a statement begun or (by the recursion) run,
-/// or up to `n` moves of the machine, to the first that makes an event. What it has left to do is what it
-/// had (`rn.whole_of`), so pausing changes nothing about how it ends; and if `n` isn't 0, it is over or
-/// nearer its end (`rn.Nearer`), so it can't stand still.
+/// or up to `n` moves of the machine, to the first that makes an event, with the refusing foreign binding.
+/// What it has left to do is what it had (`rn.whole_of`), so pausing changes nothing about how it ends; and
+/// if `n` isn't 0, it is over or nearer its end (`rn.Nearer`), so it can't stand still.
 pub fn advance(n: u64, r: Running) -> Going
     ensures { rn.left result ≡ rn.whole_of r }
     ensures nearer { 0 < n → rn.Nearer result r }
     ensures within { rn.left_in result ≡ rn.whole_in r }
 {
     let Running { root, fuel, last, k, kids, rest, now, loads } = r;
+    let mut env = Refusing {};
     match now {
-        Now::Between(p) => next_statement(root, fuel, last, k, kids, rest, p, loads),
-        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i, loads),
+        Now::Between(p) => next_statement(root, fuel, last, k, kids, rest, p, loads, &mut env),
+        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i, loads, &mut env),
     }
 }
 
-/// What a paused program did so far, taken out of it. What it has left to do is the same, with these
-/// events before its own (`rn.whole_after`), so whoever runs it may perform them now, and keep none: the
-/// default binding's eager writes (#367), each before the program's next move on the machine.
+/// What a paused program did so far (`rnw.trace_of`), taken out of it (`rnw.quieted`). What it has left to do,
+/// through any foreign binding, is the same, with these events before its own (`lemmas/PauseWith.antt`'s
+/// `quieted-taken_w`), so whoever runs it may perform them now, and keep none: the default binding's eager
+/// writes (#367), each before the program's next move on the machine.
 pub fn take_trace(r: &mut Running) -> Vec<Event>
-    ensures { rn.whole_of r.old ≡ rn.whole_after result (rn.whole_of r.new) }
-    ensures within { rn.whole_in r.old ≡ until_after result (rn.whole_in r.new) }
+    ensures { result ≡ rnw.trace_of r.old }
+    ensures quiet { r.new ≡ rnw.quieted r.old }
 {
     match &mut r.now {
         Now::Between(p) => {
@@ -1082,7 +1367,8 @@ pub fn take_trace(r: &mut Running) -> Vec<Event>
     }
 }
 
-// ---- Through a binding (#921): the recursion's events go to an `Observer` as they happen
+// ---- Through a binding (#921): the recursion's events go to an `Observer` as they happen, its foreign calls
+// ---- to a `Foreign` binding (#2481)
 
 /// A process's events handed to the binding `obs`, leaving it quiet (`pr.quiet_p`).
 fn hush<O: Observer>(p: &mut Process, obs: &mut O)
@@ -1113,61 +1399,171 @@ fn hush_step<O: Observer>(st: Step, obs: &mut O) -> Step
     }
 }
 
-/// `run_code` by the recursion through the binding `obs`: the code's events go to `obs` as each step ends,
-/// and the process comes back quiet.
-fn run_code_to<O: Observer>(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process, obs: &mut O) -> (Run, Process)
-    ensures { result.0 ≡ (rn.run_code fuel ci.now bs p).0 }
-    ensures { result.1 ≡ pr.quiet_p (rn.run_code fuel ci.now bs p).1 }
+/// `run_code` by the recursion through the bindings `obs` and `env` (`rnw.run_code_w`): the code's events go to
+/// `obs` as each step ends, its foreign calls to `env`, and the process comes back quiet.
+fn run_code_to<O: Observer, F: Foreign>(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ pr.quiet_p (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).2 }
     ensures heard {
-        O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (pr.Process.trace (rn.run_code fuel ci.now bs p).1)
+        O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+            (pr.Process.trace (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).1)
     }
 {
     match bs {
         None => {
-            let (r, mut q) = eval_ir_to(fuel, ci, p, obs);
+            let (r, mut q) = eval_ir_with(fuel, ci, p, obs, env);
             q.bodies = None;
             (r, q)
         }
         Some(b) => {
             let mut p1 = p;
             p1.bodies = Some(b);
-            eval_ir_in_to(fuel, ci, p1, obs)
+            eval_ir_in_with(fuel, ci, p1, obs, env)
         }
     }
 }
 
-/// One statement run by the recursion through the binding `obs` (`rn.run_one`): its warnings, its code's
-/// events as each step ends and its uncaught exception go to `obs`, and the process comes back quiet.
-fn run_one_to<O: Observer>(fuel: u64, e: Expr, p: Process, obs: &mut O) -> Step
-    ensures { result ≡ ((rn.run_one fuel e p).0, pr.quiet_p (rn.run_one fuel e p).1) }
+/// One statement run by the recursion through the bindings `obs` and `env` (`rnw.run_one_w`): its warnings, its
+/// code's events as each step ends and its uncaught exception go to `obs`, its foreign calls to `env`, and the
+/// process comes back quiet.
+fn run_one_to<O: Observer, F: Foreign>(fuel: u64, e: Expr, p: Process, obs: &mut O, env: &mut F) -> Step
+    ensures { result ≡ ((rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).0, pr.quiet_p (rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).1) }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).2 }
     ensures heard {
-        O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (pr.Process.trace (rn.run_one fuel e p).1)
+        O-Observer.heard obs.new ≡ pr.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+            (pr.Process.trace (rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).1)
     }
 {
-    match begin_one(e, p) {
+    match begin_one(e, p, env) {
         Begun::Stops(x, q) => {
             let mut q = q;
             hush(&mut q, obs);
             Step::Stop(x, q)
         }
         Begun::Runs(ci, bs, p1) => {
-            let (r, after) = run_code_to(fuel, &ci, bs, p1, obs);
+            let (r, after) = run_code_to(fuel, &ci, bs, p1, obs, env);
             hush_step(end_run(r, after), obs)
         }
     }
 }
 
-/// The next thing between two statements, by the recursion through the binding `obs`: the child's next
-/// statement run (its events heard as they happen), or what `next_statement` does.
-fn next_heard<O: Observer>(fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, loads: bool, obs: &mut O) -> Going
+/// One statement run by the recursion through the binding `env` (`rnw.run_one_w`), its events kept in the
+/// process, as `run_one` keeps them.
+fn run_one_kept<F: Foreign>(fuel: u64, e: Expr, p: Process, env: &mut F) -> Step
+    ensures { result ≡ ((rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).0, (rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).1) }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).2 }
+{
+    let mut heard: Vec<Event> = Vec::new();
+    match run_one_to(fuel, e, p, &mut heard, env) {
+        Step::GoOn(w, q) => {
+            let mut q = q;
+            q.trace = heard;
+            Step::GoOn(w, q)
+        }
+        Step::Stop(x, q) => {
+            let mut q = q;
+            q.trace = heard;
+            Step::Stop(x, q)
+        }
+    }
+}
+
+/// `run_code` by the machine through the binding `env` (`rnw.run_code_w`, by eval's `s_eval_ir_with-flat` and
+/// `s_eval_ir_in_with-agrees`): its events kept in the process.
+fn run_code_on<F: Foreign>(fuel: u64, ci: &CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_code_w F-Foreign.answer fuel ci.now bs p (F-Foreign.state env.old)).2 }
+{
+    match bs {
+        None => {
+            let (r, mut q) = s_eval_ir_with(fuel, ci, p, env);
+            q.bodies = None;
+            (r, q)
+        }
+        Some(b) => {
+            let mut p1 = p;
+            p1.bodies = Some(b);
+            s_eval_ir_in_with(fuel, ci, p1, env)
+        }
+    }
+}
+
+/// One statement run in process `p` with `fuel` steps by evaluator `root`, its foreign calls through the
+/// binding `env` (`rnw.run_one_w`): `run_one`, answered.
+pub fn run_one_with<F: Foreign>(root: Root, fuel: u64, e: Expr, p: Process, env: &mut F) -> Step
+    ensures { result ≡ ((rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).0, (rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).1) }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_one_w F-Foreign.answer fuel e p (F-Foreign.state env.old)).2 }
+{
+    match root {
+        Root::Recursion => run_one_kept(fuel, e, p, env),
+        Root::Machine => match begin_one(e, p, env) {
+            Begun::Stops(x, q) => Step::Stop(x, q),
+            Begun::Runs(ci, bs, p1) => {
+                let (r, after) = run_code_on(fuel, &ci, bs, p1, env);
+                end_run(r, after)
+            }
+        },
+    }
+}
+
+/// `run_top`, each statement's foreign calls through the binding `env` (`rnw.run_at_w` from child 1).
+fn run_top_with<F: Foreign>(root: Root, fuel: u64, rev: Vec<Expr>, p: Process, env: &mut F) -> (Ended, Process, u64)
+    ensures { result ≡ (rnw.run_at_w F-Foreign.answer fuel nothing 1 (reverse rev) p (F-Foreign.state env.old)).0 }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_at_w F-Foreign.answer fuel nothing 1 (reverse rev) p (F-Foreign.state env.old)).1 }
+{
+    let mut rest = rev;
+    let mut now = p;
+    let mut last = Value::Nothing;
+    let mut k: u64 = 1;
+    while rest.len() > 0 {
+        let Some(e) = rest.pop() else {
+            return (Ended::Ran(Outcome::Ok(last)), now, 0)
+        };
+        let mut kk = opened(e);
+        while kk.len() > 0 {
+            let Some(c) = kk.pop() else {
+                return (Ended::Ran(Outcome::Ok(last)), now, 0)
+            };
+            match run_one_with(root, fuel, c, now, env) {
+                Step::GoOn(w, q) => {
+                    last = w;
+                    now = q;
+                }
+                Step::Stop(x, q) => return (x, q, k),
+            }
+        }
+        k += 1;
+    }
+    (Ended::Ran(Outcome::Ok(last)), now, 0)
+}
+
+/// `run_program_from_by`, its foreign calls through the binding `env` (#2481; `rnw.run_at_w` of the program's
+/// children, from process `p` and `env`'s state): what a host that answers them, such as the binary, runs.
+/// At `Refusing` it is `run_program_from_by` (`lemmas/RunWith.antt`'s `run_at-refuse`).
+pub fn run_program_from_with<F: Foreign>(root: Root, fuel: u64, top: Expr, p: Process, env: &mut F) -> (Ended, Process, u64)
+    ensures { result ≡ (rnw.run_at_w F-Foreign.answer fuel nothing 1 (a.spine top).1 p (F-Foreign.state env.old)).0 }
+    ensures state { F-Foreign.state env.new ≡ (rnw.run_at_w F-Foreign.answer fuel nothing 1 (a.spine top).1 p (F-Foreign.state env.old)).1 }
+{
+    let (_, rev) = spine(top);
+    run_top_with(root, fuel, rev, p, env)
+}
+
+/// The next thing between two statements, by the recursion through the bindings `obs` and `env`: the child's
+/// next statement run (its events heard as they happen, its foreign calls answered by `env`), or what
+/// `next_statement` does.
+fn next_heard<O: Observer, F: Foreign>(fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process, loads: bool, obs: &mut O, env: &mut F) -> Going
     requires { k + length rest < 2 ^ 64 }
     ensures {
-        Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
-            (rn.whole_of (rn.running_l fuel last k kids rest (rn.between p) loads)) (rn.left result)
+        TakenW O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
+            (rnw.whole_of_w F-Foreign.answer (rn.running_l fuel last k kids rest (rn.between p) loads) (F-Foreign.state env.old))
+            (rnw.left_w F-Foreign.answer result (F-Foreign.state env.new))
     }
     ensures within {
-        TakenIn O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
-            (rn.whole_in (rn.running_l fuel last k kids rest (rn.between p) loads)) (rn.left_in result)
+        TakenInW O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
+            (rnw.whole_in_w F-Foreign.answer (rn.running_l fuel last k kids rest (rn.between p) loads) (F-Foreign.state env.old))
+            (rnw.left_in_w F-Foreign.answer result (F-Foreign.state env.new))
     }
 {
     let mut kids = kids;
@@ -1175,18 +1571,25 @@ fn next_heard<O: Observer>(fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest
         if let Some(s) = include_here(loads, &e, &p) {
             return Going::Includes(s, e, Running { root: Root::Recursion, fuel, last, k, kids, rest, now: Now::Between(start()), loads }, p);
         }
-        return match run_one_to(fuel, e, p, obs) {
+        return match run_one_to(fuel, e, p, obs, env) {
             Step::GoOn(w, q) => Going::More(Running { root: Root::Recursion, fuel, last: w, k, kids, rest, now: Now::Between(q), loads }),
             Step::Stop(x, q) => Going::Over(x, q, k),
         };
     }
-    next_statement(Root::Recursion, fuel, last, k, kids, rest, p, loads)
+    next_statement(Root::Recursion, fuel, last, k, kids, rest, p, loads, env)
 }
 
-/// What a program did since it last paused, handed to the binding `obs`.
-fn hear_going<O: Observer>(g: Going, obs: &mut O) -> Going
-    ensures { Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.left g) (rn.left result) }
-    ensures within { TakenIn O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.left_in g) (rn.left_in result) }
+/// What a program did since it last paused, handed to the binding `obs`: through the foreign binding `env`'s
+/// model from its state, what it had left is what `obs` heard, then what it has left.
+fn hear_going<O: Observer, F: Foreign>(g: Going, obs: &mut O, env: &F) -> Going
+    ensures {
+        TakenW O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
+            (rnw.left_w F-Foreign.answer g (F-Foreign.state env.now)) (rnw.left_w F-Foreign.answer result (F-Foreign.state env.now))
+    }
+    ensures within {
+        TakenInW O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
+            (rnw.left_in_w F-Foreign.answer g (F-Foreign.state env.now)) (rnw.left_in_w F-Foreign.answer result (F-Foreign.state env.now))
+    }
 {
     match g {
         Going::More(r) => {
@@ -1204,21 +1607,39 @@ fn hear_going<O: Observer>(g: Going, obs: &mut O) -> Going
     }
 }
 
-/// `advance` through a binding (#921): the program taken a little further, its events handed to `obs` as
-/// they happen: on the machine at the pause after each event, on the recursion as each step of the
-/// statement ends. What the binding heard, then what the program has left, is what it had (`Taken`): both
-/// evaluators hand it the same events, in order, as both have the same `whole_of`.
-pub fn advance_to<O: Observer>(n: u64, r: Running, obs: &mut O) -> Going
-    ensures { Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.whole_of r) (rn.left result) }
-    ensures within { TakenIn O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.whole_in r) (rn.left_in result) }
+/// `advance` through the bindings `obs` and `env` (#921, #2481): the program taken a little further, its events
+/// handed to `obs` as they happen (on the machine at the pause after each event, on the recursion as each step
+/// of the statement ends), and its foreign calls answered by `env`. What the binding heard, then what the
+/// program has left through `env`'s model from its state after, is what it had from the state before
+/// (`TakenW`): both evaluators hand `obs` the same events, in order, and leave `env` in the same state, as both
+/// have the same `whole_of_w`.
+pub fn advance_with<O: Observer, F: Foreign>(n: u64, r: Running, obs: &mut O, env: &mut F) -> Going
+    ensures {
+        TakenW O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
+            (rnw.whole_of_w F-Foreign.answer r (F-Foreign.state env.old)) (rnw.left_w F-Foreign.answer result (F-Foreign.state env.new))
+    }
+    ensures within {
+        TakenInW O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new)
+            (rnw.whole_in_w F-Foreign.answer r (F-Foreign.state env.old)) (rnw.left_in_w F-Foreign.answer result (F-Foreign.state env.new))
+    }
 {
     let Running { root, fuel, last, k, kids, rest, now, loads } = r;
     let g = match now {
         Now::Between(p) => match root {
-            Root::Recursion => next_heard(fuel, last, k, kids, rest, p, loads, obs),
-            Root::Machine => next_statement(root, fuel, last, k, kids, rest, p, loads),
+            Root::Recursion => next_heard(fuel, last, k, kids, rest, p, loads, obs, env),
+            Root::Machine => next_statement(root, fuel, last, k, kids, rest, p, loads, env),
         },
-        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i, loads),
+        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i, loads, env),
     };
-    hear_going(g, obs)
+    hear_going(g, obs, env)
+}
+
+/// `advance_with` with the refusing foreign binding (#921): what the binding heard, then what the program has
+/// left, is what it had (`Taken`).
+pub fn advance_to<O: Observer>(n: u64, r: Running, obs: &mut O) -> Going
+    ensures { Taken O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.whole_of r) (rn.left result) }
+    ensures within { TakenIn O-Observer.hear_one (O-Observer.heard obs.old) (O-Observer.heard obs.new) (rn.whole_in r) (rn.left_in result) }
+{
+    let mut env = Refusing {};
+    advance_with(n, r, obs, &mut env)
 }

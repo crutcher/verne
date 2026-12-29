@@ -5,18 +5,30 @@ use driver_outcome::{put_outcome, put_printed};
 use driver::{hex_text, hex_word, lines, put_hex_bytes, read_all, words, write_all};
 use base::values::Outcome;
 use eval::process::{Event, Stream};
-use lower::run::{run_program, run_program_from_by, Ended};
+use platform::Reference;
+use semantics::profile::Platform;
+use eval::store::{bodies_of, defs_of, globals_of, naming_of};
+use lower::run::{run_program_from_with, Ended};
 use eval::eval_ir::Root;
 use syntax::validate::{has_error, parse_validated};
 use lower::scopes::{resolve, Error};
 use lower::{desugar_first, Core};
-use lower::run::{all_names, lower_stmt_warns, names, run_one, Step};
+use lower::run::{lower_in, run_one_with, Step};
 use ast::{copy_expr, fold, spine, Expr};
 use ir::{well_formed, CodeInfo, Module};
 use lower::in_module;
 use show::{Show, Text};
 use syntax::parser::same_head;
 use syntax::tree::Head;
+
+/// The binding of the platform a run answers as (ADR 0010, #2481): the reference profile's `platform`,
+/// with the in-memory host part (no capability entry is bound yet, so it is empty), as conformance and the
+/// binary answer a program's foreign calls.
+fn binding() -> Reference {
+    match semantics::profile::reference().platform {
+        Platform::Reference => Reference {},
+    }
+}
 
 /// The names a case's known globals are drawn from, as in `tools/julia/difftest/lower.jl`.
 fn name(k: usize) -> Vec<u8> {
@@ -98,8 +110,9 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 Some(nodes) => match ast::to_expr(&text, &nodes) {
                     Some(x) => {
                         // From Base's process (#2748): the small prelude run as Base's, as the `verne`
-                        // binary starts a program, so a call the builtin defers reaches rc1's method.
-                        let (ended, p, _) = run_program_from_by(root, semantics::profile::reference().limits.fuel, x, lower::base_source::base_process());
+                        // binary starts a program, so a call the builtin defers reaches rc1's method. Its
+                        // foreign calls are answered by the reference platform's binding (#2481).
+                        let (ended, p, _) = run_program_from_with(root, semantics::profile::reference().limits.fuel, x, lower::base_source::base_process(), &mut binding());
                         match ended {
                             Ended::Ran(Outcome::Ok(v)) => {
                                 if errors {
@@ -153,9 +166,9 @@ fn respond(src: &[u8]) -> Vec<u8> {
             let (all, _) = parse_validated(semantics::profile::reference().limits.parse_depth, &text);
             match ast::to_expr(&text, &all) {
                 Some(x) => {
-                    let (_, p) = run_program(semantics::profile::reference().limits.fuel, x);
-                    let st = &p.defs.store;
-                    let ds = &p.defs.decls;
+                    let (_, p, _) = run_program_from_with(Root::Recursion, semantics::profile::reference().limits.fuel, x, eval::process::start(), &mut binding());
+                    let st = &defs_of(&p).store;
+                    let ds = &defs_of(&p).decls;
                     let mut bad = false;
                     if !types::well_formed(st) { out.extend_from_slice(b" well_formed"); bad = true; }
                     if !types::premises::decls_ok(ds) { out.extend_from_slice(b" decls_ok"); bad = true; }
@@ -301,18 +314,18 @@ fn put_code(ci: &CodeInfo, t: &mut Text) {
 /// Each top-level statement of a program lowered as `run_one` lowers it, with the globals that exist
 /// when it is reached, then run: `top` and its code, then `body` and the code of each method it
 /// defines. A lowering error is `error`, and the run stops there, as it stops at an exception. Each
-/// statement is first expanded in the module `m` (`lower::in_module`, #2449).
+/// statement is first expanded in the module `m` (`lower::in_module`, #2449). Its foreign calls are
+/// answered by the reference platform's binding (`binding`, #2481), as `run`'s are.
 fn put_ir(m: Module, top: Expr, t: &mut Text) {
     let mut p = eval::process::start();
+    let env = &mut binding();
     for s in top_stmts(top) {
         let e = in_module(m, s);
-        let known = names(&p.globals);
-        let others = all_names(&p.globals);
-        let k = match &p.bodies {
+        let k = match bodies_of(&p) {
             Some(b) => b.len(),
             None => 0,
         };
-        let (res, fresh, _, _, _) = lower_stmt_warns(&known, &others, &p.naming, k, copy_expr(&e));
+        let (res, fresh, _, _, _) = lower_in(globals_of(&p), naming_of(&p), k, copy_expr(&e));
         match res {
             Ok(ci) => {
                 t.push(b"top\n");
@@ -327,7 +340,7 @@ fn put_ir(m: Module, top: Expr, t: &mut Text) {
                 return;
             }
         }
-        match run_one(Root::Recursion, semantics::profile::reference().limits.fuel, e, p) {
+        match run_one_with(Root::Recursion, semantics::profile::reference().limits.fuel, e, p, env) {
             Step::GoOn(_, q) => p = q,
             Step::Stop(_, _) => return,
         }

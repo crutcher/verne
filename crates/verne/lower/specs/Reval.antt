@@ -21,7 +21,7 @@ from Rattle.ir.specs.Linear use LTarget, l_to_slot, l_to_global
 from native.Bool use eqb
 from native.List use length, get_or, set
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌, ◌++◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.base.specs use Value, bool, int, nothing, Outcome, ok, thrown, Exception, undef_var_error, local_scope, type_error, unsupported, symbol, not_callable
 from text.TextBytes use bytes
@@ -29,12 +29,14 @@ from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Compariso
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
-from Rattle.eval.specs.Process use Process, find, assignable, assign, set_globals, printed, assign_error, set_defs
-from Rattle.eval.specs.EvalIr use read_global, core_name
-from Rattle.eval.specs.Eval use kw_read_error
+from Rattle.eval.specs.Process use Process, find, assignable, assign, printed, assign_error
+from Rattle.eval.specs.Store use defs_of, with_defs, globals_of, with_globals
+from Rattle.eval.specs.EvalIr use read_global, core_name, core_value
+use Rattle.eval.specs.Keywords as kw
+use Rattle.eval.specs.Process as pr
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void, loop, take_slot, take_global, r_elem, r_destructure
-from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, i_kw, i_pos, i_blk,
+from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, kw_names, i_kw, i_pos, i_blk,
     tuple_lit, is_empty, target_of, core_callable, core_callee
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref
 use Rattle.eval.specs.Eval as e
@@ -229,7 +231,7 @@ call_vals n r = then_vals r (λ vs s. invoke_r n vs s)
 -- definitions.
 abbrev pub bare_r : Value → List Value → RState → Flow × RState
 bare_r v vs s = zoom process_lens
-  (λ p. (flow_of (cs.bare_ctor v vs (Process.defs p)).0, set_defs (cs.bare_ctor v vs (Process.defs p)).1 p)) s
+  (λ p. (flow_of (cs.bare_ctor v vs (defs_of p)).0, with_defs (cs.bare_ctor v vs (defs_of p)).1 p)) s
 
 -- A call of a global of Main on the values (#656), as `eval_ir`'s `user_call` with no method bodies: the
 -- name's value (Base's if Main doesn't bind it or imports it), called (667c-1); a type constructed (`bare_r`, #2435).
@@ -309,32 +311,66 @@ args_r go c [] s = (value [], s)
 args_r go c (rnow v ∷ xs) s = let rs = args_r go c xs s in (cons_vals v rs.0, rs.1)
 args_r go c (rlater a ∷ xs) s = cons_r (go c a s) (args_r go c xs)
 
+-- `Core.NamedTuple`'s value, as lowering's operand of it reads (`core_value`); `nothing` stands in for
+-- none, which `Refine`'s `nt-core` shows can't be.
+abbrev pub nt_core : Value
+nt_core = elim (core_value (bytes "NamedTuple")) [ | some v ↦ v | none ↦ nothing ]
+
+-- A call of `Core.apply_type` on the values (#740), as `eval_ir`'s `apply_type_m`: `Reflect.apply_type_d`
+-- on the process's definitions.
+abbrev pub apply_vals : Vals × RState → Flow × RState
+apply_vals r = then_vals r (λ vs s. zoom process_lens
+  (λ p. (flow_of (rf.apply_type_d vs (defs_of p)).0, with_defs (rf.apply_type_d vs (defs_of p)).1 p)) s)
+
+-- The keywords' names as symbols.
+abbrev pub syms : List (List ℕ) → List Value
+syms ns = map symbol ns
+
+-- The keywords' `NamedTuple` type (`lower`'s `kw_type`, #2046): their names' tuple, then
+-- `Core.apply_type(Core.NamedTuple, names)`.
+abbrev pub kw_type_r : List (List ℕ) → RState → Flow × RState
+kw_type_r ns s = then_r (invoke_r (bytes "tuple") (syms ns) s) (λ t s1. apply_vals (value (nt_core ∷ t ∷ []), s1))
+
+-- `Core.kwcall`'s call after the callee's read `o` (#2046), as `eval_ir`'s `kw_m`: `Keywords.kw_call` on
+-- the process's declarations, with the NamedTuple `nv` and the positional values `pv`; or the read's
+-- exception. The state is unchanged.
+abbrev pub kw_res : Outcome → Value → List Value → RState → Flow × RState
+kw_res (ok fv) nv pv s = (flow_of (kw.kw_call (pr.Defs.decls (Process.defs (RState.process s))) fv nv pv), s)
+kw_res (thrown y) nv pv s = (threw y, s)
+
 -- `f(args...; kws...)`, in stages that each take the last one's result (#707): the first pass
--- (`kw_prep`); the keyword values, the inline keywords' (`kw_key`) then the blocks' (`kw_blk`), and
--- their tuple; the positional arguments (`kw_tup`); then `Core.kwcall`, which reads the callee last and
--- throws (`kw_fin`): no builtin takes keywords. A stage given a flow that isn't a value passes it on.
-abbrev pub kw_fin : RCtx → Res → Vals → RState → Flow × RState
-kw_fin c f vv s = then_vals (vv, s) (λ pv s1. (threw (kw_read_error (callee_r c f s1)), s1))
+-- (`kw_prep`); the keywords' `NamedTuple` type (`kw_type_r`); the keyword values, the inline keywords'
+-- (`kw_key`) then the blocks' `bs` (`kw_blk`), and their tuple; the type called on it (`kw_nt`); the
+-- positional arguments (`kw_tup`); then `Core.kwcall`, which reads the callee last and calls it with the
+-- NamedTuple `nv` (`kw_fin`, `kw_res`). A stage given a flow that isn't a value passes it on.
+abbrev pub kw_fin : RCtx → Res → Value → Vals → RState → Flow × RState
+kw_fin c f nv vv s = then_vals (vv, s) (λ pv s1. kw_res (callee_r c f s1) nv pv s1)
 
 abbrev pub kw_tup : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → Flow → RState → Flow × RState
-kw_tup go c f ps fl s = then_r (fl, s) (λ t s1. let rp = args_r go c ps s1 in kw_fin c f rp.0 rp.1)
+kw_tup go c f ps fl s = then_r (fl, s) (λ t s1. let rp = args_r go c ps s1 in kw_fin c f t rp.0 rp.1)
 
-abbrev pub kw_blk : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → List Value → Vals → RState → Flow × RState
-kw_blk go c f ps kv vv s = then_vals (vv, s) (λ bv s1. let nt = invoke_r (bytes "tuple") (kv ++ bv) s1 in kw_tup go c f ps nt.0 nt.1)
+abbrev pub kw_nt : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → Value → Flow → RState → Flow × RState
+kw_nt go c f ps ty fl s = then_r (fl, s) (λ t s1. let nt = value_call_r ty (t ∷ []) s1 in kw_tup go c f ps nt.0 nt.1)
 
-abbrev pub kw_key : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → List RArg → Vals → RState → Flow × RState
-kw_key go c f items ps vv s = then_vals (vv, s) (λ kv s1. let kb = values_r go c (blocks_of items) s1 in kw_blk go c f ps kv kb.0 kb.1)
+abbrev pub kw_blk : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List RArg → Value → List Value → Vals → RState → Flow × RState
+kw_blk go c f ps ty kv vv s = then_vals (vv, s) (λ bv s1. let vt = invoke_r (bytes "tuple") (kv ++ bv) s1 in kw_nt go c f ps ty vt.0 vt.1)
 
-abbrev pub kw_prep : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → Prep → RState → Flow × RState
-kw_prep go c f items q s = bind_split flow_split (q, s) (λ kp s1. let ki = args_r go c kp.0 s1 in kw_key go c f items kp.1 ki.0 ki.1)
+abbrev pub kw_key : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List Res → List RArg → Value → Vals → RState → Flow × RState
+kw_key go c f bs ps ty vv s = then_vals (vv, s) (λ kv s1. let kb = values_r go c bs s1 in kw_blk go c f ps ty kv kb.0 kb.1)
 
-abbrev pub kw_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → RState → Flow × RState
-kw_r go c f items s = let p = prep_r go c items s in kw_prep go c f items p.0 p.1
+abbrev pub kw_typed : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List Res → List RArg × List RArg → Flow → RState → Flow × RState
+kw_typed go c f bs kp fl s = then_r (fl, s) (λ ty s1. let ki = args_r go c kp.0 s1 in kw_key go c f bs kp.1 ty ki.0 ki.1)
+
+abbrev pub kw_prep : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → List (List ℕ) → Prep → RState → Flow × RState
+kw_prep go c f items ns q s = bind_split flow_split (q, s) (λ kp s1. let t = kw_type_r ns s1 in kw_typed go c f (blocks_of items) kp t.0 t.1)
+
+abbrev pub kw_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List CallArg → List (List ℕ) → RState → Flow × RState
+kw_r go c f items ns s = let p = prep_r go c items s in kw_prep go c f items ns p.0 p.1
 
 -- `f(args...)`, in `call_read`'s order: the callee's value (`callee_r`), then the arguments', then the
 -- value called; with keyword values, `kw_r`.
 abbrev pub read_call_r : (RCtx → Res → RState → Flow × RState) → RCtx → Res → List Res → RState → Flow × RState
-read_call_r go c f args s = cond (has_kw (classify args)) (kw_r go c f (classify args) s)
+read_call_r go c f args s = cond (has_kw (classify args)) (kw_r go c f (classify args) (kw_names args) s)
   (elim (callee_r c f s) [
     | ok v ↦ value_vals v (values_r go c (pos_of (classify args)) s)
     | thrown y ↦ (threw y, s)
@@ -357,12 +393,6 @@ call_r go c other s = (threw unsupported, s)
 -- `(a, b, ...)`: `Core.tuple` of the values; with an assignment among them, unsupported.
 abbrev pub tuple_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
 tuple_r go c args s = cond (has_assign args) (threw unsupported, s) (call_vals (bytes "tuple") (values_r go c args s))
-
--- A call of `Core.apply_type` on the values (#740), as `eval_ir`'s `apply_type_m`: `Reflect.apply_type_d`
--- on the process's definitions.
-abbrev pub apply_vals : Vals × RState → Flow × RState
-apply_vals r = then_vals r (λ vs s. zoom process_lens
-  (λ p. (flow_of (rf.apply_type_d vs (Process.defs p)).0, set_defs (rf.apply_type_d vs (Process.defs p)).1 p)) s)
 
 -- The third value, if there is one.
 abbrev pub third_v : List Value → Value
@@ -466,6 +496,12 @@ if_r go c other s = (threw unsupported, s)
 abbrev pub jump_r : Flow → RCtx → RState → Flow × RState
 jump_r j c s = cond (RCtx.in_loop c) (j, s) (threw unsupported, s)
 
+-- `break` (#962): outside a loop unsupported, as `jump_r`; in one, its value (`break _ v`), then the
+-- loop's exit with it; with no value, `nothing`.
+abbrev pub break_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
+break_r go c [] s = jump_r (broke nothing) c s
+break_r go c (x ∷ xs) s = cond (RCtx.in_loop c) (then_r (go c x s) (λ v s1. (broke v, s1))) (threw unsupported, s)
+
 abbrev pub return_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
 return_r go c [] s = (returned nothing, s)
 return_r go c (x ∷ xs) s = then_r (go c x s) (λ v s1. (returned v, s1))
@@ -540,7 +576,7 @@ node_r f go c h args s =
       | k ∷ rest ↦ elim rest [ | [] ↦ (threw unsupported, s) | body ∷ more ↦ elim more [
           | [] ↦ while_r f go c k body s
           | _ ∷ _ ↦ (threw unsupported, s) ] ] ]) (
-  cond (same_head h (HeadToken KwBreak)) (jump_r (broke nothing) c s) (
+  cond (same_head h (HeadToken KwBreak)) (break_r go c args s) (
   cond (same_head h (HeadToken KwContinue)) (jump_r continued c s) (
   cond (same_head h (HeadToken KwReturn)) (return_r go c args s) (
   cond (same_head h Tuple) (tuple_r go c args s) (
@@ -565,8 +601,8 @@ typed_flow v (thrown e) = threw e
 
 -- A global assigned, if its kind allows it; a typed one, its value converted (`rf.store_typed`, #2351).
 abbrev pub store_global : List ℕ → Value → RState → Flow × RState
-store_global x v s = zoom process_lens (λ p. cond (assignable (find x (Process.globals p)))
-  (value v, set_globals (assign x v (Process.globals p)) p)
+store_global x v s = zoom process_lens (λ p. cond (assignable (find x (globals_of p)))
+  (value v, with_globals (assign x v (globals_of p)) p)
   (typed_flow v (rf.store_typed x v p).0, (rf.store_typed x v p).1)) s
 
 -- ---- Destructuring (#436), in `destructure_node`'s order

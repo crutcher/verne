@@ -47,6 +47,10 @@ from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, star
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin_at
 -- Main's, Base's and Core's names (#2352), held below `Reflect.antt`, which reads them for a module's globals.
 pub from Rattle.eval.specs.Modules use named_module, base_value, base_name
+from Rattle.eval.specs.Modules use core_value
+use Rattle.eval.specs.NamedTuples as ntt
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Keywords as kw
 use Rattle.eval.specs.Construct as cs
 
 -- ---- State
@@ -261,52 +265,12 @@ values ev (app (app f c) a) s =
   bind_step (values ev (app f c) s) (λ vs s1. bind_step (ev a s1) (λ v s2. (ok (vs ++ (v ∷ [])), s2)))
 values ev other s = (ok [], s)
 
--- A keyword call's arguments go in three passes, as Julia's lowering orders them (`Core.kwcall`): the
--- compound ones (positional, or keyword values) in source order (pass 0), then the keyword values that
--- are atoms (1), then the positional atoms (2). Atoms only read, so the passes show in which error comes
--- first. Whether pass `m` evaluates argument `a`:
-abbrev pub pick : ℕ → Expr → Bool
-pick m a = cond (eqb m 0) (not (is_atom (arg_of a)))
-  (cond (eqb m 1) (is_kw a && is_atom (arg_of a)) (not (is_kw a) && is_atom a))
-
--- One pass over a call's arguments after the callee: `nothing`, or the first exception.
-abbrev pub pass : (Expr → State → Outcome × State) → ℕ → Expr → State → Outcome × State
-pass ev m (app (head h sp) c) s = (ok nothing, s)
-pass ev m (app (app f c) a) s =
-  then_o (pass ev m (app f c) s) (λ v s1. cond (pick m a) (then_o (ev (arg_of a) s1) (λ w s2. (ok nothing, s2))) (ok nothing, s1))
-pass ev m other s = (ok nothing, s)
-
--- What `Core.kwcall` throws on its callee's value (#700): a builtin whose Base function takes no
--- keywords throws Julia's `MethodError`, naming the builtin as Julia's message does. One whose function
--- does (`kw_op`, #2559: `string(3, base = 2)` is `"11"`) is refused: what it gives depends on the
--- keywords' names, which `Core.kwcall` doesn't get yet (#2046). A value that isn't callable throws what
--- its call without keywords would (#1847, `not_callable`): rc1 prints the two alike, `objects of type
--- … are not callable`, and the arguments don't show. `not_callable` is `unsupported` for a function, a
--- type, an instance and a ref, whose keyword methods (#1851) or call methods (#1850) aren't run with
--- keywords yet. An intrinsic's value isn't supported either (#1607): Julia names its callee
--- `(::Core.IntrinsicFunction)`.
-abbrev pub kw_error : Value → Exception
-kw_error v = cond (b.is_intrinsic_op (b.value_op v)) unsupported (cond (b.kw_op (b.value_op v)) (refused 1502)
-  (elim (b.builtin_of v) [ | some n ↦ method_error n [] | none ↦ not_callable v [] ]))
-
--- With the callee's read (1.14 reads `Main.f` just before `Core.kwcall`): its exception, or the call's.
-abbrev pub kw_read_error : Outcome → Exception
-kw_read_error (ok v) = kw_error v
-kw_read_error (thrown y) = y
-
--- A call with a keyword argument: the three passes, and then `kw_error`'s exception.
--- A keyword call's last stage (#707): after the passes, the callee read last, and the error.
-abbrev pub kw_last : List ℕ → Outcome → State → Outcome × State
-kw_last n o s = then_o (o, s) (λ u s1. (thrown (kw_read_error (read_var n s1)), s1))
-
-abbrev pub kwcall : (Expr → State → Outcome × State) → List ℕ → Expr → State → Outcome × State
-kwcall ev n e s = then_o (pass ev 0 e s) (λ v s1. then_o (pass ev 1 e s1) (λ w s2. let r2 = pass ev 2 e s2 in kw_last n r2.0 r2.1))
 
 -- A builtin called by its name on its values, with what it prints; a process operation on the state's
 -- definitions (#740), and one on a module on its bindings (`state_globals`, #2352), as `Reflect.run_builtin`
 -- runs it on a process's.
 abbrev pub named_call : List ℕ → List Value → State → Outcome × State
-named_call n vs s = run_builtin_at state_dh state_globals (λ t. []) (λ t. []) (λ k x v t. set_global x v t) (λ a t. (thrown (refused 2515), t)) (λ bs t. emit t bs) n vs s
+named_call n vs s = run_builtin_at state_dh state_globals (λ t. []) (λ t. []) (λ t. []) (λ k x v t. set_global x v t) (λ a t. (thrown (refused 2515), t)) (λ bs t. emit t bs) n vs s
 
 -- A call of a value: the builtin behind it, by its name (#667); with no method bodies (#656, as `eval_ir`'s
 -- `user_call` without them), a type constructed as `cs.bare_ctor` says on the state's definitions (#2435),
@@ -317,6 +281,96 @@ value_call v vs s = elim (b.builtin_of v) [
     | none ↦ cond (cs.is_typ v) (zoom state_dh (λ q. ((cs.bare_ctor v vs q.0).0, ((cs.bare_ctor v vs q.0).1, q.1))) s) (thrown (not_callable v vs), s)
   ]
 
+
+-- A keyword call (#2046), as Julia 1.14 lowers it and lowering's `reval` runs it (`kw_r`): the first
+-- pass, each compound argument (positional, or a keyword's value) evaluated in source order and each atom
+-- kept to read where it is used (`prep_e`); the keywords' `NamedTuple` type, `Core.tuple` of their names
+-- as symbols then `Core.apply_type(Core.NamedTuple, names)` on the definitions (`kw_type_e`); the
+-- keyword values, the atoms read now (`args_e`), and their tuple; the type called on it; the positional
+-- values; the callee read last (1.14 reads `Main.f` just before `Core.kwcall`); then `Keywords.kw_call`
+-- on the definitions' declarations.
+--
+-- An argument after the first pass: its value, or the atom to read where it is used.
+pub data EArg : Type 0 where
+  enow : Value → EArg
+  elater : Expr → EArg
+
+-- The first pass's result: the keyword values' arguments, then the positional ones, or an exception.
+abbrev pub KP : Type 0
+KP = OutcomeP (List EArg × List EArg)
+
+-- An argument put at the end of its list: a keyword's value in the first, a positional one in the second.
+abbrev pub add_arg : Expr → EArg → List EArg × List EArg → List EArg × List EArg
+add_arg a x kp = cond (is_kw a) (kp.0 ++ (x ∷ []), kp.1) (kp.0, kp.1 ++ (x ∷ []))
+
+-- One argument in the first pass: an atom kept, any other evaluated now.
+abbrev pub prep_one : (Expr → State → Outcome × State) → Expr → List EArg × List EArg → State → KP × State
+prep_one ev a kp s = cond (is_atom (arg_of a)) (ok (add_arg a (elater (arg_of a)) kp), s)
+  (bind_step (ev (arg_of a) s) (λ v s1. (ok (add_arg a (enow v) kp), s1)))
+
+-- The first pass over a call's arguments after the callee, in order.
+abbrev pub prep_e : (Expr → State → Outcome × State) → Expr → State → KP × State
+prep_e ev (app (head h sp) c) s = (ok ([], []), s)
+prep_e ev (app (app f c) a) s = bind_step (prep_e ev (app f c) s) (λ kp s1. prep_one ev a kp s1)
+prep_e ev other s = (ok ([], []), s)
+
+-- An atom read where it is used: what `ev` gives a literal or a name (any other expression isn't kept).
+abbrev pub atom_e : (Expr → State → Outcome × State) → Expr → State → Outcome × State
+atom_e ev (lit l sp) s = ev (lit l sp) s
+atom_e ev (sym n sp) s = ev (sym n sp) s
+atom_e ev other s = (thrown (refused 2516), s)
+
+-- A value before the others, or the exception.
+abbrev pub cons_got : Value → Got → Got
+cons_got v (ok vs) = ok (v ∷ vs)
+cons_got v (thrown y) = thrown y
+
+-- The arguments' values, in order: each kept value, each atom read now.
+abbrev pub args_e : (Expr → State → Outcome × State) → List EArg → State → Got × State
+args_e ev [] s = (ok [], s)
+args_e ev (enow v ∷ xs) s = let r = args_e ev xs s in (cons_got v r.0, r.1)
+args_e ev (elater a ∷ xs) s = bind_step (atom_e ev a s) (λ v s1. let r = args_e ev xs s1 in (cons_got v r.0, r.1))
+
+-- The names so far, with argument `a`'s if it is a keyword argument: its name, a symbol; none for any
+-- other name (lowering refuses it).
+abbrev pub add_name : List (List ℕ) → Expr → Option (List (List ℕ))
+add_name ns (app (app kw (sym n sp)) v) = some (ns ++ (n ∷ []))
+add_name ns (app (app kw k) v) = none
+add_name ns a = some ns
+
+-- The keywords' names in source order, or none if one isn't a symbol.
+abbrev pub kw_names_e : Expr → Option (List (List ℕ))
+kw_names_e (app (head h sp) c) = some []
+kw_names_e (app (app f c) a) = elim (kw_names_e (app f c)) [ | some ns ↦ add_name ns a | none ↦ none ]
+kw_names_e other = some []
+
+-- `Core.NamedTuple`'s value, as lowering's operand of it reads (`core_value`).
+abbrev pub nt_e : Value
+nt_e = elim (core_value (bytes "NamedTuple")) [ | some v ↦ v | none ↦ nothing ]
+
+-- `Core.apply_type` on the values, on the state's definitions, as `eval_ir`'s `apply_type_m`.
+abbrev pub apply_e : List Value → State → Outcome × State
+apply_e vs s = zoom state_dh (λ q. ((rf.apply_type_d vs q.0).0, ((rf.apply_type_d vs q.0).1, q.1))) s
+
+-- The keywords' `NamedTuple` type: their names' tuple, then `Core.apply_type(Core.NamedTuple, names)`.
+abbrev pub kw_type_e : List (List ℕ) → State → Outcome × State
+kw_type_e ns s = then_o (named_call (bytes "tuple") (ntt.syms ns) s) (λ t s1. apply_e (nt_e ∷ t ∷ []) s1)
+
+-- After the first pass: the type, the keyword values and their tuple, the type called on it, the
+-- positional values, the callee's read, then `Keywords.kw_call`.
+abbrev pub kw_rest : (Expr → State → Outcome × State) → List ℕ → List (List ℕ) → List EArg × List EArg → State → Outcome × State
+kw_rest ev n ns kp s =
+  then_o (kw_type_e ns s) (λ ty s2.
+  bind_step (args_e ev kp.0 s2) (λ kv s3.
+  then_o (named_call (bytes "tuple") kv s3) (λ t s4.
+  then_o (value_call ty (t ∷ []) s4) (λ nv s5.
+  bind_step (args_e ev kp.1 s5) (λ pv s6.
+  then_o (read_var n s6, s6) (λ fv s7. (kw.kw_call (Defs.decls (State.defs s7)) fv nv pv, s7)))))))
+
+abbrev pub kwcall : (Expr → State → Outcome × State) → List ℕ → Expr → State → Outcome × State
+kwcall ev n e s = elim (kw_names_e e) [
+  | some ns ↦ bind_step (prep_e ev e s) (λ kp s1. kw_rest ev n ns kp s1)
+  | none ↦ (thrown (refused 2517), s) ]
 
 -- `f(a, ...)`: the name's value (`read_var`: Main's global, or Base's), then the arguments' values in order,
 -- then the value called (#667, 667c-2: Julia 1.14 reads the callee first); with a keyword argument, `kwcall`.

@@ -1,0 +1,147 @@
+//! A keyword call of a builtin (#2046, `specs/Keywords.antt`): what `Core.kwcall(nt, f, args...)` gives,
+//! from the callee's value, the keywords' NamedTuple (its names in its declaration's fields) and the
+//! positional arguments. One of Base's keyword methods runs so far: rc1's `string(n::Integer; base, pad)`
+//! for an `Int64` `n` and `Int64` keywords, written by numtext's `write_int` (#2002); any other
+//! argument list of `string` with keywords is refused (R4700), and any other callee throws `kw_error`'s
+//! exception. The three evaluators call `kw_call`: `eval_ir`'s `Core.kwcall`, lowering's `reval` and the
+//! tree evaluator's keyword call (the decision on #2046, option B).
+//!
+//! A stand-in for Base's keyword method of `string` (base/intfuncs.jl), to retire as Base's source loads
+//! (#2065).
+
+ghost { use Rattle.eval.specs.Keywords as spec };
+
+use base::values::{self, Exception, Outcome, Value};
+use lexer::scan::same;
+use numtext::WriteError;
+use numtext::ints::write_int;
+use types::Decl;
+use crate::builtins;
+use crate::named_tuples::{is_named, names_of};
+use crate::ops;
+use crate::reflect::fields_in;
+
+/// What `Core.kwcall` throws on a callee whose keyword method doesn't run (`spec.kw_error`, #700): a
+/// builtin's `MethodError`, named as Julia names it; a value that isn't callable, what its call without
+/// keywords throws (#1847); not a function's, a type's or an instance's yet, nor an intrinsic's value
+/// (#1607), nor a builtin's whose Base function takes keywords (`kw_op`, #2559, R4703), but `string`'s,
+/// which `kw_call` runs first.
+pub fn kw_error(v: &Value) -> Exception
+    ensures { result ≡ spec.kw_error v.now }
+{
+    let k = builtins::value_op(v);
+    if builtins::is_intrinsic_op(k) {
+        return Exception::Refused(4702);
+    }
+    if builtins::kw_op(k) {
+        return Exception::Refused(4703);
+    }
+    match builtins::builtin_of(v) {
+        Some(n) => Exception::MethodError(n, Vec::new()),
+        None => values::not_callable(v, Vec::new()),
+    }
+}
+
+/// A keyword's value as `string` takes it here (`spec.int_word`): an `Int64`'s word.
+fn int_word(v: &Value) -> Option<u64>
+    ensures { result ≡ spec.int_word v.now }
+{
+    match v {
+        Value::Int(w) => Some(*w),
+        _ => None,
+    }
+}
+
+/// `string`'s keywords `ks` with their values `xs`, over the words so far (`spec.base_pad`): `base`'s and
+/// `pad`'s words, or none for another name or a value that isn't an `Int64`.
+fn base_pad(ks: &[Vec<u8>], xs: &[Value], bw: u64, pw: u64) -> Option<(u64, u64)>
+    ensures { result ≡ spec.base_pad ks.now xs.now bw pw }
+{
+    match ks.split_first() {
+        None => Some((bw, pw)),
+        Some((k, kr)) => match xs.split_first() {
+            None => None,
+            Some((x, xr)) => match int_word(x) {
+                None => None,
+                Some(w) => {
+                    if same(k, b"base") {
+                        base_pad(kr, xr, w, pw)
+                    } else if same(k, b"pad") {
+                        base_pad(kr, xr, bw, w)
+                    } else {
+                        None
+                    }
+                }
+            },
+        },
+    }
+}
+
+/// The one positional argument's word, if it is an `Int64` (`spec.one_int`).
+fn one_int(vs: &[Value]) -> Option<u64>
+    ensures { result ≡ spec.one_int vs.now }
+{
+    if vs.len() == 1 {
+        int_word(&vs[0])
+    } else {
+        None
+    }
+}
+
+/// What `write_int` gave, for `n`'s word `w` and the base's `bw` (`spec.written`): a `String`, or rc1's
+/// `DomainError`; refused (R4701) past numtext's pad limit.
+fn written(w: u64, bw: u64, r: Result<Vec<u8>, WriteError>) -> Outcome
+    ensures { result ≡ spec.written w bw r }
+{
+    match r {
+        Ok(t) => Outcome::Ok(values::string(t)),
+        Err(WriteError::NeedsNegativeBase) => Outcome::Thrown(Exception::DomainError(Value::Int(w), b"For negative `x`, `base` must be negative.".to_vec())),
+        Err(WriteError::BadBase) => Outcome::Thrown(Exception::DomainError(Value::Int(bw), b"base must satisfy 2 \xe2\x89\xa4 abs(base) \xe2\x89\xa4 62".to_vec())),
+        Err(WriteError::TooLong) => Outcome::Thrown(Exception::Refused(4701)),
+    }
+}
+
+/// `string(n; base, pad)` for `n`'s word and the keywords' words, if read (`spec.string_with`).
+fn string_with(w: u64, bp: Option<(u64, u64)>) -> Outcome
+    ensures { result ≡ spec.string_with w bp }
+{
+    match bp {
+        None => Outcome::Thrown(Exception::Refused(4700)),
+        Some((bw, pw)) => {
+            let i = w.cast_signed();
+            written(w, bw, write_int(i < 0, i.unsigned_abs() as u128, bw.cast_signed(), pw.cast_signed()))
+        }
+    }
+}
+
+/// `string`'s keyword call (`spec.string_kw`): the NamedTuple `t` read by name, over `base = 10` and
+/// `pad = 1`, and one `Int64`; refused (R4700) for anything else.
+fn string_kw(ds: &[Decl], t: &Value, vs: &[Value]) -> Outcome
+    ensures { result ≡ spec.string_kw ds.now t.now vs.now }
+{
+    match t {
+        Value::Instance(d, _, f) => {
+            if is_named(ds, *d) {
+                match one_int(vs) {
+                    Some(w) => string_with(w, base_pad(names_of(ds, *d), fields_in(f), 10, 1)),
+                    None => Outcome::Thrown(Exception::Refused(4700)),
+                }
+            } else {
+                Outcome::Thrown(Exception::Refused(4700))
+            }
+        }
+        _ => Outcome::Thrown(Exception::Refused(4700)),
+    }
+}
+
+/// `Core.kwcall(t, fv, vs...)`'s outcome on the declarations `ds` (`spec.kw_call`): `string`'s keyword
+/// method for `Base.string`, else `kw_error`'s exception.
+pub fn kw_call(ds: &[Decl], fv: &Value, t: &Value, vs: &[Value]) -> Outcome
+    ensures { result ≡ spec.kw_call ds.now fv.now t.now vs.now }
+{
+    if builtins::value_op(fv) == ops::OP_STRING {
+        string_kw(ds, t, vs)
+    } else {
+        Outcome::Thrown(kw_error(fv))
+    }
+}

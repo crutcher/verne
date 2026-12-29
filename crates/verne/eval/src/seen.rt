@@ -1,0 +1,269 @@
+//! What Main sees by name (#2844, `specs/Seen.antt`): rc1's `show_type_name` writes a user module's type,
+//! and `typeof(f)` of its function, by the bare name when Main sees it by that name (`isvisible`), else
+//! qualified. Values hold the qualified text; a print rewrites each name Main sees bare at that moment
+//! (`main_pairs`, `seen`), so that a later `using` or binding changes how the next print writes it.
+
+use base::values::{Exception, Value};
+use core::marker::Model;
+use crate::modules::{offers, sees_too};
+use crate::process::{find, has_index, BindingKind, Global, Process, UserModule};
+use crate::store;
+use lexer::scan::same;
+
+ghost { use Rattle.eval.specs.Seen as sn };
+ghost { from std.List use map, foldl };
+
+// ---- Which names Main sees bare
+
+/// Whether `n` is a user module's name whose own part is `x`, `Main.M.x` (`sn.user_named`).
+fn user_named(x: &[u8], n: &[u8]) -> bool
+    ensures { result ≡ sn.user_named x.now n.now }
+{
+    base::values::fn_qualified(n) & !base::values::fn_in_base(n) & same(&base::values::fn_bare(n), x)
+}
+
+/// The pair a value Main sees as `x` gives (`sn.pair_of`), after `out`.
+fn push_pair(x: &[u8], v: &Value, out: &mut Vec<(Vec<u8>, Vec<u8>)>)
+    ensures { out.new ≡ out.old ++ sn.pair_of x.now v.now }
+{
+    match v {
+        Value::Type(_, n) => {
+            if user_named(x, n) {
+                out.push((n.to_vec(), x.to_vec()));
+            }
+        }
+        Value::Function(_, n) => {
+            if user_named(x, n) {
+                out.push((n.to_vec(), x.to_vec()));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A constant binding's pair (`sn.const_pair`), after `out`.
+fn push_const(x: &[u8], k: &BindingKind, out: &mut Vec<(Vec<u8>, Vec<u8>)>)
+    ensures { out.new ≡ out.old ++ sn.const_pair x.now k.now }
+{
+    if let BindingKind::Constant(v) = k {
+        push_pair(x, v, out);
+    }
+}
+
+/// The pair Main's binding `k` of `x` gives (`sn.held_pair`), after `out`: an explicit import's by the
+/// user module's constant it reads.
+fn push_held(us: &[UserModule], x: &[u8], k: &BindingKind, out: &mut Vec<(Vec<u8>, Vec<u8>)>)
+    ensures { out.new ≡ out.old ++ sn.held_pair us.now x.now k.now }
+{
+    match k {
+        BindingKind::Imported(j, m, _) => {
+            if *j >= 3 {
+                let i = (*j - 3) as usize;
+                if i < us.len() {
+                    if let Some(b) = find(&us[i].globals, m) {
+                        push_const(x, &b, out);
+                    }
+                }
+            }
+        }
+        _ => push_const(x, k, out),
+    }
+}
+
+/// Main's own bindings' pairs (`sn.own_pairs`).
+fn own_pairs(us: &[UserModule], gs: &[Global]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ sn.own_pairs us.now gs.now }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for g in gs {
+        push_held(us, &g.name, &g.kind, &mut out);
+    }
+    out
+}
+
+/// Whether the modules Main uses resolve `x` to one binding (`sn.one_offer`).
+fn one_offer(o: &(usize, u8, bool), x: &[u8]) -> bool
+    ensures { result ≡ sn.one_offer o.now x.now }
+{
+    (o.1 == 1) & !o.2 & !sees_too(false, x)
+}
+
+/// The pair a name `x` Main binds nothing for gives through the modules it uses (`sn.implicit_pair`),
+/// after `out`.
+fn push_implicit(gs: &[Global], us: &[UserModule], x: &[u8], out: &mut Vec<(Vec<u8>, Vec<u8>)>)
+    ensures { out.new ≡ out.old ++ sn.implicit_pair gs.now us.now x.now }
+{
+    if find(gs, x).is_some() {
+        return;
+    }
+    let o = offers(x, 0, us);
+    if one_offer(&o, x) {
+        if o.0 < us.len() {
+            if let Some(k) = find(&us[o.0].globals, x) {
+                push_held(us, x, &k, out);
+            }
+        }
+    }
+}
+
+/// The pairs of a module's public names `es` (`sn.export_pairs`).
+fn export_pairs(gs: &[Global], us: &[UserModule], es: &[(Vec<u8>, bool)]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ sn.export_pairs gs.now us.now es.now }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for e in es {
+        push_implicit(gs, us, &e.0, &mut out);
+    }
+    out
+}
+
+/// The pairs of the public names of each module Main uses (`sn.used_pairs … us`).
+fn used_pairs(gs: &[Global], us: &[UserModule]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ sn.used_pairs gs.now us.now us.now }
+{
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for m in us {
+        if has_index(0, &m.space.users) {
+            let mut v = export_pairs(gs, us, &m.space.publics);
+            out.append(&mut v);
+        }
+    }
+    out
+}
+
+/// What Main sees by name in process `p` (`sn.main_pairs`): nothing while the program has made no module.
+pub fn main_pairs(p: &Process) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ sn.main_pairs p.now }
+{
+    let us = store::modules_of(p);
+    let gs = store::globals_of(p);
+    if us.len() == 0 {
+        return Vec::new();
+    }
+    let mut out = own_pairs(us, gs);
+    let mut v = used_pairs(gs, us);
+    out.append(&mut v);
+    out
+}
+
+// ---- Rewriting a text
+
+/// Whether byte `c` belongs to a dotted name (`sn.word_byte`).
+fn word_byte(c: u8) -> bool
+    ensures { result ≡ sn.word_byte c }
+{
+    ((48 <= c) & (c <= 57)) | ((65 <= c) & (c <= 90)) | ((97 <= c) & (c <= 122)) | (c == 95) | (c == 33) | (c == 35)
+        | (c == 46) | (128 <= c)
+}
+
+/// A whole name `w` as Main sees it (`sn.subst`).
+fn subst(ps: &[(Vec<u8>, Vec<u8>)], w: &[u8]) -> Vec<u8>
+    ensures { result ≡ sn.subst ps.now w.now }
+{
+    for q in ps {
+        if same(&q.0, w) {
+            return q.1.to_vec();
+        }
+    }
+    w.to_vec()
+}
+
+/// Text `xs` with each whole name a pair names written as Main sees it (`sn.rewrite`).
+pub fn rewrite(ps: &[(Vec<u8>, Vec<u8>)], xs: &[u8]) -> Vec<u8>
+    ensures { result ≡ sn.rewrite ps.now xs.now }
+{
+    let mut done: Vec<u8> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    for &c in xs {
+        if word_byte(c) {
+            word.push(c);
+        } else {
+            let s = subst(ps, &word);
+            done.extend_from_slice(&s);
+            done.push(c);
+            word = Vec::new();
+        }
+    }
+    let s = subst(ps, &word);
+    done.extend_from_slice(&s);
+    done
+}
+
+// ---- Rewriting a value
+
+/// A value as Main sees it (`sn.seen`).
+pub fn seen(ps: &[(Vec<u8>, Vec<u8>)], v: &Value) -> Value
+    ensures { result ≡ sn.seen ps.now v.now }
+{
+    match v {
+        Value::Tuple(xs) => Value::Tuple(seen_l(ps, xs)),
+        Value::Type(t, n) => Value::Type(*t, Box::new(rewrite(ps, n))),
+        Value::Instance(d, n, t) => Value::Instance(*d, Box::new(rewrite(ps, n)), Box::new(seen(ps, t))),
+        Value::Ref(d, c, n) => Value::Ref(*d, *c, Box::new(rewrite(ps, n))),
+        _ => v.clone(),
+    }
+}
+
+/// Each value as Main sees it (`map (sn.seen ps)`).
+pub fn seen_l(ps: &[(Vec<u8>, Vec<u8>)], vs: &[Value]) -> Vec<Value>
+    ensures { result ≡ map (sn.seen ps.now) vs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < vs.len() {
+        out.push(seen(ps, &vs[i]));
+        i += 1;
+    }
+    out
+}
+
+// ---- Rewriting an exception
+
+/// Candidate lines, each signature's text rewritten (`sn.seen_cands`).
+fn seen_cands(ps: &[(Vec<u8>, Vec<u8>)], cs: &[(Vec<u8>, usize)]) -> Vec<(Vec<u8>, usize)>
+    ensures { result ≡ sn.seen_cands ps.now cs.now }
+{
+    let mut out: Vec<(Vec<u8>, usize)> = Vec::new();
+    for c in cs {
+        out.push((rewrite(ps, &c.0), c.1));
+    }
+    out
+}
+
+/// An exception as Main sees it when its report is written (`sn.seen_exc`): its values and type texts
+/// rewritten.
+pub fn seen_exc(ps: &[(Vec<u8>, Vec<u8>)], e: Exception) -> Exception
+    ensures { result ≡ sn.seen_exc ps.now e }
+{
+    match e {
+        Exception::InexactError(f, v) => Exception::InexactError(f, seen(ps, &v)),
+        Exception::MethodError(n, vs) => Exception::MethodError(n, seen_l(ps, &vs)),
+        Exception::TypeError(v) => Exception::TypeError(seen(ps, &v)),
+        Exception::BoundsError(v, ks) => Exception::BoundsError(seen(ps, &v), seen_l(ps, &ks)),
+        Exception::MethodAmbiguity(n, vs, b) => {
+            Exception::MethodAmbiguity(n, seen_l(ps, &vs), Box::new((seen_cands(ps, &b.0), rewrite(ps, &b.1))))
+        }
+        Exception::MethodCandidates(n, vs, b) => Exception::MethodCandidates(n, seen_l(ps, &vs), Box::new((seen_cands(ps, &b.0), b.1))),
+        Exception::TypeErrorIn(f, c, t, v) => Exception::TypeErrorIn(f, c, Box::new(rewrite(ps, &t)), Box::new(seen(ps, &v))),
+        Exception::FieldError(t, x, fs) => Exception::FieldError(Box::new(rewrite(ps, &t)), x, fs),
+        Exception::DomainError(v, m) => Exception::DomainError(seen(ps, &v), m),
+        Exception::StringIndexError(v, k) => Exception::StringIndexError(seen(ps, &v), k),
+        Exception::InexactTo(f, t, v) => Exception::InexactTo(f, Box::new(rewrite(ps, &t)), seen(ps, &v)),
+        Exception::ConstructError(t, vs) => Exception::ConstructError(rewrite(ps, &t), seen_l(ps, &vs)),
+        Exception::MethodInstance(t, vs, b) => {
+            Exception::MethodInstance(rewrite(ps, &t), seen_l(ps, &vs), Box::new((seen_cands(ps, &b.0), rewrite(ps, &b.1), b.2)))
+        }
+        Exception::Thrown(v) => Exception::Thrown(Box::new(seen(ps, &v))),
+        other => other,
+    }
+}
+
+/// An uncaught exception as Main sees it (`sn.report_view`): itself when Main sees nothing by name.
+pub fn report_view(ps: &[(Vec<u8>, Vec<u8>)], e: Exception) -> Exception
+    ensures { result ≡ sn.report_view ps.now e }
+{
+    if ps.len() == 0 {
+        return e;
+    }
+    seen_exc(ps, e)
+}

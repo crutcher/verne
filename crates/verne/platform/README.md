@@ -23,7 +23,7 @@ entries that need a model eval doesn't have yet: a raw pointer (survey #2486), a
 
 | Item | Contract |
 |---|---|
-| `Reference` | `Foreign` with the model `specs.answer`: each request's reply is `specs.reply`'s, over the binding's own state `specs.Kept` (empty so far), which a reply keeps. It keeps the trait's laws (`proofs/Impls.antt`). |
+| `Reference` | `Foreign` with the model `specs.answer`: each request's reply is `specs.reply`'s, over the binding's own state `specs.Kept` (empty so far), which a reply keeps. It keeps the trait's laws (`lemmas/Laws.antt`, cited by `proofs/Impls.antt` and by cli's `hosted`). |
 | `reply(req)` | `specs.reply`: the entry's reply by its name; `Refused(Unbound)` for a name it doesn't bind, `Refused(Pointer)` for a computed pointer, `Refused(Signature)` for a bound name called with another signature. |
 
 The entries bound:
@@ -49,7 +49,7 @@ The entries bound:
    flag) gives `Kept` that field and changes `answer` from `(reply q, s)` to its own; `RefusalKeeps` must
    still hold.
 3. **Code it** in `src/lib.rt` with the spec as its contract, and a branch in `reply`.
-4. **Prove** the laws again: `proofs/Impls.antt`'s `reference-unbound` holds for any table, so a new entry
+4. **Prove** the laws again: `lemmas/Laws.antt`'s `reference-unbound` holds for any table, so a new entry
    needs nothing there unless it keeps state.
 5. **Test it** in `src/tests.rt` against rc1's answer (the probe's output in the test's comment), and its
    refusal for a wrong signature. A constant of the reference platform is Profile class (ADR 0008).
@@ -59,7 +59,7 @@ The entries bound:
 ## How it is checked
 
 - **Proofs:** the crate is `#![total]` and `#![never_panics]`, limited to `allocations` (`specs/Allows.antt`);
-  `reply` is `specs.reply`, and `Reference` keeps `Foreign`'s laws (`proofs/Impls.antt`).
+  `reply` is `specs.reply`, and `Reference` keeps `Foreign`'s laws (`lemmas/Laws.antt`).
 - **Tests** (`src/tests.rt`): each entry's reply as rc1 gives it, its refusal for another signature, and
   the refusals of an unbound name and a computed pointer.
 

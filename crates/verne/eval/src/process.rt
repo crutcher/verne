@@ -16,6 +16,7 @@ use show::{push_quoted, Show, Text};
 ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.eval.specs.Process use Event };
 ghost { from Rattle.dispatch.specs use CacheOk };
+ghost { from native.List use length };
 
 /// A stream of the process (`pr.Stream`).
 #[derive(Clone, Copy, PartialEq)]
@@ -64,7 +65,9 @@ pub enum BindingKind {
     Assigned(Value),
     Constant(Value),
     Declared,
-    Imported,
+    /// An explicit import (#2354): the module it reads from, by index, the name there, and whether it is
+    /// `import`'s (`true`: its function may be extended) or `using M: x`'s.
+    Imported(u32, Vec<u8>, bool),
     /// A global with a declared type (#2351): the type's handle, and its value if it has one.
     Typed(u32, Option<Value>),
 }
@@ -114,14 +117,16 @@ pub struct Defs {
     /// Where Base's own definitions end (#2065): the world at which Base's source finished, so that an
     /// entry of an earlier world is Base's; 0 while that source runs, when Base is open to it.
     pub base_world: u64,
+    /// How many declarations are Core's and Base's (#2732): as many as there were when Base was last sealed.
+    pub base_decls: usize,
     ghost fresh: { CacheOk store decls g table cache },
 }
 
 impl Model for Defs {
     ghost Value = { pr.Defs };
     ghost Defs = {
-        λ store decls table world cache g tvars names wrappers base_world. record { store = store; decls = decls; table = table; world = world;
-          g = g; tvars = tvars; names = names; wrappers = wrappers; base_world = base_world }
+        λ store decls table world cache g tvars names wrappers base_world base_decls. record { store = store; decls = decls; table = table; world = world;
+          g = g; tvars = tvars; names = names; wrappers = wrappers; base_world = base_world; base_decls = base_decls }
     };
 }
 
@@ -271,6 +276,7 @@ pub fn start_defs() -> Defs
     let mut store = seeded();
     store.push(Node::Nominal(crate::builtins::INTRINSIC_DECL as u32));
     store.push(Node::Bottom);
+    let base_decls = decls.len();
     Defs {
         store,
         decls,
@@ -282,6 +288,7 @@ pub fn start_defs() -> Defs
         names: Vec::new(),
         wrappers: Vec::new(),
         base_world: 1,
+        base_decls,
     }
 }
 
@@ -299,11 +306,21 @@ pub fn open_base(d: &mut Defs)
     d.base_world = 0;
 }
 
-/// Base closed again at the current world (`pr.seal_base`, #2065): what was defined so far is Base's.
+/// Base closed again at the current world (`pr.seal_base`, #2065): what was defined so far is Base's, its
+/// declarations by their count (#2732).
 pub fn seal_base(d: &mut Defs)
     ensures { d.new ≡ pr.seal_base d.old }
 {
     d.base_world = d.world;
+    d.base_decls = d.decls.len();
+}
+
+/// Whether declaration `k` is Core's or Base's (`pr.bases_decl`, #2732): a builtin's or one Base's source made,
+/// or any while that source runs.
+pub fn bases_decl(d: &Defs, k: usize) -> bool
+    ensures { result ≡ pr.bases_decl d.now k }
+{
+    !sealed(d) | (k < d.base_decls)
 }
 
 /// Main's first globals (`pr.module_globals`, #2352): `Core`, `Base` and `Main`, constants.
@@ -345,7 +362,7 @@ pub fn held(k: BindingKind) -> Option<Value>
         BindingKind::Assigned(v) => Some(v),
         BindingKind::Constant(v) => Some(v),
         BindingKind::Declared => None,
-        BindingKind::Imported => None,
+        BindingKind::Imported(_, _, _) => None,
         BindingKind::Typed(_, ov) => ov,
     }
 }
@@ -365,7 +382,7 @@ pub fn assign_error(n: &[u8], k: &Option<BindingKind>) -> Exception
         }
         Some(BindingKind::Assigned(_)) => Exception::Refused(3500),
         Some(BindingKind::Declared) => Exception::Refused(3501),
-        Some(BindingKind::Imported) => Exception::Refused(3502),
+        Some(BindingKind::Imported(_, _, _)) => Exception::Refused(3502),
         Some(BindingKind::Typed(_, _)) => Exception::Refused(3503),
         None => Exception::Refused(3504),
     }
@@ -383,7 +400,7 @@ pub fn assignable(k: Option<BindingKind>) -> bool
         Some(BindingKind::Assigned(_)) => true,
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => false,
-        Some(BindingKind::Imported) => false,
+        Some(BindingKind::Imported(_, _, _)) => false,
         Some(BindingKind::Typed(h, _)) => h == ANY_HANDLE,
     }
 }
@@ -397,7 +414,7 @@ pub fn constable(k: &Option<BindingKind>) -> bool
         Some(BindingKind::Assigned(_)) => false,
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => true,
-        Some(BindingKind::Imported) => false,
+        Some(BindingKind::Imported(_, _, _)) => false,
         Some(BindingKind::Typed(_, _)) => false,
     }
 }
@@ -424,7 +441,7 @@ pub fn const_error(n: &[u8], k: &Option<BindingKind>) -> Exception
         }
         Some(BindingKind::Constant(_)) => Exception::Refused(3505),
         Some(BindingKind::Declared) => Exception::Refused(3506),
-        Some(BindingKind::Imported) => Exception::Refused(3507),
+        Some(BindingKind::Imported(_, _, _)) => Exception::Refused(3507),
         None => Exception::Refused(3508),
     }
 }
@@ -447,7 +464,8 @@ pub fn const_error_in(m: &[u8], n: &[u8], k: &Option<BindingKind>) -> Exception
     Exception::ErrorException(msg)
 }
 
-fn copy(bytes: &[u8]) -> Vec<u8>
+/// A copy of `bytes`.
+pub fn copy(bytes: &[u8]) -> Vec<u8>
     ensures { result ≡ bytes.now }
 {
     let mut out: Vec<u8> = Vec::new();
@@ -509,7 +527,7 @@ pub fn declared_kind(s: bool, k: &Option<BindingKind>) -> Option<BindingKind>
     let made = if s { BindingKind::Typed(ANY_HANDLE, None) } else { BindingKind::Declared };
     match k {
         None => Some(made),
-        Some(BindingKind::Imported) => Some(made),
+        Some(BindingKind::Imported(_, _, _)) => Some(made),
         Some(BindingKind::Declared) => if s { Some(made) } else { None },
         Some(BindingKind::Assigned(_)) => None,
         Some(BindingKind::Constant(_)) => None,
@@ -537,7 +555,7 @@ pub fn type_case(same_t: bool, any: bool, k: &Option<BindingKind>) -> u64
         Some(BindingKind::Assigned(_)) => if any { 1 } else { 2 },
         Some(BindingKind::Typed(_, _)) => if same_t { 1 } else { 2 },
         Some(BindingKind::Constant(_)) => 2,
-        Some(BindingKind::Imported) => 2,
+        Some(BindingKind::Imported(_, _, _)) => 2,
     }
 }
 
@@ -552,7 +570,7 @@ pub fn type_error_of(n: &[u8], k: &Option<BindingKind>) -> Exception
             base::print::append(&mut msg, n);
             base::print::append(&mut msg, b".");
         }
-        Some(BindingKind::Imported) => {
+        Some(BindingKind::Imported(_, _, _)) => {
             base::print::append(&mut msg, b"cannot set type for imported binding Main.");
             base::print::append(&mut msg, n);
             base::print::append(&mut msg, b".");
@@ -771,6 +789,33 @@ pub fn cur_define_const(p: &mut Process, n: &[u8], v: Value)
     module_define_const(p, k, n, v);
 }
 
+/// Module `i`'s binding of `n` made `k` (`pr.module_set_kind`, #2354): Base's own for 1, a user module's for
+/// its index, Main's for any other.
+pub fn module_set_kind(p: &mut Process, i: u32, n: &[u8], k: BindingKind)
+    ensures { p.new ≡ pr.module_set_kind i n.now k p.old }
+{
+    if i == 1 {
+        set_kind(&mut p.base_globals, n, k);
+        return;
+    }
+    if i >= 3 {
+        let j = (i - 3) as usize;
+        if j < p.modules.len() {
+            set_kind(&mut p.modules[j].globals, n, k);
+            return;
+        }
+    }
+    set_kind(&mut p.globals, n, k);
+}
+
+/// The current module's binding of `n` made `k` (`pr.cur_set_kind`, #2354).
+pub fn cur_set_kind(p: &mut Process, n: &[u8], k: BindingKind)
+    ensures { p.new ≡ pr.cur_set_kind n.now k p.old }
+{
+    let i = p.current;
+    module_set_kind(p, i, n, k);
+}
+
 /// Module `k`'s name as `print` writes it (`pr.module_shown`, #2353).
 pub fn module_shown(p: &Process, k: u32) -> Vec<u8>
     ensures { result ≡ pr.module_shown k p.now }
@@ -940,12 +985,59 @@ pub fn add_using(k: u32, p: &mut Process)
     }
 }
 
-/// A package's root module by its name, as `require` loads it (`pr.package_module`, #2355's layer 6): none
-/// yet, so `using` and `import` of a package are refused.
+// ---- Packages' root modules (#2355, layer 6a)
+
+/// A root module named `n` made at the table's end, as 1.14's `require` makes a package's
+/// (`pr.new_root`): its index, its own parent, its full and printed name `n`; none, and nothing changed,
+/// past a 32-bit index.
+pub fn new_root(p: &mut Process, n: &[u8]) -> Option<u32>
+    ensures { result ≡ (pr.new_root n.now p.old).0 }
+    ensures process { p.new ≡ (pr.new_root n.now p.old).1 }
+{
+    let len = p.modules.len();
+    if len + 3 < 4294967296 {
+        let k = (len + 3) as u32;
+        let mut f: Vec<Vec<u8>> = Vec::new();
+        f.push(copy(n));
+        let mut gs: Vec<Global> = Vec::new();
+        gs.push(Global { name: copy(n), kind: BindingKind::Constant(Value::Module(k, Box::new(copy(n)))) });
+        p.modules.push(UserModule { name: copy(n), parent: k, full: f, shown: copy(n), globals: gs, bare: false, space: space0() });
+        Some(k)
+    } else {
+        None
+    }
+}
+
+/// Whether a user module is a root module (`pr.is_root`): its full name is its name alone.
+fn is_root(m: &UserModule) -> bool
+    ensures { result ≡ pr.is_root m.now }
+{
+    m.full.len() == 1
+}
+
+/// The index of the first root module named `n` among `ms`, the first at index `j + 3` (`pr.root_from`).
+fn root_from(j: u64, n: &[u8], ms: &[UserModule]) -> Option<u64>
+    requires { j + length ms.now + 3 < 2 ^ 64 }
+    ensures { result ≡ pr.root_from j n.now ms.now }
+{
+    match ms.split_first() {
+        None => None,
+        Some((m, rest)) => {
+            if is_root(m) & same(&m.name, n) {
+                Some(j + 3)
+            } else {
+                root_from(j + 1, n, rest)
+            }
+        }
+    }
+}
+
+/// A package's root module by its name, as `require` loads it (`pr.package_module`): the first root module
+/// of that name; none before one is loaded, so `using` and `import` of a package are refused.
 pub fn package_module(p: &Process, name: &[u8]) -> Option<u64>
     ensures { result ≡ pr.package_module p.now name.now }
 {
-    None
+    root_from(0, name, &p.modules)
 }
 
 /// Why `n` can't be declared constant in the current module (`pr.cur_const_error`, #2353).
@@ -1055,7 +1147,7 @@ impl Show for BindingKind {
                 v.show(out);
             }
             BindingKind::Declared => out.push(b"declared"),
-            BindingKind::Imported => out.push(b"imported"),
+            BindingKind::Imported(_, _, _) => out.push(b"imported"),
             BindingKind::Typed(h, ov) => {
                 out.push(b"typed ");
                 out.push_decimal(*h as u64);

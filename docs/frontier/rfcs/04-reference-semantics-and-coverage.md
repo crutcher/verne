@@ -1,140 +1,181 @@
-# RFC 04: One reference semantics, and refinement that keeps up with the language
+# RFC 04: One call semantics, so that the lowering theorem is about real runs
 
-> **Verdict: pending review.** Brief: [../reviews/04-reference-semantics-and-coverage.md](../reviews/04-reference-semantics-and-coverage.md).
+> **Adopted by the maintainer on 2026-12-27,** with one condition on the refusals of a partial `Base`: they may stop
+> only the calls for which `Base` is truly partial. Second version, against `main` at `b08fa24ea`; the section on a
+> partial `Base` is brought up to `main` of 2026-12-29. It replaces [the first][v1] and takes in
+> [RFC 11][v11] and the question of a partial `Base` (#3031). Tracking issues: #975, #946.
 
-*Scratch draft, 2026-12-23, against `main` at `7f00e9a`. Not a decision. Paths without a prefix are under
-`crates/verne/`; line numbers are at `7f00e9a`. Research behind it, in `docs/frontier/research/`:
-proofeng (R1, P3), programs (§1, R2), heap (P3).*
+*Julia means 1.14.0-rc1; the example gives the same on rc2. **Proved**: accepted by AnTT, without holes. **Ran**:
+computed or compared, not proved. **Expected**: not tried.*
 
-## Context
+## What this decides
 
-Verne is Julia 1.14's core, written in Rattle (a verified language) with specs and proofs in AnTT. It has
-three semantics, each an AnTT spec:
+`lower-refines` proves that a lowered statement does what `reval`, the evaluator of the resolved tree, does. It is
+about runs **without method bodies**, and the `verne` binary makes no such run. The bridge that this RFC and #975
+described is false. The true one isn't worth merging. So the theorem should be stated over the run **with** bodies,
+which #2813 makes possible ([decisions](#decisions)).
 
-- the **tree evaluator** `eval` over parsed `Expr` (`eval/specs/Eval.antt`), the first one, for M4;
-- **`reval`** over resolved code, after desugaring and scope resolution (`lower/specs/Reval.antt`);
-- **`eval_ir`** over IR (`eval/specs/EvalIr.antt`), which the `verne` binary runs.
+## The old bridge is false
 
-SPEC.md says "the meaning of a program is the meaning of its IR" (`docs/SPEC.md:155-156`). Two theorems
-connect the three: `lower-refines` (`lower/proofs/Refine.antt:5038`) says lowered code under `eval_ir`
-does what the resolved tree does under `reval`, and `program-lowers` (`lower/proofs/Front.antt:2205`)
-relates whole programs to the tree evaluator. The proof ledger (`docs/PROOFS.md`, built by
-`tools/python/proof_ledger.py`) records which claims are proved.
+It said: a statement that defines nothing runs the same with the program's bodies as without, unless the run without
+them is refused.
 
-Milestones involved (`docs/SPEC.md:244-256`): **M6** types and **M7** functions and dispatch (landing
-now, #740), whose definitions are the gap today, and every milestone after, M8–M12, each of which adds
-forms.
+```julia
+struct S end
+Base.length(::S) = 3
+s = S()
+length(s)
+```
 
-## Problem
+The last line defines nothing. With bodies Verne gives `3`, as Julia does. Without them it throws a `MethodError`,
+which isn't a refusal (proved from the specs).
 
-The theorems between the three semantics have stopped following the language, and nothing shows it.
+**Why:** without bodies, a call of `length` goes [straight to the builtin][call]. With bodies, [dispatch looks for a
+method first][builtin].
 
-- `lower-refines` covers no definitions: its premise `Supp` is `⊥` for all five definition forms
-  (functions, abstract types, structs, `new` and methods), because "`reval` has no methods".
-- `program-lowers` covers only M4.
-- The ledger row `stack.lowering` reads as if it covered the language.
-- `docs/SPEC.md:156` still says lowering "has no semantic theorem", although `lower-refines` is proved.
-- The comment beside the `⊥` cases points at #656, which is closed, so no open issue tracks the gap.
+**It starts at the first statement.** Every program starts from a process that already holds [24 bodies of `Base`'s
+source][base] (proved), and [a program that has bodies keeps them][next]. So the binary runs every statement by
+[`eval_ir_in`][in]. Even as a first statement, `reverse((1, 2))` gives `(2, 1)` with bodies and is refused without
+them (proved). [SPEC.md][spec] says that `lower-refines` covers a program's "statements before its first definition".
+In the binary it covers none, until something joins the two runs.
 
-Every M8–M12 form will land in `eval_ir` first, and extending `reval` and the simulation is the expensive
-part, so each will tend to join the `⊥` list. Today there are five `⊥` cases. After M12 there could be
-dozens, exceptions and macros among them, and lowering bugs found then are changes to shipped specs.
-Proofs about Julia *functions* (RFC 11) can't start until `reval` runs method bodies.
+## When bodies make no difference
 
-## Evidence
+**The code and the method table can't tell.** Keep the code, the table and the bodies of the example, but let `s` hold
+a tuple. Now both runs agree. So no test that sees only these three can be right (proved). The state of the process at
+entry decides.
 
-- **The five gaps.** `lower/proofs/Refine.antt:4711-4716`:
-  ```
-  -- Definitions (#656) aren't covered: `reval` has no methods.
-  Supp (suc n) c (sc.r_fn_decl f) = ⊥
-  Supp (suc n) c (sc.r_type_decl t s) = ⊥
-  Supp (suc n) c (sc.r_struct_decl w t s m ns ts) = ⊥
-  Supp (suc n) c (sc.r_new t ns) = ⊥
-  Supp (suc n) c (sc.r_method f w ns ts body) = ⊥
-  ```
-  `lower-refines` (`Refine.antt:5038`) takes `Supp` as a premise. *Rechecked.* #656 ("M7 layer 4d:
-  lowering function definitions") is closed. *Rechecked on GitHub, 2026-12-23.*
-- **The tree-evaluator theorem is M4.** `StmtOk x = (n : ℕ) × M4 n x × …` (`lower/proofs/Front.antt:1974`)
-  is `program-lowers`' premise for each statement (`Front.antt:2205`). *Rechecked.*
-- **The ledger.** `docs/PROOFS.md:12`: "`stack.lowering` | lowering follows Julia's scope rules, and
-  lowered code runs as the reference interpreter | composed | `lower.lower`, `lower.program-lowers`,
-  `lower.julia`". Nothing in the row says what it doesn't cover. *Rechecked.*
-- **SPEC.md.** `docs/SPEC.md:155-157`: "So lowering is part of the definition and has no semantic
-  theorem. Its claims are structural." *Rechecked.*
-- **The theorem can't be imported.** `lower-refines` is in `lower/proofs/`; `lower/lemmas/` holds only
-  `RunAt.antt`, and only `lemmas/` are importable by other crates (`AGENTS.md`, Layout). *Rechecked.*
-- **A gate already exists for contracts.** `tools/python/proof_ledger.py --missing --since REF` lists
-  contracts no ledger row cites, added since `REF`, and presubmit warns of them
-  (`proof_ledger.py:6-9`). *Rechecked.*
-- **Simulation machinery is being generalised.** #804 item 3 asks for simulation lemmas parameterised by
-  their last step. *Rechecked on GitHub.*
+`quietAt f` is a test on the code and that process. It is true **exactly when** the two runs with fuel `f` have the
+same result, output and globals of `Main` (proved). It may have to run both to find out.
 
-## Proposal
+Top-level statements of the conformance programs that agree at every fuel (ran; 418 programs, `a449d1648`):
 
-1. **An ADR naming the reference semantics.**
-   - `eval_ir` with the heap model is *the* semantics, as SPEC.md says.
-   - `reval` is the source-level presentation. It must cover every form `lower` lowers, and
-     `lower-refines` ties it to `eval_ir`.
-   - The tree evaluator `eval` is a historical M4 theorem, stated as such, and stays heap-free. The
-     alternative is to keep it as an independent second semantics, but then it must grow with the
-     language.
-2. **Coverage as data.** A ledger row per form, "covered by `lower-refines`" or not.
-   `tools/python/proof_ledger.py` propagates it, so that `stack.lowering` shows its weakest link, as it
-   does for proof status.
-3. **A gate.** A new `⊥` case in `Supp` needs a `proof-debt` issue, like the existing `--missing --since`
-   gate. A milestone may close with `⊥` forms only if its epic says so.
-4. **`reval` runs method bodies** as resolved trees, sharing `run_builtin`, `call_process` and dispatch
-   with `eval_ir`, so each new process operation is written once. Design its call relation with RFC 02's
-   stack: one stack-generic lemma, "running a body above any stack `k` returns to `k`".
-5. **Export the theorem.** Re-export `lower-refines` from `lower/lemmas/` with a transfer lemma (quick
-   fix 13).
-6. **Fix SPEC.md:156,** and say in `docs/PROOFS.md` what `stack.lowering` covers (quick fixes 01 and 02).
+| Statement | Total | Agree | Differ | Other |
+|---|---:|---:|---:|---:|
+| before the program's first definition | 1,365 | 1,321 | 25 | 19 |
+| a definition | 2,683 | 2,646 | 17 | 20 |
+| after a definition | 1,188 | **507** | **670** | 11 |
+| all | 5,236 | 4,474 | 712 | 50 |
+
+With the five programs added up to `b08fa24ea` it is 4,484 of 5,247. "Other" doesn't lower, or follows a statement
+that ends the program. Two long programs were counted in pieces.
+
+**The total flatters the bridge.** `lower-refines` leaves definitions out anyway. After a definition, fewer than half
+of the statements agree. How many meet the theorem's own premise, `Supp`, isn't counted.
+
+**Agreeing isn't being equal.** Without the extension, `length(s)` gives the same `MethodError` in both runs, but the
+one with bodies has added a type to the store (proved). A theorem about a program would have to carry that along.
+
+## The theorem over the run with bodies
+
+ADR 0011 [lets `reval` call the shared method runner][adr], and #2813 is that work. Then both sides make the same
+call, with the same dispatch, body and store. The theorem reads:
+
+> For every covered statement, in any process and with whatever bodies it holds: if `reval`, given these bodies, ends
+> in a value, a `return` or an exception, then with enough fuel the lowered code ends in the same, and in the same
+> process.
+
+Today's theorem is the case "no bodies", so nothing is lost. Since the processes are equal, statements join into a
+program directly.
+
+To settle (the answers are expected, except the lemma):
+
+1. **Fuel.** [A callee gets what its caller has left][runner], and `reval` counts otherwise. What joins them is a
+   lemma: a run with bodies that has ended ends the same with more fuel. It is **proved** over today's `main`, in 119
+   lines, and is the open half of #346.
+2. **A callee that runs out of fuel** throws `exhausted` inside the run. In `reval` that must be "out of fuel", or the
+   theorem would claim an error that Julia doesn't have.
+3. **The world.** [Dispatch reads it from the frame][apply], and `reval`'s state has none. A statement that defines
+   nothing runs in one world, so it can be given at entry.
+
+**What it won't say.** Both sides run a method's body as the same lowered code, so how that *body* was lowered stays
+open until step 4. And a mistake that both sides share isn't seen, such as host code that answers before the program's
+own method is asked (#3065).
+
+## The way there
+
+| Step | Done when |
+|---|---|
+| **1. The fuel lemma,** in `eval/lemmas`: ours, a pull request of its own | it checks in the build |
+| **2. `reval` calls the shared runner,** #2813 | the example gives `3` in `reval` |
+| **3. `lower-refines` with bodies,** also #2813 | it applies to the example, and SPEC.md says what it covers |
+| **4. The same for a method's body,** from any frame | a body's lowered code does what its resolved tree does |
+| **5. The forms left out,** #975 | no clause of `Supp` is `⊥` |
+| **6. A whole program** | it starts from the binary's process, with its fuel |
+
+In [`Supp`][supp] twelve forms are `⊥`, and `try` and five kinds of call. On 23 December it was five forms, since each
+feature lands in `eval_ir` first. On an older `main`, covering `abstract type` took 160 lines, because `reval` ran
+`eval_ir`'s own step. The others should share it too.
+
+## Proofs about programs (was RFC 11)
+
+`main` has [a first claim][claims], about `n + 1 > n` from its bytes, and the proof that [later definitions don't
+change dispatch in an earlier world][frame].
+
+- **What a claim names:** `run_program_from`, the process that the binary starts from, and the binary's fuel. `reval`
+  is where the proof is done, not what the claim says.
+- **How:** rules in AnTT over `reval`, one for each form, with a visible bound on fuel. Two are proved on a
+  [toy][logic].
+- **When:** rules for loops can start now. They reach the binary with step 3, and a function's source with step 4.
+- **A semantics that others can read** starts with one page on `<:` without `where`, for Julia 1.14. We write it.
+
+## A partial `Base` (#3031)
+
+Verne has some of `Base`'s methods, not all, so dispatch can choose one that Julia wouldn't. For 48 of the 156
+functions and types that the prelude or host code answers, we found a program with a wrong answer and no error. Among
+108,863 calls in 3,191 existing programs we found none (ran), but most of these were chosen because Verne passes them.
+
+It takes two checks in the shared step. One isn't enough, because host code never reaches dispatch. **Both are on
+`main`:**
+
+1. **Before a method of the prelude is entered,** or a `MethodError` thrown: could a method that the prelude lacks
+   win, or make the call ambiguous? Then refuse (R1584, #3339).
+2. **Before host code answers:** does a method of the program apply? Then don't answer for it (#3065). All 18 programs
+   that we knew are refused; what is left is a conformance program that keeps it so.
+
+**The condition holds by the test itself:** it looks at the types of the call at hand, and not at the function alone.
+A call goes on if the chosen method surely is under every missing one, or takes only the program's own concrete types,
+which `Base`'s source can't name. The programs that came with `Base`'s methods on user types and its generic
+comparisons (#2944, #2998, #2976, #2990) all run with the same output, on `main` of 2026-12-28: `base_derived_cmp`,
+`base_setproperty`, `base_methods_compare`, `base_methods_chain`, and `base_method_unmatched`, which the fourth
+replaced.
 
 ## Alternatives
 
-- **Drop the refinement and rely on difftests.** This contradicts SPEC's reason for having specs.
-- **A generic simulation framework, with `Sim` lemmas parameterised by the step** (#804 item 3 starts on
-  this). It is attractive, and it combines with item 4 rather than replacing it.
-- **Translation validation per program** (a checker proved sound once). Cheaper per feature, with a weaker
-  statement. It may be the right answer for macro expansion (RFC 07).
+- **The true bridge,** with `quietAt` as its premise. It may need both runs, fails for most statements after a
+  definition, and leaves two different stores.
+- **Run bodies as resolved trees in `reval`,** as our first version had it. It needs a second runner.
 
-## Experiment
+## Decisions
 
-One session. Cover `r_type_decl` (`abstract type`) in `lower-refines`: it touches only `Defs`, with no
-methods or new values. Add the `reval` clause and the node lemma, remove the `⊥`, and count the lines and
-the check time. That gives a per-form price for the other four. Then estimate `r_method` and calls with
-RFC 02's stack in mind.
+1. **`lower-refines` is stated over the run with bodies,** because the binary makes that run. We'd change it if step 2
+   showed that the two fuels can't be joined.
+2. **No bridge goes into `main`,** because after step 3 it has no use. We'd reconsider if #2813 were dropped.
+3. **The run without bodies stays as a special case, for regression.** `length(s)` and `1 + 2` after the same
+   definitions become tests: the first must differ, the second must not. Once nothing uses the case, it can go.
+4. **The fuel lemma comes first,** because #346 needs it in any case.
+5. **No further ADR.** SPEC.md says that a program means what its IR does, and ADR 0011 what the tree evaluators are
+   for. We withdraw the ADR and the presubmit warning on our branch `rfc/04`; #975 lists what is left out.
+6. **A claim about a program names the binary's start and fuel.** Otherwise it says nothing about `verne`.
+7. **Where a method that the prelude lacks could win for this call, Verne refuses,** because a wrong answer without an
+   error is worse. It never refuses because a function is partial somewhere else. The check goes when the prelude has
+   all methods of that function.
 
-**Supports the proposal:** `r_type_decl` closes in a few hundred lines or fewer, so covering all five is
-milestone-sized work worth gating. **Reshapes it:** if one declaration costs thousands of lines, the
-simulation framework (#804) should come first, and the gate should start as a ledger column without
-blocking milestones.
+The proofs check against `main` at `b08fa24ea`, outside the build. The fuel lemma comes with step 1, the rest stays in
+our research.
 
-## Decide by
-
-**Now.** The ADR and the SPEC.md fix cost a page each, and the gate is cheapest while there are five `⊥`
-forms. Each milestone that closes without the gate can add more, and covering them later is a second proof
-campaign over specs that have shipped.
-
-## Open questions
-
-- Is the tree evaluator worth keeping as an independent semantics, or is it frozen at M4?
-- Was leaving definitions out of `lower-refines` a deliberate deferral? The comment cites #656, which is
-  closed; where should the debt be tracked?
-- Should a milestone be allowed to close with `⊥` forms?
-
-## Related proposals
-
-- **RFC 02, the machine:** frames and calls as data in the spec; calls should enter the refinement proof
-  once, over that machine, not over today's recursive `runner` and then again.
-- **RFC 03, heap and state interfaces:** keeps processes *equal* across `reval` and `eval_ir`, so
-  `reval` must allocate exactly where the IR does.
-- **RFC 07, staged top level:** macro expansion as evaluation, where translation validation may suit
-  better than a refinement proof.
-- **RFC 11, proofs about programs:** a program logic over `reval`, which needs `reval` to run method
-  bodies and `lower-refines` to be importable.
-
-## Would become
-
-An ADR (reference semantics), a T2 issue (the coverage ledger and gate), a `proof-debt` issue per `⊥`
-form under M6/M7, and the one-line SPEC.md fix (quick fix 01), which can land at once.
+[v1]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/frontier/rfcs/04-reference-semantics-and-coverage.md
+[v11]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/frontier/rfcs/11-proofs-about-programs.md
+[call]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/eval/specs/EvalIr.antt#L1217-L1221
+[builtin]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/eval/specs/EvalIr.antt#L646
+[base]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/lower/specs/BaseSource.antt#L178
+[next]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/lower/specs/Run.antt#L138
+[in]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/eval/specs/EvalIr.antt#L1336
+[spec]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/SPEC.md?plain=1#L181
+[adr]: https://github.com/crutcher/verne/blob/b08fa24ea/adr/0011-plain-tree-evaluators/README.md
+[runner]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/eval/specs/EvalIr.antt#L1299
+[apply]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/eval/specs/EvalIr.antt#L417
+[supp]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/lower/proofs/Refine.antt#L5310
+[claims]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/design/proofs-about-programs.md
+[frame]: https://github.com/crutcher/verne/blob/b08fa24ea/crates/verne/dispatch/lemmas/Frame.antt
+[logic]: https://github.com/crutcher/verne/blob/55d06de68/docs/frontier/reviews/11/Logic.antt

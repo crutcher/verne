@@ -1,7 +1,7 @@
 -- Modules as values (#2352): the names a program reads through Main, Base and Core, and the builtins
 -- that reflect on a module (`getproperty`, `getglobal`, `isdefined`, `isdefinedglobal`, `isconst`,
 -- `parentmodule`, `nameof` and `fullname`), on Main's bindings as a process or the tree evaluator holds
--- them, and on the modules the program made (#2353, `Process.modules`; the tree evaluator makes none). Below `Reflect.antt`, whose `run_builtin_at` runs them; `Eval.antt` and `EvalIr.antt` pass on
+-- them, and on the modules the program made (#2353, `modules_of`; the tree evaluator makes none). Below `Reflect.antt`, whose `run_builtin_at` runs them; `Eval.antt` and `EvalIr.antt` pass on
 -- the readers they used to hold (`base_name`, `core_name`).
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb, ltb
@@ -20,8 +20,10 @@ from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.BaseNames use is_base_export, is_core_export
+from Rattle.eval.specs.Store use globals_of, modules_of, base_globals_of
 from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, assigned, declared, typed, find, held, is_imported, unbound_error, type_held,
-    UserModule, user_at, Space, public_flag, has_index, Process
+    UserModule, user_at, Process, Defs, cur_define_const, module_shown, enter_module, Space, public_flag, has_index
+from Rattle.eval.specs.Define use new_of
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Ops as ops
 use Rattle.eval.specs.Params as pm
@@ -76,7 +78,7 @@ is_undef other = false
 
 -- A global of Base's, Base's own bindings being `bg` (#2065): the name Verne's static table gives
 -- (`base_name`); where it gives none, the value of Base's own binding of it (what Base's source bound,
--- `Process.base_globals`), else the static table's exception. The static table comes first: Base's
+-- `base_globals_of`), else the static table's exception. The static table comes first: Base's
 -- source adds methods to the functions it holds, and binds only names it doesn't hold.
 abbrev pub base_read : List Global → List ℕ → Outcome
 base_read bg n = elim (base_name n) [
@@ -96,6 +98,39 @@ base_seen bg n = cond (is_base_export n) (base_read bg n) (base_name n)
 abbrev pub base_lacks : List Global → List ℕ → Bool
 base_lacks bg n = elim (base_read bg n) [ | ok v ↦ false | thrown e ↦ is_undef e ]
 
+-- ---- Explicit imports' values (#2354, layer 3)
+
+-- A name of Base's or Core's that an import reads: its value, or its refusal; one Verne calls undefined is
+-- refused too, as rc1's Base may hold it (rc1 holds every name an import of them reads, or warns at the
+-- import that the name was undeclared).
+abbrev pub held_there : Outcome → Outcome
+held_there (ok v) = ok v
+held_there (thrown e) = thrown (cond (is_undef e) (refused 4112) e)
+
+-- Core's global `n`: `Core.Core` and `Core.Main`, its modules, or `core_name`. `Core.Base` is Julia's
+-- `UndefVarError` with a hint (Core binds no `Base`), refused.
+abbrev pub core_get : List ℕ → Outcome
+core_get n = cond (same n (bytes "Base")) (thrown (refused 4012)) (elim (named_module n) [ | some m ↦ ok m | none ↦ core_name n ])
+
+-- The value of an import of `m` from module `j` (1.14 reads the imported binding on each read): Base's own
+-- binding or static name (`base_read`, its own bindings being `bg`), Core's (`core_get`), or a user module's
+-- own binding's, of the user modules `us`. Refused for a binding that holds no value (rc1's `UndefVarError`
+-- says where it was defined), and for an import from Main, which `import_source` doesn't make.
+abbrev pub import_read : ℕ → List ℕ → List UserModule → List Global → Outcome
+import_read j m us bg = cond (eqb j 1) (held_there (base_read bg m)) (cond (eqb j 2) (held_there (core_get m))
+  (elim (user_at j us) [
+    | some u ↦ elim (find m (UserModule.globals u)) [
+        | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ thrown (refused 4113) ]
+        | none ↦ thrown (refused 4113)
+      ]
+    | none ↦ thrown (refused 4109)
+  ]))
+
+-- An explicit import's value (`import_read`); no other binding is read so.
+abbrev pub imp_value : BindingKind → List UserModule → List Global → Outcome
+imp_value (imported j m x) us bg = import_read j m us bg
+imp_value other us bg = thrown (refused 4117)
+
 -- A global of Main, Main's bindings being `gs`: its binding's value, `UndefVarError` if it holds none,
 -- and Base's names as Main sees them where it has no binding (`base_name`). `EvalIr.read_global` is it
 -- on a process's bindings.
@@ -107,10 +142,11 @@ hinted (typed h ov) = refused 4001
 hinted declared = refused 4001
 hinted other = refused 4002
 
--- Base's own bindings are `bg` (#2065): Main sees those of the names Base exports (`base_seen`).
+-- Base's own bindings are `bg` (#2065): Main sees those of the names Base exports (`base_seen`). An explicit
+-- import reads its module's binding (`imp_value`), here with no user modules: `seen_read` reads it with them.
 abbrev pub main_read : List ℕ → List Global → List Global → Outcome
 main_read n gs bg = elim (find n gs) [
-  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (base_seen bg n) (thrown (cond (base_lacks bg n) (unbound_error n k) (hinted k))) ]
+  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (imp_value k [] bg) (thrown (cond (base_lacks bg n) (unbound_error n k) (hinted k))) ]
   | none ↦ base_seen bg n
 ]
 
@@ -121,11 +157,6 @@ main_read n gs bg = elim (find n gs) [
 abbrev pub known : Outcome → Outcome
 known (ok v) = ok v
 known (thrown e) = thrown (refused 4011)
-
--- Core's global `n`: `Core.Core` and `Core.Main`, its modules, or `core_name`. `Core.Base` is Julia's
--- `UndefVarError` with a hint (Core binds no `Base`), refused.
-abbrev pub core_get : List ℕ → Outcome
-core_get n = cond (same n (bytes "Base")) (thrown (refused 4012)) (elim (named_module n) [ | some m ↦ ok m | none ↦ core_name n ])
 
 -- An outcome of Main's read as a user module's whose printed name is `s` (#2353): an `UndefVarError`
 -- names the module (1.14: `` `x` not defined in `Main.M` ``), declared or not; any other is the same.
@@ -150,7 +181,7 @@ bare_unbound n = cond (is_core_export n || base_lacks [] n) (bare_seen n) (throw
 -- binding (`bare_unbound`) in place of Base's.
 abbrev pub bare_read : List ℕ → List Global → Outcome
 bare_read n gs = elim (find n gs) [
-  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (bare_unbound n) (thrown (cond (base_lacks [] n) (unbound_error n k) (hinted k))) ]
+  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (imp_value k [] []) (thrown (cond (base_lacks [] n) (unbound_error n k) (hinted k))) ]
   | none ↦ bare_unbound n
 ]
 
@@ -209,13 +240,14 @@ used_read n c us bg bare s fb = cond (offers n c us).2 (thrown (refused 4105))
     (cond (eqb (offers n c us).1 1 && not (sees_too bare n)) (offered n us (offers n c us).0 s) (ambiguous bare n s bg)))
 
 -- Main's or a `module`'s global `n`, module `c` printed as `s` with bindings `gs`: its own binding
--- (`main_read`), else through the modules it uses, else Base's, its own bindings being `bg` (#2065).
+-- (`main_read`; an explicit import's value, `imp_value`, with the user modules `us`), else through the modules
+-- it uses, else Base's, its own bindings being `bg` (#2065).
 abbrev pub seen_read : List ℕ → ℕ → List Global → List UserModule → List Global → List ℕ → Outcome
-seen_read n c gs us bg s = elim (find n gs) [ | some k ↦ main_read n gs bg | none ↦ used_read n c us bg false s (main_read n gs bg) ]
+seen_read n c gs us bg s = elim (find n gs) [ | some k ↦ cond (is_imported k) (imp_value k us bg) (main_read n gs bg) | none ↦ used_read n c us bg false s (main_read n gs bg) ]
 
 -- A `baremodule`'s, alike, with Core's exports in place of Base's (`bare_read`).
 abbrev pub bare_seen_read : List ℕ → ℕ → List Global → List UserModule → List ℕ → Outcome
-bare_seen_read n c gs us s = elim (find n gs) [ | some k ↦ bare_read n gs | none ↦ used_read n c us [] true s (bare_read n gs) ]
+bare_seen_read n c gs us s = elim (find n gs) [ | some k ↦ cond (is_imported k) (imp_value k us []) (bare_read n gs) | none ↦ used_read n c us [] true s (bare_read n gs) ]
 
 -- Whether module `c`, its bindings being `gs`, binds nothing for `n` that a module it uses offers or
 -- exports: `isdefined`, `isconst` and an assignment through the module are refused for it.
@@ -252,14 +284,14 @@ sure (thrown e) = thrown (refused 4014)
 -- holds none), else whether Main sees one of Base's (`base_name`).
 abbrev pub main_defined : List ℕ → List Global → List Global → Outcome
 main_defined n gs bg = elim (find n gs) [
-  | some k ↦ elim (held k) [ | some v ↦ ok (bool true) | none ↦ cond (is_imported k) (defined_of (base_seen bg n)) (ok (bool false)) ]
+  | some k ↦ elim (held k) [ | some v ↦ ok (bool true) | none ↦ cond (is_imported k) (defined_of (imp_value k [] bg)) (ok (bool false)) ]
   | none ↦ defined_of (base_seen bg n)
 ]
 
 -- `isdefined` of a `baremodule`'s global: as `main_defined`, with Core's exports in place of Base's.
 abbrev pub bare_defined : List ℕ → List Global → Outcome
 bare_defined n gs = elim (find n gs) [
-  | some k ↦ elim (held k) [ | some v ↦ ok (bool true) | none ↦ cond (is_imported k) (defined_of (bare_seen n)) (ok (bool false)) ]
+  | some k ↦ elim (held k) [ | some v ↦ ok (bool true) | none ↦ cond (is_imported k) (defined_of (imp_value k [] [])) (ok (bool false)) ]
   | none ↦ defined_of (bare_seen n)
 ]
 
@@ -274,11 +306,11 @@ module_defined k n gs us bg = cond (eqb k 0) (cond (via_using n 0 gs us) (thrown
   ])
 
 -- `isconst` of a binding of Main: a constant is, an assigned, declared or typed global isn't, and an
--- imported one is Base's binding, which is a constant for every name Verne holds of Base's
--- (`base_value`'s, and the modules).
+-- explicit import is its module's binding's (#2354): Base's and Core's are constants for every name Verne
+-- holds of theirs (`base_value`'s, and the modules); a user module's is refused here.
 abbrev pub kind_const : List ℕ → BindingKind → List Global → Outcome
 kind_const n (constant v) bg = ok (bool true)
-kind_const n imported bg = sure (base_seen bg n)
+kind_const n (imported j m x) bg = sure (import_read j m [] bg)
 kind_const n other bg = ok (bool false)
 
 -- `isconst(Main, :n)`: its binding's (`kind_const`), or, where it has none, whether Main sees a
@@ -441,15 +473,21 @@ const_assign nm n = error_exception ((((bytes "invalid assignment to constant " 
 abbrev pub unbound_blocks : List ℕ → List ℕ → Exception
 unbound_blocks nm n = elim (base_name n) [ | ok v ↦ import_error nm n | thrown e ↦ cond (is_undef e) (absent_error nm n) (refused 4003) ]
 
+-- An explicit import's error, assigned through module `nm` (#2354): an import of Base's `m` names it as
+-- 1.14 does; another's is refused.
+abbrev pub imported_blocks : List ℕ → ℕ → List ℕ → Exception
+imported_blocks nm j m = cond (eqb j 1) (import_error nm m) (refused 4114)
+
 -- Why binding `k` of `n` in module `nm` can't take a value through the module, if it can't: none for an
--- untyped global, assigned or only declared; a constant's error; an implicit import's (#2525). A typed
+-- untyped global, assigned or only declared; a constant's error; an import's of Base's (#2354), and refused
+-- for another's. A typed
 -- global's store needs the definitions, so `run_builtin_at` makes it for Main's (`typed_target`), and
 -- this refuses it.
 abbrev pub kind_blocks : List ℕ → List ℕ → BindingKind → Option Exception
 kind_blocks nm n (assigned v) = none
 kind_blocks nm n declared = none
 kind_blocks nm n (constant v) = some (const_assign nm n)
-kind_blocks nm n imported = some (import_error nm n)
+kind_blocks nm n (imported j m x) = some (imported_blocks nm j m)
 kind_blocks nm n (typed h ov) = some (refused 4025)
 
 -- Why global `n` of module `nm`, its bindings being `gs`, can't be assigned through the module
@@ -545,6 +583,34 @@ module_call k vs gs us bg =
     (cond (ops.is_setglobal k) (setglobal_m vs gs us)
     (cond (ops.is_setproperty k) (setproperty_m vs gs us) (thrown (refused 4029)))))))))))
 
+-- ---- A module's standard bindings (#2355)
+
+-- The current module's `Base.IncludeInto`, as 1.14's `jl_add_standard_imports` makes it
+-- (`toplevel.c:49-53`): `new` of Base's own `IncludeInto`, given the module, when Base's source has
+-- declared it (the prelude's `Base_compiler.jl:32-35`); none otherwise.
+abbrev pub include_into : Process → Option Value
+include_into p = elim (find (bytes "IncludeInto") (Process.base_globals p)) [
+  | some k ↦ elim (held k) [
+      | some t ↦ new_of (Defs.store (Process.defs p)) (Defs.decls (Process.defs p))
+          (t ∷ module_v (Process.current p) (module_shown (Process.current p) p) ∷ [])
+      | none ↦ none
+    ]
+  | none ↦ none
+]
+
+-- The current module's standard bindings: `include`, a constant of its `Base.IncludeInto`, as 1.14
+-- binds it in every module but a `baremodule`, and in Main (`sysimg.jl:61`). Nothing without the
+-- declaration. `eval`, 1.14's `Core.EvalInto`, waits on Core's own declarations (#2581).
+abbrev pub standard_imports : Process → Process
+standard_imports p = elim (include_into p) [ | some v ↦ cur_define_const (bytes "include") v p | none ↦ p ]
+
+-- `module n … end` begun, as `enter_module` begins it, then its standard bindings, but a `baremodule`'s.
+abbrev pub enter_standard : List ℕ → Bool → Process → Option Exception × Process
+enter_standard n bare p = elim (enter_module n bare p).0 [
+  | none ↦ (none, cond bare (enter_module n bare p).1 (standard_imports (enter_module n bare p).1))
+  | some x ↦ (some x, (enter_module n bare p).1)
+]
+
 -- ---- `using` run (#2354, layer 2)
 
 -- Module `k`'s parent, for a relative path's dots: a user module's own; Main's, and any other's, Main.
@@ -574,7 +640,7 @@ module_index other = none
 -- A path's step from module `k` to its global `n` (`module_get`), which must be a module: else rc1's error,
 -- or a refusal for what Base or Core gives, whose modules Verne doesn't hold (`Base.Iterators`).
 abbrev pub step_of : ℕ → List ℕ → Process → Result ℕ Exception
-step_of k n p = elim (module_get k n (Process.globals p) (Process.modules p) (Process.base_globals p)) [
+step_of k n p = elim (module_get k n (globals_of p) (modules_of p) (base_globals_of p)) [
   | ok v ↦ elim (module_index v) [ | some j ↦ Ok j | none ↦ Err (not_module n) ]
   | thrown e ↦ Err (cond (eqb k 1 || eqb k 2) (refused 4102) e)
 ]
@@ -589,27 +655,7 @@ walk k (n ∷ ns) p = elim (step_of k n p) [ | Ok j ↦ walk j ns p | Err e ↦ 
 abbrev pub path_module : ℕ → List (List ℕ) → Process → Result ℕ Exception
 path_module zero [] p = Err (refused 4101)
 path_module zero (n ∷ ns) p = elim (root_of n p) [ | Ok k ↦ walk k ns p | Err e ↦ Err e ]
-path_module (suc d) ns p = walk (up d (Process.current p) (Process.modules p)) ns p
-
--- Whether a value is a type or a function, which rc1 prints by its bare name once Main sees it by that name
--- (`show_type_name`, `typeof(f)`), where Verne prints its module's name.
-abbrev pub names_type : Value → Bool
-names_type (typ t s) = true
-names_type (function d s) = true
-names_type other = false
-
--- Whether a module's export `e`, its bindings being `gs`, would print otherwise once Main uses the module:
--- an exported name bound to a type or a function, or to nothing of its own.
-abbrev pub shown_export : List Global → List ℕ × Bool → Bool
-shown_export gs e = cond e.1 (elim (find e.0 gs) [ | some k ↦ elim (held k) [ | some v ↦ names_type v | none ↦ false ] | none ↦ true ]) false
-
-abbrev pub shown_any : List Global → List (List ℕ × Bool) → Bool
-shown_any gs [] = false
-shown_any gs (e ∷ es) = cond (shown_export gs e) true (shown_any gs es)
-
--- Whether module `k`'s exports would print otherwise once Main uses it (`shown_export`).
-abbrev pub main_shows : ℕ → List UserModule → Bool
-main_shows k us = elim (user_at k us) [ | some m ↦ shown_any (UserModule.globals m) (Space.publics (UserModule.space m)) | none ↦ false ]
+path_module (suc d) ns p = walk (up d (Process.current p) (modules_of p)) ns p
 
 -- A path's last name, the name `using` binds its module to.
 abbrev pub last_name : List (List ℕ) → Option (List ℕ)
@@ -636,15 +682,13 @@ bind_used k (some n) p = cond (ltb k 3) (none, p) (elim (pr.cur_find n p) [
 
 -- `using` of module `k`, reached by the path names `ns`, in the current module: its name bound
 -- (`bind_used`), then the module used (`Process.add_using`). Refused: Main used by a user module, whose
--- exports aren't read for it yet; and a module Main uses whose exports would print by their bare names
--- (`main_shows`), until printing asks what Main sees.
+-- exports aren't read for it yet. What Main then sees by name prints bare (`Seen.main_pairs`, #2844).
 abbrev pub use_module : ℕ → List (List ℕ) → Process → Option Exception × Process
 use_module k ns p = cond (eqb k 0 && not (eqb (Process.current p) 0)) (some (refused 4103), p)
-  (cond (eqb (Process.current p) 0 && main_shows k (Process.modules p)) (some (refused 4104), p)
-    (elim (bind_used k (last_name ns) p).0 [
-      | some e ↦ (some e, p)
-      | none ↦ (none, pr.add_using k (bind_used k (last_name ns) p).1)
-    ]))
+  (elim (bind_used k (last_name ns) p).0 [
+    | some e ↦ (some e, p)
+    | none ↦ (none, pr.add_using k (bind_used k (last_name ns) p).1)
+  ])
 
 -- `using` of paths `qs` in turn (JuliaLowering's `eval_using`, one path at a time), stopping at the first
 -- error, with the modules before it used.
@@ -654,3 +698,128 @@ use_paths (q ∷ qs) p = elim (path_module q.0 q.1 p) [
   | Ok k ↦ elim (use_module k q.1 p).0 [ | some e ↦ (some e, (use_module k q.1 p).1) | none ↦ use_paths qs (use_module k q.1 p).1 ]
   | Err e ↦ (some e, p)
 ]
+
+-- ---- `import` and `using M: x` run (#2354, layer 3)
+
+-- The module and name an import's binding reads, if it is one.
+abbrev pub import_target : BindingKind → Option (ℕ × List ℕ)
+import_target (imported j m x) = some (j, m)
+import_target other = none
+
+-- Whether a binding is `import`'s, whose function may be extended.
+abbrev pub import_flag : BindingKind → Bool
+import_flag (imported j m x) = x
+import_flag other = false
+
+-- Where an import of `m` from module `j` reads (1.14 imports the binding the name resolves to there): Base's
+-- and Core's names are theirs; a user module's own binding, or the binding its own import reads. Refused:
+-- a name a user module binds nothing for (rc1 resolves it through that module's usings, or warns that it was
+-- undeclared at import time), and an import from Main.
+abbrev pub import_source : ℕ → List ℕ → List UserModule → Result (ℕ × List ℕ) Exception
+import_source j m us = cond (eqb j 1 || eqb j 2) (Ok (j, m)) (elim (user_at j us) [
+  | some u ↦ elim (find m (UserModule.globals u)) [
+      | some k ↦ elim (import_target k) [ | some t ↦ Ok t | none ↦ Ok (j, m) ]
+      | none ↦ Err (refused 4110)
+    ]
+  | none ↦ Err (refused 4109)
+])
+
+-- The binding an import of `m` from module `j` as `a` makes in the current module, `x` whether it is
+-- `import`'s: a new one where `a` is unbound; where `a` is the same import already, `import`'s if either is.
+-- Any other binding of `a` is refused (rc1 warns that the import conflicts with an existing identifier, and
+-- ignores it).
+abbrev pub bind_import : Bool → ℕ → List ℕ → List ℕ → Process → Option Exception × Process
+bind_import x j m a p = elim (pr.cur_find a p) [
+  | none ↦ (none, pr.cur_set_kind a (imported j m x) p)
+  | some k ↦ elim (import_target k) [
+      | some t ↦ cond (eqb t.0 j && same t.1 m) (none, pr.cur_set_kind a (imported j m (x || import_flag k)) p) (some (refused 4111), p)
+      | none ↦ (some (refused 4111), p)
+    ]
+]
+
+-- An import of `m` from module `j` as `a` (`import_source`, then `bind_import`).
+abbrev pub import_from : Bool → ℕ → List ℕ → List ℕ → Process → Option Exception × Process
+import_from x j m a p = elim (import_source j m (modules_of p)) [
+  | Ok t ↦ bind_import x t.0 t.1 a p
+  | Err e ↦ (some e, p)
+]
+
+-- Whether the current module sees module `k` as `a` already (Main's `Base`).
+abbrev pub sees_module : ℕ → List ℕ → Process → Bool
+sees_module k a p = elim (module_get (Process.current p) a (globals_of p) (modules_of p) (base_globals_of p)) [
+  | ok v ↦ value_is_module k v
+  | thrown e ↦ false
+]
+
+-- `import A as a` of a top module `A` (`root_of`): nothing where the current module sees it as `a` already
+-- (`import Base` in Main); else `a` bound to it as a constant where `a` is unbound. Another binding of `a`
+-- is refused, as `bind_import`'s.
+abbrev pub import_root : List ℕ → List ℕ → Process → Option Exception × Process
+import_root n a p = elim (root_of n p) [
+  | Ok k ↦ elim (named_module n) [
+      | some v ↦ cond (sees_module k a p) (none, p) (elim (pr.cur_find a p) [
+          | none ↦ (none, pr.cur_define_const a v p)
+          | some b ↦ (some (refused 4111), p)
+        ])
+      | none ↦ (some (refused 4101), p)
+    ]
+  | Err e ↦ (some e, p)
+]
+
+-- One path an `import` statement brings in (`import A.b as c`): `d` dots and the names `ns` of the module
+-- it is read from, its name `m` there, and the name `a` it is bound to (`m` but for `as`). With no dots and
+-- no names, `m` is a top module itself (`import Base`, `import Base as B`).
+abbrev pub import_one : ℕ × List (List ℕ) × List ℕ × List ℕ → Process → Option Exception × Process
+import_one i p = cond (eqb i.0 0 && eqb (length i.1) 0) (import_root i.2 i.3 p)
+  (elim (path_module i.0 i.1 p) [ | Ok j ↦ import_from true j i.2 i.3 p | Err e ↦ (some e, p) ])
+
+-- An `import` statement's paths in turn (`import A.b as c, D`), stopping at the first error, with the names
+-- before it bound.
+abbrev pub import_paths : List (ℕ × List (List ℕ) × List ℕ × List ℕ) → Process → Option Exception × Process
+import_paths [] p = (none, p)
+import_paths (i ∷ is) p = elim (import_one i p).0 [
+  | some e ↦ (some e, (import_one i p).1)
+  | none ↦ import_paths is (import_one i p).1
+]
+
+-- The names `ms` imported from module `j` in turn, each its name there and the name it is bound to,
+-- stopping at the first error.
+abbrev pub import_each : Bool → ℕ → List (List ℕ × List ℕ) → Process → Option Exception × Process
+import_each x j [] p = (none, p)
+import_each x j (m ∷ ms) p = elim (import_from x j m.0 m.1 p).0 [
+  | some e ↦ (some e, (import_from x j m.0 m.1 p).1)
+  | none ↦ import_each x j ms (import_from x j m.0 m.1 p).1
+]
+
+-- `import P: …` (`x`) or `using P: …` (JuliaLowering's `eval_import` with a module): the module of `d` dots
+-- and the names `ns` found once, then its names `ms` imported (`import_each`).
+abbrev pub import_names : Bool → ℕ → List (List ℕ) → List (List ℕ × List ℕ) → Process → Option Exception × Process
+import_names x d ns ms p = elim (path_module d ns p) [ | Ok j ↦ import_each x j ms p | Err e ↦ (some e, p) ]
+
+-- ---- Methods of an imported function (#2354, layer 3)
+
+-- Whether a value is a function.
+abbrev pub is_function : Value → Bool
+is_function (function d s) = true
+is_function other = false
+
+-- The function a read gives, by its declaration, if it gives one.
+abbrev pub fn_of : Outcome → Option ℕ
+fn_of (ok (function d s)) = some d
+fn_of other = none
+
+-- rc1's error for a method of a function `using` brought in from Base as `m`, defined in the module printed
+-- as `cur`.
+abbrev pub must_import : List ℕ → List ℕ → Exception
+must_import cur m = error_exception ((((bytes "invalid method definition in " ++ cur) ++ bytes ": function Base.") ++ m)
+  ++ bytes " must be explicitly imported to be extended")
+
+-- Why `f(x) = …` can't add a method to the function an explicit import of its name gives (1.14 adds it for
+-- `import`'s), if it can't: `using M: f`'s is rc1's error for Base's, and refused for another's; an import
+-- of another value, or of one Verne holds no value for, is refused. The current module prints as `cur`.
+abbrev pub extend_error : BindingKind → List ℕ → List UserModule → List Global → Option Exception
+extend_error (imported j m x) cur us bg = elim (import_read j m us bg) [
+  | ok v ↦ cond (is_function v) (cond x none (some (cond (eqb j 1) (must_import cur m) (refused 4116)))) (some (refused 4116))
+  | thrown e ↦ some e
+]
+extend_error other cur us bg = some (refused 4118)

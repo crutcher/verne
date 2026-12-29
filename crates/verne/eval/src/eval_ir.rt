@@ -3,7 +3,7 @@
 //! effects are #347's monad over a machine (the frame and the process).
 
 use base::print;
-use base::values::{Exception, Outcome, TyRef, Value, VarScope};
+use base::values::{Exception, ExceptionKind, Outcome, TyRef, Value, VarScope};
 use core::marker::Model;
 use show::{Show, Text};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
@@ -43,6 +43,19 @@ ghost { use Rattle.eval.specs.Define as dd };
 ghost { use Rattle.eval.specs.Ambiguity as ams };
 ghost { from Rattle.types.specs.Sets use WellFormed };
 
+/// An open handler (`spec.Handler`, RFC 02): the statement its catch block starts at, and the world at its
+/// `enter`.
+#[derive(Clone, Drop)]
+pub struct Handler {
+    pub target: usize,
+    pub world: u64,
+}
+
+impl Model for Handler {
+    ghost Value = { spec.Handler };
+    ghost Handler = { λ target world. record { target = target; world = world } };
+}
+
 /// A frame (`spec.Frame`): each slot's value, and each statement's once it has run.
 #[derive(Drop)]
 pub struct Frame {
@@ -50,11 +63,15 @@ pub struct Frame {
     pub values: Vec<Option<Value>>,
     /// The static parameters' values the frame's call pinned (#1236, layer 4b), outermost first.
     pub statics: Vec<Value>,
+    /// The handlers open in the frame, the innermost last (RFC 02).
+    pub handlers: Vec<Handler>,
+    /// The exceptions the frame's catch blocks are handling, the newest last (#1637).
+    pub excs: Vec<Exception>,
 }
 
 impl Model for Frame {
     ghost Value = { spec.Frame };
-    ghost Frame = { λ slots values statics. record { slots = slots; values = values; statics = statics } };
+    ghost Frame = { λ slots values statics handlers excs. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs } };
 }
 
 /// The frame and the process (`spec.Machine`).
@@ -97,6 +114,53 @@ impl Model for Stepped {
     ghost Value = { mo.Step spec.Control };
     ghost Done = { st.done };
     ghost Fail = { st.stop };
+}
+
+/// A catch's step (`mo.Step` of a statement): where the catch block starts, or the exception that leaves the
+/// activation.
+#[derive(Drop)]
+pub enum Caught {
+    Done(usize),
+    Fail(Exception),
+}
+
+impl Model for Caught {
+    ghost Value = { mo.Step ℕ };
+    ghost Done = { st.done };
+    ghost Fail = { st.stop };
+}
+
+/// Whether a program may catch `y` (`spec.catchable`): by its kind, never a refusal, running out of fuel or
+/// the call-depth limit (#2240).
+pub fn catchable(y: &Exception) -> bool
+    ensures { result ≡ spec.catchable y.now }
+{
+    match y.kind() {
+        ExceptionKind::Unsupported => false,
+        ExceptionKind::Exhausted => false,
+        ExceptionKind::StackOverflowError => false,
+        _ => true,
+    }
+}
+
+/// What the running activation does with `y` (`spec.catch_in`, RFC 02): goes on at its innermost handler's
+/// catch block, that handler closed, `y` the newest exception being handled and the world the handler's; or
+/// leaves the activation with `y`, the machine as it was. Both evaluators ask it, and nothing else does.
+pub fn catch_in(y: Exception, m: &mut Machine) -> Caught
+    ensures { result ≡ (spec.catch_in y m.old).0 }
+    ensures { m.new ≡ (spec.catch_in y m.old).1 }
+{
+    if !catchable(&y) {
+        return Caught::Fail(y);
+    }
+    match m.frame.handlers.pop() {
+        None => Caught::Fail(y),
+        Some(h) => {
+            m.world = h.world;
+            m.frame.excs.push(y);
+            Caught::Done(h.target)
+        }
+    }
 }
 
 /// A value's step (`mo.Step` of a `Value`).
@@ -179,7 +243,11 @@ pub fn entry(ci: &CodeInfo, p: Process) -> Machine
     ensures { result ≡ spec.entry ci.now p }
 {
     let w = p.defs.world;
-    Machine { frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()), statics: Vec::new() }, process: p, world: w }
+    Machine {
+        frame: Frame { slots: undefined(ci.slotnames.len()), values: undefined(ci.code.len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() },
+        process: p,
+        world: w,
+    }
 }
 
 /// A list's element `i`, none past its end (`get_or l i none`).
@@ -308,38 +376,8 @@ fn is_kwcall(f: &Operand) -> bool
     }
 }
 
-/// What `Core.kwcall` throws on its callee's value (`e.kw_error`, #700): a builtin's `MethodError`,
-/// named as Julia names it; a value that isn't callable, what its call without keywords throws (#1847);
-/// not a function's, a type's or an instance's yet, nor an intrinsic's value (#1607), nor a builtin's
-/// whose Base function takes keywords (`kw_op`, #2559: `string(3, base = 2)`).
-pub fn kw_error(v: &Value) -> Exception
-    ensures { result ≡ e.kw_error v.now }
-{
-    let k = builtins::value_op(v);
-    if builtins::is_intrinsic_op(k) {
-        return Exception::Unsupported;
-    }
-    if builtins::kw_op(k) {
-        return Exception::Refused(1502);
-    }
-    match builtins::builtin_of(v) {
-        Some(n) => Exception::MethodError(n, Vec::new()),
-        None => base::values::not_callable(v, Vec::new()),
-    }
-}
-
-/// With the callee's read (`e.kw_read_error`): its exception, or the call's.
-pub fn kw_read_error(o: &Outcome) -> Exception
-    ensures { result ≡ e.kw_read_error o.now }
-{
-    match o {
-        Outcome::Ok(v) => kw_error(v),
-        Outcome::Thrown(y) => y.clone(),
-    }
-}
-
-/// `Core.kwcall(nt, f, args...)`: the tuple, the callee, the arguments, then the error
-/// (`spec.kwcall_m`); it changes nothing.
+/// `Core.kwcall(nt, f, args...)`: the NamedTuple, the callee, the arguments, then the call on the
+/// process's declarations (`spec.kwcall_m`, `keywords::kw_call`, #2046); it changes nothing.
 fn kwcall(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Valued
     ensures { result ≡ (spec.kwcall_m ci.now xs.now m.now).0 }
     ensures { m.now ≡ (spec.kwcall_m ci.now xs.now m.now).1 }
@@ -347,16 +385,20 @@ fn kwcall(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Valued
     if xs.len() < 2 {
         return Valued::Fail(Exception::Unsupported);
     }
-    if let Outcome::Thrown(e) = read(ci, &xs[0], m) {
-        return Valued::Fail(e);
-    }
+    let t = match read(ci, &xs[0], m) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(e) => return Valued::Fail(e),
+    };
     let fv = match read(ci, &xs[1], m) {
         Outcome::Ok(v) => v,
         Outcome::Thrown(e) => return Valued::Fail(e),
     };
     let (_, args) = xs.split_at(2);
     match reads(ci, args, m) {
-        Values::Done(_) => Valued::Fail(kw_error(&fv)),
+        Values::Done(vs) => match crate::keywords::kw_call(&m.process.defs.decls, &fv, &t, &vs) {
+            Outcome::Ok(v) => Valued::Done(v),
+            Outcome::Thrown(e) => Valued::Fail(e),
+        },
         Values::Fail(e) => Valued::Fail(e),
     }
 }
@@ -398,6 +440,7 @@ fn empty_process() -> Process {
             names: Vec::new(),
             wrappers: Vec::new(),
             base_world: 0,
+            base_decls: 0,
         },
         bodies: None,
         heap: Vec::new(),
@@ -824,7 +867,9 @@ fn inst_error(store: &[Node], ds: &[Decl], table: &[dispatch::Entry], bodies: &[
         }
         let name = crate::reflect::demangle(&ds[di].name);
         if same(&name, &ds[di].name) {
-            return Exception::Unsupported;
+            // A `Function` subtype's instance that isn't a closure, such as a module's `include` (#2355):
+            // refused by its kind (R5 for `include`, R3 otherwise).
+            return base::values::not_callable(fv, vs.to_vec());
         }
         return Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, name, 0)));
     }
@@ -963,7 +1008,24 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
         }
         1 => Stepped::Done(Control::Next),
         2 => Stepped::Fail(define::cannot_define(f)),
-        _ => Stepped::Fail(Exception::Unsupported),
+        _ => declare_imported(f, &m.process),
+    }
+}
+
+/// `declare_function f` where `f` is an explicit import (`spec.declare_imported`, #2354): nothing where its
+/// function may take the program's methods (`modules::extend_error`).
+fn declare_imported(f: &[u8], p: &Process) -> Stepped
+    ensures { result ≡ (spec.declare_imported f.now p.now).0 }
+{
+    match crate::process::cur_find(p, f) {
+        Some(k) => {
+            let cur = crate::process::module_shown(p, p.current);
+            match crate::modules::extend_error(&k, &cur, &p.modules, &p.base_globals) {
+                Some(e) => Stepped::Fail(e),
+                None => Stepped::Done(Control::Next),
+            }
+        }
+        None => Stepped::Fail(Exception::Refused(1571)),
     }
 }
 
@@ -1004,7 +1066,7 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     }
     let k = crate::process::cur_find(&m.process, f);
     let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
-        return Stepped::Fail(Exception::Unsupported)
+        return define_import(ci, f, ts, b, va, m)
     };
     let vs = match reads(ci, ts, m) {
         Values::Done(vs) => vs,
@@ -1031,6 +1093,42 @@ fn define_vals(c: Node, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> St
     } else {
         Stepped::Fail(Exception::Unsupported)
     }
+}
+
+/// A method of the function an explicit import of `f` gives (`spec.define_import`, #2354): as `Base.f(x) = …`
+/// defines it (`define_fn`), refused (R1570, #2082) where that refuses.
+fn define_import(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_import ci.now f.now ts.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_import ci.now f.now ts.now b va m.old).1 }
+{
+    let Some(k) = crate::process::cur_find(&m.process, f) else {
+        return Stepped::Fail(Exception::Refused(1571))
+    };
+    let o = crate::modules::imp_value(&k, &m.process.modules, &m.process.base_globals);
+    let Some(dl) = crate::modules::fn_of(&o) else {
+        return Stepped::Fail(Exception::Refused(1572))
+    };
+    let vs = match reads(ci, ts, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return Stepped::Fail(e),
+    };
+    define_fn(Exception::Refused(1570), dl, &vs, b, va, m)
+}
+
+/// A method of the function whose type is `Nominal(dl)` on the argument types `vs` (`spec.define_fn`, #2064):
+/// a builtin's function, once Base is sealed, takes one only where `opens` names it and the first argument
+/// is the program's own type; else it stops with `e`.
+fn define_fn(e: Exception, dl: u32, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_fn e dl vs.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_fn e dl vs.now b va m.old).1 }
+{
+    // Base's own source (#2065) defines any method of a builtin's function while it runs.
+    if crate::builtins::op_decl(dl) & crate::process::sealed(&m.process.defs) {
+        if !(opens_decl(dl) & owned_arg(&m.process.defs.store, &m.process.defs.decls, vs)) {
+            return Stepped::Fail(e);
+        }
+    }
+    define_vals(Node::Nominal(dl), vs, b, va, m)
 }
 
 /// `define_method f ts vs b` with static parameters, the `TypeVar`s `vs` (`spec.define_where`, #1236,
@@ -1170,13 +1268,8 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     let c = match &m.process.defs.store[h] {
         // A method on a builtin's function (#2064): one `opens` names, on the program's own type first.
         Node::Nominal(dl) => {
-            // Base's own source (#2065) defines any method of a builtin's function while it runs.
-            if crate::builtins::op_decl(*dl) & crate::process::sealed(&m.process.defs) {
-                if !(opens_decl(*dl) & owned_arg(&m.process.defs.store, &m.process.defs.decls, rest)) {
-                    return Stepped::Fail(Exception::Unsupported);
-                }
-            }
-            Node::Nominal(*dl)
+            let d = *dl;
+            return define_fn(Exception::Unsupported, d, rest, b, va, m);
         }
         Node::TypeOf(t) => {
             let k = Some(BindingKind::Constant(Value::Type(TyRef::TyA(*t), Box::new(Vec::new()))));
@@ -1259,9 +1352,6 @@ fn declare_const_v(x: &[u8], v: Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_const_v x.now v m.old).0 }
     ensures { m.new ≡ (spec.declare_const_v x.now v m.old).1 }
 {
-    if (m.process.current == 0) & define::aliases_home(&m.process.defs.store, &m.process.defs.decls, x, &v) {
-        return Stepped::Fail(Exception::Refused(1509));
-    }
     let k = crate::process::cur_find(&m.process, x);
     if constable(&k) {
         crate::process::cur_define_const(&mut m.process, x, v);
@@ -1763,7 +1853,7 @@ fn entry_frame(body: &CodeInfo, fv: &Value, vs: &[Value]) -> Frame
     while slots.len() < body.slotnames.len() {
         slots.push(None);
     }
-    Frame { slots, values: undefined(body.code.len()), statics: Vec::new() }
+    Frame { slots, values: undefined(body.code.len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() }
 }
 
 /// Types `hs` as values (`map (rf.type_at st ds) hs`).
@@ -2154,6 +2244,7 @@ fn once(v: &Value) -> bool
         Value::Int128(_, _) => true,
         Value::UInt128(_, _) => true,
         Value::BigInt(_) => true,
+        Value::BigFloat(_) => true,
         _ => false,
     }
 }

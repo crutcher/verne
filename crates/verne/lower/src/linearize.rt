@@ -62,12 +62,12 @@ impl Model for Build {
     };
 }
 
-/// The bindings' slots, each enclosing loop's labels, the innermost first, and the innermost `for`'s
-/// element (`lw.Ctx`).
+/// The bindings' slots, each enclosing loop's labels and result slot, the innermost first, and the
+/// innermost `for`'s element (`lw.Ctx`).
 #[derive(Drop)]
 pub struct Ctx {
     pub slots: usize,
-    pub loops: Vec<(usize, usize)>,
+    pub loops: Vec<(usize, usize, usize)>,
     pub elem: LOperand,
     /// Inside an index of `x[i, ...]` (#417): `x`'s value, the index's position from 1, and how many.
     pub target: Option<LOperand>,
@@ -178,6 +178,15 @@ fn merge_slot(c: &Ctx, b: &mut Build) -> usize
     s
 }
 
+/// The frame holds slot `s` (`lw.hold_slot`): `extra` at least `s`'s place past the bindings' slots. A
+/// `break`'s loop slot is already counted, so for it this changes nothing (#962).
+fn hold_slot(c: &Ctx, s: usize, b: &mut Build)
+    ensures { b.new ≡ lw.hold_slot c.now s b.old }
+{
+    let need = s.saturating_sub(c.slots);
+    b.extra = if b.extra < need { need } else { b.extra };
+}
+
 /// What isn't lowered (`lw.unsupported`).
 fn unsupported(b: &mut Build) -> LOperand
     ensures { result ≡ (lw.unsupported b.old).0 }
@@ -271,26 +280,31 @@ fn seq_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     }
 }
 
-/// An argument as a keyword's value (`true`), or itself, put back together (`lw.kw_of`).
-fn kw_split(e: Res) -> (bool, Res)
-    ensures some { (v : _) → lw.kw_of (lw.rspine e) ≡ some v → result ≡ (true, v) }
-    ensures none { lw.kw_of (lw.rspine e) ≡ none → result ≡ (false, e) }
+/// An argument as a keyword's value (`true`), or itself, put back together (`lw.kw_of`); and the
+/// keyword's name (`lw.entry_name`, #2046).
+fn kw_split(e: Res) -> ((bool, Res), Vec<u8>)
+    ensures some { (v : _) → lw.kw_of (lw.rspine e) ≡ some v → result.0 ≡ (true, v) }
+    ensures none { lw.kw_of (lw.rspine e) ≡ none → result.0 ≡ (false, e) }
+    ensures name { result.1 ≡ lw.entry_name e }
 {
     let (bot, rev) = rspine_go(e, Vec::new());
     match bot {
         Res::Kw => {
             if rev.len() == 2 {
                 let mut two = rev;
-                let _k = two.pop();
+                let k = match two.pop() {
+                    Some(Res::Quoted(x)) => x,
+                    _ => Vec::new(),
+                };
                 match two.pop() {
-                    Some(v) => (true, v),
-                    None => (false, Res::Bad),
+                    Some(v) => ((true, v), k),
+                    None => ((false, Res::Bad), Vec::new()),
                 }
             } else {
-                (false, refold(Res::Kw, rev))
+                ((false, refold(Res::Kw, rev)), Vec::new())
             }
         }
-        other => (false, refold(other, rev)),
+        other => ((false, refold(other, rev)), Vec::new()),
     }
 }
 
@@ -304,20 +318,35 @@ fn is_block(r: &Res) -> bool
     }
 }
 
-/// A `parameters` entry's value (`lw.entry_val`).
-fn entry_val(e: Res) -> Res
-    ensures { result ≡ lw.entry_val e }
+/// A `parameters` entry's value (`lw.entry_val`) and name (`lw.entry_name`).
+fn entry_val(e: Res) -> (Res, Vec<u8>)
+    ensures { result.0 ≡ lw.entry_val e }
+    ensures name { result.1 ≡ lw.entry_name e }
 {
-    let (_, x) = kw_split(e);
-    x
+    let ((_, x), k) = kw_split(e);
+    (x, k)
 }
 
-/// Each entry's value, appended in the entries' order.
-fn push_entries(es: Vec<Res>, ps: &mut Vec<Res>)
+/// Each entry's value and name, appended in the entries' order.
+fn push_entries(es: Vec<Res>, ps: &mut Vec<Res>, ns: &mut Vec<Vec<u8>>)
     ensures { ps.new ≡ ps.old ++ map lw.entry_val es }
+    ensures names { ns.new ≡ ns.old ++ map lw.entry_name es }
 {
     for e in es {
-        ps.push(entry_val(e));
+        let (v, k) = entry_val(e);
+        ps.push(v);
+        ns.push(k);
+    }
+}
+
+/// Names given the latest first, appended in order.
+fn push_names(rev: Vec<Vec<u8>>, out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ reverse rev }
+{
+    let mut rest = rev;
+    if let Some(x) = rest.pop() {
+        out.push(x);
+        push_names(rest, out);
     }
 }
 
@@ -349,33 +378,43 @@ impl Model for Arg {
     ghost Later = { lw.arg_later };
 }
 
-/// One argument sorted (`lw.sort_arg`).
-fn sort_arg(a: Res) -> CallArg
+/// One argument sorted (`lw.sort_arg`), its keyword names appended: an inline keyword's to `ik`, a
+/// block's entries' to `bk` (#2046).
+fn sort_arg(a: Res, ik: &mut Vec<Vec<u8>>, bk: &mut Vec<Vec<u8>>) -> CallArg
     ensures { result ≡ lw.sort_arg a }
+    ensures inline { ik.new ≡ ik.old ++ lw.arg_ikeys a }
+    ensures block { bk.new ≡ bk.old ++ lw.arg_bkeys a }
 {
-    let (is_kw, x) = kw_split(a);
+    let ((is_kw, x), k) = kw_split(a);
     if is_kw {
+        ik.push(k);
         return CallArg::Kw(x);
     }
     let (bot, prev) = rspine_go(x, Vec::new());
     if is_block(&bot) {
-        // The entries' values, the latest first, as the spine gives them.
+        // The entries' values and names, the latest first, as the spine gives them.
         let mut es: Vec<Res> = Vec::new();
-        push_entries(prev, &mut es);
+        let mut nr: Vec<Vec<u8>> = Vec::new();
+        push_entries(prev, &mut es, &mut nr);
+        push_names(nr, bk);
         CallArg::Blk(es)
     } else {
         CallArg::Pos(refold(bot, prev))
     }
 }
 
-/// A call's arguments, the latest first, sorted, the latest first (`lw.classify`).
-pub(crate) fn classify(rev: Vec<Res>, out: &mut Vec<CallArg>)
+/// A call's arguments, the latest first, sorted, the latest first (`lw.classify`); their keyword names
+/// appended in order, the inline keywords' to `ik`, the blocks' to `bk` (`lw.ikeys`, `lw.bkeys`).
+pub(crate) fn classify(rev: Vec<Res>, out: &mut Vec<CallArg>, ik: &mut Vec<Vec<u8>>, bk: &mut Vec<Vec<u8>>)
     ensures { out.new ≡ out.old ++ reverse (lw.classify (reverse rev)) }
+    ensures inline { ik.new ≡ ik.old ++ lw.ikeys (reverse rev) }
+    ensures block { bk.new ≡ bk.old ++ lw.bkeys (reverse rev) }
 {
     let mut rest = rev;
     if let Some(a) = rest.pop() {
-        classify(rest, out);
-        let item = sort_arg(a);
+        // The earliest argument's names first; its item after the later ones', the latest first.
+        let item = sort_arg(a, ik, bk);
+        classify(rest, out, ik, bk);
         out.push(item);
     }
 }
@@ -483,20 +522,52 @@ fn arg_ops(n: u64, c: &Ctx, rev: Vec<Arg>, b: &mut Build, out: &mut Vec<LOperand
     }
 }
 
-/// A call with keyword values (`lw.kw_node`): the first pass, their tuple, then `Core.kwcall`.
-fn kw_node(n: u64, c: &Ctx, f: LOperand, items: Vec<CallArg>, b: &mut Build) -> LOperand
-    ensures { result ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) b.old).0 }
-    ensures { b.new ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) b.old).1 }
+/// The keywords' names as symbols' literals, appended (`lw.sym_ops`).
+fn sym_ops(ns: Vec<Vec<u8>>, out: &mut Vec<LOperand>)
+    ensures { out.new ≡ out.old ++ lw.sym_ops ns }
+{
+    for x in ns {
+        out.push(LOperand::Literal(Value::Symbol(Box::new(x))));
+    }
+}
+
+/// The keywords' `NamedTuple` type (`lw.kw_type`, #2046): `Core.tuple(:a, …)`, then
+/// `Core.apply_type(Core.NamedTuple, %t)`.
+fn kw_type(ns: Vec<Vec<u8>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.kw_type ns b.old).0 }
+    ensures { b.new ≡ (lw.kw_type ns b.old).1 }
+{
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(LOperand::Global(Module::Core, b"tuple".to_vec()));
+    sym_ops(ns, &mut xs);
+    let t = emit(LStmt::Call(xs), b);
+    let mut ys: Vec<LOperand> = Vec::new();
+    ys.push(LOperand::Global(Module::Core, b"apply_type".to_vec()));
+    ys.push(LOperand::Global(Module::Core, b"NamedTuple".to_vec()));
+    ys.push(t);
+    emit(LStmt::Call(ys), b)
+}
+
+/// A call with keyword values (`lw.kw_node`), named `ns`: the first pass, the `NamedTuple` type, the
+/// values' tuple, the type called on it, then `Core.kwcall`.
+fn kw_node(n: u64, c: &Ctx, f: LOperand, items: Vec<CallArg>, ns: Vec<Vec<u8>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) ns b.old).0 }
+    ensures { b.new ≡ (lw.kw_node (lw.cmp n) c.now f (reverse items) ns b.old).1 }
 {
     let mut kws: Vec<Arg> = Vec::new();
     let mut poss: Vec<Arg> = Vec::new();
     let mut blks: Vec<Res> = Vec::new();
     prep(n, c, items, b, &mut kws, &mut poss, &mut blks);
+    let ty = kw_type(ns, b);
     let mut tx: Vec<LOperand> = Vec::new();
     tx.push(LOperand::Global(Module::Core, b"tuple".to_vec()));
     arg_ops(n, c, kws, b, &mut tx);
     values(n, c, blks, b, &mut tx);
-    let nt = emit(LStmt::Call(tx), b);
+    let vt = emit(LStmt::Call(tx), b);
+    let mut cx: Vec<LOperand> = Vec::new();
+    cx.push(ty);
+    cx.push(vt);
+    let nt = emit(LStmt::Call(cx), b);
     let mut ps: Vec<LOperand> = Vec::new();
     arg_ops(n, c, poss, b, &mut ps);
     // The callee read into a statement of its own, last, as 1.14's `%9 = Main.f` (#700).
@@ -516,9 +587,12 @@ fn call_read(n: u64, c: &Ctx, f: LOperand, rest: Vec<Res>, b: &mut Build) -> LOp
     ensures { b.new ≡ (lw.call_read (lw.cmp n) c.now f (reverse rest) b.old).1 }
 {
     let mut items: Vec<CallArg> = Vec::new();
-    classify(rest, &mut items);
+    let mut ik: Vec<Vec<u8>> = Vec::new();
+    let mut bk: Vec<Vec<u8>> = Vec::new();
+    classify(rest, &mut items, &mut ik, &mut bk);
     if any_kw(&items) {
-        kw_node(n, c, f, items, b)
+        ik.append(&mut bk);
+        kw_node(n, c, f, items, ik, b)
     } else {
         let mut ps: Vec<Res> = Vec::new();
         pos_of(items, &mut ps);
@@ -865,6 +939,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     let top = new_label(b);
     let cont = new_label(b);
     let ex = new_label(b);
+    let r = merge_slot(c, b);
     place(top, b);
     let nx = emit(LStmt::Atom(LOperand::Slot(m)), b);
     let mut test: Vec<LOperand> = Vec::new();
@@ -874,18 +949,19 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     let mut neg: Vec<LOperand> = Vec::new();
     neg.push(done);
     let going = call_of(LOperand::Global(Module::Base, b"!".to_vec()), neg, b);
+    set_to(r, LOperand::Literal(Value::Nothing), b);
     emit_(LStmt::GotoIfNot(going, ex), b);
     let e = field_op(&nx, 1, b);
     let st = field_op(&nx, 2, b);
-    let brk = if later {
+    let (brk, res) = if later {
         match c.loops.first() {
-            Some(l) => l.1,
-            None => ex,
+            Some(l) => (l.1, l.2),
+            None => (ex, r),
         }
     } else {
-        ex
+        (ex, r)
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len() };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk, res), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len() };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -894,8 +970,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     let s1 = call_of(LOperand::Global(Module::Base, b"iterate".to_vec()), next, b);
     set_to(m, s1, b);
     emit_(LStmt::Goto(top), b);
-    place(ex, b);
-    LOperand::Literal(Value::Nothing)
+    meet(r, ex, b)
 }
 
 /// A pattern's leaf as an assignment's target (`lw.target_of`).
@@ -1173,10 +1248,10 @@ fn if_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
 }
 
 /// The loops' labels, copied.
-fn copy_loops(loops: &[(usize, usize)]) -> Vec<(usize, usize)>
+fn copy_loops(loops: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)>
     ensures { result ≡ loops.now }
 {
-    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
     for &x in loops {
         out.push(x);
     }
@@ -1299,10 +1374,10 @@ fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
 }
 
 /// A loop's labels before the enclosing ones.
-fn inside(l: (usize, usize), loops: &[(usize, usize)]) -> Vec<(usize, usize)>
+fn inside(l: (usize, usize, usize), loops: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize)>
     ensures { result ≡ l ∷ loops.now }
 {
-    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
     out.push(l);
     for &x in loops {
         out.push(x);
@@ -1323,11 +1398,12 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     }
     let top = new_label(b);
     let ex = new_label(b);
+    let r = merge_slot(c, b);
     place(top, b);
     let vk = cmp(n, c, k, b);
     let inner = Ctx {
         slots: c.slots,
-        loops: inside((top, ex), &c.loops),
+        loops: inside((top, ex, r), &c.loops),
         elem: dup(&c.elem),
         target: dup_target(&c.target),
         pos: c.pos,
@@ -1338,25 +1414,42 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         tries: copy_tries(&c.tries),
         mark: c.tries.len(),
     };
+    set_to(r, LOperand::Literal(Value::Nothing), b);
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
     emit_(LStmt::Goto(top), b);
-    place(ex, b);
-    LOperand::Literal(Value::Nothing)
+    meet(r, ex, b)
 }
 
-/// `break` and `continue` (`lw.jump_node`).
-pub fn jump_node(is_continue: bool, c: &Ctx, b: &mut Build) -> LOperand
-    ensures { result ≡ (lw.jump_node is_continue c.now b.old).0 }
-    ensures { b.new ≡ (lw.jump_node is_continue c.now b.old).1 }
+/// `break` and `continue` (`lw.jump_node`): a `break`'s value (#962), then its write and jump.
+pub fn jump_node(n: u64, is_continue: bool, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.jump_node (lw.cmp n) is_continue c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.jump_node (lw.cmp n) is_continue c.now (reverse rev) b.old).1 }
 {
     if c.loops.len() == 0 {
         return unsupported(b);
     }
-    let (t, x) = c.loops[0];
-    exit_blocks(loop_tries(c), b);
-    emit_(LStmt::Goto(if is_continue { t } else { x }), b);
+    let (t, _, _) = c.loops[0];
+    if is_continue {
+        exit_blocks(loop_tries(c), b);
+        emit_(LStmt::Goto(t), b);
+    } else {
+        let v = else_part(n, c, rev, b);
+        break_to(c, c.loops[0], v, b);
+    }
     LOperand::Literal(Value::Nothing)
+}
+
+/// A `break`'s end (`lw.break_to`): its value in the loop's result slot, then out of the `try` blocks inside
+/// the loop and the jump to its exit.
+fn break_to(c: &Ctx, l: (usize, usize, usize), v: LOperand, b: &mut Build)
+    ensures { b.new ≡ (lw.break_to c.now l (v, b.old)).1 }
+{
+    let (_, x, r) = l;
+    hold_slot(c, r, b);
+    set_to(r, v, b);
+    exit_blocks(loop_tries(c), b);
+    emit_(LStmt::Goto(x), b);
 }
 
 /// `return` (`lw.return_node`).
@@ -1379,6 +1472,77 @@ fn return_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     LOperand::Literal(Value::Nothing)
 }
 
+/// The context inside a `try` block whose handler's `enter` is `h`: its body (`false`) or its `catch`
+/// block (`true`) (`lw.in_try`, #2091).
+fn in_try(c: &Ctx, k: bool, h: &LOperand) -> Ctx
+    ensures { result ≡ lw.in_try c.now k h.now }
+{
+    let mut tries: Vec<(bool, LOperand)> = Vec::new();
+    tries.push((k, dup(h)));
+    for t in &c.tries {
+        tries.push((t.0, dup(&t.1)));
+    }
+    Ctx {
+        slots: c.slots,
+        loops: copy_loops(&c.loops),
+        elem: dup(&c.elem),
+        target: dup_target(&c.target),
+        pos: c.pos,
+        count: c.count,
+        ssa: copy_ssa(&c.ssa),
+        toplevel: c.toplevel,
+        statics: crate::reval::copy_names(&c.statics),
+        tries,
+        mark: c.mark,
+    }
+}
+
+/// After a `try`'s body, whose value is `v` (`lw.try_else`): with no `else`, `v` into `s`, then `leave h`;
+/// with one, `leave h` first, then the `else`'s value into `s`.
+fn try_else(n: u64, c: &Ctx, s: usize, h: &LOperand, rev: Vec<Res>, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.try_else (lw.cmp n) c.now s h.now (reverse rev) (v, b.old) }
+{
+    let mut rest = rev;
+    let mut hs: Vec<LOperand> = Vec::new();
+    hs.push(dup(h));
+    match rest.pop() {
+        None => {
+            set_to(s, v, b);
+            emit_(LStmt::Leave(hs), b);
+        }
+        Some(x) => {
+            emit_(LStmt::Leave(hs), b);
+            let vx = cmp(n, c, x, b);
+            set_to(s, vx, b);
+        }
+    }
+}
+
+/// `try`'s body, `catch` block and `else`, if any (`lw.try_node`, #2091), as `linear_ir.jl:571`: `enter`,
+/// the body, `leave`; the catch block, then `pop_exception`; the value in a slot where they meet.
+fn try_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.try_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.try_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(body) = rest.pop() else { return unsupported(b) };
+    let Some(ca) = rest.pop() else { return unsupported(b) };
+    let lc = new_label(b);
+    let le = new_label(b);
+    let s = merge_slot(c, b);
+    let h = emit(LStmt::Enter(lc), b);
+    let inner = in_try(c, false, &h);
+    let vb = cmp(n, &inner, body, b);
+    try_else(n, c, s, &h, rest, vb, b);
+    emit_(LStmt::Goto(le), b);
+    place(lc, b);
+    let handler = in_try(c, true, &h);
+    let vc = cmp(n, &handler, ca, b);
+    set_to(s, vc, b);
+    emit_(LStmt::PopException(h), b);
+    meet(s, le, b)
+}
+
 /// An inner node, by its head (`lw.node`).
 fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.node (lw.cmp n) c.now h (reverse rev) b.old).0 }
@@ -1399,9 +1563,9 @@ fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
     } else if same_head(h, Head::Token(TokenKind::KwWhile)) {
         while_node(n, c, rev, b)
     } else if same_head(h, Head::Token(TokenKind::KwBreak)) {
-        jump_node(false, c, b)
+        jump_node(n, false, c, rev, b)
     } else if same_head(h, Head::Token(TokenKind::KwContinue)) {
-        jump_node(true, c, b)
+        jump_node(n, true, c, rev, b)
     } else if same_head(h, Head::Token(TokenKind::KwReturn)) {
         return_node(n, c, rev, b)
     } else if same_head(h, Head::Tuple) {
@@ -1414,6 +1578,10 @@ fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
         dot_node(n, c, rev, b)
     } else if same_head(h, Head::StringLit) {
         string_node(n, c, rev, b)
+    } else if same_head(h, Head::Token(TokenKind::KwCatch)) {
+        try_node(n, c, rev, b)
+    } else if same_head(h, Head::Token(TokenKind::KwTry)) {
+        emit(LStmt::TheException, b)
     } else {
         unsupported(b)
     }

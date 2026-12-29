@@ -299,6 +299,13 @@ end
 
 is_path(s) = occursin('.', String(s)) && !Base.isoperator(s)
 
+"""
+The names a module exports, from the `export` lines of its body: what a program that loads a helper
+file's module reads through `using .Main.OffsetArrays` (`OffsetArray`), which the program's own lines
+don't define.
+"""
+module_exports(ex) = sort!(unique([String(a) for e in ex.args[3].args if e isa Expr && e.head == :export for a in e.args if a isa Symbol]))
+
 "What a statement defines at its own level: names a later statement can use."
 defines(ex) = Symbol[s for s in defines_any(ex) if s isa Symbol]
 function defines_any(ex)
@@ -619,6 +626,10 @@ function statement(n, file_names)
     end
     d["mut"] = sort!([String(x) for x in mut if x in file_names || is_path(x)])
     d["k"] == "def" && extends(ex) && (d["extends"] = true)
+    if ex isa Expr && ex.head == :module
+        exported = module_exports(ex)
+        isempty(exported) || (d["exp"] = exported)
+    end
     if d["k"] == "using"
         d["mods"] = [modname(a isa Expr && a.head == :(:) ? a.args[1] : a) for a in ex.args]
     end

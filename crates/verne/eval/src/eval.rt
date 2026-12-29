@@ -547,30 +547,6 @@ fn state_globals(st: &State) -> Vec<Global>
     gs
 }
 
-/// Whether pass `m` of a keyword call evaluates argument `a` (`e.pick`).
-fn pick(m: u64, a: &Expr) -> bool
-    ensures { result ≡ e.pick m a.now }
-{
-    let kw = is_kw(a);
-    let atom_value = match a {
-        Expr::App(p) => match &p.0 {
-            Expr::App(q) => match &q.0 {
-                Expr::Kw => is_atom(&p.1),
-                _ => is_atom(a),
-            },
-            _ => is_atom(a),
-        },
-        _ => is_atom(a),
-    };
-    if m == 0 {
-        !atom_value
-    } else if m == 1 {
-        kw & atom_value
-    } else {
-        !kw & is_atom(a)
-    }
-}
-
 /// Whether an argument is a keyword argument (`e.is_kw`).
 fn is_kw(a: &Expr) -> bool
     ensures { result ≡ e.is_kw a.now }
@@ -587,47 +563,263 @@ fn is_kw(a: &Expr) -> bool
     }
 }
 
-/// One pass of a keyword call over its arguments after the callee (`e.pass`).
-fn pass(f: u64, m: u64, x: &Expr, st: &mut State) -> Outcome
-    ensures { result ≡ (e.pass (e.eval f) m x.now st.old).0 }
-    ensures state { st.new ≡ (e.pass (e.eval f) m x.now st.old).1 }
+/// An argument after a keyword call's first pass (`e.EArg`, #2046): its value, or the atom to read where
+/// it is used.
+#[derive(Drop)]
+pub enum EArg {
+    Now(Value),
+    Later(Expr),
+}
+
+impl Model for EArg {
+    ghost Value = { e.EArg };
+    ghost Now = { e.enow };
+    ghost Later = { e.elater };
+}
+
+/// The first pass's result (`e.KP`): the keyword values' arguments, then the positional ones, or an
+/// exception.
+#[derive(Drop)]
+pub enum Prepped {
+    Args(Vec<EArg>, Vec<EArg>),
+    Threw(Exception),
+}
+
+impl Model for Prepped {
+    ghost Value = { e.KP };
+    ghost Args = { λ ks ps. bs.ok (ks, ps) };
+    ghost Threw = { bs.thrown };
+}
+
+/// A keyword argument's value, or the argument itself (`e.arg_of`).
+fn arg_of(a: &Expr) -> &Expr
+    ensures { result.now ≡ e.arg_of a.now }
 {
-    match x {
-        Expr::App(pair) => match &pair.0 {
-            Expr::App(_) => match pass(f, m, &pair.0, st) {
-                Outcome::Ok(_) => {
-                    if pick(m, &pair.1) {
-                        match argument(f, &pair.1, st) {
-                            Outcome::Ok(_) => Outcome::Ok(Value::Nothing),
-                            Outcome::Thrown(err) => Outcome::Thrown(err),
-                        }
-                    } else {
-                        Outcome::Ok(Value::Nothing)
-                    }
-                }
-                Outcome::Thrown(err) => Outcome::Thrown(err),
+    match a {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Kw => &p.1,
+                _ => a,
             },
-            _ => Outcome::Ok(Value::Nothing),
+            _ => a,
         },
-        _ => Outcome::Ok(Value::Nothing),
+        _ => a,
     }
 }
 
-/// A call with a keyword argument: the three passes, then `kw_error`'s exception (`e.kwcall`).
+/// An argument put at the end of its list (`e.add_arg`): a keyword's value in `ks`, a positional one in
+/// `ps`.
+fn add_arg(a: &Expr, x: EArg, ks: Vec<EArg>, ps: Vec<EArg>) -> Prepped
+    ensures { result ≡ bs.ok (e.add_arg a.now x (ks, ps)) }
+{
+    let mut k2 = ks;
+    let mut p2 = ps;
+    if is_kw(a) {
+        k2.push(x);
+    } else {
+        p2.push(x);
+    }
+    Prepped::Args(k2, p2)
+}
+
+/// One argument in the first pass (`e.prep_one`): an atom kept, any other evaluated now.
+fn prep_one(f: u64, a: &Expr, ks: Vec<EArg>, ps: Vec<EArg>, st: &mut State) -> Prepped
+    ensures { result ≡ (e.prep_one (e.eval f) a.now (ks, ps) st.old).0 }
+    ensures state { st.new ≡ (e.prep_one (e.eval f) a.now (ks, ps) st.old).1 }
+{
+    let v = arg_of(a);
+    if is_atom(v) {
+        return add_arg(a, EArg::Later(ast::copy_expr(v)), ks, ps);
+    }
+    match argument(f, a, st) {
+        Outcome::Ok(w) => add_arg(a, EArg::Now(w), ks, ps),
+        Outcome::Thrown(err) => Prepped::Threw(err),
+    }
+}
+
+/// The first pass over a call's arguments after the callee, in order (`e.prep_e`).
+fn prep_e(f: u64, x: &Expr, st: &mut State) -> Prepped
+    ensures { result ≡ (e.prep_e (e.eval f) x.now st.old).0 }
+    ensures state { st.new ≡ (e.prep_e (e.eval f) x.now st.old).1 }
+{
+    match x {
+        Expr::App(pair) => match &pair.0 {
+            Expr::App(_) => match prep_e(f, &pair.0, st) {
+                Prepped::Args(ks, ps) => prep_one(f, &pair.1, ks, ps, st),
+                Prepped::Threw(err) => Prepped::Threw(err),
+            },
+            _ => Prepped::Args(Vec::new(), Vec::new()),
+        },
+        _ => Prepped::Args(Vec::new(), Vec::new()),
+    }
+}
+
+/// An atom read where it is used (`e.atom_e`): what `eval` gives a literal or a name.
+fn atom_e(f: u64, a: &Expr, st: &State) -> Outcome
+    ensures { result ≡ (e.atom_e (e.eval f) a.now st.now).0 }
+    ensures { st.now ≡ (e.atom_e (e.eval f) a.now st.now).1 }
+{
+    match a {
+        Expr::Lit(l, _) => {
+            if f == 0 {
+                Outcome::Thrown(Exception::StackOverflowError)
+            } else {
+                lit_value(l)
+            }
+        }
+        Expr::Sym(n, _) => {
+            if f == 0 {
+                Outcome::Thrown(Exception::StackOverflowError)
+            } else {
+                read_var(n, st)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Refused(2516)),
+    }
+}
+
+/// A value before the others, or the exception (`e.cons_got`).
+fn cons_got(v: Value, g: Got) -> Got
+    ensures { result ≡ e.cons_got v g }
+{
+    match g {
+        Got::Values(mut vs) => {
+            vs.insert(0, v);
+            Got::Values(vs)
+        }
+        Got::Threw(err) => Got::Threw(err),
+    }
+}
+
+/// The arguments' values, in order (`e.args_e`): each kept value, each atom read now.
+fn args_e(f: u64, xs: &[EArg], st: &mut State) -> Got
+    ensures { result ≡ (e.args_e (e.eval f) xs.now st.old).0 }
+    ensures state { st.new ≡ (e.args_e (e.eval f) xs.now st.old).1 }
+{
+    match xs.split_first() {
+        None => Got::Values(Vec::new()),
+        Some((x, rest)) => match x {
+            EArg::Now(w) => cons_got(w.clone(), args_e(f, rest, st)),
+            EArg::Later(a) => match atom_e(f, a, st) {
+                Outcome::Ok(w) => cons_got(w, args_e(f, rest, st)),
+                Outcome::Thrown(err) => Got::Threw(err),
+            },
+        },
+    }
+}
+
+/// The names so far, with argument `a`'s if it is a keyword argument (`e.add_name`): a symbol's name, or
+/// none for any other.
+fn add_name(ns: Vec<Vec<u8>>, a: &Expr) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ e.add_name ns a.now }
+{
+    match a {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Kw => match &q.1 {
+                    Expr::Sym(n, _) => {
+                        let mut out = ns;
+                        out.push(n.clone());
+                        Some(out)
+                    }
+                    _ => None,
+                },
+                _ => Some(ns),
+            },
+            _ => Some(ns),
+        },
+        _ => Some(ns),
+    }
+}
+
+/// The keywords' names in source order, or none if one isn't a symbol (`e.kw_names_e`).
+fn kw_names_e(x: &Expr) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ e.kw_names_e x.now }
+{
+    match x {
+        Expr::App(pair) => match &pair.0 {
+            Expr::App(_) => match kw_names_e(&pair.0) {
+                Some(ns) => add_name(ns, &pair.1),
+                None => None,
+            },
+            _ => Some(Vec::new()),
+        },
+        _ => Some(Vec::new()),
+    }
+}
+
+/// `Core.NamedTuple`'s value (`e.nt_e`).
+fn nt_e() -> Value
+    ensures { result ≡ e.nt_e }
+{
+    match crate::eval_ir::core_value(b"NamedTuple") {
+        Some(v) => v,
+        None => Value::Nothing,
+    }
+}
+
+/// The keywords' `NamedTuple` type (`e.kw_type_e`): their names' tuple, then
+/// `Core.apply_type(Core.NamedTuple, names)` on the state's definitions.
+fn kw_type_e(ns: &[Vec<u8>], st: &mut State) -> Outcome
+    ensures { result ≡ (e.kw_type_e ns.now st.old).0 }
+    ensures state { st.new ≡ (e.kw_type_e ns.now st.old).1 }
+{
+    match named_call(b"tuple", crate::named_tuples::syms(ns), st) {
+        Outcome::Ok(t) => {
+            let mut vs: Vec<Value> = Vec::new();
+            vs.push(nt_e());
+            vs.push(t);
+            crate::reflect::apply_type_d(&vs, &mut st.defs)
+        }
+        Outcome::Thrown(err) => Outcome::Thrown(err),
+    }
+}
+
+/// After the first pass (`e.kw_rest`): the type, the keyword values and their tuple, the type called on
+/// it, the positional values, the callee's read, then `keywords::kw_call`.
+fn kw_rest(f: u64, n: &[u8], ns: &[Vec<u8>], ks: Vec<EArg>, ps: Vec<EArg>, st: &mut State) -> Outcome
+    ensures { result ≡ (e.kw_rest (e.eval f) n.now ns.now (ks, ps) st.old).0 }
+    ensures state { st.new ≡ (e.kw_rest (e.eval f) n.now ns.now (ks, ps) st.old).1 }
+{
+    let ty = match kw_type_e(ns, st) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(err) => return Outcome::Thrown(err),
+    };
+    let kv = match args_e(f, &ks, st) {
+        Got::Values(vs) => vs,
+        Got::Threw(err) => return Outcome::Thrown(err),
+    };
+    let t = match named_call(b"tuple", kv, st) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(err) => return Outcome::Thrown(err),
+    };
+    let mut one: Vec<Value> = Vec::new();
+    one.push(t);
+    let nv = match value_call(&ty, one, st) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(err) => return Outcome::Thrown(err),
+    };
+    let pv = match args_e(f, &ps, st) {
+        Got::Values(vs) => vs,
+        Got::Threw(err) => return Outcome::Thrown(err),
+    };
+    match read_var(n, st) {
+        Outcome::Ok(fv) => crate::keywords::kw_call(&st.defs.decls, &fv, &nv, &pv),
+        Outcome::Thrown(err) => Outcome::Thrown(err),
+    }
+}
+
+/// A call with a keyword argument (`e.kwcall`, #2046): the keywords' names, the first pass, then the rest.
 fn kwcall(f: u64, n: Vec<u8>, x: &Expr, st: &mut State) -> Outcome
     ensures { result ≡ (e.kwcall (e.eval f) n x.now st.old).0 }
     ensures state { st.new ≡ (e.kwcall (e.eval f) n x.now st.old).1 }
 {
-    match pass(f, 0, x, st) {
-        Outcome::Thrown(err) => Outcome::Thrown(err),
-        Outcome::Ok(_) => match pass(f, 1, x, st) {
-            Outcome::Thrown(err) => Outcome::Thrown(err),
-            Outcome::Ok(_) => match pass(f, 2, x, st) {
-                Outcome::Thrown(err) => Outcome::Thrown(err),
-                // The callee's value, read last, as 1.14 reads `Main.f` before `Core.kwcall` (#700).
-                Outcome::Ok(_) => Outcome::Thrown(crate::eval_ir::kw_read_error(&read_var(&n, st))),
-            },
+    match kw_names_e(x) {
+        Some(ns) => match prep_e(f, x, st) {
+            Prepped::Args(ks, ps) => kw_rest(f, &n, &ns, ks, ps, st),
+            Prepped::Threw(err) => Outcome::Thrown(err),
         },
+        None => Outcome::Thrown(Exception::Refused(2517)),
     }
 }
 

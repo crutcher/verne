@@ -425,7 +425,7 @@ export function spec(rows: Row[]): string {
     `proc_op k = ${proc.spec}`,
     ``,
     `-- Whether operation \`k\`'s function in Base has methods that take keywords (#2559): a keyword call`,
-    `-- of it may run, or throw what its keywords' names decide, which \`Core.kwcall\` doesn't get yet (#2046).`,
+    `-- of it may run, or throw what its keywords' names decide (\`Keywords.kw_call\` runs \`string\`'s, #2046).`,
     `abbrev pub kw_op : ℕ → Bool`,
     `kw_op k = ${kw.spec}`,
     ``,

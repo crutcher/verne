@@ -14,7 +14,10 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   desugar prints `bad`.
 - `run T`: the program `T` (in hex) run through lowering from Base's process, as the `verne` binary runs
   it (`lower::base_source::base_process`, the small prelude run as Base's, #2748; `lower::run::
-  run_program_from_by`), so a call a builtin defers reaches rc1's method. Building that process costs
+  run_program_from_with`), so a call a builtin defers reaches rc1's method. Its foreign calls (`ccall`)
+  are answered by the binding of the platform the reference profile names
+  (`semantics::profile::reference().platform`, `platform::Reference`, ADR 0010, #2481), with the
+  in-memory host part, as conformance and the binary answer them. Building that process costs
   about 2.7 ms of CPU a case (difftest lower, 2084 cases: 17.0 s before, 20.8 s after). The `difftest`
   profile's fuel: 100,000 steps a statement today). It prints its outcome as
   [`driver_outcome`](../../../../tests/driver/outcome) writes one (`error` for a lowering error,
@@ -28,20 +31,21 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   `setindex!`, `firstindex` and `lastindex` print what they are given, assigned through `a[I…] = v`,
   `op=`, splats and chains (`genIndexRunProgram`), an operation of their own in `difftest.ts lower`.
 - `mrun T`: `run T`, with each statement run by the machine instead of the recursion
-  (`lower::run::run_program_by` with `Root::Machine`, #921). The two evaluators are proved to agree
+  (`lower::run::run_program_from_with` with `Root::Machine`, #921). The two evaluators are proved to agree
   (`eval`'s `lemmas/Agree.antt`); `difftest.ts lower` draws `run` and `mrun` alike, so both roots are
   checked against Julia.
 - `ir T`: the program `T` (in hex), each top-level statement lowered as `run` lowers it, with the
   globals that exist when it is reached, and then run. It prints, in hex, `top` and the statement's
   code (a line `slots` and its slots' names, then a statement a line, as `ir`'s `Show` writes them),
   then `body` and the code of each method the statement defines; `error` where a statement doesn't
-  lower, which ends it, as an exception does. It isn't part of the difftest: it is
+  lower, which ends it, as an exception does. Each statement runs by `lower::run::run_one_with`, its
+  foreign calls answered by the reference platform's binding, as `run`'s are. It isn't part of the difftest: it is
   [`tools/typescript/src/ir_parity.ts`](../../../../tools/typescript/src/ir_parity.ts)'s, which compares it with
   Julia's `Meta.lower` (#368).
 - `ir T base`: the same, each statement first expanded as `Base`'s own code (`lower::in_module`,
   #2449), so Base's annotation macros resolve by their bare names. The Base inventory
   (`docs/design/base-inventory.md`) lowers `base/`'s statements so.
-- `premises T`: the program `T` (in hex) run from a new process (`run_program`, no prelude), then the load checks of `sub_env`'s store
+- `premises T`: the program `T` (in hex) run from a new process (`run_program_from_with` from `eval::process::start`, no prelude; foreign calls answered as `run`'s), then the load checks of `sub_env`'s store
   premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the
   names of the checks that fail. It isn't part of the difftest. It checks the stores that real
   programs build: on 2026-12-24, all 477 `.jl` programs under `tests/conformance` printed `ok`.
