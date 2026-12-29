@@ -322,10 +322,13 @@ with the local's slot for `Main.f` (`call_read`, `kw_node`, which take the calle
 read into a statement of its own before the arguments, so `h((h = println; 1))` calls what `h` was, and
 an undefined `h` throws before any argument. 1.14 reads it there too when an argument could change it or
 it may be undefined; when neither can be, it names the slot in the call itself (`(h)(y)`), which behaves
-the same (#368). A method that fills defaults calls its own function so, through `#self#` (`self_call`),
-which a method's scope binds to id 0, slot 1 of its code (`open_method`): 1.14's written contract that the
-method is recursive, and right when a parameter has the function's name (`f(f, y = 2) = f + y`). The
-defaults it fills (`fill`) each bind a `let` variable around the rest, except for the last, which runs
+the same (#368). A method that fills defaults calls its own function through a private
+name for slot 1 (id 0, `self_call`), even when an argument has the function's name (`f(f, y = 2) = f + y`).
+Generated names for this slot, the keyword tuple and its helpers start with byte 255 (#3712).
+In a top-level definition, a default reads the surrounding binding of `var"#self#"`.
+A body sees the original function, passed as an argument to a keyword body. Inside another
+method, a local function also sees itself in a positional default (`self_binds`).
+The defaults it fills (`fill`) each bind a `let` variable around the rest, except for the last, which runs
 in the call. Thus `f(a, b = b)` reads the outer `b` and a later default sees the new one. Before each
 `let`, `saved_call` saves the preceding arguments as SSA values (#3034, ADR 0001). In
 `h(x, y = (x = 2), z = x) = (x, y, z)`, `h(1)` gives `(1, 2, 2)`. Julia 1.14 reads the first
@@ -783,8 +786,8 @@ moved here from `Scopes`). A curly's alias, a nested pattern and `const local` a
 refinement theorem (`Supp … = ⊥`).
 
 **Typed globals (#2351).** `x::T = v`, `global x::T` and `local x::T`, each with or without `= v`, desugar to
-`typed_decl x T` (`T` unevaluated) before any assignment. A global's, inside a method (`in_method`: `#self#`
-is bound), is 1.14's `type declarations for global variables must be at top level, not inside a function`
+`typed_decl x T` (`T` unevaluated) before any assignment. A global's, inside a method (`in_method` finds the
+private slot name), is 1.14's `type declarations for global variables must be at top level, not inside a function`
 (`global_type_fn`); elsewhere scope resolution binds `T`'s value to `#gtype` (`gtype_ssa`) around
 `r_gtype x`, which `cmp` lowers to `declare_global x o` and `latestworld`, its value `nothing`
 (`gtype_node`). For a local, see typed locals above (#2080). Eval converts each later assignment to the global's
