@@ -364,6 +364,7 @@ function intern(map: Map<string, number>, name: string) {
 }
 
 class Code {
+  private below = false;
   code: number[] = [];
   globals = new Map<string, number>();
   values: number[] = [];
@@ -388,7 +389,10 @@ class Code {
     const names = fs.map(([f]) => f);
     const id = intern(this.ctors, "#record:" + names.join(","));
     if (id === this.meta.length) this.meta.push(this.emit(0, fs.length, ...names.map(n => intern(this.fields, n))));
-    return this.emit(4, id, ...fs.map(([, t]) => this.expr(t, env)));
+    // Structural recursion tables are internal. Delay their fields until
+    // projection, including recursive hypotheses that may never be used.
+    const lazy = this.below && names.length > 0 && names.every(f => /^\d+$/.test(f));
+    return this.emit(lazy ? 12 : 4, id, ...fs.map(([, t]) => this.expr(t, env)));
   }
   constant(name: string, compile: () => number) {
     const id = intern(this.globals, name);
@@ -528,6 +532,7 @@ class Code {
     for (const [n, id] of this.globals) {
       if (this.values[id] !== undefined) continue;
       const start = this.code.length;
+      this.below = n.endsWith(".below") && this.src.data.has(n.slice(0, -6));
       try { this.values[id] = this.expr(this.src.term(n), []); }
       catch (err) { throw Error(n + ": " + err, {cause: err}); }
       this.mark(n, this.values[id]!);

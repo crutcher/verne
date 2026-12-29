@@ -582,19 +582,40 @@ value_of(m::Module, n::Symbol) = haskey(VARIABLES, (m, n)) ? VARIABLES[(m, n)] :
 is_declared(m::Module, n::Symbol) = binding_kind(m, n) in (Base.PARTITION_KIND_DECLARED, Base.PARTITION_KIND_GLOBAL)
 
 const OLD_TYPES = Base.IdSet{Core.TypeName}()       # of the programs' own modules, those that were there then
-function type_names(f, @nospecialize(T))
+# Setup can add a method even to in(::TypeVar, ::IdSet{TypeVar}).
+# Construct and use the private set in the world before loading the script.
+function first_visit(seen, t::TypeVar)
+    seen === nothing && (seen = Base.IdSet{TypeVar}())
+    t in seen && return nothing
+    push!(seen, t)
+end
+const WALK_WORLD = Ref(Base.get_world_counter())
+
+# Carry no set until the first variable. Most steps see only data types.
+# Thread the set across siblings, including the two arms of a union.
+function type_names(f, @nospecialize(T), seen = nothing)
     if T isa DataType
-        f(T.name)
-        foreach(P -> type_names(f, P), T.parameters)
+        f(getfield(T, :name))
+        for P in getfield(T, :parameters)
+            seen = type_names(f, P, seen)
+        end
     elseif T isa UnionAll
-        type_names(f, T.var)
-        type_names(f, T.body)
+        seen = type_names(f, getfield(T, :var), seen)
+        seen = type_names(f, getfield(T, :body), seen)
     elseif T isa TypeVar
-        type_names(f, T.lb)
-        type_names(f, T.ub)
+        # Each occurrence leads to the same two bounds. Both callers collect
+        # names without counting them. Share only within this walk, by identity.
+        visited = Base.invoke_in_world(WALK_WORLD[], first_visit, seen, T)
+        visited === nothing && return seen
+        seen = visited
+        type_names(f, getfield(T, :lb), seen)
+        type_names(f, getfield(T, :ub), seen)
     elseif T isa Union{Union,Core.TypeofVararg,Core.TypeEq,Core.TypeEgal}
-        foreach(i -> isdefined(T, i) && type_names(f, getfield(T, i)), 1:nfields(T))
+        for i in 1:nfields(T)
+            isdefined(T, i) && (seen = type_names(f, getfield(T, i), seen))
+        end
     end
+    seen
 end
 const OWN_MODULES = Module[]     # those that the programs' file has made, without `Main`
 const VARIABLES = Dict{Tuple{Module,Symbol},Any}()       # their global variables with the values they had then, or UNSET
@@ -646,9 +667,13 @@ end
 
 "Does this type mention one that a program made?"
 function is_new(@nospecialize(T))
-    new = false
-    type_names(tn -> new |= is_ours(tn.module) && !(tn in OLD_TYPES), T)
-    new
+    if T isa DataType && isempty(getfield(T, :parameters))
+        tn = getfield(T, :name)
+        return is_ours(tn.module) && !(tn in OLD_TYPES)
+    end
+    new = Ref(false)
+    type_names(tn -> new[] |= is_ours(tn.module) && !(tn in OLD_TYPES), T)
+    new[]
 end
 
 "What a program came by when it ran on the toy."
@@ -737,11 +762,11 @@ const LOWERINGS = IdDict{Any,Vector{Any}}()   # what the lowerer was asked in th
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program; freeze = false)
     empty!(K.OPEN_QUESTIONS); empty!(K.LOWERED); empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
-    steps = 0
+    steps = Ref(0)  # A typed cell avoids boxing the counter at every statement.
     (p.steps, threw, value), wrote = captured() do
         try
             K.run(p.f, p.given(), WORLD[]) do st
-                (steps = st.run.steps) < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
+                (steps[] = st.run.steps) < PATIENCE || throw(K.Stop(string("over ", PATIENCE, " steps")))
                 # The watch runs before the statement. A helper's first
                 # statement can already change a literal in its own code.
                 if freeze && st.frames[end].pc == 1
@@ -752,7 +777,7 @@ function toy!(p::Program; freeze = false)
             end
         catch e
             e isa Union{K.Left,K.Unwritten} || rethrow()
-            steps, false, e
+            steps[], false, e
         end
     end
     LOWERINGS[p.f] = copy(K.LOWERED)
@@ -1688,6 +1713,7 @@ function batch(file, outdir, mode = "")
 end
 
 function main(args...)
+    WALK_WORLD[] = Base.get_world_counter()  # Also after loading a precompiled exporter.
     program = args[startswith(args[1], "--") ? 2 : 1]
     # a program's own name is all that the image says of where it lies
     Base.include_string(DRIVER_HOST, read(program, String), basename(program))

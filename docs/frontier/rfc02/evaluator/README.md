@@ -241,10 +241,18 @@ reports the observation before relabeling. Use `--nf` on a single ID or
 `antt nf --whole`, including every byte. Short and qualified constructor
 names can agree. The driver caches the checker's output within this snapshot.
 
-**Fields wait in one place only.** A constructor's fields are worked out at once, except the last field of the constructors in
+**Delayed fields.** A constructor's fields are worked out at once, except the last field of the constructors in
 `lazyLast` (`pack.ts`), today just `julia.Choice.way`. A question about types answers with a chain of ways, of which the caller
 mostly wants the first. Worked out in full, the chain takes exponential time: `operators-6` and `iterators-15` filled the heap,
 where the checker needed seconds. If a new definition returns such a chain, its constructor belongs in that list.
+
+The other delay is internal to the evaluator. AnTT generates a `D.below` table for structural recursion on a data
+type `D`. Computing every hypothesis can expand a shared tree exponentially even for a function that follows only
+one edge. Opcode 12 saves each numeric field of that table as its term and lexical environment. Projection forces
+the selected field and shares its value, like an argument. In pure total terms the projection equation picks that
+same field with that same substitution. No Julia statement runs in the evaluator itself. Its effects are data
+in the resulting state. Ordinary records and final results stay strict. Rebuild the evaluator before using new packs.
+The `sparse` stress test checks both a shared tree and distinct branches against `antt nf`.
 
 ## Inspect and test
 

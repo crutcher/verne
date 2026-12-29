@@ -49,6 +49,33 @@ types with distinct variables. Each body refers to its own variable.
 that the target of `new` is concrete, including a closure type with a
 static parameter. A closure can still store a TypeVar as an ordinary field.
 
+## Shared type variables
+
+A bound can occur both at the binder and through every use of its
+variable. During discovery [type_names](tools/export.jl) visits both
+bounds once per variable identity per walk. Each caller asks whether a
+name occurs or inserts it into a set. Visiting a shared node twice gives
+the same contributions, since the edges and the old names are fixed
+during that walk. The set does not survive to the next statement.
+
+The trace still records every observation. Two equal types can have
+different binders and the last insertion selects the representative.
+In particular, all calls of a user's `show` still run, even calls made
+only to measure column widths. [Tests](tools/test_type_names.jl)
+cover shared and distinct variables, the representative and the
+dispatch keys for common arities. The visited set uses the methods
+from before setup. A program can otherwise count even a private
+membership test by adding a method to `in`.
+
+For a plain invariant family with one unrestricted parameter,
+`F{X} where X>:L` is included in `F{Y} where Y>:R` exactly when
+`R <: L`. Take `X=L` for necessity and apply transitivity for
+sufficiency. The [explicit subtype query](src/TypeRows.antt) uses this
+rule only for closed bounds on the same constructor,
+excluding tuples. This avoids repeated comparisons of nested shared
+bounds. Method lookup keeps its original test.
+See the [quantified examples](tools/programs/quantified).
+
 ## Type printing
 
 Base searches the modules of a type for aliases. The exporter saves the
@@ -196,6 +223,12 @@ that a program asks for one of the other two.
   nontrivial lower bounds, including ones nested in parameters (F69).
   For `jl_type_intersection` it specializes an open tuple tail to a
   known arity, then tries containment or disjointness from a leaf.
+  For fixed tuples with `where` it can also substitute a concrete
+  diagonal variable, pin an invariant parameter to a two-arm union,
+  or intersect two `Type` slots with a common constructor. It checks
+  the remaining arguments and reproduces rc1's binder choices. The
+  union case can overestimate the overlap. These rules apply only
+  to the direct query. Method search still needs static parameters.
 * [Matching](src/Matching.antt) answers ordinary current-world queries.
   Concrete arguments use [the call search](src/Choice.antt). For a wider
   query the answer can include a partial overlap and constrained variables.

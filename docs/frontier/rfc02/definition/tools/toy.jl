@@ -158,9 +158,21 @@ function code_of(m::Method, sparams)
     Code(info, Int(m.nargs), m.isva, sparams, m)
 end
 
+# Build exactly the same dispatch key without a temporary vector at the
+# common arities. Core.Typeof preserves singleton types for type arguments.
+function dispatch_key(@nospecialize(f), args::Vector{Any})
+    F = Core.Typeof(f)
+    n = length(args)
+    n == 0 && return Tuple{F}
+    n == 1 && return Tuple{F,Core.Typeof(args[1])}
+    n == 2 && return Tuple{F,Core.Typeof(args[1]),Core.Typeof(args[2])}
+    n == 3 && return Tuple{F,Core.Typeof(args[1]),Core.Typeof(args[2]),Core.Typeof(args[3])}
+    Tuple{F,Any[Core.Typeof(a) for a in args]...}
+end
+
 "The code that this call runs; or the match, if only a generator makes the code of that method."
 function code_for(@nospecialize(f), args::Vector{Any}, w::UInt)
-    tt = Tuple{Core.Typeof(f),Any[Core.Typeof(a) for a in args]...}
+    tt = dispatch_key(f, args)
     question(tt)
     codes = get!(IdDict{Any,Any}, CODES, w)
     known = get(codes, tt, nothing)
@@ -328,10 +340,24 @@ function types_asked(code::Core.CodeInfo)
     end
 end
 
+# rc1 subtype.c, jl_tuple_isa. The fixed tuple checks each value with isa.
+# An open type can pass the tuple subtype test and fail this check.
+function invoke_accepts(@nospecialize(which), args::Vector{Any})
+    which isa Type && Base.unwrap_unionall(which) <: Tuple || return false
+    if which isa DataType && !Base.isvatuple(which)
+        length(args) == length(which.parameters) || return false
+        for i in eachindex(args)
+            isa(args[i], which.parameters[i]) || return false
+        end
+        return true
+    end
+    Tuple{Any[Core.Typeof(a) for a in args]...} <: which
+end
+
 function invoke!(st, fr, @nospecialize(f), @nospecialize(which), args::Vector{Any}, w::UInt)
     if !(which isa Method)
         # rc1 says what's wrong with the types
-        which isa Type && Base.unwrap_unionall(which) <: Tuple && Tuple{Any[Core.Typeof(a) for a in args]...} <: which || return store!(fr, Core.invoke(f, which, args...))
+        invoke_accepts(which, args) || return store!(fr, Core.invoke(f, which, args...))
         f isa Core.Builtin && return call!(st, fr, f, args, w)
         asked = Tuple{Core.Typeof(f),which.parameters...}
         question(asked)
@@ -714,13 +740,13 @@ function run_statement!(st, fr, @nospecialize(s))
     elseif !(s isa Expr)
         store!(fr, value(fr, s))
     elseif s.head === :call
-        call!(st, fr, value(fr, s.args[1]), Any[value(fr, a) for a in s.args[2:end]], fr.world)
+        call!(st, fr, value(fr, s.args[1]), Any[value(fr, s.args[i]) for i in 2:length(s.args)], fr.world)
     elseif s.head === :the_exception
         store!(fr, st.exceptions[end])
     elseif s.head === :copyast
         call!(st, fr, P.copy_ast, Any[value(fr, s.args[1])], fr.world)
     elseif s.head === :new
-        fields = Any[value(fr, a) for a in s.args[2:end]]
+        fields = Any[value(fr, s.args[i]) for i in 2:length(s.args)]
         store!(fr, ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), value(fr, s.args[1]), fields, length(fields)))
     elseif s.head === :splatnew
         store!(fr, ccall(:jl_new_structt, Any, (Any, Any), value(fr, s.args[1]), value(fr, s.args[2])))
