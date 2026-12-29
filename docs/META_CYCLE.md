@@ -103,8 +103,9 @@ old, or there is none, run a pass (below) before picking feature work.
     builds a layer, lands it on `main`, then builds the next.
   - The parallel rework tracks cross-conflicted in shared core files, and the rebase bounces cost
     more than the parallelism gained.
-  - Until barrier #3379 closes, the other feature slots stay shut down. Only `rework` and lane 2
-    (tools and docs) run ([PLANNING.md](PLANNING.md#directed-foundational-changes-first)).
+  - Until barrier #3379 closes, the other feature slots stay shut down, and there is one merge lane:
+    one agent (role `rework`) rebases, repairs and lands all work, tools and docs included, until
+    #3379 closes ([PLANNING.md](PLANNING.md#directed-foundational-changes-first)).
 - Take the highest-ranked open item that can start (its blockers closed), whatever its Day, under the
   work in progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
   with its iteration. The order is the "Verne schedule" project
