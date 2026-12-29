@@ -287,6 +287,18 @@ A foreign call's write-back (ADR 0010, cases 0004 and 0007): `Rattle.eval.specs.
 | `taken-length`, `write_back-length` | A reply taken keeps the heap's length: a write-back allocates nothing. |
 | `frame-cell`, `frame-decoded`, `length-cell`, `length-decoded`, `unnamed-head`, `unnamed-tail`, `ne-of-eqb`, `wrote-heap` | The steps: one buffer, given the rule for the rest. |
 
+## Exported lemmas (`lemmas/HeapRun.antt`, #2881)
+
+The heap's length, kept by every statement: `Rattle.eval.specs.Lemmas.HeapRun` (#2881, option A). Between allocations it is a value of the machine that no other statement moves, so a counter that allocation alone advances can be read off it. The walk is `Plain.antt`'s, statement by statement.
+
+| Lemma | Says |
+|---|---|
+| `keeps-s_step` | Every statement's step but a `new` (`is_new`) keeps the heap's length (`Keeps`, of `heap_len`). |
+| `keeps-answered` | A foreign call's answer keeps it, whatever the binding and its reply (`WriteBack`'s `taken-length`). |
+| `run_builtin-heap`, `call_process-heap` | A builtin keeps it: a module's change keeps the heap (`PHeap`), and a write into a cell keeps its length (`setfield-heap`, `swapfield-heap`, `replacefield-heap`, `pointerset-heap`). |
+| `module_assign-heap`, `module_declare-heap`, `module_define_const-heap`, `module_set_kind-heap`, `cur_declare_const-heap`, `cur_define_const-heap`, `type_const-heap`, `typed_store_p-heap`, `printed-heap`, `bump-heap` | The process's writers that leave the heap as it was. |
+| `keeps-bind`, `keeps-each`, `keeps-cond`, `keeps-step`, `keeps-ready`, `keeps-plain` | A sequence keeps it when its parts do. |
+
 ## Exported lemmas (`lemmas/Counting.antt`, `lemmas/CounterRun.antt`, #2881)
 
 Allocation by counting: `Rattle.eval.specs.Lemmas.Counting` and `…CounterRun`.
