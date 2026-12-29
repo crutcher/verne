@@ -29,6 +29,7 @@ Add a case there first, then its write-up here.
 | [0010](0010-unpacking-value.md) | An assignment that unpacks into its own right-hand side has the wrong value | #3035 |
 | [0011](0011-static-parameter-order.md) | Whether a static parameter has a value can depend on how the `where` is written | #3053 |
 | [0012](0012-default-argument.md) | A positional default changes an argument already given | #3034 |
+| [0013](0013-string-search.md) | A string search matches only part of a character | #2854 |
 
 ## Fixes in the fork's Julia
 
