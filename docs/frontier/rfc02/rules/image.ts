@@ -42,6 +42,7 @@ answer = elim (nth ${parts[0]} 0) [
   writeFileSync(join(src,"Lib.antt"),"pub mod "+name+"\npub mod Run\n");
   save(join(dir,"antt-project.json"),{name:"many",mounts:{...mounts,julia},...extensions});
   const result = run(dir,"nf",[required("ANTT"),"nf","--whole","-j","1","--process-memory",process.env.NF_MEMORY??"4GiB",
+    ...(process.env.NF_VALUES?["--memory-limit",process.env.NF_VALUES]:[]),
     "--step-limit","200000000000","src/Run.antt","answer"], Number(process.env.NF_SECONDS ?? 120));
   console.error(r.slug,result.code,(result.code===0?result.out:result.err).slice(0,200));
 }

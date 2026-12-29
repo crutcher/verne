@@ -326,6 +326,18 @@ end
                 push!(calls, (iterate,z,state))
             end
         end
+        # Supply ordinary lengths for the crossed rules. All bounds and
+        # inputs to zip and take are small and positive.
+        if "short_ranges" in ARGS
+            a, b = 7:13, 4:8
+            s = Iterators.Stateful(a)
+            calls = Any[(+,1,4), (println,7), (println,-5), (Colon(),7,13),
+                (typemin,Int), (typemax,Int), (zip,a,b), (length,zip(a,b)),
+                (iterate,zip(a,b)), (iterate,zip(a,b),last(iterate(zip(a,b)))),
+                (Iterators.take,a,3), (length,Iterators.take(a,3)),
+                (Iterators.Stateful,a), (skipmissing,s), (zip,skipmissing(s),b),
+                (iterate,zip(skipmissing(s),b)), (first,s)]
+        end
         # Use only nonempty buffers and perform each read on a fresh copy.
         if "buffers" in ARGS
             buf = IOBuffer("start")
@@ -338,7 +350,7 @@ end
         end
         # Iteration consumes a Stateful. Give each probe a fresh copy
         # on every pass, including the exporter's stability check.
-        ps = Program[Program(first(c), ("streams" in ARGS || "buffers" in ARGS) ?
+        ps = Program[Program(first(c), ("streams" in ARGS || "short_ranges" in ARGS || "buffers" in ARGS) ?
             (() -> Any[deepcopy(c[2:end])...]) : (() -> Any[c[2:end]...])) for c in calls]
         plain_streams()
         filter!(writable, Base.atexit_hooks)
@@ -434,6 +446,14 @@ end
         if "showtypes" in ARGS
             for n in [:Val, :Vector, :Tuple, :one, :typeof, :TypeError, :Real, :Integer, :Type]
                 push!(ps[1].trace.read, (Main, n))
+            end
+        end
+        if "short_ranges" in ARGS
+            for n in [:Iterators, :zip, :length, :first, :iterate, :skipmissing, :typemin, :typemax]
+                push!(ps[1].trace.read, (Main,n))
+            end
+            for n in [:take, :Stateful]
+                push!(ps[1].trace.read, (Iterators,n))
             end
         end
         if "ranges" in ARGS
