@@ -897,18 +897,20 @@ instances and assignments in place. Global methods keep their position. Refuse a
 on a function argument or a global also assigned in the loop. A signature that names a
 slot of an enclosing function fails at definition, including inside an untaken branch.
 
-A local function has one type across all its methods (#3385). Before lowering moves
-method definitions out of their enclosing function, collect the first site of every
-function with an unsupported capture in any method. The first method may hold its keyword
-body (#1851). Later methods cannot add fields. Refuse the affected definitions even when
-the method with a capture is on an untaken path. This leaves unrelated functions
-and the definition of the enclosing function usable.
+A local function has one closure type across all its methods (#3385).
+When only unchanged arguments of a named method are captured, collect the
+fields of all methods before making that type. Sort by name as Julia does.
+Each body reads its own fields by name into its own slots. The first method
+can also hold a keyword body (#1851). Writes to arguments, destructuring,
+writes in a closure and deeper captures rule out the argument check. An
+unsupported capture blocks the whole local function, leaving unrelated
+functions and the definition of the enclosing function usable.
 
 Lowering (`Lower.antt`'s closures section): a closure that uses no capture is a struct of its own under
 `Core.Function` (`closure_type`), a method on it defined with no name, its signature's first type the
 struct (`closure_method`), and a new instance where it stands (`closure_node`). Inside a method or
 another closure, its type and method are defined first (`hoist`, before the enclosing method's
-`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure that captures an ordinary variable, or
+`define_method`), and the body only makes it (`strip`: a `new` of the type). A closure with unsupported captures, or
 whose parameters' kinds aren't allowed, is unsupported where it stands. Calling one is `eval`'s
 `user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `tests/src/closures_tests.rt` run closures and
 compare their types' names with rc1's; `tools/typescript/lib/difftest_gens/lower.ts`'s `genClosureRunProgram` makes
