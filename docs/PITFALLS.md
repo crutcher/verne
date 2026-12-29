@@ -111,8 +111,8 @@ belongs to.
   there.
 - **A generic impl's trait laws can't be exported from `proofs/Impls.antt`** (#3370, 15 minutes): for
   `impl<T: Teller> Binding for Telling<T>` there is no importable name for `T-Teller`'s type, so give each
-  law inline in the impl, `ghost others_wrote = { bd.writes_all-others (λ …) };`. A test file's impls owe
-  the laws too.
+  ghost member inline in the impl, `ghost keep = { λ h e w. … };`. A test file's impls owe the trait's
+  clauses too.
 - **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
 - **A file left out of the build passes silently:** a new proofs file needs its `pub mod` in
   `proofs/Lib.antt`.
