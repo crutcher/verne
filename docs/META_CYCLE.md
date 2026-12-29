@@ -231,7 +231,9 @@ Agents merge their own layers once the presubmit has passed; the maintainer revi
 
 ### AfterMerge: every merge
 
-- Close the issue, or tick its checklist.
+- Close the issue, or tick its checklist. Before that, on today's `main`, and before a
+  PR that says `Closes #N` is handed off, on its branch: `bun tools/typescript/src/cited.ts N`. It names what would be
+  left citing only closed issues, and so fail the static checks on `main` (#3730).
 - Refresh the tracker (below) every 10 merges.
 - Every few merges, post a short progress note on #39: what merged, what is in flight, what is
   next.
