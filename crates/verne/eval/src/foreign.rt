@@ -7,6 +7,7 @@
 
 use base::values::{of_typed, Exception, Outcome, Value};
 use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use types::valuehash::img;
 use types::Node;
 use core::marker::Model;
 use crate::process::{Cell, Defs, Event};
@@ -59,8 +60,8 @@ impl Model for Write {
 /// A foreign call or global, as eval hands it to its binding (`fx.Request`): whether it is a global, the
 /// entry's name (`None`: a computed pointer), the convention, `nreq`, how many arguments it passes, and
 /// the operands' values as the statement has them (the library's, then for a call the return type's, each
-/// argument type's, each argument's and each GC root's), and the buffers its pointer operands name (none
-/// until a `Ptr` is a value, #3380).
+/// argument type's, each argument's and each GC root's), and the buffers its pointer operands name: one
+/// for each cell a pointer operand points into (`buffers_of`, ADR 0010 case 0007).
 #[derive(Drop)]
 pub struct Request {
     pub global: bool,
@@ -116,11 +117,82 @@ pub trait Foreign {
         ensures { (result, state self.new) ≡ answer (state self.old) req };
 }
 
-/// A foreign call's request (`fx.call_request`): the statement's static parts, and its operands' values.
-pub fn call_request(f: &ir::Foreign, operands: Vec<Value>) -> Request
-    ensures { result ≡ fx.call_request f.now operands }
+/// A foreign call's request (`fx.call_request`): the statement's static parts, its operands' values, and
+/// their pointers' buffers, read from the heap `h`.
+pub fn call_request(ds: &Defs, h: &[Cell], f: &ir::Foreign, operands: Vec<Value>) -> Request
+    ensures { result ≡ fx.call_request ds.now h.now f.now operands }
 {
-    Request { global: false, entry: entry_of(&f.entry), conv: f.conv.clone(), nreq: f.nreq, nargs: f.nargs, operands, buffers: Vec::new() }
+    let buffers = buffers_of(ds, h, &operands);
+    Request { global: false, entry: entry_of(&f.entry), conv: f.conv.clone(), nreq: f.nreq, nargs: f.nargs, operands, buffers }
+}
+
+/// The buffers of the operands `vs` (`fx.buffers_of`, ADR 0010 case 0007, option C): one for each cell a
+/// pointer points into, in the order of its first pointer, holding the cell's bytes; none for a cell the
+/// codec doesn't write.
+fn buffers_of(ds: &Defs, h: &[Cell], vs: &[Value]) -> Vec<Buffer>
+    ensures { result ≡ fx.buffers_of ds.now h.now vs.now [] }
+{
+    let mut qs: Vec<Buffer> = Vec::new();
+    for v in vs {
+        if let Value::Ptr(_, _, p) = v {
+            if let Some(c) = p.0 {
+                if !is_named(&qs, c as usize) {
+                    cell_buffer(ds, h, c as usize, &mut qs);
+                }
+            }
+        }
+    }
+    qs
+}
+
+/// Cell `c`'s buffer pushed onto `qs` (`fx.cell_buffer`): none for a cell the codec doesn't write.
+fn cell_buffer(ds: &Defs, h: &[Cell], c: usize, qs: &mut Vec<Buffer>)
+    ensures { qs.new ≡ qs.old ++ fx.cell_buffer ds.now h.now c }
+{
+    if c < h.len() {
+        if let Some(ys) = cell_bytes(ds, &h[c]) {
+            qs.push(Buffer { place: c, bytes: ys });
+        }
+    }
+}
+
+/// Whether one of the buffers `qs` was read from cell `c` (`fx.named`).
+fn is_named(qs: &[Buffer], c: usize) -> bool
+    ensures { result ≡ fx.named qs.now c }
+{
+    for q in qs {
+        if q.place == c {
+            return true;
+        }
+    }
+    false
+}
+
+/// A cell's bytes, as a request's buffer holds them (`fx.cell_bytes`): `types`' ValueHash image of it as an
+/// immutable instance, which `lemmas/Codec.antt` reads back (`decode-encode`); none for one with a pointer
+/// or padding.
+pub fn cell_bytes(ds: &Defs, c: &Cell) -> Option<Vec<u8>>
+    ensures { result ≡ fx.cell_bytes ds.now c.now }
+{
+    let v = Value::Instance(c.decl, Box::new(c.name.clone()), Box::new(Value::Tuple(c.fields.clone())));
+    match img(65, &ds.store, &ds.decls, &v) {
+        Some((bs, _)) => Some(bs),
+        None => None,
+    }
+}
+
+/// Whether the codec reads and writes cell `c` (`fx.codec_cell`; the maintainer's answer to #3380's first
+/// question): it has bytes, and they read back.
+pub fn codec_cell(ds: &Defs, c: &Cell) -> bool
+    ensures { result ≡ fx.codec_cell ds.now c.now }
+{
+    match cell_bytes(ds, c) {
+        Some(ys) => match decode(ds, c, &ys) {
+            Some(_) => true,
+            None => false,
+        },
+        None => false,
+    }
 }
 
 /// A foreign global's request (`fx.global_request`): its entry, and its library's value.
@@ -186,7 +258,7 @@ pub fn copy_buffers(bs: &[Buffer]) -> Vec<Buffer>
 }
 
 /// Bytes `bs` with `ws` written over them from byte `o`, as far as their end (`fx.patch`).
-fn patch(bs: &mut Vec<u8>, o: usize, ws: &[u8])
+pub(crate) fn patch(bs: &mut Vec<u8>, o: usize, ws: &[u8])
     ensures { bs.new ≡ fx.patch bs.old o ws.now }
 {
     let mut k = o;
@@ -212,7 +284,7 @@ fn patch_writes(i: usize, bs: &mut Vec<u8>, ws: &[Write])
 }
 
 /// The declaration a field's type names, when it is a `Nominal` (`fx.field_decl`).
-fn field_decl(st: &[Node], h: u32) -> Option<u32>
+pub(crate) fn field_decl(st: &[Node], h: u32) -> Option<u32>
     ensures { result ≡ fx.field_decl st.now h }
 {
     let i = h as usize;
@@ -253,7 +325,7 @@ fn int_signed(d: u32) -> bool
 
 /// A bits declaration's size in bytes, which is its alignment; 0 for one the codec doesn't read
 /// (`fx.bits_size`).
-fn bits_size(d: u32) -> usize
+pub(crate) fn bits_size(d: u32) -> usize
     ensures { result ≡ fx.bits_size d }
 {
     if d == FLOAT64 {
@@ -269,7 +341,7 @@ fn bits_size(d: u32) -> usize
 
 /// The value of declaration `d` whose bytes read as the word `w` (`fx.bits_value`): none for a `Bool`
 /// other than 0 or 1, and for a declaration the codec doesn't read.
-fn bits_value(d: u32, w: u128) -> Option<Value>
+pub(crate) fn bits_value(d: u32, w: u128) -> Option<Value>
     ensures { result ≡ fx.bits_value d w }
 {
     if d == FLOAT64 {
@@ -295,7 +367,7 @@ fn bits_value(d: u32, w: u128) -> Option<Value>
 }
 
 /// `k` bytes from place `o`, the first the lowest (`hs.le`), at most 16 of them, into a `u128`.
-fn le_word(bs: &[u8], o: usize, k: usize) -> u128
+pub(crate) fn le_word(bs: &[u8], o: usize, k: usize) -> u128
     requires { k ≤ 16 }
     requires { o + k ≤ length bs.now }
     ensures { result ≡ hsh.le bs.now o k }
@@ -459,31 +531,60 @@ impl Foreign for Vec<Event> {
     }
 }
 
-/// The filling binding (`fx.fill`, #3378): the tests' writer until a `Ptr` is a value (#3380). It binds
-/// every name, answering `nothing` after writing byte 1 at the start of the request's first buffer; a
-/// computed pointer it refuses.
+/// The poking binding (`fx.poke`, #3380): the tests' writer through a real `Ptr`. It binds every name,
+/// answering `nothing` after writing byte 1 where the request's first pointer into a cell points, in that
+/// cell's buffer; a computed pointer it refuses.
 #[derive(Drop)]
-pub struct Filling {}
+pub struct Poking {}
 
-impl Foreign for Filling {
+impl Foreign for Poking {
     ghost S = { ⊤ };
 
     ghost state = { λ _. tt };
 
-    ghost answer = { fx.fill };
+    ghost answer = { fx.poke };
 
     ghost binds = { fx.binds_all };
 
     fn call(&mut self, req: Request) -> Reply {
         match &req.entry {
-            Some(_) => {
-                let mut bytes: Vec<u8> = Vec::new();
-                bytes.push(1);
-                let mut ws: Vec<Write> = Vec::new();
-                ws.push(Write { buffer: 0, offset: 0, bytes });
-                Reply::Returned(Value::Nothing, ws)
-            }
+            Some(_) => Reply::Returned(Value::Nothing, poke_writes(&req.buffers, &req.operands)),
             None => Reply::Refused(Refusal::Pointer),
         }
     }
+}
+
+/// What the poking binding writes (`fx.poke_writes`): byte 1 where the first pointer among `vs` into a cell
+/// points, in that cell's buffer among `qs`; nothing when no operand is one.
+fn poke_writes(qs: &[Buffer], vs: &[Value]) -> Vec<Write>
+    ensures { result ≡ fx.poke_writes qs.now vs.now }
+{
+    for v in vs {
+        if let Value::Ptr(_, o, p) = v {
+            if let Some(c) = p.0 {
+                let mut ws: Vec<Write> = Vec::new();
+                if let Some(j) = buffer_of(qs, c as usize) {
+                    let mut bytes: Vec<u8> = Vec::new();
+                    bytes.push(1);
+                    ws.push(Write { buffer: j, offset: *o as usize, bytes });
+                }
+                return ws;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The place among the buffers `qs` of the one read from cell `c` (`fx.buffer_of`).
+fn buffer_of(qs: &[Buffer], c: usize) -> Option<usize>
+    ensures { result ≡ fx.buffer_of qs.now c 0 }
+{
+    let mut j: usize = 0;
+    for q in qs {
+        if q.place == c {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
 }
