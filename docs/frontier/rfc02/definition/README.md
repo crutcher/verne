@@ -361,8 +361,19 @@ destination, even for an alias. The model retains storage, including after
 a clear-only finalizer. It declines explicit finalization and reading
 `alloc`. It does not predict allocation size, address stability, collection
 or the contents of spare limbs. Stay within live, normalized limbs. The
-storage limit is 4096 bits. Power also bounds its estimated result, factorial
-its argument at 250. Several GMP calls and MPFR remain outside this model.
+storage limit is 4096 bits. Power also bounds its estimated result.
+Factorial takes arguments up to 250. The binomial recurrence takes at most
+250 steps and bounds the bit width of its nonnegative top times the step
+count by 4096. For a negative top it changes the top and alternates signs.
+Division rounds toward zero or either infinity. Remainders use the chosen
+quotient. A zero divisor at the foreign call stops.
+
+Integer input starts at a byte offset into a Julia string with at most
+4096 bytes remaining. The raw call takes an explicit base from 2 to 62.
+It stops reading at NUL and leaves the destination unchanged on invalid
+input. Julia handles prefixes and its own validation before this call.
+See [the boundary tests](tools/programs/big-integers/README.md). Several
+GMP calls and MPFR remain outside this model.
 
 [The flat host](src/Host.antt) handles the synchronous open used by
 `touch`, without truncation. The libuv request layout follows the 64-bit
