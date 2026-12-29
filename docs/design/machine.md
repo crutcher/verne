@@ -80,10 +80,17 @@ left (`cost f d` for an activation with `f` fuel and room for `d` more callers, 
 and every move that goes on lowers it (`move-weight`), as does serving a request record (`serve-weight`; both: `turn-weight`). The code's loop has the same measure.
 
 **The foreign binding stays out of the move** (#2479, layer 3c). A step that calls a foreign entry pushes a
-request record; the drivers (`s_run_with`, `s_listen_with`), which hold the binding and its state beside
+request record; the drivers (`s_run_to`, `s_listen_with`), which hold the binding and its state beside
 the machine (`Machine × S`), serve it at the next turn (`turn`) by the binding's model, and `move` never
 sees the binding. So lowering's proofs, over the refusing binding's instances `s_run` and `s_listen`, are
 unchanged, and the agreement (`s_eval_ir_in_with-agrees`) holds for every binding's model and state.
+
+**The drivers tell** (#3370), as the recursion's do. Each move's step tells its events to the environment
+binding as the step ends (`spec.move_told`; a failed write throws), and the drivers leave the state quiet;
+from a quiet state that is `move` through the pair of bindings (`both`) with its end `hushed`
+(`move-hushed`, `turn-hushed`). `s_run_to` hears the state's events first and runs to the end, the run
+being `s_run_with` with the told events taken out. The roots that keep the old contract (`s_run`,
+`s_listen_with`, `s_eval_ir_with`) tell a collecting binding and put its events back.
 
 ## What stays
 

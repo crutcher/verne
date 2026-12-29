@@ -3992,14 +3992,16 @@ fn serve<F: Foreign>(p: Pending, s: &mut State, env: &mut F) -> Option<Run>
     }
 }
 
-/// One move of the running activation (`spec.move_plain`, `spec.move` through a binding that writes every
-/// event and keeps none), which sees no binding: with no fuel left, out of fuel;
-/// else a step, which spends one unit. A request record on top, which the drivers serve first, is dropped. A call pushes it, with room for `lim` callers, and the callee starts with the fuel the
-/// caller has left; a return pops into the caller on top, which goes on with its own. None while the run
-/// goes on; else how it ends, the machine left in `s`.
-fn move_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) -> Option<Run>
-    ensures { spec.as_moved result s.new ≡ spec.move_plain lim ci.now bodies.now s.old }
-    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.move_trace_plain ci.now bodies.now s.old) }
+/// One move of the running activation as the drivers make it (`spec.move_told`), through the environment
+/// binding `obs`: with no fuel left, out of fuel; else a step, which spends one unit, its events told to
+/// `obs` as it ends (answered if `heed`, `spec.heeded`; a failed write throws), then what follows from its
+/// control (`moved_one`), the step's machine left quiet. From a quiet state it is `spec.move` hushed
+/// (`Lemmas.Telling`'s `move-hushed`). A request record on top, which the drivers serve first, is dropped.
+/// None while the run goes on; else how it ends, the machine left in `s`.
+fn move_one<O: Binding>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, obs: &mut O, heed: bool) -> Option<Run>
+    ensures { spec.as_moved result s.new ≡ (spec.move_told (spec.heeded heed O-Binding.answer) lim ci.now bodies.now s.old (O-Binding.state obs.old)).0 }
+    ensures state { O-Binding.state obs.new ≡ (spec.move_told (spec.heeded heed O-Binding.answer) lim ci.now bodies.now s.old (O-Binding.state obs.old)).1 }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.move_told_trace (spec.heeded heed O-Binding.answer) ci.now bodies.now s.old (O-Binding.state obs.old)) }
 {
     let mut top: Option<Box<Pending>> = None;
     core::mem::swap(&mut top, &mut s.pending);
@@ -4026,13 +4028,31 @@ fn move_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) ->
     if (i == 0) | (i > stmts.len()) {
         return raised(Exception::Unsupported, s);
     }
-    let sc = match s_step(c, i, &stmts[i - 1], &mut s.m, bodies) {
-        SStepped::Done(sc) => sc,
-        SStepped::Fail(e) => return raised(e, s),
-    };
+    let next = i + 1;
+    let r = s_step(c, i, &stmts[i - 1], &mut s.m, bodies);
+    if let Some(y) = tell_trace(&mut s.m, obs, heed) {
+        return raised(y, s);
+    }
+    match r {
+        SStepped::Done(sc) => moved_one(lim, ci, bodies, s, sc, next),
+        SStepped::Fail(e) => raised(e, s),
+    }
+}
+
+/// A step's control in the machine (`spec.moved`), the running activation at its statement with the fuel it
+/// has left after the step: a call pushes it, with room for `lim` callers, and the callee starts with that
+/// fuel; a return pops into the caller on top, which goes on with its own; a foreign call pushes its request
+/// record. None while the run goes on; else how it ends, the machine left in `s`.
+fn moved_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, sc: SControl, next: usize) -> Option<Run>
+    requires { spec.State.pending s.old ≡ none }
+    requires { next ≡ spec.State.pc s.old + 1 }
+    ensures { spec.as_moved result s.new ≡ spec.moved lim ci.now bodies.now (spec.State.code s.old) (spec.State.pc s.old) (spec.State.fuel s.old) (spec.State.callers s.old) sc (spec.State.m s.old) }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.moved_trace sc s.old) }
+{
+    let f = s.fuel;
     match sc {
         SControl::Plain(Control::Next) => {
-            s.pc = i + 1;
+            s.pc = next;
             None
         }
         SControl::Plain(Control::Jump(l)) => {
@@ -4078,81 +4098,95 @@ fn move_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) ->
             }
             let mut fr = fr;
             core::mem::swap(&mut fr, &mut s.m.frame);
-            s.callers.push(Suspended { code: s.code, pc: i + 1, fuel: f, frame: fr, dest: dest });
+            s.callers.push(Suspended { code: s.code, pc: next, fuel: f, frame: fr, dest: dest });
             s.code = k;
             s.pc = 1;
             None
         }
         SControl::Ask(req, dest) => {
-            s.pc = i + 1;
+            s.pc = next;
             s.pending = Some(Box::new(Pending { request: *req, dest: dest }));
             None
         }
     }
 }
 
-/// One turn of the drivers (`spec.turn`): a request record on top served through the binding `env`; else a
-/// move.
-fn turn_one<F: Foreign>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, env: &mut F) -> Option<Run>
-    ensures { spec.as_moved result s.new ≡ (spec.turn (spec.calls F-Foreign.answer) lim ci.now bodies.now s.old (F-Foreign.state env.old)).0 }
-    ensures state { F-Foreign.state env.new ≡ (spec.turn (spec.calls F-Foreign.answer) lim ci.now bodies.now s.old (F-Foreign.state env.old)).1 }
-    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.turn_trace (spec.calls F-Foreign.answer) ci.now bodies.now s.old (F-Foreign.state env.old)) }
+/// One turn of the drivers (`spec.turn`) from a quiet state, through the bindings: a request record on top
+/// served through `env`; else a move, its step's events told to `obs`. The state is left quiet
+/// (`spec.hushed`).
+fn turn_one<O: Binding, F: Foreign>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, obs: &mut O, env: &mut F, heed: bool) -> Option<Run>
+    requires { spec.trace_m (spec.State.m s.old) ≡ [] }
+    ensures { spec.as_moved result s.new ≡ spec.hushed (spec.turn (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) lim ci.now bodies.now s.old (O-Binding.state obs.old, F-Foreign.state env.old)).0 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.turn (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) lim ci.now bodies.now s.old (O-Binding.state obs.old, F-Foreign.state env.old)).1 }
+    ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.turn_trace (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) ci.now bodies.now s.old (O-Binding.state obs.old, F-Foreign.state env.old)) }
 {
     let mut top: Option<Box<Pending>> = None;
     core::mem::swap(&mut top, &mut s.pending);
     match top {
         Some(p) => serve(*p, s, env),
-        None => move_one(lim, ci, bodies, s),
+        None => move_one(lim, ci, bodies, s, obs, heed),
     }
 }
 
-/// The machine's run to its end through the binding `env` (`spec.s_run_with`), with room for `lim` callers;
-/// each activation spends its own fuel, as the recursion's do. How it ends, the machine left in `s`. The
-/// loop ends because each turn that goes on makes `spec.weight` smaller (`lemmas/Machine.antt`'s
-/// `turn-weight`).
-pub fn s_run_with<F: Foreign>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, env: &mut F) -> Run
-    ensures { result ≡ (spec.s_run_with (spec.calls F-Foreign.answer) lim ci.now bodies.now s.old (F-Foreign.state env.old)).0 }
-    ensures { spec.State.m s.new ≡ (spec.s_run_with (spec.calls F-Foreign.answer) lim ci.now bodies.now s.old (F-Foreign.state env.old)).1.0 }
-    ensures state { F-Foreign.state env.new ≡ (spec.s_run_with (spec.calls F-Foreign.answer) lim ci.now bodies.now s.old (F-Foreign.state env.old)).1.1 }
-    ensures trace { spec.backtrace s.new ≡ spec.s_trace_with (spec.calls F-Foreign.answer) lim ci.now bodies.now s.old (F-Foreign.state env.old) }
+/// The machine's run to its end through the bindings (`spec.s_run_with`), with room for `lim` callers; each
+/// activation spends its own fuel, as the recursion's do. The state's events so far are heard by `obs`
+/// first (`spec.heard_first`), then each step's are told to it as the step ends (answered if `heed`), and
+/// the state is left quiet; the foreign calls go to `env`. How it ends, the machine left in `s`. The loop
+/// ends because each turn that goes on makes `spec.weight` smaller (`lemmas/Machine.antt`'s `turn-weight`).
+pub fn s_run_to<O: Binding, F: Foreign>(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, obs: &mut O, env: &mut F, heed: bool) -> Run
+    ensures { result ≡ (spec.s_run_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) lim ci.now bodies.now s.old (spec.heard_first O-Binding.answer (spec.State.m s.old) (O-Binding.state obs.old) (F-Foreign.state env.old)).1).0 }
+    ensures { spec.State.m s.new ≡ spec.quiet_m (spec.s_run_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) lim ci.now bodies.now s.old (spec.heard_first O-Binding.answer (spec.State.m s.old) (O-Binding.state obs.old) (F-Foreign.state env.old)).1).1.0 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.s_run_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) lim ci.now bodies.now s.old (spec.heard_first O-Binding.answer (spec.State.m s.old) (O-Binding.state obs.old) (F-Foreign.state env.old)).1).1.1 }
+    ensures trace { spec.backtrace s.new ≡ spec.s_trace_with (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) lim ci.now bodies.now s.old (spec.heard_first O-Binding.answer (spec.State.m s.old) (O-Binding.state obs.old) (F-Foreign.state env.old)).1 }
 {
+    hear_trace(&mut s.m, obs);
     'run: loop {
-        if let Some(r) = turn_one(lim, ci, bodies, s, env) {
+        if let Some(r) = turn_one(lim, ci, bodies, s, obs, env, heed) {
             return r;
         }
     }
 }
 
-/// The machine's run to its end with the refusing binding (`spec.s_run`).
+/// The machine's run to its end with the refusing binding (`spec.s_run`): through the collecting binding
+/// (`s_run_to`), heard (`Lemmas.Hearing`'s `s_run_with-hears`), whose events go back into the state.
 pub fn s_run(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) -> Run
     ensures { result ≡ (spec.s_run lim ci.now bodies.now s.old).0 }
     ensures { spec.State.m s.new ≡ (spec.s_run lim ci.now bodies.now s.old).1 }
     ensures trace { spec.backtrace s.new ≡ spec.s_trace lim ci.now bodies.now s.old }
 {
+    let mut heard: Vec<Event> = Vec::new();
     let mut env = Refusing {};
-    s_run_with(lim, ci, bodies, s, &mut env)
+    let r = s_run_to(lim, ci, bodies, s, &mut heard, &mut env, false);
+    s.m.process.trace = heard;
+    r
 }
 
 /// Up to `n` turns through the binding `env` (`spec.s_listen_with`), stopping where the run stops or after
 /// the first turn that leaves an event in the process's trace: how the run ended, or none if it is still
-/// going, to go on from `s` (#921). A host that takes the events out of `s` at each pause (`take_events`)
-/// and performs them before it turns again delivers each one before the program's next move: the default
-/// binding's eager writes.
+/// going, to go on from `s` (#921). Each turn's events are told to a collecting binding (`turn_one`),
+/// heard (`Lemmas.Hearing`'s `turn-hears`), and go back into the state at the pause. A host that takes the
+/// events out of `s` at each pause (`take_events`) and performs them before it turns again delivers each
+/// one before the program's next move: the default binding's eager writes.
 pub fn s_listen_with<F: Foreign>(n: u64, lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State, env: &mut F) -> Option<Run>
     ensures { spec.as_moved result s.new ≡ (spec.s_listen_with (spec.calls F-Foreign.answer) n lim ci.now bodies.now s.old (F-Foreign.state env.old)).0 }
     ensures state { F-Foreign.state env.new ≡ (spec.s_listen_with (spec.calls F-Foreign.answer) n lim ci.now bodies.now s.old (F-Foreign.state env.old)).1 }
     ensures trace { spec.at_stop result (spec.backtrace s.new) ≡ spec.at_stop result (spec.s_listen_trace_with (spec.calls F-Foreign.answer) n lim ci.now bodies.now s.old (F-Foreign.state env.old)) }
 {
+    let mut heard: Vec<Event> = Vec::new();
+    core::mem::swap(&mut heard, &mut s.m.process.trace);
     let mut left = n;
     while left > 0 {
         left -= 1;
-        if let Some(r) = turn_one(lim, ci, bodies, s, env) {
+        if let Some(r) = turn_one(lim, ci, bodies, s, &mut heard, env, false) {
+            core::mem::swap(&mut heard, &mut s.m.process.trace);
             return Some(r);
         }
-        if s.m.process.trace.len() > 0 {
+        if heard.len() > 0 {
+            core::mem::swap(&mut heard, &mut s.m.process.trace);
             return None;
         }
     }
+    core::mem::swap(&mut heard, &mut s.m.process.trace);
     None
 }
 
@@ -4219,42 +4253,59 @@ pub fn start_state(fuel: u64, m: Machine) -> State
     State { code: 0, pc: 1, fuel: fuel, m: m, callers: Vec::new(), pending: None }
 }
 
-/// `Code` run by the machine in a process through the binding `env`, with room for as many callers as the
-/// host's `Semantics` allows (`spec.s_eval_ir_under`, #2415): `eval_ir_under`'s root on the machine, whose
-/// drivers serve each request record through `env`.
-pub fn s_eval_ir_under<F: Foreign>(sem: Semantics, fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (spec.s_eval_ir_under sem.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ (spec.s_eval_ir_under sem.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_under sem.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).2 }
+/// `Code` run by the machine in a process through the bindings `obs` and `env`, with room for `depth`
+/// callers (`spec.s_eval_ir_under`): the process's events heard by `obs` first, then each step's told to it
+/// (answered if `heed`), and the process comes back quiet. `s_eval_ir_under` and `s_eval_ir_with`'s run.
+fn s_eval_ir_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F, heed: bool) -> (Run, Process)
+    ensures { result.0 ≡ (spec.s_eval_ir_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.s_eval_ir_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).1 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.s_eval_ir_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).2 }
 {
     let mut s = start_state(fuel, entry(ci, p));
-    let r = s_run_with(sem.limits.call_depth as usize, ci, &None, &mut s, env);
+    let r = s_run_to(depth as usize, ci, &None, &mut s, obs, env, heed);
     (r, s.m.process)
 }
 
+/// `Code` run by the machine in a process through what the host gives it, `env` (an `Env`, #2415), with room
+/// for as many callers as its `Semantics` allows (`spec.s_eval_ir_under`): `eval_ir_under`'s root on the
+/// machine. Its events go to `env.binding` as each step ends, its foreign calls to `env.foreign` as the
+/// drivers serve each request record, and the process comes back quiet.
+pub fn s_eval_ir_under<B: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut Env<B, F>) -> (Run, Process)
+    ensures { result.0 ≡ (spec.s_eval_ir_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.s_eval_ir_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).1 }
+    ensures state { (B-Binding.state env.new.binding, F-Foreign.state env.new.foreign) ≡ (spec.s_eval_ir_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).2 }
+    ensures semantics { env.new.semantics ≡ env.old.semantics }
+{
+    s_eval_ir_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign, true)
+}
+
 /// `Code` run by the machine in a process through the binding `env` (`spec.s_eval_ir_with`, #2479), at the
-/// `cli` profile's call depth: `eval_ir_with`'s root on the machine.
+/// `cli` profile's call depth: `eval_ir_with`'s root on the machine. Its events are told to a collecting
+/// binding, heard (`Lemmas.Hearing`'s `s_under-hears`), and go back into the process.
 pub fn s_eval_ir_with<F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
     ensures { result.0 ≡ (spec.s_eval_ir_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).0 }
     ensures { result.1 ≡ (spec.s_eval_ir_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1 }
     ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).2 }
 {
-    s_eval_ir_under(semantics::profile::cli(), fuel, ci, p, env)
+    let mut heard: Vec<Event> = Vec::new();
+    let (r, mut q) = s_eval_ir_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, &mut heard, env, false);
+    q.trace = heard;
+    (r, q)
 }
 
-/// A statement's code run by the machine with the program's bodies through the binding `env`, with room
-/// for as many callers as the host's `Semantics` allows (`spec.s_eval_ir_in_under`, #2415):
-/// `eval_ir_in_under`'s root on the machine.
-pub fn s_eval_ir_in_under<F: Foreign>(sem: Semantics, fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (spec.s_eval_ir_in_under sem.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ (spec.s_eval_ir_in_under sem.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_in_under sem.limits.call_depth (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).2 }
+/// A statement's code run by the machine with the program's bodies through the bindings `obs` and `env`,
+/// with room for `depth` callers (`spec.s_eval_ir_in_under`): the run sees no bodies in its process, and
+/// they come back after. `s_eval_ir_in_under` and `s_eval_ir_in_with`'s run.
+fn s_eval_ir_in_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F, heed: bool) -> (Run, Process)
+    ensures { result.0 ≡ (spec.s_eval_ir_in_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.s_eval_ir_in_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).1 }
+    ensures state { (O-Binding.state obs.new, F-Foreign.state env.new) ≡ (spec.s_eval_ir_in_under depth (spec.both (spec.heeded heed O-Binding.answer) F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace p), F-Foreign.state env.old)).2 }
 {
     let mut p = p;
     let mut bodies: Option<Vec<Code>> = None;
     core::mem::swap(&mut bodies, &mut p.store.bodies);
     let mut s = start_state(fuel, entry(ci, p));
-    let r = s_run_with(sem.limits.call_depth as usize, ci, &bodies, &mut s, env);
+    let r = s_run_to(depth as usize, ci, &bodies, &mut s, obs, env, heed);
     let r = match r {
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
@@ -4264,15 +4315,32 @@ pub fn s_eval_ir_in_under<F: Foreign>(sem: Semantics, fuel: u64, ci: &Code, p: P
     (r, q)
 }
 
+/// A statement's code run by the machine with the program's bodies through what the host gives it, `env`
+/// (an `Env`, #2415), with room for as many callers as its `Semantics` allows (`spec.s_eval_ir_in_under`):
+/// `eval_ir_in_under`'s root on the machine. Its events go to `env.binding` as each step ends, its foreign
+/// calls to `env.foreign`, and the process comes back quiet.
+pub fn s_eval_ir_in_under<B: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut Env<B, F>) -> (Run, Process)
+    ensures { result.0 ≡ (spec.s_eval_ir_in_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.s_eval_ir_in_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).1 }
+    ensures state { (B-Binding.state env.new.binding, F-Foreign.state env.new.foreign) ≡ (spec.s_eval_ir_in_under env.old.semantics.limits.call_depth (spec.both B-Binding.answer F-Foreign.answer) fuel ci.now p (prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding) (prs.Process.trace p), F-Foreign.state env.old.foreign)).2 }
+    ensures semantics { env.new.semantics ≡ env.old.semantics }
+{
+    s_eval_ir_in_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign, true)
+}
+
 /// A statement's code run by the machine with the program's bodies through the binding `env`
 /// (`spec.s_eval_ir_in_with`, #2479), at the `cli` profile's call depth: `eval_ir_in_with`'s root on the
-/// machine.
+/// machine. Its events are told to a collecting binding, heard (`s_in_under-hears`), and go back into the
+/// process.
 pub fn s_eval_ir_in_with<F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
     ensures { result.0 ≡ (spec.s_eval_ir_in_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).0 }
     ensures { result.1 ≡ (spec.s_eval_ir_in_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).1 }
     ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_in_with (spec.calls F-Foreign.answer) fuel ci.now p (F-Foreign.state env.old)).2 }
 {
-    s_eval_ir_in_under(semantics::profile::cli(), fuel, ci, p, env)
+    let mut heard: Vec<Event> = Vec::new();
+    let (r, mut q) = s_eval_ir_in_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, &mut heard, env, false);
+    q.trace = heard;
+    (r, q)
 }
 
 /// `Code` run by the machine in a process (`spec.s_eval_ir`): `eval_ir`'s root on the machine.
