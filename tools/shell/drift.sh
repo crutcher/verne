@@ -34,7 +34,8 @@
 # something does, and 2 for a bad argument or a Julia that doesn't run. Each Julia takes about 5 minutes
 # (2026-12-25), most of it the corpus's 600-odd starts of Julia, one at a time.
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/drift.sh)
 cd "$root"
 
 out_root=
