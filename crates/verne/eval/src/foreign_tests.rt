@@ -3,7 +3,7 @@
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 
 use base::values::{Exception, Outcome, Value};
-use crate::foreign::{call_request, decode, global_request, outcome_of, taken, Buffer, Filling, Foreign, Refusal, Refusing, Reply, Request, Write};
+use crate::foreign::{call_request, codec_cell, decode, global_request, outcome_of, taken, Buffer, Foreign, Poking, Refusal, Refusing, Reply, Request, Write};
 use crate::process::{add_decl, start_defs, Cell, Defs};
 use types::{Decl, NO_WRAPPER};
 use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, STRING, UINT8};
@@ -26,7 +26,24 @@ fn request(entry: Option<&[u8]>) -> Request {
     vs.push(Value::Nothing);
     vs.push(Value::Nothing);
     vs.push(Value::Int(7));
-    call_request(&static_parts(entry, 1), vs)
+    call_request(&start_defs(), &[], &static_parts(entry, 1), vs)
+}
+
+/// A pointer into cell `c` at offset `o` (its declaration doesn't matter here).
+fn ptr_into(c: u32, o: u64) -> Value {
+    Value::Ptr(0, o, Box::new((Some(c), b"Ptr{Int64}".to_vec())))
+}
+
+/// `ccall(:NAME, Cvoid, (Ptr{Int64},), p)`'s operands, `p` each of the pointers `ps` in turn.
+fn ptr_operands(ps: &[Value]) -> Vec<Value> {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(Value::Nothing);
+    vs.push(Value::Nothing);
+    vs.push(Value::Nothing);
+    for p in ps {
+        vs.push(p.clone());
+    }
+    vs
 }
 
 /// A reply as a number: 1 refused as unbound, 2 as a computed pointer, 3 for its signature, 4 a value, 5
@@ -171,11 +188,11 @@ fn cell_buffer() -> Vec<Buffer> {
     bs
 }
 
-/// A binding's writes are taken against the heap (#3378), with the filling binding as the writer: a write
-/// outside the request's buffers is refused before anything is written (R4814); one into a buffer whose
-/// cell the codec can't read back is refused at that cell (R4813); a cell of a struct of bits fields takes
-/// the written bytes (#3378, layer b2); a reply that writes nothing leaves the heap; and no cell outside the
-/// buffers changes.
+/// A binding's writes are taken against the heap (#3378), with the poking binding writing through a real
+/// `Ptr` (#3380): a write outside the request's buffers is refused before anything is written (R4814); one
+/// into a buffer whose cell the codec can't read back is refused at that cell (R4813); a cell of a struct of
+/// bits fields takes the bytes written where the pointer points; a reply that writes nothing leaves the
+/// heap; and no cell outside the buffers changes.
 #[test]
 #[partial]
 fn writes_are_taken() -> u8
@@ -186,24 +203,41 @@ fn writes_are_taken() -> u8
         total_if { ⊤ }
     {
         let ds = start_defs();
-        let mut env = Filling {};
+        let mut env = Poking {};
         // No buffer named: the write lies outside the request's buffers.
         let mut h = one_cell();
-        let r = env.call(request(Some(b"fill")));
-        expect_that_pure!(log, taken(Vec::new(), false, b"fill".to_vec(), r, &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4814))));
+        let mut one: Vec<u8> = Vec::new();
+        one.push(1);
+        let mut ws: Vec<Write> = Vec::new();
+        ws.push(Write { buffer: 0, offset: 0, bytes: one });
+        expect_that_pure!(log, taken(Vec::new(), false, b"poke".to_vec(), Reply::Returned(Value::Nothing, ws), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4814))));
         expect_that_pure!(log, first_field(&h), eq(Value::Int(7)));
         // Cell 0's buffer named, but its declaration has no field to read eight bytes into.
-        let r = env.call(request(Some(b"fill")));
-        expect_that_pure!(log, taken(cell_buffer(), false, b"fill".to_vec(), r, &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4813))));
+        let q = Request { global: false, entry: Some(b"poke".to_vec()), conv: Vec::new(), nreq: 0, nargs: 1, operands: ptr_operands(&[ptr_into(0, 0)]), buffers: cell_buffer() };
+        let r = env.call(q);
+        expect_that_pure!(log, taken(cell_buffer(), false, b"poke".to_vec(), r, &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4813))));
         expect_that_pure!(log, h.len(), eq(1));
         expect_that_pure!(log, first_field(&h), eq(Value::Int(7)));
-        // Declared `R(x::Int64)`, the cell takes the written byte (#3378, layer b2): its field is now 1.
+        // Declared `R(x::Int64)`, the cell takes the byte written where the pointer points: at offset 0 its
+        // field is 1, and then at offset 1, 1 + 256.
         let (ds64, d) = typed_defs(&[INT64]);
         let mut h64 = cell_of(d);
-        let r = env.call(request(Some(b"fill")));
-        expect_that_pure!(log, taken(cell_buffer(), false, b"fill".to_vec(), r, &ds64, &mut h64), eq(Outcome::Ok(Value::Nothing)));
+        let f = static_parts(Some(b"poke"), 1);
+        let q = call_request(&ds64, &h64, &f, ptr_operands(&[ptr_into(0, 0)]));
+        let bufs = q.buffers.clone();
+        let r = env.call(q);
+        expect_that_pure!(log, taken(bufs, false, b"poke".to_vec(), r, &ds64, &mut h64), eq(Outcome::Ok(Value::Nothing)));
         expect_that_pure!(log, h64.len(), eq(1));
         expect_that_pure!(log, first_field(&h64), eq(Value::Int(1)));
+        let q = call_request(&ds64, &h64, &f, ptr_operands(&[ptr_into(0, 1)]));
+        let bufs = q.buffers.clone();
+        let r = env.call(q);
+        expect_that_pure!(log, taken(bufs, false, b"poke".to_vec(), r, &ds64, &mut h64), eq(Outcome::Ok(Value::Nothing)));
+        expect_that_pure!(log, first_field(&h64), eq(Value::Int(257)));
+        // With no pointer among its operands, it writes nothing, and the heap is left.
+        let r = env.call(request(Some(b"poke")));
+        expect_that_pure!(log, taken(cell_buffer(), false, b"poke".to_vec(), r, &ds64, &mut h64), eq(Outcome::Ok(Value::Nothing)));
+        expect_that_pure!(log, first_field(&h64), eq(Value::Int(257)));
         // A computed pointer is refused by name, and a reply that writes nothing leaves the heap.
         let r = env.call(request(None));
         expect_that_pure!(log, taken(cell_buffer(), false, Vec::new(), r, &ds, &mut h), eq(Outcome::Thrown(Exception::ForeignUnbound(false, Vec::new()))));
@@ -213,9 +247,41 @@ fn writes_are_taken() -> u8
     }).finish()
 }
 
-/// The codec reads a cell's fields from a buffer by its declaration's field types (#3378, layer b2): each
-/// little-endian at its offset, a multiple of its size, with no byte left over. A padded layout, a `Bool`
-/// byte other than 0 or 1, a field it doesn't read, and a buffer of another length give none.
+/// A request carries a buffer for each cell its pointer operands point into (#3380, ADR 0010 case 0007):
+/// the cell's bytes, once for a cell two pointers point into, and none for a cell the codec doesn't read
+/// and write, or a pointer into no cell.
+#[test]
+#[partial]
+fn buffers_are_read_through_pointers() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (ds64, d) = typed_defs(&[INT64]);
+        let mut h = cell_of(d);
+        // A cell whose field holds a `String`: the codec has no bytes for it.
+        let mut fs: Vec<Value> = Vec::new();
+        fs.push(Value::Str(Box::new(b"x".to_vec())));
+        h.push(Cell { decl: d, name: b"R".to_vec(), fields: fs });
+        let f = static_parts(Some(b"f"), 3);
+        let none = Value::Ptr(0, 8, Box::new((None, b"Ptr{Int64}".to_vec())));
+        let q = call_request(&ds64, &h, &f, ptr_operands(&[ptr_into(0, 0), none, ptr_into(0, 8)]));
+        expect_that_pure!(log, q.buffers.len(), eq(1));
+        if q.buffers.len() == 1 {
+            expect_that_pure!(log, q.buffers[0].place, eq(0));
+            expect_that_pure!(log, q.buffers[0].bytes.clone(), eq([7u8, 0, 0, 0, 0, 0, 0, 0].to_vec()));
+        }
+        if h.len() == 2 {
+            expect_that_pure!(log, codec_cell(&ds64, &h[0]), eq(true));
+            expect_that_pure!(log, codec_cell(&ds64, &h[1]), eq(false));
+        }
+        let q = call_request(&ds64, &h, &f, ptr_operands(&[ptr_into(1, 0), ptr_into(5, 0)]));
+        expect_that_pure!(log, q.buffers.len(), eq(0));
+        Ok(())
+    }).finish()
+}
+
 #[test]
 #[partial]
 fn codec_reads_bits_fields() -> u8

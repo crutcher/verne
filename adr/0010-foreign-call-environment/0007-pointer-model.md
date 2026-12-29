@@ -8,7 +8,9 @@
   the buffers and reads each back into its cell through a codec, a write outside the buffers refused, R4814 (R4812 lifted),
   and the frame rule, `lemmas/WriteBack.antt`: only named cells change); the codec (#3378's third layer:
   a cell's primitive bits fields read back by their declared types, the round trip with `types`' ValueHash
-  image proved, `lemmas/Codec.antt`; any other cell refused, R4813).
+  image proved, `lemmas/Codec.antt`; any other cell refused, R4813); `Ptr` as a value (#3380's second
+  layer); a `Ptr` into a cell (#3380's third layer: `jl_value_ptr` answered by eval, a ccall's pointer
+  operands as buffers, `pointerref` and `pointerset` through the cell, `specs/PointerCells.antt`).
   Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a
   request, case 0004) and #3380 (`Ptr` as a value, with named refusals). `Ptr` over `Memory`
   (#2058, #2059) and Random's dSFMT entries (#3289) follow as feature work.
@@ -58,9 +60,13 @@ so its `Ptr` is made in Julia before the call. Julia code then uses it as a numb
   store or copy through a `Ptr` reads and writes at the element's own width. Another width (doubles
   read from `Vector{UInt128}` storage, as `MersenneTwister.jl:181` does) is refused by code, until a
   ranked program needs a byte view of isbits memory.
+- **`pointer_from_objref`** (amended by the maintainer's answer to #3380's first question, 2026-12-28):
+  allowed for a heap cell the foreign codec reads and writes, as a pointer at offset 0 into it, so that
+  `unsafe_convert(Ptr{T}, ::RefValue{T})` works as in rc2. Eval answers its entry, `jl_value_ptr`,
+  itself, as Julia's codegen does; any other object is refused, R4825.
 - **Refused by code** (each a registered refusal, `tests/refusals/registry.tsv`, when #3380 builds it):
-  `pointer_from_objref`; a `Ptr` to an object that isn't isbits memory; an integer that maps to no
-  handle; a load or store through the null pointer, out of bounds, or at another width; and, until
+  a `Ptr` to an object that isn't isbits memory (R4825); an integer that maps to no handle; a load or
+  store through the null pointer (R4827), out of bounds (R4828), or at another width (R4829); and, until
   `Ptr` over `Memory` lands, `pointer` of an array.
 
 **Alternatives.** Option A, a `Ptr` as a heap address, makes the store byte-addressed with an interval

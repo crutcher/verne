@@ -40,7 +40,8 @@ test("malformed tables are refused, by line", () => {
   expect(() => parse(table("a\ta\t=b\tfalse\tfalse\t1\t-\t-"))).toThrow(/names no op row/);
   expect(() => parse(table("a\ta\top\tmaybe\tfalse\t1\t-\t-"))).toThrow(/true or false/);
   expect(() => parse(table("a\ta\top\tfalse\tfalse\t1\t-\tshiny"))).toThrow(/unknown flag/);
-  expect(() => parse(table("a\ta\tintrinsic\tfalse\tfalse\t1\t-\tcore"))).toThrow(/no flags/);
+  expect(() => parse(table("a\ta\tintrinsic\tfalse\tfalse\t1\t-\tcore"))).toThrow(/only the flag proc/);
+  expect(parse(table("a\ta\tintrinsic\tfalse\tfalse\t1\t-\tproc"))[0]?.flags.has("proc")).toBe(true);
   expect(() => parse(table("a\tCore.Intrinsics.b\top\tfalse\tfalse\t1\t-\t-", "b\tb\tintrinsic\tfalse\tfalse\t1\t1\t-"))).toThrow(/derived/);
 });
 
