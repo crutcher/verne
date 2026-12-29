@@ -235,15 +235,24 @@ their own past the bindings' (Julia's `@_n`); `while` jumps back to its conditio
 `pop_exception` to the outermost `catch` block left, then one `leave` of the handlers, innermost first), and
 `return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. A `try` with a `finally` (`finally_node`, the head `KwFinally`) is lowered as `linear_ir.jl:563` does: `enter` the handler, a tag slot set to `-1`, the body in a `try` block, its value into a merge slot, `leave`; a `break`, `continue` or `return` that leaves the body goes through the block instead (`enter_finally`, as `enter_finally_block`, `linear_ir.jl:226`): it sets the tag to its exit's number, a `return` its value into the `finally`'s value slot, then pops and leaves to the handler and jumps to the block's normal copy. On a throw the handler runs a copy of the block, then `Base.rethrow()`; the normal copy is followed by a test of the tag for each exit, which takes it (`fin_dispatch`). `Ctx.finals` holds each enclosing `finally`'s normal copy's label and depth, `Build.fins` its slots and exits so far. Unlike rc1, a `finally` takes one value slot for its `return`s, not one at each `return`, and a block without effects isn't dropped (rc1's `code_trivially_effect_free`). Labels, Slots and Operands cover these forms. `reval` runs them (`catch_r`, `finally_r`, `the_exc_r`): a throw that eval's `catchable` allows goes to the catch block, an `else` runs when there was none, and a `finally`'s block runs on every way out but a throw no program may catch or running out of fuel, after a throw handling it (`RCtx.caught`); `the_exception` gives the value a catch sees, as eval's does (`exception_value`, #2898). `Refine` doesn't cover them yet: its walk is as from no open handler, a throw ending it, so `SuppNode` is `⊥` for `KwCatch`, `KwFinally` and `KwTry` until the catching walk's simulation (#2959); a loop's value is a result
 slot of its own, which a `break` sets before its jump and the loop reads past its exit (#962), to its value's (`break _ v`) or `nothing`; a block's locals are made undefined as it is entered
-(`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
+(`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it.
+
+A keyword call saves the callee first, then positional and inline values in source order.
+`source_operand` gives each bare name a one-expression block. This makes it a computed
+operand, so `call_of` saves a named callee and `prep` saves a named argument. In rc2,
+a later assignment could change either read (#3596, ADR 0001 case 0015). A signature
+keeps its parameter names. Its default expressions can contain calls of their own.
+
+The underlying call (#379) has its arguments
 sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values; desugaring
 names each entry of a block, `y` as `y = y` and `a.c` as `c = a.c`, `call_entry`, #2046); Julia's first
 pass (`prep`) evaluates, in source order, each that isn't a name or a literal, positional or keyword;
 then the keywords' `NamedTuple` type, `Core.apply_type(Core.NamedTuple, Core.tuple(:a, …))` of their
 names, inline then the blocks' (`kw_names`, `kw_type`; reval's `kw_type_r`; `Refine`'s `kw-type-sim`);
 then the keyword values, in the same order, their tuple, and the type called on it, the named tuple
-(`Refine`'s `main-step`); then `Core.kwcall(nt, f, positional...)`, the names and literals among the
-positional arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes
+(`Refine`'s `main-step`), then `Core.kwcall(nt, f, positional...)`. The raw tree evaluator's
+M4 claim concerns direct trees before source preparation.
+`eval_ir` throws Julia's `MethodError` for a builtin that takes no
 keywords. The tree evaluator's M4 claim (`Front`) covers keyword calls (#2046, option B): the tree
 evaluator builds and interns the named tuple's type as `reval` does (`call-kw-corr`).
 `f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`, #940):
@@ -298,8 +307,8 @@ and `getfield(next, 2)`, the variable taking the element (`take_slot`, `take_glo
 as Julia's (`loop_for`'s `later`). Differences from Julia 1.14's statements,
 kept until the values exist (#368): a global is assigned directly where Julia has `declare_global` and
 `convert` (M6). A call of a global of Main is 1.14's: the callee read into a statement of its own first
-(`%1 = Main.f`), then the arguments, then the call of the value read (#667); a keyword call reads
-`Main.f` last, just before `Core.kwcall`, as 1.14 does (#700). A call of a local (#745) is the same code
+(`%1 = Main.f`), then the arguments, then the call of the value read (#667). A keyword call reads
+the saved callee just before `Core.kwcall` (#3596). A call of a local (#745) is the same code
 with the local's slot for `Main.f` (`call_read`, `kw_node`, which take the callee's operand): the slot is
 read into a statement of its own before the arguments, so `h((h = println; 1))` calls what `h` was, and
 an undefined `h` throws before any argument. 1.14 reads it there too when an argument could change it or

@@ -3930,20 +3930,58 @@ source_app bind g b = cond bind (e_app g b) (elim (discard_lhs g) [
   | some sp ↦ e_app (e_head Block sp) b
   | none ↦ e_app g b ])
 
+-- Julia 1.14 defers names in keyword calls until after later arguments can change them
+-- (#3596, ADR 0001 case 0015). A block around a read gives it its own statement. The
+-- callee is then a computed callee, bound first by call_of. prep evaluates positional
+-- and inline reads in order. The parameters after a semicolon already run last.
+abbrev pub keyword_call : Expr → Bool
+keyword_call (e_app f a) =
+  ((kw_shaped a || doc_root Parameters a) && doc_root Call f) || keyword_call f
+keyword_call other = false
+
+-- The application spine under preparation. A signature (1) uses the same syntax as
+-- a call (2 for one with keywords). Its defaults can themselves contain calls.
+abbrev pub source_mode : Bool → Expr → ℕ
+source_mode sig e = cond sig 1 (cond (keyword_call e) 2 0)
+
+-- A semicolon in @ccall separates the variadic part of its signature.
+abbrev pub foreign_signature : Expr → Bool
+foreign_signature (e_app f m) =
+  (head_is Macrocall f && elim (macro_name_of m) [ | some t ↦ same t (bytes "@ccall") | none ↦ false ])
+  || foreign_signature f
+foreign_signature other = false
+
+abbrev pub signature_child : ℕ → Expr → Bool
+signature_child mode f = foreign_signature f || head_is (HeadToken Eq) f || head_is (HeadToken KwFunction) f
+  || (eqb mode 1 && (head_is (HeadToken KwWhere) f || head_is (HeadToken ColonColon) f))
+
+abbrev pub read_here : Expr → Expr
+read_here (e_sym x sp) = e_app (e_head Block sp) (e_sym x sp)
+read_here other = other
+
+abbrev pub source_operand : Expr → Expr
+source_operand (e_app (e_app e_kw k) v) = e_app (e_app e_kw k) (read_here v)
+source_operand other = read_here other
+
 -- Source comparisons use the program's bindings. A quote is data. Each module starts
 -- with its own scope, and only the enclosing scope survives a module body.
-abbrev pub source_in : MacroScope → Bool → Bool → Expr → Expr × MacroScope
-source_in s active bind (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a, s)
+abbrev pub call_operand : ℕ → Expr → Expr
+call_operand mode b = cond (eqb mode 2) (source_operand b) b
+
+abbrev pub source_in : MacroScope → Bool → Bool → ℕ → Expr → Expr × MacroScope
+source_in s active bind mode (e_app f a) = cond (head_is (HeadToken KwQuote) f) (e_app f a, s)
   (cond (head_is Macrocall f) (macro_prefix s f a, s)
     (elim (module_scope f) [
-      | some std ↦ (e_app f (source_in (standard_scope std) true false a).0, s)
-      | none ↦ let (g, u) = source_in s active bind f in
-               let (b, v) = source_in (cond active (note_macro u g a) u) (active && not (eqb (import_list a) 0)) (binder_child bind g) a in (source_app bind g b, v) ]))
-source_in s active bind (e_head Comparison sp) = (e_global (bytes "Core") (bytes "#comparison") sp, s)
-source_in s active bind other = (other, s)
+      | some std ↦ (e_app f (source_in (standard_scope std) true false 0 a).0, s)
+      | none ↦ let (g, u) = source_in s active bind mode f in
+               let child = source_mode (signature_child mode g) a in
+               let (b, v) = source_in (cond active (note_macro u g a) u) (active && not (eqb (import_list a) 0)) (binder_child bind g) child a in
+               (source_app bind g (call_operand mode b), v) ]))
+source_in s active bind mode (e_head Comparison sp) = (e_global (bytes "Core") (bytes "#comparison") sp, s)
+source_in s active bind mode other = (other, s)
 
 abbrev pub source : Expr → Expr
-source e = (source_in (standard_scope true) true false e).0
+source e = (source_in (standard_scope true) true false (source_mode false e) e).0
 
 abbrev pub program : Option Expr → Option Expr
 program (some e) = some (source e)

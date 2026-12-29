@@ -6,6 +6,7 @@ What `lower` claims, and how each claim stands (#369; the format is `tools/types
 |---|---|---|---|
 | `lower.source-chain` | `source` distinguishes source comparisons from M4 builtin chains. `links` emits a scoped call per scalar link, sharing compound middle operands and short-circuiting (#2265). | proved: `links` | |
 | `lower.source-macros` | `prepare` tracks Base and explicit macro aliases per source module before shortcuts run (#3030) | proved: `macros::prepare` | |
+| `lower.source-keywords` | `source_in` gives names in the callee, positional arguments and inline values their own reads in keyword calls (#3596, case 0015) | proved: `macros::source_in` | |
 | `lower.source-tree` | `to_expr` prepares each parsed expression for source lowering before validation, including a prefix before a parse error. | proved: `to_expr` | |
 | `lower.resolve` | `resolve` is `specs.resolve`, Julia's scope rules | proved: `resolve` | |
 | `lower.discard` | A write to an all-underscore name has only its value (#3625). | proved: `macros::source_app` | |
