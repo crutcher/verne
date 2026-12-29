@@ -4,10 +4,13 @@
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 
 use base::values::{Exception, Outcome, Value};
-use crate::foreign::{call_request, codec_cell, decode, global_request, outcome_of, taken, Alloc, Buffer, Foreign, Poking, Refusal, Refusing, Reply, Request, Write};
-use crate::process::{add_decl, start_defs, Cell, Defs};
+use crate::eval_ir::{eval_ir_with, s_eval_ir_with, Run};
+use crate::foreign::{call_request, cell_bytes, codec_cell, decode, global_request, outcome_of, taken, Alloc, Buffer, Foreign, Poking, Refusal, Refusing, Reply, Request, Write};
+use crate::process::{add_decl, start, start_defs, Cell, Defs, Event, Process};
+use crate::store;
+use ir::{CodeInfo, Operand, Stmt};
 use types::{Decl, NO_WRAPPER};
-use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, STRING, UINT8};
+use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, STRING, UINT8, UINT16, UINT32, UINT64, UINT128};
 
 /// A foreign call's static parts: `ccall`'s, of `n` arguments.
 fn static_parts(entry: Option<&[u8]>, n: usize) -> ir::Foreign {
@@ -203,6 +206,17 @@ fn decoded(ts: &[u32], bs: &[u8]) -> Option<Vec<Value>> {
     }
 }
 
+/// A cell of declaration `d` holding the fields `fs`.
+fn cell_with(d: u32, fs: &[Value]) -> Cell {
+    Cell { decl: d, name: b"R".to_vec(), fields: fs.to_vec() }
+}
+
+/// The bytes the codec writes for a cell of a struct whose fields have the types `ts` and hold `fs`.
+fn encoded(ts: &[u32], fs: &[Value]) -> Option<Vec<u8>> {
+    let (ds, d) = typed_defs(ts);
+    cell_bytes(&ds, &cell_with(d, fs))
+}
+
 /// A buffer read from cell 0: its eight bytes.
 fn cell_buffer() -> Vec<Buffer> {
     let mut bs: Vec<Buffer> = Vec::new();
@@ -326,16 +340,171 @@ fn codec_reads_bits_fields() -> u8
         let mut wide: Vec<Value> = Vec::new();
         wide.push(Value::Int128(1, 3));
         expect_that_pure!(log, decoded(&[INT128], &[3u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]), eq(Some(wide)));
-        // A `Bool` and a `Char`.
-        let mut bc: Vec<Value> = Vec::new();
-        bc.push(Value::Char(1627389952));
-        bc.push(Value::Bool(true));
-        expect_that_pure!(log, decoded(&[CHAR, BOOL], &[0u8, 0, 0, 97, 1]), eq(Some(bc)));
-        // Refused: a `Bool` byte of 2; a `Char` after a `Bool` (padded); a `String` field; a byte short.
+        // A `Char` and a `Bool`, which three bytes of padding end (#3517); without them the buffer is short.
+        let bc = [Value::Char(1627389952), Value::Bool(true)];
+        expect_that_pure!(log, decoded(&[CHAR, BOOL], &[0u8, 0, 0, 97, 1, 0, 0, 0]), eq(Some(bc.to_vec())));
+        expect_that_pure!(log, decoded(&[CHAR, BOOL], &[0u8, 0, 0, 97, 1]), eq(None));
+        // The padding isn't read, whatever it holds.
+        let cb = [Value::Bool(true), Value::Char(1627389952)];
+        expect_that_pure!(log, decoded(&[BOOL, CHAR], &[1u8, 9, 9, 9, 0, 0, 0, 97]), eq(Some(cb.to_vec())));
+        // Refused: a `Bool` byte of 2, alone and before padding; a `String` field, alone and after a field the
+        // codec reads; a byte short, and one too many.
         expect_that_pure!(log, decoded(&[BOOL], &[2u8]), eq(None));
-        expect_that_pure!(log, decoded(&[BOOL, CHAR], &[1u8, 0, 0, 0, 0, 0, 0, 97]), eq(None));
+        expect_that_pure!(log, decoded(&[BOOL, CHAR], &[2u8, 0, 0, 0, 0, 0, 0, 97]), eq(None));
         expect_that_pure!(log, decoded(&[STRING], &[0u8, 0, 0, 0, 0, 0, 0, 0]), eq(None));
+        expect_that_pure!(log, decoded(&[INT8, STRING], &[0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), eq(None));
         expect_that_pure!(log, decoded(&[INT64], &[7u8, 0, 0, 0, 0, 0, 0]), eq(None));
+        expect_that_pure!(log, decoded(&[INT64], &[7u8, 0, 0, 0, 0, 0, 0, 0, 0]), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// The codec writes a cell's fields where rc2 lays them out, padded or not (#3517), and reads them back.
+/// The bytes are those rc2's instance of a mutable struct of these fields holds, read through a pointer
+/// after its memory was filled with zeros and its fields set.
+#[test]
+#[partial]
+fn the_codec_lays_a_cell_out_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // Padding between the fields.
+        let ts = [INT8, INT64];
+        let fs = [Value::Int8(255), Value::Int(72623859790382856)];
+        let bs = [255u8, 0, 0, 0, 0, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1];
+        expect_that_pure!(log, encoded(&ts, &fs), eq(Some(bs.to_vec())));
+        expect_that_pure!(log, decoded(&ts, &bs), eq(Some(fs.to_vec())));
+        // After the last.
+        let ts = [INT64, INT8];
+        let fs = [Value::Int(7), Value::Int8(9)];
+        let bs = [7u8, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0];
+        expect_that_pure!(log, encoded(&ts, &fs), eq(Some(bs.to_vec())));
+        expect_that_pure!(log, decoded(&ts, &bs), eq(Some(fs.to_vec())));
+        // Both, with fields of 1, 2 and 4 bytes.
+        let ts = [INT8, INT16, UINT8, INT32, BOOL];
+        let fs = [Value::Int8(1), Value::Int16(515), Value::UInt8(4), Value::Int32(84281096), Value::Bool(true)];
+        let bs = [1u8, 0, 3, 2, 4, 0, 0, 0, 8, 7, 6, 5, 1, 0, 0, 0];
+        expect_that_pure!(log, encoded(&ts, &fs), eq(Some(bs.to_vec())));
+        expect_that_pure!(log, decoded(&ts, &bs), eq(Some(fs.to_vec())));
+        // A field of 16 bytes, which is aligned to 16.
+        let ts = [INT8, INT128, UINT16];
+        let fs = [Value::Int8(1), Value::Int128(1, 3), Value::UInt16(1286)];
+        let bs = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        expect_that_pure!(log, encoded(&ts, &fs), eq(Some(bs.to_vec())));
+        expect_that_pure!(log, decoded(&ts, &bs), eq(Some(fs.to_vec())));
+        // A `Bool`, a `Char` and a `Float64`.
+        let ts = [BOOL, CHAR, FLOAT64, UINT8];
+        let fs = [Value::Bool(true), Value::Char(1627389952), Value::Float(1.5), Value::UInt8(7)];
+        let bs = [1u8, 0, 0, 0, 0, 0, 0, 97, 0, 0, 0, 0, 0, 0, 248, 63, 7, 0, 0, 0, 0, 0, 0, 0];
+        expect_that_pure!(log, encoded(&ts, &fs), eq(Some(bs.to_vec())));
+        expect_that_pure!(log, decoded(&ts, &bs), eq(Some(fs.to_vec())));
+        // Unsigned fields of every width.
+        let ts = [UINT16, UINT32, UINT64, UINT128, UINT8];
+        let fs = [Value::UInt16(258), Value::UInt32(50595078), Value::UInt64(506664896818842894), Value::UInt128(1, 5), Value::UInt8(15)];
+        let bs = [2u8, 1, 0, 0, 6, 5, 4, 3, 14, 13, 12, 11, 10, 9, 8, 7, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        expect_that_pure!(log, encoded(&ts, &fs), eq(Some(bs.to_vec())));
+        expect_that_pure!(log, decoded(&ts, &bs), eq(Some(fs.to_vec())));
+        // No fields: no bytes.
+        expect_that_pure!(log, encoded(&[], &[]), eq(Some(Vec::new())));
+        expect_that_pure!(log, decoded(&[], &[]), eq(Some(Vec::new())));
+        // Not written: a field of another type than declared, one the codec doesn't read, and too few or too many.
+        expect_that_pure!(log, encoded(&[INT8, INT64], &[Value::Int8(1), Value::Int32(2)]), eq(None));
+        expect_that_pure!(log, encoded(&[INT8, STRING], &[Value::Int8(1), Value::Str(Box::new(b"x".to_vec()))]), eq(None));
+        expect_that_pure!(log, encoded(&[INT8, INT64], &[Value::Int8(1)]), eq(None));
+        expect_that_pure!(log, encoded(&[INT8], &[Value::Int8(1), Value::Int(2)]), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// A write into a padded cell's buffer (#3517): into its second field, which it changes alone; into the
+/// padding, which changes nothing a program can read; and one that leaves a `Bool` byte of 2, refused with
+/// the cell as it was (R4813).
+#[test]
+#[partial]
+fn writes_reach_a_padded_cell() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (ds, d) = typed_defs(&[BOOL, INT64]);
+        let before = [Value::Bool(true), Value::Int(2)];
+        let mut h: Vec<Cell> = Vec::new();
+        h.push(cell_with(d, &before));
+        let f = static_parts(Some(b"write"), 1);
+        let bufs = call_request(&ds, &h, &f, ptr_operands(&[ptr_into(0, 0)])).buffers;
+        expect_that_pure!(log, bufs.len(), eq(1));
+        // Bytes 1 to 7 are padding.
+        let mut ws: Vec<Write> = Vec::new();
+        ws.push(Write { buffer: 0, offset: 1, bytes: [9u8, 9, 9, 9, 9, 9, 9].to_vec() });
+        expect_that_pure!(log, taken(bufs.clone(), false, b"write".to_vec(), Reply::Returned(Value::Nothing, ws), &ds, &mut h), eq(Outcome::Ok(Value::Nothing)));
+        expect_that_pure!(log, all_fields(&h), eq(before.to_vec()));
+        let mut ws: Vec<Write> = Vec::new();
+        ws.push(Write { buffer: 0, offset: 8, bytes: [77u8, 0, 0, 0, 0, 0, 0, 0].to_vec() });
+        expect_that_pure!(log, taken(bufs.clone(), false, b"write".to_vec(), Reply::Returned(Value::Nothing, ws), &ds, &mut h), eq(Outcome::Ok(Value::Nothing)));
+        let after = [Value::Bool(true), Value::Int(77)];
+        expect_that_pure!(log, all_fields(&h), eq(after.to_vec()));
+        let mut ws: Vec<Write> = Vec::new();
+        ws.push(Write { buffer: 0, offset: 0, bytes: [2u8].to_vec() });
+        expect_that_pure!(log, taken(bufs, false, b"write".to_vec(), Reply::Returned(Value::Nothing, ws), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4813))));
+        expect_that_pure!(log, all_fields(&h), eq(after.to_vec()));
+        Ok(())
+    }).finish()
+}
+
+/// The fields of the heap's first cell (none if there is none).
+fn all_fields(h: &[Cell]) -> Vec<Value> {
+    if h.len() == 0 {
+        return Vec::new();
+    }
+    h[0].fields.clone()
+}
+
+/// A process whose heap is one cell of `R(a::Int8, b::Int64)`, `R(1, 4660)`.
+fn padded_process() -> Process {
+    let (ds, d) = typed_defs(&[INT8, INT64]);
+    let mut h: Vec<Cell> = Vec::new();
+    h.push(cell_with(d, &[Value::Int8(1), Value::Int(4660)]));
+    let mut p = start();
+    store::with_defs(&mut p, ds);
+    store::with_heap(&mut p, h);
+    p
+}
+
+/// The poking binding writes byte 1 into the second field of a padded cell (#3517), called by a program on
+/// both roots, the recursion (`eval_ir_with`) and the machine (`s_eval_ir_with`): `0x1234` reads back as
+/// `0x1201`, and the first field is as it was.
+#[test]
+#[partial]
+fn a_call_writes_a_padded_field_on_both_roots() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut xs: Vec<Operand> = Vec::new();
+        for v in ptr_operands(&[ptr_into(0, 8)]) {
+            xs.push(Operand::Literal(v));
+        }
+        let mut s: Vec<Stmt> = Vec::new();
+        s.push(Stmt::ForeignCall(Box::new(static_parts(Some(b"poke"), 1)), xs));
+        s.push(Stmt::Ret(Operand::Ssa(1)));
+        let ci = xir::embed(CodeInfo { code: s, slotnames: Vec::new(), nargs: 0, isva: false, site: None });
+        let want = [Value::Int8(1), Value::Int(4609)];
+        let mut heard: Vec<Event> = Vec::new();
+        let mut env = Poking { next: 1 };
+        let (r, p) = eval_ir_with(1000, &ci, padded_process(), &mut heard, &mut env);
+        expect_that_pure!(log, r, eq(Run::returned(Value::Nothing)));
+        expect_that_pure!(log, all_fields(store::heap_of(&p)), eq(want.to_vec()));
+        let mut env = Poking { next: 1 };
+        let (r, p) = s_eval_ir_with(1000, &ci, padded_process(), &mut env);
+        expect_that_pure!(log, r, eq(Run::returned(Value::Nothing)));
+        expect_that_pure!(log, all_fields(store::heap_of(&p)), eq(want.to_vec()));
         Ok(())
     }).finish()
 }

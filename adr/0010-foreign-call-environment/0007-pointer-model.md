@@ -7,8 +7,9 @@
   law `WritesNamed`; #3378's first layer); the write-back (#3378's second layer: `taken` patches the writes into
   the buffers and reads each back into its cell through a codec, a write outside the buffers refused, R4814 (R4812 lifted),
   and the frame rule, `lemmas/WriteBack.antt`: only named cells change); the codec (#3378's third layer:
-  a cell's primitive bits fields read back by their declared types, the round trip with `types`' ValueHash
-  image proved, `lemmas/Codec.antt`; any other cell refused, R4813); `Ptr` as a value (#3380's second
+  a cell's primitive bits fields written and read back by their declared types at their offsets in Julia's
+  layout, the padding written 0 and not read (#3517), the round trip proved, `lemmas/Codec.antt`; any other
+  cell refused, R4813); `Ptr` as a value (#3380's second
   layer); a `Ptr` into a cell (#3380's third layer: `jl_value_ptr` answered by eval, a ccall's pointer
   operands as buffers, `pointerref` and `pointerset` through the cell, `specs/PointerCells.antt`).
   Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a

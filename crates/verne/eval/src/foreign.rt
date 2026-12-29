@@ -8,8 +8,9 @@
 
 use base::values::{of_typed, Exception, Outcome, Value};
 use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use types::layout::fields_layout;
 use types::valuehash::img;
-use types::Node;
+use types::{Decl, Node};
 use core::marker::Model;
 use crate::process::{Cell, Defs};
 
@@ -199,15 +200,84 @@ fn is_named(qs: &[Buffer], c: usize) -> bool
     false
 }
 
-/// A cell's bytes, as a request's buffer holds them (`fx.cell_bytes`): `types`' ValueHash image of it as an
-/// immutable instance, which `lemmas/Codec.antt` reads back (`decode-encode`); none for one with a pointer
-/// or padding.
+/// `out` with zeros after it, up to `n` bytes (`fx.padded`).
+fn pad_to(out: &mut Vec<u8>, n: usize)
+    ensures { out.new ≡ fx.padded out.old n }
+{
+    while out.len() < n {
+        out.push(0);
+    }
+}
+
+/// A field's bytes (`fx.field_bytes`): its value's image, when its type `h` is a bits type the codec reads
+/// and the image has that type's size.
+fn field_bytes(st: &[Node], ds: &[Decl], h: u32, x: &Value) -> Option<Vec<u8>>
+    ensures { result ≡ fx.field_bytes st.now ds.now h x.now }
+{
+    let d = match field_decl(st, h) {
+        Some(d) => d,
+        None => {
+            return None;
+        }
+    };
+    let k = bits_size(d);
+    match img(1, st, ds, x) {
+        Some((bs, _)) => {
+            if k > 0 && bs.len() == k {
+                Some(bs)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// The fields `xs` of types `ts` written at the offsets `os`, the padding 0, `n` bytes in all
+/// (`fx.write_fields`): none for a field the codec doesn't write.
+fn write_fields(st: &[Node], ds: &[Decl], ts: &[u32], xs: &[Value], os: &[u64], n: usize) -> Option<Vec<u8>>
+    ensures { result ≡ fx.write_fields st.now ds.now ts.now xs.now os.now n [] }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < ts.len() {
+        if i >= xs.len() || i >= os.len() {
+            return None;
+        }
+        let o = os[i] as usize;
+        if out.len() > o {
+            return None;
+        }
+        match field_bytes(st, ds, ts[i], &xs[i]) {
+            Some(b) => {
+                pad_to(&mut out, o);
+                out.extend_from_slice(&b);
+            }
+            None => {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if i != xs.len() || i != os.len() || out.len() > n {
+        return None;
+    }
+    pad_to(&mut out, n);
+    Some(out)
+}
+
+/// A cell's bytes, as a request's buffer holds them (`fx.cell_bytes`): each field at its offset in the
+/// cell's layout and the padding 0 (`fx.encode`), which `lemmas/Codec.antt` reads back (`decode-encode`);
+/// none for one with a field that isn't a primitive bits type's.
 pub fn cell_bytes(ds: &Defs, c: &Cell) -> Option<Vec<u8>>
     ensures { result ≡ fx.cell_bytes ds.now c.now }
 {
-    let v = Value::Instance(c.decl, Box::new(c.name.clone()), Box::new(Value::Tuple(c.fields.clone())));
-    match img(65, &ds.store, &ds.decls, &v) {
-        Some((bs, _)) => Some(bs),
+    let d = c.decl as usize;
+    if d >= ds.decls.len() {
+        return None;
+    }
+    match fields_layout(&ds.store, &ds.decls, &ds.decls[d].ftypes) {
+        Some(l) => write_fields(&ds.store, &ds.decls, &ds.decls[d].ftypes, &c.fields, &l.offsets, l.size as usize),
         None => None,
     }
 }
@@ -414,22 +484,26 @@ pub(crate) fn le_word(bs: &[u8], o: usize, k: usize) -> u128
     r
 }
 
-/// The fields of types `ts` read from the bytes `bs` (`fx.read_fields`): each at its offset, a multiple
-/// of its size, with no byte left over.
-fn read_fields(st: &[Node], ts: &[u32], bs: &[u8]) -> Option<Vec<Value>>
-    ensures { result ≡ fx.read_fields st.now ts.now bs.now 0 [] }
+/// The fields of types `ts` read from the bytes `bs` at the offsets `os` (`fx.read_fields`); the bytes no
+/// field covers are padding, and aren't read.
+fn read_fields(st: &[Node], ts: &[u32], os: &[u64], bs: &[u8]) -> Option<Vec<Value>>
+    ensures { result ≡ fx.read_fields st.now ts.now os.now bs.now [] }
 {
-    let mut o: usize = 0;
     let mut vs: Vec<Value> = Vec::new();
-    for h in ts {
-        let d = match field_decl(st, *h) {
+    let mut i: usize = 0;
+    while i < ts.len() {
+        if i >= os.len() {
+            return None;
+        }
+        let o = os[i] as usize;
+        let d = match field_decl(st, ts[i]) {
             Some(d) => d,
             None => {
                 return None;
             }
         };
         let k = bits_size(d);
-        if k == 0 || o % k != 0 || k > bs.len() - o {
+        if k == 0 || o > bs.len() || k > bs.len() - o {
             return None;
         }
         match bits_value(d, le_word(bs, o, k)) {
@@ -440,17 +514,18 @@ fn read_fields(st: &[Node], ts: &[u32], bs: &[u8]) -> Option<Vec<Value>>
                 return None;
             }
         }
-        o += k;
+        i += 1;
     }
-    if o == bs.len() {
+    if i == os.len() {
         Some(vs)
     } else {
         None
     }
 }
 
-/// Cell `c` with its fields read back from a buffer's bytes `bs` by its declaration's field types
-/// (`fx.decode`): none for a field the codec doesn't read, which is refused (R4813).
+/// Cell `c` with its fields read back from a buffer's bytes `bs`, each at its offset in the cell's layout
+/// (`fx.decode`): none for a field the codec doesn't read, or a buffer of another size than the layout's,
+/// which is refused (R4813).
 pub fn decode(ds: &Defs, c: &Cell, bs: &[u8]) -> Option<Cell>
     ensures { result ≡ fx.decode ds.now c.now bs.now }
 {
@@ -458,7 +533,16 @@ pub fn decode(ds: &Defs, c: &Cell, bs: &[u8]) -> Option<Cell>
     if d >= ds.decls.len() {
         return None;
     }
-    match read_fields(&ds.store, &ds.decls[d].ftypes, bs) {
+    let l = match fields_layout(&ds.store, &ds.decls, &ds.decls[d].ftypes) {
+        Some(l) => l,
+        None => {
+            return None;
+        }
+    };
+    if bs.len() != l.size as usize {
+        return None;
+    }
+    match read_fields(&ds.store, &ds.decls[d].ftypes, &l.offsets, bs) {
         Some(vs) => Some(Cell { decl: c.decl, name: c.name.clone(), fields: vs }),
         None => None,
     }
