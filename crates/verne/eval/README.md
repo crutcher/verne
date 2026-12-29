@@ -96,7 +96,10 @@ speed belongs in `eval_ir`, the machine or later JIT work.
     #2144), not a `MethodError`: `T[…]` (a `Vector{T}`, #2061: R1018) and `vect`, which lowering calls
     for `[…]` (a vector, #2060: R1017), each with its code (`b.refusal`); `+`, `-`, `*`, `/` and `mod` with a
     range; `x % T`; `!f`; two symbols in order; an index, a count or a state of another width than
-    `Int64`'s.
+    `Int64`'s except when indexing a number or a range. A number accepts any integers equal to one.
+    A range rejects `Bool`. Several indices convert to `Int64` and each after the first must be one.
+    A single index keeps its type in a bounds error (#3605). A stepped range needs a different
+    representation and stops at the three-argument colon (R1474).
 
 ## Specs
 
