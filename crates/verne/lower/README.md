@@ -836,6 +836,11 @@ decision, if it is kept, or else to the gaps, with its issue.
   contracts by `lemmas/RunWith.antt`'s bridges (`whole_of-refuse` and its kin: at `refuse`, the `_w` specs
   are `Run`'s). `take_trace` says what it takes (`trace_of`) and leaves (`quieted`); `quieted-taken_w`
   is that the rest is the same, with those events in front, through any binding (`proofs/Advance.antt`).
+  `RunWith`'s chain is stated once over a host (`Host S`, #3370): the drivers' answers (`Answers`) and what
+  the host does where lowering hands a process's events on (before a statement's code runs, and as a
+  statement ends). The `_w` names are it at `kept fa`, a foreign binding alone, which hears nothing and
+  leaves every event in the trace, so `PauseWith`'s lemmas are unchanged; `bound heed ba fa` tells an
+  environment binding each event as it is made, and leaves the process quiet where it hears.
 - **A whole program through a foreign binding** (#2481, layer 4d): `run::run_program_from_with(root, fuel,
   top, p, env)` is `run_program_from_by` with each statement's foreign calls answered by `env` (`run_one_with`:
   the recursion's `run_one_kept`, or the machine's `s_eval_ir_with`), for a host that runs a program at once,
