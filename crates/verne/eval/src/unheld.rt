@@ -1,0 +1,448 @@
+//! A call of a Base function whose methods the prelude holds only some of, where one it lacks may apply
+//! (#3031, `specs/Unheld.antt`): dispatch would choose among the methods Verne holds, so the call is
+//! refused instead. The table of the lacking methods is in `prelude_methods.rs`, generated.
+
+use types::{Decl, Node};
+use crate::process::{Defs, Seal};
+use lexer::scan::same;
+use base::values::TyRef;
+use dispatch::{Dispatched, Entry};
+use crate::prelude_methods::{
+    C_EXACT, C_FROM, C_HEADS, FN_BYTES, FN_END, FN_FIRST, FN_LENS, HEAD_BYTES, HEAD_LENS, M_ARITY, M_CELL,
+};
+
+ghost { use Rattle.eval.specs.Unheld as spec };
+ghost { from native.List use get_or, length };
+ghost { from Prim.Native.Nat use ◌^◌ };
+ghost { use Rattle.eval.specs.Builtins as b };
+
+/// Entry `i` of a table, or 0 past its end.
+fn at(table: &[u32], i: usize) -> usize
+    ensures { result ≡ get_or table.now i 0 }
+    ensures { result < 2 ^ 32 }
+{
+    if i < table.len() { table[i] as usize } else { 0 }
+}
+
+/// The place of `n` among the names whose lengths are `lens`, run together in `bytes` (`spec.index_flat`).
+pub fn index_flat(n: &[u8], lens: &[u8], bytes: &[u8]) -> Option<usize>
+    ensures { result ≡ spec.index_flat n.now lens.now bytes.now 0 }
+{
+    let mut off: usize = 0;
+    let mut i: usize = 0;
+    while i < lens.len() {
+        let k = lens[i] as usize;
+        if k > bytes.len() - off {
+            return None;
+        }
+        let end = off + k;
+        if same(n, &bytes[off..end]) {
+            return Some(i);
+        }
+        off = end;
+        i += 1;
+    }
+    None
+}
+
+/// Whether `x` is among `ys` (`spec.has_id`).
+fn has_id(x: usize, ys: &[usize]) -> bool
+    ensures { result ≡ spec.has_id x ys.now }
+{
+    for &y in ys {
+        if x == y {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether cell `c` takes an argument whose heads are `ids` (`spec.cell_hits`).
+fn cell_hits(c: usize, ids: &[usize]) -> bool
+    requires { c < 2 ^ 33 }
+    ensures { result ≡ spec.cell_hits c ids.now }
+{
+    let a = at(&C_FROM, c);
+    let b = at(&C_FROM, c + 1);
+    if b <= a {
+        return true;
+    }
+    let mut k = a;
+    while k < b {
+        if has_id(at(&C_HEADS, k), ids) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Whether unheld method `m` takes the arguments (`spec.method_hits`).
+fn method_hits(m: usize, xs: &[Vec<usize>]) -> bool
+    ensures { result ≡ spec.method_hits m xs.now }
+{
+    if at(&M_ARITY, m) != xs.len() {
+        return false;
+    }
+    let mut c = at(&M_CELL, m);
+    for ids in xs {
+        if !cell_hits(c, ids) {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+/// Whether the cells from `M_CELL[m]` on are exact and take the sure heads `ws` (`spec.beaten`): the method
+/// dispatch chose is under unheld method `m`'s signature.
+fn beaten(m: usize, w: &Option<Vec<Vec<usize>>>) -> bool
+    ensures { result ≡ spec.beaten m w.now }
+{
+    let Some(ws) = w else {
+        return false
+    };
+    if at(&M_ARITY, m) != ws.len() {
+        return false;
+    }
+    let mut c = at(&M_CELL, m);
+    for ids in ws {
+        let exact = if c < C_EXACT.len() { C_EXACT[c] == 1 } else { false };
+        if !exact {
+            return false;
+        }
+        if !cell_hits(c, ids) {
+            return false;
+        }
+        c += 1;
+    }
+    true
+}
+
+/// A type's name as a head (`spec.head_of n []`): before its parameters, after its module.
+fn head_of(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.head_of n.now [] }
+{
+    let mut acc: Vec<u8> = Vec::new();
+    for &c in n {
+        if c == 123 {
+            return acc;
+        }
+        if c == 46 {
+            acc = Vec::new();
+        } else {
+            acc.push(c);
+        }
+    }
+    acc
+}
+
+/// A head's place in the table (`spec.head_at`).
+fn head_at(n: &[u8]) -> Option<usize>
+    ensures { result ≡ spec.head_at n.now }
+{
+    index_flat(n, &HEAD_LENS, &HEAD_BYTES)
+}
+
+/// The heads of those of the names `ns` the table has, after `acc` (`spec.ids_of`).
+fn ids_into(acc: &mut Vec<usize>, ns: &[Vec<u8>])
+    ensures acc { acc.new ≡ spec.ids_of acc.old ns.now }
+{
+    for n in ns {
+        if let Some(j) = head_at(n) {
+            acc.push(j);
+        }
+    }
+}
+
+/// A declaration's names, after `out` (`spec.decl_names`).
+fn push_names(out: &mut Vec<Vec<u8>>, dc: &Decl)
+    ensures out { out.new ≡ out.old ++ spec.decl_names dc.now }
+{
+    out.push(head_of(&dc.name));
+    if dc.wrapper != types::NO_WRAPPER {
+        out.push(types::typename_name(dc.wrapper as usize));
+    }
+}
+
+/// Declaration `e`'s names where they are surely its, Verne's own, after `out` (`spec.sure_chain`'s step).
+fn push_sure(out: &mut Vec<Vec<u8>>, dc: &Decl, e: usize)
+    ensures out { out.new ≡ out.old ++ cond (ltb b.INTRINSIC_DECL e) [] (spec.decl_names dc.now) }
+{
+    if (e as u64) <= crate::builtins::INTRINSIC_DECL {
+        push_names(out, dc);
+    }
+}
+
+/// The names of declaration `d` and its supertypes up to `Any` (`spec.chain_from`), after `out`.
+fn chain_into(out: &mut Vec<Vec<u8>>, ds: &[Decl], d: usize)
+    ensures out { out.new ≡ out.old ++ spec.chain_from (length ds.now) ds.now d }
+{
+    let mut f = ds.len();
+    let mut e = d;
+    while f > 0 {
+        if e >= ds.len() {
+            return;
+        }
+        let dc = &ds[e];
+        push_names(out, dc);
+        if dc.sup == types::builtins::NO_SUPER {
+            return;
+        }
+        e = dc.sup as usize;
+        f -= 1;
+    }
+}
+
+/// Whether declaration `d` is a kind or `AnyType` (`spec.kind_decl`).
+fn kind_decl(d: u32) -> bool
+    ensures { result ≡ spec.kind_decl d }
+{
+    (d == types::builtins::ANYTYPE) | types::flags::is_kind(d)
+}
+
+/// The names an argument of declared type `d` takes, after `out` (`spec.nominal_names`, #3455).
+fn nominal_into(out: &mut Vec<Vec<u8>>, ds: &[Decl], d: u32)
+    ensures out { out.new ≡ out.old ++ spec.nominal_names ds.now d }
+{
+    let mut ns: Vec<Vec<u8>> = Vec::new();
+    chain_into(&mut ns, ds, d as usize);
+    if kind_decl(d) {
+        ns.push(b"Type".to_vec());
+        ns.push(b"Type{?}".to_vec());
+    }
+    out.append(&mut ns);
+}
+
+/// `Type{n}` (`spec.type_tag`).
+fn type_tag(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ spec.type_tag n.now }
+{
+    let mut t: Vec<u8> = b"Type{".to_vec();
+    let mut m: Vec<u8> = n.to_vec();
+    t.append(&mut m);
+    t.push(b'}');
+    t
+}
+
+/// The names a type object at handle `t` takes beyond `Type` and its kind's (`spec.egal_names`).
+fn egal_names(st: &[Node], ds: &[Decl], t: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ spec.egal_names st.now ds.now t }
+{
+    let mut tags: Vec<Vec<u8>> = Vec::new();
+    if t >= st.len() {
+        tags.push(b"Type{?}".to_vec());
+        return tags;
+    }
+    match &st[t] {
+        Node::Nominal(d) => {
+            let mut ns: Vec<Vec<u8>> = Vec::new();
+            nominal_into(&mut ns, ds, *d);
+            for n in &ns {
+                tags.push(type_tag(n));
+            }
+        }
+        _ => tags.push(b"Type{?}".to_vec()),
+    }
+    tags
+}
+
+/// The heads an argument of the type at handle `h` takes (`spec.arg_ids`).
+fn arg_ids(st: &[Node], ds: &[Decl], h: usize) -> Option<Vec<usize>>
+    ensures { result ≡ spec.arg_ids st.now ds.now h }
+{
+    if h >= st.len() {
+        return None;
+    }
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    match &st[h] {
+        Node::Nominal(d) => nominal_into(&mut names, ds, *d),
+        Node::Tuple(_) => names.push(b"Tuple".to_vec()),
+        Node::Vararg(_, _) => names.push(b"Tuple".to_vec()),
+        Node::TypeEgal(k, t) => {
+            names.push(b"Type".to_vec());
+            chain_into(&mut names, ds, *k as usize);
+            let mut e = egal_names(st, ds, *t as usize);
+            names.append(&mut e);
+        }
+        _ => return None,
+    }
+    let mut ids: Vec<usize> = Vec::new();
+    ids_into(&mut ids, &names);
+    Some(ids)
+}
+
+/// The names of declaration `d` and its supertypes that are surely its, after `out` (`spec.sure_chain`).
+fn sure_into(out: &mut Vec<Vec<u8>>, ds: &[Decl], d: usize)
+    ensures out { out.new ≡ out.old ++ spec.sure_chain (length ds.now) ds.now d }
+{
+    let mut f = ds.len();
+    let mut e = d;
+    while f > 0 {
+        if e >= ds.len() {
+            return;
+        }
+        let dc = &ds[e];
+        push_sure(out, dc, e);
+        if dc.sup == types::builtins::NO_SUPER {
+            return;
+        }
+        e = dc.sup as usize;
+        f -= 1;
+    }
+}
+
+/// The heads a method's argument type at handle `h` is surely under (`spec.sure_ids`).
+fn sure_ids(st: &[Node], ds: &[Decl], h: usize) -> Vec<usize>
+    ensures { result ≡ spec.sure_ids st.now ds.now h }
+{
+    let mut ids: Vec<usize> = Vec::new();
+    if h >= st.len() {
+        return ids;
+    }
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    match &st[h] {
+        Node::Nominal(d) => sure_into(&mut names, ds, *d as usize),
+        Node::Tuple(_) => names.push(b"Tuple".to_vec()),
+        Node::Vararg(_, _) => names.push(b"Tuple".to_vec()),
+        Node::TypeOf(_) => names.push(b"Type".to_vec()),
+        _ => return ids,
+    }
+    ids_into(&mut ids, &names);
+    ids
+}
+
+/// The sure heads of the argument types of the method dispatch chose (`spec.win_ids`).
+pub fn win_ids(st: &[Node], ds: &[Decl], tb: &[Entry], d: &Dispatched) -> Option<Vec<Vec<usize>>>
+    ensures { result ≡ spec.win_ids st.now ds.now tb.now d.now }
+{
+    let Dispatched::Runs(k) = d else {
+        return None
+    };
+    if *k >= tb.len() {
+        return None;
+    }
+    let TyRef::TyA(h) = tb[*k].sig else {
+        return None
+    };
+    let h = h as usize;
+    if h >= st.len() {
+        return None;
+    }
+    let Node::Tuple(hs) = &st[h] else {
+        return None
+    };
+    let rest: &[u32] = if hs.len() > 0 { &hs[1..] } else { &hs[..] };
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for x in rest {
+        out.push(sure_ids(st, ds, *x as usize));
+    }
+    Some(out)
+}
+
+/// Whether the type at handle `h` is the program's own concrete type (`spec.own_at`).
+fn own_at(ss: &[Seal], defs: &Defs, h: usize) -> bool
+    ensures { result ≡ spec.own_at ss.now defs.now h }
+{
+    if h >= defs.store.len() {
+        return false;
+    }
+    let Node::Nominal(d) = &defs.store[h] else {
+        return false
+    };
+    let d = *d as usize;
+    if (d as u64) <= crate::builtins::INTRINSIC_DECL {
+        return false;
+    }
+    if crate::process::bases_decl(ss, d) {
+        return false;
+    }
+    if d >= defs.decls.len() {
+        return false;
+    }
+    let dc = &defs.decls[d];
+    (dc.wrapper == types::NO_WRAPPER) & (dc.params.len() == 0) & (dc.flags % 2 == 0)
+}
+
+/// Whether the method dispatch chose takes arguments of the program's own concrete types alone
+/// (`spec.win_own`).
+pub fn win_own(ss: &[Seal], defs: &Defs, d: &Dispatched) -> bool
+    ensures { result ≡ spec.win_own ss.now defs.now d.now }
+{
+    let Dispatched::Runs(k) = d else {
+        return false
+    };
+    if *k >= defs.table.len() {
+        return false;
+    }
+    let TyRef::TyA(h) = defs.table[*k].sig else {
+        return false
+    };
+    let h = h as usize;
+    if h >= defs.store.len() {
+        return false;
+    }
+    let Node::Tuple(hs) = &defs.store[h] else {
+        return false
+    };
+    if hs.len() <= 1 {
+        return false;
+    }
+    let rest: &[u32] = &hs[1..];
+    for x in rest {
+        if !own_at(ss, defs, *x as usize) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The arguments' heads of the call whose type is at handle `ct` (`spec.call_ids`).
+fn call_ids(st: &[Node], ds: &[Decl], ct: usize) -> Option<Vec<Vec<usize>>>
+    ensures { result ≡ spec.call_ids st.now ds.now ct }
+{
+    if ct >= st.len() {
+        return None;
+    }
+    let Node::Tuple(hs) = &st[ct] else {
+        return None
+    };
+    let rest: &[u32] = if hs.len() > 0 { &hs[1..] } else { &hs[..] };
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for h in rest {
+        match arg_ids(st, ds, *h as usize) {
+            Some(a) => out.push(a),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Whether a call of the function named `f`, of type at handle `ct`, may reach a method of the reference's
+/// that the prelude lacks, where the method dispatch chose, its sure heads `w` (`win_ids`), isn't surely more
+/// specific than it (`spec.unheld`, #3031).
+pub fn unheld(st: &[Node], ds: &[Decl], f: &[u8], ct: usize, w: &Option<Vec<Vec<usize>>>, own: bool) -> bool
+    ensures { result ≡ spec.unheld st.now ds.now f.now ct w.now own }
+{
+    if own {
+        return false;
+    }
+    let Some(i) = index_flat(f, &FN_LENS, &FN_BYTES) else {
+        return false
+    };
+    let Some(xs) = call_ids(st, ds, ct) else {
+        return true
+    };
+    let first = at(&FN_FIRST, i);
+    let end = at(&FN_END, i);
+    let mut m = first;
+    while m < end {
+        let hit = method_hits(m, &xs);
+        let beat = beaten(m, w);
+        if hit & !beat {
+            return true;
+        }
+        m += 1;
+    }
+    false
+}

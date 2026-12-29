@@ -15,12 +15,15 @@ use crate::ambiguity::ambiguity;
 use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
-use crate::foreign::{call_request, entry_name, global_request, Foreign, Refusing, Reply, Request};
-use crate::process::{assign, assign_error, assignable, constable, find, held, printed, start, BindingKind, Cell, Defs, Event, Global, Observer, Process};
+use crate::store;
+use crate::foreign::{call_request, copy_buffers, entry_name, global_request, taken, Foreign, Refusing, Request};
+use crate::process::{assign, assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
+use crate::binding::{Binding, Env};
 use dispatch::{dispatch_cached, new_cache, static_slots, Dispatched};
+use semantics::profile::Semantics;
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, typeof_value};
-use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, FUNCTION, NUMBER, TYPENAME_COUNT, TYPENAME_REF};
+use types::builtins::{ABSTRACTARRAY_INT64_1, ANYTYPE, BUILTIN, COUNT, DATATYPE, FUNCTION, NUMBER, TYPENAME_COUNT, TYPENAME_REF, TYPENAME_VAL};
 use types::flags::decl_abstract;
 use types::order::struct_flags;
 use types::{intern, nominal_le, Decl, Node, NO_WRAPPER};
@@ -42,6 +45,7 @@ ghost { from std.Bool use cond };
 ghost { from Rattle.types.specs.Sets use wf_from };
 ghost { use Rattle.dispatch.specs as dps };
 ghost { use Rattle.eval.specs.Process as prs };
+ghost { use Rattle.eval.specs.Binding as bd };
 ghost { use Rattle.eval.specs.Define as dd };
 ghost { use Rattle.eval.specs.Ambiguity as ams };
 ghost { from Rattle.types.specs.Sets use WellFormed };
@@ -73,25 +77,26 @@ pub struct Frame {
     pub handlers: Vec<Handler>,
     /// The exceptions the frame's catch blocks are handling, the newest last (#1637).
     pub excs: Vec<Exception>,
+    /// The frame's version handle (ADR 0010 case 0001, #2878): the store's version it runs in, a world in
+    /// Julia's words (#654).
+    pub at: u64,
 }
 
 impl Model for Frame {
     ghost Value = { spec.Frame };
-    ghost Frame = { λ slots values statics handlers excs. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs } };
+    ghost Frame = { λ slots values statics handlers excs at. record { slots = slots; values = values; statics = statics; handlers = handlers; excs = excs; at = at } };
 }
 
-/// The frame and the process (`spec.Machine`).
+/// The frame and the process (`spec.Machine`); the version it runs in is the frame's.
 #[derive(Drop)]
 pub struct Machine {
     pub frame: Frame,
     pub process: Process,
-    /// The world the frame runs in (#654).
-    pub world: u64,
 }
 
 impl Model for Machine {
     ghost Value = { spec.Machine };
-    ghost Machine = { λ frame process world. record { frame = frame; process = process; world = world } };
+    ghost Machine = { λ frame process. record { frame = frame; process = process } };
 }
 
 /// Where control goes after a statement (`spec.Control`).
@@ -176,7 +181,7 @@ pub fn catch_in(y: Exception, m: &mut Machine) -> Caught
     match m.frame.handlers.pop() {
         None => Caught::Fail(y),
         Some(h) => {
-            m.world = h.world;
+            m.frame.at = h.world;
             m.frame.excs.push(y);
             Caught::Done(h.target)
         }
@@ -262,11 +267,10 @@ fn undefined(n: usize) -> Vec<Option<Value>>
 pub fn entry(ci: &Code, p: Process) -> Machine
     ensures { result ≡ spec.entry ci.now p }
 {
-    let w = p.defs.world;
+    let w = store::newest(&p);
     Machine {
-        frame: Frame { slots: undefined(code::slotnames(ci).len()), values: undefined(code::statements(ci).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() },
+        frame: Frame { slots: undefined(code::slotnames(ci).len()), values: undefined(code::statements(ci).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at: w },
         process: p,
-        world: w,
     }
 }
 
@@ -288,12 +292,13 @@ fn slot_name(names: &[Vec<u8>], i: usize) -> Vec<u8>
     out
 }
 
-/// A global of Main's value (`spec.read_global`): its own binding, what the modules it uses export (#2354),
-/// or Base's.
-pub fn read_global(n: &[u8], p: &Process) -> Outcome
-    ensures { result ≡ spec.read_global n.now p.now }
+/// A global of Main's value at version `v` (`spec.read_global`): its own binding, read through the partition
+/// that covers `v` (#2877), what the modules it uses export (#2354), or Base's.
+pub fn read_global(v: u64, n: &[u8], p: &Process) -> Outcome
+    ensures { result ≡ spec.read_global v n.now p.now }
 {
-    crate::modules::seen_read(n, 0, &p.globals, &p.modules, &p.base_globals, b"Main")
+    let f = crate::process::find_at(v, store::globals_of(p), n);
+    crate::modules::seen_found(n, f, 0, store::modules_of(p), store::base_globals_of(p), b"Main")
 }
 
 /// What Base's own source reads where Verne lacks the name (`spec.base_known`, #2065): refused (R4011),
@@ -315,7 +320,7 @@ pub fn read_base(n: &[u8], p: &Process) -> Outcome
 {
     match builtins::intrinsic_of(n) {
         Some(v) => Outcome::Ok(v),
-        None => base_known(crate::modules::base_read(&p.base_globals, n)),
+        None => base_known(crate::modules::base_read(store::base_globals_of(p), n)),
     }
 }
 
@@ -323,7 +328,7 @@ pub fn read_base(n: &[u8], p: &Process) -> Outcome
 pub fn read_user(k: u32, n: &[u8], p: &Process) -> Outcome
     ensures { result ≡ spec.read_user k n.now p.now }
 {
-    crate::modules::module_get(k, n, &p.globals, &p.modules, &p.base_globals)
+    crate::modules::module_get(k, n, store::globals_of(p), store::modules_of(p), store::base_globals_of(p))
 }
 
 /// A global of Core's value, if it has one here (`spec.core_value`): a type it names (lowering's `Core.Any`,
@@ -378,7 +383,7 @@ pub fn read(ci: &Code, x: &Operand, m: &Machine) -> Outcome
             Some(v) => Outcome::Ok(v),
             None => Outcome::Thrown(Exception::Unsupported),
         },
-        Operand::Global(Module::Main, n) => read_global(n, &m.process),
+        Operand::Global(Module::Main, n) => read_global(m.frame.at, n, &m.process),
         Operand::Global(Module::Base, n) => match read_base(n, &m.process) {
             Outcome::Ok(v) => Outcome::Ok(v),
             Outcome::Thrown(e) => Outcome::Thrown(unheld_base(e)),
@@ -446,7 +451,7 @@ fn kwcall(ci: &Code, xs: &[Operand], m: &Machine) -> Valued
     };
     let (_, args) = xs.split_at(2);
     match reads(ci, args, m) {
-        Values::Done(vs) => match crate::keywords::kw_call(&m.process.defs.decls, &fv, &t, &vs) {
+        Values::Done(vs) => match crate::keywords::kw_call(&store::defs_of(&m.process).decls, &fv, &t, &vs) {
             Outcome::Ok(v) => Valued::Done(v),
             Outcome::Thrown(e) => Valued::Fail(e),
         },
@@ -478,28 +483,30 @@ fn by_name(f: &Operand) -> bool
 /// A process holding nothing: the placeholder a caller's machine keeps while its callee runs.
 fn empty_process() -> Process {
     Process {
-        globals: Vec::new(),
-        trace: Vec::new(),
-        defs: Defs {
-            store: Vec::new(),
-            decls: Vec::new(),
-            table: Vec::new(),
-            world: 0,
-            cache: new_cache(),
-            g: Vec::new(),
-            tvars: Vec::new(),
-            names: Vec::new(),
-            wrappers: Vec::new(),
-            base_world: 0,
-            base_decls: 0,
+        store: crate::process::Store {
+            globals: Vec::new(),
+            base_globals: Vec::new(),
+            modules: Vec::new(),
+            defs: Defs {
+                store: Vec::new(),
+                decls: Vec::new(),
+                table: Vec::new(),
+                cache: new_cache(),
+                g: Vec::new(),
+                tvars: Vec::new(),
+                names: Vec::new(),
+                wrappers: Vec::new(),
+                consts: Vec::new(),
+            },
+            version: 0,
+            seals: Vec::new(),
+            bodies: None,
+            heap: Vec::new(),
+            naming: crate::process::Gen { counter: 0, reserved: Vec::new() },
+            space: crate::process::space0(),
         },
-        bodies: None,
-        heap: Vec::new(),
-        naming: crate::process::Gen { counter: 0, reserved: Vec::new() },
-        modules: Vec::new(),
+        trace: Vec::new(),
         current: 0,
-        base_globals: Vec::new(),
-        space: crate::process::space0(),
     }
 }
 
@@ -531,20 +538,40 @@ fn where_m(n: &[u8], vs: &[Value], m: &mut Machine) -> Valued
     ensures { result ≡ (spec.where_m n.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.where_m n.now vs.now m.old).1 }
 {
-    match crate::params::where_op(n, vs, &mut m.process.defs) {
+    match crate::params::where_op(n, vs, &mut m.process.store.defs) {
         Outcome::Ok(v) => Valued::Done(v),
         Outcome::Thrown(e) => Valued::Fail(e),
     }
 }
 
-/// Whether a callee is `Core.declare_global` (`spec.is_declare_op`, #2525), which lowering calls.
+/// Whether a callee is one of Core's declarations that lowering calls (`spec.is_declare_op`, #2525,
+/// #3211): `Core.declare_global` or `Core.#constfields`.
 fn is_declare_op(f: &Operand) -> bool
     ensures { result ≡ spec.is_declare_op f.now }
 {
     match f {
-        Operand::Global(Module::Core, n) => same(n, b"declare_global"),
+        Operand::Global(Module::Core, n) => same(n, b"declare_global") | same(n, b"#constfields"),
         _ => false,
     }
+}
+
+/// `Core.#constfields(T, k…)` (`spec.constfields_m`, #3211): `define::const_fields` on the definitions.
+fn constfields_m(vs: &[Value], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.constfields_m vs.now m.old).0 }
+    ensures { m.new ≡ (spec.constfields_m vs.now m.old).1 }
+{
+    match define::const_fields(vs, &mut m.process.store.defs) {
+        Outcome::Ok(v) => Valued::Done(v),
+        Outcome::Thrown(e) => Valued::Fail(e),
+    }
+}
+
+/// A declaration lowering calls, by its name (`spec.decl_op_m`, #3211).
+fn decl_op_m(n: &[u8], vs: &[Value], m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.decl_op_m n.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.decl_op_m n.now vs.now m.old).1 }
+{
+    if same(n, b"#constfields") { constfields_m(vs, m) } else { declare_global_m(vs, m) }
 }
 
 /// `Core.declare_global(Main, :n, strong)` (`spec.declare_global_m`, #2525): `nothing`, Main's binding of `n`
@@ -560,7 +587,7 @@ fn declare_global_m(vs: &[Value], m: &mut Machine) -> Valued
     match (&vs[0], &vs[1], &vs[2]) {
         (Value::Module(k, _), Value::Symbol(n), Value::Bool(s)) => {
             if (*k == 1) | (*k == 2) {
-                if (*k == 1) & !crate::process::sealed(&m.process.defs) {
+                if (*k == 1) & !crate::process::sealed(store::seals_of(&m.process)) {
                     return Valued::Done(Value::Nothing);
                 }
                 return Valued::Fail(Exception::Refused(1503));
@@ -577,7 +604,7 @@ fn apply_type(vs: &[Value], m: &mut Machine) -> Valued
     ensures { result ≡ (spec.apply_type_m vs.now m.old).0 }
     ensures { m.new ≡ (spec.apply_type_m vs.now m.old).1 }
 {
-    match crate::reflect::apply_type_d(vs, &mut m.process.defs) {
+    match crate::reflect::apply_type_d(vs, &mut m.process.store.defs) {
         Outcome::Ok(v) => Valued::Done(v),
         Outcome::Thrown(e) => Valued::Fail(e),
     }
@@ -602,7 +629,7 @@ fn builtin_call(ci: &Code, f: &Operand, args: &[Operand], m: &mut Machine) -> Va
         return where_m(&n, &vs, m);
     }
     if is_declare_op(f) {
-        return declare_global_m(&vs, m);
+        return decl_op_m(&n, &vs, m);
     }
     invoke(&n, &vs, m)
 }
@@ -631,7 +658,7 @@ fn lacks_ctors(store: &[Node], ds: &[Decl], h: u32, bare: bool) -> bool
         Node::Any => false,
         Node::Nominal(d) => {
             (((*d as usize) < COUNT) & (*d != FUNCTION)) | nominal_le(ds, *d, NUMBER) | (bare & !decl_abstract(ds, *d))
-                | crate::named_tuples::is_named(ds, *d) | is_ref(ds, *d)
+                | crate::named_tuples::is_named(ds, *d) | is_ref(ds, *d) | is_val(ds, *d)
         }
         _ => true,
     }
@@ -726,6 +753,56 @@ fn open_refusal(fv: &Value) -> Exception
     }
 }
 
+/// Whether declaration `d` is an instance of Base's `Val` (`cs.is_val`, #2607), `struct Val{x}` with no
+/// fields.
+fn is_val(ds: &[Decl], d: u32) -> bool
+    ensures { result ≡ cs.is_val ds.now d }
+{
+    let i = d as usize;
+    if i < ds.len() { ds[i].wrapper == TYPENAME_VAL } else { false }
+}
+
+/// Whether the type at `h` is a `Val`'s (`cs.val_at`).
+fn val_at(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ cs.val_at store.now ds.now h }
+{
+    let i = h as usize;
+    if i < store.len() {
+        if let Node::Nominal(d) = &store[i] {
+            return is_val(ds, *d);
+        }
+    }
+    false
+}
+
+/// The `Val` declaration a type value names, and the type as it shows (`cs.val_type`).
+fn val_type(store: &[Node], ds: &[Decl], fv: &Value) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ cs.val_type store.now ds.now fv.now }
+{
+    if let Value::Type(TyRef::TyA(h), n) = fv {
+        let i = *h as usize;
+        if i < store.len() {
+            if let Node::Nominal(d) = &store[i] {
+                if is_val(ds, *d) {
+                    return Some((*d, n.as_ref().clone()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `Val{x}()` of declaration `d`, shown `n` (`cs.val_new`): its instance, rc1's `new()`; with arguments,
+/// refused (rc1's `MethodError`).
+fn val_new(d: u32, n: Vec<u8>, vs: &[Value]) -> Outcome
+    ensures { result ≡ cs.val_new d n vs.now }
+{
+    if vs.len() != 0 {
+        return Outcome::Thrown(Exception::Refused(1548));
+    }
+    Outcome::Ok(Value::Instance(d, Box::new(n), Box::new(Value::Tuple(Vec::new()))))
+}
+
 /// Whether the type at `h` is under `Number` (#1104), or a tuple type (#2344) (`spec.num_ctor`).
 fn num_ctor(store: &[Node], ds: &[Decl], h: u32) -> bool
     ensures { result ≡ spec.num_ctor store.now ds.now h }
@@ -736,15 +813,18 @@ fn num_ctor(store: &[Node], ds: &[Decl], h: u32) -> bool
             tuple = true;
         }
     }
-    types::subtype::is_subtype(store, ds, h, NUMBER) | tuple | crate::named_tuples::named_at(store, ds, h)
+    types::subtype::is_subtype(store, ds, h, NUMBER) | tuple | crate::named_tuples::named_at(store, ds, h) | val_at(store, ds, h)
 }
 
-/// A type called as a constructor that `num_ctor` allows (`cs.convert_one`): a NamedTuple's (#2044,
-/// `named_tuples::named_new`), else `convert(T, x)` of the one argument.
+/// A type called as a constructor that `num_ctor` allows (`cs.convert_one`): a `Val`'s (#2607, `val_new`),
+/// a NamedTuple's (#2044, `named_tuples::named_new`), else `convert(T, x)` of the one argument.
 pub fn construct(fv: &Value, vs: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (cs.convert_one fv.now vs.now ds.old).0 }
     ensures defs { ds.new ≡ (cs.convert_one fv.now vs.now ds.old).1 }
 {
+    if let Some((d, n)) = val_type(&ds.store, &ds.decls, fv) {
+        return val_new(d, n, vs);
+    }
     if let Some((d, n)) = crate::named_tuples::named_type(&ds.store, &ds.decls, fv) {
         return crate::named_tuples::named_new(d, n, vs, ds);
     }
@@ -783,6 +863,46 @@ pub fn partial_new(ns: &[Vec<u8>], vs: &[Value], ds: &mut Defs) -> Outcome
     }
 }
 
+/// Whether a callee is Base's `Val` itself (`cs.val_callee`, #2607).
+fn val_callee(fv: &Value) -> bool
+    ensures { result ≡ cs.val_callee fv.now }
+{
+    match fv {
+        Value::Type(TyRef::TyG(h, _, _), _) => *h == crate::params::VAL_HEAD,
+        _ => false,
+    }
+}
+
+/// `Val(x)` (`cs.val_call`, #2607), rc1's `Val(x) = Val{x}()` (base/essentials.jl:1203): `Val{x}` applied
+/// (`params::apply_param`), then constructed (`construct`). Another number of arguments is refused (rc1's
+/// `MethodError`).
+pub fn val_call(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (cs.val_call vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (cs.val_call vs.now ds.old).1 }
+{
+    if vs.len() != 1 {
+        return Outcome::Thrown(Exception::Refused(1549));
+    }
+    match crate::params::apply_param(crate::params::VAL_HEAD, vs, ds) {
+        Outcome::Ok(fv) => {
+            let none: Vec<Value> = Vec::new();
+            construct(&fv, &none, ds)
+        }
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `Val(x)` called (`spec.val_m`, #2607): `val_call` in the machine's definitions.
+fn val_m(vs: &[Value], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.val_m vs.now m.old).0 }
+    ensures { m.new ≡ (spec.val_m vs.now m.old).1 }
+{
+    match val_call(vs, &mut m.process.store.defs) {
+        Outcome::Ok(v) => SValued::Done(Called::Ready(v)),
+        Outcome::Thrown(e) => SValued::Fail(e),
+    }
+}
+
 /// The names of a callee that is `NamedTuple{names}` (`cs.partial_of`, #2044), in the open store `g`.
 fn partial_of(g: &[types::gstore::GNode], fv: &Value) -> Option<Vec<Vec<u8>>>
     ensures { result ≡ cs.partial_of g.now fv.now }
@@ -798,7 +918,7 @@ fn partial_m(ns: &[Vec<u8>], vs: &[Value], m: &mut Machine) -> SValued
     ensures { result ≡ (spec.partial_m ns.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.partial_m ns.now vs.now m.old).1 }
 {
-    match partial_new(ns, vs, &mut m.process.defs) {
+    match partial_new(ns, vs, &mut m.process.store.defs) {
         Outcome::Ok(v) => SValued::Done(Called::Ready(v)),
         Outcome::Thrown(e) => SValued::Fail(e),
     }
@@ -810,7 +930,7 @@ fn ctor_convert(fv: &Value, vs: &[Value], m: &mut Machine) -> SValued
     ensures { result ≡ (spec.ctor_convert fv.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.ctor_convert fv.now vs.now m.old).1 }
 {
-    match construct(fv, vs, &mut m.process.defs) {
+    match construct(fv, vs, &mut m.process.store.defs) {
         Outcome::Ok(v) => SValued::Done(Called::Ready(v)),
         Outcome::Thrown(e) => SValued::Fail(e),
     }
@@ -1097,15 +1217,15 @@ fn store(t: &Target, v: Value, m: &mut Machine) -> Stepped
             Stepped::Done(Control::Next)
         }
         Target::ToGlobal(Module::Main, n) => {
-            let k = find(&m.process.globals, n);
+            let k = find(store::globals_of(&m.process), n);
             if assignable(k) {
-                assign(&mut m.process.globals, n, v);
+                assign(&mut m.process.store.globals, n, v);
                 Stepped::Done(Control::Next)
             } else {
                 go_on(crate::reflect::store_typed(n, &v, &mut m.process))
             }
         }
-        Target::ToGlobal(Module::User(k), n) => match crate::modules::user_store_blocks(*k, n, &m.process.modules) {
+        Target::ToGlobal(Module::User(k), n) => match crate::modules::user_store_blocks(*k, n, store::modules_of(&m.process)) {
             Some(e) => Stepped::Fail(e),
             None => {
                 crate::process::module_assign(&mut m.process, *k, n, v);
@@ -1156,7 +1276,7 @@ fn sees_type(f: &[u8], k: &Option<BindingKind>, p: &Process) -> bool
 {
     match k {
         Some(_) => false,
-        None => crate::modules::sees_type(f, p.current, crate::process::cur_bare(p), &p.modules, &p.base_globals),
+        None => crate::modules::sees_type(f, p.current, crate::process::cur_bare(p), store::modules_of(p), store::base_globals_of(p)),
     }
 }
 
@@ -1167,8 +1287,8 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_m f.now m.old).0 }
     ensures { m.new ≡ (spec.declare_m f.now m.old).1 }
 {
-    let n = m.process.defs.decls.len();
-    if (n >= 4294967296) | (m.process.defs.world >= 18446744073709551615) {
+    let n = store::defs_of(&m.process).decls.len();
+    if (n >= 4294967296) | (store::newest(&m.process) >= 18446744073709551615) {
         return Stepped::Fail(Exception::Unsupported);
     }
     let k = crate::process::cur_find(&m.process, f);
@@ -1184,7 +1304,8 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
             if (dq.len() != 0) & !(valid_name(f) | (byte0(f) == 35)) {
                 return Stepped::Fail(Exception::Refused(1510));
             }
-            define::declare(&mut m.process.defs, f, &dq);
+            define::declare(&mut m.process.store.defs, f, &dq);
+            store::append(&mut m.process);
             let mut shown = copy_bytes(&q);
             print::append(&mut shown, f);
             crate::process::cur_define_const(&mut m.process, f, Value::Function(n as u32, shown));
@@ -1200,15 +1321,15 @@ fn declare_stmt(f: &[u8], m: &mut Machine) -> Stepped
 /// function may take the program's methods (`modules::extend_error`); Base's function made where `import Base: f`
 /// reads one of rc1's that Verne holds no value for (`lacking`, #3247).
 fn declare_imported(f: &[u8], p: &mut Process) -> Stepped
-    requires { length (prs.Defs.decls (prs.Process.defs p.old)) < 2 ^ 32 }
-    requires { prs.Defs.world (prs.Process.defs p.old) + 1 < 2 ^ 64 }
+    requires { length (prs.Defs.decls (prs.Store.defs (prs.Process.store p.old))) < 2 ^ 32 }
+    requires { prs.Store.version (prs.Process.store p.old) + 1 < 2 ^ 64 }
     ensures { result ≡ (spec.declare_imported f.now p.old).0 }
     ensures { p.new ≡ (spec.declare_imported f.now p.old).1 }
 {
     match crate::process::cur_find(p, f) {
         Some(k) => {
             let cur = crate::process::module_shown(p, p.current);
-            match crate::modules::extend_error(&k, &cur, &p.modules, &p.base_globals) {
+            match crate::modules::extend_error(&k, &cur, store::modules_of(p), store::base_globals_of(p)) {
                 Some(e) => match lacking(&k, &e) {
                     Some(g) => {
                         make_base_fn(&g, p);
@@ -1248,13 +1369,14 @@ fn lacking(k: &BindingKind, e: &Exception) -> Option<Vec<u8>>
 /// Base's function `f`, made for a program's first method of it (`spec.make_base_fn`): a new declaration, its type
 /// written bare (`typeof(copy!)`), bound as a constant of Base's own.
 fn make_base_fn(f: &[u8], p: &mut Process)
-    requires { length (prs.Defs.decls (prs.Process.defs p.old)) < 2 ^ 32 }
-    requires { prs.Defs.world (prs.Process.defs p.old) + 1 < 2 ^ 64 }
+    requires { length (prs.Defs.decls (prs.Store.defs (prs.Process.store p.old))) < 2 ^ 32 }
+    requires { prs.Store.version (prs.Process.store p.old) + 1 < 2 ^ 64 }
     ensures { p.new ≡ spec.make_base_fn f.now p.old }
 {
-    let n = p.defs.decls.len();
+    let n = store::defs_of(p).decls.len();
     let q: Vec<u8> = Vec::new();
-    define::declare(&mut p.defs, f, &q);
+    define::declare(&mut p.store.defs, f, &q);
+    store::append(p);
     let mut shown: Vec<u8> = Vec::new();
     print::append(&mut shown, b"Base.");
     print::append(&mut shown, f);
@@ -1263,34 +1385,34 @@ fn make_base_fn(f: &[u8], p: &mut Process)
 
 /// Whether `fv` is a function `make_base_fn` made (`spec.made_value`): Base's by its printed name, declared
 /// after Base's source.
-fn made_value(defs: &Defs, fv: &Value) -> bool
-    ensures { result ≡ spec.made_value defs.now fv.now }
+fn made_value(ss: &[Seal], fv: &Value) -> bool
+    ensures { result ≡ spec.made_value ss.now fv.now }
 {
     match fv {
-        Value::Function(dl, n) => !crate::process::bases_decl(defs, *dl as usize) && base::values::fn_in_base(n),
+        Value::Function(dl, n) => !crate::process::bases_decl(ss, *dl as usize) && base::values::fn_in_base(n),
         _ => false,
     }
 }
 
 /// Whether binding `g` holds one (`spec.made_global`).
-fn made_global(defs: &Defs, g: &Global) -> bool
-    ensures { result ≡ spec.made_global defs.now g.now }
+fn made_global(ss: &[Seal], g: &Global) -> bool
+    ensures { result ≡ spec.made_global ss.now g.now }
 {
-    match &g.kind {
-        BindingKind::Assigned(v) => made_value(defs, v),
-        BindingKind::Constant(v) => made_value(defs, v),
-        BindingKind::Typed(_, Some(v)) => made_value(defs, v),
+    match &kind_of(g) {
+        BindingKind::Assigned(v) => made_value(ss, v),
+        BindingKind::Constant(v) => made_value(ss, v),
+        BindingKind::Typed(_, Some(v)) => made_value(ss, v),
         _ => false,
     }
 }
 
 /// Whether any of the bindings `gs` holds one (`spec.made_any`).
-fn made_any(defs: &Defs, gs: &[Global]) -> bool
-    ensures { result ≡ spec.made_any defs.now gs.now }
+fn made_any(ss: &[Seal], gs: &[Global]) -> bool
+    ensures { result ≡ spec.made_any ss.now gs.now }
 {
     let mut i = 0;
     while i < gs.len() {
-        if made_global(defs, &gs[i]) {
+        if made_global(ss, &gs[i]) {
             return true;
         }
         i += 1;
@@ -1299,34 +1421,34 @@ fn made_any(defs: &Defs, gs: &[Global]) -> bool
 }
 
 /// Whether binding `g` holds one whose type is declaration `t` (`spec.made_holds`).
-fn made_holds(defs: &Defs, t: u32, g: &Global) -> bool
-    ensures { result ≡ spec.made_holds defs.now t g.now }
+fn made_holds(ss: &[Seal], t: u32, g: &Global) -> bool
+    ensures { result ≡ spec.made_holds ss.now t g.now }
 {
-    match &g.kind {
-        BindingKind::Assigned(v) => made_is(defs, t, v),
-        BindingKind::Constant(v) => made_is(defs, t, v),
-        BindingKind::Typed(_, Some(v)) => made_is(defs, t, v),
+    match &kind_of(g) {
+        BindingKind::Assigned(v) => made_is(ss, t, v),
+        BindingKind::Constant(v) => made_is(ss, t, v),
+        BindingKind::Typed(_, Some(v)) => made_is(ss, t, v),
         _ => false,
     }
 }
 
 /// Whether `v` is a function `make_base_fn` made whose type is declaration `t` (`spec.made_is`).
-fn made_is(defs: &Defs, t: u32, v: &Value) -> bool
-    ensures { result ≡ spec.made_is defs.now t v.now }
+fn made_is(ss: &[Seal], t: u32, v: &Value) -> bool
+    ensures { result ≡ spec.made_is ss.now t v.now }
 {
     match v {
-        Value::Function(d, _) => (*d == t) && made_value(defs, v),
+        Value::Function(d, _) => (*d == t) && made_value(ss, v),
         _ => false,
     }
 }
 
 /// Whether any of the bindings `gs` does (`spec.made_decl`).
-fn made_decl(defs: &Defs, t: u32, gs: &[Global]) -> bool
-    ensures { result ≡ spec.made_decl defs.now t gs.now }
+fn made_decl(ss: &[Seal], t: u32, gs: &[Global]) -> bool
+    ensures { result ≡ spec.made_decl ss.now t gs.now }
 {
     let mut i = 0;
     while i < gs.len() {
-        if made_holds(defs, t, &gs[i]) {
+        if made_holds(ss, t, &gs[i]) {
             return true;
         }
         i += 1;
@@ -1335,8 +1457,8 @@ fn made_decl(defs: &Defs, t: u32, gs: &[Global]) -> bool
 }
 
 /// Whether a keyword sorter's types sort for a function `make_base_fn` made, held in `gs` (`spec.sorts_made`).
-fn sorts_made(defs: &Defs, gs: &[Global], vs: &[Value]) -> bool
-    ensures { result ≡ spec.sorts_made defs.now gs.now vs.now }
+fn sorts_made(ss: &[Seal], defs: &Defs, gs: &[Global], vs: &[Value]) -> bool
+    ensures { result ≡ spec.sorts_made ss.now defs.now gs.now vs.now }
 {
     if vs.len() < 2 {
         return false;
@@ -1349,7 +1471,7 @@ fn sorts_made(defs: &Defs, gs: &[Global], vs: &[Value]) -> bool
         return false;
     }
     match &defs.store[h] {
-        Node::Nominal(t) => made_decl(defs, *t, gs),
+        Node::Nominal(t) => made_decl(ss, *t, gs),
         _ => false,
     }
 }
@@ -1392,12 +1514,12 @@ fn s_fn(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<Vec<
     ensures { result ≡ (spec.s_fn bodies.now dl fv.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.s_fn bodies.now dl fv.now vs.now m.old).1 }
 {
-    if !made_value(&m.process.defs, fv) {
+    if !made_value(store::seals_of(&m.process), fv) {
         return s_apply(dl, fv, vs, m, bodies);
     }
     match probe(fv, vs, m) {
         Some(Dispatched::Runs(k)) => {
-            if owned_entry(&m.process.defs, k) {
+            if owned_entry(store::defs_of(&m.process), k) {
                 s_apply(dl, fv, vs, m, bodies)
             } else {
                 SValued::Fail(Exception::Refused(1573))
@@ -1418,12 +1540,12 @@ fn core_prim(n: &[u8]) -> bool
 
 /// Whether builtin `n`'s call may differ from rc1's for a program's method of a function `make_base_fn` made
 /// (`spec.made_reach`): one is held, `n` isn't Core's, and an argument holds a program's instance or a mutable one.
-fn made_reach(defs: &Defs, gs: &[Global], n: &[u8], vs: &[Value]) -> bool
-    ensures { result ≡ spec.made_reach defs.now gs.now n.now vs.now }
+fn made_reach(ss: &[Seal], defs: &Defs, gs: &[Global], n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ spec.made_reach ss.now defs.now gs.now n.now vs.now }
 {
     // The arguments first: most calls hold no program's value, and then no binding is looked at.
     if (crate::named_tuples::progs_in(&defs.decls, vs) || crate::builtins::refs_in(vs)) && !core_prim(n) {
-        made_any(defs, gs)
+        made_any(ss, gs)
     } else {
         false
     }
@@ -1468,7 +1590,7 @@ fn define_stmt(ci: &Code, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mut 
         return define_typed(&vs, b, va, m);
     }
     let k = crate::process::cur_find(&m.process, f);
-    let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
+    let Some(c) = define::callee_node(&store::defs_of(&m.process).store, &k) else {
         return define_import(ci, f, ts, b, va, m)
     };
     let vs = match reads(ci, ts, m) {
@@ -1479,23 +1601,28 @@ fn define_stmt(ci: &Code, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mut 
 }
 
 /// A method of the function `c` on the argument types `vs` (`spec.define_vals`): closed ones by
-/// `define::define`; with a variable in one (#1236), its signature made in the open store. Stops with
-/// `e` if no call would find it (`reached`).
+/// `define::define`; with a variable in one (#1236), its signature made in the open store, refused where
+/// that declines (R1516: a type naming a parametric struct's wrapper, as a local keyword method's plain
+/// method's signature does, #1851). Stops with `e` if no call would find it (`reached`).
 fn define_vals(e: Exception, c: Node, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.define_vals e c vs.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_vals e c vs.now b va m.old).1 }
 {
-    if !reached(&c, vs, va, &m.process.defs, &m.process.base_globals) {
+    if !reached(&c, vs, va, store::seals_of(&m.process), store::defs_of(&m.process), store::base_globals_of(&m.process)) {
         return Stepped::Fail(e);
     }
     let Some(hs) = define::type_handles(vs) else {
         let none: Vec<Value> = Vec::new();
-        if crate::params::define_open(&mut m.process.defs, c, vs, &none, b, va) {
+        let v = store::newest(&m.process);
+        if crate::params::define_open(&mut m.process.store.defs, c, vs, &none, b, va, v) {
+            store::append(&mut m.process);
             return Stepped::Done(Control::Next);
         }
-        return Stepped::Fail(Exception::Unsupported)
+        return Stepped::Fail(Exception::Refused(1516))
     };
-    if define::define(&mut m.process.defs, c, hs, b, va) {
+    let v = store::newest(&m.process);
+    if define::define(&mut m.process.store.defs, c, hs, b, va, v) {
+        store::append(&mut m.process);
         Stepped::Done(Control::Next)
     } else {
         Stepped::Fail(Exception::Unsupported)
@@ -1511,7 +1638,7 @@ fn define_import(ci: &Code, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mu
     let Some(k) = crate::process::cur_find(&m.process, f) else {
         return Stepped::Fail(Exception::Refused(1571))
     };
-    let o = crate::modules::imp_value(&k, &m.process.modules, &m.process.base_globals);
+    let o = crate::modules::imp_value(&k, store::modules_of(&m.process), store::base_globals_of(&m.process));
     let Some(dl) = crate::modules::fn_of(&o) else {
         return Stepped::Fail(Exception::Refused(1572))
     };
@@ -1542,7 +1669,7 @@ fn define_where(ci: &Code, f: &[u8], ts: &[Operand], vs: &[Operand], b: usize, v
         return define_wtyped(&xs, &ws, b, va, m);
     }
     let k = crate::process::cur_find(&m.process, f);
-    let Some(c) = define::callee_node(&m.process.defs.store, &k) else {
+    let Some(c) = define::callee_node(&store::defs_of(&m.process).store, &k) else {
         return Stepped::Fail(Exception::Refused(1504))
     };
     let xs = match reads(ci, ts, m) {
@@ -1562,10 +1689,12 @@ fn define_wvals(c: Node, xs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut
     ensures { result ≡ (spec.define_wvals c xs.now ws.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_wvals c xs.now ws.now b va m.old).1 }
 {
-    if !reached(&c, xs, va, &m.process.defs, &m.process.base_globals) {
+    if !reached(&c, xs, va, store::seals_of(&m.process), store::defs_of(&m.process), store::base_globals_of(&m.process)) {
         return Stepped::Fail(Exception::Refused(1514));
     }
-    if crate::params::define_open(&mut m.process.defs, c, xs, ws, b, va) {
+    let v = store::newest(&m.process);
+    if crate::params::define_open(&mut m.process.store.defs, c, xs, ws, b, va, v) {
+        store::append(&mut m.process);
         Stepped::Done(Control::Next)
     } else {
         Stepped::Fail(Exception::Refused(1505))
@@ -1625,22 +1754,22 @@ fn may_take(g: &[u8], xs: &[Value]) -> bool
 }
 
 /// Whether a value is an instance of a type Base's own source declared (`spec.base_value`, #3194).
-fn base_value(d: &Defs, v: &Value) -> bool
-    ensures { result ≡ spec.base_value d.now v.now }
+fn base_value(ss: &[Seal], v: &Value) -> bool
+    ensures { result ≡ spec.base_value ss.now v.now }
 {
     match v {
-        Value::Instance(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize),
-        Value::Ref(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize),
+        Value::Instance(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(ss, *k as usize),
+        Value::Ref(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(ss, *k as usize),
         _ => false,
     }
 }
 
 /// Whether any of the values is one (`spec.any_base`, #3194).
-fn any_base(d: &Defs, vs: &[Value]) -> bool
-    ensures { result ≡ spec.any_base d.now vs.now }
+fn any_base(ss: &[Seal], vs: &[Value]) -> bool
+    ensures { result ≡ spec.any_base ss.now vs.now }
 {
     match vs.split_first() {
-        Some((v, rest)) => base_value(d, v) || any_base(d, rest),
+        Some((v, rest)) => base_value(ss, v) || any_base(ss, rest),
         None => false,
     }
 }
@@ -1650,7 +1779,7 @@ fn any_base(d: &Defs, vs: &[Value]) -> bool
 fn meets_base(g: &[u8], xs: &[Value], m: &Machine) -> bool
     ensures { result ≡ spec.meets_base g.now xs.now m.now }
 {
-    fresh(g) && any_base(&m.process.defs, xs)
+    fresh(g) && any_base(store::seals_of(&m.process), xs)
 }
 
 /// Whether declaration `t` is the program's under its own abstract types, `f` steps to go
@@ -1719,15 +1848,17 @@ fn sorter_decl(dl: u32) -> bool
 }
 
 /// Whether a keyword sorter's types, after its callee's, are the `NamedTuple`'s and then the type of a function
-/// the program declared (`spec.sorts_own`, #1851).
-fn sorts_own(store: &[Node], vs: &[Value]) -> bool
-    ensures { result ≡ spec.sorts_own store.now vs.now }
+/// the program declared (`spec.sorts_own`, #1851): a closed one, or a local function's parametric closure type
+/// (`pm.own_callee`, #1236).
+fn sorts_own(store: &[Node], g: &[types::gstore::GNode], vs: &[Value]) -> bool
+    ensures { result ≡ spec.sorts_own store.now g.now vs.now }
 {
     if vs.len() < 2 {
         return false;
     }
     let h = match &vs[1] {
         Value::Type(TyRef::TyA(h), _) => *h as usize,
+        Value::Type(TyRef::TyG(h, _, _), _) => return crate::params::own_callee(g, *h),
         _ => return false,
     };
     if h >= store.len() {
@@ -1877,31 +2008,31 @@ fn owned_first(vs: &[Value], va: bool, defs: &Defs) -> bool
 
 /// Whether a method of `dl` on `vs` is one a function `make_base_fn` made, held in `gs`, may take
 /// (`spec.made_ok`, #3247): only on the program's own types alone, no rest.
-fn made_ok(dl: u32, vs: &[Value], va: bool, defs: &Defs, gs: &[Global]) -> bool
-    ensures { result ≡ spec.made_ok dl vs.now va defs.now gs.now }
+fn made_ok(dl: u32, vs: &[Value], va: bool, ss: &[Seal], defs: &Defs, gs: &[Global]) -> bool
+    ensures { result ≡ spec.made_ok dl vs.now va ss.now defs.now gs.now }
 {
-    !made_decl(defs, dl, gs) || (!va && owned_sig(&defs.store, &defs.decls, vs))
+    !made_decl(ss, dl, gs) || (!va && owned_sig(&defs.store, &defs.decls, vs))
 }
 
 /// Whether calls would find a program's method of the callee `c` (`spec.reached`, #2915): a builtin answers
 /// its own without a look at it, but a builtin's function takes one where `may_extend` allows it (#2082), and
 /// `Core.kwcall` a keyword sorter for the program's own function (#1851). Base's own source (#2065) may
 /// define any method, while it runs.
-fn reached(c: &Node, vs: &[Value], va: bool, defs: &Defs, gs: &[Global]) -> bool
-    ensures { result ≡ spec.reached c.now vs.now va defs.now gs.now }
+fn reached(c: &Node, vs: &[Value], va: bool, ss: &[Seal], defs: &Defs, gs: &[Global]) -> bool
+    ensures { result ≡ spec.reached c.now vs.now va ss.now defs.now gs.now }
 {
-    if !crate::process::sealed(defs) {
+    if !crate::process::sealed(ss) {
         return true;
     }
     match c {
         Node::Nominal(dl) => {
             if !shut_decl(*dl) {
-                return made_ok(*dl, vs, va, defs, gs);
+                return made_ok(*dl, vs, va, ss, defs, gs);
             }
             if may_extend(&defs.store, &defs.decls, *dl, vs, va) {
                 return true;
             }
-            if sorter_decl(*dl) && sorts_own(&defs.store, vs) && !sorts_made(defs, gs, vs) {
+            if sorter_decl(*dl) && sorts_own(&defs.store, &defs.g, vs) && !sorts_made(ss, defs, gs, vs) {
                 return true;
             }
             meta_decl(*dl) && owned_first(vs, va, defs)
@@ -1944,8 +2075,11 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.define_typed vs.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_typed vs.now b va m.old).1 }
 {
-    let Some(c) = typed_callee(vs, &m.process.defs) else {
-        return Stepped::Fail(Exception::Unsupported)
+    let Some(c) = typed_callee(vs, store::defs_of(&m.process)) else {
+        return match open_callee(vs, store::defs_of(&m.process)) {
+            Some(h) => define_gvals(Exception::Refused(1521), h, vs, &Vec::new(), b, va, m),
+            None => Stepped::Fail(Exception::Unsupported),
+        };
     };
     let Some((_, rest)) = vs.split_first() else {
         return Stepped::Fail(Exception::Unsupported)
@@ -1953,13 +2087,54 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     define_vals(Exception::Unsupported, c, rest, b, va, m)
 }
 
+/// The open type a method's callee has, where the first value is a program's own open type
+/// (`spec.open_callee`, #1236): a closure's parametric type's wrapper (`var"#h#h##0"`, #1851), or
+/// `Type{P{T}} where T` of a parametric struct, its inner constructor's.
+fn open_callee(vs: &[Value], defs: &Defs) -> Option<u32>
+    ensures { result ≡ spec.open_callee vs.now defs.now }
+{
+    let Some((first, _)) = vs.split_first() else {
+        return None
+    };
+    match first {
+        Value::Type(TyRef::TyG(h, _, _), _) => {
+            if crate::params::own_callee(&defs.g, *h) { Some(*h) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// A method whose callee's type is open type `h`, the first of the values `vs`, a program's own; its
+/// static parameters the `TypeVar`s `ws` (`spec.define_gvals`, #1236). Stops with `e` where the signature
+/// declines (`define_gopen`).
+fn define_gvals(e: Exception, h: u32, vs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_gvals e h vs.now ws.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_gvals e h vs.now ws.now b va m.old).1 }
+{
+    let rest = match vs.split_first() {
+        Some((_, r)) => r,
+        None => return Stepped::Fail(e),
+    };
+    let v = store::newest(&m.process);
+    if crate::params::define_gopen(&mut m.process.store.defs, h, rest, ws, b, va, v) {
+        store::append(&mut m.process);
+        Stepped::Done(Control::Next)
+    } else {
+        Stepped::Fail(e)
+    }
+}
+
+
 /// The same with static parameters `ws` (`spec.define_wtyped`, #2915): `(a::A)(x::T) where {T} = …`.
 fn define_wtyped(vs: &[Value], ws: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.define_wtyped vs.now ws.now b va m.old).0 }
     ensures { m.new ≡ (spec.define_wtyped vs.now ws.now b va m.old).1 }
 {
-    let Some(c) = typed_callee(vs, &m.process.defs) else {
-        return Stepped::Fail(Exception::Refused(1515))
+    let Some(c) = typed_callee(vs, store::defs_of(&m.process)) else {
+        return match open_callee(vs, store::defs_of(&m.process)) {
+            Some(h) => define_gvals(Exception::Refused(1505), h, vs, ws, b, va, m),
+            None => Stepped::Fail(Exception::Refused(1515)),
+        };
     };
     let Some((_, rest)) = vs.split_first() else {
         return Stepped::Fail(Exception::Unsupported)
@@ -1984,13 +2159,13 @@ fn new_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
     if !(valid_name(t) | (byte0(t) == 35)) {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let dn = m.process.defs.decls.len();
+    let dn = store::defs_of(&m.process).decls.len();
     if dn >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let k = intern(&mut m.process.defs.store, Node::Nominal(dn as u32));
-    m.process.defs.decls.push(dc);
-    m.process.defs.cache = new_cache();
+    let k = intern(&mut m.process.store.defs.store, Node::Nominal(dn as u32));
+    m.process.store.defs.decls.push(dc);
+    m.process.store.defs.cache = new_cache();
     if k >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
@@ -2006,7 +2181,7 @@ fn declared_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
 {
     let dc = define::homed(m.process.current, dc);
     let k = crate::process::cur_find(&m.process, t);
-    if define::bound_to(&m.process.defs.store, &m.process.defs.decls, &dc, &k) {
+    if define::bound_to(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &dc, &k) {
         return Stepped::Done(Control::Next);
     }
     if define::type_bindable(&k) { new_type(t, dc, m) } else { Stepped::Fail(Exception::Unsupported) }
@@ -2052,12 +2227,12 @@ fn declare_type_v(t: &[u8], v: &Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_type_v t.now v.now m.old).0 }
     ensures { m.new ≡ (spec.declare_type_v t.now v.now m.old).1 }
 {
-    match define::super_of(&m.process.defs.store, &m.process.defs.decls, v) {
+    match define::super_of(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, v) {
         Some(sup) => {
             let q = decl_qual(t, &m.process);
             declared_type(t, define::abstract_decl(t, sup, q), m)
         }
-        None => Stepped::Fail(define::super_error(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, v, t)),
+        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, v, t)),
     }
 }
 
@@ -2066,11 +2241,11 @@ fn declare_struct_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value],
     ensures { result ≡ (spec.declare_struct_v t.now mu fs.now v.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.declare_struct_v t.now mu fs.now v.now vs.now m.old).1 }
 {
-    match define::super_of(&m.process.defs.store, &m.process.defs.decls, v) {
+    match define::super_of(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, v) {
         Some(sup) => match define::type_handles(vs) {
             Some(hs) => {
                 let q = decl_qual(t, &m.process);
-                let (fl, sz) = struct_flags(&m.process.defs.store, &m.process.defs.decls, mu, &hs);
+                let (fl, sz) = struct_flags(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, mu, &hs);
                 declared_type(t, define::struct_decl(t, sup, fl, sz, ir::copy_names(fs), hs, q), m)
             }
             None => match define::non_type(vs) {
@@ -2079,7 +2254,7 @@ fn declare_struct_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value],
                 None => Stepped::Fail(Exception::Unsupported),
             },
         },
-        None => Stepped::Fail(define::super_error(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, v, t)),
+        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, v, t)),
     }
 }
 
@@ -2098,7 +2273,7 @@ fn declare_param_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value], 
     if !crate::params::name_free(&k) {
         return Stepped::Fail(Exception::Unsupported);
     }
-    match crate::params::declare_params(t, mu, fs, v, vs, ps, &mut m.process.defs) {
+    match crate::params::declare_params(t, mu, fs, v, vs, ps, &mut m.process.store.defs) {
         Outcome::Ok(w) => {
             crate::process::cur_define_const(&mut m.process, t, w);
             Stepped::Done(Control::Next)
@@ -2116,13 +2291,13 @@ fn reserved_type(i: usize, t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
     let dc = define::homed(m.process.current, dc);
     let mut shown: Vec<u8> = copy_bytes(&dc.qual);
     push_decl_name(&mut shown, t);
-    let dn = m.process.defs.decls.len();
+    let dn = store::defs_of(&m.process).decls.len();
     if dn >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let k = intern(&mut m.process.defs.store, Node::Nominal(dn as u32));
-    m.process.defs.decls.push(dc);
-    m.process.defs.cache = new_cache();
+    let k = intern(&mut m.process.store.defs.store, Node::Nominal(dn as u32));
+    m.process.store.defs.decls.push(dc);
+    m.process.store.defs.cache = new_cache();
     if k >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
@@ -2135,7 +2310,7 @@ fn reserve_struct_v(i: usize, t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, m: 
     ensures { result ≡ (spec.reserve_struct_v i t.now mu fs.now v.now m.old).0 }
     ensures { m.new ≡ (spec.reserve_struct_v i t.now mu fs.now v.now m.old).1 }
 {
-    match define::super_of(&m.process.defs.store, &m.process.defs.decls, v) {
+    match define::super_of(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, v) {
         Some(sup) => {
             if valid_name(t) & (fs.len() != 0) {
                 let q = decl_qual(t, &m.process);
@@ -2144,7 +2319,7 @@ fn reserve_struct_v(i: usize, t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, m: 
                 Stepped::Fail(Exception::Unsupported)
             }
         }
-        None => Stepped::Fail(define::super_error(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, v, t)),
+        None => Stepped::Fail(define::super_error(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).g, v, t)),
     }
 }
 
@@ -2188,25 +2363,25 @@ fn filled(x: Value, k: usize, hs: Vec<u32>, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.filled x k hs m.old).0 }
     ensures { m.new ≡ (spec.filled x k hs m.old).1 }
 {
-    if k >= m.process.defs.decls.len() {
+    if k >= store::defs_of(&m.process).decls.len() {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let t = m.process.defs.decls[k].name.clone();
+    let t = store::defs_of(&m.process).decls[k].name.clone();
     let b = crate::process::cur_find(&m.process, &t);
     if !define::type_bindable(&b) {
         return Stepped::Fail(Exception::Unsupported);
     }
-    let mu = (m.process.defs.decls[k].flags / 4) % 2 == 1;
-    let (fl, sz) = struct_flags(&m.process.defs.store, &m.process.defs.decls, mu, &hs);
-    let keep = define::redefined(&m.process.defs.store, &m.process.defs.decls, k, &hs, &b);
+    let mu = (store::defs_of(&m.process).decls[k].flags / 4) % 2 == 1;
+    let (fl, sz) = struct_flags(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, mu, &hs);
+    let keep = define::redefined(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, k, &hs, &b);
     if !keep {
         crate::process::cur_define_const(&mut m.process, &t, x);
     }
-    let dc = &mut m.process.defs.decls[k];
+    let dc = &mut m.process.store.defs.decls[k];
     dc.flags = fl;
     dc.size = sz;
     dc.ftypes = hs;
-    m.process.defs.cache = new_cache();
+    m.process.store.defs.cache = new_cache();
     Stepped::Done(Control::Next)
 }
 
@@ -2215,19 +2390,19 @@ fn fill_at(x: Value, k: usize, vs: &[Value], m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.fill_at x k vs.now m.old).0 }
     ensures { m.new ≡ (spec.fill_at x k vs.now m.old).1 }
 {
-    if k >= m.process.defs.decls.len() {
+    if k >= store::defs_of(&m.process).decls.len() {
         return Stepped::Fail(Exception::Unsupported);
     }
     match define::type_handles(vs) {
         Some(hs) => {
-            if hs.len() == m.process.defs.decls[k].fields.len() {
+            if hs.len() == store::defs_of(&m.process).decls[k].fields.len() {
                 filled(x, k, hs, m)
             } else {
                 Stepped::Fail(Exception::Unsupported)
             }
         }
         None => match define::non_type(vs) {
-            Some(y) => Stepped::Fail(Exception::TypeErrorIn(Box::new(m.process.defs.decls[k].name.clone()),
+            Some(y) => Stepped::Fail(Exception::TypeErrorIn(Box::new(store::defs_of(&m.process).decls[k].name.clone()),
                 Box::new(b"type definition".to_vec()), Box::new(b"Type".to_vec()), Box::new(y))),
             None => Stepped::Fail(Exception::Unsupported),
         },
@@ -2239,7 +2414,7 @@ fn fill_struct_v(x: Value, vs: &[Value], m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.fill_struct_v x vs.now m.old).0 }
     ensures { m.new ≡ (spec.fill_struct_v x vs.now m.old).1 }
 {
-    match reserved_of(&m.process.defs.store, &m.process.defs.decls, &x) {
+    match reserved_of(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &x) {
         Some(k) => fill_at(x, k, vs, m),
         None => Stepped::Fail(Exception::Unsupported),
     }
@@ -2251,11 +2426,11 @@ fn new_cell(i: usize, d: u32, n: Vec<u8>, fs: Vec<Value>, m: &mut Machine) -> St
     ensures { result ≡ (spec.new_cell i (d, n) fs m.old).0 }
     ensures { m.new ≡ (spec.new_cell i (d, n) fs m.old).1 }
 {
-    let h = m.process.heap.len();
+    let h = store::heap_of(&m.process).len();
     if h >= 4294967296 {
         return Stepped::Fail(Exception::Unsupported);
     }
-    m.process.heap.push(Cell { decl: d, name: n.clone(), fields: fs });
+    m.process.store.heap.push(Cell { decl: d, name: n.clone(), fields: fs });
     put_value(i, Value::Ref(d, h as u32, Box::new(n)), m);
     Stepped::Done(Control::Next)
 }
@@ -2274,12 +2449,12 @@ pub fn run_from(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u
     r
 }
 
-// ---- The recursion through a binding (#921): each step's events go to an `Observer` as the step ends
+// ---- The recursion through a binding (#921): each step's events go to a `Binding` as the step ends
 
 /// A machine's events handed to the binding `obs`, leaving it quiet (`spec.quiet_m`).
-fn hear_trace<O: Observer>(m: &mut Machine, obs: &mut O)
+fn hear_trace<O: Binding>(m: &mut Machine, obs: &mut O)
     ensures { m.new ≡ spec.quiet_m m.old }
-    ensures heard { O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (spec.trace_m m.old) }
+    ensures heard { O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (spec.trace_m m.old) }
 {
     let mut out: Vec<Event> = Vec::new();
     core::mem::swap(&mut out, &mut m.process.trace);
@@ -2289,12 +2464,12 @@ fn hear_trace<O: Observer>(m: &mut Machine, obs: &mut O)
 /// `run_body` through a binding: the body entered and run by `run_from_to`, whose steps hand their events
 /// to `obs`; every event of the machine's, its own before the call's included, goes there. Its foreign
 /// calls go to `env`.
-fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Valued
+fn run_body_to<O: Binding, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Valued
     ensures { result ≡ (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ spec.quiet_m (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.1 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
             (spec.trace_m (spec.run_called (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now (spec.enter k fr) (m.old, F-Foreign.state env.old)).1.0)
     }
     ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.called_trace (spec.runner F-Foreign.answer bodies.now depth fuel) (spec.trunner F-Foreign.answer bodies.now depth fuel) bodies.now k fr (m.old, F-Foreign.state env.old)) }
@@ -2315,7 +2490,7 @@ fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, de
         return Valued::Fail(Exception::Unsupported);
     }
     let body = &bs[k - 1];
-    let mut callee = Machine { frame: fr, process: empty_process(), world: m.world };
+    let mut callee = Machine { frame: fr, process: empty_process() };
     core::mem::swap(&mut callee.process, &mut m.process);
     let r = if depth == 0 {
         hear_trace(&mut callee, obs);
@@ -2334,12 +2509,12 @@ fn run_body_to<O: Observer, F: Foreign>(k: usize, fr: Frame, m: &mut Machine, de
 /// Statement `i` run by the recursion through a binding (`spec.step_with`): the machine's step, a body it
 /// enters run by `run_body_to`, and the value delivered, or a request answered by `env` in place; the
 /// step's events go to `obs` as it ends.
-fn step_to<O: Observer, F: Foreign>(ci: &Code, i: usize, st: &XStmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Stepped
+fn step_to<O: Binding, F: Foreign>(ci: &Code, i: usize, st: &XStmt, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, fuel: u64, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Stepped
     ensures { result ≡ (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ spec.quiet_m (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.1 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
             (spec.trace_m (spec.step_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)).1.0)
     }
     ensures trace { tr.new ≡ tr.old ++ spec.stop_trace result (spec.step_trace (spec.runner F-Foreign.answer bodies.now depth fuel) (spec.trunner F-Foreign.answer bodies.now depth fuel) bodies.now ci.now i st.now (m.old, F-Foreign.state env.old)) }
@@ -2373,12 +2548,12 @@ fn step_to<O: Observer, F: Foreign>(ci: &Code, i: usize, st: &XStmt, m: &mut Mac
 /// machine's events so far go to `obs` first, then each step's as it ends, so none waits for the run's
 /// end, and the machine is left quiet; its foreign calls go to `env`, in place. Through the collecting and
 /// refusing bindings it is `run_from`.
-pub fn run_from_to<O: Observer, F: Foreign>(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F) -> Run
+pub fn run_from_to<O: Binding, F: Foreign>(ci: &Code, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F) -> Run
     ensures { result ≡ (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ spec.quiet_m (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.1 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
             (spec.trace_m (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0)
     }
 {
@@ -2390,12 +2565,12 @@ pub fn run_from_to<O: Observer, F: Foreign>(ci: &Code, fuel: u64, start_at: usiz
 /// (#2899): where a step throws, the entries its callee's run left, then the step's own, so a throw that
 /// leaves the run leaves its waiting calls innermost first (`spec.rtrace_from`). A run that returns or runs
 /// out of fuel keeps none.
-pub fn run_traced_to<O: Observer, F: Foreign>(ci: &Code, kc: usize, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Run
+pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, start_at: usize, m: &mut Machine, depth: u32, bodies: &Option<Vec<Code>>, obs: &mut O, env: &mut F, tr: &mut Vec<TraceEntry>) -> Run
     ensures { result ≡ (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ spec.quiet_m (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0 }
     ensures state { F-Foreign.state env.new ≡ (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.1 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
             (spec.trace_m (spec.run_from_with F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) bodies.now ci.now fuel start_at (m.old, F-Foreign.state env.old)).1.0)
     }
     ensures trace { tr.new ≡ tr.old ++ spec.thrown_trace result (spec.rtrace_from F-Foreign.answer (spec.runner F-Foreign.answer bodies.now depth) (spec.trunner F-Foreign.answer bodies.now depth) bodies.now ci.now kc fuel start_at (m.old, F-Foreign.state env.old)) }
@@ -2509,13 +2684,12 @@ pub struct Suspended {
     pub pc: usize,
     pub fuel: u64,
     pub frame: Frame,
-    pub world: u64,
     pub dest: Dest,
 }
 
 impl Model for Suspended {
     ghost Value = { spec.Suspended };
-    ghost Suspended = { λ code pc fuel frame world dest. record { code = code; pc = pc; fuel = fuel; frame = frame; world = world; dest = dest } };
+    ghost Suspended = { λ code pc fuel frame dest. record { code = code; pc = pc; fuel = fuel; frame = frame; dest = dest } };
 }
 
 /// A request record (`spec.Pending`, ADR 0010 case 0006): a foreign call's request waiting on top of the
@@ -2569,9 +2743,9 @@ fn plain(r: Stepped) -> SStepped
 }
 
 /// The callee's first frame (`spec.entry_frame`): slot 1 the function, then the arguments, the rest
-/// undefined.
-fn entry_frame(body: &Code, fv: &Value, vs: &[Value]) -> Frame
-    ensures { result ≡ spec.entry_frame body.now (fv.now ∷ vs.now) }
+/// undefined; at version `at`, its caller's.
+fn entry_frame(body: &Code, fv: &Value, vs: &[Value], at: u64) -> Frame
+    ensures { result ≡ spec.entry_frame body.now (fv.now ∷ vs.now) at }
 {
     let mut slots: Vec<Option<Value>> = Vec::new();
     slots.push(Some(fv.clone()));
@@ -2582,7 +2756,7 @@ fn entry_frame(body: &Code, fv: &Value, vs: &[Value]) -> Frame
     while slots.len() < nslots {
         slots.push(None);
     }
-    Frame { slots, values: undefined(code::statements(body).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new() }
+    Frame { slots, values: undefined(code::statements(body).len()), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at }
 }
 
 /// Type handles as values (`map (rf.type_at st ds) hs`): a signature's argument types, for `owned_ref`.
@@ -2637,27 +2811,41 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
     ensures { result ≡ (spec.s_apply bodies.now dl fv.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.s_apply bodies.now dl fv.now vs.now m.old).1 }
 {
-    let Some(ct) = call_type_d(&mut m.process.defs, fv, vs) else {
+    let Some(ct) = call_type_d(&mut m.process.store.defs, fv, vs) else {
         // An open callee: `NamedTuple{names}` is constructed (#2044); no method can be one of its, since
         // every method's callee type is closed.
-        return match partial_of(&m.process.defs.g, fv) {
+        return match partial_of(&store::defs_of(&m.process).g, fv) {
             Some(ns) => partial_m(&ns, vs, m),
-            None => SValued::Fail(open_refusal(fv)),
+            None => {
+                if val_callee(fv) {
+                    val_m(vs, m)
+                } else {
+                    SValued::Fail(open_refusal(fv))
+                }
+            }
         };
     };
-    if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
+    if (ct >= 4294967296) | (store::defs_of(&m.process).store.len() > 4294967296) {
         return SValued::Fail(Exception::Unsupported);
     }
-    let found = dispatch_through(&mut m.process.defs, m.world, ct as u32);
+    let found = dispatch_through(&mut m.process.store.defs, m.frame.at, ct as u32);
     let Some(d) = found else {
         return SValued::Fail(Exception::Unsupported)
     };
+    // A method of the reference's that the prelude lacks may take the arguments, and the one dispatch chose
+    // isn't surely more specific (#3031): refused, never another method, nor a `MethodError` where the
+    // reference answers.
+    let w = crate::unheld::win_ids(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &store::defs_of(&m.process).table, &d);
+    let own = crate::unheld::win_own(store::seals_of(&m.process), store::defs_of(&m.process), &d);
+    if crate::unheld::unheld(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &fn_name(fv), ct as usize, &w, own) {
+        return SValued::Fail(Exception::Refused(1584));
+    }
     match d {
         Dispatched::Runs(k) => {
-            if k >= m.process.defs.table.len() {
+            if k >= store::defs_of(&m.process).table.len() {
                 return SValued::Fail(Exception::Unsupported);
             }
-            let b = m.process.defs.table[k].method as usize;
+            let b = store::defs_of(&m.process).table[k].method as usize;
             let bs = match bodies {
                 Some(bs) => bs,
                 None => return SValued::Fail(Exception::Unsupported),
@@ -2669,8 +2857,8 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             match args_for(body, vs) {
                 Some(xs) => {
                     // Its static parameters (#1236, layer 4b), in the frame its body runs in.
-                    let svs = statics_d(&mut m.process.defs, m.world, ct as u32, k);
-                    let mut fr = entry_frame(body, fv, &xs);
+                    let svs = statics_d(&mut m.process.store.defs, m.frame.at, ct as u32, k);
+                    let mut fr = entry_frame(body, fv, &xs, m.frame.at);
                     fr.statics = svs;
                     SValued::Done(Called::Enter(b + 1, fr))
                 }
@@ -2678,9 +2866,10 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             }
         }
         Dispatched::NoMethod => {
+            let dfs = store::defs_of(&m.process);
             // The candidates leave a method over open types out (#1236): refused, not a shorter list, where
             // the call may reach one (#2065).
-            if crate::closest::open_reached(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, &m.process.defs.table, ct as u32) {
+            if crate::closest::open_reached(&dfs.store, &dfs.decls, &dfs.g, &dfs.table, ct as u32) {
                 return SValued::Fail(Exception::Refused(1582));
             }
             // A function of one of Base's submodules (`Base.Sys.iswindows`, #3152): rc1's has methods that Verne's
@@ -2695,20 +2884,21 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             };
             // An instance's (#1661): `(::T)(…)`, or not callable.
             if is_inst(fv) {
-                return SValued::Fail(inst_error(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, m.world, ct as u32, fv, vs));
+                return SValued::Fail(inst_error(&dfs.store, &dfs.decls, &dfs.table, bs, m.frame.at, ct as u32, fv, vs));
             }
             let name = fn_name(fv);
-            let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &fn_shown(fv), m.world, ct as u32);
-            if is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0) {
-                if num_ctor(&m.process.defs.store, &m.process.defs.decls, dl) {
+            let cs = closest(&dfs.store, &dfs.decls, &dfs.table, bs, &fn_shown(fv), m.frame.at, ct as u32);
+            if is_typ(fv) & lacks_ctors(&dfs.store, &dfs.decls, dl, cs.len() == 0) {
+                if num_ctor(&dfs.store, &dfs.decls, dl) {
                     return ctor_convert(fv, vs, m);
                 }
-                return SValued::Fail(ctor_refusal(&m.process.defs.store, &m.process.defs.decls, dl));
+                return SValued::Fail(ctor_refusal(&dfs.store, &dfs.decls, dl));
             }
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
         }
         Dispatched::Ambiguous(app) => {
-            if is_inst(fv) | crate::closest::open_reached(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.g, &m.process.defs.table, ct as u32) {
+            let dfs = store::defs_of(&m.process);
+            if is_inst(fv) | crate::closest::open_reached(&dfs.store, &dfs.decls, &dfs.g, &dfs.table, ct as u32) {
                 return SValued::Fail(Exception::Unsupported);
             }
             if is_typ(fv) & base::values::fn_qualified(&fn_name(fv)) {
@@ -2720,7 +2910,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
                 Some(b) => b,
                 None => &none,
             };
-            let (cs, tail) = ambiguity_d(&mut m.process.defs, bs, &fn_shown(fv), &app);
+            let (cs, tail) = ambiguity_d(&mut m.process.store.defs, bs, &fn_shown(fv), &app);
             SValued::Fail(Exception::MethodAmbiguity(name, vs.to_vec(), Box::new((cs, tail))))
         }
         // A question about an open signature that can't be decided (#1234; #3006, #3007): refused, never
@@ -2730,10 +2920,11 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
 }
 
 /// A type called in a run with no method bodies (`cs.bare_ctor`, #2435): `s_apply`'s `NoMethod` arm with
-/// no bodies, in the newest world; a method found, or an ambiguity, is unsupported.
-pub fn bare_ctor(fv: &Value, vs: &[Value], defs: &mut Defs) -> Outcome
-    ensures { result ≡ (cs.bare_ctor fv.now vs.now defs.old).0 }
-    ensures defs { defs.new ≡ (cs.bare_ctor fv.now vs.now defs.old).1 }
+/// no bodies, in world `w` (the caller's version handle, #2873, #2878); a method found, or an ambiguity, is
+/// unsupported.
+pub fn bare_ctor(fv: &Value, vs: &[Value], w: u64, defs: &mut Defs) -> Outcome
+    ensures { result ≡ (cs.bare_ctor fv.now vs.now w defs.old).0 }
+    ensures defs { defs.new ≡ (cs.bare_ctor fv.now vs.now w defs.old).1 }
 {
     let (h, name) = match fv {
         Value::Type(TyRef::TyA(h), n) => (*h, n.as_ref().clone()),
@@ -2751,7 +2942,6 @@ pub fn bare_ctor(fv: &Value, vs: &[Value], defs: &mut Defs) -> Outcome
     if (ct >= 4294967296) | (defs.store.len() > 4294967296) {
         return Outcome::Thrown(Exception::Unsupported);
     }
-    let w = defs.world;
     let found = dispatch_through(defs, w, ct as u32);
     let Some(d) = found else {
         return Outcome::Thrown(Exception::Unsupported)
@@ -2782,7 +2972,8 @@ fn bare(fv: &Value, vs: Vec<Value>, m: &mut Machine) -> Valued
     ensures { m.new ≡ (spec.bare_m fv.now vs m.old).1 }
 {
     if is_typ(fv) {
-        return match bare_ctor(fv, &vs, &mut m.process.defs) {
+        let w = m.frame.at;
+        return match bare_ctor(fv, &vs, w, &mut m.process.store.defs) {
             Outcome::Ok(v) => Valued::Done(v),
             Outcome::Thrown(e) => Valued::Fail(e),
         };
@@ -2796,13 +2987,13 @@ fn probe(fv: &Value, xs: &[Value], m: &mut Machine) -> Option<Dispatched>
     ensures { result ≡ (spec.probe fv.now xs.now m.old).0 }
     ensures { m.new ≡ (spec.probe fv.now xs.now m.old).1 }
 {
-    let Some(ct) = call_type_d(&mut m.process.defs, fv, xs) else {
+    let Some(ct) = call_type_d(&mut m.process.store.defs, fv, xs) else {
         return None
     };
-    if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
+    if (ct >= 4294967296) | (store::defs_of(&m.process).store.len() > 4294967296) {
         return None;
     }
-    dispatch_through(&mut m.process.defs, m.world, ct as u32)
+    dispatch_through(&mut m.process.store.defs, m.frame.at, ct as u32)
 }
 
 /// A builtin's error from its call of `n`, refused where it went past a method of the program's
@@ -2816,7 +3007,7 @@ fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
         other => return SValued::Fail(other),
     };
     // rc1 may have a method of Base's own type that the prelude doesn't hold (#3194).
-    if any_base(&m.process.defs, &xs) {
+    if any_base(store::seals_of(&m.process), &xs) {
         return SValued::Fail(Exception::Refused(1518));
     }
     if !may_take(&g, &xs) {
@@ -2826,19 +3017,19 @@ fn hidden(n: &[u8], e: Exception, m: &mut Machine) -> SValued
         return SValued::Fail(Exception::MethodError(g, xs))
     };
     match probe(&fv, &xs, m) {
-        Some(Dispatched::NoMethod) => SValued::Fail(unmatched(n, g, xs, &m.process.defs.decls)),
+        Some(Dispatched::NoMethod) => SValued::Fail(unmatched(n, g, xs, &store::defs_of(&m.process).decls)),
         // rc1's generic method calls the program's: deferred to Base's source (#2065, `defers`).
-        Some(_) => SValued::Fail(met(&m.process.defs.decls, &xs)),
-        None => SValued::Fail(unmatched(n, g, xs, &m.process.defs.decls)),
+        Some(_) => SValued::Fail(met(&store::defs_of(&m.process).decls, &xs)),
+        None => SValued::Fail(unmatched(n, g, xs, &store::defs_of(&m.process).decls)),
     }
 }
 
 /// Whether `v` is an instance of a program's own type named `Missing` (`spec.own_missing`, #3194).
-fn own_missing(d: &Defs, v: &Value) -> bool
-    ensures { result ≡ spec.own_missing d.now v.now }
+fn own_missing(ss: &[Seal], v: &Value) -> bool
+    ensures { result ≡ spec.own_missing ss.now v.now }
 {
     match v {
-        Value::Instance(k, n, _) => same(n, b"Missing") && !crate::process::bases_decl(d, *k as usize),
+        Value::Instance(k, n, _) => same(n, b"Missing") && !crate::process::bases_decl(ss, *k as usize),
         _ => false,
     }
 }
@@ -2854,23 +3045,23 @@ fn defers(x: &Exception) -> bool
 }
 
 /// Whether entry `k` of the table is one Base's own source made (`spec.base_entry`, #2065).
-fn base_entry(defs: &Defs, k: usize) -> bool
-    ensures { result ≡ spec.base_entry defs.now k }
+fn base_entry(ss: &[Seal], defs: &Defs, k: usize) -> bool
+    ensures { result ≡ spec.base_entry ss.now defs.now k }
 {
-    if !crate::process::sealed(defs) {
+    let Some((v, _)) = crate::process::base_mark(ss) else {
         return false;
-    }
+    };
     if k >= defs.table.len() {
         return false;
     }
-    defs.table[k].min <= defs.base_world
+    defs.table[k].live.first <= v
 }
 
 /// Whether the prelude's methods of Base's `n` are rc1's choice for `vs` (`spec.prelude_fits`, #2082).
 fn prelude_fits(n: &[u8], vs: &[Value], m: &Machine) -> bool
     ensures { result ≡ spec.prelude_fits n.now vs.now m.now }
 {
-    !fresh(n) || all_owned(&m.process.defs.decls, vs) || any_base(&m.process.defs, vs)
+    !fresh(n) || all_owned(&store::defs_of(&m.process).decls, vs) || any_base(store::seals_of(&m.process), vs)
 }
 
 /// Base's function `n` called on `vs` where its builtin deferred with `x` (`spec.deferred`, #2065): the
@@ -2919,43 +3110,43 @@ fn prog_inside(ds: &[Decl], vs: &[Value]) -> bool
 }
 
 /// Whether the program has a method of a builtin function (`spec.own_fn`, #2992).
-fn own_fn(d: &Defs, fv: Option<Value>) -> bool
-    ensures { result ≡ spec.own_fn d.now fv }
+fn own_fn(ss: &[Seal], d: &Defs, fv: Option<Value>) -> bool
+    ensures { result ≡ spec.own_fn ss.now d.now fv }
 {
     match fv {
-        Some(Value::Function(dl, _)) => crate::process::own_method(d, dl),
+        Some(Value::Function(dl, _)) => crate::process::own_method(ss, d, dl),
         _ => false,
     }
 }
 
 /// Whether rc1's element comparisons in `n`'s method of a tuple, a named tuple or a `Pair` may reach a
 /// method of the program's (`spec.eq_reach`, #2992): of `==`, or for `isequal`, of either.
-fn eq_reach(d: &Defs, n: &[u8]) -> bool
-    ensures { result ≡ spec.eq_reach d.now n.now }
+fn eq_reach(ss: &[Seal], d: &Defs, n: &[u8]) -> bool
+    ensures { result ≡ spec.eq_reach ss.now d.now n.now }
 {
-    let eq = own_fn(d, crate::builtins::fn_of_op(crate::ops::op_of(b"==")));
-    (same(n, b"==") & eq) | (same(n, b"isequal") & (eq | own_fn(d, crate::builtins::fn_of_op(crate::ops::op_of(b"isequal")))))
+    let eq = own_fn(ss, d, crate::builtins::fn_of_op(crate::ops::op_of(b"==")));
+    (same(n, b"==") & eq) | (same(n, b"isequal") & (eq | own_fn(ss, d, crate::builtins::fn_of_op(crate::ops::op_of(b"isequal")))))
 }
 
 /// Whether a value holds an instance of a type Base's source declared (`spec.has_base`, #3194).
-fn has_base(d: &Defs, v: &Value) -> bool
-    ensures { result ≡ spec.has_base d.now v.now }
+fn has_base(ss: &[Seal], v: &Value) -> bool
+    ensures { result ≡ spec.has_base ss.now v.now }
 {
     match v {
-        Value::Tuple(xs) => bases_in(d, xs),
-        Value::Instance(k, _, x) => (program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize)) | has_base(d, x),
-        Value::Ref(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(d, *k as usize),
+        Value::Tuple(xs) => bases_in(ss, xs),
+        Value::Instance(k, _, x) => (program_decl(*k as u64) & crate::process::bases_decl(ss, *k as usize)) | has_base(ss, x),
+        Value::Ref(k, _, _) => program_decl(*k as u64) & crate::process::bases_decl(ss, *k as usize),
         _ => false,
     }
 }
 
 /// Whether any of the values holds one (`spec.bases_in`, #3194).
-fn bases_in(d: &Defs, vs: &[Value]) -> bool
-    ensures { result ≡ spec.bases_in d.now vs.now }
+fn bases_in(ss: &[Seal], vs: &[Value]) -> bool
+    ensures { result ≡ spec.bases_in ss.now vs.now }
 {
     let mut i = 0;
     while i < vs.len() {
-        if has_base(d, &vs[i]) {
+        if has_base(ss, &vs[i]) {
             return true;
         }
         i += 1;
@@ -2966,13 +3157,13 @@ fn bases_in(d: &Defs, vs: &[Value]) -> bool
 /// `==` or `isequal` on such an argument where its element comparisons may reach a program's method
 /// (`spec.eq_inside`, #2992), or Base's source's on its own types (#3194): the builtin compares the
 /// elements by its own. Refused.
-fn eq_inside(d: &Defs, n: &[u8], vs: &[Value]) -> bool
-    ensures { result ≡ spec.eq_inside d.now n.now vs.now }
+fn eq_inside(ss: &[Seal], d: &Defs, n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ spec.eq_inside ss.now d.now n.now vs.now }
 {
     if !(same(n, b"==") | same(n, b"isequal") | same(n, b"<") | same(n, b"<=") | same(n, b"isless")) {
         return false;
     }
-    prog_inside(&d.decls, vs) && (eq_reach(d, n) || bases_in(d, vs))
+    prog_inside(&d.decls, vs) && (eq_reach(ss, d, n) || bases_in(ss, vs))
 }
 
 /// A builtin's call with the program's methods in mind (`spec.guarded`, #2064), and Base's source's
@@ -2982,15 +3173,15 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) 
     ensures { m.new ≡ (spec.guarded bodies.now n.now vs.now m.old).1 }
 {
     // A program's value inside a tuple or a named tuple, compared (#2992).
-    if eq_inside(&m.process.defs, n, vs) {
+    if eq_inside(store::seals_of(&m.process), store::defs_of(&m.process), n, vs) {
         return SValued::Fail(Exception::Refused(1517));
     }
     // No method of rc1's for a `closed` function on the program's own values (#2082).
-    if closed(n) && all_owned(&m.process.defs.decls, vs) && !any_base(&m.process.defs, vs) {
+    if closed(n) && all_owned(&store::defs_of(&m.process).decls, vs) && !any_base(store::seals_of(&m.process), vs) {
         return SValued::Fail(Exception::MethodError(n.to_vec(), vs.to_vec()));
     }
     // A program's method of a function Base's Verne didn't hold, which rc1's code may call (#3247).
-    if made_reach(&m.process.defs, &m.process.base_globals, n, vs) {
+    if made_reach(store::seals_of(&m.process), store::defs_of(&m.process), store::base_globals_of(&m.process), n, vs) {
         return SValued::Fail(Exception::Refused(1574));
     }
     match invoke(n, vs, m) {
@@ -3035,7 +3226,7 @@ fn kw_values(vs: &[Value], m: &mut Machine) -> Valued
         return invoke(b"kwcall", vs, m);
     }
     let (_, args) = vs.split_at(2);
-    match crate::keywords::kw_call(&m.process.defs.decls, &vs[1], &vs[0], args) {
+    match crate::keywords::kw_call(&store::defs_of(&m.process).decls, &vs[1], &vs[0], args) {
         Outcome::Ok(v) => Valued::Done(v),
         Outcome::Thrown(e) => Valued::Fail(e),
     }
@@ -3100,7 +3291,7 @@ fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>
         Some(Dispatched::NoMethod) => guarded(n, vs, m, bodies),
         Some(Dispatched::Runs(k)) => {
             // Base's own source's method only where it is rc1's choice (#2082).
-            if base_entry(&m.process.defs, k) && !prelude_fits(n, vs, m) {
+            if base_entry(store::seals_of(&m.process), store::defs_of(&m.process), k) && !prelude_fits(n, vs, m) {
                 guarded(n, vs, m, bodies)
             } else {
                 s_apply(dl, &fv, vs, m, bodies)
@@ -3133,7 +3324,7 @@ fn s_named(ci: &Code, f: &Operand, args: &[Operand], m: &mut Machine, bodies: &O
         return ready(where_m(&n, &vs, m));
     }
     if is_declare_op(f) {
-        return ready(declare_global_m(&vs, m));
+        return ready(decl_op_m(&n, &vs, m));
     }
     s_builtin(&n, &vs, m, bodies)
 }
@@ -3421,12 +3612,12 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
             Outcome::Thrown(e) => SStepped::Fail(e),
         },
         Stmt::NewStruct(xs) => match reads(ci, xs, m) {
-            Values::Done(vs) => match define::new_of(&m.process.defs.store, &m.process.defs.decls, &vs) {
+            Values::Done(vs) => match define::new_of(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &vs) {
                 Some(v) => {
                     if crate::modules::bare_into(&m.process, &v) {
                         // A `baremodule`'s `Base.IncludeInto`, which rc1 shows as a struct (#2355).
                         SStepped::Fail(Exception::Refused(1520))
-                    } else if own_missing(&m.process.defs, &v) {
+                    } else if own_missing(store::seals_of(&m.process), &v) {
                         // A program's own `Missing`, which `print` would take for Base's (#3194).
                         SStepped::Fail(Exception::Refused(1519))
                     } else {
@@ -3434,14 +3625,14 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
                         SStepped::Done(SControl::Plain(Control::Next))
                     }
                 }
-                None => match define::new_ref(&m.process.defs.store, &m.process.defs.decls, &vs) {
+                None => match define::new_ref(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &vs) {
                     Some((d, n)) => {
                         let (_, rest) = vs.split_at(1);
-                        let fs = define::cell_fields(&m.process.defs.decls, d, rest);
+                        let fs = define::cell_fields(&store::defs_of(&m.process).decls, d, rest);
                         plain(new_cell(i, d, n, fs, m))
                     }
                     None => {
-                        if define::short_new(&m.process.defs.store, &m.process.defs.decls, &vs) {
+                        if define::short_new(&store::defs_of(&m.process).store, &store::defs_of(&m.process).decls, &vs) {
                             // A field left unset that isn't boxed: rc1 fills it with garbage (#3214).
                             SStepped::Fail(Exception::Refused(1595))
                         } else {
@@ -3542,7 +3733,7 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
             Outcome::Thrown(e) => SStepped::Fail(e),
         },
         Stmt::LatestWorld => {
-            m.world = m.process.defs.world;
+            m.frame.at = store::newest(&m.process);
             SStepped::Done(SControl::Plain(Control::Next))
         }
     }
@@ -3608,7 +3799,7 @@ fn enter_stmt(ci: &Code, i: usize, l: usize, m: &mut Machine) -> Stepped
     let b = crate::process::cur_count(&m.process);
     let d = m.frame.excs.len();
     put_value(i, Value::Int(d as u64), m);
-    let w = m.world;
+    let w = m.frame.at;
     m.frame.handlers.push(Handler { target: l, world: w, rebinds: r, bindings: b });
     Stepped::Done(Control::Next)
 }
@@ -3649,7 +3840,7 @@ fn the_exception(i: usize, m: &mut Machine) -> Stepped
     if n == 0 {
         return Stepped::Fail(Exception::Refused(1561));
     }
-    match crate::reflect::exception_value(&m.frame.excs[n - 1], &m.process.defs) {
+    match crate::reflect::exception_value(store::seals_of(&m.process), &m.frame.excs[n - 1], store::defs_of(&m.process)) {
         Some(v) => {
             put_value(i, v, m);
             Stepped::Done(Control::Next)
@@ -3672,7 +3863,8 @@ fn deliver(dest: Dest, v: Value, m: &mut Machine) -> Stepped
     }
 }
 
-/// A request answered by the binding `env` (`spec.answered`), its reply's value delivered to `dest`; a
+/// A request answered by the binding `env` (`spec.answered`), its reply taken (`foreign::taken`: what it
+/// wrote into the request's buffers written back into the heap) and its value delivered to `dest`; a
 /// refusal halts, naming the entry. The binding's state is its own: only `env.call` changes it.
 fn answered<F: Foreign>(req: Request, dest: Dest, m: &mut Machine, env: &mut F) -> Stepped
     ensures { result ≡ (spec.answered F-Foreign.answer req dest (m.old, F-Foreign.state env.old)).0 }
@@ -3681,10 +3873,11 @@ fn answered<F: Foreign>(req: Request, dest: Dest, m: &mut Machine, env: &mut F) 
 {
     let global = req.global;
     let name = entry_name(&req.entry);
-    match env.call(req) {
-        Reply::Returned(v) => deliver(dest, v, m),
-        Reply::Threw(e) => Stepped::Fail(e),
-        Reply::Refused(_) => Stepped::Fail(Exception::ForeignUnbound(global, name)),
+    let bufs = copy_buffers(&req.buffers);
+    let r = env.call(req);
+    match taken(bufs, global, name, r, &m.process.store.defs, &mut m.process.store.heap) {
+        Outcome::Ok(v) => deliver(dest, v, m),
+        Outcome::Thrown(e) => Stepped::Fail(e),
     }
 }
 
@@ -3730,14 +3923,13 @@ fn raised(e: Exception, s: &mut State) -> Option<Run>
                 s.pc = pc0;
                 return Some(Run::Finished(Outcome::Thrown(thrown)));
             }
-            Some(Suspended { code, pc, fuel, frame, world, dest }) => {
+            Some(Suspended { code, pc, fuel, frame, dest }) => {
                 // The left activation's frame goes with its caller's call into `gone`; only the call is read back.
                 let mut fr = frame;
                 core::mem::swap(&mut fr, &mut s.m.frame);
-                gone.push(Suspended { code, pc, fuel, frame: fr, world, dest });
+                gone.push(Suspended { code, pc, fuel, frame: fr, dest });
                 s.code = code;
                 s.fuel = fuel;
-                s.m.world = world;
             }
         }
     }
@@ -3810,9 +4002,8 @@ fn move_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) ->
         }
         SControl::Plain(Control::Returned(v)) => match s.callers.pop() {
             None => Some(Run::Finished(Outcome::Ok(v))),
-            Some(Suspended { code, pc, fuel, frame, world, dest }) => {
+            Some(Suspended { code, pc, fuel, frame, dest }) => {
                 s.m.frame = frame;
-                s.m.world = world;
                 s.code = code;
                 s.fuel = fuel;
                 match deliver(dest, v, &mut s.m) {
@@ -3848,7 +4039,7 @@ fn move_one(lim: usize, ci: &Code, bodies: &Option<Vec<Code>>, s: &mut State) ->
             }
             let mut fr = fr;
             core::mem::swap(&mut fr, &mut s.m.frame);
-            s.callers.push(Suspended { code: s.code, pc: i + 1, fuel: f, frame: fr, world: s.m.world, dest: dest });
+            s.callers.push(Suspended { code: s.code, pc: i + 1, fuel: f, frame: fr, dest: dest });
             s.code = k;
             s.pc = 1;
             None
@@ -3989,37 +4180,60 @@ pub fn start_state(fuel: u64, m: Machine) -> State
     State { code: 0, pc: 1, fuel: fuel, m: m, callers: Vec::new(), pending: None }
 }
 
-/// `Code` run by the machine in a process through the binding `env` (`spec.s_eval_ir_with`, #2479):
-/// `eval_ir_with`'s root on the machine, whose drivers serve each request record through `env`.
+/// `Code` run by the machine in a process through the binding `env`, with room for as many callers as the
+/// host's `Semantics` allows (`spec.s_eval_ir_under`, #2415): `eval_ir_under`'s root on the machine, whose
+/// drivers serve each request record through `env`.
+pub fn s_eval_ir_under<F: Foreign>(sem: Semantics, fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (spec.s_eval_ir_under sem.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ (spec.s_eval_ir_under sem.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_under sem.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
+{
+    let mut s = start_state(fuel, entry(ci, p));
+    let r = s_run_with(sem.limits.call_depth as usize, ci, &None, &mut s, env);
+    (r, s.m.process)
+}
+
+/// `Code` run by the machine in a process through the binding `env` (`spec.s_eval_ir_with`, #2479), at the
+/// `cli` profile's call depth: `eval_ir_with`'s root on the machine.
 pub fn s_eval_ir_with<F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
     ensures { result.0 ≡ (spec.s_eval_ir_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
     ensures { result.1 ≡ (spec.s_eval_ir_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
     ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
 {
-    let mut s = start_state(fuel, entry(ci, p));
-    let r = s_run_with(room(), ci, &None, &mut s, env);
-    (r, s.m.process)
+    s_eval_ir_under(semantics::profile::cli(), fuel, ci, p, env)
 }
 
-/// A statement's code run by the machine with the program's bodies through the binding `env`
-/// (`spec.s_eval_ir_in_with`, #2479): `eval_ir_in_with`'s root on the machine.
-pub fn s_eval_ir_in_with<F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (spec.s_eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ (spec.s_eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
+/// A statement's code run by the machine with the program's bodies through the binding `env`, with room
+/// for as many callers as the host's `Semantics` allows (`spec.s_eval_ir_in_under`, #2415):
+/// `eval_ir_in_under`'s root on the machine.
+pub fn s_eval_ir_in_under<F: Foreign>(sem: Semantics, fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (spec.s_eval_ir_in_under sem.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ (spec.s_eval_ir_in_under sem.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_in_under sem.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
 {
     let mut p = p;
     let mut bodies: Option<Vec<Code>> = None;
-    core::mem::swap(&mut bodies, &mut p.bodies);
+    core::mem::swap(&mut bodies, &mut p.store.bodies);
     let mut s = start_state(fuel, entry(ci, p));
-    let r = s_run_with(room(), ci, &bodies, &mut s, env);
+    let r = s_run_with(sem.limits.call_depth as usize, ci, &bodies, &mut s, env);
     let r = match r {
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
     };
     let mut q = s.m.process;
-    q.bodies = bodies;
+    store::with_bodies(&mut q, bodies);
     (r, q)
+}
+
+/// A statement's code run by the machine with the program's bodies through the binding `env`
+/// (`spec.s_eval_ir_in_with`, #2479), at the `cli` profile's call depth: `eval_ir_in_with`'s root on the
+/// machine.
+pub fn s_eval_ir_in_with<F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (spec.s_eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ (spec.s_eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (spec.s_eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
+{
+    s_eval_ir_in_under(semantics::profile::cli(), fuel, ci, p, env)
 }
 
 /// `Code` run by the machine in a process (`spec.s_eval_ir`): `eval_ir`'s root on the machine.
@@ -4038,7 +4252,7 @@ pub fn s_eval_ir_in(fuel: u64, ci: &Code, p: Process) -> (Run, Process)
 {
     let mut p = p;
     let mut bodies: Option<Vec<Code>> = None;
-    core::mem::swap(&mut bodies, &mut p.bodies);
+    core::mem::swap(&mut bodies, &mut p.store.bodies);
     let mut s = start_state(fuel, entry(ci, p));
     let r = s_run(room(), ci, &bodies, &mut s);
     let r = match r {
@@ -4046,7 +4260,7 @@ pub fn s_eval_ir_in(fuel: u64, ci: &Code, p: Process) -> (Run, Process)
         other => other,
     };
     let mut q = s.m.process;
-    q.bodies = bodies;
+    store::with_bodies(&mut q, bodies);
     (r, q)
 }
 
@@ -4081,29 +4295,60 @@ pub fn eval_ir(fuel: u64, ci: &Code, p: Process) -> (Run, Process)
     (r, m.process)
 }
 
-/// `Code` run in a process through the bindings `obs` and `env` (`spec.eval_ir_with`, #2479): its events
-/// go to `obs` as each step ends, its foreign calls to `env` in place, and the process comes back quiet.
-pub fn eval_ir_with<O: Observer, F: Foreign>(fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
+/// `Code` run in a process through the bindings `obs` and `env`, with calls nesting `depth` deep at most
+/// (`spec.eval_ir_under`, #2415): `eval_ir_under` and `eval_ir_with`'s run.
+fn eval_ir_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (spec.eval_ir_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
+    ensures heard {
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
+            (prs.Process.trace (spec.eval_ir_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1)
+    }
+{
+    let mut m = entry(ci, p);
+    let r = run_from_to(ci, fuel, 1, &mut m, depth, &None, obs, env);
+    (r, m.process)
+}
+
+/// `Code` run in a process through what the host gives it, `env` (an `Env`, #2415), with calls nesting as
+/// deep as its `Semantics` allows (`spec.eval_ir_under`): its events go to `env.binding` as each step
+/// ends, its foreign calls to `env.foreign` in place, and the process comes back quiet. A run this deep
+/// needs a stack the `Semantics` fits (`semantics`' `stack_bytes`).
+pub fn eval_ir_under<B: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut Env<B, F>) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).1 }
+    ensures state { F-Foreign.state env.new.foreign ≡ (spec.eval_ir_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).2 }
+    ensures heard {
+        B-Binding.state env.new.binding ≡ prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding)
+            (prs.Process.trace (spec.eval_ir_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).1)
+    }
+    ensures semantics { env.new.semantics ≡ env.old.semantics }
+{
+    eval_ir_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign)
+}
+
+/// `Code` run in a process through the bindings `obs` and `env` (`spec.eval_ir_with`, #2479), at the `cli`
+/// profile's call depth.
+pub fn eval_ir_with<O: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
     ensures { result.0 ≡ (spec.eval_ir_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
     ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
     ensures state { F-Foreign.state env.new ≡ (spec.eval_ir_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
             (prs.Process.trace (spec.eval_ir_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1)
     }
 {
-    let mut m = entry(ci, p);
-    let r = run_from_to(ci, fuel, 1, &mut m, depth(), &None, obs, env);
-    (r, m.process)
+    eval_ir_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, obs, env)
 }
 
 /// `Code` run in a process (`spec.eval_ir`), by the recursion through the binding `obs` (#921), with the
 /// refusing foreign binding: its events go to `obs` as each step ends, and the process comes back quiet.
-pub fn eval_ir_to<O: Observer>(fuel: u64, ci: &Code, p: Process, obs: &mut O) -> (Run, Process)
+pub fn eval_ir_to<O: Binding>(fuel: u64, ci: &Code, p: Process, obs: &mut O) -> (Run, Process)
     ensures { result.0 ≡ (spec.eval_ir fuel ci.now p).0 }
     ensures { result.1 ≡ prs.quiet_p (spec.eval_ir fuel ci.now p).1 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (prs.Process.trace (spec.eval_ir fuel ci.now p).1)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace (spec.eval_ir fuel ci.now p).1)
     }
 {
     let mut env = Refusing {};
@@ -4111,39 +4356,69 @@ pub fn eval_ir_to<O: Observer>(fuel: u64, ci: &Code, p: Process, obs: &mut O) ->
 }
 
 /// A statement's code run in a process with the program's bodies (#656) through the bindings `obs` and
-/// `env` (`spec.eval_ir_in_with`, #2479): the run sees no bodies in its process, and they come back after;
-/// its events go to `obs` as each step ends, its foreign calls to `env` in place, and the process comes
-/// back quiet.
-pub fn eval_ir_in_with<O: Observer, F: Foreign>(fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
-    ensures { result.0 ≡ (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
-    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
-    ensures state { F-Foreign.state env.new ≡ (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
+/// `env`, with calls nesting `depth` deep at most (`spec.eval_ir_in_under`, #2415): `eval_ir_in_under` and
+/// `eval_ir_in_with`'s run.
+fn eval_ir_in_at<O: Binding, F: Foreign>(depth: u32, fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_in_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (spec.eval_ir_in_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old)
-            (prs.Process.trace (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
+            (prs.Process.trace (spec.eval_ir_in_under depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1)
     }
 {
     let mut p = p;
     let mut bodies: Option<Vec<Code>> = None;
-    core::mem::swap(&mut bodies, &mut p.bodies);
+    core::mem::swap(&mut bodies, &mut p.store.bodies);
     let mut m = entry(ci, p);
-    let r = run_from_to(ci, fuel, 1, &mut m, depth(), &bodies, obs, env);
+    let r = run_from_to(ci, fuel, 1, &mut m, depth, &bodies, obs, env);
     let r = match r {
         Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
         other => other,
     };
     let mut q = m.process;
-    q.bodies = bodies;
+    store::with_bodies(&mut q, bodies);
     (r, q)
+}
+
+/// A statement's code run in a process with the program's bodies (#656) through what the host gives it,
+/// `env` (an `Env`, #2415), with calls nesting as deep as its `Semantics` allows (`spec.eval_ir_in_under`):
+/// the run sees no bodies in its process, and they come back after; its events go to `env.binding` as
+/// each step ends, its foreign calls to `env.foreign` in place, and the process comes back quiet.
+pub fn eval_ir_in_under<B: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, env: &mut Env<B, F>) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_in_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).1 }
+    ensures state { F-Foreign.state env.new.foreign ≡ (spec.eval_ir_in_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).2 }
+    ensures heard {
+        B-Binding.state env.new.binding ≡ prs.hear_all (bd.heard_by B-Binding.answer) (B-Binding.state env.old.binding)
+            (prs.Process.trace (spec.eval_ir_in_under env.old.semantics.limits.call_depth F-Foreign.answer fuel ci.now p (F-Foreign.state env.old.foreign)).1)
+    }
+    ensures semantics { env.new.semantics ≡ env.old.semantics }
+{
+    eval_ir_in_at(env.semantics.limits.call_depth, fuel, ci, p, &mut env.binding, &mut env.foreign)
+}
+
+/// A statement's code run in a process with the program's bodies (#656) through the bindings `obs` and
+/// `env` (`spec.eval_ir_in_with`, #2479), at the `cli` profile's call depth.
+pub fn eval_ir_in_with<O: Binding, F: Foreign>(fuel: u64, ci: &Code, p: Process, obs: &mut O, env: &mut F) -> (Run, Process)
+    ensures { result.0 ≡ (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).0 }
+    ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1 }
+    ensures state { F-Foreign.state env.new ≡ (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).2 }
+    ensures heard {
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old)
+            (prs.Process.trace (spec.eval_ir_in_with F-Foreign.answer fuel ci.now p (F-Foreign.state env.old)).1)
+    }
+{
+    eval_ir_in_at(semantics::profile::cli().limits.call_depth, fuel, ci, p, obs, env)
 }
 
 /// A statement's code run in a process with the program's bodies (#656, `spec.eval_ir_in`), by the
 /// recursion through the binding `obs` (#921), with the refusing foreign binding.
-pub fn eval_ir_in_to<O: Observer>(fuel: u64, ci: &Code, p: Process, obs: &mut O) -> (Run, Process)
+pub fn eval_ir_in_to<O: Binding>(fuel: u64, ci: &Code, p: Process, obs: &mut O) -> (Run, Process)
     ensures { result.0 ≡ (spec.eval_ir_in fuel ci.now p).0 }
     ensures { result.1 ≡ prs.quiet_p (spec.eval_ir_in fuel ci.now p).1 }
     ensures heard {
-        O-Observer.heard obs.new ≡ prs.hear_all O-Observer.hear_one (O-Observer.heard obs.old) (prs.Process.trace (spec.eval_ir_in fuel ci.now p).1)
+        O-Binding.state obs.new ≡ prs.hear_all (bd.heard_by O-Binding.answer) (O-Binding.state obs.old) (prs.Process.trace (spec.eval_ir_in fuel ci.now p).1)
     }
 {
     let mut env = Refusing {};

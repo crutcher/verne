@@ -1,6 +1,6 @@
 // Tests of lib/verne_dev.ts: reading verne's development mode (#2879).
 import { expect, test } from "bun:test";
-import { BLOCKER_WIDTH, devBlocker, devBlockerOf, devNote, refusalDetail, UNNAMED } from "../lib/verne_dev.ts";
+import { BLOCKER_WIDTH, devBlocker, devBlockerOf, devNote, refusalDetail, stopNameOf, UNNAMED } from "../lib/verne_dev.ts";
 
 const REPORT = "ERROR: LoadError: not supported by verne yet\nin expression starting at /tmp/a:b.jl:2\n";
 
@@ -47,4 +47,11 @@ test("refusalDetail adds the blocker to an unnamed refusal only, and devBlockerO
   expect(devBlockerOf(refusalDetail(UNNAMED, note))).toBe("at:r = Ref(1)");
   expect(devBlockerOf("[R3001]")).toBeNull();
   expect(devBlockerOf(UNNAMED)).toBeNull();
+});
+
+test("a stop's short name: the refusal's code, else the exception, else the error line", () => {
+  expect(stopNameOf({ refusal: "R2500 eval.eval.base_value.export (x): y", exception: "Unsupported(2500)" })).toBe("R2500");
+  expect(stopNameOf({ refusal: "with no code: x", exception: "BoundsError(…)" })).toBe("BoundsError(…)");
+  expect(stopNameOf(undefined, "ERROR: timed out")).toBe("ERROR: timed out");
+  expect(stopNameOf(undefined)).toBe("");
 });

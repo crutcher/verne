@@ -1,0 +1,138 @@
+-- Execute the integer registers, low SSE lanes and flags read by exp.
+-- A missed decode, a missing load or either unfinished arm rejects the run.
+from Prim.Native.Nat use ℕ, suc, zero, bit_and, bit_or, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from own.Image use Image
+from own.Table use word
+from own.Typed use extend, signed_le
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary64, of_bits
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+
+pub data Answer : Type 0 where
+  stop : Answer
+  returns : Float → Answer
+
+abbrev both : Bool → Answer → Answer → Answer
+both _ stop _ = stop
+both _ (returns _) stop = stop
+both b (returns x) (returns y) = returns (cond b x y)
+
+infixr 15 ◌▹◌
+abbrev ◌▹◌ : Bool × Answer → Answer → Answer
+(b, hit) ▹ miss = cond b hit miss
+
+-- Instructions are matched in printed byte order. Data are little endian.
+abbrev fetch : Image → ℕ → ℕ → ℕ
+fetch im p n = cond (leb (p + n) im.0) ((im.1 / (256 ^ (im.0 - (p + n)))) % (256 ^ n)) 0
+
+abbrev little : Image → ℕ → ℕ → ℕ
+little im p zero = 0
+little im p (suc n) = fetch im p 1 + 256 * little im (suc p) n
+
+-- Relocate entry to 2^32. All memory references here are relative.
+abbrev base : ℕ
+base = 2 ^ 32
+
+abbrev rip : Image → ℕ → ℕ
+rip im p = (base + p + 4 + extend (little im p 4)) % (2 ^ 64)
+
+abbrev load : List (ℕ × ℕ) → ℕ → (ℕ → Answer) → Answer
+load [] _ _ = stop
+load ((back, w) ∷ rest) a k = cond (eqb a (base - back)) (k w) (load rest a k)
+
+abbrev X : Type 0
+X = ℕ → Float
+
+abbrev put : X → ℕ → Float → X
+put x i y j = cond (eqb i j) y (x j)
+
+-- Remember just the condition needed by a supported short jump,
+-- tagged with its opcode. Zero invalidates the previous comparison.
+abbrev Flags : Type 0
+Flags = ℕ × Bool
+
+abbrev clear : Flags
+clear = (0, false)
+
+unfoldable pub run : Image → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → X → Flags → Answer
+run im zero _ _ _ _ _ _ _ = stop
+run im (suc fuel) p a c d s x flags =
+    let op : ℕ → ℕ → Bool = λ n. eqb (fetch im p n) in
+    let go : ℕ → ℕ → ℕ → ℕ → ℕ → X → Flags → Answer = λ n u v w z y f. run im fuel (p + n) u v w z y f in
+    let same : ℕ → Flags → Answer = λ n. go n a c d s x in
+    let wr : ℕ → ℕ → Float → Answer = λ n i y. go n a c d s (put x i y) flags in
+    let imm = little im (p + 2) 8 in
+    let m = fetch im (p + 3) 1 in let i = (m / 8) % 8 in let j = m % 8 in
+    let fp : ℕ → Float → Answer = λ n y. wr n i (cond (op 3 0xf20f59) (F.mul binary64 (x i) y)
+                                             (F.add binary64 (x i) y)) in
+    let literal : (Float → Answer) → Answer = λ k. load im.3 (rip im (p + 4)) (λ w. k (of_bits binary64 w)) in
+    -- Runtime poll. RAX is scratch and is overwritten before arithmetic.
+    (op 8 0x498b4510488b4010, same 8 flags) ▹
+    (op 3 0x488b00, same 3 flags) ▹
+    -- Scalar SSE. Supported ModRM modes are register and RIP-relative.
+    ((op 3 0xf20f10 || op 3 0xc5fb10) && eqb j 5 && ltb m 64, literal (wr 8 i)) ▹
+    (op 3 0xf20f59 || op 3 0xf20f58,
+       (leb 192 m, fp 4 (x j)) ▹ (ltb m 64 && eqb j 5, literal (fp 8)) ▹ stop) ▹
+    (op 5 0x66480f7ec8 || op 5 0xc4e1f97ec8, go 5 (F.to_bits binary64 (x 1)) c d s x flags) ▹
+    (op 5 0x66480f7ed1, go 5 a (F.to_bits binary64 (x 2)) d s x flags) ▹
+    (op 5 0x66480f6ede, wr 5 3 (of_bits binary64 s)) ▹
+    (op 5 0x66480f6ee2 || op 5 0xc4e1f96ee2, wr 5 4 (of_bits binary64 d)) ▹
+    (op 5 0x66480f6ec1 || op 5 0xc4e1f96ec1, wr 5 0 (of_bits binary64 c)) ▹
+    -- A VEX prefix encodes the extra source. Match just the forms used
+    -- here, preserving the multiplication order shown by the disassembler.
+    (op 5 0xc4e2f9a90d, load im.3 (rip im (p + 5)) λ w.
+       wr 9 1 (F.mul_add binary64 (x 0) (x 1) (of_bits binary64 w))) ▹
+    (op 5 0xc4e2f1a9d0, wr 5 2 (F.mul_add binary64 (x 1) (x 2) (x 0))) ▹
+    (op 5 0xc4e2f1b915, load im.3 (rip im (p + 5)) λ w.
+       wr 9 2 (F.mul_add binary64 (x 1) (of_bits binary64 w) (x 2))) ▹
+    (op 5 0xc4e2e9a91d, load im.3 (rip im (p + 5)) λ w.
+       wr 9 3 (F.mul_add binary64 (x 2) (x 3) (of_bits binary64 w))) ▹
+    (op 5 0xc4e2f1a9d4, wr 5 2 (F.mul_add binary64 (x 1) (x 2) (x 4))) ▹
+    (op 4 0xc5f3580d, literal λ y. wr 8 1 (F.add binary64 (x 1) y)) ▹
+    (op 4 0xc5eb59d3, wr 4 2 (F.mul binary64 (x 2) (x 3))) ▹
+    (op 4 0xc5eb58c9, wr 4 1 (F.add binary64 (x 2) (x 1))) ▹
+    (op 4 0xc5fb5905, literal λ y. wr 8 0 (F.mul binary64 (x 0) y)) ▹
+    (op 5 0xc4e1f97ec9, go 5 a (F.to_bits binary64 (x 1)) d s x flags) ▹
+    (op 5 0xc4e1f96ece, wr 5 1 (of_bits binary64 s)) ▹
+    -- MOV DL,52 followed by BZHI reads just the low byte of the count.
+    (op 7 0xb234c4e2e8f5d1, go 7 a c (bit_and c ((2 ^ 52) - 1)) s x clear) ▹
+    -- EAX writes clear its upper half. MOVZX takes AL before the SAR.
+    (op 3 0x0fb6d0, go 3 a c (a % 256) s x flags) ▹
+    (op 3 0xc1f808, go 3 ((extend (a % base) / 256) % base) c d s x clear) ▹
+    (op 4 0x48c1e908, go 4 a (c / 256) d s x clear) ▹
+    (op 4 0x48c1e034, go 4 ((a * (2 ^ 52)) % (2 ^ 64)) c d s x clear) ▹
+    (op 3 0x83c035, go 3 ((a + 53) % base) c d s x clear) ▹
+    (op 2 0x48ba, go 10 a c imm s x flags) ▹
+    (op 2 0x48be, go 10 a c d imm x flags) ▹
+    (op 3 0x488d0d, go 7 a (rip im (p + 3)) d s x flags) ▹
+    (op 3 0x4801ce, go 3 a c d ((s + c) % (2 ^ 64)) x clear) ▹
+    (op 4 0x488b0cd6 && eqb s (base - im.2),
+       cond (ltb d 256) (go 4 a (word d) d s x flags) stop) ▹
+    (op 3 0x4821ca, go 3 a c (bit_and d c) s x clear) ▹
+    (op 3 0x4809d6, go 3 a c d (bit_or s d) x clear) ▹
+    (op 3 0x4809ca, go 3 a c (bit_or d c) s x clear) ▹
+    (op 3 0x4801c1, go 3 a ((c + a) % (2 ^ 64)) d s x clear) ▹
+    -- MOVAPD then ANDPD, or VANDPD. Check both halves and alignment.
+    ((op 4 0x660f280d && eqb (fetch im (p + 8) 4) 0x660f54c8) || op 4 0xc5f95415,
+       let addr = rip im (p + 4) in
+       load im.3 addr λ mask. load im.3 (addr + 8) λ _.
+       cond (eqb (addr % 16) 0 && eqb mask 0x7fffffffffffffff)
+           (let y = F.with_sign false (x 0) in cond (op 4 0xc5f95415) (wr 8 2 y) (wr 12 1 y)) stop) ▹
+    -- UCOMISD. JAE means ordered and at least. JP tests unordered
+    -- after a self-comparison. XORPD preserves integer flags.
+    (op 4 0x660f2ec0 || op 4 0xc5f92ec0, same 4 (0x7a, not (F.eq (x 0) (x 0)))) ▹
+    ((op 3 0x660f2e || op 3 0xc5f92e) && leb 192 m, same 4 (0x73, F.le (x j) (x i))) ▹
+    (op 4 0x660f2e05 || op 4 0xc5f92e05, literal λ y. same 8 (0x73, F.le y (x 0))) ▹
+    (op 4 0x660f57c0 || op 4 0xc5f957c0, wr 4 0 (of_bits binary64 0)) ▹
+    (op 3 0x83f8cb, same 3 (0x7e, signed_le (extend (a % base)) 18446744073709551563)) ▹
+    -- Only forward short branches occur. Follow both successors.
+    (not (eqb flags.0 0) && op 1 flags.0 && ltb (fetch im (p + 1) 1) 128,
+       both flags.1 (same (2 + fetch im (p + 1) 1) flags) (same 2 flags)) ▹
+    (op 2 0x5dc3, returns (x 0)) ▹ stop
+
+-- Entry and exit assume a working stack. Match push and frame setup.
+abbrev pub execute : Image → X → ℕ → ℕ → ℕ → ℕ → Answer
+execute im x a c d s =
+    cond (eqb (fetch im 0 4) 0x554889e5) (run im 70 4 a c d s x clear) stop

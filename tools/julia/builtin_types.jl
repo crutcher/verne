@@ -31,7 +31,19 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #1450: the integers and floats of any size, `Base.GMP`'s and `Base.MPFR`'s.
     BigInt, BigFloat,
     # #2058: the type of `Core.CPU`, the address space in `Memory{T}`'s `GenericMemory{:not_atomic, T, Core.CPU}`.
-    Core.AddrSpace{Core}]
+    Core.AddrSpace{Core},
+    # #1446: quoted code as values, Core's `Expr` (mutable), `QuoteNode` and `LineNumberNode`. Their fields are
+    # listed by hand in types' `builtin_fields` (checked below against Julia's own).
+    Expr, QuoteNode, LineNumberNode]
+
+# #1446: the builtins with fields, as types' `builtin_fields` and `builtin_ftypes` list them. A field whose type
+# Stage A can't name yet (`Vector{Any}`, `Union{Nothing, Symbol}`) ends the listed types.
+const FIELDS = Dict(Expr => ((:head, :args), (Symbol,)), QuoteNode => ((:value,), (Any,)),
+    LineNumberNode => ((:line, :file), (Int64,)))
+for (T, (fs, ts)) in FIELDS
+    fieldnames(T) == fs || error("$T's fields are $(fieldnames(T)), not $fs: change types' builtin_fields")
+    collect(fieldtypes(T))[1:length(ts)] == collect(ts) || error("$T's field types are $(fieldtypes(T)): change builtin_ftypes")
+end
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)
@@ -63,11 +75,12 @@ const NO_WRAPPER = 65535
 # `NamedTuple`, whose instances are made at run time, Core's `DenseArray` and `Array` (#2058), which
 # only aliases instantiate, Core's abstract `Ref`, and Core's `GenericMemory` and `GenericMemoryRef`
 # (#2058, `Memory{T}`'s and `MemoryRef{T}`'s type names). Then type names placed
-# last (#2058: `AddrSpace`, which `Core.AddrSpace{Core}` instantiates), so that adding one leaves the
-# others' indices as they are.
+# last (#2058: `AddrSpace`, which `Core.AddrSpace{Core}` instantiates; #2607: Base's `Val`, whose
+# instances are made here with no fields, as rc1 declares it), so that adding one leaves the others' indices
+# as they are.
 const EXTRA_TYPENAMES = [Base.unwrap_unionall(NamedTuple).name, DenseArray.body.body.name, Array.body.body.name, Ref.body.name,
     GenericMemory.body.body.body.name, GenericMemoryRef.body.body.body.name]
-const LATE_TYPENAMES = [Base.unwrap_unionall(Core.AddrSpace).name]
+const LATE_TYPENAMES = [Base.unwrap_unionall(Core.AddrSpace).name, Val.body.name]
 const TYPENAMES = unique([[T.name for T in TYPES if T isa DataType && !isempty(T.parameters) && !(T.name in LATE_TYPENAMES)];
     EXTRA_TYPENAMES; LATE_TYPENAMES])
 wrapper(T) = T isa DataType && !isempty(T.parameters) ? findfirst(==(T.name), TYPENAMES) - 1 : NO_WRAPPER

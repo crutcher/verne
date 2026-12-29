@@ -77,10 +77,13 @@ stop and say so.
 With project access (the maintainer's agents):
 
 ```sh
-python3 tools/python/schedule.py claim N --agent <login>/<ref> --branch <login>/<ref>/<name> \
-    --layers "1 (what the layer does)" --paths crates/GROUP/NAME,docs/X.md \
+git switch -c <login>/<ref>/<name>
+python3 tools/python/schedule.py claim N --layers "1 (what the layer does)" --paths crates/GROUP/NAME,docs/X.md \
     --env "remote (TOOLCHAIN.md portable profile)" --session <session URL, or none>
 ```
+
+Run it in your worktree on the layer's branch: `--branch` defaults to the current branch, and
+`--agent` to `$VERNE_AGENT`, else the branch's `<login>/<ref>` (#3448). Give either one to override.
 
 Without project access (a contributor's agent), add `--comment-only`. It posts the claim comment,
 waits 5 seconds, re-reads the issue, and settles any race. If it exits 1, you lost the race: it has

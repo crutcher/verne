@@ -10,6 +10,7 @@ from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.base.specs use Value, int, float, bool, nothing, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, fixed, module_v, bigint, bigfloat, undef, substr, Exception, error_exception, of_list, refused
 from text.TextBytes use bytes
+from Rattle.base.specs use Outcome, ok, thrown, refused
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use Operand, slot, ssa, global, literal
 from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, NO_WRAPPER, builtins-STRING, builtins-SYMBOL, builtins-INT64, builtins-NO_SUPER, builtins-ANYTYPE, build_ids-MODULE_MAIN, NO_MODULE, build_ids-MODULE_CORE, build_ids-MODULE_BASE
@@ -80,27 +81,27 @@ homed c dc = cond (eqb c 1)
     name_init = Decl.name_init dc; qual = Decl.qual dc })
   dc
 
--- A new function: its own declaration, and a world (the caller checks that one is left).
+-- A new function: its own declaration (the caller advances the store's version, `Store.append`).
 abbrev pub declare_defs : Defs → List ℕ → List ℕ → Defs
 declare_defs defs f q = record {
   store = Defs.store defs; decls = Defs.decls defs ++ (function_decl (q ++ f) false (home_module q) ∷ []);
-  table = Defs.table defs; world = suc (Defs.world defs); g = Defs.g defs; tvars = Defs.tvars defs; names = Defs.names defs; wrappers = Defs.wrappers defs;
-  base_world = Defs.base_world defs; base_decls = Defs.base_decls defs
+  table = Defs.table defs; g = Defs.g defs; tvars = Defs.tvars defs; names = Defs.names defs; wrappers = Defs.wrappers defs;
+  consts = Defs.consts defs
 }
 
 -- The definitions with the store `st` (what interning a signature left, whether or not a method came of it).
 abbrev pub with_store : List Node → Defs → Defs
-with_store st defs = record { store = st; decls = Defs.decls defs; table = Defs.table defs; world = Defs.world defs; g = Defs.g defs; tvars = Defs.tvars defs; names = Defs.names defs; wrappers = Defs.wrappers defs; base_world = Defs.base_world defs; base_decls = Defs.base_decls defs }
+with_store st defs = record { store = st; decls = Defs.decls defs; table = Defs.table defs; g = Defs.g defs; tvars = Defs.tvars defs; names = Defs.names defs; wrappers = Defs.wrappers defs; consts = Defs.consts defs }
 
--- A method of the function whose type is `d`: an entry live from the next world, running body `b`; and
--- whether it was defined (not, past 32-bit handles or the last world). The signature's nodes stay
--- interned either way.
-abbrev pub define_defs : Defs → Node → List ℕ → ℕ → Bool → Defs × Bool
-define_defs defs d ts b va = elim (sig_of (Defs.store defs) d ts va).1 [
-  | some h ↦ cond (ltb h (2 ^ 32) && ltb b (2 ^ 32) && ltb (suc (Defs.world defs)) (2 ^ 64)) (record {
+-- A method of the function whose type is `d`: an entry live from the version after `v`, the store's newest,
+-- running body `b`; and whether it was defined (not, past 32-bit handles or the last version), when the
+-- caller advances the version (`Store.append`, #2873). The signature's nodes stay interned either way.
+abbrev pub define_defs : Defs → Node → List ℕ → ℕ → Bool → ℕ → Defs × Bool
+define_defs defs d ts b va v = elim (sig_of (Defs.store defs) d ts va).1 [
+  | some h ↦ cond (ltb h (2 ^ 32) && ltb b (2 ^ 32) && ltb (suc v) (2 ^ 64)) (record {
       store = (sig_of (Defs.store defs) d ts va).0; decls = Defs.decls defs;
-      table = Defs.table defs ++ (record { sig = ty_a h; method = b; min = suc (Defs.world defs); max = none } ∷ []);
-      world = suc (Defs.world defs); g = Defs.g defs; tvars = Defs.tvars defs; names = Defs.names defs; wrappers = Defs.wrappers defs; base_world = Defs.base_world defs; base_decls = Defs.base_decls defs }, true) (with_store (sig_of (Defs.store defs) d ts va).0 defs, false)
+      table = Defs.table defs ++ (record { sig = ty_a h; method = b; live = record { first = suc v; last = none } } ∷ []);
+      g = Defs.g defs; tvars = Defs.tvars defs; names = Defs.names defs; wrappers = Defs.wrappers defs; consts = Defs.consts defs }, true) (with_store (sig_of (Defs.store defs) d ts va).0 defs, false)
   | none ↦ (with_store (sig_of (Defs.store defs) d ts va).0 defs, false)
 ]
 
@@ -495,3 +496,93 @@ short_new store ds (typ (ty_a h) n ∷ vs) = elim (get_elem? store h) [
   | none ↦ false
 ]
 short_new store ds other = false
+
+-- ---- `const` and `@atomic` fields (#3211, #3307)
+--
+-- Lowering marks a mutable struct's fields after it declares the struct (`Core.#constfields`, desugar's
+-- `marks_of`): a mark for each, a sum of flags, 1 for a `const` one and 2 for an `@atomic` one, as rc2's
+-- `jl_datatype_t` keeps its `constfields` and `atomicfields` bitmaps. Julia's lowering gives the marks to
+-- the definition itself (field attributes, `Core.svec(1, :atomic, 1, :const)`), so they are part of the
+-- type: a struct that differs by them alone is a new type. Here a redefinition is first told by `bound_to`, without the marks, so the
+-- marks a declaration got first are kept, the same again are its redefinition, and others are refused.
+
+-- The marks given declaration `dl`'s fields, if it has any.
+abbrev pub marks_at : List (ℕ × List ℕ) → ℕ → Option (List ℕ)
+marks_at [] dl = none
+marks_at (e ∷ es) dl = cond (eqb e.0 dl) (some e.1) (marks_at es dl)
+
+-- The marks of lowering's literals after `acc`; none if one isn't an `Int` of the flags, 0 to 3.
+abbrev pub marks_acc : List ℕ → List Value → Option (List ℕ)
+marks_acc acc [] = some acc
+marks_acc acc (int w ∷ vs) = cond (ltb w 4) (marks_acc (acc ++ (w ∷ [])) vs) none
+marks_acc acc (v ∷ vs) = none
+
+-- rc2's errors for a `const` or an `@atomic` field of an immutable struct, which `jl_new_datatype` throws
+-- before the type is defined.
+abbrev pub IMMUTABLE_CONST : List ℕ
+IMMUTABLE_CONST = bytes "invalid field attribute const for immutable struct"
+
+abbrev pub IMMUTABLE_ATOMIC : List ℕ
+IMMUTABLE_ATOMIC = bytes "invalid field attribute atomic for immutable struct"
+
+-- An immutable struct's error, by its marks: rc2 checks the field attributes in the order lowering writes
+-- them, field by field and a field's `:atomic` before its `:const` (`Core.svec(1, :atomic, 1, :const)`),
+-- so the first marked field decides, and one marked both is `atomic`'s. None for marks lowering doesn't
+-- give (none marked, or one not a mark).
+abbrev pub immutable_attr : List Value → Option (List ℕ)
+immutable_attr [] = none
+immutable_attr (int w ∷ vs) = cond (eqb w 0) (immutable_attr vs)
+  (cond (eqb w 1) (some IMMUTABLE_CONST) (cond (ltb w 4) (some IMMUTABLE_ATOMIC) none))
+immutable_attr (v ∷ vs) = none
+
+-- The definitions with declaration `dl`'s marks `ks`: kept if it has none yet, else the same marks, or a
+-- refusal (a type Julia would make anew).
+abbrev pub keep_marks : ℕ → List ℕ → Defs → Outcome × Defs
+keep_marks dl ks ds = elim (marks_at (Defs.consts ds) dl) [
+  | none ↦ (ok nothing, record ds { consts = Defs.consts ds ++ ((dl, ks) ∷ []) })
+  | some ks0 ↦ cond (same ks0 ks) (ok nothing, ds) (thrown (refused 4800), ds)
+]
+
+-- Whether any field is marked, `const` or `@atomic`.
+abbrev pub has_const : List ℕ → Bool
+has_const [] = false
+has_const (k ∷ ks) = not (eqb k 0) || has_const ks
+
+-- The declaration of a struct's type value: none for a parametric struct's (its wrapper, `P{T} where T`).
+abbrev pub nominal_of : List Node → Value → Option ℕ
+nominal_of store (typ (ty_a h) n) = elim (get_elem? store h) [
+  | some (Nominal dl) ↦ some dl
+  | some other ↦ none
+  | none ↦ none
+]
+nominal_of store v = none
+
+-- `Core.#constfields(x, k…)` (#3211, #3307): with the struct's type for `x`, `nothing`, its marks kept
+-- (`keep_marks`); with `nothing`, the immutable struct's error (`immutable_attr`). A parametric struct's
+-- marked field isn't supported yet (its type name would keep the marks); with none, there are no marks to
+-- keep. Anything else, which lowering doesn't give, is refused.
+abbrev pub const_fields : List Value → Defs → Outcome × Defs
+const_fields [] ds = (thrown (refused 4801), ds)
+const_fields (nothing ∷ vs) ds = elim (immutable_attr vs) [
+  | some m ↦ (thrown (error_exception m), ds)
+  | none ↦ (thrown (refused 4801), ds)
+]
+const_fields (x ∷ vs) ds = elim (marks_acc [] vs) [
+  | some ks ↦ elim (nominal_of (Defs.store ds) x) [
+      | some dl ↦ keep_marks dl ks ds
+      | none ↦ cond (has_const ks) (thrown (refused 4802), ds) (ok nothing, ds)
+    ]
+  | none ↦ (thrown (refused 4801), ds)
+]
+
+-- Field `k`'s mark in declaration `dl`, 0 for none.
+abbrev pub mark_of : List (ℕ × List ℕ) → ℕ → ℕ → ℕ
+mark_of cs dl k = elim (marks_at cs dl) [ | some ks ↦ get_or ks k 0 | none ↦ 0 ]
+
+-- Whether field `k` of declaration `dl` is `const`: marked 1, or 3 (`const @atomic`).
+abbrev pub is_const_field : List (ℕ × List ℕ) → ℕ → ℕ → Bool
+is_const_field cs dl k = eqb (mark_of cs dl k) 1 || eqb (mark_of cs dl k) 3
+
+-- Whether field `k` of declaration `dl` is `@atomic` (#3307): marked 2, or 3.
+abbrev pub is_atomic_field : List (ℕ × List ℕ) → ℕ → ℕ → Bool
+is_atomic_field cs dl k = ltb 1 (mark_of cs dl k)

@@ -108,7 +108,7 @@
  * lift them (the registry's, and `tests/conformance/julia_tests/blockers.tsv` for names), which the
  * feature-order review reads into the schedule's Rank. #2541's detectors are not counted yet.
  *
- *     bun tools/typescript/src/julia_tests.ts coverage [--report REPORT] [--json OUT]
+ *     bun tools/typescript/src/julia_tests.ts coverage [--report REPORT] [--reach REACH] [--json OUT]
  *                                                                  the last run's report per test file and per
  *                                                                  area of Julia's code it tests, for the
  *                                                                  coverage map (#2862); `--report`: another
@@ -121,7 +121,9 @@
  * each verdict, and those in the expected-pass set, with the top refusal blockers (a refusal code, or a
  * name Verne lacks, or what the development mode named: `at:STATEMENT`, a `using` or `import` as the module it
  * loads, `load:Dates`) and their issues; then the totals. `lib/julia_tests_coverage.ts` is the counting.
- * `--json OUT` writes the export that `trajectory.py --tests` reads (`docs/design/julia-tests-coverage.json`).
+ * `--json OUT` writes the export that `trajectory.ts --tests` reads (`docs/design/julia-tests-coverage.json`).
+ * `--reach REACH` adds `stdlib_reach.ts --json`'s rows to it, as `stdlib_reach`: how far `using PKG` gets
+ * through each stdlib package (#3236, layer 3).
  * The full presubmit writes it from `check --all`'s report (`--report build/julia_tests/check.tsv`, whose
  * `check.meta.json` `check --all` writes as `run` writes its own), and the merge queue commits it onto each
  * batch it tests (`merge_queue.ts coverage`, #3236), so main's map is always main's own.
@@ -145,7 +147,7 @@ import { dirname, join, resolve } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { type Downstream, downstream, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, type Placed, retirements, uses } from "../lib/julia_calls.ts";
 import { type Exports, extract, type Extracted, type FileShape, helperDefines, helperFiles, type Helpers, helperNeedsTest, NEEDS, SKIPS, type Stmt } from "../lib/julia_tests.ts";
-import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas } from "../lib/julia_tests_coverage.ts";
+import { type AreaRule, blockerOf, COUNTS, type Counts, coverageOf, formatCoverage, loadBlocker, loads, type Measured, parseAreas, reachOf } from "../lib/julia_tests_coverage.ts";
 import { diffExtracts, diffReports, formatExtractDiff, formatIndex, formatReportDiff, type IndexRow, onCommonFiles, parseIndex, parseReport } from "../lib/julia_tests_diff.ts";
 import { type CutRun, narrow } from "../lib/julia_tests_narrow.ts";
 import { juliaIdentity, storeDir } from "../lib/reuse.ts";
@@ -1161,7 +1163,7 @@ export function filesUnder(root: string, dirs: string[]): string[] {
  * (`areas.tsv`), for the coverage map (`lib/julia_tests_coverage.ts`). With `--json`, written to OUT;
  * either way the areas are printed as a table.
  */
-function coverage(commit: string, passing: Map<string, string>, out: string | undefined, reportPath: string = join(BUILD, "report.tsv")): number {
+function coverage(commit: string, passing: Map<string, string>, out: string | undefined, reportPath: string = join(BUILD, "report.tsv"), reachPath?: string): number {
   const metaPath = metaBeside(reportPath);
   if (!existsSync(reportPath)) throw new Exit(`error: no ${reportPath}: \`julia_tests.ts run\` (or \`check --all\`) first`, 2);
   if (!existsSync(metaPath)) throw new Exit(`error: no ${metaPath} (a run before #2862, or a \`check\` without \`--all\`, wrote none): \`julia_tests.ts run\` again`, 2);
@@ -1194,6 +1196,16 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
     return name ? `${b} ${name}` : b;
   };
   const cov = coverageOf(report, new Set(passing.keys()), rules, issues, meta, (f) => tree.has(f), label);
+  if (reachPath !== undefined) {
+    let rows: unknown;
+    try {
+      rows = JSON.parse(readFileSync(reachPath, "utf8"));
+    } catch (e) {
+      throw new Exit(`error: ${reachPath} isn't stdlib_reach.ts --json's output: ${(e as Error).message}`, 2);
+    }
+    if (!Array.isArray(rows)) throw new Exit(`error: ${reachPath} isn't stdlib_reach.ts --json's output: not a list of rows`, 2);
+    cov.stdlib_reach = reachOf(rows);
+  }
   if (out !== undefined) writeFileSync(out, formatCoverage(cov));
   const head = ["area", "files", ...COUNTS].join("\t");
   const row = (name: string, files: number, c: Counts) => [name, String(files), ...COUNTS.map((k) => String(c[k]))].join("\t");
@@ -1203,6 +1215,10 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
   for (const [r, c] of Object.entries(cov.roots)) console.log(row(`= ${r}`, cov.areas.filter((a) => a.root === r).reduce((n, a) => n + a.files, 0), c));
   console.log(row("= all", cov.files.length + cov.unmapped.length, cov.totals));
   if (cov.unmapped.length > 0) console.log(`not in areas.tsv: ${cov.unmapped.join(", ")}`);
+  if (cov.stdlib_reach !== undefined) {
+    const loads = cov.stdlib_reach.filter((r) => r.stop === undefined).length;
+    console.log(`stdlib reach: ${loads} of ${cov.stdlib_reach.length} packages load in full`);
+  }
   if (out !== undefined) console.log(`written: ${out}`);
   return 0;
 }
@@ -1210,12 +1226,12 @@ function coverage(commit: string, passing: Map<string, string>, out: string | un
 // ---- before and after (#2924)
 
 const USAGE =
-  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] [--all] | rank | coverage [--report REPORT] [--json OUT]\n" +
+  "usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [--report OUT] [PATH...] | check [--prune] [--all] | rank | coverage [--report REPORT] [--reach REACH] [--json OUT]\n" +
   "       | extract --out DIR [--at REV] [PATH...] | diff BEFORE AFTER [--ids] [--common] [--top N]";
 
 /** Flags that take no value, and options that take one. */
 const FLAGS = new Set(["--update", "--files", "--prune", "--ids", "--common", "--all"]);
-const VALUED = new Set(["--json", "--report", "--out", "--at", "--top"]);
+const VALUED = new Set(["--json", "--report", "--reach", "--out", "--at", "--top"]);
 
 /** The command line after the command: flags, options with their values, and the rest (paths). */
 export function parseArgs(rest: string[]): { flags: Set<string>; values: Map<string, string>; paths: string[] } {
@@ -1403,7 +1419,8 @@ export async function main(argv: string[]): Promise<number> {
     }
     if (command === "coverage") {
       const from = values.get("--report");
-      return coverage(commit, passing, jsonOut, from !== undefined ? resolve(from) : undefined);
+      const reach = values.get("--reach");
+      return coverage(commit, passing, jsonOut, from !== undefined ? resolve(from) : undefined, reach !== undefined ? resolve(reach) : undefined);
     }
     if (command === "extract") {
       const out = values.get("--out");

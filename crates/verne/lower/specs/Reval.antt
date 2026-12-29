@@ -33,18 +33,19 @@ from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, Kw
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
 from Rattle.eval.specs.Process use Process, find, assignable, assign, printed, assign_error
-from Rattle.eval.specs.Store use defs_of, with_defs, globals_of, with_globals
+from Rattle.eval.specs.Store use defs_of, seals_of, with_defs, globals_of, with_globals, Version
 from Rattle.eval.specs.EvalIr use read_global, core_name, core_value, catchable
 use Rattle.eval.specs.Keywords as kw
 use Rattle.eval.specs.Process as pr
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, slot, global, set_slot, set_global, block, init, r_seq, void, loop, take_slot, take_global, r_elem, r_destructure
 from Rattle.lower.specs.Lower use rspine, classify, has_kw, pos_of, has_assign, sat_add, blocks_of, is_simple, CallArg, kw_names, i_kw, i_pos, i_blk,
-    tuple_lit, is_empty, target_of, core_callable, core_callee
+    tuple_lit, is_empty, target_of, core_callable, core_callee, where_name
 from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref
 use Rattle.eval.specs.Eval as e
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Params as pm
 use Rattle.eval.specs.Construct as cs
 
 -- ---- The machine
@@ -85,10 +86,12 @@ starved = stop s_starved
 abbrev pub Flow : Type 0
 Flow = FlowP Value
 
--- The locals, by binding id (none where undefined), and the process.
+-- The locals, by binding id (none where undefined), the process, and the store's version it runs at: its
+-- version handle (#2878), as the machine's frame's `at`. `reval` defines nothing, so it keeps the handle.
 pub record RState : Type 0 where
   pub locals : List (Option Value)
   pub process : Process
+  pub at : Version
 
 -- ---- reval's step is a monad (#838 spike): `RStep A`, a step giving an `A`
 
@@ -150,10 +153,10 @@ abbrev pub local_ix : ℕ → Affine (List (Option Value)) (Option Value)
 local_ix k = Indexed.ix list-indexed k
 
 abbrev pub with_locals : List (Option Value) → RState → RState
-with_locals ls s = record { locals = ls; process = RState.process s }
+with_locals ls s = record { locals = ls; process = RState.process s; at = RState.at s }
 
 abbrev pub with_process : Process → RState → RState
-with_process p s = record { locals = RState.locals s; process = p }
+with_process p s = record { locals = RState.locals s; process = p; at = RState.at s }
 
 abbrev pub flow_of : Outcome → Flow
 flow_of (ok v) = value v
@@ -233,10 +236,10 @@ abbrev pub call_vals : List ℕ → Vals × RState → Flow × RState
 call_vals n r = then_vals r (λ vs s. invoke_r n vs s)
 
 -- A type called with no method bodies (#2435), as `eval_ir`'s `bare_m`: `cs.bare_ctor` on the process's
--- definitions.
+-- definitions, at the state's version (`RState.at`, #2878), as the machine's at its frame's.
 abbrev pub bare_r : Value → List Value → RState → Flow × RState
 bare_r v vs s = zoom process_lens
-  (λ p. (flow_of (cs.bare_ctor v vs (defs_of p)).0, with_defs (cs.bare_ctor v vs (defs_of p)).1 p)) s
+  (λ p. (flow_of (cs.bare_ctor v vs (RState.at s) (defs_of p)).0, with_defs (cs.bare_ctor v vs (RState.at s) (defs_of p)).1 p)) s
 
 -- A call of a global of Main on the values (#656), as `eval_ir`'s `user_call` with no method bodies: the
 -- name's value (Base's if Main doesn't bind it or imports it), called (667c-1); a type constructed (`bare_r`, #2435).
@@ -260,7 +263,7 @@ local_r c k s = elim (get_or (RState.locals s) k none) [
 -- local's (#745), or the value bound to a name (#1659). Any other callee isn't supported yet (`call_r`
 -- doesn't read one).
 abbrev pub callee_r : RCtx → Res → RState → Outcome
-callee_r c (global f) s = read_global f (RState.process s)
+callee_r c (global f) s = read_global (RState.at s) f (RState.process s)
 callee_r c (slot k) s = local_r c k s
 callee_r c (r_ssa_ref x) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ ok w | none ↦ thrown unsupported ]
 callee_r c other s = thrown unsupported
@@ -327,6 +330,12 @@ abbrev pub apply_vals : Vals × RState → Flow × RState
 apply_vals r = then_vals r (λ vs s. zoom process_lens
   (λ p. (flow_of (rf.apply_type_d vs (defs_of p)).0, with_defs (rf.apply_type_d vs (defs_of p)).1 p)) s)
 
+-- A call of `Core.TypeVar` or `Core.UnionAll` named `n` on the values (#3012), as `eval_ir`'s `where_m`:
+-- `Params.where_op` on the process's definitions.
+abbrev pub where_vals : List ℕ → Vals × RState → Flow × RState
+where_vals n r = then_vals r (λ vs s. zoom process_lens
+  (λ p. (flow_of (pm.where_op n vs (defs_of p)).0, with_defs (pm.where_op n vs (defs_of p)).1 p)) s)
+
 -- The keywords' names as symbols.
 abbrev pub syms : List (List ℕ) → List Value
 syms ns = map symbol ns
@@ -340,7 +349,7 @@ kw_type_r ns s = then_r (invoke_r (bytes "tuple") (syms ns) s) (λ t s1. apply_v
 -- the process's declarations, with the NamedTuple `nv` and the positional values `pv`; or the read's
 -- exception. The state is unchanged.
 abbrev pub kw_res : Outcome → Value → List Value → RState → Flow × RState
-kw_res (ok fv) nv pv s = (flow_of (kw.kw_call (pr.Defs.decls (Process.defs (RState.process s))) fv nv pv), s)
+kw_res (ok fv) nv pv s = (flow_of (kw.kw_call (pr.Defs.decls (defs_of (RState.process s))) fv nv pv), s)
 kw_res (thrown y) nv pv s = (threw y, s)
 
 -- `f(args...; kws...)`, in stages that each take the last one's result (#707): the first pass
@@ -382,9 +391,11 @@ read_call_r go c f args s = cond (has_kw (classify args)) (kw_r go c f (classify
   ])
 
 -- `Core.g(args…)` (#1235): the builtin's call on the arguments' values, as `lower`'s `core_call`. `reval`
--- runs a top-level statement, so an intrinsic is called by its path (`core_callee`, #1648).
+-- runs a top-level statement, so an intrinsic is called by its path (`core_callee`, #1648). `TypeVar` and
+-- `UnionAll` (#3012) run as `eval_ir` runs them by their callee (`where_vals`).
 abbrev pub core_call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List Res → RState → Flow × RState
-core_call_r go c g args s = cond (core_callable g) (call_vals (core_callee true g) (values_r go c args s)) (threw unsupported, s)
+core_call_r go c g args s = cond (core_callable g)
+  (cond (where_name g) (where_vals g (values_r go c args s)) (call_vals (core_callee true g) (values_r go c args s))) (threw unsupported, s)
 
 -- A call of a global of Main, or of a local (#745), or of a global of Core (#1235), or of a value bound to a
 -- name (#1659), which `desugar` binds a callee that is any other expression to.
@@ -452,8 +463,8 @@ index_end_r f t c s = cond (eqb (RCtx.count c) 1) (invoke_r f (t ∷ []) s) (inv
 abbrev pub global_r : List ℕ → RCtx → RState → Flow × RState
 global_r x c s = elim (RCtx.target c) [
   | some t ↦ cond (same x (bytes "end")) (index_end_r (bytes "lastindex") t c s)
-      (cond (same x (bytes "begin")) (index_end_r (bytes "firstindex") t c s) (flow_of (read_global x (RState.process s)), s))
-  | none ↦ (flow_of (read_global x (RState.process s)), s)
+      (cond (same x (bytes "begin")) (index_end_r (bytes "firstindex") t c s) (flow_of (read_global (RState.at s) x (RState.process s)), s))
+  | none ↦ (flow_of (read_global (RState.at s) x (RState.process s)), s)
 ]
 
 -- A branch on a value: a `Bool` decides; any other is a `TypeError`.
@@ -622,7 +633,7 @@ finally_r go c other s = (threw unsupported, s)
 -- handled (R1561, which lowering never makes), or one that has no value yet (R1563).
 abbrev pub the_exc_r : RCtx → RState → Flow × RState
 the_exc_r c s = elim (RCtx.caught c) [
-  | some y ↦ elim (rf.exception_value y (Process.defs (RState.process s))) [ | some v ↦ (value v, s) | none ↦ (threw (refused 1563), s) ]
+  | some y ↦ elim (rf.exception_value (seals_of (RState.process s)) y (defs_of (RState.process s))) [ | some v ↦ (value v, s) | none ↦ (threw (refused 1563), s) ]
   | none ↦ (threw (refused 1561), s)
 ]
 

@@ -3,13 +3,12 @@
 
 use crate::mangle::{name_all_in, Bindings, Gen, Naming};
 use crate::scopes::Res;
-use crate::{PType, TNode};
+use crate::PType;
 use lexer::scan::same;
 
 ghost { use Rattle.lower.specs.Closures as cl };
 ghost { from std.Option use some, none };
 ghost { from std.List use map };
-ghost { from native.List use drop };
 
 fn copy(bytes: &[u8]) -> Vec<u8>
     ensures { result ≡ bytes.now }
@@ -46,14 +45,18 @@ fn both<T: Drop>(a: Vec<T>, b: Vec<T>) -> Vec<T>
     out
 }
 
-/// Where each closure starts, in naming order (`cl.site_ats`).
-fn site_ats(o: &Option<Vec<u8>>, r: &Res) -> Vec<usize>
+/// Where each closure starts and its own name, in naming order (`cl.site_ats`); a local keyword sorter
+/// (no name, #1851) takes none.
+fn site_ats(o: &Option<Vec<u8>>, r: &Res) -> Vec<(usize, Vec<u8>)>
     ensures { result ≡ cl.site_ats o.now r.now }
 {
     match r {
         Res::Closure(f, at, _, _, _, body) => {
-            let mut out: Vec<usize> = Vec::new();
-            out.push(*at);
+            if f.len() == 0 {
+                return site_ats(o, body);
+            }
+            let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+            out.push((*at, copy(f)));
             let inner = Some(outer_of(o, f));
             let mut more = site_ats(&inner, body);
             out.append(&mut more);
@@ -74,21 +77,55 @@ fn site_ats(o: &Option<Vec<u8>>, r: &Res) -> Vec<usize>
     }
 }
 
-/// The function a parameter's type `typeof(g)` names (`cl.self_fn`).
-fn self_fn(t: &Option<PType>) -> Option<Vec<u8>>
-    ensures { result ≡ cl.self_fn t.now }
+/// Each local function's later method (`cl.more_ats`, #1732, #3347): its own start, its name and its first
+/// definition's start.
+fn more_ats(r: &Res) -> Vec<(usize, Vec<u8>, usize)>
+    ensures { result ≡ cl.more_ats r.now }
 {
-    match t {
-        Some(PType::Curly(ns)) => {
-            if ns.len() != 3 {
-                return None;
-            }
-            match &ns[1] {
-                TNode::Name(g) => Some(copy(g)),
-                _ => None,
+    match r {
+        Res::Closure(_, _, _, _, _, body) => more_ats(body),
+        Res::More(f, at, _, _, _, p) => {
+            let mut out: Vec<(usize, Vec<u8>, usize)> = Vec::new();
+            out.push((*at, copy(f), p.0));
+            let mut more = more_ats(&p.1);
+            out.append(&mut more);
+            out
+        }
+        Res::Method(_, _, _, _, body) => more_ats(body),
+        Res::App(p) => both(more_ats(&p.0), more_ats(&p.1)),
+        Res::SetSlot(_, v) => more_ats(v),
+        Res::SetGlobal(_, v) => more_ats(v),
+        Res::Block(_, body) => more_ats(body),
+        Res::Init(_, p) => both(more_ats(&p.0), more_ats(&p.1)),
+        Res::Loop(_, p) => both(more_ats(&p.0), more_ats(&p.1)),
+        Res::Seq(p) => both(more_ats(&p.0), more_ats(&p.1)),
+        Res::SsaLet(_, p) => both(more_ats(&p.0), more_ats(&p.1)),
+        Res::Destructure(p) => both(more_ats(&p.0), more_ats(&p.1)),
+        _ => Vec::new(),
+    }
+}
+
+/// The sites with each later method's start beside its function's first definition's, where that has a type
+/// name (`cl.aliased`, #3347): a keyword method's body and sorter start where the method does, and their
+/// `typeof(f)` is then the function's closure type (`kw_typed`), never a read of a global `f`.
+fn aliased(ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>], ms: &[(usize, Vec<u8>, usize)]) -> (Vec<(usize, Vec<u8>)>, Vec<Vec<u8>>)
+    ensures { result ≡ cl.aliased ats.now xs.now ms.now }
+{
+    match ms.split_first() {
+        None => (copy_sites(ats), crate::reval::copy_names(xs)),
+        Some((m, rest)) => {
+            let (ps, ys) = aliased(ats, xs, rest);
+            match find_at(ats, xs, m.2, &m.1) {
+                Some(x) => {
+                    let mut ps1: Vec<(usize, Vec<u8>)> = Vec::new();
+                    ps1.push((m.0, copy(&m.1)));
+                    let mut ys1: Vec<Vec<u8>> = Vec::new();
+                    ys1.push(x);
+                    (both(ps1, ps), both(ys1, ys))
+                }
+                None => (ps, ys),
             }
         }
-        _ => None,
     }
 }
 
@@ -104,7 +141,7 @@ fn sorter_outer(o: &Option<Vec<u8>>, ns: &[Vec<u8>], ts: &[Option<PType>]) -> Op
                     if let Some((_, t2)) = t1.split_first() {
                         if let Some((t, _)) = t2.split_first() {
                             if same(s, b"#kwself#") {
-                                if let Some(g) = self_fn(t) {
+                                if let Some(g) = crate::scopes::self_fn(t) {
                                     return Some(g);
                                 }
                             }
@@ -125,7 +162,10 @@ fn site_names(o: &Option<Vec<u8>>, r: &Res) -> Vec<Naming>
     ensures { result ≡ cl.site_names o.now r.now }
 {
     match r {
-        Res::Closure(f, _, _, _, _, body) => {
+        Res::Closure(f, _, ns, ts, _, body) => {
+            if f.len() == 0 {
+                return site_names(&sorter_outer(o, ns, ts), body);
+            }
             let mut out: Vec<Naming> = Vec::new();
             out.push(Naming::Closure(outer_of(o, f), copy(f)));
             let inner = Some(outer_of(o, f));
@@ -151,29 +191,75 @@ fn site_names(o: &Option<Vec<u8>>, r: &Res) -> Vec<Naming>
     }
 }
 
-/// The name of the closure that starts at `at` (`cl.name_at`).
-fn name_at(ats: &[usize], xs: &[Vec<u8>], at: usize, f: Vec<u8>) -> Vec<u8>
-    ensures { result ≡ cl.name_at ats.now xs.now at f }
+/// The type name of the closure that starts at `at` with its own name `f` (`cl.find_at`).
+fn find_at(ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>], at: usize, f: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ cl.find_at ats.now xs.now at f.now }
 {
     match ats.split_first() {
-        None => f,
+        None => None,
         Some((a, ra)) => match xs.split_first() {
-            None => f,
+            None => None,
             Some((x, rx)) => {
-                if *a == at { copy(x) } else { name_at(ra, rx, at, f) }
+                if (a.0 == at) & same(&a.1, f) { Some(copy(x)) } else { find_at(ra, rx, at, f) }
             }
         },
     }
 }
 
+/// That name, or `f` (`cl.name_at`).
+fn name_at(ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>], at: usize, f: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ cl.name_at ats.now xs.now at f }
+{
+    match find_at(ats, xs, at, &f) {
+        Some(x) => x,
+        None => f,
+    }
+}
+
+/// Each parameter's type, `typeof(g)` of the local function whose closure starts at `at` as `g`'s closure
+/// type (`map (cl.kw_typed …)`, #1851).
+fn kw_typed(ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>], at: usize, ts: &[Option<PType>]) -> Vec<Option<PType>>
+    ensures { result ≡ map (cl.kw_typed ats.now xs.now at) ts.now }
+{
+    match ts.split_first() {
+        None => Vec::new(),
+        Some((t, rest)) => {
+            let u = match crate::scopes::self_fn(t) {
+                Some(g) => match find_at(ats, xs, at, &g) {
+                    Some(x) => Some(PType::Name(x)),
+                    None => crate::copy_ptype(t),
+                },
+                None => crate::copy_ptype(t),
+            };
+            let mut out: Vec<Option<PType>> = Vec::new();
+            out.push(u);
+            let mut more = kw_typed(ats, xs, at, rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// Sites, copied.
+fn copy_sites(ats: &[(usize, Vec<u8>)]) -> Vec<(usize, Vec<u8>)>
+    ensures { result ≡ ats.now }
+{
+    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+    for s in ats {
+        out.push((s.0, copy(&s.1)));
+    }
+    out
+}
+
 /// A tree with each closure's type name (`cl.renamed`).
-fn renamed(ats: &[usize], xs: &[Vec<u8>], r: Res) -> Res
+fn renamed(ats: &[(usize, Vec<u8>)], xs: &[Vec<u8>], r: Res) -> Res
     ensures { result ≡ cl.renamed ats.now xs.now r }
 {
     match r {
         Res::Closure(f, at, ns, ts, cs, body) => {
             let t = name_at(ats, xs, at, f);
-            Res::Closure(t, at, ns, ts, cs, Box::new(renamed(ats, xs, *body)))
+            let ts1 = kw_typed(ats, xs, at, &ts);
+            Res::Closure(t, at, ns, ts1, cs, Box::new(renamed(ats, xs, *body)))
         }
         Res::More(f, at, ns, ts, cs, p) => {
             let (a, body) = *p;
@@ -242,7 +328,18 @@ fn kw_sites(r: &Res) -> Vec<Vec<u8>>
                 kw_sites(body)
             }
         }
-        Res::Closure(_, _, _, _, _, body) => kw_sites(body),
+        // Below the top scope, a body is a closure named by its mark.
+        Res::Closure(f, _, _, _, _, body) => {
+            if crate::is_kwd_mark(f) {
+                let mut out: Vec<Vec<u8>> = Vec::new();
+                out.push(copy(f));
+                let mut more = kw_sites(body);
+                out.append(&mut more);
+                out
+            } else {
+                kw_sites(body)
+            }
+        }
         Res::More(_, _, _, _, _, p) => kw_sites(&p.1),
         Res::Where(_, p) => kw_sites(&p.1),
         Res::App(p) => both(kw_sites(&p.0), kw_sites(&p.1)),
@@ -274,26 +371,6 @@ fn kw_namings(ms: &[Vec<u8>]) -> Vec<Naming>
     }
 }
 
-/// The names after the first `k` (`drop k`), copied.
-fn skip(xs: &[Vec<u8>], k: usize) -> Vec<Vec<u8>>
-    ensures { result ≡ drop k xs.now }
-{
-    match xs.split_first() {
-        None => Vec::new(),
-        Some((x, rest)) => {
-            if k == 0 {
-                let mut out: Vec<Vec<u8>> = Vec::new();
-                out.push(copy(x));
-                let mut more = skip(rest, 0);
-                out.append(&mut more);
-                out
-            } else {
-                skip(rest, k - 1)
-            }
-        }
-    }
-}
-
 /// The name a mark takes (`cl.kw_name`); any other name, itself.
 fn kw_name(ms: &[Vec<u8>], xs: &[Vec<u8>], x: Vec<u8>) -> Vec<u8>
     ensures { result ≡ cl.kw_name ms.now xs.now x }
@@ -309,6 +386,22 @@ fn kw_name(ms: &[Vec<u8>], xs: &[Vec<u8>], x: Vec<u8>) -> Vec<u8>
     }
 }
 
+/// The captures with each mark named (`cl.kw_caps`).
+fn kw_caps(ms: &[Vec<u8>], xs: &[Vec<u8>], cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, usize, usize)>
+    ensures { result ≡ cl.kw_caps ms.now xs.now cs.now }
+{
+    match cs.split_first() {
+        None => Vec::new(),
+        Some((c, rest)) => {
+            let mut out: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+            out.push((kw_name(ms, xs, copy(&c.0)), c.1, c.2));
+            let mut more = kw_caps(ms, xs, rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
 /// A tree with each mark named (`cl.kw_renamed`): the body methods, and the global reads of them.
 fn kw_renamed(ms: &[Vec<u8>], xs: &[Vec<u8>], r: Res) -> Res
     ensures { result ≡ cl.kw_renamed ms.now xs.now r }
@@ -319,10 +412,13 @@ fn kw_renamed(ms: &[Vec<u8>], xs: &[Vec<u8>], r: Res) -> Res
             Res::Method(g, at, ns, ts, Box::new(kw_renamed(ms, xs, *body)))
         }
         Res::Global(x) => Res::Global(kw_name(ms, xs, x)),
-        Res::Closure(f, at, ns, ts, cs, body) => Res::Closure(f, at, ns, ts, cs, Box::new(kw_renamed(ms, xs, *body))),
+        Res::Closure(f, at, ns, ts, cs, body) => {
+            let g = kw_name(ms, xs, f);
+            Res::Closure(g, at, ns, ts, kw_caps(ms, xs, &cs), Box::new(kw_renamed(ms, xs, *body)))
+        }
         Res::More(f, at, ns, ts, cs, p) => {
             let (a, body) = *p;
-            Res::More(f, at, ns, ts, cs, Box::new((a, kw_renamed(ms, xs, body))))
+            Res::More(f, at, ns, ts, kw_caps(ms, xs, &cs), Box::new((a, kw_renamed(ms, xs, body))))
         }
         Res::Where(x, p) => {
             let (tv, m) = *p;
@@ -459,9 +555,15 @@ pub(crate) fn named_in(others: &Bindings<'_>, g: &mut Gen, r0: Res) -> Res
     let mut seen: Vec<(usize, usize)> = Vec::new();
     let r = merged(&mut seen, r0);
     let ms = kw_sites(&r);
-    let ns = both(kw_namings(&ms), site_names(&None, &r));
-    let ats = site_ats(&None, &r);
+    let ks = name_all_in(others, &kw_namings(&ms), g);
+    let r1 = kw_renamed(&ms, &ks, r);
+    let ns = site_names(&None, &r1);
+    let ats = site_ats(&None, &r1);
     let xs = name_all_in(others, &ns, g);
-    let rest = skip(&xs, ms.len());
-    renamed(&ats, &rest, kw_renamed(&ms, &xs, r))
+    let none = ats.len() == 0;
+    let ms2 = more_ats(&r1);
+    let (ats2, xs2) = aliased(&ats, &xs, &ms2);
+    let r2 = renamed(&ats2, &xs2, r1);
+    // With closures, their types declared first.
+    if none { r2 } else { Res::Types(Box::new(r2)) }
 }

@@ -6,10 +6,12 @@
 //! value printed as Julia 1.14 prints it, a closed one a Stage A type.
 
 use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
-use dispatch::{new_cache, Entry};
-use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_REF, TYPENAME_UNITRANGE, UNION};
+use dispatch::{new_cache, Entry, Range};
+use types::builtins::{ANYTYPE, COUNT, TYPENAME_ABSTRACTARRAY, TYPENAME_ABSTRACTRANGE, TYPENAME_ABSTRACTUNITRANGE, TYPENAME_ARRAY, TYPENAME_DENSEARRAY, TYPENAME_NAMEDTUPLE, TYPENAME_ORDINALRANGE, TYPENAME_REF, TYPENAME_UNITRANGE, TYPENAME_VAL, CHAR, UNION};
 use types::gnodes::{closed_id, free_id, is_all, open_ref};
-use types::gsettle::{apply_g, apply_tuple_g, typeof_g, wrap_g, Settle};
+use types::gsettle::{apply_g, apply_tuple_g, subst_g, typeof_g, unwrap_at, wrap_g, Settle};
+use types::nodes::{is_any, is_bottom};
+use types::subtype::is_subtype;
 use types::gshow::show_open;
 use types::gstore::{free_of, put_g, union_all, GArg, GNode};
 use types::instances::copy_syms;
@@ -486,14 +488,15 @@ fn wrap_vars(tv: &[(Vec<u8>, u32, u32)], tvs: &[Value], b: u32, g: &mut Vec<GNod
 /// A method of the function whose type is `c`, its argument types the values `vs`, one of them open
 /// (`pm.define_open`, #1236, layer 2): its signature `Tuple{typeof(f), ts…}` (the last a `Vararg` rest
 /// with `va`) made as `jl_method_def` makes it, by `jl_apply_tuple_type` (`apply_tuple_g`, each parameter
-/// normalized, so `Tuple{<:Integer}` is `Tuple{Integer}`), live from the next world. A closed signature
+/// normalized, so `Tuple{<:Integer}` is `Tuple{Integer}`), live from the version after `v`, the store's newest (the caller advances the
+/// version, `store::append`, #2873). A closed signature
 /// is a Stage A entry, as `define::define` adds one; an open one (`Type{>:Int}`) an entry of the open
 /// store, which dispatch asks there. With static parameters (#1236, layer 4), the `TypeVar`s `tvs` in
 /// `where` order, the signature is wrapped in a `UnionAll` for each (`wrap_vars`), as `jl_method_def`
 /// wraps it. Whether it was defined: a value that isn't a type, a signature `apply_tuple_g` declines or
 /// throws for, or a static parameter that isn't a variable of the signature, isn't.
-pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], tvs: &[Value], b: usize, va: bool) -> bool
-    ensures { (ds.new, result) ≡ pm.define_open ds.old c vs.now tvs.now b va }
+pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], tvs: &[Value], b: usize, va: bool, v: u64) -> bool
+    ensures { (ds.new, result) ≡ pm.define_open ds.old c vs.now tvs.now b va v }
 {
     // A new method, and a grown store: dispatch's cache holds for neither.
     ds.cache = new_cache();
@@ -522,15 +525,74 @@ pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], tvs: &[Value], b: usize
     let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
         return false;
     };
-    if (b >= 4294967296) | (ds.world >= 18446744073709551615) {
+    if (b >= 4294967296) | (v >= 18446744073709551615) {
         return false;
     }
     let sig = match closed_id(&ds.g, h) {
         Some(a) => TyRef::TyA(a),
         None => open_ref(&ds.g, h),
     };
-    ds.table.push(Entry { sig, method: b as u32, min: ds.world + 1, max: None });
-    ds.world = ds.world + 1;
+    ds.table.push(Entry { sig, method: b as u32, live: Range { first: v + 1, last: None } });
+    true
+}
+
+/// Whether node `n` is a declared type name applied (`pm.own_head`, #1236).
+fn own_head(n: &GNode) -> bool
+    ensures { result ≡ pm.own_head n.now }
+{
+    match n {
+        GNode::App(w, _) => TYPENAME_COUNT as u32 <= *w,
+        _ => false,
+    }
+}
+
+/// Whether open type `h` may be a method's callee type (`pm.own_callee`, #1236): its binders taken off,
+/// a type name the program declares applied, as a closure's parametric type is (`var"#h#h##0"`, #1851, or
+/// `P{T}` of `(p::P{T})(x) where T`). A method of such a callee can't change what Base's own calls find.
+/// Not yet `Type{…}` of one, a parametric struct's constructors' (`Type{P{T}} where T`): until dispatch
+/// matches a call's type against `Type{…}` (#1503), every other call that meets one gives up (R1580).
+pub fn own_callee(g: &[GNode], h: u32) -> bool
+    ensures { result ≡ pm.own_callee g.now h }
+{
+    let j = unwrap_at(g.len(), g, h) as usize;
+    if j < g.len() { own_head(&g[j]) } else { false }
+}
+
+/// A method whose callee's type is the open type `fh`, a program's own (`pm.define_gopen`, #1236): its
+/// signature `Tuple{fh, ts…}` made, wrapped for the static parameters `tvs` and added as `define_open`
+/// adds one, live from the version after `v`, the store's newest (the caller advances the version,
+/// `store::append`, #2873). Whether it was defined, as `define_open` says it.
+pub fn define_gopen(ds: &mut Defs, fh: u32, vs: &[Value], tvs: &[Value], b: usize, va: bool, v: u64) -> bool
+    ensures { (ds.new, result) ≡ pm.define_gopen ds.old fh vs.now tvs.now b va v }
+{
+    // A new method, and a grown store: dispatch's cache holds for neither.
+    ds.cache = new_cache();
+    let Some(xs) = g_handles(vs, &mut ds.g) else {
+        return false;
+    };
+    let n = xs.len();
+    let k = if va { n.saturating_sub(1) } else { n };
+    let (front, _) = xs.split_at(k);
+    let mut all: Vec<u32> = Vec::new();
+    all.push(fh);
+    all.extend_from_slice(front);
+    let rest = if va & (n > 0) { Some(xs[n - 1]) } else { None };
+    let supers: Vec<Option<u32>> = Vec::new();
+    let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
+    let Ok(h) = r else {
+        return false;
+    };
+    let Some(h) = wrap_vars(&ds.tvars, tvs, h, &mut ds.g) else {
+        return false;
+    };
+    if (b >= 4294967296) | (v >= 18446744073709551615) {
+        return false;
+    }
+    let sig = match closed_id(&ds.g, h) {
+        Some(a) => TyRef::TyA(a),
+        None => open_ref(&ds.g, h),
+    };
+    ds.table.push(Entry { sig, method: b as u32, live: Range { first: v + 1, last: None } });
     true
 }
 
@@ -589,12 +651,27 @@ fn stage_params(vs: &[Value]) -> Option<Vec<Param>>
     Some(out)
 }
 
-/// A builtin type name's parameter (`pm.builtin_param`, #2058): a Stage A type, or an `Int64` that isn't
-/// negative (`Array`'s `N`).
+/// A `Char`'s word as a bits parameter's bytes, least significant first (`pm.char_bytes`).
+fn char_bytes(c: u32) -> Vec<u8>
+    ensures { result ≡ pm.char_bytes c }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push((c % 256) as u8);
+    out.push(((c / 256) % 256) as u8);
+    out.push(((c / 65536) % 256) as u8);
+    out.push(((c / 16777216) % 256) as u8);
+    out
+}
+
+/// A builtin type name's parameter (`pm.builtin_param`, #2058): a Stage A type, an `Int64` that isn't
+/// negative (`Array`'s `N`), or a `Bool`, `Symbol` or `Char` (`Val`'s `x`, #2607).
 fn builtin_param(v: &Value) -> Option<Param>
     ensures { result ≡ pm.builtin_param v.now }
 {
     match v {
+        Value::Bool(b) => Some(Param::BoolValue(*b)),
+        Value::Symbol(x) => Some(Param::SymValue(x.to_vec())),
+        Value::Char(c) => Some(Param::Bits(CHAR, char_bytes(*c))),
         Value::Int(n) => {
             if *n < (1u64 << 63) {
                 Some(Param::IntValue(*n))
@@ -700,6 +777,8 @@ pub const ATOMIC_MEM_HEAD: u32 = 55;
 pub const MEMREF_HEAD: u32 = 57;
 /// `AtomicMemoryRef`'s (`pm.ATOMIC_MEMREF_HEAD`).
 pub const ATOMIC_MEMREF_HEAD: u32 = 59;
+/// Base's `Val`, `struct Val{x} end` (`pm.VAL_HEAD`, #2607), after the memory types.
+pub const VAL_HEAD: u32 = 63;
 
 /// The wrapper a builtin type name's name gives, other than `NamedTuple`'s (`pm.head_of`).
 fn head_of(n: &[u8]) -> Option<u32>
@@ -745,6 +824,8 @@ fn head_of(n: &[u8]) -> Option<u32>
         Some(MEMREF_HEAD)
     } else if same(n, b"AtomicMemoryRef") {
         Some(ATOMIC_MEMREF_HEAD)
+    } else if same(n, b"Val") {
+        Some(VAL_HEAD)
     } else {
         None
     }
@@ -838,6 +919,8 @@ fn head_wrapper(h: u32) -> Option<(u32, Vec<Param>, Vec<Param>)>
         mem_fix(TYPENAME_GENERICMEMORYREF, b"not_atomic")
     } else if h == ATOMIC_MEMREF_HEAD {
         mem_fix(TYPENAME_GENERICMEMORYREF, b"atomic")
+    } else if h == VAL_HEAD {
+        n_fix(TYPENAME_VAL, 0)
     } else {
         None
     }
@@ -997,6 +1080,84 @@ fn ty_args(hs: &[u32]) -> Vec<GArg>
 /// Julia's `TypeError` for a parameter outside its bounds. A head that is no declared type name's wrapper,
 /// a parameter that isn't a Stage A type, and anything `instantiate_struct` doesn't make (another number of
 /// parameters, Julia's partial application) aren't supported yet.
+// ---- A `UnionAll` value applied (#2474): `A{Int}` of `const A{T} = Tuple{T, T}`
+
+/// The bounds and body of the `All` at `h` (`pm.all_parts`).
+fn all_parts(g: &[GNode], h: u32) -> Option<(u32, u32, u32)>
+    ensures { result ≡ pm.all_parts g.now h }
+{
+    let i = h as usize;
+    if i >= g.len() {
+        return None;
+    }
+    match &g[i] {
+        GNode::All(_, l, u, b) => Some((*l, *u, *b)),
+        _ => None,
+    }
+}
+
+/// Whether bounds `l` and `u` are `Union{}` and `Any` (`pm.bounds_free`).
+fn bounds_free(store: &[Node], g: &[GNode], l: u32, u: u32) -> bool
+    ensures { result ≡ pm.bounds_free store.now g.now l u }
+{
+    let Some(a) = closed_id(g, l) else { return false };
+    let Some(b) = closed_id(g, u) else { return false };
+    is_bottom(store, a) & is_any(store, b)
+}
+
+/// Whether the binder's value `x` is within its bounds `l` and `u`, as decided (`pm.bound_ok`): free
+/// bounds, or `x` and both bounds closed and Stage A's `<:` both ways.
+fn bound_ok(store: &[Node], decls: &[Decl], g: &[GNode], l: u32, u: u32, x: u32) -> bool
+    ensures { result ≡ pm.bound_ok store.now decls.now g.now l u x }
+{
+    if bounds_free(store, g, l, u) {
+        return true;
+    }
+    let Some(c) = closed_id(g, x) else { return false };
+    let Some(a) = closed_id(g, l) else { return false };
+    let Some(b) = closed_id(g, u) else { return false };
+    is_subtype(store, decls, a, c) & is_subtype(store, decls, c, b)
+}
+
+/// Each handle of `xs` in turn the value of the outermost binder at `cur` (`pm.inst_each`), as
+/// `jl_instantiate_unionall` (`subst_g`): none where there is no binder left, a value isn't decided
+/// within its bounds, or the substitution declines.
+fn inst_each(tv: &[(Vec<u8>, u32, u32)], xs: &[u32], cur: u32, store: &mut Vec<Node>, decls: &mut Vec<Decl>, g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, decls.new, g.new)) ≡ pm.inst_each tv.now xs.now cur (store.old, decls.old, g.old) }
+{
+    let Some((x, rest)) = xs.split_first() else { return Some(cur) };
+    let Some((l, u, b)) = all_parts(g, cur) else { return None };
+    if !bound_ok(store, decls, g, l, u, *x) {
+        return None;
+    }
+    let supers = head_supers();
+    match subst_g(FUEL, store, decls, g, &supers, tv, *x, b) {
+        Ok(r) => inst_each(tv, rest, r, store, decls, g),
+        Err(_) => None,
+    }
+}
+
+/// `u{args…}` for an open `UnionAll` `u` at `h` that isn't a type name's wrapper (`pm.apply_all`, #2474):
+/// each argument in turn the outermost binder's value (`inst_each`); fewer arguments leave a `UnionAll`.
+/// Anything but a `UnionAll` isn't supported (rc2's error); nor are an argument that isn't a type, one
+/// that isn't decided within its bounds (rc2's `TypeError`), or more arguments than binders.
+fn apply_all(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.apply_all h args.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.apply_all h args.now ds.old).1 }
+{
+    if !is_all(&ds.g, h) {
+        return Outcome::Thrown(Exception::Refused(3020));
+    }
+    ds.cache = new_cache();
+    let Some(xs) = g_handles(args, &mut ds.g) else {
+        return Outcome::Thrown(Exception::Refused(3059));
+    };
+    match inst_each(&ds.tvars, &xs, h, &mut ds.store, &mut ds.decls, &mut ds.g) {
+        Some(r) => open_value(r, ds),
+        None => Outcome::Thrown(Exception::Refused(3059)),
+    }
+}
+
 pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (pm.apply_param h args.now ds.old).0 }
     ensures defs { ds.new ≡ (pm.apply_param h args.now ds.old).1 }
@@ -1016,7 +1177,7 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     let Some(k) = name_of(&ds.wrappers, h) else {
         return match partial_names(&ds.g, h) {
             Some(ns) => partial_apply(&ns, args, ds),
-            None => Outcome::Thrown(Exception::Refused(3020)),
+            None => apply_all(h, args, ds),
         };
     };
     let Some(ps) = stage_params(args) else {
@@ -1114,9 +1275,29 @@ fn names_read(n: &Value) -> (Vec<Vec<u8>>, Option<Exception>)
                 None => (ns, None),
             }
         }
-        _ => (Vec::new(), Some(Exception::TypeErrorIn(
-            Box::new(b"NamedTuple".to_vec()), Box::new(b"names".to_vec()), Box::new(b"Tuple".to_vec()), Box::new(n.clone())))),
+        _ => (Vec::new(), Some(not_names(n))),
     }
+}
+
+/// Whether a value is a `TypeVar` (`pm.is_open_var`).
+fn is_open_var(v: &Value) -> bool
+    ensures { result ≡ pm.is_open_var v.now }
+{
+    match v {
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => true,
+        _ => false,
+    }
+}
+
+/// The error for names that aren't a tuple (`pm.not_names`): Julia 1.14's `TypeError`; over a `TypeVar`,
+/// which rc2 makes a type of (#3301), refused.
+fn not_names(n: &Value) -> Exception
+    ensures { result ≡ pm.not_names n.now }
+{
+    if is_open_var(n) {
+        return Exception::Refused(3058);
+    }
+    Exception::TypeErrorIn(Box::new(b"NamedTuple".to_vec()), Box::new(b"names".to_vec()), Box::new(b"Tuple".to_vec()), Box::new(n.clone()))
 }
 
 /// Julia 1.14's error for a name of `NamedTuple{names, T}` that repeats an earlier one, name `i`

@@ -36,6 +36,7 @@ The entries bound:
 | `jl_get_ARCH` | `ccall(:jl_get_ARCH, Any, ())` | `:x86_64` | `Sys.ARCH` (`sysinfo.jl:92`) |
 | `jl_getpagesize` | `ccall(:jl_getpagesize, Clong, ())` | `4096` | `Sys.PAGESIZE` (`sysinfo.jl:176`); `Clong` is `Int64` on the reference platform |
 | `jl_SC_CLK_TCK` | `ccall(:jl_SC_CLK_TCK, Clong, ())` | `100` | `Sys.SC_CLK_TCK` (`sysinfo.jl:173`) |
+| `jl_is_char_signed` | `ccall(:jl_is_char_signed, Ref{Bool}, ())` | `true` | Base's `Cchar` (`c.jl:67`): `Int8` on the reference platform |
 | `dsfmt_get_min_array_size` | `ccall((:dsfmt_get_min_array_size, :libdSFMT), Int32, ())` | `Int32(382)` | Random's first foreign call (`DSFMT.jl:59`); `DSFMT_N64` for the Mersenne exponent 19937. dSFMT's other entries take the state's buffer, a raw pointer, and stay refused until the pointer model (#2486) |
 
 ## Adding an entry

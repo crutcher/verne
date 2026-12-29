@@ -16,6 +16,26 @@
  *     bun tools/typescript/src/generated.ts --keys GEN...
  *                                                     rerun those keyed generators and record the key of each
  *                                                     whose output is current, leaving the files as they were
+ *     bun tools/typescript/src/generated.ts --fix [--keyed] [--amend] [FILE...]
+ *                                                     after a merge or a rebase (#3390): rerun each unkeyed
+ *                                                     generator and keep what it writes; a keyed one whose key
+ *                                                     is stale is rerun with `--keyed`, else named with the
+ *                                                     `--regen` command. FILEs limit it to the generators that
+ *                                                     write them; `--amend` stages what changed and amends HEAD
+ *                                                     (for `git rebase --exec`). Exit 1 while anything is stale
+ *     bun tools/typescript/src/generated.ts --driver BASE OURS THEIRS [PATH]
+ *                                                     git's merge driver for the files `.gitattributes` marks
+ *                                                     `merge=generated`: keeps ours and never conflicts
+ *
+ * **Generated files are never merged by lines (#3390).** Two layers that each change a generator's input
+ * (a prelude block, a builtins row) both change its outputs, and git's conflict in those outputs was
+ * resolved by hand about twenty times in a week (#3390's measurement). `.gitattributes` gives every output
+ * a generator here can rerun, and the keys file, `merge=generated` (`mergedAsGenerated` lists them; a test
+ * keeps the two equal). The driver, which `rowmerge.ts --install` sets in a clone, keeps one side, so the
+ * merge, rebase or cherry-pick goes on; the output is then stale, which `--check` (a static presubmit step)
+ * fails, and `--fix` reruns the generator on the merged inputs. To rebase a stack:
+ *
+ *     git rebase origin/main --exec 'bun tools/typescript/src/generated.ts --fix --amend'
  *
  * A keyed generator (`keyed`: the slow Julia ones, base_methods.jl's about 11 minutes, #2330) is never
  * rerun by `--check` (#2774): its key must match the one recorded in tools/generated_keys.tsv, and a
@@ -37,7 +57,7 @@
  * (tools/reference_julia); one that is not a pure function of the sources is listed, not run.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { Key, juliaClosure, tsClosure } from "../lib/reuse.ts";
@@ -111,6 +131,15 @@ export function generators(): Generator[] {
       outputs: [`${cratePath("eval")}/src/sys_names.rt`],
       needs: "julia",
       keyed: true,
+    },
+    {
+      gen: "tools/julia/prelude_methods.jl",
+      command: julia("tools/julia/prelude_methods.jl"),
+      outputs: [`${cratePath("eval")}/src/prelude_methods.rt`, `${cratePath("eval")}/specs/PreludeMethods.antt`],
+      needs: "julia",
+      keyed: true,
+      // It reads the prelude's pins (#3298), so a new pinned block reruns it.
+      inputs: readdirSync(join(ROOT, cratePath("lower"), "prelude", "base")).sort().map((f) => `${cratePath("lower")}/prelude/base/${f}`),
     },
     {
       gen: "tools/julia/base_methods.jl",
@@ -266,21 +295,48 @@ export function capped(g: Pick<Generator, "needs">, command: string[]): string[]
 /** The command that reruns stale keyed generators and records their keys, as `--check` prints it. */
 export const regenCommand = (gens: string[]) => `bun tools/typescript/src/generated.ts --regen ${gens.join(" ")}`;
 
-const USAGE = "usage: generated.ts [--check [--rerun-keyed] | --regen GEN... | --keys GEN...]";
+const USAGE = "usage: generated.ts [--check [--rerun-keyed] | --regen GEN... | --keys GEN... | --fix [--keyed] [--amend] [FILE...] | --driver BASE OURS THEIRS [PATH]]";
+
+/**
+ * The files `.gitattributes` gives `merge=generated` (#3390): the outputs of every generator with a command,
+ * which `--fix` can rerun, and the keys file. Sorted.
+ */
+export function mergedAsGenerated(gens: Generator[] = generators()): string[] {
+  return [...new Set([...gens.filter((g) => g.command !== null).flatMap((g) => g.outputs), KEYS])].sort(byCodePoint);
+}
+
+/** The generators `--fix` reruns: those that write one of `files`, or every one when none is named. */
+export function owning(gens: Generator[], files: string[]): Generator[] {
+  return files.length === 0 ? gens : gens.filter((g) => g.outputs.some((o) => files.includes(o)) || (files.includes(KEYS) && g.keyed === true));
+}
 
 export function main(argv: string[]): number {
-  let mode: "list" | "check" | "keys" | "regen" = "list";
+  if (argv[0] === "--driver") {
+    // Ours (`%A`) is the merge's result as it stands: keep it, and say what to run (#3390).
+    if (argv.length < 4) {
+      console.error(USAGE);
+      return 2;
+    }
+    console.error(`generated.ts: ${argv[4] ?? argv[2]}: kept one side of the merge; rerun its generator: bun tools/typescript/src/generated.ts --fix`);
+    return 0;
+  }
+  let mode: "list" | "check" | "keys" | "regen" | "fix" = "list";
   let rerunKeyed = false;
+  let keyedToo = false;
+  let amend = false;
   const only: string[] = [];
   for (const a of argv) {
     if (a === "--check") mode = "check";
     else if (a === "--keys") mode = "keys";
     else if (a === "--regen") mode = "regen";
+    else if (a === "--fix") mode = "fix";
     else if (a === "--rerun-keyed") rerunKeyed = true;
+    else if (a === "--keyed" && mode === "fix") keyedToo = true;
+    else if (a === "--amend" && mode === "fix") amend = true;
     else if (a === "-h" || a === "--help") {
       console.log(USAGE);
       return 0;
-    } else if ((mode === "keys" || mode === "regen") && !a.startsWith("-")) only.push(a);
+    } else if ((mode === "keys" || mode === "regen" || mode === "fix") && !a.startsWith("-")) only.push(a);
     else {
       console.error(`${USAGE}\ngenerated.ts: error: unrecognized arguments: ${a}`);
       return 2;
@@ -290,6 +346,7 @@ export function main(argv: string[]): number {
     console.error(`${USAGE}\ngenerated.ts: error: --rerun-keyed goes with --check`);
     return 2;
   }
+  if (mode === "fix") return fix(only, keyedToo, amend);
   const keyed = generators().filter((g) => g.keyed).map((g) => g.gen);
   if (mode === "keys" || mode === "regen") {
     if (only.length === 0) {
@@ -406,6 +463,76 @@ function regen(only: string[]): number {
     console.log(`${g.gen}: ${before === key ? "key unchanged" : "key recorded"}`);
   }
   writeKeys(keys);
+  return bad ? 1 : 0;
+}
+
+/**
+ * `--fix` (#3390): rerun every unkeyed generator of `files` (all, when none is named) and keep what it writes,
+ * then the keyed ones whose key is stale: rerun with `keyedToo` (`--regen`'s run, key recorded), else named
+ * with the command that does it. Unkeyed ones go first, since their outputs are keyed ones' inputs (ops.rt is
+ * base_methods.jl's, the prelude prelude_methods.jl's). With `amend`, what changed is staged and HEAD amended.
+ * Exit 1 while a generator failed or a key is left stale.
+ */
+function fix(files: string[], keyedToo: boolean, amend: boolean): number {
+  const unknown = files.filter((f) => !mergedAsGenerated().includes(f));
+  if (unknown.length > 0) {
+    console.error(`generated.ts --fix: not a generated file: ${unknown.join(", ")}`);
+    return 2;
+  }
+  const gens = owning(generators(), files).filter((g) => g.command !== null);
+  const haveJulia = haveReferenceJulia();
+  const changed: string[] = [];
+  let bad = 0;
+  for (const g of gens) {
+    if (g.keyed || g.command === null) continue;
+    if (g.needs === "julia" && !haveJulia) {
+      console.log(`${g.gen}: not rerun, since julia ${referenceJulia()} isn't on the path`);
+      bad += 1;
+      continue;
+    }
+    const saved = new Map(g.outputs.map((o) => [o, read(join(ROOT, o))]));
+    const [cmd = "", ...args] = capped(g, g.command);
+    const run = spawnSync(cmd, args, { cwd: ROOT, encoding: "utf8" });
+    if (run.error !== undefined || run.status !== 0) {
+      for (const [o, data] of saved) if (data !== null) writeFileSync(join(ROOT, o), data);
+      console.log(`${g.gen}: the generator failed (${(run.stderr ?? "").trim().split("\n").slice(-1)[0] || run.status}): its outputs are left as they were`);
+      bad += 1;
+      continue;
+    }
+    const differ = g.outputs.filter((o) => {
+      const now = read(join(ROOT, o));
+      const was = saved.get(o) ?? null;
+      return now === null || was === null ? now !== was : !now.equals(was);
+    });
+    changed.push(...differ);
+    console.log(differ.length > 0 ? `${g.gen}: rewrote ${differ.join(", ")}` : `${g.gen}: current`);
+  }
+  const keyedGens = gens.filter((g) => g.keyed);
+  if (keyedGens.length > 0) {
+    const julia = haveJulia ? juliaBase() : null;
+    if (julia === null) {
+      console.log(`the keyed generators' keys can't be checked: julia ${referenceJulia()} isn't on the path`);
+      bad += 1;
+    } else {
+      const keys = readKeys();
+      const stale = keyedGens.filter((g) => keys.get(g.gen) !== keyOf(g, julia)).map((g) => g.gen);
+      if (stale.length > 0 && keyedToo) {
+        if (regen(stale) !== 0) bad += 1;
+        changed.push(...keyedGens.filter((g) => stale.includes(g.gen)).flatMap((g) => g.outputs), KEYS);
+      } else if (stale.length > 0) {
+        console.log(`a keyed generator's key is stale; rerun with --keyed, or: ${regenCommand(stale)}`);
+        bad += 1;
+      }
+    }
+  }
+  if (amend && changed.length > 0) {
+    const add = spawnSync("git", ["add", "--", ...changed], { cwd: ROOT, stdio: "inherit" });
+    const commit = add.status === 0 ? spawnSync("git", ["-c", "core.editor=true", "commit", "-q", "--amend", "--no-edit"], { cwd: ROOT, stdio: "inherit" }) : add;
+    if (commit.status !== 0) {
+      console.log("generated.ts --fix: staging or amending failed");
+      bad += 1;
+    } else console.log(`generated.ts --fix: amended HEAD with ${changed.length} rewritten file(s)`);
+  }
   return bad ? 1 : 0;
 }
 

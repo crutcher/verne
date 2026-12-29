@@ -194,7 +194,8 @@ partitions need the ranges, and the messages print world numbers.
   - the counter `W`;
   - method entries `{signature, method, min, max = ∞}`;
   - binding partitions per name, `[min, max] ↦ kind and restriction` (a constant's value, a global's
-    declared type), and each global's one value cell, which has no range;
+    declared type), and each global's one value cell, which has no range (the shape is in since
+    #2875: `Process.antt`'s `Global`, one partition per binding until #2876);
   - each frame's current world `cw`.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
   lowered code, which defines nothing, needn't emit it. M7's lowering emits it where
@@ -209,7 +210,12 @@ partitions need the ranges, and the messages print world numbers.
   - the unique most specific one is chosen, the later `min` winning between type-equal signatures;
   - no candidate, or no unique best, raises `MethodError` with `w`.
 - **A global read in `w`** uses the partition that covers `w`. A guard raises `UndefVarError` with
-  `w`.
+  `w`. Verne reads Main's globals so (`find_at`, #2877): the machine at its frame's version, `reval`
+  at its state's, through `EvalIr.read_global`. The tree evaluator `eval` holds only plain globals,
+  one cell in every version.
+- **The laws, as laws of the store** (#2880): eval's `lemmas/WorldAge.antt` proves that versions only
+  grow, that a definition fixes the past (no dispatch and no binding read at the newest version or
+  before changes), and that a plain global's value has no version.
 - **A backdated const read from an older world:** verne refuses it (#5), not warns. It is the
   case upstream says will become an error, and a refusal is never a wrong answer.
 - **A dispatch cache** (#352) is keyed by world, or by a validity range, as `_gf_invoke_lookup`'s

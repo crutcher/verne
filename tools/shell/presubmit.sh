@@ -428,9 +428,14 @@ step "Julia's own tests in the expected-pass set still agree, by both evaluators
 bun tools/typescript/src/julia_tests.ts check --all || fail "a program of Julia's own tests left the expected-pass set, or a refused one now differs (julia_tests.ts check --all)"
 # The coverage map of this tree (#3236), from that report: presubmit_snapshot.sh keeps it on a pass, and
 # the merge queue commits it onto the batch (`merge_queue.ts coverage`), so main's map is main's own.
-rm -f build/julia_tests/coverage.json
-bun tools/typescript/src/julia_tests.ts coverage --report build/julia_tests/check.tsv --json build/julia_tests/coverage.json > /dev/null \
-  || fail "julia_tests.ts coverage couldn't read check --all's report"
+# With it, how far `using PKG` gets through each stdlib package (#3236 layer 3, #3210), as the map's
+# `stdlib_reach`: the binary and the pinned stdlib are built by now, and each run is under probe.sh's cap.
+rm -f build/julia_tests/coverage.json build/julia_tests/stdlib_reach.json
+bun tools/typescript/src/stdlib_reach.ts --no-build --json > build/julia_tests/stdlib_reach.json \
+  || fail "stdlib_reach.ts couldn't measure the stdlib packages"
+bun tools/typescript/src/julia_tests.ts coverage --report build/julia_tests/check.tsv --reach build/julia_tests/stdlib_reach.json \
+  --json build/julia_tests/coverage.json > /dev/null \
+  || fail "julia_tests.ts coverage couldn't read check --all's report or stdlib_reach's rows"
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && have_julia; then

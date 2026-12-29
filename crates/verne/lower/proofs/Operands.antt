@@ -128,6 +128,11 @@ pub cond-of : {A : Type 0} (P : A → Type 0) (q : Bool) (x y : A) → P x → P
 cond-of P true x y hx hy = hx
 cond-of P false x y hx hy = hy
 
+-- Either branch's, the first knowing its condition holds.
+pub cond-when : {A : Type 0} (P : A → Type 0) (q : Bool) (x y : A) → (q ≡ true → P x) → P y → P (cond q x y)
+cond-when P true x y hx hy = hx refl
+cond-when P false x y hx hy = hy
+
 pub emit-good : (s : LStmt) (b : lw.Build) → l_ok s ≡ true → Good b → Good (lw.emit_ s b)
 emit-good s b k g = items-snoc (lw.Build.items b) (lw.Build.temps b) s g k
 
@@ -773,7 +778,8 @@ node-ok go ih c cc h args b g =
   cond-of Ok (same_head h (HeadToken KwCatch)) _ _ (try_node-ok go ih c cc args b g) (
   cond-of Ok (same_head h (HeadToken KwTry)) _ _ (the_exception-ok b g) (
   cond-of Ok (same_head h (HeadToken KwFinally)) _ _ (finally_node-ok go ih c cc args b g) (
-  cond-of Ok (same_head h Vect) _ _ (vect_node-ok go ih c cc args b g) (unsupported-ok b g)))))))))))))))))))
+  cond-of Ok (same_head h Vect) _ _ (vect_node-ok go ih c cc args b g) (
+  cond-of Ok (lw.bring_head h) _ _ (call_of-ok (l_global core (lw.bring_callee h)) [] b refl refl g) (unsupported-ok b g))))))))))))))))))))
 
 pub app_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (sp : Res × List Res)
     → Code (lw.app_node go c sp)
@@ -935,8 +941,8 @@ curly_ops-good (tn_unionall ∷ rest) st b h g =
 pub type_op-good : (t : Option PType) → Stays (λ b. (lw.type_op t b).1)
 type_op-good (some (tname t)) b g = (main_read-ok t b g).1
 type_op-good (some (tcurly ns)) b g = curly_ops-good ns [] b refl g
+type_op-good (some (tva ns)) b g = curly_ops-good ns [] b refl g
 type_op-good (some tva_any) b g = g
-type_op-good (some (tva t)) b g = (main_read-ok t b g).1
 type_op-good (some (tcore t)) b g = g
 type_op-good (some (tfn f)) b g = (emit-ok (l_call (l_global core (bytes "typeof") ∷ l_global base f ∷ [])) b refl g).1
 type_op-good (some (tcorefn f)) b g = (emit-ok (l_call (l_global core (bytes "typeof") ∷ l_global core f ∷ [])) b refl g).1
@@ -973,8 +979,11 @@ env_read-ok t none h b g = main_read-ok t b g
 
 pub sig_op-ok : (env : List (List ℕ × LOperand)) → ssa_args env ≡ true → (t : Option PType) → Code (lw.sig_op env t)
 sig_op-ok env h (some (tname t)) b g = env_read-ok t (lw.ssa_op t env) (ssa_op-arg t env h) b g
-sig_op-ok env h (some (tva t)) b g = env_read-ok t (lw.ssa_op t env) (ssa_op-arg t env h) b g
 sig_op-ok env h (some (tcurly ns)) b g =
+  let ps = lw.picks (lw.env_names env) (length env) ns in
+  (top_op-arg (lw.curly_ops ps (lw.env_ops env) b).0 (curly_ops-args ps (lw.env_ops env) b (env_ops-args env h)),
+   curly_ops-good ps (lw.env_ops env) b (env_ops-args env h) g)
+sig_op-ok env h (some (tva ns)) b g =
   let ps = lw.picks (lw.env_names env) (length env) ns in
   (top_op-arg (lw.curly_ops ps (lw.env_ops env) b).0 (curly_ops-args ps (lw.env_ops env) b (env_ops-args env h)),
    curly_ops-good ps (lw.env_ops env) b (env_ops-args env h) g)
@@ -1085,28 +1094,79 @@ new-ok t ns cs b g =
   emit-ok (l_new_struct (tr.0 ∷ (lw.new_fields t 1 2 ns cs tr.1).0)) (lw.new_fields t 1 2 ns cs tr.1).1 (new_fields-args t 1 2 ns cs tr.1)
     (new_fields-good t 1 2 ns cs tr.1 (main_read-ok t b g).1)
 
-pub closure_type-good : (t : List ℕ) → Stays (lw.closure_type t)
-closure_type-good t b g =
-  emit-good l_latestworld (lw.emit_ (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b) refl
-    (emit-good (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b refl g)
+-- Each capture's value is a slot (#1851).
+pub cap_vals-args : (cs : List (List ℕ × ℕ × ℕ)) → all_args (lw.cap_vals cs) ≡ true
+cap_vals-args [] = refl
+cap_vals-args ((x, i, k) ∷ cs) = cap_vals-args cs
 
-pub closure_method-good : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
-    → Stays (lw.closure_method t at ns ts body)
-closure_method-good t at ns ts body b0 g =
+pub cap_tvars-oks : (cs : List (List ℕ × ℕ × ℕ)) (b : lw.Build) → Good b → Oks (lw.cap_tvars cs b)
+cap_tvars-oks [] b g = (refl, g)
+cap_tvars-oks ((x, i, k) ∷ cs) b g =
+  let s = l_call (l_global core (bytes "TypeVar") ∷ l_literal (symbol (x ++ bytes "_type")) ∷ []) in
+  let v = lw.emit s b in
+  let r = cap_tvars-oks cs v.1 (emit-good s b refl g) in
+  (r.0, r.1)
+
+pub cap_typeofs-oks : (vs : List LOperand) → all_args vs ≡ true → (b : lw.Build) → Good b → Oks (lw.cap_typeofs vs b)
+cap_typeofs-oks [] h b g = (refl, g)
+cap_typeofs-oks (v ∷ vs) h b g =
+  let s = l_call (l_global core (bytes "typeof") ∷ v ∷ []) in
+  let t = lw.emit s b in
+  let gt = emit-good s b (and-both (l_arg v) true (and-l (l_arg v) (all_args vs) h) refl) g in
+  let r = cap_typeofs-oks vs (and-r (l_arg v) (all_args vs) h) t.1 gt in
+  (r.0, r.1)
+
+pub closure_type-good : (t : List ℕ) (cs : List (List ℕ × ℕ × ℕ)) → Stays (lw.closure_type t cs)
+closure_type-good t cs b g =
+  let tv = lw.cap_tvars cs b in
+  let o = cap_tvars-oks cs b g in
+  let d = l_declare_struct t (l_global core (bytes "Function")) false (sc.cap_names cs) tv.0 tv.0 in
+  emit-good l_latestworld (lw.emit_ d tv.1) refl (emit-good d tv.1 o.0 o.1)
+
+pub closure_method-good : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → Stays (lw.closure_method t at ns ts cs body)
+closure_method-good t at ns ts cs body b0 g =
   let tr = lw.main_read t b0 in
   let to = lw.type_ops ts tr.1 in
   let b1 = to.1 in
   let k = lw.sat_add (lw.Build.base b1) (length (lw.Build.defs b1)) in
   let b2 = lw.emit_ (l_define_method [] (tr.0 ∷ to.0) [] k) b1 in
   let g2 : Good b2 = emit-good (l_define_method [] (tr.0 ∷ to.0) [] k) b1 (and-both (all_args (tr.0 ∷ to.0)) true (type_ops-args ts tr.1) refl) (type_ops-good ts tr.1 (main_read-ok t b0 g).1) in
-  emit-good l_latestworld (lw.add_def (record { names = ns; nargs = lw.sat_add (length ts) 1; isva = lw.last_va ts; body = lw.strip body; site = at }) b2) refl g2
+  emit-good l_latestworld (lw.add_def (record { names = ns; nargs = lw.sat_add (length ts) 1; isva = lw.last_va ts; body = lw.held (lw.self_slot t) cs (lw.strip body); site = at }) b2) refl g2
+
+pub sorter_method-good : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → Stays (lw.sorter_method t at ns ts cs body)
+sorter_method-good t at ns ts cs body b g = method_def-good [] [] at ns ts (lw.held (lw.self_slot t) cs (lw.strip body)) refl b g
+
+pub hoist_types-good : (r : Res) → Stays (lw.hoist_types r)
+hoist_types-good (sc.r_closure t at ns ts cs body) b g =
+  let cs1 = cond (lw.closure_ok t ns ts cs) cs [] in
+  let b1 = cond (eqb (length t) 0) b (lw.closure_type t cs1 b) in
+  let g1 : Good b1 = cond-of Good (eqb (length t) 0) b (lw.closure_type t cs1 b) g (closure_type-good t cs1 b g) in
+  hoist_types-good body b1 g1
+hoist_types-good (sc.r_more t a at ns ts cs body) b g = cond-of Good (lw.more_ok ts cs) _ _ (hoist_types-good body b g) g
+hoist_types-good (sc.r_method f at ns ts body) b g = hoist_types-good body b g
+hoist_types-good (sc.r_where x tv m) b g = hoist_types-good m b g
+hoist_types-good (sc.r_app f a) b g = hoist_types-good a (lw.hoist_types f b) (hoist_types-good f b g)
+hoist_types-good (sc.set_slot k v) b g = hoist_types-good v b g
+hoist_types-good (sc.set_global x v) b g = hoist_types-good v b g
+hoist_types-good (sc.block ids body) b g = hoist_types-good body b g
+hoist_types-good (sc.init k v body) b g = hoist_types-good body (lw.hoist_types v b) (hoist_types-good v b g)
+hoist_types-good (sc.loop l it body) b g = hoist_types-good body (lw.hoist_types it b) (hoist_types-good it b g)
+hoist_types-good (sc.r_seq x y) b g = hoist_types-good y (lw.hoist_types x b) (hoist_types-good x b g)
+hoist_types-good (sc.r_ssa_let x v body) b g = hoist_types-good body (lw.hoist_types v b) (hoist_types-good v b g)
+hoist_types-good (sc.r_destructure pt v) b g = hoist_types-good v (lw.hoist_types pt b) (hoist_types-good pt b g)
+hoist_types-good other b g = g
 
 pub hoist-good : (r : Res) → Stays (lw.hoist r)
 hoist-good (sc.r_closure t at ns ts cs body) b g =
-  cond-of Good (lw.closure_ok ts cs) _ _
-    (closure_method-good t at ns ts body (lw.hoist body (lw.closure_type t b)) (hoist-good body (lw.closure_type t b) (closure_type-good t b g))) g
+  let b2 = lw.hoist body b in
+  let g2 = hoist-good body b g in
+  let inner : Good (cond (eqb (length t) 0) (lw.sorter_method t at ns ts cs body b2) (lw.closure_method t at ns ts cs body b2)) =
+    cond-of Good (eqb (length t) 0) _ _ (sorter_method-good t at ns ts cs body b2 g2) (closure_method-good t at ns ts cs body b2 g2) in
+  cond-of Good (lw.closure_ok t ns ts cs) _ _ inner g
 hoist-good (sc.r_more t a at ns ts cs body) b g =
-  cond-of Good (lw.closure_ok ts cs) _ _ (closure_method-good t at ns ts body (lw.hoist body b) (hoist-good body b g)) g
+  cond-of Good (lw.more_ok ts cs) _ _ (closure_method-good t at ns ts cs body (lw.hoist body b) (hoist-good body b g)) g
 hoist-good (sc.r_app f a) b g = hoist-good a (lw.hoist f b) (hoist-good f b g)
 hoist-good (sc.set_slot k v) b g = hoist-good v b g
 hoist-good (sc.set_global x v) b g = hoist-good v b g
@@ -1118,14 +1178,31 @@ hoist-good (sc.r_ssa_let x v body) b g = hoist-good body (lw.hoist v b) (hoist-g
 hoist-good (sc.r_destructure pt v) b g = hoist-good v (lw.hoist pt b) (hoist-good pt b g)
 hoist-good other b g = g
 
+-- A closure's instance (#1851).
+pub instance-ok : (t : List ℕ) (cs : List (List ℕ × ℕ × ℕ)) → Code (lw.instance t cs)
+instance-ok t [] b g =
+  let tr = lw.main_read t b in
+  emit-ok (l_new_struct (tr.0 ∷ [])) tr.1 refl (main_read-ok t b g).1
+instance-ok t (c ∷ cs) b g =
+  let tr = lw.main_read t b in
+  let gt = (main_read-ok t b g).1 in
+  let vs = lw.cap_vals (c ∷ cs) in
+  let hv = cap_vals-args (c ∷ cs) in
+  let ty = lw.cap_typeofs vs tr.1 in
+  let oy = cap_typeofs-oks vs hv tr.1 gt in
+  let sa = l_call (l_global core (bytes "apply_type") ∷ tr.0 ∷ ty.0) in
+  let ap = lw.emit sa ty.1 in
+  let gap = emit-good sa ty.1 (and-both (l_arg tr.0) (all_args ty.0) refl oy.0) oy.1 in
+  emit-ok (l_new_struct (ap.0 ∷ vs)) ap.1 (and-both (l_arg ap.0) (all_args vs) refl hv) gap
+
 pub closure_node-ok : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
     → Code (lw.closure_node t at ns ts cs body)
 closure_node-ok t at ns ts cs body b g =
   let hb = lw.hoist (sc.r_closure t at ns ts cs body) b in
-  let tr = lw.main_read t hb in
-  cond-of Ok (lw.closure_ok ts cs) _ _
-    (emit-ok (l_new_struct (tr.0 ∷ [])) tr.1 refl (main_read-ok t hb (hoist-good (sc.r_closure t at ns ts cs body) b g)).1)
-    (unsupported-ok b g)
+  let gh = hoist-good (sc.r_closure t at ns ts cs body) b g in
+  let inner : Ok (cond (eqb (length t) 0) (lw.nothing_op, hb) (lw.instance t cs hb)) =
+    cond-of Ok (eqb (length t) 0) _ _ (refl, gh) (instance-ok t cs hb gh) in
+  cond-of Ok (lw.closure_ok t ns ts cs) _ _ inner (unsupported-ok b g)
 
 -- A local function's later method (#1732): its method hoisted, then an instance of its type.
 pub more_node-ok : (t : List ℕ) (a at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
@@ -1133,7 +1210,7 @@ pub more_node-ok : (t : List ℕ) (a at : ℕ) (ns : List (List ℕ)) (ts : List
 more_node-ok t a at ns ts cs body b g =
   let hb = lw.hoist (sc.r_more t a at ns ts cs body) b in
   let tr = lw.main_read t hb in
-  cond-of Ok (lw.closure_ok ts cs) _ _
+  cond-of Ok (lw.more_ok ts cs) _ _
     (emit-ok (l_new_struct (tr.0 ∷ [])) tr.1 refl (main_read-ok t hb (hoist-good (sc.r_more t a at ns ts cs body) b g)).1)
     (unsupported-ok b g)
 
@@ -1233,7 +1310,10 @@ cmp-args (suc n) c cc (sc.r_method f at ns ts body) b g = method_node-ok (lw.cmp
 cmp-args (suc n) c cc (sc.r_where x tv m) b g =
   where_method-ok (lw.cmp n) (cmp-args n) c cc ((x, tv) ∷ (lw.where_parts m).0) (lw.where_parts m).1 b g
 cmp-args (suc n) c cc (sc.r_static k) b g = static_node-ok c cc k b g
-cmp-args (suc n) c cc (sc.r_closure t at ns ts cs body) b g = closure_node-ok t at ns ts cs body b g
+cmp-args (suc n) c cc (sc.r_closure t at ns ts cs body) b g =
+  cond-of Ok (lw.caps_out (lw.Ctx.slots c) cs) _ _ (closure_node-ok t at ns ts cs body b g) (unsupported-ok b g)
+cmp-args (suc n) c cc (sc.r_closure_new t cs) b g = cond-of Ok (lw.caps_out (lw.Ctx.slots c) cs) _ _ (instance-ok t cs b g) (unsupported-ok b g)
+cmp-args (suc n) c cc (sc.r_types r) b g = cmp-args n c cc r (lw.hoist_types r b) (hoist_types-good r b g)
 cmp-args (suc n) c cc (sc.r_more t a at ns ts cs body) b g = more_node-ok t a at ns ts cs body b g
 cmp-args (suc n) c cc other b g = unsupported-ok b g
 

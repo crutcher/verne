@@ -5,7 +5,7 @@ use base::values::{Exception, OpenKind, Outcome, TyRef, Value};
 use core::marker::Model;
 use crate::builtins;
 use crate::ops;
-use crate::process::{self, Cell, Defs, Process};
+use crate::process::{self, Cell, Defs, Process, Seal};
 use crate::store;
 use dispatch::new_cache;
 use types::builtins::{ABSTRACTFLOAT, ANYTYPE, BOOL, COUNT, DATATYPE, FLOAT64, FUNCTION, INT64, INTEGER, NOTHING, SIGNED, TYPEEGAL, TYPEEQ, UNION, UNIONALL, UNITRANGE_INT64};
@@ -18,7 +18,7 @@ use lexer::scan::same;
 use crate::define;
 use types::subtype::is_subtype;
 use types::grefute::{sub_closed, sub_open};
-use types::gsets::Verdict;
+use types::gsets::{fixed_bounds, Verdict};
 use types::gstore::{put_g, GNode};
 use types::type_of::{lookup_type, type_kind, typeof_value};
 use types::layout::layout_of;
@@ -177,6 +177,17 @@ fn isa_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
         Value::Type(TyRef::TyG(g, _, _), _) => return isa_open(v, *g, ds),
         _ => return not_type(b"isa", t),
     };
+    match open_handle(v) {
+        Some(a) => isa_open_v(v, a, h, ds),
+        None => isa_closed(v, h, ds),
+    }
+}
+
+/// `isa(v, T)` for a Stage A `T` at handle `h` (`rf.isa_closed`): `v`'s type as a call looks it up, below `T`.
+fn isa_closed(v: &Value, h: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_closed v.now h ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_closed v.now h ds.old).1 }
+{
     let before = ds.store.len();
     let found = lookup_type(&mut ds.store, v);
     if ds.store.len() != before {
@@ -191,6 +202,111 @@ fn isa_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
         }
         None => Outcome::Thrown(Exception::Unsupported),
     }
+}
+
+/// An open type's handle, where it isn't a variable and no free variable occurs in it (`rf.open_handle`):
+/// one that does equals no closed type unless its variable's bounds pin it, so `isa` asks its kind.
+fn open_handle(v: &Value) -> Option<u32>
+    ensures { result ≡ rf.open_handle v.now }
+{
+    match v {
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => None,
+        Value::Type(TyRef::TyG(_, _, true), _) => None,
+        Value::Type(TyRef::TyG(h, _, _), _) => Some(*h),
+        _ => None,
+    }
+}
+
+/// `x`, where the type at `h` is `Type{x}` (`rf.typeof_at`).
+fn typeof_at(store: &[Node], h: u32) -> Option<u32>
+    ensures { result ≡ rf.typeof_at store.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::TypeOf(x) => Some(*x),
+        _ => None,
+    }
+}
+
+/// Whether the type at `h` may hold a `Type{x}` other than as itself (`rf.risky_at`): a union, or
+/// `Core.TypeEgal`.
+fn risky_at(store: &[Node], h: u32) -> bool
+    ensures { result ≡ rf.risky_at store.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Union(_) => true,
+        Node::TypeEgal(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether an outcome is `true` (`rf.is_true`).
+fn is_true(o: &Outcome) -> bool
+    ensures { result ≡ rf.is_true o.now }
+{
+    match o {
+        Outcome::Ok(Value::Bool(x)) => *x,
+        _ => false,
+    }
+}
+
+/// `isa(v, Type{x})` for an open type `v` at handle `a` (`rf.isa_type_eq`, #3301): `v == x`, rc2's
+/// `jl_types_equal`, mutual subtyping, each a verdict of the open store.
+fn isa_type_eq(a: u32, x: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_type_eq a x ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_type_eq a x ds.old).1 }
+{
+    let r = open_sub_closed(a, x, ds);
+    if !is_true(&r) {
+        return r;
+    }
+    closed_sub(x, a, ds)
+}
+
+/// `isa(v, T)` for an open type `v` at handle `a` and a Stage A `T` at `h` (`rf.isa_open_v`, #3301):
+/// `Type{x}` by `isa_type_eq`; else by `v`'s kind, refused where that says `false` and `T` may hold a
+/// `Type{x}`.
+fn isa_open_v(v: &Value, a: u32, h: u32, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_open_v v.now a h ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_open_v v.now a h ds.old).1 }
+{
+    if let Some(x) = typeof_at(&ds.store, h) {
+        return isa_type_eq(a, x, ds);
+    }
+    let risky = risky_at(&ds.store, h);
+    let r = isa_closed(v, h, ds);
+    if risky & is_false(&r) {
+        return Outcome::Thrown(Exception::Refused(2051));
+    }
+    r
+}
+
+/// Whether an outcome is `false` (`rf.is_false`).
+fn is_false(o: &Outcome) -> bool
+    ensures { result ≡ rf.is_false o.now }
+{
+    match o {
+        Outcome::Ok(Value::Bool(x)) => !*x,
+        _ => false,
+    }
+}
+
+/// `isa`'s answer, refused (`rf.isa_answer`, #3301) where `v` is an open type and the answer `false`: rc2
+/// finds `v` a `Type{X}` where `v` is `X` as types are equal, which `v`'s kind doesn't see.
+fn isa_answer(v: &Value, r: Outcome) -> Outcome
+    ensures { result ≡ rf.isa_answer v.now r }
+{
+    if builtins::open_type(v) & is_false(&r) {
+        return Outcome::Thrown(Exception::Refused(2052));
+    }
+    r
 }
 
 /// `typeassert(v, T)` (`rf.typeassert_of`, #2080): `v` if it is a `T`, else Julia's `TypeError`.
@@ -235,12 +351,23 @@ fn verdict_out(v: &Verdict) -> Outcome
     }
 }
 
+/// Whether every binder at `h` has closed bounds (`rf.bounds_fixed`, #3301): a bound that names a binder is
+/// its own frame for rc2's diagonal rule, which the open store's decisions don't model.
+fn bounds_fixed(ds: &Defs, h: u32) -> bool
+    ensures { result ≡ rf.bounds_fixed ds.now h }
+{
+    fixed_bounds(ds.g.len(), &ds.g, h)
+}
+
 /// `c <: b`, `c` a Stage A type and `b` an open one (`rf.closed_sub`, #2044): `grefute::sub_closed`'s verdict,
 /// as dispatch asks it of a call's type and a `where` signature, which keeps its promise.
 fn closed_sub(c: u32, b: u32, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.closed_sub c b ds.old).0 }
     ensures defs { ds.new ≡ (rf.closed_sub c b ds.old).1 }
 {
+    if !bounds_fixed(ds, b) {
+        return Outcome::Thrown(Exception::Refused(2050));
+    }
     let v = sub_closed(&mut ds.store, &ds.decls, &ds.g, c, b);
     ds.cache = new_cache();
     verdict_out(&v)
@@ -251,6 +378,9 @@ fn open_sub(a: u32, b: u32, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.open_sub a b ds.old).0 }
     ensures defs { ds.new ≡ (rf.open_sub a b ds.old).1 }
 {
+    if !(bounds_fixed(ds, a) & bounds_fixed(ds, b)) {
+        return Outcome::Thrown(Exception::Refused(2050));
+    }
     let v = sub_open(&mut ds.store, &ds.decls, &ds.g, a, b);
     ds.cache = new_cache();
     verdict_out(&v)
@@ -284,7 +414,8 @@ fn isa_open(v: &Value, b: u32, ds: &mut Defs) -> Outcome
     if k >= 4294967296 {
         return Outcome::Thrown(Exception::Refused(2042));
     }
-    closed_sub(k as u32, b, ds)
+    let r = closed_sub(k as u32, b, ds);
+    isa_answer(v, r)
 }
 
 /// `S <: T` (`rf.sub_of`): of two Stage A types, `is_subtype`; with an open one (#2044), the open store's
@@ -881,9 +1012,9 @@ fn typed_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
     ensures { result ≡ (rf.typed_set n.now h v.now p.old).0 }
     ensures { p.new ≡ (rf.typed_set n.now h v.now p.old).1 }
 {
-    match convert_h(h, v, &mut p.defs) {
+    match convert_h(h, v, &mut p.store.defs) {
         Outcome::Ok(w) => {
-            process::set_kind(&mut p.globals, n, process::BindingKind::Typed(h, Some(w.clone())));
+            process::set_kind(&mut p.store.globals, n, process::BindingKind::Typed(h, Some(w.clone())));
             Outcome::Ok(w)
         }
         Outcome::Thrown(e) => Outcome::Thrown(e),
@@ -935,9 +1066,9 @@ fn checked_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
     ensures { result ≡ (rf.checked_set n.now h v.now p.old).0 }
     ensures { p.new ≡ (rf.checked_set n.now h v.now p.old).1 }
 {
-    match isa_h(n, h, v, &mut p.defs) {
+    match isa_h(n, h, v, &mut p.store.defs) {
         Outcome::Ok(w) => {
-            process::set_kind(&mut p.globals, n, process::BindingKind::Typed(h, Some(w.clone())));
+            process::set_kind(&mut p.store.globals, n, process::BindingKind::Typed(h, Some(w.clone())));
             Outcome::Ok(w)
         }
         Outcome::Thrown(e) => Outcome::Thrown(e),
@@ -948,7 +1079,7 @@ fn checked_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
 fn binding_type_p(h: u32, p: &Process) -> Outcome
     ensures { result ≡ (rf.binding_type_p h p.now).0 }
 {
-    Outcome::Ok(type_at(&p.defs.store, &p.defs.decls, h))
+    Outcome::Ok(type_at(&store::defs_of(p).store, &store::defs_of(p).decls, h))
 }
 
 /// A typed global of Main read or assigned through the module (`rf.typed_store_p`, #2352, #2975):
@@ -1001,7 +1132,7 @@ pub fn declare_global_t(n: &[u8], t: &Value, p: &mut Process) -> Outcome
             let k = process::find(store::globals_of(p), n);
             let c = process::type_case(has_type(store::defs_of(p), *h, process::type_held(&k)), is_any(&store::defs_of(p).store, *h), &k);
             if c == 0 {
-                process::set_kind(&mut p.globals, n, process::BindingKind::Typed(*h, None));
+                process::set_kind(&mut p.store.globals, n, process::BindingKind::Typed(*h, None));
                 Outcome::Ok(Value::Nothing)
             } else if c == 1 {
                 Outcome::Ok(Value::Nothing)
@@ -1120,11 +1251,55 @@ fn cell_set(h: &[Cell], c: u32, k: usize) -> bool
     false
 }
 
+/// Whether cell `c`'s field `k` (of declaration `d`) is set, read in the order `o` once it fits the field
+/// (`rf.isdefined_k`, #3307).
+fn isdefined_k(ss: &[Seal], d: u32, c: u32, k: usize, o: u8, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.isdefined_k ss.now d c k o ds.now h.now }
+{
+    match order_misfit(ss, ds, b"isdefined", d, k, o, false) {
+        Some(e) => Outcome::Thrown(e),
+        None => Outcome::Ok(Value::Bool(cell_set(h, c, k))),
+    }
+}
+
+/// rc2's error for an order given with a field that doesn't exist (`rf.no_field_order`, #3307).
+fn no_field_order(ss: &[Seal], ds: &Defs) -> Exception
+    ensures { result ≡ rf.no_field_order ss.now ds.now }
+{
+    cve(ss, ds, b"isdefined: atomic ordering cannot be specified for nonexistent field")
+}
+
+/// `isdefined(x, f, o)` in the order `o` (`rf.isdefined_at`, #3307): a mutable instance's field by name or
+/// position; rc2's error for one it hasn't; any other value refused.
+fn isdefined_at(ss: &[Seal], v: &Value, w: &Value, o: u8, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.isdefined_at ss.now v.now w.now o ds.now h.now }
+{
+    if let Value::Ref(d, c, _) = v {
+        let fs = fields_of(&ds.decls, *d);
+        match w {
+            Value::Symbol(x) => {
+                return match find_field(&fs, x) {
+                    Some(k) => isdefined_k(ss, *d, *c, k, o, ds, h),
+                    None => Outcome::Thrown(no_field_order(ss, ds)),
+                };
+            }
+            Value::Int(i) => {
+                if (*i >= 1) & (*i <= fs.len() as u64) {
+                    return isdefined_k(ss, *d, *c, (*i - 1) as usize, o, ds, h);
+                }
+                return Outcome::Thrown(no_field_order(ss, ds));
+            }
+            _ => {}
+        }
+    }
+    Outcome::Thrown(Exception::Refused(2057))
+}
+
 /// `isdefined(x, f)` of a struct's instance (`rf.isdefined_p`, #3214), by name or by position from 1: whether
 /// the field is set, `false` for one it hasn't; a NamedTuple's and any other arguments' as
 /// `named_tuples::isdefined_of` gives them.
-fn isdefined_p(vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
-    ensures { result ≡ rf.isdefined_p vs.now ds.now h.now }
+fn isdefined_p(ss: &[Seal], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.isdefined_p ss.now vs.now ds.now h.now }
 {
     if vs.len() == 2 {
         match (&vs[0], &vs[1]) {
@@ -1158,6 +1333,12 @@ fn isdefined_p(vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
             }
             _ => {}
         }
+    }
+    if vs.len() == 3 {
+        return match order_arg(ss, b"isdefined", &vs[2], true, false, ds) {
+            Ok(k) => isdefined_at(ss, &vs[0], &vs[1], k, ds, h),
+            Err(e) => Outcome::Thrown(e),
+        };
     }
     crate::named_tuples::isdefined_of(&ds.decls, vs)
 }
@@ -1223,6 +1404,108 @@ fn set_value(vs: &[Value], k: usize, v: &Value) -> Vec<Value>
     out
 }
 
+/// rc2's `jl_get_atomic_order` (`rf.atomic_order`, #3307): the memory order a symbol names for an access that
+/// loads (`l`), stores (`s`) or both, numbered as rc2's `jl_memory_order`; none if it names none the access
+/// can take.
+pub(crate) fn atomic_order(o: &[u8], l: bool, s: bool) -> Option<u8>
+    ensures { result ≡ rf.atomic_order o.now l s }
+{
+    if same(o, b"not_atomic") {
+        return Some(0);
+    }
+    if same(o, b"unordered") & ((l & !s) | (s & !l)) {
+        return Some(1);
+    }
+    if same(o, b"monotonic") & (l | s) {
+        return Some(2);
+    }
+    if same(o, b"acquire") & l {
+        return Some(4);
+    }
+    if same(o, b"release") & s {
+        return Some(5);
+    }
+    if same(o, b"acquire_release") & (l & s) {
+        return Some(6);
+    }
+    if same(o, b"sequentially_consistent") {
+        return Some(7);
+    }
+    None
+}
+
+/// rc2's `ConcurrencyViolationError(m)` (`rf.cve`, #3307): the instance of the type Base's source declared,
+/// thrown as a program's `throw` throws it; refused if Base didn't declare it.
+fn cve(ss: &[Seal], ds: &Defs, m: &[u8]) -> Exception
+    ensures { result ≡ rf.cve ss.now ds.now m.now }
+{
+    match base_instance(ss, ds, b"ConcurrencyViolationError", m) {
+        Some(v) => Exception::Thrown(Box::new(v)),
+        None => Exception::Refused(2053),
+    }
+}
+
+/// An access's order argument for the builtin `f` (`rf.order_arg`, #3307): the order a symbol names, or
+/// rc2's error.
+fn order_arg(ss: &[Seal], f: &[u8], v: &Value, l: bool, s: bool, ds: &Defs) -> Result<u8, Exception>
+    ensures { result ≡ rf.order_arg ss.now f.now v.now l s ds.now }
+{
+    match v {
+        Value::Symbol(o) => match atomic_order(o, l, s) {
+            Some(k) => Ok(k),
+            None => Err(cve(ss, ds, b"invalid atomic ordering")),
+        },
+        _ => Err(Exception::TypeErrorIn(Box::new(f.to_vec()), Box::new(Vec::new()), Box::new(b"Symbol".to_vec()), Box::new(v.clone()))),
+    }
+}
+
+/// Whether declaration `d`'s field `k` is atomic (`rf.atomic_field`, #3307), as lowering marks it.
+fn atomic_field(ds: &Defs, d: u32, k: usize) -> bool
+    ensures { result ≡ rf.atomic_field ds.now d k }
+{
+    define::is_atomic_field(&ds.consts, d, k)
+}
+
+/// rc2's text for `f`'s access in an order that misfits the field (`rf.misfit_text`, #3307).
+fn misfit_text(f: &[u8], a: bool, w: bool) -> Vec<u8>
+    ensures { result ≡ rf.misfit_text f.now a w }
+{
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, f);
+    if a {
+        print::append(&mut m, b": atomic field cannot be ");
+    } else {
+        print::append(&mut m, b": non-atomic field cannot be ");
+    }
+    if w {
+        print::append(&mut m, b"written");
+    } else {
+        print::append(&mut m, b"accessed");
+    }
+    if a {
+        print::append(&mut m, b" non-atomically");
+    } else {
+        print::append(&mut m, b" atomically");
+    }
+    m
+}
+
+/// Whether an access in the order `o` misfits a field that is atomic or not (`rf.misfits`, #3307).
+fn misfits(a: bool, o: u8) -> bool
+    ensures { result ≡ rf.misfits a o }
+{
+    if a { o == 0 } else { o != 0 }
+}
+
+/// The error, if any, for `f`'s access of declaration `d`'s field `k` in the order `o` (`rf.order_misfit`,
+/// #3307).
+fn order_misfit(ss: &[Seal], ds: &Defs, f: &[u8], d: u32, k: usize, o: u8, w: bool) -> Option<Exception>
+    ensures { result ≡ rf.order_misfit ss.now ds.now f.now d k o w }
+{
+    let a = atomic_field(ds, d, k);
+    if misfits(a, o) { Some(cve(ss, ds, &misfit_text(f, a, w))) } else { None }
+}
+
 /// Declaration `d`'s field `k`'s type's handle (`rf.ftype_handle`, #740).
 fn ftype_handle(ds: &Defs, d: u32, k: usize) -> Option<u32>
     ensures { result ≡ rf.ftype_handle ds.now d k }
@@ -1235,29 +1518,29 @@ fn ftype_handle(ds: &Defs, d: u32, k: usize) -> Option<u32>
     None
 }
 
-/// Whether field `k` of declaration `d` takes `v` (`rf.field_value`, #2975): any value in an untyped field,
-/// a value of a typed one's type, else `setfield!`'s `TypeError`; no conversion.
-fn field_value(ds: &mut Defs, d: u32, k: usize, v: &Value) -> Outcome
-    ensures { result ≡ (rf.field_value ds.old d k v.now).0 }
-    ensures defs { ds.new ≡ (rf.field_value ds.old d k v.now).1 }
+/// Whether field `k` of declaration `d` takes `v` (`rf.field_value`, #2975, #3307): any value in an untyped
+/// field, a value of a typed one's type, else the writing builtin `b`'s `TypeError`; no conversion.
+fn field_value(b: &[u8], ds: &mut Defs, d: u32, k: usize, v: &Value) -> Outcome
+    ensures { result ≡ (rf.field_value b.now ds.old d k v.now).0 }
+    ensures defs { ds.new ≡ (rf.field_value b.now ds.old d k v.now).1 }
 {
     if untyped_field(ds, d, k) {
         return Outcome::Ok(v.clone());
     }
     match ftype_handle(ds, d, k) {
-        Some(f) => isa_in(b"setfield!", f, v, ds),
+        Some(f) => isa_in(b, f, v, ds),
         None => Outcome::Thrown(Exception::Refused(2046)),
     }
 }
 
-/// Field `k` of the mutable instance in cell `c` set to `v` (`rf.store_field`, #2975): `v` if the field takes
-/// it, the cell unchanged otherwise.
-fn store_field(d: u32, c: u32, k: usize, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
-    ensures { result ≡ (rf.store_field d c k v.now ds.old h.old).0 }
-    ensures defs { ds.new ≡ (rf.store_field d c k v.now ds.old h.old).1.0 }
-    ensures heap { h.new ≡ (rf.store_field d c k v.now ds.old h.old).1.1 }
+/// Field `k` of the mutable instance in cell `c` set to `v` by the builtin `b` (`rf.store_field`, #2975): `v`
+/// if the field takes it, the cell unchanged otherwise.
+fn store_field(b: &[u8], d: u32, c: u32, k: usize, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.store_field b.now d c k v.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.store_field b.now d c k v.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.store_field b.now d c k v.now ds.old h.old).1.1 }
 {
-    let stored = match field_value(ds, d, k, v) {
+    let stored = match field_value(b, ds, d, k, v) {
         Outcome::Ok(y) => y,
         Outcome::Thrown(e) => return Outcome::Thrown(e),
     };
@@ -1270,39 +1553,89 @@ fn store_field(d: u32, c: u32, k: usize, v: &Value, ds: &mut Defs, h: &mut Vec<C
     Outcome::Ok(stored)
 }
 
-/// `setfield!(u, x, v)` (`rf.setfield_at`, #2975): a mutable instance's field by name or position set to
-/// `v`; any other value is Julia's immutable error.
-fn setfield_at(u: &Value, w: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
-    ensures { result ≡ (rf.setfield_at u.now w.now v.now ds.old h.old).0 }
-    ensures defs { ds.new ≡ (rf.setfield_at u.now w.now v.now ds.old h.old).1.0 }
-    ensures heap { h.new ≡ (rf.setfield_at u.now w.now v.now ds.old h.old).1.1 }
+/// The builtin `b`'s error for setting the `const` field `f` of an instance of the type named `n`
+/// (`rf.const_error`, #3211, #3307).
+fn const_error(b: &[u8], f: &[u8], n: &[u8]) -> Exception
+    ensures { result ≡ rf.const_error b.now f.now n.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    m.extend_from_slice(b);
+    m.extend_from_slice(b": const field .");
+    m.extend_from_slice(f);
+    m.extend_from_slice(b" of type ");
+    m.extend_from_slice(n);
+    m.extend_from_slice(b" cannot be changed");
+    Exception::ErrorException(m)
+}
+
+/// The name of declaration `d`'s type as its definition writes it, as rc1's errors name it
+/// (`rf.decl_name_or`, #3211); `n` past the declarations.
+fn decl_name_or(ds: &[Decl], d: u32, n: &[u8]) -> Vec<u8>
+    ensures { result ≡ rf.decl_name_or ds.now d n.now }
+{
+    let i = d as usize;
+    if i < ds.len() { ds[i].name.clone() } else { n.to_vec() }
+}
+
+/// The error, if any, before the builtin `b` writes field `k` (of the fields `fs`) of an instance of
+/// declaration `d`, its type named `n`, in the order `o` (`rf.write_misfit`, #3211, #3307): a `const` field's,
+/// then the order's misfit.
+fn write_misfit(ss: &[Seal], b: &[u8], d: u32, n: &[u8], fs: &[Vec<u8>], k: usize, o: u8, ds: &Defs) -> Option<Exception>
+    ensures { result ≡ rf.write_misfit ss.now b.now d n.now fs.now k o ds.now }
+{
+    if define::is_const_field(&ds.consts, d, k) {
+        let f: Vec<u8> = if k < fs.len() { fs[k].clone() } else { Vec::new() };
+        return Some(const_error(b, &f, &decl_name_or(&ds.decls, d, n)));
+    }
+    order_misfit(ss, ds, b, d, k, o, true)
+}
+
+/// Field `k` (of the fields `fs`) of the mutable instance in cell `c` set to `v` in the order `o`, unless
+/// `write_misfit` gives an error (`rf.set_at`, #3211, #3307).
+fn set_at(ss: &[Seal], d: u32, c: u32, n: &[u8], fs: &[Vec<u8>], k: usize, o: u8, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.set_at ss.now d c n.now fs.now k o v.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.set_at ss.now d c n.now fs.now k o v.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.set_at ss.now d c n.now fs.now k o v.now ds.old h.old).1.1 }
+{
+    match write_misfit(ss, b"setfield!", d, n, fs, k, o, ds) {
+        Some(e) => Outcome::Thrown(e),
+        None => store_field(b"setfield!", d, c, k, v, ds, h),
+    }
+}
+
+/// `setfield!(u, x, v)` in the order `o` (`rf.setfield_at`, #2975, #3307): a mutable instance's field by name
+/// or position set to `v`; any other value is Julia's immutable error, refused with an order.
+fn setfield_at(ss: &[Seal], u: &Value, w: &Value, v: &Value, o: u8, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.setfield_at ss.now u.now w.now v.now o ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.setfield_at ss.now u.now w.now v.now o ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.setfield_at ss.now u.now w.now v.now o ds.old h.old).1.1 }
 {
     if let Value::Ref(d, c, n) = u {
         let fs = fields_of(&ds.decls, *d);
         return match w {
             Value::Symbol(x) => match find_field(&fs, x) {
-                Some(k) => store_field(*d, *c, k, v, ds, h),
+                Some(k) => set_at(ss, *d, *c, n, &fs, k, o, v, ds, h),
                 None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(x)), Box::new(fs))),
             },
             Value::Int(i) => {
-                if (*i >= 1) & (*i <= fs.len() as u64) {
-                    store_field(*d, *c, (*i - 1) as usize, v, ds, h)
+                if in_fields(&ds.decls, *d, *i) {
+                    set_at(ss, *d, *c, n, &fs, (*i - 1) as usize, o, v, ds, h)
                 } else {
-                    Outcome::Thrown(Exception::Refused(2044))
+                    crate::named_tuples::out_of_bounds(u, *i)
                 }
             }
-            _ => Outcome::Thrown(Exception::Refused(2044)),
+            _ => builtins::field_type_error(b"setfield!", w),
         };
     }
-    immutable_error(&ds.decls, u)
+    if o == 0 { immutable_error(&ds.decls, u) } else { Outcome::Thrown(Exception::Refused(2056)) }
 }
 
-/// `setfield!` of its arguments (`rf.setfield_p`, #2975): three; an order refused; Julia's `ArgumentError`
-/// for another count.
-fn setfield_p(vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
-    ensures { result ≡ (rf.setfield_p vs.now ds.old h.old).0 }
-    ensures defs { ds.new ≡ (rf.setfield_p vs.now ds.old h.old).1.0 }
-    ensures heap { h.new ≡ (rf.setfield_p vs.now ds.old h.old).1.1 }
+/// `setfield!` of its arguments (`rf.setfield_p`, #2975, #3307): three, written `:not_atomic`, or four, the
+/// last the order; Julia's `ArgumentError` for another count.
+fn setfield_p(ss: &[Seal], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.setfield_p ss.now vs.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.setfield_p ss.now vs.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.setfield_p ss.now vs.now ds.old h.old).1.1 }
 {
     if vs.len() < 3 {
         return builtins::arity_thrown(b"setfield!", true, 3);
@@ -1311,21 +1644,250 @@ fn setfield_p(vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
         return builtins::arity_thrown(b"setfield!", false, 4);
     }
     if vs.len() == 4 {
-        return Outcome::Thrown(Exception::Refused(2043));
+        return match order_arg(ss, b"setfield!", &vs[3], false, true, ds) {
+            Ok(k) => setfield_at(ss, &vs[0], &vs[1], &vs[2], k, ds, h),
+            Err(e) => Outcome::Thrown(e),
+        };
     }
-    setfield_at(&vs[0], &vs[1], &vs[2], ds, h)
+    setfield_at(ss, &vs[0], &vs[1], &vs[2], 0, ds, h)
 }
 
-/// Whether a `getfield` call names its field (`rf.by_field_name`): two arguments, the second a symbol.
-fn by_field_name(vs: &[Value]) -> bool
-    ensures { result ≡ rf.by_field_name vs.now }
+/// The field `x` names among the fields `fs` of an instance of the type named `n`, with the fields
+/// (`rf.field_pick`, #3307): by name, or by position from 1; else a name's `FieldError`, or refused (R2044).
+fn field_pick(n: &[u8], fs: Vec<Vec<u8>>, x: &Value) -> Result<(usize, Vec<Vec<u8>>), Exception>
+    ensures { result ≡ rf.field_pick n.now fs x.now }
 {
-    if vs.len() != 2 {
-        return false;
+    match x {
+        Value::Symbol(y) => match find_field(&fs, y) {
+            Some(k) => Ok((k, fs)),
+            None => Err(Exception::FieldError(Box::new(copy_bytes(n)), Box::new(copy_bytes(y)), Box::new(fs))),
+        },
+        Value::Int(w) => {
+            if (*w >= 1) & (*w <= fs.len() as u64) { Ok(((*w - 1) as usize, fs)) } else { Err(Exception::Refused(2044)) }
+        }
+        _ => Err(Exception::Refused(2044)),
     }
-    match &vs[1] {
-        Value::Symbol(_) => true,
-        _ => false,
+}
+
+/// Field `k`'s slot in cell `c`: its value, or `undef` (`rf.slot_of`, #3307).
+fn slot_of(h: &[Cell], c: u32, k: usize) -> Value
+    ensures { result ≡ rf.slot_of h.now c k }
+{
+    let i = c as usize;
+    if i < h.len() {
+        if k < h[i].fields.len() {
+            return h[i].fields[k].clone();
+        }
+    }
+    Value::Undef
+}
+
+/// `swapfield!`'s write of `v` into field `k` of the instance in cell `c` (`rf.swap_cell`, #3307): stored,
+/// then the old value, or `UndefRefError` for an unset slot, after the store.
+fn swap_cell(d: u32, c: u32, k: usize, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.swap_cell d c k v.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.swap_cell d c k v.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.swap_cell d c k v.now ds.old h.old).1.1 }
+{
+    let old = slot_of(h, c, k);
+    match store_field(b"swapfield!", d, c, k, v, ds, h) {
+        Outcome::Ok(_) => read_slot(&old),
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `swapfield!(u, x, v)` in the order `o` (`rf.swapfield_at`, #3307): a mutable instance's field, checked,
+/// then swapped; any other value refused (R2058).
+fn swapfield_at(ss: &[Seal], u: &Value, x: &Value, v: &Value, o: u8, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.swapfield_at ss.now u.now x.now v.now o ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.swapfield_at ss.now u.now x.now v.now o ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.swapfield_at ss.now u.now x.now v.now o ds.old h.old).1.1 }
+{
+    if let Value::Ref(d, c, n) = u {
+        let fs = fields_of(&ds.decls, *d);
+        return match field_pick(n, fs, x) {
+            Ok((k, fs)) => match write_misfit(ss, b"swapfield!", *d, n, &fs, k, o, ds) {
+                Some(e) => Outcome::Thrown(e),
+                None => swap_cell(*d, *c, k, v, ds, h),
+            },
+            Err(e) => Outcome::Thrown(e),
+        };
+    }
+    Outcome::Thrown(Exception::Refused(2058))
+}
+
+/// `swapfield!` of its arguments (`rf.swapfield_p`, #3307): three, `:not_atomic`, or four, the last the
+/// order; Julia's `ArgumentError` for another count.
+fn swapfield_p(ss: &[Seal], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.swapfield_p ss.now vs.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.swapfield_p ss.now vs.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.swapfield_p ss.now vs.now ds.old h.old).1.1 }
+{
+    if vs.len() < 3 {
+        return builtins::arity_thrown(b"swapfield!", true, 3);
+    }
+    if vs.len() > 4 {
+        return builtins::arity_thrown(b"swapfield!", false, 4);
+    }
+    if vs.len() == 4 {
+        return match order_arg(ss, b"swapfield!", &vs[3], true, true, ds) {
+            Ok(k) => swapfield_at(ss, &vs[0], &vs[1], &vs[2], k, ds, h),
+            Err(e) => Outcome::Thrown(e),
+        };
+    }
+    swapfield_at(ss, &vs[0], &vs[1], &vs[2], 0, ds, h)
+}
+
+/// `(old = w, success = s)` of the NamedTuple type the outcome `r` holds (`rf.named_cmpswap`, #3307).
+fn named_cmpswap(w: &Value, s: bool, r: Outcome, ds: &Defs) -> Outcome
+    ensures { result ≡ (rf.named_cmpswap w.now s (r, ds.now)).0 }
+{
+    match r {
+        Outcome::Ok(fv) => match crate::named_tuples::named_type(&ds.store, &ds.decls, &fv) {
+            Some((d, n)) => Outcome::Ok(Value::Instance(d, Box::new(n), Box::new(Value::Tuple(vec![w.clone(), Value::Bool(s)])))),
+            None => Outcome::Thrown(Exception::Refused(2059)),
+        },
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `replacefield!`'s answer for a field of the type `t` (`rf.cmpswap_value`, #3307): `(old = w, success = s)`
+/// as a `@NamedTuple{old::t, success::Bool}`.
+fn cmpswap_value(t: u32, w: &Value, s: bool, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.cmpswap_value t w.now s ds.old).0 }
+    ensures defs { ds.new ≡ (rf.cmpswap_value t w.now s ds.old).1 }
+{
+    let k = tuple_of(&mut ds.store, &[t, BOOL as u32], None);
+    ds.cache = new_cache();
+    match shown_type(ds, k) {
+        Outcome::Ok(x) => {
+            let names: Vec<Vec<u8>> = vec![copy_bytes(b"old"), copy_bytes(b"success")];
+            let r = crate::params::named_with(&names, None, &x, ds);
+            named_cmpswap(w, s, r, ds)
+        }
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// The heap with field `k`'s slot in cell `c` set to `y` (`rf.put_slot`, #3307).
+fn put_slot(h: &mut Vec<Cell>, c: u32, k: usize, y: &Value)
+    ensures { h.new ≡ rf.put_slot h.old c k y.now }
+{
+    let i = c as usize;
+    if i < h.len() {
+        let cell = Cell { decl: h[i].decl, name: copy_bytes(&h[i].name), fields: set_value(&h[i].fields, k, y) };
+        h[i] = cell;
+    }
+}
+
+/// `replacefield!`'s compare of the slot `w` with `x`, `y` to store (`rf.replace_slot`, #3307):
+/// `UndefRefError` for an unset slot; else the answer, `y` stored only if `w` is `x`.
+fn replace_slot(d: u32, c: u32, k: usize, x: &Value, y: &Value, w: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.replace_slot d c k x.now y.now w.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.replace_slot d c k x.now y.now w.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.replace_slot d c k x.now y.now w.now ds.old h.old).1.1 }
+{
+    if let Value::Undef = w {
+        return Outcome::Thrown(Exception::UndefRef);
+    }
+    match ftype_handle(ds, d, k) {
+        Some(t) => {
+            let s = base::values::same(w, x);
+            match cmpswap_value(t, w, s, ds) {
+                Outcome::Ok(a) => {
+                    if s {
+                        put_slot(h, c, k, y);
+                    }
+                    Outcome::Ok(a)
+                }
+                Outcome::Thrown(e) => Outcome::Thrown(e),
+            }
+        }
+        None => Outcome::Thrown(Exception::Refused(2046)),
+    }
+}
+
+/// `replacefield!`'s write of `v` into field `k` of the instance in cell `c` if it holds `x`
+/// (`rf.replace_cell`, #3307): `v` checked against the field's type first.
+fn replace_cell(d: u32, c: u32, k: usize, x: &Value, v: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.replace_cell d c k x.now v.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.replace_cell d c k x.now v.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.replace_cell d c k x.now v.now ds.old h.old).1.1 }
+{
+    let w = slot_of(h, c, k);
+    match field_value(b"replacefield!", ds, d, k, v) {
+        Outcome::Ok(y) => replace_slot(d, c, k, x, &y, &w, ds, h),
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `replacefield!(u, x, e, v)` in the success order `s` and the failure order `f` (`rf.replacefield_at`,
+/// #3307): a mutable instance's field, checked, then compared and written; any other value refused (R2058).
+fn replacefield_at(ss: &[Seal], u: &Value, x: &Value, e: &Value, v: &Value, s: u8, f: u8, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.replacefield_at ss.now u.now x.now e.now v.now s f ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.replacefield_at ss.now u.now x.now e.now v.now s f ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.replacefield_at ss.now u.now x.now e.now v.now s f ds.old h.old).1.1 }
+{
+    if let Value::Ref(d, c, n) = u {
+        let fs = fields_of(&ds.decls, *d);
+        return match field_pick(n, fs, x) {
+            Ok((k, fs)) => match write_misfit(ss, b"replacefield!", *d, n, &fs, k, s, ds) {
+                Some(er) => Outcome::Thrown(er),
+                None => match order_misfit(ss, ds, b"replacefield!", *d, k, f, false) {
+                    Some(er) => Outcome::Thrown(er),
+                    None => replace_cell(*d, *c, k, e, v, ds, h),
+                },
+            },
+            Err(er) => Outcome::Thrown(er),
+        };
+    }
+    Outcome::Thrown(Exception::Refused(2058))
+}
+
+/// `replacefield!` with the failure order `fo` read after the success order `s` (`rf.replace_failing`,
+/// #3307): `invalid atomic ordering` if it is the stronger.
+fn replace_failing(ss: &[Seal], u: &Value, x: &Value, e: &Value, v: &Value, s: u8, fo: &Value, ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.replace_failing ss.now u.now x.now e.now v.now s fo.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.replace_failing ss.now u.now x.now e.now v.now s fo.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.replace_failing ss.now u.now x.now e.now v.now s fo.now ds.old h.old).1.1 }
+{
+    match order_arg(ss, b"replacefield!", fo, true, false, ds) {
+        Ok(f) => {
+            if s < f {
+                Outcome::Thrown(cve(ss, ds, b"invalid atomic ordering"))
+            } else {
+                replacefield_at(ss, u, x, e, v, s, f, ds, h)
+            }
+        }
+        Err(er) => Outcome::Thrown(er),
+    }
+}
+
+/// `replacefield!` of its arguments (`rf.replacefield_p`, #3307): four, `:not_atomic`; five, the success
+/// order, the failure order the same; six, the failure order too; Julia's `ArgumentError` for another count.
+fn replacefield_p(ss: &[Seal], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.replacefield_p ss.now vs.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.replacefield_p ss.now vs.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.replacefield_p ss.now vs.now ds.old h.old).1.1 }
+{
+    if vs.len() < 4 {
+        return builtins::arity_thrown(b"replacefield!", true, 4);
+    }
+    if vs.len() > 6 {
+        return builtins::arity_thrown(b"replacefield!", false, 6);
+    }
+    if vs.len() == 4 {
+        return replacefield_at(ss, &vs[0], &vs[1], &vs[2], &vs[3], 0, 0, ds, h);
+    }
+    match order_arg(ss, b"replacefield!", &vs[4], true, true, ds) {
+        Ok(s) => {
+            if vs.len() == 5 {
+                replacefield_at(ss, &vs[0], &vs[1], &vs[2], &vs[3], s, s, ds, h)
+            } else {
+                replace_failing(ss, &vs[0], &vs[1], &vs[2], &vs[3], s, &vs[5], ds, h)
+            }
+        }
+        Err(er) => Outcome::Thrown(er),
     }
 }
 
@@ -1354,15 +1916,30 @@ fn domain_of(fs: &[Value]) -> Option<(Value, Vec<u8>)>
     None
 }
 
+/// An `IOError`'s message and code, its two fields (`rf.io_of`, #2416): the message a `String`'s text, the code
+/// an `Int32`'s word.
+fn io_of(fs: &[Value]) -> Option<(Vec<u8>, u32)>
+    ensures { result ≡ rf.io_of fs.now }
+{
+    if fs.len() == 2 {
+        if let Value::Str(m) = &fs[0] {
+            if let Value::Int32(c) = &fs[1] {
+                return Some((m.as_ref().clone(), *c));
+            }
+        }
+    }
+    None
+}
+
 /// What `throw` throws for an instance of Base's own `ErrorException` or `ArgumentError` (`rf.base_exception`,
 /// #2732): base's own exception, which `error(m)` also throws; a message that isn't a `String` is refused
 /// (R2002). None for any other value, a program's own type of the same name too.
-fn base_exception(ds: &Defs, v: &Value) -> Option<Outcome>
-    ensures { result ≡ rf.base_exception ds.now v.now }
+fn base_exception(ss: &[Seal], ds: &Defs, v: &Value) -> Option<Outcome>
+    ensures { result ≡ rf.base_exception ss.now ds.now v.now }
 {
     match v {
         Value::Instance(d, n, t) => {
-            let ours = process::bases_decl(ds, *d as usize);
+            let ours = process::bases_decl(ss, *d as usize);
             if ours & same(n, b"ErrorException") {
                 return Some(match message_of(fields_in(t)) {
                     Some(m) => Outcome::Thrown(Exception::ErrorException(m)),
@@ -1391,6 +1968,14 @@ fn base_exception(ds: &Defs, v: &Value) -> Option<Outcome>
                     None => Outcome::Thrown(Exception::Refused(2002)),
                 });
             }
+            // Since #2416, Base's `IOError` (rc2's `base/libuv.jl`), which a failed write raises. Base doesn't export
+            // it, so its type is named `Base.IOError`.
+            if ours & same(n, b"Base.IOError") {
+                return Some(match io_of(fields_in(t)) {
+                    Some((m, c)) => Outcome::Thrown(Exception::IOError(m, c)),
+                    None => Outcome::Thrown(Exception::Refused(2002)),
+                });
+            }
             None
         }
         _ => None,
@@ -1399,11 +1984,11 @@ fn base_exception(ds: &Defs, v: &Value) -> Option<Outcome>
 
 /// `throw(v)` in a process (`rf.throw_p`, #2732): Base's own exception for an instance of one of Base's
 /// exception types, else Core's builtin on the value alone.
-fn throw_p(vs: &[Value], ds: &Defs) -> Outcome
-    ensures { result ≡ rf.throw_p vs.now ds.now }
+fn throw_p(ss: &[Seal], vs: &[Value], ds: &Defs) -> Outcome
+    ensures { result ≡ rf.throw_p ss.now vs.now ds.now }
 {
     if vs.len() == 1 {
-        if let Some(o) = base_exception(ds, &vs[0]) {
+        if let Some(o) = base_exception(ss, ds, &vs[0]) {
             return o;
         }
     }
@@ -1425,14 +2010,49 @@ fn decl_named(ds: &[Decl], n: &[u8]) -> Option<usize>
     None
 }
 
+/// The first of the declarations named `n` with the qualifier `q` (`rf.decl_qnamed`, from 0, #2416): a type of
+/// Base's that Base doesn't export is declared with the qualifier `Base.`.
+fn decl_qnamed(ds: &[Decl], n: &[u8], q: &[u8]) -> Option<usize>
+    ensures { result ≡ rf.decl_qnamed ds.now n.now q.now 0 }
+{
+    let mut i = 0;
+    while i < ds.len() {
+        if same(&ds[i].name, n) & same(&ds[i].qual, q) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Base's own `IOError` with the message `m` and the code `c` (`rf.io_instance`, #2416): `Base.IOError(m, c)`, of
+/// the first declaration of that name under Base's qualifier, if Base's source made it.
+fn io_instance(ss: &[Seal], ds: &Defs, m: &[u8], c: u32) -> Option<Value>
+    ensures { result ≡ rf.io_instance ss.now ds.now m.now c }
+{
+    match decl_qnamed(&ds.decls, b"IOError", b"Base.") {
+        Some(k) => {
+            if process::bases_decl(ss, k) & (k < 4294967296) {
+                let mut fs = Vec::new();
+                fs.push(Value::Str(Box::new(m.to_vec())));
+                fs.push(Value::Int32(c));
+                Some(Value::Instance(k as u32, Box::new(b"Base.IOError".to_vec()), Box::new(Value::Tuple(fs))))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
 /// An instance of Base's own exception type `n` with the fields `fs` (`rf.base_of`, #2953), if Base's source
 /// declared that type.
-fn base_of(ds: &Defs, n: &[u8], fs: Vec<Value>) -> Option<Value>
-    ensures { result ≡ rf.base_of ds.now n.now fs }
+fn base_of(ss: &[Seal], ds: &Defs, n: &[u8], fs: Vec<Value>) -> Option<Value>
+    ensures { result ≡ rf.base_of ss.now ds.now n.now fs }
 {
     match decl_named(&ds.decls, n) {
         Some(k) => {
-            if process::bases_decl(ds, k) & (k < 4294967296) {
+            if process::bases_decl(ss, k) & (k < 4294967296) {
                 Some(Value::Instance(k as u32, Box::new(n.to_vec()), Box::new(Value::Tuple(fs))))
             } else {
                 None
@@ -1444,67 +2064,210 @@ fn base_of(ds: &Defs, n: &[u8], fs: Vec<Value>) -> Option<Value>
 
 /// An instance of Base's own exception type `n` with the message `m` (`rf.base_instance`, #2898), if Base's
 /// source declared that type.
-fn base_instance(ds: &Defs, n: &[u8], m: &[u8]) -> Option<Value>
-    ensures { result ≡ rf.base_instance ds.now n.now m.now }
+fn base_instance(ss: &[Seal], ds: &Defs, n: &[u8], m: &[u8]) -> Option<Value>
+    ensures { result ≡ rf.base_instance ss.now ds.now n.now m.now }
 {
     let mut fs = Vec::new();
     fs.push(Value::Str(Box::new(m.to_vec())));
-    base_of(ds, n, fs)
+    base_of(ss, ds, n, fs)
 }
 
 /// The value a catch block sees for the exception `e` (`rf.exception_value`, #2898): Base's instance for base's
 /// `ErrorException` and `ArgumentError`, else base's `exception_value` (a thrown value as thrown).
-pub fn exception_value(e: &Exception, ds: &Defs) -> Option<Value>
-    ensures { result ≡ rf.exception_value e.now ds.now }
+pub fn exception_value(ss: &[Seal], e: &Exception, ds: &Defs) -> Option<Value>
+    ensures { result ≡ rf.exception_value ss.now e.now ds.now }
 {
     match e {
-        Exception::ErrorException(m) => base_instance(ds, b"ErrorException", m),
-        Exception::ArgumentError(m) => base_instance(ds, b"ArgumentError", m),
-        Exception::OverflowError(m) => base_instance(ds, b"OverflowError", m),
-        Exception::DivideError => base_of(ds, b"DivideError", Vec::new()),
+        Exception::ErrorException(m) => base_instance(ss, ds, b"ErrorException", m),
+        Exception::ArgumentError(m) => base_instance(ss, ds, b"ArgumentError", m),
+        Exception::OverflowError(m) => base_instance(ss, ds, b"OverflowError", m),
+        Exception::DivideError => base_of(ss, ds, b"DivideError", Vec::new()),
         Exception::DomainError(v, m) => {
             let mut fs = Vec::new();
             fs.push(v.clone());
             fs.push(Value::Str(Box::new(m.to_vec())));
-            base_of(ds, b"DomainError", fs)
+            base_of(ss, ds, b"DomainError", fs)
         }
+        Exception::IOError(m, c) => io_instance(ss, ds, m, *c),
         _ => base::values::exception_value(e),
     }
 }
 
-/// `getfield(v, :x)` (`rf.getfield_p`, #2731): a field by its name, as `getprop` finds it; any other call is
-/// Core's on the values alone.
-fn getfield_p(n: &[u8], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
-    ensures { result ≡ rf.getfield_p n.now vs.now ds.now h.now }
+/// Whether a value is a struct's instance whose fields `getfield` reads by position here (`rf.struct_value`,
+/// #3352): an immutable one that isn't a NamedTuple, or a mutable one.
+fn struct_value(ds: &[Decl], v: &Value) -> bool
+    ensures { result ≡ rf.struct_value ds.now v.now }
 {
-    if vs.len() == 2 {
-        if by_field_name(vs) {
-            return getprop(&vs[0], &vs[1], ds, h);
-        }
+    match v {
+        Value::Instance(d, _, _) => !crate::named_tuples::is_named(ds, *d),
+        Value::Ref(_, _, _) => true,
+        _ => false,
     }
+}
+
+/// Whether position `w`, from 1, names one of declaration `d`'s fields (`rf.in_fields`, #3352).
+fn in_fields(ds: &[Decl], d: u32, w: u64) -> bool
+    ensures { result ≡ rf.in_fields ds.now d w }
+{
+    (1 <= w) & (w <= crate::named_tuples::names_of(ds, d).len() as u64)
+}
+
+/// `getfield(v, i)` of a struct's instance by position from 1 (`rf.field_pos`, #3352): its field, a mutable
+/// instance's from its cell; rc2's `BoundsError` holding `v` outside its fields; any other `i`, Core's
+/// `TypeError`.
+fn field_pos(v: &Value, w: &Value, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.field_pos v.now w.now ds.now h.now }
+{
+    match (v, w) {
+        (Value::Instance(d, _, t), Value::Int(k)) => {
+            if in_fields(&ds.decls, *d, *k) {
+                field_at(t, (*k - 1) as usize)
+            } else {
+                crate::named_tuples::out_of_bounds(v, *k)
+            }
+        }
+        (Value::Ref(d, c, _), Value::Int(k)) => {
+            if in_fields(&ds.decls, *d, *k) {
+                cell_field(h, *c, (*k - 1) as usize)
+            } else {
+                crate::named_tuples::out_of_bounds(v, *k)
+            }
+        }
+        _ => builtins::field_type_error(b"getfield", w),
+    }
+}
+
+/// `getfield(v, w)` (`rf.getfield2`, #2731): a field by its name, as `getprop` finds it; a struct's by
+/// position (`field_pos`, #3352); any other call is Core's on the values alone.
+fn getfield2(n: &[u8], v: &Value, w: &Value, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.getfield2 n.now v.now w.now ds.now h.now }
+{
+    if let Value::Symbol(_) = w {
+        return getprop(v, w, ds, h);
+    }
+    if struct_value(&ds.decls, v) {
+        return field_pos(v, w, ds, h);
+    }
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(v.clone());
+    vs.push(w.clone());
     let mut out: Vec<u8> = Vec::new();
-    builtins::call(n, vs, &mut out)
+    builtins::call(n, &vs, &mut out)
+}
+
+/// `getfield(v, w, o)` in the order `o` (`rf.getfield_at`, #3307): a mutable instance's field by name once
+/// the order fits it; any other value's as `getfield2` reads it, an error for any order but `:not_atomic`.
+fn getfield_at(ss: &[Seal], n: &[u8], v: &Value, w: &Value, o: u8, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.getfield_at ss.now n.now v.now w.now o ds.now h.now }
+{
+    if let Value::Ref(d, c, m) = v {
+        return match w {
+            Value::Symbol(x) => {
+                let fs = fields_of(&ds.decls, *d);
+                match find_field(&fs, x) {
+                    Some(k) => match order_misfit(ss, ds, b"getfield", *d, k, o, false) {
+                        Some(e) => Outcome::Thrown(e),
+                        None => cell_field(h, *c, k),
+                    },
+                    None => Outcome::Thrown(Exception::FieldError(Box::new(copy_bytes(m)), Box::new(copy_bytes(x)), Box::new(fs))),
+                }
+            }
+            _ => Outcome::Thrown(Exception::Refused(2054)),
+        };
+    }
+    match getfield2(n, v, w, ds, h) {
+        Outcome::Ok(y) => {
+            if o == 0 {
+                Outcome::Ok(y)
+            } else {
+                Outcome::Thrown(cve(ss, ds, b"getfield: non-atomic field cannot be accessed atomically"))
+            }
+        }
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `getfield(v, w, o)` with an order argument `o` (`rf.getfield_ordered`, #3307).
+fn getfield_ordered(ss: &[Seal], n: &[u8], v: &Value, w: &Value, o: &Value, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.getfield_ordered ss.now n.now v.now w.now o.now ds.now h.now }
+{
+    match order_arg(ss, b"getfield", o, true, false, ds) {
+        Ok(k) => getfield_at(ss, n, v, w, k, ds, h),
+        Err(e) => Outcome::Thrown(e),
+    }
+}
+
+/// `getfield(v, w, x)` (`rf.getfield3`, #3307): `x` a bounds check, which changes nothing here, or an order.
+fn getfield3(ss: &[Seal], n: &[u8], v: &Value, w: &Value, x: &Value, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.getfield3 ss.now n.now v.now w.now x.now ds.now h.now }
+{
+    match x {
+        Value::Bool(_) => getfield2(n, v, w, ds, h),
+        _ => getfield_ordered(ss, n, v, w, x, ds, h),
+    }
+}
+
+/// `getfield(v, w, o, c)` (`rf.getfield4`, #3307): an order and a bounds check; refused when the check isn't a
+/// `Bool` after a symbol, else rc2's `TypeError` for the order.
+fn getfield4(ss: &[Seal], n: &[u8], v: &Value, w: &Value, o: &Value, c: &Value, ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.getfield4 ss.now n.now v.now w.now o.now c.now ds.now h.now }
+{
+    match c {
+        Value::Bool(_) => getfield_ordered(ss, n, v, w, o, ds, h),
+        _ => match o {
+            Value::Symbol(_) => Outcome::Thrown(Exception::Refused(2055)),
+            _ => Outcome::Thrown(Exception::TypeErrorIn(Box::new(b"getfield".to_vec()), Box::new(Vec::new()), Box::new(b"Symbol".to_vec()), Box::new(o.clone()))),
+        },
+    }
+}
+
+/// `getfield` of its arguments (`rf.getfield_p`, #2731, #3307): two, three or four; any other count, Core's on
+/// the values alone.
+fn getfield_p(ss: &[Seal], n: &[u8], vs: &[Value], ds: &Defs, h: &[Cell]) -> Outcome
+    ensures { result ≡ rf.getfield_p ss.now n.now vs.now ds.now h.now }
+{
+    if vs.len() > 4 {
+        let mut out: Vec<u8> = Vec::new();
+        return builtins::call(n, vs, &mut out);
+    }
+    if vs.len() < 2 {
+        let mut out: Vec<u8> = Vec::new();
+        return builtins::call(n, vs, &mut out);
+    }
+    if vs.len() == 2 {
+        return getfield2(n, &vs[0], &vs[1], ds, h);
+    }
+    if vs.len() == 3 {
+        return getfield3(ss, n, &vs[0], &vs[1], &vs[2], ds, h);
+    }
+    getfield4(ss, n, &vs[0], &vs[1], &vs[2], &vs[3], ds, h)
 }
 
 /// A process operation on the definitions `ds` and the heap `h` (`rf.call_process`).
-pub fn call_process(n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
-    ensures { result ≡ (rf.call_process n.now vs.now ds.old h.old).0 }
-    ensures defs { ds.new ≡ (rf.call_process n.now vs.now ds.old h.old).1.0 }
-    ensures heap { h.new ≡ (rf.call_process n.now vs.now ds.old h.old).1.1 }
+pub fn call_process(ss: &[Seal], n: &[u8], vs: &[Value], ds: &mut Defs, h: &mut Vec<Cell>) -> Outcome
+    ensures { result ≡ (rf.call_process ss.now n.now vs.now ds.old h.old).0 }
+    ensures defs { ds.new ≡ (rf.call_process ss.now n.now vs.now ds.old h.old).1.0 }
+    ensures heap { h.new ≡ (rf.call_process ss.now n.now vs.now ds.old h.old).1.1 }
 {
     let o = builtins::op_of(n);
     if ops::is_getfield(o) {
-        return getfield_p(n, vs, ds, h);
+        return getfield_p(ss, n, vs, ds, h);
     }
     if ops::is_setfield(o) {
-        return setfield_p(vs, ds, h);
+        return setfield_p(ss, vs, ds, h);
+    }
+    if ops::is_swapfield(o) {
+        return swapfield_p(ss, vs, ds, h);
+    }
+    if ops::is_replacefield(o) {
+        return replacefield_p(ss, vs, ds, h);
     }
     if ops::is_throw(o) {
-        return throw_p(vs, ds);
+        return throw_p(ss, vs, ds);
     }
     // `isdefined` of an instance (`modules::is_module_call` leaves it here, #1851, #3214).
     if ops::is_isdefined(o) {
-        return isdefined_p(vs, ds, h);
+        return isdefined_p(ss, vs, ds, h);
     }
     call_defs(n, vs, ds)
 }
@@ -1643,7 +2406,7 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
             }
             return r;
         }
-        return call_process(n, vs, &mut p.defs, &mut p.heap);
+        return call_process(&p.store.seals, n, vs, &mut p.store.defs, &mut p.store.heap);
     }
     let o = builtins::op_of(n);
     if ops::is_println(o) | ops::is_print(o) {

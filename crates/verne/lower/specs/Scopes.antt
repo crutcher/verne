@@ -30,7 +30,7 @@ from Rattle.lower.specs.Desugar use foreign as c_foreign, ffi_err, decl_arg, mod
 from Rattle.lexer.types use KwWhile
 from Rattle.syntax.types use Token as HeadToken
 from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name, gtype_ssa, placeholder
-from Rattle.lower.specs.Desugar use tuple_count, short, is_kwd_mark
+from Rattle.lower.specs.Desugar use tuple_count, short, is_kwd_mark, tcurly, tn_name
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, where_m as c_where, ssa_ref as c_ssa_ref, top_ref as c_top_ref, path_ref as c_path_ref
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
@@ -160,6 +160,12 @@ pub data Res : Type 0 where
   -- `merged` makes it; scope resolution never does). JuliaLowering names a local function's type once
   -- and adds each of its methods to it (`convert_local_function_decl`, `method_defs`).
   r_more : List ℕ → ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Res
+  -- A closure's instance where it stands in a body (#1851), which only lowering makes (`Lower.antt`'s
+  -- `strip`): its type's name, and its captures, whose values its fields hold.
+  r_closure_new : List ℕ → List (List ℕ × ℕ × ℕ) → Res
+  -- A statement whose closures' types are declared before it runs (#1851), as 1.14 declares them; which only
+  -- naming makes (`Closures.antt`'s `named`).
+  r_types : Res → Res
   -- `const x = v` (#1867), `x` a global: `x` declared constant to the value bound to `ds.const_ssa`.
   r_const : List ℕ → Res
   -- A global of Base (#2351), `top_ref`'s.
@@ -185,6 +191,7 @@ rsize (r_destructure p v) = rsize p + rsize v + 1
 rsize (r_method f at ns ts b) = rsize b + 1
 rsize (r_closure self at ns ts cs b) = rsize b + 1
 rsize (r_more self a at ns ts cs b) = rsize b + 1
+rsize (r_types r) = rsize r + 1
 rsize other = 1
 
 -- ---- Frames
@@ -870,6 +877,56 @@ closure_case known env lf self at ps body st go = cond (has_static env) (closure
   | none ↦ closure_fin lf env self (r_bad, st)
 ])
 
+-- ---- Keyword methods below the top scope (#1851)
+--
+-- A local function's keyword definition is, as at the top, `function g end`, the body method (named by its
+-- mark), the plain methods and the sorters. 1.14 converts the body and `g` to closures, `g`'s holding the
+-- body's in a field, and defines each sorter as a method of the global `Core.kwcall` whose third parameter
+-- `#kwself#` is `g`'s closure type, reading the body from `#kwself#`'s field.
+
+-- The function a parameter's type `typeof(g)` names (`Desugar.kwd_self`'s shape).
+abbrev pub self_fn : Option PType → Option (List ℕ)
+self_fn (some (tcurly (a ∷ tn_name g ∷ c ∷ []))) = some g
+self_fn other = none
+
+-- The function a keyword sorter sorts for: its third parameter `#kwself#::typeof(g)`'s `g`.
+abbrev pub sorted_fn : List (List ℕ) → List (Option PType) → Option (List ℕ)
+sorted_fn (a ∷ b ∷ s ∷ ns) (ta ∷ tb ∷ t ∷ ts) = cond (same s (bytes "#kwself#")) (self_fn t) none
+sorted_fn ns ts = none
+
+-- Whether a call method is a keyword sorter of a function local there.
+abbrev pub local_sorter : List Frame → Core → Bool
+local_sorter env ps = elim (params ps) [
+  | some pt ↦ elim (sorted_fn pt.0 pt.1) [ | some g ↦ is_local env g | none ↦ false ]
+  | none ↦ false
+]
+
+-- Whether a sequence is a keyword definition: `function g end`, then the body method, named by its mark.
+abbrev pub kw_decl : Core → Core → Bool
+kw_decl (fn_decl f) (c_seq (method m at ps body) rest) = is_kwd_mark m
+kw_decl a b = false
+
+-- A local function's keyword sorter (none: a parameter isn't supported): resolved as a closure is, so that
+-- it may capture (the body, and what the defaults read), but with its first parameter, the callee, as
+-- slot 0 under its own name, as `call_open` has it, and its types the callee's first. It is a closure with
+-- no name (`[]`), which naming leaves unnamed and lowering defines as a method of the callee's type.
+abbrev pub sorter_case : List (List ℕ) → List Frame → ℕ → Core → Core → State
+    → (List Frame → State → Res × State) → Res × State
+sorter_case known env at ps body st go = cond (has_static env) (r_bad, st) (elim (params ps) [
+  | some pt ↦ elim pt.0 [
+      | self ∷ rest ↦
+          let cs = caps_of env (length rest) in
+          let st0 : State = record { names = self ∷ rest ++ cap_names cs; warns = State.warns st; err = State.err st } in
+          let o = open_method known (cap_frame env cs ∷ env) rest (direct body) body (arg_check env pt.0 body st0) in
+          let fr : Frame = record { top = Frame.top o.0; binds = (self, local 0) ∷ Frame.binds o.0; types = Frame.types o.0 } in
+          let rb = go (fr ∷ cap_frame env cs ∷ env) o.2 in
+          (r_closure [] at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
+           record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
+      | [] ↦ (r_bad, st)
+    ]
+  | none ↦ (r_bad, st)
+])
+
 -- ---- Global declarations (#2525)
 --
 -- JuliaLowering 1.14 makes each `global x` a call of `Core.declare_global(Main, :x, false)`, and gives an
@@ -947,10 +1004,12 @@ res known env h (assign x sp v) st = let rv = res known env h v st in cond (is_s
 res known env h (decl_local x) st = (void, st)
 res known env h (decl_arg x) st = (void, st)
 res known env h (decl_global x) st = (cond (in_method env) void (decl_call x false), st)
-res known env h (c_seq a b) st =
-  let ra = res known env h a st in
-  let rb = res known env h b ra.1 in
-  (r_seq ra.0 rb.0, rb.1)
+-- Below the top scope, a keyword definition's `function g end` (#1851) is nothing: as for any local function,
+-- 1.14 makes `g`'s closure with its first method.
+res known env h (c_seq a b) st = cond (not (at_top env) && kw_decl a b) (res known env h b st)
+  (let ra = res known env h a st in
+   let rb = res known env h b ra.1 in
+   (r_seq ra.0 rb.0, rb.1))
 res known env h (c_ssa_let x a b) st =
   let ra = res known env h a st in
   let rb = res known env h b ra.1 in
@@ -1019,9 +1078,12 @@ res known env h (method f at ps body) st = cond (at_top env) (elim (cond (eqb (l
       let back : State = record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 } in
       hoist env (gdecls body) (r_method f at (State.names rb.1) mo.3 (block mo.1 rb.0), back)
   | none ↦ (r_bad, st)
--- Below the top scope, a local function (#1578): its closure, which `f` takes; a call method (#1850)
--- isn't supported there yet, nor a keyword method's body (#1851), named by its mark.
-]) (cond (eqb (length f) 0 || is_kwd_mark f) (r_bad, st) (hoist env (gdecls body) (closure_case known env true f at ps body st (λ e s. res known e true body s))))
+-- Below the top scope, a local function (#1578): its closure, which `f` takes; so is a keyword method's body
+-- (#1851), named by its mark, a local of the enclosing scope. A call method (#1850) isn't supported there yet,
+-- but a local function's keyword sorter is (`sorter_case`).
+]) (cond (eqb (length f) 0)
+    (cond (local_sorter env ps) (hoist env (gdecls body) (sorter_case known env at ps body st (λ e s. res known e true body s))) (r_bad, st))
+    (hoist env (gdecls body) (closure_case known env true f at ps body st (λ e s. res known e true body s))))
 -- An anonymous function (#1578).
 res known env h (lambda self at ps body) st = hoist env (gdecls body) (closure_case known env false self at ps body st (λ e s. res known e true body s))
 

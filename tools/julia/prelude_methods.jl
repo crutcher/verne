@@ -1,0 +1,283 @@
+# Writes crates/verne/eval/src/prelude_methods.rt and crates/verne/eval/specs/PreludeMethods.antt: the functions
+# of Base and Core that the prelude (crates/verne/lower/prelude/base, #2065) defines some but not all of the
+# reference Julia's methods of (#3298). A `MethodError`'s "Closest candidates" list is built from the methods
+# Verne holds, so for one of these it could leave out a method the reference lists (`Base.tail(1)`:
+# namedtuple.jl's `tail(::NamedTuple{names})`); the command line refuses to print such a list rather than
+# print it short.
+#
+#   tools/shell/julia_probe.sh tools/julia/prelude_methods.jl
+#
+# Run it under the reference Julia (tools/reference_julia) only, and check the result in. A method is the
+# prelude's when its file and line fall in a pinned block (`#@ base/FILE.jl:A-B`, `prelude.ts`). A function is
+# named as Verne's function values name it: its module's full name, then its own (`Base.tail`,
+# `Base.Checked.checked_add`), and a Base submodule's function by Base's name too (`Base.checked_add`).
+# The functions are those of Core, Base and Base's submodules, as the reference runs a program (`julia -O1
+# --startup-file=no`), so a standard library's methods count too.
+
+include(joinpath(@__DIR__, "gen_common.jl"))
+
+const PRELUDE = joinpath(ROOT, crate_path("lower"), "prelude", "base")
+
+# Each pin: the file under base/, and its first and last lines.
+pins = Tuple{String, Int, Int}[]
+for f in sort(readdir(PRELUDE)), l in eachline(joinpath(PRELUDE, f))
+    m = match(r"^#@ base/(\S+):(\d+)-(\d+)$", l)
+    m === nothing || push!(pins, (m[1], parse(Int, m[2]), parse(Int, m[3])))
+end
+isempty(pins) && error("no pins under $PRELUDE")
+
+# Whether a method's text is in a pinned block: its file, relative to base/, and its line.
+function pinned(m::Method)
+    f = string(m.file)
+    any(p -> (f == p[1] || endswith(f, "/base/" * p[1])) && p[2] <= m.line <= p[3], pins)
+end
+
+# Unheld methods that answer as a held one does on every argument they take, read from both texts (#3031):
+# Verne may run the held method in their place, so the table leaves them out. Each: the method's file
+# (relative to base/) and line, the held method, and why they agree. An entry that names no method stops
+# the generator.
+agrees = [
+    ("ntuple.jl", 89, "tuple.jl:676",
+     "`reverse(t::NTuple{N})` is `ntuple(i -> t[end+1-i], Val(N))::typeof(t)`: t's items in reverse order, " *
+     "as `revargs(t...)` builds them; every index is in bounds and the assertion holds, so neither throws"),
+]
+agreed = Set{Tuple{String, Int}}()
+function agrees_held(m::Method)
+    f = string(m.file)
+    for (file, line, _, _) in agrees
+        if (f == file || endswith(f, "/base/" * file)) && m.line == line
+            push!(agreed, (file, line))
+            return true
+        end
+    end
+    false
+end
+
+# Core, Base, and Base's submodules, each once.
+mods = Module[Core]
+function walk(m::Module)
+    m in mods && return
+    push!(mods, m)
+    for n in names(m; all = true)
+        isdefined(m, n) || continue
+        v = getglobal(m, n)
+        v isa Module && parentmodule(v) === m && v !== m && walk(v)
+    end
+end
+walk(Base)
+
+partial = String[]
+counts = Tuple{String, Int, Int}[]
+# Each partial function's names (as `partial` lists them, and bare where Base exports it, as Verne names an
+# exported function's value: `==`, `getproperty`) and the methods outside every pin (#3031).
+unheld = Tuple{Vector{String}, Vector{Method}}[]
+seen = Set{Any}()
+for m in mods, n in names(m; all = true)
+    isdefined(m, n) || continue
+    f = getglobal(m, n)
+    # A type's constructors: Verne names a type by how it prints, not by its module, so the table can't hold
+    # one. None the prelude defines constructors of is partial yet (`ArgumentError`, `Missing`); stop if one
+    # becomes so.
+    if f isa Type && !(f in seen)
+        push!(seen, f)
+        tms = try collect(methods(f)) catch; Method[] end
+        k = count(pinned, tms)
+        0 < k < length(tms) && error("$f: the prelude holds $k of its $(length(tms)) constructors, which the table can't name")
+        continue
+    end
+    f isa Function || continue
+    f in seen && continue
+    push!(seen, f)
+    # Named where it is defined, not where it is read (`Base.Checked.checked_add`, read in Base too).
+    home = parentmodule(f)
+    name = join([string.(fullname(home))..., string(nameof(f))], ".")
+    ms = collect(methods(f))
+    k = count(pinned, ms)
+    k == 0 && continue
+    push!(counts, (name, k, length(ms)))
+    k < length(ms) || continue
+    push!(partial, name)
+    # The prelude defines a submodule's function at Base's top (`checked.jl`'s `checked_add`), so Verne may
+    # name it `Base.checked_add`: that name is listed too.
+    home !== Base && home !== Core && push!(partial, "Base." * string(nameof(f)))
+    aliases = unique([name, "Base." * string(nameof(f))])
+    Base.isexported(Base, nameof(f)) && push!(aliases, string(nameof(f)))
+    push!(unheld, (aliases, filter(m -> !pinned(m) && !agrees_held(m), ms)))
+end
+for (file, line, _, _) in agrees
+    (file, line) in agreed || error("agrees: no unheld method at $file:$line")
+end
+sort!(unique!(partial); by = codeunits)
+
+# The argument types an unheld method's signature takes at one position, as the names of their type names
+# (`nameof`, without the module: `OneTo` for `Base.OneTo`), for Verne to look for among an argument type's
+# and its supertypes' names (#3031). `nothing` for `Any`, which takes every argument; none for `Union{}`,
+# which takes none. A type variable stands for its upper bound and a union for its members, and a type's
+# parameters are dropped, so the names may take more arguments than the signature does, never fewer.
+# `Type{X}` is `Type{?}` and `Type{H}` for each of `X`'s names `H` (#3455): Verne gives a type object `Y` the
+# names `Type{H}` of `Y`'s own names and its supertypes', and `Type{?}` where it can't tell what `Y` is under (a
+# kind's value, a union, an open type). `Type{T}` with `T` free is `Type`, which Verne gives every type object.
+function heads(@nospecialize(t))
+    t isa TypeVar && return heads(t.ub)
+    t isa UnionAll && return heads(Base.unwrap_unionall(t))
+    t === Any && return nothing
+    t === Union{} && return String[]
+    if t isa Union
+        hs = String[]
+        for u in Base.uniontypes(t)
+            h = heads(u)
+            h === nothing && return nothing
+            append!(hs, h)
+        end
+        return unique(hs)
+    end
+    # `Type{T}` is a `TypeEq` in 1.14.
+    nameof(typeof(t)) === :TypeEq && return type_heads(t.T)
+    t isa DataType || error("$t ($(typeof(t))): no type name")
+    t.name === Type.body.name && return type_heads(t.parameters[1])
+    return [string(t.name.name)]
+end
+
+# A `Type{X}` position's names (`heads`).
+function type_heads(@nospecialize(x))
+    h = heads(x)
+    h === nothing && return ["Type"]
+    return unique(["Type{?}"; ["Type{$n}" for n in h]])
+end
+
+# Whether a position's type is exactly what its cell names (#3031): `Any`; a type written bare, with every
+# instance (`AbstractString`, `Tuple`, `Type`, not `AbstractArray{T}`), that Base or Core binds by that name, so
+# that a type Verne declares with that name is it; or a union of those. Verne may then take a method whose
+# argument type is under one of the names as more specific there. A type variable (`T` in `(T, T) where T`)
+# never is.
+function exact(@nospecialize(t))
+    t === Any && return true
+    t isa Union && return all(exact, Base.uniontypes(t))
+    t isa TypeVar && return false
+    u = Base.unwrap_unionall(t)
+    u isa DataType || return false
+    u.name.wrapper === t || return false
+    n = u.name.name
+    return any(m -> isdefined(m, n) && getglobal(m, n) === t, (Core, Base))
+end
+
+# Each partial function's unheld methods: the cells of their positions after the callee's, a cell `nothing`
+# for `Any`. A method one of whose positions takes nothing is left out, since no call reaches it, and a
+# `Vararg` at the end of a signature stops the generator: the table holds a fixed number of arguments.
+fn_names = String[]
+fn_spans = Tuple{Int, Int}[]
+m_arity = Int[]
+m_cell = Int[]
+cells = Union{Nothing, Vector{String}}[]
+c_exact = Int[]
+for (aliases, ms) in sort(unheld; by = u -> codeunits(u[1][1]))
+    first_m = length(m_arity)
+    for m in ms
+        ps = Base.unwrap_unionall(m.sig).parameters[2:end]
+        any(p -> p isa Core.TypeofVararg, ps) && error("$m: a Vararg signature, which the table can't hold")
+        hs = [heads(p) for p in ps]
+        any(h -> h !== nothing && isempty(h), hs) && continue
+        push!(m_arity, length(hs))
+        push!(m_cell, length(cells))
+        append!(cells, hs)
+        append!(c_exact, [exact(p) ? 1 : 0 for p in ps])
+    end
+    for a in aliases
+        push!(fn_names, a)
+        push!(fn_spans, (first_m, length(m_arity)))
+    end
+end
+head_names = sort(unique(reduce(vcat, [c for c in cells if c !== nothing]; init = String[])); by = codeunits)
+head_index = Dict(h => i - 1 for (i, h) in enumerate(head_names))
+c_from = Int[]
+c_heads = Int[]
+for c in cells
+    push!(c_from, length(c_heads))
+    c === nothing || append!(c_heads, [head_index[h] for h in c])
+end
+push!(c_from, length(c_heads))
+
+const LENS = [ncodeunits(n) for n in partial]
+const BYTES = isempty(partial) ? UInt8[] : reduce(vcat, [collect(codeunits(n)) for n in partial])
+length(BYTES) <= 10000 || error("$(length(BYTES)) bytes: split BYTES, since `types` holds arrays of up to 10000")
+all(<(256), LENS) || error("a name past 255 bytes")
+
+function numbers(io, xs)
+    for (i, v) in enumerate(xs)
+        print(io, i % 16 == 1 ? "\n    " : " ", v, ",")
+    end
+    println(io)
+end
+
+code = IOBuffer()
+println(code, """
+//! The functions of Base and Core that the prelude defines some but not all of Julia $(VERSION)'s methods of
+//! (#3298): $(join(partial, ", ")).
+//!
+//! A `MethodError`'s closest candidates are the methods Verne holds, so for one of these the list could leave
+//! out a method Julia lists; the command line refuses to print it. Generated by tools/julia/prelude_methods.jl
+//! from the prelude's pins and Julia's own `methods`: don't edit it by hand. The names are in byte order:
+//! `PARTIAL_LENS` has each one's length, and `PARTIAL_BYTES` their bytes run together.
+
+ghost { use Rattle.eval.specs.PreludeMethods as spec };
+
+/// Whether the prelude holds only some of the reference's methods of the function named `n`
+/// (`spec.is_partial`).
+pub fn is_partial(n: &[u8]) -> bool
+    ensures { result ≡ spec.is_partial n.now }
+{
+    crate::base_names::in_flat(n, &PARTIAL_LENS, &PARTIAL_BYTES)
+}
+""")
+print(code, "/// Each name's length.\npub const PARTIAL_LENS: [u8; $(length(LENS))] = [")
+numbers(code, LENS)
+println(code, "];\n")
+print(code, "/// The names' bytes, run together.\npub const PARTIAL_BYTES: [u8; $(length(BYTES))] = [")
+numbers(code, BYTES)
+println(code, "];")
+
+# The unheld methods' table (#3031), as `unheld.rt` reads it.
+function table(name, doc, xs, ty = "u32")
+    println(code)
+    print(code, "/// ", doc, "\npub const ", name, ": [", ty, "; ", length(xs), "] = [")
+    numbers(code, xs)
+    println(code, "];")
+end
+flat(ns) = isempty(ns) ? Int[] : reduce(vcat, [collect(Int, codeunits(n)) for n in ns])
+for (n, xs) in (("FN_BYTES", flat(fn_names)), ("HEAD_BYTES", flat(head_names)), ("M_ARITY", m_arity),
+        ("M_CELL", m_cell), ("C_FROM", c_from), ("C_HEADS", c_heads))
+    length(xs) <= 10000 || error("$n: $(length(xs)) entries, past the 10000 `types` holds")
+end
+all(n -> ncodeunits(n) < 256, [fn_names; head_names]) || error("a name past 255 bytes")
+table("FN_LENS", "Each partial function's names' lengths (#3031): its own, `Base.`'s, and the bare one of an export.", ncodeunits.(fn_names), "u8")
+table("FN_BYTES", "Those names' bytes, run together.", flat(fn_names), "u8")
+table("FN_FIRST", "Each name's first unheld method.", first.(fn_spans))
+table("FN_END", "Each name's methods' end: its methods are `FN_FIRST[i]..FN_END[i]`.", last.(fn_spans))
+table("M_ARITY", "Each unheld method's number of arguments after the callee.", m_arity)
+table("M_CELL", "Each unheld method's first cell: its argument `p`'s is `M_CELL[m] + p`.", m_cell)
+table("C_FROM", "Each cell's first head in `C_HEADS`, and past the last cell their end: a cell with none takes any argument.", c_from)
+table("C_EXACT", "Whether each cell is exact: the types it names, with all their instances, `Any` for none.", c_exact, "u8")
+table("C_HEADS", "The cells' heads, by their place in `HEAD_LENS`.", c_heads)
+table("HEAD_LENS", "The type names the cells name, each once, in byte order: their lengths.", ncodeunits.(head_names), "u8")
+table("HEAD_BYTES", "Their bytes, run together.", flat(head_names), "u8")
+
+spec = """
+-- The functions of Base and Core that the prelude defines some but not all of Julia $(VERSION)'s methods of
+-- (#3298). The table is `PARTIAL_LENS` and `PARTIAL_BYTES` in src/prelude_methods.rt, generated by
+-- tools/julia/prelude_methods.jl: each name's length, and the names' bytes run together.
+from std.Bool use Bool
+from std.List use List
+from Prim.Native.Nat use ℕ
+from Rattle.eval.specs.BaseNames use in_flat
+from Rattle.eval.types use prelude_methods-PARTIAL_LENS, prelude_methods-PARTIAL_BYTES
+
+-- Whether the prelude holds only some of the reference's methods of the function named `n`.
+unfoldable pub is_partial : List ℕ → Bool
+is_partial n = in_flat n prelude_methods-PARTIAL_LENS prelude_methods-PARTIAL_BYTES
+"""
+
+write(joinpath(ROOT, crate_path("eval"), "src", "prelude_methods.rt"), take!(code))
+write(joinpath(ROOT, crate_path("eval"), "specs", "PreludeMethods.antt"), spec)
+"--print" in ARGS && foreach(c -> println(c[1], "\t", c[2], "/", c[3]), counts)
+println("$(length(m_arity)) unheld methods, $(length(cells)) cells, $(length(head_names)) type names")
+println("$(length(counts)) functions with methods in the prelude, $(length(partial)) of them partial")

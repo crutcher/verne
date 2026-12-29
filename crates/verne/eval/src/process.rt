@@ -10,7 +10,7 @@ use types::{builtins, Decl, Node};
 use types::gstore::{GArg, GNode};
 use types::gmatch::peel;
 use types::structs::TypeName;
-use dispatch::{new_cache, Cache, Entry};
+use dispatch::{covers, new_cache, Cache, Entry, Range};
 use crate::code::Code;
 use show::{push_quoted, Show, Text};
 
@@ -82,20 +82,137 @@ impl Model for BindingKind {
     ghost Typed = { pr.typed };
 }
 
-/// A global of Main: its name and its binding.
+/// A partition's kind and restriction (`pr.PartKind`, #2875; 1.14's `PARTITION_KIND_*`): a global, whose
+/// value is the cell's; declared with no value; a constant, its value; an explicit import; a global with
+/// a declared type, its handle.
+#[derive(Clone, Drop)]
+pub enum PartKind {
+    Var,
+    Declared,
+    Constant(Value),
+    Imported(u32, Vec<u8>, bool),
+    Typed(u32),
+}
+
+impl Model for PartKind {
+    ghost Value = { pr.PartKind };
+    ghost Var = { pr.var_p };
+    ghost Declared = { pr.declared_p };
+    ghost Constant = { pr.constant_p };
+    ghost Imported = { pr.imported_p };
+    ghost Typed = { pr.typed_p };
+}
+
+/// A partition of a binding (`pr.Partition`): the store's versions it covers, and its kind there.
+#[derive(Drop)]
+pub struct Partition {
+    pub live: Range,
+    pub kind: PartKind,
+}
+
+/// A copy, proved equal to the original.
+impl Clone for Partition {
+    ghost is_clone = { λ original copy. copy ≡ original };
+
+    fn clone(&self) -> Partition {
+        Partition { live: Range { first: self.live.first, last: self.live.last }, kind: self.kind.clone() }
+    }
+}
+
+impl Model for Partition {
+    ghost Value = { pr.Partition };
+    ghost Partition = { λ live kind. record { live = live; kind = kind } };
+}
+
+/// A global (`pr.Global`, #2875): its name, a chain of partitions (the newest, then the older ones,
+/// newest first) and one value cell, which has no range. Every binding has one partition for now,
+/// covering every version (`global_of`); a read is `kind_of`.
 #[derive(Clone, Drop)]
 pub struct Global {
     pub name: Vec<u8>,
-    pub kind: BindingKind,
+    pub part: Partition,
+    pub older: Vec<Partition>,
+    pub cell: Option<Value>,
 }
 
 impl Model for Global {
     ghost Value = { pr.Global };
-    ghost Global = { λ name kind. record { name = name; kind = kind } };
+    ghost Global = { λ name part older cell. record { name = name; part = part; older = older; cell = cell } };
+}
+
+/// A binding kind as a partition's kind and the cell's value (`pr.split`).
+pub fn split(k: BindingKind) -> (PartKind, Option<Value>)
+    ensures { result ≡ pr.split k }
+{
+    match k {
+        BindingKind::Assigned(v) => (PartKind::Var, Some(v)),
+        BindingKind::Declared => (PartKind::Declared, None),
+        BindingKind::Constant(v) => (PartKind::Constant(v), None),
+        BindingKind::Imported(j, m, x) => (PartKind::Imported(j, m, x), None),
+        BindingKind::Typed(h, ov) => (PartKind::Typed(h), ov),
+    }
+}
+
+/// A partition's kind read with the cell (`pr.join`).
+pub fn join(q: PartKind, c: Option<Value>) -> BindingKind
+    ensures { result ≡ pr.join q c }
+{
+    match q {
+        PartKind::Var => match c {
+            Some(v) => BindingKind::Assigned(v),
+            None => BindingKind::Declared,
+        },
+        PartKind::Declared => BindingKind::Declared,
+        PartKind::Constant(v) => BindingKind::Constant(v),
+        PartKind::Imported(j, m, x) => BindingKind::Imported(j, m, x),
+        PartKind::Typed(h) => BindingKind::Typed(h, c),
+    }
+}
+
+/// The binding named `n` that is `k` at every version (`pr.global_of`): one partition.
+pub fn global_of(n: Vec<u8>, k: BindingKind) -> Global
+    ensures { result ≡ pr.global_of n k }
+{
+    let (q, c) = split(k);
+    Global { name: n, part: Partition { live: Range { first: 0, last: None }, kind: q }, older: Vec::new(), cell: c }
+}
+
+/// `g` made `k`, its name kept (`pr.rebind`).
+pub fn rebind(g: &mut Global, k: BindingKind)
+    ensures { g.new ≡ pr.rebind k g.old }
+{
+    let (q, c) = split(k);
+    g.part = Partition { live: Range { first: 0, last: None }, kind: q };
+    g.older = Vec::new();
+    g.cell = c;
+}
+
+/// What a read of `g` gives (`pr.kind_of`): its newest partition's kind, with the cell.
+pub fn kind_of(g: &Global) -> BindingKind
+    ensures { result ≡ pr.kind_of g.now }
+{
+    join(g.part.kind.clone(), g.cell.clone())
+}
+
+/// What a read of `g` at version `v` gives (`pr.kind_at`): the kind of the first partition of its chain
+/// that covers `v`, with the cell; `None` where none does. A plain search (ADR 0011).
+pub fn kind_at(v: u64, g: &Global) -> Option<BindingKind>
+    ensures { result ≡ pr.kind_at v g.now }
+{
+    if covers(&g.part.live, v) {
+        return Some(join(g.part.kind.clone(), g.cell.clone()));
+    }
+    for q in &g.older {
+        if covers(&q.live, v) {
+            return Some(join(q.kind.clone(), g.cell.clone()));
+        }
+    }
+    None
 }
 
 /// What the program has defined (#654, `pr.Defs`): the type store, the declarations (the builtins,
-/// then each function's own), the method table, and the world counter. Beside them, dispatch's leaf
+/// then each function's own) and the method table; the world they are defined in is the store's version
+/// (`Store::version`, #2873). Beside them, dispatch's leaf
 /// cache (#352), which the model leaves out: it holds for the store, the declarations, the open store and
 /// the table (`fresh`, #1236), so a call through it gets what the search gets. Code that changes any of
 /// the four empties it (`new_cache`), but for a type's lookup that interned nothing new, which leaves the store
@@ -105,7 +222,6 @@ pub struct Defs {
     pub store: Vec<Node>,
     pub decls: Vec<Decl>,
     pub table: Vec<Entry>,
-    pub world: u64,
     pub cache: Cache,
     /// The open store (#1236): the types with variables or binders, such as a declared type name's
     /// wrapper, `P{T} where T`.
@@ -115,11 +231,9 @@ pub struct Defs {
     /// The declared type names (#1236), and each one's wrapper, by its open store handle.
     pub names: Vec<TypeName>,
     pub wrappers: Vec<u32>,
-    /// Where Base's own definitions end (#2065): the world at which Base's source finished, so that an
-    /// entry of an earlier world is Base's; 0 while that source runs, when Base is open to it.
-    pub base_world: u64,
-    /// How many declarations are Core's and Base's (#2732): as many as there were when Base was last sealed.
-    pub base_decls: usize,
+    /// The mutable structs' `const` fields (#3211): each declaration lowering has marked
+    /// (`define::const_fields`), with a mark for each of its fields, 1 for a `const` one.
+    pub consts: Vec<(u32, Vec<u8>)>,
     ghost fresh: { CacheOk store decls g table cache },
 }
 
@@ -133,14 +247,12 @@ impl Clone for Defs {
             store: self.store.clone(),
             decls: self.decls.clone(),
             table: self.table.clone(),
-            world: self.world,
             cache: new_cache(),
             g: self.g.clone(),
             tvars: self.tvars.clone(),
             names: self.names.clone(),
             wrappers: self.wrappers.clone(),
-            base_world: self.base_world,
-            base_decls: self.base_decls,
+            consts: self.consts.clone(),
         }
     }
 }
@@ -148,8 +260,8 @@ impl Clone for Defs {
 impl Model for Defs {
     ghost Value = { pr.Defs };
     ghost Defs = {
-        λ store decls table world cache g tvars names wrappers base_world base_decls. record { store = store; decls = decls; table = table; world = world;
-          g = g; tvars = tvars; names = names; wrappers = wrappers; base_world = base_world; base_decls = base_decls }
+        λ store decls table cache g tvars names wrappers consts. record { store = store; decls = decls; table = table;
+          g = g; tvars = tvars; names = names; wrappers = wrappers; consts = consts }
     };
 }
 
@@ -229,13 +341,50 @@ impl Model for UserModule {
     ghost UserModule = { λ name parent full shown globals bare space. record { name = name; parent = parent; full = full; shown = shown; globals = globals; bare = bare; space = space } };
 }
 
-/// Main's globals, in the order they were first bound, the events so far, the definitions, the heap,
-/// Main's naming state, and the modules the program made (`pr.Process`).
+/// A sealed image of the store (`pr.Image`, #3426): Base's, the first. Julia's later ones (the system image,
+/// the standard libraries' and each package's) will be more.
+#[derive(Clone, Copy)]
+pub enum Image {
+    Base,
+}
+
+impl Model for Image {
+    ghost Value = { pr.Image };
+    ghost Base = { pr.base_image };
+}
+
+/// A seal (`pr.Seal`, #3426): the store's version at which an image closed, and how many declarations it
+/// had then. The image's method entries are live from no later than `version`.
 #[derive(Clone, Drop)]
-pub struct Process {
+pub struct Seal {
+    pub name: Image,
+    pub version: u64,
+    pub decls: usize,
+}
+
+impl Model for Seal {
+    ghost Value = { pr.Seal };
+    ghost Seal = { λ name version decls. record { name = name; version = version; decls = decls } };
+}
+
+/// The binding store (`pr.Store`, #2868; ADR 0010 case 0001's layer 2): what a run has defined, apart from
+/// where evaluation is and what it has done. `store.rt` reads and replaces its fields through a `Process`.
+#[derive(Clone, Drop)]
+pub struct Store {
+    /// Main's bindings, in the order they were first bound.
     pub globals: Vec<Global>,
-    pub trace: Vec<Event>,
+    /// Base's own bindings (#2065): what Base's source binds, which a program never writes but for a function
+    /// Base exports that its method makes Base's (#3247, `eval_ir::make_base_fn`).
+    pub base_globals: Vec<Global>,
+    /// The modules the program made (#2353), by their index less 3.
+    pub modules: Vec<UserModule>,
+    /// The type store, the declarations and the method table (#654).
     pub defs: Defs,
+    /// The store's version (#2873): world age, one more for each definition, by `store::append` alone.
+    pub version: u64,
+    /// The images sealed so far (#3426), in the order they were sealed: Base's first, but while Base's own
+    /// source runs, when there are none.
+    pub seals: Vec<Seal>,
     /// The program's method bodies (#656), which lowering adds each statement's to before it runs; none
     /// before the program defines anything.
     pub bodies: Option<Vec<Code>>,
@@ -243,22 +392,35 @@ pub struct Process {
     pub heap: Vec<Cell>,
     /// Main's naming state (#1578), kept across the program's statements.
     pub naming: Gen,
-    /// The modules the program made (#2353), by their index less 3.
-    pub modules: Vec<UserModule>,
-    /// The module the top-level statements run in (#2353): 0 for Main, or a user module's index inside its
-    /// `module … end`; 1 for Base while its own source runs (#2065).
-    pub current: u32,
-    /// Base's own bindings (#2065): what Base's source binds, which a program never writes but for a function
-    /// Base exports that its method makes Base's (#3247, `eval_ir::make_base_fn`).
-    pub base_globals: Vec<Global>,
     /// Main's names as `export` and `public` declared them (#2354); a user module's are its own.
     pub space: Space,
 }
 
+impl Model for Store {
+    ghost Value = { pr.Store };
+    ghost Store = { λ globals base_globals modules defs version seals bodies heap naming space. record { globals = globals; base_globals = base_globals; modules = modules; defs = defs; version = version; seals = seals; bodies = bodies; heap = heap; naming = naming; space = space } };
+}
+
+/// A process (`pr.Process`, #2872): its store, the events so far, and the module the top-level statements
+/// run in.
+#[derive(Clone, Drop)]
+pub struct Process {
+    /// What the run has defined (`Store`).
+    pub store: Store,
+    /// The events so far (case 0005: the run's outputs).
+    pub trace: Vec<Event>,
+    /// The module the top-level statements run in (#2353): 0 for Main, or a user module's index inside its
+    /// `module … end`; 1 for Base while its own source runs (#2065).
+    pub current: u32,
+}
+
 impl Model for Process {
     ghost Value = { pr.Process };
-    ghost Process = { λ globals trace defs bodies heap naming modules current base_globals space. record { globals = globals; trace = trace; defs = defs; bodies = bodies; heap = heap; naming = naming; modules = modules; current = current; base_globals = base_globals; space = space } };
+    ghost Process = { λ store trace current. record { store = store; trace = trace; current = current } };
 }
+
+/// The version of the store a process starts with (`pr.START_VERSION`, #2873): world 1, as Julia's first.
+pub const START_VERSION: u64 = 1;
 
 /// `Union{}`'s handle in the store a process starts from (`pr.BOTTOM_TYPE`, #2044): after
 /// `Core.IntrinsicFunction`'s.
@@ -427,6 +589,8 @@ fn push_memory_aliases(g: &mut Vec<GNode>)
     dense.push(GArg::GInt(1));
     g.push(GNode::App(builtins::TYPENAME_DENSEARRAY, dense));
     g.push(app1(builtins::TYPENAME_REF, 3));
+    g.push(app1(builtins::TYPENAME_VAL, 4));
+    g.push(GNode::All(b"x".to_vec(), 0, 1, 62));
 }
 
 /// Each builtin type name's supertype template, by its handle in `start_g` (`pr.HEAD_SUPERS`, #2355), as
@@ -448,6 +612,7 @@ pub fn head_supers() -> Vec<Option<u32>>
     out.push(Some(60));
     out.push(Some(61));
     out.push(None);
+    out.push(None);
     out
 }
 
@@ -461,43 +626,72 @@ pub fn start_defs() -> Defs
     let mut store = seeded();
     store.push(Node::Nominal(crate::builtins::INTRINSIC_DECL as u32));
     store.push(Node::Bottom);
-    let base_decls = decls.len();
     Defs {
         store,
         decls,
         table: Vec::new(),
-        world: 1,
         cache: new_cache(),
         g: start_g(),
         tvars: Vec::new(),
         names: Vec::new(),
         wrappers: Vec::new(),
-        base_world: 1,
-        base_decls,
+        consts: Vec::new(),
+    }
+}
+
+/// Base's seal (`pr.base_mark`, #3426): the first of the seals, if it is Base's; its version and declarations.
+pub fn base_mark(ss: &[Seal]) -> Option<(u64, usize)>
+    ensures { result ≡ pr.base_mark ss.now }
+{
+    match ss.first() {
+        Some(s) => match s.name {
+            Image::Base => Some((s.version, s.decls)),
+        },
+        None => None,
     }
 }
 
 /// Whether Base is closed to definitions (`pr.sealed`, #2065): at any time but while its source runs.
-pub fn sealed(d: &Defs) -> bool
-    ensures { result ≡ pr.sealed d.now }
+pub fn sealed(ss: &[Seal]) -> bool
+    ensures { result ≡ pr.sealed ss.now }
 {
-    d.base_world > 0
+    base_mark(ss).is_some()
 }
 
-/// Base opened to its own source (`pr.open_base`, #2065): what it defines goes in as Base's.
-pub fn open_base(d: &mut Defs)
-    ensures { d.new ≡ pr.open_base d.old }
+/// The seals a process starts with (`pr.start_seals`): Base's, at the version it starts with, its
+/// declarations `n`, the builtins'.
+pub fn start_seals(n: usize) -> Vec<Seal>
+    requires { n ≡ length (pr.Defs.decls pr.start_defs) }
+    ensures { result ≡ pr.start_seals }
 {
-    d.base_world = 0;
+    let mut ss: Vec<Seal> = Vec::new();
+    ss.push(Seal { name: Image::Base, version: START_VERSION, decls: n });
+    ss
 }
 
-/// Base closed again at the current world (`pr.seal_base`, #2065): what was defined so far is Base's, its
-/// declarations by their count (#2732).
-pub fn seal_base(d: &mut Defs)
-    ensures { d.new ≡ pr.seal_base d.old }
+/// Base opened to its own source (`pr.open_base`, #2065): what it defines goes in as Base's. Base is the
+/// first image, so it has no seals until it closes again.
+pub fn open_base(p: &mut Process)
+    ensures { p.new ≡ pr.open_base p.old }
 {
-    d.base_world = d.world;
-    d.base_decls = d.decls.len();
+    p.store.seals = Vec::new();
+}
+
+/// A seal pushed (`pr.push_seal`, #3426): image `i` closed at the store's version, its declarations by their
+/// count (#2732).
+pub fn push_seal(i: Image, p: &mut Process)
+    ensures { p.new ≡ pr.push_seal i p.old }
+{
+    let s = Seal { name: i, version: p.store.version, decls: p.store.defs.decls.len() };
+    p.store.seals.push(s);
+}
+
+/// Base closed again at the store's version (`pr.seal_base`, #2065, #2873, #3426): what was defined so far is
+/// Base's, its methods by their version and its declarations by their count.
+pub fn seal_base(p: &mut Process)
+    ensures { p.new ≡ pr.seal_base p.old }
+{
+    push_seal(Image::Base, p);
 }
 
 /// A declaration added after the others (`pr.add_decl`, #2898), the dispatch cache emptied.
@@ -510,10 +704,13 @@ pub fn add_decl(d: &mut Defs, dc: Decl)
 
 /// Whether declaration `k` is Core's or Base's (`pr.bases_decl`, #2732): a builtin's or one Base's source made,
 /// or any while that source runs.
-pub fn bases_decl(d: &Defs, k: usize) -> bool
-    ensures { result ≡ pr.bases_decl d.now k }
+pub fn bases_decl(ss: &[Seal], k: usize) -> bool
+    ensures { result ≡ pr.bases_decl ss.now k }
 {
-    !sealed(d) | (k < d.base_decls)
+    match base_mark(ss) {
+        Some((_, n)) => k < n,
+        None => true,
+    }
 }
 
 // ---- A program's own methods of a function (#2992)
@@ -612,7 +809,7 @@ fn sig_fn(store: &[Node], g: &[GNode], dl: u32, s: &TyRef) -> bool
 fn own_entry(bw: u64, store: &[Node], g: &[GNode], dl: u32, e: &Entry) -> bool
     ensures { result ≡ pr.own_entry bw store.now g.now dl e.now }
 {
-    (bw < e.min) & sig_fn(store, g, dl, &e.sig)
+    (bw < e.live.first) & sig_fn(store, g, dl, &e.sig)
 }
 
 /// Whether any of the entries is (`pr.own_in`).
@@ -630,10 +827,13 @@ fn own_in(bw: u64, store: &[Node], g: &[GNode], dl: u32, table: &[Entry]) -> boo
 }
 
 /// Whether the program has defined a method of the function of declaration `dl` (`pr.own_method`, #2992).
-pub fn own_method(d: &Defs, dl: u32) -> bool
-    ensures { result ≡ pr.own_method d.now dl }
+pub fn own_method(ss: &[Seal], d: &Defs, dl: u32) -> bool
+    ensures { result ≡ pr.own_method ss.now d.now dl }
 {
-    sealed(d) & own_in(d.base_world, &d.store, &d.g, dl, &d.table)
+    match base_mark(ss) {
+        Some((v, _)) => own_in(v, &d.store, &d.g, dl, &d.table),
+        None => false,
+    }
 }
 
 /// Main's first globals (`pr.module_globals`, #2352): `Core`, `Base` and `Main`, constants.
@@ -641,9 +841,9 @@ pub fn module_globals() -> Vec<Global>
     ensures { result ≡ pr.module_globals }
 {
     let mut gs: Vec<Global> = Vec::new();
-    gs.push(Global { name: b"Core".to_vec(), kind: BindingKind::Constant(base::values::core_module()) });
-    gs.push(Global { name: b"Base".to_vec(), kind: BindingKind::Constant(base::values::base_module()) });
-    gs.push(Global { name: b"Main".to_vec(), kind: BindingKind::Constant(base::values::main_module()) });
+    gs.push(global_of(b"Core".to_vec(), BindingKind::Constant(base::values::core_module())));
+    gs.push(global_of(b"Base".to_vec(), BindingKind::Constant(base::values::base_module())));
+    gs.push(global_of(b"Main".to_vec(), BindingKind::Constant(base::values::main_module())));
     gs
 }
 
@@ -652,7 +852,13 @@ pub fn module_globals() -> Vec<Global>
 pub fn start() -> Process
     ensures { result ≡ pr.start }
 {
-    Process { globals: module_globals(), trace: Vec::new(), defs: start_defs(), bodies: None, heap: Vec::new(), naming: gen0(), modules: Vec::new(), current: 0, base_globals: Vec::new(), space: space0() }
+    let defs = start_defs();
+    let seals = start_seals(defs.decls.len());
+    Process {
+        store: Store { globals: module_globals(), base_globals: Vec::new(), modules: Vec::new(), defs, version: START_VERSION, seals, bodies: None, heap: Vec::new(), naming: gen0(), space: space0() },
+        trace: Vec::new(),
+        current: 0,
+    }
 }
 
 /// A global's binding (`pr.find`).
@@ -661,7 +867,20 @@ pub fn find(globals: &[Global], n: &[u8]) -> Option<BindingKind>
 {
     for g in globals {
         if same(&g.name, n) {
-            return Some(g.kind.clone());
+            return Some(kind_of(g));
+        }
+    }
+    None
+}
+
+/// A global's binding read at version `v` (`pr.find_at`, #2877): the first binding named `n`, read through
+/// the partition that covers `v`; `None` where there is none, or no partition covers `v`.
+pub fn find_at(v: u64, globals: &[Global], n: &[u8]) -> Option<BindingKind>
+    ensures { result ≡ pr.find_at v n.now globals.now }
+{
+    for g in globals {
+        if same(&g.name, n) {
+            return kind_at(v, g);
         }
     }
     None
@@ -793,12 +1012,12 @@ pub fn assign(globals: &mut Vec<Global>, n: &[u8], v: Value)
     let mut k: usize = 0;
     while k < globals.len() {
         if same(&globals[k].name, n) {
-            globals[k].kind = BindingKind::Assigned(v);
+            rebind(&mut globals[k], BindingKind::Assigned(v));
             return;
         }
         k += 1;
     }
-    globals.push(Global { name: copy(n), kind: BindingKind::Assigned(v) });
+    globals.push(global_of(copy(n), BindingKind::Assigned(v)));
 }
 
 /// `n` bound as a constant to `v`, a function or any value (`pr.define_const`, #654, #1867).
@@ -808,12 +1027,12 @@ pub fn define_const(globals: &mut Vec<Global>, n: &[u8], v: Value)
     let mut k: usize = 0;
     while k < globals.len() {
         if same(&globals[k].name, n) {
-            globals[k].kind = BindingKind::Constant(v);
+            rebind(&mut globals[k], BindingKind::Constant(v));
             return;
         }
         k += 1;
     }
-    globals.push(Global { name: copy(n), kind: BindingKind::Constant(v) });
+    globals.push(global_of(copy(n), BindingKind::Constant(v)));
 }
 
 /// `n`'s binding made `k` (`pr.set_kind`, #2351), in its place if it was bound.
@@ -823,12 +1042,12 @@ pub fn set_kind(globals: &mut Vec<Global>, n: &[u8], k: BindingKind)
     let mut i: usize = 0;
     while i < globals.len() {
         if same(&globals[i].name, n) {
-            globals[i].kind = k;
+            rebind(&mut globals[i], k);
             return;
         }
         i += 1;
     }
-    globals.push(Global { name: copy(n), kind: k });
+    globals.push(global_of(copy(n), k));
 }
 
 /// What `Core.declare_global(Main, :n, s)` makes of `n`'s binding, if it changes it (`pr.declared_kind`,
@@ -914,37 +1133,6 @@ pub fn emit(p: &mut Process, e: Event)
     p.trace.push(e);
 }
 
-/// Where a run's events go as they happen (#921): the environment binding's operation for effects, which
-/// #367 put outside the interpreter. A run hands each step's events to it before its next step, so
-/// through a binding that writes them out they reach the outside at once, in order, on either evaluator.
-/// What it keeps of them (`heard`) is its own: hearing is `pr.hear_all` of its `hear_one`. The
-/// collecting binding, a `Vec<Event>`, keeps the list, so it ends with the trace; one that writes the
-/// events out may keep nothing.
-pub trait Observer {
-    ghost Heard: { Type 0 };
-
-    ghost heard: { Self → Heard };
-
-    ghost hear_one: { Heard → Event → Heard };
-
-    fn hear(&mut self, events: Vec<Event>)
-        ensures { heard self.new ≡ pr.hear_all hear_one (heard self.old) events };
-}
-
-/// The collecting binding: the events, kept in order (`pr.hear_all-append`).
-impl Observer for Vec<Event> {
-    ghost Heard = { List Event };
-
-    ghost heard = { λ it. it };
-
-    ghost hear_one = { λ es e. es ++ (e ∷ []) };
-
-    fn hear(&mut self, events: Vec<Event>) {
-        let mut events = events;
-        self.append(&mut events);
-    }
-}
-
 /// What a builtin printed, as a write to stdout; nothing printed is no event (`pr.printed`).
 pub fn printed(p: &mut Process, bytes: Vec<u8>)
     ensures { p.new ≡ pr.printed bytes p.old }
@@ -1003,9 +1191,9 @@ pub fn new_module(p: &mut Process, n: &[u8], par: u32, bare: bool) -> Option<u32
     ensures { result ≡ (pr.new_module n.now par bare p.old).0 }
     ensures process { p.new ≡ (pr.new_module n.now par bare p.old).1 }
 {
-    match parent_names(par, &p.modules) {
+    match parent_names(par, &p.store.modules) {
         Some((full, shown)) => {
-            let len = p.modules.len();
+            let len = p.store.modules.len();
             if len + 3 < 4294967295 {
                 let k = (len + 3) as u32;
                 let mut f = full;
@@ -1014,8 +1202,8 @@ pub fn new_module(p: &mut Process, n: &[u8], par: u32, bare: bool) -> Option<u32
                 sh.push(46);
                 print::append(&mut sh, n);
                 let mut gs: Vec<Global> = Vec::new();
-                gs.push(Global { name: copy(n), kind: BindingKind::Constant(Value::Module(k, Box::new(copy(&sh)))) });
-                p.modules.push(UserModule { name: copy(n), parent: par, full: f, shown: sh, globals: gs, bare, space: space0() });
+                gs.push(global_of(copy(n), BindingKind::Constant(Value::Module(k, Box::new(copy(&sh))))));
+                p.store.modules.push(UserModule { name: copy(n), parent: par, full: f, shown: sh, globals: gs, bare, space: space0() });
                 Some(k)
             } else {
                 None
@@ -1031,15 +1219,15 @@ pub fn module_assign(p: &mut Process, k: u32, n: &[u8], v: Value)
     ensures { p.new ≡ pr.module_assign k n.now v p.old }
 {
     if k == 0 {
-        assign(&mut p.globals, n, v);
+        assign(&mut p.store.globals, n, v);
         return;
     }
     if k < 3 {
         return;
     }
     let j = (k - 3) as usize;
-    if j < p.modules.len() {
-        assign(&mut p.modules[j].globals, n, v);
+    if j < p.store.modules.len() {
+        assign(&mut p.store.modules[j].globals, n, v);
     }
 }
 
@@ -1049,15 +1237,15 @@ pub fn module_declare(p: &mut Process, k: u32, n: &[u8], s: bool)
     ensures { p.new ≡ pr.module_declare k n.now s p.old }
 {
     if k == 0 {
-        declare(&mut p.globals, n, s);
+        declare(&mut p.store.globals, n, s);
         return;
     }
     if k < 3 {
         return;
     }
     let j = (k - 3) as usize;
-    if j < p.modules.len() {
-        declare(&mut p.modules[j].globals, n, s);
+    if j < p.store.modules.len() {
+        declare(&mut p.store.modules[j].globals, n, s);
     }
 }
 
@@ -1067,15 +1255,15 @@ pub fn module_find(p: &Process, k: u32, n: &[u8]) -> Option<BindingKind>
     ensures { result ≡ pr.find n.now (pr.module_bindings k p.now) }
 {
     if k == 1 {
-        return find(&p.base_globals, n);
+        return find(&p.store.base_globals, n);
     }
     if k >= 3 {
         let j = (k - 3) as usize;
-        if j < p.modules.len() {
-            return find(&p.modules[j].globals, n);
+        if j < p.store.modules.len() {
+            return find(&p.store.modules[j].globals, n);
         }
     }
-    find(&p.globals, n)
+    find(&p.store.globals, n)
 }
 
 /// The current module's binding of `n` (`pr.cur_find`, #2353).
@@ -1091,15 +1279,15 @@ pub fn cur_count(p: &Process) -> usize
 {
     let k = p.current;
     if k == 1 {
-        return p.base_globals.len();
+        return p.store.base_globals.len();
     }
     if k >= 3 {
         let j = (k - 3) as usize;
-        if j < p.modules.len() {
-            return p.modules[j].globals.len();
+        if j < p.store.modules.len() {
+            return p.store.modules[j].globals.len();
         }
     }
-    p.globals.len()
+    p.store.globals.len()
 }
 
 /// Module `k`'s `n` bound as a constant to `v` (`pr.module_define_const`, #2353): Base's own for 1
@@ -1108,17 +1296,17 @@ pub fn module_define_const(p: &mut Process, k: u32, n: &[u8], v: Value)
     ensures { p.new ≡ pr.module_define_const k n.now v p.old }
 {
     if k == 1 {
-        define_const(&mut p.base_globals, n, v);
+        define_const(&mut p.store.base_globals, n, v);
         return;
     }
     if k >= 3 {
         let j = (k - 3) as usize;
-        if j < p.modules.len() {
-            define_const(&mut p.modules[j].globals, n, v);
+        if j < p.store.modules.len() {
+            define_const(&mut p.store.modules[j].globals, n, v);
             return;
         }
     }
-    define_const(&mut p.globals, n, v);
+    define_const(&mut p.store.globals, n, v);
 }
 
 /// `n` bound as a constant to `v` in the current module (`pr.cur_define_const`, #2353).
@@ -1135,17 +1323,17 @@ pub fn module_set_kind(p: &mut Process, i: u32, n: &[u8], k: BindingKind)
     ensures { p.new ≡ pr.module_set_kind i n.now k p.old }
 {
     if i == 1 {
-        set_kind(&mut p.base_globals, n, k);
+        set_kind(&mut p.store.base_globals, n, k);
         return;
     }
     if i >= 3 {
         let j = (i - 3) as usize;
-        if j < p.modules.len() {
-            set_kind(&mut p.modules[j].globals, n, k);
+        if j < p.store.modules.len() {
+            set_kind(&mut p.store.modules[j].globals, n, k);
             return;
         }
     }
-    set_kind(&mut p.globals, n, k);
+    set_kind(&mut p.store.globals, n, k);
 }
 
 /// The current module's binding of `n` made `k` (`pr.cur_set_kind`, #2354).
@@ -1165,8 +1353,8 @@ pub fn module_shown(p: &Process, k: u32) -> Vec<u8>
     }
     if k >= 3 {
         let j = (k - 3) as usize;
-        if j < p.modules.len() {
-            return copy(&p.modules[j].shown);
+        if j < p.store.modules.len() {
+            return copy(&p.store.modules[j].shown);
         }
     }
     b"Main".to_vec()
@@ -1185,8 +1373,8 @@ pub fn cur_qual(p: &Process) -> Vec<u8>
     }
     if c >= 3 {
         let j = (c - 3) as usize;
-        if j < p.modules.len() {
-            out.extend_from_slice(&p.modules[j].shown);
+        if j < p.store.modules.len() {
+            out.extend_from_slice(&p.store.modules[j].shown);
             out.push(46);
         }
     }
@@ -1278,12 +1466,12 @@ pub fn declare_public(p: &mut Process, x: bool, ns: &[Vec<u8>]) -> Option<Except
     let c = p.current;
     if c >= 3 {
         let j = (c - 3) as usize;
-        if j < p.modules.len() {
-            let nm = copy(&p.modules[j].name);
-            return declare_all(&nm, ns, x, &mut p.modules[j].space.publics);
+        if j < p.store.modules.len() {
+            let nm = copy(&p.store.modules[j].name);
+            return declare_all(&nm, ns, x, &mut p.store.modules[j].space.publics);
         }
     }
-    declare_all(b"Main", ns, x, &mut p.space.publics)
+    declare_all(b"Main", ns, x, &mut p.store.space.publics)
 }
 
 /// Whether `k` is among `xs` (`pr.has_index`).
@@ -1311,16 +1499,16 @@ pub fn add_using(k: u32, p: &mut Process)
     if k == 1 {
         if c >= 3 {
             let j = (c - 3) as usize;
-            if j < p.modules.len() {
-                p.modules[j].bare = false;
+            if j < p.store.modules.len() {
+                p.store.modules[j].bare = false;
             }
         }
         return;
     }
     let i = (k - 3) as usize;
-    if i < p.modules.len() {
-        if !has_index(c, &p.modules[i].space.users) {
-            p.modules[i].space.users.push(c);
+    if i < p.store.modules.len() {
+        if !has_index(c, &p.store.modules[i].space.users) {
+            p.store.modules[i].space.users.push(c);
         }
     }
 }
@@ -1334,14 +1522,14 @@ pub fn new_root(p: &mut Process, n: &[u8]) -> Option<u32>
     ensures { result ≡ (pr.new_root n.now p.old).0 }
     ensures process { p.new ≡ (pr.new_root n.now p.old).1 }
 {
-    let len = p.modules.len();
+    let len = p.store.modules.len();
     if len + 3 < 4294967295 {
         let k = (len + 3) as u32;
         let mut f: Vec<Vec<u8>> = Vec::new();
         f.push(copy(n));
         let mut gs: Vec<Global> = Vec::new();
-        gs.push(Global { name: copy(n), kind: BindingKind::Constant(Value::Module(k, Box::new(copy(n)))) });
-        p.modules.push(UserModule { name: copy(n), parent: k, full: f, shown: copy(n), globals: gs, bare: false, space: space0() });
+        gs.push(global_of(copy(n), BindingKind::Constant(Value::Module(k, Box::new(copy(n))))));
+        p.store.modules.push(UserModule { name: copy(n), parent: k, full: f, shown: copy(n), globals: gs, bare: false, space: space0() });
         Some(k)
     } else {
         None
@@ -1377,7 +1565,7 @@ fn root_from(j: u64, n: &[u8], ms: &[UserModule]) -> Option<u64>
 pub fn package_module(p: &Process, name: &[u8]) -> Option<u64>
     ensures { result ≡ pr.package_module p.now name.now }
 {
-    root_from(0, name, &p.modules)
+    root_from(0, name, &p.store.modules)
 }
 
 /// Whether the current module is a `baremodule`, which sees Core's exports and not Base's (`pr.cur_bare`).
@@ -1387,8 +1575,8 @@ pub fn cur_bare(p: &Process) -> bool
     let c = p.current;
     if c >= 3 {
         let j = (c - 3) as usize;
-        if j < p.modules.len() {
-            return p.modules[j].bare;
+        if j < p.store.modules.len() {
+            return p.store.modules[j].bare;
         }
     }
     false
@@ -1404,8 +1592,8 @@ pub fn cur_const_error(n: &[u8], k: &Option<BindingKind>, p: &Process) -> Except
     }
     if c >= 3 {
         let j = (c - 3) as usize;
-        if j < p.modules.len() {
-            return const_error_in(&p.modules[j].shown, n, k);
+        if j < p.store.modules.len() {
+            return const_error_in(&p.store.modules[j].shown, n, k);
         }
     }
     const_error(n, k)
@@ -1471,8 +1659,8 @@ pub fn leave_module(p: &mut Process)
     let mut par: u32 = 0;
     if k >= 3 {
         let j = (k - 3) as usize;
-        if j < p.modules.len() {
-            let up = p.modules[j].parent;
+        if j < p.store.modules.len() {
+            let up = p.store.modules[j].parent;
             par = if up == k { TOPLEVEL } else { up };
         }
     }

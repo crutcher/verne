@@ -17,10 +17,10 @@ needs `lower`, which depends on `xir`, so as a test dependency of
   [`lower_testing`](../../lower/testing/README.md)'s `program`, seed 1, each of which must lower to
   some code.
 
-- **Eval's `XCode` roots** (#1692, `RunsAlike`, `GeneratedRunsAlike`): the same codes, from the run
-  corpus and from 500 generated programs, each run after a round trip by `eval_ir_by` and directly by
-  `eval_ir_x_by`, on both evaluators (`Root::Recursion`, `Root::Machine`): the same ending and the same
-  output. `eval/lemmas/AgreeX.antt` covers the compatibility names and `Embed.antt` the round trip.
+- **Runs alike after a round trip** (#1692, `RunsAlike`, `GeneratedRunsAlike`): the same codes, from
+  the run corpus and from 500 generated programs, each run by `eval_ir_by` directly and after a round
+  trip through `erase`, on both evaluators (`Root::Recursion`, `Root::Machine`): the same ending and
+  the same output. `Embed.antt` proves the round trip.
 
 ## Running it
 
