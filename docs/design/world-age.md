@@ -178,7 +178,9 @@ outside top-level code. A call to `eval`, `Core.eval` or `include_string` gets n
 - **A function binding made by `eval` and read from an older world** succeeds with a `WARNING:
   Detected access to binding … in a world prior to its definition world.` (a backdated const).
   Upstream says this will become an error.
-- **The const-redefinition block** prints `1 2 2 3`. Its statements are:
+- **The const-redefinition block** prints `1 2 2 3` inside one top-level statement (a `begin` block;
+  at the top level, where each statement starts in the newest world, it prints `1 2 3 3`). Verne holds it
+  to rc2 in `tests/conformance/run/const_redefinition_world.jl` (#2877). Its statements are:
   - `const c5 = 1`, then print;
   - `const c5 = 2`, then print;
   - `Core.declare_const(Main, :c5, 3)`, then print;
@@ -219,7 +221,10 @@ partitions need the ranges, and the messages print world numbers.
     evaluator's `State.at` and lowering's `reval`'s `RState.at` are the same handle.
 - **`latestworld`** sets `cw := W`, in top-level code only. That is its whole effect, and M5's
   lowered code, which defines nothing, needn't emit it. M7's lowering emits it where
-  JuliaLowering does.
+  JuliaLowering does, and for `Core.@latestworld` (#2877; in a function, 1.14's "only allowed at top
+  level" error). `Core.declare_const(M, :x, v)` binds a constant as `const` does but emits no
+  `latestworld`: the machine runs it as a declaration (`EvalIr.declare_const_call`), and the tree
+  evaluators refuse it (R4124).
 - **A top-level statement** starts with `cw := W`. A call keeps its caller's `cw`. A top-level `try`
   saves `cw`, and an exception it catches restores it.
 - **`invokelatest`** runs at `W`, and **`invoke_in_world(w)`** at `min(w, W)`. Both restore `cw`
