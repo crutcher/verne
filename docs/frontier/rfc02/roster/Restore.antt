@@ -1,0 +1,268 @@
+-- If a guard with a list selects an event, append any sequence of
+-- candidates. For each one, give either its membership on the mandatory
+-- list or both its membership on the ordinary list and a successful fit.
+-- The event and its static arguments stay the same. The database,
+-- numbering and recorded doubt stay fixed. This does not say that the
+-- exporter found every rival or that one can change the search order.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb, leb, eqb-eq-true_iff
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌, false≢true, and-eq-true_iff
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from julia.State use Defs, Event, Method, Text, Ty, Val, adds
+from julia.Lists use join, nth, each, len, upto
+from julia.Rows use Choice, runs, unsettled, Verdict, holds, fails, unsure, in_table
+from julia.Specific use decide
+from julia.Choice use Ask, Candidate, beats, beats_others, winner, picked, selection, lookup, ours, ask, PATIENCE
+from julia.Choice use candidates, removed, another, among, fit, Fit, fits, misses, doubtful
+from julia.Rivals use Index, query, safe, loses, beaten, cleared, omitted, evidence, gate, checked
+
+abbrev pub won : Choice → Bool
+won (runs i vs) = true
+won _ = false
+
+-- No transitivity assumption. An earlier failure or doubt remains one.
+fuse : (b : Bool) (x y z : Verdict) →
+  cond b (decide y z fails) (decide x (decide y z fails) fails) ≡
+  decide (cond b y (decide x y fails)) z fails
+fuse true x y z = refl
+fuse false holds y z = refl
+fuse false fails y z = refl
+fuse false (unsure why) y z = refl
+
+mod _ (D : Defs) where
+  abbrev judge : Ask
+  judge = ask PATIENCE D
+
+  across : (c : Candidate) (xs ys : List Candidate) →
+    beats_others judge D c (join xs ys) ≡ decide (beats_others judge D c xs) (beats_others judge D c ys) fails
+  across c [] ys = refl
+  across c (x ∷ xs) ys = rw (across c xs ys)
+    (fuse (eqb c.place x.place) (beats judge D c.sig x.sig) (beats_others judge D c xs) (beats_others judge D c ys))
+
+  -- Link the signature the guard looked up to the one the search compared.
+  abbrev Located : Candidate → Type 0
+  Located c = (m : Method) × (nth D.events c.place ≡ some (adds m)) × (m.sig ≡ c.sig)
+
+  abbrev Aligned : List Candidate → Type 0
+  Aligned [] = Unit
+  Aligned (c ∷ cs) = Located c × Aligned cs
+
+  one : (c : Candidate) (s : Ty) → Located c →
+    loses D (runs c.place c.statics) s ≡ true → beats judge D c.sig s ≡ holds
+  one c s (m, hit, same) passed = check (beats judge D c.sig s) (rw (hit, same) at passed)
+    where
+      check : (v : Verdict) → (elim v [ holds ↦ true | _ ↦ false ]) ≡ true → v ≡ holds
+      check holds h = refl
+      check fails h = absurd (false≢true h)
+      check (unsure why) h = absurd (false≢true h)
+
+  all : (c : Candidate) (ys : List Candidate) → Located c →
+    beaten D (runs c.place c.statics) (each Candidate.sig ys) ≡ true → beats_others judge D c ys ≡ holds
+  all c [] ok passed = refl
+  all c (y ∷ ys) ok passed =
+    let t = runs c.place c.statics in
+    let h = (and-eq-true_iff (loses D t y.sig) (beaten D t (each Candidate.sig ys))).0 passed in
+    rw (one c y.sig ok h.0, all c ys ok h.1) (both (eqb c.place y.place))
+    where
+      both : (b : Bool) → cond b holds holds ≡ holds
+      both true = refl
+      both false = refl
+
+  abbrev Stable : List Candidate → Choice → Choice → Type 0
+  Stable ys old new = won old ≡ true → beaten D old (each Candidate.sig ys) ≡ true → new ≡ old
+
+  abbrev try_one : Candidate → Verdict → Choice → Choice
+  try_one c v rest = elim v [
+      holds ↦ runs c.place c.statics
+    | fails ↦ rest
+    | unsure why ↦ unsettled why ]
+
+  advance : (ys : List Candidate) (c : Candidate) (v : Verdict) (old new : Choice) →
+    Located c → Stable ys old new →
+    Stable ys (try_one c v old) (try_one c (decide v (beats_others judge D c ys) fails) new)
+  advance ys c holds old new ok ih hit passed = rw (all c ys ok passed) refl
+  advance ys c fails old new ok ih hit passed = ih hit passed
+  advance ys c (unsure why) old new ok ih hit passed = refl
+
+  search : (xs cs ys : List Candidate) → Aligned cs →
+    Stable ys (winner judge D xs cs) (winner judge D (join xs ys) (join cs ys))
+  search xs [] ys ok = λ hit passed. absurd (false≢true hit)
+  search xs (c ∷ cs) ys ok = rw (across c xs ys)
+    (advance ys c (beats_others judge D c xs) (winner judge D xs cs)
+      (winner judge D (join xs ys) (join cs ys)) ok.0 (search xs cs ys ok.1))
+
+  -- The singleton fast path agrees with the general search.
+  nonempty : (c : Candidate) (cs : List Candidate) →
+    picked judge D (c ∷ cs) none ≡ winner judge D (c ∷ cs) (c ∷ cs)
+  nonempty c [] = rw ((eqb-eq-true_iff c.place c.place).1 refl) refl
+  nonempty c (x ∷ xs) = refl
+
+  restore : (xs ys : List Candidate) (doubt : Option Text) → Aligned xs →
+    Stable ys (selection D (xs, doubt)) (selection D (join xs ys, doubt))
+  restore xs ys (some reason) ok = λ hit passed. absurd (false≢true hit)
+  restore [] ys none ok = λ hit passed. absurd (false≢true hit)
+  restore (c ∷ cs) ys none ok =
+    rw (nonempty c cs, nonempty c (join cs ys)) (search (c ∷ cs) (c ∷ cs) ys ok)
+
+  -- Track the offset in the actual event log. Truncating at the world
+  -- discards a suffix, while removals can only suppress an entry.
+  abbrev offset : ℕ → ℕ → ℕ
+  offset i zero = i
+  offset i (suc n) = offset (suc i) n
+
+  shift : (i n : ℕ) → offset (suc i) n ≡ suc (offset i n)
+  shift i zero = refl
+  shift i (suc n) = shift (suc i) n
+
+  start : (n : ℕ) → offset zero n ≡ n
+  start zero = refl
+  start (suc n) = rw (shift zero n, start n) refl
+
+  abbrev Suffix : ℕ → List Event → Type 0
+  Suffix i es = (n : ℕ) → nth D.events (offset i n) ≡ nth es n
+
+  add : (i : ℕ) (m : Method) (xs : List Candidate) (doubt : Option Text) (skip : Bool) (test : Fit) →
+    nth D.events i ≡ some (adds m) → Aligned xs →
+    Aligned (cond {A = List Candidate × Option Text} skip (xs, doubt) (elim test [
+        fits vs _ _ ↦ (record { place = i; sig = m.sig; statics = vs } ∷ xs, doubt)
+      | misses ↦ (xs, doubt)
+      | doubtful why ↦ (xs, some why) ])).0
+  add i m xs doubt true test at_i ok = ok
+  add i m xs doubt false (fits vs e other) at_i ok = ((m, at_i, refl), ok)
+  add i m xs doubt false misses at_i ok = ok
+  add i m xs doubt false (doubtful why) at_i ok = ok
+
+  scan : (q : Ty) (gone : List ℕ) (w i : ℕ) (es : List Event) → Suffix i es →
+    Aligned (candidates judge D q gone (upto w es) i).0
+  scan q gone zero i es loc = tt
+  scan q gone (suc w) i [] loc = tt
+  scan q gone (suc w) i (adds m ∷ es) loc =
+    let r = candidates judge D q gone (upto w es) (suc i) in
+    add i m r.0 r.1 (another D q m.sig || among i gone || not (in_table none m.table))
+      (fit judge D [] q m.sig) (loc zero) (scan q gone w (suc i) es (λ n. loc (suc n)))
+  scan q gone (suc w) i (_ ∷ es) loc = scan q gone w (suc i) es (λ n. loc (suc n))
+
+  aligned : (w : ℕ) (q : Ty) → Aligned (lookup D w q).0
+  aligned w q = scan q (removed (upto w D.events)) w zero D.events (λ n. rw (start n) refl)
+
+-- A mandatory list can include conservative additions. Any selection
+-- and order of those signatures is sufficient for the appended matches.
+abbrev pub Covered : List Ty → List Candidate → Type 0
+Covered ms [] = Unit
+Covered ms (c ∷ cs) = ((xs : List Ty) × (ys : List Ty) × (ms ≡ join xs (c.sig ∷ ys))) × Covered ms cs
+
+member : (D : Defs) (c : Choice) (s : Ty) (xs ys : List Ty) →
+  beaten D c (join xs (s ∷ ys)) ≡ true → loses D c s ≡ true
+member D c s [] ys ok = ((and-eq-true_iff (loses D c s) (beaten D c ys)).0 ok).0
+member D c s (x ∷ xs) ys ok = member D c s xs ys
+  ((and-eq-true_iff (loses D c x) (beaten D c (join xs (s ∷ ys)))).0 ok).1
+
+opened : (ts : List Ty) (c : Choice) (b : Bool) →
+  won (gate ts c b) ≡ true → (b ≡ true) × (gate ts c b ≡ c)
+opened ts (unsettled why) b hit = absurd (false≢true hit)
+opened ts c true hit = (refl, refl)
+opened ts c false hit = absurd (false≢true hit)
+
+mod _ (I : Defs) (qs : List Ty) (t : Index) (D : Defs) (w : ℕ) (ts : List Ty) where
+  abbrev raw : Choice
+  raw = ours.choose D w ts
+
+  abbrev pub guarded : Choice
+  guarded = (checked I qs t).choose D w ts
+
+  mandatory : (ss ms : List Ty) → omitted I D t ts ≡ some (ss, ms) →
+    evidence I qs t D w ts raw ≡ true → beaten D raw ms ≡ true
+  mandatory ss ms path ok =
+    let b = cleared D (query ts) raw ss in
+    let e = beaten D raw ms in
+    let r = leb (len I.events) w && leb w (len D.events) in
+    ((and-eq-true_iff b e).0 ((and-eq-true_iff r (b && e)).0 (rw path at ok)).1).1
+
+  abbrev pub restored : List Candidate → Choice
+  restored ys = let cs = lookup D w (query ts) in selection D (join cs.0 ys, cs.1)
+
+-- Ordinary residuals are weaker. A miss is sufficient to clear one,
+-- so require a successful fit when restoring that kind of candidate.
+abbrev did_fit : Fit → Bool
+did_fit (fits vs e others) = true
+did_fit _ = false
+
+abbrev pub FitsAll : Defs → Ty → List Candidate → Type 0
+FitsAll D q [] = Unit
+FitsAll D q (y ∷ ys) = (did_fit (fit (ask PATIENCE D) D [] q y.sig) ≡ true) × FitsAll D q ys
+
+mod _ (D : Defs) (q : Ty) (c : Choice) where
+  residual : (s : Ty) (xs ys : List Ty) →
+    cleared D q c (join xs (s ∷ ys)) ≡ true → safe D q c s ≡ true
+  residual s [] ys ok = ((and-eq-true_iff (safe D q c s) (cleared D q c ys)).0 ok).0
+  residual s (x ∷ xs) ys ok = residual s xs ys
+    ((and-eq-true_iff (safe D q c x) (cleared D q c (join xs (s ∷ ys)))).0 ok).1
+
+  loss : (s : Ty) (f : Fit) → did_fit f ≡ true →
+    (elim f [ misses ↦ true | fits vs e _ ↦ loses D c s | _ ↦ false ]) ≡ true → loses D c s ≡ true
+  loss s (fits vs e others) fits_it ok = ok
+  loss s misses fits_it ok = absurd (false≢true fits_it)
+  loss s (doubtful why) fits_it ok = absurd (false≢true fits_it)
+
+mod _ (I : Defs) (qs : List Ty) (t : Index) (D : Defs) (w : ℕ) (ts : List Ty) where
+  ordinary : (ss ms : List Ty) → omitted I D t ts ≡ some (ss, ms) →
+    evidence I qs t D w ts (ours.choose D w ts) ≡ true → cleared D (query ts) (ours.choose D w ts) ss ≡ true
+  ordinary ss ms path ok =
+    let b = cleared D (query ts) (ours.choose D w ts) ss in
+    let e = beaten D (ours.choose D w ts) ms in
+    let r = leb (len I.events) w && leb w (len D.events) in
+    ((and-eq-true_iff b e).0 ((and-eq-true_iff r (b && e)).0 (rw path at ok)).1).0
+
+-- One witness per candidate. They need not all use the same list.
+abbrev pub Accounted : Defs → Ty → List Ty → List Ty → List Candidate → Type 0
+Accounted D q ss ms [] = Unit
+Accounted D q ss ms (y ∷ ys) =
+  (Covered ms (y ∷ []) ⊎ (Covered ss (y ∷ []) × FitsAll D q (y ∷ []))) × Accounted D q ss ms ys
+
+mod _ (D : Defs) (q : Ty) (c : Choice) (ss ms : List Ty) where
+  combined : (ys : List Candidate) → Accounted D q ss ms ys →
+    cleared D q c ss ≡ true → beaten D c ms ≡ true → beaten D c (each Candidate.sig ys) ≡ true
+  combined [] ok clear beat = refl
+  combined (y ∷ ys) (inl ((a, b, eq), _), tail) clear beat =
+    rw (member D c y.sig a b (rw eq at beat)) (combined ys tail clear beat)
+  combined (y ∷ ys) (inr (((a, b, eq), _), fit_y), tail) clear beat =
+    rw (loss D q c y.sig (fit (ask PATIENCE D) D [] q y.sig) fit_y.0
+      (residual D q c y.sig a b (rw eq at clear))) (combined ys tail clear beat)
+
+mod _ (I : Defs) (qs : List Ty) (t : Index) (D : Defs) (w : ℕ) (ts : List Ty) where
+  pub preserves : (ss ms : List Ty) (ys : List Candidate) (i : ℕ) (vs : List Val) →
+    omitted I D t ts ≡ some (ss, ms) → Accounted D (query ts) ss ms ys →
+    guarded I qs t D w ts ≡ runs i vs → restored I qs t D w ts ys ≡ runs i vs
+  preserves ss ms ys i vs path cov result =
+    let cs = lookup D w (query ts) in
+    let choice = ours.choose D w ts in
+    let ok = opened ts choice (evidence I qs t D w ts choice) (rw result refl) in
+    let ran = sym ok.1 ∙ result in
+    restore D cs.0 ys cs.1 (aligned D w (query ts)) (rw ran refl)
+      (combined D (query ts) choice ss ms ys cov (ordinary I qs t D w ts ss ms path ok.0)
+        (mandatory I qs t D w ts ss ms path ok.0)) ∙ ran
+
+  -- Two special cases avoid asking the caller to tag each witness.
+  required_only : (ss ms : List Ty) (ys : List Candidate) →
+    Covered ms ys → Accounted D (query ts) ss ms ys
+  required_only ss ms [] cov = tt
+  required_only ss ms (y ∷ ys) (head, tail) = (inl (head, tt), required_only ss ms ys tail)
+
+  fitted_only : (ss ms : List Ty) (ys : List Candidate) →
+    Covered ss ys → FitsAll D (query ts) ys → Accounted D (query ts) ss ms ys
+  fitted_only ss ms [] cov fitting = tt
+  fitted_only ss ms (y ∷ ys) (head, tail) (ok, rest) =
+    (inr ((head, tt), (ok, tt)), fitted_only ss ms ys tail rest)
+
+  pub preserves_run : (ss ms : List Ty) (ys : List Candidate) (i : ℕ) (vs : List Val) →
+    omitted I D t ts ≡ some (ss, ms) → Covered ms ys →
+    guarded I qs t D w ts ≡ runs i vs → restored I qs t D w ts ys ≡ runs i vs
+  preserves_run ss ms ys i vs path cov = preserves ss ms ys i vs path (required_only ss ms ys cov)
+
+  pub preserves_fitted : (ss ms : List Ty) (ys : List Candidate) (i : ℕ) (vs : List Val) →
+    omitted I D t ts ≡ some (ss, ms) → Covered ss ys → FitsAll D (query ts) ys →
+    guarded I qs t D w ts ≡ runs i vs → restored I qs t D w ts ys ≡ runs i vs
+  preserves_fitted ss ms ys i vs path cov fits_it = preserves ss ms ys i vs path (fitted_only ss ms ys cov fits_it)
