@@ -1,5 +1,9 @@
 # From Julia file bytes to output
 
+The [rulebook comparison](../rules/source/README.md) describes the extra
+forms and the library used to check them. The examples below run with the
+original library.
+
 [Three.antt](src/Three.antt) starts with the 15 bytes of [three.jl](examples/three.jl). In the model, the program returns normally, writes `3\n` on stdout and writes nothing on stderr. The proof computes the parse, lowering, translation and run.
 
 Use the repository's Bazel, Bun, Rattle and Julia 1.14.0-rc1. Set `JULIA` and `ANTT` to the binaries if needed. Set `EVAL_WORK` to a scratch directory with a few GiB free. Run here **only on trusted programs**. Julia executes a copy of the file in a fresh directory to propose the answer.

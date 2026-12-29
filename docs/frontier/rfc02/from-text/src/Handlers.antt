@@ -1,0 +1,92 @@
+-- Try expressions. Reserve four markers unreachable by source
+-- names. Translate turns the branch into a handler edge. A thrown error
+-- reaches that edge by unwinding the task, even from inside a callee.
+from Prim.Native.Nat use ℕ
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, ◌||◌
+from text.TextBytes use bytes
+use Rattle.ast.specs as A
+from Rattle.syntax.types use Call, Block, Token as Tok
+from Rattle.lexer.types use KwTry, KwReturn, KwIf, KwBreak, KwContinue
+use Rattle.lower.specs.Desugar as D
+from julia.State use Text
+
+abbrev pub begin_try : Text
+begin_try = 0 ∷ bytes "enter"
+abbrev pub finish_try : Text
+finish_try = 0 ∷ bytes "leave"
+abbrev pub current : Text
+current = 0 ∷ bytes "exception"
+abbrev pub restore : Text
+restore = 0 ∷ bytes "pop"
+
+abbrev escapes : A.Expr → Bool
+escapes (A.head (Tok KwReturn) _) = true
+escapes (A.head (Tok KwBreak) _) = true
+escapes (A.head (Tok KwContinue) _) = true
+escapes (A.head (Tok KwTry) _) = true
+escapes (A.app f x) = escapes f || escapes x
+escapes _ = false
+
+abbrev plain : (A.Expr → D.Core) → A.Expr → D.Core
+plain d e = cond (escapes e) D.bad (d e)
+
+-- At the tail of a method a final return and its argument give the
+-- same answer. In finally we must see an explicit transfer of control.
+abbrev last_value : (A.Expr → D.Core) → Bool → A.Expr → D.Core
+last_value d must (A.app (A.head (Tok KwReturn) _) x) = plain d x
+last_value d must e = cond must D.bad (plain d e)
+
+abbrev series : (A.Expr → D.Core) → Bool → List A.Expr → D.Core
+series d must [] = cond must D.bad (D.lit A.nothing)
+series d must (e ∷ []) = last_value d must e
+series d must (e ∷ t ∷ tail) = D.seq (plain d e) (series d must (t ∷ tail))
+
+abbrev block : (A.Expr → D.Core) → Bool → A.Expr → D.Core
+block d must e = let (h, args) = A.spine e in elim h [
+    A.head Block _ ↦ D.scope D.neutral (series d must args)
+  | _ ↦ last_value d must e ]
+
+abbrev after : D.Core → D.Core → D.Core
+after val cleanup =
+  let tmp = 0 ∷ bytes "result" in
+  D.ssa_let tmp val (D.seq cleanup (D.ssa_ref tmp))
+
+-- Save the previous exception depth. Leave on the normal edge. An
+-- unwind has removed the handler already. Restore the depth on return.
+abbrev protect : D.Core → Bool → D.Core → D.Core
+protect body finally handler =
+  let token = 0 ∷ bytes "token" in
+  let leave = D.capply (D.head Call) [ D.core_ref finish_try ] in
+  let pop = D.capply (D.head Call) [ D.core_ref restore, D.ssa_ref token ] in
+  let normal = cond finally (D.seq body (D.seq leave handler)) (after body leave) in
+  D.ssa_let token (D.capply (D.head Call) [ D.core_ref begin_try ])
+    (D.capply (D.head (Tok KwIf)) [ D.ssa_ref token, normal, after handler pop ])
+
+abbrev terminal : (A.Expr → D.Core) → List A.Expr → D.Core
+terminal d (t ∷ A.lit (A.bool false) _ ∷ A.lit (A.bool false) _ ∷ f ∷ []) =
+  protect (block d false t) true (block d true f)
+terminal d (t ∷ A.lit (A.bool false) _ ∷ c ∷ []) =
+  protect (block d false t) false (block d false c)
+terminal d (t ∷ A.sym x sp ∷ c ∷ []) =
+  let v = D.capply (D.head Call) [ D.core_ref current ] in
+  protect (block d false t) false (D.let_in D.hard x v (block d false c))
+terminal d other = D.bad
+
+-- A nonterminal try must preserve the result on both paths. A return
+-- here would target the enclosing method. Leave transfers to terminal.
+abbrev pub attempt : (A.Expr → D.Core) → List A.Expr → D.Core
+attempt d (t ∷ name ∷ c ∷ []) = cond (escapes t || escapes c) D.bad
+  (terminal d [ t, name, c ])
+attempt d other = D.bad
+
+abbrev inside : (A.Expr → D.Core) → A.Expr → D.Core
+inside d e = let (h, args) = A.spine e in elim h [
+    A.head (Tok KwTry) _ ↦ terminal d args
+  | _ ↦ d e ]
+
+abbrev pub method_body : (A.Expr → D.Core) → A.Expr → D.Core
+method_body d (A.app (A.head Block sp) one) = elim (A.spine one).0 [
+    A.head (Tok KwTry) _ ↦ inside d one
+  | _ ↦ d (A.app (A.head Block sp) one) ]
+method_body d e = inside d e

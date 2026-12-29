@@ -2,7 +2,7 @@
 -- predecessors. Stop at the first diagnostic, unsupported form or failed run.
 from Prim.Native.Nat use ℕ, suc, zero
 from native.Bool use eqb
-from std.Bool use Bool, cond, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, reverse
 from std.Option use Option, some, none
 from std.Path use ap, sym, ◌∙◌, fun_ext, refl, ◌≡◌
@@ -10,7 +10,9 @@ from Rattle.lexer.specs.Lex use lex
 from Rattle.syntax.specs.Parse use parse_all
 from Rattle.syntax.specs.Validate use validate
 from Rattle.ast.specs use to_expr, spine, Expr
-from Rattle.lower.specs.Run use flat, top_head, lower_stmt, stmt_bodies, stmt_gen, stmt_warns
+from Rattle.lower.specs.Run use flat, top_head
+from own.Forms use lower, lowered, failed, method_loop, split_static
+from own.Captures use Lambda, lambda
 from Rattle.lower.specs.Mangle use gen0
 from Rattle.eval.specs.Process use Gen
 from RattleGenerated.Prelude use Ok, Err
@@ -22,14 +24,15 @@ from julia.Types use same_val
 from julia.Lists use len, join
 from julia.Verbs use find_cell
 from julia.Calls use frame_of
-from julia.Rows use Judge, unit
+from julia.Rows use Judge, unit, bool
 from julia.Meaning use heard, view, Sight, ended, came_back
 from julia.Driven use Talk, drive, Host, input_for
 from julia.Step use move
 from julia.Run use booted
 from own.Library use image, without_method, exclusions
 from own.Claim use judge, host, shows
-from own.Translate use translate, defined, thunk
+from own.Translate use translate_with, defined, thunk, raised as declaration_error
+from julia.Meaning use fell, type_name
 
 -- Once the driver sees an ending, further moves have no effect.
 join_nil : (r : Talk) → join r [] ≡ r
@@ -81,6 +84,10 @@ abbrev bad_body : List ir.CodeInfo → Bool
 bad_body [] = false
 bad_body (c ∷ cs) = bad c.code || bad_body cs
 
+abbrev bad_lambda : List Lambda → Bool
+bad_lambda [] = false
+bad_lambda (lambda x fields c ∷ rest) = bad c.code || bad_lambda rest
+
 abbrev pub assigned : State → List S.Event → List Text
 assigned s [] = []
 assigned s (S.means n x (S.variable r t) ∷ es) =
@@ -118,30 +125,43 @@ Driver = State → Talk × State
 
 abbrev Done : Type 0
 Done = Gen → State → S.Val → Text → Text → Result
-
-abbrev pub file : Driver → Done → Gen → List Expr → State → S.Val → Text → Text → Result
-file run done g [] s v out err = done g s v out err
-file run done g (e ∷ es) s old out err =
+abbrev one : Driver → Done → Gen → Expr → State → S.Val → Text → Text → Result
+one run done g e s old out err =
   let known = assigned s s.defs.events in
   let names = reserved s.defs.events in
-  let next = stmt_gen known names g e in
-  let bs = stmt_bodies known names g 0 e in
-  elim (lower_stmt known names g 0 e) [
-    Err _ ↦ lowering
-  | Ok c ↦ cond (bad c.code || bad_body bs) unsupported
-    (elim (stmt_warns known e) [
-      _ ∷ _ ↦ warning
-    | [] ↦ elim (translate s bs c) [
+  let (stmt, param) = split_static e in
+  elim (lower known names g stmt) [
+    failed ↦ lowering
+  | lowered next lambdas bs c warn ↦ cond (bad c.code || bad_body bs || bad_lambda lambdas) unsupported
+    (elim warn [
+      true ↦ warning
+    | false ↦ elim (translate_with lambdas param s bs c) [
         none ↦ translation
-      | some (defined v, t) ↦ file run done next es t v out err
+      | some (declaration_error v, t) ↦ observed (ended (fell (type_name t.defs v))) out err
+      | some (defined v, t) ↦ done next t v out err
       | some (thunk b, t) ↦
           let r = run (enter b t) in
           let (seen, a, z) = shows r in
           let o = join out a in
           let p = join err z in
           elim r.1.over [
-            some (S.returned v) ↦ file run done next es r.1 v o p
+            some (S.returned v) ↦ done next r.1 v o p
           | _ ↦ observed seen o p ] ] ]) ]
+
+abbrev pub file : Driver → Done → Gen → List Expr → State → S.Val → Text → Text → Result
+file run done g [] s v out err = done g s v out err
+file run done g (e ∷ es) s old out err =
+  let next : Done = λ h t v o p. file run done h es t v o p in
+  elim (method_loop e) [
+    none ↦ one run next g e s old out err
+  | some (c, d, once) ↦
+      one run (λ h t v o p.
+        cond (same_val v (bool false)) (next h t unit o p)
+          (cond (same_val v (bool true) && once)
+            (one run (λ k u r a b. next k u unit a b) h d t unit o p)
+            unsupported)) g c s old out err ]
+
+
 
 abbrev pub program : Text → Driver → Result
 program src run = elim (parse src) [ none ↦ syntax | some xs ↦ file run (λ g s v out err. observed (ended came_back) out err) gen0 xs start unit [] [] ]

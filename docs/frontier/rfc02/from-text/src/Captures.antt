@@ -1,0 +1,151 @@
+-- Capture binding ids after scope resolution. In an enclosing method a
+-- captured slot holds a box. Each lambda carries those same boxes in the
+-- fields of a fresh callable struct, in capture order. Its slot zero is
+-- self. This represents variable identity, including across assignments.
+-- No optimization of read-only captures. No nested or typed lambdas.
+from Prim.Native.Nat use ℕ, suc
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, ◌||◌
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from julia.State use Text
+from julia.Lists use len, join
+from Rattle.syntax.types use Call
+from Rattle.lower.specs.Desugar use PType
+from Rattle.lower.specs.Scopes use Res, slot, r_head, r_app, r_core, r_top, r_quoted, r_closure, r_bad,
+  r_more, r_elem, void, global, set_slot, set_global, r_method, block, init, loop, take_slot, r_seq, r_ssa_let, r_destructure
+from Rattle.lower.specs.Lower use body_of
+from Rattle.ir.specs.Linear use renumber
+from Rattle.ir.specs use CodeInfo
+
+abbrev Caps : Type 0
+Caps = List (Text × ℕ × ℕ)
+
+pub data Lambda : Type 0 where
+  lambda : Text → List Text → CodeInfo → Lambda
+
+abbrev pub allocate : Text
+allocate = 0 ∷ bytes "allocate"
+abbrev pub box : Text
+box = 0 ∷ bytes "box"
+
+abbrev apply : Res → List Res → Res
+apply f [] = f
+apply f (a ∷ xs) = apply (r_app f a) xs
+
+abbrev invoke : Res → List Res → Res
+invoke f = apply (r_app (r_head Call) f)
+
+abbrev extract : Res → Text → Res
+extract r x = invoke (r_core (bytes "getfield")) [ r, r_quoted x ]
+
+abbrev collect : Res → List Caps
+collect (r_closure t at ns ts cs body) = [ cs ]
+collect (r_app f a) = join (collect f) (collect a)
+collect (set_slot k v) = collect v
+collect (set_global x v) = collect v
+collect (block ks b) = collect b
+collect (init k v b) = join (collect v) (collect b)
+collect (loop l it b) = join (collect it) (collect b)
+collect (r_seq a b) = join (collect a) (collect b)
+collect (r_ssa_let x v b) = join (collect v) (collect b)
+collect (r_destructure p v) = collect v
+collect e = []
+
+abbrev captured : ℕ → Caps → Bool
+captured k [] = false
+captured k ((x, i, j) ∷ rest) = eqb k j || captured k rest
+
+abbrev field : ℕ → Caps → Option Res
+field k [] = none
+field k ((x, i, j) ∷ rest) = cond (eqb k i) (some (extract (slot 0) x)) (field k rest)
+
+abbrev cell : Caps → Caps → ℕ → Option Res
+cell outer inner k = cond (captured k outer) (some (slot k)) (field k inner)
+
+abbrev locals : Caps → List ℕ → Res → Res
+locals cs [] body = body
+locals cs (k ∷ ks) body = let tail = locals cs ks body in
+  cond (captured k cs) (r_seq (set_slot k (invoke (r_top box) [])) tail) tail
+
+abbrev parameters : Caps → ℕ → List (Option PType) → Res → Res
+parameters cs k [] body = body
+parameters cs k (_ ∷ ts) body = let tail = parameters cs (suc k) ts body in
+  cond (captured k cs) (r_seq (set_slot k (invoke (r_top box) [ slot k ])) tail) tail
+
+abbrev untyped : List (Option PType) → Bool
+untyped [] = true
+untyped (none ∷ ts) = untyped ts
+untyped other = false
+
+-- Fold the method body. The second component goes to ordinary lowering.
+-- The first contains the types and methods to install before it runs.
+abbrev Converted : Type 0
+Converted = List Lambda × Res
+
+abbrev both : (Res → Res → Res) → Converted → Converted → Converted
+both f a b = (join a.0 b.0, f a.1 b.1)
+
+abbrev outer_slot : Text × ℕ × ℕ → Res
+outer_slot (x, i, j) = slot j
+
+abbrev field_name : Text × ℕ × ℕ → Text
+field_name (x, i, j) = x
+
+-- The initializer supplies this slot. Other locals in the same scope
+-- still need a fresh empty cell on each entry.
+abbrev except : ℕ → List ℕ → List ℕ
+except k [] = []
+except k (i ∷ is) = cond (eqb k i) (except k is) (i ∷ except k is)
+
+abbrev walk : Bool → Caps → Caps → Res → Converted
+walk top cs env (slot k) = ([], elim (cell cs env k) [
+    none ↦ slot k | some r ↦ extract r (bytes "contents") ])
+walk top cs env (set_slot k v) =
+  let a = walk top cs env v in
+  (a.0, elim (cell cs env k) [
+    none ↦ set_slot k a.1
+  | some r ↦ invoke (r_core (bytes "setfield!")) [ r, r_quoted (bytes "contents"), a.1 ] ])
+walk top cs env (set_global x v) = let a = walk top cs env v in (a.0, set_global x a.1)
+walk top cs env (block ks b) = let a = walk top cs env b in (a.0, block ks (locals cs ks a.1))
+walk top cs env (init k v (block ks b)) =
+  let u = walk top cs env v in
+  let a = walk top cs env b in
+  let initval = cond (captured k cs) (invoke (r_top box) [ u.1 ]) u.1 in
+  (join u.0 a.0, init k initval (block ks (locals cs (except k ks) a.1)))
+walk top cs env (init k v b) = cond (captured k cs) ([], r_bad)
+  (both (init k) (walk top cs env v) (walk top cs env b))
+walk top cs env (take_slot k) = ([], cond (captured k cs)
+  (r_seq (invoke (r_core (bytes "setfield!")) [ slot k, r_quoted (bytes "contents"), r_elem ]) void) (take_slot k))
+walk top cs env (r_more t a at ns ts fields b) = ([], r_bad)
+walk top cs env (loop l it b) = both (loop l) (walk top cs env it) (walk top cs env b)
+walk top cs env (r_seq a b) = both r_seq (walk top cs env a) (walk top cs env b)
+walk top cs env (r_app f a) = both r_app (walk top cs env f) (walk top cs env a)
+walk top cs env (r_ssa_let x v b) = both (r_ssa_let x) (walk top cs env v) (walk top cs env b)
+walk top cs env (r_destructure p v) = ([], r_bad)
+walk top cs env (r_closure t at ns ts fields b) =
+  let body = walk false [] fields b in
+  let code = renumber (body_of (record {
+    names = ns; nargs = suc (len ts); isva = false; body = body.1; site = at })) in
+  let make = invoke (r_top allocate) (global t ∷ map outer_slot fields) in
+  cond top (cond (untyped ts) ([ lambda t (map field_name fields) code ], make) ([], r_bad)) ([], r_bad)
+walk top cs env e = ([], e)
+
+abbrev flatten : List Caps → Caps
+flatten [] = []
+flatten (xs ∷ ys) = join xs (flatten ys)
+
+-- Keep other method bodies on the ordinary path, including destructuring.
+
+abbrev pub convert : Res → List Lambda × Res
+convert (r_method f at ns ts b) =
+  let found = collect b in
+  let cs = flatten found in
+  let a = walk true cs [] b in
+  cond (elim found [ [] ↦ false | _ ∷ _ ↦ true ])
+    (a.0, r_method f at ns ts (parameters cs 1 ts a.1))
+    ([], r_method f at ns ts b)
+convert (block ks b) = let a = convert b in (a.0, block ks a.1)
+convert (r_seq a b) = both r_seq (convert a) (convert b)
+convert e = ([], e)

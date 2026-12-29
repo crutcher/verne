@@ -14,6 +14,15 @@ export type Entry = {slug:string, verdict:string, answer:string, rc1?:string, rc
 export type Row = Entry & {file:string, id:string};
 export async function rows():Promise<Row[]> {
   const path = resolve(required("BOOK"));
+  if (path.endsWith(".json")) {
+    const files: {slug:string,file:string}[] = JSON.parse(read(path));
+    const names = new Set<string>();
+    return files.map(({slug,file},i)=>{
+      if (!/^[a-z0-9_]+$/.test(slug) || names.has(slug)) throw Error("Invalid slug "+slug);
+      names.add(slug);
+      return {slug,file,id:"R"+(i+1),program:read(file),answer:"",verdict:"sample"};
+    });
+  }
   const { TOPICS } = await import(path);
   const seen = new Set<string>();
   return TOPICS.flatMap((t:{entries:Entry[]}) => t.entries).map((e:Entry,i:number) => {

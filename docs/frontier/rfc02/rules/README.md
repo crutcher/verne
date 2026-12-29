@@ -1,5 +1,8 @@
 # Put the Julia rulebook to both descriptions
 
+See also [the second round](source/README.md) for the expanded source
+definition, new proofs, differences and a short repeat command.
+
 Run from the research checkout's root on Linux. Bring Bun, GNU timeout, Julia
 1.14.0-rc1 and rc2, a Verne binary from the book's revision, and this tree's
 Rattle checkout, AnTT and Bazel setup. See `../from-text/README.md` for the
