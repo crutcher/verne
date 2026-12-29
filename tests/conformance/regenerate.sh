@@ -56,7 +56,7 @@ trap 'rm -rf "$work"' EXIT
 remember=${CONFORMANCE_REUSE:-0}
 : > "$work/ran"
 : > "$work/reused"
-surroundings='include\(|include_string|open\(|read\(|readlines\(|readdir\(|eachline\(|readchomp\(|@__DIR__|ENV\[|run\(|pwd\(|cd\(|isfile\(|ispath\(|ccall|Libc\.|getpid|time\(|time_ns\(|rand\(|randn\(|Random|gethostname|homedir\(|tempname\(|mktemp|DEPOT_PATH|LOAD_PATH|objectid\(|pointer'
+surroundings='\binclude\b|include_string|evalfile|open\(|\bread(line|lines|dir|chomp|link|until|bytes|avail|available|each)!?\b|\bread\.?\(|[(,] *read *[,)]|eachline|countlines|walkdir|@__DIR__|\bENV\b|\bstat\(|filesize|isdir|run\(|pwd\(|cd\(|isfile\(|ispath\(|ccall|Libc\.|getpid|time\(|time_ns\(|rand\(|randn\(|Random|gethostname|homedir\(|tempname\(|mktemp|DEPOT_PATH|LOAD_PATH|objectid\(|pointer'
 if [ "$remember" = 1 ]; then
   store=${VERNE_REUSE_DIR:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/build/reuse}/julia-runs
   binary=$(readlink -f "${julia[0]}")
