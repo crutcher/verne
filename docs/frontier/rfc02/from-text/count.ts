@@ -13,7 +13,7 @@ export function table(rows:Row[]) {
   return "id\tname\tstage\tverdict\n"+rows.map(r=>[r.id,r.name,r.stage,r.verdict].join("\t")+"\n").join("");
 }
 
-export function prove(dir:string, group:Row[], threads=2) {
+export function prove(dir:string, group:Row[], threads=2, arithmetic=true) {
   let todo:Row[]=[];
   for (const r of group) {
     if (r.stage==="raised" && Array.isArray(r.src)) r.verdict="no_error_display";
@@ -25,7 +25,7 @@ export function prove(dir:string, group:Row[], threads=2) {
   while (todo.length) {
     const module="Run"+todo[0]!.id;
     const text=header+todo.map(r=>candidate(r,r.answer)).join("");
-    const result=check(dir,{[module]:text},false,threads);
+    const result=check(dir,{[module]:text},false,threads,arithmetic);
     console.error(module,todo.length,result.seconds.toFixed(2)+" s");
     if (result.ok) {
       copyFileSync(join(dir,"src",module+".antt"),join(dir,module+".antt"));
