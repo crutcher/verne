@@ -217,6 +217,15 @@ Apply `out_of_calls` to the premise because a callee's fuel failure comes back
 as `exhausted`. The equality keeps the raw result and the entire final frame,
 even when a call failed. `loaded_more` specializes this to `run_alone`.
 
+## Exported lemmas (`lemmas/Output.antt`, #3370)
+
+For a binding that can fail, use `Rattle.eval.specs.Lemmas.Output`.
+`Records fa out` says foreign replies leave `out` alone and events append
+the stdout bytes reported written. A failed write contributes its accepted
+part. `recording fa` adds this log to any model. `machine-output` and
+`eval_ir_in_under-output` give the prefix law for that log, including across
+a caught write failure. What the operating system did is outside the model.
+
 ## Exported lemmas (`lemmas/Trace.antt`, #921)
 
 A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported from #1165).
