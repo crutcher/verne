@@ -108,7 +108,7 @@ graph LR
 
 | When | What |
 |---|---|
-| **Now** (while #740 and M7 land) | RFC 04's fuel lemma, and its theorem with #2813; RFC 09's `Char` layout recorded in #744 and its Unicode crate (before #744's layer 3); RFC 08's #793 rewrite; RFC 07's `Name` abbreviation; RFC 10's stage 0 |
+| **Now** (while #740 and M7 land) | RFC 04's fuel lemma, and its theorem with #2813; RFC 09's `Char` layout recorded in #744 and its Unicode crate (before #744's layer 3); RFC 08's #793 rewrite; RFC 07's first step (#3029); RFC 10's stage 0 |
 | **Before M8's first layer** | RFC 01; RFC 02; RFC 03; RFC 05's `Apply`; RFC 06's refusal stage; RFC 08's profile (before `sum` exists) |
 | **Before M9/M10** | RFC 05's algorithmic spec and `Verdict` everywhere; RFC 08's drift harness |
 | **Before M11/M12** | RFC 07's staged top level; RFC 06 stage 1 |

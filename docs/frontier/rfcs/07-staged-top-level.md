@@ -1,7 +1,7 @@
 # RFC 07: Which definitions each step of a file sees
 
-> **Proposed, third version,** 2026-12-27, against `main` at `b08fa24ea`. It replaces [the first][v1] and [the
-> second][v2]. Tracking issue: #948.
+> **Adopted by the maintainer on 2026-12-27.** Third version, against `main` at `b08fa24ea`. It replaces [the first][v1]
+> and [the second][v2]. Tracking issue: #948.
 
 *Julia means 1.14.0-rc2; the examples give the same on rc1. **Proved**: accepted by AnTT, without holes, about our
 model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of definitions: code
@@ -139,7 +139,7 @@ A top-level `catch` that doesn't see what its `try` defined (#970) follows Julia
 
 | Step | Done when |
 |---|---|
-| **1. `include` asks its binding,** #3029 | the example above prints `mine: v2.jl`, or is refused |
+| **1. `include` asks its binding,** #3029, in `lower/src/run.rt`, after #3379 | the example above prints `mine: v2.jl`, or is refused |
 | **2. `include` inside a statement,** #2355, after #2877 | both spellings give their own answer in the block |
 | **3. `eval` of an `Expr`,** #2581 | a nested `eval` starts in the newest world, and the caller's world comes back |
 | **4. Macros,** #1448 | the first example prints `2 2` in the module and in the file, and `1 2` in the block |
