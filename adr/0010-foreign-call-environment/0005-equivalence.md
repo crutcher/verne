@@ -10,7 +10,7 @@
   in the same order, and the same ending (its outcome, so its exit status, and any refusal). Up to
   renaming allocation handles (case 0004).
 - **Defined once, in eval's specs.** `Interaction.antt` defines an exchange (a request and its reply,
-  or an event told), an interaction (the exchanges and the ending), a binding as a model (`S`, `answer`,
+  or an event told and the environment binding's answer, #3370), an interaction (the exchanges and the ending), a binding as a model (`S`, `answer`,
   its first state), a run as its interaction under each binding, renaming, and `Equivalent`. Every
   claim that two runs agree (the recursion and the machine, a program and its optimization, two
   profiles' lowerings) is stated as `Equivalent`, or as an instance of it under one binding.
