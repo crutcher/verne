@@ -1,5 +1,8 @@
 # When a call survives a definition
 
+See [Recording and checking a call](ROUND2.md) for the journal, retirement,
+the sum loop and the runnable Julia experiment.
+
 A method can be installed yet invisible to an active frame. To reuse a
 call proof it suffices to preserve the answers to the questions the
 call actually asks, and to carry its effects through the change. The
