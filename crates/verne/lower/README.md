@@ -301,10 +301,11 @@ it may be undefined; when neither can be, it names the slot in the call itself (
 the same (#368). A method that fills defaults calls its own function so, through `#self#` (`self_call`),
 which a method's scope binds to id 0, slot 1 of its code (`open_method`): 1.14's written contract that the
 method is recursive, and right when a parameter has the function's name (`f(f, y = 2) = f + y`). The
-defaults it fills are placed as 1.14's `optional_positional_defs` places them (`fill`): each but the last
-is a `let`'s variable around the rest, so its value is computed outside it (`f(a, b = b)` reads the outer
-`b`) and a later default sees it; the last is the call's last argument, so the parameters before it are
-read first (`h(x, y = (x = 10; 5))` passes the old `x`).
+defaults it fills (`fill`) each bind a `let` variable around the rest, except for the last, which runs
+in the call. Thus `f(a, b = b)` reads the outer `b` and a later default sees the new one. Before each
+`let`, `saved_call` saves the preceding arguments as SSA values (#3034, ADR 0001). In
+`h(x, y = (x = 2), z = x) = (x, y, z)`, `h(1)` gives `(1, 2, 2)`. Julia 1.14 reads the first
+argument too late and gives `(2, 2, 2)`.
 
 Names in a definition see the enclosing scope (#3351). An explicit `local` can occur even at
 top level, for example in an `if`. A method there has fresh slots. Give the surrounding locals

@@ -43,7 +43,7 @@ use Rattle.base.specs.Intrinsics as n
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.types.specs.Typeof use type_value
-from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, START_VERSION, Cell, assign_error, constant, Global, global_of, assigned, module_globals
+from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Seal, start_seals, START_VERSION, Cell, assign_error, constant, Global, global_of, assigned, module_globals
 from Rattle.eval.specs.Store use Version
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin_at
 -- Main's, Base's and Core's names (#2352), held below `Reflect.antt`, which reads them for a module's globals.
@@ -73,6 +73,8 @@ pub record State : Type 0 where
   -- And the version of the store the evaluator runs at (#2878, ADR 0010 case 0001): what a call reads, as
   -- the machine's frame's. M4's forms define nothing and have no `latestworld`, so it stays the start's.
   pub at : Version
+  -- And the seals (#3426): the tree evaluator runs no Base source, so Base's, as a process starts with it.
+  pub seals : List Seal
 
 abbrev pub lookup : List ℕ → List Binding → Option Value
 lookup n [] = none
@@ -95,21 +97,21 @@ abbrev pub state_globals : State → List Global
 state_globals s = module_globals ++ globals_of (State.globals s)
 
 abbrev pub set_global : List ℕ → Value → State → State
-set_global n v s = record { globals = bind n v (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.at s }
+set_global n v s = record { globals = bind n v (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.at s; seals = State.seals s }
 
 -- What a builtin printed: a write to stdout, none for nothing printed (`Process.printed`).
 -- The trace, as a part of the state: only appended to (#864: told through this lens, as facts' `tell_at`).
 abbrev pub state_trace : Lens State (List Event)
 state_trace = record {
   get = λ s. State.trace s;
-  set = λ t s. record { globals = State.globals s; trace = t; defs = State.defs s; heap = State.heap s; at = State.at s };
+  set = λ t s. record { globals = State.globals s; trace = t; defs = State.defs s; heap = State.heap s; at = State.at s; seals = State.seals s };
   get-set = λ t s. refl;
   set-get = λ s. refl;
   set-set = λ a b s. refl;
 }
 
 abbrev pub emit : State → List ℕ → State
-emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s; heap = State.heap s; at = State.at s }
+emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s; heap = State.heap s; at = State.at s; seals = State.seals s }
 
 -- `emit` and `raised` are `tell` through the trace's lens (stated, not the definitions: the tactic reads
 -- the records).
@@ -118,7 +120,7 @@ emit-tell s bs = path_sym (tell_at-list state_trace (wrote bs) s)
 
 -- The definitions and the heap after a process operation (#740).
 abbrev pub with_dh : Defs × List Cell → State → State
-with_dh dh s = record { globals = State.globals s; trace = State.trace s; defs = dh.0; heap = dh.1; at = State.at s }
+with_dh dh s = record { globals = State.globals s; trace = State.trace s; defs = dh.0; heap = dh.1; at = State.at s; seals = State.seals s }
 
 -- The definitions and heap, as a part of the state (#838): a process operation acts on them alone.
 abbrev pub state_dh : Lens State (Defs × List Cell)
@@ -132,7 +134,7 @@ state_dh = record {
 
 -- An exception that reached the top, recorded as a process records it.
 abbrev pub raised : Exception → State → State
-raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s; heap = State.heap s; at = State.at s }
+raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s; heap = State.heap s; at = State.at s; seals = State.seals s }
 
 pub raised-tell : (y : Exception) (s : State) → raised y s ≡ tell_at state_trace list-semigroup (uncaught y ∷ []) s
 raised-tell y s = path_sym (tell_at-list state_trace (uncaught y ∷ []) s)
@@ -270,11 +272,27 @@ values ev (app (app f c) a) s =
 values ev other s = (ok [], s)
 
 
+-- The tree evaluator's state seen as a store (#3426): its definitions and heap, its start seals and Main's
+-- bindings; it holds no user module and no Base binding of its own, and Main sees nothing by name. A global is
+-- assigned by `set_global`; a typed one is refused (R2515); a print is emitted.
+abbrev pub state_view : rf.View State
+state_view = record {
+  defs_heap = state_dh;
+  seals = State.seals;
+  main_globals = state_globals;
+  user_modules = λ t. [];
+  base_globals = λ t. [];
+  main_pairs = λ t. [];
+  assign_global = λ k x v t. set_global x v t;
+  store_typed = λ a t. (thrown (refused 2515), t);
+  write_printed = λ bs t. emit t bs;
+}
+
 -- A builtin called by its name on its values, with what it prints; a process operation on the state's
 -- definitions (#740), and one on a module on its bindings (`state_globals`, #2352), as `Reflect.run_builtin`
 -- runs it on a process's.
 abbrev pub named_call : List ℕ → List Value → State → Outcome × State
-named_call n vs s = run_builtin_at state_dh state_globals (λ t. []) (λ t. []) (λ t. []) (λ k x v t. set_global x v t) (λ a t. (thrown (refused 2515), t)) (λ bs t. emit t bs) n vs s
+named_call n vs s = run_builtin_at state_view n vs s
 
 -- A call of a value: the builtin behind it, by its name (#667); with no method bodies (#656, as `eval_ir`'s
 -- `user_call` without them), a type constructed as `cs.bare_ctor` says on the state's definitions (#2435),
@@ -500,4 +518,4 @@ eval (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s)
 
 -- A program: its outcome and its output, from no globals and the builtin definitions.
 abbrev pub run : ℕ → Expr → Outcome × List ℕ
-run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION }) in (r.0, out_of r.1)
+run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; seals = start_seals }) in (r.0, out_of r.1)

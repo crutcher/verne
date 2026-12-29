@@ -231,11 +231,6 @@ pub struct Defs {
     /// The declared type names (#1236), and each one's wrapper, by its open store handle.
     pub names: Vec<TypeName>,
     pub wrappers: Vec<u32>,
-    /// Where Base's own definitions end (#2065): the world at which Base's source finished, so that an
-    /// entry of an earlier world is Base's; 0 while that source runs, when Base is open to it.
-    pub base_world: u64,
-    /// How many declarations are Core's and Base's (#2732): as many as there were when Base was last sealed.
-    pub base_decls: usize,
     /// The mutable structs' `const` fields (#3211): each declaration lowering has marked
     /// (`define::const_fields`), with a mark for each of its fields, 1 for a `const` one.
     pub consts: Vec<(u32, Vec<u8>)>,
@@ -257,8 +252,6 @@ impl Clone for Defs {
             tvars: self.tvars.clone(),
             names: self.names.clone(),
             wrappers: self.wrappers.clone(),
-            base_world: self.base_world,
-            base_decls: self.base_decls,
             consts: self.consts.clone(),
         }
     }
@@ -267,8 +260,8 @@ impl Clone for Defs {
 impl Model for Defs {
     ghost Value = { pr.Defs };
     ghost Defs = {
-        λ store decls table cache g tvars names wrappers base_world base_decls consts. record { store = store; decls = decls; table = table;
-          g = g; tvars = tvars; names = names; wrappers = wrappers; base_world = base_world; base_decls = base_decls; consts = consts }
+        λ store decls table cache g tvars names wrappers consts. record { store = store; decls = decls; table = table;
+          g = g; tvars = tvars; names = names; wrappers = wrappers; consts = consts }
     };
 }
 
@@ -348,6 +341,32 @@ impl Model for UserModule {
     ghost UserModule = { λ name parent full shown globals bare space. record { name = name; parent = parent; full = full; shown = shown; globals = globals; bare = bare; space = space } };
 }
 
+/// A sealed image of the store (`pr.Image`, #3426): Base's, the first. Julia's later ones (the system image,
+/// the standard libraries' and each package's) will be more.
+#[derive(Clone, Copy)]
+pub enum Image {
+    Base,
+}
+
+impl Model for Image {
+    ghost Value = { pr.Image };
+    ghost Base = { pr.base_image };
+}
+
+/// A seal (`pr.Seal`, #3426): the store's version at which an image closed, and how many declarations it
+/// had then. The image's method entries are live from no later than `version`.
+#[derive(Clone, Drop)]
+pub struct Seal {
+    pub name: Image,
+    pub version: u64,
+    pub decls: usize,
+}
+
+impl Model for Seal {
+    ghost Value = { pr.Seal };
+    ghost Seal = { λ name version decls. record { name = name; version = version; decls = decls } };
+}
+
 /// The binding store (`pr.Store`, #2868; ADR 0010 case 0001's layer 2): what a run has defined, apart from
 /// where evaluation is and what it has done. `store.rt` reads and replaces its fields through a `Process`.
 #[derive(Clone, Drop)]
@@ -363,6 +382,9 @@ pub struct Store {
     pub defs: Defs,
     /// The store's version (#2873): world age, one more for each definition, by `store::append` alone.
     pub version: u64,
+    /// The images sealed so far (#3426), in the order they were sealed: Base's first, but while Base's own
+    /// source runs, when there are none.
+    pub seals: Vec<Seal>,
     /// The program's method bodies (#656), which lowering adds each statement's to before it runs; none
     /// before the program defines anything.
     pub bodies: Option<Vec<Code>>,
@@ -376,7 +398,7 @@ pub struct Store {
 
 impl Model for Store {
     ghost Value = { pr.Store };
-    ghost Store = { λ globals base_globals modules defs version bodies heap naming space. record { globals = globals; base_globals = base_globals; modules = modules; defs = defs; version = version; bodies = bodies; heap = heap; naming = naming; space = space } };
+    ghost Store = { λ globals base_globals modules defs version seals bodies heap naming space. record { globals = globals; base_globals = base_globals; modules = modules; defs = defs; version = version; seals = seals; bodies = bodies; heap = heap; naming = naming; space = space } };
 }
 
 /// A process (`pr.Process`, #2872): its store, the events so far, and the module the top-level statements
@@ -604,7 +626,6 @@ pub fn start_defs() -> Defs
     let mut store = seeded();
     store.push(Node::Nominal(crate::builtins::INTRINSIC_DECL as u32));
     store.push(Node::Bottom);
-    let base_decls = decls.len();
     Defs {
         store,
         decls,
@@ -614,33 +635,63 @@ pub fn start_defs() -> Defs
         tvars: Vec::new(),
         names: Vec::new(),
         wrappers: Vec::new(),
-        base_world: 1,
-        base_decls,
         consts: Vec::new(),
     }
 }
 
+/// Base's seal (`pr.base_mark`, #3426): the first of the seals, if it is Base's; its version and declarations.
+pub fn base_mark(ss: &[Seal]) -> Option<(u64, usize)>
+    ensures { result ≡ pr.base_mark ss.now }
+{
+    match ss.first() {
+        Some(s) => match s.name {
+            Image::Base => Some((s.version, s.decls)),
+        },
+        None => None,
+    }
+}
+
 /// Whether Base is closed to definitions (`pr.sealed`, #2065): at any time but while its source runs.
-pub fn sealed(d: &Defs) -> bool
-    ensures { result ≡ pr.sealed d.now }
+pub fn sealed(ss: &[Seal]) -> bool
+    ensures { result ≡ pr.sealed ss.now }
 {
-    d.base_world > 0
+    base_mark(ss).is_some()
 }
 
-/// Base opened to its own source (`pr.open_base`, #2065): what it defines goes in as Base's.
-pub fn open_base(d: &mut Defs)
-    ensures { d.new ≡ pr.open_base d.old }
+/// The seals a process starts with (`pr.start_seals`): Base's, at the version it starts with, its
+/// declarations `n`, the builtins'.
+pub fn start_seals(n: usize) -> Vec<Seal>
+    requires { n ≡ length (pr.Defs.decls pr.start_defs) }
+    ensures { result ≡ pr.start_seals }
 {
-    d.base_world = 0;
+    let mut ss: Vec<Seal> = Vec::new();
+    ss.push(Seal { name: Image::Base, version: START_VERSION, decls: n });
+    ss
 }
 
-/// Base closed again at the store's version (`pr.seal_base`, #2065, #2873): what was defined so far is Base's,
-/// its declarations by their count (#2732).
+/// Base opened to its own source (`pr.open_base`, #2065): what it defines goes in as Base's. Base is the
+/// first image, so it has no seals until it closes again.
+pub fn open_base(p: &mut Process)
+    ensures { p.new ≡ pr.open_base p.old }
+{
+    p.store.seals = Vec::new();
+}
+
+/// A seal pushed (`pr.push_seal`, #3426): image `i` closed at the store's version, its declarations by their
+/// count (#2732).
+pub fn push_seal(i: Image, p: &mut Process)
+    ensures { p.new ≡ pr.push_seal i p.old }
+{
+    let s = Seal { name: i, version: p.store.version, decls: p.store.defs.decls.len() };
+    p.store.seals.push(s);
+}
+
+/// Base closed again at the store's version (`pr.seal_base`, #2065, #2873, #3426): what was defined so far is
+/// Base's, its methods by their version and its declarations by their count.
 pub fn seal_base(p: &mut Process)
     ensures { p.new ≡ pr.seal_base p.old }
 {
-    p.store.defs.base_world = p.store.version;
-    p.store.defs.base_decls = p.store.defs.decls.len();
+    push_seal(Image::Base, p);
 }
 
 /// A declaration added after the others (`pr.add_decl`, #2898), the dispatch cache emptied.
@@ -653,10 +704,13 @@ pub fn add_decl(d: &mut Defs, dc: Decl)
 
 /// Whether declaration `k` is Core's or Base's (`pr.bases_decl`, #2732): a builtin's or one Base's source made,
 /// or any while that source runs.
-pub fn bases_decl(d: &Defs, k: usize) -> bool
-    ensures { result ≡ pr.bases_decl d.now k }
+pub fn bases_decl(ss: &[Seal], k: usize) -> bool
+    ensures { result ≡ pr.bases_decl ss.now k }
 {
-    !sealed(d) | (k < d.base_decls)
+    match base_mark(ss) {
+        Some((_, n)) => k < n,
+        None => true,
+    }
 }
 
 // ---- A program's own methods of a function (#2992)
@@ -773,10 +827,13 @@ fn own_in(bw: u64, store: &[Node], g: &[GNode], dl: u32, table: &[Entry]) -> boo
 }
 
 /// Whether the program has defined a method of the function of declaration `dl` (`pr.own_method`, #2992).
-pub fn own_method(d: &Defs, dl: u32) -> bool
-    ensures { result ≡ pr.own_method d.now dl }
+pub fn own_method(ss: &[Seal], d: &Defs, dl: u32) -> bool
+    ensures { result ≡ pr.own_method ss.now d.now dl }
 {
-    sealed(d) & own_in(d.base_world, &d.store, &d.g, dl, &d.table)
+    match base_mark(ss) {
+        Some((v, _)) => own_in(v, &d.store, &d.g, dl, &d.table),
+        None => false,
+    }
 }
 
 /// Main's first globals (`pr.module_globals`, #2352): `Core`, `Base` and `Main`, constants.
@@ -795,8 +852,10 @@ pub fn module_globals() -> Vec<Global>
 pub fn start() -> Process
     ensures { result ≡ pr.start }
 {
+    let defs = start_defs();
+    let seals = start_seals(defs.decls.len());
     Process {
-        store: Store { globals: module_globals(), base_globals: Vec::new(), modules: Vec::new(), defs: start_defs(), version: START_VERSION, bodies: None, heap: Vec::new(), naming: gen0(), space: space0() },
+        store: Store { globals: module_globals(), base_globals: Vec::new(), modules: Vec::new(), defs, version: START_VERSION, seals, bodies: None, heap: Vec::new(), naming: gen0(), space: space0() },
         trace: Vec::new(),
         current: 0,
     }
