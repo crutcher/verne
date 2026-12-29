@@ -8,7 +8,7 @@ const code = new Uint32Array(buf.buffer, buf.byteOffset, buf.length / 4);
 const p = Bun.spawnSync([bin, file, "--profile", ...opts], {maxBuffer: 100_000_000});
 if (!p.success) throw Error(p.stderr.toString().slice(-600));
 const self = Array(globals.length).fill(0), calls = self.slice(), cost = self.slice();
-const ops = Array(12).fill(0);
+const ops = Array(13).fill(0);
 let which = 0, total = 0, ticks = 0;
 for (const line of p.stderr.toString().trim().split("\n")) {
   const [tag, a, b, c] = line.split(" ");

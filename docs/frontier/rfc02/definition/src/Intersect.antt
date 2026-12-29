@@ -7,14 +7,15 @@ from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
-from julia.Known use AnyType, Tuple′
+from julia.Known use Any, AnyType, NamedTuple′, Tuple′
 from julia.State use Defs, Ref, Ty, Val, Vals, Var, bottom, empty, every, gap, gave_up, more, named, only, tvar, typ, type, union, var, vararg, varargs
 from julia.Maps use same_ref
-from julia.Types use alike, copies, given, any_free_val, lower, open_ty, same_ty, upper, var_ref
-from julia.Choice use PATIENCE, ask, fit, fits, is_any, is_below, is_bottom, is_kind, is_nominal, is_type_type, is_wrapper, leaf, misses
+from julia.Types use alike, any_free, any_free_val, copies, given, is_named, lower, open_ty, put_ty, same_ty, upper, var_name, var_ref
+from julia.Choice use PATIENCE, ask, fit, fits, is_any, is_below, is_bottom, is_kind, is_nominal, is_type_type, is_wrapper, leaf, loose, misses, tight
 from julia.Verbs use Do, definitions, give, stop, ◌>>=◌
 from julia.Rows use bool, fails, holds, svec
 from julia.Specific use apart
+from julia.TypeRows use body_of_all, fresh_binder
 
 -- A direct parameter of a nominal type is invariant. In Vector{T}, for example, this fixes T to the
 -- actual element type, even when it is abstract. Demand such a position in every arm of a union.
@@ -255,10 +256,178 @@ tuple_meet D (named k ps) (named n qs) =
         (contained D a b))) none
 tuple_meet D _ _ = none
 
+abbrev pub unknown_overlap : Do Val
+unknown_overlap = stop (gave_up (bytes "jl_type_intersection: unknown tuple overlap"))
+
+-- Take the candidate for a direct variable from the opposite slot.
+-- The caller still has to check every other occurrence.
+abbrev pub opposite_var : Vals → Vals → Option Ty
+opposite_var (more (typ (var v)) ps) (more (typ t) qs) = some t
+opposite_var (more p ps) (more q qs) = opposite_var ps qs
+opposite_var _ _ = none
+
+abbrev pub specialize : Var → Ty → Ty → Ty
+specialize v t = put_ty [ (var_ref v, typ t) ]
+
+-- A repeated covariant variable must be concrete. Take its value from a
+-- concrete slot. The opposite variable occurs once, against a tuple that
+-- also contains the repeated variable. Check agreement at every position
+-- after substitution, including all repetitions and any other arguments.
+--
+-- rc1 closes the right binder first (subtype.c:6320–6323). At that point
+-- it substitutes a closed leaf bound, but retains a bound that still has
+-- a free variable (finish_unionall, 4983–4991). Closing the outer binder
+-- then substitutes in this new bound, leaving the inner binder in place.
+abbrev pub diagonal : Defs → Bool → Var → Vals → Var → Vals → Do Val
+diagonal D right u ps v qs =
+  let a = named Tuple′ ps in let b = named Tuple′ qs in
+  elim (opposite_var ps qs) [
+    some part ↦ elim (opposite_var qs ps) [
+      some x ↦
+        let bound = specialize v x part in
+        let body = specialize v x b in
+        cond (eqb (loose (var_ref u) a) 1 && not (tight (var_ref u) a || tight (var_ref v) b)
+            && is_named Tuple′ part && any_free (same_ref (var_ref v)) [] part
+            && dispatch_part D x && dispatch_part D body && same_ty body (specialize u bound a))
+          (cond right (give (typ body)) (do
+            w ← fresh_binder (var_name u) bottom bound
+            give (typ (every w (specialize u (var w) a))))) unknown_overlap
+    | none ↦ unknown_overlap ]
+  | none ↦ unknown_overlap ]
+
+-- Look for a pair of differing slots, in either order and at any distance.
+-- One is x against y. Return the other. All remaining arguments must be
+-- identical closed types. Both of the rules below work by substitution,
+-- without asking the subtype checker about open unions or dependent bounds.
+abbrev pub other_slot : Ty → Ty → Vals → Vals → Option (Ty × Ty)
+other_slot x y = scan false none
+  where
+    scan : Bool → Option (Ty × Ty) → Vals → Vals → Option (Ty × Ty)
+    scan seen pair empty empty = cond seen pair none
+    scan seen pair (more (typ a) ps) (more (typ b) qs) =
+      cond (same_ty x a && same_ty y b)
+        (cond seen none (scan true pair ps qs))
+        (cond (simple_part a && not (open_ty [] a) && same_ty a b)
+          (scan seen pair ps qs)
+          (elim pair [ none ↦ scan seen (some (a, b)) ps qs | some p ↦ none ]))
+    scan _ _ _ _ = none
+
+-- A single varying parameter of a nominal type, as in AbstractArray{U,2}.
+abbrev pub single_parameter : Var → Ty → Bool
+single_parameter u (named n ps) = not (eqb n Tuple′ || eqb n NamedTuple′) && one false ps
+  where
+    one : Bool → Vals → Bool
+    one seen empty = seen
+    one seen (more (typ (var v)) qs) = not seen && same_ref (var_ref u) (var_ref v) && one true qs
+    one seen (more p qs) = simple_value p && not (any_free_val (λ r. true) [] p) && one seen qs
+    one seen _ = false
+single_parameter _ _ = false
+
+-- The part that varies in one arm must be covariant, through fixed tuples.
+abbrev mutual
+  pub tuple_tree : Ty → Bool
+  tuple_tree (var v) = true
+  tuple_tree (named n ps) = cond (eqb n Tuple′) (tuple_trees ps)
+    (is_nominal (named n ps) && simple_values ps && not (is_kind (named n ps)))
+  tuple_tree _ = false
+
+  pub tuple_trees : Vals → Bool
+  tuple_trees empty = true
+  tuple_trees (more (typ t) ts) = tuple_tree t && tuple_trees ts
+  tuple_trees _ = false
+
+-- Compare two arms without relying on the order of the free and closed types.
+abbrev pub bound_arms : Ty → Ty → Ty → Bool
+bound_arms a b (union x y) = same_ty a x && same_ty b y || same_ty a y && same_ty b x
+bound_arms _ _ _ = false
+
+abbrev pub different_vars : Var → Var → Bool
+different_vars u v = not (same_ref (var_ref u) (var_ref v))
+
+abbrev pub allows_arms : Var → Var → Ty → Ty → Ty → Bool
+allows_arms u v a b (every w t) = different_vars w u && different_vars w v && is_bottom (lower w)
+  && same_ty (upper w) b && bound_arms a (var w) t
+allows_arms u v a b t = is_any t || bound_arms a b t
+
+abbrev pub matching_arms : Defs → Var → Var → Ty → Ty → Bool
+matching_arms D u v x (union a b) = fits_arm a b || fits_arm b a
+  where
+    fits_arm : Ty → Ty → Bool
+    fits_arm p q = is_nominal p && simple_part p && dispatch_part D p && is_named Tuple′ q && tuple_tree q
+      && any_free (same_ref (var_ref v)) [] q && allows_arms u v p (specialize v x q) (upper u)
+matching_arms D u v x _ = false
+
+-- An invariant parameter against an open union. The variable on the
+-- other side occurs once directly and under the varying tuple arm.
+-- rc1 keeps the union as the invariant parameter. The direct occurrence
+-- meets x separately and does not narrow the variable inside the union
+-- (subtype.c:4437–4455, 4721–4774, 4813–4821). This can overestimate
+-- the overlap. Only take this path when substituting x reproduces the
+-- entire bound, or the parameter has no restriction at all.
+abbrev pub pinned_meet : Defs → Var → Vals → Var → Vals → Do Val
+pinned_meet D u ps v qs = elim (opposite_var qs ps) [
+    some x ↦ elim (other_slot x (var v) ps qs) [
+      some (named n us, named m vs) ↦ elim (opposite_var us vs) [
+        some part ↦
+          let a = named n us in
+          cond (is_nominal x && simple_part x && ordinary x && is_any (upper v)
+              && single_parameter u a && same_ty (specialize u part a) (named m vs)
+              && matching_arms D u v x part)
+            (give (typ (every v (specialize u part (named Tuple′ ps))))) unknown_overlap
+      | none ↦ unknown_overlap ]
+    | _ ↦ unknown_overlap ]
+  | none ↦ unknown_overlap ]
+
+-- Type{P{U}} against Type{<:Union{P{T},T}}. In the invariant
+-- position rc1 intersects each arm and joins the answers
+-- (subtype.c:4437–4455). They are P{T} and P{U}. The new union
+-- remains an upper bound (4766–4771). Keep both old names
+-- and allocate a fresh variable for that changed upper bound.
+abbrev pub singleton_meet : Vals → Var → Vals → Do Val
+singleton_meet ps v qs = elim (other_slot Any (type (typ (var v))) ps qs) [
+    some (every u (type (typ p)), every w (type (typ (var r)))) ↦
+      let q = specialize u (var v) p in
+      cond (is_any (upper u) && is_any (upper v) && single_parameter u p
+          && same_ref (var_ref w) (var_ref r) && same_ty (upper w) (union q (var v))
+          && different_vars u v && different_vars w u && different_vars w v)
+        (do z ← fresh_binder (var_name w) bottom (union q p)
+            give (typ (every v (named Tuple′ (wrap u z qs))))) unknown_overlap
+  | _ ↦ unknown_overlap ]
+  where
+    wrap : Var → Var → Vals → Vals
+    wrap u z (more (typ (every w t)) ts) = more (typ (every u (every z (type (typ (var z)))))) ts
+    wrap u z (more p ts) = more p (wrap u z ts)
+    wrap u z ts = ts
+
+abbrev pub bounded_tuple : Ty → Bool
+bounded_tuple a = elim (body_of_all a) [
+    named k ps ↦ eqb k Tuple′ && fixed_length ps && safe_bounds a && not (open_ty [] a)
+  | _ ↦ false ]
+
+-- Only the direct intersection query can return a new binder. The
+-- method search still uses tuple_meet and requires its own evidence
+-- for every static parameter.
+abbrev pub quantified_meet : Defs → Ty → Ty → Do Val
+quantified_meet D a b = cond (bounded_tuple a && bounded_tuple b) (choose a b) unknown_overlap
+  where
+    choose : Ty → Ty → Do Val
+    choose (every u (named k ps)) (every v (named n qs)) =
+      cond (different_vars u v)
+        (cond (simple_signature a && simple_signature b && is_any (upper u) && is_any (upper v))
+          (cond (eqb (loose (var_ref u) (named k ps)) 1) (diagonal D true u ps v qs) (diagonal D false v qs u ps))
+          (cond (eqb (loose (var_ref u) (named k ps)) 0) (pinned_meet D u ps v qs) (pinned_meet D v qs u ps)))
+        unknown_overlap
+    choose (named k ps) (every v (named n qs)) = singleton_meet ps v qs
+    choose (every v (named n qs)) (named k ps) = singleton_meet ps v qs
+    choose _ _ = unknown_overlap
+
+abbrev pub meet_in : Defs → Ty → Ty → Do Val
+meet_in D a b = elim (tuple_meet D a b) [
+    some t ↦ give (typ t)
+  | none ↦ quantified_meet D a b
+  ]
+
 abbrev pub meet_row : Ty → Ty → Do Val
 meet_row a b = do
   D ← definitions
-  elim (tuple_meet D a b) [
-      some t ↦ give (typ t)
-    | none ↦ stop (gave_up (bytes "jl_type_intersection: unknown tuple overlap"))
-  ]
+  meet_in D a b

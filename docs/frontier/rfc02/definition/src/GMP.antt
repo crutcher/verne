@@ -3,9 +3,9 @@
 -- itself uses unsafe_load and unsafe_store! through the same pointer.
 from Prim.Native.Nat use ℕ, zero, suc, log2, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from RattleIntegers.Integer use ℤ, pos, negsuc, negative, magnitude, neg_ℤ, eqb_ℤ, ltb_ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌
 from RattleIeee.Float use down, fin, up
 from julia.Floats use double, float
@@ -13,11 +13,11 @@ use julia.Bits as B
 use julia.Known as K
 use julia.Names as N
 from julia.State use Cell, Place, Ref, Text, Ty, Val, bits, entry, inside, ptr, ref
-from julia.Lists use all_of, len
+from julia.Lists use all_of, from, len
 from julia.Verbs use Do, definitions, give, head, new, ◌>>=◌, ◌>>◌
 from julia.Types use alike, same_ty
 from julia.Fields use big_integer, memory_of
-from julia.Memory use gather, poke, read_cells, scatter, write_cells
+from julia.Memory use gather, poke, read_cells, read_text, scatter, write_cells
 from julia.Rows use not_yet, pointer_to, unit
 from julia.Bytes use of_byte_list
 
@@ -129,9 +129,78 @@ power r a k = do
   cond (leb k limit && leb (width n * k) limit)
     (put r (signed (minus z && eqb (k % 2) 1) (n ^ k))) (not_yet "large GMP power")
 
+-- Form the quotient of magnitudes first. For a nonzero remainder
+-- rounding away from zero adds one to that magnitude. Compute the
+-- remainder from the chosen quotient, including for a negative divisor.
+abbrev pub divide : Bool → Bool → Bool → Val → Val → Val → Do Val
+divide floor ceil rem r a b = do
+  x ← read a
+  y ← read b
+  let m = magnitude x
+  let n = magnitude y
+  let neg = B.xor (minus x) (minus y)
+  cond (eqb n 0) (not_yet "GMP division by zero") (do
+    let away = cond neg floor ceil
+    let extra = cond (away && not (eqb (m % n) 0)) 1 0
+    let q = signed neg (m / n + extra)
+    put r (cond rem (x -ℤ (q *ℤ y)) q))
+
+-- The kth coefficient follows from the previous one by an exact
+-- division. For a negative top use (-m choose k) = (-1)^k (m+k-1 choose k).
+abbrev pub coefficient : ℕ → ℕ → ℕ
+coefficient n zero = 1
+coefficient n (suc k) = (coefficient n k * (n - k)) / suc k
+
+abbrev pub binomial : Val → Val → ℕ → Do Val
+binomial r a k = do
+  x ← read a
+  let n = magnitude x + cond (minus x) (k - 1) 0
+  cond (leb k 250 && leb (width n * k) limit)
+    (put r (signed (minus x && eqb (k % 2) 1) (coefficient n k)))
+    (not_yet "large GMP binomial")
+
 abbrev pub factorial : ℕ → ℕ
 factorial zero = 1
 factorial (suc n) = suc n * factorial n
+
+-- The input alphabet is case insensitive up to base 36. In larger
+-- bases the lowercase letters come after the capitals. An invalid
+-- character has value 62, outside every accepted base.
+abbrev pub value_of : ℕ → ℕ → ℕ
+value_of b c =
+  cond (leb 48 c && leb c 57) (c - 48)
+    (cond (leb 65 c && leb c 90) (c - 55)
+      (cond (leb 97 c && leb c 122) (c - cond (leb b 36) 87 61) 62))
+
+abbrev pub space : ℕ → Bool
+space c = eqb c 32 || (leb 9 c && leb c 13)
+
+-- After a minus sign the very next byte must be a digit. Otherwise
+-- ASCII whitespace is ignored, even between two digits. Stop at NUL.
+abbrev pub number : Text → ℕ → Bool → Bool → ℕ → Option ℤ
+number [] b neg seen n = cond seen (some (signed neg n)) none
+number (zero ∷ cs) b neg seen n = cond seen (some (signed neg n)) none
+number (suc k ∷ cs) b neg seen n =
+  let c = suc k in
+  let d = value_of b c in
+  cond (space c && (seen || not neg)) (number cs b neg seen n)
+    (cond (eqb c 45 && not neg && not seen) (number cs b true false n)
+      (cond (ltb d b) (number cs b neg true (n * b + d)) none))
+
+-- Julia passes a pointer into a NUL-terminated String, with an explicit
+-- base. Parse before writing so an invalid digit leaves the target alone.
+abbrev pub parse_integer : Ty → Val → Ref → ℕ → ℕ → Do Val
+parse_integer t x r o b = do
+  h ← head r
+  let ok : Bool = elim h [ some obj ↦ same_ty obj.type K.String | none ↦ false ]
+  cond (ok && leb 2 b && leb b 62) (do
+    bs ← read_text r
+    cond (leb o (len bs) && leb (len bs - o) limit)
+      (elim (number (from o bs) b false false 0) [
+          none ↦ as_int t (negsuc 0)
+        | some z ↦ do put x z; give (bits t 0) ])
+      (not_yet "GMP input offset or length"))
+    (not_yet "GMP input storage or base")
 
 -- Bases 2 through 36 use lowercase. Above 36 the capitals come first.
 abbrev pub digit : ℕ → ℕ → ℕ
@@ -184,6 +253,12 @@ gmp N.__gmpz_sub_ui t (r ∷ a ∷ bits u n ∷ []) _ = by_word (λ x y. x -ℤ 
 gmp N.__gmpz_mul_ui t (r ∷ a ∷ bits u n ∷ []) _ = by_word (λ x y. x *ℤ y) r a (pos n)
 gmp N.__gmpz_mul_si t (r ∷ a ∷ bits u n ∷ []) _ = by_word (λ x y. x *ℤ y) r a (word n)
 gmp N.__gmpz_pow_ui t (r ∷ a ∷ bits u k ∷ []) _ = power r a k
+gmp N.__gmpz_tdiv_q t (r ∷ a ∷ b ∷ []) _ = divide false false false r a b
+gmp N.__gmpz_tdiv_r t (r ∷ a ∷ b ∷ []) _ = divide false false true r a b
+gmp N.__gmpz_fdiv_q t (r ∷ a ∷ b ∷ []) _ = divide true false false r a b
+gmp N.__gmpz_fdiv_r t (r ∷ a ∷ b ∷ []) _ = divide true false true r a b
+gmp N.__gmpz_cdiv_q t (r ∷ a ∷ b ∷ []) _ = divide false true false r a b
+gmp N.__gmpz_bin_ui t (r ∷ a ∷ bits u k ∷ []) _ = binomial r a k
 gmp N.__gmpz_fac_ui t (r ∷ bits u n ∷ []) _ = cond (leb n 250) (put r (pos (factorial n))) (not_yet "large GMP factorial")
 gmp N.__gmpz_cmp t (a ∷ b ∷ []) _ = do x ← read a; y ← read b; compare t x y
 gmp N.__gmpz_cmp_si t (a ∷ bits u n ∷ []) _ = do x ← read a; compare_si t x (word n)
@@ -192,6 +267,7 @@ gmp N.__gmpz_cmp_d t (a ∷ bits u n ∷ []) _ = do
   x ← read a
   elim (float double n) [
     fin s m e ↦ cond (eqb m 0) (as_int t (size x)) (compare t (x *ℤ pos (down e)) (signed s (m * up e))) | _ ↦ not_yet "nonfinite GMP comparison" ]
+gmp N.__gmpz_set_str t (x ∷ ptr u (inside r) o ∷ bits v b ∷ []) _ = parse_integer t x r o b
 gmp N.__gmpz_get_str t (ptr u p o ∷ bits v b ∷ x ∷ []) _ = emit t p o b x
 gmp N.__gmpz_sizeinbase t (x ∷ bits u b ∷ []) _ = count t x b
 gmp f t vs other = other

@@ -11,7 +11,7 @@ const [binary = find.evaluator(), ...names] = process.argv.slice(2);
 const all = [
   "simple", "fields", "higher", "woods", "branch", "unicode", "symbols", "retained", "suffix", "shadow", "indexed", "mixed",
   "after", "order", "small", "empty", "zeros", "edges", "wide", "powers",
-  "ignored", "shared", "deep", "long",
+  "sparse", "ignored", "shared", "deep", "long",
 ];
 
 function run(...cmd: string[]) {
