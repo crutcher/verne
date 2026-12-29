@@ -1,14 +1,16 @@
+use sample.Scope as sc
 -- A syntax check against the real output of lowering. Infer only the
 -- next instruction, next scratch slot and operand. Neither program is
 -- run. In particular a branch checks both arms even if one is dead.
 from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
 from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
 from native.List use get_or, length
-from std.Bool use true, false
+from std.Bool use Bool, true, false
 from std.Option use some
 from std.List use List, [], ◌∷◌, ◌++◌
 from Rattle.ir.specs.Linear use Linear, Item, item, label, LStmt, LOperand, l_literal, l_temp,
-  l_atom, l_slot, l_global, l_assign, l_rhs_atom, l_to_global, l_call, tables, operand, operands, renumber
+  l_atom, l_slot, l_global, l_assign, l_rhs_atom, l_to_global, l_call, l_declare_const, l_declare_global, l_latestworld, tables, operand, operands, renumber
 from Rattle.ir.specs.Lemmas.Renumber use count
 from Rattle.ir.specs use Operand, slot, atom, ssa, main, base, core, goto, gotoifnot, assign, to_slot, rhs_atom, ret
 from Rattle.base.specs use bool
@@ -16,7 +18,8 @@ from Rattle.xir.specs use julia, embed
 from Rattle.eval.specs.EvalIr use stmt_at, is_rethrow
 use Rattle.eval.specs.Code as co
 use Rattle.lower.specs.Lower as lw
-from sample.Term use Ref, lit, use_at, Term, cut, give, fetch, local, put, update, clear, call, named, declaration, save, test, guard, loop
+from sample.Term use Ref, lit, use_at, Term, cut, give, early, brk, caught, protect, cont, resume-at, copy, missing, fetch, local, parameter, construct, put, define, update, clear, call, named, primitive, save, test, guard, loop, cycling
+from sample.Chain use Loops
 from sample.Evaluate use Names
 from sample.Check use Check, eq, Both, le
 
@@ -41,9 +44,20 @@ abbrev pub one : Pos → Out
 one p = (l_temp (p.0 - 1), (p.0 + 1, p.1))
 
 abbrev pub layout : Term → Env → Pos → Out
+-- The file-specific checker handles finally without assuming that
+-- its tag dispatch follows a particular layout. No static fit here.
+layout (sample.Term.ensure a b) os p = (lw.nothing_op, p)
 layout cut os p = (lw.nothing_op, p)
 layout (give x) os p = (op os x, p)
+layout (sample.Term.fixed md x) os p = (l_global md x, p)
+layout (brk x) os p = (lw.nothing_op, (p.0 + 2, p.1))
+layout cont os p = (lw.nothing_op, (p.0 + 1, p.1))
+layout (resume-at a) os p = (lw.nothing_op, (layout a os p).1)
+layout (early x) os p = (lw.nothing_op, (p.0 + 1, p.1))
+layout missing os p = (lw.nothing_op, (p.0 + 1, p.1))
 layout (put n x) os p = (op os x, (p.0 + 1, p.1))
+layout (define n x) os p = (op os x, (p.0 + 2, p.1))
+layout (sample.Term.annotate n x) os p = (lw.nothing_op, (p.0 + 2, p.1))
 layout (update k x) os p = (op os x, (p.0 + 1, p.1))
 layout (clear k) os p = (lw.nothing_op, (p.0 + 1, p.1))
 layout (save a b) os p = let r = layout a os p in layout b (r.0 ∷ os) r.1
@@ -52,10 +66,25 @@ layout (test x a b) os p =
   let r = layout a os (p.0 + 1, p.1 + 1) in
   let t = layout b os (r.1.0 + 2, r.1.1) in
   one (t.1.0 + 1, t.1.1)
+layout (protect a b) os p =
+  let r = layout a os (p.0 + 1, p.1 + 1) in
+  let t = layout b os (r.1.0 + 3, r.1.1) in
+  one (t.1.0 + 2, t.1.1)
+layout (sample.Term.attempt a b z) os p =
+  let r = layout a os (p.0 + 1, p.1 + 1) in
+  let q = layout z os (r.1.0 + 1, r.1.1) in
+  let t = layout b os (q.1.0 + 2, q.1.1) in
+  one (t.1.0 + 2, t.1.1)
 layout (loop a b) os p =
   let r = layout a os (p.0, p.1 + 1) in
   let t = layout b os (r.1.0 + 2, r.1.1) in
   one (t.1.0 + 1, t.1.1)
+layout (cycling later seed a b) os p =
+  let i = p.0 + 1 in
+  let us = l_temp (i - 1) ∷ os in
+  let r = layout a us (i + 1, p.1 + 1 + 1) in
+  let t = layout b us (r.1.0 + 2, r.1.1) in
+  one (t.1.0 + 2, t.1.1)
 layout other os p = one p
 
 -- Split the unnumbered list immediately before statement i.
@@ -102,35 +131,66 @@ merge l j = elim (stmt_at (embed (renumber l)) j) [
   | some (julia (atom (slot k))) ↦ k - 1
   | _ ↦ 0 ]
 
-abbrev pub fits : Linear → Names → Term → Env → Pos → Check
-fits l ns cut os p = eq true false
-fits l ns (give x) os p = eq true true
-fits l ns (fetch n) os p = site l p.0 (l_atom (l_global main n))
-fits l ns (local k) os p = Both (site l p.0 (l_atom (l_slot (k + 1))))
+-- A later spec has its own continue label. Its break carries the
+-- enclosing result all the way to the exit of the first spec.
+abbrev pub targets : Bool → Loops → ℕ → ℕ → ℕ → ℕ → Loops
+targets false lp c j k n = [ (c, j, k, n) ]
+targets true [] c j k n = [ (c, j, k, n) ]
+targets true (u ∷ rest) c j k n = [ (c, u.1, u.2, u.3) ]
+
+abbrev pub fits : Linear → Names → Loops → Term → Env → Pos → Check
+fits l ns lp (sample.Term.ensure a b) os p = eq true false
+fits l ns lp cut os p = eq true false
+fits l ns lp (brk x) os p = elim lp [
+  | [] ↦ eq true false
+  | u ∷ _ ↦ Both (Both (eq (length ns) u.3) (space l ns u.2))
+      (Both (write l p.0 u.2 (op os x)) (at l (p.0 + 1) (goto u.1))) ]
+fits l ns lp cont os p = elim lp [
+  | [] ↦ eq true false
+  | u ∷ _ ↦ Both (eq (length ns) u.3) (at l p.0 (goto u.0)) ]
+fits l ns lp (resume-at a) os p = elim lp [
+  | [] ↦ eq true false
+  | u ∷ _ ↦ Both (eq (length ns) u.3) (fits l ns [ ((layout a os p).1.0, u.1, u.2, length ns) ] a os p) ]
+fits l ns lp (give x) os p = eq true true
+fits l ns lp (sample.Term.fixed md x) os p = eq true true
+fits l ns lp (early x) os p = at l p.0 (ret (arg l (op os x)))
+fits l ns lp (copy x) os p = site l p.0 (l_atom (op os x))
+fits l ns lp missing os p = site l p.0 Rattle.ir.specs.Linear.l_unreachable
+fits l ns lp (sample.Term.ask a xs) os p = site l p.0 (Rattle.ir.specs.Linear.l_foreign_call a (ops os xs))
+fits l ns lp (fetch n) os p = site l p.0 (l_atom (l_global main n))
+fits l ns lp caught os p = site l p.0 Rattle.ir.specs.Linear.l_the_exception
+fits l ns lp (sample.Term.rethrow n) os p = Both (site l p.0 (l_call [ l_global base n ])) (eq (same n (bytes "rethrow")) true)
+fits l ns lp (parameter k) os p = site l p.0 (Rattle.ir.specs.Linear.l_static_param k)
+fits l ns lp (construct x) os p = site l p.0 (Rattle.ir.specs.Linear.l_new_struct (ops os x))
+fits l ns lp (local k) os p = Both (site l p.0 (l_atom (l_slot (k + 1))))
   (Both (le (k + 1) (length ns)) (eq (get_or (Linear.slotnames l) k []) (get_or ns k [])))
-fits l ns (put n x) os p = site l p.0 (l_assign (l_to_global main n) (l_rhs_atom (op os x)))
-fits l ns (update k x) os p = Both (le (k + 1) (length ns)) (write l p.0 k (op os x))
-fits l ns (clear k) os p = Both (le (k + 1) (length ns)) (at l p.0 (Rattle.ir.specs.newvar (k + 1)))
-fits l ns (call g xs) os p =
+fits l ns lp (put n x) os p = site l p.0 (l_assign (l_to_global main n) (l_rhs_atom (op os x)))
+fits l ns lp (define n x) os p =
+  Both (site l p.0 (l_declare_const n (op os x))) (site l (p.0 + 1) l_latestworld)
+fits l ns lp (sample.Term.annotate n x) os p =
+  Both (site l p.0 (l_declare_global n (op os x))) (site l (p.0 + 1) l_latestworld)
+fits l ns lp (update k x) os p = Both (le (k + 1) (length ns)) (write l p.0 k (op os x))
+fits l ns lp (clear k) os p = Both (le (k + 1) (length ns)) (at l p.0 (Rattle.ir.specs.newvar (k + 1)))
+fits l ns lp (call g xs) os p =
   let x = arg l (op os g) in
   Both (site l p.0 (l_call (op os g ∷ ops os xs))) (eq x (ssa (number x)))
-fits l ns (named n xs) os p = Both (site l p.0 (l_call (l_global base n ∷ ops os xs))) (normal l n (ops os xs))
-fits l ns (declaration xs) os p = site l p.0 (l_call (l_global core (bytes "declare_global") ∷ ops os xs))
-fits l ns (save a b) os p =
+fits l ns lp (named n xs) os p = Both (site l p.0 (l_call (l_global base n ∷ ops os xs))) (normal l n (ops os xs))
+fits l ns lp (primitive n xs) os p = site l p.0 (l_call (l_global core n ∷ ops os xs))
+fits l ns lp (save a b) os p =
   let r = layout a os p in
-  Both (le p.0 r.1.0) (Both (fits l ns a os p) (fits l ns b (r.0 ∷ os) r.1))
-fits l ns (guard x a) os p =
+  Both (le p.0 r.1.0) (Both (fits l ns lp a os p) (fits l ns lp b (r.0 ∷ os) r.1))
+fits l ns lp (guard x a) os p =
   let start : Pos = (p.0 + 1, p.1) in
   let t = layout a os start in
   let other = t.1.0 - 2 in
   let j = other + 1 in
   let k = merge l j in
-  Both (fits l ns a os start)
+  Both (fits l ns lp a os start)
     (Both (Both (le p.0 other) (eq t (one (j, t.1.1))))
       (Both (at l p.0 (gotoifnot (arg l (op os x)) other))
         (Both (write l other k (l_literal (bool false)))
           (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))
-fits l ns (test x a b) os p =
+fits l ns lp (test x a b) os p =
   let i = p.0 in
   let start : Pos = (i + 1, p.1 + 1) in
   let r = layout a os start in
@@ -138,12 +198,44 @@ fits l ns (test x a b) os p =
   let t = layout b os other in
   let j = t.1.0 + 1 in
   let k = merge l j in
-  Both (Both (fits l ns a os start) (fits l ns b os other))
+  Both (Both (fits l ns lp a os start) (fits l ns lp b os other))
     (Both (Both (le start.0 r.1.0) (le other.0 t.1.0))
       (Both (Both (at l i (gotoifnot (arg l (op os x)) other.0)) (at l (r.1.0 + 1) (goto j)))
         (Both (Both (write l r.1.0 k r.0) (write l t.1.0 k t.0))
           (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))
-fits l ns (loop a b) os p =
+fits l ns lp (protect a b) os p =
+  let i = p.0 in
+  let start : Pos = (i + 1, p.1 + 1) in
+  let r = layout a os start in
+  let other : Pos = (r.1.0 + 3, r.1.1) in
+  let t = layout b os other in
+  let j = t.1.0 + 2 in
+  let k = merge l j in
+  Both (Both (fits l ns lp a os start) (fits l ns lp b os other))
+    (Both (Both (le start.0 r.1.0) (le other.0 t.1.0))
+      (Both (Both (at l i (Rattle.ir.specs.enter other.0)) (at l (r.1.0 + 2) (goto j)))
+        (Both (Both (write l r.1.0 k r.0) (write l t.1.0 k t.0))
+          (Both (Both (at l (r.1.0 + 1) (Rattle.ir.specs.leave [ ssa i ])) (at l (t.1.0 + 1) (Rattle.ir.specs.pop_exception (ssa i))))
+          (Both (eq (sample.Protected.clean (embed (renumber l))) true)
+          (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))))
+fits l ns lp (sample.Term.attempt a b z) os p =
+  let i = p.0 in
+  let start : Pos = (i + 1, p.1 + 1) in
+  let r = layout a os start in
+  let normal : Pos = (r.1.0 + 1, r.1.1) in
+  let q = layout z os normal in
+  let other : Pos = (q.1.0 + 2, q.1.1) in
+  let t = layout b os other in
+  let j = t.1.0 + 2 in
+  let k = merge l j in
+  Both (Both (fits l ns lp a os start) (Both (fits l ns lp b os other) (fits l ns lp z os normal)))
+    (Both (Both (le start.0 r.1.0) (Both (le other.0 t.1.0) (le normal.0 q.1.0)))
+      (Both (Both (at l i (Rattle.ir.specs.enter other.0)) (at l (q.1.0 + 1) (goto j)))
+        (Both (Both (write l q.1.0 k q.0) (write l t.1.0 k t.0))
+          (Both (Both (at l r.1.0 (Rattle.ir.specs.leave [ ssa i ])) (at l (t.1.0 + 1) (Rattle.ir.specs.pop_exception (ssa i))))
+          (Both (eq (sample.Protected.clean (embed (renumber l))) true)
+          (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))))
+fits l ns lp (loop a b) os p =
   let i = p.0 in
   let start : Pos = (i, p.1 + 1) in
   let r = layout a os start in
@@ -151,15 +243,34 @@ fits l ns (loop a b) os p =
   let t = layout b os inner in
   let j = t.1.0 + 1 in
   let k = merge l j in
-  Both (Both (fits l ns a os start) (fits l ns b os inner))
+  Both (Both (fits l ns lp a os start) (fits l ns [ (i, j, k, length ns) ] b os inner))
     (Both (Both (le i r.1.0) (le inner.0 t.1.0))
       (Both (Both (write l r.1.0 k lw.nothing_op) (at l (r.1.0 + 1) (gotoifnot (arg l r.0) j)))
         (Both (at l t.1.0 (goto i))
           (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))
 
+-- A second slot carries the protocol state. Read it afresh at
+-- each test, then replace it only after a successful advance.
+fits l ns lp (cycling later seed a b) os p =
+  let i = p.0 + 1 in
+  let us = l_temp (i - 1) ∷ os in
+  let start : Pos = (i + 1, p.1 + 1 + 1) in
+  let r = layout a us start in
+  let inner : Pos = (r.1.0 + 2, r.1.1) in
+  let t = layout b us inner in
+  let j = t.1.0 + 2 in
+  let s = merge l i in
+  let k = merge l j in
+  Both (Both (fits l ns lp a us start) (fits l ns (targets later lp 0 j k (length ns)) b us inner))
+    (Both (Both (le start.0 r.1.0) (le inner.0 t.1.0))
+      (Both (Both (Both (write l p.0 s (op os seed)) (write l t.1.0 s t.0))
+              (Both (space l ns s) (site l i (l_atom (l_slot (s + 1))))))
+        (Both (Both (write l r.1.0 k lw.nothing_op) (at l (r.1.0 + 1) (gotoifnot (arg l r.0) j)))
+          (Both (at l (t.1.0 + 1) (goto i))
+            (Both (space l ns k) (site l j (l_atom (l_slot (k + 1)))))))))
 abbrev pub root : Linear → Names → Term → Check
 root l ns e =
   let p : Pos = (1, length ns) in
   let r = layout e [] p in
   Both (eq (Rattle.ir.specs.Linear.ordered l) true)
-    (Both (fits l ns e [] p) (at l r.1.0 (ret (arg l r.0))))
+    (Both (Both (fits l ns [] e [] p) (eq (sc.valid true e) true)) (at l r.1.0 (ret (arg l r.0))))

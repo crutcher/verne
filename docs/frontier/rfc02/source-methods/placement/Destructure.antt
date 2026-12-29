@@ -1,0 +1,118 @@
+-- A literal tuple of matching arity uses no iteration. Its operands
+-- are saved before any target is written. A mismatched literal or
+-- another value goes through the same iteration as a nested pattern.
+from Prim.Native.Nat use ℕ, suc, ◌<◌, ◌+◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Bool use Bool, true, false, cond, ◌&&◌, not
+from std.Path use refl, ◌≡◌
+from native.Bool use eqb
+from native.List use length
+from text.TextBytes use bytes
+from Rattle.ir.specs use core
+from Rattle.ir.specs.Linear use LOperand, l_global
+from Rattle.lower.specs.Lower use Build, Ctx
+from Rattle.lower.specs.Scopes use Res
+use Rattle.lower.specs.Lower as lw
+from sample.Evaluate use Names
+from sample.Term use Term, use_at, primitive
+from sample.Placement use Labels, Placed, Result, bind
+from sample.Layout use Env, op
+from sample.Front use Go, refs, destructure
+use sample.Front as ft
+from sample.Patterns use unpack, elements, distribute, literal
+from sample.Unpack use Takes, Valid, take, many
+from sample.OperandsPlaced use Compiler, Correct, Each, each, size, all, lookup, push, tuple
+from sample.Target use Tracks, initial
+
+abbrev pub Payload : (Res → Type 0) → Res → Option (List Res) → Type 0
+Payload P v none = P v
+Payload P v (some vs) = Each P vs
+
+abbrev pub Supported : Names → ℕ → (Res → Type 0) → Res → Res → Type 0
+Supported ns n P p v =
+  let ps = (lw.rspine p).1 in Each (Valid ns n) ps × Payload P v (literal ps v)
+
+-- The original stack is now under i saved assignments. It contains
+-- the remaining values above an arbitrary suffix.
+abbrev pub Under : ℕ → Env → Env → Type 0
+Under i os old = (k : ℕ) → op os (use_at (i + k)) ≡ op old (use_at k)
+
+pub shift : (i : ℕ) (x : LOperand) (os old : Env) → Under i os old → Under (suc i) (x ∷ os) old
+shift i x os old h k = let e : suc i + k ≡ suc (i + k) = omega in rw e (h k)
+
+mod _ (ns : Names) (lp : Labels) (n : ℕ) where
+  assign : (ps : List Res) (xs : Env) (os old : Env) (i : ℕ) (b : Build) (t : Term) (r : Result) →
+    length ps ≡ length xs → Under i os (push xs old) → Each (Takes ns lp n) ps →
+    Placed ns lp t (push xs os) (lw.assign_each (lw.unpack n) ps xs b) r →
+    Placed ns lp (distribute (unpack n) ps i t) os b r
+  assign [] [] os old i b t r len prev ok done = done
+  assign [] (x ∷ xs) os old i b t r len prev ok done = absurd omega
+  assign (q ∷ qs) [] os old i b t r len prev ok done = absurd omega
+  assign (q ∷ qs) (x ∷ xs) os old i b t r len prev ok done =
+    let a = lw.unpack n q x b in
+    let same : length qs ≡ length xs = omega in
+    let h : op os (use_at (i + length qs)) ≡ x = grind (same, prev (length xs), lookup xs x old) in
+    bind ns lp (unpack n q (i + length qs)) (distribute (unpack n) qs (suc i) t) os b (x, a) r
+      (ok.0 (i + length qs) os b x h)
+      (assign qs xs (x ∷ os) (x ∷ old) (suc i) a t r same (shift i x os (push xs (x ∷ old)) prev) ok.1 done)
+
+mod _ (ns : Names) (n : ℕ) (read : Go) (go : Compiler) (c : Ctx) (d : ft.Ctx) (os : Env) (b : Build)
+  (tr : Tracks d c os) (P : Res → Type 0) (ih : (x : Res) → P x → Correct ns read go c x)
+  (ps : List Res) (v : Res) (ok : Each (Takes ns (Ctx.loops c) n) ps) where
+
+  abbrev Goal : Option (List Res) → Result → Type 0
+  Goal q r = Payload P v q → Placed ns (Ctx.loops c) (destructure read d n ps v q) os b r
+
+  abbrev whole : Result
+  whole = lw.whole_node go (lw.unpack n) c ps v b
+
+  abbrev direct : List Res → Result
+  direct vs =
+    let q = lw.values go c vs b in
+    lw.call_of (l_global core (bytes "tuple")) q.0 (lw.assign_each (lw.unpack n) ps q.0 q.1)
+
+  iterate : Goal none whole
+  iterate hv =
+    let q = go c v b in
+    bind ns (Ctx.loops c) (read d v) (elements (unpack n) ps 0 1 false) os b q whole
+      (ih v hv d os b tr) (many ns (Ctx.loops c) n ps 0 1 false (q.0 ∷ os) q.1 q.0 refl ok)
+
+  matching : (vs : List Res) → length vs ≡ length ps → Goal (some vs) (direct vs)
+  matching vs len hv =
+    let lp = Ctx.loops c in
+    let q = lw.values go c vs b in
+    let us = push q.0 os in
+    let a = lw.assign_each (lw.unpack n) ps q.0 q.1 in
+    let t = primitive (bytes "tuple") (refs (length vs)) in
+    let eq = size ns read go c vs b in
+    let prev : Under 0 us us = λ k. let e : 0 + k ≡ k = omega in rw e refl in
+    let last = tuple ns lp (length vs) q.0 us a eq in
+    let binders = assign ns lp n ps q.0 us os 0 q.1 t (direct vs) (grind (len, eq)) prev ok last in
+    all ns read go c d vs os 0 b (distribute (unpack n) ps 0 t) (direct vs) (initial d c os tr)
+      (each P (Correct ns read go c) ih vs hv) binders
+
+  choose : (vs : List Res) (yes : Bool) → (eqb (length vs) (length ps) && not (lw.has_assign vs)) ≡ yes →
+    Goal (cond yes (some vs) none) (cond yes (direct vs) whole)
+  choose vs true h = matching vs (grind h)
+  choose vs false h = iterate
+
+  select : (q : Option (List Res)) →
+    Goal (elim q [ | some vs ↦ cond (eqb (length vs) (length ps) && not (lw.has_assign vs)) (some vs) none
+                  | none ↦ none ])
+      (elim q [ | some vs ↦ cond (eqb (length vs) (length ps) && not (lw.has_assign vs)) (direct vs) whole
+                | none ↦ whole ])
+  select none = iterate
+  select (some vs) = choose vs (eqb (length vs) (length ps) && not (lw.has_assign vs)) refl
+
+pub place : (ns : Names) (small : length ns < lw.top) (n : ℕ) (read : Go) (go : Compiler) (c : Ctx)
+  (d : ft.Ctx) (os : Env) (b : Build) → Tracks d c os → (P : Res → Type 0) →
+  ((x : Res) → P x → Correct ns read go c x) → (p v : Res) → Supported ns n P p v →
+  let ps = (lw.rspine p).1 in
+  Placed ns (Ctx.loops c) (destructure read d n ps v (literal ps v)) os b
+    (lw.destructure_node go (lw.unpack n) c p v b)
+place ns small n read go c d os b tr P ih p v h =
+  let ps = (lw.rspine p).1 in
+  let lp = Ctx.loops c in
+  let ok = each (Valid ns n) (Takes ns lp n) (take ns lp small n) ps h.0 in
+  select ns n read go c d os b tr P ih ps v ok (lw.tuple_lit v) h.1

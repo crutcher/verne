@@ -1,0 +1,125 @@
+-- The two cleanup orders in Lower have the same effect. A jump
+-- pops before leaving. A return leaves before popping. Only the
+-- innermost handlers and the exceptions above the saved mark go.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌
+from std.Bool use Bool, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from native.List use length, lengths, get_or, take
+from std.Path use refl, ap, ◌≡◌, ◌∙◌
+from Rattle.base.specs use int
+from Rattle.ir.specs use ssa, leave, pop_exception
+from Rattle.ir.specs.Linear use Linear, LOperand, l_pop_exception, l_leave, operands, renumber, tables
+from Rattle.xir.specs use embed, julia
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Machine, Frame, Answers, Handler, handlers, excs, with_handling,
+  stmt_at, told_m, failure
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+from Rattle.eval.specs.Lemmas.Trace use quiet_m-after
+from Rattle.eval.specs.Lemmas.Walk use at
+from Rattle.lower.specs.Lower use Build, Ctx, handlers_of, outer_catch, exit_blocks, exit_all, leave_all, pop_to
+from sample.Handling use take-back, pop-walk
+from sample.Evaluate use Names
+from sample.Replay use walk, append, continue
+use sample.Replay as run
+from sample.Transfer use Suffix
+from sample.Placement use n, at-item, step, Within
+from sample.Labels use unemit
+from sample.Layout use arg
+
+abbrev pub leaves : List LOperand → ℕ
+leaves [] = 0
+leaves (x ∷ xs) = 1
+
+abbrev pub pops : Option LOperand → ℕ
+pops none = 0
+pops (some _) = 1
+
+-- m is the state just outside the crossed blocks. q is the state
+-- at the exit. Neither slots nor the process have to agree.
+abbrev pub Open : Machine → Machine → List LOperand → Type 0
+Open m q hs = (ys : List Handler) × (handlers q ≡ handlers m ++ ys) × (length ys ≡ length hs)
+
+abbrev pub Mark : Linear → Machine → Machine → Option LOperand → Type 0
+Mark l m q none = excs q ≡ excs m
+Mark l m q (some h) = Suffix m q × ((i : ℕ) × (arg l h ≡ ssa i)
+  × (get_or (Frame.values (Machine.frame q)) (i - 1) none ≡ some (int (length (excs m)))))
+
+abbrev pub cleared : Machine → Machine → Machine
+cleared m q = with_handling (handlers m) (excs m) q
+
+arity : (ts : List ℕ) (hs : List LOperand) → length (operands ts hs) ≡ length hs
+arity ts [] = refl
+arity ts (x ∷ xs) = grind (arity ts xs, lengths)
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (l : Linear) (ns : Names) (s : S) where
+  abbrev ci : Code
+  ci = embed (renumber l)
+
+  -- Include placement so that this result composes backwards from
+  -- any suffix of the final, renumbered program.
+  abbrev pub Runs : Build → Build → ℕ → Machine → Machine → Type 0
+  Runs b c k q t = Within ns l c → Within ns l b ×
+    (walk fa bs d f ci k (n b + 1) (q, s) ≡ (at (n c + 1) t, s))
+
+  pub join : (b c e : Build) (i j : ℕ) (q t u : Machine) →
+    Runs b c i q t → Runs c e j t u → Runs b e (i + j) q u
+  join b c e i j q t u first last w =
+    let h = last w in
+    let g = first h.0 in
+    let r = run.step fa bs d f ci in
+    (g.0, append ci (λ _. false) r i j (n b + 1) (q, s) ∙
+      ap (continue ci (λ _. false) r j) g.1 ∙ h.1)
+
+  drop : (m q : Machine) (hs : List LOperand) (b : Build) → Open m q hs →
+    Runs b (leave_all hs b) (leaves hs) q (with_handling (handlers m) (excs q) q)
+  unfolding told_m failure Rattle.eval.specs.Binding.tell_all
+  drop m q [] b ([], eq, size) w = (w, rw (← (eq ∙ std.List.append-nil (handlers m))) refl)
+  drop m q [] b (y ∷ ys, eq, size) w = absurd (grind (lengths, size))
+  drop m q (x ∷ xs) b (ys, eq, size) w =
+    let hs = x ∷ xs in
+    let st = l_leave hs in
+    let site : stmt_at ci (n b + 1) ≡ some (julia (leave (operands (tables l).0 hs))) = at-item b st l w.0 in
+    let num : length (handlers q) - length (operands (tables l).0 hs) ≡ length (handlers m) =
+      grind (arity (tables l).0 hs, lengths, size, eq) in
+    let back : take (length (handlers q) - length (operands (tables l).0 hs)) (handlers q) ≡ handlers m =
+      rw (num, eq) (take-back (handlers m) ys) in
+    let inc : n (leave_all hs b) + 1 ≡ suc (n b + 1) = omega (step b st) in
+    (unemit ns l b st w,
+      rw (site, inc, back) (ap (λ v. (at (suc (n b + 1)) (with_handling (handlers m) (excs q) v), s)) (quiet_m-after q)))
+
+  restore : (m q : Machine) (h : Option LOperand) (b : Build) → Mark l m q h →
+    Runs b (pop_to h b) (pops h) q (with_handling (handlers q) (excs m) q)
+  restore m q none b eq w = (w, rw (← eq) refl)
+  restore m q (some h) b ((ys, ext), (i, is, token)) w =
+    let st = l_pop_exception h in
+    let site : stmt_at ci (n b + 1) ≡ some (julia (pop_exception (ssa i))) =
+      rw (← is) (at-item b st l w.0) in
+    (unemit ns l b st w, rw (step b st) (pop-walk fa bs d f ci i (n b + 1) m s q ys site ext token))
+
+  -- The stored mark survives leave, even with several live handlers.
+  later : (m q : Machine) (h : Option LOperand) → Mark l m q h →
+    Mark l m (with_handling (handlers m) (excs q) q) h
+  later m q none a = a
+  later m q (some h) a = a
+
+  pub jump : (ts : List (Bool × LOperand)) (b : Build) (m q : Machine) →
+    Open m q (handlers_of ts) → Mark l m q (outer_catch ts) →
+    Runs b (exit_blocks ts b) (pops (outer_catch ts) + leaves (handlers_of ts)) q (cleared m q)
+  jump ts b m q hs es =
+    let h = outer_catch ts in
+    let ls = handlers_of ts in
+    let u = with_handling (handlers q) (excs m) q in
+    join b (pop_to h b) (exit_blocks ts b) (pops h) (leaves ls) q u (cleared m q)
+      (restore m q h b es) (drop m u ls (pop_to h b) hs)
+
+  pub returning : (c : Ctx) (b : Build) (m q : Machine) →
+    let ts = Ctx.tries c in
+    Open m q (handlers_of ts) → Mark l m q (outer_catch ts) →
+    Runs b (exit_all c b) (leaves (handlers_of ts) + pops (outer_catch ts)) q (cleared m q)
+  returning c b m q hs es =
+    let h = outer_catch (Ctx.tries c) in
+    let ls = handlers_of (Ctx.tries c) in
+    let u = with_handling (handlers m) (excs q) q in
+    join b (leave_all ls b) (exit_all c b) (leaves ls) (pops h) q u (cleared m q)
+      (drop m q ls b hs) (restore m u h (leave_all ls b) (later m q h es))

@@ -1,0 +1,204 @@
+-- The rest of keyword lowering after the first pass. Build the
+-- NamedTuple type from symbol literals, construct the named tuple,
+-- read the remaining positional arguments, then fetch the callee.
+from Prim.Native.Nat use ℕ, suc, ◌+◌
+from native.List use length
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Path use refl, subst, ◌≡◌
+from text.TextBytes use bytes
+from Rattle.base.specs use symbol
+from Rattle.ir.specs.Linear use LOperand, l_atom, l_call, l_global, l_temp
+from Rattle.ir.specs use core
+from Rattle.lower.specs.Scopes use Res
+from Rattle.lower.specs.Lower use Build, Ctx, emit, Arg, arg_later, arg_op, arg_ops, call_of,
+  CallArg, blocks_of, kw_node, kw_type, sym_ops, prep
+use Rattle.lower.specs.Lower as lw
+from sample.Keyword use Plan, Plans, actual, later, gather, combine, finish, invoke, keys, kind, refs, over
+use sample.Keyword as kw
+use sample.Front as ft
+from sample.Term use lit, fixed, use_at, save, primitive, call
+from sample.Evaluate use Names
+from sample.Refine use ext-refl
+from sample.Layout use Env, op, ops
+from sample.OperandsPlaced use Compiler, Each, Correct, push, lookup, next, tuple, builtin
+from sample.Placement use Labels, Result, Placed, bind, single, pair, here
+from sample.Target use Tracks, initial, shift
+from sample.Preparation use reader, Valid, weaken, simple, more, raised
+use sample.Preparation as pre
+
+-- A callee plan gives the same operand under every extension of
+-- the temporary stack that still tracks the source context.
+abbrev pub Callee : Names → ft.Ctx → Ctx → Plan → LOperand → Type 0
+Callee ns d c f x = (j : ℕ) (os : Env) (b : Build) → Tracks (ft.under d j) c os →
+  Placed ns (Ctx.loops c) (f j) os b (emit (l_atom x) b)
+
+symbols : (os : Env) (xs : Names) → ops os (map (λ x. lit (symbol x)) xs) ≡ sym_ops xs
+symbols os [] = refl
+symbols os (x ∷ xs) = rw (symbols os xs) refl
+
+-- A saved copy of the callee sits above the positional arguments.
+pub args : (x : LOperand) (xs os : Env) → ops (x ∷ push xs os) (over (length xs)) ≡ xs
+args x [] os = refl
+args x (y ∷ ys) os = rw (lookup ys y os, args x ys (y ∷ os)) refl
+
+abbrev result : LOperand → LOperand → Env × Build → Result
+result x nt p =
+  let g = emit (l_atom x) p.1 in
+  call_of (l_global core (bytes "kwcall")) (nt ∷ g.0 ∷ p.0) g.1
+
+mod _ (ns : Names) (lp : Labels) where
+  names : (xs : Names) (os : Env) (b : Build) →
+    Placed ns lp (keys xs) os b (call_of (l_global core (bytes "tuple")) (sym_ops xs) b)
+  names xs os b = subst (λ ys. Placed ns lp (keys xs) os b (call_of (l_global core (bytes "tuple")) ys b))
+    (symbols os xs) (builtin ns lp (bytes "tuple") (map (λ x. lit (symbol x)) xs) os b)
+
+  type : (o : LOperand) (os : Env) (b : Build) →
+    Placed ns lp kind (o ∷ os) b
+      (call_of (l_global core (bytes "apply_type")) [ l_global core (bytes "NamedTuple"), o ] b)
+  type o os b =
+    let f = bytes "NamedTuple" in
+    let g = bytes "apply_type" in
+    let op = l_global core f in
+    let r = call_of (l_global core g) [ op, o ] b in
+    bind ns lp (fixed core f) (primitive g [ use_at 0, use_at 1 ]) (o ∷ os) b (op, b) r
+      (ext-refl b, λ l good w safe. (refl, refl))
+      (builtin ns lp g [ use_at 0, use_at 1 ] (op ∷ o ∷ os) b)
+
+  construct : (os : Env) (b : Build) (v : LOperand) (k m : ℕ) →
+    op os (use_at m) ≡ l_temp k →
+    Placed ns lp (call (use_at (suc m)) [ use_at 0 ]) (v ∷ os) b (call_of (l_temp k) [ v ] b)
+  construct os b v k m h =
+    let st = l_call [ l_temp k, v ] in
+    single ns lp (call (use_at (suc m)) [ use_at 0 ]) (v ∷ os) b st (emit st b).0 (next ns b st)
+      (λ l ready names tail. rw h (pair (here b st l ready tail) refl))
+
+  invoke-ok : (f : Plan) (i : ℕ) (x nt : LOperand) (ps os : Env) (b : Build) →
+    Placed ns lp (f (length ps + i)) (push ps (nt ∷ os)) b (emit (l_atom x) b) →
+    Placed ns lp (invoke f i (length ps)) (push ps (nt ∷ os)) b (result x nt (ps, b))
+  invoke-ok f i x nt ps os b callee =
+    let g = emit (l_atom x) b in
+    let us = push ps (nt ∷ os) in
+    let st = l_call (l_global core (bytes "kwcall") ∷ nt ∷ g.0 ∷ ps) in
+    let t = primitive (bytes "kwcall") (use_at (suc (length ps)) ∷ use_at 0 ∷ over (length ps)) in
+    bind ns lp (f (length ps + i)) t us b g (result x nt (ps, b)) callee
+      (single ns lp t (g.0 ∷ us) g.1 st (emit st g.1).0 (next ns g.1 st)
+        (λ l ready names tail. rw (lookup ps nt os, args g.0 ps (nt ∷ os))
+          (here g.1 st l ready tail)))
+
+mod _ (go : Compiler) (c : Ctx) where
+  -- Block entries follow inline keywords and all read late.
+  combined : (ins : List Arg) (bs : List Res) (b : Build) →
+    let a = arg_ops go c ins b in
+    let z = lw.values go c bs a.1 in
+    arg_ops go c (ins ++ map arg_later bs) b ≡ (a.0 ++ z.0, z.1)
+  combined [] [] b = refl
+  combined [] (x ∷ bs) b = rw (combined [] bs (go c x b).1) refl
+  combined (a ∷ ins) bs b = rw (combined ins bs (arg_op go c a b).1) refl
+
+  abbrev rest : LOperand → LOperand → List Arg → Env × Build → Result
+  rest x ty pos ks =
+    let vt = call_of (l_global core (bytes "tuple")) ks.0 ks.1 in
+    let nt = call_of ty [ vt.0 ] vt.1 in
+    result x nt.0 (arg_ops go c pos nt.1)
+
+mod _ (ns : Names) (read : ft.Go) (go : Compiler) (c : Ctx) (d : ft.Ctx) where
+  abbrev Good : ℕ → Env → Plans → List Arg → Type 0
+  Good = Valid ns read go c d
+
+  extend : (i : ℕ) (os : Env) (ks : Plans) (ins : List Arg) (bs : List Res) →
+    Good i os ks ins → Each (Correct ns read go c) bs →
+    Good i os (ks ++ map (later (reader read d)) bs) (ins ++ map arg_later bs)
+  extend i os [] [] [] a h = tt
+  extend i os [] [] (x ∷ bs) a h =
+    (simple ns read go c d i os x h.0, extend i os [] [] bs a h.1)
+  extend i os (k ∷ ks) (a ∷ ins) bs ok h = (ok.0, extend i os ks ins bs ok.1 h)
+  extend i os ks ins bs a h = absurd a
+
+  double : (i : ℕ) (os : Env) (u v : LOperand) (fs : Plans) (args : List Arg) →
+    Good i os fs args → Good (suc (suc i)) (v ∷ u ∷ os) fs args
+  double i os u v fs args h =
+    let q = weaken ns read go c d i os (suc i) (u ∷ os) fs args (more i os u) h in
+    weaken ns read go c d (suc i) (u ∷ os) (suc (suc i)) (v ∷ u ∷ os) fs args (more (suc i) (u ∷ os) v) q
+
+  mod _ (f : Plan) (x : LOperand) (callee : Callee ns d c f x) where
+    final : (nt : LOperand) (ps : Plans) (pos : List Arg) (i : ℕ) (os : Env) (b : Build) →
+      Tracks (ft.under d i) c (nt ∷ os) → Good i (nt ∷ os) ps pos →
+      Placed ns (Ctx.loops c) (finish f i ps) (nt ∷ os) b (result x nt (arg_ops go c pos b))
+    final nt ps pos i os b tr h =
+      let p = arg_ops go c pos b in
+      pre.gather ns read go c d ps pos i (invoke f i (length ps)) (nt ∷ os) b (result x nt p) tr h
+        (rw (pre.size ns read go c d i (nt ∷ os) ps pos b h)
+          (invoke-ok ns (Ctx.loops c) f i x nt p.0 os p.1
+            (callee (length p.0 + i) (push p.0 (nt ∷ os)) p.1 (raised d c (nt ∷ os) p.0 i tr).1)))
+
+    -- The two saves are for the plain tuple and the constructed
+    -- NamedTuple. At this point the type is just below the values.
+    pair-up : (k m i : ℕ) (ps : Plans) (pos : List Arg) (ks os : Env) (b : Build) →
+      m ≡ length ks → Tracks (ft.under d i) c (l_temp k ∷ os) → Good i (l_temp k ∷ os) ps pos →
+      Placed ns (Ctx.loops c) (combine f i m ps) (push ks (l_temp k ∷ os)) b (rest go c x (l_temp k) pos (ks, b))
+    pair-up k m i ps pos ks os b len tr h =
+      let ty = l_temp k in
+      let j = length ks + i in
+      let us = push ks (ty ∷ os) in
+      let vt = call_of (l_global core (bytes "tuple")) ks b in
+      let nt = call_of ty [ vt.0 ] vt.1 in
+      let a = raised d c (ty ∷ os) ks i tr in
+      let z = shift d c us vt.0 j a.1 in
+      let w = shift d c (vt.0 ∷ us) nt.0 (suc j) z in
+      let e = weaken ns read go c d i (ty ∷ os) j us ps pos a.0 h in
+      let q = double j us vt.0 nt.0 ps pos e in
+      let t = call (use_at (suc (length ks))) [ use_at 0 ] in
+      let y = finish f (suc (suc j)) ps in
+      let r = rest go c x ty pos (ks, b) in
+      rw len (bind ns (Ctx.loops c) (primitive (bytes "tuple") (refs (length ks))) (save t y) us b vt r
+        (tuple ns (Ctx.loops c) (length ks) ks (ty ∷ os) b refl)
+        (bind ns (Ctx.loops c) t y (vt.0 ∷ us) vt.1 nt r
+          (construct ns (Ctx.loops c) us vt.1 vt.0 k (length ks) (lookup ks ty os))
+          (final nt.0 ps pos (suc (suc j)) (vt.0 ∷ us) nt.1 w q)))
+
+    collect : (k i : ℕ) (ks ps : Plans) (ins pos : List Arg) (os : Env) (b : Build) →
+      Tracks (ft.under d i) c (l_temp k ∷ os) →
+      Good i (l_temp k ∷ os) ks ins → Good i (l_temp k ∷ os) ps pos →
+      Placed ns (Ctx.loops c) (gather ks i (combine f i (length ks) ps)) (l_temp k ∷ os) b
+        (rest go c x (l_temp k) pos (arg_ops go c ins b))
+    collect k i ks ps ins pos os b tr inline a =
+      let vs = arg_ops go c ins b in
+      let eq = pre.size ns read go c d i (l_temp k ∷ os) ks ins b inline in
+      pre.gather ns read go c d ks ins i (combine f i (length ks) ps) (l_temp k ∷ os) b
+        (rest go c x (l_temp k) pos vs) tr inline
+        (pair-up k (length ks) i ps pos vs.0 os vs.1 eq tr a)
+
+    build : (xs : Names) (bs : List Res) (i : ℕ) (ks ps : Plans) (ins pos : List Arg) (os : Env) (b : Build) →
+      Tracks (ft.under d i) c os → Good i os ks ins → Good i os ps pos →
+      Each (Correct ns read go c) bs →
+      let ty = kw_type xs b in
+      let ki = arg_ops go c ins ty.1 in
+      let kb = lw.values go c bs ki.1 in
+      Placed ns (Ctx.loops c) (kw.build (reader read d) f xs bs i ks ps) os b (rest go c x ty.0 pos (ki.0 ++ kb.0, kb.1))
+    build xs bs i ks ps ins pos os b tr inline a blocks =
+      let t = call_of (l_global core (bytes "tuple")) (sym_ops xs) b in
+      let ty = kw_type xs b in
+      let j = suc (suc i) in
+      let vs = ks ++ map (later (reader read d)) bs in
+      let all = ins ++ map arg_later bs in
+      let track = shift d c (t.0 ∷ os) ty.0 (suc i) (shift d c os t.0 i tr) in
+      let h = extend i os ks ins bs inline blocks in
+      let v = double i os t.0 ty.0 vs all h in
+      let p = double i os t.0 ty.0 ps pos a in
+      let last = gather vs j (combine f j (length vs) ps) in
+      let r = rest go c x ty.0 pos (arg_ops go c all ty.1) in
+      subst (λ q. Placed ns (Ctx.loops c) (kw.build (reader read d) f xs bs i ks ps) os b
+        (rest go c x ty.0 pos q)) (combined go c ins bs ty.1)
+        (bind ns (Ctx.loops c) (keys xs) (save kind last) os b t r (names ns (Ctx.loops c) xs os b)
+          (bind ns (Ctx.loops c) kind last (t.0 ∷ os) t.1 ty r (type ns (Ctx.loops c) t.0 os t.1)
+            (collect (Build.temps t.1) j vs ps all pos (t.0 ∷ os) ty.1 track v p)))
+
+    pub send : (xs : List CallArg) (ys : Names) (os : Env) (b : Build) →
+      Tracks d c os → Each (Correct ns read go c) (actual xs) → Each (Correct ns read go c) (blocks_of xs) →
+      Placed ns (Ctx.loops c) (kw.send (reader read d) f xs ys) os b (kw_node go c x xs ys b)
+    send xs ys os b tr h blocks =
+      let p = prep go c xs b in
+      pre.prepare ns read go c d xs 0 (kw.build (reader read d) f ys (blocks_of xs)) os b
+        (kw_node go c x xs ys b) (initial d c os tr) h
+        (λ i us ks ps past track inline pos.
+          build ys (blocks_of xs) i ks ps p.0.0 p.0.1 us p.1 track inline pos blocks)

@@ -1,0 +1,886 @@
+//! A diagnostic mirror of ImportTest.check with platform answers for the pinned run corpus.
+//! It uses the compiled evaluator to obtain each next prefix process.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use ast::{Expr, Lit};
+use base::values::Outcome;
+use eval::eval_ir::Root;
+use eval::process::Process;
+use eval::store;
+use ir::linear::{Item, Linear, LStmt};
+use lexer::scan::same;
+use lexer::token::Kind;
+use lower::{PType, closures, linearize, run, scopes};
+use lower::linearize::{Def, FUEL};
+use lower::scopes::Res;
+use syntax::tree::Head;
+
+type Reason = (&'static str, String, String);
+type Check = Result<(), Reason>;
+
+fn why(kind: &'static str, detail: &str) -> Reason {
+    (kind, detail.to_string(), String::new())
+}
+
+fn head_name(h: Head) -> &'static str {
+    match h {
+        Head::Token(k) => match lexer::names::names(k) {
+            Some((name, _)) => name,
+            None => "UnicodeOperator",
+        },
+        Head::Block => "Block",
+        Head::Call => "Call",
+        Head::Dotcall => "Dotcall",
+        Head::Comparison => "Comparison",
+        Head::Curly => "Curly",
+        Head::Juxtapose => "Juxtapose",
+        Head::StringLit => "StringLit",
+        Head::Cmdstring => "Cmdstring",
+        Head::CharLit => "CharLit",
+        Head::Macrocall => "Macrocall",
+        Head::Parameters => "Parameters",
+        Head::Toplevel => "Toplevel",
+        Head::Tuple => "Tuple",
+        Head::Ref => "Ref",
+        Head::Vect => "Vect",
+        Head::Parens => "Parens",
+        Head::Importpath => "Importpath",
+        Head::Braces => "Braces",
+        Head::Bracescat => "Bracescat",
+        Head::Hcat => "Hcat",
+        Head::Vcat => "Vcat",
+        Head::Ncat => "Ncat",
+        Head::TypedHcat => "TypedHcat",
+        Head::TypedVcat => "TypedVcat",
+        Head::TypedNcat => "TypedNcat",
+        Head::Row => "Row",
+        Head::Nrow => "Nrow",
+        Head::Generator => "Generator",
+        Head::Filter => "Filter",
+        Head::Iteration => "Iteration",
+        Head::Comprehension => "Comprehension",
+        Head::TypedComprehension => "TypedComprehension",
+        Head::MacroName => "MacroName",
+        Head::Wrapper => "Wrapper",
+        Head::DotEq => "DotEq",
+        Head::DotOpEq => "DotOpEq",
+        Head::DotAndAnd => "DotAndAnd",
+        Head::DotOrOr => "DotOrOr",
+        Head::DotPrime => "DotPrime",
+        Head::StrMacroName => "StrMacroName",
+        Head::CmdMacroName => "CmdMacroName",
+        Head::Placeholder => "Placeholder",
+        Head::Error => "Error",
+        Head::Tombstone => "Tombstone",
+        Head::ErrorInvalidEscapeSequence => "ErrorInvalidEscapeSequence",
+        Head::ErrorNumericOverflow => "ErrorNumericOverflow",
+        Head::ErrorOverLongCharacter => "ErrorOverLongCharacter",
+        Head::OpEq => "OpEq",
+        Head::DotsIdentifier => "DotsIdentifier",
+        Head::Splat => "Splat",
+    }
+}
+
+// Constructor names in Rattle.lower.specs.Scopes.
+fn shape(x: &Res) -> &'static str {
+    match x {
+        Res::Lit(_) => "r_lit",
+        Res::Quoted(_) => "r_quoted",
+        Res::CoreRef(_) => "r_core",
+        Res::SsaLet(..) => "r_ssa_let",
+        Res::Where(..) => "r_where",
+        Res::Static(_) => "r_static",
+        Res::SsaRef(_) => "r_ssa_ref",
+        Res::Head(_) => "r_head",
+        Res::Named(_) => "r_named",
+        Res::Kw => "r_kw",
+        Res::App(_) => "r_app",
+        Res::Slot(_) => "slot",
+        Res::Global(_) => "global",
+        Res::SetSlot(..) => "set_slot",
+        Res::SetGlobal(..) => "set_global",
+        Res::Block(..) => "block",
+        Res::Init(..) => "init",
+        Res::Loop(..) => "loop",
+        Res::TakeSlot(_) => "take_slot",
+        Res::TakeGlobal(_) => "take_global",
+        Res::Seq(_) => "r_seq",
+        Res::Destructure(_) => "r_destructure",
+        Res::Elem => "r_elem",
+        Res::Void => "void",
+        Res::FnDecl(_) => "r_fn_decl",
+        Res::TypeDecl(..) => "r_type_decl",
+        Res::StructDecl(..) => "r_struct_decl",
+        Res::New(..) => "r_new",
+        Res::Method(..) => "r_method",
+        Res::Closure(..) => "r_closure",
+        Res::More(..) => "r_more",
+        Res::ClosureNew(..) => "r_closure_new",
+        Res::Types(_) => "r_types",
+        Res::Const(_) => "r_const",
+        Res::Top(_) => "r_top",
+        Res::Gtype(_) => "r_gtype",
+        Res::Foreign(_) => "r_foreign",
+        Res::Bad => "r_bad",
+    }
+}
+
+fn spine(x: &Res) -> (&Res, Vec<&Res>) {
+    let mut args = Vec::new();
+    let mut h = x;
+    while let Res::App(pair) = h {
+        args.push(&pair.1);
+        h = &pair.0;
+    }
+    args.reverse();
+    (h, args)
+}
+
+// The optional diagnostic shows the binder or callee and the two
+// nearest subforms of the first rejection. It never drives a decision.
+fn extra(kind: &'static str, detail: &str, name: &str, left: String, right: String) -> Reason {
+    (kind, detail.to_string(), format!("{}\t{}\t{}", name, left, right))
+}
+
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap_or("?")
+}
+
+fn subform(x: &Res) -> String {
+    let (h, args) = spine(x);
+    match h {
+        Res::Head(Head::Call) if !args.is_empty() => {
+            let f = args[0];
+            match f {
+                Res::Global(s) | Res::Top(s) | Res::CoreRef(s) =>
+                    format!("Call/{}/{}", shape(f), text(s)),
+                _ => format!("Call/{}", shape(f)),
+            }
+        }
+        Res::Head(k) => head_name(*k).to_string(),
+        Res::SsaLet(t, _) => format!("r_ssa_let/{}", text(t)),
+        Res::Seq(p) => format!("r_seq/{}/{}", shape(&p.0), shape(&p.1)),
+        _ => shape(h).to_string(),
+    }
+}
+
+fn core_reason(f: &[u8], args: &[&Res]) -> Reason {
+    let a = if args.is_empty() { "-".to_string() } else { subform(args[0]) };
+    let b = if args.len() < 2 { "-".to_string() } else { subform(args[1]) };
+    extra("r_core", text(f), text(f), a, b)
+}
+
+fn method_reason(kind: &str, f: &[u8], ts: &[lower::TNode], body: &Res) -> Reason {
+    let first = match ts.first() {
+        Some(lower::TNode::Name(t)) => text(t),
+        _ => "-",
+    };
+    extra("r_method", kind, text(f), first.to_string(), subform(body))
+}
+
+fn reason(x: &Res) -> Reason {
+    let (h, _) = spine(x);
+    match h {
+        Res::SsaLet(name, p) => extra("r_ssa_let", "-", text(name), subform(&p.0), subform(&p.1)),
+        Res::Loop(later, p) => {
+            let name = if *later { "later" } else { "first" };
+            extra("loop", "-", name, subform(&p.0), subform(&p.1))
+        }
+        Res::Head(k) => why("r_head", head_name(*k)),
+        Res::CoreRef(f) => extra("r_core", text(f), text(f), "bare".to_string(), "-".to_string()),
+        _ => why(shape(h), "-"),
+    }
+}
+
+fn good(f: &[u8]) -> Check {
+    if same(f, b"rethrow") { Err(why("rethrow", "-")) } else { Ok(()) }
+}
+
+#[derive(Clone, Copy)]
+struct Context { slots: usize, expanded: bool, guarded: bool }
+
+fn slot(ns: Context, k: usize) -> Check {
+    if k < ns.slots { Ok(()) } else { Err(why("slot", "out of range")) }
+}
+
+fn each(ns: Context, n: u64, xs: &[&Res]) -> Check {
+    for x in xs {
+        detect(ns, n, x)?;
+    }
+    Ok(())
+}
+
+// Recognize.allowed. Lower.classify treats an empty parameters block
+// specially. It contributes neither keywords nor positional arguments.
+fn allowed(ns: Context, n: u64, xs: &[&Res]) -> Check {
+    let Some((callee, args)) = xs.split_first() else {
+        return Err(why("r_head", "empty Call"))
+    };
+    match callee {
+        Res::Foreign(lower::FCallee::Call(_)) if ns.expanded => each(ns, n, args),
+        Res::SsaRef(_) if !ns.expanded => Err(why("Call", "r_ssa_ref")),
+        Res::Global(_) | Res::Slot(_) | Res::SsaRef(_) => {
+            if let Res::Slot(k) = callee {
+                slot(ns, *k)?;
+            }
+            let keywords = ns.expanded;
+            let mut actual = Vec::new();
+            let mut blocks = Vec::new();
+            for a in args {
+                let (h, rest) = spine(a);
+                match h {
+                    Res::Kw if rest.len() == 2 => {
+                        if !keywords { return Err(why("r_kw", "inline")); }
+                        actual.push(rest[1]);
+                    }
+                    Res::Head(Head::Parameters) => {
+                        if !keywords && !rest.is_empty() { return Err(why("r_kw", "Parameters")); }
+                        for e in rest {
+                            let (key, pair) = spine(e);
+                            match key {
+                                Res::Kw if pair.len() == 2 => blocks.push(pair[1]),
+                                _ => blocks.push(e),
+                            }
+                        }
+                    }
+                    _ => actual.push(*a),
+                }
+            }
+            each(ns, n, &actual)?;
+            each(ns, n, &blocks)
+        }
+        Res::Top(f) => {
+            if !ns.expanded || !args.is_empty() { good(f)?; }
+            each(ns, n, args)
+        }
+        Res::CoreRef(f) => {
+            // #new consumes a field count, then evaluates the type and the supplied values.
+            if ns.expanded && same(f, b"#new") {
+                let Some((Res::Lit(Lit::Int(false, l)), rest)) = args.split_first() else {
+                    return Err(core_reason(f, args))
+                };
+                let Some(k) = l.value.to_u64() else { return Err(core_reason(f, args)) };
+                if rest.is_empty() || k == u64::MAX || rest.len() as u64 > k.saturating_add(1) {
+                    return Err(core_reason(f, args));
+                }
+                return each(ns, n, rest);
+            }
+            let ok = if ns.expanded {
+                !same(f, b"kwcall") &&
+                    !same(f, b"apply_type")
+            } else { same(f, b"declare_global") };
+            if !ok { return Err(core_reason(f, args)); }
+            each(ns, n, args)
+        }
+        x => Err(why("Call", shape(x))),
+    }
+}
+
+// Lower.has_assign excludes named tuples from the literal path.
+fn has_assignment(xs: &[&Res]) -> bool {
+    for a in xs {
+        match a {
+            Res::SetSlot(..) | Res::SetGlobal(..) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+// Recognize.heads and its comparison tail, more.
+fn heads(ns: Context, n: u64, x: &Res) -> Check {
+    let (h, args) = spine(x);
+    let m = args.len();
+    match h {
+        Res::Head(Head::Call) => allowed(ns, n, &args),
+        Res::Head(Head::Comparison) if m >= 5 && m % 2 == 1 => {
+            detect(ns, n, args[0])?;
+            let mut i = 1;
+            while i < m {
+                let Res::Global(f) = args[i] else { return Err(reason(x)) };
+                good(f)?;
+                detect(ns, n, args[i + 1])?;
+                i += 2;
+            }
+            Ok(())
+        }
+        Res::Head(Head::Tuple | Head::Vect | Head::Curly) if ns.expanded => {
+            if has_assignment(&args) { return Err(reason(x)); }
+            each(ns, n, &args)
+        }
+        Res::Head(Head::StringLit) if ns.expanded => each(ns, n, &args),
+        Res::Head(Head::Token(Kind::Dot)) if ns.expanded && (m == 2 || m == 3) => each(ns, n, &args),
+        Res::Head(Head::Ref | Head::Block | Head::Toplevel) => each(ns, n, &args),
+        Res::Head(Head::Token(Kind::KwTry)) if ns.expanded && m == 0 => Ok(()),
+        Res::Head(Head::Token(Kind::KwCatch)) if ns.expanded && (m == 2 || m == 3) =>
+            each(Context { slots: ns.slots, expanded: true, guarded: true }, n, &args),
+        Res::Head(Head::Token(Kind::KwContinue)) if ns.expanded && !ns.guarded && m == 0 => Ok(()),
+        Res::Head(Head::Token(Kind::KwReturn | Kind::KwBreak)) if ns.expanded && !ns.guarded && m <= 1 => each(ns, n, &args),
+        Res::Head(Head::Token(Kind::KwWhile | Kind::AmpAmp | Kind::BarBar)) if m == 2 => each(ns, n, &args),
+        Res::Head(Head::Token(Kind::KwIf | Kind::KwElseif)) if m == 2 || m == 3 => each(ns, n, &args),
+        _ => Err(reason(x)),
+    }
+}
+
+fn block(ns: Context, n: u64, ids: &[usize], x: &Res) -> Check {
+    for id in ids {
+        slot(ns, *id)?;
+    }
+    detect(ns, n, x)
+}
+
+// Unpack.Valid checks one level per nested pattern. Each leaf is
+// assigned directly, so it does not consume expression depth.
+fn pattern_targets(ns: Context, n: u64, ps: &[&Res]) -> Check {
+    for p in ps {
+        if n == 0 { return Err(why("fuel", "unpack")); }
+        match p {
+            Res::Slot(k) => slot(ns, *k)?,
+            Res::Global(_) => (),
+            _ => {
+                let (_, children) = spine(p);
+                pattern_targets(ns, n - 1, &children)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn detect(ns: Context, fuel: u64, x: &Res) -> Check {
+    if fuel == 0 { return Err(why("fuel", "detect")); }
+    let n = fuel - 1;
+    match x {
+        Res::Lit(l) => match eval::eval::lit_value(l) {
+            Outcome::Ok(_) => Ok(()),
+            Outcome::Thrown(_) => Err(reason(x)),
+        },
+        Res::Quoted(_) | Res::Global(_) | Res::Void => Ok(()),
+        Res::Slot(k) => slot(ns, *k),
+        Res::CoreRef(f) if ns.expanded => match eval::eval_ir::core_value(f) {
+            Some(_) => Ok(()), None => Err(reason(x)),
+        },
+        Res::Top(f) if ns.expanded => match eval::builtins::intrinsic_of(f) {
+            Some(_) => Ok(()),
+            None => match eval::eval::base_name(f) {
+                Outcome::Ok(_) => Ok(()), Outcome::Thrown(_) => Err(reason(x)),
+            },
+        },
+        Res::SsaRef(_) | Res::Static(_) | Res::Const(_) | Res::Gtype(_) if ns.expanded => Ok(()),
+        Res::ClosureNew(_, cs) if ns.expanded && cs.is_empty() => Ok(()),
+        Res::New(_, ns2, cs) if ns.expanded && ns2.is_empty() && cs.is_empty() => Ok(()),
+        Res::SsaLet(_, p) if ns.expanded => {
+            detect(ns, n, &p.0)?;
+            detect(ns, n, &p.1)
+        }
+        Res::Head(_) | Res::App(_) => heads(ns, n, x),
+        Res::SetSlot(k, v) => {
+            slot(ns, *k)?;
+            detect(ns, n, v)
+        }
+        Res::SetGlobal(_, v) => detect(ns, n, v),
+        Res::Destructure(p) if ns.expanded => {
+            let (_, ps) = spine(&p.0);
+            pattern_targets(ns, n, &ps)?;
+            let (head, vs) = spine(&p.1);
+            match head {
+                Res::Head(Head::Tuple) if vs.len() == ps.len() && !has_assignment(&vs) => each(ns, n, &vs),
+                _ => detect(ns, n, &p.1),
+            }
+        }
+        Res::Seq(p) => {
+            detect(ns, n, &p.0)?;
+            detect(ns, n, &p.1)
+        }
+        Res::Block(ids, body) => block(ns, n, ids, body),
+        Res::Loop(_, p) if ns.expanded => {
+            // Tuple patterns, outer variables and ordinary binders are
+            // all part of the resolved body.
+            detect(ns, n, &p.0)?;
+            detect(ns, n, &p.1)
+        }
+        Res::TakeSlot(k) if ns.expanded => slot(ns, *k),
+        Res::Elem | Res::TakeGlobal(_) if ns.expanded => Ok(()),
+        Res::Init(k, p) => {
+            slot(ns, *k)?;
+            detect(ns, n, &p.0)?;
+            match &p.1 {
+                Res::Block(ids, body) => block(ns, n, ids, body),
+                x => detect(ns, n, x),
+            }
+        }
+        _ => Err(reason(x)),
+    }
+}
+
+// Recognized.size. The count of emitted instructions excludes labels.
+fn size(l: Linear) -> Check {
+    let mut count = 0usize;
+    let mut handler = false;
+    let mut rebind = false;
+    for item in &l.items {
+        if let Item::Item(_, s) = item {
+            count += 1;
+            match s {
+                LStmt::Enter(_) => handler = true,
+                LStmt::DeclareType(..) | LStmt::DeclareStruct(..) | LStmt::DeclareConst(..) |
+                LStmt::ReserveStruct(..) | LStmt::FillStruct(..) | LStmt::DeclareGlobal(..) => rebind = true,
+                _ => (),
+            }
+        }
+    }
+    if handler && rebind { return Err(why("handler", "rebind")); }
+    if count < usize::MAX && l.labels < usize::MAX && l.slotnames.len() < usize::MAX {
+        Ok(())
+    } else {
+        Err(why("size", "-"))
+    }
+}
+
+// InstallShape.flat.
+fn flat(n: u64, x: &Res) -> Check {
+    if n == 0 { return Err(why("fuel", "flat")); }
+    match x {
+        Res::Closure(..) | Res::More(..) => Err(reason(x)),
+        Res::App(p) | Res::Init(_, p) | Res::Loop(_, p) | Res::Seq(p) |
+        Res::SsaLet(_, p) | Res::Destructure(p) => {
+            flat(n - 1, &p.0)?;
+            flat(n - 1, &p.1)
+        }
+        Res::Block(_, r) | Res::SetGlobal(_, r) | Res::SetSlot(_, r) => flat(n - 1, r),
+        _ => Ok(()),
+    }
+}
+
+// Directives.prefix, with the quoted name and literal flag.
+fn declare_global(x: &Res) -> bool {
+    let (h, args) = spine(x);
+    if args.len() != 4 { return false; }
+    let Res::Head(Head::Call) = h else { return false };
+    let Res::CoreRef(f) = args[0] else { return false };
+    let Res::Global(m) = args[1] else { return false };
+    let Res::Quoted(_) = args[2] else { return false };
+    let Res::Lit(Lit::Bool(_)) = args[3] else { return false };
+    same(f, b"declare_global") && same(m, b"Main")
+}
+
+fn const_fields(x: &Res) -> bool {
+    let (h, args) = spine(x);
+    if args.len() < 2 { return false; }
+    let Res::Head(Head::Call) = h else { return false };
+    let Res::CoreRef(f) = args[0] else { return false };
+    if !same(f, b"#constfields") { return false; }
+    match args[1] {
+        Res::Global(_) | Res::Lit(Lit::Nothing) => (),
+        _ => return false,
+    }
+    for a in &args[2..] {
+        let Res::Lit(Lit::Int(false, _)) = a else { return false };
+    }
+    true
+}
+
+fn plain(nodes: &[lower::TNode]) -> bool {
+    for x in nodes {
+        if let lower::TNode::Call(_) = x { return false; }
+    }
+    true
+}
+
+fn atomic(t: &Option<PType>) -> bool {
+    match t {
+        Some(PType::Curly(ns)) | Some(PType::Va(ns)) => plain(ns),
+        _ => true,
+    }
+}
+
+fn variable(x: &[u8], tv: &Res) -> bool {
+    let (h, args) = spine(tv);
+    if args.len() < 2 || args.len() > 4 { return false; }
+    let Res::Head(Head::Call) = h else { return false };
+    let Res::CoreRef(f) = args[0] else { return false };
+    let Res::Quoted(y) = args[1] else { return false };
+    if !same(f, b"TypeVar") || !same(x, y) { return false; }
+    for a in &args[2..] {
+        match a {
+            Res::CoreRef(_) | Res::Global(_) | Res::Static(_) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+// A chain of where binders contributes one subject at this fuel.
+fn parameterized(x: Res) -> Result<Res, Reason> {
+    let (ps, inner) = linearize::where_parts(x);
+    if !linearize::distinct(&linearize::part_names(&ps)) {
+        return Err(why("r_where", "duplicate"));
+    }
+    for p in &ps {
+        if !variable(&p.0, &p.1) { return Err(why("r_where", "bound")); }
+    }
+    match &inner {
+        Res::Method(..) | Res::StructDecl(..) => Ok(inner),
+        _ => Err(why("r_where", shape(&inner))),
+    }
+}
+
+// Match ModuleLine.fixed on an explicit method body. A constructor
+// occupies a position of its own and has no explicit body to check.
+fn fixed(r: &Res) -> bool {
+    let Res::Block(ids, x) = r else { return false };
+    let Res::App(pair) = &**x else { return false };
+    let Res::Head(Head::Block) = &pair.0 else { return false };
+    match &pair.1 {
+        Res::Lit(_) | Res::Quoted(_) | Res::Slot(_) | Res::Void => ids.is_empty(),
+        _ => false,
+    }
+}
+
+// The direct plan is a nonempty function name, no prefix and all
+// parameter annotations absent. Its only additional bound is k <= top,
+// automatic for the count of stored bodies on the 64-bit target.
+// For that plan va_ok and atomic are true. All other definitions
+// use the shared installer, including anonymous and prefixed methods.
+fn decl(n: u64, x: Res, expanded: bool, in_module: bool) -> Check {
+    if n == 0 { return Err(why("fuel", "decl")); }
+    let x = match &x {
+        Res::Where(..) if expanded => parameterized(x)?,
+        _ => x,
+    };
+    match x {
+        Res::Method(f, site, names, ts, r) => {
+            if ts.len() >= usize::MAX || !linearize::va_ok(&ts) {
+                return Err(why("r_method", "parameters"));
+            }
+            for t in &ts {
+                if expanded { continue; }
+                match t {
+                    Some(PType::Curly(nodes)) => return Err(method_reason("tcurly", &f, nodes, &r)),
+                    Some(PType::Va(nodes)) => return Err(method_reason("tva", &f, nodes, &r)),
+                    _ => (),
+                }
+            }
+            if in_module && !fixed(&r) {
+                return Err(why("module", "method body"));
+            }
+            flat(FUEL, &r)?;
+            if let Res::New(..) = &*r { return Err(why("r_new", "method root")); }
+            detect(Context { slots: names.len(), expanded, guarded: false }, FUEL, &r)?;
+            let nargs = if f.is_empty() { ts.len() } else { ts.len() + 1 };
+            let isva = linearize::last_va(&ts);
+            size(linearize::body_of(Def { names, nargs, isva, body: *r, site }))
+        }
+        Res::StructDecl(_, _, sup, _, _, ts, _) if expanded => {
+            if !atomic(&sup) { return Err(why("r_struct_decl", "supertype call")); }
+            for t in &ts {
+                if !atomic(t) { return Err(why("r_struct_decl", "field type call")); }
+            }
+            Ok(())
+        }
+        Res::Global(_) | Res::FnDecl(_) | Res::TypeDecl(..) if expanded => Ok(()),
+        Res::App(_) if expanded && (declare_global(&x) || const_fields(&x)) => Ok(()),
+        Res::SetGlobal(_, x) if expanded => decl(n - 1, *x, expanded, in_module),
+        Res::Seq(p) if expanded => {
+            let (a, b) = *p;
+            decl(n - 1, a, expanded, in_module)?;
+            decl(n - 1, b, expanded, in_module)
+        }
+        // Baseline permits only a declare_global prefix.
+        Res::Seq(p) => {
+            let (a, b) = *p;
+            if !declare_global(&a) {
+                return Err(extra("r_seq", shape(&a), "-", subform(&a), subform(&b)));
+            }
+            if n - 1 <= 6 { return Err(why("fuel", "decl prefix")); }
+            decl(n - 1, b, expanded, in_module)
+        }
+        _ => Err(reason(&x)),
+    }
+}
+
+// LocalTest.ready. Convert nested closures first, then check the exact
+// source body that an invocation will see. Include its receiver in nargs.
+fn local_body(n: u64, t: &[u8], site: usize, names: Vec<Vec<u8>>,
+              ts: &[Option<PType>], body: Res) -> Check {
+    if t.is_empty() || ts.len() >= usize::MAX || !linearize::va_ok(ts) {
+        return Err(why("r_types", "parameters"));
+    }
+    for p in ts {
+        if !atomic(p) { return Err(why("r_types", "signature call")); }
+    }
+    let body = converted(n, body)?;
+    if let Res::New(..) = &body { return Err(why("r_new", "method root")); }
+    detect(Context { slots: names.len(), expanded: true, guarded: false }, FUEL, &body)?;
+    let nargs = ts.len() + 1;
+    let isva = linearize::last_va(ts);
+    size(linearize::body_of(Def { names, nargs, isva, body, site }))
+}
+
+// LocalTest.inner and Lower.strip. A later method reuses its local
+// function's type. No captures or anonymous keyword sorters here.
+fn converted(n: u64, x: Res) -> Result<Res, Reason> {
+    if n == 0 { return Err(why("fuel", "nested closure")); }
+    let k = n - 1;
+    Ok(match x {
+        Res::Closure(t, site, ns, ts, cs, r) => {
+            if !cs.is_empty() || ns.is_empty() { return Err(why("r_closure", "captures or receiver")); }
+            local_body(k, &t, site, ns, &ts, *r)?;
+            Res::ClosureNew(t, cs)
+        }
+        Res::More(t, site, ns, ts, cs, p) => {
+            if !cs.is_empty() { return Err(why("r_more", "captures")); }
+            local_body(k, &t, site, ns, &ts, p.1)?;
+            Res::New(t, Vec::new(), Vec::new())
+        }
+        Res::SetSlot(i, r) => Res::SetSlot(i, Box::new(converted(k, *r)?)),
+        Res::SetGlobal(a, r) => Res::SetGlobal(a, Box::new(converted(k, *r)?)),
+        Res::Block(ids, r) => Res::Block(ids, Box::new(converted(k, *r)?)),
+        Res::App(p) => Res::App(Box::new((converted(k, p.0)?, converted(k, p.1)?))),
+        Res::Init(i, p) => Res::Init(i, Box::new((converted(k, p.0)?, converted(k, p.1)?))),
+        Res::Loop(l, p) => Res::Loop(l, Box::new((converted(k, p.0)?, converted(k, p.1)?))),
+        Res::Seq(p) => Res::Seq(Box::new((converted(k, p.0)?, converted(k, p.1)?))),
+        Res::SsaLet(a, p) => Res::SsaLet(a, Box::new((converted(k, p.0)?, converted(k, p.1)?))),
+        Res::Destructure(p) => Res::Destructure(Box::new((converted(k, p.0)?, converted(k, p.1)?))),
+        other => other,
+    })
+}
+
+// LocalInstall.At. A temporary callee must be in scope for lowering
+// to visit the arguments. The outer call starts with no bindings.
+fn local_install(n: u64, x: &Res, bound: &mut Vec<Vec<u8>>) -> Result<bool, Reason> {
+    if n == 0 { return Err(why("fuel", "local installation")); }
+    match x {
+        Res::Method(f, site, ns, ts, r) => {
+            local_body(FUEL, f, *site, ns.to_vec(), ts, lower::reval::dup_res(r))?;
+            Ok(true)
+        }
+        Res::Closure(..) | Res::More(..) => {
+            converted(FUEL, lower::reval::dup_res(x))?;
+            Ok(true)
+        }
+        Res::SetSlot(_, r) | Res::SetGlobal(_, r) | Res::Block(_, r) => local_install(n - 1, r, bound),
+        Res::Seq(p) => {
+            let left = local_install(n - 1, &p.0, bound)?;
+            let right = local_install(n - 1, &p.1, bound)?;
+            Ok(left || right)
+        }
+        Res::SsaLet(k, p) => {
+            let left = local_install(n - 1, &p.0, bound)?;
+            bound.push(k.to_vec());
+            let result = local_install(n - 1, &p.1, bound);
+            bound.pop();
+            let right = result?;
+            Ok(left || right)
+        }
+        Res::App(_) if declare_global(x) || const_fields(x) => Ok(false),
+        Res::App(_) => {
+            let (head, args) = spine(x);
+            let mut positional = Vec::new();
+            let items = match head {
+                Res::Head(Head::Block) => args.as_slice(),
+                Res::Head(Head::Tuple) if !has_assignment(&args) => args.as_slice(),
+                Res::Head(Head::Ref) => {
+                    let Some((object, indexes)) = args.split_first() else { return Err(reason(x)) };
+                    for index in indexes {
+                        let Res::Lit(_) = index else { return Err(reason(x)) };
+                    }
+                    return local_install(n - 1, object, bound);
+                }
+                Res::Head(Head::Call) => {
+                    let Some((callee, rest)) = args.split_first() else { return Err(reason(x)) };
+                    match callee {
+                        Res::Global(_) | Res::Slot(_) => (),
+                        Res::SsaRef(k) => {
+                            let mut seen = false;
+                            for name in bound.as_slice() { seen |= same(name, k); }
+                            if !seen { return Err(reason(x)); }
+                        }
+                        _ => return Err(reason(x)),
+                    }
+                    for arg in rest {
+                        let (h, fields) = spine(arg);
+                        match h {
+                            Res::Kw if fields.len() == 2 => return Err(reason(x)),
+                            Res::Head(Head::Parameters) if fields.is_empty() => (),
+                            Res::Head(Head::Parameters) => return Err(reason(x)),
+                            _ => positional.push(*arg),
+                        }
+                    }
+                    positional.as_slice()
+                }
+                _ => return Err(reason(x)),
+            };
+            let mut added = false;
+            for arg in items { added |= local_install(n - 1, arg, bound)?; }
+            Ok(added)
+        }
+        Res::Slot(_) | Res::Global(_) | Res::Const(_) | Res::Lit(_) | Res::Quoted(_) => Ok(false),
+        _ => Err(reason(x)),
+    }
+}
+
+// Mirror File.direct. A where-bound struct has no default constructors.
+fn installs(x: &Res) -> bool {
+    match x {
+        Res::Seq(p) => installs(&p.0) || installs(&p.1),
+        Res::Method(..) => true,
+        Res::StructDecl(_, _, _, _, _, _, dc) => *dc,
+        Res::Where(_, p) => has_method(&p.1),
+        _ => false,
+    }
+}
+
+fn has_method(x: &Res) -> bool {
+    match x {
+        Res::Where(_, p) => has_method(&p.1),
+        Res::Method(..) => true,
+        _ => false,
+    }
+}
+
+
+// A user module's ordinary lines currently cover single writes.
+// The RHS is either an immediate operand or one read in that module.
+fn module_atom(x: &Res) -> Check {
+    match x {
+        Res::Lit(_) | Res::Quoted(_) | Res::Void | Res::Global(_) =>
+            detect(Context { slots: 0, expanded: true, guarded: false }, 1, x),
+        _ => Err(why("module", "operand")),
+    }
+}
+
+fn module_write(r: &Res) -> Check {
+    let Res::Block(ids, x) = r else { return Err(why("module", "block")) };
+    if !ids.is_empty() { return Err(why("module", "locals")); }
+    match &**x {
+        Res::Lit(Lit::Nothing) | Res::Void => Ok(()),
+        Res::App(_) if declare_global(x) || const_fields(x) => Ok(()),
+        Res::SetGlobal(_, v) => module_atom(v),
+        Res::SsaLet(key, p) if same(key, b"#const") => match &p.1 {
+            Res::Const(_) => module_atom(&p.0),
+            _ => Err(why("module", "constant")),
+        },
+        _ => Err(why("module", "statement")),
+    }
+}
+
+fn line(p: &Process, e: &Expr, any_defs: bool, expanded: bool) -> Result<bool, Reason> {
+    if run::marker_of(e).is_some() {
+        if expanded { return Ok(false); }
+        return Err(why("marker", "-"));
+    }
+    let in_module = p.current != 0;
+    if in_module && !expanded { return Err(why("module", "-")); }
+    let globals = run::here(p);
+    let c = lower::desugar(ast::copy_expr(e));
+    let install = lower::has_def(&c);
+    let (r, st) = scopes::resolve(&run::names(globals), c);
+    if st.err.is_some() {
+        if expanded { return Ok(false); }
+        return Err(why("resolution", "-"));
+    }
+    if in_module {
+        if p.current == 1 || !eval::process::sealed(store::defs_of(p)) {
+            return Err(why("module", "Base"));
+        }
+        if !install {
+            if p.current < 3 || (p.current - 3) as usize >= store::modules_of(p).len() {
+                return Err(why("module", "missing"));
+            }
+            if !st.names.is_empty() { return Err(why("module", "locals")); }
+            module_write(&r)?;
+            return Ok(false);
+        }
+    }
+    if !install {
+        detect(Context { slots: st.names.len(), expanded, guarded: false }, FUEL, &r)?;
+        size(linearize::lower(&st.names, r))?;
+        return Ok(false);
+    }
+    let mut g = store::naming_of(p).clone();
+    let tree = closures::named(&run::all_names(globals), &mut g, r);
+    if expanded && !in_module {
+        if let Res::Types(x) = &tree { return local_install(FUEL - 1, x, &mut Vec::new()); }
+    }
+    if !st.names.is_empty() { return Err(why("installed locals", shape(&tree))); }
+    let Res::Block(ids, x) = tree else { return Err(reason(&tree)) };
+    if !ids.is_empty() { return Err(why("block", "installed ids")); }
+    if expanded {
+        let added = installs(&x);
+        decl(FUEL - 1, *x, expanded, in_module)?;
+        return Ok(added);
+    }
+    if let Res::StructDecl(..) = &*x {
+        if any_defs { return Err(why("r_struct_decl", "after method")); }
+        return Ok(false);
+    }
+    decl(FUEL - 1, *x, expanded, in_module)?;
+    Ok(true)
+}
+
+fn census(root: Root, base: &Process, path: &str, expanded: bool) {
+    let src = std::fs::read(path).unwrap();
+    let limits = semantics::profile::cli().limits;
+    let Some((nodes, found)) = syntax::validate::try_parse_validated(limits.parse_depth, &src) else {
+        println!("{}\tparse\t0\ttoo large\t-", path);
+        return;
+    };
+    if syntax::validate::has_error(&found) {
+        println!("{}\tparse\t0\tdiagnostic\t-", path);
+        return;
+    }
+    let Some(top) = ast::to_expr(&src, &nodes) else {
+        println!("{}\tparse\t0\tno AST\t-", path);
+        return;
+    };
+    let mut p = base.clone();
+    let mut env = platform::Reference {};
+    let (_, mut rev) = ast::spine(top);
+    let mut any_defs = false;
+    let mut n = 0usize;
+    while let Some(parent) = rev.pop() {
+        let mut kids = run::opened(parent);
+        while let Some(e) = kids.pop() {
+            n += 1;
+            match line(&p, &e, any_defs, expanded) {
+                Err((kind, detail, more)) => {
+                    if !more.is_empty() { eprintln!("{}\t{}\t{}\t{}", path, kind, detail, more); }
+                    println!("{}\treject\t{}\t{}\t{}", path, n, kind, detail);
+                    return;
+                }
+                Ok(adds_def) => any_defs |= adds_def,
+            }
+            let step = if expanded {
+                run::run_one_with(root, limits.fuel, e, p, &mut env)
+            } else {
+                run::run_one(root, limits.fuel, e, p)
+            };
+            match step {
+                run::Step::GoOn(_, after) => p = after,
+                run::Step::Stop(ending, _) => {
+                    let status = match ending {
+                        run::Ended::Ran(Outcome::Thrown(_)) => "throw",
+                        run::Ended::LoweringError(_) if expanded => "lowering",
+                        run::Ended::RanOut => "fuel",
+                        _ => "unexpected",
+                    };
+                    println!("{}\t{}\t{}\t-\t-", path, status, n);
+                    return;
+                }
+            }
+        }
+    }
+    println!("{}\tfinish\t{}\t-\t-", path, n);
+}
+
+fn main() {
+    let base = lower::base_source::base_process();
+    let mut root = Root::Machine;
+    let mut expanded = false;
+    for path in std::env::args().skip(1) {
+        if path == "--recursion" { root = Root::Recursion; }
+        else if path == "--expanded" { expanded = true; }
+        else { census(root, &base, &path, expanded); }
+    }
+}

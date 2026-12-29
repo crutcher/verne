@@ -1,0 +1,129 @@
+-- Entering the normal copy of a finally on a nonlocal exit. Return
+-- saves its value first. Break and continue only need the tag.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from std.Bool use Bool, false
+from std.List use List, ◌∷◌
+from std.Option use Option, none, some
+from native.List use length, lengths, elements, get_or
+from std.Path use refl, ap, ◌≡◌, ◌∙◌
+from Rattle.base.specs use int, ok, Value
+from Rattle.ir.specs.Linear use Linear, LOperand, l_goto, l_assign, l_rhs_atom, l_to_slot,
+  l_literal, renumber, tables
+from Rattle.xir.specs use embed
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Machine, Frame, Answers, put_slot, read
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+from Rattle.eval.specs.Lemmas.Walk use at
+from Rattle.lower.specs.Lower use Build, Ctx, set_to, ret_value, with_fins, enter_finally,
+  handlers_of, outer_catch, exit_blocks, fin_tries
+from sample.Evaluate use Names
+from sample.Replay use walk, append, continue
+use sample.Replay as run
+from sample.Branch use assign-walk, go-walk
+from sample.Placement use n, at-item, step, Within
+from sample.Labels use unemit
+from sample.Layout use arg
+from sample.Unwind use Runs, join, Open, Mark, cleared, leaves, pops, jump
+
+abbrev Exit : Type 0
+Exit = Option Bool
+abbrev Stack : Type 0
+Stack = List (ℕ × ℕ × List Exit)
+
+abbrev pub saves : Exit → ℕ
+saves none = 1
+saves (some _) = 0
+
+abbrev pub saved : Exit → ℕ → Value → Machine → Machine
+saved none r v q = put_slot (r + 1) (some v) q
+saved (some _) r v q = q
+
+abbrev pub tag : List Exit → Value
+tag xs = int (length xs)
+
+abbrev pub pending : Machine → Machine → ℕ → ℕ → Exit → List Exit → Value → Machine
+pending m q t r x xs v = cleared m (put_slot (t + 1) (some (tag (x ∷ xs))) (saved x r v q))
+
+abbrev pub cost : Ctx → ℕ → Exit → ℕ
+cost c k x = let ts = fin_tries k c in
+  ((saves x + 1) + (pops (outer_catch ts) + leaves (handlers_of ts))) + 1
+
+abbrev pub Reads : Linear → Machine → Exit → LOperand → Value → Type 0
+Reads l q none o v = read (embed (renumber l)) (arg l o) q ≡ ok v
+Reads l q (some _) o v = Unit {0}
+
+-- The two slots are reserved before the try. Reading the return
+-- slot after the transfer gets the old value even if locals change.
+abbrev pub holds : Machine → ℕ → Value → Type 0
+holds q k v = get_or (Frame.slots (Machine.frame q)) k none ≡ some v
+
+pub tagged : (m q : Machine) (t r : ℕ) (x : Exit) (xs : List Exit) (v : Value) →
+  t < length (Frame.slots (Machine.frame q)) → holds (pending m q t r x xs v) t (tag (x ∷ xs))
+tagged m q t r none xs v size = grind (size, elements, lengths)
+tagged m q t r (some b) xs v size = grind (size, elements, lengths)
+
+pub value : (m q : Machine) (t r : ℕ) (xs : List Exit) (v : Value) →
+  t < r → r < length (Frame.slots (Machine.frame q)) → holds (pending m q t r none xs v) r v
+value m q t r xs v lt size = grind (lt, size, elements, lengths)
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (l : Linear) (ns : Names) (s : S) where
+  abbrev ci : Code
+  ci = embed (renumber l)
+  abbrev Segment : Build → Build → ℕ → Machine → Machine → Type 0
+  Segment = Runs fa bs d f l ns s
+
+  store : (b : Build) (k : ℕ) (o : LOperand) (v : Value) (q : Machine) →
+    read ci (arg l o) q ≡ ok v →
+    Segment b (set_to (k + 1) o b) 1 q (put_slot (k + 1) (some v) q)
+  store b k o v q h w =
+    let st = l_assign (l_to_slot (k + 1)) (l_rhs_atom o) in
+    (unemit ns l b st w, rw (step b st)
+      (assign-walk fa bs d f l (n b + 1) k q s (arg l o) v (at-item b st l w.0) h))
+
+  save : (b : Build) (x : Exit) (r : ℕ) (o : LOperand) (v : Value) (q : Machine) → Reads l q x o v →
+    Segment b (ret_value x (r + 1) o b) (saves x) q (saved x r v q)
+  save b none r o v q h = store b r o v q h
+  save b (some a) r o v q h = λ w. (w, refl)
+
+  -- Slot writes leave both stacks and the enter token untouched.
+  stacks : (m q : Machine) (x : Exit) (r : ℕ) (v : Value) (hs : List LOperand) →
+    Open m q hs → Open m (saved x r v q) hs
+  stacks m q none r v hs h = h
+  stacks m q (some _) r v hs h = h
+
+  mark : (m q : Machine) (x : Exit) (r : ℕ) (v : Value) (h : Option LOperand) →
+    Mark l m q h → Mark l m (saved x r v q) h
+  mark m q none r v none a = a
+  mark m q none r v (some _) a = a
+  mark m q (some _) r v h a = a
+
+  pub enter : (c : Ctx) (lc k : ℕ) (x : Exit) (o : LOperand) (v : Value) (b : Build)
+    (t r : ℕ) (xs : List Exit) (more : Stack) (m q : Machine) →
+    Build.fins b ≡ ((t + 1, r + 1, xs) ∷ more) → Reads l q x o v →
+    let ts = fin_tries k c in
+    Open m q (handlers_of ts) → Mark l m q (outer_catch ts) →
+    Within ns l (enter_finally c (lc, k) x o b) →
+    walk fa bs d f ci (cost c k x) (n b + 1) (q, s) ≡
+      (at (get_or (tables l).1 lc 0) (pending m q t r x xs v), s)
+  enter c lc k x o v b t r xs more m q head rd hs es w =
+    let ts = fin_tries k c in
+    let a = with_fins ((t + 1, r + 1, x ∷ xs) ∷ more) b in
+    let y = ret_value x (r + 1) o a in
+    let z = tag (x ∷ xs) in
+    let j = set_to (t + 1) (l_literal z) y in
+    let e = exit_blocks ts j in
+    let u = saved x r v q in
+    let p = put_slot (t + 1) (some z) u in
+    let first = join fa bs d f l ns s a y j (saves x) 1 q u p
+      (save a x r o v q rd) (store y t (l_literal z) z u refl) in
+    let last = jump fa bs d f l ns s ts j m p
+      (stacks m u none t z (handlers_of ts) (stacks m q x r v (handlers_of ts) hs))
+      (mark m u none t z (outer_catch ts) (mark m q x r v (outer_catch ts) es)) in
+    let k0 = saves x + 1 in
+    let k1 = pops (outer_catch ts) + leaves (handlers_of ts) in
+    let end : Within ns l (Rattle.lower.specs.Lower.emit_ (l_goto lc) e) = rw head at w in
+    let pre = join fa bs d f l ns s a j e k0 k1 q p (cleared m p) first last (unemit ns l e (l_goto lc) end) in
+    let fn = run.step fa bs d f ci in
+    append ci (λ _. false) fn (k0 + k1) 1 (n b + 1) (q, s) ∙
+      ap (continue ci (λ _. false) fn 1) pre.1 ∙
+      go-walk fa bs d f l (n e + 1) (get_or (tables l).1 lc 0) (cleared m p) s (at-item e (l_goto lc) l end.0)

@@ -3,24 +3,69 @@
 -- forms consult the same body table, binding and constant allowance.
 from Prim.Native.Nat use ℕ, zero, suc
 from std.List use List, [], ◌∷◌
-from native.List use get_or
-from std.Bool use false, true
-from std.Option use none, some
-from Rattle.base.specs use Value, bool, nothing, type_error
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from native.Bool use eqb
+from std.Option use Option, none, some
+from Rattle.base.specs use Value, Outcome, ok, thrown, Exception, bool, nothing, type_error, refused
 from Rattle.facts.specs.Lemmas.State use bind, ret
-from Rattle.eval.specs.EvalIr use Answers
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, static_at, top, excs, catchable
 from Rattle.eval.specs.Lemmas.Fuel use Bodies
 from Rattle.lower.specs.Scopes use global, slot
 use Rattle.lower.specs.Reval as rv
-from sample.Chain use Tree
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Store use newest, defs_of
+use Rattle.eval.specs.Reflect as rf
+from sample.Chain use Tree, Answer
 from sample.Arguments use pack
 from sample.Apply use first
 from sample.Call use finish
 use sample.Named as by
-from sample.Declare use declare
+from sample.Declare use primitive-call
 from sample.Dispatch use choose
 from sample.Call use Pick
-from sample.Term use Ref, lit, use_at, Term, cut, give, fetch, local, put, update, clear, call, named, declaration, save, test, guard, loop
+from sample.Term use ask
+from sample.Call use flow
+from Rattle.eval.specs.EvalIr use out_of_calls, finished
+use Rattle.eval.specs.Foreign as fx
+from sample.Term use Ref, lit, use_at, Term, cut, give, early, brk, caught, protect, cont, resume-at, copy, missing, fetch, local, parameter, construct, put, define, update, clear, call, named, primitive, save, test, guard, loop, cycling
+use sample.Construct as new
+
+-- Static parameters belong to the current method. Ordinary calls
+-- and local writes leave this read-only environment intact.
+abbrev pub Statics : Type 0
+Statics = List (Option Value) × Option Exception
+
+abbrev pub statics : Machine → Statics
+statics m = (Frame.statics (Machine.frame m), top (excs m))
+
+abbrev pub exception : Option Exception → rv.RState → rv.Flow
+exception none u = rv.threw (refused 1561)
+exception (some e) u = elim (rf.exception_value e (defs_of (rv.RState.process u))) [
+  | some v ↦ rv.value v
+  | none ↦ rv.threw (refused 1563) ]
+
+-- A successful constant declaration advances the frame to the
+-- newest world. A rejected declaration leaves the frame alone.
+abbrev pub declare : List ℕ → Value → rv.RState → rv.Flow × rv.RState
+declare n v u =
+  let p = rv.RState.process u in
+  let b = pr.cur_find n p in
+  let q = pr.cur_define_const n v p in
+  cond (pr.constable b)
+    (rv.value v, record { locals = rv.RState.locals u; process = q; at = newest q })
+    (rv.threw (pr.cur_const_error n b p), u)
+
+-- The declaration sees the type value saved by scope resolution.
+-- Only Main accepts it. The next statement sees the newest world
+-- on success. On a throw there is no world change.
+abbrev pub declared-type : List ℕ → Value → pr.Process → Outcome × pr.Process
+declared-type n v p = cond (eqb (pr.Process.current p) 0)
+  (rf.declare_global_t n v p) (thrown (refused 1508), p)
+
+abbrev pub after-type : Outcome → pr.Process → rv.RState → rv.Flow × rv.RState
+after-type (ok _) p u = (rv.value nothing, record { locals = rv.RState.locals u; process = p; at = newest p })
+after-type (thrown e) p u = (rv.threw e, rv.with_process p u)
 
 abbrev pub Names : Type 0
 Names = List (List ℕ)
@@ -36,10 +81,61 @@ abbrev pub vals : List Value → List Ref → List Value
 vals vs [] = []
 vals vs (x ∷ xs) = val vs x ∷ vals vs xs
 
+-- A request consults the binding directly. There is no method
+-- dispatch or frame entry, and only the binding state can change.
+pub data Effect : Type 0 where
+  via : Pick → Effect
+  request : fx.Request → Effect
+
+abbrev pub respond : {S : Type 0} → Answers S → fx.Request → Tree S Value
+respond fa q z =
+  let r = fa.0 z.1 q in
+  (flow (out_of_calls (finished (fx.outcome_of q r.0))), (z.0, r.1))
+
 abbrev pub Action : Type 0 → Type 0
-Action S = Pick → Tree S Value
+Action S = Effect → Tree S Value
+
+-- Only language exceptions resume a handler. The earlier world
+-- must still have the same binding count. A catch sees the locals,
+-- process and binding left by the throw, in the earlier world.
+abbrev pub permitted : Names → rv.RState → Exception → rv.RState → Bool
+permitted ns u e t = catchable e &&
+  (eqb (pr.cur_count (rv.RState.process u)) (pr.cur_count (rv.RState.process t)) &&
+    eqb (length (rv.RState.locals t)) (length ns))
+
+-- A refusal bypasses every handler. A catch that would need a
+-- different set of globals still has no tree derivation.
+abbrev pub bypass : Exception → rv.Flow
+bypass e = cond (catchable e) rv.starved (rv.threw e)
+
+abbrev pub restored : rv.RState → rv.RState → rv.RState
+restored u t = record { locals = rv.RState.locals t; process = rv.RState.process t; at = rv.RState.at u }
 
 mod _ {S : Type 0} where
+  -- A continue completes the current body. In a for loop this
+  -- happens before the second iterate, not after it.
+  abbrev pub discard : rv.Flow → rv.Flow
+  discard (rv.value v) = rv.value nothing
+  discard rv.continued = rv.value nothing
+  discard fl = fl
+
+  abbrev pub proceed : Answer S Value → Answer S Value
+  proceed a = (discard a.0, a.1)
+
+  abbrev pub skip : Tree S Value → Tree S Value
+  skip body z = proceed (body z)
+
+  -- A later spec propagates a break to the first spec. A return or a throw
+  -- still exits. A continue must have been handled by skip.
+  abbrev pub turn : Bool → Answer S Value → (Value → Tree S Value) → Answer S Value
+  turn later (rv.value v, z) next = next v z
+  turn later (rv.broke v, z) next = (cond later (rv.broke v) (rv.value v), z)
+  turn later (rv.continued, z) next = (rv.starved, z)
+  turn later (fl, z) next = (fl, z)
+
+  abbrev pub run-lap : Bool → Tree S Value → (Value → Tree S Value) → Tree S Value
+  run-lap later body next z = turn later (body z) next
+
   abbrev pub decide : Value → Tree S Value → Tree S Value → Tree S Value
   decide v left right = elim (rv.truth v) [
     | some true ↦ left
@@ -51,27 +147,98 @@ mod _ {S : Type 0} where
   abbrev pub repeat : ℕ → Tree S Value → Tree S Value → Tree S Value
   repeat zero check body = λ z. (rv.starved, z)
   repeat (suc n) check body =
-    bind check (λ v. decide v (bind body (λ _. repeat n check body)) (ret nothing))
+    bind check (λ v. decide v (run-lap false (skip body) (λ _. repeat n check body)) (ret nothing))
+  -- The current iterator result is visible to both the test and
+  -- the advance. Only a successful advance replaces it.
+  abbrev pub spin : Bool → ℕ → (Value → Tree S Value) → (Value → Tree S Value) → Value → Tree S Value
+  spin later zero check advance x = λ z. (rv.starved, z)
+  spin later (suc n) check advance x =
+    bind (check x) (λ v. decide v (run-lap later (advance x) (spin later n check advance)) (ret nothing))
+
+
+  abbrev pub read-parameter : Option Value → Tree S Value
+  read-parameter (some v) = ret v
+  read-parameter none = λ z. (rv.threw (refused 1506), z)
+
+  abbrev pub rescue : Names → rv.RState → Answer S Value → (Exception → Tree S Value) → (Value → Tree S Value) → Answer S Value
+  rescue ns u (rv.value v, z) k w = w v z
+  rescue ns u (rv.threw e, z) k w = cond (permitted ns u e z.0)
+    (k e (restored u z.0, z.1)) (bypass e, z)
+  rescue ns u (fl, z) k w = (fl, z)
+
+  -- An ordinary cleanup preserves the pending exit, using the new
+  -- state. A return, jump or throw in the cleanup replaces that exit.
+  abbrev pub pending : rv.Flow → Answer S Value → Answer S Value
+  pending exit (rv.value _, w) = (exit, w)
+  pending exit other = other
+
+  abbrev pub entry : Names → rv.RState → Option Exception → Answer S Value → Option (Option Exception × (rv.RState × S))
+  entry ns u e (rv.starved, w) = none
+  entry ns u e (rv.threw x, w) = cond (permitted ns u x w.0)
+    (some (some x, (restored u w.0, w.1))) none
+  entry ns u e (fl, w) = some (e, w)
+
+  abbrev pub cleanup : rv.Flow → (rv.RState × S) → Option (Option Exception × (rv.RState × S)) →
+      (Option Exception → Tree S Value) → Answer S Value
+  cleanup exit z none k = (rv.starved, z)
+  cleanup exit z (some (e, w)) k = pending exit (k e w)
+
+  abbrev pub unwind : Names → rv.RState → Option Exception → Answer S Value →
+    (Option Exception → Tree S Value) → Answer S Value
+  unwind ns u e a k = cleanup a.0 a.1 (entry ns u e a) k
 
   mod _ (bs : Bodies) (action : Action S) (laps : ℕ) (ns : Names) where
-    abbrev pub interpret : Term → List Value → Tree S Value
-    interpret cut vs = λ z. (rv.starved, z)
-    interpret (give x) vs = ret (val vs x)
-    interpret (fetch n) vs = λ z. pack (finish z.0 (first (context ns) (global n) z.0 z.1))
-    interpret (local k) vs = λ z. pack (finish z.0 (first (context ns) (slot k) z.0 z.1))
-    interpret (put n x) vs = λ z. let r = rv.store_global n (val vs x) z.0 in (r.0, (r.1, z.1))
-    interpret (update k x) vs = λ z. let v = val vs x in (rv.value v, (rv.set_local k v z.0, z.1))
-    interpret (clear k) vs = λ z. (rv.value nothing, (rv.undefine [ k ] z.0, z.1))
-    interpret (call g xs) vs = action (choose bs (val vs g) (vals vs xs))
-    interpret (named n xs) vs = action (by.named bs n (vals vs xs))
-    interpret (declaration xs) vs = action (declare (vals vs xs))
-    interpret (save a b) vs = bind (interpret a vs) (λ v. interpret b (v ∷ vs))
-    interpret (test x a b) vs = decide (val vs x) (interpret a vs) (interpret b vs)
-    interpret (guard x a) vs = decide (val vs x) (interpret a vs) (ret (bool false))
-    interpret (loop a b) vs = repeat laps (interpret a vs) (interpret b vs)
+    abbrev pub interpret-in : Statics → Term → List Value → Tree S Value
+    interpret-in sp cut vs = λ z. (rv.starved, z)
+    interpret-in sp (give x) vs = ret (val vs x)
+    interpret-in sp (sample.Term.fixed md x) vs = λ z. (sample.Fixed.result (sample.Fixed.lookup md x), z)
+    interpret-in sp (construct x) vs = λ z.
+      let r = new.construct (vals vs x) (rv.RState.process z.0) in
+      (rv.flow_of r.0, (rv.with_process r.1 z.0, z.1))
+    interpret-in sp (early x) vs = λ z. (rv.returned (val vs x), z)
+    interpret-in sp (brk x) vs = λ z. (rv.broke (val vs x), z)
+    interpret-in sp caught vs = λ z. (exception sp.1 z.0, z)
+    interpret-in sp (sample.Term.rethrow n) vs = λ z. (sample.Raise.resume (sample.Raise.previous sp.1), z)
+    interpret-in sp cont vs = λ z. (rv.continued, z)
+    interpret-in sp (resume-at a) vs = skip (interpret-in sp a vs)
+    interpret-in sp (copy x) vs = ret (val vs x)
+    interpret-in sp missing vs = λ z. (rv.starved, z)
+    interpret-in sp (fetch n) vs = λ z. pack (finish z.0 (first (context ns) (global n) z.0 z.1))
+    interpret-in sp (local k) vs = λ z. pack (finish z.0 (first (context ns) (slot k) z.0 z.1))
+    interpret-in sp (ask a xs) vs = action (request (fx.call_request a (vals vs xs)))
+    interpret-in sp (parameter k) vs = read-parameter (static_at sp.0 k)
+    interpret-in sp (put n x) vs = λ z. let r = rv.store_global n (val vs x) z.0 in (r.0, (r.1, z.1))
+    interpret-in sp (define n x) vs = λ z. let r = declare n (val vs x) z.0 in (r.0, (r.1, z.1))
+    interpret-in sp (sample.Term.annotate n x) vs = λ z.
+      let a = declared-type n (val vs x) (rv.RState.process z.0) in
+      let r = after-type a.0 a.1 z.0 in (r.0, (r.1, z.1))
+    interpret-in sp (update k x) vs = λ z. let v = val vs x in (rv.value v, (rv.set_local k v z.0, z.1))
+    interpret-in sp (clear k) vs = λ z. (rv.value nothing, (rv.undefine [ k ] z.0, z.1))
+    interpret-in sp (call g xs) vs = action (via (choose bs (val vs g) (vals vs xs)))
+    interpret-in sp (named n xs) vs = action (via (by.named bs n (vals vs xs)))
+    interpret-in sp (primitive n xs) vs = action (via (primitive-call bs n (vals vs xs)))
+    interpret-in sp (sample.Term.ensure a b) vs = λ z. unwind ns z.0 sp.1 (interpret-in sp a vs z)
+      (λ e. interpret-in (sp.0, e) b vs)
+    interpret-in sp (protect a b) vs = λ z. rescue ns z.0 (interpret-in sp a vs z)
+      (λ e. interpret-in (sp.0, some e) b vs) ret
+    interpret-in sp (sample.Term.attempt a b t) vs = λ z. rescue ns z.0 (interpret-in sp a vs z)
+      (λ e. interpret-in (sp.0, some e) b vs) (λ _. interpret-in sp t vs)
+    interpret-in sp (save a b) vs = bind (interpret-in sp a vs) (λ v. interpret-in sp b (v ∷ vs))
+    interpret-in sp (test x a b) vs = decide (val vs x) (interpret-in sp a vs) (interpret-in sp b vs)
+    interpret-in sp (guard x a) vs = decide (val vs x) (interpret-in sp a vs) (ret (bool false))
+    interpret-in sp (loop a b) vs = repeat laps (interpret-in sp a vs) (interpret-in sp b vs)
+    interpret-in sp (cycling later seed a b) vs =
+      spin later laps (λ x. interpret-in sp a (x ∷ vs)) (λ x. interpret-in sp b (x ∷ vs)) (val vs seed)
+
+  abbrev pub interpret : Bodies → Action S → ℕ → Names → Term → List Value → Tree S Value
+  interpret bs act laps ns = interpret-in bs act laps ns ([], none)
 
   abbrev pub shared : Answers S → Bodies → ℕ → ℕ → Action S
-  shared fa bs d f pick z = pack (by.apply fa bs d f pick z.0 z.1)
+  shared fa bs d f (request q) z = respond fa q z
+  shared fa bs d f (via pick) z = pack (by.apply fa bs d f pick z.0 z.1)
+
+  abbrev pub eval-in : Answers S → Bodies → ℕ → ℕ → ℕ → Names → Statics → Term → List Value → Tree S Value
+  eval-in fa bs d f = interpret-in bs (shared fa bs d f)
 
   abbrev pub eval : Answers S → Bodies → ℕ → ℕ → ℕ → Names → Term → List Value → Tree S Value
   eval fa bs d f = interpret bs (shared fa bs d f)
