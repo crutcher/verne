@@ -293,23 +293,26 @@ The heap's length, kept by every statement: `Rattle.eval.specs.Lemmas.HeapRun` (
 
 | Lemma | Says |
 |---|---|
-| `keeps-s_step` | Every statement's step but a `new` (`is_new`) keeps the heap's length (`Keeps`, of `heap_len`). |
-| `keeps-answered` | A foreign call's answer keeps it, whatever the binding and its reply (`WriteBack`'s `taken-length`). |
+| `keeps-s_step` | Every statement's step keeps the heap's length (`Keeps`, of `heap_len`): a mutable `new` asks the binding for its cell, which `grant` pushes. |
+| `keeps-deliver` | A delivery keeps it. |
+| `keeps-answered` | A foreign call's answer (`ask_call`) keeps it, whatever the binding and its reply (`WriteBack`'s `taken-length`). |
 | `run_builtin-heap`, `call_process-heap` | A builtin keeps it: a module's change keeps the heap (`PHeap`), and a write into a cell keeps its length (`setfield-heap`, `swapfield-heap`, `replacefield-heap`, `pointerset-heap`). |
 | `module_assign-heap`, `module_declare-heap`, `module_define_const-heap`, `module_set_kind-heap`, `cur_declare_const-heap`, `cur_define_const-heap`, `type_const-heap`, `typed_store_p-heap`, `printed-heap`, `bump-heap` | The process's writers that leave the heap as it was. |
 | `keeps-bind`, `keeps-each`, `keeps-cond`, `keeps-step`, `keeps-ready`, `keeps-plain` | A sequence keeps it when its parts do. |
 
 ## Exported lemmas (`lemmas/Counting.antt`, `lemmas/CounterRun.antt`, #2881)
 
-Allocation by counting: `Rattle.eval.specs.Lemmas.Counting` and `…CounterRun`.
+Allocation by counting: `Rattle.eval.specs.Lemmas.Counting` and `…CounterRun`. The refusing binding's counter tracks the heap's length: the roots start it there (`alone`, `heap_end`), `grant` takes a handle only at the heap's end, and so a granted cell moves both by one.
 
 | Lemma | Says |
 |---|---|
 | `count-keeps`, `count-alloc` | Counting refuses nothing, so it changes nothing a refusal would; it answers with a handle or out of memory. |
 | `counted-pointer`, `counted-unbound`, `counted-keeps`, `counted-alloc` | A model counting beside its calls' model keeps each law its calls' model keeps (cli's bindings cite them). |
-| `run_from_with-count`, `eval_ir_under-count`, `eval_ir_in_under-count` | The recursion through the refusing binding from any counter is its run from 0, the counter left as it was: no run reads the counter yet. |
-| `turn-keeps`, `s_listen_with-keeps`, `turn-count`, `s_go-count`, `s_run_with-count` | So the machine's turns and run. |
-| `count-run_called`, `count-run_control`, `count-step_with`, `count-caught`, `count-run_from_with`, `count-runner`, `count-on_m` | The steps (`Blind (at_count n)`). |
+| `hold-answered` | What a step asks, answered by the refusing binding, keeps the counter at the heap's length (`Tracks`, `Holds`). |
+| `track-runner`, `run_from_with-tracks`, `eval_ir_under-tracks`, `eval_ir_in_under-tracks` | So does the recursion, at every depth and fuel: a run from the heap's length ends with its counter at the heap's length (lowering's chain carries it from one statement to the next). |
+| `turn-tracks`, `s_listen_with-tracks`, `serve-tracks` | So do the machine's turns, and its turns up to a pause. |
+| `move_plain-heap`, `moved-heap`, `raise-heap`, `unwind-heap`, `under-heap`, `returned_to-heap`, `catch-heap` | A move with the machine's step alone keeps the heap's length. |
+| `hold-step_with`, `hold-run_control`, `hold-run_called`, `hold-caught`, `hold-run_from_with`, `hold-bind`, `hold-step`, `hold-on_m`, `grant-heap` | The steps. |
 
 ## Exported lemmas (`lemmas/Codec.antt`, #3378)
 
