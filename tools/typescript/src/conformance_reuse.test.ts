@@ -105,13 +105,17 @@ test("answers are shared only if every expectation stayed as it is", () => {
 
 test("a program that reads its surroundings is run each time, however it spells it", () => {
   const script = readFileSync(join(ROOT, "tests/conformance/regenerate.sh"), "utf8");
-  const pattern = /^surroundings='(.*)'$/m.exec(script)![1]!;
-  const reads = (s: string) => runScript(["bash", "-c", 'printf "%s\\n" "$2" | grep -qE "$1"', "reads", pattern, s]).status === 0;
+  const rule = /^surroundings=.*$/m.exec(script)![0] + "\n" + /^reads_surroundings\(\).*$/m.exec(script)![0];
+  const reads = (s: string) => runScript(["bash", "-c", 'set -euo pipefail; eval "$1"; reads_surroundings <(printf "%s\\n" "$2")', "reads", rule, s]).status === 0;
   for (const s of ['println(readline("data.txt"))', 'include.(["x.jl"])', "foreach(include, files)", 'get(ENV, "X", "")',
-    'read("x", String)', "map(readlines, files)", "map(read, files)", 'countlines("x")', 'evalfile("x.jl")', 'isdir("x")', 'filesize("x")', "pwd()"]) {
+    'read("x", String)', "map(readlines, files)", "map(read, files)", 'countlines("x")', 'evalfile("x.jl")', 'isdir("x")', 'filesize("x")', "pwd()",
+    '"x" |> read |> length', '"x" |> isfile', 'map(open, ["x"])', "println(now())", "println(ARGS)", "Threads.nthreads()", "displaysize()",
+    "myread = read", '#= a note =# open("x")']) {
     expect([s, reads(s)]).toEqual([s, true]);
   }
-  for (const s of ["println(1)", "thread = 1", "includes = 2", "already(x) = x", "ENVELOPE = 3"]) expect([s, reads(s)]).toEqual([s, false]);
+  for (const s of ["println(1)", "thread = 1", "includes = 2", "already(x) = x", "ENVELOPE = 3", "# we don't read or open a file here\nx = 1"]) expect([s, reads(s)]).toEqual([s, false]);
+  // A long program with the name in its middle: a reader that stops early would break the pipe.
+  expect(runScript(["bash", "-c", 'set -euo pipefail; eval "$1"; reads_surroundings <(seq 200000; echo "open(1)"; seq 200000)', "reads", rule]).status).toBe(0);
 });
 
 test("the real jl function replays a relocated record in another checkout", () => {

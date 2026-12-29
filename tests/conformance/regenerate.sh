@@ -56,7 +56,11 @@ trap 'rm -rf "$work"' EXIT
 remember=${CONFORMANCE_REUSE:-0}
 : > "$work/ran"
 : > "$work/reused"
-surroundings='\binclude\b|include_string|evalfile|open\(|\bread(line|lines|dir|chomp|link|until|bytes|avail|available|each)!?\b|\bread\.?\(|[(,] *read *[,)]|eachline|countlines|walkdir|@__DIR__|\bENV\b|\bstat\(|filesize|isdir|run\(|pwd\(|cd\(|isfile\(|ispath\(|ccall|Libc\.|getpid|time\(|time_ns\(|rand\(|randn\(|Random|gethostname|homedir\(|tempname\(|mktemp|DEPOT_PATH|LOAD_PATH|objectid\(|pointer'
+# Names, with or without a call, since a name can also be handed on: `"x" |> isfile`, `map(open, files)`.
+surroundings='@__DIR__|@__FILE__|@ccall|@time|@elapsed|@threads|@spawn|\b(include|include_string|evalfile|open|read|readline|readlines|readdir|readchomp|readlink|readuntil|readbytes|readavailable|readeach|eachline|countlines|walkdir|stat|lstat|mtime|ctime|filesize|isdir|isfile|islink|ispath|issocket|samefile|run|pipeline|pwd|cd|ccall|getpid|time|time_ns|now|today|rand|randn|randstring|shuffle|Random|gethostname|homedir|tempname|tempdir|mktemp|mktempdir|objectid|pointer|pointer_from_objref|displaysize|nthreads|threadid|ENV|ARGS|PROGRAM_FILE|DEPOT_PATH|LOAD_PATH|Libc|Sys|Threads|Dates)!?\b'
+# Whether a program mentions one of them, outside of lines that are a comment. No `grep -q` behind a pipe: it ends
+# early, and with pipefail that would count as "no".
+reads_surroundings() { grep -vE '^[[:space:]]*#([^=]|$)' "$1" | grep -E "$surroundings" > /dev/null; }
 if [ "$remember" = 1 ]; then
   store=${VERNE_REUSE_DIR:-$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/build/reuse}/julia-runs
   binary=$(readlink -f "${julia[0]}")
@@ -66,7 +70,7 @@ jl() {
   local mode=$1
   shift
   local source=${!#}
-  if [ "$remember" != 1 ] || grep -qE "$surroundings" "$source"; then
+  if [ "$remember" != 1 ] || reads_surroundings "$source"; then
     echo >> "$work/ran"
     if [ "$mode" = merged ]; then "${julia[@]}" "$@" 2>&1; else "${julia[@]}" "$@"; fi
     return
