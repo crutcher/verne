@@ -11,7 +11,8 @@
 # slower, 1 when one is, and 2 when it can't run. A change is only real on a machine as quiet as the
 # baseline's (crates/rattle/bench/README.md, "What it measures"), so compare the load lines first.
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/bench_baseline.sh)
 usage() { echo "usage: bench_baseline.sh record|check PACKAGE" >&2; exit 2; }
 [ $# -eq 2 ] || usage
 mode=$1

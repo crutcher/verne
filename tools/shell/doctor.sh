@@ -20,7 +20,8 @@
 # .git are read for the user.bazelrc item) are for its tests.
 set -uo pipefail
 
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/doctor.sh) || exit 2
 json=no
 case "${1:-}" in
     --json) json=yes ;;
