@@ -162,14 +162,14 @@ end
 
 # Calls Julia has a method for (or an error of its own) that Verne refuses, as eval's `kind_refusing` and
 # `unary` say (#2057): an index, count or state of another width, unless `width_handled`; `T[…]`;
-# `!f`; `rem(x, T)` and `mod(x, T)`; `-`, `/` and `mod` with a range, `+` and `*` with one among their arguments; two symbols ordered.
+# `!f`; `rem(x, T)` and `mod(x, T)`; `-`, `/` and `mod` with a range, `+` and `*` with one among their arguments.
 arg_kind(x) = x isa UnitRange ? 1 : x isa Type ? 3 : x isa Function ? 2 : x isa Symbol ? 4 : x isa OTHER_WIDTH ? 5 : 0
 function unsupported_kinds(f, args)
     a, b, c = (i <= length(args) ? arg_kind(args[i]) : 9 for i in 1:3)
     is(fs...) = any(g -> f === g, fs)
     (is(SCALAR...) && !width_handled(f, args) && (b == 5 || c == 5)) || (f === getindex && a == 3) ||
         (f === (!) && length(args) == 1 && a == 2) || (is(rem, mod) && b == 3) ||
-        (is(-, mod, /) && (a == 1 || b == 1)) || (is(+, *) && any(x -> x isa UnitRange, args)) || (is(<, <=, >, >=) && a == 4 && b == 4)
+        (is(-, mod, /) && (a == 1 || b == 1)) || (is(+, *) && any(x -> x isa UnitRange, args))
 end
 
 # The functions of a `seq` line (#2057), as the driver's `seq_name` lists them: what a collection answers.
