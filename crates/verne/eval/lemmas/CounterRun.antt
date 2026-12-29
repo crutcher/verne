@@ -1,0 +1,178 @@
+-- The recursion doesn't see the refusing binding's counter (#2881, PR a). The refusing binding allocates by
+-- counting (`fx.refuse`, its state the next handle), but nothing allocates through it yet: a call's reply
+-- doesn't read the counter and leaves it. So a run from any counter is the run from 0, its counter left as it
+-- was (`run_from_with-count`, `eval_ir_under-count`, `eval_ir_in_under-count`), and lowering's chain at the
+-- refusing binding may start its counter anywhere. Once eval allocates through the binding (#2881, PR b),
+-- this is replaced by the counter's relation to the heap.
+--
+-- - `at_count n`: the drivers' state with the counter set to `n`. `Blind (at_count n) k`: `k` doesn't see
+--   the counter, and leaves it.
+-- - `turn-keeps`, `s_listen_with-keeps`, `turn-count`, `s_run_with-count`: the machine's turns leave the
+--   counter as it was, and its run from any counter is its run from 0.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Option use Option, some, none
+from std.List use List
+from std.Bool use Bool, true, false
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use ok
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Monad use Step, MS, bind
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Foreign use refuse
+from Rattle.eval.specs.EvalIr use
+    Machine, Result, finished, out_of_fuel, Control, next, jump, returned, Called, ready, enter, SControl, plain, s_call, s_ask,
+    run_called, run_control, step_with, caught, run_from_with, runner, on_m, deliver, s_step, body_at, with_frame, stmt_at,
+    refusing, eval_ir_under, eval_ir_in_under, entry, out_of_calls, State, turn, s_listen_with, going, stopped, heard, s_go, s_run_with, weight
+from Rattle.eval.specs.Store use bodies_of, with_bodies
+from Rattle.eval.specs.Lemmas.Trace use Blind, blind-bind, left_after, step-factor-calls, move-calls
+
+-- The drivers' state with the refusing binding's counter set to `n`.
+abbrev pub at_count : ℕ → Machine × ℕ → Machine × ℕ
+at_count n ms = (ms.0, n)
+
+-- A runner that doesn't see the counter.
+abbrev pub CountRunner : (Code → Machine × ℕ → Result × (Machine × ℕ)) → Type 0
+CountRunner r = (n : ℕ) (body : Code) → Blind (at_count n) (r body)
+
+-- An action on the machine alone doesn't see the counter.
+pub count-on_m : {X : Type 0} (n : ℕ) (k : MS Machine X) → Blind (at_count n) (on_m {S = ℕ} k)
+count-on_m n k ms = refl
+
+-- A call's body run by a runner that doesn't see the counter, its result given back.
+pub count-run_called : (n : ℕ) (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (bs : Option (List Code)) (c : Called)
+    → CountRunner r → Blind (at_count n) (run_called r bs c)
+count-run_called n r bs (ready v) h ms = refl
+count-run_called n r bs (enter k fr) h ms =
+  elim (body_at bs k) as (λ o. body_at bs k ≡ o
+      → run_called r bs (enter k fr) (at_count n ms) ≡ left_after (at_count n) (run_called r bs (enter k fr) ms)) [
+    | some body ↦ λ e.
+        let hb = h n body (with_frame fr ms.0, ms.1) in
+        elim (r body (with_frame fr ms.0, ms.1)).0 as (λ x. (r body (with_frame fr ms.0, ms.1)).0 ≡ x
+            → run_called r bs (enter k fr) (at_count n ms) ≡ left_after (at_count n) (run_called r bs (enter k fr) ms)) [
+          | finished o ↦ λ q. grind (e, hb, q)
+          | out_of_fuel ↦ λ q. grind (e, hb, q)
+        ] refl
+    | none ↦ λ e. grind (e)
+  ] refl
+
+-- A statement's control run through the refusing binding: a call's reply reads no counter and leaves it.
+pub count-run_control : (n : ℕ) (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (bs : Option (List Code)) (c : SControl)
+    → CountRunner r → Blind (at_count n) (run_control refusing r bs c)
+count-run_control n r bs (plain c) h ms = refl
+count-run_control n r bs (s_call k fr dst) h ms =
+  blind-bind (at_count n) (run_called r bs (enter k fr)) (λ v. on_m (deliver dst v)) (count-run_called n r bs (enter k fr) h)
+    (λ v. count-on_m n (deliver dst v)) ms
+count-run_control n r bs (s_ask q dst) h ms = refl
+
+-- **A statement run by the recursion** through the refusing binding: its step is the machine's alone
+-- (`step-factor-calls`), then its control.
+pub count-step_with : (n : ℕ) (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt)
+    → CountRunner r → Blind (at_count n) (step_with refusing r bs ci i st)
+count-step_with n r bs ci i st h ms =
+  step-factor-calls refuse r bs ci i st (at_count n ms)
+  ∙ blind-bind (at_count n) (on_m (s_step bs ci i st)) (run_control refusing r bs) (count-on_m n (s_step bs ci i st))
+      (λ c. count-run_control n r bs c h) ms
+  ∙ ap (left_after (at_count n)) (sym (step-factor-calls refuse r bs ci i st ms))
+
+-- A catch is on the machine alone.
+pub count-caught : (n : ℕ) (x : Step Control × (Machine × ℕ)) → caught (x.0, at_count n x.1) ≡ left_after (at_count n) (caught x)
+count-caught n (done c, ms) = refl
+count-caught n (stop y, ms) = refl
+
+-- From statement `i` with `f` steps, by runners that don't see the counter.
+pub count-run_from_with : (n : ℕ) (r : ℕ → Code → Machine × ℕ → Result × (Machine × ℕ)) → ((f : ℕ) → CountRunner (r f))
+    → (bs : Option (List Code)) (ci : Code) (f i : ℕ) → Blind (at_count n) (run_from_with refusing r bs ci f i)
+count-run_from_with n r h bs ci zero i ms = refl
+count-run_from_with n r h bs ci (suc f) i ms =
+  elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o
+      → run_from_with refusing r bs ci (suc f) i (at_count n ms) ≡ left_after (at_count n) (run_from_with refusing r bs ci (suc f) i ms)) [
+    | none ↦ λ e. grind (e)
+    | some st ↦ λ e.
+        let X0 = step_with refusing (r f) bs ci i st ms in
+        let hs = ap caught (count-step_with n (r f) bs ci i st (h f) ms) ∙ count-caught n X0 in
+        let X = caught X0 in
+        elim X.0 as (λ x. X.0 ≡ x
+            → run_from_with refusing r bs ci (suc f) i (at_count n ms) ≡ left_after (at_count n) (run_from_with refusing r bs ci (suc f) i ms)) [
+          | done c ↦ λ q. elim c as (λ cc. c ≡ cc
+                → run_from_with refusing r bs ci (suc f) i (at_count n ms) ≡ left_after (at_count n) (run_from_with refusing r bs ci (suc f) i ms)) [
+              | next ↦ λ w. grind (e, hs, q, w, count-run_from_with n r h bs ci f (suc i) X.1)
+              | jump l ↦ λ w. grind (e, hs, q, w, count-run_from_with n r h bs ci f l X.1)
+              | returned v ↦ λ w. grind (e, hs, q, w)
+            ] refl
+          | stop y ↦ λ q. grind (e, hs, q)
+        ] refl
+  ] refl
+
+-- **The recursion's runner doesn't see the counter,** at every depth and fuel.
+pub count-runner : (bs : Option (List Code)) (k f : ℕ) → CountRunner (runner refusing bs k f)
+unfolding runner
+count-runner bs zero f n body ms = refl
+count-runner bs (suc k) f n body ms = count-run_from_with n (runner refusing bs k) (count-runner bs k) bs body f 1 ms
+
+-- **A run through the refusing binding from counter `n`** is the run from 0, its counter left at `n`.
+pub run_from_with-count : (bs : Option (List Code)) (d : ℕ) (ci : Code) (f i : ℕ) (m : Machine) (n : ℕ)
+    → run_from_with refusing (runner refusing bs d) bs ci f i (m, n)
+      ≡ left_after (at_count n) (run_from_with refusing (runner refusing bs d) bs ci f i (m, 0))
+run_from_with-count bs d ci f i m n = count-run_from_with n (runner refusing bs d) (count-runner bs d) bs ci f i (m, 0)
+
+-- The roots through the refusing binding, from counter `n`: as from 0, the counter left at `n`.
+pub eval_ir_under-count : (d fuel : ℕ) (ci : Code) (p : Process) (n : ℕ)
+    → eval_ir_under d refusing fuel ci p n ≡ ((eval_ir_under d refusing fuel ci p 0).0, (eval_ir_under d refusing fuel ci p 0).1, n)
+eval_ir_under-count d fuel ci p n = ap (λ r. (r.0, Machine.process r.1.0, r.1.1)) (run_from_with-count none d ci fuel 1 (entry ci p) n)
+
+pub eval_ir_in_under-count : (d fuel : ℕ) (ci : Code) (p : Process) (n : ℕ)
+    → eval_ir_in_under d refusing fuel ci p n ≡ ((eval_ir_in_under d refusing fuel ci p 0).0, (eval_ir_in_under d refusing fuel ci p 0).1, n)
+eval_ir_in_under-count d fuel ci p n =
+  ap (λ r. (out_of_calls r.0, with_bodies (bodies_of p) (Machine.process r.1.0), r.1.1))
+    (run_from_with-count (bodies_of p) d ci fuel 1 (entry ci (with_bodies none p)) n)
+
+-- ---- The machine
+
+-- A turn through the refusing binding leaves its counter: a request served reads none, and a move is the
+-- machine's alone (`move-calls`).
+pub turn-keeps : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (c : ℕ) → (turn refusing lim ci bs st c).1 ≡ c
+turn-keeps lim ci bs st c = elim (State.pending st) as (λ o. State.pending st ≡ o → (turn refusing lim ci bs st c).1 ≡ c) [
+  | some p ↦ λ e. grind (e)
+  | none ↦ λ e. grind (e, move-calls refuse lim ci bs st c)
+] refl
+
+-- Turns up to a pause, or to the run's end, leave it too.
+pub s_listen_with-keeps : (k lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (c : ℕ) → (s_listen_with refusing k lim ci bs st c).1 ≡ c
+s_listen_with-keeps zero lim ci bs st c = refl
+s_listen_with-keeps (suc k) lim ci bs st c =
+  let T = turn refusing lim ci bs st c in
+  let tk = turn-keeps lim ci bs st c in
+  elim T.0 as (λ x. T.0 ≡ x → (s_listen_with refusing (suc k) lim ci bs st c).1 ≡ c) [
+    | going st2 ↦ λ e. elim (heard st2) as (λ b. heard st2 ≡ b → (s_listen_with refusing (suc k) lim ci bs st c).1 ≡ c) [
+        | true ↦ λ h. grind (e, h, tk)
+        | false ↦ λ h. grind (e, h, tk, s_listen_with-keeps k lim ci bs st2 T.1)
+      ] refl
+    | stopped r m ↦ λ e. grind (e, tk)
+  ] refl
+
+-- A turn through the refusing binding from counter `c` is the turn from 0, the counter left at `c`.
+pub turn-count : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (c : ℕ)
+    → turn refusing lim ci bs st c ≡ ((turn refusing lim ci bs st 0).0, c)
+turn-count lim ci bs st c = elim (State.pending st) as (λ o. State.pending st ≡ o → turn refusing lim ci bs st c ≡ ((turn refusing lim ci bs st 0).0, c)) [
+  | some p ↦ λ e. grind (e)
+  | none ↦ λ e. grind (e, move-calls refuse lim ci bs st c, move-calls refuse lim ci bs st 0)
+] refl
+
+-- The machine's run through the refusing binding from counter `c`: as from 0, the counter left at `c`.
+pub s_go-count : (k lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (c : ℕ)
+    → s_go refusing k lim ci bs st c ≡ left_after (at_count c) (s_go refusing k lim ci bs st 0)
+s_go-count zero lim ci bs st c = refl
+s_go-count (suc k) lim ci bs st c =
+  let T = turn refusing lim ci bs st 0 in
+  let tc = turn-count lim ci bs st c in
+  let t0 = turn-keeps lim ci bs st 0 in
+  elim T.0 as (λ x. T.0 ≡ x → s_go refusing (suc k) lim ci bs st c ≡ left_after (at_count c) (s_go refusing (suc k) lim ci bs st 0)) [
+    | going st2 ↦ λ e. grind (e, tc, t0, s_go-count k lim ci bs st2 c)
+    | stopped r m ↦ λ e. grind (e, tc, t0)
+  ] refl
+
+pub s_run_with-count : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (c : ℕ)
+    → s_run_with refusing lim ci bs st c ≡ left_after (at_count c) (s_run_with refusing lim ci bs st 0)
+s_run_with-count lim ci bs st c = s_go-count (weight lim st) lim ci bs st c
