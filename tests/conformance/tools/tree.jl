@@ -13,35 +13,36 @@
 # LEVEL is `error` or `warning`. FIRST and LAST are the first and last byte of the range,
 # counted from 1. LAST is FIRST - 1 when the range is empty, a point just before FIRST.
 #
-#   ../../tools/shell/julia_probe.sh tools/tree.jl FILE      (from tests/conformance, as regenerate.sh runs it)
+#   ../../tools/shell/julia_probe.sh tools/tree.jl FILE      (from tests/conformance)
 
 const JuliaSyntax = Base.JuliaSyntax
 
-function print_node(node, indent)
-    print("  "^indent)
+function print_node(io, node, indent)
+    print(io, "  "^indent)
     if JuliaSyntax.is_leaf(node)
         text = sprint(show, node)
         occursin('\n', text) && error("a leaf holds a line break: ", repr(text))
-        print(text)
+        print(io, text)
         return
     end
-    print('(', JuliaSyntax.untokenize(JuliaSyntax.head(node)))
+    print(io, '(', JuliaSyntax.untokenize(JuliaSyntax.head(node)))
     for child in JuliaSyntax.children(node)
-        println()
-        print_node(child, indent + 1)
+        println(io)
+        print_node(io, child, indent + 1)
     end
-    print(')')
+    print(io, ')')
 end
 
-function main(path)
+function main(io, path)
     source = read(path, String)
     stream = JuliaSyntax.ParseStream(source)
     JuliaSyntax.parse!(stream; rule=:all)
-    print_node(JuliaSyntax.build_tree(JuliaSyntax.SyntaxNode, stream), 0)
-    println()
+    print_node(io, JuliaSyntax.build_tree(JuliaSyntax.SyntaxNode, stream), 0)
+    println(io)
     for diagnostic in stream.diagnostics
-        println(diagnostic.level, '\t', diagnostic.first_byte, '\t', diagnostic.last_byte, '\t', diagnostic.message)
+        println(io, diagnostic.level, '\t', diagnostic.first_byte, '\t', diagnostic.last_byte, '\t', diagnostic.message)
     end
 end
 
-main(ARGS[1])
+include("reader.jl")
+reader(main, ARGS)

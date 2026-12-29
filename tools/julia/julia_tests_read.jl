@@ -470,10 +470,22 @@ function inferred_in(n, out = Any[])
     return out
 end
 
-"The names a statement may change in place: the first argument of each call of a `!` function (`push!(v, 1)`)."
+"""
+The functions without a `!` that change their first argument, a stream: reading consumes it (`read(f, UInt8)`,
+whose next call reads the next byte), writing and seeking move it. A test's expression calls them too
+(`@test read(io, UInt8) == 0x55` before `@test_throws EOFError read(io, UInt8)`, #3135).
+"""
+const STREAM_EFFECTS = Set([:read, :readline, :readlines, :readuntil, :readavailable, :readeach, :write, :seek, :seekstart, :seekend, :skip, :skipchars, :truncate, :close, :closewrite])
+
+"""
+The names a statement may change in place: the first argument of each call of a `!` function (`push!(v, 1)`),
+of a `STREAM_EFFECTS` one, or of `eval` (`Core.eval(M, :(global x::T))` changes the module `M`), qualified or not.
+"""
 function mutated!(out, ex)
     if ex isa Expr
-        if ex.head == :call && length(ex.args) >= 2 && endswith(string(ex.args[1]), "!")
+        f = ex.head == :call ? ex.args[1] : nothing
+        f isa Expr && f.head == :. && length(f.args) == 2 && f.args[2] isa QuoteNode && (f = f.args[2].value)
+        if ex.head == :call && length(ex.args) >= 2 && f isa Symbol && (endswith(string(f), "!") || f in STREAM_EFFECTS || (f === :eval && length(ex.args) >= 3))
             a = changed_root(ex.args[2])
             a === nothing || push!(out, a)
         end
@@ -565,6 +577,10 @@ function statement(n, file_names)
             for a in kws; _, u, m = names(a); union!(use, u); union!(macros, m); end
             put_names!(d, use, macros, file_names, Any[ex, (Expr(a) for a in kws)...])
             d["inf"] = inferred_in(x)
+            # What the test's expression changes (`@test pop!(s, 1) == 1`), for a later test of the same
+            # body that reads it (#3135): its `@test_throws KeyError pop!(s, 1)` throws only after the pop.
+            mut = sort!([String(y) for y in mutated!(Set{Symbol}(), ex) if y in file_names || is_path(y)])
+            isempty(mut) || (d["mut"] = mut)
         end
         return d
     end
@@ -623,6 +639,26 @@ function statement(n, file_names)
         args = call.args[2:end]
         !isempty(args) && args[1] isa Expr && args[1].head == :(->) && (args = args[2:end])
         !isempty(args) && args[1] isa Symbol && push!(mut, args[1])
+    end
+    # A change to a method table or a binding (#3135): `Base.delete_method(which(f, …))` changes `f`,
+    # `Base.delete_method(m)` the function `m` was found in (`del`: the picker follows `m` to the statement
+    # that defines it), `Base.delete_binding(M, :x)` removes `x`, and `M.eval(ex)` may add a method in `M`.
+    if call isa Expr && call.head == :call
+        f = call.args[1]
+        fname = f isa Expr && f.head == :. ? f.args[end] : f
+        fname isa QuoteNode && (fname = fname.value)
+        if fname === :delete_method && length(call.args) >= 2
+            a = call.args[2]
+            if a isa Symbol
+                a in file_names && (d["del"] = [String(a)])
+            else
+                union!(mut, uses!(Set{Symbol}(), Set{String}(), a))
+            end
+        elseif fname === :delete_binding && length(call.args) >= 3 && call.args[3] isa QuoteNode
+            push!(mut, call.args[3].value)
+        elseif fname === :eval && f isa Expr && f.head == :. && f.args[1] isa Symbol
+            push!(mut, f.args[1])
+        end
     end
     d["mut"] = sort!([String(x) for x in mut if x in file_names || is_path(x)])
     d["k"] == "def" && extends(ex) && (d["extends"] = true)

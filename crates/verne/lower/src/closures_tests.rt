@@ -12,10 +12,11 @@ use crate::run::{run_program_by, Ended};
 
 /// A program run through lowering by evaluator `root` (#921): how it ended and the process after (none
 /// if it doesn't parse or lower).
-fn run_closures(root: Root, src: &[u8]) -> Option<(Run, Process)> {
+fn run_closures(base: &Process, root: Root, src: &[u8]) -> Option<(Run, Process)> {
     match parse_top(src) {
         Some(top) => {
-            let (ended, p) = run_program_by(root, 1000000, top);
+            // From Base's process, as every run (#2748): `a.x` is Base's `getproperty`.
+            let (ended, p, _) = crate::run::run_program_from_by(root, 1000000, top, base.clone());
             match ended {
                 Ended::Ran(o) => Some((Run::Finished(o), p)),
                 Ended::RanOut => Some((Run::OutOfFuel, p)),
@@ -27,8 +28,8 @@ fn run_closures(root: Root, src: &[u8]) -> Option<(Run, Process)> {
 }
 
 /// How a program ended, and what it printed, by evaluator `root`.
-fn ended_by(root: Root, src: &[u8]) -> Option<(Run, Vec<u8>)> {
-    match run_closures(root, src) {
+fn ended_by(base: &Process, root: Root, src: &[u8]) -> Option<(Run, Vec<u8>)> {
+    match run_closures(base, root, src) {
         Some((r, p)) => {
             let mut out = Vec::new();
             stdout_of(&p.trace, &mut out);
@@ -39,14 +40,14 @@ fn ended_by(root: Root, src: &[u8]) -> Option<(Run, Vec<u8>)> {
 }
 
 /// How a program ended, and what it printed, by the recursion.
-fn ended(src: &[u8]) -> Option<(Run, Vec<u8>)> {
-    ended_by(Root::Recursion, src)
+fn ended(base: &Process, src: &[u8]) -> Option<(Run, Vec<u8>)> {
+    ended_by(base, Root::Recursion, src)
 }
 
 /// The names of Main's bindings that start with `#`, in order, joined by spaces: the closures' types.
-fn hashed(src: &[u8]) -> String {
+fn hashed(base: &Process, src: &[u8]) -> String {
     let mut s = String::new();
-    if let Some((_, p)) = run_closures(Root::Recursion, src) {
+    if let Some((_, p)) = run_closures(base, Root::Recursion, src) {
         for g in globals_of(&p) {
             if g.name.len() > 0 && g.name[0] == b'#' {
                 if s.len() > 0 {
@@ -82,6 +83,86 @@ fn printed(t: &[u8]) -> Option<(Run, Vec<u8>)> {
     Some((Run::returned(Value::Nothing), t.to_vec()))
 }
 
+/// An assignment in a positional default changes what the next default reads. The call still passes
+/// the old argument, whether the caller gave it or an earlier default supplied it (#3034).
+#[test]
+#[partial]
+fn defaults_preserve_earlier_arguments() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let base = crate::base_source::base_process();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let src: &[u8] = b"f(x, y=(x=2), z=0) = x\nprintln(f(1))\ng(::Int, x=3, y=(x=4), z=x) = (x, y, z)\nprintln(g(0), g(0, 5), g(0, 6, 7))\n";
+        let want: &[u8] = b"1\n(3, 4, 4)(5, 4, 4)(6, 7, 6)\n";
+        expect_that_pure!(log, ended_by(&base, Root::Recursion, src), eq(printed(want)));
+        expect_that_pure!(log, ended_by(&base, Root::Machine, src), eq(printed(want)));
+        Ok(())
+    }).finish()
+}
+
+/// Keyword methods (#1851) called without keywords: the plain method calls the body method `#f#kw_body#N`
+/// with each default, a default seeing the positional parameters and the keywords before it; the body's
+/// name takes the counter before the statement's closures, as rc1's (`docs/design/keywords.md`).
+#[test]
+#[partial]
+fn runs_keyword_methods() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let dflt: &[u8] = b"scaled(x; by = 2) = x * by\nprintln(scaled(3))\nq(a, b = 2; c = a + b, d = c * 2) = (a, b, c, d)\nprintln(q(1), q(1, 5))\nt(x; k::Int = 7) = x + k\nprintln(t(1))\n";
+        expect_that_pure!(log, ended(&base, dflt), eq(printed(b"6\n(1, 2, 3, 6)(1, 5, 6, 12)\n8\n")));
+        // The body is an ordinary function of Main; a default reads a global of its keyword's name.
+        let body: &[u8] = b"k = 100\nf(; k = k) = k\nprintln(f(), var\"#f#kw_body#1\"(5, f))\n";
+        expect_that_pure!(log, ended(&base, body), eq(printed(b"1005\n")));
+        let names: &[u8] = b"f = x -> x\nh(; k = 1) = k\ng = y -> y\nk(a; b = 1) = (c -> c)\nprintln(h(), k(2)(5))\n";
+        expect_that_pure!(log, ended(&base, names), eq(printed(b"15\n")));
+        // A statement's closure types are declared as it begins (#1851), so `k`'s closure `#7#8` before its
+        // body function `#k#kw_body#6`; rc1 names them alike.
+        expect_that_pure!(log, hashed(&base, names), eq(text("#1#2 #h#kw_body#3 #4#5 #7#8 #k#kw_body#6")));
+        // The definition's value is the function, after its keyword sorters (layer c), whose copies of a
+        // default's closure don't move the names rc1 gives.
+        let value: &[u8] = b"v = (f(a, b = (z -> z); g = (x -> x)) = g)\nh = y -> y\nprintln(v === f, typeof(h), typeof(f(1)))\n";
+        expect_that_pure!(log, ended(&base, value), eq(printed(b"truevar\"#2#3\"var\"#f##2#f##3\"\n")));
+        // A keyword call runs the program's sorter (layer c2): the call's keywords replace the defaults.
+        let sorted: &[u8] = b"f(; k = 1) = k\nprintln(f(k = 2), f())\nq(a, b = 2; c = a + b, d = c * 2) = (a, b, c, d)\nprintln(q(1; d = 0), q(1, 3; c = 10))\nt(x; k::Int = 7) = x + k\nprintln(t(1; k = 3))\n";
+        expect_that_pure!(log, ended(&base, sorted), eq(printed(b"21\n(1, 2, 3, 0)(1, 3, 10, 20)\n4\n")));
+        // Not yet: a keyword the method doesn't take, whose `Base.kwerr` isn't eval's yet.
+        expect_that_pure!(log, ended(&base, b"f(; k = 1) = k\nf(z = 2)\n"), eq(Some((Run::threw(Exception::Refused(4601)), Vec::new()))));
+        // A local keyword method, lowered as rc1 lowers it, runs: eval defines its first method on its
+        // function's parametric closure type (#3282, #3286 and #3295 together, #1236).
+        expect_that_pure!(log, ended(&base, b"function outer()\n    inner(x; k = 1) = x + k\n    inner(1)\nend\nouter()\n"),
+            eq(Some((Run::returned(Value::Int(2)), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"println(1)\nlet\n    println(2)\n    h(; k = 3) = k\n    println(h())\nend\n"),
+            eq(printed(b"1\n2\n3\n")));
+        // Not yet: a keyword with no default (`UndefKeywordError`), and a call of a method with `kws...`, whose
+        // `Base.pairs` waits on `Base.Pairs` (#2045); its definition runs (layer d).
+        expect_that_pure!(log, ended(&base, b"f(x; k) = x\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"f(x; ks...) = x\nprintln(f)\n"), eq(printed(b"f\n")));
+        expect_that_pure!(log, ended(&base, b"f(x; ks...) = x\nf(1)\n"), eq(Some((Run::threw(Exception::Refused(1593)), Vec::new()))));
+        // A local function with a plain method and then a keyword one (#3347): the keyword body's and the
+        // sorter's `typeof(f)` is the function's closure type, never a read of a global `f` (that threw
+        // `UndefVarError`, a wrong answer). The method that holds the body, made after the function's value,
+        // isn't lowered yet: rc2 boxes the body in the function's closure (`Core.Box`).
+        let plain_then_kw: &[u8] = b"let f\n    f() = 0\n    f(a; y=1) = y\n    println(f(2; y=5))\nend\n";
+        expect_that_pure!(log, ended(&base, plain_then_kw), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"function g()\n    f() = 0\n    f(a; y=1) = y\n    f(2; y=5)\nend\ng()\n"),
+            eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        let progs: [&[u8]; 5] = [dflt, body, names, value, sorted];
+        for p in progs {
+            expect_that_pure!(log, ended_by(&base, Root::Machine, p), eq(ended_by(&base, Root::Recursion, p)));
+        }
+        Ok(())
+    }).finish()
+}
+
 /// Anonymous functions, `function (x) … end`, a closure passed to a function, a local function in a
 /// `let`, a closure in a method's body, and closures of closures: each called, as Julia prints them.
 #[test]
@@ -90,30 +171,32 @@ fn runs_closures() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, ended(b"f = x -> x + 1\nprintln(f(2))\n"), eq(printed(b"3\n")));
-        expect_that_pure!(log, ended(b"g = function (a, b) a * b end\nprintln(g(3, 4))\n"), eq(printed(b"12\n")));
-        expect_that_pure!(log, ended(b"function apply(h, v)\n  h(v)\nend\nprintln(apply(y -> y * 10, 5))\n"), eq(printed(b"50\n")));
-        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  println(sq(7))\nend\n"), eq(printed(b"49\n")));
-        expect_that_pure!(log, ended(b"function outer(n)\n  h = y -> y * 2\n  h(n) + 1\nend\nprintln(outer(4))\n"), eq(printed(b"9\n")));
+        expect_that_pure!(log, ended(&base, b"f = x -> x + 1\nprintln(f(2))\n"), eq(printed(b"3\n")));
+        expect_that_pure!(log, ended(&base, b"g = function (a, b) a * b end\nprintln(g(3, 4))\n"), eq(printed(b"12\n")));
+        expect_that_pure!(log, ended(&base, b"function apply(h, v)\n  h(v)\nend\nprintln(apply(y -> y * 10, 5))\n"), eq(printed(b"50\n")));
+        expect_that_pure!(log, ended(&base, b"let\n  sq(z) = z * z\n  println(sq(7))\nend\n"), eq(printed(b"49\n")));
+        expect_that_pure!(log, ended(&base, b"function outer(n)\n  h = y -> y * 2\n  h(n) + 1\nend\nprintln(outer(4))\n"), eq(printed(b"9\n")));
         // A closure in a closure's body, defined before the outer one's method.
-        expect_that_pure!(log, ended(b"f = x -> (g = y -> y + 1; g(x) * 2)\nprintln(f(3))\n"), eq(printed(b"8\n")));
+        expect_that_pure!(log, ended(&base, b"f = x -> (g = y -> y + 1; g(x) * 2)\nprintln(f(3))\n"), eq(printed(b"8\n")));
         // Typed parameters dispatch: a closure has one method, so a call of another type has none.
-        expect_that_pure!(log, ended(b"f = (x::Int) -> x + 1\nprintln(f(1))\n"), eq(printed(b"2\n")));
+        expect_that_pure!(log, ended(&base, b"f = (x::Int) -> x + 1\nprintln(f(1))\n"), eq(printed(b"2\n")));
         // A closure called with the wrong number of arguments: Julia's `MethodError` (#1661), its type
         // `var"#1#2"`, the closest candidate `(::var"#1#2")(::Any)` (defined at byte 4), and its name `#1`.
-        expect_that_pure!(log, ended(b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(not_callable_as(b"var\"#1#2\"",
+        expect_that_pure!(log, ended(&base, b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(not_callable_as(b"var\"#1#2\"",
             [Value::Int(1), Value::Int(2)].to_vec(), [(b"(::var\"#1#2\")(::Any)".to_vec(), 4)].to_vec(), b"#1")), Vec::new()))));
         // A local function's: `The function `sq` exists…`, its type `var"#sq#sq##0"`.
-        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  sq(1, 2)\nend\n"), eq(Some((Run::threw(not_callable_as(b"var\"#sq#sq##0\"",
+        expect_that_pure!(log, ended(&base, b"let\n  sq(z) = z * z\n  sq(1, 2)\nend\n"), eq(Some((Run::threw(not_callable_as(b"var\"#sq#sq##0\"",
             [Value::Int(1), Value::Int(2)].to_vec(), [(b"(::var\"#sq#sq##0\")(::Any)".to_vec(), 6)].to_vec(), b"sq")), Vec::new()))));
         // An instance of a struct with no methods: not callable.
-        expect_that_pure!(log, ended(b"struct P end\nP()(1)\n"), eq(Some((Run::threw(not_callable_as(b"P",
+        expect_that_pure!(log, ended(&base, b"struct P end\nP()(1)\n"), eq(Some((Run::threw(not_callable_as(b"P",
             [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
         // A closure that uses a variable of an enclosing scope: captures come in a later layer.
-        expect_that_pure!(log, ended(b"let\n  a = 1\n  f = x -> x + a\n  f(1)\nend\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"let\n  a = 1\n  f = x -> x + a\n  f(1)\nend\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
         Ok(())
     }).finish()
 }
@@ -126,39 +209,41 @@ fn calls_an_expression() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, ended(b"println((x -> x - 1)(1))\n"), eq(printed(b"0\n")));
-        expect_that_pure!(log, ended(b"k(a) = b -> b + 10\nprintln(k(1)(5))\n"), eq(printed(b"15\n")));
-        expect_that_pure!(log, ended(b"pair = (x -> x + 1, x -> x * 2)\nprintln(pair[2](21))\n"), eq(printed(b"42\n")));
-        expect_that_pure!(log, ended(b"println((false ? div : rem)(17, 5))\n"), eq(printed(b"2\n")));
+        expect_that_pure!(log, ended(&base, b"println((x -> x - 1)(1))\n"), eq(printed(b"0\n")));
+        expect_that_pure!(log, ended(&base, b"k(a) = b -> b + 10\nprintln(k(1)(5))\n"), eq(printed(b"15\n")));
+        expect_that_pure!(log, ended(&base, b"pair = (x -> x + 1, x -> x * 2)\nprintln(pair[2](21))\n"), eq(printed(b"42\n")));
+        expect_that_pure!(log, ended(&base, b"println((false ? div : rem)(17, 5))\n"), eq(printed(b"2\n")));
         // The callee's value before the arguments': `-1` is printed first.
-        expect_that_pure!(log, ended(b"function s(v)\n  println(v)\n  v\nend\nfunction p()\n  println(-1)\n  x -> x * 100\nend\nprintln(p()(s(1)))\n"),
+        expect_that_pure!(log, ended(&base, b"function s(v)\n  println(v)\n  v\nend\nfunction p()\n  println(-1)\n  x -> x * 100\nend\nprintln(p()(s(1)))\n"),
             eq(printed(b"-1\n1\n100\n")));
         // A closure where the callee stands is named first, as rc1 names it: `#1#2`, then the argument's `#3#4`.
-        expect_that_pure!(log, ended(b"h = (x -> x)(y -> y)\nprintln(typeof(h))\n"), eq(printed(b"var\"#3#4\"\n")));
+        expect_that_pure!(log, ended(&base, b"h = (x -> x)(y -> y)\nprintln(typeof(h))\n"), eq(printed(b"var\"#3#4\"\n")));
         // A value that isn't callable (#1801): its objects aren't callable, a number's and a range's with
         // rc1's hints; the arguments are evaluated first. With no definition there are no method bodies
         // and no dispatch: a value that isn't a type is `not_callable`, the same (#2435).
-        expect_that_pure!(log, ended(b"(:x)(1)\n"), eq(Some((Run::threw(not_callable_as(b"Symbol", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
-        expect_that_pure!(log, ended(b"x = 2\nx(println(7), 2.5)\n"), eq(Some((Run::threw(hinted(b"Int64", [Value::Nothing, Value::Float(2.5)].to_vec(), Vec::new(), b"", 2)), b"7\n".to_vec()))));
-        expect_that_pure!(log, ended(b"(1:3)(2)\n"), eq(Some((Run::threw(hinted(b"UnitRange{Int64}", [Value::Int(2)].to_vec(), Vec::new(), b"", 1)), Vec::new()))));
-        expect_that_pure!(log, ended(b"(1, Int64)(2)\n"), eq(Some((Run::threw(not_callable_as(b"Tuple{Int64, DataType}", [Value::Int(2)].to_vec(), Vec::new(), b"")), Vec::new()))));
-        expect_that_pure!(log, ended(b"nothing(1)\n"), eq(Some((Run::threw(not_callable_as(b"Nothing", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
-        expect_that_pure!(log, ended(b"f() = 0\n(:x)(1)\n"), eq(Some((Run::threw(not_callable_as(b"Symbol", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
-        expect_that_pure!(log, ended(b"f() = 0\nx = 2\nx(println(7))\n"), eq(Some((Run::threw(hinted(b"Int64", [Value::Nothing].to_vec(), Vec::new(), b"", 2)), b"7\n".to_vec()))));
-        expect_that_pure!(log, ended(b"f() = 0\n(1:3)(2)\n"), eq(Some((Run::threw(hinted(b"UnitRange{Int64}", [Value::Int(2)].to_vec(), Vec::new(), b"", 1)), Vec::new()))));
-        expect_that_pure!(log, ended(b"f() = 0\n(1, 2.5)(3)\n"), eq(Some((Run::threw(not_callable_as(b"Tuple{Int64, Float64}", [Value::Int(3)].to_vec(), Vec::new(), b"")), Vec::new()))));
-        expect_that_pure!(log, ended(b"struct N <: Number end\nN()()\n"), eq(Some((Run::threw(hinted(b"N", Vec::new(), Vec::new(), b"", 2)), Vec::new()))));
-        expect_that_pure!(log, ended(b"g(v) = v(1)\ng(nothing)\n"), eq(Some((Run::threw(not_callable_as(b"Nothing", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"(:x)(1)\n"), eq(Some((Run::threw(not_callable_as(b"Symbol", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"x = 2\nx(println(7), 2.5)\n"), eq(Some((Run::threw(hinted(b"Int64", [Value::Nothing, Value::Float(2.5)].to_vec(), Vec::new(), b"", 2)), b"7\n".to_vec()))));
+        expect_that_pure!(log, ended(&base, b"(1:3)(2)\n"), eq(Some((Run::threw(hinted(b"UnitRange{Int64}", [Value::Int(2)].to_vec(), Vec::new(), b"", 1)), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"(1, Int64)(2)\n"), eq(Some((Run::threw(not_callable_as(b"Tuple{Int64, DataType}", [Value::Int(2)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"nothing(1)\n"), eq(Some((Run::threw(not_callable_as(b"Nothing", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"f() = 0\n(:x)(1)\n"), eq(Some((Run::threw(not_callable_as(b"Symbol", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"f() = 0\nx = 2\nx(println(7))\n"), eq(Some((Run::threw(hinted(b"Int64", [Value::Nothing].to_vec(), Vec::new(), b"", 2)), b"7\n".to_vec()))));
+        expect_that_pure!(log, ended(&base, b"f() = 0\n(1:3)(2)\n"), eq(Some((Run::threw(hinted(b"UnitRange{Int64}", [Value::Int(2)].to_vec(), Vec::new(), b"", 1)), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"f() = 0\n(1, 2.5)(3)\n"), eq(Some((Run::threw(not_callable_as(b"Tuple{Int64, Float64}", [Value::Int(3)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"struct N <: Number end\nN()()\n"), eq(Some((Run::threw(hinted(b"N", Vec::new(), Vec::new(), b"", 2)), Vec::new()))));
+        expect_that_pure!(log, ended(&base, b"g(v) = v(1)\ng(nothing)\n"), eq(Some((Run::threw(not_callable_as(b"Nothing", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
         let progs: [&[u8]; 3] = [
             b"println((x -> x - 1)(1))\n",
             b"k(a) = b -> b + 10\nprintln(k(1)(5))\n",
             b"nest() = () -> () -> 42\nprintln(nest()()())\n",
         ];
         for src in progs {
-            expect_that_pure!(log, ended_by(Root::Machine, src), eq(ended_by(Root::Recursion, src)));
+            expect_that_pure!(log, ended_by(&base, Root::Machine, src), eq(ended_by(&base, Root::Recursion, src)));
         }
         Ok(())
     }).finish()
@@ -167,40 +252,43 @@ fn calls_an_expression() -> u8
 /// A call of a curly (#2089), `H{T…}(x…)`: `Core.apply_type(H, T…)` evaluated, the head and parameters
 /// before the arguments, then the type it made called, as Julia 1.14.0-rc1 runs it; by either evaluator.
 /// The builtin parametric types' constructors run once the program has methods; with none, a type called
-/// is refused (#2435), and a type Verne lacks (`Val`, `Pair`) is refused where it is read.
+/// is refused (#2435), and a type Verne lacks (`Pair`) is refused where it is read.
 #[test]
 #[partial]
 fn calls_a_curly() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, ended(b"f() = 0\nprintln(Tuple{Int, Float64}((1.0, 2)))\n"), eq(printed(b"(1, 2.0)\n")));
-        expect_that_pure!(log, ended(b"f() = 0\nprintln(Union{Int, Bool}(1))\n"), eq(printed(b"1\n")));
-        expect_that_pure!(log, ended(b"pair(S) = Tuple{S, S}((1, 2.0))\nprintln(pair(Int))\n"), eq(printed(b"(1, 2)\n")));
-        expect_that_pure!(log, ended(b"f() = 0\nT = Tuple{Int, Int}\nprintln(T((1.0, 2.0)))\n"), eq(printed(b"(1, 2)\n")));
+        expect_that_pure!(log, ended(&base, b"f() = 0\nprintln(Tuple{Int, Float64}((1.0, 2)))\n"), eq(printed(b"(1, 2.0)\n")));
+        expect_that_pure!(log, ended(&base, b"f() = 0\nprintln(Union{Int, Bool}(1))\n"), eq(printed(b"1\n")));
+        expect_that_pure!(log, ended(&base, b"pair(S) = Tuple{S, S}((1, 2.0))\nprintln(pair(Int))\n"), eq(printed(b"(1, 2)\n")));
+        expect_that_pure!(log, ended(&base, b"f() = 0\nT = Tuple{Int, Int}\nprintln(T((1.0, 2.0)))\n"), eq(printed(b"(1, 2)\n")));
         // The head and its parameters first, then the arguments.
-        expect_that_pure!(log, ended(b"f() = 0\nprintln(Tuple{(print(1); Int)}(((print(2); 3.0),)))\n"), eq(printed(b"12(3,)\n")));
+        expect_that_pure!(log, ended(&base, b"f() = 0\nprintln(Tuple{(print(1); Int)}(((print(2); 3.0),)))\n"), eq(printed(b"12(3,)\n")));
         // The conversion's error, as rc1's.
-        expect_that_pure!(log, ended(b"f() = 0\nTuple{Bool}((2,))\n"),
+        expect_that_pure!(log, ended(&base, b"f() = 0\nTuple{Bool}((2,))\n"),
             eq(Some((Run::threw(Exception::InexactError(b"Bool".to_vec(), Value::Int(2))), Vec::new()))));
         // With no definitions, as with them (#2435).
-        expect_that_pure!(log, ended(b"println(Tuple{Int}((1.0,)))\n"), eq(printed(b"(1,)\n")));
-        expect_that_pure!(log, ended(b"T = Union{Int, Bool}\nprintln(T(true))\n"), eq(printed(b"true\n")));
-        expect_that_pure!(log, ended(b"Tuple{Bool}((2,))\n"),
+        expect_that_pure!(log, ended(&base, b"println(Tuple{Int}((1.0,)))\n"), eq(printed(b"(1,)\n")));
+        expect_that_pure!(log, ended(&base, b"T = Union{Int, Bool}\nprintln(T(true))\n"), eq(printed(b"true\n")));
+        expect_that_pure!(log, ended(&base, b"Tuple{Bool}((2,))\n"),
             eq(Some((Run::threw(Exception::InexactError(b"Bool".to_vec(), Value::Int(2))), Vec::new()))));
-        // Refused: types Verne doesn't have (#1237, #2043).
-        expect_that_pure!(log, ended(b"f() = 0\nVal{1}()\n"), eq(Some((Run::threw(Exception::Refused(2500)), Vec::new()))));
-        expect_that_pure!(log, ended(b"f() = 0\nPair{Int, Int}(1, 2)\n"), eq(Some((Run::threw(Exception::Refused(2500)), Vec::new()))));
+        // Base's `Val` (#2607): its instance, with no fields.
+        expect_that_pure!(log, ended(&base, b"f() = 0\nprintln(Val{1}())\n"), eq(printed(b"Val{1}()\n")));
+        // Refused: a type Verne doesn't have (#2043).
+        expect_that_pure!(log, ended(&base, b"f() = 0\nPair{Int, Int}(1, 2)\n"), eq(Some((Run::threw(Exception::Refused(2500)), Vec::new()))));
         let progs: [&[u8]; 3] = [
             b"f() = 0\nprintln(Tuple{Int, Float64}((1.0, 2)))\n",
             b"println(Tuple{Int, Float64}((1.0, 2)))\nTuple{Bool}((2,))\n",
             b"g(S) = Tuple{S}((2,))\nprintln(g(Float64), g(Bool))\n",
         ];
         for src in progs {
-            expect_that_pure!(log, ended_by(Root::Machine, src), eq(ended_by(Root::Recursion, src)));
+            expect_that_pure!(log, ended_by(&base, Root::Machine, src), eq(ended_by(&base, Root::Recursion, src)));
         }
         Ok(())
     }).finish()
@@ -214,17 +302,19 @@ fn prints_closures() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, ended(b"f = x -> x\nprintln(f)\nprintln(typeof(f))\nprintln((f, 1))\n"),
+        expect_that_pure!(log, ended(&base, b"f = x -> x\nprintln(f)\nprintln(typeof(f))\nprintln((f, 1))\n"),
             eq(printed(b"#1\nvar\"#1#2\"\n(var\"#1#2\"(), 1)\n")));
-        expect_that_pure!(log, ended(b"function outer()\n  y -> y\nend\nk = outer()\nprintln(k)\nprintln(typeof(k))\n"),
+        expect_that_pure!(log, ended(&base, b"function outer()\n  y -> y\nend\nk = outer()\nprintln(k)\nprintln(typeof(k))\n"),
             eq(printed(b"#outer##0\nvar\"#outer##0#outer##1\"\n")));
-        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  println(sq)\n  println((sq,))\nend\n"),
+        expect_that_pure!(log, ended(&base, b"let\n  sq(z) = z * z\n  println(sq)\n  println((sq,))\nend\n"),
             eq(printed(b"sq\n(var\"#sq#sq##0\"(),)\n")));
         // A struct of the program's own prints as before.
-        expect_that_pure!(log, ended(b"struct P <: Function end\nprintln(P())\nprintln(typeof(P()))\n"), eq(printed(b"P()\nP\n")));
+        expect_that_pure!(log, ended(&base, b"struct P <: Function end\nprintln(P())\nprintln(typeof(P()))\n"), eq(printed(b"P()\nP\n")));
         Ok(())
     }).finish()
 }
@@ -236,6 +326,8 @@ fn runs_closures_by_the_machine() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
@@ -247,7 +339,7 @@ fn runs_closures_by_the_machine() -> u8
             b"f = x -> x\nf(1, 2)\n",
         ];
         for src in progs {
-            expect_that_pure!(log, ended_by(Root::Machine, src), eq(ended_by(Root::Recursion, src)));
+            expect_that_pure!(log, ended_by(&base, Root::Machine, src), eq(ended_by(&base, Root::Recursion, src)));
         }
         Ok(())
     }).finish()
@@ -275,17 +367,26 @@ fn names_closures_as_rc1_does() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
         let src = b"f = x -> x + 1\ng = function (a, b) a * b end\nfunction outer(n)\n    h = y -> y * 2\n    h(n) + 1\nend\nlet\n    sq(z) = z * z\n    sq(3)\nend\nk = (x -> x, y -> y)\n";
-        expect_that_pure!(log, hashed(src), eq(text("#1#2 #3#4 #outer##0#outer##1 #sq#sq##0 #5#6 #7#8")));
+        expect_that_pure!(log, hashed(&base, src), eq(text("#1#2 #3#4 #outer##0#outer##1 #sq#sq##0 #5#6 #7#8")));
         // A closure's body's closure, named after it: rc1 gives `#1#2`, then `#3#4`.
-        expect_that_pure!(log, hashed(b"f = x -> (y -> y)\n"), eq(text("#1#2 #3#4")));
+        expect_that_pure!(log, hashed(&base, b"f = x -> (y -> y)\n"), eq(text("#1#2 #3#4")));
         // A `do` block's closure (#1660), in conversion order with the others: rc1 gives `typeof(r)` as
         // `#3#4`, `typeof(s)` as `#5#6` (its body's `z -> z` is `#7#8`) and `typeof(m)` as `#9#10`.
         let dos: &[u8] = b"id(g, a) = g\nk = x -> x\nr = id(1) do y\n    y + 1\nend\ns = id(2) do y\n    (z -> z)(y)\nend\nm = x -> x\n";
-        expect_that_pure!(log, hashed(dos), eq(text("#1#2 #3#4 #5#6 #7#8 #9#10")));
+        expect_that_pure!(log, hashed(&base, dos), eq(text("#1#2 #3#4 #5#6 #7#8 #9#10")));
+        // Local keyword methods (#1851): the body's closure first, named after the keyword body (`#h#kw_body#1`,
+        // then the counter), then the function's, which holds the body in a field; rc1 gives
+        // `#h#kw_body#1#3`, `#h#h##0`, `#j#kw_body#2#4`, `#j#j##0`. Every closure type of the statement is
+        // declared before it runs, as rc1 declares them, and its methods go on the function type's
+        // wrapper (#3295).
+        expect_that_pure!(log, hashed(&base, b"let\n    h(; k = 3) = k\n    j(; k = 3) = k\n    (h, j)\nend\n"),
+            eq(text("#h#kw_body#1#3 #h#h##0 #j#kw_body#2#4 #j#j##0")));
         Ok(())
     }).finish()
 }
@@ -298,19 +399,21 @@ fn local_functions_have_one_type() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, ended(b"let\n  f(x) = 1\n  f(x, y) = 2\n  println(f(1))\n  println(f(1, 2))\n  println(typeof(f))\n  println(f)\nend\n"),
+        expect_that_pure!(log, ended(&base, b"let\n  f(x) = 1\n  f(x, y) = 2\n  println(f(1))\n  println(f(1, 2))\n  println(typeof(f))\n  println(f)\nend\n"),
             eq(printed(b"1\n2\nvar\"#f#f##0\"\nf\n")));
         let src: &[u8] = b"let\n  g = y -> y\n  f(x) = 1\n  h = z -> z\n  f(x, y) = (w -> w)(2)\n  k = q -> q\n  println(typeof(g))\n  println(typeof(f))\n  println(typeof(h))\n  println(typeof(k))\n  println(f(1) + f(1, 2))\nend\n";
-        expect_that_pure!(log, ended(src), eq(printed(b"var\"#1#2\"\nvar\"#f#f##0\"\nvar\"#3#4\"\nvar\"#5#6\"\n3\n")));
+        expect_that_pure!(log, ended(&base, src), eq(printed(b"var\"#1#2\"\nvar\"#f#f##0\"\nvar\"#3#4\"\nvar\"#5#6\"\n3\n")));
         // In a method's body, where its closures' types and methods are defined before the method.
         let src2: &[u8] = b"function outer(n)\n  f(x) = x\n  f(x, y) = x + y\n  f(n) + f(n, n)\nend\nprintln(outer(2))\n";
-        expect_that_pure!(log, ended(src2), eq(printed(b"6\n")));
+        expect_that_pure!(log, ended(&base, src2), eq(printed(b"6\n")));
         let progs: [&[u8]; 2] = [src, src2];
         for p in progs {
-            expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));
+            expect_that_pure!(log, ended_by(&base, Root::Machine, p), eq(ended_by(&base, Root::Recursion, p)));
         }
         Ok(())
     }).finish()
@@ -326,23 +429,25 @@ fn runs_call_methods() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
         let src: &[u8] = b"struct Q\n  k::Int\nend\n(q::Q)(x::Int) = q.k + x\nfunction (q::Q)(x, y)\n  q.k * x - y\nend\nprintln(Q(2)(3), Q(4)(5, 6))\nstruct Inc end\nr = ((::Inc)(x) = x + 1)\nprintln(r, Inc()(41))\n";
-        expect_that_pure!(log, ended(src), eq(printed(b"514\nnothing42\n")));
+        expect_that_pure!(log, ended(&base, src), eq(printed(b"514\nnothing42\n")));
         let rec: &[u8] = b"struct R end\n(q::R)(n::Int) = n == 0 ? 0 : q(n - 1) + 2\n(q::R)(x::Bool) = !x\nprintln(R()(4), R()(true))\n";
-        expect_that_pure!(log, ended(rec), eq(printed(b"8false\n")));
+        expect_that_pure!(log, ended(&base, rec), eq(printed(b"8false\n")));
         let cands = vec![(b"(::Q)(!Matched::Int64)".to_vec(), 13)];
-        expect_that_pure!(log, ended(b"struct Q end\n(q::Q)(x::Int) = x\nQ()(\"a\")\n"),
+        expect_that_pure!(log, ended(&base, b"struct Q end\n(q::Q)(x::Int) = x\nQ()(\"a\")\n"),
             eq(Some((Run::threw(not_callable_as(b"Q", vec![base::values::string(b"a".to_vec())], cands, b"")), Vec::new()))));
         // With defaults (layer 2): the methods split, each with fewer arguments calling the object.
         let dflt: &[u8] = b"struct Q\n  k::Int\nend\n(q::Q)(x, y = 2) = q.k + x * y\n(q::Q)(x::Bool, y = q.k) = y\nstruct Inc end\n(::Inc)(x = 41) = x + 1\nprintln(Q(1)(3), Q(1)(3, 4), Q(5)(true), Inc()())\n";
-        expect_that_pure!(log, ended(dflt), eq(printed(b"713542\n")));
-        expect_that_pure!(log, ended(b"struct Q end\nfunction f()\n  (q::Q)(x) = x\nend\nf()\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended(&base, dflt), eq(printed(b"713542\n")));
+        expect_that_pure!(log, ended(&base, b"struct Q end\nfunction f()\n  (q::Q)(x) = x\nend\nf()\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
         let progs: [&[u8]; 3] = [src, rec, dflt];
         for p in progs {
-            expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));
+            expect_that_pure!(log, ended_by(&base, Root::Machine, p), eq(ended_by(&base, Root::Recursion, p)));
         }
         Ok(())
     }).finish()
@@ -357,13 +462,15 @@ fn runs_inner_constructors() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
         let src: &[u8] = b"struct P\n  x::Int\n  P(x) = new(2x)\nend\nprintln(P(3), P(2.5))\nmutable struct M\n  v\n  function M()\n    new(7)\n  end\nend\nprintln(M())\n";
-        expect_that_pure!(log, ended(src), eq(printed(b"P(6)P(5)\nM(7)\n")));
-        expect_that_pure!(log, ended(b"struct R\n  x\n  R(x) = new(x, 1)\nend\nR(1)\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
-        expect_that_pure!(log, ended_by(Root::Machine, src), eq(ended_by(Root::Recursion, src)));
+        expect_that_pure!(log, ended(&base, src), eq(printed(b"P(6)P(5)\nM(7)\n")));
+        expect_that_pure!(log, ended(&base, b"struct R\n  x\n  R(x) = new(x, 1)\nend\nR(1)\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended_by(&base, Root::Machine, src), eq(ended_by(&base, Root::Recursion, src)));
         Ok(())
     }).finish()
 }
@@ -376,13 +483,15 @@ fn runs_splats() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
         let src: &[u8] = b"f(a, b, c) = a + b + c\nxs = (1, 2, 3)\nprintln(f(xs...), f(1, (2, 3)...), (0, xs...))\n";
-        expect_that_pure!(log, ended(src), eq(printed(b"66(0, 1, 2, 3)\n")));
-        expect_that_pure!(log, ended(b"println(+((1, 2)..., 3; k = 1))\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
-        expect_that_pure!(log, ended_by(Root::Machine, src), eq(ended_by(Root::Recursion, src)));
+        expect_that_pure!(log, ended(&base, src), eq(printed(b"66(0, 1, 2, 3)\n")));
+        expect_that_pure!(log, ended(&base, b"println(+((1, 2)..., 3; k = 1))\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended_by(&base, Root::Machine, src), eq(ended_by(&base, Root::Recursion, src)));
         Ok(())
     }).finish()
 }
@@ -403,24 +512,27 @@ fn runs_base_methods() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
+    // The prelude, run once for the test's programs, each starting from a copy (#3230).
+    let base = crate::base_source::base_process();
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        let it: &[u8] = b"struct C\n  n::Int\nend\nBase.iterate(c::C, s = 1) = s > c.n ? nothing : (s * 10, s + 1)\nBase.length(c::C) = c.n\nfor x in C(3)\n  print(x)\nend\nprintln(length(C(4)), iterate(C(2), 3), iterate((7, 8)), length((C(5),)...))\n";
-        expect_that_pure!(log, ended(it), eq(printed(b"1020304nothing(7, 2)5\n")));
+        let it: &[u8] = b"struct C\n  n::Int\nend\nBase.iterate(c::C, s = 1) = c.n < s ? nothing : (s * 10, s + 1)\nBase.length(c::C) = c.n\nfor x in C(3)\n  print(x)\nend\nprintln(length(C(4)), iterate(C(2), 3), iterate((7, 8)), length((C(5),)...))\n";
+        expect_that_pure!(log, ended(&base, it), eq(printed(b"1020304nothing(7, 2)5\n")));
         let ix: &[u8] = b"struct D\n  k::Int\nend\nBase.getindex(d::D, i::Int) = d.k * i\nBase.lastindex(d::D) = 3\nBase.firstindex(d::D) = 1\nd = D(2)\nprintln(d[2], d[end], d[begin], (4, 5)[end])\n";
-        expect_that_pure!(log, ended(ix), eq(printed(b"4625\n")));
+        expect_that_pure!(log, ended(&base, ix), eq(printed(b"4625\n")));
         // `a[i] = v` and `a[i] += v` on the program's type call its `setindex!` (#2090), `v` the value.
         let st: &[u8] = b"mutable struct B\n  x::Int\nend\nBase.getindex(b::B, i) = b.x * i\nBase.setindex!(b::B, v, i) = (print(v, i); b.x = v)\nb = B(2)\nb[3] = 4\nr = (b[2] += 1)\nprintln(b.x, r)\n";
-        expect_that_pure!(log, ended(st), eq(printed(b"439299\n")));
-        expect_that_pure!(log, ended(b"Base.length(x::Int) = 5\n"), eq(refused()));
-        expect_that_pure!(log, ended(b"struct P end\nBase.isempty(p::P) = true\n"), eq(refused()));
-        // Base's `first` calling the program's `iterate` defers to Base's source (R1507), which this run, from
-        // a new process with no prelude, doesn't have.
-        expect_that_pure!(log, ended(b"struct C end\nBase.iterate(c::C, s = 1) = nothing\nfirst(C())\n"), eq(Some((Run::threw(Exception::Refused(1507)), Vec::new()))));
+        expect_that_pure!(log, ended(&base, st), eq(printed(b"439299\n")));
+        expect_that_pure!(log, ended(&base, b"Base.length(x::Int) = 5\n"), eq(refused()));
+        expect_that_pure!(log, ended(&base, b"struct P end\nBase.isempty(p::P) = true\n"), eq(refused()));
+        // Base's `first` calling the program's `iterate` defers to Base's source's `first(itr)`, which this
+        // run, from Base's process (#2748), has: an empty one throws rc1's `ArgumentError` (#2732, layer 3).
+        let empty = Exception::ArgumentError(b"collection must be non-empty".to_vec());
+        expect_that_pure!(log, ended(&base, b"struct C end\nBase.iterate(c::C, s = 1) = nothing\nfirst(C())\n"), eq(Some((Run::threw(empty), Vec::new()))));
         let progs: [&[u8]; 3] = [it, ix, st];
         for p in progs {
-            expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));
+            expect_that_pure!(log, ended_by(&base, Root::Machine, p), eq(ended_by(&base, Root::Recursion, p)));
         }
         Ok(())
     }).finish()

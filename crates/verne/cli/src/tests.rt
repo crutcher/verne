@@ -1,19 +1,20 @@
 //! The line of the statement that stopped a run (#360), as `julia FILE` reports it.
 
-use super::{base_process, exit_code, interpret_line, interpret_line_by, render_logs, render_uncaught, report, stderr_report, Ending, Root, ScopeError};
+use super::{base_process, exit_code, interpret_line, interpret_line_by, interpret_trace_by, interpret_trace_from, Prelude, render_logs, render_uncaught, report, stderr_report, Ending, Root, ScopeError};
 use super::session::{asked_file, file_reply, open, step, step_to, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
 use platform::Reference;
 use base::values::{Exception, Outcome, VarScope};
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
+use eval::store::{bodies_of, defs_of, seals_of};
 
 /// The process a program starts from (#2065): whether Base is sealed again after the prelude, how many
 /// method entries the prelude left, and whether it wrote nothing and left method bodies.
 fn prelude_state() -> (bool, u64, bool) {
     let p = base_process();
-    let sealed = p.defs.base_world > 0;
-    let n = p.defs.table.len() as u64;
+    let sealed = eval::process::sealed(seals_of(&p));
+    let n = defs_of(&p).table.len() as u64;
     let quiet = p.trace.len() == 0;
-    let bodies = match &p.bodies {
+    let bodies = match bodies_of(&p) {
         Some(bs) => bs.len() > 0,
         None => false,
     };
@@ -22,7 +23,16 @@ fn prelude_state() -> (bool, u64, bool) {
 
 /// The small prelude (#2065) runs clean: Base sealed after it, three methods (rc1's `first(itr)` and its two
 /// generic `indexed_iterate`s) with their bodies, nothing written. Its method entries, 19 with `ErrorException`'s and
-/// `ArgumentError`'s inner constructors (#2732), count every block it ran: one it stopped before is missing. A program runs after it as before.
+/// `ArgumentError`'s inner constructors (#2732), 38 with rc1's `error` (#2978), 40 with the generic `==` and
+/// `isequal` (#2992), 44 with the inner constructors of `DivideError`, `DomainError` (two) and `OverflowError`
+/// (#2953), 64 with `Base.Sys`'s ten predicates of a `Symbol` and their ten of no arguments (#3152), 81 with `Missing`'s constructor, `ismissing`, `missing.jl`'s twelve comparisons and `coalesce`'s three
+/// (#3194), 150 with `base/checked.jl`'s and `base/gmp.jl`'s `checked_*` and `*_with_overflow` methods
+/// (#2065), 157 with `ConcurrencyViolationError`'s type and `Base_compiler.jl`'s six `getproperty` and
+/// `setproperty!` methods that take a memory order (#3307), 158 with `IOError`'s inner constructor (#2416), 163 with
+/// `swapproperty!`'s two and `replaceproperty!`'s three (#3307), 166 with `essentials.jl`'s `cconvert` and
+/// `unsafe_convert` blocks (#2479), count every block it ran: one it stopped before is
+/// missing. A program runs after it as
+/// before.
 #[test]
 #[partial]
 fn the_prelude_runs_clean() -> u8
@@ -32,7 +42,7 @@ fn the_prelude_runs_clean() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, prelude_state(), eq((true, 24, true)));
+        expect_that_pure!(log, prelude_state(), eq((true, 166, true)));
         expect_that_pure!(log, line_of_run(b"println(first((4, 5)))\n"), eq(None));
         expect_that_pure!(log, line_of_run(b"a, b = (4, 5)\nprintln(a + b)\n"), eq(None));
         Ok(())
@@ -144,6 +154,8 @@ fn the_uncaught_errors_text() -> u8
             eq(b"SystemError: opening file \"/a/nope.jl\": No such file or directory".to_vec()));
         expect_that_pure!(log, rendered(Exception::SystemError(b"opening file \"/a\"".to_vec(), 21)), eq(b"SystemError: opening file \"/a\": Is a directory".to_vec()));
         expect_that_pure!(log, rendered(Exception::SystemError(b"x".to_vec(), 99)), eq(b"SystemError: x: Unknown error 99".to_vec()));
+        // Base's `IOError` (#2416): `IOError: ` and the message; rc2's hint is on the line after.
+        expect_that_pure!(log, rendered(Exception::IOError(b"write: broken pipe (EPIPE)".to_vec(), 4294967264)), eq(b"IOError: write: broken pipe (EPIPE)".to_vec()));
         // A refusal that names its site (#2544): its code after `R`.
         expect_that_pure!(log, rendered(Exception::Refused(4)), eq(b"not supported by verne yet [R4]".to_vec()));
         expect_that_pure!(log, rendered(Exception::Refused(3)), eq(b"not supported by verne yet [R3]".to_vec()));
@@ -206,6 +218,7 @@ fn the_lowering_errors_text() -> u8
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Syntax(0))), eq(b"syntax: repeated named tuple field name".to_vec()));
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Syntax(1))), eq(b"syntax: invalid named tuple element".to_vec()));
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Syntax(2))), eq(b"syntax: invalid named tuple field name".to_vec()));
+        expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::Syntax(3))), eq(b"syntax: all-underscore identifiers are write-only and their values cannot be used in expressions".to_vec()));
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::TopOnly(true))),
             eq(b"syntax: this syntax is only allowed at top level".to_vec()));
         expect_that_pure!(log, reported(Ending::LoweringError(ScopeError::TopOnly(false))),
@@ -229,6 +242,58 @@ fn on_stderr(ending: Ending, line: Option<usize>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     stderr_report(b"a.jl", b"a.jl", b"", &ending, &line, &mut out);
     out
+}
+
+/// The index among the prelude's files of the last whose rc1 name is `name` (#2988), below 256; 0 if none is.
+fn file_index(name: &[u8]) -> u64 {
+    let mut at: u64 = 0;
+    for i in 0..256u64 {
+        if lexer::scan::same(lower::prelude_text::file_name(i), name) {
+            at = i;
+        }
+    }
+    at
+}
+
+fn placed(text: &[u8], pins: &[u64], k: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if k < 100 {
+        super::places::base_place(text, pins, k, &mut out);
+    }
+    out
+}
+
+/// Where a method is defined (#2911): a site from `BASE_TEXT` on is a byte of Base's source, shown at the file
+/// and line of rc1's that its block's pin gives, `boot.jl`'s as Core's; one below it is in the program.
+#[test]
+#[partial]
+fn a_method_of_bases_source_has_its_own_place() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let text = b"#@ base/some.jl:67-68\nf\ng\n#@ base/boot.jl:5-6\nh\ni\n";
+        // Blocks from bytes 22 and 46, of the prelude's files named `some.jl` and `boot.jl`, lines 67 and 5.
+        let pins: [u64; 2] = [22 * 16777216 + (file_index(b"some.jl") % 256) * 65536 + 67, 46 * 16777216 + (file_index(b"boot.jl") % 256) * 65536 + 5];
+        expect_that_pure!(log, placed(text, &pins, 22), eq(b"Base some.jl:67".to_vec()));
+        expect_that_pure!(log, placed(text, &pins, 24), eq(b"Base some.jl:68".to_vec()));
+        expect_that_pure!(log, placed(text, &pins, 46), eq(b"Core boot.jl:5".to_vec()));
+        expect_that_pure!(log, placed(text, &pins, 48), eq(b"Core boot.jl:6".to_vec()));
+        let mut out: Vec<u8> = Vec::new();
+        super::places::method_place(b"Main", b"~/a.jl", b"a\nb\n", 2, &mut out);
+        expect_that_pure!(log, out, eq(b"Main ~/a.jl:2".to_vec()));
+        // The prelude's own text, by its table: `isnothing`'s block, line 67 of `some.jl`.
+        let mut seen = false;
+        for &p in &crate::prelude_pins::PINS {
+            let mut out: Vec<u8> = Vec::new();
+            super::places::method_place(b"Main", b"~/a.jl", b"a\nb\n", lower::homes::BASE_TEXT + (p / 16777216) as usize, &mut out);
+            seen = seen | lexer::scan::same(&out, b"Base some.jl:67");
+        }
+        expect_that_pure!(log, seen, eq(true));
+        Ok(())
+    }).finish()
 }
 
 #[test]
@@ -462,7 +527,7 @@ fn reply_for(stage: &Stage, files: &[(Vec<u8>, Vec<u8>)]) -> Supplied {
 #[partial]
 fn session_files_in(n: u64, args: &[Vec<u8>], cwd: &Option<Vec<u8>>, tags: &[Vec<u8>], read: &Option<Vec<u8>>, files: &[(Vec<u8>, Vec<u8>)]) -> Vec<Effect> {
     let mut all: Vec<Effect> = Vec::new();
-    let mut next = Some(open(args, cwd, tags, read));
+    let mut next = Some(open(b"/stdlib", args, cwd, tags, read));
     while let Some(stage) = next {
         let mut host = reply_for(&stage, files);
         let (mut effects, rest) = step(n, stage, &mut host);
@@ -598,6 +663,48 @@ fn include_runs_a_file_in_place() -> u8
     }).finish()
 }
 
+/// `using` of a package not loaded (#2355, layer 6b), as rc1's `require` loads a stdlib package: the session
+/// reads `STDLIB/PKG/src/PKG.jl` (here `/stdlib`), runs it in `Base.__toplevel__`, where its `module` is a
+/// root module, then runs the `using` again in the module it was in; a second `using` finds it loaded. A
+/// package Verne can't read is refused as before (R4101); a file that defines no module of its name is
+/// rc1's error; an error inside it is reported with the chain of files. Either evaluator, any step size.
+#[test]
+#[partial]
+fn using_loads_a_package() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let files: [(&[u8], &[u8]); 4] = [
+            (b"/stdlib/Hello/src/Hello.jl", b"module Hello\nexport two\nf() = 7\ninclude(\"extra.jl\")\nend\n"),
+            (b"/stdlib/Hello/src/extra.jl", b"const two = 2\nprintln(\"loading\")\n"),
+            (b"/stdlib/Bad/src/Bad.jl", b"x = 1\n"),
+            (b"/stdlib/Throws/src/Throws.jl", b"module Throws\n1 \xc3\xb7 0\nend\n"),
+        ];
+        let cases: [(&[u8], &[u8]); 5] = [
+            (b"using Hello\nprintln(Hello.f())\nprintln(two)\nprintln(parentmodule(Hello))\n",
+                b"write 1 loading\n\nwrite 1 7\n\nwrite 1 2\n\nwrite 1 Hello\n\nwrite 2 \nexit 0\n"),
+            (b"module M\nusing Hello\nprintln(two)\nend\nusing Hello\nprintln(two + 1)\n",
+                b"write 1 loading\n\nwrite 1 2\n\nwrite 1 3\n\nwrite 2 \nexit 0\n"),
+            (b"using Nope\n", b"write 2 ERROR: LoadError: not supported by verne yet [R4101]\nin expression starting at /w/a.jl:1\n\nexit 1\n"),
+            (b"println(0)\nusing Bad\n",
+                b"write 1 0\n\nwrite 2 ERROR: LoadError: package `Bad` did not define the expected module `Bad`, check for typos in package module name\nin expression starting at /w/a.jl:2\n\nexit 1\n"),
+            (b"using Throws\n",
+                b"write 2 ERROR: LoadError: DivideError: integer division error\nin expression starting at /stdlib/Throws/src/Throws.jl:1\nin expression starting at /w/a.jl:1\n\nexit 1\n"),
+        ];
+        for (src, want) in cases {
+            let plain = included_text_in(65536, false, src, &files);
+            expect_that_pure!(log, plain.clone(), eq(want.to_vec()));
+            expect_that_pure!(log, included_text_in(65536, true, src, &files), eq(plain.clone()));
+            for n in [1u64, 3] {
+                expect_that_pure!(log, included_text_in(n, true, src, &files), eq(plain.clone()));
+                expect_that_pure!(log, included_text_in(n, false, src, &files), eq(plain.clone()));
+            }
+        }
+        Ok(())
+    }).finish()
+}
+
 /// A binding that keeps how many effects each telling brought (#921), to show when they come, and each
 /// exception a file's run ended in, as it heard them (#2879).
 #[derive(Drop)]
@@ -640,7 +747,7 @@ fn tellings_in(args: &[&[u8]], src: &[u8]) -> Tellings {
     let cwd: Option<Vec<u8>> = Some(b"/w".to_vec());
     let tags: Vec<Vec<u8>> = Vec::new();
     let mut by = Tellings { sizes: Vec::new(), all: Vec::new(), thrown: Vec::new() };
-    let mut next = Some(open(&all, &cwd, &tags, &read));
+    let mut next = Some(open(b"/stdlib", &all, &cwd, &tags, &read));
     while let Some(stage) = next {
         let mut host = Supplied { reply: None };
         let (b, rest) = step_to(65536, stage, by, &mut host);
@@ -707,7 +814,7 @@ fn hosted_in(args: &[&[u8]], src: &[u8]) -> Vec<u8> {
     let cwd: Option<Vec<u8>> = Some(b"/w".to_vec());
     let tags: Vec<Vec<u8>> = Vec::new();
     let mut out: Vec<Effect> = Vec::new();
-    let mut next = Some(open(&all, &cwd, &tags, &read));
+    let mut next = Some(open(b"/stdlib", &all, &cwd, &tags, &read));
     while let Some(stage) = next {
         let mut host = Hosted { files: Supplied { reply: None }, platform: Reference {} };
         let (o, rest) = step_to(65536, stage, out, &mut host);
@@ -758,6 +865,101 @@ fn interpret_answers_foreign_calls() -> u8
         let want: Vec<u8> = b"x86_64\n100\n".to_vec();
         expect_that_pure!(log, printed_by(Root::Recursion, src), eq(want.clone()));
         expect_that_pure!(log, printed_by(Root::Machine, src), eq(want));
+        Ok(())
+    }).finish()
+}
+
+/// A program's ending and output by evaluator `root`.
+fn ending_by(root: Root, src: &[u8]) -> (Ending, Vec<u8>) {
+    let mut out: Vec<u8> = Vec::new();
+    let mut line = None;
+    let mut logs = Vec::new();
+    let e = interpret_line_by(root, src, &mut out, &mut line, &mut logs);
+    (e, out)
+}
+
+/// Whether an ending is a `MethodError` that prints its closest candidates.
+fn lists_candidates(e: &Ending) -> bool {
+    match e {
+        Ending::Ran(Outcome::Thrown(Exception::MethodCandidates(_, _, _))) => true,
+        _ => false,
+    }
+}
+
+/// An uncaught `MethodError` of a Base function the prelude holds only some of the reference's methods of is
+/// refused (R101, #3298): `Base.tail` lacks namedtuple.jl's method, which rc2 lists among the candidates. One
+/// of a function the prelude holds all of (`isnothing`), or of the program's own, still lists them; a caught
+/// one is the program's, on either evaluator.
+#[test]
+#[partial]
+fn partial_candidates_are_refused() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut roots = Vec::new();
+        roots.push(Root::Recursion);
+        roots.push(Root::Machine);
+        for root in roots {
+            let (e, out) = ending_by(root, b"println(1)\nBase.tail(1)\n");
+            let mut status: Vec<u8> = Vec::new();
+            report(&e, &mut status);
+            expect_that_pure!(log, status, eq(b"not supported by verne yet [R101]".to_vec()));
+            expect_that_pure!(log, out, eq(b"1\n".to_vec()));
+            let (e, _) = ending_by(root, b"isnothing(1, 2)\n");
+            expect_that_pure!(log, lists_candidates(&e), eq(true));
+            let (e, _) = ending_by(root, b"f(x::Int) = x\nf(\"a\")\n");
+            expect_that_pure!(log, lists_candidates(&e), eq(true));
+            let (e, out) = ending_by(root, b"try\n    Base.tail(1)\ncatch\n    println(true)\nend\n");
+            expect_that_pure!(log, lists_candidates(&e), eq(false));
+            expect_that_pure!(log, exit_code(&e), eq(0));
+            expect_that_pure!(log, out, eq(b"true\n".to_vec()));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// One program run by `interpret_trace_by`, which runs the prelude, and by `interpret_trace_from` a copy of
+/// `prelude`'s process (#3230): whether the two give the same events, line and status.
+fn same_from_prelude(prelude: &Prelude, src: &[u8]) -> bool {
+    let mut fresh = Vec::new();
+    let mut fresh_line = None;
+    let fresh_ending = interpret_trace_by(Root::Recursion, src, &mut fresh, &mut fresh_line);
+    let mut copied = Vec::new();
+    let mut copied_line = None;
+    let copied_ending = interpret_trace_from(Root::Recursion, prelude.base.clone(), src, &mut copied, &mut copied_line);
+    let mut fresh_status = Vec::new();
+    report(&fresh_ending, &mut fresh_status);
+    let mut copied_status = Vec::new();
+    report(&copied_ending, &mut copied_status);
+    (fresh == copied) & (fresh_line == copied_line) & (fresh_status == copied_status)
+}
+
+/// The prelude run once and copied (`Prelude`, #3230) gives what running it for each program gives: on
+/// programs that reach the prelude's methods, define methods of Base's functions, fail, and don't parse;
+/// and one copy's definitions never reach the next program's.
+#[test]
+#[partial]
+fn interpret_deep_with_prelude_is_interpret_deep() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    let prelude = Prelude::new();
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let programs: [&[u8]; 7] = [
+            b"println(first((4, 5)))\n",
+            b"a, b = (4, 5)\nprintln(a + b)\n",
+            b"Base.first(x::Int) = 5\nprintln(first(1))\n",
+            b"println(first(1))\n",
+            b"struct P\n  x::Int\nend\nprintln(P(3).x)\n",
+            b"x = 1\nprint(y)\n",
+            b"println((1, 2\n",
+        ];
+        for src in programs {
+            expect_that_pure!(log, (src.to_vec(), same_from_prelude(&prelude, src)), eq((src.to_vec(), true)));
+        }
         Ok(())
     }).finish()
 }

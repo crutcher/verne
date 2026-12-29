@@ -343,6 +343,27 @@ const STR_ERRORS = (StringIndexError = :StringIndexError, BoundsError = :BoundsE
     InvalidCharError = :InvalidCharError, InexactError = :InexactError, MethodError = :MethodError,
     DomainError = :DomainError, DivideError = :DivideError)
 
+# What a search for a string gives, from Julia's own answer `r`. Julia compares bytes, so a match can take a part of a
+# character (#2854, ADR 0001, case 0013). Only then is the answer worked out here, on arrays of characters.
+const SEARCHES = (occursin, findfirst, findnext, findlast, findprev)
+function whole_match(f, args, r)
+    f in SEARCHES && length(args) > 1 && args[1] isa AbstractString && args[2] isa AbstractString || return r
+    t, s = args[1], args[2]
+    (r === nothing || r === false || isempty(t)) && return r
+    r isa UnitRange && isvalid(s, first(r)) && s[r] == t && return r
+    a, b, at = collect(s), collect(t), collect(eachindex(s))
+    hits = [at[i]:at[i+length(b)-1] for i in 1:length(a)-length(b)+1 if a[i:i+length(b)-1] == b]
+    f === occursin && return !isempty(hits)
+    if f === findfirst || f === findnext
+        from = f === findnext ? args[3] : 1
+        i = findfirst(h -> first(h) >= from, hits)
+    else
+        upto = f === findprev ? args[3] : lastindex(s)
+        i = findlast(h -> last(h) <= upto, hits)
+    end
+    i === nothing ? nothing : hits[i]
+end
+
 function str(k, n, a1, a2, a3)
     f = getfield(Base, Symbol(STR_NAMES[k + 1]))
     args = (str_arg(a1), str_arg(a2), str_arg(a3))[1:min(n, 3)]
@@ -352,7 +373,7 @@ function str(k, n, a1, a2, a3)
     io = IOBuffer()
     threw = false
     result = try
-        f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
+        f === println ? println(io, args...) : f === print ? print(io, args...) : whole_match(f, args, f(args...))
     catch e
         threw = true
         name = nameof(typeof(e))

@@ -3,9 +3,9 @@
 #     tools/shell/julia_probe.sh tests/conformance/subtype/cases.jl > tests/conformance/subtype/record.txt
 #
 # `regenerate.sh` runs this. Each case is a query `x <: y` with:
-# - `rc1`: what the reference Julia (1.14.0-rc1) answers, `true`, `false` or `:overflow`. Running this
+# - `julia`: what the reference Julia (`tools/reference_julia`) answers, `true`, `false` or `:overflow`. Running this
 #   file checks it, and `record.txt` records it, so a new reference that answers otherwise shows as a diff;
-# - `right`: the right answer, where it isn't rc1's (RFC 05's held-out queries, each with a `check` that
+# - `right`: the right answer, where it isn't Julia's (RFC 05's held-out queries, each with a `check` that
 #   asks only queries the bug doesn't touch);
 # - `verne`: what Verne answers today (README.md has the words), and `driver`: the line of
 #   `types_driver` that poses it, if one can. This file checks that the line builds this very query;
@@ -23,7 +23,7 @@ struct Case
     source::String
     x::Any
     y::Any
-    rc1::Any
+    julia::Any
     right::Union{Bool,Nothing}
     check::Any
     verne::Symbol
@@ -32,11 +32,11 @@ struct Case
 end
 const CASES = Case[]
 const VERNE = (:agree, :gave_up, :fixed, :differ, :unposed)
-function add(id, source, x, y, rc1; right = nothing, check = nothing, verne, driver = "", why = "")
+function add(id, source, x, y, julia; right = nothing, check = nothing, verne, driver = "", why = "")
     verne in VERNE || error("$id: verne is one of $VERNE")
     (verne === :unposed) == isempty(driver) || error("$id: a case is posed exactly when it has a driver line")
     any(c -> c.id == id, CASES) && error("$id: two cases with one id")
-    push!(CASES, Case(id, source, x, y, rc1, right, check, verne, driver, why))
+    push!(CASES, Case(id, source, x, y, julia, right, check, verne, driver, why))
 end
 
 const F = Float64
@@ -68,7 +68,7 @@ add("survey: an invariant occurrence, UnitRange", "parametric.md §1, with Abstr
 add("survey: diagonal, a lower bound that isn't a leaf", "parametric.md §1", Tuple{Int,String}, Tuple{T,T} where T>:Integer, true;
     verne = :unposed, why = "$NO_DECL `String`; posed with `Float64` below")
 add("survey: lower bound not a leaf, Float64", "parametric.md §1, with Float64 for String", Tuple{Int,F}, Tuple{T,T} where T>:Integer, true;
-    verne = :agree, driver = "subenv 0102000222ff505022")
+    verne = :gave_up, driver = "subenv 0102000222ff505022", why = "the driver needs a determined read and this lower bound can widen a covariant contribution")
 add("survey: ∀ side split by a union bound", "parametric.md §1",
     Tuple{T,T} where T<:Union{Int,String}, Union{Tuple{Int,Int},Tuple{String,String}}, true;
     verne = :unposed, why = LEFT_WHERE)
@@ -95,16 +95,16 @@ add("rfc: intransitive, a<:c", "RFC 05, evidence (the intransitive triple), and 
 add("rfc: diagonal depends on bounds", "RFC 05, evidence", Tuple{Number,Number}, Tuple{T,T} where T>:Number, true;
     verne = :unposed, why = "the driver's bounds are `<:Integer` and `>:Integer`; posed with `Integer` below")
 add("rfc: diagonal depends on bounds, Integer", "RFC 05, evidence, with Integer for Number", Tuple{Integer,Integer}, Tuple{T,T} where T>:Integer, true;
-    verne = :agree, driver = "subenv 0102060622ff505022")
+    verne = :gave_up, driver = "subenv 0102060622ff505022", why = "the driver needs a determined read and this lower bound can widen a covariant contribution")
 add("rfc: diagonal without the bound", "RFC 05, evidence", Tuple{Number,Number}, Tuple{T,T} where T, false;
     verne = :gave_up, driver = "subenv 01000a0a22ff505022", why = "`sub_env` never says no yet")
 add("rfc: static parameter left unbound", "RFC 05, evidence, `g(x::Union{Int,T}) where T` at 1", Int, Union{Int,T} where T, true;
-    verne = :agree, driver = "subenv 010000ff005012", why = "the search's first choice, `Int`, leaves `T` at `Union{}`; rc1 leaves it unbound (#1231)")
+    verne = :gave_up, driver = "subenv 010000ff005012", why = "the Int arm leaves T undefined (#1485)")
 add("rfc: identity, the same object", "RFC 05, evidence (#1141; two objects are held out below)", Ref{Ref{Ref{W}} where IS<:W<:IS}, Ref{Ref{S}} where S, true;
     verne = :unposed, why = "$NO_DECL `Ref`; a `where` inside a parameter")
 
 # The PLDI 2024 gadget (Belyakova, Chung, Tate and Vitek, footnotes 6–7, with `P` for `Pair`; `Neg` is RFC
-# 05's reconstruction). rc1 overflows its stack; Verne must give up, never overflow or loop.
+# 05's reconstruction). Julia overflows its stack; Verne must give up, never overflow or loop.
 struct P{A,B} end
 Neg(T) = Ref{>:T}
 Kappa(T) = P{Y,<:Neg(Y)} where Y>:T
@@ -121,10 +121,10 @@ const PAIRS = Union{Tuple{Union{Int8,Int16},Union{Int8,Int16},Union{Int8,Int16}}
                     Tuple{Union{Int8,Int32},Union{Int8,Int32},Union{Int8,Int32}}}
 const V3 = (Int8(1), Int16(1), Int32(1))
 const CLOSED = "no variables: Stage A's `is_subtype`, which ADR 0001 fixes here"
-# A `sub` program starts with a spare `UnitRange{Int64}` (42): difftest.py passes a program as a number,
+# A `sub` program starts with a spare `UnitRange{Int64}` (42): difftest.ts passes a program as a number,
 # which would drop a leading `Int64` (00).
-held(id, x, y, rc1, right, check; kw...) = add("held out: $id", "RFC 05, held out", x, y, rc1; right = right == rc1 ? nothing : right,
-                                               check = right == rc1 ? nothing : check, kw...)
+held(id, x, y, julia, right, check; kw...) = add("held out: $id", "RFC 05, held out", x, y, julia; right = right == julia ? nothing : right,
+                                               check = right == julia ? nothing : check, kw...)
 
 held("#540 three equal unions", Tuple{U3,U3,U3}, PAIRS, true, false, (x, y) -> V3 isa x && !(V3 isa y);
      verne = :unposed, why = "$CLOSED (case 0004); the driver's leaves have no `Int16` or `Int32`")
@@ -176,7 +176,7 @@ end
 held("JuliaLang/julia#62464 T = Union{Nothing,Vector}", Tuple{Type{Union{Nothing,Vector}},Nothing}, Tuple{Type{Union{T,Nothing}},T} where T, false, true,
      (x, y) -> x <: Tuple{Type{Union{Nothing,Vector}},Union{Nothing,Vector}}; verne = :unposed, why = "$NO_DECL `Array`; posed with `Int` below")
 held("JuliaLang/julia#62464 with Int for Vector", Tuple{Type{Union{Nothing,Int}},Nothing}, Tuple{Type{Union{T,Nothing}},T} where T, true, true, nothing;
-     verne = :gave_up, driver = "subenv 0100040012400422ff500412405022", why = "rc1 is right here; `sub_env` gives up on `Type{}` with a variable (#1231)")
+     verne = :gave_up, driver = "subenv 0100040012400422ff500412405022", why = "Julia is right here; `sub_env` gives up on `Type{}` with a variable (#1231)")
 const V = Union{Int,String}
 struct D2{A,B} end; struct E1 end; struct E2 end; struct Z1{A} end; struct Q1{A<:Integer} end
 held("#540 two alternatives, two elements", Tuple{V,V}, Union{Tuple{V,Int},Tuple{String,V}}, true, false,
@@ -214,7 +214,7 @@ end
 let v = (UnitRange{Int}, UnitRange{S} where Int<:S<:Int)
     held("#1140 Type{X} taken for concrete, UnitRange", Tuple{Type{UnitRange{Int}},Type{UnitRange{Int}}}, Tuple{T,T} where T, true, false,
          (x, y) -> v[1] isa Type{UnitRange{Int}} && v[2] isa Type{UnitRange{Int}} && !(Tuple{map(typeof, v)...} <: y);
-         verne = :agree, driver = "subenv 01004240424022ff505022", why = "rc1's answer, which parametric.md §3 copies (#1140)")
+         verne = :agree, driver = "subenv 01004240424022ff505022", why = "Julia's answer, which parametric.md §3 copies (#1140)")
 end
 held("#1143 R above all four members", Ref{Union{D2{Int,Int},E1,E2,Z1{String}}},
      Ref{R} where {T,S,R<:Union{D2{T,Int},D2{Int,S},E1,E2,Z1{T}}}, false, true,
@@ -240,8 +240,8 @@ held("#1146 T<:Union{Int,String} declared inside S", Tuple{T,T,Ref{S}} where {T<
      (x, y) -> all(T -> (Tuple{T,T,Ref{S}} where S) <: y, (Int, String)); verne = :unposed, why = "$NO_DECL `Ref`; $LEFT_WHERE")
 held("diagonal: Ref{T}, T<:Int, has two values", Ref{T} where T<:Int, Union{Ref{Int},Ref{Union{}}}, false, true,
      (x, y) -> Ref{Int} <: y && Ref{Union{}} <: y; verne = :unposed, why = "the survey's finite range again, which RFC 05 copies")
-held("#1148 a type that can't be made", Tuple{(Tuple{Q1{T}} where String<:T<:String)}, Tuple{Tuple{S}} where S, :throws, true,
-     (x, y) -> !(String <: Integer); verne = :unposed, why = "a declared struct with a bound; a `where` inside a parameter")
+held("#1148 a type that can't be made", Tuple{(Tuple{Q1{T}} where String<:T<:String)}, Tuple{Tuple{S}} where S, true, true, nothing;
+     verne = :unposed, why = "a declared struct with a bound; a `where` inside a parameter")
 
 # ---- Checking, and the record
 
@@ -275,8 +275,8 @@ function run()
     bad = 0
     for c in CASES
         got = answer(c.x, c.y)
-        if got !== c.rc1
-            println(stderr, "error: $(c.id): Julia $(VERSION) answers $(word(got)), recorded $(word(c.rc1))")
+        if got !== c.julia
+            println(stderr, "error: $(c.id): Julia $(VERSION) answers $(word(got)), recorded $(word(c.julia))")
             bad += 1
         end
         if c.check !== nothing && !c.check(c.x, c.y)
@@ -291,7 +291,7 @@ function run()
             end
         end
         right = c.right === nothing ? "" : " right=$(word(c.right))"
-        println(c.id, ": rc1=", word(got), right, " verne=", c.verne, isempty(c.driver) ? "" : " ($(c.driver))")
+        println(c.id, ": julia=", word(got), right, " verne=", c.verne, isempty(c.driver) ? "" : " ($(c.driver))")
     end
     counts = [string(count(c -> c.verne === v, CASES), " ", v) for v in VERNE]
     println(length(CASES), " cases: ", join(counts, ", "))

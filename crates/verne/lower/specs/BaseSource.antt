@@ -33,7 +33,8 @@ from Rattle.lexer.types use Eq, KwFunction, ColonColon, KwWhere, Dot
 from Rattle.syntax.specs.Classes use same_head
 from text.TextBytes use bytes
 from Rattle.base.specs use ok, thrown, refused, Outcome
-from Rattle.ir.specs use CodeInfo, Operand, Stmt, Target, Rhs, Module, main as m_main, base as m_base
+from Rattle.xir.specs use XCode, XStmt, julia
+from Rattle.ir.specs use Operand, Stmt, Target, Rhs, Module, main as m_main, base as m_base
 from Rattle.ir.specs use global, slot, ssa, literal, to_slot, to_global, rhs_call, rhs_atom
 from Rattle.ir.specs use call, atom, assign, goto, gotoifnot, ret, unreachable, newvar, isdefined, declare_function,
     define_method, latestworld, declare_type, declare_struct, new_struct, declare_const, reserve_struct, fill_struct,
@@ -42,7 +43,8 @@ from Rattle.eval.specs.Process use Process, Gen, open_base, seal_base, start, se
 from Rattle.eval.specs.Store use globals_of, naming_of, defs_of, bodies_of, with_defs
 from Rattle.eval.specs.EvalIr use prog_bodies
 use Rattle.eval.specs.Modules as md
-from Rattle.lower.specs.Run use Ended, ran, lowering_error, ran_out, run_stmts, flat
+from Rattle.lower.specs.Run use Ended, ran, lowering_error, ran_out
+from Rattle.lexer.specs.Lex use same
 from Rattle.base.specs use nothing
 use Rattle.ast.specs as a
 use Rattle.lower.specs.Desugar as ds
@@ -53,7 +55,12 @@ from Rattle.syntax.types use stream-Diagnostic as Diagnostic, tree-Node as Node
 use Rattle.syntax.specs.Validate as vd
 use Rattle.syntax.specs.Parse as ps
 use Rattle.lexer.specs.Lex as lx
-from Rattle.lower.types use prelude_text-PRELUDE
+use Rattle.lower.specs.PreludeText as pt
+from Rattle.lower.types use prelude_text-SYS_FROM
+use Rattle.lower.specs.RunWith as rnw
+use Rattle.platform.specs as pf
+from Rattle.base.specs use Value, module_v
+from Rattle.eval.specs.Store use base_globals_of
 
 -- ---- Renaming a definition of Base's function
 
@@ -61,9 +68,20 @@ from Rattle.lower.types use prelude_text-PRELUDE
 abbrev pub base_dot : List ℕ → Span → Expr
 base_dot n sp = e_app (e_app (e_head (HeadToken Dot) sp) (e_sym (bytes "Base") sp)) (e_quoted (e_sym n sp))
 
--- A callee by Base's path, where Base binds the name to a function (`ds.is_base_fn`).
+-- `Base.n`'s name and its span, where `n` is no builtin's function (`ds.is_base_fn`): one of Base's own
+-- source, as `n` (#2065). In Base, `Base.n` is `n`; so rc1's `Base.checked_abs(x::BigInt) = abs(x)`
+-- (`base/gmp.jl`) adds a method to the `checked_abs` that `base/checked.jl` defined.
+abbrev pub own_base : Expr → Expr → Expr
+own_base (e_app (e_head h hs) (e_sym m ms)) (e_quoted (e_sym n sp)) =
+  cond (same_head h (HeadToken Dot) && same m (bytes "Base") && not (ds.is_base_fn n)) (e_sym n sp)
+    (e_app (e_app (e_head h hs) (e_sym m ms)) (e_quoted (e_sym n sp)))
+own_base x y = e_app x y
+
+-- A callee by Base's path, where Base binds the name to a function (`ds.is_base_fn`); `Base.n` for one of
+-- Base's own source, as `n` (`own_base`).
 abbrev pub callee_base : Expr → Expr
 callee_base (e_sym n sp) = cond (ds.is_base_fn n) (base_dot n sp) (e_sym n sp)
+callee_base (e_app x y) = own_base x y
 callee_base other = other
 
 -- Whether a head wraps a signature: `where` or `::` (a return type).
@@ -114,25 +132,28 @@ base_ok_stmt (foreign_call f xs) = false
 base_ok_stmt (foreign_global e x) = false
 base_ok_stmt other = true
 
-abbrev pub base_ok : List Stmt → Bool
-base_ok [] = true
-base_ok (s ∷ ss) = base_ok_stmt s && base_ok ss
+abbrev pub base_ok_x : XStmt → Bool
+base_ok_x (julia s) = base_ok_stmt s
 
-abbrev pub bodies_ok : List CodeInfo → Bool
+abbrev pub base_ok : List XStmt → Bool
+base_ok [] = true
+base_ok (s ∷ ss) = base_ok_x s && base_ok ss
+
+abbrev pub bodies_ok : List XCode → Bool
 bodies_ok [] = true
-bodies_ok (c ∷ cs) = base_ok (CodeInfo.code c) && bodies_ok cs
+bodies_ok (c ∷ cs) = base_ok (XCode.code c) && bodies_ok cs
 
 -- ---- The run
 
 -- A new process with Base open to its source, its statements run in Base (module 1, #2065): what they
 -- bind is Base's own (`base_globals_of`), and their code and bodies are made Base's (`Run.home`).
 abbrev pub opened : Process
-opened = set_current 1 (with_defs (open_base (defs_of start)) start)
+opened = set_current 1 (open_base start)
 
--- Base sealed at the current world, and the statements that follow run in Main, with Main's standard
--- bindings (`include`, as rc1's `sysimg.jl:61` binds it).
+-- Base sealed at the store's version (#2873), and the statements that follow run in Main, with Main's standard
+-- bindings (`include`, as rc1's `sysimg.jl:61` binds it). Its submodules are made before (`in_sys`).
 abbrev pub shut : Process → Process
-shut p = md.standard_imports (set_current 0 (with_defs (seal_base (defs_of p)) p))
+shut p = md.standard_imports (set_current 0 (seal_base p))
 
 -- Whether a run of Base's source left Main as it found it: its three module constants, its naming
 -- state new, nothing written; and every body Base's (`bodies_ok`).
@@ -152,10 +173,75 @@ seal r = elim r.0 [
   | ran_out ↦ (ran_out, shut r.1)
 ]
 
+-- ---- Base's submodules' own source (#3152)
+
+-- Where a statement starts: its leftmost leaf's first byte, 0 for `kw`.
+abbrev pub start_of : Expr → ℕ
+start_of (a.lit l sp) = Span.start sp
+start_of (e_sym n sp) = Span.start sp
+start_of (e_head h sp) = Span.start sp
+start_of a.kw = 0
+start_of (e_app f x) = start_of f
+start_of (a.named t sp) = Span.start sp
+start_of (e_quoted x) = start_of x
+start_of (a.global_ref m n sp) = Span.start sp
+
+-- Base's source parted at byte `from`: the statements before it, as a file of their own, and the latest
+-- ones that start at `from` or after it (`Base.Sys`'s), a spine of their own under `kw`.
+abbrev pub split_sys : ℕ → Expr → Expr × Expr
+split_sys from (e_app f x) = cond (leb from (start_of x)) ((split_sys from f).0, e_app (split_sys from f).1 x) (e_app f x, a.kw)
+split_sys from other = (other, a.kw)
+
+-- The module of an outcome that is one, else 0.
+abbrev pub module_index : Outcome → ℕ
+module_index (ok (module_v k s)) = k
+module_index other = 0
+
+-- The module Base binds `Sys` to, 0 if none.
+abbrev pub sys_index : Process → ℕ
+sys_index p = module_index (md.base_read (base_globals_of p) (bytes "Sys"))
+
+-- A run's ending, Base's own value `v` where it ran to its end.
+abbrev pub keep_ok : Value → Ended → Ended
+keep_ok v (ran (ok x)) = ran (ok v)
+keep_ok v other = other
+
+-- `Base.Sys`'s statements `s` run in it, if Base's own ran to its end: as rc1's `Base.jl:149` runs
+-- `osinfo.jl` there (`Core.eval(Sys, :(include("osinfo.jl")))`), their code `Sys`'s, their foreign calls
+-- answered by the reference platform's binding (ADR 0010, `pf.answer`, which keeps no state). Base's source
+-- then runs on in Base (module 1).
+abbrev pub sys_run : ℕ → Expr → Ended → Process → Ended × Process
+sys_run fuel s ended p = elim ended [
+  | ran o ↦ elim o [
+      | ok v ↦ cond (ltb (sys_index p) 3) (ran (ok v), p)
+          (keep_ok v (rnw.run_at_w pf.answer fuel nothing 1 (a.spine s).1 (set_current (sys_index p) p) tt).0.0,
+           set_current 1 (rnw.run_at_w pf.answer fuel nothing 1 (a.spine s).1 (set_current (sys_index p) p) tt).0.1)
+      | thrown y ↦ (ran (thrown y), p)
+    ]
+  | lowering_error x ↦ (lowering_error x, p)
+  | ran_out ↦ (ran_out, p)
+]
+
+-- Base's submodules made (`md.sys_modules`, #2845), then `Base.Sys`'s statements `s` run in it.
+abbrev pub in_sys : ℕ → Expr → Ended → Process → Ended × Process
+in_sys fuel s ended p = sys_run fuel s ended (md.sys_modules p)
+
+-- Base's source run from a new process, each statement with `fuel` steps: the file `b` as Base's, its
+-- foreign calls answered by the reference platform's binding (`pf.answer`: `c.jl`'s `Cchar` and `Clong` ask
+-- it), then `Base.Sys`'s statements `s` in it, then Base sealed.
+abbrev pub run_split : ℕ → Expr → Expr → Ended × Process
+run_split fuel b s = seal (in_sys fuel s (rnw.run_at_w pf.answer fuel nothing 1 (a.spine (base_top b)).1 opened tt).0.0
+  (rnw.run_at_w pf.answer fuel nothing 1 (a.spine (base_top b)).1 opened tt).0.1)
+
 -- A file of Base's source run from a new process, each statement with `fuel` steps, as Base's: the
 -- ending, and the process a program then starts from.
 abbrev pub run_base : ℕ → Expr → Ended × Process
-run_base fuel top = seal (run_stmts fuel nothing (flat (a.spine (base_top top)).1) opened)
+run_base fuel top = run_split fuel top a.kw
+
+-- The prelude's text run: its statements before byte `from` as Base's (`run_base`), the rest in `Base.Sys`
+-- (#3152).
+abbrev pub run_prelude : ℕ → ℕ → Expr → Ended × Process
+run_prelude fuel from top = run_split fuel (split_sys from top).0 (split_sys from top).1
 
 -- ---- The process a program starts from (#2065, #2748)
 
@@ -172,10 +258,11 @@ prelude_fuel = Limits.fuel lim.cli
 unfoldable pub prelude_parse : List ℕ → List Node × List Diagnostic
 prelude_parse src = vd.validate (ps.parse_all prelude_depth src (lx.lex src))
 
--- The process every run of a program starts from: the small prelude (`PRELUDE`, Base's methods as rc1's
--- Julia source, `crates/verne/lower/prelude`) run as Base's (`run_base`), then Base sealed; a new process
+-- The process every run of a program starts from: the small prelude (`pt.prelude`, Base's methods as rc1's
+-- Julia source, `crates/verne/lower/prelude`) run as Base's, `Base.Sys`'s files (from `SYS_FROM` on) in
+-- `Base.Sys` (`run_prelude`, #3152), then Base sealed; a new process
 -- if it doesn't parse. Its methods are program code that eval runs, under no new assumption.
 unfoldable pub base_process : Process
-base_process = cond (leb 1152921504606846976 (length prelude_text-PRELUDE)) start
-  (cond (vd.has_error (prelude_parse prelude_text-PRELUDE).1) start
-    (elim (a.to_expr prelude_text-PRELUDE (prelude_parse prelude_text-PRELUDE).0) [ | none ↦ start | some x ↦ (run_base prelude_fuel x).1 ]))
+base_process = cond (leb 1152921504606846976 (length pt.prelude)) start
+  (cond (vd.has_error (prelude_parse pt.prelude).1) start
+    (elim (a.to_expr pt.prelude (prelude_parse pt.prelude).0) [ | none ↦ start | some x ↦ (run_prelude prelude_fuel prelude_text-SYS_FROM x).1 ]))

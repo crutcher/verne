@@ -1,0 +1,152 @@
+//! dSFMT-19937, as libdSFMT 2.2.x computes it (`specs/Dsfmt.antt`, #2720): the state a seed makes
+//! (`init_gen_rand`), and the fill of an array with doubles in [1, 2) (`fill_close1_open2`). The far side
+//! of Random's `dsfmt_*` foreign calls. They aren't bound yet: each passes the state's buffer as a raw
+//! pointer, which waits for the pointer model (#2486). A state is 384 64-bit lanes, `status`'s 191
+//! 128-bit words and then the `lung`, each word's low lane first.
+
+ghost { use Rattle.platform.specs.Dsfmt as ds };
+
+/// Word `i` of the seeding from word `i - 1` (`ds.next_word`).
+fn next_word(p: u32, i: u32) -> u32
+    ensures { result ≡ ds.next_word p i }
+{
+    1812433253u32.wrapping_mul(p ^ (p >> 30)).wrapping_add(i)
+}
+
+/// The 768 32-bit words a seed makes before the mask (`ds.seeded`).
+fn seeded(seed: u32) -> Vec<u32>
+    ensures { result ≡ ds.seeded seed }
+{
+    let mut w: Vec<u32> = Vec::new();
+    w.push(seed);
+    let mut p = seed;
+    let mut i: u32 = 1;
+    while i < 768 {
+        p = next_word(p, i);
+        w.push(p);
+        i += 1;
+    }
+    w
+}
+
+/// 768 32-bit words as 384 lanes, each from two words, the first its low half (`ds.pack`).
+fn pack(w: &[u32]) -> Vec<u64>
+    requires { length w.now ≡ 768 }
+    ensures { result ≡ ds.pack w.now }
+{
+    let mut out: Vec<u64> = Vec::new();
+    let mut j: usize = 0;
+    while j < 384 {
+        out.push((w[2 * j] as u64) | ((w[2 * j + 1] as u64) << 32));
+        j += 1;
+    }
+    out
+}
+
+/// A state with `status`'s 382 lanes made doubles in [1, 2), and its `lung` as it was (`ds.mask`).
+fn mask(v: &[u64]) -> Vec<u64>
+    requires { length v.now ≡ 384 }
+    ensures { result ≡ ds.mask v.now }
+{
+    let mut out: Vec<u64> = Vec::new();
+    let mut j: usize = 0;
+    while j < 382 {
+        out.push((v[j] & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+        j += 1;
+    }
+    out.push(v[382]);
+    out.push(v[383]);
+    out
+}
+
+/// The period certification's inner product of a `lung` with the period vector, its low bit (`ds.inner`).
+fn inner(l0: u64, l1: u64) -> u64
+    ensures { result ≡ ds.inner l0 l1 }
+{
+    let mut x = ((l0 ^ 0x9001_4964_b32f_4329) & 0x3d84_e1ac_0dc8_2880) ^ ((l1 ^ 0x3b8d_12ac_548a_7c7a) & 1);
+    x = x ^ (x >> 32);
+    x = x ^ (x >> 16);
+    x = x ^ (x >> 8);
+    x = x ^ (x >> 4);
+    x = x ^ (x >> 2);
+    x = x ^ (x >> 1);
+    x & 1
+}
+
+/// The period certification (`ds.certify`): the `lung`'s high lane has its low bit flipped unless the
+/// inner product is 1.
+fn certify(v: &mut Vec<u64>)
+    requires { length v.old ≡ 384 }
+    ensures { v.new ≡ ds.certify v.old }
+{
+    if inner(v[382], v[383]) != 1 {
+        v[383] = v[383] ^ 1;
+    }
+}
+
+/// `dsfmt_init_gen_rand(seed)`'s state (`ds.init_gen_rand`), 384 lanes; its `idx` is 382.
+pub fn init_gen_rand(seed: u32) -> Vec<u64>
+    ensures { result ≡ ds.init_gen_rand seed }
+{
+    let w = seeded(seed);
+    let packed = pack(&w);
+    let mut v = mask(&packed);
+    certify(&mut v);
+    v
+}
+
+/// The `lung`'s next lane from `a`'s, `b`'s and the old `lung`'s other lane (`ds.lung_next`).
+fn lung_next(a: u64, b: u64, l: u64) -> u64
+    ensures { result ≡ ds.lung_next a b l }
+{
+    (a << 19) ^ (l >> 32) ^ (l << 32) ^ b
+}
+
+/// An output lane from the new `lung`'s lane, its mask and `a`'s lane (`ds.out_lane`).
+fn out_lane(l: u64, m: u64, a: u64) -> u64
+    ensures { result ≡ ds.out_lane l m a }
+{
+    (l >> 12) ^ (l & m) ^ a
+}
+
+/// The fill's words (`ds.filled`): `status`'s 191 words, then the `size` words made, and the `lung` after.
+fn filled(v: &[u64], size: usize) -> (Vec<u64>, u64, u64)
+    requires { length v.now ≡ 384 }
+    requires { size < 2 ^ 32 }
+    ensures { result ≡ ds.filled v.now size }
+{
+    let mut w: Vec<u64> = v[0..382].to_vec();
+    let mut l0 = v[382];
+    let mut l1 = v[383];
+    let mut i: usize = 0;
+    while i < size {
+        let a0 = w[2 * i];
+        let a1 = w[2 * i + 1];
+        let b0 = w[2 * (i + 117)];
+        let b1 = w[2 * (i + 117) + 1];
+        let n0 = lung_next(a0, b0, l1);
+        let n1 = lung_next(a1, b1, l0);
+        w.push(out_lane(n0, 0x000f_faff_ffff_fb3f, a0));
+        w.push(out_lane(n1, 0x000f_fdff_fc90_fffd, a1));
+        l0 = n0;
+        l1 = n1;
+        i += 1;
+    }
+    (w, l0, l1)
+}
+
+/// `dsfmt_fill_array_close1_open2(state, array, 2 size)` for `size` from 191 (`ds.fill_close1_open2`):
+/// the array's `2 size` lanes, each a double in [1, 2) as its bits, and the state after.
+pub fn fill_close1_open2(v: &[u64], size: usize) -> (Vec<u64>, Vec<u64>)
+    requires { length v.now ≡ 384 }
+    requires { 191 ≤ size }
+    requires { size < 2 ^ 32 }
+    ensures { result ≡ ds.fill_close1_open2 v.now size }
+{
+    let (w, l0, l1) = filled(v, size);
+    let out = w[382..].to_vec();
+    let mut st = w[2 * size..2 * size + 382].to_vec();
+    st.push(l0);
+    st.push(l1);
+    (out, st)
+}

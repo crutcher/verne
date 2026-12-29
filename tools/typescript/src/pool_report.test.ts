@@ -3,7 +3,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { batchOutcome, classOf, clip, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readRuns, render, report, sharesOf, union, wholeKind } from "./pool_report.ts";
+import { batchOutcome, byPolicy, inputClassOf, programOf, classOf, clip, costOf, estimate, handedOff, hours, type Kind, kindOf, longestBelow, prKind, Reader, readKinds, readLedger, readRuns, render, renderCost, renderPolicies, report, roleOf, sharesOf, sourcesOf, sourceTotals, union, wholeKind } from "./pool_report.ts";
 
 const T0 = Date.parse("2026-12-24T19:00:00Z") / 1000;
 const at = (minutes: number) => new Date((T0 + minutes * 60) * 1000).toISOString();
@@ -218,4 +218,129 @@ test("the report: the split, the pool, tool time, integration, hand-offs and bat
   const half = report(runs, T0, T0 + 1800, kinds, [], null, 4, 2, logs);
   expect([half.agentRuns, half.prs, half.pool.capacity, half.batches.length]).toEqual([1, null, 2, 0]);
   expect(half.time.Feature).toBeCloseTo(0.25);
+});
+
+test("cost (#3412): usage once per API message, tool calls, layers handed off and landed, by role and by task", () => {
+  // One API message written as two records (text, then a tool call), each repeating its usage.
+  const msg = (minutes: number, id: string, content: any[], usage: any) => JSON.stringify({ type: "assistant", timestamp: at(minutes), message: { id, usage, content } });
+  const u = (out: number) => ({ input_tokens: 1, output_tokens: out, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100 });
+  const r = new Reader("c", false, "#100 a feature");
+  for (const line of [
+    asks(0, "Follow the brief. Do #100."),
+    msg(1, "m1", [{ type: "text", text: "." }], u(5)),
+    msg(1, "m1", [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "tools/shell/handoff.sh --agent a469d9 3001 3002" } }], u(9)),
+    gives(2, "t1", "handed off"),
+    asks(10, "Coordinator here. Next, #200."),
+    msg(11, "m2", [{ type: "tool_use", id: "t2", name: "Bash", input: { command: "tools/shell/handoff.sh --agent a469d9 3003" } }], u(20)),
+    gives(12, "t2", "Exit code 1\nrefused"),
+  ]) r.line(line);
+  const run = r.finish(3600);
+  // m1 counts once, with its last record's usage: 1 + 9 + 1000 + 100; m2 1 + 20 + 1000 + 100.
+  expect(run.tokens).toEqual({ input: 2, output: 29, cacheRead: 2000, cacheWrite: 200 });
+  expect(run.final).toBe(1121);
+  expect(run.tools).toBe(2);
+  // The refused hand-off hands nothing off.
+  expect(run.handoffs.map((h) => h.pr)).toEqual([3001, 3002]);
+  const prs = [{ number: 3001, title: "x", mergedAt: at(30), lines: 1, issues: [], handoffAt: null }];
+  const cost = costOf([run], [run], T0, T0 + 3600, prs, [], readLedger("# a comment\n2026-12-28\tfeature(pool-01)\t#100\t1121\t2\t600\t2\tnotes\n"));
+  expect(cost.roles).toEqual([{ role: "feature", runs: 1, hours: hours(run.spans), spend: 2231, output: 29, tools: 2, handedOff: 2, landed: 1,
+    spendPerLanded: 2231, toolsPerLanded: 2, spendPerHandedOff: 1115.5, spendPerMerged: 2231 }]);
+  expect(cost.merged).toBe(1);
+  expect(cost.ledger![0]).toMatchObject({ run: "c", roleByTool: "feature", spend: 2231, toolsSeen: 2, handedOff: 2 });
+  expect(costOf([run], [run], T0, T0 + 3600, null, [], null).roles[0]!.landed).toBeNull();
+  // A run resumed since its notification: matched by its tool calls instead.
+  expect(costOf([run], [run], T0, T0 + 3600, prs, [], readLedger("2026-12-28\tfeature\t#100\t999\t1\t600\t2\n")).ledger![0]!.run).toBe("c");
+  expect(costOf([run], [run], T0, T0 + 3600, prs, [], readLedger("2026-12-28\tfeature\t#100\t999\t9\t600\t2\n")).ledger![0]!.run).toBeNull();
+  const lines = renderCost(cost).join("\n");
+  expect(lines).toContain("| feature | 1 |");
+  expect(lines).toContain("| #100 | feature(pool-01) | feature | 1121 |");
+});
+
+test("a hand-off's PRs, and a run's role", () => {
+  expect(handedOff("tools/shell/handoff.sh --agent a469d9 3420 #3422 && echo", "")).toEqual([3420, 3422]);
+  expect(handedOff("tools/shell/handoff.sh --agent a469d9 3420", "Exit code 75\nrate limit")).toEqual([3420]);
+  expect(handedOff("git status", "")).toEqual([]);
+  const run = (description: string, brief = "", main = false) => {
+    const r = new Reader("x", main, description);
+    r.line(asks(0, brief || "Do the work."));
+    return r.finish(1);
+  };
+  expect(roleOf(run("", "", true))).toBe("coordinator");
+  expect(roleOf(run("merge lane 2"))).toBe("lane");
+  expect(roleOf(run("Merge coordinator"))).toBe("lane");
+  expect(roleOf(run("#2872 world age", "REWORK T2 critical path: #2872"))).toBe("rework");
+  expect(roleOf(run("Tooling: planner"))).toBe("meta");
+  expect(roleOf(run("#100 unions of tuples"))).toBe("feature");
+  expect(roleOf(run("#100 unions of tuples"), [[/unions/, "meta"]])).toBe("meta");
+});
+
+test("spend by source (#3412 (d)): each piece's tokens times the calls that read it, until a compaction", () => {
+  // Calls at 1, 3 and 5 minutes, a compaction at 4: the brief (10 tokens) is read by the calls at 1 and 3;
+  // the bazel result (8 tokens) at 2 by the call at 3; the Read result after the compaction by 5; the
+  // call at 1's text by itself and the call at 3.
+  const call = (t: number) => ({ t, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+  expect(sourcesOf(
+    [{ t: 0, source: "brief", size: 10 }, { t: 1, source: "output: text", size: 3 }, { t: 2, source: "bash:bazel", size: 8 }, { t: 4.5, source: "Read", size: 4 }],
+    [call(1), call(3), call(5)], [4])).toEqual({ brief: 20, "output: text": 6, "bash:bazel": 8, Read: 4 });
+  expect(estimate("x".repeat(9))).toBe(3);
+  // From a transcript: the brief, a message, a layer_check result, another tool, and a compaction summary.
+  const msg = (minutes: number, id: string, content: any[], out = 1) => JSON.stringify({ type: "assistant", timestamp: at(minutes), message: { id, usage: { output_tokens: out }, content } });
+  const r = new Reader("s", false, "#100 tools");
+  for (const line of [
+    asks(0, "x".repeat(400)),
+    msg(1, "m1", [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "tools/shell/layer_check.sh --crates eval" } }]),
+    gives(2, "t1", "y".repeat(80)),
+    msg(3, "m2", [{ type: "tool_use", id: "t2", name: "mcp__x__read", input: {} }]),
+    gives(4, "t2", "z".repeat(40)),
+    asks(5, "This session is being continued from a previous conversation. Summary."),
+    msg(6, "m3", [{ type: "text", text: "." }]),
+  ]) r.line(line);
+  const run = r.finish(3600);
+  // The tool inputs: m1's read by m1 and m2, m2's by m2; m3's text by m3.
+  const input = (x: object) => estimate(JSON.stringify(x));
+  expect(run.sources).toEqual({ brief: 200, "bash:layer_check": 20, mcp: 0, "compaction summary": 18,
+    "output: tool input (command)": 2 * input({ command: "tools/shell/layer_check.sh --crates eval" }), "output: tool input (mcp)": input({}), "output: text": 1 });
+  expect(classOf("tools/shell/quiet.sh bazel test //x")).toBe("quiet");
+  const bash = (command: string) => inputClassOf("Bash", { command });
+  expect(bash("cd /w && python3 - <<'EOF'\ns = s.replace('a', 'b')\nEOF")).toBe("edit script");
+  expect(bash("cat > /w/a.ts <<'EOF'\nx\nEOF")).toBe("heredoc write");
+  expect(bash("git commit -q -F - <<'EOF'\nmsg\nEOF")).toBe("commit message");
+  expect(bash("gh issue comment 1 --body-file - <<'EOF'\nx\nEOF")).toBe("gh text");
+  expect(bash("sed -i 's/a/b/' f")).toBe("sed -i");
+  expect(bash("git status")).toBe("command");
+  expect(inputClassOf("Write", {})).toBe("Write");
+  expect(inputClassOf("Read", {})).toBe("other");
+  expect(programOf("cd /w && FOO=1 bun tools/typescript/src/where.ts x")).toBe("where.ts");
+  expect(programOf("sed -n 1,9p a.ts")).toBe("sed");
+  expect(programOf("python3 -I tools/python/lemmas.py q")).toBe("lemmas.py");
+  const all = Object.values(run.sources).reduce((a, v) => a + v, 0);
+  expect(sourceTotals([run, { ...run, main: true }])[0]).toEqual({ source: "brief", weight: 200, share: 200 / all });
+});
+
+test("by policy (#3448): the brief's policy line, else the handoff's; tokens per layer and the runs' spread", () => {
+  const u = (minutes: number, spent: number) => ({ t: T0 + minutes * 60, input: spent, output: 0, cacheRead: 0, cacheWrite: 0 });
+  const run = (id: string, policy: string | null, spent: number, prs: number[]) => {
+    const r = new Reader(id, false, "").finish(3600);
+    return { ...r, policy, usage: [u(1, spent)], toolTimes: [T0 + 60, T0 + 120], handoffs: prs.map((pr) => ({ t: T0 + 600, pr })) };
+  };
+  const runs = [run("a", "c1", 100, [1, 2]), run("b", "c1", 300, [3]), run("c", "c1", 50, []), run("d", null, 70, [4]), { ...run("m", "c1", 999, [5]), main: true }];
+  const prs = [1, 2, 3, 4].map((number) => ({ number, title: "x", mergedAt: at(30), lines: 1, issues: [], handoffAt: null }));
+  const got = byPolicy(runs, T0, T0 + 3600, prs);
+  expect(got.map((p) => p.policy)).toEqual(["(none)", "c1"]);
+  expect(got[1]).toEqual({ policy: "c1", runs: 3, landing: 2, layers: 3, landedBy: "merged", spend: 450, perLayer: 150, toolsPerLayer: 2, min: 50, median: 50, max: 300 });
+  // Offline, a layer is one handed off; a PR not merged isn't landed online.
+  expect(byPolicy(runs, T0, T0 + 3600, prs.slice(0, 1))[1]).toMatchObject({ layers: 1, landing: 1, perLayer: 450 });
+  expect(byPolicy(runs, T0, T0 + 3600, null)[1]).toMatchObject({ landedBy: "handed off", layers: 3 });
+  const lines = renderPolicies({ policies: got, sources: [{ source: "brief", weight: 2e6, share: 0.5 }] }).join("\n");
+  expect(lines).toContain("| c1 | 3 | 2 | 3 | 0.0 | 0.0 | 2 | 0.0 / 0.0 / 0.0 |");
+  expect(lines).toContain("| brief | 2.0 | 50% |");
+  // The policy from a transcript: the brief's line wins over a handoff's.
+  const read = (lines: string[]) => { const r = new Reader("p", false, ""); for (const l of lines) r.line(l); return r.finish(3600); };
+  expect(read([asks(0, "Task.\npolicy: c2 (role feature, trial)\n- x"), calls(1, "h", "VERNE_POLICY=c3 tools/shell/handoff.sh 9"), gives(2, "h", "ok")]).policy).toBe("c2");
+  expect(read([asks(0, "Task."), calls(1, "h", "cd /w && VERNE_POLICY=c3 tools/shell/handoff.sh 9"), gives(2, "h", "ok")]).policy).toBe("c3");
+  // A command that only names handoff.sh (a usage line in a script's text) records no policy.
+  expect(read([asks(0, "Task."), calls(1, "h", "python3 - <<'EOF'\nx = 'handoff.sh [--agent REF] [--policy ID] [--yes] PR'\nEOF"), gives(2, "h", "ok")]).policy).toBeNull();
+  expect(read([asks(0, "Task."), calls(1, "h", "tools/shell/handoff.sh --policy c3 --agent a 9"), gives(2, "h", "ok")]).policy).toBe("c3");
+  expect(handedOff("tools/shell/handoff.sh --policy 7 --agent a 9", "")).toEqual([9]);
+  expect(read([asks(0, "Task.")]).policy).toBeNull();
 });

@@ -139,6 +139,12 @@ test("the command line: add, report, collect and count, all into the main checko
 
   expect(run(["count"], where).out).toEqual([`5 spill candidates in ${dir}`, "   3  unsorted  (?, 5 min, ?)", "   2  tool-surprise  (10 min, 10 min)"]);
 
+  // A cross-conflict names its issues on a line of the front matter, which lib/plan.ts reads (#3382).
+  const cross = run(["add", "--kind", "cross-conflict", "--cost", "25 min", "--issues", "#2874 #3403", "two builds"], where, "Doing: a rebase\n");
+  expect(cross.status).toBe(0);
+  expect(readFileSync(join(dir, cross.out[0]!.replace("scratch/spill/", "")), "utf8")).toContain("kind: cross-conflict\ncost: 25 min\nwhen: 2026-12-26\nissues: #2874 #3403\n---\n");
+  expect(reportSpills("## Spills\n- kind: cross-conflict; cost: 1 h; issues: #1 #2\n  a rebase\n", "", "d")[0]).toMatchObject({ kind: "cross-conflict", issues: "#1 #2", body: "a rebase" });
+
   // Refusals: a kind that isn't one, no body, and a wrong command line.
   expect(run(["add", "--kind", "oops", "--cost", "1 min", "x"], where, "b").err[0]).toMatch(/no kind `oops`/);
   expect(run(["add", "--kind", "unsorted", "--cost", "1 min", "x"], where, " \n").status).toBe(2);

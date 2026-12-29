@@ -1,6 +1,6 @@
 // Tests of tools/typescript/src/refusals.ts (#2544).
 import { expect, test } from "bun:test";
-import { codeClashes, heldNames, importRefused, isTestFile, parseRegistry, parseUnmigrated, plan, problems, rangeOf, scanText, showUnmigrated, sitesIn, specSites } from "./refusals.ts";
+import { codeClashes, heldNames, ownRows, importRefused, isTestFile, parseRegistry, parseUnmigrated, plan, problems, rangeOf, scanText, showUnmigrated, sitesIn, specSites } from "./refusals.ts";
 
 const HEAD = "code\tname\tcrate\tfunction\tissues\twhat";
 
@@ -112,4 +112,19 @@ test("a place holds no registry when it has none, or one that doesn't parse", ()
   expect(heldNames("not a registry\n")).toBeNull();
   expect(heldNames(`${HEAD}\n7\tbase.a.b\tbase\tf\t#1\tw\n`)).toEqual(new Map([[7, "base.a.b"]]));
   expect(heldNames(`${HEAD}\n`)).toEqual(new Map());
+});
+
+test("an open PR's stale base doesn't clash with a rename on main: only the rows it changes count", () => {
+  // Main renamed R7; the PR branched before the rename and never touched R7, so it carries the old name.
+  const old = heldNames(`${HEAD}\n7\tbase.a.old\tbase\tf\t#1\tw\n`)!;
+  const main = { label: "main", names: heldNames(`${HEAD}\n7\tbase.a.new\tbase\tg\t#1\tw\n`)! };
+  const stale = heldNames(`${HEAD}\n7\tbase.a.old\tbase\tf\t#1\tw\n8\tbase.b.c\tbase\th\t#2\tw\n`)!;
+  expect(codeClashes([main, { label: "#9", names: stale }])).toHaveLength(1);
+  expect(ownRows(stale, old)).toEqual(new Map([[8, "base.b.c"]]));
+  expect(codeClashes([main, { label: "#9", names: ownRows(stale, old) }])).toEqual([]);
+  // A PR that itself names a code main names otherwise still clashes.
+  const took = heldNames(`${HEAD}\n7\tbase.a.old\tbase\tf\t#1\tw\n8\tbase.b.d\tbase\th\t#2\tw\n`)!;
+  const main8 = { label: "main", names: heldNames(`${HEAD}\n8\tbase.b.c\tbase\th\t#2\tw\n`)! };
+  expect(codeClashes([main8, { label: "#9", names: ownRows(took, old) }])).toHaveLength(1);
+  expect(ownRows(stale, null)).toEqual(stale);
 });

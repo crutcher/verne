@@ -11,12 +11,18 @@
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb
 from native.List use length
-from std.Bool use cond
-from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option
+from Rattle.lower.specs.Desugar use PType, tname
+from text.TextBytes use bytes
+from std.Bool use cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.lower.specs.Scopes use
-    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more
-from Rattle.lower.specs.Mangle use Naming, closure, name_all
+    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more,
+    global, r_where, self_fn, r_types
+from Rattle.lower.specs.Mangle use Naming, closure, kw_body, name_all
+from Rattle.lexer.specs.Lex use same
+from Rattle.lower.specs.Desugar use is_kwd_mark
 from Rattle.eval.specs.Process use Gen
 
 -- A closure's outer name: the enclosing function's, or its own outside any.
@@ -24,9 +30,12 @@ abbrev pub outer_of : Option (List ℕ) → List ℕ → List ℕ
 outer_of (some x) self = x
 outer_of none self = self
 
--- Where each closure of a tree starts, in naming order, `o` the enclosing function's name if any.
-abbrev pub site_ats : Option (List ℕ) → Res → List ℕ
-site_ats o (r_closure self at ns ts cs body) = at ∷ site_ats (some (outer_of o self)) body
+-- Where each closure of a tree starts and its own name, in naming order, `o` the enclosing function's name if
+-- any. A keyword body's closure starts where its function's does (#1851), so the name tells them apart. A
+-- local keyword sorter, a closure with no name (`Scopes.antt`'s `sorter_case`), takes none.
+abbrev pub site_ats : Option (List ℕ) → Res → List (ℕ × List ℕ)
+site_ats o (r_closure self at ns ts cs body) = cond (eqb (length self) 0) (site_ats o body)
+  ((at, self) ∷ site_ats (some (outer_of o self)) body)
 -- A local function's later method (#1732) takes no name of its own; its body's closures do.
 site_ats o (r_more self a at ns ts cs body) = site_ats (some (outer_of o self)) body
 site_ats o (r_method f at ns ts body) = site_ats (some f) body
@@ -41,12 +50,54 @@ site_ats o (r_ssa_let x v body) = site_ats o v ++ site_ats o body
 site_ats o (r_destructure pt v) = site_ats o pt ++ site_ats o v
 site_ats o other = []
 
+-- Each local function's later method (#1732, #3347): its own start, its name and its first definition's start.
+abbrev pub more_ats : Res → List (ℕ × List ℕ × ℕ)
+more_ats (r_closure self at ns ts cs body) = more_ats body
+more_ats (r_more self a at ns ts cs body) = (at, self, a) ∷ more_ats body
+more_ats (r_method f at ns ts body) = more_ats body
+more_ats (r_app f a) = more_ats f ++ more_ats a
+more_ats (set_slot k v) = more_ats v
+more_ats (set_global x v) = more_ats v
+more_ats (block ids body) = more_ats body
+more_ats (init k v body) = more_ats v ++ more_ats body
+more_ats (loop l it body) = more_ats it ++ more_ats body
+more_ats (r_seq x y) = more_ats x ++ more_ats y
+more_ats (r_ssa_let x v body) = more_ats v ++ more_ats body
+more_ats (r_destructure pt v) = more_ats pt ++ more_ats v
+more_ats other = []
+
+-- The type name of the closure that starts at `at` with its own name `self`, given each closure's start and
+-- own name, and their type names; none if there is no such closure.
+abbrev pub find_at : List (ℕ × List ℕ) → List (List ℕ) → ℕ → List ℕ → Option (List ℕ)
+find_at [] xs at self = none
+find_at (a ∷ ps) [] at self = none
+find_at (a ∷ ps) (x ∷ xs) at self = cond (eqb a.0 at && same a.1 self) (some x) (find_at ps xs at self)
+
+-- The sites with each later method's start `m.0` beside its function's first definition's `m.2`, where that
+-- has a type name (#3347): a keyword method's body and sorter start where the method does, and their
+-- `typeof(f)` is then the function's closure type (`kw_typed`), never a read of a global `f`.
+abbrev pub aliased : List (ℕ × List ℕ) → List (List ℕ) → List (ℕ × List ℕ × ℕ) → List (ℕ × List ℕ) × List (List ℕ)
+aliased ps xs [] = (ps, xs)
+aliased ps xs (m ∷ ms) = elim (find_at ps xs m.2 m.1) [
+  | some x ↦ ((m.0, m.1) ∷ (aliased ps xs ms).0, x ∷ (aliased ps xs ms).1)
+  | none ↦ aliased ps xs ms ]
+
 -- What each closure's name derives from, in the same order.
+
+-- A call method's closures are named as outside any function (#1850), but a keyword sorter's (#1851), whose
+-- third parameter is `#kwself#::typeof(g)`, are named inside `g`, as 1.14 names those of the sorters it defines
+-- with `g`'s name; so a default's copy in the sorter doesn't move Main's counter.
+abbrev pub sorter_outer : Option (List ℕ) → List (List ℕ) → List (Option PType) → Option (List ℕ)
+sorter_outer o (a ∷ b ∷ s ∷ ns) (ta ∷ tb ∷ t ∷ ts) = cond (same s (bytes "#kwself#"))
+  (elim (self_fn t) [ | some g ↦ some g | none ↦ o ]) o
+sorter_outer o ns ts = o
+
 abbrev pub site_names : Option (List ℕ) → Res → List Naming
-site_names o (r_closure self at ns ts cs body) = closure (outer_of o self) self ∷ site_names (some (outer_of o self)) body
+site_names o (r_closure self at ns ts cs body) = cond (eqb (length self) 0) (site_names (sorter_outer o ns ts) body)
+  (closure (outer_of o self) self ∷ site_names (some (outer_of o self)) body)
 site_names o (r_more self a at ns ts cs body) = site_names (some (outer_of o self)) body
 -- A call method (#1850) has no name: its closures are named as outside any function, from the counter.
-site_names o (r_method f at ns ts body) = site_names (cond (eqb (length f) 0) o (some f)) body
+site_names o (r_method f at ns ts body) = site_names (cond (eqb (length f) 0) (sorter_outer o ns ts) (some f)) body
 site_names o (r_app f a) = site_names o f ++ site_names o a
 site_names o (set_slot k v) = site_names o v
 site_names o (set_global x v) = site_names o v
@@ -58,16 +109,21 @@ site_names o (r_ssa_let x v body) = site_names o v ++ site_names o body
 site_names o (r_destructure pt v) = site_names o pt ++ site_names o v
 site_names o other = []
 
--- The name of the closure that starts at `at`, given each closure's start and name; its own (`self`) if
--- none is given.
-abbrev pub name_at : List ℕ → List (List ℕ) → ℕ → List ℕ → List ℕ
-name_at [] xs at self = self
-name_at (a ∷ ps) [] at self = self
-name_at (a ∷ ps) (x ∷ xs) at self = cond (eqb a at) x (name_at ps xs at self)
+-- That name; its own (`self`) if there is none.
+abbrev pub name_at : List (ℕ × List ℕ) → List (List ℕ) → ℕ → List ℕ → List ℕ
+name_at ps xs at self = elim (find_at ps xs at self) [ | some x ↦ x | none ↦ self ]
+
+-- A parameter's type `typeof(g)`, `g` the local function whose closure starts where this closure does (a
+-- keyword body's `#self#`, a local sorter's `#kwself#`, #1851): `g`'s closure type, by its name.
+abbrev pub kw_typed : List (ℕ × List ℕ) → List (List ℕ) → ℕ → Option PType → Option PType
+kw_typed ps xs at t = elim (self_fn t) [
+  | some g ↦ elim (find_at ps xs at g) [ | some x ↦ some (tname x) | none ↦ t ]
+  | none ↦ t
+]
 
 -- A tree with each closure's type name.
-abbrev pub renamed : List ℕ → List (List ℕ) → Res → Res
-renamed ps xs (r_closure self at ns ts cs body) = r_closure (name_at ps xs at self) at ns ts cs (renamed ps xs body)
+abbrev pub renamed : List (ℕ × List ℕ) → List (List ℕ) → Res → Res
+renamed ps xs (r_closure self at ns ts cs body) = r_closure (name_at ps xs at self) at ns (map (kw_typed ps xs at) ts) cs (renamed ps xs body)
 -- A local function's later method: the name of its first definition's closure, which starts at `a`.
 renamed ps xs (r_more self a at ns ts cs body) = r_more (name_at ps xs a self) a at ns ts cs (renamed ps xs body)
 renamed ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed ps xs body)
@@ -81,6 +137,71 @@ renamed ps xs (r_seq x y) = r_seq (renamed ps xs x) (renamed ps xs y)
 renamed ps xs (r_ssa_let x v body) = r_ssa_let x (renamed ps xs v) (renamed ps xs body)
 renamed ps xs (r_destructure pt v) = r_destructure (renamed ps xs pt) (renamed ps xs v)
 renamed ps xs other = other
+
+-- ---- Keyword bodies' names (#1851, docs/design/keywords.md)
+--
+-- Desugaring names a keyword method's body method by a mark (`Desugar.antt`'s `kwd_mark`): `@`, where the
+-- definition starts, `#`, then the function's name. 1.14 names it `#f#kw_body#N` in desugaring
+-- (desugaring.jl:2799), so before any closure of the statement (`Mangle.antt`): each mark takes its name
+-- first, in the tree's order, and the body method and the global reads of it (the plain method's call)
+-- take that name. A closure in the body is named as one in any keyword body, from the counter, since the
+-- mark has a `#` as the name does.
+
+-- The function's name in a mark: what follows its first `#`.
+abbrev pub after_hash : List ℕ → List ℕ
+after_hash [] = []
+after_hash (c ∷ cs) = cond (eqb c 35) cs (after_hash cs)
+
+-- A tree's marks, in order.
+abbrev pub kw_sites : Res → List (List ℕ)
+kw_sites (r_method f at ns ts body) = cond (is_kwd_mark f) (f ∷ kw_sites body) (kw_sites body)
+-- Below the top scope, a body is a closure named by its mark.
+kw_sites (r_closure self at ns ts cs body) = cond (is_kwd_mark self) (self ∷ kw_sites body) (kw_sites body)
+kw_sites (r_more self a at ns ts cs body) = kw_sites body
+kw_sites (r_where x tv m) = kw_sites m
+kw_sites (r_app f a) = kw_sites f ++ kw_sites a
+kw_sites (set_slot k v) = kw_sites v
+kw_sites (set_global x v) = kw_sites v
+kw_sites (block ids body) = kw_sites body
+kw_sites (init k v body) = kw_sites v ++ kw_sites body
+kw_sites (loop l it body) = kw_sites it ++ kw_sites body
+kw_sites (r_seq x y) = kw_sites x ++ kw_sites y
+kw_sites (r_ssa_let x v body) = kw_sites v ++ kw_sites body
+kw_sites (r_destructure pt v) = kw_sites pt ++ kw_sites v
+kw_sites other = []
+
+-- What a mark's name derives from: its function's keyword body.
+abbrev pub kw_naming : List ℕ → Naming
+kw_naming m = kw_body (after_hash m)
+
+-- The name a mark takes, given the marks and their names in order; any other name, itself.
+abbrev pub kw_name : List (List ℕ) → List (List ℕ) → List ℕ → List ℕ
+kw_name [] xs x = x
+kw_name (m ∷ ms) [] x = x
+kw_name (m ∷ ms) (y ∷ ys) x = cond (same m x) y (kw_name ms ys x)
+
+-- The captures with each mark named: a local body, which its function's closure and sorters hold.
+abbrev pub kw_caps : List (List ℕ) → List (List ℕ) → List (List ℕ × ℕ × ℕ) → List (List ℕ × ℕ × ℕ)
+kw_caps ms xs [] = []
+kw_caps ms xs ((x, i, k) ∷ cs) = (kw_name ms xs x, i, k) ∷ kw_caps ms xs cs
+
+-- A tree with each mark named: the body methods and closures, the global reads of them, and the captures.
+abbrev pub kw_renamed : List (List ℕ) → List (List ℕ) → Res → Res
+kw_renamed ms xs (r_method f at ns ts body) = r_method (kw_name ms xs f) at ns ts (kw_renamed ms xs body)
+kw_renamed ms xs (global x) = global (kw_name ms xs x)
+kw_renamed ms xs (r_closure self at ns ts cs body) = r_closure (kw_name ms xs self) at ns ts (kw_caps ms xs cs) (kw_renamed ms xs body)
+kw_renamed ms xs (r_more self a at ns ts cs body) = r_more self a at ns ts (kw_caps ms xs cs) (kw_renamed ms xs body)
+kw_renamed ms xs (r_where x tv m) = r_where x tv (kw_renamed ms xs m)
+kw_renamed ms xs (r_app f a) = r_app (kw_renamed ms xs f) (kw_renamed ms xs a)
+kw_renamed ms xs (set_slot k v) = set_slot k (kw_renamed ms xs v)
+kw_renamed ms xs (set_global x v) = set_global x (kw_renamed ms xs v)
+kw_renamed ms xs (block ids body) = block ids (kw_renamed ms xs body)
+kw_renamed ms xs (init k v body) = init k (kw_renamed ms xs v) (kw_renamed ms xs body)
+kw_renamed ms xs (loop l it body) = loop l (kw_renamed ms xs it) (kw_renamed ms xs body)
+kw_renamed ms xs (r_seq x y) = r_seq (kw_renamed ms xs x) (kw_renamed ms xs y)
+kw_renamed ms xs (r_ssa_let x v body) = r_ssa_let x (kw_renamed ms xs v) (kw_renamed ms xs body)
+kw_renamed ms xs (r_destructure pt v) = r_destructure (kw_renamed ms xs pt) (kw_renamed ms xs v)
+kw_renamed ms xs other = other
 
 -- ---- A local function's methods on one type (#1732)
 --
@@ -118,9 +239,16 @@ merged s (r_destructure pt v) = let x = merged s pt in let y = merged x.1 v in (
 merged s other = (other, s)
 
 -- A statement's closures named from the module's state `g`, `others` its bindings: the tree with each
--- local function's later methods marked (`merged`) and their names, and the state after.
+-- local function's later methods marked (`merged`), its keyword bodies named first (#1851), then its
+-- closures (a local body's after its name, `#g#kw_body#N`), and the state after.
 abbrev pub named : List (List ℕ) → Gen → Res → Res × Gen
 named others g r0 =
   let r = (merged [] r0).0 in
-  let nm = name_all others (site_names none r) g in
-  (renamed (site_ats none r) nm.0 r, nm.1)
+  let ms = kw_sites r in
+  let km = name_all others (map kw_naming ms) g in
+  let r1 = kw_renamed ms km.0 r in
+  let nm = name_all others (site_names none r1) km.1 in
+  let al = aliased (site_ats none r1) nm.0 (more_ats r1) in
+  let r2 = renamed al.0 al.1 r1 in
+  -- With closures, their types declared first (`r_types`).
+  (cond (eqb (length (site_ats none r1)) 0) r2 (r_types r2), nm.1)

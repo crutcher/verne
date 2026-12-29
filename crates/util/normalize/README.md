@@ -73,5 +73,5 @@ constants, and the table exists once.
 
 ## Pitfalls
 
-- The tables are Julia's utf8proc's, version 2.12.0 with Julia 1.14.0-rc1. When `tools/reference_julia`
+- The tables are Julia's utf8proc's, version 2.12.0 with Julia 1.14.0-rc2. When `tools/reference_julia`
   moves, rerun `tools/julia/nfc_tables.jl`.

@@ -3,7 +3,8 @@
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 
 use base::values::{Exception, Outcome, Value};
-use crate::foreign::{call_request, global_request, outcome_of, Foreign, Refusal, Refusing, Reply, Request};
+use crate::foreign::{call_request, global_request, outcome_of, taken, Buffer, Filling, Foreign, Refusal, Refusing, Reply, Request, Write};
+use crate::process::{start_defs, Cell};
 use crate::process::Event;
 
 /// A foreign call's static parts: `ccall`'s, of `n` arguments.
@@ -33,14 +34,14 @@ fn kind(r: &Reply) -> u8 {
         Reply::Refused(Refusal::Unbound) => 1,
         Reply::Refused(Refusal::Pointer) => 2,
         Reply::Refused(Refusal::Signature) => 3,
-        Reply::Returned(_) => 4,
+        Reply::Returned(_, _) => 4,
         Reply::Threw(_) => 5,
     }
 }
 
 /// What a binding replies to `req`, as a number, and its outcome.
 fn asked<F: Foreign>(env: &mut F, req: Request) -> (u8, Outcome) {
-    let q = Request { global: req.global, entry: req.entry.clone(), conv: req.conv.clone(), nreq: req.nreq, nargs: req.nargs, operands: Vec::new() };
+    let q = Request { global: req.global, entry: req.entry.clone(), conv: req.conv.clone(), nreq: req.nreq, nargs: req.nargs, operands: Vec::new(), buffers: Vec::new() };
     let r = env.call(req);
     let k = kind(&r);
     (k, outcome_of(&q, r))
@@ -101,8 +102,73 @@ fn replies_become_outcomes() -> u8
         total_if { ⊤ }
     {
         let q = request(Some(b"jl_ver_major"));
-        expect_that_pure!(log, outcome_of(&q, Reply::Returned(Value::Int(1))), eq(Outcome::Ok(Value::Int(1))));
+        expect_that_pure!(log, outcome_of(&q, Reply::Returned(Value::Int(1), Vec::new())), eq(Outcome::Ok(Value::Int(1))));
         expect_that_pure!(log, outcome_of(&q, Reply::Threw(Exception::DivideError)), eq(Outcome::Thrown(Exception::DivideError)));
+        // What a reply writes is `taken`'s (#3378): its outcome is its value.
+        let mut ws: Vec<Write> = Vec::new();
+        ws.push(Write { buffer: 0, offset: 0, bytes: b"x".to_vec() });
+        expect_that_pure!(log, outcome_of(&q, Reply::Returned(Value::Int(1), ws)), eq(Outcome::Ok(Value::Int(1))));
+        Ok(())
+    }).finish()
+}
+
+/// A heap of one cell, holding `Int64` 7 in its one field.
+fn one_cell() -> Vec<Cell> {
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(Value::Int(7));
+    let mut h: Vec<Cell> = Vec::new();
+    h.push(Cell { decl: 0, name: b"R".to_vec(), fields: fs });
+    h
+}
+
+/// The first field of the heap's first cell (`nothing` if there is none).
+fn first_field(h: &[Cell]) -> Value {
+    if h.len() == 0 {
+        return Value::Nothing;
+    }
+    if h[0].fields.len() == 0 {
+        return Value::Nothing;
+    }
+    h[0].fields[0].clone()
+}
+
+/// A buffer read from cell 0: its eight bytes.
+fn cell_buffer() -> Vec<Buffer> {
+    let mut bs: Vec<Buffer> = Vec::new();
+    bs.push(Buffer { place: 0, bytes: [7u8, 0, 0, 0, 0, 0, 0, 0].to_vec() });
+    bs
+}
+
+/// A binding's writes are taken against the heap (#3378), with the filling binding as the writer: a write
+/// outside the request's buffers is refused before anything is written (R4814); one into a buffer whose
+/// cell the codec can't read back is refused at that cell (R4813), which is every cell until the codec
+/// reads bits fields; a reply that writes nothing leaves the heap; and no cell outside the buffers changes.
+#[test]
+#[partial]
+fn writes_are_taken() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = start_defs();
+        let mut env = Filling {};
+        // No buffer named: the write lies outside the request's buffers.
+        let mut h = one_cell();
+        let r = env.call(request(Some(b"fill")));
+        expect_that_pure!(log, taken(Vec::new(), false, b"fill".to_vec(), r, &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4814))));
+        expect_that_pure!(log, first_field(&h), eq(Value::Int(7)));
+        // Cell 0's buffer named: the codec can't read it back yet.
+        let r = env.call(request(Some(b"fill")));
+        expect_that_pure!(log, taken(cell_buffer(), false, b"fill".to_vec(), r, &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4813))));
+        expect_that_pure!(log, h.len(), eq(1));
+        expect_that_pure!(log, first_field(&h), eq(Value::Int(7)));
+        // A computed pointer is refused by name, and a reply that writes nothing leaves the heap.
+        let r = env.call(request(None));
+        expect_that_pure!(log, taken(cell_buffer(), false, Vec::new(), r, &ds, &mut h), eq(Outcome::Thrown(Exception::ForeignUnbound(false, Vec::new()))));
+        expect_that_pure!(log, taken(cell_buffer(), false, Vec::new(), Reply::Returned(Value::Int(3), Vec::new()), &ds, &mut h), eq(Outcome::Ok(Value::Int(3))));
+        expect_that_pure!(log, first_field(&h), eq(Value::Int(7)));
         Ok(())
     }).finish()
 }

@@ -265,7 +265,8 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 
 ### The method table and dispatch
 
-- **A table entry** is `{sig, method, min, max}`, as `world-age.md` describes.
+- **A table entry** is `{sig, method, live}`, `live` a `Range` `{first, last}` (#2874; `min` and `max` in
+  `world-age.md`).
 - **Between entries,** `beats e f` is `more_specific e.sig f.sig`, or type-equal signatures where
   `e.min > f.min` (the redefinition tie-break).
 - **`dispatch table w ct`** filters the entries live in `w` with `is_sub ct e.sig`. It returns the
@@ -349,7 +350,8 @@ Surveyed for #641 (Julia 1.14.0-rc1 source, every claim probed):
     body's `CodeInfo` has slot 1 `#self#`, then the arguments.
   - A `latestworld` follows each.
 - **Each definition advances the world counter by one:** a new function binding, each method, and
-  each new global.
+  each new global. In Verne the counter is the store's version (`Store.version`, #2873), and
+  `store::append` is the only code that advances it.
 - **The interpreter** gives a method call a fresh frame: slot 1 is the function, then the
   arguments, with a `Vararg`'s packed into a tuple. The callee runs in the caller's world, and
   `latestworld` acts only at top level.

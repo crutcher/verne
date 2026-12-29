@@ -4,15 +4,15 @@ Julia 1.14's dispatch (#640, M7; the survey and design are `docs/design/dispatch
 signatures and `where` signatures (#1234). A method table is a list of entries, each a signature's
 handle, in [`types`](../types)' Stage A store or in its open store (base's `TyRef`), and the worlds it
 is live in. `dispatch` gives what a call of a given type, in a given world, runs:
-- **`Runs(k)`:** the applicable entry that beats every other applicable one; `static_params` gives the
-  values its `where` parameters take;
+- **`Runs(k)`** gives the applicable entry that beats every other applicable one.
+  `static_slots` gives one optional value for each outer method parameter.
 - **`NoMethod`:** no entry applies;
 - **`Ambiguous(app)`:** some apply, but none beats all the others;
 - **`GaveUp`:** whether an entry applies, or which of two applicable ones beats, can't be decided
   (RFC 01's refusal): never a wrong method.
 
-Whether a call is under a `where` signature is `types::grefute::sub_closed`'s verdict: `Yes` with the
-static parameters, a proved `No`, or a give-up. Two signatures are compared by `sub_open` both ways,
+Whether a call is under a `where` signature is `types::grefute::sub_closed`'s verdict: `Yes` with a
+witness for membership, a proved `No`, or a give-up. Two signatures are compared by `sub_open` both ways,
 then `types::gspecific::more_specific_g`; two Stage A ones as before.
 
 Specificity isn't transitive, so the claims don't assume an order: they say exactly what each answer
@@ -31,8 +31,8 @@ dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` surv
   answer (#352, layer 1); [`dispatch_bench`](bench) times both.
 - **Done:** `eval` calls through the cache, kept in its `Defs` (#352, layer 3).
 - **Done:** `where` signatures (#1234, layer 2): `Entry.sig` is a `TyRef`, applicability a verdict,
-  specificity three-valued, `GaveUp`, and `static_params`. `eval` passes an empty open store and
-  defines only Stage A entries; its `where` methods are #1236's.
+  specificity three-valued, `GaveUp`, and `static_slots`. A missing slot stops a read in `eval`
+  (R1506). A body that ignores it can still run.
 - **Next:** keep answers across a grown store (the store frame) and over a world range, and a key that
   skips interning the call's type (see the follow-ups on #352).
 
@@ -43,11 +43,12 @@ dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` surv
 
 | Item | What it gives |
 |---|---|
-| `Entry` | A table's entry: `sig`, the signature's handle, a `TyRef` (a tuple type in the Stage A store, `TyA`, or a `where` signature in the open store, `TyG`); `method`, an index the caller keeps; `min` and `max`, the first and last world it is live in (`None`: every later one). |
+| `Entry` | A table's entry: `sig`, the signature's handle, a `TyRef` (a tuple type in the Stage A store, `TyA`, or a `where` signature in the open store, `TyG`); `method`, an index the caller keeps; `live`, the worlds it is live in, a `Range` (#2874). |
+| `Range` | A run of worlds (#2874): `first`, and `last` (`None`: every later one). `covers(r, w)` is `specs.covers`; the binding store's partitions (#2875) share it. |
 | `Dispatched` | `Runs(k)`, an index into the table; `NoMethod`; `Ambiguous(app)`, the applicable entries' indices, in order; `GaveUp`. |
 | `dispatch(store, decls, g, table, w, ct)` | What a call of type `ct` in world `w` runs (`specs.dispatch`), as above; `g` is the open store the `TyG` signatures are in. Requires a well-formed store (`types::well_formed`) of at most 2^32 nodes. Each open question works on a copy of the store, so the answer is a function of the stores as they are. |
-| `live(w, e)`, `verdict(store, decls, g, w, ct, e, bd)`, `applicable(…)` | Live in world `w`; the call's verdict for the entry (`specs.verdict`: `No` where it isn't live, else `<:` for a Stage A signature and `sub_closed` for an open one); applicable, its verdict `Yes` (`specs.applicable`). `bd` is the store's `types::subtype::bound` (required: `bd ≡ sa.bound store`), which `dispatch` computes once per call, since it reads every node. |
-| `static_params(&mut store, decls, g, w, ct, e)` | The values entry `e`'s `where` parameters take for the call, outermost first (`specs.static_params`, its verdict's), interned in `store`: the search may make one, a union, that the store didn't hold. None for a Stage A signature. |
+| `covers(r, w)`, `live(w, e)`, `verdict(store, decls, g, w, ct, e, bd)`, `applicable(…)` | Covers world `w`; live in world `w`, its range covering it; the call's verdict for the entry (`specs.verdict`: `No` where it isn't live, else `<:` for a Stage A signature and `sub_closed` for an open one); applicable, its verdict `Yes` (`specs.applicable`). `bd` is the store's `types::subtype::bound` (required: `bd ≡ sa.bound store`), which `dispatch` computes once per call, since it reads every node. |
+| `static_slots(&mut store, decls, g, w, ct, e)` | One optional type per outer binder, outermost first (#1485). See [the search](../types/specs/GSearch.antt). A membership witness may fill a hole with bottom. Only a determined bottom, such as the payload of `Type{Union{}}`, is readable. A closed signature has no slots. |
 | `Cache`, `new_cache()`, `SLOTS` | A leaf cache (#352): `SLOTS` (64) slots, each an `Option<Hit>`; a call's type picks its slot (`ct % SLOTS`). `new_cache` is empty (`specs.empty_cache`), and holds for any store, declarations and table (`empty-ok`). |
 | `Hit` | A cached answer: `ct`, the call's type; `world`; `entry`, the index of the entry it runs. |
 | `dispatch_cached(store, decls, g, table, w, ct, &mut cache)` | What a call runs, through the cache (`specs.through`): its hit, or else `dispatch`'s answer, which it then holds if it runs a method; `None` if the store isn't well formed. While the cache holds (`specs.CacheOk`), that is `dispatch`'s answer after the store's check (`through-search`), and the cache still holds after (`keeps-through`). Requires a store of at most 2^32 nodes. |
@@ -58,7 +59,7 @@ dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` surv
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `live`, `sig_verdict`, `verdict`, `applicable`, `static_params`, `sig_node` (a Stage A signature's node, for messages); `sub3`, `g_of`, `open_beats`, `sig_beats`, `beats3`, `beats`; by index, `verdict_at`, `applicable_at`, `beats3_at`, `beats_at`; `applicables` (the applicable entries' indices), `any_gave_up`, `settled` (no comparison of two applicable entries gave up), `wins` (beats every other of a list), `first_winner`, `decide`, `dispatch`. |
+| [`Lib.antt`](specs/Lib.antt) | `covers`, `since` and `first_of` (a `Range`, #2874), `live`, `sig_verdict`, `verdict`, `applicable`, `static_params`, `static_slots`, `sig_node` (a Stage A signature's node, for messages); `sub3`, `g_of`, `open_beats`, `sig_beats`, `beats3`, `beats`; by index, `verdict_at`, `applicable_at`, `beats3_at`, `beats_at`; `applicables` (the applicable entries' indices), `any_gave_up`, `settled` (no comparison of two applicable entries gave up), `wins` (beats every other of a list), `first_winner`, `decide`, `dispatch`. |
 | [`Lib.antt`](specs/Lib.antt), the cache | `hit`, `slot_of`, `empty_cache`, `answer`, `probe`, `remember`, `learn`; `through`, a call through the cache as a `PSt Cache (Option Dispatched)` (facts' `PlainState`); `CacheOk`, the cache holding for a store, declarations and table (opaque: its laws are below). |
 | [`Lemmas/Cache`](lemmas/Cache.antt) | The cache's claims: `through-search` (a call through a cache that holds gets `dispatch`'s answer), `keeps-through` (the cache holds after, in facts' `Keeps` form), `through-ok` (both); `empty-ok`, `probe-hit` (a hit is the search's answer, in a well-formed store), `remember-ok`, `learn-ok`. |
 | [`Lemmas/Dispatch`](lemmas/Dispatch.antt) | The claims: `dispatch-runs` (the entry run is applicable, and beats every other applicable entry), `dispatch-none` (none applicable), `dispatch-ambiguous` (the entries given are the applicable ones, at least one, none beating every other), each where no verdict and no comparison gave up; `dispatch-gave-up` (an entry's verdict gave up, or two applicable entries' comparison did); `closed-decided` (a table of Stage A signatures never gives up: dispatch decides it as before); `static_params-env` (the static parameters are the verdict's). With `app-below`, `app-at` (an index is among `applicables` exactly when its entry is applicable), `fw-some`, `fw-none`, `wins-at`, `decide-runs`, `decide-none`, `decide-amb`. |
@@ -84,7 +85,7 @@ dispatch in `w` (`lemmas/Frame.antt`). So a claim about a call in world `w` surv
   `q(1.0)` none); `r(x::Int64)` beside `r(x::T) where T<:Integer`, in both orders of definition;
   `v(x::T, y::T) where T` beside `v(x::Int64, y)`; and a give-up where Julia finds no method. Each case
   is as Julia 1.14.0-rc1 answers it, or a give-up, which the test names.
-- **Mutants:** `tools/python/mutants.py dispatch --all` (#1484): 50 of 50 killed. Each function is
+- **Mutants:** `bun tools/typescript/src/mutants.ts dispatch --all` (#1484): 50 of 50 killed. Each function is
   proved equal to its spec, so a mutant that changes what it returns fails its proof; the rest fail
   the tests. `tests/mutants/dispatch.txt` is empty of survivors and puts the crate in presubmit's
   sample.

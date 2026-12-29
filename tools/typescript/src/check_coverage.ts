@@ -52,6 +52,7 @@ Rattle.lexer.specs.Unicode.is_operator_suffix Rattle.lexer.specs.Unicode.is_spac
 Rattle.lexer.specs.Unicode.is_identifier Rattle.lexer.specs.Unicode.is_identifier_start
 Rattle.lexer.specs.Unicode.is_operator Rattle.lexer.specs.Unicode.is_operator_without_suffix
 Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.eval.specs.BaseNames.is_base_export
+Rattle.eval.specs.BaseNames.is_base_public
 Rattle.eval.specs.Ops.op_of
 Rattle.unicode.specs.GraphemeTable.property
 Rattle.normalize.specs.decomp_of Rattle.normalize.specs.decomp_index Rattle.normalize.specs.ccc

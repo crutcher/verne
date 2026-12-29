@@ -2,7 +2,7 @@
 # top-level statements (descending into `module` bodies), with the byte range of each and the syntactic
 # features it holds, in pre-order. Output: one TSV line a statement: file (relative to ROOT's parent),
 # module path, index, line, first byte (0-based), byte count, features (space-separated).
-# `tools/python/inventory.py split` runs it; `inventory.py`'s `gap_of` maps the features to gaps.
+# `tools/typescript/src/inventory.ts split` runs it; `lib/inventory.ts`'s `gapOf` maps the features to gaps.
 #
 #     tools/shell/julia_probe.sh tools/julia/inventory_split.jl ROOT > stmts.tsv
 using Base.JuliaSyntax: JuliaSyntax, SyntaxNode, parseall, children, kind, byte_range, @K_str

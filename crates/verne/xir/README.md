@@ -7,7 +7,7 @@ constructor of `XStmt` only, so `ir`, lowering and `ir_parity` never see one, an
 faithful port of Julia's by type. `embed` brings lowering's `CodeInfo` in, and `erase` takes code back
 to `CodeInfo`, keeping each statement's Julia meaning: the pair Julia's `inflate_ir` and
 `replace_code_newstyle!` are for `IRCode` (`Compiler/src/ssair/legacy.jl`). It sits below
-[`eval`](../eval), whose `eval_x` roots run `XCode` (#1692; the switch-over is #1693); the passes that rewrite or mark it, which
+[`eval`](../eval), whose roots run `XCode` directly. The passes that rewrite or mark it, which
 need eval, will live in a crate above (#1695). The design note is on #1691.
 
 **Use it when** you hold code between lowering and an evaluator: a pass's input or output, or a
@@ -36,7 +36,7 @@ condition beside it.
 
 ### Exported lemmas (`lemmas/Embed.antt`, #1691)
 
-`Rattle.xir.specs.Lemmas.Embed`, for eval's delegation (#1692) and the passes' proofs.
+`Rattle.xir.specs.Lemmas.Embed`, for lowering's execution proofs and the passes' proofs.
 
 | Lemma | Says |
 |---|---|
@@ -63,10 +63,9 @@ condition beside it.
   `embed_all` keeps the bodies' order and fields.
 - **Laws:** [`laws`](laws) checks the round trip on lowering's output: every top-level statement of
   the run corpus with its method bodies, and 2000 generated programs.
-- **Laws of eval's `XCode` roots** (#1692), in the same package: lowering's code runs alike as
-  `CodeInfo` and as `embed`'s `XCode`, on both evaluators, on the run corpus and 500 generated programs.
-- **Not checked yet:** eval running `XCode` natively, statement by statement, is #2191; its step 0 used
-  `stmt_at-embed` and `length-embed` to carry lower's `Refine.antt` over unchanged in shape.
+- **Runs alike after a round trip** (#1692), in the same package: on each evaluator, lowering's code
+  runs alike before and after a round trip through `erase`, on the run corpus and 500 generated programs.
+- **In lowering's proofs:** `Refine.antt` uses `stmt_at-embed` and `length-embed` for the run of embedded code.
 
 ## Pitfalls
 

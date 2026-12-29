@@ -4,21 +4,25 @@
 //! it lowers (`run::home`), then Base sealed (`seal`). The process a program starts from, with Base's methods in its table.
 
 use ast::{spine, Expr, Span};
-use base::values::{Exception, Outcome};
+use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
 use eval::eval_ir::Root;
 use eval::process::{open_base, seal_base, start, Process};
-use eval::store::{bodies_of, globals_of, naming_of};
-use ir::{CodeInfo, Stmt, Target};
+use eval::store::{base_globals_of, bodies_of, globals_of, naming_of};
+use platform::Reference;
+use xir::{XCode, XStmt};
+use ir::{Stmt, Target};
+use lexer::scan::same;
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
-use crate::run::{run_stmts, Ended};
+use crate::run::{run_program_from_with, Ended};
 
 ghost { from std.List use reverse, map };
 ghost { from native.List use length };
 ghost { use Rattle.ast.specs as a };
 ghost { use Rattle.lower.specs.BaseSource as bs };
+ghost { use Rattle.platform.specs as pf };
 
 /// `Base.n` at the name's span (`bs.base_dot`).
 fn base_dot(n: Vec<u8>, sp: Span) -> Expr
@@ -28,13 +32,51 @@ fn base_dot(n: Vec<u8>, sp: Span) -> Expr
     Expr::App(Box::new((dot, Expr::Quoted(Box::new(Expr::Sym(n, sp))))))
 }
 
-/// A callee by Base's path where Base binds it to a function (`bs.callee_base`).
+/// `x y`, or `Base.n` as `n` where `n` is no builtin's function: one of Base's own source (`bs.own_base`,
+/// #2065).
+fn own_base(x: Expr, y: Expr) -> Expr
+    ensures { result ≡ bs.own_base x y }
+{
+    match x {
+        Expr::App(xb) => {
+            let (h, m) = *xb;
+            match h {
+                Expr::Head(hd, hs) => match m {
+                    Expr::Sym(mm, ms) => match y {
+                        Expr::Quoted(q) => match *q {
+                            Expr::Sym(n, sp) => {
+                                if same_head(hd, Head::Token(TokenKind::Dot)) & same(&mm, b"Base") & !crate::is_base_fn(&n) {
+                                    Expr::Sym(n, sp)
+                                } else {
+                                    let x2 = Expr::App(Box::new((Expr::Head(hd, hs), Expr::Sym(mm, ms))));
+                                    Expr::App(Box::new((x2, Expr::Quoted(Box::new(Expr::Sym(n, sp))))))
+                                }
+                            }
+                            other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), Expr::Sym(mm, ms)))), Expr::Quoted(Box::new(other))))),
+                        },
+                        other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), Expr::Sym(mm, ms)))), other))),
+                    },
+                    other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, hs), other))), y))),
+                },
+                other => Expr::App(Box::new((Expr::App(Box::new((other, m))), y))),
+            }
+        }
+        other => Expr::App(Box::new((other, y))),
+    }
+}
+
+/// A callee by Base's path where Base binds it to a function, and `Base.n` of Base's own source as `n`
+/// (`bs.callee_base`).
 fn callee_base(e: Expr) -> Expr
     ensures { result ≡ bs.callee_base e }
 {
     match e {
         Expr::Sym(n, sp) => {
             if crate::is_base_fn(&n) { base_dot(n, sp) } else { Expr::Sym(n, sp) }
+        }
+        Expr::App(b) => {
+            let (x, y) = *b;
+            own_base(x, y)
         }
         other => other,
     }
@@ -141,11 +183,12 @@ fn base_ok_stmt(s: &Stmt) -> bool
 }
 
 /// Whether every statement may stand in Base's body (`bs.base_ok`).
-fn base_ok(ss: &[Stmt]) -> bool
+fn base_ok(ss: &[XStmt]) -> bool
     ensures { result ≡ bs.base_ok ss.now }
 {
     for s in ss {
-        if !base_ok_stmt(s) {
+        let ok = match s { XStmt::Julia(st) => base_ok_stmt(st) };
+        if !ok {
             return false;
         }
     }
@@ -153,7 +196,7 @@ fn base_ok(ss: &[Stmt]) -> bool
 }
 
 /// Whether every body is Base's (`bs.bodies_ok`).
-fn bodies_ok(cs: &[CodeInfo]) -> bool
+fn bodies_ok(cs: &[XCode]) -> bool
     ensures { result ≡ bs.bodies_ok cs.now }
 {
     for c in cs {
@@ -180,7 +223,7 @@ fn opened() -> Process
     ensures { result ≡ bs.opened }
 {
     let mut p = start();
-    open_base(&mut p.defs);
+    open_base(&mut p);
     p.current = 1;
     p
 }
@@ -193,7 +236,7 @@ fn seal(ended: Ended, p: Process) -> (Ended, Process)
     match ended {
         Ended::Ran(Outcome::Ok(v)) => {
             let ok = kept(&q);
-            seal_base(&mut q.defs);
+            seal_base(&mut q);
             q.current = 0;
             eval::modules::standard_imports(&mut q);
             if ok {
@@ -203,7 +246,7 @@ fn seal(ended: Ended, p: Process) -> (Ended, Process)
             }
         }
         other => {
-            seal_base(&mut q.defs);
+            seal_base(&mut q);
             q.current = 0;
             eval::modules::standard_imports(&mut q);
             (other, q)
@@ -211,23 +254,136 @@ fn seal(ended: Ended, p: Process) -> (Ended, Process)
     }
 }
 
+// ---- Base's submodules' own source (#3152)
+
+/// Where a statement starts (`bs.start_of`): its leftmost leaf's first byte, 0 for `kw`.
+fn start_of(e: &Expr) -> usize
+    ensures { result ≡ bs.start_of e.now }
+{
+    match e {
+        Expr::Lit(_, sp) => sp.start,
+        Expr::Sym(_, sp) => sp.start,
+        Expr::Head(_, sp) => sp.start,
+        Expr::Kw => 0,
+        Expr::App(p) => start_of(&p.0),
+        Expr::Named(_, sp) => sp.start,
+        Expr::Quoted(x) => start_of(x),
+        Expr::GlobalRef(_, _, sp) => sp.start,
+    }
+}
+
+/// Base's source parted at byte `from` (`bs.split_sys`): the statements before it, as a file of their own, and
+/// the latest ones that start at `from` or after it (`Base.Sys`'s), a spine of their own under `kw`.
+fn split_sys(from: usize, e: Expr) -> (Expr, Expr)
+    ensures { result ≡ bs.split_sys from e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            if start_of(&x) >= from {
+                let (b, s) = split_sys(from, f);
+                (b, Expr::App(Box::new((s, x))))
+            } else {
+                (Expr::App(Box::new((f, x))), Expr::Kw)
+            }
+        }
+        other => (other, Expr::Kw),
+    }
+}
+
+/// The module Base binds `Sys` to (`bs.sys_index`), 0 if none.
+fn sys_index(p: &Process) -> u32
+    ensures { result ≡ bs.sys_index p.now }
+{
+    match eval::modules::base_read(base_globals_of(p), b"Sys") {
+        Outcome::Ok(Value::Module(k, _)) => k,
+        _ => 0,
+    }
+}
+
+/// A run's ending, Base's own value `v` where it ran to its end (`bs.keep_ok`).
+fn keep_ok(v: Value, e: Ended) -> Ended
+    ensures { result ≡ bs.keep_ok v e }
+{
+    match e {
+        Ended::Ran(Outcome::Ok(_)) => Ended::Ran(Outcome::Ok(v)),
+        other => other,
+    }
+}
+
+/// `Base.Sys`'s statements `s` run in it, each with `fuel` steps, if Base's own ran to its end (`bs.sys_run`):
+/// as rc1's `Base.jl:149` runs `osinfo.jl` there (`Core.eval(Sys, :(include("osinfo.jl")))`), their code
+/// `Sys`'s, their foreign calls answered by the reference platform's binding (ADR 0010, `platform::Reference`).
+/// Base's source then runs on in Base.
+fn sys_run(fuel: u64, s: Expr, ended: Ended, p: Process) -> (Ended, Process)
+    ensures { result ≡ bs.sys_run fuel s ended p }
+{
+    match ended {
+        Ended::Ran(Outcome::Ok(v)) => {
+            let k = sys_index(&p);
+            if k < 3 {
+                return (Ended::Ran(Outcome::Ok(v)), p);
+            }
+            let mut q = p;
+            q.current = k;
+            let mut env = Reference {};
+            let (e, r, _) = run_program_from_with(Root::Recursion, fuel, s, q, &mut env);
+            let mut r1 = r;
+            r1.current = 1;
+            (keep_ok(v, e), r1)
+        }
+        other => (other, p),
+    }
+}
+
+/// Base's submodules made (`eval::modules::sys_modules`, #2845), then `Base.Sys`'s statements `s` run in it
+/// (`bs.in_sys`).
+fn in_sys(fuel: u64, s: Expr, ended: Ended, p: Process) -> (Ended, Process)
+    ensures { result ≡ bs.in_sys fuel s ended p }
+{
+    let mut q = p;
+    eval::modules::sys_modules(&mut q);
+    sys_run(fuel, s, ended, q)
+}
+
+/// Base's source run from a new process, each statement with `fuel` steps (`bs.run_split`): the file `b` as
+/// Base's, its foreign calls answered by the reference platform's binding (ADR 0010: `c.jl`'s `Cchar` and
+/// `Clong` ask it), then `Base.Sys`'s statements `s` in it, then Base sealed.
+fn run_split(fuel: u64, b: Expr, s: Expr) -> (Ended, Process)
+    ensures { result ≡ bs.run_split fuel b s }
+{
+    let mut env = Reference {};
+    let (ended, p, _) = run_program_from_with(Root::Recursion, fuel, base_top(b), opened(), &mut env);
+    let (e, q) = in_sys(fuel, s, ended, p);
+    seal(e, q)
+}
+
 /// A file of Base's source run from a new process, each statement with `fuel` steps, as Base's
 /// (`bs.run_base`): the ending, and the process a program then starts from.
 pub fn run_base(fuel: u64, top: Expr) -> (Ended, Process)
     ensures { result ≡ bs.run_base fuel top }
 {
-    let (_, rev) = spine(base_top(top));
-    let (ended, p) = run_stmts(Root::Recursion, fuel, rev, opened());
-    seal(ended, p)
+    run_split(fuel, top, Expr::Kw)
+}
+
+/// The prelude's text run (`bs.run_prelude`, #3152): its statements before byte `from` as Base's
+/// (`run_base`), the rest in `Base.Sys`.
+pub fn run_prelude(fuel: u64, from: usize, top: Expr) -> (Ended, Process)
+    ensures { result ≡ bs.run_prelude fuel from top }
+{
+    let (b, s) = split_sys(from, top);
+    run_split(fuel, b, s)
 }
 
 /// The process every run of a program starts from (`bs.base_process`, #2065, #2748): the small prelude
-/// (`prelude_text::PRELUDE`, Base's methods as rc1's Julia source) run as Base's (`run_base`), with the
+/// (`prelude_text::prelude()`, Base's methods as rc1's Julia source) run as Base's, `Base.Sys`'s from
+/// `SYS_FROM` on in `Base.Sys` (`run_prelude`, #3152), with the
 /// `cli` profile's parse depth and fuel; a new process if it doesn't parse.
 pub fn base_process() -> Process
     ensures { result ≡ bs.base_process }
 {
-    let src: &[u8] = &crate::prelude_text::PRELUDE;
+    let text = crate::prelude_text::prelude();
+    let src: &[u8] = &text;
     if src.len() >= 0x1000000000000000 {
         return start();
     }
@@ -237,7 +393,7 @@ pub fn base_process() -> Process
     }
     match ast::to_expr(src, &nodes) {
         Some(x) => {
-            let (_, p) = run_base(semantics::profile::cli().limits.fuel, x);
+            let (_, p) = run_prelude(semantics::profile::cli().limits.fuel, crate::prelude_text::SYS_FROM, x);
             p
         }
         None => start(),

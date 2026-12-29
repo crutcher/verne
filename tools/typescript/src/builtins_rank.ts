@@ -10,11 +10,13 @@
  * What it reads, all measurements, none checked in:
  * - rc1, through `tools/julia/builtins_audit.jl` (inside a 1 GB cap): the methods each stand-in covers and
  *   the functions their lowered code names;
- * - the Base inventory's last measurement, `build/inventory/base/results.tsv` (`tools/python/inventory.py
+ * - the Base inventory's last measurement, `build/inventory/base/results.tsv` (`tools/typescript/src/inventory.ts
  *   all base`): whether the top-level statement holding each covered method lowers through Verne;
  * - the small prelude's pins (`cli`'s `prelude/base/`): the covered methods it already holds;
  * - `julia_tests.ts rank`'s `build/julia_tests/functions.tsv`: the programs of Julia's tests that call
- *   the function, and the refused ones that reach it.
+ *   the function, and the refused ones that reach it;
+ * - and its `build/julia_tests/standins.tsv` (#3001): the functions Verne lacks that each stand-in's whole
+ *   call chain meets once it, and the other stand-ins, run from Base's source.
  *
  * Each stand-in's columns:
  * - `covers`: the methods (by place) rc1 picks for calls on Verne's values; `prelude`: those the prelude
@@ -25,11 +27,15 @@
  *   environment, #2473). Retiring the stand-in needs each first;
  * - `functions`: the other Base functions those methods name that Verne has no builtin for, which must
  *   come from Base's source too (one level deep: a measure, not the closure);
- * - `calls`, `reach_refused`: julia_tests programs that call it, and refused programs whose calls reach it.
+ * - `calls`, `reach_refused`: julia_tests programs that call it, and refused programs whose calls reach it;
+ * - `chain`: the functions Verne lacks that its whole call chain meets (standins.tsv), nearest first; the
+ *   first is the blocker to lift first. `-` when no program's chain reaches the stand-in, so it isn't known.
  *
- * The rank: first the stand-ins whose methods all lower and need no new primitive (`ready`), then those
- * that need no new primitive (`lowering`), then those that need one (`primitives`); within each, more
- * programs first, then fewer functions to load.
+ * The rank: first the stand-ins whose methods all lower, need no new primitive, and whose whole chain
+ * meets nothing Verne lacks (`ready`; #2734 was called ready on one level, and wasn't, #3001), then those
+ * whose chain does (`chain`), then those whose methods don't all lower (`lowering`), then those that need
+ * a new primitive (`primitives`); within each, more programs first, then fewer functions to load. With no
+ * standins.tsv, or a stand-in it doesn't reach, `ready` is the one-level measure and the table says so.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -42,6 +48,7 @@ import { blocks, sourceFiles } from "./prelude.ts";
 
 export const INVENTORY = "build/inventory/base";
 export const FUNCTIONS = "build/julia_tests/functions.tsv";
+export const STANDINS = "build/julia_tests/standins.tsv";
 export const OUT = "build/builtins_audit/rank.tsv";
 
 /** A method's place (`base/int.jl:88`), and what its lowered code names: `[kind, name]`. */
@@ -120,7 +127,18 @@ export function readFunctions(text: string): Map<string, { direct: number; refus
   return out;
 }
 
-export type Tier = "ready" | "lowering" | "primitives";
+export type Tier = "ready" | "chain" | "lowering" | "primitives";
+
+/** standins.tsv's rows (julia_tests.ts rank, #3001): each stand-in's chain blockers by key, or null when no program reaches it. */
+export function readStandins(text: string): Map<string, string[] | null> {
+  const out = new Map<string, string[] | null>();
+  for (const l of text.split("\n").slice(1)) {
+    const f = l.split("\t");
+    if (f.length < 6) continue;
+    out.set(f[0]!, f[2] === "-" ? null : f[5] === "-" ? [] : f[5]!.split(","));
+  }
+  return out;
+}
 export type Ranked = {
   key: string;
   name: string;
@@ -135,6 +153,8 @@ export type Ranked = {
   functions: string[];
   calls: number | null;
   reachRefused: number | null;
+  /** The chain's blockers, nearest first; null if not measured (no standins.tsv, or no program reaches it). */
+  chain: string[] | null;
   tier: Tier;
 };
 
@@ -145,6 +165,8 @@ export type Inputs = {
   inventory: Map<string, { line: number; lowers: boolean }[]> | null;
   prelude: Map<string, [number, number][]>;
   functions: Map<string, { direct: number; refusedReach: number }> | null;
+  /** standins.tsv's chains by key, or null without one. */
+  standins?: Map<string, string[] | null> | null;
   /** Core names eval's code recognizes outside the table. */
   known: Set<string>;
 };
@@ -196,10 +218,11 @@ export function rank(inp: Inputs): Ranked[] {
       functions: [...fns].sort(),
       calls: inp.functions ? use?.direct ?? 0 : null,
       reachRefused: inp.functions ? use?.refusedReach ?? 0 : null,
-      tier: missing.size > 0 ? "primitives" : refused + unmeasured > 0 ? "lowering" : "ready",
+      chain: inp.standins?.get(a.key) ?? null,
+      tier: missing.size > 0 ? "primitives" : refused + unmeasured > 0 ? "lowering" : (inp.standins?.get(a.key)?.length ?? 0) > 0 ? "chain" : "ready",
     });
   }
-  const order: Record<Tier, number> = { ready: 0, lowering: 1, primitives: 2 };
+  const order: Record<Tier, number> = { ready: 0, chain: 1, lowering: 2, primitives: 3 };
   return out.sort(
     (x, y) =>
       order[x.tier] - order[y.tier] ||
@@ -220,11 +243,11 @@ function lookupFunction(fns: Map<string, { direct: number; refusedReach: number 
 }
 
 export function renderTsv(rows: Ranked[]): string {
-  const head = "rank\tkey\tname\ttier\tcovers\tprelude\tlower\trefused\tunmeasured\tprimitives\tfunctions\tcalls\treach_refused";
+  const head = "rank\tkey\tname\ttier\tcovers\tprelude\tlower\trefused\tunmeasured\tprimitives\tfunctions\tcalls\treach_refused\tchain";
   return [
     head,
     ...rows.map((r, i) =>
-      [i + 1, r.key, [r.name, ...r.aliases].join(" "), r.tier, r.covers, r.prelude, r.lower, r.refused, r.unmeasured, r.primitives.join(",") || "-", r.functions.join(",") || "-", r.calls ?? "-", r.reachRefused ?? "-"].join("\t"),
+      [i + 1, r.key, [r.name, ...r.aliases].join(" "), r.tier, r.covers, r.prelude, r.lower, r.refused, r.unmeasured, r.primitives.join(",") || "-", r.functions.join(",") || "-", r.calls ?? "-", r.reachRefused ?? "-", r.chain === null ? "-" : r.chain.join(",") || "none"].join("\t"),
     ),
     "",
   ].join("\n");
@@ -234,14 +257,15 @@ const code = (s: string) => "`" + s.replaceAll("|", "\\|") + "`";
 
 export function markdown(rows: Ranked[], limit = rows.length): string {
   const lines = [
-    "| # | Stand-in | Tier | Methods (prelude / lower / refused) | Primitives Verne lacks | Base functions it names, not in Verne | Programs calling | Refused programs reaching |",
-    "|---:|---|---|---|---|---|---:|---:|",
+    "| # | Stand-in | Tier | Methods (prelude / lower / refused) | Primitives Verne lacks | Base functions it names, not in Verne | Its whole chain lacks (first) | Programs calling | Refused programs reaching |",
+    "|---:|---|---|---|---|---|---|---:|---:|",
   ];
   rows.slice(0, limit).forEach((r, i) => {
     const prims = r.primitives.length === 0 ? "none" : r.primitives.slice(0, 6).map(code).join(", ") + (r.primitives.length > 6 ? `, +${r.primitives.length - 6}` : "");
     const fns = r.functions.length === 0 ? "none" : `${r.functions.length}: ` + r.functions.slice(0, 4).map((f) => code(f.replace(/^Base\./, ""))).join(", ") + (r.functions.length > 4 ? ", …" : "");
     const um = r.unmeasured > 0 ? ` (+${r.unmeasured} unmeasured)` : "";
-    lines.push(`| ${i + 1} | ${[r.name, ...r.aliases].map(code).join(" ")} | ${r.tier} | ${r.covers} (${r.prelude} / ${r.lower} / ${r.refused})${um} | ${prims} | ${fns} | ${r.calls ?? "?"} | ${r.reachRefused ?? "?"} |`);
+    const chain = r.chain === null ? "not measured" : r.chain.length === 0 ? "none" : `${r.chain.length} (${code(r.chain[0]!.replace(/^Base\./, ""))})`;
+    lines.push(`| ${i + 1} | ${[r.name, ...r.aliases].map(code).join(" ")} | ${r.tier} | ${r.covers} (${r.prelude} / ${r.lower} / ${r.refused})${um} | ${prims} | ${fns} | ${chain} | ${r.calls ?? "?"} | ${r.reachRefused ?? "?"} |`);
   });
   return lines.join("\n");
 }
@@ -269,8 +293,10 @@ function main(args: string[]): number {
   }
   const inv = join(ROOT, INVENTORY, "results.tsv");
   const fns = join(ROOT, FUNCTIONS);
-  if (!existsSync(inv)) console.error(`note: no ${INVENTORY}/results.tsv: run tools/python/inventory.py all base for the lowering columns`);
+  if (!existsSync(inv)) console.error(`note: no ${INVENTORY}/results.tsv: run bun tools/typescript/src/inventory.ts all base for the lowering columns`);
   if (!existsSync(fns)) console.error(`note: no ${FUNCTIONS}: run julia_tests.ts run, then rank, for the program columns`);
+  const sts = join(ROOT, STANDINS);
+  if (!existsSync(sts)) console.error(`note: no ${STANDINS}: \`ready\` is measured one level deep; julia_tests.ts rank writes the whole chains (#3001)`);
   const rows = rank({
     table: parseTable(readFileSync(join(ROOT, TABLE), "utf8")),
     audit: parseAudit(readFileSync(join(ROOT, AUDIT), "utf8")),
@@ -278,6 +304,7 @@ function main(args: string[]): number {
     inventory: existsSync(inv) ? readInventory(readFileSync(inv, "utf8")) : null,
     prelude: preludeRanges(),
     functions: existsSync(fns) ? readFunctions(readFileSync(fns, "utf8")) : null,
+    standins: existsSync(sts) ? readStandins(readFileSync(sts, "utf8")) : null,
     known: knownNames(),
   });
   mkdirSync(join(ROOT, "build/builtins_audit"), { recursive: true });

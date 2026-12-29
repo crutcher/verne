@@ -1,11 +1,11 @@
 //! Modules as values (#2352): a module's globals read by name, and the builtins that reflect on a module,
-//! `getproperty`, `getglobal`, `isdefined`, `isdefinedglobal`, `isconst`, `parentmodule`, `nameof` and
+//! `getglobal`, `isdefined`, `isdefinedglobal`, `isconst`, `parentmodule`, `nameof` and
 //! `fullname`, on Main's bindings and on the modules the program made (#2353; `specs/Modules.antt`).
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use core::marker::Model;
 use crate::builtins;
-use crate::base_names::{is_base_export, is_core_export};
+use crate::base_names::{is_base_export, is_core_export, is_type_export};
 use crate::eval::{base_name, named_module};
 use crate::eval_ir::core_name;
 use crate::ops;
@@ -16,7 +16,7 @@ use lexer::scan::same;
 
 ghost { use Rattle.eval.specs.Modules as md };
 ghost { from std.List use map };
-ghost { from Rattle.base.specs use symbol };
+ghost { from Rattle.base.specs use symbol, of_list };
 
 /// A global of Base's, Base's own bindings being `bg` (`md.base_read`, #2065): the static table's
 /// name, else Base's own binding's value.
@@ -33,6 +33,13 @@ pub fn base_read(bg: &[Global], n: &[u8]) -> Outcome
             None => Outcome::Thrown(e),
         },
     }
+}
+
+/// Whether `n` names a builtin of Core's that Core doesn't export (`md.hidden_core`, #2975).
+pub fn hidden_core(n: &[u8]) -> bool
+    ensures { result ≡ md.hidden_core n.now }
+{
+    ops::is_get_binding_type(builtins::op_of(n)) | ops::is_sizeof(builtins::op_of(n)) | bring_op(builtins::op_of(n))
 }
 
 /// A global of Base's as a module that uses Base sees it (`md.base_seen`, #2065): Base's own binding only
@@ -67,6 +74,30 @@ fn held_there(o: Outcome) -> Outcome
     }
 }
 
+/// Core's submodule named `n`, as a value (`md.core_sub_from 0`, #3183: `Core.IR`, `Core.Intrinsics`).
+fn core_sub(n: &[u8], us: &[UserModule]) -> Option<Value>
+    ensures { result ≡ md.core_sub_from 0 n.now us.now }
+{
+    let mut i: usize = 0;
+    for m in us {
+        if (m.parent == 2) & same(&m.name, n) & (i < 4294967293) {
+            return Some(Value::Module((i + 3) as u32, Box::new(copy(&m.shown))));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Core's global `n` (`md.core_read`): a submodule Verne makes (`Core.IR`, `Core.Intrinsics`, #3183), else `core_get`'s.
+fn core_read(n: &[u8], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.core_read n.now us.now }
+{
+    match core_sub(n, us) {
+        Some(v) => Outcome::Ok(v),
+        None => core_get(n),
+    }
+}
+
 /// The value of an import of `m` from module `j` (`md.import_read`): Base's, Core's, or a user module's own
 /// binding's.
 pub fn import_read(j: u32, m: &[u8], us: &[UserModule], bg: &[Global]) -> Outcome
@@ -76,7 +107,7 @@ pub fn import_read(j: u32, m: &[u8], us: &[UserModule], bg: &[Global]) -> Outcom
         return held_there(base_read(bg, m));
     }
     if j == 2 {
-        return held_there(core_get(m));
+        return held_there(core_read(m, us));
     }
     if j >= 3 {
         let i = (j - 3) as usize;
@@ -86,18 +117,27 @@ pub fn import_read(j: u32, m: &[u8], us: &[UserModule], bg: &[Global]) -> Outcom
                     Some(v) => Outcome::Ok(v),
                     None => Outcome::Thrown(Exception::Refused(4113)),
                 },
-                None => Outcome::Thrown(Exception::Refused(4113)),
+                None => {
+                    if is_sys(&us[i]) { Outcome::Thrown(Exception::Refused(4119)) } else { Outcome::Thrown(Exception::Refused(4113)) }
+                }
             };
         }
     }
     Outcome::Thrown(Exception::Refused(4109))
 }
 
-/// A global of Main, its bindings being `gs` and Base's own `bg` (`md.main_read`).
+/// A global of Main, its bindings being `gs` and Base's own `bg` (`md.main_read`): its newest binding's.
 pub fn main_read(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
     ensures { result ≡ md.main_read n.now gs.now bg.now }
 {
-    match find(gs, n) {
+    main_found(n, find(gs, n), bg)
+}
+
+/// A global of Main whose binding is `f`, as found, and Base's own `bg` (`md.main_found`).
+pub fn main_found(n: &[u8], f: Option<BindingKind>, bg: &[Global]) -> Outcome
+    ensures { result ≡ md.main_found n.now f bg.now }
+{
+    match f {
         // An explicit import's value is its module's binding's (#2354), here with no user modules.
         Some(BindingKind::Imported(j, m, _)) => import_read(j, &m, &[], bg),
         // A declared global with no value, typed (#2351) or not (#2525): Julia's "This global was declared
@@ -226,6 +266,32 @@ pub fn sees_too(bare: bool, n: &[u8]) -> bool
     if bare { is_core_export(n) } else { is_base_export(n) }
 }
 
+/// Whether binding `k` of `n` is a constant that is Base's own value of `n` (`md.const_is_base`).
+fn const_is_base(k: BindingKind, n: &[u8], bg: &[Global]) -> bool
+    ensures { result ≡ md.const_is_base k n.now bg.now }
+{
+    match k {
+        BindingKind::Constant(v) => match base_read(bg, n) {
+            Outcome::Ok(w) => base::values::same(&v, &w),
+            Outcome::Thrown(_) => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the user module at place `j` binds `n` as a constant that is Base's own value of `n`
+/// (`md.offers_base`): rc1's `eq_bindings` then sees one binding (#2845).
+fn offers_base(n: &[u8], us: &[UserModule], j: usize, bg: &[Global]) -> bool
+    ensures { result ≡ md.offers_base n.now us.now j bg.now }
+{
+    if j < us.len() {
+        if let Some(k) = find(&us[j].globals, n) {
+            return const_is_base(k, n, bg);
+        }
+    }
+    false
+}
+
 /// A name two modules give different bindings for, read in a module printed as `s` (`md.ambiguous`).
 fn ambiguous(bare: bool, n: &[u8], s: &[u8], bg: &[Global]) -> Outcome
     ensures { result ≡ md.ambiguous bare n.now s.now bg.now }
@@ -251,7 +317,7 @@ fn used_read(n: &[u8], c: u32, us: &[UserModule], bg: &[Global], bare: bool, s: 
     if count == 0 {
         return fb;
     }
-    if count == 1 && !sees_too(bare, n) {
+    if count == 1 && (!sees_too(bare, n) || (!bare && offers_base(n, us, j, bg))) {
         offered(n, us, j, s)
     } else {
         ambiguous(bare, n, s, bg)
@@ -263,10 +329,17 @@ fn used_read(n: &[u8], c: u32, us: &[UserModule], bg: &[Global], bare: bool, s: 
 pub fn seen_read(n: &[u8], c: u32, gs: &[Global], us: &[UserModule], bg: &[Global], s: &[u8]) -> Outcome
     ensures { result ≡ md.seen_read n.now c gs.now us.now bg.now s.now }
 {
-    match find(gs, n) {
+    seen_found(n, find(gs, n), c, us, bg, s)
+}
+
+/// As `seen_read`, its own binding being `f`, as found (`md.seen_found`).
+pub fn seen_found(n: &[u8], f: Option<BindingKind>, c: u32, us: &[UserModule], bg: &[Global], s: &[u8]) -> Outcome
+    ensures { result ≡ md.seen_found n.now f c us.now bg.now s.now }
+{
+    match f {
         Some(BindingKind::Imported(j, m, _)) => import_read(j, &m, us, bg),
-        Some(_) => main_read(n, gs, bg),
-        None => used_read(n, c, us, bg, false, s, main_read(n, gs, bg)),
+        Some(k) => main_found(n, Some(k), bg),
+        None => used_read(n, c, us, bg, false, s, main_found(n, None, bg)),
     }
 }
 
@@ -279,6 +352,93 @@ fn bare_seen_read(n: &[u8], c: u32, gs: &[Global], us: &[UserModule], s: &[u8]) 
         Some(_) => bare_read(n, gs),
         None => used_read(n, c, us, &[], true, s, bare_read(n, gs)),
     }
+}
+
+/// Whether a read gave a type (`md.reads_type`).
+fn reads_type(o: &Outcome) -> bool
+    ensures { result ≡ md.reads_type o.now }
+{
+    match o {
+        Outcome::Ok(Value::Type(_, _)) => true,
+        _ => false,
+    }
+}
+
+/// Whether binding `k` is a constant that holds a type, its own or an import's (`md.types_kind`).
+fn types_kind(k: &BindingKind, us: &[UserModule], bg: &[Global]) -> bool
+    ensures { result ≡ md.types_kind k.now us.now bg.now }
+{
+    match k {
+        BindingKind::Constant(Value::Type(_, _)) => true,
+        BindingKind::Imported(j, m, _) => reads_type(&import_read(*j, m, us, bg)),
+        _ => false,
+    }
+}
+
+/// Whether user module `m` binds `n` so (`md.types_name`).
+fn types_name(n: &[u8], us: &[UserModule], bg: &[Global], m: &UserModule) -> bool
+    ensures { result ≡ md.types_name n.now us.now bg.now m.now }
+{
+    match find(&m.globals, n) {
+        Some(k) => types_kind(&k, us, bg),
+        None => false,
+    }
+}
+
+/// Whether any of the modules `ms` does (`md.types_any`).
+fn types_any(n: &[u8], us: &[UserModule], bg: &[Global], ms: &[UserModule]) -> bool
+    ensures { result ≡ md.types_any n.now us.now bg.now ms.now }
+{
+    for m in ms {
+        if types_name(n, us, bg, m) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether user module `m` offers module `c` a binding of `n` that isn't its own (`md.passes_on`).
+fn passes_on(n: &[u8], c: u32, m: &UserModule) -> bool
+    ensures { result ≡ md.passes_on n.now c m.now }
+{
+    if offer(n, c, m) == 0 {
+        return false;
+    }
+    match find(&m.globals, n) {
+        Some(BindingKind::Imported(_, _, _)) => true,
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// Whether any of the modules `ms` does (`md.passes_any`).
+fn passes_any(n: &[u8], c: u32, ms: &[UserModule]) -> bool
+    ensures { result ≡ md.passes_any n.now c ms.now }
+{
+    for m in ms {
+        if passes_on(n, c, m) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `n`, which module `c` binds nothing for, is a type there, as 1.14 resolves it (`md.sees_type`,
+/// #2910).
+pub fn sees_type(n: &[u8], c: u32, bare: bool, us: &[UserModule], bg: &[Global]) -> bool
+    ensures { result ≡ md.sees_type n.now c bare us.now bg.now }
+{
+    if passes_any(n, c, us) {
+        return is_type_export(n) || types_any(n, us, bg, us);
+    }
+    let (j, count, _) = offers(n, c, us);
+    if count == 0 {
+        return is_type_export(n) && (!bare || is_core_export(n));
+    }
+    if count == 1 && !sees_too(bare, n) && j < us.len() {
+        return types_name(n, us, bg, &us[j]);
+    }
+    false
 }
 
 /// Whether module `c` binds nothing for `n` that a module it uses offers or exports (`md.via_using`).
@@ -294,10 +454,104 @@ fn via_using(n: &[u8], c: u32, gs: &[Global], us: &[UserModule]) -> bool
     }
 }
 
-/// User module `k`'s global `n`, read as Main's are (`md.user_read`, #2353, #2354).
+// ---- Base's submodules (#2845)
+
+/// Whether a module is one of Base's submodules (`md.is_sys`): its full name starts at Base.
+fn is_sys(m: &UserModule) -> bool
+    ensures { result ≡ md.is_sys m.now }
+{
+    if m.full.len() == 0 {
+        false
+    } else {
+        same(&m.full[0], b"Base") | same(&m.full[0], b"Core")
+    }
+}
+
+/// Whether a module of `us` is one the program made, not one of Base's submodules (`md.any_made`).
+pub fn any_made(us: &[UserModule]) -> bool
+    ensures { result ≡ md.any_made us.now }
+{
+    for m in us {
+        if !is_sys(m) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `m` is one of Base's submodules and binds nothing for `n` (`md.sys_lacks`): a name Verne holds no
+/// value for. A name Core exports is Core's, as in every one of rc1's (`Symbol`, which `Base.Sys`'s source
+/// reads, #3152); and so is one of Base's that every such module made by `module` shares with Base (`*`).
+fn sys_lacks(m: &UserModule, n: &[u8]) -> bool
+    ensures { result ≡ md.sys_lacks m.now n.now }
+{
+    if is_sys(m) {
+        match find(&m.globals, n) {
+            Some(_) => false,
+            None => !(crate::base_names::is_core_export(n) || (!m.bare && crate::base_names::is_sub_shared(n))),
+        }
+    } else {
+        false
+    }
+}
+
+/// The index of the first of Base's submodules among the modules `us` (`md.sys_from`): `sys_modules` makes
+/// `sys_names`' modules one after another, in its order, so its module `t` is module `3 + i + t - 1`. Past
+/// the end if there is none.
+fn sys_from(us: &[UserModule]) -> usize
+    ensures { result ≡ md.sys_from us.now 0 }
+{
+    let mut i = 0;
+    while i < us.len() {
+        if is_sys(&us[i]) {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Whether `e`, a module's tag then a name, is one of `sys_names`' held names (`md.sys_held`): a name rc1's
+/// module binds, its own or imported.
+fn sys_held(e: &[u8]) -> bool
+    ensures { result ≡ md.sys_held e.now }
+{
+    crate::base_names::in_flat(e, &crate::sys_names::HELD1_LENS, &crate::sys_names::HELD1_BYTES)
+        | crate::base_names::in_flat(e, &crate::sys_names::HELD2_LENS, &crate::sys_names::HELD2_BYTES)
+        | crate::base_names::in_flat(e, &crate::sys_names::HELD3_LENS, &crate::sys_names::HELD3_BYTES)
+}
+
+/// Whether rc1's module `j`, one of Base's submodules, binds `m` (`md.sys_holds`, #3152): one of
+/// `sys_names`' held names, by the module's tag.
+fn sys_holds(j: u32, m: &[u8], us: &[UserModule]) -> bool
+    ensures { result ≡ md.sys_holds j m.now us.now }
+{
+    let s = sys_from(us);
+    if s >= 4294967000 {
+        return false;
+    }
+    let f = (s as u64) + 3;
+    let k = j as u64;
+    if k < f {
+        return false;
+    }
+    if k - f >= 255 {
+        return false;
+    }
+    let mut e: Vec<u8> = Vec::new();
+    e.push((k - f + 1) as u8);
+    e.extend_from_slice(m);
+    sys_held(&e)
+}
+
+/// User module `k`'s global `n`, read as Main's are (`md.user_read`, #2353, #2354); refused where one of
+/// Base's submodules lacks it (#2845).
 fn user_read(k: u32, m: &UserModule, n: &[u8], us: &[UserModule], bg: &[Global]) -> Outcome
     ensures { result ≡ md.user_read k m.now n.now us.now bg.now }
 {
+    if sys_lacks(m, n) {
+        return Outcome::Thrown(Exception::Refused(4119));
+    }
     if m.bare {
         in_module(&m.shown, bare_seen_read(n, k, &m.globals, us, &m.shown))
     } else {
@@ -367,7 +621,7 @@ pub fn module_get(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Glob
     } else if k == 1 {
         known(base_read(bg, n))
     } else if k == 2 {
-        core_get(n)
+        core_read(n, us)
     } else {
         let j = (k - 3) as usize;
         if j < us.len() {
@@ -440,6 +694,9 @@ fn module_defined(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Glob
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < us.len() {
+            if sys_lacks(&us[j], n) {
+                return Outcome::Thrown(Exception::Refused(4119));
+            }
             if via_using(n, k, &us[j].globals, us) {
                 return Outcome::Thrown(Exception::Refused(4107));
             }
@@ -489,6 +746,9 @@ fn module_const(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < us.len() {
+            if sys_lacks(&us[j], n) {
+                return Outcome::Thrown(Exception::Refused(4119));
+            }
             if via_using(n, k, &us[j].globals, us) {
                 return Outcome::Thrown(Exception::Refused(4107));
             }
@@ -506,18 +766,29 @@ fn module_op(k: u64) -> bool
     ensures { result ≡ md.module_op k }
 {
     ops::is_getglobal(k) | ops::is_isdefined(k) | ops::is_isdefinedglobal(k) | ops::is_isconst(k)
-        | ops::is_parentmodule(k) | ops::is_nameof(k) | ops::is_fullname(k) | ops::is_setglobal(k)
+        | ops::is_parentmodule(k) | ops::is_nameof(k) | ops::is_fullname(k) | ops::is_setglobal(k) | ops::is_get_binding_type(k)
+        | bring_op(k)
 }
 
-/// Whether the arguments start with a module (`md.module_first`).
-fn module_first(vs: &[Value]) -> bool
-    ensures { result ≡ md.module_first vs.now }
+/// Whether `k` is `Core._eval_using` or `Core._eval_import` (`md.bring_op`, #3255): what lowering calls for a
+/// `using` or `import` inside a top-level statement, refused (R4121) until eval runs them.
+fn bring_op(k: u64) -> bool
+    ensures { result ≡ md.bring_op k }
+{
+    ops::is_eval_using(k) | ops::is_eval_import(k)
+}
+
+/// Whether the arguments start with an instance (`md.instance_first`, #1851).
+fn instance_first(vs: &[Value]) -> bool
+    ensures { result ≡ md.instance_first vs.now }
 {
     if vs.len() == 0 {
         return false;
     }
     match &vs[0] {
-        Value::Module(_, _) => true,
+        Value::Instance(_, _, _) => true,
+        // A mutable struct's instance too (#3214).
+        Value::Ref(_, _, _) => true,
         _ => false,
     }
 }
@@ -526,7 +797,7 @@ fn module_first(vs: &[Value]) -> bool
 pub fn is_module_call(k: u64, vs: &[Value]) -> bool
     ensures { result ≡ md.is_module_call k vs.now }
 {
-    module_op(k) | ((ops::is_getproperty(k) | ops::is_setproperty(k)) & module_first(vs))
+    module_op(k) & !(ops::is_isdefined(k) & instance_first(vs))
 }
 
 /// `TypeError: in NM, expected E, got a value of type T`.
@@ -534,19 +805,6 @@ fn type_error_in(nm: &[u8], e: &[u8], v: &Value) -> Outcome
     ensures { result ≡ md.type_error_out nm.now e.now v.now }
 {
     Outcome::Thrown(Exception::TypeErrorIn(Box::new(nm.to_vec()), Box::new(Vec::new()), Box::new(e.to_vec()), Box::new(v.clone())))
-}
-
-/// `getproperty(M, :x)` (`md.getproperty_m`).
-fn getproperty_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.getproperty_m vs.now gs.now us.now bg.now }
-{
-    if vs.len() != 2 {
-        return Outcome::Thrown(Exception::Refused(4015));
-    }
-    match (&vs[0], &vs[1]) {
-        (Value::Module(k, _), Value::Symbol(x)) => module_get(*k, x, gs, us, bg),
-        _ => Outcome::Thrown(Exception::Refused(4016)),
-    }
 }
 
 /// `getglobal(M, :x)` (`md.getglobal_m`).
@@ -651,12 +909,19 @@ fn about_m(which: u8, k: u32, n: &[u8]) -> Outcome
     }
 }
 
-/// A user module's parent as a value (`md.parent_value`, #2353).
+/// A user module's parent as a value (`md.parent_value`, #2353): Main, Base (#2845), Core (`Core.IR`, #3183)
+/// or a user module.
 fn parent_value(k: u32, us: &[UserModule]) -> Outcome
     ensures { result ≡ md.parent_value k us.now }
 {
     if k == 0 {
         return Outcome::Ok(base::values::main_module());
+    }
+    if k == 1 {
+        return Outcome::Ok(base::values::base_module());
+    }
+    if k == 2 {
+        return Outcome::Ok(base::values::core_module());
     }
     if k >= 3 {
         let j = (k - 3) as usize;
@@ -834,6 +1099,9 @@ fn module_blocks(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Option<E
     if k >= 3 {
         let j = (k - 3) as usize;
         if j < us.len() {
+            if is_sys(&us[j]) {
+                return Some(Exception::Refused(4120));
+            }
             if via_using(n, k, &us[j].globals, us) {
                 return Some(Exception::Refused(4107));
             }
@@ -858,7 +1126,7 @@ pub fn user_store_blocks(k: u32, n: &[u8], us: &[UserModule]) -> Option<Exceptio
                 Some(BindingKind::Declared) => None,
                 Some(BindingKind::Constant(_)) => Some(const_assign(nm, n)),
                 Some(BindingKind::Imported(o, m, _)) => Some(imported_blocks(nm, o, &m)),
-                Some(BindingKind::Typed(_, _)) => Some(Exception::Refused(4009)),
+                Some(BindingKind::Typed(h, _)) => if h == crate::process::ANY_HANDLE { None } else { Some(Exception::Refused(4009)) },
                 None => None,
             };
         }
@@ -876,6 +1144,16 @@ fn set_out(k: u32, n: &[u8], v: &Value, gs: &[Global], us: &[UserModule]) -> Out
     }
 }
 
+/// Whether a memory order is `:monotonic` (`md.monotonic`, #2975).
+fn monotonic(v: &Value) -> bool
+    ensures { result ≡ md.monotonic v.now }
+{
+    match v {
+        Value::Symbol(o) => same(o, b"monotonic"),
+        _ => false,
+    }
+}
+
 /// `setglobal!(M, :x, v)` (`md.setglobal_m`).
 fn setglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
     ensures { result ≡ md.setglobal_m vs.now gs.now us.now }
@@ -887,7 +1165,9 @@ fn setglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
         return builtins::arity_thrown(b"setglobal!", false, 4);
     }
     if vs.len() == 4 {
-        return Outcome::Thrown(Exception::Refused(4026));
+        if !monotonic(&vs[3]) {
+            return Outcome::Thrown(Exception::Refused(4026));
+        }
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
@@ -898,17 +1178,79 @@ fn setglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
     }
 }
 
-/// `setproperty!(M, :x, v)` (`md.setproperty_m`).
-fn setproperty_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
-    ensures { result ≡ md.setproperty_m vs.now gs.now us.now }
+/// `Any`, as a value (`pm.base_type`), else the refusal `c` (`md.any_or`).
+fn any_or(c: u32) -> Outcome
+    ensures { result ≡ md.any_or c }
 {
-    if vs.len() != 3 {
-        return Outcome::Thrown(Exception::Refused(4027));
+    match crate::params::base_type(b"Any") {
+        Some(a) => Outcome::Ok(a),
+        None => Outcome::Thrown(Exception::Refused(c)),
     }
-    match (&vs[0], &vs[1]) {
-        (Value::Module(k, _), Value::Symbol(x)) => set_out(*k, x, &vs[2], gs, us),
-        _ => Outcome::Thrown(Exception::Refused(4016)),
+}
+
+/// Module `k`'s global `n`'s declared type (`md.binding_type_at`, #2975): `Any` for one with none; a typed
+/// global of Main's is `run_builtin_at`'s, and Base's and Core's are refused.
+fn binding_type_at(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.binding_type_at k n.now gs.now us.now }
+{
+    if k == 0 {
+        return match crate::process::type_held(&find(gs, n)) {
+            Some(_) => Outcome::Thrown(Exception::Refused(4031)),
+            None => any_or(4031),
+        };
     }
+    if k >= 3 {
+        if let Some(m) = us.get((k - 3) as usize) {
+            if is_sys(m) {
+                return Outcome::Thrown(Exception::Refused(4120));
+            }
+            return any_or(4031);
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4030))
+}
+
+/// `Core.get_binding_type(M, :x)` (`md.get_binding_type_m`, #2975).
+fn get_binding_type_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.get_binding_type_m vs.now gs.now us.now }
+{
+    if vs.len() < 2 {
+        return builtins::arity_thrown(b"get_binding_type", true, 2);
+    }
+    if vs.len() > 2 {
+        return builtins::arity_thrown(b"get_binding_type", false, 2);
+    }
+    match &vs[0] {
+        Value::Module(k, _) => match &vs[1] {
+            Value::Symbol(x) => binding_type_at(*k, x, gs, us),
+            w => type_error_in(b"get_binding_type", b"Symbol", w),
+        },
+        v => type_error_in(b"get_binding_type", b"Module", v),
+    }
+}
+
+/// The module, name and value a call assigns, if any (`md.set_args`): an order only if it is `:monotonic`.
+fn set_args(vs: &[Value]) -> Option<(u32, Vec<u8>, Value)>
+    ensures { result ≡ md.set_args vs.now }
+{
+    if (vs.len() == 3) | ((vs.len() == 4) && monotonic(&vs[3])) {
+        if let (Value::Module(m, _), Value::Symbol(n)) = (&vs[0], &vs[1]) {
+            return Some((*m, n.as_ref().clone(), vs[2].clone()));
+        }
+    }
+    None
+}
+
+/// The module and name `Core.get_binding_type` reads (`md.binding_args`).
+fn binding_args(vs: &[Value]) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ md.binding_args vs.now }
+{
+    if vs.len() == 2 {
+        if let (Value::Module(m, _), Value::Symbol(n)) = (&vs[0], &vs[1]) {
+            return Some((*m, n.as_ref().clone()));
+        }
+    }
+    None
 }
 
 /// The global a call of operation `k` on `vs` assigns: its module's index, its name and the value
@@ -916,44 +1258,52 @@ fn setproperty_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
 pub fn module_store(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule]) -> Option<(u32, Vec<u8>, Value)>
     ensures { result ≡ md.module_store k vs.now gs.now us.now }
 {
-    if !(ops::is_setglobal(k) | ops::is_setproperty(k)) {
+    if !ops::is_setglobal(k) {
         return None;
     }
-    if vs.len() != 3 {
-        return None;
-    }
-    match (&vs[0], &vs[1]) {
-        (Value::Module(m, _), Value::Symbol(n)) => match module_blocks(*m, n, gs, us) {
+    match set_args(vs) {
+        Some((m, n, v)) => match module_blocks(m, &n, gs, us) {
             Some(_) => None,
-            None => Some((*m, n.as_ref().clone(), vs[2].clone())),
+            None => Some((m, n, v)),
         },
-        _ => None,
+        None => None,
     }
 }
 
-/// The typed global of Main a call of operation `k` on `vs` assigns (`md.typed_target`, #2352): whether it
-/// converts, the name, its type's handle and the value.
+/// The typed global of Main a call of operation `k` on `vs` reads or assigns (`md.typed_target`, #2352,
+/// #2975): whether it reads (`Core.get_binding_type`), the name, its type's handle and the value.
 pub fn typed_target(k: u64, vs: &[Value], gs: &[Global]) -> Option<(bool, Vec<u8>, u32, Value)>
     ensures { result ≡ md.typed_target k vs.now gs.now }
 {
-    if !(ops::is_setglobal(k) | ops::is_setproperty(k)) {
-        return None;
-    }
-    if vs.len() != 3 {
-        return None;
-    }
-    match (&vs[0], &vs[1]) {
-        (Value::Module(m, _), Value::Symbol(n)) => {
-            if *m != 0 {
-                return None;
+    if ops::is_setglobal(k) {
+        return match set_args(vs) {
+            Some((m, n, v)) => {
+                if m != 0 {
+                    return None;
+                }
+                match crate::process::type_held(&find(gs, &n)) {
+                    Some(h) => Some((false, n, h, v)),
+                    None => None,
+                }
             }
-            match crate::process::type_held(&find(gs, n)) {
-                Some(h) => Some((ops::is_setproperty(k), n.as_ref().clone(), h, vs[2].clone())),
-                None => None,
-            }
-        }
-        _ => None,
+            None => None,
+        };
     }
+    if ops::is_get_binding_type(k) {
+        return match binding_args(vs) {
+            Some((m, n)) => {
+                if m != 0 {
+                    return None;
+                }
+                match crate::process::type_held(&find(gs, &n)) {
+                    Some(h) => Some((true, n, h, Value::Nothing)),
+                    None => None,
+                }
+            }
+            None => None,
+        };
+    }
+    None
 }
 
 /// A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs`, the user modules `us`
@@ -961,9 +1311,7 @@ pub fn typed_target(k: u64, vs: &[Value], gs: &[Global]) -> Option<(bool, Vec<u8
 pub fn module_call(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
     ensures { result ≡ md.module_call k vs.now gs.now us.now bg.now }
 {
-    if ops::is_getproperty(k) {
-        getproperty_m(vs, gs, us, bg)
-    } else if ops::is_getglobal(k) {
+    if ops::is_getglobal(k) {
         getglobal_m(vs, gs, us, bg)
     } else if ops::is_isdefined(k) {
         isdefined_m(vs, gs, us, bg)
@@ -979,8 +1327,10 @@ pub fn module_call(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &
         about(2, vs, us)
     } else if ops::is_setglobal(k) {
         setglobal_m(vs, gs, us)
-    } else if ops::is_setproperty(k) {
-        setproperty_m(vs, gs, us)
+    } else if ops::is_get_binding_type(k) {
+        get_binding_type_m(vs, gs, us)
+    } else if bring_op(k) {
+        Outcome::Thrown(Exception::Refused(4121))
     } else {
         Outcome::Thrown(Exception::Refused(4029))
     }
@@ -1105,16 +1455,6 @@ fn use_module(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
     None
 }
 
-/// Whether a binding's value is module `k` (`md.module_is`).
-fn module_is(k: u32, v: &Option<Value>) -> bool
-    ensures { result ≡ md.module_is k v.now }
-{
-    match v {
-        Some(Value::Module(j, _)) => *j == k,
-        _ => false,
-    }
-}
-
 /// `using` binds the module's own name, the path's last, in the current module (`md.bind_used`): a user
 /// module's, where the name is unbound; another binding of it is refused.
 fn bind_used(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
@@ -1131,8 +1471,8 @@ fn bind_used(k: u32, ns: &[Vec<u8>], p: &mut Process) -> Option<Exception>
             crate::process::cur_define_const(p, n, Value::Module(k, Box::new(s)));
             None
         }
-        Some(b) => {
-            if module_is(k, &held(b)) { None } else { Some(Exception::Refused(4108)) }
+        Some(_) => {
+            if sees_module(k, n, p) { None } else { Some(Exception::Refused(4108)) }
         }
     }
 }
@@ -1193,7 +1533,15 @@ fn import_source(j: u32, m: &[u8], us: &[UserModule]) -> Result<(u32, Vec<u8>), 
                     Some(t) => Ok(t),
                     None => Ok((j, copy(m))),
                 },
-                None => Err(Exception::Refused(4110)),
+                None => {
+                    if !is_sys(&us[i]) {
+                        Err(Exception::Refused(4110))
+                    } else if sys_holds(j, m, us) {
+                        Ok((j, copy(m)))
+                    } else {
+                        Err(Exception::Refused(4119))
+                    }
+                }
             };
         }
     }
@@ -1246,7 +1594,19 @@ fn sees_module(k: u32, a: &[u8], p: &Process) -> bool
     }
 }
 
-/// `import A as a` of a top module `A` (`md.import_root`).
+/// Top module `k`, named `n`, as a value (`md.top_module_value`, #3208): Core's, Base's and Main's own,
+/// else a package's root module.
+fn top_module_value(k: u32, n: &[u8], p: &Process) -> Option<Value>
+    ensures { result ≡ md.top_module_value k n.now p.now }
+{
+    if k < 3 {
+        return named_module(n);
+    }
+    let s = crate::process::module_shown(p, k);
+    Some(Value::Module(k, Box::new(s)))
+}
+
+/// `import A as a` of a top module `A` (`md.import_root`), a loaded package's too (#3208).
 fn import_root(n: &[u8], a: &[u8], p: &mut Process) -> Option<Exception>
     ensures { result ≡ (md.import_root n.now a.now p.old).0 }
     ensures process { p.new ≡ (md.import_root n.now a.now p.old).1 }
@@ -1255,7 +1615,7 @@ fn import_root(n: &[u8], a: &[u8], p: &mut Process) -> Option<Exception>
         Ok(k) => k,
         Err(e) => return Some(e),
     };
-    let Some(v) = named_module(n) else {
+    let Some(v) = top_module_value(k, n, p) else {
         return Some(Exception::Refused(4101))
     };
     if sees_module(k, a, p) {
@@ -1388,18 +1748,78 @@ pub fn extend_error(k: &BindingKind, cur: &[u8], us: &[UserModule], bg: &[Global
 fn include_into(p: &Process) -> Option<Value>
     ensures { result ≡ md.include_into p.now }
 {
-    match find(&p.base_globals, b"IncludeInto") {
+    match find(store::base_globals_of(p), b"IncludeInto") {
         Some(k) => match held(k) {
             Some(t) => {
                 let c = p.current;
                 let mut vs: Vec<Value> = Vec::new();
                 vs.push(t);
                 vs.push(Value::Module(c, Box::new(module_shown(p, c))));
-                new_of(&p.defs.store, &p.defs.decls, &vs)
+                new_of(&store::defs_of(p).store, &store::defs_of(p).decls, &vs)
             }
             None => None,
         },
         None => None,
+    }
+}
+
+/// A field's module (`md.field_module`): its index, when it is a module.
+fn field_module(x: &Value) -> Option<u32>
+    ensures { result ≡ md.field_module x.now }
+{
+    match x {
+        Value::Module(k, _) => Some(*k),
+        _ => None,
+    }
+}
+
+/// The module a struct's fields hold (`md.into_module`): one field, a module.
+fn into_module(xs: &[Value]) -> Option<u32>
+    ensures { result ≡ md.into_module (of_list xs.now) }
+{
+    if xs.len() == 1 {
+        field_module(&xs[0])
+    } else {
+        None
+    }
+}
+
+/// Whether module `k` is a `baremodule` the program made, or one of Base's submodules, of which Verne
+/// doesn't record which bind `include` (`md.user_bare`, #3220).
+fn user_bare(k: u32, us: &[UserModule]) -> bool
+    ensures { result ≡ md.user_bare k us.now }
+{
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            return us[j].bare | is_sys(&us[j]);
+        }
+    }
+    false
+}
+
+/// Whether a struct's fields are one `baremodule` (`md.bare_fields`).
+fn bare_fields(p: &Process, t: &Value) -> bool
+    ensures { result ≡ md.bare_fields p.now t.now }
+{
+    match t {
+        Value::Tuple(xs) => match into_module(xs) {
+            Some(k) => user_bare(k, store::modules_of(p)),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `v` is `Base.IncludeInto(m)` of a `baremodule`, or of one of Base's submodules (`md.bare_into`): rc1
+/// shows the first as a struct (and `Base.Iterators`'s), where `print` writes a module's own `include` as
+/// `m.include`, so its `new` is refused (#2355, #3220).
+pub fn bare_into(p: &Process, v: &Value) -> bool
+    ensures { result ≡ md.bare_into p.now v.now }
+{
+    match v {
+        Value::Instance(_, n, t) => same(n, b"Base.IncludeInto") & bare_fields(p, t),
+        _ => false,
     }
 }
 
@@ -1428,4 +1848,146 @@ pub fn enter_standard(p: &mut Process, n: &[u8], bare: bool) -> Option<Exception
         }
         Some(x) => Some(x),
     }
+}
+
+// ---- Base's submodules made (#2845)
+
+/// The entries whose lengths are `lens`, run together in `bytes`, in order (`md.split_flat`): a length past
+/// the bytes ends them.
+pub fn split_flat(lens: &[u8], bytes: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ md.split_flat lens.now bytes.now }
+{
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut off: usize = 0;
+    for &k in lens {
+        if (k as usize) > bytes.len() - off {
+            return out;
+        }
+        let end = off + (k as usize);
+        out.push(bytes[off..end].to_vec());
+        off = end;
+    }
+    out
+}
+
+/// The module a table's tag names, its first module being `first` (`md.tag_module`): Base for 0, else the
+/// table's module `t`, from 1.
+fn tag_module(first: u32, t: u8) -> u32
+    ensures { result ≡ md.tag_module first t }
+{
+    if t == 0 {
+        return 1;
+    }
+    let k = (first as u64) + (t as u64) - 1;
+    if k < 4294967296 { k as u32 } else { 1 }
+}
+
+/// The table's module named `n` made under the module tag `t` names (`md.make_sys`).
+fn make_sys(first: u32, t: u8, n: &[u8], p: &mut Process)
+    ensures process { p.new ≡ md.make_sys first t n.now p.old }
+{
+    if t == 255 {
+        let _ = crate::process::new_module(p, n, 2, false);
+        return;
+    }
+    let at = p.current;
+    p.current = tag_module(first, t);
+    let _ = enter_module(p, n, false);
+    p.current = at;
+}
+
+/// Name `n` of the module tag `t` names declared exported (`x`) or public (`md.declare_sys`).
+fn declare_sys(x: bool, first: u32, t: u8, n: &[u8], p: &mut Process)
+    ensures process { p.new ≡ md.declare_sys x first t n.now p.old }
+{
+    let at = p.current;
+    p.current = tag_module(first, t);
+    let mut ns: Vec<Vec<u8>> = Vec::new();
+    ns.push(n.to_vec());
+    let _ = crate::process::declare_public(p, x, &ns);
+    p.current = at;
+}
+
+/// The value a submodule's shared name `n` is bound to (`md.shared_read`): under Core (`Core.Intrinsics`,
+/// #3183), Core's, since Verne's Base gives no intrinsic by name; else Base's.
+fn shared_read(k: u32, n: &[u8], p: &Process) -> Outcome
+    ensures { result ≡ md.shared_read k n.now p.now }
+{
+    if parent_of(k, store::modules_of(p)) == 2 {
+        core_get(n)
+    } else {
+        base_read(store::base_globals_of(p), n)
+    }
+}
+
+/// Name `n` of the module tag `t` names bound to Base's value (Core's, under Core), where Verne holds one
+/// (`md.share_sys`).
+fn share_sys(first: u32, t: u8, n: &[u8], p: &mut Process)
+    ensures process { p.new ≡ md.share_sys first t n.now p.old }
+{
+    let k = tag_module(first, t);
+    let o = shared_read(k, n, p);
+    if let Outcome::Ok(v) = o {
+        crate::process::module_define_const(p, k, n, v);
+    }
+}
+
+/// Another of the table's modules (its tag, then the name) bound in the module tag `t` names
+/// (`md.alias_sys`).
+fn alias_sys(first: u32, t: u8, n: &[u8], p: &mut Process)
+    ensures process { p.new ≡ md.alias_sys first t n.now p.old }
+{
+    if n.len() > 0 {
+        let k = tag_module(first, n[0]);
+        let s = module_shown(p, k);
+        crate::process::module_define_const(p, tag_module(first, t), &n[1..], Value::Module(k, Box::new(s)));
+    }
+}
+
+/// What the table's entry `e` makes, by its table `w` (`md.sys_step`): a module, an export, a name shared
+/// with Base, a public name, or an alias.
+fn sys_step(w: u8, first: u32, e: &[u8], p: &mut Process)
+    ensures process { p.new ≡ md.sys_step w first e.now p.old }
+{
+    if e.len() == 0 {
+        return;
+    }
+    let t = e[0];
+    let n: &[u8] = &e[1..];
+    if w == 0 {
+        make_sys(first, t, n, p);
+    } else if (w == 1) | (w == 3) {
+        declare_sys(w == 1, first, t, n, p);
+    } else if w == 2 {
+        share_sys(first, t, n, p);
+    } else {
+        alias_sys(first, t, n, p);
+    }
+}
+
+/// Each of a table's entries made in turn (`md.sys_all`).
+fn sys_all(w: u8, first: u32, es: &[Vec<u8>], p: &mut Process)
+    ensures process { p.new ≡ md.sys_all w first es.now p.old }
+{
+    for e in es {
+        sys_step(w, first, e, p);
+    }
+}
+
+/// Base's submodules (`md.sys_modules`, #2845), made after Base's source has run: the modules of
+/// `sys_names`, generated from the reference Julia, each after its parent, then their exports, the names they share with
+/// Base, their public names, and the aliases.
+pub fn sys_modules(p: &mut Process)
+    ensures process { p.new ≡ md.sys_modules p.old }
+{
+    let len = store::modules_of(p).len();
+    if len >= 4294967000 {
+        return;
+    }
+    let first = (len + 3) as u32;
+    sys_all(0, first, &split_flat(&crate::sys_names::MODULES_LENS, &crate::sys_names::MODULES_BYTES), p);
+    sys_all(1, first, &split_flat(&crate::sys_names::EXPORTS_LENS, &crate::sys_names::EXPORTS_BYTES), p);
+    sys_all(2, first, &split_flat(&crate::sys_names::SHARED_LENS, &crate::sys_names::SHARED_BYTES), p);
+    sys_all(3, first, &split_flat(&crate::sys_names::PUBLICS_LENS, &crate::sys_names::PUBLICS_BYTES), p);
+    sys_all(4, first, &split_flat(&crate::sys_names::ALIASES_LENS, &crate::sys_names::ALIASES_BYTES), p);
 }

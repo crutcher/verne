@@ -3,12 +3,15 @@
 //! is its spec's.
 
 use base::print::append;
-use base::values::TyRef;
+use base::values::{TyRef, Value};
 use dispatch::Entry;
-use ir::CodeInfo;
+use crate::code::{self, Code};
 use types::fast::is_subtype_fast;
 use types::show::show_type;
 use types::{Decl, Node};
+use types::gnodes::closed_id;
+use types::gstore::GNode;
+use types::gsets::is_leaf;
 
 ghost { use Rattle.eval.specs.Closest as cl };
 ghost { use Rattle.types.specs.Atoms as sa };
@@ -321,12 +324,12 @@ fn matched(store: &[Node], ds: &[Decl], ps: &[u32], rest: Option<u32>, ts: &[u32
 }
 
 /// Where entry `e`'s method is defined, 0 if unknown (`cl.site_at`).
-fn site_at(bodies: &[CodeInfo], e: &Entry) -> usize
+fn site_at(bodies: &[Code], e: &Entry) -> usize
     ensures { result ≡ cl.site_at bodies.now e.now }
 {
     let b = e.method as usize;
     if b < bodies.len() {
-        match bodies[b].site {
+        match code::site(&bodies[b]) {
             Some(s) => s,
             None => 0,
         }
@@ -337,11 +340,11 @@ fn site_at(bodies: &[CodeInfo], e: &Entry) -> usize
 
 /// Entry `e`, if it is a method of the function in the latest world: its text, where it is defined,
 /// and how many arguments it matches (`cl.scored_entry`).
-fn scored_entry(store: &[Node], ds: &[Decl], bodies: &[CodeInfo], f: &[u8], w: u64, c0: u32, ts: &[u32], e: &Entry) -> Option<(Vec<u8>, usize, usize)>
+fn scored_entry(store: &[Node], ds: &[Decl], bodies: &[Code], f: &[u8], w: u64, c0: u32, ts: &[u32], e: &Entry) -> Option<(Vec<u8>, usize, usize)>
     requires wf { WellFormed store.now }
     ensures { result ≡ cl.scored_entry store.now ds.now bodies.now f.now w c0 ts.now e.now }
 {
-    if let Some(_) = e.max {
+    if let Some(_) = e.live.last {
         return None;
     }
     let parts = match e.sig {
@@ -359,7 +362,7 @@ fn scored_entry(store: &[Node], ds: &[Decl], bodies: &[CodeInfo], f: &[u8], w: u
             text.push(b'(');
             params_of(store.len(), store, ds, &ps, rest, ts, &mut text);
             text.push(b')');
-            if w < e.min {
+            if w < e.live.first {
                 append(&mut text, b" (method too new to be called from this world context.)");
             }
             Some((text, site_at(bodies, e), matched(store, ds, &ps, rest, ts)))
@@ -368,7 +371,7 @@ fn scored_entry(store: &[Node], ds: &[Decl], bodies: &[CodeInfo], f: &[u8], w: u
 }
 
 /// The table's methods of the function, scored, in definition order (`cl.scored`).
-fn scored(store: &[Node], ds: &[Decl], bodies: &[CodeInfo], f: &[u8], w: u64, c0: u32, ts: &[u32], table: &[Entry]) -> Vec<(Vec<u8>, usize, usize)>
+fn scored(store: &[Node], ds: &[Decl], bodies: &[Code], f: &[u8], w: u64, c0: u32, ts: &[u32], table: &[Entry]) -> Vec<(Vec<u8>, usize, usize)>
     requires wf { WellFormed store.now }
     ensures { result ≡ cl.scored store.now ds.now bodies.now f.now w c0 ts.now table.now }
 {
@@ -409,7 +412,7 @@ pub fn ranked(top: usize, cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, usize
 
 /// The closest candidates of function `f`'s call of type `ct` in world `w`, in the order they print
 /// (`cl.closest`).
-pub fn closest(store: &[Node], ds: &[Decl], table: &[Entry], bodies: &[CodeInfo], f: &[u8], w: u64, ct: u32) -> Vec<(Vec<u8>, usize)>
+pub fn closest(store: &[Node], ds: &[Decl], table: &[Entry], bodies: &[Code], f: &[u8], w: u64, ct: u32) -> Vec<(Vec<u8>, usize)>
     requires wf { WellFormed store.now }
     ensures { result ≡ cl.closest store.now ds.now table.now bodies.now f.now w ct }
 {
@@ -420,4 +423,134 @@ pub fn closest(store: &[Node], ds: &[Decl], table: &[Entry], bodies: &[CodeInfo]
             ranked(ts.len(), &cs)
         }
     }
+}
+
+// ---- A method over open types that a call may reach (#2065)
+
+/// A list's first element's closed handle (`cl.first_closed`).
+fn first_closed(g: &[GNode], xs: &[u32]) -> Option<u32>
+    ensures { result ≡ cl.first_closed g.now xs.now }
+{
+    if xs.len() > 0 { closed_id(g, xs[0]) } else { None }
+}
+
+/// The callee's type of an open signature, handle `h` of `g` (`cl.open_callee`): under its binders, its
+/// tuple's first element, where that is closed.
+fn open_callee(g: &[GNode], h: u32) -> Option<u32>
+    ensures { result ≡ cl.open_callee (length g.now) g.now h }
+{
+    let mut f = g.len();
+    let mut k = h;
+    while f > 0 {
+        let i = k as usize;
+        if i >= g.len() {
+            return None;
+        }
+        match &g[i] {
+            GNode::All(_, _, _, b) => {
+                k = *b;
+            }
+            GNode::GTuple(xs) => return first_closed(g, xs),
+            GNode::GVararg(xs, _) => return first_closed(g, xs),
+            _ => return None,
+        }
+        f -= 1;
+    }
+    None
+}
+
+/// Whether a method's signature is open and may be reached by a call whose callee's type is `c0`
+/// (`cl.open_near`).
+fn open_near(store: &[Node], ds: &[Decl], g: &[GNode], c0: u32, sig: &TyRef) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.open_near store.now ds.now g.now c0 sig.now }
+{
+    match sig {
+        TyRef::TyG(h, _, _) => match open_callee(g, *h) {
+            Some(a) => sub(store, ds, c0, a),
+            None => true,
+        },
+        TyRef::TyA(_) => false,
+    }
+}
+
+/// Whether one of the table's methods is open and may be reached by a call whose callee's type is `c0`
+/// (`cl.open_any`).
+fn open_any(store: &[Node], ds: &[Decl], g: &[GNode], c0: u32, table: &[Entry]) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.open_any store.now ds.now g.now c0 table.now }
+{
+    for e in table {
+        if open_near(store, ds, g, c0, &e.sig) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the table holds a method over open types that a call of type `ct` may reach
+/// (`cl.open_reached`): `closest` and `Ambiguity`'s list leave it out, so their messages are refused.
+pub fn open_reached(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], ct: u32) -> bool
+    requires wf { WellFormed store.now }
+    ensures { result ≡ cl.open_reached store.now ds.now g.now table.now ct }
+{
+    match split_tuple(store, ct) {
+        Some((c0, _)) => open_any(store, ds, g, c0, table),
+        None => true,
+    }
+}
+
+/// The declaration of a callee's type where it is the callee's own (`cl.own_decl`).
+fn own_decl(fv: &Value) -> Option<u32>
+    ensures { result ≡ cl.own_decl fv.now }
+{
+    match fv {
+        Value::Function(d, _) => Some(*d),
+        Value::Instance(d, _, _) => Some(*d),
+        _ => None,
+    }
+}
+
+/// Whether the node at `a` is `Nominal d` for a declaration other than `e` (`cl.other_nominal`).
+fn other_nominal(store: &[Node], a: u32, e: Option<u32>) -> bool
+    ensures { result ≡ cl.other_nominal (get_elem? store.now a) e }
+{
+    let i = a as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Nominal(d) => match e {
+            Some(x) => *d != x,
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether a method's signature is open and may be reached by a call of `fv`, before the call's type is
+/// had (`cl.open_by`).
+fn open_by(store: &[Node], ds: &[Decl], g: &[GNode], fv: &Value, sig: &TyRef) -> bool
+    ensures { result ≡ cl.open_by store.now ds.now g.now fv.now sig.now }
+{
+    match sig {
+        TyRef::TyG(h, _, _) => match open_callee(g, *h) {
+            Some(a) => !(is_leaf(store, ds, a) & other_nominal(store, a, own_decl(fv))),
+            None => true,
+        },
+        TyRef::TyA(_) => false,
+    }
+}
+
+/// Whether one of the table's methods is open and may be reached by a call of `fv` (`cl.open_by_any`,
+/// #2065): `eval_ir::open_call` asks it of a call with an open type for an argument.
+pub fn open_by_any(store: &[Node], ds: &[Decl], g: &[GNode], fv: &Value, table: &[Entry]) -> bool
+    ensures { result ≡ cl.open_by_any store.now ds.now g.now fv.now table.now }
+{
+    for e in table {
+        if open_by(store, ds, g, fv, &e.sig) {
+            return true;
+        }
+    }
+    false
 }

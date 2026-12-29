@@ -1,6 +1,6 @@
 # unicode: Julia's Unicode tables, and one proved lookup for all of them
 
-Julia's character properties, generated from the reference Julia (1.14.0-rc1: utf8proc 2.12.0, Unicode
+Julia's character properties, generated from the reference Julia (1.14.0-rc2: utf8proc 2.12.0, Unicode
 18.0.0) by `tools/julia/unicode_tables.jl`, each as a run table: the first code point of each run, rising
 from 0, and the run's value. `lookup` finds a code point's run by binary search, and is proved once, for
 any sorted table, to give what a linear scan of the runs gives (`specs.Runs.run_value`). Each table then
@@ -62,6 +62,7 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or w
 | `chars::push_utf8(out, p)` | The UTF-8 bytes of a code point below 2^21 onto `out` (`specs.Chars.encode`), surrogates and code points past U+10FFFF too, as `Char(u)` encodes them. |
 | `chars::of_point(u)` | Julia's `Char(u::UInt32)` (`specs.Chars.of_point`): the word, or none from 0x200000 (Julia's `CodePointError`). |
 | `chars::codepoint(c)` | Julia's `codepoint(c)` (`specs.Chars.codepoint`): an overlong character's code point too, or none for a malformed one (Julia's `InvalidCharError`). |
+| `chars::malformed(u)` | Julia's `ismalformed(c)` of the `Char` whose word is `u` (`specs.Chars.malformed`): a lone continuation byte as the lead, more bytes than the lead says, or a byte after it that isn't a continuation byte. |
 | `specs.Lemmas.Chars` | They agree: `of_point-encode`, `word_bytes-encode`, `codepoint-encode` (below 2^21, `Char(u)` is the word of `u`'s UTF-8, whose bytes are those and whose code point is `u`), `word-word_bytes` (a word is the word of its bytes) and `decode-encode` (a valid character as `utf8::decode` reads it is the UTF-8 of its code point). |
 | `escape::repr_word(c)` | Julia's `repr` of the `Char` whose word is `c` (`specs.Escape.repr_word`): `repr_char` of its bytes. What `base` and `eval` need to show a `Char`. |
 | `escape::repr_char(text)` | Julia's `repr` of the `Char` whose bytes start `text` (`specs.Escape.repr_char`), quotes included, or nothing for no bytes: a printable one as it is, `\n` and the other named escapes, any other valid one, a surrogate or one past U+10FFFF as `\x`, `\u` or `\U` and its code point, and a malformed or overlong one as `\x` and each byte. |

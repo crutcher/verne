@@ -229,10 +229,10 @@ test("recording under a second profile writes only what differs, and deletes wha
   expect(run(["record", "--profile", "later", at("a.out"), at("b.out")], dir).status).toBe(2);
 });
 
-test("the repository's own profiles pass, and rc1 is the reference", () => {
+test("the repository's own profiles pass, and rc2 is the reference", () => {
   expect(problems()).toEqual([]);
   const all = profiles();
-  expect(referenceOf(all).name).toBe("rc1");
+  expect(referenceOf(all).name).toBe("rc2");
   expect(all.get("arm64")?.binary).toBeNull();
 });
 

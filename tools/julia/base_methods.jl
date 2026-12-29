@@ -27,12 +27,21 @@ include(joinpath(@__DIR__, "gen_common.jl"))
 
 using Base: unwrap_unionall, rewrap_unionall, isvarargtype, unwrapva
 
-# The functions, by Verne's codes (eval's `Builtins.op_of`) and the names Julia reports. `<`, `<=`, `>` and
-# `>=` report `isless`; `÷` is `div` and `%` is `rem`.
-const OPS = [(1, "+", +), (2, "-", -), (3, "*", *), (4, "div", div), (5, "rem", rem), (6, "mod", mod),
-    (7, "fld", fld), (8, "cld", cld), (9, "&", &), (10, "|", |), (11, "xor", xor), (12, "<<", <<),
-    (13, ">>", >>), (14, ">>>", >>>), (23, "!", !), (24, "~", ~), (27, "/", /), (28, "Float64", Float64),
-    (29, "Int64", Int64), (30, "Bool", Bool), (49, "^", ^), (56, "isless", isless), (57, "Char", Char)]
+# The functions, by Verne's codes (eval's `Builtins.op_of`) and the names Julia reports. `<` and `<=` report
+# `isless`; `÷` is `div` and `%` is `rem`. A code is read by its key from eval's generated `ops.rt`
+# (`OP_<KEY>`), so a row added to or retired from builtins.tsv (#2748) renumbers nothing here.
+const OPS_RT = read(joinpath(ROOT, crate_path("eval"), "src", "ops.rt"), String)
+function op_code(key)
+    m = match(Regex("pub const OP_$(uppercase(key)): u64 = ([0-9]+);"), OPS_RT)
+    m === nothing && error("ops.rt has no OP_$(uppercase(key)): rerun tools/typescript/src/builtins_table.ts")
+    parse(Int, m.captures[1])
+end
+const OPS = [(op_code(k), name, f) for (k, name, f) in [("plus", "+", +), ("minus", "-", -), ("times", "*", *),
+    ("div", "div", div), ("rem", "rem", rem), ("mod", "mod", mod), ("fld", "fld", fld), ("cld", "cld", cld),
+    ("and", "&", &), ("or", "|", |), ("xor", "xor", xor), ("shl", "<<", <<), ("shr", ">>", >>),
+    ("ushr", ">>>", >>>), ("not", "!", !), ("bnot", "~", ~), ("divide", "/", /), ("float64", "Float64", Float64),
+    ("int64", "Int64", Int64), ("bool", "Bool", Bool), ("pow", "^", ^), ("isless", "isless", isless),
+    ("char", "Char", Char)]]
 
 vfun(x) = x
 struct VStruct end

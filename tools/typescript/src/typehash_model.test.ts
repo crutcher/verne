@@ -1,6 +1,6 @@
 /**
- * Tests of typehash_model.ts, the type-hash oracle (#1610): it recomputes every value two recorded rc1
- * runs printed, and its parts agree with values the Rattle port's tests pin. (Ported from
+ * Tests of typehash_model.ts, the type-hash oracle (#1610): it recomputes every value two recorded
+ * runs of the reference printed, and its parts agree with values the Rattle port's tests pin. (Ported from
  * tools/python/typehash_model_test.py, #2115.)
  */
 import { expect, test } from "bun:test";
@@ -13,8 +13,8 @@ import { bswap64, check, INT64, Model, symhash } from "./typehash_model.ts";
 
 const RUNS = join(ROOT, "tests/typehash");
 
-test("recomputes two recorded rc1 runs", () => {
-  for (const run of ["rc1-1.txt", "rc1-2.txt"]) {
+test("recomputes two recorded runs", () => {
+  for (const run of ["rc2-1.txt", "rc2-2.txt"]) {
     const { result: bad, out } = capturing(() => check(join(RUNS, run)));
     expect(bad, out.toString()).toBe(0);
     expect(out.toString()).toContain("89 of 89 values match");
@@ -44,7 +44,7 @@ test("the generated table has the recorded build ids", () => {
     ids.set(Buffer.from(bytes).toString("utf8"), los[i] as bigint);
   });
   const recorded = new Map<string, bigint>();
-  for (const line of readFileSync(join(RUNS, "rc1-1.txt"), "utf8").split("\n")) {
+  for (const line of readFileSync(join(RUNS, "rc2-1.txt"), "utf8").split("\n")) {
     const w = line.split(/\s+/).filter((x) => x !== "");
     if (w[0] === "build_id" && w[1] !== "A") recorded.set(w[1] as string, BigInt(w[3] as string));
   }
@@ -54,9 +54,9 @@ test("the generated table has the recorded build ids", () => {
 });
 
 test("a wrong build id is caught", () => {
-  const lines = readFileSync(join(RUNS, "rc1-1.txt"), "utf8").split("\n");
+  const lines = readFileSync(join(RUNS, "rc2-1.txt"), "utf8").split("\n");
   if (lines.at(-1) === "") lines.pop();
-  const broken = lines.map((l) => (l.startsWith("build_id Core") ? l.replace("0xe2adaf4baf80b00a", "0xe2adaf4baf80b00b") : l));
+  const broken = lines.map((l) => (l.startsWith("build_id Core") ? l.replace("0x833bf203df9caa52", "0x833bf203df9caa53") : l));
   const dir = mkdtempSync(join(tmpdir(), "typehash-"));
   try {
     const run = join(dir, "run.txt");

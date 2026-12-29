@@ -20,12 +20,14 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
   machine against Julia.
 - `run::run_program(fuel, top)` runs a whole program through lowering, as Julia's `include` runs a
   file: each top-level statement in turn desugared, resolved with the globals that exist when it is
-  reached, lowered, numbered and run by `eval_ir` (`run_one`), in the process the statements before
+  reached, lowered, numbered, embedded as `XCode` and run by `eval_ir` (`run_one`), in the process the statements before
   it left. It ends (`Ended`) with the last value or the exception (recorded as `uncaught`, its types
   written as Main sees them then, eval's `seen::report_view`, #2844), at a
   lowering error (`LoweringError(e)`, with scope resolution's `Error`, for its text, #418; `lower_stmt`
   gives the `CodeInfo` or the error), or out of fuel. A statement's lowering warnings are `log` events
   in the trace, before it runs (`stmt_warns`, `logs_of`, #367), as Julia logs them when it lowers it.
+
+Method bodies enter the process as `XCode`. A paused run keeps the embedded code for resumption.
 
 **Use it when** you need a program's meaning past its syntax: what declares and assigns which
 names, where scope blocks are, and the code that runs it.
@@ -50,13 +52,13 @@ that scopes don't care about. It adds forms for what they do care about:
 | `let_in kind x v body` | `let x = v`: a hard block whose own local `x` (a `local-def`) starts as `v`, evaluated outside it; one block per binding, the first outermost. `let x` is a hard block declaring `local x`, as flisp makes it |
 | `loop_for later it each`, `next_elem x` | `for`: whether it is a later spec of the same `for` (whose `break` leaves the whole of it), the iterator, and what each iteration runs. As flisp's `expand-for` nests it, each outer iteration is a neutral block that declares its variable, takes the element (`next_elem`), and holds the next loop; the innermost copies each outer variable first (a neutral `let_in` each), the last of them holding the loop's variable and the body |
 | `the_elem` | `for (a, b) in xs` (#390): the iteration's element, as a value; the iteration declares the pattern's names as its own locals and destructures this into them |
-| `KwCatch` and `KwFinally` heads, a bare `KwTry` | `try` (#2091), as JuliaLowering's `expand_try`: the body, a `catch` and an `else` each a neutral block (`scope neutral`); with a `catch`, `KwCatch` over the body's block, the catch's and the `else`'s if any (JuliaLowering's `trycatchelse`); with a `finally`, `KwFinally` over that and the `finally`'s block (`tryfinally`). `catch e` starts its block with `e = the_exception`, an ordinary assignment, so it writes an enclosing local `e` if there is one; `the_exception` is the bare head `KwTry` (`the_exc`). `catch` and `catch _` assign nothing; another variable, and an `else` without a `catch`, are `bad`. Lowering refuses the heads until layer 3 (`unreachable`) |
+| `KwCatch` and `KwFinally` heads, a bare `KwTry` | `try` (#2091), as JuliaLowering's `expand_try`: the body, a `catch` and an `else` each a neutral block (`scope neutral`); with a `catch`, `KwCatch` over the body's block, the catch's and the `else`'s if any (JuliaLowering's `trycatchelse`); with a `finally`, `KwFinally` over that and the `finally`'s block (`tryfinally`). `catch e` starts its block with `e = the_exception`, an ordinary assignment, so it writes an enclosing local `e` if there is one; `the_exception` is the bare head `KwTry` (`the_exc`). `catch` and `catch _` assign nothing; another variable, and an `else` without a `catch`, are `bad`. Lowering lowers `KwCatch` and `KwTry` (layer 3) and `KwFinally` (layer 4) |
 | `next_outer x` | `for outer x` (#338): an enclosing scope's local `x` takes the iteration's element, so the iteration declares no `local x`, and a `for` of several specs doesn't copy it |
-| `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
+| `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments. Property destructuring, `(; a, b::T) = v` (#3126, `props_of`), needs no form of its own: `ssa_let #props v` over each entry's `a = Base.getproperty(#props, :a)` in order (`b::T = …` typed; a repeated name assigned again), then `#props`, as JuliaLowering's `expand_property_destruct`; `(;) = v` and an entry that isn't a name or a typed name are `bad` |
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
-| `struct_decl t s m ns ts dc` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`items_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`), and whether it has the default constructors: with a constructor in its body (`ctor_def`, #1700), `seq` of it and those. Not yet: an inner function that isn't a constructor, `new` with fewer fields or a constructor with `where`, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
-| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a computed type, `tcurly`: a curly with any name as its head (`Type{T}`, `Union{…}`, `Tuple{…}`, `Vector{Int}`, an alias's `T{…}`, #655, #739, #2088) or a call of a name (`typeof(g)`, #2088), literals and quoted symbols among their parameters (`NTuple{2, Int}`, `Val{:a}`), and a curly's anonymous bounds (`Vector{<:Real}`, `Type{>:Int}`, #2088: each bound's `Core.TypeVar(:#Tk, …)` made before the head is read, the variable as the parameter, and a `Core.UnionAll` for each after the curly, the first outermost; `curly_parts`), but not a `Vararg{…}` as the whole type (`va_curly`), nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248, #764), as its nodes head first (`TNode`: a name, a literal, a symbol, a close of `k` that applies `Core.apply_type` or calls, a bound's variable, a pick of a value below the top, or a `UnionAll`), which lowering reads each head before its parameters and makes the calls innermost first, as Julia does (`curly_ops`, `call_top`, #1925); or a vararg, `tva_any` and `tva`, #739; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. An unnamed parameter, `::T` or `::T...` (#2078), is a `param` with `unused_name`, `#unused#` and where its `::` starts: no program can write it, so nothing reads it, and each is a local of its own (Julia's slot has no name). A destructured parameter, `(a, b)`, `(a, b)::T`, `(a, b) = v` or `(a, b)...` (#2079), is a `param` with `destruct_name`, `#destruct#` and where its tuple starts, and the body starts with its names declared (`decl_arg`) and `destructure` of the parameter into them (`destructs`), as JuliaLowering's `local (a, b) = arg`; a method with fewer arguments passes a default on, and only the one that takes it destructures it. Scopes checks each `decl_arg` in order (`arg_clash`): a name that is an argument's (the callee's too), a static parameter's, or destructured before it is 1.14's lowering error, `destructured_arg`. A tuple that isn't a pattern of names (`(a, b...)`, `(; a, b)`, `()`) makes the definition `bad` for now. Not yet: defaults, keywords, a bound in a call's arguments (`g(<:Int)`), a named variable (`where T`, #1519) and a dotted name (`Base.T`, #2081) (`bad` parameters), `where` (`bad`). A declared return type, `f(x)::T` (#2085, `def_rt`), puts the body under `ssa_let #rt T`: `T` evaluated once, first, in the body, as JuliaLowering's `ret_type`; the body's value and each `return`'s (a bare one's `nothing`) become `Core.typeassert(Base.convert(#rt, v), #rt)` (`rt_conv`, `rt_returns`), but not a function's defined inside it. With defaults only the method with every parameter converts, as 1.14's. On an anonymous function, `function (x)::T`, it is Julia's syntax error, not supported |
+| `struct_decl t s m ns ts dc` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`struct_sig`: `type_sig`'s, or `P{b…}` and `P{b…} <: S`, #1702), whether mutable, the fields' names and types (`items_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`), and whether it has the default constructors: with a constructor in its body (`ctor_def`, #1700), `seq` of it and those. A parametric struct's bounds are read as a method's static parameters (`tv_bounds`), and it is declared inside their `where`s, the first outermost (`wrap_static`). Not yet: an inner function that isn't a constructor, `new` with fewer fields or a constructor with `where`, docstrings, a parametric struct with constructors in its body (#1704), a supertype with parameters, `P{}`, and a field named twice (Julia's syntax error) (`bad`) |
+| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a computed type, `tcurly`: a curly with any name as its head (`Type{T}`, `Union{…}`, `Tuple{…}`, `Vector{Int}`, an alias's `T{…}`, #655, #739, #2088) or a call of a name (`typeof(g)`, #2088), literals and quoted symbols among their parameters (`NTuple{2, Int}`, `Val{:a}`), and a curly's anonymous bounds (`Vector{<:Real}`, `Type{>:Int}`, #2088: each bound's `Core.TypeVar(:#Tk, …)` made before the head is read, the variable as the parameter, and a `Core.UnionAll` for each after the curly, the first outermost; `curly_parts`), but not a `Vararg{…}` as the whole type (`va_curly`): `x::Vararg{T}`, `T` a name, is `x::T...` (`vtype_of`, #2978), and in a `where` signature a last parameter's count `N` that nothing else names (not the call, another bound or the body) is dropped with its bound (`va_strip`: `Tuple{…, Vararg{T,N}} where N` is `Tuple{…, Vararg{T}}`), as rc1's `error` is written, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248, #764), as its nodes head first (`TNode`: a name, a literal, a symbol, a close of `k` that applies `Core.apply_type` or calls, a bound's variable, a pick of a value below the top, or a `UnionAll`), which lowering reads each head before its parameters and makes the calls innermost first, as Julia does (`curly_ops`, `call_top`, #1925); or a vararg, `tva_any` and `tva` (#739), the latter with the nodes of its element type, including static parameters in `xs::Union{S,T}...`; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. An unnamed parameter, `::T` or `::T...` (#2078), is a `param` with `unused_name`, `#unused#` and where its `::` starts: no program can write it, so nothing reads it, and each is a local of its own (Julia's slot has no name). A destructured parameter, `(a, b)`, `(a, b)::T`, `(a, b) = v` or `(a, b)...` (#2079), is a `param` with `destruct_name`, `#destruct#` and where its tuple starts, and the body starts with its names declared (`decl_arg`) and `destructure` of the parameter into them (`destructs`), as JuliaLowering's `local (a, b) = arg`; a method with fewer arguments passes a default on, and only the one that takes it destructures it. Scopes checks each `decl_arg` in order (`arg_clash`): a name that is an argument's (the callee's too), a static parameter's, or destructured before it is 1.14's lowering error, `destructured_arg`. A tuple that isn't a pattern of names (`(a, b...)`, `(; a, b)`, `()`) makes the definition `bad` for now. Defaults split into methods (#739, `defaults_with`); keywords make `function f end`, a body method named by its mark, the plain methods and the keyword sorters, call methods of `Core.kwcall` on `typeof(Core.kwcall)` (`tcorefn`) that take the keywords out of a `NamedTuple` (#1851, `kwd_def`, `kws_binds`, `kws_tail`; `docs/design/keywords.md`); a rest keyword, `kws...`, last, is the body's parameter after the named keywords, bound to `Base.pairs` of `Core.NamedTuple()` in the plain methods and of `Base.structdiff(#kws#, NamedTuple{(:k, …)})` in a sorter, which then makes no `Base.kwerr` check (`kwd_rest`, `with_rest`, `kws_end`; `proofs/KwRest.antt`). Not yet: keywords with no default, a typed rest keyword or one not last, a bound in a call's arguments (`g(<:Int)`), a named variable (`where T`, #1519) and a dotted name (`Base.T`, #2081) (`bad` parameters), `where` (`bad`). A declared return type, `f(x)::T` (#2085, `def_rt`), puts the body under `ssa_let #rt T`: `T` evaluated once, first, in the body, as JuliaLowering's `ret_type`; the body's value and each `return`'s (a bare one's `nothing`) become `Core.typeassert(Base.convert(#rt, v), #rt)` (`rt_conv`, `rt_returns`), but not a function's defined inside it. With defaults only the method with every parameter converts, as 1.14's. On an anonymous function, `function (x)::T`, it is Julia's syntax error, not supported |
 | `where_m x tv m` | a method's static parameter `x` (#1519): `tv` its `Core.TypeVar` call, `m` the method, or the next `where_m`; the first outermost (`wrap_static`) |
 | `bad` | what isn't supported, or no parse gives |
 
@@ -96,6 +98,14 @@ Some cases stay the macro call and are refused:
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
 - in `Main`, a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which
   `Main` doesn't see.
+
+`@atomic` on a field (#3307, `atomic_of`) is rc2's `make_atomic(order, ex)` (expr.jl:1456-1490):
+`@atomic a.x` is `getproperty(a, :x, :sequentially_consistent)`, `@atomic a.x = v` is
+`setproperty!(a, :x, v, :sequentially_consistent)`, and `@atomic order a.x` and `@atomic order a.x = v` take the
+order as written. A quoted symbol stays a symbol, and any other expression is evaluated after the instance
+and the value, as the call's last argument. The getter and setter are Base's (`TopRef`). Other forms
+stay the macro call and are refused: an index, a modify (`@atomic a.x += 1`, `@atomic a.x max v`), and a
+field declaration (`@atomic x::T`), outside a struct or in one.
 
 Lowering is told the module a statement is in by `in_module` (#2449), which runs before `desugar`, as
 Julia expands a statement's macros in its module. In `Base`, whose own files write its annotation
@@ -215,7 +225,7 @@ of Main (#656), with Base's builtin behind a name Main doesn't bind, or a local 
 their own past the bindings' (Julia's `@_n`); `while` jumps back to its condition, and `break` and
 `continue` to the innermost loop's labels, first leaving the `try` blocks inside that loop (`Ctx.tries`, #2091:
 `pop_exception` to the outermost `catch` block left, then one `leave` of the handlers, innermost first), and
-`return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. Labels, Slots and Operands cover these forms, but `Refine` doesn't yet: `reval` has no handlers (#1637), so `SuppNode` is `⊥` for `KwCatch` and `KwTry`; a loop's value is a result
+`return` leaves every `try` block, then pops, as `linear_ir.jl:192` and `:248` do. A `try` with a `catch` (`try_node`, the head `KwCatch`) is lowered for its value as `linear_ir.jl:571` does: `enter` the handler, whose catch block starts at a label of its own; the body, its value into a merge slot, `leave`; then the catch block, which ends in `pop_exception`; with an `else`, `leave` comes before it and its value goes into the slot. The body and the catch block are `try` blocks of `Ctx.tries`; `the_exception` is the bare head `KwTry`. A `try` with a `finally` (`finally_node`, the head `KwFinally`) is lowered as `linear_ir.jl:563` does: `enter` the handler, a tag slot set to `-1`, the body in a `try` block, its value into a merge slot, `leave`; a `break`, `continue` or `return` that leaves the body goes through the block instead (`enter_finally`, as `enter_finally_block`, `linear_ir.jl:226`): it sets the tag to its exit's number, a `return` its value into the `finally`'s value slot, then pops and leaves to the handler and jumps to the block's normal copy. On a throw the handler runs a copy of the block, then `Base.rethrow()`; the normal copy is followed by a test of the tag for each exit, which takes it (`fin_dispatch`). `Ctx.finals` holds each enclosing `finally`'s normal copy's label and depth, `Build.fins` its slots and exits so far. Unlike rc1, a `finally` takes one value slot for its `return`s, not one at each `return`, and a block without effects isn't dropped (rc1's `code_trivially_effect_free`). Labels, Slots and Operands cover these forms. `reval` runs them (`catch_r`, `finally_r`, `the_exc_r`): a throw that eval's `catchable` allows goes to the catch block, an `else` runs when there was none, and a `finally`'s block runs on every way out but a throw no program may catch or running out of fuel, after a throw handling it (`RCtx.caught`); `the_exception` gives the value a catch sees, as eval's does (`exception_value`, #2898). `Refine` doesn't cover them yet: its walk is as from no open handler, a throw ending it, so `SuppNode` is `⊥` for `KwCatch`, `KwFinally` and `KwTry` until the catching walk's simulation (#2959); a loop's value is a result
 slot of its own, which a `break` sets before its jump and the loop reads past its exit (#962), to its value's (`break _ v`) or `nothing`; a block's locals are made undefined as it is entered
 (`NewvarNode`), and a `let`'s after its value is computed and before its variable takes it. A call with keyword arguments (#379) is lowered as Julia 1.14 lowers it: its arguments
 sorted (`classify`: an inline keyword's value, a positional argument, a `;` block's values; desugaring
@@ -258,7 +268,7 @@ scope hides it. Assigning one is Julia 1.14's `cannot overwrite a static paramet
 `local T` in its method `local variable name `T` conflicts with an existing static parameter from the same
 scope` (`static_local`); a closure inside such a method needs a parametric closure type, and isn't supported
 yet (`r_bad`). Linearizing lowers them (see below). Implicit multiplication (`2c`, `2(x + 1)`, #395) desugars to a call of `*`, as
-Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. `a.x`, a name after a dot (ast quotes it, `(. a (QuoteNode x))`, #296 layer 6), desugars to a `.` node over `a` and `:x` (`dot_of`, #740), which lowering makes `Base.getproperty(a, :x)` (`dot_node`; reval's `dot_r`; `Refine`'s `dot-any`, by `vcall-sim`), qualified as Julia's is, so a program's own `getproperty` doesn't capture it (#826); `a.x op= v`, for a name `a`, to `a.x = a.x op v` (`name_getter`, `field_update`; another object, which Julia reads once, isn't supported); `a.x = v` to a `.` node over `a`, `:x` and `v` (`eq_of` recognises the `.` node on the left: `is_getter`, `setter`), which lowering makes `Base.setproperty!(a, :x, v)` with `v`'s value, not the call's, as Julia's (a typed field's converted value is the call's; `Refine`'s `vcall-res-by` and `set-step`); `Core.Intrinsics.x` and `Base.x`, for an intrinsic `x` that eval runs (its 22 float intrinsics, by name: `is_intrinsic`), desugar to `x` as a global of Core (`dot_name`, `intrinsic_path`, #1595): where Julia reads the module's property, lowering calls the intrinsic by its name, as `Core.f` is called (`core_call`); at top level, which Julia's interpreter runs and where it calls C for an intrinsic, by its path `Core.Intrinsics.x`, as a call through its value is (`core_callee`, by `Ctx.toplevel`, #1648), so eval refuses the arguments where C's answer differs from compiled code's, while a method body's call keeps the name and compiled code's answers (`reval` runs top-level code, so `core_call_r` calls by the path, and `Refine`'s `InLoop` carries `toplevel`); each such path keeps the `.` nodes it is written as beside its name (`path_ref`, `path_root`, #1859), which scopes read instead when a local names the path's module, as Julia reads that local's properties, though a call through such a property is refused (`standing_callee`, #2550); an intrinsic as a value is the same global of Core (`core_op` reads eval's `core_value`, #1607), whose value is eval's `Core.IntrinsicFunction`; `Core.IntrinsicFunction` and `Core.Builtin`, which Core doesn't export, desugar to their names as globals of Core too (`core_type_name`, `core_type_path`, #1650), which `core_op` and reval's `core_r` read as eval's type values, and a local `Core` reads as its properties (`path_ref`); `Base.x`, for a name eval's Base binds, is Base's binding (`base_path`, #2064), the same way. `:x`, a quote of one name, which ast makes a `QuoteNode`, desugars to `quoted x` (`shape`) and lowers to the literal symbol (in Refine, `quoted-any-node`, #740); a quote of anything else isn't supported (`quote_of`). A string with interpolations, ast's `string` node over its parts, is a call of `Base.string` on their values (`string_node`, #744; reval's `string_r`; `Refine`'s `string-any`, by `vcall-sim`), qualified as Julia's is, so a program's own `string` doesn't capture it; the tree evaluator doesn't run it. A curly `H{T…}` in an expression is a call of `Core.apply_type` on the values (`curly_node`, #740), which `reval` runs by `Reflect.apply_type_d` on its process (`curly_r`, `apply_vals`; in Refine, `curly-any`, `vapply-sim`, `apply-step` and `proc-sim`). A call or a tuple with a splatted argument, `f(a, xs...)` or `(a, xs...)` (#2084), desugars to `Core._apply_iterate`'s call of the callee (`Core.tuple` for a tuple) and its arguments, each run of plain ones as one `Core.tuple` call and each splatted one's value, in order (`call_of`, `tuple_of`, `splat_call`, `splat_from`), which lowering calls with `Base.iterate` first, as JuliaLowering does (`splat_node`); a keyword among them isn't supported yet (Julia splats `Core.kwcall`). `reval` has no `_apply_iterate`, so `Refine`'s `Supp` leaves it out, as it does `Core.#new`, and `reval_agrees_with_lowered_code` skips a program with a splat (#2451). A tuple `(a, b)` is a call of `Core.tuple`,
+Julia's `Expr` has it. What M5 doesn't lower (wide literals, #293; other heads) is `unreachable`, which `eval_ir` reports as unsupported. A `using` or `import` inside a top-level statement (`if c; using X; end`, the jll packages', #3255), which the runner's markers don't take, is a call of `Core._eval_using` or `Core._eval_import` (`bring_head`, `bring_callee`), where rc1's lowering calls JuliaLowering's `eval_using` and `eval_import`; eval refuses it (R4121) where it is reached, and a branch not taken runs nothing. `reval` still throws `unsupported` there, and the simulation (`SuppNode`) doesn't cover it. `a.x`, a name after a dot (ast quotes it, `(. a (QuoteNode x))`, #296 layer 6), desugars to a `.` node over `a` and `:x` (`dot_of`, #740), which lowering makes `Base.getproperty(a, :x)` (`dot_node`; reval's `dot_r`; `Refine`'s `dot-any`, by `vcall-sim`), qualified as Julia's is, so a program's own `getproperty` doesn't capture it (#826); `a.x op= v`, for a name `a`, to `a.x = a.x op v` (`name_getter`, `field_update`; another object, which Julia reads once, isn't supported); `a.x = v` to a `.` node over `a`, `:x` and `v` (`eq_of` recognises the `.` node on the left: `is_getter`, `setter`), which lowering makes `Base.setproperty!(a, :x, v)` with `v`'s value, not the call's, as Julia's (a typed field's converted value is the call's; `Refine`'s `vcall-res-by` and `set-step`); `Core.Intrinsics.x` and `Base.x`, for an intrinsic `x` that eval runs (its 22 float intrinsics, by name: `is_intrinsic`), desugar to `x` as a global of Core (`dot_name`, `intrinsic_path`, #1595): where Julia reads the module's property, lowering calls the intrinsic by its name, as `Core.f` is called (`core_call`); at top level, which Julia's interpreter runs and where it calls C for an intrinsic, by its path `Core.Intrinsics.x`, as a call through its value is (`core_callee`, by `Ctx.toplevel`, #1648), so eval refuses the arguments where C's answer differs from compiled code's, while a method body's call keeps the name and compiled code's answers (`reval` runs top-level code, so `core_call_r` calls by the path, and `Refine`'s `InLoop` carries `toplevel`); each such path keeps the `.` nodes it is written as beside its name (`path_ref`, `path_root`, #1859), which scopes read instead when a local names the path's module, as Julia reads that local's properties, though a call through such a property is refused (`standing_callee`, #2550); an intrinsic as a value is the same global of Core (`core_op` reads eval's `core_value`, #1607), whose value is eval's `Core.IntrinsicFunction`; `Core.IntrinsicFunction` and `Core.Builtin`, which Core doesn't export, desugar to their names as globals of Core too (`core_type_name`, `core_type_path`, #1650), which `core_op` and reval's `core_r` read as eval's type values, and a local `Core` reads as its properties (`path_ref`); `Base.x`, for a name eval's Base binds, is Base's binding (`base_path`, #2064), the same way. `:x`, a quote of one name, which ast makes a `QuoteNode`, desugars to `quoted x` (`shape`) and lowers to the literal symbol (in Refine, `quoted-any-node`, #740); a quote of anything else isn't supported (`quote_of`). A string with interpolations, ast's `string` node over its parts, is a call of `Base.string` on their values (`string_node`, #744; reval's `string_r`; `Refine`'s `string-any`, by `vcall-sim`), qualified as Julia's is, so a program's own `string` doesn't capture it; the tree evaluator doesn't run it. A vector literal, `[a, b]` or `[]` (#2060), is a call of `Base.vect` on the values (`vect_node`; reval's `vect_r`; `Refine`'s `vect-any`, by `vcall-sim`), as JuliaLowering writes it; with an assignment among them it is 1.14's lowering error ("assignment is not allowed in array expression"), refused, and `Refine`'s `Supp` leaves it out. `T[a, b]` is a `ref`, `Base.getindex(T, a, b)`. Eval refuses both calls with codes until vectors are values (R1017, R1018). A curly `H{T…}` in an expression is a call of `Core.apply_type` on the values (`curly_node`, #740), which `reval` runs by `Reflect.apply_type_d` on its process (`curly_r`, `apply_vals`; in Refine, `curly-any`, `vapply-sim`, `apply-step` and `proc-sim`). A call or a tuple with a splatted argument, `f(a, xs...)` or `(a, xs...)` (#2084), desugars to `Core._apply_iterate`'s call of the callee (`Core.tuple` for a tuple) and its arguments, each run of plain ones as one `Core.tuple` call and each splatted one's value, in order (`call_of`, `tuple_of`, `splat_call`, `splat_from`), which lowering calls with `Base.iterate` first, as JuliaLowering does (`splat_node`); a keyword among them isn't supported yet (Julia splats `Core.kwcall`). `reval` has no `_apply_iterate`, so `Refine`'s `Supp` leaves it out, as it does `Core.#new`, and `reval_agrees_with_lowered_code` skips a program with a splat (#2451). A tuple `(a, b)` is a call of `Core.tuple`,
 and `t[i]` one of `Base.getindex` (#378), `t` evaluated first and once. In an index, `end` and `begin`
 are `Base.lastindex` and `Base.firstindex` of `t`'s value, with the index's position for several
 indices (`lastindex(t, k)`), as Julia's lowering gives them (#417): `Ctx.target`, which a nested
@@ -289,10 +299,11 @@ it may be undefined; when neither can be, it names the slot in the call itself (
 the same (#368). A method that fills defaults calls its own function so, through `#self#` (`self_call`),
 which a method's scope binds to id 0, slot 1 of its code (`open_method`): 1.14's written contract that the
 method is recursive, and right when a parameter has the function's name (`f(f, y = 2) = f + y`). The
-defaults it fills are placed as 1.14's `optional_positional_defs` places them (`fill`): each but the last
-is a `let`'s variable around the rest, so its value is computed outside it (`f(a, b = b)` reads the outer
-`b`) and a later default sees it; the last is the call's last argument, so the parameters before it are
-read first (`h(x, y = (x = 10; 5))` passes the old `x`).
+defaults it fills (`fill`) each bind a `let` variable around the rest, except for the last, which runs
+in the call. Thus `f(a, b = b)` reads the outer `b` and a later default sees the new one. Before each
+`let`, `saved_call` saves the preceding arguments as SSA values (#3034, ADR 0001). In
+`h(x, y = (x = 2), z = x) = (x, y, z)`, `h(1)` gives `(1, 2, 2)`. Julia 1.14 reads the first
+argument too late and gives `(2, 2, 2)`.
 
 A method with static parameters (#1519), `f(x::S, y::Vector{T}) where {T, S<:Vector{T}}`, lowers as 1.14
 lowers it (`where_method`): the function declared, then each static parameter's `Core.TypeVar` call in
@@ -315,16 +326,16 @@ by `NamedTuple{names}`'s method (`partial_m`). A tuple is one when an element is
 method (`is_assign_e`), or when its only element is a `parameters` block. A name `x` is `x = x`, and a property
 `a.x` is `x = a.x` (`nt_kind`, `nt_name`, `nt_value`); the names never reach scopes. JuliaLowering's errors in its
 loop over the elements are rc1's, each a node of its own (`syntax_err k`) that `jl_first` finds while desugaring
-(scopes' `syntax_code k`; cli's `syntax_text`): a repeated name (0), an element that is none of these (1), a
-field whose left side is a property, an index, a tuple or a typed name (2), the first in the elements' order
-(`nt_err`). Refused (`bad`): a splat or a pair among the elements (rc1's `Base.merge`, #1239 C6), `(;)`
+(scopes' `syntax_code k`, whose code 3 is validation's, #2266; cli's `syntax_text`): a repeated name (0), an
+element that is none of these (1), a field whose left side is a property, an index, a tuple or a typed name
+(2), the first in the elements' order (`nt_err`). Refused (`bad`): a splat or a pair among the elements (rc1's `Base.merge`, #1239 C6), `(;)`
 (`Core.NamedTuple()`), a block beside other elements and what validation refuses before desugaring (a
 literal on the left, `(; 1)`).
 
 ## Resolved code as a tree (`specs/Reval.antt`, #336)
 
 A call of a global of Main or of a local (`call_r`, #656, #745) is `eval_ir`'s with no method bodies: the
-callee's value first (`callee_r`: `read_global`, Base's if Main doesn't bind the name or imports it, or
+callee's value first (`callee_r`: `read_global` at the state's version, `RState.at`, through the partition that covers it, #2877; Base's if Main doesn't bind the name or imports it, or
 `local_r`; its exception, before any argument), then the arguments' values, then the value called (`value_vals`, `value_call_r`, #667): a builtin's
 function, or a type that converts, is that builtin called by its name, and any other value isn't
 called (`unsupported`). The refinement proves it by `mcall-sim`, for any callee whose statement simulates
@@ -369,7 +380,7 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 ### The refinement theorem (`proofs/Refine.antt`, #336)
 
 **The theorem, `lower-refines`.**
-- **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, and run by `eval_ir` from a fresh frame in process `p`.
+- **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, embedded as `XCode`, and run by `eval_ir` from a fresh frame in process `p`.
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
 
@@ -469,7 +480,7 @@ Calls with keywords (#2046, option B): `eval` builds and interns the keywords' N
 
 A first worked use of the theorems above, from a program's bytes to what the binary does
 (`docs/design/proofs-about-programs.md`). `greater`: for every `Int64` in Main's `n`, `run_one` of
-`n + 1 > n` goes on with `true`, or `false` at `typemax(Int64)`, and leaves a process matching
+`n < n + 1` goes on with `true`, or `false` at `typemax(Int64)`, and leaves a process matching
 `eval`'s state, so nothing is printed. The front end and `eval` compute in the kernel (`eval-is`),
 one `grind` gives the Int64 fact (`succ-less`), and `stmt-runs` carries it to `run_one`. Lexing in
 the kernel opens `util/unicode`'s grapheme table, so `lower` names that crate directly.
@@ -477,7 +488,7 @@ the kernel opens `util/unicode`'s grapheme table, so `lower` names that crate di
 `proofs/Stable.antt` (#2112) states type stability semantically, as Jules's Def. 4.4(1) would be with
 a sound inference: `Stable In P x R`, every run of `x` on an input of kind `In` that goes on gives a
 value `R` accepts. `same-run` shows two "every fuel past `k`" claims name one value, so `stable-of`
-turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `n > 0 && n`
+turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `0 < n && n`
 stable for neither `Int64` nor `Bool`, from its runs at `n = 5` and `n = 0`.
 
 ### A type checker over M4 (`proofs/Check.antt`, #2127)
@@ -508,7 +519,7 @@ by induction on the nesting: from a state whose globals `g` types (`Typed`), `ev
 a value of type `t` and a state `g` still types, or throws, but never `StackOverflowError`. That last part
 is what `chk-stable` needs: `stmt-runs` claims nothing of a run that overflows. `chk-stable` makes every
 accepted statement `Stable` for its type; `greater-stable-chk` re-derives `Stable.greater-stable` from it,
-and `and-refused` shows the checker refuses `n > 0 && n`.
+and `and-refused` shows the checker refuses `0 < n && n`.
 
 Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
 `global n::Int64` declares it (Julia infers `Any` for an undeclared global); inside a statement, `x = e` is
@@ -537,6 +548,20 @@ Julia's "non-boolean used in boolean context", and the right side never runs (`n
 `tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
 `Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
 which binds exactly the declared globals.
+
+`proofs/CheckKw.antt` (#2937) gathers what the checker needs to type a keyword call `tnone` again: what
+each step of the tree evaluator's keyword call (`e.kwcall`) can give. `Post Q r` is `CheckSound`'s `Res2` on
+any state, a value meeting `Q` or an exception but `StackOverflowError`, with `post-bind`, `post-cond`,
+`post-elim`, `post-weaken` and `post-defs` (a step on the definitions, zoomed into the state, keeps the
+globals). `kw_type-safe`: the keywords' `NamedTuple` type (`kw_type_e`, which is `partial_named`,
+`partial_made` and `open_value`) is `open_value`'s value at the handle `partial_g` gave (`PartialTy`), with
+the globals kept, or a refusal. `value-safe`: that type called on the keyword values' tuple (`value_call ty
+(t ∷ [])`) keeps the globals or throws, but never `StackOverflowError`. `open_value` takes its open arm at
+the handle `partial_g` returned, since that handle holds the `UnionAll` put last (`partial-open`, from types'
+`intern_by-at`), so no builtin runs the type (`IsOpen`); `bare_ctor` constructs `NamedTuple{names,
+typeof(t)}(t)` (`partial_new`, `partial_typed`, `named_with`, `named_made`, `found`), whose exceptions are
+refusals and Julia's own errors, and ends in `convert_one`, which `value-safe` takes as a hypothesis
+(`ConvSafe`) until the conversions are proved.
 
 A top-level `x = e` re-declares `x` with `e`'s type from then on (layer 10, #2127's option 1a), as an untyped
 Julia global takes any value. `chk_top` is `chk` but for such a statement, whose type is `e`'s whatever `x`
@@ -579,17 +604,27 @@ as Base's, from a new process: the small prelude's methods, which a program then
 `function first(itr)` lowers as `function Base.first(itr)` does, a method on `typeof(Base.first)`. The
 statements run with Base open to them (eval's `pr.open_base`), so they may add a method of any of Base's
 functions, where a program may add only #2064's. They run in Base (module 1, `Process.current`): a name a
-statement binds (a helper such as `_findfirst_rec`) is Base's own (`Process.base_globals`), and each
+statement binds (a helper such as `_findfirst_rec`) is Base's own (`st.base_globals_of`, read through `Store`), and each
 statement's code and bodies are made Base's as they lower (`rn.home`, by `homes::home_ci`, as a user
 module's are: `Main.iterate` becomes `Base.iterate`, so a program's own `iterate` in Main never stands
-for Base's). At the end (`seal`) Base is sealed at the current world (`pr.seal_base`): the entries before
+for Base's), and their sites are moved past every program's (`homes::BASE_TEXT`, #2911), so that a report
+knows a method of Base's source from the program's. At the end (`seal`) Base is sealed at the current world (`pr.seal_base`): the entries before
 it are Base's, and what follows runs in Main. A run that binds a name in Main, changes Main's naming
 state, writes anything, or leaves a body that assigns a global or declares anything ends refused,
 `R10000`.
 
+Before the seal, Base's submodules are made (`in_sys`, eval's `md.sys_modules`, #2845) and the statements of
+`Base.Sys`'s source run in `Base.Sys` (`sys_run`, #3152), as rc1's `Base.jl:149` runs `osinfo.jl` there:
+`run_prelude` parts the text at a byte (`split_sys`, by each statement's start, `start_of`), the statements
+from it on `Sys`'s, which aren't renamed. Their code is `Sys`'s (`rn.home`), its sites Base's source's while
+Base is open (`homes::base_sited`), and their foreign calls go to the reference platform's binding
+(`platform::Reference` through `run_program_from_with`, ADR 0010), so `KERNEL`'s `ccall(:jl_get_UNAME, …)`
+is `:Linux`. `run_base` is `run_prelude` with no statements of `Sys`'s.
+
 `base_source::base_process` (`BaseSource.base_process`, #2748) is the process every run of a program
-starts from: the small prelude (`prelude/`, its README; `prelude_text::PRELUDE`, generated by
-`tools/typescript/src/prelude.ts`) parsed and run by `run_base` with the `cli` profile's depth and fuel. It
+starts from: the small prelude (`prelude/`, its README; `prelude_text::prelude()`, the concatenation of a
+constant for each of its files, generated with its spec `specs/PreludeText.antt` by
+`tools/typescript/src/prelude.ts`, #2988) parsed and run by `run_prelude`, from `SYS_FROM` on in `Base.Sys`, with the `cli` profile's depth and fuel. It
 lives here, below the command line, the drivers and the tests, so that each of them can start from it:
 the lower driver's `run` does (#2748), and `runs_from_the_prelude` checks that a program run from it
 reaches rc1's methods where a builtin defers.
@@ -641,7 +676,8 @@ kept in the global `#T` (`self_name`, a name no program can write, as a closure'
 types read with `#T` for `T` (`ren_types`); then `fill_struct`, which sets them and binds `T`. The struct's
 declaration is the binder its field types refer to, as 1.14's `resolve_typegroup` resolves its
 placeholder. The callees are qualified, so a
-program's own `convert` can't capture them; `function f end` to `declare_function f`,
+program's own `convert` can't capture them; `function f end` to `Core.declare_global(Main, :f, false)` (#2910: a
+method doesn't declare its name, so one on a type of Base's name is the type's), `declare_function f`,
 `latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
 again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
 `Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
@@ -680,7 +716,7 @@ binding, even one without a value. Callers with an explicit list of names use th
 search. Both have the list as their model.
 
 `name_all` names a list of `Naming`s in turn (`Control`'s `mapM`). `Gen` is `eval`'s: the process keeps
-Main's (`Process.naming`) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
+Main's (`st.naming_of`, in its store) across statements (#1578). The tests in `src/mangle_tests.rt` name rc1's
 programs' closures in rc1's order and compare with the names rc1 made. `gensym()` is not this: its
 counter is the process's (`src/symbol.c:129`), compared up to renaming (M12, #1448).
 
@@ -784,7 +820,7 @@ decision, if it is kept, or else to the gaps, with its issue.
   at a time, and checks that the machine paused at each event.
 - **A program through a binding** (#921, the maintainer's decision: keep the recursion, give it the
   environment binding): `run::advance_to(n, r, obs)` is `advance` with its events handed to `obs`, an
-  eval `Observer`, as they happen: on the machine at each pause, on the recursion as each step ends,
+  eval `Binding`, as they happen: on the machine at each pause, on the recursion as each step ends,
   inside calls and loops too (`run_one_to`, `run_code_to`, by eval's `eval_ir_to`/`eval_ir_in_to`). Its
   contract is `Taken` (`lemmas/Pause.antt`): the binding heard some events, and what the program had
   left to do is those events before what it has left, so both evaluators hand on the same events, in
@@ -807,8 +843,13 @@ decision, if it is kept, or else to the gaps, with its issue.
 - **A program whose `include`s its host loads** (#2355, layer 1): `run::begin_program_loading(root, fuel,
   top, p)` is a `Running` that stops before each top-level statement `include("path")` (a call of
   `include` on one string literal) in a module that has `include` (any but a `baremodule`): `advance` gives
-  `Going::Includes(path, statement, r, p)`, and the host runs the file in process `p`, then goes on with
-  `resume(r, w, q)`, `w` the file's last value and `q` the process it left. Each step keeps what
+  `Going::Needs(Load::File(path), statement, r, p)`, and the host runs the file in process `p`, then goes on
+  with `resume(r, w, q)`, `w` the file's last value and `q` the process it left. It also stops before each
+  top-level `using` or `import` that names a package not loaded (layer 6b; #3208 for `using P: x`, `import P`,
+  `import P.x`, `import P as Q` and `import P: x`, `rn.needs_package`; `rn.load_here`: no dots, not `Core`,
+  `Base` or `Main`, and no root module of that name, `pr.package_module`), with `Load::Package(name)`: the host
+  loads the package, and `after_load(&l, statement, r)` puts the statement back to run again and find it (`rn.again`;
+  `lemmas/Pause.antt`'s `reverse-again_kids` relates the code's order to the spec's). Each step keeps what
   `whole_in` (`specs/Run.antt`) says is left, an `Until`: the program's end, or the next `include` and what
   follows it (`proofs/Loading.antt`), and `whole_of`, with the `include` run as any other statement, as
   before. `put_back` hands a host that doesn't load the statement back. The test `includes_run_as_inlined`
@@ -866,6 +907,15 @@ decision, if it is kept, or else to the gaps, with its issue.
   two agree. `labelled_break_value.jl` agrees with Julia 1.14, and the random statements
   (`testing::statement`) that `reval_agrees_with_lowered_code` and `LowersWellFormed` check draw all five
   jumps.
+- **Names of only underscores read** (#2266): `_`, `__` and the like are write-only. Validation
+  (`valid_first`, in tree order with `&x`, before desugaring's errors) reports any `ref` of one, and `break
+  __`'s label, as rc1's "all-underscore identifiers are write-only and their values cannot be used in
+  expressions" (`under_read`, scopes' `syntax_code 3`). Assigning one reads nothing: `_ = v`, `for _ in xs`, a
+  `let` or `catch` variable, and a destructuring's pattern, which `valid_first` doesn't look in. So that
+  desugaring reads none itself, a `for`'s later specs don't copy one (`copies`), a keyword `_`'s value goes
+  to the body through the local `#_` (`kw_local`; the sorter still finds it by `:_`), and `(; _)` is an
+  invalid element. M4 (`proofs/Front.antt`) leaves such reads out, as `eval` reads one as a global. The
+  conformance programs `underscore_read.jl` and `underscore_read_top.jl` agree with Julia 1.14.
 - **`&x`** (#405): desugaring makes it `invalid`, and `first_err` reports it ahead of every syntax error
   of its statement but validation's earlier ones (a `const` or a top-level-only form in a function before
   it, #2353), as JuliaLowering does; a call whose keyword names repeat is marked
@@ -927,8 +977,8 @@ decision, if it is kept, or else to the gaps, with its issue.
 - **Lowering end to end** (`src/lower_tests.rt`, with `expect` and `check`): programs lowered,
   well formed and run by `eval_ir` (calls and globals, `&&`, `||`, chains, `if`, `elseif`, `?:`,
   `let`, `while` with `break` and `continue`, Julia's soft scope in a file, `UndefVarError`s); and the
-  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ lower` gives the tree
-  evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
+  property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ embed ∘ lower` gives the
+  tree evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
 - **Definitions' operands are arguments** (#1925): a `Main` global that a definition passes to
   `define_method`, `declare_type`, `declare_struct` or `new` (a parameter's or field's type, a curly's

@@ -87,12 +87,14 @@ pub enum PType {
     Curly(Vec<TNode>),
     /// The last parameter takes the rest of a call's arguments (#739): `ys...`, `Vararg{Any}`.
     VaAny,
-    /// `ys::T...`, `Vararg{T}`, with `T` a name.
-    Va(Vec<u8>),
+    /// `ys::T...`, `Vararg{T}`, with `T` a name or computed type.
+    Va(Vec<TNode>),
     /// A type only Core's path names, `x::Core.Builtin` (#1650).
     CoreType(Vec<u8>),
     /// The type of Base's function `f`, `typeof(Base.f)` (#2064): a method's callee by Base's path.
     Fn(Vec<u8>),
+    /// The type of Core's function `f`, `typeof(Core.f)` (#1851): a keyword sorter's callee, `Core.kwcall`.
+    CoreFn(Vec<u8>),
 }
 
 impl Model for PType {
@@ -103,6 +105,7 @@ impl Model for PType {
     ghost Va = { ds.tva };
     ghost CoreType = { ds.tcore };
     ghost Fn = { ds.tfn };
+    ghost CoreFn = { ds.tcorefn };
 }
 
 /// A type's node, copied.
@@ -156,11 +159,7 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
         }
         Some(PType::Curly(ns)) => Some(PType::Curly(copy_nodes(ns))),
         Some(PType::VaAny) => Some(PType::VaAny),
-        Some(PType::Va(x)) => {
-            let mut out: Vec<u8> = Vec::new();
-            base::print::append(&mut out, x);
-            Some(PType::Va(out))
-        }
+        Some(PType::Va(ns)) => Some(PType::Va(copy_nodes(ns))),
         Some(PType::CoreType(x)) => {
             let mut out: Vec<u8> = Vec::new();
             base::print::append(&mut out, x);
@@ -170,6 +169,11 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
             let mut out: Vec<u8> = Vec::new();
             base::print::append(&mut out, x);
             Some(PType::Fn(out))
+        }
+        Some(PType::CoreFn(x)) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            Some(PType::CoreFn(out))
         }
         None => None,
     }
@@ -257,7 +261,7 @@ pub enum Core {
     TypeDecl(Vec<u8>, Option<Vec<u8>>),
     /// `struct t <: s … end` (#740): where it starts, the type's name, its supertype's, whether it is
     /// mutable, its fields' names and types.
-    StructDecl(usize, Vec<u8>, Option<Vec<u8>>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool),
+    StructDecl(usize, Vec<u8>, Option<PType>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool),
     /// `const x = v` (#1867): `x` declared constant to the value bound to `#const`.
     ConstDecl(Vec<u8>),
     /// `x::T` declared (#2351, #2080): the name and its type's expression, unevaluated.
@@ -526,6 +530,10 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         match rest.pop() {
             Some(l) => match rest.pop() {
                 Some(v) => {
+                    // `(; a, b::T) = v` (#3126): property destructuring.
+                    if is_props(&l) {
+                        return props_of(n, sp, l, dsg(n, v));
+                    }
                     // `x::T = v` (#2351, #2080): `x` declared of type `T`, then assigned.
                     if is_typed_name(&l) {
                         return typed_assign(n, sp, l, dsg(n, v));
@@ -537,8 +545,7 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                     }
                     // `f(x::T) where T = …` (#1519): a method with static parameters.
                     if is_where(&l) {
-                        let value = dsg(n, v);
-                        return def_where(n, sp.start, l, value);
+                        return def_where(n, sp.start, l, v);
                     }
                     // `a[i, …] = v` (#2090, #2457): `Base.setindex!`, in JuliaLowering's order.
                     if doc_root(Head::Ref, &l) {
@@ -1691,6 +1698,10 @@ fn copies(cs: Vec<Vec<u8>>, inner: Core) -> Core
         return Core::Scope(Kind::Neutral, Box::new(inner));
     }
     let c = rest.remove(0);
+    // A placeholder isn't copied: no program reads one (#2266).
+    if placeholder(&c) {
+        return copies(rest, inner);
+    }
     let within = if rest.len() == 0 { inner } else { copies(rest, inner) };
     Core::LetIn(Kind::Neutral, c.clone(), Box::new((Core::Ref(c), within)))
 }
@@ -1964,6 +1975,77 @@ fn macro_name_of(e: &Expr) -> Option<Vec<u8>>
     }
 }
 
+/// `Base.Experimental`, as a dotted path (`ds.experimental_path`, #3251).
+fn experimental_path(e: &Expr) -> bool
+    ensures { result ≡ ds.experimental_path e.now }
+{
+    if let Expr::App(p) = e {
+        if let (Expr::App(q), Expr::Quoted(x)) = (&p.0, &p.1) {
+            if let (Expr::Head(h, _), Expr::Sym(b, _), Expr::Sym(t, _)) = (&q.0, &q.1, &**x) {
+                return same_head(*h, Head::Token(TokenKind::Dot)) & same(b, b"Base") & same(t, b"Experimental");
+            }
+        }
+    }
+    false
+}
+
+/// `Base.Experimental.@x`, the macro's name, `x` given with its `@` (`ds.experimental_macro`, #3251).
+fn experimental_macro(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.experimental_macro x.now e.now }
+{
+    if let Expr::App(p) = e {
+        if let (Expr::App(q), Expr::Quoted(y)) = (&p.0, &p.1) {
+            if let (Expr::Head(h, _), Expr::Sym(t, _)) = (&q.0, &**y) {
+                return same_head(*h, Head::Token(TokenKind::Dot)) & same(t, x) & experimental_path(&q.1);
+            }
+        }
+    }
+    false
+}
+
+/// A decimal integer literal of at most 18 digits, an `Int` whatever its value (`ds.small_int`, #3251).
+fn small_int(e: &Expr) -> bool
+    ensures { result ≡ ds.small_int e.now }
+{
+    match e {
+        Expr::Lit(Lit::Int(_, v), _) => (v.base == 10) & (v.digits <= 18),
+        _ => false,
+    }
+}
+
+/// A decimal integer literal from 1 to 4, unsigned, as rc1's `@max_methods n` takes (`ds.method_level`,
+/// #3267).
+fn method_level(e: &Expr) -> bool
+    ensures { result ≡ ds.method_level e.now }
+{
+    match e {
+        Expr::Lit(Lit::Int(s, v), _) => {
+            let n = &v.value;
+            !*s & (v.base == 10)
+                & (n.equal(&Nat::from_u64(1)) | n.equal(&Nat::from_u64(2)) | n.equal(&Nat::from_u64(3)) | n.equal(&Nat::from_u64(4)))
+        }
+        _ => false,
+    }
+}
+
+/// A macro call's name and arguments, last first, that are `Base.Experimental.@optlevel n` or
+/// `@max_methods n`, settings only a compiler reads (`ds.inert_meta_of`, #3251, #3267).
+fn inert_meta_args(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.inert_meta_of (reverse rev.now) }
+{
+    match rev.split_last() {
+        Some((m, init)) => match init.split_last() {
+            Some((x, rest)) => if rest.len() == 0 {
+                (experimental_macro(b"@optlevel", m) & small_int(x)) | (experimental_macro(b"@max_methods", m) & method_level(x))
+            } else {
+                false
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
 /// `@nospecialize` or `@specialize` (`ds.specialize_name`, #2077).
 fn specialize_name(t: &[u8]) -> bool
     ensures { result ≡ ds.specialize_name t.now }
@@ -2102,6 +2184,21 @@ fn param_splat(rev: Vec<Expr>) -> Core
     }
 }
 
+/// The splat wraps the type once. Keep its nodes for static parameter lookup.
+fn splat_type(x: Vec<u8>, t: Expr) -> Core
+    ensures { result ≡ ds.splat_type x t }
+{
+    match ptype_of(t) {
+        Some(PType::Name(n)) => {
+            let mut ns = Vec::new();
+            ns.push(TNode::Name(n));
+            Core::Param(x, Some(PType::Va(ns)))
+        }
+        Some(PType::Curly(ns)) => Core::Param(x, Some(PType::Va(ns))),
+        _ => Core::Bad,
+    }
+}
+
 /// `ys::T...`'s parts, given the latest first (`ds.splat_typed`); `::T...`'s, unnamed (#2078).
 fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.splat_typed sp (reverse rev) }
@@ -2109,7 +2206,7 @@ fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     if rest.len() == 1 {
         return match rest.pop() {
-            Some(Expr::Sym(t, _)) => Core::Param(unused_name(sp), Some(PType::Va(t))),
+            Some(t) => splat_type(unused_name(sp), t),
             _ => Core::Bad,
         };
     }
@@ -2118,7 +2215,7 @@ fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
     }
     match rest.pop() {
         Some(Expr::Sym(x, _)) => match rest.pop() {
-            Some(Expr::Sym(t, _)) => Core::Param(x, Some(PType::Va(t))),
+            Some(t) => splat_type(x, t),
             _ => Core::Bad,
         },
         _ => Core::Bad,
@@ -2359,6 +2456,39 @@ fn ptype_of(e: Expr) -> Option<PType>
     }
 }
 
+/// `Vararg{T}`'s `T`, a name (`ds.vararg_elem`, #2978): a parameter of that type takes the rest of a call's
+/// arguments, as `x::T...` does.
+fn vararg_elem(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.vararg_elem e.now }
+{
+    match e {
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Sym(t, _)) => match (&q.0, &q.1) {
+                (Expr::Head(h, _), Expr::Sym(v, _)) => {
+                    if same_head(*h, Head::Curly) & same(v, b"Vararg") { Some(t.clone()) } else { None }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A named or unnamed parameter's type (`ds.vtype_of`): `Vararg{T}`, or `ptype_of`'s.
+fn vtype_of(e: Expr) -> Option<PType>
+    ensures { result ≡ ds.vtype_of e }
+{
+    match vararg_elem(&e) {
+        Some(u) => {
+            let mut ns = Vec::new();
+            ns.push(TNode::Name(u));
+            Some(PType::Va(ns))
+        }
+        None => ptype_of(e),
+    }
+}
+
 /// `x::T`'s parts, given the latest first (`ds.param_typed`); `::T`'s, unnamed (#2078).
 fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.param_typed sp (reverse rev) }
@@ -2366,7 +2496,7 @@ fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     if rest.len() == 1 {
         return match rest.pop() {
-            Some(t) => match ptype_of(t) {
+            Some(t) => match vtype_of(t) {
                 Some(p) => Core::Param(unused_name(sp), Some(p)),
                 None => Core::Bad,
             },
@@ -2378,7 +2508,7 @@ fn param_typed(sp: Span, rev: Vec<Expr>) -> Core
     }
     match rest.pop() {
         Some(Expr::Sym(x, _)) => match rest.pop() {
-            Some(t) => match ptype_of(t) {
+            Some(t) => match vtype_of(t) {
                 Some(p) => Core::Param(x, Some(p)),
                 None => Core::Bad,
             },
@@ -2735,7 +2865,7 @@ fn lambda_of(n: u64, f: Vec<u8>, at: usize, ps: Vec<Expr>, body: Core) -> Core
     ensures { result ≡ ds.lambda_of (ds.dsg n) f at ps body }
 {
     match destructs(n, &ps, body) {
-        Some(b) => Core::Lambda(f, at, Box::new((lambda_params(in_order(ps)), b))),
+        Some(b) => Core::Lambda(f, at, Box::new((lambda_params(unplace_rev(&in_order(ps))), b))),
         None => Core::Bad,
     }
 }
@@ -3674,21 +3804,24 @@ fn do_spine(n: u64, l: Expr, h: Expr, crev: Vec<Expr>) -> Core
 }
 
 /// The method of a call's parts, given the latest first (`ds.def_args`), or with defaults its methods
-/// (#739).
+/// (#739), or with keywords its methods (#1851).
 fn def_args(n: u64, at: usize, rev: Vec<Expr>, body: Core) -> Core
     ensures { result ≡ ds.def_args (ds.dsg n) at (reverse rev) body }
 {
     let mut rest = rev;
     match rest.pop() {
         Some(Expr::Sym(f, _)) => {
-            if has_default(&rest) {
-                defaults_with(n, f, at, Vec::new(), rest, body)
+            let ps = unplace_rev(&rest);
+            if kwd_first(&ps) {
+                kwd_def(n, f, at, ps, body)
+            } else if has_default(&ps) {
+                defaults_with(n, f, at, Vec::new(), ps, body)
             } else {
-                Core::Method(f, at, Box::new((params_from(Core::Head(Head::Tuple), rest), body)))
+                Core::Method(f, at, Box::new((params_from(Core::Head(Head::Tuple), ps), body)))
             }
         }
         // A call method (#1850): `(q::Q)(params…)`.
-        Some(c) => call_def(n, at, c, rest, body),
+        Some(c) => call_def(n, at, c, unplace_rev(&rest), body),
         None => Core::Bad,
     }
 }
@@ -3721,6 +3854,19 @@ pub fn is_base_fn(x: &[u8]) -> bool
     }
 }
 
+/// Whether `Base.f(…) = …` may name `f` as its callee (`ds.base_callee`, #3259): a function of eval's
+/// Base, or a name it holds no value for, read when the method is defined (Base's own source's function,
+/// or the read's refusal, R2500 or R1586).
+fn base_callee(x: &[u8]) -> bool
+    ensures { result ≡ ds.base_callee x.now }
+{
+    match eval::eval::base_name(x) {
+        base::values::Outcome::Ok(base::values::Value::Function(_, _)) => true,
+        base::values::Outcome::Ok(_) => false,
+        base::values::Outcome::Thrown(_) => true,
+    }
+}
+
 /// A method's callee by Base's path, its parts given the latest first (`ds.base_self`, #2064): `#self#`,
 /// of the type of Base's function.
 fn base_self(rev: Vec<Expr>) -> Core
@@ -3747,7 +3893,7 @@ fn base_self_of(m: Expr, q: Expr) -> Core
         Expr::Sym(mm, _) => match q {
             Expr::Quoted(x) => match *x {
                 Expr::Sym(f, _) => {
-                    if same(&mm, b"Base") & is_base_fn(&f) {
+                    if same(&mm, b"Base") & base_callee(&f) {
                         Core::Param(b"#self#".to_vec(), Some(PType::Fn(f)))
                     } else {
                         Core::Bad
@@ -3797,6 +3943,137 @@ fn call_def(n: u64, at: usize, c: Expr, rev: Vec<Expr>, body: Core) -> Core
         };
     }
     Core::Method(Vec::new(), at, Box::new((params_from(app(Core::Head(Head::Tuple), self_param(c)), rev), body)))
+}
+
+// ---- Placeholders (#1055)
+
+/// Whether a name is only underscores (`ds.all_under`).
+fn all_under(x: &[u8]) -> bool
+    ensures { result ≡ ds.all_under x.now }
+{
+    match x.split_first() {
+        None => true,
+        Some((c, rest)) => (*c == 95) & all_under(rest),
+    }
+}
+
+/// Whether a parameter's name is a placeholder, `_` or `__` (`ds.placeholder`, #1055).
+fn placeholder(x: &[u8]) -> bool
+    ensures { result ≡ ds.placeholder x.now }
+{
+    match x.split_first() {
+        None => false,
+        Some((c, rest)) => (*c == 95) & all_under(rest),
+    }
+}
+
+/// The local that holds a keyword's value on its way to the body (`ds.kw_local`, #2266): its name, or `#` and
+/// a placeholder's, which no program writes.
+fn kw_local(k: &[u8]) -> Vec<u8>
+    ensures { result ≡ ds.kw_local k.now }
+{
+    if placeholder(k) {
+        let mut out = b"#".to_vec();
+        out.extend_from_slice(k);
+        out
+    } else {
+        k.to_vec()
+    }
+}
+
+/// A parameter's name, renamed if it is a placeholder (`ds.unplace_name`).
+fn unplace_name(e: Expr) -> Expr
+    ensures { result ≡ ds.unplace_name e }
+{
+    match e {
+        Expr::Sym(x, sp) => {
+            if placeholder(&x) { Expr::Sym(unused_name(sp), sp) } else { Expr::Sym(x, sp) }
+        }
+        other => other,
+    }
+}
+
+/// `x::T`'s name renamed, or a name (`ds.unplace_typed`).
+fn unplace_typed(e: Expr) -> Expr
+    ensures { result ≡ ds.unplace_typed e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, t) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (g, x) = *q;
+                    match g {
+                        Expr::Head(h, sp) => {
+                            if same_head(h, Head::Token(TokenKind::ColonColon)) {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), unplace_name(x)))), t)))
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, sp), x))), t)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, x))), t))),
+                    }
+                }
+                other => Expr::App(Box::new((other, t))),
+            }
+        }
+        other => unplace_name(other),
+    }
+}
+
+/// `x...`'s name renamed, or a typed name's (`ds.unplace_splat`).
+fn unplace_splat(e: Expr) -> Expr
+    ensures { result ≡ ds.unplace_splat e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            match f {
+                Expr::Head(h, sp) => {
+                    if same_head(h, Head::Splat) {
+                        Expr::App(Box::new((Expr::Head(h, sp), unplace_typed(x))))
+                    } else {
+                        Expr::App(Box::new((Expr::Head(h, sp), x)))
+                    }
+                }
+                other => unplace_typed(Expr::App(Box::new((other, x)))),
+            }
+        }
+        other => unplace_typed(other),
+    }
+}
+
+/// A parameter with a placeholder's name renamed (`ds.unplace`, #1055).
+fn unplace(e: Expr) -> Expr
+    ensures { result ≡ ds.unplace e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, v) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (g, x) = *q;
+                    match g {
+                        Expr::Kw => Expr::App(Box::new((Expr::App(Box::new((Expr::Kw, unplace_splat(x)))), v))),
+                        other => unplace_splat(Expr::App(Box::new((Expr::App(Box::new((other, x))), v)))),
+                    }
+                }
+                other => unplace_splat(Expr::App(Box::new((other, v)))),
+            }
+        }
+        other => unplace_splat(other),
+    }
+}
+
+/// The parameters given the latest first, each with a placeholder's name renamed (`ds.unplace`'s `map`).
+fn unplace_rev(rev: &[Expr]) -> Vec<Expr>
+    ensures { reverse result ≡ map ds.unplace (reverse rev.now) }
+{
+    let mut out: Vec<Expr> = Vec::new();
+    for a in rev {
+        out.push(unplace(ast::copy_expr(a)));
+    }
+    out
 }
 
 // ---- Defaults (#739)
@@ -3922,8 +4199,30 @@ fn name_of(f: &[u8]) -> Vec<u8>
     v
 }
 
-/// The call `g`, given the defaults a method doesn't take (`ds.fill`): each but the last a `let`'s
-/// variable, the last the call's last argument.
+/// The forwarding call with each new argument saved, and its SSA bindings in order (`ds.saved_call`).
+fn saved_call(g: Core) -> (Core, Vec<(Vec<u8>, Core)>)
+    ensures { result ≡ ds.saved_call g }
+{
+    match g {
+        Core::App(p) => {
+            let (f, a) = *p;
+            match a {
+                Core::Ref(x) => {
+                    let (call, mut bs) = saved_call(f);
+                    let mut k = b"#arg#".to_vec();
+                    k.extend_from_slice(&x);
+                    bs.push((k.clone(), Core::Ref(x)));
+                    (app(call, Core::SsaRef(k)), bs)
+                }
+                other => (app(f, other), Vec::new()),
+            }
+        }
+        other => (other, Vec::new()),
+    }
+}
+
+/// The call with all missing arguments (`ds.fill`). Read the earlier arguments before a default
+/// can assign any of them (#3034). The last default runs in the call itself.
 fn fill(n: u64, g: Core, post: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
     ensures { result ≡ ds.fill (ds.dsg n) g post.now }
 {
@@ -3934,8 +4233,9 @@ fn fill(n: u64, g: Core, post: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
             if rest.len() == 0 {
                 app(g, v)
             } else {
-                let inner = fill(n, app(g, Core::Ref(x.0.clone())), rest);
-                Core::LetIn(Kind::Hard, x.0.clone(), Box::new((v, inner)))
+                let (call, bs) = saved_call(g);
+                let inner = fill(n, app(call, Core::Ref(x.0.clone())), rest);
+                ssa_lets(bs, Core::LetIn(Kind::Hard, x.0.clone(), Box::new((v, inner))))
             }
         }
     }
@@ -3959,10 +4259,10 @@ fn methods_split(n: u64, f: &[u8], at: usize, req: &[(Vec<u8>, Option<PType>)], 
     Core::Seq(Box::new((short, rest)))
 }
 
-/// A definition with defaults, given the parameters required before those written, and those given the
-/// latest first (`ds.defaults_with`): its methods, or unsupported.
-fn defaults_with(n: u64, f: Vec<u8>, at: usize, req0: Vec<(Vec<u8>, Option<PType>)>, rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.defaults_with (ds.dsg n) f at req0 (reverse rev) body }
+/// Parameters scanned, given the latest first, after those required before them (`ds.scan`): those
+/// required, those with defaults, and whether each is a name or a typed name, none required after a default.
+fn scan_rev(req0: Vec<(Vec<u8>, Option<PType>)>, rev: Vec<Expr>) -> (Vec<(Vec<u8>, Option<PType>)>, Vec<(Vec<u8>, Option<PType>, Expr)>, bool)
+    ensures { result ≡ ds.scan (req0, [], true) (reverse rev) }
 {
     let mut req = req0;
     let mut opt: Vec<(Vec<u8>, Option<PType>, Expr)> = Vec::new();
@@ -3977,10 +4277,484 @@ fn defaults_with(n: u64, f: Vec<u8>, at: usize, req0: Vec<(Vec<u8>, Option<PType
             None => {}
         }
     }
+    (req, opt, ok)
+}
+
+/// A definition with defaults, given the parameters required before those written, and those given the
+/// latest first (`ds.defaults_with`): its methods, or unsupported.
+fn defaults_with(n: u64, f: Vec<u8>, at: usize, req0: Vec<(Vec<u8>, Option<PType>)>, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.defaults_with (ds.dsg n) f at req0 (reverse rev) body }
+{
+    let (req, opt, ok) = scan_rev(req0, rev);
     if !ok {
         return Core::Bad;
     }
     methods_split(n, &f, at, &req, &opt, 0, body)
+}
+
+// ---- Keyword methods (#1851, docs/design/keywords.md)
+
+/// The body method's name until closure naming names it (`ds.kwd_mark`): `@`, where the definition starts,
+/// `#`, then the function's name.
+fn kwd_mark(f: &[u8], at: usize) -> Vec<u8>
+    ensures { result ≡ ds.kwd_mark f.now at }
+{
+    let mut out = b"@".to_vec();
+    push_decimal(&mut out, at as u64);
+    out.push(35);
+    base::print::append(&mut out, f);
+    out
+}
+
+/// Whether a name is a body method's mark (`ds.is_kwd_mark`): it starts with `@`.
+pub(crate) fn is_kwd_mark(f: &[u8]) -> bool
+    ensures { result ≡ ds.is_kwd_mark f.now }
+{
+    match f.split_first() {
+        None => false,
+        Some((c, _)) => *c == 64,
+    }
+}
+
+/// The type of the module's function `f`, `typeof(f)` (`ds.kwd_self`): the body method's `#self#`.
+fn kwd_self(f: &[u8]) -> PType
+    ensures { result ≡ ds.kwd_self f.now }
+{
+    let mut ns: Vec<TNode> = Vec::new();
+    ns.push(TNode::Name(b"typeof".to_vec()));
+    ns.push(TNode::Name(name_of(f)));
+    ns.push(TNode::Call(1));
+    PType::Curly(ns)
+}
+
+/// The body method's parameters (`ds.kwd_sig`): the keywords, `#self#`, then the positional ones.
+fn kwd_sig(f: &[u8], ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.kwd_sig f.now ks.now req.now opt.now }
+{
+    let mut g = Core::Head(Head::Tuple);
+    for k in ks {
+        g = app(g, Core::Param(k.0.clone(), copy_ptype(&k.1)));
+    }
+    g = app(g, Core::Param(b"#self#".to_vec(), Some(kwd_self(f))));
+    for r in req {
+        g = app(g, Core::Param(r.0.clone(), copy_ptype(&r.1)));
+    }
+    for o in opt {
+        g = app(g, Core::Param(o.0.clone(), copy_ptype(&o.1)));
+    }
+    g
+}
+
+/// Whether a parameter's type is a vararg's, `xs...` (`ds.va_type`).
+fn va_type(t: &Option<PType>) -> bool
+    ensures { result ≡ ds.va_type t.now }
+{
+    match t {
+        Some(PType::VaAny) => true,
+        Some(PType::Va(_)) => true,
+        _ => false,
+    }
+}
+
+/// The body method `m` called with `x` splatted after the tuple `t` (`ds.va_splat`, #3138).
+fn va_splat(m: &[u8], t: Core, x: &[u8]) -> Core
+    ensures { result ≡ ds.va_splat m.now t x.now }
+{
+    let f = app(app(Core::Head(Head::Call), Core::CoreRef(b"_apply_iterate".to_vec())), Core::Ref(name_of(m)));
+    app(app(f, t), Core::Ref(name_of(x)))
+}
+
+/// The body's call, its arguments so far a call `c` and a tuple `t`, with `opt`'s values (`ds.va_opt`).
+fn va_opt(m: &[u8], c: Core, t: Core, opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.va_opt m.now c t opt.now }
+{
+    match opt.split_first() {
+        None => c,
+        Some((x, rest)) => {
+            if (rest.len() == 0) & va_type(&x.1) {
+                va_splat(m, t, &x.0)
+            } else {
+                va_opt(m, app(c, Core::Ref(x.0.clone())), app(t, Core::Ref(x.0.clone())), rest)
+            }
+        }
+    }
+}
+
+/// The same, with `req`'s values, then `opt`'s (`ds.va_req`).
+fn va_req(m: &[u8], c: Core, t: Core, req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.va_req m.now c t req.now opt.now }
+{
+    match req.split_first() {
+        None => va_opt(m, c, t, opt),
+        Some((x, rest)) => {
+            if (rest.len() == 0) & (opt.len() == 0) & va_type(&x.1) {
+                va_splat(m, t, &x.0)
+            } else {
+                va_req(m, app(c, Core::Ref(x.0.clone())), app(t, Core::Ref(x.0.clone())), rest, opt)
+            }
+        }
+    }
+}
+
+/// The body method `m` called with the keywords' values, `#self#`, then the positional parameters, a last
+/// one that takes the rest splatted (`ds.kwd_call`, #3138).
+fn kwd_call(s: &[u8], m: &[u8], ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.kwd_call s.now m.now ks.now req.now opt.now }
+{
+    let mut g = app(Core::Head(Head::Call), Core::Ref(name_of(m)));
+    let mut t = app(Core::Head(Head::Call), Core::CoreRef(b"tuple".to_vec()));
+    for k in ks {
+        g = app(g, Core::Ref(kw_local(&k.0)));
+        t = app(t, Core::Ref(kw_local(&k.0)));
+    }
+    g = app(g, Core::Ref(name_of(s)));
+    t = app(t, Core::Ref(name_of(s)));
+    va_req(m, g, t, req, opt)
+}
+
+/// Each keyword bound to its default by a hard `let`, in order, around the call `c` (`ds.kwd_lets`).
+fn kwd_lets(n: u64, c: Core, ks: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.kwd_lets (ds.dsg n) c ks.now }
+{
+    match ks.split_first() {
+        None => c,
+        Some((x, rest)) => {
+            let v = dsg(n, ast::copy_expr(&x.2));
+            let inner = kwd_lets(n, c, rest);
+            Core::LetIn(Kind::Hard, kw_local(&x.0), Box::new((v, inner)))
+        }
+    }
+}
+
+// ---- The keyword sorters (#1851, layer c)
+
+/// A keyword's declared type as written, from its spine (`ds.typed_shape`): `k::T`'s `T`.
+fn typed_shape(h: Expr, rev: Vec<Expr>) -> Option<Expr>
+    ensures { result ≡ ds.typed_shape h (reverse rev) }
+{
+    match h {
+        Expr::Head(hd, _) => {
+            if !(same_head(hd, Head::Token(TokenKind::ColonColon)) & (rev.len() == 2)) {
+                return None;
+            }
+            let mut rest = rev;
+            let _ = rest.pop();
+            rest.pop()
+        }
+        _ => None,
+    }
+}
+
+/// A keyword parameter's declared type as written, from its spine (`ds.kw_shape_type`): `k::T = v`'s `T`.
+fn kw_shape_type(h: Expr, rev: Vec<Expr>) -> Option<Expr>
+    ensures { result ≡ ds.kw_shape_type h (reverse rev) }
+{
+    let kw = match &h {
+        Expr::Kw => true,
+        _ => false,
+    };
+    if !(kw & (rev.len() == 2)) {
+        return None;
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(p) => {
+            let (h2, rev2) = spine(unspec(p));
+            typed_shape(h2, rev2)
+        }
+        None => None,
+    }
+}
+
+/// A keyword parameter's declared type as written (`ds.kw_type`); none for an untyped one.
+fn kw_type(p: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.kw_type p.now }
+{
+    let (h, rev) = spine(unspec(ast::copy_expr(p)));
+    kw_shape_type(h, rev)
+}
+
+/// The keywords' declared types, given the keyword parameters the latest first (`ds.kw_type` of each, in order).
+fn kw_types(rev: &[Expr]) -> Vec<Option<Expr>>
+    ensures { result ≡ map ds.kw_type (reverse rev.now) }
+{
+    match rev.split_last() {
+        None => Vec::new(),
+        Some((p, init)) => {
+            let mut out: Vec<Option<Expr>> = Vec::new();
+            out.push(kw_type(p));
+            let mut rest = kw_types(init);
+            out.append(&mut rest);
+            out
+        }
+    }
+}
+
+/// A sorter's parameters (`ds.kws_req`, then `req`): `Core.kwcall` itself, the keywords' `NamedTuple`, and
+/// `#kwself#`, the function `f`; then the positional ones required.
+fn kws_req(f: &[u8], req: Vec<(Vec<u8>, Option<PType>)>) -> Vec<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.kws_req f.now ++ req }
+{
+    let mut out: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+    out.push((b"#kwcall_self#".to_vec(), Some(PType::CoreFn(b"kwcall".to_vec()))));
+    out.push((b"#kws#".to_vec(), None));
+    out.push((b"#kwself#".to_vec(), Some(kwd_self(f))));
+    let mut rest = req;
+    out.append(&mut rest);
+    out
+}
+
+/// `Core.f(#kws#, :k)` (`ds.kws_field`).
+fn kws_field(f: &[u8], k: &[u8]) -> Core
+    ensures { result ≡ ds.kws_field f.now k.now }
+{
+    let c = app(Core::Head(Head::Call), Core::CoreRef(name_of(f)));
+    app(app(c, Core::Ref(b"#kws#".to_vec())), Core::Quoted(name_of(k)))
+}
+
+/// The keyword `k`'s value checked against its declared type, written `te` (`ds.kws_checked`): rc1's
+/// `TypeError(Symbol("keyword argument"), :k, T, v)` for one of another type. The type is read twice, as
+/// 1.14 reads it.
+fn kws_checked(n: u64, k: &[u8], te: &Expr) -> Core
+    ensures { result ≡ ds.kws_checked k.now (ds.dsg n te.now) }
+{
+    let isa = app(app(app(Core::Head(Head::Call), Core::CoreRef(b"isa".to_vec())), Core::SsaRef(b"#kwtmp#".to_vec())), dsg(n, ast::copy_expr(te)));
+    let mut err = app(Core::Head(Head::Call), Core::CoreRef(b"TypeError".to_vec()));
+    err = app(app(err, Core::Quoted(b"keyword argument".to_vec())), Core::Quoted(name_of(k)));
+    err = app(app(err, dsg(n, ast::copy_expr(te))), Core::SsaRef(b"#kwtmp#".to_vec()));
+    let thrown = app(app(Core::Head(Head::Call), Core::CoreRef(b"throw".to_vec())), err);
+    let branch = app(app(app(Core::Head(Head::Token(TokenKind::KwIf)), isa), Core::SsaRef(b"#kwtmp#".to_vec())), thrown);
+    Core::SsaLet(b"#kwtmp#".to_vec(), Box::new((kws_field(b"getfield", k), branch)))
+}
+
+/// The keyword `k`'s value (`ds.kws_value`): as passed, checked where its type `t` is declared; or its
+/// default `v`.
+fn kws_value(n: u64, k: &[u8], v: &Expr, t: &Option<Expr>) -> Core
+    ensures { result ≡ ds.kws_value (ds.dsg n) k.now v.now t.now }
+{
+    let got = match t {
+        Some(te) => kws_checked(n, k, te),
+        None => kws_field(b"getfield", k),
+    };
+    let dv = dsg(n, ast::copy_expr(v));
+    app(app(app(Core::Head(Head::Token(TokenKind::KwIf)), kws_field(b"isdefined", k)), got), dv)
+}
+
+/// Each keyword bound to its value by a hard `let`, in order, around `c`, its declared type the next of `ts`
+/// (`ds.kws_binds`).
+fn kws_binds(n: u64, c: Core, ks: &[(Vec<u8>, Option<PType>, Expr)], ts: &[Option<Expr>]) -> Core
+    ensures { result ≡ ds.kws_binds (ds.dsg n) c ks.now ts.now }
+{
+    match ks.split_first() {
+        None => c,
+        Some((x, rest)) => match ts.split_first() {
+            None => {
+                let v = kws_value(n, &x.0, &x.2, &None);
+                Core::LetIn(Kind::Hard, kw_local(&x.0), Box::new((v, kws_binds(n, c, rest, ts))))
+            }
+            Some((t, trest)) => {
+                let v = kws_value(n, &x.0, &x.2, t);
+                Core::LetIn(Kind::Hard, kw_local(&x.0), Box::new((v, kws_binds(n, c, rest, trest))))
+            }
+        },
+    }
+}
+
+/// The sorter's end (`ds.kws_tail`): `Base.kwerr(#kws#, #kwself#, x…)` unless every name `#kws#` has is a
+/// keyword's, as `isempty(Base.diff_names(Base.keys(#kws#), (:k, …)))` decides; then the body's call `c`.
+fn kws_tail(ks: &[(Vec<u8>, Option<PType>, Expr)], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)], c: Core) -> Core
+    ensures { result ≡ ds.kws_tail ks.now req.now opt.now c }
+{
+    let mut names = Core::Head(Head::Tuple);
+    for k in ks {
+        names = app(names, Core::Quoted(k.0.clone()));
+    }
+    let keys = app(app(Core::Head(Head::Call), Core::TopRef(b"keys".to_vec())), Core::Ref(b"#kws#".to_vec()));
+    let diff = app(app(app(Core::Head(Head::Call), Core::TopRef(b"diff_names".to_vec())), keys), names);
+    let empty = app(app(Core::Head(Head::Call), Core::TopRef(b"isempty".to_vec())), diff);
+    let mut err = app(Core::Head(Head::Call), Core::TopRef(b"kwerr".to_vec()));
+    err = app(app(err, Core::Ref(b"#kws#".to_vec())), Core::Ref(b"#kwself#".to_vec()));
+    for r in req {
+        err = app(err, Core::Ref(r.0.clone()));
+    }
+    for o in opt {
+        err = app(err, Core::Ref(o.0.clone()));
+    }
+    let check = app(app(Core::Head(Head::Token(TokenKind::BarBar)), empty), err);
+    Core::Seq(Box::new((check, c)))
+}
+
+/// Whether a definition's parameters, given the latest first, start with a `parameters` block
+/// (`ds.kwd_first`).
+fn kwd_first(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.kwd_first (reverse rev.now) }
+{
+    match rev.split_last() {
+        None => false,
+        Some((p, _)) => doc_root(Head::Parameters, p),
+    }
+}
+
+// ---- `kws...` (#1851, layer d)
+
+/// A rest keyword's name, by its parameter's spine (`ds.rest_shape`): `kws...`.
+fn rest_shape(h: Expr, rev: Vec<Expr>) -> Option<Vec<u8>>
+    ensures { result ≡ ds.rest_shape h (reverse rev) }
+{
+    match h {
+        Expr::Head(hd, _) => {
+            if !(same_head(hd, Head::Splat) & (rev.len() == 1)) {
+                return None;
+            }
+            let mut rest = rev;
+            match rest.pop() {
+                Some(Expr::Sym(x, _)) => Some(x),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A rest keyword's name (`ds.rest_name`): `kws...`.
+fn rest_name(p: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.rest_name p.now }
+{
+    let (h, rev) = spine(unspec(ast::copy_expr(p)));
+    rest_shape(h, rev)
+}
+
+/// The keyword parameters, given the latest first, without the rest keyword, and its name (`ds.kwd_rest`).
+fn kwd_rest(rev: Vec<Expr>) -> (Vec<Expr>, Option<Vec<u8>>)
+    ensures { result ≡ ds.kwd_rest rev }
+{
+    let r = match rev.first() {
+        None => None,
+        Some(p) => rest_name(p),
+    };
+    match r {
+        None => (rev, None),
+        Some(x) => {
+            let mut rest = rev;
+            let _ = rest.remove(0);
+            (rest, Some(x))
+        }
+    }
+}
+
+/// A `parameters` block's keyword parameters, the latest first, without the rest keyword, and its name
+/// (`ds.kwd_rest` of its spine's, reversed).
+fn kwd_parts(kp: Expr) -> (Vec<Expr>, Option<Vec<u8>>)
+    ensures { result ≡ ds.kwd_rest (reverse (a.spine kp).1) }
+{
+    let (_, krev) = spine(kp);
+    kwd_rest(krev)
+}
+
+/// The named keywords, then the rest keyword as one more (`ds.with_rest`).
+fn with_rest(ks: &[(Vec<u8>, Option<PType>, Expr)], r: &Option<Vec<u8>>) -> Vec<(Vec<u8>, Option<PType>, Expr)>
+    ensures { result ≡ ds.with_rest ks.now r.now }
+{
+    match ks.split_first() {
+        None => {
+            let mut out: Vec<(Vec<u8>, Option<PType>, Expr)> = Vec::new();
+            if let Some(x) = r {
+                out.push((x.clone(), None, Expr::Kw));
+            }
+            out
+        }
+        Some((k, more)) => {
+            let mut out: Vec<(Vec<u8>, Option<PType>, Expr)> = Vec::new();
+            out.push((k.0.clone(), copy_ptype(&k.1), ast::copy_expr(&k.2)));
+            let mut tail = with_rest(more, r);
+            out.append(&mut tail);
+            out
+        }
+    }
+}
+
+/// `Base.pairs(c)` (`ds.pairs_of`).
+fn pairs_of(c: Core) -> Core
+    ensures { result ≡ ds.pairs_of c }
+{
+    app(app(Core::Head(Head::Call), Core::TopRef(b"pairs".to_vec())), c)
+}
+
+/// The rest keyword bound to `v` by a hard `let` around the body's call `c` (`ds.rest_let`).
+fn rest_let(r: &Option<Vec<u8>>, v: Core, c: Core) -> Core
+    ensures { result ≡ ds.rest_let r.now v c }
+{
+    match r {
+        None => c,
+        Some(x) => Core::LetIn(Kind::Hard, x.clone(), Box::new((v, c))),
+    }
+}
+
+/// A plain method's rest (`ds.rest_plain`): `Base.pairs(Core.NamedTuple())`.
+fn rest_plain() -> Core
+    ensures { result ≡ ds.rest_plain }
+{
+    pairs_of(app(Core::Head(Head::Call), Core::CoreRef(b"NamedTuple".to_vec())))
+}
+
+/// A sorter's rest (`ds.rest_sorted`): `Base.structdiff(#kws#, NamedTuple{(:k, …)})`'s pairs, or `#kws#`'s
+/// with no named keyword.
+fn rest_sorted(ks: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.rest_sorted ks.now }
+{
+    if ks.split_first().is_none() {
+        return pairs_of(Core::Ref(b"#kws#".to_vec()));
+    }
+    let mut names = Core::Head(Head::Tuple);
+    for k in ks {
+        names = app(names, Core::Quoted(k.0.clone()));
+    }
+    let ty = app(app(app(Core::Head(Head::Call), Core::CoreRef(b"apply_type".to_vec())), Core::CoreRef(b"NamedTuple".to_vec())), names);
+    pairs_of(app(app(app(Core::Head(Head::Call), Core::TopRef(b"structdiff".to_vec())), Core::Ref(b"#kws#".to_vec())), ty))
+}
+
+/// The sorter's end (`ds.kws_end`): `kws_tail`'s check, then the body's call `c`; with a rest keyword, its
+/// binding around `c`.
+fn kws_end(ks: &[(Vec<u8>, Option<PType>, Expr)], r: &Option<Vec<u8>>, req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)], c: Core) -> Core
+    ensures { result ≡ ds.kws_end ks.now r.now req.now opt.now c }
+{
+    match r {
+        None => kws_tail(ks, req, opt, c),
+        Some(x) => Core::LetIn(Kind::Hard, x.clone(), Box::new((rest_sorted(ks), c))),
+    }
+}
+
+/// A definition of `f` with keywords, its parameters given the latest first, its `parameters` block first
+/// in order (`ds.kwd_def`): `function f end`, the body method, then the plain methods; or unsupported.
+fn kwd_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.kwd_def (ds.dsg n) f at (reverse rev) body }
+{
+    let mut rest = rev;
+    let Some(kp) = rest.pop() else {
+        return Core::Bad
+    };
+    let (krev2, r) = kwd_parts(kp);
+    let kts = kw_types(&krev2);
+    let (kreq, ks, kok) = scan_rev(Vec::new(), krev2);
+    let (req, opt, ok) = scan_rev(Vec::new(), rest);
+    if !(kok & (kreq.len() == 0) & ok) {
+        return Core::Bad;
+    }
+    let m = kwd_mark(&f, at);
+    let ksr = with_rest(&ks, &r);
+    let sig = kwd_sig(&f, &ksr, &req, &opt);
+    let call = rest_let(&r, rest_plain(), kwd_call(b"#self#", &m, &ksr, &req, &opt));
+    let lets = kwd_lets(n, call, &ks);
+    let plain = methods_split(n, &f, at, &req, &opt, 0, lets);
+    // The sorters (layer c): call methods of `Core.kwcall`, their positional parameters after `kws_req`'s.
+    let tail = kws_end(&ks, &r, &req, &opt, kwd_call(b"#kwself#", &m, &ksr, &req, &opt));
+    let sbody = kws_binds(n, tail, &ks, &kts);
+    let sreq = kws_req(&f, req);
+    let sorters = methods_split(n, b"", at, &sreq, &opt, 0, sbody);
+    let value = Core::Ref(name_of(&f));
+    let bm = Core::Method(m, at, Box::new((sig, body)));
+    let rest = Core::Seq(Box::new((plain, Core::Seq(Box::new((sorters, value))))));
+    Core::Seq(Box::new((Core::FnDecl(f), Core::Seq(Box::new((bm, rest))))))
 }
 
 /// Whether a tree defines a function or a method (`ds.has_def`, #656).
@@ -4074,10 +4848,132 @@ fn wrap_static(bs: Vec<(Vec<u8>, Vec<Core>)>, m: Core) -> Core
     acc
 }
 
+/// Whether the name `x` is anywhere in an expression (`ds.names_in`, #2978): any `Sym` of it, a quoted one
+/// too, so that no use of it is missed.
+fn names_in(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.names_in x.now e.now }
+{
+    match e {
+        Expr::Sym(y, _) => same(x, y),
+        Expr::App(p) => names_in(x, &p.0) | names_in(x, &p.1),
+        Expr::Quoted(q) => names_in(x, q),
+        _ => false,
+    }
+}
+
+/// Whether the name `x` is in any of the expressions (`ds.names_all`).
+fn names_all(x: &[u8], es: &[Expr]) -> bool
+    ensures { result ≡ ds.names_all x.now es.now }
+{
+    match es.split_first() {
+        Some((e, rest)) => names_in(x, e) | names_all(x, rest),
+        None => false,
+    }
+}
+
+/// Whether a `where` bound is the bare name `x` (`ds.is_name`).
+fn is_name(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.is_name x.now e.now }
+{
+    match e {
+        Expr::Sym(y, _) => same(x, y),
+        _ => false,
+    }
+}
+
+/// The bounds but the bare `x`s (`ds.drop_bare`).
+fn drop_bare(x: &[u8], es: &[Expr]) -> Vec<Expr>
+    ensures { result ≡ ds.drop_bare x.now es.now }
+{
+    match es.split_first() {
+        Some((e, rest)) => {
+            let mut ys = drop_bare(x, rest);
+            if !is_name(x, e) {
+                ys.insert(0, ast::copy_expr(e));
+            }
+            ys
+        }
+        None => Vec::new(),
+    }
+}
+
+/// `Vararg{T, N}` with `N` a name (`ds.va_uncount`, #2978): `Vararg{T}`, and `N`.
+fn va_uncount(e: &Expr) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_uncount e.now }
+{
+    match e {
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Sym(n, _)) => match &q.0 {
+                Expr::App(r) => match (&r.0, &r.1) {
+                    (Expr::Head(h, _), Expr::Sym(v, _)) => {
+                        if same_head(*h, Head::Curly) & same(v, b"Vararg") {
+                            Some((ast::copy_expr(&p.0), n.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `f` applied to the uncounted type, with its count (`ds.va_retype`).
+fn va_retype(f: &Expr, p: Option<(Expr, Vec<u8>)>) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_retype f.now p }
+{
+    match p {
+        Some((t, n)) => Some((Expr::App(Box::new((ast::copy_expr(f), t))), n)),
+        None => None,
+    }
+}
+
+/// A parameter `x::Vararg{T, N}` or `::Vararg{T, N}`, as `x::Vararg{T}`, and `N` (`ds.va_param`).
+fn va_param(e: &Expr) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_param e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if doc_root(Head::Token(TokenKind::ColonColon), &p.0) { va_retype(&p.0, va_uncount(&p.1)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// A call whose last parameter is `va_param`'s, that parameter's count dropped, and `N` (`ds.va_call`).
+fn va_call(e: &Expr) -> Option<(Expr, Vec<u8>)>
+    ensures { result ≡ ds.va_call e.now }
+{
+    match e {
+        Expr::App(p) => va_retype(&p.0, va_param(&p.1)),
+        _ => None,
+    }
+}
+
+/// A `where` signature's call and bounds (`ds.va_strip`, #2978), the bounds in source order: a last parameter
+/// `x::Vararg{T, N}` read as `x::Vararg{T}` where `N` is a static parameter with no bounds that nothing else
+/// names, not the call, another bound or the body `v`. Julia's `Tuple{…, Vararg{T, N}} where N` is
+/// `Tuple{…, Vararg{T}}`, and a body that never names `N` can't see its binding, so the method is the same.
+fn va_strip(c: Expr, v: &Expr, bs: Vec<Expr>) -> (Expr, Vec<Expr>)
+    ensures { result ≡ ds.va_strip c v.now bs }
+{
+    let Some((c2, x)) = va_call(&c) else { return (c, bs) };
+    let ys = drop_bare(&x, &bs);
+    if (bs.len() == ys.len() + 1) & !(names_in(&x, &c2) | names_all(&x, &ys) | names_in(&x, v)) {
+        (c2, ys)
+    } else {
+        (c, bs)
+    }
+}
+
 /// A method with static parameters (`ds.def_where`, #1519): its definition with each `where` bound
-/// around it; unsupported for a `where` around a `where`, or a bound that isn't one.
-fn def_where(n: u64, at: usize, sig: Expr, body: Core) -> Core
-    ensures { result ≡ ds.def_where (ds.dsg n) at sig body }
+/// around it, its body `v`; unsupported for a `where` around a `where`, or a bound that isn't one.
+fn def_where(n: u64, at: usize, sig: Expr, v: Expr) -> Core
+    ensures { result ≡ ds.def_where (ds.dsg n) at sig v }
 {
     match &sig {
         Expr::App(_) => {}
@@ -4089,15 +4985,22 @@ fn def_where(n: u64, at: usize, sig: Expr, body: Core) -> Core
     if !is_where_head(&h) | is_where(&c) {
         return Core::Bad;
     }
-    let Some(bs) = tv_bounds(n, rest) else { return Core::Bad };
-    wrap_static(bs, def_of(n, at, c, body))
+    let (c2, bs2) = va_strip(c, &v, in_order(rest));
+    let Some(bs) = tv_bounds(n, in_order(bs2)) else { return Core::Bad };
+    let body = dsg(n, v);
+    wrap_static(bs, def_of(n, at, c2, body))
 }
 
-/// A definition by its signature (`ds.def_any`, #1235): with static parameters, or not.
-fn def_any(n: u64, at: usize, sig: Expr, body: Core) -> Core
-    ensures { result ≡ ds.def_any (ds.dsg n) at sig body }
+/// A definition by its signature and its body `v` (`ds.def_any`, #1235): with static parameters, or not.
+fn def_any(n: u64, at: usize, sig: Expr, v: Expr) -> Core
+    ensures { result ≡ ds.def_any (ds.dsg n) at sig v }
 {
-    if is_where(&sig) { def_where(n, at, sig, body) } else { def_of(n, at, sig, body) }
+    if is_where(&sig) {
+        def_where(n, at, sig, v)
+    } else {
+        let body = dsg(n, v);
+        def_of(n, at, sig, body)
+    }
 }
 
 /// Whether a left side is a call (`ds.is_call`).
@@ -4127,10 +5030,7 @@ fn function_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
     }
     match rest.pop() {
         Some(sig) => match rest.pop() {
-            Some(body) => {
-                let b = dsg(n, body);
-                def_any(n, at, sig, b)
-            }
+            Some(body) => def_any(n, at, sig, body),
             None => Core::Bad,
         },
         None => Core::Bad,
@@ -4697,14 +5597,47 @@ fn typed_type(e: Expr) -> Expr
     }
 }
 
-/// A `const`'s left side and value (`ds.const_lhs`): a name (#1867), a typed name (#2351), or a
-/// tuple of names (#2373).
+/// A parametric alias's left side, `A{P…}`, by its spine, the arguments the latest first (`ds.alias_of`,
+/// #2474): `A`'s name and its parameters' bounds, each by `tv_of`.
+fn alias_of(n: u64, h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.alias_of (ds.dsg n) h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, _) => {
+            if rev.len() < 2 {
+                return None;
+            }
+            let mut rest = rev;
+            let Some(Expr::Sym(a, _)) = rest.pop() else { return None };
+            if !same_head(g, Head::Curly) {
+                return None;
+            }
+            let Some(bs) = tv_bounds(n, rest) else { return None };
+            Some((a, bs))
+        }
+        _ => None,
+    }
+}
+
+/// A parametric alias's left side, `A{P…}` (`ds.alias_lhs`, #2474).
+fn alias_lhs(n: u64, e: Expr) -> Option<(Vec<u8>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.alias_lhs (ds.dsg n) e }
+{
+    let (h, rev) = spine(e);
+    alias_of(n, h, rev)
+}
+
+/// A `const`'s left side and value (`ds.const_lhs`): a name (#1867), a parametric alias `A{T}`, its
+/// value `v where T` (#2474), a typed name (#2351), or a tuple of names (#2373).
 fn const_lhs(n: u64, sp: Span, l: Expr, v: Expr) -> Core
     ensures { result ≡ ds.const_lhs (ds.dsg n) sp l v }
 {
     match l {
         Expr::Sym(x, _) => Core::SsaLet(b"#const".to_vec(), Box::new((dsg(n, v), Core::ConstDecl(x)))),
         other => {
+            if let Some((a, bs)) = alias_lhs(n, ast::copy_expr(&other)) {
+                return Core::SsaLet(b"#const".to_vec(), Box::new((wrap_where(bs, dsg(n, v)), Core::ConstDecl(a))));
+            }
             if is_typed_name(&other) {
                 let x = typed_var(&other);
                 let t = dsg(n, typed_type(other));
@@ -4758,6 +5691,10 @@ fn const_names(n: u64, e: &Expr) -> Vec<Vec<u8>>
                     names.push(x.clone());
                 }
                 (Expr::Head(_, _), l) => {
+                    if let Some((a, _)) = alias_lhs(n, ast::copy_expr(l)) {
+                        names.push(a);
+                        return names;
+                    }
                     if is_typed_name(l) {
                         names.push(typed_var(l));
                     } else {
@@ -4889,12 +5826,114 @@ fn field_shape(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<PType>)>
     }
 }
 
-/// A struct's field (`ds.field_of`, #740).
-fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
-    ensures { result ≡ ds.field_of e }
+/// A struct's field, not inside `const` (`ds.plain_field`, #740).
+fn plain_field(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.plain_field e }
 {
     let (h, rev) = spine(e);
     field_shape(h, rev)
+}
+
+/// The field inside `const a` or `const a::T` (`ds.unconst`, #3211).
+fn unconst(e: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.unconst e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::Head(g, _) = &p.0 {
+            if same_head(*g, Head::Token(TokenKind::KwConst)) {
+                return Some(ast::copy_expr(&p.1));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a macro's name is `@atomic` (`ds.is_atomic_name`, #3307).
+fn is_atomic_name(m: &Expr) -> bool
+    ensures { result ≡ ds.is_atomic_name m.now }
+{
+    match macro_name_of(m) {
+        Some(t) => same(&t, b"@atomic"),
+        None => false,
+    }
+}
+
+/// The field inside `@atomic a` or `@atomic a::T` (`ds.unatomic`, #3307).
+fn unatomic(e: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.unatomic e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(g, _) = &q.0 {
+                if same_head(*g, Head::Macrocall) & is_atomic_name(&q.1) {
+                    return Some(ast::copy_expr(&p.1));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A struct item's mark, 1 `const` and 2 `@atomic`, and the field inside it (`ds.field_mark`, #3211, #3307).
+fn field_mark(e: Expr) -> (u8, Expr)
+    ensures { result ≡ ds.field_mark e }
+{
+    match unconst(&e) {
+        Some(x) => match unatomic(&x) {
+            Some(y) => (3, y),
+            None => (1, x),
+        },
+        None => match unatomic(&e) {
+            Some(y) => (2, y),
+            None => (0, e),
+        },
+    }
+}
+
+/// A struct's field, plain or inside `const` or `@atomic` (`ds.field_of`, #740, #3211, #3307).
+fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.field_of e }
+{
+    plain_field(field_mark(e).1)
+}
+
+/// Each field's mark among a struct's items given the latest first (`ds.marks_acc []`, #3211, #3307).
+fn marks_of_items(rev: Vec<Expr>) -> Vec<u8>
+    ensures { result ≡ ds.marks_acc [] (reverse rev) }
+{
+    let mut acc: Vec<u8> = Vec::new();
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(e) => {
+                if field_of(ast::copy_expr(&e)).is_some() {
+                    acc.push(field_mark(e).0);
+                }
+            }
+            None => {}
+        }
+    }
+    acc
+}
+
+/// A struct body's marks, by its spine (`ds.body_marks`, #3211).
+fn body_marks(h: Expr, rev: Vec<Expr>) -> Vec<u8>
+    ensures { result ≡ ds.body_marks h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, _) => {
+            if same_head(g, Head::Block) { marks_of_items(rev) } else { Vec::new() }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A struct body's marks (`ds.struct_marks`, #3211).
+fn struct_marks(body: Expr) -> Vec<u8>
+    ensures { result ≡ ds.struct_marks body }
+{
+    let (h, rev) = spine(body);
+    body_marks(h, rev)
 }
 
 /// `(#ctor-self#::Type{t})` at `sp` (`ds.ctor_self`, #1700).
@@ -5092,20 +6131,122 @@ fn ctors_core(n: u64, k: usize, cs: Vec<Expr>) -> Core
     }
 }
 
-/// A struct from its parts (`ds.struct_parts`, #740, #1700).
-fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>) -> Core
+/// `P{b…}` by its spine, its arguments the latest first (`ds.curly_sig`, #1702): the name and its bounds,
+/// each by `tv_of`, at least one.
+fn curly_sig(n: u64, h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.curly_sig (ds.dsg n) h (reverse rev) }
+{
+    let Expr::Head(g, _) = h else { return None };
+    let mut rest = rev;
+    let Some(Expr::Sym(t, _)) = rest.pop() else { return None };
+    if rest.len() == 0 {
+        return None;
+    }
+    if !same_head(g, Head::Curly) {
+        return None;
+    }
+    match tv_bounds(n, rest) {
+        Some(bs) => Some((t, bs)),
+        None => None,
+    }
+}
+
+/// `P{b…}` with the supertype `s` (`ds.with_sup`, #1702).
+fn with_sup(s: Option<PType>, c: Option<(Vec<u8>, Vec<(Vec<u8>, Vec<Core>)>)>) -> Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.with_sup s c }
+{
+    match c {
+        Some((t, bs)) => Some((t, s, bs)),
+        None => None,
+    }
+}
+
+/// A supertype's type (`ds.sup_type`): a name, or one with parameters; not one only Core's path names.
+fn sup_type(p: Option<PType>) -> Option<PType>
+    ensures { result ≡ ds.sup_type p }
+{
+    match p {
+        Some(PType::Name(x)) => Some(PType::Name(x)),
+        Some(PType::Curly(ns)) => Some(PType::Curly(ns)),
+        _ => None,
+    }
+}
+
+/// `P{b…} <: S`'s sides, given the latest first (`ds.sub_sig`, #1702): `S` a parameter's type, `A{T}` too (#1236).
+fn sub_sig(n: u64, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.sub_sig (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return None;
+    }
+    let Some(c) = rest.pop() else { return None };
+    let Some(e) = rest.pop() else { return None };
+    match sup_type(ptype_of(e)) {
+        Some(p) => {
+            let (h, r) = spine(c);
+            with_sup(Some(p), curly_sig(n, h, r))
+        }
+        None => None,
+    }
+}
+
+/// A parametric struct's declared part by its spine (`ds.param_sig`, #1702).
+fn param_sig(n: u64, h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.param_sig (ds.dsg n) h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, sp) => {
+            if same_head(g, Head::Token(TokenKind::Subtype)) {
+                sub_sig(n, rev)
+            } else {
+                with_sup(None, curly_sig(n, Expr::Head(g, sp), rev))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A supertype by its name, as a parameter's type (`ds.sup_name`).
+fn sup_name(s: Option<Vec<u8>>) -> Option<PType>
+    ensures { result ≡ ds.sup_name s }
+{
+    match s {
+        Some(x) => Some(PType::Name(x)),
+        None => None,
+    }
+}
+
+/// A struct's declared part (`ds.struct_sig`, #1702): `type_sig`'s with no parameters, or a parametric one.
+fn struct_sig(n: u64, e: Expr) -> Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.struct_sig (ds.dsg n) e }
+{
+    match type_sig(ast::copy_expr(&e)) {
+        Some((t, s)) => Some((t, sup_name(s), Vec::new())),
+        None => {
+            let (h, rev) = spine(e);
+            param_sig(n, h, rev)
+        }
+    }
+}
+
+/// A struct from its parts (`ds.struct_parts`, #740, #1700): a parametric one (#1702) inside its
+/// parameters' `Where`s.
+fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>) -> Core
     ensures { result ≡ ds.struct_parts (ds.dsg n) at m p f }
 {
     match p {
-        Some((t, s)) => match f {
+        Some((t, s, bs)) => match f {
             Some((ns, ts, cs)) => {
                 if has_dup(&ns) {
                     Core::Bad
                 } else if cs.len() == 0 {
-                    Core::StructDecl(at, t, s, m, ns, ts, true)
-                } else {
+                    wrap_static(bs, Core::StructDecl(at, t, s, m, ns, ts, true))
+                } else if bs.len() == 0 {
                     let k = ns.len();
                     Core::Seq(Box::new((Core::StructDecl(at, t, s, m, ns, ts, false), ctors_core(n, k, cs))))
+                } else {
+                    Core::Bad
                 }
             }
             None => Core::Bad,
@@ -5115,11 +6256,11 @@ fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)
 }
 
 /// The struct's name, for its body's constructors (`ds.sig_name`, #1700).
-fn sig_name(p: &Option<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<u8>
+fn sig_name(p: &Option<(Vec<u8>, Option<PType>, Vec<(Vec<u8>, Vec<Core>)>)>) -> Vec<u8>
     ensures { result ≡ ds.sig_name p.now }
 {
     match p {
-        Some((t, _)) => t.to_vec(),
+        Some((t, _, _)) => t.to_vec(),
         None => Vec::new(),
     }
 }
@@ -5137,13 +6278,66 @@ fn struct_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(sig) => match rest.pop() {
             Some(body) => {
-                let p = type_sig(sig);
+                let p = struct_sig(n, sig);
                 let t = sig_name(&p);
-                struct_parts(n, at, m, p, struct_fields(&t, body))
+                let ks = struct_marks(ast::copy_expr(&body));
+                let c = struct_parts(n, at, m, p, struct_fields(&t, body));
+                marked(m, t, ks, c)
             }
             None => Core::Bad,
         },
         None => Core::Bad,
+    }
+}
+
+/// A mark's `Int` literal (`ds.mark_lit`, #3307).
+fn mark_lit(k: u8) -> Core
+    ensures { result ≡ ds.mark_lit k }
+{
+    Core::Lit(Lit::Int(false, IntLiteral { value: Nat::from_u64(k as u64), base: 10, digits: 1 }))
+}
+
+/// `Core.#constfields(…)` of `c`'s arguments, then a literal for each mark (`ds.marks_call`, #3211).
+fn marks_call(c: Core, ks: &[u8]) -> Core
+    ensures { result ≡ ds.marks_call c ks.now }
+{
+    let mut out = c;
+    for k in ks {
+        out = app(out, mark_lit(*k));
+    }
+    out
+}
+
+/// Whether any field is marked (`ds.any_const`, #3211, #3307).
+fn any_const(ks: &[u8]) -> bool
+    ensures { result ≡ ds.any_const ks.now }
+{
+    for k in ks {
+        if *k != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Core.#constfields(x, k…)` (`ds.marks_of`, #3211).
+fn marks_of(x: Core, ks: &[u8]) -> Core
+    ensures { result ≡ ds.marks_of x ks.now }
+{
+    marks_call(app(app(Core::Head(Head::Call), Core::CoreRef(b"#constfields".to_vec())), x), ks)
+}
+
+/// A struct `t` with its fields' marks `ks` (`ds.marked`, #3211): a mutable one's after it, an immutable
+/// one's before it when a field is `const`.
+fn marked(m: bool, t: Vec<u8>, ks: Vec<u8>, c: Core) -> Core
+    ensures { result ≡ ds.marked m t ks c }
+{
+    if m {
+        Core::Seq(Box::new((c, marks_of(Core::Ref(t), &ks))))
+    } else if any_const(&ks) {
+        Core::Seq(Box::new((marks_of(Core::Lit(Lit::Nothing), &ks), c)))
+    } else {
+        c
     }
 }
 
@@ -5734,6 +6928,12 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     match rest.pop() {
         Some(m) => {
+            if let Some(t) = macro_name_of(&m) {
+                let a = atomic_kind(&t);
+                if a != 0 {
+                    return atomics_of(n, hd, a, m, rest);
+                }
+            }
             let kind = match macro_name_of(&m) {
                 Some(t) => if same(&t, b"@ccall") { 5 } else { kind_of(&m, &t, &rest) },
                 None => 0,
@@ -5761,6 +6961,244 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
             generic_from(n, Core::Head(hd), rest)
         }
         None => generic_from(n, Core::Head(hd), rest),
+    }
+}
+
+/// `@atomic`'s getter, `a.x`'s name quoted (`ds.atomic_get`, #3307): `getproperty(a, :x, o)`.
+fn atomic_get(n: u64, o: Core, a: &Expr, r: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_get (ds.dsg n) o a.now r.now }
+{
+    match r {
+        Expr::Quoted(q) => match &**q {
+            Expr::Sym(x, _) => {
+                let get = app(Core::Head(Head::Call), Core::TopRef(b"getproperty".to_vec()));
+                Some(app(app(app(get, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec())), o))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `@atomic`'s setter `f` of `a.x = v`, `x`'s name quoted (`ds.atomic_set_at`, #3307): `f(a, :x, v, o)`.
+fn atomic_set_at(f: &[u8], n: u64, o: Core, a: &Expr, r: &Expr, v: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_set_at f.now (ds.dsg n) o a.now r.now v.now }
+{
+    match r {
+        Expr::Quoted(q) => match &**q {
+            Expr::Sym(x, _) => {
+                let set = app(Core::Head(Head::Call), Core::TopRef(f.to_vec()));
+                let target = app(app(set, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec()));
+                Some(app(app(target, dsg(n, ast::copy_expr(v))), o))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `@atomic`'s setter `f` of `l = v` when `l` is a field (`ds.atomic_set`, #3307).
+fn atomic_set(f: &[u8], n: u64, o: Core, l: &Expr, v: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_set f.now (ds.dsg n) o l.now v.now }
+{
+    if let Expr::App(p) = l {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(g, _) = &q.0 {
+                if same_head(*g, Head::Token(TokenKind::Dot)) {
+                    return atomic_set_at(f, n, o, &q.1, &p.1, v);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomic`'s access of a field under order `o` (`ds.atomic_access`, #3307): a getter or a setter, or none.
+fn atomic_access(n: u64, o: Core, e: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_access (ds.dsg n) o e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Dot)) {
+                    return atomic_get(n, o, &q.1, &p.1);
+                }
+                if same_head(*h, Head::Token(TokenKind::Eq)) {
+                    return atomic_set(b"setproperty!", n, o, &q.1, &p.1);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomic`'s order when none is written, `:sequentially_consistent` (#3307).
+fn seq_cst() -> Core
+    ensures { result ≡ ds.seq_cst }
+{
+    Core::Quoted(b"sequentially_consistent".to_vec())
+}
+
+/// `@atomic`'s call, named `m`, its arguments after the name given the latest first (`ds.atomic_of`, #3307):
+/// a field's access, under `:sequentially_consistent` or the order written first; else the macro call kept.
+fn atomic_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.atomic_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 1 {
+        atomic_access(n, seq_cst(), &rev[0])
+    } else if rev.len() == 2 {
+        atomic_access(n, dsg(n, ast::copy_expr(&rev[1])), &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// `@atomicswap`'s `a.x = v` under order `o` (`ds.swap_access`, #3307): `swapproperty!(a, :x, v, o)`, or none.
+fn swap_access(n: u64, o: Core, e: &Expr) -> Option<Core>
+    ensures { result ≡ ds.swap_access (ds.dsg n) o e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Eq)) {
+                    return atomic_set(b"swapproperty!", n, o, &q.1, &p.1);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicswap`'s call, named `m`, its arguments after the name given the latest first (`ds.swap_of`,
+/// #3307): the swap, under `:sequentially_consistent` or the order written first; else the macro call kept.
+fn swap_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.swap_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 1 {
+        swap_access(n, seq_cst(), &rev[0])
+    } else if rev.len() == 2 {
+        swap_access(n, dsg(n, ast::copy_expr(&rev[1])), &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// `@atomicreplace`'s `a.x`, `x`'s name quoted, and `e => v` under the orders `so` and `fo`
+/// (`ds.replace_at`, #3307): `replaceproperty!(a, :x, e, v, so, fo)`, or none.
+fn replace_at(n: u64, so: Core, fo: Core, a: &Expr, r: &Expr, pr: &Expr) -> Option<Core>
+    ensures { result ≡ ds.replace_at (ds.dsg n) so fo a.now r.now pr.now }
+{
+    if let Expr::Quoted(q) = r {
+        if let Expr::Sym(x, _) = &**q {
+            if let Expr::App(p1) = pr {
+                if let Expr::App(p2) = &p1.0 {
+                    if let Expr::App(p3) = &p2.0 {
+                        if let Expr::Head(g, _) = &p3.0 {
+                            if let Expr::Sym(o, _) = &p3.1 {
+                                if same_head(*g, Head::Call) & same(o, b"=>") {
+                                    let f = app(Core::Head(Head::Call), Core::TopRef(b"replaceproperty!".to_vec()));
+                                    let target = app(app(f, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec()));
+                                    let ev = app(app(target, dsg(n, ast::copy_expr(&p2.1))), dsg(n, ast::copy_expr(&p1.1)));
+                                    return Some(app(app(ev, so), fo));
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicreplace`'s field `e` and pair `pr` under the orders `so` and `fo` (`ds.replace_access`, #3307).
+fn replace_access(n: u64, so: Core, fo: Core, e: &Expr, pr: &Expr) -> Option<Core>
+    ensures { result ≡ ds.replace_access (ds.dsg n) so fo e.now pr.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Dot)) {
+                    return replace_at(n, so, fo, &q.1, &p.1, pr);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicreplace`'s call, named `m`, its arguments after the name given the latest first
+/// (`ds.replace_of`, #3307): the field and the pair, after no order, one (evaluated twice) or two; else the
+/// macro call kept.
+fn replace_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.replace_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 2 {
+        replace_access(n, seq_cst(), seq_cst(), &rev[1], &rev[0])
+    } else if rev.len() == 3 {
+        replace_access(n, dsg(n, ast::copy_expr(&rev[2])), dsg(n, ast::copy_expr(&rev[2])), &rev[1], &rev[0])
+    } else if rev.len() == 4 {
+        replace_access(n, dsg(n, ast::copy_expr(&rev[3])), dsg(n, ast::copy_expr(&rev[2])), &rev[1], &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// The atomic macros' kinds (`ds.atomic_kind`, #3307): 6 `@atomic`, 7 `@atomicswap`, 8 `@atomicreplace`, 0
+/// another name.
+fn atomic_kind(t: &[u8]) -> u64
+    ensures { result ≡ ds.atomic_kind t.now }
+{
+    if same(t, b"@atomic") {
+        6
+    } else if same(t, b"@atomicswap") {
+        7
+    } else if same(t, b"@atomicreplace") {
+        8
+    } else {
+        0
+    }
+}
+
+/// An atomic macro's call by its kind `k` (`ds.atomics_of`, #3307).
+fn atomics_of(n: u64, hd: Head, k: u64, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.atomics_of (ds.dsg n) hd k (m ∷ reverse rev) (reverse rev) }
+{
+    if k == 6 {
+        atomic_of(n, hd, m, rev)
+    } else if k == 7 {
+        swap_of(n, hd, m, rev)
+    } else {
+        replace_of(n, hd, m, rev)
     }
 }
 
@@ -5850,6 +7288,9 @@ pub fn in_module(m: ir::Module, e: Expr) -> Expr
 fn macrocall_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.macrocall_of (ds.dsg n) hd (reverse rev) }
 {
+    if inert_meta_args(&rev) {
+        return Core::Lit(Lit::Nothing);
+    }
     if rev.len() != 3 {
         return annot_of(n, hd, rev);
     }
@@ -6104,6 +7545,87 @@ fn tuple_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     }
 }
 
+// ---- Property destructuring (#3126): `(; a, b::T) = v`, as rc1's JuliaLowering expands it.
+
+/// Whether a left side is `(; …)`, a tuple of one `parameters` block (`ds.is_props`).
+fn is_props(e: &Expr) -> bool
+    ensures { result ≡ ds.is_props e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(h, _) => same_head(*h, Head::Tuple) & doc_root(Head::Parameters, &p.1),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `Base.getproperty(v, :x)`, `v` the destructured value (`ds.prop_get`).
+fn prop_get(x: Vec<u8>) -> Core
+    ensures { result ≡ ds.prop_get x }
+{
+    let get = app(Core::Head(Head::Call), Core::TopRef(b"getproperty".to_vec()));
+    app(app(get, Core::SsaRef(b"#props".to_vec())), Core::Quoted(x))
+}
+
+/// An entry's assignment, typed or not (`ds.prop_set`).
+fn prop_set(n: u64, sp: Span, e: Expr) -> Core
+    ensures { result ≡ ds.prop_set (ds.dsg n) sp e }
+{
+    if is_sym(&e) {
+        let x = sym_name(&e);
+        Core::Assign(x.clone(), sp, Box::new(prop_get(x)))
+    } else {
+        let x = typed_var(&e);
+        typed_assign(n, sp, e, prop_get(x))
+    }
+}
+
+/// Whether every entry is a name or a typed name, the entries given the latest first: `rev[k - 1]` down to
+/// `rev[0]` (`ds.props_ok` of them in order).
+fn props_ok_from(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.props_ok (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        (is_sym(&rev[k - 1]) | is_typed_name(&rev[k - 1])) & props_ok_from(rev, k - 1)
+    } else {
+        true
+    }
+}
+
+/// The entries' assignments in order, given the latest first, then the value (`ds.prop_sets`).
+fn prop_sets(n: u64, sp: Span, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.prop_sets (ds.dsg n) sp (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Core::SsaRef(b"#props".to_vec()),
+        Some(e) => {
+            let one = prop_set(n, sp, e);
+            Core::Seq(Box::new((one, prop_sets(n, sp, rest))))
+        }
+    }
+}
+
+/// `(; …) = w`, `w` desugared (`ds.props_of`): `w` bound, then each entry assigned; `(;)` and an entry that
+/// isn't a name or a typed name refused.
+fn props_of(n: u64, sp: Span, l: Expr, w: Core) -> Core
+    ensures { result ≡ ds.props_of (ds.dsg n) sp l w }
+{
+    match l {
+        Expr::App(p) => {
+            let (_, q) = *p;
+            let (_, es) = spine(q);
+            if (es.len() == 0) | !props_ok_from(&es, es.len()) {
+                return Core::Bad;
+            }
+            Core::SsaLet(b"#props".to_vec(), Box::new((w, prop_sets(n, sp, es))))
+        }
+        _ => Core::Bad,
+    }
+}
+
 // ---- Named tuples (#2044): `(a = 1, b = 2)`, `(; a, x.c)`, as rc1's JuliaLowering expands them.
 
 /// Whether an element is a `parameters` block, the elements given the latest first: `rev[k - 1]` down to
@@ -6208,7 +7730,7 @@ fn elem_kind(p: bool, e: &Expr) -> u8
 {
     let other: u8 = if p { 3 } else { 1 };
     match e {
-        Expr::Sym(_, _) => 0,
+        Expr::Sym(x, _) => if placeholder(x) { 1 } else { 0 },
         Expr::App(a) => match &a.0 {
             Expr::App(b) => match &b.0 {
                 Expr::Head(h, _) => two_kind(p, *h, &b.1, &a.1),
