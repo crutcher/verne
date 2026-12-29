@@ -954,6 +954,10 @@ decision, if it is kept, or else to the gaps, with its issue.
   false`, `jl_first`). Validation's errors (`valid_first`: an `&` anywhere, a `const` or such a form in a
   function) come first, in tree order, then desugaring's. The conformance programs `module_in_function.jl`,
   `module_in_block.jl`, `struct_in_function.jl` and `module_in_function_order.jl` agree with Julia 1.14.
+- **Macros in method bodies** (#3064). A method or closure needs its macros expanded even if it
+  never runs. If validation still finds a macro call in the body, the command line refuses the
+  definition with R102. This includes valid regex literals until their expansion is supported (#924).
+  A quoted call is data. An annotation already expanded leaves no call to check.
 - **Plain jumps** (#1057) keep their target syntax until `check_jumps` has checked the whole statement,
   including untaken branches and uncalled functions. A function cannot jump to an outer loop. A
   `while` condition can break, but a loop header has no continue target. A jump in a header can still

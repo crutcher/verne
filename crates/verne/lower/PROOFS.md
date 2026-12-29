@@ -6,7 +6,9 @@ What `lower` claims, and how each claim stands (#369; the format is `tools/types
 |---|---|---|---|
 | `lower.source-chain` | `source` distinguishes source comparisons from M4 builtin chains. `links` emits a scoped call per scalar link, sharing compound middle operands and short-circuiting (#2265). | proved: `links` | |
 | `lower.source-macros` | `prepare` tracks Base and explicit macro aliases per source module before shortcuts run (#3030) | proved: `macros::prepare` | |
+| `lower.source-tree` | `to_expr` prepares each parsed expression for source lowering before validation, including a prefix before a parse error. | proved: `to_expr` | |
 | `lower.resolve` | `resolve` is `specs.resolve`, Julia's scope rules | proved: `resolve` | |
+| `lower.method-expansion` | `valid_first` stops at a macro call left in a method or closure body before installation (#3064) | proved: `scopes::valid_first` | |
 | `lower.jump-scope` | `label_first` checks jumps in tree order as `Scopes.check_jumps`, including uncalled bodies and loop headers (#1057) | proved: `scopes::label_first` | |
 | `lower.label-block` | `label_args` identifies a block containing a named jump under `@label` by its bare or Base-qualified name. Desugaring leaves the call unopened (#3068). | proved: `macrocall_of` | |
 | `lower.generated-parameter` | `unused_name` tags the position of an unnamed argument with byte 255 (#3357). | proved: `unused_name` | |
