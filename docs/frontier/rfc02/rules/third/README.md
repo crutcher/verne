@@ -1,5 +1,8 @@
 # Reading past a keyword assignment
 
+These are historical tables. To check them as published use afbd75a71.
+[The next round](../cross/README.md) changes the definition for tuple parameters.
+
 Run these as separate files.
 
 ```jl
