@@ -1,0 +1,11 @@
+# Trace the helper on normal and throwing inputs to collect its Base callees.
+t001() = Base._gcd(12, 18)
+t002() = Base._gcd(0, -1)
+t003() = Base._gcd(-1, 0)
+t004() = Base._gcd(typemin(Int64), 3)
+t005() = Base._gcd(typemin(Int64), typemin(Int64))
+t006() = Base._gcd(0, typemin(Int64))
+t007() = Base._gcd(typemin(Int64), 0)
+t008() = Base._gcd(-6, -10)
+t009() = Base._gcd(7, typemin(Int64))
+t010() = Base._gcd(-3, 8)
