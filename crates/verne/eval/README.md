@@ -209,6 +209,14 @@ write can be caught. The event trace records the attempted write even then.
 | `program-prefix`, `run_program-prefix` | Even at a limit, all stdout bytes remain a prefix. Finalization can add an uncaught exception that disappears with more depth. |
 | `escapes`, `reply-overflow` | No handler catches a limit or refusal. An overflow can come from a foreign reply, so its tag alone cannot identify a depth check. |
 
+## Exported lemmas (`lemmas/Fuel.antt`, #1454)
+
+`Rattle.eval.specs.Lemmas.Fuel` compares `run_from_with` from any statement.
+`run_more_under` raises both bounds and `run_more` raises fuel alone.
+Apply `out_of_calls` to the premise because a callee's fuel failure comes back
+as `exhausted`. The equality keeps the raw result and the entire final frame,
+even when a call failed. `loaded_more` specializes this to `run_alone`.
+
 ## Exported lemmas (`lemmas/Trace.antt`, #921)
 
 A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported from #1165).

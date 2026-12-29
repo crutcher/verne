@@ -9,6 +9,7 @@ What `eval` claims, and how each claim stands (#369; the format is `tools/typesc
 | `eval.fuel` | `eval_ir` without method bodies keeps the result and process with more fuel unless it ran out of fuel (#346) | proved: `eval_ir-mono` | `eval.eval_ir` |
 | `eval.machine-limits` | through any fixed binding, increasing call depth and fuel in each activation preserves the whole machine answer or ends the smaller run at a raised limit with a prefix of the larger trace (#1454) | proved: `machine-limits` | |
 | `eval.limits` | with method bodies, `eval_ir_in_under` keeps the result, process and binding state with more fuel and depth, except at a raised limit where its trace is still a prefix | proved: `eval_ir_in_under-limits` | `eval.machine-limits`, `eval.machine-agrees` |
+| `eval.raw-limits` | increasing both bounds preserves even the recursive evaluator's final frame, unless the normalized result is a cut at a raised limit | proved: `run_more_under` | |
 | `eval.program-fuel` | `run_program` keeps its result and final process with more fuel unless it ran out of fuel | proved: `run_program-mono` | `eval.machine-limits`, `eval.machine-agrees` |
 | `eval.program-prefix` | increasing fuel and depth only extends stdout, even across finalization | proved: `program-prefix` | `eval.machine-limits`, `eval.machine-agrees` |
 | `eval.julia` | the builtins and the evaluators are Julia 1.14's on M4's and M5's programs | checked: `difftest eval run`, `difftest eval call`, `runs_as_julia_part_1` and `runs_as_julia_part_2` | |
