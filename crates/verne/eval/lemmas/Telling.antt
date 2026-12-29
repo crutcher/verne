@@ -1,0 +1,562 @@
+-- The recursion's drivers tell each step's events to the environment binding (#3370): what a step is
+-- from a quiet machine, through a host's two bindings (`both ba fa`), in the parts the drivers run.
+--
+-- - `tell_all-both`: telling the pair is telling the environment binding, the foreign one left as it was.
+-- - `told_m-quiet`: a step's telling, from a quiet machine, is the action, then its events told.
+-- - `step_with-told`: a statement from a quiet machine is its step, its events told, and then (no write
+--   having failed) its control, run from the step's machine quieted, the step's events before what it
+--   leaves. `step_trace-quiet` is its trace, `called_trace-quiet` a call's from the quiet machine.
+-- - The machine's drivers tell as the recursion's do (#3370): a move from a quiet state, through the pair,
+--   is its step, the step's events told, then what follows from the step's machine quieted (`move-told`), and
+--   the drivers keep the move's end `hushed`. `turned-going` and `turned-stopped` take the run on from the
+--   hushed end, the events taken out before it (`Went`); `s_trace_with-after` says the trace at the stop
+--   doesn't see them.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌
+from native.List use length
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Exception, unsupported
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.EvalIr use
+    Machine, Result, Frame, SControl, plain, s_call, s_ask, s_step, step_with, step_trace, called_trace, run_control, runner, trunner,
+    rtrace_from, run_from_with, body_at, with_frame, trace_m, quiet_m, after_m, told_m, failure, write_failed, Answers, both, TraceEntry
+from Rattle.eval.specs.Foreign use Answer
+from Rattle.eval.specs.Monad use MS, Step, bind
+from Rattle.eval.specs.Process use Event
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Binding use wrote, failed
+from Rattle.eval.specs.Lemmas.Trace use BlindRunner, Blind, after_ms, left_after, quiet_m-after, quiet_m-quiet, blind-run_control, blind-runner,
+    quiet_ms, after_ms-after_ms, run_from_with-quiet
+from std.Bool use Bool, true, false, true≢false, cond
+from Rattle.eval.specs.EvalIr use
+    Moved, going, stopped, State, Pending, hushed, quiet, move, turn, at_call, move_told, move_told_trace, out_of_fuel, code_at, serve, s_go, s_run_with, s_go_trace, turn_trace, move_trace,
+    s_trace_with, weight, code_at, stmt_at, moved_trace, backtrace, calls, Suspended, raise
+from Rattle.eval.specs.Lemmas.Trace use after_s, after_moved, after_turned, after-step, stepped, quiet-after, move-after, turn-after, weight-after, after_m-after_m,
+    s_run_with-after, blind-told_m
+from Rattle.eval.specs.Lemmas.Hearing use moved_m, stepped-keeps, serve-keeps, raise-keeps, serve-both, turn-hears, turn_trace-hears
+from Rattle.eval.specs.EvalIr use s_listen_with, s_listen_trace_with, heard
+from Rattle.eval.specs.Process use hear_all-append
+from Rattle.eval.specs.Binding use heard_by
+from Rattle.eval.specs.Lemmas.Machine use s_run_with-going, s_run_with-stopped, s_trace_with-going, s_trace_with-stopped, turn-weight
+
+-- Telling the pair of bindings is telling the environment binding; the foreign binding keeps its state.
+pub tell_all-both : {B F : Type 0} (ba : bd.Answer B) (fa : Answer F) (b : B) (s : F) (es : List Event)
+    → bd.tell_all (both ba fa).1 (b, s) es ≡ ((bd.tell_all ba b es).0, ((bd.tell_all ba b es).1, s))
+unfolding bd.tell_all
+tell_all-both ba fa b s [] = refl
+tell_all-both ba fa b s (e ∷ es) = ap (λ r. ((e, (ba b e).0) ∷ r.0, r.1)) (tell_all-both ba fa (ba b e).1 s es)
+
+-- A machine with no events is itself with none before its own.
+pub after_m-nil : (m : Machine) → after_m [] m ≡ m
+after_m-nil m = refl
+
+-- **A step's telling from a quiet machine:** the action, its events told to the environment binding; a
+-- failed write throws.
+pub told_m-quiet : {B F A : Type 0} (ba : bd.Answer B) (fa : Answer F) (k : MS Machine A) (m : Machine) (b : B) (s : F)
+    → trace_m m ≡ []
+    → told_m (both ba fa) k (m, (b, s))
+      ≡ (elim (failure (bd.tell_all ba b (trace_m (k m).1)).0) [ | none ↦ (k m).0 | some y ↦ stop y ],
+         ((k m).1, ((bd.tell_all ba b (trace_m (k m).1)).1, s)))
+unfolding told_m
+told_m-quiet {B} {F} {A} ba fa k m b s e =
+  let T : Machine → List bd.Said × (B × F) = λ x. bd.tell_all (both ba fa).1 (b, s) (trace_m (k x).1) in
+  let G : Machine → List Event → Step A × (Machine × (B × F)) = λ x t. (elim (failure (T x).0) [ | none ↦ (k x).0 | some y ↦ stop y ], (after_m t (k x).1, (T x).1)) in
+  let p1 : told_m (both ba fa) k (m, (b, s)) ≡ G (quiet_m m) (trace_m m) = refl in
+  p1 ∙ ap (λ x. G x (trace_m m)) (quiet_m-quiet m e) ∙ ap (G m) e ∙ rw (tell_all-both ba fa b s (trace_m (k m).1)) refl
+
+-- **A statement from a quiet machine,** with a blind runner: its step, the step's events told, and, if no
+-- write failed, its control from the step's machine quieted, the step's events before what that leaves.
+pub step_with-told : {B F : Type 0} (ba : bd.Answer B) (fa : Answer F) (r : Code → Machine × (B × F) → Result × (Machine × (B × F)))
+    (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) (b : B) (s : F)
+    → BlindRunner r → trace_m m ≡ []
+    → step_with (both ba fa) r bs ci i st (m, (b, s))
+      ≡ left_after (after_ms (trace_m (s_step bs ci i st m).1))
+          (elim (failure (bd.tell_all ba b (trace_m (s_step bs ci i st m).1)).0) [
+             | none ↦ bind_step ((s_step bs ci i st m).0, (quiet_m (s_step bs ci i st m).1, ((bd.tell_all ba b (trace_m (s_step bs ci i st m).1)).1, s)))
+                 (run_control (both ba fa) r bs)
+             | some y ↦ (stop y, (quiet_m (s_step bs ci i st m).1, ((bd.tell_all ba b (trace_m (s_step bs ci i st m).1)).1, s)))
+           ])
+step_with-told ba fa r bs ci i st m b s h e =
+  let K = s_step bs ci i st m in
+  let T = bd.tell_all ba b (trace_m K.1) in
+  let tm = told_m-quiet ba fa (s_step bs ci i st) m b s e in
+  let qa : after_m (trace_m K.1) (quiet_m K.1) ≡ K.1 = quiet_m-after K.1 in
+  let G = λ (o : Option Exception). failure T.0 ≡ o
+      → step_with (both ba fa) r bs ci i st (m, (b, s))
+        ≡ left_after (after_ms (trace_m K.1))
+            (elim o [
+               | none ↦ bind_step (K.0, (quiet_m K.1, (T.1, s))) (run_control (both ba fa) r bs)
+               | some y ↦ (stop y, (quiet_m K.1, (T.1, s)))
+             ]) in
+  elim (failure T.0) as G [
+    | some y ↦ λ ef. rw (tm, ef, qa) refl
+    | none ↦ λ ef.
+        elim K.0 as (λ o. K.0 ≡ o → step_with (both ba fa) r bs ci i st (m, (b, s))
+            ≡ left_after (after_ms (trace_m K.1)) (bind_step (o, (quiet_m K.1, (T.1, s))) (run_control (both ba fa) r bs))) [
+          | stop z ↦ λ ek. rw (tm, ef, ek, qa) refl
+          | done c ↦ λ ek.
+              let bl = blind-run_control (trace_m K.1) (both ba fa) r bs c h (quiet_m K.1, (T.1, s)) in
+              rw (tm, ef, ek) (ap (λ x. run_control (both ba fa) r bs c (x, (T.1, s))) (sym qa) ∙ bl)
+        ] refl
+  ] refl
+
+-- The step's trace from a quiet machine: a call's, from the step's machine; nothing where a write failed.
+pub step_trace-quiet : {B F : Type 0} (ba : bd.Answer B) (fa : Answer F) (r : Code → Machine × (B × F) → Result × (Machine × (B × F)))
+    (t : ℕ → Code → Machine × (B × F) → List TraceEntry) (bs : Option (List Code)) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) (b : B) (s : F)
+    → trace_m m ≡ []
+    → step_trace (both ba fa) r t bs ci i st (m, (b, s))
+      ≡ elim (failure (bd.tell_all ba b (trace_m (s_step bs ci i st m).1)).0) [
+          | some y ↦ []
+          | none ↦ elim (s_step bs ci i st m).0 [
+              | stop z ↦ []
+              | done sc ↦ elim sc [
+                  | plain c ↦ []
+                  | s_call k fr dst ↦ called_trace r t bs k fr ((s_step bs ci i st m).1, ((bd.tell_all ba b (trace_m (s_step bs ci i st m).1)).1, s))
+                  | s_ask q dst ↦ []
+                ]
+            ]
+        ]
+step_trace-quiet {B} {F} ba fa r t bs ci i st m b s e =
+  let K = s_step bs ci i st m in
+  let T = bd.tell_all ba b (trace_m K.1) in
+  let H : Step SControl × (Machine × (B × F)) → List TraceEntry = λ x. elim x.0 [
+      | stop y ↦ []
+      | done sc ↦ elim sc [ | plain c ↦ [] | s_call k fr dst ↦ called_trace r t bs k fr x.1 | s_ask q dst ↦ [] ]
+    ] in
+  let tm = told_m-quiet ba fa (s_step bs ci i st) m b s e in
+  ap H tm ∙ elim (failure T.0) as (λ o. failure T.0 ≡ o
+      → H (elim o [ | none ↦ K.0 | some y ↦ stop y ], (K.1, (T.1, s)))
+        ≡ elim o [ | some y ↦ [] | none ↦ elim K.0 [ | stop z ↦ [] | done sc ↦ elim sc [ | plain c ↦ [] | s_call k fr dst ↦ called_trace r t bs k fr (K.1, (T.1, s)) | s_ask q dst ↦ [] ] ] ]) [
+    | some y ↦ λ ef. refl
+    | none ↦ λ ef. refl
+  ] refl
+
+-- A machine with its frame changed, its events before its quiet self.
+pub with_frame-after : (fr : Frame) (m : Machine) → with_frame fr m ≡ after_m (trace_m m) (with_frame fr (quiet_m m))
+with_frame-after fr m = ap (with_frame fr) (sym (quiet_m-after m))
+
+-- A call's trace by the recursion's runner reads no events: the same from the machine quieted.
+pub called_trace-quiet : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (d f k : ℕ) (fr : Frame) (m : Machine) (s : S)
+    → called_trace (runner fa bs d f) (trunner fa bs d f) bs k fr (m, s) ≡ called_trace (runner fa bs d f) (trunner fa bs d f) bs k fr (quiet_m m, s)
+unfolding trunner runner
+called_trace-quiet fa bs d f k fr m s =
+  elim (body_at bs k) as (λ o. body_at bs k ≡ o
+      → called_trace (runner fa bs d f) (trunner fa bs d f) bs k fr (m, s) ≡ called_trace (runner fa bs d f) (trunner fa bs d f) bs k fr (quiet_m m, s)) [
+    | none ↦ λ e. rw (e) refl
+    | some body ↦ λ e.
+        let bl = blind-runner fa bs d f (trace_m m) body (with_frame fr (quiet_m m), s) in
+        let w : (with_frame fr m, s) ≡ after_ms (trace_m m) (with_frame fr (quiet_m m), s) = ap (λ x. (x, s)) (with_frame-after fr m) in
+        let r0 : (runner fa bs d f body (with_frame fr m, s)).0 ≡ (runner fa bs d f body (with_frame fr (quiet_m m), s)).0 =
+          ap (λ x. (runner fa bs d f body x).0) w ∙ ap (λ x. x.0) bl in
+        elim d as (λ dd. d ≡ dd
+            → called_trace (runner fa bs d f) (trunner fa bs d f) bs k fr (m, s) ≡ called_trace (runner fa bs d f) (trunner fa bs d f) bs k fr (quiet_m m, s)) [
+          | zero ↦ λ ed. rw (e, ed) refl
+          | suc d2 ↦ λ ed. rw (e) (ap (λ o. Rattle.eval.specs.EvalIr.thrown_trace o (trunner fa bs d f k body (with_frame fr m, s))) r0 ∙ rw (ed) refl)
+        ] refl
+  ] refl
+
+-- ---- A run part-way
+
+-- A run part-way: the whole run `w` is the events `t` (those the drivers have taken out) before what the
+-- rest `x` gives.
+abbrev pub Went : {S : Type 0} → Result × (Machine × S) → Result × (Machine × S) → Type 0
+Went w x = (t : List Event) × (w ≡ left_after (after_ms t) x)
+
+-- At the start: the rest from the machine's quiet self.
+pub went-start : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (d : ℕ) (ci : Code) (fl i : ℕ) (ms : Machine × S)
+    → Went (run_from_with fa (runner fa bs d) bs ci fl i ms) (run_from_with fa (runner fa bs d) bs ci fl i (quiet_ms ms))
+went-start fa bs d ci fl i ms = (trace_m ms.0, run_from_with-quiet fa bs d ci fl i ms)
+
+-- A step on to the run's rest from `y`, gone on from its quiet machine `m2` and the bindings' state `s2`.
+pub went-next : {S : Type 0} (fa : Answers S) (bs : Option (List Code)) (d : ℕ) (ci : Code)
+    (w x : Result × (Machine × S)) (fl i : ℕ) (y : Machine × S) (m2 : Machine) (s2 : S)
+    → Went w x → x ≡ run_from_with fa (runner fa bs d) bs ci fl i y → m2 ≡ quiet_m y.0 → s2 ≡ y.1
+    → Went w (run_from_with fa (runner fa bs d) bs ci fl i (m2, s2))
+went-next fa bs d ci w x fl i y m2 s2 k e q qs =
+  let R = run_from_with fa (runner fa bs d) bs ci fl i in
+  let u = trace_m y.0 in
+  let e2 : x ≡ left_after (after_ms u) (R (quiet_ms y)) = e ∙ run_from_with-quiet fa bs d ci fl i y in
+  let z : quiet_ms y ≡ (m2, s2) = sym (ap (λ a. (a, s2)) q ∙ ap (λ b. (quiet_m y.0, b)) qs) in
+  (k.0 ++ u,
+    k.1 ∙ ap (left_after (after_ms k.0)) e2 ∙ ap (λ v. ((R (quiet_ms y)).0, v)) (after_ms-after_ms k.0 u (R (quiet_ms y)).1)
+      ∙ ap (λ v. left_after (after_ms (k.0 ++ u)) (R v)) z)
+
+-- At the end, with a quiet machine `q`: the run gave `z`, left `q` with its events taken out, and the
+
+-- A step on: what the rest leaves out after `u`.
+pub went-on : {S : Type 0} (w x y : Result × (Machine × S)) (u : List Event)
+    → Went w x → x ≡ left_after (after_ms u) y → Went w y
+went-on w x y u k e =
+  (k.0 ++ u, k.1 ∙ ap (left_after (after_ms k.0)) e ∙ ap (λ q. (y.0, q)) (after_ms-after_ms k.0 u y.1))
+
+-- bindings' state `q`'s.
+pub went-end : {S : Type 0} (w : Result × (Machine × S)) (z : Result) (q : Machine × S)
+    → Went w (z, q) → trace_m q.0 ≡ [] → (w.0 ≡ z) × (quiet_m w.1.0 ≡ q.0) × (w.1.1 ≡ q.1)
+went-end w z q k e =
+  (ap (λ v. v.0) k.1, ap (λ v. quiet_m v.1.0) k.1 ∙ quiet_m-quiet q.0 e, ap (λ v. v.1.1) k.1)
+
+-- ---- Telling a step's events in turn (`tell_trace`'s loop)
+
+-- One event told, answered `w` from `s`, the binding left at `s1`, and the first failure so far `f` kept or
+-- (none yet, the write failed) this one's: the rest told from `s1` ends as all of them would from `s`.
+pub tell-on : {S : Type 0} (a : bd.Answer S) (s : S) (e : Event) (rest : List Event) (w : bd.Wrote) (s1 : S) (f f1 : Option Exception)
+    → (w, s1) ≡ a s e
+    → f1 ≡ elim w [ | wrote ↦ f | failed acc c ↦ elim f [ | none ↦ some (write_failed c) | some y ↦ some y ] ]
+    → (elim f1 [ | none ↦ failure (bd.tell_all a s1 rest).0 | some y ↦ some y ] ≡ elim f [ | none ↦ failure (bd.tell_all a s (e ∷ rest)).0 | some y ↦ some y ])
+      × ((bd.tell_all a s1 rest).1 ≡ (bd.tell_all a s (e ∷ rest)).1)
+unfolding bd.tell_all failure
+tell-on a s e rest w s1 f f1 hw hf =
+  let w0 : (a s e).0 ≡ w = ap (λ x. x.0) (sym hw) in
+  let s0 : (a s e).1 ≡ s1 = ap (λ x. x.1) (sym hw) in
+  elim w as (λ x. w ≡ x
+      → (elim f1 [ | none ↦ failure (bd.tell_all a s1 rest).0 | some y ↦ some y ] ≡ elim f [ | none ↦ failure (bd.tell_all a s (e ∷ rest)).0 | some y ↦ some y ])
+        × ((bd.tell_all a s1 rest).1 ≡ (bd.tell_all a s (e ∷ rest)).1)) [
+    | wrote ↦ λ ew. elim f as (λ g. f ≡ g
+        → (elim f1 [ | none ↦ failure (bd.tell_all a s1 rest).0 | some y ↦ some y ] ≡ elim f [ | none ↦ failure (bd.tell_all a s (e ∷ rest)).0 | some y ↦ some y ])
+          × ((bd.tell_all a s1 rest).1 ≡ (bd.tell_all a s (e ∷ rest)).1)) [
+        | none ↦ λ eg. (grind (hf, ew, eg, w0, s0), grind (s0))
+        | some y ↦ λ eg. (grind (hf, ew, eg), grind (s0))
+      ] refl
+    | failed acc c ↦ λ ew. elim f as (λ g. f ≡ g
+        → (elim f1 [ | none ↦ failure (bd.tell_all a s1 rest).0 | some y ↦ some y ] ≡ elim f [ | none ↦ failure (bd.tell_all a s (e ∷ rest)).0 | some y ↦ some y ])
+          × ((bd.tell_all a s1 rest).1 ≡ (bd.tell_all a s (e ∷ rest)).1)) [
+        | none ↦ λ eg. (grind (hf, ew, eg, w0, s0), grind (s0))
+        | some y ↦ λ eg. (grind (hf, ew, eg), grind (s0))
+      ] refl
+  ] refl
+
+-- ---- The machine's drivers tell (#3370)
+
+-- A move's end hushed is the same with events before its own.
+pub hushed-after : (t : List Event) (x : Moved) → hushed (after_moved t x) ≡ hushed x
+hushed-after t (going s) = refl
+hushed-after t (stopped r m) = refl
+
+-- A quiet state is its quiet self.
+pub quiet-quiet : (s : State) → trace_m (State.m s) ≡ [] → quiet s ≡ s
+quiet-quiet s e = ap (λ t. after_s t (quiet s)) (sym e) ∙ quiet-after s
+
+-- A move's end that is quiet is its hushed self.
+pub hushed-quiet : (x : Moved) → trace_m (moved_m x) ≡ [] → hushed x ≡ x
+hushed-quiet (going s) e = ap going (quiet-quiet s e)
+hushed-quiet (stopped r m) e = ap (stopped r) (quiet_m-quiet m e)
+
+-- A move's end is its events before its hushed self.
+pub hushed-self : (x : Moved) → after_moved (trace_m (moved_m x)) (hushed x) ≡ x
+hushed-self (going s) = ap going (quiet-after s)
+hushed-self (stopped r m) = ap (stopped r) (quiet_m-after m)
+
+-- What follows a step, hushed: what follows it from the step's machine quieted.
+pub stepped-hushed : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (s : State) (r0 : Step SControl) (m : Machine)
+    → hushed (stepped lim ci bs f s (r0, m)) ≡ stepped lim ci bs f s (r0, quiet_m m)
+stepped-hushed lim ci bs f s r0 m =
+  let Q = stepped lim ci bs f s (r0, quiet_m m) in
+  ap (λ x. hushed (stepped lim ci bs f s (r0, x))) (sym (quiet_m-after m))
+  ∙ ap hushed (after-step (trace_m m) lim ci bs f s (r0, quiet_m m))
+  ∙ hushed-after (trace_m m) Q
+  ∙ hushed-quiet Q (stepped-keeps lim ci bs f s (r0, quiet_m m))
+
+-- Where a move stops the run, after its step: as its control says, or at its state for a throw.
+abbrev pub stepped_trace : State → Step SControl → List TraceEntry
+stepped_trace s (done sc) = moved_trace sc s
+stepped_trace s (stop y) = backtrace s
+
+-- **A move from a quiet state, through the pair of bindings,** whose statement steps: its step, the step's
+-- events told to the environment binding, then, hushed, what follows from the step's machine quieted (a
+-- write the binding failed throws, `failure`). The foreign binding keeps its state; the trace where the move
+-- stops reads the step as told.
+pub move-told : {B F : Type 0} (ba : bd.Answer B) (fa : Answer F) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s : State) (b : B) (sv : F)
+    (f : ℕ) (c : Code) (st : XStmt)
+    → trace_m (State.m s) ≡ [] → State.fuel s ≡ suc f → code_at ci bs (State.code s) ≡ some c → stmt_at c (State.pc s) ≡ some st
+    → (hushed (move (both ba fa) lim ci bs s (b, sv)).0
+        ≡ stepped lim ci bs f s (elim (failure (bd.tell_all ba b (trace_m (s_step bs c (State.pc s) st (State.m s)).1)).0) [
+              | none ↦ (s_step bs c (State.pc s) st (State.m s)).0 | some y ↦ stop y ],
+            quiet_m (s_step bs c (State.pc s) st (State.m s)).1))
+      × ((move (both ba fa) lim ci bs s (b, sv)).1 ≡ ((bd.tell_all ba b (trace_m (s_step bs c (State.pc s) st (State.m s)).1)).1, sv))
+      × (move_trace (both ba fa) ci bs s (b, sv)
+          ≡ stepped_trace s (elim (failure (bd.tell_all ba b (trace_m (s_step bs c (State.pc s) st (State.m s)).1)).0) [
+                | none ↦ (s_step bs c (State.pc s) st (State.m s)).0 | some y ↦ stop y ]))
+move-told ba fa lim ci bs s b sv f c st q ef ec e =
+  let k = s_step bs c (State.pc s) st in
+  let tm = told_m-quiet ba fa k (State.m s) b sv q in
+  let r0 : Step SControl = elim (failure (bd.tell_all ba b (trace_m (k (State.m s)).1)).0) [ | none ↦ (k (State.m s)).0 | some y ↦ stop y ] in
+  (rw (ef, ec, e, tm) (stepped-hushed lim ci bs f s r0 (k (State.m s)).1),
+   rw (ef, ec, e, tm) refl,
+   rw (ef, ec, e, tm) refl)
+
+-- A move that doesn't step, from a quiet state: the move as it is.
+pub hushed-raise : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine)
+    → trace_m m ≡ [] → hushed (raise k f cs y m) ≡ raise k f cs y m
+hushed-raise k f cs y m q = hushed-quiet (raise k f cs y m) (raise-keeps k f cs y m ∙ q)
+
+-- **A move from a quiet state through the pair of bindings, hushed,** is the drivers' (`move_told`): the
+-- foreign binding keeps its state, and the trace where it stops is the same.
+pub move-hushed : {B F : Type 0} (ba : bd.Answer B) (fa : Answer F) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (s : State) (b : B) (sv : F)
+    → trace_m (State.m s) ≡ []
+    → (hushed (move (both ba fa) lim ci bs s (b, sv)).0 ≡ (move_told ba lim ci bs s b).0)
+      × ((move (both ba fa) lim ci bs s (b, sv)).1 ≡ ((move_told ba lim ci bs s b).1, sv))
+      × (move_trace (both ba fa) ci bs s (b, sv) ≡ move_told_trace ba ci bs s b)
+move-hushed ba fa lim ci bs s b sv q =
+  let M = move (both ba fa) lim ci bs s (b, sv) in
+  let N = move_told ba lim ci bs s b in
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → (hushed M.0 ≡ N.0) × (M.1 ≡ (N.1, sv)) × (move_trace (both ba fa) ci bs s (b, sv) ≡ move_told_trace ba ci bs s b)) [
+    | zero ↦ λ ef. (grind (ef, hushed-quiet (stopped out_of_fuel (State.m s)) q), grind (ef), grind (ef))
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → (hushed M.0 ≡ N.0) × (M.1 ≡ (N.1, sv)) × (move_trace (both ba fa) ci bs s (b, sv) ≡ move_told_trace ba ci bs s b)) [
+        | none ↦ λ ec. (grind (ef, ec, hushed-raise (State.code s) f (State.callers s) unsupported (State.m s) q), grind (ef, ec), grind (ef, ec))
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → (hushed M.0 ≡ N.0) × (M.1 ≡ (N.1, sv)) × (move_trace (both ba fa) ci bs s (b, sv) ≡ move_told_trace ba ci bs s b)) [
+            | none ↦ λ e. (grind (ef, ec, e, hushed-raise (State.code s) f (State.callers s) unsupported (State.m s) q), grind (ef, ec, e), grind (ef, ec, e))
+            | some st ↦ λ e.
+                let T = move-told ba fa lim ci bs s b sv f c st q ef ec e in
+                (grind (ef, ec, e, T.0), grind (ef, ec, e, T.1), grind (ef, ec, e, T.2))
+          ] refl
+      ] refl
+  ] refl
+
+-- A request record served from a quiet state: the serving as it is, the environment binding's state kept.
+pub serve-told : {B F : Type 0} (ba : bd.Answer B) (fa : Answer F) (p : Pending) (st : State) (b : B) (s : F)
+    → trace_m (State.m st) ≡ []
+    → (hushed (serve (both ba fa) p st (b, s)).0 ≡ (serve (calls fa) p st s).0) × ((serve (both ba fa) p st (b, s)).1 ≡ (b, (serve (calls fa) p st s).1))
+serve-told ba fa p st b s q =
+  let sb = serve-both ba fa p st b s in
+  (ap (λ x. hushed x.0) sb ∙ hushed-quiet (serve (calls fa) p st s).0 (serve-keeps (calls fa) p st s ∙ q), ap (λ x. x.1) sb)
+
+-- A turn as the machine's drivers make it from a quiet state (#3370): a request record on top served through
+-- the foreign binding, the environment binding's state kept; else the drivers' move (`move_told`).
+abbrev pub turn_told : {B F : Type 0} → bd.Answer B → Answer F → ℕ → Code → Option (List Code) → State → B → F → Moved × (B × F)
+turn_told ba fa lim ci bs st b sv = elim (State.pending st) [
+  | some p ↦ ((serve (calls fa) p st sv).0, (b, (serve (calls fa) p st sv).1))
+  | none ↦ ((move_told ba lim ci bs st b).0, ((move_told ba lim ci bs st b).1, sv))
+]
+
+abbrev pub turn_told_trace : {B : Type 0} → bd.Answer B → Code → Option (List Code) → State → B → List TraceEntry
+turn_told_trace ba ci bs st b = elim (State.pending st) [
+  | some p ↦ at_call st
+  | none ↦ move_told_trace ba ci bs st b
+]
+
+-- **A turn from a quiet state through the pair of bindings, hushed,** is the drivers' (`turn_told`).
+pub turn-hushed : {B F : Type 0} (ba : bd.Answer B) (fa : Answer F) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (b : B) (sv : F)
+    → trace_m (State.m st) ≡ []
+    → (hushed (turn (both ba fa) lim ci bs st (b, sv)).0 ≡ (turn_told ba fa lim ci bs st b sv).0)
+      × ((turn (both ba fa) lim ci bs st (b, sv)).1 ≡ (turn_told ba fa lim ci bs st b sv).1)
+      × (turn_trace (both ba fa) ci bs st (b, sv) ≡ turn_told_trace ba ci bs st b)
+turn-hushed ba fa lim ci bs st b sv q =
+  let G = (hushed (turn (both ba fa) lim ci bs st (b, sv)).0 ≡ (turn_told ba fa lim ci bs st b sv).0)
+      × ((turn (both ba fa) lim ci bs st (b, sv)).1 ≡ (turn_told ba fa lim ci bs st b sv).1)
+      × (turn_trace (both ba fa) ci bs st (b, sv) ≡ turn_told_trace ba ci bs st b) in
+  elim (State.pending st) as (λ x. State.pending st ≡ x → G) [
+    | some p ↦ λ e. let S = serve-told ba fa p st b sv q in (grind (e, S.0), grind (e, S.1), grind (e))
+    | none ↦ λ e. let M = move-hushed ba fa lim ci bs st b sv q in (grind (e, M.0), grind (e, M.1), grind (e, M.2))
+  ] refl
+
+-- Which state a move goes on with (`d` if it stopped), and whether it goes on.
+abbrev moved_state : State → Moved → State
+moved_state d (going s) = s
+moved_state d (stopped r m) = d
+
+abbrev is_going : Moved → Bool
+is_going (going s) = true
+is_going (stopped r m) = false
+
+abbrev moved_result : Result → Moved → Result
+moved_result d (going s) = d
+moved_result d (stopped r m) = r
+
+-- The measure doesn't see the trace.
+pub weight-quiet : (lim : ℕ) (s : State) → weight lim (quiet s) ≡ weight lim s
+unfolding weight
+weight-quiet lim s = refl
+
+-- The trace where a move stops doesn't see the events before its state's own.
+pub move_trace-after : {S : Type 0} (t : List Event) (fa : Answers S) (ci : Code) (bs : Option (List Code)) (s : State) (sv : S)
+    → move_trace fa ci bs (after_s t s) sv ≡ move_trace fa ci bs s sv
+move_trace-after t fa ci bs s sv =
+  let G = move_trace fa ci bs (after_s t s) sv ≡ move_trace fa ci bs s sv in
+  elim (State.fuel s) as (λ x. State.fuel s ≡ x → G) [
+    | zero ↦ λ ef. rw (ef) refl
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code s)) as (λ x. code_at ci bs (State.code s) ≡ x → G) [
+        | none ↦ λ ec. rw (ef, ec) refl
+        | some c ↦ λ ec. elim (stmt_at c (State.pc s)) as (λ x. stmt_at c (State.pc s) ≡ x → G) [
+            | none ↦ λ e. rw (ef, ec, e) refl
+            | some st ↦ λ e.
+                let bt : (told_m fa (s_step bs c (State.pc s) st) (after_m t (State.m s), sv)).0 ≡ (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0 =
+                  ap (λ x. x.0) (blind-told_m t fa (s_step bs c (State.pc s) st) (State.m s, sv)) in
+                grind (ef, ec, e, bt)
+          ] refl
+      ] refl
+  ] refl
+
+pub turn_trace-after : {S : Type 0} (t : List Event) (fa : Answers S) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+    → turn_trace fa ci bs (after_s t st) s ≡ turn_trace fa ci bs st s
+turn_trace-after t fa ci bs st s =
+  elim (State.pending st) as (λ x. State.pending st ≡ x → turn_trace fa ci bs (after_s t st) s ≡ turn_trace fa ci bs st s) [
+    | some p ↦ λ ep. grind (ep)
+    | none ↦ λ ep. grind (ep, move_trace-after t fa ci bs st s)
+  ] refl
+
+pub s_go_trace-after : {S : Type 0} (t : List Event) (fa : Answers S) (n lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+    → s_go_trace fa n lim ci bs (after_s t st) s ≡ s_go_trace fa n lim ci bs st s
+s_go_trace-after t fa zero lim ci bs st s = refl
+s_go_trace-after t fa (suc n) lim ci bs st s =
+  let T = turn fa lim ci bs st s in
+  let ta = turn-after t fa lim ci bs st s in
+  elim T.0 as (λ x. T.0 ≡ x → s_go_trace fa (suc n) lim ci bs (after_s t st) s ≡ s_go_trace fa (suc n) lim ci bs st s) [
+    | going st2 ↦ λ e. grind (ta, e, s_go_trace-after t fa n lim ci bs st2 T.1)
+    | stopped r m ↦ λ e. grind (ta, e, turn_trace-after t fa ci bs st s)
+  ] refl
+
+-- **The trace where the run stops doesn't see the events before its state's own.**
+pub s_trace_with-after : {S : Type 0} (t : List Event) (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+    → s_trace_with fa lim ci bs (after_s t st) s ≡ s_trace_with fa lim ci bs st s
+s_trace_with-after t fa lim ci bs st s =
+  ap (λ k. s_go_trace fa k lim ci bs (after_s t st) s) (weight-after t lim st) ∙ s_go_trace-after t fa (weight lim st) lim ci bs st s
+
+-- The drivers' start: the run from a state is the run from its quiet self, its events taken out before it.
+pub s_run_with-start : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+    → Went (s_run_with fa lim ci bs st s) (s_run_with fa lim ci bs (quiet st) s)
+s_run_with-start fa lim ci bs st s =
+  (trace_m (State.m st), ap (λ x. s_run_with fa lim ci bs x s) (sym (quiet-after st)) ∙ s_run_with-after (trace_m (State.m st)) fa lim ci bs (quiet st) s)
+
+pub s_trace_with-start : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s : S)
+    → s_trace_with fa lim ci bs st s ≡ s_trace_with fa lim ci bs (quiet st) s
+s_trace_with-start fa lim ci bs st s =
+  ap (λ x. s_trace_with fa lim ci bs x s) (sym (quiet-after st)) ∙ s_trace_with-after (trace_m (State.m st)) fa lim ci bs (quiet st) s
+
+-- **A turn whose hushed end goes on to `s2`:** the run from the state is the run from `s2`, the turn's
+-- events taken out before it, with the bindings' state the turn left; the trace where it stops is `s2`'s;
+-- `s2` is quiet and weighs less.
+pub turned-going : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st s2 : State) (sv : S)
+    → hushed (turn fa lim ci bs st sv).0 ≡ going s2
+    → ((u : List Event) × (s_run_with fa lim ci bs st sv ≡ left_after (after_ms u) (s_run_with fa lim ci bs s2 (turn fa lim ci bs st sv).1)))
+      × (s_trace_with fa lim ci bs st sv ≡ s_trace_with fa lim ci bs s2 (turn fa lim ci bs st sv).1)
+      × (weight lim s2 < weight lim st)
+      × (trace_m (State.m s2) ≡ [])
+turned-going {S} fa lim ci bs st s2 sv h =
+  let T = turn fa lim ci bs st sv in
+  let G = ((u : List Event) × (s_run_with fa lim ci bs st sv ≡ left_after (after_ms u) (s_run_with fa lim ci bs s2 T.1)))
+      × (s_trace_with fa lim ci bs st sv ≡ s_trace_with fa lim ci bs s2 T.1)
+      × (weight lim s2 < weight lim st)
+      × (trace_m (State.m s2) ≡ []) in
+  elim T.0 as (λ x. T.0 ≡ x → G) [
+    | going st2 ↦ λ e.
+        let hg : going (quiet st2) ≡ going s2 = sym (ap hushed e) ∙ h in
+        let q : quiet st2 ≡ s2 = ap (moved_state s2) hg in
+        let r1 = s_run_with-going fa lim ci bs st st2 sv e in
+        let r2 : s_run_with fa lim ci bs st2 T.1 ≡ left_after (after_ms (trace_m (State.m st2))) (s_run_with fa lim ci bs (quiet st2) T.1) =
+          ap (λ x. s_run_with fa lim ci bs x T.1) (sym (quiet-after st2)) ∙ s_run_with-after (trace_m (State.m st2)) fa lim ci bs (quiet st2) T.1 in
+        let t1 = s_trace_with-going fa lim ci bs st st2 sv e in
+        let t2 : s_trace_with fa lim ci bs st2 T.1 ≡ s_trace_with fa lim ci bs (quiet st2) T.1 = s_trace_with-start fa lim ci bs st2 T.1 in
+        let w : weight lim (quiet st2) ≡ weight lim st2 = weight-quiet lim st2 in
+        let lt = turn-weight fa lim ci bs st st2 sv e in
+        ((trace_m (State.m st2), r1 ∙ r2 ∙ ap (λ x. left_after (after_ms (trace_m (State.m st2))) (s_run_with fa lim ci bs x T.1)) q),
+          t1 ∙ t2 ∙ ap (λ x. s_trace_with fa lim ci bs x T.1) q,
+          rw (sym q) (rw (w) lt),
+          ap (λ x. trace_m (State.m x)) (sym q))
+    | stopped r m ↦ λ e. absurd (true≢false (ap is_going (sym h ∙ ap hushed e)))
+  ] refl
+
+-- **A turn whose hushed end stops with `r` and `m2`:** the run ends so, the turn's events taken out before
+-- `m2`, which is quiet; the trace where it stops is the turn's.
+pub turned-stopped : {S : Type 0} (fa : Answers S) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (sv : S) (r : Result) (m2 : Machine)
+    → hushed (turn fa lim ci bs st sv).0 ≡ stopped r m2
+    → ((u : List Event) × (s_run_with fa lim ci bs st sv ≡ left_after (after_ms u) (r, (m2, (turn fa lim ci bs st sv).1))))
+      × (s_trace_with fa lim ci bs st sv ≡ turn_trace fa ci bs st sv)
+      × (trace_m m2 ≡ [])
+turned-stopped {S} fa lim ci bs st sv r m2 h =
+  let T = turn fa lim ci bs st sv in
+  let G = ((u : List Event) × (s_run_with fa lim ci bs st sv ≡ left_after (after_ms u) (r, (m2, T.1))))
+      × (s_trace_with fa lim ci bs st sv ≡ turn_trace fa ci bs st sv)
+      × (trace_m m2 ≡ []) in
+  elim T.0 as (λ x. T.0 ≡ x → G) [
+    | going st2 ↦ λ e. absurd (true≢false (ap is_going (sym (ap hushed e) ∙ h)))
+    | stopped r0 m0 ↦ λ e.
+        let hs : stopped r0 (quiet_m m0) ≡ stopped r m2 = sym (ap hushed e) ∙ h in
+        let qr : r0 ≡ r = ap (moved_result r0) hs in
+        let qm : quiet_m m0 ≡ m2 = ap moved_m hs in
+        let r1 = s_run_with-stopped fa lim ci bs st sv r0 m0 e in
+        let r2 : (r0, (m0, T.1)) ≡ left_after (after_ms (trace_m m0)) (r, (m2, T.1)) =
+          ap (λ x. (r0, (x, T.1))) (sym (quiet_m-after m0)) ∙ ap (λ x. (x, (after_m (trace_m m0) (quiet_m m0), T.1))) qr
+            ∙ ap (λ x. (r, (after_m (trace_m m0) x, T.1))) qm in
+        ((trace_m m0, r1 ∙ r2), s_trace_with-stopped fa lim ci bs st sv r0 m0 e, ap trace_m (sym qm))
+  ] refl
+
+-- ---- A run part-way through a collecting binding (`s_listen_with`'s code)
+
+pub after_s-after_s : (t u : List Event) (s : State) → after_s t (after_s u s) ≡ after_s (t ++ u) s
+after_s-after_s t u s = ap (λ m. record { code = State.code s; pc = State.pc s; fuel = State.fuel s; m = m; callers = State.callers s; pending = State.pending s }) (after_m-after_m t u (State.m s))
+
+pub after_moved-after_moved : (t u : List Event) (x : Moved) → after_moved t (after_moved u x) ≡ after_moved (t ++ u) x
+after_moved-after_moved t u (going s) = ap going (after_s-after_s t u s)
+after_moved-after_moved t u (stopped r m) = ap (stopped r) (after_m-after_m t u m)
+
+-- The collecting binding's pair with a foreign binding.
+abbrev pub collecting : {F : Type 0} → Answer F → Answers (List Event × F)
+collecting fa = both (bd.writes_all (heard_by bd.collect)) fa
+
+-- **A turn through the collecting binding** from a quiet state `st`, the events `h` collected before it:
+-- the turn through `calls` from `st` with `h` before its trace is the collected events before the turn's
+-- hushed end, with the foreign binding's state after.
+pub turn-heard : {F : Type 0} (fa : Answer F) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (h : List Event) (s : F)
+    → trace_m (State.m st) ≡ []
+    → turn (calls fa) lim ci bs (after_s h st) s
+      ≡ (after_moved (turn (collecting fa) lim ci bs st (h, s)).1.0 (hushed (turn (collecting fa) lim ci bs st (h, s)).0),
+         (turn (collecting fa) lim ci bs st (h, s)).1.1)
+turn-heard fa lim ci bs st h s q =
+  let X = turn (collecting fa) lim ci bs st (h, s) in
+  let Y = turn (calls fa) lim ci bs st s in
+  let H = turn-hears (heard_by bd.collect) fa lim ci bs st h s in
+  let ta = turn-after h (calls fa) lim ci bs st s in
+  let tr : trace_m (moved_m Y.0) ≡ H.0 = H.3 ∙ ap (λ l. l ++ H.0) q in
+  let y0 : Y.0 ≡ after_moved H.0 (hushed Y.0) = sym (hushed-self Y.0) ∙ ap (λ l. after_moved l (hushed Y.0)) tr in
+  let hx : X.1.0 ≡ h ++ H.0 = H.4 ∙ hear_all-append h H.0 in
+  let e0 : after_moved h Y.0 ≡ after_moved X.1.0 (hushed X.0) =
+    ap (after_moved h) y0 ∙ after_moved-after_moved h H.0 (hushed Y.0) ∙ ap (λ l. after_moved l (hushed Y.0)) (sym hx) ∙ ap (λ x. after_moved X.1.0 (hushed x)) (sym H.1) in
+  ta ∙ ap (λ x. (x, Y.1)) e0 ∙ ap (λ v. (after_moved X.1.0 (hushed X.0), v)) (sym H.2)
+
+-- The trace where such a turn stops: the collecting turn's.
+pub turn_trace-heard : {F : Type 0} (fa : Answer F) (ci : Code) (bs : Option (List Code)) (st : State) (h : List Event) (s : F)
+    → turn_trace (calls fa) ci bs (after_s h st) s ≡ turn_trace (collecting fa) ci bs st (h, s)
+turn_trace-heard fa ci bs st h s = turn_trace-after h (calls fa) ci bs st s ∙ sym (turn_trace-hears (heard_by bd.collect) fa ci bs st h s)
+
+-- Whether such a state has heard some: whether `h` has any.
+pub heard-some : (h : List Event) (s : State) → trace_m (State.m s) ≡ [] → 0 < length h → heard (after_s h s) ≡ true
+heard-some [] s q l = absurd (grind (l))
+heard-some (e ∷ es) s q l = refl
+
+pub heard-none : (h : List Event) (s : State) → trace_m (State.m s) ≡ [] → length h ≤ 0 → heard (after_s h s) ≡ false
+heard-none [] s q l = grind (q)
+heard-none (e ∷ es) s q l = absurd (grind (l))
+
+-- **A turn of `s_listen_with` that goes on**, from the collected events `h` before a quiet state: on to the
+-- hushed state, with the events collected so far before it, and paused if there are some.
+pub s_listen_with-heard : {F : Type 0} (fa : Answer F) (n lim : ℕ) (ci : Code) (bs : Option (List Code)) (st s2 : State) (h : List Event) (s : F)
+    → trace_m (State.m st) ≡ []
+    → hushed (turn (collecting fa) lim ci bs st (h, s)).0 ≡ going s2
+    → (s_listen_with (calls fa) (suc n) lim ci bs (after_s h st) s
+        ≡ cond (heard (after_s (turn (collecting fa) lim ci bs st (h, s)).1.0 s2))
+            (going (after_s (turn (collecting fa) lim ci bs st (h, s)).1.0 s2), (turn (collecting fa) lim ci bs st (h, s)).1.1)
+            (s_listen_with (calls fa) n lim ci bs (after_s (turn (collecting fa) lim ci bs st (h, s)).1.0 s2) (turn (collecting fa) lim ci bs st (h, s)).1.1))
+      × (s_listen_trace_with (calls fa) (suc n) lim ci bs (after_s h st) s
+        ≡ cond (heard (after_s (turn (collecting fa) lim ci bs st (h, s)).1.0 s2))
+            (backtrace s2)
+            (s_listen_trace_with (calls fa) n lim ci bs (after_s (turn (collecting fa) lim ci bs st (h, s)).1.0 s2) (turn (collecting fa) lim ci bs st (h, s)).1.1))
+s_listen_with-heard fa n lim ci bs st s2 h s q e =
+  let X = turn (collecting fa) lim ci bs st (h, s) in
+  let th = turn-heard fa lim ci bs st h s q in
+  let t2 : turn (calls fa) lim ci bs (after_s h st) s ≡ (going (after_s X.1.0 s2), X.1.1) = th ∙ ap (λ x. (after_moved X.1.0 x, X.1.1)) e in
+  (grind (t2), grind (t2))
+
+-- **And one that stops**, with `r` and the hushed machine `m2`: the collected events before it.
+pub s_listen_with-heard-stopped : {F : Type 0} (fa : Answer F) (n lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (h : List Event) (s : F) (r : Result) (m2 : Machine)
+    → trace_m (State.m st) ≡ []
+    → hushed (turn (collecting fa) lim ci bs st (h, s)).0 ≡ stopped r m2
+    → (s_listen_with (calls fa) (suc n) lim ci bs (after_s h st) s ≡ (stopped r (after_m (turn (collecting fa) lim ci bs st (h, s)).1.0 m2), (turn (collecting fa) lim ci bs st (h, s)).1.1))
+      × (s_listen_trace_with (calls fa) (suc n) lim ci bs (after_s h st) s ≡ turn_trace (collecting fa) ci bs st (h, s))
+s_listen_with-heard-stopped fa n lim ci bs st h s r m2 q e =
+  let X = turn (collecting fa) lim ci bs st (h, s) in
+  let th = turn-heard fa lim ci bs st h s q in
+  let t2 : turn (calls fa) lim ci bs (after_s h st) s ≡ (stopped r (after_m X.1.0 m2), X.1.1) = th ∙ ap (λ x. (after_moved X.1.0 x, X.1.1)) e in
+  (grind (t2), grind (t2, turn_trace-heard fa ci bs st h s))

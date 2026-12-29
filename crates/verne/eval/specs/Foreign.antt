@@ -8,10 +8,17 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use refl, ap, ◌≡◌
-from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, foreign_unbound
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, foreign_unbound, ptr, instance, tuple, of_list
 use Rattle.base.specs as bs
 from Rattle.ir.specs use Foreign
 from Rattle.eval.specs.Process use Cell, Defs
+from Prim.Native.Nat use ◌%◌, ◌^◌, ◌/◌
+from std.List use ◌++◌
+from Rattle.core.specs.Numbers.F64 use from_bits
+from Rattle.types.types use Node, Nominal, Decl, builtins-INT8, builtins-INT16, builtins-INT32, builtins-INT64, builtins-INT128,
+    builtins-UINT8, builtins-UINT16, builtins-UINT32, builtins-UINT64, builtins-UINT128, builtins-FLOAT64, builtins-BOOL, builtins-CHAR
+use Rattle.base.specs.Hashing as hsh
+use Rattle.types.specs.ValueHash as vh
 
 -- Why a binding refused a request: it binds no entry of that name; the call goes through a computed
 -- pointer, which has no portable meaning; or the entry is bound but called with another signature than
@@ -39,7 +46,8 @@ pub record Write : Type 0 where
 -- entry's name (none: a computed pointer), the calling convention, `nreq` and how many arguments it
 -- passes, the operands' values as the statement has them: the library's (or the pointer's, or
 -- `nothing`), and for a call the return type's, each argument type's, each argument's and each GC root's;
--- and the buffers its pointer operands name (case 0007), none until a `Ptr` is a value (#3380).
+-- and the buffers its pointer operands name (case 0007): one for each cell a pointer operand points into
+-- (`buffers_of`).
 pub record Request : Type 0 where
   pub global : Bool
   pub entry : Option (List ℕ)
@@ -62,11 +70,6 @@ pub data Reply : Type 0 where
 -- process nor any of eval's state, and eval never looks inside `S`.
 abbrev pub Answer : Type 0 → Type 0
 Answer S = S → Request → Reply × S
-
--- A foreign call's request: its static parts and its operands' values.
-abbrev pub call_request : Foreign → List Value → Request
-call_request f vs = record { global = false; entry = Foreign.entry f; conv = Foreign.conv f;
-  nreq = Foreign.nreq f; nargs = Foreign.nargs f; operands = vs; buffers = [] }
 
 -- A foreign global's request: its entry and its library's value.
 abbrev pub global_request : Option (List ℕ) → Value → Request
@@ -124,21 +127,36 @@ refuse {S} s q = (refused (refusal_for (Request.entry q)), s)
 abbrev pub binds_none : List ℕ → Bool
 binds_none n = false
 
--- ---- The filling binding (#3378): the tests' writer, until a `Ptr` is a value (#3380)
+-- ---- The poking binding (#3380): the tests' writer through a real `Ptr`
 
 -- It binds every name.
 abbrev pub binds_all : List ℕ → Bool
 binds_all n = true
 
--- Its reply to a request for entry `e`: `nothing`, having written byte 1 at the start of the request's first
--- buffer; a computed pointer refused.
-abbrev pub fill_reply : Option (List ℕ) → Reply
-fill_reply none = refused pointer
-fill_reply (some n) = returned bs.nothing (record { buffer = 0; offset = 0; bytes = 1 ∷ [] } ∷ [])
+-- The place among the buffers `bs`, from the `j`th, of the one read from cell `c`.
+abbrev pub buffer_of : List Buffer → ℕ → ℕ → Option ℕ
+buffer_of [] c j = none
+buffer_of (b ∷ bs) c j = cond (eqb (Buffer.place b) c) (some j) (buffer_of bs c (j + 1))
 
--- The filling binding's model, over any state, which it leaves.
-abbrev pub fill : {S : Type 0} → Answer S
-fill {S} s q = (fill_reply (Request.entry q), s)
+-- What it writes, given a request's buffers `qs` and operands: byte 1 where the first pointer into a cell
+-- points, in that cell's buffer; nothing when no operand is one.
+abbrev pub poke_writes : List Buffer → List Value → List Write
+poke_writes qs [] = []
+poke_writes qs (ptr d (some c) o n ∷ vs) = elim (buffer_of qs c 0) [
+  | some j ↦ record { buffer = j; offset = o; bytes = 1 ∷ [] } ∷ []
+  | none ↦ []
+]
+poke_writes qs (v ∷ vs) = poke_writes qs vs
+
+-- Its reply to a request for entry `e`, with buffers `qs` and operands `vs`: `nothing`, having poked; a
+-- computed pointer refused.
+abbrev pub poke_reply : Option (List ℕ) → List Buffer → List Value → Reply
+poke_reply none qs vs = refused pointer
+poke_reply (some n) qs vs = returned bs.nothing (poke_writes qs vs)
+
+-- The poking binding's model, over any state, which it leaves.
+abbrev pub poke : {S : Type 0} → Answer S
+poke {S} s q = (poke_reply (Request.entry q) (Request.buffers q) (Request.operands q), s)
 
 -- ---- What eval makes of a reply
 
@@ -187,10 +205,125 @@ patch_writes i bs (w ∷ ws) = patch_writes i (cond (eqb (Write.buffer w) i) (pa
 abbrev pub Codec : Type 0
 Codec = Cell → List ℕ → Option Cell
 
--- The codec eval writes back with: none in this layer, so every write is refused (`UNDECODED`); bits fields
--- by `types::layout` come next (#3378).
+-- ---- The codec (#3378, layer b2)
+--
+-- A cell is read back from a buffer field by field, by its declaration's field types: each field's
+-- bytes little-endian at its offset, the offsets as Julia lays the fields out when there is no padding
+-- (each field at a multiple of its size, which is its alignment, and no byte left over). A field the codec
+-- reads is a primitive bits type's: `Int64`, `Float64`, `Bool`, `Char`, and the other fixed-width integers.
+-- Any other field, a padded layout, or a `Bool` byte other than 0 or 1 gives none (`UNDECODED`). The
+-- bytes a request's buffer holds are `types`' ValueHash image of the cell (`encode`), and reading them
+-- back gives the cell (`lemmas/Codec.antt`, `decode-encode`).
+
+-- The declaration a field's type names, when it is a `Nominal`.
+abbrev pub nominal_decl : Node → Option ℕ
+nominal_decl (Nominal d) = some d
+nominal_decl other = none
+
+abbrev pub field_decl : List Node → ℕ → Option ℕ
+field_decl st h = elim (get_elem? st h) [ | some n ↦ nominal_decl n | none ↦ none ]
+
+-- A fixed-width integer declaration's width in bits, 0 for any other declaration; and whether it is signed.
+abbrev pub int_width : ℕ → ℕ
+int_width d = cond (eqb d builtins-INT64 || eqb d builtins-UINT64) 64 (cond (eqb d builtins-INT8 || eqb d builtins-UINT8) 8
+  (cond (eqb d builtins-INT16 || eqb d builtins-UINT16) 16 (cond (eqb d builtins-INT32 || eqb d builtins-UINT32) 32
+  (cond (eqb d builtins-INT128 || eqb d builtins-UINT128) 128 0))))
+
+abbrev pub int_signed : ℕ → Bool
+int_signed d = eqb d builtins-INT64 || eqb d builtins-INT8 || eqb d builtins-INT16 || eqb d builtins-INT32 || eqb d builtins-INT128
+
+-- A bits declaration's size in bytes, which is its alignment; 0 for one the codec doesn't read.
+abbrev pub bits_size : ℕ → ℕ
+bits_size d = cond (eqb d builtins-FLOAT64) 8 (cond (eqb d builtins-BOOL) 1 (cond (eqb d builtins-CHAR) 4 (int_width d / 8)))
+
+-- The value of declaration `d` whose bytes read as the word `w`: none for a `Bool` other than 0 or 1, and
+-- for a declaration the codec doesn't read.
+abbrev pub bool_word : ℕ → Option Value
+bool_word w = cond (eqb w 0) (some (bs.bool false)) (cond (eqb w 1) (some (bs.bool true)) none)
+
+abbrev pub bits_value : ℕ → ℕ → Option Value
+bits_value d w = cond (eqb d builtins-FLOAT64) (some (bs.float (from_bits (w % 2 ^ 64)))) (cond (eqb d builtins-BOOL) (bool_word w)
+  (cond (eqb d builtins-CHAR) (some (bs.chr (w % 2 ^ 32)))
+  (cond (ltb 0 (int_width d)) (some (bs.of_typed (int_width d) (int_signed d) w)) none)))
+
+-- The fields of types `ts` read from the bytes `ys` from offset `o`, after the values `vs` read so far.
+abbrev pub read_fields : List Node → List ℕ → List ℕ → ℕ → List Value → Option (List Value)
+read_fields st [] ys o vs = cond (eqb o (length ys)) (some vs) none
+read_fields st (h ∷ ts) ys o vs = elim (field_decl st h) [
+  | some d ↦ cond (ltb 0 (bits_size d) && eqb (o % bits_size d) 0 && leb (o + bits_size d) (length ys))
+      (elim (bits_value d (hsh.le ys o (bits_size d))) [
+        | some v ↦ read_fields st ts ys (o + bits_size d) (vs ++ v ∷ [])
+        | none ↦ none ])
+      none
+  | none ↦ none
+]
+
+-- The cell `c` with the fields `vs` read back.
+abbrev pub with_fields : Cell → Option (List Value) → Option Cell
+with_fields c (some vs) = some (record { decl = Cell.decl c; name = Cell.name c; fields = vs })
+with_fields c none = none
+
+-- The codec eval writes back with.
 abbrev pub decode : Defs → Codec
-decode ds c bs = none
+decode ds c ys = elim (get_elem? (Defs.decls ds) (Cell.decl c)) [
+  | some x ↦ with_fields c (read_fields (Defs.store ds) (Decl.ftypes x) ys 0 [])
+  | none ↦ none
+]
+
+-- The encoding side: the bytes and alignment of a cell's fields as `types`' ValueHash images them (`img` of
+-- the cell's fields as an instance's, with fuel `f`; `lemmas/Codec.antt`, `encode-img`), or none for a
+-- layout with a pointer or padding. #3380 reads a request's buffer by it.
+abbrev pub encode : ℕ → Defs → Cell → Option (List ℕ × ℕ)
+encode f ds c = vh.place (vh.field_imgs (vh.img f (Defs.store ds) (Defs.decls ds)) (Defs.store ds)
+  (vh.kinds_of (Defs.store ds) (Defs.decls ds) (Cell.decl c)) (Cell.fields c)) [] 1
+
+-- Whether one of the buffers `bs` was read from cell `c`: the cells a write-back may change.
+abbrev pub named : List Buffer → ℕ → Bool
+named [] c = false
+named (b ∷ bs) c = eqb (Buffer.place b) c || named bs c
+
+-- A cell's bytes, as a request's buffer holds them (#3380): its image (`encode`, with fuel 64; that is
+-- `img` at 65 of the cell as an immutable instance, `lemmas/Codec.antt`'s `encode-img`), or none.
+abbrev pub cell_bytes : Defs → Cell → Option (List ℕ)
+cell_bytes ds c = elim (vh.img 65 (Defs.store ds) (Defs.decls ds) (instance (Cell.decl c) (Cell.name c) (tuple (of_list (Cell.fields c))))) [
+  | some p ↦ some p.0
+  | none ↦ none
+]
+
+-- Whether the codec reads and writes cell `c` (the maintainer's answer to #3380's first question): it has
+-- bytes, and they read back.
+abbrev pub is_cell : Option Cell → Bool
+is_cell (some c) = true
+is_cell none = false
+
+abbrev pub codec_cell : Defs → Cell → Bool
+codec_cell ds c = elim (cell_bytes ds c) [
+  | some ys ↦ is_cell (decode ds c ys)
+  | none ↦ false
+]
+
+-- The buffer of cell `c` in the heap `h`: its bytes, or none for a cell the codec doesn't write.
+abbrev pub cell_buffer : Defs → List Cell → ℕ → List Buffer
+cell_buffer ds h c = elim (get_elem? h c) [
+  | some x ↦ elim (cell_bytes ds x) [
+      | some ys ↦ record { place = c; bytes = ys } ∷ []
+      | none ↦ []
+    ]
+  | none ↦ []
+]
+
+-- The buffers of the operands `vs`, after the buffers `qs` (ADR 0010 case 0007, option C): one for each
+-- cell a pointer points into, in the order of its first pointer.
+abbrev pub buffers_of : Defs → List Cell → List Value → List Buffer → List Buffer
+buffers_of ds h [] qs = qs
+buffers_of ds h (ptr d (some c) o n ∷ vs) qs = cond (named qs c) (buffers_of ds h vs qs) (buffers_of ds h vs (qs ++ cell_buffer ds h c))
+buffers_of ds h (v ∷ vs) qs = buffers_of ds h vs qs
+
+-- A foreign call's request: its static parts, its operands' values, and their pointers' buffers, read from
+-- the heap `h`.
+abbrev pub call_request : Defs → List Cell → Foreign → List Value → Request
+call_request ds h f vs = record { global = false; entry = Foreign.entry f; conv = Foreign.conv f;
+  nreq = Foreign.nreq f; nargs = Foreign.nargs f; operands = vs; buffers = buffers_of ds h vs [] }
 
 -- The buffers `bs` from the `i`th written back into the heap `h` by the codec `dc`, each with the writes `ws`
 -- into it made: whether every cell took its bytes, and the heap. It stops at the first that doesn't, or at a
@@ -204,11 +337,6 @@ write_back dc i (b ∷ bs) ws h = elim (get_elem? h (Buffer.place b)) [
     ]
   | none ↦ (false, h)
 ]
-
--- Whether one of the buffers `bs` was read from cell `c`: the cells a write-back may change.
-abbrev pub named : List Buffer → ℕ → Bool
-named [] c = false
-named (b ∷ bs) c = eqb (Buffer.place b) c || named bs c
 
 -- The outcome of a write-back that gives the value `v`.
 abbrev pub wrote : Value → Bool × List Cell → Outcome × List Cell

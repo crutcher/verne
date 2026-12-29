@@ -109,6 +109,10 @@ belongs to.
   So the spec missed the tie at `2^-1075`, which rounds to even, to zero, and which Julia warns on
   (`0x1p-1075`). Before you call a survivor equivalent, check that the spec says what Julia does
   there.
+- **A generic impl's trait laws can't be exported from `proofs/Impls.antt`** (#3370, 15 minutes): for
+  `impl<T: Teller> Binding for Telling<T>` there is no importable name for `T-Teller`'s type, so give each
+  law inline in the impl, `ghost others_wrote = { bd.writes_all-others (λ …) };`. A test file's impls owe
+  the laws too.
 - **To list what a goal knows, answer it with `known.zzz`**: the error names every fact.
 - **A file left out of the build passes silently:** a new proofs file needs its `pub mod` in
   `proofs/Lib.antt`.
