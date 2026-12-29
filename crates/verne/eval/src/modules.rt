@@ -10,7 +10,7 @@ use crate::eval::{base_name, named_module};
 use crate::eval_ir::core_name;
 use crate::ops;
 use crate::store;
-use crate::process::{copy, enter_module, find, find_at, has_index, held, module_shown, public_flag, BindingKind, Global, Process, UserModule};
+use crate::process::{const_error, const_error_in, constable, copy, enter_module, find, find_at, has_index, held, module_shown, public_flag, BindingKind, Global, Process, UserModule};
 use crate::define::new_of;
 use lexer::scan::same;
 
@@ -828,7 +828,7 @@ fn module_op(k: u64) -> bool
 {
     ops::is_getglobal(k) | ops::is_isdefined(k) | ops::is_isdefinedglobal(k) | ops::is_isconst(k)
         | ops::is_parentmodule(k) | ops::is_nameof(k) | ops::is_fullname(k) | ops::is_setglobal(k) | ops::is_get_binding_type(k)
-        | bring_op(k)
+        | bring_op(k) | ops::is_declare_const(k)
 }
 
 /// Whether `k` is `Core._eval_using` or `Core._eval_import` (`md.bring_op`, #3255): what lowering calls for a
@@ -1215,6 +1215,75 @@ fn monotonic(v: &Value) -> bool
     }
 }
 
+/// Why module `k`'s `n` can't be declared constant through `Core.declare_const` (`md.const_blocks`, #2877):
+/// Main's and a user module's by `constable`, with `const`'s errors; a name read through `using`, one of
+/// Base's submodules, and Base, Core or a module Verne doesn't hold are refused.
+fn const_blocks(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Option<Exception>
+    ensures { result ≡ md.const_blocks k n.now gs.now us.now }
+{
+    if k == 0 {
+        if via_using(n, 0, gs, us) {
+            return Some(Exception::Refused(4107));
+        }
+        let b = find(gs, n);
+        return if constable(&b) { None } else { Some(const_error(n, &b)) };
+    }
+    if k >= 3 {
+        let j = (k - 3) as usize;
+        if j < us.len() {
+            if is_sys(&us[j]) {
+                return Some(Exception::Refused(4120));
+            }
+            if via_using(n, k, &us[j].globals, us) {
+                return Some(Exception::Refused(4107));
+            }
+            let b = find(&us[j].globals, n);
+            return if constable(&b) { None } else { Some(const_error_in(&us[j].shown, n, &b)) };
+        }
+    }
+    Some(Exception::Refused(4123))
+}
+
+/// Declaring module `k`'s `n` constant through the builtin (`md.const_out`, #2877): why it can't be, else
+/// refused (R4124), as only the machine declares (`eval_ir::declare_const_call`).
+fn const_out(k: u32, n: &[u8], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.const_out k n.now gs.now us.now }
+{
+    match const_blocks(k, n, gs, us) {
+        Some(e) => Outcome::Thrown(e),
+        None => Outcome::Thrown(Exception::Refused(4124)),
+    }
+}
+
+/// `Core.declare_const(M, :x, v)` as a builtin (`md.declare_const_m`, #2877): rc2's `TypeError`s
+/// (`global_at`), its `ArgumentError` for fewer than two arguments or more than three, and `const`'s errors
+/// (`const_out`). The machine declares the constant itself (`eval_ir::declare_const_call`, by
+/// `const_target`), so the builtin refuses a declaration it would make, as the tree evaluators hold only
+/// plain globals. `Core.declare_const(M, :x)`, an undefined constant, is refused (R4125).
+fn declare_const_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
+    ensures { result ≡ md.declare_const_m vs.now gs.now us.now }
+{
+    if vs.len() < 2 {
+        return builtins::arity_thrown(b"declare_const", true, 2);
+    }
+    if vs.len() > 3 {
+        return builtins::arity_thrown(b"declare_const", false, 3);
+    }
+    match &vs[0] {
+        Value::Module(k, _) => match &vs[1] {
+            Value::Symbol(x) => {
+                if vs.len() == 2 {
+                    Outcome::Thrown(Exception::Refused(4125))
+                } else {
+                    const_out(*k, x, gs, us)
+                }
+            }
+            w => type_error_in(b"declare_const", b"Symbol", w),
+        },
+        v => type_error_in(b"declare_const", b"Module", v),
+    }
+}
+
 /// `setglobal!(M, :x, v)` (`md.setglobal_m`).
 fn setglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Outcome
     ensures { result ≡ md.setglobal_m vs.now gs.now us.now }
@@ -1331,6 +1400,32 @@ pub fn module_store(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule]) -> O
     }
 }
 
+/// The module, name and value a call of `Core.declare_const` binds, if any (`md.const_args`).
+fn const_args(vs: &[Value]) -> Option<(u32, Vec<u8>, Value)>
+    ensures { result ≡ md.const_args vs.now }
+{
+    if vs.len() == 3 {
+        if let (Value::Module(m, _), Value::Symbol(n)) = (&vs[0], &vs[1]) {
+            return Some((*m, n.as_ref().clone(), vs[2].clone()));
+        }
+    }
+    None
+}
+
+/// The constant `Core.declare_const` declares on `vs`: its module's index, its name and the value
+/// (`md.const_target`, #2877), when nothing blocks it (`const_blocks`).
+pub fn const_target(vs: &[Value], gs: &[Global], us: &[UserModule]) -> Option<(u32, Vec<u8>, Value)>
+    ensures { result ≡ md.const_target vs.now gs.now us.now }
+{
+    match const_args(vs) {
+        Some((m, n, v)) => match const_blocks(m, &n, gs, us) {
+            Some(_) => None,
+            None => Some((m, n, v)),
+        },
+        None => None,
+    }
+}
+
 /// The typed global of Main a call of operation `k` on `vs` reads or assigns (`md.typed_target`, #2352,
 /// #2975): whether it reads (`Core.get_binding_type`), the name, its type's handle and the value.
 pub fn typed_target(k: u64, vs: &[Value], gs: &[Global]) -> Option<(bool, Vec<u8>, u32, Value)>
@@ -1390,6 +1485,8 @@ pub fn module_call(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &
         setglobal_m(vs, gs, us)
     } else if ops::is_get_binding_type(k) {
         get_binding_type_m(vs, gs, us)
+    } else if ops::is_declare_const(k) {
+        declare_const_m(vs, gs, us)
     } else if bring_op(k) {
         Outcome::Thrown(Exception::Refused(4121))
     } else {
