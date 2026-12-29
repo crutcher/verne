@@ -221,7 +221,7 @@ export class State {
     const g = this.g, body = g.get(frame, "body");
     const names = g.list(g.get(body, "slots")).map(p => g.text(p));
     const locals = g.list(g.get(frame, "slots")).map(c => this.cell(c));
-    const params = g.list(g.get(frame, "statics"));
+    const params = g.list(g.get(frame, "statics")).map(c => this.cell(c));
     for (const v of g.items(g.get(body, "statics"))) names.push(g.text(g.get(v, 1)));
     return [...locals, ...params].map((value, i) => {
       const name = names[i] ?? "";

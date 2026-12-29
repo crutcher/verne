@@ -13,7 +13,7 @@ directory, check the definition with the following command.
 nice -n 19 ./check.sh check --no-cache -j 1 --process-memory 3GiB src
 ```
 
-On 2026-12-29 it admitted 8,309 declarations in 79 modules. This also writes
+On 2026-12-29 it admitted 8,316 declarations in 79 modules. This also writes
 `antt-project.json`, which other folders here need and git ignores.
 
 To run a few functions of your own and compare them with Julia, see
@@ -23,6 +23,31 @@ Use Julia 1.14.0-rc1 with `-O1 --startup-file=no --threads=1 -C x86-64`
 for both the input image and the independent reference. For type printing,
 export again with UNTIL_UNWRITTEN unset. Set PATIENCE and MOVES to 5000000
 when using the yardstick. Several type displays can still exceed that limit.
+
+## Static parameters
+
+Matching a method supplies a cell per static parameter. A full cell can
+hold any value, even a TypeVar. For example, matching `Vector.body` against
+`Type{Vector{T}}` binds T to `Vector.var`. Matching 1 against `Union{T,Int}`
+leaves T unset. Dispatch carries those cells to the frame in binder order.
+Only an empty cell makes `@isdefined` false and a read raise UndefVarError.
+See `bound_static` and `unset_static` in Step and the
+[examples](tools/programs/static-binding).
+
+Julia's match data uses a simple vector for a missing parameter, possibly
+with constraints. The comparison tools share the exporter's interpretation
+of that marker. A bare TypeVar is a value. Generated code that would need
+a missing parameter stops before running the generator. Reflection has
+its own checks. For instance, `Matching.concrete_matches` needs a unique
+closed substitution to report the parameters of a method. It stops for
+both a missing parameter and a parameter bound to a bare TypeVar.
+
+Instantiating a type can also make a new TypeVar. For
+`struct Duo{T,S<:T} end`, two evaluations of `Duo{Int}` produce equal
+types with distinct variables. Each body refers to its own variable.
+`TypeRows` allocates when substitution changes a bound. `Fields` checks
+that the target of `new` is concrete, including a closure type with a
+static parameter. A closure can still store a TypeVar as an ordinary field.
 
 ## Type printing
 
@@ -55,10 +80,26 @@ This trusts the exporter to capture the complete list in a clean rc1
 world and to skip only effect-free tests and iteration. It is specific
 to those two method bodies. A program can change even the effect of
 visiting a rejected name. [Directory](src/Directory.antt) checks the
-events after the list before using it. It allows the initial inventory
-and bindings in Main. A new method, even one unrelated to printing,
-invalidates the list (`stale`). Leave the option unset to keep the full
-scan. [Examples](tools/programs/alias-search) include a method that
+events after the list before using it. It allows bindings in Main and
+the creation of new functions and closures. When this index is used the
+exporter records the initial type count in the inventory immediately
+after the directory. An empty inventory certifies no method families.
+Older images without that count refuse every method addition.
+
+After a method addition the search can still use the directory if the
+first slot in the signature, the callee, names a nonabstract declaration
+created since export with direct parent `Function`. A captured value can
+introduce a `where` in this slot. Instantiating that binder cannot change
+which declaration the slot names. The skipped tests and iteration call
+functions that already existed at export. None can have that new type.
+A fresh argument of an old function is insufficient. Constructors,
+removals and changes to an old function still invalidate the directory
+(`stale`, `old_callee`). This argument assumes the recorded count and
+the skipped calls are accurate. It does not establish that the exporter
+found every alias.
+
+Leave the option unset to keep the full scan.
+[Examples](tools/programs/alias-search) include a method that
 prints a line while Base considers an unrelated type.
 
 ## Primitive identities

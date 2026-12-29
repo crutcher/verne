@@ -89,29 +89,17 @@ function made_function(m::Methods)
     [x.line for x in ms] == eachindex(m.sigs) ? (f, ms) : nothing
 end
 
-"The static parameters of this match. For one without a value rc1 may give a new variable; the definition gives the signature's own."
-function statics(best)
-    given, sig = Any[], best.method.sig
-    for p in best.sparams
-        push!(given, val(unset(p) isa TypeVar ? sig.var : unset(p)))
-        sig = sig.body
-    end
-    given
-end
+statics(best) = Any[binding_of(p) for p in best.sparams]
 
 const CHOICE_ASKER = replace(FIT_ASKER,
     "from julia.Rows use Verdict, fails, holds, unsure" => "from julia.Rows use Choice, Verdict, fails, holds, nobody, runs, several, unsettled, unsure",
     "use Bool, cond, false, true," => "use Bool, cond, false, not, true,", "ask, beats, doubtful" => "ask, beats, choose, doubtful", "use defs, fitted, specific" => "use choices, defs, fitted, specific") * """
 
-abbrev same_statics : List Val → List Val → Bool
-same_statics [] [] = true
-same_statics (a ∷ l) (b ∷ m) = same_given a b && same_statics l m
-same_statics _ _ = false
 
 -- 0 none fits, 1 ambiguous, 2 can't tell and why, 3 this one runs, 4 the one that rc1 runs, with other static parameters
 abbrev one_choice : List Ty × Choice → ℕ × Text
 one_choice (ts, want) = elim (choose defs (len defs.events) ts) [
-    runs i vs ↦ elim want [ runs j ws ↦ cond (eqb i j && not (same_statics vs ws)) ((4, i ∷ [])) ((3, i ∷ [])) | _ ↦ (3, i ∷ []) ]
+    runs i vs ↦ elim want [ runs j ws ↦ cond (eqb i j && not (all_given vs ws)) ((4, i ∷ [])) ((3, i ∷ [])) | _ ↦ (3, i ∷ []) ]
   | nobody ↦ (0, [])
   | several ↦ (1, [])
   | unsettled why ↦ (2, why)

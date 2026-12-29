@@ -54,8 +54,8 @@ tail -n +2 Rc2Image.antt > old.image
 sha256sum --check <<'HASHES'
 8149a007bcd650d1d210c6188e47ff8e1b7d0ccf7b17249a41a20a2395c40e3f  repaired.body
 534ed4508bc441b818fd83afafa6a031c8de17a6206314d4ab7d8e0193a7e70c  old.body
-ff025cf344df92a964bb20f61c0de002b28b850ca10ee20ef07e141e60dce410  repaired.image
-13dbc0a1ba7731a530cfb71e366425b8d94377308434687f2ee2975aa43300be  old.image
+1a9fed29697d29effda2f1c64fa8580172922ba6c38f9d535f26cf0737c87675  repaired.image
+880e19b440dbfb76071708f6767a0b09a057787de4016deb8c2eef3b4bcc54f8  old.image
 HASHES
 
 bun "$here"/prepare.ts "$work"

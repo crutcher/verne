@@ -16,3 +16,13 @@ checks that ordinary reflection still sees 1,255 names, including
 unrelated type. Even an alias that cannot describe the requested type
 can now print a line. Refusing to export or stopping is safe. Finishing
 without the extra line is an error. Run each file in a fresh process.
+
+T06 and T07 add a closure and a named function, respectively. Both
+should still print `Vector{Int64}`. T08 adds a method to an existing
+function after creating a fresh one. Even though `isone` looks harmless
+here, the directory must stop. The check reasons about the callee's
+identity and makes no list of functions that printing might call.
+
+T09 checks a closure with a captured value. The callee slot is itself
+a UnionAll. It names a fresh function for every value of its parameter.
+The answers are 42 and `Vector{Int64}`.

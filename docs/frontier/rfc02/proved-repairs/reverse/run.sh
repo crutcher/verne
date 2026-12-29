@@ -45,7 +45,7 @@ export_method Old "$tag" "$work/tag.jl"
 cd "$work"
 printf 'pub mod %s\n' Save Discover Replay History Select New Old Words Calls Routes Construct Runs Expression Repair Guides > src/Lib.antt
 sha256sum --check <<'HASHES'
-a57544351cf8ecf974cafcf2b2a67646d1145360e81c1bac40204443e7a8f6e8  src/New.antt
-9c444ab47e73501fbe548e4342bf5bd8ac1b81333cc671703eaf1c7c0d7a4df5  src/Old.antt
+77475afe11e4e70295fa5bdb86f256ee592c086d307e1b568fdbce4d1cb93092  src/New.antt
+7d28df5029e7cf4ef35bef5cdab875b62c939a88ad92b2f1ba33eed3f7423511  src/Old.antt
 HASHES
 "$ANTT" check ${CHECK_CACHE---no-cache} -j 1 --process-memory 3500MiB src

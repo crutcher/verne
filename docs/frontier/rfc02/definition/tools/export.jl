@@ -1428,13 +1428,14 @@ function write_image(io, g)
         [(string("(start ", o.start, ", record { type = ", whole(o.type), "; at = some ", o.at, "; bytes = ", o.bytes, "; cells = ", whole(o.cells), " })"), o.note)
          for o in sort(OBJECTS; by = o -> o.start)])
     foreach(r -> write_method(io, r), g.methods)
+    aliases = any(r -> r.method.module === K.P && r.method.name === :alias_names, g.methods)
     a_list(io, "events", "S.Event", [
         [(whole(t), string(i - 1, " ", note)) for (i, (t, note)) in enumerate(g.meanings)];
         [("adds " * r.name, string(length(g.meanings) + i - 1)) for (i, r) in enumerate(g.methods)];
         primitive_ids_event();
-        (any(r -> r.method.module === K.P && r.method.name === :alias_names, g.methods) ?
+        (aliases ?
             [(whole(app("alias_directory", text.(K.ALIAS_NAMES))), "initial candidate names for Base type aliases")] : Tuple{String,String}[]);
-        inventory_event(g.inventory, length(g.declarations))])
+        inventory_event(g.inventory, length(g.declarations); aliases)])
     write_index(io, g.tree)
     a_list(io, "pub without_method", "Ty", [(whole(ty(tt)), string(i)) for (i, tt) in enumerate(g.without)])
     println(io, "\nabbrev pub image : S.Image")

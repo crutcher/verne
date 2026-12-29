@@ -81,8 +81,9 @@ function inventories(calls, methods)
     entries
 end
 
-function inventory_event(entries, first)
-    isempty(entries) && return Tuple{String,String}[]
+function inventory_event(entries, first; aliases=false)
+    # The alias directory needs the first fresh type number even without any certified calls.
+    isempty(entries) && return aliases ? [("inventory $first []", "initial type count")] : Tuple{String,String}[]
     items = map(entries) do (f, n, p, refs)
         rs = isempty(refs) ? "[]" : "[ " * join(("start $i" for i in refs), ", ") * " ]"
         "($(whole(f)), $n, $(whole(p)), $rs)"

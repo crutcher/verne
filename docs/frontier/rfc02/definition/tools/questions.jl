@@ -383,8 +383,11 @@ end
 
 # ---- 3. Which method
 
-"A static parameter that nothing determines is its variable, or that and a note that it has no value."
-unset(@nospecialize(p)) = p isa Core.SimpleVector ? p[1] : p
+"Use the same marker test as discovery. A bare TypeVar is a value."
+function binding_of(@nospecialize(p))
+    x = Export.K.parameter(p)
+    x === Export.K.UNSET ? app("none") : app("some", val(x))
+end
 
 function choices(n, functions)
     world = Base.get_world_counter()
@@ -412,7 +415,7 @@ function choices(n, functions)
         best = Export.K.choose(Tuple{types...}, world)
         push!(asked, string(types))
         push!(found, (types, best === nothing ? app(isempty(fitting) ? "nobody" : "several") :
-            app("runs", places[best.method], Any[val(unset(p)) for p in best.sparams]), length(fitting), best))
+            app("runs", places[best.method], Any[binding_of(p) for p in best.sparams]), length(fitting), best))
         length(found) == n && break
     end
     found, methods_
@@ -459,7 +462,7 @@ function fitted(n)
         (name in asked || left[fits] == 0 || !written(types..., sig)) && continue
         push!(asked, name)
         env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), tt, sig)[2]
-        push!(found, (types, sig, fits ? Any[unset(p) isa TypeVar ? app("none") : app("some", val(p)) for p in env] : nothing, env))
+        push!(found, (types, sig, fits ? Any[binding_of(p) for p in env] : nothing, env))
         left[fits] -= 1
         length(found) == n && break
     end

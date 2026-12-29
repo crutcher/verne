@@ -56,9 +56,10 @@ below (a, b, _) = said (is_below defs a b)
 abbrev before : Ty × Ty × Bool → ℕ × ℕ × Text
 before (a, b, _) = said (beats (ask PATIENCE defs) defs a b)
 
-abbrev all_same : List Val → List Val → Bool
+abbrev all_same : List (Option Val) → List (Option Val) → Bool
 all_same [] [] = true
-all_same (a ∷ l) (b ∷ m) = same_val a b && all_same l m
+all_same (none ∷ l) (none ∷ m) = all_same l m
+all_same (some a ∷ l) (some b ∷ m) = same_val a b && all_same l m
 all_same _ _ = false
 
 -- 1 as rc1, 3 the same method with other static parameters, 4 another method and which, 5 none fits, 6 ambiguous, 2 unsure and why
@@ -83,10 +84,10 @@ same_given (typ t) (typ u) = same_ty t u || eqb (len (members t [])) (len (membe
     all_in (x ∷ xs) = has_ty x (members u []) && all_in xs
 same_given a b = same_val a b
 
-abbrev all_given : List Val → List (Option Val) → Bool
+abbrev all_given : List (Option Val) → List (Option Val) → Bool
 all_given [] [] = true
-all_given (typ (var v) ∷ l) (none ∷ m) = all_given l m
-all_given (a ∷ l) (some b ∷ m) = same_given a b && all_given l m
+all_given (none ∷ l) (none ∷ m) = all_given l m
+all_given (some a ∷ l) (some b ∷ m) = same_given a b && all_given l m
 all_given _ _ = false
 
 -- 1 as rc1, 3 it fits with other static parameters, 4 it fits and shouldn't, 5 it doesn't and should, 2 unsure and why
