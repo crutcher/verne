@@ -1,0 +1,172 @@
+-- Give each direct call the same allowance during a proof of lowering.
+-- Count only the caller's instructions when joining segments. On the
+-- last such instruction the real runner still has the full allowance.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌
+from std.Bool use Bool, false, true, cond
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Logic use ◌≢◌
+from Rattle.base.specs use Outcome, Exception, exhausted, unsupported, ok, thrown
+from Rattle.xir.specs use XStmt
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use bodies_of, with_bodies
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees
+from Rattle.eval.specs.EvalIr use Machine, Answers, entry, out_of_fuel, out_of_calls, s_eval_ir_in_under, next, jump, returned, SControl, plain, s_call,
+  s_ask, enter, Result, finished, s_step, run_control, told_m, caught, step_with, runner, run_from_with, stmt_at
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+from Rattle.eval.specs.Lemmas.Walk use Walked, at, ended
+from Rattle.facts.specs.Lemmas.State use done, stop
+from sample.Call use called
+from sample.Deliver use One
+
+-- Only a callee can depend on the allowance. If the caller sees a
+-- catchable exception, the callee's result is already stable.
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d : ℕ) where
+  abbrev Same : One S → One S → Type 0
+  Same a b = a.0 ≢ stop exhausted → a ≡ b
+
+  control : (f g : ℕ) → f ≤ g → (c : SControl) (ms : Machine × S) →
+    Same (run_control fa (runner fa bs d f) bs c ms) (run_control fa (runner fa bs d g) bs c ms)
+  control f g le (plain c) ms h = refl
+  control f g le (s_ask q dst) ms h = refl
+  control f g le (s_call n fr dst) ms h =
+    rw (called fa bs d f g le (enter n fr) ms (λ e. h (rw e refl))) refl
+
+  abbrev pub step : ℕ → Code → ℕ → XStmt → Machine × S → One S
+  step f ci i st ms = caught (step_with fa (runner fa bs d f) bs ci i st ms)
+
+  pub step-more : (f g : ℕ) → f ≤ g → (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S) →
+    Same (step f ci i st ms) (step g ci i st ms)
+  step-more f g le ci i st ms h =
+    let x = told_m fa (s_step bs ci i st) ms in
+    let a = step f ci i st ms in
+    let b = step g ci i st ms in
+    elim x.0 as (λ z. x.0 ≡ z → a ≡ b) [
+      | stop y ↦ λ e. rw e refl
+      | done c ↦ λ e. rw (e, control f g le c x.1 (λ eq. h (rw (e, eq) refl))) refl
+    ] refl
+
+-- Reuse Walk's two possible exits and pair each with the current
+-- binding state. A jump can come from a caught throw in this frame.
+-- The proof of a form can also use Plain's convention of stopping at
+-- an enter and leaving a throw uncaught. Both walks compose identically.
+mod _ {S : Type 0} (ci : Code) (halt : XStmt → Bool) (act : ℕ → XStmt → Machine × S → One S) where
+  abbrev pub segments : ℕ → ℕ → Machine × S → Walked × S
+  segments zero i ms = (at i ms.0, ms.1)
+  segments (suc k) i ms = elim (stmt_at ci i) [
+    | none ↦ (ended (finished (thrown unsupported)) ms.0, ms.1)
+    | some st ↦ cond (halt st) (ended out_of_fuel ms.0, ms.1) (
+        let r = act i st ms in elim r.0 [
+          | stop y ↦ (ended (finished (thrown y)) r.1.0, r.1.1)
+          | done c ↦ elim c [
+              | next ↦ segments k (suc i) r.1
+              | jump j ↦ segments k j r.1
+              | returned v ↦ (ended (finished (ok v)) r.1.0, r.1.1)
+            ]
+        ])
+  ]
+
+  abbrev pub continue : ℕ → Walked × S → Walked × S
+  continue k (at i m, s) = segments k i (m, s)
+  continue k (ended r m, s) = (ended r m, s)
+
+  pub append : (j k i : ℕ) (ms : Machine × S) →
+    segments (j + k) i ms ≡ continue k (segments j i ms)
+  append zero k i ms = grind
+  append (suc j) k i ms =
+    let n : suc j + k ≡ suc (j + k) = omega in
+    let goal = segments (suc j + k) i ms ≡ continue k (segments (suc j) i ms) in
+    elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → goal) [
+      | none ↦ λ e. rw (n, e) refl
+      | some st ↦ λ e. elim (halt st) as (λ b. halt st ≡ b → goal) [
+          | true ↦ λ p. rw (n, e, p) refl
+          | false ↦ λ p.
+              let r = act i st ms in
+              elim r.0 as (λ a. r.0 ≡ a → goal) [
+                | stop y ↦ λ t. rw (n, e, p, t) refl
+                | done c ↦ λ t. elim c as (λ b. c ≡ b → goal) [
+                    | next ↦ λ h. rw (n, e, p, t, h) (append j k (suc i) r.1)
+                    | jump l ↦ λ h. rw (n, e, p, t, h) (append j k l r.1)
+                    | returned v ↦ λ h. rw (n, e, p, t, h) refl
+                  ] refl
+              ] refl
+        ] refl
+    ] refl
+
+abbrev pub walk : {S : Type 0} → Answers S → Bodies → ℕ → ℕ → Code → ℕ → ℕ → Machine × S → Walked × S
+walk fa bs d f ci = segments ci (λ _. false) (step fa bs d f ci)
+
+-- A walk may pause anywhere. Only a walk which has ended needs a
+-- condition on its result. With no bodies every result is allowed.
+abbrev pub Accepts : {S : Type 0} → (Result → Type 0) → Walked × S → Type 0
+Accepts P (at i m, s) = Unit {0}
+Accepts P (ended r m, s) = P r
+
+-- With bodies, a thrown exhausted reports a cut and cannot justify
+-- replay, even if a foreign binding produced the tag.
+abbrev pub Valid : {S : Type 0} → Walked × S → Type 0
+Valid = Accepts (λ r. r ≢ finished (thrown exhausted))
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d : ℕ) (ci : Code) where
+  abbrev run : ℕ → ℕ → Machine × S → Result × (Machine × S)
+  run g = run_from_with fa (runner fa bs d) bs ci g
+
+  abbrev pub resume : ℕ → Walked × S → Result × (Machine × S)
+  resume g (at i m, s) = run g i (m, s)
+  resume g (ended r m, s) = (r, (m, s))
+
+  abbrev w : ℕ → ℕ → ℕ → Machine × S → Walked × S
+  w f = walk fa bs d f ci
+
+  -- All k steps use the actual allowance remaining in the evaluator,
+  -- then the suffix runs with g steps left. This also covers a handler
+  -- entered during the prefix and still open at the join.
+  -- It suffices for actual steps to agree whenever the walk would
+  -- be allowed to stop on that step. A caught throw is already a jump.
+  pub replay-if : (P : Result → Type 0) (f g : ℕ) →
+    ((k i : ℕ) (st : XStmt) (ms : Machine × S) →
+      ((y : Exception) → (step fa bs d f ci i st ms).0 ≡ stop y → P (finished (thrown y))) →
+      step fa bs d f ci i st ms ≡ step fa bs d (k + g) ci i st ms) →
+    (k i : ℕ) (ms : Machine × S) → Accepts P (w f k i ms) → run (k + g) i ms ≡ resume g (w f k i ms)
+  replay-if P f g same zero i ms valid = grind
+  replay-if P f g same (suc k) i ms valid =
+    let n : suc k + g ≡ suc (k + g) = omega in
+    let goal = run (suc k + g) i ms ≡ resume g (w f (suc k) i ms) in
+    elim (stmt_at ci i) as (λ o. stmt_at ci i ≡ o → goal) [
+      | none ↦ λ e. rw (n, e) refl
+      | some st ↦ λ e.
+          let r = step fa bs d f ci i st ms in
+          let eq = sym (same k i st ms (λ y h. grind (e, h, valid))) in
+          elim r.0 as (λ a. r.0 ≡ a → goal) [
+            | stop y ↦ λ t. rw (n, e, eq, t) refl
+            | done c ↦ λ t. elim c as (λ b. c ≡ b → goal) [
+                | next ↦ λ h. rw (n, e, eq, t, h) (replay-if P f g same k (suc i) r.1 (grind (e, t, h, valid)))
+                | jump l ↦ λ h. rw (n, e, eq, t, h) (replay-if P f g same k l r.1 (grind (e, t, h, valid)))
+                | returned v ↦ λ h. rw (n, e, eq, t, h) refl
+              ] refl
+          ] refl
+    ] refl
+
+  pub replay : (f g : ℕ) → f ≤ g → (k i : ℕ) (ms : Machine × S) → Valid (w f k i ms) →
+    run (k + g) i ms ≡ resume g (w f k i ms)
+  replay f g le = replay-if (λ r. r ≢ finished (thrown exhausted)) f g
+    (λ k i st ms allowed. step-more fa bs d f (k + g) (omega le) ci i st ms (λ e. allowed exhausted e refl))
+
+-- The analogue of Refine.ended-runs for the loaded root. Use the walk
+-- length plus a single method allowance as the witness in Refines.
+pub ended-runs : {S : Type 0} (fa : Answers S) (d f : ℕ) (ci : Code) (p : Process) (s : S)
+    (k : ℕ) (o : Outcome) (m : Machine) (t : S) →
+  o ≢ thrown exhausted →
+  walk fa (bodies_of p) d f ci k 1 (entry ci (with_bodies none p), s) ≡ (ended (finished o) m, t) →
+  (extra : ℕ) → s_eval_ir_in_under d fa (k + f + extra) ci p s ≡
+    (finished o, with_bodies (bodies_of p) (Machine.process m), t)
+ended-runs {S = S} fa d f ci p s k o m t end h extra =
+  let bs = bodies_of p in
+  let a : Machine × S = (entry ci (with_bodies none p), s) in
+  let g = f + extra in
+  let valid : Valid (walk fa bs d f ci k 1 a) = rw h (λ eq. end (grind (eq))) in
+  let w = replay fa bs d ci f g omega k 1 a valid ∙ ap (resume fa bs d ci g) h in
+  let n : k + f + extra ≡ k + g = omega in
+  let keep : out_of_calls (finished o) ≡ finished o = grind (end) in
+  s_eval_ir_in_under-agrees d fa (k + f + extra) ci p s ∙ rw (n, w, keep) refl

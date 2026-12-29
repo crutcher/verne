@@ -1,0 +1,143 @@
+-- What the call instruction adds to a tree call. A ready value is
+-- stored before the machine learns whether a write failed. On a throw
+-- retain the handlers, the complete process and the binding's state.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Outcome, ok, thrown
+from Rattle.ir.specs use Operand, ssa, call
+use Rattle.ir.specs as ir
+from Rattle.xir.specs use julia
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Monad use Step, traverse
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.EvalIr use Machine, Answers, Called, ready, enter, Control, next, Frame, Result, s_call,
+  frame_at, with_process, put_value, handlers, read, read_m, s_user_call, step_with, runner,
+  run_called, run_control, on_called, to_ssa, told_m, failure, s_call_with,
+  trace_m, after_m, quiet_m
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+use Rattle.eval.specs.Binding as bd
+use Rattle.lower.specs.Reval as rv
+from sample.Dispatch use blank, restore, choose, local-choose, Local
+from sample.Call use Run, Pick, perform, raw, after-tell, value_call, finished-call
+
+abbrev pub One : Type 0 → Type 0
+One S = Step Control × (Machine × S)
+
+abbrev pub Posted : {S : Type 0} → ℕ → Machine → Outcome → Process → S → One S → Type 0
+Posted i m (ok v) p s z = z ≡ (done next, (put_value i v (with_process p m), s))
+Posted i m (thrown y) p s z = (z.0 ≡ stop y) × (handlers z.1.0 ≡ handlers m) × (Machine.process z.1.0 ≡ p) × (z.1.1 ≡ s)
+
+abbrev pub Sent : {S : Type 0} → ℕ → Machine → Run S → One S → Type 0
+Sent i m r = Posted i m r.0 (Machine.process r.1.0) r.1.1
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) where
+  abbrev run : Code → Machine × S → Result × (Machine × S)
+  run = runner fa bs d f
+
+  -- Once the method has been chosen, its frame replaces the caller's.
+  -- The result puts back the caller, including on a throw or a fuel cut.
+  entered : (i k : ℕ) (fr : Frame) (m u : Machine) (s : S) →
+    Sent i m (run_called run bs (enter k fr) (u, s))
+      (run_control fa run bs (s_call k fr (to_ssa i)) (with_process (Machine.process u) m, s))
+  entered i k fr m u s = grind
+
+  -- Tell exactly the events of dispatch, independently of the caller frame.
+  -- The method tells its own events, once, through the same binding.
+  abbrev tree : Machine → S → Step Called × Machine → Run S
+  tree m s r = bind_step (told_m fa (λ _. r) (blank m, s)) (run_called run bs)
+
+  abbrev code : ℕ → Machine → S → Step Called × Machine → One S
+  code i m s r = bind_step (told_m fa (λ _. bind_step (restore m r) (on_called (to_ssa i))) (m, s))
+    (run_control fa run bs)
+
+  submit : (i : ℕ) (m : Machine) (s : S) (r : Step Called × Machine) → Sent i m (tree m s r) (code i m s r)
+  unfolding told_m
+  submit i m s (stop e, u) = grind
+  submit i m s (done (ready v), u) = grind
+  submit i m s (done (enter k fr), u) =
+    let h = bd.tell_all fa.1 s (trace_m u) in
+    let r : Step Called × Machine = (done (enter k fr), u) in
+    elim (failure h.0) as (λ o. failure h.0 ≡ o → Sent i m (tree m s r) (code i m s r)) [
+      | some y ↦ λ e. rw e (refl, refl, refl, refl)
+      | none ↦ λ e. rw e (entered i k fr m (after_m (trace_m m) u) h.1)
+    ] refl
+
+-- SSA callees are ordinary value calls. All operands have already
+-- produced their values by the time this instruction starts.
+pub reads-choose : (bs : Bodies) (ci : Code) (j : ℕ) (xs : List Operand) (fv : Value) (vs : List Value) (u : Machine) →
+  read ci (ssa j) u ≡ ok fv → traverse (read_m ci) xs u ≡ (done vs, u) →
+  s_user_call bs ci (ssa j) xs u ≡ choose bs fv vs u
+reads-choose bs ci j xs fv vs u callee args = grind (callee, args)
+
+abbrev pub instruction : {S : Type 0} → Answers S → Bodies → ℕ → ℕ → Code → ℕ → ℕ → List Operand →
+  Machine → S → One S
+instruction fa bs d f ci i j xs m s =
+  step_with fa (runner fa bs d f) bs ci i (julia (call (ssa j ∷ xs))) (m, s)
+
+-- Any resolved form which chooses the same action on a quiet machine
+-- shares the delivery proof. Only the choice and the operand reads vary.
+pub post : {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (ci : Code) (i : ℕ)
+    (ys : List Operand) (a : Pick) (m : Machine) (s : S) →
+  Local a → s_call_with bs ci ys (quiet_m m) ≡ a (quiet_m m) →
+  Sent i m (perform fa bs d f a (frame_at m) (Machine.process m) s)
+    (step_with fa (runner fa bs d f) bs ci i (julia (call ys)) (m, s))
+unfolding told_m
+post fa bs d f ci i ys a m s local reads =
+  rw (reads ∙ local (quiet_m m)) (submit fa bs d f i m s (a (quiet_m (blank m))))
+
+pub simulate-pick : {S : Type 0} (fa : Answers S) (bs : Bodies) (d f g : ℕ) → f ≤ g →
+  (ci : Code) (i : ℕ) (ys : List Operand) (a : Pick)
+  (m : Machine) (t : rv.RState) (s : S) (o : Outcome) →
+  rv.RState.at t ≡ frame_at m → rv.RState.process t ≡ Machine.process m →
+  Local a → s_call_with bs ci ys (quiet_m m) ≡ a (quiet_m m) →
+  let r = perform fa bs d f a (rv.RState.at t) (rv.RState.process t) s in
+  (sample.Call.finish t r).0 ≡ rv.flow_of o →
+  Posted i m o (Machine.process r.1.0) r.1.1 (step_with fa (runner fa bs d g) bs ci i (julia (call ys)) (m, s))
+simulate-pick fa bs d f g le ci i ys a m t s o at pr local reads end =
+  let x = perform fa bs d f a (rv.RState.at t) (rv.RState.process t) s in
+  let h = finished-call x o end in
+  let y = perform fa bs d g a (frame_at m) (Machine.process m) s in
+  let b = sample.Dispatch.caller (rv.RState.at t) (rv.RState.process t) in
+  let eq : x ≡ y = after-tell fa bs d f g le (told_m fa a (b, s)) h.1 ∙ rw (at, pr) refl in
+  let z = step_with fa (runner fa bs d g) bs ci i (julia (call ys)) (m, s) in
+  let r : Sent i m x z = rw eq (post fa bs d g ci i ys a m s local reads) in
+  rw (sym h.0) r
+
+pub one-step : {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (ci : Code) (i j : ℕ)
+  (xs : List Operand) (fv : Value) (vs : List Value) (m : Machine) (s : S) →
+  read ci (ssa j) (quiet_m m) ≡ ok fv → traverse (read_m ci) xs (quiet_m m) ≡ (done vs, quiet_m m) →
+  Sent i m (raw fa bs d f fv vs (frame_at m) (Machine.process m) s) (instruction fa bs d f ci i j xs m s)
+one-step fa bs d f ci i j xs fv vs m s callee args =
+  post fa bs d f ci i (ssa j ∷ xs) (choose bs fv vs) m s (local-choose bs fv vs)
+    (reads-choose bs ci j xs fv vs (quiet_m m) callee args)
+
+pub quiet-read : (ci : Code) (x : Operand) (m : Machine) → read ci x (quiet_m m) ≡ read ci x m
+quiet-read ci x m = elim x as (λ t. read ci t (quiet_m m) ≡ read ci t m) [
+  | ir.slot j ↦ refl
+  | ssa j ↦ refl
+  | ir.global a n ↦ elim a as (λ w. read ci (ir.global w n) (quiet_m m) ≡ read ci (ir.global w n) m) [
+      | ir.main ↦ refl | ir.base ↦ refl | ir.core ↦ refl | ir.user k ↦ refl ]
+  | ir.literal v ↦ refl ]
+
+pub quiet-reads : (ci : Code) (xs : List Operand) (m : Machine) →
+    traverse (read_m ci) xs (quiet_m m) ≡ ((traverse (read_m ci) xs m).0, quiet_m m)
+quiet-reads ci [] m = refl
+quiet-reads ci (x ∷ xs) m =
+  grind (quiet-read ci x m, quiet-reads ci xs m)
+
+-- A value or a throw in the tree suffices. The statement can have any
+-- index, any number of already computed operands and any larger allowance.
+pub simulate : {S : Type 0} (fa : Answers S) (bs : Bodies) (d f g : ℕ) → f ≤ g →
+  (ci : Code) (i j : ℕ) (xs : List Operand) (fv : Value) (vs : List Value)
+  (m : Machine) (t : rv.RState) (s : S) (o : Outcome) →
+  rv.RState.at t ≡ frame_at m → rv.RState.process t ≡ Machine.process m →
+  read ci (ssa j) m ≡ ok fv → traverse (read_m ci) xs m ≡ (done vs, m) →
+  (value_call fa bs d f fv vs t s).0 ≡ rv.flow_of o →
+  let a = value_call fa bs d f fv vs t s in
+  Posted i m o (rv.RState.process a.1) a.2 (instruction fa bs d g ci i j xs m s)
+simulate fa bs d f g le ci i j xs fv vs m t s o at pr callee args end =
+  simulate-pick fa bs d f g le ci i (ssa j ∷ xs) (choose bs fv vs) m t s o at pr (local-choose bs fv vs)
+    (reads-choose bs ci j xs fv vs (quiet_m m) callee (quiet-reads ci xs m ∙ rw args refl)) end

@@ -1,0 +1,157 @@
+-- Make the order in Lower.cmp explicit. The depth limit counts the same
+-- recursive descents into Res. Unsupported subtrees and exhausted depth
+-- give cut at the point where evaluation would reach them.
+-- This covers positional calls of globals and slots, and Base calls
+-- whose callee is supplied directly. Keywords, computed callees and
+-- breaks remain outside it.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌
+from native.Bool use eqb
+from native.List use length
+from std.Bool use cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from text.TextBytes use bytes
+from Rattle.base.specs use ok, thrown, symbol, int, bool, nothing
+from Rattle.eval.specs.Eval use lit_value
+from Rattle.lexer.specs.Lex use same
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, Dot
+from Rattle.syntax.types use Call, Block, Toplevel, Comparison, Token as HeadToken, Ref as Index,
+  StringLit, Vect
+from Rattle.lower.specs.Scopes use Res, r_lit, r_quoted, r_head, r_app, slot, global, set_global, set_slot, init,
+  block, r_seq, void, r_top, r_core
+use Rattle.lower.specs.Lower as lw
+from sample.Term use Term, Ref, lit, use_at, cut, give, fetch, local, put, update, clear, call, named, declaration, save, test, guard, loop
+
+-- In an index, remember the depth of the saved target, the current
+-- dimension and the number of indices. Each enclosing save shifts the
+-- target by one, even if the saved result itself goes unused.
+abbrev pub Ctx : Type 0
+Ctx = Option (ℕ × ℕ × ℕ)
+
+abbrev pub Go : Type 0
+Go = Ctx → Res → Term
+
+abbrev pub under : Ctx → ℕ → Ctx
+under none i = none
+under (some (t, k, m)) i = some (t + i, k, m)
+
+abbrev pub read : Ctx → List ℕ → Term
+read none x = fetch x
+read (some (t, k, m)) x =
+  let rs = cond (eqb m 1) [ use_at t ] [ use_at t, lit (int k) ] in
+  cond (same x (bytes "end")) (named (bytes "lastindex") rs)
+    (cond (same x (bytes "begin")) (named (bytes "firstindex") rs) (fetch x))
+
+-- Save the arguments from left to right. At the call, the last one
+-- is innermost, so the first sits at depth n - 1.
+abbrev pub refs : ℕ → List Ref
+refs zero = []
+refs (suc n) = use_at n ∷ refs n
+
+abbrev pub arguments : (ℕ → Res → Term) → ℕ → List Res → Term → Term
+arguments go i [] body = body
+arguments go i (x ∷ xs) body = save (go i x) (arguments go (suc i) xs body)
+
+abbrev base : Go → Ctx → List ℕ → List Res → Term
+base go c f xs = arguments (λ i. go (under c i)) 0 xs (named f (refs (length xs)))
+
+-- Read the callee before its arguments. An empty keyword block drops
+-- out of the positional list, as it does in Lower.call_read.
+abbrev positional : Go → Ctx → Term → List Res → Term
+positional go c f xs =
+  let items = lw.classify xs in
+  let ys = lw.pos_of items in
+  let n = length ys in
+  cond (lw.has_kw items) cut
+    (save f (arguments (λ i. go (under c i)) 1 ys (call (use_at n) (refs n))))
+
+-- The target itself is in the surrounding context. A nested index
+-- binds a new target only for its own indices.
+abbrev pub index : Go → Ctx → List Res → Term
+index go c [] = named (bytes "getindex") []
+index go c (x ∷ xs) =
+  let m = length xs in
+  save (go c x) (arguments (λ i. go (some (i, lw.sat_add i 1, m))) 0 xs
+    (named (bytes "getindex") (refs (suc m))))
+
+abbrev unit : Term
+unit = give (lit nothing)
+
+abbrev pub sequence : Go → Ctx → List Res → Term
+sequence go c [] = unit
+sequence go c (x ∷ []) = go c x
+sequence go c (x ∷ y ∷ zs) = save (go c x) (sequence go (under c 1) (y ∷ zs))
+
+abbrev pub branch : Go → Ctx → List Res → Term
+branch go c (x ∷ y ∷ zs) =
+  let inner = go (under c 1) in
+  save (go c x) (test (use_at 0) (inner y) (elim zs [ [] ↦ unit | z ∷ rest ↦ inner z ]))
+branch go c other = cut
+
+-- The left value is at depth i. Save the right value once. If a
+-- further link follows, its left value sits under the tested result.
+-- Return the last comparison's value directly.
+abbrev pub links : Go → Ctx → ℕ → List Res → Term
+links go c i (op ∷ y ∷ rest) =
+  let cmp : Term = elim op [ global f ↦ named f [ use_at (suc i), use_at 0 ] | _ ↦ cut ] in
+  save (go c y) (elim rest [
+    | [] ↦ cmp
+    | _ ∷ [] ↦ save cmp cut
+    | _ ∷ _ ∷ [] ↦ save cmp (test (use_at 0) (links go (under c 2) 1 rest) (give (lit (bool false))))
+    | _ ∷ _ ∷ _ ∷ _ ↦ save cmp (guard (use_at 0) (links go (under c 2) 1 rest)) ])
+links go c i other = cut
+
+abbrev pub node : Go → Ctx → Res × List Res → Term
+node go c (r_head Call, global f ∷ xs) = positional go c (fetch f) xs
+node go c (r_head Call, slot k ∷ xs) = positional go c (local k) xs
+node go c (r_head Call, r_top f ∷ xs) = base go c f xs
+node go c (r_head Call, r_core f ∷ xs) = cond (same f (bytes "declare_global"))
+  (arguments (λ i. go (under c i)) 0 xs (declaration (refs (length xs)))) cut
+node go c (r_head Block, xs) = sequence go c xs
+node go c (r_head Toplevel, xs) = sequence go c xs
+node go c (r_head Comparison, x ∷ op ∷ y ∷ rest) =
+  save (go c x) (links go (under c 1) 0 (op ∷ y ∷ rest))
+node go c (r_head Index, xs) = index go c xs
+node go c (r_head (HeadToken KwIf), xs) = branch go c xs
+node go c (r_head (HeadToken KwElseif), xs) = branch go c xs
+node go c (r_head (HeadToken KwWhile), x ∷ y ∷ []) = loop (go c x) (go c y)
+node go c (r_head (HeadToken AmpAmp), x ∷ y ∷ []) =
+  save (go c x) (test (use_at 0) (go (under c 1) y) (give (lit (bool false))))
+node go c (r_head (HeadToken BarBar), x ∷ y ∷ []) =
+  save (go c x) (test (use_at 0) (give (lit (bool true))) (go (under c 1) y))
+node go c (r_head (HeadToken Dot), a ∷ x ∷ []) = base go c (bytes "getproperty") [ a, x ]
+node go c (r_head StringLit, xs) = base go c (bytes "string") xs
+node go c (r_head Vect, xs) = cond (lw.has_assign xs) cut (base go c (bytes "vect") xs)
+node go c other = cut
+
+-- On entering a block each local starts undefined, including when
+-- a loop visits the same block again. A let initializer is saved
+-- outside the block. Its value survives all the resets.
+abbrev pub fresh : List ℕ → Term → Term
+fresh [] body = body
+fresh (k ∷ ks) body = save (clear k) (fresh ks body)
+
+abbrev pub bind-local : Go → Ctx → ℕ → Res → List ℕ → Res → Term
+bind-local go c k initval ids body =
+  let n = length ids in
+  save (go c initval) (fresh ids (save (update k (use_at n)) (go (under c (n + 2)) body)))
+
+abbrev pub translate : ℕ → Go
+translate zero c x = cut
+translate (suc n) c (r_lit l) = elim (lit_value l) [ ok v ↦ give (lit v) | thrown e ↦ cut ]
+translate (suc n) c (r_quoted x) = give (lit (symbol x))
+translate (suc n) c (slot k) = local k
+translate (suc n) c (global x) = read c x
+translate (suc n) c (set_global x v) = save (translate n c v) (put x (use_at 0))
+translate (suc n) c (set_slot k v) = save (translate n c v) (update k (use_at 0))
+translate (suc n) c (block ids body) = fresh ids (translate n (under c (length ids)) body)
+translate (suc n) c (init k v (block ids body)) = bind-local (translate n) c k v ids body
+translate (suc n) c (init k v body) = bind-local (translate n) c k v [] body
+translate (suc n) c (r_seq x y) = save (translate n c x) (translate n (under c 1) y)
+translate (suc n) c void = unit
+translate (suc n) c (r_head h) = node (translate n) c (r_head h, [])
+translate (suc n) c (r_app f a) = node (translate n) c (lw.rspine (r_app f a))
+translate (suc n) c other = cut
+
+abbrev pub front : ℕ → Res → Term
+front n = translate n none

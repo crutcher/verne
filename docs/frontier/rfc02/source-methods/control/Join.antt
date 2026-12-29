@@ -1,0 +1,123 @@
+-- A branch arm saves its value before reaching the common read.
+-- A while test saves `nothing` first, then uses the same read on exit.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, get_or, lengths, elements
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Bool use true, false
+from std.Path use refl, ap, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, nothing, bool, type_error, thrown
+from Rattle.ir.specs use Operand, goto, gotoifnot, assign, to_slot, rhs_atom
+from Rattle.ir.specs.Linear use Linear, LOperand, Item, item, ordered, renumber, operand, tables,
+  l_atom, l_slot, l_temp, l_literal
+from Rattle.ir.specs.Lemmas.Renumber use count
+from Rattle.xir.specs use embed, julia
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Answers, Machine, Frame, stmt_at, put_slot, finished
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+from Rattle.eval.specs.Lemmas.Walk use Walked, at, ended
+from Rattle.eval.specs.Lemmas.Plain use is_enter
+use Rattle.lower.specs.Reval as rv
+from sample.Context use Agree, Stable
+from sample.Chain use Tracks, Sim, prepend
+from sample.Segment use act, plain-walk
+from sample.Replay use append, continue
+from sample.Branch use assign-walk, go-walk, no-walk, yes-walk, bad-walk, merge-read
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (lin : Linear) where
+  abbrev ci : Code
+  ci = embed (renumber lin)
+  abbrev arg : LOperand → Operand
+  arg = operand (tables lin).0
+  abbrev writes : ℕ → ℕ → LOperand → Type 0
+  writes i k op = stmt_at ci i ≡ some (julia (assign (to_slot (k + 1)) (rhs_atom (arg op))))
+  abbrev tests : ℕ → ℕ → LOperand → Type 0
+  tests i j x = stmt_at ci (i + 1) ≡ some (julia (gotoifnot (arg x) j))
+  abbrev walk : ℕ → ℕ → Machine × S → Walked × S
+  walk = plain-walk fa bs d f ci
+
+  -- Count the write and then exactly n steps that leave the frame
+  -- alone. Use zero for fall-through and one for a jump or test.
+  abbrev saved : ℕ → ℕ → Machine → rv.RState → S → Value → ℕ → (Machine → Walked) → Type 0
+  saved i k m u s v n exit =
+    (q : Machine) × (walk (1 + n) i (m, s) ≡ (exit q, s)) × Tracks i m q × Agree q u
+    × (get_or (Frame.slots (Machine.frame q)) k none ≡ some v)
+
+  save : (i k : ℕ) (m : Machine) (u : rv.RState) (s : S) (v : Value) (op : LOperand) →
+    Agree m u → Stable lin op (i - 1) m v → length (rv.RState.locals u) ≤ k →
+    k < length (Frame.slots (Machine.frame m)) → writes i k op →
+    (n : ℕ) (exit : Machine → Walked) →
+    ((q : Machine) → Tracks i m q → walk n (i + 1) (q, s) ≡ (exit q, s)) →
+    saved i k m u s v n exit
+  save i k m u s v op agree stable past room write n exit move =
+    let q = put_slot (k + 1) (some v) m in
+    let track : Tracks i m q = (λ t lt. refl, refl, grind (lengths)) in
+    let same : Agree q u = (agree.0, λ j lt. grind (agree.1 j lt, elements, lengths, lt, past),
+      grind (agree.2, lengths), agree.3) in
+    let w = assign-walk fa bs d f lin i k m s (arg op) v write (stable m (λ t lt. refl)) in
+    let step = act fa bs d f ci in
+    (q, append ci is_enter step 1 n i (m, s) ∙ ap (continue ci is_enter step n) w ∙ move q track,
+      track, same, grind (room, lengths, elements))
+
+  mod _ (i j k t : ℕ) (xs ys : List Item) (m : Machine) (u : rv.RState) (s : S) where
+    abbrev result : Value → Type 0
+    result v = Sim fa bs d f lin [] i (j + 1) m s
+      (λ w q. Stable lin (l_temp t) (j + 1 - 1) q w) (rv.value v, (u, s))
+
+    -- The read may overwrite statement j's value. It must be at or
+    -- after i to preserve the temporaries promised by Tracks i.
+    finish : (v : Value) (n : ℕ) → count xs + 1 ≡ j →
+      Linear.items lin ≡ xs ++ (item t (l_atom (l_slot (k + 1))) ∷ ys) → ordered lin ≡ true →
+      count xs < length (Frame.values (Machine.frame m)) → i ≤ j → saved i k m u s v n (at j) → result v
+    finish v n cj is h space le a =
+      let r = merge-read fa bs d f lin xs ys t k a.0 u s v j a.3 cj is h (omega (space, a.2.1)) a.4 in
+      let bound : j + 1 - 1 ≡ j = omega in
+      rw bound (prepend fa bs d f lin [] i j m a.0 s s (1 + n) le a.1 a.2 (j + 1)
+        (λ w q. Stable lin (l_temp t) j q w) (rv.value v, (u, s)) r)
+
+    mod _ (v : Value) (op : LOperand) (agree : Agree m u) (stable : Stable lin op (i - 1) m v)
+        (past : length (rv.RState.locals u) ≤ k) (room : k < length (Frame.slots (Machine.frame m)))
+        (cj : count xs + 1 ≡ j) (is : Linear.items lin ≡ xs ++ (item t (l_atom (l_slot (k + 1))) ∷ ys))
+        (h : ordered lin ≡ true) (space : count xs < length (Frame.values (Machine.frame m)))
+        (write : writes i k op) where
+      pub join : i ≤ j → stmt_at ci (i + 1) ≡ some (julia (goto j)) → result v
+      join le jump = finish v 1 cj is h space le
+        (save i k m u s v op agree stable past room write 1 (at j)
+          (λ q track. go-walk fa bs d f lin (i + 1) j q s jump))
+
+      pub fall : i + 1 ≡ j → result v
+      fall next = finish v 0 cj is h space (omega next)
+        (save i k m u s v op agree stable past room write 0 (at j) (λ q track. rw next refl))
+
+    pub loop-exit : (x : LOperand) → Agree m u → Stable lin x (i - 1) m (bool false) →
+      length (rv.RState.locals u) ≤ k → k < length (Frame.slots (Machine.frame m)) →
+      count xs + 1 ≡ j → Linear.items lin ≡ xs ++ (item t (l_atom (l_slot (k + 1))) ∷ ys) →
+      ordered lin ≡ true → count xs < length (Frame.values (Machine.frame m)) →
+      writes i k (l_literal nothing) → i ≤ j → tests i j x → result nothing
+    loop-exit x agree stable past room cj is h space write le test =
+      finish nothing 1 cj is h space le
+        (save i k m u s nothing (l_literal nothing) agree (λ q kept. refl) past room write 1 (at j)
+          (λ q track. no-walk fa bs d f lin (i + 1) j q s (arg x) test (stable q track.0)))
+
+  -- The body and the error path need no hypotheses about the join.
+  mod _ (i j k : ℕ) (m : Machine) (u : rv.RState) (s : S) (x : LOperand) where
+    pub loop-true : Agree m u → Stable lin x (i - 1) m (bool true) →
+      length (rv.RState.locals u) ≤ k → k < length (Frame.slots (Machine.frame m)) →
+      writes i k (l_literal nothing) → tests i j x →
+      (q : Machine) × (walk 2 i (m, s) ≡ (at (i + 2) q, s)) × Tracks i m q × Agree q u
+    loop-true agree stable past room write test =
+      let inc : i + 1 + 1 ≡ i + 2 = omega in
+      let a = save i k m u s nothing (l_literal nothing) agree (λ q kept. refl) past room write 1 (at (i + 2))
+        (λ q track. yes-walk fa bs d f lin (i + 1) j q s (arg x) test (stable q track.0)
+          ∙ ap (λ l. (at l q, s)) inc) in
+      (a.0, a.1, a.2, a.3)
+
+    pub loop-bad : (v : Value) → Agree m u → Stable lin x (i - 1) m v →
+      length (rv.RState.locals u) ≤ k → k < length (Frame.slots (Machine.frame m)) →
+      writes i k (l_literal nothing) → tests i j x → rv.truth v ≡ none →
+      Sim fa bs d f lin [] {A = Value} i j m s (λ _ q. Unit {0}) (rv.threw (type_error v), (u, s))
+    loop-bad v agree stable past room write test other =
+      let a = save i k m u s nothing (l_literal nothing) agree (λ q kept. refl) past room write 1
+        (ended (finished (thrown (type_error v))))
+        (λ q track. bad-walk fa bs d f lin (i + 1) j q s (arg x) v test (stable q track.0) other) in
+      (2, a.0, a.1, (a.3.0, λ e. absurd cc))

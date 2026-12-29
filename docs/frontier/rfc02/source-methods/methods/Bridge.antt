@@ -1,0 +1,130 @@
+-- An unlisted method can call the program back. Use the real
+-- instruction step, binding, handler, return and delivery operations.
+-- Reopen only run_control's s_call arm, after dispatch has chosen a
+-- frame. Sending that frame back through the tree must neither repeat
+-- dispatch nor report the instruction's writes a second time.
+from Prim.Native.Nat use ℕ, zero, suc, ◌≤◌
+from std.List use []
+from std.Option use none, some
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from std.Logic use ◌≢◌
+from Rattle.base.specs use Outcome, Value, ok, thrown, exhausted, unsupported
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step, bind_split
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Machine, Answers, Frame, Called, enter, SControl, plain, s_call, s_ask,
+  next, jump, returned, s_step, told_m, caught, run_control, deliver, on_m, step_result, stmt_at,
+  frame_at, with_frame, with_process, returned_from, run_called, body_at, runner, Result, finished,
+  out_of_fuel, out_of_calls
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+from Rattle.xir.specs use XStmt
+use Rattle.lower.specs.Reval as rv
+from sample.Call use Run, finish, flow
+from sample.Arguments use pack
+from sample.Chain use Answer
+from sample.Deliver use One
+from sample.Replay use step
+
+abbrev pub Sent : Type 0 → Type 0
+Sent S = Step Called × (Machine × S)
+
+abbrev pub Send : Type 0 → Type 0
+Send S = rv.RState → Sent S → Answer S Value
+
+abbrev pub Full : Type 0 → Type 0
+Full S = Result × (Machine × S)
+
+abbrev pub external : {S : Type 0} → Answers S → Bodies → ℕ → ℕ → Send S
+external fa bs d f u x = pack (finish u (bind_step x (run_called (runner fa bs d f) bs)))
+
+abbrev pub Compatible : {S : Type 0} → Answers S → Bodies → ℕ → Send S → Type 0
+Compatible {S} fa bs d send = (u : rv.RState) (x : Sent S) → (send u x).0 ≢ rv.starved →
+  (n : ℕ) × ((g : ℕ) → n ≤ g → send u x ≡ external fa bs d g u x)
+
+abbrev state : Machine → rv.RState
+state m = record { locals = []; at = frame_at m; process = Machine.process m }
+
+-- Restore the caller's frame. Starvation becomes the uncatchable
+-- marker that the evaluator uses inside a call.
+abbrev undo : rv.Flow → Outcome
+undo (rv.value v) = ok v
+undo (rv.threw y) = thrown y
+undo _ = thrown exhausted
+
+abbrev respond : {S : Type 0} → Machine → Answer S Value → Run S
+respond m a = (undo a.0, (with_process (rv.RState.process a.1.0) m, a.1.1))
+
+restore : (o : Outcome) → undo (flow (out_of_calls (finished o))) ≡ o
+restore (ok v) = refl
+restore (thrown exhausted) = refl
+restore (thrown y) = refl
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) where
+  mod _ (send : Send S) where
+    abbrev control : SControl → Machine × S → One S
+    control (s_call k fr dst) ms =
+      bind_step (respond ms.0 (send (state ms.0) (done (enter k fr), ms))) (λ v. on_m (deliver dst v))
+    control c ms = run_control fa (runner fa bs 0 0) bs c ms
+
+    abbrev pub instruction : Code → ℕ → XStmt → Machine × S → One S
+    instruction ci i st ms = caught (bind_step (told_m fa (s_step bs ci i st) ms) control)
+
+    -- The clauses of EvalIr.run_from_with, with instruction above
+    -- in place of caught (step_with ...). F here counts this frame.
+    abbrev pub transit : Code → ℕ → ℕ → Machine × S → Full S
+    transit ci zero i ms = (out_of_fuel, ms)
+    transit ci (suc f) i ms = elim (stmt_at ci i) [
+      | none ↦ (finished (thrown unsupported), ms)
+      | some st ↦ bind_split step_result (instruction ci i st ms) (λ c ms1. elim c [
+          | next ↦ transit ci f (suc i) ms1
+          | jump l ↦ transit ci f l ms1
+          | returned v ↦ (finished (ok v), ms1)
+        ])
+    ]
+
+  -- For the real runner the round trip through an answer is exact,
+  -- even when that runner did not finish.
+  rejoin : (m : Machine) (s : S) (r : Full S) →
+    let a = returned_from r (m, s) in
+    respond m (pack (finish (state m) a)) ≡ a
+  rejoin m s (out_of_fuel, t) = refl
+  rejoin m s (finished o, t) = ap (λ v. (v, (with_process (Machine.process t.0) m, t.1))) (restore o)
+
+  recover : (d g k : ℕ) (fr : Frame) (ms : Machine × S) →
+    respond ms.0 (external fa bs d g (state ms.0) (done (enter k fr), ms)) ≡
+      run_called (runner fa bs d g) bs (enter k fr) ms
+  recover d g k fr ms =
+    let a = respond ms.0 (external fa bs d g (state ms.0) (done (enter k fr), ms)) in
+    let b = run_called (runner fa bs d g) bs (enter k fr) ms in
+    elim (body_at bs k) as (λ o. body_at bs k ≡ o → a ≡ b) [
+      | none ↦ λ e. rw e refl
+      | some ci ↦ λ e. rw e (rejoin ms.0 ms.1 (runner fa bs d g ci (with_frame fr ms.0, ms.1)))
+    ] refl
+
+  mod _ (d : ℕ) (send : Send S) (sub : Compatible fa bs d send) where
+    abbrev Lasts : One S → (ℕ → One S) → Type 0
+    Lasts a b = a.0 ≢ stop exhausted → (n : ℕ) × ((g : ℕ) → n ≤ g → a ≡ b g)
+
+    controls : (c : SControl) (ms : Machine × S) → Lasts (control send c ms)
+      (λ g. run_control fa (runner fa bs d g) bs c ms)
+    controls (plain c) ms end = (0, λ g le. refl)
+    controls (s_ask q dst) ms end = (0, λ g le. refl)
+    controls (s_call k fr dst) ms end =
+      let u = state ms.0 in
+      let x : Sent S = (done (enter k fr), ms) in
+      let a = sub u x (λ e. end (rw e refl)) in
+      (a.0, λ g le. ap (λ r. bind_step r (λ v. on_m (deliver dst v)))
+        (ap (respond ms.0) (a.1 g le) ∙ recover d g k fr ms))
+
+    pub replay-step : (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S) →
+      Lasts (instruction send ci i st ms) (λ g. step fa bs d g ci i st ms)
+    replay-step ci i st ms end =
+      let x = told_m fa (s_step bs ci i st) ms in
+      let a = instruction send ci i st ms in
+      let b : ℕ → One S = λ g. step fa bs d g ci i st ms in
+      elim x.0 as (λ z. x.0 ≡ z → (n : ℕ) × ((g : ℕ) → n ≤ g → a ≡ b g)) [
+        | stop y ↦ λ e. (0, λ g le. rw e refl)
+        | done c ↦ λ e.
+            let t = controls c x.1 (λ eq. end (rw (e, eq) refl)) in
+            (t.0, λ g le. rw (e, t.1 g le) refl)
+      ] refl

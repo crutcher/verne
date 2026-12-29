@@ -1,0 +1,276 @@
+-- Enter a method whose resolved body is g(x, literal). Read the tree
+-- in the frame dispatch supplied. Only the inner call uses the runner.
+-- This checks one entry, with no prelude in the parsed example.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, subst, ◌≡◌
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, int, function
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.eval.specs.Store use Version, naming_of, bodies_of, with_bodies, newest
+from Rattle.eval.specs.Process use Process, start
+from Rattle.eval.specs.Eval use lit_value
+from Rattle.eval.specs.EvalIr use Answers, Frame, Machine, finished, returned, enter, next,
+  with_frame, with_statics, with_process, entry_frame, run_called, body_at, runner, step_with,
+  run_from_with, put_value, read, quiet_m, read_global, told_m, failure, returned_from, out_of_calls, depth, refusing
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+from Rattle.eval.specs.Lemmas.Laws use catch-none
+from Rattle.eval.specs.Lemmas.Trace use quiet_m-after
+from Rattle.eval.specs.Code use Code
+from Rattle.ir.specs.Linear use renumber
+from Rattle.xir.specs use embed, julia, XStmt
+from Rattle.lower.specs.BaseSource use prelude_fuel
+from Rattle.lower.specs.Scopes use Res, global, slot, r_head, r_lit, r_app, block, r_method
+from Rattle.syntax.types use Call, Block
+use Rattle.ast.specs as ast
+use Rattle.ir.specs as ir
+use Rattle.lower.specs.Run as rn
+use Rattle.lower.specs.Lower as lw
+use Rattle.lower.specs.Reval as rv
+from sample.LengthSetup use executing, parsed
+from sample.Dispatch use caller, choose
+from sample.Call use Run, raw
+from sample.Statement use ctx, initial
+from sample.Deliver use One, Posted, one-step
+
+abbrev pub tree : List ℕ → ast.Lit → Res
+tree g l = block [] (r_app (r_head Block) (r_app (r_app (r_app (r_head Call) (global g)) (slot 1)) (r_lit l)))
+
+abbrev pub method : List ℕ → ℕ → List ℕ → ast.Lit → lw.Def
+method x at g l = record {
+  names = [ bytes "#self#", x ]; nargs = 2; isva = false; body = tree g l; site = at }
+
+abbrev pub code : List ℕ → ℕ → List ℕ → Value → ir.CodeInfo
+code x at g v = record {
+  slotnames = [ bytes "#self#", x ]; nargs = 2; isva = false; site = some at;
+  code = [ ir.atom (ir.global ir.main g), ir.atom (ir.slot 2),
+           ir.call [ ir.ssa 1, ir.ssa 2, ir.literal v ], ir.ret (ir.ssa 3) ] }
+
+pub shape : (x : List ℕ) (at : ℕ) (g : List ℕ) (l : ast.Lit) (v : Value) →
+  lit_value l ≡ ok v → renumber (lw.body_of (method x at g l)) ≡ code x at g v
+unfolding native.List.replicate
+shape x at g l v h = rw h refl
+
+-- Reval's local and callee operations use the resolved indices.
+-- On either exit discard the callee's locals and keep its process.
+abbrev back : {S : Type 0} → Machine → Run S → Run S
+back m r = (r.0, (with_process (Machine.process r.1.0) m, r.1.1))
+
+abbrev pub source : {S : Type 0} → Answers S → Bodies → ℕ → ℕ → List (List ℕ) → Res → Frame → Machine × S → Run S
+source fa bs d f ns (block [] (r_app (r_head Block)
+    (r_app (r_app (r_app (r_head Call) g) (slot k)) (r_lit l)))) fr ms =
+  let c : rv.RCtx = record ctx { names = ns } in
+  let p = Machine.process ms.0 in
+  let t : rv.RState = record { locals = Frame.slots fr; process = p; at = Frame.at fr } in
+  elim (rv.callee_r c g t) [
+    | thrown y ↦ (thrown y, ms)
+    | ok fv ↦ elim (rv.local_r c k t) [
+        | thrown y ↦ (thrown y, ms)
+        | ok x ↦ elim (lit_value l) [
+            | thrown y ↦ (thrown unsupported, ms)
+            | ok v ↦ back ms.0 (raw fa bs d f fv [ x, v ] (rv.RState.at t) p ms.1) ] ] ]
+source fa bs d f ns other fr ms = (thrown unsupported, ms)
+
+-- The caller's frame is restored by returned_from. Dispatch may have
+-- changed the process before entry. Carry exactly that process here.
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) (x : List ℕ) (at : ℕ)
+    (g : List ℕ) (v self arg : Value) (w : Version) (sp : List (Option Value)) where
+  abbrev ci : Code
+  ci = embed (code x at g v)
+
+  abbrev fr : Frame
+  fr = with_statics sp (entry_frame ci [ self, arg ] w)
+
+  abbrev before : Machine → Value → Machine
+  before m fv = put_value 2 arg (put_value 1 fv (with_frame fr m))
+
+  abbrev step : ℕ → ℕ → XStmt → Machine × S → One S
+  step n = step_with fa (runner fa bs d n) bs ci
+
+  abbrev run : ℕ → ℕ → Machine × S → Machine × S → Run S
+  run n i ms = returned_from (run_from_with fa (runner fa bs d) bs ci n i ms)
+
+  -- Reading a variable and returning do not change the trace.
+  read-ok : (n i : ℕ) (op : ir.Operand) (m : Machine) (s : S) (a : Value) →
+    read ci op (quiet_m m) ≡ ok a →
+    step n i (julia (ir.atom op)) (m, s) ≡ (done next, (put_value i a m, s))
+  unfolding told_m failure Rattle.eval.specs.Binding.tell_all
+  read-ok n i op m s a e = rw e (ap (λ u. (done next, (put_value i a u, s))) (quiet_m-after m))
+
+  unavailable : (m : Machine) (s : S) (y : Exception) →
+    read_global g (Machine.process m) ≡ thrown y →
+    step (suc (suc (suc f))) 1 (julia (ir.atom (ir.global ir.main g))) (m, s) ≡ (stop y, (m, s))
+  unfolding told_m failure Rattle.eval.specs.Binding.tell_all
+  unavailable m s y h = rw h (ap (λ u. (stop y, (u, s))) (quiet_m-after m))
+
+  return-ok : (m : Machine) (fv a : Value) (q : Process) (t : S) →
+    let u = put_value 3 a (with_process q (before m fv)) in
+    step f 4 (julia (ir.ret (ir.ssa 3))) (u, t) ≡ (done (returned a), (u, t))
+  unfolding native.List.replicate told_m failure Rattle.eval.specs.Binding.tell_all
+  return-ok m fv a q t =
+    ap (λ u. (done (returned a), (u, t))) (quiet_m-after (put_value 3 a (with_process q (before m fv))))
+
+  -- Only a value reaches the return. An uncaught throw leaves the
+  -- activation with the very same process and binding state.
+  tail : (m : Machine) (s : S) (fv : Value) (r : Run S) →
+    let u = before m fv in
+    Posted 3 u r.0 (Machine.process r.1.0) r.1.1
+      (step (suc f) 3 (julia (ir.call [ ir.ssa 1, ir.ssa 2, ir.literal v ])) (u, s)) →
+    run (suc (suc f)) 3 (u, s) (m, s) ≡ back m r
+  tail m s fv (ok a, (u, t)) h = rw (h, return-ok m fv a (Machine.process u) t) refl
+  tail m s fv (thrown y, (u, t)) h =
+    let z = step (suc f) 3 (julia (ir.call [ ir.ssa 1, ir.ssa 2, ir.literal v ])) (before m fv, s) in
+    rw (h.0, catch-none y z.1.0 h.1, h.2, h.3) refl
+
+  start-body : (m : Machine) (s : S) (l : ast.Lit) → lit_value l ≡ ok v →
+    run (suc (suc (suc (suc f)))) 1 (with_frame fr m, s) (m, s) ≡
+    source fa bs d (suc f) (lw.Def.names (method x at g l)) (tree g l) fr (m, s)
+  unfolding native.List.replicate
+  start-body m s l val =
+    let u = with_frame fr m in
+    let p = Machine.process m in
+    let a = run (suc (suc (suc (suc f)))) 1 (u, s) (m, s) in
+    let b = source fa bs d (suc f) (lw.Def.names (method x at g l)) (tree g l) fr (m, s) in
+    elim (read_global g p) as (λ z. read_global g p ≡ z → a ≡ b) [
+      | thrown y ↦ λ h. rw (h, unavailable u s y h, catch-none y u refl) refl
+      | ok fv ↦ λ h.
+          let first = read-ok (suc (suc (suc f))) 1 (ir.global ir.main g) u s fv h in
+          let second = read-ok (suc (suc f)) 2 (ir.slot 2) (put_value 1 fv u) s arg refl in
+          let sent = one-step fa bs d (suc f) ci 3 1 [ ir.ssa 2, ir.literal v ] fv [ arg, v ]
+            (before m fv) s refl refl in
+          let r = raw fa bs d (suc f) fv [ arg, v ] w p s in
+          rw (first, second, h, val) (tail m s fv r sent)
+    ] refl
+
+  -- All choices here are arbitrary, including the argument, process,
+  -- binding, version and table. The selected code must be this method.
+  pub enter-body : (k : ℕ) (m : Machine) (s : S) (l : ast.Lit) → lit_value l ≡ ok v →
+    let def = method x at g l in
+    let body = embed (renumber (lw.body_of def)) in
+    let entry = with_statics sp (entry_frame body [ self, arg ] w) in
+    body_at bs k ≡ some body →
+    run_called (runner fa bs (suc d) (suc (suc (suc (suc f))))) bs (enter k entry) (m, s) ≡
+    source fa bs d (suc f) (lw.Def.names def) (lw.Def.body def) entry (m, s)
+  unfolding runner
+  enter-body k m s l val hit =
+    rw hit (subst (λ body.
+      let entry = with_statics sp (entry_frame body [ self, arg ] w) in
+      returned_from (runner fa bs (suc d) (suc (suc (suc (suc f)))) body (with_frame entry m, s)) (m, s) ≡
+      source fa bs d (suc f) (lw.Def.names (method x at g l)) (tree g l) entry (m, s))
+      (sym (ap embed (shape x at g l v val))) (start-body m s l val))
+
+  -- On a successful dispatch the raw call can use the resolved
+  -- body in place of the selected code. Keep dispatch's effects.
+  pub after-dispatch : (k : ℕ) (p : Process) (s : S) (m : Machine) (t : S) (l : ast.Lit) →
+    lit_value l ≡ ok v →
+    let def = method x at g l in
+    let body = embed (renumber (lw.body_of def)) in
+    let entry = with_statics sp (entry_frame body [ self, arg ] w) in
+    body_at bs k ≡ some body →
+    told_m fa (choose bs self [ arg ]) (caller w p, s) ≡ (done (enter k entry), (m, t)) →
+    raw fa bs (suc d) (suc (suc (suc (suc f)))) self [ arg ] w p s ≡
+    source fa bs d (suc f) (lw.Def.names def) (lw.Def.body def) entry (m, t)
+  after-dispatch k p s m t l val hit picked = rw picked (enter-body k m t l val hit)
+
+abbrev pub program : List ℕ
+program = bytes "f(x) = x + 1; f(2)\n"
+
+-- The prefix runs as a statement. Dispatch the following expression
+-- with its actual bindings. Require an entry to the first method.
+abbrev resolved : Process → ast.Expr → Res
+resolved p e = rn.stmt_tree (rn.names (rn.here p)) (rn.all_names (rn.here p)) (naming_of p) e
+
+abbrev pub invocation : List ℕ → ast.Lit → Res
+invocation name l = block [] (r_app (r_app (r_head Call) (global name)) (r_lit l))
+
+-- The two steps through the outer call and the first three steps of
+-- the method in shape account for the five units spent at the inner call.
+pub call-shape : (name : List ℕ) (l : ast.Lit) (v : Value) (k : ℕ) → lit_value l ≡ ok v →
+  renumber (lw.lower_at [] k (invocation name l)) ≡ record {
+    code = [ ir.atom (ir.global ir.main name), ir.call [ ir.ssa 1, ir.literal v ], ir.ret (ir.ssa 2) ];
+    slotnames = []; nargs = 0; isva = false; site = none }
+unfolding native.List.replicate
+call-shape name l v k h = rw h refl
+
+pub record Selected : Type 0 where
+  pub definition : Res
+  pub expression : Res
+  pub table : Bodies
+  pub frame : Frame
+  pub after : Machine
+
+abbrev dispatch : Res → Res → Process → Option Selected
+dispatch decl (block [] (r_app (r_app (r_head Call) g) (r_lit l))) p =
+  let bs = bodies_of p in
+  let u = with_bodies none p in
+  let m = caller (newest u) u in
+  elim (rv.callee_r ctx g (initial u)) [
+    | ok fv ↦ elim (lit_value l) [
+        | ok v ↦ let r = told_m refusing (choose bs fv [ v ]) (m, tt) in
+          elim r.0 [
+            | done (enter (suc zero) fr) ↦ some (record {
+                definition = decl; expression = block [] (r_app (r_app (r_head Call) g) (r_lit l));
+                table = bs; frame = fr; after = r.1.0 })
+            | _ ↦ none ]
+        | _ ↦ none ]
+    | _ ↦ none ]
+dispatch decl other p = none
+
+abbrev pub select : Option Selected
+select = elim (parsed program) [
+  | none ↦ none
+  | some top ↦ elim (rn.flat (ast.spine top).1) [
+      | x ∷ y ∷ [] ↦ let r = rn.run_plain prelude_fuel x start in
+        elim r.0 [ done _ ↦ dispatch (resolved start x) (resolved r.1 y) r.1 | _ ↦ none ]
+      | _ ↦ none ] ]
+
+abbrev pub one : ast.Lit
+one = ast.int false record { value = 1; base = 10; digits = 1 }
+
+abbrev pub example : lw.Def
+example = method (bytes "x") 0 (bytes "+") one
+
+abbrev pub installed : Option (Res × Res × List lw.Def × Bodies × Frame)
+installed = elim select [
+  | none ↦ none
+  | some a ↦ some (Selected.definition a, Selected.expression a, lw.defs_at [] 0 (Selected.definition a),
+      Selected.table a, Selected.frame a) ]
+
+unfolding applying = (executing, Rattle.eval.specs.BaseNames.is_type_export, Rattle.base.specs.fn_in_base)
+
+pub selected : installed ≡
+  let ci = embed (renumber (lw.body_of example)) in
+  some (block [] (r_method (bytes "f") 0 (lw.Def.names example) [ none ] (lw.Def.body example)),
+    invocation (bytes "f") (ast.int false record { value = 2; base = 10; digits = 1 }),
+    [ example ], some [ ci ], entry_frame ci [ function 183 (bytes "f"), int 2 ] 3)
+unfolding applying
+selected = refl
+
+abbrev last : rn.Step → rn.Ended × Process
+last (done v, q) = (rn.ran (ok v), q)
+last (stop x, q) = (x, q)
+
+-- Step into the source body kept from resolution. Reinstall the table
+-- at the root and use the program's usual rule for an uncaught throw.
+abbrev from_source : Res → Selected → Option (rn.Ended × Process)
+from_source (block [] (r_method n at ns ts body)) a =
+  let bs = Selected.table a in
+  let r = source refusing bs (depth - 1) (prelude_fuel - 5) ns body (Selected.frame a) (Selected.after a, tt) in
+  some (last (rn.ended_of (out_of_calls (finished r.0), with_bodies bs (Machine.process r.1.0))))
+from_source other a = none
+
+abbrev pub by_tree : Option (rn.Ended × Process)
+by_tree = elim select [ none ↦ none | some a ↦ from_source (Selected.definition a) a ]
+
+abbrev pub by_code : Option (rn.Ended × Process)
+by_code = elim (parsed program) [ none ↦ none | some top ↦ some (rn.run_program_from prelude_fuel top start) ]
+
+pub same : by_tree ≡ by_code
+unfolding applying
+same = refl
+
+pub three : (elim by_tree [ none ↦ none | some r ↦ some r.0 ]) ≡ some (rn.ran (ok (int 3)))
+unfolding applying
+three = refl
