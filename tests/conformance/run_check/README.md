@@ -67,10 +67,19 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Both evaluators** (#921, #1566): every program runs by the recursion and by the machine
-  (`cli::interpret_deep(root, …)`), which must give the same text, byte for byte, before it is held
-  against Julia's; a difference prints both. `both_evaluators_agree_on_every_program` (checker
-  `Roots`) holds the two to each other on every program of `run`, `syntax_errors`, `reports` and
-  `unsupported`, Julia aside, so a program known to differ from Julia isn't let off.
+  (`cli::interpret_deep_with(prelude, root, …)`, from the prelude run once per test, `cli::Prelude`,
+  #3230; one run gives both the output and stderr), which must give the same text, byte for byte, before it is held
+  against Julia's; a difference prints both. `both_evaluators_agree_on_every_run_program_part_1`
+  to `_4`, `_syntax_error`, `_report` and `_refusal` (checker `Roots`) hold the two to each other on every program
+  of `run`, `syntax_errors`, `reports` and `unsupported`, Julia aside, so a program known to differ from
+  Julia isn't let off; a test for each directory, and `run` in parts (`corpus::run_part`, #3230), each
+  under the limit for one test. That limit is Rattle's runner's, not Bazel's: `run_tests.sh` stops a test
+  after its SECONDS argument, 60 unless the target's `args` give it (this one's: 120). `runs_as_julia`
+  is in two parts too: `runs_as_julia_part_1` and `_part_2`.
+- **The copied prelude** (#3230): `the_copied_prelude_runs_as_a_fresh_one_part_1` and `_2` (checker
+  `Copies`) run each run/ program from the copy and from the prelude run for it (`cli::interpret_deep`,
+  the proved path), by the recursion, and hold the two texts equal. `interpret_deep_with` has no
+  contract yet, so this checks every run/ program at each build; the two parts take about 6 s and 11 s.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
@@ -91,7 +100,7 @@ bazel test //tests/conformance/run_check:run_test --test_output=errors
 
 - **Proved marks:** the crate is `#![total]` and `#![never_panics]` (#950). Each checker's `agrees` ends
   whenever two more locks may be taken (`total_if { 2 < this-call.lock_limit }`), because `cli`'s
-  `interpret_deep` runs the program on a thread of its own. The tests print, so they are `#[partial]`.
+  `interpret_deep_with` runs the program on a thread of its own. The tests print, so they are `#[partial]`.
 - **Tested:** a changed expectation (`globals.out`'s `202` as `203`) made it fail, naming the program
   and both outputs. With `floats.out`'s `0.30000000000000004` written `0.3` it passed (one float
   apart), and written `0.31` it failed, saying `180143985094819 floats apart (at most 4): 0.31 against

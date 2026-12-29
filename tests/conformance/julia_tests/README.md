@@ -29,7 +29,10 @@ says how the setup is picked.
   grows: `julia_tests.ts check` fails for a program in it that no longer agrees with Julia, is no
   longer extracted, or is extracted otherwise; `julia_tests.ts run --update` adds the programs that
   agree. A program leaves the set only by hand, with the reason in the commit. The full presubmit runs
-  `check`, after the `verne` binary is built.
+  `check --all`, after the `verne` binary is built: the set and every other program too, so that one a
+  change turned from refused into a wrong answer fails as a difference that isn't known (#3223). From
+  that report it writes the tree's coverage map, which the merge queue commits onto each batch as
+  `docs/design/julia-tests-coverage.json` (`merge_queue.ts coverage`, #3236): main's map is main's own.
 - A name the program reads that neither the file, Base nor Core defines (a package's macro too,
   `@dateformat_str`; not a dotted operator, `.+`) keeps the file's `using` lines before the test, but of
   a whole package's `using` (`using Random, LinearAlgebra`) only the packages that export such a name,
@@ -48,6 +51,24 @@ says how the setup is picked.
 - [`known_differences.txt`](known_differences.txt): programs on which Verne is known to differ from
   Julia, `ID # why, #ISSUE`, each for a filed bug. A run counts them as `known`, not `differ`; `check`
   runs them too and fails for one that no longer differs, which then leaves the list.
+- `no_throw`: a `@test_throws` program that the reference Julia runs without throwing. The extractor
+  dropped something the test needs, so the program tests nothing of Verne, and it isn't counted as Verne's.
+  Since #3135 a test before it that changes a name in place (`@test pop!(s, 1) == 1`, a stream's `read`,
+  `write`, `seek` or `close`, `Core.eval(M, …)`) is setup, and so are `Base.delete_method`,
+  `Base.delete_binding` and `M.eval(…)` statements on the names the program reads. The rest (30 of the 63
+  at 31c5bbd047) are the extractor's known limits:
+  - a helper function's test made from a call that never reaches it: another method of the function
+    (test/abstractarray.jl:660–681), or arguments that take the other branch (test/char.jl:250);
+  - a branch rc1 doesn't take on this machine: `if Int === Int32` (test/combinatorics.jl:94),
+    `stdout isa Base.TTY` (test/misc.jl:954), an odd `typemin` (test/mpfr.jl:957), Windows' `cwstring`
+    (test/strings/basic.jl:1594–1595);
+  - a test inside an inner `module` of the file, whose names the program reads in `Main`
+    (test/syntax.jl:4187, 4188, 4231; test/reflection.jl:1581, 1583);
+  - a method an `@eval` statement defines (test/worlds.jl:797, 819, 848, 849);
+  - a change no call names: `String(v)` takes `v`'s memory (test/strings/basic.jl:1165), `collect` of an
+    `Iterators.Stateful` consumes it (test/iterators.jl:848), a `global x = …` in a function assigns the
+    imported `x` (test/core.jl:8788), `@goto`/`@label` around a definition (test/syntax.jl:1980);
+  - not yet read: test/reflection.jl:751, test/misc.jl:1048–1049.
 - [`areas.tsv`](areas.tsv): which area of Julia's code each test file tests, for the coverage map
   (#2541, #2862): `PATTERN<TAB>ROOT<TAB>GROUP<TAB>FILE`, the first matching row winning
   (`test/strings/*.jl` is `base/strings/`, `stdlib/*/test/*.jl` the package). `julia_tests.ts coverage
@@ -61,6 +82,7 @@ each program's id, verdict, hash and detail). Julia's runs are remembered in the
     bun tools/typescript/src/julia_tests.ts run             the files' programs, tallied
     bun tools/typescript/src/julia_tests.ts run --update    the same, and what agrees joins the set
     bun tools/typescript/src/julia_tests.ts check           the set, which must still agree
+    bun tools/typescript/src/julia_tests.ts check --all     the same, and no other program may newly differ
     bun tools/typescript/src/julia_tests.ts survey          what every test of test/ and stdlib/ needs
     bun tools/typescript/src/julia_tests.ts survey --files  the same, per file: which to add next
     bun tools/typescript/src/julia_tests.ts rank            the call graph, the dependency order, and the blockers ranked

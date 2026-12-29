@@ -1,6 +1,6 @@
 // Tests of tools/typescript/src/builtins_rank.ts (#2725).
 import { expect, test } from "bun:test";
-import { lowers, markdown, rank, readCallees, readFunctions, readInventory, renderTsv } from "./builtins_rank.ts";
+import { lowers, markdown, rank, readCallees, readFunctions, readInventory, readStandins, renderTsv } from "./builtins_rank.ts";
 
 const PROBE = [
   "row\tplus\t+\tgeneric\tBase\t157",
@@ -72,6 +72,32 @@ test("stand-ins rank ready first, then those that only lower short, then those t
     ["len", "primitives", [], ["nfields"], ["Base.promote"], 1, 2, 0, 70],
     ["plus", "primitives", [], ["add_int"], [], 0, 2, 0, 40],
   ]);
-  expect(renderTsv(rows).split("\n")[1]).toBe("1\tne\t!= ≠\tready\t1\t0\t1\t0\t0\t-\t-\t0\t0");
-  expect(markdown(rows)).toContain("| 1 | `!=` `≠` | ready | 1 (0 / 1 / 0) | none | none | 0 | 0 |");
+  expect(renderTsv(rows).split("\n")[1]).toBe("1\tne\t!= ≠\tready\t1\t0\t1\t0\t0\t-\t-\t0\t0\t-");
+  expect(markdown(rows)).toContain("| 1 | `!=` `≠` | ready | 1 (0 / 1 / 0) | none | none | not measured | 0 | 0 |");
+});
+
+test("a stand-in ready on one level but whose whole chain meets a function Verne lacks ranks as `chain`, its nearest blocker first (#3001)", () => {
+  const base = {
+    table: [
+      { key: "ne", name: "!=", kind: "op", aliasOf: null },
+      { key: "ne_sign", name: "≠", kind: "alias", aliasOf: "ne" },
+      { key: "not", name: "!", kind: "op", aliasOf: null },
+      { key: "eq", name: "==", kind: "op", aliasOf: null },
+    ],
+    audit: [{ key: "ne", name: "!=", cls: "stand-in", rc1: "Base" }],
+    callees: readCallees(PROBE),
+    inventory: readInventory(INVENTORY),
+    prelude: new Map(),
+    functions: null,
+    known: new Set<string>(),
+  };
+  const standins = readStandins("key\tname\tfunction\tmethods\tblockers\tchain\nne\t!=\t!=\t1\t2\tBase.Fix2,Base.memchr\n");
+  expect(standins.get("ne")).toEqual(["Base.Fix2", "Base.memchr"]);
+  const [ne] = rank({ ...base, standins });
+  expect([ne?.tier, ne?.chain]).toEqual(["chain", ["Base.Fix2", "Base.memchr"]]);
+  expect(renderTsv([ne!]).split("\n")[1]?.endsWith("\tBase.Fix2,Base.memchr")).toBe(true);
+  expect(markdown([ne!])).toContain("| 2 (`Fix2`) |");
+  // A chain that meets nothing keeps it ready; one no program reaches isn't measured.
+  expect(rank({ ...base, standins: readStandins("h\nne\t!=\t!=\t1\t0\t-\n") })[0]?.tier).toBe("ready");
+  expect(rank({ ...base, standins: readStandins("h\nne\t!=\t-\t0\t-\t-\n") })[0]?.chain).toBeNull();
 });

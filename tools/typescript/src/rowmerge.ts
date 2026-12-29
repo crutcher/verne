@@ -2,7 +2,8 @@
 //
 //   bun tools/typescript/src/rowmerge.ts --driver BASE OURS THEIRS [PATH]   git's merge driver
 //   bun tools/typescript/src/rowmerge.ts --resolve FILE...                  conflict markers in place
-//   bun tools/typescript/src/rowmerge.ts --install | --status              this clone's git config
+//   bun tools/typescript/src/rowmerge.ts --install | --status              this clone's git config, with
+//                                                                          the generated files' driver
 //
 // Two layers that each add a row to a ledger, a README table or a regression list conflict in git,
 // because both add at the same place. Nearly every such conflict is resolved by keeping both sides
@@ -19,6 +20,10 @@
 // behaves, so whoever owns the clone runs it once (`doctor.sh` says whether it is set). `--resolve` does the same to files that already hold conflict markers, in diff3
 // style (`merge.conflictstyle diff3`, which `--install` also sets): markers without a base section
 // are left alone, since without the base an edit can't be told from an addition.
+//
+// `--install` also sets `merge.generated.driver` (#3390): the files `.gitattributes` marks `merge=generated`,
+// every generator's outputs, are never merged by lines. The driver (`generated.ts --driver`) keeps one side,
+// and `generated.ts --fix` reruns the generators on the merged inputs.
 //
 // Exit status: `--driver` and `--resolve` exit 0 when no conflict is left, 1 when some are, as git
 // expects of a driver; 2 for a usage or git error.
@@ -186,6 +191,11 @@ export const DRIVER =
     "sh -c 'if [ -f tools/typescript/src/rowmerge.ts ]; then exec bun tools/typescript/src/rowmerge.ts --driver \"$1\" \"$2\" \"$3\" \"$4\"; " +
     "else exec git merge-file --diff3 \"$2\" \"$1\" \"$3\"; fi' rowmerge %O %A %B %P";
 
+/** The generated files' driver (#3390): one side kept, never a conflict (`generated.ts --driver`). */
+export const GENERATED_DRIVER =
+    "sh -c 'if [ -f tools/typescript/src/generated.ts ]; then exec bun tools/typescript/src/generated.ts --driver \"$1\" \"$2\" \"$3\" \"$4\"; " +
+    "else exec git merge-file --diff3 \"$2\" \"$1\" \"$3\"; fi' generated %O %A %B %P";
+
 function gitConfig(args: string[]): { status: number; out: string } {
     const run = spawnSync("git", ["config", ...args], { encoding: "utf8" });
     return { status: run.status ?? 2, out: run.stdout.trim() };
@@ -218,18 +228,25 @@ function main(argv: string[]): number {
         const a = gitConfig(["merge.rows.name", "keep both sides where each only added rows (rowmerge.ts)"]);
         const b = gitConfig(["merge.rows.driver", DRIVER]);
         const c = gitConfig(["merge.conflictstyle", "diff3"]);
-        if (a.status !== 0 || b.status !== 0 || c.status !== 0) {
+        const d = gitConfig(["merge.generated.name", "keep one side of a generated file; generated.ts --fix reruns it"]);
+        const e = gitConfig(["merge.generated.driver", GENERATED_DRIVER]);
+        if (a.status !== 0 || b.status !== 0 || c.status !== 0 || d.status !== 0 || e.status !== 0) {
             console.error("rowmerge: git config failed");
             return 2;
         }
-        console.log("rowmerge: merge.rows.driver is set for this clone and its worktrees");
+        console.log("rowmerge: merge.rows.driver and merge.generated.driver are set for this clone and its worktrees");
         return 0;
     }
     if (mode === "--status" && rest.length === 0) {
         const now = gitConfig(["--get", "merge.rows.driver"]);
-        if (now.status === 0 && now.out === DRIVER) {
+        const gen = gitConfig(["--get", "merge.generated.driver"]);
+        if (now.status === 0 && now.out === DRIVER && gen.status === 0 && gen.out === GENERATED_DRIVER) {
             console.log("rowmerge: installed");
             return 0;
+        }
+        if (now.status === 0 && now.out === DRIVER) {
+            console.log("rowmerge: merge.rows.driver is set, but not merge.generated.driver (#3390): rerun --install");
+            return 1;
         }
         console.log(
             now.status === 0

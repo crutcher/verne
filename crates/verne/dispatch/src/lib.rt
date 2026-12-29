@@ -29,15 +29,31 @@ ghost { use Rattle.types.specs.Order as so };
 ghost { use Rattle.types.specs.GStore as sg };
 ghost { use Rattle.types.specs.GEnv as se };
 
+/// A run of worlds (`specs.covers`, #2874): from `first`, to `last` if it has one (`None`: every later one).
+/// A method entry is live in one; the binding store's partitions (#2875) share it.
+#[derive(Drop)]
+pub struct Range {
+    pub first: u64,
+    pub last: Option<u64>,
+}
+
 /// A method table's entry: its signature (a Stage A handle, or a handle of the open store for a `where`
-/// signature, #1234), its method (an index the caller keeps), and the worlds it is live in, from `min`
-/// to `max` (`None`: every later one).
+/// signature, #1234), its method (an index the caller keeps), and the worlds it is live in (`live`).
 #[derive(Drop)]
 pub struct Entry {
     pub sig: TyRef,
     pub method: u32,
-    pub min: u64,
-    pub max: Option<u64>,
+    pub live: Range,
+}
+
+/// A copy, proved equal to the original (#3230: the prelude's process, run once and copied for each run).
+impl Clone for Entry {
+    ghost is_clone = { λ original copy. copy ≡ original };
+
+    #[total]
+    fn clone(&self) -> Entry {
+        Entry { sig: self.sig, method: self.method, live: Range { first: self.live.first, last: self.live.last } }
+    }
 }
 
 /// What a call runs: the entry at an index of the table; no applicable entry; the applicable entries,
@@ -75,16 +91,23 @@ fn copy_nodes(store: &[Node]) -> Vec<Node>
     out
 }
 
-/// Whether entry `e` is live in world `w` (`specs.live`).
-pub fn live(w: u64, e: &Entry) -> bool
-    ensures { result ≡ specs.live w e.now }
+/// Whether range `r` covers world `w` (`specs.covers`, #2874).
+pub fn covers(r: &Range, w: u64) -> bool
+    ensures { result ≡ specs.covers r.now w }
 {
-    let after = e.min <= w;
-    let before = match e.max {
+    let after = r.first <= w;
+    let before = match r.last {
         Some(m) => w <= m,
         None => true,
     };
     after & before
+}
+
+/// Whether entry `e` is live in world `w` (`specs.live`): its range covers `w`.
+pub fn live(w: u64, e: &Entry) -> bool
+    ensures { result ≡ specs.live w e.now }
+{
+    covers(&e.live, w)
 }
 
 /// Whether a call of type `ct` is under signature `s` (`specs.sig_verdict`): a Stage A one by `<:`; an
@@ -109,8 +132,8 @@ fn sig_verdict(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, s: &TyRef, bd:
     }
 }
 
-/// Entry `e`'s verdict for a call of type `ct` in world `w` (`specs.verdict`): `Yes` with the static
-/// parameters, `No` (also where it isn't live), or `GaveUp`.
+/// Entry `e`'s verdict for a call of type `ct` in world `w` (`specs.verdict`): `Yes` with a membership
+/// witness, `No` (also where it isn't live), or `GaveUp`.
 pub fn verdict(store: &[Node], ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry, bd: usize) -> Verdict
     requires wf { WellFormed store.now }
     requires bound { bd ≡ sa.bound store.now }
@@ -134,10 +157,8 @@ pub fn applicable(store: &[Node], ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: 
     }
 }
 
-/// The static parameters entry `e` runs with, for a call of type `ct` in world `w`
-/// (`specs.static_params`): its verdict's, outermost first, interned in `store` (the search may make
-/// one, as a union); none for a Stage A signature or an entry that isn't live.
-pub fn static_params(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry) -> Vec<u32>
+/// The checked witness for membership. A method reads only `static_slots`.
+fn static_params(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry) -> Vec<u32>
     ensures { (store.new, result) ≡ specs.static_params store.old ds.now g.now w ct e.now }
 {
     if !live(w, e) {
@@ -149,6 +170,19 @@ pub fn static_params(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, ct
             Verdict::Yes(env) => env,
             _ => Vec::new(),
         },
+    }
+}
+
+/// The parameters the body can read, in binder order (#1485).
+pub fn static_slots(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry) -> Vec<Option<u32>>
+    ensures { (store.new, result) ≡ specs.static_slots store.old ds.now g.now w ct e.now }
+{
+    if !live(w, e) {
+        return Vec::new();
+    }
+    match &e.sig {
+        TyRef::TyA(_) => Vec::new(),
+        TyRef::TyG(h, _, _) => types::gsearch::static_slots(store, ds, g, ct, *h),
     }
 }
 
@@ -221,7 +255,7 @@ pub fn beats3(store: &[Node], ds: &[Decl], g: &[GNode], e: &Entry, f: &Entry, bd
     requires bound { bd ≡ sa.bound store.now }
     ensures { result ≡ specs.beats3 store.now ds.now g.now e.now f.now }
 {
-    let later = f.min < e.min;
+    let later = f.live.first < e.live.first;
     match (&e.sig, &f.sig) {
         (TyRef::TyA(x), TyRef::TyA(y)) => {
             if sub(store, ds, *x, *y, bd) & sub(store, ds, *y, *x, bd) {
@@ -420,7 +454,7 @@ pub struct Hit {
 /// It holds only the answers that run a method, as Julia's caches do: an error is rare, and its message
 /// asks again. Which store, declarations and table its answers hold for is the owner's to keep
 /// (`specs.CacheOk`); a change to any of them empties it (`new_cache`).
-#[derive(Drop)]
+#[derive(Clone, Drop)]
 pub struct Cache {
     pub slots: Vec<Option<Hit>>,
 }

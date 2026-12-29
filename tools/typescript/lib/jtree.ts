@@ -8,12 +8,12 @@
  *       +::Identifier
  *       1::Integer)
  *
- * So far this port holds what `jtree_check.ts` needs (`Leaf`, `Node`, `write`, `oneLine` and `source`, with
- * the `doc`, `macrocall` and `::-pre` forms that lowering's programs print, #2507), and the templates
- * (`atom`, `template`) that difftest's generators build their trees with (#1989).
- * `tools/python/jtree.py` stays whole for the generators still in Python, with `read` (#829's exception
- * for a shared module). The printer's choices are drawn in the order the Python one draws them, so the
- * same draws give the same source, byte for byte: keep the two in step.
+ * It holds the forms (`Leaf`, `Node`, `write`, `oneLine`, and `read` and `treeLines` back), the printer
+ * (`source`, with the `doc`, `macrocall` and `::-pre` forms that lowering's programs print, #2507) that
+ * `jtree_check.ts` uses, and the templates (`atom`, `template`) that difftest's generators build their trees
+ * with (#1989). `tools/python/jtree.py`, whose last users were the generators in Python, is gone (#829).
+ * The printer draws its choices in the order the Python one drew them, so a seed gives the source it gave
+ * (`jtree_check_testdata/seed1.txt`).
  */
 
 export class Leaf {
@@ -49,6 +49,69 @@ export function lines(tree: Tree, indent = 0): string[] {
 
 /** The tree in the one-node-per-line form, ending in a newline, as `tree.jl` writes it. */
 export const write = (tree: Tree) => lines(tree).join("\n") + "\n";
+
+/** Text that isn't a tree in the one-node-per-line form. */
+export class TreeError extends Error {}
+
+// A leaf's kind, after its text: `::` and a name (`Identifier`, `Integer`, `String`, `Char`, `Float`).
+const KIND = /^([\s\S]*)::([A-Za-z][A-Za-z0-9_]*)$/;
+
+function depth(line: string, number: number): number {
+  const spaces = line.length - line.replace(/^ +/, "").length;
+  if (spaces % 2 !== 0) throw new TreeError(`line ${number}: odd indentation (${spaces} spaces)`);
+  return spaces / 2;
+}
+
+/**
+ * The tree at the start of `text`, in the one-node-per-line form; lines after it are ignored.
+ * `kinds`: true reads `::Kind` after each leaf, false reads leaves as written, null (the default) takes a
+ * kind when a leaf ends in one.
+ */
+export function read(text: string, kinds: boolean | null = null): Tree {
+  const rows = text.split("\n");
+  if (!(rows[0] ?? "").startsWith("(")) throw new TreeError("line 1: a tree starts with `(`");
+  // The tree's lines: the root's, then every line indented under it. The root is the only node at depth 0,
+  // so the first line back at depth 0 (or an empty one) is past the tree.
+  const depths = [depth(rows[0] as string, 1)];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i] as string;
+    if (!row || !row.startsWith(" ")) break;
+    depths.push(depth(row, i + 1));
+  }
+  const count = depths.length;
+  // Build: each line, the closers it carries, then its node.
+  const stack: Tree[][] = [[]];  // the children gathered at each open level
+  const heads: string[] = [];
+  for (let i = 0; i < count; i++) {
+    let row = (rows[i] as string).replace(/^ +/, "");
+    const d = depths[i] as number;
+    const next = i + 1 < count ? (depths[i + 1] as number) : 0;
+    const opens = row.startsWith("(");
+    const closers = (opens ? d + 1 : d) - next;
+    if (closers < 0) throw new TreeError(`line ${i + 1}: indentation skips a level`);
+    if (closers > 0) {
+      if (!row.endsWith(")".repeat(closers))) throw new TreeError(`line ${i + 1}: expected ${closers} closing \`)\``);
+      row = row.slice(0, row.length - closers);
+    }
+    if (opens) {
+      heads.push(row.slice(1));
+      stack.push([]);
+    } else {
+      const m = kinds === false ? null : KIND.exec(row);
+      if (m === null && kinds === true) throw new TreeError(`line ${i + 1}: a leaf without its kind: ${JSON.stringify(row)}`);
+      (stack[stack.length - 1] as Tree[]).push(m === null ? new Leaf(row) : new Leaf(m[1] as string, m[2] as string));
+    }
+    for (let k = 0; k < closers; k++) {
+      const node = new Node(heads.pop() as string, stack.pop() as Tree[]);
+      (stack[stack.length - 1] as Tree[]).push(node);
+    }
+  }
+  if (stack.length !== 1 || stack[0]?.length !== 1 || heads.length > 0) throw new TreeError("the tree isn't closed");
+  return stack[0][0] as Tree;
+}
+
+/** How many lines of `text` the tree at its start takes (the rest are `tree.jl`'s diagnostics). */
+export const treeLines = (text: string) => lines(read(text, false)).length;
 
 // Python's whitespace, for `str.strip`.
 const SPACE = String.raw`[\t\n\v\f\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
@@ -748,8 +811,6 @@ function arg(t: Tree, draw: Draw): string {
 //     template("(call-i ?a + ?b)").fill(null, { a: "x", b: "1" })   // (call-i x + 1)
 //     template("(? ?c:Bool ?a:Int ?b:Int)").fill(make)              // each hole from make(sort), left to right
 
-// A leaf's kind, after its text: `::` and a name (`Identifier`, `Integer`, `String`, `Char`, `Float`).
-const KIND = /^([\s\S]*)::([A-Za-z][A-Za-z0-9_]*)$/;
 const NUMBER: [string, RegExp][] = [
   ["Integer", /^-?\d+$/],
   ["Float", /^-?\d+\.\d+(e-?\d+)?$/],

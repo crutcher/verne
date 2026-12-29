@@ -6,9 +6,14 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use expect::{elements_are, eq, is_empty, some, expect_that_pure, prove_that, Env, Failure, Log, Rng};
 use ir::{CodeInfo, Module, Operand, Rhs, Stmt, Target};
 
-use crate::eval_ir::{catch_in, catchable, entry, eval_ir, Caught, Handler, eval_ir_in, eval_ir_in_to, room, run_ir, run_program, s_listen, s_run_program, start_state, take_events, Run};
+use crate::eval_ir::{backtrace, catch_in, catchable, entry, eval_ir, Caught, Handler, eval_ir_in, eval_ir_in_to, eval_ir_in_under, s_eval_ir_in_under, room, run_ir, run_program, run_traced_to, s_listen, s_run, s_run_program, start_state, take_events, Dest, Frame, Run, Suspended, TraceEntry};
+use crate::foreign::Refusing;
 use crate::process::start;
-use crate::process::{find, BindingKind, Event, Observer, Stream};
+use crate::store;
+use crate::process::{find, BindingKind, Event, Stream};
+use crate::binding::{Binding, Env as Host, Wrote};
+
+ghost { use Rattle.eval.specs.Binding as bd };
 
 fn base(name: &[u8]) -> Operand {
     Operand::Global(Module::Base, name.to_vec())
@@ -28,12 +33,12 @@ fn call(f: Operand, args: Vec<Operand>) -> Stmt {
     Stmt::Call(xs)
 }
 
-fn code(stmts: Vec<Stmt>, slots: &[&[u8]]) -> CodeInfo {
+fn code(stmts: Vec<Stmt>, slots: &[&[u8]]) -> xir::XCode {
     let mut slotnames = Vec::new();
     for s in slots {
         slotnames.push(s.to_vec());
     }
-    CodeInfo { code: stmts, slotnames, nargs: 0, isva: false, site: None }
+    xir::embed(CodeInfo { code: stmts, slotnames, nargs: 0, isva: false, site: None })
 }
 
 fn wrote(text: &[u8]) -> Event {
@@ -69,7 +74,7 @@ fn assigns_a_global_and_prints_it() -> u8
         let (run, p) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(Value::Int(3))));
         expect_that_pure!(log, p.trace, elements_are![eq(wrote(b"3\n"))]);
-        expect_that_pure!(log, find(&p.globals, b"x"), some(eq(BindingKind::Assigned(Value::Int(3)))));
+        expect_that_pure!(log, find(store::globals_of(&p), b"x"), some(eq(BindingKind::Assigned(Value::Int(3)))));
         Ok(())
     }).finish()
 }
@@ -160,7 +165,7 @@ fn reads_globals_and_base_names() -> u8
         }
         // The first, `!`, is an operation's function (#667).
         let at = types::builtins::COUNT as u32;
-        expect_that_pure!(log, reads_operand(Operand::Global(Module::Main, b"!".to_vec())), eq(Run::returned(Value::Function(at + 22, b"!".to_vec()))));
+        expect_that_pure!(log, reads_operand(Operand::Global(Module::Main, b"!".to_vec())), eq(Run::returned(Value::Function(at + crate::ops::OP_NOT as u32 - 1, b"!".to_vec()))));
         Ok(())
     }).finish()
 }
@@ -257,17 +262,66 @@ fn defines_a_function() -> u8
         // `Core.IntrinsicFunction` (#1607).
         let first = (crate::builtins::INTRINSIC_DECL + 1) as u32;
         expect_that_pure!(log, run, eq(Run::returned(Value::Function(first, b"f".to_vec()))));
-        expect_that_pure!(log, p.defs.decls.len(), eq(first as usize + 1));
-        expect_that_pure!(log, p.defs.table.len(), eq(1));
-        expect_that_pure!(log, p.defs.world, eq(3));
+        expect_that_pure!(log, store::defs_of(&p).decls.len(), eq(first as usize + 1));
+        expect_that_pure!(log, store::defs_of(&p).table.len(), eq(1));
+        expect_that_pure!(log, store::newest(&p), eq(3));
         // Declaring it again changes nothing.
         let mut again = defines_f();
         again.push(Stmt::DeclareFunction(b"f".to_vec()));
         again.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run2, p2) = run_ir(1000, &code(again, &[]));
         expect_that_pure!(log, run2, eq(Run::returned(Value::Nothing)));
-        expect_that_pure!(log, p2.defs.decls.len(), eq(first as usize + 1));
-        expect_that_pure!(log, p2.defs.world, eq(3));
+        expect_that_pure!(log, store::defs_of(&p2).decls.len(), eq(first as usize + 1));
+        expect_that_pure!(log, store::newest(&p2), eq(3));
+        Ok(())
+    }).finish()
+}
+
+/// `declare_function n; n`, with `Core.declare_global(Main, :n, false)` first if `owned`.
+fn declares(n: &[u8], owned: bool) -> xir::XCode {
+    let mut s = Vec::new();
+    if owned {
+        let mut xs = Vec::new();
+        xs.push(Operand::Global(Module::Core, b"declare_global".to_vec()));
+        xs.push(Operand::Literal(base::values::main_module()));
+        xs.push(Operand::Literal(Value::Symbol(Box::new(n.to_vec()))));
+        xs.push(Operand::Literal(Value::Bool(false)));
+        s.push(Stmt::Call(xs));
+    }
+    s.push(Stmt::DeclareFunction(n.to_vec()));
+    let k = s.len() + 1;
+    s.push(Stmt::Atom(Operand::Global(Module::Main, n.to_vec())));
+    s.push(Stmt::Ret(Operand::Ssa(k)));
+    code(s, &[])
+}
+
+/// A method of a type's name that Base or Core exports is the type's, which Verne refuses (#2910): one it has
+/// a value for, one it hasn't (`Dict`), and one of Core's. The name declared a global of Main's first, as
+/// `function Int8 end` does, is a new function's, and so is a name of any other value of Base's, or of a type
+/// that Base only makes public (`Event`).
+#[test]
+#[partial]
+fn refuses_a_builtin_types_constructor() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let first = (crate::builtins::INTRINSIC_DECL + 1) as u32;
+        let names: [&[u8]; 4] = [b"Int8", b"Dict", b"Any", b"Vector"];
+        for n in names {
+            let (run, p) = run_ir(1000, &declares(n, false));
+            expect_that_pure!(log, run, eq(Run::threw(Exception::Refused(1513))));
+            expect_that_pure!(log, store::defs_of(&p).decls.len(), eq(first as usize));
+            let (own, _) = run_ir(1000, &declares(n, true));
+            expect_that_pure!(log, own, eq(Run::returned(Value::Function(first, n.to_vec()))));
+        }
+        let free: [&[u8]; 4] = [b"length", b"Inf", b"nothing", b"Event"];
+        for n in free {
+            let (run, _) = run_ir(1000, &declares(n, false));
+            expect_that_pure!(log, run, eq(Run::returned(Value::Function(first, n.to_vec()))));
+        }
         Ok(())
     }).finish()
 }
@@ -302,7 +356,7 @@ fn refuses_what_it_cant_define() -> u8
         s_unknown.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run_u, p_u) = run_ir(1000, &code(s_unknown, &[]));
         expect_that_pure!(log, run_u, eq(Run::threw(Exception::UndefVarError(b"Nope".to_vec(), VarScope::Main))));
-        expect_that_pure!(log, p_u.defs.table.len(), eq(1));
+        expect_that_pure!(log, store::defs_of(&p_u).table.len(), eq(1));
         // A method with a value that isn't a type, and of a name that isn't a function.
         let mut cases: Vec<Vec<Operand>> = Vec::new();
         let mut computed = Vec::new();
@@ -313,8 +367,9 @@ fn refuses_what_it_cant_define() -> u8
             s.push(Stmt::DefineMethod(b"f".to_vec(), ts, Vec::new(), 0));
             s.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
             let (run, p) = run_ir(1000, &code(s, &[]));
-            expect_that_pure!(log, run, eq(Run::threw(Exception::Unsupported)));
-            expect_that_pure!(log, p.defs.table.len(), eq(1));
+            // `define_open` declines it (R1516; rc1's `TypeError` in a method definition isn't eval's yet).
+            expect_that_pure!(log, run, eq(Run::threw(Exception::Refused(1516))));
+            expect_that_pure!(log, store::defs_of(&p).table.len(), eq(1));
         }
         let mut stranger = Vec::new();
         stranger.push(Stmt::DefineMethod(b"g".to_vec(), Vec::new(), Vec::new(), 0));
@@ -326,14 +381,14 @@ fn refuses_what_it_cant_define() -> u8
 }
 
 /// A method's body as 1.14 lowers it: slot 1 `#self#`, then its arguments.
-fn body(stmts: Vec<Stmt>, args: &[&[u8]]) -> CodeInfo {
+fn body(stmts: Vec<Stmt>, args: &[&[u8]]) -> xir::XCode {
     let mut slotnames = Vec::new();
     slotnames.push(b"#self#".to_vec());
     for a in args {
         slotnames.push(a.to_vec());
     }
     let nargs = slotnames.len();
-    CodeInfo { code: stmts, slotnames, nargs, isva: false, site: Some(0) }
+    xir::embed(CodeInfo { code: stmts, slotnames, nargs, isva: false, site: Some(0) })
 }
 
 fn main_fn(name: &[u8]) -> Operand {
@@ -352,7 +407,7 @@ fn defines(s: &mut Vec<Stmt>, name: &[u8], b: usize) {
 }
 
 /// `x + 1`.
-fn plus_one() -> CodeInfo {
+fn plus_one() -> xir::XCode {
     let mut s = Vec::new();
     s.push(call(base(b"+"), vec![Operand::Slot(2), int(1)]));
     s.push(Stmt::Ret(Operand::Ssa(1)));
@@ -484,7 +539,7 @@ fn calls_a_closure_by_its_type() -> u8
 }
 
 /// `fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)`.
-fn fact() -> CodeInfo {
+fn fact() -> xir::XCode {
     let mut s = Vec::new();
     s.push(call(base(b"<="), vec![Operand::Slot(2), int(1)]));
     s.push(Stmt::GotoIfNot(Operand::Ssa(1), 4));
@@ -593,6 +648,45 @@ fn the_machine_runs_as_the_recursion() -> u8
     }).finish()
 }
 
+/// A host's `Semantics` sets the call depth on both roots (#2415): `fact(3)` nests three calls, so it returns
+/// 6 with a call depth of 3 and overflows with 2, by the recursion (`eval_ir_in_under`, given an `Env`) and
+/// the machine (`s_eval_ir_in_under`, given its `Semantics` and foreign binding) alike. Shallow enough for the test's own stack.
+#[test]
+#[partial]
+fn a_semantics_sets_the_call_depth() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut bodies = Vec::new();
+        bodies.push(fact());
+        let mut s = Vec::new();
+        defines(&mut s, b"fact", 0);
+        s.push(call(main_fn(b"fact"), vec![int(3)]));
+        s.push(Stmt::Ret(Operand::Ssa(5)));
+        let ci = code(s, &[]);
+        let mut depth: u32 = 3;
+        while depth >= 2 {
+            let mut sem = semantics::profile::testing();
+            sem.limits.call_depth = depth;
+            let mut p = start();
+            store::with_bodies(&mut p, Some(bodies.clone()));
+            let heard: Vec<Event> = Vec::new();
+            let mut host = Host { semantics: sem, binding: heard, foreign: Refusing {} };
+            let (run, _) = eval_ir_in_under(1000, &ci, p.clone(), &mut host);
+            let (srun, _) = s_eval_ir_in_under(host.semantics, 1000, &ci, p, &mut host.foreign);
+            if depth == 3 {
+                expect_that_pure!(log, run, eq(Run::returned(Value::Int(6))));
+            } else {
+                expect_that_pure!(log, run, eq(Run::threw(Exception::StackOverflowError)));
+            }
+            expect_that_pure!(log, srun, eq(run));
+            depth = depth - 1;
+        }
+        Ok(())
+    }).finish()
+}
+
 /// A run paused at each event and its events taken out (#921): each pause after a `println` comes right
 /// after it, with that one event, and the events in order, then how it ends, are `eval_ir`'s. Up to 1, 2,
 /// 3 and 1000 moves at a time, and with too little fuel.
@@ -657,12 +751,16 @@ struct Batches {
     sizes: Vec<usize>,
 }
 
-impl Observer for Batches {
-    ghost Heard = { ⊤ };
+impl Binding for Batches {
+    ghost S = { ⊤ };
 
-    ghost heard = { λ _. tt };
+    ghost state = { λ _. tt };
 
-    ghost hear_one = { λ _ _. tt };
+    ghost answer = { bd.ignore };
+
+    ghost others_wrote = { bd.writes_all-others (λ _ _. tt) };
+
+    ghost failed_prefix = { bd.writes_all-prefix (λ _ _. tt) };
 
     fn hear(&mut self, events: Vec<Event>) {
         let mut events = events;
@@ -670,6 +768,12 @@ impl Observer for Batches {
             self.sizes.push(events.len());
         }
         self.events.append(&mut events);
+    }
+
+    fn tell(&mut self, e: Event) -> Wrote {
+        self.sizes.push(1);
+        self.events.push(e);
+        Wrote::Wrote
     }
 }
 
@@ -710,7 +814,7 @@ fn the_recursion_hands_each_event_on() -> u8
 }
 
 /// `name(x::Int) = k`.
-fn constant(k: u64) -> CodeInfo {
+fn constant(k: u64) -> xir::XCode {
     let mut s = Vec::new();
     s.push(Stmt::Ret(int(k)));
     body(s, &[b"x"])
@@ -743,7 +847,7 @@ fn calls_in_its_world() -> u8
         s.push(Stmt::Ret(Operand::Ssa(10)));
         let (run, p) = run_program(1000, &code(s, &[]), bodies.clone());
         expect_that_pure!(log, run, eq(Run::returned(Value::Int(12))));
-        expect_that_pure!(log, p.defs.table.len(), eq(2));
+        expect_that_pure!(log, store::defs_of(&p).table.len(), eq(2));
         Ok(())
     }).finish()
 }
@@ -826,7 +930,7 @@ fn applies_type() -> u8
         // Interned after the seeded store: the builtins, `Any`, `Tuple`, `Core.IntrinsicFunction` (#1650) and `Union{}` (#2044).
         let next = (types::builtins::COUNT + 4) as u32;
         expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(next, b"Type{Int64}".to_vec()))));
-        expect_that_pure!(log, p.defs.store.len(), eq(types::builtins::COUNT + 5));
+        expect_that_pure!(log, store::defs_of(&p).store.len(), eq(types::builtins::COUNT + 5));
         // `Union{T…}` in normal form, and `Tuple{T…}` (#739): `Union{Int}` is `Int64` itself; a new tuple
         // type is interned and printed as Julia shows it.
         let (run5, _) = run_ir(1000, &code(apply(b"Union", b"Int"), &[]));
@@ -868,7 +972,7 @@ fn declares_abstract_types() -> u8
         let (run, p) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(next, b"Shape".to_vec()))));
         // Declared once: the same declaration again kept it.
-        expect_that_pure!(log, p.defs.store.len(), eq(types::builtins::COUNT + 5));
+        expect_that_pure!(log, store::defs_of(&p).store.len(), eq(types::builtins::COUNT + 5));
         // A subtype of it, and of an abstract builtin.
         let mut t = Vec::new();
         t.push(Stmt::DeclareType(b"Shape".to_vec(), any()));
@@ -939,7 +1043,7 @@ fn declare(x: &[u8], strong: bool) -> Stmt {
 fn declared(mut s: Vec<Stmt>) -> (Run, Option<BindingKind>) {
     s.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
     let (run, p) = run_ir(1000, &code(s, &[]));
-    (run, find(&p.globals, b"x"))
+    (run, find(store::globals_of(&p), b"x"))
 }
 
 /// An untyped declaration (#2525), as 1.14.0-rc1's `jl_declare_global` makes it: a weak one declares a
@@ -1088,8 +1192,8 @@ fn declares_structs() -> u8
         let (run, p) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(next, b"Point".to_vec()))));
         // Declared once, concrete, its fields' names kept.
-        expect_that_pure!(log, p.defs.store.len(), eq(types::builtins::COUNT + 5));
-        expect_that_pure!(log, last_decl(&p.defs.decls), eq((0, 2, 2)));
+        expect_that_pure!(log, store::defs_of(&p).store.len(), eq(types::builtins::COUNT + 5));
+        expect_that_pure!(log, last_decl(&store::defs_of(&p).decls), eq((0, 2, 2)));
         // A field's type changed: a new type, mutable.
         let mut t = Vec::new();
         t.push(Stmt::DeclareStruct(b"Point".to_vec(), any(), false, fields(), types(int()), Vec::new()));
@@ -1098,7 +1202,7 @@ fn declares_structs() -> u8
         t.push(Stmt::Ret(Operand::Ssa(3)));
         let (run2, p2) = run_ir(1000, &code(t, &[]));
         expect_that_pure!(log, run2, eq(Run::returned(base::values::stage_type(next + 1, b"Point".to_vec()))));
-        expect_that_pure!(log, last_decl(&p2.defs.decls), eq((4, 2, 2)));
+        expect_that_pure!(log, last_decl(&store::defs_of(&p2).decls), eq((4, 2, 2)));
         // Under a concrete type: Julia's error.
         let mut u = Vec::new();
         u.push(Stmt::DeclareStruct(b"B".to_vec(), int(), false, fields(), types(int()), Vec::new()));
@@ -1159,7 +1263,7 @@ fn declares_self_referential_structs() -> u8
         s.push(Stmt::Ret(Operand::Ssa(5)));
         let (run, p) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(next, b"L".to_vec()))));
-        expect_that_pure!(log, last_decl(&p.defs.decls), eq((0, 2, 2)));
+        expect_that_pure!(log, last_decl(&store::defs_of(&p).decls), eq((0, 2, 2)));
         // `isa(L(2, L(1, nothing)), L)`.
         let mut t = Vec::new();
         reserve_l(&mut t);
@@ -1422,15 +1526,16 @@ fn makes_open_type_values() -> u8
         let mut tk = Vec::new();
         tk.push(call(core(b"typeof"), vec![main(b"TypeVar")]));
         expect_that_pure!(log, type_shown(&ran(tk)), eq(b"ADataType".to_vec()));
-        // Not yet: `UnionAll` of a value that isn't a variable, and `Type{X}` of an open `X` Julia may normalize.
-        let mut m = Vec::new();
-        m.push(call(core(b"UnionAll"), vec![main(b"Int"), main(b"Int")]));
-        expect_that_pure!(log, ran(m), eq(Run::threw(Exception::Refused(3008))));
+        // `Type{X}` of an open `X` (#1236): rc1's `jl_wrap_Type` normalizes no parameter.
         let mut n = Vec::new();
         n.push(call(core(b"TypeVar"), vec![sym(b"T")]));
         n.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
         n.push(call(core(b"apply_type"), vec![main(b"Type"), Operand::Ssa(2)]));
-        expect_that_pure!(log, ran(n), eq(Run::threw(Exception::Refused(3014))));
+        expect_that_pure!(log, type_shown(&ran(n)), eq(b"GType{Tuple{T}}".to_vec()));
+        // Not yet: `UnionAll` of a value that isn't a variable.
+        let mut m = Vec::new();
+        m.push(call(core(b"UnionAll"), vec![main(b"Int"), main(b"Int")]));
+        expect_that_pure!(log, ran(m), eq(Run::threw(Exception::Refused(3008))));
         Ok(())
     }).finish()
 }
@@ -1487,9 +1592,9 @@ fn declares_parametric_structs() -> u8
         r.push(apply(&[b"Int"]));
         r.push(Stmt::Ret(Operand::Ssa(4)));
         let (run, p) = run_ir(1000, &code(program(r), &[]));
-        let n = p.defs.decls.len();
+        let n = store::defs_of(&p).decls.len();
         expect_that_pure!(log, n, eq(crate::process::start_defs().decls.len() + 1));
-        let (name, nf) = match p.defs.decls.last() {
+        let (name, nf) = match store::defs_of(&p).decls.last() {
             Some(d) => (d.name.clone(), d.fields.len()),
             None => (Vec::new(), 0),
         };
@@ -1500,7 +1605,7 @@ fn declares_parametric_structs() -> u8
             _ => 0,
         };
         expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(h, b"P{Int64}".to_vec()))));
-        expect_that_pure!(log, p.defs.names.len(), eq(1usize));
+        expect_that_pure!(log, store::defs_of(&p).names.len(), eq(1usize));
         // `typeof(P)`: `UnionAll`.
         let mut t = Vec::new();
         let mut call = Vec::new();
@@ -1521,6 +1626,29 @@ fn declares_parametric_structs() -> u8
         };
         expect_that_pure!(log, run3, eq(Run::threw(Exception::TypeErrorIn(Box::new(b"P".to_vec()), Box::new(b"T".to_vec()),
             Box::new(b"T<:Number".to_vec()), Box::new(string)))));
+        // `P{S}` of a `TypeVar` (#1236): an open instance, printed `P{S}`, and `Type{P}` of the wrapper.
+        let mut v = Vec::new();
+        let mut tvs = Vec::new();
+        tvs.push(core(b"TypeVar"));
+        tvs.push(Operand::Literal(Value::Symbol(Box::new(b"S".to_vec()))));
+        v.push(Stmt::Call(tvs));
+        let mut ap = Vec::new();
+        ap.push(core(b"apply_type"));
+        ap.push(main(b"P"));
+        ap.push(Operand::Ssa(3));
+        v.push(Stmt::Call(ap));
+        v.push(Stmt::Ret(Operand::Ssa(4)));
+        let (run5, _) = run_ir(1000, &code(program(v), &[]));
+        expect_that_pure!(log, type_shown(&run5), eq(b"GP{S}".to_vec()));
+        let mut y = Vec::new();
+        let mut ty = Vec::new();
+        ty.push(core(b"apply_type"));
+        ty.push(main(b"Type"));
+        ty.push(main(b"P"));
+        y.push(Stmt::Call(ty));
+        y.push(Stmt::Ret(Operand::Ssa(3)));
+        let (run6, _) = run_ir(1000, &code(program(y), &[]));
+        expect_that_pure!(log, type_shown(&run6), eq(b"GType{P}".to_vec()));
         // `P{Int, Int}`: not yet.
         let mut w = Vec::new();
         w.push(apply(&[b"Int", b"Int"]));
@@ -1609,7 +1737,13 @@ fn makes_instances() -> u8
         fields.push(Value::Int(0));
         fields.push(Value::Int(1));
         expect_that_pure!(log, made(2, false), eq(Run::returned(Value::Instance(decl, Box::new(b"Point".to_vec()), Box::new(Value::Tuple(fields))))));
-        expect_that_pure!(log, made(1, false), eq(Run::threw(Exception::Unsupported)));
+        // Fewer values than fields leave the rest unset, the slot marker in each (#3214; both fields are `Any`);
+        // more is no `new`.
+        let mut short = Vec::new();
+        short.push(Value::Int(0));
+        short.push(Value::Undef);
+        expect_that_pure!(log, made(1, false), eq(Run::returned(Value::Instance(decl, Box::new(b"Point".to_vec()), Box::new(Value::Tuple(short))))));
+        expect_that_pure!(log, made(3, false), eq(Run::threw(Exception::Unsupported)));
         // A mutable struct's instance is a cell in the heap, the first one made (#740).
         expect_that_pure!(log, made(2, true), eq(Run::returned(Value::Ref(decl, 0, Box::new(b"Point".to_vec())))));
         let mut s = Vec::new();
@@ -1646,20 +1780,20 @@ fn builtins_are_function_values() -> u8
         expect_that_pure!(log, reads_operand(Operand::Global(Module::Main, b"+".to_vec())), eq(Run::returned(Value::Function(at, b"+".to_vec()))));
         expect_that_pure!(log, reads_operand(base(b"\xc3\xb7")), eq(Run::returned(Value::Function(at + 3, b"div".to_vec()))));
         expect_that_pure!(log, reads_operand(base(b"div")), eq(Run::returned(Value::Function(at + 3, b"div".to_vec()))));
-        expect_that_pure!(log, reads_operand(base(b"firstindex")), eq(Run::returned(Value::Function(at + 40, b"firstindex".to_vec()))));
+        expect_that_pure!(log, reads_operand(base(b"firstindex")), eq(Run::returned(Value::Function(at + crate::ops::OP_FIRSTINDEX as u32 - 1, b"firstindex".to_vec()))));
         // `:` is the value `Colon()`, of type `Colon` (667c-1); the conversions are types, and
         // `literal_pow` isn't a function value here. `indexed_iterate` is Base's function (#2065, layer 4).
-        expect_that_pure!(log, reads_operand(base(b":")), eq(Run::returned(Value::Function(at + 35, b"Colon()".to_vec()))));
-        let colon = &crate::process::start().defs.decls[types::builtins::COUNT + 35];
+        expect_that_pure!(log, reads_operand(base(b":")), eq(Run::returned(Value::Function(at + crate::ops::OP_COLON as u32 - 1, b"Colon()".to_vec()))));
+        let colon = &crate::process::start().store.defs.decls[types::builtins::COUNT + crate::ops::OP_COLON as usize - 1];
         expect_that_pure!(log, colon.name.clone(), eq(b"Colon".to_vec()));
         expect_that_pure!(log, reads_operand(base(b"literal_pow")), eq(Run::threw(Exception::Refused(2501))));
-        expect_that_pure!(log, reads_operand(base(b"indexed_iterate")), eq(Run::returned(Value::Function(at + 34, b"indexed_iterate".to_vec()))));
+        expect_that_pure!(log, reads_operand(base(b"indexed_iterate")), eq(Run::returned(Value::Function(at + crate::ops::OP_INDEXED_ITERATE as u32 - 1, b"indexed_iterate".to_vec()))));
         // Their declarations: `typeof(+)` under `Function`, `typeof(===)` under `Core.Builtin`.
         let p = crate::process::start();
-        let plus = &p.defs.decls[types::builtins::COUNT];
+        let plus = &store::defs_of(&p).decls[types::builtins::COUNT];
         expect_that_pure!(log, plus.name.clone(), eq(b"typeof(+)".to_vec()));
         prove_that!(plus.sup, eq(types::builtins::FUNCTION));
-        let egal = &p.defs.decls[types::builtins::COUNT + 20];
+        let egal = &store::defs_of(&p).decls[types::builtins::COUNT + crate::ops::OP_EGAL as usize - 1];
         expect_that_pure!(log, egal.name.clone(), eq(b"typeof(===)".to_vec()));
         prove_that!(egal.sup, eq(types::builtins::BUILTIN));
         Ok(())
@@ -1840,7 +1974,7 @@ fn foreign_calls_read_their_operands_first() -> u8
         let ci = code(s, &[]);
         let (run, _) = run_ir(1000, &ci);
         expect_that_pure!(log, run, eq(Run::threw(Exception::UndefVarError(b"z".to_vec(), VarScope::Main))));
-        let mut bodies: Vec<CodeInfo> = Vec::new();
+        let mut bodies: Vec<xir::XCode> = Vec::new();
         bodies.push(code(vec![Stmt::Ret(Operand::Literal(Value::Nothing))], &[]));
         let (run, _) = s_run_program(1000, &ci, bodies);
         expect_that_pure!(log, run, eq(Run::threw(Exception::UndefVarError(b"z".to_vec(), VarScope::Main))));
@@ -1848,7 +1982,7 @@ fn foreign_calls_read_their_operands_first() -> u8
         s.push(Stmt::ForeignCall(foreign(Some(b"jl_getuid")), vec![Operand::Literal(Value::Nothing), core(b"UInt64")]));
         s.push(Stmt::Ret(Operand::Ssa(1)));
         let ci = code(s, &[]);
-        let mut bodies: Vec<CodeInfo> = Vec::new();
+        let mut bodies: Vec<xir::XCode> = Vec::new();
         bodies.push(code(vec![Stmt::Ret(Operand::Literal(Value::Nothing))], &[]));
         let (run, _) = s_run_program(1000, &ci, bodies);
         expect_that_pure!(log, run, eq(Run::threw(Exception::ForeignUnbound(false, b"jl_getuid".to_vec()))));
@@ -1872,7 +2006,7 @@ fn defines_where(s: &mut Vec<Stmt>, ts: Vec<Operand>, b: usize) {
 }
 
 /// `x`.
-fn identity_body() -> CodeInfo {
+fn identity_body() -> xir::XCode {
     let mut s = Vec::new();
     s.push(Stmt::Ret(Operand::Slot(2)));
     body(s, &[b"x"])
@@ -1897,14 +2031,14 @@ fn defines_methods_with_static_parameters() -> u8
         let (run, p) = run_program(1000, &code(s, &[]), bodies.clone());
         expect_that_pure!(log, run, eq(Run::returned(Value::Int(3))));
         expect_that_pure!(log, p.trace, is_empty());
-        expect_that_pure!(log, p.defs.table.len(), eq(1));
+        expect_that_pure!(log, store::defs_of(&p).table.len(), eq(1));
         // `f(x::Int) where T = x`: `T` isn't in the signature, where Julia binds it undefined; refused.
         let mut s2 = Vec::new();
         defines_where(&mut s2, vec![main_fn(b"Int")], 0);
         s2.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run2, p2) = run_program(1000, &code(s2, &[]), bodies.clone());
         expect_that_pure!(log, run2, eq(Run::threw(Exception::Refused(1505))));
-        expect_that_pure!(log, p2.defs.table.len(), eq(0));
+        expect_that_pure!(log, store::defs_of(&p2).table.len(), eq(0));
         // A static parameter that isn't a `TypeVar`: refused.
         let mut s3 = Vec::new();
         s3.push(Stmt::DeclareFunction(b"f".to_vec()));
@@ -1912,19 +2046,33 @@ fn defines_methods_with_static_parameters() -> u8
         s3.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run3, _) = run_program(1000, &code(s3, &[]), bodies.clone());
         expect_that_pure!(log, run3, eq(Run::threw(Exception::Refused(1505))));
-        // With no name (a closure's method), which lowering doesn't make with static parameters: refused.
+        // With no name, the first type is the callee's (#2915): a `TypeVar` is no function's type, refused.
         let mut s4 = Vec::new();
         s4.push(call(core(b"TypeVar"), vec![sym_op(b"T")]));
         s4.push(Stmt::DefineMethod(Vec::new(), vec![Operand::Ssa(1)], vec![Operand::Ssa(1)], 0));
         s4.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
         let (run4, _) = run_program(1000, &code(s4, &[]), bodies.clone());
-        expect_that_pure!(log, run4, eq(Run::threw(Exception::Refused(1504))));
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::Refused(1515))));
+        // Nor `(f::Function)(x::T) where T`, which rc1 refuses, nor `(::Type{Int})(x::T) where T`, whose calls
+        // the builtin `Int64` would answer without a look at the method.
+        let type_of = call(core(b"apply_type"), vec![core(b"Type"), main_fn(b"Int")]);
+        let callees = vec![Stmt::Atom(main_fn(b"Function")), type_of];
+        for c in callees {
+            let mut s5 = Vec::new();
+            s5.push(c);
+            s5.push(call(core(b"TypeVar"), vec![sym_op(b"T")]));
+            s5.push(Stmt::DefineMethod(Vec::new(), vec![Operand::Ssa(1), Operand::Ssa(2)], vec![Operand::Ssa(2)], 0));
+            s5.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+            let (run5, p5) = run_program(1000, &code(s5, &[]), bodies.clone());
+            expect_that_pure!(log, run5, eq(Run::threw(Exception::Refused(1514))));
+            expect_that_pure!(log, p5.store.defs.table.len(), eq(0));
+        }
         Ok(())
     }).finish()
 }
 
 /// `T`, read as static parameter 1 (#1236, layer 4b).
-fn static_body() -> CodeInfo {
+fn static_body() -> xir::XCode {
     let mut s = Vec::new();
     s.push(Stmt::StaticParam(1));
     s.push(Stmt::Ret(Operand::Ssa(1)));
@@ -1994,34 +2142,147 @@ fn refuses_unbound_static_parameters() -> u8
 
 #[test]
 #[partial]
-fn refuses_handlers() -> u8
+fn runs_handlers() -> u8
     requires io { [] ≡ io.old }
     always io { ⊤ }
 {
-    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
-        total_if { ⊤ }
-    {
-        // A `try`'s statements (#2091): neither evaluator runs handlers yet (#1637), so each is refused.
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // A `try`'s statements (#2091, #1637). An `UndefVarError` thrown inside the handler's `try` is caught:
+        // control goes to the catch block, and nothing is left uncaught in the trace.
         let mut s = Vec::new();
-        s.push(Stmt::Enter(2));
+        s.push(Stmt::Newvar(1));
+        s.push(Stmt::Enter(5));
+        s.push(Stmt::Ret(Operand::Slot(1)));
         s.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
-        let (run, _) = run_ir(1000, &code(s, &[]));
-        expect_that_pure!(log, run, eq(Run::threw(Exception::Refused(1560))));
-        let mut e = Vec::new();
-        e.push(Stmt::TheException);
-        e.push(Stmt::Ret(Operand::Ssa(1)));
-        let (run2, _) = run_ir(1000, &code(e, &[]));
-        expect_that_pure!(log, run2, eq(Run::threw(Exception::Refused(1560))));
+        s.push(Stmt::PopException(Operand::Ssa(2)));
+        s.push(Stmt::Ret(int(7)));
+        let (run, p) = run_ir(1000, &code(s, &[b"y"]));
+        expect_that_pure!(log, run, eq(Run::returned(Value::Int(7))));
+        expect_that_pure!(log, p.trace, is_empty());
+        // After its `leave`, the handler catches nothing.
         let mut l = Vec::new();
-        l.push(Stmt::Leave(Vec::new()));
+        l.push(Stmt::Newvar(1));
+        l.push(Stmt::Enter(6));
+        l.push(Stmt::Leave(vec![Operand::Ssa(2)]));
+        l.push(Stmt::Ret(Operand::Slot(1)));
         l.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
-        let (run3, _) = run_ir(1000, &code(l, &[]));
-        expect_that_pure!(log, run3, eq(Run::threw(Exception::Refused(1560))));
-        let mut p = Vec::new();
-        p.push(Stmt::PopException(Operand::Ssa(1)));
-        p.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
-        let (run4, _) = run_ir(1000, &code(p, &[]));
-        expect_that_pure!(log, run4, eq(Run::threw(Exception::Refused(1560))));
+        l.push(Stmt::Ret(int(7)));
+        let (run2, _) = run_ir(1000, &code(l, &[b"y"]));
+        expect_that_pure!(log, run2, eq(Run::threw(Exception::UndefVarError(b"y".to_vec(), VarScope::Local))));
+        // A refusal is never caught.
+        let mut u = Vec::new();
+        u.push(Stmt::Enter(3));
+        u.push(Stmt::Unreachable);
+        u.push(Stmt::Ret(int(7)));
+        let (run3, _) = run_ir(1000, &code(u, &[]));
+        expect_that_pure!(log, run3, eq(Run::threw(Exception::Unsupported)));
+        // An exception Verne makes itself, other than an `ErrorException` or `ArgumentError`, has no value a
+        // catch can see yet (R1563, #2953), and code that lowering never makes is refused.
+        let mut e = Vec::new();
+        e.push(Stmt::Newvar(1));
+        e.push(Stmt::Enter(4));
+        e.push(Stmt::Ret(Operand::Slot(1)));
+        e.push(Stmt::TheException);
+        e.push(Stmt::Ret(Operand::Ssa(4)));
+        let (run4, _) = run_ir(1000, &code(e, &[b"y"]));
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::Refused(1563))));
+        let mut q = Vec::new();
+        q.push(Stmt::PopException(Operand::Literal(Value::Nothing)));
+        q.push(Stmt::Ret(int(7)));
+        let (run5, _) = run_ir(1000, &code(q, &[]));
+        expect_that_pure!(log, run5, eq(Run::threw(Exception::Refused(1561))));
+        let mut t = Vec::new();
+        t.push(Stmt::TheException);
+        t.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run6, _) = run_ir(1000, &code(t, &[]));
+        expect_that_pure!(log, run6, eq(Run::threw(Exception::Refused(1561))));
+        // A callee's throw, `g(x::Int) = div(x, 0)`, is caught in its caller, on both evaluators.
+        let mut g = Vec::new();
+        g.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        g.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut gb = Vec::new();
+        gb.push(body(g, &[b"x"]));
+        let mut c = Vec::new();
+        defines(&mut c, b"g", 0);
+        c.push(Stmt::Enter(8));
+        c.push(call(main_fn(b"g"), vec![int(1)]));
+        c.push(Stmt::Ret(Operand::Ssa(6)));
+        c.push(Stmt::PopException(Operand::Ssa(5)));
+        c.push(Stmt::Ret(int(7)));
+        let ci = code(c, &[]);
+        let (run7, p7) = run_program(1000, &ci, gb.clone());
+        let (srun7, sp7) = s_run_program(1000, &ci, gb.clone());
+        expect_that_pure!(log, run7, eq(Run::returned(Value::Int(7))));
+        expect_that_pure!(log, srun7, eq(run7));
+        expect_that_pure!(log, sp7.trace, eq(p7.trace));
+        // The call-depth limit is never caught (#2240): `h(x::Int) = h(x)`, called in a `try`.
+        let mut h = Vec::new();
+        h.push(call(main_fn(b"h"), vec![Operand::Slot(2)]));
+        h.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut hb = Vec::new();
+        hb.push(body(h, &[b"x"]));
+        let mut d = Vec::new();
+        defines(&mut d, b"h", 0);
+        d.push(Stmt::Enter(8));
+        d.push(call(main_fn(b"h"), vec![int(1)]));
+        d.push(Stmt::Ret(Operand::Ssa(6)));
+        d.push(Stmt::PopException(Operand::Ssa(5)));
+        d.push(Stmt::Ret(int(7)));
+        let (srun8, _) = s_run_program(10000000, &code(d, &[]), hb);
+        expect_that_pure!(log, srun8, eq(Run::threw(Exception::StackOverflowError)));
+        Ok(())
+    }).finish()
+}
+
+/// `Base.rethrow()` (#2091), as lowering calls it at the end of a `finally`'s handler: the newest exception
+/// being handled, thrown again, which a handler further out catches, on both evaluators. With none being
+/// handled, or with arguments, it is refused (R1564), as code that lowering never makes.
+#[test]
+#[partial]
+fn rethrows() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut s = Vec::new();
+        s.push(Stmt::Newvar(1));
+        s.push(Stmt::Enter(5));
+        s.push(Stmt::Ret(Operand::Slot(1)));
+        s.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        s.push(call(base(b"rethrow"), Vec::new()));
+        s.push(Stmt::Ret(int(7)));
+        let (run, _) = run_ir(1000, &code(s, &[b"y"]));
+        expect_that_pure!(log, run, eq(Run::threw(Exception::UndefVarError(b"y".to_vec(), VarScope::Local))));
+        let mut n = Vec::new();
+        n.push(Stmt::Newvar(1));
+        n.push(Stmt::Enter(8));
+        n.push(Stmt::Enter(6));
+        n.push(Stmt::Ret(Operand::Slot(1)));
+        n.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        n.push(call(base(b"rethrow"), Vec::new()));
+        n.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        n.push(Stmt::PopException(Operand::Ssa(2)));
+        n.push(Stmt::Ret(int(7)));
+        let ci = code(n, &[b"y"]);
+        let (run2, p2) = run_program(1000, &ci, Vec::new());
+        let (srun2, sp2) = s_run_program(1000, &ci, Vec::new());
+        expect_that_pure!(log, run2, eq(Run::returned(Value::Int(7))));
+        expect_that_pure!(log, srun2, eq(run2));
+        expect_that_pure!(log, sp2.trace, eq(p2.trace));
+        let mut z = Vec::new();
+        z.push(call(base(b"rethrow"), Vec::new()));
+        z.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run3, _) = run_ir(1000, &code(z, &[]));
+        expect_that_pure!(log, run3, eq(Run::threw(Exception::Refused(1564))));
+        let mut a = Vec::new();
+        a.push(Stmt::Newvar(1));
+        a.push(Stmt::Enter(5));
+        a.push(Stmt::Ret(Operand::Slot(1)));
+        a.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        a.push(call(base(b"rethrow"), vec![int(1)]));
+        a.push(Stmt::Ret(int(7)));
+        let (run4, _) = run_ir(1000, &code(a, &[b"y"]));
+        expect_that_pure!(log, run4 == Run::threw(Exception::Refused(1564)), eq(false));
         Ok(())
     }).finish()
 }
@@ -2045,7 +2306,7 @@ fn decides_catching() -> u8
     {
         // What a program may catch goes by the exception's kind (#1637): never a refusal, a foreign call
         // Verne doesn't bind, running out of fuel or the call-depth limit (#2240).
-        expect_that_pure!(log, catchable(&Exception::Refused(1560)), eq(false));
+        expect_that_pure!(log, catchable(&Exception::Refused(1561)), eq(false));
         expect_that_pure!(log, catchable(&Exception::Unsupported), eq(false));
         expect_that_pure!(log, catchable(&Exception::ForeignUnbound(false, b"f".to_vec())), eq(false));
         expect_that_pure!(log, catchable(&Exception::Exhausted), eq(false));
@@ -2056,17 +2317,330 @@ fn decides_catching() -> u8
         let mut m = entry(&code(Vec::new(), &[]), start());
         expect_that_pure!(log, as_outcome(catch_in(Exception::DivideError, &mut m)), eq(Outcome::Thrown(Exception::DivideError)));
         // The innermost handler catches, and is closed; the world is its own; the exception is being handled.
-        m.frame.handlers.push(Handler { target: 3, world: 0 });
-        m.frame.handlers.push(Handler { target: 7, world: 1 });
+        let b = crate::process::cur_count(&m.process);
+        m.frame.handlers.push(Handler { target: 3, world: 0, rebinds: false, bindings: b });
+        m.frame.handlers.push(Handler { target: 7, world: 1, rebinds: false, bindings: b });
         expect_that_pure!(log, as_outcome(catch_in(Exception::StackOverflowError, &mut m)), eq(Outcome::Thrown(Exception::StackOverflowError)));
         expect_that_pure!(log, m.frame.handlers.len(), eq(2));
         expect_that_pure!(log, as_outcome(catch_in(Exception::DivideError, &mut m)), eq(Outcome::Ok(Value::Int(7))));
         expect_that_pure!(log, m.frame.handlers.len(), eq(1));
-        expect_that_pure!(log, m.world, eq(1));
+        expect_that_pure!(log, m.frame.at, eq(1));
         expect_that_pure!(log, m.frame.excs.len(), eq(1));
         expect_that_pure!(log, as_outcome(catch_in(Exception::Refused(1), &mut m)), eq(Outcome::Thrown(Exception::Refused(1))));
         expect_that_pure!(log, as_outcome(catch_in(Exception::DivideError, &mut m)), eq(Outcome::Ok(Value::Int(3))));
         expect_that_pure!(log, m.frame.excs.len(), eq(2));
+        // A catch whose `try` may have rebound a name, or after the current module gained a binding, is
+        // refused (#3140), the handler left open.
+        m.frame.handlers.push(Handler { target: 9, world: 0, rebinds: true, bindings: b });
+        expect_that_pure!(log, as_outcome(catch_in(Exception::DivideError, &mut m)), eq(Outcome::Thrown(Exception::Refused(1565))));
+        expect_that_pure!(log, m.frame.handlers.len(), eq(1));
+        m.frame.handlers.pop();
+        m.frame.handlers.push(Handler { target: 9, world: 0, rebinds: false, bindings: b + 1 });
+        expect_that_pure!(log, as_outcome(catch_in(Exception::DivideError, &mut m)), eq(Outcome::Thrown(Exception::Refused(1565))));
+        expect_that_pure!(log, m.frame.excs.len(), eq(2));
+        Ok(())
+    }).finish()
+}
+
+/// The entries of a backtrace, flat: each one's code, then its statement.
+fn flat(es: &[TraceEntry]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for e in es {
+        out.push(e.code);
+        out.push(e.stmt);
+    }
+    out
+}
+
+/// A caller waiting at statement `pc` of code `code` (it goes on there), with an empty frame.
+fn waiting_at(code: usize, pc: usize) -> Suspended {
+    Suspended { code, pc, fuel: 9, frame: Frame { slots: Vec::new(), values: Vec::new(), statics: Vec::new(), handlers: Vec::new(), excs: Vec::new(), at: 0 }, dest: Dest::ToSsa(1) }
+}
+
+/// A state's backtrace (#2899) is each caller's call, the statement before the one it goes on at, outermost
+/// first, then the running activation's statement.
+#[partial]
+fn backtrace_lists_the_waiting_calls() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let ci = code(vec![Stmt::Ret(int(1))], &[]);
+        let mut st = start_state(10, entry(&ci, start()));
+        expect_that_pure!(log, flat(&backtrace(&st)), elements_are![eq(0usize), eq(1usize)]);
+        st.callers.push(waiting_at(0, 4));
+        st.callers.push(waiting_at(3, 2));
+        st.code = 2;
+        st.pc = 5;
+        let mut want: Vec<usize> = Vec::new();
+        for n in &[0usize, 3, 3, 1, 2, 5] {
+            want.push(*n);
+        }
+        expect_that_pure!(log, flat(&backtrace(&st)), eq(want));
+        Ok(())
+    }).finish()
+}
+
+/// The entries a run's driver leaves at its stop (#2899), flat, from code `ci` with `bodies`: by `s_run`
+/// with room for `lim` callers, then by `s_listen` (the program makes no event, so it runs to its stop);
+/// with how each run ended.
+fn traced(ci: &xir::XCode, bodies: &[xir::XCode], lim: usize) -> (Run, Vec<usize>, Option<Run>, Vec<usize>) {
+    let prog = Some(bodies.to_vec());
+    let mut st = start_state(1000, entry(ci, start()));
+    let r = s_run(lim, ci, &prog, &mut st);
+    let mut st2 = start_state(1000, entry(ci, start()));
+    let r2 = s_listen(100000, lim, ci, &prog, &mut st2);
+    (r, flat(&backtrace(&st)), r2, flat(&backtrace(&st2)))
+}
+
+/// The drivers leave the uncaught exception's waiting calls in the state they stop in (#2899): `g(x) =
+/// f(x)`, `f(x) = div(x, 0)`, `g(1)` stops in `f` under `g`'s call under the run's; `h(x) = h(x)` stops at
+/// the call that found no room, each caller's call below it.
+#[test]
+#[partial]
+fn the_drivers_leave_the_trace_at_the_stop() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t, r2, t2) = traced(&ci, &bodies, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(1usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::DivideError))));
+        expect_that_pure!(log, t2, eq(t));
+        // Room for 3 callers: the 4th call finds none.
+        let mut h = Vec::new();
+        h.push(call(main_fn(b"h"), vec![Operand::Slot(2)]));
+        h.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut hb = Vec::new();
+        hb.push(body(h, &[b"x"]));
+        let mut s2 = Vec::new();
+        defines(&mut s2, b"h", 0);
+        s2.push(call(main_fn(b"h"), vec![int(1)]));
+        s2.push(Stmt::Ret(Operand::Ssa(5)));
+        let ci2 = code(s2, &[]);
+        let (r, t, r2, t2) = traced(&ci2, &hb, 3);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::StackOverflowError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(5usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::StackOverflowError))));
+        expect_that_pure!(log, t2, eq(t));
+        Ok(())
+    }).finish()
+}
+
+/// Over the try line (#1637, #2899): a throw a caller's handler takes leaves no trace, and the run's trace
+/// is the throw that ends it, where it was thrown, not where the unwinding stopped. `g(x)` catches `f(x)`'s
+/// `DivideError`, then throws its own: the trace ends at `g`'s statement 3. A refusal passes `g`'s handler
+/// (no program catches one): the trace ends inside `f`, under `g`'s call.
+#[test]
+#[partial]
+fn the_trace_is_the_throw_no_handler_takes() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(Stmt::Enter(3));
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        g.push(Stmt::Ret(Operand::Ssa(3)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t, r2, t2) = traced(&ci, &bodies, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(3usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::DivideError))));
+        expect_that_pure!(log, t2, eq(t));
+        // `f` refuses: `g`'s handler can't take it, and the trace is still `f`'s.
+        let mut f2 = Vec::new();
+        f2.push(Stmt::Unreachable);
+        let mut g2 = Vec::new();
+        g2.push(Stmt::Enter(3));
+        g2.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g2.push(Stmt::Ret(int(7)));
+        let mut bodies2 = Vec::new();
+        bodies2.push(body(f2, &[b"x"]));
+        bodies2.push(body(g2, &[b"x"]));
+        let (r, t, r2, t2) = traced(&ci, &bodies2, room());
+        expect_that_pure!(log, r, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, t, elements_are![eq(0usize), eq(9usize), eq(2usize), eq(2usize), eq(1usize), eq(1usize)]);
+        expect_that_pure!(log, r2, some(eq(Run::threw(Exception::Unsupported))));
+        expect_that_pure!(log, t2, eq(t));
+        Ok(())
+    }).finish()
+}
+
+/// The recursion's trace of code `ci` with `bodies`, `depth` calls deep at most (#2899), flat, innermost
+/// first; with how the run ended.
+fn rtraced(ci: &xir::XCode, bodies: &[xir::XCode], depth: u32) -> (Run, Vec<usize>) {
+    let prog = Some(bodies.to_vec());
+    let mut m = entry(ci, start());
+    let mut heard: Vec<Event> = Vec::new();
+    let mut env = Refusing {};
+    let mut tr: Vec<TraceEntry> = Vec::new();
+    let r = run_traced_to(ci, 0, 1000, 1, &mut m, depth, &prog, &mut heard, &mut env, &mut tr);
+    (r, flat(&tr))
+}
+
+/// The recursion keeps the trace a throw passes, innermost first (#2899): the machine's backtrace, reversed.
+/// `g(x) = f(x)`, `f(x) = div(x, 0)`, `g(1)`; `h(x) = h(x)` 3 calls deep at most, which stops at the call
+/// that found no room. A run that returns keeps none.
+#[test]
+#[partial]
+fn the_recursion_keeps_the_trace_a_throw_passes() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut f = Vec::new();
+        f.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g = Vec::new();
+        g.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut bodies = Vec::new();
+        bodies.push(body(f, &[b"x"]));
+        bodies.push(body(g, &[b"x"]));
+        let mut s = Vec::new();
+        defines(&mut s, b"f", 0);
+        defines(&mut s, b"g", 1);
+        s.push(call(main_fn(b"g"), vec![int(1)]));
+        s.push(Stmt::Ret(Operand::Ssa(9)));
+        let ci = code(s, &[]);
+        let (r, t) = rtraced(&ci, &bodies, 100);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(1usize), eq(1usize), eq(2usize), eq(1usize), eq(0usize), eq(9usize)]);
+        let mut h = Vec::new();
+        h.push(call(main_fn(b"h"), vec![Operand::Slot(2)]));
+        h.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut hb = Vec::new();
+        hb.push(body(h, &[b"x"]));
+        let mut s2 = Vec::new();
+        defines(&mut s2, b"h", 0);
+        s2.push(call(main_fn(b"h"), vec![int(1)]));
+        s2.push(Stmt::Ret(Operand::Ssa(5)));
+        let ci2 = code(s2, &[]);
+        let (r, t) = rtraced(&ci2, &hb, 3);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::StackOverflowError)));
+        expect_that_pure!(log, t, elements_are![eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(1usize), eq(0usize), eq(5usize)]);
+        let mut s3 = Vec::new();
+        defines(&mut s3, b"f", 0);
+        s3.push(call(main_fn(b"f"), vec![int(1)]));
+        s3.push(Stmt::Ret(Operand::Ssa(5)));
+        let mut ok = Vec::new();
+        ok.push(plus_one());
+        let (r, t) = rtraced(&code(s3, &[]), &ok, 100);
+        expect_that_pure!(log, r, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, t, is_empty());
+        // Over the try line: `g(x)` catches `f(x)`'s throw, whose entries go, then throws its own; a refusal
+        // passes `g`'s handler. The machine's traces (`the_trace_is_the_throw_no_handler_takes`), reversed.
+        let mut f4 = Vec::new();
+        f4.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        f4.push(Stmt::Ret(Operand::Ssa(1)));
+        let mut g4 = Vec::new();
+        g4.push(Stmt::Enter(3));
+        g4.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g4.push(call(base(b"div"), vec![Operand::Slot(2), int(0)]));
+        g4.push(Stmt::Ret(Operand::Ssa(3)));
+        let mut b4 = Vec::new();
+        b4.push(body(f4, &[b"x"]));
+        b4.push(body(g4, &[b"x"]));
+        let (r, t) = rtraced(&ci, &b4, 100);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::DivideError)));
+        expect_that_pure!(log, t, elements_are![eq(2usize), eq(3usize), eq(0usize), eq(9usize)]);
+        let mut f5 = Vec::new();
+        f5.push(Stmt::Unreachable);
+        let mut g5 = Vec::new();
+        g5.push(Stmt::Enter(3));
+        g5.push(call(main_fn(b"f"), vec![Operand::Slot(2)]));
+        g5.push(Stmt::Ret(int(7)));
+        let mut b5 = Vec::new();
+        b5.push(body(f5, &[b"x"]));
+        b5.push(body(g5, &[b"x"]));
+        let (r, t) = rtraced(&ci, &b5, 100);
+        expect_that_pure!(log, r, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, t, elements_are![eq(1usize), eq(1usize), eq(2usize), eq(2usize), eq(0usize), eq(9usize)]);
+        Ok(())
+    }).finish()
+}
+
+/// `Val(x)`'s instance's declaration, or `u32::MAX` for anything else.
+fn val_decl(o: &Outcome) -> u32 {
+    match o {
+        Outcome::Ok(Value::Instance(d, _, f)) => match f.as_ref() {
+            Value::Tuple(xs) => if xs.len() == 0 { *d } else { 4294967295 },
+            _ => 4294967295,
+        },
+        _ => 4294967295,
+    }
+}
+
+/// `Val(x)`'s instance's type as it shows, or empty for anything else.
+fn val_shown(o: &Outcome) -> Vec<u8> {
+    match o {
+        Outcome::Ok(Value::Instance(_, n, f)) => match f.as_ref() {
+            Value::Tuple(xs) => if xs.len() == 0 { n.as_ref().clone() } else { Vec::new() },
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// `Val(x)` (#2607), rc1's `Val(x) = Val{x}()`: an instance with no fields of `Val{x}`, shown as rc1 shows
+/// the type, for an `Int`, a `Symbol`, a `Bool` and a `Char`; the same declaration for the same `x` (so
+/// `Val(1) === Val(1)`), another for another; another number of arguments refused.
+#[test]
+#[partial]
+fn val_is_a_singleton_of_its_parameter() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut ds = crate::process::start_defs();
+        let three = crate::eval_ir::val_call(&[Value::Int(3)], &mut ds);
+        let again = crate::eval_ir::val_call(&[Value::Int(3)], &mut ds);
+        let four = crate::eval_ir::val_call(&[Value::Int(4)], &mut ds);
+        expect_that_pure!(log, val_shown(&three), eq(b"Val{3}".to_vec()));
+        expect_that_pure!(log, val_decl(&three) == 4294967295, eq(false));
+        expect_that_pure!(log, val_decl(&again), eq(val_decl(&three)));
+        expect_that_pure!(log, val_shown(&four), eq(b"Val{4}".to_vec()));
+        expect_that_pure!(log, val_decl(&four) == val_decl(&three), eq(false));
+        let sym = crate::eval_ir::val_call(&[Value::Symbol(Box::new(b"a".to_vec()))], &mut ds);
+        expect_that_pure!(log, val_shown(&sym), eq(b"Val{:a}".to_vec()));
+        let yes = crate::eval_ir::val_call(&[Value::Bool(true)], &mut ds);
+        expect_that_pure!(log, val_shown(&yes), eq(b"Val{true}".to_vec()));
+        let ch = crate::eval_ir::val_call(&[Value::Char(0x64000000)], &mut ds);
+        expect_that_pure!(log, val_shown(&ch), eq(b"Val{'d'}".to_vec()));
+        let two = crate::eval_ir::val_call(&[Value::Int(1), Value::Int(2)], &mut ds);
+        expect_that_pure!(log, two, eq(Outcome::Thrown(Exception::Refused(1549))));
+        let none: Vec<Value> = Vec::new();
+        expect_that_pure!(log, crate::eval_ir::val_call(&none, &mut ds), eq(Outcome::Thrown(Exception::Refused(1549))));
         Ok(())
     }).finish()
 }

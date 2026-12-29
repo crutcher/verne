@@ -17,7 +17,7 @@ const NO_PROBES = "no limit probes (tools/shell/probe.sh's memory caps)";
 const UTILITIES = ["bash", "sh", "cat", "grep", "sed", "awk", "tr", "head", "tail", "readlink", "basename", "dirname", "flock"];
 const PIN = (/^\| Commit \| `([0-9a-f]{40})`/m.exec(readFileSync(join(ROOT, "docs/TOOLCHAIN.md"), "utf8")) as RegExpExecArray)[1] as string;
 
-// Each answers `-e 'print(VERSION)'` with its version, as julia_probe_test.py's do.
+// Each answers `-e 'print(VERSION)'` with its version, as julia_probe.test.ts's do.
 const ANSWER = '[ "$*" = "--startup-file=no -e print(VERSION)" ] && { printf %s "$version"; exit 0; }\nexit 1\n';
 const JULIA = `#!/bin/sh\nversion=VERSION\ncase "$1" in +*) exit 1 ;; esac\n${ANSWER}`;
 const LAUNCHER = `#!/bin/sh\nversion=1.12.6\n[ "$1" = "+${WANT}" ] && { version=${WANT}; shift; }\n${ANSWER}`;
@@ -101,6 +101,9 @@ test("everything present", () => {
   // The row files' merge driver is the real clone's git config, set or not (#1742).
   expect(["ok", "absent"]).toContain(all["row merge"] as string);
   delete all["row merge"];
+  // So is the generated files' driver, which the same `--install` sets (#3390).
+  expect(["ok", "absent"]).toContain(all["generated merge"] as string);
+  delete all["generated merge"];
   expect(Object.fromEntries(Object.entries(all).filter(([, s]) => s !== "ok"))).toEqual({ "bazel slots": "absent" });
 });
 

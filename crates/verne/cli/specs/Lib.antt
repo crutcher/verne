@@ -9,6 +9,7 @@ pub mod Allows
 pub mod Report
 -- The pseudo-main: a run's effects at the OS boundary (#313).
 pub mod Paths
+pub mod Places
 pub mod Session
 use Rattle.cli.specs.Report as rp
 use Rattle.semantics.specs as lim
@@ -21,7 +22,7 @@ from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.base.specs use Outcome, ok, thrown, Exception, type_error_in, field_error, undef_var_error, VarScope, main_scope, local_scope, declared_scope, module_scope, implicit_scope, divide_error, stack_overflow, exhausted, unsupported, type_name, error_exception,
     fn_bare, fn_home, type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str, str_of, text_of, substr, string_index_error,
-    inexact_to, invalid_char_error, code_point_error, construct_error, method_instance, argument_error, foreign_unbound, refused, overflow_error, thrown_value, system_error
+    inexact_to, invalid_char_error, code_point_error, construct_error, method_instance, argument_error, foreign_unbound, refused, overflow_error, thrown_value, system_error, undef_ref_error, io_error
 use Rattle.base.specs.Print as pr
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
@@ -39,12 +40,13 @@ use Rattle.ast.specs as a
 use Rattle.lower.specs.Run as rn
 use Rattle.lower.specs.RunWith as rnw
 from Rattle.platform.specs use answer as reference
-from Rattle.base.specs use nothing
+from Rattle.base.specs use nothing, ty_g, var_k
 use Rattle.lower.specs.BaseSource as bs
 use Rattle.lower.specs.Scopes as sc
 use Rattle.eval.specs.Builtins as Builtins
 use Rattle.eval.specs.Text as tx
 use Rattle.eval.specs.Candidates as cd
+use Rattle.eval.specs.PreludeMethods as pm
 use Rattle.eval.specs.Ops as ops
 from Rattle.eval.specs.Process use Process, Event, write, stdout, log, Log, soft_scope
 use Rattle.eval.specs.Process as Process
@@ -64,8 +66,20 @@ pub data Ending : Type 0 where
 abbrev pub stdout_of : List Event → List ℕ
 stdout_of es = Process.stdout_of es
 
+-- A thrown exception as the command line reports it (#3298): a `MethodError` of a function of Base's that the
+-- prelude holds only some of the reference's methods of (`PreludeMethods.is_partial`, `Base.tail`) is refused
+-- (R101), since its closest candidates, the methods Verne holds, could leave out one the reference lists.
+abbrev pub reported_exception : Exception → Outcome
+reported_exception (method_candidates n vs cs t) = cond (pm.is_partial n) (thrown (refused 101)) (thrown (method_candidates n vs cs t))
+reported_exception e = thrown e
+
+-- A run's outcome as the command line reports it: a thrown exception as `reported_exception` has it.
+abbrev pub reported : Outcome → Outcome
+reported (thrown e) = reported_exception e
+reported o = o
+
 abbrev pub ending_of : rn.Ended → Ending
-ending_of (rn.ran o) = ran o
+ending_of (rn.ran o) = ran (reported o)
 ending_of (rn.lowering_error x) = lowering_error x
 ending_of rn.ran_out = ran_out
 
@@ -417,8 +431,9 @@ field_names [] = []
 field_names (f ∷ []) = 96 ∷ f ++ (96 ∷ [])
 field_names (f ∷ fs) = 96 ∷ f ++ (96 ∷ bytes ", " ++ field_names fs)
 
--- What a `TypeError` got: a type, as `Type{T}` (#836); any other value by its type.
+-- What a `TypeError` got: a type, as `Type{T}` (#836); any other value by its type, a variable `TypeVar` (#1236).
 abbrev pub got : Value → List ℕ
+got (typ (ty_g g var_k b) n) = bytes "a value of type TypeVar"
 got (typ h n) = bytes "Type{" ++ n ++ bytes "}"
 got other = bytes "a value of type " ++ type_of other
 
@@ -572,6 +587,9 @@ render_uncaught (overflow_error m) = bytes "OverflowError: " ++ m
 render_uncaught (system_error m e) = bytes "SystemError: " ++ m ++ bytes ": " ++ strerror e
 -- A value a program threw (#2732): rc1's `showerror` of a value that is no exception is its `show`.
 render_uncaught (thrown_value v) = Builtins.show_elem v
+render_uncaught undef_ref_error = bytes "UndefRefError: access to undefined reference"
+-- Base's `IOError` (#2416): rc2's `showerror` begins with its message; `io_hint` is the rest.
+render_uncaught (io_error m c) = bytes "IOError: " ++ m
 
 
 -- A foreign call's or global's syntax error's text (#2083), rc1's `expand_ccall`'s and `cglobal`'s, by its code.
@@ -612,10 +630,12 @@ foreign_text k = cond (ltb k 9) (ccall_text k) (macro_text k)
 abbrev pub clash_text : ℕ → List ℕ
 clash_text k = cond (eqb k 0) (bytes "argument") (cond (eqb k 1) (bytes "static parameter") (bytes "local variable"))
 
--- A syntax error's text by `sc.syntax_code`'s code (#2044): a named tuple's.
+-- A syntax error's text by `sc.syntax_code`'s code: a named tuple's (#2044), or a name of only underscores
+-- read (3, #2266).
 abbrev pub syntax_text : ℕ → List ℕ
 syntax_text k = cond (eqb k 0) (bytes "repeated named tuple field name")
-  (cond (eqb k 1) (bytes "invalid named tuple element") (bytes "invalid named tuple field name"))
+  (cond (eqb k 1) (bytes "invalid named tuple element") (cond (eqb k 2) (bytes "invalid named tuple field name")
+    (bytes "all-underscore identifiers are write-only and their values cannot be used in expressions")))
 
 abbrev pub lowering_text : sc.Error → List ℕ
 lowering_text (sc.conflict true n) = bytes "global variable name `" ++ n ++ bytes "` conflicts with an existing local variable from the same scope"
@@ -657,21 +677,21 @@ report other = []
 
 -- What Julia writes after an uncaught exception's first line, before the stack trace (#642): its
 -- suggestion, or that the function exists. The closest candidates and an ambiguity's come later.
--- Candidates (#642): each one's signature, then where it is defined, the file named `path`, after
--- `at`: `    @ Main ` for an ambiguity's, as Julia's `show_method` writes them, and `   @ Main ` for the
--- closest candidates.
-abbrev pub candidate_lines : List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
-candidate_lines at path src [] = []
-candidate_lines at path src (c ∷ cs) =
-  bytes "  " ++ c.0 ++ (10 ∷ []) ++ at ++ path ++ (58 ∷ []) ++ pr.decimal (Lines.line_at src c.1) ++ (10 ∷ [])
-    ++ candidate_lines at path src cs
+-- Candidates (#642): each one's signature, then where it is defined (`Places.method_place`: the function's
+-- module `m` and the file named `path`, or a file of Base's source, #2911), after `at`: `    @ ` for an
+-- ambiguity's, as Julia's `show_method` writes them, and `   @ ` for the closest candidates.
+abbrev pub candidate_lines : List ℕ → List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
+candidate_lines at m path src [] = []
+candidate_lines at m path src (c ∷ cs) =
+  bytes "  " ++ c.0 ++ (10 ∷ []) ++ at ++ Places.method_place m path src c.1 ++ (10 ∷ [])
+    ++ candidate_lines at m path src cs
 
 -- A call with no method's closest candidates (#642), when it has any: the first 3, then `  ...` if more
 -- remain, and a blank line. Each is defined in module `m` (#2353): `Main`, or a user module's, `Main.M`.
 abbrev pub closest_block : List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ
 closest_block m path src [] = []
 closest_block m path src (c ∷ cs) =
-  (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ " ++ m ++ (32 ∷ [])) path src (take 3 (c ∷ cs))
+  (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ ") m path src (take 3 (c ∷ cs))
     ++ cond (ltb 3 (length (c ∷ cs))) (bytes "  ..." ++ (10 ∷ [])) [] ++ (10 ∷ [])
 
 -- Julia's hint after a `MethodError` of `+` whose arguments are all strings (`string_concatenation_hint_handler`,
@@ -737,6 +757,19 @@ instance_body path src t cs f h =
   cond (eqb (length cs) 0 && eqb (length f) 0) (not_callable_line t) [] ++ index_hint h
     ++ cond (eqb (length f) 0) (object_line t) (function_line f) ++ number_hint h ++ closest_block (bytes "Main") path src cs
 
+-- Whether the text holds a `~` (#2416): rc2's `'~' in e.msg`, the same test on a String's bytes, since no
+-- byte of a longer character is ASCII.
+abbrev pub has_tilde : List ℕ → Bool
+has_tilde [] = false
+has_tilde (b ∷ rest) = eqb b 126 || has_tilde rest
+
+-- What follows an `IOError`'s first line (#2416): rc2's `showerror` (`base/libuv.jl:92-98`) adds a line for a
+-- path not found (`UV_ENOENT`, -2, the word 4294967294) whose message holds a `~`.
+abbrev pub io_hint : List ℕ → ℕ → List ℕ
+io_hint m c = cond (eqb c 4294967294 && has_tilde m)
+  (bytes "Many shells expand '~' to the home directory in unquoted strings. To replicate this behavior, call `expanduser` to expand the '~' character to the user’s home directory." ++ (10 ∷ []))
+  []
+
 -- What follows an `UndefVarError` for a name read through `using`s (#2354): nothing (0), the ambiguity hint
 -- (1), and Base's hint after it (2).
 abbrev pub implicit_hint : ℕ → List ℕ
@@ -746,7 +779,7 @@ implicit_hint h = cond (eqb h 0) []
 
 abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
 uncaught_body path src (method_ambiguity n vs cs t) =
-  (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ " ++ fn_home n ++ (32 ∷ [])) path src cs ++ t ++ (10 ∷ [])
+  (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ ") (fn_home n) path src cs ++ t ++ (10 ∷ [])
 uncaught_body path src (domain_error v m) = m ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n main_scope) = bytes "Suggestion: check for spelling errors or missing imports." ++ (10 ∷ [])
 uncaught_body path src (undef_var_error n declared_scope) =
@@ -766,6 +799,7 @@ uncaught_body path src (method_candidates n vs cs k) =
 uncaught_body path src (construct_error n vs) = construct_body n vs
 -- An object's (#1661, #1801): `instance_body`.
 uncaught_body path src (method_instance t vs cs f h) = instance_body path src t cs f h
+uncaught_body path src (io_error m c) = io_hint m c
 uncaught_body path src other = []
 
 abbrev pub report_body : List ℕ → List ℕ → Ending → List ℕ

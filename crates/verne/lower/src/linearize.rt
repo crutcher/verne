@@ -53,12 +53,15 @@ pub struct Build {
     pub extra: usize,
     pub base: usize,
     pub defs: Vec<Def>,
+    /// The `finally` blocks being lowered (#2091), the innermost first: the tag's slot, a `return`'s value's
+    /// slot, and the exits through it so far, the last first (`none` a `return`, `some q` a jump).
+    pub fins: Vec<(usize, usize, Vec<Option<bool>>)>,
 }
 
 impl Model for Build {
     ghost Value = { lw.Build };
     ghost Build = {
-        λ items temps labels extra base defs. record { items = items; temps = temps; labels = labels; extra = extra; base = base; defs = defs }
+        λ items temps labels extra base defs fins. record { items = items; temps = temps; labels = labels; extra = extra; base = base; defs = defs; fins = fins }
     };
 }
 
@@ -84,14 +87,17 @@ pub struct Ctx {
     pub tries: Vec<(bool, LOperand)>,
     /// How many of `tries` the innermost loop is in.
     pub mark: usize,
+    /// The `finally` blocks whose `try` the code is in (#2091), the innermost first: the label of the block's
+    /// normal copy, and how many of `tries` are outside its handler.
+    pub finals: Vec<(usize, usize)>,
 }
 
 impl Model for Ctx {
     ghost Value = { lw.Ctx };
     ghost Ctx = {
-        λ slots loops elem target pos count ssa toplevel statics tries mark.
+        λ slots loops elem target pos count ssa toplevel statics tries mark finals.
             record { slots = slots; loops = loops; elem = elem; target = target; pos = pos; count = count; ssa = ssa; toplevel = toplevel;
-                     statics = statics; tries = tries; mark = mark }
+                     statics = statics; tries = tries; mark = mark; finals = finals }
     };
 }
 
@@ -664,12 +670,19 @@ fn top_call(n: u64, c: &Ctx, f: Vec<u8>, rev: Vec<Res>, b: &mut Build) -> LOpera
     emit(LStmt::Call(xs), b)
 }
 
-/// Whether a call of a global of Core runs as a builtin's (`lw.core_callable`, #1235).
+/// Whether a call of a global of Core is lowered as a call by its name (`lw.core_callable`, #1235): `TypeVar`
+/// and `UnionAll` too (#3012), which `eval_ir` runs by their callee.
 pub(crate) fn core_callable(f: &[u8]) -> bool
     ensures { result ≡ lw.core_callable f.now }
 {
-    !(lexer::scan::same(f, b"kwcall") | lexer::scan::same(f, b"apply_type") | lexer::scan::same(f, b"TypeVar")
-        | lexer::scan::same(f, b"UnionAll"))
+    !(lexer::scan::same(f, b"kwcall") | lexer::scan::same(f, b"apply_type"))
+}
+
+/// Whether a global of Core is `TypeVar` or `UnionAll` (`lw.where_name`, #3012).
+pub(crate) fn where_name(f: &[u8]) -> bool
+    ensures { result ≡ lw.where_name f.now }
+{
+    lexer::scan::same(f, b"TypeVar") | lexer::scan::same(f, b"UnionAll")
 }
 
 /// The name a call of Core's global `f` runs by (`lw.core_callee`, #1648): at top level, an intrinsic's
@@ -729,7 +742,7 @@ fn new_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     let Res::Lit(Lit::Int(neg, l)) = first else { return unsupported(b) };
     let want = l.value.to_u64();
     let ok = match want {
-        Some(k) => !neg & ((rest.len() as u64) == k.saturating_add(1)) & (k < u64::MAX),
+        Some(k) => !neg & (k < u64::MAX) & ((rest.len() as u64) <= k.saturating_add(1)),
         None => false,
     };
     if !ok {
@@ -801,6 +814,20 @@ fn tuple_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     }
     let mut xs: Vec<LOperand> = Vec::new();
     xs.push(LOperand::Global(Module::Core, b"tuple".to_vec()));
+    values(n, c, rev, b, &mut xs);
+    emit(LStmt::Call(xs), b)
+}
+
+/// `[a, b, ...]` and `[]` as `Base.vect` of the values (`lw.vect_node`, #2060).
+fn vect_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.vect_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.vect_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    if has_assign(&rev) {
+        return unsupported(b);
+    }
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(LOperand::Global(Module::Base, b"vect".to_vec()));
     values(n, c, rev, b, &mut xs);
     emit(LStmt::Call(xs), b)
 }
@@ -888,7 +915,7 @@ fn indices(n: u64, c: &Ctx, t: &LOperand, k: u64, m: u64, rev: Vec<Res>, b: &mut
 {
     let mut rest = rev;
     if let Some(i) = rest.pop() {
-        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark };
+        let at = Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: Some(dup(t)), pos: k, count: m, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark, finals: copy_fins(&c.finals) };
         let v = cmp(n, &at, i, b);
         out.push(v);
         indices(n, c, t, k.saturating_add(1), m, rest, b, out);
@@ -961,7 +988,7 @@ fn for_node(n: u64, c: &Ctx, later: bool, it: Res, body: Res, b: &mut Build) -> 
     } else {
         (ex, r)
     };
-    let inner = Ctx { slots: c.slots, loops: inside((cont, brk, res), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len() };
+    let inner = Ctx { slots: c.slots, loops: inside((cont, brk, res), &c.loops), elem: e, target: dup_target(&c.target), pos: c.pos, count: c.count, ssa: copy_ssa(&c.ssa), toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.tries.len(), finals: copy_fins(&c.finals) };
     let _ = cmp(n, &inner, body, b);
     place(cont, b);
     let mut next: Vec<LOperand> = Vec::new();
@@ -1370,7 +1397,7 @@ fn with_ssa(c: &Ctx, x: Vec<u8>, o: LOperand) -> Ctx
     for p in &c.ssa {
         ssa.push((copy(&p.0), dup(&p.1)));
     }
-    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark }
+    Ctx { slots: c.slots, loops: copy_loops(&c.loops), elem: dup(&c.elem), target: dup_target(&c.target), pos: c.pos, count: c.count, ssa, toplevel: c.toplevel, statics: crate::reval::copy_names(&c.statics), tries: copy_tries(&c.tries), mark: c.mark, finals: copy_fins(&c.finals) }
 }
 
 /// A loop's labels before the enclosing ones.
@@ -1380,6 +1407,29 @@ fn inside(l: (usize, usize, usize), loops: &[(usize, usize, usize)]) -> Vec<(usi
     let mut out: Vec<(usize, usize, usize)> = Vec::new();
     out.push(l);
     for &x in loops {
+        out.push(x);
+    }
+    out
+}
+
+/// The `finally` blocks around the code, a copy (`Ctx.finals`, #2091).
+fn copy_fins(fs: &[(usize, usize)]) -> Vec<(usize, usize)>
+    ensures { result ≡ fs.now }
+{
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &x in fs {
+        out.push(x);
+    }
+    out
+}
+
+/// The `finally` blocks with `f` innermost.
+fn inside_fin(f: (usize, usize), fs: &[(usize, usize)]) -> Vec<(usize, usize)>
+    ensures { result ≡ f ∷ fs.now }
+{
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    out.push(f);
+    for &x in fs {
         out.push(x);
     }
     out
@@ -1413,12 +1463,70 @@ fn while_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         statics: crate::reval::copy_names(&c.statics),
         tries: copy_tries(&c.tries),
         mark: c.tries.len(),
+        finals: copy_fins(&c.finals),
     };
     set_to(r, LOperand::Literal(Value::Nothing), b);
     emit_(LStmt::GotoIfNot(vk, ex), b);
     let _ = cmp(n, &inner, body, b);
     emit_(LStmt::Goto(top), b);
     meet(r, ex, b)
+}
+
+/// The `try` blocks inside a `finally`'s handler, its own included, which `k` of `tries` are outside
+/// (`lw.fin_tries`, #2091).
+fn fin_tries(k: usize, c: &Ctx) -> &[(bool, LOperand)]
+    ensures { result.now ≡ lw.fin_tries k c.now }
+{
+    let n = c.tries.len() - k.min(c.tries.len());
+    &c.tries[..n]
+}
+
+/// Into the innermost `finally`, whose normal copy is at `f.0`, by the exit `x` (`lw.enter_finally`, as
+/// `linear_ir.jl:226`): a `return`'s value `v` into its slot, the exit's number into the tag, out of the
+/// `try` blocks inside the handler, and a jump to the copy.
+fn enter_finally(c: &Ctx, f: (usize, usize), x: Option<bool>, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.enter_finally c.now f x v b.old }
+{
+    if b.fins.len() == 0 {
+        emit_(LStmt::Unreachable, b);
+        return;
+    }
+    let (t, r, mut xs) = b.fins.remove(0);
+    xs.insert(0, x);
+    let tag = xs.len() as u64;
+    b.fins.insert(0, (t, r, xs));
+    match x {
+        None => set_to(r, v, b),
+        Some(_) => {}
+    }
+    set_to(t, LOperand::Literal(Value::Int(tag)), b);
+    exit_blocks(fin_tries(f.1, c), b);
+    emit_(LStmt::Goto(f.0), b);
+}
+
+/// The innermost `finally` a jump out of the innermost loop goes through (`lw.via_finally`).
+fn via_finally(c: &Ctx) -> Option<(usize, usize)>
+    ensures { result ≡ lw.via_finally c.now }
+{
+    if c.finals.len() == 0 {
+        return None;
+    }
+    let f = c.finals[0];
+    if c.mark <= f.1 { Some(f) } else { None }
+}
+
+/// Out of the loop `l`, to its top (`q`) or past it (`lw.jump_to`): out of the `try` blocks inside the loop
+/// and the jump, or through a `finally`, which takes the jump after its block.
+fn jump_to(q: bool, c: &Ctx, l: (usize, usize, usize), b: &mut Build)
+    ensures { b.new ≡ lw.jump_to q c.now l (lw.via_finally c.now) b.old }
+{
+    match via_finally(c) {
+        Some(f) => enter_finally(c, f, Some(q), LOperand::Literal(Value::Nothing), b),
+        None => {
+            exit_blocks(loop_tries(c), b);
+            emit_(LStmt::Goto(if q { l.0 } else { l.1 }), b);
+        }
+    }
 }
 
 /// `break` and `continue` (`lw.jump_node`): a `break`'s value (#962), then its write and jump.
@@ -1429,10 +1537,8 @@ pub fn jump_node(n: u64, is_continue: bool, c: &Ctx, rev: Vec<Res>, b: &mut Buil
     if c.loops.len() == 0 {
         return unsupported(b);
     }
-    let (t, _, _) = c.loops[0];
     if is_continue {
-        exit_blocks(loop_tries(c), b);
-        emit_(LStmt::Goto(t), b);
+        jump_to(true, c, c.loops[0], b);
     } else {
         let v = else_part(n, c, rev, b);
         break_to(c, c.loops[0], v, b);
@@ -1440,16 +1546,40 @@ pub fn jump_node(n: u64, is_continue: bool, c: &Ctx, rev: Vec<Res>, b: &mut Buil
     LOperand::Literal(Value::Nothing)
 }
 
-/// A `break`'s end (`lw.break_to`): its value in the loop's result slot, then out of the `try` blocks inside
-/// the loop and the jump to its exit.
+/// A `break`'s end (`lw.break_to`): its value in the loop's result slot, then out of the loop (`jump_to`).
 fn break_to(c: &Ctx, l: (usize, usize, usize), v: LOperand, b: &mut Build)
     ensures { b.new ≡ (lw.break_to c.now l (v, b.old)).1 }
 {
-    let (_, x, r) = l;
+    let (_, _, r) = l;
     hold_slot(c, r, b);
     set_to(r, v, b);
-    exit_blocks(loop_tries(c), b);
-    emit_(LStmt::Goto(x), b);
+    jump_to(false, c, l, b);
+}
+
+/// A jump taken again after a `finally`'s block (`lw.leave_loop`): out of the innermost loop, without a
+/// value.
+fn leave_loop(q: bool, c: &Ctx, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.leave_loop q c.now b.old).0 }
+    ensures { b.new ≡ (lw.leave_loop q c.now b.old).1 }
+{
+    if c.loops.len() == 0 {
+        return unsupported(b);
+    }
+    jump_to(q, c, c.loops[0], b);
+    LOperand::Literal(Value::Nothing)
+}
+
+/// A `return` of `v` (`lw.ret_via`, as `linear_ir.jl:257`): through the innermost `finally`, if any; else
+/// out of every `try` block, and the return.
+fn ret_via(c: &Ctx, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.ret_via c.now v b.old }
+{
+    if c.finals.len() == 0 {
+        exit_all(c, b);
+        emit_(LStmt::Ret(v), b);
+    } else {
+        enter_finally(c, c.finals[0], None, v, b);
+    }
 }
 
 /// `return` (`lw.return_node`).
@@ -1459,14 +1589,10 @@ fn return_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
 {
     let mut rest = rev;
     match rest.pop() {
-        None => {
-            exit_all(c, b);
-            emit_(LStmt::Ret(LOperand::Literal(Value::Nothing)), b)
-        }
+        None => ret_via(c, LOperand::Literal(Value::Nothing), b),
         Some(x) => {
             let v = cmp(n, c, x, b);
-            exit_all(c, b);
-            emit_(LStmt::Ret(v), b);
+            ret_via(c, v, b);
         }
     }
     LOperand::Literal(Value::Nothing)
@@ -1494,6 +1620,7 @@ fn in_try(c: &Ctx, k: bool, h: &LOperand) -> Ctx
         statics: crate::reval::copy_names(&c.statics),
         tries,
         mark: c.mark,
+        finals: copy_fins(&c.finals),
     }
 }
 
@@ -1543,6 +1670,146 @@ fn try_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     meet(s, le, b)
 }
 
+/// The context inside a `finally`'s `try` block, whose handler's `enter` is `h` and whose normal copy is at
+/// `l` (`lw.in_finally`, #2091).
+fn in_finally(c: &Ctx, h: &LOperand, l: usize) -> Ctx
+    ensures { result ≡ lw.in_finally c.now h.now l }
+{
+    let mut tries: Vec<(bool, LOperand)> = Vec::new();
+    tries.push((false, dup(h)));
+    for t in &c.tries {
+        tries.push((t.0, dup(&t.1)));
+    }
+    Ctx {
+        slots: c.slots,
+        loops: copy_loops(&c.loops),
+        elem: dup(&c.elem),
+        target: dup_target(&c.target),
+        pos: c.pos,
+        count: c.count,
+        ssa: copy_ssa(&c.ssa),
+        toplevel: c.toplevel,
+        statics: crate::reval::copy_names(&c.statics),
+        tries,
+        mark: c.mark,
+        finals: inside_fin((l, c.tries.len()), &c.finals),
+    }
+}
+
+/// An exit taken after a `finally`'s normal copy, outside its `try` (`lw.fin_exit`): a `return` of the
+/// value in slot `r`, or the jump.
+fn fin_exit(c: &Ctx, r: usize, x: Option<bool>, b: &mut Build)
+    ensures { b.new ≡ lw.fin_exit c.now r x b.old }
+{
+    match x {
+        None => {
+            let v = emit(LStmt::Atom(LOperand::Slot(r)), b);
+            ret_via(c, v, b);
+        }
+        Some(q) => {
+            let _ = leave_loop(q, c, b);
+        }
+    }
+}
+
+/// After a `finally`'s normal copy, each exit through it, the last first, where the tag in slot `t` is its
+/// number (`lw.fin_dispatch`, as `linear_ir.jl:652`).
+fn fin_dispatch(c: &Ctx, t: usize, r: usize, xs: Vec<Option<bool>>, b: &mut Build)
+    ensures { b.new ≡ lw.fin_dispatch c.now t r xs b.old }
+{
+    let mut rest = xs;
+    if rest.len() == 0 {
+        return;
+    }
+    let k = rest.len() as u64;
+    let x = rest.remove(0);
+    let ln = new_label(b);
+    let mut args: Vec<LOperand> = Vec::new();
+    args.push(LOperand::Slot(t));
+    args.push(LOperand::Literal(Value::Int(k)));
+    let q = call_of(LOperand::Global(Module::Core, b"===".to_vec()), args, b);
+    emit_(LStmt::GotoIfNot(q, ln), b);
+    fin_exit(c, r, x, b);
+    place(ln, b);
+    fin_dispatch(c, t, r, rest, b);
+}
+
+/// A `finally` being lowered, its tag in slot `t` and a `return`'s value in slot `r` (`lw.push_fin`).
+fn push_fin(t: usize, r: usize, b: &mut Build)
+    ensures { b.new ≡ lw.push_fin t r b.old }
+{
+    b.fins.insert(0, (t, r, Vec::new()));
+}
+
+/// The exits through the innermost `finally` being lowered, which it leaves (`lw.pop_fin`).
+fn pop_fin(b: &mut Build) -> Vec<Option<bool>>
+    ensures { result ≡ (lw.pop_fin b.old).0 }
+    ensures { b.new ≡ (lw.pop_fin b.old).1 }
+{
+    if b.fins.len() == 0 {
+        return Vec::new();
+    }
+    let (_, _, xs) = b.fins.remove(0);
+    xs
+}
+
+/// `try` with a `finally` (`lw.finally_node`, #2091), as `linear_ir.jl:563`: `enter`, the tag `-1`, the
+/// `try` part, its value into a slot, `leave`; on a throw a copy of the block and `Base.rethrow()`; the
+/// normal copy, then the exit the tag names.
+fn finally_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.finally_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.finally_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(inner) = rest.pop() else { return unsupported(b) };
+    let Some(blk) = rest.pop() else { return unsupported(b) };
+    if rest.len() != 0 {
+        return unsupported(b);
+    }
+    finally_parts(n, c, inner, blk, b)
+}
+
+/// `try` with a `finally`, its `try` part `inner` and its block `blk` (`lw.finally_of`).
+fn finally_parts(n: u64, c: &Ctx, inner: Res, blk: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.finally_of (lw.cmp n) c.now inner blk b.old).0 }
+    ensures { b.new ≡ (lw.finally_of (lw.cmp n) c.now inner blk b.old).1 }
+{
+    let lc = new_label(b);
+    let le = new_label(b);
+    let s = merge_slot(c, b);
+    let h = emit(LStmt::Enter(lc), b);
+    let t = merge_slot(c, b);
+    let r = merge_slot(c, b);
+    set_to(t, LOperand::Literal(Value::Int(18446744073709551615)), b);
+    push_fin(t, r, b);
+    let inside_try = in_finally(c, &h, le);
+    let vb = cmp(n, &inside_try, inner, b);
+    finally_tail(n, c, s, h, t, r, lc, le, blk, vb, b);
+    emit(LStmt::Atom(LOperand::Slot(s)), b)
+}
+
+/// After a `finally`'s `try` part, whose value is `v` (`lw.finally_tail`): the value into `s`, `leave h`; the
+/// catch copy and `Base.rethrow()`; the normal copy, then the exit the tag names.
+fn finally_tail(n: u64, c: &Ctx, s: usize, h: LOperand, t: usize, r: usize, lc: usize, le: usize, blk: Res, v: LOperand, b: &mut Build)
+    ensures { b.new ≡ lw.finally_tail (lw.cmp n) c.now s h t r lc le blk v b.old }
+{
+    set_to(s, v, b);
+    let mut hs: Vec<LOperand> = Vec::new();
+    hs.push(dup(&h));
+    emit_(LStmt::Leave(hs), b);
+    emit_(LStmt::Goto(le), b);
+    place(lc, b);
+    let exits = pop_fin(b);
+    let handler = in_try(c, true, &h);
+    let fin_again = crate::reval::dup_res(&blk);
+    let _ = cmp(n, &handler, fin_again, b);
+    let _ = call_of(LOperand::Global(Module::Base, b"rethrow".to_vec()), Vec::new(), b);
+    ret_via(&handler, LOperand::Literal(Value::Nothing), b);
+    place(le, b);
+    let _ = cmp(n, c, blk, b);
+    fin_dispatch(c, t, r, exits, b);
+}
+
 /// An inner node, by its head (`lw.node`).
 fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.node (lw.cmp n) c.now h (reverse rev) b.old).0 }
@@ -1582,9 +1849,30 @@ fn node(n: u64, c: &Ctx, h: Head, rev: Vec<Res>, b: &mut Build) -> LOperand
         try_node(n, c, rev, b)
     } else if same_head(h, Head::Token(TokenKind::KwTry)) {
         emit(LStmt::TheException, b)
+    } else if same_head(h, Head::Token(TokenKind::KwFinally)) {
+        finally_node(n, c, rev, b)
+    } else if same_head(h, Head::Vect) {
+        vect_node(n, c, rev, b)
+    } else if bring_head(h) {
+        call_of(LOperand::Global(Module::Core, bring_callee(h)), Vec::new(), b)
     } else {
         unsupported(b)
     }
+}
+
+/// A `using` or an `import` inside a top-level statement (`lw.bring_head`, #3255).
+fn bring_head(h: Head) -> bool
+    ensures { result ≡ lw.bring_head h }
+{
+    same_head(h, Head::Token(TokenKind::KwUsing)) || same_head(h, Head::Token(TokenKind::KwImport))
+}
+
+/// The Core function such a statement calls (`lw.bring_callee`, #3255): `_eval_using` or `_eval_import`,
+/// which eval refuses (R4121) until it runs them.
+fn bring_callee(h: Head) -> Vec<u8>
+    ensures { result ≡ lw.bring_callee h }
+{
+    if same_head(h, Head::Token(TokenKind::KwUsing)) { b"_eval_using".to_vec() } else { b"_eval_import".to_vec() }
 }
 
 /// An application by its spine (`lw.app_node`).
@@ -1692,7 +1980,24 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             where_method(n - 1, c, ps, inner, b)
         }
         Res::Static(k) => static_node(c, k, b),
-        Res::Closure(t, at, ns, ts, cs, body) => closure_node(t, at, ns, ts, cs, *body, b),
+        // A closure's instance reads its captures from the enclosing scope's locals (#1851).
+        Res::Closure(t, at, ns, ts, cs, body) => {
+            if !caps_out(c.slots, &cs) {
+                return unsupported(b);
+            }
+            closure_node(t, at, ns, ts, cs, *body, b)
+        }
+        Res::ClosureNew(t, cs) => {
+            if !caps_out(c.slots, &cs) {
+                return unsupported(b);
+            }
+            instance(t, &cs, b)
+        }
+        // A statement's closures' types first (#1851).
+        Res::Types(r) => {
+            hoist_types(&r, b);
+            cmp(n - 1, c, *r, b)
+        }
         Res::More(t, at, ns, ts, cs, p) => {
             let (a, body) = *p;
             more_node(t, a, at, ns, ts, cs, body, b)
@@ -1845,13 +2150,20 @@ fn type_op(t: &Option<PType>, b: &mut Build) -> LOperand
         Some(PType::Name(x)) => main_read(copy(x), b),
         Some(PType::Curly(ns)) => curly_op(ns, b),
         Some(PType::VaAny) => LOperand::Global(Module::Core, b"Any".to_vec()),
-        Some(PType::Va(x)) => main_read(copy(x), b),
+        Some(PType::Va(ns)) => curly_op(ns, b),
         Some(PType::CoreType(x)) => LOperand::Global(Module::Core, copy(x)),
         // A method on Base's function (#2064): `Core.typeof(Base.f)`, as 1.14's `Core.Typeof`.
         Some(PType::Fn(f)) => {
             let mut xs: Vec<LOperand> = Vec::new();
             xs.push(LOperand::Global(Module::Core, b"typeof".to_vec()));
             xs.push(LOperand::Global(Module::Base, copy(f)));
+            emit(LStmt::Call(xs), b)
+        }
+        // A keyword sorter's callee (#1851): `Core.typeof(Core.kwcall)`.
+        Some(PType::CoreFn(f)) => {
+            let mut xs: Vec<LOperand> = Vec::new();
+            xs.push(LOperand::Global(Module::Core, b"typeof".to_vec()));
+            xs.push(LOperand::Global(Module::Core, copy(f)));
             emit(LStmt::Call(xs), b)
         }
         None => LOperand::Global(Module::Core, b"Any".to_vec()),
@@ -2065,6 +2377,7 @@ fn copy_ctx(c: &Ctx) -> Ctx
         statics: crate::reval::copy_names(&c.statics),
         tries: copy_tries(&c.tries),
         mark: c.mark,
+        finals: copy_fins(&c.finals),
     }
 }
 
@@ -2153,10 +2466,11 @@ fn sig_op(env: &[(Vec<u8>, LOperand)], t: &Option<PType>, b: &mut Build) -> LOpe
             Some(o) => o,
             None => main_read(copy(x), b),
         },
-        Some(PType::Va(x)) => match ssa_op(x, env) {
-            Some(o) => o,
-            None => main_read(copy(x), b),
-        },
+        Some(PType::Va(ns)) => {
+            let names = env_names(env);
+            let ps = picks(&names, env.len(), ns);
+            curly_op_from(env_ops(env), &ps, b)
+        }
         Some(PType::Curly(ns)) => {
             let names = env_names(env);
             let ps = picks(&names, env.len(), ns);
@@ -2250,15 +2564,43 @@ fn where_method(n: u64, c: &Ctx, ps: Vec<(Vec<u8>, Res)>, m: Res, b: &mut Build)
                 unsupported(b)
             }
         }
+        Res::StructDecl(_, t, s, m, ns, ts, _) => {
+            if distinct(&part_names(&ps)) {
+                param_struct_node(n, c, &ps, t, s, m, ns, ts, b)
+            } else {
+                unsupported(b)
+            }
+        }
         _ => unsupported(b),
     }
 }
 
+/// A parametric struct (`lw.param_struct_node`, #1702): its parameters' `TypeVar`s, its supertype (`A{T}`
+/// too, #1236) and its fields' types with each parameter's name its `TypeVar`, and `declare_struct` with
+/// the `TypeVar`s. One whose supertype or a field's type names it isn't supported yet (Julia binds the
+/// name first: `a type cannot subtype itself`).
+fn param_struct_node(n: u64, c: &Ctx, ps: &[(Vec<u8>, Res)], t: Vec<u8>, s: Option<PType>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.param_struct_node (lw.cmp n) c.now ps.now t s m ns ts b.old).0 }
+    ensures { b.new ≡ (lw.param_struct_node (lw.cmp n) c.now ps.now t s m ns ts b.old).1 }
+{
+    if names_it(&t, &s) | any_names(&t, &ts) {
+        return unsupported(b);
+    }
+    let env = tvars(n, c, ps, b);
+    let so = sig_op(&env, &s, b);
+    let ops = sig_ops(&env, &ts, b);
+    let tvs = env_ops(&env);
+    emit_(LStmt::DeclareStruct(t, so, m, ns, ops, tvs), b);
+    emit_(LStmt::LatestWorld, b);
+    LOperand::Literal(Value::Nothing)
+}
+
 // ---- Closures (#1578)
 
-/// Whether a closure is lowered yet (`lw.closure_ok`): no capture used, its parameters' kinds allowed.
-fn closure_ok(ts: &[Option<PType>], cs: &[(Vec<u8>, usize, usize)]) -> bool
-    ensures { result ≡ lw.closure_ok ts.now cs.now }
+/// Whether a local function's later method is lowered yet (`lw.more_ok`): no capture used, its parameters'
+/// kinds allowed.
+fn more_ok(ts: &[Option<PType>], cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ lw.more_ok ts.now cs.now }
 {
     match cs.split_first() {
         None => va_ok(ts),
@@ -2266,16 +2608,88 @@ fn closure_ok(ts: &[Option<PType>], cs: &[(Vec<u8>, usize, usize)]) -> bool
     }
 }
 
+/// Whether a name begins with these bytes (`lw.begins`).
+fn begins(p: &[u8], x: &[u8]) -> bool
+    ensures { result ≡ lw.begins p.now x.now }
+{
+    match p.split_first() {
+        None => true,
+        Some((c, ps)) => match x.split_first() {
+            None => false,
+            Some((d, xs)) => (*c == *d) & begins(ps, xs),
+        },
+    }
+}
+
+/// Whether a local is a keyword body's (`lw.kw_held`, #1851): `#kw_body#` in its name.
+fn kw_held(x: &[u8]) -> bool
+    ensures { result ≡ lw.kw_held x.now }
+{
+    match x.split_first() {
+        None => false,
+        Some((_, rest)) => begins(b"#kw_body#", x) | kw_held(rest),
+    }
+}
+
+/// Whether every capture is a keyword body's (`lw.caps_held`).
+fn caps_held(cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ lw.caps_held cs.now }
+{
+    match cs.split_first() {
+        None => true,
+        Some((c, rest)) => kw_held(&c.0) & caps_held(rest),
+    }
+}
+
+/// Whether each capture's own local is below `n` (`lw.caps_fit`).
+fn caps_fit(n: usize, cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ lw.caps_fit n cs.now }
+{
+    match cs.split_first() {
+        None => true,
+        Some((c, rest)) => (c.1 < n) & caps_fit(n, rest),
+    }
+}
+
+/// Whether each capture's enclosing local is below `n` (`lw.caps_out`).
+fn caps_out(n: usize, cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ lw.caps_out n cs.now }
+{
+    match cs.split_first() {
+        None => true,
+        Some((c, rest)) => (c.2 < n) & caps_out(n, rest),
+    }
+}
+
+/// The slot a closure's method reads its captures from (`lw.self_slot`): a local sorter's `#kwself#`.
+fn self_slot(t: &[u8]) -> usize
+    ensures { result ≡ lw.self_slot t.now }
+{
+    if t.len() == 0 { 2 } else { 0 }
+}
+
+/// Whether a closure is lowered yet (`lw.closure_ok`): its parameters' kinds allowed, and only keyword
+/// bodies captured (#1851), each with its own local among its names.
+fn closure_ok(t: &[u8], ns: &[Vec<u8>], ts: &[Option<PType>], cs: &[(Vec<u8>, usize, usize)]) -> bool
+    ensures { result ≡ lw.closure_ok t.now ns.now ts.now cs.now }
+{
+    va_ok(ts) & caps_held(cs) & caps_fit(ns.len(), cs) & (self_slot(t) < ns.len())
+}
+
 /// A method's or closure's body, its closures made where they stand (`lw.strip`).
 fn strip(r: &Res) -> Res
     ensures { result ≡ lw.strip r.now }
 {
     match r {
-        Res::Closure(t, _, _, ts, cs, _) => {
-            if closure_ok(ts, cs) { Res::New(copy(t), Vec::new(), Vec::new()) } else { Res::Bad }
+        Res::Closure(t, _, ns, ts, cs, _) => {
+            if closure_ok(t, ns, ts, cs) {
+                if t.len() == 0 { Res::Void } else { Res::ClosureNew(copy(t), crate::reval::copy_caps(cs)) }
+            } else {
+                Res::Bad
+            }
         }
         Res::More(t, _, _, ts, cs, _) => {
-            if closure_ok(ts, cs) { Res::New(copy(t), Vec::new(), Vec::new()) } else { Res::Bad }
+            if more_ok(ts, cs) { Res::New(copy(t), Vec::new(), Vec::new()) } else { Res::Bad }
         }
         Res::App(p) => Res::App(Box::new((strip(&p.0), strip(&p.1)))),
         Res::SetSlot(k, v) => Res::SetSlot(*k, Box::new(strip(v))),
@@ -2290,10 +2704,24 @@ fn strip(r: &Res) -> Res
     }
 }
 
+/// A body after its captures are read from the closure in slot `s` (`lw.held`, #1851).
+fn held(s: usize, cs: &[(Vec<u8>, usize, usize)], r: Res) -> Res
+    ensures { result ≡ lw.held s cs.now r }
+{
+    match cs.split_first() {
+        None => r,
+        Some((c, rest)) => {
+            let callee = Res::App(Box::new((Res::Head(Head::Call), Res::CoreRef(b"getfield".to_vec()))));
+            let read = Res::App(Box::new((Res::App(Box::new((callee, Res::Slot(s)))), Res::Quoted(copy(&c.0)))));
+            Res::Seq(Box::new((Res::SetSlot(c.1, Box::new(read)), held(s, rest, r))))
+        }
+    }
+}
+
 /// A closure's method (`lw.closure_method`): its types after the closure's own, its `define_method` with
-/// no name, its body kept, the world advanced.
-fn closure_method(t: &[u8], at: usize, ns: &[Vec<u8>], ts: &[Option<PType>], body: &Res, b: &mut Build)
-    ensures { b.new ≡ lw.closure_method t.now at ns.now ts.now body.now b.old }
+/// no name, its body kept (its captures read from `#self#` first), the world advanced.
+fn closure_method(t: &[u8], at: usize, ns: &[Vec<u8>], ts: &[Option<PType>], cs: &[(Vec<u8>, usize, usize)], body: &Res, b: &mut Build)
+    ensures { b.new ≡ lw.closure_method t.now at ns.now ts.now cs.now body.now b.old }
 {
     let isva = last_va(ts);
     let tr = main_read(copy(t), b);
@@ -2303,35 +2731,142 @@ fn closure_method(t: &[u8], at: usize, ns: &[Vec<u8>], ts: &[Option<PType>], bod
     all.push(tr);
     all.append(&mut ops);
     emit_(LStmt::DefineMethod(Vec::new(), all, Vec::new(), k), b);
-    b.defs.push(Def { names: crate::reval::copy_names(ns), nargs: ts.len().saturating_add(1), isva, body: strip(body), site: at });
+    b.defs.push(Def { names: crate::reval::copy_names(ns), nargs: ts.len().saturating_add(1), isva, body: held(self_slot(t), cs, strip(body)), site: at });
     emit_(LStmt::LatestWorld, b);
 }
 
-/// A closure's type, the world advanced (`lw.closure_type`).
-fn closure_type(t: &[u8], b: &mut Build)
-    ensures { b.new ≡ lw.closure_type t.now b.old }
+/// A local keyword sorter's method (`lw.sorter_method`, #1851): a call method of `Core.kwcall`, its captures
+/// read from `#kwself#`.
+fn sorter_method(t: &[u8], at: usize, ns: &[Vec<u8>], ts: &[Option<PType>], cs: &[(Vec<u8>, usize, usize)], body: &Res, b: &mut Build)
+    ensures { b.new ≡ lw.sorter_method t.now at ns.now ts.now cs.now body.now b.old }
 {
-    emit_(LStmt::DeclareStruct(copy(t), LOperand::Global(Module::Core, b"Function".to_vec()), false, Vec::new(), Vec::new(), Vec::new()), b);
+    method_def(&Vec::new(), Vec::new(), at, crate::reval::copy_names(ns), crate::reval::copy_types(ts), held(self_slot(t), cs, strip(body)), b);
+}
+
+/// A field's type parameter for each capture (`lw.cap_tvars`, #1851): `Core.TypeVar(:x_type)`.
+fn cap_tvars(cs: &[(Vec<u8>, usize, usize)], b: &mut Build) -> Vec<LOperand>
+    ensures { result ≡ (lw.cap_tvars cs.now b.old).0 }
+    ensures { b.new ≡ (lw.cap_tvars cs.now b.old).1 }
+{
+    match cs.split_first() {
+        None => Vec::new(),
+        Some((c, rest)) => {
+            let mut x = copy(&c.0);
+            base::print::append(&mut x, b"_type");
+            let mut call: Vec<LOperand> = Vec::new();
+            call.push(LOperand::Global(Module::Core, b"TypeVar".to_vec()));
+            call.push(LOperand::Literal(Value::Symbol(Box::new(x))));
+            let v = emit(LStmt::Call(call), b);
+            let mut more = cap_tvars(rest, b);
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(v);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// Operands, copied.
+fn copy_ops(xs: &[LOperand]) -> Vec<LOperand>
+    ensures { result ≡ xs.now }
+{
+    match xs.split_first() {
+        None => Vec::new(),
+        Some((x, rest)) => {
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(dup(x));
+            let mut more = copy_ops(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// A closure's type, a field for each capture typed by a parameter of its own, the world advanced
+/// (`lw.closure_type`).
+fn closure_type(t: &[u8], cs: &[(Vec<u8>, usize, usize)], b: &mut Build)
+    ensures { b.new ≡ lw.closure_type t.now cs.now b.old }
+{
+    let tv = cap_tvars(cs, b);
+    let tv2 = copy_ops(&tv);
+    let fs = crate::scopes::cap_names(cs);
+    emit_(LStmt::DeclareStruct(copy(t), LOperand::Global(Module::Core, b"Function".to_vec()), false, fs, tv, tv2), b);
     emit_(LStmt::LatestWorld, b);
 }
 
-/// The types and methods of the closures in a tree, in naming order (`lw.hoist`).
+/// The types of the closures in a tree, before the rest of the statement (`lw.hoist_types`, #1851).
+fn hoist_types(r: &Res, b: &mut Build)
+    ensures { b.new ≡ lw.hoist_types r.now b.old }
+{
+    match r {
+        Res::Closure(t, _, ns, ts, cs, body) => {
+            if t.len() != 0 {
+                if closure_ok(t, ns, ts, cs) {
+                    closure_type(t, cs, b);
+                } else {
+                    closure_type(t, &[], b);
+                }
+            }
+            hoist_types(body, b);
+        }
+        Res::More(_, _, _, ts, cs, p) => {
+            if more_ok(ts, cs) {
+                hoist_types(&p.1, b);
+            }
+        }
+        Res::Method(_, _, _, _, body) => hoist_types(body, b),
+        Res::Where(_, p) => hoist_types(&p.1, b),
+        Res::App(p) => {
+            hoist_types(&p.0, b);
+            hoist_types(&p.1, b);
+        }
+        Res::SetSlot(_, v) => hoist_types(v, b),
+        Res::SetGlobal(_, v) => hoist_types(v, b),
+        Res::Block(_, body) => hoist_types(body, b),
+        Res::Init(_, p) => {
+            hoist_types(&p.0, b);
+            hoist_types(&p.1, b);
+        }
+        Res::Loop(_, p) => {
+            hoist_types(&p.0, b);
+            hoist_types(&p.1, b);
+        }
+        Res::Seq(p) => {
+            hoist_types(&p.0, b);
+            hoist_types(&p.1, b);
+        }
+        Res::SsaLet(_, p) => {
+            hoist_types(&p.0, b);
+            hoist_types(&p.1, b);
+        }
+        Res::Destructure(p) => {
+            hoist_types(&p.0, b);
+            hoist_types(&p.1, b);
+        }
+        _ => {}
+    }
+}
+
+/// The methods of the closures in a tree, in naming order (`lw.hoist`).
 fn hoist(r: &Res, b: &mut Build)
     ensures { b.new ≡ lw.hoist r.now b.old }
 {
     match r {
         Res::Closure(t, at, ns, ts, cs, body) => {
-            if closure_ok(ts, cs) {
-                closure_type(t, b);
+            if closure_ok(t, ns, ts, cs) {
                 hoist(body, b);
-                closure_method(t, *at, ns, ts, body, b);
+                if t.len() == 0 {
+                    sorter_method(t, *at, ns, ts, cs, body, b);
+                } else {
+                    closure_method(t, *at, ns, ts, cs, body, b);
+                }
             }
         }
         // A local function's later method (#1732): on the type its first definition declared.
         Res::More(t, at, ns, ts, cs, p) => {
-            if closure_ok(ts, cs) {
+            if more_ok(ts, cs) {
                 hoist(&p.1, b);
-                closure_method(t, *at, ns, ts, &p.1, b);
+                closure_method(t, *at, ns, ts, cs, &p.1, b);
             }
         }
         Res::App(p) => {
@@ -2365,20 +2900,84 @@ fn hoist(r: &Res, b: &mut Build)
     }
 }
 
-/// A closure where it stands at top level (`lw.closure_node`): its type and method, then a new instance.
+/// Each capture's value, the enclosing scope's local (`lw.cap_vals`).
+fn cap_vals(cs: &[(Vec<u8>, usize, usize)]) -> Vec<LOperand>
+    ensures { result ≡ lw.cap_vals cs.now }
+{
+    match cs.split_first() {
+        None => Vec::new(),
+        Some((c, rest)) => {
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(LOperand::Slot(c.2.saturating_add(1)));
+            let mut more = cap_vals(rest);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// Each value's type, a `Core.typeof` call of its own (`lw.cap_typeofs`).
+fn cap_typeofs(vs: &[LOperand], b: &mut Build) -> Vec<LOperand>
+    ensures { result ≡ (lw.cap_typeofs vs.now b.old).0 }
+    ensures { b.new ≡ (lw.cap_typeofs vs.now b.old).1 }
+{
+    match vs.split_first() {
+        None => Vec::new(),
+        Some((v, rest)) => {
+            let mut call: Vec<LOperand> = Vec::new();
+            call.push(LOperand::Global(Module::Core, b"typeof".to_vec()));
+            call.push(dup(v));
+            let t = emit(LStmt::Call(call), b);
+            let mut more = cap_typeofs(rest, b);
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(t);
+            out.append(&mut more);
+            out
+        }
+    }
+}
+
+/// A closure's instance (`lw.instance`): `new` of its type, applied to its captures' types with their values
+/// (#1851).
+fn instance(t: Vec<u8>, cs: &[(Vec<u8>, usize, usize)], b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.instance t cs.now b.old).0 }
+    ensures { b.new ≡ (lw.instance t cs.now b.old).1 }
+{
+    let tr = main_read(t, b);
+    if cs.len() == 0 {
+        let mut xs: Vec<LOperand> = Vec::new();
+        xs.push(tr);
+        return emit(LStmt::NewStruct(xs), b);
+    }
+    let vs = cap_vals(cs);
+    let mut tys = cap_typeofs(&vs, b);
+    let mut call: Vec<LOperand> = Vec::new();
+    call.push(LOperand::Global(Module::Core, b"apply_type".to_vec()));
+    call.push(tr);
+    call.append(&mut tys);
+    let ap = emit(LStmt::Call(call), b);
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(ap);
+    let mut more = cap_vals(cs);
+    xs.append(&mut more);
+    emit(LStmt::NewStruct(xs), b)
+}
+
+/// A closure where it stands at top level (`lw.closure_node`): its method, then a new instance; a local
+/// sorter's value `nothing`.
 fn closure_node(t: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, cs: Vec<(Vec<u8>, usize, usize)>, body: Res, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.closure_node t at ns ts cs body b.old).0 }
     ensures { b.new ≡ (lw.closure_node t at ns ts cs body b.old).1 }
 {
-    if !closure_ok(&ts, &cs) {
+    if !closure_ok(&t, &ns, &ts, &cs) {
         return unsupported(b);
     }
-    closure_type(&t, b);
-    hoist(&body, b);
-    closure_method(&t, at, &ns, &ts, &body, b);
-    let mut xs: Vec<LOperand> = Vec::new();
-    xs.push(main_read(t, b));
-    emit(LStmt::NewStruct(xs), b)
+    let r = Res::Closure(copy(&t), at, ns, ts, crate::reval::copy_caps(&cs), Box::new(body));
+    hoist(&r, b);
+    if t.len() == 0 {
+        return LOperand::Literal(Value::Nothing);
+    }
+    instance(t, &cs, b)
 }
 
 /// A local function's later method where it stands at top level (`lw.more_node`, #1732): its method,
@@ -2387,11 +2986,11 @@ fn more_node(t: Vec<u8>, a: usize, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<P
     ensures { result ≡ (lw.more_node t a at ns ts cs body b.old).0 }
     ensures { b.new ≡ (lw.more_node t a at ns ts cs body b.old).1 }
 {
-    if !closure_ok(&ts, &cs) {
+    if !more_ok(&ts, &cs) {
         return unsupported(b);
     }
     hoist(&body, b);
-    closure_method(&t, at, &ns, &ts, &body, b);
+    closure_method(&t, at, &ns, &ts, &cs, &body, b);
     let mut xs: Vec<LOperand> = Vec::new();
     xs.push(main_read(t, b));
     emit(LStmt::NewStruct(xs), b)
@@ -2478,10 +3077,11 @@ fn ren_type(t: &[u8], p: &Option<PType>) -> Option<PType>
     match p {
         Some(PType::Name(x)) => Some(PType::Name(ren(t, x))),
         Some(PType::Curly(ns)) => Some(PType::Curly(ren_curly(t, ns))),
-        Some(PType::Va(x)) => Some(PType::Va(ren(t, x))),
+        Some(PType::Va(ns)) => Some(PType::Va(ren_curly(t, ns))),
         Some(PType::VaAny) => Some(PType::VaAny),
         Some(PType::CoreType(x)) => Some(PType::CoreType(copy(x))),
         Some(PType::Fn(x)) => Some(PType::Fn(copy(x))),
+        Some(PType::CoreFn(x)) => Some(PType::CoreFn(copy(x))),
         None => None,
     }
 }
@@ -2531,7 +3131,7 @@ fn names_it(t: &[u8], p: &Option<PType>) -> bool
     match p {
         Some(PType::Name(x)) => lexer::scan::same(x, t),
         Some(PType::Curly(ns)) => in_curly(t, ns),
-        Some(PType::Va(x)) => lexer::scan::same(x, t),
+        Some(PType::Va(ns)) => in_curly(t, ns),
         _ => false,
     }
 }
@@ -2565,11 +3165,11 @@ fn struct_def(t: &[u8], s: LOperand, m: bool, ns: &[Vec<u8>], ts: &[Option<PType
 
 /// `struct t <: s … end` (`lw.struct_decl_node`, #740): declared, then its default constructors, the
 /// converting one when a field's type isn't `Any`.
-fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, dc: bool, b: &mut Build) -> LOperand
+fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<PType>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, dc: bool, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.struct_decl_node at t s m ns ts dc b.old).0 }
     ensures { b.new ≡ (lw.struct_decl_node at t s m ns ts dc b.old).1 }
 {
-    let so = sup_operand(s, b);
+    let so = type_op(&s, b);
     struct_def(&t, so, m, &ns, &ts, b);
     emit_(LStmt::LatestWorld, b);
     if dc {
@@ -2720,8 +3320,9 @@ fn lower_build(names: &[Vec<u8>], k: usize, top: bool, r: Res) -> Build
         statics: Vec::new(),
         tries: Vec::new(),
         mark: 0,
+        finals: Vec::new(),
     };
-    let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new() };
+    let mut b = Build { items: Vec::new(), temps: 0, labels: 0, extra: 0, base: k, defs: Vec::new(), fins: Vec::new() };
     let v = cmp(FUEL, &c, r, &mut b);
     emit_(LStmt::Ret(v), &mut b);
     b
@@ -2732,7 +3333,7 @@ fn linear_of(names: &[Vec<u8>], nargs: usize, isva: bool, site: Option<usize>, b
     ensures { result.0 ≡ lw.linear_of names.now nargs isva site b }
     ensures { result.1 ≡ lw.Build.defs b }
 {
-    let Build { items, temps, labels, extra, base: _, defs } = b;
+    let Build { items, temps, labels, extra, base: _, defs, fins: _ } = b;
     (Linear { items, temps, labels, slotnames: slot_names(names, extra), nargs, isva, site }, defs)
 }
 

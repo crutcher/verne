@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, uses } from "../lib/julia_calls.ts";
+import { closures, components, countBits, downstream, eachBit, emptyGraph, fnOf, type Graph, joinBatch, methodsOf, order, retirements, uses } from "../lib/julia_calls.ts";
 import {
   comparisonLines,
   extract,
@@ -26,6 +26,7 @@ import {
   bothPasses,
   formatPassing,
   filedIssues,
+  filesUnder,
   formatRank,
   inSetup,
   judge,
@@ -37,6 +38,7 @@ import {
   parseFiles,
   parseKnown,
   pruneKnown,
+  parseArgs,
   parsePassing,
   programHash,
   ratchet,
@@ -44,6 +46,7 @@ import {
   refusalCode,
   parseBlockers,
   parseRegistry,
+  pinnedCommit,
   statusOf,
   readBounded,
   traceLines,
@@ -53,6 +56,7 @@ import {
   type Verdict,
   withDownstream,
   withKnown,
+  formatStandins,
 } from "./julia_tests.ts";
 
 const DATA = join(ROOT, "tools", "typescript", "src", "julia_tests_testdata");
@@ -384,6 +388,10 @@ test("the expected-pass set: a member that fails or changes is bad; one no longe
   expect(r.bad.map((x) => x.id)).toEqual(["t/a.jl:2", "t/a.jl:3"]);
   expect(r.missing).toEqual(["t/a.jl:4"]);
   expect(r.fresh.map((x) => x.id)).toEqual(["t/a.jl:5"]);
+  // #3117: a program outside both lists that differs is a wrong answer no list tracks
+  expect(r.untracked.map((x) => x.id)).toEqual(["t/a.jl:6"]);
+  const k = ratchet(passing, ["t/a.jl"], vs, new Map([["t/a.jl:6", "why, #1"]]));
+  expect(k.untracked).toEqual([]);
 });
 
 test("known differences: each cites its issue; a listed program that differs is `known`, and one that stops differing is stale", () => {
@@ -998,4 +1006,95 @@ test("a call made for its effect with a `do` block, or a `->` function first, ch
   const xs = byId(sample());
   expect(body(xs.get("122"))?.split("\n").slice(0, 4)).toEqual(["d1 = Dict{Symbol,Int}()", "get!(d1, :k) do", "    1", "end"]);
   expect(body(xs.get("125"))?.split("\n").slice(0, 2)).toEqual(["d2 = Dict{Symbol,Int}()", "get!(() -> 2, d2, :k)"]);
+});
+
+test("#2970: the commit @julia_src pins is read from MODULE.bazel's rule for it, not from another archive's", () => {
+  const module = readFileSync(join(ROOT, "MODULE.bazel"), "utf8");
+  const files = readFileSync(join(ROOT, "tests/conformance/julia_tests/files.txt"), "utf8");
+  const commit = pinnedCommit(module);
+  expect(commit).toMatch(/^[0-9a-f]{40}$/);
+  expect(files).toContain(commit ?? "-"); // julia_tests' pin and Bazel's agree, so the repository is used
+  const other = 'http_archive(\n    name = "other",\n    strip_prefix = "julia-' + "a".repeat(40) + '",\n)\n';
+  expect(pinnedCommit(other)).toBeUndefined();
+  expect(pinnedCommit(other + 'http_archive(\n    name = "julia_src",\n    sha256 = "x",\n    strip_prefix = "julia-' + "b".repeat(40) + '",\n)\n')).toBe("b".repeat(40));
+});
+
+test("#2970: filesUnder lists files under the directories, sorted, as `git ls-tree -r --name-only` does", () => {
+  const root = join(ROOT, "build", "julia_tests", "test-files-under");
+  mkdirSync(join(root, "base", "strings"), { recursive: true });
+  mkdirSync(join(root, "stdlib", "Dates", "src"), { recursive: true });
+  for (const f of ["base/strings/io.jl", "base/Base.jl", "stdlib/Dates/src/Dates.jl", "README.md"]) writeFileSync(join(root, f), "");
+  expect(filesUnder(root, ["base", "stdlib", "absent"])).toEqual(["base/Base.jl", "base/strings/io.jl", "stdlib/Dates/src/Dates.jl"]);
+});
+
+const effects = () =>
+  new Map(
+    extract(
+      JSON.parse(readFileSync(join(DATA, "effects.json"), "utf8")) as FileShape,
+      readFileSync(join(DATA, "test", "effects.jl")),
+      "Julia X",
+      "../src/C",
+    ).map((x) => [x.id.replace("test/effects.jl:", ""), x]),
+  );
+const lines = (x: { program?: string } | undefined) => (x?.program ?? "").split("\n").slice(1).join("\n");
+
+test.skipIf(juliaVersion() !== referenceJulia())("the effects fixture's shape is what the reader gives (needs the reference Julia)", () => {
+  const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/effects.jl");
+  const done = Bun.spawnSync(capped([cmd, ...args], 300), { cwd: ROOT });
+  expect(done.exitCode).toBe(0);
+  expect(JSON.parse(done.stdout.toString())).toEqual(JSON.parse(readFileSync(join(DATA, "effects.json"), "utf8")));
+}, JULIA_MS);
+
+test("a test before a @test_throws that changes a name it reads is its setup, run for the change (#3135)", () => {
+  const x = effects();
+  expect(lines(x.get("6"))).toBe("let\n    s = Set([1, 2])\n    pop!(s, 1) == 1\n    pop!(s, 1)\nend\n");
+  // A stream's `read` changes it: the second read is at its end.
+  expect(lines(x.get("12"))).toBe('let\n    io = IOBuffer("a")\n    read(io, UInt8) == 0x61\n    read(io, UInt8)\nend\n');
+  // In a helper function, the test before is run too, not `nothing`.
+  expect(lines(x.get("17"))).toContain("    read(io, UInt8) == 0x61\n    read(io, UInt8)\nend");
+});
+
+test("a deletion of a method or binding the program reads is its setup, with the statement that found the method (#3135)", () => {
+  const x = effects();
+  // `m` is defined twice: only h's `m = which(…)` and its deletion are picked, not g's.
+  expect(lines(x.get("28"))).toBe("h(x) = 3\nm = which(h, (Any,))\nBase.delete_method(m)\nh(1)\n");
+  expect(lines(x.get("33"))).toContain("Base.delete_binding(@__MODULE__, :gone)\nread_gone()");
+});
+
+test("a stand-in's retirement follows its whole chain through what would run from Base's source, to what Verne lacks (#3001)", () => {
+  // s (a stand-in) calls t (another stand-in) and h (Verne has it); t calls a (lacking), which calls b (lacking);
+  // h calls c (lacking), behind a function Verne has, so not needed.
+  const g = graphOf([], [
+    ["s", ["t", "h"]],
+    ["t", ["a"]],
+    ["a", ["b"]],
+    ["b", []],
+    ["h", ["c"]],
+    ["c", []],
+  ]);
+  const lacks = (f: string) => ["a", "b", "c"].includes(f);
+  const r = retirements(g, lacks, new Set(["s", "t"]));
+  expect(r.get("s")).toEqual({ methods: 1, blockers: ["a", "b"] });
+  expect(r.get("t")).toEqual({ methods: 1, blockers: ["a", "b"] });
+  // A stand-in whose chain meets only what Verne has is ready.
+  expect(retirements(g, () => false, new Set(["s"])).get("s")).toEqual({ methods: 1, blockers: [] });
+  // No program reaches it: no methods.
+  expect(retirements(g, lacks, new Set(["z"])).get("z")).toEqual({ methods: 0, blockers: [] });
+});
+
+test("standins.tsv names each stand-in by the graph's function, `-` where no program reaches it", () => {
+  const g = graphOf([], [["Base.thisind", ["Base.Fix2"]], ["Base.Fix2", []]]);
+  const text = formatStandins(g, (f) => f === "Base.Fix2", [
+    { key: "thisind", name: "thisind", cls: "stand-in", rc1: "Base" },
+    { key: "zz", name: "zz", cls: "stand-in", rc1: "Base" },
+    { key: "add", name: "add_int", cls: "primitive", rc1: "Core.Intrinsics" },
+  ]);
+  expect(text.split("\n")).toEqual(["key\tname\tfunction\tmethods\tblockers\tchain", "thisind\tthisind\tBase.thisind\t1\t1\tBase.Fix2", "zz\tzz\t-\t0\t-\t-", ""]);
+});
+
+test("check --all is a flag, so presubmit's replay of every program takes no value (#3223)", () => {
+  const { flags, values, paths } = parseArgs(["--all", "test/int.jl"]);
+  expect(flags.has("--all")).toBe(true);
+  expect(values.size).toBe(0);
+  expect(paths).toEqual(["test/int.jl"]);
 });

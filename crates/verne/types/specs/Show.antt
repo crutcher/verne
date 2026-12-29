@@ -3,25 +3,31 @@
 -- elements after others is `Tuple{…, Vararg{T, k}}`; `Vararg{Any}` prints as `Vararg`, and
 -- `Tuple{Vararg{Any}}` is `Tuple`. A declaration not visible from Main prints with `Core.` (flag 16).
 -- A union prints the members that an alias shows alone after the others (`union_order`, #1590).
-from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌/◌, ◌%◌
-from native.Bool use eqb, ltb
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌/◌, ◌%◌, ◌+◌, ◌*◌
+from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?, get_or, take, drop
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
-from Rattle.base.specs.Print use decimal, print_int, escape_raw
+from Rattle.base.specs.Print use decimal, print_int, escape_raw, print_word, print_float, char_bytes, hex_char
+from Rattle.unicode.specs.Escape use hex_escapes, repr_char
+use Rattle.unicode.specs.Chars as uch
 from Rattle.lexer.specs.Lex use is_identifier, begins_char
 use Rattle.lexer.specs.Unicode as uni
 from Rattle.syntax.specs.Validate use repr_invalid
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes
-from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue, Syms,
-    builtins-NO_SUPER, builtins-ALIAS_NAMES, builtins-ALIAS_STARTS, builtins-ALIAS_LENS, builtins-ALIAS_WRAPPERS, builtins-ALIAS_POSITIONS, builtins-ALIAS_VALUES,
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, Param, Declared, Ty, IntValue, BoolValue, SymValue, Syms, Bits,
+    builtins-INT8, builtins-INT128, builtins-UINT8, builtins-UINT128, builtins-FLOAT64, builtins-CHAR, builtins-NOTHING, builtins-NO_SUPER, builtins-ALIAS_NAMES, builtins-ALIAS_STARTS, builtins-ALIAS_LENS, builtins-ALIAS_WRAPPERS,
+    builtins-ALIAS_FIX_STARTS, builtins-ALIAS_FIX_COUNTS, builtins-ALIAS_FIX_POSITIONS, builtins-ALIAS_FIX_KINDS, builtins-ALIAS_FIX_VALUES,
+    builtins-ALIAS_FIX_BYTE_STARTS, builtins-ALIAS_FIX_LENS, builtins-ALIAS_FIX_BYTES,
     builtins-OPERATOR_COUNT, builtins-OPERATOR_NAMES, builtins-OPERATOR_STARTS, builtins-OPERATOR_LENS, builtins-OPERATOR_SUFFIXED
 from Rattle.types.specs use typename_name
 from std.List use map
 from Rattle.types.specs.Nodes use is_any
 from Rattle.types.specs.Kinds use keep
+from Rattle.types.types use ModuleValue
+from Rattle.types.specs.Instances use same_syms, same_bits
 
 -- Julia's `Meta.keyword_syms`: the 30 words that `show_sym` puts in `var"…"` though they are
 -- identifiers. Not the lexer's keywords: `in`, `isa`, `where`, `var`, `abstract`, `as`, `doc`, `mutable`,
@@ -54,8 +60,18 @@ name_shown n = cond (valid_name n) n (bytes "var\"" ++ (escape_raw n ++ bytes "\
 -- type (`var"#1#2"`, #1578), in `var"…"`. Other names are valid ones (a program's, which `eval` refuses
 -- otherwise) or Verne's own for a function's or a builtin's type (`typeof(f)`, `UnitRange{Int64}`), as
 -- they are.
+abbrev pub brace_from : ℕ → List ℕ → ℕ → ℕ
+brace_from zero n i = length n
+brace_from (suc f) n i = cond (ltb i (length n)) (cond (eqb (get_or n i 0) 123) i (brace_from f n (suc i))) (length n)
+
+-- Where name `n`'s first `{` is, else its length: an instance's parameters start there.
+abbrev pub brace_at : List ℕ → ℕ
+brace_at n = brace_from (length n) n 0
+
+-- A parametric closure type's instance (#1851) shows its name before its parameters that way, and they
+-- follow as they are: `var"#h#h##0"{var"#h#kw_body#1#2"}`.
 abbrev pub decl_name_shown : List ℕ → List ℕ
-decl_name_shown n = cond (eqb (get_or n 0 0) 35) (name_shown n) n
+decl_name_shown n = cond (eqb (get_or n 0 0) 35) (name_shown (take (brace_at n) n) ++ drop (brace_at n) n) n
 
 -- A declaration's name as Julia prints it: after `Core.` (flag 16), or after its qualifier (`Main.M.` for a
 -- user module's type, #2353).
@@ -99,26 +115,72 @@ show_node s isany ds (Vararg xs r) =
 show_node s isany ds (TypeOf t) = bytes "Type{" ++ (s t ++ bytes "}")
 show_node s isany ds (TypeEgal k t) = bytes "Core.TypeEgal{" ++ (s t ++ bytes "}")
 
--- ---- Aliases (#1225): which alias of Julia's prints an instance (`instance_name`, below).
+-- ---- Aliases (#1225): which alias of Julia's prints an instance (`instance_name`, below). An alias fixes
+-- some of its type name's parameters, each by a row of the fix tables (#2058: `Memory{T}` fixes
+-- `GenericMemory`'s first to `:not_atomic` and its third to `Core.CPU`), and leaves the others free.
 
--- Whether a parameter is the `Int` `v`.
-abbrev pub is_int : ℕ → Param → Bool
-is_int v (IntValue u) = eqb u v
-is_int v p = false
+-- Row `k`'s parameter, the kind of value it fixes it to, that value and its bytes (`builtins.rt` codes them).
+abbrev pub fix_pos : ℕ → ℕ
+fix_pos k = get_or builtins-ALIAS_FIX_POSITIONS k 0
 
--- Whether parameter `pos` is the `Int` `v`.
-abbrev pub fixed_at : List Param → ℕ → ℕ → Bool
-fixed_at ps pos v = elim (get_elem? ps pos) [ | some p ↦ is_int v p | none ↦ false ]
+abbrev pub fix_kind : ℕ → ℕ
+fix_kind k = get_or builtins-ALIAS_FIX_KINDS k 0
 
--- The first alias, from index `i` (`xs` the alias wrappers from there), of type name `w` whose fixed
--- parameter `fits` (by position and `Int` value): shared by closed instances and open types (#1227).
-abbrev pub alias_from : (ℕ → ℕ → Bool) → List ℕ → ℕ → ℕ → Option ℕ
+abbrev pub fix_value : ℕ → ℕ
+fix_value k = get_or builtins-ALIAS_FIX_VALUES k 0
+
+abbrev pub fix_bytes : ℕ → List ℕ
+fix_bytes k = map (λ b. b % 256) (take (get_or builtins-ALIAS_FIX_LENS k 0) (drop (get_or builtins-ALIAS_FIX_BYTE_STARTS k 0) builtins-ALIAS_FIX_BYTES))
+
+-- Whether parameter `p` is row `k`'s value: an `Int` (kind 1), a `Bool` (2), a symbol (4) or a bits
+-- value (5), each as `===` compares them.
+abbrev pub fix_is : ℕ → Param → Bool
+fix_is k (IntValue u) = eqb (fix_kind k) 1 && eqb u (fix_value k)
+fix_is k (BoolValue b) = eqb (fix_kind k) 2 && eqb (fix_value k) (cond b 1 0)
+fix_is k (SymValue x) = eqb (fix_kind k) 4 && same_syms x (fix_bytes k)
+fix_is k (Bits d x) = eqb (fix_kind k) 5 && same_bits d x (fix_value k) (fix_bytes k)
+fix_is k p = false
+
+-- Whether `ok` holds of the `n` rows from row `k`.
+abbrev pub rows_hold : (ℕ → Bool) → ℕ → ℕ → Bool
+rows_hold ok k zero = true
+rows_hold ok k (suc n) = ok k && rows_hold ok (suc k) n
+
+-- Whether `ok` holds of each of alias `a`'s rows.
+abbrev pub all_rows : (ℕ → Bool) → ℕ → Bool
+all_rows ok a = rows_hold ok (get_or builtins-ALIAS_FIX_STARTS a 0) (get_or builtins-ALIAS_FIX_COUNTS a 0)
+
+-- Whether parameters `ps` hold row `k`'s value at its position.
+abbrev pub row_fits : List Param → ℕ → Bool
+row_fits ps k = elim (get_elem? ps (fix_pos k)) [ | some p ↦ fix_is k p | none ↦ false ]
+
+-- Whether parameters `ps` are as alias `a` fixes them.
+abbrev pub fixes : List Param → ℕ → Bool
+fixes ps a = all_rows (row_fits ps) a
+
+-- Whether row `k` leaves parameter `j` free, and whether alias `a` fixes parameter `j`.
+abbrev pub row_other : ℕ → ℕ → Bool
+row_other j k = not (eqb (fix_pos k) j)
+
+abbrev pub fixed_pos : ℕ → ℕ → Bool
+fixed_pos a j = not (all_rows (row_other j) a)
+
+-- The first alias, from index `i` (`xs` the alias wrappers from there), of type name `w` that `fits`
+-- (by its rows): shared by closed instances and open types (#1227).
+abbrev pub alias_from : (ℕ → Bool) → List ℕ → ℕ → ℕ → Option ℕ
 alias_from fits [] i w = none
-alias_from fits (x ∷ xs) i w =
-  cond (eqb x w && fits (get_or builtins-ALIAS_POSITIONS i 0) (get_or builtins-ALIAS_VALUES i 0)) (some i) (alias_from fits xs (suc i) w)
+alias_from fits (x ∷ xs) i w = cond (eqb x w && fits i) (some i) (alias_from fits xs (suc i) w)
 
 abbrev pub alias_of : ℕ → List Param → Option ℕ
-alias_of w ps = alias_from (fixed_at ps) builtins-ALIAS_WRAPPERS 0 w
+alias_of w ps = alias_from (fixes ps) builtins-ALIAS_WRAPPERS 0 w
+
+-- The parameters from index `i` on that alias `a` leaves free, in order.
+abbrev pub free_from : ℕ → ℕ → List Param → List Param
+free_from a i [] = []
+free_from a i (p ∷ ps) = cond (fixed_pos a i) [] (p ∷ []) ++ free_from a (suc i) ps
+
+abbrev pub free_params : ℕ → List Param → List Param
+free_params a ps = free_from a 0 ps
 
 -- ---- A union's members in print (#1590): Julia's `show(::Union)` (`show_unionaliases`, after
 -- `make_typealiases` in base/show.jl) prints a member that an alias shows alone after the others; the
@@ -126,7 +188,7 @@ alias_of w ps = alias_from (fixed_at ps) builtins-ALIAS_WRAPPERS 0 w
 --
 -- `mark a x` says how member `x` stands to alias `a`: 2 when it prints by `a` (`AbstractVector{Int64}`,
 -- or a run of binders over one), 1 when it otherwise meets `a`'s family (an instance of the alias's type
--- name, or of one below it, whose fixed parameter is or may be the alias's: `UnitRange{Int64}` and
+-- name, or of one below it, whose fixed parameters are or may be the alias's: `UnitRange{Int64}` and
 -- `AbstractArray{Int64}` meet `AbstractVector`'s), 0 when not. An alias shows a member alone when exactly
 -- one member meets it, and that one prints by it: Julia's `typeintersect_env` of the union with the
 -- alias then finds the one parameter that makes it, where two members under the alias leave it unknown
@@ -166,12 +228,11 @@ is_alias a (some b) = eqb a b
 is_alias a none = false
 
 -- Whether declaration `d`, or a supertype of it in fewer than `f` steps, is an instance of alias `a`'s
--- type name with the alias's fixed parameter: `d` meets the alias's family.
+-- type name with the alias's fixed parameters: `d` meets the alias's family.
 abbrev pub family_from : ℕ → List Decl → ℕ → ℕ → Bool
 family_from zero ds a d = false
 family_from (suc f) ds a d = elim (get_elem? ds d) [
-  | some x ↦ (eqb (Decl.wrapper x) (get_or builtins-ALIAS_WRAPPERS a 0)
-        && fixed_at (Decl.params x) (get_or builtins-ALIAS_POSITIONS a 0) (get_or builtins-ALIAS_VALUES a 0))
+  | some x ↦ (eqb (Decl.wrapper x) (get_or builtins-ALIAS_WRAPPERS a 0) && fixes (Decl.params x) a)
       || cond (eqb (Decl.sup x) builtins-NO_SUPER) false (family_from f ds a (Decl.sup x))
   | none ↦ false
 ]
@@ -273,6 +334,48 @@ syms_join (n ∷ ns) f = cond f [] (bytes ", ") ++ (sym_shown n ++ syms_join ns 
 abbrev pub syms_shown : List (List ℕ) → List ℕ
 syms_shown ns = bytes "(" ++ (syms_join ns true ++ cond (eqb (length ns) 1) (bytes ",)") (bytes ")"))
 
+-- ---- A value of a primitive type (#2058), as `show` writes it
+
+-- Its bytes, the least significant first, as one unsigned word.
+abbrev pub le_word : List ℕ → ℕ
+le_word [] = 0
+le_word (b ∷ bs) = b + 256 * le_word bs
+
+-- Its bytes as hex digits, two for each, the most significant byte first.
+abbrev pub hex_rev : List ℕ → List ℕ
+hex_rev [] = []
+hex_rev (b ∷ bs) = hex_rev bs ++ (hex_char (b / 16 % 16) ∷ hex_char (b % 16) ∷ [])
+
+abbrev pub bits_hex : List ℕ → List ℕ
+bits_hex bs = bytes "0x" ++ hex_rev bs
+
+-- A `Char`'s word as `show` writes it, as eval's `show_elem` does: a malformed one as `show_invalid`
+-- writes it, every byte as `\x`, between quotes; any other as `repr`.
+abbrev pub char_shown : ℕ → List ℕ
+char_shown c = cond (uch.malformed c) (39 ∷ (hex_escapes (char_bytes c) ++ (39 ∷ []))) (repr_char (char_bytes c))
+
+-- The signed integer types but `Int64` (`Int8` to `Int128`), and the unsigned ones (`UInt8` to `UInt128`).
+abbrev pub signed_decl : ℕ → Bool
+signed_decl d = leb builtins-INT8 d && leb d builtins-INT128
+
+abbrev pub unsigned_decl : ℕ → Bool
+unsigned_decl d = leb builtins-UINT8 d && leb d builtins-UINT128
+
+-- A value of the primitive type declared at `d`, with the bytes `bs`, as `show` writes it: a signed integer
+-- in decimal; an unsigned one as `0x` and two hex digits a byte; a `Float64` as `print` writes it; a `Char`
+-- as `char_shown`; `nothing`, and `T()` for another type with no bytes; any other as Julia's default `show`
+-- of a primitive type writes it, its type and then its bytes in hex, in parentheses
+-- (`Core.AddrSpace{Core}(0x00)`). `Float16` and `Float32`, whose values Verne doesn't make, take the
+-- default form too, where Julia writes `Float16(2.5)` and `1.5f0`.
+unfoldable pub bits_shown : List Decl → ℕ → List ℕ → List ℕ
+bits_shown ds d bs =
+  cond (signed_decl d && leb 1 (length bs) && leb (length bs) 16) (print_word (8 * length bs) true (le_word bs))
+    (cond (unsigned_decl d) (bits_hex bs)
+      (cond (eqb d builtins-FLOAT64 && eqb (length bs) 8) (print_float (le_word bs))
+        (cond (eqb d builtins-CHAR && eqb (length bs) 4) (char_shown (le_word bs))
+          (cond (eqb (length bs) 0) (cond (eqb d builtins-NOTHING) (bytes "nothing") (decl_shown ds d ++ bytes "()"))
+            (decl_shown ds d ++ (bytes "(" ++ (bits_hex bs ++ bytes ")")))))))
+
 abbrev pub param_shown : List Node → List Decl → Param → List ℕ
 param_shown st ds (Declared d) = decl_shown ds d
 param_shown st ds (Ty h) = show_type st ds h
@@ -280,6 +383,8 @@ param_shown st ds (IntValue v) = print_int v
 param_shown st ds (BoolValue b) = cond b (bytes "true") (bytes "false")
 param_shown st ds (SymValue x) = sym_shown x
 param_shown st ds (Syms ns) = syms_shown ns
+param_shown st ds (Bits d bs) = bits_shown ds d bs
+param_shown st ds (ModuleValue h n) = n
 
 -- The parameters from index `j` on, but the one at index `skip`, each shown, with `, ` before each after
 -- the first shown (`c` of them shown so far).
@@ -303,10 +408,10 @@ abbrev pub alias_name : ℕ → List ℕ
 alias_name a = map (λ b. b % 256) (take (get_or builtins-ALIAS_LENS a 0) (drop (get_or builtins-ALIAS_STARTS a 0) builtins-ALIAS_NAMES))
 
 -- The name of type name `w`'s instance with parameters `ps`, as Julia prints it: by an alias that fixes
--- one of them (the others in braces), or by the type name with all of them.
+-- some of them (the others in braces), or by the type name with all of them.
 abbrev pub instance_name : List Node → List Decl → ℕ → List Param → List ℕ
 instance_name st ds w ps = elim (alias_of w ps) [
-  | some a ↦ alias_name a ++ braced st ds ps (get_or builtins-ALIAS_POSITIONS a 0)
+  | some a ↦ alias_name a ++ braced st ds (free_params a ps) (length (free_params a ps))
   | none ↦ typename_name w ++ braced st ds ps (length ps)
 ]
 

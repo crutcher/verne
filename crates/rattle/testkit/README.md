@@ -59,7 +59,7 @@ numbers don't. Nor for checking values: `expect`'s matchers say what was expecte
   tests run on the runner, checking inner runs' logs: a passing body records nothing, each failed check
   is one failure with its message, an `Err` ends the body and comes last, and the seed decides the
   draws, `Rng` is splitmix64 (the reference's numbers for seeds 0 and 7), and `summary` is the failures then the count.
-- **Mutants:** `tools/python/mutants.py testkit --all` kills all 51 (#1484; none is listed in `tests/mutants/testkit.txt`).
+- **Mutants:** `bun tools/typescript/src/mutants.ts testkit --all` kills all 51 (#1484; none is listed in `tests/mutants/testkit.txt`).
 - **Plants refused:** `check` dropping the `Err`, `fail` losing its newline (tests fail); `expect`
   inverted (its contract); a body that prints (the build).
 - **Proved since:** that a runner records the body's `Err` (`Log::ended`'s contract, which every runner

@@ -23,13 +23,14 @@
  *                                                       for the hand to finish (their `what` starts `TODO`)
  *
  * `--check` exits 1 for a problem, 2 if the offline checks pass but GitHub can't be asked (as
- * `unsupported.ts --check` does; presubmit warns).
+ * `unsupported.ts --check` does; presubmit warns), and 3 if the only closed citations are rows the
+ * branch's base had and origin/main has since dropped or re-cited: a rebase clears them (presubmit warns).
  */
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { states } from "./unsupported.ts";
+import { behindBase, gitShow, splitByMain, states } from "./unsupported.ts";
 
 export const REGISTRY = "tests/refusals/registry.tsv";
 export const UNMIGRATED = "tests/refusals/unmigrated.tsv";
@@ -371,6 +372,17 @@ export function heldNames(text: string | null): Map<number, string> | null {
 }
 
 /**
+ * The rows of `names` that a branch changed against `base`, its merge-base with main: a code it added or
+ * renamed. A row a branch carries unchanged from its base is main's as it was, and an open PR whose base
+ * is older than a rename on main would otherwise name the code by its old name and clash with main's new
+ * one (B108's R2044) until it rebases. Without a base (null), every row counts.
+ */
+export function ownRows(names: Map<number, string>, base: Map<number, string> | null): Map<number, string> {
+  if (base === null) return names;
+  return new Map([...names].filter(([code, name]) => base.get(code) !== name));
+}
+
+/**
  * The registries of main, this tree and every open PR in Handoff (and the PRs `with` names, which
  * `handoff.sh` is about to hand off): one `gh pr list` and one `git fetch` of the heads, as the
  * agents share one account's API limit. Null when GitHub can't be asked.
@@ -385,12 +397,18 @@ export function openHeld(withPrs: number[]): Held[] | null {
     const s = spawnSync("git", ["show", `${rev}:${REGISTRY}`], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 26 });
     return s.status === 0 ? s.stdout : null;
   };
-  const places: [string, string | null][] = [
-    ["main", show("origin/main")],
-    ["this tree", readFileSync(join(ROOT, REGISTRY), "utf8")],
-    ...prs.sort((a, b) => a.number - b.number).map((p) => [`#${p.number}`, show(p.headRefOid)] as [string, string | null]),
+  const base = (rev: string): string | null => {
+    const s = spawnSync("git", ["merge-base", rev, "origin/main"], { cwd: ROOT, encoding: "utf8" });
+    return s.status === 0 ? s.stdout.trim() : null;
+  };
+  const baseNames = (rev: string): Map<number, string> | null => { const b = base(rev); return b === null ? null : heldNames(show(b)); };
+  // Main whole; this tree and each PR by the rows they change against their merge-base with main.
+  const places: [string, string | null, Map<number, string> | null][] = [
+    ["main", show("origin/main"), null],
+    ["this tree", readFileSync(join(ROOT, REGISTRY), "utf8"), baseNames("HEAD")],
+    ...prs.sort((a, b) => a.number - b.number).map((p) => [`#${p.number}`, show(p.headRefOid), baseNames(p.headRefOid)] as [string, string | null, Map<number, string> | null]),
   ];
-  return places.flatMap(([label, text]) => { const names = heldNames(text); return names === null ? [] : [{ label, names }]; });
+  return places.flatMap(([label, text, from]) => { const names = heldNames(text); return names === null ? [] : [{ label, names: ownRows(names, from) }]; });
 }
 
 export function main(args: string[]): number {
@@ -436,10 +454,24 @@ export function main(args: string[]): number {
   const st = states(issues);
   if (st === null) { console.log("refusals: the registry and the code agree; the issues' states unchecked, since GitHub can't be asked"); return 2; }
   const closed = reg.codes.filter((c) => c.issues.every((n) => st.get(n) === "CLOSED"));
-  for (const c of closed) {
-    console.log(`${REGISTRY}: R${c.code} (${c.name}) cites only closed issues (${c.issues.map((n) => `#${n}`).join(", ")}): if it is lifted, drop the site; else cite the open issue that would lift it`);
+  const base = behindBase();
+  const rowsAt = (rev: string) => {
+    const text = gitShow(rev, REGISTRY);
+    const rows = new Map((text === null ? [] : parseRegistry(text).codes).map((c) => [c.code, c.issues.join(",")]));
+    return (c: Code) => rows.get(c.code) ?? null;
+  };
+  const { mine, rebase } = base === null
+    ? { mine: closed, rebase: [] as Code[] }
+    : splitByMain(closed.map((c) => [c, c.issues.join(",")]), rowsAt(base), rowsAt("origin/main"));
+  const cites = (c: Code) => c.issues.map((n) => `#${n}`).join(", ");
+  for (const c of mine) {
+    console.log(`${REGISTRY}: R${c.code} (${c.name}) cites only closed issues (${cites(c)}): if it is lifted, drop the site; else cite the open issue that would lift it`);
   }
-  if (closed.length > 0) return 1;
+  for (const c of rebase) {
+    console.log(`${REGISTRY}: R${c.code} (${c.name}) cites only closed issues (${cites(c)}), and origin/main has dropped or re-cited it since this branch's base: rebase onto origin/main`);
+  }
+  if (mine.length > 0) return 1;
+  if (rebase.length > 0) return 3;
   const total = [...bare.values()].reduce((a, b) => a + b, 0);
   console.log(`${reg.codes.length} refusal codes, each thrown and lifted by an open issue; ${total} bare refusals left in ${bare.size} files`);
   return 0;

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bothAdded, DRIVER, mergeThree, ordered, resolveMarkers, sortRows } from "./rowmerge.ts";
+import { bothAdded, DRIVER, GENERATED_DRIVER, mergeThree, ordered, resolveMarkers, sortRows } from "./rowmerge.ts";
 
 const DATA = join(import.meta.dir, "rowmerge_testdata");
 const data = (name: string) => join(DATA, name);
@@ -160,4 +160,32 @@ describe("ordered row files", () => {
         expect(ordered("README.md", "b\na\n")).toBe("b\na\n");
         expect(sortRows("h\nx\ty\n1\ta\n", 1)).toBe("h\nx\ty\n1\ta\n");
     });
+});
+
+test("in a repository: a generated file both layers changed keeps one side, and the merge and the rebase go on (#3390)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rowmerge-gen-"));
+  try {
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "config", "user.email", "test@example.invalid");
+    git(dir, "config", "user.name", "test");
+    git(dir, "config", "merge.generated.driver", GENERATED_DRIVER);
+    mkdirSync(join(dir, "tools", "typescript"), { recursive: true });
+    symlinkSync(import.meta.dir, join(dir, "tools", "typescript", "src"));
+    writeFileSync(join(dir, ".gitattributes"), "out.rt merge=generated\n");
+    writeFileSync(join(dir, "out.rt"), "// generated\nconst N: u32 = 1;\n");
+    git(dir, "add", ".gitattributes", "out.rt");
+    git(dir, "commit", "-q", "-m", "base");
+    for (const [branch, n] of [["a", "2"], ["b", "3"]] as const) {
+      git(dir, "switch", "-q", "-c", branch, "main");
+      writeFileSync(join(dir, "out.rt"), `// generated\nconst N: u32 = ${n};\n`);
+      git(dir, "commit", "-q", "-am", branch);
+    }
+    git(dir, "switch", "-q", "a");
+    expect(git(dir, "merge", "-q", "--no-edit", "b").status).toBe(0);
+    expect(readFileSync(join(dir, "out.rt"), "utf8")).toBe("// generated\nconst N: u32 = 2;\n");
+    git(dir, "switch", "-q", "b");
+    expect(git(dir, "rebase", "-q", "a").status).toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

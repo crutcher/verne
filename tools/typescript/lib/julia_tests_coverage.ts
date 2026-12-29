@@ -1,6 +1,6 @@
 /**
  * Julia's own tests on the coverage map (#2862): how a run of the julia_tests corpus (#2551) fared, per
- * test file and per area of Julia's code it tests, for `trajectory.py --tests` to set beside the
+ * test file and per area of Julia's code it tests, for `src/trajectory.ts --tests` to set beside the
  * statements of that area that lower (#2541).
  *
  * The area a test file tests comes from a table, `tests/conformance/julia_tests/areas.tsv` (`parseAreas`):
@@ -13,7 +13,7 @@
  * to name a refusal's issues in, the export out, sorted, so that the same run gives the same bytes.
  */
 import { byCodePoint } from "./toolkit.ts";
-import { devBlockerOf } from "./verne_dev.ts";
+import { type DevNote, devBlockerOf, stopNameOf } from "./verne_dev.ts";
 
 /** A row of `areas.tsv`. */
 export interface AreaRule {
@@ -199,6 +199,34 @@ export interface TestsCoverage extends Measured {
   files: FileRow[];
   /** Test files no rule of `areas.tsv` places: on no area, in the totals. */
   unmapped: string[];
+  /** How far `using PKG` gets through each stdlib package (`stdlib_reach.ts`, #3236 layer 3), when the
+   * presubmit measured it. */
+  stdlib_reach?: ReachRow[];
+}
+
+/** A stdlib package's reach (#3210): the statements of its module body that ran before the first stop, of
+ * `total`; and the stop, its refusal code or exception or error (`stop`), at its place (`at`, `FILE:LINE`),
+ * on the statement there (`statement`). A package that loads has no stop. */
+export interface ReachRow {
+  pkg: string;
+  ran: number;
+  total: number;
+  stop?: string;
+  at?: string;
+  statement?: string;
+}
+
+/** `stdlib_reach.ts --json`'s rows, as the export keeps them, by package. */
+export function reachOf(rows: { pkg: string; ran: number; total: number; stopped?: unknown; note?: DevNote; error?: string }[]): ReachRow[] {
+  return rows.map((r) => {
+    const out: ReachRow = { pkg: r.pkg, ran: r.ran, total: r.total };
+    if (r.ran === r.total && r.stopped === undefined) return out;
+    const stop = stopNameOf(r.note, r.error);
+    if (stop) out.stop = stop;
+    if (r.note?.at !== undefined) out.at = r.note.at;
+    if (r.note?.statement !== undefined) out.statement = r.note.statement.trim().slice(0, 120);
+    return out;
+  }).sort((a, b) => (a.pkg < b.pkg ? -1 : a.pkg > b.pkg ? 1 : 0));
 }
 
 /**
@@ -265,8 +293,9 @@ export function coverageOf(
 /** The export as written: JSON, two-space indented, a file row a line, ending in a newline. */
 export function formatCoverage(c: TestsCoverage): string {
   const rows = (xs: unknown[]) => (xs.length === 0 ? "[]" : `[\n    ${xs.map((x) => JSON.stringify(x)).join(",\n    ")}\n  ]`);
-  const { files, areas, unmapped, ...head } = c;
+  const { files, areas, unmapped, stdlib_reach, ...head } = c;
   const lines = Object.entries(head).map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)}`);
   lines.push(`  "areas": ${rows(areas)}`, `  "files": ${rows(files)}`, `  "unmapped": ${JSON.stringify(unmapped)}`);
+  if (stdlib_reach !== undefined) lines.push(`  "stdlib_reach": ${rows(stdlib_reach)}`);
   return `{\n${lines.join(",\n")}\n}\n`;
 }

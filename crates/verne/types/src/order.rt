@@ -1,13 +1,16 @@
 //! The order Julia keeps a union's components in (#561, `specs/Order.antt`): `union_cmp`, Julia
 //! 1.14's `union_sort_cmp`. A comparison is 0 (less), 1 (equal) or 2 (greater).
 
+use crate::build_ids::{MODULE_COUNT, MODULE_LENS, MODULE_NAMES, MODULE_STARTS};
+use crate::builtins::{BOOL, DECL_MODULES, INT64, MODULE, SYMBOL, TYPENAME_COUNT};
 use crate::gmatch::copy_param;
 use crate::nodes::{is_dt, is_typeof};
-use crate::{decl_module, typename_module, typename_name, Decl, Node, Param, NO_WRAPPER};
+use crate::{decl_module, typename_module, typename_name, Decl, Node, Param, NO_WRAPPER, UNMODELLED_SIZE};
 
 ghost { use Rattle.types.specs.Nodes as nd };
 ghost { use Rattle.types.specs.Order as so };
 ghost { from native.List use length, drop, get_elem? };
+ghost { from Rattle.base.specs use last_start };
 
 /// `strcmp` on bytes (`so.str_cmp`).
 pub fn str_cmp(a: &[u8], b: &[u8]) -> u8
@@ -66,6 +69,43 @@ fn decl_singleton(ds: &[Decl], d: u32) -> bool
     ((ds[k].flags / 8) % 2 == 1) & (ds[k].size == 0)
 }
 
+/// Whether every type of `hs` is isbits (`so.all_bits`).
+fn all_bits(store: &[Node], ds: &[Decl], hs: &[u32]) -> bool
+    ensures { result ≡ so.all_bits store.now ds.now hs.now }
+{
+    match hs.split_first() {
+        None => true,
+        Some((h, rest)) => isbits(store.len(), store, ds, *h) & all_bits(store, ds, rest),
+    }
+}
+
+/// Whether every type of `hs` is a singleton (`so.all_single`).
+fn all_single(store: &[Node], ds: &[Decl], hs: &[u32]) -> bool
+    ensures { result ≡ so.all_single store.now ds.now hs.now }
+{
+    match hs.split_first() {
+        None => true,
+        Some((h, rest)) => singleton(store.len(), store, ds, *h) & all_single(store, ds, rest),
+    }
+}
+
+/// A struct's flags and size, from whether it is mutable and its field types `hs` (`so.struct_flags`,
+/// #3260), as rc1's `jl_compute_field_offsets` sets `isbitstype`: a mutable struct is mutable (4); an
+/// immutable one whose fields are all isbits is isbits (8), with size 0 when every field is a singleton
+/// (so it is one), else `UNMODELLED_SIZE`; any other (a field that is a `Union`, abstract, `String`) has
+/// neither, `(0, 0)`.
+pub fn struct_flags(store: &[Node], ds: &[Decl], m: bool, hs: &[u32]) -> (u32, u32)
+    ensures { result ≡ so.struct_flags store.now ds.now m hs.now }
+{
+    if m {
+        return (4, 0);
+    }
+    if !all_bits(store, ds, hs) {
+        return (0, 0);
+    }
+    if all_single(store, ds, hs) { (8, 0) } else { (8, UNMODELLED_SIZE) }
+}
+
 /// Whether type `h` is isbits, in at most `f` steps (`so.isbits`).
 pub fn isbits(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool
     ensures { result ≡ so.isbits f store.now ds.now h }
@@ -120,25 +160,107 @@ pub fn singleton(f: usize, store: &[Node], ds: &[Decl], h: u32) -> bool
     }
 }
 
-/// A datatype's module (`so.dt_module`): an instance's type name's (#1377), another declaration's own
-/// (`decl_module`, #1450), any other's `Core`.
+/// Module `m` of the build-id table's full name (`so.sys_module_name`), as `Base.GMP` (#1610); empty past it.
+pub fn sys_module_name(m: usize) -> Vec<u8>
+    ensures { result ≡ so.sys_module_name m }
+{
+    let start = if m < MODULE_STARTS.len() { MODULE_STARTS[m] as usize } else { 0 };
+    let len = if m < MODULE_LENS.len() { MODULE_LENS[m] as usize } else { 0 };
+    let mut name: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    // At most `len` bytes, and none past the table's end, as `take` of `drop` gives them.
+    while (k < len) & (start + k < MODULE_NAMES.len()) {
+        name.push((MODULE_NAMES[start + k] % 256) as u8);
+        k += 1;
+    }
+    name
+}
+
+/// The position after `n`'s last `.`, 0 for none (`last_start 0 0`, as `base::values`' own).
+fn seg_start(n: &[u8]) -> usize
+    ensures { result ≡ last_start 0 0 n.now }
+    ensures within { result ≤ length n.now }
+{
+    let mut s: usize = 0;
+    let mut i: usize = 0;
+    for &c in n {
+        i += 1;
+        if c == 46 {
+            s = i;
+        }
+    }
+    s
+}
+
+/// What follows `n`'s last `.`, all of it with none (`so.bare`): `GMP` of `Base.GMP`.
+pub fn bare(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ so.bare n.now }
+{
+    let k = seg_start(n);
+    let (_, rest) = n.split_at(k);
+    rest.to_vec()
+}
+
+/// A program's declaration's module's name (`so.decl_home`, #3265), as rc1's `datatype_module_name` reads
+/// it: its type name's module where the build-id table holds it, else the last part of what it prints
+/// after (`M` of `Main.M.`), else `Core`.
+pub fn decl_home(x: &Decl) -> Vec<u8>
+    ensures { result ≡ so.decl_home x.now }
+{
+    let m = x.name_module as usize;
+    if m < MODULE_COUNT {
+        return bare(&sys_module_name(m));
+    }
+    if x.qual.len() == 0 {
+        return b"Core".to_vec();
+    }
+    let (front, _) = x.qual.split_at(x.qual.len() - 1);
+    bare(front)
+}
+
+/// A datatype's module (`so.dt_module`): a builtin instance's type name's (#1377), a builtin declaration's
+/// own (`decl_module`, #1450), a program's declaration's and its instances' `decl_home` (#3265), any
+/// other's `Core`.
 pub fn dt_module(ds: &[Decl], n: &Node) -> Vec<u8>
     ensures { result ≡ so.dt_module ds.now n.now }
 {
     if let Node::Nominal(d) = n {
         let k = *d as usize;
         if k < ds.len() {
-            if ds[k].wrapper != NO_WRAPPER {
-                return typename_module(ds[k].wrapper as usize);
+            let w = ds[k].wrapper;
+            if w != NO_WRAPPER {
+                if (w as usize) < TYPENAME_COUNT {
+                    return typename_module(w as usize);
+                }
+                return decl_home(&ds[k]);
             }
-            return decl_module(k);
+            if k < DECL_MODULES.len() {
+                return decl_module(k);
+            }
+            return decl_home(&ds[k]);
         }
     }
     b"Core".to_vec()
 }
 
-/// A datatype's name (`so.dt_name`): an instance's type name's (#1377), any other declaration's own,
-/// `Any`, or `Tuple`.
+/// A name up to its first `{` (`so.name_head`): `P` of `P{Int64}`.
+pub fn name_head(n: &[u8]) -> Vec<u8>
+    ensures { result ≡ so.name_head n.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n.len() {
+        if n[i] == 123 {
+            return out;
+        }
+        out.push(n[i]);
+        i += 1;
+    }
+    out
+}
+
+/// A datatype's name (`so.dt_name`): a builtin instance's type name's (#1377), a program's instance's
+/// printed name up to its parameters (#3265), any other declaration's own, `Any`, or `Tuple`.
 pub fn dt_name(ds: &[Decl], n: &Node) -> Vec<u8>
     ensures { result ≡ so.dt_name ds.now n.now }
 {
@@ -147,10 +269,13 @@ pub fn dt_name(ds: &[Decl], n: &Node) -> Vec<u8>
         Node::Nominal(d) => {
             let k = *d as usize;
             if k < ds.len() {
-                if ds[k].wrapper == NO_WRAPPER {
+                let w = ds[k].wrapper;
+                if w == NO_WRAPPER {
                     out.extend_from_slice(&ds[k].name);
+                } else if (w as usize) < TYPENAME_COUNT {
+                    out = typename_name(w as usize);
                 } else {
-                    out = typename_name(ds[k].wrapper as usize);
+                    out = name_head(&ds[k].name);
                 }
             }
         }
@@ -229,6 +354,8 @@ pub fn value_rank(p: &Param) -> usize
         Param::BoolValue(_) => 0,
         Param::IntValue(_) => 1,
         Param::SymValue(_) => 2,
+        Param::Bits(_, _) => 2,
+        Param::ModuleValue(_, _) => 2,
         Param::Syms(_) => 3,
         _ => 4,
     }
@@ -264,7 +391,22 @@ pub fn value_cmp(p: &Param, q: &Param) -> u8
         }
         (Param::SymValue(a), Param::SymValue(b)) => str_cmp(a, b),
         (Param::Syms(a), Param::Syms(b)) => num_cmp(a.len(), b.len()),
+        (Param::Bits(_, a), Param::Bits(_, b)) => str_cmp(a, b),
         _ => num_cmp(value_rank(p), value_rank(q)),
+    }
+}
+
+/// A value's type's declaration, for a value of a declared type (`so.value_decl`, #2058).
+pub fn value_decl(p: &Param) -> Option<u32>
+    ensures { result ≡ so.value_decl p.now }
+{
+    match p {
+        Param::IntValue(_) => Some(INT64),
+        Param::BoolValue(_) => Some(BOOL),
+        Param::SymValue(_) => Some(SYMBOL),
+        Param::Bits(d, _) => Some(*d),
+        Param::ModuleValue(_, _) => Some(MODULE),
+        _ => None,
     }
 }
 
@@ -298,6 +440,9 @@ pub trait View<P> {
 
     fn unwrap(&self, p: &P) -> P
         ensures { result ≡ so.View.unwrap (view self.now) p.now };
+
+    fn decl(&self, d: u32) -> P
+        ensures { result ≡ so.View.decl (view self.now) d };
 }
 
 /// `so.opt_cmp` of `so.cmp_by` with fuel `f`.
@@ -365,10 +510,30 @@ pub fn cmp_by<P: Drop, V: View<P>>(v: &V, f: usize, a: &P, b: &P) -> u8
     }
     match v.value(a) {
         Some(p) => match v.value(b) {
-            Some(q) => value_cmp(&p, &q),
+            Some(q) => value_by(v, k, &p, &q),
             None => 1,
         },
         None => 1,
+    }
+}
+
+/// Two values, with fuel `f` for their types (`so.value_by`, #2058): two values of declared types by
+/// their types first, then by `value_cmp`.
+fn value_by<P: Drop, V: View<P>>(v: &V, f: usize, p: &Param, q: &Param) -> u8
+    ensures { result ≡ so.value_by (V-View.view v.now) (λ x y. so.cmp_by (V-View.view v.now) f x y) p.now q.now }
+{
+    match value_decl(p) {
+        Some(d) => match value_decl(q) {
+            Some(e) => {
+                if d == e {
+                    value_cmp(p, q)
+                } else {
+                    name_by(v, f, &v.decl(d), &v.decl(e))
+                }
+            }
+            None => value_cmp(p, q),
+        },
+        None => value_cmp(p, q),
     }
 }
 
@@ -449,6 +614,10 @@ impl<'a> View<Param> for ParamView<'a> {
 
     fn unwrap(&self, p: &Param) -> Param {
         copy_param(p)
+    }
+
+    fn decl(&self, d: u32) -> Param {
+        Param::Declared(d)
     }
 }
 

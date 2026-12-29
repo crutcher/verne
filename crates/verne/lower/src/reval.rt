@@ -6,19 +6,20 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use crate::{copy_ptype, PType};
 use core::marker::Model;
 use eval::process::{self, BindingKind, Process};
-use eval::store::globals_of;
+use eval::store::{defs_of, globals_of};
+use eval::store;
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::linearize::{any_kw, classify, core_callable, core_callee, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
+use crate::linearize::{any_kw, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
 use ir::linear::LTarget;
 use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Reval as rv };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
-ghost { from Rattle.base.specs use int };
+ghost { from Rattle.base.specs use int, unsupported };
 ghost { from text.TextBytes use bytes };
 ghost { use Rattle.lower.specs.Lower as lw };
 ghost { from Rattle.eval.specs.EvalIr use core_name };
@@ -55,16 +56,18 @@ impl Model for Stop {
     ghost Starved = { rv.s_starved };
 }
 
-/// The locals and the process (`rv.RState`).
+/// The locals, the process, and the store's version it runs at (`rv.RState`).
 #[derive(Drop)]
 pub struct RState {
     pub locals: Vec<Option<Value>>,
     pub process: Process,
+    /// The version handle (#2878): what a call reads, as the machine's frame's `at`.
+    pub at: u64,
 }
 
 impl Model for RState {
     ghost Value = { rv.RState };
-    ghost RState = { λ locals process. record { locals = locals; process = process } };
+    ghost RState = { λ locals process at. record { locals = locals; process = process; at = at } };
 }
 
 /// The bindings' names, whether a loop encloses, and the index's target (`rv.RCtx`).
@@ -78,12 +81,15 @@ pub struct RCtx {
     pub elem: Value,
     /// The values bound to names (#1235), the innermost first.
     pub ssa: Vec<(Vec<u8>, Value)>,
+    /// The exception the innermost catch block around the node handles (#1637), if any.
+    pub caught: Option<Box<Exception>>,
 }
 
 impl Model for RCtx {
     ghost Value = { rv.RCtx };
     ghost RCtx = {
-        λ names in_loop target pos count elem ssa. record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa }
+        λ names in_loop target pos count elem ssa caught.
+            record { names = names; in_loop = in_loop; target = target; pos = pos; count = count; elem = elem; ssa = ssa; caught = caught }
     };
 }
 
@@ -119,7 +125,7 @@ fn with_ssa_r(c: &RCtx, x: Vec<u8>, w: Value) -> RCtx
     for p in &c.ssa {
         ssa.push((copy(&p.0), p.1.clone()));
     }
-    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa }
+    RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa, caught: c.caught.clone() }
 }
 
 
@@ -164,11 +170,13 @@ pub fn dup_res(r: &Res) -> Res
         Res::Void => Res::Void,
         Res::FnDecl(f) => Res::FnDecl(copy(f)),
         Res::TypeDecl(t, s) => Res::TypeDecl(copy(t), match s { Some(x) => Some(copy(x)), None => None }),
-        Res::StructDecl(at, t, s, m, ns, ts, dc) => Res::StructDecl(*at, copy(t), match s { Some(x) => Some(copy(x)), None => None }, *m, ir::copy_names(ns), copy_types(ts), *dc),
+        Res::StructDecl(at, t, s, m, ns, ts, dc) => Res::StructDecl(*at, copy(t), copy_ptype(s), *m, ir::copy_names(ns), copy_types(ts), *dc),
         Res::New(t, ns, cs) => Res::New(copy(t), ir::copy_names(ns), crate::linearize::copy_flags(cs)),
         Res::Method(f, at, ns, ts, b) => Res::Method(copy(f), *at, copy_names(ns), copy_types(ts), Box::new(dup_res(b))),
         Res::Closure(f, at, ns, ts, cs, b) => Res::Closure(copy(f), *at, copy_names(ns), copy_types(ts), copy_caps(cs), Box::new(dup_res(b))),
         Res::More(f, at, ns, ts, cs, p) => Res::More(copy(f), *at, copy_names(ns), copy_types(ts), copy_caps(cs), Box::new((p.0, dup_res(&p.1)))),
+        Res::ClosureNew(t, cs) => Res::ClosureNew(copy(t), copy_caps(cs)),
+        Res::Types(r) => Res::Types(Box::new(dup_res(r))),
         Res::Const(x) => Res::Const(copy(x)),
         Res::Top(x) => Res::Top(copy(x)),
         Res::Gtype(x) => Res::Gtype(copy(x)),
@@ -189,7 +197,7 @@ pub fn copy_caps(cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, usize, usize)>
 }
 
 /// Parameters' types, copied.
-fn copy_types(ts: &[Option<PType>]) -> Vec<Option<PType>>
+pub(crate) fn copy_types(ts: &[Option<PType>]) -> Vec<Option<PType>>
     ensures { result ≡ ts.now }
 {
     let mut out: Vec<Option<PType>> = Vec::new();
@@ -293,7 +301,7 @@ fn value_call_r(v: Value, vs: Vec<Value>, s: &mut RState) -> Flow<Value>
     match eval::builtins::builtin_of(&v) {
         Some(n) => invoke_r(&n, vs, s),
         None => match &v {
-            Value::Type(_, _) => flow_of(eval::eval_ir::bare_ctor(&v, &vs, &mut s.process.defs)),
+            Value::Type(_, _) => flow_of(eval::eval_ir::bare_ctor(&v, &vs, s.at, &mut s.process.store.defs)),
             _ => Flow::Stop(Stop::Threw(base::values::not_callable(&v, vs))),
         },
     }
@@ -326,7 +334,7 @@ fn callee_r(c: &RCtx, g: &Res, s: &RState) -> Outcome
     ensures { result ≡ rv.callee_r c.now g.now s.now }
 {
     match g {
-        Res::Global(x) => eval::eval_ir::read_global(x, &s.process),
+        Res::Global(x) => eval::eval_ir::read_global(s.at, x, &s.process),
         Res::Slot(k) => local_r(c, *k, s),
         Res::SsaRef(x) => match ssa_val(x, &c.ssa) {
             Some(w) => Outcome::Ok(w),
@@ -391,6 +399,9 @@ fn core_call_r(f: u64, c: &RCtx, g: Vec<u8>, rev: Vec<Res>, s: &mut RState) -> F
         return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
     let vals = values_r(f, c, rev, s);
+    if where_name(&g) {
+        return where_vals(&g, vals, s);
+    }
     call_vals(&core_callee(true, g), vals, s)
 }
 
@@ -605,7 +616,7 @@ fn kw_res(o: Outcome, nv: &Value, pv: &[Value], s: &RState) -> Flow<Value>
     ensures { result ≡ (rv.kw_res o nv.now pv.now s.now).0 }
 {
     match o {
-        Outcome::Ok(fv) => flow_of(eval::keywords::kw_call(&s.process.defs.decls, &fv, nv, pv)),
+        Outcome::Ok(fv) => flow_of(eval::keywords::kw_call(&defs_of(&s.process).decls, &fv, nv, pv)),
         Outcome::Thrown(y) => Flow::Stop(Stop::Threw(y)),
     }
 }
@@ -666,13 +677,33 @@ fn tuple_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     call_vals(b"tuple", vals, s)
 }
 
+/// `[a, b, ...]` (`rv.vect_r`, #2060): `Base.vect` of the values.
+fn vect_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.vect_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.vect_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let vals = values_r(f, c, rev, s);
+    call_vals(b"vect", vals, s)
+}
+
 /// A call of `Core.apply_type` on the values (`rv.apply_vals`, #740): on the process's definitions.
 fn apply_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.apply_vals (vals, s.old)).0 }
     ensures state { s.new ≡ (rv.apply_vals (vals, s.old)).1 }
 {
     match vals {
-        Flow::Val(vs) => flow_of(eval::reflect::apply_type_d(&vs, &mut s.process.defs)),
+        Flow::Val(vs) => flow_of(eval::reflect::apply_type_d(&vs, &mut s.process.store.defs)),
+        Flow::Stop(sx) => Flow::Stop(sx),
+    }
+}
+
+/// `Core.TypeVar` or `Core.UnionAll` named `n` on the values (`rv.where_vals`, #3012), as `eval_ir` runs them.
+fn where_vals(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.where_vals n.now (vals, s.old)).0 }
+    ensures state { s.new ≡ (rv.where_vals n.now (vals, s.old)).1 }
+{
+    match vals {
+        Flow::Val(vs) => flow_of(eval::params::where_op(n, &vs, &mut s.process.store.defs)),
         Flow::Stop(sx) => Flow::Stop(sx),
     }
 }
@@ -748,7 +779,10 @@ fn indices_r(f: u64, c: &RCtx, t: &Value, k: u64, m: u64, rev: Vec<Res>, s: &mut
     match rest.pop() {
         None => Flow::Val(Vec::new()),
         Some(i) => {
-            let at = RCtx { names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa) };
+            let at = RCtx {
+                names: copy_names(&c.names), in_loop: c.in_loop, target: Some(t.clone()), pos: k, count: m, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
+                caught: c.caught.clone(),
+            };
             match reval(f, &at, i, s) {
                 Flow::Val(v) => {
                     let more = indices_r(f, c, t, k.saturating_add(1), m, rest, s);
@@ -816,7 +850,7 @@ fn global_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
             return index_end_r(b"firstindex", t, c, s);
         }
     }
-    flow_of(eval::eval_ir::read_global(x, &s.process))
+    flow_of(eval::eval_ir::read_global(s.at, x, &s.process))
 }
 
 /// Locals made undefined (`rv.undefine`).
@@ -845,7 +879,7 @@ fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow<Value>
     ensures state { s.new ≡ (rv.store_global x.now v s.old).1 }
 {
     if process::assignable(process::find(globals_of(&s.process), x)) {
-        process::assign(&mut s.process.globals, x, v.clone());
+        process::assign(&mut s.process.store.globals, x, v.clone());
         Flow::Val(v)
     } else {
         match eval::reflect::store_typed(x, &v, &mut s.process) {
@@ -1039,7 +1073,10 @@ fn while_r(fuel: u64, f: u64, c: &RCtx, k: &Res, body: &Res, s: &mut RState) -> 
     }
     match reval(f, c, dup_res(k), s) {
         Flow::Val(Value::Bool(true)) => {
-            let inner = RCtx { names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa) };
+            let inner = RCtx {
+                names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
+                caught: c.caught.clone(),
+            };
             match reval(f, &inner, dup_res(body), s) {
                 Flow::Val(_) => while_r(fuel - 1, f, c, k, body, s),
                 Flow::Stop(Stop::Continued) => while_r(fuel - 1, f, c, k, body, s),
@@ -1264,6 +1301,7 @@ fn iter_r(fuel: u64, f: u64, c: &RCtx, later: bool, iv: &Value, body: &Res, n: V
                                     Flow::Val(sv) => {
                                         let inner = RCtx {
                                             names: copy_names(&c.names), in_loop: true, target: c.target.clone(), pos: c.pos, count: c.count, elem: ev, ssa: copy_ssa_r(&c.ssa),
+                                            caught: c.caught.clone(),
                                         };
                                         match reval(f, &inner, dup_res(body), s) {
                                             Flow::Val(_) => next_r(fuel - 1, f, c, later, iv, body, sv, s),
@@ -1312,6 +1350,120 @@ fn for_r(f: u64, c: &RCtx, later: bool, it: &Res, body: &Res, s: &mut RState) ->
     }
 }
 
+/// The context of a catch block that handles `y` (`rv.caught_r`).
+fn caught_r(c: &RCtx, y: Exception) -> RCtx
+    ensures { result ≡ rv.caught_r c.now y }
+{
+    RCtx {
+        names: copy_names(&c.names), in_loop: c.in_loop, target: c.target.clone(), pos: c.pos, count: c.count, elem: c.elem.clone(), ssa: copy_ssa_r(&c.ssa),
+        caught: Some(Box::new(y)),
+    }
+}
+
+/// After a `try`'s body gave `v`: the `else`'s value, if there is one, or `v` (`rv.else_r`).
+fn else_r(f: u64, c: &RCtx, v: Value, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.else_r (rv.reval f) c.now v (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.else_r (rv.reval f) c.now v (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Flow::Val(v),
+        Some(x) => reval(f, c, x, s),
+    }
+}
+
+/// `try`'s body, its `catch` block and its `else`, if any (`rv.catch_r`, #1637): the body's value goes on to
+/// the `else`; a throw a program may catch (`eval_ir::catchable`, #2240) goes to the catch block, which
+/// handles it; anything else leaves as it came.
+fn catch_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.catch_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.catch_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => unreachable_r(),
+        Some(body) => catch_body(f, c, body, rest, s),
+    }
+}
+
+/// `catch_r` after its body was taken from the arguments, the rest reversed in `rev`.
+fn catch_body(f: u64, c: &RCtx, body: Res, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.catch_r (rv.reval f) c.now (body ∷ reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.catch_r (rv.reval f) c.now (body ∷ reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    let Some(arm) = rest.pop() else { return unreachable_r() };
+    match reval(f, c, body, s) {
+        Flow::Val(v) => else_r(f, c, v, rest, s),
+        Flow::Stop(Stop::Threw(y)) => {
+            if eval::eval_ir::catchable(&y) {
+                let inner = caught_r(c, y);
+                reval(f, &inner, arm, s)
+            } else {
+                Flow::Stop(Stop::Threw(y))
+            }
+        }
+        Flow::Stop(Stop::Broke(w)) => Flow::Stop(Stop::Broke(w)),
+        Flow::Stop(Stop::Continued) => Flow::Stop(Stop::Continued),
+        Flow::Stop(Stop::Returned(w)) => Flow::Stop(Stop::Returned(w)),
+        Flow::Stop(Stop::Starved) => Flow::Stop(Stop::Starved),
+    }
+}
+
+/// `try` with a `finally` (`rv.finally_r`, #2091): the `try` part, then the block, then the way the `try`
+/// part ended, unless the block ends otherwise. After a throw a program may catch, the block runs handling
+/// it, and it is thrown again; a throw no program may catch, or running out of fuel, leaves at once.
+fn finally_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.finally_r (rv.reval f) c.now (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.finally_r (rv.reval f) c.now (reverse rev) s.old).1 }
+{
+    if rev.len() != 2 {
+        return unreachable_r();
+    }
+    let mut rest = rev;
+    let Some(inner) = rest.pop() else { return unreachable_r() };
+    let Some(blk) = rest.pop() else { return unreachable_r() };
+    match reval(f, c, inner, s) {
+        Flow::Stop(Stop::Threw(y)) => {
+            if eval::eval_ir::catchable(&y) {
+                let inner_c = caught_r(c, y.clone());
+                match reval(f, &inner_c, blk, s) {
+                    Flow::Val(_) => Flow::Stop(Stop::Threw(y)),
+                    other => other,
+                }
+            } else {
+                Flow::Stop(Stop::Threw(y))
+            }
+        }
+        Flow::Stop(Stop::Starved) => Flow::Stop(Stop::Starved),
+        fl => match reval(f, c, blk, s) {
+            Flow::Val(_) => fl,
+            other => other,
+        },
+    }
+}
+
+/// `the_exception` (`rv.the_exc_r`): the value a catch block sees for the exception it handles, as eval's
+/// `the_exception` gives it (`eval::reflect::exception_value`, #2898).
+fn the_exc_r(c: &RCtx, s: &RState) -> Flow<Value>
+    ensures { result ≡ (rv.the_exc_r c.now s.now).0 }
+{
+    match &c.caught {
+        Some(y) => match eval::reflect::exception_value(eval::store::seals_of(&s.process), y, defs_of(&s.process)) {
+            Some(v) => Flow::Val(v),
+            None => Flow::Stop(Stop::Threw(Exception::Refused(1563))),
+        },
+        None => Flow::Stop(Stop::Threw(Exception::Refused(1561))),
+    }
+}
+
+/// What lowering leaves `unreachable`, which throws `Unsupported` when it is reached.
+fn unreachable_r() -> Flow<Value>
+    ensures { result ≡ rv.threw unsupported }
+{
+    Flow::Stop(Stop::Threw(Exception::Unsupported))
+}
+
 /// An inner node, by its head (`rv.node_r`).
 fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.node_r f (rv.reval f) c.now h (reverse rev) s.old).0 }
@@ -1331,11 +1483,11 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Valu
         if_r(f, c, rev, s)
     } else if same_head(h, Head::Token(TokenKind::KwWhile)) {
         if rev.len() != 2 {
-            return Flow::Stop(Stop::Threw(Exception::Unsupported));
+            return unreachable_r();
         }
         let mut rest = rev;
-        let Some(k) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
-        let Some(body) = rest.pop() else { return Flow::Stop(Stop::Threw(Exception::Unsupported)) };
+        let Some(k) = rest.pop() else { return unreachable_r() };
+        let Some(body) = rest.pop() else { return unreachable_r() };
         while_r(f, f, c, &k, &body, s)
     } else if same_head(h, Head::Token(TokenKind::KwBreak)) {
         break_r(f, c, rev, s)
@@ -1353,8 +1505,16 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Valu
         dot_r(f, c, rev, s)
     } else if same_head(h, Head::StringLit) {
         string_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::KwCatch)) {
+        catch_r(f, c, rev, s)
+    } else if same_head(h, Head::Token(TokenKind::KwTry)) {
+        the_exc_r(c, s)
+    } else if same_head(h, Head::Token(TokenKind::KwFinally)) {
+        finally_r(f, c, rev, s)
+    } else if same_head(h, Head::Vect) {
+        vect_r(f, c, rev, s)
     } else {
-        Flow::Stop(Stop::Threw(Exception::Unsupported))
+        unreachable_r()
     }
 }
 

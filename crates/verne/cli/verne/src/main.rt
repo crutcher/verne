@@ -3,8 +3,8 @@
 //! stderr and the exit status, told to this wrapper's binding (`Writes`, a `Teller`) as the program
 //! runs. This wrapper only reads the arguments, the working directory, the one file that
 //! `cli::session::wanted_file` names, which of that path's prefixes is the home directory (`home_tags`),
-//! and each file the program `include`s, when the session asks for it (`serving`), and performs the
-//! effects in order. It is proved never to panic.
+//! and each file the program `include`s or package it loads, when the session asks for it (`serving`), the
+//! stdlib directory (`stdlib_dir`), and performs the effects in order. It is proved never to panic.
 //!
 //! **Development mode** (#2879): with `VERNE_DEV=1` in the environment, a run that fails is followed, on
 //! stderr and after rc1's report, by lines that start `verne dev:`: the evaluator, the refusal's code with
@@ -14,10 +14,10 @@
 
 use base::values::{Exception, Outcome};
 use cli::Ending;
-use cli::session::{asked_file, file_reply, open, root_of, step, step_to, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
+use cli::session::{asked_file, file_reply, open, root_of, step_to, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
 use platform::Reference;
 use refusal_registry::REGISTRY_TSV;
-use semantics::profile::{Effects, Platform, Root};
+use semantics::profile::{Platform, Root};
 use show::{Show, Text};
 use std::env;
 use std::ffi::RefOsStr;
@@ -153,36 +153,22 @@ fn binding(p: Platform) -> Reference {
     }
 }
 
-/// Performs a session's effects to its exit status, as the `cli` `Semantics` profile's effect mode says
-/// (#1688): `Eager`, the binary's, performs each as soon as `step_to` tells it; `Collect` keeps them all
-/// (`step`, the collecting binding) and performs them at the end. The effects are the same either way.
-/// Before each step, a file the session asks for is read (`serving`). It loops for as long as the program
-/// runs, which may be for ever.
+/// Performs a session's effects to its exit status, each as soon as `step_to` tells it, through `Writes`,
+/// the binary's binding (#921). Which binding a host gives a run is its choice of effect mode (#2415):
+/// this one performs each effect as told; the drivers and tests keep them (the collecting binding,
+/// `step`). The effects are the same either way. Before each step, a file the session asks for is read
+/// (`serving`). It loops for as long as the program runs, which may be for ever.
 #[partial]
 #[never_panics]
 #[unconfined]
 fn perform(first: Stage, dev: bool) -> Writes {
     let mut writes = Writes { code: 0, dev, report: Vec::new(), thrown: None };
     let mut next = Some(first);
-    match semantics::profile::cli().effects {
-        Effects::Eager => {
-            while let Some(stage) = next {
-                let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
-                let (w, rest) = step_to(MOVES, stage, writes, &mut host);
-                writes = w;
-                next = rest;
-            }
-        }
-        Effects::Collect => {
-            let mut all: Vec<Effect> = Vec::new();
-            while let Some(stage) = next {
-                let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
-                let (mut some, rest) = step(MOVES, stage, &mut host);
-                all.append(&mut some);
-                next = rest;
-            }
-            writes.tell(all);
-        }
+    while let Some(stage) = next {
+        let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
+        let (w, rest) = step_to(MOVES, stage, writes, &mut host);
+        writes = w;
+        next = rest;
     }
     writes
 }
@@ -406,6 +392,59 @@ fn dev_note(report: &[u8], evaluator: &[u8], thrown: &Option<Vec<u8>>) -> Vec<u8
     out
 }
 
+/// Where the pinned stdlib is in a Bazel runfiles tree (#2967): `//bazel/julia:stdlib`, which
+/// `//crates/verne/cli/verne:verne_lib` carries.
+const RUNFILES_STDLIB: &[u8] = b"/_main/bazel/julia/stdlib";
+
+/// Whether `path` names a directory.
+#[never_panics]
+#[unconfined]
+fn is_dir(path: &[u8]) -> bool {
+    match fs::metadata(RefPath::new(RefOsStr::from_bytes(path))) {
+        Ok(status) => status.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// The stdlib directory the program's `using`s load packages from (#2355, layer 6b; #2967): `VERNE_STDLIB`,
+/// else the pinned stdlib in Bazel's runfiles, the first that is a directory of `RUNFILES_DIR`'s tree (under
+/// `bazel run` and in tests) and the tree beside the binary as it was run, `ARGV0.runfiles` (a `bazel-bin`
+/// binary run by its path; a relative `ARGV0` is made absolute by `cwd`). Else none, and every package is
+/// refused as before. A binary found through `PATH` has a bare name for `ARGV0`, so it needs `VERNE_STDLIB`.
+#[never_panics]
+#[unconfined]
+fn stdlib_dir(args: &[Vec<u8>], cwd: &Option<Vec<u8>>) -> Vec<u8> {
+    if let Some(dir) = env::var_bytes(b"VERNE_STDLIB") {
+        return dir.to_vec();
+    }
+    if let Some(dir) = env::var_bytes(b"RUNFILES_DIR") {
+        let mut lib = dir.to_vec();
+        lib.extend_from_slice(RUNFILES_STDLIB);
+        if is_dir(&lib) {
+            return lib;
+        }
+    }
+    let Some(argv0) = args.first() else {
+        return Vec::new()
+    };
+    let mut lib: Vec<u8> = Vec::new();
+    if argv0.first() != Some(&b'/') {
+        let Some(dir) = cwd else {
+            return Vec::new()
+        };
+        lib.extend_from_slice(dir);
+        lib.push(b'/');
+    }
+    lib.extend_from_slice(argv0);
+    lib.extend_from_slice(b".runfiles");
+    lib.extend_from_slice(RUNFILES_STDLIB);
+    if is_dir(&lib) {
+        lib
+    } else {
+        Vec::new()
+    }
+}
+
 #[never_panics]
 #[unconfined]
 fn main() -> u8 {
@@ -427,6 +466,7 @@ fn main() -> u8 {
             }
         }
     };
+    let lib = stdlib_dir(&args, &cwd);
     // The interpreter recurses along a node's arguments, and a file's top level is one node: its own
     // thread's stack of 1 GiB (reserved, not used until needed) runs millions of statements (#310).
     // Development mode (#2879): after a failed run's report, what this host can tell of it.
@@ -438,7 +478,7 @@ fn main() -> u8 {
     let (status, _) = thread::join_with_stack(
         1 << 30,
         || {
-            let writes = perform(open(&args, &cwd, &tags, &read), dev);
+            let writes = perform(open(&lib, &args, &cwd, &tags, &read), dev);
             if dev && writes.code != 0 {
                 let _ = io::write_all(2, &dev_note(&writes.report, evaluator, &writes.thrown));
             }

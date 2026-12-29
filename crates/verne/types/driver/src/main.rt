@@ -2,13 +2,13 @@
 
 use driver::{hex_bytes, lines, put_hex_bytes, read_all, words, write_all};
 use types::builtins::{BOOL, DATATYPE, FLOAT64, INT64, INT8, INTEGER, NOTHING, NUMBER, REAL, SIGNED, TYPEEQ, TYPENAME_ABSTRACTARRAY, TYPEOFBOTTOM, UNION, UNIONALL, UNITRANGE_INT64};
-use types::grefute::sub_closed;
+use types::grefute::refute_closed;
 use types::gsearch::search_open;
 use types::gsets::Verdict;
 use types::gsettle::{apply_g, apply_tuple_g, typeof_g, Settle};
-use types::gstore::{intern_g, union_all, GArg, GNode};
-use types::gunion::union_g;
-use types::gshow::show_open;
+use types::gstore::{avoids, intern_g, union_all, GArg, GNode};
+use types::gunion::{flatten_g, sort_g, union_g};
+use types::gshow::{closed_any, show_open};
 use types::normal::{tuple_of, union_of};
 use types::show::show_type;
 use types::flags::{is_concrete, is_dispatch_tuple};
@@ -18,7 +18,7 @@ use types::specific::more_specific;
 use types::well_formed;
 use types::type_of::{seeded, typeof_value};
 use base::values::{TyRef, Value};
-use dispatch::{dispatch, static_params, Dispatched, Entry};
+use dispatch::{dispatch, static_slots, Dispatched, Entry, Range};
 use types::layout::layout_of;
 use types::typehash::{hash_type, type_key, type_oid};
 use types::valuehash::{value_hash, value_hash1, value_oid};
@@ -323,7 +323,7 @@ fn dispatch_op(prog: &[u8], out: &mut Vec<u8>) {
             }
             let mut table: Vec<Entry> = Vec::new();
             for k in 0..n {
-                table.push(Entry { sig: TyRef::TyA(stack[base + k]), method: k as u32, min: k as u64 + 1, max: None });
+                table.push(Entry { sig: TyRef::TyA(stack[base + k]), method: k as u32, live: Range { first: k as u64 + 1, last: None } });
             }
             match dispatch(&store, &ds, &[], &table, n as u64 + 1, stack[stack.len() - 1]) {
                 Dispatched::Runs(k) => {
@@ -670,6 +670,20 @@ fn wrap_binders(store: &mut Vec<Node>, g: &mut Vec<GNode>, codes: &[u8], body: u
     body
 }
 
+/// The order of the arms decides which variable a call binds (#1485). The variables here are
+/// already bound indices, so we can flatten and sort but lack the free variables' bounds for
+/// `union_g`. An `Any` absorbs even an invariant occurrence that would change the diagonal rule.
+fn open_union(store: &[Node], ds: &[Decl], g: &mut Vec<GNode>, xs: &[u32]) -> Option<u32> {
+    let ms = flatten_g(store, g, xs)?;
+    for &m in &ms {
+        if closed_any(store, g, m) {
+            return Some(m);
+        }
+    }
+    let sorted = sort_g(store, ds, g, &ms);
+    u32::try_from(intern_g(g, GNode::GUnion(sorted))).ok()
+}
+
 /// An open body (#1230): leaves as in `build` (closed, in `store`), binder `k` outermost first
 /// (80 + k, its `BVar` counted from the innermost of `n`), the union of the top `m` (16 + m, m from 2
 /// to 4; `Union{x}` is `x`, so 17 changes nothing), a tuple of the top `m` (32 + m, m up to 4), a tuple
@@ -677,7 +691,7 @@ fn wrap_binders(store: &mut Vec<Node>, g: &mut Vec<GNode>, codes: &[u8], body: u
 /// `AbstractVector{top}` (96). Inner binders (#1518): 112 + c opens one with bound code `c` (`bounds`),
 /// 79 is the innermost open one, and 127 closes it over the top (`top where U`); a program that leaves
 /// one open doesn't read. Gives the body's handle in `g`.
-fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
+fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
     let mut stack: Vec<u32> = Vec::new();
     // The inner binders open (#1518), innermost last, by their bound codes.
     let mut inner: Vec<u8> = Vec::new();
@@ -717,7 +731,9 @@ fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) 
             if stack.len() < m {
                 continue;
             }
-            GNode::GUnion(stack.split_off(stack.len() - m))
+            let xs = stack.split_off(stack.len() - m);
+            stack.push(open_union(store, ds, g, &xs)?);
+            continue;
         } else if (kind == 2) & (m <= 4) {
             if stack.len() < m {
                 continue;
@@ -742,11 +758,22 @@ fn build_open(prog: &[u8], n: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) 
     stack.last().copied()
 }
 
+/// Whether each of the `n` parameters still occurs in the signature, as the evaluator's `define_open`
+/// asks of a method: a union that is `Any` can have lost one's last occurrence.
+fn parameters_present(g: &[GNode], body: u32, n: usize) -> bool {
+    for i in 0..n {
+        if avoids(g, body, i) {
+            return false;
+        }
+    }
+    true
+}
+
 /// `subenv p` (#1230): `p` is `n` (1 or 2), the binders' bound codes (outermost first, see `bounds`), a
 /// closed program for `a` (`build`'s, its top), 255, and an open program for `b`'s body
-/// (`build_open`). Prints `yes` and the binders' values found by `grefute::sub_closed` (`gsearch::search`),
-/// outermost first, each in hex; `no` where its refutation shows `a <: b` false (#1487); `refused` where
-/// it gives up; `error` for a program it can't read.
+/// (`build_open`). Prints `yes` with every readable binder value, outermost first, in hex.
+/// A missing value or an undecided match gives `refused`. A refutation gives `no` (#1487).
+/// A malformed program gives `error`.
 fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
     let ds = builtins();
     let Some(&n0) = prog.first() else {
@@ -774,23 +801,34 @@ fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
         return
     };
     let mut g: Vec<GNode> = Vec::new();
-    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
+    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };
+    let present = parameters_present(&g, body, n);
     let body = wrap_binders(&mut store, &mut g, &prog[1..1 + n], body);
-    match sub_closed(&mut store, &ds, &g, a, body) {
-        Verdict::Yes(env) => {
-            out.extend_from_slice(b"yes");
-            for &t in &env {
-                out.push(b' ');
+    // The wire answer has no representation for a missing slot.
+    if present {
+        let slots = types::gsearch::static_slots(&mut store, &ds, &g, a, body);
+        if slots.len() == n {
+            let mut answer = b"yes".to_vec();
+            for slot in slots {
+                let Some(t) = slot else {
+                    out.extend_from_slice(b"refused");
+                    return;
+                };
+                answer.push(b' ');
                 let mut shown: Vec<u8> = Vec::new();
                 show_type(&store, &ds, t, &mut shown);
-                put_hex_bytes(out, &shown);
+                put_hex_bytes(&mut answer, &shown);
             }
+            out.extend_from_slice(&answer);
+            return;
         }
+    }
+    match refute_closed(&mut store, &ds, &g, a, body) {
         Verdict::No => out.extend_from_slice(b"no"),
-        Verdict::GaveUp => out.extend_from_slice(b"refused"),
+        _ => out.extend_from_slice(b"refused"),
     }
 }
 
@@ -799,7 +837,7 @@ fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
 /// byte 255, and an open program for a `where` signature's body (`build_open`, as `subenv`'s). The table
 /// is the `where` signature (entry 0, live from world 1), then the others in order (entry `k` from world
 /// `k + 1`); the call is in world `m + 1`. Prints `runs k` (`dispatch::dispatch`), and for entry 0 its
-/// static parameters (`dispatch::static_params`), each in hex; `none`; `ambiguous`; `refused` where
+/// static parameters (`dispatch::static_slots`), each in hex; `none`; `ambiguous`; `refused` where
 /// dispatch gives up, or the body isn't a tuple as built (Julia may still make one of it); `bad` where a
 /// signature or the call isn't a tuple; `short` without enough types; `error` for a program it can't
 /// read.
@@ -831,7 +869,7 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
         return;
     }
     let mut g: Vec<GNode> = Vec::new();
-    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
+    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };
@@ -853,9 +891,7 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
             return;
         }
     }
-    // Julia makes `Union{Any, Type{T}}` `Any`, which drops `T`'s occurrence and so may make it diagonal;
-    // the body is built as it is written, so a union with `Any` is refused.
-    if any_absorbing(&store, &g) {
+    if !parameters_present(&g, body, n) {
         out.extend_from_slice(b"refused");
         return;
     }
@@ -865,18 +901,24 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
         return;
     }
     let mut table: Vec<Entry> = Vec::new();
-    table.push(Entry { sig: types::gnodes::open_ref(&g, sig), method: 0, min: 1, max: None });
+    table.push(Entry { sig: types::gnodes::open_ref(&g, sig), method: 0, live: Range { first: 1, last: None } });
     for k in 0..m {
-        table.push(Entry { sig: TyRef::TyA(stack[base + k]), method: k as u32 + 1, min: k as u64 + 2, max: None });
+        table.push(Entry { sig: TyRef::TyA(stack[base + k]), method: k as u32 + 1, live: Range { first: k as u64 + 2, last: None } });
     }
     let ct = stack[stack.len() - 1];
     let w = m as u64 + 1;
     match dispatch(&store, &ds, &g, &table, w, ct) {
         Dispatched::Runs(k) => {
+            let start = out.len();
             out.extend_from_slice(b"runs ");
             push_decimal(out, k as u64);
             if k == 0 {
-                for t in static_params(&mut store, &ds, &g, w, ct, &table[0]) {
+                for slot in static_slots(&mut store, &ds, &g, w, ct, &table[0]) {
+                    let Some(t) = slot else {
+                        out.truncate(start);
+                        out.extend_from_slice(b"refused");
+                        return;
+                    };
                     out.push(b' ');
                     let mut shown: Vec<u8> = Vec::new();
                     show_type(&store, &ds, t, &mut shown);
@@ -888,22 +930,6 @@ fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
         Dispatched::Ambiguous(_) => out.extend_from_slice(b"ambiguous"),
         Dispatched::GaveUp => out.extend_from_slice(b"refused"),
     }
-}
-
-/// Whether a union of the open store has `Any` among its members (`wdispatch_op`).
-fn any_absorbing(store: &[Node], g: &[GNode]) -> bool {
-    for n in g {
-        if let GNode::GUnion(xs) = n {
-            for &x in xs {
-                if let GNode::Closed(h) = &g[x as usize] {
-                    if let Node::Any = &store[*h as usize] {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
 }
 
 /// The declarations `subopen` reads with (#1518): the builtins, and `AbstractVector{L}` and
@@ -928,13 +954,13 @@ fn subopen_decls(store: &mut Vec<Node>) -> Vec<Decl> {
 
 /// One side of `subopen`: `n` (from `min` to 2), each binder's bound code, outermost first, and an open
 /// program for the body (`build_open`); the body wrapped in its binders.
-fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, g: &mut Vec<GNode>) -> Option<u32> {
+fn open_side(p: &[u8], min: usize, store: &mut Vec<Node>, ds: &[Decl], g: &mut Vec<GNode>) -> Option<u32> {
     let &n0 = p.first()?;
     let n = n0 as usize;
     if n < min || n > 2 || p.len() < 1 + n {
         return None;
     }
-    let body = build_open(&p[1 + n..], n, store, g)?;
+    let body = build_open(&p[1 + n..], n, store, ds, g)?;
     Some(wrap_binders(store, g, &p[1..1 + n], body))
 }
 
@@ -949,11 +975,11 @@ fn subopen_op(prog: &[u8], out: &mut Vec<u8>) {
     let mut store: Vec<Node> = Vec::new();
     let ds = subopen_decls(&mut store);
     let mut g: Vec<GNode> = Vec::new();
-    let Some(a) = open_side(&prog[..sep], 1, &mut store, &mut g) else {
+    let Some(a) = open_side(&prog[..sep], 1, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };
-    let Some(b) = open_side(&prog[sep + 1..], 0, &mut store, &mut g) else {
+    let Some(b) = open_side(&prog[sep + 1..], 0, &mut store, &ds, &mut g) else {
         out.extend_from_slice(b"error");
         return
     };

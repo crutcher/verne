@@ -1,16 +1,19 @@
 //! Defining functions (#654, `specs/Define.antt`): what `declare_function` and `define_method` do to the
 //! definitions. Each function is its spec's.
 
-use base::values::{Exception, TyRef, Value};
+use base::values::{Exception, Outcome, TyRef, Value};
 use lexer::scan::same;
-use types::builtins::{ANYTYPE, NO_SUPER, TYPEOFBOTTOM};
+use types::builtins::{ANYTYPE, BUILTIN, NO_SUPER, STRING, SYMBOL, TYPEOFBOTTOM, TYPENAME_COUNT, TYPENAME_FLAGS, TYPENAME_MODULES, TYPENAME_NAMEDTUPLE};
+use types::gstore::{GArg, GNode};
+use types::gshow::{closed_any, closed_bottom};
+use types::typename_name;
 use types::normal::tuple_of;
 use types::instances::type_eq;
 use types::meet::copy_node;
 use types::type_of::{declare_function, type_kind};
-use types::build_ids::MODULE_MAIN;
+use types::build_ids::{MODULE_BASE, MODULE_CORE, MODULE_MAIN};
 use types::{intern, Decl, Node, NO_MODULE, NO_WRAPPER};
-use dispatch::Entry;
+use dispatch::{Entry, Range};
 use crate::process::{BindingKind, Defs};
 use dispatch::new_cache;
 
@@ -70,10 +73,24 @@ pub fn home_module(q: &[u8]) -> u32
     if q.len() == 0 { MODULE_MAIN } else { NO_MODULE }
 }
 
-/// A new function's declaration, its type printed `typeof(QF)` for the qualifier `q` (#2353), and a world
-/// (`d.declare_defs`).
+/// A type declared in module `c` by `dc`, its type name's module as rc1's (`d.homed`, #3265): one that
+/// Base's source declares is Core's where Core exports its name (the prelude's blocks of rc1's `boot.jl`,
+/// Core's own source: Base, which uses Core, can't declare such a name itself), else Base's; one another
+/// module declares keeps `home_module`'s.
+pub fn homed(c: u32, dc: Decl) -> Decl
+    ensures { result ≡ d.homed c dc }
+{
+    if c != 1 {
+        return dc;
+    }
+    let mut out = dc;
+    out.name_module = if crate::base_names::is_core_export(&out.name) { MODULE_CORE } else { MODULE_BASE };
+    out
+}
+
+/// A new function's declaration, its type printed `typeof(QF)` for the qualifier `q` (#2353)
+/// (`d.declare_defs`). The caller advances the store's version (`store::append`, #2873).
 pub fn declare(defs: &mut Defs, f: &[u8], q: &[u8])
-    requires { pr.Defs.world defs.old + 1 < 2 ^ 64 }
     ensures { defs.new ≡ d.declare_defs defs.old f.now q.now }
 {
     let mut full: Vec<u8> = Vec::new();
@@ -81,24 +98,23 @@ pub fn declare(defs: &mut Defs, f: &[u8], q: &[u8])
     full.extend_from_slice(f);
     declare_function(&mut defs.decls, &full, false, home_module(q));
     defs.cache = new_cache();
-    defs.world = defs.world + 1;
 }
 
-/// A method of the function whose type is `dl`, live from the next world, running body `b`
-/// (`d.define_defs`): whether it was defined. The signature's nodes stay interned either way.
-pub fn define(defs: &mut Defs, c: Node, ts: Vec<u32>, b: usize, va: bool) -> bool
-    ensures { (defs.new, result) ≡ d.define_defs defs.old c ts b va }
+/// A method of the function whose type is `dl`, live from the version after `v`, the store's newest, running
+/// body `b` (`d.define_defs`): whether it was defined, when the caller advances the store's version
+/// (`store::append`, #2873). The signature's nodes stay interned either way.
+pub fn define(defs: &mut Defs, c: Node, ts: Vec<u32>, b: usize, va: bool, v: u64) -> bool
+    ensures { (defs.new, result) ≡ d.define_defs defs.old c ts b va v }
 {
     let sig = sig_of(&mut defs.store, c, ts, va);
     // A new method, or a grown store: dispatch's cache holds for neither (#352).
     defs.cache = new_cache();
     match sig {
         Some(h) => {
-            if (h >= 4294967296) | (b >= 4294967296) | (defs.world >= 18446744073709551615) {
+            if (h >= 4294967296) | (b >= 4294967296) | (v >= 18446744073709551615) {
                 return false;
             }
-            defs.table.push(Entry { sig: TyRef::TyA(h as u32), method: b as u32, min: defs.world + 1, max: None });
-            defs.world = defs.world + 1;
+            defs.table.push(Entry { sig: TyRef::TyA(h as u32), method: b as u32, live: Range { first: v + 1, last: None } });
             true
         }
         None => false,
@@ -190,7 +206,7 @@ pub fn super_of(store: &[Node], ds: &[Decl], v: &Value) -> Option<u32>
             match &store[i] {
                 Node::Any => Some(NO_SUPER),
                 Node::Nominal(dl) => {
-                    if abstract_at(ds, *dl) { Some(*dl) } else { None }
+                    if abstract_at(ds, *dl) & (*dl != ANYTYPE) & (*dl != BUILTIN) { Some(*dl) } else { None }
                 }
                 _ => None,
             }
@@ -288,6 +304,8 @@ fn teq_all(st: &[Node], ds: &[Decl], xs: &[u32], ys: &[u32]) -> bool
 
 /// Whether a filled struct's name keeps the old type it is bound to, its declaration `dc`
 /// (`d.redefined_as`, #1008, #2443): the same struct, its field types equal with `k` read as the old one.
+/// Only the abstract, primitive and mutable flags are compared: `dc` is reserved and not filled, and its
+/// isbits flag and size follow from the field types (#3260).
 fn redefined_as(st: &[Node], ds: &[Decl], k: usize, dc: &Decl, hs: &[u32], b: &Option<BindingKind>) -> bool
     ensures { result ≡ d.redefined_as st.now ds.now k dc.now hs.now b.now }
 {
@@ -304,7 +322,7 @@ fn redefined_as(st: &[Node], ds: &[Decl], k: usize, dc: &Decl, hs: &[u32], b: &O
                         return false;
                     }
                     let od = &ds[i];
-                    if same(&od.name, &dc.name) & (od.sup == dc.sup) & (od.flags == dc.flags) & (od.size == dc.size)
+                    if same(&od.name, &dc.name) & (od.sup == dc.sup) & (od.flags % 8 == dc.flags % 8)
                         & names_eq(&od.fields, &dc.fields)
                     {
                         teq_all(&renamed(st, k, *dl), ds, hs, &od.ftypes)
@@ -361,12 +379,13 @@ pub fn non_type(vs: &[Value]) -> Option<Value>
     None
 }
 
-/// A struct's declaration (`d.struct_decl`, #740), printed after `q` (#2353).
-pub fn struct_decl(t: &[u8], sup: u32, m: bool, fs: Vec<Vec<u8>>, hs: Vec<u32>, q: Vec<u8>) -> Decl
-    ensures { result ≡ d.struct_decl t.now sup m fs hs q }
+/// A struct's declaration (`d.struct_decl`, #740), with flags `fl` and size `sz` (#3260), printed after
+/// `q` (#2353).
+pub fn struct_decl(t: &[u8], sup: u32, fl: u32, sz: u32, fs: Vec<Vec<u8>>, hs: Vec<u32>, q: Vec<u8>) -> Decl
+    ensures { result ≡ d.struct_decl t.now sup fl sz fs hs q }
 {
     let nm = home_module(&q);
-    Decl { name: t.to_vec(), sup, flags: if m { 4 } else { 0 }, size: 0, fields: fs, ftypes: hs, wrapper: NO_WRAPPER, params: Vec::new(), name_module: nm, name_init: false, qual: q }
+    Decl { name: t.to_vec(), sup, flags: fl, size: sz, fields: fs, ftypes: hs, wrapper: NO_WRAPPER, params: Vec::new(), name_module: nm, name_init: false, qual: q }
 }
 
 /// Whether a new type can take the name (`d.type_bindable`).
@@ -392,9 +411,427 @@ pub fn bad_super(t: &[u8]) -> Exception
     Exception::ErrorException(msg)
 }
 
+// ---- Supertypes Julia refuses (#3249), as rc1's `jl_check_valid_supertype` (src/datatype.c) words them
+
+/// Julia's error for the supertype of `t`, the reason `w` (`d.sub_error`).
+pub fn sub_error(t: &[u8], w: &[u8]) -> Exception
+    ensures { result ≡ d.sub_error t.now w.now }
+{
+    let mut msg: Vec<u8> = Vec::new();
+    base::print::append(&mut msg, b"invalid subtyping in definition of ");
+    base::print::append(&mut msg, t);
+    base::print::append(&mut msg, b": ");
+    base::print::append(&mut msg, w);
+    Exception::ErrorException(msg)
+}
+
+/// A verdict refusing a supertype for the reason `w` (`d.refuse_for`): `Some(None)` takes one, and none is
+/// a supertype whose verdict Verne can't give.
+fn refuse_for(w: &[u8]) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.refuse_for w.now }
+{
+    Some(Some(w.to_vec()))
+}
+
+/// A value that isn't a type, by its type as `jl_static_show` writes it (`d.not_a_type`).
+fn not_a_type(s: &[u8]) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.not_a_type s.now }
+{
+    let mut w: Vec<u8> = Vec::new();
+    base::print::append(&mut w, b"supertype must be a type, got a value of type `");
+    base::print::append(&mut w, s);
+    base::print::append(&mut w, b"`.");
+    Some(Some(w))
+}
+
+/// Declaration `dl` as a supertype (`d.decl_word`): a `NamedTuple`'s instance; `Type` or a type under it
+/// (`DataType`, `Union`, `UnionAll`, `TypeofBottom`, each `Type`'s child: no program declares under them,
+/// since this refuses it); `Core.Builtin` or a type under it; else taken if abstract, refused if not.
+fn decl_word(ds: &[Decl], dl: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.decl_word ds.now dl }
+{
+    match ds.get(dl as usize) {
+        Some(x) => {
+            if x.wrapper == TYPENAME_NAMEDTUPLE {
+                refuse_for(b"cannot subtype a named tuple type.")
+            } else if (dl == ANYTYPE) | (x.sup == ANYTYPE) {
+                refuse_for(b"cannot add subtypes to Type.")
+            } else if (dl == BUILTIN) | (x.sup == BUILTIN) {
+                refuse_for(b"cannot add subtypes to Core.Builtin.")
+            } else if x.flags % 2 == 1 {
+                Some(None)
+            } else {
+                refuse_for(b"can only subtype abstract types.")
+            }
+        }
+        None => None,
+    }
+}
+
+/// A Stage A type `h` as a supertype (`d.a_word`).
+fn a_word(store: &[Node], ds: &[Decl], h: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.a_word store.now ds.now h }
+{
+    match store.get(h as usize) {
+        Some(Node::Any) => Some(None),
+        Some(Node::Bottom) => not_a_type(b"Core.TypeofBottom"),
+        Some(Node::Nominal(dl)) => decl_word(ds, *dl),
+        Some(Node::Union(_)) => refuse_for(b"cannot subtype a Union type."),
+        Some(Node::Tuple(_)) => refuse_for(b"cannot subtype a tuple type."),
+        Some(Node::Vararg(_, _)) => refuse_for(b"cannot subtype a tuple type."),
+        Some(Node::TypeOf(_)) => refuse_for(b"cannot add subtypes to Type."),
+        Some(Node::TypeEgal(_, _)) => None,
+        None => None,
+    }
+}
+
+/// Type name `w`, applied, as a supertype (`d.app_word`): a builtin abstract one's taken (`Ref{T}`); a
+/// `NamedTuple`'s refused as one; any other's, a builtin data type or a declared name (always a struct),
+/// isn't abstract.
+fn app_word(w: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.app_word w }
+{
+    let wi = w as usize;
+    if wi < TYPENAME_COUNT {
+        if w == TYPENAME_NAMEDTUPLE {
+            refuse_for(b"cannot subtype a named tuple type.")
+        } else {
+            let flags = if wi < TYPENAME_FLAGS.len() { TYPENAME_FLAGS[wi] } else { 0 };
+            if flags % 2 == 1 { Some(None) } else { refuse_for(b"can only subtype abstract types.") }
+        }
+    } else {
+        refuse_for(b"can only subtype abstract types.")
+    }
+}
+
+/// Bound variable `k` under the binders `env` (outermost first, so the innermost last), as
+/// `jl_static_show` writes it (`d.var_shown`): its name, when its bounds are `Union{}` and `Any` and the
+/// name is plain.
+fn var_shown(store: &[Node], g: &[GNode], env: &[(Vec<u8>, u32, u32)], k: u32) -> Option<Vec<u8>>
+    ensures { result ≡ d.var_shown store.now g.now env.now k }
+{
+    let ki = k as usize;
+    if ki >= env.len() {
+        return None;
+    }
+    match env.get(env.len() - 1 - ki) {
+        Some(v) => {
+            let first = if v.0.len() > 0 { v.0[0] } else { 35 };
+            if closed_bottom(store, g, v.1) & closed_any(store, g, v.2) & (first != 35) {
+                Some(v.0.to_vec())
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// An argument of a body, as `jl_static_show` writes it (`d.arg_shown`): a bound variable, or an `Int64`.
+fn arg_shown(store: &[Node], g: &[GNode], env: &[(Vec<u8>, u32, u32)], x: &GArg) -> Option<Vec<u8>>
+    ensures { result ≡ d.arg_shown store.now g.now env.now x.now }
+{
+    match x {
+        GArg::GTy(h) => match g.get(*h as usize) {
+            Some(GNode::BVar(k)) => var_shown(store, g, env, *k),
+            Some(_) => None,
+            None => None,
+        },
+        GArg::GInt(w) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::print_int(&mut out, *w);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// The arguments, each shown, with `, ` between them, and before the first when `sep` (`d.args_shown`).
+fn args_shown(store: &[Node], g: &[GNode], env: &[(Vec<u8>, u32, u32)], sep: bool, xs: &[GArg]) -> Option<Vec<u8>>
+    ensures { result ≡ d.args_shown store.now g.now env.now sep xs.now }
+{
+    match xs.split_first() {
+        None => Some(Vec::new()),
+        Some((x, rest)) => match arg_shown(store, g, env, x) {
+            Some(s) => match args_shown(store, g, env, true, rest) {
+                Some(r) => {
+                    let mut out: Vec<u8> = Vec::new();
+                    if sep {
+                        base::print::append(&mut out, b", ");
+                    }
+                    base::print::append(&mut out, &s);
+                    base::print::append(&mut out, &r);
+                    Some(out)
+                }
+                None => None,
+            },
+            None => None,
+        },
+    }
+}
+
+/// A `UnionAll`'s body `h` as `jl_static_show` writes it, under the binders `env` (`d.body_shown`): a
+/// builtin type name applied (`Ref{T}`, `AbstractArray{T, 1}`, `Base.AbstractRange{T}`).
+fn body_shown(store: &[Node], g: &[GNode], env: &[(Vec<u8>, u32, u32)], h: u32) -> Option<Vec<u8>>
+    ensures { result ≡ d.body_shown store.now g.now env.now h }
+{
+    match g.get(h as usize) {
+        Some(GNode::App(w, xs)) => {
+            let wi = *w as usize;
+            if wi < TYPENAME_COUNT {
+                match args_shown(store, g, env, false, xs) {
+                    Some(r) => {
+                        let m = if wi < TYPENAME_MODULES.len() { TYPENAME_MODULES[wi] } else { 1 };
+                        let mut out: Vec<u8> = Vec::new();
+                        if m == 0 {
+                            base::print::append(&mut out, b"Base.");
+                        }
+                        base::print::append(&mut out, &typename_name(wi));
+                        base::print::append(&mut out, b"{");
+                        base::print::append(&mut out, &r);
+                        base::print::append(&mut out, b"}");
+                        Some(out)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            }
+        }
+        Some(_) => None,
+        None => None,
+    }
+}
+
+/// The binders of `h`, a `UnionAll`, after `env` (outermost first), and its innermost body, with fuel `f`
+/// (`d.peel`).
+fn peel(f: usize, g: &[GNode], env: Vec<(Vec<u8>, u32, u32)>, h: u32) -> (Vec<(Vec<u8>, u32, u32)>, u32)
+    ensures { result ≡ d.peel f g.now env h }
+{
+    if f == 0 {
+        return (env, h);
+    }
+    match g.get(h as usize) {
+        Some(GNode::All(n, lb, ub, b)) => {
+            let mut more = env;
+            more.push((n.to_vec(), *lb, *ub));
+            peel(f - 1, g, more, *b)
+        }
+        _ => (env, h),
+    }
+}
+
+/// An open type `h` that is no `UnionAll` as a supertype (`d.body_word`).
+fn body_word(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.body_word store.now ds.now g.now h }
+{
+    match g.get(h as usize) {
+        Some(GNode::Closed(a)) => a_word(store, ds, *a),
+        Some(GNode::App(w, _)) => app_word(*w),
+        Some(GNode::BVar(_)) => refuse_for(b"cannot subtype a type variable."),
+        Some(GNode::Free(_)) => refuse_for(b"cannot subtype a type variable."),
+        Some(GNode::All(_, _, _, _)) => None,
+        Some(GNode::GUnion(_)) => refuse_for(b"cannot subtype a Union type."),
+        Some(GNode::GTuple(_)) => refuse_for(b"cannot subtype a tuple type."),
+        Some(GNode::GVararg(_, _)) => refuse_for(b"cannot subtype a tuple type."),
+        Some(GNode::GTypeOf(_)) => refuse_for(b"cannot add subtypes to Type."),
+        None => None,
+    }
+}
+
+/// A `UnionAll`'s innermost body `h`, under the binders `env`, as a supertype (`d.all_word`): as the body,
+/// but taken, when rc1 refuses its unbound parameters.
+fn all_word(store: &[Node], ds: &[Decl], g: &[GNode], env: &[(Vec<u8>, u32, u32)], h: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.all_word store.now ds.now g.now env.now h }
+{
+    match body_word(store, ds, g, h) {
+        Some(Some(w)) => refuse_for(&w),
+        Some(None) => match body_shown(store, g, env, h) {
+            Some(s) => {
+                let mut w: Vec<u8> = Vec::new();
+                base::print::append(&mut w, b"supertype `");
+                base::print::append(&mut w, &s);
+                base::print::append(&mut w, b"` has unbound type parameters.");
+                Some(Some(w))
+            }
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// An open type `h` as a supertype (`d.g_word`): a `UnionAll` by its innermost body first, as rc1 checks
+/// it.
+fn g_word(store: &[Node], ds: &[Decl], g: &[GNode], h: u32) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.g_word store.now ds.now g.now h }
+{
+    let p = peel(g.len(), g, Vec::new(), h);
+    if p.0.len() == 0 {
+        body_word(store, ds, g, h)
+    } else {
+        all_word(store, ds, g, &p.0, p.1)
+    }
+}
+
+/// A value as a supertype (`d.super_word`): a type as above; a value of a type of Core's that
+/// `jl_static_show` writes by its name.
+pub fn super_word(store: &[Node], ds: &[Decl], g: &[GNode], v: &Value) -> Option<Option<Vec<u8>>>
+    ensures { result ≡ d.super_word store.now ds.now g.now v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => a_word(store, ds, *h),
+        Value::Type(TyRef::TyG(h, _, _), _) => g_word(store, ds, g, *h),
+        Value::Int(_) => not_a_type(b"Int64"),
+        Value::Float(_) => not_a_type(b"Float64"),
+        Value::Bool(_) => not_a_type(b"Bool"),
+        Value::Str(_) => not_a_type(b"String"),
+        Value::Char(_) => not_a_type(b"Char"),
+        Value::Symbol(_) => not_a_type(b"Symbol"),
+        Value::Module(_, _) => not_a_type(b"Module"),
+        _ => None,
+    }
+}
+
+/// Julia's error for a supertype `super_of` doesn't take, as rc1 words it (`d.super_error`, #3249);
+/// refused where Verne can't word it (R4810; `nothing` too, which rc1 takes for a struct's and refuses for an
+/// abstract type's), or where it is a type rc1 would take (R4811: an open application of an abstract type
+/// name, `Ref{T}` of a free `T`).
+pub fn super_error(store: &[Node], ds: &[Decl], g: &[GNode], v: &Value, t: &[u8]) -> Exception
+    ensures { result ≡ d.super_error store.now ds.now g.now v.now t.now }
+{
+    match super_word(store, ds, g, v) {
+        Some(Some(w)) => sub_error(t, &w),
+        Some(None) => Exception::Refused(4811),
+        None => Exception::Refused(4810),
+    }
+}
+
 // ---- Instances (#740)
 
-/// `new(T, args…)`'s instance (`d.new_of`): `T` a struct with as many fields as arguments.
+/// Whether declaration `d`'s type is stored by reference in a field (`d.boxed_decl`, #3214): abstract, a
+/// mutable struct, `String` or `Symbol`.
+fn boxed_decl(ds: &[Decl], dl: u32) -> bool
+    ensures { result ≡ d.boxed_decl ds.now dl }
+{
+    let i = dl as usize;
+    if i < ds.len() {
+        (ds[i].flags % 2 == 1) | (ds[i].flags % 8 == 4) | (dl == STRING) | (dl == SYMBOL)
+    } else {
+        false
+    }
+}
+
+/// Whether the type at `h` is stored by reference in a field (`d.boxed_node`, #3214): `Any`, or a boxed
+/// declaration's.
+fn boxed_at(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ d.boxed_at store.now ds.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return false;
+    }
+    match &store[i] {
+        Node::Any => true,
+        Node::Nominal(dl) => boxed_decl(ds, *dl),
+        _ => false,
+    }
+}
+
+/// Whether each field type's handle is a boxed type's (`d.all_boxed`, #3214).
+fn all_boxed(store: &[Node], ds: &[Decl], hs: &[u32]) -> bool
+    ensures { result ≡ d.all_boxed store.now ds.now hs.now }
+{
+    if let Some((h, rest)) = hs.split_first() {
+        boxed_at(store, ds, *h) & all_boxed(store, ds, rest)
+    } else {
+        true
+    }
+}
+
+/// Whether `new` of declaration `x` may take `k` values, fewer than its fields: each field left unset is
+/// boxed (`d.partial_ok`, #3214).
+fn partial_ok(store: &[Node], ds: &[Decl], x: &Decl, k: usize) -> bool
+    ensures { result ≡ d.partial_ok store.now ds.now x.now k }
+{
+    if k >= x.fields.len() {
+        return false;
+    }
+    if k > x.ftypes.len() {
+        return true;
+    }
+    let (_, rest) = x.ftypes.split_at(k);
+    all_boxed(store, ds, rest)
+}
+
+/// `k` unset slots after `out`'s values (#3214).
+fn unset_into(k: usize, out: &mut Vec<Value>)
+    ensures { out.new ≡ out.old ++ d.unset k }
+{
+    if k > 0 {
+        out.push(Value::Undef);
+        unset_into(k - 1, out);
+    }
+}
+
+/// The values `vs` of a struct with `n` fields, the rest unset (`d.padded`, #3214).
+fn padded(n: usize, vs: &[Value]) -> Vec<Value>
+    ensures { result ≡ d.padded n vs.now }
+{
+    let mut out = vs.to_vec();
+    let k = if n > vs.len() { n - vs.len() } else { 0 };
+    unset_into(k, &mut out);
+    out
+}
+
+/// A mutable instance's cell's fields, of declaration `d`, from `new`'s values `fs` (`d.cell_fields`,
+/// #3214): as given when there are as many as fields, else `padded`.
+pub fn cell_fields(ds: &[Decl], dl: u32, fs: &[Value]) -> Vec<Value>
+    ensures { result ≡ d.cell_fields ds.now dl fs.now }
+{
+    let i = dl as usize;
+    if i < ds.len() {
+        if ds[i].fields.len() == fs.len() {
+            fs.to_vec()
+        } else {
+            padded(ds[i].fields.len(), fs)
+        }
+    } else {
+        fs.to_vec()
+    }
+}
+
+/// Whether `new(T, args…)` names a struct with more fields than values that `new_of` and `new_ref` don't
+/// make (`d.short_new`, #3214): a field left unset that isn't boxed.
+pub fn short_new(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ d.short_new store.now ds.now vs.now }
+{
+    if vs.len() == 0 {
+        return false;
+    }
+    let (first, rest) = vs.split_at(1);
+    match &first[0] {
+        Value::Type(TyRef::TyA(h), _) => {
+            let i = *h as usize;
+            if i >= store.len() {
+                return false;
+            }
+            match &store[i] {
+                Node::Nominal(dl) => {
+                    let j = *dl as usize;
+                    if j >= ds.len() {
+                        return false;
+                    }
+                    ((ds[j].flags % 8 == 0) | (ds[j].flags % 8 == 4)) & (rest.len() < ds[j].fields.len())
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `new(T, args…)`'s instance (`d.new_of`): `T` a struct with as many fields as arguments, or fewer where
+/// `partial_ok`, the rest unset (#3214).
 pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
     ensures { result ≡ d.new_of store.now ds.now vs.now }
 {
@@ -416,6 +853,8 @@ pub fn new_of(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<Value>
                     }
                     if (ds[j].flags % 8 == 0) & (ds[j].fields.len() == rest.len()) {
                         Some(Value::Instance(*dl, Box::new(n.as_ref().clone()), Box::new(Value::Tuple(rest.to_vec()))))
+                    } else if (ds[j].flags % 8 == 0) & partial_ok(store, ds, &ds[j], rest.len()) {
+                        Some(Value::Instance(*dl, Box::new(n.as_ref().clone()), Box::new(Value::Tuple(padded(ds[j].fields.len(), rest)))))
                     } else {
                         None
                     }
@@ -447,7 +886,7 @@ pub fn new_ref(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<(u32, Vec<u8
                     if j >= ds.len() {
                         return None;
                     }
-                    if (ds[j].flags % 8 == 4) & (ds[j].fields.len() == rest.len()) {
+                    if (ds[j].flags % 8 == 4) & ((ds[j].fields.len() == rest.len()) | partial_ok(store, ds, &ds[j], rest.len())) {
                         Some((*dl, n.as_ref().clone()))
                     } else {
                         None
@@ -458,4 +897,151 @@ pub fn new_ref(store: &[Node], ds: &[Decl], vs: &[Value]) -> Option<(u32, Vec<u8
         }
         _ => None,
     }
+}
+
+/// The marks given declaration `dl`'s fields, if it has any (`d.marks_at`, #3211).
+pub fn marks_at(cs: &[(u32, Vec<u8>)], dl: u32) -> Option<Vec<u8>>
+    ensures { result ≡ d.marks_at cs.now dl }
+{
+    for c in cs {
+        if c.0 == dl {
+            return Some(c.1.clone());
+        }
+    }
+    None
+}
+
+/// The marks of lowering's literals, flags 0 to 3 (`d.marks_acc []`, #3211, #3307); none if one isn't.
+fn marks_of(vs: &[Value]) -> Option<Vec<u8>>
+    ensures { result ≡ d.marks_acc [] vs.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    for v in vs {
+        match v {
+            Value::Int(w) => {
+                if *w < 4 { out.push(*w as u8) } else { return None }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// An immutable struct's error by its marks (`d.immutable_attr`, #3307): the first marked field's
+/// attribute, `atomic` before `const`; none for marks lowering doesn't give.
+fn immutable_attr(vs: &[Value]) -> Option<Vec<u8>>
+    ensures { result ≡ d.immutable_attr vs.now }
+{
+    for v in vs {
+        match v {
+            Value::Int(w) => {
+                if *w == 1 {
+                    return Some(b"invalid field attribute const for immutable struct".to_vec());
+                }
+                if *w != 0 {
+                    if *w < 4 {
+                        return Some(b"invalid field attribute atomic for immutable struct".to_vec());
+                    }
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The definitions with declaration `dl`'s marks `ks` (`d.keep_marks`, #3211): kept if it has none yet,
+/// else the same marks, or refused, a type Julia would make anew.
+fn keep_marks(dl: u32, ks: Vec<u8>, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (d.keep_marks dl ks ds.old).0 }
+    ensures { ds.new ≡ (d.keep_marks dl ks ds.old).1 }
+{
+    match marks_at(&ds.consts, dl) {
+        None => {
+            ds.consts.push((dl, ks));
+            Outcome::Ok(Value::Nothing)
+        }
+        Some(ks0) => {
+            if same(&ks0, &ks) { Outcome::Ok(Value::Nothing) } else { Outcome::Thrown(Exception::Refused(4800)) }
+        }
+    }
+}
+
+/// Whether any field is marked (`d.has_const`, #3211, #3307).
+fn has_const(ks: &[u8]) -> bool
+    ensures { result ≡ d.has_const ks.now }
+{
+    for k in ks {
+        if *k != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The declaration of a struct's type value (`d.nominal_of`, #3211): none for a parametric struct's.
+fn nominal_of(store: &[Node], x: &Value) -> Option<u32>
+    ensures { result ≡ d.nominal_of store.now x.now }
+{
+    if let Value::Type(TyRef::TyA(h), _) = x {
+        let i = *h as usize;
+        if i < store.len() {
+            if let Node::Nominal(dl) = &store[i] {
+                return Some(*dl);
+            }
+        }
+    }
+    None
+}
+
+/// `Core.#constfields(x, k…)` (`d.const_fields`, #3211): lowering's marks of a struct's `const` fields,
+/// kept for its type `x`; with `nothing` for `x`, rc1's error for a `const` field of an immutable struct.
+pub fn const_fields(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (d.const_fields vs.now ds.old).0 }
+    ensures { ds.new ≡ (d.const_fields vs.now ds.old).1 }
+{
+    let Some((x, rest)) = vs.split_first() else { return Outcome::Thrown(Exception::Refused(4801)) };
+    if let Value::Nothing = x {
+        return match immutable_attr(rest) {
+            Some(m) => Outcome::Thrown(Exception::ErrorException(m)),
+            None => Outcome::Thrown(Exception::Refused(4801)),
+        };
+    }
+    match marks_of(rest) {
+        Some(ks) => match nominal_of(&ds.store, x) {
+            Some(dl) => keep_marks(dl, ks, ds),
+            None => {
+                if has_const(&ks) { Outcome::Thrown(Exception::Refused(4802)) } else { Outcome::Ok(Value::Nothing) }
+            }
+        },
+        None => Outcome::Thrown(Exception::Refused(4801)),
+    }
+}
+
+/// Field `k`'s mark in declaration `dl`, 0 for none (`d.mark_of`, #3307).
+fn mark_of(cs: &[(u32, Vec<u8>)], dl: u32, k: usize) -> u8
+    ensures { result ≡ d.mark_of cs.now dl k }
+{
+    match marks_at(cs, dl) {
+        Some(ks) => {
+            if k < ks.len() { ks[k] } else { 0 }
+        }
+        None => 0,
+    }
+}
+
+/// Whether field `k` of declaration `dl` is `const` (`d.is_const_field`, #3211).
+pub fn is_const_field(cs: &[(u32, Vec<u8>)], dl: u32, k: usize) -> bool
+    ensures { result ≡ d.is_const_field cs.now dl k }
+{
+    let m = mark_of(cs, dl, k);
+    (m == 1) | (m == 3)
+}
+
+/// Whether field `k` of declaration `dl` is `@atomic` (`d.is_atomic_field`, #3307).
+pub fn is_atomic_field(cs: &[(u32, Vec<u8>)], dl: u32, k: usize) -> bool
+    ensures { result ≡ d.is_atomic_field cs.now dl k }
+{
+    mark_of(cs, dl, k) > 1
 }
