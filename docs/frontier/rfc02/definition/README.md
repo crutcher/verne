@@ -13,7 +13,7 @@ directory, check the definition with the following command.
 nice -n 19 ./check.sh check --no-cache -j 1 --process-memory 3GiB src
 ```
 
-On 2026-12-28 it admitted 8,294 declarations in 79 modules. This also writes
+On 2026-12-29 it admitted 8,309 declarations in 79 modules. This also writes
 `antt-project.json`, which other folders here need and git ignores.
 
 To run a few functions of your own and compare them with Julia, see
@@ -32,6 +32,52 @@ export and deprecation flags. These are inputs to the run. A directory
 does not supply the values of globals. Those still need ordinary bindings.
 The raw binding partition row still uses the older sparse export facts.
 It does not reconstruct every partition flag.
+
+For scripts with no setup packages, set `INDEX_ALIASES=1` to shorten
+discovery. In rc1, two loops in `base/show.jl` (693 and 914) visit every
+public Base name whenever they look for a type alias. The exporter runs
+their common first tests once, before the script. Of 1,255 names, 31
+survive in a clean process. They are defined, constant, nondeprecated
+types without free variables, for which Base may print an alias.
+Their original order matters.
+
+In just these two loops, [the exporter](tools/toy.jl) changes the
+reference to `unsorted_names` to [a prelude function](prelude/Prelude.jl).
+For Base this reads a new image event, `alias_directory`, into a fresh
+vector. For other modules it makes the original call. No other caller
+sees a shorter list. The loops still run all their tests on each
+remaining name, including subtyping, intersection and ranking. The
+image can omit code and bindings reached only for rejected names.
+It gains the prelude method and the ordered names. Step counts, method
+numbers and allocation histories can therefore change.
+
+This trusts the exporter to capture the complete list in a clean rc1
+world and to skip only effect-free tests and iteration. It is specific
+to those two method bodies. A program can change even the effect of
+visiting a rejected name. [Directory](src/Directory.antt) checks the
+events after the list before using it. It allows the initial inventory
+and bindings in Main. A new method, even one unrelated to printing,
+invalidates the list (`stale`). Leave the option unset to keep the full
+scan. [Examples](tools/programs/alias-search) include a method that
+prints a line while Base considers an unrelated type.
+
+## Primitive identities
+
+An identity table visits entries in slot order. Its keys can all
+be present and still print in a different order if their identity
+numbers differ. For a 64-bit rc1 build, set `NATIVE_IDS=1` on export
+to use its numbers for Bool, Char, the signed and unsigned 8 to 64
+bit integers and Float16, Float32 and Float64. This applies to
+`objectid` on these values whether or not a table uses them.
+
+The image supplies one width and one trusted type number per type,
+obtained as `sizeof(T)` and `objectid(T)`. [Hash](src/Hash.antt) mixes
+the raw bits of the actual argument with that number, following
+`bits_hash` and `immut_id_` in rc1's `src/builtins.c`. The image needs
+no list of keys or positions. [Two tests](tools/programs/primitive-ids)
+exercise the mix and iteration. Other types and images without these
+numbers keep the usual [identity rule](DECISIONS.md). In particular
+this leaves the identities of type objects themselves unchanged.
 
 ## Files, and the lowerer
 
@@ -177,6 +223,15 @@ scanner uses it before moving past a call.
   rule out a method that needs just one axis. A match reduces only
   the extra list of presumed matches. The ordinary test still sees
   every rival. A failed comparison restores the full reserve.
+* An open body such as `StridedArray.body` still has kind `UnionAll`.
+  A `binder` branch tests this on the actual type object. The exporter
+  emits an empty arm only if the kind rules out every remaining method.
+  In particular, singleton constraints survive the kind test. Other
+  arguments take the original branch (`RivalLaws.other_kind`).
+  Applying type parameters can also change union order. A union that
+  does not mention a changed variable keeps its existing order, even
+  when constructing a fresh union would put the other member first.
+  [These cases](tools/programs/union-order) read the members directly.
 * A missing branch supplies no evidence. A [complete inventory](tools/README.md#method-inventories)
   or a new ordinary callee without inherited methods can still suffice.
   An exact negative lookup justifies a miss only. The world must lie

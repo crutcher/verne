@@ -122,8 +122,39 @@ function choose(@nospecialize(tt), w::UInt)
     m === nothing ? nothing : m::Core.MethodMatch
 end
 
+# Specialize exactly the two public-name scans of rc1 show.jl.
+# Ordinary reflection, including unsorted_names(Base), is untouched.
+const ALIAS_NAMES = Symbol[]
+const ALIAS_LOOPS = Base.IdSet{Method}()
+function index_aliases()
+    empty!(ALIAS_NAMES)
+    empty!(ALIAS_LOOPS)
+    for m in [methods(Base.make_typealias); methods(Base.make_typealiases)]
+        m.module === Base && m.file === Symbol("show.jl") &&
+            ((m.name === :make_typealias && m.line == 685 && m.nargs == 3) ||
+             (m.name === :make_typealiases && m.line == 899 && m.nargs == 2)) || continue
+        push!(ALIAS_LOOPS, m)
+    end
+    length(ALIAS_LOOPS) == 2 || error("unknown alias loops")
+    for name in Base.unsorted_names(Base)
+        if isdefinedglobal(Base, name) && !Base.isdeprecated(Base, name) && isconst(Base, name)
+            a = getglobal(Base, name)
+            a isa Type && !Base.has_free_typevars(a) && !Base.print_without_params(a) && push!(ALIAS_NAMES, name)
+        end
+    end
+end
+
+function source(m::Method)
+    info = Base.uncompressed_ir(m)
+    if m in ALIAS_LOOPS
+        i = only(findall(x -> x === GlobalRef(Base, :unsorted_names), info.code))
+        info.code[i] = GlobalRef(P, :alias_names)
+    end
+    info
+end
+
 function code_of(m::Method, sparams)
-    info = get!(() -> (push!(METHODS, m); Base.uncompressed_ir(m)), SOURCES, m)
+    info = get!(() -> (push!(METHODS, m); source(m)), SOURCES, m)
     Code(info, Int(m.nargs), m.isva, sparams, m)
 end
 
@@ -528,6 +559,7 @@ function foreign_call!(st, fr, s::Expr)
     end
     c === :jl_rethrow && (isempty(st.exceptions) ? error("rethrow() not allowed outside a catch block") : throw(pop!(st.exceptions)))
     c === :jl_rethrow_other && (pop!(st.exceptions); throw(args[1]))
+    c === :verne_aliases && return store!(fr, copy(ALIAS_NAMES))
     c === :verne_note && return (args[2] == 4 && (IN_GENERATOR[] = args[3] === true); store!(fr, nothing))
     if IN_GENERATOR[]
         c === :jl_is_in_pure_context && return store!(fr, value(fr, s.args[2]) === Bool ? true : Int8(1))

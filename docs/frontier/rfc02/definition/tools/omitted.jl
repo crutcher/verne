@@ -15,6 +15,9 @@ function possible(@nospecialize(s), @nospecialize(x))
     s isa Union && return possible(s.a, x) || possible(s.b, x)
     s isa TypeVar && return (s.lb !== Union{} || possible(s.ub, x))
     s isa Core.TypeofVararg && return !isdefined(s, :T) || possible(s.T, x)
+    # A UnionAll value admits every singleton constraint until checked.
+    # Test only ordinary nominal requirements against its kind.
+    x === :binder && return s isa Union{Core.TypeEq,Core.TypeEgal} || may_accept(s, ancestors(UnionAll))
     if x isa Union{Core.TypeEq,Core.TypeEgal,NamedTuple}
         if s isa Union{Core.TypeEq,Core.TypeEgal}
             a, b = first_old(Base.unwrap_unionall(x.T)), s.T
@@ -157,7 +160,15 @@ function branches(ts, ms, i)
             x = first(group).parameters[i]
             k == 0 ? ms : filter(m -> possible(slot(m, i), x), ms)
         end
-        (k, branches(group, rest, i+1))
+        branch = branches(group, rest, i+1)
+        if k == 0 && i > 1
+            # No declaration key for a binder over a union. Split only
+            # for a complete exclusion. Keep the full path otherwise.
+            if !isempty(rest) && !any(m -> possible(slot(m, i), :binder), rest)
+                branch = app("Rv.binder", i-1, app("Rv.check", Any[]), branch)
+            end
+        end
+        (k, branch)
     end
     # Looking up a free body can give the toy a kind where the
     # definition sees the type object. Try the DataType body of

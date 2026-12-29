@@ -10,12 +10,12 @@ use julia.Known as K
 from julia.State use
     Defs, Map, Ref, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, made, more, named, only, primitive, ptr, ref, start, struct,
     sym, tvar, typ, type, union, var, vararg, varargs
-from julia.Maps use same_ref
+from julia.Maps use get, same_ref
 from julia.Lists use all_of, each, if_some, join, len, nth, or_else, same, then_some, upto
 from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, any_free, any_free_val, bind, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, open_ty, pack, place_of, put_ty,
-    put_vals, same_ty, same_val, spread, typeof, types_given, under_one, union_of, upper, var_name, var_ref, wrapper
+    alike, any_free, any_free_val, bind, decl, drop, field_names, field_types, given, is_named, isa_type, kind_of, lower, open_ty, pack, place_of, put_ty,
+    put_val, put_vals, same_ty, same_val, spread, ty_of_val, typeof, types_given, under_one, union_of, upper, var_name, var_ref, wrapper
 from julia.Bytes use byte_list
 from julia.Layout use by_kind, concrete, element, fields_placed, is_bits, layout_of, stride
 from julia.Rows use Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
@@ -439,15 +439,20 @@ abbrev mutual
   counts_in_params r (more v ps) = counts_in_params r ps
   counts_in_params r (gap ps) = counts_in_params r ps
 
--- One parameter after the other. `n`: how many there were at first, and `i`: how many are done.
-abbrev pub applied_from : Judge → Defs → ℕ → ℕ → Ty → List Val → Do Ty
-applied_from J D n i t [] = give t
-applied_from J D n i (every v t) (p ∷ ps) = do
+-- Apply the parameters one at a time. Walk the original binders as well
+-- as the partially applied type to check the number of arguments.
+abbrev pub applied_from : (Map Val → Ty → Do Ty) → Judge → Defs → ℕ → ℕ → Ty → Ty → List Val → Do Ty
+applied_from replace J D n i original t [] = give t
+applied_from replace J D n i (every x rest) (every v t) (p ∷ ps) = do
   ok ← within J D v p
   cond ok (give tt) (bad_param (type_name D t) (var_name v) (var v) p)
   cond (counts_in (var_ref v) t) (counted D p (give tt)) (give tt)
-  applied_from J D n (suc i) (put_ty ((var_ref v, p) ∷ []) t) ps
-applied_from J D n i t (p ∷ ps) = complain K.ErrorException (join (bytes "too many parameters for type `") (join (only_name D t) (join (bytes "`: expected ")
+  u ← cond (same_val p (typ (var v))) (give t) (replace ((var_ref v, p) ∷ []) t)
+  applied_from replace J D n (suc i) rest u ps
+-- rc1 accepts arguments for binders consumed by earlier substitutions,
+-- for example both arguments of NTuple{0,Int} (jltypes.c, apply_type_).
+applied_from replace J D n i (every x rest) u (p ∷ ps) = applied_from replace J D n (suc i) rest u ps
+applied_from replace J D n i t u (p ∷ ps) = complain K.ErrorException (join (bytes "too many parameters for type `") (join (only_name D t) (join (bytes "`: expected ")
   (join (decimal i) (join (bytes ", got ") (decimal n))))))
 
 -- With all its parameters a type's own `where`s are replaced at once (jltypes.c:1590–1597, 1626–1635): `Swap{T,N}`, applied to N and T, is `Swap{N,T}`.
@@ -484,12 +489,15 @@ with_other_names (every v t) = let w = tvar (made (var_ref v) OTHER_NAME) (var_n
   every w (put_ty ((var_ref v, typ (var w)) ∷ []) (with_other_names t))
 with_other_names t = t
 
+abbrev pub applied_with : (Map Val → Ty → Do Ty) → Judge → Defs → Ty → List Val → Do Ty
+applied_with replace J D t ps = do
+  u ← applied_from replace J D (len ps) 0 t (cond (names_own t ps && is_whole D (len ps) t) (with_other_names t) t) ps
+  pair_fits D u
+  give u
+
 -- Only `apply_type` asks whether something may be a parameter at all. An application put off until its type is there doesn't (datatype.c:2618–2671).
 abbrev pub applied_later : Judge → Defs → Ty → List Val → Do Ty
-applied_later J D t ps = do u ← applied_from J D (len ps) 0 (cond (names_own t ps && is_whole D (len ps) t) (with_other_names t) t) ps; pair_fits D u; give u
-
-abbrev pub applied : Judge → Defs → Ty → List Val → Do Ty
-applied J D t ps = elim (unfit D ps) [ some p ↦ type_error "Type" "parameter" TYPE p | none ↦ applied_later J D t ps ]
+applied_later = applied_with (λ e t. give (put_ty e t))
 
 abbrev pub has_bottom : Vals → Bool
 has_bottom (more (typ bottom) vs) = true
@@ -497,35 +505,60 @@ has_bottom (more v vs) = has_bottom vs
 has_bottom (gap vs) = has_bottom vs
 has_bottom empty = false
 
--- After variables were replaced, unions inside may need their order again, and `after` is done with all parameters.
+-- A fresh union needs ordering. When instantiating a type, rc1 rebuilds a
+-- union only if an arm changed (jltypes.c, inst_type_w_). In particular,
+-- existing closed bounds can have a different order from a new union.
+-- With no substitution, tidy orders a type assembled by another row.
+abbrev pub affected : Option (Map Val) → Ty → Bool
+affected none t = true
+affected (some e) t = any_free (λ r. elim (get r e) [ some v ↦ true | none ↦ false ]) [] t
+
+-- A changed bound also changes uses of the variable in the body. Otherwise
+-- the binder just hides an outer entry under the same name.
+abbrev pub under_binder : Option (Map Val) → Var → Var → Option (Map Val)
+under_binder none v w = none
+under_binder (some e) v w =
+  let rest = drop (var_ref v) e in
+  some (cond (affected (some e) (lower v) || affected (some e) (upper v)) ((var_ref v, typ (var w)) ∷ rest) rest)
+
 abbrev mutual
-  pub ty_in_order : (Vals → Do Vals) → Judge → Defs → Ty → Do Ty
-  ty_in_order after J D (named n ps) = do
-    qs ← all_in_order after J D ps
-    cond (eqb n K.Tuple′ && has_bottom qs) (complain K.ErrorException (bytes "Tuple field type cannot be Union{}")) (do rs ← after qs; give (named n rs))
-  ty_in_order after J D (union a b) = do a' ← ty_in_order after J D a; b' ← ty_in_order after J D b; united J D (a' ∷ b' ∷ [])
+  pub ty_in_order : (Vals → Do Vals) → Judge → Defs → Option (Map Val) → Ty → Do Ty
+  ty_in_order after J D e (named n ps) = cond (affected e (named n ps)) (do
+    us ← all_in_order after J D e ps
+    let qs : Vals = elim e [ some env ↦ cond (eqb n K.Tuple′) (spread us) us | none ↦ us ]
+    cond (eqb n K.Tuple′ && has_bottom qs) (complain K.ErrorException (bytes "Tuple field type cannot be Union{}")) (do rs ← after qs; give (named n rs)))
+    (give (named n ps))
+  ty_in_order after J D e (union a b) = cond (affected e (union a b)) (do
+    a' ← ty_in_order after J D e a
+    b' ← ty_in_order after J D e b
+    united J D (a' ∷ b' ∷ [])) (give (union a b))
   -- a variable that goes out of the type by that takes its `where` with it (jltypes.c, `inst_type_w_`): `Union{Any,B}` is `Any`
-  ty_in_order after J D (every v t) = do
-    v' ← var_in_order after J D v; t' ← ty_in_order after J D t
+  ty_in_order after J D e (every v t) = do
+    v' ← var_in_order after J D e v
+    t' ← ty_in_order after J D (under_binder e v v') t
     give (cond (any_free (same_ref (var_ref v)) [] t && not (any_free (same_ref (var_ref v)) [] t')) t' (every v' t'))
-  ty_in_order after J D (var v) = do v' ← var_in_order after J D v; give (var v')
-  ty_in_order after J D (type x) = do x' ← val_in_order after J D x; give (type x')
-  ty_in_order after J D (only x) = do x' ← val_in_order after J D x; give (only x')
-  ty_in_order after J D (vararg t) = do t' ← ty_in_order after J D t; give (vararg t')
-  ty_in_order after J D (varargs t n) = do t' ← ty_in_order after J D t; give (varargs t' n)
-  ty_in_order after J D t = give t
+  ty_in_order after J D (some e) (var v) = give (ty_of_val v (get (var_ref v) e))
+  ty_in_order after J D none (var v) = do v' ← var_in_order after J D none v; give (var v')
+  ty_in_order after J D e (type x) = do x' ← val_in_order after J D e x; give (type x')
+  ty_in_order after J D e (only x) = do x' ← val_in_order after J D e x; give (only x')
+  ty_in_order after J D e (vararg t) = do t' ← ty_in_order after J D e t; give (vararg t')
+  ty_in_order after J D e (varargs t n) = do
+    t' ← ty_in_order after J D e t
+    give (varargs t' (elim e [ some env ↦ put_val env n | none ↦ n ]))
+  ty_in_order after J D e t = give t
 
-  pub var_in_order : (Vals → Do Vals) → Judge → Defs → Var → Do Var
-  var_in_order after J D (tvar r x lo hi) = do lo' ← ty_in_order after J D lo; hi' ← ty_in_order after J D hi; give (tvar r x lo' hi')
+  pub var_in_order : (Vals → Do Vals) → Judge → Defs → Option (Map Val) → Var → Do Var
+  var_in_order after J D e (tvar r x lo hi) = do lo' ← ty_in_order after J D e lo; hi' ← ty_in_order after J D e hi; give (tvar r x lo' hi')
 
-  pub val_in_order : (Vals → Do Vals) → Judge → Defs → Val → Do Val
-  val_in_order after J D (typ t) = do t' ← ty_in_order after J D t; give (typ t')
-  val_in_order after J D v = give v
+  pub val_in_order : (Vals → Do Vals) → Judge → Defs → Option (Map Val) → Val → Do Val
+  val_in_order after J D (some e) (typ (var v)) = give (or_else (get (var_ref v) e) (typ (var v)))
+  val_in_order after J D e (typ t) = do t' ← ty_in_order after J D e t; give (typ t')
+  val_in_order after J D e v = give v
 
-  pub all_in_order : (Vals → Do Vals) → Judge → Defs → Vals → Do Vals
-  all_in_order after J D empty = give empty
-  all_in_order after J D (more v vs) = do v' ← val_in_order after J D v; vs' ← all_in_order after J D vs; give (more v' vs')
-  all_in_order after J D (gap vs) = do vs' ← all_in_order after J D vs; give (gap vs')
+  pub all_in_order : (Vals → Do Vals) → Judge → Defs → Option (Map Val) → Vals → Do Vals
+  all_in_order after J D e empty = give empty
+  all_in_order after J D e (more v vs) = do v' ← val_in_order after J D e v; vs' ← all_in_order after J D e vs; give (more v' vs')
+  all_in_order after J D e (gap vs) = do vs' ← all_in_order after J D e vs; give (gap vs')
 
 -- How often does `r` stand where a smaller type makes the whole smaller? None: it stands elsewhere, or in a `Vararg` though its bound isn't `one` concrete type.
 abbrev pub plus : Option ℕ → Option ℕ → Option ℕ
@@ -559,7 +592,7 @@ normal J D (type (typ t)) = do t' ← normal J D t; give (type (typ (cond (same_
 normal J D (every v t) = do
   t' ← normal J D t
   fits ← within J D v (typ (upper v))
-  cond (fits && gives_way D v t') (ty_in_order give J D (put_ty ((var_ref v, typ (upper v)) ∷ []) t')) (give (every v t'))
+  cond (fits && gives_way D v t') (ty_in_order give J D (some ((var_ref v, typ (upper v)) ∷ [])) t') (give (every v t'))
 normal J D (vararg t) = do t' ← normal J D t; give (vararg t')
 normal J D (varargs t n) = do t' ← normal J D t; give (varargs t' n)
 normal J D t = give t
@@ -571,7 +604,7 @@ normals J D (gap vs) = do vs' ← normals J D vs; give (gap vs')
 normals J D empty = give empty
 
 abbrev pub tidy : Judge → Defs → Ty → Do Ty
-tidy J D t = ty_in_order (normals J D) J D t
+tidy J D t = ty_in_order (normals J D) J D none t
 
 abbrev pub some_type_not : List Val → Option Val
 some_type_not [] = none
@@ -608,9 +641,10 @@ apply_type_row J (typ (named n ps) ∷ vs) = do
         (type_error "apply_type" "" K.UnionAll (typ (named n ps))))))
 apply_type_row J (typ (every v t) ∷ vs) = do
   D ← definitions
-  u ← applied J D (every v t) vs
-  w ← tidy J D u
-  give (typ w)
+  elim (unfit D vs) [
+      some p ↦ type_error "Type" "parameter" TYPE p
+    | none ↦ do u ← applied_with (λ e. ty_in_order (normals J D) J D (some e)) J D (every v t) vs; give (typ u)
+    ]
 apply_type_row J (typ (vararg t) ∷ (v ∷ [])) = do
   D ← definitions
   cond (alike K.Any t) (many_of D v (give (typ (vararg (the_type v))))) (counted D v (give (typ (varargs t v))))

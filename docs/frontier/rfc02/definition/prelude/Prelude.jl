@@ -2,6 +2,11 @@
 # move of the definition: it calls one of these instead, and this is ordinary code, with frames of its own.
 # `test.jl` compares each with the original, where rc1 has one that can be called.
 module Prelude
+# Only the two type alias loops in show.jl use this directory.
+function alias_names(m::Module)
+    m === Base && return ccall(:verne_aliases, Any, ())
+    Base.unsorted_names(m)
+end
 
 # Core._apply_iterate, when an argument is not a tuple, a NamedTuple or a SimpleVector (those the definition splices by itself)
 function splat(iterate, f, args...)

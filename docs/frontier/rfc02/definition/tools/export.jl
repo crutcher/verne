@@ -512,7 +512,7 @@ const RAN = IdDict{Method,Union{Ran,NoPlace}}()
 function ran(m::Method)
     r = get!(RAN, m) do
         try
-            make_ran(m, K.only_generated(m) ? nothing : Base.uncompressed_ir(m))
+            make_ran(m, K.only_generated(m) ? nothing : K.source(m))
         catch e
             e isa NoPlace || rethrow()
             e
@@ -623,6 +623,7 @@ was_public(m::Module, n::Symbol) = n in PUBLIC[m]
 
 function begin_the_world(m::Module = Main, seen = Base.IdSet{Module}())
     WORLD[] = Base.get_world_counter()
+    m === Main && K.SCRIPT[] && isempty(SETUP) && get(ENV, "INDEX_ALIASES", "") == "1" && K.index_aliases()
     m === Main && foreach(note_public, [Main; Base.loaded_modules_array()])
     m === Main && union!(INITIAL_NAMES, Base.unsorted_names(Main; world = WORLD[]))
     # The prompt mutates this variable. The image must start with its old value.
@@ -1412,6 +1413,15 @@ function write_declarations(io, ds)
         [(string("(", whole(text(nameof(m))), ", ", home(parentmodule(m)), ")"), string(i - 1, " ", m)) for (i, m) in enumerate(MODULES)])
 end
 
+# rc1 uses dt->hash for a primitive value, also exposed as objectid(T).
+# A build hint applies to any value of these types, including unseen keys.
+function primitive_ids_event()
+    get(ENV, "NATIVE_IDS", "") == "1" || return Tuple{String,String}[]
+    ts = (Bool, Char, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float16, Float32, Float64)
+    rows = [(ty(t), sizeof(t), objectid(t)) for t in ts]
+    [(whole(app("primitive_ids", rows)), "primitive type numbers for this build")]
+end
+
 function write_image(io, g)
     write_declarations(io, g.declarations)
     a_list(io, "objects", "(S.Ref × S.Obj)",
@@ -1421,6 +1431,9 @@ function write_image(io, g)
     a_list(io, "events", "S.Event", [
         [(whole(t), string(i - 1, " ", note)) for (i, (t, note)) in enumerate(g.meanings)];
         [("adds " * r.name, string(length(g.meanings) + i - 1)) for (i, r) in enumerate(g.methods)];
+        primitive_ids_event();
+        (any(r -> r.method.module === K.P && r.method.name === :alias_names, g.methods) ?
+            [(whole(app("alias_directory", text.(K.ALIAS_NAMES))), "initial candidate names for Base type aliases")] : Tuple{String,String}[]);
         inventory_event(g.inventory, length(g.declarations))])
     write_index(io, g.tree)
     a_list(io, "pub without_method", "Ty", [(whole(ty(tt)), string(i)) for (i, tt) in enumerate(g.without)])
