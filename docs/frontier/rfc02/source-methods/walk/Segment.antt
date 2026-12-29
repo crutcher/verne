@@ -1,0 +1,159 @@
+-- A walk for Refine's present supported forms. Stop at an enter in
+-- the caller. A method called during the walk can still catch throws.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌
+from std.Bool use false, true
+from std.List use []
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from std.Logic use ◌≢◌
+from Rattle.base.specs use Outcome, Value, ok, thrown, exhausted
+from Rattle.xir.specs use XStmt, julia
+use Rattle.ir.specs as ir
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use with_bodies, bodies_of
+from Rattle.eval.specs.EvalIr use Machine, Answers, SControl, next, jump, returned, plain, s_call, s_ask, Dest, to_ssa, to_place,
+  deliver, replied, handlers, entry, finished, run_control, runner, told_m, quiet_m, s_step,
+  step_with, stmt_at, s_eval_ir_in_under
+from Rattle.eval.specs.EvalIr use refusing, step as old-step
+from Rattle.eval.specs.Foreign use refuse
+from Rattle.eval.specs.Lemmas.Trace use step-factor-calls
+from Rattle.eval.specs.Lemmas.Plain use plain_walk, run_from-plain
+from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
+from Rattle.eval.specs.EvalIr use s_eval_ir
+from Rattle.eval.specs.Lemmas.Plain use Same, is_enter, is_leave, same-s_step
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+from Rattle.eval.specs.Lemmas.Laws use catch-none
+from Rattle.eval.specs.Lemmas.Walk use Walked, ended
+from Rattle.facts.specs.Lemmas.State use done, stop
+from sample.Replay use segments, walk, step, ended-runs
+from sample.Deliver use One
+
+-- Plain.same-deliver and same-replied are private. The destination
+-- can be a slot, a global or an SSA value. No case opens a handler.
+same-deliver : (dst : Dest) (v : Value) → Same (deliver dst v)
+same-deliver (to_ssa j) v m = refl
+same-deliver (to_place x) v m = grind
+
+same-replied : (dst : Dest) (o : Outcome) → Same (replied dst o)
+same-replied dst (ok v) m = same-deliver dst v m
+same-replied dst (thrown y) m = refl
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) where
+  -- A body can finish with arbitrary handlers of its own. The runner
+  -- reinstates the caller's frame before delivering or raising.
+  same-control : (c : SControl) (ms : Machine × S) →
+    handlers (run_control fa (runner fa bs d f) bs c ms).1.0 ≡ handlers ms.0
+  same-control (plain c) ms = refl
+  same-control (s_ask q dst) ms = grind (λ (o : Outcome). same-replied dst o ms.0)
+  same-control (s_call n fr dst) ms = grind (λ (v : Value) (m : Machine). same-deliver dst v m)
+
+  abbrev pub act : Code → ℕ → XStmt → Machine × S → One S
+  act = step_with fa (runner fa bs d f) bs
+
+  pub shut : (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S) →
+    is_enter st ≡ false → handlers ms.0 ≡ [] → handlers (act ci i st ms).1.0 ≡ []
+  unfolding told_m
+  shut ci i st ms ne h =
+    let x = told_m fa (s_step bs ci i st) ms in
+    let closed : handlers x.1.0 ≡ [] = elim (is_leave st) as (λ b. is_leave st ≡ b → handlers x.1.0 ≡ []) [
+      | true ↦ λ nl. elim st as (λ s. st ≡ s → handlers x.1.0 ≡ []) [
+          | julia (ir.leave hs) ↦ λ e. grind (e, h)
+          | other ↦ λ e. absurd (grind (e, nl))
+        ] refl
+      | false ↦ λ nl. grind (same-s_step bs ci i st ne nl (quiet_m ms.0), h)
+    ] refl in
+    elim x.0 as (λ z. x.0 ≡ z → handlers (act ci i st ms).1.0 ≡ []) [
+      | stop y ↦ λ e. rw e closed
+      | done c ↦ λ e. grind (e, same-control c x.1, closed)
+    ] refl
+
+  uncaught : (ci : Code) (i : ℕ) (st : XStmt) (ms : Machine × S) →
+    is_enter st ≡ false → handlers ms.0 ≡ [] → step fa bs d f ci i st ms ≡ act ci i st ms
+  uncaught ci i st ms ne h =
+    let r = act ci i st ms in
+    elim r.0 as (λ z. r.0 ≡ z → step fa bs d f ci i st ms ≡ r) [
+      | done c ↦ λ e. grind (e)
+      | stop y ↦ λ e. grind (e, catch-none y r.1.0 (shut ci i st ms ne h))
+    ] refl
+
+  abbrev pub plain-walk : Code → ℕ → ℕ → Machine × S → Walked × S
+  plain-walk ci = segments ci is_enter (act ci)
+
+  pub plain-ends : (ci : Code) (k i : ℕ) (ms : Machine × S) (o : Outcome) (m : Machine) (t : S) →
+    handlers ms.0 ≡ [] → plain-walk ci k i ms ≡ (ended (finished o) m, t) →
+    walk fa bs d f ci k i ms ≡ (ended (finished o) m, t)
+  plain-ends ci zero i ms o m t h w = absurd (grind (w))
+  plain-ends ci (suc k) i ms o m t h w =
+    let goal = walk fa bs d f ci (suc k) i ms ≡ (ended (finished o) m, t) in
+    elim (stmt_at ci i) as (λ a. stmt_at ci i ≡ a → goal) [
+      | none ↦ λ e. grind (e, w)
+      | some st ↦ λ e. elim (is_enter st) as (λ b. is_enter st ≡ b → goal) [
+          | true ↦ λ ne. absurd (grind (e, ne, w))
+          | false ↦ λ ne.
+              let r = act ci i st ms in
+              let eq = uncaught ci i st ms ne h in
+              let h1 = shut ci i st ms ne h in
+              elim r.0 as (λ z. r.0 ≡ z → goal) [
+                | stop y ↦ λ a. grind (e, ne, w, eq, a)
+                | done c ↦ λ a. elim c as (λ z. c ≡ z → goal) [
+                    | returned v ↦ λ q. grind (e, ne, w, eq, a, q)
+                    | next ↦ λ q. rw (e, eq, a, q)
+                        (plain-ends ci k (suc i) r.1 o m t h1 (grind (e, ne, w, a, q)))
+                    | jump j ↦ λ q. rw (e, eq, a, q)
+                        (plain-ends ci k j r.1 o m t h1 (grind (e, ne, w, a, q)))
+                  ] refl
+              ] refl
+        ] refl
+    ] refl
+
+-- No need to carry an empty-handler premise through Sim. As in Refine,
+-- it is discharged once, on the fresh frame at the root.
+pub loaded : {S : Type 0} (fa : Answers S) (d f : ℕ) (ci : Code) (p : Process) (s : S)
+    (k : ℕ) (o : Outcome) (m : Machine) (t : S) →
+  o ≢ thrown exhausted →
+  plain-walk fa (bodies_of p) d f ci k 1 (entry ci (with_bodies none p), s) ≡ (ended (finished o) m, t) →
+  (extra : ℕ) → s_eval_ir_in_under d fa (k + f + extra) ci p s ≡
+    (finished o, with_bodies (bodies_of p) (Machine.process m), t)
+loaded fa d f ci p s k o m t end w =
+  ended-runs fa d f ci p s k o m t end
+    (plain-ends fa (bodies_of p) d f ci k 1 (entry ci (with_bodies none p), s) o m t refl w)
+
+-- Unlike loaded, the old case has no normalization of exceptions.
+-- With no bodies the step never consults the method runner.
+flat-step : (d f : ℕ) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) →
+  act refusing none d f ci i st (m, tt) ≡ ((old-step ci i st m).0, ((old-step ci i st m).1, tt))
+flat-step d f ci i st m =
+  grind (step-factor-calls refuse (runner refusing none d f) none ci i st (m, tt))
+
+-- Equality to Refine's plain walk even when it pauses, reaches an
+-- enter, stops on a throw, or starts with a handler already open.
+pub old-walk : (d f : ℕ) (ci : Code) (k i : ℕ) (m : Machine) →
+  plain-walk refusing none d f ci k i (m, tt) ≡ (plain_walk ci k i m, tt)
+old-walk d f ci zero i m = refl
+old-walk d f ci (suc k) i m =
+  let goal = plain-walk refusing none d f ci (suc k) i (m, tt) ≡ (plain_walk ci (suc k) i m, tt) in
+  elim (stmt_at ci i) as (λ a. stmt_at ci i ≡ a → goal) [
+    | none ↦ λ e. rw e refl
+    | some st ↦ λ e. elim (is_enter st) as (λ b. is_enter st ≡ b → goal) [
+        | true ↦ λ ne. rw (e, ne) refl
+        | false ↦ λ ne.
+            let r = old-step ci i st m in
+            let eq = flat-step d f ci i st m in
+            elim r.0 as (λ z. r.0 ≡ z → goal) [
+              | stop y ↦ λ a. rw (e, ne, eq, a) refl
+              | done c ↦ λ a. elim c as (λ z. c ≡ z → goal) [
+                  | returned v ↦ λ q. rw (e, ne, eq, a, q) refl
+                  | next ↦ λ q. rw (e, ne, eq, a, q) (old-walk d f ci k (suc i) r.1)
+                  | jump j ↦ λ q. rw (e, ne, eq, a, q) (old-walk d f ci k j r.1)
+                ] refl
+            ] refl
+      ] refl
+  ] refl
+
+pub collecting : (d f : ℕ) (ci : Code) (p : Process) (k : ℕ) (o : Outcome) (m : Machine) →
+  plain-walk refusing none d f ci k 1 (entry ci p, tt) ≡ (ended (finished o) m, tt) →
+  (extra : ℕ) → s_eval_ir (k + extra) ci p ≡ (finished o, Machine.process m)
+collecting d f ci p k o m w extra =
+  let old : plain_walk ci k 1 (entry ci p) ≡ ended (finished o) m = grind (old-walk d f ci k 1 (entry ci p), w) in
+  grind (s_eval_ir-flat (k + extra) ci p, run_from-plain ci k extra 1 (entry ci p) o m refl old)

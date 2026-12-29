@@ -1,0 +1,136 @@
+-- A global assignment returns its right hand side on success, even when
+-- a typed binding stores a converted value. Neither path emits events.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from native.List use length, get_or
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Bool use true, false
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Logic use ◌≢◌
+from Rattle.base.specs use Value, Outcome, ok, thrown, exhausted, int, bool, float, fixed, tuple, nothing
+from Rattle.types.types use Node, Decl
+from Rattle.ir.specs.Linear use Linear, LOperand, Item, item, l_assign, l_to_global, l_rhs_atom, operand, tables, renumber
+from Rattle.ir.specs.Lemmas.Renumber use stmts-at
+from Rattle.ir.specs use main, to_global, rhs_atom
+use Rattle.ir.specs as ir
+from Rattle.xir.specs use embed, julia, XStmt
+from Rattle.xir.specs.Lemmas.Embed use stmt_at-embed
+from Rattle.eval.specs.Process use Process, find, assignable
+from Rattle.eval.specs.Store use globals_of, with_globals
+from Rattle.eval.specs.EvalIr use Machine, Answers, read, stmt_at, told_m, failure, with_process
+from Rattle.eval.specs.EvalIr use store, go_on, quiet_m, trace_m
+from Rattle.eval.specs.Lemmas.Trace use quiet_m-after, blind-store
+from Rattle.eval.specs.Lemmas.Plain use is_enter
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Lemmas.Fuel use Bodies
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Builtins as bt
+use Rattle.lower.specs.Reval as rv
+use Rattle.lower.specs.Lower as lw
+from sample.Context use Agree, Stable
+from sample.Chain use Sim, Tracks
+from sample.Arguments use pc, preserved
+from sample.Deliver use quiet-read
+from sample.Segment use act
+
+-- The loaded evaluator treats exhausted specially. Rule it out for
+-- conversions, including a failed conversion in the middle of a tuple.
+integer : (h : ℕ) (v : Value) → bt.int_target h v ≢ thrown exhausted
+integer h v e = grind
+
+width : (o : ℕ) (name : List ℕ) (v : Value) → bt.fixed_convert o name v ≢ thrown exhausted
+width o name v e = grind
+
+number : (h : ℕ) (v : Value) → rf.convert_num h v ≢ thrown exhausted
+number h (float x) e = grind
+number h (int w) e = grind (integer h (int w))
+number h (bool b) e = grind (integer h (bool b))
+number h (fixed k w) e = grind (integer h (fixed k w), λ (o : ℕ) (name : List ℕ). width o name (fixed k w))
+number h other e = absurd cc
+
+mod _ (st : List Node) (ds : List Decl) where
+  elements : (ks ts : List ℕ) (vs : List Value) (f i : ℕ) (out : List Value) →
+    rf.convert_from st ds ks ts vs f i out ≢ thrown exhausted
+  elements ks ts vs zero i out e = absurd cc
+  elements ks ts vs (suc f) i out e =
+    let v = get_or vs i nothing in
+    let t = get_or ts i 0 in
+    grind (number (rf.convert_target st t) v, λ (w : Value). elements ks ts vs f (suc i) (out ++ [ w ]))
+
+  fields : (ks ts : List ℕ) (vs : List Value) → rf.convert_elems st ds ks ts vs ≢ thrown exhausted
+  fields ks ts vs e = grind (elements ks ts vs (length vs) 0 [])
+
+  convert : (k t : ℕ) (v : Value) → rf.convert_tuple st ds k t v ≢ thrown exhausted
+  convert k t (tuple xs) e = grind (λ (ks ts : List ℕ). fields ks ts (Rattle.base.specs.to_list xs))
+  convert k t other e = number t other e
+
+store-ended : (n : List ℕ) (v : Value) (p : Process) → (rf.store_typed n v p).0 ≢ thrown exhausted
+store-ended n v p e = grind (λ (st : List Node) (ds : List Decl) (k t : ℕ). convert st ds k t v)
+
+mod _ {S : Type 0} (fa : Answers S) (bs : Bodies) (d f : ℕ) where
+  -- The event list of the instruction alone is empty. Restore the
+  -- caller's trace without consulting the binding.
+  quiet-store : (ci : Code) (i : ℕ) (x : ir.Operand) (v : Value) (n : List ℕ) (m : Machine) (s : S) →
+    read ci x m ≡ ok v →
+    let a = store (to_global main n) v m in
+    act fa bs d f ci i (julia (ir.assign (to_global main n) (rhs_atom x))) (m, s) ≡ (a.0, (a.1, s))
+  unfolding told_m failure Rattle.eval.specs.Binding.tell_all
+  quiet-store ci i x v n m s reads =
+    let dest = to_global main n in
+    let k = store dest v in
+    let r = k (quiet_m m) in
+    let back = ap k (sym (quiet_m-after m)) ∙ blind-store (trace_m m) dest v (quiet_m m) in
+    let empty : trace_m r.1 ≡ [] = grind in
+    let got = quiet-read ci x m ∙ reads in
+    grind (back, empty, got)
+
+  mod _ (lin : Linear) (i : ℕ) (op : LOperand) (v : Value) (m : Machine) (u : rv.RState) (s : S) where
+    abbrev holds : rv.Flow → rv.RState → Type 0
+    holds fl z = Sim fa bs d f lin [] i (i + 1) m s (λ w q. Stable lin op (i + 1 - 1) q w) (fl, (z, s))
+
+    written : (st : XStmt) (o : Outcome) (p : Process) →
+      stmt_at (embed (renumber lin)) i ≡ some st → is_enter st ≡ false →
+      Agree m u → Stable lin op (i - 1) m v → o ≢ thrown exhausted →
+      act fa bs d f (embed (renumber lin)) i st (m, s) ≡ (go_on o, (with_process p m, s)) →
+      holds (rv.typed_flow v o) (rv.with_process p u)
+    written st (ok w) p found ne agree stable end step =
+      let q = with_process p m in
+      let same : Tracks i m q = (λ t lt. refl, refl, refl) in
+      (1, q, grind (found, ne, step),
+        (same, (refl, agree.1, agree.2, agree.3), preserved lin op i (i + 1) m q v omega stable same))
+    written st (thrown e) p found ne agree stable end step =
+      (1, with_process p m, grind (found, ne, step), (refl, λ eq. end (rw eq refl)))
+
+  -- The store leaves all frame entries alone. There is no need for a
+  -- fresh SSA slot or any assumption on the temporary numbers.
+  pub assign : (lin : Linear) (b : lw.Build) (op : LOperand) (v : Value) (n : List ℕ)
+    (m : Machine) (u : rv.RState) (s : S) (post : List Item) →
+    Linear.items lin ≡ lw.Build.items b ++ (item (lw.Build.temps b) (l_assign (l_to_global main n) (l_rhs_atom op)) ∷ post) →
+    Agree m u → Stable lin op (pc b - 1) m v →
+    let r = rv.store_global n v u in
+    Sim fa bs d f lin [] (pc b) (pc b + 1) m s (λ w q. Stable lin op (pc b + 1 - 1) q w) (r.0, (r.1, s))
+  assign lin b op v n m u s post is agree stable =
+    let i = pc b in
+    let ci = embed (renumber lin) in
+    let x = operand (tables lin).0 op in
+    let st = julia (ir.assign (to_global main n) (rhs_atom x)) in
+    let cs = l_assign (l_to_global main n) (l_rhs_atom op) in
+    let found : stmt_at ci i ≡ some st =
+      grind (stmt_at-embed (renumber lin) i, is, stmts-at (tables lin).0 (tables lin).1
+        (lw.Build.items b) post (lw.Build.temps b) cs) in
+    let step = quiet-store ci i x v n m s (stable m (λ t lt. refl)) in
+    let p = rv.RState.process u in
+    let g = globals_of p in
+    let r = rv.store_global n v u in
+    let a = assignable (find n g) in
+    elim a as (λ z. a ≡ z → holds lin i op v m u s r.0 r.1) [
+      | true ↦ λ e.
+          let p1 = with_globals (pr.assign n v g) p in
+          rw e (written lin i op v m u s st (ok v) p1 found refl agree stable (λ h. absurd cc)
+            (grind (step, agree.0, e)))
+      | false ↦ λ e.
+          let t = rf.store_typed n v p in
+          rw e (written lin i op v m u s st t.0 t.1 found refl agree stable (store-ended n v p)
+            (grind (step, agree.0, e)))
+    ] refl

@@ -1,0 +1,165 @@
+-- A syntax check against the real output of lowering. Infer only the
+-- next instruction, next scratch slot and operand. Neither program is
+-- run. In particular a branch checks both arms even if one is dead.
+from text.TextBytes use bytes
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from native.List use get_or, length
+from std.Bool use true, false
+from std.Option use some
+from std.List use List, [], ◌∷◌, ◌++◌
+from Rattle.ir.specs.Linear use Linear, Item, item, label, LStmt, LOperand, l_literal, l_temp,
+  l_atom, l_slot, l_global, l_assign, l_rhs_atom, l_to_global, l_call, tables, operand, operands, renumber
+from Rattle.ir.specs.Lemmas.Renumber use count
+from Rattle.ir.specs use Operand, slot, atom, ssa, main, base, core, goto, gotoifnot, assign, to_slot, rhs_atom, ret
+from Rattle.base.specs use bool
+from Rattle.xir.specs use julia, embed
+from Rattle.eval.specs.EvalIr use stmt_at, is_rethrow
+use Rattle.eval.specs.Code as co
+use Rattle.lower.specs.Lower as lw
+from sample.Term use Ref, lit, use_at, Term, cut, give, fetch, local, put, update, clear, call, named, declaration, save, test, guard, loop
+from sample.Evaluate use Names
+from sample.Check use Check, eq, Both, le
+
+abbrev pub Env : Type 0
+Env = List LOperand
+
+abbrev pub op : Env → Ref → LOperand
+op os (lit v) = l_literal v
+op os (use_at k) = get_or os k lw.nothing_op
+
+abbrev pub ops : Env → List Ref → Env
+ops os [] = []
+ops os (x ∷ xs) = op os x ∷ ops os xs
+
+-- One-based program counter and zero-based next merge slot.
+abbrev pub Pos : Type 0
+Pos = ℕ × ℕ
+abbrev pub Out : Type 0
+Out = LOperand × Pos
+
+abbrev pub one : Pos → Out
+one p = (l_temp (p.0 - 1), (p.0 + 1, p.1))
+
+abbrev pub layout : Term → Env → Pos → Out
+layout cut os p = (lw.nothing_op, p)
+layout (give x) os p = (op os x, p)
+layout (put n x) os p = (op os x, (p.0 + 1, p.1))
+layout (update k x) os p = (op os x, (p.0 + 1, p.1))
+layout (clear k) os p = (lw.nothing_op, (p.0 + 1, p.1))
+layout (save a b) os p = let r = layout a os p in layout b (r.0 ∷ os) r.1
+layout (guard x a) os p = layout a os (p.0 + 1, p.1)
+layout (test x a b) os p =
+  let r = layout a os (p.0 + 1, p.1 + 1) in
+  let t = layout b os (r.1.0 + 2, r.1.1) in
+  one (t.1.0 + 1, t.1.1)
+layout (loop a b) os p =
+  let r = layout a os (p.0, p.1 + 1) in
+  let t = layout b os (r.1.0 + 2, r.1.1) in
+  one (t.1.0 + 1, t.1.1)
+layout other os p = one p
+
+-- Split the unnumbered list immediately before statement i.
+abbrev pub seek : ℕ → List Item → List Item × List Item
+seek k [] = ([], [])
+seek k (label l ∷ xs) = let r = seek k xs in (label l ∷ r.0, r.1)
+seek zero (item t s ∷ xs) = ([], xs)
+seek (suc k) (item t s ∷ xs) = let r = seek k xs in (item t s ∷ r.0, r.1)
+
+abbrev pub pre : Linear → ℕ → List Item
+pre l i = (seek (i - 1) (Linear.items l)).0
+abbrev pub post : Linear → ℕ → List Item
+post l i = (seek (i - 1) (Linear.items l)).1
+
+abbrev pub site : Linear → ℕ → LStmt → Check
+site l i st = Both (eq (count (pre l i) + 1) i)
+  (Both (eq (Linear.items l) (pre l i ++ (item (i - 1) st ∷ post l i)))
+    (le i (length (co.statements (embed (renumber l))))))
+
+abbrev pub arg : Linear → LOperand → Operand
+arg l o = operand (tables l).0 o
+
+abbrev pub number : Operand → ℕ
+number (ssa i) = i
+number other = 0
+
+abbrev pub at : Linear → ℕ → Rattle.ir.specs.Stmt → Check
+at l i st = eq (stmt_at (embed (renumber l)) i) (some (julia st))
+
+abbrev pub write : Linear → ℕ → ℕ → LOperand → Check
+write l i k o = at l i (assign (to_slot (k + 1)) (rhs_atom (arg l o)))
+
+abbrev pub space : Linear → Names → ℕ → Check
+space l ns k = Both (le (length ns) k) (le (k + 1) (length (Linear.slotnames l)))
+
+abbrev pub normal : Linear → List ℕ → Env → Check
+normal l n os = eq (is_rethrow (Rattle.ir.specs.global base n) (operands (tables l).0 os)) false
+
+-- Slots are allocated before lowering the arms. In a chain the
+-- last test can share a slot reserved several tests earlier. Read
+-- the index at the join, then check both writes and the read.
+abbrev pub merge : Linear → ℕ → ℕ
+merge l j = elim (stmt_at (embed (renumber l)) j) [
+  | some (julia (atom (slot k))) ↦ k - 1
+  | _ ↦ 0 ]
+
+abbrev pub fits : Linear → Names → Term → Env → Pos → Check
+fits l ns cut os p = eq true false
+fits l ns (give x) os p = eq true true
+fits l ns (fetch n) os p = site l p.0 (l_atom (l_global main n))
+fits l ns (local k) os p = Both (site l p.0 (l_atom (l_slot (k + 1))))
+  (Both (le (k + 1) (length ns)) (eq (get_or (Linear.slotnames l) k []) (get_or ns k [])))
+fits l ns (put n x) os p = site l p.0 (l_assign (l_to_global main n) (l_rhs_atom (op os x)))
+fits l ns (update k x) os p = Both (le (k + 1) (length ns)) (write l p.0 k (op os x))
+fits l ns (clear k) os p = Both (le (k + 1) (length ns)) (at l p.0 (Rattle.ir.specs.newvar (k + 1)))
+fits l ns (call g xs) os p =
+  let x = arg l (op os g) in
+  Both (site l p.0 (l_call (op os g ∷ ops os xs))) (eq x (ssa (number x)))
+fits l ns (named n xs) os p = Both (site l p.0 (l_call (l_global base n ∷ ops os xs))) (normal l n (ops os xs))
+fits l ns (declaration xs) os p = site l p.0 (l_call (l_global core (bytes "declare_global") ∷ ops os xs))
+fits l ns (save a b) os p =
+  let r = layout a os p in
+  Both (le p.0 r.1.0) (Both (fits l ns a os p) (fits l ns b (r.0 ∷ os) r.1))
+fits l ns (guard x a) os p =
+  let start : Pos = (p.0 + 1, p.1) in
+  let t = layout a os start in
+  let other = t.1.0 - 2 in
+  let j = other + 1 in
+  let k = merge l j in
+  Both (fits l ns a os start)
+    (Both (Both (le p.0 other) (eq t (one (j, t.1.1))))
+      (Both (at l p.0 (gotoifnot (arg l (op os x)) other))
+        (Both (write l other k (l_literal (bool false)))
+          (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))
+fits l ns (test x a b) os p =
+  let i = p.0 in
+  let start : Pos = (i + 1, p.1 + 1) in
+  let r = layout a os start in
+  let other : Pos = (r.1.0 + 2, r.1.1) in
+  let t = layout b os other in
+  let j = t.1.0 + 1 in
+  let k = merge l j in
+  Both (Both (fits l ns a os start) (fits l ns b os other))
+    (Both (Both (le start.0 r.1.0) (le other.0 t.1.0))
+      (Both (Both (at l i (gotoifnot (arg l (op os x)) other.0)) (at l (r.1.0 + 1) (goto j)))
+        (Both (Both (write l r.1.0 k r.0) (write l t.1.0 k t.0))
+          (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))
+fits l ns (loop a b) os p =
+  let i = p.0 in
+  let start : Pos = (i, p.1 + 1) in
+  let r = layout a os start in
+  let inner : Pos = (r.1.0 + 2, r.1.1) in
+  let t = layout b os inner in
+  let j = t.1.0 + 1 in
+  let k = merge l j in
+  Both (Both (fits l ns a os start) (fits l ns b os inner))
+    (Both (Both (le i r.1.0) (le inner.0 t.1.0))
+      (Both (Both (write l r.1.0 k lw.nothing_op) (at l (r.1.0 + 1) (gotoifnot (arg l r.0) j)))
+        (Both (at l t.1.0 (goto i))
+          (Both (space l ns k) (site l j (l_atom (l_slot (k + 1))))))))
+
+abbrev pub root : Linear → Names → Term → Check
+root l ns e =
+  let p : Pos = (1, length ns) in
+  let r = layout e [] p in
+  Both (eq (Rattle.ir.specs.Linear.ordered l) true)
+    (Both (fits l ns e [] p) (at l r.1.0 (ret (arg l r.0))))

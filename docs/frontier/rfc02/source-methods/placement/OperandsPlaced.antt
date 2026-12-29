@@ -1,0 +1,183 @@
+-- Save all arguments to a call in a stack. The callee is the
+-- temporary just under those arguments. At the call, reconstruct
+-- the operands in their original order for any arity.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌
+from std.List use List, [], ◌∷◌
+use sample.Front as ft
+from sample.Target use Tracks, shift, initial, rise
+from std.Bool use Bool, false, true
+from std.Path use refl, ap, ◌≡◌
+from native.List use length
+from Rattle.ir.specs.Linear use l_temp, l_global, l_atom, l_slot, l_call, LOperand, LStmt
+from Rattle.ir.specs use main, base, core
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.syntax.types use Call
+from Rattle.lower.specs.Scopes use Res, global, slot, r_head, r_top, r_core
+from Rattle.lower.specs.Lower use Build, emit, Ctx
+use Rattle.lower.specs.Lower as lw
+from sample.Term use Term, use_at, call, named, save, local, fetch, declaration
+from sample.Layout use op, ops, Env, one
+from sample.Front use arguments, refs, Go, node
+from sample.Evaluate use Names
+from sample.Refine use TempsOK
+from sample.Placement use pos, Placed, pair, single, bind, here, step
+
+pub next : (ns : Names) (b : Build) (s : LStmt) → TempsOK b →
+  one (pos ns b) ≡ ((emit s b).0, pos ns (emit s b).1)
+next ns b s h = pair (grind (h.0)) (pair (omega (step b s)) refl)
+
+pub global-op : (ns : Names) (x : List ℕ) (os : Env) (b : Build) →
+  Placed ns (fetch x) os b (emit (l_atom (l_global main x)) b)
+global-op ns x os b =
+  let s = l_atom (l_global main x) in
+  single ns (fetch x) os b s (l_temp (Build.temps b)) (next ns b s)
+    (λ l ready names. here b s l ready)
+
+pub local-op : (ns : Names) (k : ℕ) (os : Env) (b : Build) → k < length ns →
+  Placed ns (local k) os b (emit (l_atom (l_slot (k + 1))) b)
+local-op ns k os b h =
+  let s = l_atom (l_slot (k + 1)) in
+  single ns (local k) os b s (l_temp (Build.temps b)) (next ns b s)
+    (λ l ready names tail. pair (here b s l ready tail) (pair (omega h) (names k h)))
+
+abbrev pub push : Env → Env → Env
+push [] os = os
+push (x ∷ xs) os = push xs (x ∷ os)
+
+by-index : (ys zs : Env) (i : ℕ) →
+  op (push ys zs) (use_at (length ys + i)) ≡ op zs (use_at i)
+by-index [] zs i = grind
+by-index (y ∷ ys) zs i = grind (by-index ys (y ∷ zs) (suc i))
+
+pub lookup : (xs : Env) (x : LOperand) (os : Env) →
+  op (push xs (x ∷ os)) (use_at (length xs)) ≡ x
+lookup xs x os = grind (by-index xs (x ∷ os) 0)
+
+pub values : (xs os : Env) → ops (push xs os) (refs (length xs)) ≡ xs
+values [] os = refl
+values (x ∷ xs) os = rw (lookup xs x os, values xs (x ∷ os)) refl
+
+end : (ns : Names) (os xs : Env) (b : Build) (k : ℕ) →
+  Placed ns (call (use_at (length xs)) (refs (length xs))) (push xs (l_temp k ∷ os)) b
+    (emit (l_call (l_temp k ∷ xs)) b)
+end ns os xs b k =
+  let s = l_call (l_temp k ∷ xs) in
+  single ns (call (use_at (length xs)) (refs (length xs))) (push xs (l_temp k ∷ os)) b s
+    (l_temp (Build.temps b)) (next ns b s)
+    (λ l ready names tail. rw (lookup xs (l_temp k) os, values xs (l_temp k ∷ os))
+      (pair (here b s l ready tail) refl))
+
+abbrev pub Each : (Res → Type 0) → List Res → Type 0
+Each P [] = Unit {0}
+Each P (x ∷ xs) = P x × Each P xs
+
+abbrev pub Compiler : Type 0
+Compiler = Ctx → Res → Build → LOperand × Build
+
+abbrev pub Correct : Names → Go → Compiler → Ctx → Res → Type 0
+Correct ns read go c r = (d : ft.Ctx) (os : Env) (b : Build) → Tracks d c os → Placed ns (read d r) os b (go c r b)
+
+mod _ (ns : Names) (read : Go) (go : Compiler) (c : Ctx) where
+  abbrev args : List Res → Build → Env × Build
+  args = lw.values go c
+
+  pub size : (xs : List Res) (b : Build) → length xs ≡ length (args xs b).0
+  size [] b = refl
+  size (x ∷ xs) b = ap suc (size xs (go c x b).1)
+
+  -- Work backwards from the eventual call. Each earlier argument
+  -- is justified in exactly the environment that precedes it.
+  pub all : (d : ft.Ctx) (xs : List Res) (os : Env) (i : ℕ) (b : Build) (t : Term) (r : LOperand × Build) →
+    Tracks (ft.under d i) c os →
+    Each (Correct ns read go c) xs →
+    Placed ns t (push (args xs b).0 os) (args xs b).1 r →
+    Placed ns (arguments (λ j. read (ft.under d j)) i xs t) os b r
+  all d [] os i b t r tracks a h = h
+  all d (x ∷ xs) os i b t r tracks a h =
+    let q = go c x b in
+    bind ns (read (ft.under d i) x) (arguments (λ j. read (ft.under d j)) (suc i) xs t) os b q r
+      (a.0 (ft.under d i) os b tracks) (all d xs (q.0 ∷ os) (suc i) q.1 t r (shift d c os q.0 i tracks) a.1 h)
+
+  abbrev finish : List Res → Term
+  finish xs = call (use_at (length xs)) (refs (length xs))
+
+  pub apply : (d : ft.Ctx) (xs : List Res) (os : Env) (b : Build) (e : Term) (s : LStmt) →
+    Tracks d c os →
+    Each (Correct ns read go c) xs → Placed ns e os b (emit s b) →
+    let g = emit s b in
+    let a = args xs g.1 in
+    Placed ns (save e (arguments (λ j. read (ft.under d j)) 1 xs (finish xs))) os b
+      (emit (l_call (g.0 ∷ a.0)) a.1)
+  apply d xs os b e s tracks h first =
+    let g = emit s b in
+    let a = args xs g.1 in
+    let r = emit (l_call (g.0 ∷ a.0)) a.1 in
+    bind ns e (arguments (λ j. read (ft.under d j)) 1 xs (finish xs)) os b g r first
+      (all d xs (g.0 ∷ os) 1 g.1 (finish xs) r (rise d c os g.0 tracks) h
+        (rw (size xs g.1) (end ns os a.0 a.1 (Build.temps b))))
+
+pub base-call : (ns : Names) (read : Go) (go : Compiler) (c : Ctx) (d : ft.Ctx)
+    (f : List ℕ) (xs : List Res) (os : Env) (b : Build) →
+    Tracks d c os → same f (bytes "rethrow") ≡ false → Each (Correct ns read go c) xs →
+    Placed ns (node read d (r_head Call, r_top f ∷ xs)) os b (lw.top_call go c f xs b)
+base-call ns read go c d f xs os b tracks h a =
+  let vs = lw.values go c xs b in
+  let s = l_call (l_global base f ∷ vs.0) in
+  let t = named f (refs (length xs)) in
+  all ns read go c d xs os 0 b t (emit s vs.1) (initial d c os tracks) a
+    (single ns t (push vs.0 os) vs.1 s (l_temp (Build.temps vs.1)) (next ns vs.1 s)
+      (λ l ready names tail. rw (size ns read go c xs b, values vs.0 os)
+        (pair (here vs.1 s l ready tail) (rw h refl))))
+
+abbrev pub Allowed : Names → (Res → Type 0) → Res × List Res → Type 0
+Allowed ns P (r_head Call, global f ∷ xs) =
+  (lw.has_kw (lw.classify xs) ≡ false) × Each P (lw.pos_of (lw.classify xs))
+Allowed ns P (r_head Call, slot k ∷ xs) =
+  (k < length ns) × (lw.has_kw (lw.classify xs) ≡ false) × Each P (lw.pos_of (lw.classify xs))
+Allowed ns P (r_head Call, r_top f ∷ xs) = (same f (bytes "rethrow") ≡ false) × Each P xs
+Allowed ns P (r_head Call, r_core f ∷ xs) = (f ≡ bytes "declare_global") × Each P xs
+Allowed ns P other = ⊥
+
+pub each : (P Q : Res → Type 0) → ((x : Res) → P x → Q x) →
+  (xs : List Res) → Each P xs → Each Q xs
+each P Q f [] h = tt
+each P Q f (x ∷ xs) h = (f x h.0, each P Q f xs h.1)
+declared : (t : Bool) → lw.core_callee t (bytes "declare_global") ≡ bytes "declare_global"
+declared true = refl
+declared false = refl
+
+pub declare : (ns : Names) (read : Go) (go : Compiler) (c : Ctx) (d : ft.Ctx)
+    (xs : List Res) (os : Env) (b : Build) → Tracks d c os → Each (Correct ns read go c) xs →
+    Placed ns (node read d (r_head Call, r_core (bytes "declare_global") ∷ xs)) os b
+      (lw.core_call go c (bytes "declare_global") xs b)
+declare ns read go c d xs os b tracks a =
+  let vs = lw.values go c xs b in
+  let s = l_call (l_global core (bytes "declare_global") ∷ vs.0) in
+  let t = declaration (refs (length xs)) in
+  let e : lw.core_callee (Ctx.toplevel c) (bytes "declare_global") ≡ bytes "declare_global" =
+    declared (Ctx.toplevel c) in
+  rw e (all ns read go c d xs os 0 b t (emit s vs.1) (initial d c os tracks) a
+    (single ns t (push vs.0 os) vs.1 s (l_temp (Build.temps vs.1)) (next ns vs.1 s)
+      (λ l ready names tail. rw (size ns read go c xs b, values vs.0 os)
+        (here vs.1 s l ready tail))))
+
+
+pub app : (ns : Names) (read : Go) (go : Compiler) (c : Ctx) (d : ft.Ctx)
+    (P : Res → Type 0) → ((x : Res) → P x → Correct ns read go c x) →
+  (r : Res × List Res) (os : Env) (b : Build) → Tracks d c os → length ns < lw.top → Allowed ns P r →
+  Placed ns (node read d r) os b (lw.app_node go c r b)
+app ns read go c d P ih (r_head Call, global f ∷ xs) os b tracks small h =
+  let ys = lw.pos_of (lw.classify xs) in
+  let a = each P (Correct ns read go c) ih ys h.1 in
+  rw h.0 (apply ns read go c d ys os b (fetch f) (l_atom (l_global main f)) tracks a (global-op ns f os b))
+app ns read go c d P ih (r_head Call, slot k ∷ xs) os b tracks small h =
+  let ys = lw.pos_of (lw.classify xs) in
+  let a = each P (Correct ns read go c) ih ys h.2 in
+  let slot-ok : lw.sat_add k 1 ≡ k + 1 = grind (small, h.0) in
+  rw (h.1, slot-ok) (apply ns read go c d ys os b (local k) (l_atom (l_slot (k + 1))) tracks a (local-op ns k os b h.0))
+app ns read go c d P ih (r_head Call, r_top f ∷ xs) os b tracks small h =
+  base-call ns read go c d f xs os b tracks h.0 (each P (Correct ns read go c) ih xs h.1)
+app ns read go c d P ih (r_head Call, r_core f ∷ xs) os b tracks small h =
+  rw h.0 (declare ns read go c d xs os b tracks (each P (Correct ns read go c) ih xs h.1))
+app ns read go c d P ih other os b tracks small h = absurd h
