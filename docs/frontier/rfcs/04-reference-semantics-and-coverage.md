@@ -109,7 +109,7 @@ feature lands in `eval_ir` first. On an older `main`, covering `abstract type` t
 
 ## Proofs about programs (was RFC 11)
 
-`main` has [a first claim][claims], about `n + 1 > n` from its bytes, and the proof that [later definitions don't
+`main` has [a first claim][claims], about `n < n + 1` from its bytes, and the proof that [later definitions don't
 change dispatch in an earlier world][frame].
 
 - **What a claim names:** `run_program_from`, the process that the binary starts from, and the binary's fuel. `reval`
@@ -135,10 +135,11 @@ It takes two checks in the shared step. One isn't enough, because host code neve
 
 **The condition holds by the test itself:** it looks at the types of the call at hand, and not at the function alone.
 A call goes on if the chosen method surely is under every missing one, or takes only the program's own concrete types,
-which `Base`'s source can't name. The programs that came with `Base`'s methods on user types and its generic
-comparisons (#2944, #2998, #2976, #2990) all run with the same output, on `main` of 2026-12-28: `base_derived_cmp`,
-`base_setproperty`, `base_methods_compare`, `base_methods_chain`, and `base_method_unmatched`, which the fourth
-replaced.
+which `Base`'s source can't name. The check goes by names today, so a type of the program's own that is called as one of
+`Base`'s, such as a `NamedTuple` inside a module, is refused although it would be safe. The programs that came with
+`Base`'s methods on user types and its generic comparisons (#2944, #2998, #2976, #2990) all run with the same output,
+on `main` of 2026-12-28: `base_derived_cmp`, `base_setproperty`, `base_methods_compare`, `base_methods_chain`, and
+`base_method_unmatched`, which the fourth replaced.
 
 ## Alternatives
 
