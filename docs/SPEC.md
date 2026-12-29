@@ -70,6 +70,12 @@ Where Julia itself is proven wrong, Verne may do the correct thing instead, as
 [ADR 0001](../adr/0001-fix-proven-julia-bugs/README.md) allows. Each such difference is a case in
 [variants/](../variants/README.md).
 
+Where a library implements an external standard (IEEE 754, Unicode, PCRE2, ISO 8601, MPFR and the
+others #3493 lists), the spec is a model of the standard, built from its text and cited by section,
+not induced from what Julia does. Julia's library and its bindings are implementations of that model,
+and each of their divergences is recorded and classed; Verne still reproduces them unless ADR 0001
+applies ([ADR 0012](../adr/0012-external-specs-modeled-directly/README.md)).
+
 Every Rattle proof also rests on Rattle's own trusted base, which its
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists.
 Rattle is a research preview and is not security audited. A verified program can still abort when it
@@ -185,7 +191,7 @@ against semantics of their own; the rest of its claims are structural, or checke
   runs out of nesting.
 - **What neither covers:** a program from its first definition on (methods, closures, types and
   structs, and calls of a program's own functions), and desugaring and scope resolution as
-  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.py lower`)
+  semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.ts lower`)
   and the conformance programs. #975 tracks the theorems that would cover definitions.
 - **Parity with Julia's lowering** (#368; the maintainer, 2026-12-20): behaviour is the requirement,
   and statement-level parity with Julia 1.14's lowered code is the direction. `ir_parity.ts` measures

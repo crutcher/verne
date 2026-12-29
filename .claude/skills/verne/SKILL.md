@@ -20,6 +20,11 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
 
 ## Corrections to the general skills
 
+- **Don't plant bugs** (the maintainer, 2026-12-24: "disable the 'plant an error' mechanic. Just,
+  remove that rule."). The general `rattle` skill says to break a body on purpose to see a proof
+  fail. In verne that rule is overridden: it cost a build per plant. The build, the tests, the
+  difftests and presubmit are the checks, so don't list plants under "Checked:". `plant.ts` stays as
+  an optional tool, and the READMEs' records of past plants stay.
 - **Enum variants are bare in clauses:** `types.Below`, even when the enum is inside a module (its
   type is then `compare-Side`, but the variant is still `types.Below`).
 - **`from` and `mod` lines go in a file's header**, above every declaration. In `proofs/Lib.antt` the
@@ -67,7 +72,13 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
 4. `tools/shell/quiet.sh bazel build //crates/GROUP/NAME` is the verdict: it shows any `did NOT complete`.
 5. **A file left out of the build passes silently:** a new `proofs/NAME.antt` needs its `pub mod NAME`
    in `proofs/Lib.antt`.
-6. Then the checks the layer needs: [references/checks.md](references/checks.md).
+6. Then the layer's checks, in one command: `tools/shell/layer_check.sh --crates GROUP,...` (one
+   table; logs under `build/layer_check/`; [AGENTS.md](../../../AGENTS.md#a-layers-checks-beyond-the-loop)
+   says what each step guards). Any other check through `bun tools/typescript/src/judge.ts NAME`:
+   silent when it holds, a next step per violation; a long one in the background, then `judge.ts wait
+   ID`, never `sleep`-and-`tail`; `judge.ts bazel build ...` keeps going, so fix every failing target
+   at once. Rebase with `bun tools/typescript/src/restack.ts`, which prints only the conflicts left.
+   Fixtures, laws and mutation runs: [references/checks.md](references/checks.md).
 
 ## Rules that cost a cycle when missed
 
@@ -79,9 +90,11 @@ loop, and pointers. Read a reference below when its trigger applies, not before.
   failed late on rules like these.
 - To stop a runaway process, `tools/shell/stop.sh NAME` (or `-f PATTERN`), never `pkill -f`, which
   kills the shell that runs it.
-- **Spend fewer tokens** (#2818): batch independent reads as parallel calls, read line ranges, filter
-  output, and hand off after two layers with a state comment: `bun tools/typescript/src/state.ts N
-  --post FILE`. Orient on an issue with `state.ts N` (its body and newest state comment), not the
+- **Spend fewer tokens** (#2818): put independent calls in one turn (one Bash command for several
+  reads, greps and git checks, or parallel calls in one message: each turn re-reads the whole
+  context), read one item with `bun tools/typescript/src/show.ts NAME [--in PATH]` or a file's shape
+  with `show.ts --outline FILE` before reading it whole (#3448), read line ranges, filter output, and
+  hand off after two layers with a state comment: `bun tools/typescript/src/state.ts N --post FILE`. Orient on an issue with `state.ts N` (its body and newest state comment), not the
   thread.
 - Commit messages and PR bodies say what changed and how it was checked. When a mistake costs you a
   cycle, add it to `docs/PITFALLS.md`.

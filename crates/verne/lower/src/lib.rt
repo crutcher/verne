@@ -87,8 +87,8 @@ pub enum PType {
     Curly(Vec<TNode>),
     /// The last parameter takes the rest of a call's arguments (#739): `ys...`, `Vararg{Any}`.
     VaAny,
-    /// `ys::T...`, `Vararg{T}`, with `T` a name.
-    Va(Vec<u8>),
+    /// `ys::T...`, `Vararg{T}`, with `T` a name or computed type.
+    Va(Vec<TNode>),
     /// A type only Core's path names, `x::Core.Builtin` (#1650).
     CoreType(Vec<u8>),
     /// The type of Base's function `f`, `typeof(Base.f)` (#2064): a method's callee by Base's path.
@@ -159,11 +159,7 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
         }
         Some(PType::Curly(ns)) => Some(PType::Curly(copy_nodes(ns))),
         Some(PType::VaAny) => Some(PType::VaAny),
-        Some(PType::Va(x)) => {
-            let mut out: Vec<u8> = Vec::new();
-            base::print::append(&mut out, x);
-            Some(PType::Va(out))
-        }
+        Some(PType::Va(ns)) => Some(PType::Va(copy_nodes(ns))),
         Some(PType::CoreType(x)) => {
             let mut out: Vec<u8> = Vec::new();
             base::print::append(&mut out, x);
@@ -1979,6 +1975,77 @@ fn macro_name_of(e: &Expr) -> Option<Vec<u8>>
     }
 }
 
+/// `Base.Experimental`, as a dotted path (`ds.experimental_path`, #3251).
+fn experimental_path(e: &Expr) -> bool
+    ensures { result ≡ ds.experimental_path e.now }
+{
+    if let Expr::App(p) = e {
+        if let (Expr::App(q), Expr::Quoted(x)) = (&p.0, &p.1) {
+            if let (Expr::Head(h, _), Expr::Sym(b, _), Expr::Sym(t, _)) = (&q.0, &q.1, &**x) {
+                return same_head(*h, Head::Token(TokenKind::Dot)) & same(b, b"Base") & same(t, b"Experimental");
+            }
+        }
+    }
+    false
+}
+
+/// `Base.Experimental.@x`, the macro's name, `x` given with its `@` (`ds.experimental_macro`, #3251).
+fn experimental_macro(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.experimental_macro x.now e.now }
+{
+    if let Expr::App(p) = e {
+        if let (Expr::App(q), Expr::Quoted(y)) = (&p.0, &p.1) {
+            if let (Expr::Head(h, _), Expr::Sym(t, _)) = (&q.0, &**y) {
+                return same_head(*h, Head::Token(TokenKind::Dot)) & same(t, x) & experimental_path(&q.1);
+            }
+        }
+    }
+    false
+}
+
+/// A decimal integer literal of at most 18 digits, an `Int` whatever its value (`ds.small_int`, #3251).
+fn small_int(e: &Expr) -> bool
+    ensures { result ≡ ds.small_int e.now }
+{
+    match e {
+        Expr::Lit(Lit::Int(_, v), _) => (v.base == 10) & (v.digits <= 18),
+        _ => false,
+    }
+}
+
+/// A decimal integer literal from 1 to 4, unsigned, as rc1's `@max_methods n` takes (`ds.method_level`,
+/// #3267).
+fn method_level(e: &Expr) -> bool
+    ensures { result ≡ ds.method_level e.now }
+{
+    match e {
+        Expr::Lit(Lit::Int(s, v), _) => {
+            let n = &v.value;
+            !*s & (v.base == 10)
+                & (n.equal(&Nat::from_u64(1)) | n.equal(&Nat::from_u64(2)) | n.equal(&Nat::from_u64(3)) | n.equal(&Nat::from_u64(4)))
+        }
+        _ => false,
+    }
+}
+
+/// A macro call's name and arguments, last first, that are `Base.Experimental.@optlevel n` or
+/// `@max_methods n`, settings only a compiler reads (`ds.inert_meta_of`, #3251, #3267).
+fn inert_meta_args(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.inert_meta_of (reverse rev.now) }
+{
+    match rev.split_last() {
+        Some((m, init)) => match init.split_last() {
+            Some((x, rest)) => if rest.len() == 0 {
+                (experimental_macro(b"@optlevel", m) & small_int(x)) | (experimental_macro(b"@max_methods", m) & method_level(x))
+            } else {
+                false
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
 /// `@nospecialize` or `@specialize` (`ds.specialize_name`, #2077).
 fn specialize_name(t: &[u8]) -> bool
     ensures { result ≡ ds.specialize_name t.now }
@@ -2117,6 +2184,21 @@ fn param_splat(rev: Vec<Expr>) -> Core
     }
 }
 
+/// The splat wraps the type once. Keep its nodes for static parameter lookup.
+fn splat_type(x: Vec<u8>, t: Expr) -> Core
+    ensures { result ≡ ds.splat_type x t }
+{
+    match ptype_of(t) {
+        Some(PType::Name(n)) => {
+            let mut ns = Vec::new();
+            ns.push(TNode::Name(n));
+            Core::Param(x, Some(PType::Va(ns)))
+        }
+        Some(PType::Curly(ns)) => Core::Param(x, Some(PType::Va(ns))),
+        _ => Core::Bad,
+    }
+}
+
 /// `ys::T...`'s parts, given the latest first (`ds.splat_typed`); `::T...`'s, unnamed (#2078).
 fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.splat_typed sp (reverse rev) }
@@ -2124,7 +2206,7 @@ fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     if rest.len() == 1 {
         return match rest.pop() {
-            Some(Expr::Sym(t, _)) => Core::Param(unused_name(sp), Some(PType::Va(t))),
+            Some(t) => splat_type(unused_name(sp), t),
             _ => Core::Bad,
         };
     }
@@ -2133,7 +2215,7 @@ fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
     }
     match rest.pop() {
         Some(Expr::Sym(x, _)) => match rest.pop() {
-            Some(Expr::Sym(t, _)) => Core::Param(x, Some(PType::Va(t))),
+            Some(t) => splat_type(x, t),
             _ => Core::Bad,
         },
         _ => Core::Bad,
@@ -2398,7 +2480,11 @@ fn vtype_of(e: Expr) -> Option<PType>
     ensures { result ≡ ds.vtype_of e }
 {
     match vararg_elem(&e) {
-        Some(u) => Some(PType::Va(u)),
+        Some(u) => {
+            let mut ns = Vec::new();
+            ns.push(TNode::Name(u));
+            Some(PType::Va(ns))
+        }
         None => ptype_of(e),
     }
 }
@@ -5511,14 +5597,47 @@ fn typed_type(e: Expr) -> Expr
     }
 }
 
-/// A `const`'s left side and value (`ds.const_lhs`): a name (#1867), a typed name (#2351), or a
-/// tuple of names (#2373).
+/// A parametric alias's left side, `A{P…}`, by its spine, the arguments the latest first (`ds.alias_of`,
+/// #2474): `A`'s name and its parameters' bounds, each by `tv_of`.
+fn alias_of(n: u64, h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.alias_of (ds.dsg n) h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, _) => {
+            if rev.len() < 2 {
+                return None;
+            }
+            let mut rest = rev;
+            let Some(Expr::Sym(a, _)) = rest.pop() else { return None };
+            if !same_head(g, Head::Curly) {
+                return None;
+            }
+            let Some(bs) = tv_bounds(n, rest) else { return None };
+            Some((a, bs))
+        }
+        _ => None,
+    }
+}
+
+/// A parametric alias's left side, `A{P…}` (`ds.alias_lhs`, #2474).
+fn alias_lhs(n: u64, e: Expr) -> Option<(Vec<u8>, Vec<(Vec<u8>, Vec<Core>)>)>
+    ensures { result ≡ ds.alias_lhs (ds.dsg n) e }
+{
+    let (h, rev) = spine(e);
+    alias_of(n, h, rev)
+}
+
+/// A `const`'s left side and value (`ds.const_lhs`): a name (#1867), a parametric alias `A{T}`, its
+/// value `v where T` (#2474), a typed name (#2351), or a tuple of names (#2373).
 fn const_lhs(n: u64, sp: Span, l: Expr, v: Expr) -> Core
     ensures { result ≡ ds.const_lhs (ds.dsg n) sp l v }
 {
     match l {
         Expr::Sym(x, _) => Core::SsaLet(b"#const".to_vec(), Box::new((dsg(n, v), Core::ConstDecl(x)))),
         other => {
+            if let Some((a, bs)) = alias_lhs(n, ast::copy_expr(&other)) {
+                return Core::SsaLet(b"#const".to_vec(), Box::new((wrap_where(bs, dsg(n, v)), Core::ConstDecl(a))));
+            }
             if is_typed_name(&other) {
                 let x = typed_var(&other);
                 let t = dsg(n, typed_type(other));
@@ -5572,6 +5691,10 @@ fn const_names(n: u64, e: &Expr) -> Vec<Vec<u8>>
                     names.push(x.clone());
                 }
                 (Expr::Head(_, _), l) => {
+                    if let Some((a, _)) = alias_lhs(n, ast::copy_expr(l)) {
+                        names.push(a);
+                        return names;
+                    }
                     if is_typed_name(l) {
                         names.push(typed_var(l));
                     } else {
@@ -5703,12 +5826,114 @@ fn field_shape(h: Expr, rev: Vec<Expr>) -> Option<(Vec<u8>, Option<PType>)>
     }
 }
 
-/// A struct's field (`ds.field_of`, #740).
-fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
-    ensures { result ≡ ds.field_of e }
+/// A struct's field, not inside `const` (`ds.plain_field`, #740).
+fn plain_field(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.plain_field e }
 {
     let (h, rev) = spine(e);
     field_shape(h, rev)
+}
+
+/// The field inside `const a` or `const a::T` (`ds.unconst`, #3211).
+fn unconst(e: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.unconst e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::Head(g, _) = &p.0 {
+            if same_head(*g, Head::Token(TokenKind::KwConst)) {
+                return Some(ast::copy_expr(&p.1));
+            }
+        }
+    }
+    None
+}
+
+/// Whether a macro's name is `@atomic` (`ds.is_atomic_name`, #3307).
+fn is_atomic_name(m: &Expr) -> bool
+    ensures { result ≡ ds.is_atomic_name m.now }
+{
+    match macro_name_of(m) {
+        Some(t) => same(&t, b"@atomic"),
+        None => false,
+    }
+}
+
+/// The field inside `@atomic a` or `@atomic a::T` (`ds.unatomic`, #3307).
+fn unatomic(e: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.unatomic e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(g, _) = &q.0 {
+                if same_head(*g, Head::Macrocall) & is_atomic_name(&q.1) {
+                    return Some(ast::copy_expr(&p.1));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A struct item's mark, 1 `const` and 2 `@atomic`, and the field inside it (`ds.field_mark`, #3211, #3307).
+fn field_mark(e: Expr) -> (u8, Expr)
+    ensures { result ≡ ds.field_mark e }
+{
+    match unconst(&e) {
+        Some(x) => match unatomic(&x) {
+            Some(y) => (3, y),
+            None => (1, x),
+        },
+        None => match unatomic(&e) {
+            Some(y) => (2, y),
+            None => (0, e),
+        },
+    }
+}
+
+/// A struct's field, plain or inside `const` or `@atomic` (`ds.field_of`, #740, #3211, #3307).
+fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
+    ensures { result ≡ ds.field_of e }
+{
+    plain_field(field_mark(e).1)
+}
+
+/// Each field's mark among a struct's items given the latest first (`ds.marks_acc []`, #3211, #3307).
+fn marks_of_items(rev: Vec<Expr>) -> Vec<u8>
+    ensures { result ≡ ds.marks_acc [] (reverse rev) }
+{
+    let mut acc: Vec<u8> = Vec::new();
+    let mut rest = rev;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(e) => {
+                if field_of(ast::copy_expr(&e)).is_some() {
+                    acc.push(field_mark(e).0);
+                }
+            }
+            None => {}
+        }
+    }
+    acc
+}
+
+/// A struct body's marks, by its spine (`ds.body_marks`, #3211).
+fn body_marks(h: Expr, rev: Vec<Expr>) -> Vec<u8>
+    ensures { result ≡ ds.body_marks h (reverse rev) }
+{
+    match h {
+        Expr::Head(g, _) => {
+            if same_head(g, Head::Block) { marks_of_items(rev) } else { Vec::new() }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A struct body's marks (`ds.struct_marks`, #3211).
+fn struct_marks(body: Expr) -> Vec<u8>
+    ensures { result ≡ ds.struct_marks body }
+{
+    let (h, rev) = spine(body);
+    body_marks(h, rev)
 }
 
 /// `(#ctor-self#::Type{t})` at `sp` (`ds.ctor_self`, #1700).
@@ -6055,11 +6280,64 @@ fn struct_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
             Some(body) => {
                 let p = struct_sig(n, sig);
                 let t = sig_name(&p);
-                struct_parts(n, at, m, p, struct_fields(&t, body))
+                let ks = struct_marks(ast::copy_expr(&body));
+                let c = struct_parts(n, at, m, p, struct_fields(&t, body));
+                marked(m, t, ks, c)
             }
             None => Core::Bad,
         },
         None => Core::Bad,
+    }
+}
+
+/// A mark's `Int` literal (`ds.mark_lit`, #3307).
+fn mark_lit(k: u8) -> Core
+    ensures { result ≡ ds.mark_lit k }
+{
+    Core::Lit(Lit::Int(false, IntLiteral { value: Nat::from_u64(k as u64), base: 10, digits: 1 }))
+}
+
+/// `Core.#constfields(…)` of `c`'s arguments, then a literal for each mark (`ds.marks_call`, #3211).
+fn marks_call(c: Core, ks: &[u8]) -> Core
+    ensures { result ≡ ds.marks_call c ks.now }
+{
+    let mut out = c;
+    for k in ks {
+        out = app(out, mark_lit(*k));
+    }
+    out
+}
+
+/// Whether any field is marked (`ds.any_const`, #3211, #3307).
+fn any_const(ks: &[u8]) -> bool
+    ensures { result ≡ ds.any_const ks.now }
+{
+    for k in ks {
+        if *k != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Core.#constfields(x, k…)` (`ds.marks_of`, #3211).
+fn marks_of(x: Core, ks: &[u8]) -> Core
+    ensures { result ≡ ds.marks_of x ks.now }
+{
+    marks_call(app(app(Core::Head(Head::Call), Core::CoreRef(b"#constfields".to_vec())), x), ks)
+}
+
+/// A struct `t` with its fields' marks `ks` (`ds.marked`, #3211): a mutable one's after it, an immutable
+/// one's before it when a field is `const`.
+fn marked(m: bool, t: Vec<u8>, ks: Vec<u8>, c: Core) -> Core
+    ensures { result ≡ ds.marked m t ks c }
+{
+    if m {
+        Core::Seq(Box::new((c, marks_of(Core::Ref(t), &ks))))
+    } else if any_const(&ks) {
+        Core::Seq(Box::new((marks_of(Core::Lit(Lit::Nothing), &ks), c)))
+    } else {
+        c
     }
 }
 
@@ -6650,6 +6928,12 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     let mut rest = rev;
     match rest.pop() {
         Some(m) => {
+            if let Some(t) = macro_name_of(&m) {
+                let a = atomic_kind(&t);
+                if a != 0 {
+                    return atomics_of(n, hd, a, m, rest);
+                }
+            }
             let kind = match macro_name_of(&m) {
                 Some(t) => if same(&t, b"@ccall") { 5 } else { kind_of(&m, &t, &rest) },
                 None => 0,
@@ -6677,6 +6961,244 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
             generic_from(n, Core::Head(hd), rest)
         }
         None => generic_from(n, Core::Head(hd), rest),
+    }
+}
+
+/// `@atomic`'s getter, `a.x`'s name quoted (`ds.atomic_get`, #3307): `getproperty(a, :x, o)`.
+fn atomic_get(n: u64, o: Core, a: &Expr, r: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_get (ds.dsg n) o a.now r.now }
+{
+    match r {
+        Expr::Quoted(q) => match &**q {
+            Expr::Sym(x, _) => {
+                let get = app(Core::Head(Head::Call), Core::TopRef(b"getproperty".to_vec()));
+                Some(app(app(app(get, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec())), o))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `@atomic`'s setter `f` of `a.x = v`, `x`'s name quoted (`ds.atomic_set_at`, #3307): `f(a, :x, v, o)`.
+fn atomic_set_at(f: &[u8], n: u64, o: Core, a: &Expr, r: &Expr, v: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_set_at f.now (ds.dsg n) o a.now r.now v.now }
+{
+    match r {
+        Expr::Quoted(q) => match &**q {
+            Expr::Sym(x, _) => {
+                let set = app(Core::Head(Head::Call), Core::TopRef(f.to_vec()));
+                let target = app(app(set, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec()));
+                Some(app(app(target, dsg(n, ast::copy_expr(v))), o))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `@atomic`'s setter `f` of `l = v` when `l` is a field (`ds.atomic_set`, #3307).
+fn atomic_set(f: &[u8], n: u64, o: Core, l: &Expr, v: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_set f.now (ds.dsg n) o l.now v.now }
+{
+    if let Expr::App(p) = l {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(g, _) = &q.0 {
+                if same_head(*g, Head::Token(TokenKind::Dot)) {
+                    return atomic_set_at(f, n, o, &q.1, &p.1, v);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomic`'s access of a field under order `o` (`ds.atomic_access`, #3307): a getter or a setter, or none.
+fn atomic_access(n: u64, o: Core, e: &Expr) -> Option<Core>
+    ensures { result ≡ ds.atomic_access (ds.dsg n) o e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Dot)) {
+                    return atomic_get(n, o, &q.1, &p.1);
+                }
+                if same_head(*h, Head::Token(TokenKind::Eq)) {
+                    return atomic_set(b"setproperty!", n, o, &q.1, &p.1);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomic`'s order when none is written, `:sequentially_consistent` (#3307).
+fn seq_cst() -> Core
+    ensures { result ≡ ds.seq_cst }
+{
+    Core::Quoted(b"sequentially_consistent".to_vec())
+}
+
+/// `@atomic`'s call, named `m`, its arguments after the name given the latest first (`ds.atomic_of`, #3307):
+/// a field's access, under `:sequentially_consistent` or the order written first; else the macro call kept.
+fn atomic_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.atomic_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 1 {
+        atomic_access(n, seq_cst(), &rev[0])
+    } else if rev.len() == 2 {
+        atomic_access(n, dsg(n, ast::copy_expr(&rev[1])), &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// `@atomicswap`'s `a.x = v` under order `o` (`ds.swap_access`, #3307): `swapproperty!(a, :x, v, o)`, or none.
+fn swap_access(n: u64, o: Core, e: &Expr) -> Option<Core>
+    ensures { result ≡ ds.swap_access (ds.dsg n) o e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Eq)) {
+                    return atomic_set(b"swapproperty!", n, o, &q.1, &p.1);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicswap`'s call, named `m`, its arguments after the name given the latest first (`ds.swap_of`,
+/// #3307): the swap, under `:sequentially_consistent` or the order written first; else the macro call kept.
+fn swap_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.swap_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 1 {
+        swap_access(n, seq_cst(), &rev[0])
+    } else if rev.len() == 2 {
+        swap_access(n, dsg(n, ast::copy_expr(&rev[1])), &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// `@atomicreplace`'s `a.x`, `x`'s name quoted, and `e => v` under the orders `so` and `fo`
+/// (`ds.replace_at`, #3307): `replaceproperty!(a, :x, e, v, so, fo)`, or none.
+fn replace_at(n: u64, so: Core, fo: Core, a: &Expr, r: &Expr, pr: &Expr) -> Option<Core>
+    ensures { result ≡ ds.replace_at (ds.dsg n) so fo a.now r.now pr.now }
+{
+    if let Expr::Quoted(q) = r {
+        if let Expr::Sym(x, _) = &**q {
+            if let Expr::App(p1) = pr {
+                if let Expr::App(p2) = &p1.0 {
+                    if let Expr::App(p3) = &p2.0 {
+                        if let Expr::Head(g, _) = &p3.0 {
+                            if let Expr::Sym(o, _) = &p3.1 {
+                                if same_head(*g, Head::Call) & same(o, b"=>") {
+                                    let f = app(Core::Head(Head::Call), Core::TopRef(b"replaceproperty!".to_vec()));
+                                    let target = app(app(f, dsg(n, ast::copy_expr(a))), Core::Quoted(x.to_vec()));
+                                    let ev = app(app(target, dsg(n, ast::copy_expr(&p2.1))), dsg(n, ast::copy_expr(&p1.1)));
+                                    return Some(app(app(ev, so), fo));
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicreplace`'s field `e` and pair `pr` under the orders `so` and `fo` (`ds.replace_access`, #3307).
+fn replace_access(n: u64, so: Core, fo: Core, e: &Expr, pr: &Expr) -> Option<Core>
+    ensures { result ≡ ds.replace_access (ds.dsg n) so fo e.now pr.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            if let Expr::Head(h, _) = &q.0 {
+                if same_head(*h, Head::Token(TokenKind::Dot)) {
+                    return replace_at(n, so, fo, &q.1, &p.1, pr);
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// `@atomicreplace`'s call, named `m`, its arguments after the name given the latest first
+/// (`ds.replace_of`, #3307): the field and the pair, after no order, one (evaluated twice) or two; else the
+/// macro call kept.
+fn replace_of(n: u64, hd: Head, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.replace_of (ds.dsg n) hd (m ∷ reverse rev) (reverse rev) }
+{
+    let got = if rev.len() == 2 {
+        replace_access(n, seq_cst(), seq_cst(), &rev[1], &rev[0])
+    } else if rev.len() == 3 {
+        replace_access(n, dsg(n, ast::copy_expr(&rev[2])), dsg(n, ast::copy_expr(&rev[2])), &rev[1], &rev[0])
+    } else if rev.len() == 4 {
+        replace_access(n, dsg(n, ast::copy_expr(&rev[3])), dsg(n, ast::copy_expr(&rev[2])), &rev[1], &rev[0])
+    } else {
+        None
+    };
+    match got {
+        Some(c) => c,
+        None => {
+            let mut rest = rev;
+            rest.push(m);
+            generic_from(n, Core::Head(hd), rest)
+        }
+    }
+}
+
+/// The atomic macros' kinds (`ds.atomic_kind`, #3307): 6 `@atomic`, 7 `@atomicswap`, 8 `@atomicreplace`, 0
+/// another name.
+fn atomic_kind(t: &[u8]) -> u64
+    ensures { result ≡ ds.atomic_kind t.now }
+{
+    if same(t, b"@atomic") {
+        6
+    } else if same(t, b"@atomicswap") {
+        7
+    } else if same(t, b"@atomicreplace") {
+        8
+    } else {
+        0
+    }
+}
+
+/// An atomic macro's call by its kind `k` (`ds.atomics_of`, #3307).
+fn atomics_of(n: u64, hd: Head, k: u64, m: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.atomics_of (ds.dsg n) hd k (m ∷ reverse rev) (reverse rev) }
+{
+    if k == 6 {
+        atomic_of(n, hd, m, rev)
+    } else if k == 7 {
+        swap_of(n, hd, m, rev)
+    } else {
+        replace_of(n, hd, m, rev)
     }
 }
 
@@ -6766,6 +7288,9 @@ pub fn in_module(m: ir::Module, e: Expr) -> Expr
 fn macrocall_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.macrocall_of (ds.dsg n) hd (reverse rev) }
 {
+    if inert_meta_args(&rev) {
+        return Core::Lit(Lit::Nothing);
+    }
     if rev.len() != 3 {
         return annot_of(n, hd, rev);
     }

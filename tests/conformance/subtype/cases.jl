@@ -121,7 +121,7 @@ const PAIRS = Union{Tuple{Union{Int8,Int16},Union{Int8,Int16},Union{Int8,Int16}}
                     Tuple{Union{Int8,Int32},Union{Int8,Int32},Union{Int8,Int32}}}
 const V3 = (Int8(1), Int16(1), Int32(1))
 const CLOSED = "no variables: Stage A's `is_subtype`, which ADR 0001 fixes here"
-# A `sub` program starts with a spare `UnitRange{Int64}` (42): difftest.py passes a program as a number,
+# A `sub` program starts with a spare `UnitRange{Int64}` (42): difftest.ts passes a program as a number,
 # which would drop a leading `Int64` (00).
 held(id, x, y, julia, right, check; kw...) = add("held out: $id", "RFC 05, held out", x, y, julia; right = right == julia ? nothing : right,
                                                check = right == julia ? nothing : check, kw...)

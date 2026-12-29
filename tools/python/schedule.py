@@ -15,18 +15,24 @@
   schedule.py move N [N...] --after M
                                  moves issue N to just after issue M (--first: to the top); several
                                  issues go there in the order given, with one renumbering at the end
-  schedule.py sync [--claims] [--fix-order] [--apply]
+  schedule.py sync [--claims] [--fix-order] [--weak-edges [FILE]] [--apply]
                                  renumbers Rank to follow the order dragged in the project, and
                                  derives each open issue's Iteration from that order (not with
                                  --claims); then mirrors the claim comments into Status and Agent,
                                  releases expired leases, and gives Status Handoff to the PRs labelled
-                                 `handoff` that have none (handoff.sh's label-only fallback), and
+                                 `handoff` that have none, or whose Status is older than the label
+                                 (handoff.sh's label-only fallback; a contributor's PR that the
+                                 project's Auto-add put in Backlog), and
                                  keeps the claim:* labels and the Claimable field in step (the label
                                  wins). Without --apply all of it is a dry run: nothing is written,
                                  and it prints what --apply would change (#1943). The field gains
                                  the iterations the issues need, after its last, keeping the others'
                                  ids. --fix-order first moves each issue ranked ahead of a blocker
-                                 to just after its latest one, chains keeping their order
+                                 to just after its latest one, chains keeping their order.
+                                 --weak-edges [FILE] packs the iterations in the two-pass planner's
+                                 order (#3382, `schedule.ts plan`): feasible by the blocked-by links,
+                                 ranked by the weak edges of FILE (docs/weak_edges.json); Rank keeps
+                                 the dragged order, so a second sync gives the same plan
   schedule.py sync --reset-iterations [--apply]
                                  rewrites the Iteration field to one-day iterations from today and
                                  places every open issue in them; without --apply it prints the
@@ -66,13 +72,15 @@ are written twenty values to a request (`set_values`).
   schedule.py check              resolves the names this tool looks up (exit 1 if one is missing)
   schedule.py setup              creates what is missing of the Agent and Claimable fields and the
                                  claim:* labels; names the Status options still to add
-  schedule.py claim N --agent REF --branch B [--layers TEXT] [--paths P,...] [--env TEXT]
+  schedule.py claim N [--agent REF] [--branch B] [--layers TEXT] [--paths P,...] [--env TEXT]
                     [--session URL] [--lease-hours H] [--force] [--comment-only]
                                  claims issue N for an agent (REF: <login>/<ref>, or a ref alone): posts
                                  the claim comment (the session URL from --session or
                                  $CLAUDE_SESSION_URL), waits, re-reads, and settles the race (a loser
                                  posts a release and exits 1); the winner sets Status In progress and
-                                 Agent, unless --comment-only
+                                 Agent, unless --comment-only. Run in the worktree, after making the
+                                 layer's branch: --branch is the current branch, and --agent is
+                                 $VERNE_AGENT, else the branch's <login>/<ref>/ prefix (claim_defaults)
   schedule.py heartbeat N --agent REF [--lease-hours H]
                                  extends the lease of REF's live claim on issue N
   schedule.py review N           the claim's PR is up: Status In review
@@ -165,7 +173,7 @@ field and the labels; `next --claimable` picks by it; `audit` lists the Ready it
 
 The project, its fields and its items are looked up at run time by the project's title and owner.
 """
-import argparse, datetime, functools, json, os, re, statistics, subprocess, sys, time
+import argparse, datetime, functools, json, os, re, statistics, subprocess, sys, tempfile, time
 
 OWNER = "crutcher"
 REPO = "verne"
@@ -510,14 +518,14 @@ def project_prs(proj):
     """Every pull request in the project, in its manual order, as rows like `items`' (with `pr` true,
     no blockers and no type) and their `author`, `base` and `head` branches, `mergeable` (GitHub's
     MERGEABLE, CONFLICTING or UNKNOWN), `created`, and `head_at`, when their head commit was made (a
-    rebase renews it)."""
+    rebase renews it), and `status_at`, when its Status was last set."""
     out, after = [], None
     while True:
         data = graphql("""query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 {
           items(first: 100, after: $after, orderBy: {field: POSITION, direction: ASC}) {
             pageInfo { hasNextPage endCursor }
             nodes { id
-              status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+              status: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt } }
               agent: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldTextValue { text } }
               content { ... on PullRequest { id number title state url createdAt updatedAt mergeable
                 baseRefName headRefName author { login } labels(first: 30) { nodes { name } }
@@ -531,13 +539,14 @@ def project_prs(proj):
             status = (node.get("status") or {}).get("name")
             head = (pr.get("commits") or {}).get("nodes") or [{}]
             out.append(pr_row(pr, item=node["id"], status=status, agent=(node.get("agent") or {}).get("text") or None,
-                              head_at=((head[-1] or {}).get("commit") or {}).get("committedDate")))
+                              head_at=((head[-1] or {}).get("commit") or {}).get("committedDate"),
+                              status_at=(node.get("status") or {}).get("updatedAt")))
         if not page["pageInfo"]["hasNextPage"]:
             return out
         after = page["pageInfo"]["endCursor"]
 
 
-def pr_row(pr, item=None, status=None, agent=None, head_at=None):
+def pr_row(pr, item=None, status=None, agent=None, head_at=None, status_at=None):
     """A pull request as a row, from GraphQL's fields or `gh pr list --json`'s (whose `id` is the node id)."""
     labels = [l["name"] for l in ((pr.get("labels") or {}).get("nodes", []) if isinstance(pr.get("labels"), dict)
                                   else pr.get("labels") or [])]
@@ -545,7 +554,7 @@ def pr_row(pr, item=None, status=None, agent=None, head_at=None):
             "url": pr["url"], "pr": True, "status": status, "queue": queue_state(status), "agent": agent,
             "labels": labels, "author": (pr.get("author") or {}).get("login"), "base": pr.get("baseRefName"),
             "head": pr.get("headRefName"), "mergeable": pr.get("mergeable"), "created": pr.get("createdAt"),
-            "updated": pr.get("updatedAt"), "head_at": head_at, "blockers": [], "type": None, "epic": False,
+            "updated": pr.get("updatedAt"), "head_at": head_at, "status_at": status_at, "blockers": [], "type": None, "epic": False,
             "kind": None, "milestone": None, "rank": None, "prs": []}
 
 
@@ -864,7 +873,7 @@ def derive(rows, per=PER_ITERATION):
     (`conflicts` lists those). An epic takes no room: it goes in the iteration of its milestone's last
     task, or a blocker's outside the milestone if that is later, or, with no task there, the first one
     after its blockers. An epic's tasks are the issues of
-    its milestone that aren't epics, as in `dashboard_data.py`'s progress of an epic.
+    its milestone that aren't epics, as in `tools/typescript/src/dashboard_data.ts`'s progress of an epic.
     """
     inside = {r["number"]: r for r in rows}
     tasks = {}
@@ -1052,13 +1061,58 @@ def sync_iterations(proj, rows, per=None, apply=True):
     return changed, conflicts(rows, place), overflow
 
 
-def sync(proj, unset=(), per=None, apply=True, rows=None):
+def sync(proj, unset=(), per=None, apply=True, rows=None, order=None):
     """Brings Rank into step with the dragged order (`sync_ranks`), then derives the iterations from
     it (`sync_iterations`). Returns the ranks changed, as {number: rank}, then what
     `sync_iterations` returns. Without `apply` it writes nothing, and the result is the plan. `rows`
-    are the open issues in schedule order, if the caller has read them; they are brought up to date."""
+    are the open issues in schedule order, if the caller has read them; they are brought up to date.
+    `order` (`weak_edge_order`'s), the same rows in the two-pass planner's order: the iterations are
+    packed in it, and Rank still follows the dragged order."""
     rows = scheduled(proj) if rows is None else rows
-    return (sync_ranks(proj, rows, unset, apply), *sync_iterations(proj, rows, per, apply))
+    return (sync_ranks(proj, rows, unset, apply), *sync_iterations(proj, rows if order is None else order, per, apply))
+
+
+WEAK_EDGES = "docs/weak_edges.json"
+PLAN_TS = "tools/typescript/src/schedule.ts"
+PLAN_KEYS = ("number", "title", "labels", "epic", "blockers", "estimate", "saves", "subs")
+
+
+def weak_edge_order(proj, rows, edges=WEAK_EDGES, run=subprocess.run, spills="scratch/spill"):
+    """The two-pass planner's order of `rows` (#3382; docs/PLANNING.md, "Two passes"): `schedule.ts
+    plan --rows` on the rows read already, with `edges` the weak edges' file and `spills` the spill log
+    whose `cross-conflict` entries add collisions (relative to the checkout; None for none). Returns (the rows,
+    tasks by planned place and then the epics, which `derive` places by their milestone; the plan,
+    `lib/plan.ts`'s `Planned` records by place). The order is idempotent: each item's key starts from
+    its place in the dragged order, so a second sync gives the same order. Exits if the planner fails."""
+    median = ((proj.get("actuals") or {}).get("median") or [None])[0]
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    with tempfile.TemporaryDirectory() as d:
+        src, out = os.path.join(d, "rows.json"), os.path.join(d, "plan.json")
+        with open(src, "w") as f:
+            json.dump({"default_hours": median or 1, "rows": [{k: r.get(k) for k in PLAN_KEYS} for r in rows]}, f)
+        spill_args = ["--spills", os.path.join(root, spills)] if spills else []
+        done = run(["bun", os.path.join(root, PLAN_TS), "plan", "--rows", src, "--edges", os.path.join(root, edges),
+                    *spill_args, "--json", out], capture_output=True, text=True)
+        if done.returncode != 0:
+            sys.exit(f"schedule.py: {PLAN_TS} plan failed: {(done.stderr or done.stdout).strip()}")
+        with open(out) as f:
+            planned = json.load(f)["plan"]
+    place = {p["number"]: p["place"] for p in planned}
+    order = sorted((r for r in rows if not r["epic"]), key=lambda r: place.get(r["number"], len(rows) + 1))
+    return order + [r for r in rows if r["epic"]], planned
+
+
+def describe_weak_edges(planned, far=5):
+    """The lines `sync --weak-edges` prints: each task pass 2 moved `far` places or more from pass 1's
+    order, with its reasons, then a count."""
+    lines, moved = [], [p for p in planned if abs(p["place"] - p["first"]) >= far]
+    for p in moved:
+        arrow = f"up {p['first'] - p['place']}" if p["place"] < p["first"] else f"down {p['place'] - p['first']}"
+        why = "; ".join(f"{a['kind']} {'+' if a['hours'] > 0 else ''}{a['hours']} h" for a in p["adjustments"])
+        lines.append(f"#{p['number']}: packed at {p['place']}, {arrow} from pass 1 ({why or 'others moved'})")
+    lines.append(f"weak edges: {sum(1 for p in planned if p['adjustments'])} tasks carry one; {len(moved)} moved "
+                 f"{far} places or more; the iterations are packed in this order, Rank keeps the dragged one")
+    return lines
 
 
 def reset_plan(proj, rows, per=None, today=None):
@@ -1766,6 +1820,27 @@ def open_row(proj, number):
     if row["state"] != "OPEN":
         sys.exit(f"schedule.py: #{number} is closed")
     return row
+
+
+def claim_defaults(agent, branch, env=os.environ, current=None):
+    """The agent and branch a claim names when the command line leaves them out (#3448: the claim-first
+    rule as one call): the branch is the worktree's current branch, and the agent `$VERNE_AGENT`, else
+    the `<login>/<ref>` of a branch named `<login>/<ref>/<name>`. Raises ValueError when neither can be
+    told: on main, detached, or a branch of another shape."""
+    if branch is None:
+        branch = current() if current else subprocess.run(
+            ["git", "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+        if not branch or branch in ("main", "master"):
+            raise ValueError("no --branch, and the worktree is on " + (branch or "a detached HEAD")
+                             + ": make the layer's branch first (git switch -c <login>/<ref>/<name>)")
+    if agent is None:
+        agent = env.get("VERNE_AGENT") or None
+        parts = branch.split("/")
+        if agent is None and len(parts) >= 3 and all(parts[:3]):
+            agent = "/".join(parts[:2])
+        if agent is None:
+            raise ValueError(f"no --agent: set VERNE_AGENT, or name the branch <login>/<ref>/<name> (it is {branch})")
+    return agent, branch
 
 
 def claim(proj, number, agent, branch, layers=None, session=None, force=False, paths=(), env=None,
@@ -2576,34 +2651,67 @@ def sync_claims(proj, apply=False, now=None):
     return plan
 
 
-def plan_handoff_sync(project_prs, repo_prs):
+def plan_handoff_sync(project_prs, repo_prs, labelled_at=None):
     """The open PRs labelled `handoff` whose Status `sync` sets to Handoff, without changing it: those
-    the project lacks, and those it holds with no Status. `tools/shell/handoff.sh`, run by an account
-    that can't write the project (RFC #1459), sets the label alone; a Status that triage set (Backlog,
-    say) is left alone, as `parked` reads it. `project_prs` are `project_prs`' rows, `repo_prs`
-    `open_prs`'. Returns [{number, issue, item}] (`item` None for a PR to add)."""
+    the project lacks, those it holds with no Status, and those whose Status was set before their
+    `handoff` label was last put on. `tools/shell/handoff.sh`, run by an account that can't write the
+    project (RFC #1459), sets the label alone; and the project's Auto-add workflow puts a contributor's
+    PR in Backlog the moment a label is put on it (#3182: `float`, then `handoff` three hours later), so
+    such a PR always has a Status, older than its label. A Status set after the label (triage moving
+    handed-off work to Backlog for rework, say) is left alone, as `parked` reads it. `project_prs` are
+    `project_prs`' rows, `repo_prs` `open_prs`'; `labelled_at(numbers)` gives {number: when the `handoff`
+    label was last put on}, for the PRs whose Status needs the comparison (`handoff_labelled_at`).
+    Returns [{number, issue, item}] (`item` None for a PR to add), with `was`, the Status replaced."""
     held = {p["number"]: p for p in project_prs}
-    out = []
+    out, older = [], []
     for p in repo_prs:
         if p.get("state", "OPEN") != "OPEN" or HANDOFF not in (p.get("labels") or ()):
             continue
         q = held.get(p["number"])
         if q is None or not q.get("status"):
             out.append({"number": p["number"], "issue": p.get("issue"), "item": q and q.get("item")})
+        elif q.get("queue") != "handoff":
+            older.append((p, q))
+    if older:
+        at = (labelled_at or handoff_labelled_at)([p["number"] for p, _ in older])
+        for p, q in older:
+            label, status = at.get(p["number"]), q.get("status_at")
+            if label and status and parse_time(label) > parse_time(status):
+                out.append({"number": p["number"], "issue": p.get("issue"), "item": q.get("item"),
+                            "was": q.get("status")})
+        out.sort(key=lambda c: c["number"])
     return out
 
 
-def sync_handoff(proj, apply=False, project_rows=None, repo_prs=None):
+def handoff_labelled_at(numbers):
+    """When the `handoff` label was last put on each pull request in `numbers`: {number: ISO time}, one
+    query for them all (its last 100 label events each); a PR with no such event is left out."""
+    if not numbers:
+        return {}
+    parts = " ".join(f"""p{n}: pullRequest(number: {n}) {{ timelineItems(itemTypes: [LABELED_EVENT], last: 100) {{
+      nodes {{ ... on LabeledEvent {{ createdAt label {{ name }} }} }} }} }}""" for n in numbers)
+    data = graphql(f"""query {{ repository(owner: "{OWNER}", name: "{REPO}") {{ {parts} }} }}""")["repository"]
+    out = {}
+    for n in numbers:
+        times = [e["createdAt"] for e in ((data.get(f"p{n}") or {}).get("timelineItems") or {}).get("nodes") or []
+                 if e and (e.get("label") or {}).get("name") == HANDOFF]
+        if times:
+            out[n] = max(times, key=parse_time)
+    return out
+
+
+def sync_handoff(proj, apply=False, project_rows=None, repo_prs=None, labelled_at=None):
     """Gives the PRs that `plan_handoff_sync` finds Status Handoff, adding them to the project first:
     prints them, and with `apply` makes the changes. Returns the plan."""
     plan = plan_handoff_sync(project_prs(proj) if project_rows is None else project_rows,
-                             open_prs() if repo_prs is None else repo_prs)
+                             open_prs() if repo_prs is None else repo_prs, labelled_at)
     if plan and "handoff" not in proj["statuses"]:
         print(f"{len(plan):4}  labelled handoff, but the {STATUS!r} field has no Handoff option: left alone")
         return plan
     for c in plan:
-        print(f"#{c['number']}: " + ("add to the project; " if not c["item"] else "") + "Status -> Handoff  "
-              "(labelled handoff)")
+        print(f"#{c['number']}: " + ("add to the project; " if not c["item"] else "")
+              + (f"Status {c['was']} -> Handoff  (labelled handoff after it)" if c.get("was")
+                 else "Status -> Handoff  (labelled handoff)"))
     print(f"{len(plan):4}  handoff labels to mirror" + ("" if apply else " (a dry run: --apply makes them)"))
     if apply:
         for c in plan:
@@ -3115,6 +3223,9 @@ def main(argv=None):
     s.add_argument("--apply", action="store_true", help="make the changes: the ranks and iterations, then the "
                                                         "claim mirror")
     s.add_argument("--claims", action="store_true", help="only the claim mirror: leave Rank and Iteration alone")
+    s.add_argument("--weak-edges", nargs="?", const=WEAK_EDGES, default=None, metavar="FILE",
+                   help="pack the iterations in the two-pass planner's order (#3382): feasible by the blocked-by "
+                        f"links, ranked by the weak edges of FILE ({WEAK_EDGES}); Rank keeps the dragged order")
     a = sub.add_parser("add")
     a.add_argument("number", type=int)
     a.add_argument("--kind", choices=KINDS, help="the share of the budget its work counts in")
@@ -3134,9 +3245,10 @@ def main(argv=None):
     cl = sub.add_parser("claim", help="claim an issue: the claim comment, the race rule, then Status In progress "
                                       "and Agent")
     cl.add_argument("number", type=int)
-    cl.add_argument("--agent", required=True, metavar="REF",
-                    help="the agent: <login>/<ref>, or the session's short ref alone (the account's login)")
-    cl.add_argument("--branch", required=True, help="the branch; <login>/<ref>/<name> is preferred")
+    cl.add_argument("--agent", metavar="REF",
+                    help="the agent: <login>/<ref>, or the session's short ref alone (the account's login); "
+                         "default $VERNE_AGENT, else the current branch's <login>/<ref>")
+    cl.add_argument("--branch", help="the branch; <login>/<ref>/<name> is preferred; default the current branch")
     cl.add_argument("--layers", metavar="TEXT", help="the planned layers")
     cl.add_argument("--paths", metavar="P,...", default="",
                     help="the files or directories it expects to change, comma-separated")
@@ -3220,6 +3332,12 @@ def main(argv=None):
     if args.command == "heartbeat":
         print(heartbeat(args.number, args.agent, args.lease_hours))
         return 0
+    if args.command == "claim":
+        try:
+            args.agent, args.branch = claim_defaults(args.agent, args.branch)
+        except ValueError as e:
+            print(f"schedule.py claim: {e}", file=sys.stderr)
+            return 2
     if args.command == "claim" and args.comment_only:
         print(claim(None, args.number, args.agent, args.branch, args.layers, args.session, args.force,
                     split_paths(args.paths), args.env, args.lease_hours, comment_only=True))
@@ -3324,7 +3442,11 @@ def main(argv=None):
                           f"#{n}: moved to just after #{after}, behind its blockers")
                 print(f"{len(moved)} issues moved behind their blockers"
                       + ("" if args.apply else " (a dry run: --apply moves them)"))
-            report(proj, sync(proj, unset, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
+            order = None
+            if args.weak_edges:
+                order, planned = weak_edge_order(proj, rows, args.weak_edges)
+                print("\n".join(describe_weak_edges(planned)))
+            report(proj, sync(proj, unset, per=args.per_iteration, apply=args.apply, rows=rows, order=order), True, rows)
             for n, prs in waiting(rows).items():
                 print(f"#{n} waits on {' '.join(f'#{m}' for m in prs)}, still open: next passes it over")
             if not args.apply:

@@ -5,15 +5,16 @@ use super::session::{asked_file, file_reply, open, step, step_to, wanted_file, E
 use platform::Reference;
 use base::values::{Exception, Outcome, VarScope};
 use expect::{eq, expect_that_pure, prove_that, Env, Failure, Log, Rng};
+use eval::store::{bodies_of, defs_of, seals_of};
 
 /// The process a program starts from (#2065): whether Base is sealed again after the prelude, how many
 /// method entries the prelude left, and whether it wrote nothing and left method bodies.
 fn prelude_state() -> (bool, u64, bool) {
     let p = base_process();
-    let sealed = p.defs.base_world > 0;
-    let n = p.defs.table.len() as u64;
+    let sealed = eval::process::sealed(seals_of(&p));
+    let n = defs_of(&p).table.len() as u64;
     let quiet = p.trace.len() == 0;
-    let bodies = match &p.bodies {
+    let bodies = match bodies_of(&p) {
         Some(bs) => bs.len() > 0,
         None => false,
     };
@@ -26,7 +27,11 @@ fn prelude_state() -> (bool, u64, bool) {
 /// `isequal` (#2992), 44 with the inner constructors of `DivideError`, `DomainError` (two) and `OverflowError`
 /// (#2953), 64 with `Base.Sys`'s ten predicates of a `Symbol` and their ten of no arguments (#3152), 81 with `Missing`'s constructor, `ismissing`, `missing.jl`'s twelve comparisons and `coalesce`'s three
 /// (#3194), 150 with `base/checked.jl`'s and `base/gmp.jl`'s `checked_*` and `*_with_overflow` methods
-/// (#2065), count every block it ran: one it stopped before is missing. A program runs after it as
+/// (#2065), 157 with `ConcurrencyViolationError`'s type and `Base_compiler.jl`'s six `getproperty` and
+/// `setproperty!` methods that take a memory order (#3307), 158 with `IOError`'s inner constructor (#2416), 163 with
+/// `swapproperty!`'s two and `replaceproperty!`'s three (#3307), 166 with `essentials.jl`'s `cconvert` and
+/// `unsafe_convert` blocks (#2479), count every block it ran: one it stopped before is
+/// missing. A program runs after it as
 /// before.
 #[test]
 #[partial]
@@ -37,7 +42,7 @@ fn the_prelude_runs_clean() -> u8
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        expect_that_pure!(log, prelude_state(), eq((true, 150, true)));
+        expect_that_pure!(log, prelude_state(), eq((true, 166, true)));
         expect_that_pure!(log, line_of_run(b"println(first((4, 5)))\n"), eq(None));
         expect_that_pure!(log, line_of_run(b"a, b = (4, 5)\nprintln(a + b)\n"), eq(None));
         Ok(())
@@ -149,6 +154,8 @@ fn the_uncaught_errors_text() -> u8
             eq(b"SystemError: opening file \"/a/nope.jl\": No such file or directory".to_vec()));
         expect_that_pure!(log, rendered(Exception::SystemError(b"opening file \"/a\"".to_vec(), 21)), eq(b"SystemError: opening file \"/a\": Is a directory".to_vec()));
         expect_that_pure!(log, rendered(Exception::SystemError(b"x".to_vec(), 99)), eq(b"SystemError: x: Unknown error 99".to_vec()));
+        // Base's `IOError` (#2416): `IOError: ` and the message; rc2's hint is on the line after.
+        expect_that_pure!(log, rendered(Exception::IOError(b"write: broken pipe (EPIPE)".to_vec(), 4294967264)), eq(b"IOError: write: broken pipe (EPIPE)".to_vec()));
         // A refusal that names its site (#2544): its code after `R`.
         expect_that_pure!(log, rendered(Exception::Refused(4)), eq(b"not supported by verne yet [R4]".to_vec()));
         expect_that_pure!(log, rendered(Exception::Refused(3)), eq(b"not supported by verne yet [R3]".to_vec()));
@@ -858,6 +865,56 @@ fn interpret_answers_foreign_calls() -> u8
         let want: Vec<u8> = b"x86_64\n100\n".to_vec();
         expect_that_pure!(log, printed_by(Root::Recursion, src), eq(want.clone()));
         expect_that_pure!(log, printed_by(Root::Machine, src), eq(want));
+        Ok(())
+    }).finish()
+}
+
+/// A program's ending and output by evaluator `root`.
+fn ending_by(root: Root, src: &[u8]) -> (Ending, Vec<u8>) {
+    let mut out: Vec<u8> = Vec::new();
+    let mut line = None;
+    let mut logs = Vec::new();
+    let e = interpret_line_by(root, src, &mut out, &mut line, &mut logs);
+    (e, out)
+}
+
+/// Whether an ending is a `MethodError` that prints its closest candidates.
+fn lists_candidates(e: &Ending) -> bool {
+    match e {
+        Ending::Ran(Outcome::Thrown(Exception::MethodCandidates(_, _, _))) => true,
+        _ => false,
+    }
+}
+
+/// An uncaught `MethodError` of a Base function the prelude holds only some of the reference's methods of is
+/// refused (R101, #3298): `Base.tail` lacks namedtuple.jl's method, which rc2 lists among the candidates. One
+/// of a function the prelude holds all of (`isnothing`), or of the program's own, still lists them; a caught
+/// one is the program's, on either evaluator.
+#[test]
+#[partial]
+fn partial_candidates_are_refused() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut roots = Vec::new();
+        roots.push(Root::Recursion);
+        roots.push(Root::Machine);
+        for root in roots {
+            let (e, out) = ending_by(root, b"println(1)\nBase.tail(1)\n");
+            let mut status: Vec<u8> = Vec::new();
+            report(&e, &mut status);
+            expect_that_pure!(log, status, eq(b"not supported by verne yet [R101]".to_vec()));
+            expect_that_pure!(log, out, eq(b"1\n".to_vec()));
+            let (e, _) = ending_by(root, b"isnothing(1, 2)\n");
+            expect_that_pure!(log, lists_candidates(&e), eq(true));
+            let (e, _) = ending_by(root, b"f(x::Int) = x\nf(\"a\")\n");
+            expect_that_pure!(log, lists_candidates(&e), eq(true));
+            let (e, out) = ending_by(root, b"try\n    Base.tail(1)\ncatch\n    println(true)\nend\n");
+            expect_that_pure!(log, lists_candidates(&e), eq(false));
+            expect_that_pure!(log, exit_code(&e), eq(0));
+            expect_that_pure!(log, out, eq(b"true\n".to_vec()));
+        }
         Ok(())
     }).finish()
 }

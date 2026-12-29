@@ -6,12 +6,13 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use crate::{copy_ptype, PType};
 use core::marker::Model;
 use eval::process::{self, BindingKind, Process};
-use eval::store::globals_of;
+use eval::store::{defs_of, globals_of};
+use eval::store;
 use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::linearize::{any_kw, classify, core_callable, core_callee, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
+use crate::linearize::{any_kw, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
 use ir::linear::LTarget;
 use crate::scopes::Res;
 
@@ -55,16 +56,18 @@ impl Model for Stop {
     ghost Starved = { rv.s_starved };
 }
 
-/// The locals and the process (`rv.RState`).
+/// The locals, the process, and the store's version it runs at (`rv.RState`).
 #[derive(Drop)]
 pub struct RState {
     pub locals: Vec<Option<Value>>,
     pub process: Process,
+    /// The version handle (#2878): what a call reads, as the machine's frame's `at`.
+    pub at: u64,
 }
 
 impl Model for RState {
     ghost Value = { rv.RState };
-    ghost RState = { λ locals process. record { locals = locals; process = process } };
+    ghost RState = { λ locals process at. record { locals = locals; process = process; at = at } };
 }
 
 /// The bindings' names, whether a loop encloses, and the index's target (`rv.RCtx`).
@@ -172,6 +175,8 @@ pub fn dup_res(r: &Res) -> Res
         Res::Method(f, at, ns, ts, b) => Res::Method(copy(f), *at, copy_names(ns), copy_types(ts), Box::new(dup_res(b))),
         Res::Closure(f, at, ns, ts, cs, b) => Res::Closure(copy(f), *at, copy_names(ns), copy_types(ts), copy_caps(cs), Box::new(dup_res(b))),
         Res::More(f, at, ns, ts, cs, p) => Res::More(copy(f), *at, copy_names(ns), copy_types(ts), copy_caps(cs), Box::new((p.0, dup_res(&p.1)))),
+        Res::ClosureNew(t, cs) => Res::ClosureNew(copy(t), copy_caps(cs)),
+        Res::Types(r) => Res::Types(Box::new(dup_res(r))),
         Res::Const(x) => Res::Const(copy(x)),
         Res::Top(x) => Res::Top(copy(x)),
         Res::Gtype(x) => Res::Gtype(copy(x)),
@@ -192,7 +197,7 @@ pub fn copy_caps(cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, usize, usize)>
 }
 
 /// Parameters' types, copied.
-fn copy_types(ts: &[Option<PType>]) -> Vec<Option<PType>>
+pub(crate) fn copy_types(ts: &[Option<PType>]) -> Vec<Option<PType>>
     ensures { result ≡ ts.now }
 {
     let mut out: Vec<Option<PType>> = Vec::new();
@@ -296,7 +301,7 @@ fn value_call_r(v: Value, vs: Vec<Value>, s: &mut RState) -> Flow<Value>
     match eval::builtins::builtin_of(&v) {
         Some(n) => invoke_r(&n, vs, s),
         None => match &v {
-            Value::Type(_, _) => flow_of(eval::eval_ir::bare_ctor(&v, &vs, &mut s.process.defs)),
+            Value::Type(_, _) => flow_of(eval::eval_ir::bare_ctor(&v, &vs, s.at, &mut s.process.store.defs)),
             _ => Flow::Stop(Stop::Threw(base::values::not_callable(&v, vs))),
         },
     }
@@ -329,7 +334,7 @@ fn callee_r(c: &RCtx, g: &Res, s: &RState) -> Outcome
     ensures { result ≡ rv.callee_r c.now g.now s.now }
 {
     match g {
-        Res::Global(x) => eval::eval_ir::read_global(x, &s.process),
+        Res::Global(x) => eval::eval_ir::read_global(s.at, x, &s.process),
         Res::Slot(k) => local_r(c, *k, s),
         Res::SsaRef(x) => match ssa_val(x, &c.ssa) {
             Some(w) => Outcome::Ok(w),
@@ -394,6 +399,9 @@ fn core_call_r(f: u64, c: &RCtx, g: Vec<u8>, rev: Vec<Res>, s: &mut RState) -> F
         return Flow::Stop(Stop::Threw(Exception::Unsupported));
     }
     let vals = values_r(f, c, rev, s);
+    if where_name(&g) {
+        return where_vals(&g, vals, s);
+    }
     call_vals(&core_callee(true, g), vals, s)
 }
 
@@ -608,7 +616,7 @@ fn kw_res(o: Outcome, nv: &Value, pv: &[Value], s: &RState) -> Flow<Value>
     ensures { result ≡ (rv.kw_res o nv.now pv.now s.now).0 }
 {
     match o {
-        Outcome::Ok(fv) => flow_of(eval::keywords::kw_call(&s.process.defs.decls, &fv, nv, pv)),
+        Outcome::Ok(fv) => flow_of(eval::keywords::kw_call(&defs_of(&s.process).decls, &fv, nv, pv)),
         Outcome::Thrown(y) => Flow::Stop(Stop::Threw(y)),
     }
 }
@@ -684,7 +692,18 @@ fn apply_vals(vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
     ensures state { s.new ≡ (rv.apply_vals (vals, s.old)).1 }
 {
     match vals {
-        Flow::Val(vs) => flow_of(eval::reflect::apply_type_d(&vs, &mut s.process.defs)),
+        Flow::Val(vs) => flow_of(eval::reflect::apply_type_d(&vs, &mut s.process.store.defs)),
+        Flow::Stop(sx) => Flow::Stop(sx),
+    }
+}
+
+/// `Core.TypeVar` or `Core.UnionAll` named `n` on the values (`rv.where_vals`, #3012), as `eval_ir` runs them.
+fn where_vals(n: &[u8], vals: Flow<Vec<Value>>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.where_vals n.now (vals, s.old)).0 }
+    ensures state { s.new ≡ (rv.where_vals n.now (vals, s.old)).1 }
+{
+    match vals {
+        Flow::Val(vs) => flow_of(eval::params::where_op(n, &vs, &mut s.process.store.defs)),
         Flow::Stop(sx) => Flow::Stop(sx),
     }
 }
@@ -831,7 +850,7 @@ fn global_r(x: &[u8], c: &RCtx, s: &mut RState) -> Flow<Value>
             return index_end_r(b"firstindex", t, c, s);
         }
     }
-    flow_of(eval::eval_ir::read_global(x, &s.process))
+    flow_of(eval::eval_ir::read_global(s.at, x, &s.process))
 }
 
 /// Locals made undefined (`rv.undefine`).
@@ -860,7 +879,7 @@ fn store_global(x: &[u8], v: Value, s: &mut RState) -> Flow<Value>
     ensures state { s.new ≡ (rv.store_global x.now v s.old).1 }
 {
     if process::assignable(process::find(globals_of(&s.process), x)) {
-        process::assign(&mut s.process.globals, x, v.clone());
+        process::assign(&mut s.process.store.globals, x, v.clone());
         Flow::Val(v)
     } else {
         match eval::reflect::store_typed(x, &v, &mut s.process) {
@@ -1430,7 +1449,7 @@ fn the_exc_r(c: &RCtx, s: &RState) -> Flow<Value>
     ensures { result ≡ (rv.the_exc_r c.now s.now).0 }
 {
     match &c.caught {
-        Some(y) => match eval::reflect::exception_value(y, &s.process.defs) {
+        Some(y) => match eval::reflect::exception_value(eval::store::seals_of(&s.process), y, defs_of(&s.process)) {
             Some(v) => Flow::Val(v),
             None => Flow::Stop(Stop::Threw(Exception::Refused(1563))),
         },

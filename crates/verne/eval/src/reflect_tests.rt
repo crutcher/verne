@@ -10,10 +10,9 @@ use base::values::{Exception, Outcome, Value};
 /// `throw` of an instance named `n`, of declaration `d`, with the one field `f`, in a process that has
 /// only Core's and Base's builtin declarations.
 fn thrown_in_process(d: u32, n: &[u8], f: Value) -> Outcome {
-    let mut ds = crate::process::start_defs();
-    let mut h: Vec<crate::process::Cell> = Vec::new();
+    let mut p = crate::process::start();
     let v = Value::Instance(d, Box::new(n.to_vec()), Box::new(Value::Tuple(vec![f])));
-    crate::reflect::call_process(b"throw", &[v], &mut ds, &mut h)
+    crate::reflect::call_process(&p.store.seals, b"throw", &[v], &mut p.store.defs, &mut p.store.heap)
 }
 
 fn demangled(n: &[u8]) -> expect::Quoted {
@@ -104,15 +103,14 @@ fn exception_value_is_bases_instance() -> u8
     {
         let err = Exception::ErrorException(b"x".to_vec());
         let arg = Exception::ArgumentError(b"y".to_vec());
-        let mut ds = crate::process::start_defs();
+        let mut p = crate::process::start();
         // Base's source declared neither yet: none.
-        expect_that_pure!(log, exception_value(&err, &ds), eq(None));
+        expect_that_pure!(log, exception_value(&p.store.seals, &err, &p.store.defs), eq(None));
         // A program's own `ErrorException`, after Base was sealed, isn't Base's.
-        crate::process::add_decl(&mut ds, exc_decl(b"ErrorException", b""));
-        expect_that_pure!(log, exception_value(&err, &ds), eq(None));
+        crate::process::add_decl(&mut p.store.defs, exc_decl(b"ErrorException", b""));
+        expect_that_pure!(log, exception_value(&p.store.seals, &err, &p.store.defs), eq(None));
         // Base's source declares both (a user module's first, which isn't taken), then seals.
         let mut ds = crate::process::start_defs();
-        crate::process::open_base(&mut ds);
         crate::process::add_decl(&mut ds, exc_decl(b"ErrorException", b"Main.M."));
         let e = ds.decls.len();
         verify_true_pure!(e < 4294967296)?;
@@ -123,27 +121,32 @@ fn exception_value_is_bases_instance() -> u8
         let dv = ds.decls.len();
         verify_true_pure!(dv < 4294967296)?;
         crate::process::add_decl(&mut ds, exc_decl(b"DivideError", b""));
-        crate::process::seal_base(&mut ds);
+        // Sealed as a process seals its store, at its version (#2873).
+        let mut p = crate::process::start();
+        crate::process::open_base(&mut p);
+        crate::store::with_defs(&mut p, ds);
+        crate::process::seal_base(&mut p);
+        let ss = crate::store::seals_of(&p).to_vec();
+        let mut ds = crate::store::defs_of(&p).clone();
         crate::process::add_decl(&mut ds, exc_decl(b"ErrorException", b""));
-        expect_that_pure!(log, exception_value(&err, &ds), eq(Some(exc_instance(e as u32, b"ErrorException", b"x"))));
-        expect_that_pure!(log, exception_value(&arg, &ds), eq(Some(exc_instance(a as u32, b"ArgumentError", b"y"))));
+        expect_that_pure!(log, exception_value(&ss, &err, &ds), eq(Some(exc_instance(e as u32, b"ErrorException", b"x"))));
+        expect_that_pure!(log, exception_value(&ss, &arg, &ds), eq(Some(exc_instance(a as u32, b"ArgumentError", b"y"))));
         // A `DivideError` (#2953): Base's instance, with no fields.
         let none: Vec<Value> = Vec::new();
         let dvv = Value::Instance(dv as u32, Box::new(b"DivideError".to_vec()), Box::new(Value::Tuple(none)));
-        expect_that_pure!(log, exception_value(&Exception::DivideError, &ds), eq(Some(dvv)));
+        expect_that_pure!(log, exception_value(&ss, &Exception::DivideError, &ds), eq(Some(dvv)));
         // A thrown value as thrown; a refusal never has one.
         let v = Value::Int(3);
-        expect_that_pure!(log, exception_value(&Exception::Thrown(Box::new(v.clone())), &ds), eq(Some(v)));
-        expect_that_pure!(log, exception_value(&Exception::Refused(2002), &ds), eq(None));
+        expect_that_pure!(log, exception_value(&ss, &Exception::Thrown(Box::new(v.clone())), &ds), eq(Some(v)));
+        expect_that_pure!(log, exception_value(&ss, &Exception::Refused(2002), &ds), eq(None));
         Ok(())
     }).finish()
 }
 
 /// `Core.sizeof` of `v` in a process that has only Core's and Base's builtin declarations.
 fn size_in_process(v: Value) -> Outcome {
-    let mut ds = crate::process::start_defs();
-    let mut h: Vec<crate::process::Cell> = Vec::new();
-    crate::reflect::call_process(b"sizeof", &[v], &mut ds, &mut h)
+    let mut p = crate::process::start();
+    crate::reflect::call_process(&p.store.seals, b"sizeof", &[v], &mut p.store.defs, &mut p.store.heap)
 }
 
 /// A builtin type's value, as a program names it.
@@ -173,6 +176,82 @@ fn sizeof_is_rc1s() -> u8
         expect_that_pure!(log, size_in_process(builtin_type(types::builtins::INTEGER, b"Integer")), eq(Outcome::Thrown(abstract_int)));
         // A range's type is a struct, whose fields Verne doesn't lay out: refused.
         expect_that_pure!(log, size_in_process(Value::Range(1, 3)), eq(Outcome::Thrown(Exception::Refused(2049))));
+        Ok(())
+    }).finish()
+}
+
+/// rc2's table of memory orders (`jl_get_atomic_order`, #3307), each symbol for a load, a store and both:
+/// as `tests/conformance/run/field_orders.jl` reaches them through `getfield`, `setfield!` and `isdefined`.
+#[test]
+#[partial]
+fn atomic_orders_are_rc2s() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        use crate::reflect::atomic_order;
+        // `:not_atomic` and `:sequentially_consistent` for any access.
+        expect_that_pure!(log, atomic_order(b"not_atomic", true, true), eq(Some(0)));
+        expect_that_pure!(log, atomic_order(b"sequentially_consistent", true, false), eq(Some(7)));
+        // `:unordered` for a load or a store, never both.
+        expect_that_pure!(log, atomic_order(b"unordered", true, false), eq(Some(1)));
+        expect_that_pure!(log, atomic_order(b"unordered", false, true), eq(Some(1)));
+        expect_that_pure!(log, atomic_order(b"unordered", true, true), eq(None));
+        expect_that_pure!(log, atomic_order(b"monotonic", false, true), eq(Some(2)));
+        // `:acquire` loads, `:release` stores, `:acquire_release` does both.
+        expect_that_pure!(log, atomic_order(b"acquire", true, false), eq(Some(4)));
+        expect_that_pure!(log, atomic_order(b"acquire", false, true), eq(None));
+        expect_that_pure!(log, atomic_order(b"release", false, true), eq(Some(5)));
+        expect_that_pure!(log, atomic_order(b"release", true, false), eq(None));
+        expect_that_pure!(log, atomic_order(b"acquire_release", true, true), eq(Some(6)));
+        expect_that_pure!(log, atomic_order(b"acquire_release", true, false), eq(None));
+        // Any other symbol names none.
+        expect_that_pure!(log, atomic_order(b"bogus", true, true), eq(None));
+        expect_that_pure!(log, atomic_order(b"consume", true, false), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// `getfield(v, i)` of the instance `v` (with the cell `c` in the heap, if any), in a process that has only
+/// Core's and Base's builtin declarations.
+fn field_in_process(v: Value, i: Value, c: Option<crate::process::Cell>) -> Outcome {
+    let mut p = crate::process::start();
+    if let Some(cl) = c {
+        p.store.heap.push(cl);
+    }
+    crate::reflect::call_process(&p.store.seals, b"getfield", &[v, i], &mut p.store.defs, &mut p.store.heap)
+}
+
+/// `getfield` by position (#3352): an immutable instance's field and a mutable one's from its cell; rc2's
+/// `BoundsError` holding the instance outside its fields, a negative position among them; Core's `TypeError`
+/// for a position that is neither an `Int64` nor a `Symbol`.
+#[test]
+#[partial]
+fn getfield_by_position_is_rc2s() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let q = || -> Value total_if { ⊤ } { crate::builtins::quote_node(Value::Int(7)) };
+        let r = || -> Value total_if { ⊤ } { Value::Ref(types::builtins::EXPR, 0, Box::new(b"Expr".to_vec())) };
+        let cell = || -> Option<crate::process::Cell> total_if { ⊤ } {
+            Some(crate::process::Cell { decl: types::builtins::EXPR, name: b"Expr".to_vec(), fields: vec![Value::Symbol(Box::new(b"call".to_vec())), Value::Tuple(Vec::new())] })
+        };
+        let type_error = |w: Value| -> Outcome total_if { ⊤ } {
+            Outcome::Thrown(Exception::TypeErrorIn(Box::new(b"getfield".to_vec()), Box::new(Vec::new()), Box::new(b"Union{Int64, Symbol}".to_vec()), Box::new(w)))
+        };
+        expect_that_pure!(log, field_in_process(q(), Value::Int(1), None), eq(Outcome::Ok(Value::Int(7))));
+        expect_that_pure!(log, field_in_process(q(), Value::Int(2), None), eq(Outcome::Thrown(Exception::BoundsError(q(), vec![Value::Int(2)]))));
+        expect_that_pure!(log, field_in_process(q(), Value::Int(0), None), eq(Outcome::Thrown(Exception::BoundsError(q(), vec![Value::Int(0)]))));
+        expect_that_pure!(log, field_in_process(q(), Value::Int(18446744073709551615), None), eq(Outcome::Thrown(Exception::BoundsError(q(), vec![Value::Int(18446744073709551615)]))));
+        expect_that_pure!(log, field_in_process(q(), Value::Bool(true), None), eq(type_error(Value::Bool(true))));
+        expect_that_pure!(log, field_in_process(r(), Value::Int(1), cell()), eq(Outcome::Ok(Value::Symbol(Box::new(b"call".to_vec())))));
+        expect_that_pure!(log, field_in_process(r(), Value::Int(3), cell()), eq(Outcome::Thrown(Exception::BoundsError(r(), vec![Value::Int(3)]))));
+        expect_that_pure!(log, field_in_process(r(), Value::Nothing, cell()), eq(type_error(Value::Nothing)));
         Ok(())
     }).finish()
 }

@@ -46,6 +46,12 @@ belongs to.
 
 ## Proofs and tactics
 
+- **A spec that looks a literal up in a generated table runs the tactic out of steps when the table
+  grows.** `uh.ids_of` called `index_flat` over `prelude_methods`' heads, and `arg_ids`'s `bytes "Tuple"`
+  made the tactic walk the table: at 158 heads it fit, at 177 (#3398, two prelude methods added) `arg_ids`
+  and `sure_ids` failed with "goals that its tactic doesn't prove" and no false goal. Put the lookup
+  behind a plain `pub` (opaque outside its file, `uh.head_at`) with a `refl` lemma under `unfolding`, and
+  give the code a wrapper whose one goal cites it.
 - **A fact every function must carry: an opaque conjunct of `fits`, kept by an implication on the
   primitives.** syntax's `follows` (the leaves follow the tokens, #634) as a transparent conjunct left 133
   goals; as an `unfoldable` atom, with `ensures follows { follows old → follows new }` on the 24
@@ -390,7 +396,9 @@ repair, on the first day run with a pool of agents (#1720, #1717). An agent's ow
 a sibling layer, so the rule is what to do before handing off.
 
 - **Rerun the generators after every rebase onto `main`** (`bun tools/typescript/src/generated.ts
-  --check`). A generated table is stale as soon as a sibling layer adds a row to its source:
+  --fix`, or `git rebase origin/main --exec 'bun tools/typescript/src/generated.ts --fix --amend'` for a
+  stack; since #3390 a generated file keeps one side of a merge, never conflicting, so it is stale until
+  then). A generated table is stale as soon as a sibling layer adds a row to its source:
   `NAME_MODULES` and `NAME_INITS` were generated over 36 declarations, #744 had added four, and the
   batch failed on the generated-file check (#1636).
 - **A name imported twice merges cleanly and doesn't build.** One layer imported `builtin_supers` on

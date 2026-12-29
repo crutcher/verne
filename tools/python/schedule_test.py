@@ -83,7 +83,7 @@ class FakeProject:
 
     def pr_node(self, p):
         """A pull request's project item, with its content, as the queries ask for it."""
-        return {"id": p["id"], "status": {"name": p["status"]} if p["status"] else None,
+        return {"id": p["id"], "status": {"name": p["status"], "updatedAt": p.get("status_at")} if p["status"] else None,
                 "agent": {"text": p["agent"]} if p["agent"] else None,
                 "content": {"id": f"C{p['number']}", "number": p["number"], "title": f"PR {p['number']}",
                             "state": p["state"], "url": f"p/{p['number']}", "createdAt": "2027-01-01T00:00:00Z",
@@ -144,6 +144,10 @@ class FakeProject:
         return {"duration": self.duration, "iterations": self.iterations, "completedIterations": []}
 
     def __call__(self, query, **v):
+        if "LabeledEvent" in query:  # handoff_labelled_at: self.labelled is {number: [(label, at)]}
+            return {"repository": {f"p{n}": {"timelineItems": {"nodes": [
+                {"createdAt": at, "label": {"name": name}} for name, at in getattr(self, "labelled", {}).get(int(n), [])]}}
+                for n in re.findall(r"\bp(\d+): pullRequest", query)}}
         if "projectsV2" in query:
             return {"user": {"projectsV2": {"nodes": [
                 {"id": "P", "title": "Another project", "fields": {"nodes": []}},
@@ -464,6 +468,18 @@ class ScheduleTest(unittest.TestCase):
             self.run_main("review", "99")
         self.assertIn("#99 isn't in the project (schedule.py add 99)", str(e.exception))
         self.assertEqual(fake.whole_reads, 0)
+
+    def test_claim_defaults_come_from_the_worktree(self):
+        cur = lambda: "crutcher/a469d9/restack"
+        self.assertEqual(schedule.claim_defaults(None, None, {}, cur), ("crutcher/a469d9", "crutcher/a469d9/restack"))
+        self.assertEqual(schedule.claim_defaults(None, None, {"VERNE_AGENT": "a469d9/tool-1"}, cur),
+                         ("a469d9/tool-1", "crutcher/a469d9/restack"))
+        self.assertEqual(schedule.claim_defaults("x", "b", {}, cur), ("x", "b"))
+        for branch in ("main", ""):
+            with self.assertRaisesRegex(ValueError, "make the layer's branch first"):
+                schedule.claim_defaults(None, None, {}, lambda: branch)
+        with self.assertRaisesRegex(ValueError, "no --agent"):
+            schedule.claim_defaults(None, None, {}, lambda: "feature")
 
     def test_claim_reads_its_issue_alone(self):
         fake, proj = self.use([(n, 10 * n, "OPEN", {"status": "Ready"}) for n in range(1, 8)], statuses=FakeProject.QUEUE)
@@ -1290,6 +1306,53 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class WeakEdgesTest(unittest.TestCase):
+    """`sync --weak-edges` (#3382, layer b): the iterations packed in `schedule.ts plan`'s order."""
+
+    EDGES = {"radii": [], "lowering": {"prefixes": ["lower"], "labels": [], "pull_hours": {"high": 10, "low": 0, "unknown": 10}},
+             "payback": {"horizon_days": 4}, "collisions": []}
+
+    def rows(self):
+        row = lambda n, title, **more: {"number": n, "title": title, "labels": [], "epic": False, "blockers": [],
+                                        "estimate": 4, "saves": None, "subs": [], "milestone": None, **more}
+        return [row(1, "eval: a"), row(2, "eval: b"), row(3, "lower: c"), row(4, "lower: d", blockers=[2]),
+                row(9, "an epic", epic=True)]
+
+    def plan(self, edges):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "edges.json")
+            with open(path, "w") as f:
+                json.dump(edges, f)
+            return schedule.weak_edge_order({}, self.rows(), path, spills=None)
+
+    def test_a_pulled_item_is_packed_early_but_never_before_its_blocker(self):
+        order, planned = self.plan(self.EDGES)
+        # Each lowering task is pulled 10 h, two and a half tasks' worth. #4 waits on #2, which inherits
+        # #4's pull (#3412) and goes first; then #3, and #4 still after #1.
+        self.assertEqual([r["number"] for r in order], [2, 3, 1, 4, 9])
+        by = {p["number"]: p for p in planned}
+        self.assertEqual((by[3]["first"], by[3]["place"]), (3, 2))
+        self.assertEqual((by[4]["first"], by[4]["place"]), (4, 4))
+        self.assertEqual(by[3]["adjustments"][0]["kind"], "lowering")
+        self.assertEqual(by[2]["adjustments"][0]["why"].split(":")[0], "inherited from #4")
+        lines = schedule.describe_weak_edges(planned, far=1)
+        self.assertIn("#2: packed at 1, up 1 from pass 1 (inherited -10 h)", lines)
+        self.assertIn("#3: packed at 2, up 1 from pass 1 (lowering -10 h)", lines)
+        self.assertIn("#1: packed at 3, down 2 from pass 1 (others moved)", lines)
+        self.assertIn("3 tasks carry one", lines[-1])
+
+    def test_derive_packs_in_the_given_order(self):
+        order, _ = self.plan(self.EDGES)
+        place = schedule.derive(order, 1)
+        self.assertEqual([place[n] for n in (2, 3, 1, 4)], [0, 1, 2, 3])
+
+    def test_a_bad_edges_file_stops_the_sync(self):
+        with self.assertRaises(SystemExit) as e:
+            self.plan({**self.EDGES, "lowering": {}})
+        self.assertIn("pull_hours", str(e.exception))
+
+
 class CheckTest(unittest.TestCase):
     """`check` resolves the names schedule.py looks up (spill 041)."""
 
@@ -1742,6 +1805,37 @@ class HandoffTest(unittest.TestCase):
             schedule.sync_handoff(proj, apply=True, repo_prs=repo)
         self.assertEqual(fake.writes, 0)
         self.assertIn("no Handoff option", out.getvalue())
+
+    def test_sync_gives_handoff_to_a_label_newer_than_the_status(self):
+        # #3182: Auto-add put a contributor's PR in Backlog when `float` went on; `handoff` came later,
+        # so the label is newer than the Status and wins. A Status set after the label (triage) stays.
+        t0, t1, t2 = "2026-12-27T23:39:29Z", "2026-12-28T02:19:02Z", "2026-12-28T05:00:00Z"
+        prs = [(70, "napes", "Backlog", ["handoff"], "main", "a"),   # Auto-add's Backlog, then the label
+               (71, "napes", "Backlog", ["handoff"], "main", "b"),   # labelled, then triaged to Backlog
+               (72, "napes", "Float", ["handoff"], "main", "c"),     # float swapped for handoff
+               (73, "napes", "Backlog", ["handoff"], "main", "d"),   # no label event read: left alone
+               (74, "napes", "Handoff", ["handoff"], "main", "e")]   # in step: not asked about
+        fake, proj = self.use([(1, 10, "OPEN")], prs=prs)
+        for p, at in zip(fake.prs, (t0, t2, t0, t0, t0)):
+            p["status_at"] = at
+        fake.labelled = {70: [("float", t0), ("handoff", t1)], 71: [("handoff", t1)],
+                         72: [("handoff", t0), ("float", t0), ("handoff", t1)]}
+        asked = []
+        real = schedule.handoff_labelled_at
+        def spy(numbers):
+            asked.append(list(numbers))
+            return real(numbers)
+        repo = [self.pr(n, "main", h, labels=["handoff"], issue=f"C{n}") for n, h in
+                ((70, "a"), (71, "b"), (72, "c"), (73, "d"), (74, "e"))]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            plan = schedule.sync_handoff(proj, repo_prs=repo, labelled_at=spy)
+        self.assertEqual([(c["number"], c["item"], c.get("was")) for c in plan],
+                         [(70, "I70", "Backlog"), (72, "I72", "Float")])
+        self.assertEqual(asked, [[70, 71, 72, 73]])  # one query, and not for #74
+        self.assertIn("#70: Status Backlog -> Handoff  (labelled handoff after it)", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.sync_handoff(proj, apply=True, repo_prs=repo)
+        self.assertEqual([p["status"] for p in fake.prs], ["Handoff", "Backlog", "Handoff", "Backlog", "Handoff"])
 
     def test_audit_flags_float_and_unhanded_prs(self):
         now = schedule.datetime.datetime(2027, 1, 20, tzinfo=schedule.datetime.timezone.utc)

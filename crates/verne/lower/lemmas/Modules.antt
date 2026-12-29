@@ -12,6 +12,7 @@ from native.List use get_elem?, length, get_elem?-eq-none
 from RattleGenerated.Prelude use ◌<◌, ◌≤◌, ◌-◌, ◌⊎◌, inl, inr
 from Rattle.ir.specs use CodeInfo
 from Rattle.eval.specs.Process use Process, Global, BindingKind, imported
+from Rattle.eval.specs.Lemmas.Partitions use AllWhole, find_at-whole
 use Rattle.eval.specs.Process as pr
 use Rattle.ast.specs as a
 use Rattle.eval.specs.Modules as md
@@ -23,7 +24,8 @@ from Rattle.lower.specs.Run use module_head, module_marker, public_head, public_
     ended_of, run_code, next_bodies, stmt_bodies, stmt_warns, stmt_gen, names, all_names, logs_of, lower_stmt
 from Rattle.lower.specs.Desugar use has_def, desugar
 from Rattle.lower.specs.Scopes use Error
-from Rattle.eval.specs.Process use emit_all, set_naming
+from Rattle.eval.specs.Process use emit_all
+from Rattle.eval.specs.Store use base_globals_of, bodies_of, globals_of, modules_of, naming_of, with_naming
 from Rattle.eval.specs.EvalIr use prog_bodies
 from RattleGenerated.Prelude use Result, Ok, Err
 from std.List use map, map-id
@@ -46,29 +48,35 @@ user_at-none k ms (inr le) =
     | false ↦ λ e. grind (e, get_elem?-eq-none ms {n = k - 3} le)
   ] refl
 
--- A name a module binds reads as `main_read` reads it, with no user modules: an explicit import's value
--- (`imp_value`) is `main_read`'s for a binding that holds none (#2354, layer 3).
-pub seen_read-some : (n : List ℕ) (c : ℕ) (gs : List Global) (bg : List Global) (s : List ℕ) (k : BindingKind)
-    → pr.find n gs ≡ some k → md.seen_read n c gs [] bg s ≡ md.main_read n gs bg
-seen_read-some n c gs bg s (imported j m x) e = grind (e)
-seen_read-some n c gs bg s other e = grind (e)
+-- With no user modules, a binding found reads as `main_found` reads it: an explicit import's value
+-- (`imp_value`) is `main_found`'s for a binding that holds none (#2354, layer 3), and a name with no binding
+-- is Base's, as no module offers it a name.
+pub seen_found-nil : (n : List ℕ) (f : Option BindingKind) (c : ℕ) (bg : List Global) (s : List ℕ) → md.seen_found n f c [] bg s ≡ md.main_found n f bg
+seen_found-nil n (some (imported j m x)) c bg s = grind
+seen_found-nil n (some other) c bg s = grind
+seen_found-nil n none c bg s = grind
 
--- With no user modules, a module reads its own bindings and Base's, as `main_read` does: no module offers
--- it a name (#2354).
+-- So a module reads its own bindings and Base's, as `main_read` does.
 pub seen_read-nil : (n : List ℕ) (c : ℕ) (gs : List Global) (bg : List Global) (s : List ℕ) → md.seen_read n c gs [] bg s ≡ md.main_read n gs bg
-seen_read-nil n c gs bg s = elim (pr.find n gs) as (λ o. pr.find n gs ≡ o → md.seen_read n c gs [] bg s ≡ md.main_read n gs bg) [
-  | some k ↦ λ e. seen_read-some n c gs bg s k e
-  | none ↦ λ e. grind (e)
-] refl
+seen_read-nil n c gs bg s = seen_found-nil n (pr.find n gs) c bg s
 
--- So, with no user modules, Main's globals read as `main_read` reads them.
-pub read_global-nil : (n : List ℕ) (p : Process) → Process.modules p ≡ [] → ir.read_global n p ≡ md.main_read n (Process.globals p) (Process.base_globals p)
-read_global-nil n p e = ap (λ us. md.seen_read n 0 (Process.globals p) us (Process.base_globals p) (bytes "Main")) e
-  ∙ seen_read-nil n 0 (Process.globals p) (Process.base_globals p) (bytes "Main")
+-- So, with no user modules, Main's globals read at version `v` as `main_found` reads the binding found
+-- there (`find_at`, #2877).
+pub read_global-nil : (v : ℕ) (n : List ℕ) (p : Process) → modules_of p ≡ []
+    → ir.read_global v n p ≡ md.main_found n (pr.find_at v n (globals_of p)) (base_globals_of p)
+read_global-nil v n p e = ap (λ us. md.seen_found n (pr.find_at v n (globals_of p)) 0 us (base_globals_of p) (bytes "Main")) e
+  ∙ seen_found-nil n (pr.find_at v n (globals_of p)) 0 (base_globals_of p) (bytes "Main")
+
+-- And while each of Main's bindings is one whole partition (#2875), at any version as `main_read` reads
+-- them: the read at a version is the read of the newest (`find_at-whole`).
+pub read_global-whole : (v : ℕ) (n : List ℕ) (p : Process) → modules_of p ≡ [] → AllWhole (globals_of p)
+    → ir.read_global v n p ≡ md.main_read n (globals_of p) (base_globals_of p)
+read_global-whole v n p e w = read_global-nil v n p e
+  ∙ ap (λ f. md.main_found n f (base_globals_of p)) (find_at-whole v n (globals_of p) w)
 
 -- With no user modules, the statements run with
 -- Main's bindings.
-pub here-main : (p : Process) → Process.current p ≡ 0 → here p ≡ Process.globals p
+pub here-main : (p : Process) → Process.current p ≡ 0 → here p ≡ globals_of p
 here-main p c = grind (c)
 
 -- Running in Main, code runs as lowered.
@@ -180,10 +188,10 @@ abbrev pub after_in : ℕ → a.Expr → Process → List Global → (CodeInfo �
 after_in fuel e p G h lo = elim lo [
   | Err x ↦ stop (lowering_error x) p
   | Ok ci ↦ ended_of (run_code fuel (h ci)
-      (next_bodies (Process.bodies p) (has_def (desugar e))
-        (map h (stmt_bodies (names G) (all_names G) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)))
+      (next_bodies (bodies_of p) (has_def (desugar e))
+        (map h (stmt_bodies (names G) (all_names G) (naming_of p) (length (prog_bodies (bodies_of p))) e)))
       (emit_all (logs_of (stmt_warns (names G) e))
-        (set_naming (stmt_gen (names G) (all_names G) (Process.naming p) e) p)))
+        (with_naming (stmt_gen (names G) (all_names G) (naming_of p) e) p)))
 ]
 
 -- A statement run once lowered in Main, as before modules: its code and bodies as lowered.
@@ -191,30 +199,30 @@ abbrev pub main_after : ℕ → a.Expr → Process → Result CodeInfo Error →
 main_after fuel e p lo = elim lo [
   | Err x ↦ stop (lowering_error x) p
   | Ok ci ↦ ended_of (run_code fuel ci
-      (next_bodies (Process.bodies p) (has_def (desugar e))
-        (stmt_bodies (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e))
-      (emit_all (logs_of (stmt_warns (names (Process.globals p)) e))
-        (set_naming (stmt_gen (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) e) p)))
+      (next_bodies (bodies_of p) (has_def (desugar e))
+        (stmt_bodies (names (globals_of p)) (all_names (globals_of p)) (naming_of p) (length (prog_bodies (bodies_of p))) e))
+      (emit_all (logs_of (stmt_warns (names (globals_of p)) e))
+        (with_naming (stmt_gen (names (globals_of p)) (all_names (globals_of p)) (naming_of p) e) p)))
 ]
 
 pub after_in-main : (fuel : ℕ) (e : a.Expr) (p : Process) (lo : Result CodeInfo Error)
-    → after_in fuel e p (Process.globals p) (λ c. c) lo ≡ main_after fuel e p lo
+    → after_in fuel e p (globals_of p) (λ c. c) lo ≡ main_after fuel e p lo
 after_in-main fuel e p (Err x) = refl
 after_in-main fuel e p (Ok ci) =
-  let G = Process.globals p in
-  ap (λ bs. ended_of (run_code fuel ci (next_bodies (Process.bodies p) (has_def (desugar e)) bs)
-      (emit_all (logs_of (stmt_warns (names G) e)) (set_naming (stmt_gen (names G) (all_names G) (Process.naming p) e) p))))
-    (map-id (stmt_bodies (names G) (all_names G) (Process.naming p) (length (prog_bodies (Process.bodies p))) e))
+  let G = globals_of p in
+  ap (λ bs. ended_of (run_code fuel ci (next_bodies (bodies_of p) (has_def (desugar e)) bs)
+      (emit_all (logs_of (stmt_warns (names G) e)) (with_naming (stmt_gen (names G) (all_names G) (naming_of p) e) p))))
+    (map-id (stmt_bodies (names G) (all_names G) (naming_of p) (length (prog_bodies (bodies_of p))) e))
 
 -- **A statement that is no marker, run in Main, runs as it did before modules.**
 pub run_one-main : (fuel : ℕ) (e : a.Expr) (p : Process) → marker_of e ≡ none → Process.current p ≡ 0
     → run_one fuel e p
-      ≡ main_after fuel e p (lower_stmt (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)
+      ≡ main_after fuel e p (lower_stmt (names (globals_of p)) (all_names (globals_of p)) (naming_of p) (length (prog_bodies (bodies_of p))) e)
 run_one-main fuel e p m z =
-  let lo = λ (G : List Global). lower_stmt (names G) (all_names G) (Process.naming p) (length (prog_bodies (Process.bodies p))) e in
+  let lo = λ (G : List Global). lower_stmt (names G) (all_names G) (naming_of p) (length (prog_bodies (bodies_of p))) e in
   let s1 : run_one fuel e p ≡ after_in fuel e p (here p) (home p) (lo (here p)) = ap (λ o. run_by fuel e o p) m in
-  let s2 : after_in fuel e p (here p) (home p) (lo (here p)) ≡ after_in fuel e p (Process.globals p) (home p) (lo (Process.globals p)) =
+  let s2 : after_in fuel e p (here p) (home p) (lo (here p)) ≡ after_in fuel e p (globals_of p) (home p) (lo (globals_of p)) =
     ap (λ G. after_in fuel e p G (home p) (lo G)) (here-main p z) in
-  let s3 : after_in fuel e p (Process.globals p) (home p) (lo (Process.globals p)) ≡ after_in fuel e p (Process.globals p) (λ c. c) (lo (Process.globals p)) =
-    ap (λ h. after_in fuel e p (Process.globals p) h (lo (Process.globals p))) (fun_ext (λ ci. home-main p ci z)) in
-  s1 ∙ s2 ∙ s3 ∙ after_in-main fuel e p (lo (Process.globals p))
+  let s3 : after_in fuel e p (globals_of p) (home p) (lo (globals_of p)) ≡ after_in fuel e p (globals_of p) (λ c. c) (lo (globals_of p)) =
+    ap (λ h. after_in fuel e p (globals_of p) h (lo (globals_of p))) (fun_ext (λ ci. home-main p ci z)) in
+  s1 ∙ s2 ∙ s3 ∙ after_in-main fuel e p (lo (globals_of p))

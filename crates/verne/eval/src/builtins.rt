@@ -9,7 +9,7 @@ use base::print;
 use bigfloat::{BigFloat, Mode};
 use bigint::{BigInt, Division};
 use nat::Nat;
-use base::values::{self, same as identical, string, Exception, Outcome, TyRef, Value};
+use base::values::{self, same as identical, string, Exception, OpenKind, Outcome, TyRef, Value};
 use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
 use lexer::widths::{char_count, text_width};
@@ -19,7 +19,7 @@ use crate::chars;
 use crate::classes;
 use crate::parse;
 use crate::candidates;
-use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32, INTEGER, STRING, BIGINT, BIGFLOAT};
+use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, TYPEVAR, UNIONALL, EXPR, QUOTENODE, LINENUMBERNODE, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128, FLOAT16, FLOAT32, INTEGER, STRING, BIGINT, BIGFLOAT};
 use types::type_of::declare_function;
 use types::build_ids::{MODULE_BASE, MODULE_CORE};
 use types::{Decl, NO_WRAPPER};
@@ -225,6 +225,20 @@ fn where_type_op(h: u32) -> u64
         ops::OP_BIGINT
     } else if h == BIGFLOAT {
         ops::OP_BIGFLOAT
+    } else {
+        quoted_type_op(h)
+    }
+}
+
+/// The constructor that `QuoteNode`'s and `LineNumberNode`'s values run (`b.quoted_type_op`, #1446); else
+/// `kind_op`'s.
+fn quoted_type_op(h: u32) -> u64
+    ensures { result ≡ b.quoted_type_op h }
+{
+    if h == QUOTENODE {
+        ops::OP_QUOTENODE
+    } else if h == LINENUMBERNODE {
+        ops::OP_LINENUMBERNODE
     } else {
         kind_op(h)
     }
@@ -1479,7 +1493,7 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
     let o = op_of(name);
     let reads = ops::is_eq(o) | ops::is_egal(o) | ops::is_not_egal(o) | ops::is_println(o) | ops::is_print(o) | ops::is_tuple(o) | ops::is_string(o) | ops::is_repr(o) | ops::is_char(o)
         | ((ops::OP_FLOAT64 <= o) & (o <= ops::OP_BOOL)) | ((ops::OP_CODEUNIT <= o) & (o <= ops::OP_UINT128)) | ops::is_substring(o) | ops::is_string_ctor(o) | ((ops::OP_STRIP <= o) & (o <= ops::OP_CHOMP)) | class_op(o) | ops::is_textwidth(o) | ops::is_setindex(o)
-        | ops::is_parse(o) | ops::is_tryparse(o) | ops::is_throw(o)
+        | ops::is_parse(o) | ops::is_tryparse(o) | ops::is_throw(o) | quoted_op(o)
         | bound_op(o) | round_op(o);
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
@@ -2706,6 +2720,18 @@ fn power(name: &[u8], a: &Value, c: &Value) -> Outcome
     }
 }
 
+/// An open type that isn't a variable (`b.open_type`, #3301): rc2's `==` on it is `jl_types_equal`, mutual
+/// subtyping, which egal decides only where it holds.
+pub(crate) fn open_type(v: &Value) -> bool
+    ensures { result ≡ b.open_type v.now }
+{
+    match v {
+        Value::Type(TyRef::TyG(_, OpenKind::Var, _), _) => false,
+        Value::Type(TyRef::TyG(_, _, _), _) => true,
+        _ => false,
+    }
+}
+
 pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
     ensures { result ≡ b.binary o name.now a.now c.now }
 {
@@ -2713,6 +2739,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         power(name, a, c)
     } else if ops::is_eq(o) & wide_float(a, c) {
         Outcome::Thrown(Exception::Unsupported)
+    } else if ops::is_eq(o) & (open_type(a) | open_type(c)) & !identical(a, c) {
+        Outcome::Thrown(Exception::Refused(1471))
     } else if ops::is_eq(o) {
         Outcome::Ok(Value::Bool(equal(a, c)))
     } else if ops::is_egal(o) {
@@ -3713,6 +3741,14 @@ fn index_end(at_first: bool, name: &[u8], vs: &[Value]) -> Outcome
     }
 }
 
+/// Core's `TypeError` for a field argument that is neither an `Int64` nor a `Symbol` (`b.field_type_error`,
+/// #2628, #3352), from builtin `f`.
+pub(crate) fn field_type_error(f: &[u8], w: &Value) -> Outcome
+    ensures { result ≡ b.field_type_error f.now w.now }
+{
+    Outcome::Thrown(Exception::TypeErrorIn(Box::new(f.to_vec()), Box::new(Vec::new()), Box::new(b"Union{Int64, Symbol}".to_vec()), Box::new(w.clone())))
+}
+
 /// `getfield` (`b.field_of`).
 fn field_of(name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.field_of name.now vs.now }
@@ -3723,7 +3759,8 @@ fn field_of(name: &[u8], vs: &[Value]) -> Outcome
     match &vs[0] {
         Value::Tuple(xs) => match &vs[1] {
             Value::Int(k) => element(xs, *k),
-            other => Outcome::Thrown(Exception::TypeError(other.clone())),
+            Value::Symbol(_) => Outcome::Thrown(Exception::Refused(1482)),
+            other => field_type_error(b"getfield", other),
         },
         _ => Outcome::Thrown(Exception::Unsupported),
     }
@@ -4342,7 +4379,7 @@ fn call_plain(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures printed { out.new ≡ out.old ++ b.printed_plain name.now vs.now }
 {
     let o = op_of(name);
-    if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) {
+    if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) | code_refusing(o, vs) {
         return Outcome::Thrown(refusal(o, vs));
     }
     let k = big_refusal(o, vs);
@@ -4487,7 +4524,9 @@ fn kind_refusing(o: u64, vs: &[Value]) -> bool
 fn refusal(o: u64, vs: &[Value]) -> Exception
     ensures { result ≡ b.refusal o vs.now }
 {
-    if ops::is_vect(o) {
+    if code_refusing(o, vs) {
+        Exception::Refused(1480)
+    } else if ops::is_vect(o) {
         Exception::Refused(1017)
     } else if ops::is_getindex(o) & (kind0(vs) == 3) {
         Exception::Refused(1018)
@@ -4765,6 +4804,9 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if sorter_op(o) {
         return sorter_call(o, name, vs);
     }
+    if quoted_op(o) {
+        return quoted_call(o, vs);
+    }
     if ops::is_throw(o) {
         return throw_of(vs);
     }
@@ -4772,6 +4814,147 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
         return intrinsic_named(name, o, vs);
     }
     apply(o, name, vs)
+}
+
+// ---- Quoted code's immutable values (#1446)
+
+/// Whether operation `o` is `QuoteNode`'s or `LineNumberNode`'s constructor (`b.quoted_op`).
+fn quoted_op(o: u64) -> bool
+    ensures { result ≡ b.quoted_op o }
+{
+    ops::is_quotenode(o) | ops::is_linenumbernode(o)
+}
+
+/// `QuoteNode(v)`'s instance (`b.quote_node`).
+pub fn quote_node(v: Value) -> Value
+    ensures { result ≡ b.quote_node v }
+{
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(v);
+    Value::Instance(QUOTENODE, Box::new(b"QuoteNode".to_vec()), Box::new(Value::Tuple(fs)))
+}
+
+/// `LineNumberNode(l, f)`'s instance (`b.line_node`).
+pub fn line_node(l: u64, f: Value) -> Value
+    ensures { result ≡ b.line_node l f }
+{
+    let mut fs: Vec<Value> = Vec::new();
+    fs.push(Value::Int(l));
+    fs.push(f);
+    Value::Instance(LINENUMBERNODE, Box::new(b"LineNumberNode".to_vec()), Box::new(Value::Tuple(fs)))
+}
+
+/// Whether bytes hold a NUL (`b.has_nul`).
+fn has_nul(bs: &[u8]) -> bool
+    ensures { result ≡ b.has_nul bs.now }
+{
+    match bs.split_first() {
+        None => false,
+        Some((c, rest)) => (*c == 0) || has_nul(rest),
+    }
+}
+
+/// What `LineNumberNode(l, f)` stores as its file (`b.line_file`): a `String` as a `Symbol`, a `Symbol` or
+/// `nothing` as it is, else rc2's `TypeError` from `new`; a string with a NUL refused (R1481).
+fn line_file(f: &Value) -> Outcome
+    ensures { result ≡ b.line_file f.now }
+{
+    match f {
+        Value::Str(b) => {
+            if has_nul(b) {
+                Outcome::Thrown(Exception::Refused(1481))
+            } else {
+                Outcome::Ok(Value::Symbol(Box::new(b.as_ref().clone())))
+            }
+        }
+        Value::Symbol(b) => Outcome::Ok(Value::Symbol(Box::new(b.as_ref().clone()))),
+        Value::Nothing => Outcome::Ok(Value::Nothing),
+        _ => Outcome::Thrown(Exception::TypeErrorIn(Box::new(b"new".to_vec()), Box::new(Vec::new()), Box::new(b"Union{Nothing, Symbol}".to_vec()), Box::new(f.clone()))),
+    }
+}
+
+/// `LineNumberNode(l)` and `LineNumberNode(l, f)` of an `Int64` line (`b.line_node_of`); any other call refused
+/// (R1481).
+fn line_node_of(vs: &[Value]) -> Outcome
+    ensures { result ≡ b.line_node_of vs.now }
+{
+    if vs.len() == 1 {
+        if let Value::Int(l) = &vs[0] {
+            return Outcome::Ok(line_node(*l, Value::Nothing));
+        }
+    }
+    if vs.len() == 2 {
+        if let Value::Int(l) = &vs[0] {
+            return match line_file(&vs[1]) {
+                Outcome::Ok(g) => Outcome::Ok(line_node(*l, g)),
+                Outcome::Thrown(e) => Outcome::Thrown(e),
+            };
+        }
+    }
+    Outcome::Thrown(Exception::Refused(1481))
+}
+
+/// `QuoteNode(v)` or `LineNumberNode`'s call (`b.quoted_call`).
+fn quoted_call(o: u64, vs: &[Value]) -> Outcome
+    ensures { result ≡ b.quoted_call o vs.now }
+{
+    if ops::is_quotenode(o) {
+        if vs.len() == 1 {
+            return Outcome::Ok(quote_node(vs[0].clone()));
+        }
+        return Outcome::Thrown(Exception::Refused(1481));
+    }
+    line_node_of(vs)
+}
+
+/// Whether declaration `d` is quoted code's (`b.code_decl`): `Expr`, `QuoteNode` or `LineNumberNode`.
+fn code_decl(d: u32) -> bool
+    ensures { result ≡ b.code_decl d }
+{
+    (d == EXPR) | (d == QUOTENODE) | (d == LINENUMBERNODE)
+}
+
+/// Whether a value holds quoted code (`b.has_code`, #1446): an `Expr`, or a `QuoteNode` or `LineNumberNode`,
+/// as itself or inside a tuple or an instance.
+pub fn has_code(v: &Value) -> bool
+    ensures { result ≡ b.has_code v.now }
+{
+    match v {
+        Value::Ref(d, _, _) => *d == EXPR,
+        Value::Tuple(xs) => codes_in(xs),
+        Value::Instance(d, _, t) => code_decl(*d) | has_code(t),
+        _ => false,
+    }
+}
+
+/// Whether any of the values holds one (`b.codes_in`).
+pub fn codes_in(vs: &[Value]) -> bool
+    ensures { result ≡ b.codes_in vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if has_code(&vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The operations a value of quoted code may reach (`b.code_op`, #1446): `===`, `!==`, `tuple`, a tuple's
+/// `length`, indexing and iteration, `getfield`, and the constructors.
+fn code_op(o: u64) -> bool
+    ensures { result ≡ b.code_op o }
+{
+    ops::is_egal(o) | ops::is_not_egal(o) | ops::is_tuple(o) | ops::is_getfield(o) | quoted_op(o)
+        | ops::is_length(o) | ops::is_getindex(o) | ops::is_indexed_iterate(o) | ((ops::OP_FIRST <= o) & (o <= ops::OP_FIRSTINDEX))
+}
+
+/// A call of another operation on quoted code (`b.code_refusing`, #1446): refused (R1480).
+fn code_refusing(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.code_refusing o vs.now }
+{
+    !code_op(o) && codes_in(vs)
 }
 
 /// A call whose method rc1 has in the small prelude's source (`b.prelude_call`, #2065): `findfirst(f, t)`
@@ -4823,6 +5006,9 @@ pub(crate) fn throw_of(vs: &[Value]) -> Outcome
     if vs.len() == 1 {
         if has_ref(&vs[0]) {
             return Outcome::Thrown(Exception::Refused(1015));
+        }
+        if has_code(&vs[0]) {
+            return Outcome::Thrown(Exception::Refused(1480));
         }
         return Outcome::Thrown(Exception::Thrown(Box::new(vs[0].clone())));
     }

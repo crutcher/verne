@@ -372,6 +372,17 @@ export function heldNames(text: string | null): Map<number, string> | null {
 }
 
 /**
+ * The rows of `names` that a branch changed against `base`, its merge-base with main: a code it added or
+ * renamed. A row a branch carries unchanged from its base is main's as it was, and an open PR whose base
+ * is older than a rename on main would otherwise name the code by its old name and clash with main's new
+ * one (B108's R2044) until it rebases. Without a base (null), every row counts.
+ */
+export function ownRows(names: Map<number, string>, base: Map<number, string> | null): Map<number, string> {
+  if (base === null) return names;
+  return new Map([...names].filter(([code, name]) => base.get(code) !== name));
+}
+
+/**
  * The registries of main, this tree and every open PR in Handoff (and the PRs `with` names, which
  * `handoff.sh` is about to hand off): one `gh pr list` and one `git fetch` of the heads, as the
  * agents share one account's API limit. Null when GitHub can't be asked.
@@ -386,12 +397,18 @@ export function openHeld(withPrs: number[]): Held[] | null {
     const s = spawnSync("git", ["show", `${rev}:${REGISTRY}`], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 26 });
     return s.status === 0 ? s.stdout : null;
   };
-  const places: [string, string | null][] = [
-    ["main", show("origin/main")],
-    ["this tree", readFileSync(join(ROOT, REGISTRY), "utf8")],
-    ...prs.sort((a, b) => a.number - b.number).map((p) => [`#${p.number}`, show(p.headRefOid)] as [string, string | null]),
+  const base = (rev: string): string | null => {
+    const s = spawnSync("git", ["merge-base", rev, "origin/main"], { cwd: ROOT, encoding: "utf8" });
+    return s.status === 0 ? s.stdout.trim() : null;
+  };
+  const baseNames = (rev: string): Map<number, string> | null => { const b = base(rev); return b === null ? null : heldNames(show(b)); };
+  // Main whole; this tree and each PR by the rows they change against their merge-base with main.
+  const places: [string, string | null, Map<number, string> | null][] = [
+    ["main", show("origin/main"), null],
+    ["this tree", readFileSync(join(ROOT, REGISTRY), "utf8"), baseNames("HEAD")],
+    ...prs.sort((a, b) => a.number - b.number).map((p) => [`#${p.number}`, show(p.headRefOid), baseNames(p.headRefOid)] as [string, string | null, Map<number, string> | null]),
   ];
-  return places.flatMap(([label, text]) => { const names = heldNames(text); return names === null ? [] : [{ label, names }]; });
+  return places.flatMap(([label, text, from]) => { const names = heldNames(text); return names === null ? [] : [{ label, names: ownRows(names, from) }]; });
 }
 
 export function main(args: string[]): number {

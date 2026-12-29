@@ -23,7 +23,7 @@ from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.BaseNames use is_base_export, is_base_public, is_core_export, is_type_export, in_flat, is_sub_shared
-from Rattle.eval.specs.Store use globals_of, modules_of, base_globals_of
+from Rattle.eval.specs.Store use globals_of, modules_of, base_globals_of, defs_of
 from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, assigned, declared, typed, find, held, is_imported, unbound_error, type_held,
     UserModule, user_at, Process, Defs, cur_define_const, module_shown, enter_module, Space, public_flag, has_index
 from Rattle.eval.specs.Define use new_of
@@ -40,11 +40,16 @@ abbrev pub named_module : List ℕ → Option Value
 named_module n = cond (same (bytes "Core") n) (some core_module)
   (cond (same (bytes "Base") n) (some base_module) (cond (same (bytes "Main") n) (some main_module) none))
 
+-- Whether `k` is `Core._eval_using` or `Core._eval_import` (#3255): what lowering calls for a `using` or
+-- `import` inside a top-level statement, refused (R4121) until eval runs them.
+abbrev pub bring_op : ℕ → Bool
+bring_op k = ops.is_eval_using k || ops.is_eval_import k
+
 -- Whether `n` names a builtin of Core's that Core doesn't export (#2975): `get_binding_type`, the one such
 -- row, which a program reaches by its path alone (`Core.get_binding_type`, `core_fn_of`), and Main doesn't
 -- see. (By the operation, not `is_core_export`, so a call's proof computes it on a literal name.)
 abbrev pub hidden_core : List ℕ → Bool
-hidden_core n = ops.is_get_binding_type (b.op_of n) || ops.is_sizeof (b.op_of n)
+hidden_core n = ops.is_get_binding_type (b.op_of n) || ops.is_sizeof (b.op_of n) || bring_op (b.op_of n)
 
 -- A name that Main has no global for, as Base gives it, other than a module's (`base_name`): `nothing`, `Inf` and `NaN` (0x7ff0… and
 -- 0x7ff8…); a type the program can name, as a value (#655, `Typeof.type_value`); a builtin, as a
@@ -130,15 +135,15 @@ core_get n = cond (same n (bytes "Base")) (thrown (refused 4012)) (elim (named_m
 abbrev pub is_sys : UserModule → Bool
 is_sys m = elim (UserModule.full m) [ | [] ↦ false | (r ∷ rs) ↦ same r (bytes "Base") || same r (bytes "Core") ]
 
--- Core's submodule named `n` among the modules from index `i + 3` on, as a value (#3183: `Core.IR`, made
--- with Base's submodules); none for none.
+-- Core's submodule named `n` among the modules from index `i + 3` on, as a value (#3183: `Core.IR`,
+-- `Core.Intrinsics`, made with Base's submodules); none for none.
 abbrev pub core_sub_from : ℕ → List ℕ → List UserModule → Option Value
 core_sub_from i n [] = none
 core_sub_from i n (m ∷ ms) = cond (eqb (UserModule.parent m) 2 && same (UserModule.name m) n && ltb i 4294967293)
   (some (module_v (i + 3) (UserModule.shown m))) (core_sub_from (suc i) n ms)
 
--- Core's global `n`, the user modules being `us`: one of its submodules Verne makes (`Core.IR`), else
--- `core_get`'s.
+-- Core's global `n`, the user modules being `us`: one of its submodules Verne makes (`Core.IR`,
+-- `Core.Intrinsics`), else `core_get`'s.
 abbrev pub core_read : List ℕ → List UserModule → Outcome
 core_read n us = elim (core_sub_from 0 n us) [ | some v ↦ ok v | none ↦ core_get n ]
 
@@ -176,11 +181,15 @@ hinted other = refused 4002
 
 -- Base's own bindings are `bg` (#2065): Main sees those of the names Base exports (`base_seen`). An explicit
 -- import reads its module's binding (`imp_value`), here with no user modules: `seen_read` reads it with them.
-abbrev pub main_read : List ℕ → List Global → List Global → Outcome
-main_read n gs bg = elim (find n gs) [
+-- `main_found` reads the binding found, `k`; `main_read` finds it, the newest (`find`).
+abbrev pub main_found : List ℕ → Option BindingKind → List Global → Outcome
+main_found n f bg = elim f [
   | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (imp_value k [] bg) (thrown (cond (base_lacks bg n) (unbound_error n k) (hinted k))) ]
   | none ↦ base_seen bg n
 ]
+
+abbrev pub main_read : List ℕ → List Global → List Global → Outcome
+main_read n gs bg = main_found n (find n gs) bg
 
 -- ---- A module's globals (#2352)
 
@@ -288,8 +297,12 @@ used_read n c us bg bare s fb = cond (offers n c us).2 (thrown (refused 4105))
 -- Main's or a `module`'s global `n`, module `c` printed as `s` with bindings `gs`: its own binding
 -- (`main_read`; an explicit import's value, `imp_value`, with the user modules `us`), else through the modules
 -- it uses, else Base's, its own bindings being `bg` (#2065).
+-- `seen_found` reads the binding found, `f`, as `main_found` does; `seen_read` finds the newest (`find`).
+abbrev pub seen_found : List ℕ → Option BindingKind → ℕ → List UserModule → List Global → List ℕ → Outcome
+seen_found n f c us bg s = elim f [ | some k ↦ cond (is_imported k) (imp_value k us bg) (main_found n (some k) bg) | none ↦ used_read n c us bg false s (main_found n none bg) ]
+
 abbrev pub seen_read : List ℕ → ℕ → List Global → List UserModule → List Global → List ℕ → Outcome
-seen_read n c gs us bg s = elim (find n gs) [ | some k ↦ cond (is_imported k) (imp_value k us bg) (main_read n gs bg) | none ↦ used_read n c us bg false s (main_read n gs bg) ]
+seen_read n c gs us bg s = seen_found n (find n gs) c us bg s
 
 -- A `baremodule`'s, alike, with Core's exports in place of Base's (`bare_read`).
 abbrev pub bare_seen_read : List ℕ → ℕ → List Global → List UserModule → List ℕ → Outcome
@@ -464,7 +477,7 @@ module_const k n gs us bg = cond (eqb k 0) (cond (via_using n 0 gs us) (thrown (
 -- Whether `k` is one of the operations on modules alone.
 abbrev pub module_op : ℕ → Bool
 module_op k = ops.is_getglobal k || ops.is_isdefined k || ops.is_isdefinedglobal k || ops.is_isconst k
-  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k || ops.is_get_binding_type k
+  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k || ops.is_get_binding_type k || bring_op k
 
 -- Whether the arguments start with an instance (#1851): `isdefined` of one reads the definitions
 -- (`Reflect.call_process`, a NamedTuple's by `NamedTuples.isdefined_of`).
@@ -737,7 +750,7 @@ module_call k vs gs us bg =
     (cond (ops.is_nameof k) (about 1 vs us)
     (cond (ops.is_fullname k) (about 2 vs us)
     (cond (ops.is_setglobal k) (setglobal_m vs gs us)
-    (cond (ops.is_get_binding_type k) (get_binding_type_m vs gs us) (thrown (refused 4029))))))))))
+    (cond (ops.is_get_binding_type k) (get_binding_type_m vs gs us) (cond (bring_op k) (thrown (refused 4121)) (thrown (refused 4029)))))))))))
 
 -- ---- A module's standard bindings (#2355)
 
@@ -745,9 +758,9 @@ module_call k vs gs us bg =
 -- (`toplevel.c:49-53`): `new` of Base's own `IncludeInto`, given the module, when Base's source has
 -- declared it (the prelude's `Base_compiler.jl:32-35`); none otherwise.
 abbrev pub include_into : Process → Option Value
-include_into p = elim (find (bytes "IncludeInto") (Process.base_globals p)) [
+include_into p = elim (find (bytes "IncludeInto") (base_globals_of p)) [
   | some k ↦ elim (held k) [
-      | some t ↦ new_of (Defs.store (Process.defs p)) (Defs.decls (Process.defs p))
+      | some t ↦ new_of (Defs.store (defs_of p)) (Defs.decls (defs_of p))
           (t ∷ module_v (Process.current p) (module_shown (Process.current p) p) ∷ [])
       | none ↦ none
     ]
@@ -771,7 +784,7 @@ user_bare k us = elim (user_at k us) [ | some u ↦ UserModule.bare u || is_sys 
 
 -- Whether a struct's fields `t` are one `baremodule` (`bare_into`).
 abbrev pub bare_fields : Process → Value → Bool
-bare_fields p (tuple xs) = elim (into_module xs) [ | some k ↦ user_bare k (Process.modules p) | none ↦ false ]
+bare_fields p (tuple xs) = elim (into_module xs) [ | some k ↦ user_bare k (modules_of p) | none ↦ false ]
 bare_fields p other = false
 
 -- Whether `v` is `Base.IncludeInto(m)` of a `baremodule` `m`, or of one of Base's submodules. rc1 shows one
@@ -1037,9 +1050,16 @@ make_sys first t n p = cond (eqb t 255) (pr.new_module n 2 false p).1
 abbrev pub declare_sys : Bool → ℕ → ℕ → List ℕ → Process → Process
 declare_sys x first t n p = pr.set_current (Process.current p) (pr.declare_public x (n ∷ []) (pr.set_current (tag_module first t) p)).1
 
--- Name `n` of the module tag `t` names bound as a constant to Base's value, where Verne holds one.
+-- The value a submodule's shared name `n` is bound to: under Core (`Core.Intrinsics`, #3183), Core's, since
+-- Verne's Base gives no intrinsic by name (lowering reads `Base.add_int` as Core's, #1595); else Base's.
+-- (`unfoldable`, so that a proof about `sys_modules` doesn't expand it.)
+unfoldable pub shared_read : ℕ → List ℕ → Process → Outcome
+shared_read k n p = cond (eqb (parent_of k (modules_of p)) 2) (core_get n) (base_read (base_globals_of p) n)
+
+-- Name `n` of the module tag `t` names bound as a constant to Base's value (Core's, under Core), where
+-- Verne holds one.
 abbrev pub share_sys : ℕ → ℕ → List ℕ → Process → Process
-share_sys first t n p = elim (base_read (base_globals_of p) n) [ | ok v ↦ pr.module_define_const (tag_module first t) n v p | thrown e ↦ p ]
+share_sys first t n p = elim (shared_read (tag_module first t) n p) [ | ok v ↦ pr.module_define_const (tag_module first t) n v p | thrown e ↦ p ]
 
 -- The module tag `u` names bound under name `a` in the module tag `t` names (`u ∷ a` the entry's rest).
 abbrev pub alias_sys : ℕ → ℕ → List ℕ → Process → Process
@@ -1067,10 +1087,10 @@ sys_all w first (e ∷ es) p = sys_all w first es (sys_step w first e p)
 -- first module is the next index. A process holding nearly 2^32 modules is left as it is. (`unfoldable`:
 -- the tables are large constants, which a proof about a process it makes shouldn't compute.)
 unfoldable pub sys_modules : Process → Process
-sys_modules p = cond (ltb (length (Process.modules p)) 4294967000)
-  (sys_all 4 (length (Process.modules p) + 3) (split_flat sys_names-ALIASES_LENS sys_names-ALIASES_BYTES)
-    (sys_all 3 (length (Process.modules p) + 3) (split_flat sys_names-PUBLICS_LENS sys_names-PUBLICS_BYTES)
-    (sys_all 2 (length (Process.modules p) + 3) (split_flat sys_names-SHARED_LENS sys_names-SHARED_BYTES)
-      (sys_all 1 (length (Process.modules p) + 3) (split_flat sys_names-EXPORTS_LENS sys_names-EXPORTS_BYTES)
-        (sys_all 0 (length (Process.modules p) + 3) (split_flat sys_names-MODULES_LENS sys_names-MODULES_BYTES) p)))))
+sys_modules p = cond (ltb (length (modules_of p)) 4294967000)
+  (sys_all 4 (length (modules_of p) + 3) (split_flat sys_names-ALIASES_LENS sys_names-ALIASES_BYTES)
+    (sys_all 3 (length (modules_of p) + 3) (split_flat sys_names-PUBLICS_LENS sys_names-PUBLICS_BYTES)
+    (sys_all 2 (length (modules_of p) + 3) (split_flat sys_names-SHARED_LENS sys_names-SHARED_BYTES)
+      (sys_all 1 (length (modules_of p) + 3) (split_flat sys_names-EXPORTS_LENS sys_names-EXPORTS_BYTES)
+        (sys_all 0 (length (modules_of p) + 3) (split_flat sys_names-MODULES_LENS sys_names-MODULES_BYTES) p)))))
   p

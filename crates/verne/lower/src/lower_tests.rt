@@ -7,7 +7,11 @@ use base::values::{Exception, Outcome, Value, VarScope};
 use check::{check_kept_pure, Choices, Config, Property};
 use lower_testing::{definition, program, statement};
 use eval::eval_ir::{eval_ir, run_ir, Run};
-use eval::process::{start, BindingKind, Event, Global, Observer, Process, Stream};
+use eval::process::{global_of, start, BindingKind, Event, Global, Process, Stream};
+use eval::binding::{Binding, Wrote};
+
+ghost { use Rattle.eval.specs.Binding as bd };
+use eval::store::{bodies_of, defs_of, globals_of, newest};
 use expect::{elements_are, eq, is_empty, note, quoted, Show, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
@@ -321,6 +325,11 @@ fn lowers_tuples_and_indexing() -> u8
         runs_as(&base, log, b"[]", Run::threw(Exception::Refused(1017)), b"");
         runs_as(&base, log, b"Int[print(1)]", Run::threw(Exception::Refused(1018)), b"1");
         runs_as(&base, log, b"Int[]", Run::threw(Exception::Refused(1018)), b"");
+        // A `using` or an `import` inside a top-level statement (#3255): a call of `Core._eval_using` or
+        // `Core._eval_import`, which eval refuses (R4121) where it is reached; in a branch not taken, nothing.
+        runs_as(&base, log, b"if 1 < 2\n  using Base: sin\nend", Run::threw(Exception::Refused(4121)), b"");
+        runs_as(&base, log, b"if 1 < 2\n  print(1)\n  import Base: sin\n  print(2)\nend", Run::threw(Exception::Refused(4121)), b"1");
+        runs_as(&base, log, b"if 1 > 2\n  using Base: sin\nend", Run::returned(Value::Nothing), b"");
         expect_that_pure!(log, quoted(&codes_text(b"[1, f(2)]")), eq(quoted(b"\n1 Main.f\n2 %1(Int64(0x2))\n3 Base.vect(Int64(0x1), %2)\n4 return %3\n")));
         // An assignment among them is Julia's lowering error: refused.
         expect_that_pure!(log, quoted(&codes_text(b"[a = 1]")), eq(quoted(b"\n1 unreachable\n2 return nothing\n")));
@@ -771,19 +780,19 @@ fn only_assigned_globals_are_known() -> u8
         // As Julia 1.14's `binding_kind(m, x) === PARTITION_KIND_GLOBAL` (#336): a declared-only global, a
         // constant and an import don't count as existing for the soft-scope rule.
         let mut globals: Vec<Global> = Vec::new();
-        globals.push(Global { name: b"a".to_vec(), kind: BindingKind::Assigned(Value::Int(1)) });
-        globals.push(Global { name: b"d".to_vec(), kind: BindingKind::Declared });
-        globals.push(Global { name: b"c".to_vec(), kind: BindingKind::Constant(Value::Int(1)) });
-        globals.push(Global { name: b"p".to_vec(), kind: BindingKind::Imported(1, b"p".to_vec(), true) });
-        globals.push(Global { name: b"b".to_vec(), kind: BindingKind::Assigned(Value::Nothing) });
+        globals.push(global_of(b"a".to_vec(), BindingKind::Assigned(Value::Int(1))));
+        globals.push(global_of(b"d".to_vec(), BindingKind::Declared));
+        globals.push(global_of(b"c".to_vec(), BindingKind::Constant(Value::Int(1))));
+        globals.push(global_of(b"p".to_vec(), BindingKind::Imported(1, b"p".to_vec(), true)));
+        globals.push(global_of(b"b".to_vec(), BindingKind::Assigned(Value::Nothing)));
         let mut want: Vec<Vec<u8>> = Vec::new();
         want.push(b"a".to_vec());
         want.push(b"b".to_vec());
         expect_that_pure!(log, crate::run::names(&globals), eq(want));
         // The view filters by kind before comparing names, even if a name
         // occurs twice. A typed declaration without a value already counts.
-        globals.push(Global { name: b"t".to_vec(), kind: BindingKind::Declared });
-        globals.push(Global { name: b"t".to_vec(), kind: BindingKind::Typed(1, None) });
+        globals.push(global_of(b"t".to_vec(), BindingKind::Declared));
+        globals.push(global_of(b"t".to_vec(), BindingKind::Typed(1, None)));
         let src = b"for i in 1:2\n a = 0\n d = 0\n c = 0\n p = 0\n t = 0\n z = 0\nend";
         let view = crate::scopes::Known::Globals(&globals);
         let (_, st) = crate::scopes::resolve_in(&view, crate::desugar_first(src));
@@ -1063,12 +1072,12 @@ fn lowering_agrees_with_the_tree_evaluator() -> u8
 
 /// Whether two processes have the same globals, by name and binding, in order.
 fn same_globals(a: &Process, b: &Process) -> bool {
-    if a.globals.len() != b.globals.len() {
+    if globals_of(a).len() != globals_of(b).len() {
         return false;
     }
-    for i in 0..a.globals.len() {
-        let (Some(x), Some(y)) = (a.globals.get(i), b.globals.get(i)) else { return false };
-        if (x.name != y.name) | (x.kind != y.kind) {
+    for i in 0..globals_of(a).len() {
+        let (Some(x), Some(y)) = (globals_of(a).get(i), globals_of(b).get(i)) else { return false };
+        if (x.name != y.name) | (eval::process::kind_of(x) != eval::process::kind_of(y)) {
             return false;
         }
     }
@@ -1114,7 +1123,9 @@ fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
         locals.push(None);
     }
     let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let mut st = RState { locals, process: start() };
+    let p = start();
+    let at = newest(&p);
+    let mut st = RState { locals, process: p, at };
     let flow = reval(10000, &ctx, res, &mut st);
     let tree: Option<Outcome> = match flow {
         Flow::Val(v) => Some(Outcome::Ok(v)),
@@ -1159,7 +1170,9 @@ fn reval_outcome(src: &[u8]) -> Option<Outcome> {
         locals.push(None);
     }
     let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let mut st = RState { locals, process: start() };
+    let p = start();
+    let at = newest(&p);
+    let mut st = RState { locals, process: p, at };
     match reval(10000, &ctx, res, &mut st) {
         Flow::Val(v) => Some(Outcome::Ok(v)),
         Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
@@ -1227,7 +1240,9 @@ fn reval_first(src: &[u8]) -> Option<(Option<Outcome>, Vec<u8>)> {
         locals.push(None);
     }
     let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
-    let mut st = RState { locals, process: start() };
+    let p = start();
+    let at = newest(&p);
+    let mut st = RState { locals, process: p, at };
     let flow = reval(10000, &ctx, res, &mut st);
     let ended: Option<Outcome> = match flow {
         Flow::Val(v) => Some(Outcome::Ok(v)),
@@ -1296,8 +1311,8 @@ fn reval_runs_try() -> u8
 }
 
 /// `where` in an expression (#1235): lowered code and `reval` agree, the bounds evaluated first, in
-/// Julia's order (the lower bound before the upper), then `Core.TypeVar`'s call, which isn't a builtin yet
-/// (#1236), so both stop at `Unsupported` there. So for a curly's bounds, `Vector{<:Integer}`.
+/// Julia's order (the lower bound before the upper), then `Core.TypeVar`'s and `Core.UnionAll`'s calls, which
+/// both run by `params::where_op` (#3012). So for a curly's bounds, `Vector{<:Integer}`.
 #[test]
 #[partial]
 fn reval_runs_where() -> u8
@@ -1598,7 +1613,7 @@ fn resolves_definitions() -> u8
                         Some(crate::PType::Name(n)) => Some(n.clone()),
                         Some(crate::PType::VaAny) => Some(b"...".to_vec()),
                         Some(crate::PType::Va(n)) => {
-                            let mut v = n.clone();
+                            let mut v = crate::tests::curly_text(n);
                             v.extend_from_slice(b"...");
                             Some(v)
                         }
@@ -2206,12 +2221,16 @@ struct Batches {
     sizes: Vec<usize>,
 }
 
-impl Observer for Batches {
-    ghost Heard = { ⊤ };
+impl Binding for Batches {
+    ghost S = { ⊤ };
 
-    ghost heard = { λ _. tt };
+    ghost state = { λ _. tt };
 
-    ghost hear_one = { λ _ _. tt };
+    ghost answer = { bd.ignore };
+
+    ghost others_wrote = { bd.writes_all-others (λ _ _. tt) };
+
+    ghost failed_prefix = { bd.writes_all-prefix (λ _ _. tt) };
 
     fn hear(&mut self, events: Vec<Event>) {
         let mut events = events;
@@ -2219,6 +2238,12 @@ impl Observer for Batches {
             self.sizes.push(events.len());
         }
         self.events.append(&mut events);
+    }
+
+    fn tell(&mut self, e: Event) -> Wrote {
+        self.sizes.push(1);
+        self.events.push(e);
+        Wrote::Wrote
     }
 }
 
@@ -2822,6 +2847,7 @@ fn runs_unnamed_params() -> u8
         expect_that_pure!(log, run_defs(&base, b"g(x, ::Int) = x\ng(7, 1)\n"), eq(ran(7)));
         expect_that_pure!(log, run_defs(&base, b"h(::Int, ::Bool, z = 1) = z\nh(1, true) + h(1, true, 5)\n"), eq(ran(6)));
         expect_that_pure!(log, run_defs(&base, b"k(::Int...) = 3\nk() + k(1, 2)\n"), eq(ran(6)));
+        expect_that_pure!(log, run_defs(&base, b"k(::Union{Int, Bool}...) = 3\nk() + k(true, 2)\n"), eq(ran(6)));
         expect_that_pure!(log, run_defs(&base, b"t(::Type{Int}) = 4\nt(Int)\n"), eq(ran(4)));
         expect_that_pure!(log, run_defs(&base, b"u(::Union{Int, Bool}) = 5\nu(true)\n"), eq(ran(5)));
         expect_that_pure!(log, run_defs(&base, b"l = (::Int) -> 8\nl(1)\n"), eq(ran(8)));
@@ -3144,7 +3170,7 @@ fn kind_after(src: &[u8], x: &[u8]) -> Option<BindingKind> {
     match parse_top(src) {
         Some(top) => {
             let (_, p, _) = crate::run::run_program_at(1000000, top);
-            eval::process::find(&p.globals, x)
+            eval::process::find(globals_of(&p), x)
         }
         None => None,
     }
@@ -3221,12 +3247,12 @@ fn base_run(b: &[u8]) -> Option<(Option<Run>, u64, bool)> {
     let top = parse_top(b)?;
     let (ended, p) = crate::base_source::run_base(1000000, top);
     let mut main = false;
-    if let Some(bs) = &p.bodies {
+    if let Some(bs) = bodies_of(&p) {
         for c in bs {
             main = main | names_main(c);
         }
     }
-    Some((ended_run(ended), p.defs.table.len() as u64, main))
+    Some((ended_run(ended), defs_of(&p).table.len() as u64, main))
 }
 
 /// The sites of the bodies that Base's source `b` leaves (#2911).
@@ -3234,7 +3260,7 @@ fn base_sites(b: &[u8]) -> Vec<Option<usize>> {
     let mut out = Vec::new();
     if let Some(top) = parse_top(b) {
         let (_, p) = crate::base_source::run_base(1000000, top);
-        if let Some(bs) = &p.bodies {
+        if let Some(bs) = bodies_of(&p) {
             for c in bs {
                 out.push(c.site);
             }
@@ -3312,7 +3338,7 @@ fn the_prelude_runs_to_its_end() -> u8
 /// The type name's module of the declaration named `n` in Base's process, or `NO_MODULE` for none.
 fn prelude_home(n: &[u8]) -> u32 {
     let p = crate::base_source::base_process();
-    for d in &p.defs.decls {
+    for d in &defs_of(&p).decls {
         if d.name == n.to_vec() {
             return d.name_module;
         }

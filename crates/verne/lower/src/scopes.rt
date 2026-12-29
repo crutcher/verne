@@ -211,6 +211,11 @@ pub enum Res {
     /// A local function's later method (#1732), on its first definition's closure type: `Closure`'s
     /// fields, with where that first definition starts boxed beside the body.
     More(Vec<u8>, usize, Vec<Vec<u8>>, Vec<Option<PType>>, Vec<(Vec<u8>, usize, usize)>, Box<(usize, Res)>),
+    /// A closure's instance where it stands in a body (#1851), which only lowering makes: its type's name, and
+    /// its captures, whose values its fields hold.
+    ClosureNew(Vec<u8>, Vec<(Vec<u8>, usize, usize)>),
+    /// A statement whose closures' types are declared before it runs (#1851), which only naming makes.
+    Types(Box<Res>),
     /// `const x = v` (#1867), `x` a global: declared constant to the value bound to `#const`.
     Const(Vec<u8>),
     /// A global of Base (#2351), `TopRef`'s.
@@ -255,6 +260,8 @@ impl Model for Res {
     ghost New = { sc.r_new };
     ghost Closure = { sc.r_closure };
     ghost More = { λ t at ns ts cs p. sc.r_more t p.0 at ns ts cs p.1 };
+    ghost ClosureNew = { sc.r_closure_new };
+    ghost Types = { sc.r_types };
     ghost Const = { sc.r_const };
     ghost Top = { sc.r_top };
     ghost Gtype = { sc.r_gtype };
@@ -406,7 +413,7 @@ fn has_global(globals: &[Global], x: &[u8]) -> bool
     ensures { result ≡ sc.has (rn.names globals.now) x.now }
 {
     for g in globals {
-        if crate::run::counts(&g.kind) {
+        if crate::run::counts(&eval::process::kind_of(g)) {
             if same(&g.name, x) {
                 return true;
             }
@@ -1476,6 +1483,10 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         }
         Core::Seq(p) => {
             let (a, b) = *p;
+            // Below the top scope, a keyword definition's `function g end` is nothing (#1851).
+            if !at_top(env) & kw_decl(&a, &b) {
+                return res(known, env, h, b, st);
+            }
             let (ra, st1) = res(known, env, h, a, st);
             let (rb, st2) = res(known, env, h, b, st1);
             (Res::Seq(Box::new((ra, rb))), st2)
@@ -1608,11 +1619,20 @@ fn res(known: &Known<'_>, env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         }
         Core::Method(f, at, p) => {
             if !at_top(env) {
-                // A call method (#1850) isn't supported below the top scope yet, nor a keyword method's body
-                // (#1851).
-                if (f.len() == 0) | crate::is_kwd_mark(&f) {
-                    return (Res::Bad, st);
+                // A call method (#1850) isn't supported below the top scope yet, but a local function's keyword
+                // sorter is (#1851).
+                if f.len() == 0 {
+                    if !local_sorter(env, &p.0) {
+                        return (Res::Bad, st);
+                    }
+                    let (ps, body) = *p;
+                    let mut ds: Vec<Vec<u8>> = Vec::new();
+                    gdecls(&body, &mut ds);
+                    let r = sorter_res(known, env, at, ps, body, st);
+                    return hoist(env, ds, r);
                 }
+                // A local function (#1578), or a keyword method's body (#1851), named by its mark: its closure,
+                // which `f` takes.
                 // A local function (#1578): its closure, which `f` takes.
                 let (ps, body) = *p;
                 let mut ds: Vec<Vec<u8>> = Vec::new();
@@ -1733,7 +1753,7 @@ fn cap_types(env: &[Frame], cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, Opt
 }
 
 /// The captures' names (`sc.cap_names`).
-fn cap_names(cs: &[(Vec<u8>, usize, usize)]) -> Vec<Vec<u8>>
+pub(crate) fn cap_names(cs: &[(Vec<u8>, usize, usize)]) -> Vec<Vec<u8>>
     ensures { result ≡ sc.cap_names cs.now }
 {
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -1867,6 +1887,109 @@ fn closure_res(known: &Known<'_>, env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
             let g = copy(&f);
             let r = Res::Closure(f, at, names, ts, used, Box::new(Res::Block(ids, Box::new(rb))));
             closure_fin(lf, env, g, r, State { names: outer, warns, err })
+        }
+    }
+}
+
+// ---- Keyword methods below the top scope (#1851)
+
+/// The function a parameter's type `typeof(g)` names (`sc.self_fn`).
+pub(crate) fn self_fn(t: &Option<PType>) -> Option<Vec<u8>>
+    ensures { result ≡ sc.self_fn t.now }
+{
+    match t {
+        Some(PType::Curly(ns)) => {
+            if ns.len() != 3 {
+                return None;
+            }
+            match &ns[1] {
+                crate::TNode::Name(g) => Some(copy(g)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The function a keyword sorter sorts for (`sc.sorted_fn`): its third parameter `#kwself#::typeof(g)`'s `g`.
+fn sorted_fn(ns: &[Vec<u8>], ts: &[Option<PType>]) -> Option<Vec<u8>>
+    ensures { result ≡ sc.sorted_fn ns.now ts.now }
+{
+    if (ns.len() < 3) | (ts.len() < 3) {
+        return None;
+    }
+    if same(&ns[2], b"#kwself#") { self_fn(&ts[2]) } else { None }
+}
+
+/// Whether a call method is a keyword sorter of a function local there (`sc.local_sorter`).
+fn local_sorter(env: &[Frame], ps: &Core) -> bool
+    ensures { result ≡ sc.local_sorter env.now ps.now }
+{
+    match params(ps) {
+        Some((ns, ts)) => match sorted_fn(&ns, &ts) {
+            Some(g) => is_local(env, &g),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether a sequence is a keyword definition (`sc.kw_decl`): `function g end`, then the body method.
+fn kw_decl(a: &Core, b: &Core) -> bool
+    ensures { result ≡ sc.kw_decl a.now b.now }
+{
+    match (a, b) {
+        (Core::FnDecl(_), Core::Seq(p)) => match &p.0 {
+            Core::Method(m, _, _) => crate::is_kwd_mark(m),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A local function's keyword sorter resolved (`sc.sorter_case`, its body by `sc.res`): as a closure is,
+/// but with its callee as slot 0 under its own name, its types the callee's first, and no name.
+fn sorter_res(known: &Known<'_>, env: &mut Vec<Frame>, at: usize, ps: Core, body: Core, st: State) -> (Res, State)
+    ensures { result ≡ sc.sorter_case known.now env.old at ps body st (λ e s. sc.res known.now e true body s) }
+    ensures same { env.new ≡ env.old }
+{
+    if has_static(env) {
+        return (Res::Bad, st);
+    }
+    match params(&ps) {
+        None => (Res::Bad, st),
+        Some((ns, ts)) => {
+            if ns.len() == 0 {
+                return (Res::Bad, st);
+            }
+            let mut rest = crate::reval::copy_names(&ns);
+            let self_name = rest.remove(0);
+            let cs = caps_of(env, rest.len());
+            let outer = crate::reval::copy_names(&st.names);
+            let State { names: _, warns, err } = st;
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            names.push(copy(&self_name));
+            let mut more = crate::reval::copy_names(&rest);
+            names.append(&mut more);
+            let mut capn = cap_names(&cs);
+            names.append(&mut capn);
+            let st0 = arg_check(env, &ns, &body, State { names, warns, err });
+            let d = direct(&body);
+            let types = cap_types(env, &cs);
+            env.insert(0, Frame { top: false, binds: cap_binds(&cs), types });
+            let (fr, ids, st1) = open_method(known, env, &rest, &d, &body, st0);
+            let Frame { top, binds, types: ftypes } = fr;
+            let mut all: Vec<(Vec<u8>, Bound)> = Vec::new();
+            all.push((self_name, Bound::Local(0)));
+            let mut tail = binds;
+            all.append(&mut tail);
+            env.insert(0, Frame { top, binds: all, types: ftypes });
+            let (rb, st2) = res(known, env, true, body, st1);
+            env.remove(0);
+            env.remove(0);
+            let State { names, warns, err } = st2;
+            let used = used_caps(&rb, cs);
+            (Res::Closure(Vec::new(), at, names, ts, used, Box::new(Res::Block(ids, Box::new(rb)))), State { names: outer, warns, err })
         }
     }
 }
