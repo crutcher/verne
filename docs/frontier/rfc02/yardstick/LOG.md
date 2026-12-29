@@ -332,3 +332,39 @@ Of the 223 stops, 204 lack method evidence, two hit the tuple rule
 and 17 reach unsupported operations. The same three outputs differ
 as before. D0308 retains the string after collection. U021 and U023
 change the signalling NaN bits. No other completed program differs.
+
+## Calling methods on new types
+
+| The same 1,163 scripts | Right | Stopped | Not exported | Different |
+|---|---:|---:|---:|---:|
+| Before checking omitted methods | 731 | 416 | 13 | 3 |
+| First guard | 660 | 223 | 277 | 3 |
+| [Guard on new types](../definition/README.md#checking-a-method-choice) | 776 | 107 | 277 | 3 |
+
+All 660 matches held. All hundred losses above returned, including
+the 57 at `getproperty`. Another 16 previous stops now agree with
+Julia. C162 tests struct constructors, D0162–D0168 describe binary
+platforms, D0280, D0282 and D0284 exercise atomic field operations,
+and D0900–D0904 use annotated strings. The three differences are still
+D0308, U021 and U023.
+
+Of the 107 stops, 84 still lack method evidence. The other 23
+reach unsupported operations.
+
+This pass replayed 742 images and kept the 277 export refusals.
+It exported the 100 losses again and 44 other calls missing method
+evidence. Of 67 stops at `getproperty` with a zero key and a Symbol,
+the first six served as controls. All six still stopped. The other
+61 used saved images. A second export with the ordinary Julia driver
+checked 26 of the new images, including all 16 additional gains.
+The [forty dispatch tests](../definition/tools/programs/dispatch) are
+separate from this count.
+
+The one-million-step limit runs out during discovery, before the
+exporter builds the index. In C031, D0005 and D0028 the search for a
+type alias while printing was on the stack at 372, 364 and 294 of 401
+samples taken every 2,500 steps. At a five-million-step limit those
+three exported after 3,084,232, 1,201,961 and 3,962,750 steps. Each then
+stopped at `getproperty` on the body of `StridedArray`. The program
+`println(Base.StridedArray.body.var isa TypeVar)` reaches that stop
+in 59 steps. These trials did not change the count.

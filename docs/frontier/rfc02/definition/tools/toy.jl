@@ -31,7 +31,7 @@ const LOWERED = Any[]   # what this run asked the lowerer: module, edition, and 
 closed(@nospecialize(p)) = p isa Type && Base.has_free_typevars(p) ? (Base.isType(p) ? typeof(p.parameters[1]) : Any) : p
 const OPEN_QUESTIONS = Base.IdSet{Any}()
 function question(@nospecialize(tt))
-    haskey(ENV, "AUDIT") && tt isa Type && (!(tt isa DataType) || Base.has_free_typevars(tt)) && push!(OPEN_QUESTIONS,tt)
+    tt isa Type && (!(tt isa DataType) || Base.has_free_typevars(tt)) && push!(OPEN_QUESTIONS,tt)
     tt isa Type && push!(QUESTIONS, tt isa DataType && Base.has_free_typevars(tt) ? Tuple{map(closed, collect(Any, tt.parameters))...} : tt)
     nothing
 end

@@ -25,7 +25,9 @@ const smoke = readFileSync(join(here, "Smoke.antt"), "utf8").replace(/FN_(\w+)/g
   if (!found) throw Error("missing function " + name);
   return found[1]!;
 });
-writeFileSync(join(src, "Smoke.antt"), smoke);
+const parent = image.match(/  -- (\d+) Parent$/m);
+if (!parent) throw Error("missing Parent");
+writeFileSync(join(src, "Smoke.antt"), smoke.replace("PARENT_ID", parent[1]!));
 writeFileSync(join(src, "Lib.antt"), ["ProgramsImage", ...clients, "Claim", "Smoke"].map(n => "pub mod "+n+"\n").join(""));
 writeFileSync(join(work, "antt-project.json"), project("unknown", {julia: join(root, "definition")}));
 run([antt(), "check", "-j", "1", "--process-memory", "3GiB",
