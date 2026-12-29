@@ -18,7 +18,8 @@
 # build `//crates/verne/cli/verne` first (`bazel build`), or the script says so. Julia is the
 # reference, with the reference profile's command line, through `tools/shell/julia_probe.sh`.
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/compare_julia.sh)
 verne="$root/bazel-bin/$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/verne/verne"
 [ -x "$verne" ] || { echo "error: no $verne: bazel build //$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/verne" >&2; exit 2; }
 [ $# -gt 0 ] || { echo "usage: tools/shell/compare_julia.sh FILE..." >&2; exit 2; }

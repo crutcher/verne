@@ -8,7 +8,8 @@
 # each `pub enum`, a record for each `pub struct`, and the constant tables of each file. The Bazel build is the verdict, and this is only a faster loop.
 
 set -euo pipefail
-root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$(dirname "$0")/caller_root.sh"
+root=$(caller_root tools/shell/spec_check.sh)
 rattle=${RATTLE:-$root/../rattle}
 antt=$rattle/rattle/build/cargo/x86_64-unknown-linux-musl/release/antt
 project=${SPEC_PROJECT:-$root/build/specdev}

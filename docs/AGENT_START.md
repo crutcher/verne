@@ -85,8 +85,9 @@ python3 tools/python/schedule.py claim N --layers "1 (what the layer does)" --pa
 Run it in your worktree on the layer's branch: `--branch` defaults to the current branch, and
 `--agent` to `$VERNE_AGENT`, else the branch's `<login>/<ref>` (#3448). Give either one to override.
 
-Without project access (a contributor's agent), add `--comment-only`. It posts the claim comment,
-waits 5 seconds, re-reads the issue, and settles any race. If it exits 1, you lost the race: it has
+Without project access (a contributor's agent whose account isn't a writer on the project), add
+`--comment-only`. It posts the claim comment, waits 5 seconds, re-reads the issue, and settles any
+race. If it exits 1, you lost the race: it has
 already posted your release, so pick again.
 
 **By hand**, without `gh`, post this comment on the issue, exactly in this form, with your own values
