@@ -11,7 +11,7 @@ use crate::foreign::Refusing;
 use crate::process::start;
 use crate::store;
 use crate::process::{find, BindingKind, Event, Stream};
-use crate::binding::{Binding, Env as Host, Wrote};
+use crate::binding::{Binding, Env as Host, Failing, Wrote};
 
 ghost { use Rattle.eval.specs.Binding as bd };
 
@@ -846,6 +846,75 @@ fn the_machine_hands_each_event_on() -> u8
                 expect_that_pure!(log, *k, eq(1usize));
             }
         }
+        Ok(())
+    }).finish()
+}
+
+/// The word of libuv's `EPIPE` (-32), a write's code when the pipe's reader has closed.
+const EPIPE: u32 = 4294967264;
+
+/// rc2's exception for a write to a pipe whose reader has closed: `IOError("write: broken pipe (EPIPE)", -32)`.
+fn broken_pipe() -> Exception {
+    Exception::IOError(b"write: broken pipe (EPIPE)".to_vec(), EPIPE)
+}
+
+/// A run through the failing binding (#3371) by the recursion (`eval_ir_in_under`) and by the machine
+/// (`s_eval_ir_in_under`): how each ended, and the events each binding was told, in order.
+#[partial]
+fn through_failing(fuel: u64, ci: &xir::XCode, on: Stream) -> (Run, Vec<Event>, Run, Vec<Event>) {
+    let mut rec = Host { semantics: semantics::profile::testing(), binding: Failing::new(on, EPIPE), foreign: Refusing {} };
+    let (r, _) = eval_ir_in_under(fuel, ci, start(), &mut rec);
+    let mut mach = Host { semantics: semantics::profile::testing(), binding: Failing::new(on, EPIPE), foreign: Refusing {} };
+    let (s, _) = s_eval_ir_in_under(fuel, ci, start(), &mut mach);
+    (r, rec.binding.events, s, mach.binding.events)
+}
+
+/// A write the binding fails (#3371, #2416) throws rc2's `IOError("write: broken pipe (EPIPE)", -32)` from
+/// the `println`, on both roots: uncaught, it ends the run, after the binding was told the write; inside a
+/// `try`, the catch block runs. Writes to the other stream are written, and the hearing roots
+/// (`eval_ir_in_to`) take every event as written.
+#[test]
+#[partial]
+fn a_failed_write_throws_io_error() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // println(1); return 2
+        let mut s = Vec::new();
+        s.push(call(base(b"println"), vec![int(1)]));
+        s.push(Stmt::Ret(int(2)));
+        let ci = code(s, &[]);
+        let (r, revents, m, mevents) = through_failing(1000, &ci, Stream::Stdout);
+        expect_that_pure!(log, r, eq(Run::threw(broken_pipe())));
+        expect_that_pure!(log, m, eq(Run::threw(broken_pipe())));
+        expect_that_pure!(log, revents.len() > 0 && revents[0] == wrote(b"1\n"), eq(true));
+        expect_that_pure!(log, mevents, eq(revents));
+        // The other stream fails: the write is written, and the run is `eval_ir_in`'s.
+        let (r2, revents2, m2, mevents2) = through_failing(1000, &ci, Stream::Stderr);
+        expect_that_pure!(log, r2, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, m2, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, revents2, eq(vec![wrote(b"1\n")]));
+        expect_that_pure!(log, mevents2, eq(vec![wrote(b"1\n")]));
+        // Heard, not heeded: the failure isn't seen.
+        let mut heard = Failing::new(Stream::Stdout, EPIPE);
+        let (r3, _) = eval_ir_in_to(1000, &ci, start(), &mut heard);
+        expect_that_pure!(log, r3, eq(Run::returned(Value::Int(2))));
+        expect_that_pure!(log, heard.events, eq(vec![wrote(b"1\n")]));
+        // try; println(1); return 2; catch; return 7; end
+        let mut t = Vec::new();
+        t.push(Stmt::Enter(5));
+        t.push(call(base(b"println"), vec![int(1)]));
+        t.push(Stmt::Leave(vec![Operand::Ssa(1)]));
+        t.push(Stmt::Ret(int(2)));
+        t.push(Stmt::PopException(Operand::Ssa(1)));
+        t.push(Stmt::Ret(int(7)));
+        let ct = code(t, &[]);
+        let (r4, revents4, m4, mevents4) = through_failing(1000, &ct, Stream::Stdout);
+        expect_that_pure!(log, r4, eq(Run::returned(Value::Int(7))));
+        expect_that_pure!(log, m4, eq(Run::returned(Value::Int(7))));
+        expect_that_pure!(log, revents4, eq(vec![wrote(b"1\n")]));
+        expect_that_pure!(log, mevents4, eq(revents4));
         Ok(())
     }).finish()
 }
