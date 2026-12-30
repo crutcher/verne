@@ -264,6 +264,38 @@ The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.
 | `occ-ok`, `occ-thrown`, `occ-same`, `deliver-next` | What the recursion's results say: `out_of_calls` keeps an `ok` and makes no other, and a throw is the machine's or its end out of fuel; a delivered value goes on to the next statement or throws. |
 | `go_on`, `Reach`, `raise-reach` | A throw does the same on both (RFC 02, after napes's): caught in the activation, both go on at the catch block; else both end with what leaves. |
 
+## Exported lemmas (`lemmas/Limits.antt`, #1454)
+
+Build with `bazel build //crates/verne/eval`. Import `Rattle.eval.specs.Lemmas.Limits`.
+Keep the same code, bodies, process, binding model and initial binding state. A failed
+write can be caught. The event trace records the attempted write even then.
+
+| Name | Says |
+|---|---|
+| `machine-until`, `machine-limits` | Give the machine more room for callers and each activation up to `d` more steps. The whole answer stays equal, or the small run ends at a raised limit. Then the larger run reaches its process and binding state, so the small trace is a prefix. Requests may be pending. |
+| `recursion-limits`, `eval_ir_in_under-limits` | The same equality or prefix for the recursive evaluator with bodies. Compare the result after `out_of_calls`, the process and the binding state. |
+| `eval_ir_in-mono`, `run_program-mono` | More fuel at the built-in depth keeps every answer except `out_of_fuel`, including an overflow. |
+| `eval_ir_in_under-mono`, `program-mono` | Raise both bounds and exclude both limit results to get equality. `program depth` is `run_program`. |
+| `program-prefix`, `run_program-prefix` | Even at a limit, all stdout bytes remain a prefix. Finalization can add an uncaught exception that disappears with more depth. |
+| `escapes`, `reply-overflow` | No handler catches a limit or refusal. An overflow can come from a foreign reply, so its tag alone cannot identify a depth check. |
+
+## Exported lemmas (`lemmas/Fuel.antt`, #1454)
+
+`Rattle.eval.specs.Lemmas.Fuel` compares `run_from_with` from any statement.
+`run_more_under` raises both bounds and `run_more` raises fuel alone.
+Apply `out_of_calls` to the premise because a callee's fuel failure comes back
+as `exhausted`. The equality keeps the raw result and the entire final frame,
+even when a call failed. `loaded_more` specializes this to `run_alone`.
+
+## Exported lemmas (`lemmas/Output.antt`, #3370)
+
+For a binding that can fail, use `Rattle.eval.specs.Lemmas.Output`.
+`Records fa out` says foreign replies leave `out` alone and events append
+the stdout bytes reported written. A failed write contributes its accepted
+part. `recording fa` adds this log to any model. `machine-output` and
+`eval_ir_in_under-output` give the prefix law for that log, including across
+a caught write failure. What the operating system did is outside the model.
+
 ## Exported lemmas (`lemmas/Trace.antt`, #921)
 
 A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported from #1165).
