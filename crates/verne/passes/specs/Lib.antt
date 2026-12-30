@@ -1,0 +1,110 @@
+-- The compiler stage's passes (RFC 13, #1690, layer 4, #1695): analyses and rewrites of `xir`'s code,
+-- between lowering and an evaluator. The first is `tail_at`, the tail-position analysis (RFC 13, "What
+-- counts as a tail call"): a call whose caller has nothing left to do but return the call's value.
+pub mod Allows
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from Rattle.ir.specs use Operand, slot, ssa, Stmt, call, atom, assign, goto, ret, to_slot, rhs_call, rhs_atom
+from Rattle.xir.specs use XCode, XStmt, julia
+
+-- ---- Carriers: where the call's value is known to be
+
+-- A carrier of a call's value: an SSA value, or a local slot. A global is never one (a store to a global
+-- is an effect the caller would still owe).
+pub data Carrier : Type 0 where
+  c_ssa : ℕ → Carrier
+  c_slot : ℕ → Carrier
+
+-- Whether two carriers are the same.
+abbrev pub same : Carrier → Carrier → Bool
+same (c_ssa a) (c_ssa b) = eqb a b
+same (c_slot a) (c_slot b) = eqb a b
+same (c_ssa a) (c_slot b) = false
+same (c_slot a) (c_ssa b) = false
+
+-- Whether `c` is one of the carriers `v`.
+abbrev pub has : Carrier → List Carrier → Bool
+has c [] = false
+has c (d ∷ ds) = same c d || has c ds
+
+-- The carrier an operand reads, if it reads one: a slot or an SSA value.
+abbrev pub carrier_of : Operand → Option Carrier
+carrier_of (slot s) = some (c_slot s)
+carrier_of (ssa n) = some (c_ssa n)
+carrier_of other = none
+
+-- Whether operand `x` reads a carrier of `v`: then its value is the call's.
+abbrev pub holds : List Carrier → Operand → Bool
+holds v x = elim (carrier_of x) [ | none ↦ false | some c ↦ has c v ]
+
+-- ---- The walk
+
+-- Statement `i` (from 1) of a body's statements, as `xir`'s `stmt_at` numbers them.
+abbrev pub at : List XStmt → ℕ → Option XStmt
+at code i = cond (eqb i 0) none (get_elem? code (i - 1))
+
+-- What one statement does to the walk: it goes on, at statement `j` with carriers `v2` (`w_on`); it
+-- returns a carrier (`w_tail`); or it is anything else (`w_not`).
+pub data Walked : Type 0 where
+  w_on : List Carrier → ℕ → Walked
+  w_tail : Walked
+  w_not : Walked
+
+-- RFC 13's table, statement `i` with carriers `v`: `%i = x` or `slot = x` with `x` a carrier adds the
+-- target, a `goto` goes on at its label, a `return` of a carrier is a tail; anything else (a call, a
+-- `GotoIfNot`, `enter`, `leave`, a global store, `new`, `newvar`, a return of a non-carrier, a kind of
+-- the stage's own) is not. Lowering makes no no-op statement, so none is listed.
+abbrev pub walk_step : List Carrier → ℕ → XStmt → Walked
+walk_step v i (julia (atom x)) = cond (holds v x) (w_on (v ++ (c_ssa i ∷ [])) (suc i)) w_not
+walk_step v i (julia (assign (to_slot s) (rhs_atom x))) = cond (holds v x) (w_on (v ++ (c_slot s ∷ [])) (suc i)) w_not
+walk_step v i (julia (goto l)) = w_on v l
+walk_step v i (julia (ret x)) = cond (holds v x) w_tail w_not
+walk_step v i other = w_not
+
+-- The walk from statement `i` with carriers `v`, at most `n` statements: whether it reaches a `return`
+-- of a carrier. A walk that runs out (a cycle of `goto`s) is not a tail.
+abbrev pub tail_walk : ℕ → List XStmt → List Carrier → ℕ → Bool
+tail_walk zero code v i = false
+tail_walk (suc n) code v i = elim (at code i) [
+  | none ↦ false
+  | some st ↦ elim (walk_step v i st) [
+      | w_on v2 j ↦ tail_walk n code v2 j
+      | w_tail ↦ true
+      | w_not ↦ false
+    ]
+]
+
+-- The carrier a call statement at `p` puts its value in: `%p` for `%p = f(...)`, the slot for
+-- `slot = f(...)`; none for any other statement.
+abbrev pub call_carrier : ℕ → XStmt → Option Carrier
+call_carrier p (julia (call xs)) = some (c_ssa p)
+call_carrier p (julia (assign (to_slot s) (rhs_call xs))) = some (c_slot s)
+call_carrier p other = none
+
+-- Whether statement `p` of `x` is a call in tail position (RFC 13): a call whose value goes to `%p` or a
+-- local slot, after which the walk from `p + 1`, bounded by the body's length, reaches a `return` of a
+-- carrier through carrier moves and `goto`s only. Decidable and linear in the body; it annotates and never
+-- rewrites. The adjacent pair `%p = f(...); return %p` is its one-statement case. No handler can be open
+-- at such a call: lowering puts a `leave` between any call in a `try` and its `return`, which the walk
+-- refuses; the machine checks it again at the call (#1697).
+abbrev pub tail_at : XCode → ℕ → Bool
+tail_at x p = elim (at (XCode.code x) p) [
+  | none ↦ false
+  | some st ↦ elim (call_carrier p st) [
+      | none ↦ false
+      | some c ↦ tail_walk (length (XCode.code x)) (XCode.code x) (c ∷ []) (suc p)
+    ]
+]
+
+-- The tail calls of `x` from statement `p`, `n` statements: those where `tail_at` holds, in order.
+abbrev pub sites_from : ℕ → XCode → ℕ → List ℕ
+sites_from zero x p = []
+sites_from (suc n) x p = cond (tail_at x p) (p ∷ sites_from n x (suc p)) (sites_from n x (suc p))
+
+-- Every statement of `x` (from 1) that is a call in tail position, in order.
+abbrev pub tail_sites : XCode → List ℕ
+tail_sites x = sites_from (length (XCode.code x)) x 1
