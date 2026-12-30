@@ -13,8 +13,9 @@
   layer); a `Ptr` into a cell (#3380's third layer: `jl_value_ptr` answered by eval, a ccall's pointer
   operands as buffers, `pointerref` and `pointerset` through the cell, `specs/PointerCells.antt`); the
   pointer asks (#3380 K2: `bitcast` between a `Ptr` and an integer as an exchange with the binding,
-  `EvalIr.ptr_called` and `answered`, the stock digits and their laws in `specs/Foreign.antt`, on the
-  machine; the tree evaluators still refuse, R4822, until #3844's stream).
+  `EvalIr.ptr_called` and `answered`, the stock digits and their laws in `specs/Foreign.antt`, in the
+  machine's runs with method bodies; its runs with none, which the trees are proved against, and the tree
+  evaluators still refuse, R4822, until #3380 K2's tree side).
   Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a
   request, case 0004) and #3380 (`Ptr` as a value, with named refusals). `Ptr` over `Memory`
   (#2058, #2059) and Random's dSFMT entries (#3289) follow as feature work.
