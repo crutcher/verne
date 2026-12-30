@@ -108,34 +108,21 @@ Expr (AST)
    │  lower          crates/verne/lower
    ▼
 IR (per method: slots, statements, jumps)    crates/verne/ir
-   │  evaluate       crates/verne/eval ── types (crates/verne/types) ── heap (crates/heap)
+   │  evaluate       crates/verne/eval ── dispatch, types, base, semantics, platform
    ▼
 values, output, errors
 ```
 
-| Crate | Contents |
-|---|---|
-| `crates/verne/lexer` | Bytes, UTF-8 and Unicode classes, tokens and the lexer |
-| `crates/verne/syntax` | The syntax tree and the parser, over `crates/verne/lexer`'s tokens |
-| `crates/verne/syntax_treeform` | The parser's tree as JuliaSyntax's `SyntaxNode` shows it, in the `.tree` form |
-| `crates/verne/ast` | Julia's `Expr` from the syntax tree, as JuliaSyntax builds it |
-| `crates/math/nat`, `crates/math/bigint`, `crates/math/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
-| `crates/verne/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
-| `crates/heap` | The object store, value layout and the garbage collector |
-| `crates/verne/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
-| `crates/verne/xir` | The compiler stage's IR: `ir`'s `CodeInfo` and statement kinds of its own (RFC 13) |
-| `crates/verne/lower` | Scope resolution and lowering from the AST to IR |
-| `crates/verne/dispatch` | Method tables, and the entry a call runs (#640) |
-| `crates/verne/eval` | The interpreter; calls through `dispatch` (#641) |
-| `crates/verne/semantics` | A run's semantics, set per target: Verne's own resource limits (RFC 12), the evaluator, tail calls and the platform whose binding answers foreign calls |
-| `crates/verne/platform` | The reference platform's foreign-call binding, answering `ccall`s as Julia does on Linux x86-64 (ADR 0010) |
-| `crates/verne/base` | Builtin functions, and the prelude written in Julia |
-| `crates/verne/cli` | The `verne` executable: run a file, or a REPL |
-| `tests/conformance` | Julia programs with the output that reference Julia gives |
+The diagram is the pipeline across crates; it is all this page says about them. What each crate
+offers, its modules and how it is checked are in the crate index, [crates/README.md](../crates/README.md),
+which drills down through each group's README (the pipeline's crates are in
+[crates/verne/README.md](../crates/verne/README.md)) to each crate's own. The heap has no crate: it
+is part of eval's store, and value layout is `types`'. Julia programs with the output that reference
+Julia gives are in [tests/conformance](../tests/conformance/README.md).
 
 A crate keeps code in `src/`, specifications in `specs/`, proofs in `proofs/`, and lemmas for other
-crates in `lemmas/`. Crates stay near a thousand lines, since a build reproves the whole of an
-edited crate.
+crates in `lemmas/`. A build reproves the whole of an edited crate, so a crate is split when an
+edit's reproof passes about 30 seconds; presubmit warns past 10,000 lines (AGENTS.md, #143).
 
 ## Claims, by part
 

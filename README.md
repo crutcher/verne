@@ -495,19 +495,8 @@ from [crates/README.md](crates/README.md).
 |---|---|
 | [docs/SPEC.md](docs/SPEC.md#claims-by-part) | Each part's claims; a crate's `specs/` folder holds the definitions its contracts name |
 | [docs/CRATES.md](docs/CRATES.md) | What every crate's README and tests must have, and the stricter standard for foundation libraries |
-| [tests/conformance/unsupported/](tests/conformance/unsupported/README.md) | Programs Verne must refuse, not answer, until it supports them |
-| [tests/conformance/reports/](tests/conformance/reports/README.md) | Programs whose error output must match Julia's |
-| [tests/conformance/syntax_errors/](tests/conformance/syntax_errors/README.md) | Programs that end in a syntax error, and what Julia writes for each |
-| [tests/conformance/subtype/](tests/conformance/subtype/README.md) | `<:` cases with type variables, and Verne's answers today |
-| [tests/conformance/fixed/](tests/conformance/fixed/README.md) | Inputs where Verne's lexer fixes a Julia bug, and what it gives instead |
-| [tests/conformance/run_check/](tests/conformance/run_check/README.md) | How the conformance programs are run and compared with Julia's output |
-| [tests/conformance/treeform/](tests/conformance/treeform/README.md) | The parser's expected trees, read and written back by a proved reader |
-| [tests/drivers/](tests/drivers/README.md) | The number libraries' drivers for the differential tests |
-| [tests/driver/](tests/driver/README.md) | The proved IO and number text that the drivers share |
-| [tests/conformance/profiles/](tests/conformance/profiles/README.md) | The Julias an expectation can be written for, and the files that differ by profile |
-| [tests/conformance/multi/](tests/conformance/multi/README.md) | Programs of more than one file, run through `include` |
-| [tests/conformance/broken_pipe/](tests/conformance/broken_pipe/README.md) | Programs whose writes fail, and the errors Julia reports for them |
-| [tests/conformance/julia_tests/](tests/conformance/julia_tests/README.md) | Julia's own tests, taken apart into small conformance programs |
+| [tests/conformance/](tests/conformance/README.md) | Verne against the reference Julia: the lexer's, parser's and runs' expectations, folder by folder, and the checks and tools that read them |
+| [tests/](tests/README.md) | Everything else that checks Verne from outside its crates: the differential tests' drivers and regressions, the mutant records, the type-hash runs |
 | [tests/refusals/](tests/refusals/README.md) | The refusal codes: each site where Verne refuses a program, and the issue that would lift it |
 | [docs/julia-versions.md](docs/julia-versions.md) | The ledger of differences between Julia versions that Verne's expectations meet |
 

@@ -110,7 +110,7 @@ Work built before a testing mechanic existed moves onto it once it is there. Eac
 | The lexer's and parser's tests | `expect` matchers | #53, #54 |
 | `Nat`'s laws | `expect` matchers (done) | #127 |
 | `testkit`'s and `check`'s own tests | `expect` matchers, in packages of their own (`crates/rattle/testkit/tests`, `crates/rattle/check/tests`) to break the cycle with `expect` (done) | #128 |
-| The lexer's and parser's fuzzing | `check` and `crates/fuzz` | #119 |
-| `Nat`'s laws | long runs in `crates/fuzz` | #129 |
+| The lexer's and parser's fuzzing | `check` and `crates/rattle/fuzz` | #119 |
+| `Nat`'s laws | long runs in `crates/rattle/fuzz` | #129 |
 | The drivers' round trips | `check` properties, in `tests/driver`'s own tests (done) | #130 |
 | The lexer's and parser's contracts | mutation runs (`bun tools/typescript/src/mutants.ts`) | #131 |
