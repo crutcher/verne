@@ -1,7 +1,7 @@
 // Tests of tools/typescript/src/proof_steps.ts (#2304, #2385): reports read out of a record pack's bytes,
 // goals sorted into functions and kinds, and the report across crates.
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { answers, crossSummary, findStates, functionOf, kindOf, objectEnd, pattern, readCrates, reports, summary, target, wasted } from "./proof_steps.ts";
@@ -118,7 +118,11 @@ test("finds the .dev states of a tree laid out like bazel-bin, and ranks crates 
     const states = findStates(root);
     expect(states.map((s) => `${s.pkg}:${s.crate}`)).toEqual(["crates/g/a:a", "crates/g/b:b", "tests/drivers/d:d_driver"]);
     expect(findStates(root, true).map((s) => s.crate)).toContain("b.tests");
-    const crates = readCrates(states);
+    // Date.now() has whole milliseconds. The newest record may have a fraction more (#3290).
+    const at = statSync(join(root, "crates/g/a/a.dev.state/theorem.cache/records/Rattle-x-crate-answers.decls.oantt")).mtimeMs;
+    const crates = readCrates(states, false, at - 0.25);
+    expect(crates[0]?.ageHours).toBe(0);
+    expect(readCrates(states, false, at + 3.6e6)[0]?.ageHours).toBe(1);
     const text = crossSummary(crates, 5, () => ["m-f", "m-g"]).join("\n");
     expect(text).toContain("3 crates, 3 records, 14.0 M steps, 4.0 M of them (29%) in failed tactic calls");
     // a is first by waste, second by steps; one call ran out of its budget

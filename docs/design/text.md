@@ -302,7 +302,7 @@ shortcut stops being faithful.** This page's §4 is about what replaces it.
   `unsupported/repr_mime.jl` is the only refused text program.
 - Difftests compare the syntax-level `repr` of strings and characters, `unicode`'s tables, and
   `base`'s number printing (`printi`, `printf`, `xprint`, `xshow`) with rc1. **No eval-level
-  generator makes strings** (`common.py:1047`, "Not yet: strings").
+  generator makes strings** (`tools/typescript/lib/difftest_gens/common.ts`, "Not yet: strings").
 
 **Util cores** for text:
 - `utf8`: decoding as Julia groups invalid bytes, and the folds over characters.
@@ -568,9 +568,9 @@ links. Exceptions are not this page's (§8).
      `escape_string`/`unescape_string`, `Symbol(s)`. (This list first had `strip`/`lstrip`/`rstrip`
      and `chop`/`chomp` too, but rc1 returns a `SubString{String}` from each, so they moved to
      #2199, after that value.)
-   - The first eval-level difftest generator of strings (`common.py` has none), invalid UTF-8
+   - The first eval-level difftest generator of strings (`common.ts` has none), invalid UTF-8
      included.
-   - Crates: `eval`, `utf8`, `unicode`, `tools/python/difftest_gens`.
+   - Crates: `eval`, `utf8`, `unicode`, `tools/typescript/lib/difftest_gens`.
    - Checks: each function difftested against rc1 over generated strings.
    - *Blocked by* none for the scalar functions. `SubString`, `split`, `join` and `replace` are a
      later layer, filed when #1702, #1996's `Vector`, #2043 and #1851 are in (§6).

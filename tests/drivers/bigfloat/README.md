@@ -81,8 +81,8 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
     The lines and words are `testfiles`' `line_spans` and `word_spans`, so this says which line each
     answer is for. `Respond` is [`driver`](../../driver)'s, given bigfloat's reply; the proofs, in
     `proofs/Respond.antt`, match each loop's facts to driver's lemmas, as bigint's do.
-- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
-  crates under `crates/` today (#1096).
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format; `tools/typescript/src/proof_ledger.ts` reads it as
+  `bigfloat_driver`'s (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
   against what the driver wrote for them when the difftest agreed with Julia, and on the edges the proof
   made total.

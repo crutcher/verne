@@ -145,7 +145,7 @@ tools/shell/presubmit.sh --smoke origin/main   # what depends on your changes, a
 bun tools/typescript/src/difftest.ts NAME      # the crate's comparison with Julia, if it has one (needs Julia)
 ```
 
-`tools/bazel` lets at most two Bazel builds run at once on a machine, and queues the rest. A probe of
+`tools/bazel` lets at most the machine's slot count (`~/.cache/verne/bazel-slots/slots`; 3 on the maintainer's machine since 2026-12-30, 2 if unset) Bazel builds run at once on a machine, and queues the rest. A probe of
 a limit (deep nesting, a large input) runs only under `tools/shell/probe.sh`, capped at 1 GB, and
 only if the doctor found `systemd-run`. **The full presubmit and the merge stay with the
 coordinator.**
