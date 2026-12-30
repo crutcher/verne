@@ -587,10 +587,10 @@ kernel's `chk_top`, so the measurement's mirror stays checked against the real o
 with a `toplevel` among them flattened (`flat`): JuliaSyntax gives `a; b` on one line of a file as a
 `toplevel` inside the file's, and `include` runs each of its arguments as a statement of its own, so
 `y = 2; local y = y` lowers its second statement knowing `y` is a global. Each statement has `fuel`
-steps of its own. For scope resolution, `names` includes assigned globals and typed declarations,
+steps of its own. For scope resolution, `names` includes the globals, of any type,
 even those without a value. Julia 1.14 tests `binding_kind(m, x) === PARTITION_KIND_GLOBAL`
-(JuliaLowering's `is_defined_and_owned_global`, rechecked for #336). An untyped declaration
-alone, a constant and an import do not count. Assigning one in a soft scope makes a local
+(JuliaLowering's `is_defined_and_owned_global`, rechecked for #336). A name only declared
+(`global x`), a constant and an import do not count. Assigning one in a soft scope makes a local
 without a warning.
 
 `run::lower_in` borrows the bindings of the module that a statement runs in. Scope resolution
