@@ -25,6 +25,11 @@
  *     with an `issues:` line, by the minutes it lost decayed by its age, as a proxy for the expected
  *     cost (#3412): minutes × 0.5^(age in days / `spill_half_life_days`), summed over the entries that
  *     name the same issues. A collision that stops recurring fades within about a week.
+ *   - `coupling`: a directed edge of rework risk (#3687, the maintainer's answer of 2026-12-30;
+ *     docs/PLANNING.md, "Optimizers follow semantics"). While one of the `from` issues of a group is
+ *     open, each `to` item is pushed back by the group's hours: the expected rework if it were built
+ *     before the change it leans on. The `from` items never move, wherever they rank: unlike a
+ *     collision, the edge has a direction, so semantic work is never pushed behind an optimizer.
  *   - `inherited`: a blocker takes its dependents' pull (#3412). Pulling an item forward is worthless
  *     while its blockers stay put, so a blocker's pull is at least the largest pull among its
  *     transitive dependents in the queue: the max, not the sum, so a hub doesn't run away. The edge is
@@ -43,7 +48,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Row } from "./schedule.ts";
 
-export type Kind = "radius" | "lowering" | "payback" | "collision" | "inherited";
+export type Kind = "radius" | "lowering" | "payback" | "collision" | "coupling" | "inherited";
 
 export interface Radius {
   /** What the change is, for the report. */
@@ -70,6 +75,8 @@ export interface WeakEdges {
   };
   payback: { horizon_days: number };
   collisions: { issues: number[]; hours: number; why: string }[];
+  /** Directed rework risk: while an issue of `from` is open, each of `to` is pushed back by `hours`. */
+  couplings: { from: number[]; to: number[]; hours: number; why: string }[];
   /** The half-life, in days, of a spill-log collision's push (`spill_half_life_days`, 3 by default). */
   spill_half_life_days: number;
 }
@@ -116,7 +123,7 @@ export function parseEdges(source: string): WeakEdges {
   try { raw = JSON.parse(source); } catch (e) { return fail("(file)", `not JSON: ${(e as Error).message}`); }
   if (!isObject(raw)) fail("(file)", "must be an object");
   const o = raw as Record<string, unknown>;
-  known(o, ["radii", "lowering", "payback", "collisions", "spill_half_life_days"], "");
+  known(o, ["radii", "lowering", "payback", "collisions", "couplings", "spill_half_life_days"], "");
   const radii = (Array.isArray(o.radii) ? o.radii : fail(".radii", "must be a list")).map((r, i): Radius => {
     const p = `.radii[${i}]`;
     if (!isObject(r)) fail(p, "must be an object");
@@ -154,9 +161,21 @@ export function parseEdges(source: string): WeakEdges {
     if (group.length < 2) fail(`${p}.issues`, "must name two issues or more");
     return { issues: group, hours: hours(x.hours, `${p}.hours`), why: text(x.why, `${p}.why`) };
   });
+  const couplings = (o.couplings === undefined ? [] : Array.isArray(o.couplings) ? o.couplings : fail(".couplings", "must be a list")).map((c, i) => {
+    const p = `.couplings[${i}]`;
+    if (!isObject(c)) fail(p, "must be an object");
+    const x = c as Record<string, unknown>;
+    known(x, ["from", "to", "hours", "why"], p);
+    const from = issues(x.from, `${p}.from`), to = issues(x.to, `${p}.to`);
+    if (!from.length) fail(`${p}.from`, "must name an issue or more");
+    if (!to.length) fail(`${p}.to`, "must name an issue or more");
+    const both = to.find(n => from.includes(n));
+    if (both !== undefined) fail(`${p}.to`, `#${both} is in from too`);
+    return { from, to, hours: hours(x.hours, `${p}.hours`), why: text(x.why, `${p}.why`) };
+  });
   const halfLife = o.spill_half_life_days === undefined ? SPILL_HALF_LIFE_DAYS : hours(o.spill_half_life_days, ".spill_half_life_days");
   if (!(halfLife > 0)) fail(".spill_half_life_days", "must be more than 0 days");
-  return { radii, lowering, payback, collisions, spill_half_life_days: halfLife };
+  return { radii, lowering, payback, collisions, couplings, spill_half_life_days: halfLife };
 }
 
 /** A collision group, as `collisions` in the weak edges' file has them. */
@@ -297,6 +316,15 @@ export function adjustments(rows: PlanRow[], edges: WeakEdges, open?: Set<number
   for (const c of edges.collisions) {
     const here = c.issues.filter(n => rank.has(n) && !byNumber.get(n)!.epic).sort((a, b) => rank.get(a)! - rank.get(b)!);
     for (const n of here.slice(1)) add(n, { kind: "collision", hours: c.hours, why: `collides with #${here[0]} (${c.why})` });
+  }
+
+  for (const c of edges.couplings) {
+    const live = c.from.filter(n => isOpen.has(n));
+    if (!live.length) continue;
+    for (const n of c.to) {
+      if (!byNumber.has(n) || byNumber.get(n)!.epic) continue;
+      add(n, { kind: "coupling", hours: c.hours, why: `leans on what ${live.map(f => `#${f}`).join(", ")} may change (${c.why}): rework if built first` });
+    }
   }
 
   // Inherited pull, last, from the other kinds' pulls only (so it never feeds itself).

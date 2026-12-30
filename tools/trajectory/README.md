@@ -77,7 +77,7 @@ The **Plan** tab draws the two-pass planner's reasons (#3382; [docs/PLANNING.md]
   radii in force, each with its barrier issue.
 - **One row per item**, in the order both passes give: its place by blockers alone (pass 1, struck
   grey) and by both passes, the move (volt when pulled earlier, red when pushed later), and a track of
-  the move over every open task. Then each weak edge of its own: its kind (blast radius, collision,
+  the move over every open task. Then each weak edge of its own: its kind (blast radius, collision, coupling,
   lowering, payback), its signed agent-hours and why, with the net when there are several. Last, the
   blockers that hold it: its edges would put it before them, so it waits.
 - **Filters**: *Edges* (the default: items with edges of their own), *Moved* (also those displaced by
