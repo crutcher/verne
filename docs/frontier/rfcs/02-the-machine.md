@@ -1,27 +1,32 @@
 # RFC 02: What a running program must remember
 
-> **Proposed, second version.** Replaces the [first version][old] (#921). [Verne][drivers] at
-> `e287c9f27`; what it says of replies, of new globals and of renaming is as of `4d69d33fc`.
-> [Research][research] at `c7c9077ca`. *Proved* means accepted by the proof checker AnTT or by Rattle,
-> the language that Verne is written in. *Ran* reports examples. *Planned* marks work ahead.
+> **Second version, revised after the maintainer's answer of 2026-12-30:** no run moves from one evaluator
+> to another, the machine becomes the default, and the recursion stays as a reference. Replaces the [first
+> version][old] (#921). [Verne][drivers] at `e287c9f27`; what it says of replies, of globals, of renaming
+> and of how the evaluators agree is as of `4d69d33fc`. [Research][research] at `c7c9077ca`. *Proved* means
+> accepted by the proof checker AnTT or by Rattle, the language that Verne is written in. *Ran* reports
+> examples. *Planned* marks work ahead.
 
 ## What this decides
 
 A **host** is a program that runs Julia code, such as the `verne` binary. An **engine** is what it
 runs the code with: an interpreter or compiled code. A **binding** is the host's code that takes
-what the program writes and answers its foreign calls. This RFC decides what an engine must keep
-when it pauses, so that the run can go on from there.
+what the program writes and answers its foreign calls. This RFC decides what the state of a run must
+hold: enough for the run itself to go on, and enough for each exchange with the binding. An
+*exchange* is a request, or an event such as a write, together with its reply.
 
 *Proved.* After the host accepts `ready>`, a [program][line] waits for one byte. From there, `abc` followed by a newline
-gives 3. A newline alone gives 0. So a pause must preserve **both futures**.
+gives 3. A newline alone gives 0. So the state of a waiting run must hold **both futures**.
 
-At every pause that an engine offers, the ordinary interpreter must be able to take over. The run
-then goes on as if nobody had paused it: for the same choice of threads, replies and interrupts, it
-waits for the same requests, makes the same exchanges in the same order and ends in the same way.
+**A run stays on the engine that it started on.** No other engine has to be able to take over in the
+middle, so an engine may keep its state in its own form. What two engines owe each other is about whole
+runs: if they get the same replies, they make the same exchanges in the same order and end in the same
+way. RFC 10 asks the same of fast code. Where a run pauses is the host's matter and no part of this.
 
-This holds for every binding. An *exchange* is a request, or an event such as a write, together with
-its reply. [Verne][interaction] compares two runs by their exchanges and then by the full result, a
-refusal included.
+[Verne][interaction] compares two runs by their exchanges and then by the full result, a refusal
+included. *Proved.* The recursion and the machine [agree on whole runs](#keep-both-call-drivers) under
+every binding. The evaluators that run syntax trees [agree with the machine](#keep-each-print-and-its-reply)
+for the statements that lowering's theorem covers (#3844).
 
 ## What counts as an answer
 
@@ -59,16 +64,23 @@ three exhausted the test budget and 114 lacked a complete translation.
 
 ### Keep both call drivers
 
-Verne can run calls in [two ways][drivers]. By default it is a recursion, and waiting callers are on
-the native stack. With `--machine` it keeps them as data in an explicit stack. *Proved.* The two
-agree on [the result, the shared program state and the state of the binding][agree] for every depth,
-every fuel and every model of a binding. This is about Verne, not about the research definition.
+Verne can run calls in [two ways][drivers]. The **machine** keeps waiting callers as data in an explicit
+stack. The **recursion** has them on the native stack. *Proved.* The two agree on [the result, the shared
+program state and the state of the binding][agree] for every depth, every fuel and every model of a
+binding. This is about Verne, not about the research definition.
 
-Use the explicit stack for pauses. It [saves][saved] each caller's next instruction, result
-destination, fuel and [frame][frame] (local values and the version of definitions it sees). A
-[call][call] starts with the fuel that its caller has left. The [caller resumes][resume] with its
-own frame, and with the fuel it had when it called, whatever the call spent. The shared state is the
-one that the call left.
+- **The machine becomes the default** (#2847), because its waiting callers don't need the native stack and a
+  host can pause it. On `main` at `4d69d33fc` the [recursion still is][default], and `--machine` chooses the
+  machine. #2882 turns that around.
+- **The recursion and its proofs stay, as a reference.** A later JIT or transpiler may build a
+  traditional native stack. The recursion already has that shape, so such an engine can be proved against
+  it. Its removal isn't planned.
+- **A host may choose one of the two before a run** (RFC 12's `root`), and not during it.
+
+The machine [saves][saved] each caller's next instruction, result destination, fuel and [frame][frame]
+(local values and the version of definitions it sees). A [call][call] starts with the fuel that its
+caller has left. The [caller resumes][resume] with its own frame, and with the fuel it had when it
+called, whatever the call spent. The shared state is the one that the call left.
 
 [Recursion][rec] answers outside requests immediately. A [turn][turn] of the machine runs one
 instruction for one unit of fuel, or serves a saved request for free. So a host that wants to bound
@@ -82,7 +94,8 @@ intermediate code][tell], which the binary uses, tell the binding all events of 
 syntax-tree evaluators take their replies [from a list][listed] given beforehand, so a failed write
 throws from them too. *Proved.* Under every lawful binding [they end as the machine does][trees], if it
 ends, for the statements that lowering's theorem covers and up to the trees' own limit on nesting
-(#3844). The [`verne` binary][binary] acts on the replies: a write that fails raises `IOError` where it
+(#3844). They are to keep every law of the binding that the other evaluators keep, also under a live
+binding (#3852). The [`verne` binary][binary] acts on the replies: a write that fails raises `IOError` where it
 was made. The [listener][listen], which runs the machine up to the next event or for a number of turns,
 assumes that writes succeed.
 
@@ -144,26 +157,33 @@ that can be seen from outside, if the program was never given their address. The
 assumes ordered storage. The retained set must cover future inputs and everything reachable from
 retained objects.
 
-*Planned.* Between turns, follow references from code, globals, live tasks,
-pending requests and outside values. Preserve storage length while [allocation][grant]
-checks it. Give [arrays and memory][array] separate identities. Growth can replace memory.
+*Planned.* Between turns, follow references from code, globals, live tasks, pending requests and
+outside values. Give [arrays and memory][array] separate identities. Growth can replace memory. What
+`docs/SPEC.md` promises about the heap and a collection is rewritten with the plan for effects (#3687), and
+this section follows it. Two things on `main` bind a collector already. A new mutable object [asks the
+binding][ask] for its cell (#2881), so a collection must not change which requests a run makes. And the
+binding's handle has to be [the end of the heap][grant], so a collection can't shorten the storage until
+handles are mapped to places in it (#3669).
 
 ### Account for skipped moves
 
-Compiled code skips moves of the interpreter, and at a pause it must leave the state that they would
-have left (RFC 10).
+Compiled code skips moves of the interpreter. **The run must still make the same exchanges with the
+binding, in the same order, and end in the same way.** That is RFC 10's contract, and where the run
+could have paused in between doesn't count. If the machine itself goes on after a skipped stretch, it
+needs the state that the skipped moves would have left. That is one engine with a shortcut, and no
+change of engine.
 
-*Proved.* For earlier versions of Verne, [compiled loops][loop] restore that state wherever the budget of turns ends, if
+*Proved.* For earlier versions of Verne, [compiled loops][loop] leave that state wherever the budget of turns ends, if
 the conditions at their entry hold. Locals and fuel aren't enough: in [`toggle`][lap], replaying only the last lap loses
 a saved result although both agree. A [compiled sum][reuse] stays valid when an unrelated method is defined. It must not
 be used once the program makes `>` on integers always false, which changes the sum at 1 to 0.
 
 *Ran.* With and without shortcuts the research interpreter matched on
-state, count, requests and bytes at [25,382 pauses][pauses] across three programs.
+state, count, requests and bytes at [25,382 pauses][pauses] across three programs. That is more than
+the contract asks.
 
-*Planned.* Check [method choices and effects][choices] at the caller's version. Account for each
-skipped move in the log. Follow the host's choice of threads, and stop before a move that takes
-input.
+*Planned.* Check [method choices and effects][choices] at the caller's version. Follow the host's
+choice of threads. Stop before a move that takes input or asks the binding, as a new mutable object does.
 
 ## Milestones
 
@@ -173,7 +193,7 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 |---|---|
 | *Proved* #3694 | [Each nonempty print][print] gets [one reply][listed]. |
 | *Proved* #3517 | [Reads][codec] respect padding. [Decoding][padding] reverses successful encoding for fields that fit. |
-| *Proved* #3538, layers 1–2 | A [global][global] can lack a value. Storing into [`Any`][stored] leaves one assignment form. |
+| *Proved* #3538, layers 1–2, and #3728 | There is [one kind of global][global]: a type, `Any` unless one is declared, and a value, which may be missing. |
 | *Proved* #3538, layers 3–5 | At top level, `x = (g(); f())` [declares the global][layers] after `g()` and before `f()`, also inside a `let` or a nested block. *Ran:* rc2 has [the same order][place]. |
 | *Proved* #3540, [versions][rename] | A program's run and its copy, with versions renamed by a strictly increasing map, have [the same interaction][alike] up to that map, if the binding sees only their order. |
 | *Planned* #3669, [allocation handles][handles] | The same for the numbers of cells: `1,1,2` may become `4,4,9`. |
@@ -183,7 +203,7 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 | *Planned* M11, input | Run the [two replies][line] through `readline`. In the research definition [`readline` still stops][readline] after the prompt. |
 | *Planned* host calls | Repeat the [proved file load][load] in Verne. The caller catches 13 and sees new names only after [`latestworld`][latest]. |
 | *Planned* tasks #3022–#3024 | A waiting task keeps its request and [caught box][tasks]. Reproduce the [single owner][owners] in the [two-thread test][tasks]. |
-| *Planned* second engine | Switch back at every turn of the sum. Match ordinary state before and after changing `>`. |
+| *Planned* compiled code, RFC 10 | Run the sum with and without it, before and after changing `>`. Same exchanges, same ending. |
 
 [old]: https://github.com/crutcher/verne/blob/e287c9f27/docs/frontier/rfcs/02-the-machine.md#L1-L40
 [drivers]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L981-L991
@@ -203,7 +223,9 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [agreehost]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Driven.antt#L267-L294
 [compare]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/register/claims.md#L27
 [sample]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/README.md#L17-L26
-[agree]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/lemmas/Agree.antt#L458-L472
+[agree]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/lemmas/Agree.antt#L454-L471
+[default]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/semantics/src/profile.rt#L51-L60
+[ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
 [frame]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L95-L111
 [call]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2253-L2278
 [resume]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2216-L2252
@@ -226,7 +248,7 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [caught]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/State.antt#L293-L301
 [gc]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/register/claims.md#L39
 [roots]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/same-state/README.md#L20-L36
-[grant]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L1304-L1325
+[grant]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1372-L1385
 [array]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/arrays.md#L24-L40
 [loop]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/loop-compiler/README.md#L151-L159
 [lap]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/loop-compiler/README.md#L10-L15
@@ -234,8 +256,7 @@ M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions an
 [pauses]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/melt-run/README.md#L24
 [padding]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/lemmas/Codec.antt#L324-L333
 [codec]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L379-L386
-[global]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Eval.antt#L63-L67
-[stored]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Reflect.antt#L564-L574
+[global]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Process.antt#L57-L68
 [rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md#L13-L21
 [load]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/names/src/Caught.antt#L88-L124
 [latest]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L1948
