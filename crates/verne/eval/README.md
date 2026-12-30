@@ -686,6 +686,18 @@ that is blind to a cell's number (`Blind`). It isn't proved. It is said of a run
 | `guess-met`, `guess-differs` | Why it remembers the integers that a program guessed: else one integer makes two pointers that `===` tells apart. |
 | `recorded-blind` | A blind binding with its exchanges recorded is blind, the log renamed. |
 
+## Exported lemmas (`lemmas/HeapSteps.antt`, #3915 and #3918)
+
+What a run does with its heap, from two heaps related by `specs/HeapMap.antt`. The map need only be injective, and the second
+heap no shorter than the first.
+
+| Name | Says |
+|---|---|
+| `cell_field-cn`, `getprop-cn` | A field read gives the value renamed, or the same error. |
+| `setfield_p-cn`, `swapfield_p-cn`, `put_slot-cn` | A write gives one outcome renamed and leaves heaps related by the same map. |
+| `typeof_in-cn`, `isa_in-cn`, `field_value-cn` | A value and the value renamed have one type, so a typed field takes both or neither. |
+| `alloc-heap`, `alloc-cn` | A new cell goes to each heap's next handle, related by the same map. |
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
