@@ -1,0 +1,377 @@
+-- Two processes with one program's state in heaps of different lengths (#3687; layers #3915 and #3918): the second has
+-- every cell of the first, moved up by one strictly increasing map `f` of handles, and may have more. It is what
+-- is left of two runs when one of them made a cell that the other didn't.
+--
+-- - **The state renamed** (`cn_*`, on `HandleMap`'s `cn_value`, `cn_exc` and `cn_event`): a
+--   cell's fields, a constant and a global's value, the literals of the code (`cn_code`), a frame's slots and
+--   values, a store but for its heap (`cn_store`), a process (`cn_process`), a machine (`cn_machine`). Types,
+--   method signatures, versions and names have no handle: a type's parameter is never a mutable instance or a pointer
+--   (`Define.type_handles`).
+-- - **The heaps** (`HeapMap f h h'`): cell `f c` of `h'` is cell `c` of `h` renamed, and none where `h` has none; and
+--   from its end on `f` counts by ones, from the other's end. So the next cell of the one goes to the next of the
+--   other, and one map serves a whole run, as one renaming of versions does (`Mono`'s `TailShift`). Nothing is said of
+--   the cells of `h'` that `f` misses.
+-- - **The processes and machines** (`ProcMap`, `MachMap`): the second is the first renamed, but for its heap, which is
+--   related. Reflexive (`proc-map-id`), and it composes (`proc-map-then`). An exception's origin and flight, which are
+--   statements' numbers, are the same in both.
+--
+-- That the runs from the two are one run renamed is a law of its own, not here.
+from Prim.Native.Nat use ℕ, suc, ◌<◌, ◌≤◌
+from native.List use length, get_elem?
+from std.List use List, [], ◌∷◌, map
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Mono use StrictMono, TailShift, id-mono, comp-mono, mono-ge, mono-le
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown
+from Rattle.ir.specs use Stmt, Operand, Rhs, slot, ssa, global, literal, rhs_call, rhs_atom, call, atom, assign, goto, gotoifnot, ret,
+    unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct,
+    declare_const, reserve_struct, fill_struct, declare_global, foreign_call, foreign_global, static_param, enter, leave,
+    pop_exception, the_exception
+from Rattle.xir.specs use XStmt, XCode, julia
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, Store, Cell, PartKind, Partition, Global, UserModule, constant_p
+from Rattle.eval.specs.Store use heap_of, with_heap
+from Rattle.eval.specs.EvalIr use Machine, Frame, Raised
+from Rattle.eval.specs.HandleMap use cn_value, cn_value-id, cn_value-then, cn_exc, cn_exc-id, cn_exc-then, cn_event, cn_event-id, cn_event-then
+
+-- ---- The state renamed
+
+abbrev pub cn_all : (ℕ → ℕ) → List Value → List Value
+cn_all f vs = map (cn_value f) vs
+
+abbrev pub cn_opt : (ℕ → ℕ) → Option Value → Option Value
+cn_opt f o = opt_map (cn_value f) o
+
+abbrev pub cn_out : (ℕ → ℕ) → Outcome → Outcome
+cn_out f (ok v) = ok (cn_value f v)
+cn_out f (thrown e) = thrown (cn_exc f e)
+
+abbrev pub cn_cell : (ℕ → ℕ) → Cell → Cell
+cn_cell f c = record c { fields = cn_all f (Cell.fields c) }
+
+abbrev pub cn_kind : (ℕ → ℕ) → PartKind → PartKind
+cn_kind f (constant_p v) = constant_p (cn_value f v)
+cn_kind f k = k
+
+abbrev pub cn_part : (ℕ → ℕ) → Partition → Partition
+cn_part f q = record q { kind = cn_kind f (Partition.kind q) }
+
+abbrev pub cn_global : (ℕ → ℕ) → Global → Global
+cn_global f g = record g { part = cn_part f (Global.part g); older = map (cn_part f) (Global.older g); cell = cn_opt f (Global.cell g) }
+
+abbrev pub cn_module : (ℕ → ℕ) → UserModule → UserModule
+cn_module f u = record u { globals = map (cn_global f) (UserModule.globals u) }
+
+-- The code's literals.
+abbrev pub cn_operand : (ℕ → ℕ) → Operand → Operand
+cn_operand f (literal v) = literal (cn_value f v)
+cn_operand f x = x
+
+abbrev pub cn_operands : (ℕ → ℕ) → List Operand → List Operand
+cn_operands f xs = map (cn_operand f) xs
+
+abbrev pub cn_rhs : (ℕ → ℕ) → Rhs → Rhs
+cn_rhs f (rhs_call xs) = rhs_call (cn_operands f xs)
+cn_rhs f (rhs_atom x) = rhs_atom (cn_operand f x)
+
+abbrev pub cn_stmt : (ℕ → ℕ) → Stmt → Stmt
+cn_stmt f (call xs) = call (cn_operands f xs)
+cn_stmt f (atom x) = atom (cn_operand f x)
+cn_stmt f (assign t r) = assign t (cn_rhs f r)
+cn_stmt f (gotoifnot x l) = gotoifnot (cn_operand f x) l
+cn_stmt f (ret x) = ret (cn_operand f x)
+cn_stmt f (define_method n ts vs b) = define_method n (cn_operands f ts) (cn_operands f vs) b
+cn_stmt f (declare_type n s) = declare_type n (cn_operand f s)
+cn_stmt f (declare_struct n s m fs ts ps) = declare_struct n (cn_operand f s) m fs (cn_operands f ts) (cn_operands f ps)
+cn_stmt f (new_struct xs) = new_struct (cn_operands f xs)
+cn_stmt f (declare_const n x) = declare_const n (cn_operand f x)
+cn_stmt f (reserve_struct n s m fs) = reserve_struct n (cn_operand f s) m fs
+cn_stmt f (fill_struct x ts) = fill_struct (cn_operand f x) (cn_operands f ts)
+cn_stmt f (declare_global n x) = declare_global n (cn_operand f x)
+cn_stmt f (foreign_call e xs) = foreign_call e (cn_operands f xs)
+cn_stmt f (foreign_global e x) = foreign_global e (cn_operand f x)
+cn_stmt f (leave xs) = leave (cn_operands f xs)
+cn_stmt f (pop_exception x) = pop_exception (cn_operand f x)
+cn_stmt f s = s
+
+abbrev pub cn_xstmt : (ℕ → ℕ) → XStmt → XStmt
+cn_xstmt f (julia s) = julia (cn_stmt f s)
+
+abbrev pub cn_code : (ℕ → ℕ) → Code → Code
+cn_code f c = record c { code = map (cn_xstmt f) (XCode.code c) }
+
+-- The store, but for its heap.
+abbrev pub cn_store : (ℕ → ℕ) → Store → Store
+cn_store f s = record s { globals = map (cn_global f) (Store.globals s); base_globals = map (cn_global f) (Store.base_globals s);
+  modules = map (cn_module f) (Store.modules s); bodies = opt_map (map (cn_code f)) (Store.bodies s) }
+
+abbrev pub cn_process : (ℕ → ℕ) → Process → Process
+cn_process f p = record p { store = cn_store f (Process.store p); trace = map (cn_event f) (Process.trace p) }
+
+-- An exception being handled; its origin is statements' numbers, which no map of handles touches.
+abbrev pub cn_raised : (ℕ → ℕ) → Raised → Raised
+cn_raised f r = record r { exc = cn_exc f (Raised.exc r) }
+
+abbrev pub cn_frame : (ℕ → ℕ) → Frame → Frame
+cn_frame f r = record r { slots = map (cn_opt f) (Frame.slots r); values = map (cn_opt f) (Frame.values r);
+  statics = map (cn_opt f) (Frame.statics r); excs = map (cn_raised f) (Frame.excs r) }
+
+-- A machine, its heap as it was.
+abbrev pub cn_machine : (ℕ → ℕ) → Machine → Machine
+cn_machine f m = record { frame = cn_frame f (Machine.frame m); process = cn_process f (Machine.process m); flight = Machine.flight m }
+
+-- ---- The relation
+
+pub record HeapMap (f : ℕ → ℕ) (h h' : List Cell) : Type 0 where
+  pub mono : StrictMono f
+  pub end : f (length h) ≡ length h'
+  pub tail : TailShift (length h) f
+  pub cells : (c : ℕ) → get_elem? h' (f c) ≡ opt_map (cn_cell f) (get_elem? h c)
+
+-- The cells below `n` stay: those there were before a run that counts from `n`.
+abbrev pub Keeps : ℕ → (ℕ → ℕ) → Type 0
+Keeps n f = (h : ℕ) → h < n → f h ≡ h
+
+abbrev pub ProcMap : (ℕ → ℕ) → Process → Process → Type 0
+ProcMap f p p' = (p' ≡ with_heap (heap_of p') (cn_process f p)) × HeapMap f (heap_of p) (heap_of p')
+
+abbrev pub MachMap : (ℕ → ℕ) → Machine → Machine → Type 0
+MachMap f m m' = (Machine.frame m' ≡ cn_frame f (Machine.frame m)) × ProcMap f (Machine.process m) (Machine.process m')
+  × (Machine.flight m' ≡ Machine.flight m)
+
+-- ---- The identity renames nothing
+
+all-id : {A : Type 0} (h : A → A) → ((x : A) → h x ≡ x) → (xs : List A) → map h xs ≡ xs
+all-id h e [] = refl
+all-id h e (x ∷ xs) = ap (λ y. y ∷ map h xs) (e x) ∙ ap (λ t. x ∷ t) (all-id h e xs)
+
+opt-id : {A : Type 0} (h : A → A) → ((x : A) → h x ≡ x) → (o : Option A) → opt_map h o ≡ o
+opt-id h e (some x) = ap (λ y. some y) (e x)
+opt-id h e none = refl
+
+abbrev I : ℕ → ℕ
+I = λ x. x
+
+pub cn_all-id : (vs : List Value) → cn_all (λ x. x) vs ≡ vs
+cn_all-id = all-id (cn_value I) cn_value-id
+
+pub cn_cell-id : (c : Cell) → cn_cell (λ x. x) c ≡ c
+cn_cell-id c = ap (λ x. record c { fields = x }) (cn_all-id (Cell.fields c))
+
+cn_kind-id : (k : PartKind) → cn_kind I k ≡ k
+cn_kind-id (constant_p v) = ap (λ x. constant_p x) (cn_value-id v)
+cn_kind-id k = refl
+
+cn_part-id : (q : Partition) → cn_part I q ≡ q
+cn_part-id q = ap (λ x. record q { kind = x }) (cn_kind-id (Partition.kind q))
+
+cn_global-id : (g : Global) → cn_global I g ≡ g
+cn_global-id g = ap (λ x. record g { part = x; older = map (cn_part I) (Global.older g); cell = cn_opt I (Global.cell g) }) (cn_part-id (Global.part g))
+  ∙ ap (λ x. record g { older = x; cell = cn_opt I (Global.cell g) }) (all-id (cn_part I) cn_part-id (Global.older g))
+  ∙ ap (λ x. record g { cell = x }) (opt-id (cn_value I) cn_value-id (Global.cell g))
+
+cn_globals-id : (gs : List Global) → map (cn_global I) gs ≡ gs
+cn_globals-id = all-id (cn_global I) cn_global-id
+
+cn_module-id : (u : UserModule) → cn_module I u ≡ u
+cn_module-id u = ap (λ x. record u { globals = x }) (cn_globals-id (UserModule.globals u))
+
+cn_operand-id : (x : Operand) → cn_operand I x ≡ x
+cn_operand-id (literal v) = ap (λ x. literal x) (cn_value-id v)
+cn_operand-id x = refl
+
+cn_operands-id : (xs : List Operand) → cn_operands I xs ≡ xs
+cn_operands-id = all-id (cn_operand I) cn_operand-id
+
+cn_rhs-id : (r : Rhs) → cn_rhs I r ≡ r
+cn_rhs-id (rhs_call xs) = ap (λ x. rhs_call x) (cn_operands-id xs)
+cn_rhs-id (rhs_atom x) = ap (λ x. rhs_atom x) (cn_operand-id x)
+
+cn_stmt-id : (s : Stmt) → cn_stmt I s ≡ s
+cn_stmt-id (call xs) = ap (λ x. call x) (cn_operands-id xs)
+cn_stmt-id (atom x) = ap (λ x. atom x) (cn_operand-id x)
+cn_stmt-id (assign t r) = ap (assign t) (cn_rhs-id r)
+cn_stmt-id (gotoifnot x l) = ap (λ y. gotoifnot y l) (cn_operand-id x)
+cn_stmt-id (ret x) = ap (λ x. ret x) (cn_operand-id x)
+cn_stmt-id (define_method n ts vs b) = ap (λ x. define_method n x (cn_operands I vs) b) (cn_operands-id ts) ∙ ap (λ x. define_method n ts x b) (cn_operands-id vs)
+cn_stmt-id (declare_type n s) = ap (declare_type n) (cn_operand-id s)
+cn_stmt-id (declare_struct n s m fs ts ps) = ap (λ x. declare_struct n x m fs (cn_operands I ts) (cn_operands I ps)) (cn_operand-id s)
+  ∙ ap (λ x. declare_struct n s m fs x (cn_operands I ps)) (cn_operands-id ts) ∙ ap (declare_struct n s m fs ts) (cn_operands-id ps)
+cn_stmt-id (new_struct xs) = ap (λ x. new_struct x) (cn_operands-id xs)
+cn_stmt-id (declare_const n x) = ap (declare_const n) (cn_operand-id x)
+cn_stmt-id (reserve_struct n s m fs) = ap (λ x. reserve_struct n x m fs) (cn_operand-id s)
+cn_stmt-id (fill_struct x ts) = ap (λ y. fill_struct y (cn_operands I ts)) (cn_operand-id x) ∙ ap (fill_struct x) (cn_operands-id ts)
+cn_stmt-id (declare_global n x) = ap (declare_global n) (cn_operand-id x)
+cn_stmt-id (foreign_call e xs) = ap (foreign_call e) (cn_operands-id xs)
+cn_stmt-id (foreign_global e x) = ap (foreign_global e) (cn_operand-id x)
+cn_stmt-id (leave xs) = ap (λ x. leave x) (cn_operands-id xs)
+cn_stmt-id (pop_exception x) = ap (λ x. pop_exception x) (cn_operand-id x)
+cn_stmt-id s = refl
+
+cn_xstmt-id : (s : XStmt) → cn_xstmt I s ≡ s
+cn_xstmt-id (julia s) = ap (λ x. julia x) (cn_stmt-id s)
+
+pub cn_code-id : (c : Code) → cn_code (λ x. x) c ≡ c
+cn_code-id c = ap (λ x. record c { code = x }) (all-id (cn_xstmt I) cn_xstmt-id (XCode.code c))
+
+pub cn_store-id : (s : Store) → cn_store (λ x. x) s ≡ s
+cn_store-id s =
+  ap (λ x. record s { globals = x; base_globals = map (cn_global I) (Store.base_globals s); modules = map (cn_module I) (Store.modules s); bodies = opt_map (map (cn_code I)) (Store.bodies s) }) (cn_globals-id (Store.globals s))
+  ∙ ap (λ x. record s { base_globals = x; modules = map (cn_module I) (Store.modules s); bodies = opt_map (map (cn_code I)) (Store.bodies s) }) (cn_globals-id (Store.base_globals s))
+  ∙ ap (λ x. record s { modules = x; bodies = opt_map (map (cn_code I)) (Store.bodies s) }) (all-id (cn_module I) cn_module-id (Store.modules s))
+  ∙ ap (λ x. record s { bodies = x }) (opt-id (map (cn_code I)) (all-id (cn_code I) cn_code-id) (Store.bodies s))
+
+pub cn_process-id : (p : Process) → cn_process (λ x. x) p ≡ p
+cn_process-id p = ap (λ x. record p { store = x; trace = map (cn_event I) (Process.trace p) }) (cn_store-id (Process.store p))
+  ∙ ap (λ x. record p { trace = x }) (all-id (cn_event I) cn_event-id (Process.trace p))
+
+cn_raised-id : (r : Raised) → cn_raised (λ x. x) r ≡ r
+cn_raised-id r = ap (λ x. record r { exc = x }) (cn_exc-id (Raised.exc r))
+
+pub cn_frame-id : (r : Frame) → cn_frame (λ x. x) r ≡ r
+cn_frame-id r =
+  let o = all-id (cn_opt I) (opt-id (cn_value I) cn_value-id) in
+  ap (λ x. record r { slots = x; values = map (cn_opt I) (Frame.values r); statics = map (cn_opt I) (Frame.statics r); excs = map (cn_raised I) (Frame.excs r) }) (o (Frame.slots r))
+  ∙ ap (λ x. record r { values = x; statics = map (cn_opt I) (Frame.statics r); excs = map (cn_raised I) (Frame.excs r) }) (o (Frame.values r))
+  ∙ ap (λ x. record r { statics = x; excs = map (cn_raised I) (Frame.excs r) }) (o (Frame.statics r))
+  ∙ ap (λ x. record r { excs = x }) (all-id (cn_raised I) cn_raised-id (Frame.excs r))
+
+-- ---- One map after another renames as their composite
+
+all-then : {A : Type 0} (h k l : A → A) → ((x : A) → k (h x) ≡ l x) → (xs : List A) → map k (map h xs) ≡ map l xs
+all-then h k l e [] = refl
+all-then h k l e (x ∷ xs) = ap (λ y. y ∷ map k (map h xs)) (e x) ∙ ap (λ t. l x ∷ t) (all-then h k l e xs)
+
+opt-then : {A : Type 0} (h k l : A → A) → ((x : A) → k (h x) ≡ l x) → (o : Option A) → opt_map k (opt_map h o) ≡ opt_map l o
+opt-then h k l e (some x) = ap (λ y. some y) (e x)
+opt-then h k l e none = refl
+
+mod _ (f g : ℕ → ℕ) where
+  abbrev fg : ℕ → ℕ
+  fg = λ x. g (f x)
+
+  pub cn_all-then : (vs : List Value) → cn_all g (cn_all f vs) ≡ cn_all (λ x. g (f x)) vs
+  cn_all-then = all-then (cn_value f) (cn_value g) (cn_value fg) (cn_value-then f g)
+
+  opts : (o : Option Value) → cn_opt g (cn_opt f o) ≡ cn_opt fg o
+  opts = opt-then (cn_value f) (cn_value g) (cn_value fg) (cn_value-then f g)
+
+  pub cn_cell-then : (c : Cell) → cn_cell g (cn_cell f c) ≡ cn_cell (λ x. g (f x)) c
+  cn_cell-then c = ap (λ x. record c { fields = x }) (cn_all-then (Cell.fields c))
+
+  kinds : (k : PartKind) → cn_kind g (cn_kind f k) ≡ cn_kind fg k
+  kinds (constant_p v) = ap (λ x. constant_p x) (cn_value-then f g v)
+  kinds k = refl
+
+  parts : (q : Partition) → cn_part g (cn_part f q) ≡ cn_part fg q
+  parts q = ap (λ x. record q { kind = x }) (kinds (Partition.kind q))
+
+  global1 : (x : Global) → cn_global g (cn_global f x) ≡ cn_global fg x
+  global1 x = ap (λ y. record x { part = y; older = map (cn_part g) (map (cn_part f) (Global.older x)); cell = cn_opt g (cn_opt f (Global.cell x)) }) (parts (Global.part x))
+    ∙ ap (λ y. record x { part = cn_part fg (Global.part x); older = y; cell = cn_opt g (cn_opt f (Global.cell x)) }) (all-then (cn_part f) (cn_part g) (cn_part fg) parts (Global.older x))
+    ∙ ap (λ y. record x { part = cn_part fg (Global.part x); older = map (cn_part fg) (Global.older x); cell = y }) (opts (Global.cell x))
+
+  globals : (gs : List Global) → map (cn_global g) (map (cn_global f) gs) ≡ map (cn_global fg) gs
+  globals = all-then (cn_global f) (cn_global g) (cn_global fg) global1
+
+  module1 : (u : UserModule) → cn_module g (cn_module f u) ≡ cn_module fg u
+  module1 u = ap (λ x. record u { globals = x }) (globals (UserModule.globals u))
+
+  operand1 : (x : Operand) → cn_operand g (cn_operand f x) ≡ cn_operand fg x
+  operand1 (literal v) = ap (λ x. literal x) (cn_value-then f g v)
+  operand1 x = refl
+
+  operands : (xs : List Operand) → cn_operands g (cn_operands f xs) ≡ cn_operands fg xs
+  operands = all-then (cn_operand f) (cn_operand g) (cn_operand fg) operand1
+
+  rhs1 : (r : Rhs) → cn_rhs g (cn_rhs f r) ≡ cn_rhs fg r
+  rhs1 (rhs_call xs) = ap (λ x. rhs_call x) (operands xs)
+  rhs1 (rhs_atom x) = ap (λ x. rhs_atom x) (operand1 x)
+
+  stmt1 : (s : Stmt) → cn_stmt g (cn_stmt f s) ≡ cn_stmt fg s
+  stmt1 (call xs) = ap (λ x. call x) (operands xs)
+  stmt1 (atom x) = ap (λ x. atom x) (operand1 x)
+  stmt1 (assign t r) = ap (assign t) (rhs1 r)
+  stmt1 (gotoifnot x l) = ap (λ y. gotoifnot y l) (operand1 x)
+  stmt1 (ret x) = ap (λ x. ret x) (operand1 x)
+  stmt1 (define_method n ts vs b) = ap (λ x. define_method n x (cn_operands g (cn_operands f vs)) b) (operands ts) ∙ ap (λ x. define_method n (cn_operands fg ts) x b) (operands vs)
+  stmt1 (declare_type n s) = ap (declare_type n) (operand1 s)
+  stmt1 (declare_struct n s m fs ts ps) = ap (λ x. declare_struct n x m fs (cn_operands g (cn_operands f ts)) (cn_operands g (cn_operands f ps))) (operand1 s)
+    ∙ ap (λ x. declare_struct n (cn_operand fg s) m fs x (cn_operands g (cn_operands f ps))) (operands ts)
+    ∙ ap (declare_struct n (cn_operand fg s) m fs (cn_operands fg ts)) (operands ps)
+  stmt1 (new_struct xs) = ap (λ x. new_struct x) (operands xs)
+  stmt1 (declare_const n x) = ap (declare_const n) (operand1 x)
+  stmt1 (reserve_struct n s m fs) = ap (λ x. reserve_struct n x m fs) (operand1 s)
+  stmt1 (fill_struct x ts) = ap (λ y. fill_struct y (cn_operands g (cn_operands f ts))) (operand1 x) ∙ ap (fill_struct (cn_operand fg x)) (operands ts)
+  stmt1 (declare_global n x) = ap (declare_global n) (operand1 x)
+  stmt1 (foreign_call e xs) = ap (foreign_call e) (operands xs)
+  stmt1 (foreign_global e x) = ap (foreign_global e) (operand1 x)
+  stmt1 (leave xs) = ap (λ x. leave x) (operands xs)
+  stmt1 (pop_exception x) = ap (λ x. pop_exception x) (operand1 x)
+  stmt1 s = refl
+
+  xstmt1 : (s : XStmt) → cn_xstmt g (cn_xstmt f s) ≡ cn_xstmt fg s
+  xstmt1 (julia s) = ap (λ x. julia x) (stmt1 s)
+
+  pub cn_code-then : (c : Code) → cn_code g (cn_code f c) ≡ cn_code (λ x. g (f x)) c
+  cn_code-then c = ap (λ x. record c { code = x }) (all-then (cn_xstmt f) (cn_xstmt g) (cn_xstmt fg) xstmt1 (XCode.code c))
+
+  codes : (cs : List Code) → map (cn_code g) (map (cn_code f) cs) ≡ map (cn_code fg) cs
+  codes = all-then (cn_code f) (cn_code g) (cn_code fg) cn_code-then
+
+  pub cn_store-then : (s : Store) → cn_store g (cn_store f s) ≡ cn_store (λ x. g (f x)) s
+  cn_store-then s =
+    let M = map (cn_module g) (map (cn_module f) (Store.modules s)) in
+    let C = opt_map (map (cn_code g)) (opt_map (map (cn_code f)) (Store.bodies s)) in
+    ap (λ x. record s { globals = x; base_globals = map (cn_global g) (map (cn_global f) (Store.base_globals s)); modules = M; bodies = C }) (globals (Store.globals s))
+    ∙ ap (λ x. record s { globals = map (cn_global fg) (Store.globals s); base_globals = x; modules = M; bodies = C }) (globals (Store.base_globals s))
+    ∙ ap (λ x. record s { globals = map (cn_global fg) (Store.globals s); base_globals = map (cn_global fg) (Store.base_globals s); modules = x; bodies = C })
+        (all-then (cn_module f) (cn_module g) (cn_module fg) module1 (Store.modules s))
+    ∙ ap (λ x. record s { globals = map (cn_global fg) (Store.globals s); base_globals = map (cn_global fg) (Store.base_globals s); modules = map (cn_module fg) (Store.modules s); bodies = x })
+        (opt-then (map (cn_code f)) (map (cn_code g)) (map (cn_code fg)) codes (Store.bodies s))
+
+  pub cn_process-then : (p : Process) → cn_process g (cn_process f p) ≡ cn_process (λ x. g (f x)) p
+  cn_process-then p = ap (λ x. record p { store = x; trace = map (cn_event g) (map (cn_event f) (Process.trace p)) }) (cn_store-then (Process.store p))
+    ∙ ap (λ x. record p { store = cn_store fg (Process.store p); trace = x }) (all-then (cn_event f) (cn_event g) (cn_event fg) (cn_event-then f g) (Process.trace p))
+
+  pub cn_frame-then : (r : Frame) → cn_frame g (cn_frame f r) ≡ cn_frame (λ x. g (f x)) r
+  cn_frame-then r =
+    let o = all-then (cn_opt f) (cn_opt g) (cn_opt fg) opts in
+    let V = map (cn_opt g) (map (cn_opt f) (Frame.values r)) in
+    let S = map (cn_opt g) (map (cn_opt f) (Frame.statics r)) in
+    let E = map (cn_raised g) (map (cn_raised f) (Frame.excs r)) in
+    ap (λ x. record r { slots = x; values = V; statics = S; excs = E }) (o (Frame.slots r))
+    ∙ ap (λ x. record r { slots = map (cn_opt fg) (Frame.slots r); values = x; statics = S; excs = E }) (o (Frame.values r))
+    ∙ ap (λ x. record r { slots = map (cn_opt fg) (Frame.slots r); values = map (cn_opt fg) (Frame.values r); statics = x; excs = E }) (o (Frame.statics r))
+    ∙ ap (λ x. record r { slots = map (cn_opt fg) (Frame.slots r); values = map (cn_opt fg) (Frame.values r); statics = map (cn_opt fg) (Frame.statics r); excs = x })
+        (all-then (cn_raised f) (cn_raised g) (cn_raised fg) (λ r. ap (λ x. record r { exc = x }) (cn_exc-then f g (Raised.exc r))) (Frame.excs r))
+
+-- ---- The relation is reflexive, and composes
+
+pub heap-map-id : (h : List Cell) → HeapMap (λ x. x) h h
+heap-map-id h = record { mono = id-mono; end = refl; tail = λ x le. refl; cells = λ c. sym (opt-id (cn_cell I) cn_cell-id (get_elem? h c)) }
+
+pub heap-map-then : (f g : ℕ → ℕ) (h h' h'' : List Cell) → HeapMap f h h' → HeapMap g h' h'' → HeapMap (λ x. g (f x)) h h''
+heap-map-then f g h h' h'' a b = record {
+  mono = comp-mono f g (HeapMap.mono a) (HeapMap.mono b);
+  end = ap g (HeapMap.end a) ∙ HeapMap.end b;
+  tail = λ x le. ap g (HeapMap.tail a x le)
+    ∙ HeapMap.tail b (f x) (subst (λ n. n ≤ f x) (HeapMap.end a) (mono-le f (HeapMap.mono a) (length h) x le));
+  cells = λ c. HeapMap.cells b (f c) ∙ ap (opt_map (cn_cell g)) (HeapMap.cells a c)
+    ∙ opt-then (cn_cell f) (cn_cell g) (cn_cell (λ x. g (f x))) (cn_cell-then f g) (get_elem? h c)
+}
+
+pub proc-map-id : (p : Process) → ProcMap (λ x. x) p p
+proc-map-id p = (ap (with_heap (heap_of p)) (sym (cn_process-id p)), heap-map-id (heap_of p))
+
+pub proc-map-then : (f g : ℕ → ℕ) (p q r : Process) → ProcMap f p q → ProcMap g q r → ProcMap (λ x. g (f x)) p r
+proc-map-then f g p q r a b =
+  (b.0 ∙ ap (λ x. with_heap (heap_of r) (cn_process g x)) a.0 ∙ ap (with_heap (heap_of r)) (cn_process-then f g p),
+   heap-map-then f g (heap_of p) (heap_of q) (heap_of r) a.1 b.1)
+
+pub mach-map-id : (m : Machine) → MachMap (λ x. x) m m
+mach-map-id m = (sym (cn_frame-id (Machine.frame m)), proc-map-id (Machine.process m), refl)
+
+pub mach-map-then : (f g : ℕ → ℕ) (m n o : Machine) → MachMap f m n → MachMap g n o → MachMap (λ x. g (f x)) m o
+mach-map-then f g m n o a b = (b.0 ∙ ap (cn_frame g) a.0 ∙ cn_frame-then f g (Machine.frame m),
+  proc-map-then f g (Machine.process m) (Machine.process n) (Machine.process o) a.1 b.1, b.2 ∙ a.2)
