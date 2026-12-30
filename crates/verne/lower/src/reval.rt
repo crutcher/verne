@@ -1,14 +1,16 @@
 //! `reval` (#336, #434): resolved code run as a tree, in code, proved equal to `specs/Reval.antt`. It
 //! is the spec's executable twin: lower's tests check that it agrees with `eval_ir` of the lowered code
 //! on generated programs, before the refinement proofs rely on the spec.
-//! Its prints are told to the process's trace, the collecting binding, whose every reply is `Wrote`
-//! (#3694, option D): the tree evaluators model no failed write. Failed writes (`IOError` where the write is
-//! made) are the machine's, proved over the replies it was given (`bd.Relayed`).
+//! It runs under a binding of its own (`Listed`, #3844), which its state holds: a builtin's prints are told to it
+//! as the builtin ends, a failed write throwing its `IOError` there (#3710), and `Base.get_world_counter()` asks it.
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use crate::{copy_ptype, PType};
 use core::marker::Model;
-use eval::process::{self, BindingKind, Process};
+use eval::binding::Binding;
+use eval::foreign::Foreign;
+use eval::listed::{tell_each, thrown_or, Listed};
+use eval::process::{self, BindingKind, Event, Process};
 use eval::store::{defs_of, globals_of};
 use eval::store;
 use lexer::token::Kind as TokenKind;
@@ -21,6 +23,8 @@ use crate::scopes::Res;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
 ghost { use Rattle.lower.specs.Reval as rv };
+ghost { use Rattle.eval.specs.Listed as ls };
+ghost { use Rattle.eval.specs.EvalIr as ei };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
 ghost { from Rattle.base.specs use int, unsupported };
 ghost { from text.TextBytes use bytes };
@@ -59,18 +63,21 @@ impl Model for Stop {
     ghost Starved = { rv.s_starved };
 }
 
-/// The locals, the process, and the store's version it runs at (`rv.RState`).
+/// The locals, the process, the store's version it runs at, and the binding it runs under (`rv.RState`). As in a
+/// run of the machine through its host's binding, the events told are the binding's, and the process's own trace
+/// holds those since: the spec's process has both, in order.
 #[derive(Drop)]
 pub struct RState {
     pub locals: Vec<Option<Value>>,
     pub process: Process,
     /// The version handle (#2878): what a call reads, as the machine's frame's `at`.
     pub at: u64,
+    pub binding: Listed,
 }
 
 impl Model for RState {
     ghost Value = { rv.RState };
-    ghost RState = { λ locals process at. record { locals = locals; process = process; at = at; replies = []; asks = [] } };
+    ghost RState = { λ locals process at binding. record { locals = locals; process = ei.after (ls.Listed.events binding) process; at = at; replies = ls.Listed.replies binding; asks = ls.Listed.asks binding } };
 }
 
 /// The bindings' names, whether a loop encloses, and the index's target (`rv.RCtx`).
@@ -226,11 +233,20 @@ fn invoke_r(n: &[u8], vs: Vec<Value>, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.invoke_r n.now vs s.old).0 }
     ensures state { s.new ≡ (rv.invoke_r n.now vs s.old).1 }
 {
-    // `Base.get_world_counter()` is an ask (`rv.world_r`, #3844), past every reply the refusing binding's echo.
+    // `Base.get_world_counter()` is an ask (`rv.world_r`, #3844).
     if eval::reflect::world_ask(n, &vs) {
-        return flow_of(eval::foreign::echoed(eval::store::newest(&s.process)));
+        return flow_of(eval::foreign::world_outcome(s.binding.world(eval::store::newest(&s.process))));
     }
-    flow_of(eval::reflect::run_builtin(s.at, n, &vs, &mut s.process))
+    // The events before are the binding's already or are heard now; then it answers the builtin's own, as the
+    // machine's driver tells it a step's (`spec.told_m`).
+    let mut before: Vec<Event> = Vec::new();
+    core::mem::swap(&mut before, &mut s.process.trace);
+    s.binding.hear(before);
+    let o = eval::reflect::run_builtin(s.at, n, &vs, &mut s.process);
+    let mut own: Vec<Event> = Vec::new();
+    core::mem::swap(&mut own, &mut s.process.trace);
+    let y = tell_each(&mut s.binding, own);
+    flow_of(thrown_or(y, o))
 }
 
 /// A value before the others (`rv.cons_vals`).

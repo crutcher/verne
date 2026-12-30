@@ -17,13 +17,17 @@ use lexer::token::Kind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::binding::{Binding as Told, Wrote};
+use crate::binding::Binding as Told;
 use crate::builtins;
+use crate::foreign::Foreign;
+use crate::listed::{thrown_or, throws, Listed};
 use crate::ops;
 use crate::process::{self, BindingKind, Cell, Defs, Event, Global, PartKind, Partition, Stream};
 use dispatch::Range;
 
 ghost { use Rattle.eval.specs.Eval as e };
+
+ghost { use Rattle.eval.specs.Listed as ls };
 
 ghost { use Rattle.facts.specs.Lemmas.State as st };
 
@@ -42,11 +46,12 @@ impl Model for Binding {
     ghost Binding = { λ name value opened. record { name = name; value = value; opened = opened } };
 }
 
-/// The globals, in the order they were first set, and the events so far: writes to stdout (#367).
+/// The globals, in the order they were first set, and the binding it runs under (#3844): `Listed`, which holds
+/// the events so far (#367), the replies its writes get and those left for what it asks.
 #[derive(Drop)]
 pub struct State {
     pub globals: Vec<Binding>,
-    pub trace: Vec<Event>,
+    pub binding: Listed,
     /// The definitions, as a process has them (#740).
     pub defs: Defs,
     /// And the heap (#740).
@@ -61,25 +66,19 @@ pub struct State {
 
 impl Model for State {
     ghost Value = { e.State };
-    ghost State = { λ globals trace defs heap at version seals. record { globals = globals; trace = trace; defs = defs; heap = heap; at = at; version = version; seals = seals; replies = []; asks = [] } };
+    ghost State = { λ globals binding defs heap at version seals. record { globals = globals; trace = ls.Listed.events binding; defs = defs; heap = heap; at = at; version = version; seals = seals; replies = ls.Listed.replies binding; asks = ls.Listed.asks binding } };
 }
 
-/// What a builtin printed, as a write to stdout, told to the trace, the collecting binding (#3694, option D);
-/// nothing printed is no event (`e.emit`). The tree evaluators model no failed write (the machine does), so
-/// they run under a binding whose every reply is `Wrote` (`bd.AllWrote`: the collecting binding's regime is
-/// `bd.all_wrote`), and `emit` says `true`. A reply that isn't `Wrote` would say `false`, and the call ends
-/// refused, uncaught; under this binding that never happens (`written`).
-fn emit(st: &mut State, bytes: Vec<u8>) -> bool
-    ensures { st.new ≡ e.emit st.old bytes }
-    ensures written { result ≡ true }
+/// What a builtin printed, as a write to stdout, told to the binding (`e.told`): what its reply throws, a failed
+/// write's `IOError` (#3710). Nothing printed is no event.
+fn emit(st: &mut State, bytes: Vec<u8>) -> Option<Exception>
+    ensures { result ≡ (e.told bytes st.old).0 }
+    ensures state { st.new ≡ (e.told bytes st.old).1 }
 {
-    if bytes.len() > 0 {
-        let w = st.trace.tell(Event::Write(Stream::Stdout, bytes));
-        if let Wrote::Failed(_, _) = w {
-            return false;
-        }
+    if bytes.len() == 0 {
+        return None;
     }
-    true
+    throws(st.binding.tell(Event::Write(Stream::Stdout, bytes)))
 }
 
 /// A call's argument values, or the first exception (`e.Got`).
@@ -597,10 +596,9 @@ fn named_call(n: &[u8], vs: Vec<Value>, st: &mut State) -> Outcome
     ensures { result ≡ (e.named_call n.now vs st.old).0 }
     ensures state { st.new ≡ (e.named_call n.now vs st.old).1 }
 {
-    // `Base.get_world_counter()` is an ask (`e.world_t`, #3844), of the evaluator's newest version (#2876); this
-    // evaluator runs past every reply, where the refusing binding echoes it.
+    // `Base.get_world_counter()` is an ask (`e.world_t`, #3844), of the evaluator's newest version (#2876).
     if crate::reflect::world_ask(n, &vs) {
-        return crate::foreign::echoed(st.version);
+        return crate::foreign::world_outcome(st.binding.world(st.version));
     }
     if builtins::proc_op(builtins::op_of(n)) {
         // The world counter with arguments: no method matches.
@@ -631,20 +629,14 @@ fn named_call(n: &[u8], vs: Vec<Value>, st: &mut State) -> Outcome
             Some(ws) => {
                 let mut out: Vec<u8> = Vec::new();
                 let r = crate::named_tuples::call(&st.defs.store, &st.defs.decls, n, &ws, &mut out);
-                if !emit(st, out) {
-                    return Outcome::Thrown(Exception::Refused(2519));
-                }
-                r
+                thrown_or(emit(st, out), r)
             }
             None => Outcome::Thrown(Exception::Unsupported),
         };
     }
     let mut out: Vec<u8> = Vec::new();
     let r = crate::named_tuples::call(&st.defs.store, &st.defs.decls, n, &vs, &mut out);
-    if !emit(st, out) {
-        return Outcome::Thrown(Exception::Refused(2520));
-    }
-    r
+    thrown_or(emit(st, out), r)
 }
 
 /// Main's bindings as a process holds them (`e.state_globals`, #2352): its module constants, then each
@@ -1252,10 +1244,20 @@ pub fn run(fuel: u64, x: &Expr, out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ (e.run fuel x.now).0 }
     ensures printed { out.new ≡ out.old ++ (e.run fuel x.now).1 }
 {
+    run_on(fuel, x, Listed::new(Vec::new(), Vec::new()), out)
+}
+
+/// The same under the binding `b`, before it heard anything (`e.run_on`, #3710, #3844): its replies answer the
+/// program's writes and asks. `out` gets the whole of each write, a failed one's too, as the trace has it.
+pub fn run_on(fuel: u64, x: &Expr, b: Listed, out: &mut Vec<u8>) -> Outcome
+    requires { ls.Listed.events b ≡ [] }
+    ensures { result ≡ (e.run_on (ls.Listed.replies b) (ls.Listed.asks b) fuel x.now).0 }
+    ensures printed { out.new ≡ out.old ++ (e.run_on (ls.Listed.replies b) (ls.Listed.asks b) fuel x.now).1 }
+{
     let defs = crate::process::start_defs();
     let seals = crate::process::start_seals(defs.decls.len());
-    let mut st = State { globals: Vec::new(), trace: Vec::new(), defs, heap: Vec::new(), at: crate::process::START_VERSION, version: crate::process::START_VERSION, seals };
+    let mut st = State { globals: Vec::new(), binding: b, defs, heap: Vec::new(), at: crate::process::START_VERSION, version: crate::process::START_VERSION, seals };
     let o = eval(fuel, x, &mut st);
-    process::stdout_of(&st.trace, out);
+    process::stdout_of(&st.binding.events, out);
     o
 }
