@@ -5,18 +5,19 @@ from std.List use List
 from std.Logic use ◌⊎◌, inl, inr
 from std.Option use some, none, Option
 from std.Path use refl, sym, subst, ◌≡◌, ◌∙◌
-from Rattle.base.specs use unsupported, thrown, ok
-from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.base.specs use Exception, unsupported, thrown, ok, stack_overflow, exhausted
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
 from Rattle.eval.specs.Monad use Step
 from Rattle.xir.specs use XStmt
 from Rattle.eval.specs.Code use Code
-from Rattle.eval.specs.EvalIr use Answers, Machine, Result, finished, run_from_with, runner, stmt_at, caught, step_with,
-    run_control, told_m, s_step, SControl, plain, s_call, s_ask, Control, next, jump, returned, body_at, with_frame
-from Rattle.eval.specs.Terminates use at_limit, limit_mark, run_body, Terminates, more
+from Rattle.eval.specs.EvalIr use Answers, Machine, Result, finished, out_of_fuel, run_from_with, runner, stmt_at, caught, step_with,
+    run_control, told_m, s_step, SControl, plain, s_call, s_ask, Control, next, jump, returned, body_at, with_frame, returned_from, on_m, deliver, Dest
+from Rattle.eval.specs.Terminates use at_limit, limit_mark, run_body, Terminates, Answer, more, same-or-limit, ended-answer
 from Rattle.eval.specs.Lemmas.Lift use After, lift
 
 mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
-  abbrev Runner : Type 0
+  -- What runs the bodies that a step calls.
+  abbrev pub Runner : Type 0
   Runner = Code → Machine × S → Result × (Machine × S)
 
   -- ---- The one body that a step runs
@@ -53,6 +54,38 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
     elim x.0 as (λ z. x.0 ≡ z → caught (step_with fa r bs b i st t) ≡ caught (step_with fa q bs b i st t)) [
       | stop y ↦ λ e. rw e refl
       | done c ↦ λ e. let k = control-one r q c x.1 (λ y w. h y (rw e w)) in rw (e, k) refl
+    ] refl
+
+  -- ---- A call that ends at a limit
+
+  -- A step that a limit ended.
+  abbrev pub Cut_off : Step Control × (Machine × S) → Type 0
+  Cut_off x = (y : Exception) × (x.0 ≡ stop y) × (limit_mark y ≡ true)
+
+  through : (q : Result × (Machine × S)) (t : Machine × S) (dst : Dest) → at_limit q.0 ≡ true
+      → Cut_off (caught (bind_step (returned_from q t) (λ v. on_m (deliver dst v))))
+  through (out_of_fuel, u) t dst h = (exhausted, refl, refl)
+  through (finished (ok v), u) t dst h = grind (h)
+  through (finished (thrown exhausted), u) t dst h = (exhausted, refl, refl)
+  through (finished (thrown stack_overflow), u) t dst h = (stack_overflow, refl, refl)
+  through (finished (thrown y), u) t dst h = grind (h)
+
+  -- No `catch` takes a limit: a step whose call ended at one ends there too.
+  pub cut-off : (r : Runner) (b : Code) (i : ℕ) (st : XStmt) (t : Machine × S) (c : Code × (Machine × S)) → callee b i st t ≡ some c
+      → at_limit (r c.0 c.1).0 ≡ true → Cut_off (caught (step_with fa r bs b i st t))
+  cut-off r b i st t c h l =
+    let x = told_m fa (s_step bs b i st) t in
+    elim x.0 as (λ z. x.0 ≡ z → Cut_off (caught (step_with fa r bs b i st t))) [
+      | stop y ↦ λ e. grind only (e, h)
+      | done (plain k) ↦ λ e. grind only (e, h)
+      | done (s_ask q dst) ↦ λ e. grind only (e, h)
+      | done (s_call n fr dst) ↦ λ e. elim (body_at bs n) as (λ o. body_at bs n ≡ o → Cut_off (caught (step_with fa r bs b i st t))) [
+          | none ↦ λ d. grind only (e, d, h)
+          | some b1 ↦ λ d.
+              let j : c ≡ (b1, (with_frame fr x.1.0, x.1.1)) = grind only (e, d, h) in
+              let a = through (r b1 (with_frame fr x.1.0, x.1.1)) x.1 dst (subst (λ z. at_limit (r z.0 z.1).0 ≡ true) j l) in
+              rw (e, d) a
+        ] refl
     ] refl
 
   -- ---- The refutation: a run that never ends
@@ -183,3 +216,45 @@ mod _ {S : Type 0} (fa : Answers S) (bs : Option (List Code)) where
 
     pub lift-terminates : (b : Code) → Terminates fa bs (P b) b
     lift-terminates b s p = let y = ends b s p in (y.0, y.1, y.2.0)
+
+  -- ---- What a pass may take: a statement whose call terminates
+
+  -- Statement `i` with the answer `x` in place of its call's run.
+  abbrev pub answered_by : Result × (Machine × S) → Code → ℕ → XStmt → Machine × S → Step Control × (Machine × S)
+  answered_by x b i st t = caught (step_with fa (λ c s. x) bs b i st t)
+
+  -- And with its call run, at the depth `d` and the fuel `f`.
+  abbrev pub run_at : ℕ → ℕ → Code → ℕ → XStmt → Machine × S → Step Control × (Machine × S)
+  run_at d f b i st t = caught (step_with fa (runner fa bs d f) bs b i st t)
+
+  -- **A call computed ahead** (constant folding, #3919). If the call's body once ran to an end, at any limits, then
+  -- at any other limits the statement does what that run's answer does, or a limit ends the program there.
+  pub computed-ahead : (b : Code) (i : ℕ) (st : XStmt) (t : Machine × S) (c : Code × (Machine × S)) → callee b i st t ≡ some c
+      → (d f : ℕ) → at_limit (run_body fa bs d f c.0 c.1).0 ≡ false
+      → (e g : ℕ) → (run_at e g b i st t ≡ answered_by (run_body fa bs d f c.0 c.1) b i st t) ⊎ Cut_off (run_at e g b i st t)
+  unfolding runner
+  computed-ahead b i st t c h d f l zero g = inr (cut-off (runner fa bs zero g) b i st t c h refl)
+  computed-ahead b i st t c h d f l (suc e) g = elim (same-or-limit fa bs d e f g c.0 c.1 l) [
+    | inl q ↦ inl (step-one (runner fa bs (suc e) g) (λ z s. run_body fa bs d f c.0 c.1) b i st t
+        (λ y k. let j : c ≡ y = grind only (h, k) in subst (λ z. runner fa bs (suc e) g z.0 z.1 ≡ run_body fa bs d f c.0 c.1) j q))
+    | inr q ↦ inr (cut-off (runner fa bs (suc e) g) b i st t c h q)
+  ]
+
+  -- **A call that can't hold the program up** (removing an unused statement, #3917). If the call's body terminates, it
+  -- has one answer `x`: from some limits on, the statement does what `x` does; below them it does the same, or a limit
+  -- ends the program there. So with the facts of `x` (E1's `lift`: no throw, nothing changed), the program goes on
+  -- after the statement, at all limits large enough. Without `Terminates` it might at none.
+  pub not-held-up : (P : Machine × S → Type 0) (b : Code) (i : ℕ) (st : XStmt) (t : Machine × S) (c : Code × (Machine × S))
+      → callee b i st t ≡ some c → Terminates fa bs P c.0 → P c.1
+      → (x : Result × (Machine × S)) × Answer fa bs c.0 c.1 x
+        × ((d : ℕ) × (f : ℕ) × ((e g : ℕ) → d ≤ e → f ≤ g → run_at e g b i st t ≡ answered_by x b i st t))
+        × ((e g : ℕ) → (run_at e g b i st t ≡ answered_by x b i st t) ⊎ Cut_off (run_at e g b i st t))
+  unfolding runner
+  not-held-up P b i st t c h ends p =
+    let l = ends c.1 p in
+    let x = run_body fa bs l.0 l.1 c.0 c.1 in
+    let from-here : (e g : ℕ) → suc l.0 ≤ e → l.1 ≤ g → run_at e g b i st t ≡ answered_by x b i st t = λ e g de fg.
+      step-one (runner fa bs e g) (λ z s. x) b i st t
+        (λ y k. let j : c ≡ y = grind only (h, k) in
+          subst (λ z. runner fa bs e g z.0 z.1 ≡ x) j (sym (runner-larger (suc l.0) e l.1 g de fg c.0 c.1 l.2))) in
+    (x, ended-answer fa bs l.0 l.1 c.0 c.1 l.2, (suc l.0, l.1, from-here), computed-ahead b i st t c h l.0 l.1 l.2)
