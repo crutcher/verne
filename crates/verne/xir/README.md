@@ -38,6 +38,30 @@ no kind of the stage's own) and `well_formed x`, which is `ir.well_formed (erase
 dominance included, on the erased code, so no match on `Stmt` is copied here. A new kind adds its own
 condition beside it.
 
+### Notes: a body's annotations as claims (`src/notes.rt`, #3913)
+
+Lowering drops `@assume_effects`, `@inbounds`, `@boundscheck` and `@propagate_inbounds` from the code. What
+they claim is kept beside it, unproved:
+
+| Item | What it is |
+|---|---|
+| `Effects` | The settings of `@assume_effects`, one flag each, in the order of rc2's `EffectsOverride`. A flag is a claim of the program's; `false` is no claim. |
+| `Claim` | One annotation's claim: `Assumes(Effects)`, `Inbounds`, `Boundscheck`, `BoundscheckFlag` (`Base.@_boundscheck`), `PropagateInbounds`. |
+| `Note` | A claim and where it holds: `owner`, the `site` of the code it speaks of (`None`: the statement's own); `whole`, that code or a part of it; the annotation's bytes. |
+| `Noted` | An `XCode` and its notes. |
+| `notes_at(site, ns)` | The notes with this site, in order. |
+| `noted(ns, ci)`, `noted_all(ns, cs)` | Lowering's code embedded, with its own notes out of a statement's. |
+| `erase_noted(x)`, `erase_noted_all(xs)` | Back to `CodeInfo`, the notes dropped. |
+| `codes_of(xs)` | The code alone, as a run takes it. |
+
+The notes are beside `XCode` and not in it. An evaluator takes `XCode`, so that no run reads a note holds by type,
+and a proof about a run needs no case for one. What is proved of a body (#3912) can be put into `XCode` or beside
+it; a note doesn't change for it.
+
+`lemmas/Notes.antt`: `erase_noted-noted` and `erase_noted_all-noted_all` (dropping the notes gives lowering's
+code back), `codes_of-noted_all` (the code beside them is `embed_all`'s), `noted_all-at` (body `b`),
+`notes-same-site` (two bodies of one definition have the same notes) and `notes_at-append`.
+
 ### Exported lemmas (`lemmas/Embed.antt`, #1691)
 
 `Rattle.xir.specs.Lemmas.Embed`, for lowering's execution proofs and the passes' proofs.
