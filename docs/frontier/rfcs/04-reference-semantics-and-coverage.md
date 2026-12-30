@@ -1,8 +1,8 @@
 # RFC 04: One call semantics, so that the lowering theorem is about real runs
 
 > **Adopted by the maintainer on 2026-12-27,** with one condition on the refusals of a partial `Base`: they may stop
-> only the calls for which `Base` is truly partial. Second version, against `main` at `e287c9f27`.
-> It replaces [the first][v1] and takes in
+> only the calls for which `Base` is truly partial. Second version, against `main` at `e287c9f27`;
+> what it says of worlds, of failed writes and of `Supp` is as of `4d69d33fc`. It replaces [the first][v1] and takes in
 > [RFC 11][v11] and the question of a partial `Base` (#3031). Tracking issues: #975, #946.
 
 *The reference is Julia 1.14.0-rc2. The counts below come from rc1; the example gives the same on both. **Proved**:
@@ -76,8 +76,8 @@ one with bodies has added a type to the store (proved). A theorem about a progra
 ADR 0011 [lets `reval` call the shared method runner][adr]. [Today's `reval`][calls] still calls builtins and
 constructs types without running method bodies. [A trial for #2813][port], built beside it, proves the theorem for
 whole files, and for some method bodies from their source. Both sides share dispatch, frames and some steps of a
-definition. It can move to `main` once #3379, the rework of the evaluator, is done. In the target a *binding* is the
-host's code that takes output and answers foreign calls:
+definition. It can move to `main` now that #3379, the rework of the evaluator, is done. In the target a *binding* is
+the host's code that takes output and answers foreign calls:
 
 > For a covered statement, start with the same process, bodies, world, call depth and binding states.
 > Use the same answers to requests. When `reval` finishes with a value, return or exception, the
@@ -89,14 +89,16 @@ replies used so far are carried from one to the next. Three things need care:
 1. **Fuel.** [A callee gets what its caller has left][runner]. Afterwards the caller goes on with the fuel it had,
    whatever the call spent (RFC 01). `reval` counts otherwise. What joins them is a lemma, proved in [#3551][limits]:
    a run with bodies that ended neither out of fuel nor at the depth of calls ends the same with more of either, if it
-   gets the same replies. It has to be moved to `main` after #3379 (#346).
+   gets the same replies. It isn't on `main` yet (#346).
 2. **A callee that runs out of fuel** must give "out of fuel" in the tree too. [The run with bodies][roots] already
    does so. A foreign reply can still supply that exception (#3647).
 3. **The world.** [Dispatch reads it from the frame][apply]. `reval` has [`RState.at`][at] and can advance it [at a
-   global store][bind]. #3538 moves the declaration of a new global, and the step to a new world with it, to where rc2
-   has them (RFC 07). Both sides have to step at the same places. Two different runs may number their worlds and
-   objects differently, as long as the order is the same ([#3696][queue]). #3540 has the law for worlds, and [the
-   relation on `main`][relation] doesn't allow it yet.
+   global store][bind]. Since #3538 a top-level assignment [declares its new global][declare], and steps to a new world
+   with it, where rc2 does (RFC 07). Both sides have to step at the same places. Two different runs may number their
+   worlds differently, as long as the order is the same ([ADR 0010, case 0008][order]). The law for this is proved
+   (#3540), [also for `reval`][renamed]: a covered statement ends alike when the versions in its process are
+   renumbered in the same order and the binding sees only that order. For the numbers of objects it is still to
+   come (#3669).
 
 **What sharing doesn't prove.** Running a body as the same lowered code on both sides leaves the lowering of that body
 open until step 4. A mistake in a shared step, such as answering before asking the program's own method (#3065), is
@@ -113,10 +115,11 @@ invisible to the comparison.
 | **5. The forms left out,** #975 | no clause of `Supp` is `⊥` |
 | **6. A whole program** | it starts from the binary's process, fuel and bindings and follows its loading and replies |
 
-[`Supp`][supp] says which statements the theorem covers; `⊥` stands for "not covered". Fourteen forms are `⊥` in it,
-most of them definitions. So are five kinds of call, `try`, `catch`, `finally`, a vector with an assignment inside,
-and a `using` or `import` inside another statement. On an older `main`, covering `abstract type` took 160 lines,
-because `reval` ran `eval_ir`'s own step. The others should share it too.
+[`Supp`][supp] says which statements the theorem covers; `⊥` stands for "not covered". Fifteen forms are `⊥` in it,
+most of them definitions. So are five kinds of call, a `try` with an `else` or a `finally`, a vector with an
+assignment inside, and a `using` or `import` inside another statement. A `try` with only a `catch` is covered since
+#3710, if its body declares nothing, makes no new binding, and ends or throws. On an older `main`, covering
+`abstract type` took 160 lines, because `reval` ran `eval_ir`'s own step. The others should share it too.
 
 ## Proofs about programs (was RFC 11)
 
@@ -125,8 +128,10 @@ change dispatch in an earlier world][frame].
 
 - **What a claim names:** [`run_program_from`][from], the process that the binary starts from, and the binary's fuel.
   This run collects its output, and every write succeeds. A claim about the binary itself must also cover included
-  files and writes that fail (#3686). `reval` is where the proof is done, and it knows no failed write yet (#3694,
-  #3710).
+  files and writes that fail (#3686). `reval` is where the proof is done. It takes the replies to its writes and to its
+  requests from lists given beforehand, so a failed write throws from it, too (#3844). For the statements that
+  `lower-refines` covers, it [agrees with the machine][agree] under every lawful binding. The trees are to keep
+  every law of the binding that the other evaluators keep, also under a live binding (#3852).
 - **How:** rules in AnTT over `reval`, one for each form, with a visible bound on fuel. Two are proved on a
   [toy][logic].
 - **When:** loop rules can start now. Step 3 reaches statements with bodies, step 4 a function's source.
@@ -191,7 +196,7 @@ The bridge proofs and original fuel lemma were checked at `b08fa24ea`, outside t
 [adr]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0011-plain-tree-evaluators/README.md
 [runner]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2246-L2274
 [apply]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L495-L516
-[supp]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/proofs/Refine.antt#L5366-L5476
+[supp]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/Refine.antt#L6245-L6401
 [refine]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/proofs/Refine.antt#L6060-L6078
 [roots]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2652-L2662
 [calls]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Reval.antt#L248-L254
@@ -205,5 +210,7 @@ The bridge proofs and original fuel lemma were checked at `b08fa24ea`, outside t
 [claims]: https://github.com/crutcher/verne/blob/e287c9f27/docs/design/proofs-about-programs.md
 [frame]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/dispatch/lemmas/Frame.antt
 [logic]: https://github.com/crutcher/verne/blob/55d06de68/docs/frontier/reviews/11/Logic.antt
-[relation]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Interaction.antt#L37-L53
-[queue]: https://github.com/crutcher/verne/issues/3696
+[declare]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Reval.antt#L743-L768
+[order]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md
+[renamed]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/TreesRenaming.antt#L146-L172
+[agree]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/TreesAgree.antt#L105-L126
