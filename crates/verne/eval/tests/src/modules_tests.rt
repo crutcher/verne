@@ -129,7 +129,7 @@ fn reads_partitions() -> u8
         expect_that_pure!(log, read_user(5, 3, b"c", &p), eq(Outcome::Ok(Value::Int(2))));
         // A read through an import reads its target at the reader's version, as rc2 does (#2877).
         expect_that_pure!(log, new_module(&mut p, b"N", 0, false), eq(Some(4)));
-        p.store.modules[1].globals.push(global_of(b"c".to_vec(), BindingKind::Imported(3, b"c".to_vec(), true)));
+        p.store.modules[1].globals.push(global_of(b"c".to_vec(), BindingKind::Imported(3, b"c".to_vec(), true, None)));
         expect_that_pure!(log, read_user(4, 4, b"c", &p), eq(Outcome::Ok(Value::Int(1))));
         expect_that_pure!(log, read_user(5, 4, b"c", &p), eq(Outcome::Ok(Value::Int(2))));
         // Before a binding's first partition, a read tells it from no binding (#2877): a constant's oldest
@@ -660,6 +660,7 @@ fn declares_exported_and_public_names() -> u8
 {
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } {
         let mut p = start();
+        expect_that_pure!(log, public_flag(b"Main", &store::space_of(&p).publics), eq(2));
         let mut ab: Vec<Vec<u8>> = Vec::new();
         ab.push(b"a".to_vec());
         ab.push(b"b".to_vec());
@@ -680,6 +681,7 @@ fn declares_exported_and_public_names() -> u8
         // `public` advances nothing.
         expect_that_pure!(log, store::newest(&p), eq(v + 1));
         let _ = enter_module(&mut p, b"M", false);
+        expect_that_pure!(log, public_flag(b"M", &store::modules_of(&p)[0].space.publics), eq(2));
         expect_that_pure!(log, declare_public(&mut p, true, &ca),
             eq(None));
         expect_that_pure!(log, public_flag(b"c", &store::space_of(&p).publics), eq(1));
@@ -763,7 +765,7 @@ fn named(m: &[u8], a: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 /// `import` and `using M: x` (#2354, layer 3), as rc1 runs them: the binding reads the module's on each
 /// read, by its own name or by `as`; the same import again does nothing; another binding of the name, a
-/// name the module binds nothing for and an import from Main are refused.
+/// name the module binds nothing for and an import of a variable from Main are refused.
 #[test]
 #[partial]
 fn imports_names_from_modules() -> u8
@@ -778,12 +780,26 @@ fn imports_names_from_modules() -> u8
         leave_module(&mut p);
         let mut ns: Vec<Vec<u8>> = Vec::new();
         ns.push(b"A".to_vec());
+        // The keyword of a bad prefix comes from the statement, even with a colon.
+        let mut bad = ns.clone();
+        bad.push(b"x".to_vec());
+        expect_that_pure!(log, import_names(true, 1, &bad, &named(b"y", b"y"), &mut p),
+            eq(Some(Exception::ErrorException(b"invalid import path: \"x\" does not name a module".to_vec()))));
+        expect_that_pure!(log, import_names(false, 1, &bad, &named(b"y", b"y"), &mut p),
+            eq(Some(Exception::ErrorException(b"invalid using path: \"x\" does not name a module".to_vec()))));
+        // A bad rename wins over a missing source, in either direction.
+        expect_that_pure!(log, import_names(false, 1, &ns, &named(b"x", b"@y"), &mut p),
+            eq(Some(Exception::ErrorException(b"cannot rename non-macro \"x\" to macro \"@y\" in \"using\"".to_vec()))));
+        expect_that_pure!(log, import_names(true, 1, &ns, &named(b"@z", b"y"), &mut p),
+            eq(Some(Exception::ErrorException(b"cannot rename macro \"@z\" to non-macro \"y\" in \"import\"".to_vec()))));
         // using .A: x; import .A: x as y
         expect_that_pure!(log, import_names(false, 1, &ns, &named(b"x", b"x"), &mut p), eq(None));
         expect_that_pure!(log, import_names(true, 1, &ns, &named(b"x", b"y"), &mut p), eq(None));
         expect_that_pure!(log, read_global(store::newest(&p), b"x", &p), eq(Outcome::Ok(Value::Int(1))));
         module_assign(&mut p, 3, b"x", Value::Int(7));
         expect_that_pure!(log, read_global(store::newest(&p), b"y", &p), eq(Outcome::Ok(Value::Int(7))));
+        expect_that_pure!(log, ordered(&mut p, &module(0, b"Main"), b"y", Value::Int(8)),
+            eq(error(b"cannot assign a value to imported variable A.y from module Main")));
         // The same import again; another binding of the name; nothing to import; Main's.
         expect_that_pure!(log, import_names(true, 1, &ns, &named(b"x", b"x"), &mut p), eq(None));
         module_assign(&mut p, 0, b"q", Value::Int(2));
@@ -791,12 +807,79 @@ fn imports_names_from_modules() -> u8
         expect_that_pure!(log, import_names(true, 1, &ns, &named(b"nope", b"nope"), &mut p), eq(Some(Exception::Refused(4110))));
         let main: Vec<Vec<u8>> = Vec::new();
         expect_that_pure!(log, import_names(true, 1, &main, &named(b"q", b"r"), &mut p), eq(Some(Exception::Refused(4109))));
+        // Main holds the module constant. C imports its binding under a new name.
+        expect_that_pure!(log, enter_module(&mut p, b"C", false), eq(None));
+        expect_that_pure!(log, import_names(true, 2, &main, &named(b"A", b"Alias"), &mut p), eq(None));
+        let mut exports: Vec<Vec<u8>> = Vec::new();
+        exports.push(b"Alias".to_vec());
+        expect_that_pure!(log, declare_public(&mut p, true, &exports), eq(None));
+        leave_module(&mut p);
+        expect_that_pure!(log, on(&mut p, b"getglobal", &module(4, b"Main.C"), b"Alias", None),
+            eq(Outcome::Ok(module(3, b"Main.A"))));
+        // The implicit search has no Main table. It cannot compare this re-export.
+        expect_that_pure!(log, use_paths(&mut p, &path(1, &[b"C"])), eq(None));
+        expect_that_pure!(log, read_global(store::newest(&p), b"Alias", &p), eq(Outcome::Thrown(Exception::Refused(4105))));
         // import A.x as z, by path; import Base, which Main sees already.
         let mut is: Vec<(usize, Vec<Vec<u8>>, Vec<u8>, Vec<u8>)> = Vec::new();
         is.push((1, ns.clone(), b"x".to_vec(), b"z".to_vec()));
         is.push((0, Vec::new(), b"Base".to_vec(), b"Base".to_vec()));
         expect_that_pure!(log, import_paths(&is, &mut p), eq(None));
         expect_that_pure!(log, read_global(store::newest(&p), b"z", &p), eq(Outcome::Ok(Value::Int(7))));
+        Ok(())
+    }).finish()
+}
+
+/// A re-export and the original name still reach the same global, even after a write.
+#[test]
+#[partial]
+fn reexports_read_one_binding() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } {
+        let mut p = start();
+        let mut x: Vec<Vec<u8>> = Vec::new();
+        x.push(b"x".to_vec());
+        let mut a: Vec<Vec<u8>> = Vec::new();
+        a.push(b"A".to_vec());
+        expect_that_pure!(log, enter_module(&mut p, b"A", false), eq(None));
+        module_assign(&mut p, 3, b"x", Value::Int(1));
+        expect_that_pure!(log, declare_public(&mut p, true, &x), eq(None));
+        leave_module(&mut p);
+        expect_that_pure!(log, enter_module(&mut p, b"B", false), eq(None));
+        expect_that_pure!(log, import_names(true, 2, &a, &named(b"x", b"x"), &mut p), eq(None));
+        expect_that_pure!(log, declare_public(&mut p, true, &x), eq(None));
+        leave_module(&mut p);
+        expect_that_pure!(log, use_paths(&mut p, &path(1, &[b"B"])), eq(None));
+        expect_that_pure!(log, read_global(store::newest(&p), b"x", &p), eq(Outcome::Ok(Value::Int(1))));
+        expect_that_pure!(log, use_paths(&mut p, &path(1, &[b"A"])), eq(None));
+        module_assign(&mut p, 3, b"x", Value::Int(2));
+        expect_that_pure!(log, read_global(store::newest(&p), b"x", &p), eq(Outcome::Ok(Value::Int(2))));
+        Ok(())
+    }).finish()
+}
+
+/// An export with no binding can pass on an implicit import.
+#[test]
+#[partial]
+fn follows_implicit_exports() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } {
+        let mut p = start();
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        names.push(b"x".to_vec());
+        expect_that_pure!(log, enter_module(&mut p, b"A", false), eq(None));
+        module_assign(&mut p, 3, b"x", Value::Int(7));
+        expect_that_pure!(log, declare_public(&mut p, true, &names), eq(None));
+        leave_module(&mut p);
+        expect_that_pure!(log, enter_module(&mut p, b"B", false), eq(None));
+        expect_that_pure!(log, use_paths(&mut p, &path(2, &[b"A"])), eq(None));
+        expect_that_pure!(log, declare_public(&mut p, true, &names), eq(None));
+        leave_module(&mut p);
+        expect_that_pure!(log, use_paths(&mut p, &path(1, &[b"B"])), eq(None));
+        expect_that_pure!(log, read_global(store::newest(&p), b"x", &p), eq(Outcome::Ok(Value::Int(7))));
         Ok(())
     }).finish()
 }
@@ -978,6 +1061,33 @@ fn a_module_in_toplevel_is_a_root() -> u8
         expect_that_pure!(log, p.current, eq(TOPLEVEL));
         p.current = 0;
         expect_that_pure!(log, find(store::globals_of(&p), b"Unicode"), eq(None));
+        Ok(())
+    }).finish()
+}
+
+/// A value comparison cannot settle the identity of separately bound big integers.
+#[test]
+#[partial]
+fn distinct_big_constants_need_identity() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> total_if { ⊤ } {
+        let mut p = start();
+        let mut x: Vec<Vec<u8>> = Vec::new();
+        x.push(b"x".to_vec());
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        names.push(b"A".to_vec());
+        names.push(b"B".to_vec());
+        for n in &names {
+            expect_that_pure!(log, enter_module(&mut p, n, false), eq(None));
+            eval::process::cur_define_const(&mut p, b"x", Value::BigInt(Box::new(bigint::BigInt::from_i64(4))));
+            expect_that_pure!(log, declare_public(&mut p, true, &x), eq(None));
+            leave_module(&mut p);
+        }
+        expect_that_pure!(log, use_paths(&mut p, &path(1, &[b"A"])), eq(None));
+        expect_that_pure!(log, use_paths(&mut p, &path(1, &[b"B"])), eq(None));
+        expect_that_pure!(log, read_global(store::newest(&p), b"x", &p), eq(Outcome::Thrown(Exception::Refused(4122))));
         Ok(())
     }).finish()
 }
