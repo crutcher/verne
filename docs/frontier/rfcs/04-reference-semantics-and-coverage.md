@@ -5,16 +5,19 @@
 > It replaces [the first][v1] and takes in
 > [RFC 11][v11] and the question of a partial `Base` (#3031). Tracking issues: #975, #946.
 
-*The reference is Julia 1.14.0-rc2. The bridge trials used rc1. The example gives the same on rc2.
-**Proved**: accepted by AnTT, without holes. **Ran**: computed or compared.*
+*The reference is Julia 1.14.0-rc2. The counts below come from rc1; the example gives the same on both. **Proved**:
+accepted by AnTT, the proof checker, without holes. **Ran**: computed or compared.*
 
 ## What this decides
 
-[`lower-refines`][refine] relates a covered resolved statement to its lowered code, subject to three size
-bounds. For a value, return or throw in `reval` it gives the same outcome and process at all sufficient
-fuels. Its [`s_eval_ir`][roots] takes **no method bodies**. The bridge that this RFC and #975 described
-is false. The true one isn't worth merging. So the theorem should cover the run **with** bodies
-([decisions](#decisions)).
+Verne lowers a statement to intermediate code and runs that. A second evaluator, `reval`, runs the same statement as a
+tree, before lowering. The theorem [`lower-refines`][refine] ties the two together. If `reval` ends in a value, a
+`return` or an exception, the lowered code ends in the same, and in the same process (the globals, definitions, types
+and output), with any fuel that is large enough. Three premises bound the size of the code.
+
+But the [run in the theorem][roots] has **no method bodies**: a call can reach only what Verne has built in. The binary
+runs programs with bodies. This RFC and #975 described a bridge between the two kinds of run, and it's false. A true one
+exists and isn't worth merging. So the theorem should be about the run **with** bodies ([decisions](#decisions)).
 
 ## The old bridge is false
 
@@ -34,12 +37,12 @@ The last line defines nothing. With bodies Verne gave `3`, as Julia does. Withou
 **Why:** without bodies, a call of `length` goes [straight to the builtin][call]. With bodies,
 [the evaluator can look for the program's method first][builtin].
 
-**It starts at the first statement.** The proof counted [24 bodies][base] in that prelude. Even as
-a first statement, `reverse((1, 2))` gave `(2, 1)` with bodies and was refused without them (proved).
-Today the binary starts from [`base_process`][process], which runs a larger prelude including
-`Base.Sys`. For code with bodies [the binary][session] uses [`eval_ir_in_told_by`][in].
-[SPEC.md][spec] says that `lower-refines` covers a program's "statements before its first definition".
-Even those need a theorem about the bodies already there.
+**It starts at the first statement.** The binary starts every program from [a process][process] that has run the
+*prelude*, the part of `Base` that Verne keeps as Julia source. So [the binary][session] always runs [with
+bodies][in]. There were [24 of them][base] when we wrote the proof, and there are more today. Even as a first
+statement, `reverse((1, 2))` gave `(2, 1)` with bodies and was refused without them (proved). [SPEC.md][spec] says
+that `lower-refines` covers a program's "statements before its first definition". Even those need a theorem about the
+bodies already there.
 
 ## When bodies make no difference
 
@@ -63,40 +66,41 @@ With the five programs added up to `b08fa24ea` it is 4,484 of 5,247. "Other" doe
 that ends the program. Two long programs were counted in pieces.
 
 **The total flatters the bridge.** `lower-refines` leaves definitions out anyway. After a definition, fewer than half
-of the statements agree. How many meet the theorem's own premise, `Supp`, isn't counted.
+of the statements agree. How many are of a form that the theorem covers (its premise `Supp`) isn't counted.
 
 **Agreeing isn't being equal.** Without the extension, `length(s)` gives the same `MethodError` in both runs, but the
 one with bodies has added a type to the store (proved). A theorem about a program would have to carry that along.
 
 ## The theorem over the run with bodies
 
-ADR 0011 [lets `reval` call the shared method runner][adr]. [Today's `reval`][calls] still calls
-builtins and constructs types without running method bodies. [#2813's trial][port] beside it reaches
-whole files, including some method bodies from source. It shares dispatch, frames and some definition
-steps. Its port waits for #3379. The target for a statement is:
+ADR 0011 [lets `reval` call the shared method runner][adr]. [Today's `reval`][calls] still calls builtins and
+constructs types without running method bodies. [A trial for #2813][port], built beside it, proves the theorem for
+whole files, and for some method bodies from their source. Both sides share dispatch, frames and some steps of a
+definition. It can move to `main` once #3379, the rework of the evaluator, is done. In the target a *binding* is the
+host's code that takes output and answers foreign calls:
 
 > For a covered statement, start with the same process, bodies, world, call depth and binding states.
 > Use the same answers to requests. When `reval` finishes with a value, return or exception, the
 > lowered code with enough fuel gives the corresponding outcome, process and binding states.
 
-Keep the no-bodies case. To join statements, carry the states and the exchanges between them.
+Today's theorem is the case "no bodies", so nothing is lost. To join statements into a program, the states and the
+replies used so far are carried from one to the next. Three things need care:
 
-1. **Fuel.** [A callee gets what its caller has left][runner]. The caller resumes on its own balance.
-   `reval` counts otherwise. [#3551][limits] proves stability for runs with bodies that
-   neither exhaust fuel nor overflow, at larger fuel and depth with fixed answers. It awaits a port
-   after #3379 (#346).
-2. **A callee that runs out of fuel** must give “out of fuel” in the tree too. [The root with bodies][roots]
-   already maps `exhausted` this way. A foreign reply can still supply that exception (#3647).
-3. **The world.** [Dispatch reads it from the frame][apply]. `reval` has [`RState.at`][at] and can
-   advance it [at a global store][bind]. #3538 moves the declaration and world advance earlier,
-   first before the right side, then at rc2's precise point. Preserve where worlds advance. Across
-   runs [#3696][queue] calls for strictly increasing renamings of worlds and handles.
-   #3540 tracks the law for worlds.
-   [The current relation][relation] allows only the identity.
+1. **Fuel.** [A callee gets what its caller has left][runner]. Afterwards the caller goes on with the fuel it had,
+   whatever the call spent (RFC 01). `reval` counts otherwise. What joins them is a lemma, proved in [#3551][limits]:
+   a run with bodies that ended neither out of fuel nor at the depth of calls ends the same with more of either, if it
+   gets the same replies. It has to be moved to `main` after #3379 (#346).
+2. **A callee that runs out of fuel** must give "out of fuel" in the tree too. [The run with bodies][roots] already
+   does so. A foreign reply can still supply that exception (#3647).
+3. **The world.** [Dispatch reads it from the frame][apply]. `reval` has [`RState.at`][at] and can advance it [at a
+   global store][bind]. #3538 moves the declaration of a new global, and the step to a new world with it, to where rc2
+   has them (RFC 07). Both sides have to step at the same places. Two different runs may number their worlds and
+   objects differently, as long as the order is the same ([#3696][queue]). #3540 has the law for worlds, and [the
+   relation on `main`][relation] doesn't allow it yet.
 
-**What sharing doesn't prove.** Running a body as the same lowered code on both sides leaves its
-lowering open until step 4. A mistake in a shared step, such as answering before asking the
-program's own method (#3065), is invisible to the comparison.
+**What sharing doesn't prove.** Running a body as the same lowered code on both sides leaves the lowering of that body
+open until step 4. A mistake in a shared step, such as answering before asking the program's own method (#3065), is
+invisible to the comparison.
 
 ## The way there
 
@@ -109,20 +113,20 @@ program's own method (#3065), is invisible to the comparison.
 | **5. The forms left out,** #975 | no clause of `Supp` is `⊥` |
 | **6. A whole program** | it starts from the binary's process, fuel and bindings and follows its loading and replies |
 
-In [`Supp`][supp] fifteen resolved forms give `⊥` directly. There are also five exclusions on calls,
-`catch`, `try`, `finally`, vectors with assignments and heads matching `bring_head`.
-On an older `main`, covering `abstract type` took 160 lines, because `reval` ran
-`eval_ir`'s own step. The others should share it too.
+[`Supp`][supp] says which statements the theorem covers; `⊥` stands for "not covered". Fourteen forms are `⊥` in it,
+most of them definitions. So are five kinds of call, `try`, `catch`, `finally`, a vector with an assignment inside,
+and a `using` or `import` inside another statement. On an older `main`, covering `abstract type` took 160 lines,
+because `reval` ran `eval_ir`'s own step. The others should share it too.
 
 ## Proofs about programs (was RFC 11)
 
 `main` has [a first claim][claims], about `n < n + 1` from its bytes, and the proof that [later definitions don't
 change dispatch in an earlier world][frame].
 
-- **What a claim names:** [`run_program_from`][from] for a collecting run from the binary's process
-  with its fuel. A claim about the binary itself must also follow loading and the replies it heeds
-  (#3686), including failed writes. The shipped tree assumes successful writes (#3694). Arbitrary
-  replies on the tree are research (#3710). `reval` is where the proof is done.
+- **What a claim names:** [`run_program_from`][from], the process that the binary starts from, and the binary's fuel.
+  This run collects its output, and every write succeeds. A claim about the binary itself must also cover included
+  files and writes that fail (#3686). `reval` is where the proof is done, and it knows no failed write yet (#3694,
+  #3710).
 - **How:** rules in AnTT over `reval`, one for each form, with a visible bound on fuel. Two are proved on a
   [toy][logic].
 - **When:** loop rules can start now. Step 3 reaches statements with bodies, step 4 a function's source.
@@ -134,17 +138,19 @@ Verne has some of `Base`'s methods. Before the checks below, for 48 of the 156
 functions and types that the prelude or host code answered, we found a program with a wrong answer and no error. Among
 108,863 calls in 3,191 existing programs we found none (ran), but most of these were chosen because Verne passes them.
 
-Two checks on `main` protect different paths. A builtin can answer without a full dispatch.
+It takes two checks, because a *builtin*, code of Verne's own that stands for a function of `Base`, can answer without
+dispatch. Both are on `main`:
 
-1. **[Before accepting dispatch][apply]**, even to a program method, or reporting no method:
-   could an unheld method win or make the call ambiguous? Refuse when the check says so (R1584, #3339).
-2. **[Before a builtin answers][builtin]**, `may_take` or `meets_base` can trigger a probe for a method.
-   There are also [guards on builtin answers][guard]. [#3065][cases] reports all 18 known examples
-   refused at `30fa7226b` and asks for a conformance test.
+1. **[Before the method that dispatch chose is entered][apply],** or a `MethodError` thrown: could a method that the
+   prelude lacks win, or make the call ambiguous? Then Verne refuses (R1584, #3339). This holds for a method of the
+   program's own too, so even that one doesn't always run.
+2. **[Before a builtin answers][builtin]** for a value of the program's own type, or of one that `Base`'s source declares:
+   does a method apply? [Further guards][guard] refuse where the builtin's answer could be wrong. All 18 programs that we
+   knew [were refused at `30fa7226b`][cases], and #3065 still asks for a conformance program that keeps it so.
 
-**The condition is per call.** R1584 tests the call's types and the winning method. It lets through
-a winner known more specific than the missing methods or one on the program's own types alone.
-The test is conservative. It can confuse a program's type with a namesake in `Base`, such as a
+**The condition is per call.** The first check looks at the types of the call at hand and the method chosen. A call goes
+on if that method surely is more specific than every missing one, or takes only the program's own concrete types. If in
+doubt it refuses. It can confuse a program's type with a namesake in `Base`, such as a
 `NamedTuple` inside a module, and refuse a safe call. The programs that came with
 `Base`'s methods on user types and its generic comparisons (#2944, #2998, #2976, #2990) ran with the same output,
 on `main` of 2026-12-28: `base_derived_cmp`, `base_setproperty`, `base_methods_compare`, `base_methods_chain`, and
@@ -165,7 +171,8 @@ on `main` of 2026-12-28: `base_derived_cmp`, `base_setproperty`, `base_methods_c
 4. **The fuel lemma comes first,** because #346 needs it in any case.
 5. **No further ADR.** SPEC.md says that a program means what its IR does, and ADR 0011 what the tree evaluators are
    for. We withdraw the proposed ADR and presubmit warning. #975 lists what is left out.
-6. **A claim about a program names the binary's start and fuel**, and fixes the replies for its effects.
+6. **A claim about a program names the binary's start and fuel,** and the replies that its writes and foreign calls
+   get. Otherwise it says nothing about `verne`.
 7. **Where a method that the prelude lacks could win for this call, Verne refuses,** because a wrong answer without an
    error is worse. Partial coverage elsewhere is no reason to refuse. The check concerns only functions for which
    the prelude lacks methods.
