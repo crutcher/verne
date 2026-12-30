@@ -5,6 +5,7 @@
 use core::marker::Model;
 use ir::CodeInfo;
 use show::{Show, Text};
+use show::bytes::same;
 use crate::{embed, erase, XCode};
 
 ghost { use Rattle.xir.specs.Notes as nt };
@@ -61,7 +62,8 @@ impl Show for Effects {
 pub enum Claim {
     /// `@assume_effects`, and Base's `@_total_meta` and the like: these effects.
     Assumes(Effects),
-    /// `@inbounds`: every index in it is in bounds.
+    /// `@inbounds`: no bounds check that it drops would fail. Those are the `@boundscheck`s in it and in a function
+    /// that it calls directly, if the call is inlined; further down only through `@propagate_inbounds`.
     Inbounds,
     /// `@boundscheck`: these are bounds checks, which a caller's `@inbounds` may leave out.
     Boundscheck,
@@ -96,12 +98,84 @@ impl Show for Claim {
     }
 }
 
-/// A note (`nt.Note`): whose code it speaks of (a definition's `site`, or none for a statement's own code),
-/// whether of the whole body or only of the code that the annotation is around, where the annotation is in
-/// the source, and its claim.
+/// Which of the methods made from one definition a note speaks of (`nt.Methods`).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Methods {
+    /// All of them: a claim on the definition, or a hint among its body's statements.
+    Every,
+    /// The one with the body as written: with keywords the body's own, else the one that takes all the
+    /// positional arguments, this many.
+    Written(bool, usize),
+    /// The ones called without this positional argument (from 0), which evaluate its default value.
+    Lacking(usize),
+    /// The ones that evaluate the keywords' default values: all but the body's own that take this many
+    /// positional arguments.
+    Defaulting(usize),
+}
+
+impl Model for Methods {
+    ghost Value = { nt.Methods };
+    ghost Every = { nt.every };
+    ghost Written = { nt.written };
+    ghost Lacking = { nt.lacking };
+    ghost Defaulting = { nt.defaulting };
+}
+
+/// Whose code a note speaks of (`nt.Owner`).
+#[derive(Clone, Copy, Drop, PartialEq)]
+pub enum Owner {
+    /// The statement's own.
+    Top,
+    /// These of the methods made from the definition at a byte, their `site`.
+    Methods(usize, Methods),
+    /// The closure that a generator makes of its body, by its first variable's byte. Lowering makes none yet.
+    Generator(usize),
+    /// The one that it makes of its condition, by the same byte.
+    Filter(usize),
+}
+
+impl Model for Owner {
+    ghost Value = { nt.Owner };
+    ghost Top = { nt.top };
+    ghost Methods = { nt.methods };
+    ghost Generator = { nt.generator };
+    ghost Filter = { nt.filter };
+}
+
+impl Show for Owner {
+    /// `top`, a definition's byte, `12 as written`, `12 without argument 1`, `12 without keywords`, `generator 12`, `filter 12`.
+    fn show(&self, out: &mut Text) {
+        match self {
+            Owner::Top => out.push(b"top"),
+            Owner::Methods(at, ms) => {
+                out.push_decimal(*at as u64);
+                match ms {
+                    Methods::Every => {}
+                    Methods::Written(_, _) => out.push(b" as written"),
+                    Methods::Lacking(i) => {
+                        out.push(b" without argument ");
+                        out.push_decimal(*i as u64)
+                    }
+                    Methods::Defaulting(_) => out.push(b" without keywords"),
+                }
+            }
+            Owner::Generator(at) => {
+                out.push(b"generator ");
+                out.push_decimal(*at as u64)
+            }
+            Owner::Filter(at) => {
+                out.push(b"filter ");
+                out.push_decimal(*at as u64)
+            }
+        }
+    }
+}
+
+/// A note (`nt.Note`): whose code it speaks of, whether of the whole body or only of the code that the
+/// annotation is around, where the annotation is in the source, and its claim.
 #[derive(Clone, Copy, Drop, PartialEq)]
 pub struct Note {
-    pub owner: Option<usize>,
+    pub owner: Owner,
     pub whole: bool,
     pub start: usize,
     pub stop: usize,
@@ -114,12 +188,9 @@ impl Model for Note {
 }
 
 impl Show for Note {
-    /// `12: body 4..30 @inbounds`: the owner's site (`top` for a statement's own code), what of it, and where.
+    /// `12 as written: part 4..30 @inbounds`: the owner, what of it, and where.
     fn show(&self, out: &mut Text) {
-        match self.owner {
-            Some(k) => out.push_decimal(k as u64),
-            None => out.push(b"top"),
-        }
+        self.owner.show(out);
         if self.whole { out.push(b": body ") } else { out.push(b": part ") }
         out.push_decimal(self.start as u64);
         out.push(b"..");
@@ -141,24 +212,90 @@ impl Model for Noted {
     ghost Noted = { λ code notes. record { code = code; notes = notes } };
 }
 
-/// Whether two sites are the same (`nt.same_site`).
-pub fn same_site(a: Option<usize>, b: Option<usize>) -> bool
-    ensures { result ≡ nt.same_site a b }
+/// Whether a slot is the function's own in lowering's names (`nt.self_name`).
+fn self_name(x: &[u8]) -> bool
+    ensures { result ≡ nt.self_name x.now }
 {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => x == y,
-        _ => false,
+    same(x, b"#self#") | same(x, b"#kwself#")
+}
+
+/// How many of `n` arguments come after the last such name among them, `g` if there is none (`nt.after_self`).
+fn after_self(g: usize, n: usize, names: &[Vec<u8>]) -> usize
+    ensures { result ≡ nt.after_self g n names.now }
+{
+    let mut g = g;
+    let mut n = n;
+    for x in names {
+        let rest = n.saturating_sub(1);
+        if self_name(x) & (1 <= n) {
+            g = rest;
+        }
+        n = rest;
+    }
+    g
+}
+
+/// How many positional arguments a method takes (`nt.positional`).
+pub fn positional(c: &CodeInfo) -> usize
+    ensures { result ≡ nt.positional c.now }
+{
+    after_self(c.nargs.saturating_sub(1), c.nargs, &c.slotnames)
+}
+
+/// Whether it's a keyword sorter, by its callee's name (`nt.is_sorter`).
+fn is_sorter(names: &[Vec<u8>]) -> bool
+    ensures { result ≡ nt.is_sorter names.now }
+{
+    match names.first() {
+        Some(x) => same(x, b"#kwcall_self#"),
+        None => false,
     }
 }
 
-/// The notes of the body at `site`, in the source's order (`nt.notes_at`).
-pub fn notes_at(site: Option<usize>, ns: &[Note]) -> Vec<Note>
-    ensures { result ≡ nt.notes_at site ns.now }
+/// Whether it's a keyword body (`nt.is_kw_body`).
+pub fn is_kw_body(c: &CodeInfo) -> bool
+    ensures { result ≡ nt.is_kw_body c.now }
+{
+    (positional(c) != c.nargs.saturating_sub(1)) & !is_sorter(&c.slotnames)
+}
+
+/// Whether a note on these methods speaks of the one that takes `n` positional arguments (`nt.among`).
+fn among(ms: Methods, body: bool, n: usize) -> bool
+    ensures { result ≡ nt.among ms body n }
+{
+    match ms {
+        Methods::Every => true,
+        Methods::Written(keywords, m) => (if keywords { body } else { !body }) & (n == m),
+        Methods::Lacking(i) => !body & (n <= i),
+        Methods::Defaulting(m) => !body & (n == m),
+    }
+}
+
+/// Whether `o` is a body's owner (`nt.owns`).
+pub fn owns(o: Owner, c: &CodeInfo) -> bool
+    ensures { result ≡ nt.owns o c.now }
+{
+    match o {
+        Owner::Top => match c.site {
+            None => true,
+            Some(_) => false,
+        },
+        Owner::Methods(at, ms) => match c.site {
+            Some(k) => (at == k) & among(ms, is_kw_body(c), positional(c)),
+            None => false,
+        },
+        Owner::Generator(_) => false,
+        Owner::Filter(_) => false,
+    }
+}
+
+/// A body's notes out of its statement's, in the same order (`nt.notes_at`).
+pub fn notes_at(c: &CodeInfo, ns: &[Note]) -> Vec<Note>
+    ensures { result ≡ nt.notes_at c.now ns.now }
 {
     let mut out: Vec<Note> = Vec::new();
     for n in ns {
-        if same_site(n.owner, site) {
+        if owns(n.owner, c) {
             out.push(*n);
         }
     }
@@ -169,7 +306,7 @@ pub fn notes_at(site: Option<usize>, ns: &[Note]) -> Vec<Note>
 pub fn noted(ns: &[Note], ci: CodeInfo) -> Noted
     ensures { result ≡ nd.noted ns.now ci }
 {
-    let notes = notes_at(ci.site, ns);
+    let notes = notes_at(&ci, ns);
     Noted { code: embed(ci), notes }
 }
 

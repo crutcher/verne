@@ -53,8 +53,8 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   (`docs/design/base-inventory.md`) lowers `base/`'s statements so.
 - `notes T`: the notes on the program `T` (in hex), with nothing lowered or run (#3913): what its annotations
   claim (`lower::notes::notes_of`), in hex, a line a note, as `xir`'s `Show` writes one
-  (`12: body 4..30 @inbounds`: the site of the definition whose code it speaks of, or `top`; the whole body or a
-  part; the annotation's bytes; its claim). A module's statements are read as the program's own. `notes T base`
+  (`12 as written: part 4..30 @inbounds`: the site of the definition whose code it speaks of, or `top`; which of its
+  methods, all if nothing is said; `generator 12` or `filter 12` for a generator's closures; the whole body or a part; the annotation's bytes; its claim). A module's statements are read as the program's own. `notes T base`
   reads them as `Base`'s own code. It isn't part of the difftest.
 - `premises T`: the program `T` (in hex) run from a new process (`run_program_from_with` from `eval::process::start`, no prelude; foreign calls answered as `run`'s), then the load checks of `sub_env`'s store
   premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the

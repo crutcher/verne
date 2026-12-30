@@ -26,8 +26,15 @@ What `xir` claims, and how each claim stands (#369; the format is `tools/typescr
 | `xir.embed_all-append` | `embed_all (xs ++ ys) ≡ embed_all xs ++ embed_all ys` | proved: `embed_all-append` | |
 | `xir.embed_all-julia_only` | every body of `embed_all cs` is in the Julia subset | proved: `embed_all-julia_only` | `xir.embed-erase` |
 | `xir.embed-well_formed` | `embed` keeps `ir`'s well-formedness, both ways | proved: `embed-well_formed` | `xir.erase-embed` |
-| `xir.same_site` | `same_site` is its spec: equal sites, or none for both | proved: `same_site` | |
-| `xir.notes_at` | `notes_at` is `specs.Notes.notes_at`: the notes whose owner is the given site, in order (#3913) | proved: `notes_at` | |
+| `xir.positional` | `positional` is its spec: a body's arguments after its function's own slot (#3913) | proved: `positional` | |
+| `xir.is_kw_body` | `is_kw_body` is its spec: arguments before the function's own slot, and no sorter | proved: `is_kw_body` | `xir.positional` |
+| `xir.owns` | `owns` is its spec: whether a body is one of the methods that an owner names | proved: `owns` | `xir.positional`, `xir.is_kw_body` |
+| `xir.notes_at` | `notes_at` is `specs.Notes.notes_at`: the notes whose owner the body is, in order (#3913) | proved: `notes_at` | `xir.owns` |
+| `xir.notes_at-own` | a body has no note that it doesn't own | proved: `notes_at-own` | `xir.notes_at` |
+| `xir.lacking-given` | a method given an argument doesn't have the notes of that argument's default value | proved: `lacking-given` | `xir.owns` |
+| `xir.lacking-lacks` | a method that lacks an argument has them | proved: `lacking-lacks` | `xir.owns` |
+| `xir.written-given` | the body as written has no note of a positional default value | proved: `written-given` | `xir.owns` |
+| `xir.written-defaulting` | nor of a keyword's | proved: `written-defaulting` | `xir.owns` |
 | `xir.noted` | `noted` is its spec: the code embedded, beside its own notes | proved: `noted` | `xir.embed`, `xir.notes_at` |
 | `xir.noted_all` | `noted_all` is its spec: each body noted, in order | proved: `noted_all` | `xir.noted` |
 | `xir.codes_of` | `codes_of` is its spec: the code of each, in order | proved: `codes_of` | |

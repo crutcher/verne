@@ -113,19 +113,28 @@ Some cases stay the macro call and are refused:
 `lower_noted` is `lower` with them beside the code: with the notes dropped it is `lower` (`erase-lower_noted`,
 `erase-noted_bodies`), and the code beside them is what a run gets (`codes-noted_bodies`). No run reads one.
 
-- **Whose code.** A note's owner is the site of the definition it speaks of, so each method made from the
-  definition has it (a default argument's, the keyword body's, the sorter's), as in rc2. A default value and a
-  return type belong to the definition; a parameter's type and `where`'s bounds to the code around it.
-- **Whole or part.** An annotated definition, or a hint alone in a body, speaks of the whole body. Around an
-  expression it is a part, given by its bytes. A part never covers a definition inside it, which is a method of its
-  own.
+- **Whose code.** Of the methods made from one definition, a note is on those that run the code it stands in:
+
+  | Where the annotation is | Which methods have its note |
+  |---|---|
+  | around the definition, or a hint that is a statement of its body | all |
+  | deeper in the body, or in the declared return type | the one with the body as written: the keyword body, or without keywords the one with every argument |
+  | a positional argument's default value | those that lack the argument |
+  | a keyword's default value | the method and the sorter with every positional argument |
+  | a parameter's type, `where`'s bounds, a generator's iterators | none: the code around them |
+  | a generator's or comprehension's body, or its condition | none: each is a closure of its own |
+
+  A typed comprehension `T[body for x in xs]` with no condition is a loop, so its body is the code around it. Lowering
+  makes no closure for a generator yet, so no body has the notes that name one.
+- **Whole or part.** An annotated definition, or a hint alone, speaks of the whole body. Around an expression it is a
+  part, given by its bytes. A part never covers a definition or a closure inside it, which is a method of its own.
 - **Settings, not names.** `:total`, `:foldable` and `:removable` are read as the settings they set; `!` negates
   one, in the call's order, and a setting that ends unset claims nothing. Base's hints are read by what they set:
   `@_foldable_meta` sets `:notaskstate` and `:inaccessiblememonly` beside `:foldable`'s. In `Main` they are
   `false` and give no note.
 - **No note** for `@inline`, `@noinline`, `@constprop`, `@nospecialize`, `@specialize` and `@nospecializeinfer`:
   they ask for a way to compile and claim nothing that could be false, so the notes are exactly what is to be proved.
-- **Not read:** what is under `quote`, a macro's definition, or a macro that lowering doesn't expand (`@eval`).
+- **Not read:** what is quoted, but for what `$` puts in it, a macro's definition, or a macro that lowering doesn't expand (`@eval`).
   A module's statements are lowered, and noted, one by one.
 
 A part is a span of the source: `CodeInfo` doesn't say which statements came from it.

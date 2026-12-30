@@ -10,13 +10,13 @@ use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 use crate::base_source::start_of;
-use xir::notes::{noted, noted_all, Claim, Effects, Note, Noted};
+use xir::notes::{noted, noted_all, Claim, Effects, Methods, Note, Noted, Owner};
 use eval::process::Gen;
 use crate::run::lower_stmt_warns;
 use crate::scopes::Error;
-use crate::{annot_kind, as_kw, atomic_kind, doc_defines, doc_macro, doc_only, doc_root, effect_setting, fn_def,
-    inert_meta_args, is_call, is_def_lhs, is_props, is_typed_name, is_where, kind_of, latest_args, macro_name_of,
-    purity_name, specialize_name};
+use crate::{atomic_kind, doc_defines, doc_macro, doc_only, doc_root, effect_setting, fn_def,
+    inert_meta_args, is_call, is_rettype, kwd_first, unspec, is_def_lhs, is_props, is_typed_name, is_where, kind_of, latest_args, macro_name_of,
+    purity_name};
 
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.lower.specs.Notes as nt };
@@ -159,33 +159,75 @@ fn meta_effects(t: &[u8]) -> Effects
     out
 }
 
-/// Where the walk is (`nt.Place`): whose code runs here, and in a signature, whose runs a default value.
+/// A definition whose signature the walk is in (`nt.Sig`): where it starts, whether it has keywords, and how
+/// many positional parameters.
+#[derive(Clone, Copy, Drop)]
+struct Sig {
+    at: usize,
+    keywords: bool,
+    count: usize,
+}
+
+impl Model for Sig {
+    ghost Value = { nt.Sig };
+    ghost Sig = { λ at keywords count. record { at = at; keywords = keywords; count = count } };
+}
+
+/// Where the walk is (`nt.Place`): whose code runs here, whose a hint alone here speaks of, the definition
+/// if this is its signature, and how many quotes are around.
 #[derive(Clone, Copy, Drop)]
 struct Place {
-    own: Option<usize>,
-    dflt: Option<Option<usize>>,
+    own: Owner,
+    all: Owner,
+    sig: Option<Sig>,
+    quotes: u64,
 }
 
 impl Model for Place {
     ghost Value = { nt.Place };
-    ghost Place = { λ own dflt. record { own = own; dflt = dflt } };
+    ghost Place = { λ own all sig quotes. record { own = own; all = all; sig = sig; quotes = quotes } };
 }
 
-/// Code of `o`'s, outside of a signature (`nt.in_code`).
-fn in_code(o: Option<usize>) -> Place
+/// Code of `o`'s (`nt.in_code`).
+fn in_code(o: Owner) -> Place
     ensures { result ≡ nt.in_code o }
 {
-    Place { own: o, dflt: None }
+    Place { own: o, all: o, sig: None, quotes: 0 }
 }
 
-/// The definition's own code, from a place in its signature (`nt.in_def`).
-fn in_def(s: Place) -> Place
-    ensures { result ≡ nt.in_def s }
+/// Code inside of what is at a place (`nt.inside`).
+fn inside(s: Place) -> Place
+    ensures { result ≡ nt.inside s }
 {
-    match s.dflt {
-        Some(o) => in_code(o),
-        None => s,
-    }
+    Place { own: s.own, all: s.own, sig: None, quotes: s.quotes }
+}
+
+/// Code with `k` quotes around it (`nt.quoted_by`).
+fn quoted_by(s: Place, k: u64) -> Place
+    ensures { result ≡ nt.quoted_by s k }
+{
+    Place { own: s.own, all: s.own, sig: None, quotes: k }
+}
+
+/// A definition's signature, met at a place (`nt.in_sig`).
+fn in_sig(s: Place, m: Sig) -> Place
+    ensures { result ≡ nt.in_sig s m }
+{
+    Place { own: s.own, all: s.own, sig: Some(m), quotes: s.quotes }
+}
+
+/// The code of a definition's body as written (`nt.as_written`).
+fn as_written(m: Sig) -> Owner
+    ensures { result ≡ nt.as_written m }
+{
+    Owner::Methods(m.at, Methods::Written(m.keywords, m.count))
+}
+
+/// A statement of its body (`nt.in_body`).
+fn in_body(m: Sig) -> Place
+    ensures { result ≡ nt.in_body m }
+{
+    Place { own: as_written(m), all: Owner::Methods(m.at, Methods::Every), sig: None, quotes: 0 }
 }
 
 /// The site of the definition under macro calls (`nt.def_site`).
@@ -228,14 +270,166 @@ fn first_rest(n: u64, s: Place, r: Place, rev: Vec<Expr>, out: &mut Vec<Note>)
     }
 }
 
+/// Whether parameters, given the latest first, start with keywords, and how many are positional (`nt.tally`).
+fn tally(rev: &[Expr]) -> (bool, usize)
+    ensures { result ≡ nt.tally (reverse rev.now) }
+{
+    let k = kwd_first(rev);
+    (k, rev.len().saturating_sub(if k { 1 } else { 0 }))
+}
+
+/// The parameters of a call, of an anonymous function, or the one of `x -> …` (`nt.tally_call`).
+fn tally_call(e: &Expr) -> (bool, usize)
+    ensures { result ≡ nt.tally_call e.now }
+{
+    if is_call(e) {
+        let (_, args) = spine(copy_expr(e));
+        let mut ps = args;
+        ps.pop();
+        return tally(&ps);
+    }
+    if doc_root(Head::Tuple, e) {
+        let (_, args) = spine(copy_expr(e));
+        return tally(&args);
+    }
+    (false, 1)
+}
+
+/// The same under a signature's `where` and its return type (`nt.tally_sig`).
+fn tally_sig(e: &Expr) -> (bool, usize)
+    ensures { result ≡ nt.tally_sig e.now }
+{
+    if let Expr::App(p) = e {
+        match &p.0 {
+            Expr::Head(h, _) => {
+                if same_head(*h, Head::Token(TokenKind::KwWhere)) {
+                    return tally_sig(&p.1);
+                }
+            }
+            Expr::App(q) => {
+                if is_where(&p.0) {
+                    return tally_sig(&p.0);
+                }
+                if is_rettype(e) {
+                    return tally_sig(&q.1);
+                }
+            }
+            _ => {}
+        }
+    }
+    tally_call(e)
+}
+
+/// The definition at byte `at` with this signature (`nt.sig_of`).
+fn sig_of(at: usize, e: &Expr) -> Sig
+    ensures { result ≡ nt.sig_of at e.now }
+{
+    let (keywords, count) = tally_sig(e);
+    Sig { at, keywords, count }
+}
+
+/// A definition's body: each of its statements, whose hints are on every method (`nt.body_notes`).
+fn body_notes(n: u64, m: Sig, body: Expr, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.body_notes (nt.notes_in n) m body }
+{
+    if doc_root(Head::Block, &body) {
+        let (_, rev) = spine(body);
+        walk(n, in_body(m), rev, out)
+    } else {
+        notes_in(n, in_body(m), body, out)
+    }
+}
+
 /// A definition at byte `at`: its signature, then its body (`nt.def_notes`).
 fn def_notes(n: u64, s: Place, at: usize, rev: Vec<Expr>, out: &mut Vec<Note>)
     ensures { out.new ≡ out.old ++ nt.def_notes (nt.notes_in n) s at (reverse rev) }
 {
-    if rev.len() == 2 {
-        first_rest(n, Place { own: s.own, dflt: Some(Some(at)) }, in_code(Some(at)), rev, out)
+    if rev.len() != 2 {
+        return walk(n, inside(s), rev, out);
+    }
+    let mut rest = rev;
+    let Some(sig) = rest.pop() else { return };
+    let Some(body) = rest.pop() else { return };
+    let m = sig_of(at, &sig);
+    notes_in(n, in_sig(s, m), sig, out);
+    body_notes(n, m, body, out)
+}
+
+/// Whether a parameter has a default value (`nt.gives_value`).
+fn gives_value(e: &Expr) -> bool
+    ensures { result ≡ nt.gives_value e.now }
+{
+    if let Expr::App(p) = e {
+        if let Expr::App(q) = &p.0 {
+            return match &q.0 {
+                Expr::Kw => true,
+                Expr::Head(h, _) => same_head(*h, Head::Token(TokenKind::Eq)),
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+/// A parameter: its default value is `o`'s code, the rest runs around the definition (`nt.param_notes`).
+fn param_notes(n: u64, s: Place, o: Owner, p: Expr, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.param_notes (nt.notes_in n) s o p }
+{
+    let q = unspec(p);
+    if gives_value(&q) {
+        let (_, rev) = spine(q);
+        first_rest(n, inside(s), in_code(o), rev, out)
     } else {
-        walk(n, in_code(s.own), rev, out)
+        notes_in(n, inside(s), q, out)
+    }
+}
+
+/// The keywords of a signature, the latest first (`nt.keyword_notes`).
+fn keyword_notes(n: u64, s: Place, m: Sig, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.keyword_notes (nt.notes_in n) s m (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(p) => {
+            param_notes(n, s, Owner::Methods(m.at, Methods::Defaulting(m.count)), p, out);
+            keyword_notes(n, s, m, rest, out)
+        }
+        None => {}
+    }
+}
+
+/// Parameters, the last of the definition's, the latest first (`nt.params_notes`).
+fn params_notes(n: u64, s: Place, m: Sig, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.params_notes (nt.notes_in n) s m (reverse rev) }
+{
+    let i = m.count.saturating_sub(rev.len());
+    let mut rest = rev;
+    match rest.pop() {
+        Some(p) => {
+            if doc_root(Head::Parameters, &p) {
+                let (_, ks) = spine(p);
+                keyword_notes(n, s, m, ks, out);
+                params_notes(n, s, m, rest, out)
+            } else {
+                param_notes(n, s, Owner::Methods(m.at, Methods::Lacking(i)), p, out);
+                params_notes(n, s, m, rest, out)
+            }
+        }
+        None => {}
+    }
+}
+
+/// A call's signature: its callee, then its parameters (`nt.call_sig`).
+fn call_sig(n: u64, s: Place, m: Sig, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.call_sig (nt.notes_in n) s m (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(g) => {
+            notes_in(n, inside(s), g, out);
+            params_notes(n, s, m, rest, out)
+        }
+        None => {}
     }
 }
 
@@ -260,19 +454,38 @@ fn returns_type(rev: &[Expr]) -> bool
     is_call(&rev[1])
 }
 
+/// A signature's node: its `where` and its return type around its parameters (`nt.sig_notes`).
+fn sig_notes(n: u64, s: Place, m: Sig, h: Head, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.sig_notes (nt.notes_in n) s m h (reverse rev) }
+{
+    if same_head(h, Head::Token(TokenKind::KwWhere)) {
+        return first_rest(n, s, inside(s), rev, out);
+    }
+    if same_head(h, Head::Token(TokenKind::ColonColon)) & returns_type(&rev) {
+        return first_rest(n, s, in_code(as_written(m)), rev, out);
+    }
+    if same_head(h, Head::Call) {
+        return call_sig(n, s, m, rev, out);
+    }
+    if same_head(h, Head::Tuple) {
+        return params_notes(n, s, m, rev, out);
+    }
+    walk(n, inside(s), rev, out)
+}
+
 /// A note where the macro call `sp` stands (`nt.note_at`).
-fn note_at(o: Option<usize>, w: bool, sp: Span, c: Claim) -> Note
+fn note_at(o: Owner, w: bool, sp: Span, c: Claim) -> Note
     ensures { result ≡ nt.note_at o w sp c }
 {
     Note { owner: o, whole: w, start: sp.start, stop: sp.stop, claim: c }
 }
 
-/// A claim on a whole body, the definition's that it annotates, or on the code around it (`nt.on_def`).
+/// A claim on a whole definition, every method's, or on the code around an expression (`nt.on_def`).
 fn on_def(s: Place, sp: Span, x: &Expr, c: Claim, out: &mut Vec<Note>)
     ensures { out.new ≡ out.old ++ nt.on_def s sp x.now c }
 {
     if fn_def(x) {
-        out.push(note_at(Some(def_site(x)), true, sp, c))
+        out.push(note_at(Owner::Methods(def_site(x), Methods::Every), true, sp, c))
     } else {
         out.push(note_at(s.own, false, sp, c))
     }
@@ -300,27 +513,11 @@ fn alone(s: Place, sp: Span, t: &[u8], rev: &[Expr], out: &mut Vec<Note>)
     ensures { out.new ≡ out.old ++ nt.alone s sp t.now (reverse rev.now) }
 {
     if same(t, b"@_propagate_inbounds_meta") {
-        out.push(note_at(s.own, true, sp, Claim::PropagateInbounds))
+        out.push(note_at(s.all, true, sp, Claim::PropagateInbounds))
     } else if same(t, b"@assume_effects") {
-        out.push(note_at(s.own, true, sp, Claim::Assumes(set_effects(rev, no_effects()))))
+        out.push(note_at(s.all, true, sp, Claim::Assumes(set_effects(rev, no_effects()))))
     } else if purity_name(t) {
-        out.push(note_at(s.own, true, sp, Claim::Assumes(meta_effects(t))))
-    }
-}
-
-/// A parameter under `@nospecialize`: its default value's notes, in a signature (`nt.unspec_notes`).
-fn unspec_notes(n: u64, s: Place, t: &[u8], rev: Vec<Expr>, out: &mut Vec<Note>)
-    ensures { out.new ≡ out.old ++ nt.unspec_notes (nt.notes_in n) s t.now (reverse rev) }
-{
-    if rev.len() != 1 {
-        return;
-    }
-    if !(specialize_name(t) & s.dflt.is_some()) {
-        return;
-    }
-    let mut rest = rev;
-    if let Some(x) = rest.pop() {
-        notes_in(n, s, as_kw(x), out)
+        out.push(note_at(s.all, true, sp, Claim::Assumes(meta_effects(t))))
     }
 }
 
@@ -329,8 +526,7 @@ fn annot_notes(n: u64, s: Place, sp: Span, t: &[u8], rev: Vec<Expr>, k: u64, out
     ensures { out.new ≡ out.old ++ nt.annot_notes (nt.notes_in n) s sp t.now (reverse rev) k }
 {
     if k == 1 {
-        alone(s, sp, t, &rev, out);
-        return unspec_notes(n, s, t, rev, out);
+        return alone(s, sp, t, &rev, out);
     }
     if k == 2 {
         if rev.len() == 0 {
@@ -339,7 +535,7 @@ fn annot_notes(n: u64, s: Place, sp: Span, t: &[u8], rev: Vec<Expr>, k: u64, out
         around(s, sp, t, &rev, &rev[0], out);
         let mut rest = rev;
         let x = rest.remove(0);
-        return notes_in(n, s, x, out);
+        return notes_in(n, inside(s), x, out);
     }
     if k == 4 {
         out.push(note_at(s.own, false, sp, Claim::BoundscheckFlag));
@@ -354,7 +550,7 @@ fn call_notes(n: u64, s: Place, sp: Span, rev: Vec<Expr>, out: &mut Vec<Note>)
     let Some(m) = rest.pop() else { return };
     let Some(t) = macro_name_of(&m) else { return };
     if (atomic_kind(&t) != 0) | same(&t, b"@ccall") {
-        return walk(n, s, rest, out);
+        return walk(n, inside(s), rest, out);
     }
     let k = kind_of(&m, &t, &rest);
     annot_notes(n, s, sp, &t, rest, k, out)
@@ -374,13 +570,13 @@ fn doc_notes(n: u64, s: Place, sp: Span, rev: Vec<Expr>, out: &mut Vec<Note>)
     let mut rest = rev;
     rest.pop();
     if let Some(text) = rest.pop() {
-        notes_in(n, s, text, out);
+        notes_in(n, inside(s), text, out);
     }
     if only {
         return;
     }
     if let Some(x) = rest.pop() {
-        notes_in(n, s, x, out)
+        notes_in(n, inside(s), x, out)
     }
 }
 
@@ -394,13 +590,128 @@ fn macro_notes(n: u64, s: Place, sp: Span, rev: Vec<Expr>, out: &mut Vec<Note>)
     doc_notes(n, s, sp, rev, out)
 }
 
+/// Where the second of some arguments, the latest first, starts (`nt.second_at`).
+fn second_at(rev: &[Expr]) -> usize
+    ensures { result ≡ nt.second_at (reverse rev.now) }
+{
+    let Some((_, rest)) = rev.split_last() else { return 0 };
+    match rest.split_last() {
+        Some((e, _)) => start_of(e),
+        None => 0,
+    }
+}
+
+/// Where a generator's first variable is, by its specs, the latest first (`nt.first_var`).
+fn first_var(rev: &[Expr]) -> usize
+    ensures { result ≡ nt.first_var (reverse rev.now) }
+{
+    let Some((e, _)) = rev.split_last() else { return 0 };
+    if !doc_root(Head::Filter, e) {
+        return start_of(e);
+    }
+    let (_, args) = spine(copy_expr(e));
+    second_at(&args)
+}
+
+/// `x in xs`, each: the variable is the closure `g`'s, the iterator runs around it (`nt.spec_notes`).
+fn spec_notes(n: u64, s: Place, g: Owner, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.spec_notes (nt.notes_in n) s g (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(e) => {
+            let (_, lr) = spine(e);
+            first_rest(n, in_code(g), inside(s), lr, out);
+            spec_notes(n, s, g, rest, out)
+        }
+        None => {}
+    }
+}
+
+/// A filter's condition, a closure of its own, and its specs (`nt.filter_notes`).
+fn filter_notes(n: u64, s: Place, k: usize, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.filter_notes (nt.notes_in n) s k (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(c) => {
+            notes_in(n, in_code(Owner::Filter(k)), c, out);
+            spec_notes(n, s, Owner::Generator(k), rest, out)
+        }
+        None => {}
+    }
+}
+
+/// A generator's iteration (`nt.iter_notes`).
+fn iter_notes(n: u64, s: Place, k: usize, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.iter_notes (nt.notes_in n) s k (reverse rev) }
+{
+    let filtered = match rev.split_last() {
+        Some((e, _)) => doc_root(Head::Filter, e),
+        None => false,
+    };
+    if !filtered {
+        return spec_notes(n, s, Owner::Generator(k), rev, out);
+    }
+    let mut rest = rev;
+    if let Some(e) = rest.pop() {
+        let (_, args) = spine(e);
+        filter_notes(n, s, k, args, out)
+    }
+}
+
+/// A generator: its body, the closure's, then its iteration (`nt.gen_notes`).
+fn gen_notes(n: u64, s: Place, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.gen_notes (nt.notes_in n) s (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(body) => {
+            let k = first_var(&rest);
+            notes_in(n, in_code(Owner::Generator(k)), body, out);
+            iter_notes(n, s, k, rest, out)
+        }
+        None => {}
+    }
+}
+
+/// Whether a generator, the latest of its arguments first, has no condition (`nt.no_filter`).
+fn no_filter(rev: &[Expr]) -> bool
+    ensures { result ≡ nt.no_filter (reverse rev.now) }
+{
+    let Some((_, rest)) = rev.split_last() else { return false };
+    match rest.split_last() {
+        Some((e, _)) => !doc_root(Head::Filter, e),
+        None => false,
+    }
+}
+
+/// `T[body for x in xs, …]`: a loop where it stands, or a type and a generator (`nt.typed_notes`).
+fn typed_notes(n: u64, s: Place, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.typed_notes (nt.notes_in n) s (reverse rev) }
+{
+    if rev.len() != 2 {
+        return walk(n, inside(s), rev, out);
+    }
+    let mut rest = rev;
+    let Some(t) = rest.pop() else { return };
+    let Some(g) = rest.pop() else { return };
+    notes_in(n, inside(s), t, out);
+    if doc_root(Head::Generator, &g) {
+        let (_, args) = spine(copy_expr(&g));
+        if no_filter(&args) {
+            return walk(n, inside(s), args, out);
+        }
+    }
+    notes_in(n, inside(s), g, out)
+}
+
 /// Whether nothing below a head runs as this statement's code (`nt.runs_nowhere`).
 fn runs_nowhere(h: Head) -> bool
     ensures { result ≡ nt.runs_nowhere h }
 {
-    same_head(h, Head::Token(TokenKind::KwQuote))
-        | (same_head(h, Head::Token(TokenKind::KwModule))
-            | (same_head(h, Head::Token(TokenKind::KwBaremodule)) | same_head(h, Head::Token(TokenKind::KwMacro))))
+    same_head(h, Head::Token(TokenKind::KwModule))
+        | (same_head(h, Head::Token(TokenKind::KwBaremodule)) | same_head(h, Head::Token(TokenKind::KwMacro)))
 }
 
 /// A head's notes over its arguments (`nt.head_notes`).
@@ -410,26 +721,60 @@ fn head_notes(n: u64, s: Place, h: Head, sp: Span, rev: Vec<Expr>, out: &mut Vec
     if runs_nowhere(h) {
         return;
     }
+    if same_head(h, Head::Token(TokenKind::KwQuote)) {
+        return walk(n, quoted_by(s, 1), rev, out);
+    }
     if same_head(h, Head::Macrocall) {
         return macro_notes(n, s, sp, rev, out);
     }
     if same_head(h, Head::Token(TokenKind::KwFunction)) | same_head(h, Head::Token(TokenKind::Arrow)) {
         return def_notes(n, s, sp.start, rev, out);
     }
-    if same_head(h, Head::Token(TokenKind::Eq)) {
-        if defines(&rev) {
-            return def_notes(n, s, sp.start, rev, out);
+    if same_head(h, Head::Token(TokenKind::Eq)) & defines(&rev) {
+        return def_notes(n, s, sp.start, rev, out);
+    }
+    if same_head(h, Head::Generator) {
+        return gen_notes(n, s, rev, out);
+    }
+    if same_head(h, Head::TypedComprehension) {
+        return typed_notes(n, s, rev, out);
+    }
+    walk(n, inside(s), rev, out)
+}
+
+/// One quote more (`nt.deeper`).
+fn deeper(k: u64) -> u64
+    ensures { result ≡ nt.deeper k }
+{
+    if 1152921504606846976 <= k { k } else { k + 1 }
+}
+
+/// A quoted node's: a quote is one more around, and `$` one fewer (`nt.quoted_notes`).
+fn quoted_notes(n: u64, s: Place, h: Expr, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.quoted_notes (nt.notes_in n) s h (reverse rev) }
+{
+    if let Expr::Head(hd, _) = h {
+        if same_head(hd, Head::Token(TokenKind::KwQuote)) {
+            return walk(n, quoted_by(s, deeper(s.quotes)), rev, out);
         }
-        return walk(n, s, rev, out);
-    }
-    if same_head(h, Head::Token(TokenKind::KwWhere)) {
-        return first_rest(n, s, in_code(s.own), rev, out);
-    }
-    if same_head(h, Head::Token(TokenKind::ColonColon)) {
-        let r = if returns_type(&rev) { in_def(s) } else { in_code(s.own) };
-        return first_rest(n, s, r, rev, out);
+        if same_head(hd, Head::Token(TokenKind::Dollar)) {
+            return walk(n, quoted_by(s, s.quotes.saturating_sub(1)), rev, out);
+        }
     }
     walk(n, s, rev, out)
+}
+
+/// A node's by its head, or a signature's (`nt.plain_notes`).
+fn plain_notes(n: u64, s: Place, h: Expr, rev: Vec<Expr>, out: &mut Vec<Note>)
+    ensures { out.new ≡ out.old ++ nt.plain_notes (nt.notes_in n) s h (reverse rev) }
+{
+    match h {
+        Expr::Head(hd, sp) => match s.sig {
+            Some(m) => sig_notes(n, s, m, hd, rev, out),
+            None => head_notes(n, s, hd, sp, rev, out),
+        },
+        _ => walk(n, inside(s), rev, out),
+    }
 }
 
 /// An expression's notes at a place, after `out`'s (`nt.notes_in`), with `n` levels of nesting left.
@@ -440,10 +785,10 @@ fn notes_in(n: u64, s: Place, e: Expr, out: &mut Vec<Note>)
         return;
     }
     let (h, rev) = spine(e);
-    match h {
-        Expr::Head(hd, sp) => head_notes(n - 1, s, hd, sp, rev, out),
-        Expr::Kw => first_rest(n - 1, s, in_def(s), rev, out),
-        _ => walk(n - 1, s, rev, out),
+    if s.quotes == 0 {
+        plain_notes(n - 1, s, h, rev, out)
+    } else {
+        quoted_notes(n - 1, s, h, rev, out)
     }
 }
 
@@ -453,7 +798,7 @@ pub fn notes_of(e: &Expr) -> Vec<Note>
     ensures { result ≡ nt.notes_of e.now }
 {
     let mut out: Vec<Note> = Vec::new();
-    notes_in(1152921504606846976, in_code(None), copy_expr(e), &mut out);
+    notes_in(1152921504606846976, in_code(Owner::Top), copy_expr(e), &mut out);
     out
 }
 

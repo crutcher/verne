@@ -47,9 +47,12 @@ they claim is kept beside it, unproved:
 |---|---|
 | `Effects` | The settings of `@assume_effects`, one flag each, in the order of rc2's `EffectsOverride`. A flag is a claim of the program's; `false` is no claim. |
 | `Claim` | One annotation's claim: `Assumes(Effects)`, `Inbounds`, `Boundscheck`, `BoundscheckFlag` (`Base.@_boundscheck`), `PropagateInbounds`. |
-| `Note` | A claim and where it holds: `owner`, the `site` of the code it speaks of (`None`: the statement's own); `whole`, that code or a part of it; the annotation's bytes. |
+| `Owner`, `Methods` | Whose code a note speaks of: the statement's own (`Top`); some of the methods made from the definition at a byte, their `site`; or a generator's closure, of its body or its condition. `Methods` says which: every one, the one with the body as written, those that lack positional argument `i`, or those that evaluate the keywords' default values. |
+| `Note` | A claim and where it holds: its `owner`; `whole`, that code or a part of it; the annotation's bytes. |
 | `Noted` | An `XCode` and its notes. |
-| `notes_at(site, ns)` | The notes with this site, in order. |
+| `positional(ci)`, `is_kw_body(ci)` | A method's place among its definition's, by its slots' names: how many positional arguments it takes, and whether it's the keyword body. |
+| `owns(o, ci)` | Whether `o` is this body's owner. No body is a generator's closure yet: lowering doesn't make them. |
+| `notes_at(ci, ns)` | The notes that this body owns, in order. |
 | `noted(ns, ci)`, `noted_all(ns, cs)` | Lowering's code embedded, with its own notes out of a statement's. |
 | `erase_noted(x)`, `erase_noted_all(xs)` | Back to `CodeInfo`, the notes dropped. |
 | `codes_of(xs)` | The code alone, as a run takes it. |
@@ -60,7 +63,12 @@ it; a note doesn't change for it.
 
 `lemmas/Notes.antt`: `erase_noted-noted` and `erase_noted_all-noted_all` (dropping the notes gives lowering's
 code back), `codes_of-noted_all` (the code beside them is `embed_all`'s), `noted_all-at` (body `b`),
-`notes-same-site` (two bodies of one definition have the same notes) and `notes_at-append`.
+`notes_at-own` (a body has no note that it doesn't own), `lacking-given` and `lacking-lacks` (a default value's notes
+are on the methods that lack the argument, and on no other), `written-given` and `written-defaulting` (never on the one
+with the body as written) and `notes_at-append`.
+
+A parameter that a program names like one of lowering's own slots, as in `f(var"#self#")`, misleads `positional`, and
+a claim can then be on the wrong method of that definition or on none.
 
 ### Exported lemmas (`lemmas/Embed.antt`, #1691)
 
