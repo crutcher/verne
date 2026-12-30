@@ -1,0 +1,122 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Restore ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.Option use Option, some, none
+from native.Bool use leb
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌, subst
+from Rattle.Engine use Decision, Row, take, leave, Result, run, target, Certified
+from Rattle.Compiler use play, World
+from Rattle.Rule use push, Context
+from Rattle.Replay use drop, replay
+from Rattle.Bridge use save, output, code
+from Rattle.eval.specs.EvalIr use State, Suspended, refusing
+from Rattle.eval.specs.Lemmas.Machine use above
+from Rattle.playback.specs use patch, issue, continuing
+use Rattle.playback.specs as p
+from Rattle.plan.specs.Commands use Slots, commands
+use Rattle.verified.specs.Walk as w
+
+mod _ {P X : Type 0} (same : P → P → Bool) (step : X → Decision P X) where
+  -- Recover the two costs from a snapshot by asking the same word
+  -- function again. Every retained entry really took its tagged path.
+  abbrev pub Issued : List (P × X) → Type 0
+  Issued [] = Unit
+  Issued (a ∷ l) = ((r : Row P X) × (step a.1 ≡ take r) × (a.0 ≡ r.tag)) × Issued l
+
+  keep : (t : P) (l : List (P × X)) → Issued l → Issued (drop same t l)
+  keep t [] h = tt
+  keep t (a ∷ l) h =
+    let ih = keep t l h.1 in
+    elim (same t a.0) as (λ b. Issued (elim b [
+      | true ↦ drop same t l
+      | false ↦ a ∷ drop same t l ])) [
+      | true ↦ ih
+      | false ↦ (h.0, ih) ]
+
+  abbrev fresh : X → List (P × X) → Row P X → List (P × X)
+  fresh x l r = (r.tag, x) ∷ drop same r.tag l
+
+  abbrev rest : X → List (P × X) → ℕ → Decision P X → Result P X
+  rest x l f d = record { locals = x; saved = l; remaining = f; turns = 0; moves = 0;
+    exit = elim d [ | leave e ↦ some e | take r ↦ none ] }
+
+  abbrev bill : ℕ → Result P X → Result P X
+  bill n z = record z { turns = suc z.turns; moves = n + z.moves }
+
+  abbrev advance : ℕ → X → List (P × X) → ℕ → ℕ → Decision P X → Result P X
+  advance k x l f b d = elim d [
+    | leave e ↦ rest x l f (leave e)
+    | take r ↦ cond (leb r.fuel f && leb r.steps b)
+      (bill r.steps (run same step k r.next (fresh x l r) (f - r.fuel) (b - r.steps)))
+      (rest x l f (take r)) ]
+
+  pub issued : (k : ℕ) (x : X) (l : List (P × X)) (f b : ℕ) →
+    Issued l → Issued (run same step k x l f b).saved
+  issued zero x l f b old = old
+  issued (suc k) x l f b old =
+    elim (step x) as (λ d. step x ≡ d → Issued (advance k x l f b d).saved) [
+      | leave e ↦ λ h. old
+      | take r ↦ λ h.
+        let z = run same step k r.next (fresh x l r) (f - r.fuel) (b - r.steps) in
+        elim (leb r.fuel f && leb r.steps b) as (λ q.
+          Issued (cond q (bill r.steps z) (rest x l f (take r))).saved) [
+          | true ↦ issued k r.next (fresh x l r) (f - r.fuel) (b - r.steps)
+              ((r, h, refl), keep r.tag l old)
+          | false ↦ old ]
+    ] refl
+
+mod _ {P X O W : Type 0} (tag : P → ℕ) (put : X → W)
+      (same : P → P → Bool) (step : X → Decision P X) (paint : P → X → O → O)
+      (machine : W → w.Row W) (row : (x : X) → machine (put x) ≡ code tag put x (step x))
+      (pack : W → Slots) (c : Context) (head : X → O → ℕ → State)
+      (world : World same step paint c head) (cs : List Suspended)
+      (reset : (x : X) (o : O) (f : ℕ) (y : X) (g : ℕ) →
+        patch (pack (put y)) g (above cs (head x o f)) ≡ above cs (head y o g)) where
+
+  abbrev doPlan : List (P × X) → State → Option State
+  doPlan l = p.play (push c cs).room c.top c.bodies (commands machine pack (save tag put l))
+
+  -- Only initialized words in the frame and the fuel change between
+  -- visits. A replay spends exactly its own fuel, leaving zero.
+  single : (x y : X) (f : ℕ) (o : O) (t : P) (r : Row P X) →
+    step y ≡ take r → t ≡ r.tag →
+    issue (push c cs).room c.top c.bodies
+      ((machine (put y)).3, (machine (put y)).4, pack (put y))
+      (some (above cs (head x o f))) ≡ some (above cs (head r.next (paint t y o) 0))
+  single x y f o t r eq te =
+    let cert = subst (Certified c head paint y) eq (world.1 y) in
+    let z : r.fuel + 0 ≡ r.fuel = omega in
+    let seg = cert.2 o 0 in
+    let heard = play c cs r.steps (head y o (r.fuel + 0)) (head r.next (paint r.tag y o) 0) seg refusing tt in
+    let count = row y ∙ ap (code tag put y) eq in
+    rw (count, te, reset x o f y r.fuel, sym z)
+      (ap (λ a. continuing a.0) heard)
+
+  mod _ (x : X) (o : O) (f : ℕ) where
+    restore : (l : List (P × X)) → Issued same step l →
+      (y : X) × (g : ℕ) × (doPlan l (above cs (head x o f)) ≡
+        some (above cs (head y (replay paint l o) g)))
+    restore [] h = (x, f, refl)
+    restore (a ∷ l) h =
+      let ih = restore l h.1 in
+      let r = h.0.0 in
+      let q = machine (put a.1) in
+      let cmd : p.Command = (q.3, q.4, pack (put a.1)) in
+      (r.next, 0, ap (issue (push c cs).room c.top c.bodies cmd) ih.2 ∙
+       single ih.0 a.1 ih.1 (replay paint l o) a.0 r h.0.1 h.0.2)
+
+    pub complete : (k b : ℕ) →
+      let z = run same step k x [] f b in
+      let out = output tag put k b z in
+      (s : State) ×
+      (p.play (push c cs).room c.top c.bodies (commands machine pack out.1)
+        (above cs (head x o f)) ≡ some s) ×
+      (patch (pack out.0) out.2 s ≡ above cs (target c head paint o z))
+    complete k b =
+      let z = run same step k x [] f b in
+      let h = restore z.saved (issued same step k x [] f b tt) in
+      let t = replay paint z.saved o in
+      (above cs (head h.0 t h.1), h.2, reset h.0 t h.1 z.locals z.remaining)

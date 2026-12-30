@@ -5,6 +5,7 @@ import { analyse } from "./native/compile";
 const operations: Record<string, string> = {
   "+": "i.add", "-": "i.sub", "*": "i.mul", "<": "i.less", "==": "eqb",
   "&": "i.band", "|": "i.bor", "%": "i.rem", div: "i.quot",
+  "<<": "i.shl", ">>": "i.sshr", ">>>": "i.ushr",
 };
 
 function expression(op: string, a: string, b: string, flags = false) {
@@ -50,6 +51,7 @@ unfoldCall op vs false z = refl
     ["add", "+", 1], ["sub", "-", 2], ["mul", "*", 3], ["band", "&", 9],
     ["bor", "|", 10], ["equal", "==", 15], ["flags", "==", 15],
     ["less", "<", 16], ["greater", ">", 0],
+    ["shl", "<<", 12], ["sshr", ">>", 13], ["ushr", ">>>", 14],
   ] as const) {
     const flags = name === "flags";
     const type = flags ? "Bool" : "ℕ";
@@ -178,7 +180,7 @@ cold x o f =
   if (warm) {
     const x0 = record(keys.map(j => "a" + j + " = " + (bool(j) ? "false" : "0")));
     put(`
-abbrev start : X → Old → Bool → ℕ → e.State
+abbrev pub start : X → Old → Bool → ℕ → e.State
 start x o false f = cold x o f
 start x o true f =
   let m = cold x o f in
@@ -206,10 +208,10 @@ locals n = ${record(keys.map(j => `a${j} = elim (get_or (setup n).slots ${j - 1}
 abbrev pub initial : ℕ → Old
 initial n = ${record([...old.map(j => `s${j} = get_or (setup n).slots ${j - 1} none`), ...values.map(j => `v${j} = get_or (setup n).values ${j - 1} none`), ...(warm ? ["warm = false"] : [])])}
 
-pub entry : (n f : ℕ) → Segment (site 1 (call n)) ${head + 1} (caller n f)
+pub entry : (d n f : ℕ) → Segment (site (suc d) (call n)) ${head + 1} (caller n f)
   (above (saved n f) (head (locals n) (initial n) f))
 unfolding compute
-entry n f S fa s = checked (site 1 (call n)) fa ${head + 1} (caller n f) s
+entry d n f S fa s = checked (site (suc d) (call n)) fa ${head + 1} (caller n f) s
   (above (saved n f) (head (locals n) (initial n) f)) s refl
 
 abbrev branch : ℕ → ℕ → e.State → Bool → e.State
