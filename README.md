@@ -468,6 +468,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/types.md](docs/design/types.md) | Types without variables: Julia's subtyping, surveyed from its source, and the design |
 | [docs/design/parametric.md](docs/design/parametric.md) | Parametric types and `where`: the survey and the plan for M9 |
 | [docs/design/collections.md](docs/design/collections.md) | `Pair`, `NamedTuple`, `Dict`, `Set`, `IdDict` and hashing: which output depends on hash values, and the layers for M9 |
+| [docs/design/arrays.md](docs/design/arrays.md) | Arrays for M8: `Vector`, `Memory`, the iteration and indexing protocols and comprehensions, surveyed from Julia 1.14, and the layers |
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/keywords.md](docs/design/keywords.md) | Keyword methods: the body method, plain methods and keyword sorters rc1 lowers a definition to, and the layers for #1851 |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
@@ -486,6 +487,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/stdlib-inventory.md](docs/design/stdlib-inventory.md) | The same for each package of Julia 1.14's `stdlib/`, in-tree and pinned |
 | [adr/](adr/README.md) | The decisions that shape how Verne is built, one folder each |
 | [variants/](variants/README.md) | Where Verne fixes a Julia bug instead of copying it, and the fixes in the fork of Julia |
+| [docs/frontier/](docs/frontier/README.md) | The research frontier: the RFCs, their reviews and the research behind them, kept as the record the design pages cite |
 
 ### The specifications and how they are checked
 
@@ -502,6 +504,12 @@ from [crates/README.md](crates/README.md).
 | [tests/conformance/treeform/](tests/conformance/treeform/README.md) | The parser's expected trees, read and written back by a proved reader |
 | [tests/drivers/](tests/drivers/README.md) | The number libraries' drivers for the differential tests |
 | [tests/driver/](tests/driver/README.md) | The proved IO and number text that the drivers share |
+| [tests/conformance/profiles/](tests/conformance/profiles/README.md) | The Julias an expectation can be written for, and the files that differ by profile |
+| [tests/conformance/multi/](tests/conformance/multi/README.md) | Programs of more than one file, run through `include` |
+| [tests/conformance/broken_pipe/](tests/conformance/broken_pipe/README.md) | Programs whose writes fail, and the errors Julia reports for them |
+| [tests/conformance/julia_tests/](tests/conformance/julia_tests/README.md) | Julia's own tests, taken apart into small conformance programs |
+| [tests/refusals/](tests/refusals/README.md) | The refusal codes: each site where Verne refuses a program, and the issue that would lift it |
+| [docs/julia-versions.md](docs/julia-versions.md) | The ledger of differences between Julia versions that Verne's expectations meet |
 
 ### Contributing
 
@@ -529,6 +537,9 @@ from [crates/README.md](crates/README.md).
 |---|---|
 | [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Building the Rattle compiler from source, and the pinned version |
 | [docs/RESEARCH_WATCH.md](docs/RESEARCH_WATCH.md) | Outside work to search and re-check (Rattle ecosystem, Wasm, pre-built toolchains, Julia), with the issue each feeds |
+| [docs/julia-bump.md](docs/julia-bump.md) | The playbook for moving Verne to another reference Julia |
+| [docs/PACKAGING.md](docs/PACKAGING.md) | How the crates become packages other Rattle projects can depend on |
+| [tests/bench/](tests/bench/README.md) | Programs to time under `verne` and Julia |
 | [tools/README.md](tools/README.md) | The programs that build, check and track Verne, and when to reach for each |
 | [tools/typescript/README.md](tools/typescript/README.md) | The TypeScript tools, run by Bun, where the Python tools are moving |
 
