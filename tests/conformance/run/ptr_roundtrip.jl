@@ -16,3 +16,9 @@ r = Core.Intrinsics.bitcast(Ptr{Int64}, i)
 println(r === p, " ", Core.Intrinsics.bitcast(UInt, r) == u, " ", typeof(q))
 s = Core.Intrinsics.bitcast(Ptr{Int64}, u + 0x8)
 println(unsafe_load(s) == h.b, " ", Core.Intrinsics.bitcast(UInt, s) - u == 8)
+# Retyped and moved (#3380 K3): `bitcast(Ptr{U}, p)` keeps the cell and offset; `add_ptr` and `sub_ptr` move
+# it by bytes, asking nothing.
+b = Core.Intrinsics.bitcast(Ptr{UInt8}, p)
+println(typeof(b), " ", Core.Intrinsics.bitcast(Ptr{Int64}, b) === p, " ", Core.Intrinsics.bitcast(UInt, b) == u)
+t = Core.Intrinsics.add_ptr(p, UInt(8))
+println(unsafe_load(t) == h.b, " ", t === s, " ", Core.Intrinsics.sub_ptr(t, UInt(8)) === p)
