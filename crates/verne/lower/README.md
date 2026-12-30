@@ -653,7 +653,7 @@ refinement theorem (`Supp … = ⊥`).
 is bound), is 1.14's `type declarations for global variables must be at top level, not inside a function`
 (`global_type_fn`); elsewhere scope resolution binds `T`'s value to `#gtype` (`gtype_ssa`) around
 `r_gtype x`, which `cmp` lowers to `declare_global x o` and `latestworld`, its value `nothing`
-(`gtype_node`). A typed local is refused until #2080. Eval converts each later assignment to the global's
+(`gtype_node`). A typed local is #2080's ("Typed locals", above). Eval converts each later assignment to the global's
 type (`store_typed`), and `reval`'s `store_global` does the same, so the refinement theorem covers an
 assignment to a typed global. Both check the binding's kind at their version (`find_at`, the frame's and
 `RState.at`, #3373), which Refine's `Agree` makes the same; the declaration itself is outside it (`Supp … = ⊥`, #975).

@@ -13,7 +13,7 @@ place, this is just another climb surface"). An entry is added when a ranked tes
 reaches it, by the recipe below. No table is generated up front.
 
 **Use it when** a run should answer foreign calls as the reference platform does: the `verne` binary,
-conformance, the difftests and the Base inventory, once #2481 picks the binding by profile.
+conformance, the difftests and the Base inventory, which pick the binding by profile (#2481).
 
 **Not for** what eval does with a reply, or how a request is built: those are `eval::foreign`'s. Not for
 entries that need a model eval doesn't have yet: a raw pointer (survey #2486), a callback into Julia

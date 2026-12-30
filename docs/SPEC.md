@@ -117,14 +117,18 @@ values, output, errors
 |---|---|
 | `crates/verne/lexer` | Bytes, UTF-8 and Unicode classes, tokens and the lexer |
 | `crates/verne/syntax` | The syntax tree and the parser, over `crates/verne/lexer`'s tokens |
+| `crates/verne/syntax_treeform` | The parser's tree as JuliaSyntax's `SyntaxNode` shows it, in the `.tree` form |
 | `crates/verne/ast` | Julia's `Expr` from the syntax tree, as JuliaSyntax builds it |
 | `crates/math/nat`, `crates/math/bigint`, `crates/math/bigfloat` | Numbers of any size: naturals, Julia's `BigInt` and `BigFloat` |
 | `crates/verne/types` | Julia's types, the subtype relation and type intersection as dispatch needs it |
 | `crates/heap` | The object store, value layout and the garbage collector |
 | `crates/verne/ir` | The IR, Julia's untyped lowered `CodeInfo`, and its well-formedness |
+| `crates/verne/xir` | The compiler stage's IR: `ir`'s `CodeInfo` and statement kinds of its own (RFC 13) |
 | `crates/verne/lower` | Scope resolution and lowering from the AST to IR |
 | `crates/verne/dispatch` | Method tables, and the entry a call runs (#640) |
 | `crates/verne/eval` | The interpreter; calls through `dispatch` (#641) |
+| `crates/verne/semantics` | A run's semantics, set per target: Verne's own resource limits (RFC 12), the evaluator, tail calls and the platform whose binding answers foreign calls |
+| `crates/verne/platform` | The reference platform's foreign-call binding, answering `ccall`s as Julia does on Linux x86-64 (ADR 0010) |
 | `crates/verne/base` | Builtin functions, and the prelude written in Julia |
 | `crates/verne/cli` | The `verne` executable: run a file, or a REPL |
 | `tests/conformance` | Julia programs with the output that reference Julia gives |
