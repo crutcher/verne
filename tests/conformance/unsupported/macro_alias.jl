@@ -1,4 +1,4 @@
-# Lifted by: #3030
+# Lifted by: #1448
 # Julia 1.14.0-rc2 prints true.
 using Base: @isdefined as @inbounds
 x = 17

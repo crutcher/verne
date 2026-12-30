@@ -52,8 +52,8 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
     which line each answer is for. `Respond` is [`driver`](../../driver)'s, given bigint's reply
     (#2418). The proofs are in `proofs/Respond.antt`: each loop keeps what is written (or read) so far in
     front of what the rest will give, and each step is one of driver's lemmas.
-- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
-  crates under `crates/` today (#1096).
+- **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format; `tools/typescript/src/proof_ledger.ts` reads it as
+  `bigint_driver`'s (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on each kind of operation, against what
   the driver wrote for them when the difftest agreed with Julia, and on the edges the proof made total.
 - **The differential test:** `tools/typescript/src/difftest.ts bigint` builds the driver, runs generated cases

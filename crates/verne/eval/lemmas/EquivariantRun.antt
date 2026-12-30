@@ -1,0 +1,665 @@
+-- The machine's run commutes with renaming its versions (#3540, layer A4c; ADR 0010 case 0008): from a state
+-- renamed by a strictly increasing `σ`, through a binding that can't tell the renaming apart, the run ends as
+-- the original run ends, renamed, and the binding's states stay related. `EquivariantCalls.antt` is the step's
+-- law (`s_step-eqvok`); this file lifts it to the machine's moves and turns, to the run, and to the recursion.
+--
+-- - **A machine state renamed** (`rn_suspended`, `rn_callers`, `rn_pending`, `rn_state`, `rn_result`,
+--   `rn_moved`): a suspended caller's frame, a request record's ask (only a world ask carries a version), the
+--   running machine, and an ending's exception. `moved_m` is a move's machine.
+-- - **A binding blind to the renaming, up to a relation `R` on its states** (`BlindAsk`, `BlindTell`,
+--   `Blind`): from related states, the foreign binding replies to a renamed ask (`rn_ask`: a world ask's
+--   version renamed) as it replies to the ask, renamed (`rn_reply`: a thrown exception's versions), and the
+--   environment binding replies to an event (events carry no version) alike; the states after are related
+--   again. Every environment binding is blind with `R` equality (`blind_tell-eq`); a foreign binding that
+--   ignores a world ask's number and never throws a versioned exception is too; the order-only binding
+--   (#3540 B3) is meant to be, with `s' ≡ map σ s`.
+-- - **A catch keeps the process** (`catch_in-process`, `under-process`, `unwind-process`, `raise-process`),
+--   so a throw's room is its machine's (`room-of`).
+-- - **The moves without a binding** (no hypothesis): `resumed-rn`, `under-rn`, `unwind-rn`, `raise-rn`,
+--   `served-rn`; and with the step's room: `returned_to-rn`, `moved-rn`, `stepped-rn`.
+-- - **The binding's exchanges**: a step's events told (`tell_all-blind`, `failure-fix`, `told-rn`); a request
+--   answered (`taken-rn`, `took-rn`, `decode-rn`, `grant-eqv`, `replied-eqv`, `world_outcome-rn`,
+--   `answered-rn`).
+-- - **A move, a turn and the run**: `move-rn`, `serve-rn`, `turn-rn`, `s_go-rn` (by induction on the turns,
+--   carrying `Aged`'s invariant, the tail shift and `R`), `weight-rn`, and **the run law** `s_run_with-rn`.
+--   Its hypotheses: `Aged`'s invariant and the tail shift at the start, room (`RoomPost`) at the original
+--   run's last machine, a `Blind` binding and related start states.
+-- - **The recursion** (`eval_ir_in_under-rn`): the same, for the root, through `Agree.antt`.
+--
+-- Not here: the tree evaluators' states (A4d), and `Equivalent` (B).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌^◌, ◌-◌, ◌+◌
+from native.Bool use leb, ltb, eqb
+from native.List use get_elem?, take, length, length-map, map-take
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, fun_ext, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Mono use StrictMono, TailShift, tail-up, room-down
+from Rattle.facts.specs.Lemmas.State use done, stop
+from Rattle.facts.specs.Lemmas.Lists use get_elem?-map
+from Rattle.base.specs use Exception, Value, Outcome, ok, thrown, unsupported, stack_overflow, exhausted, undef_var_error, ref
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.Process use Process, Event, Defs
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Store use newest, heap_of, defs_of, store_of, bodies_of, with_bodies, with_heap
+from Rattle.eval.specs.EvalIr use Machine, Frame, Control, Result, finished, out_of_fuel, Asked, ask_call, ask_new, ask_world, ask_resolve, ask_address, SControl,
+    plain, s_call, s_ask, next, jump, returned, Dest, deliver, replied, took, grant, answered, Answers, told_m, failure, trace_m, quiet_m,
+    after_m, Suspended, Pending, State, Moved, going, stopped, resumed, under, unwind, raise, returned_to, suspend, moved, move, serve,
+    turn, s_go, s_run_with, weight, cost, waiting, pend, code_at, stmt_at, body_at, with_frame, with_process, catch_in, s_step, start_at,
+    entry, heap_end, alloc_of, eval_ir_in_under, s_eval_ir_in_under, out_of_calls, catchable, top, handlers, stale, handling
+from Rattle.eval.specs.Foreign use Request, Reply, Ask, Codec, Buffer, taken, decode, decode_at, entry_name, writes_named, write_back, world_outcome
+use Rattle.eval.specs.Foreign as fx
+use Rattle.types.specs.Layout as sl
+from Rattle.types.types use Decl
+from Rattle.eval.specs.Binding use tell_all, Said, wrote, failed
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Lemmas.Aged use mok, sok, Grow, Kept, Ok, callers_ok, frame_ok, aged, and-l, and-r
+from Rattle.eval.specs.Lemmas.AgedRun use sctl_ok, moved_ok, moved-ok, raise-ok, resumed-ok, callers-up, callers-get, callers-take,
+    stepped, told-ok, turn-ok, s_go-ok, start-ok, ok-s_step
+from Rattle.eval.specs.Lemmas.Renaming use rn, rn_frame, rn_machine, rn_exc, rn_out, rn_defs
+from Rattle.eval.specs.Lemmas.Equivariant use Eqv, RoomPost, rn_step, eqv-throw, catch_in-rn
+from Rattle.eval.specs.Lemmas.EquivariantWrites use deliver-eqvok
+from Rattle.eval.specs.Lemmas.EquivariantCalls use rn_asked, rn_scontrol, s_step-eqvok
+from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees
+
+-- ---- A machine state renamed
+
+-- A suspended caller: its frame's versions.
+abbrev pub rn_suspended : (ℕ → ℕ) → Suspended → Suspended
+rn_suspended σ c = record c { frame = rn_frame σ (Suspended.frame c) }
+
+abbrev pub rn_callers : (ℕ → ℕ) → List Suspended → List Suspended
+rn_callers σ cs = map (rn_suspended σ) cs
+
+-- A request record: its ask (a world ask's version).
+abbrev pub rn_pending : (ℕ → ℕ) → Pending → Pending
+rn_pending σ p = record p { request = rn_asked σ (Pending.request p) }
+
+-- The drivers' state: the machine, the callers and the request record; the code, statement and fuel carry none.
+abbrev pub rn_state : (ℕ → ℕ) → State → State
+rn_state σ s = record s { m = rn_machine σ (State.m s); callers = rn_callers σ (State.callers s); pending = opt_map (rn_pending σ) (State.pending s) }
+
+-- How a run ends: an exception's versions.
+abbrev pub rn_result : (ℕ → ℕ) → Result → Result
+rn_result σ (finished o) = finished (rn_out σ o)
+rn_result σ out_of_fuel = out_of_fuel
+
+abbrev pub rn_moved : (ℕ → ℕ) → Moved → Moved
+rn_moved σ (going s) = going (rn_state σ s)
+rn_moved σ (stopped r m) = stopped (rn_result σ r) (rn_machine σ m)
+
+-- A move's machine.
+abbrev pub moved_m : Moved → Machine
+moved_m (going s) = State.m s
+moved_m (stopped r m) = m
+
+-- ---- A binding blind to the renaming
+
+-- An ask renamed: only a world ask carries a version.
+abbrev pub rn_ask : (ℕ → ℕ) → Ask → Ask
+rn_ask σ (fx.world v) = fx.world (σ v)
+rn_ask σ q = q
+
+-- A reply renamed: only a thrown exception can carry a version.
+abbrev pub rn_reply : (ℕ → ℕ) → Reply → Reply
+rn_reply σ (fx.threw y) = fx.threw (rn_exc σ y)
+rn_reply σ r = r
+
+-- The foreign binding, from related states: a renamed ask's reply is the ask's, renamed, and the states after
+-- are related.
+abbrev pub BlindAsk : {S : Type 0} → (ℕ → ℕ) → fx.Answer S → (S → S → Type 0) → Type 0
+BlindAsk {S} σ a R = (s s' : S) (q : Ask) → R s s' → ((a s' (rn_ask σ q)).0 ≡ rn_reply σ (a s q).0) × R (a s q).1 (a s' (rn_ask σ q)).1
+
+-- The environment binding, from related states: an event's reply is the same, and the states after are related.
+abbrev pub BlindTell : {S : Type 0} → bd.Answer S → (S → S → Type 0) → Type 0
+BlindTell {S} a R = (s s' : S) (e : Event) → R s s' → ((a s' e).0 ≡ (a s e).0) × R (a s e).1 (a s' e).1
+
+abbrev pub Blind : {S : Type 0} → (ℕ → ℕ) → Answers S → (S → S → Type 0) → Type 0
+Blind σ fa R = BlindAsk σ fa.0 R × BlindTell fa.1 R
+
+-- Every environment binding is blind with the states equal.
+pub blind_tell-eq : {S : Type 0} (a : bd.Answer S) → BlindTell a (λ x y. x ≡ y)
+blind_tell-eq a s s' e r = (ap (λ z. (a z e).0) (sym r), ap (λ z. (a z e).1) r)
+
+-- ---- The relations a renamed run keeps
+
+-- An action on the drivers' state: its outcome renamed by `rx`, its machine renamed, its binding's states related.
+abbrev pub RnAt : {X S : Type 0} → (ℕ → ℕ) → (X → X) → (S → S → Type 0) → Step X × (Machine × S) → Step X × (Machine × S) → Type 0
+RnAt σ rx R x x' = (x'.0 ≡ rn_step σ rx x.0) × (x'.1.0 ≡ rn_machine σ x.1.0) × R x.1.1 x'.1.1
+
+-- A move or a turn: its outcome renamed, its binding's states related.
+abbrev pub RnMoved : {S : Type 0} → (ℕ → ℕ) → (S → S → Type 0) → Moved × S → Moved × S → Type 0
+RnMoved σ R x x' = (x'.0 ≡ rn_moved σ x.0) × R x.1 x'.1
+
+-- A run: its ending and machine renamed, its binding's states related.
+abbrev pub RnRun : {S : Type 0} → (ℕ → ℕ) → (S → S → Type 0) → Result × (Machine × S) → Result × (Machine × S) → Type 0
+RnRun σ R y y' = (y'.0 ≡ rn_result σ y.0) × (y'.1.0 ≡ rn_machine σ y.1.0) × R y.1.1 y'.1.1
+
+-- ---- A catch keeps the process
+
+
+pub catch_in-process : (y : Exception) (m : Machine) → Machine.process (catch_in y m).1 ≡ Machine.process m
+catch_in-process y m =
+  let G = Machine.process (catch_in y m).1 ≡ Machine.process m in
+  elim (catchable y) as (λ c. catchable y ≡ c → G) [
+    | false ↦ λ ec. grind (ec)
+    | true ↦ λ ec. elim (top (handlers m)) as (λ o. top (handlers m) ≡ o → G) [
+        | none ↦ λ eo. grind (ec, eo)
+        | some h ↦ λ eo. elim (stale h m) as (λ b. stale h m ≡ b → G) [
+            | true ↦ λ es. grind (ec, eo, es)
+            | false ↦ λ es. grind (ec, eo, es)
+          ] refl
+      ] refl
+  ] refl
+
+pub under-process : (c : Suspended) (x : Moved) → Machine.process (moved_m (under c x)) ≡ Machine.process (moved_m x)
+under-process c (going s) = refl
+under-process c (stopped (finished (thrown y)) m) =
+  let k = catch_in-process y (resumed c m) in
+  elim (catch_in y (resumed c m)).0 as (λ z. (catch_in y (resumed c m)).0 ≡ z
+      → Machine.process (moved_m (under c (stopped (finished (thrown y)) m))) ≡ Machine.process m) [
+    | done l ↦ λ e. rw (e) k
+    | stop z ↦ λ e. rw (e) k
+  ] refl
+under-process c (stopped (finished (ok v)) m) = refl
+under-process c (stopped out_of_fuel m) = refl
+
+pub unwind-process : (y : Exception) (cs : List Suspended) (m : Machine) → Machine.process (moved_m (unwind y cs m)) ≡ Machine.process m
+unwind-process y [] m = refl
+unwind-process y (c ∷ cs) m = under-process c (unwind y cs m) ∙ unwind-process y cs m
+
+pub raise-process : (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine)
+    → Machine.process (moved_m (raise k f cs y m)) ≡ Machine.process m
+raise-process k f cs y m =
+  let h = catch_in-process y m in
+  elim (catch_in y m).0 as (λ z. (catch_in y m).0 ≡ z → Machine.process (moved_m (raise k f cs y m)) ≡ Machine.process m) [
+    | done l ↦ λ e. rw (e) h
+    | stop z ↦ λ e. rw (e) (unwind-process z cs (catch_in y m).1 ∙ h)
+  ] refl
+
+-- Room is the process's.
+pub room-of : (σ : ℕ → ℕ) (a b : Machine) → Machine.process a ≡ Machine.process b → RoomPost σ b → RoomPost σ a
+room-of σ a b e rp = subst (λ p. suc (σ (newest p)) < 2 ^ 64) (sym e) rp
+
+-- A move's outcome, no older than `v` (`AgedRun`'s `moved_ok`), has its machine no older.
+pub moved-le : (v : ℕ) (x : Moved) → moved_ok v x ≡ true → v ≤ newest (Machine.process (moved_m x))
+moved-le v (going s) h = let a : leb v (newest (Machine.process (State.m s))) ≡ true = and-r (sok s) (leb v (newest (Machine.process (State.m s)))) h in grind (a)
+moved-le v (stopped r m) h = let a : leb v (newest (Machine.process m)) ≡ true = and-r (mok m) (leb v (newest (Machine.process m))) h in grind (a)
+
+-- ---- The moves without a binding
+
+pub resumed-rn : (σ : ℕ → ℕ) (c : Suspended) (m : Machine) → resumed (rn_suspended σ c) (rn_machine σ m) ≡ rn_machine σ (resumed c m)
+resumed-rn σ c m = refl
+
+-- A caller tried: a catch, renamed with no hypothesis (`catch_in-rn`).
+pub under-rn : (σ : ℕ → ℕ) (c : Suspended) (x : Moved) → under (rn_suspended σ c) (rn_moved σ x) ≡ rn_moved σ (under c x)
+under-rn σ c (going s) = refl
+under-rn σ c (stopped (finished (thrown y)) m) =
+  let h = catch_in-rn σ y (resumed c m) in
+  elim (catch_in y (resumed c m)).0 as (λ z. (catch_in y (resumed c m)).0 ≡ z
+      → under (rn_suspended σ c) (rn_moved σ (stopped (finished (thrown y)) m)) ≡ rn_moved σ (under c (stopped (finished (thrown y)) m))) [
+    | done l ↦ λ e. grind (h, e)
+    | stop z ↦ λ e. grind (h, e)
+  ] refl
+under-rn σ c (stopped (finished (ok v)) m) = refl
+under-rn σ c (stopped out_of_fuel m) = refl
+
+pub unwind-rn : (σ : ℕ → ℕ) (y : Exception) (cs : List Suspended) (m : Machine)
+    → unwind (rn_exc σ y) (rn_callers σ cs) (rn_machine σ m) ≡ rn_moved σ (unwind y cs m)
+unwind-rn σ y [] m = refl
+unwind-rn σ y (c ∷ cs) m = ap (under (rn_suspended σ c)) (unwind-rn σ y cs m) ∙ under-rn σ c (unwind y cs m)
+
+pub raise-rn : (σ : ℕ → ℕ) (k f : ℕ) (cs : List Suspended) (y : Exception) (m : Machine)
+    → raise k f (rn_callers σ cs) (rn_exc σ y) (rn_machine σ m) ≡ rn_moved σ (raise k f cs y m)
+raise-rn σ k f cs y m =
+  let h = catch_in-rn σ y m in
+  elim (catch_in y m).0 as (λ z. (catch_in y m).0 ≡ z → raise k f (rn_callers σ cs) (rn_exc σ y) (rn_machine σ m) ≡ rn_moved σ (raise k f cs y m)) [
+    | done l ↦ λ e. grind (h, e)
+    | stop z ↦ λ e. grind (h, e, unwind-rn σ z cs (catch_in y m).1)
+  ] refl
+
+-- A callee returned to its caller: the value delivered (`deliver-eqvok`), with room after it.
+pub returned_to-rn : (σ : ℕ → ℕ) → StrictMono σ → (c : Suspended) (cs : List Suspended) (v : Value) (m : Machine) → mok m ≡ true
+    → frame_ok (Suspended.frame c) (newest (Machine.process m)) ≡ true → TailShift (newest (Machine.process m)) σ
+    → RoomPost σ (moved_m (returned_to c cs v m))
+    → returned_to (rn_suspended σ c) (rn_callers σ cs) v (rn_machine σ m) ≡ rn_moved σ (returned_to c cs v m)
+returned_to-rn σ mo c cs v m mk hf ts rp =
+  let D = deliver (Suspended.dest c) v (resumed c m) in
+  let mr = resumed-ok c m mk hf in
+  let G = returned_to (rn_suspended σ c) (rn_callers σ cs) v (rn_machine σ m) ≡ rn_moved σ (returned_to c cs v m) in
+  elim D.0 as (λ z. D.0 ≡ z → G) [
+    | done k ↦ λ e.
+        let rp1 : RoomPost σ D.1 = rw (e) at rp in
+        let d = (deliver-eqvok σ mo (Suspended.dest c) v).1 (resumed c m) mr ts rp1 in
+        grind (e, d)
+    | stop y ↦ λ e.
+        let rp0 : RoomPost σ (moved_m (raise (Suspended.code c) (Suspended.fuel c) cs y D.1)) = rw (e) at rp in
+        let rp1 : RoomPost σ D.1 = room-of σ D.1 (moved_m (raise (Suspended.code c) (Suspended.fuel c) cs y D.1))
+          (sym (raise-process (Suspended.code c) (Suspended.fuel c) cs y D.1)) rp0 in
+        let d = (deliver-eqvok σ mo (Suspended.dest c) v).1 (resumed c m) mr ts rp1 in
+        let rr = raise-rn σ (Suspended.code c) (Suspended.fuel c) cs y D.1 in
+        grind (e, d, rr)
+  ] refl
+
+-- What a step's control does next.
+pub moved-rn : (σ : ℕ → ℕ) → StrictMono σ → (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k j f : ℕ) (cs : List Suspended)
+    (sc : SControl) (m : Machine) → mok m ≡ true → callers_ok cs (newest (Machine.process m)) ≡ true
+    → TailShift (newest (Machine.process m)) σ → RoomPost σ (moved_m (moved lim ci bs k j f cs sc m))
+    → moved lim ci bs k j f (rn_callers σ cs) (rn_scontrol σ sc) (rn_machine σ m) ≡ rn_moved σ (moved lim ci bs k j f cs sc m)
+moved-rn σ mo lim ci bs k j f cs (plain next) m mk hc ts rp = refl
+moved-rn σ mo lim ci bs k j f cs (plain (jump l)) m mk hc ts rp = refl
+moved-rn σ mo lim ci bs k j f cs (plain (returned v)) m mk hc ts rp =
+  let ln = length-map cs (rn_suspended σ) in
+  let gm = get_elem?-map (rn_suspended σ) cs (length cs - 1) in
+  let tm = map-take (rn_suspended σ) (length cs - 1) cs in
+  let G = moved lim ci bs k j f (rn_callers σ cs) (rn_scontrol σ (plain (returned v))) (rn_machine σ m)
+      ≡ rn_moved σ (moved lim ci bs k j f cs (plain (returned v)) m) in
+  elim (get_elem? cs (length cs - 1)) as (λ o. get_elem? cs (length cs - 1) ≡ o → G) [
+    | none ↦ λ e. grind (ln, gm, e)
+    | some c ↦ λ e.
+        let rp1 : RoomPost σ (moved_m (returned_to c (take (length cs - 1) cs) v m)) = rw (e) at rp in
+        let rt = returned_to-rn σ mo c (take (length cs - 1) cs) v m mk (callers-get cs (newest (Machine.process m)) (length cs - 1) c hc e) ts rp1 in
+        grind (ln, gm, tm, e, rt)
+  ] refl
+moved-rn σ mo lim ci bs k j f cs (s_call b fr dst) m mk hc ts rp =
+  let ln = length-map cs (rn_suspended σ) in
+  let ma = map-append (rn_suspended σ) cs (suspend k j f m dst ∷ []) in
+  let r1 = raise-rn σ k f cs unsupported m in
+  let r2 = raise-rn σ k f cs stack_overflow m in
+  grind (ln, ma, r1, r2)
+moved-rn σ mo lim ci bs k j f cs (s_ask q dst) m mk hc ts rp = refl
+
+-- A move's outcome is no older than the machine its step left (`AgedRun`'s `moved-ok`, `raise-ok`).
+pub stepped-le : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (s : State) (r : Step SControl × Machine)
+    → callers_ok (State.callers s) (newest (Machine.process (State.m s))) ≡ true → Kept sctl_ok (State.m s) r
+    → newest (Machine.process r.1) ≤ newest (Machine.process (moved_m (stepped lim ci bs f s r)))
+stepped-le lim ci bs f s (done sc, m1) hc h =
+  let g : Grow (State.m s) m1 ≡ true = and-l (Grow (State.m s) m1) (sctl_ok sc m1) h in
+  let le : leb (newest (Machine.process (State.m s))) (newest (Machine.process m1)) ≡ true = and-r (mok m1) (leb (newest (Machine.process (State.m s))) (newest (Machine.process m1))) g in
+  moved-le (newest (Machine.process m1)) (moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc m1)
+    (moved-ok lim ci bs (State.code s) (State.pc s) f (State.callers s) sc m1 (and-l _ _ (and-l _ _ h))
+      (callers-up (State.callers s) (newest (Machine.process (State.m s))) (newest (Machine.process m1)) hc le) (and-r _ _ h))
+stepped-le lim ci bs f s (stop y, m1) hc h =
+  moved-le (newest (Machine.process m1)) (raise (State.code s) f (State.callers s) y m1)
+    (raise-ok (State.code s) f (State.callers s) y m1 (and-l _ _ h)
+      (callers-up (State.callers s) (newest (Machine.process (State.m s))) (newest (Machine.process m1)) hc (and-r _ _ h)))
+
+-- What `move` does with a step's outcome, renamed.
+pub stepped-rn : (σ : ℕ → ℕ) → StrictMono σ → (lim : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (s : State) (r : Step SControl × Machine)
+    → callers_ok (State.callers s) (newest (Machine.process (State.m s))) ≡ true → Kept sctl_ok (State.m s) r
+    → TailShift (newest (Machine.process (State.m s))) σ → RoomPost σ (moved_m (stepped lim ci bs f s r))
+    → stepped lim ci bs f (rn_state σ s) (rn_step σ (rn_scontrol σ) r.0, rn_machine σ r.1) ≡ rn_moved σ (stepped lim ci bs f s r)
+stepped-rn σ mo lim ci bs f s (done sc, m1) hc h ts rp =
+  let g : Grow (State.m s) m1 ≡ true = and-l (Grow (State.m s) m1) (sctl_ok sc m1) h in
+  let lb : leb (newest (Machine.process (State.m s))) (newest (Machine.process m1)) ≡ true = and-r (mok m1) (leb (newest (Machine.process (State.m s))) (newest (Machine.process m1))) g in
+  let le : newest (Machine.process (State.m s)) ≤ newest (Machine.process m1) = grind (lb) in
+  moved-rn σ mo lim ci bs (State.code s) (State.pc s) f (State.callers s) sc m1 (and-l _ _ (and-l _ _ h))
+    (callers-up (State.callers s) (newest (Machine.process (State.m s))) (newest (Machine.process m1)) hc (and-r _ _ (and-l _ _ h)))
+    (tail-up (newest (Machine.process (State.m s))) (newest (Machine.process m1)) σ le ts) rp
+stepped-rn σ mo lim ci bs f s (stop y, m1) hc h ts rp = raise-rn σ (State.code s) f (State.callers s) y m1
+
+-- A request record served, from the answer's outcome: no hypothesis.
+abbrev pub served : State → Step Control × Machine → Moved
+served st r = elim r.0 [
+  | done c ↦ going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st; m = r.1; callers = State.callers st; pending = none })
+  | stop y ↦ raise (State.code st) (State.fuel st) (State.callers st) y r.1
+]
+
+pub served-rn : (σ : ℕ → ℕ) (st : State) (r : Step Control × Machine)
+    → served (rn_state σ st) (rn_step σ (λ c. c) r.0, rn_machine σ r.1) ≡ rn_moved σ (served st r)
+served-rn σ st (done c, m1) = refl
+served-rn σ st (stop y, m1) = raise-rn σ (State.code st) (State.fuel st) (State.callers st) y m1
+
+-- ---- A step's events told
+
+pub tell_all-blind : {S : Type 0} (a : bd.Answer S) (R : S → S → Type 0) → BlindTell a R → (s s' : S) (es : List Event) → R s s'
+    → ((tell_all a s' es).0 ≡ (tell_all a s es).0) × R (tell_all a s es).1 (tell_all a s' es).1
+unfolding tell_all
+tell_all-blind a R bt s s' [] r = (refl, r)
+tell_all-blind a R bt s s' (e ∷ es) r =
+  let h = bt s s' e r in
+  let ih = tell_all-blind a R bt (a s e).1 (a s' e).1 es h.1 in
+  (ap (λ w. (e, w) ∷ (tell_all a (a s' e).1 es).0) h.0 ∙ ap (λ t. (e, (a s e).0) ∷ t) ih.0, ih.1)
+
+-- A failed write's exception carries no version.
+pub failure-fix : (σ : ℕ → ℕ) (h : List Said) → opt_map (rn_exc σ) (failure h) ≡ failure h
+unfolding failure
+failure-fix σ [] = refl
+failure-fix σ ((e, wrote) ∷ h) = failure-fix σ h
+failure-fix σ ((e, failed a c) ∷ h) = refl
+
+-- A step's events told to the environment binding: the step's law on the machine quieted (`k`'s `Eqv`), the
+-- events the same (the trace carries no version), so the replies are, and the states after related.
+pub told-rn : {S X : Type 0} (σ : ℕ → ℕ) (fa : Answers S) (R : S → S → Type 0) → BlindTell fa.1 R
+    → (rx : X → X) (k : MS Machine X) → Eqv σ rx k k → (m : Machine) (s s' : S) → R s s' → mok m ≡ true
+    → TailShift (newest (Machine.process m)) σ → RoomPost σ (told_m fa k (m, s)).1.0
+    → RnAt σ rx R (told_m fa k (m, s)) (told_m fa k (rn_machine σ m, s'))
+unfolding told_m
+told-rn σ fa R bt rx k ek m s s' r mk ts rp =
+  let K = k (quiet_m m) in
+  let mq : mok (quiet_m m) ≡ true = grind (mk) in
+  let e : k (rn_machine σ (quiet_m m)) ≡ (rn_step σ rx K.0, rn_machine σ K.1) = ek (quiet_m m) mq ts rp in
+  let es = trace_m K.1 in
+  let tb = tell_all-blind fa.1 R bt s s' es r in
+  let F = failure (tell_all fa.1 s es).0 in
+  let ff = failure-fix σ (tell_all fa.1 s es).0 in
+  let G0 = (told_m fa k (rn_machine σ m, s')).0 ≡ rn_step σ rx (told_m fa k (m, s)).0 in
+  let p0 : G0 = elim F as (λ o. F ≡ o → G0) [
+      | none ↦ λ ef. grind (e, tb.0, ef)
+      | some y ↦ λ ef.
+          let ey : rn_exc σ y ≡ y = ap (λ (o : Option Exception). elim o [ | none ↦ y | some z ↦ z ]) (sym (ap (opt_map (rn_exc σ)) ef) ∙ ff ∙ ef) in
+          grind (e, tb.0, ef, ey)
+    ] refl in
+  (p0, ap (λ x. after_m (trace_m m) x.1) e, subst (λ x. R (tell_all fa.1 s es).1 (tell_all fa.1 s' (trace_m x.1)).1) (sym e) tb.1)
+
+-- ---- A request answered
+
+pub wrote-rn : (σ : ℕ → ℕ) (v : Value) (x : Bool × List pr.Cell) → (rn_out σ (fx.wrote v x).0, (fx.wrote v x).1) ≡ fx.wrote v x
+wrote-rn σ v (true, h) = refl
+wrote-rn σ v (false, h) = refl
+
+-- A call's reply taken: a thrown exception renamed with it; every other outcome carries no version.
+pub taken-rn : (σ : ℕ → ℕ) (dc : Codec) (qs : List Buffer) (g : Bool) (n : List ℕ) (r : Reply) (h : List pr.Cell)
+    → taken dc qs g n (rn_reply σ r) h ≡ (rn_out σ (taken dc qs g n r h).0, (taken dc qs g n r h).1)
+taken-rn σ dc qs g n (fx.returned v []) h = refl
+taken-rn σ dc qs g n (fx.returned v (w ∷ ws)) h =
+  elim (writes_named qs (w ∷ ws)) as (λ b. writes_named qs (w ∷ ws) ≡ b
+      → taken dc qs g n (rn_reply σ (fx.returned v (w ∷ ws))) h ≡ (rn_out σ (taken dc qs g n (fx.returned v (w ∷ ws)) h).0, (taken dc qs g n (fx.returned v (w ∷ ws)) h).1)) [
+    | true ↦ λ e. rw (e) (sym (wrote-rn σ v (write_back dc 0 qs (w ∷ ws) h)))
+    | false ↦ λ e. rw (e) refl
+  ] refl
+taken-rn σ dc qs g n (fx.threw y) h = refl
+taken-rn σ dc qs g n r h = refl
+
+-- The codec reads the definitions' declarations and types, never their table.
+pub decode_at-rn : (σ : ℕ → ℕ) (d : Defs) (c : pr.Cell) (ts ys : List ℕ) (o : Option sl.Lay)
+    → decode_at (rn_defs σ d) c ts ys o ≡ decode_at d c ts ys o
+decode_at-rn σ d c ts ys (some l) = refl
+decode_at-rn σ d c ts ys none = refl
+
+pub decode-rn : (σ : ℕ → ℕ) (d : Defs) → decode (rn_defs σ d) ≡ decode d
+decode-rn σ d = fun_ext (λ c. fun_ext (λ ys.
+  elim (get_elem? (Defs.decls d) (pr.Cell.decl c)) as (λ o. get_elem? (Defs.decls d) (pr.Cell.decl c) ≡ o
+      → decode (rn_defs σ d) c ys ≡ decode d c ys) [
+    | some x ↦ λ e. rw (e) (decode_at-rn σ d c (Decl.ftypes x) ys (sl.fields_layout (Defs.store d) (Defs.decls d) (Decl.ftypes x)))
+    | none ↦ λ e. rw (e) refl
+  ] refl))
+
+pub took-rn : (σ : ℕ → ℕ) (q : Request) (r : Reply) (m : Machine)
+    → took q (rn_reply σ r) (rn_machine σ m) ≡ (rn_out σ (took q r m).0, rn_machine σ (took q r m).1)
+took-rn σ q r m =
+  let p = Machine.process m in
+  let H = heap_of p in
+  let F : Codec → Outcome × Machine = λ D. ((taken D (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) (rn_reply σ r) H).0,
+      with_process (with_heap (taken D (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) (rn_reply σ r) H).1 (rn σ p)) (rn_machine σ m)) in
+  let s1 : took q (rn_reply σ r) (rn_machine σ m) ≡ F (decode (defs_of p)) = ap F (decode-rn σ (defs_of p)) in
+  s1 ∙ ap (λ t. (t.0, with_process (with_heap t.1 (rn σ p)) (rn_machine σ m)))
+    (taken-rn σ (decode (defs_of p)) (Request.buffers q) (Request.global q) (entry_name (Request.entry q)) r H)
+
+-- A new cell's reply taken: the cell pushed, its `Ref` delivered (`deliver-eqvok`), or a refusal.
+pub grant-eqv : (σ : ℕ → ℕ) → StrictMono σ → (c : pr.Cell) (dst : Dest) (r : Reply) → Eqv σ (λ x. x) (grant c dst r) (grant c dst (rn_reply σ r))
+grant-eqv σ mo c dst (fx.granted h) m mk ts rp =
+  let M = with_process (pr.alloc c (Machine.process m)) m in
+  let V = ref (pr.Cell.decl c) h (pr.Cell.name c) in
+  let tg : Grow m M ≡ true = grind (mk) in
+  let G = grant c dst (fx.granted h) (rn_machine σ m) ≡ (rn_step σ (λ x. x) (grant c dst (fx.granted h) m).0, rn_machine σ (grant c dst (fx.granted h) m).1) in
+  (elim (eqb h (heap_end m)) as (λ o. eqb h (heap_end m) ≡ o → RoomPost σ (grant c dst (fx.granted h) m).1 → G) [
+    | true ↦ λ e. rw (e) (λ rp2. (deliver-eqvok σ mo dst V).1 M (and-l _ _ tg) ts rp2)
+    | false ↦ λ e. rw (e) (λ rp2. refl)
+  ] refl) rp
+grant-eqv σ mo c dst (fx.threw y) m mk ts rp = refl
+grant-eqv σ mo c dst r m mk ts rp = refl
+
+-- An outcome delivered or thrown: the outcome renamed with it.
+pub replied-eqv : (σ : ℕ → ℕ) → StrictMono σ → (dst : Dest) (o : Outcome) → Eqv σ (λ c. c) (replied dst o) (replied dst (rn_out σ o))
+replied-eqv σ mo dst (ok v) = (deliver-eqvok σ mo dst v).1
+replied-eqv σ mo dst (thrown y) = eqv-throw σ (λ c. c) y
+
+-- A version's number: a number, or a refusal, whatever exception the reply threw.
+pub world_outcome-rn : (σ : ℕ → ℕ) (r : Reply) → world_outcome (rn_reply σ r) ≡ rn_out σ (world_outcome r)
+world_outcome-rn σ (fx.number n) = refl
+world_outcome-rn σ (fx.threw y) = refl
+world_outcome-rn σ r = refl
+
+-- An integer's place (#3380 K2): a pointer, or a refusal, whatever exception the reply threw.
+pub resolved-rn : (σ : ℕ → ℕ) (e k : ℕ) (dn : ℕ × List ℕ) (r : Reply) → fx.resolved e k dn (rn_reply σ r) ≡ rn_out σ (fx.resolved e k dn r)
+resolved-rn σ e k dn (fx.pointed h o) =
+  elim (ltb h e && ltb h (2 ^ 32)) as (λ b. (ltb h e && ltb h (2 ^ 32)) ≡ b
+      → fx.resolved e k dn (fx.pointed h o) ≡ rn_out σ (fx.resolved e k dn (fx.pointed h o))) [
+    | true ↦ λ t. rw (t) refl
+    | false ↦ λ t. rw (t) refl
+  ] refl
+resolved-rn σ e k dn (fx.threw y) = refl
+resolved-rn σ e k dn r = refl
+
+-- A cell's digits (#3380 K2): an integer, or a refusal.
+pub addressed-rn : (σ : ℕ → ℕ) (sg : Bool) (o : ℕ) (r : Reply) → fx.addressed sg o (rn_reply σ r) ≡ rn_out σ (fx.addressed sg o r)
+addressed-rn σ true o (fx.number x) = refl
+addressed-rn σ false o (fx.number x) = refl
+addressed-rn σ sg o (fx.threw y) = refl
+addressed-rn σ sg o r = refl
+
+-- What a step asked, answered from related states: the binding's reply renamed (`BlindAsk`), taken alike.
+pub answered-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → BlindAsk σ fa.0 R
+    → (q : Asked) (dst : Dest) (m : Machine) (s s' : S) → R s s' → mok m ≡ true → TailShift (newest (Machine.process m)) σ
+    → RoomPost σ (answered fa q dst (m, s)).1.0
+    → RnAt σ (λ c. c) R (answered fa q dst (m, s)) (answered fa (rn_asked σ q) dst (rn_machine σ m, s'))
+answered-rn σ mo fa R ba (ask_call q) dst m s s' r mk ts rp =
+  let b = ba s s' (fx.call q) r in
+  let rep = (fa.0 s (fx.call q)).0 in
+  let T = took q rep m in
+  let tg : Grow m T.1 ≡ true = grind (mk) in
+  let e2 : took q (fa.0 s' (fx.call q)).0 (rn_machine σ m) ≡ (rn_out σ T.0, rn_machine σ T.1) =
+    ap (λ x. took q x (rn_machine σ m)) b.0 ∙ took-rn σ q rep m in
+  let e3 = ap (λ t. replied dst t.0 t.1) e2 ∙ replied-eqv σ mo dst T.0 T.1 (and-l _ _ tg) ts rp in
+  (ap (λ x. x.0) e3, ap (λ x. x.1) e3, b.1)
+answered-rn σ mo fa R ba (ask_new c) dst m s s' r mk ts rp =
+  let b = ba s s' (fx.alloc (alloc_of c)) r in
+  let rep = (fa.0 s (fx.alloc (alloc_of c))).0 in
+  let G = RnAt σ (λ c. c) R (answered fa (ask_new c) dst (m, s)) (answered fa (rn_asked σ (ask_new c)) dst (rn_machine σ m, s')) in
+  (elim (ltb (heap_end m) (2 ^ 32)) as (λ o. ltb (heap_end m) (2 ^ 32) ≡ o → RoomPost σ (answered fa (ask_new c) dst (m, s)).1.0 → G) [
+    | true ↦ λ e. rw (e) (λ rp2.
+        let e2 = ap (λ x. grant c dst x (rn_machine σ m)) b.0 ∙ grant-eqv σ mo c dst rep m mk ts rp2 in
+        (ap (λ x. x.0) e2, ap (λ x. x.1) e2, b.1))
+    | false ↦ λ e. rw (e) (λ rp2. (refl, refl, r))
+  ] refl) rp
+answered-rn σ mo fa R ba (ask_world v) dst m s s' r mk ts rp =
+  let b = ba s s' (fx.world v) r in
+  let rep = (fa.0 s (fx.world v)).0 in
+  let o = world_outcome rep in
+  let e2 = ap (λ x. replied dst (world_outcome x) (rn_machine σ m)) b.0 ∙ ap (λ x. replied dst x (rn_machine σ m)) (world_outcome-rn σ rep)
+    ∙ replied-eqv σ mo dst o m mk ts rp in
+  (ap (λ x. x.0) e2, ap (λ x. x.1) e2, b.1)
+answered-rn σ mo fa R ba (ask_resolve k dn) dst m s s' r mk ts rp =
+  let b = ba s s' (fx.resolve k) r in
+  let rep = (fa.0 s (fx.resolve k)).0 in
+  let o = fx.resolved (heap_end m) k dn rep in
+  let e2 = ap (λ x. replied dst (fx.resolved (heap_end m) k dn x) (rn_machine σ m)) b.0
+    ∙ ap (λ x. replied dst x (rn_machine σ m)) (resolved-rn σ (heap_end m) k dn rep)
+    ∙ replied-eqv σ mo dst o m mk ts rp in
+  (ap (λ x. x.0) e2, ap (λ x. x.1) e2, b.1)
+answered-rn σ mo fa R ba (ask_address sg c u) dst m s s' r mk ts rp =
+  let b = ba s s' (fx.address c) r in
+  let rep = (fa.0 s (fx.address c)).0 in
+  let o = fx.addressed sg u rep in
+  let e2 = ap (λ x. replied dst (fx.addressed sg u x) (rn_machine σ m)) b.0
+    ∙ ap (λ x. replied dst x (rn_machine σ m)) (addressed-rn σ sg u rep)
+    ∙ replied-eqv σ mo dst o m mk ts rp in
+  (ap (λ x. x.0) e2, ap (λ x. x.1) e2, b.1)
+
+-- ---- A move, a turn, the run
+
+-- The serving of a request record: the answer (`answered-rn`), then the activation below goes on or catches.
+pub serve-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → BlindAsk σ fa.0 R
+    → (p : Pending) (st : State) (s s' : S) → R s s' → sok st ≡ true → TailShift (newest (Machine.process (State.m st))) σ
+    → RoomPost σ (moved_m (serve fa p st s).0)
+    → RnMoved σ R (serve fa p st s) (serve fa (rn_pending σ p) (rn_state σ st) s')
+serve-rn σ mo fa R ba p st s s' r h ts rp =
+  let mk : mok (State.m st) ≡ true = and-l _ _ h in
+  let q = Pending.request p in
+  let dst = Pending.dest p in
+  let A = answered fa q dst (State.m st, s) in
+  let A' = answered fa (rn_asked σ q) dst (rn_machine σ (State.m st), s') in
+  let cs = State.callers st in
+  let G = RnMoved σ R (serve fa p st s) (serve fa (rn_pending σ p) (rn_state σ st) s') in
+  elim A.0 as (λ z. A.0 ≡ z → G) [
+    | done c ↦ λ e.
+        let rpA : RoomPost σ A.1.0 = rw (e) at rp in
+        let a = answered-rn σ mo fa R ba q dst (State.m st) s s' r mk ts rpA in
+        let e' : A'.0 ≡ done c = a.0 ∙ ap (rn_step σ (λ x. x)) e in
+        rw (e, e') (ap (λ x. going (record { code = State.code st; pc = State.pc st; fuel = State.fuel st; m = x; callers = rn_callers σ cs; pending = none })) a.1, a.2)
+    | stop y ↦ λ e.
+        let rp0 : RoomPost σ (moved_m (raise (State.code st) (State.fuel st) cs y A.1.0)) = rw (e) at rp in
+        let rpA : RoomPost σ A.1.0 = room-of σ A.1.0 (moved_m (raise (State.code st) (State.fuel st) cs y A.1.0))
+          (sym (raise-process (State.code st) (State.fuel st) cs y A.1.0)) rp0 in
+        let a = answered-rn σ mo fa R ba q dst (State.m st) s s' r mk ts rpA in
+        let e' : A'.0 ≡ stop (rn_exc σ y) = a.0 ∙ ap (rn_step σ (λ x. x)) e in
+        rw (e, e') (ap (λ x. raise (State.code st) (State.fuel st) (rn_callers σ cs) (rn_exc σ y) x) a.1 ∙ raise-rn σ (State.code st) (State.fuel st) cs y A.1.0, a.2)
+  ] refl
+
+-- A step taken through `told_m`, then what `move` does with it (`stepped`).
+pub step-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → BlindTell fa.1 R
+    → (lim : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (st : State) (k : MS Machine SControl) → Ok sctl_ok k
+    → Eqv σ (rn_scontrol σ) k k → (s s' : S) → R s s' → sok st ≡ true → TailShift (newest (Machine.process (State.m st))) σ
+    → RoomPost σ (moved_m (stepped lim ci bs f st ((told_m fa k (State.m st, s)).0, (told_m fa k (State.m st, s)).1.0)))
+    → RnMoved σ R (stepped lim ci bs f st ((told_m fa k (State.m st, s)).0, (told_m fa k (State.m st, s)).1.0), (told_m fa k (State.m st, s)).1.1)
+        (stepped lim ci bs f (rn_state σ st) ((told_m fa k (rn_machine σ (State.m st), s')).0, (told_m fa k (rn_machine σ (State.m st), s')).1.0),
+          (told_m fa k (rn_machine σ (State.m st), s')).1.1)
+step-rn σ mo fa R bt lim ci bs f st k okk ek s s' r h ts rp =
+  let mk : mok (State.m st) ≡ true = and-l _ _ h in
+  let hc = and-r _ _ h in
+  let T = told_m fa k (State.m st, s) in
+  let T' = told_m fa k (rn_machine σ (State.m st), s') in
+  let hk : Kept sctl_ok (State.m st) (T.0, T.1.0) = told-ok fa k (State.m st) s okk mk in
+  let le = stepped-le lim ci bs f st (T.0, T.1.0) hc hk in
+  let rp1 : RoomPost σ T.1.0 = room-down σ mo (newest (Machine.process T.1.0)) (newest (Machine.process (moved_m (stepped lim ci bs f st (T.0, T.1.0))))) le rp in
+  let t = told-rn σ fa R bt (rn_scontrol σ) k ek (State.m st) s s' r mk ts rp1 in
+  let pe : (T'.0, T'.1.0) ≡ (rn_step σ (rn_scontrol σ) T.0, rn_machine σ T.1.0) =
+    ap (λ a. (a, T'.1.0)) t.0 ∙ ap (λ b. (rn_step σ (rn_scontrol σ) T.0, b)) t.1 in
+  (ap (λ x. stepped lim ci bs f (rn_state σ st) x) pe ∙ stepped-rn σ mo lim ci bs f st (T.0, T.1.0) hc hk ts rp, t.2)
+
+-- **A move**: out of fuel, code or a statement that isn't there, or a step (`step-rn`, by `s_step-eqvok`).
+pub move-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → BlindTell fa.1 R
+    → (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s s' : S) → R s s' → sok st ≡ true
+    → TailShift (newest (Machine.process (State.m st))) σ → RoomPost σ (moved_m (move fa lim ci bs st s).0)
+    → RnMoved σ R (move fa lim ci bs st s) (move fa lim ci bs (rn_state σ st) s')
+move-rn σ mo fa R bt lim ci bs st s s' r h ts rp =
+  let G = RoomPost σ (moved_m (move fa lim ci bs st s).0) → RnMoved σ R (move fa lim ci bs st s) (move fa lim ci bs (rn_state σ st) s') in
+  (elim (State.fuel st) as (λ x. State.fuel st ≡ x → G) [
+    | zero ↦ λ ef. rw (ef) (λ rp2. (refl, r))
+    | suc f ↦ λ ef. elim (code_at ci bs (State.code st)) as (λ x. code_at ci bs (State.code st) ≡ x → G) [
+        | none ↦ λ ec. rw (ef, ec) (λ rp2. (raise-rn σ (State.code st) f (State.callers st) unsupported (State.m st), r))
+        | some c ↦ λ ec. elim (stmt_at c (State.pc st)) as (λ x. stmt_at c (State.pc st) ≡ x → G) [
+            | none ↦ λ e. rw (ef, ec, e) (λ rp2. (raise-rn σ (State.code st) f (State.callers st) unsupported (State.m st), r))
+            | some x ↦ λ e. rw (ef, ec, e) (λ rp2. step-rn σ mo fa R bt lim ci bs f st (s_step bs c (State.pc st) x)
+                (ok-s_step bs c (State.pc st) x) (s_step-eqvok σ mo bs c (State.pc st) x).1 s s' r h ts rp2)
+          ] refl
+      ] refl
+  ] refl) rp
+
+-- **A turn**: a request record served, or a move.
+pub turn-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → Blind σ fa R
+    → (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s s' : S) → R s s' → sok st ≡ true
+    → TailShift (newest (Machine.process (State.m st))) σ → RoomPost σ (moved_m (turn fa lim ci bs st s).0)
+    → RnMoved σ R (turn fa lim ci bs st s) (turn fa lim ci bs (rn_state σ st) s')
+turn-rn σ mo fa R bl lim ci bs st s s' r h ts rp =
+  let G = RoomPost σ (moved_m (turn fa lim ci bs st s).0) → RnMoved σ R (turn fa lim ci bs st s) (turn fa lim ci bs (rn_state σ st) s') in
+  (elim (State.pending st) as (λ x. State.pending st ≡ x → G) [
+    | some p ↦ λ ep. rw (ep) (λ rp2. serve-rn σ mo fa R bl.0 p st s s' r h ts rp2)
+    | none ↦ λ ep. rw (ep) (λ rp2. move-rn σ mo fa R bl.1 lim ci bs st s s' r h ts rp2)
+  ] refl) rp
+
+-- **The turns**: by induction on their number, carrying `Aged`'s invariant (`turn-ok`), the tail shift (the
+-- newest only grows) and `R`; each turn's room is the last machine's (`s_go-ok`: no newer than it).
+pub s_go-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → Blind σ fa R
+    → (n lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s s' : S) → R s s' → sok st ≡ true
+    → TailShift (newest (Machine.process (State.m st))) σ → RoomPost σ (s_go fa n lim ci bs st s).1.0
+    → RnRun σ R (s_go fa n lim ci bs st s) (s_go fa n lim ci bs (rn_state σ st) s')
+s_go-rn σ mo fa R bl zero lim ci bs st s s' r h ts rp = (refl, refl, r)
+s_go-rn σ mo fa R bl (suc n) lim ci bs st s s' r h ts rp =
+  let T = turn fa lim ci bs st s in
+  let T' = turn fa lim ci bs (rn_state σ st) s' in
+  let V = newest (Machine.process (State.m st)) in
+  let tok = turn-ok fa lim ci bs st s h in
+  let G = RoomPost σ (s_go fa (suc n) lim ci bs st s).1.0 → RnRun σ R (s_go fa (suc n) lim ci bs st s) (s_go fa (suc n) lim ci bs (rn_state σ st) s') in
+  (elim T.0 as (λ z. T.0 ≡ z → G) [
+    | going st2 ↦ λ e. rw (e) (λ rpG.
+        let okm : moved_ok V (going st2) ≡ true = rw (e) at tok in
+        let h2 : sok st2 ≡ true = and-l _ _ okm in
+        let lb : leb V (newest (Machine.process (State.m st2))) ≡ true = and-r (sok st2) (leb V (newest (Machine.process (State.m st2)))) okm in
+        let le : V ≤ newest (Machine.process (State.m st2)) = grind (lb) in
+        let g2 = s_go-ok fa n lim ci bs st2 T.1 h2 in
+        let F2 = (s_go fa n lim ci bs st2 T.1).1.0 in
+        let lb2 : leb (newest (Machine.process (State.m st2))) (newest (Machine.process F2)) ≡ true = and-r (mok F2) (leb (newest (Machine.process (State.m st2))) (newest (Machine.process F2))) g2 in
+        let le2 : newest (Machine.process (State.m st2)) ≤ newest (Machine.process F2) = grind (lb2) in
+        let rp2 : RoomPost σ (State.m st2) = room-down σ mo (newest (Machine.process (State.m st2))) (newest (Machine.process (s_go fa n lim ci bs st2 T.1).1.0)) le2 rpG in
+        let rpT : RoomPost σ (moved_m T.0) = subst (λ z. RoomPost σ (moved_m z)) (sym e) rp2 in
+        let t = turn-rn σ mo fa R bl lim ci bs st s s' r h ts rpT in
+        let e' : T'.0 ≡ going (rn_state σ st2) = t.0 ∙ ap (rn_moved σ) e in
+        let ih = s_go-rn σ mo fa R bl n lim ci bs st2 T.1 T'.1 t.1 h2 (tail-up V (newest (Machine.process (State.m st2))) σ le ts) rpG in
+        rw (e') ih)
+    | stopped res mm ↦ λ e. rw (e) (λ rpG.
+        let rpT : RoomPost σ (moved_m T.0) = subst (λ z. RoomPost σ (moved_m z)) (sym e) rpG in
+        let t = turn-rn σ mo fa R bl lim ci bs st s s' r h ts rpT in
+        let e' : T'.0 ≡ stopped (rn_result σ res) (rn_machine σ mm) = t.0 ∙ ap (rn_moved σ) e in
+        rw (e') (refl, refl, t.1))
+  ] refl) rp
+
+-- The run's measure: the callers' fuel and number, and whether a request waits, none renamed.
+pub waiting-rn : (σ : ℕ → ℕ) (lim j : ℕ) (cs : List Suspended) → waiting lim j (rn_callers σ cs) ≡ waiting lim j cs
+unfolding waiting
+waiting-rn σ lim j [] = refl
+waiting-rn σ lim j (c ∷ cs) = ap (λ w. cost (Suspended.fuel c) (lim - j) + w) (waiting-rn σ lim (suc j) cs)
+
+pub pend-rn : (σ : ℕ → ℕ) (o : Option Pending) → pend (opt_map (rn_pending σ) o) ≡ pend o
+pend-rn σ (some p) = refl
+pend-rn σ none = refl
+
+pub weight-rn : (σ : ℕ → ℕ) (lim : ℕ) (st : State) → weight lim (rn_state σ st) ≡ weight lim st
+unfolding weight
+weight-rn σ lim st = grind (length-map (State.callers st) (rn_suspended σ), waiting-rn σ lim 0 (State.callers st), pend-rn σ (State.pending st))
+
+-- **The run law** (ADR 0010 case 0008): from a state that holds `Aged`'s invariant, renamed by a strictly
+-- increasing `σ` that shifts by ones past its newest, with room at the original run's last machine, through a
+-- binding blind to `σ` up to `R` from related states, the renamed run ends as the run, renamed: its ending,
+-- its machine, and its binding's state related.
+pub s_run_with-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → Blind σ fa R
+    → (lim : ℕ) (ci : Code) (bs : Option (List Code)) (st : State) (s s' : S) → R s s' → sok st ≡ true
+    → TailShift (newest (Machine.process (State.m st))) σ → RoomPost σ (s_run_with fa lim ci bs st s).1.0
+    → RnRun σ R (s_run_with fa lim ci bs st s) (s_run_with fa lim ci bs (rn_state σ st) s')
+s_run_with-rn σ mo fa R bl lim ci bs st s s' r h ts rp =
+  subst (λ w. RnRun σ R (s_run_with fa lim ci bs st s) (s_go fa w lim ci bs (rn_state σ st) s')) (sym (weight-rn σ lim st))
+    (s_go-rn σ mo fa R bl (weight lim st) lim ci bs st s s' r h ts rp)
+
+-- ---- The recursion
+
+pub out_of_calls-rn : (σ : ℕ → ℕ) (x : Result) → out_of_calls (rn_result σ x) ≡ rn_result σ (out_of_calls x)
+out_of_calls-rn σ (finished (ok v)) = refl
+out_of_calls-rn σ (finished (thrown (undef_var_error n sc))) = refl
+out_of_calls-rn σ (finished (thrown y)) = refl
+out_of_calls-rn σ out_of_fuel = refl
+
+-- **The recursion's root** through a blind binding, at any call depth: the same law, through `Agree.antt`
+-- (the machine's root is the recursion's, exactly). Room is asked of the recursion's last process.
+pub eval_ir_in_under-rn : {S : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (fa : Answers S) (R : S → S → Type 0) → Blind σ fa R
+    → (d fuel : ℕ) (ci : Code) (p : Process) (s s' : S) → R s s' → aged (store_of p) ≡ true → TailShift (newest p) σ
+    → suc (σ (newest (eval_ir_in_under d fa fuel ci p s).1)) < 2 ^ 64
+    → ((eval_ir_in_under d fa fuel ci (rn σ p) s').0 ≡ rn_result σ (eval_ir_in_under d fa fuel ci p s).0)
+      × ((eval_ir_in_under d fa fuel ci (rn σ p) s').1 ≡ rn σ (eval_ir_in_under d fa fuel ci p s).1)
+      × R (eval_ir_in_under d fa fuel ci p s).2 (eval_ir_in_under d fa fuel ci (rn σ p) s').2
+eval_ir_in_under-rn σ mo fa R bl d fuel ci p s s' r ha ts rp =
+  let ag = s_eval_ir_in_under-agrees d fa fuel ci p s in
+  let ag' = s_eval_ir_in_under-agrees d fa fuel ci (rn σ p) s' in
+  let st = start_at 1 fuel (entry ci (with_bodies none p)) in
+  let rp' : RoomPost σ (s_run_with fa d ci (bodies_of p) st s).1.0 = subst (λ x. suc (σ (newest x.1)) < 2 ^ 64) (sym ag) rp in
+  let h : sok st ≡ true = start-ok 1 fuel ci (with_bodies none p) ha in
+  let run = s_run_with-rn σ mo fa R bl d ci (bodies_of p) st s s' r h ts rp' in
+  let X = s_eval_ir_in_under d fa fuel ci p s in
+  let X' = s_eval_ir_in_under d fa fuel ci (rn σ p) s' in
+  let x0 : X'.0 ≡ rn_result σ X.0 = ap out_of_calls run.0 ∙ out_of_calls-rn σ (s_run_with fa d ci (bodies_of p) st s).0 in
+  let x1 : X'.1 ≡ rn σ X.1 = ap (λ y. with_bodies (bodies_of p) (Machine.process y)) run.1 in
+  let x2 : R X.2 X'.2 = run.2 in
+  (sym (ap (λ y. y.0) ag') ∙ x0 ∙ ap (λ y. rn_result σ y.0) ag,
+   sym (ap (λ y. y.1) ag') ∙ x1 ∙ ap (λ y. rn σ y.1) ag,
+   subst (λ y. R (eval_ir_in_under d fa fuel ci p s).2 y.2) ag' (subst (λ y. R y.2 X'.2) ag x2))

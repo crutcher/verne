@@ -6,7 +6,7 @@
  * choice for choice; text is built as strings (all ASCII), each list whole before its index is drawn.
  */
 import { cratePath } from "../crate_dirs.ts";
-import { type Choices, choose, type Generator, genDefRunProgram, genM5RunProgram, ix, joined, textInt } from "./common.ts";
+import { type Choices, choose, type Generator, genDefRunProgram, genM4Program, genM5RunProgram, intBytes, ix, joined, textInt } from "./common.ts";
 import type { Crate } from "./index.ts";
 
 /**
@@ -474,6 +474,42 @@ function genParamRunProgram(c: Choices): bigint {
   return textInt(stmts.join("\n"));
 }
 
+/**
+ * Programs for a broken pipe (#3844): one `let` block of up to four statements, each a `print` or `println` of
+ * a counter, an `if` or a short loop around some, or a `try` with a `catch`, an `else` or a `finally` around
+ * some, two deep at most. A handler prints too, so its own write can fail, and now and then throws what it
+ * caught or divides by 0. Which writes were asked for shows in what is printed, whether or not they failed. A
+ * quarter are M4's programs in one block, with no `try`, which the tree evaluator runs too.
+ */
+export function genPipeRunProgram(c: Choices): bigint {
+  if (c.draw(3) === 0n) return textInt(`begin\n${Buffer.from(intBytes(genM4Program(c))).toString("utf8")}\nend\n`);
+  let n = 0;
+  const block = (depth: number, loop: boolean): string => {
+    const out: string[] = [];
+    for (let i = c.draw(2); i >= 0n; i--) out.push(statement(depth, loop));
+    return out.join("\n");
+  };
+  const statement = (depth: number, loop: boolean): string => {
+    n += 1;
+    const k = depth > 0 ? c.draw(9) : c.draw(3);
+    if (k <= 1n) return `print(${n})`;
+    if (k === 2n) return `println(${n}, true)`;
+    if (k === 3n) return c.draw(2) !== 0n ? "x = x + 1" : loop ? choose(c, ["break", "continue"]) : "div(1, 0)";
+    if (k === 4n) return `if x < ${n}\n${block(depth - 1, loop)}\nelse\n${block(depth - 1, loop)}\nend`;
+    if (k === 5n) return `if print(${n}) === nothing\n${block(depth - 1, loop)}\nend`;
+    if (k === 6n) return `while x < ${n}\nx = x + 1\n${block(depth - 1, true)}\nend`;
+    const body = block(depth - 1, loop);
+    if (k === 7n) return `try\n${body}\nfinally\n${block(depth - 1, false)}\nend`;
+    const handler = block(depth - 1, loop);
+    // `throw(e)` and not `rethrow()`, which eval refuses in a `catch` (#3858).
+    if (k === 8n) return `y = try\n${body}\n${n}\ncatch e\n${handler}\n${c.draw(5) === 0n ? "throw(e)" : n}\nend`;
+    return `try\n${body}\ncatch\n${handler}\nelse\n${block(depth - 1, loop)}\nend`;
+  };
+  const body: string[] = [];
+  for (let i = c.draw(3); i >= 0n; i--) body.push(statement(2, false));
+  return textInt(`let x = 0, y = 0\n${body.join("\n")}\n(x, y)\nend\n`);
+}
+
 export const GENERATORS: Record<string, Generator> = {
   scopeknown: genScopeKnown,
   scopetle: genScopeTle,
@@ -481,6 +517,7 @@ export const GENERATORS: Record<string, Generator> = {
   lowerrun: genLowerRunProgram,
   paramrun: genParamRunProgram,
   indexrun: genIndexRunProgram,
+  piperun: genPipeRunProgram,
 };
 
 export const CRATE: Crate = {
@@ -496,5 +533,7 @@ export const CRATE: Crate = {
     // Structs with parameters (#1702), run as `run` runs them.
     params: ["paramrun"],
     types: ["typerun"],
+    // Prints and `try` under a broken pipe (#3844): which writes fail, then the program.
+    piped: ["pipemask", "piperun"],
   },
 };
