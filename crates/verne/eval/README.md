@@ -642,6 +642,22 @@ error too.
 | `refused-kept`, `held-needed` | A refused cell isn't a dropped one; without `Held` no pass could drop a cell. |
 | `Quick`, `quick-passes`, `passes-quick` | `Passes` between two programs from one start, from runs that compute and back. |
 
+## Exported lemmas (`lemmas/TwoRuns.antt`, `lemmas/PassLift.antt`, #3963)
+
+A pass is proved from one lemma for each statement that it leaves. `Rattle.eval.specs.Lemmas.TwoRuns` lifts them to all calls, and
+`Rattle.eval.specs.Lemmas.PassLift` to `Passes`. `Lemmas.LoopPasses`, `Lemmas.LoopCell` and `Lemmas.CallPasses` use both, on programs that
+don't end by themselves. Each statement of the output needs at least one step of the input's.
+
+| Name | Says |
+|---|---|
+| `lift-two` | If each statement of the output follows the input's, so does every call, at every depth and number of steps. |
+| `both-follow`, `skips`, `calls-follow` | How a statement follows: one of both that calls nothing, one that the output hasn't, a call of both. |
+| `passes-lifted` | So the output passes, if the two starts are related. |
+| `ends-root` | What the proof says of two runs that ended holds of the whole runs. |
+| `loop-passes` | `f()` goes from `while true; f(); print(7); end`, with `f() = 7`. |
+| `loop-cell-passes` | `C(1)` goes from `while true; C(1); print(7); end`: the shift grows in each round. |
+| `call-passes` | A jump goes from the body of `f() = f()`. |
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
