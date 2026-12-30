@@ -2,7 +2,8 @@
 
 Verne is total, so wherever Julia nests or recurses until its native stack runs out, or loops without
 end, Verne needs a bound. `Limits` holds the main ones ([RFC 12](../../../docs/frontier/rfcs/12-limits-and-profiles.md), #1248; it lists the others): the parser's depth, a type's
-nesting, the call depth, a run's fuel, and the stack the host gives the program. A profile gives their
+nesting, the call depth, a run's fuel, and the stack the host gives the program. Memory isn't one of them: "out of
+memory" is the binding's reply to an allocation (ADR 0010, case 0004). A profile gives their
 values for one target: `cli()` for the `verne` binary, `difftest()` for the differential drivers, and
 `testing()` for the test runners. Its consumers take their bounds from a profile (#1251, #1252), with two exceptions
 (see Pitfalls).

@@ -1,7 +1,9 @@
 # RFC 12: What a host chooses before a run
 
-> **Second version,** 2026-12-29, against `main` at `e287c9f27`. It replaces the [draft of 24 December][draft],
-> "Limits and profiles". The structure it describes is on `main`. Tracking issues: #1248, #1688.
+> **Second version. The maintainer said yes on 2026-12-30:** "some limits are not semantic limits, but valid contract
+> response through the binding layer". Item 4 and decision 5 now say which are which, as of `4d69d33fc`. The rest is
+> written against `main` at `e287c9f27`. It replaces the [draft of 24 December][draft], "Limits and profiles". The
+> structure it describes is on `main`. Tracking issues: #1248, #1688.
 
 *A **host** is a program that runs Julia code through Verne: the `verne` binary, a driver, a test runner. **Proved**:
 accepted by AnTT (the proof checker) or Rattle (the language that Verne is written in), without holes. A **binding**
@@ -13,7 +15,7 @@ What a host may choose, where the choice lives, and what a new choice must come 
 
 RFC 01 ([second version][rfc01], #3118) decides what reaching a limit means. No handler sees it. With the same inputs
 and replies, raising it must preserve a finished answer. Each limit needs a proof of this. A limit is a number, so a
-missing feature isn't one.
+missing feature isn't one. Nor is a reply of the binding: when memory runs out, the program asked and was told no.
 
 ## One structure
 
@@ -67,12 +69,28 @@ give another answer, and that is no matter of limits.
 3. **A budget for a whole run** (#664). Fuel starts afresh with each statement, and a caller goes on with the fuel it
    had left when it called, whatever the call spent. So no fuel bounds a whole run. RFC 01 decides that the host
    counts the machine's turns.
-4. **Bounds that no profile knows.** These are limits too, although some are reported as if a feature were missing. A
-   repeated string over [16 MiB][rep] gives plain `Unsupported`. A left shift of a [`BigInt`][shift] by 2^24 bits or
-   more gives a refusal with a code, R1453, if the count fits an `Int64` or a `UInt64`. A session enters and leaves
-   included files at most [1,048,576][files] times: [each file entered][child] costs one and [each return][back] one,
-   and with none left the run [ends with status 1][exit]. The first file is free. At the start of an import, [the
-   reader][dots] takes each group of dots only if it and the dots before it are both under 1,000.
+4. **Four bounds that no profile knows.** All four are constants in Verne's own code, and reaching one asks the binding
+   nothing. Two of them stand where an answer of the binding belongs. The other two are limits.
+
+| Bound | Who decides it today | How the run ends | What it is |
+|---|---|---|---|
+| a repeated string, and the fill of `lpad` and `rpad`, up to 16 MiB | the builtins [`str_repeat`][rep] and [`pad`][pad] | plain `Unsupported`, no code | an answer to an allocation |
+| a left shift of a `BigInt` by less than 2^24 bits | the builtin [`big_shift`][shift], if the count fits an `Int64` or a `UInt64` | the refusal R1453 | an answer to an allocation |
+| included files [entered and left][files], 1,048,576 times in all | the binary's session: [each file entered][child] costs one and [each return][back] one, and the first file is free | "verne included too many files", [status 1][exit] | a limit |
+| dots at the start of an import: a group of dots is read only if it and the dots before it are both under 1,000 | lowering's [reader of paths][dots] | the refusal R4121 | a limit |
+
+**The first two are about memory.** On rc2 a string one byte longer and a shift by 2^24 bits work. With 2^50 bytes and
+2^45 bits, rc2 throws an `OutOfMemoryError`, which the program can catch (ran). So Julia has no number there: the system
+answers. Verne refuses before anyone is asked, because on `main` only a new mutable object [asks the
+binding][ask] for its memory (#2881). [ADR 0010, case 0004][alloc] has the place for it. The request carries a size, and
+"out of memory" is a reply, which will throw `OutOfMemoryError` (#3601, RFC 01). Once strings and big integers ask for
+their memory too, both constants and both refusals go. What the binding hands back for a value that has no cell in
+Verne's heap is settled with the layer that builds this.
+
+**The last two are limits.** To include a file is a request to the host, but this bound isn't the host's answer: the
+session counts, so that it ends even when a file includes itself. The dots are counted as the program is read, before
+it asks for anything. rc2 has neither bound: it ran 1,048,575 included files, and an import with 1,001 dots (ran). RFC
+01's law applies to both, and isn't proved for them yet.
 
 A bound that no program can reach stays where it is, with the theorem that it suffices. So do the sizes that test
 generators use.
@@ -86,9 +104,12 @@ generators use.
 3. **Conformance is judged under `reference`.** Tail calls are off in it, because Julia keeps every frame. Its root is
    free, because the two agree.
 4. **No Julia program can ask for the profile.** It would make the host's resources a part of the language.
-5. **The four bounds of item 4 become fields only if a host needs another value.** Until then each gets a refusal with
-   a code, so that a reader of the report can tell which one it was. The size of the stack comes first, because a
-   proof speaks about it.
+5. **A bound that is really a reply goes through the binding. A real limit keeps an ending of its own.** So the two
+   bounds on memory in item 4 become neither fields of `limits` nor new refusals: they wait for their request. The two
+   limits become fields only if a host needs another value. Until then each names itself, so that a reader of the
+   report can tell which one it was. The one on files does. The one on dots needs a code of its own, because R4121
+   means a `using` or `import` inside another statement. The size of the stack comes first, because a proof speaks
+   about it.
 
 [draft]: https://github.com/crutcher/verne/blob/ea12f9859/docs/frontier/rfcs/12-limits-and-profiles.md
 [rfc01]: 01-honest-outcomes.md
@@ -105,15 +126,18 @@ generators use.
 [typedepth]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/src/lib.rt#L2424
 [calldepth]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4498
 [stack]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/verne/src/main.rt#L503
-[rep]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/builtins.rt#L2116
-[shift]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/builtins.rt#L983
-[files]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L147
-[dots]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/src/run.rt#L508-L511
+[rep]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/builtins.rt#L2116-L2118
+[pad]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/builtins.rt#L2198-L2200
+[shift]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/src/builtins.rt#L978-L993
+[files]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/cli/src/session.rt#L146-L147
+[dots]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/src/run.rt#L506
+[ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
+[alloc]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0004-allocation.md
 [fits]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/semantics/src/lib.rt#L42-L78
 [under]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/src/eval_ir.rt#L4464-L4476
 [session]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L710-L781
 [drivers]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/driver/src/main.rt#L108-L126
 [deep]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/lib.rt#L611-L635
-[child]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L552-L570
-[back]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L390-L394
-[exit]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/cli/src/session.rt#L217-L226
+[child]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/cli/src/session.rt#L594-L600
+[back]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/cli/src/session.rt#L390-L394
+[exit]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/cli/src/session.rt#L217-L226
