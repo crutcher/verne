@@ -5,12 +5,14 @@
 use base::values::{Exception, Outcome, TyRef, Value};
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use types::builtins::{FLOAT64, INT8, INT32, INT64, NOTHING, TYPENAME_PTR, UINT32, UINT64};
-use types::{Decl, Param, NO_WRAPPER};
+use types::{Decl, Node, Param, NO_WRAPPER};
 
 use crate::builtins::{call, print_value};
-use crate::pointers::{load, objref, own_entry, ptr_int, store};
+use crate::pointers::{arith, cast_to, load, objref, own_entry, ptr_int, store};
 use crate::process::{add_decl, start_defs, Cell, Defs, Seal};
 use crate::reflect::call_process;
+use crate::foreign::Reply;
+use crate::listed::Listed;
 
 /// A pointer of declaration `d` into cell `c` at offset `o`, named `n`.
 fn ptr_v(d: u32, c: Option<u32>, o: u64, n: &[u8]) -> Value {
@@ -23,7 +25,8 @@ fn ty(h: u32, n: &[u8]) -> Value {
 }
 
 /// A pointer's integer is its offset where it points into no cell, as rc2's `bitcast(Int, p)` and
-/// `bitcast(UInt, p)` give it; one into a cell is refused (R4822), and so is `bitcast` to another type (R4823).
+/// `bitcast(UInt, p)` give it; one into a cell is refused (R4822), which only the builtin run on its own gives,
+/// every evaluator asking its binding first (#3380 K2), and so is `bitcast` to another type (R4823).
 #[test]
 #[partial]
 fn a_pointers_integer_is_its_offset() -> u8
@@ -54,6 +57,33 @@ fn a_pointers_integer_is_its_offset() -> u8
         in_cell.push(ty(UINT64, b"UInt64"));
         in_cell.push(q.clone());
         expect_that_pure!(log, call(b"Core.Intrinsics.bitcast", &in_cell, &mut out), eq(Outcome::Thrown(Exception::Refused(4822))));
+        expect_that_pure!(log, out, eq(Vec::new()));
+        Ok(())
+    }).finish()
+}
+
+/// `add_ptr` and `sub_ptr` move a pointer by bytes, mod 2^64, its cell kept, as rc2's pointer.jl:315-316 call
+/// them (#3380 K3); through the builtin's name too; any other operands are refused (R4835).
+#[test]
+#[partial]
+fn add_ptr_and_sub_ptr_move_a_pointer_by_bytes() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let q = ptr_v(70, Some(2), 8, b"Ptr{Int64}");
+        expect_that_pure!(log, arith(false, &q, &Value::UInt64(8)), eq(Outcome::Ok(ptr_v(70, Some(2), 16, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(true, &q, &Value::UInt64(8)), eq(Outcome::Ok(ptr_v(70, Some(2), 0, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(true, &q, &Value::UInt64(16)), eq(Outcome::Ok(ptr_v(70, Some(2), 0xfffffffffffffff8, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(false, &ptr_v(70, None, 0xfffffffffffffff8, b"Ptr{Int64}"), &Value::UInt64(16)), eq(Outcome::Ok(ptr_v(70, None, 8, b"Ptr{Int64}"))));
+        expect_that_pure!(log, arith(false, &q, &Value::Int(8)), eq(Outcome::Thrown(Exception::Refused(4835))));
+        let mut out: Vec<u8> = Vec::new();
+        let mut two: Vec<Value> = Vec::new();
+        two.push(q.clone());
+        two.push(Value::UInt64(8));
+        expect_that_pure!(log, call(b"Core.Intrinsics.add_ptr", &two, &mut out), eq(Outcome::Ok(ptr_v(70, Some(2), 16, b"Ptr{Int64}"))));
+        expect_that_pure!(log, call(b"Core.Intrinsics.sub_ptr", &two, &mut out), eq(Outcome::Ok(ptr_v(70, Some(2), 0, b"Ptr{Int64}"))));
         expect_that_pure!(log, out, eq(Vec::new()));
         Ok(())
     }).finish()
@@ -152,6 +182,42 @@ fn field_of(h: &[Cell], j: usize) -> Value {
         return Value::Nothing;
     }
     h[0].fields[j].clone()
+}
+
+/// `bitcast(Ptr{U}, p)` retypes a pointer, its cell and offset kept, and `bitcast(Ptr{U}, 0)` is the null
+/// pointer, by the store's node for `Ptr{U}` (#3380 K3); a nonzero integer, or a type that isn't a `Ptr`'s, is
+/// none of these.
+#[test]
+#[partial]
+fn a_pointer_retypes_and_zero_is_null() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let (mut ds, d) = ptr_defs();
+        ds.store.push(Node::Nominal(d[4]));
+        let k = ds.store.len() - 1;
+        let pn = ty(if k < 65536 { k as u32 } else { 0 }, b"Ptr{Nothing}");
+        let q = ptr_v(d[1], Some(2), 8, b"Ptr{Int64}");
+        let mut vs: Vec<Value> = Vec::new();
+        vs.push(pn.clone());
+        vs.push(q);
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &vs), eq(Some(Outcome::Ok(ptr_v(d[4], Some(2), 8, b"Ptr{Nothing}")))));
+        let mut zs: Vec<Value> = Vec::new();
+        zs.push(pn.clone());
+        zs.push(Value::UInt64(0));
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &zs), eq(Some(Outcome::Ok(ptr_v(d[4], None, 0, b"Ptr{Nothing}")))));
+        let mut ks: Vec<Value> = Vec::new();
+        ks.push(pn);
+        ks.push(Value::Int(8));
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &ks), eq(None));
+        let mut is: Vec<Value> = Vec::new();
+        is.push(ty(INT64, b"Int64"));
+        is.push(Value::Int(0));
+        expect_that_pure!(log, cast_to(&ds.store, &ds.decls, &is), eq(None));
+        Ok(())
+    }).finish()
 }
 
 /// `pointerref(x, i, 1)`'s arguments.
@@ -323,6 +389,63 @@ fn a_padded_cells_fields_are_at_their_offsets() -> u8
         expect_that_pure!(log, field_of(&h, 0), eq(Value::Int8(5)));
         expect_that_pure!(log, field_of(&h, 1), eq(Value::Int(77)));
         expect_that_pure!(log, store(&set_args(&q, Value::Int8(5), 2), &ds, &mut h), eq(Outcome::Thrown(Exception::Refused(4829))));
+        Ok(())
+    }).finish()
+}
+
+/// `bitcast(T, x)` by the tree evaluator.
+fn tree_cast(st: &mut crate::eval::State, t: &Value, x: &Value) -> Outcome {
+    let mut two: Vec<Value> = Vec::new();
+    two.push(t.clone());
+    two.push(x.clone());
+    crate::eval::named_call(b"Core.Intrinsics.bitcast", two, st)
+}
+
+/// The tree evaluator's pointer casts ask its binding, as the machine's do (#3380 K2, the trees): a pointer
+/// into a cell to `UInt` or `Int` asks for the cell's digits, the stock ones a pure function of the handle,
+/// another binding's its own; a reply that isn't a number the listed binding answers as 0, as its stream
+/// does (`Foreign.feed`). A pointer into no cell asks nothing. The tests compare integers, never show them.
+#[test]
+#[partial]
+fn the_tree_evaluator_asks_for_a_pointer_s_integer() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let u64t = ty(UINT64, b"UInt64");
+        let i64t = ty(INT64, b"Int64");
+        // 0: the stock answers; 1: another binding's digits, 2^40; 2: a reply that isn't a number, so 0.
+        for which in 0..3u32 {
+            let (ds, d) = ptr_defs();
+            let mut asks: Vec<Reply> = Vec::new();
+            if which == 1 {
+                asks.push(Reply::Number(1099511627776));
+                asks.push(Reply::Number(1099511627776));
+            } else if which == 2 {
+                asks.push(Reply::Unmapped);
+            }
+            let seals = crate::process::start_seals(start_defs().decls.len());
+            let mut st = crate::eval::State { globals: Vec::new(), binding: Listed::new(Vec::new(), asks), defs: ds, heap: heap(d[0]),
+                at: crate::process::START_VERSION, version: crate::process::START_VERSION, seals };
+            let q = ptr_v(d[1], Some(0), 8, b"Ptr{Int64}");
+            let off = ptr_v(d[1], None, 8, b"Ptr{Int64}");
+            if which == 0 {
+                let base = crate::foreign::digits(0);
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &q), eq(Outcome::Ok(Value::UInt64(base + 8))));
+                expect_that_pure!(log, tree_cast(&mut st, &i64t, &q), eq(Outcome::Ok(Value::Int(base + 8))));
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &off), eq(Outcome::Ok(Value::UInt64(8))));
+            } else if which == 1 {
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &q), eq(Outcome::Ok(Value::UInt64(1099511627784))));
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &off), eq(Outcome::Ok(Value::UInt64(8))));
+                expect_that_pure!(log, st.binding.asks.len(), eq(1));
+                expect_that_pure!(log, tree_cast(&mut st, &i64t, &q), eq(Outcome::Ok(Value::Int(1099511627784))));
+                expect_that_pure!(log, st.binding.asks.is_empty(), eq(true));
+            } else {
+                expect_that_pure!(log, tree_cast(&mut st, &u64t, &q), eq(Outcome::Ok(Value::UInt64(8))));
+                expect_that_pure!(log, st.binding.asks.is_empty(), eq(true));
+            }
+        }
         Ok(())
     }).finish()
 }

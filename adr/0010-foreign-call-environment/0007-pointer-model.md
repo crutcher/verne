@@ -11,10 +11,17 @@
   layout, the padding written 0 and not read (#3517), the round trip proved, `lemmas/Codec.antt`; any other
   cell refused, R4813); `Ptr` as a value (#3380's second
   layer); a `Ptr` into a cell (#3380's third layer: `jl_value_ptr` answered by eval, a ccall's pointer
-  operands as buffers, `pointerref` and `pointerset` through the cell, `specs/PointerCells.antt`).
+  operands as buffers, `pointerref` and `pointerset` through the cell, `specs/PointerCells.antt`); the
+  pointer asks (#3380 K2: `bitcast` between a `Ptr` and an integer as an exchange with the binding,
+  `EvalIr.ptr_called` and `answered`, the stock digits and their laws in `specs/Foreign.antt`, in the
+  machine's runs with method bodies, and, since #3380 K2's tree side, its runs with none and both tree
+  evaluators, through their binding; R4822 is left to the builtin run on its own, which no evaluator reaches).
   Built by #3378 (the request-side buffer and its write-back), #2881 (allocation as a
   request, case 0004) and #3380 (`Ptr` as a value, with named refusals). `Ptr` over `Memory`
   (#2058, #2059) and Random's dSFMT entries (#3289) follow as feature work.
+- **Amended** by the maintainer's decision on #3380 (2026-12-30, 05:26Z; its second question, Q2): the
+  integer casts are exchanges with the binding, and the store keeps no digits (the two bullets on
+  addresses and integers below, as amended).
 - **Amends:** decision 2's "State on the C side", whose raw pointers were "unbound until the
   pointer-model survey decides a model"; case 0004, whose buffers this names; case 0005, whose renaming
   this extends.
@@ -35,17 +42,25 @@ so its `Ptr` is made in Julia before the call. Julia code then uses it as a numb
   at that offset, bounds-checked there, as one of eval's own steps (case 0001: buffer contents are in
   layer 2).
 - **The null pointer is a value of its own,** with no handle and the integer 0: `C_NULL`, and
-  `Ptr{T}(0)`. A load or store through it is refused.
+  `Ptr{T}(0)`. Casting 0 asks the binding nothing. A load or store through it is refused.
 - **An address is made only on an integer cast,** `bitcast` from a `Ptr` to an integer (`UInt(p)`,
-  `Int(p)`, and so `Csize_t(p)`, `==`, `<` and `p - q`, which Base defines through them). The first
-  cast of a handle asks the far side for its digits, a request like case 0004's `Alloc`: the answer is
-  aligned as Julia's allocator aligns, to 16 bytes at least, and the store keeps it for good, in a map
-  from handle to digits that world age doesn't version. The integer is the digits plus the offset.
-  Asking twice gives the same answer, and leaving out one object's digits changes no other's (napes's
-  research model, `address_twice` and `Shift.skip` on the `rfc02/trunk` branch). Allocation isn't a
-  foreign entry, and nor is this: every binding answers it, the refusing binding too.
-- **An integer becomes a `Ptr` through the digits map.** `Ptr{T}(u)` is the handle whose digits' range
-  holds `u`, at the offset `u` minus its digits. An integer that maps to no handle is refused.
+  `Int(p)`, and so `Csize_t(p)`, `==`, `<` and `p - q`, which Base defines through them). Each such
+  cast asks the binding for the handle's digits (`address h`), a request like case 0004's `Alloc`; the
+  integer is the digits plus the offset. The store keeps no digits (amended by Q2): the binding is asked
+  every time, and its laws make the answers agree. Allocation isn't a foreign entry, and nor is this:
+  every binding answers it, the refusing binding too.
+- **An integer becomes a `Ptr` by asking the binding** (Q2): `Ptr{T}(k)`, `k` not 0, asks which cell `k`
+  names (`resolve k`), and the binding answers a handle and the offset into it, or that `k` names no cell.
+  Eval takes a handle only if it is a cell of its heap (else R4834); an integer that names no cell is a
+  pointer into no cell at offset `k`, which a load or store refuses (R4827).
+- **The laws a binding keeps for these asks** (stated in `specs/Foreign.antt`, not as a formula; each
+  binding picks its digits): the same handle has the same digits (`SameDigits`); digits are aligned to
+  16 bytes at least, as Julia's allocator aligns (`Aligned`); resolving an integer, then addressing the
+  handle it gives, gives the integer back (`ResolveAddress`); and within one region from each handle's
+  digits, distinct handles' ranges don't overlap (`Disjoint`, stated per region; a binding may refuse
+  instead). The stock bindings give handle `h` the digits `(h + 1) · 2^32`, a region of 2^32 bytes, and
+  resolve by inverting that (`digits`, `resolve_by`; the laws are `lemmas/Digits.antt`'s). That is their
+  choice, not eval's.
 - **A ccall's pointer operand reaches the binding as a buffer the entry's contract names** (option C).
   Eval puts the bytes at the pointer's offset, over the length the contract names, in the request; the
   reply carries what the entry wrote, and eval applies it to the store after the answer. A reply changes
@@ -55,7 +70,8 @@ so its `Ptr` is made in Julia before the call. Julia code then uses it as a numb
   as decision 2 requires. Its form is settled with the first entry that gives one.
 - **Equivalence** (case 0005): the renaming of handles extends to digits, as a bijection that keeps
   alignment. What a program prints from digits is class Any (ADR 0008), as rc1's own addresses are,
-  since rc1 doesn't fix them from run to run either.
+  since rc1 doesn't fix them from run to run either. Under the stock digits an offset of 2^32 or more
+  runs into the next handle's region; rc2 would read the memory there, so neither side fixes the answer.
 - **Widths, for the maintainer's eye** (the survey's question 3, which the decision didn't answer
   separately; written as the survey leaned): an isbits memory's cell holds typed values, and a load,
   store or copy through a `Ptr` reads and writes at the element's own width. Another width (doubles
@@ -66,7 +82,8 @@ so its `Ptr` is made in Julia before the call. Julia code then uses it as a numb
   `unsafe_convert(Ptr{T}, ::RefValue{T})` works as in rc2. Eval answers its entry, `jl_value_ptr`,
   itself, as Julia's codegen does; any other object is refused, R4825.
 - **Refused by code** (each a registered refusal, `tests/refusals/registry.tsv`, when #3380 builds it):
-  a `Ptr` to an object that isn't isbits memory (R4825); an integer that maps to no handle; a load or
+  a `Ptr` to an object that isn't isbits memory (R4825); a binding's answer to a pointer's ask that doesn't
+  fit it, or names a handle that is no cell (R4834); a load or
   store through the null pointer (R4827), out of bounds (R4828), or at another width (R4829); and, until
   `Ptr` over `Memory` lands, `pointer` of an array.
 

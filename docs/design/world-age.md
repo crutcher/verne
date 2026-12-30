@@ -70,7 +70,8 @@ Juliette idealizes 1.14 in three ways:
   (`const`, a function, a type, a module, an import, a name resolved by `using`), whose restriction is
   its value; a global, assigned or declared with a type, whose restriction is the declared type; one
   declared by a bare `global x`, a guard, an ambiguous `using` and a constant with no value, which
-  read as undefined; an import of another binding; and a backdated constant. So only the kind, a
+  read as undefined (but a declared one reads the cell once a value is assigned, as rc2 does: `module
+  A; global z; end; begin; A.z = 8; println(A.z); end` prints 8, #3812); an import of another binding; and a backdated constant. So only the kind, a
   constant's value and a global's declared type have a world range. **A plain global's value has
   none:** a read gives the one cell, in any world (`src/module.c`). Redefining a `const` closes the
   old partition and opens a new one, so code running in an older world keeps the old value. A gap in
@@ -203,8 +204,8 @@ partitions need the ranges, and the messages print world numbers.
     #2875: `Process.antt`'s `Global`). Since #2876 a change of the newest partition (a new binding,
     another kind, a constant's value that isn't `egal`, another declared type) closes it at the
     stamp `w` and opens a new one at `w+1` (`rebind_at`), and the process's writers advance `W`
-    by exactly that (`Process.bump`); a write to the cell alone advances nothing. A typed `Any`
-    global and a plain assigned one are the same kind, as in 1.14. `Base.get_world_counter()`
+    by exactly that (`Process.bump`); a write to the cell alone advances nothing. A global with
+    no declared type is one of type `Any`, as in 1.14 (#3728). `Base.get_world_counter()`
     reads `W` (`Reflect.world_call`). A type's declaration declares a new name weakly first, as 1.14
     lowers it (`Process.cur_declare_const`, but a closure's type); a module's standard names are bound
     from world 0 on (`Process.module_put_initial`, as `jl_set_initial_const`); an `export` that declares
@@ -251,7 +252,7 @@ partitions need the ranges, and the messages print world numbers.
   only on the order. The raw number is the environment binding's answer to `get_world_counter` and
   `tls_world_age` (both `ccall`s), so #2876's counts are one valid numbering, conformance compares
   world numbers only by their order, and a new definition form needs no count audit against rc2.
-  (`plain-cell`). Over every run of the machine (#3375), a run invariant (`lemmas/Aged.antt`, kept by
+  (`global-cell`). Over every run of the machine (#3375), a run invariant (`lemmas/Aged.antt`, kept by
   every step in `AgedRun.antt`) gives the rest at the run's end: no range is ahead of the store
   (`run-ranges`, `run-globals`), a frame's handle is at most `W` (`run-handle`), and the later `min`
   wins between type-equal signatures (`run-newest-wins`, `run-older-loses`). `reval` keeps the same

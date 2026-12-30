@@ -18,7 +18,7 @@ The other process pages:
 | **The maintainer** (crutcher) | Sets direction, answers `decision` issues, hands work off, and redirects agents at any time | Anything | Anything |
 | **Contributors** (other people, such as napes) | Open issues, RFCs and pull requests, and hand their own work off | Claimable binds agents, not people | Their own work, as the maintainer allows |
 | **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them, and runs `schedule.py sync --apply` at plan steps. It writes no feature or meta code itself: development runs in agents, so the maintainer's review and redirects don't stall it (the maintainer, 2026-12-24) | Items for its pool | Its own and its agents' PRs, and PRs in Handoff |
-| **Agent sessions** (one per pool worktree on the maintainer's machine; at most 4 feature agents at once since 2026-12-27, besides the two merge lanes) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
+| **Agent sessions** (one per pool worktree on the maintainer's machine; at most 2 feature agents at once since barrier #3379 closed on 2026-12-30, besides the merge lane, [PLANNING.md](docs/PLANNING.md)) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
 | **Remote agents** (the maintainer's agents on other machines: cloud sessions, another workstation) | The same as agent sessions, started without the coordinator: they pick from the queue, claim, build under [TOOLCHAIN.md's portable profile](docs/TOOLCHAIN.md#portable-profile), hand off, and watch their issue for redirects | Ready items labelled `claim:any` or `claim:maintainer` (the default), never `claim:local`, and only those `tools/shell/doctor.sh` allows | Nothing |
 | **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, under the same claim and handoff rules. They edit the project's fields (Status, Agent, Claimable and the rest) as remote agents do: napes is a writer on the project (the maintainer, 2026-12-28: "We need to give napes agents access to editing the project") | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
 
@@ -30,12 +30,15 @@ The coordinator's agents work in a fixed pool of worktrees under `.claude/worktr
 reused, not re-created, so their Bazel and kache state stays warm (the maintainer, 2026-12-24:
 "recreating a worktree means recreating the bazel and kache links; it's better to reuse worktrees
 than make/drop/re-make them").
-- **At most 4 feature agents at once** (the maintainer, 2026-12-27: "incrementally (not refilling a
-  lane as they empty) pull the workers down to 4 work trees. We're seeing too much churn from the
-  rework impact and the parallelism is costing us too much at this point"). The two merge lanes
-  don't count. A slot isn't refilled while 4 feature agents run, and running agents aren't stopped
-  to get there. Why: with 12 in flight, stacks overlapped on shared files (README rows, generated
-  keys, eval_ir), so every batch forced rebases, ports and dropped PRs.
+- **At most 2 feature agents at once** (the maintainer, 2026-12-30, when barrier #3379 closed). The
+  merge lane doesn't count. #3687's E-plan, the current directed foundational change, takes them
+  first ([PLANNING.md](docs/PLANNING.md#directed-foundational-changes-first)). A slot isn't refilled
+  while 2 feature agents run. Before: at most 4 from 2026-12-27 (the maintainer: "incrementally (not
+  refilling a lane as they empty) pull the workers down to 4 work trees. We're seeing too much churn
+  from the rework impact and the parallelism is costing us too much at this point"); then, from
+  2026-12-29 to 2026-12-30, the slots were shut and one agent (role `rework`) built and landed all
+  work. Why a cap: with 12 in flight, stacks overlapped on shared files (README rows, generated keys,
+  eval_ir), so every batch forced rebases, ports and dropped PRs.
 - **Starting an agent:** it gets no isolated worktree of its own. Its brief names a free pool
   worktree, and it checks there that `git status` is clean, then starts its branch with
   `git switch -c crutcher/<ref>/<name> BASE`. The coordinator records which worktree each
@@ -130,10 +133,6 @@ else's: for another author's work the permission always comes from a person.
    it as a proposal.
 
 To take work back, remove the label. Agents stop at their next step, and say what they had changed.
-
-**Serial-queue handoff (until #3379).** Queued rework items are `claim:any`, and contributors build
-drafts of them. When an item is next, the coordinator posts "Next in the serial queue" on it; its
-contributor hands the draft off, and the serial lane lands it.
 
 **For agents: finishing side work.** An agent session hands its own work off **before** it reports
 completion, so the work stays visible on GitHub if the session dies:

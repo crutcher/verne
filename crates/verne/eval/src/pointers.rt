@@ -8,8 +8,10 @@ ghost { use Rattle.eval.specs.Pointers as spec };
 ghost { use Rattle.eval.specs.PointerCells as pc };
 
 use base::values::{Exception, Outcome, TyRef, Value};
+use core::marker::Model;
 use lexer::scan::same;
 use types::builtins::{INT64, TYPENAME_PTR, UINT64};
+use types::Decl;
 use types::layout::fields_layout;
 use types::valuehash::img;
 use types::{Node, Param};
@@ -17,7 +19,8 @@ use crate::foreign::{bits_size, bits_value, cell_bytes, codec_cell, decode, fiel
 use crate::process::{Cell, Defs};
 
 /// A pointer's integer as an `Int64` (`signed`) or a `UInt64` (`spec.ptr_int`): its offset where it points
-/// into no cell; else refused (R4822), its address being the far side's to give (layer 4).
+/// into no cell; else refused (R4822), its address being the far side's to give (layer 4). No evaluator gets
+/// here with one: each asks its binding first (`reflect::cast_asked`, #3380 K2).
 pub fn ptr_int(signed: bool, v: &Value) -> Outcome
     ensures { result ≡ spec.ptr_int signed v.now }
 {
@@ -43,6 +46,82 @@ pub fn cast_from(t: &Value, p: &Value) -> Outcome
         }
     }
     Outcome::Thrown(Exception::Refused(4823))
+}
+
+/// The `Ptr{U}` a type value `t` names, in the store `st` and declarations `ds` (`spec.ptr_of`): its
+/// declaration and name.
+fn ptr_of(st: &[Node], ds: &[Decl], t: &Value) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ spec.ptr_of st.now ds.now t.now }
+{
+    if let Value::Type(TyRef::TyA(h), n) = t {
+        let i = *h as usize;
+        if i < st.len() {
+            if let Node::Nominal(d) = &st[i] {
+                let j = *d as usize;
+                if j < ds.len() {
+                    if ds[j].wrapper == TYPENAME_PTR {
+                        return Some((*d, n.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `bitcast(Ptr{U}, x)`, `Ptr{U}`'s declaration `d` and name `n` (`spec.retyped`, #3380 K3): a pointer
+/// retyped, its cell and offset kept; 0, an `Int` or a `UInt`, the null pointer. None for any other.
+fn retyped(d: u32, n: Vec<u8>, x: &Value) -> Option<Outcome>
+    ensures { result ≡ spec.retyped (d, n) x.now }
+{
+    match x {
+        Value::Ptr(_, o, p) => Some(Outcome::Ok(Value::Ptr(d, *o, Box::new((p.0, n))))),
+        Value::Int(k) => {
+            if *k == 0 {
+                Some(Outcome::Ok(Value::Ptr(d, 0, Box::new((None, n)))))
+            } else {
+                None
+            }
+        }
+        Value::UInt64(k) => {
+            if *k == 0 {
+                Some(Outcome::Ok(Value::Ptr(d, 0, Box::new((None, n)))))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `bitcast(t, x)` where `t` names a `Ptr{U}` (`spec.cast_to`, #3380 K3), as every evaluator answers it
+/// without the binding (`named_tuples::call`): `retyped`. None for any other.
+pub fn cast_to(st: &[Node], ds: &[Decl], ws: &[Value]) -> Option<Outcome>
+    ensures { result ≡ spec.cast_to st.now ds.now ws.now }
+{
+    if ws.len() != 2 {
+        return None;
+    }
+    match ptr_of(st, ds, &ws[0]) {
+        Some((d, n)) => retyped(d, n, &ws[1]),
+        None => None,
+    }
+}
+
+/// `add_ptr(p, k)` and `sub_ptr(p, k)` (`back`) of a pointer and a `UInt` (`spec.arith`, #3380 K3): the
+/// pointer `k` bytes on or back, mod 2^64, its cell, declaration and name kept; other operands refused
+/// (R4835).
+pub fn arith(back: bool, a: &Value, b: &Value) -> Outcome
+    ensures { result ≡ spec.arith back a.now b.now }
+{
+    if let Value::Ptr(d, o, p) = a {
+        if let Value::UInt64(k) = b {
+            let m: u128 = 18446744073709551616;
+            let x = if back { ((*o as u128) + (m - (*k as u128) % m)) % m } else { ((*o as u128) + (*k as u128)) % m };
+            return Outcome::Ok(Value::Ptr(*d, x as u64, Box::new((p.0, p.1.clone()))));
+        }
+    }
+    Outcome::Thrown(Exception::Refused(4835))
 }
 
 /// Whether declaration `d` is a `Ptr{T}`'s (`pc.ptr_decl`).
@@ -77,7 +156,7 @@ fn elem_decl(ds: &Defs, d: u32) -> Option<u32>
 }
 
 /// A ccall's return type `rt`, when it is a `Ptr`'s: its declaration and name (`pc.ptr_type`).
-fn ptr_type(ds: &Defs, rt: &Value) -> Option<(u32, Vec<u8>)>
+pub(crate) fn ptr_type(ds: &Defs, rt: &Value) -> Option<(u32, Vec<u8>)>
     ensures { result ≡ pc.ptr_type ds.now rt.now }
 {
     if let Value::Type(TyRef::TyA(k), n) = rt {
@@ -91,6 +170,66 @@ fn ptr_type(ds: &Defs, rt: &Value) -> Option<(u32, Vec<u8>)>
         }
     }
     None
+}
+
+/// What a pointer cast gives every evaluator (`pc.Cast`, #3380 K2): a value of its own, the binding's place for
+/// a nonzero integer cast to the `Ptr{T}` of a declaration and name, or a cell's digits, with whether the
+/// integer is signed and the pointer's offset.
+#[derive(Drop)]
+pub enum Cast {
+    Ready(Value),
+    Resolve(u64, (u32, Vec<u8>)),
+    Address(bool, u32, u64),
+}
+
+impl Model for Cast {
+    ghost Value = { pc.Cast };
+    ghost Ready = { pc.cast_value };
+    ghost Resolve = { pc.cast_resolve };
+    ghost Address = { pc.cast_address };
+}
+
+/// `bitcast(Ptr{T}, k)` of an integer `k` (`pc.int_cast`), the `Ptr{T}` named by the type `t`: 0 is `C_NULL`, a
+/// pointer into no cell, pure; any other integer the binding's to resolve. None for a `t` that is no `Ptr`'s.
+fn int_cast(ds: &Defs, t: &Value, k: u64) -> Option<Cast>
+    ensures { result ≡ pc.int_cast ds.now t.now k }
+{
+    match ptr_type(ds, t) {
+        Some((d, n)) => {
+            if k == 0 {
+                Some(Cast::Ready(Value::Ptr(d, 0, Box::new((None, n)))))
+            } else {
+                Some(Cast::Resolve(k, (d, n)))
+            }
+        }
+        None => None,
+    }
+}
+
+/// `bitcast(t, x)` as a pointer cast (`pc.cast_of`): `bitcast(Int, p)` or `bitcast(UInt, p)` of a pointer into
+/// a cell asks for the cell's digits; an `Int` or a `UInt` cast to a `Ptr{T}` is `int_cast`'s. None for any
+/// other cast, which the builtin answers.
+pub fn cast_of(ds: &Defs, t: &Value, x: &Value) -> Option<Cast>
+    ensures { result ≡ pc.cast_of ds.now t.now x.now }
+{
+    match x {
+        Value::Ptr(_, o, p) => {
+            if let Some(c) = p.0 {
+                if let Value::Type(TyRef::TyA(h), _) = t {
+                    if *h == INT64 {
+                        return Some(Cast::Address(true, c, *o));
+                    }
+                    if *h == UINT64 {
+                        return Some(Cast::Address(false, c, *o));
+                    }
+                }
+            }
+            None
+        }
+        Value::Int(k) => int_cast(ds, t, *k),
+        Value::UInt64(k) => int_cast(ds, t, *k),
+        _ => None,
+    }
 }
 
 /// `pointer_from_objref`'s object `x` as a pointer of declaration `d`, named `n` (`pc.objref`; the

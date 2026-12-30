@@ -1886,6 +1886,136 @@ fn app_node(n: u64, c: &Ctx, bottom: Res, rev: Vec<Res>, b: &mut Build) -> LOper
     }
 }
 
+/// A top-level assignment's declaration (`lw.decl_emit`, #3538): `Core.declare_global(Main, :x, true)`, then
+/// `latestworld`; its value `nothing`.
+fn decl_emit(c: &Ctx, x: &[u8], b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.decl_emit c.now x.now b.old).0 }
+    ensures { b.new ≡ (lw.decl_emit c.now x.now b.old).1 }
+{
+    let m = read_global(b"Main".to_vec(), c, b);
+    let mut ops: Vec<LOperand> = Vec::new();
+    ops.push(LOperand::Global(Module::Core, b"declare_global".to_vec()));
+    ops.push(m);
+    ops.push(LOperand::Literal(Value::Symbol(Box::new(copy(x)))));
+    ops.push(LOperand::Literal(Value::Bool(true)));
+    let _ = emit(LStmt::Call(ops), b);
+    emit_(LStmt::LatestWorld, b);
+    LOperand::Literal(Value::Nothing)
+}
+
+/// An assignment's declaration where it is made: at the top only (`lw.decl_top`).
+fn decl_top(c: &Ctx, x: &[u8], b: &mut Build)
+    ensures { b.new ≡ lw.decl_top c.now x.now b.old }
+{
+    if c.toplevel {
+        let _ = decl_emit(c, x, b);
+    }
+}
+
+/// Whether `x = v`'s `v` is a chain's inner assignment (`lw.chained`, #3538).
+fn chained_l(r: &Res) -> bool
+    ensures { result ≡ lw.chained r.now }
+{
+    match r {
+        Res::SetGlobal(_, _) => true,
+        Res::SetSlot(_, _) => true,
+        Res::Destructure(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `f`'s spine is under the head `Block` (`lw.block_head`, #3538, layer 5).
+pub(crate) fn block_head_l(f: &Res) -> bool
+    ensures { result ≡ lw.block_head f.now }
+{
+    match f {
+        Res::App(p) => block_head_l(&p.0),
+        Res::Head(h) => same_head(*h, Head::Block),
+        _ => false,
+    }
+}
+
+/// Whether `r` is a block applied to its last statement (`lw.block_app`, #3538, layer 5).
+pub(crate) fn block_app_l(r: &Res) -> bool
+    ensures { result ≡ lw.block_app r.now }
+{
+    match r {
+        Res::App(p) => block_head_l(&p.0),
+        _ => false,
+    }
+}
+
+/// Statements in order, their operands dropped (`lw.stmts_l`, #3538, layer 5).
+fn stmts_l(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build)
+    ensures { b.new ≡ lw.stmts_l (lw.cmp n c.now) (reverse rev) b.old }
+{
+    let mut rest = rev;
+    if let Some(y) = rest.pop() {
+        let _ = cmp(n, c, y, b);
+        stmts_l(n, c, rest, b);
+    }
+}
+
+/// `x = v`'s value lowered when `v` isn't a chain (`lw.place_tail_l`, #3538, layer 5): each block's
+/// statements before its last, while the last is a block; then a `let`'s first value, `x` declared, and the
+/// rest of the `let`; or `x` declared, then the rest.
+fn place_tail_l(n: u64, c: &Ctx, x: &[u8], v: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.place_tail_l (lw.cmp n c.now) (lw.decl_top c.now x.now) v b.old).0 }
+    ensures { b.new ≡ (lw.place_tail_l (lw.cmp n c.now) (lw.decl_top c.now x.now) v b.old).1 }
+{
+    let mut cur = v;
+    while block_app_l(&cur) {
+        match cur {
+            Res::App(p) => {
+                let (g, a) = *p;
+                let (_, rev) = rspine_go(g, Vec::new());
+                stmts_l(n, c, rev, b);
+                cur = a;
+            }
+            other => {
+                cur = other;
+            }
+        }
+    }
+    match cur {
+        Res::Init(k, p) => {
+            let (w, body) = *p;
+            match body {
+                Res::Block(ids, inner) => {
+                    let r = cmp(n, c, w, b);
+                    decl_top(c, x, b);
+                    newvars(&ids, b);
+                    let _ = assigned(LTarget::ToSlot(k.saturating_add(1)), r, b);
+                    cmp(n, c, *inner, b)
+                }
+                other => {
+                    decl_top(c, x, b);
+                    cmp(n, c, Res::Init(k, Box::new((w, other))), b)
+                }
+            }
+        }
+        other => {
+            decl_top(c, x, b);
+            cmp(n, c, other, b)
+        }
+    }
+}
+
+/// `x = v`'s value lowered, `x` declared where rc2 declares it (`lw.place_l`, #3538, layers 4 and 5): after
+/// a chain; otherwise `place_tail_l`.
+fn place_l(n: u64, c: &Ctx, x: &[u8], v: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.place_l (lw.cmp n c.now) (lw.decl_top c.now x.now) v b.old).0 }
+    ensures { b.new ≡ (lw.place_l (lw.cmp n c.now) (lw.decl_top c.now x.now) v b.old).1 }
+{
+    if chained_l(&v) {
+        let k = cmp(n, c, v, b);
+        decl_top(c, x, b);
+        k
+    } else {
+        place_tail_l(n, c, x, v, b)
+    }
+}
+
 /// A resolved tree lowered, with `n` levels of fuel (`lw.cmp`).
 fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.cmp n c.now x b.old).0 }
@@ -1905,7 +2035,7 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             assigned(LTarget::ToSlot(k.saturating_add(1)), r, b)
         }
         Res::SetGlobal(g, v) => {
-            let r = cmp(n - 1, c, *v, b);
+            let r = place_l(n - 1, c, &g, *v, b);
             assigned(LTarget::ToGlobal(Module::Main, g), r, b)
         }
         Res::Block(ids, body) => {

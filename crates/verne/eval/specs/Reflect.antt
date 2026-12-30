@@ -23,7 +23,7 @@ from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, get_or, length, take, drop
 from Rattle.facts.specs.Lemmas.State use map_step
 from Rattle.eval.specs.Store use defs_of, seals_of, globals_of, modules_of, base_globals_of, with_defs, with_globals, newest
-from Rattle.eval.specs.Process use Process, Global, bases_decl, UserModule, module_assign, assign, Defs, Seal, printed, set_dh, Cell, process_dh, find, module_set_kind, typed, type_case, type_error_of, type_held, assign_error, any_handle, assigned, BindingKind
+from Rattle.eval.specs.Process use Process, Global, bases_decl, UserModule, module_assign, assign, Defs, Seal, printed, set_dh, Cell, process_dh, find, module_set_kind, typed, type_case, type_error_of, type_held, checked_type, assign_error
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 from Rattle.facts.specs.Lemmas.Reader use magnify
 from std.Path use ap, ◌≡◌
@@ -43,7 +43,9 @@ use Rattle.types.specs.Normal as nm
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Modules as md
 use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.PointerCells use Cast, cast_value, cast_resolve, cast_address
 use Rattle.eval.specs.Define as d
 use Rattle.eval.specs.Params as pm
 use Rattle.eval.specs.NamedTuples as nt
@@ -561,15 +563,10 @@ convert_h h v ds =
 -- converts, and as `setproperty!` converts a typed field's), the binding keeping its type; a conversion's
 -- error leaves the binding as it was. A binding with no type is `assign_error`'s exception (#656: a
 -- constant's; an import's isn't supported), which `assignable` refused.
--- The kind a typed global's store leaves (#3538): one of type `Any` becomes an assigned one, as 1.14 has
--- one kind of global, `PARTITION_KIND_GLOBAL` of type `Any` (`same_part` counts them one partition);
--- any other keeps its type, with the value.
-abbrev pub stored_kind : ℕ → Value → BindingKind
-stored_kind h w = cond (eqb h any_handle) (assigned w) (typed h (some w))
-
+-- One of type `Any` takes any value, and never comes here (`Process.checked_type`, #3728).
 abbrev pub typed_set : List ℕ → ℕ → Value → Process → Outcome × Process
 typed_set n h v p = elim (convert_h h v (defs_of p)).0 [
-  | ok w ↦ (ok w, module_set_kind 0 n (stored_kind h w) (with_defs (convert_h h v (defs_of p)).1 p))
+  | ok w ↦ (ok w, module_set_kind 0 n (typed h (some w)) (with_defs (convert_h h v (defs_of p)).1 p))
   | thrown e ↦ (thrown e, with_defs (convert_h h v (defs_of p)).1 p)
 ]
 
@@ -588,7 +585,7 @@ isa_h n h v ds = isa_in (bytes "setglobal! of global binding `Main." ++ n ++ byt
 -- `setglobal!` of Main's typed global (#2352): as `typed_set`, by `isa_h` in place of `convert_h`.
 abbrev pub checked_set : List ℕ → ℕ → Value → Process → Outcome × Process
 checked_set n h v p = elim (isa_h n h v (defs_of p)).0 [
-  | ok w ↦ (ok w, module_set_kind 0 n (stored_kind h w) (with_defs (isa_h n h v (defs_of p)).1 p))
+  | ok w ↦ (ok w, module_set_kind 0 n (typed h (some w)) (with_defs (isa_h n h v (defs_of p)).1 p))
   | thrown e ↦ (thrown e, with_defs (isa_h n h v (defs_of p)).1 p)
 ]
 
@@ -603,7 +600,7 @@ abbrev pub typed_store_p : Bool × List ℕ × ℕ × Value → Process → Outc
 typed_store_p a p = cond a.0 (binding_type_p a.2 p) (checked_set a.1 a.2 a.3 p)
 
 abbrev pub store_typed : List ℕ → Value → Process → Outcome × Process
-store_typed n v p = elim (type_held (find n (globals_of p))) [
+store_typed n v p = elim (checked_type (find n (globals_of p))) [
   | some h ↦ typed_set n h v p
   | none ↦ (thrown (assign_error n (find n (globals_of p))), p)
 ]
@@ -624,7 +621,7 @@ has_type ds h none = false
 abbrev pub declare_global_t : List ℕ → Value → Process → Outcome × Process
 declare_global_t n (typ (ty_a h) tn) p =
   let k = find n (globals_of p) in
-  let c = type_case (has_type (defs_of p) h (type_held k)) (is_any (Defs.store (defs_of p)) h) k in
+  let c = type_case (has_type (defs_of p) h (type_held k)) k in
   cond (eqb c 0) (ok nothing, module_set_kind 0 n (typed h none) p)
     (cond (eqb c 1) (ok nothing, p) (thrown (type_error_of n k), p))
 declare_global_t n (typ g tn) p = (thrown unsupported, p)
@@ -1351,8 +1348,8 @@ pub record View (S : Type 0) : Type 0 where
   pub assign_global : ℕ → List ℕ → Value → S → S
   -- A typed global assigned (`Modules.typed_target`), stored through the definitions.
   pub store_typed : Bool × List ℕ × ℕ × Value → S → Outcome × S
-  -- What a builtin prints, written.
-  pub write_printed : List ℕ → S → S
+  -- What a builtin prints, written; and what its write throws if it fails (#3710).
+  pub write_printed : List ℕ → S → Option Exception × S
   -- The newest version, the world counter (#2876).
   pub world : S → ℕ
 
@@ -1360,20 +1357,51 @@ pub record View (S : Type 0) : Type 0 where
 -- the view's bindings, the state kept but for the global it assigns (`Modules.module_store`), which the view
 -- sets, or the typed global it assigns (`Modules.typed_target`), which it stores through the definitions; any
 -- other zoomed onto the definitions and heap.
--- `Base.get_world_counter()` (#2876): the newest version, a `UInt64`, as 1.14's `jl_get_world_counter`
--- gives it; with arguments, no method matches.
-abbrev pub world_call : List Value → ℕ → Outcome
-world_call [] w = ok (fixed u64k w)
-world_call other w = thrown (method_error (bytes "get_world_counter") [])
+-- Whether builtin `n` called on `vs` is `Base.get_world_counter()` (#2876): the binding's world ask (#3540
+-- B1), not the builtin's answer. With arguments it is the builtin's call, whose `MethodError` it gives.
+abbrev pub world_ask : List ℕ → List Value → Bool
+world_ask n [] = ops.is_get_world_counter (b.op_of n)
+world_ask n (v ∷ vs) = false
 
-abbrev pub proc_at : {S : Type 0} → View S → List ℕ → List Value → S → Outcome × S
-proc_at v n vs s = cond (ops.is_get_world_counter (b.op_of n)) (world_call vs (View.world v s), s) (cond (md.is_module_call (b.op_of n) vs)
+-- Builtin `n` on `vs` as a pointer cast (`ptrs.cast_of`, #3380 K2), which every evaluator catches before a
+-- builtin runs: the machine's `ptr_called`, the trees' `cast_out`.
+abbrev pub cast_asked : Defs → List ℕ → List Value → Option ptrs.Cast
+cast_asked ds n (t ∷ x ∷ []) = cond (ops.is_bitcast (b.op_of n)) (ptrs.cast_of ds t x) none
+cast_asked ds n vs = none
+
+-- A pointer cast's outcome in an evaluator of trees, its asks answered by `ask` from its state, its heap's end
+-- `e` (#3380 K2): its value; or the binding asked, the reply delivered as the machine's `answered` delivers it
+-- (`fx.resolved`, `fx.addressed`). Nothing else in the state changes.
+abbrev pub cast_out : {S : Type 0} → (fx.Ask → S → fx.Reply × S) → ℕ → ptrs.Cast → S → Outcome × S
+cast_out ask e (cast_value v) s = (ok v, s)
+cast_out ask e (cast_resolve k dn) s = (fx.resolved e k dn (ask (fx.resolve k) s).0, (ask (fx.resolve k) s).1)
+cast_out ask e (cast_address sg c o) s = (fx.addressed sg o (ask (fx.address c) s).0, (ask (fx.address c) s).1)
+
+-- An ask by an evaluator of trees (#3844), with the replies left `fs` and its heap's end `n`: the reply, and
+-- the replies then left (`Foreign.feed`).
+abbrev pub ask_left : List fx.Reply → ℕ → fx.Ask → fx.Reply × List fx.Reply
+ask_left fs n q = ((fx.feed (fs, n) q).0, (fx.feed (fs, n) q).1.0)
+
+-- `Base.get_world_counter` called with arguments: no method matches. With none it is every evaluator's ask of its
+-- binding (`world_ask`), caught before a builtin runs, so no run comes here with it.
+abbrev pub world_call : Outcome
+world_call = thrown (method_error (bytes "get_world_counter") [])
+
+-- A process operation (above `world_call`), a call on a module reading at the caller's version `r`, the
+-- newest being the view's `world` (`Modules.look_of`, #3812).
+abbrev pub proc_at : {S : Type 0} → View S → ℕ → List ℕ → List Value → S → Outcome × S
+proc_at v r n vs s = cond (ops.is_get_world_counter (b.op_of n)) (world_call, s) (cond (md.is_module_call (b.op_of n) vs)
     (elim (md.typed_target (b.op_of n) vs (View.main_globals v s)) [
       | some a ↦ View.store_typed v a s
-      | none ↦ (md.module_call (b.op_of n) vs (View.main_globals v s) (View.user_modules v s) (View.base_globals v s),
+      | none ↦ (md.module_call (some (r, View.world v s)) (b.op_of n) vs (View.main_globals v s) (View.user_modules v s) (View.base_globals v s),
           elim (md.module_store (b.op_of n) vs (View.main_globals v s) (View.user_modules v s)) [ | some a ↦ View.assign_global v a.0 a.1 a.2 s | none ↦ s ])
     ])
     (zoom (View.defs_heap v) (λ q. call_process (View.seals v s) n vs q.0 q.1) s))
+
+-- A write that fails throws from the call, whatever else it did, as the machine's does (`told_m`).
+abbrev pub thrown_or : Option Exception → Outcome → Outcome
+thrown_or none r = r
+thrown_or (some y) r = thrown y
 
 -- Any other builtin in a state seen through `v`: a read of the heap through `magnify` (`print`'s arguments,
 -- `heap_args`), then the call on what it gives in the definitions' store and declarations
@@ -1382,25 +1410,28 @@ proc_at v n vs s = cond (ops.is_get_world_counter (b.op_of n)) (world_call vs (V
 -- arguments are first as Main sees them, by the view's pairs (`print_view`, #2844).
 abbrev pub plain_at : {S : Type 0} → View S → List ℕ → List Value → S → Outcome × S
 plain_at v n vs s = elim (magnify (View.defs_heap v) (λ q. heap_args (Defs.decls q.0) q.1 n vs) s) [
-    | some ws ↦ (nt.call_full (magnify (View.defs_heap v) (λ q. Defs.store q.0) s) (magnify (View.defs_heap v) (λ q. Defs.decls q.0) s) n (print_view (View.main_pairs v s) (b.op_of n) ws),
-        View.write_printed v (nt.printed (magnify (View.defs_heap v) (λ q. Defs.store q.0) s) (magnify (View.defs_heap v) (λ q. Defs.decls q.0) s) n (print_view (View.main_pairs v s) (b.op_of n) ws)) s)
+    | some ws ↦
+        (thrown_or (View.write_printed v (nt.printed (magnify (View.defs_heap v) (λ q. Defs.store q.0) s) (magnify (View.defs_heap v) (λ q. Defs.decls q.0) s) n (print_view (View.main_pairs v s) (b.op_of n) ws)) s).0
+           (nt.call_full (magnify (View.defs_heap v) (λ q. Defs.store q.0) s) (magnify (View.defs_heap v) (λ q. Defs.decls q.0) s) n (print_view (View.main_pairs v s) (b.op_of n) ws)),
+         (View.write_printed v (nt.printed (magnify (View.defs_heap v) (λ q. Defs.store q.0) s) (magnify (View.defs_heap v) (λ q. Defs.decls q.0) s) n (print_view (View.main_pairs v s) (b.op_of n) ws)) s).1)
     | none ↦ (thrown unsupported, s)
   ]
 
 -- A builtin in any state seen as a store through `v` (#3426): a process operation (`proc_at`) or any other
--- (`plain_at`). `run_builtin` (a process, `process_view`) and `eval`'s `named_call` (the tree evaluator's
--- state, where Main sees nothing by name) are its instances.
-abbrev pub run_builtin_at : {S : Type 0} → View S → List ℕ → List Value → S → Outcome × S
-run_builtin_at v n vs s = cond (b.proc_op (b.op_of n)) (proc_at v n vs s) (plain_at v n vs s)
+-- (`plain_at`), its reads of a module at the caller's version `r` (`proc_at`, #3812). `run_builtin` (a
+-- process, `process_view`) and `eval`'s `named_call` (the tree evaluator's state, where Main sees nothing
+-- by name) are its instances.
+abbrev pub run_builtin_at : {S : Type 0} → View S → ℕ → List ℕ → List Value → S → Outcome × S
+run_builtin_at v r n vs s = cond (b.proc_op (b.op_of n)) (proc_at v r n vs s) (plain_at v n vs s)
 
 -- The runner's two cases, for any view: proofs on a state's builtins split on the operation once, here.
-pub run_builtin_at-proc : {S : Type 0} (v : View S) (n : List ℕ) (vs : List Value) (s : S)
-    → b.proc_op (b.op_of n) ≡ true → run_builtin_at v n vs s ≡ proc_at v n vs s
-run_builtin_at-proc v n vs s h = ap (λ t. cond t (proc_at v n vs s) (plain_at v n vs s)) h
+pub run_builtin_at-proc : {S : Type 0} (v : View S) (r : ℕ) (n : List ℕ) (vs : List Value) (s : S)
+    → b.proc_op (b.op_of n) ≡ true → run_builtin_at v r n vs s ≡ proc_at v r n vs s
+run_builtin_at-proc v r n vs s h = ap (λ t. cond t (proc_at v r n vs s) (plain_at v n vs s)) h
 
-pub run_builtin_at-plain : {S : Type 0} (v : View S) (n : List ℕ) (vs : List Value) (s : S)
-    → b.proc_op (b.op_of n) ≡ false → run_builtin_at v n vs s ≡ plain_at v n vs s
-run_builtin_at-plain v n vs s h = ap (λ t. cond t (proc_at v n vs s) (plain_at v n vs s)) h
+pub run_builtin_at-plain : {S : Type 0} (v : View S) (r : ℕ) (n : List ℕ) (vs : List Value) (s : S)
+    → b.proc_op (b.op_of n) ≡ false → run_builtin_at v r n vs s ≡ plain_at v n vs s
+run_builtin_at-plain v r n vs s h = ap (λ t. cond t (proc_at v r n vs s) (plain_at v n vs s)) h
 
 -- A builtin, no process operation, on arguments `ws` as Main sees them in process `p`, with what it prints
 -- written: `run_builtin`'s call once it has read them.
@@ -1409,7 +1440,8 @@ run_viewed n ws p = (nt.call_full (Defs.store (defs_of p)) (Defs.decls (defs_of 
   printed (nt.printed (Defs.store (defs_of p)) (Defs.decls (defs_of p)) n (print_view (sn.main_pairs p) (b.op_of n) ws)) p)
 
 -- A process seen as a store: its definitions and heap, its seals, its bindings and Main's pairs; a global
--- assigned by `Process.module_assign`, a typed one by `typed_store_p`, a print written to its trace.
+-- assigned by `Process.module_assign`, a typed one by `typed_store_p`, a print written to its trace, which
+-- never fails: the machine tells its trace to the binding after the step, and throws then (`told_m`).
 abbrev pub process_view : View Process
 process_view = record {
   defs_heap = process_dh;
@@ -1420,15 +1452,15 @@ process_view = record {
   main_pairs = sn.main_pairs;
   assign_global = module_assign;
   store_typed = typed_store_p;
-  write_printed = printed;
+  write_printed = λ bs p. (none, printed bs p);
   world = newest;
 }
 
--- The builtin named `n` on `vs`, in process `p`: a process operation on its definitions and heap; any
--- other on its values alone (`b.call_full`, `print`'s arguments read from the heap), with what it
--- prints written.
-abbrev pub run_builtin : List ℕ → List Value → Process → Outcome × Process
-run_builtin n vs p = run_builtin_at process_view n vs p
+-- The builtin named `n` on `vs`, called at version `a`, in process `p`: a process operation on its
+-- definitions and heap, a call on a module reading at `a` (#3812); any other on its values alone
+-- (`b.call_full`, `print`'s arguments read from the heap), with what it prints written.
+abbrev pub run_builtin : ℕ → List ℕ → List Value → Process → Outcome × Process
+run_builtin a n vs p = run_builtin_at process_view a n vs p
 
 -- ---- `Core.apply_type` (#655, #739), on the definitions: `eval_ir`'s `apply_type_m`, and a curly
 -- value's (#740, layer 4)

@@ -1230,6 +1230,66 @@ const_emit x o b = (o, emit_ l_latestworld (emit_ (l_declare_const x o) b))
 abbrev pub const_node : Ctx → List ℕ → Build → LOperand × Build
 const_node c x b = elim (ssa_op const_ssa (Ctx.ssa c)) [ | some o ↦ const_emit x o b | none ↦ unsupported b ]
 
+-- A top-level assignment's declaration (#3538): `Core.declare_global(Main, :x, true)`, Main read as `Main.Main`
+-- (`read_global`), then `latestworld`, as rc2 declares `x` before `x = v`'s right side; its value `nothing`.
+-- It is the text `Scopes.decl_call x true` lowers to (`values` of `cmp 1` on its arguments, then the call),
+-- written out so that `cmp` doesn't call itself at fuel 1.
+abbrev pub decl_emit : Ctx → List ℕ → Build → LOperand × Build
+decl_emit c x b =
+  let r = read_global (bytes "Main") c b in
+  let k = emit (l_call (l_global core (bytes "declare_global") ∷ r.0 ∷ l_literal (symbol x) ∷ l_literal (bool true) ∷ [])) r.1 in
+  (nothing_op, emit_ l_latestworld k.1)
+
+-- An assignment's declaration where it is made: at the top (`Ctx.toplevel`), `decl_emit`; in a method's body
+-- none, since its definition declares what the body assigns (`Scopes.hoist`).
+abbrev pub decl_top : Ctx → List ℕ → Build → Build
+decl_top c x b = cond (Ctx.toplevel c) (decl_emit c x b).1 b
+
+-- ---- Where an assignment declares its global (#3538, layers 4 and 5)
+
+-- rc2 declares `x` in `x = v` where JuliaLowering's `sink_assignment` leaves the assignment: after a chain's
+-- inner assignment (`x = y = f()`, `x = (a, b) = f()`), which then runs whole; in a block, after the
+-- statements before the last, and so again inside the last while it is a block (`x = (g(); (h(); f()))`);
+-- in a `let` with a binding, after the first binding's value, which the `let` lowers to before its scope
+-- (`x = let a = f(); a end`); otherwise first. A chain is `v` an assignment itself (`chained`); a block,
+-- `v` applied over the head `Block` (`block_head` of what is applied to the last statement). Both evaluators
+-- decide the same way (`Reval.place_r`, `Eval.place_t`; the tree evaluator has no `let`).
+abbrev pub chained : Res → Bool
+chained (set_global x v) = true
+chained (set_slot k v) = true
+chained (r_destructure p v) = true
+chained other = false
+
+-- Whether `f`'s spine is under the head `Block`: `r_app f a` is a block whose last statement is `a`, and
+-- whose others are `f`'s spine's arguments.
+abbrev pub block_head : Res → Bool
+block_head (r_app f a) = block_head f
+block_head (r_head h) = same_head h Block
+block_head other = false
+
+-- Whether `r` is a block applied to its last statement.
+abbrev pub block_app : Res → Bool
+block_app (r_app f a) = block_head f
+block_app other = false
+
+-- Statements in order, their operands dropped.
+abbrev pub stmts_l : (Res → Build → LOperand × Build) → List Res → Build → Build
+stmts_l go [] b = b
+stmts_l go (x ∷ xs) b = stmts_l go xs (go x b).1
+
+-- `v`'s code when it isn't a chain (layer 5), given `go` which lowers a part and the declaration `d`: a
+-- block's statements before its last, then its last the same way; a `let`'s first binding (`init` over a
+-- block) its value, then `d`, then the binding and the body, as `cmp` lowers them; else `d`, then `v`.
+abbrev pub place_tail_l : (Res → Build → LOperand × Build) → (Build → Build) → Res → Build → LOperand × Build
+place_tail_l go d (r_app f a) b = cond (block_head f) (place_tail_l go d a (stmts_l go (rspine f).1 b)) (go (r_app f a) (d b))
+place_tail_l go d (init k v (block ids body)) b =
+  let r = go v b in go body (assigned (l_to_slot (sat_add k 1)) (r.0, newvars ids (d r.1))).1
+place_tail_l go d other b = go other (d b)
+
+-- `v`'s code with the declaration `d` where rc2 makes it; `v`'s operand.
+abbrev pub place_l : (Res → Build → LOperand × Build) → (Build → Build) → Res → Build → LOperand × Build
+place_l go d r b = cond (chained r) (let k = go r b in (k.0, d k.1)) (place_tail_l go d r b)
+
 -- `global x::T` (#2351), given the type's operand: `declare_global` and `latestworld`; its value `nothing`.
 abbrev pub gtype_emit : List ℕ → LOperand → Build → LOperand × Build
 gtype_emit x o b = (nothing_op, emit_ l_latestworld (emit_ (l_declare_global x o) b))
@@ -1614,7 +1674,8 @@ cmp (suc n) c (r_top x) b = (l_global base x, b)
 cmp (suc n) c (slot k) b = emit (l_atom (l_slot (sat_add k 1))) b
 cmp (suc n) c (global x) b = read_global x c b
 cmp (suc n) c (set_slot k v) b = assigned (l_to_slot (sat_add k 1)) (cmp n c v b)
-cmp (suc n) c (set_global x v) b = assigned (l_to_global main x) (cmp n c v b)
+-- At the top, the global declared where rc2 declares it (`place_l`, `decl_emit`, #3538); in a method, as it stands.
+cmp (suc n) c (set_global x v) b = assigned (l_to_global main x) (place_l (cmp n c) (decl_top c x) v b)
 cmp (suc n) c (block ids body) b = cmp n c body (newvars ids b)
 cmp (suc n) c (init k v (block ids body)) b =
   let r = cmp n c v b in cmp n c body (assigned (l_to_slot (sat_add k 1)) (r.0, newvars ids r.1)).1

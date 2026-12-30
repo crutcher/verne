@@ -1,6 +1,6 @@
 # types: Julia's types
 
-Julia's types for M6 (#25; the survey and design are `docs/design/types.md`). A type is a handle
+Julia's types for M6 (#25; the Stage A survey of Julia's subtyping is [docs/design/types.md](../../../docs/design/types.md), Stage B's [parametric.md](../../../docs/design/parametric.md)). A type is a handle
 into a store of nodes. Each node names its parts by their handles, and `intern` gives a node the
 handle that an equal node already has (#354). So a store never holds two equal nodes, and once its
 nodes are normal, type identity (`===`) is handle equality.

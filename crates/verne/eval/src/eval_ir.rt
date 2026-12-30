@@ -16,7 +16,7 @@ use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
 use crate::store;
-use crate::foreign::{call_request, copy_buffers, entry_name, global_request, taken, Alloc, Foreign, Refusing, Reply, Request};
+use crate::foreign::{addressed, call_request, copy_buffers, entry_name, global_request, resolved, taken, world_outcome, Alloc, Foreign, Refusing, Reply, Request};
 use crate::process::{assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
 use crate::binding::{Binding, Env, Wrote};
 use dispatch::{dispatch_cached, new_cache, static_slots, Dispatched};
@@ -293,12 +293,12 @@ fn slot_name(names: &[Vec<u8>], i: usize) -> Vec<u8>
 }
 
 /// A global of Main's value at version `v` (`spec.read_global`): its own binding, read through the partition
-/// that covers `v` (#2877), what the modules it uses export (#2354), or Base's.
+/// that covers `v` (#2877; a constant made after `v` refused, R4126), what the modules it uses export (#2354),
+/// or Base's.
 pub fn read_global(v: u64, n: &[u8], p: &Process) -> Outcome
     ensures { result ≡ spec.read_global v n.now p.now }
 {
-    let f = crate::process::find_at(v, store::globals_of(p), n);
-    crate::modules::seen_found(n, f, 0, store::modules_of(p), store::base_globals_of(p), b"Main")
+    crate::modules::main_from(Some((v, store::newest(p))), n, store::globals_of(p), store::modules_of(p), store::base_globals_of(p))
 }
 
 /// What Base's own source reads where Verne lacks the name (`spec.base_known`, #2065): refused (R4011),
@@ -328,7 +328,7 @@ pub fn read_base(v: u64, n: &[u8], p: &Process) -> Outcome
 pub fn read_user(v: u64, k: u32, n: &[u8], p: &Process) -> Outcome
     ensures { result ≡ spec.read_user v k n.now p.now }
 {
-    crate::modules::module_get_at(v, k, n, store::globals_of(p), store::modules_of(p), store::base_globals_of(p))
+    crate::modules::module_get_at(v, store::newest(p), k, n, store::globals_of(p), store::modules_of(p), store::base_globals_of(p))
 }
 
 /// A global of Core's value, if it has one here (`spec.core_value`): a type it names (lowering's `Core.Any`,
@@ -657,12 +657,55 @@ fn builtin_call(ci: &Code, f: &Operand, args: &[Operand], m: &mut Machine) -> Va
     invoke(&n, &vs, m)
 }
 
+/// The world ask of the newest version (`spec.world_m`): the machine is left as it was.
+fn world_m(m: &Machine) -> SValued
+    ensures { result ≡ (spec.world_m m.now).0 }
+{
+    SValued::Done(Called::Asked(Box::new(Asked::World(store::newest(&m.process)))))
+}
+
+/// `builtin_call` in a run with no method bodies (`spec.builtin_called`): its own calls as there; any other
+/// the callee's name and the arguments' values read, then `invoked`, as a call of a value is (#3380 K2a).
+fn builtin_called(ci: &Code, f: &Operand, args: &[Operand], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.builtin_called ci.now f.now args.now m.old).0 }
+    ensures { m.new ≡ (spec.builtin_called ci.now f.now args.now m.old).1 }
+{
+    if is_apply_type(f) || is_where_op(f) || is_declare_op(f) {
+        return ready(builtin_call(ci, f, args, m));
+    }
+    let n = match callee(ci, f, m) {
+        Named::Done(n) => n,
+        Named::Fail(e) => return SValued::Fail(e),
+    };
+    let vs = match reads(ci, args, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return SValued::Fail(e),
+    };
+    invoked(&n, &vs, m)
+}
+
+/// A builtin's call on values in a run with no method bodies (`spec.invoked`): `get_world_counter()` the
+/// world ask, any other `invoke`d.
+fn invoked(n: &[u8], vs: &[Value], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.invoked n.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.invoked n.now vs.now m.old).1 }
+{
+    if crate::reflect::world_ask(n, vs) {
+        return world_m(m);
+    }
+    // A pointer cast: the machine's own value, or the binding's ask (#3380 K2).
+    if let Some(c) = ptr_called(store::defs_of(&m.process), n, vs) {
+        return SValued::Done(c);
+    }
+    ready(invoke(n, vs, m))
+}
+
 /// A builtin by its name on values, with what it prints (`spec.invoke`).
 fn invoke(n: &[u8], vs: &[Value], m: &mut Machine) -> Valued
     ensures { result ≡ (spec.invoke n.now vs.now m.old).0 }
     ensures { m.new ≡ (spec.invoke n.now vs.now m.old).1 }
 {
-    match crate::reflect::run_builtin(n, vs, &mut m.process) {
+    match crate::reflect::run_builtin(m.frame.at, n, vs, &mut m.process) {
         Outcome::Ok(v) => Valued::Done(v),
         Outcome::Thrown(e) => Valued::Fail(e),
     }
@@ -1426,7 +1469,6 @@ fn made_global(ss: &[Seal], g: &Global) -> bool
     ensures { result ≡ spec.made_global ss.now g.now }
 {
     match &kind_of(g) {
-        BindingKind::Assigned(v) => made_value(ss, v),
         BindingKind::Constant(v) => made_value(ss, v),
         BindingKind::Typed(_, Some(v)) => made_value(ss, v),
         _ => false,
@@ -1452,7 +1494,6 @@ fn made_holds(ss: &[Seal], t: u32, g: &Global) -> bool
     ensures { result ≡ spec.made_holds ss.now t g.now }
 {
     match &kind_of(g) {
-        BindingKind::Assigned(v) => made_is(ss, t, v),
         BindingKind::Constant(v) => made_is(ss, t, v),
         BindingKind::Typed(_, Some(v)) => made_is(ss, t, v),
         _ => false,
@@ -1665,7 +1706,7 @@ fn define_import(ci: &Code, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &mu
     let Some(k) = crate::process::cur_find(&m.process, f) else {
         return Stepped::Fail(Exception::Refused(1571))
     };
-    let o = crate::modules::imp_value(&k, store::modules_of(&m.process), store::base_globals_of(&m.process));
+    let o = crate::modules::imp_value(None, &k, store::modules_of(&m.process), store::base_globals_of(&m.process));
     let Some(dl) = crate::modules::fn_of(&o) else {
         return Stepped::Fail(Exception::Refused(1572))
     };
@@ -2515,7 +2556,7 @@ fn uv_text(c: u32) -> Vec<u8>
 
 /// What a failed write throws (`spec.write_failed`): Base's `IOError`, as rc2's `uv_write` raises it
 /// (`_UVError("write", c)`).
-fn write_failed(c: u32) -> Exception
+pub(crate) fn write_failed(c: u32) -> Exception
     ensures { result ≡ spec.write_failed c }
 {
     let mut m: Vec<u8> = b"write: ".to_vec();
@@ -2690,18 +2731,20 @@ pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, st
 
 // ---- The machine (docs/design/machine.md, `spec`'s "The machine"): the callers as data, one loop, one budget.
 
-/// What a call gives its statement (`spec.Called`): a value now, or a method's body to enter, with its
-/// code (`b + 1` for body `b`) and the callee's first frame.
+/// What a call gives its statement (`spec.Called`): a value now, a method's body to enter, with its code
+/// (`b + 1` for body `b`) and the callee's first frame, or a question for the binding (#3540 B1).
 #[derive(Drop)]
 pub enum Called {
     Ready(Value),
     Enter(usize, Frame),
+    Asked(Box<Asked>),
 }
 
 impl Model for Called {
     ghost Value = { spec.Called };
     ghost Ready = { spec.ready };
     ghost Enter = { spec.enter };
+    ghost Asked = { spec.asked };
 }
 
 /// A call's step (`mo.Step` of a `Called`).
@@ -2730,18 +2773,48 @@ impl Model for Dest {
     ghost ToPlace = { spec.to_place };
 }
 
-/// What a step asks the foreign binding (`spec.Asked`, #2881): a foreign call's request, or a new cell,
-/// whose handle the binding picks (ADR 0010, case 0004).
+/// What a step asks the foreign binding (`spec.Asked`, #2881): a foreign call's request, a new cell, whose
+/// handle the binding picks (ADR 0010, case 0004), a version's number (#3540 B1), or for a pointer (#3380 K2)
+/// the place a nonzero integer names, with the `Ptr{T}`'s declaration and name, or a cell's digits, with
+/// whether the integer is signed and the pointer's offset.
 #[derive(Drop)]
 pub enum Asked {
     Call(Request),
     New(Cell),
+    World(u64),
+    Resolve(u64, (u32, Vec<u8>)),
+    Address(bool, u32, u64),
 }
 
 impl Model for Asked {
     ghost Value = { spec.Asked };
     ghost Call = { spec.ask_call };
     ghost New = { spec.ask_new };
+    ghost World = { spec.ask_world };
+    ghost Resolve = { spec.ask_resolve };
+    ghost Address = { spec.ask_address };
+}
+
+/// A pointer cast as a call's (`spec.of_cast`): its value, or the binding's question.
+fn of_cast(a: crate::pointers::Cast) -> Called
+    ensures { result ≡ spec.of_cast a }
+{
+    match a {
+        crate::pointers::Cast::Ready(v) => Called::Ready(v),
+        crate::pointers::Cast::Resolve(k, dn) => Called::Asked(Box::new(Asked::Resolve(k, dn))),
+        crate::pointers::Cast::Address(sg, c, o) => Called::Asked(Box::new(Asked::Address(sg, c, o))),
+    }
+}
+
+/// Builtin `n` on `vs`, when it is a pointer cast the machine answers itself or asks the binding
+/// (`spec.ptr_called`, #3380 K2).
+fn ptr_called(ds: &Defs, n: &[u8], vs: &[Value]) -> Option<Called>
+    ensures { result ≡ spec.ptr_called ds.now n.now vs.now }
+{
+    match crate::reflect::cast_asked(ds, n, vs) {
+        Some(a) => Some(of_cast(a)),
+        None => None,
+    }
 }
 
 /// Where control goes after a statement (`spec.SControl`): on, into a method's body, or to the binding
@@ -3281,6 +3354,14 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) 
     if made_reach(store::seals_of(&m.process), store::defs_of(&m.process), store::base_globals_of(&m.process), n, vs) {
         return SValued::Fail(Exception::Refused(1574));
     }
+    // `Base.get_world_counter()`: the binding's world ask (#3540 B1).
+    if crate::reflect::world_ask(n, vs) {
+        return world_m(m);
+    }
+    // A pointer cast: the machine's own value, or the binding's ask (#3380 K2).
+    if let Some(c) = ptr_called(store::defs_of(&m.process), n, vs) {
+        return SValued::Done(c);
+    }
     match invoke(n, vs, m) {
         Valued::Done(v) => SValued::Done(Called::Ready(v)),
         Valued::Fail(e) => match hidden(n, e, m) {
@@ -3444,7 +3525,7 @@ fn s_user_call(ci: &Code, g: &Operand, args: &[Operand], m: &mut Machine, bodies
             // The program's methods of Base's function (#2064).
             return s_builtin(&n, &vs, m, bodies);
         }
-        return ready(invoke(&n, &vs, m));
+        return invoked(&n, &vs, m);
     }
     let vs = match reads(ci, args, m) {
         Values::Done(vs) => vs,
@@ -3553,7 +3634,7 @@ fn s_value_call(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec
             // The program's methods of Base's function (#2064), as `s_user_call`.
             return s_builtin(&n, &vs, m, bodies);
         }
-        return ready(invoke(&n, &vs, m));
+        return invoked(&n, &vs, m);
     }
     if bodies.is_none() {
         return SValued::Fail(base::values::not_callable(fv, vs));
@@ -3652,7 +3733,7 @@ fn s_call(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>
         if bodies.is_some() {
             return s_named(ci, &f[0], args, m, bodies);
         }
-        return ready(builtin_call(ci, &f[0], args, m));
+        return builtin_called(ci, &f[0], args, m);
     }
     s_user_call(ci, &f[0], args, m, bodies)
 }
@@ -3708,11 +3789,13 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
                 SStepped::Done(SControl::Plain(Control::Next))
             }
             SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToSsa(i))),
+            SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToSsa(i))),
             SValued::Fail(e) => SStepped::Fail(e),
         },
         Stmt::Assign(t, r) => match s_rhs(ci, r, m, bodies) {
             SValued::Done(Called::Ready(v)) => plain(store(t, v, m)),
             SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToPlace(t.clone()))),
+            SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToPlace(t.clone()))),
             SValued::Fail(e) => SStepped::Fail(e),
         },
         Stmt::Atom(x) => match read(ci, x, m) {
@@ -4000,8 +4083,10 @@ fn grant(c: Cell, dest: Dest, r: Reply, m: &mut Machine) -> Stepped
 
 /// What a step asked, answered by the binding `env` (`spec.answered`): a call's reply taken (`foreign::taken`:
 /// what it wrote into the request's buffers written back into the heap) and its value delivered to `dest`, a
-/// refusal halting, naming the entry; a new cell's reply taken by `grant`. The binding's state is its own:
-/// only `env.call` and `env.alloc` change it.
+/// refusal halting, naming the entry; a new cell's reply taken by `grant`; a version's number delivered as a
+/// `UInt64`, any other reply refused (`foreign::world_outcome`, R4833); an integer's place delivered as a
+/// pointer (`foreign::resolved`) and a cell's digits plus the offset as an integer (`foreign::addressed`), any
+/// other reply refused (R4834). The binding's state is its own: only its methods change it.
 fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) -> Stepped
     ensures { result ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).1.0 }
@@ -4026,6 +4111,22 @@ fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) 
                 Outcome::Thrown(e) => Stepped::Fail(e),
             }
         }
+        Asked::World(v) => match world_outcome(env.world(v)) {
+            Outcome::Ok(x) => deliver(dest, x, m),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
+        Asked::Resolve(k, dn) => {
+            let e = store::heap_of(&m.process).len();
+            let (d, n) = dn;
+            match resolved(e, k, d, n, env.resolve(k)) {
+                Outcome::Ok(x) => deliver(dest, x, m),
+                Outcome::Thrown(y) => Stepped::Fail(y),
+            }
+        }
+        Asked::Address(sg, c, o) => match addressed(sg, o, env.address(c as u64)) {
+            Outcome::Ok(x) => deliver(dest, x, m),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
     }
 }
 
