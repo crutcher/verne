@@ -7,7 +7,7 @@ properties, which this crate's tests check and [`lexer_fuzz`](../fuzz) runs for 
 **Use it when** a test or a fuzz target needs text that the lexer meets in Julia source, or bytes that
 it must survive; or to run the lexer's laws, by their structs.
 
-**Not for** comparing with Julia's lexer: that is `tools/python/spec_lex.py --fuzz` and the conformance
+**Not for** comparing with Julia's lexer: that is `bun tools/typescript/src/spec_lex.ts --fuzz` and the conformance
 check ([`tests/conformance/lexer/check`](../../../../tests/conformance/lexer/check)). Nor for programs
 that parse: [`lower_testing`](../../lower/testing) generates those.
 

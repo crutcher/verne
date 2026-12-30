@@ -19,6 +19,7 @@ ghost { use Rattle.eval.specs.Process as pr };
 ghost { from Rattle.eval.specs.Process use Event };
 ghost { from Rattle.dispatch.specs use CacheOk };
 ghost { from native.List use length, get_elem? };
+ghost { from std.Option use some };
 
 /// A stream of the process (`pr.Stream`).
 #[derive(Clone, Copy, PartialEq)]
@@ -64,31 +65,28 @@ impl Model for Event {
 /// A global's binding kind (`pr.BindingKind`).
 #[derive(Clone, PartialEq, Drop)]
 pub enum BindingKind {
-    Assigned(Value),
     Constant(Value),
     Declared,
     /// An explicit import (#2354): the module it reads from, by index, the name there, and whether it is
     /// `import`'s (`true`: its function may be extended) or `using M: x`'s.
     Imported(u32, Vec<u8>, bool),
-    /// A global with a declared type (#2351): the type's handle, and its value if it has one.
+    /// A global (#2351, #3728): its type's handle, `Any`'s unless one was declared (`untyped`), and its value
+    /// if it has one.
     Typed(u32, Option<Value>),
 }
 
 impl Model for BindingKind {
     ghost Value = { pr.BindingKind };
-    ghost Assigned = { pr.assigned };
     ghost Constant = { pr.constant };
     ghost Declared = { pr.declared };
     ghost Imported = { pr.imported };
     ghost Typed = { pr.typed };
 }
 
-/// A partition's kind and restriction (`pr.PartKind`, #2875; 1.14's `PARTITION_KIND_*`): a global, whose
-/// value is the cell's; declared with no value; a constant, its value; an explicit import; a global with
-/// a declared type, its handle.
+/// A partition's kind and restriction (`pr.PartKind`, #2875; 1.14's `PARTITION_KIND_*`): declared with no
+/// value; a constant, its value; an explicit import; a global, its type's handle, whose value is the cell's.
 #[derive(Clone, Drop)]
 pub enum PartKind {
-    Var,
     Declared,
     Constant(Value),
     Imported(u32, Vec<u8>, bool),
@@ -97,7 +95,6 @@ pub enum PartKind {
 
 impl Model for PartKind {
     ghost Value = { pr.PartKind };
-    ghost Var = { pr.var_p };
     ghost Declared = { pr.declared_p };
     ghost Constant = { pr.constant_p };
     ghost Imported = { pr.imported_p };
@@ -146,7 +143,6 @@ pub fn split(k: BindingKind) -> (PartKind, Option<Value>)
     ensures { result ≡ pr.split k }
 {
     match k {
-        BindingKind::Assigned(v) => (PartKind::Var, Some(v)),
         BindingKind::Declared => (PartKind::Declared, None),
         BindingKind::Constant(v) => (PartKind::Constant(v), None),
         BindingKind::Imported(j, m, x) => (PartKind::Imported(j, m, x), None),
@@ -159,11 +155,11 @@ pub fn join(q: PartKind, c: Option<Value>) -> BindingKind
     ensures { result ≡ pr.join q c }
 {
     match q {
-        PartKind::Var => match c {
-            Some(v) => BindingKind::Assigned(v),
+        // A declared partition reads the cell's value once one is assigned (#3812): a value has no world.
+        PartKind::Declared => match c {
+            Some(v) => untyped(Some(v)),
             None => BindingKind::Declared,
         },
-        PartKind::Declared => BindingKind::Declared,
         PartKind::Constant(v) => BindingKind::Constant(v),
         PartKind::Imported(j, m, x) => BindingKind::Imported(j, m, x),
         PartKind::Typed(h) => BindingKind::Typed(h, c),
@@ -179,17 +175,14 @@ pub fn global_of(n: Vec<u8>, k: BindingKind) -> Global
 }
 
 /// Whether two partition kinds are one partition (`pr.same_part`, #2876): the same kind and restriction, a
-/// constant's value `===` the other; a global of type `Any` and an untyped one are one kind, as in 1.14.
+/// constant's value `===` the other, a global's type the same.
 pub fn same_part(a: &PartKind, b: &PartKind) -> bool
     ensures { result ≡ pr.same_part a.now b.now }
 {
     match (a, b) {
-        (PartKind::Var, PartKind::Var) => true,
-        (PartKind::Var, PartKind::Typed(h)) => *h == ANY_HANDLE,
         (PartKind::Declared, PartKind::Declared) => true,
         (PartKind::Constant(x), PartKind::Constant(y)) => base::values::same(x, y),
         (PartKind::Imported(j, m, x), PartKind::Imported(k, n, y)) => (*j == *k) & same(m, n) & ((*x & *y) | (!*x & !*y)),
-        (PartKind::Typed(h), PartKind::Var) => *h == ANY_HANDLE,
         (PartKind::Typed(h), PartKind::Typed(k)) => *h == *k,
         _ => false,
     }
@@ -247,6 +240,88 @@ pub fn kind_at(v: u64, g: &Global) -> Option<BindingKind>
         }
     }
     None
+}
+
+/// What a read at a version finds (`pr.Seen`, #2877): the partition that covers it, as its kind with the
+/// cell; none covering it, the binding being made after it, with its oldest partition's kind; or no binding.
+#[derive(Clone, Drop)]
+pub enum Seen {
+    Covered(BindingKind),
+    Before(PartKind, bool),
+    NoBinding,
+}
+
+impl Model for Seen {
+    ghost Value = { pr.Seen };
+    ghost Covered = { pr.covered };
+    ghost Before = { pr.before };
+    ghost NoBinding = { pr.no_binding };
+}
+
+/// The kind of `g`'s oldest partition, the last of its chain (`pr.oldest`).
+pub fn oldest(g: &Global) -> PartKind
+    ensures { result ≡ pr.oldest g.now }
+{
+    let n = g.older.len();
+    if n > 0 {
+        g.older[n - 1].kind.clone()
+    } else {
+        g.part.kind.clone()
+    }
+}
+
+/// What a read of `g` at version `v` finds (`pr.seen_at`): `kind_at`'s kind, else its oldest partition's,
+/// and whether it holds a value now (`defined_now`).
+pub fn seen_at(v: u64, g: &Global) -> Seen
+    ensures { result ≡ pr.seen_at v g.now }
+{
+    match kind_at(v, g) {
+        Some(k) => Seen::Covered(k),
+        None => Seen::Before(oldest(g), defined_now(g)),
+    }
+}
+
+/// Whether `g` holds a value now, in its newest partition (`pr.defined_now`; rc2's `isdefinedglobal`).
+pub fn defined_now(g: &Global) -> bool
+    ensures { result ≡ pr.defined_now g.now }
+{
+    match held(kind_of(g)) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// A binding found or not, as a read of the newest partition finds it (`pr.seen_of`).
+pub fn seen_of(f: Option<BindingKind>) -> Seen
+    ensures { result ≡ pr.seen_of f }
+{
+    match f {
+        Some(k) => Seen::Covered(k),
+        None => Seen::NoBinding,
+    }
+}
+
+/// The binding a read found, if a partition covers its version (`pr.seen_kind`).
+pub fn seen_kind(s: &Seen) -> Option<BindingKind>
+    ensures { result ≡ pr.seen_kind s.now }
+{
+    match s {
+        Seen::Covered(k) => Some(k.clone()),
+        Seen::Before(_, _) => None,
+        Seen::NoBinding => None,
+    }
+}
+
+/// Whether a read found only a constant's or an import's partition made after its version, which 1.14
+/// backdates (`pr.backdated`, #2877).
+pub fn backdated(s: &Seen) -> bool
+    ensures { result ≡ pr.backdated s.now }
+{
+    match s {
+        Seen::Before(PartKind::Constant(_), _) => true,
+        Seen::Before(PartKind::Imported(_, _, _), _) => true,
+        _ => false,
+    }
 }
 
 /// What the program has defined (#654, `pr.Defs`): the type store, the declarations (the builtins,
@@ -928,12 +1003,24 @@ pub fn find_at(v: u64, globals: &[Global], n: &[u8]) -> Option<BindingKind>
     None
 }
 
+/// A global's binding read at version `v`, telling apart no partition covering `v` from no binding
+/// (`pr.look_at`, #2877).
+pub fn look_at(v: u64, globals: &[Global], n: &[u8]) -> Seen
+    ensures { result ≡ pr.look_at v n.now globals.now }
+{
+    for g in globals {
+        if same(&g.name, n) {
+            return seen_at(v, g);
+        }
+    }
+    Seen::NoBinding
+}
+
 /// The value a binding holds (`pr.held`).
 pub fn held(k: BindingKind) -> Option<Value>
     ensures { result ≡ pr.held k }
 {
     match k {
-        BindingKind::Assigned(v) => Some(v),
         BindingKind::Constant(v) => Some(v),
         BindingKind::Declared => None,
         BindingKind::Imported(_, _, _) => None,
@@ -954,7 +1041,6 @@ pub fn assign_error(n: &[u8], k: &Option<BindingKind>) -> Exception
             base::print::append(&mut msg, b". This redefinition may be permitted using the `const` keyword.");
             Exception::ErrorException(msg)
         }
-        Some(BindingKind::Assigned(_)) => Exception::Refused(3500),
         Some(BindingKind::Declared) => Exception::Refused(3501),
         Some(BindingKind::Imported(_, _, _)) => Exception::Refused(3502),
         Some(BindingKind::Typed(_, _)) => Exception::Refused(3503),
@@ -965,13 +1051,19 @@ pub fn assign_error(n: &[u8], k: &Option<BindingKind>) -> Exception
 /// `Any`'s handle in every store (`pr.any_handle`): types' `seeded` puts it after the builtins' nodes.
 pub const ANY_HANDLE: u32 = builtins::COUNT as u32;
 
-/// Whether a global may be assigned (`pr.assignable`): a typed one of type `Any` as an untyped one (#2525).
+/// A global with no declared type (`pr.untyped`, #3728): of type `Any`, holding `v`.
+pub fn untyped(v: Option<Value>) -> BindingKind
+    ensures { result ≡ pr.untyped v }
+{
+    BindingKind::Typed(ANY_HANDLE, v)
+}
+
+/// Whether a global may be assigned as it is (`pr.assignable`): one of type `Any`, declared or not bound.
 pub fn assignable(k: Option<BindingKind>) -> bool
     ensures { result ≡ pr.assignable k }
 {
     match k {
         None => true,
-        Some(BindingKind::Assigned(_)) => true,
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => false,
         Some(BindingKind::Imported(_, _, _)) => false,
@@ -985,7 +1077,6 @@ pub fn constable(k: &Option<BindingKind>) -> bool
 {
     match k {
         None => true,
-        Some(BindingKind::Assigned(_)) => false,
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => true,
         Some(BindingKind::Imported(_, _, _)) => false,
@@ -993,19 +1084,12 @@ pub fn constable(k: &Option<BindingKind>) -> bool
     }
 }
 
-/// Why a global can't be declared constant (`pr.const_error`, #1867): an assigned one's is Julia's
-/// error; an import isn't supported yet.
+/// Why a global can't be declared constant (`pr.const_error`, #1867): one that is a global already is
+/// Julia's error; an import isn't supported yet.
 pub fn const_error(n: &[u8], k: &Option<BindingKind>) -> Exception
     ensures { result ≡ pr.const_error n.now k.now }
 {
     match k {
-        Some(BindingKind::Assigned(_)) => {
-            let mut msg: Vec<u8> = Vec::new();
-            base::print::append(&mut msg, b"cannot declare Main.");
-            base::print::append(&mut msg, n);
-            base::print::append(&mut msg, b" constant; it was already declared global");
-            Exception::ErrorException(msg)
-        }
         Some(BindingKind::Typed(_, _)) => {
             let mut msg: Vec<u8> = Vec::new();
             base::print::append(&mut msg, b"cannot declare Main.");
@@ -1025,7 +1109,6 @@ pub fn const_error_in(m: &[u8], n: &[u8], k: &Option<BindingKind>) -> Exception
     ensures { result ≡ pr.const_error_in m.now n.now k.now }
 {
     match k {
-        Some(BindingKind::Assigned(_)) => {}
         Some(BindingKind::Typed(_, _)) => {}
         _ => return const_error(n, k),
     }
@@ -1065,13 +1148,13 @@ pub fn set_kind(globals: &mut Vec<Global>, w: u64, n: &[u8], k: BindingKind) -> 
     true
 }
 
-/// `n = v` at the top (`pr.assign`): `set_kind` of an assigned global.
+/// `n = v` at the top (`pr.assign`): `set_kind` of a global of type `Any` that holds `v`.
 pub fn assign(globals: &mut Vec<Global>, w: u64, n: &[u8], v: Value) -> bool
     requires { w + 1 < 2 ^ 64 }
     ensures { globals.new ≡ pr.assign w n.now v globals.old }
-    ensures { result ≡ pr.moves n.now (pr.assigned v) globals.old }
+    ensures { result ≡ pr.moves n.now (pr.untyped (some v)) globals.old }
 {
-    set_kind(globals, w, n, BindingKind::Assigned(v))
+    set_kind(globals, w, n, untyped(Some(v)))
 }
 
 /// `n` bound as a constant to `v`, a function or any value (`pr.define_const`, #654, #1867): `set_kind` of a
@@ -1090,12 +1173,11 @@ pub fn define_const(globals: &mut Vec<Global>, w: u64, n: &[u8], v: Value) -> bo
 pub fn declared_kind(s: bool, k: &Option<BindingKind>) -> Option<BindingKind>
     ensures { result ≡ pr.declared_kind s k.now }
 {
-    let made = if s { BindingKind::Typed(ANY_HANDLE, None) } else { BindingKind::Declared };
+    let made = if s { untyped(None) } else { BindingKind::Declared };
     match k {
         None => Some(made),
         Some(BindingKind::Imported(_, _, _)) => None,
         Some(BindingKind::Declared) => if s { Some(made) } else { None },
-        Some(BindingKind::Assigned(_)) => None,
         Some(BindingKind::Constant(_)) => None,
         Some(BindingKind::Typed(_, _)) => None,
     }
@@ -1116,13 +1198,12 @@ pub fn declare(globals: &mut Vec<Global>, w: u64, n: &[u8], s: bool) -> bool
 
 /// What `global n::T` does to `n`'s binding (`pr.type_case`, #2351): 0, it takes the type; 1, nothing
 /// changes; 2, Julia's error.
-pub fn type_case(same_t: bool, any: bool, k: &Option<BindingKind>) -> u64
-    ensures { result ≡ pr.type_case same_t any k.now }
+pub fn type_case(same_t: bool, k: &Option<BindingKind>) -> u64
+    ensures { result ≡ pr.type_case same_t k.now }
 {
     match k {
         None => 0,
         Some(BindingKind::Declared) => 0,
-        Some(BindingKind::Assigned(_)) => if any { 1 } else { 2 },
         Some(BindingKind::Typed(_, _)) => if same_t { 1 } else { 2 },
         Some(BindingKind::Constant(_)) => 2,
         Some(BindingKind::Imported(_, _, _)) => 2,
@@ -1154,12 +1235,23 @@ pub fn type_error_of(n: &[u8], k: &Option<BindingKind>) -> Exception
     Exception::ErrorException(msg)
 }
 
-/// The handle of the type a binding has, if it is typed (`pr.type_held`, #2351).
+/// The handle of the type a binding has, if it is a global (`pr.type_held`, #2351).
 pub fn type_held(k: &Option<BindingKind>) -> Option<u32>
     ensures { result ≡ pr.type_held k.now }
 {
     match k {
         Some(BindingKind::Typed(h, _)) => Some(*h),
+        _ => None,
+    }
+}
+
+/// The type a store to a binding checks its value against (`pr.checked_type`, #3728): its declared type,
+/// unless that is `Any`.
+pub fn checked_type(k: &Option<BindingKind>) -> Option<u32>
+    ensures { result ≡ pr.checked_type k.now }
+{
+    match k {
+        Some(BindingKind::Typed(h, _)) => if *h == ANY_HANDLE { None } else { Some(*h) },
         _ => None,
     }
 }
@@ -1171,12 +1263,14 @@ pub fn emit(p: &mut Process, e: Event)
     p.trace.push(e);
 }
 
-/// What a builtin printed, as a write to stdout; nothing printed is no event (`pr.printed`).
+/// What a builtin printed, as a write to stdout, kept in the process's trace (`pr.printed`); nothing printed is no
+/// event. The run's binding answers it after the builtin: the machine's driver and `reval` tell it their step's
+/// events (#3370, #3844).
 pub fn printed(p: &mut Process, bytes: Vec<u8>)
     ensures { p.new ≡ pr.printed bytes p.old }
 {
     if bytes.len() > 0 {
-        emit(p, Event::Write(Stream::Stdout, bytes));
+        p.trace.push(Event::Write(Stream::Stdout, bytes));
     }
 }
 
@@ -1839,10 +1933,6 @@ impl Show for Event {
 impl Show for BindingKind {
     fn show(&self, out: &mut Text) {
         match self {
-            BindingKind::Assigned(v) => {
-                out.push(b"assigned ");
-                v.show(out);
-            }
             BindingKind::Constant(v) => {
                 out.push(b"constant ");
                 v.show(out);
