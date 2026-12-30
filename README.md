@@ -343,7 +343,7 @@ here: each gap is written up as an issue labelled
 [`upstream-rattle`](https://github.com/crutcher/verne/issues?q=label%3Aupstream-rattle), ready to
 send to Rattle's authors, under [ADR 0006](adr/0006-rattle-policy/README.md). These are reports and
 requests from one project's use, not confirmed bugs; Rattle's authors may well see some of them
-differently. Open now, 17:
+differently. Some still need a small program that shows them. Open now, 48:
 
 - **Limiting what code may do**
   - [#556](https://github.com/crutcher/verne/issues/556): no stderr counterpart to the stdout
@@ -355,6 +355,10 @@ differently. Open now, 17:
   - [#1041](https://github.com/crutcher/verne/issues/1041): the clock's `Instant::try_now` has no
     contract, so a program can't claim its times are the clock's.
   - [#1207](https://github.com/crutcher/verne/issues/1207): no way to limit what a test body may do.
+  - [#3745](https://github.com/crutcher/verne/issues/3745): a closure can't call a function that has
+    `io` clauses.
+  - [#3758](https://github.com/crutcher/verne/issues/3758): no way to run machine code that a
+    program generates.
 - **Contracts and macros**
   - [#716](https://github.com/crutcher/verne/issues/716): asks for one answer to a function's
     returns goal and its returns-clause state goal.
@@ -363,6 +367,14 @@ differently. Open now, 17:
     specs written as state monads.
   - [#942](https://github.com/crutcher/verne/issues/942): a macro can't put a contract on a function
     around its caller's code.
+  - [#3755](https://github.com/crutcher/verne/issues/3755): a constant that a spec names can hold at
+    most 10,000 elements.
+  - [#3739](https://github.com/crutcher/verne/issues/3739): a generic impl's trait laws can't be
+    proved in `proofs/`.
+  - [#3737](https://github.com/crutcher/verne/issues/3737): the derived `PartialEq` of a type that
+    holds a `Vec` of itself can't be total.
+  - [#3761](https://github.com/crutcher/verne/issues/3761): a test function's goals can't be
+    answered in `proofs/`.
 - **The prover's facts and tactics**
   - [#573](https://github.com/crutcher/verne/issues/573): a candidate, unconfirmed: a match arm that
     falls through may record no fact.
@@ -376,11 +388,59 @@ differently. Open now, 17:
     remaining variant, so its answer repeats.
   - [#914](https://github.com/crutcher/verne/issues/914): generated fact names shift when an unrelated
     pattern changes.
+  - [#2400](https://github.com/crutcher/verne/issues/2400): the default tactic spends its whole
+    `grind_qf` budget before `grind` proves the goal.
+  - [#3751](https://github.com/crutcher/verne/issues/3751): a data type can't hold a `List` of
+    itself.
+  - [#3748](https://github.com/crutcher/verne/issues/3748): a mutual pair is refused when the fuel
+    falls in only one of the two.
+  - [#3741](https://github.com/crutcher/verne/issues/3741): `grind` runs out of case splits or terms
+    as a definition or a state grows.
+  - [#3742](https://github.com/crutcher/verne/issues/3742): `grind` evaluates a recursion on a large
+    numeral until it runs out.
+  - [#3740](https://github.com/crutcher/verne/issues/3740): `grind_qf` meets its step limit on a bit
+    pattern with large constants.
+  - [#3743](https://github.com/crutcher/verne/issues/3743): `grind` can't conclude that a product is
+    zero only when a factor is.
+  - [#3752](https://github.com/crutcher/verne/issues/3752): `omega` doesn't know that `2 ^ 0 = 1`.
+  - [#3757](https://github.com/crutcher/verne/issues/3757): the default tactic doesn't discharge the
+    side conditions of a rule.
+  - [#3746](https://github.com/crutcher/verne/issues/3746): the default tactic compares only short
+    byte lists, and doesn't evaluate a spec over a table.
+  - [#3747](https://github.com/crutcher/verne/issues/3747): slices of a `&mut [u64]` leave goals
+    that the default tactic doesn't close.
 - **Tools and libraries**
   - [#136](https://github.com/crutcher/verne/issues/136): asks Rattle to export its lemmas about
     number limbs.
   - [#552](https://github.com/crutcher/verne/issues/552): an `--only PREFIX` that matches nothing
     checks nothing, and doesn't say so.
+  - [#2972](https://github.com/crutcher/verne/issues/2972): `rattle_binary` and `rattle_test` take
+    no data files.
+  - [#3763](https://github.com/crutcher/verne/issues/3763): a library that builds can still have a
+    false contract, since some checks run only on a whole program.
+  - [#3753](https://github.com/crutcher/verne/issues/3753): a run with `--only` doesn't check the
+    crate's lemma modules.
+  - [#3760](https://github.com/crutcher/verne/issues/3760): no target that checks only a crate's
+    specs.
+  - [#3754](https://github.com/crutcher/verne/issues/3754): the compiler has no parse-only mode.
+  - [#3744](https://github.com/crutcher/verne/issues/3744): no `include_bytes!`, so files are
+    written out as constant arrays.
+  - [#3762](https://github.com/crutcher/verne/issues/3762): a `rattle_test`'s `size` doesn't
+    lengthen the time limit of one test.
+  - [#3736](https://github.com/crutcher/verne/issues/3736): two crates with the same name can't be
+    linked into one program.
+  - [#3735](https://github.com/crutcher/verne/issues/3735): `antt` alone can't check a module that
+    imports Rattle's core library.
+  - [#3756](https://github.com/crutcher/verne/issues/3756): no safe unwrap whose precondition the
+    caller always has to prove.
+  - [#3749](https://github.com/crutcher/verne/issues/3749): the model doesn't say which NaN an
+    arithmetic operation gives.
+  - [#3759](https://github.com/crutcher/verne/issues/3759): the proved casts between vectors of
+    words and of floats aren't public.
+  - [#3738](https://github.com/crutcher/verne/issues/3738): no lemma turns `extend_from_slice`'s
+    contract into `++` for a `Vec` of tuples.
+  - [#3750](https://github.com/crutcher/verne/issues/3750): asks AnTT to take the general lemmas
+    about ℕ, gcd and bits that Verne proves.
 
 ### Where to start reading
 
@@ -408,6 +468,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/types.md](docs/design/types.md) | Types without variables: Julia's subtyping, surveyed from its source, and the design |
 | [docs/design/parametric.md](docs/design/parametric.md) | Parametric types and `where`: the survey and the plan for M9 |
 | [docs/design/collections.md](docs/design/collections.md) | `Pair`, `NamedTuple`, `Dict`, `Set`, `IdDict` and hashing: which output depends on hash values, and the layers for M9 |
+| [docs/design/arrays.md](docs/design/arrays.md) | Arrays for M8: `Vector`, `Memory`, the iteration and indexing protocols and comprehensions, surveyed from Julia 1.14, and the layers |
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/keywords.md](docs/design/keywords.md) | Keyword methods: the body method, plain methods and keyword sorters rc1 lowers a definition to, and the layers for #1851 |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
@@ -426,6 +487,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/stdlib-inventory.md](docs/design/stdlib-inventory.md) | The same for each package of Julia 1.14's `stdlib/`, in-tree and pinned |
 | [adr/](adr/README.md) | The decisions that shape how Verne is built, one folder each |
 | [variants/](variants/README.md) | Where Verne fixes a Julia bug instead of copying it, and the fixes in the fork of Julia |
+| [docs/frontier/](docs/frontier/README.md) | The research frontier: the RFCs, their reviews and the research behind them, kept as the record the design pages cite |
 
 ### The specifications and how they are checked
 
@@ -433,15 +495,10 @@ from [crates/README.md](crates/README.md).
 |---|---|
 | [docs/SPEC.md](docs/SPEC.md#claims-by-part) | Each part's claims; a crate's `specs/` folder holds the definitions its contracts name |
 | [docs/CRATES.md](docs/CRATES.md) | What every crate's README and tests must have, and the stricter standard for foundation libraries |
-| [tests/conformance/unsupported/](tests/conformance/unsupported/README.md) | Programs Verne must refuse, not answer, until it supports them |
-| [tests/conformance/reports/](tests/conformance/reports/README.md) | Programs whose error output must match Julia's |
-| [tests/conformance/syntax_errors/](tests/conformance/syntax_errors/README.md) | Programs that end in a syntax error, and what Julia writes for each |
-| [tests/conformance/subtype/](tests/conformance/subtype/README.md) | `<:` cases with type variables, and Verne's answers today |
-| [tests/conformance/fixed/](tests/conformance/fixed/README.md) | Inputs where Verne's lexer fixes a Julia bug, and what it gives instead |
-| [tests/conformance/run_check/](tests/conformance/run_check/README.md) | How the conformance programs are run and compared with Julia's output |
-| [tests/conformance/treeform/](tests/conformance/treeform/README.md) | The parser's expected trees, read and written back by a proved reader |
-| [tests/drivers/](tests/drivers/README.md) | The number libraries' drivers for the differential tests |
-| [tests/driver/](tests/driver/README.md) | The proved IO and number text that the drivers share |
+| [tests/conformance/](tests/conformance/README.md) | Verne against the reference Julia: the lexer's, parser's and runs' expectations, folder by folder, and the checks and tools that read them |
+| [tests/](tests/README.md) | Everything else that checks Verne from outside its crates: the differential tests' drivers and regressions, the mutant records, the type-hash runs |
+| [tests/refusals/](tests/refusals/README.md) | The refusal codes: each site where Verne refuses a program, and the issue that would lift it |
+| [docs/julia-versions.md](docs/julia-versions.md) | The ledger of differences between Julia versions that Verne's expectations meet |
 
 ### Contributing
 
@@ -469,6 +526,9 @@ from [crates/README.md](crates/README.md).
 |---|---|
 | [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Building the Rattle compiler from source, and the pinned version |
 | [docs/RESEARCH_WATCH.md](docs/RESEARCH_WATCH.md) | Outside work to search and re-check (Rattle ecosystem, Wasm, pre-built toolchains, Julia), with the issue each feeds |
+| [docs/julia-bump.md](docs/julia-bump.md) | The playbook for moving Verne to another reference Julia |
+| [docs/PACKAGING.md](docs/PACKAGING.md) | How the crates become packages other Rattle projects can depend on |
+| [tests/bench/](tests/bench/README.md) | Programs to time under `verne` and Julia |
 | [tools/README.md](tools/README.md) | The programs that build, check and track Verne, and when to reach for each |
 | [tools/typescript/README.md](tools/typescript/README.md) | The TypeScript tools, run by Bun, where the Python tools are moving |
 
