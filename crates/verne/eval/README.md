@@ -301,8 +301,8 @@ with it.
 | `win_ids-rn`, `own_at-rn`, `all_own-rn`, `win_own-rn`, `am_beaten-rn`, `unbeaten-rn`, `candidate-rn`, `candidates-rn`, `sigs_of-rn`, `ambiguity-rn` | A call's other reads of the renamed table and seals (`Unheld`'s, `Ambiguity`'s, for layer A3) are the same. |
 
 Not yet (A4): the module writers are layer A4a's (`lemmas/EquivariantWrites.antt`, below), the calls and
-the whole step layer A4b's (`lemmas/EquivariantCalls.antt`, below); not yet: the machine's run with its
-suspended callers, the tree evaluator's and reval's states. On the machine `get_world_counter()` is
+the whole step layer A4b's (`lemmas/EquivariantCalls.antt`, below), the machine's run with its suspended
+callers layer A4c's (`lemmas/EquivariantRun.antt`, below); not yet: the tree evaluator's and reval's states. On the machine `get_world_counter()` is
 the binding's world ask since layer B1 (`world_ask`, `invoked`, `builtin_called`), so its number is the
 binding's answer; the tree evaluator and reval answer it inline by the refusing binding's model
 (`Reflect.world_call`), which still carries a version's count, not its place.
@@ -369,6 +369,25 @@ that Core's and Base's builtins on values (`Builtins.call_full`) never give `too
 | `made_found-rn`, `s_fn-rn`, `hidden-rn`, `deferred_found-rn`, `deferred-rn`, `settled-rn`, `builtin_run-rn`, `guarded-rn`, `s_found-rn`, `s_base-rn`, `kw_values-rn`, `s_kw_found-rn`, `s_kw-rn`, `s_builtin-rn`, `s_builtin-eqvok`, `s_fn-eqvok`, `s_kw-eqvok` | The call steps with the program's methods. |
 | `eqvok-ext`, `reads-cons`, `reads-cons-eqvok`, `callee_read`, `callee-eqvok`, `call_arms-eqvok`, `builtin_call-eqvok`, `builtin_called-eqvok`, `s_named-eqvok`, `s_value_call-eqvok`, `s_user_call-eqvok`, `s_splat_then-eqvok`, `s_splat-eqvok`, `s_call_with-eqvok`, `s_rhs_with-eqvok` | The call statement: by name (a builtin, not the world ask, since `world_named` is false), by value, splatted, keyword. |
 | `s_step_julia-eqvok`, `s_step-eqvok` | **The machine's step** commutes, every statement: `EqvOk σ (rn_scontrol σ) (s_step bs ci j st) (s_step bs ci j st)`, given `StrictMono σ` and `NoVersions`. |
+
+## Exported lemmas (`lemmas/EquivariantRun.antt`, #3540, layer A4c)
+
+The machine's run commutes with renaming its versions: `Rattle.eval.specs.Lemmas.EquivariantRun`, through a
+binding that can't tell the renaming apart, up to a relation on its states. Hypotheses: `NoVersions` (A4b's),
+`Aged`'s invariant and the tail shift at the start, and room at the original run's last machine.
+
+| Name | Says |
+|---|---|
+| `rn_suspended`, `rn_callers`, `rn_pending`, `rn_state`, `rn_result`, `rn_moved`, `moved_m` | A machine state renamed: a suspended caller's frame, a request record's ask, the machine, an ending's exception. |
+| `rn_ask`, `rn_reply`, `BlindAsk`, `BlindTell`, `Blind`, `blind_tell-eq` | **A binding blind to `σ` up to `R`:** from related states, a renamed ask's reply is the ask's, renamed (a world ask's version; a thrown exception's), an event's reply is the same, and the states after are related. Every environment binding is blind with `R` equality. |
+| `RnAt`, `RnMoved`, `RnRun` | The relations a renamed action, move and run keep: outcome and machine renamed, binding's states related. |
+| `catch_in-process`, `under-process`, `unwind-process`, `raise-process`, `room-of`, `moved-le` | A catch keeps the process, so a throw's room is its machine's; a move's machine is no older than `moved_ok`'s bound. |
+| `resumed-rn`, `under-rn`, `unwind-rn`, `raise-rn`, `served-rn`; `returned_to-rn`, `moved-rn`, `stepped-le`, `stepped-rn` | The moves: a throw through the callers, with no hypothesis; a return, a call, a request pushed, with the step's room. |
+| `tell_all-blind`, `failure-fix`, `told-rn` | A step's events told: the same events, so the same replies, and related states. |
+| `wrote-rn`, `taken-rn`, `decode_at-rn`, `decode-rn`, `took-rn`, `grant-eqv`, `replied-eqv`, `world_outcome-rn`, `answered-rn` | A request answered from related states: a call's reply taken, a new cell granted, a version's number. |
+| `serve-rn`, `step-rn`, `move-rn`, `turn-rn`, `s_go-rn`, `waiting-rn`, `pend-rn`, `weight-rn` | A request served, a move, a turn, and the turns, by induction carrying `sok`, the tail shift and `R`. |
+| `s_run_with-rn` | **The run law:** `RnRun σ R (s_run_with fa lim ci bs st s) (s_run_with fa lim ci bs (rn_state σ st) s')`, given `StrictMono σ`, `NoVersions`, `Blind σ fa R`, `R s s'`, `sok st`, `TailShift` at `st`'s newest and `RoomPost` at the run's last machine. |
+| `out_of_calls-rn`, `eval_ir_in_under-rn` | The recursion's root (`eval_ir_in_under`) alike, through `Agree`'s `s_eval_ir_in_under-agrees`, room asked of its last process. |
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
