@@ -16,7 +16,8 @@ from Rattle.base.specs use Value, Outcome, ok, thrown, stack_overflow, nothing, 
 from Rattle.base.specs use tuple, of_list, method_error
 from text.TextBytes use bytes
 from Rattle.ast.specs.Lemmas.Spine use spine-apply, spine-of-apply
-from Rattle.lower.crate.proofs.Refine use Supp, SuppNode, SuppCall, Each, Links, EachArg, SuppPlace, SuppChained, SuppElse
+from Rattle.lower.crate.proofs.Refine use Supp, SuppNode, SuppCall, Each, Links, EachArg, SuppPlace, SuppChained, SuppTail, then-assoc
+from Rattle.lower.crate.proofs.Place use Leaf, leaf-app
 from Rattle.lower.crate.proofs.Refine use lower-refines, Refines, rctx0, state0, ctx0
 from Rattle.eval.specs.Lemmas.Machine use s_eval_ir-flat
 from Rattle.eval.specs.Lemmas.Partitions use AllOpenBy, AllOpenBy-append, find_at-open, module_globals-open, opened_at-open, leb-trans, join-split
@@ -1281,25 +1282,17 @@ seq_r-then go c z (z1 ∷ zs) r s =
 
 -- A sequence (`toplevel`, `block`): each part in turn while each has a value, the last's value, and
 -- `nothing` for none. Its parts' lists are reversed here, for the induction.
--- `then_r` is associative (#3538, layer 4).
-pub then-assoc : (f : rv.Flow) (t : rv.RState) (k1 k2 : Value → rv.RState → rv.Flow × rv.RState)
-    → rv.then_r (rv.then_r (f, t) k1) k2 ≡ rv.then_r (f, t) (λ v s. rv.then_r (k1 v s) k2)
-then-assoc (rv.value v) t k1 k2 = refl
-then-assoc (rv.threw y) t k1 k2 = refl
-then-assoc (rv.broke w) t k1 k2 = refl
-then-assoc rv.continued t k1 k2 = refl
-then-assoc (rv.returned v) t k1 k2 = refl
-then-assoc rv.starved t k1 k2 = refl
-
--- A block's statements with the declaration before the last: the leading ones as a sequence, then the last.
-pub place-snoc : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (d : rv.RState → rv.Flow × rv.RState)
-    (init : List Res) (y : Res) (s : rv.RState)
-    → rv.place_seq_r (go c) d (init ++ (y ∷ [])) s ≡ rv.then_r (rv.seq_r go c init s) (λ u s1. rv.then_r (d s1) (λ u2 s2. go c y s2))
-place-snoc go c d [] y s = refl
-place-snoc go c d (z ∷ []) y s = refl
-place-snoc go c d (z ∷ z2 ∷ zs) y s =
-  ap (λ q. rv.then_r (go c z s) q) (fun_ext (λ v. fun_ext (λ s1. place-snoc go c d (z2 ∷ zs) y s1)))
-  ∙ sym (then-assoc (go c z s).0 (go c z s).1 (λ v s1. rv.seq_r go c (z2 ∷ zs) s1) (λ u s1. rv.then_r (d s1) (λ u2 s2. go c y s2)))
+-- A block's statements before its last (#3538, layer 5), then what follows: `stmts_r` and `seq_r` differ
+-- only in the value they end with, which what follows ignores.
+pub stmts-seq : (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx) (xs : List Res)
+    (K : rv.RState → rv.Flow × rv.RState) (s : rv.RState)
+    → rv.then_r (rv.stmts_r (go c) xs s) (λ u s1. K s1) ≡ rv.then_r (rv.seq_r go c xs s) (λ u s1. K s1)
+stmts-seq go c [] K s = refl
+stmts-seq go c (z ∷ []) K s = then-assoc (go c z s).0 (go c z s).1 (λ v s1. (rv.value nothing, s1)) (λ u s1. K s1)
+stmts-seq go c (z ∷ z2 ∷ zs) K s =
+  then-assoc (go c z s).0 (go c z s).1 (λ v s1. rv.stmts_r (go c) (z2 ∷ zs) s1) (λ u s1. K s1)
+  ∙ ap (λ q. rv.then_r (go c z s) q) (fun_ext (λ v. fun_ext (λ s1. stmts-seq go c (z2 ∷ zs) K s1)))
+  ∙ sym (then-assoc (go c z s).0 (go c z s).1 (λ v s1. rv.seq_r go c (z2 ∷ zs) s1) (λ u s1. K s1))
 
 pub seq-corr : (ev : Expr → State → Outcome × State) (go : rv.RCtx → Res → rv.RState → rv.Flow × rv.RState) (c : rv.RCtx)
     (h : Head) (sp : a.Span) (ys : List Expr) (rs : List Res) → PairRel ev (go c) ys rs
@@ -2644,17 +2637,23 @@ corr-power k c tc n (suc m1) (a.app (a.app (a.app (a.head h hsp) (a.sym f fsp)) 
 corr-power k c tc n (suc m1) (a.app (a.app (a.named t tsp) l) r) ih le q e0 = absurd e0
 corr-power k c tc n (suc m1) other ih le q e0 = absurd (grind (q))
 
--- ---- Where `x = v` declares `x` (#3538, layer 4)
+-- ---- Where `x = v` declares `x` (#3538, layers 4 and 5)
 
--- What `place_t` and `place_r` see of an M4 value and its translation: an assignment (a chain), a block
--- with its statements, or anything else.
+-- What `place_t` and `place_r` see of an M4 value and its translation (#3538, layers 4 and 5): whether both
+-- are chains, and their tails (`TailView`): a block, its statements before its last, and its last's own
+-- tail; or a leaf, which both run whole after the declaration.
+abbrev pub TailView : ℕ → Expr → Res → Type 0
+TailView zero v r = ⊥
+TailView (suc n) v r =
+  ((m1 : ℕ) × (2 * n + 1 ≤ m1) × (sp : a.Span) × (init : List Expr) × (y : Expr)
+      × (v ≡ a.app (a.apply (a.head Block sp) init) y) × EachE (M4 n) init × M4 n y
+      × (r ≡ r_app (lw.refold (r_head Block) (map glob (map (dsg m1) init))) (glob (dsg m1 y)))
+      × TailView n y (glob (dsg m1 y)))
+  ⊎ (((ev : Expr → State → Outcome × State) (x : List ℕ) (s : State) → e.place_tail_t ev x v s ≡ ev v (e.declare_t x s))
+      × Leaf r)
+
 abbrev pub PlaceView : ℕ → Expr → Res → Type 0
-PlaceView n v r =
-  ((e.chained_t v ≡ true) × (lw.chained r ≡ true))
-  ⊎ (((n1 : ℕ) × (m1 : ℕ) × (n1 < n) × (2 * n1 + 1 ≤ m1) × (sp : a.Span) × (args : List Expr) × (init : List Expr) × (y : Expr)
-        × (args ≡ init ++ (y ∷ [])) × (v ≡ a.apply (a.head Block sp) args) × EachE (M4 n1) args
-        × (lw.chained r ≡ false) × (lw.block_args r ≡ some (map glob (map (dsg m1) args))))
-     ⊎ ((e.chained_t v ≡ false) × (e.block_t v ≡ false) × (lw.chained r ≡ false) × (lw.block_args r ≡ none)))
+PlaceView n v r = (e.chained_t v ≡ lw.chained r) × TailView n v r
 
 pub snoc-split : (z : Expr) (zs : List Expr) → (init : List Expr) × (y : Expr) × (z ∷ zs ≡ init ++ (y ∷ []))
 snoc-split z [] = ([], z, refl)
@@ -2677,63 +2676,99 @@ block_t-apply g h y (y2 ∷ ys) hg = block_t-apply (a.app g y) h y2 ys hg
 pub refold-chained : (h : Head) (r : Res) (rs : List Res) → lw.chained (lw.refold (r_head h) (r ∷ rs)) ≡ false
 refold-chained h r rs = let ra = refold-app (r_head h) r rs in grind (ra.2)
 
-pub refold-block_args : (h : Head) (r : Res) (rs : List Res)
-    → lw.block_args (lw.refold (r_head h) (r ∷ rs)) ≡ cond (same_head h Block) (some (r ∷ rs)) none
-refold-block_args h r rs =
-  let ra = refold-app (r_head h) r rs in
-  let rr : lw.rspine (r_app ra.0 ra.1) ≡ (r_head h, r ∷ rs) = ap lw.rspine (sym ra.2) ∙ rspine-node h (r ∷ rs) in
-  grind (ra.2, rr)
+-- A refold's head (#3538, layer 5): an application whose function has the refold's head.
+pub refold-bh : (p q : Res) (rs : List Res) → (x : Res) × (y : Res) × (lw.refold (r_app p q) rs ≡ r_app x y) × (lw.block_head x ≡ lw.block_head p)
+refold-bh p q [] = (p, q, refl, refl)
+refold-bh p q (r ∷ rs) = refold-bh (r_app p q) r rs
 
--- A node whose translation is its head over its parts, neither `=` nor a block: anything else.
+pub block_head-refold : (f : Res) (rs : List Res) → lw.block_head (lw.refold f rs) ≡ lw.block_head f
+block_head-refold f [] = refl
+block_head-refold f (r ∷ rs) = block_head-refold (r_app f r) rs
+
+pub refold-snoc : (f : Res) (xs : List Res) (y : Res) → lw.refold f (xs ++ (y ∷ [])) ≡ r_app (lw.refold f xs) y
+refold-snoc f [] y = refl
+refold-snoc f (x ∷ xs) y = refold-snoc (r_app f x) xs y
+
+-- The tree's tail of a value that isn't a block: the declaration, then the value.
+pub tail-leaf-t : (ev : Expr → State → Outcome × State) (x : List ℕ) (v : Expr) (s : State) → e.block_t v ≡ false
+    → e.place_tail_t ev x v s ≡ ev v (e.declare_t x s)
+tail-leaf-t ev x (a.app g y) s q = grind (q)
+tail-leaf-t ev x (a.lit l sp) s q = refl
+tail-leaf-t ev x (a.sym n sp) s q = refl
+tail-leaf-t ev x (a.head h sp) s q = refl
+tail-leaf-t ev x a.kw s q = refl
+tail-leaf-t ev x (a.named n sp) s q = refl
+tail-leaf-t ev x (a.quoted y) s q = refl
+tail-leaf-t ev x (a.global_ref m n sp) s q = refl
+
+-- A node whose translation is its head over its parts, neither `=` nor a block: a leaf.
 pub view-generic : (n m : ℕ) (h : Head) (sp : a.Span) (z : Expr) (zs : List Expr) → same_head h (HeadToken Eq) ≡ false → same_head h Block ≡ false
     → by_head (dsg m) h sp (z ∷ zs) ≡ capply (c_head h) (map (dsg m) (z ∷ zs))
-    → PlaceView n (a.apply (a.head h sp) (z ∷ zs)) (glob (by_head (dsg m) h sp (z ∷ zs)))
+    → PlaceView (suc n) (a.apply (a.head h sp) (z ∷ zs)) (glob (by_head (dsg m) h sp (z ∷ zs)))
 view-generic n m h sp z zs q1 q2 bh =
   let R = map glob (map (dsg m) zs) in
   let ge : glob (by_head (dsg m) h sp (z ∷ zs)) ≡ lw.refold (r_head h) (glob (dsg m z) ∷ R) =
     ap glob bh ∙ glob-capply (c_head h) (map (dsg m) (z ∷ zs)) in
-  inr (inr (chained_t-apply (a.head h sp) h z zs refl ∙ q1, block_t-apply (a.head h sp) h z zs refl ∙ q2,
-    ap lw.chained ge ∙ refold-chained h (glob (dsg m z)) R, ap lw.block_args ge ∙ refold-block_args h (glob (dsg m z)) R ∙ grind (q2)))
+  let rb = refold-bh (r_head h) (glob (dsg m z)) R in
+  let bt : e.block_t (a.apply (a.head h sp) (z ∷ zs)) ≡ false = block_t-apply (a.head h sp) h z zs refl ∙ q2 in
+  (chained_t-apply (a.head h sp) h z zs refl ∙ q1 ∙ sym (ap lw.chained ge ∙ refold-chained h (glob (dsg m z)) R),
+    inr ((λ ev x s. tail-leaf-t ev x (a.apply (a.head h sp) (z ∷ zs)) s bt),
+      subst (λ t. Leaf t) (sym (ge ∙ rb.2)) (leaf-app rb.0 rb.1 (rb.3 ∙ q2))))
 
-pub view-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → 2 * n + 1 ≤ m → M4Node (M4 n) h args
+abbrev pub PV : ℕ → Type 0
+PV n = (m2 : ℕ) (y : Expr) → M4 n y → 2 * n ≤ m2 → PlaceView n y (glob (dsg m2 y))
+
+pub view-node : (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → 2 * n + 1 ≤ m → M4Node (M4 n) h args → PV n
     → PlaceView (suc n) (a.apply (a.head h sp) args) (glob (by_head (dsg m) h sp args))
-view-node n m Toplevel sp args le e0 = absurd e0
-view-node n m Block sp [] le e0 = inr (inr (refl, refl, refl, refl))
-view-node n m Block sp (z ∷ zs) le e0 =
+view-node n m Toplevel sp args le e0 pv = absurd e0
+view-node n m Block sp [] le e0 pv = (refl, inr ((λ ev x s. refl), ((λ go d b. refl), (λ go d s. refl))))
+view-node n m Block sp (z ∷ zs) le e0 pv =
   let sn = snoc-split z zs in
+  let es = eache-split (M4 n) sn.0 (sn.1 ∷ []) (subst (λ l. EachE (M4 n) l) sn.2 e0) in
   let R = map glob (map (dsg m) zs) in
+  let RI = map glob (map (dsg m) sn.0) in
   let ge : glob (by_head (dsg m) Block sp (z ∷ zs)) ≡ lw.refold (r_head Block) (glob (dsg m z) ∷ R) =
     glob-capply (c_head Block) (map (dsg m) (z ∷ zs)) in
-  inr (inl (n, m, grind, le, sp, z ∷ zs, sn.0, sn.1, sn.2, refl, e0,
-    ap lw.chained ge ∙ refold-chained Block (glob (dsg m z)) R, ap lw.block_args ge ∙ refold-block_args Block (glob (dsg m z)) R))
-view-node n zero Call sp args le e0 = absurd (grind (le))
-view-node n (suc m1) Call sp (a.sym fn fsp ∷ rest) le e0 =
-  view-generic (suc n) (suc m1) Call sp (a.sym fn fsp) rest refl refl
+  let ve : a.apply (a.head Block sp) (z ∷ zs) ≡ a.app (a.apply (a.head Block sp) sn.0) sn.1 =
+    ap (a.apply (a.head Block sp)) sn.2 ∙ apply-snoc (a.head Block sp) sn.0 sn.1 in
+  let me : map glob (map (dsg m) (z ∷ zs)) ≡ RI ++ (glob (dsg m sn.1) ∷ []) =
+    ap (λ l. map glob (map (dsg m) l)) sn.2 ∙ grind (map-append (dsg m) sn.0 (sn.1 ∷ []), map-append glob (map (dsg m) sn.0) (dsg m sn.1 ∷ [])) in
+  let re : glob (by_head (dsg m) Block sp (z ∷ zs)) ≡ r_app (lw.refold (r_head Block) RI) (glob (dsg m sn.1)) =
+    glob-capply (c_head Block) (map (dsg m) (z ∷ zs)) ∙ ap (lw.refold (r_head Block)) me ∙ refold-snoc (r_head Block) RI (glob (dsg m sn.1)) in
+  let q1 : same_head Block (HeadToken Eq) ≡ false = refl in
+  (chained_t-apply (a.head Block sp) Block z zs refl ∙ q1 ∙ sym (ap lw.chained ge ∙ refold-chained Block (glob (dsg m z)) R),
+    inl (m, le, sp, sn.0, sn.1, ve, es.0, es.1.0, re, (pv m sn.1 es.1.0 (grind (le))).1))
+view-node n zero Call sp args le e0 pv = absurd (grind (le))
+view-node n (suc m1) Call sp (a.sym fn fsp ∷ rest) le e0 pv =
+  view-generic n (suc m1) Call sp (a.sym fn fsp) rest refl refl
     (grind (e0.1, e0.2, callargs-not-splat n rest e0.0, callargs-plain n (suc m1) rest e0.0))
-view-node n (suc m1) Call sp other le e0 = absurd e0
-view-node n zero Comparison sp args le e0 = absurd (grind (le))
-view-node n (suc m1) Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) le e0 =
-  view-generic (suc n) (suc m1) Comparison sp x (a.sym op osp ∷ y ∷ rest) refl refl refl
-view-node n (suc m1) Comparison sp other le e0 = absurd e0
-view-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) le e0 =
-  inl (chained_t-apply (a.head (HeadToken Eq) sp) (HeadToken Eq) (a.sym x xsp) (v ∷ []) refl ∙ grind,
-    ap (λ t. lw.chained (glob t)) (eq-name-m4 n m sp x xsp v e0))
-view-node n m (HeadToken Eq) sp other le e0 = absurd e0
-view-node n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) le e0 = view-generic (suc n) m (HeadToken AmpAmp) sp x (y ∷ []) refl refl refl
-view-node n m (HeadToken AmpAmp) sp other le e0 = absurd e0
-view-node n m (HeadToken BarBar) sp (x ∷ y ∷ []) le e0 = view-generic (suc n) m (HeadToken BarBar) sp x (y ∷ []) refl refl refl
-view-node n m (HeadToken BarBar) sp other le e0 = absurd e0
-view-node n m other sp args le e0 = absurd e0
+view-node n (suc m1) Call sp other le e0 pv = absurd e0
+view-node n zero Comparison sp args le e0 pv = absurd (grind (le))
+view-node n (suc m1) Comparison sp (x ∷ a.sym op osp ∷ y ∷ rest) le e0 pv =
+  view-generic n (suc m1) Comparison sp x (a.sym op osp ∷ y ∷ rest) refl refl refl
+view-node n (suc m1) Comparison sp other le e0 pv = absurd e0
+view-node n m (HeadToken Eq) sp (a.sym x xsp ∷ v ∷ []) le e0 pv =
+  let ee = eq-name-m4 n m sp x xsp v e0 in
+  (chained_t-apply (a.head (HeadToken Eq) sp) (HeadToken Eq) (a.sym x xsp) (v ∷ []) refl ∙ grind ∙ sym (ap (λ t. lw.chained (glob t)) ee),
+    inr ((λ ev y s. refl),
+      subst (λ t. Leaf (glob t)) (sym ee) ((λ go d b. refl), (λ go d s. refl))))
+view-node n m (HeadToken Eq) sp other le e0 pv = absurd e0
+view-node n m (HeadToken AmpAmp) sp (x ∷ y ∷ []) le e0 pv = view-generic n m (HeadToken AmpAmp) sp x (y ∷ []) refl refl refl
+view-node n m (HeadToken AmpAmp) sp other le e0 pv = absurd e0
+view-node n m (HeadToken BarBar) sp (x ∷ y ∷ []) le e0 pv = view-generic n m (HeadToken BarBar) sp x (y ∷ []) refl refl refl
+view-node n m (HeadToken BarBar) sp other le e0 pv = absurd e0
+view-node n m other sp args le e0 pv = absurd e0
 
-pub view-shape : (n m : ℕ) (h0 : Expr) (args : List Expr) → 2 * n + 1 ≤ m → M4Spine (M4 n) h0 args
+pub view-shape : (n m : ℕ) (h0 : Expr) (args : List Expr) → 2 * n + 1 ≤ m → M4Spine (M4 n) h0 args → PV n
     → PlaceView (suc n) (a.apply h0 args) (glob (shape (dsg m) h0 args))
-view-shape n m (a.lit l sp) [] le e0 = inr (inr (refl, refl, refl, refl))
-view-shape n m (a.sym x sp) [] le e0 = inr (inr (refl, refl, refl, refl))
-view-shape n m (a.head h sp) args le e0 = view-node n m h sp args le e0
-view-shape n m other args le e0 = absurd e0
+view-shape n m (a.lit l sp) [] le e0 pv = (refl, inr ((λ ev x s. refl), ((λ go d b. refl), (λ go d s. refl))))
+view-shape n m (a.sym x sp) [] le e0 pv = (refl, inr ((λ ev y s. refl), ((λ go d b. refl), (λ go d s. refl))))
+view-shape n m (a.head h sp) args le e0 pv = view-node n m h sp args le e0 pv
+view-shape n m other args le e0 pv = absurd e0
 
 pub view-power : (n m : ℕ) (y : Expr) → a.literal_power y ≡ true → M4 (suc n) y → PlaceView (suc n) y (glob (power_of (dsg m) y))
-view-power n m (a.app (a.app (a.app (a.head Call hsp) (a.sym f fsp)) x) r) q e0 = inr (inr (refl, refl, refl, refl))
+view-power n m (a.app (a.app (a.app (a.head Call hsp) (a.sym f fsp)) x) r) q e0 =
+  (refl, inr ((λ ev z s. refl), ((λ go d b. refl), (λ go d s. refl))))
 view-power n m (a.app (a.app (a.app (a.head h hsp) (a.sym f fsp)) x) r) q e0 = absurd (grind (q))
 view-power n m (a.app (a.app (a.named t tsp) l) r) q e0 = absurd e0
 view-power n m other q e0 = absurd (grind (q))
@@ -2741,53 +2776,76 @@ view-power n m other q e0 = absurd (grind (q))
 pub place-view : (n m : ℕ) (v : Expr) → M4 n v → 2 * n ≤ m → PlaceView n v (glob (dsg m v))
 place-view zero m v e0 le = absurd e0
 place-view (suc n) zero v e0 le = absurd (grind (le))
-place-view (suc n) (suc m) v e0 le = go (a.literal_power v) refl
+place-view (suc n) (suc m) v e0 le = go (λ m2 y ey le2. place-view n m2 y ey le2) (a.literal_power v) refl
   where
     S : Core
     S = shape (dsg m) (a.spine v).0 (a.spine v).1
-    go : (b : Bool) → a.literal_power v ≡ b → PlaceView (suc n) v (glob (cond b (power_of (dsg m) v) S))
-    go true q = view-power n m v q e0
-    go false q = subst (λ z. PlaceView (suc n) z (glob S)) (spine-apply v)
-      (view-shape n m (a.spine v).0 (a.spine v).1 (grind (le)) e0)
+    go : PV n → (b : Bool) → a.literal_power v ≡ b → PlaceView (suc n) v (glob (cond b (power_of (dsg m) v) S))
+    go pv true q = view-power n m v q e0
+    go pv false q = subst (λ z. PlaceView (suc n) z (glob S)) (spine-apply v)
+      (view-shape n m (a.spine v).0 (a.spine v).1 (grind (le)) e0 pv)
 
--- `place_t` against `place_r`, by the view: an assignment runs whole and then declares, a block runs its
--- leading statements and declares before its last, anything else declares first.
+-- A tail, by its view (#3538, layer 5): a block runs its statements before its last, then its last's tail;
+-- a leaf declares, then runs whole.
+pub tail-corr : (k : ℕ) (c : RCtx) (x : List ℕ) (n : ℕ) (v : Expr) (r : Res) → IH k c → StepRel (e.eval k v) (rv.reval k c r)
+    → TailView n v r
+    → StepRel (λ s. e.place_tail_t (e.eval k) x v s) (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
+tail-corr k c x zero v r ih sv tv = absurd tv
+tail-corr k c x (suc n) v r ih sv (inr lf) =
+  steprel-eq (λ s. e.place_tail_t (e.eval k) x v s) (λ s. e.eval k v (e.declare_t x s))
+    (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
+    (λ rs. rv.then_r (rv.declare_r x c rs) (λ u s0. rv.reval k c r s0))
+    (λ s. lf.0 (e.eval k) x s) (λ rs. lf.1.1 (rv.reval k c) (rv.declare_r x c) rs)
+    (decl-first-corr x c (e.eval k v) (rv.reval k c r) sv)
+tail-corr k c x (suc n) v r ih sv (inl b) =
+  let m1 = b.0 in let sp = b.2 in let init = b.3 in let y = b.4 in
+  let G = a.apply (a.head Block sp) init in
+  let RI = map glob (map (dsg m1) init) in
+  let RG = lw.refold (r_head Block) RI in
+  let ry = glob (dsg m1 y) in
+  let K = λ (s1 : rv.RState). rv.place_tail_r (rv.reval k c) (rv.declare_r x c) ry s1 in
+  let hg : e.head_of G ≡ some Block = head_of-apply (a.head Block sp) init in
+  let bl : e.block_t (a.app G y) ≡ true = grind (hg) in
+  let bh : lw.block_head RG ≡ true = block_head-refold (r_head Block) RI in
+  let sp1 : (lw.rspine RG).1 ≡ RI = ap (λ p. p.1) (rspine-node Block RI) in
+  let seq = seq-core k c Block sp n m1 init ih b.1 b.6 in
+  let last = tail-corr k c x n y ry ih (ih n m1 y b.7 (grind (b.1))) b.9 in
+  let et : (s : State) → e.place_tail_t (e.eval k) x (a.app G y) s ≡ e.then_o (e.seq false (e.eval k) G s) (λ w s1. e.place_tail_t (e.eval k) x y s1) =
+    λ s. grind (bl) in
+  let er : (rs : rv.RState) → rv.place_tail_r (rv.reval k c) (rv.declare_r x c) (r_app RG ry) rs
+      ≡ rv.then_r (rv.stmts_r (rv.reval k c) (lw.rspine RG).1 rs) (λ u s1. K s1) = λ rs. grind (bh) in
+  steprel-eq (λ s. e.place_tail_t (e.eval k) x v s) (λ s. e.then_o (e.seq false (e.eval k) G s) (λ w s1. e.place_tail_t (e.eval k) x y s1))
+    (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
+    (λ rs. rv.then_r (rv.seq_r (rv.reval k) c RI rs) (λ u s1. K s1))
+    (λ s. ap (λ z. e.place_tail_t (e.eval k) x z s) b.5 ∙ et s)
+    (λ rs. ap (λ z. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) z rs) b.8 ∙ er rs
+      ∙ ap (λ l. rv.then_r (rv.stmts_r (rv.reval k c) l rs) (λ u s1. K s1)) sp1 ∙ stmts-seq (rv.reval k) c RI K rs)
+    (bind-corr (λ s. e.seq false (e.eval k) G s) (λ rs. rv.seq_r (rv.reval k) c RI rs) (λ w s1. e.place_tail_t (e.eval k) x y s1)
+      (λ u s1. K s1) seq (λ w. last))
+
+-- `place_t` against `place_r`, by the view: a chain runs whole and then declares; anything else by its tail.
 pub place-corr : (k : ℕ) (c : RCtx) (x : List ℕ) (n : ℕ) (v : Expr) (r : Res) → IH k c → StepRel (e.eval k v) (rv.reval k c r)
     → PlaceView n v r
     → StepRel (λ s. e.place_t (e.eval k) x v s) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
-place-corr k c x n v r ih sv (inl ch) =
-  steprel-eq (λ s. e.place_t (e.eval k) x v s) (λ s. e.then_o (e.eval k v s) (λ w s1. (ok w, e.declare_t x s1)))
-    (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
-    (λ rs. rv.then_r (rv.reval k c r rs) (λ w s1. rv.then_r (rv.declare_r x c s1) (λ u s2. (rv.value w, s2))))
-    (λ s. grind (ch.0)) (λ rs. grind (ch.1))
-    (bind-corr (e.eval k v) (rv.reval k c r) (λ w s1. (ok w, e.declare_t x s1))
-      (λ w s1. rv.then_r (rv.declare_r x c s1) (λ u s2. (rv.value w, s2))) sv (λ w. decl-after-corr x c w))
-place-corr k c x n v r ih sv (inr (inr o)) =
-  steprel-eq (λ s. e.place_t (e.eval k) x v s) (λ s. e.eval k v (e.declare_t x s))
-    (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
-    (λ rs. rv.then_r (rv.declare_r x c rs) (λ u s0. rv.reval k c r s0))
-    (λ s. grind (o.0, o.1)) (λ rs. grind (o.2, o.3))
-    (decl-first-corr x c (e.eval k v) (rv.reval k c r) sv)
-place-corr k c x n v r ih sv (inr (inl b)) =
-  let n1 = b.0 in let m1 = b.1 in let sp = b.4 in let args = b.5 in let init = b.6 in let y = b.7 in
-  let es = eache-split (M4 n1) init (y ∷ []) (subst (λ l. EachE (M4 n1) l) b.8 b.10) in
-  let RI = map glob (map (dsg m1) init) in
-  let ry = glob (dsg m1 y) in
-  let G = a.apply (a.head Block sp) init in
-  let ve : v ≡ a.app G y = b.9 ∙ ap (a.apply (a.head Block sp)) b.8 ∙ apply-snoc (a.head Block sp) init y in
-  let hg : e.head_of G ≡ some Block = head_of-apply (a.head Block sp) init in
-  let ch : e.chained_t v ≡ false = ap e.chained_t ve ∙ grind (hg) in
-  let bl : e.block_t v ≡ true = ap e.block_t ve ∙ grind (hg) in
-  let re : map glob (map (dsg m1) args) ≡ RI ++ (ry ∷ []) =
-    ap (λ l. map glob (map (dsg m1) l)) b.8 ∙ grind (map-append (dsg m1) init (y ∷ []), map-append glob (map (dsg m1) init) (dsg m1 y ∷ [])) in
-  let seq = seq-core k c Block sp n1 m1 init ih b.3 es.0 in
-  let last = decl-first-corr x c (e.eval k y) (rv.reval k c ry) (ih n1 m1 y es.1.0 (grind (b.3))) in
-  steprel-eq (λ s. e.place_t (e.eval k) x v s) (λ s. e.then_o (e.seq false (e.eval k) G s) (λ w s1. e.eval k y (e.declare_t x s1)))
-    (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
-    (λ rs. rv.then_r (rv.seq_r (rv.reval k) c RI rs) (λ u s1. rv.then_r (rv.declare_r x c s1) (λ u2 s2. rv.reval k c ry s2)))
-    (λ s. grind (ve, ch, bl)) (λ rs. grind (b.11, b.12, re, place-snoc (rv.reval k) c (rv.declare_r x c) RI ry rs))
-    (bind-corr (λ s. e.seq false (e.eval k) G s) (λ rs. rv.seq_r (rv.reval k) c RI rs) (λ w s1. e.eval k y (e.declare_t x s1))
-      (λ u s1. rv.then_r (rv.declare_r x c s1) (λ u2 s2. rv.reval k c ry s2)) seq (λ w. last))
+place-corr k c x n v r ih sv pv =
+  elim (lw.chained r) as (λ q. lw.chained r ≡ q
+      → StepRel (λ s. e.place_t (e.eval k) x v s) (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)) [
+    | true ↦ λ q.
+        let ct : e.chained_t v ≡ true = pv.0 ∙ q in
+        steprel-eq (λ s. e.place_t (e.eval k) x v s) (λ s. e.then_o (e.eval k v s) (λ w s1. (ok w, e.declare_t x s1)))
+          (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
+          (λ rs. rv.then_r (rv.reval k c r rs) (λ w s1. rv.then_r (rv.declare_r x c s1) (λ u s2. (rv.value w, s2))))
+          (λ s. grind (ct)) (λ rs. grind (q))
+          (bind-corr (e.eval k v) (rv.reval k c r) (λ w s1. (ok w, e.declare_t x s1))
+            (λ w s1. rv.then_r (rv.declare_r x c s1) (λ u s2. (rv.value w, s2))) sv (λ w. decl-after-corr x c w))
+    | false ↦ λ q.
+        let ct : e.chained_t v ≡ false = pv.0 ∙ q in
+        steprel-eq (λ s. e.place_t (e.eval k) x v s) (λ s. e.place_tail_t (e.eval k) x v s)
+          (λ rs. rv.place_r (rv.reval k c) (rv.declare_r x c) r rs)
+          (λ rs. rv.place_tail_r (rv.reval k c) (rv.declare_r x c) r rs)
+          (λ s. grind (ct)) (λ rs. grind (q))
+          (tail-corr k c x n v r ih sv pv.1)
+  ] refl
 
 -- An M4 node, by its head: the step of the induction.
 pub corr-node : (k : ℕ) (c : RCtx) (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → IH k c → 2 * n + 1 ≤ m
@@ -2953,17 +3011,26 @@ supp-eachmap N c n m args ih l1 l2 ea =
   subst (λ z. Each (Supp N c) z) (sym (map-glob (dsg m) args))
     (supp-each N c (M4 n) (λ y. glob (dsg m y)) (λ y ey. ih n m y ey l1 l2) args ea)
 
--- The parts `place_r` runs whole, supported (#3538, layer 4): the value, or a block's statements.
+-- The parts `place_r` runs, supported (#3538, layers 4 and 5): a chain's value, or its tail by its view.
+pub supp-tail : (N : ℕ) (c : lw.Ctx) (n : ℕ) (v : Expr) (r : Res) → SIH N c → n ≤ N → Supp N c r → TailView n v r
+    → SuppTail (Supp N) c n r
+supp-tail N c zero v r ih l1 sr tv = absurd tv
+supp-tail N c (suc n) v r ih l1 sr (inr lf) = inr (inr (sr, lf.1))
+supp-tail N c (suc n) v r ih l1 sr (inl b) =
+  let RI = map glob (map (dsg b.0) b.3) in
+  let ry = glob (dsg b.0 b.4) in
+  let sp1 : (lw.rspine (lw.refold (r_head Block) RI)).1 ≡ RI = ap (λ p. p.1) (rspine-node Block RI) in
+  inl (lw.refold (r_head Block) RI, ry, b.8, block_head-refold (r_head Block) RI,
+    subst (λ l. Each (Supp N c) l) (sym sp1) (supp-eachmap N c n b.0 b.3 ih (grind (l1)) (grind (b.1)) b.6),
+    supp-tail N c n b.4 ry ih (grind (l1)) (ih n b.0 b.4 b.7 (grind (l1)) (grind (b.1))) b.9)
+
 pub supp-place : (N : ℕ) (c : lw.Ctx) (n m : ℕ) (v : Expr) → SIH N c → n ≤ N → Supp N c (glob (dsg m v)) → PlaceView n v (glob (dsg m v))
     → SuppPlace (Supp N) c (glob (dsg m v))
-supp-place N c n m v ih l1 sv (inl ch) = subst (λ b. SuppChained (Supp N) c (glob (dsg m v)) b) (sym ch.1) sv
-supp-place N c n m v ih l1 sv (inr (inr o)) =
-  subst (λ b. SuppChained (Supp N) c (glob (dsg m v)) b) (sym o.2)
-    (subst (λ q. SuppElse (Supp N) c (glob (dsg m v)) q) (sym o.3) sv)
-supp-place N c n m v ih l1 sv (inr (inl b)) =
-  subst (λ t. SuppChained (Supp N) c (glob (dsg m v)) t) (sym b.11)
-    (subst (λ q. SuppElse (Supp N) c (glob (dsg m v)) q) (sym b.12)
-      (supp-eachmap N c b.0 b.1 b.5 ih (grind (b.2, l1)) (grind (b.3)) b.10))
+supp-place N c n m v ih l1 sv pv =
+  elim (lw.chained (glob (dsg m v))) as (λ q. lw.chained (glob (dsg m v)) ≡ q → SuppChained (Supp N) c (glob (dsg m v)) q) [
+    | true ↦ λ q. sv
+    | false ↦ λ q. (n, supp-tail N c n v (glob (dsg m v)) ih l1 sv pv.1)
+  ] refl
 
 pub supp-node : (N : ℕ) (c : lw.Ctx) → lw.Ctx.toplevel c ≡ true → (n m : ℕ) (h : Head) (sp : a.Span) (args : List Expr) → SIH N c → n ≤ N
     → 2 * n + 1 ≤ m → M4Node (M4 n) h args → Supp (suc N) c (glob (by_head (dsg m) h sp args))
