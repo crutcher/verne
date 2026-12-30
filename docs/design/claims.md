@@ -1,0 +1,69 @@
+# Claimed effects: what a verdict is
+
+For #3920 (epic #3687). `@assume_effects`, `@inbounds` and `@propagate_inbounds` claim something that Julia's
+compiler believes without a check. #3913 keeps each claim as a note beside the body. This page says what a
+verdict on such a claim is, and what of it depends on the modes. Everything about Julia here was run on 1.14.0-rc2.
+
+## A verdict
+
+    Verdict = proved  (mark)
+            | refuted (setting, call, needs)
+            | open
+
+- **One for each setting, not for each annotation.** `:foldable` claims five settings. `fieldoffset`'s claim of
+  `:consistent` is false, and that says nothing about its `:noub`. An annotation is proved when all its settings are.
+- **`proved` is a mark of #3912**: the effects proved of the body, and what the proof read (the methods with the code
+  each call selects, the lookups that failed, the names). A claim is proved if its setting is among the mark's. The
+  claim adds nothing to the proof and the proof doesn't change the note.
+- **`refuted` holds the counterexample**: a call that ran and broke the setting, and the methods it needs beside
+  Base's own. None: false in every world that has this body and what the call ran. Some: false in the worlds that
+  have them.
+- **`open`** is everything else, such as a body that ends in C or a proof that wasn't found. It is never read as false.
+
+## A verdict belongs to a world
+
+`ismutable` claims `:total`. Its body reads `t.name`, which is `getproperty(t, :name)`. In a world with Base's methods
+alone a proof can pass; its mark says that it read the lookup of `getproperty` at a type. A program that defines
+`getproperty(::Type{Mine}, ::Symbol)` changes that lookup's answer, and from then on the claim is false for `Mine`.
+Both verdicts are right, each in its world. So:
+
+- a proved claim is good at a world where everything that its mark read is unchanged, and open again elsewhere;
+- a refuted claim with needs is refuted at a world that has them; elsewhere it is open, or proved;
+- the two can't meet at one world. That is a statement to prove once both exist: a sound mark at `w` and a
+  counterexample that runs at `w` contradict each other.
+
+This isn't a corner: of 198 claims in rc2's `Base`, 68 are false, and 52 of them only once a program adds a
+method. Checking `Base` once, before a program runs, would miss those 52.
+
+## What a setting has to say
+
+- `:consistent` is about equal arguments, `===`. For a mutable argument these are the same object, whose content
+  may differ. `fieldoffset(T, i)` with `const i = big(1)`, changed in place to 2, answers for 1 in compiled code
+  and for 2 when interpreted, and no method was added. A proof must take a mutable argument's content as something
+  the body reads.
+- `:nothrow` is about every argument that the signature admits, not about the ones that Base passes.
+  `typeintersect(1.5, Int)` throws, and its claim says it doesn't.
+- A claim on a part (`whole` is false in the note) is about that part, run from the states in which the body reaches it.
+- `@inbounds` on a part claims that no `@boundscheck` in it fails, in the part or in what it calls through
+  `@propagate_inbounds`. Its proof is that the check's failing branch is dead. `@boundscheck` and
+  `@propagate_inbounds` claim nothing alone: they say where that obligation starts and that it is the caller's.
+
+## Modes
+
+The mode stands in a run's or a proof's statement, and isn't part of a verdict. It decides what is done with each:
+
+| Verdict | upstream | checked | checked, strict |
+|---|---|---|---|
+| proved | used | used | used |
+| open | used, as Julia does | question 4 | the definition is refused |
+| refuted | used, as Julia does | question 4 | the definition is refused |
+
+Question 4 of the decision on #3687 is what checked mode does with the middle column: refuse the definition, or leave
+the claim unused, run the body as written and count it in the run's statement. The verdict is the same for either, so
+only this table waits for the answer. In no mode does an answer of checked mode rest on a claim that isn't proved.
+
+## Test data
+
+[`tests/effects`](../../tests/effects/README.md) has the 198 claims with a state each and, for the 68 false ones, the
+settings that fail and what a program must add. A verdict must never be `proved` for a setting listed under
+`fails` with `alone`, and never at a world with the needed method for the others.
