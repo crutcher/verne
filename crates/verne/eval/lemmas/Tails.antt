@@ -1,0 +1,332 @@
+-- RFC 13's `tail-sim` (#1697), its first part: what it is stated with, and the trivial suffix, `passes`'
+-- `tail_at-sound` (#1695), on the recursion.
+--
+-- - `SoundMarks ci bs`: every code a run of `ci` with the program's bodies `bs` can reach has each of its tail
+--   calls where `tail_at` holds (`passes`' `SoundTails`). `mark_tails` makes such code (`mark_tails-sound`),
+--   and Julia's code has no tail call to check.
+-- - `limited r`: whether a run ends at a limit of the evaluator: out of fuel, or an exception no program may
+--   catch (`catchable`: a refusal, `exhausted`, `StackOverflowError`). Where the recursion ends at none, the
+--   machine with tail moves ends as it does (`tail-sim`, the layers above).
+-- - `Holds m v val`: each carrier in `v` (an SSA value, `passes`' `Carrier`) holds `val` in `m`'s frame, or
+--   nothing: a write past a frame too short for it, which reads back as `unsupported`, a limit.
+-- - `tail_suffix`: from a statement where `tail_walk` holds, with carriers holding `val`, the recursion's run
+--   returns `val`, with the process and the binding's state as they were, or it ends at a limit (out of fuel,
+--   or `unsupported` from a lost write). Each statement of the walk is a move of a carrier, a `goto` or a
+--   `return`: it reads and writes the running frame alone and tells the binding nothing (`told-frame`).
+-- - `tail_at-sound`: so a call where `tail_at` holds on its code's Julia meaning, its value `val` stored at
+--   `%p`, leaves its caller nothing to do but return `val` (RFC 13's `trivial-suffix`). `tail_at-call`: such
+--   a statement is a call, whose value goes to `%p`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use get_or, set, length, get_elem?, get_or-set_same, get_or-set-ne, set_of_length-le, get_or-eq_default
+from std.Bool use Bool, cond, true, false, not, ◌||◌
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Value, Exception, ok, thrown, unsupported
+from Rattle.ir.specs use Stmt, Operand, ssa, atom, goto, ret, call
+from Rattle.xir.specs use XCode, XStmt, julia, tail_call, embed, erase, erase_stmt, erase_code, embed_code
+from Rattle.xir.specs.Lemmas.Embed use at_map, embed-at, erase-at, stmt_at-julia
+from Rattle.xir.specs use julia_only
+from Rattle.passes.specs use Carrier, c_ssa, same, has, holds, at, Walked, w_on, w_tail, w_not, walk_step, tail_walk,
+    call_carrier, tail_at, SoundTails
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use
+    Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, step_with, run_from_with, stmt_at,
+    SControl, plain, s_step, s_step_julia, code_at, put_value, catchable, Answers, told_m, quiet_m, after_m, trace_m,
+    failure, run_control, out_of_calls
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Lemmas.Machine use step-factor
+from Rattle.eval.specs.Lemmas.Trace use quiet_m-after
+from Rattle.eval.specs.Lemmas.Agree use go_on
+from Rattle.eval.specs.Process use Process
+use Rattle.eval.specs.Binding as bd
+
+-- ---- What tail-sim is stated with
+
+-- **Sound marks:** every code a run of `ci` with the bodies `bs` can reach (`code_at`: the run's own, then
+-- each body) has its tail calls where `tail_at` holds on its Julia meaning.
+abbrev pub SoundMarks : Code → Option (List Code) → Type 0
+SoundMarks ci bs = (k : ℕ) (c : Code) → code_at ci bs k ≡ some c → SoundTails c
+
+-- Julia's code has no tail call, so its marks are sound.
+pub julia-sound : (c : Code) → julia_only c ≡ true → SoundTails c
+julia-sound c j p s h = absurd (cc (stmt_at-julia c p (tail_call s) j h))
+
+-- **A limit of the evaluator:** a run out of fuel, or one that ends with an exception no program may catch (a
+-- refusal, `exhausted`, `StackOverflowError`: `catchable`). Where a run ends at none, its answer is the
+-- program's.
+abbrev pub limited : Result → Bool
+limited (finished (ok v)) = false
+limited (finished (thrown y)) = not (catchable y)
+limited out_of_fuel = true
+
+-- ---- Carriers in a frame
+
+-- What `%j` holds in `m`'s frame: `val`, or nothing.
+abbrev pub held : Machine → Value → ℕ → Type 0
+held m val j = (get_or (Frame.values (Machine.frame m)) (j - 1) none ≡ some val) ⊎ (get_or (Frame.values (Machine.frame m)) (j - 1) none ≡ none)
+
+-- Each carrier of `v` holds `val` in `m`'s frame, or nothing.
+abbrev pub Holds : Machine → List Carrier → Value → Type 0
+Holds m v val = (j : ℕ) → has (c_ssa j) v ≡ true → held m val j
+
+-- A value just written at `k` is there, or the list was too short for it.
+pub held-new : (l : List (Option Value)) (k : ℕ) (val : Value)
+    → (get_or (set l k (some val)) k none ≡ some val) ⊎ (get_or (set l k (some val)) k none ≡ none)
+held-new l k val = elim (dec_lt k (length l)) [
+  | yes lt ↦ inl (get_or-set_same l k (some val) none lt)
+  | no nl ↦
+      let le : length l ≤ k = omega (nl) in
+      inr (ap (λ x. get_or x k none) (set_of_length-le l k (some val) le) ∙ get_or-eq_default l none le)
+]
+
+-- A write of `val` keeps every place that held `val` or nothing.
+pub held-set : (l : List (Option Value)) (k q : ℕ) (val : Value)
+    → (get_or l q none ≡ some val) ⊎ (get_or l q none ≡ none)
+    → (get_or (set l k (some val)) q none ≡ some val) ⊎ (get_or (set l k (some val)) q none ≡ none)
+held-set l k q val h = elim (ℕ_discrete k q) [
+  | yes e ↦ subst (λ x. (get_or (set l k (some val)) x none ≡ some val) ⊎ (get_or (set l k (some val)) x none ≡ none)) e (held-new l k val)
+  | no ne ↦ elim h [
+      | inl a ↦ inl (get_or-set-ne l k q (some val) none ne ∙ a)
+      | inr a ↦ inr (get_or-set-ne l k q (some val) none ne ∙ a)
+    ]
+]
+
+-- A carrier of `v` with `d` after it is one of `v`, or `d`.
+pub has-snoc : (c d : Carrier) (v : List Carrier) → has c (v ++ (d ∷ [])) ≡ true → (has c v ≡ true) ⊎ (same c d ≡ true)
+has-snoc c d [] h = inr (grind (h))
+has-snoc c d (x ∷ xs) h = elim (same c x) as (λ b. same c x ≡ b → (has c (x ∷ xs) ≡ true) ⊎ (same c d ≡ true)) [
+  | true ↦ λ e. inl (grind (e))
+  | false ↦ λ e. elim (has-snoc c d xs (grind (e, h))) [
+      | inl a ↦ inl (grind (e, a))
+      | inr a ↦ inr a
+    ]
+] refl
+
+-- After `%i = val`, the carriers and `%i` hold `val` (or nothing).
+pub holds-put : (m : Machine) (v : List Carrier) (val : Value) (i : ℕ) → Holds m v val → Holds (put_value i val m) (v ++ (c_ssa i ∷ [])) val
+holds-put m v val i h j hj = elim (has-snoc (c_ssa j) (c_ssa i) v hj) [
+  | inl a ↦ held-set (Frame.values (Machine.frame m)) (i - 1) (j - 1) val (h j a)
+  | inr a ↦
+      let e : j ≡ i = grind (a) in
+      subst (λ x. held (put_value i val m) val x) (sym e) (held-new (Frame.values (Machine.frame m)) (i - 1) val)
+]
+
+-- The call's own carrier, `%p` with the callee's value in it.
+pub holds-start : (m : Machine) (val : Value) (p : ℕ) → Holds (put_value p val m) (c_ssa p ∷ []) val
+holds-start m val p j hj =
+  let e : j ≡ p = grind (hj) in
+  subst (λ x. held (put_value p val m) val x) (sym e) (held-new (Frame.values (Machine.frame m)) (p - 1) val)
+
+-- ---- A step that keeps to its frame
+
+-- **An action on the frame alone, told:** an action that, from the quiet machine, gives `x` and a quiet
+-- machine with the process it had, tells the binding nothing; its machine is `m1`, the events kept.
+pub told-frame : {S A : Type 0} (fa : Answers S) (k : MS Machine A) (x : Step A) (m m1 : Machine) (s : S)
+    → k (quiet_m m) ≡ (x, quiet_m m1) → Machine.process m1 ≡ Machine.process m
+    → told_m fa k (m, s) ≡ (x, (m1, s))
+unfolding told_m failure bd.tell_all
+told-frame fa k x m m1 s e pe =
+  rw (e) (ap (λ z. (x, (z, s))) (ap (λ t. after_m t (quiet_m m1)) (ap (λ p. Process.trace p) (sym pe)) ∙ quiet_m-after m1))
+
+-- A tail call's step is its call's: a statement's step is its Julia meaning's.
+pub s_step-erase : (bs : Option (List Code)) (c : Code) (i : ℕ) (st : XStmt) → s_step bs c i st ≡ s_step_julia bs c i (erase_stmt st)
+s_step-erase bs c i (julia s) = refl
+s_step-erase bs c i (tail_call s) = refl
+
+-- A statement whose told step goes on with control `ctl`: so does the recursion's step.
+pub step-plain : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code) (i : ℕ)
+    (st : XStmt) (m m1 : Machine) (s : S) (ctl : Control)
+    → told_m fa (s_step bs c i st) (m, s) ≡ (done (plain ctl), (m1, s)) → step_with fa r bs c i st (m, s) ≡ (done ctl, (m1, s))
+step-plain fa r bs c i st m m1 s ctl t = step-factor fa r bs c i st (m, s) ∙ rw (t) refl
+
+-- A statement whose told step throws: so does the recursion's step.
+pub step-stop : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code) (i : ℕ)
+    (st : XStmt) (m m1 : Machine) (s : S) (y : Exception)
+    → told_m fa (s_step bs c i st) (m, s) ≡ (stop y, (m1, s)) → step_with fa r bs c i st (m, s) ≡ (stop y, (m1, s))
+step-stop fa r bs c i st m m1 s y t = step-factor fa r bs c i st (m, s) ∙ rw (t) refl
+
+-- The recursion's run at a statement: its step, then what that comes to (`go_on`).
+pub run-at : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code)
+    (f i : ℕ) (ms : Machine × S) (st : XStmt) (x : Step Control × (Machine × S))
+    → stmt_at c i ≡ some st → step_with fa (r f) bs c i st ms ≡ x → run_from_with fa r bs c (suc f) i ms ≡ go_on fa r bs c f i x
+run-at fa r bs c f i ms st x e sx = rw (e) (ap (go_on fa r bs c f i) sx)
+
+-- ---- The walk's statements, run
+
+-- How the suffix ends: at a limit, or returning `val` with the process and the binding's state as they were.
+abbrev pub Suffix : {S : Type 0} → Result × (Machine × S) → Machine → S → Value → Type 0
+Suffix {S} R m s val = (limited R.0 ≡ true) ⊎ ((R.0 ≡ finished (ok val)) × (Machine.process R.1.0 ≡ Machine.process m) × (R.1.1 ≡ s))
+
+-- The walk's statement `i` of `c`: its Julia meaning, if `c` has one there.
+pub at-erase : (c : Code) (i : ℕ) → at (XCode.code (embed (erase c))) i ≡ at_map (λ st. julia (erase_stmt st)) (stmt_at c i)
+at-erase c zero = refl
+at-erase c (suc q) =
+  let k : suc q - 1 ≡ q = omega in
+  let z : eqb (suc q) 0 ≡ false = grind in
+  let g : get_elem? (embed_code (erase_code (XCode.code c))) q ≡ at_map (λ st. julia (erase_stmt st)) (get_elem? (XCode.code c) q) =
+    embed-at (erase_code (XCode.code c)) q ∙ ap (at_map julia) (erase-at (XCode.code c) q)
+    ∙ elim (get_elem? (XCode.code c) q) as (λ o. at_map julia (at_map erase_stmt o) ≡ at_map (λ st. julia (erase_stmt st)) o) [
+        | none ↦ refl
+        | some st ↦ refl
+      ] in
+  rw (k, z) g
+
+-- What the walk does at statement `st`, the rest bounded by `n`.
+abbrev pub walk_on : ℕ → List XStmt → List Carrier → ℕ → XStmt → Bool
+walk_on n code v i st = elim (walk_step v i st) [
+  | w_on v2 j ↦ tail_walk n code v2 j
+  | w_tail ↦ true
+  | w_not ↦ false
+]
+
+-- A walk that holds at a statement it finds.
+pub tail_walk-at : (n : ℕ) (code : List XStmt) (v : List Carrier) (i : ℕ) (st : XStmt)
+    → tail_walk (suc n) code v i ≡ true → at code i ≡ some st → walk_on n code v i st ≡ true
+tail_walk-at n code v i st h e = subst (λ o. elim o [ | none ↦ false | some x ↦ walk_on n code v i x ] ≡ true) e h
+
+-- A walk that holds finds a statement.
+pub tail_walk-none : (n : ℕ) (code : List XStmt) (v : List Carrier) (i : ℕ) → tail_walk (suc n) code v i ≡ true → at code i ≡ none → ⊥
+tail_walk-none n code v i h e = cc (subst (λ o. elim o [ | none ↦ false | some x ↦ walk_on n code v i x ] ≡ true) e h)
+
+-- The induction's hypothesis: the walk from any statement, `n` more, `f` fuel.
+abbrev pub SuffixAt : {S : Type 0} → Answers S → (ℕ → Code → Machine × S → Result × (Machine × S)) → Option (List Code) → Code → ℕ → ℕ → Value → Type 0
+SuffixAt {S} fa r bs c n f val = (v : List Carrier) (i : ℕ) (m : Machine) (s : S)
+  → tail_walk n (XCode.code (embed (erase c))) v i ≡ true → Holds m v val → Suffix (run_from_with fa r bs c f i (m, s)) m s val
+
+-- `%i = %j`, `%j` a carrier holding `val` or nothing: the walk goes on with `%i` a carrier, or the read
+-- refuses.
+step-atom : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code)
+    (n f : ℕ) (val : Value) (ih : SuffixAt fa r bs c n f val) (v : List Carrier) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (j : ℕ)
+    → stmt_at c i ≡ some st → erase_stmt st ≡ atom (ssa j) → has (c_ssa j) v ≡ true
+    → tail_walk n (XCode.code (embed (erase c))) (v ++ (c_ssa i ∷ [])) (suc i) ≡ true → Holds m v val
+    → Suffix (run_from_with fa r bs c (suc f) i (m, s)) m s val
+step-atom fa r bs c n f val ih v i m s st j e es hj w hv =
+  let k = s_step bs c i st in
+  let ks : k ≡ s_step_julia bs c i (atom (ssa j)) = s_step-erase bs c i st ∙ ap (s_step_julia bs c i) es in
+  elim (hv j hj) [
+    | inl g ↦
+        let m1 = put_value i val m in
+        let kq : k (quiet_m m) ≡ (done (plain next), quiet_m m1) = ap (λ q. q (quiet_m m)) ks ∙ rw (g) refl in
+        let t = told-frame fa k (done (plain next)) m m1 s kq refl in
+        let sx = step-plain fa (r f) bs c i st m m1 s next t in
+        let run = run-at fa r bs c f i (m, s) st (done next, (m1, s)) e sx in
+        rw (run) (ih (v ++ (c_ssa i ∷ [])) (suc i) m1 s w (holds-put m v val i hv))
+    | inr g ↦
+        let kq : k (quiet_m m) ≡ (stop unsupported, quiet_m m) = ap (λ q. q (quiet_m m)) ks ∙ rw (g) refl in
+        let t = told-frame fa k (stop unsupported) m m s kq refl in
+        let sx = step-stop fa (r f) bs c i st m m s unsupported t in
+        let run = run-at fa r bs c f i (m, s) st (stop unsupported, (m, s)) e sx in
+        rw (run) (inl refl)
+  ]
+
+-- `goto l`: the walk goes on at `l`.
+step-goto : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code)
+    (n f : ℕ) (val : Value) (ih : SuffixAt fa r bs c n f val) (v : List Carrier) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (l : ℕ)
+    → stmt_at c i ≡ some st → erase_stmt st ≡ goto l
+    → tail_walk n (XCode.code (embed (erase c))) v l ≡ true → Holds m v val
+    → Suffix (run_from_with fa r bs c (suc f) i (m, s)) m s val
+step-goto fa r bs c n f val ih v i m s st l e es w hv =
+  let k = s_step bs c i st in
+  let ks : k ≡ s_step_julia bs c i (goto l) = s_step-erase bs c i st ∙ ap (s_step_julia bs c i) es in
+  let kq : k (quiet_m m) ≡ (done (plain (jump l)), quiet_m m) = ap (λ q. q (quiet_m m)) ks in
+  let t = told-frame fa k (done (plain (jump l))) m m s kq refl in
+  let sx = step-plain fa (r f) bs c i st m m s (jump l) t in
+  let run = run-at fa r bs c f i (m, s) st (done (jump l), (m, s)) e sx in
+  rw (run) (ih v l m s w hv)
+
+-- `return %j`, `%j` a carrier: `val` returned, or the read refuses.
+step-ret : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code)
+    (f : ℕ) (val : Value) (v : List Carrier) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (j : ℕ)
+    → stmt_at c i ≡ some st → erase_stmt st ≡ ret (ssa j) → has (c_ssa j) v ≡ true → Holds m v val
+    → Suffix (run_from_with fa r bs c (suc f) i (m, s)) m s val
+step-ret fa r bs c f val v i m s st j e es hj hv =
+  let k = s_step bs c i st in
+  let ks : k ≡ s_step_julia bs c i (ret (ssa j)) = s_step-erase bs c i st ∙ ap (s_step_julia bs c i) es in
+  elim (hv j hj) [
+    | inl g ↦
+        let kq : k (quiet_m m) ≡ (done (plain (returned val)), quiet_m m) = ap (λ q. q (quiet_m m)) ks ∙ rw (g) refl in
+        let t = told-frame fa k (done (plain (returned val))) m m s kq refl in
+        let sx = step-plain fa (r f) bs c i st m m s (returned val) t in
+        let run = run-at fa r bs c f i (m, s) st (done (returned val), (m, s)) e sx in
+        rw (run) (inr (refl, refl, refl))
+    | inr g ↦
+        let kq : k (quiet_m m) ≡ (stop unsupported, quiet_m m) = ap (λ q. q (quiet_m m)) ks ∙ rw (g) refl in
+        let t = told-frame fa k (stop unsupported) m m s kq refl in
+        let sx = step-stop fa (r f) bs c i st m m s unsupported t in
+        let run = run-at fa r bs c f i (m, s) st (stop unsupported, (m, s)) e sx in
+        rw (run) (inl refl)
+  ]
+
+-- One statement of the walk, by its Julia meaning `z`: a carrier move, a `goto` or a `return` of a carrier;
+-- the walk refuses every other.
+step-walk : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code)
+    (n f : ℕ) (val : Value) (ih : SuffixAt fa r bs c n f val) (v : List Carrier) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (z : Stmt)
+    → stmt_at c i ≡ some st → erase_stmt st ≡ z → walk_on n (XCode.code (embed (erase c))) v i (julia z) ≡ true → Holds m v val
+    → Suffix (run_from_with fa r bs c (suc f) i (m, s)) m s val
+step-walk fa r bs c n f val ih v i m s st (atom (ssa j)) e es w hv =
+  elim (has (c_ssa j) v) as (λ b. has (c_ssa j) v ≡ b → Suffix (run_from_with fa r bs c (suc f) i (m, s)) m s val) [
+    | true ↦ λ hj. step-atom fa r bs c n f val ih v i m s st j e es hj (grind (w, hj)) hv
+    | false ↦ λ hj. absurd (cc (w, hj))
+  ] refl
+step-walk fa r bs c n f val ih v i m s st (goto l) e es w hv = step-goto fa r bs c n f val ih v i m s st l e es w hv
+step-walk fa r bs c n f val ih v i m s st (ret (ssa j)) e es w hv =
+  elim (has (c_ssa j) v) as (λ b. has (c_ssa j) v ≡ b → Suffix (run_from_with fa r bs c (suc f) i (m, s)) m s val) [
+    | true ↦ λ hj. step-ret fa r bs c f val v i m s st j e es hj hv
+    | false ↦ λ hj. absurd (cc (w, hj))
+  ] refl
+step-walk fa r bs c n f val ih v i m s st other e es w hv = absurd (cc (w))
+
+-- **The trivial suffix** (RFC 13), by induction on the walk's bound: from a statement where the walk holds,
+-- with its carriers holding `val`, the recursion returns `val` with the process and the binding's state as
+-- they were, or ends at a limit.
+pub tail_suffix : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code)
+    (n f : ℕ) (val : Value) → SuffixAt fa r bs c n f val
+tail_suffix fa r bs c zero f val v i m s w hv = absurd (cc (w))
+tail_suffix fa r bs c (suc n) zero val v i m s w hv = inl refl
+tail_suffix fa r bs c (suc n) (suc f) val v i m s w hv =
+  elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → Suffix (run_from_with fa r bs c (suc f) i (m, s)) m s val) [
+    | none ↦ λ e. absurd (tail_walk-none n (XCode.code (embed (erase c))) v i w (at-erase c i ∙ ap (at_map (λ x. julia (erase_stmt x))) e))
+    | some st ↦ λ e.
+        let a : at (XCode.code (embed (erase c))) i ≡ some (julia (erase_stmt st)) = at-erase c i ∙ ap (at_map (λ x. julia (erase_stmt x))) e in
+        step-walk fa r bs c n f val (tail_suffix fa r bs c n f val) v i m s st (erase_stmt st) e refl
+          (tail_walk-at n (XCode.code (embed (erase c))) v i (julia (erase_stmt st)) w a) hv
+  ] refl
+
+-- ---- tail_at-sound
+
+-- The call statement itself, by its Julia meaning.
+call-of : (c : Code) (p : ℕ) (st : XStmt) (z : Stmt) → stmt_at c p ≡ some st → erase_stmt st ≡ z
+    → elim (call_carrier p (julia z)) [ | none ↦ false | some d ↦ tail_walk (length (XCode.code (embed (erase c)))) (XCode.code (embed (erase c))) (d ∷ []) (suc p) ] ≡ true
+    → (st2 : XStmt) × (xs : List Operand) × (stmt_at c p ≡ some st2) × (erase_stmt st2 ≡ call xs)
+      × (tail_walk (length (XCode.code (embed (erase c)))) (XCode.code (embed (erase c))) (c_ssa p ∷ []) (suc p) ≡ true)
+call-of c p st (call xs) e es h = (st, xs, e, es, h)
+call-of c p st other e es h = absurd (cc (h))
+
+-- A call where `tail_at` holds: its statement is a call, and the walk from the next one holds with `%p` its
+-- one carrier.
+pub tail_at-call : (c : Code) (p : ℕ) → tail_at (embed (erase c)) p ≡ true
+    → (st : XStmt) × (xs : List Operand) × (stmt_at c p ≡ some st) × (erase_stmt st ≡ call xs)
+      × (tail_walk (length (XCode.code (embed (erase c)))) (XCode.code (embed (erase c))) (c_ssa p ∷ []) (suc p) ≡ true)
+tail_at-call c p h =
+  let X = XCode.code (embed (erase c)) in
+  let a = at-erase c p in
+  elim (stmt_at c p) as (λ o. stmt_at c p ≡ o → (st : XStmt) × (xs : List Operand) × (stmt_at c p ≡ some st) × (erase_stmt st ≡ call xs)
+      × (tail_walk (length X) X (c_ssa p ∷ []) (suc p) ≡ true)) [
+    | none ↦ λ e. absurd (cc (h, a, e))
+    | some st ↦ λ e. call-of c p st (erase_stmt st) e refl (subst (λ o. elim o [ | none ↦ false | some x ↦ elim (call_carrier p x) [ | none ↦ false | some d ↦ tail_walk (length X) X (d ∷ []) (suc p) ] ] ≡ true) (a ∙ ap (at_map (λ x. julia (erase_stmt x))) e) h)
+  ] refl
+
+-- **`tail_at-sound`** (RFC 13's `trivial-suffix`, #1695): at a call where `tail_at` holds on its code's Julia
+-- meaning, with the callee's value `val` stored at `%p`, the caller's run from the next statement returns
+-- `val`, with the process and the binding's state as they were, or ends at a limit of the evaluator.
+pub tail_at-sound : {S : Type 0} (fa : Answers S) (r : ℕ → Code → Machine × S → Result × (Machine × S)) (bs : Option (List Code)) (c : Code)
+    (p f : ℕ) (m : Machine) (s : S) (val : Value)
+    → tail_at (embed (erase c)) p ≡ true → Suffix (run_from_with fa r bs c f (suc p) (put_value p val m, s)) m s val
+tail_at-sound fa r bs c p f m s val h =
+  let tc = tail_at-call c p h in
+  tail_suffix fa r bs c (length (XCode.code (embed (erase c)))) f val (c_ssa p ∷ []) (suc p) (put_value p val m) s tc.4 (holds-start m val p)

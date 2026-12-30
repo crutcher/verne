@@ -212,6 +212,21 @@ The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.
 | `occ-ok`, `occ-thrown`, `occ-same`, `deliver-next` | What the recursion's results say: `out_of_calls` keeps an `ok` and makes no other, and a throw is the machine's or its end out of fuel; a delivered value goes on to the next statement or throws. |
 | `go_on`, `Reach`, `raise-reach` | A throw does the same on both (RFC 02, after napes's): caught in the activation, both go on at the catch block; else both end with what leaves. |
 
+## Exported lemmas (`lemmas/Tails.antt`, RFC 13, #1697)
+
+RFC 13's `tail-sim`, its first part: `Rattle.eval.specs.Lemmas.Tails`. The machine's tail move (#1697)
+drops a caller that has nothing left to do but return its callee's value; these say what that means on the
+recursion, which keeps the caller.
+
+| Name | Says |
+|---|---|
+| `SoundMarks`, `julia-sound` | Every code a run of `ci` with the bodies `bs` can reach has each tail call where `passes`' `tail_at` holds on its Julia meaning (`SoundTails`); `mark_tails` makes such code (`mark_tails-sound`), and Julia's code has none to check. |
+| `limited` | A run's end is a limit of the evaluator: out of fuel, or an exception no program may catch (`catchable`: a refusal, `exhausted`, `StackOverflowError`). `tail-sim` promises the machine's run where the recursion's ends at none. |
+| `tail_at-sound` | **RFC 13's `trivial-suffix`** (#1695): at a call where `tail_at` holds on its code's Julia meaning, with the callee's value `val` stored at `%p`, the caller's run from the next statement returns `val`, the process and the binding's state as they were, or ends at a limit (out of fuel, or `unsupported` where the frame was too short for a carrier's write). For any binding and any runner. |
+| `tail_suffix`, `Suffix`, `Holds` | How: by induction on the walk's bound, each statement a carrier move, a `goto` or a `return` of a carrier, with every carrier holding `val` or nothing. |
+| `tail_at-call` | A statement where `tail_at` holds is a call, whose value goes to `%p`. |
+| `told-frame`, `step-plain`, `step-stop`, `run-at`, `s_step-erase` | A step that keeps to its frame tells the binding nothing; a tail call's step is its call's; the recursion's run at a statement is its step, then `go_on`. |
+
 ## Exported lemmas (`lemmas/Trace.antt`, #921)
 
 A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported from #1165).

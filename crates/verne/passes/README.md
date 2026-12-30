@@ -38,9 +38,9 @@ for the bounded walk, `call_carrier` for the call statement's own carrier.
 ## What is proved, and what is open
 
 `PROOFS.md` is the ledger. `tail_at` is proved equal to its spec. The semantic claim, `tail_at-sound`
-(RFC 13's `trivial-suffix`: from the statement after the call, with a carrier holding `v`, the caller
-reaches `returned v` within the body's length of moves, each changing only its own frame), is open
-on #1695. That a marked code runs as the unmarked one is stated against eval's pass relation `Passes`
+(RFC 13's `trivial-suffix`: from the statement after the call, with `%p` holding the callee's value `v`, the
+caller returns `v`, changing only its own frame, or ends at a limit of the evaluator), is proved in
+[`eval`](../eval) (`eval.tail_at-sound`, `lemmas/Tails.antt`), which runs code and depends on this crate. That a marked code runs as the unmarked one is stated against eval's pass relation `Passes`
 (#3908, PR #3928), as `mark_tails-passes`, open until it lands (equality while `tail_call` runs as
 `call`); [`laws`](laws) checks it on the run corpus and on generated
 programs, on both evaluators, with `erase`'s equality, which is proved.
