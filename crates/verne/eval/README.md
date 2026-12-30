@@ -466,6 +466,21 @@ process) and B3's (the wrapped binding is `Unversioned`). Reval's law is `lower`
 | `ranked-rename`, `ranked-alike` | **The law:** `rename ρ (run_of fuel ci p (ranked k)) ≡ run_of fuel ci (rn σ p) (ranked k)`, so the two are `Alike`. |
 | `refusing_from`, `ranked_refusing-alike` | With the refusing binding inside (the tests' `Ranking`), B3's premise holds. |
 
+## Exported lemmas (`lemmas/Identity.antt`, #3909, layer E6a of #3687)
+
+`===` can't tell two values from the two with their heap handles renamed by an injective map:
+`Rattle.eval.specs.Lemmas.Identity`. The map is any function on handles; its action on a value is
+`specs/HandleMap.antt`'s `cn_value` (a mutable instance's cell and a pointer's, inside tuples and instances too), a
+monoid action (`cn_value-id`, `cn_value-then`).
+
+| Name | Says |
+|---|---|
+| `Injective`, `mono-injective` | A map that sends no two handles to one; a strictly increasing map (facts' `StrictMono`) is one. |
+| `identical-cn`, `identical_all-cn` | **The law:** `identical (cn_value ρ a) (cn_value ρ b) ≡ identical a b`, for an injective `ρ` and any two values; the same for two lists of fields. |
+| `same-cn`, `same-cn-back` | So `===` holds of the two renamed exactly when it holds of the two. |
+| `egal-identical`, `egal-cn` | A call of the builtin `===` on two values answers by `identical`, refusing none, so it answers alike on the two renamed. |
+| `injective-of` | The converse: a map that keeps every answer of `===` is injective. |
+
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
 World age's run invariant: `Rattle.eval.specs.Lemmas.Aged` and `.AgedRun`. `aged` of a store: every range
