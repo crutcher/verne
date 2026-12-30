@@ -2,8 +2,9 @@
 
 > **Second version. The maintainer said yes on 2026-12-30,** with three changes that are in the text now: the evaluators
 > that run syntax trees are under the same law, a failed allocation is no limit, and the check on replies stays whatever
-> is known of a binding (decision 3). Written against `main` at `e287c9f27`, with the trees and memory as of
-> `4d69d33fc`. It replaces [the first][v1]. How limits are set is in RFC 12 (#3534). Tracking issue: #1454.
+> is known of a binding (decision 3). A later answer of that day settles decision 5: #664 is fuel through calls, not the
+> host's budget. Written against `main` at `e287c9f27`, with the trees and memory as of `4d69d33fc`. It replaces
+> [the first][v1]. How limits are set is in RFC 12 (#3534). Tracking issue: #1454.
 
 *Julia means 1.14.0-rc2. **Proved**: accepted by AnTT without holes. **Ran**: seen on some programs. **Read**: from
 the source. AnTT is the proof checker; IR is the intermediate code that Verne lowers a program to.*
@@ -131,14 +132,17 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
      read one. If a trusted regime is wrong, the check makes a visible refusal of it, and no wrong run.
    - **Only a proved regime may remove the check,** as a bounds check goes once it is proved to hold. A trusted one
      never does.
-4. **A new limit comes with its law.** Whoever adds one shows points 1 to 3 for it. The next candidate is the memory of
-   waiting calls (#2214). What a program allocates is no candidate, because a failed allocation is a reply that the
-   program may catch. A limit that can't have the law, such as wall-clock time, belongs to the host and not to the
-   meaning of a program.
-5. **One budget for a whole run is the host's, counted in machine turns** (#664). The proposed `verne --budget N FILE`
-   counts through calls, statements and included files. Fuel can't serve for this, because a call's steps aren't taken
-   from its caller. The budget leaves fuel and the step of the machine as they are. The trial exits with status 3 at
-   the cut, so that a script can tell it from an error of Julia's.
+4. **A new limit comes with its law.** Whoever adds one shows points 1 to 3 for it. The next is the memory of
+   waiting calls, beside their depth (#2214, RFC 12). What a program allocates is no candidate, because a failed
+   allocation is a reply that the program may catch. A limit that can't have the law, such as wall-clock time, belongs
+   to the host and not to the meaning of a program.
+5. **Fuel goes through calls, in every evaluator's specification** (#664). A caller is to go on with the fuel that the
+   call left, and not with what it had before the call. Then fuel bounds a statement together with all its calls. It
+   isn't built, and the law for fuel has to be proved again for it.
+   - **A host may also count the machine's turns.** That is a tool of the host and doesn't settle #664, since only the
+     machine takes turns. The proposed `verne --budget N FILE` counts through calls, statements and included files. It
+     leaves fuel and the step of the machine as they are. The trial exits with status 3 at the cut, so that a script can
+     tell it from an error of Julia's.
 6. **Only the host may interrupt a run, and only between turns.** A program can neither read nor set
    a limit, as [`semantics`][sem] already has it. Serving a pending request takes one turn.
 
@@ -148,7 +152,8 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
 |---|---|---|
 | **1. The law for whole runs** | #3551: proofs only | now; #3379 is done |
 | **2. The check on replies** (decision 3) | one case where a reply is taken, in the specification and in the code, so that a reply can't pass for a limit; then #3647's regime, under which the case is dead | after step 1 |
-| **3. The budget** | the branch, moved to today's session, in which a write can fail. It counts turns across calls and included files | on its own |
+| **3. Fuel through calls** | every evaluator's specification hands on the fuel that a call left, with the law of step 1 for it | #664 |
+| **The host's budget** | the branch, moved to today's session, in which a write can fail. It counts turns across calls and included files | on its own; it can also be folded into step 3 |
 | **4. `docs/SPEC.md`** | [line 287][spec] still counts the depth limit among Julia's errors | with step 1 |
 | **5. From source to output** | a law for lowering's type depth, then all of them in one statement | after 1; how much work it is, isn't known |
 | **6. The trees under every binding** | both tree evaluators take any binding, also a live one, and keep all its laws, with none left out for them | #3852 |
