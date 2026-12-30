@@ -343,20 +343,33 @@ the module writers, declarations, definitions, types and an assignment's store, 
 | `put_initial-rn`, `module_put_initial-rn`, `parent_names-rn`, `new_module-rn`, `new_root-rn` | Bindings and modules made mid-run, live from version 0: their own renaming given `σ 0 ≡ 0`, the only lemmas that take it. |
 | `cur_unbare-rn`, `cur_unbare-newest`, `add_using-rn`, `cur_set_publics-rn`, `cur_set_publics-newest`, `declare_public-rn` | `using` and `export`: users and names carry no version; the version advances as the writers' does. |
 
+## Exported lemmas (`lemmas/Unversioned.antt`, #3540, layer A4b2)
+
+No builtin on values gives a version: `Rattle.eval.specs.Lemmas.Unversioned`, that Core's and Base's builtins
+(`Builtins.call_full`) never give `too_new`'s `UndefVarError`, which only `Modules.too_new` makes. A lemma per
+helper that makes an outcome, by `grind`; the long `cond` chains (`call`'s dispatch, `call_plain`) are spelled
+out with `cond-unv1`, past `grind`'s depth.
+
+| Name | Says |
+|---|---|
+| `unv`, `cond-unv1` | Whether an outcome carries no version: all but the "may be too new" `UndefVarError` (`too_new_scope`); a `cond` of two such outcomes is one. |
+| `call_full-unv` | **The builtins on values:** `unv (b.call_full n vs) ≡ true`, for every name and arguments. |
+| `call_plain-unv`, `call-unv`, `sub_index-unv` (and `sub_one-unv` … `sub_three-unv`, `relabel-unv`) | Its parts: a call past the refusals (`fill-unv`), `call`'s dispatch, a `SubString`'s index operations. |
+| `apply-unv`, `fold-unv`, `unary-unv`, `binary-unv`, `less-unv`, `text_call-unv`, `unesc_go-unv`, `substring_call-unv`, `strip_call-unv`, `index_of-unv`, `not_index_in-unv`, `parse_call-unv`, `intrinsic_named-unv`, and the other `-unv` lemmas of `call`'s branches | Each branch's outcome carries no version; the recursive helpers by induction (`fold`, `less`/`less_all`, `unesc_go`, `not_index_in`). |
+
 ## Exported lemmas (`lemmas/EquivariantCalls.antt`, #3540, layer A4b)
 
 The machine's step commutes with renaming its state's versions: `Rattle.eval.specs.Lemmas.EquivariantCalls`,
-the calls and builtins, and with them every statement (`s_step-eqvok`). One hypothesis is open: `NoVersions`,
-that Core's and Base's builtins on values (`Builtins.call_full`) never give `too_new`'s `UndefVarError`.
+the calls and builtins, and with them every statement (`s_step-eqvok`). That Core's and Base's builtins on
+values (`Builtins.call_full`) never give `too_new`'s `UndefVarError` is `Unversioned.antt`'s (layer A4b2).
 
 | Name | Says |
 |---|---|
 | `rn_asked`, `rn_called`, `rn_scontrol`, `ok-any`, `ready-step`, `plain-step`, `eqvok-ready`, `eqvok-plain` | What a call gives, renamed: only a world ask and a callee's first frame carry a version. `ok-any` weakens `Aged`'s `called_ok` and `sctl_ok` to the `any` that `EqvOk` asks. |
 | `on_called-eqvok`, `rethrow-eqvok`, `foreign_global-eqvok`, `new_m-eqvok`, `replied-eqvok`, `s_foreign-eqvok`; `user_bare-rn`, `bare_into-rn`, `own_missing-rn`, `own_entry-rn`, `own_entry-fix`, `buffers_of-rn`, `call_request-rn` | A call's result delivered, a callee entered or a question asked; `rethrow`; a foreign global; a new struct; a foreign call, which eval answers itself or asks the binding. |
 | `held_pair-rn`, `own_pairs-rn`, `implicit_pair-rn`, `export_pairs-rn`, `used_pairs-rn`, `any_made-rn`, `main_pairs-rn` | Main's pairs, by which a print sees a value's names, read no version. |
-| `unv`, `unv-fix`, `fix-unv`, `unv_opt`, `unv_exc`, `cond-unv`, `cond-unv1`, `eqvok-throw-fix` | An outcome is its own renaming unless it is `too_new`'s `UndefVarError` (`unv`), which only `Modules.too_new` makes; one that a shift of versions leaves alone is one. |
-| `NoVersions` (field `full`) | **The open hypothesis:** `Builtins.call_full`'s outcome carries no version. Every lemma that runs a builtin on values takes it. |
-| `nt_call_full-unv`, `named_call-unv`, `named_held-unv`, `named_op-unv`, `passes-unv`, `named_eq-unv`, `compared-unv`, `call_process-unv` and its parts (`getfield_p-unv`, `replacefield_p-unv`, `call_defs-unv`, `isa_of-unv`, `fieldtype_of-unv`, `ask-unv`, `found-unv`, `convert_of-unv`, `on1-unv`, `on2-unv`, …), `kw_call-unv`, `const_fields-unv`, `where_op-unv`, `val_call-unv`; `bare_ctor-fix`, `no_method_ctor-fix`, `partial_new-fix`, `apply_type_d-fix`, `convert_one-fix`, `open_refusal-fix`, `ctor_refusal-fix`, `inst_error-fix`, `not_callable-fix`, `unmatched-fix`, `met-fix`, `splat_v-fix`, `splats-fix` | Every other builtin's and construction's outcome carries no version, from `NoVersions` alone. |
+| `unv-fix`, `fix-unv`, `unv_opt`, `unv_exc`, `cond-unv`, `eqvok-throw-fix` | An outcome is its own renaming unless it is `too_new`'s `UndefVarError` (`unv`, `Unversioned.antt`), which only `Modules.too_new` makes; one that a shift of versions leaves alone is one. |
+| `nt_call_full-unv`, `named_call-unv`, `named_held-unv`, `named_op-unv`, `passes-unv`, `named_eq-unv`, `compared-unv`, `call_process-unv` and its parts (`getfield_p-unv`, `replacefield_p-unv`, `call_defs-unv`, `isa_of-unv`, `fieldtype_of-unv`, `ask-unv`, `found-unv`, `convert_of-unv`, `on1-unv`, `on2-unv`, …), `kw_call-unv`, `const_fields-unv`, `where_op-unv`, `val_call-unv`; `bare_ctor-fix`, `no_method_ctor-fix`, `partial_new-fix`, `apply_type_d-fix`, `convert_one-fix`, `open_refusal-fix`, `ctor_refusal-fix`, `inst_error-fix`, `not_callable-fix`, `unmatched-fix`, `met-fix`, `splat_v-fix`, `splats-fix` | Every other builtin's and construction's outcome carries no version, from `call_full-unv`. |
 | `binding_blocks-rn`, `module_blocks-rn`, `kind_blocks-fx`, `binding_blocks-fx`, `module_blocks-fx`, `set_out-rn`, `setglobal_m-rn`, `about-rn`, `binding_type_at-rn`, `get_binding_type_m-rn`, `const_out-rn`, `declare_const_m-rn`, `sure-fix` … `isconst_m-fix`, `module_call-rn`, `typed_target-rn`, `module_store-rn`, `const_target-rn` | A call on a module past the partition reads: what it reads is renamed with the store, and its outcome is its own renaming. |
 | `cond-par`, `rn_dh`, `getfield-rn` (and `getfield2-rn` … `getfield4-rn`), `throw-rn`, `isdefined_p-rn`, `load-rn`, `store-rn`, `setfield-rn`, `swapfield-rn`, `replacefield-rn` (and its parts), `call_process-rn` | The process operations on the definitions and heap: the seals' and the table's versions are never read, so renaming the definitions commutes with them. |
 | `wt`, `par-rn`, `par-table`, `par-rn1`, `wt-eta`, the `-par` lemmas (`call_defs-par`, `apply_type_d-par`, `where_op-par`, `const_fields-par`, `val_call-par`, `apply_param-par`, …), `call_defs-rn`, `apply_type_d-rn`, `where_op-rn`, `const_fields-rn`, `val_call-rn` | The definitions' actions are table-parametric (`f (wt t d)` replaces the table and nothing else), so they commute with `rn_defs` (`par-rn1`), and keep the table (`par-table`). |
@@ -368,13 +381,13 @@ that Core's and Base's builtins on values (`Builtins.call_full`) never give `too
 | `base_value-rn`, `any_base-rn`, `made_value-rn`, `made_any-rn`, `has_base-rn`, `any_base_of-rn`, `bases_in-rn`, `own_fn-rn`, `eq_inside-rn`, `base_entry-rn`, `owned_entry-rn`, `probe-newest`, `probe-then-rn`, `probe-then-comm` | The program's methods of Base's functions: what the guards read of the seals and definitions is read alike; `probe` keeps the newest. |
 | `made_found-rn`, `s_fn-rn`, `hidden-rn`, `deferred_found-rn`, `deferred-rn`, `settled-rn`, `builtin_run-rn`, `guarded-rn`, `s_found-rn`, `s_base-rn`, `kw_values-rn`, `s_kw_found-rn`, `s_kw-rn`, `s_builtin-rn`, `s_builtin-eqvok`, `s_fn-eqvok`, `s_kw-eqvok` | The call steps with the program's methods. |
 | `eqvok-ext`, `reads-cons`, `reads-cons-eqvok`, `callee_read`, `callee-eqvok`, `call_arms-eqvok`, `builtin_call-eqvok`, `builtin_called-eqvok`, `s_named-eqvok`, `s_value_call-eqvok`, `s_user_call-eqvok`, `s_splat_then-eqvok`, `s_splat-eqvok`, `s_call_with-eqvok`, `s_rhs_with-eqvok` | The call statement: by name (a builtin, not the world ask, since `world_named` is false), by value, splatted, keyword. |
-| `s_step_julia-eqvok`, `s_step-eqvok` | **The machine's step** commutes, every statement: `EqvOk σ (rn_scontrol σ) (s_step bs ci j st) (s_step bs ci j st)`, given `StrictMono σ` and `NoVersions`. |
+| `s_step_julia-eqvok`, `s_step-eqvok` | **The machine's step** commutes, every statement: `EqvOk σ (rn_scontrol σ) (s_step bs ci j st) (s_step bs ci j st)`, given `StrictMono σ`. |
 
 ## Exported lemmas (`lemmas/EquivariantRun.antt`, #3540, layer A4c)
 
 The machine's run commutes with renaming its versions: `Rattle.eval.specs.Lemmas.EquivariantRun`, through a
-binding that can't tell the renaming apart, up to a relation on its states. Hypotheses: `NoVersions` (A4b's),
-`Aged`'s invariant and the tail shift at the start, and room at the original run's last machine.
+binding that can't tell the renaming apart, up to a relation on its states. Hypotheses: `Aged`'s invariant and
+the tail shift at the start, and room at the original run's last machine.
 
 | Name | Says |
 |---|---|
@@ -386,7 +399,7 @@ binding that can't tell the renaming apart, up to a relation on its states. Hypo
 | `tell_all-blind`, `failure-fix`, `told-rn` | A step's events told: the same events, so the same replies, and related states. |
 | `wrote-rn`, `taken-rn`, `decode_at-rn`, `decode-rn`, `took-rn`, `grant-eqv`, `replied-eqv`, `world_outcome-rn`, `answered-rn` | A request answered from related states: a call's reply taken, a new cell granted, a version's number. |
 | `serve-rn`, `step-rn`, `move-rn`, `turn-rn`, `s_go-rn`, `waiting-rn`, `pend-rn`, `weight-rn` | A request served, a move, a turn, and the turns, by induction carrying `sok`, the tail shift and `R`. |
-| `s_run_with-rn` | **The run law:** `RnRun σ R (s_run_with fa lim ci bs st s) (s_run_with fa lim ci bs (rn_state σ st) s')`, given `StrictMono σ`, `NoVersions`, `Blind σ fa R`, `R s s'`, `sok st`, `TailShift` at `st`'s newest and `RoomPost` at the run's last machine. |
+| `s_run_with-rn` | **The run law:** `RnRun σ R (s_run_with fa lim ci bs st s) (s_run_with fa lim ci bs (rn_state σ st) s')`, given `StrictMono σ`, `Blind σ fa R`, `R s s'`, `sok st`, `TailShift` at `st`'s newest and `RoomPost` at the run's last machine. |
 | `out_of_calls-rn`, `eval_ir_in_under-rn` | The recursion's root (`eval_ir_in_under`) alike, through `Agree`'s `s_eval_ir_in_under-agrees`, room asked of its last process. |
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
