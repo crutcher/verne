@@ -16,7 +16,7 @@ use crate::closest::closest;
 use lexer::scan::same;
 use crate::define;
 use crate::store;
-use crate::foreign::{call_request, copy_buffers, entry_name, global_request, taken, Alloc, Foreign, Refusing, Reply, Request};
+use crate::foreign::{call_request, copy_buffers, entry_name, global_request, taken, world_outcome, Alloc, Foreign, Refusing, Reply, Request};
 use crate::process::{assign_error, assignable, constable, find, held, kind_of, printed, start, BindingKind, Cell, Defs, Event, Global, Process, Seal};
 use crate::binding::{Binding, Env, Wrote};
 use dispatch::{dispatch_cached, new_cache, static_slots, Dispatched};
@@ -655,6 +655,62 @@ fn builtin_call(ci: &Code, f: &Operand, args: &[Operand], m: &mut Machine) -> Va
         return decl_op_m(&n, &vs, m);
     }
     invoke(&n, &vs, m)
+}
+
+/// Whether builtin `n` called on `vs` is `Base.get_world_counter()`, the binding's world ask
+/// (`spec.world_ask`, #3540 B1).
+fn world_ask(n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ spec.world_ask n.now vs.now }
+{
+    vs.len() == 0 && crate::ops::is_get_world_counter(builtins::op_of(n))
+}
+
+/// The world ask of the newest version (`spec.world_m`): the machine is left as it was.
+fn world_m(m: &Machine) -> SValued
+    ensures { result ≡ (spec.world_m m.now).0 }
+{
+    SValued::Done(Called::Asked(Box::new(Asked::World(store::newest(&m.process)))))
+}
+
+/// Whether a call of `f` on `args` by Base's name is `Base.get_world_counter()` (`spec.world_named`):
+/// `builtin_call`'s own calls come first, as there.
+fn world_named(f: &Operand, args: &[Operand]) -> bool
+    ensures { result ≡ spec.world_named f.now args.now }
+{
+    !(is_apply_type(f) || is_where_op(f) || is_declare_op(f)) && world_name(f, args)
+}
+
+/// `world_named` past `builtin_call`'s own calls (`spec.world_name`).
+fn world_name(f: &Operand, args: &[Operand]) -> bool
+    ensures { result ≡ spec.world_name f.now args.now }
+{
+    match f {
+        Operand::Global(_, n) => args.len() == 0 && crate::ops::is_get_world_counter(builtins::op_of(n)),
+        _ => false,
+    }
+}
+
+/// `builtin_call` in a run with no method bodies (`spec.builtin_called`): `get_world_counter()` the world ask.
+fn builtin_called(ci: &Code, f: &Operand, args: &[Operand], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.builtin_called ci.now f.now args.now m.old).0 }
+    ensures { m.new ≡ (spec.builtin_called ci.now f.now args.now m.old).1 }
+{
+    if world_named(f, args) {
+        return world_m(m);
+    }
+    ready(builtin_call(ci, f, args, m))
+}
+
+/// A builtin's call on values in a run with no method bodies (`spec.invoked`): `get_world_counter()` the
+/// world ask, any other `invoke`d.
+fn invoked(n: &[u8], vs: &[Value], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.invoked n.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.invoked n.now vs.now m.old).1 }
+{
+    if world_ask(n, vs) {
+        return world_m(m);
+    }
+    ready(invoke(n, vs, m))
 }
 
 /// A builtin by its name on values, with what it prints (`spec.invoke`).
@@ -2688,18 +2744,20 @@ pub fn run_traced_to<O: Binding, F: Foreign>(ci: &Code, kc: usize, fuel: u64, st
 
 // ---- The machine (docs/design/machine.md, `spec`'s "The machine"): the callers as data, one loop, one budget.
 
-/// What a call gives its statement (`spec.Called`): a value now, or a method's body to enter, with its
-/// code (`b + 1` for body `b`) and the callee's first frame.
+/// What a call gives its statement (`spec.Called`): a value now, a method's body to enter, with its code
+/// (`b + 1` for body `b`) and the callee's first frame, or a question for the binding (#3540 B1).
 #[derive(Drop)]
 pub enum Called {
     Ready(Value),
     Enter(usize, Frame),
+    Asked(Box<Asked>),
 }
 
 impl Model for Called {
     ghost Value = { spec.Called };
     ghost Ready = { spec.ready };
     ghost Enter = { spec.enter };
+    ghost Asked = { spec.asked };
 }
 
 /// A call's step (`mo.Step` of a `Called`).
@@ -2728,18 +2786,20 @@ impl Model for Dest {
     ghost ToPlace = { spec.to_place };
 }
 
-/// What a step asks the foreign binding (`spec.Asked`, #2881): a foreign call's request, or a new cell,
-/// whose handle the binding picks (ADR 0010, case 0004).
+/// What a step asks the foreign binding (`spec.Asked`, #2881): a foreign call's request, a new cell, whose
+/// handle the binding picks (ADR 0010, case 0004), or a version's number (#3540 B1).
 #[derive(Drop)]
 pub enum Asked {
     Call(Request),
     New(Cell),
+    World(u64),
 }
 
 impl Model for Asked {
     ghost Value = { spec.Asked };
     ghost Call = { spec.ask_call };
     ghost New = { spec.ask_new };
+    ghost World = { spec.ask_world };
 }
 
 /// Where control goes after a statement (`spec.SControl`): on, into a method's body, or to the binding
@@ -3279,6 +3339,10 @@ fn guarded(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<Code>>) 
     if made_reach(store::seals_of(&m.process), store::defs_of(&m.process), store::base_globals_of(&m.process), n, vs) {
         return SValued::Fail(Exception::Refused(1574));
     }
+    // `Base.get_world_counter()`: the binding's world ask (#3540 B1).
+    if world_ask(n, vs) {
+        return world_m(m);
+    }
     match invoke(n, vs, m) {
         Valued::Done(v) => SValued::Done(Called::Ready(v)),
         Valued::Fail(e) => match hidden(n, e, m) {
@@ -3442,7 +3506,7 @@ fn s_user_call(ci: &Code, g: &Operand, args: &[Operand], m: &mut Machine, bodies
             // The program's methods of Base's function (#2064).
             return s_builtin(&n, &vs, m, bodies);
         }
-        return ready(invoke(&n, &vs, m));
+        return invoked(&n, &vs, m);
     }
     let vs = match reads(ci, args, m) {
         Values::Done(vs) => vs,
@@ -3551,7 +3615,7 @@ fn s_value_call(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec
             // The program's methods of Base's function (#2064), as `s_user_call`.
             return s_builtin(&n, &vs, m, bodies);
         }
-        return ready(invoke(&n, &vs, m));
+        return invoked(&n, &vs, m);
     }
     if bodies.is_none() {
         return SValued::Fail(base::values::not_callable(fv, vs));
@@ -3650,7 +3714,7 @@ fn s_call(ci: &Code, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Code>>
         if bodies.is_some() {
             return s_named(ci, &f[0], args, m, bodies);
         }
-        return ready(builtin_call(ci, &f[0], args, m));
+        return builtin_called(ci, &f[0], args, m);
     }
     s_user_call(ci, &f[0], args, m, bodies)
 }
@@ -3706,11 +3770,13 @@ fn s_step_julia(ci: &Code, i: usize, st: &Stmt, m: &mut Machine, bodies: &Option
                 SStepped::Done(SControl::Plain(Control::Next))
             }
             SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToSsa(i))),
+            SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToSsa(i))),
             SValued::Fail(e) => SStepped::Fail(e),
         },
         Stmt::Assign(t, r) => match s_rhs(ci, r, m, bodies) {
             SValued::Done(Called::Ready(v)) => plain(store(t, v, m)),
             SValued::Done(Called::Enter(k, fr)) => SStepped::Done(SControl::Call(k, fr, Dest::ToPlace(t.clone()))),
+            SValued::Done(Called::Asked(q)) => SStepped::Done(SControl::Ask(q, Dest::ToPlace(t.clone()))),
             SValued::Fail(e) => SStepped::Fail(e),
         },
         Stmt::Atom(x) => match read(ci, x, m) {
@@ -3998,8 +4064,9 @@ fn grant(c: Cell, dest: Dest, r: Reply, m: &mut Machine) -> Stepped
 
 /// What a step asked, answered by the binding `env` (`spec.answered`): a call's reply taken (`foreign::taken`:
 /// what it wrote into the request's buffers written back into the heap) and its value delivered to `dest`, a
-/// refusal halting, naming the entry; a new cell's reply taken by `grant`. The binding's state is its own:
-/// only `env.call` and `env.alloc` change it.
+/// refusal halting, naming the entry; a new cell's reply taken by `grant`; a version's number delivered as a
+/// `UInt64`, any other reply refused (`foreign::world_outcome`, R4833). The binding's state is its own: only
+/// `env.call`, `env.alloc` and `env.world` change it.
 fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) -> Stepped
     ensures { result ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).0 }
     ensures { m.new ≡ (spec.answered (spec.calls F-Foreign.answer) asked dest (m.old, F-Foreign.state env.old)).1.0 }
@@ -4024,6 +4091,10 @@ fn answered<F: Foreign>(asked: Asked, dest: Dest, m: &mut Machine, env: &mut F) 
                 Outcome::Thrown(e) => Stepped::Fail(e),
             }
         }
+        Asked::World(v) => match world_outcome(env.world(v)) {
+            Outcome::Ok(x) => deliver(dest, x, m),
+            Outcome::Thrown(e) => Stepped::Fail(e),
+        },
     }
 }
 
