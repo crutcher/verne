@@ -338,9 +338,9 @@ adopted provisionally on 2026-12-25):
 2. **A crate takes two claims In Progress at once**; a third item in that crate waits. A file or
    directory outside `crates/` takes one.
 3. **A claim on a shared table holds its crate alone.** Label the issue `claim:exclusive` when its
-   work changes a table that every layer in the crate reads or adds to by hand: the builtins' op
-   numbers (`eval/src/builtins.rt`, `specs/Builtins.antt`, until #1766 makes them one definition),
-   or a driver's wire format. While it is In Progress nothing else starts in its crates, and it
+   work changes a table that every layer in the crate reads or adds to by hand, such as a driver's
+   wire format. (The builtins' op numbers were such a table until #1766 generated them from
+   one, `eval/builtins.tsv`.) While it is In Progress nothing else starts in its crates, and it
    doesn't start while anything else is In Progress there.
 
 `next` skips the Ready items the rule holds back, and `audit` lists them, with any claims In
