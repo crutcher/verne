@@ -568,31 +568,84 @@ fn floats(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
     }
 }
 
-/// `==` of tuples, element by element, or else of numbers (`b.equal`).
-pub fn equal(a: &Value, c: &Value) -> bool
+/// The first decisive comparison, including either reason equality can be unknown (#3603).
+#[derive(Clone, Copy)]
+pub enum Equality {
+    Agrees,
+    Differs,
+    WidePair,
+    OpenPair,
+}
+
+impl core::marker::Model for Equality {
+    ghost Value = { b.Equality };
+    ghost Agrees = { b.agrees };
+    ghost Differs = { b.differs };
+    ghost WidePair = { b.wide_pair };
+    ghost OpenPair = { b.open_pair };
+}
+
+fn verdict(t: bool) -> Equality
+    ensures { result ≡ b.verdict t }
+{
+    if t { Equality::Agrees } else { Equality::Differs }
+}
+
+fn matched(e: Equality) -> bool
+    ensures { result ≡ b.matched e }
+{
+    match e { Equality::Agrees => true, _ => false }
+}
+
+fn mismatch(e: Equality) -> bool
+    ensures { result ≡ b.mismatch e }
+{
+    match e { Equality::Differs => true, _ => false }
+}
+
+fn eq_answer(e: Equality) -> Outcome
+    ensures { result ≡ b.eq_answer e }
+{
+    match e {
+        Equality::Agrees => Outcome::Ok(Value::Bool(true)),
+        Equality::Differs => Outcome::Ok(Value::Bool(false)),
+        Equality::WidePair => Outcome::Thrown(Exception::Refused(1472)),
+        Equality::OpenPair => Outcome::Thrown(Exception::Refused(1471)),
+    }
+}
+
+/// Compare tuple elements by the same rules as separate operands.
+pub fn equal(a: &Value, c: &Value) -> Equality
     ensures { result ≡ b.equal a.now c.now }
 {
     if let (Value::Tuple(xs), Value::Tuple(ys)) = (a, c) {
         if xs.len() != ys.len() {
-            return false;
+            return Equality::Differs;
         }
         let mut i = 0;
         while i < xs.len() {
-            if !equal(&xs[i], &ys[i]) {
-                return false;
+            let e = equal(&xs[i], &ys[i]);
+            if !matched(e) {
+                return e;
             }
             i += 1;
         }
-        return true;
+        return Equality::Agrees;
     }
     if let (Value::Range(x0, x1), Value::Range(y0, y1)) = (a, c) {
-        return (int64::less(*x1, *x0) & int64::less(*y1, *y0)) | ((*x0 == *y0) & (*x1 == *y1));
+        return verdict((int64::less(*x1, *x0) & int64::less(*y1, *y0)) | ((*x0 == *y0) & (*x1 == *y1)));
+    }
+    if wide_float(a, c) {
+        return Equality::WidePair;
+    }
+    if (open_type(a) | open_type(c)) & !identical(a, c) {
+        return Equality::OpenPair;
     }
     // A `SubString` by its text (#2199).
     if is_sub(a) | is_sub(c) {
-        return number_equal(&flat(a), &flat(c));
+        return verdict(number_equal(&flat(a), &flat(c)));
     }
-    number_equal(a, c)
+    verdict(number_equal(a, c))
 }
 
 /// Whether a value is an integer of another width than `Int64`'s (`b.is_fixed`, #1645).
@@ -863,10 +916,10 @@ fn bigf_arith(o: u64, x: &BigFloat, y: &BigFloat) -> Outcome
     }
 }
 
-/// Two values, one a `BigFloat` (`b.bigfs`): the other exactly, but a `BigInt` divided by one is
+/// Two values, one a `BigFloat` (`b.promoted_mp`): the other exactly, but a `BigInt` divided by one is
 /// rounded to 256 bits first.
-fn bigfs(o: u64, a: &Value, c: &Value) -> Outcome
-    ensures { result ≡ b.bigfs o a.now c.now }
+fn promoted_mp(o: u64, a: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.promoted_mp o a.now c.now }
 {
     let y = match exact_mp(c) {
         Some(y) => y,
@@ -881,6 +934,34 @@ fn bigfs(o: u64, a: &Value, c: &Value) -> Outcome
         Some(x) => bigf_arith(o, &x, &y),
         None => Outcome::Thrown(Exception::Refused(1456)),
     }
+}
+
+/// Base's Bool methods for AbstractFloat (#3602). Adding false leaves even -0.0
+/// alone. Multiplying by false copies the sign onto zero, even for Inf and NaN.
+fn bool_mp(o: u64, t: bool, x: &BigFloat) -> Outcome
+    ensures { result ≡ b.bool_mp o t x.now }
+{
+    if ops::is_times(o) & !t {
+        return Outcome::Ok(Value::BigFloat(Box::new(BigFloat::zero(256, x.is_negative()))));
+    }
+    Outcome::Ok(Value::BigFloat(Box::new(x.clone())))
+}
+
+/// Handle Bool's identities and strong zero before promoting either operand.
+fn bigfs(o: u64, a: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.bigfs o a.now c.now }
+{
+    if let (Value::Bool(t), Value::BigFloat(x)) = (a, c) {
+        if ops::is_times(o) | (ops::is_plus(o) & !*t) {
+            return bool_mp(o, *t, x);
+        }
+    }
+    if let (Value::BigFloat(x), Value::Bool(t)) = (a, c) {
+        if ops::is_times(o) | (ops::is_plus(o) & !*t) {
+            return bool_mp(o, *t, x);
+        }
+    }
+    promoted_mp(o, a, c)
 }
 
 /// One `BigFloat` (`b.bigf_unary`): `+x` itself, `-x` negated, anything else refused.
@@ -2652,8 +2733,12 @@ pub fn less(a: &Value, c: &Value) -> Outcome
             if i >= ys.len() {
                 return Outcome::Ok(Value::Bool(false));
             }
-            if !equal(&xs[i], &ys[i]) {
-                return less(&xs[i], &ys[i]);
+            let e = equal(&xs[i], &ys[i]);
+            if !matched(e) {
+                if mismatch(e) {
+                    return less(&xs[i], &ys[i]);
+                }
+                return eq_answer(e);
             }
             i += 1;
         }
@@ -2674,7 +2759,7 @@ fn or_equal(a: &Value, c: &Value, r: Outcome) -> Outcome
     ensures { result ≡ b.or_equal a.now c.now r }
 {
     match r {
-        Outcome::Ok(Value::Bool(t)) => Outcome::Ok(Value::Bool(t | equal(a, c))),
+        Outcome::Ok(Value::Bool(t)) => if t { Outcome::Ok(Value::Bool(true)) } else { eq_answer(equal(a, c)) },
         other => other,
     }
 }
@@ -2737,12 +2822,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
 {
     if ops::is_pow(o) {
         power(name, a, c)
-    } else if ops::is_eq(o) & wide_float(a, c) {
-        Outcome::Thrown(Exception::Unsupported)
-    } else if ops::is_eq(o) & (open_type(a) | open_type(c)) & !identical(a, c) {
-        Outcome::Thrown(Exception::Refused(1471))
     } else if ops::is_eq(o) {
-        Outcome::Ok(Value::Bool(equal(a, c)))
+        eq_answer(equal(a, c))
     } else if ops::is_egal(o) {
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if ops::is_not_egal(o) {

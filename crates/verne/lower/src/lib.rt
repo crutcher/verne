@@ -28,6 +28,7 @@ use syntax::tree::Head;
 
 ghost { from std.List use reverse, map };
 ghost { from native.List use length };
+ghost { use Rattle.eval.specs.Listed as ls };
 ghost { use Rattle.ast.specs as a };
 ghost { use Rattle.syntax.specs.Validate as vd };
 ghost { use Rattle.lower.specs.Desugar as ds };
@@ -286,6 +287,8 @@ pub enum Core {
     DeclArg(Vec<u8>),
     /// A `module` or `baremodule` block, its body unread (#2353, `ds.module_block`).
     ModuleBlock,
+    /// `Core.@latestworld` (#2877, `ds.latest`): the frame moves to the newest world.
+    Latest,
     /// `break name` or `continue name` (`true`), the name not `_` (#962, `ds.label_jump`): 1.14's syntax error.
     LabelJump(bool, Vec<u8>),
     /// An unnamed jump. An explicit underscore changes the diagnostic outside a loop (#1057).
@@ -341,6 +344,7 @@ impl Model for Core {
     ghost FfiErr = { ds.ffi_err };
     ghost DeclArg = { ds.decl_arg };
     ghost ModuleBlock = { ds.module_block };
+    ghost Latest = { ds.latest };
     ghost LabelJump = { ds.label_jump };
     ghost Jump = { ds.jump };
     ghost HeaderJump = { λ w pair. ds.header_jump w pair.0 pair.1 };
@@ -2273,6 +2277,31 @@ fn method_level(e: &Expr) -> bool
         }
         _ => false,
     }
+}
+
+/// `Core.@x`, the macro's name, `x` given with its `@` (`ds.core_macro`, #2877).
+fn core_macro(x: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.core_macro x.now e.now }
+{
+    if let Expr::App(p) = e {
+        if let (Expr::App(q), Expr::Quoted(y)) = (&p.0, &p.1) {
+            if let (Expr::Head(h, _), Expr::Sym(b, _), Expr::Sym(t, _)) = (&q.0, &q.1, &**y) {
+                return same_head(*h, Head::Token(TokenKind::Dot)) & same(b, b"Core") & same(t, x);
+            }
+        }
+    }
+    false
+}
+
+/// A macro call's name and arguments, last first, that are `Core.@latestworld` alone (`ds.latest_of`,
+/// #2877).
+fn latest_args(rev: &[Expr]) -> bool
+    ensures { result ≡ ds.latest_of (reverse rev.now) }
+{
+    if rev.len() == 1 {
+        return core_macro(b"@latestworld", &rev[0]);
+    }
+    false
 }
 
 /// A macro call's name and arguments, last first, that are `Base.Experimental.@optlevel n` or
@@ -7651,6 +7680,9 @@ fn label_tail(n: u64, is_named: bool, rev: Vec<Expr>) -> Core
 fn macrocall_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.macrocall_of (ds.dsg n) hd (reverse rev) }
 {
+    if latest_args(&rev) {
+        return Core::Latest;
+    }
     if rev.len() != 3 {
         return annot_of(n, hd, rev);
     }
@@ -8449,6 +8481,46 @@ pub fn tree_run(src: &[u8]) -> Option<(base::values::Outcome, Vec<u8>)> {
         }
         None => None,
     }
+}
+
+/// The same under a binding (#3844): `replies` answer the writes, event `k` by reply `k`, and `asks` what is
+/// asked; past their ends everything is written, and asks are answered as the refusing binding does.
+pub fn tree_run_on(src: &[u8], b: eval::listed::Listed) -> Option<(base::values::Outcome, Vec<u8>)>
+    requires { ls.Listed.events b ≡ [] }
+{
+    match ast::from_source(src) {
+        Some(x) => {
+            let mut out: Vec<u8> = Vec::new();
+            let o = eval::eval::run_on(semantics::testing().fuel, &x, b, &mut out);
+            Some((o, out))
+        }
+        None => None,
+    }
+}
+
+/// `reval`'s run of a program's first statement under a binding, from the process `p`, for tests
+/// and drivers that compare it with lowering's: its outcome (none out of fuel) and the events it told. None
+/// if resolution reports an error.
+pub fn reval_run_on(src: &[u8], p: eval::process::Process, b: eval::listed::Listed) -> Option<(Option<base::values::Outcome>, Vec<eval::process::Event>)> {
+    let Some((names, res)) = resolve_first(src) else { return None };
+    let mut locals = Vec::new();
+    for _ in &names {
+        locals.push(None);
+    }
+    let ctx = reval::RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: base::values::Value::Nothing, ssa: Vec::new(), caught: None };
+    let at = eval::store::newest(&p);
+    let mut st = reval::RState { locals, process: p, at, binding: b };
+    let o = match reval::reval(semantics::testing().fuel, &ctx, res, &mut st) {
+        reval::Flow::Val(v) => Some(base::values::Outcome::Ok(v)),
+        reval::Flow::Stop(reval::Stop::Returned(v)) => Some(base::values::Outcome::Ok(v)),
+        reval::Flow::Stop(reval::Stop::Threw(y)) => Some(base::values::Outcome::Thrown(y)),
+        _ => None,
+    };
+    let reval::RState { process, binding, .. } = st;
+    let mut es = binding.events;
+    let mut since = process.trace;
+    es.append(&mut since);
+    Some((o, es))
 }
 
 #[cfg(test)]
