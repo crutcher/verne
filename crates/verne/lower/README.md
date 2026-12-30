@@ -239,6 +239,13 @@ then the keyword values, in the same order, their tuple, and the type called on 
 positional arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes
 keywords. The tree evaluator's M4 claim (`Front`) covers keyword calls (#2046, option B): the tree
 evaluator builds and interns the named tuple's type as `reval` does (`call-kw-corr`).
+A broadcast operator looks like an ordinary callee in the AST (`.+`, `.√`).
+As in JuliaLowering’s `compat.jl`, `broadcast_callee` recognizes a leading dot
+followed by a single operator, excluding `..`. Lowering refuses this call (#2706)
+before looking up any variables or running its arguments. The tree evaluator
+recognizes the same form. An update such as `x .+= 3` produces the same
+refusal at its operator call. Broadcast itself is still open (#2093).
+
 `f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`, #940):
 JuliaLowering expands every literal power to `Base.literal_pow(^, x, Val(p))`, which with a `p` that isn't negative
 gives the call's value, and with a negative one another (`2^-1` is `0.5`). Only the negative ones desugar to a call
