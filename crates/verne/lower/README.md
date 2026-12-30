@@ -549,6 +549,16 @@ accepted only for `e` of `x`'s type (Julia converts), while a top-level `x = e` 
 through `base_name`, as Julia infers a `const` global; `nothing-checks`); a chain is checked only when every
 comparison that runs is a `Bool` or throws.
 
+Source lowering (#2265) starts at `to_expr` or `parse_top`. The private comparison head from
+`source` becomes ordinary calls joined by `&&`. Each link reads its operator in scope before
+its operands. A name in the middle is read again. An expression there runs once, saved with
+`SsaLet`. A dotted comparison breaks the chain into separate scalar runs. A compound operand
+shared with the next broadcast is evaluated before its run. `finish_links` evaluates runs and
+broadcast arguments in order, then calls the undotted operators and combines the results with
+`Base.&`. The broadcast path accepts numbers, strings, symbols, characters and `nothing`. Other
+shapes still need Base. A type variable between bounds stays a bound. Raw `ast::Expr` for
+the M4 tree evaluator keeps its fixed builtin comparisons.
+
 Comparison chains (`a < b <= c`) follow `eval`'s `chain`, `first`, `link` and `finish`. The checker's view of
 a chain's state (`CTy`) is a comparison done with its right operand's type, or an operator waiting for
 its right side, or stopped; `CRes` says what a step of `eval`'s `Chain` claims for it. A chain calls each
@@ -843,8 +853,7 @@ says:
 - by milestone (#368's plan): M5 `latestworld` as a no-op; M6 `declare_global`, typed globals,
   `get_binding_type` and `convert`; M7 `GlobalRef` forms and world age;
 - where Verne's code says less than Julia's, so that a translation to Julia's IR can't repair it (#2241's
-  research): a keyword call's names (#2046); a comparison chain's operator, `Base`'s and not the
-  program's (#2265); broadcasting (#2093); a type's own name inside its definition (#1008);
+  research): a keyword call's names (#2046); broadcasting (#2093); a type's own name inside its definition (#1008);
 - line-number statements (Julia's `quote (line info)`, 506 statements in the measure): Verne emits
   none. No decision yet; it bears on stack traces and error lines, not on values.
 

@@ -4,6 +4,7 @@ What `cli` claims, and how each claim stands (#369; the format is `tools/typescr
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
+| `cli.source` | `prepare` uses lowering’s `to_expr` for the whole file and the prefix before a parse error (#2265). | proved: `prepare` | `lower.source-chain` |
 | `cli.interpret_trace` | `interpret_trace` is `specs.interpret`'s ending, with everything the run did in order (`specs.run_trace`: each write on either stream and each log record) and its line (#957) | proved: `interpret_trace` | `syntax.parse_validated`, `ast.to_expr`, `lower.run_program`, `lower.foreign-run` |
 | `cli.prelude` | every program starts from `base_process` (#2065): lower's (`BaseSource.base_process`, #2748), the small prelude run as Base's; `specs.lowered`, `stop_at` and `trace_in` run from it (`run_reference`: lower's `run_at_w` through the reference platform's binding, #2481), and so `interpret_trace_by` and the session's `ran` do | proved: `base_process` | `lower.prelude`, `lower.roots-from` |
 | `cli.prelude-checked` | the prelude runs clean: Base sealed after it, rc1's `first(itr)` and generic `indexed_iterate(I, i[, state])` its three methods, nothing written | checked: `the_prelude_runs_clean` | `cli.prelude` |
