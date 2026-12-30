@@ -10,7 +10,7 @@ Julia in [Rattle](https://github.com/anthropics/rattle): a new implementation of
 
 ## Project overview
 
-*Last updated 2026-12-25 14:38 UTC. This section is refreshed at most every 8 hours.*
+*Last updated 2026-12-30 19:20 UTC. This section is refreshed at each milestone or barrier boundary, and at most every 8 hours.*
 
 ### What Verne is
 
@@ -18,7 +18,8 @@ Verne implements the core of Julia, following Julia 1.14 exactly, in Rattle. Rat
 like Rust whose functions carry contracts, and its compiler proves them. So each part of Verne
 comes with a written specification, and the build fails unless the code is proved to meet it.
 The aim is a Julia whose behavior is pinned down in writing and checked, piece by piece, against
-Julia itself.
+Julia itself. The reference is one build of Julia, 1.14.0-rc2: every expected output in the tests is
+what that build prints.
 
 ### How a program runs
 
@@ -32,12 +33,35 @@ Julia itself.
    steps.
 4. **Running** (`crates/verne/eval`): the lowered code is interpreted, with Julia's types
    (`crates/verne/types`), its method tables and multiple dispatch (`crates/verne/dispatch`), and its
-   builtins. There are two interpreters, proved to give exactly the same results: one runs a call
-   by calling itself, and the other (`verne --machine`) keeps the waiting callers as data, so deep
+   builtins. It can run in two ways, proved to give exactly the same results: one runs a call by
+   calling itself, and the other (`verne --machine`) keeps the waiting callers as data, so deep
    recursion doesn't depend on the host's stack. Output is written as it happens, not when the
    program ends.
 
-Between lowering and running there is now a place for a compiler: `crates/verne/xir` holds lowered
+**What a program asks of the world.** A running program never reaches outside itself directly.
+Everything it needs from outside is a request to an *environment binding* that the host supplies:
+writing output, making a new object, calling a C function (`ccall`), reading the integer behind a
+pointer, reading Julia's world counter. The command line's binding carries the requests out. Test
+bindings answer from a list fixed beforehand, or make a write fail, to check what the program does
+then, and the proofs hold under every binding that keeps the rules. The design is
+[ADR 0010](adr/0010-foreign-call-environment/README.md), and three of its cases shaped how values
+behave: allocation is the binding's to answer
+([case 0004](adr/0010-foreign-call-environment/0004-allocation.md)); a pointer is an object and a
+byte offset, and only the binding knows its integer
+([case 0007](adr/0010-foreign-call-environment/0007-pointer-model.md)); and Julia's world ages are
+kept up to renaming ([case 0008](adr/0010-foreign-call-environment/0008-world-age-renaming.md)):
+Verne promises where and in what order the world counter advances, not the numbers it shows, and a
+run is proved to mean the same under any renaming that keeps the order.
+
+**The reference evaluators.** Two more evaluators run a program as a tree, one before lowering and
+one after it (lowering's `reval`). They are written to be read, never to be fast
+([ADR 0011](adr/0011-plain-tree-evaluators/README.md)), and the evaluators above are proved against
+them. They run under the same bindings as the rest, and for the statements lowering's proofs cover,
+they are proved to end as the machine does under every binding that keeps the rules.
+[crates/verne/eval/README.md](crates/verne/eval/README.md) and
+[crates/verne/lower/README.md](crates/verne/lower/README.md) list each evaluator and its proofs.
+
+Between lowering and running there is a place for a compiler: `crates/verne/xir` holds lowered
 code in a form that compiler passes will be able to extend, with the step into it and back proved
 to lose nothing. No pass uses it yet.
 
@@ -57,11 +81,13 @@ and timing (`bench`). [crates/README.md](crates/README.md) lists them all, by gr
   when the crate is built, and never run. Fuzzers run the libraries' laws on arbitrary input,
   and mutation testing (changing the code slightly and seeing that a test or proof notices) is
   recorded for the testing libraries.
-- **Conformance programs:** 184 Julia programs whose output must match Julia's, and 62 more whose
-  error messages must. Each program says how it is compared: byte for byte by default, or by a
-  stated relation where Julia itself varies, such as the last digits of some float results. The
-  parser is checked against Julia's trees for 328 source files, with no known differences. Programs
-  that use what Verne lacks must be refused, not answered (32 of them are kept as tests).
+- **Conformance programs:** 609 Julia programs whose output must match Julia's, 6 more of several
+  files each, and 231 whose error messages must. Each program says how it is compared: byte for byte
+  by default, or by a stated relation where Julia itself varies, such as the last digits of some
+  float results. Julia's own test files are taken apart into small programs too, and 2,464 of them
+  agree so far. The parser is checked against Julia's trees for 330 source files, with 2 known
+  differences, each with its cause. Programs that use what Verne lacks must be refused, not answered
+  (276 of them are kept as tests). [tests/conformance/](tests/conformance/README.md) describes them.
 - **Differential testing:** for each of eleven parts (the three number libraries, Unicode, the
   parser, the AST, lowering, types, the interpreter, the command line and the core library),
   thousands of generated cases run through Verne and through Julia, and must agree. The small
@@ -73,25 +99,27 @@ and timing (`bench`). [crates/README.md](crates/README.md) lists them all, by gr
 - **What Verne takes from outside Rattle** is decided too ([ADR 0009](adr/0009-foreign-surface/README.md)):
   a ledger of Julia's foreign surface, Julia's own `Char` layout, and one crate for every Unicode table.
 - **Lowering against Julia's lowerer:** a measurement pairs each statement Verne's lowering
-  writes with what Julia's own lowerer (JuliaLowering) writes for the same program. On generated
-  programs, 34% of statements match exactly so far. It informs the work, and fails nothing.
+  writes with what Julia's own lowerer (JuliaLowering) writes for the same program, and counts the
+  statements that match exactly. It informs the work, and fails nothing.
 
 ### What runs today
 
 Integers of every width (`Int8` to `UInt128`, with hex and binary literals, promotion between
 widths and wrapping as Julia's), floats, booleans and symbols with their arithmetic and
 comparisons; strings and characters as values, with interpolation (`"x is $x"`), `*`, `string`,
-`repr`, `length`, indexing by byte as Julia does, iteration, and arithmetic on characters; tuples
-and ranges; variables with Julia's scope rules; `if`,
-`while` and `for`; functions with typed parameters, default arguments, `Vararg` parameters
-(`f(xs...)`) and multiple dispatch, including `Union{…}`, `Tuple{…}` and `Type{T}` in signatures.
+`repr`, `length`, indexing by byte as Julia does, iteration, and arithmetic on characters; tuples,
+named tuples and ranges; variables with Julia's scope rules; `if`, `while` and `for`; functions with
+typed parameters, default arguments, keyword arguments, `Vararg` parameters (`f(xs...)`) and
+multiple dispatch, including `Union{…}`, `Tuple{…}`, `Type{T}` and `where` in signatures.
 Functions are values: they can be passed as arguments, kept in a variable and called through it.
 Anonymous functions (`x -> x + 1`) and functions defined inside functions run when they use no
 variable from outside themselves.
-`abstract type`, `struct` and `mutable struct`, with typed fields that `convert` what they are
-given, field access (`p.x`, `m.x = v`, `m.x += 1`), `fieldtype`, and `typeof`, `isa` and `<:` on
-values and types. Errors print as Julia prints them, down to a `MethodError`'s list of the closest
-candidates, for Julia's own operators and types as well as the program's.
+`abstract type`, `struct` and `mutable struct`, parametric ones (`struct P{T}`) included, with typed
+fields that `convert` what they are given, field access (`p.x`, `m.x = v`, `m.x += 1`), `const` and
+`@atomic` fields, `fieldtype`, and `typeof`, `isa` and `<:` on values and types. `try`, `catch`,
+`else` and `finally`, with `error` and Julia's own exceptions as values. Modules, with `using`,
+`import` and `export`. Errors print as Julia prints them, down to a `MethodError`'s list of the
+closest candidates, for Julia's own operators and types as well as the program's.
 
 This program prints the same under Verne as under Julia 1.14:
 
@@ -143,27 +171,25 @@ println('a' + 1, " ", Char(955), " ", "ab" * "cd")   # b λ abcd
 
 ### What doesn't run yet
 
-Arrays, parametric types (`struct P{T}`, `where`), exceptions (`try`/`catch`), keyword arguments
-in definitions, closures that use a variable from outside, modules, most of the string library
-(`uppercase`, slicing by a range, `==` on strings), and `^` on floats or with a literal negative
-power. A program that uses them stops with "not supported by verne yet", by design, rather than guessing at
-an answer.
+Arrays (`Vector`, matrices, `push!`), broadcasting (`f.(x)`), comprehensions, closures that use a
+variable from outside, macros and quoted code as values, some forms of keyword arguments and of
+`try`/`finally`, constructors that infer a parametric type from their arguments, `Float32` literals,
+`^` on floats or with a literal negative power, much of the string library (`uppercase`, for one),
+and loading Julia's own Base library. A program that uses them stops with "not supported by verne
+yet", by design, rather than guessing at an answer.
 
 ### What's next
 
-In order:
-
-1. **Parametric types** (`struct P{T}`, methods with `where`). The hard part, deciding `<:` when
-   types have variables, is a transcription of Julia's own algorithm with proofs; it answers a
-   growing share of generated cases and refuses the rest rather than guess. The types
-   library can declare `struct P{T}` and build `P{Int64}`; lowering and running them is in review.
-2. **The rest of functions:** closures that capture variables, objects that can be called
-   (`(q::Q)(x) = …`), and keyword arguments.
-3. **More of strings**, then **`try`/`catch`** with exceptions as values, and stack traces.
-4. **The first compiler pass**, marking tail calls, on the new stage between lowering and running.
-
-Beside the features: most of the project's Python tooling has moved to TypeScript, and the
-differential tests' own drivers are being proved.
+1. **What code is proved to do** ([#3687](https://github.com/crutcher/verne/issues/3687)): facts
+   such as "never throws", proved for lowered code and carried from a function to its callers, as
+   Julia's compiler tracks them, so that later compiler passes can rely on them. Julia's own effect
+   annotations (`@assume_effects`) become claims Verne checks rather than trusts. This change to the
+   foundations goes first, as the rework of the environment binding above did.
+2. **The language, two lines of work at a time,** in the plan's order: modules, `include` and the
+   first steps toward loading Julia's own Base source; the rest of parametric types and of
+   signatures; and what keeps more of Julia's own tests from running, such as `using Dates`, rounding
+   and parsing numbers.
+3. **Later:** arrays, broadcasting and comprehensions, closures that capture variables, and macros.
 
 ### Milestones
 
@@ -172,24 +198,25 @@ Features:
 | Milestone | State |
 |---|---|
 | M0 Foundations, M1 Lexer, M2 Parser, M3 Test matchers, M4 Expressions | done |
-| M5 Lowering and control flow | nearly done (31 of 35 issues closed) |
-| M6 Types | in progress (9 of 25) |
-| M7 Functions and dispatch | in progress (2 of 14) |
-| M8 Heap and arrays | started (8 of 16); arrays are ahead |
-| M9 Parametric types | in progress (28 of 64) |
-| M10 Exceptions and text | started (7 of 26): strings and characters |
-| M11 Modules and the CLI, M12 Metaprogramming | ahead |
+| M5 Lowering and control flow | nearly done (33 of 36 issues closed) |
+| M6 Types | in progress (17 of 31) |
+| M7 Functions and dispatch | in progress (14 of 23): keyword arguments run |
+| M8 Heap and arrays | started (11 of 39): arrays are ahead |
+| M9 Parametric types | in progress (47 of 94) |
+| M10 Exceptions and text | in progress (22 of 46): `try`/`catch` runs |
+| M11 Modules and the CLI | in progress (34 of 60) |
+| M12 Metaprogramming | started (2 of 8) |
 
 Tooling:
 
 | Milestone | State |
 |---|---|
-| T1 Generative and differential testing | in progress (10 of 19) |
-| T2 Proof engineering | in progress (43 of 73) |
-| T3 Conformance and compliance | in progress (9 of 27) |
-| T4 Performance | started (4 of 10): a benchmark library, first used on big-number arithmetic |
-| T5 Project infrastructure | in progress (19 of 34) |
-| T6 TypeScript tooling | in progress (10 of 27) |
+| T1 Generative and differential testing | in progress (11 of 20) |
+| T2 Proof engineering | in progress (56 of 73) |
+| T3 Conformance and compliance | in progress (27 of 44): Julia's own tests as programs |
+| T4 Performance | in progress (6 of 10): a benchmark library, first used on big-number arithmetic |
+| T5 Project infrastructure | nearly done (33 of 40) |
+| T6 TypeScript tooling | nearly done (30 of 31): the project's tools moved from Python |
 
 The totals grow as work is planned in more detail, so a milestone's share can fall while it
 advances.
@@ -206,7 +233,8 @@ program that shows it; most say which Julia versions have it. Where Verne behave
 purpose, rather than copying the bug, [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md) allows it
 and a case in [variants/](variants/README.md) says why; the same index lists the fixes in the
 maintainer's fork of Julia. Reporting them upstream is
-[#245](https://github.com/crutcher/verne/issues/245). Open now, 58:
+[#245](https://github.com/crutcher/verne/issues/245). Open now, 306: the 57 below, by area, were filed
+by 2026-12-25, and the label's list has the rest, filed since.
 
 - **Subtyping (`<:`)**
   - [#540](https://github.com/crutcher/verne/issues/540): unsound on tuples of unions, accepting a
@@ -221,8 +249,6 @@ maintainer's fork of Julia. Reporting them upstream is
     (`S<:T`), so dispatch calls a method whose `where` clause is false.
   - [#1137](https://github.com/crutcher/verne/issues/1137): can forget that a type variable used
     twice stands for one concrete type.
-  - [#1138](https://github.com/crutcher/verne/issues/1138): takes tuple lengths N+1 and N as equal
-    (upstream issue 39099).
   - [#1139](https://github.com/crutcher/verne/issues/1139): writes down "a tuple of any length" as
     the type `Any`.
   - [#1141](https://github.com/crutcher/verne/issues/1141): compares some bounds by address, so two
