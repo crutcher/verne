@@ -167,6 +167,8 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `under-within`, `under-lawful`, `under-any`, `under-proved`, `may_drop-proved` | An effect holds under any regime within its own; a basis gives the effect only when proved. |
 | `SilentIn`, `AlikeOn`, `told_m-env`, `run_called-env`, `run_control-env`, `step_with-env`, `on-env`, `run_from_with-env` | A step that writes no event runs alike through any two environment bindings beside one foreign binding; so does a body of a set whose calls stay in it. |
 | `quiet-env-free`, `quiet-every-env` | **A quiet run doesn't hear the environment binding**: bodies whose steps write no event run alike under any environment binding, so what holds under one holds under every regime. |
+| `WorldStable`, `lift-world` | `world_stable`: no `latestworld`, the frame's version as at the start (`KeptBy frame_at`); through calls by `lift-kept`. |
+| `cell_at`, `grant_of`, `Ungrants`, `WroteOnly`, `Footprint`, `wroteonly-closed`, `every-split`, `lift-footprint` | `footprint`: every cell not granted in the call's exchanges is as it was, a preorder; through calls as `lift-logged`. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
