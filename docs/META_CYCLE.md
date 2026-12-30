@@ -97,15 +97,10 @@ old, or there is none, run a pass (below) before picking feature work.
   migration work later ([PLANNING.md](PLANNING.md#directed-foundational-changes-first)). The rank
   itself comes from the [two passes](PLANNING.md#two-passes): the blocked-by graph, then the weak
   edges of risk and uncertainty.
-- **The rework is serial** (the maintainer, 2026-12-29; #3379
-  [issuecomment-8170891849](https://github.com/crutcher/verne/issues/3379#issuecomment-8170891849)):
-  - Since 2026-12-29 the state/effect/binding rework runs serially, on one agent (role `rework`). It
-    builds a layer, lands it on `main`, then builds the next.
-  - The parallel rework tracks cross-conflicted in shared core files, and the rebase bounces cost
-    more than the parallelism gained.
-  - Until barrier #3379 closes, the other feature slots stay shut down, and there is one merge lane:
-    one agent (role `rework`) rebases, repairs and lands all work, tools and docs included, until
-    #3379 closes ([PLANNING.md](PLANNING.md#directed-foundational-changes-first)).
+- **Feature slots** (after barrier #3379 closed, 2026-12-30): up to 2 feature worktrees, each with
+  its own agent, and the merge coordinator lands what they hand off. #3687's E-plan, the current
+  directed foundational change, takes them first. The serial period that ran from 2026-12-29 to
+  2026-12-30 is recorded in [PLANNING.md](PLANNING.md#directed-foundational-changes-first).
 - Take the highest-ranked open item that can start (its blockers closed), whatever its Day, under the
   work in progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
   with its iteration. The order is the "Verne schedule" project
@@ -332,8 +327,8 @@ free for the maintainer's questions and the merges.
 - **Address agents by role, resolved from the map at send time** (the maintainer, 2026-12-28: "Local
   agent ids should live in a local map file, not memory"). The coordinator keeps the one map of live
   agents, `scratch/agents.tsv` in the main checkout (git-ignored; a line per role, `role<TAB>id`):
-  `coordinator`, `rework` (the serial lane until #3379), `lane-1`, `T1`–`T4`, `tool-1`, and the
-  duties' agents (`lane-2` retired on 2026-12-29). Briefs, messages, issues and memory name
+  `coordinator`, `rework` (the serial lane, 2026-12-29 to 2026-12-30), `lane-1`, `T1`–`T4`, `tool-1`,
+  and the duties' agents (`lane-2` retired on 2026-12-29). Briefs, messages, issues and memory name
   roles, never ids. In the same turn as each message, resolve the role
   (`awk -F'\t' '$1=="lane-1"{print $2}' scratch/agents.tsv`) and send to what it prints; a role
   marked `-` has no live agent, so message the coordinator instead. A message to an agent that has
