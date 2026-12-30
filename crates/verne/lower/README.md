@@ -12,7 +12,8 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
 - `linearize::lower(names, res)` lowers a resolved expression to `ir`'s labelled linear form, which
   `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
-  that compare the two. These entries take a source of any length (#1209): past 2^60 bytes it
+  that compare the two (`tree_run_on` and `reval_run_on` run it and `reval` under a binding that gives listed
+  replies, #3844). These entries take a source of any length (#1209): past 2^60 bytes it
   doesn't parse, as `ast::from_source` says;
 - `run::run_program_by(root, fuel, top)` and `run_program_at_by` run it by either evaluator (`eval`'s
   `Root`, #921): `Recursion`, which `run_program` and `run_program_at` use, or `Machine`, the callers as
@@ -410,11 +411,16 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 **The theorem, `lower-refines`.**
 - **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, embedded as `XCode`, and run by `eval_ir` from a fresh frame in process `p`.
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
+- **Under replies, `lower-hears` (#3710):** the file's parameter `replies` is a stream of the world's answers to the writes, event `k` of the trace answered by reply `k`. Under any one stream both end alike and at one place in it, a failed write throwing its `IOError` in both. The same holds of any list of replies to their asks of the foreign binding (`State.asks`, `RState.asks`, #3844; so far `get_world_counter()`): both take the same ones and leave the same. `lower-refines` is that for two empty streams, where every write succeeds and `Refusing` answers.
+- **Under every lawful binding, `trees-agree` (`proofs/TreesAgree.antt`, #3844):** a host's binding is no list of replies, but a run under it is the run under the list of those it gave (eval's `run-listed`). So when the machine's run under any lawful binding ends, `reval` under the replies given in that run ends alike. This is the corollary to cite for a real host: its premises say what lawful means, for writes (`LawfulReplies`) and for asks (`Fits`, `RefusesPointer`).
+- **Renamed, under the order-only binding, `trees-ranked-alike` (`proofs/TreesRenaming.antt`, #3540 B4):** a covered statement's `reval` and its copy's with versions renamed by a strictly increasing `σ` end alike, the outcome and process renamed, under the order-only binding (`fx.ranking` on the asks): each under the replies the binding gave its run (`trees-agree` with A4c's machine law, `s_eval_ir_under-rn`, `both-ranked-blind`), and both under the replies the original took (`tree_taken`): the renamed one ends renamed (`tree-replay`, A4d's `reval-rn`) and the original ends as it did (`tree-retake`, the same law at the identity), where the original settled (`Settled`). So one list of replies runs both trees to their machines' ends. Hypotheses: `trees-agree`'s, B3's `Unversioned`, A4d's `Hyp`, an aged store, room at the machine's last process.
+- **The tree evaluator under every lawful binding, `eval-agrees` (`proofs/EvalAgrees.antt`, #3540 B4):** `eval`'s run of an M4 statement (`Front`'s `m4-hears`) under the replies a lawful binding gave in the machine's run of its lowered code (`trees-agree`'s lists) ends as that run ends, from any state that matches the run's process: the same outcome, in a state that matches its last process; `eval` out of nesting fuel claims nothing. Renamed, `eval-ranked-alike` is `trees-ranked-alike` for `eval`: under the replies the original `eval` took, it ends as before (`eval-retake`), and from its state renamed, which matches the renamed process (`matches-rn`), it ends with the outcome renamed in a state that matches the renamed machine's (`eval-rn`, `matches_gt-rn`; `eval-replay`).
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
 
 **The induction, `pass-refines`.**
 - **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
 - **What `Supp` leaves out:** only a chain ending in a lone operator; it covers every form `lower` lowers (#436). It asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
+- **`try` (`SuppCatch`, #3710):** covered with a `catch` and no `else` or `finally`, when the body declares nothing (`Mild`), and ends or throws with no new binding (`Calm`), since the machine refuses to catch past one (R1565) where `reval` catches. `proofs/TryPrint.antt` shows both of prints, in sequence, blocks and nested `try`s (`says-hears`); `proofs/TryBroken.antt` runs one under a broken pipe.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
 **What a node's lemma says.** `Simulates c rc code run` says, for every build `b` (`SimAt`), three things:
@@ -429,8 +435,9 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
    - `CtxAgree`: the index target reads `reval`'s, slots are named alike, and the innermost `for`'s element operand reads `reval`'s element (`RCtx.elem`).
 3. **What `Sim` says,** per flow:
    - **On a value:** the walk reaches the code's end, its operand reads the value (`Stable`), the earlier values are kept (`Keeps`), and the state still agrees.
-   - **On an exception or a `return`:** the run ends with it, and `reval`'s process.
-   - **On `break` or `continue`:** the walk reaches the innermost loop's label (`Jumped`); after a `break`, the loop's result slot holds the break's value (`JumpedV`).
+   - **On an exception:** the walk ends with it, from a machine that still agrees, so a `catch` around it goes on from there.
+   - **On a `return`:** the run ends with it, and `reval`'s process.
+   - **On `break` or `continue`:** the walk reaches the innermost loop's label (`Jumped`); after a `break`, the loop's result slot holds the break's value (`JumpedV`). Outside every loop a `break` or `continue` throws `Unsupported` in both. So no run ends with `continued` there; one ends with `broke` only for the loop of a `for`'s later clause standing alone (`proofs/TreesAgree.antt`'s `lone_clause`), which `desugar` never makes, and nothing is said of it.
 
 `NodeSim n f c rc r` is `Simulates` for `cmp`'s and `reval`'s own code.
 
@@ -619,16 +626,31 @@ programs' 78 statements, each the tool's answer, under the declarations before i
 kernel's `chk_top`, so the measurement's mirror stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
 `≤`, so `lower` names `util/normalize` directly.
 
+## Exported lemmas (`lemmas/EquivariantReval.antt`, #3540, layer A4d)
+
+`reval`'s run commutes with renaming its versions, over the world asks' replies it took:
+`Rattle.lower.specs.Lemmas.EquivariantReval`, with eval's kit (`EquivariantTree`'s `Hyp`, `Over`). Hypotheses:
+eval's `Hyp` (`StrictMono σ`, `σ 0 ≡ 0`, `TailShift`), room at the run's last version, and an aged store at the
+start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keeps`).
+
+| Name | Says |
+|---|---|
+| `rn_rstate`, `rflow`, `rn_ctx`, `RO`, `RH` | The state renamed (its process, its version, its asks replaced), a flow's thrown exception, the context's caught exception; the invariant, from an aged store to one, and a part's law. |
+| `rleaf`, `rsame`, `rpure`, `rcond`, `rext`, `rthen`, `rmap`, `rpre`, `rbind`, `rsplit`, `rview`, `rthen_r`, `rvals` | The kit over reval's flows. |
+| `world_r-over`, `cast_r-over`, `rcast-over`, `builtin-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a pointer cast (its reply taken again, #3380 K2), a builtin, a global stored or declared. |
+| `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
+| `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
 with a `toplevel` among them flattened (`flat`): JuliaSyntax gives `a; b` on one line of a file as a
 `toplevel` inside the file's, and `include` runs each of its arguments as a statement of its own, so
 `y = 2; local y = y` lowers its second statement knowing `y` is a global. Each statement has `fuel`
-steps of its own. For scope resolution, `names` includes assigned globals and typed declarations,
+steps of its own. For scope resolution, `names` includes the globals, of any type,
 even those without a value. Julia 1.14 tests `binding_kind(m, x) === PARTITION_KIND_GLOBAL`
-(JuliaLowering's `is_defined_and_owned_global`, rechecked for #336). An untyped declaration
-alone, a constant and an import do not count. Assigning one in a soft scope makes a local
+(JuliaLowering's `is_defined_and_owned_global`, rechecked for #336). A name only declared
+(`global x`), a constant and an import do not count. Assigning one in a soft scope makes a local
 without a warning.
 
 `run::lower_in` borrows the bindings of the module that a statement runs in. Scope resolution

@@ -1,6 +1,6 @@
 # bigint_fuzz: proof ledger
 
-What `bigint_fuzz` claims, and how each claim stands (#369; the format is `tools/python/proof_ledger.py`'s).
+What `bigint_fuzz` claims, and how each claim stands (#369; the format is `tools/typescript/src/proof_ledger.ts`'s).
 
 | Id | Claim | Status | Rests on |
 |---|---|---|---|

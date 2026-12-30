@@ -6,17 +6,20 @@
 use base::values::{Exception, Outcome, Value, VarScope};
 use check::{check_kept_pure, Choices, Config, Property};
 use lower_testing::{definition, program, statement};
-use eval::eval_ir::{eval_ir, run_ir, Run};
-use eval::process::{global_of, start, BindingKind, Event, Global, Process, Stream};
-use eval::binding::{Binding, Wrote};
+use eval::eval_ir::{eval_ir, run_ir, s_eval_ir_under, Run};
+use eval::process::{global_of, start, untyped, BindingKind, Event, Global, Process, Stream};
+use eval::binding::{Binding, Env as Host, Wrote};
+use eval::foreign::Reply;
+use eval::listed::Listed;
 
 ghost { use Rattle.eval.specs.Binding as bd };
+ghost { use Rattle.eval.specs.Listed as ls };
 use eval::store::{bodies_of, defs_of, globals_of, newest};
 use expect::{elements_are, eq, is_empty, note, quoted, Show, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
 use crate::reval::{reval, Flow, RCtx, RState, Stop};
-use crate::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, tree_run};
+use crate::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, reval_run_on, tree_run, tree_run_on};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
 /// well formed (none if it didn't lower). It runs from a copy of Base's process (`base`, made once a test
@@ -793,11 +796,11 @@ fn only_assigned_globals_are_known() -> u8
         // As Julia 1.14's `binding_kind(m, x) === PARTITION_KIND_GLOBAL` (#336): a declared-only global, a
         // constant and an import don't count as existing for the soft-scope rule.
         let mut globals: Vec<Global> = Vec::new();
-        globals.push(global_of(b"a".to_vec(), BindingKind::Assigned(Value::Int(1))));
+        globals.push(global_of(b"a".to_vec(), untyped(Some(Value::Int(1)))));
         globals.push(global_of(b"d".to_vec(), BindingKind::Declared));
         globals.push(global_of(b"c".to_vec(), BindingKind::Constant(Value::Int(1))));
         globals.push(global_of(b"p".to_vec(), BindingKind::Imported(1, b"p".to_vec(), true)));
-        globals.push(global_of(b"b".to_vec(), BindingKind::Assigned(Value::Nothing)));
+        globals.push(global_of(b"b".to_vec(), untyped(Some(Value::Nothing))));
         let mut want: Vec<Vec<u8>> = Vec::new();
         want.push(b"a".to_vec());
         want.push(b"b".to_vec());
@@ -1121,8 +1124,31 @@ fn has_splat(src: &[u8]) -> bool {
 /// fuels count different things, is skipped.
 /// `reval` of a program's resolved tree gives what `eval_ir` gives on its lowered code: the outcome
 /// (`Unsupported` too: `reval` runs every form, #436), the globals and every event. A run out of fuel on
-/// either side proves nothing either way.
+/// either side proves nothing either way. Under a pipe that breaks, too (#3844): its first write fails, its
+/// second, or every one.
 fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
+    for mask in [0, 1, 2, 0xffff_ffff_ffff_ffff] {
+        if !reval_agrees_under(src, mask, why) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The binding whose write `k` fails where bit `k` of `mask` is set, none of its bytes out, and that answers
+/// two asks of the version, with 71 and then 69 (#3844).
+fn piped(mask: u64) -> Listed
+    ensures { ls.Listed.events result ≡ [] }
+{
+    let mut replies: Vec<Wrote> = Vec::new();
+    for k in 0..64u32 {
+        replies.push(if (mask >> k) & 1 == 1 { Wrote::Failed(Vec::new(), 4294967264) } else { Wrote::Wrote });
+    }
+    Listed::new(replies, vec![Reply::Number(71), Reply::Number(69)])
+}
+
+/// The same under one binding, `piped(mask)`, for `reval` and for the machine.
+fn reval_agrees_under(src: &[u8], mask: u64, why: &mut Text) -> bool {
     // A splat (#2084) lowers to `Core._apply_iterate`, which `reval` doesn't run: `Refine`'s `Supp` leaves
     // it out, as it does `Core.#new` (#2451 would add it).
     if has_splat(src) {
@@ -1130,7 +1156,8 @@ fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
     }
     let Some(ci) = lower_first(src) else { return true };
     let Some((names, res)) = resolve_first(src) else { return true };
-    let (run, lowered) = eval_ir(10000, &xir::embed(ci), start());
+    let mut host = Host { semantics: semantics::profile::testing(), binding: piped(mask), foreign: piped(mask) };
+    let (run, lowered) = s_eval_ir_under(10000, &xir::embed(ci), start(), &mut host);
     let mut locals = Vec::new();
     for _ in names.iter() {
         locals.push(None);
@@ -1138,7 +1165,7 @@ fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
     let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
     let p = start();
     let at = newest(&p);
-    let mut st = RState { locals, process: p, at };
+    let mut st = RState { locals, process: p, at, binding: piped(mask) };
     let flow = reval(10000, &ctx, res, &mut st);
     let tree: Option<Outcome> = match flow {
         Flow::Val(v) => Some(Outcome::Ok(v)),
@@ -1153,10 +1180,19 @@ fn reval_agrees_on(src: &[u8], why: &mut Text) -> bool {
     match (code, tree) {
         (Some(a), Some(b)) => {
             let globals = same_globals(&lowered, &st.process);
-            verify_that_why!(why, a, eq(b)) && verify_that_why!(why, globals, eq(true)) && verify_that_why!(why, lowered.trace, eq(st.process.trace))
+            verify_that_why!(why, a, eq(b)) && verify_that_why!(why, globals, eq(true)) && verify_that_why!(why, host.binding.events, eq(events_of(st)))
         }
         _ => true,
     }
+}
+
+/// The events of a run of `reval`: those its binding was told, and any since (declarations tell none).
+fn events_of(st: RState) -> Vec<Event> {
+    let RState { process, binding, .. } = st;
+    let mut es = binding.events;
+    let mut last = process.trace;
+    es.append(&mut last);
+    es
 }
 
 struct RevalAgrees;
@@ -1169,7 +1205,10 @@ impl Property for RevalAgrees {
         src.extend_from_slice(b"\nend\n");
         let shown = quoted(&src);
         note!(why, shown);
-        reval_agrees_on(&src, why)
+        // Written, or through a pipe some of whose first writes fail (#3844).
+        let mask = if c.draw(1) == 0 { 0 } else { c.draw(0xffff_ffff_ffff_ffff) };
+        note!(why, mask);
+        reval_agrees_under(&src, mask, why)
     }
 }
 
@@ -1185,7 +1224,7 @@ fn reval_outcome(src: &[u8]) -> Option<Outcome> {
     let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
     let p = start();
     let at = newest(&p);
-    let mut st = RState { locals, process: p, at };
+    let mut st = RState { locals, process: p, at, binding: Listed::new(Vec::new(), Vec::new()) };
     match reval(10000, &ctx, res, &mut st) {
         Flow::Val(v) => Some(Outcome::Ok(v)),
         Flow::Stop(Stop::Returned(v)) => Some(Outcome::Ok(v)),
@@ -1245,6 +1284,68 @@ fn reval_runs_keyword_calls() -> u8
     }).finish()
 }
 
+/// The tree evaluator, `reval` and the machine under one binding (#3844): the one program's answer from all
+/// three, how it ended and what it printed, a failed write whole; none where they differ.
+fn under_a_pipe(src: &[u8], mask: u64) -> Option<(Outcome, Vec<u8>)> {
+    let mut why = Text::new();
+    if !reval_agrees_under(src, mask, &mut why) {
+        return None;
+    }
+    let Some((Some(o), es)) = reval_run_on(src, eval::process::start(), piped(mask)) else { return None };
+    let mut out = Vec::new();
+    eval::process::stdout_of(&es, &mut out);
+    match tree_run_on(src, piped(mask)) {
+        // It runs M4's forms, and no `try`.
+        Some((Outcome::Thrown(Exception::Refused(_)), _)) => {}
+        Some((t, printed)) => {
+            if (t != o) | (printed != out) {
+                return None;
+            }
+        }
+        None => return None,
+    }
+    Some((o, out))
+}
+
+/// How a failed write ends a run that doesn't catch it.
+fn broken() -> Outcome {
+    Outcome::Thrown(Exception::IOError(b"write: broken pipe (EPIPE)".to_vec(), 4294967264))
+}
+
+/// A failed write under every evaluator (#3710, #3844), inside and outside `try`: rc2's `IOError("write:
+/// broken pipe (EPIPE)", -32)` from the `print` itself, so nothing after it runs; caught, the handler runs, and
+/// its own write can fail; a `finally` runs, and the failure goes on. And asks of the version, answered in
+/// order, however they stand among the writes.
+#[test]
+#[partial]
+fn the_trees_run_under_a_broken_pipe() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let two: &[u8] = b"begin\nprint(1)\nprint(2)\n3\nend\n";
+        expect_that_pure!(log, under_a_pipe(two, 0), eq(Some((Outcome::Ok(Value::Int(3)), b"12".to_vec()))));
+        expect_that_pure!(log, under_a_pipe(two, 1), eq(Some((broken(), b"1".to_vec()))));
+        expect_that_pure!(log, under_a_pipe(two, 2), eq(Some((broken(), b"12".to_vec()))));
+        // Only the third write would fail, and there is none.
+        expect_that_pure!(log, under_a_pipe(two, 4), eq(Some((Outcome::Ok(Value::Int(3)), b"12".to_vec()))));
+        let caught: &[u8] = b"begin\ntry\nprint(1)\nprint(2)\ncatch\nprint(3)\n4\nend\nend\n";
+        expect_that_pure!(log, under_a_pipe(caught, 1), eq(Some((Outcome::Ok(Value::Int(4)), b"13".to_vec()))));
+        expect_that_pure!(log, under_a_pipe(caught, 2), eq(Some((Outcome::Ok(Value::Int(4)), b"123".to_vec()))));
+        expect_that_pure!(log, under_a_pipe(caught, 3), eq(Some((broken(), b"13".to_vec()))));
+        let last: &[u8] = b"begin\ntry\nprint(1)\nprint(2)\nfinally\nprint(3)\nend\n4\nend\n";
+        expect_that_pure!(log, under_a_pipe(last, 1), eq(Some((broken(), b"13".to_vec()))));
+        expect_that_pure!(log, under_a_pipe(last, 4), eq(Some((broken(), b"123".to_vec()))));
+        // Two asks. `reval` doesn't run a name written `Base.f` (`Refine`'s `Supp`, #975), so by `getglobal`.
+        let asked: &[u8] = b"begin\nprint(getglobal(Base, :get_world_counter)())\nprint(1)\nprint(getglobal(Base, :get_world_counter)())\n2\nend\n";
+        expect_that_pure!(log, under_a_pipe(asked, 0), eq(Some((Outcome::Ok(Value::Int(2)), b"71169".to_vec()))));
+        expect_that_pure!(log, under_a_pipe(asked, 2), eq(Some((broken(), b"711".to_vec()))));
+        Ok(())
+    }).finish()
+}
+
 /// `reval` of a program's first statement: how it ended (none if out of fuel) and what it printed.
 fn reval_first(src: &[u8]) -> Option<(Option<Outcome>, Vec<u8>)> {
     let Some((names, res)) = resolve_first(src) else { return None };
@@ -1255,7 +1356,7 @@ fn reval_first(src: &[u8]) -> Option<(Option<Outcome>, Vec<u8>)> {
     let ctx = RCtx { names, in_loop: false, target: None, pos: 0, count: 0, elem: Value::Nothing, ssa: Vec::new(), caught: None };
     let p = start();
     let at = newest(&p);
-    let mut st = RState { locals, process: p, at };
+    let mut st = RState { locals, process: p, at, binding: Listed::new(Vec::new(), Vec::new()) };
     let flow = reval(10000, &ctx, res, &mut st);
     let ended: Option<Outcome> = match flow {
         Flow::Val(v) => Some(Outcome::Ok(v)),
@@ -1263,6 +1364,8 @@ fn reval_first(src: &[u8]) -> Option<(Option<Outcome>, Vec<u8>)> {
         Flow::Stop(Stop::Threw(y)) => Some(Outcome::Thrown(y)),
         _ => None,
     };
+    st.process.trace = Vec::new();
+    core::mem::swap(&mut st.process.trace, &mut st.binding.events);
     Some((ended, stdout(&st.process)))
 }
 
@@ -1705,6 +1808,10 @@ fn resolves_definitions() -> u8
         expect_that_pure!(log, top_only(b"baremodule M end"), eq(None));
         expect_that_pure!(log, top_only(b"struct S end"), eq(None));
         expect_that_pure!(log, top_only(b"let\n  struct S end\nend"), eq(None));
+        // `Core.@latestworld` (#2877): in a function, 1.14's error; at the top, in a block or a `let`, none.
+        expect_that_pure!(log, top_only(b"f() = (Core.@latestworld; 1)"), eq(Some(true)));
+        expect_that_pure!(log, top_only(b"begin\n  Core.@latestworld\nend"), eq(None));
+        expect_that_pure!(log, top_only(b"let\n  Core.@latestworld\nend"), eq(None));
         // Validation's errors in tree order (#2353): a `const` in a function before an `&` after it, and a
         // `module` in a function before a later `&`; validation's before desugaring's `module` error.
         // By a code: 1 `&`, 2 a `const` in a function, 3 and 4 `TopOnly(true)` and `TopOnly(false)`, 9 another.
@@ -2300,11 +2407,7 @@ impl Binding for Batches {
 
     ghost state = { λ _. tt };
 
-    ghost answer = { bd.ignore };
-
-    ghost others_wrote = { bd.writes_all-others (λ _ _. tt) };
-
-    ghost failed_prefix = { bd.writes_all-prefix (λ _ _. tt) };
+    ghost keep = { bd.lawfully (λ _ _ _. tt) };
 
     fn hear(&mut self, events: Vec<Event>) {
         let mut events = events;
@@ -3300,15 +3403,15 @@ fn declares_globals() -> u8
         expect_that_pure!(log, kind_after(b"global x\n", b"x"), eq(Some(BindingKind::Declared)));
         expect_that_pure!(log, kind_after(b"let\n  global x\nend\n", b"x"), eq(Some(BindingKind::Declared)));
         expect_that_pure!(log, kind_after(b"if false\n  global x\nend\n", b"x"), eq(None));
-        expect_that_pure!(log, kind_after(b"x = 1\nglobal x\n", b"x"), eq(Some(BindingKind::Assigned(Value::Int(1)))));
+        expect_that_pure!(log, kind_after(b"x = 1\nglobal x\n", b"x"), eq(Some(untyped(Some(Value::Int(1))))));
         expect_that_pure!(log, kind_after(b"function f()\n  global x\n  x\nend\n", b"x"), eq(Some(BindingKind::Declared)));
         expect_that_pure!(log, kind_after(b"function f()\n  global x = 1\nend\n", b"x"), eq(strong.clone()));
         expect_that_pure!(log, kind_after(b"f() = (global x = 1)\n", b"x"), eq(strong.clone()));
         expect_that_pure!(log, kind_after(b"function f()\n  let\n    global x\n  end\nend\n", b"x"), eq(Some(BindingKind::Declared)));
         expect_that_pure!(log, kind_after(b"function f()\n  g = () -> (global x = 2)\nend\n", b"x"), eq(strong.clone()));
         expect_that_pure!(log, kind_after(b"g = y -> (global x = y)\n", b"x"), eq(strong.clone()));
-        expect_that_pure!(log, kind_after(b"g = y -> (global x = y)\ng(3)\n", b"x"), eq(Some(BindingKind::Assigned(Value::Int(3)))));
-        expect_that_pure!(log, kind_after(b"function f()\n  global x = 1\nend\nf()\n", b"x"), eq(Some(BindingKind::Assigned(Value::Int(1)))));
+        expect_that_pure!(log, kind_after(b"g = y -> (global x = y)\ng(3)\n", b"x"), eq(Some(untyped(Some(Value::Int(3))))));
+        expect_that_pure!(log, kind_after(b"function f()\n  global x = 1\nend\nf()\n", b"x"), eq(Some(untyped(Some(Value::Int(1))))));
         // A local of the method's isn't declared.
         expect_that_pure!(log, kind_after(b"function f()\n  x = 1\nend\n", b"x"), eq(None));
         Ok(())

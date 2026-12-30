@@ -10,6 +10,8 @@ use crate::{atomic_kind, exported_name, head_is, macro_name_of};
 
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { from std.List use reverse };
+ghost { from Rattle.ast.specs use app };
+ghost { from Rattle.syntax.types use Block };
 
 #[derive(Drop)]
 struct Scope {
@@ -67,6 +69,18 @@ fn import_list(f: &Expr) -> u8
     }
     if head_is(Head::Toplevel, f) { return 5; }
     if head_is(Head::Token(Kind::KwUsing), f) { 1 } else if head_is(Head::Token(Kind::KwImport), f) { 2 } else { 0 }
+}
+
+/// `import_list` of `g` applied to `b`, given `g`'s own: one step, not a walk down the spine. On a
+/// top-level spine of n statements, walking it at each statement took time quadratic in n.
+fn import_list_app(k: u8, g: &Expr, b: &Expr) -> u8
+    requires { k ≡ ds.import_list g.now }
+    ensures { result ≡ ds.import_list (app g.now b.now) }
+{
+    if head_is(Head::Token(Kind::Colon), g) {
+        return if base_import(b) { 3 } else { 4 };
+    }
+    k
 }
 
 /// Direct Base path, original name and local name, including an optional alias.
@@ -134,17 +148,19 @@ fn bind(s: &mut Scope, k: u8, direct: bool, t: Vec<u8>, x: Vec<u8>)
     }
 }
 
-fn note(s: &mut Scope, f: &Expr, a: &Expr)
+/// `k` is `f`'s import list, which the caller keeps as it goes (`import_list_app`).
+fn note(s: &mut Scope, k: u8, f: &Expr, a: &Expr)
+    requires { k ≡ ds.import_list f.now }
     ensures { s.new ≡ ds.note_macro s.old f.now a.now }
 {
-    if import_list(f) == 5 {
+    if k == 5 {
         if let Some(x) = shadow(a) {
             if same(&x, b"Base") { s.has_base = false; } else if watched(&x) { s.renamed.push((x, Vec::new())); }
         }
         return;
     }
     if let Some((direct, t, x)) = macro_item(a) {
-        bind(s, import_list(f), direct, t, x);
+        bind(s, k, direct, t, x);
     }
 }
 
@@ -206,24 +222,69 @@ fn discard_lhs(g: &Expr) -> Option<ast::Span>
     if head_is(Head::Token(Kind::Eq), &q.0) & crate::placeholder(x) { Some(*sp) } else { None }
 }
 
-fn binder_child(bind: bool, f: &Expr) -> bool
-    ensures { result ≡ ds.binder_child bind f.now }
+/// Whether a spine's root is a binder's other than a block (`ds.binder_roots`), which no application
+/// changes.
+fn binder_roots(f: &Expr) -> bool
+    ensures { result ≡ ds.binder_roots f.now }
 {
-    head_is(Head::Token(Kind::KwLet), f) | head_is(Head::Token(Kind::KwFor), f)
-        | (bind & crate::doc_root(Head::Block, f)) | crate::doc_root(Head::Generator, f) | crate::doc_root(Head::Tuple, f)
-        | crate::doc_root(Head::Token(Kind::KwLocal), f) | crate::doc_root(Head::Token(Kind::KwGlobal), f)
-        | crate::doc_root(Head::Token(Kind::KwConst), f)
+    crate::doc_root(Head::Generator, f) | (crate::doc_root(Head::Tuple, f)
+        | (crate::doc_root(Head::Token(Kind::KwLocal), f) | (crate::doc_root(Head::Token(Kind::KwGlobal), f)
+        | crate::doc_root(Head::Token(Kind::KwConst), f))))
 }
 
-fn source_app(bind: bool, g: Expr, b: Expr) -> Expr
-    ensures { result ≡ ds.source_app bind g b }
+/// `blk` and `roots` are `f`'s root facts, which the caller keeps as it goes (`source_in`).
+fn binder_child(bind: bool, blk: bool, roots: bool, f: &Expr) -> bool
+    requires { (blk ≡ ds.doc_root Block f.now) × (roots ≡ ds.binder_roots f.now) }
+    ensures { result ≡ ds.binder_child bind f.now }
+{
+    head_is(Head::Token(Kind::KwLet), f) | (head_is(Head::Token(Kind::KwFor), f) | ((bind & blk) | roots))
+}
+
+/// A prepared tree and what `source_in` asks of its spine: its import list (`ds.import_list`),
+/// whether its root is a block, `ds.binder_roots` and `ds.foreign_signature`. An application
+/// extends them in one step.
+fn rooted(r: Expr) -> (Expr, u8, bool, bool, bool)
+    ensures { result.0 ≡ r }
+    ensures { result.1 ≡ ds.import_list r }
+    ensures { result.2 ≡ ds.doc_root Block r }
+    ensures { result.3 ≡ ds.binder_roots r }
+    ensures { result.4 ≡ ds.foreign_signature r }
+{
+    let k = import_list(&r);
+    let blk = crate::doc_root(Head::Block, &r);
+    let roots = binder_roots(&r);
+    let fs = foreign_signature(&r);
+    (r, k, blk, roots, fs)
+}
+
+/// `foreign_signature` of `g` applied to `b`, given `g`'s own: one step.
+fn foreign_app(fs: bool, g: &Expr, b: &Expr) -> bool
+    requires { fs ≡ ds.foreign_signature g.now }
+    ensures { result ≡ ds.foreign_signature (app g.now b.now) }
+{
+    (head_is(Head::Macrocall, g) && match macro_name_of(b) {
+        Some(t) => same(&t, b"@ccall"),
+        None => false,
+    }) || fs
+}
+
+/// `g` applied to `b`, or a discard's block around `b`, with its spine's facts from `g`'s.
+fn source_app(bind: bool, g: Expr, k: u8, blk: bool, roots: bool, fs: bool, b: Expr) -> (Expr, u8, bool, bool, bool)
+    requires { (k ≡ ds.import_list g) × (blk ≡ ds.doc_root Block g) × (roots ≡ ds.binder_roots g) × (fs ≡ ds.foreign_signature g) }
+    ensures { result.0 ≡ ds.source_app bind g b }
+    ensures { result.1 ≡ ds.import_list result.0 }
+    ensures { result.2 ≡ ds.doc_root Block result.0 }
+    ensures { result.3 ≡ ds.binder_roots result.0 }
+    ensures { result.4 ≡ ds.foreign_signature result.0 }
 {
     if !bind {
         if let Some(sp) = discard_lhs(&g) {
-            return Expr::App(Box::new((Expr::Head(Head::Block, sp), b)));
+            return rooted(Expr::App(Box::new((Expr::Head(Head::Block, sp), b))));
         }
     }
-    Expr::App(Box::new((g, b)))
+    let kb = import_list_app(k, &g, &b);
+    let fb = foreign_app(fs, &g, &b);
+    (Expr::App(Box::new((g, b))), kb, blk, roots, fb)
 }
 
 /// Both an inline keyword and a parameters block mark a keyword call.
@@ -253,10 +314,12 @@ fn foreign_signature(e: &Expr) -> bool
     }) || foreign_signature(&p.0)
 }
 
-fn signature_child(mode: u8, f: &Expr) -> bool
+/// `fs` is `f`'s `foreign_signature`, which the caller keeps as it goes (`source_in`).
+fn signature_child(mode: u8, fs: bool, f: &Expr) -> bool
+    requires { fs ≡ ds.foreign_signature f.now }
     ensures { result ≡ ds.signature_child mode f.now }
 {
-    foreign_signature(f) | head_is(Head::Token(Kind::Eq), f) | head_is(Head::Token(Kind::KwFunction), f)
+    fs | head_is(Head::Token(Kind::Eq), f) | head_is(Head::Token(Kind::KwFunction), f)
         | ((mode == 1) & (head_is(Head::Token(Kind::KwWhere), f) | head_is(Head::Token(Kind::ColonColon), f)))
 }
 
@@ -294,33 +357,40 @@ fn call_operand(mode: u8, b: Expr) -> Expr
 }
 
 /// Only top-level statements and direct module children install imports. In a branch or a
-/// call an import cannot take effect (R4121 if reached). Still visit its macro calls.
-fn source_in(s: &mut Scope, active: bool, bind: bool, mode: u8, e: Expr) -> Expr
-    ensures { result ≡ (ds.source_in s.old active bind mode e).0 }
+/// call an import cannot take effect (R4121 if reached). Still visit its macro calls. The
+/// result's spine facts come with it, so no statement walks the spine: linear in the number of
+/// top-level statements (#310).
+fn source_in(s: &mut Scope, active: bool, bind: bool, mode: u8, e: Expr) -> (Expr, u8, bool, bool, bool)
+    ensures { result.0 ≡ (ds.source_in s.old active bind mode e).0 }
+    ensures { result.1 ≡ ds.import_list result.0 }
+    ensures { result.2 ≡ ds.doc_root Block result.0 }
+    ensures { result.3 ≡ ds.binder_roots result.0 }
+    ensures { result.4 ≡ ds.foreign_signature result.0 }
     ensures after { s.new ≡ (ds.source_in s.old active bind mode e).1 }
 {
     match e {
         Expr::App(p) => {
             let (f, a) = *p;
             if head_is(Head::Token(Kind::KwQuote), &f) {
-                return Expr::App(Box::new((f, a)));
+                return rooted(Expr::App(Box::new((f, a))));
             }
             if head_is(Head::Macrocall, &f) {
-                return prefix(s, f, a);
+                return rooted(prefix(s, f, a));
             }
             if let Some(std) = module_scope(&f) {
                 let mut child = standard(std);
-                return Expr::App(Box::new((f, source_in(&mut child, true, false, 0, a))));
+                let body = source_in(&mut child, true, false, 0, a).0;
+                return rooted(Expr::App(Box::new((f, body))));
             }
-            let g = source_in(s, active, bind, mode, f);
-            if active { note(s, &g, &a); }
+            let (g, k, blk, roots, fs) = source_in(s, active, bind, mode, f);
+            if active { note(s, k, &g, &a); }
             let next = active && (import_list(&a) != 0);
-            let child = source_mode(signature_child(mode, &g), &a);
-            let b = source_in(s, next, binder_child(bind, &g), child, a);
-            source_app(bind, g, call_operand(mode, b))
+            let child = source_mode(signature_child(mode, fs, &g), &a);
+            let b = source_in(s, next, binder_child(bind, blk, roots, &g), child, a).0;
+            source_app(bind, g, k, blk, roots, fs, call_operand(mode, b))
         }
-        Expr::Head(Head::Comparison, sp) => Expr::GlobalRef(b"Core".to_vec(), b"#comparison".to_vec(), sp),
-        other => other,
+        Expr::Head(Head::Comparison, sp) => rooted(Expr::GlobalRef(b"Core".to_vec(), b"#comparison".to_vec(), sp)),
+        other => rooted(other),
     }
 }
 
@@ -329,7 +399,7 @@ pub(crate) fn prepare(e: Expr) -> Expr
 {
     let mut s = standard(true);
     let mode = source_mode(false, &e);
-    source_in(&mut s, true, false, mode, e)
+    source_in(&mut s, true, false, mode, e).0
 }
 
 /// Bare names need an export. A qualified Base name can also be public.
