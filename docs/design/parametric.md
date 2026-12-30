@@ -179,6 +179,8 @@ GNode = Closed(h)                      -- a Stage A handle; the only form of a v
 
 ## 5. Tasks for the M9 epic, in dependency order
 
+*Task list frozen at 2026-12-24; the plan is [#28](https://github.com/crutcher/verne/issues/28)'s sub-issues.*
+
 1. SPEC and #28 restated as §3's claims, and this page. *Blocked by* RFC 05's decision.
 2. ADR 0001 cases for proposal 5's fixes. *Blocked by* 1.
 3. types: closed instances as declarations, with value parameters and bounds checks. *Blocked by* none; may land under M8.
