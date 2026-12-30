@@ -705,6 +705,20 @@ rules for composing them (`sim-pure`, `sim-throw`, `sim-bind`). `new-statement`:
 that read the frame, asks for the same cell renamed, or gives the same instance or error. `new-answered`: once granted, the cell goes
 to each heap's next handle, and the machines after are related.
 
+## Exported lemmas (`lemmas/PassesFrom.antt`, #3915)
+
+`specs/PassesFrom.antt`'s `PassesFrom p Bodies A B` is `Passes` from any two starts that hold one program's state (`ProcRel`),
+with what the next part of the program needs of the two processes left behind (`Leaves`).
+
+| Name | Says |
+|---|---|
+| `passes-at` | At any one start, so also at one process and the shift `still`, it is `Passes`. |
+| `in-turn` | One part and then another: if each is a pass, so are the two in turn. |
+| `one-changed` | One statement that a pass changed, in a program of statements run in turn, is a pass on the program, given that each other statement is one on itself. |
+| `once-start`, `twice-same`, `twice-seen` | `ProcRel` asks that the input's tables hold no type twice. A program's first process holds none twice. Without the condition `typeof((1,))` is no pass on itself. |
+
+Of the runs that end. That a statement which no pass changed is a pass on itself is a premise, not proved.
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
