@@ -13,6 +13,7 @@
 -- `chain`. `eval (suc f)` gives `eval f` to them as the function that evaluates a part, so that
 -- nothing here is mutually recursive; the code is, measured by `size`.
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌*◌, ◌-◌
+from native.List use length
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -54,6 +55,7 @@ from Rattle.eval.specs.Modules use main_found
 from Rattle.eval.specs.Modules use core_value
 use Rattle.eval.specs.NamedTuples as ntt
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Binding as bd
 use Rattle.eval.specs.Keywords as kw
 use Rattle.eval.specs.Construct as cs
 
@@ -84,6 +86,9 @@ pub record State : Type 0 where
   pub version : Version
   -- And the seals (#3426): the tree evaluator runs no Base source, so Base's, as a process starts with it.
   pub seals : List Seal
+  -- And the replies its run's events get, a stream from the start (#3710), which no step changes: event `k`
+  -- of the trace gets reply `k`, and past the stream's end every write is written (`Binding.fails`).
+  pub replies : List bd.Wrote
 
 -- The value `n` holds: none if it has no binding, or one declared with no value (`fresh` tells them apart).
 abbrev pub lookup : List ℕ → List Binding → Option Value
@@ -134,7 +139,7 @@ t_bumped n s = cond (fresh n (State.globals s) && t_room s) (suc (State.version 
 -- to it, as the machine's frame (`EvalIr.after_bind`).
 abbrev pub set_global : List ℕ → Value → State → State
 set_global n v s = record { globals = bind (t_stamp s) n v (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s;
-  at = cond (fresh n (State.globals s)) (t_bumped n s) (State.at s); version = t_bumped n s; seals = State.seals s }
+  at = cond (fresh n (State.globals s)) (t_bumped n s) (State.at s); version = t_bumped n s; seals = State.seals s; replies = State.replies s }
 
 
 -- What a builtin printed: a write to stdout, none for nothing printed (`Process.printed`).
@@ -142,14 +147,19 @@ set_global n v s = record { globals = bind (t_stamp s) n v (State.globals s); tr
 abbrev pub state_trace : Lens State (List Event)
 state_trace = record {
   get = λ s. State.trace s;
-  set = λ t s. record { globals = State.globals s; trace = t; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s };
+  set = λ t s. record { globals = State.globals s; trace = t; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s };
   get-set = λ t s. refl;
   set-get = λ s. refl;
   set-set = λ a b s. refl;
 }
 
 abbrev pub emit : State → List ℕ → State
-emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s }
+emit s bs = record { globals = State.globals s; trace = State.trace s ++ wrote bs; defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s }
+
+-- What a builtin printed, told (#3710): written to the trace, whole, as the machine's `told_m` keeps it, also
+-- when the write fails; the replies say whether it does, and a failed one throws its `IOError`.
+abbrev pub told : List ℕ → State → Option Exception × State
+told bs s = (bd.fails (State.replies s) (length (State.trace s)) (wrote bs), emit s bs)
 
 -- `emit` and `raised` are `tell` through the trace's lens (stated, not the definitions: the tactic reads
 -- the records).
@@ -158,7 +168,7 @@ emit-tell s bs = path_sym (tell_at-list state_trace (wrote bs) s)
 
 -- The definitions and the heap after a process operation (#740).
 abbrev pub with_dh : Defs × List Cell → State → State
-with_dh dh s = record { globals = State.globals s; trace = State.trace s; defs = dh.0; heap = dh.1; at = State.at s; version = State.version s; seals = State.seals s }
+with_dh dh s = record { globals = State.globals s; trace = State.trace s; defs = dh.0; heap = dh.1; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s }
 
 -- The definitions and heap, as a part of the state (#838): a process operation acts on them alone.
 abbrev pub state_dh : Lens State (Defs × List Cell)
@@ -172,7 +182,7 @@ state_dh = record {
 
 -- An exception that reached the top, recorded as a process records it.
 abbrev pub raised : Exception → State → State
-raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s }
+raised y s = record { globals = State.globals s; trace = State.trace s ++ (uncaught y ∷ []); defs = State.defs s; heap = State.heap s; at = State.at s; version = State.version s; seals = State.seals s; replies = State.replies s }
 
 pub raised-tell : (y : Exception) (s : State) → raised y s ≡ tell_at state_trace list-semigroup (uncaught y ∷ []) s
 raised-tell y s = path_sym (tell_at-list state_trace (uncaught y ∷ []) s)
@@ -283,7 +293,7 @@ then_o r k = bind_step r k
 -- The state a top-level statement starts in (#2876): at the store's newest version, as 1.14 runs each
 -- top-level statement in the latest world (`docs/design/world-age.md`).
 abbrev pub latest : State → State
-latest s = record { globals = State.globals s; trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.version s; version = State.version s; seals = State.seals s }
+latest s = record { globals = State.globals s; trace = State.trace s; defs = State.defs s; heap = State.heap s; at = State.version s; version = State.version s; seals = State.seals s; replies = State.replies s }
 
 -- What a statement after another starts from: a top-level one (`top`) from the newest version (`latest`),
 -- one in a block from where the one before left.
@@ -330,7 +340,7 @@ values ev other s = (ok [], s)
 -- The tree evaluator's state seen as a store (#3426): its definitions and heap, its start seals and Main's
 -- bindings; it holds no user module and no Base binding of its own, and Main sees nothing by name. A global is
 -- assigned by `set_global`; one with a type to check, which it never holds (each is of type `Any`, #3728), is
--- refused (R2515); a print is emitted.
+-- refused (R2515); a print is told, and throws if its write fails (#3710).
 abbrev pub state_view : rf.View State
 state_view = record {
   defs_heap = state_dh;
@@ -341,7 +351,7 @@ state_view = record {
   main_pairs = λ t. [];
   assign_global = λ k x v t. set_global x v t;
   store_typed = λ a t. (thrown (refused 2515), t);
-  write_printed = λ bs t. emit t bs;
+  write_printed = told;
   world = State.version;
 }
 
@@ -542,7 +552,7 @@ abbrev pub declare_t : List ℕ → State → State
 declare_t n s = elim (named_module n) [
   | some m ↦ latest s
   | none ↦ record { globals = declb (t_stamp s) n (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s;
-      at = t_bumped n s; version = t_bumped n s; seals = State.seals s }
+      at = t_bumped n s; version = t_bumped n s; seals = State.seals s; replies = State.replies s }
 ]
 
 -- Where `x = v` declares `x` (#3538, layers 4 and 5), as rc2 does where lowering reaches `v`'s value: after
@@ -607,6 +617,11 @@ eval (suc f) (quoted e) s = (thrown (refused 2513), s)
 eval (suc f) (global_ref m t sp) s = (thrown (refused 2514), s)
 eval (suc f) (app g a) s = elim (head_of g) [ | none ↦ (thrown unsupported, s) | some h ↦ node (eval f) h (app g a) s ]
 
--- A program: its outcome and its output, from no globals and the builtin definitions.
+-- A program under a stream of replies (#3710): its outcome and its output, from no globals and the builtin
+-- definitions.
+abbrev pub run_on : List bd.Wrote → ℕ → Expr → Outcome × List ℕ
+run_on ws fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = ws }) in (r.0, out_of r.1)
+
+-- A program, each of its writes written.
 abbrev pub run : ℕ → Expr → Outcome × List ℕ
-run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals }) in (r.0, out_of r.1)
+run fuel e = let r = eval fuel e (record { globals = []; trace = []; defs = start_defs; heap = []; at = START_VERSION; version = START_VERSION; seals = start_seals; replies = [] }) in (r.0, out_of r.1)
