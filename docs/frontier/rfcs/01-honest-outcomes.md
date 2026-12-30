@@ -1,7 +1,9 @@
 # RFC 01: A limit ends the run, and no program sees it
 
-> **Proposed, second version,** 2026-12-29, against `main` at `e287c9f27`. It replaces [the first][v1]. How limits are
-> set is in RFC 12 (#3534). Tracking issue: #1454.
+> **Second version. The maintainer said yes on 2026-12-30,** with three changes that are in the text now: the evaluators
+> that run syntax trees are under the same law, a failed allocation is no limit, and the check on replies stays whatever
+> is known of a binding (decision 3). Written against `main` at `e287c9f27`, with the trees and memory as of
+> `4d69d33fc`. It replaces [the first][v1]. How limits are set is in RFC 12 (#3534). Tracking issue: #1454.
 
 *Julia means 1.14.0-rc2. **Proved**: accepted by AnTT without holes. **Ran**: seen on some programs. **Read**: from
 the source. AnTT is the proof checker; IR is the intermediate code that Verne lowers a program to.*
@@ -17,7 +19,10 @@ A run of Verne can stop for two reasons that Julia doesn't have:
 - **Verne refuses,** because it doesn't support something. A missing feature isn't a limit: there is no number to
   raise.
 
-This RFC gives [six decisions](#decisions) about both.
+**Running out of memory is neither.** A program asks for memory, and the answer may be no. A Julia program can see that
+answer and go on ([below](#memory-that-runs-out-is-an-answer)).
+
+This RFC gives [six decisions](#decisions) about limits and refusals.
 
 ## The rule
 
@@ -25,31 +30,35 @@ This RFC gives [six decisions](#decisions) about both.
 2. With a larger limit, a run that had ended in another way ends in the same way, with the same output.
 3. A run that did end at the limit had printed a beginning of what the longer run prints.
 
+The rule holds for every evaluator, those that run syntax trees included.
+
 Points 2 and 3 compare runs of the same code from the same state that get the same replies from outside, to writes as
-well as to foreign calls. If one write succeeds and the same write fails in the other run, the program may take
-different paths.
+well as to foreign calls and allocations. The host's code that gives these replies is the *binding*. If one write
+succeeds and the same write fails in the other run, the program may take different paths.
 
 `try` is what could have broken this. Were a limit catchable, a program could answer 1 with little room and 2 with more.
 
 **Point 1 is on `main`.** Two evaluators run the IR: the recursion, which keeps waiting calls on the native stack, and
-the machine, which keeps them as data. Both use [`catches_kind`][catch]. It excludes `Unsupported` (including [coded
-and foreign refusals][kinds]), fuel exhaustion and call-depth overflow. A failed write in the binary raises a
-catchable `IOError` at the write (#3370). The [report][report] then names the place that refused by a code, or the
-foreign function, or says just "not supported by verne yet".
+the machine, which keeps them as data. Both use [`catches_kind`][catch], and so does [`reval`][handled], the one that
+runs lowering's syntax trees. The other one for trees, `eval`, runs no `try`. The test excludes `Unsupported`
+(including [coded and foreign refusals][kinds]), fuel exhaustion and call-depth overflow. A failed write in the binary
+raises a catchable `IOError` at the write (#3370). The [report][report] then names the place that refused by a code,
+or the foreign function, or says just "not supported by verne yet".
 
 ## What is proved
 
 | Claim | Status | What it doesn't say |
 |---|---|---|
-| Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on [#3551][limits] for the same replies in both runs, also when a write fails | anything about the evaluators that run syntax trees, about source text, or about two runs that the system answers differently |
+| Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on [#3551][limits] for the same replies in both runs, also when a write fails | anything about source text, or about two runs that the system answers differently |
+| The evaluators that run syntax trees end as the machine does, with the same output, under every binding that keeps the laws for bindings | proved on `main` (#3844), for [`reval`][trees] and for [`eval`][evalagrees]. So what the row above says of the machine's ending goes for theirs. `eval` has [a fuel lemma of its own][evalmono] too | anything about a tree that runs out of its own fuel, which counts nesting, or about what lowering's theorem leaves out, calls into method bodies among it (RFC 04) |
 | A settled parse stays the same at greater depth | proved [on `main`][parse] | |
 | A host's budget, counted in turns of the machine (a turn runs one IR statement or serves one request): the cut run printed a beginning of the full run's output | proved, for one run and for a whole file, on [`napes/664/budget`][budget]. It has to be moved to today's `main` | that the cut falls on exactly turn `N`; anything about time or memory |
 | A host that stops before a move stops in a state the run visits | proved on [#2247's machine][host] | needs a port to today's turns and requests |
 
-`main` has [the fuel lemma without method bodies][mono]. #3551 was checked against `b0ff74eaa`. It needs a port after
-#3379, the rework of the evaluator. The [entry points that the binary uses][told] now describe a run by the replies it
-got ([`Relayed`][relay]). They say that some replies explain the run. To compare two runs, the port must give both the
-same ones.
+`main` has [the fuel lemma without method bodies][mono]. #3551 was checked against `b0ff74eaa`. It needs a port to
+today's `main`, where #3379, the rework of the evaluator, is done. The [entry points that the binary uses][told] now
+describe a run by the replies it got ([`Relayed`][relay]). They say that some replies explain the run. To compare two
+runs, the port must give both the same ones.
 
 **Output** here is what the program tried to write, without the final error report. What arrived is another matter. A
 [law for the bytes that stdout accepted][accepted] is proved on #3551 too, if the host's log [keeps exactly those
@@ -61,9 +70,29 @@ got out. That the binary's whole session follows the replies is read from the co
 - **Nothing yet covers the way from source text to output.** The parser has its law and the run has its law. Lowering
   lies between them with a limit of its own, [how deep a type may nest][curly], and has no such law.
 - **The ending doesn't say why.** A [foreign reply][reply] may still throw any exception. [`taken`][taken] passes it
-  through. So a *binding*, the host's code that answers requests, can report exhaustion with fuel left (#3647), or
-  overflow at every depth (#3551, `reply-overflow`). A reply that refuses is no problem: the run then ends with a
-  refusal that names the foreign function.
+  through. So a binding can report exhaustion with fuel left (#3647), or overflow at every depth (#3551,
+  `reply-overflow`). Decision 3 closes this. A reply that refuses is no problem: the run then ends with a refusal that
+  names the foreign function.
+
+### Memory that runs out is an answer
+
+A new object is a request to the binding, and "out of memory" is one of the possible replies ([ADR 0010, case
+0004][alloc]). In Julia this is an `OutOfMemoryError`. A program may catch it, and some allocate just to see whether it
+works. On rc2 the failure of `zeros(UInt8, 2^50)` in a `try` is caught, and the program goes on (ran). So a failed
+allocation is a reply like a failed write, and no limit in the sense of the rule.
+
+- **A program that never catches it** ends with Julia's uncaught error, `OutOfMemoryError()`, and not with a limit
+  of Verne's.
+- **`main` doesn't do this yet.** Only a new mutable object [asks the binding][ask] (#2881). If the reply is "out of
+  memory", [the run ends][grant] with the refusal R4832, because Verne has no `OutOfMemoryError` yet. #3601 makes it
+  throw. If the memory of Verne's own process runs out, the process dies without a message (#1737).
+
+**What stays open.** Most programs never probe, and still they behave differently with less memory: they end in an error
+where they would have given an answer. Point 2 doesn't exclude that, since the two runs got different replies. It
+matters for transformations too. One that drops an allocation also drops its possible failure, so the new program may
+go on where the old one threw. A proof that a pass keeps a program's meaning therefore needs a condition: every
+allocation is granted. `main` has it as [`alloc_succeeds`][succeeds]. What such a pass promises when memory does run out
+is not settled here (#3687).
 
 ## Where Julia stands
 
@@ -86,15 +115,25 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
 
 ## Decisions
 
-1. **A limit ends the run, and no handler sees it.** Otherwise a finished answer could depend on the limit.
+1. **A limit ends the run, and no handler sees it,** in every evaluator. Otherwise a finished answer could depend on
+   the limit.
 2. **A limit of Verne's is no Julia exception,** although the depth limit ends with Julia's text (#1255).
    A `StackOverflowError()` thrown by the program itself must be catchable once Verne has that type.
-3. **Only Verne may say that a limit was reached.** At [the reply boundary][taken], use `catches_kind` to turn a
-   foreign throw that no handler may see into a refusal that names the foreign function. The check isn't built yet. We
-   prefer it to a law that every binding must keep (#3647), because then nobody has to prove anything about a binding
-   first.
+3. **Only Verne may say that a limit was reached. The check for this is always there.** At [the reply
+   boundary][taken], `catches_kind` turns a foreign throw that no handler may see into a refusal that names the foreign
+   function. With some bindings such throws really happen, so the code has to handle them. The check isn't built yet.
+   - **What may be known of a binding is a regime, and no law that every binding must keep.** A *regime* is a condition
+     on a binding's replies. #3647's says that no reply claims a limit. Under it the refusal of the check provably never
+     happens, so a proof across a foreign call may leave that outcome out. Regimes are one family, planned in
+     [#3687][regimes].
+   - **For a real binding outside Verne, a regime may be trusted instead of proved.** Whoever embeds Verne states it, as
+     part of the environment they build, for instance for Verne in WebAssembly. A Julia program can neither state nor
+     read one. If a trusted regime is wrong, the check makes a visible refusal of it, and no wrong run.
+   - **Only a proved regime may remove the check,** as a bounds check goes once it is proved to hold. A trusted one
+     never does.
 4. **A new limit comes with its law.** Whoever adds one shows points 1 to 3 for it. The next candidate is the memory of
-   waiting calls (#2214). A limit that can't have the law, such as wall-clock time, belongs to the host and not to the
+   waiting calls (#2214). What a program allocates is no candidate, because a failed allocation is a reply that the
+   program may catch. A limit that can't have the law, such as wall-clock time, belongs to the host and not to the
    meaning of a program.
 5. **One budget for a whole run is the host's, counted in machine turns** (#664). The proposed `verne --budget N FILE`
    counts through calls, statements and included files. Fuel can't serve for this, because a call's steps aren't taken
@@ -107,11 +146,13 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
 
 | Step | What it is | When |
 |---|---|---|
-| **1. The law for whole runs** | #3551: proofs only | after #3379 |
-| **2. The check on replies** (decision 3) | one case where a reply is taken, in the specification and in the code, so that a reply can't pass for a limit | after step 1; it touches files of #3379 |
+| **1. The law for whole runs** | #3551: proofs only | now; #3379 is done |
+| **2. The check on replies** (decision 3) | one case where a reply is taken, in the specification and in the code, so that a reply can't pass for a limit; then #3647's regime, under which the case is dead | after step 1 |
 | **3. The budget** | the branch, moved to today's session, in which a write can fail. It counts turns across calls and included files | on its own |
 | **4. `docs/SPEC.md`** | [line 287][spec] still counts the depth limit among Julia's errors | with step 1 |
 | **5. From source to output** | a law for lowering's type depth, then all of them in one statement | after 1; how much work it is, isn't known |
+| **6. The trees under every binding** | both tree evaluators take any binding, also a live one, and keep all its laws, with none left out for them | #3852 |
+| **7. `OutOfMemoryError`** | a refused allocation throws it, in place of R4832 | #3601 |
 
 Two gaps are left. The evaluator's usual entry points take the depth of calls from the binary's profile, and lowering
 the depth of types, whatever the host chose (#1727, RFC 12). And the memory of waiting calls has no limit (#2214).
@@ -124,6 +165,14 @@ the depth of types, whatever the host chose (#1727, RFC 12). And the memory of w
 - **Exceptions are values:** built. A program's own object travels as [`thrown_value`][value].
 
 [v1]: https://github.com/crutcher/verne/blob/b08fa24ea/docs/frontier/rfcs/01-honest-outcomes.md
+[alloc]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0004-allocation.md
+[ask]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1882-L1885
+[grant]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/EvalIr.antt#L1376-L1385
+[succeeds]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/eval/specs/Foreign.antt#L305-L311
+[handled]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Reval.antt#L639-L646
+[trees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/TreesAgree.antt#L105-L126
+[evalagrees]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/EvalAgrees.antt#L76-L82
+[evalmono]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/proofs/EvalFuel.antt#L298-L299
 [catch]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L189-L200
 [kinds]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/base/specs/Lib.antt#L390-L396
 [limits]: https://github.com/crutcher/verne/blob/bd9bfd6d2/crates/verne/eval/lemmas/Limits.antt#L461-L475
@@ -140,6 +189,7 @@ the depth of types, whatever the host chose (#1727, RFC 12). And the memory of w
 [curly]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Desugar.antt#L515-L516
 [reply]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L78-L83
 [taken]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Foreign.antt#L548-L558
+[regimes]: https://github.com/crutcher/verne/issues/3687#issuecomment-8235260027
 [nothrow]: https://github.com/JuliaLang/julia/blob/v1.14.0-rc2/base/expr.jl#L717-L719
 [sem]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/semantics/README.md?plain=1#L15
 [spec]: https://github.com/crutcher/verne/blob/e287c9f27/docs/SPEC.md?plain=1#L287
