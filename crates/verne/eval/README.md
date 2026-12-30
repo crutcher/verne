@@ -155,6 +155,12 @@ E2's effects, each a condition on how a call ends from how it started (`Post`, t
 | `lift-nothrow` | **`nothrow` through calls**: from each statement's step alone, given calls that throw nothing catchable. |
 | `KeptBy`, `lift-kept` | A measure of the machine as at the start; through calls, from facts at the places that keep it and each step. |
 | `HeapKept`, `HandlersKept` | `heap_kept` (the heap's length) and `handlers_kept` (the open handlers): `KeptBy` cases. |
+| `LogGrew`, `Logged` | Through the recording binding (`Interaction.recorded`): the log at a call's end is the start's and exchanges of a kind `X`. |
+| `Quiet`, `NoForeign`, `AsksNew` | `quiet` (no event told; asks free), no foreign request, no ask but for a new cell: `Logged` of `Untold`, `NoCall`, `NewOnly`. |
+| `loggrew-closed`, `loggrew-mono`, `loggrew-same`, `lift-logged` | `LogGrew X` is a preorder, widens with `X`, holds of an unchanged log; through calls as `lift-kept`. |
+| `told_m-recorded`, `told_m-silent` | A step's telling adds told events alone (`Unasked`), and none when the step wrote none (any binding). |
+| `ask_of`, `answered-logged`, `run_control-logged`, `step_with-logged` | A question adds its one ask (`ask_of`); a step adds its telling's, then its callee's or its ask (`AsksIn X`). |
+| `has-logged`, `has-quiet`, `has-noforeign`, `has-asksnew`, `CallsIn`, `RunsLogged`, `after-with` | **A body set says only `X`**: the bodies `B`, which every call stays in (`CallsIn`), when each of their steps' telling and asks do; the three effects from each step's events or asks alone. |
 
 ## Exported lemmas (`lemmas/Lift.antt`, #3907)
 
