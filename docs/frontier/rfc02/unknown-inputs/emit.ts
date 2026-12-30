@@ -1,8 +1,9 @@
+import { layout } from "./shapes";
 // bun flatten.ts FUNCTION Module [--image ImageModule] [--source FILE.jl] [--loop FUNCTION:LINE]
 // Explore with abstract words and addresses. At every cut, emit an equation
 // for the actual state. Only the checker can decide whether those cuts suffice.
 import { args, batchTests, dispatch, floatTerms, entryLayout, event as selectedEvent, fun, helpers,
-  id, image, job, loopNumber, loopOnly, number, windowed } from "./input";
+  id, image, job, callee, loopNumber, loopOnly, number, windowed } from "./input";
 import { fail, items, lit, nice, shape, show, type T } from "./terms";
 import { ask, generate, query, questions, ScanLimit } from "./checker";
 import { prefixes } from "./prefix";
@@ -10,6 +11,7 @@ import { allocate, lookup, store, type History } from "./history";
 
 const began = performance.now();
 let { heads, keep, label, method, specialized } = entryLayout;
+if (layout) heads = [];
 let N = entryLayout.code.length;
 const list = (xs: (number | string)[]) => xs.length ? `[ ${xs.join(", ")} ]` : "[]";
 const terms = (...parts: string[]) => parts.filter(Boolean).join(" ");
@@ -35,12 +37,12 @@ const carriesVector = (v: T): boolean =>
   (v.op === "ref" && refNames.includes(v.args[1]!.op)) || v.args.some(carriesVector);
 const names = ["a", "b"];
 const scalars = args.filter(a => a.kind === "word" || a.kind === "uint" || a.kind === "bool" || a.kind === "char");
-const words = scalars.map(a => a.name);
-const paramsOf = scalars.some(a => a.kind === "bool")
+const words = layout?.names ?? scalars.map(a => a.name);
+const paramsOf = layout?.params ?? (scalars.some(a => a.kind === "bool")
   ? scalars.map(a => group([a.name], a.kind === "bool" ? "Bool" : "ℕ")).join(" ")
-  : group(words, "ℕ");
+  : group(words, "ℕ"));
 type Choices = Record<string, string>;
-const argList = (probe: boolean, choices: Choices = {}) => list(args.map(a => {
+const argList = (probe: boolean, choices: Choices = {}) => list(layout?.values ?? args.map(a => {
   if (a.kind === "word") return `i ${a.name}`;
   if (a.kind === "uint") return `bits UInt64 ${a.name}`;
   if (a.kind === "char") return `bits Char ${a.name}`;
@@ -49,7 +51,8 @@ const argList = (probe: boolean, choices: Choices = {}) => list(args.map(a => {
   const n = vectors.indexOf(a);
   return "vector_at " + (probe ? refNames[n] : names[n] + ".front.p");
 }));
-const call = (probe: boolean, choices?: Choices) => `calls ${probe ? "(record w { below = [] })" : "w"} g (fn ${number}) ${argList(probe, choices)}`;
+const rest = (w: string) => layout?.rest(w) ?? w;
+const call = (probe: boolean, choices?: Choices) => `calls ${rest(probe ? "(record w { below = [] })" : "w")} g (${callee}) ${argList(probe, choices)}`;
 type Box = { ty: string; size?: string };
 let box: Box | undefined = boxes[0] && { ty: boxes[0].ty };
 const local = () => box?.size !== undefined;
@@ -139,7 +142,8 @@ type End =
   | { kind: "test"; id: number; cond: string; yes: Tree; no: Tree; input?: (main: boolean) => string }
   | { kind: "read"; after: (s: string) => string; proof: (s: string) => string; next: Tree }
   | { kind: "jump"; to: string; nums: string[]; loose: string[]; mem: Memory }
-  | { kind: "exit"; answer: string; mem: Memory; depth?: number };
+  | { kind: "exit"; answer: string; mem: Memory; depth?: number }
+  | { kind: "open" };
 
 const substitute = (s: string, c: Context) => {
   let size = 0;
@@ -190,7 +194,7 @@ function scan(c: Context, first: boolean): [number, T, number, T?] {
   if (batchTests) {
     const batch = () => unpack(ask(`${h?.def ?? ""}
 abbrev question : ${params} → Batch
-question ${vars} = branches_with ${floatTerms} (checked image.defs without_method exclusions) ${batchSize} ${!first} ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
+question ${vars} = ${layout ? "branches_layout true" : "branches_with"} ${floatTerms} (checked image.defs without_method exclusions) ${batchSize} ${!first} ${c.depth} ${wrapper?.depth ?? 1} ${list(seeking ? [] : heads)} ${list(keep)} ${fs} (${c.state})
 `));
     // A single path can fit where the tree of its continuations cannot.
     // Retry only a resource refusal. Keep the smaller queries from here on.
@@ -206,7 +210,26 @@ question ${vars} = scan (checked image.defs without_method exclusions) 650 ${!fi
 `);
 }
 
+// With --shapes a path that can't be followed is left open, with the reason and
+// the tests that lead to it. The plain function is none there, so the theorem
+// holds for the other arguments and says nothing about these.
+const open: string[] = [];
+const seconds = Number(process.env.SCAN_SECONDS ?? 0);
 function explore(c: Context, first = true, count = 0, level = 0): Tree {
+  if (!layout) return pursue(c, first, count, level);
+  try {
+    if (seconds && performance.now() - began > 1000 * seconds) fail("no time left");
+    return pursue(c, first, count, level);
+  } catch (e) {
+    const why = e instanceof ScanLimit ? e.message : e instanceof Error && e.message.startsWith("stops: ") ? e.message.slice(7) : undefined;
+    if (why === undefined) throw e;
+    const tests = [...c.facts].map(([t, b]) => (b === "false" ? "not " : "") + "(" + t + ")").join(" and ");
+    open.push(why.replace(/\s+/g, " ").slice(0, 200) + (tests ? " WHEN " + tests : ""));
+    if (process.env.TRACE) console.error("open:", open.at(-1)!.slice(0, 400));
+    return { moves: count, end: { kind: "open" } };
+  }
+}
+function pursue(c: Context, first: boolean, count: number, level: number): Tree {
   if (questions > 240 || level > 120)
     fail(`too many paths or pauses (${questions} queries, depth ${level})`);
   const [k, event, depth, next] = scan(c, first);
@@ -284,6 +307,7 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       return { moves: moves + 1, end: { kind: "test", cond, yes: child(true), no: child(false), id: level } };
     }
     case "create": {
+      if (layout) fail("path allocates");
       if (box || vec) fail("cannot allocate beside a caller object or a box carried around a loop");
       const xs = items(z).map(cell => {
         if (cell.op !== "some") fail("object with an uninitialized field");
@@ -405,7 +429,7 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       let answer: string;
       const j = x.op === "ref" ? refNames.indexOf(x.args[1]!.op) : -1;
       const destination = vec && j >= 0;
-      if (x.op === "ref" && !destination)
+      if (x.op === "ref" && !destination && !layout)
         fail("only an input vector can be returned by reference. Return a word field to keep a box local.");
       if (j === 1 && !dual) throw needBoth;
       if (vectorReturn !== undefined && (vectorReturn !== destination || (destination && returnedRef !== names[j])))
@@ -422,9 +446,11 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
         answer = terms("returned", n === 0n ? "false" : n === 1n ? "true" : substitute(word(x), c), box ? m.value : "");
       }
       else answer = x.op === "bits" && shape(x.args[0]!) === "named(16,empty)" ? `i ${substitute(word(x), c)}` : substitute(show(nice(x)), c);
+      if (layout) answer = answer.replace(/\b(start|sym)\b/g, "S.$1");
       return { moves: moves + 1, end: { kind: "exit", mem: m, answer } };
     }
     case "raised": {
+      if (layout) fail("throws " + (show(nice(y)).match(/named \d+/g) ?? [y.op]).slice(0, 2).map(t => image.match(new RegExp("^(\\S+) = " + t + " ", "m"))?.[1] ?? t)[0]);
       if (y.op === "bits" && shape(y.args[0]!) === "named(16,empty)") {
         outcomes.add("thrown");
         return { moves, end: { kind: "exit", mem: m, depth, answer: `thrown ${substitute(word(y), c)}` } };
@@ -509,12 +535,13 @@ function plain(t: Tree, fuel: string): string {
     case "read": return plain(e.next, fuel);
     case "test": return `cond (${e.cond}) (${plain(e.yes, fuel)}) (${plain(e.no, fuel)})`;
     case "jump": return terms(`from${e.to}`, fuel, ...e.nums, contents(e.mem.value, e.mem.right));
+    case "open": return "none";
     case "exit": return `some (${answer(e)})`;
   }
 }
 
 const postArgs = () => terms("w g", (vec ? names.slice(0, vectors.length) : boxes.length ? ["loc"] : []).join(" "), dual ? "same" : "");
-const post = () => apply("Post", postArgs());
+const post = () => layout ? apply("Post", rest("w"), "g") : apply("Post", postArgs());
 const invariant = (value: string, heap: string) => dual ? `Both a b same ${value} ${value === "out" ? "other" : "zs"} w.heap ${heap}` : box ? `${local() ? "Extra" : "Holds"} ${box.ty} ${loc()} ${value} w.heap ${heap}` : `Tracks a ${value} w.heap ${heap}`;
 const mutates = () => writes || dual || !!box;
 const output = (s: string) => mutates() ? `(h : Map Obj) × ${invariant(vec ? "out" : "last", "h")} × (${s})` : s;
@@ -554,7 +581,7 @@ function cost(node: Tree, fuel: string): string {
     case "test": return `cond (${e.cond}) (${n} + (${cost(e.yes, fuel)})) (${n} + (${cost(e.no, fuel)}))`;
     case "read": return `${n} + (${cost(e.next, fuel)})`;
     case "jump": return terms(`${n} + ticks${e.to}`, fuel, ...e.nums, contents(e.mem.value, e.mem.right));
-    case "exit": return String(n);
+    case "open": case "exit": return String(n);
   }
 }
 
@@ -586,6 +613,7 @@ ${branch(false)}
       const elapsed = terms(`ticks${e.to}`, fuel, ...e.nums, contents(e.mem.value, e.mem.right));
       return step(at(h, e.mem, vars), "refl", elapsed, `path${h.key} ${fuel} ${proofArgs()} ${proofHead(h, e.mem, vars)} z ${hyp}`);
     }
+    case "open": return `empty_case z ${hyp}`;
     case "exit": {
       const last = e.depth ? `(upto ${e.depth} (task_of (moved ${node.moves} ${s})).stack, refl, refl, refl)` : "refl";
       const witness = mutates() ? `(${e.mem.heap}, ${e.mem.has}, ${last})` : last;
@@ -632,6 +660,7 @@ function trackWord(node: Tree, debt: boolean, j = 0): string {
       return through(node, `at${e.to} world ${vars}`, "refl", `loop${e.to} k ${vars}`);
     }
     case "exit": return `R.done ${s} (${e.answer}) ${budget} ${n} refl`;
+    case "open": return fail("a path is left open");
     case "read": return fail("cannot compile a heap access as a word operation");
   }
 }
@@ -663,7 +692,7 @@ ${indent(indent(trackWord(entry, false)))}
 function build() {
   const signature = terms(locations(), paramsOf);
   const vars = terms(...names.slice(0, vectors.length), ...words);
-  const choice = `elim ((checked image.defs without_method exclusions).choose image.defs (now_in image) (each looked_up (fn ${number} ∷ ${argList(false)}))) [ runs j _ ↦ some j | _ ↦ none ]`;
+  const choice = `elim ((checked image.defs without_method exclusions).choose image.defs (now_in image) (each looked_up (${callee} ∷ ${argList(false)}))) [ runs j _ ↦ some j | _ ↦ none ]`;
   if (dispatch) {
     const selected = ask(`abbrev question : ${signature} → Option ℕ
 question ${vars} = ${choice}
@@ -680,10 +709,11 @@ question ${vars} = ${choice}
     outcomes.clear();
     entry = discover();
   }
+  if (entry?.end.kind === "open") fail(open[0]!);
   const all = [...found.values()];
   if (installed.size && (mutates() || history)) fail("recorded reads need a read-only heap");
   const pureParams = terms(dataParams(), paramsOf), pureArgs = terms(...initial(), ...words);
-  const machine = objectMode() ? `Runs ${post()} z` : "Back w g z";
+  const machine = objectMode() ? `Runs ${post()} z` : `Back ${rest("w")} g z`;
   const equations = (count: boolean) => block(all.map(h => {
     const vars = terms(...h.nums, contents(current()));
     const name = (count ? "ticks" : "from") + h.key;
@@ -706,7 +736,7 @@ ${loops}`;
 pub selected : ${signature} → ${choice} ≡ some ${selectedEvent}
 selected ${vars} = refl
 
-` : ""}-- The plain function. None means that the fuel ran out.
+` : ""}${open.map(o => "-- Left open: " + o + "\n").join("")}-- The plain function. None means that the fuel ran out${open.length ? ", or that the path is left open" : ""}.
 ${answerDef()}
 ${equations(false)}
 abbrev pub plain : ℕ → ${pureParams} → Option ${type()}
@@ -729,7 +759,7 @@ ${indent(follow(entry, "f"))}
 pub computed : (f : ℕ) ${proofEnv()} (z : ${type()})
     → plain f ${pureArgs} ≡ some z → ${machine} (${call(false)})
 computed f ${proofArgs()} z eq = (moves f ${pureArgs}, measured f ${proofArgs()} z eq)
-${objectMode() || installed.size ? "" : "\n" + converse(entry, all)}`;
+${layout || objectMode() || installed.size ? "" : "\n" + converse(entry, all)}`;
 }
 let writes = false;
 generate(job.cuts || job.calls ? prefixes : build);
