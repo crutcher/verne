@@ -288,10 +288,11 @@ Apply `out_of_calls` to the premise because a callee's fuel failure comes back
 as `exhausted`. The equality keeps the raw result and the entire final frame,
 even when a call failed. `loaded_more` specializes this to `run_alone`.
 
-## Exported lemmas (`lemmas/Terminates.antt`, `lemmas/TerminatesExamples.antt`, #3931)
+## Exported lemmas (`lemmas/Terminates.antt`, `lemmas/AnyBinding.antt`, `lemmas/TerminatesExamples.antt`, #3931)
 
-That a body terminates, and what a pass may take from it: `Rattle.eval.specs.Lemmas.Terminates`. All of it is through any
-binding.
+That a body terminates, and what a pass may take from it: `Rattle.eval.specs.Lemmas.Terminates`. Each lemma speaks of one
+binding `fa` and one program's method bodies `bs`, both arbitrary; a start holds the binding's state. `AnyBinding` compares
+runs through two bindings.
 
 | Name | Says |
 |---|---|
@@ -299,11 +300,14 @@ binding.
 | `never`, `never-terminates` | The rule that refutes it: places that no step leaves, given calls that end at a limit, so every run ends at one. |
 | `callee`, `step-one` | The one body that a step runs, and its start; runners that agree there make the same step. |
 | `cut-off`, `cut-after` | A step whose call ended at a limit ends there: no `catch` takes a limit. |
-| `computed-ahead` | For a call computed ahead (#3919): if the call's body once ran to an end, then at any other limits the statement does what that answer does, or a limit ends the program there. |
+| `computed-ahead` | For a call computed ahead (#3919): if the call's body once ran to an end, then at any other limits the statement does what that answer does, or a limit ends the program there. The run ahead has the same binding, the same state of it, and the call's own frame and process. |
+| `any-binding` (`AnyBinding`) | A run that asks its binding nothing and tells it nothing is the same run through every binding, from any state of it: the same ending and machine, and the state left as it was. The evidence is one run, recorded (`Interaction.recorded`), whose log stayed empty. |
+| `folded-anywhere` (`AnyBinding`) | `computed-ahead` with that run, for a fold at compile time (#3919): the run ahead may have had another binding. It still starts from the call's own frame and process; for another process the call has to be `:consistent` (#3918). |
 | `not-held-up` | For a statement removed (#3917): if its call's body terminates, then from some limits on the statement does what the one answer does; below them it does the same, or a limit ends the program there. |
 
 `TerminatesExamples` has the first programs: `pred-ends` (no call), `down-ends` (`down`, and `ev` and `od`, which call each
-other), `count-ends` (a `while` loop), and the refutations `r-refuted` (`r() = r()`) and `spin-refuted` (`while true end`).
+other), `count-ends` (a `while` loop), `down-anywhere` (`down(3)` through every binding), and the refutations `r-refuted`
+(`r() = r()`) and `spin-refuted` (`while true end`).
 
 ## Exported lemmas (`lemmas/Output.antt`, #3370)
 
