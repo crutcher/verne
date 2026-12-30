@@ -119,13 +119,21 @@ pub fn import_read(l: Option<(u64, u64)>, j: u32, m: &[u8], us: &[UserModule], b
     if j >= 3 {
         let i = (j - 3) as usize;
         if i < us.len() {
-            return match seen_kind(&look_of(l, m, &us[i].globals)) {
+            let s = look_of(l, m, &us[i].globals);
+            return match seen_kind(&s) {
                 Some(k) => match held(k) {
                     Some(v) => Outcome::Ok(v),
                     None => Outcome::Thrown(Exception::Refused(4113)),
                 },
                 None => {
-                    if is_sys(&us[i]) { Outcome::Thrown(Exception::Refused(4119)) } else { Outcome::Thrown(Exception::Refused(4113)) }
+                    // A target rc2 backdates at the reader's version, refused as a plain read's is (#3812).
+                    if backdated(&s) {
+                        Outcome::Thrown(Exception::Refused(4126))
+                    } else if is_sys(&us[i]) {
+                        Outcome::Thrown(Exception::Refused(4119))
+                    } else {
+                        Outcome::Thrown(Exception::Refused(4113))
+                    }
                 }
             };
         }
@@ -255,12 +263,14 @@ fn offered(l: Option<(u64, u64)>, n: &[u8], us: &[UserModule], j: usize, s: &[u8
     ensures { result ≡ md.offered l n.now us.now j s.now }
 {
     if j < us.len() {
-        match seen_kind(&look_of(l, n, &us[j].globals)) {
+        let f = look_of(l, n, &us[j].globals);
+        match seen_kind(&f) {
             Some(k) => match held(k) {
                 Some(v) => Outcome::Ok(v),
                 None => Outcome::Thrown(Exception::UndefVarError(n.to_vec(), VarScope::Implicit(Box::new(s.to_vec()), 0))),
             },
-            None => Outcome::Thrown(Exception::Refused(4105)),
+            // One rc2 backdates at the reader's version, refused as a plain read's is (#3812).
+            None => if backdated(&f) { Outcome::Thrown(Exception::Refused(4126)) } else { Outcome::Thrown(Exception::Refused(4105)) },
         }
     } else {
         Outcome::Thrown(Exception::Refused(4105))
@@ -767,11 +777,27 @@ fn sure(o: Outcome) -> Outcome
     }
 }
 
-/// `isdefined(Main, :n)` (`md.main_defined`).
-fn main_defined(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.main_defined n.now gs.now bg.now }
+/// What `isdefined` (`d` true) and `isconst` (`d` false) say of a binding found at a version where rc2
+/// backdates it (`md.backdated_is`, #3812): a constant made after the version is defined there but not yet
+/// constant; an import made after it is refused (R4126).
+fn backdated_is(d: bool, s: &Seen) -> Outcome
+    ensures { result ≡ md.backdated_is d s.now }
 {
-    match find(gs, n) {
+    match s {
+        Seen::Before(crate::process::PartKind::Constant(_), _) => Outcome::Ok(Value::Bool(d)),
+        _ => Outcome::Thrown(Exception::Refused(4126)),
+    }
+}
+
+/// `isdefined(Main, :n)` at version `l` (`md.main_defined`, #3812).
+fn main_defined(l: Option<(u64, u64)>, n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.main_defined l n.now gs.now bg.now }
+{
+    let s = look_of(l, n, gs);
+    if backdated(&s) {
+        return backdated_is(true, &s);
+    }
+    match seen_kind(&s) {
         Some(BindingKind::Imported(j, m, _)) => defined_of(import_read(None, j, &m, &[], bg)),
         Some(k) => match held(k) {
             Some(_) => Outcome::Ok(Value::Bool(true)),
@@ -781,11 +807,15 @@ fn main_defined(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
     }
 }
 
-/// `isdefined` of a `baremodule`'s global (`md.bare_defined`).
-fn bare_defined(n: &[u8], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.bare_defined n.now gs.now }
+/// `isdefined` of a `baremodule`'s global at version `l` (`md.bare_defined`, #3812).
+fn bare_defined(l: Option<(u64, u64)>, n: &[u8], gs: &[Global]) -> Outcome
+    ensures { result ≡ md.bare_defined l n.now gs.now }
 {
-    match find(gs, n) {
+    let s = look_of(l, n, gs);
+    if backdated(&s) {
+        return backdated_is(true, &s);
+    }
+    match seen_kind(&s) {
         Some(BindingKind::Imported(j, m, _)) => defined_of(import_read(None, j, &m, &[], &[])),
         Some(k) => match held(k) {
             Some(_) => Outcome::Ok(Value::Bool(true)),
@@ -795,15 +825,15 @@ fn bare_defined(n: &[u8], gs: &[Global]) -> Outcome
     }
 }
 
-/// `isdefined(M, :n)` for module `k` (`md.module_defined`).
-fn module_defined(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.module_defined k n.now gs.now us.now bg.now }
+/// `isdefined(M, :n)` for module `k` at version `l` (`md.module_defined`, #3812).
+fn module_defined(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.module_defined l k n.now gs.now us.now bg.now }
 {
     if k == 0 {
         if via_using(n, 0, gs, us) {
             return Outcome::Thrown(Exception::Refused(4107));
         }
-        return main_defined(n, gs, bg);
+        return main_defined(l, n, gs, bg);
     }
     if k >= 3 {
         let j = (k - 3) as usize;
@@ -815,19 +845,23 @@ fn module_defined(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Glob
                 return Outcome::Thrown(Exception::Refused(4107));
             }
             if us[j].bare {
-                return bare_defined(n, &us[j].globals);
+                return bare_defined(l, n, &us[j].globals);
             }
-            return main_defined(n, &us[j].globals, bg);
+            return main_defined(l, n, &us[j].globals, bg);
         }
     }
-    sure(module_get(k, n, gs, us, bg))
+    sure(module_from(l, k, n, gs, us, bg))
 }
 
-/// `isconst(Main, :n)` (`md.main_const`).
-fn main_const(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.main_const n.now gs.now bg.now }
+/// `isconst(Main, :n)` at version `l` (`md.main_const`, #3812).
+fn main_const(l: Option<(u64, u64)>, n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.main_const l n.now gs.now bg.now }
 {
-    match find(gs, n) {
+    let s = look_of(l, n, gs);
+    if backdated(&s) {
+        return backdated_is(false, &s);
+    }
+    match seen_kind(&s) {
         Some(BindingKind::Constant(_)) => Outcome::Ok(Value::Bool(true)),
         Some(BindingKind::Imported(j, m, _)) => sure(import_read(None, j, &m, &[], bg)),
         Some(_) => Outcome::Ok(Value::Bool(false)),
@@ -835,11 +869,15 @@ fn main_const(n: &[u8], gs: &[Global], bg: &[Global]) -> Outcome
     }
 }
 
-/// `isconst` of a `baremodule`'s global (`md.bare_const`).
-fn bare_const(n: &[u8], gs: &[Global]) -> Outcome
-    ensures { result ≡ md.bare_const n.now gs.now }
+/// `isconst` of a `baremodule`'s global at version `l` (`md.bare_const`, #3812).
+fn bare_const(l: Option<(u64, u64)>, n: &[u8], gs: &[Global]) -> Outcome
+    ensures { result ≡ md.bare_const l n.now gs.now }
 {
-    match find(gs, n) {
+    let s = look_of(l, n, gs);
+    if backdated(&s) {
+        return backdated_is(false, &s);
+    }
+    match seen_kind(&s) {
         Some(BindingKind::Constant(_)) => Outcome::Ok(Value::Bool(true)),
         Some(BindingKind::Imported(j, m, _)) => sure(import_read(None, j, &m, &[], &[])),
         Some(_) => Outcome::Ok(Value::Bool(false)),
@@ -847,15 +885,15 @@ fn bare_const(n: &[u8], gs: &[Global]) -> Outcome
     }
 }
 
-/// `isconst(M, :n)` for module `k` (`md.module_const`).
-fn module_const(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.module_const k n.now gs.now us.now bg.now }
+/// `isconst(M, :n)` for module `k` at version `l` (`md.module_const`, #3812).
+fn module_const(l: Option<(u64, u64)>, k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.module_const l k n.now gs.now us.now bg.now }
 {
     if k == 0 {
         if via_using(n, 0, gs, us) {
             return Outcome::Thrown(Exception::Refused(4107));
         }
-        return main_const(n, gs, bg);
+        return main_const(l, n, gs, bg);
     }
     if k >= 3 {
         let j = (k - 3) as usize;
@@ -867,12 +905,12 @@ fn module_const(k: u32, n: &[u8], gs: &[Global], us: &[UserModule], bg: &[Global
                 return Outcome::Thrown(Exception::Refused(4107));
             }
             if us[j].bare {
-                return bare_const(n, &us[j].globals);
+                return bare_const(l, n, &us[j].globals);
             }
-            return main_const(n, &us[j].globals, bg);
+            return main_const(l, n, &us[j].globals, bg);
         }
     }
-    sure(module_get(k, n, gs, us, bg))
+    sure(module_from(l, k, n, gs, us, bg))
 }
 
 /// Whether `k` is one of the operations on modules alone (`md.module_op`).
@@ -922,8 +960,8 @@ fn type_error_in(nm: &[u8], e: &[u8], v: &Value) -> Outcome
 }
 
 /// `getglobal(M, :x)` (`md.getglobal_m`).
-fn getglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.getglobal_m vs.now gs.now us.now bg.now }
+fn getglobal_m(l: Option<(u64, u64)>, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.getglobal_m l vs.now gs.now us.now bg.now }
 {
     if vs.len() < 2 {
         return builtins::arity_thrown(b"getglobal", true, 2);
@@ -936,7 +974,7 @@ fn getglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) ->
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
-            Value::Symbol(x) => module_get(*k, x, gs, us, bg),
+            Value::Symbol(x) => module_from(l, *k, x, gs, us, bg),
             w => type_error_in(b"getglobal", b"Symbol", w),
         },
         v => type_error_in(b"getglobal", b"Module", v),
@@ -944,8 +982,8 @@ fn getglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) ->
 }
 
 /// `isdefined(M, :x)` (`md.isdefined_m`).
-fn isdefined_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.isdefined_m vs.now gs.now us.now bg.now }
+fn isdefined_m(l: Option<(u64, u64)>, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.isdefined_m l vs.now gs.now us.now bg.now }
 {
     if vs.len() < 2 {
         return builtins::arity_thrown(b"isdefined", true, 2);
@@ -958,7 +996,7 @@ fn isdefined_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) ->
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
-            Value::Symbol(x) => module_defined(*k, x, gs, us, bg),
+            Value::Symbol(x) => module_defined(l, *k, x, gs, us, bg),
             w => type_error_in(b"isdefined", b"Symbol", w),
         },
         _ => Outcome::Thrown(Exception::Refused(4019)),
@@ -966,8 +1004,8 @@ fn isdefined_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) ->
 }
 
 /// `isdefinedglobal(M, :x)` (`md.isdefinedglobal_m`).
-fn isdefinedglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.isdefinedglobal_m vs.now gs.now us.now bg.now }
+fn isdefinedglobal_m(l: Option<(u64, u64)>, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.isdefinedglobal_m l vs.now gs.now us.now bg.now }
 {
     if vs.len() < 2 {
         return builtins::arity_thrown(b"isdefined", true, 2);
@@ -980,7 +1018,7 @@ fn isdefinedglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Globa
     }
     match &vs[0] {
         Value::Module(k, _) => match &vs[1] {
-            Value::Symbol(x) => module_defined(*k, x, gs, us, bg),
+            Value::Symbol(x) => module_defined(l, *k, x, gs, us, bg),
             w => type_error_in(b"isdefined", b"Symbol", w),
         },
         v => type_error_in(b"isdefined", b"Module", v),
@@ -988,14 +1026,14 @@ fn isdefinedglobal_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Globa
 }
 
 /// `isconst(M, :x)` (`md.isconst_m`).
-fn isconst_m(vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.isconst_m vs.now gs.now us.now bg.now }
+fn isconst_m(l: Option<(u64, u64)>, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.isconst_m l vs.now gs.now us.now bg.now }
 {
     if vs.len() != 2 {
         return Outcome::Thrown(Exception::Refused(4021));
     }
     match (&vs[0], &vs[1]) {
-        (Value::Module(k, _), Value::Symbol(x)) => module_const(*k, x, gs, us, bg),
+        (Value::Module(k, _), Value::Symbol(x)) => module_const(l, *k, x, gs, us, bg),
         _ => Outcome::Thrown(Exception::Refused(4016)),
     }
 }
@@ -1516,18 +1554,18 @@ pub fn typed_target(k: u64, vs: &[Value], gs: &[Global]) -> Option<(bool, Vec<u8
 }
 
 /// A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs`, the user modules `us`
-/// and Base's own bindings `bg` (`md.module_call`, #2065).
-pub fn module_call(k: u64, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
-    ensures { result ≡ md.module_call k vs.now gs.now us.now bg.now }
+/// and Base's own bindings `bg` (`md.module_call`, #2065), its reads at the caller's version `l` (#3812).
+pub fn module_call(l: Option<(u64, u64)>, k: u64, vs: &[Value], gs: &[Global], us: &[UserModule], bg: &[Global]) -> Outcome
+    ensures { result ≡ md.module_call l k vs.now gs.now us.now bg.now }
 {
     if ops::is_getglobal(k) {
-        getglobal_m(vs, gs, us, bg)
+        getglobal_m(l, vs, gs, us, bg)
     } else if ops::is_isdefined(k) {
-        isdefined_m(vs, gs, us, bg)
+        isdefined_m(l, vs, gs, us, bg)
     } else if ops::is_isdefinedglobal(k) {
-        isdefinedglobal_m(vs, gs, us, bg)
+        isdefinedglobal_m(l, vs, gs, us, bg)
     } else if ops::is_isconst(k) {
-        isconst_m(vs, gs, us, bg)
+        isconst_m(l, vs, gs, us, bg)
     } else if ops::is_parentmodule(k) {
         about(0, vs, us)
     } else if ops::is_nameof(k) {
