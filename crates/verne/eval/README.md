@@ -289,11 +289,24 @@ with it.
 | `base_value-fix`, `base_name-fix`, `base_found-fix`, `base_read-fix`, `base_seen-fix`, `held_there-fix`, `core_name-fix`, `core_get-fix`, `core_read-fix`, `import_read-fix`, `imp_value-fix`, `main_found-fix`, `bare_seen-fix`, `bare_unbound-fix`, `bare_found-fix`, `offered-fix`, `ambiguous-fix`, `used_read-fix`, `seen_found-fix`, `bare_seen_found-fix`, `user_found-fix`; `in_module-rn`, `known-rn` | Their outcomes carry no version: each is its own renaming (`rn_out σ o ≡ o`); `in_module` and `known` commute with renaming any outcome. |
 | `win_ids-rn`, `own_at-rn`, `all_own-rn`, `win_own-rn`, `am_beaten-rn`, `unbeaten-rn`, `candidate-rn`, `candidates-rn`, `sigs_of-rn`, `ambiguity-rn` | A call's other reads of the renamed table and seals (`Unheld`'s, `Ambiguity`'s, for layer A3) are the same. |
 
-Not yet (A3 to A4): `latestworld` and a catch's restore, the module
+Not yet (A4): the module
 writers, suspended callers, the tree evaluator's and reval's states. On the machine `get_world_counter()` is
 the binding's world ask since layer B1 (`world_ask`, `invoked`, `builtin_called`), so its number is the
 binding's answer; the tree evaluator and reval answer it inline by the refusing binding's model
 (`Reflect.world_call`), which still carries a version's count, not its place.
+
+## Exported lemmas (`lemmas/Equivariant.antt`, #3540, layer A3)
+
+A step commutes with renaming its state's versions: `Rattle.eval.specs.Lemmas.Equivariant`, the relation and
+its rules, built as `Aged`'s `Ok` is, and the machine's local steps that touch a version.
+
+| Name | Says |
+|---|---|
+| `Eqv`, `EqvOk`, `rn_step`, `rn_out-step`, `RoomPost` | `Eqv σ rx k k'`: from the renamed machine, `k'` (`k` with its arguments renamed) gives `k`'s outcome renamed (`rn_step`) and its machine renamed; asked of a machine that holds `mok`, a renaming one past its newest (facts' `TailShift`), and room after the step in the renamed state. `EqvOk` adds `k`'s `Ok`. |
+| `eqv-pure`, `eqv-throw`, `eqv-cond`, `eqv-bind`, `eqv-after_bind`, `after_bind-rn`; `eqvok-pure`, `eqvok-throw`, `eqvok-cond`, `eqvok-bind`, `eqvok-after_bind` | Its rules. A bind's middle state has room (`room-down`) and the shift (`tail-up`) from the two parts' `Grow` (`Aged`'s `kept-grow-of`); `EqvOk`'s rules build the `Ok` half with `Aged`'s, so a continuation needs no `Ok` lemma of its own. |
+| `read-eqvok`, `latestworld-eqvok`, `enter-eqvok`, `leave-eqvok`, `pop_to-eqvok`, `pop_exception-eqvok`, `the_exception-rn`, `the_exception-eqvok` | The local steps that read or move a version, or open, close or read a handler. |
+| `top-map`, `rest-map`, `module_bindings-rn`, `cur_count-rn`, `catchable-rn`, `handling-rn`, `stale-rn`, `catch_in-rn`, `catch_in-eqvok` | A catch commutes with no hypothesis at all: its handler's world is renamed with the frame, and the binding count it compares is kept. |
+| `base_of-rn`, `io_instance-rn`, `exception_value-rn` | The value a catch block sees reads the seals' and declarations' non-version fields: the same on the renamed state. |
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
@@ -303,7 +316,7 @@ frame's handle (and open handlers' worlds) at most `newest`; `sok` of a state ad
 
 | Name | Says |
 |---|---|
-| `Ok`, `Kept`, `Grow`, `keeps-bind`, `keeps-zoom`, `PKeeps` | A machine action keeps the invariant at a version no older; the rules that compose it. |
+| `Ok`, `Kept`, `Grow`, `keeps-bind`, `keeps-zoom`, `PKeeps`, `kept-grow-of` | A machine action keeps the invariant at a version no older; the rules that compose it; a kept outcome's `Grow`. |
 | `run_builtin-keeps`, `store_typed-up`, `assign-ok`, `set_kind-ok`, `aged-defs` | Every builtin's process action, and every binding write, keeps the store aged (each writes whole partitions; the table changes only by a definition). |
 | `ok-s_step`, `ok-local_step`, `ok-s_call` | Every statement of eval's machine keeps it. |
 | `move-ok`, `serve-ok`, `turn-ok`, `moved_ok` | So does every move, served request and turn: the next state (`sok`), or the stopped machine (`mok`), at a version no older. |

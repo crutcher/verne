@@ -1,0 +1,310 @@
+-- A step commutes with renaming its state's versions (#3540, layer A3; ADR 0010 case 0008): the relation, its
+-- rules, and the machine's local steps that touch a version. World ages are kept only up to a strictly
+-- increasing renaming `σ` (facts' `Mono`): `Renaming.antt` is how `σ` acts on a state and how the store's
+-- primitives commute with it; this file says what it is for a step to commute, and builds it as `Aged.antt`'s
+-- `Ok` is built.
+--
+-- - **The relation** `Eqv σ rx k k'`: from the renamed machine, `k'` gives `k`'s outcome renamed (`rn_step`:
+--   a result by `rx`, an exception by `rn_exc`) and `k`'s machine renamed. `k'` is `k` with its arguments
+--   renamed (`catch_in (rn_exc σ y)` for `catch_in y`), and `k` itself where none carries a version. It is
+--   asked of a machine that holds `Aged`'s invariant (`mok`), for a renaming one past its newest (facts'
+--   `TailShift`: one renaming serves the whole run, as the newest grows), and with room after the step in the
+--   renamed state (`RoomPost`: the 2^64 checks compare a version with a count, so they commute only with
+--   room, which the run's last state gives every state before it).
+-- - **Its rules:** `eqv-pure`, `eqv-throw`, `eqv-cond`, `eqv-bind`, `eqv-after_bind`. A bind's middle state
+--   needs room and the tail shift: both come from the `Grow` of the two parts, so `eqv-bind` takes their `Ok`.
+--   `EqvOk` bundles the two, and its rules (`eqvok-pure`, `eqvok-throw`, `eqvok-cond`, `eqvok-bind`,
+--   `eqvok-after_bind`) build the `Ok` half with `Aged`'s own, so a continuation never needs an `Ok` lemma of
+--   its own.
+-- - **The local steps:** an operand's read (`read-eqvok`), `latestworld` (`latestworld-eqvok`: the newest is
+--   renamed with the store), a `try`'s `enter`, `leave`, `pop_exception` and `the_exception`
+--   (`enter-eqvok`, `leave-eqvok`, `pop_to-eqvok`, `pop_exception-eqvok`, `the_exception-eqvok`), and a
+--   catch, whole and with no hypothesis (`catch_in-rn`, `catch_in-eqvok`), through its parts' laws
+--   (`catchable-rn`, `top-map`, `rest-map`, `handling-rn`, `module_bindings-rn`, `cur_count-rn`, `stale-rn`)
+--   and the value a catch block sees (`exception_value-rn`); a binding step's move to the newest
+--   (`after_bind-rn`).
+--
+-- Not here (layer A4): the other statements, the module writers, the calls and builtins, the machine's run,
+-- and the tree evaluator's and reval's states.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌^◌, ◌-◌
+from native.Bool use leb, eqb
+from native.List use get_elem?, take, length, length-map, map-take
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Mono use StrictMono, TailShift, tail-up, room-down
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.facts.specs.Lemmas.Lists use get_elem?-map
+from Rattle.base.specs use Exception, Value, int, Outcome, undef_var_error, error_exception, argument_error, overflow_error,
+    divide_error, domain_error, io_error, refused, str
+from Rattle.ir.specs use Operand, latestworld, enter, leave, pop_exception, the_exception
+from Rattle.eval.specs.Process use Process, Store, Seal, Defs, Global, UserModule, module_bindings, cur_count, user_at
+from Rattle.eval.specs.Store use newest, seals_of, defs_of
+from Rattle.eval.specs.Monad use Step, MS
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Machine, Frame, Handler, Control, next, handlers, excs, top, rest, catchable, stale, handling,
+    catch_in, local_step, read, read_m, enter_m, leave_m, pop_to, the_exception_m, after_bind, with_world, frame_at, rebinds_any, covered
+from Rattle.eval.specs.Lemmas.Aged use mok, Grow, kept, Kept, Ok, any, and-l, and-r, kept-grow-of, keeps-pure, keeps-throw,
+    keeps-then, keeps-cond, latestworld-ok, enter-ok, leave-ok, catch-ok
+from Rattle.eval.specs.Lemmas.AgedRun use ok-read, ok-pop_to, ok-the_exception, after_bind-kept
+from Rattle.eval.specs.Lemmas.Renaming use rn, rn_global, rn_globals, rn_module, rn_handler, rn_exc, rn_scope, rn_machine,
+    rn_seals, rn_defs, rn_out, user_at-rn, bases_decl-rn, read-rn
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Code as co
+use Rattle.eval.specs.Process as pr
+from text.TextBytes use bytes
+
+-- ---- The relation
+
+-- A step's outcome renamed: its result by `rx`, its exception by `rn_exc`.
+abbrev pub rn_step : {X : Type 0} → (ℕ → ℕ) → (X → X) → Step X → Step X
+rn_step σ rx (done x) = done (rx x)
+rn_step σ rx (stop e) = stop (rn_exc σ e)
+
+-- An operand's outcome is a step's (`Renaming`'s `rn_out`).
+pub rn_out-step : (σ : ℕ → ℕ) (o : Outcome) → rn_out σ o ≡ rn_step σ (λ v. v) o
+rn_out-step σ (done v) = refl
+rn_out-step σ (stop e) = refl
+
+-- Room after the step, in the renamed state.
+abbrev pub RoomPost : (ℕ → ℕ) → Machine → Type 0
+RoomPost σ m = suc (σ (newest (Machine.process m))) < 2 ^ 64
+
+-- From the renamed machine, `k'` gives `k`'s outcome and machine renamed.
+abbrev pub Eqv : {X : Type 0} → (ℕ → ℕ) → (X → X) → MS Machine X → MS Machine X → Type 0
+Eqv {X} σ rx k k' = (m : Machine) → mok m ≡ true → TailShift (newest (Machine.process m)) σ → RoomPost σ (k m).1
+  → k' (rn_machine σ m) ≡ (rn_step σ rx (k m).0, rn_machine σ (k m).1)
+
+-- And `k` keeps `Aged`'s invariant, which a bind's middle state needs.
+abbrev pub EqvOk : {X : Type 0} → (ℕ → ℕ) → (X → X) → MS Machine X → MS Machine X → Type 0
+EqvOk σ rx k k' = Ok any k × Eqv σ rx k k'
+
+-- ---- Its rules
+
+pub eqv-pure : {X : Type 0} (σ : ℕ → ℕ) (rx : X → X) (x : X) → Eqv σ rx (λ m. (done x, m)) (λ m. (done (rx x), m))
+eqv-pure σ rx x m ok ts rp = refl
+
+pub eqv-throw : {X : Type 0} (σ : ℕ → ℕ) (rx : X → X) (e : Exception) → Eqv σ rx (λ m. (stop e, m)) (λ m. (stop (rn_exc σ e), m))
+eqv-throw σ rx e m ok ts rp = refl
+
+pub eqv-cond : {X : Type 0} (σ : ℕ → ℕ) (rx : X → X) (c : Bool) (k h k' h' : MS Machine X) → Eqv σ rx k k' → Eqv σ rx h h'
+    → Eqv σ rx (cond c k h) (cond c k' h')
+eqv-cond σ rx true k h k' h' ek eh = ek
+eqv-cond σ rx false k h k' h' ek eh = eh
+
+-- A bind at the first part's outcome `r`: a stop is the first part's; after a result, the middle state grew
+-- from `m` (the first part's `Ok`) and the last from it (the rest's), so it has room (`room-down`) and the
+-- renaming shifts past its newest (`tail-up`).
+eqv-bind-step : {A B : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (ra : A → A) (rb : B → B) (mm mm' : MS Machine A)
+    (k k' : A → MS Machine B) → Ok any mm → Eqv σ ra mm mm' → ((a : A) → Ok any (k a)) → ((a : A) → Eqv σ rb (k a) (k' (ra a)))
+    → (m : Machine) → mok m ≡ true → TailShift (newest (Machine.process m)) σ
+    → (r : Step A × Machine) → mm m ≡ r → RoomPost σ (bind_step r k).1
+    → bind_step (mm' (rn_machine σ m)) k' ≡ (rn_step σ rb (bind_step r k).0, rn_machine σ (bind_step r k).1)
+eqv-bind-step σ ms ra rb mm mm' k k' okm em okk ek m ok ts (stop y, m1) e rp =
+  let rp0 : RoomPost σ (mm m).1 = subst (λ r. RoomPost σ r.1) (sym e) rp in
+  let h2 : mm' (rn_machine σ m) ≡ (stop (rn_exc σ y), rn_machine σ m1) = em m ok ts rp0 ∙ ap (λ r. (rn_step σ ra r.0, rn_machine σ r.1)) e in
+  ap (λ r. bind_step r k') h2
+eqv-bind-step σ ms ra rb mm mm' k k' okm em okk ek m ok ts (done a, m1) e rp =
+  let g1 : Grow m m1 ≡ true = kept-grow-of any m (done a) m1 (subst (λ r. Kept any m r) e (okm m ok)) in
+  let ok1 : mok m1 ≡ true = and-l _ _ g1 in
+  let le1 : newest (Machine.process m) ≤ newest (Machine.process m1) =
+    grind (and-r (mok m1) (leb (newest (Machine.process m)) (newest (Machine.process m1))) g1) in
+  let g2 : Grow m1 (k a m1).1 ≡ true = kept-grow-of any m1 (k a m1).0 (k a m1).1 (okk a m1 ok1) in
+  let le2 : newest (Machine.process m1) ≤ newest (Machine.process (k a m1).1) =
+    grind (and-r (mok (k a m1).1) (leb (newest (Machine.process m1)) (newest (Machine.process (k a m1).1))) g2) in
+  let rp1 : RoomPost σ (mm m).1 =
+    subst (λ r. RoomPost σ r.1) (sym e) (room-down σ ms (newest (Machine.process m1)) (newest (Machine.process (k a m1).1)) le2 rp) in
+  let h2 : mm' (rn_machine σ m) ≡ (done (ra a), rn_machine σ m1) = em m ok ts rp1 ∙ ap (λ r. (rn_step σ ra r.0, rn_machine σ r.1)) e in
+  let ts1 = tail-up (newest (Machine.process m)) (newest (Machine.process m1)) σ le1 ts in
+  ap (λ r. bind_step r k') h2 ∙ ek a m1 ok1 ts1 rp
+
+pub eqv-bind : {A B : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (ra : A → A) (rb : B → B) (mm mm' : MS Machine A)
+    (k k' : A → MS Machine B) → Ok any mm → Eqv σ ra mm mm' → ((a : A) → Ok any (k a)) → ((a : A) → Eqv σ rb (k a) (k' (ra a)))
+    → Eqv σ rb (λ m. bind_step (mm m) k) (λ m. bind_step (mm' m) k')
+eqv-bind σ ms ra rb mm mm' k k' okm em okk ek m ok ts rp = eqv-bind-step σ ms ra rb mm mm' k k' okm em okk ek m ok ts (mm m) refl rp
+
+-- A binding step's move to the newest (`after_bind`), decided alike on both sides.
+pub after_bind-rn : (σ : ℕ → ℕ) (c : Bool) (s : Step Control) (m : Machine)
+    → after_bind c (s, rn_machine σ m) ≡ (s, rn_machine σ (after_bind c (s, m)).1)
+after_bind-rn σ true s m = refl
+after_bind-rn σ false s m = refl
+
+pub eqv-after_bind : (σ : ℕ → ℕ) (rx : Control → Control) (c c' : Machine → Bool) (k k' : MS Machine Control)
+    → ((m : Machine) → c' (rn_machine σ m) ≡ c m) → Eqv σ rx k k'
+    → Eqv σ rx (λ m. after_bind (c m) (k m)) (λ m. after_bind (c' m) (k' m))
+eqv-after_bind σ rx c c' k k' ec ek m ok ts rp =
+  let rp0 : RoomPost σ (k m).1 = elim (c m) as (λ b. RoomPost σ (after_bind b (k m)).1 → RoomPost σ (k m).1) [
+      | true ↦ λ r. r
+      | false ↦ λ r. r
+    ] rp in
+  ap (λ r. after_bind (c' (rn_machine σ m)) r) (ek m ok ts rp0) ∙ ap (λ b. after_bind b (rn_step σ rx (k m).0, rn_machine σ (k m).1)) (ec m)
+    ∙ after_bind-rn σ (c m) (rn_step σ rx (k m).0) (k m).1
+
+-- The bundle's rules: the `Ok` half by `Aged`'s.
+pub eqvok-pure : {X : Type 0} (σ : ℕ → ℕ) (rx : X → X) (x : X) → EqvOk σ rx (λ m. (done x, m)) (λ m. (done (rx x), m))
+eqvok-pure σ rx x = (keeps-pure any x (λ m. refl), eqv-pure σ rx x)
+
+pub eqvok-throw : {X : Type 0} (σ : ℕ → ℕ) (rx : X → X) (e : Exception) → EqvOk σ rx (λ m. (stop e, m)) (λ m. (stop (rn_exc σ e), m))
+eqvok-throw {X} σ rx e = (keeps-throw {X = X} any e, eqv-throw σ rx e)
+
+pub eqvok-cond : {X : Type 0} (σ : ℕ → ℕ) (rx : X → X) (c : Bool) (k h k' h' : MS Machine X) → EqvOk σ rx k k' → EqvOk σ rx h h'
+    → EqvOk σ rx (cond c k h) (cond c k' h')
+eqvok-cond σ rx c k h k' h' ek eh = (keeps-cond any c k h ek.0 eh.0, eqv-cond σ rx c k h k' h' ek.1 eh.1)
+
+pub eqvok-bind : {A B : Type 0} (σ : ℕ → ℕ) → StrictMono σ → (ra : A → A) (rb : B → B) (mm mm' : MS Machine A)
+    (k k' : A → MS Machine B) → EqvOk σ ra mm mm' → ((a : A) → EqvOk σ rb (k a) (k' (ra a)))
+    → EqvOk σ rb (λ m. bind_step (mm m) k) (λ m. bind_step (mm' m) k')
+eqvok-bind σ ms ra rb mm mm' k k' em ek =
+  (keeps-then any mm k em.0 (λ a. (ek a).0), eqv-bind σ ms ra rb mm mm' k k' em.0 em.1 (λ a. (ek a).0) (λ a. (ek a).1))
+
+pub eqvok-after_bind : (σ : ℕ → ℕ) (rx : Control → Control) (c c' : Machine → Bool) (k k' : MS Machine Control)
+    → ((m : Machine) → c' (rn_machine σ m) ≡ c m) → EqvOk σ rx k k'
+    → EqvOk σ rx (λ m. after_bind (c m) (k m)) (λ m. after_bind (c' m) (k' m))
+eqvok-after_bind σ rx c c' k k' ec ek = (λ m ok. after_bind-kept (c m) m (k m) (ek.0 m ok), eqv-after_bind σ rx c c' k k' ec ek.1)
+
+-- ---- Lists renamed by `map`
+
+pub top-map : {A B : Type 0} (f : A → B) (l : List A) → top (map f l) ≡ opt_map f (top l)
+top-map f l = grind (length-map l f, get_elem?-map f l (length l - 1))
+
+pub rest-map : {A B : Type 0} (f : A → B) (l : List A) → rest (map f l) ≡ map f (rest l)
+rest-map f l = grind (length-map l f, map-take f (length l - 1) l)
+
+-- ---- The local steps
+
+pub read-eqvok : (σ : ℕ → ℕ) → StrictMono σ → (ci : Code) (x : Operand) → EqvOk σ (λ v. v) (read_m ci x) (read_m ci x)
+read-eqvok σ ms ci x = (ok-read ci x, λ m ok ts rp.
+  ap (λ o. (o, rn_machine σ m)) (read-rn σ ms ci x m ∙ rn_out-step σ (read ci x m)))
+
+-- `latestworld`: the newest is renamed with the store.
+pub latestworld-eqvok : (σ : ℕ → ℕ) (bs : Option (List Code)) (ci : Code) (i : ℕ)
+    → EqvOk σ (λ c. c) (local_step bs ci i latestworld) (local_step bs ci i latestworld)
+latestworld-eqvok σ bs ci i = (latestworld-ok bs ci i, λ m ok ts rp. refl)
+
+-- A module's bindings, renamed.
+pub module_bindings-rn : (σ : ℕ → ℕ) (k : ℕ) (p : Process) → module_bindings k (rn σ p) ≡ rn_globals σ (module_bindings k p)
+module_bindings-rn σ k p =
+  let us = Store.modules (Process.store p) in
+  let ur = user_at-rn σ k us in
+  elim (eqb k 1) as (λ b. eqb k 1 ≡ b → module_bindings k (rn σ p) ≡ rn_globals σ (module_bindings k p)) [
+    | true ↦ λ e. grind (e)
+    | false ↦ λ e. elim (user_at k us) as (λ o. user_at k us ≡ o → module_bindings k (rn σ p) ≡ rn_globals σ (module_bindings k p)) [
+        | some u ↦ λ eu. grind (e, eu, ur)
+        | none ↦ λ eu. grind (e, eu, ur)
+      ] refl
+  ] refl
+
+-- A handler counts the current module's bindings, which a renaming keeps.
+pub cur_count-rn : (σ : ℕ → ℕ) (p : Process) → cur_count (rn σ p) ≡ cur_count p
+cur_count-rn σ p = ap length (module_bindings-rn σ (Process.current p) p) ∙ length-map (module_bindings (Process.current p) p) (rn_global σ)
+
+-- `enter`: the handler's world is the frame's, renamed with it.
+pub enter-eqvok : (σ : ℕ → ℕ) (bs : Option (List Code)) (ci : Code) (i l : ℕ)
+    → EqvOk σ (λ c. c) (local_step bs ci i (enter l)) (local_step bs ci i (enter l))
+enter-eqvok σ bs ci i l = (enter-ok ci i l, λ m ok ts rp.
+  let hd : Handler = record { target = l; world = frame_at m; rebinds = rebinds_any (covered (co.statements ci) i l);
+      bindings = pr.cur_count (Machine.process m) } in
+  grind (cur_count-rn σ (Machine.process m), length-map (excs m) (rn_exc σ), map-append (rn_handler σ) (handlers m) (hd ∷ [])))
+
+pub leave-eqvok : (σ : ℕ → ℕ) (bs : Option (List Code)) (ci : Code) (i : ℕ) (hs : List Operand)
+    → EqvOk σ (λ c. c) (local_step bs ci i (leave hs)) (local_step bs ci i (leave hs))
+leave-eqvok σ bs ci i hs = (leave-ok (length hs), λ m ok ts rp.
+  grind (length-map (handlers m) (rn_handler σ), map-take (rn_handler σ) (length (handlers m) - length hs) (handlers m)))
+
+pub pop_to-eqvok : (σ : ℕ → ℕ) (v : Value) → EqvOk σ (λ c. c) (pop_to v) (pop_to v)
+pop_to-eqvok σ (int d) = (ok-pop_to (int d), λ m ok ts rp. grind (map-take (rn_exc σ) d (excs m)))
+pop_to-eqvok σ v = (ok-pop_to v, λ m ok ts rp. refl)
+
+pub pop_exception-eqvok : (σ : ℕ → ℕ) → StrictMono σ → (bs : Option (List Code)) (ci : Code) (i : ℕ) (h : Operand)
+    → EqvOk σ (λ c. c) (local_step bs ci i (pop_exception h)) (local_step bs ci i (pop_exception h))
+pop_exception-eqvok σ ms bs ci i h =
+  eqvok-bind σ ms (λ v. v) (λ c. c) (read_m ci h) (read_m ci h) pop_to pop_to (read-eqvok σ ms ci h) (pop_to-eqvok σ)
+
+-- The value a catch block sees: an exception that carries a version (a "may be too new" `UndefVarError`)
+-- has none, and the others read only the seals' and the definitions' declarations.
+pub base_of-rn : (σ : ℕ → ℕ) (ss : List Seal) (ds : Defs) (n : List ℕ) (fs : List Value)
+    → rf.base_of (rn_seals σ ss) (rn_defs σ ds) n fs ≡ rf.base_of ss ds n fs
+base_of-rn σ ss ds n fs =
+  elim (rf.decl_named (Defs.decls ds) n 0) as (λ o. rf.decl_named (Defs.decls ds) n 0 ≡ o
+      → rf.base_of (rn_seals σ ss) (rn_defs σ ds) n fs ≡ rf.base_of ss ds n fs) [
+    | some k ↦ λ e. grind (e, bases_decl-rn σ ss k)
+    | none ↦ λ e. grind (e)
+  ] refl
+
+pub io_instance-rn : (σ : ℕ → ℕ) (ss : List Seal) (ds : Defs) (m : List ℕ) (c : ℕ)
+    → rf.io_instance (rn_seals σ ss) (rn_defs σ ds) m c ≡ rf.io_instance ss ds m c
+io_instance-rn σ ss ds m c =
+  elim (rf.decl_qnamed (Defs.decls ds) (bytes "IOError") (bytes "Base.") 0) as (λ o. rf.decl_qnamed (Defs.decls ds) (bytes "IOError") (bytes "Base.") 0 ≡ o
+      → rf.io_instance (rn_seals σ ss) (rn_defs σ ds) m c ≡ rf.io_instance ss ds m c) [
+    | some k ↦ λ e. grind (e, bases_decl-rn σ ss k)
+    | none ↦ λ e. grind (e)
+  ] refl
+
+pub exception_value-rn : (σ : ℕ → ℕ) (ss : List Seal) (y : Exception) (ds : Defs)
+    → rf.exception_value (rn_seals σ ss) (rn_exc σ y) (rn_defs σ ds) ≡ rf.exception_value ss y ds
+exception_value-rn σ ss (error_exception m) ds = base_of-rn σ ss ds (bytes "ErrorException") (str m ∷ [])
+exception_value-rn σ ss (argument_error m) ds = base_of-rn σ ss ds (bytes "ArgumentError") (str m ∷ [])
+exception_value-rn σ ss (overflow_error m) ds = base_of-rn σ ss ds (bytes "OverflowError") (str m ∷ [])
+exception_value-rn σ ss divide_error ds = base_of-rn σ ss ds (bytes "DivideError") []
+exception_value-rn σ ss (domain_error v m) ds = base_of-rn σ ss ds (bytes "DomainError") (v ∷ str m ∷ [])
+exception_value-rn σ ss (io_error m c) ds = io_instance-rn σ ss ds m c
+exception_value-rn σ ss (undef_var_error n s) ds = refl
+exception_value-rn σ ss y ds = refl
+
+pub the_exception-rn : (σ : ℕ → ℕ) (i : ℕ) (m : Machine)
+    → the_exception_m i (rn_machine σ m) ≡ (rn_step σ (λ c. c) (the_exception_m i m).0, rn_machine σ (the_exception_m i m).1)
+the_exception-rn σ i m =
+  let p = Machine.process m in
+  let tr = top-map (rn_exc σ) (excs m) in
+  elim (top (excs m)) as (λ o. top (excs m) ≡ o
+      → the_exception_m i (rn_machine σ m) ≡ (rn_step σ (λ c. c) (the_exception_m i m).0, rn_machine σ (the_exception_m i m).1)) [
+    | none ↦ λ eo. grind (eo, tr)
+    | some y ↦ λ eo.
+        let er = exception_value-rn σ (seals_of p) y (defs_of p) in
+        elim (rf.exception_value (seals_of p) y (defs_of p)) as (λ o. rf.exception_value (seals_of p) y (defs_of p) ≡ o
+            → the_exception_m i (rn_machine σ m) ≡ (rn_step σ (λ c. c) (the_exception_m i m).0, rn_machine σ (the_exception_m i m).1)) [
+          | some v ↦ λ ev. grind (eo, tr, er, ev)
+          | none ↦ λ ev. grind (eo, tr, er, ev)
+        ] refl
+  ] refl
+
+pub the_exception-eqvok : (σ : ℕ → ℕ) (bs : Option (List Code)) (ci : Code) (i : ℕ)
+    → EqvOk σ (λ c. c) (local_step bs ci i the_exception) (local_step bs ci i the_exception)
+the_exception-eqvok σ bs ci i = (ok-the_exception i, λ m ok ts rp. the_exception-rn σ i m)
+
+-- ---- A catch
+
+pub catchable-rn : (σ : ℕ → ℕ) (y : Exception) → catchable (rn_exc σ y) ≡ catchable y
+catchable-rn σ (undef_var_error n s) = refl
+catchable-rn σ y = refl
+
+pub handling-rn : (σ : ℕ → ℕ) (h : Handler) (y : Exception) (m : Machine)
+    → handling (rn_handler σ h) (rn_exc σ y) (rn_machine σ m) ≡ rn_machine σ (handling h y m)
+handling-rn σ h y m = grind (rest-map (rn_handler σ) (handlers m), map-append (rn_exc σ) (excs m) (y ∷ []))
+
+pub stale-rn : (σ : ℕ → ℕ) (h : Handler) (m : Machine) → stale (rn_handler σ h) (rn_machine σ m) ≡ stale h m
+unfolding stale
+stale-rn σ h m = grind (cur_count-rn σ (Machine.process m))
+
+-- The catch, whole: no hypothesis at all.
+pub catch_in-rn : (σ : ℕ → ℕ) (y : Exception) (m : Machine)
+    → catch_in (rn_exc σ y) (rn_machine σ m) ≡ (rn_step σ (λ l. l) (catch_in y m).0, rn_machine σ (catch_in y m).1)
+catch_in-rn σ y m =
+  let cr = catchable-rn σ y in
+  let tr = top-map (rn_handler σ) (handlers m) in
+  elim (catchable y) as (λ c. catchable y ≡ c
+      → catch_in (rn_exc σ y) (rn_machine σ m) ≡ (rn_step σ (λ l. l) (catch_in y m).0, rn_machine σ (catch_in y m).1)) [
+    | false ↦ λ ec. grind (ec, cr)
+    | true ↦ λ ec. elim (top (handlers m)) as (λ o. top (handlers m) ≡ o
+          → catch_in (rn_exc σ y) (rn_machine σ m) ≡ (rn_step σ (λ l. l) (catch_in y m).0, rn_machine σ (catch_in y m).1)) [
+        | none ↦ λ eo. grind (ec, cr, eo, tr)
+        | some h ↦ λ eo.
+            let sr = stale-rn σ h m in
+            let hr = handling-rn σ h y m in
+            grind (ec, cr, eo, tr, sr, hr)
+      ] refl
+  ] refl
+
+pub catch_in-eqvok : (σ : ℕ → ℕ) (y : Exception) → EqvOk σ (λ l. l) (catch_in y) (catch_in (rn_exc σ y))
+catch_in-eqvok σ y = (catch-ok y, λ m ok ts rp. catch_in-rn σ y m)
