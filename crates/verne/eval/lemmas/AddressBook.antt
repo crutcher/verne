@@ -1,0 +1,407 @@
+-- A binding whose addresses are numbered in the order they are first asked (#3915; the maintainer's decision there of 2026-12-30), and
+-- that it is blind to a cell's number (`specs/HeapLaw.antt`'s `Blind`). A small example: every call gets `nothing`.
+--
+-- - **Its book** (`Entry`): regions of 2^32 bytes (`fx.REGION`), each given to a cell when its address is first asked, or kept
+--   from every cell because a program made a pointer of an integer in it that no address had given (a guess). A region is never
+--   given twice. An address is the next free region's digits; an integer resolves into the cell that has its region, or nowhere.
+-- - **Blind** (`by_book-blind`), for any injective map: no answer reads a cell's number but to look it up.
+-- - **Within a run** (`specs/AddressLaws.antt`), from any book that is well kept (`Good`, as the empty one is): a cell keeps its number
+--   (`same-number`), a number given leads back, with an offset below 2^32 (`round-trip`), and an integer keeps its place
+--   (`resolve-stays`). So cells don't overlap (`cells-apart`).
+--   - The last needs the guesses in the book. `Lemmas.PassRelation`'s `first_asked` keeps none, and gives a guessed region to a cell
+--     (`guess-met`): two pointers made of one integer are then into no cell and into one, which `===` tells apart (`guess-differs`).
+--     The counting bindings do the same when the cell is made (`stock-guess`).
+--   - An offset of 2^32 or more is in another cell's region (`offset-past`).
+-- - **From any two states the laws can't be said**: `Foreign`'s `SameDigits` is false here (`not-same-digits`), as an answer rests on
+--   what was asked before (`order-seen`).
+-- - **Recorded** (`recorded-blind`): a blind binding with its exchanges logged is blind, the logs renamed.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
+from native.List use length, length-map
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.base.specs use nothing, ptr, identical
+from Rattle.eval.specs.Process use Event
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.Foreign use REGION, digits
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.EvalIr use Answers
+from Rattle.eval.specs.Interaction use Exchange, asked, told, recorded, recording-log
+from Rattle.eval.specs.HandleMap use cn_ask, cn_reply, cn_event
+from Rattle.eval.specs.HeapLaw use Blind
+from Rattle.eval.specs.AddressLaws use later, SameNumber, RoundTrip, ResolveStays
+from Rattle.eval.specs.Lemmas.Identity use Injective, eqb-cn
+from Rattle.eval.specs.Lemmas.PassRelation use first_asked_reply
+
+-- ---- The book
+
+-- A region, and the cell that has it; none for a guess's.
+abbrev pub Entry : Type 0
+Entry = ℕ × Option ℕ
+
+abbrev pub taken : ℕ → List Entry → Bool
+taken i [] = false
+taken i (e ∷ es) = eqb e.0 i || taken i es
+
+abbrev pub cell_at : ℕ → List Entry → Option ℕ
+cell_at i [] = none
+cell_at i (e ∷ es) = cond (eqb e.0 i) e.1 (cell_at i es)
+
+abbrev pub is_cell : ℕ → Option ℕ → Bool
+is_cell h (some g) = eqb g h
+is_cell h none = false
+
+abbrev pub region_of : ℕ → List Entry → Option ℕ
+region_of h [] = none
+region_of h (e ∷ es) = cond (is_cell h e.1) (some e.0) (region_of h es)
+
+-- The first free region from `i` on, looking `n` times.
+abbrev pub free_from : ℕ → ℕ → List Entry → ℕ
+free_from zero i es = i
+free_from (suc n) i es = cond (taken i es) (free_from n (suc i) es) i
+
+abbrev pub next : List Entry → ℕ
+next es = free_from (length es) 0 es
+
+abbrev pub give : ℕ → List Entry → Option ℕ → ℕ × List Entry
+give h es (some i) = (i, es)
+give h es none = (next es, (next es, some h) ∷ es)
+
+abbrev pub place : Option ℕ → ℕ → fx.Reply
+place (some h) k = fx.pointed h (k % REGION)
+place none k = fx.unmapped
+
+abbrev pub look : ℕ → ℕ → List Entry → Bool → fx.Reply × List Entry
+look i k es true = (place (cell_at i es) k, es)
+look i k es false = (fx.unmapped, (i, none) ∷ es)
+
+-- An integer below the first region, or past the last that a word holds, points nowhere, and is in no region to keep.
+abbrev pub resolve_in : ℕ → List Entry → fx.Reply × List Entry
+resolve_in k es = cond (leb 1 (k / REGION) && ltb (k / REGION) REGION) (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)
+
+abbrev pub Book : Type 0
+Book = ℕ × List Entry
+
+abbrev pub answer : fx.Answer Book
+answer s (fx.call q) = (fx.returned nothing [], s)
+answer s (fx.alloc x) = (fx.granted s.0, (suc s.0, s.1))
+answer s (fx.world v) = (fx.number v, s)
+answer s (fx.resolve k) = let r = resolve_in k s.1 in (r.0, (s.0, r.1))
+answer s (fx.address h) = let r = give h s.1 (region_of h s.1) in (fx.number (digits r.0), (s.0, r.1))
+
+abbrev pub by_book : Answers Book
+by_book = (answer, λ s e. (bd.wrote, s))
+
+-- ---- Blind
+
+abbrev pub entry_cn : (ℕ → ℕ) → Entry → Entry
+entry_cn f e = (e.0, opt_map f e.1)
+
+-- Two books: the cells renamed, in one order; and the next cell's number, from which on the map counts by ones.
+abbrev pub Alike_books : (ℕ → ℕ) → Book → Book → Type 0
+Alike_books f s s' = (s'.0 ≡ f s.0) × ((k : ℕ) → f (s.0 + k) ≡ f s.0 + k) × (s'.1 ≡ map (entry_cn f) s.1)
+
+taken-cn : (f : ℕ → ℕ) (i : ℕ) (es : List Entry) → taken i (map (entry_cn f) es) ≡ taken i es
+taken-cn f i [] = refl
+taken-cn f i (e ∷ es) = ap (λ b. eqb e.0 i || b) (taken-cn f i es)
+
+cell_at-cn : (f : ℕ → ℕ) (i : ℕ) (es : List Entry) → cell_at i (map (entry_cn f) es) ≡ opt_map f (cell_at i es)
+cell_at-cn f i [] = refl
+cell_at-cn f i (e ∷ es) = elim (eqb e.0 i) as (λ b. cond b (opt_map f e.1) (cell_at i (map (entry_cn f) es)) ≡ opt_map f (cond b e.1 (cell_at i es))) [
+  | true ↦ refl
+  | false ↦ cell_at-cn f i es ]
+
+is_cell-cn : (f : ℕ → ℕ) → Injective f → (h : ℕ) (o : Option ℕ) → is_cell (f h) (opt_map f o) ≡ is_cell h o
+is_cell-cn f j h (some g) = eqb-cn f j g h
+is_cell-cn f j h none = refl
+
+region_of-cn : (f : ℕ → ℕ) → Injective f → (h : ℕ) (es : List Entry) → region_of (f h) (map (entry_cn f) es) ≡ region_of h es
+region_of-cn f j h [] = refl
+region_of-cn f j h (e ∷ es) = ap (λ b. cond b (some e.0) (region_of (f h) (map (entry_cn f) es))) (is_cell-cn f j h e.1)
+  ∙ ap (λ o. cond (is_cell h e.1) (some e.0) o) (region_of-cn f j h es)
+
+free_from-cn : (f : ℕ → ℕ) (n i : ℕ) (es : List Entry) → free_from n i (map (entry_cn f) es) ≡ free_from n i es
+free_from-cn f zero i es = refl
+free_from-cn f (suc n) i es = ap (λ b. cond b (free_from n (suc i) (map (entry_cn f) es)) i) (taken-cn f i es)
+  ∙ ap (λ z. cond (taken i es) z i) (free_from-cn f n (suc i) es)
+
+next-cn : (f : ℕ → ℕ) (es : List Entry) → next (map (entry_cn f) es) ≡ next es
+next-cn f es = ap (λ n. free_from n 0 (map (entry_cn f) es)) (length-map es (entry_cn f)) ∙ free_from-cn f (length es) 0 es
+
+give-cn : (f : ℕ → ℕ) (h : ℕ) (es : List Entry) (o : Option ℕ)
+  → give (f h) (map (entry_cn f) es) o ≡ ((give h es o).0, map (entry_cn f) (give h es o).1)
+give-cn f h es (some i) = refl
+give-cn f h es none = ap (λ n. (n, (n, some (f h)) ∷ map (entry_cn f) es)) (next-cn f es)
+
+look-cn : (f : ℕ → ℕ) (i k : ℕ) (es : List Entry) (b : Bool)
+  → look i k (map (entry_cn f) es) b ≡ (cn_reply f (look i k es b).0, map (entry_cn f) (look i k es b).1)
+look-cn f i k es true = ap (λ o. (place o k, map (entry_cn f) es)) (cell_at-cn f i es) ∙ ap (λ r. (r, map (entry_cn f) es)) (there (cell_at i es)) where
+  there : (o : Option ℕ) → place (opt_map f o) k ≡ cn_reply f (place o k)
+  there (some h) = refl
+  there none = refl
+look-cn f i k es false = refl
+
+resolve_in-cn : (f : ℕ → ℕ) (k : ℕ) (es : List Entry)
+  → resolve_in k (map (entry_cn f) es) ≡ (cn_reply f (resolve_in k es).0, map (entry_cn f) (resolve_in k es).1)
+resolve_in-cn f k es = elim (leb 1 (k / REGION) && ltb (k / REGION) REGION)
+    as (λ b. cond b (look (k / REGION - 1) k (map (entry_cn f) es) (taken (k / REGION - 1) (map (entry_cn f) es))) (fx.unmapped, map (entry_cn f) es)
+      ≡ (cn_reply f (cond b (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)).0,
+         map (entry_cn f) (cond b (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)).1)) [
+  | true ↦ ap (look (k / REGION - 1) k (map (entry_cn f) es)) (taken-cn f (k / REGION - 1) es) ∙ look-cn f (k / REGION - 1) k es (taken (k / REGION - 1) es)
+  | false ↦ refl ]
+
+pub by_book-blind : (f : ℕ → ℕ) → Injective f → Blind f by_book (Alike_books f)
+by_book-blind f j = (asks, λ s s' e r. (refl, r)) where
+  asks : (s s' : Book) (q : fx.Ask) → Alike_books f s s' → ((answer s' (cn_ask f q)).0 ≡ fx.out_of_memory → ⊥)
+    → ((answer s' (cn_ask f q)).0 ≡ cn_reply f (answer s q).0) × Alike_books f (answer s q).1 (answer s' (cn_ask f q)).1
+  asks s s' (fx.call q) r z = (refl, r)
+  asks s s' (fx.alloc x) (n, up, es) z = (ap (λ k. fx.granted k) n, (
+    (let one : s.0 + 1 ≡ suc s.0 = omega in let u = up 1 in let v : f s.0 + 1 ≡ suc (f s.0) = omega in ap (λ k. suc k) n ∙ sym (sym (ap f one) ∙ u ∙ v)),
+    (λ k. let one : s.0 + suc k ≡ suc s.0 + k = omega in let u = up (suc k) in let w = up 1 in let one1 : s.0 + 1 ≡ suc s.0 = omega in
+      let a : f (suc s.0) ≡ f s.0 + 1 = sym (ap f one1) ∙ w in sym (ap f one) ∙ u ∙ omega (a)),
+    es))
+  asks s s' (fx.world v) r z = (refl, r)
+  asks s s' (fx.resolve k) (n, up, es) z = let e = ap (resolve_in k) es ∙ resolve_in-cn f k s.1 in (ap (λ r. r.0) e, (n, up, ap (λ r. r.1) e))
+  asks s s' (fx.address h) (n, up, es) z =
+    let e = ap (λ l. give (f h) l (region_of (f h) l)) es ∙ ap (give (f h) (map (entry_cn f) s.1)) (region_of-cn f j h s.1) ∙ give-cn f h s.1 (region_of h s.1) in
+    (ap (λ r. fx.number (digits r.0)) e, (n, up, ap (λ r. r.1) e))
+
+-- ---- Within a run
+
+-- Of the entries, those from region `i` on.
+above : ℕ → List Entry → ℕ
+above i [] = 0
+above i (e ∷ es) = cond (leb i e.0) (suc (above i es)) (above i es)
+
+above-less : (i : ℕ) (es : List Entry) → (above (suc i) es ≤ above i es) × (taken i es ≡ true → above (suc i) es < above i es)
+unfolding above
+above-less i [] = (omega, λ t. absurd (grind (t)))
+above-less i (e ∷ es) = let r = above-less i es in
+  (grind (r.0), λ t. elim (eqb e.0 i) as (λ b. eqb e.0 i ≡ b → above (suc i) (e ∷ es) < above i (e ∷ es)) [
+    | true ↦ λ q. grind (q, r.0)
+    | false ↦ λ q. let u = r.1 (grind (t, q)) in grind (q, u) ] refl)
+
+above-none : (i : ℕ) (es : List Entry) → above i es ≡ 0 → taken i es ≡ false
+unfolding above
+above-none i [] z = refl
+above-none i (e ∷ es) z = let r = above-none i es in grind (z, r)
+
+above-all : (i : ℕ) (es : List Entry) → above i es ≤ length es
+unfolding above
+above-all i [] = omega
+above-all i (e ∷ es) = let r = above-all i es in grind (r)
+
+free : (n i : ℕ) (es : List Entry) → above i es ≤ n → taken (free_from n i es) es ≡ false
+free zero i es l = above-none i es (omega (l))
+free (suc n) i es l = elim (taken i es) as (λ b. taken i es ≡ b → taken (cond b (free_from n (suc i) es) i) es ≡ false) [
+  | true ↦ λ t. free n (suc i) es (let u = (above-less i es).1 t in omega (u, l))
+  | false ↦ λ t. t ] refl
+
+next-free : (es : List Entry) → taken (next es) es ≡ false
+next-free es = free (length es) 0 es (above-all 0 es)
+
+-- A region a cell has is taken, by that cell.
+abbrev pub Good : List Entry → Type 0
+Good es = (h i : ℕ) → region_of h es ≡ some i → (taken i es ≡ true) × (cell_at i es ≡ some h)
+
+pub good-start : Good []
+good-start h i e = absurd (grind (e))
+
+-- Entries added in regions that are free, a cell's when it has none.
+Added : List Entry → Entry → Type 0
+Added es e = (taken e.0 es ≡ false) × ((h : ℕ) → e.1 ≡ some h → region_of h es ≡ none)
+
+abbrev Keeps_all : List Entry → List Entry → Type 0
+Keeps_all es es' = ((i : ℕ) → taken i es ≡ true → (taken i es' ≡ true) × (cell_at i es' ≡ cell_at i es))
+  × ((h i : ℕ) → region_of h es ≡ some i → region_of h es' ≡ some i)
+
+is-cell : (h : ℕ) (o : Option ℕ) → is_cell h o ≡ true → o ≡ some h
+is-cell h (some g) e = let q : g ≡ h = grind (e) in ap (λ x. some x) q
+is-cell h none e = absurd (grind (e))
+
+added-keeps : (es : List Entry) (e : Entry) → Added es e → Keeps_all es (e ∷ es)
+unfolding Added
+added-keeps es e (n, new) = (
+  (λ i t. elim (eqb e.0 i) as (λ b. eqb e.0 i ≡ b → ((b || taken i es) ≡ true) × (cond b e.1 (cell_at i es) ≡ cell_at i es)) [
+    | true ↦ λ q. let s : e.0 ≡ i = grind (q) in absurd (grind (sym n ∙ ap (λ x. taken x es) s ∙ t))
+    | false ↦ λ q. (t, refl) ] refl),
+  (λ h i r. elim (is_cell h e.1) as (λ b. is_cell h e.1 ≡ b → cond b (some e.0) (region_of h es) ≡ some i) [
+    | true ↦ λ q. absurd (grind (sym (new h (is-cell h e.1 q)) ∙ r))
+    | false ↦ λ q. r ] refl))
+
+added-good : (es : List Entry) (e : Entry) → Good es → Added es e → Good (e ∷ es)
+unfolding Added
+added-good es e g a h i r = go (is_cell h e.1) refl r where
+  go : (b : Bool) → is_cell h e.1 ≡ b → cond b (some e.0) (region_of h es) ≡ some i
+    → ((eqb e.0 i || taken i es) ≡ true) × (cond (eqb e.0 i) e.1 (cell_at i es) ≡ some h)
+  go true q r = let s : e.0 ≡ i = grind (r) in let y : eqb e.0 i ≡ true = grind (s) in rw (y) (refl, is-cell h e.1 q)
+  go false q r = let u = g h i r in let k = (added-keeps es e a).0 i u.0 in (k.0, k.1 ∙ u.1)
+
+keeps-refl : (es : List Entry) → Keeps_all es es
+keeps-refl es = (λ i t. (t, refl), λ h i r. r)
+
+abbrev Kept_by : List Entry → List Entry → Type 0
+Kept_by es es' = Good es' × Keeps_all es es'
+
+adds : (es : List Entry) (e : Entry) → Good es → Added es e → Kept_by es (e ∷ es)
+adds es e g a = (added-good es e g a, added-keeps es e a)
+
+give-kept : (h : ℕ) (es : List Entry) → Good es → (o : Option ℕ) → region_of h es ≡ o → Kept_by es (give h es o).1
+unfolding Added
+give-kept h es g (some i) q = (g, keeps-refl es)
+give-kept h es g none q = adds es (next es, some h) g (next-free es, λ k e. let s : h ≡ k = grind (e) in subst (λ x. region_of x es ≡ none) s q)
+
+look-kept : (i k : ℕ) (es : List Entry) → Good es → (b : Bool) → taken i es ≡ b → Kept_by es (look i k es b).1
+unfolding Added
+look-kept i k es g true q = (g, keeps-refl es)
+look-kept i k es g false q = adds es (i, none) g (q, λ h e. absurd (grind (e)))
+
+resolve-kept : (k : ℕ) (es : List Entry) → Good es → Kept_by es (resolve_in k es).1
+resolve-kept k es g = elim (leb 1 (k / REGION) && ltb (k / REGION) REGION)
+    as (λ b. Kept_by es (cond b (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)).1) [
+  | true ↦ look-kept (k / REGION - 1) k es g (taken (k / REGION - 1) es) refl
+  | false ↦ (g, keeps-refl es) ]
+
+ask-kept : (s : Book) (q : fx.Ask) → Good s.1 → Kept_by s.1 (answer s q).1.1
+ask-kept s (fx.call q) g = (g, keeps-refl s.1)
+ask-kept s (fx.alloc x) g = (g, keeps-refl s.1)
+ask-kept s (fx.world v) g = (g, keeps-refl s.1)
+ask-kept s (fx.resolve k) g = resolve-kept k s.1 g
+ask-kept s (fx.address h) g = give-kept h s.1 g (region_of h s.1) refl
+
+later-kept : (qs : List fx.Ask) (s : Book) → Good s.1 → Kept_by s.1 (later answer s qs).1
+later-kept [] s g = (g, keeps-refl s.1)
+later-kept (q ∷ qs) s g =
+  let (g1, (a, b)) = ask-kept s q g in let (g2, (c, d)) = later-kept qs (answer s q).1 g1 in
+  (g2, (λ i t. let u = a i t in let v = c i u.0 in (v.0, v.1 ∙ u.1), λ h i r. d h i (b h i r)))
+
+pub good-later : (qs : List fx.Ask) (s : Book) → Good s.1 → Good (later answer s qs).1
+good-later qs s g = (later-kept qs s g).0
+
+-- The region a cell has once its address was asked.
+given : (h : ℕ) (es : List Entry) (o : Option ℕ) → region_of h es ≡ o → region_of h (give h es o).1 ≡ some (give h es o).0
+given h es (some i) q = q
+given h es none q = let y : eqb h h ≡ true = grind in rw (y) refl
+
+-- The region that `h` has after `address h` from `s`.
+abbrev pub region : Book → ℕ → ℕ
+region s h = (give h s.1 (region_of h s.1)).0
+
+has-region : (s : Book) (h : ℕ) → Good s.1 → (qs : List fx.Ask) → region_of h (later answer (answer s (fx.address h)).1 qs).1 ≡ some (region s h)
+has-region s h g qs = (later-kept qs (answer s (fx.address h)).1 (ask-kept s (fx.address h) g).0).1.1 h (region s h) (given h s.1 (region_of h s.1) refl)
+
+held-at : (i k o h : ℕ) (es : List Entry) → k / REGION ≡ suc i → k % REGION ≡ o → ltb (suc i) REGION ≡ true → taken i es ≡ true → cell_at i es ≡ some h
+  → (resolve_in k es).0 ≡ fx.pointed h o
+held-at i k o h es q r v t c =
+  let l : leb 1 (suc i) ≡ true = grind in let m : suc i - 1 ≡ i = omega in
+  rw (q, l, v, m, t, c, r) refl
+
+-- The laws from every well kept book.
+pub same-number : (s0 : Book) → Good s0.1 → SameNumber answer s0
+same-number s0 g ps qs h = let s = later answer s0 ps in let t = later answer (answer s (fx.address h)).1 qs in
+  ap (λ o. fx.number (digits (give h t.1 o).0)) (has-region s h (good-later ps s0 g) qs)
+
+pub round-trip : (s0 : Book) → Good s0.1 → RoundTrip REGION answer s0
+unfolding digits REGION
+round-trip s0 g0 ps qs h x o e pos b =
+  let s = later answer s0 ps in let g = good-later ps s0 g0 in
+  let t = later answer (answer s (fx.address h)).1 qs in let i = region s h in
+  let n : digits i ≡ x = grind (e) in
+  let a : ltb i 4294967295 ≡ true = grind (n, pos) in
+  let d : x ≡ (i + 1) * 4294967296 = grind (n, a) in
+  let q1 : (x + o) / 4294967296 ≡ suc i = grind (d, b) in
+  let q2 : (x + o) % 4294967296 ≡ o = grind (d, b) in
+  let gt : Good t.1 = good-later qs (answer s (fx.address h)).1 (ask-kept s (fx.address h) g).0 in
+  let c = gt h i (has-region s h g qs) in
+  let v : ltb (suc i) 4294967296 ≡ true = grind (a) in
+  held-at i (x + o) o h t.1 q1 q2 v c.0 c.1
+
+-- An integer's region is in the book once it was made a pointer, and the book keeps it.
+look-again : (i k : ℕ) (es es' : List Entry) (b : Bool) → taken i es ≡ b → Keeps_all (look i k es b).1 es' → (look i k es' (taken i es')).0 ≡ (look i k es b).0
+look-again i k es es' true q w = let u = w.0 i q in rw (u.0) (ap (λ o. place o k) u.1)
+look-again i k es es' false q w =
+  let y : eqb i i ≡ true = grind in
+  let u = w.0 i (rw (y) refl) in
+  let c : cell_at i es' ≡ none = u.1 ∙ (rw (y) refl) in rw (u.0) (ap (λ o. place o k) c)
+
+pub resolve-stays : (s0 : Book) → Good s0.1 → ResolveStays answer s0
+resolve-stays s0 g0 ps qs k =
+  let s = later answer s0 ps in let g = good-later ps s0 g0 in
+  let w = (later-kept qs (answer s (fx.resolve k)).1 (ask-kept s (fx.resolve k) g).0).1 in
+  go (leb 1 (k / REGION) && ltb (k / REGION) REGION) s.1 (later answer (answer s (fx.resolve k)).1 qs).1 refl w where
+  go : (b : Bool) (es es' : List Entry) → (leb 1 (k / REGION) && ltb (k / REGION) REGION) ≡ b → Keeps_all (resolve_in k es).1 es' → (resolve_in k es').0 ≡ (resolve_in k es).0
+  go b es es' v w = subst (λ c. Keeps_all (cond c (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)).1 es'
+      → (cond c (look (k / REGION - 1) k es' (taken (k / REGION - 1) es')) (fx.unmapped, es')).0 ≡ (cond c (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)).0)
+    (sym v) (by b) w where
+    by : (c : Bool) → Keeps_all (cond c (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)).1 es'
+      → (cond c (look (k / REGION - 1) k es' (taken (k / REGION - 1) es')) (fx.unmapped, es')).0 ≡ (cond c (look (k / REGION - 1) k es (taken (k / REGION - 1) es)) (fx.unmapped, es)).0
+    by true w = look-again (k / REGION - 1) k es es' (taken (k / REGION - 1) es) refl w
+    by false w = refl
+
+-- Under any binding that keeps the laws, two cells' ranges don't overlap: the one asked first, `g` at any time after.
+pub cells-apart : {S : Type 0} (r : ℕ) (a : fx.Answer S) (s0 : S) → RoundTrip r a s0 → (ps qs : List fx.Ask) (h g x y o p : ℕ)
+  → let s = later a s0 ps in let t = later a (a s (fx.address h)).1 qs in
+    (a s (fx.address h)).0 ≡ fx.number x → (a t (fx.address g)).0 ≡ fx.number y → ltb 0 x ≡ true → ltb 0 y ≡ true → ltb o r ≡ true → ltb p r ≡ true
+  → x + o ≡ y + p → h ≡ g
+cells-apart {S = S} r a s0 law ps qs h g x y o p ex ey px py lo lp e =
+  let s = later a s0 ps in
+  let one = law ps (qs ++ (fx.address g ∷ [])) h x o ex px lo in
+  let two = law (ps ++ (fx.address h ∷ qs)) [] g y p (ap (λ u. (a u (fx.address g)).0) (later-append ps (fx.address h ∷ qs) s0) ∙ ey) py lp in
+  let one' = sym (ap (λ u. (a u (fx.resolve (x + o))).0) (later-append qs (fx.address g ∷ []) (a s (fx.address h)).1)) ∙ one in
+  let two' = sym (ap (λ u. (a (a u (fx.address g)).1 (fx.resolve (y + p))).0) (later-append ps (fx.address h ∷ qs) s0)) ∙ two in
+  grind (sym one' ∙ ap (λ k. (a (a (later a (a s (fx.address h)).1 qs) (fx.address g)).1 (fx.resolve k)).0) e ∙ two') where
+  later-append : (us vs : List fx.Ask) (s : S) → later a s (us ++ vs) ≡ later a (later a s us) vs
+  later-append [] vs s = refl
+  later-append (u ∷ us) vs s = later-append us vs (a s u).1
+
+-- ---- The order matters, and so `Foreign`'s laws from any two states don't hold
+
+-- Cell 0's address, asked first and asked after cell 1's.
+pub order-seen : ((answer (2, []) (fx.address 0)).0 ≡ fx.number (digits 0)) × ((answer (answer (2, []) (fx.address 1)).1 (fx.address 0)).0 ≡ fx.number (digits 1))
+order-seen = (refl, refl)
+
+pub not-same-digits : fx.SameDigits answer → ⊥
+unfolding digits REGION
+not-same-digits w = grind (w (2, []) (answer (2, []) (fx.address 1)).1 0)
+
+-- The two pointers that an integer can become, into no cell and into one, differ under `===`.
+pub guess-differs : (d o : ℕ) (n : List ℕ) → identical (ptr d none REGION n) (ptr d (some 5) o n) ≡ false
+guess-differs d o n = let e : eqb d d ≡ true = grind in rw (e) refl
+
+-- An integer that points nowhere, a cell's address that is this integer, and the integer again, now in the cell: under `first_asked`.
+pub guess-met : let a = first_asked_reply [] (fx.resolve REGION) in let b = first_asked_reply a.1 (fx.address 5) in
+  (a.0 ≡ fx.unmapped) × (b.0 ≡ fx.number REGION) × ((first_asked_reply b.1 (fx.resolve REGION)).0 ≡ fx.pointed 5 0)
+guess-met = (refl, refl, refl)
+
+-- Under a counting binding, the cell need only be made.
+pub stock-guess : let c = fx.counted {S = Unit {0}} (λ s q. (fx.returned nothing [], s)) in let a = c (tt, 0) (fx.resolve REGION) in
+  (a.0 ≡ fx.unmapped) × ((c (tt, 1) (fx.resolve REGION)).0 ≡ fx.pointed 0 0)
+stock-guess = (refl, refl)
+
+-- The same asks of the book: the cell gets the next region, and the integer still points nowhere.
+pub guess-apart : let a = answer (6, []) (fx.resolve REGION) in let b = answer a.1 (fx.address 5) in
+  (a.0 ≡ fx.unmapped) × (b.0 ≡ fx.number (2 * REGION)) × ((answer b.1 (fx.resolve REGION)).0 ≡ fx.unmapped)
+guess-apart = (refl, refl, refl)
+
+-- An offset past the region is in the next one: `UInt(p) + 2^32` points into the cell asked after `p`'s.
+pub offset-past : let a = answer (7, []) (fx.address 5) in let b = answer a.1 (fx.address 6) in
+  (answer b.1 (fx.resolve (digits 0 + REGION))).0 ≡ fx.pointed 6 0
+offset-past = refl
+
+-- ---- Recorded
+
+abbrev pub exchange_cn : (ℕ → ℕ) → Exchange → Exchange
+exchange_cn f (asked q r) = asked (cn_ask f q) (cn_reply f r)
+exchange_cn f (told e w) = told (cn_event f e) w
+
+pub recorded-blind : {S : Type 0} (f : ℕ → ℕ) (fa : Answers S) (R : S → S → Type 0) → Blind f fa R
+  → Blind f (recorded fa) (λ s s'. R s.0 s'.0 × (s'.1 ≡ map (exchange_cn f) s.1))
+recorded-blind f fa R b = (
+  (λ s s' q r z. let u = b.0 s.0 s'.0 q r.0 z in (u.0, (u.1, recording-log asked fa.0 s' (cn_ask f q)
+    ∙ ap (λ x. s'.1 ++ (asked (cn_ask f q) x ∷ [])) u.0 ∙ ap (λ l. l ++ (asked (cn_ask f q) (cn_reply f (fa.0 s.0 q).0) ∷ [])) r.1
+    ∙ sym (map-append (exchange_cn f) s.1 (asked q (fa.0 s.0 q).0 ∷ [])) ∙ ap (map (exchange_cn f)) (sym (recording-log asked fa.0 s q))))),
+  (λ s s' e r. let u = b.1 s.0 s'.0 e r.0 in (u.0, (u.1, recording-log told fa.1 s' (cn_event f e)
+    ∙ ap (λ x. s'.1 ++ (told (cn_event f e) x ∷ [])) u.0 ∙ ap (λ l. l ++ (told (cn_event f e) (fa.1 s.0 e).0 ∷ [])) r.1
+    ∙ sym (map-append (exchange_cn f) s.1 (told e (fa.1 s.0 e).0 ∷ [])) ∙ ap (map (exchange_cn f)) (sym (recording-log told fa.1 s e))))))

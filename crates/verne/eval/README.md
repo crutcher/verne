@@ -669,6 +669,23 @@ don't end by themselves. Each statement of the output needs at least one step of
 | `stock-does`, `stock-ahead`, `stock-behind` | The three parts of `Passes` under a binding that makes addresses from the cells' numbers. |
 | `refusing-akin` | The refusing binding answers as `first_asked` does, but for a pointer's number. |
 
+## Exported lemmas (`lemmas/HeapMap.antt`, `lemmas/AddressBook.antt`, #3915, #3918 and #4000)
+
+One program's state in two heaps, the second with cells that the first doesn't have, related by a map of handles
+(`specs/HeapMap.antt`). `RunLaw` in `specs/HeapLaw.antt` states that the runs from the two are one run renamed, under any binding
+that is blind to a cell's number (`Blind`). It isn't proved. It is said of a run from the longer heap that eval doesn't refuse.
+
+| Name | Says |
+|---|---|
+| `host-blind` | Every binding of the pass relation (`Host`) is blind. |
+| `address-seen`, `resolve-seen` | Under a counting binding, whose addresses come from a cell's number, the law is false: each by a whole program. |
+| `address-kept`, `pointer-kept` | With addresses numbered in the order they are first asked, the same two programs end alike. |
+| `room-seen` | Why the law starts from the longer heap: at the last handle, 2^32, eval refuses it a cell that the shorter one gets. |
+| `extra-cells`, `extra-process` | Cells added at the end of a heap that names only its own cells: old handles stay, and later ones move up by the number of new cells (`skip`). |
+| `by_book-blind`, `same-number`, `round-trip`, `resolve-stays` | A binding that numbers addresses so (`by_book`) is blind, and within a run it keeps the laws of `specs/AddressLaws.antt`. |
+| `guess-met`, `guess-differs` | Why it remembers the integers that a program guessed: else one integer makes two pointers that `===` tells apart. |
+| `recorded-blind` | A blind binding with its exchanges recorded is blind, the log renamed. |
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
