@@ -23,6 +23,7 @@ What `xir` claims, and how each claim stands (#369; the format is `tools/typescr
 | `xir.embed_all-at` | body `b` of `embed_all cs` is `embed` of body `b` | proved: `embed_all-at` | |
 | `xir.embed_all-append` | `embed_all (xs ++ ys) ≡ embed_all xs ++ embed_all ys` | proved: `embed_all-append` | |
 | `xir.embed_all-julia_only` | every body of `embed_all cs` is in the Julia subset | proved: `embed_all-julia_only` | `xir.embed-erase` |
+| `xir.all_julia` | every body of `embed_all cs` is, all at once (`all_julia`, `embed_all-all_julia`); a statement of code in the Julia subset, or of one of such bodies, is a Julia statement (`stmt_at-julia`, `all_julia-at`) | proved: `embed_all-all_julia` | `xir.embed-erase` |
 | `xir.embed-well_formed` | `embed` keeps `ir`'s well-formedness, both ways | proved: `embed-well_formed` | `xir.erase-embed` |
 | `xir.round-trip` | on lowering's output (the run corpus and generated programs), `erase(embed(c))` gives `c` back and `well_formed`'s verdict | checked: `the_run_corpus_round_trips`, `generated_programs_round_trip` | `xir.embed`, `xir.erase` |
 | `xir.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a test); a caller's proof uses both | proved: `marks` | |
