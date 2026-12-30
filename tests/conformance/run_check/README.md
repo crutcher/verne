@@ -80,6 +80,13 @@ host that serves its includes from the folder's files (`src/multi.rt`), against 
   `Copies`) run each run/ program from the copy and from the prelude run for it (`cli::interpret_deep`,
   the proved path), by the recursion, and hold the two texts equal. `interpret_deep_with` has no
   contract yet, so this checks every run/ program at each build; the two parts take about 6 s and 11 s.
+- **World ages up to renaming** (#3540, layer B3; [`src/worlds.rt`](src/worlds.rt)): run/'s world-age
+  programs (`world_count_*`, `try_world_leave`, `const_redefinition_world`, `import_reader_world`) run from
+  Base's process by both evaluators through two bindings, the refusing one, which echoes a version's number,
+  and the order-only one (`eval::foreign::Ranking`), which answers its rank among the versions asked so far.
+  Each ends with a value and prints the same, byte for byte, under both: the programs print only how two
+  world ages compare. A program that prints its world ages shows their ranks (1, 2, 2, 3). The cli's binding
+  stays the echoing one; the order-only binding is the tests' alone.
 - **Known differences:** [`run/known_differences.txt`](../run/known_differences.txt) lists the
   programs that must still differ; none do now. One that starts to agree fails the test until it
   leaves the list.
