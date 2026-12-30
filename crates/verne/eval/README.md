@@ -698,6 +698,13 @@ heap no shorter than the first.
 | `typeof_in-cn`, `isa_in-cn`, `field_value-cn` | A value and the value renamed have one type, so a typed field takes both or neither. |
 | `alloc-heap`, `alloc-cn` | A new cell goes to each heap's next handle, related by the same map. |
 
+## Exported lemmas (`lemmas/HeapMachine.antt`, #3915 and #3918)
+
+A machine's steps from two machines whose heaps are related by `specs/HeapMap.antt`: `StepMap` and `Sim` relate two steps, with
+rules for composing them (`sim-pure`, `sim-throw`, `sim-bind`). `new-statement`: the statement `new(T, args…)`, with operands
+that read the frame, asks for the same cell renamed, or gives the same instance or error. `new-answered`: once granted, the cell goes
+to each heap's next handle, and the machines after are related.
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts

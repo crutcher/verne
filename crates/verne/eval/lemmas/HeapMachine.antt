@@ -1,0 +1,377 @@
+-- A machine's steps from two related machines (`specs/HeapMap.antt`'s `MachMap`, #3918, #3915): the relation on steps,
+-- and `new` through the binding.
+--
+-- - **The relation on actions** (`StepMap`, `Sim`): related machines go to related ones, with the same outcome, its value
+--   and its exception renamed. Its rules: `sim-pure`, `sim-throw`, `sim-bind`.
+-- - **A statement's value kept** (`stored-sim`).
+-- - **`new`** (`new-answered`): asked of a binding that counts from each heap's end, the cell goes to each heap's next
+--   handle, and the machines after are related by the same map, if that handle's image has room below 2^32
+--   (`lemmas/HeapMap.antt`'s `room-seen`).
+-- - **The statement `new(T, args…)`** (`new-statement`) up to that ask, with operands that read the frame
+--   (`all_local`): the ask for the cell renamed, or the immutable instance, or the same error.
+--
+-- Not here: an operand that reads a global, calls (each builtin, `getfield` and `setfield!` among them, has to be shown
+-- to give a renamed answer for renamed arguments; `HeapSteps` has the functions these two rest on), and so the run
+-- law itself (`specs/HeapLaw.antt`'s `RunLaw`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌≤◌, ◌<◌, ◌^◌, ◌-◌, ◌+◌, ◌%◌
+from native.Bool use eqb, ltb
+from native.List use length, set, get_or, get_elem?, drop, length-append, length-map
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, St, bind, bind_step, map_step
+from Rattle.base.specs use Value, Values, vnil, vcons, refused, Exception, Outcome, ok, thrown, ref, ptr, typ, ty_a, instance, tuple, undef, of_list, unsupported, undef_var_error, local_scope
+from Rattle.types.types use Node, Decl, Nominal
+from Rattle.ir.specs use Operand, slot, ssa, global, literal, new_struct
+from Rattle.eval.specs.Code use Code
+use Rattle.eval.specs.Code as co
+use Rattle.eval.specs.Define as d
+use Rattle.eval.specs.Modules as md
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.eval.specs.HandleMap use cn_value, cn_values
+from Rattle.eval.specs.Monad use traverse
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Store use heap_of, modules_of, defs_of, seals_of
+use Rattle.eval.specs.Foreign as fx
+from Rattle.eval.specs.PassRelation use counting
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.EvalIr use Machine, Frame, Control, next, jump, returned, Dest, to_ssa, answered, ask_new, heap_end, put_value, stored, with_process, read_m,
+    Asked, ask_call, ask_address, SControl, plain, s_call, s_ask,
+    plain_m, new_cell, new_m, own_missing, s_step_julia
+from Rattle.eval.specs.HandleMap use cn_exc, cn_request
+from Rattle.eval.specs.HeapMap use HeapMap, ProcMap, MachMap, cn_opt, cn_all, cn_cell, cn_frame, cn_code, cn_operand, cn_operands, cn_stmt, cn_module
+from Rattle.eval.specs.Lemmas.HeapSteps use get-map, set-map, alloc-cn, of_list-cn
+
+mod _ (f : ℕ → ℕ) where
+  abbrev pub cn_control : Control → Control
+  cn_control (returned v) = returned (cn_value f v)
+  cn_control c = c
+
+  abbrev pub cn_step : {A : Type 0} → (A → A) → Step Exception A → Step Exception A
+  cn_step g (done a) = done (g a)
+  cn_step g (stop e) = stop (cn_exc f e)
+
+  -- Two outcomes with the machines after: `g` renames the outcome's value.
+  abbrev pub StepMap : {A : Type 0} → (A → A) → Step Exception A × Machine → Step Exception A × Machine → Type 0
+  StepMap g r r' = (r'.0 ≡ cn_step g r.0) × MachMap f r.1 r'.1
+
+  abbrev pub Sim : {A : Type 0} → (A → A) → St Machine Exception A → St Machine Exception A → Type 0
+  Sim g k k' = (m m' : Machine) → MachMap f m m' → StepMap g (k m) (k' m')
+
+  pub sim-pure : {A : Type 0} (g : A → A) (a : A) → Sim g (λ m. (done a, m)) (λ m. (done (g a), m))
+  sim-pure g a m m' r = (refl, r)
+
+  pub sim-throw : {A : Type 0} (g : A → A) (e : Exception) → Sim g (λ m. (stop e, m)) (λ m. (stop (cn_exc f e), m))
+  sim-throw g e m m' r = (refl, r)
+
+  pub sim-bind : {A B : Type 0} (g : A → A) (j : B → B) (k k' : St Machine Exception A) (n n' : A → St Machine Exception B)
+    → Sim g k k' → ((a : A) → Sim j (n a) (n' (g a))) → Sim j (bind k n) (bind k' n')
+  sim-bind {A} {B} g j k k' n n' s t m m' r = go (k m) (k' m') (s m m' r) where
+    go : (x x' : Step Exception A × Machine) → StepMap g x x' → StepMap j (bind_step x n) (bind_step x' n')
+    go (done a, y) (o, y') q = subst (λ o. StepMap j (n a y) (bind_step (o, y') n')) (sym q.0) (t a y y' q.1)
+    go (stop e, y) (o, y') q = subst (λ o. StepMap {A = B} j (stop e, y) (bind_step (o, y') n')) (sym q.0) (refl, q.1)
+
+  -- ---- The frame
+
+  put_value-cn : (i : ℕ) (v : Value) (m m' : Machine) → MachMap f m m' → MachMap f (put_value i v m) (put_value i (cn_value f v) m')
+  put_value-cn i v m m' r =
+    (ap (λ fr. record fr { values = set (Frame.values fr) (i - 1) (some (cn_value f v)) }) r.0
+      ∙ ap (λ xs. record (cn_frame f (Machine.frame m)) { values = xs }) (set-map (cn_opt f) (Frame.values (Machine.frame m)) (i - 1) (some v)), r.1)
+
+  pub stored-sim : (i : ℕ) (v : Value) → Sim cn_control (stored i v) (stored i (cn_value f v))
+  stored-sim i v m m' r = (refl, put_value-cn i v m m' r)
+
+  -- ---- `new`
+
+  -- What `new` gives under a binding that counts from the heap's end, when the heap has room.
+  pub new-run : {T : Type 0} (q : T → fx.Ask → fx.Reply × T) (w : bd.Answer (T × ℕ)) (t : T) (c : pr.Cell) (i : ℕ) (m : Machine)
+    → heap_end m < 4294967296
+    → answered (counting q, w) (ask_new c) (to_ssa i) (m, (t, heap_end m))
+      ≡ (done next, (put_value i (ref (pr.Cell.decl c) (heap_end m) (pr.Cell.name c)) (with_process (pr.alloc c (Machine.process m)) m), (t, heap_end m + 1)))
+  new-run q w t c i m lt =
+    let a : ltb (heap_end m) (2 ^ 32) ≡ true = grind (lt) in
+    let b : ltb (heap_end m) fx.LAST_HANDLE ≡ true = grind (lt) in
+    let e : eqb (heap_end m) (heap_end m) ≡ true = grind in
+    rw (a, b, e) refl
+
+  -- Two answers related: the step renamed, related machines after, and each counter at its heap's end.
+  abbrev pub Answered : {T : Type 0} → T → T → Step Exception Control × (Machine × (T × ℕ)) → Step Exception Control × (Machine × (T × ℕ)) → Type 0
+  Answered t t' x x' = StepMap cn_control (x.0, x.1.0) (x'.0, x'.1.0) × ((x.1.1 ≡ (t, heap_end x.1.0)) × (x'.1.1 ≡ (t', heap_end x'.1.0)))
+
+  -- The machine once `new` made cell `c` for statement `i`.
+  abbrev made : ℕ → pr.Cell → Machine → Machine
+  made i c m = put_value i (ref (pr.Cell.decl c) (heap_end m) (pr.Cell.name c)) (with_process (pr.alloc c (Machine.process m)) m)
+
+  -- The two runs' `new`.
+  pub new-answered : {T : Type 0} (q : T → fx.Ask → fx.Reply × T) (w : bd.Answer (T × ℕ)) (t t' : T) (c : pr.Cell) (i : ℕ) (m m' : Machine)
+    → MachMap f m m' → f (heap_end m) < 4294967296
+    → Answered t t' (answered (counting q, w) (ask_new c) (to_ssa i) (m, (t, heap_end m)))
+        (answered (counting q, w) (ask_new (cn_cell f c)) (to_ssa i) (m', (t', heap_end m')))
+  new-answered {T} q w t t' c i m m' r lt =
+    subst (λ x. Answered t t' x (answered (counting q, w) (ask_new (cn_cell f c)) (to_ssa i) (m', (t', heap_end m')))) (sym (new-run q w t c i m room))
+      (subst (λ x. Answered t t' (done next, (made i c m, (t, heap_end m + 1))) x) (sym (new-run q w t' (cn_cell f c) i m' room'))
+        ((refl, both), (counter t c m, counter t' (cn_cell f c) m'))) where
+    room : heap_end m < 4294967296
+    room = let g = HeapMap.longer r.1.1 in let e = HeapMap.end r.1.1 in omega (g, e, lt)
+    room' : heap_end m' < 4294967296
+    room' = let e = HeapMap.end r.1.1 in omega (e, lt)
+    both : MachMap f (made i c m) (made i (cn_cell f c) m')
+    both = subst (λ k. MachMap f (made i c m) (put_value i (ref (pr.Cell.decl c) k (pr.Cell.name c)) (with_process (pr.alloc (cn_cell f c) (Machine.process m')) m')))
+      (HeapMap.end r.1.1)
+      (put_value-cn i (ref (pr.Cell.decl c) (heap_end m) (pr.Cell.name c)) (with_process (pr.alloc c (Machine.process m)) m) (with_process (pr.alloc (cn_cell f c) (Machine.process m')) m')
+        (r.0, alloc-cn f c (Machine.process m) (Machine.process m') r.1))
+    counter : (t : T) (c : pr.Cell) (m : Machine) → ◌≡◌ {A = T × ℕ} (t, heap_end m + 1) (t, heap_end (made i c m))
+    counter t c m = let l = length-append (heap_of (Machine.process m)) (c ∷ []) in let e : heap_end m + 1 ≡ heap_end (made i c m) = omega (l) in ap (λ (n : ℕ). (t, n)) e
+
+  -- ---- Operands
+
+  -- An operand that reads the frame, or none of the machine.
+  abbrev pub local_operand : Operand → Bool
+  local_operand (slot s) = true
+  local_operand (ssa j) = true
+  local_operand (literal v) = true
+  local_operand x = false
+
+  get_or-opt : (xs : List (Option Value)) (k : ℕ) → get_or (map (cn_opt f) xs) k none ≡ cn_opt f (get_or xs k none)
+  get_or-opt [] k = refl
+  get_or-opt (x ∷ xs) zero = refl
+  get_or-opt (x ∷ xs) (suc k) = get_or-opt xs k
+
+  pub read-sim : (ci : Code) (x : Operand) → local_operand x ≡ true → Sim (cn_value f) (read_m ci x) (read_m (cn_code f ci) (cn_operand f x))
+  read-sim ci (slot s) l m m' r = (ap (λ fr. out (get_or (Frame.slots fr) (s - 1) none)) r.0 ∙ ap out (get_or-opt (Frame.slots (Machine.frame m)) (s - 1)) ∙ go (get_or (Frame.slots (Machine.frame m)) (s - 1) none), r) where
+    out : Option Value → Outcome
+    out o = elim o [ | some v ↦ ok v | none ↦ thrown (undef_var_error (get_or (co.slotnames ci) (s - 1) []) local_scope) ]
+    go : (o : Option Value) → out (cn_opt f o) ≡ cn_step (cn_value f) (out o)
+    go (some v) = refl
+    go none = refl
+  read-sim ci (ssa j) l m m' r = (ap (λ fr. out (get_or (Frame.values fr) (j - 1) none)) r.0 ∙ ap out (get_or-opt (Frame.values (Machine.frame m)) (j - 1)) ∙ go (get_or (Frame.values (Machine.frame m)) (j - 1) none), r) where
+    out : Option Value → Outcome
+    out o = elim o [ | some v ↦ ok v | none ↦ thrown unsupported ]
+    go : (o : Option Value) → out (cn_opt f o) ≡ cn_step (cn_value f) (out o)
+    go (some v) = refl
+    go none = refl
+  read-sim ci (literal v) l m m' r = (refl, r)
+  read-sim ci (global k n) l m m' r = absurd (grind (l))
+
+  abbrev pub all_local : List Operand → Bool
+  all_local [] = true
+  all_local (x ∷ xs) = local_operand x && all_local xs
+
+  pub reads-sim : (ci : Code) (xs : List Operand) → all_local xs ≡ true → Sim (cn_all f) (traverse (read_m ci) xs) (traverse (read_m (cn_code f ci)) (cn_operands f xs))
+  reads-sim ci [] l = sim-pure (cn_all f) []
+  reads-sim ci (x ∷ xs) l =
+    let a : local_operand x ≡ true = grind (l) in let b : all_local xs ≡ true = grind (l) in
+    sim-bind (cn_value f) (cn_all f) (read_m ci x) (read_m (cn_code f ci) (cn_operand f x))
+      (λ v. bind (traverse (read_m ci) xs) (λ vs m. (done (v ∷ vs), m)))
+      (λ v. bind (traverse (read_m (cn_code f ci)) (cn_operands f xs)) (λ vs m. (done (v ∷ vs), m)))
+      (read-sim ci x a)
+      (λ v. sim-bind (cn_all f) (cn_all f) (traverse (read_m ci) xs) (traverse (read_m (cn_code f ci)) (cn_operands f xs))
+        (λ vs m. (done (v ∷ vs), m)) (λ vs m. (done (cn_value f v ∷ vs), m)) (reads-sim ci xs b) (λ vs. sim-pure (cn_all f) (v ∷ vs)))
+
+  -- ---- The statement `new(T, args…)`
+
+  abbrev pub cn_asked : Asked → Asked
+  cn_asked (ask_call q) = ask_call (cn_request f q)
+  cn_asked (ask_new c) = ask_new (cn_cell f c)
+  cn_asked (ask_address sg c o) = ask_address sg (f c) o
+  cn_asked q = q
+
+  abbrev pub cn_scontrol : SControl → SControl
+  cn_scontrol (plain c) = plain (cn_control c)
+  cn_scontrol (s_call b fr dst) = s_call b (cn_frame f fr) dst
+  cn_scontrol (s_ask q dst) = s_ask (cn_asked q) dst
+
+  unset-cn : (n : ℕ) → cn_all f (d.unset n) ≡ d.unset n
+  unset-cn zero = refl
+  unset-cn (suc n) = ap (λ t. undef ∷ t) (unset-cn n)
+
+  append-cn : (xs ys : List Value) → cn_all f (xs ++ ys) ≡ cn_all f xs ++ cn_all f ys
+  append-cn [] ys = refl
+  append-cn (x ∷ xs) ys = ap (λ t. cn_value f x ∷ t) (append-cn xs ys)
+
+  padded-cn : (n : ℕ) (vs : List Value) → d.padded n (cn_all f vs) ≡ cn_all f (d.padded n vs)
+  padded-cn n vs = ap (λ k. cn_all f vs ++ d.unset (n - k)) (length-map vs (cn_value f))
+    ∙ ap (λ t. cn_all f vs ++ t) (sym (unset-cn (n - length vs))) ∙ sym (append-cn vs (d.unset (n - length vs)))
+
+  cell_fields-cn : (ds : List Decl) (k : ℕ) (vs : List Value) → d.cell_fields ds k (cn_all f vs) ≡ cn_all f (d.cell_fields ds k vs)
+  cell_fields-cn ds k vs = go (get_elem? ds k) where
+    pick : (b : Bool) (x y : List Value) → cond b (cn_all f x) (cn_all f y) ≡ cn_all f (cond b x y)
+    pick true x y = refl
+    pick false x y = refl
+    go : (o : Option Decl) → elim o [ | some x ↦ cond (eqb (length (Decl.fields x)) (length (cn_all f vs))) (cn_all f vs) (d.padded (length (Decl.fields x)) (cn_all f vs)) | none ↦ cn_all f vs ]
+      ≡ cn_all f (elim o [ | some x ↦ cond (eqb (length (Decl.fields x)) (length vs)) vs (d.padded (length (Decl.fields x)) vs) | none ↦ vs ])
+    go (some x) = ap (λ n. cond (eqb (length (Decl.fields x)) n) (cn_all f vs) (d.padded (length (Decl.fields x)) (cn_all f vs))) (length-map vs (cn_value f))
+      ∙ ap (cond (eqb (length (Decl.fields x)) (length vs)) (cn_all f vs)) (padded-cn (length (Decl.fields x)) vs)
+      ∙ pick (eqb (length (Decl.fields x)) (length vs)) vs (d.padded (length (Decl.fields x)) vs)
+    go none = refl
+
+  -- An immutable instance of the values `ws`, and what `new_of` makes of `k` values `ws` for a declaration.
+  abbrev inst : ℕ → List ℕ → List Value → Option Value
+  inst dl n ws = some (instance dl n (tuple (of_list ws)))
+  abbrev immutable : List Node → List Decl → ℕ → List ℕ → ℕ → List Value → Decl → Option Value
+  immutable st ds dl n k ws x = cond (eqb (Decl.flags x % 8) 0 && eqb (length (Decl.fields x)) k) (inst dl n ws)
+    (cond (eqb (Decl.flags x % 8) 0 && d.partial_ok st ds x k) (inst dl n (d.padded (length (Decl.fields x)) ws)) none)
+
+  inst-cn : (dl : ℕ) (n : List ℕ) (ws : List Value) → inst dl n (cn_all f ws) ≡ cn_opt f (inst dl n ws)
+  inst-cn dl n ws = ap (λ t. some (instance dl n (tuple t))) (of_list-cn f ws)
+
+  cond-opt : (b : Bool) (x y : Option Value) → cond b (cn_opt f x) (cn_opt f y) ≡ cn_opt f (cond b x y)
+  cond-opt true x y = refl
+  cond-opt false x y = refl
+
+  immutable-cn : (st : List Node) (ds : List Decl) (dl : ℕ) (n : List ℕ) (vs : List Value) (x : Decl)
+    → immutable st ds dl n (length (cn_all f vs)) (cn_all f vs) x ≡ cn_opt f (immutable st ds dl n (length vs) vs x)
+  immutable-cn st ds dl n vs x =
+    let a = eqb (Decl.flags x % 8) 0 && eqb (length (Decl.fields x)) (length vs) in
+    let b = eqb (Decl.flags x % 8) 0 && d.partial_ok st ds x (length vs) in
+    let p = d.padded (length (Decl.fields x)) vs in
+    ap (λ k. immutable st ds dl n k (cn_all f vs) x) (length-map vs (cn_value f))
+    ∙ ap (λ i. cond a i (cond b (inst dl n (d.padded (length (Decl.fields x)) (cn_all f vs))) none)) (inst-cn dl n vs)
+    ∙ ap (λ i. cond a (cn_opt f (inst dl n vs)) (cond b i none)) (ap (inst dl n) (padded-cn (length (Decl.fields x)) vs) ∙ inst-cn dl n p)
+    ∙ ap (cond a (cn_opt f (inst dl n vs))) (cond-opt b (inst dl n p) none)
+    ∙ cond-opt a (inst dl n vs) (cond b (inst dl n p) none)
+
+  -- What a type value's declaration gives, by `k` for a nominal type.
+  abbrev by_decl : {A : Type 0} → List Decl → Option Node → (ℕ → Decl → Option A) → Option A
+  by_decl ds o k = elim o [
+    | some (Nominal dl) ↦ elim (get_elem? ds dl) [ | some x ↦ k dl x | none ↦ none ]
+    | some other ↦ none
+    | none ↦ none
+  ]
+
+  by_decl-cn : (ds : List Decl) (o : Option Node) (k k' : ℕ → Decl → Option Value) → ((dl : ℕ) (x : Decl) → k' dl x ≡ cn_opt f (k dl x)) → by_decl ds o k' ≡ cn_opt f (by_decl ds o k)
+  by_decl-cn ds (some (Nominal dl)) k k' e = go (get_elem? ds dl) where
+    go : (o : Option Decl) → elim o [ | some x ↦ k' dl x | none ↦ none ] ≡ cn_opt f (elim o [ | some x ↦ k dl x | none ↦ none ])
+    go (some x) = e dl x
+    go none = refl
+  by_decl-cn ds (some n) k k' e = refl
+  by_decl-cn ds none k k' e = refl
+
+  new_of-cn : (st : List Node) (ds : List Decl) (vs : List Value) → d.new_of st ds (cn_all f vs) ≡ cn_opt f (d.new_of st ds vs)
+  new_of-cn st ds [] = refl
+  new_of-cn st ds (typ (ty_a h) n ∷ vs) = by_decl-cn ds (get_elem? st h) (λ dl. immutable st ds dl n (length vs) vs)
+    (λ dl. immutable st ds dl n (length (cn_all f vs)) (cn_all f vs)) (λ dl x. immutable-cn st ds dl n vs x)
+  new_of-cn st ds (ptr e (some c) o n ∷ vs) = refl
+  new_of-cn st ds (ptr e none o n ∷ vs) = refl
+  new_of-cn st ds (v ∷ vs) = refl
+
+  new_ref-cn : (st : List Node) (ds : List Decl) (vs : List Value) → d.new_ref st ds (cn_all f vs) ≡ d.new_ref st ds vs
+  new_ref-cn st ds [] = refl
+  new_ref-cn st ds (typ (ty_a h) n ∷ vs) = ap (λ k. by_decl ds (get_elem? st h) (λ dl x.
+    cond (eqb (Decl.flags x % 8) 4 && (eqb (length (Decl.fields x)) k || d.partial_ok st ds x k)) (some (dl, n)) none)) (length-map vs (cn_value f))
+  new_ref-cn st ds (ptr e (some c) o n ∷ vs) = refl
+  new_ref-cn st ds (ptr e none o n ∷ vs) = refl
+  new_ref-cn st ds (v ∷ vs) = refl
+
+  short_new-cn : (st : List Node) (ds : List Decl) (vs : List Value) → d.short_new st ds (cn_all f vs) ≡ d.short_new st ds vs
+  short_new-cn st ds [] = refl
+  short_new-cn st ds (typ (ty_a h) n ∷ vs) = ap (λ k. elim (get_elem? st h) [
+      | some (Nominal dl) ↦ elim (get_elem? ds dl) [ | some x ↦ (eqb (Decl.flags x % 8) 0 || eqb (Decl.flags x % 8) 4) && ltb k (length (Decl.fields x)) | none ↦ false ]
+      | some other ↦ false
+      | none ↦ false
+    ]) (length-map vs (cn_value f))
+  short_new-cn st ds (ptr e (some c) o n ∷ vs) = refl
+  short_new-cn st ds (ptr e none o n ∷ vs) = refl
+  short_new-cn st ds (v ∷ vs) = refl
+
+  into_module-cn : (xs : Values) → md.into_module (cn_values f xs) ≡ md.into_module xs
+  into_module-cn vnil = refl
+  into_module-cn (vcons x (vcons y ys)) = refl
+  into_module-cn (vcons (ptr e (some c) o n) vnil) = refl
+  into_module-cn (vcons (ptr e none o n) vnil) = refl
+  into_module-cn (vcons x vnil) = refl
+
+  user_bare-cn : (k : ℕ) (us : List pr.UserModule) → md.user_bare k (map (cn_module f) us) ≡ md.user_bare k us
+  user_bare-cn k us = ap (λ o. seen (cond (ltb k 3) none o)) (get-map (cn_module f) us (k - 3)) ∙ go (ltb k 3) (get_elem? us (k - 3)) where
+    seen : Option pr.UserModule → Bool
+    seen o = elim o [ | some u ↦ pr.UserModule.bare u || md.is_sys u | none ↦ false ]
+    go : (b : Bool) (o : Option pr.UserModule) → seen (cond b none (opt_map (cn_module f) o)) ≡ seen (cond b none o)
+    go true o = refl
+    go false (some u) = refl
+    go false none = refl
+
+  bare_into-cn : (p p' : pr.Process) → ProcMap f p p' → (v : Value) → md.bare_into p' (cn_value f v) ≡ md.bare_into p v
+  bare_into-cn p p' r (instance e n (tuple xs)) = ap (λ b. same n (bytes "Base.IncludeInto") && b)
+    (ap (λ o. elim o [ | some k ↦ md.user_bare k (modules_of p') | none ↦ false ]) (into_module-cn xs)
+      ∙ ap (λ us. elim (md.into_module xs) [ | some k ↦ md.user_bare k us | none ↦ false ]) (ap modules_of r.0) ∙ go (md.into_module xs)) where
+    go : (o : Option ℕ) → elim o [ | some k ↦ md.user_bare k (map (cn_module f) (modules_of p)) | none ↦ false ] ≡ elim o [ | some k ↦ md.user_bare k (modules_of p) | none ↦ false ]
+    go (some k) = user_bare-cn k (modules_of p)
+    go none = refl
+  bare_into-cn p p' r (instance e n (ptr a (some c) o m)) = refl
+  bare_into-cn p p' r (instance e n (ptr a none o m)) = refl
+  bare_into-cn p p' r (instance e n t) = refl
+  bare_into-cn p p' r (ptr a (some c) o m) = refl
+  bare_into-cn p p' r (ptr a none o m) = refl
+  bare_into-cn p p' r v = refl
+
+  own_missing-cn : (ss : List pr.Seal) (v : Value) → own_missing ss (cn_value f v) ≡ own_missing ss v
+  own_missing-cn ss (ptr a (some c) o m) = refl
+  own_missing-cn ss (ptr a none o m) = refl
+  own_missing-cn ss v = refl
+
+  plain-sim : (k k' : St Machine Exception Control) → Sim cn_control k k' → Sim cn_scontrol (plain_m k) (plain_m k')
+  plain-sim k k' s m m' r = go (k m).0 (k' m').0 (s m m' r).0 where
+    go : (x y : Step Exception Control) → y ≡ cn_step cn_control x → StepMap cn_scontrol (map_step plain x, (k m).1) (map_step plain y, (k' m').1)
+    go (done a) y e = (ap (map_step plain) e, (s m m' r).1)
+    go (stop a) y e = (ap (map_step plain) e, (s m m' r).1)
+
+  cond-step : {A : Type 0} (g : A → A) (b : Bool) (x y x' y' : Step Exception A × Machine) → StepMap g x x' → StepMap g y y' → StepMap g (cond b x y) (cond b x' y')
+  cond-step g true x y x' y' p q = p
+  cond-step g false x y x' y' p q = q
+
+  tail_of : (vs : List Value) → drop 1 (cn_all f vs) ≡ cn_all f (drop 1 vs)
+  tail_of [] = refl
+  tail_of (v ∷ vs) = refl
+
+  -- `new_m` on what the definitions make of its values: an immutable instance `a`, or a cell `b`, or neither.
+  abbrev new_by : ℕ → List Value → Bool → Option Value → Option (ℕ × List ℕ) → (Value → Bool) → Machine → Step Exception SControl × Machine
+  new_by i vs sh a b bare m = elim a [
+    | some v ↦ cond (bare v) (stop (refused 1520), m) (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored i v) m))
+    | none ↦ elim b [
+        | some dn ↦ new_cell i dn (d.cell_fields (pr.Defs.decls (defs_of (Machine.process m))) dn.0 (drop 1 vs)) m
+        | none ↦ (stop (cond sh (refused 1595) unsupported), m)
+      ]
+  ]
+
+  -- **`new(T, args…)` once its values are read**: an instance kept, or the cell asked for, renamed; or the same refusal.
+  pub new_m-sim : (i : ℕ) (vs : List Value) → Sim cn_scontrol (new_m i vs) (new_m i (cn_all f vs))
+  new_m-sim i vs m m' r =
+    let ds = defs_of (Machine.process m) in
+    let st = pr.Defs.store ds in let dc = pr.Defs.decls ds in
+    let bare = md.bare_into (Machine.process m) in let bare' = md.bare_into (Machine.process m') in
+    let same_defs : defs_of (Machine.process m') ≡ ds = ap defs_of r.1.0 in
+    let same_seals : seals_of (Machine.process m') ≡ seals_of (Machine.process m) = ap seals_of r.1.0 in
+    subst {A = Bool × (Option Value × Option (ℕ × List ℕ))} (λ q. StepMap cn_scontrol (new_m i vs m) (new_by i (cn_all f vs) q.0 q.1.0 q.1.1 bare' m'))
+      (sym (ap (λ e. (d.short_new (pr.Defs.store e) (pr.Defs.decls e) (cn_all f vs), (d.new_of (pr.Defs.store e) (pr.Defs.decls e) (cn_all f vs), d.new_ref (pr.Defs.store e) (pr.Defs.decls e) (cn_all f vs)))) same_defs
+        ∙ ap (λ x. (x, (d.new_of st dc (cn_all f vs), d.new_ref st dc (cn_all f vs)))) (short_new-cn st dc vs)
+        ∙ ap (λ x. (d.short_new st dc vs, (x, d.new_ref st dc (cn_all f vs)))) (new_of-cn st dc vs)
+        ∙ ap (λ x. (d.short_new st dc vs, (cn_opt f (d.new_of st dc vs), x))) (new_ref-cn st dc vs)))
+      (go (d.short_new st dc vs) (d.new_of st dc vs) (d.new_ref st dc vs) same_defs same_seals) where
+    go : (sh : Bool) (a : Option Value) (b : Option (ℕ × List ℕ)) → defs_of (Machine.process m') ≡ defs_of (Machine.process m) → seals_of (Machine.process m') ≡ seals_of (Machine.process m)
+      → StepMap cn_scontrol (new_by i vs sh a b (md.bare_into (Machine.process m)) m) (new_by i (cn_all f vs) sh (cn_opt f a) b (md.bare_into (Machine.process m')) m')
+    go sh (some v) b e s =
+      subst (λ x. StepMap cn_scontrol (new_by i vs sh (some v) b (md.bare_into (Machine.process m)) m)
+          (cond x (stop (refused 1520), m') (cond (own_missing (seals_of (Machine.process m')) (cn_value f v)) (stop (refused 1519), m') (plain_m (stored i (cn_value f v)) m'))))
+        (sym (bare_into-cn (Machine.process m) (Machine.process m') r.1 v))
+        (subst (λ x. StepMap cn_scontrol (new_by i vs sh (some v) b (md.bare_into (Machine.process m)) m)
+            (cond (md.bare_into (Machine.process m) v) (stop (refused 1520), m') (cond x (stop (refused 1519), m') (plain_m (stored i (cn_value f v)) m'))))
+          (sym (ap (λ ss. own_missing ss (cn_value f v)) s ∙ own_missing-cn (seals_of (Machine.process m)) v))
+          (cond-step cn_scontrol (md.bare_into (Machine.process m) v) (stop (refused 1520), m) (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored i v) m))
+            (stop (refused 1520), m') (cond (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m') (plain_m (stored i (cn_value f v)) m')) (refl, r)
+            (cond-step cn_scontrol (own_missing (seals_of (Machine.process m)) v) (stop (refused 1519), m) (plain_m (stored i v) m) (stop (refused 1519), m') (plain_m (stored i (cn_value f v)) m') (refl, r)
+              (plain-sim (stored i v) (stored i (cn_value f v)) (stored-sim i v) m m' r))))
+    go sh none (some dn) e s =
+      (ap (λ fs. done (s_ask (ask_new (record { decl = dn.0; name = dn.1; fields = fs })) (to_ssa i)))
+        (ap (λ x. d.cell_fields (pr.Defs.decls x) dn.0 (drop 1 (cn_all f vs))) e ∙ ap (d.cell_fields (pr.Defs.decls (defs_of (Machine.process m))) dn.0) (tail_of vs)
+          ∙ cell_fields-cn (pr.Defs.decls (defs_of (Machine.process m))) dn.0 (drop 1 vs)), r)
+    go true none none e s = (refl, r)
+    go false none none e s = (refl, r)
+
+  -- **The statement**, its operands read from the frame: from related machines, the ask for one cell renamed, or the
+  -- instance, or the error. What the binding then gives is `new-answered`'s.
+  pub new-statement : (bs bs' : Option (List Code)) (ci : Code) (i : ℕ) (xs : List Operand) → all_local xs ≡ true
+    → Sim cn_scontrol (s_step_julia bs ci i (new_struct xs)) (s_step_julia bs' (cn_code f ci) i (cn_stmt f (new_struct xs)))
+  new-statement bs bs' ci i xs l = sim-bind (cn_all f) cn_scontrol (traverse (read_m ci) xs) (traverse (read_m (cn_code f ci)) (cn_operands f xs)) (new_m i) (new_m i)
+    (reads-sim ci xs l) (new_m-sim i)
