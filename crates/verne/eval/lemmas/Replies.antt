@@ -3,10 +3,11 @@
 -- binding (`Binding.stream`). `Catching.antt` walks code by such steps.
 --
 -- - `fails-tell`: the replies read by the trace's position are the binding's, taken one by one.
--- - `heard_step`: a statement's step, a failed write throwing from it.
--- - `step_with-heard`: the recursion's driver through `stream` runs a statement so, with the replies past its
---   trace left.
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
+-- - `heard_step`: a statement's step, a failed write throwing from it, and its ask answered by the next reply of
+--   a stream of its own (#3844, `Foreign.feed`), which each step hands on.
+-- - `step_with-heard`: the recursion's driver through both streams runs a statement so, with the replies past its
+--   trace left, and those its asks didn't take. `heard-refusing`: under no replies it is the refusing binding's.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌^◌
 from native.List use length, drop, get_or, drop_left, drop-length, length-append
 from std.Bool use true, false
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -17,15 +18,18 @@ from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
 from Rattle.eval.specs.Code use Code
 from Rattle.xir.specs use XStmt
 use Rattle.eval.specs.Binding as bd
-from Rattle.eval.specs.Binding use Wrote, wrote, failed, fails, failed_at, fails-is, fails-none, fails_since, stream, next_reply, lawful, throws
-from Rattle.eval.specs.Foreign use refuse
+from Rattle.eval.specs.Binding use Wrote, wrote, failed, fails, failed_at, fails-is, fails-none, fails_since, stream, next_reply, throws
+from Rattle.eval.specs.Foreign use LAST_HANDLE, refuse, feed, handle_after, lawful, Reply, returned, threw, refused, granted, out_of_memory, number, pointed, unmapped, alloc
+from Rattle.eval.specs.Lemmas.Hearing use answered-keeps
+from Rattle.eval.specs.Lemmas.CounterRun use grant-heap, hold-answered
+use Rattle.eval.specs.Process as pr
+from native.Bool use eqb, ltb
 from Rattle.eval.specs.Process use Event
 from Rattle.eval.specs.Monad use Step
-from Rattle.eval.specs.EvalIr use Machine, Result, Control, SControl, plain, s_call, s_ask, s_step, step, step_with, runner, depth, run_control, both, refusing, failure, write_failed, told_m, trace_m, quiet_m, after_m, heap_end
+from Rattle.eval.specs.EvalIr use Machine, Result, Control, SControl, plain, s_call, s_ask, s_step, step, step_with, runner, depth, run_control, both, refusing, failure, write_failed, told_m, trace_m, quiet_m, after_m, heap_end, Answers, calls, answered, grant, alloc_of
 from Rattle.eval.specs.Lemmas.Trace use blind-s_step, quiet_m-after, step-factor-calls
 from Rattle.eval.specs.Lemmas.Telling use tell_all-both
-from Rattle.eval.specs.Lemmas.Walk use step-alone
-from Rattle.eval.specs.Lemmas.HeapRun use keeps-s_step
+from Rattle.eval.specs.Lemmas.HeapRun use keeps-s_step, keeps-answered, keeps-answered-world, keeps-answered-resolve, keeps-answered-address, heap_len
 from Rattle.eval.specs.Lemmas.Trace use Blind
 from Rattle.eval.specs.EvalIr use Dest, to_ssa, to_place, deliver, replied, ask_new, ask_call, ask_world, ask_resolve, ask_address
 from Rattle.eval.specs.Monad use MS
@@ -57,10 +61,10 @@ failed_at-tell ws k [] = (refl, ap (λ n. drop n ws) (grind))
 failed_at-tell ws k (e ∷ es) =
   let n = next_reply-drop ws k in
   let IH = failed_at-tell ws (suc k) es in
-  let T : Wrote × List Wrote → Option Exception = λ r. elim (lawful e r.0) [ | wrote ↦ failure (bd.tell_all stream r.1 es).0 | failed acc c ↦ some (write_failed c) ] in
+  let T : Wrote × List Wrote → Option Exception = λ r. elim (bd.lawful e r.0) [ | wrote ↦ failure (bd.tell_all stream r.1 es).0 | failed acc c ↦ some (write_failed c) ] in
   let l : (x : Wrote) → elim x [ | wrote ↦ failure (bd.tell_all stream (drop (suc k) ws) es).0 | failed acc c ↦ some (write_failed c) ]
       ≡ elim (throws x) [ | none ↦ failed_at ws (suc k) es | some y ↦ some y ] = elim [ | wrote ↦ IH.0 | failed acc c ↦ refl ] in
-  (ap T n ∙ l (lawful e (get_or ws k wrote)),
+  (ap T n ∙ l (bd.lawful e (get_or ws k wrote)),
    ap (λ r. (bd.tell_all stream r.1 es).1) n ∙ IH.1 ∙ ap (λ j. drop j ws) (grind))
 
 pub fails-tell : (ws : List Wrote) (k : ℕ) (es : List Event)
@@ -76,67 +80,107 @@ fails_since-append ws t es = ap (fails ws (length t)) (drop_left t es)
 
 -- ---- A walk, heard
 
--- A step that ends as `r`, unless a write of its own failed: then its exception, from the machine the write left.
-abbrev pub heeding : Option Exception → Step Control × Machine → Machine → Step Control × Machine
-heeding none r m = r
-heeding (some y) r m = (stop y, m)
+-- The binding of a stream of replies to a run's asks (`Foreign.feed`), its writes written: what a step's control
+-- asks through.
+abbrev pub feeding : Answers (List Reply × ℕ)
+feeding = calls feed
 
--- Statement `i` under the stream `ws`: the step's own events answered; a failed write throws from it,
--- whatever else it did, and nothing it called runs.
-abbrev pub heard_step : List Wrote → Code → ℕ → XStmt → Machine → Step Control × Machine
-heard_step ws ci i st m = heeding (fails_since ws (trace_m m) (trace_m (s_step none ci i st m).1)) (step ci i st m) (s_step none ci i st m).1
+-- A machine as a walk holds it (#3844): with the replies left for its asks.
+abbrev pub Heard : Type 0
+Heard = Machine × List Reply
 
--- ---- The driver through the stream
+-- A step's control `c` run from `m`, its next handle the heap's end: where it goes, the machine, and the replies
+-- then left.
+abbrev pub controlled : SControl → Heard → Step Control × Heard
+controlled c m =
+  let R = run_control feeding (runner feeding none depth 0) none c (m.0, (m.1, heap_end m.0)) in
+  (R.0, (R.1.0, R.1.1.0))
 
--- The driver's state after a run to `m`: the replies past its trace, and the refusing binding's counter at the
--- heap's end.
-abbrev pub left_at : List Wrote → Machine → Machine × (List Wrote × ℕ)
-left_at ws m = (m, (drop (length (trace_m m)) ws, heap_end m))
+-- A step's own part `x`, then its control, unless a write of its own failed: then the write's exception, from the
+-- machine it left, and nothing is asked.
+abbrev pub heeding : Option Exception → Step SControl → Heard → Step Control × Heard
+heeding none x m = elim x [ | done c ↦ controlled c m | stop y ↦ (stop y, m) ]
+heeding (some y) x m = (stop y, m)
 
--- A value delivered tells nothing.
-pub deliver-trace : (d : Dest) (v : Value) (m : Machine) → trace_m (deliver d v m).1 ≡ trace_m m
-deliver-trace (to_ssa i) v m = refl
-deliver-trace (to_place (to_slot s)) v m = refl
-deliver-trace (to_place (to_global main n)) v m = grind
-deliver-trace (to_place (to_global (user k) n)) v m = grind
-deliver-trace (to_place (to_global base n)) v m = refl
-deliver-trace (to_place (to_global core n)) v m = refl
+-- Statement `i` under the replies `ws` to its writes and those left for its asks: the step's own events answered, a
+-- failed write throwing from it, whatever else it did; then its control, its ask taking the next reply.
+abbrev pub heard_step : List Wrote → Code → ℕ → XStmt → Heard → Step Control × Heard
+heard_step ws ci i st m = heeding (fails_since ws (trace_m m.0) (trace_m (s_step none ci i st m.0).1)) (s_step none ci i st m.0).0 ((s_step none ci i st m.0).1, m.1)
 
--- With no bodies, neither does a step's control: a call runs nothing, and a foreign call's refusal and a new
--- cell are taken.
-pub control-trace : (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (c : SControl) (ms : Machine × ℕ)
-    → trace_m (run_control refusing r none c ms).1.0 ≡ trace_m ms.0
-control-trace r (plain c) ms = refl
-control-trace r (s_call k fr dst) ms = grind
-control-trace r (s_ask (ask_call q) dst) ms = grind (λ (o : Outcome) (m : Machine). replied-trace dst o m)
-  where
-    replied-trace : (d : Dest) (o : Outcome) (m : Machine) → trace_m (replied d o m).1 ≡ trace_m m
-    replied-trace d (ok v) m = deliver-trace d v m
-    replied-trace d (thrown y) m = refl
-control-trace r (s_ask (ask_world w) dst) ms = deliver-trace dst (fixed u64k w) ms.0
-control-trace r (s_ask (ask_resolve k dn) dst) ms = grind (λ (o : Outcome) (m : Machine). replied-trace dst o m)
-  where
-    replied-trace : (d : Dest) (o : Outcome) (m : Machine) → trace_m (replied d o m).1 ≡ trace_m m
-    replied-trace d (ok v) m = deliver-trace d v m
-    replied-trace d (thrown y) m = refl
-control-trace r (s_ask (ask_address sg c o) dst) ms = grind (λ (u : Outcome) (m : Machine). replied-trace dst u m)
-  where
-    replied-trace : (d : Dest) (o : Outcome) (m : Machine) → trace_m (replied d o m).1 ≡ trace_m m
-    replied-trace d (ok v) m = deliver-trace d v m
-    replied-trace d (thrown y) m = refl
-control-trace r (s_ask (ask_new c) dst) ms = grind (λ (v : Value) (m : Machine). deliver-trace dst v m)
+-- ---- The driver through the streams
 
-pub step-trace : (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) → trace_m (step ci i st m).1 ≡ trace_m (s_step none ci i st m).1
-step-trace ci i st m = go (s_step none ci i st m)
-  where
-    go : (k : Step SControl × Machine)
-      → trace_m (bind_step (k.0, (k.1, heap_end m)) (run_control refusing (runner refusing none depth 0) none)).1.0 ≡ trace_m k.1
-    go (done c, m1) = control-trace (runner refusing none depth 0) c (m1, heap_end m)
-    go (stop y, m1) = refl
+-- The driver's state after a run to `m`: the replies past its trace, those left for its asks, and the next handle,
+-- the heap's end.
+abbrev pub left_at : List Wrote → Heard → Machine × (List Wrote × (List Reply × ℕ))
+left_at ws m = (m.0, (drop (length (trace_m m.0)) ws, (m.1, heap_end m.0)))
+
+-- With no bodies, a step's control tells nothing: a call runs none, and an ask is answered.
+pub control-trace : {S : Type 0} (fa : Answers S) (r : Code → Machine × S → Result × (Machine × S)) (c : SControl) (ms : Machine × S)
+    → trace_m (run_control fa r none c ms).1.0 ≡ trace_m ms.0
+control-trace fa r (plain c) ms = refl
+control-trace fa r (s_call k fr dst) ms = grind
+control-trace fa r (s_ask q dst) ms = answered-keeps fa q dst ms.0 ms.1
+
+-- The next handle stays the heap's end: a cell is granted there, and both move by one.
+handle-grant : (c : pr.Cell) (dst : Dest) (r : Reply) (m : Machine)
+    → ltb (heap_end m) (2 ^ 32) ≡ true → handle_after (heap_end m) r ≡ heap_len (grant c dst r m).1
+handle-grant c dst (granted h) m below =
+  let word : ltb (heap_end m) LAST_HANDLE ≡ true = grind (below) in
+  elim (eqb h (heap_end m)) as (λ e. eqb h (heap_end m) ≡ e → handle_after (heap_end m) (granted h) ≡ heap_len (grant c dst (granted h) m).1) [
+    | true ↦ λ e. let q : h ≡ heap_end m = grind (e) in
+        let t : handle_after (heap_end m) (granted h) ≡ h + 1 = rw (e, word) (ap (λ x. x + 1) (sym q)) in t ∙ grant-heap c dst h m e
+    | false ↦ λ e. rw (e) refl
+  ] refl
+handle-grant c dst (returned v ws) m below = refl
+handle-grant c dst (threw y) m below = refl
+handle-grant c dst (refused y) m below = refl
+handle-grant c dst out_of_memory m below = refl
+handle-grant c dst (number v) m below = refl
+handle-grant c dst (pointed h o) m below = refl
+handle-grant c dst unmapped m below = refl
+
+
+-- Past the stream's end a control asks as through the refusing binding, and leaves no replies.
+pub control-refusing : (r : Code → Machine × (List Reply × ℕ) → Result × (Machine × (List Reply × ℕ))) (r0 : Code → Machine × ℕ → Result × (Machine × ℕ))
+    (c : SControl) (m : Machine) (n : ℕ)
+    → run_control feeding r none c (m, ([], n))
+      ≡ ((run_control refusing r0 none c (m, n)).0, ((run_control refusing r0 none c (m, n)).1.0, ([], (run_control refusing r0 none c (m, n)).1.1)))
+control-refusing r r0 (plain c) m n = refl
+control-refusing r r0 (s_call zero fr dst) m n = refl
+control-refusing r r0 (s_call (suc k) fr dst) m n = grind
+control-refusing r r0 (s_ask (ask_call q) dst) m n = refl
+control-refusing r r0 (s_ask (ask_world w) dst) m n = refl
+control-refusing r r0 (s_ask (ask_resolve k dn) dst) m n = refl
+control-refusing r r0 (s_ask (ask_address sg c o) dst) m n = refl
+control-refusing r r0 (s_ask (ask_new c) dst) m n = grind
+
+-- And so for any reply.
+pub control-handle : (r : Code → Machine × (List Reply × ℕ) → Result × (Machine × (List Reply × ℕ))) (c : SControl) (m : Machine) (fs : List Reply)
+    → (run_control feeding r none c (m, (fs, heap_end m))).1.1.1 ≡ heap_end (run_control feeding r none c (m, (fs, heap_end m))).1.0
+control-handle r (plain c) m fs = refl
+control-handle r (s_call zero fr dst) m fs = refl
+control-handle r (s_call (suc k) fr dst) m fs = grind
+control-handle r (s_ask (ask_call q) dst) m [] = sym (keeps-answered feeding q dst m ([], heap_end m))
+control-handle r (s_ask (ask_call q) dst) m (f ∷ fs) = sym (keeps-answered feeding q dst m (f ∷ fs, heap_end m))
+control-handle r (s_ask (ask_world v) dst) m [] = sym (keeps-answered-world feeding v dst m ([], heap_end m))
+control-handle r (s_ask (ask_world v) dst) m (f ∷ fs) = sym (keeps-answered-world feeding v dst m (f ∷ fs, heap_end m))
+control-handle r (s_ask (ask_resolve k dn) dst) m [] = sym (keeps-answered-resolve feeding k dn dst m ([], heap_end m))
+control-handle r (s_ask (ask_resolve k dn) dst) m (f ∷ fs) = sym (keeps-answered-resolve feeding k dn dst m (f ∷ fs, heap_end m))
+control-handle r (s_ask (ask_address sg c o) dst) m [] = sym (keeps-answered-address feeding sg c o dst m ([], heap_end m))
+control-handle r (s_ask (ask_address sg c o) dst) m (f ∷ fs) = sym (keeps-answered-address feeding sg c o dst m (f ∷ fs, heap_end m))
+control-handle r (s_ask (ask_new c) dst) m [] =
+  let E = control-refusing r (runner refusing none depth 0) (s_ask (ask_new c) dst) m (heap_end m) in
+  ap (λ x. x.1.1.1) E ∙ hold-answered (ask_new c) dst (m, heap_end m) refl ∙ sym (ap (λ x. heap_end x.1.0) E)
+control-handle r (s_ask (ask_new c) dst) m (f ∷ fs) =
+  elim (ltb (heap_end m) (2 ^ 32)) as (λ o. ltb (heap_end m) (2 ^ 32) ≡ o
+      → (answered feeding (ask_new c) dst (m, (f ∷ fs, heap_end m))).1.1.1 ≡ heap_end (answered feeding (ask_new c) dst (m, (f ∷ fs, heap_end m))).1.0) [
+    | true ↦ λ e. rw (e) (handle-grant c dst (lawful (alloc (alloc_of c)) f) m e)
+    | false ↦ λ e. rw (e) refl
+  ] refl
 
 -- **A blind action told to the stream:** the action, the stream left past its events; a failed write throws.
-pub told_m-heard : {A : Type 0} (ws : List Wrote) (k : MS Machine A) → ((t : List Event) → Blind (after_m t) k) → (m : Machine) (n : ℕ)
-    → told_m (both stream refuse) k (m, (drop (length (trace_m m)) ws, n))
+pub told_m-heard : {A : Type 0} (ws : List Wrote) (k : MS Machine A) → ((t : List Event) → Blind (after_m t) k) → (m : Machine) (n : List Reply × ℕ)
+    → told_m (both stream feed) k (m, (drop (length (trace_m m)) ws, n))
       ≡ (elim (fails_since ws (trace_m m) (trace_m (k m).1)) [ | none ↦ (k m).0 | some y ↦ stop y ],
          ((k m).1, (drop (length (trace_m (k m).1)) ws, n)))
 unfolding told_m
@@ -147,7 +191,7 @@ told_m-heard {A} ws k h m n =
   let hk : k m ≡ (Q.0, after_m t Q.1) = ap k (sym (quiet_m-after m)) ∙ h t (quiet_m m) in
   let b = drop (length t) ws in
   let T = bd.tell_all stream b es in
-  let G : List bd.Said × (List Wrote × ℕ) → Step A × (Machine × (List Wrote × ℕ)) =
+  let G : List bd.Said × (List Wrote × (List Reply × ℕ)) → Step A × (Machine × (List Wrote × (List Reply × ℕ))) =
     λ x. (elim (failure x.0) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, x.1)) in
   let f = fails-tell ws (length t) es in
   let p1 : G (T.0, (T.1, n)) ≡ (elim (fails ws (length t) es) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, (drop (length t + length es) ws, n))) =
@@ -155,16 +199,17 @@ told_m-heard {A} ws k h m n =
   let p2 : (elim (fails ws (length t) es) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, (drop (length t + length es) ws, n)))
       ≡ (elim (fails_since ws t (t ++ es)) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, (drop (length (t ++ es)) ws, n))) =
     rw (fails_since-append ws t es, length-append t es) refl in
-  ap G (tell_all-both stream refuse b n es) ∙ p1 ∙ p2
+  ap G (tell_all-both stream feed b n es) ∙ p1 ∙ p2
     ∙ ap (λ x. (elim (fails_since ws t (trace_m x.1)) [ | none ↦ x.0 | some y ↦ stop y ], (x.1, (drop (length (trace_m x.1)) ws, n)))) (sym hk)
 
--- A control run through the pair of bindings, with no bodies, asks the refusing one alone.
-abbrev pub beside : {X : Type 0} → List Wrote → X × (Machine × ℕ) → X × (Machine × (List Wrote × ℕ))
+-- A control run through the pair of bindings, with no bodies, asks the stream of asks alone.
+abbrev pub beside : {X : Type 0} → List Wrote → X × (Machine × (List Reply × ℕ)) → X × (Machine × (List Wrote × (List Reply × ℕ)))
 beside b x = (x.0, (x.1.0, (b, x.1.1)))
 
-pub control-both : (r : Code → Machine × (List Wrote × ℕ) → Result × (Machine × (List Wrote × ℕ))) (r0 : Code → Machine × ℕ → Result × (Machine × ℕ))
-    (c : SControl) (m : Machine) (b : List Wrote) (n : ℕ)
-    → run_control (both stream refuse) r none c (m, (b, n)) ≡ beside b (run_control refusing r0 none c (m, n))
+pub control-both : (r : Code → Machine × (List Wrote × (List Reply × ℕ)) → Result × (Machine × (List Wrote × (List Reply × ℕ))))
+    (r0 : Code → Machine × (List Reply × ℕ) → Result × (Machine × (List Reply × ℕ)))
+    (c : SControl) (m : Machine) (b : List Wrote) (n : List Reply × ℕ)
+    → run_control (both stream feed) r none c (m, (b, n)) ≡ beside b (run_control feeding r0 none c (m, n))
 control-both r r0 (plain c) m b n = refl
 control-both r r0 (s_call zero fr dst) m b n = refl
 control-both r r0 (s_call (suc k) fr dst) m b n = grind
@@ -174,32 +219,53 @@ control-both r r0 (s_ask (ask_resolve k dn) dst) m b n = refl
 control-both r r0 (s_ask (ask_address sg c o) dst) m b n = refl
 control-both r r0 (s_ask (ask_new c) dst) m b n = grind
 
--- **A statement run by the driver through the stream** is the step, heard.
-pub step_with-heard : (ws : List Wrote) (r : Code → Machine × (List Wrote × ℕ) → Result × (Machine × (List Wrote × ℕ))) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine)
-    → step_with (both stream refuse) r none ci i st (left_at ws m)
-      ≡ ((heard_step ws ci i st m).0, left_at ws (heard_step ws ci i st m).1)
+-- **A statement run by the driver through the streams** is the step, heard.
+pub step_with-heard : (ws : List Wrote) (r : Code → Machine × (List Wrote × (List Reply × ℕ)) → Result × (Machine × (List Wrote × (List Reply × ℕ))))
+    (ci : Code) (i : ℕ) (st : XStmt) (m : Heard)
+    → step_with (both stream feed) r none ci i st (left_at ws m) ≡ ((heard_step ws ci i st m).0, left_at ws (heard_step ws ci i st m).1)
 step_with-heard ws r ci i st m =
-  let K = s_step none ci i st m in
-  let n = heap_end m in
+  let K = s_step none ci i st m.0 in
+  let n : List Reply × ℕ = (m.1, heap_end m.0) in
   let b = drop (length (trace_m K.1)) ws in
-  let r0 = runner refusing none depth 0 in
-  let told = told_m-heard ws (s_step none ci i st) (λ t. blind-s_step t none ci i st) m n in
-  let F = fails_since ws (trace_m m) (trace_m K.1) in
-  let S = step ci i st m in
-  let goes : (x : Step SControl) → bind_step (x, (K.1, (b, n))) (run_control (both stream refuse) r none)
-      ≡ beside b (bind_step (x, (K.1, n)) (run_control refusing r0 none)) = elim [
-    | done c ↦ control-both r r0 c K.1 b n
-    | stop y ↦ refl
-  ] in
-  let alone : bind_step (K.0, (K.1, n)) (run_control refusing r0 none) ≡ (S.0, (S.1, heap_end S.1)) =
-    sym (step-factor-calls refuse r0 none ci i st (m, n)) ∙ step-alone ci 0 i st m in
-  let tr : drop (length (trace_m S.1)) ws ≡ b = ap (λ t. drop (length t) ws) (step-trace ci i st m) in
-  ap (λ x. bind_step x (run_control (both stream refuse) r none)) told
-    ∙ elim F as (λ o. bind_step (elim o [ | none ↦ K.0 | some y ↦ stop y ], (K.1, (b, n))) (run_control (both stream refuse) r none)
-        ≡ ((heeding o S K.1).0, left_at ws (heeding o S K.1).1)) [
-      | none ↦ goes K.0 ∙ ap (beside b) alone ∙ ap (λ d. (S.0, (S.1, (d, heap_end S.1)))) (sym tr)
-      | some y ↦ ap (λ h. (stop y, (K.1, (b, h)))) (sym (keeps-s_step none ci i st m))
+  let told = told_m-heard ws (s_step none ci i st) (λ t. blind-s_step t none ci i st) m.0 n in
+  let same : heap_end K.1 ≡ heap_end m.0 = keeps-s_step none ci i st m.0 in
+  ap (λ x. bind_step x (run_control (both stream feed) r none)) told
+    ∙ elim (fails_since ws (trace_m m.0) (trace_m K.1)) as (λ o. bind_step (elim o [ | none ↦ K.0 | some y ↦ stop y ], (K.1, (b, n))) (run_control (both stream feed) r none)
+        ≡ ((heeding o K.0 (K.1, m.1)).0, left_at ws (heeding o K.0 (K.1, m.1)).1)) [
+      | none ↦ ap (λ h. bind_step (K.0, (K.1, (b, (m.1, h)))) (run_control (both stream feed) r none)) (sym same) ∙ goes K.0 (K.1, m.1)
+      | some y ↦ ap (λ h. (stop y, (K.1, (b, (m.1, h))))) (sym same)
     ]
+  where
+    r0 : Code → Machine × (List Reply × ℕ) → Result × (Machine × (List Reply × ℕ))
+    r0 = runner feeding none depth 0
+    goes : (x : Step SControl) (h : Heard)
+      → bind_step (x, left_at ws h) (run_control (both stream feed) r none) ≡ ((heeding none x h).0, left_at ws (heeding none x h).1)
+    goes (stop y) h = refl
+    goes (done c) h =
+      let R = run_control feeding r0 none c (h.0, (h.1, heap_end h.0)) in
+      control-both r r0 c h.0 (drop (length (trace_m h.0)) ws) (h.1, heap_end h.0)
+        ∙ ap (λ d. (R.0, (R.1.0, (drop (length d) ws, R.1.1)))) (sym (control-trace feeding r0 c (h.0, (h.1, heap_end h.0))))
+        ∙ ap (λ q. (R.0, (R.1.0, (drop (length (trace_m R.1.0)) ws, (R.1.1.0, q))))) (control-handle r0 c h.0 h.1)
+
+-- ---- Under no replies
+
+-- **A statement under no replies is the step through the refusing binding**, and leaves none.
+pub heard-refusing : (ci : Code) (i : ℕ) (st : XStmt) (m : Machine)
+    → heard_step [] ci i st (m, []) ≡ ((step ci i st m).0, ((step ci i st m).1, []))
+heard-refusing ci i st m =
+  let K = s_step none ci i st m in
+  let same : heap_end K.1 ≡ heap_end m = keeps-s_step none ci i st m in
+  let r0 = runner refusing none depth 0 in
+  let G : Step Control × (Machine × ℕ) → Step Control × Heard = λ x. (x.0, (x.1.0, [])) in
+  goes K.0 K.1
+    ∙ ap (λ h. G (bind_step (K.0, (K.1, h)) (run_control refusing r0 none))) same
+  where
+    goes : (x : Step SControl) (h : Machine)
+      → heeding none x (h, []) ≡ ((bind_step (x, (h, heap_end h)) (run_control refusing (runner refusing none depth 0) none)).0,
+          ((bind_step (x, (h, heap_end h)) (run_control refusing (runner refusing none depth 0) none)).1.0, []))
+    goes (stop y) h = refl
+    goes (done c) h =
+      ap (λ x. (x.0, (x.1.0, x.1.1.0))) (control-refusing (runner feeding none depth 0) (runner refusing none depth 0) c h (heap_end h))
 
 -- ---- A builtin that prints nothing
 
