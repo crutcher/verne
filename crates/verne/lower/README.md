@@ -382,11 +382,13 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
 **The theorem, `lower-refines`.**
 - **Its subject:** a top-level statement that `Supp` covers, lowered by `lower`, renumbered, embedded as `XCode`, and run by `eval_ir` from a fresh frame in process `p`.
 - **Its claim:** the run does what `reval` does from the state with every local undefined (`ctx0`, `rctx0`, `state0`). That is `Refines`: with any fuel past some `k`, the run returns `reval`'s value (or a top-level `return`'s), or ends with its exception. Either way it leaves `reval`'s process.
+- **Under replies, `lower-hears` (#3710):** the file's parameter `replies` is a stream of the world's answers to the writes, event `k` of the trace answered by reply `k`. Under any one stream both end alike and at one place in it, a failed write throwing its `IOError` in both. `lower-refines` is that for the empty stream, where every write succeeds.
 - **Its premises are sizes only:** the code's statements, labels and slots within `top`. That the code is `ordered`, which `renumber` needs, is proved (`ordered-of`, #467). `ordered` is `numbered` without its uses' check, which no proof relies on.
 
 **The induction, `pass-refines`.**
 - **The claim:** for every tree `Supp n c r` covers, in contexts that agree on the loop (`InLoop`), `cmp n`'s code does what `reval n` does (`NodeSim n n`). The proof is by induction on the fuel.
 - **What `Supp` leaves out:** only a chain ending in a lone operator; it covers every form `lower` lowers (#436). It asks of a destructuring's patterns that each local's index be below `top` (`SuppPat`). Shapes that both sides take for `Unsupported` are covered.
+- **`try` (`SuppCatch`, #3710):** covered with a `catch` and no `else` or `finally`, when the body declares nothing (`Mild`), and ends or throws with no new binding (`Calm`), since the machine refuses to catch past one (R1565) where `reval` catches. `proofs/TryPrint.antt` shows both of prints, in sequence, blocks and nested `try`s (`says-hears`); `proofs/TryBroken.antt` runs one under a broken pipe.
 - **The dispatch:** `main-node` dispatches on `node`'s `same_head` tests. It never needs the head itself, which would need the head codes to be injective. Each kind has a lemma about its own clause (`X_node` against `X_r`, below), covering every argument shape (`call-any` ... `ref-any`). `sim-eq` and `unsup-eq` carry a lemma to equal code and runs.
 
 **What a node's lemma says.** `Simulates c rc code run` says, for every build `b` (`SimAt`), three things:
@@ -401,7 +403,8 @@ as `target_of` finds it); `reval_runs_destructuring` covers `lowers_destructurin
    - `CtxAgree`: the index target reads `reval`'s, slots are named alike, and the innermost `for`'s element operand reads `reval`'s element (`RCtx.elem`).
 3. **What `Sim` says,** per flow:
    - **On a value:** the walk reaches the code's end, its operand reads the value (`Stable`), the earlier values are kept (`Keeps`), and the state still agrees.
-   - **On an exception or a `return`:** the run ends with it, and `reval`'s process.
+   - **On an exception:** the walk ends with it, from a machine that still agrees, so a `catch` around it goes on from there.
+   - **On a `return`:** the run ends with it, and `reval`'s process.
    - **On `break` or `continue`:** the walk reaches the innermost loop's label (`Jumped`); after a `break`, the loop's result slot holds the break's value (`JumpedV`).
 
 `NodeSim n f c rc r` is `Simulates` for `cmp`'s and `reval`'s own code.
