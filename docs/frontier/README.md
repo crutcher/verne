@@ -79,7 +79,7 @@ Next is a gap that is already open:
 
 | RFC | Title | Decide by | Cost now | Cost if late |
 |---|---|---|---|---|
-| [01](rfcs/01-honest-outcomes.md) | A limit ends the run, and no program sees it (second version, with the rest of RFC 12) | the law for whole runs once `try` is in; the rest as it comes | a file of proofs, one law for foreign replies | a finished answer that depends on a limit |
+| [01](rfcs/01-honest-outcomes.md) | A limit ends the run, and no program sees it (second version) | the law for whole runs after #3379; the rest as it comes | a file of proofs, one law for foreign replies | a finished answer that depends on a limit |
 | [02](rfcs/02-the-machine.md) | The machine: frames, roots, handlers and effects as data | **before M8** | `EvalIr`, `eval_ir.rt`, `Calls.antt`, `Walk.antt`, part of `Refine` | the same after roots, handlers, the REPL and macros thread through recursion, plus calls proved twice |
 | [03](rfcs/03-heap-and-state-interfaces.md) | A heap that never collects in the spec, behind state interfaces | **before M8** | one spec file, a `Process` field, laws modules | the collector in every evaluator theorem; per-field ripples at 5× the size |
 | [04](rfcs/04-reference-semantics-and-coverage.md) | One reference semantics, and refinement that keeps up | **now** | five `⊥` forms | dozens of forms; a second proof campaign |

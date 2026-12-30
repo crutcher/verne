@@ -3,14 +3,21 @@
 > **Proposed, second version,** 2026-12-29, against `main` at `e287c9f27`. It replaces [the first][v1]. How limits are
 > set is in RFC 12 (#3534). Tracking issue: #1454.
 
-*Julia means 1.14.0-rc2. **Proved**: accepted by AnTT without holes. **Ran**: seen on some programs. **Read**: from the
-source.*
+*Julia means 1.14.0-rc2. **Proved**: accepted by AnTT without holes. **Ran**: seen on some programs. **Read**: from
+the source. AnTT is the proof checker; IR is the intermediate code that Verne lowers a program to.*
 
 ## What this decides
 
-Verne bounds call depth and gives each top-level statement fresh *fuel*. A callee gets the caller’s remainder.
-On return the caller resumes with that balance. A refusal also ends the run, but there is no number
-to raise when Verne lacks a feature. This RFC gives [six decisions](#decisions) about both kinds of stop.
+A run of Verne can stop for two reasons that Julia doesn't have:
+
+- **It reaches a limit,** a number that the host, the program that starts Verne, could raise. One is the depth of
+  calls. The other is *fuel*, the number of IR statements that may run. Each top-level statement starts with fresh
+  fuel. A call starts with what its caller has left, and afterwards the caller goes on with that same number. What the
+  call spent isn't taken from it, so fuel bounds each call by itself and not the whole run.
+- **Verne refuses,** because it doesn't support something. A missing feature isn't a limit: there is no number to
+  raise.
+
+This RFC gives [six decisions](#decisions) about both.
 
 ## The rule
 
@@ -18,41 +25,45 @@ to raise when Verne lacks a feature. This RFC gives [six decisions](#decisions) 
 2. With a larger limit, a run that had ended in another way ends in the same way, with the same output.
 3. A run that did end at the limit had printed a beginning of what the longer run prints.
 
-For points 2 and 3 fix the code, initial states and answers to requests. Compare writes against the same
-reply stream. Two different lawful replies to the same write can send a program down different paths.
+Points 2 and 3 compare runs of the same code from the same state that get the same replies from outside, to writes as
+well as to foreign calls. If one write succeeds and the same write fails in the other run, the program may take
+different paths.
 
 `try` is what could have broken this. Were a limit catchable, a program could answer 1 with little room and 2 with more.
 
-**Point 1 is on `main`.** Both IR evaluators use [`catches_kind`][catch]. It excludes `Unsupported`
-(including [coded and foreign refusals][kinds]), fuel exhaustion and call-depth overflow. A failed write
-in the binary raises a catchable `IOError` at the write (#3370). The [report][report] can give
-a site code, a foreign entry name or just “not supported by verne yet”. No Julia caller can catch the refusal.
+**Point 1 is on `main`.** Two evaluators run the IR: the recursion, which keeps waiting calls on the native stack, and
+the machine, which keeps them as data. Both use [`catches_kind`][catch]. It excludes `Unsupported` (including [coded
+and foreign refusals][kinds]), fuel exhaustion and call-depth overflow. A failed write in the binary raises a
+catchable `IOError` at the write (#3370). The [report][report] then names the place that refused by a code, or the
+foreign function, or says just "not supported by verne yet".
 
 ## What is proved
 
 | Claim | Status | What it doesn't say |
 |---|---|---|
-| Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on [#3551][limits] for a fixed model of the exchanges, including failed writes | the tree evaluators, source text or two independent runs against the OS |
+| Points 2 and 3 with `try` and method bodies, on both IR evaluators, raising fuel, call depth or both | proved on [#3551][limits] for the same replies in both runs, also when a write fails | anything about the evaluators that run syntax trees, about source text, or about two runs that the system answers differently |
 | A settled parse stays the same at greater depth | proved [on `main`][parse] | |
-| A host's budget, counted in turns of the machine: the cut run printed a beginning of the full run's output | proved, for one run and for a whole file, on [`napes/664/budget`][budget]. It has to be moved to today's `main` | that the cut falls on exactly turn `N`; anything about time or memory |
+| A host's budget, counted in turns of the machine (a turn runs one IR statement or serves one request): the cut run printed a beginning of the full run's output | proved, for one run and for a whole file, on [`napes/664/budget`][budget]. It has to be moved to today's `main` | that the cut falls on exactly turn `N`; anything about time or memory |
 | A host that stops before a move stops in a state the run visits | proved on [#2247's machine][host] | needs a port to today's turns and requests |
 
-`main` has [the fuel lemma without method bodies][mono]. #3551 was checked against `b0ff74eaa`.
-It needs a port after #3379. The [told roots][told] now specify a run by the binding's replies
-([`Relayed`][relay]). Each run has some replies. To compare two runs we must fix the same ones.
+`main` has [the fuel lemma without method bodies][mono]. #3551 was checked against `b0ff74eaa`. It needs a port after
+#3379, the rework of the evaluator. The [entry points that the binary uses][told] now describe a run by the replies it
+got ([`Relayed`][relay]). They say that some replies explain the run. To compare two runs, the port must give both the
+same ones.
 
-**Output** excludes the final error report. The event trace records attempted writes. A separate
-[law for stdout][accepted] assumes [`Records`][records]. Foreign requests leave the log alone,
-and events append the stdout bytes the binding reports accepting. On failure the binary
-[records none for that write][writes] because the count is unknown. The heeded session is checked by inspection (#3686).
+**Output** here is what the program tried to write, without the final error report. What arrived is another matter. A
+[law for the bytes that stdout accepted][accepted] is proved on #3551 too, if the host's log [keeps exactly those
+bytes][records]. When a write fails, the binary [counts none of its bytes][writes], because it doesn't know how many
+got out. That the binary's whole session follows the replies is read from the code, not proved (#3686).
 
 ### Two things that don't follow
 
 - **Nothing yet covers the way from source text to output.** The parser has its law and the run has its law. Lowering
   lies between them with a limit of its own, [how deep a type may nest][curly], and has no such law.
-- **The ending doesn't say why.** A [foreign reply][reply] may still throw any exception.
-  [`taken`][taken] passes it through. A binding can report exhaustion with fuel left (#3647),
-  or overflow at every depth (#3551, `reply-overflow`). A refusal reply instead names the entry.
+- **The ending doesn't say why.** A [foreign reply][reply] may still throw any exception. [`taken`][taken] passes it
+  through. So a *binding*, the host's code that answers requests, can report exhaustion with fuel left (#3647), or
+  overflow at every depth (#3551, `reply-overflow`). A reply that refuses is no problem: the run then ends with a
+  refusal that names the foreign function.
 
 ## Where Julia stands
 
@@ -78,15 +89,17 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
 1. **A limit ends the run, and no handler sees it.** Otherwise a finished answer could depend on the limit.
 2. **A limit of Verne's is no Julia exception,** although the depth limit ends with Julia's text (#1255).
    A `StackOverflowError()` thrown by the program itself must be catchable once Verne has that type.
-3. **Only Verne may say that a limit was reached.** At [the reply boundary][taken], use `catches_kind`
-   to turn a foreign throw that no handler may see into a refusal naming the entry. This check is proposed.
-   #3647's law on bindings would instead make the caller establish a premise.
+3. **Only Verne may say that a limit was reached.** At [the reply boundary][taken], use `catches_kind` to turn a
+   foreign throw that no handler may see into a refusal that names the foreign function. The check isn't built yet. We
+   prefer it to a law that every binding must keep (#3647), because then nobody has to prove anything about a binding
+   first.
 4. **A new limit comes with its law.** Whoever adds one shows points 1 to 3 for it. The next candidate is the memory of
    waiting calls (#2214). A limit that can't have the law, such as wall-clock time, belongs to the host and not to the
    meaning of a program.
-5. **One budget for a whole run is the host's, counted in machine turns** (#664). The proposed
-   `verne --budget N FILE` counts through calls, statements and included files. It leaves per-statement
-   fuel and `s_step` alone. The tree evaluators keep their fuel. The trial exits with status 3 at the cut.
+5. **One budget for a whole run is the host's, counted in machine turns** (#664). The proposed `verne --budget N FILE`
+   counts through calls, statements and included files. Fuel can't serve for this, because a call's steps aren't taken
+   from its caller. The budget leaves fuel and the step of the machine as they are. The trial exits with status 3 at
+   the cut, so that a script can tell it from an error of Julia's.
 6. **Only the host may interrupt a run, and only between turns.** A program can neither read nor set
    a limit, as [`semantics`][sem] already has it. Serving a pending request takes one turn.
 
@@ -95,13 +108,13 @@ The last program isn't about a limit. It throws an ordinary object, whose type h
 | Step | What it is | When |
 |---|---|---|
 | **1. The law for whole runs** | #3551: proofs only | after #3379 |
-| **2. The check on replies** (decision 3) | check foreign throws in the specification and in the code so that a reply cannot fake a depth failure | after step 1; it touches files of #3379 |
-| **3. The budget** | port the branch to the heeded session | independently. Count turns across loads and calls, preserving the binding states and replies |
+| **2. The check on replies** (decision 3) | one case where a reply is taken, in the specification and in the code, so that a reply can't pass for a limit | after step 1; it touches files of #3379 |
+| **3. The budget** | the branch, moved to today's session, in which a write can fail. It counts turns across calls and included files | on its own |
 | **4. `docs/SPEC.md`** | [line 287][spec] still counts the depth limit among Julia's errors | with step 1 |
 | **5. From source to output** | a law for lowering's type depth, then all of them in one statement | after 1; how much work it is, isn't known |
 
-RFC 12 tracks two gaps. The usual entries still take call and type depth from `cli` (#1727).
-Waiting calls have no separate memory budget (#2214).
+Two gaps are left. The evaluator's usual entry points take the depth of calls from the binary's profile, and lowering
+the depth of types, whatever the host chose (#1727, RFC 12). And the memory of waiting calls has no limit (#2214).
 
 ## What became of the first version
 
