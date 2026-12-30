@@ -331,7 +331,8 @@ free for the maintainer's questions and the merges.
 - **Address agents by role, resolved from the map at send time** (the maintainer, 2026-12-28: "Local
   agent ids should live in a local map file, not memory"). The coordinator keeps the one map of live
   agents, `scratch/agents.tsv` in the main checkout (git-ignored; a line per role, `role<TAB>id`):
-  `coordinator`, `lane-1`, `lane-2`, `T1`–`T4`, `tool-1`. Briefs, messages, issues and memory name
+  `coordinator`, `rework` (the serial lane until #3379), `lane-1`, `T1`–`T4`, `tool-1`, and the
+  duties' agents (`lane-2` retired on 2026-12-29). Briefs, messages, issues and memory name
   roles, never ids. In the same turn as each message, resolve the role
   (`awk -F'\t' '$1=="lane-1"{print $2}' scratch/agents.tsv`) and send to what it prints; a role
   marked `-` has no live agent, so message the coordinator instead. A message to an agent that has

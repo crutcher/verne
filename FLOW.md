@@ -18,7 +18,7 @@ The other process pages:
 | **The maintainer** (crutcher) | Sets direction, answers `decision` issues, hands work off, and redirects agents at any time | Anything | Anything |
 | **Contributors** (other people, such as napes) | Open issues, RFCs and pull requests, and hand their own work off | Claimable binds agents, not people | Their own work, as the maintainer allows |
 | **The coordinator** (one Claude session, in the main checkout) | Fields the maintainer's questions, ranks and schedules, starts agents, runs the full presubmit, assembles stacks and merges them, and runs `schedule.py sync --apply` at plan steps. It writes no feature or meta code itself: development runs in agents, so the maintainer's review and redirects don't stall it (the maintainer, 2026-12-24) | Items for its pool | Its own and its agents' PRs, and PRs in Handoff |
-| **Agent sessions** (one per pool worktree on the maintainer's machine; at most 4 feature agents at once since 2026-12-27, besides the two merge lanes) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
+| **Agent sessions** (one per pool worktree on the maintainer's machine; at most 4 feature agents at once since 2026-12-27, besides the merge lane; until #3379 closes, the feature slots are shut and one serial lane builds and lands all work, [PLANNING.md](docs/PLANNING.md)) | Build one claimed item each on its own branch, run the checks below the full presubmit, open their PRs in Handoff, then report back | Any Ready item: `claim:local`, `claim:maintainer` or `claim:any` | Nothing: they never push to `main` or merge |
 | **Remote agents** (the maintainer's agents on other machines: cloud sessions, another workstation) | The same as agent sessions, started without the coordinator: they pick from the queue, claim, build under [TOOLCHAIN.md's portable profile](docs/TOOLCHAIN.md#portable-profile), hand off, and watch their issue for redirects | Ready items labelled `claim:any` or `claim:maintainer` (the default), never `claim:local`, and only those `tools/shell/doctor.sh` allows | Nothing |
 | **Contributors' agents** (a contributor's own agents, such as napes's, under the contributor's account) | The same as remote agents, under the same claim and handoff rules. They edit the project's fields (Status, Agent, Claimable and the rest) as remote agents do: napes is a writer on the project (the maintainer, 2026-12-28: "We need to give napes agents access to editing the project") | Ready items labelled `claim:any`, and only those | Nothing. Their PRs are the contributor's work, which the maintainer's agents review under the duty of care for external PRs, and update or merge only in Handoff |
 
@@ -32,8 +32,9 @@ reused, not re-created, so their Bazel and kache state stays warm (the maintaine
 than make/drop/re-make them").
 - **At most 4 feature agents at once** (the maintainer, 2026-12-27: "incrementally (not refilling a
   lane as they empty) pull the workers down to 4 work trees. We're seeing too much churn from the
-  rework impact and the parallelism is costing us too much at this point"). The two merge lanes
-  don't count. A slot isn't refilled while 4 feature agents run, and running agents aren't stopped
+  rework impact and the parallelism is costing us too much at this point"). The merge lane doesn't
+  count. Until barrier #3379 closes, the feature slots are shut down and one agent (role `rework`)
+  builds and lands all work; lane 2 retired on 2026-12-29 ([PLANNING.md](docs/PLANNING.md)). A slot isn't refilled while 4 feature agents run, and running agents aren't stopped
   to get there. Why: with 12 in flight, stacks overlapped on shared files (README rows, generated
   keys, eval_ir), so every batch forced rebases, ports and dropped PRs.
 - **Starting an agent:** it gets no isolated worktree of its own. Its brief names a free pool
