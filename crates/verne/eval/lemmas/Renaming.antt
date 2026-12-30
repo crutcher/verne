@@ -1,0 +1,499 @@
+-- The store's versions renamed (#3540, layer A1b): world ages are kept only up to a strictly increasing
+-- renaming (facts' `Mono`: the places and order of the versions, not their counts, #3696). The law, that every
+-- step of evaluation commutes with renaming the versions in its state, is layers A2 to A4; this file is what
+-- they stand on: how a renaming `σ` acts on everything that carries a version, and how the store's primitives
+-- commute with it.
+--
+-- - **The action** (`rn σ`, on a process): every binding partition's range (`rn_part`, `rn_parts`, `rn_global`,
+--   `rn_globals`, in Main's, Base's and each module's bindings: `rn_module`, `rn_modules`), the method table's
+--   ranges (`rn_defs`, dispatch's `rn_table`), the store's version, the seals' versions (`rn_seal`,
+--   `rn_seals`); `rn_store`, `rn`. On a machine (`rn_machine`), also the frame's handle and each open
+--   handler's world (`rn_handler`, `rn_frame`). Values, the trace, the code and the rest carry no version
+--   (but see "Not here" below).
+-- - **Bounded states:** `ProcUpTo n p` (likewise `StoreUpTo`, `GlobalsUpTo`, …): no version in it is past `n`.
+--   Two renamings that agree up to `n` rename such a state alike (`rn-agree` and the levels under it). A step
+--   that appends version `n + 1` renames by facts' `ext σ n`, which agrees with `σ` up to `n`.
+-- - **Reads commute** (`σ` strictly increasing): `newest-rn`, `kind_in-rn`, `kind_at-rn`, `find-rn`,
+--   `find_at-rn`, `oldest-rn`, `seen_at-rn`, `look_at-rn`, `moves-rn`; the seals' `seals_ok-rn`, `base_mark-rn`,
+--   `sealed-rn`, `bases_decl-rn`; a program's own methods: `own_entry-rn`, `own_in-rn`, `own_method-rn`.
+-- - **Writes commute**, the result renamed by `ext σ w` (a bounded state, closing at `w`): `close_at-rn`,
+--   `global_at-rn`, `rebind_at-rn`, `set_kind-rn`, `assign-rn`, `define_const-rn`, `declare-rn`; `append-rn`,
+--   `put_defined-rn`, `push_seal-rn`, `open_base-rn`; the definitions' `define_defs-rn`, `def_put-rn`.
+-- - **Version 0:** a binding made at every version (`global_of`, its range from 0) is its own renaming only
+--   if `σ 0 ≡ 0` (`global_of-rn`, `module_globals-rn`).
+-- - **Room (not order-only):** the 2^64 checks compare a version with a count, so they commute only given room
+--   in the renamed state, which gives room in the first (`mono-ge`): `room-rn`, `stamp-rn`, `bump-rn`, and the
+--   hypothesis `suc (σ v) < 2 ^ 64` of `define_defs-rn` and `def_put-rn`.
+-- - **The machine:** `frame_at-rn`, `with_world-rn`, `entry-rn`.
+--
+-- Not here: dispatch under a renaming and the partition reads of a step (A2); `latestworld` and a catch's
+-- restore (A3, `handling`); the other steps, the module writers (`module_assign`, `module_declare`), the
+-- suspended callers and pending requests, the tree evaluator's `State`, reval's `RState`, and the ledger row
+-- `eval.world-age-renaming` (A4). Two places answer a version's count rather than its place:
+-- `get_world_counter` (a binding's ask in layer B1) and base's `too_new_scope` (a read's version and the
+-- newest, in the "may be too new" `UndefVarError`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.lexer.specs.Lex use same
+from Rattle.facts.specs.Lemmas.Mono use StrictMono, AgreeUpTo, ext, ext-agree, ext-suc, ext-below, mono-leb, mono-ltb, mono-ge,
+    agree-sym
+from Rattle.base.specs use Value, ty_a
+from Rattle.types.types use Node, gstore-GNode
+from Rattle.dispatch.types use Range, Entry
+from Rattle.dispatch.specs use covers, since
+from Rattle.dispatch.specs.Lemmas.Renaming use rn_last, rn_range, rn_entry, rn_table, rn_table-++, covers-rn, LastUpTo, RangeUpTo,
+    TableUpTo, rn_range-agree, rn_table-agree
+from Rattle.eval.specs.Process use Process, Store, Partition, Global, UserModule, Defs, Seal, BindingKind, Seen, PartKind, Image, base_image,
+    kind_in, kind_at, find, find_at, chain, oldest, seen_at, look_at, close_at, rebind_at, global_at, set_kind, moves, kind_moves,
+    assign, define_const, declare, push_seal, open_base, seals_ok, next_seal, base_seal, base_mark, sealed, bases_decl, own_entry,
+    own_in, own_method, room, stamp, bump, version_of
+use Rattle.eval.specs.Process as pr
+from Rattle.eval.specs.Store use newest, append
+from Rattle.eval.specs.Define use define_defs, sig_of, with_store
+from Rattle.eval.specs.Params use def_put, sig_ref
+from Rattle.eval.specs.Code use Code
+from Rattle.eval.specs.EvalIr use Machine, Frame, Handler, frame_at, with_world, entry, put_defined
+
+-- ---- The action
+
+abbrev pub rn_part : (ℕ → ℕ) → Partition → Partition
+rn_part σ q = record { live = rn_range σ (Partition.live q); kind = Partition.kind q }
+
+abbrev pub rn_parts : (ℕ → ℕ) → List Partition → List Partition
+rn_parts σ [] = []
+rn_parts σ (q ∷ qs) = rn_part σ q ∷ rn_parts σ qs
+
+abbrev pub rn_global : (ℕ → ℕ) → Global → Global
+rn_global σ g = record { name = Global.name g; part = rn_part σ (Global.part g); older = rn_parts σ (Global.older g); cell = Global.cell g }
+
+abbrev pub rn_globals : (ℕ → ℕ) → List Global → List Global
+rn_globals σ [] = []
+rn_globals σ (g ∷ gs) = rn_global σ g ∷ rn_globals σ gs
+
+abbrev pub rn_module : (ℕ → ℕ) → UserModule → UserModule
+rn_module σ u = record u { globals = rn_globals σ (UserModule.globals u) }
+
+abbrev pub rn_modules : (ℕ → ℕ) → List UserModule → List UserModule
+rn_modules σ [] = []
+rn_modules σ (u ∷ us) = rn_module σ u ∷ rn_modules σ us
+
+abbrev pub rn_defs : (ℕ → ℕ) → Defs → Defs
+rn_defs σ d = record d { table = rn_table σ (Defs.table d) }
+
+abbrev pub rn_seal : (ℕ → ℕ) → Seal → Seal
+rn_seal σ s = record s { version = σ (Seal.version s) }
+
+abbrev pub rn_seals : (ℕ → ℕ) → List Seal → List Seal
+rn_seals σ [] = []
+rn_seals σ (s ∷ ss) = rn_seal σ s ∷ rn_seals σ ss
+
+abbrev pub rn_store : (ℕ → ℕ) → Store → Store
+rn_store σ s = record s {
+  globals = rn_globals σ (Store.globals s); base_globals = rn_globals σ (Store.base_globals s);
+  modules = rn_modules σ (Store.modules s); defs = rn_defs σ (Store.defs s); version = σ (Store.version s);
+  seals = rn_seals σ (Store.seals s) }
+
+-- A process with its store's versions renamed; its trace and current module carry none.
+abbrev pub rn : (ℕ → ℕ) → Process → Process
+rn σ p = record { store = rn_store σ (Process.store p); trace = Process.trace p; current = Process.current p }
+
+abbrev pub rn_handler : (ℕ → ℕ) → Handler → Handler
+rn_handler σ h = record h { world = σ (Handler.world h) }
+
+abbrev pub rn_handlers : (ℕ → ℕ) → List Handler → List Handler
+rn_handlers σ [] = []
+rn_handlers σ (h ∷ hs) = rn_handler σ h ∷ rn_handlers σ hs
+
+abbrev pub rn_frame : (ℕ → ℕ) → Frame → Frame
+rn_frame σ f = record f { handlers = rn_handlers σ (Frame.handlers f); at = σ (Frame.at f) }
+
+abbrev pub rn_machine : (ℕ → ℕ) → Machine → Machine
+rn_machine σ m = record { frame = rn_frame σ (Machine.frame m); process = rn σ (Machine.process m) }
+
+-- ---- Bounded states: no version past `n`
+
+abbrev pub PartsUpTo : ℕ → List Partition → Type 0
+PartsUpTo n [] = Unit {0}
+PartsUpTo n (q ∷ qs) = RangeUpTo n (Partition.live q) × PartsUpTo n qs
+
+abbrev pub GlobalUpTo : ℕ → Global → Type 0
+GlobalUpTo n g = RangeUpTo n (Partition.live (Global.part g)) × PartsUpTo n (Global.older g)
+
+abbrev pub GlobalsUpTo : ℕ → List Global → Type 0
+GlobalsUpTo n [] = Unit {0}
+GlobalsUpTo n (g ∷ gs) = GlobalUpTo n g × GlobalsUpTo n gs
+
+abbrev pub ModulesUpTo : ℕ → List UserModule → Type 0
+ModulesUpTo n [] = Unit {0}
+ModulesUpTo n (u ∷ us) = GlobalsUpTo n (UserModule.globals u) × ModulesUpTo n us
+
+abbrev pub SealsUpTo : ℕ → List Seal → Type 0
+SealsUpTo n [] = Unit {0}
+SealsUpTo n (s ∷ ss) = (Seal.version s ≤ n) × SealsUpTo n ss
+
+abbrev pub StoreUpTo : ℕ → Store → Type 0
+StoreUpTo n s = GlobalsUpTo n (Store.globals s) × GlobalsUpTo n (Store.base_globals s) × ModulesUpTo n (Store.modules s)
+  × TableUpTo n (Defs.table (Store.defs s)) × SealsUpTo n (Store.seals s) × (Store.version s ≤ n)
+
+abbrev pub ProcUpTo : ℕ → Process → Type 0
+ProcUpTo n p = StoreUpTo n (Process.store p)
+
+-- ---- Renamings that agree up to `n` rename a bounded state alike
+
+pub rn_parts-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (qs : List Partition) → PartsUpTo n qs → rn_parts σ qs ≡ rn_parts τ qs
+rn_parts-agree n σ τ ag [] u = refl
+rn_parts-agree n σ τ ag (q ∷ qs) up =
+  let h = rn_range-agree n σ τ ag (Partition.live q) up.0 in
+  let r = rn_parts-agree n σ τ ag qs up.1 in
+  grind (h, r)
+
+pub rn_global-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (g : Global) → GlobalUpTo n g → rn_global σ g ≡ rn_global τ g
+rn_global-agree n σ τ ag g up =
+  let h = rn_range-agree n σ τ ag (Partition.live (Global.part g)) up.0 in
+  let r = rn_parts-agree n σ τ ag (Global.older g) up.1 in
+  grind (h, r)
+
+pub rn_globals-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (gs : List Global) → GlobalsUpTo n gs → rn_globals σ gs ≡ rn_globals τ gs
+rn_globals-agree n σ τ ag [] u = refl
+rn_globals-agree n σ τ ag (g ∷ gs) up =
+  let h = rn_global-agree n σ τ ag g up.0 in
+  let r = rn_globals-agree n σ τ ag gs up.1 in
+  grind (h, r)
+
+pub rn_modules-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (us : List UserModule) → ModulesUpTo n us → rn_modules σ us ≡ rn_modules τ us
+rn_modules-agree n σ τ ag [] u = refl
+rn_modules-agree n σ τ ag (u ∷ us) up =
+  let h = rn_globals-agree n σ τ ag (UserModule.globals u) up.0 in
+  let r = rn_modules-agree n σ τ ag us up.1 in
+  grind (h, r)
+
+pub rn_seals-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (ss : List Seal) → SealsUpTo n ss → rn_seals σ ss ≡ rn_seals τ ss
+rn_seals-agree n σ τ ag [] u = refl
+rn_seals-agree n σ τ ag (s ∷ ss) up =
+  let h = ag (Seal.version s) up.0 in
+  let r = rn_seals-agree n σ τ ag ss up.1 in
+  grind (h, r)
+
+pub rn_defs-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (d : Defs) → TableUpTo n (Defs.table d) → rn_defs σ d ≡ rn_defs τ d
+rn_defs-agree n σ τ ag d up = let h = rn_table-agree n σ τ ag (Defs.table d) up in grind (h)
+
+pub rn_store-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (s : Store) → StoreUpTo n s → rn_store σ s ≡ rn_store τ s
+rn_store-agree n σ τ ag s up =
+  let a = rn_globals-agree n σ τ ag (Store.globals s) up.0 in
+  let b = rn_globals-agree n σ τ ag (Store.base_globals s) up.1 in
+  let c = rn_modules-agree n σ τ ag (Store.modules s) up.2 in
+  let d = rn_defs-agree n σ τ ag (Store.defs s) up.3 in
+  let e = rn_seals-agree n σ τ ag (Store.seals s) up.4 in
+  let v = ag (Store.version s) up.5 in
+  grind (a, b, c, d, e, v)
+
+pub rn-agree : (n : ℕ) (σ τ : ℕ → ℕ) → AgreeUpTo n σ τ → (p : Process) → ProcUpTo n p → rn σ p ≡ rn τ p
+rn-agree n σ τ ag p up = let h = rn_store-agree n σ τ ag (Process.store p) up in grind (h)
+
+-- The renaming after an append at `n` renames a state bounded by `n` as `σ` does.
+pub rn-ext : (σ : ℕ → ℕ) (n : ℕ) (p : Process) → ProcUpTo n p → rn (ext σ n) p ≡ rn σ p
+rn-ext σ n p up = rn-agree n (ext σ n) σ (ext-agree σ n) p up
+
+pub rn_globals-ext : (σ : ℕ → ℕ) (n : ℕ) (gs : List Global) → GlobalsUpTo n gs → rn_globals (ext σ n) gs ≡ rn_globals σ gs
+rn_globals-ext σ n gs up = rn_globals-agree n (ext σ n) σ (ext-agree σ n) gs up
+
+-- ---- Reads commute
+
+pub newest-rn : (σ : ℕ → ℕ) (p : Process) → newest (rn σ p) ≡ σ (newest p)
+newest-rn σ p = refl
+
+pub kind_in-rn : (σ : ℕ → ℕ) → StrictMono σ → (v : ℕ) (c : Option Value) (qs : List Partition)
+    → kind_in (σ v) c (rn_parts σ qs) ≡ kind_in v c qs
+kind_in-rn σ m v c [] = refl
+kind_in-rn σ m v c (q ∷ qs) =
+  let h = covers-rn σ m (Partition.live q) v in
+  let r = kind_in-rn σ m v c qs in
+  grind (h, r)
+
+pub chain-rn : (σ : ℕ → ℕ) (g : Global) → chain (rn_global σ g) ≡ rn_parts σ (chain g)
+chain-rn σ g = refl
+
+pub kind_at-rn : (σ : ℕ → ℕ) → StrictMono σ → (v : ℕ) (g : Global) → kind_at (σ v) (rn_global σ g) ≡ kind_at v g
+kind_at-rn σ m v g = kind_in-rn σ m v (Global.cell g) (chain g)
+
+pub find-rn : (σ : ℕ → ℕ) (n : List ℕ) (gs : List Global) → find n (rn_globals σ gs) ≡ find n gs
+find-rn σ n [] = refl
+find-rn σ n (g ∷ gs) = let r = find-rn σ n gs in grind (r)
+
+pub find_at-rn : (σ : ℕ → ℕ) → StrictMono σ → (v : ℕ) (n : List ℕ) (gs : List Global) → find_at (σ v) n (rn_globals σ gs) ≡ find_at v n gs
+find_at-rn σ m v n [] = refl
+find_at-rn σ m v n (g ∷ gs) =
+  let h = kind_at-rn σ m v g in
+  let r = find_at-rn σ m v n gs in
+  grind (h, r)
+
+pub moves-rn : (σ : ℕ → ℕ) (n : List ℕ) (k : BindingKind) (gs : List Global) → moves n k (rn_globals σ gs) ≡ moves n k gs
+moves-rn σ n k [] = refl
+moves-rn σ n k (g ∷ gs) = let r = moves-rn σ n k gs in grind (r)
+
+pub length-rn_parts : (σ : ℕ → ℕ) (qs : List Partition) → length (rn_parts σ qs) ≡ length qs
+length-rn_parts σ [] = refl
+length-rn_parts σ (q ∷ qs) = let r = length-rn_parts σ qs in grind (r)
+
+-- A partition's kind at a place, or a default: the same after the renaming.
+pub kind_get-rn : (σ : ℕ → ℕ) (d : PartKind) (qs : List Partition) (i : ℕ)
+    → elim (get_elem? (rn_parts σ qs) i) [ | some q ↦ Partition.kind q | none ↦ d ]
+      ≡ elim (get_elem? qs i) [ | some q ↦ Partition.kind q | none ↦ d ]
+kind_get-rn σ d [] i = refl
+kind_get-rn σ d (q ∷ qs) zero = refl
+kind_get-rn σ d (q ∷ qs) (suc i) = kind_get-rn σ d qs i
+
+pub oldest-rn : (σ : ℕ → ℕ) (g : Global) → oldest (rn_global σ g) ≡ oldest g
+oldest-rn σ g =
+  let l = length-rn_parts σ (Global.older g) in
+  let k = kind_get-rn σ (Partition.kind (Global.part g)) (Global.older g) (length (Global.older g) - 1) in
+  grind (l, k)
+
+pub seen_at-rn : (σ : ℕ → ℕ) → StrictMono σ → (v : ℕ) (g : Global) → seen_at (σ v) (rn_global σ g) ≡ seen_at v g
+seen_at-rn σ m v g =
+  let h = kind_at-rn σ m v g in
+  let o = oldest-rn σ g in
+  grind (h, o)
+
+pub look_at-rn : (σ : ℕ → ℕ) → StrictMono σ → (v : ℕ) (n : List ℕ) (gs : List Global) → look_at (σ v) n (rn_globals σ gs) ≡ look_at v n gs
+look_at-rn σ m v n [] = refl
+look_at-rn σ m v n (g ∷ gs) =
+  let h = seen_at-rn σ m v g in
+  let r = look_at-rn σ m v n gs in
+  grind (h, r)
+
+-- ---- Bindings' writes commute
+
+pub close_at-rn : (σ : ℕ → ℕ) (w : ℕ) (q : Partition) → close_at (σ w) (rn_part σ q) ≡ rn_part σ (close_at w q)
+close_at-rn σ w q = refl
+
+pub global_at-rn : (σ : ℕ → ℕ) (w : ℕ) (n : List ℕ) (k : BindingKind) → global_at (σ w) n k ≡ rn_global (ext σ w) (global_at w n k)
+global_at-rn σ w n k = let s = ext-suc σ w in grind (s)
+
+-- A binding made at every version (`global_of`, from version 0: `put_initial`, a new module's own name, Main's
+-- module constants) is renamed to itself only by a renaming that keeps 0. A step that makes one commutes with
+-- such renamings (A4).
+pub global_of-rn : (σ : ℕ → ℕ) → σ 0 ≡ 0 → (n : List ℕ) (k : BindingKind) → rn_global σ (pr.global_of n k) ≡ pr.global_of n k
+global_of-rn σ z n k = grind (z)
+
+pub module_globals-rn : (σ : ℕ → ℕ) → σ 0 ≡ 0 → rn_globals σ pr.module_globals ≡ pr.module_globals
+module_globals-rn σ z = grind (z)
+
+pub rebind_at-rn : (σ : ℕ → ℕ) (w : ℕ) (k : BindingKind) (g : Global) → GlobalUpTo w g
+    → rebind_at (σ w) k (rn_global σ g) ≡ rn_global (ext σ w) (rebind_at w k g)
+rebind_at-rn σ w k g up =
+  let s = ext-suc σ w in
+  let f = ext-below σ w (Range.first (Partition.live (Global.part g))) up.0.0 in
+  let l = ext-below σ w w omega in
+  let o = rn_parts-agree w (ext σ w) σ (ext-agree σ w) (Global.older g) up.1 in
+  let p = rn_range-agree w (ext σ w) σ (ext-agree σ w) (Partition.live (Global.part g)) up.0 in
+  elim (dec (kind_moves k g)) [
+    | inl t ↦ grind (t, s, f, l, o)
+    | inr e ↦ grind (e, p, o)
+  ]
+
+pub set_kind-rn : (σ : ℕ → ℕ) (w : ℕ) (n : List ℕ) (k : BindingKind) (gs : List Global) → GlobalsUpTo w gs
+    → set_kind (σ w) n k (rn_globals σ gs) ≡ rn_globals (ext σ w) (set_kind w n k gs)
+set_kind-rn σ w n k [] u = ap (λ x. x ∷ []) (global_at-rn σ w n k)
+set_kind-rn σ w n k (g ∷ gs) up =
+  let rb = rebind_at-rn σ w k g up.0 in
+  let rest = rn_globals-ext σ w gs up.1 in
+  let hd = rn_global-agree w (ext σ w) σ (ext-agree σ w) g up.0 in
+  let r = set_kind-rn σ w n k gs up.1 in
+  elim (dec (same (Global.name g) n)) [
+    | inl t ↦ grind (t, rb, rest)
+    | inr f ↦ grind (f, hd, r)
+  ]
+
+pub assign-rn : (σ : ℕ → ℕ) (w : ℕ) (n : List ℕ) (v : Value) (gs : List Global) → GlobalsUpTo w gs
+    → assign (σ w) n v (rn_globals σ gs) ≡ rn_globals (ext σ w) (assign w n v gs)
+assign-rn σ w n v gs up = set_kind-rn σ w n (pr.assigned v) gs up
+
+pub define_const-rn : (σ : ℕ → ℕ) (w : ℕ) (n : List ℕ) (v : Value) (gs : List Global) → GlobalsUpTo w gs
+    → define_const (σ w) n v (rn_globals σ gs) ≡ rn_globals (ext σ w) (define_const w n v gs)
+define_const-rn σ w n v gs up = set_kind-rn σ w n (pr.constant v) gs up
+
+pub declare-rn : (σ : ℕ → ℕ) (w : ℕ) (n : List ℕ) (s : Bool) (gs : List Global) → GlobalsUpTo w gs
+    → declare (σ w) n s (rn_globals σ gs) ≡ rn_globals (ext σ w) (declare w n s gs)
+declare-rn σ w n s gs up =
+  let fr = find-rn σ n gs in
+  elim (dec_opt (pr.declared_kind s (find n gs))) [
+    | inl kp ↦ let sk = set_kind-rn σ w n kp.0 gs up in grind (fr, kp.1, sk)
+    | inr e ↦ let ag = rn_globals-ext σ w gs up in grind (fr, e, ag)
+  ]
+
+-- ---- The version: `append` and the definitions' update
+
+-- A process with its store's version `x`.
+abbrev pub at_version : Store → ℕ → Process → Process
+at_version st x p = record { store = record st { version = x }; trace = Process.trace p; current = Process.current p }
+
+-- A renaming that sends the version after the newest to the one after its image commutes with `append`.
+pub rn-append : (τ : ℕ → ℕ) (q : Process) → τ (suc (newest q)) ≡ suc (τ (newest q)) → rn τ (append q) ≡ append (rn τ q)
+rn-append τ q h = ap (λ x. at_version (rn_store τ (Process.store q)) x q) h
+
+pub ext-step : (σ : ℕ → ℕ) (n : ℕ) → ext σ n (suc n) ≡ suc (ext σ n n)
+ext-step σ n = let s = ext-suc σ n in let b = ext-below σ n n omega in omega (s, b)
+
+pub append-rn : (σ : ℕ → ℕ) (p : Process) → ProcUpTo (newest p) p → append (rn σ p) ≡ rn (ext σ (newest p)) (append p)
+append-rn σ p up =
+  let e = rn-ext σ (newest p) p up in
+  let a = rn-append (ext σ (newest p)) p (ext-step σ (newest p)) in
+  sym (a ∙ ap append e)
+
+pub with_defs-rn : (τ : ℕ → ℕ) (d : Defs) (p : Process) → rn τ (pr.set_defs d p) ≡ pr.set_defs (rn_defs τ d) (rn τ p)
+with_defs-rn τ d p = refl
+
+-- A definition's update of the process: the new definitions renamed by `ext σ (newest p)`.
+pub put_defined-rn : (σ : ℕ → ℕ) (r : Defs × Bool) (p : Process) → ProcUpTo (newest p) p
+    → put_defined (rn_defs (ext σ (newest p)) r.0, r.1) (rn σ p) ≡ rn (ext σ (newest p)) (put_defined r p)
+put_defined-rn σ r p up =
+  let e = rn-ext σ (newest p) p up in
+  let a = rn-append (ext σ (newest p)) (pr.set_defs r.0 p) (ext-step σ (newest p)) in
+  elim (dec r.1) [
+    | inl t ↦ grind (t, e, a)
+    | inr f ↦ grind (f, e)
+  ]
+
+-- ---- Room: the 2^64 checks, which compare a version with a count
+
+pub room-rn : (σ : ℕ → ℕ) → StrictMono σ → (p : Process) → room (rn σ p) ≡ true → room p ≡ true
+room-rn σ m p h = let g = mono-ge σ m (newest p) in grind (g, h)
+
+pub stamp-rn : (σ : ℕ → ℕ) → StrictMono σ → (p : Process) → room (rn σ p) ≡ true → stamp (rn σ p) ≡ σ (stamp p)
+stamp-rn σ m p h = let r = room-rn σ m p h in grind (h, r)
+
+pub bump-rn : (σ : ℕ → ℕ) → StrictMono σ → (c : Bool) (p : Process) → room (rn σ p) ≡ true → ProcUpTo (newest p) p
+    → bump c (rn σ p) ≡ rn (ext σ (newest p)) (bump c p)
+bump-rn σ m true p h up = let r = room-rn σ m p h in let a = append-rn σ p up in grind (h, r, a)
+bump-rn σ m false p h up = sym (rn-ext σ (newest p) p up)
+
+-- ---- The definitions
+
+pub define_defs-rn : (σ : ℕ → ℕ) → StrictMono σ → (defs : Defs) (d : Node) (ts : List ℕ) (b : ℕ) (va : Bool) (v : ℕ)
+    → TableUpTo v (Defs.table defs) → suc (σ v) < 2 ^ 64
+    → define_defs (rn_defs σ defs) d ts b va (σ v)
+      ≡ (rn_defs (ext σ v) (define_defs defs d ts b va v).0, (define_defs defs d ts b va v).1)
+define_defs-rn σ m defs d ts b va v up rm =
+  let r1 : ltb (suc (σ v)) (2 ^ 64) ≡ true = grind (rm) in
+  let g = mono-ge σ m v in
+  let r0 : ltb (suc v) (2 ^ 64) ≡ true = grind (rm, g) in
+  let s = ext-suc σ v in
+  let tb = rn_table-agree v (ext σ v) σ (ext-agree σ v) (Defs.table defs) up in
+  let e : ℕ → Entry = λ h. record { sig = ty_a h; method = b; live = record { first = suc v; last = none } } in
+  elim (dec_opt (sig_of (Defs.store defs) d ts va).1) [
+    | inl hp ↦
+        let app = rn_table-++ (ext σ v) (Defs.table defs) (e hp.0 ∷ []) in
+        grind (hp.1, r0, r1, s, tb, app)
+    | inr n ↦ grind (n, tb)
+  ]
+
+pub def_put-rn : (σ : ℕ → ℕ) → StrictMono σ → (o : Option ℕ) (b v : ℕ) (ds : Defs)
+    → TableUpTo v (Defs.table ds) → suc (σ v) < 2 ^ 64
+    → def_put o b (σ v) (rn_defs σ ds) ≡ (rn_defs (ext σ v) (def_put o b v ds).0, (def_put o b v ds).1)
+def_put-rn σ m none b v ds up rm = let tb = rn_table-agree v (ext σ v) σ (ext-agree σ v) (Defs.table ds) up in grind (tb)
+def_put-rn σ m (some h) b v ds up rm =
+  let r1 : ltb (suc (σ v)) (2 ^ 64) ≡ true = grind (rm) in
+  let g = mono-ge σ m v in
+  let r0 : ltb (suc v) (2 ^ 64) ≡ true = grind (rm, g) in
+  let s = ext-suc σ v in
+  let tb = rn_table-agree v (ext σ v) σ (ext-agree σ v) (Defs.table ds) up in
+  let e : Entry = record { sig = sig_ref (Defs.g ds) h; method = b; live = record { first = suc v; last = none } } in
+  let app = rn_table-++ (ext σ v) (Defs.table ds) (e ∷ []) in
+  grind (r0, r1, s, tb, app)
+
+-- ---- The seals
+
+pub rn_seals-++ : (σ : ℕ → ℕ) (a b : List Seal) → rn_seals σ (a ++ b) ≡ rn_seals σ a ++ rn_seals σ b
+rn_seals-++ σ [] b = refl
+rn_seals-++ σ (s ∷ ss) b = ap (λ t. rn_seal σ s ∷ t) (rn_seals-++ σ ss b)
+
+pub push_seal-rn : (σ : ℕ → ℕ) (i : Image) (p : Process) → push_seal i (rn σ p) ≡ rn σ (push_seal i p)
+push_seal-rn σ i p =
+  let x : Seal = record { name = i; version = Store.version (Process.store p); decls = length (Defs.decls (Store.defs (Process.store p))) } in
+  let a = rn_seals-++ σ (Store.seals (Process.store p)) (x ∷ []) in
+  grind (a)
+
+pub open_base-rn : (σ : ℕ → ℕ) (p : Process) → open_base (rn σ p) ≡ rn σ (open_base p)
+open_base-rn σ p = refl
+
+pub next_seal-rn : (σ : ℕ → ℕ) (v : ℕ) (ss : List Seal) → next_seal (σ v) (rn_seals σ ss) ≡ σ (next_seal v ss)
+next_seal-rn σ v [] = refl
+next_seal-rn σ v (s ∷ ss) = refl
+
+pub seals_ok-rn : (σ : ℕ → ℕ) → StrictMono σ → (v : ℕ) (ss : List Seal) → seals_ok (σ v) (rn_seals σ ss) ≡ seals_ok v ss
+seals_ok-rn σ m v [] = refl
+seals_ok-rn σ m v (s ∷ ss) =
+  let n = next_seal-rn σ v ss in
+  let l = mono-leb σ m (Seal.version s) (next_seal v ss) in
+  let r = seals_ok-rn σ m v ss in
+  grind (n, l, r)
+
+-- Base's mark renamed: its version renamed, its count of declarations kept.
+abbrev pub rn_mark : (ℕ → ℕ) → Option (ℕ × ℕ) → Option (ℕ × ℕ)
+rn_mark σ (some x) = some (σ x.0, x.1)
+rn_mark σ none = none
+
+pub base_mark-rn : (σ : ℕ → ℕ) (ss : List Seal) → base_mark (rn_seals σ ss) ≡ rn_mark σ (base_mark ss)
+base_mark-rn σ [] = refl
+base_mark-rn σ (s ∷ ss) =
+  elim (Seal.name s) as (λ i. Seal.name s ≡ i → base_mark (rn_seals σ (s ∷ ss)) ≡ rn_mark σ (base_mark (s ∷ ss))) [
+    | base_image ↦ λ e. grind (e)
+  ] refl
+
+pub sealed-rn : (σ : ℕ → ℕ) (ss : List Seal) → sealed (rn_seals σ ss) ≡ sealed ss
+sealed-rn σ ss =
+  let b = base_mark-rn σ ss in
+  elim (dec_opt (base_mark ss)) [
+    | inl xp ↦ grind (b, xp.1)
+    | inr e ↦ grind (b, e)
+  ]
+
+pub bases_decl-rn : (σ : ℕ → ℕ) (ss : List Seal) (k : ℕ) → bases_decl (rn_seals σ ss) k ≡ bases_decl ss k
+bases_decl-rn σ ss k =
+  let b = base_mark-rn σ ss in
+  elim (dec_opt (base_mark ss)) [
+    | inl xp ↦ grind (b, xp.1)
+    | inr e ↦ grind (b, e)
+  ]
+
+-- ---- A program's own methods
+
+pub own_entry-rn : (σ : ℕ → ℕ) → StrictMono σ → (bw : ℕ) (st : List Node) (g : List gstore-GNode) (dl : ℕ) (e : Entry)
+    → own_entry (σ bw) st g dl (rn_entry σ e) ≡ own_entry bw st g dl e
+own_entry-rn σ m bw st g dl e = let l = mono-ltb σ m bw (Range.first (Entry.live e)) in grind (l)
+
+pub own_in-rn : (σ : ℕ → ℕ) → StrictMono σ → (bw : ℕ) (st : List Node) (g : List gstore-GNode) (dl : ℕ) (es : List Entry)
+    → own_in (σ bw) st g dl (rn_table σ es) ≡ own_in bw st g dl es
+own_in-rn σ m bw st g dl [] = refl
+own_in-rn σ m bw st g dl (e ∷ es) =
+  let h = own_entry-rn σ m bw st g dl e in
+  let r = own_in-rn σ m bw st g dl es in
+  grind (h, r)
+
+pub own_method-rn : (σ : ℕ → ℕ) → StrictMono σ → (ss : List Seal) (d : Defs) (dl : ℕ)
+    → own_method (rn_seals σ ss) (rn_defs σ d) dl ≡ own_method ss d dl
+own_method-rn σ m ss d dl =
+  let b = base_mark-rn σ ss in
+  elim (dec_opt (base_mark ss)) [
+    | inl xp ↦ let o = own_in-rn σ m xp.0.0 (Defs.store d) (Defs.g d) dl (Defs.table d) in grind (b, xp.1, o)
+    | inr e ↦ grind (b, e)
+  ]
+
+-- ---- The machine
+
+pub frame_at-rn : (σ : ℕ → ℕ) (m : Machine) → frame_at (rn_machine σ m) ≡ σ (frame_at m)
+frame_at-rn σ m = refl
+
+pub with_world-rn : (σ : ℕ → ℕ) (w : ℕ) (m : Machine) → with_world (σ w) (rn_machine σ m) ≡ rn_machine σ (with_world w m)
+with_world-rn σ w m = refl
+
+pub entry-rn : (σ : ℕ → ℕ) (ci : Code) (p : Process) → entry ci (rn σ p) ≡ rn_machine σ (entry ci p)
+entry-rn σ ci p = refl
