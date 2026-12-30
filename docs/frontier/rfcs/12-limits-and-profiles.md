@@ -45,7 +45,8 @@ measured and rounded up. Parser depth is at most type depth.
 binding that hears events and one that answers foreign calls (#2415). [Entries taking it][under] still take fuel
 separately. The [binary][session] passes the bindings separately too. A binding that only collects the output accepts
 every write. The binary's writes at once and reports a failure, which the program can catch. So another binding can
-give another answer, and that is no matter of limits.
+give another answer, and that is no matter of limits. **Nor is the evaluator an option of the model** (#1688). `root` is
+still a field, but it changes no answer. The machine is to be the default (#2882), and nothing takes over during a run.
 
 ## What became of the draft
 
@@ -103,7 +104,8 @@ generators use.
 ## Decisions
 
 1. **One structure,** and hosts read it from a profile. A bound that a program can reach belongs in it,
-   subject to decision 5.
+   subject to decision 5. It also hosts the options of lowering and compiling, even if they are records of their own
+   (#1688, not built): `@eval` lowers and compiles in the middle of a run, under the same environment.
 2. **A new switch comes with its law:** what stays the same when only this switch changes, proved as for `root`; or
    what may differ, and why, as for `tail`. It also says its default, and what `reference` pins.
 3. **Conformance is judged under `reference`.** Tail calls are off in it, because Julia keeps every frame. Its root is
