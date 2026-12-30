@@ -109,7 +109,7 @@ test("usage errors exit 2; --plan prints the commands and runs nothing", async (
   expect(await main(["--crates", "eval", "--bogus"])).toBe(2);
   expect(await main(["--crates", "no_such_crate", "--plan"])).toBe(2);
   let printed = "";
-  expect(await main(["--crates", "eval", "--only", "bazel,static", "--plan"], (s) => { printed += s; })).toBe(0);
+  expect(await main(["--crates", "eval", "--only", "bazel,static", "--plan"], (s) => { printed += s; }, () => null)).toBe(0);
   expect(printed.split("\n").filter(Boolean)).toEqual([
     "bazel: bazel test //crates/verne/eval/... //tests/conformance/... //tests/drivers/... //crates/verne/cli",
     "static: tools/shell/presubmit.sh --static",

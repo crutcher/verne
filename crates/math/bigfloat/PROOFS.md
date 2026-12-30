@@ -13,7 +13,7 @@ What `bigfloat` claims, and how each claim stands (#369; the format is `tools/ty
 | `bigfloat.sqrt` | `sqrt` is the exact root, rounded | proved: `sqrt` | `bigfloat.from_bigint` |
 | `bigfloat.fma` | `fma` is `x * y + z`, rounded once | proved: `fma` | `bigfloat.from_bigint` |
 | `bigfloat.class` | `class` is the value's class (`class_of`), what a reader outside the crate starts from (#1931) | proved: `class` | |
-| `bigfloat.is_negative` | `is_negative` is the value's sign for all but a NaN (`negative_of`); with the other three accessors `as_big` makes the value back (`lemmas/Canonical.antt`'s `as_big-accessors`) | proved: `is_negative` | |
+| `bigfloat.is_negative` | `is_negative` is the value's sign even for a NaN (`negative_of`); with the other three accessors `as_big` makes the value back (`lemmas/Canonical.antt`'s `as_big-accessors`) | proved: `is_negative` | |
 | `bigfloat.mantissa` | `mantissa` is a finite value's mantissa (`mantissa_of`), of exactly the precision's bits | proved: `mantissa` | |
 | `bigfloat.exponent` | `exponent` is a finite value's exponent (`exponent_of`) | proved: `exponent` | |
 | `bigfloat.decimal_ziv` | `from_decimal_ziv` is `decimal_value` whenever it answers, at any exponent, and always answers inside `DECIMAL_LIMIT` (Ziv's strategy, #253) and past `2^62` for digits of at most `2^63` bits (an overflow or an underflow, #1572) | proved: `from_decimal_ziv` | `bigfloat.div` |

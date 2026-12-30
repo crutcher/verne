@@ -350,6 +350,8 @@ export const CRATE: Crate = {
     call: ["callbuiltin", "callarity", "calltag", "callword", "calltag", "callword", "calltag", "callword"],
     seq: ["seqname", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
     run: ["m4prog"],
+    // The same programs under a broken pipe (#3844): which writes fail, then the program.
+    piped: ["pipemask", "m4prog"],
     floatlit: ["floatlit"],
     intr: ["intrinsic", "f64any", "f64any", "f64any"],
     iintr: ["iintrinsic", "itag1", "vword", "itag", "vword"],
