@@ -265,6 +265,29 @@ version (`Store.newest`) is world age, and `append` advances it.
 | `run-handle`, `run-mok`, `start-sok` | A frame's handle is at most `newest` at a run's end; a run from `start` begins in a state that holds the invariant. |
 | `run-newest-wins`, `run-older-loses` | The newest wins among equal signatures in the run's table (`Aged`'s `newest-wins`, `older-loses`). |
 
+## Exported lemmas (`lemmas/Renaming.antt`, #3540, layer A1)
+
+Versions renamed: world ages are kept only up to a strictly increasing renaming `σ` (facts' `Mono`), so the
+law (layers A2 to A4) is that every step commutes with renaming its state's versions.
+`Rattle.eval.specs.Lemmas.Renaming` is what that stands on: the action and how the store's primitives commute
+with it.
+
+| Name | Says |
+|---|---|
+| `rn`, `rn_store`, `rn_globals`, `rn_global`, `rn_parts`, `rn_part`, `rn_modules`, `rn_module`, `rn_defs`, `rn_seals`, `rn_seal`; `rn_machine`, `rn_frame`, `rn_handlers`, `rn_handler` | The action: every partition's range, the table's ranges (dispatch's `rn_table`), the store's version and the seals' versions; on a machine also the frame's handle and each open handler's world. |
+| `ProcUpTo`, `StoreUpTo`, `GlobalsUpTo`, `GlobalUpTo`, `PartsUpTo`, `ModulesUpTo`, `SealsUpTo`; `rn-agree` (and `rn_store-agree`, … down to `rn_parts-agree`), `rn-ext`, `rn_globals-ext` | A state with no version past `n` is renamed alike by two renamings that agree up to `n`; so by `ext σ n` (the renaming after an append at `n`) as by `σ`. |
+| `newest-rn`, `kind_in-rn`, `kind_at-rn`, `find-rn`, `find_at-rn`, `oldest-rn`, `seen_at-rn`, `look_at-rn`, `moves-rn`, `chain-rn` | Reads commute: a read at `σ v` of the renamed bindings is the read at `v`. |
+| `close_at-rn`, `global_at-rn`, `rebind_at-rn`, `set_kind-rn`, `assign-rn`, `define_const-rn`, `declare-rn` | A binding's write closing at `σ w`, of bindings bounded by `w`, is the write at `w` renamed by `ext σ w`. |
+| `append-rn`, `rn-append`, `put_defined-rn`, `with_defs-rn`, `define_defs-rn`, `def_put-rn` | `append` and a definition's update commute, renamed by `ext σ (newest p)`; the definitions' 2^64 check given room in the renamed state (`suc (σ v) < 2 ^ 64`). |
+| `global_of-rn`, `module_globals-rn` | A binding made at every version (its range from 0) is its own renaming when `σ 0 ≡ 0`. |
+| `room-rn`, `stamp-rn`, `bump-rn` | The 2^64 checks compare a version with a count, not with another version: room in the renamed state gives room in the first (`mono-ge`), and then `stamp` and `bump` commute. |
+| `push_seal-rn`, `open_base-rn`, `next_seal-rn`, `seals_ok-rn`, `base_mark-rn` (`rn_mark`), `sealed-rn`, `bases_decl-rn`, `own_entry-rn`, `own_in-rn`, `own_method-rn` | The seals and a program's own methods commute. |
+| `frame_at-rn`, `with_world-rn`, `entry-rn` | The machine's handle, a move to a version, and a new run's frame commute. |
+
+Not yet (A2 to A4): dispatch and a step's partition reads, `latestworld` and a catch's restore, the module
+writers, suspended callers, the tree evaluator's and reval's states. `get_world_counter` and base's
+`too_new_scope` carry a version's count, not its place.
+
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
 World age's run invariant: `Rattle.eval.specs.Lemmas.Aged` and `.AgedRun`. `aged` of a store: every range
