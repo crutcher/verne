@@ -274,19 +274,18 @@ with it.
 
 | Name | Says |
 |---|---|
-| `rn`, `rn_store`, `rn_globals`, `rn_global`, `rn_parts`, `rn_part`, `rn_modules`, `rn_module`, `rn_defs`, `rn_seals`, `rn_seal`; `rn_machine`, `rn_frame`, `rn_handlers`, `rn_handler` | The action: every partition's range, the table's ranges (dispatch's `rn_table`), the store's version and the seals' versions; on a machine also the frame's handle and each open handler's world. |
-| `ProcUpTo`, `StoreUpTo`, `GlobalsUpTo`, `GlobalUpTo`, `PartsUpTo`, `ModulesUpTo`, `SealsUpTo`; `rn-agree` (and `rn_store-agree`, … down to `rn_parts-agree`), `rn-ext`, `rn_globals-ext` | A state with no version past `n` is renamed alike by two renamings that agree up to `n`; so by `ext σ n` (the renaming after an append at `n`) as by `σ`. |
+| `rn`, `rn_store`, `rn_globals`, `rn_global`, `rn_parts`, `rn_part`, `rn_modules`, `rn_module`, `rn_defs`, `rn_seals`, `rn_seal`; `rn_machine`, `rn_frame`, `rn_handlers`, `rn_handler`, `rn_exc`, `rn_scope` | The action (each list by `map`, so std's, native's and facts' `map` lemmas apply): every partition's range, the table's ranges (dispatch's `rn_table`), the store's version and the seals' versions; on a machine also the frame's handle, each open handler's world, and the read's version and the newest in a pending "may be too new" `UndefVarError` (`too_new_scope`). |
 | `newest-rn`, `kind_in-rn`, `kind_at-rn`, `find-rn`, `find_at-rn`, `oldest-rn`, `seen_at-rn`, `look_at-rn`, `moves-rn`, `chain-rn` | Reads commute: a read at `σ v` of the renamed bindings is the read at `v`. |
-| `close_at-rn`, `global_at-rn`, `rebind_at-rn`, `set_kind-rn`, `assign-rn`, `define_const-rn`, `declare-rn` | A binding's write closing at `σ w`, of bindings bounded by `w`, is the write at `w` renamed by `ext σ w`. |
-| `append-rn`, `rn-append`, `put_defined-rn`, `with_defs-rn`, `define_defs-rn`, `def_put-rn` | `append` and a definition's update commute, renamed by `ext σ (newest p)`; the definitions' 2^64 check given room in the renamed state (`suc (σ v) < 2 ^ 64`). |
+| `close_at-rn`, `global_at-rn`, `rebind_at-rn`, `set_kind-rn`, `assign-rn`, `define_const-rn`, `declare-rn` | A binding's write closing at `σ w` is the write at `w` renamed by `σ`, given `σ (w + 1) ≡ σ w + 1` (facts' `TailShift` past the newest gives it). |
+| `append-rn`, `rn-append`, `put_defined-rn`, `with_defs-rn`, `define_defs-rn`, `def_put-rn` | `append` and a definition's update commute with `σ`, given `σ (v + 1) ≡ σ v + 1` at the newest `v`; the definitions' 2^64 check given room in the renamed state (`suc (σ v) < 2 ^ 64`). |
 | `global_of-rn`, `module_globals-rn` | A binding made at every version (its range from 0) is its own renaming when `σ 0 ≡ 0`. |
 | `room-rn`, `stamp-rn`, `bump-rn` | The 2^64 checks compare a version with a count, not with another version: room in the renamed state gives room in the first (`mono-ge`), and then `stamp` and `bump` commute. |
 | `push_seal-rn`, `open_base-rn`, `next_seal-rn`, `seals_ok-rn`, `base_mark-rn` (`rn_mark`), `sealed-rn`, `bases_decl-rn`, `own_entry-rn`, `own_in-rn`, `own_method-rn` | The seals and a program's own methods commute. |
 | `frame_at-rn`, `with_world-rn`, `entry-rn` | The machine's handle, a move to a version, and a new run's frame commute. |
 
 Not yet (A2 to A4): dispatch and a step's partition reads, `latestworld` and a catch's restore, the module
-writers, suspended callers, the tree evaluator's and reval's states. `get_world_counter` and base's
-`too_new_scope` carry a version's count, not its place.
+writers, suspended callers, the tree evaluator's and reval's states. `get_world_counter` carries a version's
+count, not its place.
 
 ## Exported lemmas (`lemmas/Aged.antt`, `lemmas/AgedRun.antt`, #3375)
 
