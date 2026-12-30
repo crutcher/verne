@@ -47,6 +47,8 @@ from Rattle.base.specs use refused
 from Rattle.eval.specs.Process use printed
 use Rattle.eval.specs.Builtins as bt
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.PointerCells as ptrs
+from Rattle.eval.specs.PointerCells use cast_value, cast_resolve, cast_address
 use Rattle.eval.specs.Params as pm
 from Rattle.facts.specs.Lemmas.Bytes use same_bytes-same
 use Rattle.eval.specs.Construct as ctor
@@ -874,12 +876,21 @@ told_by xs m n vs =
 abbrev pub world_at : Heard → Reply × List Reply
 world_at m = rf.ask_left m.1 (ir.heap_end m.0) (fx.world (sto.newest (process_in m)))
 
+-- What a pointer cast gets at `m` (#3380 K2): its outcome, its asks answered by the replies left at the heap's
+-- end, and those then left.
+abbrev pub cast_at : Heard → ptrs.Cast → Outcome × List Reply
+cast_at m a = rf.cast_out (λ q fs. rf.ask_left fs (ir.heap_end m.0) q) (ir.heap_end m.0) a m.1
+
 -- Where a call of the builtin named `n` on `vs` leaves the walk: the world ask where its reply does, from the
--- machine with the replies then left, and any other call where its answer and its writes do.
+-- machine with the replies then left; a pointer cast where its outcome does, from the replies it left; and any
+-- other call where its answer and its writes do.
 abbrev pub called : List Item → Heard → List ℕ → List Value → Walked
 called xs m n vs = cond (world_ask n vs)
   (called_by xs (m.0, (world_at m).1) (fx.world_outcome (world_at m).0, process_in m))
-  (told_by xs m n vs)
+  (elim (rf.cast_asked (sto.defs_of (process_in m)) n vs) [
+    | some a ↦ called_by xs (m.0, (cast_at m a).1) ((cast_at m a).0, process_in m)
+    | none ↦ told_by xs m n vs
+  ])
 
 -- A call that runs `F` on the process, walked to `called_by`: `F`'s flow and process, in `reval` too
 -- (its process is `eval_ir`'s, by `Agree`).
@@ -952,22 +963,16 @@ told-sim lin lp xs ys t cs n vs m s is h agree room cw =
           (1, m2, cw ∙ (rw (e) refl), after.0, after.1, after.2, λ live. after.3)
     ] refl)
 
--- The world ask, walked to its reply: `world_r`'s flow and state, with the same replies left (#3844).
-ask-sim : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (m : Heard) (s : rv.RState)
+-- A reply's outcome `o`, walked to it, the replies `fs` then left: its flow and the state with them left (#3844).
+reply-sim : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (m : Heard) (s : rv.RState) (o : Outcome) (fs : List Reply)
     → Linear.items lin ≡ xs ++ (item t cs ∷ ys) → ordered lin ≡ true
     → Agree m s → count xs < length (Frame.values (frame_in m))
-    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs (m.0, (world_at m).1) (fx.world_outcome (world_at m).0, process_in m)
-    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.world_r s).0 (rv.world_r s).1
-ask-sim lin lp xs ys t cs m s is h agree room cw =
-  let o = fx.world_outcome (world_at m).0 in
-  let mp : Heard = (m.0, (world_at m).1) in
-  let answer : Process → List Reply → rv.Flow × rv.RState = λ p gs.
-    let a = rf.ask_left gs (length (sto.heap_of p)) (fx.world (sto.newest p)) in (rv.flow_of (fx.world_outcome a.0), rv.with_asks a.1 s) in
-  let same : rv.world_r s ≡ (rv.flow_of o, rv.with_asks (world_at m).1 s) =
-    ap (answer (rv.RState.process s)) agree.5 ∙ ap (λ p. answer p m.1) (sym agree.0) in
-  subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym same)
-  (elim o as (λ o. fx.world_outcome (world_at m).0 ≡ o
-      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_asks (world_at m).1 s)) [
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs (m.0, fs) (o, process_in m)
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o) (rv.with_asks fs s)
+reply-sim lin lp xs ys t cs m s o fs is h agree room cw =
+  let mp : Heard = (m.0, fs) in
+  elim o as (λ o2. o ≡ o2
+      → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.flow_of o2) (rv.with_asks fs s)) [
     | ok v ↦ λ e2.
         let m2 = put_value (count xs + 1) v mp in
         let opis = temp-operand lin xs ys t cs is h in
@@ -978,7 +983,43 @@ ask-sim lin lp xs ys t cs m s is h agree room cw =
           grind (opis, reads, ssa-kept (embed (renumber lin)) (count xs + 1) m2 m3 same-entry) in
         (1, m2, cw ∙ (rw (e2) refl), stable, (agree.0, agree.1, agree.2, agree.3, agree.4, refl), λ i lt. grind (lt, elements, lengths), grind (lengths), refl)
     | thrown y ↦ λ e2. (1, mp, cw ∙ (rw (e2) refl), (agree.0, agree.1, agree.2, agree.3, agree.4, refl), λ i lt. refl, refl, λ live. refl)
-  ] refl)
+  ] refl
+
+-- The world ask, walked to its reply: `world_r`'s flow and state, with the same replies left (#3844).
+ask-sim : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (m : Heard) (s : rv.RState)
+    → Linear.items lin ≡ xs ++ (item t cs ∷ ys) → ordered lin ≡ true
+    → Agree m s → count xs < length (Frame.values (frame_in m))
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs (m.0, (world_at m).1) (fx.world_outcome (world_at m).0, process_in m)
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.world_r s).0 (rv.world_r s).1
+ask-sim lin lp xs ys t cs m s is h agree room cw =
+  let answer : Process → List Reply → rv.Flow × rv.RState = λ p gs.
+    let a = rf.ask_left gs (length (sto.heap_of p)) (fx.world (sto.newest p)) in (rv.flow_of (fx.world_outcome a.0), rv.with_asks a.1 s) in
+  let same : rv.world_r s ≡ (rv.flow_of (fx.world_outcome (world_at m).0), rv.with_asks (world_at m).1 s) =
+    ap (answer (rv.RState.process s)) agree.5 ∙ ap (λ p. answer p m.1) (sym agree.0) in
+  subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym same)
+    (reply-sim lin lp xs ys t cs m s (fx.world_outcome (world_at m).0) (world_at m).1 is h agree room cw)
+
+-- `cast_r` is its outcome on the replies left, the rest of the state as it was.
+cast_r-asks : (a : ptrs.Cast) (s : rv.RState)
+    → rv.cast_r a s ≡ (rv.flow_of (rf.cast_out (λ q fs. rf.ask_left fs (length (sto.heap_of (rv.RState.process s))) q) (length (sto.heap_of (rv.RState.process s))) a (rv.RState.asks s)).0,
+        rv.with_asks (rf.cast_out (λ q fs. rf.ask_left fs (length (sto.heap_of (rv.RState.process s))) q) (length (sto.heap_of (rv.RState.process s))) a (rv.RState.asks s)).1 s)
+cast_r-asks (cast_value v) s = refl
+cast_r-asks (cast_resolve k dn) s = refl
+cast_r-asks (cast_address sg c o) s = refl
+
+-- A pointer cast, walked to its outcome: `cast_r`'s flow and state, with the replies it left (#3380 K2).
+cast-sim : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (m : Heard) (s : rv.RState) (a : ptrs.Cast)
+    → Linear.items lin ≡ xs ++ (item t cs ∷ ys) → ordered lin ≡ true
+    → Agree m s → count xs < length (Frame.values (frame_in m))
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called_by xs (m.0, (cast_at m a).1) ((cast_at m a).0, process_in m)
+    → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.cast_r a s).0 (rv.cast_r a s).1
+cast-sim lin lp xs ys t cs m s a is h agree room cw =
+  let answer : Process → List Reply → rv.Flow × rv.RState = λ p gs.
+    let c = rf.cast_out (λ q fs. rf.ask_left fs (length (sto.heap_of p)) q) (length (sto.heap_of p)) a gs in (rv.flow_of c.0, rv.with_asks c.1 s) in
+  let same : rv.cast_r a s ≡ (rv.flow_of (cast_at m a).0, rv.with_asks (cast_at m a).1 s) =
+    cast_r-asks a s ∙ ap (answer (rv.RState.process s)) agree.5 ∙ ap (λ p. answer p m.1) (sym agree.0) in
+  subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym same)
+    (reply-sim lin lp xs ys t cs m s (cast_at m a).0 (cast_at m a).1 is h agree room cw)
 
 -- A builtin's call by its name `n`, walked to `called`: `invoke_r`'s flow and state.
 pub invoke-sim : (lin : Linear) (lp : List (ℕ × ℕ × ℕ)) (xs ys : List Item) (t : ℕ) (cs : LStmt) (n : List ℕ) (vs : List Value)
@@ -994,9 +1035,51 @@ invoke-sim lin lp xs ys t cs n vs m s is h agree room cw =
         subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym here)
           (ask-sim lin lp xs ys t cs m s is h agree room (cw ∙ (rw (a) refl)))
     | false ↦ λ a.
-        let here : rv.invoke_r n vs s ≡ told_r n vs s = rw (a) refl in
-        subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym here)
-          (told-sim lin lp xs ys t cs n vs m s is h agree room (cw ∙ (rw (a) refl)))
+        let D = rf.cast_asked (sto.defs_of (process_in m)) n vs in
+        let pd : rf.cast_asked (sto.defs_of (rv.RState.process s)) n vs ≡ D = ap (λ q. rf.cast_asked (sto.defs_of q) n vs) (sym agree.0) in
+        elim D as (λ o. D ≡ o → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.invoke_r n vs s).0 (rv.invoke_r n vs s).1) [
+          | some c ↦ λ p.
+              let here : rv.invoke_r n vs s ≡ rv.cast_r c s = rw (a, pd ∙ p) refl in
+              subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym here)
+                (cast-sim lin lp xs ys t cs m s c is h agree room (cw ∙ (rw (a, p) refl)))
+          | none ↦ λ p.
+              let here : rv.invoke_r n vs s ≡ told_r n vs s = rw (a, pd ∙ p) refl in
+              subst (λ z. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m z.0 z.1) (sym here)
+                (told-sim lin lp xs ys t cs n vs m s is h agree room (cw ∙ (rw (a, p) refl)))
+        ] refl
+  ] refl
+
+-- A pointer cast (#3380 K2), walked: the machine asks as the trees do, and its outcome is delivered.
+cast-walks : (lin : Linear) (md : Module) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Heard)
+    → Callable md f → is_rethrow (global md f) (operands (tables lin).0 ops) ≡ false
+    → Linear.items lin ≡ xs ++ (item t (l_call (l_global md f ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → world_ask f vs ≡ false → (c : ptrs.Cast) → rf.cast_asked (sto.defs_of (process_in m)) f vs ≡ some c
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs
+cast-walks lin md xs ys t f ops vs i m cl nr is st a (cast_value v) q =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (global md f ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global md f ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let cc = callable-callee (embed (renumber lin)) md f cl in
+  grind (found, a, q, args, quiet m, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+cast-walks lin md xs ys t f ops vs i m cl nr is st a (cast_resolve k dn) q =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (global md f ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global md f ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let cc = callable-callee (embed (renumber lin)) md f cl in
+  let O = (cast_at m (cast_resolve k dn)).0 in
+  elim O as (λ o. O ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+    | ok w ↦ λ e. grind (found, a, q, e, args, quiet m, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+    | thrown y ↦ λ e. grind (found, a, q, e, args, quiet m, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+  ] refl
+cast-walks lin md xs ys t f ops vs i m cl nr is st a (cast_address sg cl2 o2) q =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (global md f ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (l_global md f ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let cc = callable-callee (embed (renumber lin)) md f cl in
+  let O = (cast_at m (cast_address sg cl2 o2)).0 in
+  elim O as (λ o. O ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+    | ok w ↦ λ e. grind (found, a, q, e, args, quiet m, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+    | thrown y ↦ λ e. grind (found, a, q, e, args, quiet m, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
   ] refl
 
 pub call-walks : (lin : Linear) (md : Module) (xs ys : List Item) (t : ℕ) (f : List ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Heard)
@@ -1017,16 +1100,20 @@ call-walks lin md xs ys t f ops vs i m cl nr is st =
           | thrown y ↦ λ e. grind (found, a, args, e, quiet m, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
         ] refl
     | false ↦ λ a.
-        elim fw as (λ w. fw ≡ w → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
-        | none ↦ λ w. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
-            | ok v ↦ λ e. grind (found, a, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
-            | thrown y ↦ λ e. grind (found, a, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+        elim (rf.cast_asked (sto.defs_of (process_in m)) f vs) as (λ oc. rf.cast_asked (sto.defs_of (process_in m)) f vs ≡ oc → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+          | some c ↦ λ p. cast-walks lin md xs ys t f ops vs i m cl nr is st a c p
+          | none ↦ λ p.
+            elim fw as (λ w. fw ≡ w → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+            | none ↦ λ w. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+                | ok v ↦ λ e. grind (found, a, p, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+                | thrown y ↦ λ e. grind (found, a, p, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+              ] refl
+            | some x ↦ λ w. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
+                | ok v ↦ λ e. grind (found, a, p, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+                | thrown y ↦ λ e. grind (found, a, p, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
+              ] refl
           ] refl
-        | some x ↦ λ w. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m f vs) [
-            | ok v ↦ λ e. grind (found, a, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
-            | thrown y ↦ λ e. grind (found, a, args, e, w, cc.0, cc.1, cc.2, cc.3, cc.4, cc.5, nr)
-          ] refl
-      ] refl
+        ] refl
   ] refl
 
 -- ---- Steps and parts
@@ -1243,6 +1330,36 @@ vwhere-sim n f c rc g args e ew each = vcall-by n f c rc core g args (rv.where_v
 
 -- A call whose callee is a statement's value `v` (1.14's `(%1)(args…)`, #667): when a builtin runs `v`,
 -- that builtin's call, by its name.
+-- A pointer cast called as a value (#3380 K2), walked as by its name.
+cast-walks-value : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Heard) (v : Value)
+    → operand (tables lin).0 op0 ≡ ssa j0 → read (embed (renumber lin)) (ssa j0) m ≡ ok v → eqb (bt.value_op v) 0 ≡ false
+    → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → world_ask (bt.canon (bt.value_op v)) vs ≡ false → (c : ptrs.Cast) → rf.cast_asked (sto.defs_of (process_in m)) (bt.canon (bt.value_op v)) vs ≡ some c
+    → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m (bt.canon (bt.value_op v)) vs
+cast-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st a (cast_value u) q =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (ssa j0 ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  grind (found, a, q, args, quiet m, rv0, z)
+cast-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st a (cast_resolve k dn) q =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (ssa j0 ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let O = (cast_at m (cast_resolve k dn)).0 in
+  elim O as (λ o. O ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m (bt.canon (bt.value_op v)) vs) [
+    | ok w ↦ λ e. grind (found, a, q, e, args, quiet m, rv0, z)
+    | thrown y ↦ λ e. grind (found, a, q, e, args, quiet m, rv0, z)
+  ] refl
+cast-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st a (cast_address sg cl2 o2) q =
+  let found : stmt_at (embed (renumber lin)) (count xs + 1) ≡ some (julia (call (ssa j0 ∷ operands (tables lin).0 ops))) =
+    grind (stmt_at-embed (renumber lin) (count xs + 1), oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  let O = (cast_at m (cast_address sg cl2 o2)).0 in
+  elim O as (λ o. O ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m (bt.canon (bt.value_op v)) vs) [
+    | ok w ↦ λ e. grind (found, a, q, e, args, quiet m, rv0, z)
+    | thrown y ↦ λ e. grind (found, a, q, e, args, quiet m, rv0, z)
+  ] refl
+
 pub call-walks-value : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Heard) (v : Value)
     → operand (tables lin).0 op0 ≡ ssa j0 → read (embed (renumber lin)) (ssa j0) m ≡ ok v → eqb (bt.value_op v) 0 ≡ false
     → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys) → AllStable lin ops vs i m
@@ -1257,16 +1374,20 @@ call-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
   elim (world_ask n vs) as (λ c. world_ask n vs ≡ c → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
     | true ↦ λ a. grind (found, a, args, quiet m, rv0, z)
     | false ↦ λ a.
-        elim fw as (λ h. fw ≡ h → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
-        | none ↦ λ h. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
-            | ok w ↦ λ e. grind (found, a, args, e, h, rv0, z)
-            | thrown y ↦ λ e. grind (found, a, args, e, h, rv0, z)
+        elim (rf.cast_asked (sto.defs_of (process_in m)) n vs) as (λ oc. rf.cast_asked (sto.defs_of (process_in m)) n vs ≡ oc → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+          | some c ↦ λ p. cast-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st a c p
+          | none ↦ λ p.
+            elim fw as (λ h. fw ≡ h → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+            | none ↦ λ h. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+                | ok w ↦ λ e. grind (found, a, p, args, e, h, rv0, z)
+                | thrown y ↦ λ e. grind (found, a, p, args, e, h, rv0, z)
+              ] refl
+            | some x ↦ λ h. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
+                | ok w ↦ λ e. grind (found, a, p, args, e, h, rv0, z)
+                | thrown y ↦ λ e. grind (found, a, p, args, e, h, rv0, z)
+              ] refl
           ] refl
-        | some x ↦ λ h. elim r.0 as (λ o. r.0 ≡ o → walk (embed (renumber lin)) 1 (count xs + 1) m ≡ called xs m n vs) [
-            | ok w ↦ λ e. grind (found, a, args, e, h, rv0, z)
-            | thrown y ↦ λ e. grind (found, a, args, e, h, rv0, z)
-          ] refl
-      ] refl
+        ] refl
   ] refl
 
 -- Else, with no method bodies, a value that isn't a type isn't called: the arguments read, `not_callable` (#1801).
@@ -2454,7 +2575,7 @@ op-extends other x y b = ((item (lw.Build.temps b) l_unreachable ∷ []), refl, 
 
 -- A comparison keeps the number of locals.
 pub op-len : (op : Res) (x y : Value) (s : rv.RState) → length (rv.RState.locals (rv.op_r op x y s).1) ≡ length (rv.RState.locals s)
-op-len (sc.global f) x y s = refl
+op-len (sc.global f) x y s = invoke-len f (x ∷ y ∷ []) s
 op-len other x y s = refl
 
 -- A comparison's call, on operands that read their values, walked: what `op_r` does (a builtin's call,
@@ -3940,7 +4061,7 @@ pub for-run : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (later : Bool) (it body : 
     → get_or (Frame.slots (frame_in m)) (lw.Ctx.slots c + lw.Build.extra (lw.cmp n c it b).1) none ≡ some nv
     → Sim lin (lw.Ctx.loops c) (count (lw.Build.items (for_pre n c it b)) + 1) (count (lw.Build.items (lw.for_node (lw.cmp n) c later it body b).1) + 1)
         (lw.for_node (lw.cmp n) c later it body b).0 m (rv.iter_r wf (rv.reval f) rc later iv body nv s).0 (rv.iter_r wf (rv.reval f) rc later iv body nv s).1
-unfolding rv.not_r rv.field_r
+unfolding rv.not_r rv.field_r Rattle.eval.specs.Ops.op_of
 for-run n f c rc later it body b ihb hl post lin is h lab zero iv nv m s agree room rm tg sti heldi = tt
 for-run n f c rc later it body b ihb hl post lin is h lab (suc wf) iv nv m s agree room rm tg sti heldi =
   let ri = lw.cmp n c it b in
@@ -5815,7 +5936,7 @@ unpack-args-sim n c ih (q ∷ []) sup x v i so sv =
         let cq = ih q sup.0 re.0 ev re.1 in
         let U = rv.unpack_r n q ev s2 in
         let su = cq.1 post lin m2 s2 (grind (is, append_assoc)) h sm2.4 (grind (room, c-b2, lv2))
-          (room-at c b2 b2 m m2 s s2 rm (λ lt. grind) ls2 refl) (in-range-at b2 b2 lin lab (λ lt. grind))
+          (room-at c b2 b2 m m2 s s2 rm (λ lt. grind) ls2 (invoke-len (bytes "getfield") (pv ∷ int 1 ∷ []) s1 ∙ invoke-len (bytes "indexed_iterate") (v ∷ int i ∷ rv.state_vals sv) s)) (in-range-at b2 b2 lin lab (λ lt. grind))
           (stable-later lin re.0 (count (lw.Build.items rp.1) + 2 - 1) (count (lw.Build.items re.1) + 1 - 1) m2 m2 ev sm2.3 (grind (c-rp, c-re)) (λ t lt. refl), tt) in
         bind-sim lin lp J (count (lw.Build.items re.1) + 1) (count (lw.Build.items b2) + 1) Je lw.nothing_op lw.nothing_op m m2 (sm1.0 + sm2.0) U.0 U.1 (λ u s3. KR pv u s3)
           (grind (c-re)) w2 kp2 lv2 ls2 su (λ u smu.
@@ -5873,7 +5994,7 @@ unpack-args-sim n c ih (q ∷ q2 ∷ qs) sup x v i so sv =
         let cq = ih q sup.0 re.0 ev re.1 in
         let U = rv.unpack_r n q ev s2 in
         let su = cq.1 (iS ∷ (rcx.0.0 ++ post)) lin m2 s2 (grind (is, rcx.0.1, append_assoc)) h sm2.4 (grind (room, c-st, c-fin, c-b2, lv2))
-          (room-at c b2 FN m m2 s s2 rm (λ lt. grind (rcx.0.3 lt)) ls2 refl) (in-range-at b2 FN lin lab (λ lt. grind (rcx.0.2 lt)))
+          (room-at c b2 FN m m2 s s2 rm (λ lt. grind (rcx.0.3 lt)) ls2 (invoke-len (bytes "getfield") (pv ∷ int 1 ∷ []) s1 ∙ invoke-len (bytes "indexed_iterate") (v ∷ int i ∷ rv.state_vals sv) s)) (in-range-at b2 FN lin lab (λ lt. grind (rcx.0.2 lt)))
           (stable-later lin re.0 (count (lw.Build.items rp.1) + 2 - 1) (count (lw.Build.items re.1) + 1 - 1) m2 m2 ev sm2.3 (grind (c-rp, c-re)) (λ t lt. refl), tt) in
         bind-sim lin lp J (count (lw.Build.items re.1) + 1) (count (lw.Build.items b2) + 1) Je lw.nothing_op lw.nothing_op m m2 (sm1.0 + sm2.0) U.0 U.1 (λ u s3. KR pv u s3)
           (grind (c-re)) w2 kp2 lv2 ls2 su (λ u smu.
@@ -5901,7 +6022,7 @@ unpack-args-sim n c ih (q ∷ q2 ∷ qs) sup x v i so sv =
               let ls4 = sms.7 ∙ ls3 in
               let rc = unpack-args-sim n c ih (q2 ∷ qs) sup.1 x v (lw.sat_add i 1) (some sbs.0) (some sv4) sbs.1 in
               let rr = rc.1 post lin m4 s4 is h sms.4 (grind (room, lv4))
-                (room-at c FN FN m m4 s s4 rm (λ lt. grind) ls4 (grind (unpack-len n q ev s2))) lab
+                (room-at c FN FN m m4 s s4 rm (λ lt. grind) ls4 (grind only (invoke-len (bytes "getfield") (pv ∷ int 2 ∷ []) s3, unpack-len n q ev s2, invoke-len (bytes "getfield") (pv ∷ int 1 ∷ []) s1, invoke-len (bytes "indexed_iterate") (v ∷ int i ∷ rv.state_vals sv) s))) lab
                 (stable-later lin x (J - 1) (count (lw.Build.items sbs.1) + 1 - 1) m m4 v st.0 (grind (c-re, c-b2, c-st)) kp4,
                  (stable-later lin sbs.0 (count (lw.Build.items b2) + 2 - 1) (count (lw.Build.items sbs.1) + 1 - 1) m4 m4 sv4 sms.3 (grind (c-st)) (λ t lt. refl), tt)) in
               sim-then lin lp J (count (lw.Build.items sbs.1) + 1) Je lw.nothing_op m m4 (sm1.0 + sm2.0 + smu.0 + sms.0)
