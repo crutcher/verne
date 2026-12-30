@@ -143,7 +143,7 @@ For lowering's proofs, which run one segment of lowered code at a time: `Rattle.
 ## Exported lemmas (`lemmas/Plain.antt`, #1637)
 
 Code walked from no open handler (RFC 02, after napes's): `Rattle.eval.specs.Lemmas.Plain`. Lowering's
-simulation is by `plain_walk`.
+simulation was by `plain_walk`; since #3710 it is by `Catching.antt`'s `around`.
 
 | Name | Says |
 |---|---|
@@ -151,6 +151,17 @@ simulation is by `plain_walk`.
 | `plain-ends`, `run_from-plain` | From no open handler, a plain walk that ends with an outcome is a walk, and a run, that ends so. |
 | `Same k`, `same-bind`, `same-each`, `same-cond`, `same-s_step` | `k` leaves the handlers as they were; built from parts, as `Trace.antt`'s `Blind`; every statement but `enter` and `leave` does (a new statement needs one line in `same-s_step`). |
 | `step-shut` | From no open handler, a step that is no `enter` leaves none open. |
+
+## Exported lemmas (`lemmas/Replies.antt`, `lemmas/Catching.antt`, #3710)
+
+Code run under a stream of replies to its writes (`Binding.stream`), event `k` of the trace answered by reply `k`.
+
+| Name | Says |
+|---|---|
+| `heard_step ws ci i st m` | One statement's step, a write of its own that the stream fails throwing from it (`Binding.fails_since`). `step_with-heard`: the recursion's driver through `stream` runs it so. |
+| `above ws d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
+| `around ws ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
+| `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, with the replies past its trace left. |
 
 ## Exported lemmas (`lemmas/Machine.antt`, #921)
 
