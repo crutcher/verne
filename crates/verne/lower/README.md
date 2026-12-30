@@ -586,6 +586,21 @@ programs' 78 statements, each the tool's answer, under the declarations before i
 kernel's `chk_top`, so the measurement's mirror stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
 `≤`, so `lower` names `util/normalize` directly.
 
+## Exported lemmas (`lemmas/EquivariantReval.antt`, #3540, layer A4d)
+
+`reval`'s run commutes with renaming its versions, over the world asks' replies it took:
+`Rattle.lower.specs.Lemmas.EquivariantReval`, with eval's kit (`EquivariantTree`'s `Hyp`, `Over`). Hypotheses:
+eval's `Hyp` (`StrictMono σ`, `σ 0 ≡ 0`, `TailShift`), room at the run's last version, and an aged store at the
+start (a builtin's newest version grows only from one, `AgedRun.run_builtin-keeps`).
+
+| Name | Says |
+|---|---|
+| `rn_rstate`, `rflow`, `rn_ctx`, `RO`, `RH` | The state renamed (its process, its version, its asks replaced), a flow's thrown exception, the context's caught exception; the invariant, from an aged store to one, and a part's law. |
+| `rleaf`, `rsame`, `rpure`, `rcond`, `rext`, `rthen`, `rmap`, `rpre`, `rbind`, `rsplit`, `rview`, `rthen_r`, `rvals` | The kit over reval's flows. |
+| `world_r-over`, `builtin-over`, `invoke-over`, `call_vals-over`, `store-over`, `declare-over` | A world ask (the reply taken again), a builtin, a global stored or declared. |
+| `kw-over`, `call-over`, `node-over`, `while-over`, `for-over`, `catch-over`, `finally-over`, `destructure-over` | Every form. |
+| `reval-over`, `reval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `reval f (rn_ctx σ c) r (rn_rstate σ (taken ++ rest) s) ≡ (rflow σ fl, rn_rstate σ rest s')`. |
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,

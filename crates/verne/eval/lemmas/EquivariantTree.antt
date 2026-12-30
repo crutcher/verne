@@ -1,0 +1,825 @@
+-- The tree evaluator's run commutes with renaming its versions, over the replies it took (#3540, layer A4d;
+-- ADR 0010 case 0008): from a state renamed by a strictly increasing `σ` that fixes 0, the run whose asks are
+-- answered by the replies the first run took (`taken`), then by anything (`rest`), ends as the first run ends,
+-- renamed, with `rest` left. A reply is the same in both runs, though the renamed run asks with a renamed
+-- version: a stream doesn't know what it is asked (`Foreign.feed-replay`). `EquivariantRun.antt` is the
+-- machine's law; reval's is `lower/lemmas/EquivariantReval.antt`.
+--
+-- - **The kit, for any state with a version** (`Hyp`, `Over`): an action, its renamed copy (`k σ`, from the state
+--   renamed with the replies given, `rs σ fs`), the version growing, the replies it took, and the law. Its rules:
+--   `over-leaf` (an action that asks nothing), `over-pure`, `over-cond`, `over-bind`, `over-then`, `over-map`,
+--   `over-pre` (a change of the state before an action).
+-- - **The tree evaluator's state renamed** (`rn_binding`, `rn_tstate`: each binding's opened version, the
+--   version it runs at, the newest, the seals and the definitions' table; its asks replaced), and as a store
+--   (`state_rnview`: A4b's `RnView`, whose builtins then commute, `run_builtin_at-rn`).
+-- - **Why `σ 0 ≡ 0`** (in `Hyp`, and only there): the trees need it and the machine doesn't, because
+--   `Eval.state_globals` puts `Process.module_globals` (live from 0) into the tree's view of the store unrenamed,
+--   as A2's module writers (`put_initial-rn`, `module_globals-rn`) take it. It is to go everywhere at once, by an
+--   invariant that no state holds version 0.
+-- - **The asks** (`world_t-over`): the reply the run took is taken again.
+-- - **Every form** (`seq-over` to `node-over`, a declaration with `declare_t-rn`) and **the law** (`eval-over`), by
+--   induction on the fuel; as a renaming of the run, `eval-rn`.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌^◌, ◌-◌
+from native.List use length, get_or
+from native.Bool use ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append, append_assoc
+from std.Option use Option, some, none, map as opt_map
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from Rattle.facts.specs.Lemmas.Mono use StrictMono, TailShift, tail-up, tail-suc, room-down, mono-ge
+from Rattle.facts.specs.Lemmas.State use Step, done, stop, bind_step, bind_split
+from Rattle.facts.specs.Lemmas.Lens use zoom
+from Rattle.base.specs use Value, Exception, Outcome, OutcomeP, ok, thrown, not_callable, nothing, bool, type_error, refused, unsupported, stack_overflow
+from Rattle.eval.specs.Process use Defs, Event, constant
+use Rattle.eval.specs.Process as pr
+use Rattle.eval.specs.Eval as tv
+use Rattle.eval.specs.Foreign as fx
+use Rattle.eval.specs.Binding as bd
+use Rattle.eval.specs.Reflect as rf
+from Rattle.eval.specs.Lemmas.Renaming use rn_exc, rn_out, rn_defs, rn_seals, rn_global, rn_globals, module_globals-rn
+from Rattle.eval.specs.Lemmas.EquivariantCalls use RnView, run_builtin_at-rn, cond-par, unv-fix, not_callable-fix, bare_ctor-fix, apply_type_d-fix,
+    apply_type_d-rn, kw_call-unv
+from Rattle.eval.specs.Lemmas.Renaming use bare_ctor-rn
+from Rattle.eval.specs.Lemmas.Unversioned use unv
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Ops as ops
+use Rattle.eval.specs.Modules as md
+use Rattle.eval.specs.Construct as cs
+from Rattle.ast.specs use Expr, Lit, lit, sym as esym, head, kw as ekw, named, quoted, app, global_ref, literal_power
+from Rattle.ast.specs use int as lit_int, float as lit_float, bool as lit_bool, str as lit_str, char as lit_char, nothing as lit_nothing
+from Rattle.syntax.types use tree-Head as Head, Toplevel, Block, Call, Comparison, Token as HeadToken
+from Rattle.lexer.types use Eq, AmpAmp, BarBar
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.facts.specs.Lemmas.State use split_step
+from Rattle.eval.specs.Lemmas.Unversioned use cond-unv1
+from text.TextBytes use bytes
+use Rattle.eval.specs.Keywords as kw
+use Rattle.eval.specs.NamedTuples as ntt
+from Rattle.lexer.specs.Lex use same
+from Rattle.dispatch.specs use since
+
+-- ---- The kit
+
+-- What a renaming must be at a run's start, at version `v`: strictly increasing, fixing 0, and one by one past `v`.
+abbrev pub Hyp : (ℕ → ℕ) → ℕ → Type 0
+Hyp σ v = StrictMono σ × (σ 0 ≡ 0) × TailShift v σ
+
+-- An outcome renamed: its exception, as `rn_out` (`ro-out`); a value carries no version.
+abbrev pub ro : {A : Type 0} → (ℕ → ℕ) → OutcomeP A → OutcomeP A
+ro σ (done a) = done a
+ro σ (stop e) = stop (rn_exc σ e)
+
+pub ro-out : (σ : ℕ → ℕ) (o : Outcome) → rn_out σ o ≡ ro σ o
+ro-out σ (done v) = refl
+ro-out σ (stop e) = refl
+
+-- **An action over the replies it took:** from state `s`, the action ends at `y` (its version not lower); and from
+-- `s` renamed by any `σ` it can start with (`Hyp`, and room after its end), with the replies it took first and
+-- then any `rest`, the renamed action `k σ` ends at `y` renamed, with `rest` left.
+pub record Over (S X : Type 0) (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (k : (ℕ → ℕ) → S → X × S) (s : S) (y : X × S) : Type 0 where
+  pub grows : V s ≤ V y.1
+  pub taken : List fx.Reply
+  pub law : (σ : ℕ → ℕ) → Hyp σ (V s) → suc (σ (V y.1)) < 2 ^ 64 → (rest : List fx.Reply)
+    → k σ (rs σ (taken ++ rest) s) ≡ (rx σ y.0, rs σ rest y.1)
+
+pub le-self : (n : ℕ) → n ≤ n
+le-self n = omega
+
+pub le-tr : (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+le-tr a b c x y = omega
+
+-- An action that asks nothing: it takes no reply.
+pub over-leaf : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (k : (ℕ → ℕ) → S → X × S) (s : S) (y : X × S) → V s ≤ V y.1
+    → ((σ : ℕ → ℕ) → Hyp σ (V s) → suc (σ (V y.1)) < 2 ^ 64 → (fs : List fx.Reply) → k σ (rs σ fs s) ≡ (rx σ y.0, rs σ fs y.1))
+    → Over S X V rs rx k s y
+over-leaf V rs rx k s y g l = record { grows = g; taken = []; law = λ σ h rm rest. l σ h rm rest }
+
+-- A result its own renaming, the state kept.
+pub over-pure : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (x : X) (s : S) → ((σ : ℕ → ℕ) → x ≡ rx σ x) → Over S X V rs rx (λ σ t. (x, t)) s (x, s)
+over-pure V rs rx x s fx0 = over-leaf V rs rx (λ σ t. (x, t)) s (x, s) (le-self (V s)) (λ σ h rm fs. ap (λ z. (z, rs σ fs s)) (fx0 σ))
+
+-- A `cond` of two actions.
+pub over-cond : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (c : Bool) (k1 k2 : (ℕ → ℕ) → S → X × S) (s : S) (y1 y2 : X × S)
+    → Over S X V rs rx k1 s y1 → Over S X V rs rx k2 s y2 → Over S X V rs rx (λ σ t. cond c (k1 σ t) (k2 σ t)) s (cond c y1 y2)
+over-cond V rs rx true k1 k2 s y1 y2 o1 o2 = o1
+over-cond V rs rx false k1 k2 s y1 y2 o1 o2 = o2
+
+-- The same action at the same end, reached another way.
+pub over-at : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (k : (ℕ → ℕ) → S → X × S) (s : S) (y y' : X × S) → y ≡ y' → Over S X V rs rx k s y → Over S X V rs rx k s y'
+over-at {S} {X} V rs rx k s y y' e o = subst (λ z. Over S X V rs rx k s z) e o
+
+-- **A bind:** the first action's replies, then the second's from where the first ended; none after a stop.
+pub over-bind : {S A B : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S)
+    (m : (ℕ → ℕ) → S → OutcomeP A × S) (s : S) (y1 : OutcomeP A × S)
+    (K : (ℕ → ℕ) → A → S → OutcomeP B × S) (k : A → S → OutcomeP B × S)
+    → Over S (OutcomeP A) V rs (λ σ. ro σ) m s y1
+    → ((a : A) → y1.0 ≡ done a → Over S (OutcomeP B) V rs (λ σ. ro σ) (λ σ. K σ a) y1.1 (k a y1.1))
+    → Over S (OutcomeP B) V rs (λ σ. ro σ) (λ σ t. bind_step (m σ t) (K σ)) s (bind_step y1 k)
+over-bind {S} {A} {B} V rs m s y1 K k o1 ok2 = elim y1.0 as (λ c. y1.0 ≡ c
+    → Over S (OutcomeP B) V rs (λ σ. ro σ) (λ σ t. bind_step (m σ t) (K σ)) s (bind_step y1 k)) [
+  | done a ↦ λ e.
+      let o2 = ok2 a e in
+      let y2 = k a y1.1 in
+      let b : y2 ≡ bind_step y1 k = ap (λ c. bind_step (c, y1.1) k) (sym e) in
+      over-at V rs (λ σ. ro σ) (λ σ t. bind_step (m σ t) (K σ)) s y2 (bind_step y1 k) b (record {
+        grows = le-tr (V s) (V y1.1) (V y2.1) (Over.grows o1) (Over.grows o2);
+        taken = Over.taken o1 ++ Over.taken o2;
+        law = λ σ h rm rest.
+          let rm1 : suc (σ (V y1.1)) < 2 ^ 64 = room-down σ h.0 (V y1.1) (V y2.1) (Over.grows o2) rm in
+          let h2 : Hyp σ (V y1.1) = (h.0, h.1, tail-up (V s) (V y1.1) σ (Over.grows o1) h.2) in
+          let a0 : bind_step (m σ (rs σ ((Over.taken o1 ++ Over.taken o2) ++ rest) s)) (K σ)
+              ≡ bind_step (m σ (rs σ (Over.taken o1 ++ (Over.taken o2 ++ rest)) s)) (K σ)
+            = ap (λ z. bind_step (m σ (rs σ z s)) (K σ)) (append_assoc (Over.taken o1) (Over.taken o2) rest) in
+          let a1 = ap (λ z. bind_step z (K σ)) (Over.law o1 σ h rm1 (Over.taken o2 ++ rest)) in
+          let a2 = ap (λ c. bind_step (ro σ c, rs σ (Over.taken o2 ++ rest) y1.1) (K σ)) e in
+          a0 ∙ a1 ∙ a2 ∙ Over.law o2 σ h2 rm rest;
+      })
+  | stop x ↦ λ e.
+      let b : (stop x, y1.1) ≡ bind_step y1 k = ap (λ c. bind_step (c, y1.1) k) (sym e) in
+      over-at V rs (λ σ. ro σ) (λ σ t. bind_step (m σ t) (K σ)) s (stop x, y1.1) (bind_step y1 k) b (record {
+        grows = Over.grows o1;
+        taken = Over.taken o1;
+        law = λ σ h rm rest.
+          let a1 = ap (λ z. bind_step z (K σ)) (Over.law o1 σ h rm rest) in
+          let a2 = ap (λ c. bind_step (ro σ c, rs σ rest y1.1) (K σ)) e in
+          a1 ∙ a2;
+      })
+] refl
+
+-- **A result passed on:** the second action, from the renamed result, after the first.
+pub over-then : {S X Y : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X) (ry : (ℕ → ℕ) → Y → Y)
+    (m : (ℕ → ℕ) → S → X × S) (s : S) (y1 : X × S) (K : (ℕ → ℕ) → X → S → Y × S) (k : X → S → Y × S)
+    → Over S X V rs rx m s y1 → Over S Y V rs ry (λ σ. K σ (rx σ y1.0)) y1.1 (k y1.0 y1.1)
+    → Over S Y V rs ry (λ σ t. K σ (m σ t).0 (m σ t).1) s (k y1.0 y1.1)
+over-then V rs rx ry m s y1 K k o1 o2 = record {
+  grows = le-tr (V s) (V y1.1) (V (k y1.0 y1.1).1) (Over.grows o1) (Over.grows o2);
+  taken = Over.taken o1 ++ Over.taken o2;
+  law = λ σ h rm rest.
+    let rm1 : suc (σ (V y1.1)) < 2 ^ 64 = room-down σ h.0 (V y1.1) (V (k y1.0 y1.1).1) (Over.grows o2) rm in
+    let h2 : Hyp σ (V y1.1) = (h.0, h.1, tail-up (V s) (V y1.1) σ (Over.grows o1) h.2) in
+    let a0 = ap (λ z. K σ (m σ (rs σ z s)).0 (m σ (rs σ z s)).1) (append_assoc (Over.taken o1) (Over.taken o2) rest) in
+    let a1 = ap (λ z. K σ z.0 z.1) (Over.law o1 σ h rm1 (Over.taken o2 ++ rest)) in
+    a0 ∙ a1 ∙ Over.law o2 σ h2 rm rest;
+}
+
+-- **A result mapped**, by a map that commutes with the renaming.
+pub over-map : {S X Y : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X) (ry : (ℕ → ℕ) → Y → Y)
+    (m : (ℕ → ℕ) → S → X × S) (s : S) (y1 : X × S) (f : X → Y) → ((σ : ℕ → ℕ) (x : X) → f (rx σ x) ≡ ry σ (f x))
+    → Over S X V rs rx m s y1 → Over S Y V rs ry (λ σ t. (f (m σ t).0, (m σ t).1)) s (f y1.0, y1.1)
+over-map V rs rx ry m s y1 f fr o = record {
+  grows = Over.grows o;
+  taken = Over.taken o;
+  law = λ σ h rm rest. ap (λ z. (f z.0, z.1)) (Over.law o σ h rm rest) ∙ ap (λ z. (z, rs σ rest y1.1)) (fr σ y1.0);
+}
+
+-- **A change of the state before an action**, which commutes with the renaming.
+pub over-pre : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (g : S → S) (k : (ℕ → ℕ) → S → X × S) (s : S) (y : X × S) → V s ≤ V (g s)
+    → ((σ : ℕ → ℕ) → Hyp σ (V s) → suc (σ (V (g s))) < 2 ^ 64 → (fs : List fx.Reply) → g (rs σ fs s) ≡ rs σ fs (g s))
+    → Over S X V rs rx k (g s) y → Over S X V rs rx (λ σ t. k σ (g t)) s y
+over-pre V rs rx g k s y gr gc o = record {
+  grows = le-tr (V s) (V (g s)) (V y.1) gr (Over.grows o);
+  taken = Over.taken o;
+  law = λ σ h rm rest.
+    let rmg : suc (σ (V (g s))) < 2 ^ 64 = room-down σ h.0 (V (g s)) (V y.1) (Over.grows o) rm in
+    let h2 : Hyp σ (V (g s)) = (h.0, h.1, tail-up (V s) (V (g s)) σ gr h.2) in
+    ap (k σ) (gc σ h rmg (Over.taken o ++ rest)) ∙ Over.law o σ h2 rm rest;
+}
+
+-- ---- The tree evaluator's state, renamed
+
+-- A binding renamed: the version its partition opens at.
+abbrev pub rn_binding : (ℕ → ℕ) → tv.Binding → tv.Binding
+rn_binding σ g = record g { opened = σ (tv.Binding.opened g) }
+
+-- The state renamed, its asks replaced by `fs`: the bindings, the version it runs at, the newest, the seals and the
+-- definitions' table. Its trace, heap and replies to writes carry no version.
+abbrev pub rn_tstate : (ℕ → ℕ) → List fx.Reply → tv.State → tv.State
+rn_tstate σ fs s = record s { globals = map (rn_binding σ) (tv.State.globals s); defs = rn_defs σ (tv.State.defs s); at = σ (tv.State.at s);
+  version = σ (tv.State.version s); seals = rn_seals σ (tv.State.seals s); asks = fs }
+
+-- An action of the tree evaluator over the replies it took.
+abbrev pub TOver : {X : Type 0} → ((ℕ → ℕ) → X → X) → ((ℕ → ℕ) → tv.State → X × tv.State) → tv.State → X × tv.State → Type 0
+TOver {X} rx k s y = Over tv.State X tv.State.version rn_tstate rx k s y
+
+-- ---- The state's reads and writes, renamed
+
+pub fresh-rn : (σ : ℕ → ℕ) (n : List ℕ) (gs : List tv.Binding) → tv.fresh n (map (rn_binding σ) gs) ≡ tv.fresh n gs
+fresh-rn σ n [] = refl
+fresh-rn σ n (g ∷ gs) = ap (λ z. cond (same (tv.Binding.name g) n) false z) (fresh-rn σ n gs)
+
+pub lookup-rn : (σ : ℕ → ℕ) (n : List ℕ) (gs : List tv.Binding) → tv.lookup n (map (rn_binding σ) gs) ≡ tv.lookup n gs
+lookup-rn σ n [] = refl
+lookup-rn σ n (g ∷ gs) = ap (λ z. cond (same (tv.Binding.name g) n) (tv.Binding.value g) z) (lookup-rn σ n gs)
+
+-- A global set at a stamp: its new binding opens one past it, which `σ` moves by one.
+pub bind-rn : (σ : ℕ → ℕ) (w : ℕ) (n : List ℕ) (v : Value) (gs : List tv.Binding) → σ (suc w) ≡ suc (σ w)
+    → tv.bind (σ w) n v (map (rn_binding σ) gs) ≡ map (rn_binding σ) (tv.bind w n v gs)
+bind-rn σ w n v [] sh = ap (λ o. record { name = n; value = some v; opened = o } ∷ []) (sym sh)
+bind-rn σ w n v (g ∷ gs) sh =
+  cond-par (map (rn_binding σ)) (same (tv.Binding.name g) n)
+    (record { name = tv.Binding.name g; value = some v; opened = tv.Binding.opened g } ∷ gs)
+    (record { name = tv.Binding.name g; value = some v; opened = σ (tv.Binding.opened g) } ∷ map (rn_binding σ) gs)
+    (g ∷ tv.bind w n v gs) (rn_binding σ g ∷ tv.bind (σ w) n v (map (rn_binding σ) gs))
+    refl (ap (λ z. rn_binding σ g ∷ z) (bind-rn σ w n v gs sh))
+
+pub declb-rn : (σ : ℕ → ℕ) (w : ℕ) (n : List ℕ) (gs : List tv.Binding) → σ (suc w) ≡ suc (σ w)
+    → tv.declb (σ w) n (map (rn_binding σ) gs) ≡ map (rn_binding σ) (tv.declb w n gs)
+declb-rn σ w n gs sh =
+  let f = fresh-rn σ n gs in
+  let ap0 : map (rn_binding σ) gs ++ (record { name = n; value = none; opened = suc (σ w) } ∷ [])
+      ≡ map (rn_binding σ) (gs ++ (record { name = n; value = none; opened = suc w } ∷ []))
+    = ap (λ o. map (rn_binding σ) gs ++ (record { name = n; value = none; opened = o } ∷ [])) (sym sh)
+      ∙ sym (map-append (rn_binding σ) gs (record { name = n; value = none; opened = suc w } ∷ [])) in
+  ap (λ c. cond c (map (rn_binding σ) gs ++ (record { name = n; value = none; opened = suc (σ w) } ∷ [])) (map (rn_binding σ) gs)) f
+    ∙ cond-par (map (rn_binding σ)) (tv.fresh n gs) (gs ++ (record { name = n; value = none; opened = suc w } ∷ []))
+        (map (rn_binding σ) gs ++ (record { name = n; value = none; opened = suc (σ w) } ∷ [])) gs (map (rn_binding σ) gs) ap0 refl
+
+pub globals_of-rn : (σ : ℕ → ℕ) (gs : List tv.Binding) → tv.globals_of (map (rn_binding σ) gs) ≡ rn_globals σ (tv.globals_of gs)
+globals_of-rn σ [] = refl
+globals_of-rn σ (g ∷ gs) = ap (λ z. rn_global σ (record { name = tv.Binding.name g; part = record { live = since (tv.Binding.opened g);
+  kind = pr.typed_p pr.any_handle }; older = []; cell = tv.Binding.value g }) ∷ z) (globals_of-rn σ gs)
+
+-- Main's bindings as a store holds them: its module constants, live from 0, then the state's.
+pub state_globals-rn : (σ : ℕ → ℕ) → σ 0 ≡ 0 → (fs : List fx.Reply) (s : tv.State)
+    → tv.state_globals (rn_tstate σ fs s) ≡ rn_globals σ (tv.state_globals s)
+state_globals-rn σ z fs s =
+  let gs = tv.State.globals s in
+  let a = map-append (rn_global σ) pr.module_globals (tv.globals_of gs) in
+  let b = ap (λ w. w ++ rn_globals σ (tv.globals_of gs)) (module_globals-rn σ z) in
+  let c = ap (λ w. pr.module_globals ++ w) (sym (globals_of-rn σ gs)) in
+  sym (a ∙ b ∙ c)
+
+-- Room in the renamed state, and so in the state (`σ` is at least the identity).
+pub t_room-rn : (σ : ℕ → ℕ) (fs : List fx.Reply) (s : tv.State) → suc (σ (tv.State.version s)) < 2 ^ 64 → tv.t_room (rn_tstate σ fs s) ≡ true
+t_room-rn σ fs s rm = grind (rm)
+
+pub t_room-of : (σ : ℕ → ℕ) → StrictMono σ → (s : tv.State) → suc (σ (tv.State.version s)) < 2 ^ 64 → tv.t_room s ≡ true
+t_room-of σ mo s rm = let g = mono-ge σ mo (tv.State.version s) in grind (rm, g)
+
+-- A global set (`set_global`), renamed: one past the newest is moved by one, and there is room.
+pub set_global-rn : (σ : ℕ → ℕ) → StrictMono σ → (fs : List fx.Reply) (n : List ℕ) (x : Value) (s : tv.State)
+    → σ (suc (tv.State.version s)) ≡ suc (σ (tv.State.version s)) → suc (σ (tv.State.version s)) < 2 ^ 64
+    → tv.set_global n x (rn_tstate σ fs s) ≡ rn_tstate σ fs (tv.set_global n x s)
+set_global-rn σ mo fs n x s sh rm =
+  let r1 = t_room-rn σ fs s rm in
+  let r0 = t_room-of σ mo s rm in
+  let f = fresh-rn σ n (tv.State.globals s) in
+  let bd0 = bind-rn σ (tv.State.version s) n x (tv.State.globals s) sh in
+  grind (r0, r1, f, bd0, sh)
+
+pub set_global-grows : (n : List ℕ) (x : Value) (s : tv.State) → tv.State.version s ≤ tv.State.version (tv.set_global n x s)
+set_global-grows n x s = elim (tv.fresh n (tv.State.globals s) && tv.t_room s) as (λ c. tv.fresh n (tv.State.globals s) && tv.t_room s ≡ c
+    → tv.State.version s ≤ tv.State.version (tv.set_global n x s)) [
+  | true ↦ λ e. rw (e) omega
+  | false ↦ λ e. rw (e) omega
+] refl
+
+-- A failed write's `IOError` carries no version.
+pub throws-fix : (σ : ℕ → ℕ) (w : bd.Wrote) → opt_map (rn_exc σ) (bd.throws w) ≡ bd.throws w
+throws-fix σ bd.wrote = refl
+throws-fix σ (bd.failed a c) = refl
+
+pub first_fix : (σ : ℕ → ℕ) (o r : Option Exception) → opt_map (rn_exc σ) o ≡ o → opt_map (rn_exc σ) r ≡ r
+    → opt_map (rn_exc σ) (elim o [ | none ↦ r | some y ↦ some y ]) ≡ elim o [ | none ↦ r | some y ↦ some y ]
+first_fix σ none r ho hr = hr
+first_fix σ (some y) r ho hr = ho
+
+pub failed_at-fix : (σ : ℕ → ℕ) (ws : List bd.Wrote) (k : ℕ) (es : List Event) → opt_map (rn_exc σ) (bd.failed_at ws k es) ≡ bd.failed_at ws k es
+failed_at-fix σ ws k [] = refl
+failed_at-fix σ ws k (e ∷ es) =
+  first_fix σ (bd.throws (bd.lawful e (get_or ws k bd.wrote))) (bd.failed_at ws (suc k) es) (throws-fix σ (bd.lawful e (get_or ws k bd.wrote)))
+    (failed_at-fix σ ws (suc k) es)
+
+pub fails-fix : (σ : ℕ → ℕ) (ws : List bd.Wrote) (k : ℕ) (es : List Event) → opt_map (rn_exc σ) (bd.fails ws k es) ≡ bd.fails ws k es
+fails-fix σ [] k es = refl
+fails-fix σ (w ∷ ws) k es = failed_at-fix σ (w ∷ ws) k es
+
+-- A print told: the write's failure renamed is itself (`write_failed` carries no version), the trace the same.
+pub told-rn : (σ : ℕ → ℕ) (fs : List fx.Reply) (ws : List ℕ) (s : tv.State)
+    → tv.told ws (rn_tstate σ fs s) ≡ (opt_map (rn_exc σ) (tv.told ws s).0, rn_tstate σ fs (tv.told ws s).1)
+told-rn σ fs ws s = ap (λ o. (o, tv.emit (rn_tstate σ fs s) ws)) (sym (fails-fix σ (tv.State.replies s) (length (tv.State.trace s)) (pr.wrote ws)))
+
+-- **The tree evaluator's state as a renamable store** (A4b's `RnView`), its asks any `fs`.
+pub state_rnview : (σ : ℕ → ℕ) → StrictMono σ → σ 0 ≡ 0 → (fs : List fx.Reply) → RnView tv.State σ tv.state_view (rn_tstate σ fs)
+state_rnview σ mo z fs = record {
+  get_dh = λ s. refl;
+  set_dh = λ q s. refl;
+  seals = λ s. refl;
+  main_globals = λ s. state_globals-rn σ z fs s;
+  user_modules = λ s. refl;
+  base_globals = λ s. refl;
+  main_pairs = λ s. refl;
+  world = λ s. refl;
+  assign_global = λ k n x s sh rm. set_global-rn σ mo fs n x s sh rm;
+  store_typed = λ a s sh rm. refl;
+  write_printed = λ ws s. told-rn σ fs ws s;
+}
+
+-- ---- The builtins and the asks
+
+-- A builtin on the tree evaluator's state keeps its version or advances it (a global set).
+pub builtin-grows : (r : ℕ) (n : List ℕ) (vs : List Value) (s : tv.State)
+    → tv.State.version s ≤ tv.State.version (rf.run_builtin_at tv.state_view r n vs s).1
+builtin-grows r n vs s =
+  let G : Type 0 = tv.State.version s ≤ tv.State.version (rf.run_builtin_at tv.state_view r n vs s).1 in
+  let v = tv.State.version s in
+  let gs = tv.state_globals s in
+  elim (b.proc_op (b.op_of n)) as (λ c. b.proc_op (b.op_of n) ≡ c → G) [
+    | true ↦ λ e. elim (ops.is_get_world_counter (b.op_of n)) as (λ c. ops.is_get_world_counter (b.op_of n) ≡ c → G) [
+        | true ↦ λ wc. rw (e, wc) (le-self v)
+        | false ↦ λ wc. elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c → G) [
+            | true ↦ λ mc. elim (md.typed_target (b.op_of n) vs gs) as (λ o. md.typed_target (b.op_of n) vs gs ≡ o → G) [
+                | some a ↦ λ et. rw (e, wc, mc, et) (le-self v)
+                | none ↦ λ et. elim (md.module_store (b.op_of n) vs gs []) as (λ o. md.module_store (b.op_of n) vs gs [] ≡ o → G) [
+                    | some a ↦ λ ms. rw (e, wc, mc, et, ms) (set_global-grows a.1 a.2 s)
+                    | none ↦ λ ms. rw (e, wc, mc, et, ms) (le-self v)
+                  ] refl
+              ] refl
+            | false ↦ λ mc. rw (e, wc, mc) (le-self v)
+          ] refl
+      ] refl
+    | false ↦ λ e. elim (rf.heap_args (Defs.decls (tv.State.defs s)) (tv.State.heap s) n vs)
+        as (λ o. rf.heap_args (Defs.decls (tv.State.defs s)) (tv.State.heap s) n vs ≡ o → G) [
+          | some ws ↦ λ hh. rw (e, hh) (le-self v)
+          | none ↦ λ hh. rw (e, hh) (le-self v)
+        ] refl
+  ] refl
+
+-- The world's reply carries no version.
+pub world_outcome-fix : (σ : ℕ → ℕ) (r : fx.Reply) → fx.world_outcome r ≡ ro σ (fx.world_outcome r)
+world_outcome-fix σ (fx.number k) = refl
+world_outcome-fix σ r = refl
+
+-- **The world ask** (`Base.get_world_counter()`): the reply the run took, taken again, though asked with the
+-- renamed version (`feed-replay`).
+pub world_t-over : (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.world_t) s (tv.world_t s)
+world_t-over s =
+  let n = length (tv.State.heap s) in
+  let v = tv.State.version s in
+  let g = (fx.feed (tv.State.asks s, n) (fx.world v)).0 in
+  record {
+    grows = le-self v;
+    taken = g ∷ [];
+    law = λ σ h rm rest.
+      ap (λ p. (fx.world_outcome p.0, tv.with_asks p.1.0 (rn_tstate σ (g ∷ rest) s))) (fx.feed-replay (tv.State.asks s) rest n v (σ v))
+        ∙ ap (λ o. (o, rn_tstate σ rest (tv.world_t s).1)) (world_outcome-fix σ g);
+  }
+
+-- A `cond` whose arms need its test.
+pub over-cond-dep : {S X : Type 0} (V : S → ℕ) (rs : (ℕ → ℕ) → List fx.Reply → S → S) (rx : (ℕ → ℕ) → X → X)
+    (c : Bool) (k1 k2 : (ℕ → ℕ) → S → X × S) (s : S) (y1 y2 : X × S)
+    → (c ≡ true → Over S X V rs rx k1 s y1) → (c ≡ false → Over S X V rs rx k2 s y2) → Over S X V rs rx (λ σ t. cond c (k1 σ t) (k2 σ t)) s (cond c y1 y2)
+over-cond-dep V rs rx true k1 k2 s y1 y2 o1 o2 = o1 refl
+over-cond-dep V rs rx false k1 k2 s y1 y2 o1 o2 = o2 refl
+
+-- A builtin that isn't the world ask: A4b's law on the renamable state.
+pub builtin-over : (n : List ℕ) (vs : List Value) (s : tv.State) → rf.world_ask n vs ≡ false
+    → TOver (λ σ. ro σ) (λ σ t. rf.run_builtin_at tv.state_view (tv.State.at t) n vs t) s (rf.run_builtin_at tv.state_view (tv.State.at s) n vs s)
+builtin-over n vs s wa =
+  let y = rf.run_builtin_at tv.state_view (tv.State.at s) n vs s in
+  let v = tv.State.version s in
+  let gr = builtin-grows (tv.State.at s) n vs s in
+  over-leaf tv.State.version rn_tstate (λ σ. ro σ) (λ σ t. rf.run_builtin_at tv.state_view (tv.State.at t) n vs t) s y gr
+    (λ σ h rm fs. run_builtin_at-rn σ h.0 tv.state_view (rn_tstate σ fs) (state_rnview σ h.0 h.1 fs) (tv.State.at s) n vs s wa
+        (tail-suc v σ h.2) (room-down σ h.0 v (tv.State.version y.1) gr rm)
+      ∙ ap (λ o. (o, rn_tstate σ fs y.1)) (ro-out σ y.0))
+
+-- A builtin called by name: the world ask, or any other.
+pub named_call-over : (n : List ℕ) (vs : List Value) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.named_call n vs) s (tv.named_call n vs s)
+named_call-over n vs s =
+  over-cond-dep tv.State.version rn_tstate (λ σ. ro σ) (rf.world_ask n vs) (λ σ. tv.world_t) (λ σ t. rf.run_builtin_at tv.state_view (tv.State.at t) n vs t) s
+    (tv.world_t s) (rf.run_builtin_at tv.state_view (tv.State.at s) n vs s) (λ e. world_t-over s) (λ e. builtin-over n vs s e)
+
+-- A result its own renaming, from the renamed state too.
+pub tpure : {X : Type 0} (rx : (ℕ → ℕ) → X → X) (x : X) (s : tv.State) → ((σ : ℕ → ℕ) → x ≡ rx σ x)
+    → TOver rx (λ σ t. (x, t)) s (x, s)
+tpure rx x s fx0 = over-pure tv.State.version rn_tstate rx x s fx0
+
+-- A type constructed on the definitions (`bare_ctor`), at the state's version.
+pub bare-over : (v : Value) (vs : List Value) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at t) q.0).0, ((cs.bare_ctor v vs (tv.State.at t) q.0).1, q.1))) t) s
+        (zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at s) q.0).0, ((cs.bare_ctor v vs (tv.State.at s) q.0).1, q.1))) s)
+bare-over v vs s =
+  let bc = cs.bare_ctor v vs (tv.State.at s) (tv.State.defs s) in
+  over-leaf tv.State.version rn_tstate (λ σ. ro σ)
+    (λ σ t. zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at t) q.0).0, ((cs.bare_ctor v vs (tv.State.at t) q.0).1, q.1))) t) s
+    (zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at s) q.0).0, ((cs.bare_ctor v vs (tv.State.at s) q.0).1, q.1))) s)
+    (le-self (tv.State.version s))
+    (λ σ h rm fs. ap (λ p. (p.0, tv.with_dh (p.1, tv.State.heap s) (rn_tstate σ fs s))) (bare_ctor-rn σ h.0 v vs (tv.State.at s) (tv.State.defs s))
+      ∙ ap (λ o. (o, rn_tstate σ fs (tv.with_dh (bc.1, tv.State.heap s) s))) (sym (bare_ctor-fix σ v vs (tv.State.at s) (tv.State.defs s)) ∙ ro-out σ bc.0))
+
+pub value_call_o : (v : Value) (vs : List Value) (o : Option (List ℕ)) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. elim o [
+          | some n ↦ tv.named_call n vs t
+          | none ↦ cond (cs.is_typ v) (zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at t) q.0).0, ((cs.bare_ctor v vs (tv.State.at t) q.0).1, q.1))) t) (thrown (not_callable v vs), t)
+        ]) s (elim o [
+          | some n ↦ tv.named_call n vs s
+          | none ↦ cond (cs.is_typ v) (zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at s) q.0).0, ((cs.bare_ctor v vs (tv.State.at s) q.0).1, q.1))) s) (thrown (not_callable v vs), s)
+        ])
+value_call_o v vs (some n) s = named_call-over n vs s
+value_call_o v vs none s =
+  over-cond tv.State.version rn_tstate (λ σ. ro σ) (cs.is_typ v)
+    (λ σ t. zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at t) q.0).0, ((cs.bare_ctor v vs (tv.State.at t) q.0).1, q.1))) t)
+    (λ σ t. (thrown (not_callable v vs), t)) s
+    (zoom tv.state_dh (λ q. ((cs.bare_ctor v vs (tv.State.at s) q.0).0, ((cs.bare_ctor v vs (tv.State.at s) q.0).1, q.1))) s)
+    (thrown (not_callable v vs), s)
+    (bare-over v vs s) (tpure (λ σ. ro σ) (thrown (not_callable v vs)) s (λ σ. ap (λ y. thrown y) (sym (not_callable-fix σ v vs))))
+
+-- A call of a value.
+pub value_call-over : (v : Value) (vs : List Value) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.value_call v vs) s (tv.value_call v vs s)
+value_call-over v vs s = value_call_o v vs (b.builtin_of v) s
+
+-- ---- The tree evaluator's forms
+
+-- An outcome that carries no version is its own renaming.
+pub fixo : (σ : ℕ → ℕ) (o : Outcome) → unv o ≡ true → o ≡ ro σ o
+fixo σ o h = sym (unv-fix σ o h) ∙ ro-out σ o
+
+pub base_name-unv : (n : List ℕ) → unv (md.base_name n) ≡ true
+base_name-unv n = grind
+
+pub unassigned-unv : (n : List ℕ) → unv (tv.unassigned n) ≡ true
+unassigned-unv n = grind
+
+pub read_var-unv : (n : List ℕ) (s : tv.State) → unv (tv.read_var n s) ≡ true
+read_var-unv n s =
+  let gs = tv.State.globals s in
+  let G : Type 0 = unv (tv.read_var n s) ≡ true in
+  elim (md.named_module n) as (λ o. md.named_module n ≡ o → G) [
+    | some m ↦ λ e. rw (e) refl
+    | none ↦ λ e. elim (tv.lookup n gs) as (λ o. tv.lookup n gs ≡ o → G) [
+        | some v ↦ λ l. rw (e, l) refl
+        | none ↦ λ l.
+            let p : tv.read_var n s ≡ cond (tv.fresh n gs) (md.base_name n) (tv.unassigned n) = rw (e, l) refl in
+            subst (λ o. unv o ≡ true) (sym p) (cond-unv1 (tv.fresh n gs) (md.base_name n) (tv.unassigned n) (base_name-unv n) (unassigned-unv n))
+      ] refl
+  ] refl
+
+pub read_var-rn : (σ : ℕ → ℕ) (fs : List fx.Reply) (n : List ℕ) (s : tv.State) → tv.read_var n (rn_tstate σ fs s) ≡ tv.read_var n s
+read_var-rn σ fs n s = rw (lookup-rn σ n (tv.State.globals s), fresh-rn σ n (tv.State.globals s)) refl
+
+-- A name read: Main's global or Base's; the bindings' versions aren't read.
+pub read-over : (n : List ℕ) (s : tv.State) → TOver (λ σ. ro σ) (λ σ t. (tv.read_var n t, t)) s (tv.read_var n s, s)
+read-over n s = over-leaf tv.State.version rn_tstate (λ σ. ro σ) (λ σ t. (tv.read_var n t, t)) s (tv.read_var n s, s) (le-self (tv.State.version s))
+  (λ σ h rm fs. ap (λ o. (o, rn_tstate σ fs s)) (read_var-rn σ fs n s ∙ fixo σ (tv.read_var n s) (read_var-unv n s)))
+
+pub lit-unv : (l : Lit) → unv (tv.lit_value l) ≡ true
+lit-unv (lit_int ng li) = grind
+lit-unv (lit_float sg ng sc) = grind
+lit-unv (lit_bool x) = refl
+lit-unv (lit_str x) = refl
+lit-unv (lit_char x) = refl
+lit-unv lit_nothing = refl
+
+-- What an evaluator of parts must do: every part over the replies it took.
+abbrev pub EvH : (Expr → tv.State → Outcome × tv.State) → Type 0
+EvH ev = (e : Expr) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. ev e) s (ev e s)
+
+pub tbind : {A B : Type 0} (m : (ℕ → ℕ) → tv.State → OutcomeP A × tv.State) (s : tv.State) (y1 : OutcomeP A × tv.State)
+    (K : (ℕ → ℕ) → A → tv.State → OutcomeP B × tv.State) (k : A → tv.State → OutcomeP B × tv.State)
+    → TOver (λ σ. ro σ) m s y1 → ((a : A) → y1.0 ≡ done a → TOver (λ σ. ro σ) (λ σ. K σ a) y1.1 (k a y1.1))
+    → TOver (λ σ. ro σ) (λ σ t. bind_step (m σ t) (K σ)) s (bind_step y1 k)
+tbind m s y1 K k o1 o2 = over-bind tv.State.version rn_tstate m s y1 K k o1 o2
+
+pub tcond : {X : Type 0} (rx : (ℕ → ℕ) → X → X) (c : Bool) (k1 k2 : (ℕ → ℕ) → tv.State → X × tv.State) (s : tv.State) (y1 y2 : X × tv.State)
+    → TOver rx k1 s y1 → TOver rx k2 s y2 → TOver rx (λ σ t. cond c (k1 σ t) (k2 σ t)) s (cond c y1 y2)
+tcond rx c k1 k2 s y1 y2 o1 o2 = over-cond tv.State.version rn_tstate rx c k1 k2 s y1 y2 o1 o2
+
+-- The state a statement after another starts from.
+pub next_of-rn : (σ : ℕ → ℕ) (fs : List fx.Reply) (top : Bool) (s : tv.State) → tv.next_of top (rn_tstate σ fs s) ≡ rn_tstate σ fs (tv.next_of top s)
+next_of-rn σ fs true s = refl
+next_of-rn σ fs false s = refl
+
+pub next_of-grows : (top : Bool) (s : tv.State) → tv.State.version s ≤ tv.State.version (tv.next_of top s)
+next_of-grows true s = le-self (tv.State.version s)
+next_of-grows false s = le-self (tv.State.version s)
+
+pub next-over : (top : Bool) (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (a : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. ev a (tv.next_of top t)) s (ev a (tv.next_of top s))
+next-over top ev H a s = over-pre tv.State.version rn_tstate (λ σ. ro σ) (tv.next_of top) (λ σ. ev a) s (ev a (tv.next_of top s))
+  (next_of-grows top s) (λ σ h rm fs. next_of-rn σ fs top s) (H a (tv.next_of top s))
+
+pub seq-over : (top : Bool) (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.seq top ev e) s (tv.seq top ev e s)
+seq-over top ev H (app f a) s =
+  tbind (λ σ. tv.seq top ev f) s (tv.seq top ev f s) (λ σ v s1. ev a (tv.next_of top s1)) (λ v s1. ev a (tv.next_of top s1))
+    (seq-over top ev H f s) (λ v e. next-over top ev H a (tv.seq top ev f s).1)
+seq-over top ev H other s = tpure (λ σ. ro σ) (ok nothing) s (λ σ. refl)
+
+pub values-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.values ev e) s (tv.values ev e s)
+values-over ev H (app (head h sp) c) s = tpure (λ σ. ro σ) (ok []) s (λ σ. refl)
+values-over ev H (app (app f c) a) s =
+  let y1 = tv.values ev (app f c) s in
+  tbind (λ σ. tv.values ev (app f c)) s y1
+    (λ σ vs s1. bind_step (ev a s1) (λ v s2. (ok (vs ++ (v ∷ [])), s2))) (λ vs s1. bind_step (ev a s1) (λ v s2. (ok (vs ++ (v ∷ [])), s2)))
+    (values-over ev H (app f c) s)
+    (λ vs e. tbind (λ σ. ev a) y1.1 (ev a y1.1) (λ σ v s2. (ok (vs ++ (v ∷ [])), s2)) (λ v s2. (ok (vs ++ (v ∷ [])), s2)) (H a y1.1)
+      (λ v e2. tpure (λ σ. ro σ) (ok (vs ++ (v ∷ []))) (ev a y1.1).1 (λ σ. refl)))
+values-over ev H other s = tpure (λ σ. ro σ) (ok []) s (λ σ. refl)
+
+-- ---- A keyword call (`kwcall`)
+
+pub prep_one-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (a : Expr) (kp : List tv.EArg × List tv.EArg) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.prep_one ev a kp) s (tv.prep_one ev a kp s)
+prep_one-over ev H a kp s =
+  tcond (λ σ. ro σ) (tv.is_atom (tv.arg_of a)) _ _ s _ _ (tpure (λ σ. ro σ) _ s (λ σ. refl))
+    (tbind _ s _ _ _ (H (tv.arg_of a) s) (λ v e. tpure (λ σ. ro σ) _ _ (λ σ. refl)))
+
+pub prep_e-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.prep_e ev e) s (tv.prep_e ev e s)
+prep_e-over ev H (app (head h sp) c) s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+prep_e-over ev H (app (app f c) a) s =
+  tbind _ s _ _ _ (prep_e-over ev H (app f c) s) (λ kp e. prep_one-over ev H a kp _)
+prep_e-over ev H other s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+
+pub atom_e-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (a : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.atom_e ev a) s (tv.atom_e ev a s)
+atom_e-over ev H (lit l sp) s = H (lit l sp) s
+atom_e-over ev H (esym n sp) s = H (esym n sp) s
+atom_e-over ev H other s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+
+pub cons_got-rn : (σ : ℕ → ℕ) (v : Value) (g : tv.Got) → tv.cons_got v (ro σ g) ≡ ro σ (tv.cons_got v g)
+cons_got-rn σ v (done vs) = refl
+cons_got-rn σ v (stop y) = refl
+
+pub args_e-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (xs : List tv.EArg) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.args_e ev xs) s (tv.args_e ev xs s)
+args_e-over ev H [] s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+args_e-over ev H (tv.enow v ∷ xs) s =
+  over-map tv.State.version rn_tstate (λ σ. ro σ) (λ σ. ro σ) (λ σ. tv.args_e ev xs) s (tv.args_e ev xs s) (tv.cons_got v)
+    (λ σ g. cons_got-rn σ v g) (args_e-over ev H xs s)
+args_e-over ev H (tv.elater a ∷ xs) s =
+  tbind _ s _ _ _ (atom_e-over ev H a s) (λ v e.
+    over-map tv.State.version rn_tstate (λ σ. ro σ) (λ σ. ro σ) (λ σ. tv.args_e ev xs) _ _ (tv.cons_got v)
+      (λ σ g. cons_got-rn σ v g) (args_e-over ev H xs _))
+
+-- `Core.apply_type` on the definitions.
+pub apply-over : (vs : List Value) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.apply_e vs) s (tv.apply_e vs s)
+apply-over vs s =
+  let r = rf.apply_type_d vs (tv.State.defs s) in
+  over-leaf tv.State.version rn_tstate (λ σ. ro σ) (λ σ. tv.apply_e vs) s (tv.apply_e vs s) (le-self (tv.State.version s))
+    (λ σ h rm fs. ap (λ p. (p.0, tv.with_dh (p.1, tv.State.heap s) (rn_tstate σ fs s))) (apply_type_d-rn σ vs (tv.State.defs s))
+      ∙ ap (λ o. (o, rn_tstate σ fs (tv.with_dh (r.1, tv.State.heap s) s))) (sym (apply_type_d-fix σ vs (tv.State.defs s)) ∙ ro-out σ r.0))
+
+pub kw_type_e-over : (ns : List (List ℕ)) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.kw_type_e ns) s (tv.kw_type_e ns s)
+kw_type_e-over ns s = tbind _ s _ _ _ (named_call-over (bytes "tuple") (ntt.syms ns) s) (λ t e. apply-over (tv.nt_e ∷ t ∷ []) _)
+
+-- `Keywords.kw_call` on the declarations, which a renaming keeps.
+pub kw_fin-over : (fv nv : Value) (pv : List Value) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. (kw.kw_call (Defs.decls (tv.State.defs t)) fv nv pv, t)) s (kw.kw_call (Defs.decls (tv.State.defs s)) fv nv pv, s)
+kw_fin-over fv nv pv s =
+  let o = kw.kw_call (Defs.decls (tv.State.defs s)) fv nv pv in
+  over-leaf tv.State.version rn_tstate (λ σ. ro σ) (λ σ t. (kw.kw_call (Defs.decls (tv.State.defs t)) fv nv pv, t)) s (o, s) (le-self (tv.State.version s))
+    (λ σ h rm fs. ap (λ z. (z, rn_tstate σ fs s)) (fixo σ o (kw_call-unv (Defs.decls (tv.State.defs s)) fv nv pv)))
+
+pub kw_rest-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (n : List ℕ) (ns : List (List ℕ)) (kp : List tv.EArg × List tv.EArg) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.kw_rest ev n ns kp) s (tv.kw_rest ev n ns kp s)
+kw_rest-over ev H n ns kp s =
+  tbind _ s _ _ _ (kw_type_e-over ns s) (λ ty e1.
+  tbind _ _ _ _ _ (args_e-over ev H kp.0 _) (λ kv e2.
+  tbind _ _ _ _ _ (named_call-over (bytes "tuple") kv _) (λ t e3.
+  tbind _ _ _ _ _ (value_call-over ty (t ∷ []) _) (λ nv e4.
+  tbind _ _ _ _ _ (args_e-over ev H kp.1 _) (λ pv e5.
+  tbind _ _ _ _ _ (read-over n _) (λ fv e6. kw_fin-over fv nv pv _))))))
+
+pub kwcall_o : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (n : List ℕ) (e : Expr) (o : Option (List (List ℕ))) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. elim o [
+          | some ns ↦ bind_step (tv.prep_e ev e t) (λ kp s1. tv.kw_rest ev n ns kp s1)
+          | none ↦ (thrown (refused 2517), t) ]) s (elim o [
+          | some ns ↦ bind_step (tv.prep_e ev e s) (λ kp s1. tv.kw_rest ev n ns kp s1)
+          | none ↦ (thrown (refused 2517), s) ])
+kwcall_o ev H n e (some ns) s = tbind _ s _ _ _ (prep_e-over ev H e s) (λ kp e1. kw_rest-over ev H n ns kp _)
+kwcall_o ev H n e none s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+
+pub kwcall-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (n : List ℕ) (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.kwcall ev n e) s (tv.kwcall ev n e s)
+kwcall-over ev H n e s = kwcall_o ev H n e (tv.kw_names_e e) s
+
+-- ---- Calls
+
+pub call_o : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (o : Option (List ℕ)) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. elim o [
+          | none ↦ (thrown (refused 2502), t)
+          | some n ↦ cond (tv.has_kw e) (tv.kwcall ev n e t)
+              (tv.then_o (tv.read_var n t, t) (λ v s1. bind_step (tv.values ev e s1) (λ vs s2. tv.value_call v vs s2)))
+        ]) s (elim o [
+          | none ↦ (thrown (refused 2502), s)
+          | some n ↦ cond (tv.has_kw e) (tv.kwcall ev n e s)
+              (tv.then_o (tv.read_var n s, s) (λ v s1. bind_step (tv.values ev e s1) (λ vs s2. tv.value_call v vs s2)))
+        ])
+call_o ev H e none s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+call_o ev H e (some n) s =
+  tcond (λ σ. ro σ) (tv.has_kw e) _ _ s _ _ (kwcall-over ev H n e s)
+    (tbind _ s _ _ _ (read-over n s) (λ v e1. tbind _ _ _ _ _ (values-over ev H e _) (λ vs e2. value_call-over v vs _)))
+
+pub call-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.call ev e) s (tv.call ev e s)
+call-over ev H e s = call_o ev H e (tv.callee e) s
+
+pub lit_call-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.lit_call ev e) s (tv.lit_call ev e s)
+lit_call-over ev H (app (app (app (head h sp) (esym f fsp)) x) r) s =
+  tbind _ s _ _ _ (H (esym f fsp) s) (λ v e1.
+    tbind _ _ _ _ _ (values-over ev H (app (app (app (head h sp) (esym f fsp)) x) r) _) (λ vs e2. named_call-over (bytes "literal_pow") (v ∷ vs) _))
+lit_call-over ev H other s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+
+-- ---- Comparison chains
+
+-- A chain renamed: only a stopped one's exception.
+abbrev pub rc : (ℕ → ℕ) → tv.Chain → tv.Chain
+rc σ (tv.left v t) = tv.left v t
+rc σ (tv.pending v op) = tv.pending v op
+rc σ (tv.stopped o) = tv.stopped (ro σ o)
+
+pub compared-rn : (σ : ℕ → ℕ) (w : Value) (o : Outcome) → tv.compared w (ro σ o) ≡ rc σ (tv.compared w o)
+compared-rn σ w (done t) = refl
+compared-rn σ w (stop y) = refl
+
+pub finish-rn : (σ : ℕ → ℕ) (c : tv.Chain) → tv.finish (rc σ c) ≡ ro σ (tv.finish c)
+finish-rn σ (tv.left v t) = refl
+finish-rn σ (tv.pending v op) = refl
+finish-rn σ (tv.stopped o) = refl
+
+pub test-over : (v : Value) (op : List ℕ) (w : Value) (s : tv.State) → TOver (λ σ. rc σ) (λ σ. tv.test v op w) s (tv.test v op w s)
+test-over v op w s =
+  over-map tv.State.version rn_tstate (λ σ. ro σ) (λ σ. rc σ) (λ σ. tv.named_call op (v ∷ w ∷ [])) s (tv.named_call op (v ∷ w ∷ []) s) (tv.compared w)
+    (λ σ o. compared-rn σ w o) (named_call-over op (v ∷ w ∷ []) s)
+
+-- An operand's outcome split: a value goes on; an exception stops the chain, renamed.
+pub split-arm : (o : Outcome) (u : tv.State) (K : (ℕ → ℕ) → Value → tv.State → tv.Chain × tv.State) (k : Value → tv.State → tv.Chain × tv.State)
+    → ((v : Value) → o ≡ ok v → TOver (λ σ. rc σ) (λ σ. K σ v) u (k v u))
+    → TOver (λ σ. rc σ) (λ σ t. split_step (tv.outcome_chain (ro σ o)) t (K σ)) u (split_step (tv.outcome_chain o) u k)
+split-arm (done v) u K k hk = hk v refl
+split-arm (stop y) u K k hk =
+  over-leaf tv.State.version rn_tstate (λ σ. rc σ) (λ σ t. split_step (tv.outcome_chain (ro σ (stop y))) t (K σ)) u (tv.stopped (thrown y), u)
+    (le-self (tv.State.version u)) (λ σ h rm fs. refl)
+
+pub tsplit : (m : (ℕ → ℕ) → tv.State → Outcome × tv.State) (s : tv.State) (y1 : Outcome × tv.State)
+    (K : (ℕ → ℕ) → Value → tv.State → tv.Chain × tv.State) (k : Value → tv.State → tv.Chain × tv.State)
+    → TOver (λ σ. ro σ) m s y1 → ((v : Value) → y1.0 ≡ ok v → TOver (λ σ. rc σ) (λ σ. K σ v) y1.1 (k v y1.1))
+    → TOver (λ σ. rc σ) (λ σ t. bind_split tv.outcome_chain (m σ t) (K σ)) s (bind_split tv.outcome_chain y1 k)
+tsplit m s y1 K k o1 hk =
+  over-then tv.State.version rn_tstate (λ σ. ro σ) (λ σ. rc σ) m s y1 (λ σ o u. split_step (tv.outcome_chain o) u (K σ)) (λ o u. split_step (tv.outcome_chain o) u k)
+    o1 (split-arm y1.0 y1.1 K k hk)
+
+pub first-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (g y : Expr) (s : tv.State)
+    → TOver (λ σ. rc σ) (λ σ. tv.first ev g y) s (tv.first ev g y s)
+first-over ev H (app (app (head h sp) a) (esym op osp)) y s =
+  tsplit _ s _ _ _ (H a s) (λ v e1. tsplit _ _ _ _ _ (H y _) (λ w e2. test-over v op w _))
+first-over ev H other y s = tpure (λ σ. rc σ) _ s (λ σ. refl)
+
+pub link_fix : (σ : ℕ → ℕ) (v : Value) (op : List ℕ) (t : Value)
+    → elim t [ | bool c ↦ cond c (tv.pending v op) (tv.stopped (ok (bool false))) | other ↦ tv.stopped (thrown (type_error other)) ]
+      ≡ rc σ (elim t [ | bool c ↦ cond c (tv.pending v op) (tv.stopped (ok (bool false))) | other ↦ tv.stopped (thrown (type_error other)) ])
+link_fix σ v op (bool true) = refl
+link_fix σ v op (bool false) = refl
+link_fix σ v op other = refl
+
+-- One more argument of a chain, from the chain renamed.
+pub link-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (c : tv.Chain) (a : Expr) (s : tv.State)
+    → TOver (λ σ. rc σ) (λ σ. tv.link ev (rc σ c) a) s (tv.link ev c a s)
+link-over ev H (tv.left v t) (esym op osp) s = tpure (λ σ. rc σ) _ s (λ σ. link_fix σ v op t)
+link-over ev H (tv.left v t) other s = tpure (λ σ. rc σ) _ s (λ σ. refl)
+link-over ev H (tv.pending v op) a s = tsplit _ s _ _ _ (H a s) (λ w e. test-over v op w _)
+link-over ev H (tv.stopped o) a s =
+  over-leaf tv.State.version rn_tstate (λ σ. rc σ) (λ σ. tv.link ev (rc σ (tv.stopped o)) a) s (tv.stopped o, s) (le-self (tv.State.version s)) (λ σ h rm fs. refl)
+
+pub chain-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. rc σ) (λ σ. tv.chain ev e) s (tv.chain ev e s)
+chain-over ev H (app g y) s =
+  tcond (λ σ. rc σ) (tv.opens g) _ _ s _ _ (first-over ev H g y s)
+    (over-then tv.State.version rn_tstate (λ σ. rc σ) (λ σ. rc σ) (λ σ. tv.chain ev g) s (tv.chain ev g s) (λ σ c u. tv.link ev c y u) (λ c u. tv.link ev c y u)
+      (chain-over ev H g s) (link-over ev H (tv.chain ev g s).0 y (tv.chain ev g s).1))
+chain-over ev H other s = tpure (λ σ. rc σ) _ s (λ σ. refl)
+
+pub compare-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. (tv.finish (tv.chain ev e t).0, (tv.chain ev e t).1)) s (tv.finish (tv.chain ev e s).0, (tv.chain ev e s).1)
+compare-over ev H e s =
+  over-map tv.State.version rn_tstate (λ σ. rc σ) (λ σ. ro σ) (λ σ. tv.chain ev e) s (tv.chain ev e s) tv.finish (λ σ c. finish-rn σ c) (chain-over ev H e s)
+
+pub declare_t-rn : (σ : ℕ → ℕ) → StrictMono σ → (fs : List fx.Reply) (n : List ℕ) (s : tv.State)
+    → σ (suc (tv.State.version s)) ≡ suc (σ (tv.State.version s)) → suc (σ (tv.State.version s)) < 2 ^ 64
+    → tv.declare_t n (rn_tstate σ fs s) ≡ rn_tstate σ fs (tv.declare_t n s)
+declare_t-rn σ mo fs n s sh rm =
+  let G : Type 0 = tv.declare_t n (rn_tstate σ fs s) ≡ rn_tstate σ fs (tv.declare_t n s) in
+  let r1 = t_room-rn σ fs s rm in
+  let r0 = t_room-of σ mo s rm in
+  let f = fresh-rn σ n (tv.State.globals s) in
+  let dl = declb-rn σ (tv.State.version s) n (tv.State.globals s) sh in
+  elim (md.named_module n) as (λ o. md.named_module n ≡ o → G) [
+    | some m ↦ λ e. rw (e) refl
+    | none ↦ λ e. rw (e) (grind (r0, r1, f, dl, sh))
+  ] refl
+
+pub declare_t-grows : (n : List ℕ) (s : tv.State) → tv.State.version s ≤ tv.State.version (tv.declare_t n s)
+declare_t-grows n s =
+  let G : Type 0 = tv.State.version s ≤ tv.State.version (tv.declare_t n s) in
+  elim (md.named_module n) as (λ o. md.named_module n ≡ o → G) [
+    | some m ↦ λ e. rw (e) (le-self (tv.State.version s))
+    | none ↦ λ e. elim (tv.fresh n (tv.State.globals s) && tv.t_room s) as (λ c. tv.fresh n (tv.State.globals s) && tv.t_room s ≡ c → G) [
+        | true ↦ λ b. rw (e, b) omega
+        | false ↦ λ b. rw (e, b) omega
+      ] refl
+  ] refl
+
+pub store_var_o : (n : List ℕ) (v : Value) (o : Option Value) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. elim o [ | some m ↦ (thrown (pr.assign_error n (some (constant m))), t) | none ↦ (ok v, tv.set_global n v t) ]) s
+        (elim o [ | some m ↦ (thrown (pr.assign_error n (some (constant m))), s) | none ↦ (ok v, tv.set_global n v s) ])
+store_var_o n v (some m) s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+store_var_o n v none s =
+  let gr = set_global-grows n v s in
+  over-leaf tv.State.version rn_tstate (λ σ. ro σ) (λ σ t. (ok v, tv.set_global n v t)) s (ok v, tv.set_global n v s) gr
+    (λ σ h rm fs. ap (λ t. (ok v, t)) (set_global-rn σ h.0 fs n v s (tail-suc (tv.State.version s) σ h.2)
+      (room-down σ h.0 (tv.State.version s) (tv.State.version (tv.set_global n v s)) gr rm)))
+
+pub store_var-over : (n : List ℕ) (v : Value) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.store_var n v) s (tv.store_var n v s)
+store_var-over n v s = store_var_o n v (md.named_module n) s
+
+pub decl-pre : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (n : List ℕ) (x : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. ev x (tv.declare_t n t)) s (ev x (tv.declare_t n s))
+decl-pre ev H n x s =
+  let gr = declare_t-grows n s in
+  over-pre tv.State.version rn_tstate (λ σ. ro σ) (tv.declare_t n) (λ σ. ev x) s (ev x (tv.declare_t n s)) gr
+    (λ σ h rm fs. declare_t-rn σ h.0 fs n s (tail-suc (tv.State.version s) σ h.2) (room-down σ h.0 (tv.State.version s) (tv.State.version (tv.declare_t n s)) gr rm))
+    (H x (tv.declare_t n s))
+
+pub decl-leaf : (n : List ℕ) (w : Value) (s : tv.State) → TOver (λ σ. ro σ) (λ σ t. (ok w, tv.declare_t n t)) s (ok w, tv.declare_t n s)
+decl-leaf n w s =
+  let gr = declare_t-grows n s in
+  over-leaf tv.State.version rn_tstate (λ σ. ro σ) (λ σ t. (ok w, tv.declare_t n t)) s (ok w, tv.declare_t n s) gr
+    (λ σ h rm fs. ap (λ t. (ok w, t)) (declare_t-rn σ h.0 fs n s (tail-suc (tv.State.version s) σ h.2)
+      (room-down σ h.0 (tv.State.version s) (tv.State.version (tv.declare_t n s)) gr rm)))
+
+pub place_tail_t-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (n : List ℕ) (x : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.place_tail_t ev n x) s (tv.place_tail_t ev n x s)
+place_tail_t-over ev H n (app g a) s =
+  tcond (λ σ. ro σ) (tv.block_t (app g a)) _ _ s _ _ (tbind _ s _ _ _ (seq-over false ev H g s) (λ v e. place_tail_t-over ev H n a _))
+    (decl-pre ev H n (app g a) s)
+place_tail_t-over ev H n other s = decl-pre ev H n other s
+
+pub place_t-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (n : List ℕ) (x : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.place_t ev n x) s (tv.place_t ev n x s)
+place_t-over ev H n x s =
+  tcond (λ σ. ro σ) (tv.chained_t x) _ _ s _ _ (tbind _ s _ _ _ (H x s) (λ w e. decl-leaf n w _)) (place_tail_t-over ev H n x s)
+
+pub assign-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.assign ev e) s (tv.assign ev e s)
+assign-over ev H (app (app (head h sp) (esym n nsp)) x) s = tbind _ s _ _ _ (place_t-over ev H n x s) (λ v e. store_var-over n v _)
+assign-over ev H other s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+
+pub short_k : (is_and : Bool) (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (y : Expr) (v : Value) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. elim v [
+          | bool c ↦ cond c (cond is_and (ev y t) (ok (bool true), t)) (cond is_and (ok (bool false), t) (ev y t))
+          | other ↦ (thrown (type_error other), t) ]) s (elim v [
+          | bool c ↦ cond c (cond is_and (ev y s) (ok (bool true), s)) (cond is_and (ok (bool false), s) (ev y s))
+          | other ↦ (thrown (type_error other), s) ])
+short_k is_and ev H y (bool true) s = tcond (λ σ. ro σ) is_and _ _ s _ _ (H y s) (tpure (λ σ. ro σ) _ s (λ σ. refl))
+short_k is_and ev H y (bool false) s = tcond (λ σ. ro σ) is_and _ _ s _ _ (tpure (λ σ. ro σ) _ s (λ σ. refl)) (H y s)
+short_k is_and ev H y other s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+
+pub short-over : (is_and : Bool) (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.short is_and ev e) s (tv.short is_and ev e s)
+short-over is_and ev H (app (app (head h sp) x) y) s = tbind _ s _ _ _ (H x s) (λ v e. short_k is_and ev H y v _)
+short-over is_and ev H other s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+
+pub node-over : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (h : Head) (e : Expr) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ. tv.node ev h e) s (tv.node ev h e s)
+node-over ev H h e s =
+  tcond (λ σ. ro σ) (same_head h Toplevel || same_head h Block) _ _ s _ _ (seq-over (same_head h Toplevel) ev H e s) (
+  tcond (λ σ. ro σ) (same_head h Call) _ _ s _ _ (tcond (λ σ. ro σ) (literal_power e) _ _ s _ _ (lit_call-over ev H e s) (call-over ev H e s)) (
+  tcond (λ σ. ro σ) (same_head h Comparison) _ _ s _ _ (compare-over ev H e s) (
+  tcond (λ σ. ro σ) (same_head h (HeadToken Eq)) _ _ s _ _ (assign-over ev H e s) (
+  tcond (λ σ. ro σ) (same_head h (HeadToken AmpAmp)) _ _ s _ _ (short-over true ev H e s) (
+  tcond (λ σ. ro σ) (same_head h (HeadToken BarBar)) _ _ s _ _ (short-over false ev H e s) (tpure (λ σ. ro σ) _ s (λ σ. refl)))))))
+
+pub app_o : (ev : Expr → tv.State → Outcome × tv.State) → EvH ev → (g a : Expr) (o : Option Head) (s : tv.State)
+    → TOver (λ σ. ro σ) (λ σ t. elim o [ | none ↦ (thrown unsupported, t) | some h ↦ tv.node ev h (app g a) t ]) s
+        (elim o [ | none ↦ (thrown unsupported, s) | some h ↦ tv.node ev h (app g a) s ])
+app_o ev H g a none s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+app_o ev H g a (some h) s = node-over ev H h (app g a) s
+
+pub eval-over : (f : ℕ) (e : Expr) (s : tv.State) → TOver (λ σ. ro σ) (λ σ. tv.eval f e) s (tv.eval f e s)
+eval-over zero e s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+eval-over (suc f) (lit l lsp) s = tpure (λ σ. ro σ) (tv.lit_value l) s (λ σ. fixo σ (tv.lit_value l) (lit-unv l))
+eval-over (suc f) (esym n nsp) s = read-over n s
+eval-over (suc f) (head h sp) s = node-over (tv.eval f) (eval-over f) h (head h sp) s
+eval-over (suc f) ekw s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+eval-over (suc f) (named t sp) s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+eval-over (suc f) (quoted x) s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+eval-over (suc f) (global_ref m t sp) s = tpure (λ σ. ro σ) _ s (λ σ. refl)
+eval-over (suc f) (app g a) s = app_o (tv.eval f) (eval-over f) g a (tv.head_of g) s
+
+-- **The law, as a renaming of the run** (`rn_out`): from `s` renamed, with the replies the run from `s` took first
+-- and then any `rest`, the tree evaluator ends as from `s`, renamed, with `rest` left.
+pub eval-rn : (f : ℕ) (e : Expr) (s : tv.State) (σ : ℕ → ℕ) → Hyp σ (tv.State.version s)
+    → suc (σ (tv.State.version (tv.eval f e s).1)) < 2 ^ 64 → (rest : List fx.Reply)
+    → tv.eval f e (rn_tstate σ (Over.taken (eval-over f e s) ++ rest) s) ≡ (rn_out σ (tv.eval f e s).0, rn_tstate σ rest (tv.eval f e s).1)
+eval-rn f e s σ h rm rest =
+  Over.law (eval-over f e s) σ h rm rest ∙ ap (λ o. (o, rn_tstate σ rest (tv.eval f e s).1)) (sym (ro-out σ (tv.eval f e s).0))

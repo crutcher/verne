@@ -308,7 +308,8 @@ with it.
 
 Not yet (A4): the module writers are layer A4a's (`lemmas/EquivariantWrites.antt`, below), the calls and
 the whole step layer A4b's (`lemmas/EquivariantCalls.antt`, below), the machine's run with its suspended
-callers layer A4c's (`lemmas/EquivariantRun.antt`, below); not yet: the tree evaluator's and reval's states. On the machine `get_world_counter()` is
+callers layer A4c's (`lemmas/EquivariantRun.antt`, below), the tree evaluator's and reval's runs layer A4d's
+(`lemmas/EquivariantTree.antt`, below; lower's `lemmas/EquivariantReval.antt`). On the machine `get_world_counter()` is
 the binding's world ask since layer B1 (`world_ask`, `invoked`, `builtin_called`), so its number is the
 binding's answer. The tree evaluator and reval ask theirs too (`Eval.world_t`, `Reval.world_r`, #3844; `Listed`): the
 next of its `asks` answers, and only past their end the refusing binding's model, which echoes the version's count.
@@ -407,6 +408,22 @@ the tail shift at the start, and room at the original run's last machine.
 | `serve-rn`, `step-rn`, `move-rn`, `turn-rn`, `s_go-rn`, `waiting-rn`, `pend-rn`, `weight-rn` | A request served, a move, a turn, and the turns, by induction carrying `sok`, the tail shift and `R`. |
 | `s_run_with-rn` | **The run law:** `RnRun σ R (s_run_with fa lim ci bs st s) (s_run_with fa lim ci bs (rn_state σ st) s')`, given `StrictMono σ`, `Blind σ fa R`, `R s s'`, `sok st`, `TailShift` at `st`'s newest and `RoomPost` at the run's last machine. |
 | `out_of_calls-rn`, `eval_ir_in_under-rn` | The recursion's root (`eval_ir_in_under`) alike, through `Agree`'s `s_eval_ir_in_under-agrees`, room asked of its last process. |
+
+## Exported lemmas (`lemmas/EquivariantTree.antt`, #3540, layer A4d)
+
+The tree evaluator's run commutes with renaming its versions, over the world asks' replies it took:
+`Rattle.eval.specs.Lemmas.EquivariantTree`. Hypotheses (`Hyp`): `StrictMono σ`, `σ 0 ≡ 0`, `TailShift` at the
+start's version, and room at the run's last version. `σ 0 ≡ 0` is needed by the trees only: `Eval.state_globals`
+puts `Process.module_globals`, live from version 0, into the tree's view unrenamed. Lowering's reval uses the
+same kit (`lower`'s `lemmas/EquivariantReval.antt`).
+
+| Name | Says |
+|---|---|
+| `Hyp`, `Over`, `TOver` | **The law's shape:** a run's growth (its version no older), the replies it took (`taken`), and, for every `σ` with `Hyp` and room, the renamed run from the state renamed with `taken ++ rest` ends as the run, renamed, with `rest` left. |
+| `over-leaf`, `over-pure`, `over-cond`, `over-at`, `over-bind`, `over-then`, `over-map`, `over-pre`, `ro`, `ro-out`, `le-self`, `le-tr` | The kit: an action that takes no reply, a branch, a bind (the replies taken in order), a state changed first. |
+| `world_outcome-fix`, `fails-fix` | A version's number and a builtin's failure carry no version. |
+| `declare_t-rn`, `store_var-over`, `assign-over`, `node-over` | A global declared and stored, an assignment, a node by its head. |
+| `eval-over`, `eval-rn` | **The law:** every run is `Over` its replies, by induction on the fuel; as an equation, `tv.eval f e (rn_tstate σ (taken ++ rest) s) ≡ (rn_out σ o, rn_tstate σ rest s')`. |
 
 ## Exported lemmas (`lemmas/Digits.antt`, #3380 K2)
 
