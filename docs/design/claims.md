@@ -44,9 +44,11 @@ method. Checking `Base` once, before a program runs, would miss those 52.
 - `:nothrow` is about every argument that the signature admits, not about the ones that Base passes.
   `typeintersect(1.5, Int)` throws, and its claim says it doesn't.
 - A claim on a part (`whole` is false in the note) is about that part, run from the states in which the body reaches it.
-- `@inbounds` on a part claims that no `@boundscheck` in it fails, in the part or in what it calls through
-  `@propagate_inbounds`. Its proof is that the check's failing branch is dead. `@boundscheck` and
-  `@propagate_inbounds` claim nothing alone: they say where that obligation starts and that it is the caller's.
+- `@inbounds` on a part claims that no `@boundscheck` that it drops would fail. It drops those in the part, those of a
+  function that the part calls directly, if Julia inlines that call, and those further down only through
+  `@propagate_inbounds`. Which calls are inlined is the compiler's choice, so the claim has to hold for every direct
+  call. Its proof is that the check's failing branch is dead. `@boundscheck` and `@propagate_inbounds` claim nothing
+  alone: they say where that obligation starts and that it is the caller's.
 
 ## Modes
 
@@ -55,12 +57,16 @@ The mode stands in a run's or a proof's statement, and isn't part of a verdict. 
 | Verdict | upstream | checked | checked, strict |
 |---|---|---|---|
 | proved | used | used | used |
-| open | used, as Julia does | question 4 | the definition is refused |
-| refuted | used, as Julia does | question 4 | the definition is refused |
+| open | used, as Julia does | not used, and counted | the definition is refused |
+| refuted | used, as Julia does | not used, and counted | the definition is refused |
 
-Question 4 of the decision on #3687 is what checked mode does with the middle column: refuse the definition, or leave
-the claim unused, run the body as written and count it in the run's statement. The verdict is the same for either, so
-only this table waits for the answer. In no mode does an answer of checked mode rest on a claim that isn't proved.
+In checked mode a claim that is open or refuted isn't used: the body runs as written, and the run's statement counts
+the claim. Only the strict switch refuses the definition (question 4 of the decision on #3687, answered (a)). So no
+answer of checked mode rests on a claim that isn't proved.
+
+The switch may later become a map from a module, a source path or a method to a strictness, so that enforcement can
+tighten one area at a time (#3945). Then the last two columns are what the map chooses between for each claim, and
+more of them can be added, such as one that refuses only what is refuted. The verdicts don't change with it.
 
 ## Test data
 

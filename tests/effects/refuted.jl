@@ -12,7 +12,6 @@ at(f, a...) = where_is(which(f, Base.typesof(a...)))
 
 # nothrow: an argument that the signature admits and the body refuses.
 for (f, a) in (
-        (Base.__safe_getindex, ((1,), 5)),
         (Base.HashArrayMappedTries.init_hamt, (Int, Int, 1.5, 2)),
         (Base.__unsafe_string!, (nothing, "abc", 1)),
         (Base.__unsafe_string!, (nothing, :abc, 1)),
@@ -39,6 +38,9 @@ x === fieldoffset(Two, INDEX) || say(at(fieldoffset, Two, INDEX), "consistent", 
 v = sizehint!(Any[1], 8; shrink = false)
 Base.__safe_setindex!(v, :beyond, 2)
 length(v) == 1 && length(v.ref.mem) >= 2 && v.ref.mem[2] === :beyond && say(at(Base.__safe_setindex!, v, :x, 2), "noub", "alone")
+# `__safe_getindex` is `getfield(t, i, false)`, and Julia's help leaves that undefined for an index outside the tuple.
+# Compiled, it returns whatever is there. Interpreted, the read is checked all the same, which shows it's outside.
+throws(Base.__safe_getindex, (1,), 5) && say(at(Base.__safe_getindex, (1,), 5), "noub", "alone")
 # `log_proc1` reads its table past the end for an F outside 1 to 2, so its answer isn't near the logarithm's.
 # The claim is on the read, inside the method.
 for F in (Float64, Float32)
