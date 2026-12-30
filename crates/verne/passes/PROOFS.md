@@ -11,6 +11,9 @@ What `passes` claims, and how each claim stands (#369; the format is `tools/type
 | `passes.mark_tails` | `mark_tails` is `specs.mark_tails`: each call where `tail_at` holds becomes a `tail_call`, the rest as it is | proved: `mark_tails` | `passes.tail_at` |
 | `passes.erase-mark_tails` | `erase (mark_tails x) ≡ erase x`: the pass keeps the code's Julia meaning | proved: `erase-mark_tails` | `passes.mark_tails` |
 | `passes.mark_tails-sound` | RFC 13's `SoundTails`: on Julia code, every `tail_call` of `mark_tails x` sits where `tail_at` holds on its Julia meaning | proved: `mark_tails-sound` | `passes.mark_tails` |
-| `passes.mark_tails-refines` | a marked code runs as the unmarked one, while `tail_call` runs as `call` (RFC 13's `Refines` as equality), in the relation every pass proves | open: #3908 | `passes.erase-mark_tails` |
+| `passes.compile` | `compile` is `specs.compile`: each pass of the pipeline that is on, in order | proved: `compile` | `passes.mark_tails` |
+| `passes.compile-none` | with no pass on, the stage is the identity | proved: `compile-none` | `passes.compile` |
+| `passes.erase-compile` | whichever passes are on, the stage keeps the code's Julia meaning | proved: `erase-compile` | `passes.erase-mark_tails` |
+| `passes.mark_tails-passes` | `Passes` (#3908, eval's pass relation) from a run of `x` to a run of `mark_tails x`: while `tail_call` runs as `call` the runs are equal (`equivalent-passes`); with tail moves on, it is RFC 13's `tail-sim` (#1697) | open: #3908 | `passes.erase-mark_tails`, `passes.mark_tails-sound` |
 | `passes.marked-runs-alike` | on the run corpus and 500 generated programs, marked code keeps its meaning and runs alike on both evaluators | checked: `the_run_corpus_runs_alike_marked`, `generated_programs_run_alike_marked` | `passes.mark_tails` |
 | `passes.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a test); a caller's proof uses both | proved: `marks` | |
