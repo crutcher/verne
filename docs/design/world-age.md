@@ -70,7 +70,8 @@ Juliette idealizes 1.14 in three ways:
   (`const`, a function, a type, a module, an import, a name resolved by `using`), whose restriction is
   its value; a global, assigned or declared with a type, whose restriction is the declared type; one
   declared by a bare `global x`, a guard, an ambiguous `using` and a constant with no value, which
-  read as undefined; an import of another binding; and a backdated constant. So only the kind, a
+  read as undefined (but a declared one reads the cell once a value is assigned, as rc2 does: `module
+  A; global z; end; begin; A.z = 8; println(A.z); end` prints 8, #3812); an import of another binding; and a backdated constant. So only the kind, a
   constant's value and a global's declared type have a world range. **A plain global's value has
   none:** a read gives the one cell, in any world (`src/module.c`). Redefining a `const` closes the
   old partition and opens a new one, so code running in an older world keeps the old value. A gap in
