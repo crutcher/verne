@@ -1,0 +1,360 @@
+-- A run under a stream of replies (#3710): code walked from no open handler, each write answered by the
+-- stream, as the tree evaluators' specs answer it (`Binding.fails`), and what the machine's driver does with
+-- the same stream as its environment binding (`Binding.stream`).
+--
+-- - `fails-tell`: the replies read by the trace's position are the binding's, taken one by one.
+-- - `heard_step`, `heard_walk`: `Plain.antt`'s walk with a failed write ending it. Lowering's simulation
+--   (lower/proofs/Refine.antt) is by `heard_walk`. Under no replies it is `plain_walk` (`heard_walk-none`).
+-- - `run_from-heard`: from no open handler, a heard walk that ends with an outcome is a run of the
+--   recursion's driver through `stream` that ends so, with the replies past its trace left.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.List use length, drop, get_or, drop_left, drop-length, drop-append_of_le, length-append
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from Rattle.base.specs use Exception, Outcome, thrown, unsupported, ok
+from Rattle.facts.specs.Lemmas.State use done, stop, bind_step
+from Rattle.eval.specs.Code use Code
+from Rattle.xir.specs use XStmt
+use Rattle.eval.specs.Binding as bd
+from Rattle.eval.specs.Binding use Wrote, wrote, failed, fails, failed_at, fails-is, fails-none, fails_since, stream, next_reply, lawful, throws
+from Rattle.eval.specs.Foreign use refuse
+from Rattle.eval.specs.Process use Event
+from Rattle.eval.specs.Monad use Step
+from Rattle.eval.specs.EvalIr use
+    Machine, Result, finished, out_of_fuel, Control, next, jump, returned, handlers, SControl, plain, s_call, s_ask, s_step, step, step_with, stmt_at, runner, depth,
+    run_control, run_from_with, both, calls, refusing, failure, write_failed, told_m, trace_m, quiet_m, after_m, heap_end, caught, catch_in
+from Rattle.eval.specs.Lemmas.Trace use blind-s_step, quiet_m-after, step-factor-calls
+from Rattle.eval.specs.Lemmas.Telling use tell_all-both
+from Rattle.eval.specs.Lemmas.Laws use catch-none
+from Rattle.eval.specs.Lemmas.Walk use Walked, at, ended, step-alone
+from Rattle.eval.specs.Lemmas.Plain use plain_walk, is_enter, is_leave, step-shut, same-s_step
+from Rattle.eval.specs.Lemmas.HeapRun use keeps-s_step
+from Rattle.eval.specs.Lemmas.Trace use Blind
+from Rattle.eval.specs.EvalIr use Dest, to_ssa, to_place, deliver, replied, ask_new, ask_call
+from Rattle.eval.specs.Monad use MS
+use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Modules as md
+from Rattle.eval.specs.Process use Process
+from Rattle.eval.specs.Store use globals_of, modules_of
+from Rattle.base.specs use Value
+use Rattle.ir.specs as ir
+from Rattle.ir.specs use to_slot, to_global, main, user, base, core
+from Rattle.xir.specs use julia
+
+-- ---- The stream, by position and one by one
+
+-- The first replies left past event `k`, and the rest.
+pub next_reply-drop : (ws : List Wrote) (k : ℕ) → next_reply (drop k ws) ≡ (get_or ws k wrote, drop (suc k) ws)
+unfolding next_reply
+next_reply-drop [] zero = refl
+next_reply-drop [] (suc k) = refl
+next_reply-drop (w ∷ ws) zero = refl
+next_reply-drop (w ∷ ws) (suc k) = next_reply-drop ws k
+
+-- **The replies by position are the binding's:** telling events through the stream past event `k` fails as
+-- `failed_at` says, and leaves the stream past them.
+pub failed_at-tell : (ws : List Wrote) (k : ℕ) (es : List Event)
+    → (failure (bd.tell_all stream (drop k ws) es).0 ≡ failed_at ws k es) × ((bd.tell_all stream (drop k ws) es).1 ≡ drop (k + length es) ws)
+unfolding failure bd.tell_all
+failed_at-tell ws k [] = (refl, ap (λ n. drop n ws) (grind))
+failed_at-tell ws k (e ∷ es) =
+  let n = next_reply-drop ws k in
+  let IH = failed_at-tell ws (suc k) es in
+  let T : Wrote × List Wrote → Option Exception = λ r. elim (lawful e r.0) [ | wrote ↦ failure (bd.tell_all stream r.1 es).0 | failed acc c ↦ some (write_failed c) ] in
+  let l : (x : Wrote) → elim x [ | wrote ↦ failure (bd.tell_all stream (drop (suc k) ws) es).0 | failed acc c ↦ some (write_failed c) ]
+      ≡ elim (throws x) [ | none ↦ failed_at ws (suc k) es | some y ↦ some y ] = elim [ | wrote ↦ IH.0 | failed acc c ↦ refl ] in
+  (ap T n ∙ l (lawful e (get_or ws k wrote)),
+   ap (λ r. (bd.tell_all stream r.1 es).1) n ∙ IH.1 ∙ ap (λ j. drop j ws) (grind))
+
+pub fails-tell : (ws : List Wrote) (k : ℕ) (es : List Event)
+    → (failure (bd.tell_all stream (drop k ws) es).0 ≡ fails ws k es) × ((bd.tell_all stream (drop k ws) es).1 ≡ drop (k + length es) ws)
+fails-tell ws k es = ((failed_at-tell ws k es).0 ∙ sym (fails-is ws k es), (failed_at-tell ws k es).1)
+
+-- An action that told nothing failed no write.
+pub fails_since-same : (ws : List Wrote) (t : List Event) → fails_since ws t t ≡ none
+fails_since-same ws t = ap (fails ws (length t)) (drop-length t) ∙ fails-none ws (length t)
+
+pub fails_since-append : (ws : List Wrote) (t es : List Event) → fails_since ws t (t ++ es) ≡ fails ws (length t) es
+fails_since-append ws t es = ap (fails ws (length t)) (drop_left t es)
+
+-- ---- A walk, heard
+
+-- A step that ends as `r`, unless a write of its own failed: then its exception, from the machine the write left.
+abbrev pub heeding : Option Exception → Step Control × Machine → Machine → Step Control × Machine
+heeding none r m = r
+heeding (some y) r m = (stop y, m)
+
+-- Statement `i` under the stream `ws`: the step's own events answered; a failed write throws from it,
+-- whatever else it did, and nothing it called runs.
+abbrev pub heard_step : List Wrote → Code → ℕ → XStmt → Machine → Step Control × Machine
+heard_step ws ci i st m = heeding (fails_since ws (trace_m m) (trace_m (s_step none ci i st m).1)) (step ci i st m) (s_step none ci i st m).1
+
+-- `k` statements from statement `i` under the stream, a throw ending the walk and an `enter` stopping it.
+abbrev pub heard_walk : List Wrote → Code → ℕ → ℕ → Machine → Walked
+heard_walk ws ci zero i m = at i m
+heard_walk ws ci (suc k) i m = elim (stmt_at ci i) [
+  | none ↦ ended (finished (thrown unsupported)) m
+  | some st ↦ cond (is_enter st) (ended out_of_fuel m) (elim (heard_step ws ci i st m).0 [
+      | done c ↦ elim c [
+          | next ↦ heard_walk ws ci k (suc i) (heard_step ws ci i st m).1
+          | jump l ↦ heard_walk ws ci k l (heard_step ws ci i st m).1
+          | returned v ↦ ended (finished (ok v)) (heard_step ws ci i st m).1
+        ]
+      | stop y ↦ ended (finished (thrown y)) (heard_step ws ci i st m).1
+    ])
+]
+
+-- Heard walks compose: `j` statements, then `k` more.
+abbrev pub then_heard : List Wrote → Code → ℕ → Walked → Walked
+then_heard ws ci k (at i m) = heard_walk ws ci k i m
+then_heard ws ci k (ended r m) = ended r m
+
+pub heard_walk-append : (ws : List Wrote) (ci : Code) (j k i : ℕ) (m : Machine) → heard_walk ws ci (j + k) i m ≡ then_heard ws ci k (heard_walk ws ci j i m)
+heard_walk-append ws ci zero k i m = grind
+heard_walk-append ws ci (suc j) k i m =
+  let n : suc j + k ≡ suc (j + k) = omega in
+  ap (λ q. heard_walk ws ci q i m) n ∙
+  elim (stmt_at ci i) as (λ o. elim o [
+        | none ↦ ended (finished (thrown unsupported)) m
+        | some st ↦ cond (is_enter st) (ended out_of_fuel m) (elim (heard_step ws ci i st m).0 [
+            | done c ↦ elim c [
+                | next ↦ heard_walk ws ci (j + k) (suc i) (heard_step ws ci i st m).1
+                | jump l ↦ heard_walk ws ci (j + k) l (heard_step ws ci i st m).1
+                | returned v ↦ ended (finished (ok v)) (heard_step ws ci i st m).1
+              ]
+            | stop y ↦ ended (finished (thrown y)) (heard_step ws ci i st m).1
+          ])
+      ] ≡ then_heard ws ci k (elim o [
+        | none ↦ ended (finished (thrown unsupported)) m
+        | some st ↦ cond (is_enter st) (ended out_of_fuel m) (elim (heard_step ws ci i st m).0 [
+            | done c ↦ elim c [
+                | next ↦ heard_walk ws ci j (suc i) (heard_step ws ci i st m).1
+                | jump l ↦ heard_walk ws ci j l (heard_step ws ci i st m).1
+                | returned v ↦ ended (finished (ok v)) (heard_step ws ci i st m).1
+              ]
+            | stop y ↦ ended (finished (thrown y)) (heard_step ws ci i st m).1
+          ])
+      ])) [
+    | none ↦ refl
+    | some st ↦ go (is_enter st) (heard_step ws ci i st m) (λ i1 m1. heard_walk-append ws ci j k i1 m1)
+  ]
+  where
+    go : (b : Bool) (r : Step Control × Machine)
+      → ((i1 : ℕ) (m1 : Machine) → heard_walk ws ci (j + k) i1 m1 ≡ then_heard ws ci k (heard_walk ws ci j i1 m1))
+      → cond b (ended out_of_fuel m) (elim r.0 [
+            | done c ↦ elim c [ | next ↦ heard_walk ws ci (j + k) (suc i) r.1 | jump l ↦ heard_walk ws ci (j + k) l r.1 | returned v ↦ ended (finished (ok v)) r.1 ]
+            | stop y ↦ ended (finished (thrown y)) r.1 ])
+        ≡ then_heard ws ci k (cond b (ended out_of_fuel m) (elim r.0 [
+            | done c ↦ elim c [ | next ↦ heard_walk ws ci j (suc i) r.1 | jump l ↦ heard_walk ws ci j l r.1 | returned v ↦ ended (finished (ok v)) r.1 ]
+            | stop y ↦ ended (finished (thrown y)) r.1 ]))
+    go true r ih = refl
+    go false (done next, m1) ih = ih (suc i) m1
+    go false (done (jump l), m1) ih = ih l m1
+    go false (done (returned v), m1) ih = refl
+    go false (stop y, m1) ih = refl
+
+-- Under no replies, the walk is `Plain.antt`'s.
+pub heard_walk-none : (ci : Code) (k i : ℕ) (m : Machine) → heard_walk [] ci k i m ≡ plain_walk ci k i m
+heard_walk-none ci zero i m = refl
+heard_walk-none ci (suc k) i m =
+  elim (stmt_at ci i) as (λ o. elim o [
+        | none ↦ ended (finished (thrown unsupported)) m
+        | some st ↦ cond (is_enter st) (ended out_of_fuel m) (elim (step ci i st m).0 [
+            | done c ↦ elim c [ | next ↦ heard_walk [] ci k (suc i) (step ci i st m).1 | jump l ↦ heard_walk [] ci k l (step ci i st m).1 | returned v ↦ ended (finished (ok v)) (step ci i st m).1 ]
+            | stop y ↦ ended (finished (thrown y)) (step ci i st m).1 ])
+      ] ≡ elim o [
+        | none ↦ ended (finished (thrown unsupported)) m
+        | some st ↦ cond (is_enter st) (ended out_of_fuel m) (elim (step ci i st m).0 [
+            | done c ↦ elim c [ | next ↦ plain_walk ci k (suc i) (step ci i st m).1 | jump l ↦ plain_walk ci k l (step ci i st m).1 | returned v ↦ ended (finished (ok v)) (step ci i st m).1 ]
+            | stop y ↦ ended (finished (thrown y)) (step ci i st m).1 ])
+      ]) [
+    | none ↦ refl
+    | some st ↦ go (is_enter st) (step ci i st m) (λ i1 m1. heard_walk-none ci k i1 m1)
+  ]
+  where
+    go : (b : Bool) (r : Step Control × Machine) → ((i1 : ℕ) (m1 : Machine) → heard_walk [] ci k i1 m1 ≡ plain_walk ci k i1 m1)
+      → cond b (ended out_of_fuel m) (elim r.0 [
+            | done c ↦ elim c [ | next ↦ heard_walk [] ci k (suc i) r.1 | jump l ↦ heard_walk [] ci k l r.1 | returned v ↦ ended (finished (ok v)) r.1 ]
+            | stop y ↦ ended (finished (thrown y)) r.1 ])
+        ≡ cond b (ended out_of_fuel m) (elim r.0 [
+            | done c ↦ elim c [ | next ↦ plain_walk ci k (suc i) r.1 | jump l ↦ plain_walk ci k l r.1 | returned v ↦ ended (finished (ok v)) r.1 ]
+            | stop y ↦ ended (finished (thrown y)) r.1 ])
+    go true r ih = refl
+    go false (done next, m1) ih = ih (suc i) m1
+    go false (done (jump l), m1) ih = ih l m1
+    go false (done (returned v), m1) ih = refl
+    go false (stop y, m1) ih = refl
+
+-- ---- The driver through the stream
+
+-- The driver's state after a run to `m`: the replies past its trace, and the refusing binding's counter at the
+-- heap's end.
+abbrev pub left_at : List Wrote → Machine → Machine × (List Wrote × ℕ)
+left_at ws m = (m, (drop (length (trace_m m)) ws, heap_end m))
+
+-- A value delivered tells nothing.
+pub deliver-trace : (d : Dest) (v : Value) (m : Machine) → trace_m (deliver d v m).1 ≡ trace_m m
+deliver-trace (to_ssa i) v m = refl
+deliver-trace (to_place (to_slot s)) v m = refl
+deliver-trace (to_place (to_global main n)) v m = grind
+deliver-trace (to_place (to_global (user k) n)) v m = grind
+deliver-trace (to_place (to_global base n)) v m = refl
+deliver-trace (to_place (to_global core n)) v m = refl
+
+-- With no bodies, neither does a step's control: a call runs nothing, and a foreign call's refusal and a new
+-- cell are taken.
+pub control-trace : (r : Code → Machine × ℕ → Result × (Machine × ℕ)) (c : SControl) (ms : Machine × ℕ)
+    → trace_m (run_control refusing r none c ms).1.0 ≡ trace_m ms.0
+control-trace r (plain c) ms = refl
+control-trace r (s_call k fr dst) ms = grind
+control-trace r (s_ask (ask_call q) dst) ms = grind (λ (o : Outcome) (m : Machine). replied-trace dst o m)
+  where
+    replied-trace : (d : Dest) (o : Outcome) (m : Machine) → trace_m (replied d o m).1 ≡ trace_m m
+    replied-trace d (ok v) m = deliver-trace d v m
+    replied-trace d (thrown y) m = refl
+control-trace r (s_ask (ask_new c) dst) ms = grind (λ (v : Value) (m : Machine). deliver-trace dst v m)
+
+pub step-trace : (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) → trace_m (step ci i st m).1 ≡ trace_m (s_step none ci i st m).1
+step-trace ci i st m = go (s_step none ci i st m)
+  where
+    go : (k : Step SControl × Machine)
+      → trace_m (bind_step (k.0, (k.1, heap_end m)) (run_control refusing (runner refusing none depth 0) none)).1.0 ≡ trace_m k.1
+    go (done c, m1) = control-trace (runner refusing none depth 0) c (m1, heap_end m)
+    go (stop y, m1) = refl
+
+-- **A blind action told to the stream:** the action, the stream left past its events; a failed write throws.
+pub told_m-heard : {A : Type 0} (ws : List Wrote) (k : MS Machine A) → ((t : List Event) → Blind (after_m t) k) → (m : Machine) (n : ℕ)
+    → told_m (both stream refuse) k (m, (drop (length (trace_m m)) ws, n))
+      ≡ (elim (fails_since ws (trace_m m) (trace_m (k m).1)) [ | none ↦ (k m).0 | some y ↦ stop y ],
+         ((k m).1, (drop (length (trace_m (k m).1)) ws, n)))
+unfolding told_m
+told_m-heard {A} ws k h m n =
+  let Q = k (quiet_m m) in
+  let t = trace_m m in
+  let es = trace_m Q.1 in
+  let hk : k m ≡ (Q.0, after_m t Q.1) = ap k (sym (quiet_m-after m)) ∙ h t (quiet_m m) in
+  let b = drop (length t) ws in
+  let T = bd.tell_all stream b es in
+  let G : List bd.Said × (List Wrote × ℕ) → Step A × (Machine × (List Wrote × ℕ)) =
+    λ x. (elim (failure x.0) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, x.1)) in
+  let f = fails-tell ws (length t) es in
+  let p1 : G (T.0, (T.1, n)) ≡ (elim (fails ws (length t) es) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, (drop (length t + length es) ws, n))) =
+    rw (f.0, f.1) refl in
+  let p2 : (elim (fails ws (length t) es) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, (drop (length t + length es) ws, n)))
+      ≡ (elim (fails_since ws t (t ++ es)) [ | none ↦ Q.0 | some y ↦ stop y ], (after_m t Q.1, (drop (length (t ++ es)) ws, n))) =
+    rw (fails_since-append ws t es, length-append t es) refl in
+  ap G (tell_all-both stream refuse b n es) ∙ p1 ∙ p2
+    ∙ ap (λ x. (elim (fails_since ws t (trace_m x.1)) [ | none ↦ x.0 | some y ↦ stop y ], (x.1, (drop (length (trace_m x.1)) ws, n)))) (sym hk)
+
+-- A control run through the pair of bindings, with no bodies, asks the refusing one alone.
+abbrev pub beside : {X : Type 0} → List Wrote → X × (Machine × ℕ) → X × (Machine × (List Wrote × ℕ))
+beside b x = (x.0, (x.1.0, (b, x.1.1)))
+
+pub control-both : (r : Code → Machine × (List Wrote × ℕ) → Result × (Machine × (List Wrote × ℕ))) (r0 : Code → Machine × ℕ → Result × (Machine × ℕ))
+    (c : SControl) (m : Machine) (b : List Wrote) (n : ℕ)
+    → run_control (both stream refuse) r none c (m, (b, n)) ≡ beside b (run_control refusing r0 none c (m, n))
+control-both r r0 (plain c) m b n = refl
+control-both r r0 (s_call zero fr dst) m b n = refl
+control-both r r0 (s_call (suc k) fr dst) m b n = grind
+control-both r r0 (s_ask (ask_call q) dst) m b n = refl
+control-both r r0 (s_ask (ask_new c) dst) m b n = grind
+
+-- **A statement run by the driver through the stream** is the step, heard.
+pub step_with-heard : (ws : List Wrote) (r : Code → Machine × (List Wrote × ℕ) → Result × (Machine × (List Wrote × ℕ))) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine)
+    → step_with (both stream refuse) r none ci i st (left_at ws m)
+      ≡ ((heard_step ws ci i st m).0, left_at ws (heard_step ws ci i st m).1)
+step_with-heard ws r ci i st m =
+  let K = s_step none ci i st m in
+  let n = heap_end m in
+  let b = drop (length (trace_m K.1)) ws in
+  let r0 = runner refusing none depth 0 in
+  let told = told_m-heard ws (s_step none ci i st) (λ t. blind-s_step t none ci i st) m n in
+  let F = fails_since ws (trace_m m) (trace_m K.1) in
+  let S = step ci i st m in
+  let goes : (x : Step SControl) → bind_step (x, (K.1, (b, n))) (run_control (both stream refuse) r none)
+      ≡ beside b (bind_step (x, (K.1, n)) (run_control refusing r0 none)) = elim [
+    | done c ↦ control-both r r0 c K.1 b n
+    | stop y ↦ refl
+  ] in
+  let alone : bind_step (K.0, (K.1, n)) (run_control refusing r0 none) ≡ (S.0, (S.1, heap_end S.1)) =
+    sym (step-factor-calls refuse r0 none ci i st (m, n)) ∙ step-alone ci 0 i st m in
+  let tr : drop (length (trace_m S.1)) ws ≡ b = ap (λ t. drop (length t) ws) (step-trace ci i st m) in
+  ap (λ x. bind_step x (run_control (both stream refuse) r none)) told
+    ∙ elim F as (λ o. bind_step (elim o [ | none ↦ K.0 | some y ↦ stop y ], (K.1, (b, n))) (run_control (both stream refuse) r none)
+        ≡ ((heeding o S K.1).0, left_at ws (heeding o S K.1).1)) [
+      | none ↦ goes K.0 ∙ ap (beside b) alone ∙ ap (λ d. (S.0, (S.1, (d, heap_end S.1)))) (sym tr)
+      | some y ↦ ap (λ h. (stop y, (K.1, (b, h)))) (sym (keeps-s_step none ci i st m))
+    ]
+
+-- From no open handler, a step that is no `enter` leaves none open, heard too.
+pub shut-s_step : (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) → is_enter st ≡ false → handlers m ≡ [] → handlers (s_step none ci i st m).1 ≡ []
+shut-s_step ci i st m ne h =
+  elim (is_leave st) as (λ c. is_leave st ≡ c → handlers (s_step none ci i st m).1 ≡ []) [
+    | true ↦ λ nl. elim st as (λ s. st ≡ s → handlers (s_step none ci i st m).1 ≡ []) [
+        | julia (ir.leave hs) ↦ λ q. grind (q, h)
+        | other ↦ λ q. absurd (grind (q, nl))
+      ] refl
+    | false ↦ λ nl. same-s_step none ci i st ne nl m ∙ h
+  ] refl
+
+pub heard-shut : (ws : List Wrote) (ci : Code) (i : ℕ) (st : XStmt) (m : Machine) → is_enter st ≡ false → handlers m ≡ []
+    → handlers (heard_step ws ci i st m).1 ≡ []
+heard-shut ws ci i st m ne h =
+  elim (fails_since ws (trace_m m) (trace_m (s_step none ci i st m).1)) as (λ o. handlers (heeding o (step ci i st m) (s_step none ci i st m).1).1 ≡ []) [
+    | none ↦ step-shut ci i st m ne h
+    | some y ↦ shut-s_step ci i st m ne h
+  ]
+
+-- **From no open handler, a heard walk that ends with an outcome is a run through the stream that ends so,**
+-- whatever runs the bodies there are none of, with the replies past the trace left.
+pub run_from-heard : (ws : List Wrote) (r : ℕ → Code → Machine × (List Wrote × ℕ) → Result × (Machine × (List Wrote × ℕ))) (ci : Code) (k f i : ℕ)
+    (m : Machine) (o : Outcome) (m2 : Machine) → handlers m ≡ []
+    → heard_walk ws ci k i m ≡ ended (finished o) m2
+    → run_from_with (both stream refuse) r none ci (k + f) i (left_at ws m) ≡ (finished o, left_at ws m2)
+run_from-heard ws r ci zero f i m o m2 h w = absurd (cc (w))
+run_from-heard ws r ci (suc k) f i m o m2 h w =
+  let n : suc k + f ≡ suc (k + f) = omega in
+  ap (λ q. run_from_with (both stream refuse) r none ci q i (left_at ws m)) n ∙
+  (elim (stmt_at ci i) as (λ x. stmt_at ci i ≡ x → run_from_with (both stream refuse) r none ci (suc (k + f)) i (left_at ws m) ≡ (finished o, left_at ws m2)) [
+    | none ↦ λ e. let z : ended (finished (thrown unsupported)) m ≡ ended (finished o) m2 = grind (e, w) in grind (e, z)
+    | some st ↦ λ e. elim (is_enter st) as (λ c. is_enter st ≡ c → run_from_with (both stream refuse) r none ci (suc (k + f)) i (left_at ws m) ≡ (finished o, left_at ws m2)) [
+        | true ↦ λ ie.
+            let z : ended out_of_fuel m ≡ ended (finished o) m2 = grind (e, ie, w) in
+            absurd (cc (z))
+        | false ↦ λ ie.
+            let H = heard_step ws ci i st m in
+            let hx = step_with-heard ws (r (k + f)) ci i st m in
+            let shut = heard-shut ws ci i st m ie h in
+            let w1 : (x : Step Control) → H.0 ≡ x → elim x [
+                | done c ↦ elim c [ | next ↦ heard_walk ws ci k (suc i) H.1 | jump l ↦ heard_walk ws ci k l H.1 | returned v ↦ ended (finished (ok v)) H.1 ]
+                | stop y ↦ ended (finished (thrown y)) H.1 ] ≡ ended (finished o) m2 = λ x d. grind (e, ie, d, w) in
+            elim H.0 as (λ x. H.0 ≡ x → run_from_with (both stream refuse) r none ci (suc (k + f)) i (left_at ws m) ≡ (finished o, left_at ws m2)) [
+              | done c ↦ λ d. elim c as (λ y. c ≡ y → run_from_with (both stream refuse) r none ci (suc (k + f)) i (left_at ws m) ≡ (finished o, left_at ws m2)) [
+                  | next ↦ λ q. rw (e, hx, d, q) (run_from-heard ws r ci k f (suc i) H.1 o m2 shut (w1 (done next) (d ∙ ap done q)))
+                  | jump l ↦ λ q. rw (e, hx, d, q) (run_from-heard ws r ci k f l H.1 o m2 shut (w1 (done (jump l)) (d ∙ ap done q)))
+                  | returned v ↦ λ q. let z = w1 (done (returned v)) (d ∙ ap done q) in rw (e, hx, d, q) (grind (z))
+                ] refl
+              | stop y ↦ λ d. let z = w1 (stop y) d in rw (e, hx, d, catch-none y H.1 shut) (grind (z))
+            ] refl
+      ] refl
+  ] refl)
+
+-- ---- A builtin that prints nothing
+
+-- A process operation (#740) and a call on a module (#2352) tell nothing.
+pub quiet-run_builtin : (n : List ℕ) (vs : List Value) (p : Process) → b.proc_op (b.op_of n) ≡ true
+    → Process.trace (rf.run_builtin n vs p).1 ≡ Process.trace p
+quiet-run_builtin n vs p e =
+  elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c → Process.trace (rf.run_builtin n vs p).1 ≡ Process.trace p) [
+    | true ↦ λ mc. elim (md.typed_target (b.op_of n) vs (globals_of p)) as (λ o. md.typed_target (b.op_of n) vs (globals_of p) ≡ o → Process.trace (rf.run_builtin n vs p).1 ≡ Process.trace p) [
+        | some a ↦ λ ta. grind (e, mc, ta)
+        | none ↦ λ ta. elim (md.module_store (b.op_of n) vs (globals_of p) (modules_of p)) as (λ o. md.module_store (b.op_of n) vs (globals_of p) (modules_of p) ≡ o → Process.trace (rf.run_builtin n vs p).1 ≡ Process.trace p) [
+            | some a ↦ λ ms. grind (e, mc, ta, ms)
+            | none ↦ λ ms. grind (e, mc, ta, ms)
+          ] refl
+      ] refl
+    | false ↦ λ mc. grind (e, mc)
+  ] refl
