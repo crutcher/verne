@@ -55,10 +55,10 @@ or the foreign function, or says just "not supported by verne yet".
 | A host's budget, counted in turns of the machine (a turn runs one IR statement or serves one request): the cut run printed a beginning of the full run's output | proved, for one run and for a whole file, on [`napes/664/budget`][budget]. It has to be moved to today's `main` | that the cut falls on exactly turn `N`; anything about time or memory |
 | A host that stops before a move stops in a state the run visits | proved on [#2247's machine][host] | needs a port to today's turns and requests |
 
-`main` has [the fuel lemma without method bodies][mono]. #3551 was checked against `b0ff74eaa`. It needs a port to
-today's `main`, where #3379, the rework of the evaluator, is done. The [entry points that the binary uses][told] now
-describe a run by the replies it got ([`Relayed`][relay]). They say that some replies explain the run. To compare two
-runs, the port must give both the same ones.
+`main` has [the fuel lemma without method bodies][mono]. #3551 has the one with method bodies. It's checked against
+`main` at `4d69d33fc` and handed off. The [entry points that the binary uses][told] describe a run by the replies it got
+([`Relayed`][relay]). They say that some replies explain the run. To compare two such runs, both have to get the same
+replies.
 
 **Output** here is what the program tried to write, without the final error report. What arrived is another matter. A
 [law for the bytes that stdout accepted][accepted] is proved on #3551 too, if the host's log [keeps exactly those
