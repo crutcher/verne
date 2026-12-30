@@ -27,7 +27,7 @@ from Rattle.xir.specs use XStmt, julia
 from Rattle.ir.specs use Operand, Target, Rhs, Foreign
 use Rattle.ir.specs as i
 use Rattle.eval.specs.PointerCells as ptrs
-from Rattle.eval.specs.EvalIr use Asked, ask_new, ask_call, ask_world, ask_resolve, ask_address, asked, grant, alloc_of, heap_end, world_ask, world_m, world_named, builtin_called, invoked
+from Rattle.eval.specs.EvalIr use Asked, ask_new, ask_call, ask_world, ask_resolve, ask_address, asked, grant, alloc_of, heap_end, world_ask, world_m, own_op, builtin_called, invoked
 from Rattle.eval.specs.EvalIr use
     Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, read_m, with_process, machine_process, callee_m, invoke,
     kwcall_m, is_kwcall, by_name, is_apply_type, apply_type_m, is_where_op, where_m, is_declare_op, declare_global_m, declare_const_call, constfields_m, decl_op_m, builtin_call, decl_of, has_bodies, bare_m, prog_bodies, isva_at, stored, store,
@@ -55,7 +55,7 @@ from Rattle.types.types use Nominal, Node, Decl
 from Rattle.dispatch.types use Dispatched, Runs, NoMethod, Ambiguous, GaveUp
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-from Rattle.eval.specs.EvalIr use ptr_called
+from Rattle.eval.specs.EvalIr use ptr_called, ptr_or, invoke_settled
 
 -- ---- Actions that don't see a part of the state
 
@@ -231,14 +231,15 @@ blind-world_m t m = grind
 pub blind-invoked : (t : List Event) (n : List ℕ) (vs : List Value) → Blind (after_m t) (invoked n vs)
 blind-invoked t n vs = blind-cond (after_m t) (world_ask n vs) world_m (ready_m (invoke n vs)) (blind-world_m t) (blind-ready t _ (blind-invoke t n vs))
 
-pub blind-builtin_called : (t : List Event) (ci : Code) (f : Operand) (args : List Operand) → Blind (after_m t) (builtin_called ci f args)
-blind-builtin_called t ci f args = blind-cond (after_m t) (world_named f args) world_m (ready_m (builtin_call ci f args)) (blind-world_m t) (blind-ready t _ (blind-builtin_call t ci f args))
-
 -- The arguments read, then a builtin or a method called; with no method bodies, `bare_m` (#1801, #2435).
 pub blind-builtin : (t : List Event) (ci : Code) (n : List ℕ) (args : List Operand)
     → Blind (after_m t) (bind (traverse (read_m ci) args) (λ vs. invoked n vs))
 blind-builtin t ci n args =
   blind-bind (after_m t) (traverse (read_m ci) args) (λ vs. invoked n vs) (blind-reads t ci args) (λ vs. blind-invoked t n vs)
+
+pub blind-builtin_called : (t : List Event) (ci : Code) (f : Operand) (args : List Operand) → Blind (after_m t) (builtin_called ci f args)
+blind-builtin_called t ci f args = blind-cond (after_m t) (own_op f) (ready_m (builtin_call ci f args)) (bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs. invoked n vs)))
+  (blind-ready t _ (blind-builtin_call t ci f args)) (blind-bind (after_m t) (callee_m ci f) _ (blind-callee t ci f) (λ n. blind-builtin t ci n args))
 
 -- A value called with no method bodies (#2435): its definitions may change, its trace doesn't.
 pub blind-bare : (t : List Event) (fv : Value) (vs : List Value) → Blind (after_m t) (ready_m (bare_m fv vs))
@@ -293,15 +294,23 @@ pub blind-builtin_run-ran : (t : List Event) (bs : Option (List Code)) (n : List
 blind-builtin_run-ran t bs n vs (done v, m) = refl
 blind-builtin_run-ran t bs n vs (stop e, m) = grind only (blind-hidden t n e m, blind-settled t bs n vs (hidden n e m))
 
+-- A pointer cast's value or ask, the machine as it was; any other call `k`'s (#3380 K2a).
+pub blind-ptr_or : (t : List Event) (n : List ℕ) (vs : List Value) (k : MS Machine Called) → Blind (after_m t) k → Blind (after_m t) (ptr_or n vs k)
+blind-ptr_or t n vs k hk m =
+  elim (ptr_called (defs_of (Machine.process m)) n vs) as (λ o. ptr_called (defs_of (Machine.process m)) n vs ≡ o
+      → ptr_or n vs k (after_m t m) ≡ ((ptr_or n vs k m).0, after_m t (ptr_or n vs k m).1)) [
+    | some c ↦ λ p. grind only (p)
+    | none ↦ λ p. grind only (p, hk m)
+  ] refl
+
+pub blind-invoke_settled : (t : List Event) (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind (after_m t) (invoke_settled bs n vs)
+blind-invoke_settled t bs n vs m = grind only (blind-invoke t n vs m, blind-builtin_run-ran t bs n vs (invoke n vs m))
+
 pub blind-builtin_run : (t : List Event) (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind (after_m t) (builtin_run bs n vs)
 blind-builtin_run t bs n vs m =
   elim (world_ask n vs) as (λ c. world_ask n vs ≡ c → builtin_run bs n vs (after_m t m) ≡ left_after (after_m t) (builtin_run bs n vs m)) [
     | true ↦ λ w. grind only (w, blind-world_m t m)
-    | false ↦ λ w. elim (ptr_called (defs_of (Machine.process m)) n vs) as (λ o. ptr_called (defs_of (Machine.process m)) n vs ≡ o
-          → builtin_run bs n vs (after_m t m) ≡ left_after (after_m t) (builtin_run bs n vs m)) [
-        | some c ↦ λ p. grind only (w, p)
-        | none ↦ λ p. grind only (w, p, blind-invoke t n vs m, blind-builtin_run-ran t bs n vs (invoke n vs m))
-      ] refl
+    | false ↦ λ w. grind only (w, blind-ptr_or t n vs (invoke_settled bs n vs) (blind-invoke_settled t bs n vs) m)
   ] refl
 
 pub blind-guarded : (t : List Event) (bs : Option (List Code)) (n : List ℕ) (vs : List Value) → Blind (after_m t) (guarded bs n vs)
