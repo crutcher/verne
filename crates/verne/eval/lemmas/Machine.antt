@@ -25,7 +25,9 @@ from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, ok, thrown, unsupported, stack_overflow
 from Rattle.eval.specs.Code use Code
-from Rattle.xir.specs use XStmt
+from Rattle.xir.specs use XStmt, julia, tail_call
+from Rattle.eval.specs.EvalIr use moved_at, tail_moved, shut
+from Rattle.eval.specs.Lemmas.Trace use moved_at-by, tail-open, tail-none, tail-some
 from Rattle.ir.specs use Operand, call, assign, Target, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.EvalIr use
     Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, step, step_with, runner, depth,
@@ -364,6 +366,19 @@ moved-weight lim ci bs k i f cs (s_ask q dst) m s2 h =
   subst (λ x. weight lim x < cost (suc f) (lim - length cs) + waiting lim 0 cs) e
     (omega (w, one, cost-step f (lim - length cs)))
 
+-- A move of statement `st` that goes on, a tail call's too (RFC 13, #1697): a tail call's callee starts with
+-- the caller's callers and the fuel left after the step, so the measure falls as for the next statement.
+pub moved_at-weight : (st : XStmt) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (k i f : ℕ) (cs : List Suspended) (sc : SControl)
+    (m : Machine) (s2 : State) → moved_at st lim ci bs k i f cs sc m ≡ going s2 → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs
+moved_at-weight st lim ci bs k i f cs sc m s2 =
+  moved_at-by (λ x. x ≡ going s2 → weight lim s2 < cost (suc f) (lim - length cs) + waiting lim 0 cs) st lim ci bs k i f cs sc m
+    (moved-weight lim ci bs k i f cs sc m s2)
+    (λ b fr dst e h eb hr. omega (raise-weight lim k f cs unsupported m s2 hr, cost-step f (lim - length cs)))
+    (λ b fr dst c2 e h eb hr.
+      let e2 : record { code = b; pc = 1; fuel = f; m = with_frame fr m; callers = cs; pending = none } ≡ s2 = cc (hr) in
+      subst (λ x. weight lim x < cost (suc f) (lim - length cs) + waiting lim 0 cs) e2
+        (omega (weight-of lim b 1 f (with_frame fr m) cs, cost-step f (lim - length cs))))
+
 -- The serving of a request record, when it goes on: the record's one turn spent.
 pub serve-weight : {S : Type 0} (fa : Answers S) (lim : ℕ) (p : Pending) (st st2 : State) (s : S)
     → State.pending st ≡ some p → (serve fa p st s).0 ≡ going st2 → weight lim st2 < weight lim st
@@ -409,9 +424,9 @@ move-weight fa lim ci bs s s2 sv h =
                     elim (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0
                       as (λ x. (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0 ≡ x → weight lim s2 < weight lim s) [
                       | done sc ↦ λ dd.
-                          let hm : moved lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0 ≡ going s2 =
+                          let hm : moved_at st lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0 ≡ going s2 =
                             grind (ef, ec, e, dd, h) in
-                          let lt = moved-weight lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0 s2 hm in
+                          let lt = moved_at-weight st lim ci bs (State.code s) (State.pc s) f (State.callers s) sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0 s2 hm in
                           omega (ws, lt)
                       | stop y ↦ λ dd.
                           let r : raise (State.code s) f (State.callers s) y (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0 ≡ going s2 = grind (ef, ec, e, dd, h) in
@@ -704,6 +719,29 @@ moved-above lim ci bs kc i f cs k (s_call b fr dst) m =
 
 moved-above lim ci bs kc i f cs k (s_ask q dst) m = refl
 
+-- A tail call's move above `k` (RFC 13, #1697): its callee takes the caller's place, with no room asked.
+pub tail_moved-above : (lim : ℕ) (ci : Code) (bs : Option (List Code)) (kc i f : ℕ) (cs k : List Suspended) (c : SControl) (m : Machine)
+    → tail_moved (lim + length k) ci bs kc i f (k ++ cs) c m ≡ lifted k (tail_moved lim ci bs kc i f cs c m)
+tail_moved-above lim ci bs kc i f cs k (plain c) m = moved-above lim ci bs kc i f cs k (plain c) m
+tail_moved-above lim ci bs kc i f cs k (s_ask q dst) m = moved-above lim ci bs kc i f cs k (s_ask q dst) m
+tail_moved-above lim ci bs kc i f cs k (s_call b fr dst) m =
+  let G = tail_moved (lim + length k) ci bs kc i f (k ++ cs) (s_call b fr dst) m ≡ lifted k (tail_moved lim ci bs kc i f cs (s_call b fr dst) m) in
+  elim (shut m) as (λ o. shut m ≡ o → G) [
+    | false ↦ λ h. tail-open (lim + length k) ci bs kc i f (k ++ cs) b fr dst m h ∙ moved-above lim ci bs kc i f cs k (s_call b fr dst) m
+        ∙ ap (lifted k) (sym (tail-open lim ci bs kc i f cs b fr dst m h))
+    | true ↦ λ h. elim (body_at bs b) as (λ o. body_at bs b ≡ o → G) [
+        | none ↦ λ e. tail-none (lim + length k) ci bs kc i f (k ++ cs) b fr dst m h e ∙ raise-above kc f cs k unsupported m
+            ∙ ap (lifted k) (sym (tail-none lim ci bs kc i f cs b fr dst m h e))
+        | some c2 ↦ λ e. tail-some (lim + length k) ci bs kc i f (k ++ cs) b fr dst m c2 h e
+            ∙ ap (lifted k) (sym (tail-some lim ci bs kc i f cs b fr dst m c2 h e))
+      ] refl
+  ] refl
+
+pub moved_at-above : (st : XStmt) (lim : ℕ) (ci : Code) (bs : Option (List Code)) (kc i f : ℕ) (cs k : List Suspended) (c : SControl) (m : Machine)
+    → moved_at st (lim + length k) ci bs kc i f (k ++ cs) c m ≡ lifted k (moved_at st lim ci bs kc i f cs c m)
+moved_at-above (julia x) lim ci bs kc i f cs k c m = moved-above lim ci bs kc i f cs k c m
+moved_at-above (tail_call x) lim ci bs kc i f cs k c m = tail_moved-above lim ci bs kc i f cs k c m
+
 -- The serving of a request record, above `k`.
 pub serve-above : {S : Type 0} (fa : Answers S) (k : List Suspended) (p : Pending) (st : State) (s : S)
     → serve fa p (above k st) s ≡ (lifted k (serve fa p st s).0, (serve fa p st s).1)
@@ -734,7 +772,7 @@ move-above fa lim ci bs k s sv =
                 | some st ↦ λ e.
                     elim (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0
                       as (λ x. (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).0 ≡ x → move fa (lim + length k) ci bs (above k s) sv ≡ (lifted k (move fa lim ci bs s sv).0, (move fa lim ci bs s sv).1)) [
-                      | done sc ↦ λ dd. grind (ef, ec, e, dd, moved-above lim ci bs (State.code s) (State.pc s) f (State.callers s) k sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0)
+                      | done sc ↦ λ dd. grind (ef, ec, e, dd, moved_at-above st lim ci bs (State.code s) (State.pc s) f (State.callers s) k sc (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0)
                       | stop y ↦ λ dd. grind (ef, ec, e, dd, raise-above (State.code s) f (State.callers s) k y (told_m fa (s_step bs c (State.pc s) st) (State.m s, sv)).1.0)
                     ] refl
               ] refl

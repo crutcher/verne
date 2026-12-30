@@ -1,5 +1,7 @@
 -- The two evaluators agree (#921, docs/design/machine.md): the machine's roots are the recursion's, through
--- any binding (#2479, layer 3c).
+-- any binding (#2479, layer 3c), on Julia's code (`julia_run`: the code and the program's bodies in `xir`'s
+-- Julia subset). At a tail call (RFC 13, #1697) the machine keeps no frame for the caller where the recursion
+-- keeps one and counts it against the depth, so there the two may differ (RFC 13's open `tail-sim`).
 --
 -- - `s_eval_ir_in_with-agrees`: for every binding's model and every state it starts in,
 --   `s_eval_ir_in_with ≡ eval_ir_in_with`, exactly: the same result, the same process and the same binding's
@@ -30,7 +32,10 @@ from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.base.specs use Value, Exception, ok, thrown, unsupported, stack_overflow, exhausted
 from Rattle.eval.specs.Code use Code
-from Rattle.xir.specs use XStmt
+from Rattle.xir.specs use XStmt, is_julia, julia_only, all_julia
+from Rattle.xir.specs.Lemmas.Embed use stmt_at-julia, all_julia-at
+from std.Bool use ◌&&◌
+from Rattle.eval.specs.EvalIr use prog_bodies
 from Rattle.ir.specs use Target, to_slot, to_global, main, user
 from Rattle.eval.specs.EvalIr use
     Machine, Frame, Result, finished, out_of_fuel, Control, next, jump, returned, step_with, runner, depth,
@@ -169,6 +174,24 @@ occ-same out_of_fuel y e = inr (refl, occ-exhausted y (sym e))
 pub code_at-body : (ci : Code) (bs : Option (List Code)) (b : ℕ) (body : Code) → body_at bs b ≡ some body → code_at ci bs b ≡ some body
 code_at-body ci bs zero body e = absurd (cc (e))
 code_at-body ci bs (suc b) body e = e
+
+-- ---- Julia's code: where the machine moves as the recursion runs
+
+-- Code with no kind of the stage's own (`xir`'s Julia subset), the program's bodies too. The machine's tail
+-- moves (RFC 13, #1697) happen only at a tail call, so on such code the machine runs as the recursion does,
+-- call for call; at a tail call it keeps no frame for the caller, where the recursion keeps one (and counts
+-- its depth), so the agreement is claimed of Julia's code alone (RFC 13's `tail-sim` is the rest).
+abbrev pub julia_run : Code → Option (List Code) → Bool
+julia_run ci bs = julia_only ci && all_julia (prog_bodies bs)
+
+-- What the machine finds in Julia's code is a Julia statement.
+pub julia-at : (ci : Code) (bs : Option (List Code)) (kc : ℕ) (c : Code) (i : ℕ) (st : XStmt)
+    → julia_run ci bs ≡ true → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → is_julia st ≡ true
+julia-at ci bs zero c i st J hc e =
+  let jc : julia_only c ≡ true = grind (J, hc) in stmt_at-julia c i st jc e
+julia-at ci bs (suc b) c i st J hc e =
+  let ja : all_julia (prog_bodies bs) ≡ true = grind (J) in
+  stmt_at-julia c i st (all_julia-at (prog_bodies bs) b c ja hc) e
 
 -- ---- The simulation
 
@@ -310,10 +333,10 @@ throw-step fa ci bs K f rest kc c i m s st y m1 s1 hc e mv sx =
 call-deep : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (k2 f : ℕ) (ih : SimAt fa k2 f ci bs) (rest : SimAt fa (suc k2) f ci bs)
     (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
     → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
-    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body → is_julia st ≡ true
     → SimOut fa (suc k2) (suc f) ci bs kc c i m s
 unfolding runner
-call-deep {S = S} fa ci bs k2 f ih rest kc c i m s st b fr dst body hc e dd eb =
+call-deep {S = S} fa ci bs k2 f ih rest kc c i m s st b fr dst body hc e dd eb js =
   let K = suc k2 in
   let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
   let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
@@ -325,7 +348,7 @@ call-deep {S = S} fa ci bs k2 f ih rest kc c i m s st b fr dst body hc e dd eb =
   let sf = step-factor fa (runner fa bs K f) bs c i st (m, s) in
   let s0 = at_code kc i (suc f) m in
   let s1 = above (sus ∷ []) (at_code b 1 f cm) in
-  let mv1 : turn fa K ci bs s0 s ≡ (going s1, sb) = grind (hc, e, dd, eb) in
+  let mv1 : turn fa K ci bs s0 s ≡ (going s1, sb) = grind (hc, e, dd, eb, js) in
   let callee = ih b body 1 cm sb (code_at-body ci bs b body eb) in
   let up = ends-above fa k2 ci bs (sus ∷ []) (at_code b 1 f cm) sb callee.0 callee.1 callee.2 callee.3 in
   let lk : k2 + length (sus ∷ []) ≡ K = grind (lengths) in
@@ -363,16 +386,16 @@ call-case : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) 
     (rest : SimAt fa K f ci bs)
     (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt) (b : ℕ) (fr : Frame) (dst : Dest) (body : Code)
     → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st
-    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body
+    → (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) → body_at bs b ≡ some body → is_julia st ≡ true
     → SimOut fa K (suc f) ci bs kc c i m s
 unfolding runner
-call-case fa ci bs zero f ih rest kc c i m s st b fr dst body hc e dd eb =
+call-case fa ci bs zero f ih rest kc c i m s st b fr dst body hc e dd eb js =
   let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
   let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
   let sf = step-factor fa (runner fa bs zero f) bs c i st (m, s) in
-  throw-step fa ci bs zero f rest kc c i m s st stack_overflow (with_process (Machine.process m1) m1) sb hc e (grind (hc, e, dd, eb)) (sf ∙ grind (dd, eb))
-call-case fa ci bs (suc k2) f ih rest kc c i m s st b fr dst body hc e dd eb =
-  call-deep fa ci bs k2 f (ih k2 refl) rest kc c i m s st b fr dst body hc e dd eb
+  throw-step fa ci bs zero f rest kc c i m s st stack_overflow (with_process (Machine.process m1) m1) sb hc e (grind (hc, e, dd, eb, js)) (sf ∙ grind (dd, eb))
+call-case fa ci bs (suc k2) f ih rest kc c i m s st b fr dst body hc e dd eb js =
+  call-deep fa ci bs k2 f (ih k2 refl) rest kc c i m s st b fr dst body hc e dd eb js
 
 -- A foreign call: the recursion answers it in place; the machine pushes its request record, and the next
 -- turn serves it with the same answer, from the same binding's state (ADR 0010, case 0006). Then both go
@@ -412,8 +435,8 @@ ask-case fa ci bs K f rest kc c i m s st q dst hc e dd =
 -- One statement, `f + 1` fuel: the step, then the same turn on both.
 sim-step : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (K f : ℕ) (ih : (k2 : ℕ) → K ≡ suc k2 → SimAt fa k2 f ci bs)
     (rest : SimAt fa K f ci bs) (kc : ℕ) (c : Code) (i : ℕ) (m : Machine) (s : S) (st : XStmt)
-    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → SimOut fa K (suc f) ci bs kc c i m s
-sim-step fa ci bs K f ih rest kc c i m s st hc e =
+    → code_at ci bs kc ≡ some c → stmt_at c i ≡ some st → is_julia st ≡ true → SimOut fa K (suc f) ci bs kc c i m s
+sim-step fa ci bs K f ih rest kc c i m s st hc e js =
   let sf = step-factor fa (runner fa bs K f) bs c i st (m, s) in
   let m1 = (told_m fa (s_step bs c i st) (m, s)).1.0 in
   let sb = (told_m fa (s_step bs c i st) (m, s)).1.1 in
@@ -429,7 +452,7 @@ sim-step fa ci bs K f ih rest kc c i m s st hc e =
               | none ↦ λ eb. throw-step fa ci bs K f rest kc c i m s st unsupported m1 sb hc e (grind (hc, e, dd, q, eb)) (sf ∙ grind (dd, q, eb))
               | some body ↦ λ eb.
                   let dd2 : (told_m fa (s_step bs c i st) (m, s)).0 ≡ done (s_call b fr dst) = dd ∙ ap (λ w. done w) q in
-                  call-case fa ci bs K f ih rest kc c i m s st b fr dst body hc e dd2 eb
+                  call-case fa ci bs K f ih rest kc c i m s st b fr dst body hc e dd2 eb js
             ] refl
         | s_ask rq dst ↦ λ q. ask-case fa ci bs K f rest kc c i m s st rq dst hc e (dd ∙ ap (λ w. done w) q)
       ] refl
@@ -437,55 +460,55 @@ sim-step fa ci bs K f ih rest kc c i m s st hc e =
   ] refl
 
 -- `K` levels left, by induction on the fuel (`ih`: the callees, one level down).
-sim-fuel : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (K : ℕ) (ih : (k2 : ℕ) → K ≡ suc k2 → (f : ℕ) → SimAt fa k2 f ci bs)
-    (f : ℕ) → SimAt fa K f ci bs
-sim-fuel fa ci bs K ih zero kc c i m s hc = out-now fa K zero ci bs kc c i m s out_of_fuel m s refl refl
-sim-fuel fa ci bs K ih (suc f) kc c i m s hc =
+sim-fuel : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (J : julia_run ci bs ≡ true) (K : ℕ)
+    (ih : (k2 : ℕ) → K ≡ suc k2 → (f : ℕ) → SimAt fa k2 f ci bs) (f : ℕ) → SimAt fa K f ci bs
+sim-fuel fa ci bs J K ih zero kc c i m s hc = out-now fa K zero ci bs kc c i m s out_of_fuel m s refl refl
+sim-fuel fa ci bs J K ih (suc f) kc c i m s hc =
   elim (stmt_at c i) as (λ o. stmt_at c i ≡ o → SimOut fa K (suc f) ci bs kc c i m s) [
     | none ↦ λ e. out-now fa K (suc f) ci bs kc c i m s (finished (thrown unsupported)) m s (grind (hc, e)) (grind (e))
-    | some st ↦ λ e. sim-step fa ci bs K f (λ k2 ek. ih k2 ek f) (sim-fuel fa ci bs K ih f) kc c i m s st hc e
+    | some st ↦ λ e. sim-step fa ci bs K f (λ k2 ek. ih k2 ek f) (sim-fuel fa ci bs J K ih f) kc c i m s st hc e (julia-at ci bs kc c i st J hc e)
   ] refl
 
--- **The simulation:** at every level and fuel, through any binding.
-pub sim : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) (k f : ℕ) → SimAt fa k f ci bs
-sim fa ci bs zero f = sim-fuel fa ci bs zero (λ k2 e. absurd (omega (e))) f
-sim fa ci bs (suc k) f = sim-fuel fa ci bs (suc k) (λ k2 e f2. subst (λ x. SimAt fa x f2 ci bs) (omega (e)) (sim fa ci bs k f2)) f
+-- **The simulation:** at every level and fuel, through any binding, on Julia's code.
+pub sim : {S : Type 0} (fa : Answers S) (ci : Code) (bs : Option (List Code)) → julia_run ci bs ≡ true → (k f : ℕ) → SimAt fa k f ci bs
+sim fa ci bs J zero f = sim-fuel fa ci bs J zero (λ k2 e. absurd (omega (e))) f
+sim fa ci bs J (suc k) f = sim-fuel fa ci bs J (suc k) (λ k2 e f2. subst (λ x. SimAt fa x f2 ci bs) (omega (e)) (sim fa ci bs J k f2)) f
 
 -- **A run agrees:** the machine's run with room for `d` callers is the recursion's at `d` levels, up to
 -- `out_of_calls`, with the same process and the same binding's state, for every depth (so every host's
 -- `Semantics`, #2415), every binding's model and every state it starts in.
 pub s_run_with-agrees : {S : Type 0} (fa : Answers S) (d : ℕ) (ci : Code) (bs : Option (List Code)) (f : ℕ) (m : Machine) (s : S)
-    → Agrees (run_from_with fa (runner fa bs d) bs ci f 1 (m, s))
+    → julia_run ci bs ≡ true → Agrees (run_from_with fa (runner fa bs d) bs ci f 1 (m, s))
         (s_run_with fa d ci bs (start_at 1 f m) s).0 (s_run_with fa d ci bs (start_at 1 f m) s).1.0 (s_run_with fa d ci bs (start_at 1 f m) s).1.1
-s_run_with-agrees fa d ci bs f m s =
-  let h = sim fa ci bs d f 0 ci 1 m s refl in
+s_run_with-agrees fa d ci bs f m s J =
+  let h = sim fa ci bs J d f 0 ci 1 m s refl in
   let run : s_run_with fa d ci bs (start_at 1 f m) s ≡ (h.0, (h.1, h.2)) = ends-run fa d ci bs (at_code 0 1 f m) s h.0 h.1 h.2 h.3 in
   (ap (λ x. out_of_calls x.0) run ∙ h.4.0, ap (λ x. Machine.process x.1.0) run ∙ h.4.1, ap (λ x. x.1.1) run ∙ h.4.2)
 
 -- **The roots agree, exactly, through any binding and at any call depth:** the same ending, process and
 -- binding's state.
 pub s_eval_ir_in_under-agrees : {S : Type 0} (d : ℕ) (fa : Answers S) (fuel : ℕ) (ci : Code) (p : Process) (s : S)
-    → s_eval_ir_in_under d fa fuel ci p s ≡ eval_ir_in_under d fa fuel ci p s
-s_eval_ir_in_under-agrees d fa fuel ci p s =
-  let a = s_run_with-agrees fa d ci (bodies_of p) fuel (entry ci (with_bodies none p)) s in
+    → julia_run ci (bodies_of p) ≡ true → s_eval_ir_in_under d fa fuel ci p s ≡ eval_ir_in_under d fa fuel ci p s
+s_eval_ir_in_under-agrees d fa fuel ci p s J =
+  let a = s_run_with-agrees fa d ci (bodies_of p) fuel (entry ci (with_bodies none p)) s J in
   grind (a.0, a.1, a.2)
 
 -- At the `cli` profile's depth.
 pub s_eval_ir_in_with-agrees : {S : Type 0} (fa : Answers S) (fuel : ℕ) (ci : Code) (p : Process) (s : S)
-    → s_eval_ir_in_with fa fuel ci p s ≡ eval_ir_in_with fa fuel ci p s
-s_eval_ir_in_with-agrees fa fuel ci p s = s_eval_ir_in_under-agrees depth fa fuel ci p s
+    → julia_run ci (bodies_of p) ≡ true → s_eval_ir_in_with fa fuel ci p s ≡ eval_ir_in_with fa fuel ci p s
+s_eval_ir_in_with-agrees fa fuel ci p s J = s_eval_ir_in_under-agrees depth fa fuel ci p s J
 
 -- With the refusing binding, the collecting roots agree exactly.
-pub s_run_program-agrees : (fuel : ℕ) (ci : Code) (bs : List Code) → s_run_program fuel ci bs ≡ run_program fuel ci bs
-s_run_program-agrees fuel ci bs =
-  let a = s_run_with-agrees refusing depth ci (some bs) fuel (entry ci pr.start) (heap_end (entry ci pr.start)) in
+pub s_run_program-agrees : (fuel : ℕ) (ci : Code) (bs : List Code) → julia_run ci (some bs) ≡ true → s_run_program fuel ci bs ≡ run_program fuel ci bs
+s_run_program-agrees fuel ci bs J =
+  let a = s_run_with-agrees refusing depth ci (some bs) fuel (entry ci pr.start) (heap_end (entry ci pr.start)) J in
   grind (a.0, a.1)
 
-pub s_eval_ir_in-agrees : (fuel : ℕ) (ci : Code) (p : Process) → s_eval_ir_in fuel ci p ≡ eval_ir_in fuel ci p
-s_eval_ir_in-agrees fuel ci p = ap (λ r. (r.0, r.1)) (s_eval_ir_in_with-agrees refusing fuel ci p (heap_end (entry ci p)))
+pub s_eval_ir_in-agrees : (fuel : ℕ) (ci : Code) (p : Process) → julia_run ci (bodies_of p) ≡ true → s_eval_ir_in fuel ci p ≡ eval_ir_in fuel ci p
+s_eval_ir_in-agrees fuel ci p J = ap (λ r. (r.0, r.1)) (s_eval_ir_in_with-agrees refusing fuel ci p (heap_end (entry ci p)) J)
 
 -- **Through any binding, the same events:** whatever a binding keeps of them (`hear_all f`), the machine's
 -- run gives it what the recursion's does.
-pub s_eval_ir_in-heard : {H : Type 0} (f : H → pr.Event → H) (h : H) (fuel : ℕ) (ci : Code) (p : Process)
+pub s_eval_ir_in-heard : {H : Type 0} (f : H → pr.Event → H) (h : H) (fuel : ℕ) (ci : Code) (p : Process) → julia_run ci (bodies_of p) ≡ true
     → pr.hear_all f h (Process.trace (s_eval_ir_in fuel ci p).1) ≡ pr.hear_all f h (Process.trace (eval_ir_in fuel ci p).1)
-s_eval_ir_in-heard f h fuel ci p = ap (λ r. pr.hear_all f h (Process.trace r.1)) (s_eval_ir_in-agrees fuel ci p)
+s_eval_ir_in-heard f h fuel ci p J = ap (λ r. pr.hear_all f h (Process.trace r.1)) (s_eval_ir_in-agrees fuel ci p J)

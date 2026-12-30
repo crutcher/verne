@@ -232,7 +232,10 @@ it, since a bug in it would be in both. `Rattle.eval.specs.Lemmas.Laws`.
 
 ## Exported lemmas (`lemmas/Agree.antt`, #921)
 
-The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`.
+The two evaluators agree: `Rattle.eval.specs.Lemmas.Agree`, on Julia's code (`julia_run ci bs`: the code
+and the program's bodies in `xir`'s Julia subset, `julia-at`). At a tail call (RFC 13, #1697) the machine
+drops the caller's frame where the recursion keeps it and counts it against the depth, so each lemma below
+takes `julia_run` as its premise.
 
 | Name | Says |
 |---|---|
@@ -269,6 +272,7 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
 | `after t p`, `after_m`, `after_s` | A process, a machine or a state with the events `t` before its own. |
 | `Blind g k`, `left_after` | The action `k` doesn't see what `g` changes: from `g s` it gives the same, and leaves `g` of what it leaves. `blind-bind`, `blind-each`, `blind-cond` and `blind-zoom` build it from parts; a new statement needs one line in `blind-s_step`. |
 | `move-after`, `s_go-after`, `s_run-after` | The machine is blind to `after t`. |
+| `tail-open`, `tail-none`, `tail-some`, `moved_at-by` | A tail call's move (RFC 13, #1697, `tail_moved`) by its three cases: `moved`'s from an activation that isn't `shut`; else an unsupported body's throw, or the callee in the caller's place with its callers and fuel. `moved_at-by` proves a law of every move from `moved`'s and those two; `moved_at-after`, `-keeps`, `-heap`, `-ok`, `-weight`, `-above`, `-rn` are the laws so. |
 | `quiet-after`, `s_run-quiet` | A state is its events before its quiet self (`quiet`), so the run from it is the run from the quiet state with those events in front: why a host may take them out at a pause. |
 | `blind-took` | Taking a foreign reply (`took`, #3378) reads the definitions and the heap and writes the heap: blind to the trace. |
 | `blind-catch`, `blind-caught`, `under-after`, `unwind-after`, `raise-after` | A catch, and a throw's way down the callers, don't see the trace (RFC 02). |
@@ -454,7 +458,7 @@ the tail shift at the start, and room at the original run's last machine.
 | `rn_ask`, `rn_reply`, `BlindAsk`, `BlindTell`, `Blind`, `blind_tell-eq` | **A binding blind to `σ` up to `R`:** from related states, a renamed ask's reply is the ask's, renamed (a world ask's version; a thrown exception's), an event's reply is the same, and the states after are related. Every environment binding is blind with `R` equality. |
 | `RnAt`, `RnMoved`, `RnRun` | The relations a renamed action, move and run keep: outcome and machine renamed, binding's states related. |
 | `catch_in-process`, `under-process`, `unwind-process`, `raise-process`, `room-of`, `moved-le` | A catch keeps the process, so a throw's room is its machine's; a move's machine is no older than `moved_ok`'s bound. |
-| `resumed-rn`, `under-rn`, `unwind-rn`, `raise-rn`, `served-rn`; `returned_to-rn`, `moved-rn`, `stepped-le`, `stepped-rn` | The moves: a throw through the callers, with no hypothesis; a return, a call, a request pushed, with the step's room. |
+| `resumed-rn`, `under-rn`, `unwind-rn`, `raise-rn`, `served-rn`; `returned_to-rn`, `moved-rn`, `shut-rn`, `tail_moved-rn`, `moved_at-rn`, `stepped-le`, `stepped-rn` | The moves: a throw through the callers, with no hypothesis; a return, a call, a request pushed, with the step's room. |
 | `tell_all-blind`, `failure-fix`, `told-rn` | A step's events told: the same events, so the same replies, and related states. |
 | `wrote-rn`, `taken-rn`, `decode_at-rn`, `decode-rn`, `took-rn`, `grant-eqv`, `replied-eqv`, `world_outcome-rn`, `answered-rn` | A request answered from related states: a call's reply taken, a new cell granted, a version's number. |
 | `serve-rn`, `step-rn`, `move-rn`, `turn-rn`, `s_go-rn`, `waiting-rn`, `pend-rn`, `weight-rn` | A request served, a move, a turn, and the turns, by induction carrying `sok`, the tail shift and `R`. |
@@ -576,7 +580,7 @@ Allocation by counting: `Rattle.eval.specs.Lemmas.Counting` and `…CounterRun`.
 | `hold-answered` | What a step asks, answered by the refusing binding, keeps the counter at the heap's length (`Tracks`, `Holds`). |
 | `track-runner`, `run_from_with-tracks`, `eval_ir_under-tracks`, `eval_ir_in_under-tracks` | So does the recursion, at every depth and fuel: a run from the heap's length ends with its counter at the heap's length (lowering's chain carries it from one statement to the next). |
 | `turn-tracks`, `s_listen_with-tracks`, `serve-tracks` | So do the machine's turns, and its turns up to a pause. |
-| `move_plain-heap`, `moved-heap`, `raise-heap`, `unwind-heap`, `under-heap`, `returned_to-heap`, `catch-heap` | A move with the machine's step alone keeps the heap's length. |
+| `move_plain-heap`, `moved-heap`, `moved_at-heap`, `raise-heap`, `unwind-heap`, `under-heap`, `returned_to-heap`, `catch-heap` | A move with the machine's step alone keeps the heap's length. |
 | `hold-step_with`, `hold-run_control`, `hold-run_called`, `hold-caught`, `hold-run_from_with`, `hold-bind`, `hold-step`, `hold-on_m`, `grant-heap` | The steps. |
 
 ## Exported lemmas (`lemmas/Codec.antt`, #3378, #3517)
