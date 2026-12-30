@@ -126,8 +126,9 @@ session's `Teller` (`crates/verne/cli/src/session.rt`), and the binary's host pe
   - *The GC:* Verne's heap is the only heap. A foreign call's GC-root operands are evaluated and held by
     the frame, and mean nothing to a binding. The reference binding answers the `jl_gc_*` entries as
     one thread with no observable collection (`jl_gc_safepoint` and `jl_gc_collect` change nothing;
-    `jl_gc_enable` gives the previous state, kept in `World`). Finalizers stay unbound until the
-    collector (M8) decides when they run.
+    `jl_gc_enable` gives the previous state, kept in `World`). Collection is on the binding's far side
+    (allocation is the binding's ask, case 0004), so finalizers stay unbound: when one runs is a
+    binding's to answer (the maintainer, 2026-12-30, #27).
   - *Threads, tasks and signals:* the reference binding answers as thread 1 of 1; signals are unbound.
 
 ### 3. Who supplies a binding
