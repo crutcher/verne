@@ -153,7 +153,7 @@ simulation was by `plain_walk`; since #3710 it is by `Catching.antt`'s `around`.
 | `Same k`, `same-bind`, `same-each`, `same-cond`, `same-s_step` | `k` leaves the handlers as they were; built from parts, as `Trace.antt`'s `Blind`; every statement but `enter` and `leave` does (a new statement needs one line in `same-s_step`). |
 | `step-shut` | From no open handler, a step that is no `enter` leaves none open. |
 
-## Exported lemmas (`lemmas/Replies.antt`, `lemmas/Catching.antt`, #3710, #3844)
+## Exported lemmas (`lemmas/Replies.antt`, `lemmas/Catching.antt`, `lemmas/Listing.antt`, #3710, #3844)
 
 Code run under two streams of replies. One is to its writes (`Binding.stream`), event `k` of the trace answered by
 reply `k`. The other is to its asks of the foreign binding (`Foreign.feed`): an ask leaves no event, so that stream
@@ -166,6 +166,8 @@ is consumed, and a `Heard` is a machine with the replies still left of it. Past 
 | `above ws d ci k i m` | `k` statements, a throw going to the handlers above the lowest `d`. `above-append`: they compose. `above-seen`: a walk one handler deeper, seen from here. |
 | `around ws ci k i m` | `above` from the handlers open at `m`, leaving as many. `around-then`: they compose. |
 | `run-above` | A walk from no open handler that ends with an outcome is a run that ends so, with the replies past its trace left, and the same replies to asks. |
+| `run-more` | A run that ended, its result not `out_of_fuel`, ends the same with more fuel. |
+| `run-listed` (`lemmas/Listing.antt`) | A root's run under any lawful bindings is its run under the lists of the replies that they gave, whatever replies follow in them. |
 
 ## Exported lemmas (`lemmas/Machine.antt`, #921)
 
