@@ -15,11 +15,11 @@ which every pass here proves, so passes chain.
 
 | Item | What it is |
 |---|---|
-| `tail_at(x, p)` | Whether statement `p` (from 1) of `x` is a call in tail position, equal to `specs.tail_at`: a call whose value goes to `%p` or a local slot, after which the walk from `p + 1`, bounded by the body's length, meets only moves of a carrier of the value (`%q = x`, `slot = x`), `goto`s, and then a `return` of a carrier. Anything else (a call, `GotoIfNot`, `enter`, `leave`, a global store, `new`, a kind of the stage's own) ends the walk: not tail. Linear in the body. |
+| `tail_at(x, p)` | Whether statement `p` (from 1) of `x` is a call in tail position, equal to `specs.tail_at`: a call whose value goes to `%p`, after which the walk from `p + 1`, bounded by the body's length, meets only moves of a carrier of the value (`%q = x`), `goto`s, and then a `return` of a carrier. Anything else (a call, a store to a slot or a global, `GotoIfNot`, `enter`, `leave`, `new`, a kind of the stage's own) ends the walk: not tail. Linear in the body. |
 | `tail_sites(x)` | Every statement of `x` that `tail_at` finds, in order, equal to `specs.tail_sites`. |
 | `mark_tails(x)` | The pass (#1696), equal to `specs.mark_tails`: each call where `tail_at` holds on `x` becomes `XStmt::TailCall`, keeping the statements after it; the rest as it is. It moves every statement and copies none. Its proofs: `erase (mark_tails x) ≡ erase x`, and `SoundTails` (`lemmas/Tails.antt`). |
 | `Enabled`, `compile(e, x)` | The registry (the maintainer on #3687, Q6): one off switch a pass (`Enabled { mark_tails }`), and `compile`, equal to `specs.compile`, which runs each pass of `specs.pipeline` that is on, in order. A host sets the switches from its `Semantics` (`mark_tails` only with tail calls on) and from what core semantic work has turned off, so a pass can be disabled without waiting for its rework. `none_enabled()` makes the stage the identity. |
-| `Carrier` | Where the call's value is known to be (`specs.Carrier`): an SSA value or a local slot. |
+| `Carrier` | Where the call's value is known to be (`specs.Carrier`): an SSA value. Not yet a local slot: a frame too short for a slot loses its write, and the read after it throws `UndefVarError` where a tail call would have returned the value, so slots wait for a proved frame shape (#1697). |
 
 The specs (`specs/Lib.antt`) give the walk as RFC 13's table: `walk_step` for one statement, `tail_walk`
 for the bounded walk, `call_carrier` for the call statement's own carrier.
