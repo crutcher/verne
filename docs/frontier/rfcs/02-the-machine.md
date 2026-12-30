@@ -1,31 +1,34 @@
 # RFC 02: What a running program must remember
 
-> **Proposed, second version.** Replaces the [first version][old] (#921).
-> [Verne][drivers] at `e287c9f27`. [Research][research] at `c7c9077ca`.
-> *Proved* means machine checked. *Ran* reports examples. *Planned* marks work ahead.
+> **Proposed, second version.** Replaces the [first version][old] (#921). [Verne][drivers] at
+> `e287c9f27`. [Research][research] at `c7c9077ca`. *Proved* means accepted by the proof checker
+> AnTT or by Rattle, the language that Verne is written in. *Ran* reports examples. *Planned* marks
+> work ahead.
 
 ## What this decides
 
-*Proved.* After the host accepts `ready>`, a [program][line] waits for
-one byte. From there, `abc` followed by a newline gives 3.
-A newline alone gives 0. A pause must preserve **both futures**.
+A **host** is a program that runs Julia code, such as the `verne` binary. An **engine** is what it
+runs the code with: an interpreter or compiled code. A **binding** is the host's code that takes
+what the program writes and answers its foreign calls. This RFC decides what an engine must keep
+when it pauses, so that the run can go on from there.
 
-An engine runs Julia for a host. At every pause it offers,
-the ordinary interpreter must be able to
-take over. For every sequence of thread choices, replies and interrupts
-the host allows, require the same outstanding requests, ordered exchanges
-and ending as uninterrupted execution from the same start.
+*Proved.* After the host accepts `ready>`, a [program][line] waits for one byte. From there, `abc` followed by a newline
+gives 3. A newline alone gives 0. So a pause must preserve **both futures**.
 
-Require this for every binding, the interface to the outside.
-[Verne][interaction] compares exchanges (request or event plus reply),
-then the full result, including any refusal.
+At every pause that an engine offers, the ordinary interpreter must be able to take over. The run
+then goes on as if nobody had paused it: for the same choice of threads, replies and interrupts, it
+waits for the same requests, makes the same exchanges in the same order and ends in the same way.
+
+This holds for every binding. An *exchange* is a request, or an event such as a write, together with
+its reply. [Verne][interaction] compares two runs by their exchanges and then by the full result, a
+refusal included.
 
 ## What counts as an answer
 
-The [research definition][architecture] takes the program and
-Julia's library `Base` as instructions. Fix the rules for types and methods.
-One [move][move] takes a [state][state], thread and [input][input] to a
-new state. Log thread and input even when nothing arrives.
+Beside Verne we have a *research definition* of Julia in AnTT, which doesn't ship. [It
+takes][architecture] the program and Julia's library `Base` as instructions, and has fixed rules for
+types and methods. One [move][move] takes a [state][state], a thread and an [input][input] to a new
+state. A log keeps the thread and the input of each move, also when nothing arrives.
 
 - **Finished.** The [host sees][sight] a return without its value,
   an exit status or the type name of an uncaught exception.
@@ -34,17 +37,17 @@ new state. Log thread and input even when nothing arrives.
 - **Refused.** The [engine][words] cannot proceed. It cannot declare
   that the definition stopped. Neither case gives a Julia answer.
 
-The [host][architecture] may pause or abandon a run. The definition
-imposes no step limit. Julia sees a limit only through an explicit
-[input][input]. In [Verne][limits], unsupported work, exhausted fuel
-(a statement allowance) and the call depth limit bypass handlers.
+**Limits.** The [host][architecture] may pause or abandon a run, and the definition has no limit on
+steps. A host of the definition could [throw a limit into the program][input] as an exception. Verne
+doesn't do that. There a limit ends the run and no program sees it (RFC 01): [no handler
+catches][limits] exhausted fuel, the limit on the depth of calls, or a refusal. *Fuel* is the number
+of instructions that may run. A refusal isn't a limit, since there is no number to raise.
 
-*Proved.* [Splitting the log][split] preserves state. An [engine][engine]
-maps its state to the definition's, shows the same requests or ending,
-and matches each input move plus any extra moves without input.
-With one thread and a [host that only answers][host], its request–reply
-pairs [form a prefix][agreehost] of the definition's. If the definition
-ends, enough steps give the same visible ending.
+*Proved.* [Splitting the log][split] preserves state. An [engine][engine] maps its state to one of
+the definition's and shows the same requests or ending. Each of its moves is one move of the
+definition with the same input, and perhaps some more without input. With one thread and a [host
+that only answers][host], its request–reply pairs [form a prefix][agreehost] of the definition's. If
+the definition ends, enough steps give the same visible ending.
 
 *Ran.* On an earlier definition an unproved evaluator [matched the checker][compare]
 on 1,163 programs. Of [400 sampled Julia tests][sample], 224 matched Julia
@@ -56,33 +59,35 @@ three exhausted the test budget and 114 lacked a complete translation.
 
 ### Keep both call drivers
 
-*Proved.* [Default recursion and `--machine`][drivers] agree on
-[result, shared program state and binding state][agree] for every depth,
-fuel and binding model. This covers Verne alone.
+Verne can run calls in [two ways][drivers]. By default it is a recursion, and waiting callers are on
+the native stack. With `--machine` it keeps them as data in an explicit stack. *Proved.* The two
+agree on [the result, the shared program state and the state of the binding][agree] for every depth,
+every fuel and every model of a binding. This is about Verne, not about the research definition.
 
-Use the explicit stack for pauses. It [saves][saved] each caller's
-next instruction, result destination, fuel and [frame][frame]
-(local values and the version of definitions it sees). A [call][call]
-inherits remaining fuel. The [caller resumes][resume] with its own fuel
-and frame and the shared state left by the call.
+Use the explicit stack for pauses. It [saves][saved] each caller's next instruction, result
+destination, fuel and [frame][frame] (local values and the version of definitions it sees). A
+[call][call] starts with the fuel that its caller has left. The [caller resumes][resume] with its
+own frame, and with the fuel it had when it called, whatever the call spent. The shared state is the
+one that the call left.
 
-[Recursion][rec] answers outside requests immediately. A machine [turn][turn]
-runs one instruction for one fuel unit or serves a saved request for free.
-A binding's [refusal][halt] ends the run permanently.
+[Recursion][rec] answers outside requests immediately. A [turn][turn] of the machine runs one
+instruction for one unit of fuel, or serves a saved request for free. So a host that wants to bound
+a whole run counts turns, not fuel (RFC 01). A binding's [refusal][halt] ends the run permanently.
 
 ### Keep each print and its reply
 
-Different writes can both succeed. Each nonempty builtin print sends one
-write to the [trace][print]. It always replies `Wrote`, including
-when [evaluating syntax trees][tree]. The [driver][tell] forwards all events of a
-step in order. The [command-line program][binary] heeds replies, so the
-first failure raises `IOError`. The [listener][listen] assumes success
-and can pause on an event or turn budget.
+The reply to a write is part of the run, because a write can fail. In Verne each builtin that prints
+something records one write in the [trace][print], a list of events. The trace itself always replies
+`Wrote`, which stands for success. The [syntax-tree evaluators][tree] know no other reply. The
+[evaluators of the intermediate code][tell], which the binary uses, then tell the binding all events
+of a step in order. The [`verne` binary][binary] acts on the replies: a write that fails raises
+`IOError` where it was made. The [listener][listen], which runs the machine up to the next event or
+for a number of turns, assumes that writes succeed.
 
-*Proved.* [Both drivers][relay] state runs over event replies.
-[`keep`][keep] constrains replies and updates private state from event
-and reply. [`Relayed`][relayed] says some prefix of replies suffices,
-leaving any suffix untouched. Foreign calls still use a model.
+*Proved.* For [recursion and machine][relay] the result is stated in terms of the replies that
+events got. A binding's [`keep`][keep] says which replies it may give and how its own state changes
+with each. [`Relayed`][relayed] says that the run is explained by some list of replies, whatever
+would have come after them. For foreign calls there is still a model of the binding instead.
 
 ### Keep handlers in frames and caught exceptions in the task
 
@@ -120,20 +125,20 @@ Both helpers return `nothing`. Only the second changes what escapes `finally`.
 Leaving the helper's catch restores the [stack height][height].
 The replacement survives.
 
-*Proved.* In a [small model][replacement] a return alone cannot
-convey this change. [Verne][frame] stores handlers and exceptions per frame.
-Its [special case][zero] accepts only `rethrow()`.
+*Proved.* In a [small model][replacement] the value that a call returns isn't enough to tell this
+change. [Verne][frame] keeps handlers and caught exceptions in each frame, and so far [accepts only
+`rethrow()`][zero], without an argument.
 
-*Planned.* Keep [ordinary instructions][finally] for cleanup. Share
-[caught exceptions][caught] across calls in a task (a computation that
-can wait and resume). This avoids passing replacements through each return.
+*Planned.* Keep [ordinary instructions][finally] for `finally`. Share [caught exceptions][caught]
+across calls in a task (a computation that can wait and resume). This avoids passing replacements
+through each return.
 
 ### Keep everything the next move can reach
 
-*Proved.* Removing [unreachable objects][gc] without published addresses
-preserves the research run's visible behaviour. The [proof][roots]
-assumes ordered storage. The retained set must cover future inputs
-and everything reachable from retained objects.
+*Proved.* In the research definition, removing [objects that nothing leads to][gc] changes nothing
+that can be seen from outside, if the program was never given their address. The [proof][roots]
+assumes ordered storage. The retained set must cover future inputs and everything reachable from
+retained objects.
 
 *Planned.* Between turns, follow references from code, globals, live tasks,
 pending requests and outside values. Preserve storage length while [allocation][grant]
@@ -141,31 +146,36 @@ checks it. Give [arrays and memory][array] separate identities. Growth can repla
 
 ### Account for skipped moves
 
-*Proved.* On earlier Verne versions [compiled loops][loop] restore
-ordinary state at every budget under their entry conditions. In
-[`toggle`][lap], replaying only the last lap loses a saved result despite
-equal locals and fuel. A [compiled sum][reuse] survives an unrelated method.
-Making integer `>` always false changes the sum at 1 to 0.
+Compiled code skips moves of the interpreter, and at a pause it must leave the state that they would
+have left (RFC 10).
+
+*Proved.* For earlier versions of Verne, [compiled loops][loop] restore that state wherever the budget of turns ends, if
+the conditions at their entry hold. Locals and fuel aren't enough: in [`toggle`][lap], replaying only the last lap loses
+a saved result although both agree. A [compiled sum][reuse] stays valid when an unrelated method is defined. It must not
+be used once the program makes `>` on integers always false, which changes the sum at 1 to 0.
 
 *Ran.* With and without shortcuts the research interpreter matched on
 state, count, requests and bytes at [25,382 pauses][pauses] across three programs.
 
-*Planned.* Check [method choices and effects][choices] at the caller's version.
-Log each skipped move. Follow the host's thread choices and split before input.
+*Planned.* Check [method choices and effects][choices] at the caller's version. Account for each
+skipped move in the log. Follow the host's choice of threads, and stop before a move that takes
+input.
 
 ## Milestones
+
+M8, M10 and M11 are milestones of `docs/SPEC.md`: heap and arrays, exceptions and text, modules and the command line.
 
 | Step | Done when |
 |---|---|
 | *Proved* #3694 | [Each nonempty print][print] gets [one reply][tree]. |
 | *Proved* #3517 | [Reads][codec] respect padding. [Decoding][padding] reverses successful encoding for fields that fit. |
 | *Proved* #3538, layers 1–2 | A [global][global] can lack a value. Storing into [`Any`][stored] leaves one assignment form. |
-| *Planned* before #3379 closes | At top level, [layer 3][layers] declares the global before the right side. Layer 4 [matches rc2][place] in `x = (g(); f())`. Declare after `g()`, before `f()`. |
-| *Planned* [versions][rename] and [allocation handles][handles] | Preserve order and equality by strictly increasing renamings. Map `1,1,2` to `4,4,9`. [Verne][interaction] defines only identity. |
+| *Planned* before #3379, the rework of the evaluator, closes | At top level, [layer 3][layers] declares the global before the right side. Layer 4 [matches rc2][place] in `x = (g(); f())`. Declare after `g()`, before `f()`. |
+| *Planned* [versions][rename] and [allocation handles][handles] | Preserve order and equality by strictly increasing renamings. For example, `1,1,2` may become `4,4,9`. [Verne][interaction] so far compares by identity only. |
 | *Planned* replies | Pause after a partial write. Resume with the error and no repeated bytes. |
 | *Planned* M8, collection | Grow a vector holding 42 beyond capacity. Collect. Write 7 through the old reference. Read 7 there, 42 in the vector. |
 | *Planned* M10, exceptions | Replace 2 above with a box holding 42. Collect after the helper returns. Read 42 and retain the [throw location][trace]. |
-| *Planned* M11, input | Run the [two replies][line] through `readline`. Its [example][line] stops after the prompt. |
+| *Planned* M11, input | Run the [two replies][line] through `readline`. In the research definition [`readline` still stops][readline] after the prompt. |
 | *Planned* host calls | Repeat the [proved file load][load] in Verne. The caller catches 13 and sees new names only after [`latestworld`][latest]. |
 | *Planned* tasks #3022–#3024 | A waiting task keeps its request and [caught box][tasks]. Reproduce the [single owner][owners] in the [two-thread test][tasks]. |
 | *Planned* second engine | Switch back at every turn of the sum. Match ordinary state before and after changing `>`. |
@@ -229,6 +239,7 @@ Log each skipped move. Follow the host's thread choices and split before input.
 [rec]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L2028-L2032
 [halt]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0010-foreign-call-environment/0006-halt-or-run.md#L9-L21
 [line]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/needs/proofs/Line.antt#L17-L59
+[readline]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/needs/README.md?plain=1#L30
 [height]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/definition/src/Step.antt#L161-L165
 [choices]: https://github.com/crutcher/verne/blob/c7c9077ca/docs/frontier/rfc02/world-reuse/README.md#L6-L9
 [handles]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0010-foreign-call-environment/0004-allocation.md#L10-L21
