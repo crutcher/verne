@@ -1,7 +1,8 @@
 # RFC 07: Which definitions each step of a file sees
 
-> **Adopted by the maintainer on 2026-12-27.** Third version, against `main` at `e287c9f27`. It replaces [the first][v1]
-> and [the second][v2]. Tracking issue: #948.
+> **Adopted by the maintainer on 2026-12-27.** Third version, against `main` at `e287c9f27`; what it says
+> of new globals and world numbers is as of `4d69d33fc`. It replaces [the first][v1] and [the second][v2]. Tracking
+> issue: #948.
 
 *Julia means 1.14.0-rc2; the examples give the same on rc1. **Proved**: accepted by AnTT, without holes, about our
 model. **Ran**: compared with Julia. **Read**: from source. A **world** is a point in the history of definitions. It
@@ -113,18 +114,17 @@ and how `Base` itself starts.
   include("v2.jl")      # Julia prints  mine: v2.jl
   ```
 
-  Verne read the file on a build of 27 December. [The fix][fix] is built on a branch and waits for #3379, the rework
-  of the evaluator.
+  Verne read the file on a build of 27 December. [The fix][fix] is built on a branch, and isn't on `main` yet.
 - **Annotation macros go by their spelling as well** (#3030), and a macro that fails in a method that nobody calls goes
   unnoticed (#3064).
-- **A new global** moves the running code to the newest world. On `main` that happens [when the value is
-  stored][store]. rc2 does it earlier: in `x = (g(); f())`, after `g()` and before `f()`. #3538 brings `main` there in
-  two steps, both before #3379 closes: [first][layers] before the whole right side, [then][place] where rc2 has it. A
-  global that is declared but has no value yet is already on `main` (#3732, #3733).
+- **A new global** moves the running code to the newest world. In `x = (g(); f())` that happens after
+  `g()` and before `f()`, in rc2 and [on `main`][place] (#3538). `main` also has the global that is declared but has no
+  value yet (#3732, #3733).
 - **The numbers of worlds** needn't be Julia's. Two runs count as the same if their worlds come in the same order and
-  move on at the same places ([the rule][rename], #3540; its proof is open). A program can read the number:
-  `Base.get_world_counter()` gives [Verne's own][raw]. Comparing two of them is safe, but the difference between them
-  isn't Julia's.
+  move on at the same places ([the rule][rename], proved in #3540 for the machine and both tree evaluators, under a
+  binding that sees only the order). A program can read the number: `Base.get_world_counter()` gives [what the binding
+  answers][raw], and for the `verne` binary that is Verne's own count. Comparing two of them is safe, but the
+  difference between them isn't Julia's.
 
 ## Decisions
 
@@ -155,8 +155,8 @@ global. Where Verne no longer has a name's old entry, it can refuse (code R1565,
 
 | Step | Done when |
 |---|---|
-| **1. Check the value of `include`**, #3029, in `lower/src/run.rt`, after #3379 | the example above prints `mine: v2.jl`, or is refused before any read |
-| **2. `include` inside a statement,** #2355, after #2877 | both spellings give their own answer in the block |
+| **1. Check the value of `include`**, #3029, in `lower/src/run.rt` | the example above prints `mine: v2.jl`, or is refused before any read |
+| **2. `include` inside a statement,** #2355 | both spellings give their own answer in the block |
 | **3. `eval` of an `Expr`,** #2581 | a nested `eval` starts in the newest world, and the caller's world comes back |
 | **4. Macros,** #1448 | the first example prints `2 2` in the module and in the file, and `1 2` in the block |
 
@@ -181,9 +181,7 @@ Two of the ten hold rc2's answer to that row, and become the case in `variants/`
 [here]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/lower/specs/Run.antt#L622-L646
 [joined]: https://github.com/crutcher/verne/issues/3087#issuecomment-8132833020
 [fix]: https://github.com/crutcher/verne/issues/3029#issuecomment-8171587802
-[store]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L1193-L1210
-[layers]: https://github.com/crutcher/verne/issues/3696#issuecomment-8203126727
-[place]: https://github.com/crutcher/verne/issues/3538#issuecomment-8201915033
-[rename]: https://github.com/crutcher/verne/blob/e287c9f27/adr/0010-foreign-call-environment/0008-world-age-renaming.md
+[place]: https://github.com/crutcher/verne/blob/4d69d33fc/crates/verne/lower/specs/Lower.antt#L1279-L1291
+[rename]: https://github.com/crutcher/verne/blob/4d69d33fc/adr/0010-foreign-call-environment/0008-world-age-renaming.md
 [catch]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/EvalIr.antt#L203-L224
-[raw]: https://github.com/crutcher/verne/blob/e287c9f27/crates/verne/eval/specs/Reflect.antt#L1363-L1370
+[raw]: https://github.com/crutcher/verne/blob/4d69d33fc/docs/design/world-age.md?plain=1#L249-L254
