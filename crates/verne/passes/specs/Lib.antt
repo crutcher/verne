@@ -2,14 +2,16 @@
 -- between lowering and an evaluator. The first is `tail_at`, the tail-position analysis (RFC 13, "What
 -- counts as a tail call"): a call whose caller has nothing left to do but return the call's value.
 pub mod Allows
+pub mod Lemmas
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
 from native.Bool use eqb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
 from std.Option use Option, none, some
 from Rattle.ir.specs use Operand, slot, ssa, Stmt, call, atom, assign, goto, ret, to_slot, rhs_call, rhs_atom
-from Rattle.xir.specs use XCode, XStmt, julia
+from Rattle.xir.specs use XCode, XStmt, julia, tail_call, embed, erase, stmt_at
 
 -- ---- Carriers: where the call's value is known to be
 
@@ -108,3 +110,76 @@ sites_from (suc n) x p = cond (tail_at x p) (p ∷ sites_from n x (suc p)) (site
 -- Every statement of `x` (from 1) that is a call in tail position, in order.
 abbrev pub tail_sites : XCode → List ℕ
 tail_sites x = sites_from (length (XCode.code x)) x 1
+
+-- ---- mark_tails (#1696): a `tail_call` node wherever `tail_at` holds
+
+-- For each statement of `x` from `p`, `n` of them, whether it is a call in tail position.
+abbrev pub flags_from : ℕ → XCode → ℕ → List Bool
+flags_from zero x p = []
+flags_from (suc n) x p = tail_at x p ∷ flags_from n x (suc p)
+
+-- For each statement of `x`, whether it is a call in tail position.
+abbrev pub flags : XCode → List Bool
+flags x = flags_from (length (XCode.code x)) x 1
+
+-- A statement, marked if its flag says so: a Julia statement becomes a tail call; a tail call stays one.
+abbrev pub mark_one : Bool → XStmt → XStmt
+mark_one true (julia s) = tail_call s
+mark_one false (julia s) = julia s
+mark_one b (tail_call s) = tail_call s
+
+-- The statements, each marked by its flag; past the flags, none is marked.
+abbrev pub mark_with : List XStmt → List Bool → List XStmt
+mark_with [] fs = []
+mark_with (s ∷ rest) [] = mark_one false s ∷ mark_with rest []
+mark_with (s ∷ rest) (f ∷ fs) = mark_one f s ∷ mark_with rest fs
+
+-- The pass (RFC 13, #1696): each call where `tail_at` holds on `x` becomes a `tail_call`, keeping the
+-- statements after it; the rest of `x` as it is. An analysis whose result is a node: it runs last, after
+-- any rewrite (RFC 13, "Pass ordering").
+abbrev pub mark_tails : XCode → XCode
+mark_tails x = record x { code = mark_with (XCode.code x) (flags x) }
+
+-- RFC 13's `SoundTails`: every `tail_call` of `y` sits where `tail_at` holds on its Julia meaning.
+abbrev pub SoundTails : XCode → Type 0
+SoundTails y = (p : ℕ) (s : Stmt) → stmt_at y p ≡ some (tail_call s) → tail_at (embed (erase y)) p ≡ true
+
+-- ---- The registry (#1696; the maintainer on #3687, Q6): every pass, in the order the stage runs them, each
+-- with its own off switch, so that core semantic work can turn a pass off without waiting for it, and the
+-- pass is reworked afterwards. Rewrites come first and analyses last (RFC 13, "Pass ordering"); today there
+-- is one pass, an analysis whose result is a node.
+
+-- A pass of the stage.
+pub data Pass : Type 0 where
+  -- `mark_tails` (RFC 13): a `tail_call` where `tail_at` holds.
+  p_mark_tails : Pass
+
+-- Every pass, in the order the stage runs them.
+abbrev pub pipeline : List Pass
+pipeline = p_mark_tails ∷ []
+
+-- Which passes run: one switch a pass. A host sets them from its `Semantics` (`mark_tails` only with tail
+-- calls on, `Semantics.tail.on`) and from what core semantic work has turned off.
+pub record Enabled : Type 0 where
+  pub mark_tails : Bool
+
+-- None: the stage is the identity (`compile-none`).
+abbrev pub none_enabled : Enabled
+none_enabled = record { mark_tails = false }
+
+-- Whether a pass is on.
+abbrev pub enabled : Enabled → Pass → Bool
+enabled e p_mark_tails = Enabled.mark_tails e
+
+-- A pass's run.
+abbrev pub run_pass : Pass → XCode → XCode
+run_pass p_mark_tails x = mark_tails x
+
+-- The passes in `ps` that are on, in order.
+abbrev pub run_passes : Enabled → List Pass → XCode → XCode
+run_passes e [] x = x
+run_passes e (p ∷ ps) x = run_passes e ps (cond (enabled e p) (run_pass p x) x)
+
+-- The stage's passes on `x`: each pass of the pipeline that is on, in order.
+abbrev pub compile : Enabled → XCode → XCode
+compile e x = run_passes e pipeline x
