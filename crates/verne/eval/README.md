@@ -658,6 +658,17 @@ don't end by themselves. Each statement of the output needs at least one step of
 | `loop-cell-passes` | `C(1)` goes from `while true; C(1); print(7); end`: the shift grows in each round. |
 | `call-passes` | A jump goes from the body of `f() = f()`. |
 
+## Exported lemmas (`lemmas/SameRun.antt`, #3963)
+
+`Passes` speaks of bindings to which a cell's number means nothing, and Verne's make a cell's address from it.
+`Rattle.eval.specs.Lemmas.SameRun` has the relation for them too, where the program asks for no pointer's number.
+
+| Name | Says |
+|---|---|
+| `same-run` | Under two bindings that answer alike but for a pointer's number a program runs the same, or it asks for one and did the same before. |
+| `stock-does`, `stock-ahead`, `stock-behind` | The three parts of `Passes` under a binding that makes addresses from the cells' numbers. |
+| `refusing-akin` | The refusing binding answers as `first_asked` does, but for a pointer's number. |
+
 ## How it is checked
 
 - **Tests:** in the package [`tests/`](tests/README.md) (#3266), proved on this crate's contracts
