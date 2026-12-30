@@ -801,18 +801,54 @@ pub call-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State �
     → (x : Expr) (t : Ty) (s : e.State) → chk_call g ck x ≡ some t → Typed g s → Res g t (e.call ev x s)
 call-sound g ck ev sd x t s h hs = call-sound-at g ck ev sd x t s (e.callee x) h hs
 
+-- `x = v`'s value as the tree evaluator runs it (`e.place_t`, #3538, layer 4): a block's statements checked
+-- one by one (`chk_seq`), since `x` is declared before the last; any other `v` whole.
+abbrev pub chk_place : (Expr → Option Ty) → Expr → Option Ty
+chk_place ck x = cond (e.chained_t x) (ck x) (cond (e.block_t x) (chk_seq ck x) (ck x))
+
+pub place-res : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
+    → (n : List ℕ) (x : Expr) (t : Ty) (s : e.State) → chk_place ck x ≡ some t → Typed g s → Res g t (e.place_t ev n x s)
+place-res g ck ev sd n (app f a) t s h hs =
+  elim (dec (e.chained_t (app f a))) [
+    | inl ch ↦
+        let hc : ck (app f a) ≡ some t = grind (ch, h) in
+        let pe : e.place_t ev n (app f a) s ≡ e.then_o (ev (app f a) s) (λ w s1. (ok w, e.declare_t n s1)) = grind (ch) in
+        subst (λ r. Res g t r) (psym pe)
+          (res-bind (ValTy g t) (ValTy g t) (ev (app f a) s) (λ w s1. (ok w, e.declare_t n s1)) (sd (app f a) t s hc hs)
+            (λ v s1 q. (q.0, declare-typed g s1 n q.1)))
+    | inr nch ↦ elim (dec (e.block_t (app f a))) [
+        | inl bl ↦
+            let hc : chk_seq ck (app f a) ≡ some t = grind (nch, bl, h) in
+            let pe : e.place_t ev n (app f a) s ≡ e.then_o (e.seq false ev f s) (λ v s1. ev a (e.declare_t n s1)) = grind (nch, bl) in
+            let c = opt-some (chk_seq ck f) (λ u. cond (is_none u) (some tnone) (ck a)) t hc in
+            let ih = seq-sound g ck false ev sd f c.0 s c.1 hs in
+            subst (λ r. Res g t r) (psym pe) (elim (dec (is_none c.0)) [
+              | inl hn ↦ res-none g (e.seq false ev f s) (ValTy g t) (λ v s1. ev a (e.declare_t n s1)) (subst (λ u. Res g u (e.seq false ev f s)) (is-none c.0 hn) ih)
+              | inr hn ↦
+                  let ha : ck a ≡ some t = subst (λ b. cond b (some tnone) (ck a) ≡ some t) hn c.2 in
+                  res-bind (ValTy g c.0) (ValTy g t) (e.seq false ev f s) (λ v s1. ev a (e.declare_t n s1)) ih
+                    (λ v s1 q. sd a t (e.declare_t n s1) ha (declare-typed g s1 n q.1))
+            ])
+        | inr nbl ↦
+            let hc : ck (app f a) ≡ some t = grind (nch, nbl, h) in
+            let pe : e.place_t ev n (app f a) s ≡ ev (app f a) (e.declare_t n s) = grind (nch, nbl) in
+            subst (λ r. Res g t r) (psym pe) (sd (app f a) t (e.declare_t n s) hc (declare-typed g s n hs))
+      ]
+  ]
+place-res g ck ev sd n other t s h hs = sd other t (e.declare_t n s) h (declare-typed g s n hs)
+
 -- `x = e`: `x` declared `t`, and `e : t`; or `e : tnone`, which throws before any global is set.
 abbrev pub chk_assign : TyEnv → (Expr → Option Ty) → Expr → Option Ty
 chk_assign g ck (app (app (head h sp) (sym n sp2)) x) =
-  elim (ck x) [ | some u ↦ cond (is_none u) (some tnone) (elim (ty_of g n) [ | some t ↦ cond (ty_eq t u) (some t) none | none ↦ none ]) | none ↦ none ]
+  elim (chk_place ck x) [ | some u ↦ cond (is_none u) (some tnone) (elim (ty_of g n) [ | some t ↦ cond (ty_eq t u) (some t) none | none ↦ none ]) | none ↦ none ]
 chk_assign g ck other = none
 
 pub assign-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
     → (x : Expr) (t : Ty) (s : e.State) → chk_assign g ck x ≡ some t → Typed g s → Res g t (e.assign ev x s)
 assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
-  let c1 = opt-some (ck x) (λ u. cond (is_none u) (some tnone) (elim (ty_of g n) [ | some t0 ↦ cond (ty_eq t0 u) (some t0) none | none ↦ none ])) t hc in
+  let c1 = opt-some (chk_place ck x) (λ u. cond (is_none u) (some tnone) (elim (ty_of g n) [ | some t0 ↦ cond (ty_eq t0 u) (some t0) none | none ↦ none ])) t hc in
   elim (dec (is_none c1.0)) [
-    | inl hn ↦ res-none g (ev x (e.declare_t n s)) (ValTy g t) (e.store_var n) (subst (λ u. Res g u (ev x (e.declare_t n s))) (is-none c1.0 hn) (sd x c1.0 (e.declare_t n s) c1.1 (declare-typed g s n hs)))
+    | inl hn ↦ res-none g (e.place_t ev n x s) (ValTy g t) (e.store_var n) (subst (λ u. Res g u (e.place_t ev n x s)) (is-none c1.0 hn) (place-res g ck ev sd n x c1.0 s c1.1 hs))
     | inr hn ↦
         let h2 = subst (λ b. cond b (some tnone) (elim (ty_of g n) [ | some t0 ↦ cond (ty_eq t0 c1.0) (some t0) none | none ↦ none ]) ≡ some t) hn c1.2 in
         let c2 = opt-some (ty_of g n) (λ t0. cond (ty_eq t0 c1.0) (some t0) none) t h2 in
@@ -821,7 +857,7 @@ assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
               let e1 : c2.0 ≡ t = some-inj c2.0 t (subst (λ c. cond c (some c2.0) none ≡ some t) he c2.2) in
               let eu : c1.0 ≡ t = psym (ty_eq-eq c2.0 c1.0 he) ∙ e1 in
               let tn : ty_of g n ≡ some t = c2.1 ∙ ap some e1 in
-              res-bind (ValTy g c1.0) (ValTy g t) (ev x (e.declare_t n s)) (e.store_var n) (sd x c1.0 (e.declare_t n s) c1.1 (declare-typed g s n hs))
+              res-bind (ValTy g c1.0) (ValTy g t) (e.place_t ev n x s) (e.store_var n) (place-res g ck ev sd n x c1.0 s c1.1 hs)
                 (λ v s1 q. let hv : has_ty t v ≡ true = subst (λ u. has_ty u v ≡ true) eu q.0 in
                   store-res (ValTy g t) n v s1 (λ nm. (hv, set-typed g s1 n t v q.1 tn hv)))
           | inr he ↦ absurd (none-some t (subst (λ c. cond c (some c2.0) none ≡ some t) he c2.2))
@@ -1250,11 +1286,11 @@ chk-sound g (suc n) (suc f) le other t s hc hs = absurd (none-some t hc)
 -- it is `tnone`, which throws before `x` is set. Inside a statement, `x = e` still wants `x`'s declared type
 -- (`chk_assign`): what a branch leaves would need a join (#2127's option 1b).
 abbrev pub top_assign : (Expr → Option Ty) → Expr → Option Ty
-top_assign ck (app (app (head h sp) (sym n sp2)) x) = ck x
+top_assign ck (app (app (head h sp) (sym n sp2)) x) = chk_place ck x
 top_assign ck other = none
 
 abbrev pub assign_env : TyEnv → (Expr → Option Ty) → Expr → TyEnv
-assign_env g ck (app (app (head h sp) (sym n sp2)) x) = elim (ck x) [ | some u ↦ cond (is_none u) g ((n, u) ∷ g) | none ↦ g ]
+assign_env g ck (app (app (head h sp) (sym n sp2)) x) = elim (chk_place ck x) [ | some u ↦ cond (is_none u) g ((n, u) ∷ g) | none ↦ g ]
 assign_env g ck other = g
 
 pub top-assign-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State → Outcome × e.State) → Sound g ck ev
@@ -1264,10 +1300,10 @@ top-assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
     (elim (dec (is_none t)) [
       | inl hn ↦
           subst (λ b. Res (cond b g ((n, t) ∷ g)) t (e.assign ev (app (app (head h sp) (sym n sp2)) x) s)) (psym hn)
-            (res-none g (ev x (e.declare_t n s)) (ValTy g t) (e.store_var n) (subst (λ u. Res g u (ev x (e.declare_t n s))) (is-none t hn) (sd x t (e.declare_t n s) hc (declare-typed g s n hs))))
+            (res-none g (e.place_t ev n x s) (ValTy g t) (e.store_var n) (subst (λ u. Res g u (e.place_t ev n x s)) (is-none t hn) (place-res g ck ev sd n x t s hc hs)))
       | inr hn ↦
           subst (λ b. Res (cond b g ((n, t) ∷ g)) t (e.assign ev (app (app (head h sp) (sym n sp2)) x) s)) (psym hn)
-            (res-bind (ValTy g t) (ValTy ((n, t) ∷ g) t) (ev x (e.declare_t n s)) (e.store_var n) (sd x t (e.declare_t n s) hc (declare-typed g s n hs))
+            (res-bind (ValTy g t) (ValTy ((n, t) ∷ g) t) (e.place_t ev n x s) (e.store_var n) (place-res g ck ev sd n x t s hc hs)
               (λ v s1 q. store-res (ValTy ((n, t) ∷ g) t) n v s1 (λ nm. (q.0, redecl-typed g s1 n t v q.1 q.0 nm))))
     ])
 top-assign-sound g ck ev sd other t s hc hs = absurd (none-some t hc)
