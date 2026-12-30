@@ -34,6 +34,12 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   (`lower::run::run_program_from_with` with `Root::Machine`, #921). The two evaluators are proved to agree
   (`eval`'s `lemmas/Agree.antt`); `difftest.ts lower` draws `run` and `mrun` alike, so both roots are
   checked against Julia.
+- `piped M T`: the program `T`, one top-level statement, through a broken pipe (#3844): write `k` fails where bit
+  `k` of the word `M` is set. The answer is `run`'s, each write whole, from the machine told as a host tells it
+  (`advance_told`). Three more runs, each under a `Listed` of its own with the same replies, must agree with it
+  wherever they support the program, or the answer is `differs` and all four: the machine on the statement's
+  code alone (`s_eval_ir_under`), `reval` and, on M4's forms, the tree evaluator. These three have no bodies of
+  Base's methods, so they refuse a program that calls one.
 - `ir T`: the program `T` (in hex), each top-level statement lowered as `run` lowers it, with the
   globals that exist when it is reached, and then run. It prints, in hex, `top` and the statement's
   code (a line `slots` and its slots' names, then a statement a line, as `ir`'s `Show` writes them),

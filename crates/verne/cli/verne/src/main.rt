@@ -14,7 +14,7 @@
 
 use base::values::{Exception, Outcome};
 use cli::Ending;
-use cli::session::{asked_file, file_reply, open, root_of, step_to, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
+use cli::session::{asked_file, file_reply, open, root_of, stage_heap, step_heeded, wanted_file, Effect, Hosted, Stage, Supplied, Teller};
 use platform::Reference;
 use refusal_registry::REGISTRY_TSV;
 use semantics::profile::{Platform, Root};
@@ -65,14 +65,10 @@ fn home_tags(path: &[u8]) -> Vec<Vec<u8>> {
     tags
 }
 
-/// How many moves the machine makes, at most, between two writes of what it did: a few milliseconds. It
-/// also pauses after each move that makes an event, and the recursion tells each step's effects as the step
-/// ends, so each write is made before the program's next step (#921).
-const MOVES: u64 = 65536;
-
 /// The binding that performs a session's effects (#921): each write as soon as the session tells it, and
-/// the exit status kept for `main`. A write that fails ends the process at once with status 1, as no later
-/// output can follow it, even inside a statement that never ends. In development mode (`dev`, #2879) it
+/// the exit status kept for `main`. A program's write that fails is the reply (`reply`), which the program
+/// throws as `IOError` (#3370 item 4). A write of the session's own, such as the report, that fails ends
+/// the process at once with status 1, as no later output can follow it. In development mode (`dev`, #2879) it
 /// also keeps the last write to stderr, which at a failure is the report: the session writes a report
 /// whole, just before the exit status; and the exception a run ended in, as the session tells its binding
 /// (`ended`), shown as Verne holds it.
@@ -110,6 +106,33 @@ impl Teller for Writes {
         }
     }
 
+    /// A run's write performed as it is made (#3370 item 4): a failure is the reply, the libuv word of the
+    /// OS's error number (`EPIPE`: 4294967264, rc2's `-32`), which the run throws as `IOError` where the
+    /// write was made. That the reply is the OS's is accepted by inspection: the binding has no model.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32> {
+        for effect in effects {
+            match effect {
+                Effect::Write(file, bytes) => {
+                    if let Err(e) = io::write_all(file, &bytes) {
+                        let n: u32 = match e.raw_os_error() {
+                            Some(n) => if n > 0 { n as u32 } else { 5 },
+                            None => 5,
+                        };
+                        return Some(u32::MAX - n + 1);
+                    }
+                    if self.dev && file == 2 {
+                        self.report = bytes;
+                    }
+                }
+                Effect::Exit(code) => self.code = code,
+            }
+        }
+        None
+    }
+
     #[partial]
     #[never_panics]
     fn ended(&mut self, ending: &Ending) {
@@ -122,23 +145,24 @@ impl Teller for Writes {
 }
 
 /// The binding that serves the file a stage asks for (#2355, ADR 0002; `asked_file`): the file's bytes,
-/// read here, or the error number the read failed with; none when it asks for none. The session's proofs
+/// read here, or the error number the read failed with; none when it asks for none. It allocates by counting
+/// from `next`, the heap's length where the stage goes on (`stage_heap`, #2881). The session's proofs
 /// hold for any reply; that this one is the file's is accepted by inspection. `perform` wraps it in
 /// `Hosted` (#2481), which sends every other foreign call to the profile's platform's binding (`binding`).
 #[partial]
 #[never_panics]
 #[unconfined]
-fn serving(asked: Option<Vec<u8>>) -> Supplied {
+fn serving(asked: Option<Vec<u8>>, next: usize) -> Supplied {
     match asked {
-        None => Supplied { reply: None },
+        None => Supplied { reply: None, next },
         Some(path) => match fs::read(RefPath::new(RefOsStr::from_bytes(&path))) {
-            Ok(bytes) => Supplied { reply: Some(file_reply(&path, Some(bytes), 0)) },
+            Ok(bytes) => Supplied { reply: Some(file_reply(&path, Some(bytes), 0)), next },
             Err(e) => {
                 let errno: u32 = match e.raw_os_error() {
                     Some(n) => if n > 0 { n as u32 } else { 0 },
                     None => 0,
                 };
-                Supplied { reply: Some(file_reply(&path, None, errno)) }
+                Supplied { reply: Some(file_reply(&path, None, errno)), next }
             }
         },
     }
@@ -149,12 +173,12 @@ fn serving(asked: Option<Vec<u8>>) -> Supplied {
 #[never_panics]
 fn binding(p: Platform) -> Reference {
     match p {
-        Platform::Reference => Reference {},
+        Platform::Reference => Reference { next: 0 },
     }
 }
 
-/// Performs a session's effects to its exit status, each as soon as `step_to` tells it, through `Writes`,
-/// the binary's binding (#921). Which binding a host gives a run is its choice of effect mode (#2415):
+/// Performs a session's effects to its exit status, each as soon as `step_heeded` tells it, through
+/// `Writes`, the binary's binding (#921), whose replies the program heeds (#3370 item 4). Which binding a host gives a run is its choice of effect mode (#2415):
 /// this one performs each effect as told; the drivers and tests keep them (the collecting binding,
 /// `step`). The effects are the same either way. Before each step, a file the session asks for is read
 /// (`serving`). It loops for as long as the program runs, which may be for ever.
@@ -165,8 +189,8 @@ fn perform(first: Stage, dev: bool) -> Writes {
     let mut writes = Writes { code: 0, dev, report: Vec::new(), thrown: None };
     let mut next = Some(first);
     while let Some(stage) = next {
-        let mut host = Hosted { files: serving(asked_file(&stage)), platform: binding(semantics::profile::cli().platform) };
-        let (w, rest) = step_to(MOVES, stage, writes, &mut host);
+        let mut host = Hosted { files: serving(asked_file(&stage), stage_heap(&stage)), platform: binding(semantics::profile::cli().platform) };
+        let (w, rest) = step_heeded(stage, writes, &mut host);
         writes = w;
         next = rest;
     }

@@ -9,14 +9,14 @@
 
 use crate::paths::{normal, resolve, shown};
 use crate::{ending_at, exit_code, fuel, line_from, prepare, render_log, starting_at, stderr_report, Ending, Prepared, Root};
-use base::values::{string, str_bytes, Exception, Outcome, Value};
+use base::values::{string, str_bytes, Exception, Outcome, Value, VarScope};
 use core::marker::Model;
-use eval::foreign::{outcome_of, Foreign, Refusal, Reply, Request};
+use eval::foreign::{count, digits, number_of, outcome_of, resolve_by, Alloc, Foreign, Refusal, Reply, Request};
 use eval::process::{package_module, Event, Process, Stream, TOPLEVEL};
 use eval::binding::{Binding, Wrote};
 use lexer::scan::same;
 use platform::Reference;
-use lower::run::{advance_with, after_load, begin_program_loading, child, resume_at, Going, Load, Running};
+use lower::run::{advance_told, advance_with, after_load, begin_program_loading, child, resume_at, running_heap, Going, Load, Running};
 use syntax::tree::{Head, Node};
 use syntax::parser::same_head;
 use lexer::token::Kind;
@@ -338,6 +338,16 @@ pub fn request_of(stage: &Stage) -> Option<Request> {
     }
 }
 
+/// The heap's length where a stage goes on (#2881): its paused program's, or the process it loads into. A
+/// binding that allocates by counting starts there, as eval grants a cell only at the heap's end.
+pub fn stage_heap(stage: &Stage) -> usize {
+    match stage {
+        Stage::Live(l) => running_heap(&l.running),
+        Stage::Asking(a) => eval::store::heap_of(&a.process).len(),
+        Stage::Last(_) => 0,
+    }
+}
+
 /// The file a stage asks for, by its whole path, if it asks for one: what a host that reads files itself
 /// reads, to answer `request_of`'s request.
 pub fn asked_file(stage: &Stage) -> Option<Vec<u8>> {
@@ -408,6 +418,36 @@ fn back_in<F: Foreign>(root: Root, budget: u64, w: Waiting, outer: Vec<Waiting>,
                 None
             }
         },
+    }
+}
+
+/// A "may be too new" error of name `n` in module `m` at the numbers the binding gave
+/// (`ss.too_new_ending`, #3540 B1); a reply that is no number refused (R4833).
+fn too_new_ending(n: Vec<u8>, m: Box<Vec<u8>>, a: Option<u64>, b: Option<u64>) -> Ending
+    ensures { result ≡ ss.too_new_ending n m a b }
+{
+    match a {
+        Some(x) => match b {
+            Some(y) => Ending::Ran(Outcome::Thrown(Exception::UndefVarError(n, VarScope::TooNewShown(m, x, y)))),
+            None => Ending::Ran(Outcome::Thrown(Exception::Refused(4833))),
+        },
+        None => Ending::Ran(Outcome::Thrown(Exception::Refused(4833))),
+    }
+}
+
+/// How a file's run ended, as it is shown at current version `now` (`ss.world_shown`, #3540): a "may be
+/// too new" error's version, the read's, then `now`, asked of the binding in that order, as rc2's hint reads
+/// the current world as it prints; any other ending as it is.
+pub fn world_shown<F: Foreign>(ending: Ending, now: u64, env: &mut F) -> Ending
+    ensures { (result, F-Foreign.state env.new) ≡ ss.world_shown F-Foreign.answer (F-Foreign.state env.old) now ending }
+{
+    match ending {
+        Ending::Ran(Outcome::Thrown(Exception::UndefVarError(n, VarScope::TooNew(m, v)))) => {
+            let a = number_of(env.world(v));
+            let b = number_of(env.world(now));
+            too_new_ending(n, m, a, b)
+        }
+        other => other,
     }
 }
 
@@ -640,6 +680,13 @@ pub trait Teller {
     fn tell(&mut self, effects: Vec<Effect>)
         ensures { told self.new ≡ foldl tell_one (told self.old) effects };
 
+    /// Tells the effects of one event a run makes as it makes it, and gives the host's reply (#3370 item 4):
+    /// none if they were done, else the code a write failed with (the word of a libuv error number, as
+    /// `IOError` holds it). What got out of a failed write isn't known, so none of its bytes count as out.
+    /// The binding's model doesn't predict the reply: a run is proved under the replies it was given.
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32>
+        ensures { told self.new ≡ foldl tell_one (told self.old) effects };
+
     /// Hears how a file's run ended, before the effects of its end are told (#2879): for a host that shows
     /// more than the effects, such as the binary's development mode, which names an uncaught exception. It
     /// changes nothing the binding is told.
@@ -660,11 +707,18 @@ impl Teller for Vec<Effect> {
         self.append(&mut effects);
     }
 
+    fn reply(&mut self, effects: Vec<Effect>) -> Option<u32> {
+        let mut effects = effects;
+        self.append(&mut effects);
+        None
+    }
+
     fn ended(&mut self, _ending: &Ending) {}
 }
 
 /// A session's binding as eval's (`Binding`): a run's events told to the host's `Teller` as the session's
-/// effects (`ss.effect_of`), rendered against the file's names.
+/// effects (`ss.effect_of`), rendered against the file's names. Told one event, it gives the host's reply
+/// made lawful (#3370 item 4): only a write fails, with none of its bytes out.
 struct Telling<T> {
     file: File,
     teller: T,
@@ -675,11 +729,7 @@ impl<T: Teller> Binding for Telling<T> {
 
     ghost state = { λ it. (it.file, T-Teller.told it.teller) };
 
-    ghost answer = { bd.writes_all (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
-
-    ghost others_wrote = { bd.writes_all-others (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
-
-    ghost failed_prefix = { bd.writes_all-prefix (λ h e. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
+    ghost keep = { bd.lawfully (λ h e w. (h.0, foldl T-Teller.tell_one h.1 (ss.effect_of (ss.File.sh h.0) (ss.File.src h.0) e))) };
 
     fn hear(&mut self, events: Vec<Event>) {
         let mut out: Vec<Effect> = Vec::new();
@@ -688,12 +738,24 @@ impl<T: Teller> Binding for Telling<T> {
     }
 
     fn tell(&mut self, e: Event) -> Wrote {
+        let write = match &e {
+            Event::Write(_, _) => true,
+            _ => false,
+        };
         let mut events: Vec<Event> = Vec::new();
         events.push(e);
         let mut out: Vec<Effect> = Vec::new();
         effects_of(&self.file.sh, &self.file.src, &events, &mut out);
-        self.teller.tell(out);
-        Wrote::Wrote
+        match self.teller.reply(out) {
+            Some(code) => {
+                if write {
+                    Wrote::Failed(Vec::new(), code)
+                } else {
+                    Wrote::Wrote
+                }
+            }
+            None => Wrote::Wrote,
+        }
     }
 }
 
@@ -727,7 +789,7 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T
         Going::Over(x, p, k) => {
             let mut out: Vec<Effect> = Vec::new();
             effects_of(&file.sh, &file.src, &p.trace, &mut out);
-            let ending = ending_at(file.broken, x);
+            let ending = world_shown(ending_at(file.broken, x), eval::store::newest(&p), env);
             let mut teller = teller;
             teller.ended(&ending);
             let st = ended(root, budget, file, outer, ending, quiet(p), k, env, &mut out);
@@ -736,6 +798,45 @@ fn live_on<T: Teller, F: Foreign>(n: u64, l: Live, teller: T, env: &mut F) -> (T
         }
     }
 }
+
+/// `live_on` heeding the host's replies (#3370 item 4; the maintainer's decision A on C L3): the running
+/// program taken through lower's `advance_told` with heed, so a write the host fails throws `IOError` where
+/// the program made it, as rc2's does. It runs the next statement to its end (the rest of one it is
+/// inside), each event told to `teller` as it is made, through `Telling`, which gives back the host's
+/// reply. Lowering's relayed contract holds of the run; what the session does past it, under the replies
+/// the host gave, is accepted by inspection: the session's spec has no replies yet (#3686).
+fn live_heeded<T: Teller, F: Foreign>(l: Live, teller: T, env: &mut F) -> (T, Option<Stage>) {
+    let Live { file, running, outer, budget, root } = l;
+    let mut by = Telling { file, teller };
+    let g = advance_told(running, &mut by, env, true);
+    let Telling { file, teller } = by;
+    match g {
+        Going::More(running) => (teller, Some(Stage::Live(Live { file, running, outer, budget, root }))),
+        Going::Needs(l, e, r, p) => {
+            let mut out: Vec<Effect> = Vec::new();
+            effects_of(&file.sh, &file.src, &p.trace, &mut out);
+            let full = load_path(&file, &l);
+            let cur = p.current;
+            let pkg = pkg_of(&l);
+            let process = load_process(&l, quiet(p));
+            let a = Asking { here: Waiting { file, running: after_load(&l, e, r), cur, pkg }, outer, budget, full, process, root };
+            let mut teller = teller;
+            teller.tell(out);
+            (teller, Some(Stage::Asking(a)))
+        }
+        Going::Over(x, p, k) => {
+            let mut out: Vec<Effect> = Vec::new();
+            effects_of(&file.sh, &file.src, &p.trace, &mut out);
+            let ending = world_shown(ending_at(file.broken, x), eval::store::newest(&p), env);
+            let mut teller = teller;
+            teller.ended(&ending);
+            let st = ended(root, budget, file, outer, ending, quiet(p), k, env, &mut out);
+            teller.tell(out);
+            (teller, st)
+        }
+    }
+}
+
 
 /// A session taken a little further through the host's bindings (#921, #2355): its effects told to `teller`
 /// as they happen, and the stage with the rest, or none after the end. A running program goes on by lower's
@@ -768,6 +869,29 @@ pub fn step_to<T: Teller, F: Foreign>(n: u64, stage: Stage, teller: T, env: &mut
     }
 }
 
+/// `step_to` heeding the host's replies (#3370 item 4; the maintainer's decision A on C L3): the binary's
+/// step. A running program goes on by `live_heeded`, through lower's `advance_told` with heed: each event is
+/// told to `teller` as it is made, and a write the host fails throws `IOError` where it was made. Every
+/// other stage goes on as in `step_to`. Its result is the session under the replies the host gave,
+/// accepted by inspection, as the binary's file reads are (#3686 would state it).
+pub fn step_heeded<T: Teller, F: Foreign>(stage: Stage, teller: T, env: &mut F) -> (T, Option<Stage>) {
+    match stage {
+        Stage::Last(es) => {
+            let mut teller = teller;
+            teller.tell(es);
+            (teller, None)
+        }
+        Stage::Live(l) => live_heeded(l, teller, env),
+        Stage::Asking(a) => {
+            let mut out: Vec<Effect> = Vec::new();
+            let mut teller = teller;
+            let st = serve(a, env, &mut teller, &mut out);
+            teller.tell(out);
+            (teller, st)
+        }
+    }
+}
+
 /// A session taken a little further: the next effects, in order, and the stage with the rest, or none after
 /// the end: `step_to` through the collecting binding. What a stage has left to do is what it gives now, then
 /// what the next has left.
@@ -785,16 +909,19 @@ pub fn step<F: Foreign>(n: u64, stage: Stage, env: &mut F) -> (Vec<Effect>, Opti
 #[derive(Drop)]
 pub struct Supplied {
     pub reply: Option<Reply>,
+    pub next: usize,
 }
 
 impl Foreign for Supplied {
-    ghost S = { Option fx.Reply };
+    ghost S = { Option fx.Reply × ℕ };
 
-    ghost state = { λ it. it.reply };
+    ghost state = { λ it. (it.reply, it.next) };
 
     ghost answer = { ss.supplied };
 
     ghost binds = { ss.supplied_binds };
+
+    ghost regime = { fx.lawful_regime };
 
     fn call(&mut self, req: Request) -> Reply {
         let Some(n) = &req.entry else {
@@ -815,6 +942,22 @@ impl Foreign for Supplied {
             Some(r) => r,
         }
     }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        Reply::Number(v)
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        resolve_by(self.next, k)
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        Reply::Number(digits(h))
+    }
 }
 
 /// The binary's binding (#2481, ADR 0010; `ss.hosted`): a call of conv `verne` it answers itself, as
@@ -828,13 +971,15 @@ pub struct Hosted {
 }
 
 impl Foreign for Hosted {
-    ghost S = { Option fx.Reply };
+    ghost S = { Option fx.Reply × ℕ };
 
-    ghost state = { λ it. it.files.reply };
+    ghost state = { λ it. (it.files.reply, it.files.next) };
 
     ghost answer = { ss.hosted };
 
     ghost binds = { ss.hosted_binds };
+
+    ghost regime = { fx.lawful_regime };
 
     fn call(&mut self, req: Request) -> Reply {
         if same(&req.conv, b"verne") {
@@ -842,6 +987,22 @@ impl Foreign for Hosted {
         } else {
             self.platform.call(req)
         }
+    }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        self.files.alloc(a)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        self.files.world(v)
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        self.files.resolve(k)
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        self.files.address(h)
     }
 }
 
