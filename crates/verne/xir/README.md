@@ -23,7 +23,7 @@ pass's), or for the labelled linear form, which is `ir::linear`'s.
 | `XStmt` | A statement of the stage's IR (`specs.XStmt`): `Julia(Stmt)`, a statement as lowering made it. `Show` shows it as `ir` does. |
 | `XCode` | The stage's code (`specs.XCode`): `code: Vec<XStmt>`, `CodeInfo`'s other fields as they are (`slotnames`, `nargs`, `isva`, `site`), and `marks: Vec<Mark>` (#3912). |
 | `Mark` | What is proved of a body (`specs.Mark`, #3912, layer E3 of #3687): its `effects`, why (`basis`), the regime it holds under (`rely`), the `world` its proof read at, and what the proof read there (`reads`). Marks have no Julia meaning: `embed` makes none and `erase` drops them. |
-| `Effect`, `Rely`, `Basis` | A mark's parts, by name: an effect of eval's effect record (`Nothrow`, `Quiet`, `EffectFree`, `HeapKept`, `Footprint`, `WorldStable`, `HandlersKept`); a regime (`Lawful`, `AllWrote`); a basis (`Proved`; #3913 adds claimed notes). What each says of a run is eval's. |
+| `Effect`, `Rely`, `Basis` | A mark's parts, by name: an effect of eval's effect record (`Nothrow`, `Quiet`, `EffectFree`, `HeapKept`, `Footprint`, `WorldStable`, `HandlersKept`); a regime (`Lawful`, `AllWrote`); a basis (`Proved`; what a program only claims is a `Note`, [below](#notes-a-bodys-annotations-as-claims-srcnotesrt-3913)). What each says of a run is eval's. |
 | `Reading` | One thing a mark's proof read, with what it found, to be found again at a frame's world: `LookedUp(ct, entries)`, a method lookup (the call's type, a Stage A handle, as `dispatch` takes it) and the method table's entries it found, by index (none: a failed lookup; more than one: an ambiguity; an entry is never rewritten, so its index names one body for good); `ReadGlobal(module, name, first)`, a global and the first world of the partition found (none: a failed read). A mark keyed by a world alone would survive a callee's redefinition (#3707). |
 | `embed(ci)` | `CodeInfo` into the stage's IR, equal to `specs.embed`: each statement as `Julia`, the other fields moved. Linear, and copies no statement. |
 | `embed_all(cs)` | A program's method bodies into the stage's IR, equal to `specs.embed_all`: each embedded, in order. |
@@ -36,6 +36,30 @@ They define the Julia subset (`is_julia`, `julia_code`, `julia_only`:
 no kind of the stage's own) and `well_formed x`, which is `ir.well_formed (erase x)`: `ir`'s checks,
 dominance included, on the erased code, so no match on `Stmt` is copied here. A new kind adds its own
 condition beside it.
+
+### Notes: a body's annotations as claims (`src/notes.rt`, #3913)
+
+Lowering drops `@assume_effects`, `@inbounds`, `@boundscheck` and `@propagate_inbounds` from the code. What
+they claim is kept beside it, unproved:
+
+| Item | What it is |
+|---|---|
+| `Effects` | The settings of `@assume_effects`, one flag each, in the order of rc2's `EffectsOverride`. A flag is a claim of the program's; `false` is no claim. |
+| `Claim` | One annotation's claim: `Assumes(Effects)`, `Inbounds`, `Boundscheck`, `BoundscheckFlag` (`Base.@_boundscheck`), `PropagateInbounds`. |
+| `Note` | A claim and where it holds: `owner`, the `site` of the code it speaks of (`None`: the statement's own); `whole`, that code or a part of it; the annotation's bytes. |
+| `Noted` | An `XCode` and its notes. |
+| `notes_at(site, ns)` | The notes with this site, in order. |
+| `noted(ns, ci)`, `noted_all(ns, cs)` | Lowering's code embedded, with its own notes out of a statement's. |
+| `erase_noted(x)`, `erase_noted_all(xs)` | Back to `CodeInfo`, the notes dropped. |
+| `codes_of(xs)` | The code alone, as a run takes it. |
+
+The notes are beside `XCode` and not in it. An evaluator takes `XCode`, so that no run reads a note holds by type,
+and a proof about a run needs no case for one. What is proved of a body is a `Mark` in
+`XCode` (#3912); a note isn't one, and neither changes for the other.
+
+`lemmas/Notes.antt`: `erase_noted-noted` and `erase_noted_all-noted_all` (dropping the notes gives lowering's
+code back), `codes_of-noted_all` (the code beside them is `embed_all`'s), `noted_all-at` (body `b`),
+`notes-same-site` (two bodies of one definition have the same notes) and `notes_at-append`.
 
 ### Exported lemmas (`lemmas/Embed.antt`, #1691)
 
