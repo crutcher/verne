@@ -134,6 +134,21 @@ between the summary and **How it is checked**.
   `crate_docs.ts` checks), and a lemma library one in its crate's row; a tool, in
   [tools/README.md](../tools/README.md).
 
+## No roll-up docs
+
+What a crate offers is said once, in its README, and found through the crate index:
+[crates/README.md](../crates/README.md), then the group's README, then the crate's (the maintainer,
+2026-12-30). A page outside the crates (SPEC.md, a design page, README.md's documentation index, a
+process doc) doesn't restate it: no table of crates with their contents, no per-crate rows in an
+architecture section, no design page that summarizes what one crate built. Such a page says what is
+across crates or before them (the pipeline, a decision, a survey of Julia) and points into the
+index for the rest. When a crate's description is hard to find, improve the index (its group's row,
+the crate's lead), not a roll-up. A folder of tests or tools is indexed the same way, by its own
+README ([tests/README.md](../tests/README.md), [tools/README.md](../tools/README.md)).
+
+The staleness review (META_CYCLE) treats a roll-up that restates crate docs as a finding: shrink it
+to a pointer.
+
 ## The foundation standard
 
 A foundation library, one that other crates stand on, meets this on top of the baseline. Agents are the main

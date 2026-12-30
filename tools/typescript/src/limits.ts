@@ -23,7 +23,7 @@ export const HOSTS: Record<string, Record<string, string>> = {
     dev_note: "writes the development mode's lines (#2879), by the functions below",
     registry_row: "reads the embedded refusal registry, a crate of constants with no limits of its own (#2879)",
     statement_at: "reads the file a failed run's report names, for the development mode (#2879)",
-    home_tags: "reads the file system and HOME", "impl-Teller-for-Writes::tell": "writes the output as the program runs, and exits if a write fails", perform: "runs the program, which the binding writes", serving: "reads each file the program includes (#2355)", is_dir: "reads the file system: whether a runfiles stdlib is there (#2967)", stdlib_dir: "reads VERNE_STDLIB and RUNFILES_DIR, and the runfiles beside argv[0] (#2355, #2967)" },
+    home_tags: "reads the file system and HOME", "impl-Teller-for-Writes::tell": "writes the session's own output, and exits if a write fails", "impl-Teller-for-Writes::reply": "writes the output as the program runs, and gives a failed write back to it (#3370)", perform: "runs the program, which the binding writes", serving: "reads each file the program includes (#2355)", is_dir: "reads the file system: whether a runfiles stdlib is there (#2967)", stdlib_dir: "reads VERNE_STDLIB and RUNFILES_DIR, and the runfiles beside argv[0] (#2355, #2967)" },
   "tests/driver": { read_all: "reads standard input", write_all: "writes to standard output" },
 };
 

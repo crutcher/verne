@@ -1,5 +1,9 @@
 # Types, Stage A: a survey of Julia's subtyping, and the design
 
+**Status.** The survey of Stage A, kept as the record of what Julia does without type variables.
+Stage B (type variables, `UnionAll`, parametric types) is [parametric.md](parametric.md). The design
+as built, each item, its spec and its proofs, is the crate's: [crates/verne/types/README.md](../../crates/verne/types/README.md).
+
 The epic is #25 (M6). This page records what Julia 1.14.0-rc1 does for Stage A's types, found by
 reading its source, and the design that follows from it. Stage A has no type variables, no
 `UnionAll` and no parametric types beyond tuples.
@@ -125,39 +129,17 @@ From `jl_precompute_memoized_dt`:
 
 ## The design
 
-- **Terms** (`crates/verne/types`, new): the grammar above, over a type store that interns each
-  normalized term to a handle, so that `===` is handle equality (#354). Nominal types are declared
-  with a supertype; the builtin ones (the numeric tower, the kinds, `Nothing`, `Bool`) are there
-  from the start.
-- **Normalization,** as `jl_type_union` does it. Dropping subsumed components needs `is_subtype`,
-  so the store's union constructor comes after the relation.
-- **The relation,** declarative in AnTT: set inclusion (#541). The decision procedure is:
-  - normalize;
-  - split the left side into prime atoms: unions distributed through tuples, `Type{T}` by kind, a
-    trailing `Vararg` by length up to the right side's longest fixed prefix;
-  - accept when each atom is under one of the right side's disjuncts.
+What the survey led to, in brief; each part as built is in
+[the crate's README](../../crates/verne/types/README.md):
 
-  Soundness and completeness follow from a primality lemma: an atom inside a finite union lies
-  inside one member, given open-world witnesses for abstract types. Transitivity follows from the
-  set model.
-
-  **Layer 1 (#560), as proved** (`crates/verne/types/specs/Atoms.antt`): an atom is a nominal type, `Any`,
-  or a tuple of atoms. Its witness is `inst d`, `foreign` (a value of no declared type, so that `Any`
-  is more than the union of the declared types), or the tuple of its elements' witnesses. `covers`
-  checks an atom against the right side structurally, taking some member at each union, so a union
-  inside a right-hand tuple needs no distribution. The primality lemma is `cover-complete`: if the
-  witness is a value of `b`, `b` covers the atom. `is_sub` is proved sound, and complete when every
-  nominal names a declaration.
-
-  **Layer 2 (#560): a `Vararg` on the left.** `Vararg{xs…, r}` splits into the fixed tuples of each
-  length from `|xs|` up to `L = bound store` (one more than the widest tuple or `Vararg` list in the
-  store), and one long piece, `avar ps qs`: a prefix of at least `L` atoms, then any number of values,
-  each in one of `r`'s atoms `qs`. Its witness is the prefix's witnesses, then one witness of each tail
-  atom. Being at least `L` long, it is in no fixed tuple on the right, and against a `Vararg` on the
-  right it is covered when the prefix is covered element by element and each tail atom by the right's
-  tail. So the primality lemma still holds, given that every atom is long (`atoms-long`) and every
-  node narrower than `L` (`bounded`). A tail with no atoms (`Vararg{Union{}}`) adds no lengths.
-- **The memoized flags,** each with a contract in terms of the relation. For example, `isconcretetype
-  t` means `t` has values and no proper non-empty subtype.
-- **Then** declarations (`abstract type`, `struct`), `typeof`, `isa`, `<:`, `supertype`, and the
-  conformance programs, as #25 lists them.
+- **Terms:** a type store that interns each normalized term to a handle, so that `===` is handle
+  equality (#354); nominal types are declared with a supertype, the builtin ones generated from Julia.
+- **Normalization,** as `jl_type_union` does it, after the relation, since dropping subsumed
+  components needs `is_subtype`.
+- **The relation,** declarative in AnTT: set inclusion (#541). The decision normalizes, splits the
+  left side into prime atoms (unions distributed through tuples, `Type{T}` by kind, a trailing
+  `Vararg` by length) and accepts when each atom is under one of the right side's disjuncts.
+  Soundness and completeness follow from a primality lemma, given open-world witnesses for abstract
+  types (#560, layers 1 and 2: `specs/Atoms.antt` and `lemmas/Atoms.antt`, which the crate's README
+  lists).
+- **The memoized flags,** each with a contract in terms of the relation.
