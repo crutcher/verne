@@ -1,16 +1,18 @@
 //! The foreign-call binding (ADR 0010, #2479; `specs/Foreign.antt`): the environment binding's operation
-//! for `foreigncall` and `foreignglobal`, beside `Binding`'s for effects. Eval hands its binding a
-//! `Request`, and acts on the `Reply`; it names no entry, so what an entry means is the binding's, under its
-//! contract. A binding's model is `answer : S → Request → Reply × S`, over its own state `S` (ADR 0010, case
-//! 0003), which eval never sees, and the laws every binding keeps are ghost members of the
-//! trait, proved for each impl. The refusing binding (`Refusing`) is the default: it binds no name.
+//! for `foreigncall` and `foreignglobal`, and for allocation (case 0004, #2881), beside `Binding`'s for
+//! effects. Eval hands its binding a `Request` or an `Alloc`, and acts on the `Reply`; it names no entry, so
+//! what an entry means is the binding's, under its contract, and it picks no handle. A binding's model is
+//! `answer : S → Ask → Reply × S`, over its own state `S` (ADR 0010, case 0003), which eval never sees, and
+//! the laws every binding keeps are ghost members of the trait, proved for each impl. The refusing binding
+//! (`Refusing`) is the default: it binds no name, and allocates by counting.
 
 use base::values::{of_typed, Exception, Outcome, Value};
 use types::builtins::{BOOL, CHAR, FLOAT64, INT8, INT16, INT32, INT64, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use types::layout::fields_layout;
 use types::valuehash::img;
-use types::Node;
+use types::{Decl, Node};
 use core::marker::Model;
-use crate::process::{Cell, Defs, Event};
+use crate::process::{Cell, Defs};
 
 ghost { use Rattle.eval.specs.Foreign as fx };
 ghost { use Rattle.base.specs.Hashing as hsh };
@@ -57,6 +59,19 @@ impl Model for Write {
     ghost Write = { λ buffer offset bytes. record { buffer = buffer; offset = offset; bytes = bytes } };
 }
 
+/// An allocation, as eval asks its binding for one (`fx.Alloc`, ADR 0010 case 0004): the cell's
+/// declaration, and its size in bytes (0 when it has no layout).
+#[derive(Clone, Copy, Drop)]
+pub struct Alloc {
+    pub decl: u32,
+    pub size: usize,
+}
+
+impl Model for Alloc {
+    ghost Value = { fx.Alloc };
+    ghost Alloc = { λ decl size. record { decl = decl; size = size } };
+}
+
 /// A foreign call or global, as eval hands it to its binding (`fx.Request`): whether it is a global, the
 /// entry's name (`None`: a computed pointer), the convention, `nreq`, how many arguments it passes, and
 /// the operands' values as the statement has them (the library's, then for a call the return type's, each
@@ -78,13 +93,20 @@ impl Model for Request {
     ghost Request = { λ global entry conv nreq nargs operands buffers. record { global = global; entry = entry; conv = conv; nreq = nreq; nargs = nargs; operands = operands; buffers = buffers } };
 }
 
-/// A binding's answer (`fx.Reply`): the statement's value and what the entry wrote into the request's
-/// buffers, an exception to throw, or a refusal.
+/// A binding's answer (`fx.Reply`). To a call: the statement's value and what the entry wrote into the
+/// request's buffers, an exception to throw, or a refusal. To an allocation: the handle the binding picked,
+/// or out of memory. To a version (#3540 B1): its number, the word Julia shows for it. To an integer's place
+/// (#3380 K2): a cell's handle and the offset into it, or no cell; to a handle's digits, a number.
 #[derive(Drop)]
 pub enum Reply {
     Returned(Value, Vec<Write>),
     Threw(Exception),
     Refused(Refusal),
+    Granted(usize),
+    OutOfMemory,
+    Number(u64),
+    Pointed(u64, u64),
+    Unmapped,
 }
 
 impl Model for Reply {
@@ -92,12 +114,24 @@ impl Model for Reply {
     ghost Returned = { fx.returned };
     ghost Threw = { fx.threw };
     ghost Refused = { fx.refused };
+    ghost Granted = { fx.granted };
+    ghost OutOfMemory = { fx.out_of_memory };
+    ghost Number = { fx.number };
+    ghost Pointed = { fx.pointed };
+    ghost Unmapped = { fx.unmapped };
 }
 
-/// Where a run's foreign calls go (ADR 0010): the environment binding's operation for them. Its own state
-/// is `S`, read off the binding by `state` (case 0003: private, never in eval's), and `call` answers as the
-/// model `answer` says, from that state to the next. It sees no process. What it binds is `binds`. Every
-/// binding refuses a computed pointer and a name it doesn't bind, and a refusal changes nothing.
+/// Where a run's foreign calls and allocations go (ADR 0010): the environment binding's operation for them.
+/// Its own state is `S`, read off the binding by `state` (case 0003: private, never in eval's), and `call`
+/// and `alloc` answer as the model `answer` says, from that state to the next. It sees no process. What it
+/// binds is `binds`. Every binding refuses a computed pointer and a name it doesn't bind, a refusal changes
+/// nothing, and each ask is answered with a reply that fits it (`fx.Fits`): an allocation with a handle or
+/// out of memory (#2881), a version and a handle's digits with a number (#3540 B1, #3380 K2), an integer's
+/// place with a cell or none. Its regime (#3687 R1, `fx.Regime`) is the replies its model gives
+/// (`regime_holds`), so each reply of `call`, `alloc`, `world`, `resolve` and `address` is one of them
+/// (`fx.reply-fixed`); the default is every lawful reply (`fx.lawful_regime`). Its digits are its own: the
+/// laws it is meant to keep are `fx.SameDigits`, `fx.Aligned`, `fx.ResolveAddress` and `fx.Disjoint`, which
+/// the stock digits keep (`digits`, `resolve_by`; `Lemmas.Digits`).
 pub trait Foreign {
     ghost S: { Type 0 };
 
@@ -113,8 +147,26 @@ pub trait Foreign {
 
     ghost refusal_keeps: { fx.RefusalKeeps answer };
 
+    ghost replies_fit: { fx.Fits answer };
+
+    ghost regime: { fx.Regime };
+
+    ghost regime_holds: { fx.Holds regime answer };
+
     fn call(&mut self, req: Request) -> Reply
-        ensures { (result, state self.new) ≡ answer (state self.old) req };
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.call req) };
+
+    fn alloc(&mut self, a: Alloc) -> Reply
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.alloc a) };
+
+    fn world(&mut self, v: u64) -> Reply
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.world v) };
+
+    fn resolve(&mut self, k: u64) -> Reply
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.resolve k) };
+
+    fn address(&mut self, h: u64) -> Reply
+        ensures { (result, state self.new) ≡ answer (state self.old) (fx.address h) };
 }
 
 /// A foreign call's request (`fx.call_request`): the statement's static parts, its operands' values, and
@@ -168,15 +220,84 @@ fn is_named(qs: &[Buffer], c: usize) -> bool
     false
 }
 
-/// A cell's bytes, as a request's buffer holds them (`fx.cell_bytes`): `types`' ValueHash image of it as an
-/// immutable instance, which `lemmas/Codec.antt` reads back (`decode-encode`); none for one with a pointer
-/// or padding.
+/// `out` with zeros after it, up to `n` bytes (`fx.padded`).
+fn pad_to(out: &mut Vec<u8>, n: usize)
+    ensures { out.new ≡ fx.padded out.old n }
+{
+    while out.len() < n {
+        out.push(0);
+    }
+}
+
+/// A field's bytes (`fx.field_bytes`): its value's image, when its type `h` is a bits type the codec reads
+/// and the image has that type's size.
+fn field_bytes(st: &[Node], ds: &[Decl], h: u32, x: &Value) -> Option<Vec<u8>>
+    ensures { result ≡ fx.field_bytes st.now ds.now h x.now }
+{
+    let d = match field_decl(st, h) {
+        Some(d) => d,
+        None => {
+            return None;
+        }
+    };
+    let k = bits_size(d);
+    match img(1, st, ds, x) {
+        Some((bs, _)) => {
+            if k > 0 && bs.len() == k {
+                Some(bs)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// The fields `xs` of types `ts` written at the offsets `os`, the padding 0, `n` bytes in all
+/// (`fx.write_fields`): none for a field the codec doesn't write.
+fn write_fields(st: &[Node], ds: &[Decl], ts: &[u32], xs: &[Value], os: &[u64], n: usize) -> Option<Vec<u8>>
+    ensures { result ≡ fx.write_fields st.now ds.now ts.now xs.now os.now n [] }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < ts.len() {
+        if i >= xs.len() || i >= os.len() {
+            return None;
+        }
+        let o = os[i] as usize;
+        if out.len() > o {
+            return None;
+        }
+        match field_bytes(st, ds, ts[i], &xs[i]) {
+            Some(b) => {
+                pad_to(&mut out, o);
+                out.extend_from_slice(&b);
+            }
+            None => {
+                return None;
+            }
+        }
+        i += 1;
+    }
+    if i != xs.len() || i != os.len() || out.len() > n {
+        return None;
+    }
+    pad_to(&mut out, n);
+    Some(out)
+}
+
+/// A cell's bytes, as a request's buffer holds them (`fx.cell_bytes`): each field at its offset in the
+/// cell's layout and the padding 0 (`fx.encode`), which `lemmas/Codec.antt` reads back (`decode-encode`);
+/// none for one with a field that isn't a primitive bits type's.
 pub fn cell_bytes(ds: &Defs, c: &Cell) -> Option<Vec<u8>>
     ensures { result ≡ fx.cell_bytes ds.now c.now }
 {
-    let v = Value::Instance(c.decl, Box::new(c.name.clone()), Box::new(Value::Tuple(c.fields.clone())));
-    match img(65, &ds.store, &ds.decls, &v) {
-        Some((bs, _)) => Some(bs),
+    let d = c.decl as usize;
+    if d >= ds.decls.len() {
+        return None;
+    }
+    match fields_layout(&ds.store, &ds.decls, &ds.decls[d].ftypes) {
+        Some(l) => write_fields(&ds.store, &ds.decls, &ds.decls[d].ftypes, &c.fields, &l.offsets, l.size as usize),
         None => None,
     }
 }
@@ -243,6 +364,88 @@ pub fn outcome_of(req: &Request, r: Reply) -> Outcome
         Reply::Returned(v, _) => Outcome::Ok(v),
         Reply::Threw(e) => Outcome::Thrown(e),
         Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(req.global, entry_name(&req.entry))),
+        Reply::Granted(_) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::OutOfMemory => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Number(_) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Pointed(_, _) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Unmapped => Outcome::Thrown(Exception::Refused(4815)),
+    }
+}
+
+/// A version's reply as `Base.get_world_counter()`'s outcome (`fx.world_outcome`, #3540 B1): a number as a
+/// `UInt64`; any other reply refused (R4833), which a lawful binding never gives.
+pub fn world_outcome(r: Reply) -> Outcome
+    ensures { result ≡ fx.world_outcome r }
+{
+    match r {
+        Reply::Number(n) => Outcome::Ok(Value::UInt64(n)),
+        _ => Outcome::Thrown(Exception::Refused(4833)),
+    }
+}
+
+/// An integer's place as `bitcast(Ptr{T}, k)`'s outcome (`fx.resolved`, #3380 K2), the `Ptr{T}` of
+/// declaration `d` and name `n`, in a heap of `e` cells: a pointer into the cell at the offset, when the cell
+/// is one of the heap's; a pointer into no cell at offset `k`, unmapped; any other reply refused (R4834).
+pub fn resolved(e: usize, k: u64, d: u32, n: Vec<u8>, r: Reply) -> Outcome
+    ensures { result ≡ fx.resolved e k (d, n) r }
+{
+    match r {
+        Reply::Pointed(h, o) => {
+            if (h as usize) < e && h < 4294967296 {
+                Outcome::Ok(Value::Ptr(d, o, Box::new((Some(h as u32), n))))
+            } else {
+                Outcome::Thrown(Exception::Refused(4834))
+            }
+        }
+        Reply::Unmapped => Outcome::Ok(Value::Ptr(d, k, Box::new((None, n)))),
+        _ => Outcome::Thrown(Exception::Refused(4834)),
+    }
+}
+
+/// A handle's digits as `bitcast(Int, p)`'s (`signed`) or `bitcast(UInt, p)`'s outcome (`fx.addressed`, #3380
+/// K2), for a pointer at offset `o`: the digits plus the offset, a machine word; any other reply refused
+/// (R4834).
+pub fn addressed(signed: bool, o: u64, r: Reply) -> Outcome
+    ensures { result ≡ fx.addressed signed o r }
+{
+    match r {
+        Reply::Number(x) => {
+            let w = ((x as u128 + o as u128) % 18446744073709551616) as u64;
+            if signed { Outcome::Ok(Value::Int(w)) } else { Outcome::Ok(Value::UInt64(w)) }
+        }
+        _ => Outcome::Thrown(Exception::Refused(4834)),
+    }
+}
+
+/// Handle `h`'s stock digits (`fx.digits`, #3380 K2): `(h + 1) · 2^32`, a region of 2^32 bytes of its own; 0
+/// for a handle past the regions a machine word holds.
+pub fn digits(h: u64) -> u64
+    ensures { result ≡ fx.digits h }
+{
+    if h < 4294967295 { (h + 1) * 4294967296 } else { 0 }
+}
+
+/// The place integer `k` names among the handles below `c`, by the stock digits (`fx.resolve_by`, #3380 K2):
+/// the handle whose region holds it and the offset into that region; none if it lies in no such handle's
+/// region.
+pub fn resolve_by(c: usize, k: u64) -> Reply
+    ensures { result ≡ fx.resolve_by c k }
+{
+    let j = k / 4294967296;
+    if 1 <= j && (j as usize) <= c && j < 4294967296 {
+        Reply::Pointed(j - 1, k % 4294967296)
+    } else {
+        Reply::Unmapped
+    }
+}
+
+/// A reply's number, if it is one (`fx.number_of`): what a host that shows a version takes.
+pub fn number_of(r: Reply) -> Option<u64>
+    ensures { result ≡ fx.number_of r }
+{
+    match r {
+        Reply::Number(n) => Some(n),
+        _ => None,
     }
 }
 
@@ -381,22 +584,26 @@ pub(crate) fn le_word(bs: &[u8], o: usize, k: usize) -> u128
     r
 }
 
-/// The fields of types `ts` read from the bytes `bs` (`fx.read_fields`): each at its offset, a multiple
-/// of its size, with no byte left over.
-fn read_fields(st: &[Node], ts: &[u32], bs: &[u8]) -> Option<Vec<Value>>
-    ensures { result ≡ fx.read_fields st.now ts.now bs.now 0 [] }
+/// The fields of types `ts` read from the bytes `bs` at the offsets `os` (`fx.read_fields`); the bytes no
+/// field covers are padding, and aren't read.
+fn read_fields(st: &[Node], ts: &[u32], os: &[u64], bs: &[u8]) -> Option<Vec<Value>>
+    ensures { result ≡ fx.read_fields st.now ts.now os.now bs.now [] }
 {
-    let mut o: usize = 0;
     let mut vs: Vec<Value> = Vec::new();
-    for h in ts {
-        let d = match field_decl(st, *h) {
+    let mut i: usize = 0;
+    while i < ts.len() {
+        if i >= os.len() {
+            return None;
+        }
+        let o = os[i] as usize;
+        let d = match field_decl(st, ts[i]) {
             Some(d) => d,
             None => {
                 return None;
             }
         };
         let k = bits_size(d);
-        if k == 0 || o % k != 0 || k > bs.len() - o {
+        if k == 0 || o > bs.len() || k > bs.len() - o {
             return None;
         }
         match bits_value(d, le_word(bs, o, k)) {
@@ -407,17 +614,18 @@ fn read_fields(st: &[Node], ts: &[u32], bs: &[u8]) -> Option<Vec<Value>>
                 return None;
             }
         }
-        o += k;
+        i += 1;
     }
-    if o == bs.len() {
+    if i == os.len() {
         Some(vs)
     } else {
         None
     }
 }
 
-/// Cell `c` with its fields read back from a buffer's bytes `bs` by its declaration's field types
-/// (`fx.decode`): none for a field the codec doesn't read, which is refused (R4813).
+/// Cell `c` with its fields read back from a buffer's bytes `bs`, each at its offset in the cell's layout
+/// (`fx.decode`): none for a field the codec doesn't read, or a buffer of another size than the layout's,
+/// which is refused (R4813).
 pub fn decode(ds: &Defs, c: &Cell, bs: &[u8]) -> Option<Cell>
     ensures { result ≡ fx.decode ds.now c.now bs.now }
 {
@@ -425,7 +633,16 @@ pub fn decode(ds: &Defs, c: &Cell, bs: &[u8]) -> Option<Cell>
     if d >= ds.decls.len() {
         return None;
     }
-    match read_fields(&ds.store, &ds.decls[d].ftypes, bs) {
+    let l = match fields_layout(&ds.store, &ds.decls, &ds.decls[d].ftypes) {
+        Some(l) => l,
+        None => {
+            return None;
+        }
+    };
+    if bs.len() != l.size as usize {
+        return None;
+    }
+    match read_fields(&ds.store, &ds.decls[d].ftypes, &l.offsets, bs) {
         Some(vs) => Some(Cell { decl: c.decl, name: c.name.clone(), fields: vs }),
         None => None,
     }
@@ -460,7 +677,8 @@ fn write_back(ds: &Defs, bufs: Vec<Buffer>, ws: &[Write], h: &mut Vec<Cell>) -> 
 
 /// A reply taken against the heap `h` (`fx.taken`), given its request's buffers `bufs`, kind `global` and
 /// entry name `name`: its outcome, with its writes made in `h`. A reply that writes outside `bufs` is refused
-/// (R4814) before anything is written; one whose cell can't take its bytes, at that cell (R4813).
+/// (R4814) before anything is written; one whose cell can't take its bytes, at that cell (R4813); an
+/// allocation's reply, a handle or out of memory, and a version's, a number, aren't a call's (R4815).
 pub fn taken(bufs: Vec<Buffer>, global: bool, name: Vec<u8>, r: Reply, ds: &Defs, h: &mut Vec<Cell>) -> Outcome
     ensures { result ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).0 }
     ensures heap { h.new ≡ (fx.taken (fx.decode ds.now) bufs global name r h.old).1 }
@@ -479,6 +697,11 @@ pub fn taken(bufs: Vec<Buffer>, global: bool, name: Vec<u8>, r: Reply, ds: &Defs
         }
         Reply::Threw(e) => Outcome::Thrown(e),
         Reply::Refused(_) => Outcome::Thrown(Exception::ForeignUnbound(global, name)),
+        Reply::Granted(_) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::OutOfMemory => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Number(_) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Pointed(_, _) => Outcome::Thrown(Exception::Refused(4815)),
+        Reply::Unmapped => Outcome::Thrown(Exception::Refused(4815)),
     }
 }
 
@@ -497,54 +720,80 @@ fn writes_named(bufs: &[Buffer], ws: &[Write]) -> bool
     true
 }
 
-/// The refusing binding (`fx.refuse`): it keeps no state and binds no name, so it refuses every request
-/// and changes nothing. A root given no foreign binding runs with it.
+/// An allocation answered by counting from `next` (`fx.count`, #2881): the handle `next`, and the next one
+/// after; at the last machine word, out of memory.
+pub fn count(next: &mut usize) -> Reply
+    ensures { (result, next.new) ≡ fx.count next.old }
+{
+    if *next < usize::MAX {
+        let h = *next;
+        *next = h + 1;
+        Reply::Granted(h)
+    } else {
+        Reply::OutOfMemory
+    }
+}
+
+/// The refusing binding (`fx.refuse`): it binds no name, so it refuses every call and changes nothing; it
+/// allocates by counting from `next` (#2881: the maintainer, issuecomment-8167023179), so a program with a
+/// mutable struct runs under it. A root given no foreign binding runs with it, from the heap's length, the
+/// handle `grant` takes next. It echoes a version's number (#3540 B1).
 #[derive(Drop)]
-pub struct Refusing {}
+pub struct Refusing {
+    pub next: usize,
+}
 
 impl Foreign for Refusing {
-    ghost S = { ⊤ };
+    ghost S = { ℕ };
 
-    ghost state = { λ _. tt };
+    ghost state = { λ it. it.next };
 
     ghost answer = { fx.refuse };
 
     ghost binds = { fx.binds_none };
+
+    ghost regime = { fx.lawful_regime };
 
     fn call(&mut self, req: Request) -> Reply {
         Reply::Refused(refusal(&req))
     }
-}
 
-/// The collecting binding (a `Vec<Event>`, eval's tests' and the drivers') refuses as `Refusing` does.
-impl Foreign for Vec<Event> {
-    ghost S = { ⊤ };
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
+    }
 
-    ghost state = { λ _. tt };
+    fn world(&mut self, v: u64) -> Reply {
+        Reply::Number(v)
+    }
 
-    ghost answer = { fx.refuse };
+    fn resolve(&mut self, k: u64) -> Reply {
+        resolve_by(self.next, k)
+    }
 
-    ghost binds = { fx.binds_none };
-
-    fn call(&mut self, req: Request) -> Reply {
-        Reply::Refused(refusal(&req))
+    fn address(&mut self, h: u64) -> Reply {
+        Reply::Number(digits(h))
     }
 }
 
 /// The poking binding (`fx.poke`, #3380): the tests' writer through a real `Ptr`. It binds every name,
 /// answering `nothing` after writing byte 1 where the request's first pointer into a cell points, in that
-/// cell's buffer; a computed pointer it refuses.
+/// cell's buffer; a computed pointer it refuses. It allocates by counting from `next`, and echoes a version's
+/// number.
 #[derive(Drop)]
-pub struct Poking {}
+pub struct Poking {
+    pub next: usize,
+}
 
 impl Foreign for Poking {
-    ghost S = { ⊤ };
+    ghost S = { ℕ };
 
-    ghost state = { λ _. tt };
+    ghost state = { λ it. it.next };
 
     ghost answer = { fx.poke };
 
     ghost binds = { fx.binds_all };
+
+    ghost regime = { fx.lawful_regime };
 
     fn call(&mut self, req: Request) -> Reply {
         match &req.entry {
@@ -552,6 +801,182 @@ impl Foreign for Poking {
             None => Reply::Refused(Refusal::Pointer),
         }
     }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        Reply::Number(v)
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        resolve_by(self.next, k)
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        Reply::Number(digits(h))
+    }
+}
+
+/// The shifting binding (`fx.shift`, #3540 B1): the tests' renumbering of versions. It refuses every call,
+/// as `Refusing` does, allocates by counting from `next`, and numbers version `v` as `v + by`, a strictly
+/// increasing renaming, below the last machine word (at it, `v`), so a test sees that a version's number is
+/// the binding's answer.
+#[derive(Drop)]
+pub struct Shifting {
+    pub next: usize,
+    pub by: u64,
+}
+
+impl Foreign for Shifting {
+    ghost S = { ℕ × ℕ };
+
+    ghost state = { λ it. (it.next, it.by) };
+
+    ghost answer = { fx.shift };
+
+    ghost binds = { fx.binds_none };
+
+    ghost regime = { fx.lawful_regime };
+
+    fn call(&mut self, req: Request) -> Reply {
+        Reply::Refused(refusal(&req))
+    }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        if v < u64::MAX - self.by {
+            Reply::Number(v + self.by)
+        } else {
+            Reply::Number(v)
+        }
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        resolve_by(self.next, k)
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        Reply::Number(digits(h))
+    }
+}
+
+/// The moving binding (`fx.move`, #3380 K2): the tests' other digits. It refuses every call, as `Refusing`
+/// does, allocates by counting from `next`, echoes a version's number, and gives a cell's digits moved up by
+/// `by` (the stock ones plus `by`, below the last machine word; at it, the stock ones), resolving an integer by
+/// moving it back down, so a test sees that a pointer's integer is the binding's answer.
+#[derive(Drop)]
+pub struct Moving {
+    pub next: usize,
+    pub by: u64,
+}
+
+impl Foreign for Moving {
+    ghost S = { ℕ × ℕ };
+
+    ghost state = { λ it. (it.next, it.by) };
+
+    ghost answer = { fx.move };
+
+    ghost binds = { fx.binds_none };
+
+    ghost regime = { fx.lawful_regime };
+
+    fn call(&mut self, req: Request) -> Reply {
+        Reply::Refused(refusal(&req))
+    }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        Reply::Number(v)
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        if self.by <= k { resolve_by(self.next, k - self.by) } else { Reply::Unmapped }
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        let d = digits(h);
+        if d < u64::MAX - self.by { Reply::Number(d + self.by) } else { Reply::Number(d) }
+    }
+}
+
+/// The ranking binding (`fx.ranking fx.refuse`, #3540 B3): the tests' order-only numbering of versions. It
+/// refuses every call, as `Refusing` does, allocates by counting from `next`, and numbers version `v` by its
+/// rank among the versions asked so far, `v` among them (`tags`, each once, in the order first asked): so
+/// only the versions' order shows, and a run with its versions renamed by a strictly increasing renaming is
+/// answered alike (`Lemmas.Worlds`' `ranked_refusing-blind`).
+#[derive(Drop)]
+pub struct Ranking {
+    pub tags: Vec<u64>,
+    pub next: usize,
+}
+
+impl Foreign for Ranking {
+    ghost S = { List ℕ × ℕ };
+
+    ghost state = { λ it. (it.tags, it.next) };
+
+    ghost answer = { fx.ranking fx.refuse };
+
+    ghost binds = { fx.binds_none };
+
+    ghost regime = { fx.lawful_regime };
+
+    fn call(&mut self, req: Request) -> Reply {
+        Reply::Refused(refusal(&req))
+    }
+
+    fn alloc(&mut self, a: Alloc) -> Reply {
+        count(&mut self.next)
+    }
+
+    fn world(&mut self, v: u64) -> Reply {
+        if !has_tag(&self.tags, v) {
+            self.tags.push(v);
+        }
+        Reply::Number(rank_of(&self.tags, v))
+    }
+
+    fn resolve(&mut self, k: u64) -> Reply {
+        resolve_by(self.next, k)
+    }
+
+    fn address(&mut self, h: u64) -> Reply {
+        Reply::Number(digits(h))
+    }
+}
+
+/// Whether version `v` is among `tags` (`fx.has`).
+fn has_tag(tags: &[u64], v: u64) -> bool
+    ensures { result ≡ fx.has v tags.now }
+{
+    for t in tags {
+        if *t == v {
+            return true;
+        }
+    }
+    false
+}
+
+/// How many of `tags` are at most `v` (`fx.rank`).
+fn rank_of(tags: &[u64], v: u64) -> u64
+    ensures { result ≡ fx.rank v tags.now }
+{
+    let mut n: usize = 0;
+    for t in tags {
+        if *t <= v {
+            n += 1;
+        }
+    }
+    n as u64
 }
 
 /// What the poking binding writes (`fx.poke_writes`): byte 1 where the first pointer among `vs` into a cell

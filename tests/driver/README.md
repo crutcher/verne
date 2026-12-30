@@ -40,7 +40,7 @@ aren't, and it is thin: each part calls something proved elsewhere.
 fresh `Vec` with an `ensures` against its operation table, a `When` chain over `is op "name"`, with
 `Flag` and `Hex` for its answers' shapes (nat_driver's pattern, #1049). The proved drivers
 ([`bigint`](../drivers/bigint), [`unicode`](../drivers/unicode)) build theirs from these. `is` is a byte
-comparison of its own until #1769 gives byte equality one home.
+comparison of its own, written before #1769 gave byte equality one home (`show`'s `bytes::same`).
 
 **Whole output** (`specs/Respond.antt`, `lemmas/Respond.antt`, #2418): what a driver writes for its
 whole input, `Respond R src out`, given its reply to one line as the relation `R`: for each line of
