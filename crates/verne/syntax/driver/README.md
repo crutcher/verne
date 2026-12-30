@@ -39,9 +39,9 @@ printf 'float %s\nfloat %s\n' $(printf 0x1p-1075 | xxd -p) $(printf 1e400 | xxd 
   - `charlit`: the `Char`'s 32 bits in eight hex digits, or `error`.
   - `reprchar`, `reprinvalid`: the bytes of the `repr`, in hex.
   - `wellformed`: `1` or `0`. The oracle always answers `1`: JuliaSyntax's trees are one tree by
-    construction, so this tests the parser's shape until #21 proves it.
+    construction, so this tests the parser's shape, which #21 has since proved.
   - `aligned`: `1` or `0`. The oracle always answers `1`: JuliaSyntax writes its leaves from its tokens,
-    so this tests the parser's leaves until #634 proves it.
+    so this tests the parser's leaves, which #634 has since proved.
   - `int`: the value in hex, the base, and how many digits, or `notint`.
   - `scaled`: the exact value as a reduced fraction `n/d`, both in hex, or `notfloat`. The oracle
     computes it from the text as a `Rational{BigInt}`, apart from the spec.
