@@ -1,9 +1,10 @@
 # 0010/0008: World ages are kept up to a strictly increasing renaming
 
 - **Status:** Decided by the maintainer on #2868 and #3538 (2026-12-29). Recorded here. The law is a
-  proof obligation (`eval.world-age-renaming`, open on #3540). Its machine part is proved, under
-  `NoVersions` (`eval.world-age-renaming-machine`: eval's machine run commutes with the renaming, through
-  a binding blind to it); the tree evaluators, `NoVersions` itself and `Equivalent` are open.
+  proof obligation (`eval.world-age-renaming`, open on #3540). Its machine part is proved
+  (`eval.world-age-renaming-machine`: eval's machine run commutes with the renaming, through a binding
+  blind to it; no builtin on values gives a version, `call_full-unv`); the tree evaluators and
+  `Equivalent` are open.
 - **Amends:** case 0001's "World age is the binding store's version", and case 0005, whose renaming
   gains versions beside handles.
 
