@@ -499,7 +499,7 @@ a sibling layer, so the rule is what to do before handing off.
 - **Probes and builds share the machine's memory:** a session measuring `verne`'s stack with very deep
   nesting and calls, beside other agents' builds, filled it, and the OOM killer ended the session
   (2026-12-24). Run a limit probe under `tools/shell/probe.sh` (a 1 GB cgroup cap), measure at small
-  sizes and extrapolate. `tools/bazel` lets two Bazel builds run at once and queues the rest.
+  sizes and extrapolate. `tools/bazel` lets the machine's slot count (`~/.cache/verne/bazel-slots/slots`; 3 on the maintainer's machine since 2026-12-30, 2 if unset) Bazel builds run at once and queues the rest.
 - **Bazel colours its output, so `grep "^ERROR"` misses a failed build:** the line starts
   `\x1b[31m\x1b[1mERROR:`, the build looked clean, and the old binary ran (spill 053). Gate on the
   build's exit code (`bazel build … && ./bazel-bin/…`), or pass `--color=no` before grepping.
