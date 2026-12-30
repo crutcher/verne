@@ -1573,14 +1573,96 @@ fn node_r(f: u64, c: &RCtx, h: Head, rev: Vec<Res>, s: &mut RState) -> Flow<Valu
     }
 }
 
-/// A global's assignment after its declaration: the value, then the store (`rv.store_global`).
-fn assign_global_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.then_r (rv.reval f c.now v s.old) (λ w s1. rv.store_global x.now w s1)).0 }
-    ensures state { s.new ≡ (rv.then_r (rv.reval f c.now v s.old) (λ w s1. rv.store_global x.now w s1)).1 }
+/// Whether `x = v`'s `v` is a chain's inner assignment (`lw.chained`, #3538).
+fn chained(r: &Res) -> bool
+    ensures { result ≡ lw.chained r.now }
 {
-    match reval(f, c, v, s) {
-        Flow::Val(w) => store_global(x, w, s),
+    match r {
+        Res::SetGlobal(_, _) => true,
+        Res::SetSlot(_, _) => true,
+        Res::Destructure(_) => true,
+        _ => false,
+    }
+}
+
+/// A block's statements, `x` declared before the last (`rv.place_seq_r`, #3538, layer 4).
+fn place_seq_r(f: u64, c: &RCtx, x: &[u8], rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.place_seq_r (rv.reval f c.now) (rv.declare_r x.now c.now) (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.place_seq_r (rv.reval f c.now) (rv.declare_r x.now c.now) (reverse rev) s.old).1 }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => match declare_r(x, c, s) {
+            Flow::Val(_) => Flow::Val(Value::Nothing),
+            other => other,
+        },
+        Some(y) => {
+            if rest.len() == 0 {
+                match declare_r(x, c, s) {
+                    Flow::Val(_) => reval(f, c, y, s),
+                    other => other,
+                }
+            } else {
+                match reval(f, c, y, s) {
+                    Flow::Val(_) => place_seq_r(f, c, x, rest, s),
+                    other => other,
+                }
+            }
+        }
+    }
+}
+
+/// `x` declared first, then `v` (`rv.place_r`'s last case).
+fn first_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.then_r (rv.declare_r x.now c.now s.old) (λ u s1. rv.reval f c.now v s1)).0 }
+    ensures state { s.new ≡ (rv.then_r (rv.declare_r x.now c.now s.old) (λ u s1. rv.reval f c.now v s1)).1 }
+{
+    match declare_r(x, c, s) {
+        Flow::Val(_) => reval(f, c, v, s),
         other => other,
+    }
+}
+
+/// `x = v`'s value, `x` declared where rc2 declares it (`rv.place_r`, #3538, layer 4): after a chain, which
+/// keeps its value; in a block, before the last statement; otherwise first.
+fn place_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.place_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).0 }
+    ensures state { s.new ≡ (rv.place_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).1 }
+{
+    if chained(&v) {
+        match reval(f, c, v, s) {
+            Flow::Val(w) => match declare_r(x, c, s) {
+                Flow::Val(_) => Flow::Val(w),
+                other => other,
+            },
+            other => other,
+        }
+    } else {
+        place_else_r(f, c, x, v, s)
+    }
+}
+
+/// Not a chain (`rv.place_else_r`): a block's statements, or `x` declared first.
+fn place_else_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.place_else_r (rv.reval f c.now) (rv.declare_r x.now c.now) v (lw.block_args v) s.old).0 }
+    ensures state { s.new ≡ (rv.place_else_r (rv.reval f c.now) (rv.declare_r x.now c.now) v (lw.block_args v) s.old).1 }
+{
+    let keep = dup_res(&v);
+    match v {
+        Res::App(p) => {
+            let (bottom, rev) = rspine_go(Res::App(p), Vec::new());
+            match bottom {
+                Res::Head(h) => {
+                    if same_head(h, Head::Block) {
+                        place_seq_r(f, c, x, rev, s)
+                    } else {
+                        first_r(f, c, x, keep, s)
+                    }
+                }
+                _ => first_r(f, c, x, keep, s),
+            }
+        }
+        _ => first_r(f, c, x, keep, s),
     }
 }
 
@@ -1609,8 +1691,8 @@ pub fn reval(f: u64, c: &RCtx, r: Res, s: &mut RState) -> Flow<Value>
             }
             other => other,
         },
-        Res::SetGlobal(x, v) => match declare_r(&x, c, s) {
-            Flow::Val(_) => assign_global_r(g, c, &x, *v, s),
+        Res::SetGlobal(x, v) => match place_r(g, c, &x, *v, s) {
+            Flow::Val(w) => store_global(&x, w, s),
             other => other,
         },
         Res::Block(ids, body) => {
