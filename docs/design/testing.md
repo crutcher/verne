@@ -1,6 +1,6 @@
 # Testing libraries: a survey of uses, and the design
 
-The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle/check` #105, `tools/python/difftest.py` #100). This page lists their users before they are built, and the parts they share.
+The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle/check` #105, `tools/typescript/src/difftest.ts` #100). This page lists their users before they are built, and the parts they share.
 
 ## Users
 
@@ -26,11 +26,11 @@ The plans are M3 (`crates/rattle/expect`, #37, #49–#54) and T1 (`crates/rattle
    - **Shrinking works on the stream,** so no generator needs a shrinker of its own, and a shrunk case is always one that the generator can make.
    - **Regressions** are kept as streams in the test's source (`check_kept`), and a longer run's in a corpus on disk (`crates/rattle/fuzz`, #124).
    - A property's checks are `expect` matchers.
-4. **`tools/python/difftest.py`** (#100), the Julia oracle. It is Python, but it takes the same model: generators draw from a choice stream, and shrinking works on the stream. A failing stream from `check` and a failing case from difftest read the same way, and `--replay STREAM` runs a case again.
+4. **`tools/typescript/src/difftest.ts`** (#100; Python until #1948), the Julia oracle. It is a tool, not a Rattle library, but it takes the same model: generators draw from a choice stream, and shrinking works on the stream. A failing stream from `check` and a failing case from difftest read the same way, and `--replay STREAM` runs a case again.
    - **Shrinking is batched.** Each round tries every candidate stream in one run of the driver and one of the oracle, and keeps the simplest that fails.
    - **The candidates:** runs of choices deleted; and single choices lowered, alone or with the next one or two deleted. Lowering an "edge or random word" choice to an edge value leaves a stale word after it, which has to go in the same step. `check` doesn't need that step, since its binary search and clamping on replay reach the same cases.
    - **Regressions are operation lines, not streams.** A stream means something else once a generator changes, but a line doesn't.
-   - **The engine has its own tests** (`tools/python/difftest_test.py`, run by presubmit), with no driver or Julia. A planted carry bug shrinks to `2 · (2^64 - 1)`.
+   - **The engine has its own tests** (`tools/typescript/src/difftest.test.ts`, run by presubmit), with no driver or Julia. A planted carry bug shrinks to `2 · (2^64 - 1)`.
 
 ## The matchers (`expect`)
 
