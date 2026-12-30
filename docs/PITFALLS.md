@@ -301,6 +301,11 @@ belongs to.
 - **Moving crates:** `tools/typescript/src/move_crates.ts` rewrites paths and links, but not the tools' tests'
   sample layouts (data), and not a path written by depth; tests read real files through `crate_dirs`
   (#785, spill 046).
+- **An edit to `tools/typescript/lib/toolkit.ts` (or `lib/crate_dirs.ts`, `lib/crate_size.ts`) stales
+  every keyed generator.** Each key hashes `crate_dirs.ts`'s imports, so the static presubmit then
+  asks to rerun all seven slow Julia generators (`base_methods.jl` alone is about 11 minutes). Put a
+  new shared helper in a lib no keyed generator imports (`generated.ts`' `keyOf`; parsimony pass
+  2026-12-30, where `pySuffix` went to `lib/pyrepr.ts` for this reason).
 - **A spec that imports a new crate needs that crate in `tools/shell/spec_check.sh`'s project**
   (spill 021): its standalone AnTT project lists `lexer` and `syntax` (and what they import), and
   leaves out lemma files that use `RattleGenerated`. `tools/shell/presubmit.sh --static` runs it in
