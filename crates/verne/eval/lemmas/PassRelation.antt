@@ -19,17 +19,24 @@
 -- - A cell that was refused isn't a dropped one (`refused-kept`), so `Passes` asks that every cell was granted.
 --
 -- `held-needed`: without `Held`, no pass could drop a cell.
-from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌
-from std.Bool use true, false, cond
-from native.Bool use eqb
-from std.List use List, [], ◌∷◌, ◌++◌, map
+--
+-- **Addresses** (#3915): `first_asked` is a binding of `Host` that numbers them in the order in which they're asked. Under it
+-- `D(1); UInt(pointer_from_objref(D(2)))` gives the same without `D(1)` (`address-same`), and under one that makes an address from
+-- the cell's number it doesn't (`address-moves`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from std.Bool use Bool, true, false, cond
+from native.Bool use eqb, leb
+from std.List use List, [], ◌∷◌, ◌++◌, map, map-append
 from native.List use length, get_elem?, length-map
 from std.Logic use ◌⊎◌, inr
 from std.Option use Option, some, none, map as opt_map
 from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
 from text.TextBytes use bytes
 from Rattle.facts.specs.Lemmas.Zoo use list-<>
-from Rattle.base.specs use Value, ok, thrown, stack_overflow, int, typ, ty_a, ref, nothing, tuple, vnil, vcons
+from Rattle.facts.specs.Lemmas.Mono use mono-inj
+from Rattle.facts.specs.Lemmas.Lists use get_elem?-map
+from Rattle.base.specs use Value, ok, thrown, stack_overflow, int, fixed, u64k, typ, ty_a, ref, nothing, tuple, vnil, vcons
+from Rattle.types.types use builtins-INT64, builtins-UINT64
 from Rattle.ir.specs use Foreign, Operand, literal, ssa, global, core, base, main, call, foreign_call, new_struct, declare_struct, latestworld, ret, declare_function,
     define_method, enter, leave, pop_exception, goto, assign, to_global, rhs_atom
 from Rattle.xir.specs use XStmt, julia, no_facts
@@ -40,14 +47,15 @@ use Rattle.eval.specs.Binding as bd
 use Rattle.eval.specs.Foreign as fx
 use Rattle.eval.specs.EvalIr as e
 from Rattle.eval.specs.Interaction use Exchange, asked, recorded
-from Rattle.eval.specs.HandleMap use opt-id, opt-then
+from Rattle.eval.specs.HandleMap use opt-id, opt-then, map-id, map-then
 from Rattle.eval.specs.HeapMap use HeapMap, heap-map-id, cn_global
 use Rattle.eval.specs.TypeMap as ty
 from Rattle.eval.specs.TypeMap use Types
-from Rattle.eval.specs.ProcessShift use Shift, still, sh_result, Same, same-refl, same-types-refl, Table, Agree, agree-refl, defs_of
+from Rattle.eval.specs.ProcessShift use Shift, still, sh_ask, sh_reply, sh_result, Same, same-refl, same-types-refl, Table, Agree, agree-refl, defs_of
 from Rattle.eval.specs.PassRelation use no-more, Fewer, Dropped, fewer-cut, Host, Held, Side, Ran, ran_of, answers, run, Does, Told, Covers, Refused, ended, stuck,
     all_granted, cell_of, Passes, does-refl
 from Rattle.eval.specs.Lemmas.Agree use s_eval_ir_in_under-agrees
+from Rattle.eval.specs.Lemmas.Identity use eqb-cn
 
 -- ---- A run by the recursion, which computes
 
@@ -116,7 +124,7 @@ answers_nothing p = record {
   start = tt;
   act = λ s t. t;
   act-still = λ t. refl; act-after = λ s u t. refl; act-start = λ s s' a. refl;
-  blind_call = λ s a t q. refl; blind_tell = λ s a t e. refl
+  blind_ask = λ s a t q. refl; blind_tell = λ s a t e. refl
 }
 
 -- A binding that keeps one cell's number, or none.
@@ -129,7 +137,70 @@ remembers = record {
   act = λ s t. opt_map (Shift.cells s) t;
   act-still = opt-id (λ x. x) (λ x. refl); act-after = λ s u. opt-then (Shift.cells s) (Shift.cells u) (λ x. Shift.cells u (Shift.cells s x)) (λ x. refl);
   act-start = λ s s' a. refl;
-  blind_call = λ s a t q. refl; blind_tell = λ s a t e. refl
+  blind_ask = λ s a t q. refl; blind_tell = λ s a t e. refl
+}
+
+-- ---- A binding that numbers addresses blind to the cell
+
+-- A cell's place in the order in which addresses were first asked (#3915's decision): among those asked, or after them.
+abbrev pub place_in : ℕ → List ℕ → ℕ
+place_in c [] = 0
+place_in c (x ∷ xs) = cond (eqb x c) 0 (suc (place_in c xs))
+
+abbrev pub place_named : Bool → Option ℕ → ℕ → fx.Reply
+place_named true (some c) o = fx.pointed c o
+place_named b other o = fx.unmapped
+
+-- The first cell that is asked has the first region's address, the next the second's. An integer in a region names the cell
+-- that has it, once that one was asked. A call is refused, and a version's number echoed.
+abbrev pub first_asked_reply : List ℕ → fx.Ask → fx.Reply × List ℕ
+first_asked_reply t (fx.address c) = (fx.number ((place_in c t + 1) * fx.REGION), fx.seen c t)
+first_asked_reply t (fx.resolve k) = (place_named (leb 1 (k / fx.REGION)) (get_elem? t (k / fx.REGION - 1)) (k % fx.REGION), t)
+first_asked_reply t (fx.call q) = (fx.refused (fx.refusal_for (fx.Request.entry q)), t)
+first_asked_reply t (fx.world v) = (fx.number v, t)
+first_asked_reply t (fx.alloc x) = (fx.out_of_memory, t)
+
+place-shift : (f : ℕ → ℕ) → ((a b : ℕ) → f a ≡ f b → a ≡ b) → (c : ℕ) (t : List ℕ) → place_in (f c) (map f t) ≡ place_in c t
+place-shift f i c [] = refl
+place-shift f i c (x ∷ t) = ap (λ b. cond b 0 (suc (place_in (f c) (map f t)))) (eqb-cn f i x c) ∙ ap (λ n. cond (eqb x c) 0 (suc n)) (place-shift f i c t)
+
+has-shift : (f : ℕ → ℕ) → ((a b : ℕ) → f a ≡ f b → a ≡ b) → (c : ℕ) (t : List ℕ) → fx.has (f c) (map f t) ≡ fx.has c t
+has-shift f i c [] = refl
+has-shift f i c (x ∷ t) = ap (λ b. cond b true (fx.has (f c) (map f t))) (eqb-cn f i x c) ∙ ap (λ n. cond (eqb x c) true n) (has-shift f i c t)
+
+seen-shift : (f : ℕ → ℕ) → ((a b : ℕ) → f a ≡ f b → a ≡ b) → (c : ℕ) (t : List ℕ) → fx.seen (f c) (map f t) ≡ map f (fx.seen c t)
+seen-shift f i c t = ap (λ b. cond b (map f t) (map f t ++ (f c ∷ []))) (has-shift f i c t) ∙ (elim (fx.has c t) as (λ b. cond b (map f t) (map f t ++ (f c ∷ [])) ≡ map f (cond b t (t ++ (c ∷ [])))) [
+  | true ↦ refl
+  | false ↦ sym (map-append f t (c ∷ [])) ])
+
+named-shift : (s : Shift) (b : Bool) (c : Option ℕ) (o : ℕ) → place_named b (opt_map (Shift.cells s) c) o ≡ sh_reply s (place_named b c o)
+named-shift s true (some c) o = refl
+named-shift s true none o = refl
+named-shift s false (some c) o = refl
+named-shift s false none o = refl
+
+pub first-blind : (s : Shift) (t : List ℕ) (q : fx.Ask) → first_asked_reply (map (Shift.cells s) t) (sh_ask s q) ≡ (sh_reply s (first_asked_reply t q).0, map (Shift.cells s) (first_asked_reply t q).1)
+first-blind s t (fx.address c) = let f = Shift.cells s in let i : (a b : ℕ) → f a ≡ f b → a ≡ b = mono-inj f (Shift.cells-mono s) in
+  ap (λ n. (fx.number ((n + 1) * fx.REGION), fx.seen (f c) (map f t))) (place-shift f i c t) ∙ ap (λ l. (fx.number ((place_in c t + 1) * fx.REGION), l)) (seen-shift f i c t)
+first-blind s t (fx.resolve k) = let f = Shift.cells s in let i = k / fx.REGION - 1 in
+  ap (λ o. (place_named (leb 1 (k / fx.REGION)) o (k % fx.REGION), map f t)) (get_elem?-map f t i)
+    ∙ ap (λ r. (r, map f t)) (named-shift s (leb 1 (k / fx.REGION)) (get_elem? t i) (k % fx.REGION))
+first-blind s t (fx.call q) = refl
+first-blind s t (fx.world v) = refl
+first-blind s t (fx.alloc x) = refl
+
+abbrev pub first_asked : (p : pr.Process) → Host p
+first_asked p = record {
+  T = List ℕ;
+  reply = first_asked_reply;
+  tell = λ t e. (bd.wrote, t);
+  start = [];
+  act = λ s t. map (Shift.cells s) t;
+  act-still = map-id (λ x. x) (λ x. refl);
+  act-after = λ s u. map-then (Shift.cells s) (Shift.cells u) (λ x. Shift.cells u (Shift.cells s x)) (λ x. refl);
+  act-start = λ s s' a. refl;
+  blind_ask = λ s a t q. first-blind s t q;
+  blind_tell = λ s a t e. refl
 }
 
 -- ---- Two tables, compared by computing
@@ -234,6 +305,26 @@ abbrev print_loop : Code
 print_loop = code_of (print_7 ∷ julia (goto 2) ∷ [])
 abbrev just_loop : Code
 just_loop = code_of (julia (goto 1) ∷ [])
+
+-- `mutable struct D; x::Int; end` and `Ptr{Int}`, then `D(1); UInt(pointer_from_objref(D(2)))`, and without `D(1)`.
+abbrev int_type : Operand
+int_type = literal (typ (ty_a builtins-INT64) (bytes "Int64"))
+abbrev with_ptr : List XStmt → Code
+with_ptr xs = code_of (julia (declare_struct (bytes "D") (literal (typ (ty_a pr.any_handle) (bytes "Any"))) true (bytes "x" ∷ []) (int_type ∷ []) [])
+  ∷ julia latestworld ∷ julia (call (global core (bytes "apply_type") ∷ global core (bytes "Ptr") ∷ int_type ∷ [])) ∷ xs)
+abbrev new_d : ℕ → XStmt
+new_d k = julia (new_struct (literal (typ (ty_a 53) (bytes "D")) ∷ literal (int k) ∷ []))
+abbrev value_ptr : Foreign
+value_ptr = record { entry = some (bytes "jl_value_ptr"); conv = bytes "ccall"; effects = 0; gc_safe = false; nreq = 0; nargs = 1 }
+-- The address of statement `k`'s cell, by the two statements after it.
+abbrev address_of : ℕ → List XStmt
+address_of k = julia (foreign_call value_ptr (literal nothing ∷ ssa 3 ∷ literal nothing ∷ ssa k ∷ []))
+  ∷ julia (call (global core (bytes "bitcast") ∷ literal (typ (ty_a builtins-UINT64) (bytes "UInt64")) ∷ ssa (suc k) ∷ []))
+  ∷ julia (ret (ssa (suc (suc k)))) ∷ []
+abbrev new_address : Code
+new_address = with_ptr (new_d 1 ∷ new_d 2 ∷ address_of 5)
+abbrev only_address : Code
+only_address = with_ptr (new_d 2 ∷ address_of 4)
 
 -- `x = 1; 7`.
 abbrev set_seven : Code
@@ -408,6 +499,18 @@ mod _ where
     try_quick d f = record { does = try_does d f; ahead = (f, omega, told-none (from_f call_seven) _ (call_a d f) (try_silent d f).1);
       behind = (suc d, (suc (suc (suc (suc (suc (suc (suc (suc (suc f))))))))), omega, omega, inr (covers-ended (from_f call_seven) still (try_a (suc d) (suc (suc (suc (suc (suc (suc (suc (suc (suc f)))))))))) (call_a d f) (agree-refl with_f still) refl
         (call_silent d f).0 (subst (Fewer still []) (sym (call_silent d f).1) tt))) }
+
+  -- ---- An address after a dead cell
+
+  -- Numbered by asking, the address is the same without the dead cell.
+  pub address-same : (Ran.ending (quick (first_asked pr.start) 0 9 (from_start new_address) []) ≡ e.finished (ok (fixed u64k 4294967296)))
+    × (Ran.ending (quick (first_asked pr.start) 0 9 (from_start only_address) []) ≡ e.finished (ok (fixed u64k 4294967296)))
+  address-same = (refl, refl)
+
+  -- Made from the cell's own number, as the refusing binding does, it isn't: that binding is no `Host`.
+  pub address-moves : (((e.eval_ir_in_under 0 (fx.refuse, λ n o. (bd.wrote, n)) 9 new_address pr.start 0).0) ≡ e.finished (ok (fixed u64k 8589934592)))
+    × (((e.eval_ir_in_under 0 (fx.refuse, λ n o. (bd.wrote, n)) 9 only_address pr.start 0).0) ≡ e.finished (ok (fixed u64k 4294967296)))
+  address-moves = (refl, refl)
 
   -- ---- Two types made in the other order
 
