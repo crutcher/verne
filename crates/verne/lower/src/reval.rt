@@ -15,7 +15,7 @@ use lexer::token::Kind as TokenKind;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
-use crate::linearize::{any_kw, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
+use crate::linearize::{any_kw, block_app_l, classify, core_callable, core_callee, where_name, has_assign, is_simple, pos_of, rspine_go, target_of, CallArg};
 use ir::linear::LTarget;
 use crate::scopes::Res;
 
@@ -1585,34 +1585,22 @@ fn chained(r: &Res) -> bool
     }
 }
 
-/// A block's statements, `x` declared before the last (`rv.place_seq_r`, #3538, layer 4).
-fn place_seq_r(f: u64, c: &RCtx, x: &[u8], rev: Vec<Res>, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.place_seq_r (rv.reval f c.now) (rv.declare_r x.now c.now) (reverse rev) s.old).0 }
-    ensures state { s.new ≡ (rv.place_seq_r (rv.reval f c.now) (rv.declare_r x.now c.now) (reverse rev) s.old).1 }
+/// Statements in order, their values dropped (`rv.stmts_r`, #3538, layer 5).
+fn stmts_r(f: u64, c: &RCtx, rev: Vec<Res>, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.stmts_r (rv.reval f c.now) (reverse rev) s.old).0 }
+    ensures state { s.new ≡ (rv.stmts_r (rv.reval f c.now) (reverse rev) s.old).1 }
 {
     let mut rest = rev;
     match rest.pop() {
-        None => match declare_r(x, c, s) {
-            Flow::Val(_) => Flow::Val(Value::Nothing),
+        None => Flow::Val(Value::Nothing),
+        Some(y) => match reval(f, c, y, s) {
+            Flow::Val(_) => stmts_r(f, c, rest, s),
             other => other,
         },
-        Some(y) => {
-            if rest.len() == 0 {
-                match declare_r(x, c, s) {
-                    Flow::Val(_) => reval(f, c, y, s),
-                    other => other,
-                }
-            } else {
-                match reval(f, c, y, s) {
-                    Flow::Val(_) => place_seq_r(f, c, x, rest, s),
-                    other => other,
-                }
-            }
-        }
     }
 }
 
-/// `x` declared first, then `v` (`rv.place_r`'s last case).
+/// `x` declared first, then `v` (`rv.place_tail_r`'s last case).
 fn first_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.then_r (rv.declare_r x.now c.now s.old) (λ u s1. rv.reval f c.now v s1)).0 }
     ensures state { s.new ≡ (rv.then_r (rv.declare_r x.now c.now s.old) (λ u s1. rv.reval f c.now v s1)).1 }
@@ -1623,8 +1611,57 @@ fn first_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
     }
 }
 
-/// `x = v`'s value, `x` declared where rc2 declares it (`rv.place_r`, #3538, layer 4): after a chain, which
-/// keeps its value; in a block, before the last statement; otherwise first.
+/// `x = v`'s value when `v` isn't a chain (`rv.place_tail_r`, #3538, layer 5): each block's statements
+/// before its last, while the last is a block; then a `let`'s first value, `x` declared, and the rest of
+/// the `let`; or `x` declared, then the rest.
+fn place_tail_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
+    ensures { result ≡ (rv.place_tail_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).0 }
+    ensures state { s.new ≡ (rv.place_tail_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).1 }
+{
+    let mut cur = v;
+    while block_app_l(&cur) {
+        match cur {
+            Res::App(p) => {
+                let (g, a) = *p;
+                let (_, rev) = rspine_go(g, Vec::new());
+                match stmts_r(f, c, rev, s) {
+                    Flow::Val(_) => {
+                        cur = a;
+                    }
+                    other => {
+                        return other;
+                    }
+                }
+            }
+            other => {
+                cur = other;
+            }
+        }
+    }
+    match cur {
+        Res::Init(k, p) => {
+            let (w, body) = *p;
+            match body {
+                Res::Block(ids, inner) => match reval(f, c, w, s) {
+                    Flow::Val(v1) => match declare_r(x, c, s) {
+                        Flow::Val(_) => {
+                            undefine(&ids, s);
+                            set_local(k, v1, s);
+                            reval(f, c, *inner, s)
+                        }
+                        other => other,
+                    },
+                    other => other,
+                },
+                other => first_r(f, c, x, Res::Init(k, Box::new((w, other))), s),
+            }
+        }
+        other => first_r(f, c, x, other, s),
+    }
+}
+
+/// `x = v`'s value, `x` declared where rc2 declares it (`rv.place_r`, #3538, layers 4 and 5): after a chain,
+/// which keeps its value; otherwise `place_tail_r`.
 fn place_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
     ensures { result ≡ (rv.place_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).0 }
     ensures state { s.new ≡ (rv.place_r (rv.reval f c.now) (rv.declare_r x.now c.now) v s.old).1 }
@@ -1638,31 +1675,7 @@ fn place_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
             other => other,
         }
     } else {
-        place_else_r(f, c, x, v, s)
-    }
-}
-
-/// Not a chain (`rv.place_else_r`): a block's statements, or `x` declared first.
-fn place_else_r(f: u64, c: &RCtx, x: &[u8], v: Res, s: &mut RState) -> Flow<Value>
-    ensures { result ≡ (rv.place_else_r (rv.reval f c.now) (rv.declare_r x.now c.now) v (lw.block_args v) s.old).0 }
-    ensures state { s.new ≡ (rv.place_else_r (rv.reval f c.now) (rv.declare_r x.now c.now) v (lw.block_args v) s.old).1 }
-{
-    let keep = dup_res(&v);
-    match v {
-        Res::App(p) => {
-            let (bottom, rev) = rspine_go(Res::App(p), Vec::new());
-            match bottom {
-                Res::Head(h) => {
-                    if same_head(h, Head::Block) {
-                        place_seq_r(f, c, x, rev, s)
-                    } else {
-                        first_r(f, c, x, keep, s)
-                    }
-                }
-                _ => first_r(f, c, x, keep, s),
-            }
-        }
-        _ => first_r(f, c, x, keep, s),
+        place_tail_r(f, c, x, v, s)
     }
 }
 
