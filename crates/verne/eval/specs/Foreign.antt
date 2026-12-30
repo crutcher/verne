@@ -13,7 +13,7 @@ from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, foreign_unboun
 use Rattle.base.specs as bs
 from Rattle.ir.specs use Foreign
 from Rattle.eval.specs.Process use Cell, Defs
-from Prim.Native.Nat use ◌%◌, ◌^◌, ◌/◌
+from Prim.Native.Nat use ◌%◌, ◌^◌, ◌/◌, ◌*◌
 from std.List use ◌++◌
 from Rattle.core.specs.Numbers.F64 use from_bits
 from Rattle.types.types use Node, Nominal, Decl, builtins-INT8, builtins-INT16, builtins-INT32, builtins-INT64, builtins-INT128,
@@ -65,20 +65,25 @@ pub record Request : Type 0 where
   pub operands : List Value
   pub buffers : List Buffer
 
--- What eval asks its binding (#2881): a foreign call or global, an allocation (case 0004), or the number of
+-- What eval asks its binding (#2881): a foreign call or global, an allocation (case 0004), the number of
 -- version `v` (#3540 layer B1, #3380 K1): `Base.get_world_counter()` asks it of the newest version, and Julia
--- shows what the binding answers. Neither allocation nor a version's number is a foreign entry: every binding
--- answers them, by its laws (`Fits`).
+-- shows what the binding answers; or, for a pointer (#3380 K2, ADR 0010 case 0007 as amended by Q2), the
+-- place a nonzero integer names (`resolve k`, `Ptr{T}(k)`), or the digits of a cell's handle `h` (`address h`,
+-- `UInt(p)`). None of these but a call is a foreign entry: every binding answers them, by its laws (`Fits`).
 pub data Ask : Type 0 where
   call : Request → Ask
   alloc : Alloc → Ask
   world : ℕ → Ask
+  resolve : ℕ → Ask
+  address : ℕ → Ask
 
 -- A binding's answer. To a call: the statement's value and what the entry wrote into its request's
 -- buffers; an exception, which eval throws as Julia's; or a refusal, which ends the run as not supported,
 -- naming the entry. To an allocation (#2881): the fresh handle the binding picked, or out of memory, which
 -- eval throws as Julia's `OutOfMemoryError()`. To a version (#3540 B1): a number, a word the binding gave,
--- which Julia shows as the version's (world ages are kept up to a strictly increasing renaming, #3696).
+-- which Julia shows as the version's (world ages are kept up to a strictly increasing renaming, #3696). To an
+-- integer's place (#3380 K2): a cell's handle and the offset into it (`pointed`), or no cell (`unmapped`). To
+-- a handle's digits: a number again.
 pub data Reply : Type 0 where
   returned : Value → List Write → Reply
   threw : Exception → Reply
@@ -86,6 +91,8 @@ pub data Reply : Type 0 where
   granted : ℕ → Reply
   out_of_memory : Reply
   number : ℕ → Reply
+  pointed : ℕ → ℕ → Reply
+  unmapped : Reply
 
 -- A binding's model (ADR 0010, case 0003): its reply to an ask from its own state `S`, and its state
 -- after. For each ask it is a `State S` action of `crates/rattle/facts`. The binding sees neither the
@@ -133,6 +140,26 @@ abbrev pub WritesNamed : {S : Type 0} → Answer S → Type 0
 WritesNamed {S} a = (s : S) (q : Request) (v : Value) (ws : List Write) → (a s (call q)).0 ≡ returned v ws →
   writes_named (Request.buffers q) ws ≡ true
 
+-- ---- A pointer's digits (#3380 K2; ADR 0010 case 0007 as amended by Q2)
+--
+-- What the stock bindings answer for a pointer: cell `h` has the digits `(h + 1) · 2^32`, a region of 2^32
+-- bytes of its own, and an integer is resolved by inverting that. It is the bindings' choice, not eval's: eval
+-- keeps no digits, and asks (the laws a binding keeps are `SameDigits`, `Aligned`, `ResolveAddress` and
+-- `Disjoint`). A handle past the regions a machine word holds has the digits 0, which name no range.
+
+-- The bytes of one handle's region.
+abbrev pub REGION : ℕ
+REGION = 4294967296
+
+-- Handle `h`'s digits.
+abbrev pub digits : ℕ → ℕ
+digits h = cond (ltb h 4294967295) ((h + 1) * REGION) 0
+
+-- The place integer `k` names among the handles below `c`: the handle whose region holds it and the offset
+-- into that region; none if it lies in no such handle's region.
+abbrev pub resolve_by : ℕ → ℕ → Reply
+resolve_by c k = cond (leb 1 (k / REGION) && leb (k / REGION) c && ltb (k / REGION) REGION) (pointed (k / REGION - 1) (k % REGION)) unmapped
+
 -- Whether a reply answers an allocation: a handle, or out of memory.
 abbrev pub for_alloc : Reply → Bool
 for_alloc (granted h) = true
@@ -144,25 +171,39 @@ abbrev pub for_world : Reply → Bool
 for_world (number n) = true
 for_world other = false
 
+-- Whether a reply answers an integer's place: a cell's handle and offset, or none.
+abbrev pub for_resolve : Reply → Bool
+for_resolve (pointed h o) = true
+for_resolve unmapped = true
+for_resolve other = false
+
 -- Whether reply `r` fits ask `q`, as its kind: a call's is any reply; an allocation's a handle or out of
--- memory (`for_alloc`); a version's a number (`for_world`).
+-- memory (`for_alloc`); a version's and a handle's digits a number (`for_world`); an integer's place a cell
+-- or none (`for_resolve`).
 abbrev pub fits : Ask → Reply → Bool
 fits (call q) r = true
 fits (alloc x) r = for_alloc r
 fits (world v) r = for_world r
+fits (resolve k) r = for_resolve r
+fits (address h) r = for_world r
 
 -- The reply an ask falls back on when a reply doesn't fit it: an allocation's is out of memory; a version's
--- is its own number (the echo, every stock binding's answer); a call's is never needed.
+-- is its own number (the echo, every stock binding's answer); an integer's place none; a handle's digits the
+-- stock ones (`digits`); a call's is never needed.
 abbrev pub default : Ask → Reply
 default (call q) = refused pointer
 default (alloc x) = out_of_memory
 default (world v) = number v
+default (resolve k) = unmapped
+default (address h) = number (digits h)
 
 pub fits-default : (q : Ask) → fits q (default q) ≡ true
-unfolding fits default for_alloc for_world
+unfolding fits default for_alloc for_world for_resolve
 fits-default (call q) = refl
 fits-default (alloc x) = refl
 fits-default (world v) = refl
+fits-default (resolve k) = refl
+fits-default (address h) = refl
 
 -- Every ask is answered with a reply that fits it (#2881, #3540 B1): an allocation never as a call, a
 -- version with a number. Eval doesn't rely on it: it checks the reply it takes.
@@ -228,6 +269,8 @@ succeed (call q) r = r
 succeed (alloc x) (granted h) = granted h
 succeed (alloc x) other = granted 0
 succeed (world v) r = lawful (world v) r
+succeed (resolve k) r = lawful (resolve k) r
+succeed (address h) r = lawful (address h) r
 
 pub succeed-idem : (q : Ask) (r : Reply) → succeed q (succeed q r) ≡ succeed q r
 unfolding succeed
@@ -238,7 +281,11 @@ succeed-idem (alloc x) (refused f) = refl
 succeed-idem (alloc x) (granted h) = refl
 succeed-idem (alloc x) out_of_memory = refl
 succeed-idem (alloc x) (number n) = refl
+succeed-idem (alloc x) (pointed h o) = refl
+succeed-idem (alloc x) unmapped = refl
 succeed-idem (world v) r = lawful-lawful (world v) r
+succeed-idem (resolve k) r = lawful-lawful (resolve k) r
+succeed-idem (address h) r = lawful-lawful (address h) r
 
 pub succeed-lawful : (q : Ask) (r : Reply) → lawful q (succeed q r) ≡ succeed q r
 unfolding succeed fits for_alloc
@@ -249,7 +296,11 @@ succeed-lawful (alloc x) (refused f) = lawful-fits (alloc x) (granted 0) refl
 succeed-lawful (alloc x) (granted h) = lawful-fits (alloc x) (granted h) refl
 succeed-lawful (alloc x) out_of_memory = lawful-fits (alloc x) (granted 0) refl
 succeed-lawful (alloc x) (number n) = lawful-fits (alloc x) (granted 0) refl
+succeed-lawful (alloc x) (pointed h o) = lawful-fits (alloc x) (granted 0) refl
+succeed-lawful (alloc x) unmapped = lawful-fits (alloc x) (granted 0) refl
 succeed-lawful (world v) r = lawful-lawful (world v) r
+succeed-lawful (resolve k) r = lawful-lawful (resolve k) r
+succeed-lawful (address h) r = lawful-lawful (address h) r
 
 -- **Allocation succeeds:** the binding's reply to an allocation is a handle, never out of memory (#3687:
 -- the domain `consistent` is stated in). It doesn't make the cell: eval's `grant` refuses every handle but
@@ -272,6 +323,8 @@ succeed-allocated x (refused f) = refl
 succeed-allocated x (granted h) = refl
 succeed-allocated x out_of_memory = refl
 succeed-allocated x (number n) = refl
+succeed-allocated x (pointed h o) = refl
+succeed-allocated x unmapped = refl
 
 -- Under a model that keeps `alloc_succeeds`, every allocation is given a handle.
 pub alloc_succeeds-allocated : {S : Type 0} (a : Answer S) → Holds alloc_succeeds a → (s : S) (x : Alloc)
@@ -297,6 +350,32 @@ abbrev pub counted : {S : Type 0} → (S → Request → Reply × S) → Answer 
 counted {S} c s (call q) = ((c s.0 q).0, ((c s.0 q).1, s.1))
 counted {S} c s (alloc x) = ((count s.1).0, (s.0, (count s.1).1))
 counted {S} c s (world v) = (number v, s)
+counted {S} c s (resolve k) = (resolve_by s.1 k, s)
+counted {S} c s (address h) = (number (digits h), s)
+
+-- ---- The pointer laws (#3380 K2; the maintainer's decision on #3380, 2026-12-30)
+--
+-- Stated on a binding's model, not as a formula: each binding picks its digits. Eval relies on none of them;
+-- it checks that a resolved handle is a cell of its heap.
+
+-- The same handle has the same digits, whatever the binding's state.
+abbrev pub SameDigits : {S : Type 0} → Answer S → Type 0
+SameDigits {S} a = (s t : S) (h : ℕ) → (a s (address h)).0 ≡ (a t (address h)).0
+
+-- A handle's digits are aligned to at least 16 bytes.
+abbrev pub Aligned : {S : Type 0} → Answer S → Type 0
+Aligned {S} a = (s : S) (h x : ℕ) → (a s (address h)).0 ≡ number x → x % 16 ≡ 0
+
+-- Resolving, then addressing gives the integer back: an integer resolved to a handle and an offset is the
+-- handle's digits plus the offset.
+abbrev pub ResolveAddress : {S : Type 0} → Answer S → Type 0
+ResolveAddress {S} a = (s t : S) (k h o x : ℕ) → (a s (resolve k)).0 ≡ pointed h o → (a t (address h)).0 ≡ number x → x + o ≡ k
+
+-- Within one region of `r` bytes from each handle's digits, distinct handles' ranges don't overlap: two
+-- places in them that are one integer are one handle's. Digits of 0 name no range.
+abbrev pub Disjoint : {S : Type 0} → ℕ → Answer S → Type 0
+Disjoint {S} r a = (s t : S) (h g x y o p : ℕ) → (a s (address h)).0 ≡ number x → (a t (address g)).0 ≡ number y
+  → ltb 0 x ≡ true → ltb o r ≡ true → ltb p r ≡ true → x + o ≡ y + p → h ≡ g
 
 -- ---- The refusing binding
 
@@ -313,6 +392,8 @@ abbrev pub refuse : Answer ℕ
 refuse n (call q) = (refused (refusal_for (Request.entry q)), n)
 refuse n (alloc x) = count n
 refuse n (world v) = (number v, n)
+refuse n (resolve k) = (resolve_by n k, n)
+refuse n (address h) = (number (digits h), n)
 
 -- The refusing binding binds no name.
 abbrev pub binds_none : List ℕ → Bool
@@ -351,6 +432,8 @@ abbrev pub poke : Answer ℕ
 poke n (call q) = (poke_reply (Request.entry q) (Request.buffers q) (Request.operands q), n)
 poke n (alloc x) = count n
 poke n (world v) = (number v, n)
+poke n (resolve k) = (resolve_by n k, n)
+poke n (address h) = (number (digits h), n)
 
 -- ---- The shifting binding (#3540 B1): the tests' renumbering of versions
 
@@ -361,6 +444,20 @@ abbrev pub shift : Answer (ℕ × ℕ)
 shift s (call q) = (refused (refusal_for (Request.entry q)), s)
 shift s (alloc x) = ((count s.0).0, ((count s.0).1, s.1))
 shift s (world v) = (cond (ltb (v + s.1) LAST_HANDLE) (number (v + s.1)) (number v), s)
+shift s (resolve k) = (resolve_by s.0 k, s)
+shift s (address h) = (number (digits h), s)
+
+-- ---- The moving binding (#3380 K2): the tests' other digits
+
+-- It refuses every call, as the refusing binding does, allocates by counting, echoes a version's number, and
+-- gives a cell's digits moved up by `k`: the stock ones plus `k`, below the last machine word (at it, the stock
+-- ones); it resolves an integer by moving it back down. Its state is the counter and `k`, which no ask changes.
+abbrev pub move : Answer (ℕ × ℕ)
+move s (call q) = (refused (refusal_for (Request.entry q)), s)
+move s (alloc x) = ((count s.0).0, ((count s.0).1, s.1))
+move s (world v) = (number v, s)
+move s (resolve k) = (cond (leb s.1 k) (resolve_by s.0 (k - s.1)) unmapped, s)
+move s (address h) = (cond (ltb (digits h + s.1) LAST_HANDLE) (number (digits h + s.1)) (number (digits h)), s)
 
 -- ---- The ranking binding (#3540 B3): version numbers by their order alone
 
@@ -386,6 +483,8 @@ abbrev pub ranking : {T : Type 0} → Answer T → Answer (List ℕ × T)
 ranking {T} a s (call q) = ((a s.1 (call q)).0, (s.0, (a s.1 (call q)).1))
 ranking {T} a s (alloc x) = ((a s.1 (alloc x)).0, (s.0, (a s.1 (alloc x)).1))
 ranking {T} a s (world t) = (number (rank t (seen t s.0)), (seen t s.0, s.1))
+ranking {T} a s (resolve k) = ((a s.1 (resolve k)).0, (s.0, (a s.1 (resolve k)).1))
+ranking {T} a s (address h) = ((a s.1 (address h)).0, (s.0, (a s.1 (address h)).1))
 
 -- ---- What eval makes of a reply
 
@@ -420,6 +519,25 @@ abbrev pub world_outcome : Reply → Outcome
 world_outcome (number n) = ok (bs.fixed bs.u64k n)
 world_outcome other = thrown (bs.refused NOT_A_NUMBER)
 
+-- Refused (#3380 K2): a pointer's ask answered with a reply that doesn't fit it, or with a place in a handle
+-- that is no cell of the heap. A lawful binding gives only the last (`Fits`); eval checks rather than relies.
+abbrev pub POINTER_UNFIT : ℕ
+POINTER_UNFIT = 4834
+
+-- An integer's place as `bitcast(Ptr{T}, k)`'s outcome, the `Ptr{T}` of declaration and name `dn`, in a heap
+-- of `e` cells: a pointer into the cell at the offset, when the cell is one of the heap's; a pointer into no
+-- cell at offset `k`, unmapped; any other reply refused (R4834).
+abbrev pub resolved : ℕ → ℕ → ℕ × List ℕ → Reply → Outcome
+resolved e k dn (pointed h o) = cond (ltb h e && ltb h (2 ^ 32)) (ok (ptr dn.0 (some h) o dn.1)) (thrown (bs.refused POINTER_UNFIT))
+resolved e k dn unmapped = ok (ptr dn.0 none k dn.1)
+resolved e k dn other = thrown (bs.refused POINTER_UNFIT)
+
+-- A handle's digits as `bitcast(Int, p)`'s (`signed`) or `bitcast(UInt, p)`'s outcome, for a pointer at
+-- offset `o`: the digits plus the offset, a machine word; any other reply refused (R4834).
+abbrev pub addressed : Bool → ℕ → Reply → Outcome
+addressed sg o (number x) = cond sg (ok (bs.int ((x + o) % 2 ^ 64))) (ok (bs.fixed bs.u64k ((x + o) % 2 ^ 64)))
+addressed sg o other = thrown (bs.refused POINTER_UNFIT)
+
 -- A reply's number, if it is one: what a host that shows a version takes (the cli's "may be too new" hint).
 abbrev pub number_of : Reply → Option ℕ
 number_of (number n) = some n
@@ -435,6 +553,8 @@ outcome_named g n (refused r) = thrown (foreign_unbound g n)
 outcome_named g n (granted h) = thrown (bs.refused NOT_A_CALL)
 outcome_named g n out_of_memory = thrown (bs.refused NOT_A_CALL)
 outcome_named g n (number k) = thrown (bs.refused NOT_A_CALL)
+outcome_named g n (pointed h o) = thrown (bs.refused NOT_A_CALL)
+outcome_named g n unmapped = thrown (bs.refused NOT_A_CALL)
 
 abbrev pub outcome_of : Request → Reply → Outcome
 outcome_of q r = outcome_named (Request.global q) (entry_name (Request.entry q)) r
@@ -642,3 +762,5 @@ taken dc qs g n (refused r) h = (thrown (foreign_unbound g n), h)
 taken dc qs g n (granted x) h = (thrown (bs.refused NOT_A_CALL), h)
 taken dc qs g n out_of_memory h = (thrown (bs.refused NOT_A_CALL), h)
 taken dc qs g n (number k) h = (thrown (bs.refused NOT_A_CALL), h)
+taken dc qs g n (pointed x o) h = (thrown (bs.refused NOT_A_CALL), h)
+taken dc qs g n unmapped h = (thrown (bs.refused NOT_A_CALL), h)
