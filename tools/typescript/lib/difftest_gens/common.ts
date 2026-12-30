@@ -1986,6 +1986,20 @@ export function genDefRunProgram(c: Choices): bigint {
   return program(c, [...statements, atom("nothing")]);
 }
 
+/**
+ * Which writes of a run fail (#3844), a bit each, the first the lowest: all from the start or from a later one, as
+ * a pipe whose reader has gone; one alone; or some.
+ */
+export function genPipeMask(c: Choices): bigint {
+  const all = (1n << 64n) - 1n;
+  const k = c.draw(3);
+  const from = c.draw(5);
+  if (k === 0n) return 1n << from;
+  if (k === 1n) return all;
+  if (k === 2n) return (all << from) & all;
+  return c.draw(all);
+}
+
 /** The common generators, by the names operations use. */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
@@ -2019,4 +2033,5 @@ export const GENERATORS: Record<string, Generator> = {
   defrun: genDefRunProgram,
   base: genBase,
   precision: genPrecision,
+  pipemask: genPipeMask,
 };
